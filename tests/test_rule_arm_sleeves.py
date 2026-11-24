@@ -325,16 +325,43 @@ def test_regime_skip_follows_the_main_pipeline_switch(paper_env, monkeypatch):
 # Gates and the real clock
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("setting,value,needle", [
-    ("RULE_ARM_SLEEVES_ENABLED", False, "RULE_ARM_SLEEVES_ENABLED"),
-    ("ADVISORY_ONLY", True, "ADVISORY_ONLY"),
-])
-def test_settings_gates_place_nothing(paper_env, monkeypatch, setting, value, needle):
-    monkeypatch.setattr(settings, setting, value, raising=False)
+def test_advisory_only_places_nothing(paper_env, monkeypatch):
+    monkeypatch.setattr(settings, "ADVISORY_ONLY", True, raising=False)
     broker = _FakeBroker(PRICES)
     report = _run(broker)
-    assert not report.ran and needle in report.reason
+    assert not report.ran and "ADVISORY_ONLY" in report.reason
     assert broker.submitted == [] and broker.store.get_open_positions() == []
+    # Off as well: still nothing at all (no exits either).
+    monkeypatch.setattr(settings, "RULE_ARM_SLEEVES_ENABLED", False, raising=False)
+    assert not _run(broker).ran and broker.submitted == []
+
+
+def test_disabled_runs_exits_only_and_never_strands_positions(paper_env, monkeypatch, wall):
+    """RULE_ARM_SLEEVES_ENABLED off: held rule-arm positions still exit
+    (signal sell, ATR stop), nothing new opens, no cycle_ran row."""
+    broker = _FakeBroker(PRICES)
+    _seed(broker)
+    n_lines = len(_capacity_lines(paper_env))
+    monkeypatch.setattr(settings, "RULE_ARM_SLEEVES_ENABLED", False, raising=False)
+    _at(monkeypatch, wall, LATER)
+    prices = dict(PRICES, BBB=97.0)
+    broker.quotes = prices
+    rows = _hold_rows(prices, AAA=_row("AAA", 50.0, signal="SELL"))
+    payload = _payload([_cand("HHH", sector="Energy", price=10.0)], decided=LATER - timedelta(minutes=1))
+    report = _run(broker, now=LATER, rows=rows, payload=payload)
+    assert report.ran and report.reason == ras.ENTRY_DISABLED
+    assert report.studies[STUDY]["entry_reason"] == ras.ENTRY_DISABLED
+    a = _sleeve(report, "A")
+    assert {e["symbol"]: e["close_reason"] for e in a["exits"]} == {"AAA": "signal_sell", "BBB": "stop_atr"}
+    assert a["entries_allowed"] is False
+    assert {o["side"] for s in report.sleeves for o in s["orders"]} == {"sell"}
+    assert all("HHH" not in v for v in _held(broker).values())
+    assert len(_capacity_lines(paper_env)) == n_lines  # entries not evaluated: no coverage row
+    # ADVISORY_ONLY / going live / market closed still place nothing at all.
+    monkeypatch.setattr(settings, "ADVISORY_ONLY", True, raising=False)
+    n = len(broker.submitted)
+    rows = _hold_rows(prices, EEE=_row("EEE", 10.0, sector="Energy", signal="SELL"))
+    assert not _run(broker, now=LATER, rows=rows, payload=None).ran and len(broker.submitted) == n
 
 
 def test_going_live_and_closed_market_place_nothing(paper_env, monkeypatch):
@@ -434,21 +461,49 @@ def test_arm_a_mirrors_live_with_a_non_empty_main_book(paper_env):
     assert held[sid("B")] == {"AAA", "EEE"}
 
 
-def test_lives_earlier_entries_today_count_in_the_daily_cap(paper_env, monkeypatch, wall):
-    broker = _FakeBroker(PRICES)
-    for i, sym in enumerate(("XXX", "YYY")):  # live bought two names earlier this session
-        broker.store.apply_fill(client_order_id=f"live-{i}", symbol=sym, side="buy", qty=1.0,
-                                fill_price=PRICES[sym], strategy_id="main_pipeline")
+def test_lives_earlier_entries_today_count_in_arm_as_daily_cap_only(paper_env, monkeypatch, wall):
+    """Only the control arm is seeded with main_pipeline's book: live's two
+    earlier BUYs today count in A's daily cap, never in G's (3 a day: G takes
+    all three candidates). A has no daily cap in S3, so a variant of the study
+    whose A has a cap of 3 shows the planner really counts them for A."""
+    capped = dataclasses.replace(S3, entry_profiles={
+        **S3.entry_profiles, "A": dataclasses.replace(S3.entry_profiles["A"], max_new_entries_per_day=3)})
+    brokers = {"s3": _FakeBroker(PRICES), "capped": _FakeBroker(PRICES)}
+    for b in brokers.values():
+        for i, sym in enumerate(("XXX", "YYY")):  # live bought two names earlier this session
+            b.store.apply_fill(client_order_id=f"live-{i}", symbol=sym, side="buy", qty=1.0,
+                               fill_price=PRICES[sym], strategy_id="main_pipeline")
     _at(monkeypatch, wall, NOW + timedelta(minutes=10))
     cands = [_cand("EEE", sector="Energy", price=10.0), _cand("FFF", sector="Financials", price=40.0),
              _cand("GGG", sector="Utilities", price=80.0)]
-    report = _run(broker, now=NOW + timedelta(minutes=10),
-                  payload=_payload(cands, decided=NOW + timedelta(minutes=8),
-                                   open_at_start=("XXX", "YYY")))
-    held = {k: set(v) for k, v in _held(broker).items()}
+    payload = _payload(cands, decided=NOW + timedelta(minutes=8), open_at_start=("XXX", "YYY"))
+    report = _run(brokers["s3"], now=NOW + timedelta(minutes=10), payload=payload)
+    held = {k: set(v) for k, v in _held(brokers["s3"]).items()}
     assert held[sid("A")] == {"EEE", "FFF", "GGG"}
-    assert held[sid("G")] == {"EEE"}  # 3 a day, 2 used by live
-    assert _sleeve(report, "G")["skips"]["daily_entry_cap"] == 2
+    assert held[sid("G")] == {"EEE", "FFF", "GGG"}  # live's entries are not G's
+    assert "daily_entry_cap" not in _sleeve(report, "G")["skips"]
+    # The live control matching the capped A keeps that study unpaused.
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", 3, raising=False)
+    assert pause_reason(capped) is None
+    report = _run(brokers["capped"], now=NOW + timedelta(minutes=10), payload=payload, studies=[capped])
+    held = {k: set(v) for k, v in _held(brokers["capped"]).items()}
+    assert held[sid("A")] == {"EEE"} and _sleeve(report, "A")["skips"]["daily_entry_cap"] == 2
+    assert held[sid("G")] == {"EEE", "FFF", "GGG"}
+
+
+def test_only_arm_a_counts_mains_book_in_the_sector_cap(paper_env):
+    """Regression: main_pipeline holds two Energy names, C (run-up cap only)
+    holds none. Live (and A) skip the low run-up Energy name EEE at the sector
+    cap; C, starting from an empty pre-study set, must buy it."""
+    broker = _FakeBroker(dict(PRICES, OXY=30.0))
+    cands = [_skip("EEE", "sector_cap", sector="Energy", price=10.0, roc=0.01)]
+    rows = _rows(dict(PRICES, OXY=30.0), OXY=_row("OXY", 30.0, sector="Energy"))
+    report = _run(broker, rows=rows, payload=_payload(cands, open_at_start=("HHH", "OXY")))
+    held = {k: set(v) for k, v in _held(broker).items()}
+    assert "EEE" not in held.get(sid("A"), set())
+    assert _sleeve(report, "A")["skips"] == {"sector_cap": 1}
+    assert held[sid("C")] == {"EEE"}
+    assert "sector_cap" not in _sleeve(report, "C")["skips"]
 
 
 def test_each_run_arm_changes_one_rule_and_sizing_only_arms_get_no_sleeve(paper_env):
@@ -577,7 +632,8 @@ def test_sleeve_budget_caps_its_own_gross(paper_env):
     assert set(held) == {"AAA", "EEE"}  # 0.45 of equity each: a third would pass 100%
     assert sum(q * PRICES[s] for s, q in held.items()) <= CASH + 1e-6
     assert _sleeve(report, "A")["capacity_skips"] == {ras.SKIP_SLEEVE_CASH: 1}
-    lines = [r for r in _capacity_lines(paper_env) if r["strategy_id"] == sid("A")]
+    lines = [r for r in _capacity_lines(paper_env)
+             if r["strategy_id"] == sid("A") and r["reason"] != ras.CYCLE_RAN_REASON]
     assert lines and lines[0]["reason"] == ras.SKIP_SLEEVE_CASH and lines[0]["count"] == 1
     assert lines[0]["session_date"] == "2026-11-25" and lines[0]["cycle_id"] == "cycle-1"
 
@@ -812,3 +868,171 @@ def test_report_to_dict_is_json_safe(paper_env):
     assert json.loads(text)["session_date"] == "2026-11-25"
     assert {s["arm"] for s in d["sleeves"]} == set(S3.arm_ids)
     assert d["weight_scale"] == SCALE and d["main_cash_reserve_fraction"] == 0.10
+
+
+def test_weight_scale_is_read_at_call_time_and_never_guessed(paper_env, monkeypatch):
+    monkeypatch.setattr(settings, "RULE_ARM_SLEEVE_WEIGHT_SCALE", 0.25, raising=False)
+    broker = _FakeBroker(PRICES)
+    report = _run(broker)
+    assert report.weight_scale == 0.25
+    assert _held(broker)[sid("A")]["AAA"] == pytest.approx(_qty(0.25 * 0.04 * CASH / PRICES["AAA"]))
+    monkeypatch.setattr(settings, "RULE_ARM_SLEEVE_WEIGHT_SCALE", float("nan"), raising=False)
+    broker = _FakeBroker(PRICES)
+    report = _run(broker)
+    assert broker.submitted == [] and _sleeve(report, "A")["skips"][ras.SKIP_SCALE_UNMEASURED] >= 1
+
+
+# ---------------------------------------------------------------------------
+# The capacity log's coverage rows, failure isolation, the bounded rate wait
+# ---------------------------------------------------------------------------
+
+def _cycle_rows(output_dir) -> List[Dict[str, Any]]:
+    return [r for r in _capacity_lines(output_dir) if r["reason"] == ras.CYCLE_RAN_REASON]
+
+
+def test_every_evaluated_run_sleeve_writes_a_cycle_ran_row_with_no_capacity_skips(paper_env):
+    broker = _FakeBroker(PRICES)
+    report = _run(broker)
+    assert all(not s["capacity_skips"] for s in report.sleeves)
+    rows = {r["strategy_id"]: r for r in _cycle_rows(paper_env)}
+    assert set(rows) == {sid(a) for a in RUN_ARMS}  # D/E run no entries: no row
+    for arm in RUN_ARMS:
+        r = rows[sid(arm)]
+        assert r["count"] == 0 and r["session_date"] == "2026-11-25" and r["entry_reason"] is None
+    # attempted = every entry the planner wanted, accepted or skipped.
+    assert rows[sid("A")]["attempted"] == len(LIVE_TAKEN)
+    assert rows[sid("B")]["attempted"] == len(LIVE_TAKEN) + 1
+    assert rows[sid("G")]["attempted"] == 3
+    assert len(_capacity_lines(paper_env)) == len(RUN_ARMS)  # no per-reason rows
+
+
+def test_no_candidates_still_records_the_cycle_and_paused_or_dry_runs_do_not(paper_env, monkeypatch):
+    broker = _FakeBroker(PRICES)
+    _run(broker, payload=_payload([]))
+    rows = _cycle_rows(paper_env)
+    assert len(rows) == len(RUN_ARMS)
+    assert all(r["attempted"] == 0 and r["entry_reason"] == ras.ENTRY_NO_CANDIDATES for r in rows)
+    _run(broker, dry_run=True)
+    _run(broker, may_persist=lambda: False)
+    assert len(_cycle_rows(paper_env)) == len(RUN_ARMS)
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", 3, raising=False)
+    assert pause_reason(S3) is not None
+    _run(broker)
+    assert len(_cycle_rows(paper_env)) == len(RUN_ARMS)  # paused: entries not evaluated
+
+
+def test_capacity_rows_are_flushed_when_the_entry_loop_fails(paper_env, monkeypatch):
+    """An unexpected error mid-loop fails the run, but the sleeves evaluated
+    so far (and their capacity skips) are still written."""
+    import execution.entry_rule_arms as era
+
+    # Room for two $100 buys in all: the first sleeve hits the backstop.
+    monkeypatch.setattr(settings, "RULE_ARM_MAX_ACCOUNT_FRACTION", 0.002, raising=False)
+    seen: List[str] = []
+    real = era.plan_entry_arm_legs
+
+    def _boom(study, *a, **k):
+        arm = study.arm_ids[0]
+        if arm not in seen:
+            seen.append(arm)
+        if len(seen) >= 2:  # the second sleeve's planner blows up
+            raise RuntimeError("planner blew up")
+        return real(study, *a, **k)
+
+    monkeypatch.setattr(era, "plan_entry_arm_legs", _boom)
+    broker = _FakeBroker(PRICES)
+    report = _run(broker)
+    assert not report.ran and "planner blew up" in report.reason
+    first, second = (sid(a) for a in seen[:2])
+    lines = _capacity_lines(paper_env)
+    cyc = {r["strategy_id"]: r for r in lines if r["reason"] == ras.CYCLE_RAN_REASON}
+    assert set(cyc) == {first, second}
+    assert cyc[first]["attempted"] > 0 and cyc[second]["attempted"] == 0
+    assert any(r["strategy_id"] == first and r["reason"] == ras.SKIP_GROSS_CAP and r["count"] > 0
+               for r in lines)
+
+
+def test_capacity_log_append_is_atomic(tmp_path, monkeypatch):
+    path = tmp_path / "rule_arm_sleeves" / "capacity_skips.jsonl"
+    ras._append_jsonl(path, [{"a": 1}])
+    ras._append_jsonl(path, [{"a": 2}, {"a": 3}])
+    assert [json.loads(x)["a"] for x in path.read_text().splitlines()] == [1, 2, 3]
+    # A failed replace leaves the old file whole (and no temp file behind).
+    before = path.read_text()
+
+    def _fail(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(ras.os, "replace", _fail)
+    with pytest.raises(OSError):
+        ras._append_jsonl(path, [{"a": 4}])
+    assert path.read_text() == before
+    assert sorted(p.name for p in path.parent.iterdir()) == ["capacity_skips.jsonl"]
+    monkeypatch.undo()
+    # A torn last line from an old non-atomic write stays on its own line.
+    path.write_text(before + '{"a": 9')
+    ras._append_jsonl(path, [{"a": 5}])
+    lines = path.read_text().splitlines()
+    assert lines[-2] == '{"a": 9' and json.loads(lines[-1]) == {"a": 5}
+
+
+def test_unreadable_account_blocks_entries_but_exits_still_run(paper_env, monkeypatch, wall):
+    class _NoAccount(_FakeBroker):
+        async def get_account(self):
+            raise RuntimeError("account endpoint down")
+
+    broker = _FakeBroker(PRICES)
+    _seed(broker)
+    n_cycle = len(_cycle_rows(paper_env))
+    broker.__class__ = _NoAccount
+    _at(monkeypatch, wall, LATER)
+    rows = _hold_rows(AAA=_row("AAA", 50.0, signal="SELL"))
+    payload = _payload([_cand("HHH", sector="Energy", price=10.0)], decided=LATER - timedelta(minutes=1))
+    report = _run(broker, now=LATER, rows=rows, payload=payload)
+    assert report.ran, report.reason
+    assert report.studies[STUDY]["entry_reason"] == ras.ENTRY_ACCOUNT_UNAVAILABLE
+    assert "account endpoint down" in report.studies[STUDY]["account_error"]
+    assert [e["symbol"] for e in _sleeve(report, "A")["exits"]] == ["AAA"]
+    assert "AAA" not in _held(broker)[sid("A")]  # the sell filled
+    assert all("HHH" not in v for v in _held(broker).values())
+    assert len(_cycle_rows(paper_env)) == n_cycle
+
+
+def test_no_row_state_is_written_before_any_order(paper_env, monkeypatch, wall):
+    """The no-row state depends only on the exit decisions: a cycle that dies
+    after them (here: the order manager cannot be built) still keeps it."""
+    broker = _FakeBroker(PRICES)
+    _seed(broker)
+    _at(monkeypatch, wall, LATER)
+
+    class _Broken:
+        def __init__(self, *a, **k):
+            raise RuntimeError("no order manager")
+
+    monkeypatch.setattr("execution.order_manager.OrderManager", _Broken)
+    report = _run(broker, now=LATER, rows=_hold_rows(EEE=None), payload=None)
+    assert not report.ran and "no order manager" in report.reason
+    path = paper_env / ras.STATE_DIRNAME / ras.NO_ROW_FILENAME
+    assert json.loads(path.read_text())[sid("A")]["EEE"] == ["2026-11-30"]
+
+
+def test_the_rate_wait_is_bounded_by_the_deadline(paper_env):
+    """A pacer that would wait 30 s never holds the cycle past deadline_s:
+    the order is deferred (not sent) and the rest are deferred too."""
+    import time
+
+    class _SlowPacer:
+        async def wait_for_slot(self):
+            await asyncio.sleep(30)
+
+    broker = _FakeBroker(PRICES)
+    t = time.monotonic()
+    report = _run(broker, pacer=_SlowPacer(), deadline_s=0.3)
+    assert time.monotonic() - t < 5.0
+    assert report.ran and broker.submitted == []
+    orders = [o for s in report.sleeves for o in s["orders"]]
+    assert orders and all(o["status"] == "deferred" for o in orders)
+    assert report.deferred == len(orders)
+    # Deferred legs still count as attempted in the coverage row.
+    rows = {r["strategy_id"]: r for r in _cycle_rows(paper_env)}
+    assert rows[sid("A")]["attempted"] == len(LIVE_TAKEN)

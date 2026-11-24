@@ -19,7 +19,8 @@ Sizing-only arms get no sleeve
     ``sleeve: "not_run_sizing_only"`` (:func:`sizing_only_arms`). Its held
     positions, if any, still exit.
 
-Exits (first, every cycle, also while the study is paused)
+Exits (first, every cycle, also while the study is paused or
+``RULE_ARM_SLEEVES_ENABLED`` is off, and when the account read fails)
     For each held position of ANY rule-arm sleeve, on its symbol's row in
     ``rows_by_symbol`` (the caller lets an exit-signal row win):
 
@@ -40,7 +41,8 @@ Exits (first, every cycle, also while the study is paused)
     ``OUTPUT_DIR/rule_arm_sleeves/no_row_sessions.json``; after
     :data:`ROW_LOST_AFTER_SESSIONS` the position is reported ``row_lost``
     (still held) with a WARNING. The entry clears when the row returns or
-    the position closes.
+    the position closes. The file is written right after the exit decisions
+    (before any order), so a cycle that times out later keeps it.
 
 Entries (only while ``pause_reason(study)`` is None)
     From the cycle's main_pipeline BUY candidates (``entry_candidates``, the
@@ -48,17 +50,18 @@ Entries (only while ``pause_reason(study)`` is None)
     ET session and on/after the study start (as in ``rule_shadow``).
     Decisions come from the shadow's planner,
     ``entry_rule_arms.plan_entry_arm_legs``, on each arm's real state, seeded
-    with main_pipeline's book the way the shadow seeds it, so arm A mirrors
-    live:
+    with main_pipeline's book for the CONTROL arm only, so arm A mirrors
+    live; every other arm starts from an empty pre-study set:
 
-    * open symbols = the sleeve's own longs; main_pipeline's symbols held at
-      the START of the cycle (``entry_candidates["open_at_start"]``; without
-      it, main_pipeline's open positions entered before the decision) count
-      toward every arm's sector cap as ``pre_study_open_symbols`` (the
-      planner's union counts a name the sleeve also holds once);
-    * the daily cap counts the sleeve's own BUYs filled this ET session plus
-      main_pipeline's BUYs filled earlier this session that the sleeve did not
-      take (``exogenous_entries_today``);
+    * open symbols = the sleeve's own longs; for arm A also main_pipeline's
+      symbols held at the START of the cycle
+      (``entry_candidates["open_at_start"]``; without it, main_pipeline's
+      open positions entered before the decision) as
+      ``pre_study_open_symbols`` in its sector cap (the planner's union
+      counts a name the sleeve also holds once);
+    * the daily cap counts the sleeve's own BUYs filled this ET session; for
+      arm A also main_pipeline's BUYs filled earlier this session that the
+      sleeve did not take (``exogenous_entries_today``);
     * sector of a held name: its row, else the sector the sleeve recorded at
       entry, else ``UNKNOWN`` (as the live budget);
     * the sleeve's own stop cooldown (its ``stop_atr`` closes within
@@ -89,12 +92,20 @@ Capacity (flagged, never hidden)
     Freed cash is credited only from FILLED sells, less the same cushion. The
     sleeves are processed in an order rotated by the ET session date, so no
     arm is always first to the account's cash. Every capacity skip is counted
-    per sleeve and appended (behind ``may_persist``) to
-    ``OUTPUT_DIR/rule_arm_sleeves/capacity_skips.jsonl`` so the report can
-    mark an arm capacity-bound.
+    per sleeve. ``OUTPUT_DIR/rule_arm_sleeves/capacity_skips.jsonl`` gets, on
+    every persisted cycle (behind ``may_persist``, never on a dry run, in a
+    ``finally`` so a cut-short entry loop still flushes), one
+    ``reason: "cycle_ran"`` row (``count`` 0) per run sleeve whose entry phase
+    was evaluated, with ``attempted`` = the entry orders the planner wanted
+    for it that cycle (accepted or skipped) and its study's ``entry_reason``
+    (None, or why there was nothing to evaluate), plus one row per capacity
+    reason with a non-zero count. The read uses them for the capacity-skip
+    share and the runner's coverage of each read session. The file is
+    rewritten atomically (existing text + new lines -> temp -> ``os.replace``).
 
 Gates and clocks
-    ``RULE_ARM_SLEEVES_ENABLED``, ``ADVISORY_ONLY`` off,
+    ``RULE_ARM_SLEEVES_ENABLED`` off -> exits only (``reason``
+    ``disabled_exits_only``; nothing opens, no cycle_ran row). ``ADVISORY_ONLY`` off,
     ``resolve_broker_backend()`` (None when going live: nothing is placed),
     regular US hours by the caller's clock AND by the real wall clock
     (``shared.market_hours.is_us_market_open_now``) at the start and before
@@ -105,7 +116,11 @@ Gates and clocks
     paper path does under ``PAPER_PIPELINE_SKIP_REGIME_GATES``
     (:func:`regime_risk_skip`). ``may_persist`` (the step's
     ``should_persist``) is re-checked before every order and file write; past
-    ``deadline_s`` the rest are not sent this cycle (``deferred``, counted).
+    ``deadline_s`` the rest are not sent this cycle (``deferred``, counted),
+    and the order-rate wait is itself bounded by what is left of the deadline.
+    An unreadable account (or forward-test short reserve) blocks entries only
+    (``account_unavailable``); exits still run. Unreadable open positions ->
+    nothing runs (``failed``).
     Client order ids come from ``make_client_order_id`` inside OrderManager;
     a re-run of a cycle finds its names already open and sends nothing. One
     failing order never stops the others (CONSTRAINT #6); an active kill
@@ -183,6 +198,7 @@ ENTRY_PLAN_ERROR = "plan_error"
 SKIP_QUOTE_UNMEASURED = "quote_unmeasured"
 SKIP_WEIGHT_UNMEASURED = "weight_unmeasured"
 SKIP_EQUITY_UNMEASURED = "sleeve_equity_unmeasured"
+SKIP_SCALE_UNMEASURED = "weight_scale_unmeasured"
 SKIP_MARK_ESTIMATED = "position_mark_estimated"
 SKIP_QTY_ZERO = "qty_rounds_to_zero"
 SKIP_ORDER_ERROR = "order_error"
@@ -204,6 +220,19 @@ HOLD_NOT_TRIGGERED = "not_triggered"
 HOLD_STOP_UNKNOWN_STUDY = "stop_unavailable_unknown_study"
 
 _OK_STATUSES = frozenset({"accepted", "filled", "partially_filled", "pending"})
+
+# Capacity-log row written once per persisted cycle for every run sleeve whose
+# entry phase was evaluated (``count`` 0, ``attempted`` = the entry orders the
+# planner wanted for it that cycle, accepted or skipped). The read's
+# denominator for the capacity-skip share and its coverage check.
+CYCLE_RAN_REASON = "cycle_ran"
+ENTRY_DISABLED = "disabled_exits_only"
+ENTRY_ACCOUNT_UNAVAILABLE = "account_unavailable"
+_DEFERRED_MSG = "step deadline: not sent this cycle"
+
+
+class _Deferred(Exception):
+    """An order not sent because the step deadline ran out first."""
 
 
 # ---------------------------------------------------------------------------
@@ -518,12 +547,30 @@ def _write_json_atomic(path: Path, payload: Any) -> None:
 
 
 def _append_jsonl(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
+    """Append ``rows`` (one JSON object per line) atomically: the existing
+    text plus the new lines go to a temp file in the same directory that
+    replaces ``path`` (``os.replace``), so a reader never sees a torn line.
+    An existing last line without its newline (a torn write from before this
+    was atomic) is kept as it is, on its own line: the read then reports the
+    log malformed (capacity unknown) instead of merging it into a new row."""
     if not rows:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = "".join(json.dumps(_json_safe(r), sort_keys=True, allow_nan=False) + "\n" for r in rows)
-    with open(path, "a", encoding="utf-8") as fh:
-        fh.write(text)
+    try:
+        old = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        old = ""
+    if old and not old.endswith("\n"):
+        old += "\n"
+    text = old + "".join(json.dumps(_json_safe(r), sort_keys=True, allow_nan=False) + "\n" for r in rows)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".ras_", suffix=".jsonl")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def _read_cycle_state(store: Any, sids: Sequence[str], held_sids: Sequence[str],
@@ -693,6 +740,10 @@ def _entry_context(row: Mapping[str, Any], sleeve: _Sleeve, leg: Mapping[str, An
                 "live_outcome": cand.get("outcome"), "live_reason": cand.get("reason"),
                 "atr_multiple": sleeve.multiple, "sleeve_equity": sleeve.equity,
                 "quote": quote, "row_price": row.get("Price"),
+                # The decision row's market cap, as the shadow leg records it
+                # (the planner's leg): the sleeve read prices the modelled
+                # exit cost with it, exactly as the shadow's book does.
+                "market_cap": leg.get("market_cap"),
             })
             ctx["key_indicators_json"] = json.dumps(_json_safe(ind), sort_keys=True, allow_nan=False)
         ctx["decision_rationale"] = (
@@ -782,9 +833,10 @@ async def run_rule_arm_sleeves(
             return False
 
     try:
-        if not getattr(settings, "RULE_ARM_SLEEVES_ENABLED", True):
-            report.reason = "RULE_ARM_SLEEVES_ENABLED is off"
-            return report
+        # Off -> exits only: held rule-arm positions still get their signal
+        # exits and ATR stops (never stranded), nothing new opens. The gates
+        # below (ADVISORY_ONLY, going live, market closed) still place nothing.
+        entries_enabled = bool(getattr(settings, "RULE_ARM_SLEEVES_ENABLED", True))
         if getattr(settings, "ADVISORY_ONLY", True):
             report.reason = "ADVISORY_ONLY: paper order submission is quarantined"
             return report
@@ -808,7 +860,9 @@ async def run_rule_arm_sleeves(
 
         active = entry_studies(studies)
         sleeve_cash = float(getattr(settings, "RULE_ARM_SLEEVE_CASH", 5000.0))
-        scale = _positive_finite(getattr(settings, "RULE_ARM_SLEEVE_WEIGHT_SCALE", 0.5))
+        # Read at call time; no fallback value: a missing or unusable scale
+        # opens nothing (weight_scale_unmeasured), never a guessed size.
+        scale = _positive_finite(getattr(settings, "RULE_ARM_SLEEVE_WEIGHT_SCALE", None))
         report.weight_scale = scale
         cap_frac = _float_or_nan(getattr(settings, "RULE_ARM_MAX_ACCOUNT_FRACTION", 0.30))
         state_dir = _state_dir(output_dir)
@@ -819,7 +873,8 @@ async def run_rule_arm_sleeves(
             from execution.fmp_paper_broker import FMPPaperBroker
 
             broker = FMPPaperBroker()
-        store = broker.store
+        store = getattr(broker, "store", None)
+        # The one read nothing can run without: unknown positions -> failed.
         open_pos = await broker.get_open_positions()
 
         # The sleeves: every arm of every active entry study, plus any other
@@ -857,8 +912,14 @@ async def run_rule_arm_sleeves(
 
         day_start, day_end = et_day_bounds_utc(now)
         no_row_path = state_dir / NO_ROW_FILENAME
-        state = await asyncio.to_thread(_read_cycle_state, store, sids, held_sids, day_start,
-                                        day_end, _cooldown_since(now), no_row_path)
+        try:
+            state = await asyncio.to_thread(_read_cycle_state, store, sids, held_sids, day_start,
+                                            day_end, _cooldown_since(now), no_row_path)
+        except Exception as exc:  # noqa: BLE001 -- exits still run; entries fail closed
+            logger.warning("rule-arm sleeves: store state unreadable (%s); exits only this cycle "
+                           "(stops on the current row ATR)", exc)
+            state = {"stats": None, "buys_today": None, "cooldown": None, "entry_fees": None,
+                     "indicators": {}, "main_open_ts": None, "no_row": None}
         stats, fees = state["stats"], state["entry_fees"]
 
         # Equity and gross per sleeve; all sleeves' combined gross.
@@ -882,7 +943,10 @@ async def run_rule_arm_sleeves(
         report.gross = _json_num(total_gross)
 
         # -- No-row bookkeeping and exit decisions ---------------------------
-        no_row_old = state["no_row"]
+        # None = the state read failed: count from nothing this cycle, but
+        # never overwrite the stored history with that partial count.
+        no_row_known = state["no_row"] is not None
+        no_row_old = state["no_row"] or {}
         no_row_new: Dict[str, Dict[str, List[str]]] = {}
         sells: Dict[str, List[Dict[str, Any]]] = {}
         for sid in held_sids:
@@ -921,14 +985,37 @@ async def run_rule_arm_sleeves(
                     "mark": abs(mv) / qty if qty else nan,
                     "decision_context": ex["decision_context"]})
 
+        # The no-row state depends only on the exit decisions above: written
+        # now, so a cycle that times out later still keeps it.
+        if not dry_run and no_row_known and no_row_new != no_row_old and _may_persist():
+            try:
+                await asyncio.to_thread(_write_json_atomic, no_row_path, no_row_new)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("rule-arm sleeves: no-row state not written (%s)", exc)
+
         # -- Account state, risk machinery -----------------------------------
-        account = await broker.get_account()
+        # An unreadable account blocks entries only (fail closed); exits are
+        # risk-reducing and still run (the risk gate passes a long SELL
+        # without an account snapshot).
+        account = None
+        account_error: Optional[str] = None
+        try:
+            account = await broker.get_account()
+        except Exception as exc:  # noqa: BLE001
+            account_error = f"{type(exc).__name__}: {exc}"
+            logger.warning("rule-arm sleeves: account unreadable (%s); exits only this cycle",
+                           account_error)
         acct_equity = _float_or_nan(getattr(account, "equity", None))
         report.account_equity = _json_num(acct_equity)
         cap = cap_frac * acct_equity if (math.isfinite(acct_equity) and acct_equity > 0) else nan
         report.gross_cap = _json_num(cap)
         cash_now = _float_or_nan(getattr(account, "cash", None))
-        _any_short, ft_reserve = sleeve_short_reserve(open_pos)
+        try:
+            _any_short, ft_reserve = sleeve_short_reserve(open_pos)
+        except Exception as exc:  # noqa: BLE001 -- the reserve is unknown: no entries
+            ft_reserve = nan
+            account_error = account_error or f"short reserve unreadable: {type(exc).__name__}: {exc}"
+            logger.warning("rule-arm sleeves: forward-test short reserve unreadable (%s); exits only", exc)
         reserve_cash = MAIN_PIPELINE_CASH_RESERVE_FRACTION * acct_equity
         gross_now = total_gross
         budget: Dict[str, float] = {sid: sleeves[sid].equity - sleeves[sid].gross for sid in sids}
@@ -965,13 +1052,19 @@ async def run_rule_arm_sleeves(
             return sod_cache["v"]
 
         halted = {"on": False}
+        # Set once an order wait ran into the deadline: the rest are deferred
+        # even if the (injectable) clock has not caught up.
+        out_of_time = {"on": False}
+
+        def _remaining() -> float:
+            return float(deadline_s) - (clock() - t0)
 
         async def _stop_reason() -> Optional[str]:
             if halted["on"]:
                 return SKIP_KILL_SWITCH
             if not _may_persist():
                 return SKIP_ABANDONED
-            if clock() - t0 > float(deadline_s):
+            if out_of_time["on"] or _remaining() < 0:
                 return SKIP_DEFERRED
             if not await _wall_open():
                 return SKIP_MARKET_CLOSED
@@ -994,7 +1087,17 @@ async def run_rule_arm_sleeves(
             intent.experiment_arm = sl.experiment_arm
             intent.decision_context = ctx
             start_eq = await _sod()
-            await pacer.wait_for_slot()
+            # The rate-limit wait is bounded by what is left of the deadline:
+            # past it the order is deferred (not sent), never sent late.
+            left = _remaining()
+            if left <= 0:
+                out_of_time["on"] = True
+                raise _Deferred("step deadline reached before the order's rate slot")
+            try:
+                await asyncio.wait_for(pacer.wait_for_slot(), timeout=left)
+            except asyncio.TimeoutError:
+                out_of_time["on"] = True
+                raise _Deferred("step deadline reached waiting for the order's rate slot") from None
             at = _wall_now()
             risk_ctx = RiskContext(
                 macro=macro_dto, open_positions=list(sl.positions), account=account,
@@ -1018,7 +1121,7 @@ async def run_rule_arm_sleeves(
                 why = await _stop_reason()
                 if why is not None:
                     _note(sl, base, "deferred" if why == SKIP_DEFERRED else "skipped",
-                          "step deadline: not sent this cycle" if why == SKIP_DEFERRED else why)
+                          _DEFERRED_MSG if why == SKIP_DEFERRED else why)
                     continue
                 px = o["price"] if o["price"] is not None else nan
                 try:
@@ -1032,6 +1135,8 @@ async def run_rule_arm_sleeves(
                         budget[sid] += credit
                         if math.isfinite(o["mark"]):
                             gross_now -= filled * o["mark"]
+                except _Deferred:
+                    _note(sl, base, "deferred", _DEFERRED_MSG)
                 except KillSwitchActiveError as exc:
                     logger.critical("rule-arm sleeves %s: kill switch active (%s)", sid, exc)
                     _note(sl, base, "kill_switch", str(exc))
@@ -1061,7 +1166,16 @@ async def run_rule_arm_sleeves(
         from execution.entry_rule_arms import ArmState, plan_entry_arm_legs
         from execution.paper_entry_rules import UNKNOWN_SECTOR, row_sector
 
+        # Run sleeves whose entry phase is evaluated this cycle ->
+        # {"attempted": n, "entry_reason": the study's gate reason or None}:
+        # one cycle_ran row each in the capacity log (the read's coverage
+        # check and the denominator of its capacity-skip share).
+        evaluated: Dict[str, Dict[str, Any]] = {}
         study_inputs: Dict[str, Dict[str, Any]] = {}
+        blocked = (ENTRY_DISABLED if not entries_enabled
+                   else ENTRY_ACCOUNT_UNAVAILABLE if account_error is not None else None)
+        if not entries_enabled:
+            report.reason = ENTRY_DISABLED
         for st in active:
             info: Dict[str, Any] = {"paused": None, "entry_reason": None, "candidates": 0,
                                     "decided_at": None, "cycle_block": None,
@@ -1069,6 +1183,13 @@ async def run_rule_arm_sleeves(
                                     "sizing_only_arms": sorted(sizing_only_arms(st)),
                                     "main_open_source": None}
             report.studies[st.study_id] = info
+            if blocked is not None:
+                # Entries were not evaluated (off, or the account is unknown):
+                # no cycle_ran row, so the read counts this as not covered.
+                info["entry_reason"] = blocked
+                if account_error is not None and entries_enabled:
+                    info["account_error"] = account_error
+                continue
             why = pause_reason(st)
             if why is not None:
                 info["paused"] = why
@@ -1081,6 +1202,13 @@ async def run_rule_arm_sleeves(
             info["decided_at"] = decided.isoformat() if decided is not None else None
             if reason is not None:
                 info["entry_reason"] = reason
+                # The sleeves ran with nothing to evaluate (no, stale or
+                # malformed candidates): recorded with the reason, so the read
+                # can tell "ran, nothing wanted" from "did not run".
+                for arm in st.arm_ids:
+                    sid_ = rule_arm_id(st.study_id, arm)
+                    if sid_ in sleeves and sleeves[sid_].mode == SLEEVE_RUN:
+                        evaluated[sid_] = {"attempted": 0, "entry_reason": reason}
                 continue
             main_open, source = _main_open_at_start(entry_candidates, state["main_open_ts"], decided)
             info["main_open_source"] = source
@@ -1092,189 +1220,223 @@ async def run_rule_arm_sleeves(
                                          "main_open": main_open, "exog_today": exog_today,
                                          "info": info}
 
-        for sid in order:
-            sl = sleeves[sid]
-            if sl.mode != SLEEVE_RUN:
-                continue
-            inp = study_inputs.get(sl.study_id)
-            if inp is None:
-                continue
-            st, decided, cands, info = inp["study"], inp["decided"], inp["cands"], inp["info"]
-            sl.entries_allowed = True
-            prof = st.entry_profiles.get(sl.arm)
-            ctrl = st.entry_profiles.get(st.control_arm)
-            own_buys = None if state["buys_today"] is None else state["buys_today"].get(sid, [])
-            cooled = None if state["cooldown"] is None else state["cooldown"].get(sid, set())
-            daily_on = bool(prof is not None and prof.max_new_entries_per_day)
-            sector_on = bool(prof is not None and prof.max_positions_per_sector)
-            # Unknown inputs an arm's rules need -> that arm opens nothing.
-            state_ok = (cooled is not None
-                        and not (daily_on and (own_buys is None or inp["exog_today"] is None))
-                        and not (sector_on and inp["main_open"] is None))
-            open_syms = {str(p.symbol).upper() for p in sl.held_longs()}
-            today_syms = {sym for sym, _ts in (own_buys or [])}
-            entries_today = len(own_buys or [])
-            inds = state["indicators"].get(sid) or {}
-            my_rows: Dict[str, Mapping[str, Any]] = dict(rows)
-            for sym in open_syms:
-                row = my_rows.get(sym)
-                if row is not None and row_sector(row) != UNKNOWN_SECTOR:
+        try:
+            for sid in order:
+                sl = sleeves[sid]
+                if sl.mode != SLEEVE_RUN:
                     continue
-                rec = inds.get(sym) if isinstance(inds.get(sym), Mapping) else {}
-                if rec.get("sector"):
-                    my_rows[sym] = {**(dict(row) if row is not None else {}), "sector": rec["sector"]}
-            by_sym = {str((c or {}).get("symbol") or "").strip().upper(): c
-                      for c in cands if isinstance(c, Mapping)}
-            one = _one_arm_study(st, sl.arm)
-            accepted: List[str] = []
-            dropped: Dict[str, str] = {}
-            # Each passed-over candidate keeps the reason it had when the
-            # walk reached it (as live's sequential chain records it), not
-            # the end-of-cycle reason a later re-plan would give it.
-            fixed: Dict[str, str] = {}
-
-            def _fix(pl: Any, upto: Optional[str]) -> None:
-                for s_, why_ in (pl.decisions.get(sl.arm) or {}).items():
-                    if s_ == upto:
-                        break
-                    if why_ is not None and s_ not in fixed and s_ not in dropped \
-                            and s_ not in accepted:
-                        fixed[s_] = why_
-
-            plan = None
-            while True:
-                arm_state = {}
-                if state_ok:
-                    arm_state[sl.arm] = ArmState(
-                        open_symbols=frozenset(open_syms | set(accepted)),
-                        entries_today=entries_today + len(accepted),
-                        cooldown_symbols=frozenset(cooled or ()),
-                        today_symbols=frozenset(today_syms | set(accepted)))
-                plan = plan_entry_arm_legs(
-                    one, [c for c in cands if str((c or {}).get("symbol") or "").strip().upper()
-                          not in dropped],
-                    arm_state, decided_at=decided, cycle_id=cycle_id,
-                    pre_study_open_symbols=inp["main_open"] or (),
-                    exogenous_entries_today=inp["exog_today"] or (),
-                    rows_by_symbol=my_rows, max_position_weight=max_w,
-                    live_regime_floor=float(ctrl.regime_size_floor) if ctrl is not None else None,
-                    kill_switch_active=kill_known,
-                )
-                info["cycle_block"] = plan.cycle_block
-                info["entry_count_unavailable"] = bool(plan.entry_count_unavailable)
-                if plan.error is not None:
-                    info["entry_reason"] = f"{ENTRY_PLAN_ERROR}:{plan.error}"
-                    break
-                legs = [lg for lg in plan.legs if lg["symbol"] not in accepted and lg["symbol"] not in dropped]
-                if not legs:
-                    break
-                if sl.mark_estimated or not (math.isfinite(sl.equity) and sl.equity > 0) or scale is None:
-                    why = SKIP_MARK_ESTIMATED if sl.mark_estimated else SKIP_EQUITY_UNMEASURED
-                    for lg in legs:
-                        dropped[lg["symbol"]] = why
+                inp = study_inputs.get(sl.study_id)
+                if inp is None:
                     continue
-                why = await _stop_reason()
-                if why is not None:
-                    for lg in legs:
+                st, decided, cands, info = inp["study"], inp["decided"], inp["cands"], inp["info"]
+                ev = evaluated.setdefault(sid, {"attempted": 0, "entry_reason": None})
+                sl.entries_allowed = True
+                prof = st.entry_profiles.get(sl.arm)
+                ctrl = st.entry_profiles.get(st.control_arm)
+                own_buys = None if state["buys_today"] is None else state["buys_today"].get(sid, [])
+                cooled = None if state["cooldown"] is None else state["cooldown"].get(sid, set())
+                daily_on = bool(prof is not None and prof.max_new_entries_per_day)
+                sector_on = bool(prof is not None and prof.max_positions_per_sector)
+                # Only the control arm (A) is seeded with main_pipeline's book (its
+                # open names in the sector cap, its earlier BUYs today in the daily
+                # cap), so A mirrors live; every other arm starts from an empty
+                # pre-study set and counts its own sleeve only.
+                is_ctrl = sl.arm == st.control_arm
+                pre_open = inp["main_open"] if is_ctrl else ()
+                exog = inp["exog_today"] if is_ctrl else ()
+                # Unknown inputs an arm's rules need -> that arm opens nothing.
+                state_ok = (cooled is not None
+                            and not (daily_on and (own_buys is None or exog is None))
+                            and not (sector_on and pre_open is None))
+                open_syms = {str(p.symbol).upper() for p in sl.held_longs()}
+                today_syms = {sym for sym, _ts in (own_buys or [])}
+                entries_today = len(own_buys or [])
+                inds = state["indicators"].get(sid) or {}
+                my_rows: Dict[str, Mapping[str, Any]] = dict(rows)
+                for sym in open_syms:
+                    row = my_rows.get(sym)
+                    if row is not None and row_sector(row) != UNKNOWN_SECTOR:
+                        continue
+                    rec = inds.get(sym) if isinstance(inds.get(sym), Mapping) else {}
+                    if rec.get("sector"):
+                        my_rows[sym] = {**(dict(row) if row is not None else {}), "sector": rec["sector"]}
+                by_sym = {str((c or {}).get("symbol") or "").strip().upper(): c
+                          for c in cands if isinstance(c, Mapping)}
+                one = _one_arm_study(st, sl.arm)
+                accepted: List[str] = []
+                dropped: Dict[str, str] = {}
+                # Each passed-over candidate keeps the reason it had when the
+                # walk reached it (as live's sequential chain records it), not
+                # the end-of-cycle reason a later re-plan would give it.
+                fixed: Dict[str, str] = {}
+
+                def _fix(pl: Any, upto: Optional[str]) -> None:
+                    for s_, why_ in (pl.decisions.get(sl.arm) or {}).items():
+                        if s_ == upto:
+                            break
+                        if why_ is not None and s_ not in fixed and s_ not in dropped \
+                                and s_ not in accepted:
+                            fixed[s_] = why_
+
+                stopped: Set[str] = set()
+
+                def _stop_rest(legs_: Sequence[Mapping[str, Any]], why_: str) -> None:
+                    for lg in legs_:
+                        if lg["symbol"] in stopped:
+                            continue
+                        stopped.add(lg["symbol"])
                         _note(sl, {"symbol": lg["symbol"], "side": "buy", "qty": None,
                                    "weight": lg.get("weight")},
-                              "deferred" if why == SKIP_DEFERRED else "skipped",
-                              "step deadline: not sent this cycle" if why == SKIP_DEFERRED else why)
-                        sl.skip(why)
-                    break
-                leg = legs[0]
-                sym = leg["symbol"]
-                _fix(plan, sym)
-                weight = _positive_finite(leg.get("weight"))
-                if weight is None:
-                    dropped[sym] = SKIP_WEIGHT_UNMEASURED
-                    continue
-                quote = await _quote(sym)
-                if not math.isfinite(quote):
-                    dropped[sym] = SKIP_QUOTE_UNMEASURED
-                    continue
-                # A FIXED base (not the sleeve's drifting equity): the same
-                # decision is the same size in every sleeve, so the arms stay
-                # comparable; the sleeve's own equity still caps its gross.
-                qty = _qty(scale * weight * sleeve_cash / quote)
-                if qty <= 0:
-                    dropped[sym] = SKIP_QTY_ZERO
-                    continue
-                cost = qty * quote
-                need = cost * (1.0 + SHORT_COLLATERAL_CUSHION)
-                avail = cash_now - ft_reserve
-                if not (math.isfinite(budget[sid]) and cost <= budget[sid] + 1e-9):
-                    dropped[sym] = SKIP_SLEEVE_CASH
-                    continue
-                if not math.isfinite(cap) or not math.isfinite(gross_now):
-                    dropped[sym] = SKIP_GROSS_UNKNOWN
-                    continue
-                if gross_now + cost > cap + 1e-9:
-                    dropped[sym] = SKIP_GROSS_CAP
-                    continue
-                if not (math.isfinite(avail) and need <= avail):
-                    dropped[sym] = SKIP_ACCOUNT_CASH
-                    continue
-                if not (math.isfinite(reserve_cash) and avail - need >= reserve_cash):
-                    dropped[sym] = SKIP_MAIN_CASH_RESERVE
-                    continue
-                row = rows.get(sym) or {}
-                ctx = _entry_context(row, sl, leg, by_sym.get(sym, {}), weight=weight, scale=scale,
-                                     quote=quote, decided_at=decided, macro_dto=macro_dto)
-                base = {"symbol": sym, "side": "buy", "qty": qty, "weight": weight, "quote": quote}
-                try:
-                    res = await _send(sl, sym, "buy", qty, quote, ctx)
-                    _note(sl, base, res.status.value, res.error_message)
-                    filled, fpx, status = _fill(res, quote)
-                    has_fill = math.isfinite(filled) and filled > 0
-                    if status in _OK_STATUSES or has_fill:
-                        spent = max(cost, (filled if has_fill else 0.0) * fpx)
-                        spent = spent if math.isfinite(spent) else float("inf")
-                        cash_now -= spent
-                        budget[sid] -= spent
-                        gross_now += spent
-                        accepted.append(sym)
-                    else:
-                        dropped[sym] = _gate_reason(res)
-                except KillSwitchActiveError as exc:
-                    logger.critical("rule-arm sleeves %s: kill switch active (%s)", sid, exc)
-                    _note(sl, base, "kill_switch", str(exc))
-                    halted["on"] = True
-                    dropped[sym] = SKIP_KILL_SWITCH
-                except Exception as exc:  # noqa: BLE001 - one order never stops the rest
-                    logger.error("rule-arm sleeves %s %s: buy failed: %s", sid, sym, exc)
-                    _note(sl, base, "error", str(exc))
-                    dropped[sym] = SKIP_ORDER_ERROR
-            # Why each candidate opened nothing: its reason when the walk
-            # passed it (the rest from the last plan), every drop, and the
-            # planner's symbol-less counts (duplicates, bad rows).
-            if plan is not None and plan.error is None:
-                _fix(plan, None)
-                decs = plan.decisions.get(sl.arm) or {}
-                for r, n in (plan.skipped.get(sl.arm) or {}).items():
-                    extra = n - sum(1 for w in decs.values() if w == r)
-                    sl.skip(r, max(0, extra))
-            for r in list(fixed.values()) + list(dropped.values()):
-                sl.skip(r)
+                              "deferred" if why_ == SKIP_DEFERRED else "skipped",
+                              _DEFERRED_MSG if why_ == SKIP_DEFERRED else why_)
+                        sl.skip(why_)
 
-        # -- State files (behind may_persist; never on a dry run) ------------
-        if not dry_run and _may_persist():
-            cap_rows = []
-            for sid in order:
-                for r, n in sorted(sleeves[sid].skips.items()):
-                    if r in CAPACITY_REASONS and n > 0:
-                        cap_rows.append({"session_date": session.isoformat(), "strategy_id": sid,
-                                         "reason": r, "count": int(n), "cycle_id": cycle_id,
-                                         "recorded_at": _wall_now().isoformat()})
-            try:
-                await asyncio.to_thread(_append_jsonl, state_dir / CAPACITY_FILENAME, cap_rows)
-            except Exception as exc:  # noqa: BLE001 -- flagging never blocks the cycle
-                logger.warning("rule-arm sleeves: capacity skips not written (%s)", exc)
-            if no_row_new != no_row_old:
+                plan = None
                 try:
-                    await asyncio.to_thread(_write_json_atomic, no_row_path, no_row_new)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("rule-arm sleeves: no-row state not written (%s)", exc)
+                    while True:
+                        arm_state = {}
+                        if state_ok:
+                            arm_state[sl.arm] = ArmState(
+                                open_symbols=frozenset(open_syms | set(accepted)),
+                                entries_today=entries_today + len(accepted),
+                                cooldown_symbols=frozenset(cooled or ()),
+                                today_symbols=frozenset(today_syms | set(accepted)))
+                        plan = plan_entry_arm_legs(
+                            one, [c for c in cands if str((c or {}).get("symbol") or "").strip().upper()
+                                  not in dropped],
+                            arm_state, decided_at=decided, cycle_id=cycle_id,
+                            pre_study_open_symbols=pre_open or (),
+                            exogenous_entries_today=exog or (),
+                            rows_by_symbol=my_rows, max_position_weight=max_w,
+                            live_regime_floor=float(ctrl.regime_size_floor) if ctrl is not None else None,
+                            kill_switch_active=kill_known,
+                        )
+                        info["cycle_block"] = plan.cycle_block
+                        info["entry_count_unavailable"] = bool(plan.entry_count_unavailable)
+                        if plan.error is not None:
+                            info["entry_reason"] = f"{ENTRY_PLAN_ERROR}:{plan.error}"
+                            break
+                        legs = [lg for lg in plan.legs if lg["symbol"] not in accepted and lg["symbol"] not in dropped]
+                        if not legs:
+                            break
+                        if sl.mark_estimated or not (math.isfinite(sl.equity) and sl.equity > 0) or scale is None:
+                            why = (SKIP_MARK_ESTIMATED if sl.mark_estimated
+                                   else SKIP_SCALE_UNMEASURED if scale is None else SKIP_EQUITY_UNMEASURED)
+                            for lg in legs:
+                                dropped[lg["symbol"]] = why
+                            continue
+                        why = await _stop_reason()
+                        if why is not None:
+                            _stop_rest(legs, why)
+                            break
+                        leg = legs[0]
+                        sym = leg["symbol"]
+                        _fix(plan, sym)
+                        weight = _positive_finite(leg.get("weight"))
+                        if weight is None:
+                            dropped[sym] = SKIP_WEIGHT_UNMEASURED
+                            continue
+                        quote = await _quote(sym)
+                        if not math.isfinite(quote):
+                            dropped[sym] = SKIP_QUOTE_UNMEASURED
+                            continue
+                        # A FIXED base (not the sleeve's drifting equity): the same
+                        # decision is the same size in every sleeve, so the arms stay
+                        # comparable; the sleeve's own equity still caps its gross.
+                        qty = _qty(scale * weight * sleeve_cash / quote)
+                        if qty <= 0:
+                            dropped[sym] = SKIP_QTY_ZERO
+                            continue
+                        cost = qty * quote
+                        need = cost * (1.0 + SHORT_COLLATERAL_CUSHION)
+                        avail = cash_now - ft_reserve
+                        if not (math.isfinite(budget[sid]) and cost <= budget[sid] + 1e-9):
+                            dropped[sym] = SKIP_SLEEVE_CASH
+                            continue
+                        if not math.isfinite(cap) or not math.isfinite(gross_now):
+                            dropped[sym] = SKIP_GROSS_UNKNOWN
+                            continue
+                        if gross_now + cost > cap + 1e-9:
+                            dropped[sym] = SKIP_GROSS_CAP
+                            continue
+                        if not (math.isfinite(avail) and need <= avail):
+                            dropped[sym] = SKIP_ACCOUNT_CASH
+                            continue
+                        if not (math.isfinite(reserve_cash) and avail - need >= reserve_cash):
+                            dropped[sym] = SKIP_MAIN_CASH_RESERVE
+                            continue
+                        row = rows.get(sym) or {}
+                        ctx = _entry_context(row, sl, leg, by_sym.get(sym, {}), weight=weight, scale=scale,
+                                             quote=quote, decided_at=decided, macro_dto=macro_dto)
+                        base = {"symbol": sym, "side": "buy", "qty": qty, "weight": weight, "quote": quote}
+                        try:
+                            res = await _send(sl, sym, "buy", qty, quote, ctx)
+                            _note(sl, base, res.status.value, res.error_message)
+                            filled, fpx, status = _fill(res, quote)
+                            has_fill = math.isfinite(filled) and filled > 0
+                            if status in _OK_STATUSES or has_fill:
+                                spent = max(cost, (filled if has_fill else 0.0) * fpx)
+                                spent = spent if math.isfinite(spent) else float("inf")
+                                cash_now -= spent
+                                budget[sid] -= spent
+                                gross_now += spent
+                                accepted.append(sym)
+                            else:
+                                dropped[sym] = _gate_reason(res)
+                        except _Deferred:
+                            # The deadline ran out waiting for this order's rate slot:
+                            # it and the rest of the arm's legs are deferred.
+                            _stop_rest(legs, SKIP_DEFERRED)
+                            break
+                        except KillSwitchActiveError as exc:
+                            logger.critical("rule-arm sleeves %s: kill switch active (%s)", sid, exc)
+                            _note(sl, base, "kill_switch", str(exc))
+                            halted["on"] = True
+                            dropped[sym] = SKIP_KILL_SWITCH
+                        except Exception as exc:  # noqa: BLE001 - one order never stops the rest
+                            logger.error("rule-arm sleeves %s %s: buy failed: %s", sid, sym, exc)
+                            _note(sl, base, "error", str(exc))
+                            dropped[sym] = SKIP_ORDER_ERROR
+                finally:
+                    # Counted even when the walk was cut short: every leg the
+                    # planner wanted, accepted or not (the capacity share's base).
+                    ev["attempted"] = len(set(accepted) | set(dropped) | stopped)
+                    # Why each candidate opened nothing: its reason when the walk
+                    # passed it (the rest from the last plan), every drop, and the
+                    # planner's symbol-less counts (duplicates, bad rows).
+                    if plan is not None and plan.error is None:
+                        _fix(plan, None)
+                        decs = plan.decisions.get(sl.arm) or {}
+                        for r, n in (plan.skipped.get(sl.arm) or {}).items():
+                            extra = n - sum(1 for w in decs.values() if w == r)
+                            sl.skip(r, max(0, extra))
+                    for r in list(fixed.values()) + list(dropped.values()):
+                        sl.skip(r)
+        finally:
+            # The capacity log, flushed even when the loop above was cut short
+            # (deadline, stop, an unexpected error): behind may_persist, never
+            # on a dry run. One cycle_ran row per evaluated run sleeve plus a
+            # row per capacity reason with a non-zero count.
+            if not dry_run and evaluated and _may_persist():
+                at_iso = _wall_now().isoformat()
+                cap_rows: List[Dict[str, Any]] = []
+                for sid in order:
+                    if sid not in evaluated:
+                        continue
+                    cap_rows.append({"session_date": session.isoformat(), "strategy_id": sid,
+                                     "reason": CYCLE_RAN_REASON, "count": 0,
+                                     "attempted": int(evaluated[sid]["attempted"]),
+                                     "entry_reason": evaluated[sid]["entry_reason"],
+                                     "cycle_id": cycle_id, "recorded_at": at_iso})
+                    for r, n in sorted(sleeves[sid].skips.items()):
+                        if r in CAPACITY_REASONS and n > 0:
+                            cap_rows.append({"session_date": session.isoformat(), "strategy_id": sid,
+                                             "reason": r, "count": int(n), "cycle_id": cycle_id,
+                                             "recorded_at": at_iso})
+                try:
+                    await asyncio.to_thread(_append_jsonl, state_dir / CAPACITY_FILENAME, cap_rows)
+                except Exception as exc:  # noqa: BLE001 -- flagging never blocks the cycle
+                    logger.warning("rule-arm sleeves: capacity log not written (%s)", exc)
 
         report.ran = True
         _fill_report(report, sleeves, order)
