@@ -103,6 +103,13 @@ class OrderIntent:
     # sell-without-a-position is rejected as before. Not part of
     # make_client_order_id.
     allow_short: bool = False
+    # A/B/C rule-testing arm tag (execution/rule_arm_ids.py, e.g.
+    # ``"s2_atr_stop:B"``). Metadata only, like ``decision_context``: it is
+    # never read by sizing, the risk gate, OrderManager or
+    # ``make_client_order_id``, so it cannot change an order or its id.
+    # FMPPaperBroker forwards it to ``apply_fill`` so the paper order,
+    # position, entry snapshot and closed trade carry it. ``None`` = untagged.
+    experiment_arm: Optional[str] = None
 
 
 @dataclass

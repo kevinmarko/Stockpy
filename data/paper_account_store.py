@@ -2280,8 +2280,8 @@ class PaperAccountStore:
           * ``settings.PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES`` (default:
             'Manual Trade', 'Delta Hedge', 'untagged') -- kept as an extra
             deny list for backward compatibility;
-          * forward-test sleeves and signal-module sleeves -- their own
-            strategies' outcomes;
+          * forward-test sleeves, signal-module sleeves and rule-study arms --
+            their own strategies' outcomes;
           * any strategy id not in the ``MODEL_TRADE_STRATEGIES`` allowlist;
           * a trade the operator ruled out (``EXCLUDED_TRADES``), matched on
             the paper ``trade_id`` when it is known, else on
@@ -2315,6 +2315,12 @@ class PaperAccountStore:
 
         if is_module_sleeve_strategy(sid):
             return f"excluded: strategy_id {sid!r} is a signal-module sleeve"
+        # A/B/C rule-study arms (execution/rule_arm_ids.py): an alternative exit
+        # rule's own outcomes, never model outcomes for the Kelly ledger.
+        from execution.rule_arm_ids import is_rule_arm_strategy
+
+        if is_rule_arm_strategy(sid):
+            return "excluded: rule-arm paper trade: isolated from the Kelly ledger"
         if not is_model_strategy(pos.strategy_id):
             return f"excluded: strategy_id {sid!r} is not in the MODEL_TRADE_STRATEGIES allowlist"
         ruled_out = excluded_trade_reason(

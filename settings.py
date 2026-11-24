@@ -385,6 +385,29 @@ class Settings(BaseSettings):
             "each cycle, so they get the account's cash first."
         ),
     )
+    RULE_ARMS_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Run the pre-registered rule studies in execution/rule_studies.py "
+            "(execution/rule_arms.py): each study arm, strategy_id "
+            "'rulearm/<study>/<arm>', mirrors every new main_pipeline paper entry "
+            "with the same quantity in the same session and differs from the live "
+            "pipeline (arm A) in one exit rule only, so paired per-entry returns "
+            "measure that rule. Paper only, same gates as main_pipeline. Arm trades "
+            "never count toward the feature freeze, never reach transactions_store "
+            "(Kelly) and never enter main_pipeline's risk context."
+        ),
+    )
+    RULE_ARM_MAX_ACCOUNT_FRACTION: float = Field(
+        default=0.15,
+        gt=0.0,
+        le=1.0,
+        description=(
+            "Ceiling on all rule-study arms' combined gross position value as a "
+            "fraction of paper account equity. A mirrored entry that would pass it "
+            "is skipped (and reported as an unpaired entry); exits always run."
+        ),
+    )
     PAPER_PIPELINE_PROBE_WEIGHT: float = Field(
         default=0.0,
         ge=0.0,
