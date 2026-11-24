@@ -381,7 +381,10 @@ CLOSE_PENDING_GRACE_SESSIONS = 3
 #: Calendar days of stored bars loaded before the start (covers the beta window).
 _BARS_PRE_START_DAYS = 260
 #: The leg key that marks a paper-sleeve position (its real entry fees, in
-#: dollars). Shadow legs never carry it, so their book is unchanged.
+#: dollars). Shadow legs never carry it, so their book is unchanged. An open
+#: sleeve leg whose fees are unknown (None) is not dropped: its cost is the
+#: cost model's entry + exit estimate, as for a shadow leg, and the book
+#: flags it ``fees_estimated`` (counted per arm, never a silent 0).
 SLEEVE_ENTRY_FEES_KEY = "sleeve_entry_fees"
 
 
@@ -702,7 +705,7 @@ def _leg_book(
     ``mtm`` is True for a leg marked at ``last_day``'s close (open, or exits
     today)."""
     out: Dict[str, Any] = {"values": {}, "span": [], "dropped": set(), "spy_dropped": set(),
-                           "pending": False, "unmeasured": None, "mtm": False}
+                           "pending": False, "unmeasured": None, "mtm": False, "fees_estimated": False}
     w, p0, e = _weight(leg), _finite(leg.get("source_entry_price")), _leg_day(leg)
     status = leg.get("status")
     if status not in ("open", "closed"):
@@ -729,13 +732,15 @@ def _leg_book(
     if not closed_real:
         out["mtm"] = True
         mark = sym.get(last_day)
-        if SLEEVE_ENTRY_FEES_KEY in leg and status == "open":
+        fees = _finite(leg.get(SLEEVE_ENTRY_FEES_KEY)) if SLEEVE_ENTRY_FEES_KEY in leg else None
+        if SLEEVE_ENTRY_FEES_KEY in leg and status == "open" and (fees is None or fees < 0):
+            # The real fees are unknown (unreadable store, a DB without the
+            # column): never permanently unmeasurable, which would freeze the
+            # arm with no sleeve check. Estimate both sides like a shadow leg.
+            out["fees_estimated"] = True
+        if SLEEVE_ENTRY_FEES_KEY in leg and status == "open" and not out["fees_estimated"]:
             # A paper-sleeve position: its entry fees were really paid (from the
             # store), only the exit cost is the cost model's estimate.
-            fees = _finite(leg.get(SLEEVE_ENTRY_FEES_KEY))
-            if fees is None or fees < 0:
-                out["unmeasured"] = "open position's entry fees unknown"
-                return out
             if mark is not None:
                 cost = _sleeve_open_cost(p0, mark, leg.get("qty"), leg.get("market_cap"), fees)
                 if cost is None:
@@ -815,7 +820,8 @@ def _book_records(
         w = _weight(leg)
         if last_day is None:
             book = {"values": {}, "span": [], "dropped": set(), "spy_dropped": set(),
-                    "pending": False, "unmeasured": "no completed session", "mtm": False}
+                    "pending": False, "unmeasured": "no completed session", "mtm": False,
+                    "fees_estimated": False}
         elif w is None:
             book = _leg_book(leg, sym, spy, 1.0 if beta is None else beta, cal, pos, last_day)
         else:
@@ -1363,7 +1369,7 @@ def sleeve_legs_from_rows(
     fill, ``net_ret`` = realized P&L, net of every fee, over the entry
     notional) and one per open position (its average fill, entry time and the
     entry fees really paid, ``SLEEVE_ENTRY_FEES_KEY``; None when unknown, and
-    the leg is then unmeasured). ``notional`` is the entry notional; the read
+    the book then estimates its entry cost with the cost model and flags it). ``notional`` is the entry notional; the read
     sets ``weight`` = notional / ``RULE_ARM_SLEEVE_CASH``. Shorts are not
     sleeve legs (status says so; the book leaves them unmeasured).
 
@@ -1724,6 +1730,7 @@ def build_sleeve_read(
             "open": sum(1 for r in rs if r["book"]["mtm"]),
             "closed": sum(1 for r in rs if not r["book"]["mtm"]),
             "legs_unmeasured": sum(1 for r in rs if r["book"]["unmeasured"]),
+            "legs_entry_fees_estimated": sum(1 for r in rs if r["book"].get("fees_estimated")),
             "legs_without_entry_time": no_time[arm],
             "legs_pending": sum(1 for r in rs if r["book"]["pending"]),
             "beta_fallback": sum(1 for r in rs if r["beta_fallback"]),
@@ -2107,8 +2114,9 @@ def _load_real_closes(rows: Any = _NOT_GIVEN) -> Optional[List[Mapping[str, Any]
 
 def _open_entry_fees(store: Any, ids: List[str]) -> Dict[Tuple[str, str], Optional[float]]:
     """``{(strategy_id, SYMBOL): entry fees still on the open qty}`` from
-    ``paper_positions`` (database only). A DB without the column gives {}:
-    every open sleeve leg's fees are then unknown (unmeasured, never 0)."""
+    ``paper_positions`` (database only). A DB without the column gives {}
+    (logged): every open sleeve leg's fees are then unknown, never 0, and the
+    book estimates them with the cost model (``fees_estimated``)."""
     from sqlalchemy import inspect as sa_inspect
 
     from data.paper_account_store import PaperPosition
@@ -2118,6 +2126,8 @@ def _open_entry_fees(store: Any, ids: List[str]) -> Dict[Tuple[str, str], Option
     if not ids or not insp.has_table("paper_positions"):
         return {}
     if "entry_fees" not in {c["name"] for c in insp.get_columns("paper_positions")}:
+        logger.warning("rule study: paper_positions has no entry_fees column; open sleeve legs' "
+                       "entry costs are estimated by the cost model.")
         return {}
     with session_scope(store.Session) as session:
         rows = (session.query(PaperPosition.strategy_id, PaperPosition.symbol, PaperPosition.entry_fees)
