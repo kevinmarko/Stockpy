@@ -536,17 +536,109 @@ def test_entry_legs_respect_may_persist(tmp_path, entry_pause):
     assert st.read_frame().empty
 
 
-def test_entry_legs_gate_checked_per_write(tmp_path, entry_pause):
+@pytest.mark.parametrize("allowed", [0, 1, 2, 5])
+def test_entry_legs_are_all_or_nothing_across_arms(tmp_path, entry_pause, monkeypatch, allowed):
+    # may_persist flips False after `allowed` calls: the study's legs for this
+    # cycle land for every arm or for none, never for some arms only.
     st = _store(tmp_path)
     calls = []
 
     def may():
         calls.append(1)
-        return len(calls) <= 2  # two arms' writes, then the cycle is abandoned
+        return len(calls) <= allowed
 
-    s = _run3(st, _ec(_cand3("AAA")), may=may)
-    assert s["persist_blocked"] is True and s["opened"] == 2
-    assert sorted(_s3(st)["arm"]) == ["A", "B"]
+    s = _run3(st, _ec(_cand3("AAA"), _cand3("BBB", sector="Health")), may=may)
+    legs = _s3(st)
+    assert len(legs) in (0, 12)
+    if len(legs):
+        assert sorted(set(legs["arm"])) == list(S3.arm_ids)
+    else:
+        assert s["persist_blocked"] is True and s["opened"] == 0
+
+
+def test_entry_legs_are_one_store_write(tmp_path, entry_pause, monkeypatch):
+    st = _store(tmp_path)
+    calls = []
+    real = st.open_legs
+
+    def spy(legs, **kw):
+        legs = list(legs)
+        calls.append(sorted({leg["arm"] for leg in legs}))
+        return real(legs, **kw)
+
+    monkeypatch.setattr(st, "open_legs", spy)
+    gates = []
+    s = _run3(st, _ec(_cand3("AAA"), _cand3("BBB", "skipped", "runup_20d_above_max", ew=None,
+                                            kelly_target=0.03, roc_20=0.3)),
+              may=lambda: gates.append(1) or True)
+    assert calls == [list(S3.arm_ids)] and len(gates) == 1
+    arms = s["studies"]["s3_entry_rules"]["entry"]["arms"]
+    assert {a: v["opened"] for a, v in arms.items()} == {"A": 1, "B": 1, "C": 2, "D": 1, "E": 1, "F": 1}
+    # Re-running the cycle inserts nothing and every arm reports 0 opened.
+    s = _run3(st, _ec(_cand3("AAA"), _cand3("BBB", "skipped", "runup_20d_above_max", ew=None,
+                                            kelly_target=0.03, roc_20=0.3)))
+    assert s["opened"] == 0
+    assert all(v["opened"] == 0 for v in s["studies"]["s3_entry_rules"]["entry"]["arms"].values())
+
+
+def _stop_arm_leg(st, arm, sym, when):
+    legs = _s3(st)
+    leg_id = int(legs[(legs["arm"] == arm) & (legs["symbol"] == sym)]["id"].iloc[0])
+    st.close_leg(leg_id, exit_ts=when, exit_price=90.0, close_reason="stop_atr", exit_cycle_id="x",
+                 gross_ret=-0.1, net_ret=-0.1, holding_days=0.1)
+
+
+def test_arm_own_stop_blocks_reentry_through_the_live_cooldown_window(tmp_path, entry_pause):
+    # X is run-up-skipped live, so only arm C holds it: no live stop record exists.
+    st = _store(tmp_path)
+    x = lambda: _cand3("X", "skipped", "runup_20d_above_max", ew=None, kelly_target=0.02, roc_20=0.3)  # noqa: E731
+    _run3(st, _ec(x()))
+    assert sorted(_s3(st)["arm"]) == ["C"]
+    _stop_arm_leg(st, "C", "X", T3 + timedelta(minutes=30))
+    # Cooldown 5 days: a stop on ET day D blocks re-entry through D + 5.
+    cfg = SimpleNamespace(**{**vars(LIVE3), "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS": 5})
+    for days in (0, 1, 5):
+        now = T3 + timedelta(days=days, hours=1)
+        s = _run(st, FakePaperStore(), _df(("X", "BUY", 100.0, 2.0)), now=now, settings_obj=cfg,
+                 studies=[S3], entry_candidates=_ec(x(), decided=now, cycle=f"c{days}"))
+        arms = s["studies"]["s3_entry_rules"]["entry"]["arms"]
+        assert arms["C"]["planned"] == 0 and arms["C"]["skipped"] == {"stop_reentry_cooldown": 1}, days
+    now = T3 + timedelta(days=6, hours=1)
+    s = _run(st, FakePaperStore(), _df(("X", "BUY", 100.0, 2.0)), now=now, settings_obj=cfg,
+             studies=[S3], entry_candidates=_ec(x(), decided=now, cycle="c6"))
+    assert s["studies"]["s3_entry_rules"]["entry"]["arms"]["C"]["planned"] == 1
+
+
+@pytest.mark.parametrize("override", [{"PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS": 0},
+                                      {"PAPER_PIPELINE_ATR_STOP_MULTIPLE": 0.0}])
+def test_no_arm_cooldown_when_the_live_cooldown_is_off(tmp_path, entry_pause, override):
+    st = _store(tmp_path)
+    x = lambda: _cand3("X", "skipped", "runup_20d_above_max", ew=None, kelly_target=0.02, roc_20=0.3)  # noqa: E731
+    _run3(st, _ec(x()))
+    _stop_arm_leg(st, "C", "X", T3 + timedelta(minutes=30))
+    cfg = SimpleNamespace(**{**vars(LIVE3), "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS": 5, **override})
+    now = T3 + timedelta(hours=2)
+    s = _run(st, FakePaperStore(), _df(("X", "BUY", 100.0, 2.0)), now=now, settings_obj=cfg,
+             studies=[S3], entry_candidates=_ec(x(), decided=now, cycle="c2"))
+    assert s["studies"]["s3_entry_rules"]["entry"]["arms"]["C"]["planned"] == 1
+
+
+def test_arm_cooldown_is_per_arm_and_ignores_signal_exits(tmp_path, entry_pause):
+    st = _store(tmp_path)
+    _run3(st, _ec(_cand3("X")))  # every arm holds X
+    legs = _s3(st)
+    for _, leg in legs.iterrows():
+        reason = "stop_atr" if leg["arm"] == "B" else "signal_sell"
+        st.close_leg(int(leg["id"]), exit_ts=T3 + timedelta(minutes=30), exit_price=95.0,
+                     close_reason=reason, exit_cycle_id="x", gross_ret=-0.05, net_ret=-0.05,
+                     holding_days=0.1)
+    cfg = SimpleNamespace(**{**vars(LIVE3), "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS": 5})
+    now = T3 + timedelta(hours=2)
+    s = _run(st, FakePaperStore(), _df(("X", "BUY", 100.0, 2.0)), now=now, settings_obj=cfg,
+             studies=[S3], entry_candidates=_ec(_cand3("X"), decided=now, cycle="c2"))
+    arms = s["studies"]["s3_entry_rules"]["entry"]["arms"]
+    assert arms["B"]["skipped"] == {"stop_reentry_cooldown": 1}
+    assert all(arms[a]["planned"] == 1 for a in "ACDEF")
 
 
 def test_entry_legs_need_the_market_open(tmp_path, entry_pause):

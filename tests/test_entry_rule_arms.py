@@ -452,3 +452,75 @@ def test_varied_reasons_match_paper_entry_rules():
     assert era.RUNUP_REASONS == {r.SKIP_RUNUP_ABOVE_MAX, r.SKIP_RUNUP_UNAVAILABLE}
     assert era.CAP_REASONS == {r.SKIP_DAILY_ENTRY_CAP, r.SKIP_SECTOR_CAP}
     assert era.ENTRY_COUNT_UNAVAILABLE == r.SKIP_ENTRY_COUNT_UNAVAILABLE
+
+
+def test_cooldown_constants_match_their_sources():
+    from execution import rule_shadow
+    from execution.trade_context import STOP_ATR_CLOSE_REASON
+
+    assert era.STOP_ATR_CLOSE_REASON == STOP_ATR_CLOSE_REASON == rule_shadow.STOP_ATR_CLOSE_REASON
+    # The live loop's cooldown skip string (main_orchestrator / rule_cooldown verdict).
+    import inspect
+
+    import main_orchestrator
+    assert f'"{era.SKIP_STOP_REENTRY_COOLDOWN}"' in inspect.getsource(main_orchestrator._execute_broker_orders)
+
+
+# ---------------------------------------------------------------------------
+# The arm's own stop re-entry cooldown
+# ---------------------------------------------------------------------------
+
+def test_arm_own_cooldown_skips_only_in_that_arm():
+    states = {**_states(), "C": era.ArmState(frozenset(), 0, frozenset({"X"}))}
+    plan = _plan([_cand("X"), _cand("Y", sector="Health")], states)
+    assert plan.decisions["C"]["X"] == "stop_reentry_cooldown"
+    assert plan.entered("C") == ["Y"]
+    assert plan.entered("A") == ["X", "Y"]
+
+
+def test_arm_cooldown_spends_no_cap_slot():
+    cands = [_cand("X", sector="S1"), _cand("Y", sector="S2"), _cand("Z", sector="S3"), _cand("W", sector="S4")]
+    states = {**_states(), "A": era.ArmState(frozenset(), 0, frozenset({"X"}))}
+    plan = _plan(cands, states)
+    assert plan.entered("A") == ["Y", "Z", "W"]
+
+
+def test_arm_cooldown_applies_to_names_taken_live_too():
+    # The arm stopped out of X on its own leg; live never held X (cap-skipped
+    # earlier), now takes it. Arm B must not re-buy inside its cooldown.
+    states = {**_states(), "B": era.ArmState(frozenset(), 0, frozenset({"X"}))}
+    plan = _plan([_cand("X")], states)
+    assert plan.decisions["B"]["X"] == "stop_reentry_cooldown"
+
+
+def test_arm_states_cooldown_from_own_stopped_legs_in_window():
+    from execution.paper_entry_rules import cooldown_since_utc
+    from shared.market_hours import et_session_date
+
+    def leg(arm, sym, reason, exit_day, status="closed"):
+        return {"study_id": "s3_entry_rules", "arm": arm, "symbol": sym, "status": status,
+                "source_entry_ts": pd.Timestamp(datetime(2026, 11, 20, 15, tzinfo=timezone.utc)),
+                "close_reason": reason,
+                "exit_ts": (pd.Timestamp(datetime(2026, 11, exit_day, 15, tzinfo=timezone.utc))
+                            if exit_day else pd.NaT)}
+
+    all_legs = pd.DataFrame([
+        leg("B", "in", "stop_atr", 24),           # inside a 5-day window from 11-25
+        leg("B", "old", "stop_atr", 19),          # before the window
+        leg("B", "sig", "signal_sell", 24),       # not a stop
+        leg("C", "cx", "stop_atr", 25),
+        leg("A", "op", None, None, status="open"),
+        {**leg("B", "s2", "stop_atr", 24), "study_id": "s2_atr_stop"},
+    ])
+    since = cooldown_since_utc(DECIDED, 5)  # start of ET 11-20
+    st = era.arm_states_from_legs(S3, all_legs[all_legs["status"] == "open"], all_legs,
+                                  session_date=et_session_date(DECIDED), cooldown_since=since)
+    assert st["B"].cooldown_symbols == frozenset({"IN"})
+    assert st["C"].cooldown_symbols == frozenset({"CX"})
+    assert st["A"].cooldown_symbols == frozenset()
+    since1 = cooldown_since_utc(DECIDED, 1)  # start of ET 11-24
+    st = era.arm_states_from_legs(S3, None, all_legs, session_date=et_session_date(DECIDED),
+                                  cooldown_since=since1)
+    assert st["B"].cooldown_symbols == frozenset({"IN"})
+    none = era.arm_states_from_legs(S3, None, all_legs, session_date=et_session_date(DECIDED))
+    assert all(v.cooldown_symbols == frozenset() for v in none.values())

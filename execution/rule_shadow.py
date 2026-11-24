@@ -349,6 +349,24 @@ def _live_regime_floor(study: Any, settings_obj: Any) -> float:
     return v if math.isfinite(v) else control
 
 
+def _stop_cooldown_since(now_utc: datetime, settings_obj: Any) -> Optional[datetime]:
+    """Start (naive UTC) of the live stop re-entry cooldown window, or None
+    when the live cooldown is off. Same rule as main_orchestrator: the
+    cooldown applies only while the ATR stop is on, and a stop on ET day D
+    blocks re-entry through D + N (``paper_entry_rules.cooldown_since_utc``).
+    An unreadable setting fails closed to the registered default window."""
+    from execution.paper_entry_rules import cooldown_since_utc
+
+    try:
+        atr = float(_setting(settings_obj, "PAPER_PIPELINE_ATR_STOP_MULTIPLE") or 0.0)
+        days = int(_setting(settings_obj, "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS") or 0)
+    except (TypeError, ValueError):
+        atr, days = 1.0, 5
+    if not (atr > 0) or days <= 0:
+        return None
+    return cooldown_since_utc(now_utc, days)
+
+
 def _open_entry_study_legs(
     study: Any,
     info: Dict[str, Any],
@@ -408,6 +426,7 @@ def _open_entry_study_legs(
                 pre_study.append(sym)
         states = arm_states_from_legs(
             study, open_before, all_legs, session_date=_et_date(now_utc), exclude_source_ts=decided,
+            cooldown_since=_stop_cooldown_since(now_utc, settings_obj),
         )
         plan = plan_entry_arm_legs(
             study, cands, states, decided_at=decided,
@@ -420,16 +439,33 @@ def _open_entry_study_legs(
             entry["error"] = plan.error
             return
         for arm in study.arm_ids:
-            legs = [leg for leg in plan.legs if leg["arm"] == arm]
-            arm_info = {"planned": len(legs), "opened": 0, "skipped": dict(plan.skipped.get(arm, {}))}
-            entry["arms"][arm] = arm_info
-            if not legs:
-                continue
-            gate()
-            n = int(store.open_legs(legs, opened_at=now_utc, opened_cycle_id=cycle) or 0)
-            arm_info["opened"] = n
-            info["opened"] += n
-            summary["opened"] += n
+            planned = sum(1 for leg in plan.legs if leg["arm"] == arm)
+            entry["arms"][arm] = {"planned": planned, "opened": 0, "skipped": dict(plan.skipped.get(arm, {}))}
+        if not plan.legs:
+            return
+        # ONE gate check and ONE insert for every arm: an abandon between
+        # per-arm writes would leave some arms with this cycle's legs and the
+        # others without, breaking the pairing for the session.
+        gate()
+        n = int(store.open_legs(plan.legs, opened_at=now_utc, opened_cycle_id=cycle) or 0)
+        info["opened"] += n
+        summary["opened"] += n
+        # Per-arm counts: the planned legs whose key was not in the ledger
+        # read this cycle (insert-or-ignore skips those).
+        existing = set()
+        if all_legs is not None and len(all_legs):
+            st_rows = all_legs[all_legs["study_id"].astype(str) == str(study.study_id)]
+            for r in st_rows[["arm", "symbol", "source_entry_ts"]].itertuples(index=False):
+                ts = _utc(r.source_entry_ts)
+                if ts is not None:
+                    existing.add((str(r.arm), str(r.symbol).upper(), ts))
+        for leg in plan.legs:
+            if (leg["arm"], leg["symbol"], _utc(leg["source_entry_ts"])) not in existing:
+                entry["arms"][leg["arm"]]["opened"] += 1
+        if sum(a["opened"] for a in entry["arms"].values()) != n:
+            # A concurrent writer inserted some: the total is the store's count.
+            logger.info("Rule shadow %s: per-arm opened counts are estimates this cycle (%d inserted).",
+                        study.study_id, n)
     except _PersistBlocked:
         raise
     except Exception as exc:  # noqa: BLE001 -- this study opens nothing more; the cycle goes on

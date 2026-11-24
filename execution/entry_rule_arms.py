@@ -17,7 +17,15 @@ that order and each one is decided in the live chain's order:
    withheld, sleeve-short cash, ...) opens no leg in ANY arm: counted as
    ``live:<reason>``. The arms vary only the last two rules of the live chain
    (run-up, then caps), so a candidate the live loop stopped at one of those
-   already passed every shared rule before it.
+   already passed every shared rule before it. On top of the live cooldown,
+   each arm keeps its OWN stop re-entry cooldown: a symbol whose leg in that
+   arm closed on the ATR stop inside the live
+   ``PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS`` window (counted like the live
+   rule, from the start of the ET day N days back) is skipped as
+   ``stop_reentry_cooldown`` in that arm (:attr:`ArmState.cooldown_symbols`).
+   An arm-only leg has no live stop record, so without this an arm would
+   re-buy its own stopped name the next cycle. For arm A it is redundant
+   with the live cooldown when A agrees with live.
 2. **Run-up** (:func:`execution.paper_entry_rules.runup_reason`) at the arm's
    ``max_runup_20d`` on the recorded ``roc_20``; an arm with the cap off
    ignores it. An unmeasured ``roc_20`` withholds (the live rule fails closed).
@@ -41,8 +49,13 @@ that order and each one is decided in the live chain's order:
 **Weight.** The recorded ``effective_weight`` (the weight the live order was
 sized at); for a candidate the live loop withheld before sizing, the raw
 ``kelly_target`` when it is finite and > 0 (the live loop sizes such a BUY at
-exactly its Kelly Target). A zero-Kelly candidate withheld before sizing would
-have been probe-sized, which the recorder does not keep: no leg
+exactly its Kelly Target), else the in-memory ``would_be_weight`` the live
+loop attaches to a BUY it withheld at run-up or caps
+(``main_orchestrator._would_be_weight``: its Kelly Target, else the paper
+probe weight it would have been sized at). The probe's gross budget is not
+re-simulated for that fallback, so an arm that enters more probe-sized names
+than live did is not held to the gross cap live would have applied. Only a
+candidate with none of the three measured opens no leg
 (``weight_unmeasured``). The arm's regime level rescales it:
 ``weight x max(arm_floor, p) / live_multiplier``, where ``live_multiplier``
 is the recorded ``regime_multiplier`` (else ``max(live_floor, p)``) and ``p``
@@ -97,6 +110,11 @@ SKIP_REGIME_UNAVAILABLE = "regime_unavailable"
 SKIP_ARM_STATE_UNAVAILABLE = "arm_state_unavailable"
 SKIP_MAX_WEIGHT_UNAVAILABLE = "max_position_weight_unavailable"
 SKIP_ERROR = "error"
+#: The live cooldown's own skip string (main_orchestrator / paper_entry_rules).
+SKIP_STOP_REENTRY_COOLDOWN = "stop_reentry_cooldown"
+#: The close_reason the shadow exit loop gives an ATR-stop exit
+#: (execution.rule_shadow.STOP_ATR_CLOSE_REASON; pinned by a test).
+STOP_ATR_CLOSE_REASON = "stop_atr"
 
 ATR_SOURCE_DECISION_ROW = "decision_row"
 ATR_SOURCE_UNAVAILABLE = "unavailable"
@@ -111,10 +129,14 @@ class ArmState:
     ``open_symbols``: symbols with an open leg of this arm (open BEFORE this
     cycle's exits, as the live budget counts positions at cycle start).
     ``entries_today``: legs of this arm opened earlier this ET session (any
-    status)."""
+    status). ``cooldown_symbols``: symbols whose OWN leg in this arm closed on
+    the ATR stop inside the live stop re-entry cooldown window (the arm's
+    analogue of the live ``stop_reentry_cooldown``; an arm-only leg has no
+    live stop record)."""
 
     open_symbols: frozenset = frozenset()
     entries_today: int = 0
+    cooldown_symbols: frozenset = frozenset()
 
 
 @dataclass
@@ -262,6 +284,7 @@ def arm_states_from_legs(
     *,
     session_date: Any,
     exclude_source_ts: Any = None,
+    cooldown_since: Any = None,
 ) -> Dict[str, ArmState]:
     """Per-arm :class:`ArmState` from shadow-ledger frames.
 
@@ -269,8 +292,12 @@ def arm_states_from_legs(
     leg (any status), for the session count. Legs whose ``source_entry_ts``
     equals ``exclude_source_ts`` (this cycle's own decision time) are left
     out, so re-planning the same cycle gives the same legs and the store's
-    insert-or-ignore keeps it idempotent. Raises on unusable frames (the
-    caller fails closed)."""
+    insert-or-ignore keeps it idempotent. ``cooldown_since`` (UTC; None =
+    no cooldown): an arm's legs closed with ``close_reason`` ``stop_atr`` at
+    or after it put their symbol in that arm's ``cooldown_symbols`` -- the
+    live rule's window (``paper_entry_rules.cooldown_since_utc`` against
+    ``paper_closed_trades.exit_ts``). Raises on unusable frames (the caller
+    fails closed)."""
     import pandas as pd
 
     from shared.market_hours import et_session_date
@@ -304,8 +331,22 @@ def arm_states_from_legs(
         }
     else:
         opens = {}
+    cooled: Dict[str, frozenset] = {}
+    since = _utc(cooldown_since)
+    if since is not None and len(a) and {"close_reason", "exit_ts"} <= set(a.columns):
+        exit_ts = pd.to_datetime(a["exit_ts"], utc=True, errors="coerce")
+        stopped = a[(a["close_reason"].astype(str) == STOP_ATR_CLOSE_REASON)
+                    & exit_ts.notna() & (exit_ts >= pd.Timestamp(since))]
+        cooled = {
+            str(arm): frozenset(str(s).upper() for s in grp["symbol"])
+            for arm, grp in stopped.groupby(stopped["arm"].astype(str))
+        }
     for arm in study.arm_ids:
-        out[arm] = ArmState(open_symbols=opens.get(arm, frozenset()), entries_today=int(counts.get(arm, 0)))
+        out[arm] = ArmState(
+            open_symbols=opens.get(arm, frozenset()),
+            entries_today=int(counts.get(arm, 0)),
+            cooldown_symbols=cooled.get(arm, frozenset()),
+        )
     return out
 
 
@@ -322,6 +363,7 @@ def _decide_one(
     *,
     live_floor: float,
     max_position_weight: float,
+    cooldown: frozenset = frozenset(),
 ) -> Tuple[Optional[str], Optional[float], Optional[str]]:
     """``(reason, weight, sector)`` for one candidate in one arm; reason None
     = enter. Pure: the caller spends the budget."""
@@ -339,6 +381,9 @@ def _decide_one(
         return SKIP_BAD_CANDIDATE, None, None
     if sym in open_now:
         return SKIP_ALREADY_OPEN, None, None
+    # The arm's own stop re-entry cooldown (first in the live chain's order).
+    if sym in cooldown:
+        return SKIP_STOP_REENTRY_COOLDOWN, None, None
     # Run-up, at the arm's own cap (off -> ignored).
     if profile.max_runup_20d is not None:
         why = runup_reason({"ROC_20": cand.get("roc_20")}, float(profile.max_runup_20d))
@@ -471,6 +516,7 @@ def plan_entry_arm_legs(
                     why, weight, sector = _decide_one(
                         cand, sym, profile, budget, open_now,
                         live_floor=live_floor, max_position_weight=max_w,
+                        cooldown=frozenset(str(s).upper() for s in state.cooldown_symbols),
                     )
                     if why is not None:
                         _skip(sym, why)
