@@ -5267,7 +5267,7 @@ export interface RuleStudyArmResult {
   p5_arm: number | null;
   p5_control: number | null;
   tail_no_worse: boolean | null;
-  exploratory?: {
+  exploratory: {
     mean_holding_days_arm: number | null;
     mean_holding_days_control: number | null;
     net_per_capital_day_arm: number | null;
@@ -5355,8 +5355,6 @@ export interface EntryDecisionComparison {
   thinned_dates_control: number;
   treated_summary: { mean: number | null; median: number | null };
   control_summary: { mean: number | null; median: number | null };
-  /** Assumption: not emitted by the backend today; rendered when present. */
-  reason?: string | null;
 }
 
 export interface EntryDecisionKellyStrata {

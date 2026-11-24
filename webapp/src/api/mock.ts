@@ -9519,6 +9519,8 @@ const RS_READ_POINT_PROGRESS: RuleStudy["progress"] = {
   read_point_reason: "planned entries and divergent pairs reached",
 };
 
+const RS_FROZEN_PATH = "~/.stockpy_local/output/rule_studies/s2_atr_stop_read.json";
+
 function ruleStudiesPayload(studies: RuleStudy[], error: string | null = null): RuleStudiesResponse {
   return { generated_at: RS_GENERATED_AT, today_et: "2026-11-24", error, studies };
 }
@@ -9528,7 +9530,12 @@ export const MOCK_RULE_STUDIES = {
   collecting: ruleStudiesPayload([s2Study({})]),
   /** Live setting 3.0 != arm A 2.5: no new legs open. */
   paused: ruleStudiesPayload([
-    s2Study({ live_control_value: 3.0, paused: true, pause_reason: "control_setting_changed" }),
+    s2Study({
+      live_control_value: 3.0,
+      paused: true,
+      // The backend's real reason string (execution/rule_studies.py), not the bare prefix.
+      pause_reason: "control_setting_changed:PAPER_PIPELINE_ATR_STOP_MULTIPLE=3.0 != arm A 2.5",
+    }),
   ]),
   /** The live setting cannot be read: fails closed (paused), and the value is null, never 0. */
   paused_unreadable: ruleStudiesPayload([
@@ -9539,7 +9546,7 @@ export const MOCK_RULE_STUDIES = {
     s2Study({
       read_state: "read_point_reached_unfrozen",
       read_state_detail:
-        "Read point reached. The daily rule-evidence report (launchd com.investyo.daily-rule-evidence, or python scripts/rule_study_report.py) freezes the read.",
+        "read point reached (planned entries and divergent pairs reached); not frozen yet: the daily report freezes it (launchd com.investyo.daily-rule-evidence, or python scripts/rule_study_report.py). No results are shown until then.",
       progress: RS_READ_POINT_PROGRESS,
     }),
   ]),
@@ -9547,6 +9554,7 @@ export const MOCK_RULE_STUDIES = {
   frozen: ruleStudiesPayload([
     s2Study({
       read_state: "frozen",
+      read_state_detail: `frozen read of 2027-03-04 ET (${RS_FROZEN_PATH})`,
       progress: RS_READ_POINT_PROGRESS,
       frozen_read: {
         study_id: "s2_atr_stop",
@@ -9570,6 +9578,7 @@ export const MOCK_RULE_STUDIES = {
             p5_arm: -0.061,
             p5_control: -0.074,
             tail_no_worse: true,
+            exploratory: { mean_holding_days_arm: 6.1, mean_holding_days_control: 7.4, net_per_capital_day_arm: 0.0007 },
             row_lost_warning: false,
             verdict: "ADOPT",
             verdict_reason: "lower bound > 0 and 5th-percentile trade no worse than control",
@@ -9588,6 +9597,8 @@ export const MOCK_RULE_STUDIES = {
             p5_arm: -0.088,
             p5_control: -0.074,
             tail_no_worse: false,
+            // Unmeasurable exploratory members are null, never 0.
+            exploratory: { mean_holding_days_arm: 8.9, mean_holding_days_control: 7.4, net_per_capital_day_arm: null },
             row_lost_warning: false,
             verdict: "KEEP",
             verdict_reason:
@@ -9597,11 +9608,56 @@ export const MOCK_RULE_STUDIES = {
       },
     }),
   ]),
-  /** The legs store or the real closes are unreadable: progress is null, never 0. */
+  /** Read point reached but the read cannot be frozen yet (agreement below threshold): no results. */
+  read_pending: ruleStudiesPayload([
+    s2Study({
+      read_state: "read_pending",
+      read_state_detail:
+        "read point reached (planned entries and divergent pairs reached) but the read cannot be frozen yet: shadow agreement unavailable: agreement 86.0% < 90% needed. Once it can, the daily report freezes it (launchd com.investyo.daily-rule-evidence, or python scripts/rule_study_report.py). No results are shown until then.",
+      progress: {
+        ...RS_READ_POINT_PROGRESS,
+        shadow_agreement: {
+          ...RS_READ_POINT_PROGRESS.shadow_agreement!,
+          rate: 0.86,
+          matches: 43,
+          reason: "agreement 86.0% < 90% needed",
+        },
+      },
+    }),
+  ]),
+  /** A frozen file exists but is not a valid read for this study: no results, never a partial verdict. */
+  frozen_unreadable: ruleStudiesPayload([
+    s2Study({
+      read_state: "frozen_unreadable",
+      read_state_detail: `frozen read unreadable (${RS_FROZEN_PATH}: ValueError: no per-arm results in the frozen read); no results shown`,
+      progress: RS_READ_POINT_PROGRESS,
+    }),
+  ]),
+  /** Only the real main_pipeline closes are unreadable: legs are real, agreement rate AND counts are null. */
+  closes_unavailable: ruleStudiesPayload([
+    s2Study({
+      read_state: "data_unavailable",
+      read_state_detail: "real main_pipeline closes unreadable",
+      progress: {
+        ...s2Study({}).progress!,
+        shadow_agreement: {
+          rate: null,
+          matches: null,
+          comparable: null,
+          excluded_non_rule_close: null,
+          pending_today: null,
+          threshold: 0.9,
+          min_comparable: 10,
+          reason: "real main_pipeline closes unreadable",
+        },
+      },
+    }),
+  ]),
+  /** The legs store is unreadable: leg-derived progress is null, never 0. */
   data_unavailable: ruleStudiesPayload([
     s2Study({
       read_state: "data_unavailable",
-      read_state_detail: "rule-study legs store unreadable: OperationalError: database is locked",
+      read_state_detail: "shadow legs unreadable: OperationalError: database is locked",
       progress: {
         entries: null,
         legs_per_arm: null,
@@ -9703,7 +9759,6 @@ const ED_NULL_CMP = edCmp({
   thinned_dates_control: 9,
   treated_summary: { mean: null, median: null },
   control_summary: { mean: 0.011, median: 0.009 },
-  reason: "no resolved returns in the skipped group yet",
 });
 
 const ED_S1_REGISTERED = {

@@ -31,7 +31,6 @@ function pct(v: number | null | undefined, signed = true): string {
 }
 
 function cmpReason(c: EntryDecisionComparison): string {
-  if (c.reason) return c.reason;
   if (c.n_thinned_treated < 1 || c.n_thinned_control < 1) return "no resolved returns in one of the two groups";
   return "difference or standard error not estimable";
 }

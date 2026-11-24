@@ -75,7 +75,7 @@ describe("EntryDecisionPanel", () => {
     renderPanel();
     const grp = await screen.findByTestId("entry-decision-group-reason=cooldown");
     const h10 = within(grp).getByTestId("entry-decision-h-reason=cooldown-10");
-    expect(within(h10).getByText("unavailable: no resolved returns in the skipped group yet")).toBeInTheDocument();
+    expect(within(h10).getByText("unavailable: no resolved returns in one of the two groups")).toBeInTheDocument();
     expect(within(h10).queryByText(/0\.00%/)).not.toBeInTheDocument();
     expect(within(h10).getByText("3 / 118")).toBeInTheDocument(); // raw n still shown
     expect(within(h10).getByText("0 / 40")).toBeInTheDocument(); // thinned n: a real measured 0

@@ -63,7 +63,7 @@ describe("RuleStudiesPanel", () => {
     const card = await screen.findByTestId(`rule-study-${ID}`);
     expect(within(card).getByTestId(`rule-study-state-${ID}`)).toHaveTextContent("Read point reached, not frozen");
     const none = within(card).getByTestId(`rule-study-noresults-${ID}`);
-    expect(none).toHaveTextContent("freezes the read");
+    expect(none).toHaveTextContent("the daily report freezes it");
     expect(none).toHaveTextContent("No results until the read is frozen.");
     expect(within(card).getByText("94.0% of 50 comparable closes, needs 90%")).toBeInTheDocument();
     expect(within(card).queryByTestId(`rule-study-verdicts-${ID}`)).not.toBeInTheDocument();
@@ -94,7 +94,7 @@ describe("RuleStudiesPanel", () => {
     const card = await screen.findByTestId(`rule-study-${ID}`);
     expect(within(card).getByTestId(`rule-study-state-${ID}`)).toHaveTextContent("Data unavailable");
     const progress = within(card).getByTestId(`rule-study-progress-${ID}`);
-    expect(within(progress).getAllByText(/unavailable: rule-study legs store unreadable/).length).toBeGreaterThanOrEqual(3);
+    expect(within(progress).getAllByText(/unavailable: shadow legs unreadable/).length).toBeGreaterThanOrEqual(3);
     expect(within(progress).queryByText(/\b0 of\b/)).not.toBeInTheDocument();
     // only the date-derived weeks bar survives unreadable legs (the backend still knows the date)
     const bars = within(progress).queryAllByRole("progressbar");
@@ -103,6 +103,41 @@ describe("RuleStudiesPanel", () => {
     expect(within(card).getByTestId(`rule-study-rowlost-${ID}`)).toHaveTextContent("unavailable");
     expect(within(card).queryByTestId(`rule-study-verdicts-${ID}`)).not.toBeInTheDocument();
     expect(within(card).getByTestId(`rule-study-noresults-${ID}`)).toHaveTextContent("No results until the read is frozen.");
+  });
+
+  it("paused with the backend's real reason string: the banner is built from the values, not the raw string", async () => {
+    renderPanel(MOCK_RULE_STUDIES.paused);
+    const banner = await screen.findByTestId(`rule-study-pause-${ID}`);
+    expect(banner).not.toHaveTextContent("control_setting_changed:");
+    expect(banner).toHaveTextContent("Live PAPER_PIPELINE_ATR_STOP_MULTIPLE is 3 but arm A is 2.5.");
+  });
+
+  it("read_pending: shows why the read can't be frozen yet, and NO results", async () => {
+    renderPanel(MOCK_RULE_STUDIES.read_pending);
+    const card = await screen.findByTestId(`rule-study-${ID}`);
+    expect(within(card).getByTestId(`rule-study-state-${ID}`)).toHaveTextContent("Read pending");
+    expect(within(card).getByTestId(`rule-study-noresults-${ID}`)).toHaveTextContent("cannot be frozen yet");
+    expect(within(card).getByText("86.0% of 50 comparable closes, needs 90%")).toBeInTheDocument();
+    expect(within(card).queryByTestId(`rule-study-verdicts-${ID}`)).not.toBeInTheDocument();
+  });
+
+  it("frozen_unreadable: says the file is unreadable and shows no verdicts", async () => {
+    renderPanel(MOCK_RULE_STUDIES.frozen_unreadable);
+    const card = await screen.findByTestId(`rule-study-${ID}`);
+    expect(within(card).getByTestId(`rule-study-noresults-${ID}`)).toHaveTextContent("frozen read unreadable");
+    expect(within(card).queryByTestId(`rule-study-verdicts-${ID}`)).not.toBeInTheDocument();
+    expect(within(card).queryByTestId(`rule-study-recommended-${ID}`)).not.toBeInTheDocument();
+  });
+
+  it("only the real closes unreadable: leg progress stays real, agreement is unavailable (never 0 of 0)", async () => {
+    renderPanel(MOCK_RULE_STUDIES.closes_unavailable);
+    const card = await screen.findByTestId(`rule-study-${ID}`);
+    expect(within(card).getByTestId(`rule-study-state-${ID}`)).toHaveTextContent("Data unavailable");
+    expect(within(card).getByText("7 of 100 planned")).toBeInTheDocument();
+    const ag = within(card).getByTestId(`rule-study-agreement-${ID}`);
+    expect(ag).toHaveTextContent("unavailable: real main_pipeline closes unreadable");
+    expect(ag).not.toHaveTextContent("0 comparable");
+    expect(within(card).queryByTestId(`rule-study-verdicts-${ID}`)).not.toBeInTheDocument();
   });
 
   it("the verdict table appears only when read_state is frozen", async () => {
