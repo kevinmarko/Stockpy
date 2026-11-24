@@ -1,7 +1,7 @@
-import { useState } from "react";
-import { Link } from "react-router";
+import { useEffect, useState } from "react";
+import { Link, useLocation } from "react-router";
 import { api } from "../api/client";
-import type { TunableField, TunablesUpdateResult } from "../api/types";
+import type { RuleStudy, TunableField, TunablesUpdateResult } from "../api/types";
 import { useApi } from "../hooks/useApi";
 import { useMutation } from "../hooks/useMutation";
 import { Button, Notice } from "./ui";
@@ -34,6 +34,37 @@ interface ControlDef {
   format: (v: number) => string;
   /** Read only while another control is on (the stop's re-entry cooldown). */
   dependsOn?: string;
+}
+
+const ATR_KEY = "PAPER_PIPELINE_ATR_STOP_MULTIPLE";
+const RUNUP_KEY = "PAPER_PIPELINE_MAX_RUNUP_20D";
+const ANCHOR_ID = "trade-quality-controls";
+
+/** The note a registered, active rule study puts under the control it reads (null = none). */
+export function studyNote(
+  key: string,
+  studies: RuleStudy[],
+): { kind: "running" | "paused"; text: string } | null {
+  const study = studies.find(
+    (s) => s.status === "active" && s.preregistered?.control_setting === key,
+  );
+  if (!study || !study.preregistered) return null;
+  const { control_arm, arms } = study.preregistered;
+  const armValue = arms[control_arm];
+  if (study.paused) {
+    const live =
+      study.live_control_value === null || study.live_control_value === undefined
+        ? "The live value cannot be read"
+        : `The live value is ${study.live_control_value}`;
+    return {
+      kind: "paused",
+      text: `Study ${study.study_id} is paused. ${live}, arm ${control_arm} is ${armValue}: set it back to ${armValue} to resume. No new legs open; existing legs run to exit.`,
+    };
+  }
+  return {
+    kind: "running",
+    text: `Study ${study.study_id} is running with arm ${control_arm} = ${armValue}. Changing this pauses the study: no new legs open, existing legs run to exit.`,
+  };
 }
 
 const days = (v: number) => `${v} day${v === 1 ? "" : "s"}`;
@@ -129,6 +160,21 @@ const STATUS_STYLE: Record<Status["kind"], { color: string; label: (s: Status) =
 
 export function TradeQualityControlsPanel() {
   const flags = useApi(() => api.getFeatureFlags());
+  // Async wrapper: a missing/throwing client becomes a rejection ("study status
+  // unavailable"), never a crash. Studies only add notes; editing never depends on them.
+  const studies = useApi(async () => api.getRuleStudies());
+  const location = useLocation();
+  useEffect(() => {
+    if (location.hash !== `#${ANCHOR_ID}`) return;
+    // react-router does not scroll to a hash on its own; jsdom lacks scrollIntoView.
+    document.getElementById(ANCHOR_ID)?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+  }, [location.hash]);
+  const studiesUnavailable =
+    studies.error !== null || (studies.data !== null && studies.data.error !== null);
+  const studyList: RuleStudy[] = studies.data?.studies ?? [];
+  // A study whose own card failed (no preregistered block) can't say which control it reads, so
+  // the ATR row warns instead of going silent.
+  const someStudyUnreadable = studyList.some((s) => s.preregistered == null);
   const [pending, setPending] = useState<{ key: string; value: number | boolean } | null>(null);
   const [outcome, setOutcome] = useState<
     { variant: "success" | "info" | "warn"; text: string } | null
@@ -167,6 +213,7 @@ export function TradeQualityControlsPanel() {
 
   return (
     <div
+      id={ANCHOR_ID}
       data-testid="trade-quality-controls"
       style={{
         padding: 20,
@@ -229,9 +276,10 @@ export function TradeQualityControlsPanel() {
                 };
               }
             }
+            const note = studyNote(def.key, studyList);
             return (
+              <div key={def.key} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
               <div
-                key={def.key}
                 data-testid={`trade-quality-row-${def.key}`}
                 style={{
                   display: "flex",
@@ -271,6 +319,26 @@ export function TradeQualityControlsPanel() {
                     </Button>
                   )}
                 </div>
+              </div>
+              {note && (
+                <Notice
+                  variant={note.kind === "paused" ? "warn" : "info"}
+                  data-testid={`trade-quality-study-${note.kind}-${def.key}`}
+                >
+                  {note.text}
+                </Notice>
+              )}
+              {def.key === RUNUP_KEY && (
+                <div data-testid="trade-quality-s1-note" style={{ color: theme.textMuted, fontSize: 12 }}>
+                  Study S1 (entry-decision log) is measuring this rule; see Strategy Report Card →
+                  Rule testing.
+                </div>
+              )}
+              {def.key === ATR_KEY && (studiesUnavailable || (someStudyUnreadable && note == null)) && (
+                <div data-testid="trade-quality-study-unavailable" style={{ color: theme.textMuted, fontSize: 12 }}>
+                  Study status unavailable.
+                </div>
+              )}
               </div>
             );
           })}

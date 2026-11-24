@@ -10,7 +10,7 @@
 import { mockApi, MOCK_META } from "./mock";
 import { ApiError, ForecastBackfillConflictError, JobConflictError, JobsListResponse } from "./types";
 import { readCacheEntry, writeCacheEntryThrottled } from "./offlineCache";
-import type { ForwardTestSnapshot, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
+import type { EntryDecisionsResponse, RuleStudiesResponse, ForwardTestSnapshot, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
   ExplainTickerResponse,
   RetrospectiveTradeRecord,
   BatchRetrospectiveInsightsResponse,
@@ -438,6 +438,11 @@ const liveApi = {
   getPaperOutcomes: (since?: string) =>
     http<PaperOutcomesSnapshot>(
       since ? `/strategy/paper-outcomes?since=${encodeURIComponent(since)}` : "/strategy/paper-outcomes"
+    ),
+  getRuleStudies: () => http<RuleStudiesResponse>("/strategy/rule-studies"),
+  getEntryDecisions: (since?: string) =>
+    http<EntryDecisionsResponse>(
+      since ? `/strategy/entry-decisions?since=${encodeURIComponent(since)}` : "/strategy/entry-decisions"
     ),
   getSignalsRadar: (limit = 10) =>
     http<RadarFeedResponse>(`/signals/radar?limit=${limit}`),

@@ -210,3 +210,5 @@ of this one.
   never changes the decision rule.
 - **Survivorship.** None in the entries: they are live decisions. Delisted
   names would become row_lost, and the report shows them.
+
+Shown in the webapp: Strategy Report Card → Rule testing (read-only).
