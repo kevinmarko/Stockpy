@@ -79,15 +79,22 @@ Applies to whichever agent does the work — Claude Code or Antigravity — with
   that still requires CodeQL or the old workflow checks cannot be met by any push; only the operator
   can remove it (repo Settings → Rules), so say so once and don't retry the merge until they have.
 - **Claude Code enforces the Python half automatically.** `.claude/hooks/verify_targeted_tests.sh`
-  (`PostToolUse`, non-blocking) runs the mapped `tests/test_<module>.py` after every edit to a
-  tracked `.py` file. `.claude/hooks/verify_before_stop.sh` (`Stop`) is the enforcement gate: it
+  (`PostToolUse`, non-blocking) runs the mapped tests after every edit to a tracked `.py` file (or a
+  `.claude/hooks/*.sh`, which maps to `tests/test_hook_verify_cache.py`).
+  `.claude/hooks/verify_before_stop.sh` (`Stop`) is the enforcement gate: it
   blocks ending a turn while a targeted test tied to uncommitted changes is failing, capped at 2
   consecutive blocks per session so a stuck check can't deadlock. Both hooks share
-  `.claude/hooks/_verify_lib.sh`: they map a changed module to `tests/test_<module>.py` plus its
-  `test_<module>_*.py` family and the few tests importing it, skip files already proven passing for
-  a byte-identical working tree (passes only, cached under `$TMPDIR`), and treat an interpreter
-  without the project deps as "hook skipped", never as a failing test (`STOCKPY_HOOK_PYTHON`
-  overrides the interpreter). `/verify` and `/verify-webapp`
+  `.claude/hooks/_verify_lib.sh`. Mapping: tier A is `tests/test_<module>.py` of each changed module
+  (a failure or a timeout blocks); tier B is the changed `tests/test_*.py` files themselves (at most
+  `STOCKPY_STOP_SELF_TEST_MAX`, default 6 per Stop, the rest reported as "not run"), the module's
+  `test_<module>_*.py` family and the few tests importing it (a failure blocks, a timeout is only a
+  note). Tests run in chunks (`STOCKPY_STOP_CHUNK`, default 3) and files already proven passing for a
+  byte-identical working tree are skipped (passes only, cached under `$TMPDIR`, so a retry never
+  repeats finished work). An interpreter without the project deps, or one missing only a package
+  `requirements.txt` declares, is "hook skipped", never a failing test (`STOCKPY_HOOK_PYTHON`
+  overrides the interpreter; probing is bounded by `STOCKPY_VERIFY_PROBE_TIMEOUT` /
+  `STOCKPY_VERIFY_PROBE_BUDGET`, the Stop budget by `STOCKPY_STOP_TEST_BUDGET`). pytest exit 5 ("no
+  tests collected") counts as a pass. `/verify` and `/verify-webapp`
   (`.claude/commands/`) run the fuller gate and the browser check on demand.
   `.claude/hooks/block_env_write.sh` (`PreToolUse` on `Edit|Write`) hard-denies any write to a file
   named exactly `.env`. `.claude/hooks/webapp_typecheck.sh` (`PostToolUse` on `Edit|Write`) runs

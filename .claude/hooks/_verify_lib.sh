@@ -19,7 +19,10 @@
 # Only PASSES are cached; a failing test is never recorded, so it always re-runs and always blocks.
 # Entries also expire after VL_CACHE_TTL seconds (clock/time-dependent tests, venv upgrades). Anything
 # that stops the fingerprint being computed (no HEAD, >300 untracked files, no sha tool, unwritable temp
-# dir) disables caching for that call: the tests simply run. Cache lives under $TMPDIR, never the repo.
+# dir, or an untracked entry whose content cannot be hashed: an unreadable file, a nested git repo, a
+# fifo) disables caching for that call: the tests simply run. Untracked paths are read NUL-separated
+# (`ls-files -z`) and hashed one by one, so no path spelling and no unhashable neighbour can silently
+# truncate the digest. Cache lives under $TMPDIR, never the repo.
 # ---------------------------------------------------------------------------------------------------
 
 # Same selection as before this file existed.
@@ -34,9 +37,22 @@ VL_OUTPUT=""
 VL_RC=0
 VL_EXACT=()
 VL_EXTRA=()
+VL_SELF=()
 python_bin=""
 timeout_bin=""
 VL_PY_TRIED=""
+# Interpreter probing is bounded: each probe by VL_PROBE_EACH seconds, all probes of one vl_pick_python by
+# VL_PROBE_BUDGET (the Stop hook runs under a 120s hook timeout and must never spend it probing).
+VL_PROBE_EACH="${STOCKPY_VERIFY_PROBE_TIMEOUT:-10}"
+VL_PROBE_BUDGET="${STOCKPY_VERIFY_PROBE_BUDGET:-15}"
+VL_PROBE_SPENT=0
+# Numbers only, and at least 1s: `timeout 0` would mean "no timeout", and a non-number would break the
+# arithmetic below.
+case "$VL_PROBE_EACH" in ''|*[!0-9]*) VL_PROBE_EACH=10 ;; esac
+case "$VL_PROBE_BUDGET" in ''|*[!0-9]*) VL_PROBE_BUDGET=15 ;; esac
+[ "$VL_PROBE_EACH" -ge 1 ] || VL_PROBE_EACH=1
+# The behavioural tests of these hook scripts: what a change to .claude/hooks/*.sh maps to.
+VL_HOOK_TEST="tests/test_hook_verify_cache.py"
 
 if command -v sha256sum >/dev/null 2>&1; then
   VL_HASH_KIND="sha256sum"
@@ -80,8 +96,9 @@ vl_cache_init() {
   mkdir -p "$base/pass" "$base/slow" "$base/probe" 2>/dev/null || return 0
   chmod 700 "$base" 2>/dev/null || true
   VL_CACHE_DIR="$base"
-  # Opportunistic prune so the dir never grows unbounded.
-  find "$base" -type f -mmin +1440 -delete 2>/dev/null || true
+  # Opportunistic prune so the dir never grows unbounded. Only our own three subdirectories: a relocated
+  # STOCKPY_VERIFY_CACHE_DIR may be a directory that also holds things that are not ours.
+  find "$base/pass" "$base/slow" "$base/probe" -type f -mmin +1440 -delete 2>/dev/null || true
 }
 
 vl_cache_key() { printf '%s' "${1//\//__}"; }
@@ -91,22 +108,30 @@ vl_cache_key() { printf '%s' "${1//\//__}"; }
 vl_tree_fingerprint() {
   VL_FP=""
   [ -n "$VL_CACHE_DIR" ] && [ -n "$VL_HASH_KIND" ] || return 0
-  local head untracked n diff_out
+  local head diff_out n=0 f h acc="" lst ok=1
   head="$(git rev-parse --verify -q HEAD 2>/dev/null)" || return 0
   diff_out="$(git diff HEAD --binary --no-ext-diff --no-textconv --no-renames --no-color 2>/dev/null)" || return 0
-  untracked="$(git ls-files -o --exclude-standard 2>/dev/null)" || return 0
-  n=0
-  [ -n "$untracked" ] && n="$(printf '%s\n' "$untracked" | wc -l | tr -d ' ')"
-  [ "$n" -le 300 ] || return 0
-  VL_FP="$(
-    {
-      printf 'head %s\npython %s\nmark %s\ndiff\n%s\nuntracked\n' "$head" "$python_bin" "$VL_PYTEST_MARK" "$diff_out"
-      if [ -n "$untracked" ]; then
-        printf '%s\n' "$untracked"
-        printf '%s\n' "$untracked" | git hash-object --stdin-paths 2>/dev/null
-      fi
-    } | vl_hash
-  )" || VL_FP=""
+  # Untracked, non-ignored files: NUL-separated (a command substitution cannot carry NULs, hence the temp
+  # file) and hashed one by one. `git hash-object --stdin-paths` would die at the first path it cannot open
+  # (a dangling symlink, a nested repo's "dir/") and silently drop every path after it.
+  lst="$VL_CACHE_DIR/pass/.untracked.$$" # under pass/: the prune covers it if a kill ever strands it
+  git ls-files -z -o --exclude-standard > "$lst" 2>/dev/null || { rm -f "$lst" 2>/dev/null; return 0; }
+  while IFS= read -r -d '' f; do
+    n=$((n + 1))
+    [ "$n" -le 300 ] || { ok=0; break; }
+    if [ -L "$f" ]; then
+      h="link:$(readlink "$f" 2>/dev/null)"
+    elif [ -f "$f" ]; then
+      h="$(git hash-object --no-filters -- "$f" 2>/dev/null)" || { ok=0; break; }
+      [ -n "$h" ] || { ok=0; break; }
+    else
+      ok=0; break # a directory (nested repo), fifo, socket...: its content cannot be proven unchanged
+    fi
+    acc="${acc}$(printf '%q' "$f") ${h}"$'\n'
+  done < "$lst"
+  rm -f "$lst" 2>/dev/null
+  [ "$ok" -eq 1 ] || return 0
+  VL_FP="$(printf 'head %s\npython %s\nmark %s\ndiff\n%s\nuntracked\n%s' "$head" "$python_bin" "$VL_PYTEST_MARK" "$diff_out" "$acc" | vl_hash)" || VL_FP=""
 }
 
 # Both age checks read "<value> <epoch>" files; `read` sets the variables even without a trailing newline.
@@ -156,7 +181,7 @@ vl_slow_recent() {
 # Probe results are cached per interpreter (ok 1h, bad 2 min so a fresh `pip install` is noticed).
 # ---------------------------------------------------------------------------------------------------
 vl_probe_python() { # <python> -- 0 iff it can import pytest + pydantic_settings
-  local py="$1" f="" res="" ts="" rc
+  local py="$1" f="" res="" ts="" rc secs left t0
   if [ -n "$VL_CACHE_DIR" ]; then
     f="$VL_CACHE_DIR/probe/$(vl_cache_key "$py")"
     if [ -f "$f" ]; then
@@ -165,12 +190,21 @@ vl_probe_python() { # <python> -- 0 iff it can import pytest + pydantic_settings
       if [ "$res" = "bad" ] && vl_age_ok "${ts:-}" 120; then return 1; fi
     fi
   fi
+  # Bounded: one probe never runs longer than VL_PROBE_EACH, and all probes of this pick together never
+  # longer than VL_PROBE_BUDGET. An interpreter we ran out of budget for is "unusable" (not cached: it
+  # was never actually probed), which only ever degrades to the hook's fail-open skip.
+  left=$(( VL_PROBE_BUDGET - VL_PROBE_SPENT ))
+  [ "$left" -gt 0 ] || return 1
+  secs="$VL_PROBE_EACH"
+  [ "$left" -lt "$secs" ] && secs="$left"
+  t0="$(date +%s)"
   if [ -n "$timeout_bin" ]; then
-    "$timeout_bin" 10 "$py" -c 'import pytest, pydantic_settings' >/dev/null 2>&1
+    "$timeout_bin" "$secs" "$py" -c 'import pytest, pydantic_settings' >/dev/null 2>&1
   else
     "$py" -c 'import pytest, pydantic_settings' >/dev/null 2>&1
   fi
   rc=$?
+  VL_PROBE_SPENT=$(( VL_PROBE_SPENT + $(date +%s) - t0 ))
   if [ -n "$f" ]; then
     if [ "$rc" -eq 0 ]; then res="ok"; else res="bad"; fi
     printf '%s %s\n' "$res" "$(date +%s)" > "$f" 2>/dev/null || true
@@ -178,12 +212,25 @@ vl_probe_python() { # <python> -- 0 iff it can import pytest + pydantic_settings
   return "$rc"
 }
 
+# vl_cand_key <path> -- identity of a candidate interpreter for de-duplication: the physical directory
+# plus the name as given. The name is deliberately NOT resolved through symlinks: .venv/bin/python3 is a
+# symlink to the base interpreter, but runs in a different environment (the venv's site-packages).
+vl_cand_key() {
+  local d b
+  case "$1" in */*) d="${1%/*}"; b="${1##*/}" ;; *) d="."; b="$1" ;; esac
+  [ -n "$d" ] || d="/"
+  d="$(cd "$d" 2>/dev/null && pwd -P)" || d="${1%/*}"
+  printf '%s/%s' "$d" "$b"
+}
+
 # vl_pick_python -- sets python_bin. Returns 0 usable, 1 candidates exist but none has the project deps
-# (VL_PY_TRIED lists them), 2 no interpreter at all.
+# (VL_PY_TRIED lists them), 2 no interpreter at all. Candidates that are the same executable (e.g.
+# STOCKPY_HOOK_PYTHON naming the .venv one, or an activated venv on PATH) are probed once.
 vl_pick_python() {
   python_bin=""
   VL_PY_TRIED=""
-  local cands=() c n common_dir main_root here resolved
+  VL_PROBE_SPENT=0
+  local cands=() c n common_dir main_root here resolved seen="|" key
   if [ -n "${STOCKPY_HOOK_PYTHON:-}" ]; then
     resolved="$(command -v "$STOCKPY_HOOK_PYTHON" 2>/dev/null)" || resolved=""
     [ -n "$resolved" ] && cands+=("$resolved")
@@ -206,6 +253,9 @@ vl_pick_python() {
   done
   [ "${#cands[@]}" -gt 0 ] || return 2
   for c in "${cands[@]}"; do
+    key="$(vl_cand_key "$c")"
+    case "$seen" in *"|$key|"*) continue ;; esac
+    seen="${seen}${key}|"
     if vl_probe_python "$c"; then
       python_bin="$c"
       return 0
@@ -284,18 +334,53 @@ vl_map_tests() {
   return 0
 }
 
+# vl_map_changed <repo-relative path of a changed file> -- the one entry point both hooks use to turn a
+# changed path into tests; sets VL_EXACT / VL_EXTRA / VL_SELF (all empty = nothing to run):
+#   tests/test_*.py (top level)  -> VL_SELF = itself, when it still exists (a deleted test has nothing to
+#                                   run). Editing a test is how it breaks, so it must be run -- but it is a
+#                                   *different class* from VL_EXACT: a Stop run can have dozens of changed
+#                                   test files, which must not all be blocking tier A (see the Stop hook).
+#   .claude/hooks/*.sh           -> VL_EXACT = VL_HOOK_TEST, the behavioural tests of these very scripts
+#   any other tests/ docs/ .claude/ .agents/ .venv/ node_modules/ path (conftest.py, helpers, fixtures,
+#   nested test dirs, docs, other config) -> nothing
+#   *.py elsewhere               -> vl_map_tests: VL_EXACT / VL_EXTRA (the module's tests)
+# ---------------------------------------------------------------------------------------------------
+vl_map_changed() {
+  local p="$1"
+  VL_EXACT=()
+  VL_EXTRA=()
+  VL_SELF=()
+  case "$p" in
+    tests/*/*) return 0 ;;
+    tests/test_*.py)
+      [ -f "$p" ] && VL_SELF=("$p")
+      return 0 ;;
+    .claude/hooks/*/*) return 0 ;;
+    .claude/hooks/*.sh)
+      [ -f "$VL_HOOK_TEST" ] && VL_EXACT=("$VL_HOOK_TEST")
+      return 0 ;;
+    tests/*|docs/*|.claude/*|.agents/*|.venv/*|node_modules/*) return 0 ;;
+    *.py) vl_map_tests "$p" ;;
+  esac
+  return 0
+}
+
 # ---------------------------------------------------------------------------------------------------
 # Running pytest. vl_run_pytest <timeout secs> <failfast opt> <files...> sets VL_OUTPUT and VL_RC.
 # Cheap flags: -q --no-header -p no:cacheprovider (no .pytest_cache writes, no cross-run races)
 # --tb=short --disable-warnings. Failfast is `-x` at edit time; the Stop gate passes --maxfail=5 so one
 # block still surfaces several failures (the gate releases after 2 blocks, so each block must be
-# informative). Exit 5 ("no tests collected", e.g. a file whose tests are all network/slow-marked) is
-# normalised to 0: nothing ran, so there is nothing to block on. 124/137 mean the timeout fired.
+# informative). --continue-on-collection-errors: without it ONE test file that cannot be imported aborts
+# the whole run ("Interrupted: 1 error during collection") before any other file's test executes, so an
+# env-only ModuleNotFoundError in one changed test file would hide a real assertion failure in another
+# one of the same run and vl_env_only_failure would then let the stop through. Exit 5 ("no tests
+# collected", e.g. a file whose tests are all network/slow-marked) is normalised to 0: nothing ran, so
+# there is nothing to block on. 124/137 mean the timeout fired.
 # ---------------------------------------------------------------------------------------------------
 vl_run_pytest() {
   local secs="$1" ff="$2"
   shift 2
-  local cmd=("$python_bin" -m pytest -q --no-header -p no:cacheprovider --tb=short --disable-warnings "$ff" "$@" -m "$VL_PYTEST_MARK")
+  local cmd=("$python_bin" -m pytest -q --no-header -p no:cacheprovider --tb=short --disable-warnings --continue-on-collection-errors "$ff" "$@" -m "$VL_PYTEST_MARK")
   if [ -n "$timeout_bin" ]; then
     cmd=("$timeout_bin" -k 5 "$secs" "${cmd[@]}")
   fi
@@ -309,21 +394,54 @@ vl_tail() { printf '%s\n' "$VL_OUTPUT" | tail -n "${1:-45}"; }
 
 vl_is_timeout() { [ "$VL_RC" -eq 124 ] || [ "$VL_RC" -eq 137 ]; }
 
-# A requirements*.txt line declares <import name> (case, '_' and '.' folded to '-', as pip does).
+# Import name -> the requirements.txt distribution(s) that provide it, for the packages whose two names
+# differ (matched after the same case/`_`/`.` folding as pip). Only packages actually listed in
+# requirements.txt: an alias to something it does not list simply never matches. Takes the full dotted
+# module name because `google` is a namespace shared by unrelated distributions.
+vl_import_aliases() {
+  case "$1" in
+    yaml|yaml.*) echo "pyyaml" ;;
+    sklearn|sklearn.*) echo "scikit-learn" ;;
+    dotenv|dotenv.*) echo "python-dotenv" ;;
+    bs4|bs4.*) echo "beautifulsoup4" ;;
+    dateutil|dateutil.*) echo "python-dateutil" ;;
+    pil|pil.*) echo "pillow" ;;
+    jwt|jwt.*) echo "pyjwt" ;;
+    psycopg2|psycopg2.*) echo "psycopg2-binary" ;;
+    markdown-it|markdown-it.*) echo "markdown-it-py" ;;
+    xdist|xdist.*) echo "pytest-xdist" ;;
+    google.auth|google.auth.*) echo "google-auth" ;;
+    google.genai|google.genai.*) echo "google-genai" ;;
+    google.antigravity|google.antigravity.*) echo "google-antigravity" ;;
+    google.protobuf|google.protobuf.*) echo "protobuf" ;;
+  esac
+}
+
+# vl_is_declared_dep <module name> -- 0 iff requirements.txt (the base install, i.e. what ./setup.sh
+# installs) declares the distribution that provides it. requirements-optional.txt is deliberately NOT
+# consulted: its packages (tensorflow, faiss, ...) are not installed by default, so a ModuleNotFoundError
+# for one of them is a real failure of the change (e.g. a new eager top-level import), not a bare
+# interpreter.
 vl_is_declared_dep() {
-  local n
-  n="$(printf '%s' "$1" | tr 'A-Z' 'a-z' | sed -E 's/[_.]/-/g')"
-  ls requirements*.txt >/dev/null 2>&1 || return 1
-  sed -E 's/#.*//' requirements*.txt | tr 'A-Z' 'a-z' | sed -E 's/[_.]/-/g' \
-    | grep -Eq "^[[:space:]]*${n}([^a-z0-9-]|\$)"
+  local low n reqs
+  [ -f requirements.txt ] || return 1
+  low="$(printf '%s' "$1" | tr 'A-Z' 'a-z' | sed -E 's/_/-/g')" # dots kept: the alias table keys on them
+  reqs="$(sed -E 's/#.*//' requirements.txt | tr 'A-Z' 'a-z' | sed -E 's/[_.]/-/g')"
+  for n in "${low%%.*}" $(vl_import_aliases "$low"); do
+    n="${n//./-}"
+    printf '%s\n' "$reqs" | grep -Eq "^[[:space:]]*${n}([^a-z0-9-]|\$)" && return 0
+  done
+  return 1
 }
 
 # vl_env_only_failure -- 0 iff the last failing run in VL_OUTPUT is *only* "interpreter lacks a declared
-# project dependency" (ModuleNotFoundError for a package listed in requirements*.txt), i.e. says nothing
-# about the code under test. Sets VL_ENV_MISSING to the missing names. Deliberately narrow: a real
-# assertion / any other exception line, a ModuleNotFoundError for a repo module (top-level dir or .py at
-# the repo root exists), an `ImportError: cannot import name ...`, or a missing module that requirements
-# does not declare (e.g. a repo module the change renamed away) all return 1 so the gate still blocks.
+# project dependency" (ModuleNotFoundError for a package listed in requirements.txt, directly or via the
+# import-name alias table), i.e. says nothing about the code under test. Sets VL_ENV_MISSING to the missing
+# names. Deliberately narrow: a real assertion / any other exception line, a ModuleNotFoundError for a repo
+# module (top-level dir or .py at the repo root exists), an `ImportError: cannot import name ...`, or a
+# missing module that requirements.txt does not declare (a repo module the change renamed away, or an
+# optional package from requirements-optional.txt that a change now imports eagerly) all return 1 so the
+# gate still blocks.
 VL_ENV_MISSING=""
 vl_env_only_failure() {
   VL_ENV_MISSING=""
@@ -340,7 +458,7 @@ vl_env_only_failure() {
     [ -n "$m" ] || continue
     top="${m%%.*}"
     if [ -e "./$top" ] || [ -e "./$top.py" ]; then return 1; fi
-    vl_is_declared_dep "$top" || return 1
+    vl_is_declared_dep "$m" || return 1
     VL_ENV_MISSING="$VL_ENV_MISSING $top"
   done <<<"$names"
   [ -n "$VL_ENV_MISSING" ]

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# PostToolUse hook (Edit|Write) -- after an edit to a tracked *.py file, runs the tests mapped to that
-# module (see _verify_lib.sh::vl_map_tests: tests/test_<base>.py, then tests/test_<base>_*.py, then the
-# few tests that import it) and surfaces failures inline as additionalContext.
+# PostToolUse hook (Edit|Write) -- after an edit to a *.py file or to one of the .claude/hooks/*.sh
+# scripts, runs the tests mapped to it (see _verify_lib.sh::vl_map_changed: a module maps to
+# tests/test_<base>.py, then tests/test_<base>_*.py, then the few tests that import it; an edited
+# tests/test_*.py maps to itself; an edited hook script maps to tests/test_hook_verify_cache.py) and
+# surfaces failures inline as additionalContext.
 #
 # NON-BLOCKING / informative only: this is a PostToolUse hook, so the tool call already happened --
 # there is nothing left to deny. It never emits hookSpecificOutput.permissionDecision (that's a
@@ -36,9 +38,10 @@ if [ ! -t 0 ]; then
 fi
 file_path="$(jq -r '.tool_input.file_path // .tool_response.filePath // empty' <<<"$input")"
 
-# Only care about real .py source files.
+# Only care about .py files and the hook scripts (.sh; narrowed to .claude/hooks/ once the path is
+# repo-relative below).
 case "$file_path" in
-  *.py) ;;
+  *.py|*.sh) ;;
   *) exit 0 ;;
 esac
 
@@ -57,16 +60,16 @@ case "$abs_path" in
 esac
 cd "$root" || exit 0
 
-# Skip non-source directories -- editing a test file itself doesn't need "a test for the test", and
-# docs/.claude/.agents are never test-mapped.
-case "$rel_path" in
-  tests/*|docs/*|.claude/*|.agents/*|.venv/*|node_modules/*) exit 0 ;;
-esac
-
 # shellcheck source=_verify_lib.sh
 . "$hook_dir/_verify_lib.sh" 2>/dev/null || exit 0
 
-vl_map_tests "$rel_path"
+# Mapping policy lives in the lib, shared with the Stop gate: a changed tests/test_*.py runs itself, a
+# changed .claude/hooks/*.sh runs the hook tests, and docs/ .agents/ .venv/ node_modules/ and every other
+# tests/ or .claude/ path (conftest.py, helpers, other config, any other .sh) map to nothing.
+vl_map_changed "$rel_path"
+# The edited file itself (a test) is the one file the edit is about: at edit time it is as exact as it gets.
+# (The Stop gate treats changed test files as a separate, capped, non-blocking-on-timeout class.)
+for f in ${VL_SELF[@]+"${VL_SELF[@]}"}; do VL_EXACT+=("$f"); done
 total=$(( ${#VL_EXACT[@]} + ${#VL_EXTRA[@]} ))
 [ "$total" -gt 0 ] || exit 0
 
