@@ -571,6 +571,10 @@ stop) as the shadow legs.
     true-edge trials, through the add-back. The shadow book drops that loss
     too, so the arm really did worse than its edge gained; keeping the
     control is the intended outcome.
+  - One halted arm-only position the broker cannot sell (no close in the last
+    3 sessions): it takes its worst case, a total loss of its weight, and
+    vetoes about 99% of true-edge trials. Its value is unknown, and a veto
+    only keeps the control; halts are rare.
   The rates depend on the number of divergent sleeve legs, not on the
   session count: in a 60-session simulation at the real weights (0.001–0.01)
   with about 10 divergent legs they match the 20-session figures, and with
