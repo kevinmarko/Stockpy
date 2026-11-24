@@ -510,7 +510,8 @@ stop) as the shadow legs.
   the shadow's method on the sleeve's real fills: the same read sessions, the
   same calendar-time beta-adjusted book (book weight = entry notional /
   $5,000; open positions pay their entry fees and the model's exit cost at the
-  entry's market cap; the beta prior is the shadow legs', so shared legs get
+  entry's market cap, and one whose entry fees are unknown gets the model's
+  entry + exit estimate, counted as `legs_entry_fees_estimated`; the beta prior is the shadow legs', so shared legs get
   the shadow's beta). Once the shadow read is frozen the sleeve book is pinned
   to its date, read window and calendar window. Per treatment arm it reports
   `sleeve_d` vs A with its week-cluster SE and `sleeve_contradicts`: True only
