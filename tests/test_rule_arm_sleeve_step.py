@@ -77,6 +77,7 @@ def test_passes_candidates_rows_clock_and_gate(runner):
     assert set(rows) == {"AAA", "BBB", "OBS"}
     assert rows["BBB"]["Action Signal"] == "SELL"  # the exit-signal row wins
     assert runner["now"] == NOW and runner["market_open"](NOW) is True
+    assert "macro_dto" in runner
     assert runner["may_persist"]() is True
     assert runner["deadline_s"] == pytest.approx(0.8 * float(settings.PIPELINE_STEP_TIMEOUT_SECONDS))
     assert ctx.context_extras["rule_arm_sleeves"] == {"ran": True, "reason": None}

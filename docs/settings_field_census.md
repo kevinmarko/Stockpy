@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `4682db0ea61dd4a99046e7a2e0397cc7685f5c04`
+- Measured at commit: `695163633261bf94dbda844d241f858739b69766`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -233,7 +233,7 @@ Module-level helpers in this file that write `.env` directly: `_validate_and_wri
 
 ## 7. Read-form census
 
-Scope: **433** production `.py` files (excludes `tests/`, `test_*.py`, `conftest.py`, `.venv/`, `webapp/`, `node_modules/`).
+Scope: **434** production `.py` files (excludes `tests/`, `test_*.py`, `conftest.py`, `.venv/`, `webapp/`, `node_modules/`).
 
 Files that could not be parsed: **0**
 
@@ -247,13 +247,13 @@ _S.settings, _dsr_settings, _gravity_settings, _guard_settings, _mt_settings, _o
 | Form | Total reads | Distinct fields reached |
 |---|---|---|
 | (a) `settings.KEY` | 886 | 277 |
-| (b) `getattr(settings, "KEY", default)` | 399 | 224 |
+| (b) `getattr(settings, "KEY", default)` | 410 | 227 |
 | (c) `getattr(settings, <var>)` (dynamic) | 24 sites | n/a — key not statically known |
 | (d) `os.environ` / `os.getenv("KEY")` | 2 | 2 |
 
-Fields reached by at least one form: **435** of 447.
+Fields reached by at least one form: **438** of 447.
 
-### Fields with NO statically-attributable read — **12**
+### Fields with NO statically-attributable read — **9**
 
 **These are not necessarily dead.** A field whose name is passed as a *string literal* to a
 factory that then does a dynamic `getattr` is read at runtime while being invisible to every
@@ -269,13 +269,10 @@ referenced by name somewhere and is probably read dynamically.
 | `FMP_ECON_INDICATORS` | `api/pilots_api.py:5313` | likely read dynamically |
 | `PROMPT_MAX_CHARS` | _none_ | no read and no name reference found |
 | `PROMPT_REGISTRY_REFRESH_SECONDS` | `Gravity AI Review Suite.py:10541` | likely read dynamically |
-| `RULE_ARM_MAX_ACCOUNT_FRACTION` | _none_ | no read and no name reference found |
-| `RULE_ARM_SLEEVES_ENABLED` | _none_ | no read and no name reference found |
-| `RULE_ARM_SLEEVE_CASH` | _none_ | no read and no name reference found |
 | `SENTIMENT_PIT_MIN_MONTHS` | _none_ | no read and no name reference found |
 | `UNIVERSE_SYNC_ENABLED` | `api/data_api.py:1648`, `pilots/feature_flags.py:49` | likely read dynamically |
 
-### Fields reachable ONLY via form (b) or (d), never via (a) — **158**
+### Fields reachable ONLY via form (b) or (d), never via (a) — **161**
 
 These are exactly the keys an attribute-only static analysis would miss entirely.
 
@@ -421,7 +418,7 @@ These are exactly the keys an attribute-only static analysis would miss entirely
 | `PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY` | b | 1 | 0 |
 | `PAPER_PIPELINE_PROBE_WEIGHT` | b | 2 | 0 |
 | `PAPER_PIPELINE_SKIP_REGIME_GATES` | b | 2 | 0 |
-| `PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS` | b | 2 | 0 |
+| `PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS` | b | 3 | 0 |
 | `PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES` | b | 1 | 0 |
 | `PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED` | b | 3 | 0 |
 | `RAG_EMBEDDING_PROVIDER` | b | 1 | 0 |
@@ -432,6 +429,9 @@ These are exactly the keys an attribute-only static analysis would miss entirely
 | `RAG_RETRIEVAL_TOP_K` | b | 1 | 0 |
 | `RISK_GATE_VALIDATION_OWNER_ENABLED` | b | 1 | 0 |
 | `ROBINHOOD_LIMIT_BUFFER_BPS` | b | 1 | 0 |
+| `RULE_ARM_MAX_ACCOUNT_FRACTION` | b | 1 | 0 |
+| `RULE_ARM_SLEEVES_ENABLED` | b | 2 | 0 |
+| `RULE_ARM_SLEEVE_CASH` | b | 2 | 0 |
 | `RULE_STUDIES_ENABLED` | b | 2 | 0 |
 | `RULE_STUDY_MAX_UNIVERSE_SYMBOLS` | b | 1 | 0 |
 | `SECTOR_HEAT_CACHE_TTL_SECONDS` | b | 1 | 0 |

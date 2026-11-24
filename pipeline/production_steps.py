@@ -5329,6 +5329,7 @@ class RuleArmSleeveStep(PipelineStep):
                 run_rule_arm_sleeves(
                     entry_candidates=ctx.context_extras.get(_ENTRY_CANDIDATES_KEY),
                     rows_by_symbol=rows_by_symbol,
+                    macro_dto=ctx.macro_dto,
                     now=now,
                     market_open=market_open,
                     may_persist=lambda: not stop.is_set() and should_persist(ctx),

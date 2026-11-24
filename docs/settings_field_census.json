@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "4682db0ea61dd4a99046e7a2e0397cc7685f5c04",
+    "git_commit": "695163633261bf94dbda844d241f858739b69766",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3157,7 +3157,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 433,
+    "files_scanned": 434,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [
@@ -3474,17 +3474,18 @@
       }
     },
     "form_b_getattr_literal": {
-      "total_reads": 399,
-      "distinct_fields": 224,
+      "total_reads": 410,
+      "distinct_fields": 227,
       "counts": {
         "FMP_API_KEY": 15,
+        "ADVISORY_ONLY": 9,
         "GEMINI_API_KEY": 9,
-        "ADVISORY_ONLY": 8,
         "FMP_NEWS_ENABLED": 7,
         "HMM_REGIME_GATE_MODE": 7,
         "LLM_COMMENTARY_TIMEOUT_SECONDS": 7,
         "OPENAI_API_KEY": 7,
         "FMP_BARS_ADJUSTMENT": 6,
+        "PIPELINE_STEP_TIMEOUT_SECONDS": 6,
         "FMP_MAX_SECONDS_PER_CYCLE": 5,
         "FORECAST_NAIVE_GATE_ENABLED": 5,
         "LLM_COMMENTARY_ENABLED": 5,
@@ -3495,8 +3496,8 @@
         "FMP_SCREENER_ENABLED": 4,
         "GRAVITY_AI_RUNNER_ENABLED": 4,
         "LOCAL_LLM_BASE_URL": 4,
+        "MAX_ORDER_RATE_PER_MIN": 4,
         "PAPER_FILL_MAX_QUOTE_AGE_SECONDS": 4,
-        "PIPELINE_STEP_TIMEOUT_SECONDS": 4,
         "ROBINHOOD_EXECUTION_MODE": 4,
         "DATA_FETCH_MAX_CONCURRENCY": 3,
         "FMP_FALLBACK_ENABLED": 3,
@@ -3511,9 +3512,9 @@
         "HISTORICAL_STORE_ENABLED": 3,
         "HMM_BEAR_MIN_SIZE_MULTIPLIER": 3,
         "HMM_INFLATION_FEATURE_ENABLED": 3,
-        "MAX_ORDER_RATE_PER_MIN": 3,
         "MCP_DATABASE_URL_RO": 3,
         "OUTPUT_DIR": 3,
+        "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS": 3,
         "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED": 3,
         "RAG_PORTFOLIO_CONTEXT_ENABLED": 3,
         "AI_CHAT_DEFAULT_PROVIDER": 2,
@@ -3532,6 +3533,7 @@
         "HMM_RISK_OFF_BLOCK_THRESHOLD": 2,
         "LGBM_RANKER_NATIVE_MULTIINDEX_CV_ENABLED": 2,
         "LOCAL_LLM_MODEL": 2,
+        "MAX_POSITION_WEIGHT": 2,
         "META_LABELING_BACKFILL_BRIDGE_ENABLED": 2,
         "META_LABELING_BACKFILL_ELIGIBLE_SIGNALS": 2,
         "META_LABEL_MIN_CONFIDENCE": 2,
@@ -3547,8 +3549,9 @@
         "PAPER_PIPELINE_MAX_RUNUP_20D": 2,
         "PAPER_PIPELINE_PROBE_WEIGHT": 2,
         "PAPER_PIPELINE_SKIP_REGIME_GATES": 2,
-        "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS": 2,
         "ROBINHOOD_MAX_NOTIONAL_PER_ORDER": 2,
+        "RULE_ARM_SLEEVES_ENABLED": 2,
+        "RULE_ARM_SLEEVE_CASH": 2,
         "RULE_STUDIES_ENABLED": 2,
         "SENTIMENT_LLM_VERIFICATION_ENABLED": 2,
         "SNAPSHOT_CONVICTION_DELTA_THRESHOLD": 2,
@@ -3662,7 +3665,6 @@
         "MARKET_DATA_LATENCY_TRACKING_ENABLED": 1,
         "MARKET_DATA_QUOTE_TTL_SECONDS": 1,
         "MAX_PORTFOLIO_GROSS": 1,
-        "MAX_POSITION_WEIGHT": 1,
         "META_LABELING_BACKFILL_DEFAULT_HORIZON_DAYS": 1,
         "META_LABELING_BACKFILL_LIVE_HORIZON_DAYS": 1,
         "META_LABELING_ENABLED": 1,
@@ -3688,6 +3690,7 @@
         "REGIME_SIGNAL_WEIGHTS": 1,
         "RISK_GATE_VALIDATION_OWNER_ENABLED": 1,
         "ROBINHOOD_LIMIT_BUFFER_BPS": 1,
+        "RULE_ARM_MAX_ACCOUNT_FRACTION": 1,
         "RULE_STUDY_MAX_UNIVERSE_SYMBOLS": 1,
         "SECTOR_HEAT_CACHE_TTL_SECONDS": 1,
         "SECTOR_SELECTION_ENABLED": 1,
@@ -3839,7 +3842,7 @@
         "os.environ.get()": 2
       }
     },
-    "fields_reached_by_any_form": 435,
+    "fields_reached_by_any_form": 438,
     "fields_only_via_b_or_d": [
       "ADVISORY_MACRO_SCORE_PENALTY",
       "ADVISORY_MAX_CONCURRENCY",
@@ -3992,6 +3995,9 @@
       "RAG_RETRIEVAL_TOP_K",
       "RISK_GATE_VALIDATION_OWNER_ENABLED",
       "ROBINHOOD_LIMIT_BUFFER_BPS",
+      "RULE_ARM_MAX_ACCOUNT_FRACTION",
+      "RULE_ARM_SLEEVES_ENABLED",
+      "RULE_ARM_SLEEVE_CASH",
       "RULE_STUDIES_ENABLED",
       "RULE_STUDY_MAX_UNIVERSE_SYMBOLS",
       "SECTOR_HEAT_CACHE_TTL_SECONDS",
@@ -4000,7 +4006,7 @@
       "VALIDATION_DSR_SINGLE_TRIAL_CORRECTION_ENABLED",
       "VALIDATION_HARNESS_OOS_GATE_ENABLED"
     ],
-    "fields_only_via_b_or_d_count": 158,
+    "fields_only_via_b_or_d_count": 161,
     "fields_only_via_b": [
       "ADVISORY_MACRO_SCORE_PENALTY",
       "ADVISORY_MAX_CONCURRENCY",
@@ -4151,6 +4157,9 @@
       "RAG_RETRIEVAL_TOP_K",
       "RISK_GATE_VALIDATION_OWNER_ENABLED",
       "ROBINHOOD_LIMIT_BUFFER_BPS",
+      "RULE_ARM_MAX_ACCOUNT_FRACTION",
+      "RULE_ARM_SLEEVES_ENABLED",
+      "RULE_ARM_SLEEVE_CASH",
       "RULE_STUDIES_ENABLED",
       "RULE_STUDY_MAX_UNIVERSE_SYMBOLS",
       "SECTOR_HEAT_CACHE_TTL_SECONDS",
@@ -4171,13 +4180,10 @@
       "FMP_ECON_INDICATORS",
       "PROMPT_MAX_CHARS",
       "PROMPT_REGISTRY_REFRESH_SECONDS",
-      "RULE_ARM_MAX_ACCOUNT_FRACTION",
-      "RULE_ARM_SLEEVES_ENABLED",
-      "RULE_ARM_SLEEVE_CASH",
       "SENTIMENT_PIT_MIN_MONTHS",
       "UNIVERSE_SYNC_ENABLED"
     ],
-    "fields_no_static_read_count": 12,
+    "fields_no_static_read_count": 9,
     "fields_no_static_read_detail": [
       {
         "field": "BROKER_BACKEND",
@@ -4233,24 +4239,6 @@
         ],
         "name_literal_site_count": 1,
         "likely_dynamic_read": true
-      },
-      {
-        "field": "RULE_ARM_MAX_ACCOUNT_FRACTION",
-        "name_literal_sites": [],
-        "name_literal_site_count": 0,
-        "likely_dynamic_read": false
-      },
-      {
-        "field": "RULE_ARM_SLEEVES_ENABLED",
-        "name_literal_sites": [],
-        "name_literal_site_count": 0,
-        "likely_dynamic_read": false
-      },
-      {
-        "field": "RULE_ARM_SLEEVE_CASH",
-        "name_literal_sites": [],
-        "name_literal_site_count": 0,
-        "likely_dynamic_read": false
       },
       {
         "field": "SENTIMENT_PIT_MIN_MONTHS",
