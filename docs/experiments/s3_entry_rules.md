@@ -87,7 +87,11 @@ The paired daily difference of each treatment arm from arm A:
 `D_arm(d) = R_arm(d) − R_A(d)`
 
 where `R(d)` is the sum, over that arm's legs entered on ET session d, of
-weight × net return. Net return is the round trip after the paper cost model;
+weight × net return. Only completed sessions count: legs entered on the day
+the report runs are left out until that session is over. A day where an arm
+entered nothing has `R = 0` for that arm (no position, no return). A leg whose
+return cannot be measured (`row_lost`, no price, no weight) is left out of `R`
+and counted, never treated as 0. Net return is the round trip after the paper cost model;
 a leg still open at the read is marked to market at its last seen price. One
 metric only. Per-trade mean return, the 5th-percentile trade, the count of
 extra entries and drawdown are secondary and exploratory: they cannot change
@@ -158,7 +162,11 @@ For each treatment arm X, the verdict is ADOPT only if both hold:
    shown to be positive at the family-wise one-sided 0.05 level, with the
    lower bound shown.
 2. The drawdown rule holds: X's worst week of summed D is no worse than 1.5×
-   arm A's worst week.
+   arm A's worst week. Weeks are ISO weeks of the read window. With
+   `loss_D = max(0, −(worst weekly ΣD))` and `loss_A = max(0, −(worst weekly
+   ΣR_A))`, the rule holds when `loss_D ≤ 1.5 × loss_A`; if arm A never lost
+   a week, X must have no losing week of D. If it cannot be measured, there is
+   no ADOPT.
 
 Otherwise the verdict is KEEP: the live value stays. If several arms are
 ADOPT, each is reported; the adoption step applies one change per read (see
@@ -168,8 +176,10 @@ ADOPT, each is reported; the adoption step applies one change per read (see
 
 Arm A's simulated entries must replicate what main_pipeline really took.
 
-- **Agreement:** the Jaccard overlap of arm A's entered (symbol, session) set
-  with the live taken entries for the same cycles must be at least 0.90.
+- **Agreement:** the Jaccard overlap of arm A's entered (symbol, ET session)
+  set with the live `taken` rows of the entry-decision log (main_pipeline,
+  completed sessions from the start date) must be at least 0.90. "Taken" means
+  the paper broker accepted the order, not that it filled.
 - Below 0.90, every arm's verdict is SHADOW_INVALID.
 - With too few live entries to measure it, agreement is unavailable and the
   read is pending: no verdict, and the read is not frozen.
@@ -210,8 +220,21 @@ registers only the trigger.
   have.
 - **Rule-skipped candidates.** A candidate a live rule skipped never reached
   the later checks (risk gate, quote). A looser arm is assumed to pass them,
-  which biases the looser arms (B, C, and E's larger sizes) optimistically.
+  which biases the looser arms (B, C, and D's and E's larger sizes) optimistically.
   This is disclosed; how big the effect is will be reported.
+- **Sizing of rule-skipped candidates.** A candidate withheld at the run-up or
+  cap rules was never sized live, so the arm sizes it at the weight it would
+  have had: its Kelly Target, else the paper probe for that row. The probe's
+  gross budget for the cycle and the path-dependent risk checks (portfolio
+  heat, gross cap, position limits) are not re-simulated for the extra names.
+- **Only live candidates.** An arm can enter only names the live loop saw as
+  BUY candidates that cycle; it cannot discover others.
+- **Holdings sold this cycle.** Pre-study holdings are read after the cycle's
+  orders, so one sold in the same cycle no longer counts toward that cycle's
+  sector caps.
+- **Candidate order.** Cap decisions replay the live loop's order. With the
+  execution priority queue on (`EXECUTION_PRIORITY_QUEUE_ENABLED`, default off)
+  that order is not recorded faithfully, so the study pauses instead.
 - **Signal quality is fixed.** The candidates are the ones the pipeline
   produced. The study cannot say anything about better signals.
 - **Survivorship.** Legs follow live decisions, so entries are not
