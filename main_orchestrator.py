@@ -1268,14 +1268,11 @@ def _paper_regime_floor_rows(records: List[Dict[str, Any]], macro_dto: Any) -> L
     if new_sum > old_sum and math.isfinite(gross) and gross > 0 and new_sum > gross:
         limit = max(gross, old_sum)
         shrink = limit / new_sum
+        # "Kelly Target" only: Kelly_Target_Post_Regime is the per-name weight
+        # BEFORE the portfolio gross cap (it feeds target_qty and the
+        # paper_size_vs_kelly feature), so the gross shrink never touches it.
         for i in scaled:
-            for key in ("Kelly Target", "Kelly_Target_Post_Regime"):
-                try:
-                    k = float(out[i].get(key))
-                except (TypeError, ValueError):
-                    continue
-                if math.isfinite(k) and k > 0:
-                    out[i][key] = k * shrink
+            out[i]["Kelly Target"] = float(out[i]["Kelly Target"]) * shrink
     return out
 
 

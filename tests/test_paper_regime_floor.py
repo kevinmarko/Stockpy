@@ -139,11 +139,13 @@ def test_s3_control_check_reads_the_effective_paper_floor():
 def test_higher_floor_never_pushes_buys_past_the_gross_cap(size_down, monkeypatch):
     monkeypatch.setattr(settings, "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER", 1.0)
     monkeypatch.setattr(settings, "MAX_PORTFOLIO_GROSS", 0.5)
-    rows = [dict(_buy(0.25, kelly=0.04), Symbol=f"S{i}") for i in range(5)]  # 0.20 total
+    rows = [dict(_buy(0.25, kelly=0.04, post=0.04), Symbol=f"S{i}") for i in range(5)]  # 0.20 total
     out = mo._paper_regime_floor_rows(rows, _dto(0.05))
     total = sum(r["Kelly Target"] for r in out)
     assert total == pytest.approx(0.5)  # 5 x 0.16 = 0.80 scaled down to the cap
     assert all(r["Kelly Target"] == pytest.approx(0.10) for r in out)
+    # The pre-gross-cap weight keeps its meaning: rescaled, not gross-shrunk.
+    assert all(r["Kelly_Target_Post_Regime"] == pytest.approx(0.16) for r in out)
 
 
 def test_non_finite_position_cap_withholds_buys(size_down, monkeypatch):
