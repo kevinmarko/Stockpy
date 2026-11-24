@@ -15,6 +15,8 @@ import { fmtNum, fmtPct, fmtUsd } from "../format";
 import { theme } from "../theme";
 import { TabGuide } from "../components/TabGuide";
 import { PaperOutcomesPanel, pctOrDash } from "./PaperOutcomesPanel";
+import { RuleStudiesPanel } from "../components/RuleStudiesPanel";
+import { EntryDecisionPanel } from "../components/EntryDecisionPanel";
 
 /**
  * Strategy Report Card — every catalog Pilot's honest, PBO/DSR-gated backtest
@@ -82,6 +84,19 @@ export function StrategyReportCard({ embedded = false }: { embedded?: boolean } 
       />
 
       <ForwardTestPanel outcomes={outcomes.data ?? null} />
+
+      {/* Each panel owns its useApi, so one failing endpoint never blanks the other or the report card. */}
+      <section aria-labelledby="rule-testing-heading" data-testid="rule-testing-section">
+        <h2 id="rule-testing-heading" style={{ fontSize: "var(--t-title)", margin: "0 0 var(--s-1)", color: theme.textPrimary }}>
+          Rule testing
+        </h2>
+        <p className="screen-sub" style={{ marginBottom: "var(--s-3)" }}>
+          Pre-registered studies of the paper pipeline's entry and exit rules. Parameters are read-only here;
+          live rule settings are edited on the Paper Broker screen.
+        </p>
+        <RuleStudiesPanel />
+        <EntryDecisionPanel />
+      </section>
 
       {loading && !data && <Loading lines={4} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}

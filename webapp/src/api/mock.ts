@@ -8,7 +8,7 @@
  */
 
 import { ApiError, ForecastBackfillConflictError, JobConflictError, JobsListResponse } from "./types";
-import type { ForwardTestSnapshot, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
+import type { EntryDecisionComparison, EntryDecisionGroup, EntryDecisionsResponse, RuleStudiesResponse, RuleStudy, ForwardTestSnapshot, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
   RetrospectiveTradeRecord,
   BatchRetrospectiveInsightsResponse,
   BridgeReliabilityResponse,
@@ -9433,6 +9433,400 @@ function trendsTermsFixture(): TrendsTermsResponse {
   };
 }
 
+// ================= Rule testing fixtures (GET /strategy/rule-studies, /strategy/entry-decisions) =================
+// Honest by construction: every state the panels must handle has a fixture. The mock's default is a
+// realistic EARLY state (collecting / S1 withheld); tests pick the others with vi.spyOn(api, ...).
+
+const RS_GENERATED_AT = "2026-11-24T15:30:00Z";
+
+const S2_PREREG: RuleStudy["preregistered"] = {
+  start_date: "2026-11-24",
+  arms: { A: 2.5, B: 2.0, C: 3.5 },
+  control_arm: "A",
+  control_setting: "PAPER_PIPELINE_ATR_STOP_MULTIPLE",
+  planned_entries: 100,
+  min_divergent: 25,
+  hard_stop_weeks: 26,
+  min_shadow_agreement: 0.9,
+  min_comparable_closes: 10,
+  one_sided_alpha: 0.025,
+  bootstrap_draws: 10000,
+};
+
+function s2Study(over: Partial<RuleStudy>): RuleStudy {
+  return {
+    study_id: "s2_atr_stop",
+    title: "S2: ATR stop multiple (2.5 vs 2.0 vs 3.5)",
+    doc_path: "docs/experiments/s2_atr_stop.md",
+    status: "active",
+    preregistered: S2_PREREG,
+    live_control_value: 2.5,
+    paused: false,
+    pause_reason: null,
+    read_state: "collecting",
+    read_state_detail: null,
+    progress: {
+      entries: 7,
+      legs_per_arm: {
+        A: { open: 5, closed: 2, row_lost: 0, total: 7 },
+        B: { open: 5, closed: 2, row_lost: 0, total: 7 },
+        C: { open: 6, closed: 1, row_lost: 0, total: 7 },
+      },
+      divergent_pairs_in_cohort: { B: 1, C: 0 },
+      weeks_elapsed: 0.4,
+      row_lost_share: { A: 0, B: 0, C: 0 },
+      shadow_agreement: {
+        rate: null,
+        matches: 2,
+        comparable: 2,
+        excluded_non_rule_close: 0,
+        pending_today: 1,
+        threshold: 0.9,
+        min_comparable: 10,
+        reason: "2 comparable closes < 10 needed",
+      },
+      read_point: false,
+      read_point_reason: null,
+    },
+    frozen_read: null,
+    ...over,
+  };
+}
+
+const RS_READ_POINT_PROGRESS: RuleStudy["progress"] = {
+  entries: 100,
+  legs_per_arm: {
+    A: { open: 3, closed: 97, row_lost: 0, total: 100 },
+    B: { open: 3, closed: 97, row_lost: 1, total: 100 },
+    C: { open: 4, closed: 96, row_lost: 0, total: 100 },
+  },
+  divergent_pairs_in_cohort: { B: 31, C: 27 },
+  weeks_elapsed: 14.3,
+  row_lost_share: { A: 0, B: 0.01, C: 0 },
+  shadow_agreement: {
+    rate: 0.94,
+    matches: 47,
+    comparable: 50,
+    excluded_non_rule_close: 4,
+    pending_today: 0,
+    threshold: 0.9,
+    min_comparable: 10,
+    reason: null,
+  },
+  read_point: true,
+  read_point_reason: "planned entries and divergent pairs reached",
+};
+
+function ruleStudiesPayload(studies: RuleStudy[], error: string | null = null): RuleStudiesResponse {
+  return { generated_at: RS_GENERATED_AT, today_et: "2026-11-24", error, studies };
+}
+
+export const MOCK_RULE_STUDIES = {
+  /** Early state: agreement unavailable (fewer than the minimum comparable closes). */
+  collecting: ruleStudiesPayload([s2Study({})]),
+  /** Live setting 3.0 != arm A 2.5: no new legs open. */
+  paused: ruleStudiesPayload([
+    s2Study({ live_control_value: 3.0, paused: true, pause_reason: "control_setting_changed" }),
+  ]),
+  /** The live setting cannot be read: fails closed (paused), and the value is null, never 0. */
+  paused_unreadable: ruleStudiesPayload([
+    s2Study({ live_control_value: null, paused: true, pause_reason: "control_setting_unavailable" }),
+  ]),
+  /** Read point reached, nothing frozen yet: NO results are shown. */
+  read_point_reached_unfrozen: ruleStudiesPayload([
+    s2Study({
+      read_state: "read_point_reached_unfrozen",
+      read_state_detail:
+        "Read point reached. The daily rule-evidence report (launchd com.investyo.daily-rule-evidence, or python scripts/rule_study_report.py) freezes the read.",
+      progress: RS_READ_POINT_PROGRESS,
+    }),
+  ]),
+  /** Frozen: arm B ADOPT, arm C KEEP with an unavailable lower bound and an inference note. */
+  frozen: ruleStudiesPayload([
+    s2Study({
+      read_state: "frozen",
+      progress: RS_READ_POINT_PROGRESS,
+      frozen_read: {
+        study_id: "s2_atr_stop",
+        start_date: "2026-11-24",
+        today_et: "2027-03-04",
+        read_point: true,
+        read_point_reason: "planned entries and divergent pairs reached",
+        recommended_arm: "B",
+        results: {
+          B: {
+            multiple: 2.0,
+            pairs: 98,
+            dropped: { row_lost: 1, unpriced: 1, missing_leg: 0 },
+            divergent: 31,
+            marked_to_market: 2,
+            mean_d: 0.0042,
+            lower_bound: 0.0011,
+            lower_bound_level: 0.975,
+            clusters: 14,
+            inference_note: null,
+            p5_arm: -0.061,
+            p5_control: -0.074,
+            tail_no_worse: true,
+            row_lost_warning: false,
+            verdict: "ADOPT",
+            verdict_reason: "lower bound > 0 and 5th-percentile trade no worse than control",
+          },
+          C: {
+            multiple: 3.5,
+            pairs: 99,
+            dropped: { row_lost: 0, unpriced: 1, missing_leg: 0 },
+            divergent: 27,
+            marked_to_market: 3,
+            mean_d: -0.0009,
+            lower_bound: null,
+            lower_bound_level: 0.975,
+            clusters: 14,
+            inference_note: "degenerate spread across week clusters: lower bound unavailable",
+            p5_arm: -0.088,
+            p5_control: -0.074,
+            tail_no_worse: false,
+            row_lost_warning: false,
+            verdict: "KEEP",
+            verdict_reason:
+              "inference unavailable (degenerate spread across week clusters: lower bound unavailable); cannot adopt, keep the control value",
+          },
+        },
+      },
+    }),
+  ]),
+  /** The legs store or the real closes are unreadable: progress is null, never 0. */
+  data_unavailable: ruleStudiesPayload([
+    s2Study({
+      read_state: "data_unavailable",
+      read_state_detail: "rule-study legs store unreadable: OperationalError: database is locked",
+      progress: {
+        entries: null,
+        legs_per_arm: null,
+        divergent_pairs_in_cohort: null,
+        weeks_elapsed: null,
+        row_lost_share: null,
+        shadow_agreement: null,
+        read_point: null,
+        read_point_reason: null,
+      },
+    }),
+  ]),
+  /** Top-level read failure: no studies. */
+  error: ruleStudiesPayload([], "rule studies unavailable: ImportError: No module named 'pilots.rule_studies'"),
+} satisfies Record<string, RuleStudiesResponse>;
+
+function edCounts(rows: number, dates: number, symbols: number, over: Partial<EntryDecisionGroup["treated"]> = {}) {
+  return {
+    rows,
+    distinct_dates: dates,
+    distinct_symbols: symbols,
+    resolved_rows: Math.max(0, rows - Math.ceil(rows * 0.3)),
+    resolved_dates: Math.max(0, dates - 2),
+    unresolved_pending: Math.ceil(rows * 0.3),
+    unresolved_no_bars: 0,
+    not_a_session: 0,
+    rows_past_window: Math.floor(rows * 0.4),
+    no_bars_share: 0,
+    ...over,
+  };
+}
+
+function edCmp(over: Partial<EntryDecisionComparison> = {}): EntryDecisionComparison {
+  return {
+    n_treated: 22,
+    n_control: 61,
+    mean_treated: 0.004,
+    mean_control: 0.011,
+    diff: -0.007,
+    se: 0.0061,
+    t: -1.15,
+    p: 0.26,
+    df: 11,
+    se_method: "two_way_cr1",
+    n_time_clusters: 12,
+    n_symbols: 15,
+    n_raw_treated: 41,
+    n_raw_control: 118,
+    n_thinned_treated: 22,
+    n_thinned_control: 61,
+    thinned_dates_treated: 12,
+    thinned_dates_control: 12,
+    treated_summary: { mean: 0.004, median: 0.003 },
+    control_summary: { mean: 0.011, median: 0.009 },
+    ...over,
+  };
+}
+
+const ED_NULL_CMP = edCmp({
+  n_treated: 0,
+  n_control: 40,
+  mean_treated: null,
+  mean_control: 0.011,
+  diff: null,
+  se: null,
+  t: null,
+  p: null,
+  df: null,
+  se_method: null,
+  n_time_clusters: 9,
+  n_symbols: 11,
+  n_raw_treated: 3,
+  n_raw_control: 118,
+  n_thinned_treated: 0,
+  n_thinned_control: 40,
+  thinned_dates_treated: 0,
+  thinned_dates_control: 9,
+  treated_summary: { mean: null, median: null },
+  control_summary: { mean: 0.011, median: 0.009 },
+  reason: "no resolved returns in the skipped group yet",
+});
+
+const ED_S1_REGISTERED = {
+  s1: {
+    reason: "runup_20d_above_max",
+    rule_column: "rule_runup",
+    horizon: 10,
+    min_dates: 40,
+    min_rows: 100,
+    max_no_bars_share: 0.1,
+    doc: "docs/experiments/s1_runup_cap.md",
+  },
+};
+
+const ED_LABEL = "DESCRIPTIVE ONLY: not a causal estimate; forward returns ignore stops and exits.";
+const ED_HEADER = `EXPLORATORY: every reason and rule verdict, no multiplicity correction. ${ED_LABEL}`;
+
+function edHorizons(cmp: EntryDecisionComparison): EntryDecisionGroup["by_horizon"] {
+  return {
+    "5": { pooled: edCmp({ ...cmp, diff: cmp.diff == null ? null : cmp.diff * 0.6, se: cmp.se == null ? null : cmp.se * 0.8 }) },
+    "10": { pooled: cmp },
+    "20": { pooled: edCmp({ ...cmp, diff: cmp.diff == null ? null : cmp.diff * 1.5, se: cmp.se == null ? null : cmp.se * 1.4 }) },
+  };
+}
+
+const ED_S1_WITHHELD_TEXT =
+  "S1 hypothesis: difference, SE and p withheld until the planned n (docs/experiments/s1_runup_cap.md; see --study s1)";
+
+/** Early state: S1 gate not met (withheld), outcomes never filled, one exploratory group with a null difference. */
+const ED_WITHHELD: EntryDecisionsResponse = {
+  generated_at: RS_GENERATED_AT,
+  error: null,
+  label: ED_LABEL,
+  raw_rows: 214,
+  horizons: [5, 10, 20],
+  calendar: "spy_sessions",
+  collapsed_rows: 159,
+  distinct_dates: 12,
+  distinct_symbols: 15,
+  taken_rows: 118,
+  reason_counts: { taken: 118, runup_20d_above_max: 26, earnings_blackout: 12, cooldown: 3 },
+  exploratory_header: ED_HEADER,
+  groups: [
+    {
+      name: "reason=runup_20d_above_max",
+      treated: edCounts(26, 9, 11),
+      control: edCounts(118, 12, 15),
+      withheld: ED_S1_WITHHELD_TEXT,
+    },
+    {
+      name: "reason=earnings_blackout",
+      treated: edCounts(12, 7, 8),
+      control: edCounts(118, 12, 15),
+      by_horizon: edHorizons(edCmp()),
+    },
+    {
+      name: "reason=cooldown",
+      treated: edCounts(3, 2, 3),
+      control: edCounts(118, 12, 15),
+      by_horizon: edHorizons(ED_NULL_CMP),
+    },
+    {
+      name: "rule_runup: would withhold vs pass",
+      treated: edCounts(26, 9, 11),
+      control: edCounts(133, 12, 15),
+      withheld: ED_S1_WITHHELD_TEXT,
+    },
+  ],
+  study: {
+    study: "s1",
+    horizon: 10,
+    floor_met: false,
+    gate_met: false,
+    gate_failures: [
+      "skipped: thinned n below the planned floor",
+      "taken: thinned n below the planned floor",
+      "skipped: no_bars share unmeasured (no rows past the 20-session + grace window)",
+    ],
+    floor: {
+      min_dates_each: 40,
+      min_rows_each: 100,
+      applies_to: "thinned rows with the return resolved",
+      max_no_bars_share: 0.1,
+    },
+    skipped: edCounts(26, 9, 11, { thinned_rows: 14, thinned_dates: 6, no_bars_share: null, rows_past_window: 0 }),
+    taken: edCounts(118, 12, 15, { thinned_rows: 61, thinned_dates: 12, no_bars_share: null, rows_past_window: 0 }),
+  },
+  fill_freshness: { last_filled_at: null, pending_rows: 159, no_bars_rows: 0, filled_rows: 0 },
+  registered_studies: ED_S1_REGISTERED,
+};
+
+export const MOCK_ENTRY_DECISIONS = {
+  withheld: ED_WITHHELD,
+  /** Gate met: the pooled S1 result (with SE) is shown. */
+  gate_met: {
+    ...ED_WITHHELD,
+    reason_counts: { taken: 410, runup_20d_above_max: 133, earnings_blackout: 40 },
+    groups: [
+      {
+        name: "reason=runup_20d_above_max",
+        treated: edCounts(133, 48, 31),
+        control: edCounts(410, 52, 40),
+        by_horizon: edHorizons(edCmp({ n_thinned_treated: 104, n_thinned_control: 233, thinned_dates_treated: 44, thinned_dates_control: 50 })),
+      },
+    ],
+    study: {
+      study: "s1",
+      horizon: 10,
+      floor_met: true,
+      gate_met: true,
+      gate_failures: [],
+      floor: ED_WITHHELD.study!.floor,
+      skipped: edCounts(133, 48, 31, { thinned_rows: 104, thinned_dates: 44, no_bars_share: 0.02 }),
+      taken: edCounts(410, 52, 40, { thinned_rows: 233, thinned_dates: 50, no_bars_share: 0.03 }),
+      pooled: edCmp({ n_thinned_treated: 104, n_thinned_control: 233, thinned_dates_treated: 44, thinned_dates_control: 50 }),
+    },
+    fill_freshness: { last_filled_at: "2027-02-20T21:45:00Z", pending_rows: 12, no_bars_rows: 8, filled_rows: 523 },
+  } satisfies EntryDecisionsResponse,
+  /** Empty log: no groups, no study, never filled. */
+  empty: {
+    generated_at: RS_GENERATED_AT,
+    error: null,
+    label: ED_LABEL,
+    raw_rows: 0,
+    horizons: [5, 10, 20],
+    calendar: "nyse_business_days",
+    collapsed_rows: 0,
+    groups: [],
+    study: null,
+    fill_freshness: { last_filled_at: null, pending_rows: 0, no_bars_rows: 0, filled_rows: 0 },
+    registered_studies: ED_S1_REGISTERED,
+  } satisfies EntryDecisionsResponse,
+  /** Top-level read failure. */
+  error: {
+    generated_at: RS_GENERATED_AT,
+    error: "entry decisions unavailable: OperationalError: no such table: entry_decisions",
+    label: ED_LABEL,
+    raw_rows: 0,
+    horizons: [5, 10, 20],
+    calendar: "nyse_business_days",
+    groups: [],
+    study: null,
+    fill_freshness: { last_filled_at: null, pending_rows: 0, no_bars_rows: 0, filled_rows: 0 },
+    registered_studies: ED_S1_REGISTERED,
+  } satisfies EntryDecisionsResponse,
+};
+
 // ================= public mock API (shape-identical to client.ts) =================
 export const mockApi = {
     getWeeklyDigest: async (): Promise<DigestPayload> => {
@@ -9498,6 +9892,16 @@ export const mockApi = {
         items: all.slice(0, capped),
         reason: null,
       };
+    },
+    getRuleStudies: async (): Promise<RuleStudiesResponse> => {
+      await delay(300);
+      return MOCK_RULE_STUDIES.collecting;
+    },
+    getEntryDecisions: async (since?: string): Promise<EntryDecisionsResponse> => {
+      await delay(300);
+      // Honest error path: `since === "error"` returns the backend's fail-open payload.
+      if (since === "error") return MOCK_ENTRY_DECISIONS.error;
+      return MOCK_ENTRY_DECISIONS.withheld;
     },
     getPaperOutcomes: async (since?: string): Promise<PaperOutcomesSnapshot> => {
       await delay(300);

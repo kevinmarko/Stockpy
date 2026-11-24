@@ -5185,3 +5185,250 @@ export interface PaperOutcomesSnapshot {
   /** Set when the backend could not compute outcomes ("paper outcomes unavailable: ..."). */
   error?: string;
 }
+
+// ---- Rule testing (GET /strategy/rule-studies, GET /strategy/entry-decisions) ----
+// Plan: .claude/rule_testing_ui_implementation_plan.md "Endpoints". All returns are FRACTIONS
+// (0.012 = 1.2%). Any metric can be null: render "unavailable" (with the reason when one exists),
+// never 0 (CONSTRAINT #4).
+
+/** Where a study stands. Results exist only when `frozen`; every other state shows no results. */
+export type RuleStudyReadState =
+  | "collecting"
+  | "read_point_reached_unfrozen"
+  | "read_pending"
+  | "frozen"
+  | "frozen_unreadable"
+  | "data_unavailable";
+
+/** The read-only pre-registration block (straight from the backend's RuleStudy). */
+export interface RuleStudyPreregistered {
+  start_date: string;
+  arms: Record<string, number>;
+  control_arm: string;
+  /** The settings key whose live value is the control arm (e.g. PAPER_PIPELINE_ATR_STOP_MULTIPLE). */
+  control_setting: string;
+  planned_entries: number;
+  min_divergent: number;
+  hard_stop_weeks: number;
+  min_shadow_agreement: number;
+  min_comparable_closes: number;
+  one_sided_alpha: number;
+  bootstrap_draws: number;
+}
+
+export interface RuleStudyLegCounts {
+  open: number;
+  closed: number;
+  row_lost: number;
+  total: number;
+}
+
+/** `shadow_agreement()` in the report: `rate` is null (with `reason`) until `min_comparable` closes. */
+export interface RuleStudyShadowAgreement {
+  rate: number | null;
+  matches: number;
+  comparable: number;
+  excluded_non_rule_close: number;
+  pending_today: number;
+  threshold: number;
+  min_comparable: number;
+  reason: string | null;
+}
+
+/** Progress numbers (`build_report(..., compute_results=False)`). All null when `data_unavailable`. */
+export interface RuleStudyProgress {
+  entries: number | null;
+  legs_per_arm: Record<string, RuleStudyLegCounts> | null;
+  divergent_pairs_in_cohort: Record<string, number> | null;
+  weeks_elapsed: number | null;
+  row_lost_share: Record<string, number | null> | null;
+  shadow_agreement: RuleStudyShadowAgreement | null;
+  read_point: boolean | null;
+  read_point_reason: string | null;
+}
+
+export type RuleStudyVerdict = "ADOPT" | "KEEP" | "UNDERPOWERED" | "SHADOW_INVALID";
+
+/** One treatment arm's frozen result. */
+export interface RuleStudyArmResult {
+  multiple: number;
+  pairs: number;
+  dropped: { row_lost: number; unpriced: number; missing_leg: number };
+  divergent: number;
+  marked_to_market: number;
+  mean_d: number | null;
+  lower_bound: number | null;
+  /** e.g. 0.975 */
+  lower_bound_level: number;
+  clusters: number;
+  inference_note: string | null;
+  p5_arm: number | null;
+  p5_control: number | null;
+  tail_no_worse: boolean | null;
+  exploratory?: {
+    mean_holding_days_arm: number | null;
+    mean_holding_days_control: number | null;
+    net_per_capital_day_arm: number | null;
+  };
+  row_lost_warning: boolean;
+  verdict: RuleStudyVerdict | null;
+  verdict_reason: string | null;
+}
+
+/** The frozen `<study>_read.json`: the progress report plus `results` per treatment arm. */
+export interface RuleStudyFrozenRead {
+  study_id: string;
+  start_date?: string;
+  today_et?: string;
+  read_point?: boolean;
+  read_point_reason?: string | null;
+  results: Record<string, RuleStudyArmResult> | null;
+  recommended_arm: string | null;
+}
+
+export interface RuleStudy {
+  study_id: string;
+  title: string;
+  doc_path: string;
+  status: string;
+  preregistered: RuleStudyPreregistered;
+  /** Live value of `preregistered.control_setting`; null when unreadable (never 0). */
+  live_control_value: number | null;
+  paused: boolean;
+  /** e.g. "control_setting_unavailable" or "control_setting_changed"; null when not paused. */
+  pause_reason: string | null;
+  read_state: RuleStudyReadState;
+  read_state_detail: string | null;
+  progress: RuleStudyProgress;
+  frozen_read: RuleStudyFrozenRead | null;
+}
+
+export interface RuleStudiesResponse {
+  generated_at: string;
+  today_et: string;
+  /** Top-level read failure; `studies` is then empty. */
+  error: string | null;
+  studies: RuleStudy[];
+}
+
+/** `_group_counts` for one side of a group. */
+export interface EntryDecisionGroupCounts {
+  rows: number;
+  distinct_dates: number;
+  distinct_symbols: number;
+  resolved_rows: number;
+  resolved_dates: number;
+  unresolved_pending: number;
+  unresolved_no_bars: number;
+  not_a_session: number;
+  rows_past_window: number;
+  no_bars_share: number | null;
+  /** Only on the S1 gate card's skipped/taken (thinned counts at the registered horizon). */
+  thinned_rows?: number;
+  thinned_dates?: number;
+}
+
+/** `compare_groups` result, minus `kept_index`. `diff` is treated (skipped) minus control (taken). */
+export interface EntryDecisionComparison {
+  n_treated: number;
+  n_control: number;
+  mean_treated: number | null;
+  mean_control: number | null;
+  diff: number | null;
+  se: number | null;
+  t: number | null;
+  p: number | null;
+  df: number | null;
+  se_method: string | null;
+  n_time_clusters: number;
+  n_symbols: number;
+  n_raw_treated: number;
+  n_raw_control: number;
+  n_thinned_treated: number;
+  n_thinned_control: number;
+  thinned_dates_treated: number;
+  thinned_dates_control: number;
+  treated_summary: { mean: number | null; median: number | null };
+  control_summary: { mean: number | null; median: number | null };
+  /** Assumption: not emitted by the backend today; rendered when present. */
+  reason?: string | null;
+}
+
+export interface EntryDecisionKellyStrata {
+  strata_formed: number;
+  note: string | null;
+  strata: Array<EntryDecisionComparison & { stratum: string }>;
+}
+
+export interface EntryDecisionHorizonResult {
+  pooled: EntryDecisionComparison;
+  kelly_strata?: EntryDecisionKellyStrata;
+}
+
+export interface EntryDecisionGroup {
+  /** e.g. "reason=runup_20d_above_max" or "rule_runup: would withhold vs pass". */
+  name: string;
+  treated: EntryDecisionGroupCounts;
+  control: EntryDecisionGroupCounts;
+  /** Set (and `by_horizon` absent) while the protected study's gate is not met. */
+  withheld?: string;
+  /** Keyed by horizon in sessions ("5" | "10" | "20"). */
+  by_horizon?: Record<string, EntryDecisionHorizonResult>;
+}
+
+export interface EntryDecisionStudyGate {
+  study: string;
+  horizon: number;
+  floor_met: boolean;
+  gate_met: boolean;
+  gate_failures: string[];
+  floor: {
+    min_dates_each: number;
+    min_rows_each: number;
+    applies_to: string;
+    max_no_bars_share: number;
+  };
+  skipped: EntryDecisionGroupCounts;
+  taken: EntryDecisionGroupCounts;
+  /** Present only when `gate_met`. */
+  pooled?: EntryDecisionComparison;
+  kelly_strata?: EntryDecisionKellyStrata;
+}
+
+export interface EntryDecisionFillFreshness {
+  /** ISO timestamp of the latest filled outcome; null = never filled. */
+  last_filled_at: string | null;
+  pending_rows: number;
+  no_bars_rows: number;
+  filled_rows: number;
+}
+
+export interface EntryDecisionRegisteredStudy {
+  reason: string;
+  rule_column: string;
+  horizon: number;
+  min_dates: number;
+  min_rows: number;
+  max_no_bars_share: number;
+  doc: string;
+}
+
+export interface EntryDecisionsResponse {
+  generated_at: string;
+  error: string | null;
+  label: string;
+  raw_rows: number;
+  horizons: number[];
+  calendar: string;
+  collapsed_rows?: number;
+  distinct_dates?: number;
+  distinct_symbols?: number;
+  taken_rows?: number;
+  reason_counts?: Record<string, number>;
+  exploratory_header?: string;
+  groups: EntryDecisionGroup[];
+  /** null when the log is empty. */
+  study: EntryDecisionStudyGate | null;
+  fill_freshness: EntryDecisionFillFreshness;
+  registered_studies: Record<string, EntryDecisionRegisteredStudy>;
+}

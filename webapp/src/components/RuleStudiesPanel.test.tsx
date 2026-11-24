@@ -1,0 +1,168 @@
+import { describe, it, expect, vi, afterEach } from "vitest";
+import { render, screen, within } from "@testing-library/react";
+import { MemoryRouter } from "react-router";
+import { RuleStudiesPanel } from "./RuleStudiesPanel";
+import { api } from "../api/client";
+import { MOCK_RULE_STUDIES } from "../api/mock";
+import type { RuleStudiesResponse } from "../api/types";
+
+function renderPanel(payload?: RuleStudiesResponse) {
+  if (payload) vi.spyOn(api, "getRuleStudies").mockResolvedValue(payload);
+  return render(
+    <MemoryRouter>
+      <RuleStudiesPanel />
+    </MemoryRouter>
+  );
+}
+
+const ID = "s2_atr_stop";
+
+afterEach(() => vi.restoreAllMocks());
+
+describe("RuleStudiesPanel", () => {
+  it("collecting (the mock default): progress from the payload, agreement unavailable with its reason, no results", async () => {
+    renderPanel();
+    const card = await screen.findByTestId(`rule-study-${ID}`);
+    expect(within(card).getByTestId(`rule-study-state-${ID}`)).toHaveTextContent("Collecting");
+    expect(within(card).getByText("7 of 100 planned")).toBeInTheDocument();
+    expect(within(card).getByText("1 of 25 needed")).toBeInTheDocument(); // arm B
+    expect(within(card).getByText("0 of 25 needed")).toBeInTheDocument(); // arm C: a real measured 0
+    expect(within(card).getByText("0.4 of 26 weeks (hard stop)")).toBeInTheDocument();
+    expect(within(card).getByTestId(`rule-study-agreement-${ID}`)).toHaveTextContent(
+      "unavailable: 2 comparable closes < 10 needed"
+    );
+    expect(within(card).getByTestId(`rule-study-rowlost-${ID}`)).toHaveTextContent("A 0.0%, B 0.0%, C 0.0%");
+    expect(within(card).getByTestId(`rule-study-noresults-${ID}`)).toHaveTextContent("No results until the read is frozen.");
+    expect(within(card).queryByTestId(`rule-study-verdicts-${ID}`)).not.toBeInTheDocument();
+    expect(within(card).queryByTestId(`rule-study-pause-${ID}`)).not.toBeInTheDocument();
+  });
+
+  it("paused: banner shows live 3 vs arm A 2.5, the no-new-legs wording and the controls link", async () => {
+    renderPanel(MOCK_RULE_STUDIES.paused);
+    const banner = await screen.findByTestId(`rule-study-pause-${ID}`);
+    expect(banner).toHaveTextContent("Live PAPER_PIPELINE_ATR_STOP_MULTIPLE is 3 but arm A is 2.5.");
+    expect(banner).toHaveTextContent("No new legs open; existing legs run to exit.");
+    const link = within(banner).getByRole("link");
+    expect(link).toHaveAttribute("href", "/paper-broker#trade-quality-controls");
+  });
+
+  it("paused with an unreadable live setting fails closed with its own wording, never a 0", async () => {
+    renderPanel(MOCK_RULE_STUDIES.paused_unreadable);
+    const banner = await screen.findByTestId(`rule-study-pause-${ID}`);
+    expect(banner).toHaveTextContent("live setting unreadable — paused (fails closed)");
+    expect(banner).toHaveTextContent("No new legs open; existing legs run to exit.");
+    expect(banner).not.toHaveTextContent("is 0");
+    expect(within(banner).getByRole("link")).toHaveAttribute("href", "/paper-broker#trade-quality-controls");
+    // The pre-registered table shows the live value as unavailable too.
+    const prereg = screen.getByTestId(`rule-study-prereg-${ID}`);
+    expect(within(prereg).getByText("Live control value").nextSibling).toHaveTextContent("unavailable");
+  });
+
+  it("read point reached but unfrozen: shows the detail and NO results", async () => {
+    renderPanel(MOCK_RULE_STUDIES.read_point_reached_unfrozen);
+    const card = await screen.findByTestId(`rule-study-${ID}`);
+    expect(within(card).getByTestId(`rule-study-state-${ID}`)).toHaveTextContent("Read point reached, not frozen");
+    const none = within(card).getByTestId(`rule-study-noresults-${ID}`);
+    expect(none).toHaveTextContent("freezes the read");
+    expect(none).toHaveTextContent("No results until the read is frozen.");
+    expect(within(card).getByText("94.0% of 50 comparable closes, needs 90%")).toBeInTheDocument();
+    expect(within(card).queryByTestId(`rule-study-verdicts-${ID}`)).not.toBeInTheDocument();
+    expect(within(card).queryByTestId(`rule-study-recommended-${ID}`)).not.toBeInTheDocument();
+  });
+
+  it("frozen: verdict table with ADOPT and KEEP, the null bound as unavailable with its note, and the recommendation", async () => {
+    renderPanel(MOCK_RULE_STUDIES.frozen);
+    const table = await screen.findByTestId(`rule-study-verdicts-${ID}`);
+    const b = within(table).getByTestId("rule-study-arm-B");
+    expect(within(b).getByText("ADOPT")).toBeInTheDocument();
+    expect(within(b).getByText("+0.42%")).toBeInTheDocument(); // mean d (fraction -> pct)
+    expect(within(b).getByText("+0.11% (97.5%)")).toBeInTheDocument(); // lower bound at its level
+    expect(within(b).getByText("31 / 98")).toBeInTheDocument();
+    const c = within(table).getByTestId("rule-study-arm-C");
+    expect(within(c).getByText("KEEP")).toBeInTheDocument();
+    expect(within(c).getByText("unavailable")).toBeInTheDocument(); // lower_bound null
+    expect(within(c).getByText("degenerate spread across week clusters: lower bound unavailable")).toBeInTheDocument();
+    expect(within(c).queryByText("0.00%")).not.toBeInTheDocument();
+    expect(screen.getByTestId(`rule-study-recommended-${ID}`)).toHaveTextContent(
+      "Recommended arm: B (2). The operator decides."
+    );
+    expect(screen.queryByTestId(`rule-study-noresults-${ID}`)).not.toBeInTheDocument();
+  });
+
+  it("data_unavailable: progress is unavailable with the reason, never 0, and no results", async () => {
+    renderPanel(MOCK_RULE_STUDIES.data_unavailable);
+    const card = await screen.findByTestId(`rule-study-${ID}`);
+    expect(within(card).getByTestId(`rule-study-state-${ID}`)).toHaveTextContent("Data unavailable");
+    const progress = within(card).getByTestId(`rule-study-progress-${ID}`);
+    expect(within(progress).getAllByText(/unavailable: rule-study legs store unreadable/).length).toBeGreaterThanOrEqual(4);
+    expect(within(progress).queryByText(/\b0 of\b/)).not.toBeInTheDocument();
+    expect(within(progress).queryAllByRole("progressbar")).toHaveLength(0);
+    expect(within(card).getByTestId(`rule-study-rowlost-${ID}`)).toHaveTextContent("unavailable");
+    expect(within(card).queryByTestId(`rule-study-verdicts-${ID}`)).not.toBeInTheDocument();
+    expect(within(card).getByTestId(`rule-study-noresults-${ID}`)).toHaveTextContent("No results until the read is frozen.");
+  });
+
+  it("the verdict table appears only when read_state is frozen", async () => {
+    const states = ["collecting", "paused", "paused_unreadable", "read_point_reached_unfrozen", "data_unavailable"] as const;
+    for (const k of states) {
+      vi.restoreAllMocks();
+      const { unmount } = renderPanel(MOCK_RULE_STUDIES[k]);
+      await screen.findByTestId(`rule-study-${ID}`);
+      expect(screen.queryByTestId(`rule-study-verdicts-${ID}`)).not.toBeInTheDocument();
+      unmount();
+    }
+    vi.restoreAllMocks();
+    renderPanel(MOCK_RULE_STUDIES.frozen);
+    expect(await screen.findByTestId(`rule-study-verdicts-${ID}`)).toBeInTheDocument();
+  });
+
+  it("a frozen read whose results are missing says so instead of rendering an empty table", async () => {
+    const base = MOCK_RULE_STUDIES.frozen.studies[0];
+    renderPanel({
+      ...MOCK_RULE_STUDIES.frozen,
+      studies: [{ ...base, frozen_read: { ...base.frozen_read!, results: null, recommended_arm: null } }],
+    });
+    expect(await screen.findByText("The frozen read carries no per-arm results.")).toBeInTheDocument();
+    expect(screen.queryByTestId(`rule-study-verdicts-${ID}`)).not.toBeInTheDocument();
+    expect(screen.getByTestId(`rule-study-recommended-${ID}`)).toHaveTextContent("The operator decides.");
+  });
+
+  it("pre-registered parameters are a collapsed, labelled, read-only table fed by the payload", async () => {
+    renderPanel(MOCK_RULE_STUDIES.collecting);
+    const prereg = await screen.findByTestId(`rule-study-prereg-${ID}`);
+    expect(prereg.tagName).toBe("DETAILS");
+    expect(prereg).not.toHaveAttribute("open");
+    expect(within(prereg).getByText("Pre-registered parameters (read-only)")).toBeInTheDocument();
+    expect(
+      within(prereg).getByText("Pre-registered — changing these is a docs + code change (docs/experiments/s2_atr_stop.md)")
+    ).toBeInTheDocument();
+    expect(within(prereg).getByText("A=2.5, B=2, C=3.5")).toBeInTheDocument();
+    expect(within(prereg).getByText("Bootstrap draws").nextSibling).toHaveTextContent("10000");
+    // read-only: no inputs or buttons
+    expect(within(prereg).queryAllByRole("textbox")).toHaveLength(0);
+    expect(within(prereg).queryAllByRole("button")).toHaveLength(0);
+  });
+
+  it("values come from the payload, not literals", async () => {
+    const base = MOCK_RULE_STUDIES.collecting.studies[0];
+    renderPanel({
+      ...MOCK_RULE_STUDIES.collecting,
+      studies: [{ ...base, preregistered: { ...base.preregistered, planned_entries: 321, hard_stop_weeks: 9 } }],
+    });
+    expect(await screen.findByText("7 of 321 planned")).toBeInTheDocument();
+    expect(screen.getByText("0.4 of 9 weeks (hard stop)")).toBeInTheDocument();
+  });
+
+  it("a top-level backend error is shown, with no study cards", async () => {
+    renderPanel(MOCK_RULE_STUDIES.error);
+    expect(await screen.findByTestId("rule-studies-error")).toHaveTextContent("rule studies unavailable");
+    expect(screen.queryByTestId(`rule-study-${ID}`)).not.toBeInTheDocument();
+  });
+
+  it("an HTTP failure shows the error state inside the panel", async () => {
+    vi.spyOn(api, "getRuleStudies").mockRejectedValue(new Error("boom"));
+    renderPanel();
+    const panel = await screen.findByTestId("rule-studies-panel");
+    expect(await within(panel).findByText(/boom/)).toBeInTheDocument();
+  });
+});
