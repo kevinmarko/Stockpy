@@ -30,7 +30,10 @@ that order and each one is decided in the live chain's order:
    **Cycle-wide blocks.** Some live blocks apply to every BUY of the cycle
    but surface only on the candidates that reached them: the kill switch, a
    ``cycle_error`` abort, an account-level risk-gate check such as
-   ``daily_loss_limit``. An *arm-only* entry (a candidate the live loop did
+   ``daily_loss_limit``, and an attempted BUY failing at the broker or on
+   cash (``submit_error``, ``order_error``, ``sleeve_short_cash``,
+   ``rejected:<status>``: in a broker or quote outage every live BUY fails
+   so). An *arm-only* entry (a candidate the live loop did
    NOT take) never reached them. So whenever the cycle shows one, every
    arm-only entry is withheld in every arm as ``cycle_blocked:<cause>``
    (:func:`cycle_block_reason`). The risk-gate checks are split into
@@ -53,8 +56,17 @@ that order and each one is decided in the live chain's order:
    fills) withholds every candidate in every arm whose daily cap is on (fail
    closed, checked right after the shared rules) and does not apply to an
    arm without one.
-4. **Measured inputs.** No finite positive decision price, or no measured
+4. **Measured inputs.** No usable entry price (below), or no measured
    weight, opens nothing (CONSTRAINT #4).
+
+**Entry price.** A candidate the live loop TOOK with a finite positive
+recorded ``fill_price`` opens its leg, in every arm that takes it, at that
+fill, so arm A's ATR stop is anchored where live's is (the live stop is
+anchored on the position's average fill, not on the decision quote). Every
+other entry (arm-only entries, and a taken one whose fill is unrecorded, e.g.
+an order accepted but not yet filled) opens at the recorded
+``decision_price``: an arm-only entry never reached the broker, so its fill
+is unknowable and the decision quote is the honest stand-in.
 5. **Regime veto** (arms with ``regime_veto`` only): ``rule_regime`` naming a
    veto (``macro_kill_switch``/``hmm_regime``) or an unjudgeable verdict
    (``unavailable``/``error``/``not_evaluated``/missing) withholds; ``None``
@@ -126,6 +138,14 @@ PER_ORDER_RISK_CHECKS = frozenset({"max_correlation", "max_order_rate"})
 RISK_GATE_PREFIX = "risk_gate:"
 #: Live skip reasons that abort the live loop (every later candidate gets it).
 CYCLE_ABORT_REASONS = frozenset({"kill_switch", "cycle_error"})
+#: Live skip reasons of a BUY the live loop ATTEMPTED that then failed at the
+#: broker or on cash (main_orchestrator's submit path): a submission raising,
+#: an order error, the sleeves' short collateral leaving too little cash, or
+#: a broker reject (``rejected:<status>``; a risk-gate block is
+#: ``risk_gate:<check>`` instead). In a broker or quote outage every live BUY
+#: fails this way, so an arm-only entry would have failed too: cycle-wide.
+BROKER_FAILURE_REASONS = frozenset({"submit_error", "order_error", "sleeve_short_cash"})
+REJECTED_PREFIX = "rejected:"
 
 #: ``rule_regime`` values that let a vetoing arm enter.
 REGIME_PASS_VALUES = (None, "off")
@@ -173,11 +193,14 @@ class ArmState:
     status). ``cooldown_symbols``: symbols whose OWN leg in this arm closed on
     the ATR stop inside the live stop re-entry cooldown window (the arm's
     analogue of the live ``stop_reentry_cooldown``; an arm-only leg has no
-    live stop record)."""
+    live stop record). ``today_symbols``: the symbols of those
+    ``entries_today`` legs (so a live entry the arm already made is not
+    counted twice toward its daily cap)."""
 
     open_symbols: frozenset = frozenset()
     entries_today: int = 0
     cooldown_symbols: frozenset = frozenset()
+    today_symbols: frozenset = frozenset()
 
 
 @dataclass
@@ -263,8 +286,9 @@ def cycle_block_reason(candidates: Sequence[Any], kill_switch_active: Any) -> Op
     started: only a bool ``False`` clears it, ``True`` blocks
     (``kill_switch_active``), anything else is unknown and blocks
     (``kill_switch_unknown``). Otherwise the first skipped candidate whose
-    live reason is ``kill_switch``/``cycle_error`` or an account-level
-    ``risk_gate:`` check blocks, as ``live:<reason>``."""
+    live reason is ``kill_switch``/``cycle_error``, a broker or cash failure
+    of an attempted BUY (:data:`BROKER_FAILURE_REASONS`, ``rejected:<status>``)
+    or an account-level ``risk_gate:`` check blocks, as ``live:<reason>``."""
     if type(kill_switch_active).__name__ == "bool_":  # a numpy bool is a real reading
         kill_switch_active = bool(kill_switch_active)
     if kill_switch_active is True:
@@ -275,7 +299,8 @@ def cycle_block_reason(candidates: Sequence[Any], kill_switch_active: Any) -> Op
         if not isinstance(c, Mapping) or str(c.get("outcome") or "") != OUTCOME_SKIPPED:
             continue
         r = str(c.get("reason") or "")
-        if r in CYCLE_ABORT_REASONS or is_account_level_risk_reason(r):
+        if (r in CYCLE_ABORT_REASONS or r in BROKER_FAILURE_REASONS or r.startswith(REJECTED_PREFIX)
+                or is_account_level_risk_reason(r)):
             return f"{LIVE_PREFIX}{r}"
     return None
 
@@ -284,6 +309,17 @@ def any_entry_count_unavailable(candidates: Sequence[Any]) -> bool:
     """True when the live loop could not count today's entries this cycle."""
     return any(isinstance(c, Mapping) and str(c.get("reason") or "") == ENTRY_COUNT_UNAVAILABLE
                for c in candidates or ())
+
+
+def entry_price(cand: Mapping[str, Any]) -> Optional[float]:
+    """The leg's entry price: live's recorded ``fill_price`` for a candidate
+    the live loop took (finite, > 0), else the recorded ``decision_price``;
+    None when neither is usable."""
+    if str(cand.get("outcome") or "") == OUTCOME_TAKEN:
+        fill = _positive_finite(cand.get("fill_price"))
+        if fill is not None:
+            return fill
+    return _positive_finite(cand.get("decision_price"))
 
 
 def candidate_weight(cand: Mapping[str, Any]) -> Optional[float]:
@@ -403,6 +439,7 @@ def arm_states_from_legs(
     a = _study_rows(all_legs)
     out: Dict[str, ArmState] = {}
     counts: Dict[str, int] = {}
+    today_syms: Dict[str, frozenset] = {}
     if len(a):
         # Only legs from about the last two ET sessions can belong to this
         # one: filter first, then convert to ET dates in one vectorised pass,
@@ -412,6 +449,10 @@ def arm_states_from_legs(
         if len(recent):
             today = recent[recent["_ts"].dt.tz_convert(_ET_TZ).dt.date == session_date]
             counts = today.groupby(today["arm"].astype(str)).size().to_dict()
+            today_syms = {
+                str(arm): frozenset(str(s).upper() for s in grp["symbol"])
+                for arm, grp in today.groupby(today["arm"].astype(str))
+            }
     if len(o):
         opens = {
             str(arm): frozenset(str(s).upper() for s in grp["symbol"])
@@ -434,6 +475,7 @@ def arm_states_from_legs(
             open_symbols=opens.get(arm, frozenset()),
             entries_today=int(counts.get(arm, 0)),
             cooldown_symbols=cooled.get(arm, frozenset()),
+            today_symbols=today_syms.get(arm, frozenset()),
         )
     return out
 
@@ -492,7 +534,7 @@ def _decide_one(
         why = budget.check(sector)
         if why is not None:
             return why, None, None
-    if _positive_finite(cand.get("decision_price")) is None:
+    if entry_price(cand) is None:
         return SKIP_PRICE_UNMEASURED, None, None
     weight, why = arm_weight(cand, profile, live_floor=live_floor, max_position_weight=max_position_weight)
     if why is not None:
@@ -516,20 +558,26 @@ def plan_entry_arm_legs(
     max_position_weight: Optional[float] = None,
     live_regime_floor: Optional[float] = None,
     kill_switch_active: Optional[bool] = None,
+    exogenous_entries_today: Iterable[str] = (),
 ) -> EntryArmPlan:
     """Legs each arm of the entry ``study`` opens from this cycle's
     ``candidates``. Never raises.
 
     ``arm_state``: ``{arm: ArmState}``; an arm missing from it opens nothing
     (``arm_state_unavailable``). ``pre_study_open_symbols``: main_pipeline's
-    real open positions entered before ``study.start_date`` (they count
-    toward every arm's sector cap). ``rows_by_symbol``: this cycle's dashboard
+    real open positions the arms' own legs do not stand for: entered before
+    ``study.start_date``, or after it in a cycle where this study opened no
+    control-arm leg (they count toward every arm's sector cap).
+    ``exogenous_entries_today``: those of them live entered earlier this ET
+    session; each counts toward the daily cap of every arm that does not
+    already hold it. ``rows_by_symbol``: this cycle's dashboard
     rows (sectors of open symbols; ``Market Cap`` and ``ATR`` for the leg).
     ``max_position_weight`` defaults to ``settings.MAX_POSITION_WEIGHT``;
     ``live_regime_floor`` to the control arm's ``regime_size_floor`` (the
     study pauses when the live floor differs from it). Every leg's
-    ``source_entry_ts`` is ``decided_at`` and its entry price the recorded
-    ``decision_price``; ``cycle_id`` is informational (the caller stamps
+    ``source_entry_ts`` is ``decided_at`` and its entry price
+    :func:`entry_price` (live's fill for a taken candidate, else the
+    recorded ``decision_price``); ``cycle_id`` is informational (the caller stamps
     ``opened_cycle_id``). ``kill_switch_active``: the global kill switch
     when the live loop started this cycle
     (``entry_candidates["kill_switch_active"]``); None means unknown, which
@@ -560,6 +608,7 @@ def plan_entry_arm_legs(
             raise ValueError("live regime floor is not finite")
         sectors = sector_lookup(rows_by_symbol)
         pre_study = {str(s).upper() for s in pre_study_open_symbols if str(s).strip()}
+        exog_today = {str(s).upper() for s in exogenous_entries_today if str(s).strip()}
         rows = {str(k).upper(): v for k, v in (rows_by_symbol or {}).items()}
         cands = list(candidates or [])
         block = cycle_block_reason(cands, kill_switch_active)
@@ -597,8 +646,11 @@ def plan_entry_arm_legs(
                 for s in open_now | pre_study:
                     sec = sectors.get(s, UNKNOWN_SECTOR)
                     counts[sec] = counts.get(sec, 0) + 1
+                # Live entries today that the arm's own legs do not stand for.
+                used_today = int(state.entries_today) + len(
+                    exog_today - open_now - {str(x).upper() for x in state.today_symbols})
                 budget = EntryBudget(
-                    remaining_entries=(None if daily is None else max(0, int(daily) - int(state.entries_today))),
+                    remaining_entries=(None if daily is None else max(0, int(daily) - used_today)),
                     max_per_sector=int(per_sector or 0),
                     sector_counts=counts,
                 )
@@ -636,7 +688,7 @@ def plan_entry_arm_legs(
                         "arm": arm,
                         "symbol": sym,
                         "source_entry_ts": src_ts,
-                        "source_entry_price": _positive_finite(cand.get("decision_price")),
+                        "source_entry_price": entry_price(cand),
                         "qty": None,
                         "market_cap": _positive_finite(row.get("Market Cap")),
                         "atr_multiple": float(study.arms[arm]),

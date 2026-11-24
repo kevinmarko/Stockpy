@@ -49,6 +49,7 @@ PAUSE_CONTROL_UNAVAILABLE = "control_setting_unavailable"
 PAUSE_CONTROL_MISMATCH = "control_setting_changed"
 PAUSE_ENTRY_CONTROL_MISMATCH = "entry_control_changed"
 PAUSE_ENTRY_CONTROL_UNAVAILABLE = "entry_control_unavailable"
+PAUSE_ENTRY_DECISION_LOG_OFF = "entry_decision_log_off"
 
 _CONTROL_TOL = 1e-9
 
@@ -352,6 +353,11 @@ def _entry_pause_reason(study: RuleStudy, settings_obj: Any) -> Optional[str]:
     prof = study.entry_profiles.get(study.control_arm)
     if prof is None:
         return PAUSE_ENTRY_CONTROL_UNAVAILABLE
+    # The arms are fed from the entry-decision recorder: with the log off no
+    # candidates are published, so say the study is paused rather than let it
+    # look like it is collecting.
+    if getattr(settings_obj, "ENTRY_DECISION_LOG_ENABLED", None) is not True:
+        return PAUSE_ENTRY_DECISION_LOG_OFF
     for field_name, attr in ENTRY_CONTROL_SETTINGS:
         if not hasattr(settings_obj, field_name):
             return f"{PAUSE_ENTRY_CONTROL_UNAVAILABLE}:{field_name}"

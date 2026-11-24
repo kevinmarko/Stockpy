@@ -349,3 +349,63 @@ def test_entry_report_without_results_is_not_pending_for_want_of_them():
     assert rep["read_point"] is True and rep["results"] is None
     assert rep.get("results_computed") is False
     assert rsr.read_pending_reason(rep) != "no results computed"
+
+
+def test_entry_study_card_shows_its_own_preregistration_and_session_progress(monkeypatch, tmp_path):
+    _s3_only(monkeypatch, lambda self, study_id, *, strict=False: {"2026-11-25"})
+    s = _one(tmp_path, today=date(2026, 11, 27))
+    pre = s["preregistered"]
+    assert pre["planned_days"] == 60 and pre["min_divergent_weeks"] == 8
+    assert pre["benchmark_symbol"] == "SPY" and "planned_entries" not in pre
+    prog = s["progress"]
+    assert prog["sessions"] == 1 and prog["planned_days"] == 60
+    assert prog["divergent_pairs_in_cohort"] is None
+
+
+def test_entry_study_does_not_need_the_real_closes(monkeypatch, tmp_path):
+    """S3's agreement is against the entry-decision log, so unreadable paper
+    closes (S2's source) do not make its card unavailable."""
+    _s3_only(monkeypatch, lambda self, study_id, *, strict=False: {"2026-11-25"})
+    monkeypatch.setattr(rsr, "_load_real_closes", lambda: None)
+    s = _one(tmp_path, today=date(2026, 11, 27))
+    assert s["read_state"] == "collecting"
+
+
+def test_frozen_entry_study_skips_the_decision_log_read(monkeypatch, tmp_path):
+    _s3_only(monkeypatch, lambda self, study_id, *, strict=False: {"2026-11-25"})
+
+    def no_read(since):
+        raise AssertionError("the decision log is read for a frozen study")
+
+    monkeypatch.setattr(rsr, "_load_entry_decisions", no_read)
+    p = tmp_path / "rule_studies" / f"{_S3.study_id}_read.json"
+    p.parent.mkdir(parents=True)
+    p.write_text(json.dumps({"study_id": _S3.study_id, "today_et": "2026-11-27",
+                             "results": {"B": {"verdict": "KEEP"}}}))
+    s = _one(tmp_path, today=date(2026, 11, 27))
+    assert s["read_state"] == "frozen"
+
+
+def test_concurrent_misses_compute_once(monkeypatch, tmp_path):
+    import threading
+
+    legs = _cohort(SMALL, 5)
+    _feed(monkeypatch, legs, _real(legs))
+    calls = []
+    real_compute = prs._compute
+    gate = threading.Event()
+
+    def slow(today, output_dir):
+        calls.append(1)
+        gate.wait(2)
+        return real_compute(today, output_dir)
+
+    monkeypatch.setattr(prs, "_compute", slow)
+    threads = [threading.Thread(target=prs.compute_rule_studies,
+                                kwargs=dict(today=TODAY, output_dir=str(tmp_path))) for _ in range(4)]
+    for t in threads:
+        t.start()
+    gate.set()
+    for t in threads:
+        t.join(5)
+    assert len(calls) == 1

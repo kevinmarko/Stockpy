@@ -85,9 +85,9 @@ def test_candidates_are_published_with_regime_fields(monkeypatch):
     assert cand["hmm_risk_on_probability"] is None
 
 
-def test_candidates_published_even_when_the_store_write_is_gated_off(monkeypatch):
-    # The in-memory hand-off is independent of the DB write; RuleShadowStep
-    # applies its own should_persist gate before writing any leg.
+def test_nothing_published_when_the_store_write_is_gated_off(monkeypatch):
+    # The arms are fed only with decisions that reached the log, so arm A's
+    # agreement check never sees a leg whose live decision row is missing.
     _flags(monkeypatch)
     _log_on(monkeypatch)
     _stack(monkeypatch)
@@ -96,7 +96,46 @@ def test_candidates_published_even_when_the_store_write_is_gated_off(monkeypatch
         pd.DataFrame([_row("AAA", "BUY", 0.05, 20.0, "Tech")]), dry_run=False,
         may_persist=lambda: False, cycle_id="cyc-s3", entry_candidates_out=out,
     ))
-    assert [c["symbol"] for c in out["candidates"]] == ["AAA"]
+    assert out == {}
+
+
+def test_nothing_published_when_the_store_write_fails(monkeypatch):
+    import data.entry_decision_store as eds
+
+    _flags(monkeypatch)
+    _log_on(monkeypatch)
+    _stack(monkeypatch)
+
+    def boom(self, recorder):
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(eds.EntryDecisionStore, "write_cycle", boom)
+    out: dict = {}
+    asyncio.run(main_orchestrator._execute_broker_orders(
+        pd.DataFrame([_row("AAA", "BUY", 0.05, 20.0, "Tech")]), dry_run=False,
+        may_persist=lambda: True, cycle_id="cyc-s3", entry_candidates_out=out,
+    ))
+    assert out == {}
+
+
+def test_kill_switch_is_read_once_at_the_start_of_the_cycle(monkeypatch):
+    _flags(monkeypatch)
+    _log_on(monkeypatch)
+    broker, _ = _stack(monkeypatch)
+    calls: list = []
+
+    def reader():
+        calls.append(len(broker.submitted))  # orders sent so far when read
+        return True
+
+    monkeypatch.setattr(main_orchestrator, "_kill_switch_active_now", reader)
+    out: dict = {}
+    asyncio.run(main_orchestrator._execute_broker_orders(
+        pd.DataFrame([_row("AAA", "BUY", 0.05, 20.0, "Tech")]), dry_run=False,
+        may_persist=lambda: True, cycle_id="cyc-s3", entry_candidates_out=out,
+    ))
+    assert calls == [0]
+    assert out["kill_switch_active"] is True
 
 
 def test_dry_run_publishes_nothing(monkeypatch):
@@ -154,6 +193,41 @@ def test_broker_step_sets_no_key_when_no_candidates(monkeypatch):
     ctx = _ctx(dashboard_df=pd.DataFrame({"Symbol": ["AAA"], "Action Signal": ["BUY"]}))
     asyncio.run(ps.BrokerExecutionStep().run(ctx))
     assert ps._ENTRY_CANDIDATES_KEY not in ctx.context_extras
+
+
+def test_broker_step_hands_off_a_session_with_no_candidates(monkeypatch):
+    """``candidates == []`` is a measured zero: it reaches RuleShadowStep (the
+    study's run marker), unlike nothing published at all."""
+    import shared.market_hours as mh
+
+    async def fake_exec(final_df, dry_run, macro_dto=None, may_persist=None, cycle_id=None,
+                        market_open=None, entry_candidates_out=None):
+        entry_candidates_out.update(cycle_id="c0", decided_at=datetime(2026, 11, 25, 15, tzinfo=timezone.utc),
+                                    candidates=[], kill_switch_active=False, open_at_start=[])
+
+    monkeypatch.setattr(main_orchestrator, "_execute_broker_orders", fake_exec)
+    monkeypatch.setattr(mh, "is_us_market_open_now", lambda now: True)
+    monkeypatch.setattr(settings, "ADVISORY_ONLY", False)
+    ctx = _ctx(dashboard_df=pd.DataFrame({"Symbol": ["AAA"], "Action Signal": ["HOLD"]}))
+    asyncio.run(ps.BrokerExecutionStep().run(ctx))
+    assert ctx.context_extras[ps._ENTRY_CANDIDATES_KEY]["candidates"] == []
+
+
+def test_rule_shadow_step_passes_an_empty_candidate_list(monkeypatch):
+    import execution.rule_shadow as rsh
+
+    seen: dict = {}
+    monkeypatch.setattr(rsh, "run_rule_shadow", lambda *, entry_candidates=None, **kw: seen.update(
+        entry_candidates=entry_candidates) or {"ran": True})
+    monkeypatch.setattr(settings, "RULE_STUDIES_ENABLED", True)
+    cands = {"cycle_id": "c0", "decided_at": datetime(2026, 11, 25, 15, tzinfo=timezone.utc), "candidates": []}
+    ctx = _ctx(dashboard_df=pd.DataFrame({"Symbol": ["AAA"], "Action Signal": ["HOLD"], "Price": [20.0]}))
+    ctx.context_extras[ps._ENTRY_CANDIDATES_KEY] = cands
+    ctx.context_extras[ps._BROKER_MARKET_CLOCK_KEY] = {
+        "at": datetime(2026, 11, 25, 15, tzinfo=timezone.utc), "open": True}
+    monkeypatch.setattr(ps, "should_persist", lambda c: True)
+    asyncio.run(ps.RuleShadowStep().run(ctx))
+    assert seen.get("entry_candidates") is cands
 
 
 def test_broker_step_keeps_a_stand_in_call_shape(monkeypatch):
@@ -301,7 +375,7 @@ def test_entry_study_does_not_pause_under_the_priority_queue():
         PAPER_PIPELINE_ATR_STOP_MULTIPLE=2.5, PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=0,
         PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR=2, PAPER_PIPELINE_MAX_RUNUP_20D=0.0,
         HMM_BEAR_MIN_SIZE_MULTIPLIER=0.25, PAPER_PIPELINE_SKIP_REGIME_GATES=True,
-        HMM_REGIME_GATE_MODE="size_down",
+        HMM_REGIME_GATE_MODE="size_down", ENTRY_DECISION_LOG_ENABLED=True,
     )
     assert rs.pause_reason(s3, SimpleNamespace(**live, EXECUTION_PRIORITY_QUEUE_ENABLED=True)) is None
 

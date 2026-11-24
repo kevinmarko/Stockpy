@@ -198,6 +198,32 @@ def test_idempotent_rerun_of_the_same_cycle(tmp_path):
     assert len(st.read_frame()) == 3
 
 
+def test_the_runner_never_reads_the_whole_ledger(tmp_path, monkeypatch):
+    st = _store(tmp_path)
+    _run(st, _paper(), _df(("AAPL", "BUY", 101.0, 2.0)))
+    calls = []
+    real = st.read_frame
+
+    def spy(study_id=None, status=None, **kw):
+        calls.append((study_id, status))
+        return real(study_id, status, **kw)
+
+    monkeypatch.setattr(st, "read_frame", spy)
+    _run(st, _paper(), _df(("AAPL", "HOLD", 101.0, 2.0)), now=T0 + timedelta(hours=1))
+    assert all(status == "open" for _, status in calls)  # open legs only, never the full frame
+
+
+def test_a_held_position_whose_legs_closed_long_ago_is_not_reported_late(tmp_path):
+    # The exit study's legs closed weeks ago (shadow stop) while live still
+    # holds the position: the bounded read keeps a held symbol's legs, so the
+    # entry is recognised as already paired, not re-planned as late_open.
+    st = _store(tmp_path)
+    _run(st, _paper(), _df(("AAPL", "BUY", 101.0, 2.0)))
+    _run(st, _paper(), _df(("AAPL", "SELL", 90.0, 2.0)), now=T0 + timedelta(hours=1))
+    s = _run(st, _paper(), _df(("AAPL", "HOLD", 95.0, 2.0)), now=T0 + timedelta(days=21))
+    assert s["studies"]["s2_atr_stop"]["skipped"] == {} and s["opened"] == 0
+
+
 def test_signal_exit_closes_every_arm_at_row_price(tmp_path):
     st = _store(tmp_path)
     _run(st, _paper(), _df(("AAPL", "BUY", 101.0, 2.0)))
@@ -600,14 +626,14 @@ def test_entry_legs_are_all_or_nothing_across_arms(tmp_path, entry_pause, monkey
 def test_entry_legs_are_one_store_write(tmp_path, entry_pause, monkeypatch):
     st = _store(tmp_path)
     calls = []
-    real = st.open_legs
+    real = st.open_legs_and_record_run
 
     def spy(legs, **kw):
         legs = list(legs)
         calls.append(sorted({leg["arm"] for leg in legs}))
         return real(legs, **kw)
 
-    monkeypatch.setattr(st, "open_legs", spy)
+    monkeypatch.setattr(st, "open_legs_and_record_run", spy)
     gates = []
     s = _run3(st, _ec(_cand3("AAA"), _cand3("BBB", "skipped", "runup_20d_above_max", ew=None,
                                             kelly_target=0.03, roc_20=0.3)),
@@ -769,14 +795,68 @@ def test_pre_study_positions_count_toward_the_sector_cap(tmp_path, entry_pause):
     )
     df = _df(("OLD1", "HOLD", 10.0, 1.0), ("NEW1", "HOLD", 10.0, 1.0),
              ("T1", "BUY", 100.0, 2.0), ("T2", "BUY", 100.0, 2.0)).assign(sector="Tech")
+    _seed_leg(st, "NEW1", arms="A")  # S3 took NEW1 in its entry cycle (arm A only, here)
     s = _run3(st, _ec(_cand3("T1"), _cand3("T2"), open_at_start=["OLD1", "NEW1"]), paper=paper, df=df)
     e = s["studies"]["s3_entry_rules"]["entry"]
     arms = e["arms"]
-    # OLD1 (pre-study, Tech) + T1 fill Tech's two slots; NEW1 is post-study
-    # (an arm's own legs stand for it), so it does not count.
-    assert arms["A"]["planned"] == 1 and arms["A"]["skipped"] == {"sector_cap": 1}
+    # OLD1 (pre-study, Tech) + T1 fill Tech's two slots in arm C; NEW1 is
+    # post-start with an arm-A leg (the arms' own legs stand for it), so it
+    # is not counted again as a holding.
+    assert arms["C"]["planned"] == 1 and arms["C"]["skipped"] == {"sector_cap": 1}
     assert arms["B"]["planned"] == 2
     assert e["pre_study_source"] == "open_at_start" and e["pre_study_unresolved"] == 0
+    assert e["pre_study_exogenous_post_start"] == 0
+
+
+def _seed_leg(st, sym, arms="ABCDEF", ts=datetime(2026, 11, 25, 14, 0, tzinfo=timezone.utc)):
+    """Legs the study opened for ``sym`` in an earlier cycle (decision time ``ts``)."""
+    st.open_legs([{"study_id": "s3_entry_rules", "arm": a, "symbol": sym, "source_entry_ts": ts,
+                   "source_entry_price": 10.0, "atr_multiple": 2.5, "entry_atr": 1.0,
+                   "atr_source": "decision_row", "weight": 0.02} for a in arms],
+                 opened_at=ts, opened_cycle_id="earlier")
+
+
+def test_live_position_the_study_missed_counts_like_a_pre_study_holding(tmp_path, entry_pause):
+    # NEW1 was bought live after the start in a cycle where S3 opened no legs
+    # (timeout / error / pause): no arm-A leg. Live then takes T1 and skips T2
+    # at sector_cap (NEW1 + T1 fill Tech); arm A must skip T2 exactly so.
+    st = _store(tmp_path)
+    paper = FakePaperStore(positions=[{"symbol": "NEW1", "qty": 1.0, "avg_entry_price": 10.0}],
+                           entry_ts={"NEW1": datetime(2026, 11, 25, 14, 0)})
+    ec = _ec(_cand3("T1"), _cand3("T2", "skipped", "sector_cap"), open_at_start=["NEW1"])
+    s = _run3(st, ec, paper=paper, df=_tech_df("NEW1"))
+    e = s["studies"]["s3_entry_rules"]["entry"]
+    assert e["pre_study_exogenous_post_start"] == 1
+    legs = _s3(st)
+    assert sorted(legs[legs["arm"] == "A"]["symbol"]) == ["T1"]
+    assert e["arms"]["A"]["skipped"] == {"sector_cap": 1}
+    assert sorted(legs[legs["arm"] == "B"]["symbol"]) == ["T1", "T2"]  # no sector cap
+
+
+def test_a_missed_live_entry_today_counts_toward_the_daily_cap(tmp_path, entry_pause):
+    # Arm A's daily cap is 3; NEW1 (bought live at 09:00 ET today, no A leg)
+    # uses one slot, so only two of three candidates enter.
+    st = _store(tmp_path)
+    paper = FakePaperStore(positions=[{"symbol": "NEW1", "qty": 1.0, "avg_entry_price": 10.0}],
+                           entry_ts={"NEW1": datetime(2026, 11, 25, 14, 0)})
+    ec = _ec(*[_cand3(f"X{i}", sector=f"S{i}") for i in range(3)], open_at_start=["NEW1"])
+    s = _run3(st, ec, paper=paper)
+    arms = s["studies"]["s3_entry_rules"]["entry"]["arms"]
+    assert arms["A"]["planned"] == 2 and arms["A"]["skipped"] == {"daily_entry_cap": 1}
+    assert arms["B"]["planned"] == 3  # no daily cap
+
+
+def test_a_live_entry_the_arm_already_made_today_is_not_counted_twice(tmp_path, entry_pause):
+    # Every arm took NEW1 earlier today (its own leg counts it): no double count.
+    st = _store(tmp_path)
+    _seed_leg(st, "NEW1")
+    paper = FakePaperStore(positions=[{"symbol": "NEW1", "qty": 1.0, "avg_entry_price": 10.0}],
+                           entry_ts={"NEW1": datetime(2026, 11, 25, 14, 0)})
+    ec = _ec(*[_cand3(f"X{i}", sector=f"S{i}") for i in range(3)], open_at_start=["NEW1"])
+    s = _run3(st, ec, paper=paper)
+    e = s["studies"]["s3_entry_rules"]["entry"]
+    assert e["pre_study_exogenous_post_start"] == 0
+    assert e["arms"]["A"]["planned"] == 2  # 3 - its own NEW1 leg
 
 
 def _tech_df(*held):
@@ -812,9 +892,12 @@ def test_post_study_holding_sold_this_cycle_does_not_count(tmp_path, entry_pause
         {"symbol": "NEW1", "strategy_id": "main_pipeline", "entry_ts": "2026-11-01T14:00:00+00:00",
          "exit_ts": "2026-11-10T15:00:00+00:00"},
     ])
+    _seed_leg(st, "NEW1", arms="A")
     s = _run3(st, _ec(_cand3("T1"), _cand3("T2"), open_at_start=["NEW1"]), paper=paper,
               df=_tech_df("NEW1"))
-    assert _sector_planned(s) == 2
+    # Post-start with an arm-A leg: arm C (no NEW1 leg of its own) does not count it.
+    assert s["studies"]["s3_entry_rules"]["entry"]["arms"]["C"]["planned"] == 2
+    assert s["studies"]["s3_entry_rules"]["entry"]["pre_study_exogenous_post_start"] == 0
 
 
 def test_unresolved_open_at_start_entry_counts_as_pre_study(tmp_path, entry_pause):
@@ -845,8 +928,9 @@ def test_open_at_start_entry_ts_is_used_when_given(tmp_path, entry_pause):
     ec = _ec(_cand3("T1"), _cand3("T2"),
              open_at_start=[{"symbol": "OLD1", "entry_ts": "2026-11-20T15:00:00+00:00"},
                             {"symbol": "NEW1", "entry_ts": "2026-11-25T14:00:00+00:00"}])
+    _seed_leg(st, "NEW1", arms="A")
     s = _run3(st, ec, df=_tech_df("OLD1", "NEW1"))
-    assert _sector_planned(s) == 1
+    assert s["studies"]["s3_entry_rules"]["entry"]["arms"]["C"]["planned"] == 1  # OLD1 + T1
 
 
 def test_an_open_position_bought_this_cycle_is_resolved_from_its_earlier_close(tmp_path, entry_pause):
@@ -974,10 +1058,59 @@ def test_marker_write_failure_is_an_entry_error(tmp_path, entry_pause, monkeypat
     def boom(*a, **k):
         raise RuntimeError("runs table locked")
 
-    monkeypatch.setattr(st, "record_study_run", boom)
+    # The marker insert fails inside the one transaction: the legs roll back too.
+    monkeypatch.setattr(st, "_insert_run", boom)
     s = _run3(st, _ec(_cand3("AAA")))
     e = s["studies"]["s3_entry_rules"]["entry"]
     assert s["error"] is None and "runs table locked" in e["error"] and e["run_recorded"] is False
+    assert _s3(st).empty and s["opened"] == 0
+    assert st.observed_sessions("s3_entry_rules") == set()
+
+
+def _run_statuses(st):
+    from sqlalchemy import text
+
+    with st.engine.connect() as conn:
+        return [r[0] for r in conn.execute(text("SELECT status FROM rule_study_runs ORDER BY id"))]
+
+
+@pytest.mark.parametrize("ks,status", [(None, "unmeasured:kill_switch_unknown"),
+                                       (_MISSING, "unmeasured:kill_switch_unknown"),
+                                       (True, "ok"), (False, "ok")])
+def test_marker_status_marks_an_unknown_kill_switch_unmeasured(tmp_path, entry_pause, ks, status):
+    st = _store(tmp_path)
+    s = _run3(st, _ec(_cand3("AAA"), kill_switch_active=ks))
+    assert s["studies"]["s3_entry_rules"]["entry"]["run_status"] == status
+    assert _run_statuses(st) == [status]
+    assert st.observed_sessions("s3_entry_rules") == (set() if status != "ok" else {"2026-11-25"})
+
+
+def test_marker_status_marks_an_unavailable_entry_count_unmeasured(tmp_path, entry_pause):
+    st = _store(tmp_path)
+    s = _run3(st, _ec(_cand3("AAA"), _cand3("BBB", "skipped", "entry_count_unavailable", sector="Health")))
+    assert s["studies"]["s3_entry_rules"]["entry"]["run_status"] == "unmeasured:entry_count_unavailable"
+    assert st.observed_sessions("s3_entry_rules") == set()
+
+
+def test_gate_is_checked_right_before_the_single_write(tmp_path, entry_pause, monkeypatch):
+    st = _store(tmp_path)
+    order = []
+    real = st.open_legs_and_record_run
+    monkeypatch.setattr(st, "open_legs_and_record_run",
+                        lambda legs, **kw: order.append("write") or real(legs, **kw))
+    _run3(st, _ec(_cand3("AAA")), may=lambda: order.append("gate") or True)
+    assert order == ["gate", "write"]
+
+
+def test_taken_candidate_legs_anchor_on_the_live_fill(tmp_path, entry_pause):
+    # Live bought AAA at 100.4 (decision quote 100.0); RUN is arm-only (C).
+    st = _store(tmp_path)
+    _run3(st, _ec(_cand3("AAA", fill_price=100.4),
+                  _cand3("RUN", "skipped", "runup_20d_above_max", ew=None, kelly_target=0.03,
+                         roc_20=0.3, sector="Health", price=50.0)))
+    legs = _s3(st)
+    assert set(legs[legs["symbol"] == "AAA"]["source_entry_price"]) == {100.4}
+    assert set(legs[legs["symbol"] == "RUN"]["source_entry_price"]) == {50.0}
 
 
 # -- pauses are logged -----------------------------------------------------------
