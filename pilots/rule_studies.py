@@ -71,6 +71,9 @@ _FREEZE_HOW = ("the daily report freezes it (launchd com.investyo.daily-rule-evi
                "or python scripts/rule_study_report.py)")
 
 _cache_lock = threading.Lock()
+# One computation in flight: requests that miss the cache together wait for
+# it instead of each re-reading the ledger and the decision log.
+_compute_lock = threading.Lock()
 _cache: Dict[Tuple[Optional[str], Optional[str]], Tuple[float, Dict[str, Any]]] = {}
 
 
@@ -128,6 +131,22 @@ def _live_value(settings_obj: Any, name: str) -> Optional[float]:
 
 
 def _preregistered(study: Any) -> Dict[str, Any]:
+    if _is_entry(study):
+        return {
+            "start_date": study.start_date.isoformat(),
+            "arms": {str(k): float(v) for k, v in sorted(study.arms.items())},
+            "control_arm": study.control_arm,
+            "planned_days": _int_or_none(study.planned_days),
+            "min_divergent_weeks": _int_or_none(study.min_divergent_weeks),
+            "min_agreement_entries": _int_or_none(study.min_agreement_entries),
+            "max_row_lost_share": _float_or_none(study.max_row_lost_share),
+            "benchmark_symbol": study.benchmark_symbol,
+            "hard_stop_weeks": int(study.hard_stop_weeks),
+            "min_shadow_agreement": float(study.min_shadow_agreement),
+            "one_sided_alpha": float(study.one_sided_alpha),
+            "bootstrap_draws": int(study.bootstrap_draws),
+            "bootstrap_seed": int(study.bootstrap_seed),
+        }
     return {
         "start_date": study.start_date.isoformat(),
         "arms": {str(k): float(v) for k, v in sorted(study.arms.items())},
@@ -146,6 +165,22 @@ def _preregistered(study: Any) -> Dict[str, Any]:
 
 _AGREEMENT_COUNTS = ("matches", "comparable", "excluded_non_rule_close", "pending_today")
 
+# Entry studies' progress fields beyond the exit-study block (S3).
+_ENTRY_PROGRESS_KEYS = ("sessions", "planned_days", "unobserved_sessions", "sessions_unavailable",
+                        "divergent_weeks_per_arm", "min_divergent_weeks", "hard_stop")
+
+
+def _is_entry(study: Any) -> bool:
+    return str(getattr(study, "kind", None) or "exit") == "entry"
+
+
+def _int_or_none(v: Any) -> Optional[int]:
+    return None if v is None else int(v)
+
+
+def _float_or_none(v: Any) -> Optional[float]:
+    return None if v is None else float(v)
+
 
 def _agreement(ag: Any, real_readable: bool) -> Any:
     """The A-shadow agreement; its counts are null (not 0) when the real closes were unreadable."""
@@ -160,15 +195,33 @@ def _agreement(ag: Any, real_readable: bool) -> Any:
 
 
 def _progress(rep: Optional[Mapping[str, Any]], legs_readable: bool, weeks: Optional[float],
-              real_readable: bool = True) -> Dict[str, Any]:
+              real_readable: bool = True, entry: bool = False) -> Dict[str, Any]:
     """Progress block. Leg-derived numbers are null when the legs are unreadable;
-    the agreement counts are null when the real closes are."""
+    the agreement counts are null when the real closes are (exit studies only:
+    an entry study's agreement is against the entry-decision log). An entry
+    study's block adds its session counts (``_ENTRY_PROGRESS_KEYS``)."""
     if rep is None or not legs_readable:
-        return {
+        out = {
             "entries": None, "legs_per_arm": None, "divergent_pairs_in_cohort": None,
             "weeks_elapsed": weeks, "row_lost_share": None, "shadow_agreement": None,
             "read_point": None, "read_point_reason": None,
         }
+        if entry:
+            out.update({k: None for k in _ENTRY_PROGRESS_KEYS})
+        return out
+    if entry:
+        out = {
+            "entries": rep.get("entries"),
+            "legs_per_arm": rep.get("legs_per_arm"),
+            "divergent_pairs_in_cohort": None,
+            "weeks_elapsed": rep.get("weeks_elapsed"),
+            "row_lost_share": rep.get("row_lost_share"),
+            "shadow_agreement": rep.get("shadow_agreement"),
+            "read_point": rep.get("read_point"),
+            "read_point_reason": rep.get("read_point_reason"),
+        }
+        out.update({k: rep.get(k) for k in _ENTRY_PROGRESS_KEYS})
+        return out
     return {
         "entries": rep.get("entries"),
         "legs_per_arm": rep.get("legs_per_arm"),
@@ -215,19 +268,24 @@ def _study_card(study: Any, legs: Any, legs_error: Optional[str], real: Any,
     # against the live entry decisions: load both (strict reads, as the CLI),
     # so its progress is real and an unreadable source is never shown as empty.
     # No benchmark: compute_results=False stops before any market adjustment.
-    entry_inputs: Dict[str, Any] = {}
-    entry_unavailable: Optional[str] = None
-    if getattr(study, "kind", None) == rs.KIND_ENTRY:
-        decisions, decisions_error = rsr._load_entry_decisions(study.start_date)
-        observed, observed_error, observed_raised = rsr._load_observed_sessions(store, study)
-        entry_inputs = dict(decisions=decisions, observed_sessions=observed, observed_error=observed_error)
-        entry_unavailable = decisions_error or (observed_error if observed_raised else None)
-    if legs_readable:
-        rep = rsr.build_report(study, legs, real, today, compute_results=False, **entry_inputs)
-    card["progress"] = _progress(rep, legs_readable, weeks, real_readable=real is not None)
-
+    entry = _is_entry(study)
     path = (Path(output_dir) / "rule_studies" / f"{study.study_id}_read.json"
             if output_dir is not None else rsr.frozen_read_path(study))
+    entry_inputs: Dict[str, Any] = {}
+    entry_unavailable: Optional[str] = None
+    if entry:
+        observed, observed_error, observed_raised = rsr._load_observed_sessions(store, study)
+        entry_inputs = dict(observed_sessions=observed, observed_error=observed_error)
+        entry_unavailable = observed_error if observed_raised else None
+        if not path.exists():  # a frozen study needs no decision-log read per request
+            decisions, decisions_error = rsr._load_entry_decisions(study.start_date)
+            entry_inputs["decisions"] = decisions
+            entry_unavailable = entry_unavailable or decisions_error
+    if legs_readable:
+        rep = rsr.build_report(study, legs, real, today, compute_results=False, **entry_inputs)
+    card["progress"] = _progress(rep, legs_readable, weeks,
+                                 real_readable=entry or real is not None, entry=entry)
+
     if path.exists():  # read only; this module never writes it
         try:
             frozen = json.loads(path.read_text())
@@ -248,7 +306,10 @@ def _study_card(study: Any, legs: Any, legs_error: Optional[str], real: Any,
         card["frozen_read"] = frozen
         return card
 
-    if legs_error is not None or real is None or entry_unavailable:
+    # An entry study does not read the real closes (its agreement is against
+    # the entry-decision log), so only its own sources make it unavailable.
+    real_missing = real is None and not entry
+    if legs_error is not None or real_missing or entry_unavailable:
         card["read_state"] = READ_DATA_UNAVAILABLE
         card["read_state_detail"] = legs_error or entry_unavailable or "real main_pipeline closes unreadable"
         return card
@@ -324,16 +385,21 @@ def compute_rule_studies(today: Optional[date] = None, output_dir: Optional[str]
         hit = _cache.get(key)
         if hit is not None and hit[0] > now:
             return copy.deepcopy(hit[1])
-    try:
-        payload = _jsonable(_compute(today, output_dir))
-    except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
-        logger.warning("compute_rule_studies failed: %s", exc)
-        return {
-            "generated_at": datetime.now(timezone.utc).isoformat(),
-            "today_et": today.isoformat() if today is not None else None,
-            "error": f"rule studies unavailable: {type(exc).__name__}: {exc}",
-            "studies": [],
-        }  # a failure is not cached: the next request retries
-    with _cache_lock:
-        _cache[key] = (now + CACHE_TTL_SECONDS, copy.deepcopy(payload))
-    return payload
+    with _compute_lock:
+        with _cache_lock:  # filled while this request waited for the lock?
+            hit = _cache.get(key)
+            if hit is not None and hit[0] > time.monotonic():
+                return copy.deepcopy(hit[1])
+        try:
+            payload = _jsonable(_compute(today, output_dir))
+        except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
+            logger.warning("compute_rule_studies failed: %s", exc)
+            return {
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "today_et": today.isoformat() if today is not None else None,
+                "error": f"rule studies unavailable: {type(exc).__name__}: {exc}",
+                "studies": [],
+            }  # a failure is not cached: the next request retries
+        with _cache_lock:
+            _cache[key] = (time.monotonic() + CACHE_TTL_SECONDS, copy.deepcopy(payload))
+        return payload

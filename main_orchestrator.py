@@ -1308,29 +1308,36 @@ def _record_entry_decision(
 async def _flush_entry_decisions(
     recorder: Optional[Any],
     may_persist: Optional[Any],
-) -> None:
+) -> bool:
     """Write the cycle's entry decisions, checked at write time against the
     synthetic/abandoned gate (``may_persist``, pipeline/cycle_abandon.py).
-    Best-effort: a failure is logged and never raised."""
-    if recorder is None or len(recorder) == 0:
-        return
+    Best-effort: a failure is logged and never raised. Returns True when the
+    cycle's decisions are in the log (or there were none to write), False when
+    nothing was written (gated or failed): the S3 arms are then not fed this
+    cycle, so a shadow leg never lacks its live decision row."""
+    if recorder is None:
+        return False
+    if len(recorder) == 0:
+        return True
     try:
         # Fail closed: with no gate callback the caller has not said the cycle
         # is real, so nothing is written (a new caller cannot leak synthetic rows).
         if may_persist is None:
             telemetry.info("Entry-decision log: no may_persist gate passed; nothing written.")
-            return
+            return False
         if not may_persist():
             telemetry.info("Entry-decision log: cycle is synthetic or abandoned; nothing written.")
-            return
+            return False
         from data.entry_decision_store import EntryDecisionStore
         written = await asyncio.to_thread(lambda: EntryDecisionStore().write_cycle(recorder))
         telemetry.info(
             "Entry-decision log: %d BUY candidate(s) recorded (%s).",
             written, ", ".join(f"{k}={v}" for k, v in sorted(recorder.counts().items())),
         )
+        return True
     except Exception as exc:  # noqa: BLE001 -- measurement never blocks trading
         telemetry.warning("Entry-decision log write failed (non-fatal): %s", exc)
+        return False
 
 
 def _finite_or_none(value: Any) -> Optional[float]:
@@ -1467,6 +1474,7 @@ async def _execute_broker_orders(
     # order and the main_pipeline symbols held at the start of the cycle.
     loop_order: Optional[List[str]] = None
     open_at_start: Optional[List[str]] = None
+    kill_switch_at_start: Optional[bool] = None
     try:
         from execution.broker_base import OrderIntent, OrderPriority, OrderSide, OrderType
         from execution.kill_switch import KillSwitchActiveError
@@ -1538,6 +1546,11 @@ async def _execute_broker_orders(
         own_pos = [p for p in open_pos if p.strategy_id == PIPELINE_STRATEGY_ID]
         open_symbols = {p.symbol: p.qty for p in own_pos}
         open_at_start = [str(sym).upper() for sym in open_symbols]
+        if entry_candidates_out is not None:
+            # The kill switch as the cycle starts (S3 arms withhold arm-only
+            # entries while it is on or unreadable); sync I/O, off the loop. A
+            # mid-cycle trip shows up as the candidates' own kill_switch skips.
+            kill_switch_at_start = await asyncio.to_thread(_kill_switch_active_now)
         try:
             account = await broker.get_account()
         except Exception:
@@ -1688,6 +1701,11 @@ async def _execute_broker_orders(
                 if result.status.value in _ENTRY_OK_STATUSES:
                     _rec(_sym, "taken", "submitted", sizing_source=_src, effective_weight=_w,
                          fill_price=_finite_or_none(result.filled_avg_price))
+                    # Spent with the "taken" record, before log_fn and the cash
+                    # update, so a later failure there cannot leave an accepted
+                    # BUY off the cap count.
+                    if entry_sector is not None and entry_budget is not None:
+                        entry_budget.record(entry_sector)
                 else:
                     _rec(_sym, "skipped", _gate_reason_from_result(result),
                          sizing_source=_src, effective_weight=_w,
@@ -1695,11 +1713,6 @@ async def _execute_broker_orders(
             log_fn(result)
             if spendable_cash is not None:
                 spendable_cash += _fill_cash_delta(intent, result, prices)
-            if (
-                entry_sector is not None and entry_budget is not None
-                and result.status in _ENTRY_OK_STATUSES
-            ):
-                entry_budget.record(entry_sector)
 
         # Paper probe (settings.PAPER_PIPELINE_PROBE_WEIGHT). While the
         # pipeline has fewer closed paper trades than Kelly needs to scale in
@@ -2407,15 +2420,18 @@ async def _execute_broker_orders(
             rec_rest("cycle_error")
     finally:
         if not cancelled:
-            await _flush_entry_decisions(decision_recorder, may_persist)
-            # In memory only, for RuleShadowStep's entry-rule arms (S3). The
-            # kill switch is read here, after every order went out.
-            if decision_recorder is not None and entry_candidates_out is not None:
+            flushed = await _flush_entry_decisions(decision_recorder, may_persist)
+            # In memory only, for RuleShadowStep's entry-rule arms (S3); only
+            # when the decisions reached the log, so arm A's agreement check
+            # never sees a leg whose live decision row is missing.
+            if flushed and decision_recorder is not None and entry_candidates_out is not None:
                 _publish_entry_candidates(
                     decision_recorder, entry_candidates_out,
                     loop_order=loop_order, open_at_start=open_at_start,
-                    kill_switch_active=_kill_switch_active_now(),
+                    kill_switch_active=kill_switch_at_start,
                 )
+            elif decision_recorder is not None and entry_candidates_out is not None:
+                telemetry.warning("Entry candidates not published: the entry-decision log write did not happen.")
 
 
 def _safe_bool_or_none(value: Any) -> Optional[bool]:
