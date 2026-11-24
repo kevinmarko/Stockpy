@@ -68,10 +68,14 @@ one suite at a time, a quiet machine can use more. ``--workers N`` pins it.
 Thread cap for parallel steps
 -----------------------------
 The ``offline``, ``slow`` and ``nightly`` steps fan out across pytest-xdist workers and run under
-``env OMP_THREAD_LIMIT=1`` (see ``XDIST_ENV``): without it LightGBM starts one OpenMP thread per
-core in every worker, oversubscribes the CPUs, and its training calls stall or crash workers. This
-was reproduced on a clean ``origin/main`` and is why a plain ``-n auto`` run could not finish on a
-4-core machine. It changes thread counts only, not which tests run.
+``env OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_THREAD_LIMIT=1`` (see
+``XDIST_ENV``): without it LightGBM starts one OpenMP thread per core in every worker, and
+OpenBLAS/MKL one BLAS thread per core, which oversubscribes the CPUs; training calls stall or
+crash workers. This was reproduced on a clean ``origin/main`` and is why a plain ``-n auto`` run
+could not finish on a 4-core machine (the offline suite stalled at 44% after 20+ minutes uncapped
+and passed in 7m26s capped). ``OMP_THREAD_LIMIT`` alone does not cap OpenBLAS's own pool. The
+root ``conftest.py`` sets the same four variables (``setdefault``) for runs that bypass this
+script. It changes thread counts only, not which tests run.
 
 Each step runs in its own process group; a timeout or Ctrl-C terminates the whole group, so no
 xdist or vitest worker outlives its step (they used to, holding memory for the next run).
@@ -143,8 +147,18 @@ PIP_AUDIT_PIN = "pip-audit@2.10.1"
 # container that made LightGBM training stall for the full per-test timeout or crash the worker
 # (measured: 23 LightGBM tests took 7-12 minutes and 6-8 of them failed under `-n 4`, on a clean
 # origin/main too; with this cap they pass in 7 seconds; serial: 10 seconds). OMP_THREAD_LIMIT is
-# a hard cap that LightGBM's own num_threads cannot override. Only the xdist steps get it.
-XDIST_ENV = ("OMP_THREAD_LIMIT=1",)
+# a hard cap that LightGBM's own num_threads cannot override, but it does not touch OpenBLAS's or
+# MKL's own pools (numpy/scipy BLAS calls), so the full set is capped. Measured 2026-11-24 on the
+# 4-core box: uncapped `-n 4` stalled the offline suite at 44% after 20+ minutes (load average
+# ~16); with all four variables set it passed in 7m26s (18,720 tests). The root conftest.py sets
+# the same four with os.environ.setdefault, which covers an ad-hoc `pytest -n auto`, `make ci`
+# and the Claude hooks; keep the two lists identical. Only the xdist steps get it here.
+XDIST_ENV = (
+    "OMP_NUM_THREADS=1",
+    "OPENBLAS_NUM_THREADS=1",
+    "MKL_NUM_THREADS=1",
+    "OMP_THREAD_LIMIT=1",
+)
 
 # Placeholder for the xdist worker count, filled in at run time once the suite lock is held.
 WORKERS_TOKEN = "{workers}"

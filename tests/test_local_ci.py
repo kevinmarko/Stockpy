@@ -28,6 +28,16 @@ if str(REPO_ROOT) not in sys.path:
 
 from scripts import local_ci  # noqa: E402
 
+# The native-thread cap every xdist step must run under, pinned as a literal (not read back from
+# local_ci.XDIST_ENV) so a dropped variable fails here. Same four names, same order as the root
+# conftest.py's os.environ.setdefault loop.
+FULL_THREAD_CAP = (
+    "OMP_NUM_THREADS=1",
+    "OPENBLAS_NUM_THREADS=1",
+    "MKL_NUM_THREADS=1",
+    "OMP_THREAD_LIMIT=1",
+)
+
 
 def _steps(coverage: bool = True) -> list[local_ci.Step]:
     return local_ci.build_steps(python="/usr/bin/python3", coverage=coverage,
@@ -139,15 +149,17 @@ class TestStepTable:
         assert "-m" not in nightly.cmd[3:]
 
     def test_xdist_steps_are_thread_capped_and_the_others_are_not(self):
-        """LightGBM starts one OpenMP thread per core in EVERY xdist worker; on a 4-core box,
-        4 workers x 4 threads stalled or crashed LightGBM training (reproduced on clean main).
-        Exactly the steps that fan out across workers carry the hard cap."""
+        """LightGBM starts one OpenMP thread per core in EVERY xdist worker, and OpenBLAS/MKL one
+        BLAS thread per core; on a 4-core box, 4 workers x 4 threads stalled or crashed training
+        (reproduced on clean main; uncapped `-n 4` stalled the offline suite at 44% after 20+
+        minutes, the four-variable cap finished it in 7m26s). OMP_THREAD_LIMIT alone does not cap
+        OpenBLAS's own pool. Exactly the steps that fan out across workers carry the full cap."""
         steps = {s.id: s for s in _steps()}
         for sid in ("offline", "slow", "nightly"):
             assert "-n" in steps[sid].cmd, f"{sid} is expected to be an xdist step"
-            assert steps[sid].env == ("OMP_THREAD_LIMIT=1",), sid
-            assert steps[sid].argv[:2] == ("env", "OMP_THREAD_LIMIT=1"), sid
-            assert steps[sid].argv[2:] == steps[sid].cmd, sid
+            assert steps[sid].env == FULL_THREAD_CAP, sid
+            assert steps[sid].argv[:1 + len(FULL_THREAD_CAP)] == ("env", *FULL_THREAD_CAP), sid
+            assert steps[sid].argv[1 + len(FULL_THREAD_CAP):] == steps[sid].cmd, sid
         for sid in ("lint", "coverage", "webapp-test", "bandit", "pip-audit", "ml-audit",
                     "ml-lookahead"):
             assert steps[sid].env == () and steps[sid].argv == steps[sid].cmd, sid
@@ -235,8 +247,9 @@ class TestEnvPrefix:
     def test_the_runner_receives_the_env_prefixed_command(self):
         code, text, runner = _run(["--only", "offline"])
         assert code == 0
-        assert runner.calls[0][:2] == ("env", "OMP_THREAD_LIMIT=1")
-        assert "OMP_THREAD_LIMIT=1" in text  # and it is visible in the printed command
+        assert runner.calls[0][:1 + len(FULL_THREAD_CAP)] == ("env", *FULL_THREAD_CAP)
+        for assignment in FULL_THREAD_CAP:  # and every one is visible in the printed command
+            assert assignment in text, assignment
 
     def test_a_serial_step_runs_without_a_prefix(self):
         code, text, runner = _run(["--only", "lint"])
@@ -244,7 +257,7 @@ class TestEnvPrefix:
 
     def test_list_shows_the_prefix(self):
         code, text, _ = _run(["--list"])
-        assert "env OMP_THREAD_LIMIT=1" in text
+        assert "env " + " ".join(FULL_THREAD_CAP) + " " in text
 
     def test_missing_env_program_is_an_error_not_a_skip(self, monkeypatch):
         monkeypatch.setattr(local_ci.shutil, "which",

@@ -82,7 +82,12 @@ Applies to whichever agent does the work — Claude Code or Antigravity — with
   (`PostToolUse`, non-blocking) runs the mapped `tests/test_<module>.py` after every edit to a
   tracked `.py` file. `.claude/hooks/verify_before_stop.sh` (`Stop`) is the enforcement gate: it
   blocks ending a turn while a targeted test tied to uncommitted changes is failing, capped at 2
-  consecutive blocks per session so a stuck check can't deadlock. `/verify` and `/verify-webapp`
+  consecutive blocks per session so a stuck check can't deadlock. Both hooks share
+  `.claude/hooks/_verify_lib.sh`: they map a changed module to `tests/test_<module>.py` plus its
+  `test_<module>_*.py` family and the few tests importing it, skip files already proven passing for
+  a byte-identical working tree (passes only, cached under `$TMPDIR`), and treat an interpreter
+  without the project deps as "hook skipped", never as a failing test (`STOCKPY_HOOK_PYTHON`
+  overrides the interpreter). `/verify` and `/verify-webapp`
   (`.claude/commands/`) run the fuller gate and the browser check on demand.
   `.claude/hooks/block_env_write.sh` (`PreToolUse` on `Edit|Write`) hard-denies any write to a file
   named exactly `.env`. `.claude/hooks/webapp_typecheck.sh` (`PostToolUse` on `Edit|Write`) runs
@@ -266,7 +271,7 @@ python -c "from shared import daemon_client as d; print(d.trigger_run())"   # on
 
 # ── Tests & gates ─────────────────────────────────────────────────────────────
 pytest tests/test_<module>.py        # targeted tests; add ::test_name for one test
-make ci                              # offline suite: pytest -m "not network and not slow" -n auto --dist loadgroup
+make ci                              # offline suite: pytest -m "not network and not slow" -n auto --dist loadgroup (root conftest.py caps OMP/OpenBLAS/MKL threads to 1: uncapped, xdist workers oversubscribe the cores and the suite stalls)
 make local-ci [ARGS="--profile quick"]   # everything the retired GitHub Actions ran: lint, offline+slow suites, coverage floor, webapp, bandit, pip-audit, ML leakage (scripts/local_ci.py; --list shows the steps). Its pytest suites hold a machine-wide lock, so a second run waits instead of competing for memory: start it, don't hand-queue it (--no-wait to fail instead; --workers N to pin xdist)
 make verify                          # env check + pytest + one standalone dry-run cycle (queue mode forced off: no queue/orders/pushes; fails on synthetic data) + summary (./verify.command = same)
 python scripts/preflight_check.py [--json]   # pre-live readiness gate (exit 0 = all pass)

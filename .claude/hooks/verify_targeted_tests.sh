@@ -1,20 +1,36 @@
 #!/usr/bin/env bash
-# PostToolUse hook (Edit|Write) -- after an edit to a tracked *.py file, runs
-# that module's mapped tests/test_<basename>.py file (if one already exists)
-# and surfaces failures inline as additionalContext.
+# PostToolUse hook (Edit|Write) -- after an edit to a tracked *.py file, runs the tests mapped to that
+# module (see _verify_lib.sh::vl_map_tests: tests/test_<base>.py, then tests/test_<base>_*.py, then the
+# few tests that import it) and surfaces failures inline as additionalContext.
 #
-# NON-BLOCKING / informative only: this is a PostToolUse hook, so the tool
-# call already happened -- there is nothing left to deny. It never emits
-# hookSpecificOutput.permissionDecision (that's a PreToolUse-only concept);
-# it only ever emits additionalContext on failure, and exits 0 unconditionally
-# so it can never itself fail the turn. A module with no existing test file
-# is left alone -- this only enforces tests that already exist, it never
-# demands new ones.
+# NON-BLOCKING / informative only: this is a PostToolUse hook, so the tool call already happened --
+# there is nothing left to deny. It never emits hookSpecificOutput.permissionDecision (that's a
+# PreToolUse-only concept); it only ever emits additionalContext on failure/deferral, and exits 0
+# unconditionally so it can never itself fail the turn. A module with no mapped test is left alone --
+# this only enforces tests that already exist, it never demands new ones.
+#
+# COST CONTROLS (this hook runs after EVERY edit, serially, so it has to stay cheap; the Stop gate,
+# verify_before_stop.sh, is what enforces completeness):
+#   * -x / --tb=short / -p no:cacheprovider / --no-header: stop at the first failure, no cache writes.
+#   * Timeout STOCKPY_EDIT_TEST_TIMEOUT (default 40s). A timeout is not a failure: the file is marked
+#     slow for 30 min and left to the Stop gate, so later edits don't pay for it again.
+#   * Only the exact-basename file runs here when the mapped set is bigger than 3 files; the rest
+#     (name family + importers) is left to the Stop gate. With no exact file and a big set, nothing runs.
+#   * Pass cache keyed on the whole working-tree fingerprint (see _verify_lib.sh): an identical tree that
+#     already passed is not re-run, and the Stop gate reuses the entries recorded here.
+#   * Wrong interpreter (no project deps) => one stderr line and skip, never a bogus failure.
 set -uo pipefail
 
+hook_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || exit 0
+orig_pwd="$(pwd -P)"
+
+# `read` returns non-zero at EOF without a trailing newline but still fills the variable, so test the
+# variable, not read's status (hook JSON is not guaranteed to end in a newline).
 input=""
+first_line=""
 if [ ! -t 0 ]; then
-  if IFS= read -r -t 1 first_line; then
+  IFS= read -r -t 1 first_line || true
+  if [ -n "$first_line" ]; then
     input="$(printf '%s\n' "$first_line"; cat)"
   fi
 fi
@@ -26,65 +42,94 @@ case "$file_path" in
   *) exit 0 ;;
 esac
 
-# Skip non-source directories -- editing a test file itself doesn't need "a
-# test for the test", and docs/.claude/.agents are never test-mapped.
+# Claude Code passes absolute paths: reduce to a repo-relative one (and ignore files outside this repo).
+root="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
+[ -n "$root" ] || exit 0
+root_p="$(cd "$root" 2>/dev/null && pwd -P)" || exit 0
 case "$file_path" in
-  tests/*|docs/*|.claude/*|.agents/*) exit 0 ;;
+  /*) abs_path="$file_path" ;;
+  *) abs_path="$orig_pwd/${file_path#./}" ;;
+esac
+case "$abs_path" in
+  "$root"/*) rel_path="${abs_path#"$root"/}" ;;
+  "$root_p"/*) rel_path="${abs_path#"$root_p"/}" ;;
+  *) exit 0 ;;
+esac
+cd "$root" || exit 0
+
+# Skip non-source directories -- editing a test file itself doesn't need "a test for the test", and
+# docs/.claude/.agents are never test-mapped.
+case "$rel_path" in
+  tests/*|docs/*|.claude/*|.agents/*|.venv/*|node_modules/*) exit 0 ;;
 esac
 
-base="$(basename "$file_path" .py)"
-test_file="tests/test_${base}.py"
+# shellcheck source=_verify_lib.sh
+. "$hook_dir/_verify_lib.sh" 2>/dev/null || exit 0
 
-# Nothing to enforce yet if this module has no mapped test.
-[ -f "$test_file" ] || exit 0
+vl_map_tests "$rel_path"
+total=$(( ${#VL_EXACT[@]} + ${#VL_EXTRA[@]} ))
+[ "$total" -gt 0 ] || exit 0
 
-# Locate a usable python interpreter; if none, don't block silently.
-# Order: this checkout's .venv -> the main checkout's .venv (a git worktree
-# under .claude/worktrees/<name>/ has none of its own; --git-common-dir points
-# at the main checkout's .git, so its parent holds the shared .venv) ->
-# system python3 last (may not be the project's pinned 3.12).
-common_dir="$(git rev-parse --git-common-dir 2>/dev/null)" || common_dir=""
-main_root=""
-[ -n "$common_dir" ] && main_root="$(cd "$common_dir/.." 2>/dev/null && pwd)"
-if [ -x ".venv/bin/python3" ]; then
-  python_bin=".venv/bin/python3"
-elif [ -n "$main_root" ] && [ -x "$main_root/.venv/bin/python3" ]; then
-  python_bin="$main_root/.venv/bin/python3"
-elif command -v python3 >/dev/null 2>&1; then
-  python_bin="python3"
-else
+# Edit-time subset: everything when small, else only the exact-basename file, else nothing.
+edit_max="${STOCKPY_EDIT_TEST_MAX_FILES:-3}"
+edit_files=()
+if [ "$total" -le "$edit_max" ]; then
+  for f in ${VL_EXACT[@]+"${VL_EXACT[@]}"} ${VL_EXTRA[@]+"${VL_EXTRA[@]}"}; do
+    edit_files+=("$f")
+  done
+elif [ "${#VL_EXACT[@]}" -gt 0 ]; then
+  edit_files=("${VL_EXACT[0]}")
+fi
+[ "${#edit_files[@]}" -gt 0 ] || exit 0
+
+vl_resolve_timeout
+vl_cache_init
+
+vl_pick_python
+py_rc=$?
+if [ "$py_rc" -eq 2 ]; then
+  echo "verify_targeted_tests.sh: hook skipped: no python interpreter found" >&2
+  exit 0
+elif [ "$py_rc" -ne 0 ]; then
+  echo "verify_targeted_tests.sh: hook skipped: interpreter has no project deps (cannot import pytest + pydantic_settings; tried:${VL_PY_TRIED})" >&2
   exit 0
 fi
 
-# Locate a timeout wrapper -- GNU coreutils' `timeout` isn't present on stock
-# macOS (only via `brew install coreutils`, as `gtimeout`); degrade to running
-# without a timeout wrapper rather than hard-failing the whole hook when
-# neither is available.
-if command -v timeout >/dev/null 2>&1; then
-  timeout_bin="timeout"
-elif command -v gtimeout >/dev/null 2>&1; then
-  timeout_bin="gtimeout"
-else
-  timeout_bin=""
-fi
+vl_tree_fingerprint
 
-if [ -n "$timeout_bin" ]; then
-  output="$("$timeout_bin" 90 "$python_bin" -m pytest -q "$test_file" -m "not network and not slow" 2>&1)"
-else
-  output="$("$python_bin" -m pytest -q "$test_file" -m "not network and not slow" 2>&1)"
-fi
-status=$?
+run_files=()
+for f in "${edit_files[@]}"; do
+  if vl_cache_hit "$f"; then continue; fi   # proven passing for this exact tree
+  if vl_slow_recent "$f"; then continue; fi # timed out recently: deferred to the Stop gate
+  run_files+=("$f")
+done
+[ "${#run_files[@]}" -gt 0 ] || exit 0
 
-if [ "$status" -eq 0 ]; then
+edit_timeout="${STOCKPY_EDIT_TEST_TIMEOUT:-40}"
+vl_run_pytest "$edit_timeout" -x "${run_files[@]}"
+
+if [ "$VL_RC" -eq 0 ]; then
+  for f in "${run_files[@]}"; do vl_cache_record "$f"; done
   # Quiet on success -- avoid noisy spam on every edit.
   exit 0
 fi
 
-tail_output="$(printf '%s\n' "$output" | tail -n 40)"
+if vl_is_timeout; then
+  for f in "${run_files[@]}"; do vl_slow_mark "$f"; done
+  jq -n \
+    --arg ctx "Targeted test(s) ${run_files[*]} did not finish within ${edit_timeout}s after editing ${rel_path}. This is NOT a failure -- they are deferred to the Stop gate (verify_before_stop.sh) and skipped at edit time for the next 30 minutes." \
+    '{hookSpecificOutput:{hookEventName:"PostToolUse", additionalContext:$ctx}}'
+  exit 0
+fi
+
+if vl_env_only_failure; then
+  echo "verify_targeted_tests.sh: hook skipped: interpreter has no project deps (${python_bin} cannot import:${VL_ENV_MISSING})" >&2
+  exit 0
+fi
 
 jq -n \
-  --arg ctx "Targeted test tests/test_${base}.py FAILED after editing ${file_path}. Fix before considering this change done. Output (tail):
-${tail_output}" \
+  --arg ctx "Targeted test(s) ${run_files[*]} FAILED after editing ${rel_path} (stopped at the first failure, -x). Fix before considering this change done. Output (tail):
+$(vl_tail 45)" \
   '{hookSpecificOutput:{hookEventName:"PostToolUse", additionalContext:$ctx}}'
 
 exit 0

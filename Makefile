@@ -6,7 +6,9 @@
 #                     fails on a failed cycle or one that ran on synthetic data)
 #   make test        pytest only (full suite -- no marker filter)
 #   make ci          offline pytest only (what the retired GitHub Actions `test` job ran:
-#                     -m "not network and not slow" --dist loadgroup)
+#                     -m "not network and not slow" --dist loadgroup; quiet -q, no
+#                     .pytest_cache. The root conftest.py caps native threads (OMP,
+#                     OpenBLAS, MKL) so -n auto does not oversubscribe the cores)
 #   make smoke       smoke tests only
 #
 #   make lint        ruff genuine-bug rules only (the retired CI's Lint step)
@@ -62,7 +64,7 @@ test:
 ci:
 	@echo ""
 	@echo "=== Offline test suite (what the retired GitHub Actions \`test\` job ran) ==="
-	@$(PYTHON) -m pytest -m "not network and not slow" -v --tb=short -n auto --dist loadgroup
+	@$(PYTHON) -m pytest -m "not network and not slow" -q --tb=short -p no:cacheprovider -n auto --dist loadgroup
 
 smoke:
 	@echo ""
