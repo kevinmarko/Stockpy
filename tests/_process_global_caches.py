@@ -158,7 +158,9 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
         "data.edgar_fundamentals:_edgar_cooldown_until", "data.edgar_fundamentals:_last_request_time",
         "data.attention_sources:_wiki_consecutive_429s", "data.attention_sources:_wiki_cooldown_logged",
         "data.attention_sources:_wiki_cooldown_until", "data.attention_sources:_wiki_last_request_time",
-        "data.attention_sources:_wiki_series_cache",
+        "data.attention_sources:_wiki_series_cache", "data.attention_sources:_wiki_missing_titles",
+        "data.attention_sources:_pytrends_consecutive_429s", "data.attention_sources:_pytrends_cooldown_logged",
+        "data.attention_sources:_pytrends_cooldown_until", "data.sentiment_sources:_gdelt_consecutive_successes",
         "data.sentiment_sources:_gdelt_consecutive_failures", "data.sentiment_sources:_gdelt_cooldown_logged",
         "data.sentiment_sources:_gdelt_cooldown_until", "data.sentiment_sources:_gdelt_last_request_time",
         "data.sentiment_sources:_yahoo_rss_consecutive_429s", "data.sentiment_sources:_yahoo_rss_cooldown_until",
@@ -199,6 +201,7 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
         "data.historical_store:_ENGINES", "data.historical_store:_ENSURED_DB_PATHS",
         "observability.daily_alert_guard:_inflight", "observability.daily_alert_guard:_memory_claims",
         "pilots.observability:_forecast_section_cache", "signals.news_catalyst:_EARNINGS_ROWS_CACHE",
+        "signals.news_catalyst:_HEADLINE_CACHE", "data.sentiment_sources:_sector_heat_cache",
     ),
     _HANDLE: (
         "cnn_lstm_process_pool:_pool", "cnn_lstm_process_pool:_pool_workers",  # worker processes cannot see a test's fakes

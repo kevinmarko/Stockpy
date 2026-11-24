@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 358,
+    "live_safe": 363,
     "no_op": 2,
     "restart_required": 77,
-    "total": 437
+    "total": 442
   },
   "dynamic_sites": [
     {
@@ -312,10 +312,12 @@
     "FRED_KEY_ROTATED_DATE",
     "FRED_REQUEST_TIMEOUT_SECONDS",
     "FUNDAMENTALS_REFRESH_DAYS",
+    "GDELT_COOLDOWN_CLEAR_SUCCESSES",
     "GDELT_COOLDOWN_SECONDS",
     "GDELT_COOLDOWN_THRESHOLD",
     "GDELT_MAX_RETRIES",
     "GDELT_MIN_REQUEST_INTERVAL_SECONDS",
+    "GDELT_REQUEST_TIMEOUT_SECONDS",
     "GDELT_RETRY_BACKOFF_SECONDS",
     "GEMINI_API_KEY",
     "GEMINI_CHAT_MODEL",
@@ -401,6 +403,7 @@
     "MULTIFACTOR_MICROCAP_THRESHOLD",
     "NEWS_EARNINGS_DAMPEN_DAYS",
     "NEWS_EARNINGS_SUPPRESS_HOURS",
+    "NEWS_HEADLINE_FULL_REFRESH_SECONDS",
     "NEWS_HISTORY_CAPTURE_ENABLED",
     "NEWS_LOOKBACK_DAYS",
     "NTFY_DASHBOARD_URL",
@@ -481,6 +484,7 @@
     "RULE_STUDY_MAX_UNIVERSE_SYMBOLS",
     "RUNTIME_FLAGS_REFRESH_ENABLED",
     "RUNTIME_FLAGS_REFRESH_INTERVAL_SECONDS",
+    "SECTOR_HEAT_CACHE_TTL_SECONDS",
     "SECTOR_HEAT_ENABLED",
     "SECTOR_HEAT_LOOKBACK_DAYS",
     "SECTOR_HEAT_SMOOTHING_SIGMA",
@@ -501,6 +505,7 @@
     "SENTIMENT_DESENTENCIZE_ENABLED",
     "SENTIMENT_INDEX_ENABLED",
     "SENTIMENT_INGESTION_ENABLED",
+    "SENTIMENT_INGESTION_HWM_OVERLAP_HOURS",
     "SENTIMENT_INGESTION_LOOKBACK_DAYS",
     "SENTIMENT_LLM_VERIFICATION_BORDERLINE_HIGH",
     "SENTIMENT_LLM_VERIFICATION_BORDERLINE_LOW",
@@ -541,15 +546,15 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 988,
+    "attr": 989,
     "factory_param": 4,
-    "getattr_const": 388,
+    "getattr_const": 392,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
-    "attr": 277,
+    "attr": 278,
     "factory_param": 4,
-    "getattr_const": 219,
+    "getattr_const": 223,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -2664,7 +2669,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/sentiment_sources.py:1855",
+        "site": "data/sentiment_sources.py:2032",
         "via": []
       }
     ],
@@ -2675,9 +2680,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/sentiment_sources.py:1818",
+        "site": "data/sentiment_sources.py:1995",
         "via": [
-          1804
+          1978
         ]
       }
     ],

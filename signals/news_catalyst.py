@@ -311,14 +311,19 @@ def score_headlines(
             store = None
 
     if store is not None:
+        # One batched read (chunked IN (...) SELECTs) instead of one SELECT
+        # per headline; a failure returns {} and every headline scores fresh.
+        try:
+            cached_map = store.get_finbert_scores(hashes)
+        except Exception as exc:
+            logger.debug("score_headlines: batched cache read failed: %s", exc)
+            cached_map = {}
+        if not isinstance(cached_map, dict):
+            cached_map = {}
         for i in range(n):
-            try:
-                cached = store.get_finbert_score(hashes[i])
-            except Exception as exc:
-                logger.debug("score_headlines: cache read failed for one headline: %s", exc)
-                cached = None
-            if cached is not None:
-                results[i] = cached
+            cached = cached_map.get(hashes[i])
+            if isinstance(cached, dict):
+                results[i] = dict(cached)
 
     # ---- 2. Score cache misses ----
     miss_indices = [i for i in range(n) if results[i] is None]
@@ -447,12 +452,97 @@ def _earnings_proximity_multiplier(
 # fallback on the live config). When FMP is off, unconfigured or returns
 # nothing, both functions degrade to [] / None -- never raise, never fabricate.
 
+# Per-(symbol, lookback_days) cache of the normalized headline window, so the
+# hourly cycle fetches only the newest pages instead of all of
+# FMP_NEWS_MAX_PAGES x FMP_NEWS_PAGE_LIMIT articles per symbol (measured
+# 17-33 s per cycle, 2026-11-24). Value: (fetched_at monotonic of the last
+# FULL fetch, US/Eastern date of that fetch, normalized out-dicts in FMP's
+# order). A full refetch happens when the entry is older than
+# settings.NEWS_HEADLINE_FULL_REFRESH_SECONDS, the ET date changed, or there is
+# no entry. Only complete, failure-free fetches are stored. Reset with
+# reset_headline_cache().
+_HEADLINE_CACHE: Dict[Tuple[str, int], Tuple[float, date, List[Dict[str, Any]]]] = {}
+_HEADLINE_CACHE_LOCK = threading.Lock()
+
+
+def reset_headline_cache() -> None:
+    """Clear the FMP headline-window cache (tests / fresh start)."""
+    with _HEADLINE_CACHE_LOCK:
+        _HEADLINE_CACHE.clear()
+
+
+def _headline_now_monotonic() -> float:
+    return time.monotonic()
+
+
+def _headline_today_et() -> date:
+    return datetime.now(ZoneInfo("America/New_York")).date()
+
+
+def _headline_identity(item: Dict[str, Any]) -> Tuple[Any, Any]:
+    """Dedup key for one normalized headline: (url, epoch datetime). Falls
+    back to the headline text when FMP sent no url."""
+    return (item.get("url") or item.get("headline"), item.get("datetime"))
+
+
+def _normalize_fmp_article(article: Any, parse_published: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(article, dict):
+        return None
+    headline = str(article.get("title", ""))
+    if not headline:
+        return None
+    as_of = parse_published(str(article.get("publishedDate", "")))
+    return {
+        "headline": headline,
+        "datetime": int(as_of.timestamp()) if as_of is not None else None,
+        "url": article.get("url"),
+        "source": article.get("site") or article.get("publisher") or "fmp",
+        "summary": article.get("text", ""),
+        "_provider": "fmp",
+    }
+
+
+def _page_is_newest_first(items: List[Dict[str, Any]]) -> bool:
+    """True when the page's known timestamps never increase down the page --
+    the ordering the incremental early stop relies on. A page we cannot show
+    is newest-first never ends an incremental fetch early."""
+    stamps = [it["datetime"] for it in items if isinstance(it.get("datetime"), (int, float))]
+    return all(a >= b for a, b in zip(stamps, stamps[1:]))
+
+
+def _trim_headlines_to_window(
+    items: List[Dict[str, Any]], from_date: str
+) -> List[Dict[str, Any]]:
+    """Drop items published (US/Eastern date, FMP's own clock) before
+    ``from_date`` -- what a fresh full fetch for the same window would no
+    longer return. Items with no parseable timestamp are kept (a full fetch
+    would have returned them too)."""
+    from data.fmp_client import NEWS_TZ
+
+    kept: List[Dict[str, Any]] = []
+    for it in items:
+        ts = it.get("datetime")
+        if isinstance(ts, (int, float)):
+            et_day = datetime.fromtimestamp(float(ts), NEWS_TZ).strftime("%Y-%m-%d")
+            if et_day < from_date:
+                continue
+        kept.append(it)
+    return kept
+
+
 def _fetch_company_headlines_fmp(symbol: str, lookback_days: int) -> List[Dict[str, Any]]:
     """FMP half of :func:`fetch_company_headlines`. Paginates up to
     ``settings.FMP_NEWS_MAX_PAGES`` pages, normalizing each article into the
     ``headline``/``datetime``/``url``/``source``/``summary`` dict shape every
     caller consumes. Returns ``[]`` on any failure or when FMP is not
-    configured -- never raises."""
+    configured -- never raises.
+
+    Incremental within ``settings.NEWS_HEADLINE_FULL_REFRESH_SECONDS`` and the
+    same US/Eastern date: pages are fetched until one that is newest-first
+    (non-increasing timestamps) contains an article already cached; the new
+    articles are put in front of the cached window, which is then trimmed to
+    the lookback. A failure mid-way returns what was fetched plus the cache
+    (never fabricated) and leaves the cache as it was."""
     from settings import settings as _settings
 
     if not getattr(_settings, "FMP_NEWS_ENABLED", False):
@@ -468,7 +558,38 @@ def _fetch_company_headlines_fmp(symbol: str, lookback_days: int) -> List[Dict[s
     from_date = (now_utc - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
     to_date = now_utc.strftime("%Y-%m-%d")
 
-    articles: List[Dict[str, Any]] = []
+    try:
+        ttl = float(getattr(_settings, "NEWS_HEADLINE_FULL_REFRESH_SECONDS", 21600.0))
+    except (TypeError, ValueError):
+        ttl = 0.0
+    if not math.isfinite(ttl):
+        ttl = 0.0
+    cache_on = ttl > 0.0
+    key = (str(symbol).upper(), int(lookback_days))
+    now_mono = _headline_now_monotonic()
+    today_et = _headline_today_et()
+
+    cached_entry = None
+    if cache_on:
+        with _HEADLINE_CACHE_LOCK:
+            entry = _HEADLINE_CACHE.get(key)
+            if entry is not None and (
+                now_mono - entry[0] >= ttl or now_mono < entry[0] or entry[1] != today_et
+            ):
+                _HEADLINE_CACHE.pop(key, None)
+                entry = None
+            cached_entry = entry
+
+    cached_items: List[Dict[str, Any]] = list(cached_entry[2]) if cached_entry else []
+    known = {_headline_identity(it) for it in cached_items}
+    incremental = cached_entry is not None
+
+    fetched_all: List[Dict[str, Any]] = []  # every fetched article, FMP order
+    new_items: List[Dict[str, Any]] = []  # fetched articles not already cached
+    seen_new: set = set()
+    failed = False
+    reached_known = False
+    hit_ceiling = False
     for page in range(max_pages):
         try:
             batch = stock_news(
@@ -478,28 +599,62 @@ def _fetch_company_headlines_fmp(symbol: str, lookback_days: int) -> List[Dict[s
             logger.debug(
                 "fetch_company_headlines: FMP stock_news(%s) failed: %s", symbol, exc
             )
+            failed = True
             break
-        if not isinstance(batch, list) or not batch:
+        if not isinstance(batch, list):
+            failed = True
             break
-        articles.extend(batch)
+        if not batch:
+            break
+        page_items = [
+            n for n in (_normalize_fmp_article(a, parse_news_published_date) for a in batch)
+            if n is not None
+        ]
+        fetched_all.extend(page_items)
+        page_hits_known = False
+        for it in page_items:
+            ident = _headline_identity(it)
+            if ident in known:
+                page_hits_known = True
+                continue
+            if incremental and ident in seen_new:
+                continue
+            seen_new.add(ident)
+            new_items.append(it)
+        if incremental and page_hits_known and _page_is_newest_first(page_items):
+            reached_known = True
+            break
         if len(batch) < page_limit:
             break  # short page -- no more to fetch
+    else:
+        hit_ceiling = True
 
-    out: List[Dict[str, Any]] = []
-    for article in articles:
-        headline = str(article.get("title", ""))
-        if not headline:
-            continue
-        as_of = parse_news_published_date(str(article.get("publishedDate", "")))
-        out.append({
-            "headline": headline,
-            "datetime": int(as_of.timestamp()) if as_of is not None else None,
-            "url": article.get("url"),
-            "source": article.get("site") or article.get("publisher") or "fmp",
-            "summary": article.get("text", ""),
-            "_provider": "fmp",
-        })
-    return out
+    if incremental and hit_ceiling and not reached_known:
+        # A whole FMP_NEWS_MAX_PAGES of new articles without reaching the
+        # cached ones: this IS what a full fetch returns now, so replace the
+        # cached window rather than splicing across a possible gap.
+        incremental = False
+        now_mono = _headline_now_monotonic()
+
+    if not incremental:
+        out = fetched_all
+        if cache_on and not failed:
+            with _HEADLINE_CACHE_LOCK:
+                _HEADLINE_CACHE[key] = (now_mono, today_et, [dict(it) for it in out])
+        return [dict(it) for it in out]
+
+    merged = _trim_headlines_to_window(new_items + cached_items, from_date)
+    if not failed:
+        # Completed without a failure: we reached already-cached articles or
+        # the stream ended (short/empty page). The full-refresh clock keeps
+        # the original full fetch's time, so the TTL still forces a refetch.
+        with _HEADLINE_CACHE_LOCK:
+            current = _HEADLINE_CACHE.get(key)
+            if current is cached_entry:
+                _HEADLINE_CACHE[key] = (
+                    cached_entry[0], cached_entry[1], [dict(it) for it in merged]
+                )
+    return [dict(it) for it in merged]
 
 
 def fetch_company_headlines(symbol: str, lookback_days: int) -> List[Dict[str, Any]]:

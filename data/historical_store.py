@@ -2894,6 +2894,45 @@ class HistoricalStore:
             logger.warning("HistoricalStore.get_finbert_score failed: %s", exc)
             return None
 
+    def get_finbert_scores(self, content_hashes: Iterable[str]) -> Dict[str, Dict[str, float]]:
+        """Batched :meth:`get_finbert_score`: ``{content_hash: {"positive",
+        "neutral", "negative"}}`` for every hash that has a complete cached
+        row, in chunked (<= 500) ``IN (...)`` SELECTs. A missing hash or a row
+        with any NULL column is simply absent (a miss, never a fabricated
+        0.0 -- CONSTRAINT #4). Any read failure returns ``{}`` (CONSTRAINT #6),
+        which the caller treats as "nothing cached"."""
+        hashes = list(dict.fromkeys(h for h in content_hashes if h))
+        if not hashes:
+            return {}
+        out: Dict[str, Dict[str, float]] = {}
+        try:
+            from db_config import session_scope, get_dbapi_connection
+            with self._lock:
+                with session_scope(self.Session) as session:
+                    raw_conn = session.connection().connection
+                    conn = get_dbapi_connection(raw_conn)
+                    for start in range(0, len(hashes), 500):
+                        chunk = hashes[start:start + 500]
+                        placeholders = ",".join("?" for _ in chunk)
+                        rows = conn.execute(
+                            "SELECT content_hash, positive, neutral, negative "
+                            "FROM finbert_score_cache "
+                            f"WHERE content_hash IN ({placeholders})",  # nosec B608 - only ? placeholders interpolated
+                            tuple(chunk),
+                        ).fetchall()
+                        for row in rows:
+                            if row[1] is None or row[2] is None or row[3] is None:
+                                continue
+                            out[str(row[0])] = {
+                                "positive": float(row[1]),
+                                "neutral": float(row[2]),
+                                "negative": float(row[3]),
+                            }
+            return out
+        except Exception as exc:
+            logger.warning("HistoricalStore.get_finbert_scores failed: %s", exc)
+            return {}
+
     def save_finbert_scores(self, scores: Dict[str, Dict[str, Any]]) -> None:
         """Persist a batch of freshly-scored headlines, one row per
         ``content_hash``.
@@ -4134,6 +4173,55 @@ class HistoricalStore:
         except Exception as exc:
             logger.warning(
                 "HistoricalStore.get_sentiment_archive_depth_by_source failed: %s", exc
+            )
+            return {}
+
+    def get_sentiment_high_water_marks(self) -> Dict[Tuple[str, str], datetime]:
+        """Newest archived ``as_of`` per ``(SYMBOL, source_name)`` in
+        ``sentiment_ingestion_audit``, as tz-aware UTC datetimes.
+
+        Used by ``CompositeSentimentSource.fetch_all()`` to ask each source
+        only for documents newer than what is already archived. ``as_of`` is
+        stored as ``pd.Timestamp(...).isoformat()`` text whose UTC offset can
+        differ by source (and naive strings mean UTC, as in
+        ``resolve_trading_day``), so a plain ``MAX(as_of)`` string compare
+        could pick the wrong row; ``MAX(julianday(as_of))`` compares the
+        instants in UTC. Rows SQLite cannot parse yield NULL and are skipped,
+        as is any group whose maximum does not parse back.
+
+        Read-only, one grouped query. Returns ``{}`` on any failure or an
+        empty table (CONSTRAINT #6) -- the caller then uses its plain
+        lookback window.
+        """
+        try:
+            from db_config import session_scope, get_dbapi_connection
+            with self._lock:
+                with session_scope(self.Session) as session:
+                    raw_conn = session.connection().connection
+                    conn = get_dbapi_connection(raw_conn)
+                    rows = conn.execute(
+                        """
+                        SELECT symbol, source_name,
+                               strftime('%Y-%m-%dT%H:%M:%S', MAX(julianday(as_of)))
+                        FROM sentiment_ingestion_audit
+                        GROUP BY symbol, source_name
+                        """
+                    ).fetchall()
+            marks: Dict[Tuple[str, str], datetime] = {}
+            for symbol, source_name, newest in rows:
+                if not newest or symbol is None or source_name is None:
+                    continue
+                try:
+                    parsed = datetime.strptime(str(newest), "%Y-%m-%dT%H:%M:%S")
+                except ValueError:
+                    continue
+                marks[(str(symbol).upper(), str(source_name))] = parsed.replace(
+                    tzinfo=timezone.utc
+                )
+            return marks
+        except Exception as exc:
+            logger.warning(
+                "HistoricalStore.get_sentiment_high_water_marks failed: %s", exc
             )
             return {}
 

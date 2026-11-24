@@ -251,17 +251,107 @@ def _wiki_note_non_429() -> None:
         _wiki_cooldown_logged = False
 
 
+# Titles that returned HTTP 404 (no such English Wikipedia article), remembered
+# for the UTC day (``_wiki_today()``) so the hourly cycle does not request the
+# same missing title variants again. title -> UTC date of the 404.
+_wiki_missing_titles: Dict[str, object] = {}
+
+
+def _wiki_title_known_missing(title: str) -> bool:
+    today = _wiki_today()
+    with _wiki_state_lock:
+        day = _wiki_missing_titles.get(title)
+        if day is None:
+            return False
+        if day != today:
+            _wiki_missing_titles.pop(title, None)
+            return False
+        return True
+
+
+def _wiki_note_missing_title(title: str) -> None:
+    with _wiki_state_lock:
+        _wiki_missing_titles[title] = _wiki_today()
+
+
+# pytrends overlay's own cooldown: after _PYTRENDS_COOLDOWN_THRESHOLD
+# consecutive 429-looking failures, skip the overlay for
+# _PYTRENDS_COOLDOWN_SECONDS (each attempt builds a TrendReq and is refused).
+_PYTRENDS_COOLDOWN_THRESHOLD = 3
+_PYTRENDS_COOLDOWN_SECONDS = 300.0
+_pytrends_state_lock = threading.Lock()
+_pytrends_consecutive_429s: int = 0
+_pytrends_cooldown_until: float = 0.0
+_pytrends_cooldown_logged: bool = False
+
+
+def _looks_like_429(exc: BaseException) -> bool:
+    if type(exc).__name__ == "TooManyRequestsError":
+        return True
+    resp = getattr(exc, "response", None)
+    if getattr(resp, "status_code", None) == 429:
+        return True
+    text = str(exc)
+    return "429" in text or "too many requests" in text.lower()
+
+
+def _pytrends_in_cooldown() -> bool:
+    """True while the overlay's own 429 cooldown is open; logs once per opening."""
+    global _pytrends_cooldown_logged
+    with _pytrends_state_lock:
+        if _pytrends_cooldown_until <= 0.0:
+            return False
+        remaining = _pytrends_cooldown_until - time.monotonic()
+        if remaining <= 0:
+            return False
+        if not _pytrends_cooldown_logged:
+            logger.warning(
+                "pytrends overlay cooldown active for another %.0fs after %d consecutive "
+                "429 failures; skipping the Google Trends overlay until it expires.",
+                remaining, _pytrends_consecutive_429s,
+            )
+            _pytrends_cooldown_logged = True
+        return True
+
+
+def _pytrends_note_failure(exc: BaseException) -> None:
+    global _pytrends_consecutive_429s, _pytrends_cooldown_until, _pytrends_cooldown_logged
+    with _pytrends_state_lock:
+        if not _looks_like_429(exc):
+            _pytrends_consecutive_429s = 0
+            return
+        _pytrends_consecutive_429s += 1
+        if _pytrends_consecutive_429s >= _PYTRENDS_COOLDOWN_THRESHOLD:
+            _pytrends_cooldown_until = time.monotonic() + _PYTRENDS_COOLDOWN_SECONDS
+            _pytrends_cooldown_logged = False
+
+
+def _pytrends_note_success() -> None:
+    global _pytrends_consecutive_429s, _pytrends_cooldown_until, _pytrends_cooldown_logged
+    with _pytrends_state_lock:
+        _pytrends_consecutive_429s = 0
+        _pytrends_cooldown_until = 0.0
+        _pytrends_cooldown_logged = False
+
+
 def reset_attention_caches() -> None:
-    """Clear the daily series cache and the 429 cooldown state (tests / fresh start)."""
+    """Clear the daily series cache, the 404 title cache and the Wikimedia and
+    pytrends 429 cooldown state (tests / fresh start)."""
     global _wiki_consecutive_429s, _wiki_cooldown_until, _wiki_cooldown_logged
     global _wiki_last_request_time
+    global _pytrends_consecutive_429s, _pytrends_cooldown_until, _pytrends_cooldown_logged
     with _wiki_state_lock:
         _wiki_series_cache.clear()
+        _wiki_missing_titles.clear()
         _wiki_consecutive_429s = 0
         _wiki_cooldown_until = 0.0
         _wiki_cooldown_logged = False
     with _wiki_throttle_lock:
         _wiki_last_request_time = 0.0
+    with _pytrends_state_lock:
+        _pytrends_consecutive_429s = 0
+        _pytrends_cooldown_until = 0.0
+        _pytrends_cooldown_logged = False
 
 # "Recent" window for the abnormal-attention transform -- last N days'
 # average pageviews vs. the earlier baseline median.
@@ -330,6 +420,9 @@ class WikipediaPageviewsSource(AttentionSource):
         cached = _wiki_cache_get(cache_key)
         if cached is not None:
             return cached
+        if _wiki_title_known_missing(cache_key[0]):
+            # Same "unavailable" result the 404 path returns, without a request.
+            return None
         if _wiki_in_cooldown():
             return None
         try:
@@ -364,6 +457,8 @@ class WikipediaPageviewsSource(AttentionSource):
                 _wiki_note_429()
             else:
                 _wiki_note_non_429()
+            if getattr(resp, "status_code", None) == 404:
+                _wiki_note_missing_title(cache_key[0])
             resp.raise_for_status()
             payload = resp.json()
             series: Dict[str, float] = {}
@@ -504,6 +599,19 @@ def _fetch_pytrends_attention_score(symbol: str, lookback_days: int) -> Optional
         response) degrades silently to ``None`` (CONSTRAINT #6);
       - never fabricates a value on failure (CONSTRAINT #4).
     """
+    # Skip while Google Trends is rate-limiting us: the shared client's own
+    # cooldown (data.google_trends_client) or this overlay's cooldown after
+    # repeated 429s. Without this, every symbol paid a TrendReq build + 429.
+    try:
+        from data.google_trends_client import is_in_cooldown as _gt_in_cooldown
+        if _gt_in_cooldown():
+            logger.debug("pytrends overlay skipped for %s: Google Trends client cooldown.", symbol)
+            return None
+    except Exception as exc:  # pragma: no cover -- defensive
+        logger.debug("google_trends_client cooldown check failed: %s", exc)
+    if _pytrends_in_cooldown():
+        logger.debug("pytrends overlay skipped for %s: overlay 429 cooldown.", symbol)
+        return None
     try:
         from pytrends.request import TrendReq  # optional dep -- requirements-optional.txt
     except Exception as exc:
@@ -512,10 +620,13 @@ def _fetch_pytrends_attention_score(symbol: str, lookback_days: int) -> Optional
         )
         return None
     try:
+        # Built per call on purpose: build_payload() mutates the client's
+        # request state, so one shared TrendReq is not safe across threads.
         pytrends = TrendReq(hl="en-US", tz=0)
         months = max(1, int(lookback_days) // 30)
         pytrends.build_payload([symbol], timeframe=f"today {months}-m")
         df = pytrends.interest_over_time()
+        _pytrends_note_success()
         if df is None or df.empty or symbol not in df.columns:
             return None
         series = df[symbol].astype(float)
@@ -528,6 +639,7 @@ def _fetch_pytrends_attention_score(symbol: str, lookback_days: int) -> Optional
         # Deliberately broad and logged at WARNING, not ERROR: a pytrends
         # failure (most commonly an HTTP 429) is routine and expected, not
         # a pipeline-level problem -- see docstring above.
+        _pytrends_note_failure(exc)
         logger.warning(
             "pytrends optional overlay failed for %s (non-fatal, never "
             "load-bearing): %s", symbol, exc,
