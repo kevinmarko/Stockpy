@@ -172,6 +172,9 @@ export function TradeQualityControlsPanel() {
   const studiesUnavailable =
     studies.error !== null || (studies.data !== null && studies.data.error !== null);
   const studyList: RuleStudy[] = studies.data?.studies ?? [];
+  // A study whose own card failed (no preregistered block) can't say which control it reads, so
+  // the ATR row warns instead of going silent.
+  const someStudyUnreadable = studyList.some((s) => s.preregistered == null);
   const [pending, setPending] = useState<{ key: string; value: number | boolean } | null>(null);
   const [outcome, setOutcome] = useState<
     { variant: "success" | "info" | "warn"; text: string } | null
@@ -331,7 +334,7 @@ export function TradeQualityControlsPanel() {
                   Rule testing.
                 </div>
               )}
-              {def.key === ATR_KEY && studiesUnavailable && (
+              {def.key === ATR_KEY && (studiesUnavailable || (someStudyUnreadable && note == null)) && (
                 <div data-testid="trade-quality-study-unavailable" style={{ color: theme.textMuted, fontSize: 12 }}>
                   Study status unavailable.
                 </div>

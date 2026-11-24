@@ -60,8 +60,18 @@ const STATE_TIP: Record<RuleStudyReadState, string> = {
   read_pending: "The read point is reached but the read cannot be frozen yet.",
   frozen: "The read is frozen: the verdict below is final for this study.",
   frozen_unreadable: "A frozen read exists but could not be parsed, so no results are shown.",
-  data_unavailable: "The legs store or the real closes could not be read, so no progress numbers are shown.",
+  data_unavailable:
+    "The legs store or the real main_pipeline closes could not be read. Numbers that depend on the unreadable data show as unavailable; the rest (and weeks elapsed, which is date-derived) stay real.",
 };
+
+/**
+ * The reason a null progress number is unavailable. read_state_detail is a data-failure reason only
+ * in the data_unavailable state; in any other state (e.g. frozen) it describes the read, not why a
+ * number is missing.
+ */
+function progressUnreadableReason(s: RuleStudy): string {
+  return s.read_state === "data_unavailable" && s.read_state_detail ? s.read_state_detail : "progress unreadable";
+}
 
 function unavailable(reason?: string | null): string {
   return reason ? `unavailable: ${reason}` : "unavailable";
@@ -229,7 +239,7 @@ function UnreadableStudyCard({ study: s }: { study: RuleStudy }) {
 function GenericStudyCard({ study: s }: { study: ReadableStudy }) {
   const p = s.preregistered;
   const pr = s.progress;
-  const progressReason = s.read_state_detail ?? "progress unreadable";
+  const progressReason = progressUnreadableReason(s);
   return (
     <div style={CARD_STYLE} data-testid={`rule-study-${s.study_id}`}>
       <CardHeader study={s} />
@@ -270,7 +280,7 @@ function ExitStudyCard({ study: s }: { study: ReadableStudy }) {
   const treatmentArms = Object.keys(p.arms).filter((a) => a !== p.control_arm);
   const frozen = s.read_state === "frozen";
   const sa = pr.shadow_agreement;
-  const progressReason = s.read_state_detail ?? "progress unreadable";
+  const progressReason = progressUnreadableReason(s);
 
   return (
     <div style={CARD_STYLE} data-testid={`rule-study-${s.study_id}`}>
@@ -443,6 +453,12 @@ function FrozenResults({ study: s }: { study: ReadableStudy }) {
     );
   }
   const rec = fr?.recommended_arm ?? null;
+  // "Keep the control" is a conclusion only when every arm was actually measured (ADOPT/KEEP);
+  // UNDERPOWERED, SHADOW_INVALID or a null verdict means the read measured nothing for that arm.
+  const allMeasured =
+    results != null &&
+    Object.keys(results).length > 0 &&
+    Object.values(results).every((r) => r.verdict === "ADOPT" || r.verdict === "KEEP");
   return (
     <div style={{ marginTop: "var(--s-3)" }}>
       <h4 style={{ fontSize: "var(--t-caption)", textTransform: "uppercase", letterSpacing: "0.05em", color: theme.textSecondary, margin: "0 0 var(--s-2)" }}>
@@ -452,7 +468,9 @@ function FrozenResults({ study: s }: { study: ReadableStudy }) {
       <div style={{ marginTop: "var(--s-2)", fontSize: "var(--t-caption)", color: theme.textPrimary }} data-testid={`rule-study-recommended-${s.study_id}`}>
         {rec != null
           ? `Recommended arm: ${rec} (${p.arms[rec] ?? "unavailable"}). The operator decides.`
-          : `No arm is recommended: keep the control value (${p.control_arm}). The operator decides.`}
+          : allMeasured
+            ? `No arm is recommended: keep the control value (arm ${p.control_arm} = ${p.arms[p.control_arm] ?? "unavailable"}). The operator decides.`
+            : "No arm is recommended: the read did not measure every arm (see each arm's reason), so it reaches no conclusion. The operator decides."}
       </div>
     </div>
   );

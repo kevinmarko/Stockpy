@@ -2401,7 +2401,7 @@ card shows its progress and one **read state**:
 | `read_pending` | The read point is reached but the read cannot be frozen yet. No results yet. |
 | `frozen` | The read is frozen and written once. Per-arm results and the verdict show only now. |
 | `frozen_unreadable` | A frozen read exists but cannot be parsed. Nothing is shown from it, and the panel says so. |
-| `data_unavailable` | The study's data could not be read. Every number reads "unavailable", never 0. |
+| `data_unavailable` | Some of the study's data could not be read. Every number that depends on it reads "unavailable", never 0: an unreadable legs store blanks the entries, divergent pairs, agreement and legs-lost share; unreadable real closes blank only the A-shadow agreement. Weeks elapsed is date-derived and always shown. |
 
 **Why the parameters are read-only.** The arms, planned entries, minimum divergent pairs, hard
 stop, minimum A-shadow agreement and significance level are pre-registered in

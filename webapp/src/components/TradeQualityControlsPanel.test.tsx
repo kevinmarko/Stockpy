@@ -257,6 +257,13 @@ describe("TradeQualityControlsPanel", () => {
     expect(await screen.findByTestId("trade-quality-study-unavailable")).toBeInTheDocument();
   });
 
+  it("a study whose own card failed (no preregistered block) puts the unavailable line on the ATR row", async () => {
+    vi.mocked(api.getRuleStudies).mockResolvedValue(MOCK_RULE_STUDIES.study_read_failed);
+    vi.mocked(api.getFeatureFlags).mockResolvedValue(flags());
+    renderPanel();
+    expect(await screen.findByTestId("trade-quality-study-unavailable")).toHaveTextContent("Study status unavailable");
+  });
+
   it("still edits the study's control while a study runs", async () => {
     vi.mocked(api.getFeatureFlags).mockResolvedValue(flags({ [ATR]: 2.5 }));
     renderPanel();

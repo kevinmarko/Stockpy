@@ -89,6 +89,43 @@ describe("RuleStudiesPanel", () => {
     expect(screen.queryByTestId(`rule-study-noresults-${ID}`)).not.toBeInTheDocument();
   });
 
+  it("frozen with no recommendation: 'keep the control value' only when every arm was measured", async () => {
+    const base = MOCK_RULE_STUDIES.frozen.studies[0];
+    const fr = base.frozen_read!;
+    const withVerdicts = (b: "KEEP" | "UNDERPOWERED", c: "KEEP" | "SHADOW_INVALID") => ({
+      ...MOCK_RULE_STUDIES.frozen,
+      studies: [{
+        ...base,
+        frozen_read: {
+          ...fr,
+          recommended_arm: null,
+          results: { B: { ...fr.results!.B, verdict: b }, C: { ...fr.results!.C, verdict: c } },
+        },
+      }],
+    });
+    const { unmount } = renderPanel(withVerdicts("KEEP", "KEEP"));
+    expect(await screen.findByTestId(`rule-study-recommended-${ID}`)).toHaveTextContent(
+      "No arm is recommended: keep the control value (arm A = 2.5)."
+    );
+    unmount();
+    vi.restoreAllMocks();
+    renderPanel(withVerdicts("UNDERPOWERED", "SHADOW_INVALID"));
+    const rec = await screen.findByTestId(`rule-study-recommended-${ID}`);
+    expect(rec).toHaveTextContent("the read did not measure every arm");
+    expect(rec).not.toHaveTextContent("keep the control value");
+  });
+
+  it("frozen with an unreadable legs store: the meters' reason is not the frozen-read detail", async () => {
+    const base = MOCK_RULE_STUDIES.frozen.studies[0];
+    renderPanel({
+      ...MOCK_RULE_STUDIES.frozen,
+      studies: [{ ...base, progress: { ...MOCK_RULE_STUDIES.data_unavailable.studies[0].progress! } }],
+    });
+    const progress = await screen.findByTestId(`rule-study-progress-${ID}`);
+    expect(progress).not.toHaveTextContent("frozen read of");
+    expect(within(progress).getAllByText(/unavailable: progress unreadable/).length).toBeGreaterThanOrEqual(1);
+  });
+
   it("data_unavailable: progress is unavailable with the reason, never 0, and no results", async () => {
     renderPanel(MOCK_RULE_STUDIES.data_unavailable);
     const card = await screen.findByTestId(`rule-study-${ID}`);
