@@ -28,6 +28,7 @@ import functools
 import math
 from datetime import datetime
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -98,7 +99,16 @@ def _processed_base():
     ctx.fund_raw = {s: {"info": dict(_INFO)} for s in _SYMS}
     ctx.macro_dto = MacroEconomicDTO(yield_curve_10y_2y=0.5, high_yield_oas=3.5, inflation_rate=2.0)
     ctx.context_extras["data_is_synthetic"] = True  # the step writes nothing durable
-    ps.ProcessingStep().run(ctx)
+    # Hermetic fundamentals: with the HistoricalStore on (the production default)
+    # ``calculate_fundamental_metrics`` refreshes every ticker from the LIVE
+    # provider (yfinance HTTP, ~3-4 s per symbol when the network is blocked, and
+    # real Yahoo data for these made-up tickers when it is not). The fixture
+    # already supplies ``fund_raw``, which is all the property under test reads;
+    # the dashboard is bit-identical with the store off (checked with
+    # ``assert_frame_equal(check_exact=True)`` while the network was failing).
+    # Same switch as ``tests/conftest.py::disable_historical_store``.
+    with mock.patch("settings.settings.HISTORICAL_STORE_ENABLED", False):
+        ps.ProcessingStep().run(ctx)
     df = ctx.dashboard_df
 
     def setv(sym, col, value):

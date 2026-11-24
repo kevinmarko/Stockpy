@@ -765,12 +765,17 @@ class TestEdgarFullTextSearch:
         assert len(docs) == 1
         assert "10-K filing" in docs[0].text_content
 
-    def test_fulltext_timestamp_derived_from_official_file_date_not_fetch_time(self):
+    def test_fulltext_timestamp_derived_from_official_file_date_not_fetch_time(self, monkeypatch):
         """Leakage-safety proof (mirrors tests/test_sentiment_pit_lookahead.py's
         style): a filing's as_of must come from EFTS's OFFICIAL file_date
         field, never from wall-clock fetch time -- proved here by mocking
         'now' to a date months after the filing and asserting the resulting
         document is still stamped with the filing's own date, not 'now'."""
+        # EdgarSource.fetch asks for the FinBERT pipeline before it calls the
+        # (patched) score_headlines; unpatched, this loaded the real 400+ MB
+        # model (4-25 s) just to hand it to a stub. Nothing here depends on
+        # the model: the timestamps never touch scoring.
+        monkeypatch.setattr("signals.news_catalyst._get_finbert_pipeline", lambda: None)
         src = EdgarSource()
         mock_efts_resp = MagicMock()
         mock_efts_resp.raise_for_status = MagicMock()

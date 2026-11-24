@@ -72,6 +72,20 @@ def _make_ctx(fund_raw: dict, tech_raw: dict) -> RunContext:
 
 
 class TestFundDtosDeadLetter:
+    @pytest.fixture(autouse=True)
+    def _offline_fundamentals(self, disable_historical_store):
+        """Keep ProcessingStep off the live fundamentals provider.
+
+        With the HistoricalStore on (the production default)
+        ``calculate_fundamental_metrics`` refreshes every ticker over live
+        yfinance HTTP (seconds per symbol with the network blocked, real Yahoo
+        data for these made-up tickers when it is not). The dead-letter
+        property lives in ProcessingStep's fund_dtos construction loop, which
+        runs before and independently of that refresh; the dashboard is
+        bit-identical with the store off. See tests/conftest.py
+        (``disable_historical_store``).
+        """
+
     def test_malformed_entry_does_not_abort_the_cycle(self):
         """One {'info': None} entry among otherwise-valid tickers: the
         cycle must complete and only that ticker's fundamentals degrade."""
