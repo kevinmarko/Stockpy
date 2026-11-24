@@ -61,49 +61,66 @@ Entries (only while ``pause_reason(study)`` is None)
     ``entry_rule_arms.plan_entry_arm_legs``, on each arm's real state, seeded
     with main_pipeline's book as the shadow seeds its arms
     (``rule_shadow._pre_study_open_symbols``): arm A gets the whole book, so
-    it mirrors live; every other arm gets the part of it the study does not
-    already represent through its control arm. "Represented" (the report's
-    ``control_mirrored``) = sleeve A's longs at the start of the cycle, its
-    BUYs this ET session, and the symbols with a SHADOW control-arm leg open
-    at the start of the cycle (opened before the cycle's start, still open or
-    closed / row-lost at or after it; the cycle's start is ``min(now,
-    decided)``, at or before the shadow's own clock stamps for this cycle:
-    ``_shadow_cycle_start``). The shadow legs are zero-capital and
-    exit on live's anchors, so they cover a live entry A failed to fill
-    (capacity, its own quote, qty rounding, the deadline) or has since sold
-    on its own stop while live holds it:
+    it mirrors live; every other arm X gets the part of it the study does not
+    already represent FOR X through its control arm. Represented for X (the
+    report's ``represented_by_arm[X]``) = sleeve A's longs at the start of
+    the cycle and its BUYs this ET session (all of a study's sleeves are
+    evaluated in the cycles A mirrors live in), plus the symbols with a SHADOW
+    control-arm leg open at the start of the cycle whose decision X's entries
+    evaluated. A leg is open at the start of the cycle when it was opened
+    before the cycle's start and is still open or was closed / row-lost at or
+    after it; the cycle's start is ``min(now, decided)``, at or before the
+    shadow's own clock stamps for this cycle (``_shadow_cycle_start``). The
+    shadow legs are zero-capital and exit on live's anchors, so they cover a
+    live entry A failed to fill (capacity, its own quote, qty rounding, the
+    deadline) or has since sold on its own stop while live holds it. But the
+    shadow also opens control legs in cycles the sleeves never evaluated (a
+    closing-bell straddle where the wall clock says closed,
+    ``RULE_ARM_SLEEVES_ENABLED`` off, an unreadable account, a timeout or
+    crash before entries), so a leg counts for X only when X has a
+    ``cycle_ran`` row with ``entry_reason`` None for that leg's decision: the
+    leg's ``source_entry_ts`` is the cycle's ``decided_at``, matched against
+    the row's ``decided_at`` (or, for rows written before that field, its
+    ``cycle_id``, which is the decision time's ISO string). Otherwise X never
+    saw the entry and it stays exogenous for X. ``control_mirrored`` is the
+    union before that per-arm match:
 
     * open symbols = the sleeve's own longs plus, as
       ``pre_study_open_symbols`` in its sector cap, main_pipeline's symbols
       held at the START of the cycle (``entry_candidates["open_at_start"]``;
       without it, main_pipeline's open positions entered before the
       decision) -- all of them for arm A; for every other arm all but the
-      represented names main_pipeline entered on/after the study start. A
-      name entered before the start, or with an unresolvable entry time, is
-      always counted (classified by entry time as the shadow does). A
-      represented name is never counted again in another arm: that arm holds
-      its own copy or deliberately refused it (e.g. C's run-up cap), and a
-      refused name must not use C's caps. The planner's union counts a name
+      names represented for it that main_pipeline entered on/after the study
+      start. A name entered before the start, or with an unresolvable entry
+      time, is always counted (classified by entry time as the shadow does).
+      A represented name is never counted again in another arm: that arm
+      holds its own copy or deliberately refused it (e.g. C's run-up cap), and
+      a refused name must not use C's caps. The planner's union counts a name
       the sleeve also holds once;
     * the daily cap counts the sleeve's own BUYs filled this ET session plus
       main_pipeline's BUYs filled earlier this session
       (``exogenous_entries_today``; the planner drops those the sleeve
       holds or took): all of them for arm A, for every other arm only those
-      not represented;
+      not represented for it. Unlike the shadow (which counts only the
+      still-open ones), a name live bought and sold earlier the same session
+      still counts: live's own daily cap counts every BUY filled this session,
+      sold or not, so an entry the arm never saw used one of live's slots that
+      day and uses one of the arm's;
     * unknown inputs fail closed: main_pipeline's book (or today's BUYs)
       unreadable -> an arm whose sector (daily) cap is on opens nothing; the
       represented set unknown (a control position with a non-finite qty, A's
-      BUYs today or the shadow ledger unreadable) -> every non-control arm
-      with a sector or daily cap opens nothing;
-    * known gap (disclosed, not fixed): a non-control arm that wanted a
-      represented name but dropped it for a reason that is not one of its
-      rules (sleeve cash, the gross cap, the cash reserve, an unmeasured
-      quote, qty rounding to 0, a deferral, an order error) neither holds it
-      nor counts it, so that arm can undercount the name's sector (and its
-      day) and enter a name live's caps would have refused. The read's
-      capacity-bound guard (an arm whose capacity skips exceed its share of
-      attempted entries) covers the cash and gross-cap part; quote, rounding,
-      deferral and order-error drops are not covered;
+      BUYs today, the shadow ledger or, when the shadow has an open control
+      leg, the capacity log unreadable) -> every non-control arm with a
+      sector or daily cap opens nothing;
+    * known gap (disclosed, not fixed): only per-order drops. A non-control
+      arm whose entries evaluated a decision but dropped a represented name
+      for a reason that is not one of its rules (sleeve cash, the gross cap,
+      the cash reserve, an unmeasured quote, qty rounding to 0, a deferral, an
+      order error) neither holds it nor counts it, so that arm can undercount
+      the name's sector (and its day) and enter a name live's caps would have
+      refused. The read's capacity-bound guard (an arm whose capacity skips
+      exceed its share of attempted entries) covers the cash and gross-cap
+      part; quote, rounding, deferral and order-error drops are not covered;
     * sector of a held name: its row, else the sector the sleeve recorded at
       entry, else ``UNKNOWN`` (as the live budget);
     * the sleeve's own stop cooldown (its ``stop_atr`` closes within
@@ -139,8 +156,9 @@ Capacity (flagged, never hidden)
     ``finally`` so a cut-short entry loop still flushes), one
     ``reason: "cycle_ran"`` row (``count`` 0) per run sleeve whose entry phase
     was evaluated, with ``attempted`` = the entry orders the planner wanted
-    for it that cycle (accepted or skipped) and its study's ``entry_reason``
-    (None, or why there was nothing to evaluate), plus one row per capacity
+    for it that cycle (accepted or skipped), its study's ``entry_reason``
+    (None, or why there was nothing to evaluate) and the candidates'
+    ``decided_at`` (the seeding's evaluated-cycle match), plus one row per capacity
     reason with a non-zero count. The read uses them for the capacity-skip
     share and the runner's coverage of each read session. The file is
     rewritten atomically (existing text + new lines -> temp -> ``os.replace``).
@@ -329,11 +347,13 @@ class RuleArmSleeveReport:
 
     ``studies``: ``{study_id: {"paused", "entry_reason", "candidates",
     "decided_at", "cycle_block", "entry_count_unavailable",
-    "sizing_only_arms", "main_open_source", "control_mirrored"}}`` --
-    ``entry_reason`` None means the arms evaluated the candidates;
-    ``control_mirrored`` is the sorted symbols the control arm represents at
-    the start of the cycle (sleeve A's longs and BUYs today, the shadow's
-    open control legs; None when unknown or not evaluated).
+    "sizing_only_arms", "main_open_source", "control_mirrored",
+    "represented_by_arm"}}`` -- ``entry_reason`` None means the arms
+    evaluated the candidates; ``control_mirrored`` is the sorted symbols the
+    control arm may represent at the start of the cycle (sleeve A's longs
+    and BUYs today, the shadow's open control legs; None when unknown or not
+    evaluated); ``represented_by_arm`` is ``{arm: sorted symbols | None}``
+    for each non-control arm, after the evaluated-cycle match.
     ``sleeves``: one row per sleeve: ``strategy_id``, ``study``, ``arm``,
     ``experiment_arm``, ``sleeve`` (``run`` / ``not_run_sizing_only`` /
     ``exits_only``), ``entries_allowed``, ``sleeve_equity``, ``realized_pnl``,
@@ -785,19 +805,74 @@ def _shadow_cycle_start(now: datetime, decided: datetime) -> datetime:
     return min(now, decided)
 
 
-def _shadow_control_open_at(shadow_store: Any, study: Any, cycle_start: datetime) -> Set[str]:
-    """Symbols with a leg of ``study``'s CONTROL arm in the shadow ledger that
-    was open at the start of this cycle (as ``execution.rule_shadow``'s
-    ``_control_open_symbols`` reads the legs open before the cycle): opened
-    before ``cycle_start`` (:func:`_shadow_cycle_start`), and still open, or
-    closed / row-lost at or after it (by this cycle's shadow step, which runs
-    first). Reads only those legs (``RuleShadowStore.legs_open_at``); raises
+def _shadow_control_open_at(shadow_store: Any, study: Any, cycle_start: datetime
+                            ) -> Dict[str, Set[datetime]]:
+    """``{SYMBOL: {source_entry_ts}}`` for the legs of ``study``'s CONTROL arm
+    in the shadow ledger that were open at the start of this cycle (as
+    ``execution.rule_shadow``'s ``_control_open_symbols`` reads the legs open
+    before the cycle): opened before ``cycle_start``
+    (:func:`_shadow_cycle_start`), and still open, or closed / row-lost at or
+    after it (by this cycle's shadow step, which runs first). An entry
+    study's ``source_entry_ts`` is the ``decided_at`` of the cycle that opened
+    the leg. Reads only those legs (``RuleShadowStore.legs_open_at``); raises
     when the ledger cannot be read (the caller fails closed)."""
     df = shadow_store.legs_open_at(str(study.study_id), str(study.control_arm), cycle_start,
                                    strict=True)
+    out: Dict[str, Set[datetime]] = {}
     if df is None or not len(df):
-        return set()
-    return {str(s).strip().upper() for s in df["symbol"] if str(s).strip()}
+        return out
+    for sym, ts in zip(df["symbol"], df["source_entry_ts"]):
+        s = str(sym or "").strip().upper()
+        if not s:
+            continue
+        out.setdefault(s, set())
+        t = _utc(ts)
+        if t is not None:
+            # A plain datetime (the frame's cells are pandas Timestamps).
+            out[s].add(t.to_pydatetime() if hasattr(t, "to_pydatetime") else t)
+    return out
+
+
+def _evaluated_decisions(path: Path) -> Optional[Dict[str, Set[datetime]]]:
+    """``{strategy_id: {decided_at}}`` of the cycles in which each sleeve's
+    entries evaluated the candidates: its ``cycle_ran`` rows in the capacity
+    log with ``entry_reason`` None. The decision time is the row's
+    ``decided_at``; older rows (before that field) carry it as ``cycle_id``,
+    which is the live loop's decision time (``EntryDecisionRecorder`` is
+    built with ``cycle_id = now.isoformat()``, ``decided_at = now``, when the
+    daemon passes no cycle id). A row whose time cannot be parsed is skipped.
+    {} when the log does not exist yet (nothing evaluated); None when it
+    cannot be read (the caller fails closed)."""
+    if not path.exists():
+        return {}
+    try:
+        text = path.read_text(encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("rule-arm sleeves: capacity log unreadable (%s)", exc)
+        return None
+    out: Dict[str, Set[datetime]] = {}
+    bad = 0
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            bad += 1
+            continue
+        if not isinstance(row, Mapping) or row.get("reason") != CYCLE_RAN_REASON \
+                or row.get("entry_reason") is not None:
+            continue
+        t = _utc(row.get("decided_at") or row.get("cycle_id"))
+        sid = row.get("strategy_id")
+        if t is None or not sid:
+            bad += 1
+            continue
+        out.setdefault(str(sid), set()).add(t)
+    if bad:
+        logger.warning("rule-arm sleeves: %d capacity-log rows unusable for the evaluated-cycle "
+                       "match (skipped: their shadow legs are not represented)", bad)
+    return out
 
 
 def _main_post_start(study: Any, entry_candidates: Mapping[str, Any], main_open: Optional[Set[str]],
@@ -844,11 +919,11 @@ def _main_post_start(study: Any, entry_candidates: Mapping[str, Any], main_open:
 def _seed_reads(shadow: Callable[[], Any], study: Any, entry_candidates: Mapping[str, Any],
                 main_open: Optional[Set[str]], main_open_ts: Optional[Mapping[str, Any]],
                 paper_store: Any, decided: datetime, cycle_start: datetime
-                ) -> Tuple[Set[str], Set[str]]:
-    """``(shadow control symbols open at cycle start, main_pipeline's
-    post-start names)`` for one study, in one thread hop. ``shadow()`` returns
-    the (once-per-run) shadow store. Raises when the shadow ledger cannot be
-    read (the caller fails closed)."""
+                ) -> Tuple[Dict[str, Set[datetime]], Set[str]]:
+    """``(shadow control legs open at cycle start, main_pipeline's post-start
+    names)`` for one study, in one thread hop. ``shadow()`` returns the
+    (once-per-run) shadow store. Raises when the shadow ledger cannot be read
+    (the caller fails closed)."""
     shadow_ctrl = _shadow_control_open_at(shadow(), study, cycle_start)
     post_start = _main_post_start(study, entry_candidates, main_open, main_open_ts, paper_store, decided)
     return shadow_ctrl, post_start
@@ -1421,6 +1496,14 @@ async def run_rule_arm_sleeves(
 
                 shadow_holder["store"] = RuleShadowStore(readonly=True)
             return shadow_holder["store"]
+
+        # The sleeves' evaluated cycles (capacity log), read at most once per run.
+        ev_holder: Dict[str, Any] = {}
+
+        def _evaluated() -> Optional[Dict[str, Set[datetime]]]:
+            if "v" not in ev_holder:
+                ev_holder["v"] = _evaluated_decisions(state_dir / CAPACITY_FILENAME)
+            return ev_holder["v"]
         blocked = (ENTRY_DISABLED if not entries_enabled
                    else ENTRY_ACCOUNT_UNAVAILABLE if account_error is not None else None)
         if not entries_enabled:
@@ -1430,7 +1513,8 @@ async def run_rule_arm_sleeves(
                                     "decided_at": None, "cycle_block": None,
                                     "entry_count_unavailable": False,
                                     "sizing_only_arms": sorted(sizing_only_arms(st)),
-                                    "main_open_source": None, "control_mirrored": None}
+                                    "main_open_source": None, "control_mirrored": None,
+                                    "represented_by_arm": None}
             report.studies[st.study_id] = info
             if blocked is not None:
                 # Entries were not evaluated (off, or the account is unknown):
@@ -1457,7 +1541,8 @@ async def run_rule_arm_sleeves(
                 for arm in st.arm_ids:
                     sid_ = rule_arm_id(st.study_id, arm)
                     if sid_ in sleeves and sleeves[sid_].mode == SLEEVE_RUN:
-                        evaluated[sid_] = {"attempted": 0, "entry_reason": reason}
+                        evaluated[sid_] = {"attempted": 0, "entry_reason": reason,
+                                           "decided_at": decided.isoformat() if decided else None}
                 continue
             main_open, source = _main_open_at_start(entry_candidates, state["main_open_ts"], decided)
             info["main_open_source"] = source
@@ -1475,11 +1560,43 @@ async def run_rule_arm_sleeves(
                 logger.warning("rule-arm sleeves %s: shadow control legs unreadable (%s); capped "
                                "non-control arms open nothing this cycle", st.study_id, exc)
                 shadow_ctrl, post_start = None, set()
-            mirrored = _control_mirrored(sleeves.get(ctrl_sid), ctrl_buys, shadow_ctrl)
+            # Sleeve A's own part (its longs and BUYs today): represented for
+            # every arm, since all of a study's sleeves are evaluated in the
+            # same cycles A mirrors live in.
+            base = _control_mirrored(sleeves.get(ctrl_sid), ctrl_buys, set())
+            # A shadow control leg represents a name for arm X only if X's
+            # entries evaluated the decision that opened it (X's cycle_ran row
+            # for that decided_at): the shadow also opens legs in cycles the
+            # sleeves never evaluated (a closing-bell straddle, the flag off,
+            # the account unreadable, a timeout before entries).
+            ev_by_sid = None
+            if shadow_ctrl:
+                try:
+                    ev_by_sid = await asyncio.to_thread(_evaluated)
+                except Exception as exc:  # noqa: BLE001 -- unknown: fail closed
+                    logger.warning("rule-arm sleeves: capacity log unreadable (%s)", exc)
+                    ev_by_sid = None
+                if ev_by_sid is None:
+                    logger.warning("rule-arm sleeves %s: evaluated cycles unknown; capped "
+                                   "non-control arms open nothing this cycle", st.study_id)
+            elif shadow_ctrl is not None:
+                ev_by_sid = {}
+            mirrored = (None if base is None or shadow_ctrl is None
+                        else base | set(shadow_ctrl))
             info["control_mirrored"] = None if mirrored is None else sorted(mirrored)
+            by_arm: Dict[str, Optional[Set[str]]] = {}
+            for arm in st.arm_ids:
+                if arm == st.control_arm:
+                    continue
+                if base is None or shadow_ctrl is None or ev_by_sid is None:
+                    by_arm[arm] = None
+                    continue
+                seen = ev_by_sid.get(rule_arm_id(st.study_id, arm), set())
+                by_arm[arm] = base | {s for s, tss in shadow_ctrl.items() if tss & seen}
+            info["represented_by_arm"] = {a: (None if v is None else sorted(v)) for a, v in by_arm.items()}
             study_inputs[st.study_id] = {"study": st, "decided": decided, "cands": cands,
                                          "main_open": main_open, "exog_today": exog_today,
-                                         "mirrored": mirrored, "post_start": post_start,
+                                         "by_arm": by_arm, "post_start": post_start,
                                          "info": info}
 
         try:
@@ -1491,7 +1608,8 @@ async def run_rule_arm_sleeves(
                 if inp is None:
                     continue
                 st, decided, cands, info = inp["study"], inp["decided"], inp["cands"], inp["info"]
-                ev = evaluated.setdefault(sid, {"attempted": 0, "entry_reason": None})
+                ev = evaluated.setdefault(sid, {"attempted": 0, "entry_reason": None,
+                                                "decided_at": decided.isoformat()})
                 sl.entries_allowed = True
                 prof = st.entry_profiles.get(sl.arm)
                 ctrl = st.entry_profiles.get(st.control_arm)
@@ -1505,13 +1623,14 @@ async def run_rule_arm_sleeves(
                 # that book the study does not already represent (as the shadow's
                 # _pre_study_open_symbols): every pre-study (or unresolved) name,
                 # plus the post-start names the control arm does not stand for
-                # (`mirrored`: sleeve A's longs and BUYs today, and the shadow's
-                # control legs open at cycle start) -- entries the study missed.
-                # They count in every arm's caps as they do in live's; a
-                # represented name is never counted again: the arm holds its own
-                # copy or refused it.
+                # FOR THIS ARM (`mirrored`: sleeve A's longs and BUYs today, and
+                # the shadow's control legs open at cycle start whose decision
+                # this arm's entries evaluated) -- entries this arm never saw.
+                # They count in its caps as they do in live's; a represented
+                # name is never counted again: the arm holds its own copy or
+                # refused it.
                 is_ctrl = sl.arm == st.control_arm
-                mirrored = inp["mirrored"]
+                mirrored = None if is_ctrl else inp["by_arm"].get(sl.arm)
                 if is_ctrl:
                     pre_open, exog = inp["main_open"], inp["exog_today"]
                 else:
@@ -1706,6 +1825,7 @@ async def run_rule_arm_sleeves(
                                      "reason": CYCLE_RAN_REASON, "count": 0,
                                      "attempted": int(evaluated[sid]["attempted"]),
                                      "entry_reason": evaluated[sid]["entry_reason"],
+                                     "decided_at": evaluated[sid].get("decided_at"),
                                      "cycle_id": cycle_id, "recorded_at": at_iso})
                     for r, n in sorted(sleeves[sid].skips.items()):
                         if r in CAPACITY_REASONS and n > 0:
