@@ -95,6 +95,7 @@ def _live(**over):
         HMM_BEAR_MIN_SIZE_MULTIPLIER=0.25,
         PAPER_PIPELINE_SKIP_REGIME_GATES=True,
         HMM_REGIME_GATE_MODE="size_down",
+        ENTRY_DECISION_LOG_ENABLED=True,  # the arms are fed from the decision log
     )
     base.update(over)
     return SimpleNamespace(**base)
@@ -134,8 +135,10 @@ def test_s3_shipped_defaults_pause_the_study():
             "PAPER_PIPELINE_ATR_STOP_MULTIPLE", "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY",
             "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", "PAPER_PIPELINE_MAX_RUNUP_20D",
             "HMM_BEAR_MIN_SIZE_MULTIPLIER", "PAPER_PIPELINE_SKIP_REGIME_GATES", "HMM_REGIME_GATE_MODE",
+            "ENTRY_DECISION_LOG_ENABLED",
         )
     })
+    assert live.ENTRY_DECISION_LOG_ENABLED is True  # ships on
     reason = rs.pause_reason(_s3(), live)
     assert reason is not None and reason.startswith(rs.PAUSE_ENTRY_CONTROL_MISMATCH)
     assert rs.pause_reason(_s3(), SimpleNamespace(**{
@@ -254,3 +257,21 @@ def test_entry_only_fields_are_rejected_on_exit_studies(field, value):
     assert getattr(s2, field) is None
     with pytest.raises(ValueError, match=f"{field} only applies"):
         rs.validate_registry((replace(s2, **{field: value}),))
+
+
+def test_s3_pauses_when_the_entry_decision_log_is_off():
+    """The arms are fed from the decision recorder; with the log off nothing is
+    published, so the study reports paused instead of looking like it collects."""
+    from types import SimpleNamespace
+
+    s3 = next(st for st in rs.RULE_STUDIES if st.study_id == "s3_entry_rules")
+    live = dict(
+        PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=0, PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR=2,
+        PAPER_PIPELINE_MAX_RUNUP_20D=0, HMM_BEAR_MIN_SIZE_MULTIPLIER=0.25,
+        PAPER_PIPELINE_SKIP_REGIME_GATES=True, HMM_REGIME_GATE_MODE="size_down",
+        PAPER_PIPELINE_ATR_STOP_MULTIPLE=2.5,
+    )
+    assert rs._entry_pause_reason(s3, SimpleNamespace(ENTRY_DECISION_LOG_ENABLED=True, **live)) is None
+    assert rs._entry_pause_reason(s3, SimpleNamespace(ENTRY_DECISION_LOG_ENABLED=False, **live)) == (
+        rs.PAUSE_ENTRY_DECISION_LOG_OFF)
+    assert rs._entry_pause_reason(s3, SimpleNamespace(**live)) == rs.PAUSE_ENTRY_DECISION_LOG_OFF

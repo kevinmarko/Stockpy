@@ -5016,7 +5016,11 @@ class BrokerExecutionStep(PipelineStep):
                 may_persist=lambda: should_persist(ctx),
                 **broker_kwargs,
             )
-            if candidates_out.get("candidates"):
+            # Handed off even with no BUY candidate (``candidates == []``): a
+            # session the live loop ran with nothing to buy is a measured zero
+            # for the S3 arms (it gets its run marker). Nothing published
+            # (no recorder, log write failed) leaves the key unset.
+            if isinstance(candidates_out.get("candidates"), list):
                 ctx.context_extras[_ENTRY_CANDIDATES_KEY] = candidates_out
 
 
@@ -5162,7 +5166,7 @@ class RuleShadowStep(PipelineStep):
             # passed only to a runner that names the parameter.
             shadow_kwargs: dict = {}
             entry_candidates = ctx.context_extras.get(_ENTRY_CANDIDATES_KEY)
-            if entry_candidates and _accepts_kwarg(run_rule_shadow, "entry_candidates"):
+            if entry_candidates is not None and _accepts_kwarg(run_rule_shadow, "entry_candidates"):
                 shadow_kwargs["entry_candidates"] = entry_candidates
 
             def _run() -> dict:
