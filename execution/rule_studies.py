@@ -87,6 +87,8 @@ class EntryArmProfile:
 #: :func:`paper_regime_floor` (the setting when set, else
 #: HMM_BEAR_MIN_SIZE_MULTIPLIER), never the raw field.
 PAPER_REGIME_FLOOR_KEY = "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER"
+#: The paper-only full regime veto (Stage 3): what S3's arm F measures.
+PAPER_REGIME_VETO_KEY = "PAPER_PIPELINE_REGIME_VETO_ENABLED"
 
 ENTRY_CONTROL_SETTINGS: Tuple[Tuple[str, str], ...] = (
     ("PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", "max_new_entries_per_day"),
@@ -405,12 +407,19 @@ def _entry_pause_reason(study: RuleStudy, settings_obj: Any) -> Optional[str]:
             return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:{field_name}={raw} != arm {study.control_arm} {want}"
     skip = getattr(settings_obj, "PAPER_PIPELINE_SKIP_REGIME_GATES", None)
     mode = getattr(settings_obj, "HMM_REGIME_GATE_MODE", None)
+    veto = getattr(settings_obj, PAPER_REGIME_VETO_KEY, False)
     if not isinstance(skip, bool):
         return f"{PAUSE_ENTRY_CONTROL_UNAVAILABLE}:PAPER_PIPELINE_SKIP_REGIME_GATES"
+    if not isinstance(veto, bool):
+        return f"{PAUSE_ENTRY_CONTROL_UNAVAILABLE}:{PAPER_REGIME_VETO_KEY}"
     if prof.regime_veto:
-        if skip:
-            return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:PAPER_PIPELINE_SKIP_REGIME_GATES=True != arm {study.control_arm} veto"
+        # The full veto: the paper-only switch (works in size_down mode), or
+        # the regime gates not skipped in block mode.
+        if not (veto or (not skip and mode == "block")):
+            return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:{PAPER_REGIME_VETO_KEY}=False != arm {study.control_arm} veto"
     else:
+        if veto:
+            return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:{PAPER_REGIME_VETO_KEY}=True != arm {study.control_arm} no veto"
         if not skip:
             return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:PAPER_PIPELINE_SKIP_REGIME_GATES=False != arm {study.control_arm} no veto"
         if mode != "size_down":

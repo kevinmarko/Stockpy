@@ -190,8 +190,17 @@ def test_s3_regime_veto_control_needs_gates_not_skipped():
     prof = dict(base.entry_profiles)
     prof["A"] = rs.EntryArmProfile(None, 2, None, 0.25, True)
     st = replace(base, entry_profiles=prof)
-    assert rs.pause_reason(st, _live(PAPER_PIPELINE_SKIP_REGIME_GATES=False)) is None
+    # The full veto: the paper-only switch, or the gates not skipped in block mode.
+    assert rs.pause_reason(st, _live(PAPER_PIPELINE_REGIME_VETO_ENABLED=True)) is None
+    assert rs.pause_reason(st, _live(PAPER_PIPELINE_SKIP_REGIME_GATES=False,
+                                     HMM_REGIME_GATE_MODE="block")) is None
+    # Skip off in size_down mode restores only the macro veto: not arm F's rule.
+    assert rs.is_paused(st, _live(PAPER_PIPELINE_SKIP_REGIME_GATES=False))
     assert rs.is_paused(st, _live(PAPER_PIPELINE_SKIP_REGIME_GATES=True))
+
+
+def test_s3_no_veto_control_pauses_when_the_paper_veto_is_on():
+    assert rs.is_paused(_s3(), _live(PAPER_PIPELINE_REGIME_VETO_ENABLED=True))
 
 
 def test_exit_study_pause_ignores_entry_settings():

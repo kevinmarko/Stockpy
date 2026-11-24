@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 370,
+    "live_safe": 371,
     "no_op": 2,
     "restart_required": 78,
-    "total": 450
+    "total": 451
   },
   "dynamic_sites": [
     {
@@ -112,21 +112,28 @@
     {
       "expr": "getattr(settings_obj, PAPER_REGIME_FLOOR_KEY, None)",
       "file": "execution/rule_studies.py",
-      "line": 107,
+      "line": 109,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings_obj, study.control_setting, None)",
       "file": "execution/rule_studies.py",
-      "line": 345,
+      "line": 347,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings_obj, field_name)",
       "file": "execution/rule_studies.py",
-      "line": 393,
+      "line": 395,
+      "resolved_by_factory": null,
+      "rules": []
+    },
+    {
+      "expr": "getattr(settings_obj, PAPER_REGIME_VETO_KEY, False)",
+      "file": "execution/rule_studies.py",
+      "line": 410,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -194,7 +201,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 434,
+  "files_scanned": 437,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MACRO_SCORE_PENALTY",
@@ -451,6 +458,7 @@
     "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY",
     "PAPER_PIPELINE_PROBE_WEIGHT",
     "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER",
+    "PAPER_PIPELINE_REGIME_VETO_ENABLED",
     "PAPER_PIPELINE_SKIP_REGIME_GATES",
     "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS",
     "PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES",
@@ -574,15 +582,15 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 993,
+    "attr": 996,
     "factory_param": 4,
-    "getattr_const": 417,
+    "getattr_const": 419,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 280,
     "factory_param": 4,
-    "getattr_const": 229,
+    "getattr_const": 230,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -769,6 +777,15 @@
           "cross_module_init_helper"
         ],
         "site": "data/rule_shadow_store.py:191",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/rule_study_promotion_store.py:102",
         "via": []
       },
       {
@@ -978,6 +995,15 @@
           "cross_module_init_helper"
         ],
         "site": "data/rule_shadow_store.py:199",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/rule_study_promotion_store.py:103",
         "via": []
       },
       {
@@ -1277,6 +1303,15 @@
           "cross_module_init_helper"
         ],
         "site": "data/rule_shadow_store.py:199",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/rule_study_promotion_store.py:103",
         "via": []
       },
       {
@@ -2697,7 +2732,16 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "settings_keysets.py:468",
+        "site": "execution/rule_study_promotion.py:453",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "name_literal",
+        "rules": [
+          "dynamic_name_literal_unattributable"
+        ],
+        "site": "settings_keysets.py:473",
         "via": []
       }
     ],
@@ -2818,8 +2862,8 @@
     "STATE_API_TOKEN"
   ],
   "restart_required_reason_counts": {
-    "cross_module_init_helper": 105,
-    "dynamic_name_literal_unattributable": 8,
+    "cross_module_init_helper": 108,
+    "dynamic_name_literal_unattributable": 9,
     "indirect_init_helper_d1": 7,
     "init_body": 8,
     "init_self_assign": 41,

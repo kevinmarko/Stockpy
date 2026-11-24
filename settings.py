@@ -636,6 +636,18 @@ class Settings(BaseSettings):
             "0.10 (the replay's convention; on since 2026-11-21); 0 = off. Never applies to the Robinhood queue."
         ),
     )
+    PAPER_PIPELINE_REGIME_VETO_ENABLED: bool = Field(
+        default=False,
+        description=(
+            "Paper ledger only, main_pipeline only: withhold a new automated paper BUY "
+            "whenever the regime vetoes would block it (the macro kill switch, HMM "
+            "risk-off above HMM_RISK_OFF_BLOCK_THRESHOLD, or no HMM reading), even in "
+            "HMM_REGIME_GATE_MODE='size_down' and with PAPER_PIPELINE_SKIP_REGIME_GATES "
+            "on. This is the rule rule-study S3's arm F measures; off (default) is the "
+            "live control (size-down governs, vetoes skipped on paper). Exits always "
+            "run. Never applies to the Robinhood queue or the advisory path."
+        ),
+    )
     PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER: Optional[float] = Field(
         default=None,
         ge=0.0,

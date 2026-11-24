@@ -546,6 +546,18 @@ def _write_json_atomic(path: Path, payload: Any) -> None:
             os.unlink(tmp)
 
 
+def _live_paper_floor(ctrl: Any) -> Optional[float]:
+    """The live paper regime floor (``rule_studies.paper_regime_floor``); the
+    control arm's registered floor when it cannot be read. Entries run only
+    while the study is unpaused, when the two are equal."""
+    from execution.rule_studies import paper_regime_floor
+
+    v = paper_regime_floor()
+    if v is not None:
+        return v
+    return float(ctrl.regime_size_floor) if ctrl is not None else None
+
+
 def _append_jsonl(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
     """Append ``rows`` (one JSON object per line) atomically: the existing
     text plus the new lines go to a temp file in the same directory that
@@ -1308,7 +1320,7 @@ async def run_rule_arm_sleeves(
                             pre_study_open_symbols=pre_open or (),
                             exogenous_entries_today=exog or (),
                             rows_by_symbol=my_rows, max_position_weight=max_w,
-                            live_regime_floor=float(ctrl.regime_size_floor) if ctrl is not None else None,
+                            live_regime_floor=_live_paper_floor(ctrl),
                             kill_switch_active=kill_known,
                         )
                         info["cycle_block"] = plan.cycle_block
