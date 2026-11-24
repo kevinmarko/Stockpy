@@ -489,6 +489,18 @@ def test_sizes_on_the_live_quote_not_the_row_price(paper_env):
     assert broker.quote_calls.count("AAA") == 1  # memoised across sleeves
 
 
+def test_sizing_uses_the_fixed_sleeve_cash_not_drifting_equity(paper_env, monkeypatch):
+    """The same decision is the same size in every sleeve: a sleeve that is up
+    $1,000 still sizes on RULE_ARM_SLEEVE_CASH (its equity only caps gross)."""
+    import execution.rule_arm_sleeves as ras
+
+    monkeypatch.setattr(ras, "sleeve_equity", lambda cash, realized, unrealized: cash + 1000.0)
+    broker = _FakeBroker(dict(PRICES, AAA=40.0))
+    report = _run(broker)
+    assert _held(broker)[sid("A")]["AAA"] == pytest.approx(_qty_for(0.04, 40.0, equity=CASH))
+    assert _sleeve(report, "A")["sleeve_equity"] == pytest.approx(CASH + 1000.0)
+
+
 def test_unmeasured_quote_opens_nothing(paper_env):
     broker = _FakeBroker(dict(PRICES, AAA=float("nan")))
     report = _run(broker)

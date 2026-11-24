@@ -12,8 +12,8 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 368,
-    "no_op": 3,
+    "live_safe": 369,
+    "no_op": 2,
     "restart_required": 77,
     "total": 448
   },
@@ -499,6 +499,7 @@
     "RULE_ARM_MAX_ACCOUNT_FRACTION",
     "RULE_ARM_SLEEVES_ENABLED",
     "RULE_ARM_SLEEVE_CASH",
+    "RULE_ARM_SLEEVE_WEIGHT_SCALE",
     "RULE_STUDIES_ENABLED",
     "RULE_STUDY_MAX_UNIVERSE_SYMBOLS",
     "RUNTIME_FLAGS_REFRESH_ENABLED",
@@ -561,20 +562,19 @@
   ],
   "no_op": [
     "PROMPT_MAX_CHARS",
-    "RULE_ARM_SLEEVE_WEIGHT_SCALE",
     "SENTIMENT_PIT_MIN_MONTHS"
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
     "attr": 991,
     "factory_param": 4,
-    "getattr_const": 411,
+    "getattr_const": 414,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 280,
     "factory_param": 4,
-    "getattr_const": 227,
+    "getattr_const": 228,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",

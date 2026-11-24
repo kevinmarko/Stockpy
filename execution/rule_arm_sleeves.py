@@ -70,10 +70,11 @@ Entries (only while ``pause_reason(study)`` is None)
     candidate can take the slot. Cycle-wide blocks (``kill_switch_active``,
     broker failures, account-level risk checks) apply unchanged.
 
-    qty = ``RULE_ARM_SLEEVE_WEIGHT_SCALE`` x arm weight x sleeve equity / the
-    broker's LIVE quote (memoised per symbol per cycle), 6 dp. Sleeve equity
-    = ``RULE_ARM_SLEEVE_CASH`` + realized + unrealized P&L - the open
-    positions' entry fees. An unmeasured quote, weight or sleeve equity, or an
+    qty = ``RULE_ARM_SLEEVE_WEIGHT_SCALE`` x arm weight x ``RULE_ARM_SLEEVE_CASH``
+    (a fixed base, so the same decision is the same size in every sleeve) /
+    the broker's LIVE quote (memoised per symbol per cycle), 6 dp. Sleeve
+    equity (``RULE_ARM_SLEEVE_CASH`` + realized + unrealized P&L - the open
+    positions' entry fees) caps the sleeve's gross and must be measured. An unmeasured quote, weight or sleeve equity, or an
     estimated position mark, opens nothing (counted).
 
 Capacity (flagged, never hidden)
@@ -1192,7 +1193,10 @@ async def run_rule_arm_sleeves(
                 if not math.isfinite(quote):
                     dropped[sym] = SKIP_QUOTE_UNMEASURED
                     continue
-                qty = _qty(scale * weight * sl.equity / quote)
+                # A FIXED base (not the sleeve's drifting equity): the same
+                # decision is the same size in every sleeve, so the arms stay
+                # comparable; the sleeve's own equity still caps its gross.
+                qty = _qty(scale * weight * sleeve_cash / quote)
                 if qty <= 0:
                     dropped[sym] = SKIP_QTY_ZERO
                     continue

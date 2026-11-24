@@ -404,10 +404,11 @@ class Settings(BaseSettings):
         gt=0.0,
         description=(
             "Notional each rule-arm sleeve starts with. Sleeve equity is this plus its "
-            "own realized and unrealized P&L, net of open entry fees; an entry buys "
-            "RULE_ARM_SLEEVE_WEIGHT_SCALE x the arm's sizing weight x sleeve equity at "
-            "the live quote, within the sleeve's own equity (each sleeve is its own "
-            "budget)."
+            "own realized and unrealized P&L, net of open entry fees, and caps the "
+            "sleeve's gross (each sleeve is its own budget). An entry buys "
+            "RULE_ARM_SLEEVE_WEIGHT_SCALE x the arm's sizing weight x this fixed "
+            "notional at the live quote, so the same decision is the same size in "
+            "every sleeve."
         ),
     )
     RULE_ARM_SLEEVE_WEIGHT_SCALE: float = Field(
