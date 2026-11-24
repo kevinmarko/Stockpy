@@ -9439,7 +9439,7 @@ function trendsTermsFixture(): TrendsTermsResponse {
 
 const RS_GENERATED_AT = "2026-11-24T15:30:00Z";
 
-const S2_PREREG: RuleStudy["preregistered"] = {
+const S2_PREREG: NonNullable<RuleStudy["preregistered"]> = {
   start_date: "2026-11-24",
   arms: { A: 2.5, B: 2.0, C: 3.5 },
   control_arm: "A",
@@ -9451,6 +9451,7 @@ const S2_PREREG: RuleStudy["preregistered"] = {
   min_comparable_closes: 10,
   one_sided_alpha: 0.025,
   bootstrap_draws: 10000,
+  bootstrap_seed: 20261124,
 };
 
 function s2Study(over: Partial<RuleStudy>): RuleStudy {
@@ -9459,6 +9460,7 @@ function s2Study(over: Partial<RuleStudy>): RuleStudy {
     title: "S2: ATR stop multiple (2.5 vs 2.0 vs 3.5)",
     doc_path: "docs/experiments/s2_atr_stop.md",
     status: "active",
+    kind: "exit",
     preregistered: S2_PREREG,
     live_control_value: 2.5,
     paused: false,
@@ -9604,12 +9606,34 @@ export const MOCK_RULE_STUDIES = {
         entries: null,
         legs_per_arm: null,
         divergent_pairs_in_cohort: null,
-        weeks_elapsed: null,
+        weeks_elapsed: 0.4, // date-derived: still known when the legs are unreadable
         row_lost_share: null,
         shadow_agreement: null,
         read_point: null,
         read_point_reason: null,
       },
+    }),
+  ]),
+  /** One study's read failed outright: no parameters, no progress. */
+  study_read_failed: ruleStudiesPayload([
+    s2Study({
+      preregistered: null,
+      live_control_value: null,
+      paused: null,
+      pause_reason: null,
+      read_state: "data_unavailable",
+      read_state_detail: "study read failed: KeyError: 'A'",
+      progress: null,
+    }),
+  ]),
+  /** A study kind this panel has no dedicated view for (e.g. a future entry-rule study). */
+  entry_kind: ruleStudiesPayload([
+    s2Study({
+      study_id: "s3_entry_rules",
+      title: "S3: entry rules (six arms)",
+      doc_path: "docs/experiments/s3_entry_rules.md",
+      kind: "entry",
+      preregistered: { ...S2_PREREG, arms: { A: 2.5, B: 2.5, C: 2.5, D: 2.5, E: 2.5, F: 2.5 } },
     }),
   ]),
   /** Top-level read failure: no studies. */
@@ -9809,21 +9833,25 @@ export const MOCK_ENTRY_DECISIONS = {
     collapsed_rows: 0,
     groups: [],
     study: null,
+    study_scope: "full_log",
+    empty_reason: "no main_pipeline entry decisions logged yet",
     fill_freshness: { last_filled_at: null, pending_rows: 0, no_bars_rows: 0, filled_rows: 0 },
     registered_studies: ED_S1_REGISTERED,
   } satisfies EntryDecisionsResponse,
-  /** Top-level read failure. */
+  /** Top-level read failure: the backend's fail-open shape (counts null, never 0). */
   error: {
     generated_at: RS_GENERATED_AT,
-    error: "entry decisions unavailable: OperationalError: no such table: entry_decisions",
-    label: ED_LABEL,
-    raw_rows: 0,
-    horizons: [5, 10, 20],
-    calendar: "nyse_business_days",
+    since: null,
+    today_et: null,
+    error: "entry decisions unavailable: OperationalError: database is locked",
+    label: null,
+    raw_rows: null,
+    collapsed_rows: null,
     groups: [],
     study: null,
-    fill_freshness: { last_filled_at: null, pending_rows: 0, no_bars_rows: 0, filled_rows: 0 },
+    fill_freshness: { last_filled_at: null, pending_rows: null, no_bars_rows: null, filled_rows: null },
     registered_studies: ED_S1_REGISTERED,
+    registered_studies_error: null,
   } satisfies EntryDecisionsResponse,
 };
 

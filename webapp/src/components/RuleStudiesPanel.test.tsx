@@ -94,9 +94,12 @@ describe("RuleStudiesPanel", () => {
     const card = await screen.findByTestId(`rule-study-${ID}`);
     expect(within(card).getByTestId(`rule-study-state-${ID}`)).toHaveTextContent("Data unavailable");
     const progress = within(card).getByTestId(`rule-study-progress-${ID}`);
-    expect(within(progress).getAllByText(/unavailable: rule-study legs store unreadable/).length).toBeGreaterThanOrEqual(4);
+    expect(within(progress).getAllByText(/unavailable: rule-study legs store unreadable/).length).toBeGreaterThanOrEqual(3);
     expect(within(progress).queryByText(/\b0 of\b/)).not.toBeInTheDocument();
-    expect(within(progress).queryAllByRole("progressbar")).toHaveLength(0);
+    // only the date-derived weeks bar survives unreadable legs (the backend still knows the date)
+    const bars = within(progress).queryAllByRole("progressbar");
+    expect(bars).toHaveLength(1);
+    expect(bars[0]).toHaveAttribute("aria-label", "Weeks elapsed");
     expect(within(card).getByTestId(`rule-study-rowlost-${ID}`)).toHaveTextContent("unavailable");
     expect(within(card).queryByTestId(`rule-study-verdicts-${ID}`)).not.toBeInTheDocument();
     expect(within(card).getByTestId(`rule-study-noresults-${ID}`)).toHaveTextContent("No results until the read is frozen.");
@@ -147,7 +150,7 @@ describe("RuleStudiesPanel", () => {
     const base = MOCK_RULE_STUDIES.collecting.studies[0];
     renderPanel({
       ...MOCK_RULE_STUDIES.collecting,
-      studies: [{ ...base, preregistered: { ...base.preregistered, planned_entries: 321, hard_stop_weeks: 9 } }],
+      studies: [{ ...base, preregistered: { ...base.preregistered!, planned_entries: 321, hard_stop_weeks: 9 } }],
     });
     expect(await screen.findByText("7 of 321 planned")).toBeInTheDocument();
     expect(screen.getByText("0.4 of 9 weeks (hard stop)")).toBeInTheDocument();
@@ -165,4 +168,23 @@ describe("RuleStudiesPanel", () => {
     const panel = await screen.findByTestId("rule-studies-panel");
     expect(await within(panel).findByText(/boom/)).toBeInTheDocument();
   });
+
+  it("a study kind with no dedicated view gets a generic card: no ATR labels, no verdict table", async () => {
+    renderPanel(MOCK_RULE_STUDIES.entry_kind);
+    const card = await screen.findByTestId("rule-study-s3_entry_rules");
+    expect(within(card).getByTestId("rule-study-unsupported-s3_entry_rules")).toHaveTextContent(
+      "The results view for “entry” studies is not supported in this panel yet"
+    );
+    expect(within(card).getByText("7 of 100 planned")).toBeInTheDocument();
+    expect(card).not.toHaveTextContent(/stop multiple|Divergent pairs|ATR/i);
+    expect(within(card).queryByTestId("rule-study-verdicts-s3_entry_rules")).toBeNull();
+  });
+
+  it("a study whose read failed outright renders an unavailable card, not a crash", async () => {
+    renderPanel(MOCK_RULE_STUDIES.study_read_failed);
+    const note = await screen.findByTestId("rule-study-unreadable-s2_atr_stop");
+    expect(note).toHaveTextContent("unavailable: study read failed: KeyError: 'A'");
+    expect(screen.queryByTestId("rule-study-progress-s2_atr_stop")).toBeNull();
+  });
 });
+

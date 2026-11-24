@@ -1,7 +1,14 @@
 import type { ReactNode } from "react";
 import { Link } from "react-router";
 import { api } from "../api/client";
-import type { RuleStudiesResponse, RuleStudy, RuleStudyArmResult, RuleStudyReadState } from "../api/types";
+import type {
+  RuleStudiesResponse,
+  RuleStudy,
+  RuleStudyArmResult,
+  RuleStudyPreregistered,
+  RuleStudyProgress,
+  RuleStudyReadState,
+} from "../api/types";
 import { useApi } from "../hooks/useApi";
 import { useAutoPoll } from "../hooks/useAutoPoll";
 import { fmtPct } from "../format";
@@ -20,6 +27,21 @@ import { ErrorState, InfoTip, Loading, Notice } from "./ui";
  */
 
 export const CONTROLS_LINK = "/paper-broker#trade-quality-controls";
+
+/** A study card whose parameters and progress block were read (only a failed read lacks them). */
+type ReadableStudy = RuleStudy & { preregistered: RuleStudyPreregistered; progress: RuleStudyProgress };
+
+function isReadable(s: RuleStudy): s is ReadableStudy {
+  return s.preregistered != null && s.progress != null;
+}
+
+function stateLabel(state: string): string {
+  return (STATE_LABEL as Record<string, string>)[state] ?? state;
+}
+
+function stateTip(state: string): string {
+  return (STATE_TIP as Record<string, string>)[state] ?? "Unrecognised read state.";
+}
 const MONO = { fontFamily: "monospace" } as const;
 
 const STATE_LABEL: Record<RuleStudyReadState, string> = {
@@ -147,7 +169,7 @@ function RuleStudiesBody({ data }: { data: RuleStudiesResponse }) {
   );
 }
 
-function PauseBanner({ study: s }: { study: RuleStudy }) {
+function PauseBanner({ study: s }: { study: ReadableStudy }) {
   const p = s.preregistered;
   const armA = p.arms[p.control_arm];
   const unreadable = s.pause_reason === "control_setting_unavailable";
@@ -170,7 +192,79 @@ function PauseBanner({ study: s }: { study: RuleStudy }) {
   );
 }
 
+/** Dispatch: an unreadable card, an "exit" (ATR-stop arms) card, or a generic card for any other kind. */
 function StudyCard({ study: s }: { study: RuleStudy }) {
+  if (!isReadable(s)) return <UnreadableStudyCard study={s} />;
+  if (s.kind !== "exit") return <GenericStudyCard study={s} />;
+  return <ExitStudyCard study={s} />;
+}
+
+function CardHeader({ study: s }: { study: RuleStudy }) {
+  return (
+    <div style={{ display: "flex", alignItems: "baseline", gap: "var(--s-2)", flexWrap: "wrap", marginBottom: "var(--s-2)" }}>
+      <h3 style={{ fontSize: "var(--t-body)", margin: 0, color: theme.textPrimary }}>{s.title ?? s.study_id}</h3>
+      <InfoTip triggerClassName="chip" content={stateTip(s.read_state)}>
+        <span data-testid={`rule-study-state-${s.study_id}`}>{stateLabel(s.read_state)}</span>
+      </InfoTip>
+      {s.paused && <span className="chip">Paused</span>}
+      {s.status && <span className="chip">{s.status}</span>}
+    </div>
+  );
+}
+
+const CARD_STYLE = { border: `1px solid ${theme.border}`, borderRadius: 6, padding: "var(--s-3)", background: theme.surface2 } as const;
+
+function UnreadableStudyCard({ study: s }: { study: RuleStudy }) {
+  return (
+    <div style={CARD_STYLE} data-testid={`rule-study-${s.study_id}`}>
+      <CardHeader study={s} />
+      <Notice variant="warn" data-testid={`rule-study-unreadable-${s.study_id}`}>
+        {unavailable(s.read_state_detail ?? "study could not be read")}. No progress or results shown.
+      </Notice>
+    </div>
+  );
+}
+
+/** Any study kind this panel has no dedicated view for: status, pause, entries, weeks and read state only. */
+function GenericStudyCard({ study: s }: { study: ReadableStudy }) {
+  const p = s.preregistered;
+  const pr = s.progress;
+  const progressReason = s.read_state_detail ?? "progress unreadable";
+  return (
+    <div style={CARD_STYLE} data-testid={`rule-study-${s.study_id}`}>
+      <CardHeader study={s} />
+      {s.paused && (
+        <Notice variant="warn" data-testid={`rule-study-pause-${s.study_id}`} style={{ marginBottom: "var(--s-3)" }}>
+          <strong>Paused</strong> ({s.pause_reason ?? "reason unavailable"}). No new legs open; existing legs run to exit.{" "}
+          <Link to={CONTROLS_LINK}>Open the trade quality controls</Link>
+        </Notice>
+      )}
+      <Meter
+        label="Entries"
+        value={pr.entries}
+        max={p.planned_entries}
+        text={`${pr.entries} of ${p.planned_entries} planned`}
+        reason={progressReason}
+      />
+      <Meter
+        label="Weeks elapsed"
+        value={pr.weeks_elapsed}
+        max={p.hard_stop_weeks}
+        text={`${pr.weeks_elapsed} of ${p.hard_stop_weeks} weeks (hard stop)`}
+        reason={progressReason}
+      />
+      {s.read_state_detail && (
+        <div style={{ fontSize: "var(--t-caption)", color: theme.textMuted }}>{s.read_state_detail}</div>
+      )}
+      <Notice variant="info" data-testid={`rule-study-unsupported-${s.study_id}`} style={{ marginTop: "var(--s-3)" }}>
+        The results view for &ldquo;{s.kind}&rdquo; studies is not supported in this panel yet. Its pre-registration and
+        read are in {s.doc_path}.
+      </Notice>
+    </div>
+  );
+}
+
+function ExitStudyCard({ study: s }: { study: ReadableStudy }) {
   const p = s.preregistered;
   const pr = s.progress;
   const treatmentArms = Object.keys(p.arms).filter((a) => a !== p.control_arm);
@@ -179,18 +273,8 @@ function StudyCard({ study: s }: { study: RuleStudy }) {
   const progressReason = s.read_state_detail ?? "progress unreadable";
 
   return (
-    <div
-      style={{ border: `1px solid ${theme.border}`, borderRadius: 6, padding: "var(--s-3)", background: theme.surface2 }}
-      data-testid={`rule-study-${s.study_id}`}
-    >
-      <div style={{ display: "flex", alignItems: "baseline", gap: "var(--s-2)", flexWrap: "wrap", marginBottom: "var(--s-2)" }}>
-        <h3 style={{ fontSize: "var(--t-body)", margin: 0, color: theme.textPrimary }}>{s.title}</h3>
-        <InfoTip triggerClassName="chip" content={STATE_TIP[s.read_state]}>
-          <span data-testid={`rule-study-state-${s.study_id}`}>{STATE_LABEL[s.read_state]}</span>
-        </InfoTip>
-        {s.paused && <span className="chip">Paused</span>}
-        <span className="chip">{s.status}</span>
-      </div>
+    <div style={CARD_STYLE} data-testid={`rule-study-${s.study_id}`}>
+      <CardHeader study={s} />
 
       {s.paused && <PauseBanner study={s} />}
 
@@ -231,7 +315,7 @@ function StudyCard({ study: s }: { study: RuleStudy }) {
             label="A-shadow agreement"
             value={sa.rate}
             max={1}
-            text={`${pctOrUnavailable(sa.rate, 1)} of ${sa.comparable} comparable closes, needs ${pctOrUnavailable(sa.threshold, 0)}`}
+            text={`${pctOrUnavailable(sa.rate, 1)} of ${numOrUnavailable(sa.comparable)} comparable closes, needs ${pctOrUnavailable(sa.threshold, 0)}`}
             testId={`rule-study-agreement-${s.study_id}`}
           />
         )}
@@ -327,7 +411,7 @@ function ArmRow({ arm, r, level }: { arm: string; r: RuleStudyArmResult; level: 
   );
 }
 
-function FrozenResults({ study: s }: { study: RuleStudy }) {
+function FrozenResults({ study: s }: { study: ReadableStudy }) {
   const fr = s.frozen_read;
   const results = fr?.results ?? null;
   const p = s.preregistered;

@@ -46,9 +46,9 @@ export function studyNote(
   studies: RuleStudy[],
 ): { kind: "running" | "paused"; text: string } | null {
   const study = studies.find(
-    (s) => s.status === "active" && s.preregistered.control_setting === key,
+    (s) => s.status === "active" && s.preregistered?.control_setting === key,
   );
-  if (!study) return null;
+  if (!study || !study.preregistered) return null;
   const { control_arm, arms } = study.preregistered;
   const armValue = arms[control_arm];
   if (study.paused) {

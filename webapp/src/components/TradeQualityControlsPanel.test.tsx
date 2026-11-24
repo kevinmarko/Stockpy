@@ -204,9 +204,9 @@ describe("TradeQualityControlsPanel", () => {
     renderPanel();
     const note = await screen.findByTestId(`trade-quality-study-running-${ATR}`);
     const study = MOCK_RULE_STUDIES.collecting.studies[0];
-    const arm = study.preregistered.control_arm;
+    const arm = study.preregistered!.control_arm;
     expect(note).toHaveTextContent(
-      `Study ${study.study_id} is running with arm ${arm} = ${study.preregistered.arms[arm]}. Changing this pauses the study`,
+      `Study ${study.study_id} is running with arm ${arm} = ${study.preregistered!.arms[arm]}. Changing this pauses the study`,
     );
     expect(screen.queryByTestId(`trade-quality-study-paused-${ATR}`)).toBeNull();
     // other rows get no study note
@@ -219,7 +219,7 @@ describe("TradeQualityControlsPanel", () => {
     renderPanel();
     const warn = await screen.findByTestId(`trade-quality-study-paused-${ATR}`);
     const study = MOCK_RULE_STUDIES.paused.studies[0];
-    const armValue = study.preregistered.arms[study.preregistered.control_arm];
+    const armValue = study.preregistered!.arms[study.preregistered!.control_arm];
     expect(warn).toHaveTextContent(`The live value is ${study.live_control_value}`);
     expect(warn).toHaveTextContent(`set it back to ${armValue} to resume`);
     expect(screen.queryByTestId(`trade-quality-study-running-${ATR}`)).toBeNull();

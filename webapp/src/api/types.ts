@@ -5214,6 +5214,7 @@ export interface RuleStudyPreregistered {
   min_comparable_closes: number;
   one_sided_alpha: number;
   bootstrap_draws: number;
+  bootstrap_seed?: number;
 }
 
 export interface RuleStudyLegCounts {
@@ -5226,10 +5227,11 @@ export interface RuleStudyLegCounts {
 /** `shadow_agreement()` in the report: `rate` is null (with `reason`) until `min_comparable` closes. */
 export interface RuleStudyShadowAgreement {
   rate: number | null;
-  matches: number;
-  comparable: number;
-  excluded_non_rule_close: number;
-  pending_today: number;
+  /** Counts are null (not 0) when the real main_pipeline closes were unreadable. */
+  matches: number | null;
+  comparable: number | null;
+  excluded_non_rule_close: number | null;
+  pending_today: number | null;
   threshold: number;
   min_comparable: number;
   reason: string | null;
@@ -5291,21 +5293,24 @@ export interface RuleStudy {
   title: string;
   doc_path: string;
   status: string;
-  preregistered: RuleStudyPreregistered;
+  /** "exit" (S2-style ATR-stop arms). Other kinds (e.g. a future "entry" study) render generically. */
+  kind: string;
+  /** null only on a study whose read failed outright (`data_unavailable`). */
+  preregistered: RuleStudyPreregistered | null;
   /** Live value of `preregistered.control_setting`; null when unreadable (never 0). */
   live_control_value: number | null;
-  paused: boolean;
+  paused: boolean | null;
   /** e.g. "control_setting_unavailable" or "control_setting_changed"; null when not paused. */
   pause_reason: string | null;
   read_state: RuleStudyReadState;
   read_state_detail: string | null;
-  progress: RuleStudyProgress;
+  progress: RuleStudyProgress | null;
   frozen_read: RuleStudyFrozenRead | null;
 }
 
 export interface RuleStudiesResponse {
   generated_at: string;
-  today_et: string;
+  today_et: string | null;
   /** Top-level read failure; `studies` is then empty. */
   error: string | null;
   studies: RuleStudy[];
@@ -5398,9 +5403,10 @@ export interface EntryDecisionStudyGate {
 export interface EntryDecisionFillFreshness {
   /** ISO timestamp of the latest filled outcome; null = never filled. */
   last_filled_at: string | null;
-  pending_rows: number;
-  no_bars_rows: number;
-  filled_rows: number;
+  /** Counts are null when the log was unreadable or the table lacks the fill columns. */
+  pending_rows: number | null;
+  no_bars_rows: number | null;
+  filled_rows: number | null;
 }
 
 export interface EntryDecisionRegisteredStudy {
@@ -5416,11 +5422,19 @@ export interface EntryDecisionRegisteredStudy {
 export interface EntryDecisionsResponse {
   generated_at: string;
   error: string | null;
-  label: string;
-  raw_rows: number;
-  horizons: number[];
-  calendar: string;
-  collapsed_rows?: number;
+  since?: string | null;
+  today_et?: string | null;
+  /** null in the error fallback. */
+  label: string | null;
+  raw_rows: number | null;
+  horizons?: number[];
+  calendar?: string;
+  /** Registered studies are always gated on the full log, whatever `since` is. */
+  study_scope?: "full_log";
+  /** Set when the log was read and is empty. */
+  empty_reason?: string;
+  registered_studies_error?: string | null;
+  collapsed_rows?: number | null;
   distinct_dates?: number;
   distinct_symbols?: number;
   taken_rows?: number;
@@ -5430,5 +5444,5 @@ export interface EntryDecisionsResponse {
   /** null when the log is empty. */
   study: EntryDecisionStudyGate | null;
   fill_freshness: EntryDecisionFillFreshness;
-  registered_studies: Record<string, EntryDecisionRegisteredStudy>;
+  registered_studies: Record<string, EntryDecisionRegisteredStudy> | null;
 }

@@ -16,7 +16,7 @@ describe("EntryDecisionPanel", () => {
   it("withheld (the mock default): never-filled line, reason counts, gate failures, no pooled result", async () => {
     renderPanel();
     expect(await screen.findByTestId("entry-decision-freshness")).toHaveTextContent(
-      "Outcomes never filled — is the daily rule-evidence timer installed?"
+      /Outcomes never filled \(\d+ pending\) — is the daily rule-evidence timer installed\?/
     );
     const reasons = screen.getByTestId("entry-decision-reasons");
     expect(within(reasons.querySelector("[data-testid='entry-decision-reason-runup_20d_above_max']") as HTMLElement).getByText("26")).toBeInTheDocument();
@@ -91,10 +91,12 @@ describe("EntryDecisionPanel", () => {
     expect(within(h10).getByText("unavailable: no resolved returns in one of the two groups")).toBeInTheDocument();
   });
 
-  it("empty log: never filled, no tables, an honest empty message", async () => {
+  it("empty log: nothing to fill, no tables, the backend's empty reason", async () => {
     renderPanel(MOCK_ENTRY_DECISIONS.empty);
-    expect(await screen.findByText("No entry decisions have been logged yet.")).toBeInTheDocument();
-    expect(screen.getByTestId("entry-decision-freshness")).toHaveTextContent("Outcomes never filled");
+    expect(await screen.findByTestId("entry-decision-empty")).toHaveTextContent(
+      "No main_pipeline entry decisions logged yet."
+    );
+    expect(screen.getByTestId("entry-decision-freshness")).toHaveTextContent("No outcomes to fill yet.");
     expect(screen.queryByTestId("entry-decision-reasons")).not.toBeInTheDocument();
     expect(screen.queryByTestId("entry-decision-gate")).not.toBeInTheDocument();
     expect(screen.queryByTestId("entry-decision-exploratory")).not.toBeInTheDocument();
@@ -103,7 +105,10 @@ describe("EntryDecisionPanel", () => {
   it("a top-level backend error is shown in the panel", async () => {
     renderPanel(MOCK_ENTRY_DECISIONS.error);
     expect(await screen.findByTestId("entry-decision-error")).toHaveTextContent("entry decisions unavailable");
-    expect(screen.queryByText("No entry decisions have been logged yet.")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("entry-decision-empty")).not.toBeInTheDocument();
+    // unreadable is not "never filled" and not zero
+    expect(screen.getByTestId("entry-decision-freshness")).toHaveTextContent("Outcome fill status unavailable.");
+    expect(screen.getByTestId("entry-decision-panel")).not.toHaveTextContent(/\b0 pending\b/);
   });
 
   it("the mock's since=error path returns the fail-open payload", async () => {
@@ -116,5 +121,12 @@ describe("EntryDecisionPanel", () => {
     renderPanel();
     const panel = await screen.findByTestId("entry-decision-panel");
     expect(await within(panel).findByText(/boom/)).toBeInTheDocument();
+  });
+
+  it("a since view says registered studies stay on the full log", async () => {
+    renderPanel({ ...MOCK_ENTRY_DECISIONS.withheld, since: "2026-12-01", study_scope: "full_log" });
+    expect(await screen.findByTestId("entry-decision-since-scope")).toHaveTextContent(
+      "Registered studies are still read on the full log"
+    );
   });
 });

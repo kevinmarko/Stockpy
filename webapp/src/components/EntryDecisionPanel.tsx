@@ -95,12 +95,27 @@ function EntryDecisionBody({ data }: { data: EntryDecisionsResponse }) {
       )}
 
       <p style={{ fontSize: "var(--t-caption)", color: theme.textMuted, margin: "0 0 var(--s-3)" }} data-testid="entry-decision-freshness">
-        {ff.last_filled_at
-          ? `Outcomes last filled ${fmtWhen(ff.last_filled_at)} (${ff.filled_rows} filled, ${ff.pending_rows} pending, ${ff.no_bars_rows} without bars).`
-          : "Outcomes never filled — is the daily rule-evidence timer installed?"}
+        {data.error || ff.pending_rows == null
+          ? "Outcome fill status unavailable."
+          : ff.last_filled_at
+            ? `Outcomes last filled ${fmtWhen(ff.last_filled_at)} (${ff.filled_rows} filled, ${ff.pending_rows} pending, ${ff.no_bars_rows} without bars).`
+            : (data.raw_rows ?? 0) > 0
+              ? `Outcomes never filled (${ff.pending_rows} pending) — is the daily rule-evidence timer installed?`
+              : "No outcomes to fill yet."}
       </p>
 
-      {data.raw_rows === 0 && !data.error && <div className="empty">No entry decisions have been logged yet.</div>}
+      {data.raw_rows === 0 && !data.error && (
+        <div className="empty" data-testid="entry-decision-empty">
+          {data.empty_reason ? `${data.empty_reason[0].toUpperCase()}${data.empty_reason.slice(1)}.` : "No entry decisions have been logged yet."}
+        </div>
+      )}
+
+      {data.since && data.study_scope === "full_log" && (
+        <p style={{ fontSize: "var(--t-caption)", color: theme.textMuted, margin: "0 0 var(--s-3)" }} data-testid="entry-decision-since-scope">
+          Filtered from {data.since}. Registered studies are still read on the full log, and their own comparison is
+          withheld from a filtered view.
+        </p>
+      )}
 
       {reasons.length > 0 && (
         <div style={{ overflowX: "auto", marginBottom: "var(--s-3)" }}>
@@ -136,7 +151,7 @@ function EntryDecisionBody({ data }: { data: EntryDecisionsResponse }) {
           )}
           <div style={{ display: "flex", flexDirection: "column", gap: "var(--s-3)" }}>
             {data.groups.map((g) => (
-              <GroupCard key={g.name} group={g} horizons={data.horizons} />
+              <GroupCard key={g.name} group={g} horizons={data.horizons ?? []} />
             ))}
           </div>
         </details>
@@ -146,7 +161,7 @@ function EntryDecisionBody({ data }: { data: EntryDecisionsResponse }) {
 }
 
 function GateCard({ gate, data }: { gate: EntryDecisionStudyGate; data: EntryDecisionsResponse }) {
-  const reg = data.registered_studies[gate.study];
+  const reg = data.registered_studies?.[gate.study];
   const f = gate.floor;
   const rows: Array<[string, EntryDecisionGroupCounts]> = [
     ["Skipped", gate.skipped],
