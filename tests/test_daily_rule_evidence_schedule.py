@@ -31,13 +31,14 @@ def test_runs_weekdays_after_the_close():
     assert all((s["Hour"], s["Minute"]) == (18, 15) for s in slots)
 
 
-def test_runs_the_fill_then_the_report_and_both_exist():
+def test_runs_the_fill_then_the_report_then_the_promotion_and_all_exist():
     cmd = _load()["ProgramArguments"][-1]
     fill = cmd.index("scripts/fill_entry_decision_outcomes.py")
     report = cmd.index("scripts/rule_study_report.py")
-    assert fill < report
+    promotion = cmd.index("scripts/rule_study_promotion.py")
+    assert fill < report < promotion  # the report freezes the read the promotion acts on
     assert "--dry-run" not in cmd
-    for name in ("fill_entry_decision_outcomes.py", "rule_study_report.py"):
+    for name in ("fill_entry_decision_outcomes.py", "rule_study_report.py", "rule_study_promotion.py"):
         assert (REPO / "scripts" / name).is_file()
 
 
