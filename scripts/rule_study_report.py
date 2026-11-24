@@ -236,14 +236,16 @@ def arm_pairs(entries: Iterable[Mapping[str, Any]], study: RuleStudy, arm: str) 
 def sign_flip_lower_bound(
     d: List[float], clusters: List[str], *, alpha: float, draws: int, seed: int
 ) -> Dict[str, Any]:
-    """Mean of d and its one-sided ``1 - alpha`` lower bound from a wild
-    cluster (Rademacher sign-flip) bootstrap of the mean deviation."""
+    """Mean of d and its one-sided ``1 - alpha`` lower bound (display only) from
+    a wild cluster (Rademacher) bootstrap of the mean-centred deviation, plus
+    ``p_value``: the sign-flip test of mean <= 0 on the raw cluster sums."""
     n = len(d)
     if n == 0:
         return {"n": 0, "mean": None, "lower_bound": None, "clusters": 0,
                 "reason": "no usable pairs", "p_value": None}
     arr = np.asarray(d, dtype=float)
     mean = float(arr.mean())
+    raw = pd.Series(arr).groupby(pd.Series(clusters)).sum().to_numpy(dtype=float)
     resid = pd.Series(arr - mean).groupby(pd.Series(clusters)).sum().to_numpy(dtype=float)
     g = int(len(resid))
     if g < 2 or float(np.std(resid)) < _DEGENERATE_STD:
@@ -262,10 +264,13 @@ def sign_flip_lower_bound(
     # FP warnings in small matmuls; the result is the same.
     dev = (signs * resid[None, :]).sum(axis=1) / n
     q = float(np.quantile(dev, 1.0 - float(alpha)))
-    # One-sided p for H0: mean <= 0 against mean > 0 from the same sign-flip
-    # draws (add-one so it is never exactly 0): the share of flipped means
-    # at least as large as the observed mean.
-    p_value = float((1 + int(np.count_nonzero(dev >= mean))) / (int(draws) + 1))
+    # One-sided p for H0: mean <= 0 against mean > 0. A sign-flip test under
+    # the null flips the RAW per-cluster sums (not the mean-centred residuals
+    # above, which give an unrestricted wild bootstrap that over-rejects:
+    # ~7.5% at a nominal 5% with 12 clusters). Same signs, same denominator n;
+    # add-one so p is never exactly 0. ``lower_bound`` stays the centred bound.
+    null_means = (signs * raw[None, :]).sum(axis=1) / n
+    p_value = float((1 + int(np.count_nonzero(null_means >= mean - 1e-15))) / (int(draws) + 1))
     return {"n": n, "mean": mean, "lower_bound": mean - q, "clusters": g, "reason": None,
             "p_value": p_value}
 
@@ -467,6 +472,32 @@ def _day_return(legs_on_day: Iterable[Mapping[str, Any]]) -> Tuple[float, int, i
     return total, counted, unmeasured, marked
 
 
+def _paired_day_returns(
+    x_legs: Iterable[Mapping[str, Any]], a_legs: Iterable[Mapping[str, Any]]
+) -> Tuple[float, float, int, int, int]:
+    """``(R_x, R_a, x legs counted, x marked to market, symbols dropped)`` for
+    one session. A symbol with an unmeasurable leg (row_lost, unpriced, no
+    weight) on EITHER side is dropped from BOTH sums, so an unmeasured leg is
+    never silently a 0 against a measured partner."""
+    def _by_sym(legs):
+        out: Dict[str, List[Mapping[str, Any]]] = {}
+        for leg in legs:
+            out.setdefault(str(leg.get("symbol")).upper(), []).append(leg)
+        return out
+
+    xs, as_ = _by_sym(x_legs), _by_sym(a_legs)
+
+    def _bad(legs):
+        return any(_leg_net(l)[0] is None or _weight(l) is None for l in legs)
+
+    drop = {sym for sym in set(xs) | set(as_) if _bad(xs.get(sym, ())) or _bad(as_.get(sym, ()))}
+    keep_x = [l for sym, ls in xs.items() if sym not in drop for l in ls]
+    keep_a = [l for sym, ls in as_.items() if sym not in drop for l in ls]
+    rx, cx, _ux, mx = _day_return(keep_x)
+    ra, _ca, _ua, _ma = _day_return(keep_a)
+    return rx, ra, cx, mx, len(drop)
+
+
 def _day_set(legs_on_day: Iterable[Mapping[str, Any]]) -> frozenset:
     """The (symbol, weight) decisions an arm made on a day (all legs, measured or not)."""
     out = set()
@@ -538,8 +569,29 @@ def _build_entry_report(
     ctl = study.control_arm
     # Window: completed sessions since start; leg days on non-session dates in
     # the window are kept (a calendar gap never drops a leg).
-    leg_days = {d for arm_days in by_arm_day.values() for d in arm_days if study.start_date <= d < today}
-    days = sorted(set(session_days(study.start_date, today)) | leg_days)
+    # A session counts only if the study left evidence it ran: any leg of the
+    # study (any arm) entered or exited that session, or the live decision log
+    # has any row (taken or skipped) for it. Sessions with no evidence (paused,
+    # shadow step failed, daemon down; also quiet days with no candidates and
+    # no exits) are reported as unobserved and stay out of D, ``planned_days``
+    # and ``min_divergent_days``, instead of entering as zero-difference days.
+    evidence = {d for arm_days in by_arm_day.values() for d in arm_days}
+    if legs is not None and not legs.empty:
+        for x in legs[legs["study_id"] == study.study_id].get("exit_ts", pd.Series(dtype=object)):
+            xd = _et_date(x)
+            if xd is not None:
+                evidence.add(xd)
+    if decisions is not None and not decisions.empty and "trading_date" in decisions.columns:
+        sub = decisions["strategy_id"].eq("main_pipeline") if "strategy_id" in decisions.columns else True
+        for td in decisions[sub]["trading_date"].dropna():
+            try:
+                evidence.add(date.fromisoformat(str(td)))
+            except ValueError:
+                continue
+    window = set(session_days(study.start_date, today)) | {
+        d for arm_days in by_arm_day.values() for d in arm_days if study.start_date <= d < today}
+    days = sorted(d for d in window if d in evidence)
+    unobserved = sorted(d for d in window if d not in evidence)
     today_excluded = sum(len(v) for arm_days in by_arm_day.values() for d, v in arm_days.items() if d >= today)
 
     div_days: Dict[str, int] = {}
@@ -575,6 +627,7 @@ def _build_entry_report(
         "differences": {arm: profile_difference(study, arm) for arm in study.treatment_arms},
         "entries": n_entries,
         "sessions": len(days),
+        "unobserved_sessions": len(unobserved),
         "planned_days": study.planned_days,
         "min_divergent_days": study.min_divergent_days,
         "legs_per_arm": leg_counts,
@@ -608,6 +661,21 @@ def _build_entry_report(
             cnt["marked_to_market"] += m
         return r, cnt
 
+    def _paired(arm: str) -> Tuple[List[float], List[float], Dict[str, int]]:
+        rx_l: List[float] = []
+        ra_l: List[float] = []
+        cnt = {"legs": 0, "unmeasured": 0, "marked_to_market": 0, "symbols_dropped": 0}
+        for d in days:
+            xl, al = by_arm_day[arm].get(d, ()), by_arm_day[ctl].get(d, ())
+            rx, ra, c, m, dropped = _paired_day_returns(xl, al)
+            rx_l.append(rx)
+            ra_l.append(ra)
+            cnt["legs"] += c
+            cnt["marked_to_market"] += m
+            cnt["symbols_dropped"] += dropped
+            cnt["unmeasured"] += _day_return(xl)[2]
+        return rx_l, ra_l, cnt
+
     wk = [_week_key(d) for d in days]
     r_a, _ = _series(ctl)
     week_sums_a = pd.Series(r_a).groupby(pd.Series(wk)).sum()
@@ -615,9 +683,9 @@ def _build_entry_report(
     infs: Dict[str, Dict[str, Any]] = {}
     series: Dict[str, Tuple[List[float], Dict[str, int]]] = {}
     for arm in study.treatment_arms:
-        r_x, cnt = _series(arm)
+        r_x, r_a_pair, cnt = _paired(arm)
         series[arm] = (r_x, cnt)
-        dlist = [x - a for x, a in zip(r_x, r_a)]
+        dlist = [x - a for x, a in zip(r_x, r_a_pair)]
         infs[arm] = dict(
             sign_flip_lower_bound(
                 dlist, wk, alpha=study.one_sided_alpha,
@@ -648,6 +716,7 @@ def _build_entry_report(
             "days": inf["n"],
             "legs": cnt["legs"],
             "legs_unmeasured": cnt["unmeasured"],
+            "symbols_dropped": cnt["symbols_dropped"],
             "marked_to_market": cnt["marked_to_market"],
             "divergent_days": div_days[arm],
             "mean_d": inf["mean"],
@@ -833,7 +902,8 @@ def _format_entry_report(rep: Dict[str, Any]) -> str:
         f"{rep['title']}  ({rep['study_id']}, doc {rep['doc_path']})",
         f"Start {rep['start_date']}, today {rep['today_et']} ET, {rep['weeks_elapsed']} of "
         f"{rep['hard_stop_weeks']} weeks. Control {ctl}; each arm changes one thing.",
-        f"Completed ET sessions: {rep['sessions']} / {rep['planned_days']} planned; "
+        f"Observed ET sessions: {rep['sessions']} / {rep['planned_days']} planned "
+        f"({rep['unobserved_sessions']} with no evidence the study ran, left out); "
         f"divergent days (any arm vs {ctl}): {rep['divergent_days_any_arm']} / {rep['min_divergent_days']} needed. "
         f"Arm {ctl} entries: {rep['entries']}.",
     ]
@@ -886,7 +956,8 @@ def _format_entry_report(rep: Dict[str, Any]) -> str:
         lines.append(
             f"    worst week of D {_fmt_pct(r['worst_week_d'])} vs control's worst week of R "
             f"{_fmt_pct(r['worst_week_control_r'])} (limit {DRAWDOWN_MULTIPLE:g}x): {dd}; "
-            f"legs unmeasured {r['legs_unmeasured']}; marked to market {r['marked_to_market']}"
+            f"legs unmeasured {r['legs_unmeasured']} (symbol-days dropped from both sides: "
+            f"{r['symbols_dropped']}); marked to market {r['marked_to_market']}"
         )
         if r["row_lost_warning"]:
             lines.append(f"    WARNING: row_lost above {ROW_LOST_WARN_SHARE:.0%} of legs.")

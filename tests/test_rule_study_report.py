@@ -435,8 +435,9 @@ def test_profile_difference_names_the_one_change():
 
 
 def test_sign_flip_returns_a_one_sided_p_value_consistent_with_the_bound():
-    pos = rpt.sign_flip_lower_bound([0.01, 0.012, 0.009, 0.011, 0.013, 0.01, 0.012, 0.011],
-                                    ["a", "a", "b", "b", "c", "c", "d", "d"],
+    # 12 week clusters: the raw-sum flip needs enough clusters to reach 0.05
+    pos = rpt.sign_flip_lower_bound([0.01 + 0.001 * ((i * 5) % 7) for i in range(48)],
+                                    [f"w{i // 4}" for i in range(48)],
                                     alpha=0.05, draws=4000, seed=3)
     assert pos["p_value"] is not None and pos["p_value"] < 0.05 and pos["lower_bound"] > 0
     neg = rpt.sign_flip_lower_bound([-0.01, -0.012, -0.009, -0.011, -0.013, -0.01, -0.012, -0.011],
@@ -707,3 +708,86 @@ def test_main_entry_study_json_on_the_isolated_db(capsys):
     assert out[0]["study_id"] == "s3_entry_rules" and out[0]["kind"] == "entry"
     assert out[0]["read_point"] is False and out[0]["results"] is None
     assert out[0]["shadow_agreement"]["live_taken"] <= 1
+
+
+
+# -- Fable fixes -------------------------------------------------------------------
+
+def test_p_value_is_calibrated_under_the_null():
+    import numpy as np
+
+    rng = np.random.default_rng(11)
+    clusters = [f"w{c}" for c in range(12) for _ in range(5)]
+    rejects05 = rejects01 = trials = 0
+    for k in range(400):
+        d = rng.normal(0.0, 0.01, size=len(clusters))
+        d = d - d.mean()  # exactly zero mean: the null, with realistic spread
+        d = d + rng.normal(0.0, 0.0015, size=12).repeat(5) - 0.0  # week effects, still mean ~0
+        d = d - d.mean()
+        r = rpt.sign_flip_lower_bound(list(d), clusters, alpha=0.05, draws=300, seed=k)
+        trials += 1
+        rejects05 += r["p_value"] <= 0.05
+        rejects01 += r["p_value"] <= 0.01
+    # 400 trials: the standard error of a 5% rate is ~1.1 points.
+    assert rejects05 / trials <= 0.065, rejects05 / trials
+    assert rejects01 / trials <= 0.02, rejects01 / trials
+
+
+def test_raw_flip_p_differs_from_the_centred_version_on_a_skewed_example():
+    d = [0.001] * 20 + [0.05, -0.02, 0.0, 0.003] * 5
+    clusters = [f"w{i // 4}" for i in range(len(d))]
+    r = rpt.sign_flip_lower_bound(d, clusters, alpha=0.05, draws=4000, seed=5)
+    import numpy as np
+
+    arr = np.asarray(d)
+    mean = arr.mean()
+    resid = pd.Series(arr - mean).groupby(pd.Series(clusters)).sum().to_numpy()
+    signs = np.random.default_rng(5).choice(np.array([-1.0, 1.0]), size=(4000, len(resid)))
+    centred_p = (1 + np.count_nonzero((signs * resid[None, :]).sum(axis=1) / len(d) >= mean)) / 4001
+    assert r["p_value"] != pytest.approx(centred_p, abs=1e-9)
+    # the display bound is still the centred one: unchanged for S2
+    assert r["lower_bound"] < r["mean"]
+
+
+def test_unmeasured_leg_drops_the_symbol_from_both_sides():
+    d = DAYS[1]
+    a = [_e_leg(ENT, "A", d, "X", 0.05, 0.02), _e_leg(ENT, "A", d, "Y", 0.05, 0.04)]
+    x = [_e_leg(ENT, "B", d, "X", 0.05, None, status="row_lost"), _e_leg(ENT, "B", d, "Y", 0.05, 0.04)]
+    rx, ra, cx, mx, dropped = rpt._paired_day_returns(x, a)
+    assert dropped == 1 and cx == 1
+    assert rx == pytest.approx(0.05 * 0.04) and ra == pytest.approx(0.05 * 0.04)  # X gone from A too
+
+
+def test_unmeasured_pairs_are_counted_in_the_report():
+    legs = _entry_legs()
+    mask = (legs["arm"] == "B") & (legs["symbol"] == "S3")
+    legs.loc[mask, ["status", "net_ret"]] = ["row_lost", None]
+    rep = _e_report(legs)
+    assert rep["results"]["B"]["symbols_dropped"] == 1 and rep["results"]["B"]["legs_unmeasured"] == 1
+    assert rep["results"]["C"]["symbols_dropped"] == 0
+    assert "symbol-days dropped from both sides: 1" in rpt.format_report(rep)
+
+
+def test_sessions_without_evidence_are_unobserved_and_not_zero_days():
+    legs = _entry_legs()
+    legs["exit_ts"] = legs["source_entry_ts"]  # exits on the entry day: no evidence leaks into the gap
+    gap = DAYS[10:16]  # the study did not run these sessions
+    keep = ~legs["source_entry_ts"].apply(
+        lambda t: t.tz_convert("America/New_York").date() in set(gap))
+    legs = legs[keep].reset_index(drop=True)
+    dec = _decisions(legs)
+    rep = _e_report(legs, decisions=dec)
+    assert rep["unobserved_sessions"] == len(gap) and rep["sessions"] == len(DAYS) - len(gap)
+    assert "no evidence the study ran" in rpt.format_report(rep)
+    # a live decision row (even a skip) is evidence the cycle ran that session
+    extra = pd.concat([dec, pd.DataFrame([{"symbol": "Q", "trading_date": gap[0].isoformat(),
+                                           "outcome": "skipped", "strategy_id": "main_pipeline"}])])
+    assert _e_report(legs, decisions=extra)["unobserved_sessions"] == len(gap) - 1
+
+
+def test_unobserved_sessions_do_not_count_toward_the_read_point():
+    study = replace(ENT, planned_days=len(DAYS))
+    legs = _entry_legs(study, days=DAYS[:-3])  # three sessions never observed
+    legs["exit_ts"] = legs["source_entry_ts"]
+    rep = rpt.build_report(study, legs, None, ENT_TODAY, _decisions(legs, study))
+    assert rep["sessions"] == len(DAYS) - 3 and rep["read_point"] is False
