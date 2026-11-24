@@ -123,6 +123,12 @@ from execution.rule_study_read import (  # noqa: E402,F401
     _load_entry_decisions,
     _load_observed_sessions,
     _load_real_closes,
+    _load_sleeve_pnl,
+    _sleeve_block,
+    _blank_sleeve_shadow,
+    _build_entry_core,
+    _sign,
+    SLEEVE_BLOCK_NOTE,
     LOWER_BOUND_NOTE,
     _MATCH_TOLERANCE_S,
     _parse_observed,
@@ -164,6 +170,8 @@ def build_report(
     benchmark: Optional[pd.Series] = None,
     leg_closes: Optional[Mapping[str, Any]] = None,
     compute_results: bool = True,
+    sleeves: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    sleeves_error: Optional[str] = None,
 ) -> Dict[str, Any]:
     """``execution.rule_study_read.build_report`` with this module's
     ``weeks_elapsed`` / ``sign_flip_lower_bound`` (looked up at call time, so a
@@ -173,6 +181,7 @@ def build_report(
         observed_sessions=observed_sessions, observed_error=observed_error, benchmark=benchmark,
         leg_closes=leg_closes, compute_results=compute_results,
         weeks_elapsed_fn=weeks_elapsed, lower_bound_fn=sign_flip_lower_bound,
+        sleeves=sleeves, sleeves_error=sleeves_error,
     )
 
 
@@ -184,7 +193,45 @@ def _fmt_p(v: Any) -> str:
     return "n/a" if v is None else f"{float(v):.4f}"
 
 
+def _fmt_money(v: Any) -> str:
+    return "n/a" if v is None else f"{float(v):+,.2f}"
+
+
+def _format_sleeves(rep: Dict[str, Any]) -> List[str]:
+    """The short, exploratory "Paper sleeves" section (empty when the report
+    carries no sleeve block)."""
+    block = rep.get("sleeves")
+    if not block:
+        return []
+    if block.get("unavailable"):
+        return [f"Paper sleeves: sleeves unavailable: {block['unavailable']}"]
+    ctl = rep["control_arm"]
+    lines = [f"Paper sleeves ({block['note']}); each started with {block['sleeve_cash']:,.0f}:"]
+    for arm, x in sorted(block["arms"].items()):
+        if not x["has_fill"]:
+            lines.append(f"  arm {arm}: no fill yet")
+            continue
+        pnl = x["pnl"]
+        fill = (x["first_fill"] or "n/a")[:10]
+        line = (f"  arm {arm}: since {fill}, {x['closed']} closed / {x['open']} open, realized "
+                f"{_fmt_money(pnl['realized'])}, unrealized {_fmt_money(pnl['unrealized'])}, total "
+                f"{_fmt_money(pnl['total'])} = {_fmt_pct(x['return'])}")
+        if arm != ctl:
+            line += f"; vs {ctl} {_fmt_pct(x['sleeve_d'])}"
+            if x["sleeve_agrees"] is not None:
+                line += f" (shadow D sign {'agrees' if x['sleeve_agrees'] else 'DISAGREES'})"
+        lines.append(line)
+        if x.get("note"):
+            lines.append(f"    note: {x['note']}")
+    return lines
+
+
 def _format_entry_report(rep: Dict[str, Any]) -> str:
+    lines = _format_entry_body(rep)
+    return "\n".join(lines + _format_sleeves(rep))
+
+
+def _format_entry_body(rep: Dict[str, Any]) -> List[str]:
     ctl = rep["control_arm"]
     lines = [
         f"{rep['title']}  ({rep['study_id']}, doc {rep['doc_path']})",
@@ -236,7 +283,7 @@ def _format_entry_report(rep: Dict[str, Any]) -> str:
         lines.append(f"DATA UNAVAILABLE: {rep['data_unavailable']}. Nothing computed or frozen; rerun.")
     if not rep["read_point"]:
         lines.append("Read point not reached: progress only (no differences, no verdict).")
-        return "\n".join(lines)
+        return lines
     lines.append(f"READ POINT ({rep['read_point_reason']}).")
     if rep.get("benchmark_unavailable"):
         lines.append(f"  BENCHMARK UNAVAILABLE: {rep['benchmark_unavailable']}.")
@@ -288,7 +335,7 @@ def _format_entry_report(rep: Dict[str, Any]) -> str:
                      "arms, then the smaller |mean D|).")
     if rep.get("recommendation_note"):
         lines.append(f"  {rep['recommendation_note']}.")
-    return "\n".join(lines)
+    return lines
 
 
 def format_report(rep: Dict[str, Any]) -> str:
@@ -387,8 +434,10 @@ def main(argv=None) -> int:
             syms = (legs.loc[legs["study_id"] == s.study_id, "symbol"].dropna().astype(str).str.upper().unique()
                     if not legs.empty and "symbol" in legs.columns else [])
             leg_closes = _load_leg_closes(syms, s.start_date, today)
+            sleeves, sleeves_error = _load_sleeve_pnl(s)  # CLI only: the API never reads sleeves
             extra = dict(observed_sessions=observed, observed_error=observed_error, benchmark=benchmark,
-                         leg_closes=leg_closes)
+                         leg_closes=leg_closes, sleeves=sleeves,
+                         sleeves_error=(sleeves_error or "sleeve P&L unavailable") if sleeves is None else None)
             if unavailable is None:
                 unavailable = decisions_error or (observed_error if observed_raised else None)
         reports.append(freeze_or_load_read(
