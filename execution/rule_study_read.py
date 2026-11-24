@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import bisect
 import json
+import copy
 import logging
 import math
 from datetime import date, datetime, timedelta, timezone
@@ -969,7 +970,7 @@ def _divergence(by_arm_day, study: RuleStudy, days: List[date]) -> Tuple[Dict[st
     return div_days, div_weeks
 
 
-def _build_entry_report(
+def _build_entry_core(
     study: RuleStudy,
     legs: pd.DataFrame,
     decisions: Optional[pd.DataFrame],
@@ -1214,6 +1215,122 @@ def _build_entry_report(
     rep["recommended_arm"], rep["recommendation_note"] = recommend_arm(study, results)
     return rep
 
+SLEEVE_BLOCK_NOTE = ("exploratory: paper P&L since each sleeve's first fill, not a test; it never "
+                     "changes a verdict or the recommended arm")
+
+
+def _sign(value: Optional[float]) -> Optional[int]:
+    """-1 / 0 / +1, None when unmeasured. Within ``_DEGENERATE_STD`` of 0 is 0."""
+    f = _finite(value)
+    if f is None:
+        return None
+    return 0 if abs(f) < _DEGENERATE_STD else (1 if f > 0 else -1)
+
+
+def _sleeve_block(
+    study: RuleStudy,
+    sleeves: Optional[Mapping[str, Mapping[str, Any]]],
+    sleeves_error: Optional[str],
+    results: Optional[Mapping[str, Mapping[str, Any]]],
+) -> Optional[Dict[str, Any]]:
+    """The exploratory sleeve-vs-shadow block, or None when no sleeve input was
+    given (the API path). Per arm: first fill, realized / unrealized / total
+    paper P&L, ``return`` = total / ``RULE_ARM_SLEEVE_CASH``, for treatment arms
+    ``sleeve_d`` = return(X) - return(A), the sign of the arm's shadow mean D
+    (only when ``results`` exist, never computed early) and ``sleeve_agrees``.
+    Every unmeasured value is None. Never read by a verdict."""
+    if sleeves is None and sleeves_error is None:
+        return None
+    block: Dict[str, Any] = {"note": SLEEVE_BLOCK_NOTE, "unavailable": None, "arms": None}
+    if sleeves is None:
+        block["unavailable"] = sleeves_error or "sleeve P&L unavailable"
+        return block
+    from settings import settings
+
+    cash = _finite(getattr(settings, "RULE_ARM_SLEEVE_CASH", None))
+    if cash is None or cash <= 0:
+        block["unavailable"] = "RULE_ARM_SLEEVE_CASH is not a positive number"
+        return block
+    block["sleeve_cash"] = cash
+    ctl = study.control_arm
+    arms: Dict[str, Dict[str, Any]] = {}
+    for arm in study.arm_ids:
+        raw = sleeves.get(arm) or {}
+        n_closed, n_open = int(raw.get("closed") or 0), int(raw.get("open") or 0)
+        realized, unrealized = _finite(raw.get("realized")), _finite(raw.get("unrealized"))
+        total = None if realized is None or unrealized is None else realized + unrealized
+        arms[arm] = {
+            "first_fill": raw.get("first_fill"),
+            "closed": n_closed,
+            "open": n_open,
+            "has_fill": bool(n_closed or n_open),
+            "pnl": {"realized": realized, "unrealized": unrealized, "total": total},
+            "return": None if total is None else total / cash,
+            "sleeve_d": None,
+            "shadow_sign": None,
+            "sleeve_agrees": None,
+            "note": None,
+        }
+    a = arms.get(ctl)
+    for arm in study.treatment_arms:
+        x = arms[arm]
+        if a is not None and a["has_fill"] and a["return"] is not None and x["return"] is not None:
+            x["sleeve_d"] = x["return"] - a["return"]
+            da, dx = _et_date(a["first_fill"]), _et_date(x["first_fill"])
+            if da != dx:
+                x["note"] = (f"sleeve start dates differ (arm {ctl} from {da}, arm {arm} from {dx}): "
+                             "returns cover different dates")
+        elif a is not None and not a["has_fill"]:
+            x["note"] = f"arm {ctl} has no fill yet"
+        res = (results or {}).get(arm) or {}
+        x["shadow_sign"] = _sign(res.get("mean_d")) if results else None
+        s_sign, d_sign = _sign(x["sleeve_d"]), x["shadow_sign"]
+        if s_sign is not None and d_sign is not None and s_sign != 0 and d_sign != 0:
+            x["sleeve_agrees"] = bool(s_sign == d_sign)
+    block["arms"] = arms
+    return block
+
+
+def _blank_sleeve_shadow(rep: Dict[str, Any]) -> None:
+    """Hide the shadow-side fields of a report's sleeve block (on a copy of the
+    block) when its results are hidden, so a pending or unfrozen read leaks no
+    sign of D."""
+    if not rep.get("sleeves"):
+        return
+    rep["sleeves"] = copy.deepcopy(rep["sleeves"])
+    for x in (rep["sleeves"].get("arms") or {}).values():
+        x["shadow_sign"] = None
+        x["sleeve_agrees"] = None
+
+
+def _build_entry_report(
+    study: RuleStudy,
+    legs: pd.DataFrame,
+    decisions: Optional[pd.DataFrame],
+    today: date,
+    observed_sessions: Optional[Iterable[Any]] = None,
+    observed_error: Optional[str] = None,
+    benchmark: Optional[pd.Series] = None,
+    *,
+    leg_closes: Optional[Mapping[str, Any]] = None,
+    compute_results: bool = True,
+    weeks_elapsed_fn: Callable[[RuleStudy, date], float] = weeks_elapsed,
+    lower_bound_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    sleeves: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    sleeves_error: Optional[str] = None,
+) -> Dict[str, Any]:
+    """The entry-study report plus, when ``sleeves`` (or a ``sleeves_error``)
+    is given, the exploratory ``sleeves`` block. The core report is computed
+    first and never reads the block."""
+    rep = _build_entry_core(
+        study, legs, decisions, today, observed_sessions, observed_error, benchmark,
+        leg_closes=leg_closes, compute_results=compute_results,
+        weeks_elapsed_fn=weeks_elapsed_fn, lower_bound_fn=lower_bound_fn)
+    block = _sleeve_block(study, sleeves, sleeves_error, rep.get("results"))
+    if block is not None:
+        rep["sleeves"] = block
+    return rep
+
 
 def build_report(
     study: RuleStudy,
@@ -1229,6 +1346,8 @@ def build_report(
     compute_results: bool = True,
     weeks_elapsed_fn: Optional[Callable[[RuleStudy, date], float]] = None,
     lower_bound_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    sleeves: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    sleeves_error: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Progress, and at the read point the verdicts. Only entry studies read
     ``decisions`` (the ``entry_decisions`` frame; None = unreadable),
@@ -1243,14 +1362,19 @@ def build_report(
     bootstrap or benchmark adjustment runs. ``weeks_elapsed_fn`` /
     ``lower_bound_fn`` default to this module's :func:`weeks_elapsed` /
     :func:`sign_flip_lower_bound`; the CLI passes the names from its own
-    namespace so a test that patches the script still takes effect."""
+    namespace so a test that patches the script still takes effect.
+
+    ``sleeves`` / ``sleeves_error`` (entry studies only, the CLI's
+    :func:`_load_sleeve_pnl` output) add the exploratory ``sleeves`` block;
+    left out, no sleeve data is read or shown (the API path)."""
     weeks_elapsed_fn = weeks_elapsed_fn or weeks_elapsed
     lower_bound_fn = lower_bound_fn or sign_flip_lower_bound
     if study.kind == KIND_ENTRY:
         return _build_entry_report(study, legs, decisions, today, observed_sessions,
                                    observed_error, benchmark, leg_closes=leg_closes,
                                    compute_results=compute_results,
-                                   weeks_elapsed_fn=weeks_elapsed_fn, lower_bound_fn=lower_bound_fn)
+                                   weeks_elapsed_fn=weeks_elapsed_fn, lower_bound_fn=lower_bound_fn,
+                                   sleeves=sleeves, sleeves_error=sleeves_error)
     entries = entry_table(legs, study)
     cohort = entries[: study.planned_entries]
     weeks = weeks_elapsed_fn(study, today)
@@ -1368,6 +1492,52 @@ def _load_real_closes() -> Optional[List[Mapping[str, Any]]]:
     except Exception as exc:  # noqa: BLE001 -- agreement reported as unavailable
         logger.warning("rule study: real main_pipeline closes unreadable: %s", exc)
         return None
+
+
+def _load_sleeve_pnl(study: RuleStudy) -> Tuple[Optional[Dict[str, Dict[str, Any]]], Optional[str]]:
+    """``({arm: {first_fill, realized, unrealized, closed, open}}, None)`` or
+    ``(None, reason)`` from the paper account's rows for each arm's sleeve
+    (``rulearm/<study>/<arm>``). ``realized`` is the sum of the closed trades'
+    ``realized_pnl`` (None if any is missing); ``unrealized`` is the open
+    positions' P&L at the store's mark (None if any open position has only an
+    estimated, cost-basis mark: never marked at cost). An arm with no fill has
+    all of those None. Read-only; any error returns the reason."""
+    try:
+        from data.paper_account_store import PaperAccountStore
+        from execution.rule_arm_ids import rule_arm_id
+
+        ids = {arm: rule_arm_id(study.study_id, arm) for arm in study.arm_ids}
+        by_id = {sid: arm for arm, sid in ids.items()}
+        store = PaperAccountStore(readonly=True)
+        closed = [r for r in store.get_full_closed_trades(limit=1_000_000)
+                  if str(r.get("strategy_id") or "") in by_id]
+        opens = [p for p in store.get_open_positions() if str(p.strategy_id or "") in by_id]
+        entry_ts = store.open_position_entry_ts_by_strategy(list(ids.values()))
+        out: Dict[str, Dict[str, Any]] = {}
+        for arm, sid in ids.items():
+            c = [r for r in closed if r.get("strategy_id") == sid]
+            o = [p for p in opens if p.strategy_id == sid]
+            stamps = [t for t in (_ts(r.get("entry_ts")) for r in c) if t is not None]
+            stamps += [t for t in (_ts(ts) for (s_id, _sym), ts in entry_ts.items() if s_id == sid)
+                       if t is not None]
+            if not c and not o:
+                out[arm] = {"first_fill": None, "realized": None, "unrealized": None,
+                            "closed": 0, "open": 0}
+                continue
+            pnls = [_finite(r.get("realized_pnl")) for r in c]
+            realized = None if any(v is None for v in pnls) else float(sum(pnls))
+            marks = [(_finite(p.unrealized_pl), bool(getattr(p, "mark_is_estimated", False))) for p in o]
+            unrealized = (None if any(v is None or est for v, est in marks)
+                          else float(sum(v for v, _ in marks)))
+            out[arm] = {
+                "first_fill": min(stamps).isoformat() if stamps else None,
+                "realized": realized, "unrealized": unrealized,
+                "closed": len(c), "open": len(o),
+            }
+        return out, None
+    except Exception as exc:  # noqa: BLE001 -- reported; never blocks or freezes a read
+        logger.warning("rule study: sleeve P&L unreadable: %s", exc)
+        return None, f"sleeve P&L unreadable: {type(exc).__name__}: {exc}"
 
 
 def _load_entry_decisions(since: date) -> Tuple[Optional[pd.DataFrame], Optional[str]]:
@@ -1535,12 +1705,14 @@ def freeze_or_load_read(
             out = dict(rep)
             out["results"], out["recommended_arm"] = None, None
             out["frozen_read_error"] = f"{path}: {exc}"
+            _blank_sleeve_shadow(out)
             return out
         frozen["frozen_read_path"] = str(path)
         return frozen
     if data_unavailable:
         out = dict(rep)
         out["results"], out["recommended_arm"] = None, None
+        _blank_sleeve_shadow(out)
         out["data_unavailable"] = data_unavailable
         if out.get("read_point"):
             out["read_pending"] = data_unavailable
@@ -1553,6 +1725,7 @@ def freeze_or_load_read(
         out = dict(rep, read_pending=pending)
         if entry:  # an entry read shows no D, p or verdict until it is frozen
             out["results"], out["recommended_arm"], out["recommendation_note"] = None, None, None
+            _blank_sleeve_shadow(out)
         return out
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1564,4 +1737,5 @@ def freeze_or_load_read(
         rep = dict(rep, frozen_read_error=f"could not write {path}: {exc}")
         if entry:  # not frozen: the next run recomputes, so nothing is shown now
             rep["results"], rep["recommended_arm"], rep["recommendation_note"] = None, None, None
+            _blank_sleeve_shadow(rep)
     return rep

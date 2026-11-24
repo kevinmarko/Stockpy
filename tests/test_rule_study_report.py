@@ -1384,3 +1384,255 @@ def test_transient_unable_to_open_is_unavailable_not_an_empty_log(monkeypatch, t
     assert err is None and df is not None and df.empty  # confirmed absent: a log never created
     monkeypatch.setattr(eds, "resolve_database_url", lambda: "postgresql://u@h/db")
     assert rpt._load_entry_decisions(date(2026, 11, 25))[0] is None  # not a file: never "absent"
+
+
+# =============================================================================
+# Stage 2: exploratory paper-sleeve vs shadow block (S3)
+# =============================================================================
+
+def _sl(realized, unrealized, *, first="2026-12-01T15:00:00+00:00", closed=1, open_=0):
+    return {"first_fill": first, "realized": realized, "unrealized": unrealized,
+            "closed": closed, "open": open_}
+
+
+_NO_FILL = {"first_fill": None, "realized": None, "unrealized": None, "closed": 0, "open": 0}
+
+
+def _sleeves(a=(100.0, 0.0), **others):
+    out = {arm: dict(_NO_FILL) for arm in ENT.arm_ids}
+    out["A"] = _sl(*a)
+    for arm, v in others.items():
+        out[arm] = v
+    return out
+
+
+def _e_report_sleeves(legs, sleeves=None, sleeves_error=None, today=ENT_TODAY, observed=None):
+    return rpt.build_report(ENT, legs, None, today, _decisions(legs), observed_sessions=observed or _obs(),
+                            benchmark=_flat_spy(), leg_closes={}, sleeves=sleeves, sleeves_error=sleeves_error)
+
+
+def test_sleeve_block_maths(monkeypatch):
+    from settings import settings
+
+    monkeypatch.setattr(settings, "RULE_ARM_SLEEVE_CASH", 5000.0)
+    block = rpt._sleeve_block(ENT, _sleeves(a=(100.0, 50.0), B=_sl(200.0, 50.0, closed=2, open_=1)), None, None)
+    arms = block["arms"]
+    assert arms["A"]["pnl"] == {"realized": 100.0, "unrealized": 50.0, "total": 150.0}
+    assert arms["A"]["return"] == pytest.approx(0.03)
+    assert arms["B"]["return"] == pytest.approx(0.05) and arms["B"]["sleeve_d"] == pytest.approx(0.02)
+    assert arms["B"]["note"] is None and arms["B"]["open"] == 1 and arms["B"]["first_fill"]
+    # A has no sleeve_d against itself; arms without a fill have nothing measured.
+    assert arms["A"]["sleeve_d"] is None and arms["C"]["return"] is None and arms["C"]["has_fill"] is False
+    assert block["sleeve_cash"] == 5000.0 and "never changes a verdict" in block["note"]
+
+
+def test_sleeve_start_dates_that_differ_are_noted():
+    late = _sl(10.0, 0.0, first="2026-12-09T15:00:00+00:00")
+    arms = rpt._sleeve_block(ENT, _sleeves(B=late), None, None)["arms"]
+    assert arms["B"]["sleeve_d"] is not None
+    assert "start dates differ" in arms["B"]["note"] and "2026-12-09" in arms["B"]["note"]
+
+
+def test_sleeve_d_is_none_when_either_side_is_unmeasured():
+    # A has no fill at all
+    none_a = _sleeves(B=_sl(50.0, 0.0))
+    none_a["A"] = dict(_NO_FILL)
+    arms = rpt._sleeve_block(ENT, none_a, None, None)["arms"]
+    assert arms["B"]["sleeve_d"] is None and "no fill yet" in arms["B"]["note"]
+    # A's open mark is unmeasured
+    arms = rpt._sleeve_block(ENT, _sleeves(a=(100.0, None), B=_sl(50.0, 0.0)), None, None)["arms"]
+    assert arms["A"]["pnl"]["total"] is None and arms["A"]["return"] is None
+    assert arms["B"]["return"] is not None and arms["B"]["sleeve_d"] is None
+    # X's own mark is unmeasured: never marked at cost, never zero
+    arms = rpt._sleeve_block(ENT, _sleeves(B=_sl(50.0, None, closed=1, open_=1)), None, None)["arms"]
+    assert arms["B"]["pnl"]["unrealized"] is None and arms["B"]["sleeve_d"] is None
+
+
+@pytest.mark.parametrize("sleeve_x, mean_d, expected", [
+    (_sl(300.0, 0.0), 0.002, True),     # sleeve ahead of A, shadow D positive
+    (_sl(-300.0, 0.0), -0.002, True),
+    (_sl(300.0, 0.0), -0.002, False),
+    (_sl(-300.0, 0.0), 0.002, False),
+    (_sl(100.0, 0.0), 0.002, None),     # sleeve D exactly 0 (same return as A)
+    (_sl(300.0, 0.0), 0.0, None),       # shadow D exactly 0
+    (_sl(300.0, 0.0), None, None),      # shadow D unmeasured
+    (_sl(300.0, None), 0.002, None),    # sleeve unmeasured
+])
+def test_sleeve_agrees_truth_table(sleeve_x, mean_d, expected):
+    results = {arm: {"mean_d": mean_d if arm == "B" else None} for arm in ENT.treatment_arms}
+    x = rpt._sleeve_block(ENT, _sleeves(a=(100.0, 0.0), B=sleeve_x), None, results)["arms"]["B"]
+    assert x["sleeve_agrees"] is expected
+    assert x["shadow_sign"] == (None if mean_d is None else (0 if mean_d == 0 else (1 if mean_d > 0 else -1)))
+
+
+def test_sleeve_block_never_computes_the_shadow_sign_without_results():
+    arms = rpt._sleeve_block(ENT, _sleeves(B=_sl(300.0, 0.0)), None, None)["arms"]
+    assert all(a["shadow_sign"] is None and a["sleeve_agrees"] is None for a in arms.values())
+
+
+def test_sleeves_never_change_a_verdict_or_the_recommendation():
+    legs = _entry_legs()
+    base = _e_report_sleeves(legs)
+    assert "sleeves" not in base  # no sleeve input: nothing read, nothing shown
+    # Sleeves that contradict the shadow on every arm still change nothing else.
+    sl = _sleeves(a=(500.0, 0.0), **{arm: _sl(-500.0, 0.0) for arm in ENT.treatment_arms})
+    rep = _e_report_sleeves(legs, sl)
+    assert rep["sleeves"]["arms"]["B"]["sleeve_agrees"] is False  # the shadow adopts B, the sleeve lost
+    stripped = {k: v for k, v in rep.items() if k != "sleeves"}
+    assert json.dumps(stripped, default=str, sort_keys=True) == json.dumps(base, default=str, sort_keys=True)
+    assert rep["recommended_arm"] == "B" and rep["results"]["B"]["verdict"] == rpt.VERDICT_ADOPT
+
+
+def test_sleeve_block_shows_in_progress_but_hides_the_shadow_sign():
+    days = DAYS[:8]
+    legs = _entry_legs(days=days)
+    rep = _e_report_sleeves(legs, _sleeves(B=_sl(300.0, 0.0)), today=days[-1] + pd.Timedelta(days=1).to_pytimedelta(),
+                            observed=_obs(days))
+    assert rep["read_point"] is False and rep["results"] is None
+    b = rep["sleeves"]["arms"]["B"]
+    assert b["sleeve_d"] == pytest.approx(0.04) and b["shadow_sign"] is None and b["sleeve_agrees"] is None
+
+
+def test_a_pending_or_unavailable_read_hides_the_shadow_sign(tmp_path):
+    legs = _entry_legs()
+    rep = _e_report_sleeves(legs, _sleeves(B=_sl(300.0, 0.0)))
+    assert rep["sleeves"]["arms"]["B"]["shadow_sign"] == 1  # computed read, not yet frozen
+    path = tmp_path / "read.json"
+    out = rpt.freeze_or_load_read(ENT, rep, path, data_unavailable="shadow legs unreadable")
+    assert out["results"] is None and not path.exists()
+    assert out["sleeves"]["arms"]["B"]["shadow_sign"] is None and out["sleeves"]["arms"]["B"]["sleeve_agrees"] is None
+    assert out["sleeves"]["arms"]["B"]["sleeve_d"] == pytest.approx(0.04)
+    assert rep["sleeves"]["arms"]["B"]["shadow_sign"] == 1  # the input report is not mutated
+    # Frozen: the block is kept as it was at freeze time, shadow sign included.
+    frozen = rpt.freeze_or_load_read(ENT, rep, path)
+    assert frozen["results"] is not None and frozen["sleeves"]["arms"]["B"]["sleeve_agrees"] is True
+    assert rpt.freeze_or_load_read(ENT, rep, path)["sleeves"]["arms"]["B"]["sleeve_agrees"] is True
+
+
+def test_compute_results_false_with_no_sleeves_adds_no_block():
+    legs = _entry_legs()
+    rep = rpt.build_report(ENT, legs, None, ENT_TODAY, _decisions(legs), observed_sessions=_obs(),
+                           benchmark=_flat_spy(), leg_closes={}, compute_results=False)
+    assert "sleeves" not in rep
+
+
+def test_exit_study_output_is_byte_identical_and_has_no_sleeve_block():
+    legs = _cohort(SMALL, 24)
+    plain = rpt.build_report(SMALL, legs, _real(legs), TODAY)
+    with_in = rpt.build_report(SMALL, legs, _real(legs), TODAY, sleeves=_sleeves(), sleeves_error="x")
+    assert "sleeves" not in plain and "sleeves" not in with_in
+    assert json.dumps(plain, default=str, sort_keys=True) == json.dumps(with_in, default=str, sort_keys=True)
+    assert "Paper sleeves" not in rpt.format_report(with_in)
+
+
+def test_cli_prints_a_short_paper_sleeves_section():
+    legs = _entry_legs()
+    rep = _e_report_sleeves(legs, _sleeves(a=(100.0, 50.0), B=_sl(200.0, 50.0, closed=2, open_=1),
+                                           C=_sl(0.0, 0.0, first="2026-12-09T15:00:00+00:00")))
+    text = rpt.format_report(rep)
+    assert "Paper sleeves (exploratory" in text and "each started with 5,000" in text
+    assert "arm A: since 2026-12-01, 1 closed / 0 open, realized +100.00, unrealized +50.00, total +150.00 = +3.00%" in text
+    assert "arm B:" in text and "vs A +2.00% (shadow D sign agrees)" in text
+    assert "arm D: no fill yet" in text and "note: sleeve start dates differ" in text
+    # Progress-only reports show the section too, but no D sign.
+    days = DAYS[:8]
+    early = rpt.format_report(_e_report_sleeves(_entry_legs(days=days), _sleeves(B=_sl(300.0, 0.0)),
+                                                today=days[-1] + pd.Timedelta(days=1).to_pytimedelta(),
+                                                observed=_obs(days)))
+    assert "Paper sleeves" in early and "progress only" in early and "agrees" not in early.lower()
+
+
+def test_cli_prints_sleeves_unavailable_and_never_blocks():
+    legs = _entry_legs()
+    rep = _e_report_sleeves(legs, None, "sleeve P&L unreadable: RuntimeError: locked")
+    assert rep["sleeves"]["unavailable"] and rep["sleeves"]["arms"] is None
+    text = rpt.format_report(rep)
+    assert "sleeves unavailable: sleeve P&L unreadable: RuntimeError: locked" in text
+    assert rep["results"]["B"]["verdict"] == rpt.VERDICT_ADOPT  # the read is untouched
+
+
+class _Pos:
+    def __init__(self, sid, upl, est=False):
+        self.strategy_id, self.unrealized_pl, self.mark_is_estimated = sid, upl, est
+
+
+def _fake_store(monkeypatch, closed=(), opens=(), entry_ts=None, boom=None):
+    from data import paper_account_store as pas
+
+    class FakeStore:
+        def __init__(self, *a, **k):
+            if boom:
+                raise RuntimeError(boom)
+
+        def get_full_closed_trades(self, symbol=None, limit=100):
+            return list(closed)
+
+        def get_open_positions(self):
+            return list(opens)
+
+        def open_position_entry_ts_by_strategy(self, ids):
+            return dict(entry_ts or {})
+
+    monkeypatch.setattr(pas, "PaperAccountStore", FakeStore)
+
+
+def test_load_sleeve_pnl_reads_each_arms_rows(monkeypatch):
+    sid_a, sid_b = "rulearm/s3_entry_rules/A", "rulearm/s3_entry_rules/B"
+    closed = [
+        {"strategy_id": sid_a, "realized_pnl": 12.5, "entry_ts": "2026-12-03T15:00:00+00:00"},
+        {"strategy_id": sid_a, "realized_pnl": -2.5, "entry_ts": "2026-12-02T15:00:00+00:00"},
+        {"strategy_id": "main_pipeline", "realized_pnl": 999.0, "entry_ts": "2026-11-01T15:00:00+00:00"},
+    ]
+    opens = [_Pos(sid_b, 7.0), _Pos("main_pipeline", 5.0), _Pos("module/momentum", 1.0)]
+    _fake_store(monkeypatch, closed, opens,
+                entry_ts={(sid_b, "XYZ"): pd.Timestamp("2026-12-01 15:00").to_pydatetime()})
+    out, err = rpt._load_sleeve_pnl(S3)
+    assert err is None
+    assert out["A"]["realized"] == 10.0 and out["A"]["unrealized"] == 0.0 and out["A"]["closed"] == 2
+    assert out["A"]["first_fill"].startswith("2026-12-02")
+    assert out["B"]["unrealized"] == 7.0 and out["B"]["open"] == 1 and out["B"]["first_fill"].startswith("2026-12-01")
+    assert out["B"]["realized"] == 0.0
+    for arm in "CDEFG":
+        assert out[arm] == {"first_fill": None, "realized": None, "unrealized": None, "closed": 0, "open": 0}
+
+
+def test_load_sleeve_pnl_marks_estimated_or_missing_values_unmeasured(monkeypatch):
+    sid = "rulearm/s3_entry_rules/A"
+    _fake_store(monkeypatch, closed=[{"strategy_id": sid, "realized_pnl": None, "entry_ts": None}],
+                opens=[_Pos(sid, 3.0, est=True)])
+    out, err = rpt._load_sleeve_pnl(S3)
+    assert err is None
+    assert out["A"]["realized"] is None and out["A"]["unrealized"] is None  # never zero, never cost
+    assert out["A"]["first_fill"] is None and out["A"]["closed"] == 1 and out["A"]["open"] == 1
+    block = rpt._sleeve_block(S3, out, None, None)
+    assert block["arms"]["A"]["has_fill"] is True and block["arms"]["A"]["return"] is None
+
+
+def test_load_sleeve_pnl_failure_returns_the_reason(monkeypatch):
+    _fake_store(monkeypatch, boom="db locked")
+    out, err = rpt._load_sleeve_pnl(S3)
+    assert out is None and "db locked" in err
+
+
+def test_main_loads_sleeves_for_entry_studies_only_and_passes_them(monkeypatch):
+    from data import rule_shadow_store as rss
+
+    rss.RuleShadowStore()._ensure_table()
+    loaded, seen = [], []
+    monkeypatch.setattr(rpt, "_load_sleeve_pnl", lambda study: (loaded.append(study.study_id), (_sleeves(), None))[1])
+    real_build = rpt.build_report
+    monkeypatch.setattr(rpt, "build_report", lambda s, *a, **k: (seen.append((s.study_id, k)), real_build(s, *a, **k))[1])
+    assert rpt.main(["--json"]) == 0
+    assert loaded == ["s3_entry_rules"]  # the exit study never loads sleeves
+    by_id = dict(seen)
+    assert by_id["s3_entry_rules"]["sleeves"]["A"]["realized"] == 100.0 and by_id["s3_entry_rules"]["sleeves_error"] is None
+    assert "sleeves" not in by_id["s2_atr_stop"]
+
+
+def test_main_sleeve_failure_prints_unavailable_and_exits_zero(monkeypatch, capsys):
+    from data import rule_shadow_store as rss
+
+    rss.RuleShadowStore()._ensure_table()
+    monkeypatch.setattr(rpt, "_load_sleeve_pnl", lambda study: (None, "sleeve P&L unreadable: boom"))
+    assert rpt.main(["--study", "s3_entry_rules"]) == 0
+    assert "sleeves unavailable: sleeve P&L unreadable: boom" in capsys.readouterr().out
