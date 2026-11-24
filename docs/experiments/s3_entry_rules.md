@@ -1,6 +1,7 @@
 # S3: entry caps and regime levels
 
-Status: registered 2026-11-24, amended four times on 2026-11-24 before the start
+Status: registered 2026-11-24, amended four times on 2026-11-24 before the start and once on its first
+session before any leg opened
 (see Amendments). The study starts on ET session 2026-11-24 (amendment 4).
 Template and rules: [README.md](README.md). Implementation plan:
 `.claude/s3_entry_rule_arms_implementation_plan.md`.
@@ -685,3 +686,17 @@ Dated and append-only.
     count toward every arm's sector cap and, for the rest of today, every
     arm's daily cap, as the code already does for a cycle the study missed.
   - Arms B and C of S2, and its start (2026-11-24), are unchanged.
+- **2026-11-24, amendment 5: a stale-quote reject is per symbol (operator;
+  first session, before any leg opened).** No arm, metric, sample, threshold
+  or decision rule changes. On the first two observed cycles live's only
+  attempted BUY, NTDOY (an OTC ADR), was rejected by the paper broker for a
+  stale quote (about 993 s old, limit 900 s; every cycle of the day). The
+  cycle-wide block for any `rejected:<status>` then withheld every arm-only
+  entry, so no arm opened a leg (arm B would have taken five sector-capped
+  names). A stale quote is one symbol's quote, not a broker or cash failure:
+  - The live loop now records it as `stale_quote` (was `rejected:rejected`).
+    Every arm skips that symbol as `live:stale_quote`; other candidates are
+    planned as usual.
+  - Two or more distinct symbols rejected for a stale quote in one cycle still
+    read as a quote-feed outage and block the cycle (`live:stale_quote`).
+  - Every other broker reject still blocks the cycle as before.

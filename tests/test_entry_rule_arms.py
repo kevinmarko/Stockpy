@@ -545,6 +545,30 @@ def test_cycle_block_never_touches_arm_a_reproducing_live():
     assert plan.decisions["A"]["U"] == "live:kill_switch"
 
 
+def test_one_stale_quote_reject_skips_only_that_symbol():
+    # S3 amendment 5: live's only attempted BUY hit a stale quote; the
+    # sector-capped names still enter in the arm with the cap off.
+    cands = [_skip("NTDOY", "stale_quote", sector="Technology"),
+             _skip("X", "sector_cap", sector="Fin"), _skip("Y", "sector_cap", sector="Fin")]
+    plan = _plan(cands)
+    assert plan.cycle_block is None
+    assert {plan.decisions[a]["NTDOY"] for a in S3.arm_ids} == {"live:stale_quote"}
+    assert plan.entered("B") == ["X", "Y"]
+
+
+def test_stale_quotes_on_two_symbols_block_the_cycle():
+    cands = [_skip("S1", "stale_quote"), _skip("S2", "stale_quote"), _skip("X", "sector_cap", sector="Fin")]
+    plan = _plan(cands)
+    assert plan.cycle_block == "live:stale_quote"
+    assert plan.entered("B") == [] and plan.decisions["B"]["X"] == "cycle_blocked:live:stale_quote"
+    # The same symbol twice is still one symbol: per symbol, no block.
+    assert era.cycle_block_reason([_skip("S1", "stale_quote"), _skip("s1", "stale_quote")], False) is None
+
+
+def test_other_broker_rejects_still_block_the_cycle():
+    assert era.cycle_block_reason([_skip("S1", "rejected:rejected")], False) == "live:rejected:rejected"
+
+
 def test_unknown_outcome_is_a_bad_candidate():
     plan = _plan([_cand("X", outcome="maybe")])
     assert plan.legs == [] and plan.decisions["A"]["X"] == era.SKIP_BAD_CANDIDATE
