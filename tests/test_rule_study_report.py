@@ -244,3 +244,49 @@ def test_main_json_on_the_isolated_db(capsys):
     assert out[0]["results"] is None and out[0]["read_point"] is False
     assert rpt.main([]) == 0
     assert "progress only" in capsys.readouterr().out
+
+
+def test_never_seen_open_legs_are_marked_at_entry_not_dropped():
+    legs = _cohort(SMALL, 24)
+    fresh = legs["symbol"] == "S23"  # opened this session: no row seen yet
+    legs.loc[fresh, ["status", "net_ret", "close_reason", "exit_cycle_id", "exit_ts", "last_price"]] = [
+        "open", None, None, None, None, None]
+    rep = rpt.build_report(SMALL, legs, _real(legs), TODAY)
+    for arm in ("B", "C"):
+        assert rep["results"][arm]["dropped"]["unpriced"] == 0
+        assert rep["results"][arm]["pairs"] == 24
+
+
+def test_underpowered_uses_the_read_point_divergence_count():
+    # Read point reached by n and divergence; one divergent pair is unpriced.
+    legs = _cohort(SMALL, 24)
+    legs.loc[(legs["arm"] == "B") & (legs["symbol"] == "S5"), "net_ret"] = None
+    rep = rpt.build_report(SMALL, legs, _real(legs), TODAY)
+    assert rep["read_point_reason"] == "planned entries and divergent pairs reached"
+    assert rep["results"]["B"]["verdict"] != rpt.VERDICT_UNDERPOWERED
+
+
+def test_the_first_read_is_frozen_and_reprinted(tmp_path):
+    path = tmp_path / "s2_read.json"
+    legs = _cohort(SMALL, 10)
+    progress = rpt.freeze_or_load_read(SMALL, rpt.build_report(SMALL, legs, _real(legs), TODAY), path)
+    assert progress["read_point"] is False and not path.exists()
+    legs = _cohort(SMALL, 24)
+    first = rpt.freeze_or_load_read(SMALL, rpt.build_report(SMALL, legs, _real(legs), TODAY), path)
+    assert path.exists() and first["frozen_read_path"] == str(path)
+    # Legs keep moving after the read; the frozen read is what prints.
+    moved = _cohort(SMALL, 24, b_shift=-0.05)
+    later = rpt.freeze_or_load_read(
+        SMALL, rpt.build_report(SMALL, moved, _real(moved), TODAY + timedelta(days=7)), path)
+    assert later["results"]["B"]["mean_d"] == pytest.approx(first["results"]["B"]["mean_d"])
+    assert later["today_et"] == first["today_et"]
+    assert "Frozen read" in rpt.format_report(later)
+
+
+def test_an_unreadable_frozen_read_is_reported_not_replaced(tmp_path):
+    path = tmp_path / "s2_read.json"
+    path.write_text("{not json")
+    legs = _cohort(SMALL, 24)
+    rep = rpt.freeze_or_load_read(SMALL, rpt.build_report(SMALL, legs, _real(legs), TODAY), path)
+    assert rep["results"] is None and "frozen_read_error" in rep
+    assert path.read_text() == "{not json"

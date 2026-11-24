@@ -141,3 +141,57 @@ def test_run_pipeline_step_applies_the_split():
     src = inspect.getsource(ps.RunPipelineStep.run)
     assert "_split_rule_study_observe_rows(ctx)" in src
     assert src.index("ctx.dashboard_df = final_df") < src.index("_split_rule_study_observe_rows(ctx)")
+
+
+# ── Fable pre-PR review follow-ups ───────────────────────────────────────────
+
+def test_gross_cap_ignores_observe_only_rows(monkeypatch):
+    monkeypatch.setattr(settings, "MAX_PORTFOLIO_GROSS", 1.0)
+    df = pd.DataFrame({"Symbol": ["AAPL", "MSFT", "GONE"], "Kelly Target": [0.5, 0.5, 0.6],
+                       "Sizing_Was_Capped": ["No"] * 3, "Sizing_Binding_Constraint": [""] * 3})
+    ps._apply_portfolio_gross_cap(df, exclude={"GONE"})
+    # AAPL+MSFT = 1.0 is within the cap: GONE's 0.6 must not shrink them.
+    assert list(df["Kelly Target"]) == [0.5, 0.5, 0.6]
+    df2 = df.copy()
+    ps._apply_portfolio_gross_cap(df2)  # without the exclusion it would bind
+    assert df2.loc[0, "Kelly Target"] < 0.5
+
+
+def test_gross_cap_binding_leaves_excluded_rows_untouched(monkeypatch):
+    monkeypatch.setattr(settings, "MAX_PORTFOLIO_GROSS", 0.5)
+    df = pd.DataFrame({"Symbol": ["AAPL", "MSFT", "GONE"], "Kelly Target": [0.5, 0.5, 0.6],
+                       "Sizing_Was_Capped": ["No"] * 3, "Sizing_Binding_Constraint": [""] * 3})
+    ps._apply_portfolio_gross_cap(df, exclude={"GONE"})
+    assert df.loc[0, "Kelly Target"] == pytest.approx(0.25)
+    assert df.loc[2, "Kelly Target"] == 0.6 and df.loc[2, "Sizing_Was_Capped"] == "No"
+
+
+def test_observe_only_symbols_reach_run_pipelines_inner_context():
+    import inspect
+
+    import main_orchestrator
+
+    assert "rule_study_observe_only" in inspect.signature(main_orchestrator.run_pipeline).parameters
+    src = inspect.getsource(ps.RunPipelineStep.run)
+    assert 'extra_kwargs["rule_study_observe_only"]' in src
+    cap_call = inspect.getsource(ps.StrategyEvalStep.run)
+    assert "exclude=set(ctx.context_extras.get(_RULE_STUDY_OBSERVE_ONLY_KEY)" in cap_call
+
+
+def test_step_reuses_the_broker_market_clock(captured, monkeypatch):
+    import shared.market_hours as mh
+
+    monkeypatch.setattr(mh, "is_us_market_open_now", lambda now: False)  # "closed" by now
+    at = datetime(2026, 11, 24, 20, 59, 50, tzinfo=timezone.utc)
+    ctx = _ctx(dashboard_df=_dash(["AAPL"]))
+    ctx.context_extras[ps._BROKER_MARKET_CLOCK_KEY] = {"at": at, "open": True}
+    _run(ctx)
+    assert captured[0]["market_open"] is True and captured[0]["now"] == at
+
+
+def test_step_reads_the_clock_itself_without_a_broker_record(captured, monkeypatch):
+    import shared.market_hours as mh
+
+    monkeypatch.setattr(mh, "is_us_market_open_now", lambda now: False)
+    _run(_ctx(dashboard_df=_dash(["AAPL"])))
+    assert captured[0]["market_open"] is False

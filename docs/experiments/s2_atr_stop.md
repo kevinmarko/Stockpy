@@ -124,6 +124,12 @@ probe floor should raise the pace.
   only: entries, legs per arm, open/closed/row_lost counts, divergent count,
   weeks elapsed, and shadow agreement. It prints no d, no mean and no
   verdict.
+- **The read is frozen.** The first report run at or after the read point
+  writes `OUTPUT_DIR/rule_studies/s2_atr_stop_read.json`; every later run
+  prints that file, not a fresh read, so legs that keep closing afterwards
+  cannot move the verdict. Run the report daily (or at least on the week the
+  read point is due) so the frozen read lands near the read point. An
+  unreadable file is reported as an error and never overwritten.
 - **No safety stop** is needed: nothing trades, so no arm can lose money.
 
 ## Decision rule
@@ -182,7 +188,21 @@ of this one.
   only for a leg is observe-only: it is scored for its exit row but removed
   from every tradeable output (advisory, Robinhood queue, paper orders,
   sleeves), so the study never changes what the platform trades. It still
-  enters the cycle's cross-sectional ranks, a small, disclosed effect.
+  enters the cycle's cross-sectional ranks, the stored signal-score panel
+  and the cycle's forecasts, and is counted in the universe funnel (the
+  funnel key `rule_study_observe_only_added` reconciles it). Its Kelly row is
+  left out of the cycle-wide gross cap, so it never shrinks a tradeable
+  name's target. These are small, disclosed effects.
+- **Legs open only in the entry's own session.** A leg opens only when the
+  shadow step runs in the same ET session as the main_pipeline entry. If the
+  step was off, paused or failing that day, the entry is skipped as
+  `late_open` (logged) rather than opened late, because its arms may already
+  have missed exits. Such entries drop out of the planned n.
+- **Same clock as the broker.** The step reuses the market-open check and
+  timestamp `BrokerExecutionStep` made that cycle, so a cycle straddling the
+  close cannot trade in the broker and skip exits in the shadow step.
+- **Fresh legs.** An open leg no dashboard row has priced yet (it opened this
+  session) is marked at its entry price (d = 0), not dropped as unpriced.
 - **Regime mix.** One regime may dominate the window. v1 legs do not record
   the HMM regime at entry, so the report gives no regime breakdown. A later
   report may join entry dates to the stored regime history as context; it

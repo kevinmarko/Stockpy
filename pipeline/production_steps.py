@@ -146,6 +146,22 @@ _SIGNAL_MODULE_SCORES_KEY = "signal_module_scores"
 #: RuleShadowStep).
 _RULE_STUDY_OBSERVE_ONLY_KEY = "rule_study_observe_only"
 _RULE_STUDY_OBSERVE_ROWS_KEY = "rule_study_observe_rows"
+#: ``{"at": datetime, "open": bool}`` -- the market clock BrokerExecutionStep
+#: read this cycle, reused by RuleShadowStep so a cycle that straddles the
+#: close evaluates the shadow legs on the same session decision as the real
+#: orders (a separate later read could say "closed" after a real close).
+_BROKER_MARKET_CLOCK_KEY = "broker_market_clock"
+
+
+def _record_broker_market_clock(ctx: "RunContext") -> None:
+    """Store this cycle's market-open decision for RuleShadowStep. Never raises."""
+    try:
+        from shared.market_hours import is_us_market_open_now
+
+        at = datetime.now(timezone.utc)
+        ctx.context_extras[_BROKER_MARKET_CLOCK_KEY] = {"at": at, "open": bool(is_us_market_open_now(at))}
+    except Exception as exc:  # noqa: BLE001 -- RuleShadowStep reads the clock itself
+        telemetry.warning(f"Could not record the broker market clock ({exc}).")
 
 
 def _split_rule_study_observe_rows(ctx: "RunContext") -> None:
@@ -1098,6 +1114,9 @@ class RunPipelineStep(PipelineStep):
             from pipeline.cycle_abandon import cycle_abandon_event
 
             extra_kwargs["abandon_event"] = cycle_abandon_event(ctx)
+        observe_only = ctx.context_extras.get(_RULE_STUDY_OBSERVE_ONLY_KEY)
+        if observe_only and _accepts_kwarg(main_orchestrator.run_pipeline, "rule_study_observe_only"):
+            extra_kwargs["rule_study_observe_only"] = frozenset(observe_only)
         try:
             final_df, macro_dto, shared_context = main_orchestrator.run_pipeline(
                 tickers=ctx.symbols,
@@ -2820,7 +2839,7 @@ def _apply_fmp_econ_calendar(dashboard_df: pd.DataFrame) -> None:
             dashboard_df[col] = float('nan')
 
 
-def _apply_portfolio_gross_cap(dashboard_df: pd.DataFrame) -> None:
+def _apply_portfolio_gross_cap(dashboard_df: pd.DataFrame, exclude: Optional[set] = None) -> None:
     """Portfolio-level gross exposure cap (``settings.MAX_PORTFOLIO_GROSS``).
 
     Scales every name's ``Kelly Target`` uniformly via
@@ -2834,12 +2853,21 @@ def _apply_portfolio_gross_cap(dashboard_df: pd.DataFrame) -> None:
     legacy/) would have skipped this live risk limit. It now depends on
     nothing but ``sizing.position_sizer`` and settings.
 
+    ``exclude`` (upper-case symbols) are rows left out of the cap entirely:
+    the rule-study observe-only names, which are split off the dashboard
+    after ``run_pipeline`` and must never shrink a tradeable name's target.
+    Their ``Kelly Target`` is left as it is.
+
     Failures propagate; the caller logs them. Tested directly in
     ``tests/test_production_steps_portfolio_gross_cap.py``.
     """
     from sizing.position_sizer import apply_portfolio_gross_cap
 
-    per_name = dict(zip(dashboard_df["Symbol"], dashboard_df["Kelly Target"]))
+    excluded = {str(s).strip().upper() for s in (exclude or ())}
+    per_name = {
+        sym: kt for sym, kt in zip(dashboard_df["Symbol"], dashboard_df["Kelly Target"])
+        if str(sym).strip().upper() not in excluded
+    }
     cap_result = apply_portfolio_gross_cap(
         per_name, max_gross=settings.MAX_PORTFOLIO_GROSS, cov_matrix=None,
     )
@@ -2849,13 +2877,14 @@ def _apply_portfolio_gross_cap(dashboard_df: pd.DataFrame) -> None:
             "(max_gross=%.2f, method=%s).",
             cap_result.scale_factor, settings.MAX_PORTFOLIO_GROSS, cap_result.method,
         )
+        _in_cap = dashboard_df["Symbol"].map(lambda x: x in per_name)
         dashboard_df["Kelly Target"] = dashboard_df["Symbol"].map(
             lambda x: cap_result.scaled_weights.get(x, per_name.get(x, 0.0))
-        )
+        ).where(_in_cap, dashboard_df["Kelly Target"])
         # Only mark names whose weight actually moved (a 0.0 name is
         # trivially unaffected by a uniform scalar) -- avoids fabricating
         # a "capped" flag on a name that never had exposure to cap.
-        _affected = dashboard_df["Symbol"].map(lambda x: abs(per_name.get(x, 0.0)) > 1e-9)
+        _affected = dashboard_df["Symbol"].map(lambda x: x in per_name and abs(per_name.get(x, 0.0)) > 1e-9)
         dashboard_df.loc[_affected, "Sizing_Was_Capped"] = "Yes"
         dashboard_df.loc[_affected, "Sizing_Binding_Constraint"] = "portfolio_gross"
 
@@ -3828,7 +3857,10 @@ class StrategyEvalStep(PipelineStep):
         # Runs unconditionally, in its own try: it no longer shares one with
         # any optional feature (see _apply_portfolio_gross_cap's docstring).
         try:
-            _apply_portfolio_gross_cap(ctx.dashboard_df)
+            _apply_portfolio_gross_cap(
+                ctx.dashboard_df,
+                exclude=set(ctx.context_extras.get(_RULE_STUDY_OBSERVE_ONLY_KEY) or ()),
+            )
         except Exception as portfolio_cap_exc:
             telemetry.warning(f"Portfolio gross cap application failed (non-critical): {portfolio_cap_exc}")
 
@@ -4729,6 +4761,7 @@ class BrokerExecutionStep(PipelineStep):
             )
             return
 
+        _record_broker_market_clock(ctx)
         if getattr(settings, "ADVISORY_ONLY", True):
             telemetry.info(
                 "📋 ADVISORY_ONLY=True — pipeline produced %d signals; broker "
@@ -4872,17 +4905,24 @@ class RuleShadowStep(PipelineStep):
             from execution.rule_shadow import run_rule_shadow
             from shared.market_hours import is_us_market_open_now
 
-            now = datetime.now(timezone.utc)
+            clock = ctx.context_extras.get(_BROKER_MARKET_CLOCK_KEY)
+            if isinstance(clock, dict) and isinstance(clock.get("at"), datetime):
+                # The session decision BrokerExecutionStep acted on this cycle.
+                now, market_open = clock["at"], bool(clock.get("open"))
+            else:
+                now = datetime.now(timezone.utc)
+                market_open = None
             timeout = float(getattr(settings, "PIPELINE_STEP_TIMEOUT_SECONDS", 300) or 300)
 
             def _run() -> dict:
+                is_open = market_open if market_open is not None else bool(is_us_market_open_now(now))
                 return run_rule_shadow(
                     dashboard_df=shadow_rows,
                     store=RuleShadowStore(),
                     paper_store=PaperAccountStore(readonly=True),
                     now=now,
                     may_persist=lambda: should_persist(ctx),
-                    market_open=bool(is_us_market_open_now(now)),
+                    market_open=is_open,
                 )
 
             summary = await asyncio.wait_for(asyncio.to_thread(_run), timeout=timeout)

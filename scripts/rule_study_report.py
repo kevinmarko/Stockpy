@@ -127,13 +127,19 @@ def weeks_elapsed(study: RuleStudy, today: date) -> float:
 def _leg_net(leg: Mapping[str, Any]) -> Tuple[Optional[float], bool]:
     """``(net return, marked_to_market)`` of one leg; None when unmeasured.
     Closed legs use their stored ``net_ret``; open legs are marked at
-    ``last_price`` with the exit cost; row_lost legs are None."""
+    ``last_price`` with the exit cost; row_lost legs are None. An open leg
+    not yet seen on any row (opened this session) is marked at its entry
+    price, its last known price: every arm of that entry is then marked the
+    same, so its pair has d = 0 rather than being dropped as unpriced."""
     status = leg.get("status")
     if status == "closed":
         return _finite(leg.get("net_ret")), False
     if status == "open":
+        mark = _finite(leg.get("last_price"))
+        if mark is None:
+            mark = _finite(leg.get("source_entry_price"))
         _gross, net = leg_returns(
-            leg.get("source_entry_price"), leg.get("last_price"),
+            leg.get("source_entry_price"), mark,
             qty=leg.get("qty"), market_cap=leg.get("market_cap"),
         )
         return net, True
@@ -420,9 +426,10 @@ def build_report(
             res["verdict"] = VERDICT_SHADOW_INVALID
             res["verdict_reason"] = (f"A-shadow agreement {rate:.1%} < "
                                      f"{study.min_shadow_agreement:.0%}")
-        elif len(cohort) < study.planned_entries or p["divergent"] < study.min_divergent:
+        elif len(cohort) < study.planned_entries or divergent[arm] < study.min_divergent:
+            # The same divergence count as the read-point test (row_lost excluded).
             res["verdict"] = VERDICT_UNDERPOWERED
-            res["verdict_reason"] = (f"hard stop with {len(cohort)} entries / {p['divergent']} divergent "
+            res["verdict_reason"] = (f"hard stop with {len(cohort)} entries / {divergent[arm]} divergent "
                                      f"(< {study.planned_entries} / {study.min_divergent}): not measured")
         elif inf["lower_bound"] is not None and inf["lower_bound"] > 0 and tail_ok:
             res["verdict"] = VERDICT_ADOPT
@@ -474,6 +481,10 @@ def format_report(rep: Dict[str, Any]) -> str:
         lines.append("Read point not reached: progress only (no differences, no verdict).")
         return "\n".join(lines)
     lines.append(f"READ POINT ({rep['read_point_reason']}).")
+    if rep.get("frozen_read_path"):
+        lines.append(f"  Frozen read of {rep['today_et']} ET ({rep['frozen_read_path']}); later runs print this read.")
+    if rep.get("frozen_read_error"):
+        lines.append(f"  WARNING: {rep['frozen_read_error']}")
     for arm, r in sorted((rep["results"] or {}).items()):
         lines.append(
             f"  arm {arm} (x{r['multiple']:g}): pairs {r['pairs']}, divergent {r['divergent']}, "
@@ -503,6 +514,43 @@ def _load_real_closes() -> Optional[List[Mapping[str, Any]]]:
         return None
 
 
+def frozen_read_path(study: RuleStudy) -> Path:
+    """Where a study's one read is kept once the read point is reached."""
+    from settings import settings
+
+    return Path(settings.OUTPUT_DIR) / "rule_studies" / f"{study.study_id}_read.json"
+
+
+def freeze_or_load_read(study: RuleStudy, rep: Dict[str, Any], path: Optional[Path] = None) -> Dict[str, Any]:
+    """The pre-registered single read. The first report at the read point is
+    written to ``path`` (atomically); every later run prints that frozen read
+    instead of recomputing, so the verdict cannot drift as legs keep moving.
+    Before the read point nothing is written. A frozen file that cannot be
+    read is reported as such, never silently replaced."""
+    path = path or frozen_read_path(study)
+    if path.exists():
+        try:
+            frozen = json.loads(path.read_text())
+        except Exception as exc:  # noqa: BLE001
+            out = dict(rep)
+            out["results"], out["recommended_arm"] = None, None
+            out["frozen_read_error"] = f"{path}: {exc}"
+            return out
+        frozen["frozen_read_path"] = str(path)
+        return frozen
+    if not rep.get("read_point"):
+        return rep
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(rep, default=str, indent=2))
+        tmp.replace(path)
+        rep = dict(rep, frozen_read_path=str(path))
+    except Exception as exc:  # noqa: BLE001 -- still print the read; say it was not frozen
+        rep = dict(rep, frozen_read_error=f"could not write {path}: {exc}")
+    return rep
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--study", choices=sorted(s.study_id for s in RULE_STUDIES), default=None)
@@ -514,7 +562,7 @@ def main(argv=None) -> int:
     legs = RuleShadowStore(readonly=True).read_frame()
     real = _load_real_closes()
     today = _today_et()
-    reports = [build_report(s, legs, real, today) for s in studies if s is not None]
+    reports = [freeze_or_load_read(s, build_report(s, legs, real, today)) for s in studies if s is not None]
     if args.json:
         print(json.dumps(reports, default=str, indent=2))
     else:

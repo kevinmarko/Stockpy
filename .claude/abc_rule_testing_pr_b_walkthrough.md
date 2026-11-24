@@ -40,11 +40,32 @@ then the arm's ATR stop. No orders, no capital, nothing counted toward the freez
   and forced-account cycles write nothing; the step and runner never raise; the paper store is
   opened read-only.
 
+## Fable pre-PR review (2026-11-23) and what changed
+
+Each finding was checked against the code before acting.
+
+1. **Late legs.** An entry the step missed on its own day would open legs later, after its arms
+   may already have exited. Fixed: `plan_new_legs` skips it as `late_open` (logged).
+2. **Observe-only Kelly rows under the gross cap.** An observe-only row's Kelly target counted
+   toward `MAX_PORTFOLIO_GROSS` and could shrink tradeable targets. Fixed: `run_pipeline` gets the
+   observe-only set, and `_apply_portfolio_gross_cap(exclude=...)` leaves those rows out (their
+   own value is kept, never zeroed). Residue disclosed: score panel, forecasts.
+3. **Market-close race.** The broker and the shadow step could read the clock on either side of
+   16:00. Fixed: `BrokerExecutionStep` records `broker_market_clock`; `RuleShadowStep` reuses it.
+4. **No fixed read.** Later report runs would keep moving the verdict. Fixed: the first run at/after
+   the read point freezes `OUTPUT_DIR/rule_studies/<study>_read.json`.
+5. **Report details.** UNDERPOWERED now uses the read-point divergence count; fresh open legs with
+   no row yet are marked at entry (d = 0) instead of being dropped as unpriced.
+6. **Funnel counts include observe-only names.** Disclosed only (the funnel key reconciles them).
+
+Fable also confirmed the split's isolation, Kelly and freeze isolation, no lookahead, idempotency,
+cost math, test isolation, and that the report matches the pre-registration.
+
 ## Defaults changed (features ship on)
 
 - `RULE_STUDIES_ENABLED=True`, `RULE_STUDY_MAX_UNIVERSE_SYMBOLS=25`.
 - The universe can gain observe-only symbols (open legs whose names no other source holds).
-- No change to paper or live trading behavior.
+- No change to paper or live trading behavior. The gross cap now ignores observe-only rows (they are never traded).
 
 ## Verification
 

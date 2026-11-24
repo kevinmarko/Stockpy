@@ -221,10 +221,17 @@ def plan_new_legs(
     entry_indicators_by_symbol: Mapping[str, Any],
     rows: Mapping[str, Mapping[str, Any]],
     existing_entries: Set[Tuple[str, str, datetime]],
+    now: Optional[datetime] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
     """Legs to open for one study: one per arm for each main_pipeline long
     position whose ET entry date is on/after the study start and that has
-    no leg yet. Returns ``(legs, skipped {symbol: reason})``."""
+    no leg yet. Returns ``(legs, skipped {symbol: reason})``.
+
+    With ``now``, a leg opens only in its entry's own ET session. An entry
+    whose legs could not open that day (step disabled, paused or failing)
+    is skipped as ``late_open``: by then the arms may already have missed
+    exit rows, and its entry may have been made under a different live rule,
+    so it would not be a clean pair."""
     from execution.paper_entry_rules import entry_atr_from_indicators
 
     legs: List[Dict[str, Any]] = []
@@ -246,6 +253,9 @@ def plan_new_legs(
             continue
         key = (study.study_id, sym, entry_ts.replace(tzinfo=None))
         if key in existing_entries:
+            continue
+        if now is not None and _et_date(entry_ts) < _et_date(now):
+            skipped[sym] = "late_open"
             continue
         entry_price = _positive_finite(pos.get("avg_entry_price"))
         if entry_price is None:
@@ -418,8 +428,15 @@ def run_rule_shadow(
             legs, skipped = plan_new_legs(
                 study, positions=positions, entry_ts_by_symbol=entry_ts_by_symbol,
                 entry_indicators_by_symbol=indicators, rows=rows, existing_entries=existing,
+                now=now_utc,
             )
             info["skipped"] = {k: v for k, v in skipped.items() if v != "before_study_start"}
+            late = sorted(k for k, v in skipped.items() if v == "late_open")
+            if late:
+                logger.warning(
+                    "Rule shadow %s: entries outside their entry session get no legs (late_open): %s",
+                    study.study_id, ", ".join(late),
+                )
             if not legs:
                 continue
             _gate()

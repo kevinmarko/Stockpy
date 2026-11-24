@@ -27,7 +27,7 @@ Branch: `rule-arms-s2`.
       daemon-steps line (mirrored).
 - [x] Docs: `docs/architecture/testing.md` entries; regenerate `docs/settings_liveness.json` and
       `docs/settings_field_census.{json,md}`.
-- [ ] Fable pre-PR review of the full diff.
+- [x] Fable pre-PR review of the full diff; findings 1–5 fixed with tests, 6 disclosed (walkthrough).
 - [ ] `make local-ci` (one run); paste the table into the PR.
 - [ ] Open the PR. List the changed defaults: `RULE_STUDIES_ENABLED=True`,
       `RULE_STUDY_MAX_UNIVERSE_SYMBOLS=25`, and the universe addition. Squash-merge, then sync main.

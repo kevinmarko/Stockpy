@@ -406,3 +406,16 @@ def test_with_a_real_paper_store(tmp_path):
     legs = st.read_frame()
     assert set(legs["symbol"]) == {"AAPL"} and set(legs["entry_atr"]) == {2.0}
     assert legs["source_entry_ts"].iloc[0] == pd.Timestamp(ENTRY_TS, tz="UTC")
+
+
+def test_legs_open_only_in_the_entry_session(tmp_path):
+    # The step was off/paused/failing on the entry day: next session the entry
+    # is late_open and gets no legs (its arms may already have missed exits).
+    st = _store(tmp_path)
+    s = _run(st, _paper(), _df(("AAPL", "BUY", 101.0, 2.0)), now=T0 + timedelta(days=1))
+    assert s["opened"] == 0
+    assert s["studies"]["s2_atr_stop"]["skipped"] == {"AAPL": "late_open"}
+    assert st.read_frame().empty
+    # The same entry, still in its own ET session, opens normally.
+    s = _run(st, _paper(), _df(("AAPL", "BUY", 101.0, 2.0)), now=T0 + timedelta(hours=5))
+    assert s["opened"] == 3
