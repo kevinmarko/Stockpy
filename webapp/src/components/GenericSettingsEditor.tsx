@@ -149,6 +149,10 @@ export function GenericSettingsEditor({
   // every per-key rejection reason) flash and vanish before it could be read.
   // This component does not unmount on reload, so the feedback survives it.
   const [lastResult, setLastResult] = useState<TunablesUpdateResult | null>(null);
+  // Edits of the keys the server rejected, carried across the reload's remount
+  // (which would otherwise reset every field to its fetched value) so a
+  // rejected key stays dirty and can be fixed and re-submitted.
+  const [carriedEdits, setCarriedEdits] = useState<Record<string, EditVal>>({});
   const outcome = lastResult ? saveOutcomeMessage(lastResult) : null;
   const rejectedCount = Object.keys(lastResult?.rejected ?? {}).length;
 
@@ -237,6 +241,8 @@ export function GenericSettingsEditor({
           dangerZone={dangerZone}
           lastResult={lastResult}
           onResult={setLastResult}
+          carriedEdits={carriedEdits}
+          onCarryEdits={setCarriedEdits}
         />
       )}
     </div>
@@ -251,6 +257,8 @@ function SettingsForm({
   dangerZone,
   lastResult,
   onResult,
+  carriedEdits,
+  onCarryEdits,
 }: {
   data: TunablesResponse;
   onReload: () => void;
@@ -263,11 +271,20 @@ function SettingsForm({
   /** The last write's result, owned by the parent so it survives a reload. */
   lastResult: TunablesUpdateResult | null;
   onResult: (r: TunablesUpdateResult) => void;
+  /** Rejected keys' edits from the previous save, re-applied on remount. */
+  carriedEdits: Record<string, EditVal>;
+  onCarryEdits: (e: Record<string, EditVal>) => void;
 }) {
   const flatFields = useMemo(() => data.groups.flatMap((g) => g.fields), [data]);
   const baselineInit = useMemo(() => buildBaseline(data.groups), [data]);
   const [baseline, setBaseline] = useState<Record<string, EditVal>>(baselineInit);
-  const [edited, setEdited] = useState<Record<string, EditVal>>(baselineInit);
+  const [edited, setEdited] = useState<Record<string, EditVal>>(() => {
+    const init = { ...baselineInit };
+    for (const [k, v] of Object.entries(carriedEdits)) {
+      if (k in init) init[k] = v;
+    }
+    return init;
+  });
 
   const mutation = useMutation(updateSettings);
 
@@ -379,7 +396,18 @@ function SettingsForm({
         }
         return next;
       });
-      onReload(); // refresh so env_drift.detected surfaces the pending write
+      // Only a save that wrote something has anything to refresh. The reload
+      // remounts this form (`loading` hides it), so a rejected-only save must
+      // not trigger it or the rejected keys' edits are lost and Save disables.
+      // On a mixed result the rejected keys' edits are carried over the remount.
+      if (writtenCount > 0) {
+        const carried: Record<string, EditVal> = {};
+        for (const k of Object.keys(res.rejected ?? {})) {
+          if (k in edited) carried[k] = edited[k];
+        }
+        onCarryEdits(carried);
+        onReload(); // refresh so env_drift.detected surfaces the pending write
+      }
     }
   };
 
