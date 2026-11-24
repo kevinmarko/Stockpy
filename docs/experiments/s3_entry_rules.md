@@ -492,32 +492,42 @@ stop) as the shadow legs.
   at a fixed size scale their sleeves would buy A's names at other sizes and
   add cost without a different decision. The shadow read covers them.
 - **Why an arm-A sleeve exists.** Live main_pipeline sizes off the whole
-  account, so only a sleeve is comparable with a sleeve. Arm A's sleeve counts
-  main_pipeline's own book toward its caps, so it takes what live takes; the
-  other sleeves start from an empty pre-study set.
-- **Sizing.** qty = 0.5 × arm weight × $5,000 / live quote, the same base in
+  account, so only a sleeve is comparable with a sleeve. Only arm A's sleeve
+  counts main_pipeline's own book toward its caps, so it takes what live takes;
+  every other sleeve is its own portfolio from an empty pre-study set.
+- **Sizing.** qty = 0.25 × arm weight × $5,000 / live quote, the same base in
   every sleeve; a sleeve's own equity caps its gross. Buys keep 10% of account
   cash for main_pipeline, and all sleeves stay within 30% of equity.
-- **Capacity.** Every entry a sleeve skips for cash, the reserve or the gross
-  cap is logged (`OUTPUT_DIR/rule_arm_sleeves/capacity_skips.jsonl`). An arm
-  with any such skip in the read window is capacity-bound and its sleeve read
-  cannot contradict the shadow.
+- **Capacity and coverage.** Every cycle that evaluated a sleeve's entries logs
+  a `cycle_ran` row (with the entries the planner wanted) and any entries
+  skipped for cash, the reserve or the gross cap
+  (`OUTPUT_DIR/rule_arm_sleeves/capacity_skips.jsonl`). An arm is
+  capacity-bound when capacity skips exceed 10% of its attempted entries over
+  the read sessions, for the arm or for A; runner coverage is short when more
+  than 10% of the read sessions have no `cycle_ran` row for the arm or A.
 - **The sleeve read** (`execution/rule_study_read.py::build_sleeve_read`) uses
   the shadow's method on the sleeve's real fills: the same read sessions, the
   same calendar-time beta-adjusted book (book weight = entry notional /
-  $5,000; open positions pay their entry fees and the model's exit cost). Per
-  treatment arm it reports `sleeve_d` vs A with its week-cluster SE and, once
-  the shadow read is frozen, `sleeve_contradicts`: True only when the sleeve is
-  on the other side of zero from the shadow's mean D by more than 1 SE; None
-  when unmeasured, capacity-bound, capacity unknown or not run (D, E).
+  $5,000; open positions pay their entry fees and the model's exit cost at the
+  entry's market cap; the beta prior is the shadow legs', so shared legs get
+  the shadow's beta). Once the shadow read is frozen the sleeve book is pinned
+  to its date, read window and calendar window. Per treatment arm it reports
+  `sleeve_d` vs A with its week-cluster SE and `sleeve_contradicts`: True only
+  when the sleeve is on the other side of zero from the shadow's mean D by more
+  than 1 SE. It is None (never a veto) when the arm or A is capacity-bound,
+  coverage is short, the sleeve diverged in fewer than 4 weeks, the SE is
+  degenerate, the read is unmeasured, or the arm did not run (D, E).
 - **It is frozen on its own**, in `OUTPUT_DIR/rule_studies/s3_entry_rules_sleeve_read.json`,
-  once the shadow read is frozen and nothing is pending. It never changes a
-  shadow verdict and the shadow's frozen file never contains it. Before the
-  shadow freeze the report shows it as progress only, with no shadow sign.
-- **Measured false-veto rate.** In seeded zero-edge simulations a sleeve
-  contradicts the shadow in 0–3.1% of trials at realistic divergence and 9.2%
-  at the extreme setting (40% of trades missed, 1% fill noise). A veto only
-  keeps the control.
+  once the shadow read is frozen and nothing is pending, write-once (a
+  concurrent run loads the first file). It never changes a shadow verdict and
+  the shadow's frozen file never contains it. Before the shadow freeze the
+  report shows it as progress only, with no shadow sign.
+- **Measured rates** (seeded simulations through the real books): a zero-edge
+  sleeve contradicts the shadow 0% of the time with clean fills and 4.8% with
+  20% of trades missed and 0.5% fill noise; a true edge is falsely vetoed at
+  most 2.4% of the time. Power is low (13–24% when the sleeve's true D is zero
+  against a positive shadow): the veto is a backstop against a sleeve clearly
+  going the other way, not a second test. A veto only keeps the control.
 - **Stage 3 vetoes on `sleeve_contradicts` True only**, read from the frozen
   sleeve file. None is not a veto.
 - **Other disclosed differences.** Sleeve fills carry real slippage and costs; a
