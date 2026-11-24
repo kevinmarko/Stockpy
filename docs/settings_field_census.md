@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `c6f7a1b98043f58e85390cb8794ba84aaa5ffaf5`
+- Measured at commit: `1f636786a52df6f044a5f08cf25673f17d3f1e5b`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -463,10 +463,10 @@ The key is not a literal, so no static analysis can attribute these to a field n
 | `execution/agentic_preflight.py:1194` | `getattr(settings, name)` |
 | `execution/rule_shadow.py:351` | `getattr(live, name, None)` |
 | `execution/rule_studies.py:109` | `getattr(settings_obj, PAPER_REGIME_FLOOR_KEY, None)` |
-| `execution/rule_studies.py:363` | `getattr(settings_obj, study.control_setting, None)` |
-| `execution/rule_studies.py:411` | `getattr(settings_obj, field_name)` |
-| `execution/rule_studies.py:427` | `getattr(settings_obj, name)` |
-| `execution/rule_studies.py:439` | `getattr(settings_obj, PAPER_REGIME_VETO_KEY, False)` |
+| `execution/rule_studies.py:365` | `getattr(settings_obj, study.control_setting, None)` |
+| `execution/rule_studies.py:413` | `getattr(settings_obj, field_name)` |
+| `execution/rule_studies.py:429` | `getattr(settings_obj, name)` |
+| `execution/rule_studies.py:441` | `getattr(settings_obj, PAPER_REGIME_VETO_KEY, False)` |
 | `execution/validation_owner.py:243` | `getattr(settings_obj, setting, None)` |
 | `execution/validation_owner.py:268` | `getattr(settings_obj, setting, None)` |
 | `llm/status_store.py:212` | `getattr(settings, attr, None)` |
