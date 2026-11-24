@@ -1279,6 +1279,7 @@ async def _execute_broker_orders(
     macro_dto: Optional[Any] = None,
     may_persist: Optional[Any] = None,
     cycle_id: Optional[str] = None,
+    market_open: Optional[bool] = None,
 ) -> None:
     """
     Translate signal → desired position → delta → orders and submit via
@@ -1357,8 +1358,13 @@ async def _execute_broker_orders(
         # daemon cycle at 06:00 or 19:00 ET would otherwise fill at thin
         # pre/after-market quotes no real market order would get.
         # Holiday/early-close aware (FMP market hours, NYSE-calendar fallback).
-        from shared.market_hours import is_us_market_open_now
-        if not is_us_market_open_now(datetime.now(timezone.utc)):
+        # ``market_open`` is the reading BrokerExecutionStep already took and
+        # recorded for RuleShadowStep, so both act on ONE clock reading even
+        # at the 16:00 close; None (other callers) reads the clock here.
+        if market_open is None:
+            from shared.market_hours import is_us_market_open_now
+            market_open = bool(is_us_market_open_now(datetime.now(timezone.utc)))
+        if not market_open:
             telemetry.info(
                 "fmp_paper: US market closed (outside hours or holiday); skipping "
                 "pipeline paper-order submission this cycle."

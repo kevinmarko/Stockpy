@@ -371,12 +371,22 @@ class RuleShadowStore:
     def open_legs_frame(self, study_id: Optional[str] = None, *, strict: bool = False) -> pd.DataFrame:
         return self.read_frame(study_id=study_id, status=STATUS_OPEN, strict=strict)
 
-    def open_leg_symbols(self, limit: Optional[int] = None) -> List[str]:
+    def open_leg_symbols(
+        self,
+        limit: Optional[int] = None,
+        *,
+        study_ids: Optional[Iterable[str]] = None,
+    ) -> List[str]:
         """Distinct symbols with an open leg, newest source entry first,
-        capped at ``limit`` (None = all; <= 0 = none). [] on failure."""
+        capped at ``limit`` (None = all; <= 0 = none). ``study_ids`` (None =
+        every study) keeps only those studies' legs, so a closed or removed
+        study's legs, which ``run_rule_shadow`` no longer evaluates, pin no
+        symbol. [] on failure."""
         if limit is not None and int(limit) <= 0:
             return []
         df = self.open_legs_frame()
+        if study_ids is not None and not df.empty:
+            df = df[df["study_id"].astype(str).isin({str(s) for s in study_ids})]
         if df.empty:
             return []
         latest = df.groupby("symbol")["source_entry_ts"].max()
