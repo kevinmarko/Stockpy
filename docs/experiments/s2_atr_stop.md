@@ -127,8 +127,9 @@ probe floor should raise the pace.
 - **The read is frozen.** The first report run at or after the read point
   writes `OUTPUT_DIR/rule_studies/s2_atr_stop_read.json`; every later run
   prints that file, not a fresh read, so legs that keep closing afterwards
-  cannot move the verdict. Run the report daily (or at least on the week the
-  read point is due) so the frozen read lands near the read point. An
+  cannot move the verdict. The `com.investyo.daily-rule-evidence` launchd job
+  (`scripts/com.investyo.daily-rule-evidence.plist`, weekdays 18:15 ET) runs
+  the report daily, so the frozen read lands near the read point. An
   unreadable file is reported as an error and never overwritten.
 - **No safety stop** is needed: nothing trades, so no arm can lose money.
 

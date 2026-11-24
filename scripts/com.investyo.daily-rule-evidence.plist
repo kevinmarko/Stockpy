@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  com.investyo.daily-rule-evidence.plist
+  ======================================
+  macOS launchd job for the A/B/C rule-testing evidence (.claude/abc_rule_testing_task.md).
+  Weekdays at 18:15 local time (the Mac runs on America/New_York) it runs two
+  read-mostly scripts, one after the other, from the main checkout:
+
+    1. scripts/fill_entry_decision_outcomes.py (JSON output)
+       Fills the 5/10/20-session forward returns of logged main_pipeline BUY
+       candidates (entry_decisions). Tops up missing bars through the FMP ->
+       yfinance provider chain (bounded timeouts). Idempotent.
+    2. scripts/rule_study_report.py
+       Prints each active rule study's progress. The first run at or after a
+       study's pre-registered read point freezes the read to
+       OUTPUT_DIR/rule_studies/<study>_read.json; later runs reprint it. Running
+       it daily is what makes the frozen read land near the read point.
+
+  Neither script places orders, writes .env or touches the paper account. This is
+  an OS timer only; it does not start any agent loop.
+
+  INSTALL:
+      cp scripts/com.investyo.daily-rule-evidence.plist ~/Library/LaunchAgents/
+      launchctl load ~/Library/LaunchAgents/com.investyo.daily-rule-evidence.plist
+  RUN NOW:   launchctl kickstart gui/$(id -u)/com.investyo.daily-rule-evidence
+  UNINSTALL: launchctl unload ~/Library/LaunchAgents/com.investyo.daily-rule-evidence.plist
+             rm ~/Library/LaunchAgents/com.investyo.daily-rule-evidence.plist
+  LOGS:      ~/.stockpy_local/output/scheduled_rule_evidence.{out,err}
+
+  Paths are absolute (launchd does not expand ~ inside strings); edit them if the
+  repo or LOCAL_DATA_ROOT lives elsewhere. If the Mac is asleep at 18:15, launchd
+  runs the job at the next wake.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.investyo.daily-rule-evidence</string>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/kevinlee/Stockpy-live</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/zsh</string>
+        <string>-c</string>
+        <string>echo "== $(date -u +%FT%TZ) fill"; .venv/bin/python3 scripts/fill_entry_decision_outcomes.py --json; echo "== $(date -u +%FT%TZ) rule studies"; .venv/bin/python3 scripts/rule_study_report.py</string>
+    </array>
+
+    <!-- Monday..Friday (Weekday 1-5) at 18:15 local time. -->
+    <key>StartCalendarInterval</key>
+    <array>
+        <dict><key>Weekday</key><integer>1</integer><key>Hour</key><integer>18</integer><key>Minute</key><integer>15</integer></dict>
+        <dict><key>Weekday</key><integer>2</integer><key>Hour</key><integer>18</integer><key>Minute</key><integer>15</integer></dict>
+        <dict><key>Weekday</key><integer>3</integer><key>Hour</key><integer>18</integer><key>Minute</key><integer>15</integer></dict>
+        <dict><key>Weekday</key><integer>4</integer><key>Hour</key><integer>18</integer><key>Minute</key><integer>15</integer></dict>
+        <dict><key>Weekday</key><integer>5</integer><key>Hour</key><integer>18</integer><key>Minute</key><integer>15</integer></dict>
+    </array>
+
+    <key>RunAtLoad</key>
+    <false/>
+
+    <key>StandardOutPath</key>
+    <string>/Users/kevinlee/.stockpy_local/output/scheduled_rule_evidence.out</string>
+
+    <key>StandardErrorPath</key>
+    <string>/Users/kevinlee/.stockpy_local/output/scheduled_rule_evidence.err</string>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>
