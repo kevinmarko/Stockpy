@@ -18,8 +18,12 @@ Plan: `.claude/s3_entry_rule_arms_implementation_plan.md` (approved 2026-11-24, 
   - Report (Opus): SPY market adjustment, observed sessions only, per-arm divergent weeks + NOT_MEASURED, exact sign-flip p, Holm tie-break, agreement minimum, row_lost block; pre-registration amended before the start
   - Integration: strict `observed_sessions` read in the report
 - [x] Merged main (#1342, #1343); ported the S3 read into `execution/rule_study_read.py`; the API passes S3 its observed sessions and decisions
-- [ ] Review wave 2 (3 fresh reviewers); fix the findings
-- [ ] Merge main again (#1344 webapp panels)
+- [x] Review wave 2 (3 fresh reviewers: pipeline Sonnet, bugs/wiring Opus, maths Fable); fixed:
+  - Lead: no-candidate sessions handed off, start-of-cycle kill switch via to_thread, publish only logged decisions, cap budget spent with the taken record, S3 pauses with the decision log off, entry-aware API card + single-flight cache
+  - Sim/ledger (Opus): live entries S3 missed counted in every arm's caps, broker-failure cycle blocks, unmeasured markers, atomic legs+marker, fill anchor, bounded ledger read
+  - Report (Opus): calendar-time beta-adjusted book (family false-ADOPT 1.0-2.3% vs 3.7-11.8%), fixed n, no results while pending, tie-break, lost-evidence guard, shared Holm order, strict missing-log rule; pre-registration amended (2026-11-24, before the start)
+  - Deferred: batched closed-trade read for symbols sold this cycle; a cross-study ceiling on added universe symbols
+- [x] Merge main again (#1344 webapp panels)
 - [ ] `make local-ci` green, PR, merge, sync the main checkout
 
 ## Stage 2: paper arm sleeves
