@@ -41,6 +41,9 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
+# Concurrent per-symbol bar reads in compose_retrospectives_batch.
+_BAR_PREFETCH_WORKERS = 4
+
 # =============================================================================
 # Numeric Formatting & Deterministic Narrative (Imported from pilots.retrospective_narrative)
 # =============================================================================
@@ -76,6 +79,27 @@ STATUS_EVALUATION_UNAVAILABLE = "evaluation data unavailable"
 #: needs to pass a real `None` down for the latter case. See
 #: compose_retrospectives_batch's own N+1 comment for why this exists.
 _CALIBRATION_UNSET = object()
+
+
+# HistoricalStore.get_bars's own default lookback (calendar days): the
+# composer calls get_bars(symbol) with no lookback, so this is the window its
+# frames cover and the API bar-cache key it must use.
+_HISTORICAL_STORE_DEFAULT_LOOKBACK_DAYS = 504
+
+
+def _empty_iso_store(iso_store: Any) -> bool:
+    """Delete every row of a reused in-memory evaluation store so it holds
+    strictly the next trade. False when that fails (the caller then builds a
+    fresh store instead of evaluating against leftover rows)."""
+    try:
+        from transactions_store import Trade, session_scope
+
+        with session_scope(iso_store.Session) as session:
+            session.query(Trade).delete()
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("retrospective iso store reset failed: %s", exc)
+        return False
 
 
 def _row_exit_context_json(row: Any) -> Any:
@@ -164,6 +188,51 @@ class RetrospectiveComposer:
                 self.historical_store = HistoricalStore(readonly=True)
             except Exception:  # noqa: BLE001 — optional store
                 self.historical_store = None
+        # Only a store this composer built itself (the real readonly
+        # HistoricalStore) goes through the API-side bar cache; an injected
+        # store (tests, callers with their own data) is always asked directly.
+        self._owns_historical_store = historical_store is None and self.historical_store is not None
+
+    def _fetch_symbol_bars(self, symbol: str) -> Any:
+        """Hold-period bars for ``symbol`` from ``self.historical_store``, or
+        ``None`` when unavailable (dead-letter: logged, never raised)."""
+        if self.historical_store is None:
+            return None
+        try:
+            if getattr(self, "_owns_historical_store", False):
+                from shared.api_bar_cache import get_bars_cached
+
+                bars_df = get_bars_cached(
+                    symbol,
+                    _HISTORICAL_STORE_DEFAULT_LOOKBACK_DAYS,
+                    lambda: self.historical_store.get_bars(symbol),
+                )
+            else:
+                bars_df = self.historical_store.get_bars(symbol)
+        except Exception as exc:  # noqa: BLE001 -- dead-letter: falls through to NaN excursion
+            logger.warning(
+                "HistoricalStore.get_bars(%s) failed for retrospective excursion: %s",
+                symbol, exc,
+            )
+            return None
+        if bars_df is None or bars_df.empty:
+            return None
+        return bars_df
+
+    def _prefetch_symbol_bars(self, symbols: list[str]) -> dict[str, Any]:
+        """``{symbol: bars or None}`` for each symbol, fetched on a small
+        thread pool: a cold symbol's store read can fall through to a live
+        vendor fetch, and doing those one after another made the batch's
+        wall time the sum of them. ``_fetch_symbol_bars`` never raises, and
+        the vendor clients keep their own shared per-host throttle."""
+        if len(symbols) <= 1:
+            return {sym: self._fetch_symbol_bars(sym) for sym in symbols}
+        from concurrent.futures import ThreadPoolExecutor
+
+        workers = min(_BAR_PREFETCH_WORKERS, len(symbols))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="retro-bars") as pool:
+            fetched = list(pool.map(self._fetch_symbol_bars, symbols))
+        return dict(zip(symbols, fetched))
 
     @staticmethod
     def _row_to_closed_trade_dict(row: Any) -> dict[str, Any]:
@@ -247,6 +316,9 @@ class RetrospectiveComposer:
         self,
         closed_trade: dict[str, Any],
         data_provider: Any | None = None,
+        *,
+        bars_by_symbol: dict[str, Any] | None = None,
+        iso_store: Any | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Construct an isolated in-memory TransactionsStore containing strictly the
         single trade being evaluated, and invoke evaluate_portfolio() against it
@@ -266,6 +338,13 @@ class RetrospectiveComposer:
         throwaway single-trade store instead of the real one, and a
         non-LIFO patch exit could leave the module permanently pointed at a
         stale mock. See docs/known_issues for the incident.
+
+        Batch reuse (``compose_retrospectives_batch``): ``bars_by_symbol`` is
+        the batch's one prefetch per distinct symbol (``None`` value = no
+        bars), used instead of a per-trade ``get_bars``; ``iso_store`` is one
+        in-memory store for the whole batch, emptied before each trade so it
+        still holds strictly the trade being evaluated. Both default to the
+        per-trade behavior.
         Returns: (excursion_record, bars_available)
         """
         symbol = str(closed_trade.get("symbol") or "").strip().upper()
@@ -321,7 +400,10 @@ class RetrospectiveComposer:
             # unavailable" record below, instead of propagating as an
             # uncaught 500.
             from transactions_store import TransactionsStore
-            iso_store = TransactionsStore(db_url="sqlite:///:memory:")
+            if iso_store is not None and not _empty_iso_store(iso_store):
+                iso_store = None
+            if iso_store is None:
+                iso_store = TransactionsStore(db_url="sqlite:///:memory:")
             t_id = iso_store.record_trade(
                 symbol=symbol,
                 side=side,
@@ -351,15 +433,14 @@ class RetrospectiveComposer:
             # already uses (`data_provider=ctx.tech_raw`).
             resolved_data_provider = data_provider
             if resolved_data_provider is None and self.historical_store is not None:
-                try:
-                    bars_df = self.historical_store.get_bars(symbol)
-                    if bars_df is not None and not bars_df.empty:
-                        resolved_data_provider = {symbol: bars_df}
-                except Exception as exc:  # noqa: BLE001 -- dead-letter: falls through to NaN excursion
-                    logger.warning(
-                        "HistoricalStore.get_bars(%s) failed for retrospective excursion: %s",
-                        symbol, exc,
-                    )
+                if bars_by_symbol is not None and symbol in bars_by_symbol:
+                    bars_df = bars_by_symbol[symbol]
+                    # Each trade gets its own copy of the shared prefetch.
+                    bars_df = bars_df.copy() if bars_df is not None else None
+                else:
+                    bars_df = self._fetch_symbol_bars(symbol)
+                if bars_df is not None:
+                    resolved_data_provider = {symbol: bars_df}
 
             eval_df = self.evaluation_engine.evaluate_portfolio(
                 test_df, data_provider=resolved_data_provider, transactions_store=iso_store
@@ -417,8 +498,15 @@ class RetrospectiveComposer:
         paper_store: Any | None = None,
         transactions_store: Any | None = None,
         calibration_df: Any = _CALIBRATION_UNSET,
+        *,
+        _bars_by_symbol: dict[str, Any] | None = None,
+        _iso_store: Any | None = None,
     ) -> dict[str, Any] | None:
         """Compose a complete retrospective record for a single closed trade.
+
+        ``_bars_by_symbol`` / ``_iso_store`` are the batch path's shared
+        per-symbol bar prefetch and in-memory evaluation store (see
+        ``_evaluate_trade_excursion``); a single-trade call leaves them unset.
 
         ``calibration_df``: an optional PRECOMPUTED ``calibration_curve()``
         result. Left at its default sentinel, this method computes its own
@@ -573,7 +661,10 @@ class RetrospectiveComposer:
         # consumers), it just no longer blocks excursion evaluation.
         bridge_status = closed_trade.get("bridge_status") or "not_attempted"
         excursion_record, bars_available = self._evaluate_trade_excursion(
-            closed_trade, data_provider=data_provider
+            closed_trade,
+            data_provider=data_provider,
+            bars_by_symbol=_bars_by_symbol,
+            iso_store=_iso_store,
         )
 
         # 4. Calibration Curve Mapping
@@ -795,6 +886,30 @@ class RetrospectiveComposer:
             logger.warning("compose_retrospectives_batch: calibration_curve precompute failed: %s", exc)
             calibration_df = _CALIBRATION_UNSET
 
+        # Fetch hold-period bars ONCE per distinct symbol instead of once per
+        # trade (an N+1: every trade of a symbol asked the store for the same
+        # frame -- get_bars(symbol) takes no per-trade date range, so one
+        # fetch per symbol is exactly what each trade got before). A symbol
+        # missing from this map (e.g. a trade whose store row carries a
+        # different symbol) falls back to its own per-trade fetch.
+        bars_by_symbol: dict[str, Any] | None = None
+        if data_provider is None and self.historical_store is not None:
+            symbols = list(dict.fromkeys(
+                str(t.get("symbol") or "").strip().upper() for t in trades
+            ))
+            bars_by_symbol = self._prefetch_symbol_bars(symbols)
+
+        # One in-memory evaluation store for the whole batch (emptied before
+        # each trade) instead of a fresh engine + schema per trade. A
+        # construction failure leaves each trade building its own, as before.
+        iso_store = None
+        try:
+            from transactions_store import TransactionsStore
+            iso_store = TransactionsStore(db_url="sqlite:///:memory:")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("compose_retrospectives_batch: shared isolated store unavailable: %s", exc)
+            iso_store = None
+
         results = []
         for t in trades:
             t_id = t.get("trade_id")
@@ -805,6 +920,8 @@ class RetrospectiveComposer:
                     paper_store=target_paper_store,
                     transactions_store=transactions_store,
                     calibration_df=calibration_df,
+                    _bars_by_symbol=bars_by_symbol,
+                    _iso_store=iso_store,
                 )
                 if composed is not None:
                     results.append(composed)

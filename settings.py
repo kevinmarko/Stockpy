@@ -961,6 +961,20 @@ class Settings(BaseSettings):
             "single-cycle companion to that gate."
         ),
     )
+    # Read-only bar frames the API processes (metrics_api, data_api, the
+    # retrospective composer) fetch through HistoricalStore(readonly=True),
+    # which live-tops-up on every call once a session has elapsed but never
+    # writes. shared/api_bar_cache.py keeps each (symbol, lookback, ET date)
+    # frame for this long. 0 disables the cache.
+    API_BAR_CACHE_TTL_SECONDS: int = Field(
+        default=900,
+        ge=0,
+        description=(
+            "TTL in seconds of the API processes' in-memory read-only bar cache "
+            "(shared/api_bar_cache.py), keyed by symbol, lookback and ET date; "
+            "empty, failed and stale frames are never cached. 0 disables it."
+        ),
+    )
     MARKET_DATA_LATENCY_TRACKING_ENABLED: bool = Field(
         default=False,
         description=(
@@ -1099,6 +1113,20 @@ class Settings(BaseSettings):
     FUNDAMENTALS_NEG_CACHE_TTL_SECONDS: int = Field(
         default=900,
         description="In-process NEGATIVE (empty) fundamentals cache TTL in seconds (default 15 min).",
+    )
+    # TTL for the slow-moving FMP fundamentals endpoints (/profile,
+    # /shares-float, /dividends), cached separately (memory + disk) by
+    # data/market_data.py::FMPProvider so a quote/TTM refresh does not refetch
+    # them. Each symbol's TTL gets the same deterministic -50%..0 jitter as
+    # FUNDAMENTALS_CACHE_TTL_SECONDS. 0 disables the static cache.
+    FUNDAMENTALS_STATIC_TTL_SECONDS: int = Field(
+        default=86_400,
+        ge=0,
+        description=(
+            "Cache TTL in seconds for the slow-moving FMP fundamentals endpoints "
+            "(profile, shares-float, dividends); default 24 h. 0 disables the "
+            "static cache (memory and disk): every call fetches from FMP."
+        ),
     )
     BETA_LOOKBACK_DAYS: int = Field(
         default=504,
@@ -1528,8 +1556,10 @@ class Settings(BaseSettings):
         ge=0.0,
         description=(
             "How long signals/news_catalyst.py keeps a symbol's fetched FMP "
-            "headline window before refetching all of it. Within this time "
-            "(and the same US/Eastern date) a cycle fetches only the newest "
+            "headline window before refetching all of it. Each symbol's "
+            "interval is jittered deterministically to 0.5-1.0x this value "
+            "so the universe does not refresh in one cycle. Within it a "
+            "cycle fetches only the newest "
             "pages until it reaches articles it already has, merges them "
             "into the cached window and trims it to the lookback. 0 disables "
             "the cache (every call is a full fetch)."
@@ -3762,8 +3792,11 @@ class Settings(BaseSettings):
         default=24.0,
         ge=0.0,
         description=(
-            "Overlap, in hours, behind each (symbol, source) high-water mark "
-            "-- the newest as_of already archived in sentiment_ingestion_audit "
+            "Overlap, in hours, behind each (symbol, source) fetch mark: "
+            "for GDELT the persisted fetched-through interval in "
+            "sentiment_fetch_coverage (gaps left by a truncated fetch are "
+            "re-requested); for other sources the newest as_of already "
+            "archived in sentiment_ingestion_audit "
             "-- when CompositeSentimentSource.fetch_all() narrows a source's "
             "fetch window. Each source is asked only for documents since "
             "max(lookback start, mark - this overlap), so a cycle re-fetches "

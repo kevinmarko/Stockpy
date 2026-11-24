@@ -36,6 +36,7 @@ import logging
 import math
 import os
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import numpy as np
@@ -1626,6 +1627,48 @@ class ProcessingStep(PipelineStep):
         _apply_trend_vol_columns(ctx.dashboard_df, trend_vol_indicators)
 
 
+def _pop_forecast_phase_timings(fe):
+    """``(engine_phases, tracker_timings)`` popped from a real engine and its
+    tracker; ``({}, {})`` otherwise. Never raises."""
+    phases: dict = {}
+    tracker_t: dict = {}
+    try:
+        from forecasting_engine import ForecastingEngine as _FE
+        from forecasting.forecast_tracker import ForecastTracker as _FT
+        if isinstance(fe, _FE):
+            phases = fe.pop_phase_timings() or {}
+            tracker = getattr(fe, "_tracker", None)
+            if isinstance(tracker, _FT):
+                tracker_t = tracker.pop_timings() or {}
+    except Exception as exc:  # noqa: BLE001 - measurement only
+        telemetry.debug("Forecast phase timings unavailable: %s", exc)
+    return phases, tracker_t
+
+
+def _log_forecast_phase_timings(fe, wall_s: float, workers: int) -> None:
+    """One INFO line per cycle: where ForecastingStep's time went (seconds
+    summed over worker threads; measurement only, never changes a result)."""
+    try:
+        phases, tracker_t = _pop_forecast_phase_timings(fe)
+        if not phases or not phases.get("symbols"):
+            return
+        sec = phases.get("seconds") or {}
+        telemetry.info(
+            "Forecasting phases (%d symbols, %d workers, step wall=%.2fs; seconds summed "
+            "over workers): total=%.2fs fits=%.2fs cnn_lstm=%.2fs prophet=%.2fs "
+            "monte_carlo=%.2fs garch_sigma=%.2fs tracker_read=%.2fs tracker_write=%.2fs "
+            "tracker_commit=%.2fs (%d commits) tracker_lock_wait=%.2fs (%d contended)",
+            int(phases.get("symbols", 0)), int(workers), float(wall_s),
+            sec.get("total", 0.0), sec.get("fits", 0.0), sec.get("cnn_lstm", 0.0),
+            sec.get("prophet", 0.0), sec.get("monte_carlo", 0.0), sec.get("garch_sigma", 0.0),
+            sec.get("tracker_read", 0.0), sec.get("tracker_write", 0.0),
+            float(tracker_t.get("commit_s", 0.0)), int(tracker_t.get("commits", 0)),
+            float(tracker_t.get("lock_wait_s", 0.0)), int(tracker_t.get("lock_contended", 0)),
+        )
+    except Exception as exc:  # noqa: BLE001 - logging only
+        telemetry.debug("Forecast phase timing log failed: %s", exc)
+
+
 class ForecastingStep(PipelineStep):
     """Executes multi-horizon forecasting."""
     name = "forecasting"
@@ -1724,12 +1767,23 @@ class ForecastingStep(PipelineStep):
                 precomputed_term_structure = ctx.context_extras.get(
                     "garch_term_structures", {}
                 ).get(ticker)
+                # No ledger batch around the call (review 2026-11-24): a
+                # per-symbol ForecastTracker.batch() held the tracker lock and
+                # an open SQLite write transaction from update_actuals through
+                # every horizon's compute, serializing the worker pool and
+                # rolling back scored actuals when a later horizon raised.
+                # Each ledger call commits on its own, as before; the
+                # tracker_commit timer in the phase line measures that cost.
                 forecasts = fe.generate_forecast(
                     row, price, history_series, history_df=history_df,
                     precomputed_garch_term_structure=precomputed_term_structure,
                     # Per call, not once per step: a cycle abandoned mid-loop
                     # stops persisting from the next symbol on.
                     persist=persist_forecasts and not is_cycle_abandoned(ctx),
+                    # The cycle's store-served bars stand in for the
+                    # tracker's own HistoricalStore read (only frames
+                    # data_engine tagged as store-served qualify).
+                    cycle_bars=history_df,
                 )
                 if ctx.progress is not None:
                     ctx.progress.advance_symbol(f"Forecasting: {ticker}")
@@ -1809,12 +1863,19 @@ class ForecastingStep(PipelineStep):
 
         workers = max(1, int(getattr(settings, "FORECAST_MAX_CONCURRENCY", 8)))
         rows = ctx.dashboard_df.to_dict('records')
+        # Drop timings left over from callers outside this step, so the
+        # per-cycle line below covers this step only.
+        _pop_forecast_phase_timings(fe)
+        _step_t0 = time.perf_counter()
         if workers == 1 or len(rows) <= 1:
             pairs = [_forecast_one(r) for r in rows]
         else:
             with ThreadPoolExecutor(max_workers=min(workers, len(rows))) as pool:
                 pairs = list(pool.map(_forecast_one, rows))
         forecast_results = {tk: fc for tk, fc in pairs if fc is not None}
+        _log_forecast_phase_timings(
+            fe, time.perf_counter() - _step_t0, min(workers, max(1, len(rows))),
+        )
 
         # Forecasting rebuild F2: one aggregated line per cycle for the safety
         # guards (per-drop detail is at DEBUG inside the engine).

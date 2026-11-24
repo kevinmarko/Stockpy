@@ -1340,3 +1340,29 @@ def test_default_mode_keeps_live_quotes(monkeypatch, tmp_path):
 
     ps.build_sync_report(_FakeSnapshot(positions=held))
     assert provider.quote_calls == ["AAPL"]
+
+
+def test_async_sync_now_persists_off_the_event_loop(monkeypatch):
+    """Review follow-up (2026-11-24): the cache and .env writes run in a
+    worker thread, not on the event loop the API handlers share."""
+    import threading
+
+    from data import portfolio_sync as ps
+
+    report = object()
+    monkeypatch.setattr(ps, "build_sync_report", lambda *a, **k: report)
+    seen = {}
+
+    def _persist(rep, persist):
+        seen["thread"] = threading.current_thread()
+        seen["args"] = (rep, persist)
+
+    monkeypatch.setattr(ps, "_persist_sync_report", _persist)
+
+    async def _run():
+        seen["loop_thread"] = threading.current_thread()
+        return await ps.async_sync_now(None, persist_default_tickers=True)
+
+    assert asyncio.run(_run()) is report
+    assert seen["args"] == (report, True)
+    assert seen["thread"] is not seen["loop_thread"]

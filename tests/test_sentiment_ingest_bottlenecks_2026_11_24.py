@@ -227,6 +227,352 @@ class TestHighWaterMarkStoreRead:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Fetch coverage (fetched-through marker) for reports_coverage sources
+# ─────────────────────────────────────────────────────────────────────────────
+
+class _RangeSource(SentimentSource):
+    """Coverage-reporting fake. ``script`` is a list of callables
+    ``(since, until) -> (docs, reached)``; the last one repeats."""
+
+    name = "rangefake"
+    reports_coverage = True
+
+    def __init__(self, script=None) -> None:
+        self.calls: List[tuple] = []
+        self.fetch_calls: List[tuple] = []
+        self.script = script or [lambda since, until: ([], since)]
+
+    def fetch(self, symbol, since):
+        self.fetch_calls.append((symbol, since))
+        return []
+
+    def fetch_range(self, symbol, since, until):
+        self.calls.append((symbol, since, until))
+        step = self.script[min(len(self.calls) - 1, len(self.script) - 1)]
+        return step(since, until)
+
+
+@pytest.fixture
+def coverage_settings(monkeypatch):
+    monkeypatch.setattr(settings, "SENTIMENT_INGESTION_LOOKBACK_DAYS", 90)
+    monkeypatch.setattr(settings, "SENTIMENT_INGESTION_HWM_OVERLAP_HOURS", 24.0)
+    monkeypatch.setattr(settings, "SENTIMENT_AUDIT_ENABLED", True)
+    monkeypatch.setattr(settings, "SENTIMENT_MAX_DOCUMENTS_PER_CYCLE", 10_000)
+    monkeypatch.setattr(settings, "SENTIMENT_INGESTION_MAX_SECONDS_PER_CYCLE", 10_000.0)
+    return settings
+
+
+def _stored_coverage():
+    from data.historical_store import HistoricalStore
+
+    return HistoricalStore().get_sentiment_fetch_coverage()
+
+
+def _near(a: datetime, b: datetime, seconds: float = 5.0) -> bool:
+    return abs((a - b).total_seconds()) < seconds
+
+
+def _cycle(src) -> CompositeSentimentSource:
+    """A fresh composite (a daemon restart: no in-memory state) with one cycle open."""
+    composite = CompositeSentimentSource(sources={src.name: src})
+    composite.reset_cycle()
+    return composite
+
+
+class TestFetchCoverageComposite:
+    def test_complete_empty_fetch_advances_coverage_for_a_quiet_symbol(self, coverage_settings):
+        src = _RangeSource()
+        before = datetime.now(timezone.utc)
+        _cycle(src).fetch_and_archive("QUIET")
+        [(_, since1, until1)] = src.calls
+        assert _near(since1, before - timedelta(days=90))
+        lo, hi = _stored_coverage()[("QUIET", "rangefake")]
+        assert lo == since1 and hi == until1
+
+        # Next cycle, new instance: only the overlap is requested, once.
+        src.calls.clear()
+        _cycle(src).fetch_and_archive("QUIET")
+        [(_, since2, until2)] = src.calls
+        assert since2 == hi - timedelta(hours=24)
+        lo2, hi2 = _stored_coverage()[("QUIET", "rangefake")]
+        assert lo2 == lo and hi2 == until2
+
+    def test_nothing_completed_does_not_advance(self, coverage_settings):
+        src = _RangeSource()
+        _cycle(src).fetch_and_archive("AAPL")
+        stored = _stored_coverage()[("AAPL", "rangefake")]
+        src.script = [lambda since, until: ([], None)]
+        _cycle(src).fetch_and_archive("AAPL")
+        assert _stored_coverage()[("AAPL", "rangefake")] == stored
+
+    def test_truncated_first_fetch_stores_only_the_covered_part_then_fills_the_gap(
+        self, coverage_settings,
+    ):
+        # Cycle 1: newest-first walk cut off 20 days back.
+        src = _RangeSource([lambda since, until: ([], until - timedelta(days=20))])
+        _cycle(src).fetch_and_archive("AAPL")
+        lo, hi = _stored_coverage()[("AAPL", "rangefake")]
+        assert lo == hi - timedelta(days=20)
+
+        # Cycle 2 (restart): the newest overlap first, then the older gap
+        # [lookback, lo + overlap] that cycle 1 never reached.
+        src.calls.clear()
+        src.script = [lambda since, until: ([], since)]
+        before = datetime.now(timezone.utc)
+        _cycle(src).fetch_and_archive("AAPL")
+        assert len(src.calls) == 2
+        (_, s1, _u1), (_, s2, u2) = src.calls
+        assert s1 == hi - timedelta(hours=24)
+        assert _near(s2, before - timedelta(days=90))
+        assert u2 == lo + timedelta(hours=24)
+        lo2, _hi2 = _stored_coverage()[("AAPL", "rangefake")]
+        assert lo2 == s2
+
+    def test_truncated_newest_part_keeps_the_newer_interval_not_the_gap(
+        self, coverage_settings,
+    ):
+        src = _RangeSource()
+        _cycle(src).fetch_and_archive("AAPL")
+        old_lo, old_hi = _stored_coverage()[("AAPL", "rangefake")]
+        # Pretend the record is 30 days stale, then a cut-short newest walk.
+        from data.historical_store import HistoricalStore
+
+        stale_hi = old_hi - timedelta(days=30)
+        HistoricalStore().save_sentiment_fetch_coverage("AAPL", "rangefake", old_lo, stale_hi)
+        src.calls.clear()
+        src.script = [lambda since, until: ([], until - timedelta(days=7))]
+        _cycle(src).fetch_and_archive("AAPL")
+        [(_, s1, u1)] = src.calls  # no older-gap call: the walk did not join
+        assert s1 == stale_hi - timedelta(hours=24)
+        lo, hi = _stored_coverage()[("AAPL", "rangefake")]
+        assert (lo, hi) == (u1 - timedelta(days=7), u1)
+
+        # Next cycle re-requests everything older than the kept interval.
+        src.calls.clear()
+        src.script = [lambda since, until: ([], since)]
+        _cycle(src).fetch_and_archive("AAPL")
+        assert len(src.calls) == 2
+        assert src.calls[1][2] == lo + timedelta(hours=24)
+
+    def test_explicit_since_bypasses_coverage_and_writes_none(self, coverage_settings, monkeypatch):
+        src = _RangeSource()
+        _cycle(src).fetch_and_archive("AAPL")
+        stored = _stored_coverage()
+        src.calls.clear()
+        explicit = datetime(2026, 7, 1, tzinfo=timezone.utc)
+        with patch(
+            "data.historical_store.HistoricalStore.get_sentiment_fetch_coverage",
+            side_effect=AssertionError("coverage must not be read"),
+        ) as reader, patch(
+            "data.historical_store.HistoricalStore.save_sentiment_fetch_coverage",
+            side_effect=AssertionError("coverage must not be written"),
+        ) as writer:
+            _cycle(src).fetch_and_archive("AAPL", since=explicit)
+        assert src.calls == []
+        assert src.fetch_calls == [("AAPL", explicit)]
+        reader.assert_not_called()
+        writer.assert_not_called()
+        assert _stored_coverage() == stored
+
+    def test_archive_failure_does_not_advance(self, coverage_settings, monkeypatch):
+        doc = ss.SentimentDocument(
+            as_of=datetime.now(timezone.utc) - timedelta(hours=1), symbol="AAPL",
+            source_name="rangefake", text_content="headline", raw_sentiment_score=0.1,
+        )
+        src = _RangeSource([lambda since, until: ([doc], since)])
+        monkeypatch.setattr(
+            "data.historical_store.HistoricalStore.save_sentiment_documents",
+            lambda self, rows: False,
+        )
+        monkeypatch.setattr(
+            "signals.credibility.score_documents",
+            lambda docs, remaining_seconds=None: [MagicMock(
+                s_authority=None, s_humanity=None, s_verification=None,
+                credibility_weight=1.0, is_bot=False, verification_method="placeholder",
+            ) for _ in docs],
+        )
+        _cycle(src).fetch_and_archive("AAPL")
+        assert ("AAPL", "rangefake") not in _stored_coverage()
+
+    def test_audit_disabled_writes_no_coverage(self, coverage_settings, monkeypatch):
+        monkeypatch.setattr(settings, "SENTIMENT_AUDIT_ENABLED", False)
+        src = _RangeSource()
+        _cycle(src).fetch_and_archive("AAPL")
+        assert _stored_coverage() == {}
+
+    def test_fetch_all_alone_never_writes_coverage(self, coverage_settings):
+        src = _RangeSource()
+        _cycle(src).fetch_all("AAPL")
+        assert _stored_coverage() == {}
+
+    def test_coverage_read_failure_falls_back_to_full_lookback(
+        self, coverage_settings, monkeypatch,
+    ):
+        def _boom(self):
+            raise RuntimeError("db locked")
+
+        monkeypatch.setattr(
+            "data.historical_store.HistoricalStore.get_sentiment_fetch_coverage", _boom,
+        )
+        src = _RangeSource()
+        before = datetime.now(timezone.utc)
+        _cycle(src).fetch_all("AAPL")
+        assert _near(src.calls[0][1], before - timedelta(days=90))
+
+    def test_future_record_is_ignored(self, coverage_settings):
+        from data.historical_store import HistoricalStore
+
+        now = datetime.now(timezone.utc)
+        HistoricalStore().save_sentiment_fetch_coverage(
+            "AAPL", "rangefake", now - timedelta(days=1), now + timedelta(days=2),
+        )
+        src = _RangeSource()
+        _cycle(src).fetch_all("AAPL")
+        assert _near(src.calls[0][1], now - timedelta(days=90))
+
+    def test_non_coverage_sources_keep_the_document_mark(self, coverage_settings, monkeypatch):
+        mark = datetime.now(timezone.utc) - timedelta(hours=2)
+        composite, src, _ = _composite_with_marks(monkeypatch, {("AAPL", "fake"): mark})
+        composite.fetch_and_archive("AAPL")
+        assert src.calls[0][1] == mark - timedelta(hours=24)
+        assert _stored_coverage() == {}
+
+
+class TestFetchCoverageStore:
+    def test_roundtrip_is_utc_and_upserts(self, tmp_path):
+        from data.historical_store import HistoricalStore
+
+        store = HistoricalStore(db_path=str(tmp_path / "cov.db"))
+        et = timezone(timedelta(hours=-5))
+        lo = datetime(2026, 11, 1, 9, 0, tzinfo=et)
+        hi = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+        assert store.save_sentiment_fetch_coverage("aapl", "gdelt", lo, hi) is True
+        got = store.get_sentiment_fetch_coverage()[("AAPL", "gdelt")]
+        assert got == (lo, hi) and all(v.tzinfo is not None for v in got)
+        assert store.save_sentiment_fetch_coverage("AAPL", "gdelt", lo, hi + timedelta(hours=1))
+        assert store.get_sentiment_fetch_coverage()[("AAPL", "gdelt")][1] == hi + timedelta(hours=1)
+
+    def test_refuses_naive_or_inverted_bounds(self, tmp_path):
+        from data.historical_store import HistoricalStore
+
+        store = HistoricalStore(db_path=str(tmp_path / "cov.db"))
+        now = datetime.now(timezone.utc)
+        assert store.save_sentiment_fetch_coverage("A", "gdelt", now, now - timedelta(1)) is False
+        assert store.save_sentiment_fetch_coverage(
+            "A", "gdelt", datetime(2026, 1, 1), now,
+        ) is False
+        assert store.get_sentiment_fetch_coverage() == {}
+
+    def test_empty_table_returns_empty(self, tmp_path):
+        from data.historical_store import HistoricalStore
+
+        assert HistoricalStore(db_path=str(tmp_path / "e.db")).get_sentiment_fetch_coverage() == {}
+
+
+def _window_bounds(get_mock):
+    fmt = "%Y%m%d%H%M%S"
+    return [
+        (
+            datetime.strptime(c.kwargs["params"]["startdatetime"], fmt).replace(tzinfo=timezone.utc),
+            datetime.strptime(c.kwargs["params"]["enddatetime"], fmt).replace(tzinfo=timezone.utc),
+        )
+        for c in get_mock.call_args_list
+    ]
+
+
+class TestGDELTFetchRangeCoverage:
+    def test_complete_empty_walk_reports_since(self, clock, limiter_settings):
+        now = datetime.now(timezone.utc)
+        since = now - timedelta(days=20)
+        with patch("data.sentiment_sources.requests.get", return_value=_resp(200)):
+            docs, reached = GDELTSource().fetch_range("AAPL", since, now)
+        assert docs == [] and reached == since
+
+    def test_range_older_than_gdelt_reach_is_complete_without_requests(
+        self, clock, limiter_settings,
+    ):
+        now = datetime.now(timezone.utc)
+        since, until = now - timedelta(days=300), now - timedelta(days=200)
+        with patch("data.sentiment_sources.requests.get") as get:
+            _, reached = GDELTSource().fetch_range("AAPL", since, until)
+        get.assert_not_called()
+        assert reached == since
+
+    def test_cooldown_cut_reports_the_last_contiguous_window_start(
+        self, clock, limiter_settings, monkeypatch,
+    ):
+        monkeypatch.setattr(settings, "GDELT_MAX_RETRIES", 0)
+        now = datetime.now(timezone.utc)
+        responses = [_resp(200), _resp(200)] + [_resp(429)] * 10
+        with patch("data.sentiment_sources.requests.get", side_effect=responses) as get:
+            _, reached = GDELTSource().fetch_range("AAPL", now - timedelta(days=60), now)
+        windows = _window_bounds(get)
+        # Start of the 2nd (last completed) window; the request string is
+        # second-resolution, so compare within a second.
+        assert _near(reached, windows[1][0], 1.0)
+        assert reached > now - timedelta(days=60)
+
+    def test_nothing_completed_reports_none(self, clock, limiter_settings):
+        src = GDELTSource()
+        src.deadline = clock.now + 3.0
+        now = datetime.now(timezone.utc)
+        with patch("data.sentiment_sources.requests.get", return_value=_resp(429)):
+            docs, reached = src.fetch_range("AAPL", now - timedelta(days=20), now)
+        assert docs == [] and reached is None
+
+    def test_failed_middle_window_stops_coverage_but_later_windows_still_fetch(
+        self, clock, limiter_settings,
+    ):
+        now = datetime.now(timezone.utc)
+        bad = _resp(200)
+        bad.json.side_effect = ValueError("not json")
+        with patch(
+            "data.sentiment_sources.requests.get", side_effect=[_resp(200), bad, _resp(200)],
+        ) as get:
+            _, reached = GDELTSource().fetch_range("AAPL", now - timedelta(days=20), now)
+        windows = _window_bounds(get)
+        assert len(windows) == 3
+        assert _near(reached, windows[0][0], 1.0)  # only the first window is claimed
+
+
+class TestGDELTCoverageEndToEnd:
+    def test_truncated_cycle_leaves_the_gap_for_the_next_cycle(
+        self, clock, limiter_settings, coverage_settings, monkeypatch,
+    ):
+        monkeypatch.setattr(settings, "GDELT_MAX_RETRIES", 0)
+        gdelt = GDELTSource()
+        # Cycle 1: three windows answer, then GDELT 429s into the cooldown.
+        responses = [_resp(200)] * 3 + [_resp(429)] * 10
+        with patch("data.sentiment_sources.requests.get", side_effect=responses) as get:
+            _cycle(gdelt).fetch_and_archive("AAPL")
+        first_windows = _window_bounds(get)
+        lo, hi = _stored_coverage()[("AAPL", "gdelt")]
+        assert _near(lo, first_windows[2][0], 1.0)  # 21 days back, not "now"
+        assert lo > hi - timedelta(days=90)
+
+        # Cycle 2 after a restart (new composite, limiter reset): GDELT
+        # serves again. The newest overlap is fetched, then every window
+        # older than ``lo`` that cycle 1 skipped.
+        reset_gdelt_rate_limiter()
+        with patch("data.sentiment_sources.requests.get", return_value=_resp(200)) as get:
+            _cycle(gdelt).fetch_and_archive("AAPL")
+        second = _window_bounds(get)
+        assert second[0][1] >= hi - timedelta(seconds=1)  # newest window first
+        assert _near(second[0][0], hi - timedelta(hours=24), 1.0)
+        older = second[1:]
+        assert older, "the gap below cycle 1's coverage must be re-requested"
+        assert _near(older[0][1], lo + timedelta(hours=24), 1.0)  # lo + overlap
+        assert min(w[0] for w in older) < lo - timedelta(days=60)
+        lo2, _ = _stored_coverage()[("AAPL", "gdelt")]
+        assert lo2 < lo - timedelta(days=60)
+
+        # Cycle 3: fully covered -> one overlap window only.
+        with patch("data.sentiment_sources.requests.get", return_value=_resp(200)) as get:
+            _cycle(gdelt).fetch_and_archive("AAPL")
+        assert get.call_count == 1
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # GDELT windows, deadline, timeout, breaker
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -465,3 +811,87 @@ class TestSectorHeatCache:
         reset_sector_heat_cache()
         compute_sector_heat_factors(["Energy"], now=_NOW)
         assert fake_volume.fetch_daily_counts.call_count == 2
+
+
+# ---------------------------------------------------------------------------
+# FMP news fetch coverage (review follow-up, 2026-11-24)
+# ---------------------------------------------------------------------------
+
+
+class TestFMPNewsFetchCoverage:
+    """``FMPNewsSource`` reports how much of ``[since, until]`` it fetched, so
+    a pagination run cut short leaves a re-fetchable gap instead of being
+    skipped by the newest-archived-document mark."""
+
+    @pytest.fixture
+    def enabled(self, monkeypatch):
+        monkeypatch.setattr(settings, "FMP_NEWS_ENABLED", True)
+        monkeypatch.setattr(settings, "FMP_API_KEY", "test-key")
+        monkeypatch.setattr(settings, "FINBERT_ENABLED", False)
+        monkeypatch.setattr(settings, "HISTORICAL_STORE_ENABLED", False)
+        monkeypatch.setattr(settings, "NEWS_LOOKBACK_DAYS", 0)
+        monkeypatch.setattr(settings, "FMP_NEWS_PAGE_LIMIT", 2)
+        monkeypatch.setattr(settings, "FMP_NEWS_MAX_PAGES", 2)
+
+    @staticmethod
+    def _art(ts: datetime, title: str) -> dict:
+        # publishedDate is naive US-Eastern; 5 h offset is fine for ordering.
+        return {"publishedDate": ts.strftime("%Y-%m-%d %H:%M:%S"), "title": title}
+
+    @staticmethod
+    def _score(headlines, pipeline=None, **_kw):
+        return [{"positive": 0.5, "neutral": 0.4, "negative": 0.1} for _ in headlines]
+
+    def test_reports_coverage_flag(self):
+        assert ss.FMPNewsSource.reports_coverage is True
+
+    def test_short_page_covers_whole_range(self, enabled):
+        now = datetime.now(timezone.utc)
+        since = now - timedelta(days=5)
+        page = [self._art(now - timedelta(days=1), "a")]
+        with patch("data.fmp_client.stock_news", return_value=page), \
+                patch("signals.news_catalyst.score_headlines", side_effect=self._score):
+            docs, reached = ss.FMPNewsSource().fetch_range("AAPL", since, now)
+        assert len(docs) == 1
+        assert reached == since
+
+    def test_page_cap_reports_oldest_article_reached(self, enabled):
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        since = now - timedelta(days=30)
+        pages = [
+            [self._art(now - timedelta(days=1), "a"), self._art(now - timedelta(days=2), "b")],
+            [self._art(now - timedelta(days=3), "c"), self._art(now - timedelta(days=4), "d")],
+        ]
+        with patch("data.fmp_client.stock_news", side_effect=pages), \
+                patch("signals.news_catalyst.score_headlines", side_effect=self._score):
+            docs, reached = ss.FMPNewsSource().fetch_range("AAPL", since, now)
+        assert len(docs) == 4
+        assert reached is not None
+        # Not the whole range: the walk stopped around the 4-day-old article.
+        assert since < reached < now - timedelta(days=3)
+
+    def test_first_page_failure_claims_nothing(self, enabled):
+        from data.fmp_client import FMPUnavailable
+
+        now = datetime.now(timezone.utc)
+        with patch("data.fmp_client.stock_news", side_effect=FMPUnavailable("down")):
+            docs, reached = ss.FMPNewsSource().fetch_range("AAPL", now - timedelta(days=5), now)
+        assert docs == [] and reached is None
+
+    def test_disabled_claims_nothing(self, monkeypatch):
+        monkeypatch.setattr(settings, "FMP_NEWS_ENABLED", False)
+        now = datetime.now(timezone.utc)
+        assert ss.FMPNewsSource().fetch_range("AAPL", now - timedelta(days=1), now) == ([], None)
+
+    def test_range_older_than_news_window_counts_as_covered(self, enabled, monkeypatch):
+        """Like GDELT's floor: the plan serves nothing older than
+        NEWS_LOOKBACK_DAYS, so that part needs no fetch and no re-try."""
+        monkeypatch.setattr(settings, "NEWS_LOOKBACK_DAYS", 7)
+        now = datetime.now(timezone.utc)
+        since = now - timedelta(days=400)
+        with patch("data.fmp_client.stock_news") as news:
+            docs, reached = ss.FMPNewsSource().fetch_range(
+                "AAPL", since, now - timedelta(days=30),
+            )
+        news.assert_not_called()
+        assert docs == [] and reached == since

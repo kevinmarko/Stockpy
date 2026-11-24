@@ -28,6 +28,15 @@ from settings import settings
 from pilots import observability as obs
 
 
+@pytest.fixture(autouse=True)
+def _reset_observability_summary_cache():
+    """observability_summary caches its whole payload for 10 s; one test's
+    payload must never answer another's."""
+    obs.reset_observability_summary_cache()
+    yield
+    obs.reset_observability_summary_cache()
+
+
 def _iso(dt: datetime) -> str:
     return dt.isoformat()
 
@@ -1650,6 +1659,10 @@ class TestForecastSectionCache:
     several full scans of forecast_errors) for a short TTL."""
 
     def _patch(self, monkeypatch, reason=None):
+        # These tests count the inner forecast-section builds, so the outer
+        # 10 s whole-payload cache (covered in
+        # tests/test_api_bottlenecks_2026_11_24.py) is switched off here.
+        monkeypatch.setattr(obs, "_SUMMARY_TTL_SECONDS", 0.0)
         calls = {"portfolio": 0, "by_symbol": 0}
 
         def _portfolio(h):

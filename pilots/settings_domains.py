@@ -80,6 +80,8 @@ _OVERRIDE_DOMAINS: Dict[str, str] = {
     "FUNDAMENTALS_REFRESH_DAYS": "Market Data/DB",
     "FUNDAMENTALS_CACHE_TTL_SECONDS": "Market Data/DB",
     "FUNDAMENTALS_NEG_CACHE_TTL_SECONDS": "Market Data/DB",
+    "FUNDAMENTALS_STATIC_TTL_SECONDS": "Market Data/DB",
+    "API_BAR_CACHE_TTL_SECONDS": "Market Data/DB",
     "MACRO_REFRESH_HOURS": "Market Data/DB",
     "BARS_BACKFILL_DAYS": "Market Data/DB",
     "DATA_FETCH_TASK_TIMEOUT_SECONDS": "Market Data/DB",
@@ -107,6 +109,7 @@ _OVERRIDE_DOMAINS: Dict[str, str] = {
     "SECTOR_HEAT_ENABLED": "Sentiment/News/Attention",
     "SECTOR_HEAT_SMOOTHING_SIGMA": "Sentiment/News/Attention",
     "SECTOR_HEAT_LOOKBACK_DAYS": "Sentiment/News/Attention",
+    "SECTOR_HEAT_CACHE_TTL_SECONDS": "Sentiment/News/Attention",
 
     # AI / LLM / RAG
     "RATIONALE_VERBOSITY": "AI/LLM/RAG",

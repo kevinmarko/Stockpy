@@ -59,6 +59,7 @@ from signals.base import SignalContext, SignalModule
 from dto_models import FundamentalDataDTO, MacroEconomicDTO, MarketBarDTO
 from pilots.scoring import load_snapshot, _coerce_float
 from pilots.symbols import find_signal
+from shared.api_bar_cache import get_bars_cached
 import engine.advisory
 from strategy_engine import StrategyEngine
 
@@ -101,8 +102,16 @@ def _clean_nan(obj: Any) -> Any:
 def _fetch_bars(symbol: str, lookback_days: int) -> Optional[pd.DataFrame]:
     """HistoricalStore-routed bar fetch (provider top-up). None on failure/empty."""
     try:
-        store = HistoricalStore(readonly=True)
-        df = store.get_bars(symbol, lookback_days=lookback_days, provider=get_provider())
+        # Read-only frames are cached per (symbol, lookback, ET date) for
+        # settings.API_BAR_CACHE_TTL_SECONDS (shared/api_bar_cache.py); a
+        # readonly store would otherwise live-top-up on every request.
+        df = get_bars_cached(
+            symbol,
+            lookback_days,
+            lambda: HistoricalStore(readonly=True).get_bars(
+                symbol, lookback_days=lookback_days, provider=get_provider()
+            ),
+        )
         if df is None or df.empty:
             return None
         return df
@@ -198,6 +207,10 @@ def get_forecast(symbol: str) -> Dict[str, Any]:
     return _clean_nan(dict(result))
 
 
+async def _raise_async(exc: BaseException) -> Any:
+    raise exc
+
+
 @app.get("/metrics/sentiment/{symbol}", dependencies=[Depends(require_token)])
 async def get_sentiment(symbol: str) -> Dict[str, Any]:
     """Sentiment Dynamics for ``symbol`` — Antigravity Agent news sentiment
@@ -233,7 +246,8 @@ async def get_sentiment(symbol: str) -> Dict[str, Any]:
     fares.
     """
     symbol = symbol.upper()
-    bars = _fetch_bars(symbol, 252)
+    # _fetch_bars is sync DB + provider I/O: run it off the event loop.
+    bars = await asyncio.to_thread(_fetch_bars, symbol, 252)
     if bars is None:
         raise HTTPException(status_code=404, detail=f"No bar data available for {symbol}")
 
@@ -241,9 +255,31 @@ async def get_sentiment(symbol: str) -> Dict[str, Any]:
     returns = bars['Close'].pct_change().dropna()
     date = datetime.now()
 
+    # Start the news-catalyst thread first so it overlaps the GARCH fit.
+    catalyst_task = asyncio.ensure_future(
+        asyncio.to_thread(get_symbol_news_catalyst_details, symbol)
+    )
+
     engine = SentimentRiskEngine()
-    sentiment_task = engine.get_live_sentiment(symbol, date, returns)
-    catalyst_task = asyncio.to_thread(get_symbol_news_catalyst_details, symbol)
+    # get_live_sentiment runs the CPU-bound GJR-GARCH fit
+    # (compute_asymmetric_volatility) inline on the event loop. Fit it in a
+    # worker thread here and hand the finished result to this request's own
+    # engine instance, so the coroutine below only awaits the agent call. The
+    # result is the same fit on the same returns; a fit failure is still the
+    # engine's own honest (None, None, None).
+    fit_fn = getattr(engine, "compute_asymmetric_volatility", None)
+    if callable(fit_fn):
+        try:
+            garch_fit = await asyncio.to_thread(fit_fn, returns)
+        except Exception as exc:  # noqa: BLE001 - mirror the inline path: fail the sentiment half
+            garch_fit = exc
+        if isinstance(garch_fit, BaseException):
+            sentiment_task = _raise_async(garch_fit)
+        else:
+            engine.compute_asymmetric_volatility = lambda _returns, _fit=garch_fit: _fit
+            sentiment_task = engine.get_live_sentiment(symbol, date, returns)
+    else:
+        sentiment_task = engine.get_live_sentiment(symbol, date, returns)
 
     sentiment_result, catalyst_result = await asyncio.gather(
         sentiment_task, catalyst_task, return_exceptions=True

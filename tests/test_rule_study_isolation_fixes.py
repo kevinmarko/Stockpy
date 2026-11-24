@@ -72,7 +72,7 @@ def pipeline_spies(monkeypatch):
 
     def fake_forecast(self, row, current_price, history_series=None, history_df=None,
                       precomputed_garch_annual_vol=None, precomputed_garch_term_structure=None,
-                      *, persist=True):
+                      *, persist=True, cycle_bars=None):
         forecast_calls.append((row.get("Symbol"), persist))
         out = {"Target_Days": 30}
         for h, k in ((10, 1.01), (30, 1.03), (60, 1.05), (90, 1.07)):

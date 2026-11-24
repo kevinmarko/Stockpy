@@ -100,8 +100,10 @@ import math
 import sqlite3
 import statistics
 import threading
+import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Dict, Iterable, Mapping, Optional, Sequence, Tuple
+from typing import Dict, Iterable, Iterator, Mapping, Optional, Sequence, Tuple
 
 import pandas as pd
 
@@ -116,6 +118,11 @@ import pandas as pd
 from db_config import resolve_database_url
 
 logger = logging.getLogger(__name__)
+
+# DataFrame.attrs key data_engine sets on frames served by
+# HistoricalStore.get_bars_bulk (the store path). Only such frames may stand in
+# for update_actuals' own store read (_cycle_bars_for_window).
+CYCLE_BARS_FROM_STORE_ATTR = "cycle_bars_from_store"
 
 # Canonical model name constants used throughout the codebase.
 MODEL_ARIMA = "arima"
@@ -962,6 +969,61 @@ def _origin_is_unscorable(origin: Optional[float]) -> bool:
     return math.isfinite(o) and 0.0 < o < MIN_SCORABLE_ORIGIN_PRICE
 
 
+class _TimedRLock:
+    """Re-entrant lock that adds up the time callers spent WAITING for it.
+
+    Measurement only (2026-11-24 ForecastingStep bottleneck work): the
+    uncontended path is one non-blocking ``acquire``; only a contended
+    acquire is timed. Re-entrant because :meth:`ForecastTracker.batch` keeps
+    the lock across one symbol's writes while that same thread's read
+    methods take it again.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._stat_lock = threading.Lock()
+        self._wait_s = 0.0
+        self._contended = 0
+
+    def acquire(self) -> bool:
+        if self._lock.acquire(blocking=False):
+            return True
+        t0 = time.perf_counter()
+        self._lock.acquire()
+        waited = time.perf_counter() - t0
+        with self._stat_lock:
+            self._wait_s += waited
+            self._contended += 1
+        return True
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, *exc) -> None:
+        self.release()
+
+    def pop_wait(self) -> Tuple[float, int]:
+        """``(seconds waited, contended acquires)`` since the last pop."""
+        with self._stat_lock:
+            out = (self._wait_s, self._contended)
+            self._wait_s = 0.0
+            self._contended = 0
+        return out
+
+
+class _BatchState:
+    """Per-thread state of an open :meth:`ForecastTracker.batch`."""
+
+    __slots__ = ("depth", "holding")
+
+    def __init__(self) -> None:
+        self.depth = 0
+        self.holding = False
+
+
 class ForecastTracker:
     """Per-model RMSE-based forecast skill tracker backed by SQLite.
 
@@ -1078,8 +1140,16 @@ class ForecastTracker:
         # with ``check_same_thread=False`` and EVERY query is serialized by
         # ``self._lock``. sqlite serializes writes internally anyway, so the
         # lock adds no meaningful contention while guaranteeing correctness.
-        self._lock = threading.Lock()
+        #
+        # The lock is re-entrant and times contended waits (_TimedRLock) so
+        # batch() can hold it across one symbol's writes (2026-11-24).
+        self._lock = _TimedRLock()
         self._conn: Optional[sqlite3.Connection] = None
+        # batch(): per-thread state, plus measurement-only commit timings.
+        self._batch_local = threading.local()
+        self._timing_lock = threading.Lock()
+        self._commit_s = 0.0
+        self._commits = 0
         if not readonly:
             self._ensure_table()
 
@@ -1128,11 +1198,160 @@ class ForecastTracker:
         shared connection is long-lived, so a failed write must be rolled back
         explicitly to avoid leaving a dangling transaction. Never raises.
         """
+        if self._active_batch() is not None:
+            # Inside batch(): the failed call's own savepoint was already
+            # rolled back by _write_txn; rolling back the whole connection
+            # here would also discard the batch's earlier, successful calls.
+            return
         try:
-            if self._conn is not None:
-                self._conn.rollback()
+            # Under the lock: another thread's open batch() holds the lock for
+            # its whole transaction, so this can never roll back its writes.
+            with self._lock:
+                if self._conn is not None:
+                    self._conn.rollback()
         except Exception:
             pass
+
+    # -------------------------------------------------------------------------
+    # Write transactions and batch() (2026-11-24)
+    # -------------------------------------------------------------------------
+    def _active_batch(self) -> "Optional[_BatchState]":
+        state = getattr(self._batch_local, "state", None)
+        return state if state is not None and state.depth > 0 else None
+
+    def _timed_commit(self, conn: sqlite3.Connection) -> None:
+        t0 = time.perf_counter()
+        conn.commit()
+        elapsed = time.perf_counter() - t0
+        with self._timing_lock:
+            self._commit_s += elapsed
+            self._commits += 1
+
+    @contextmanager
+    def _write_txn(self) -> Iterator[sqlite3.Connection]:
+        """The connection for ONE write call, committed when the call ends.
+
+        Outside :meth:`batch`: take the lock, run, commit (exactly the old
+        ``with self._lock: ... conn.commit()``). Inside a batch on this
+        thread: the first write takes the lock and opens the batch's
+        transaction, which then stays open (and the lock held) until the
+        batch ends; each call runs in its own SAVEPOINT, so a failing call
+        undoes only its own statements -- as a failed call's rollback did
+        when every call committed on its own. Raises like the old block did;
+        the callers' own try/except log and swallow it.
+        """
+        state = self._active_batch()
+        if state is None:
+            with self._lock:
+                conn = self._get_conn()
+                try:
+                    yield conn
+                    self._timed_commit(conn)
+                except BaseException:
+                    # Roll back while still holding the lock (the caller's
+                    # _safe_rollback then finds nothing open).
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    raise
+            return
+        if not state.holding:
+            self._lock.acquire()
+            state.holding = True
+        conn = self._get_conn()
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
+        conn.execute("SAVEPOINT ft_batch_call")
+        try:
+            yield conn
+        except BaseException:
+            try:
+                conn.execute("ROLLBACK TO SAVEPOINT ft_batch_call")
+                conn.execute("RELEASE SAVEPOINT ft_batch_call")
+            except Exception:
+                pass
+            raise
+        conn.execute("RELEASE SAVEPOINT ft_batch_call")
+
+    @contextmanager
+    def batch(self) -> Iterator["ForecastTracker"]:
+        """Defer the ledger commits of the calls made inside this block, on
+        this thread, into ONE commit at the end (one symbol's
+        ``update_actuals`` plus its per-horizon ``record_forecasts``).
+
+        * The rows written are exactly those the same calls write without a
+          batch; reads made inside it on this thread (``naive_gate_stats``,
+          ``get_skill_weights``) see this batch's own writes, as they saw the
+          committed ones before.
+        * The connection is shared by every thread, so from the batch's
+          first write to its commit this thread holds the tracker lock: no
+          other thread's statement can land inside (or commit) this
+          transaction. The lock is taken lazily at the first write, so
+          ``plan_actuals``'s bar loading still happens outside it.
+        * A failing call inside the batch is rolled back to its own savepoint
+          and logged by that call, as before; the batch's other calls still
+          commit. An exception escaping the block rolls the whole batch back,
+          is logged, and propagates. A failed final commit is rolled back and
+          logged, never raised (CONSTRAINT #6).
+        * Nested ``batch()`` blocks on one thread join the outer one. Other
+          threads are unaffected (per-thread state).
+        """
+        state = getattr(self._batch_local, "state", None)
+        if state is None:
+            state = _BatchState()
+            self._batch_local.state = state
+        state.depth += 1
+        if state.depth > 1:
+            try:
+                yield self
+            finally:
+                state.depth -= 1
+            return
+        failed = False
+        try:
+            yield self
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            state.depth -= 1
+            if state.holding:
+                try:
+                    conn = self._conn
+                    if conn is not None and conn.in_transaction:
+                        if failed:
+                            conn.rollback()
+                            logger.warning(
+                                "ForecastTracker.batch: block raised; this batch's "
+                                "ledger writes were rolled back."
+                            )
+                        else:
+                            self._timed_commit(conn)
+                except Exception as exc:
+                    try:
+                        if self._conn is not None:
+                            self._conn.rollback()
+                    except Exception:
+                        pass
+                    logger.warning("ForecastTracker.batch commit failed (rolled back): %s", exc)
+                finally:
+                    state.holding = False
+                    self._lock.release()
+
+    def pop_timings(self) -> Dict[str, float]:
+        """Measurement only: ``{"lock_wait_s", "lock_contended", "commit_s",
+        "commits"}`` accumulated since the last pop (every thread). Never
+        raises."""
+        try:
+            wait_s, contended = self._lock.pop_wait()
+            with self._timing_lock:
+                commit_s, commits = self._commit_s, self._commits
+                self._commit_s, self._commits = 0.0, 0
+            return {"lock_wait_s": float(wait_s), "lock_contended": int(contended),
+                    "commit_s": float(commit_s), "commits": int(commits)}
+        except Exception:  # noqa: BLE001 - measurement only
+            return {}
 
     def _ensure_table(self) -> None:
         """Create the forecast_errors table and index if they don't exist.
@@ -1324,8 +1543,7 @@ class ForecastTracker:
                              now_iso, g_fallback, g_admitted, b_models))
             if not rows:
                 return
-            with self._lock:
-                conn = self._get_conn()
+            with self._write_txn() as conn:
                 for sym, name, h, ts, price, lower, upper, rec, g_fb, g_adm, b_mod in rows:
                     updated = 0
                     if day is not None:
@@ -1361,7 +1579,6 @@ class ForecastTracker:
                             (sym, name, h, ts, price, lower, upper, rec, day, g_fb, g_adm, b_mod,
                              origin, reason),
                         )
-                conn.commit()
         except Exception as exc:
             self._safe_rollback()
             logger.warning("ForecastTracker.record_forecasts(%s, h=%d) failed: %s", symbol, horizon_days, exc)
@@ -1375,6 +1592,7 @@ class ForecastTracker:
         *,
         bars: "Optional[pd.DataFrame | pd.Series]" = None,
         check_scale: bool = False,
+        cycle_bars: "Optional[pd.DataFrame]" = None,
     ) -> int:
         """Match past forecasts with their realized due-date closes.
 
@@ -1421,6 +1639,17 @@ class ForecastTracker:
         the stored bars around its forecast day disagree (a vendor
         re-adjustment) or when its origin price is unknown.
 
+        ``cycle_bars`` (2026-11-24) is the pipeline cycle's own bars frame for
+        ``symbol`` (``ForecastingStep`` passes ``ctx.tech_raw[symbol]``, which
+        ``HistoricalStore.get_bars_bulk`` served this cycle). Unlike ``bars``
+        it changes nothing about WHETHER due-date scoring runs; it only
+        replaces the ``HistoricalStore().get_bars`` read that scoring would
+        otherwise make, and only when the frame is a stand-in for that read:
+        not a substituted fallback frame (``SUBSTITUTED_BARS_ATTR``), and
+        covering the same calendar window that read would serve (it is then
+        trimmed to exactly that window). Otherwise it is ignored and the
+        store is read as before. See :meth:`_cycle_bars_for_window`.
+
         With ``settings.FORECAST_TRACKER_DUE_DATE_LOOKUP_ENABLED`` off (the
         test suite's default, an operator opt-out) eligible rows get the
         legacy ``actual_price`` instead; the eligibility rule is the same.
@@ -1437,6 +1666,7 @@ class ForecastTracker:
         """
         return int(self.update_actuals_detail(
             symbol, horizon_days, actual_price, as_of, bars=bars, check_scale=check_scale,
+            cycle_bars=cycle_bars,
         )["scored"])
 
     def update_actuals_detail(
@@ -1448,6 +1678,7 @@ class ForecastTracker:
         *,
         bars: "Optional[pd.DataFrame | pd.Series]" = None,
         check_scale: bool = False,
+        cycle_bars: "Optional[pd.DataFrame]" = None,
     ) -> Dict[str, object]:
         """:meth:`update_actuals` with every count: ``{"scored", "marked",
         "unscorable_actuals"}`` rows actually written, the matching
@@ -1462,7 +1693,8 @@ class ForecastTracker:
         }
         try:
             plan = self.plan_actuals(symbol, horizon_days, as_of, actual_price=actual_price,
-                                     bars=bars, check_scale=check_scale)
+                                     bars=bars, check_scale=check_scale,
+                                     cycle_bars=cycle_bars)
             score = plan["score"]
             unscorable = plan["unscorable"]
             unsc_actuals = plan["unscorable_actuals"]
@@ -1472,8 +1704,7 @@ class ForecastTracker:
             if not score and not unscorable and not unsc_actuals:
                 return out
             origins = plan["origin_writeback"]
-            with self._lock:
-                conn = self._get_conn()
+            with self._write_txn() as conn:
                 counts = {}
                 before = conn.total_changes
                 if unscorable:
@@ -1510,7 +1741,6 @@ class ForecastTracker:
                          for row_id, price in score.items()],
                     )
                 counts["scored"] = conn.total_changes - before
-                conn.commit()
             out.update({k: int(v) for k, v in counts.items()})
             return out
         except Exception as exc:
@@ -1530,6 +1760,7 @@ class ForecastTracker:
         actual_price: Optional[float] = None,
         bars: "Optional[pd.DataFrame | pd.Series]" = None,
         check_scale: bool = False,
+        cycle_bars: "Optional[pd.DataFrame]" = None,
     ) -> Dict[str, object]:
         """READ-ONLY: what :meth:`update_actuals` would write for ``symbol``
         right now (same rules; it is what ``update_actuals`` itself runs).
@@ -1625,7 +1856,11 @@ class ForecastTracker:
             for r in rows:
                 if r[2]:
                     oldest = min(oldest, pd.Timestamp(r[2]))
-            closes = self._load_closes(symbol, oldest - pd.Timedelta(days=ORIGIN_PROXY_MAX_AGE_DAYS), bars)
+            oldest_day = oldest - pd.Timedelta(days=ORIGIN_PROXY_MAX_AGE_DAYS)
+            source_bars = bars
+            if source_bars is None and cycle_bars is not None:
+                source_bars = self._cycle_bars_for_window(symbol, cycle_bars, oldest_day)
+            closes = self._load_closes(symbol, oldest_day, source_bars)
 
         unscorable: Dict[int, Tuple[float, str]] = {}
         origin_writeback: Dict[int, float] = {}
@@ -1697,11 +1932,7 @@ class ForecastTracker:
         raises."""
         try:
             if bars is None:
-                span_days = max(0, (pd.Timestamp.now().normalize() - pd.Timestamp(oldest_day)).days)
-                # Generous enough to cover a long-stalled backlog without an
-                # unbounded fetch -- a due date older than ~10 years is simply
-                # not covered and that row stays pending.
-                lookback_days = int(min(max(504, span_days + 30), 3650))
+                lookback_days = self._store_lookback_days(oldest_day)
                 from data.historical_store import HistoricalStore
                 bars = HistoricalStore().get_bars(symbol, lookback_days=lookback_days)
             closes = closes_from_bars(bars)
@@ -1709,6 +1940,77 @@ class ForecastTracker:
             logger.debug("ForecastTracker: due-date close lookup failed for %s: %s", symbol, exc)
             return None
         return closes if closes is not None and not closes.empty else None
+
+    @staticmethod
+    def _store_lookback_days(oldest_day: pd.Timestamp) -> int:
+        """Calendar-day window ``_load_closes`` asks ``HistoricalStore`` for."""
+        span_days = max(0, (pd.Timestamp.now().normalize() - pd.Timestamp(oldest_day)).days)
+        # Generous enough to cover a long-stalled backlog without an
+        # unbounded fetch -- a due date older than ~10 years is simply
+        # not covered and that row stays pending.
+        return int(min(max(504, span_days + 30), 3650))
+
+    #: A cycle frame whose first bar is more than this many calendar days
+    #: after the store window's first day is taken NOT to cover the window
+    #: (weekends + a holiday at the window start fit inside it).
+    _CYCLE_BARS_START_SLACK_DAYS = 7
+
+    def _cycle_bars_for_window(
+        self,
+        symbol: str,
+        cycle_bars,
+        oldest_day: pd.Timestamp,
+    ) -> "Optional[pd.DataFrame]":
+        """The cycle's bars frame trimmed to the exact calendar window
+        ``_load_closes`` would read from ``HistoricalStore`` (same lookback,
+        same ``date >= cutoff`` rule as ``HistoricalStore._read_from_db``),
+        or ``None`` -- fall back to the store read -- when the frame cannot
+        stand in for that read:
+
+        * it is a substituted fallback frame (``SUBSTITUTED_BARS_ATTR``,
+          another vendor's adjustment scale, never stored);
+        * the window is wider than the cycle fetches
+          (``settings.BARS_BACKFILL_DAYS``) -- a long backlog;
+        * its first bar starts more than ``_CYCLE_BARS_START_SLACK_DAYS``
+          after the window's first day (a short frame);
+        * it is empty, has no ``Close``, or anything about it fails.
+
+        Never raises."""
+        try:
+            if not isinstance(cycle_bars, pd.DataFrame) or cycle_bars.empty:
+                return None
+            if "Close" not in cycle_bars.columns:
+                return None
+            from data.historical_store import SUBSTITUTED_BARS_ATTR
+            attrs = getattr(cycle_bars, "attrs", None) or {}
+            if not isinstance(attrs, dict):
+                return None
+            if attrs.get(SUBSTITUTED_BARS_ATTR):
+                return None
+            # Only a frame data_engine served from HistoricalStore.get_bars_bulk
+            # can stand in for the store read: a direct-provider or
+            # catastrophic-fallback frame may be on another vendor's
+            # adjustment scale without being tagged substituted.
+            if not attrs.get(CYCLE_BARS_FROM_STORE_ATTR):
+                return None
+            from settings import settings as _settings
+            lookback_days = self._store_lookback_days(oldest_day)
+            if lookback_days > int(getattr(_settings, "BARS_BACKFILL_DAYS", 504)):
+                return None
+            # Same cutoff as data/historical_store.py::_bars_lookback_cutoff.
+            cutoff = pd.Timestamp(
+                (pd.Timestamp.now(tz=None) - pd.Timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+            )
+            idx = pd.to_datetime(cycle_bars.index)
+            if getattr(idx, "tz", None) is not None:
+                idx = idx.tz_localize(None)
+            if len(idx) == 0 or idx.min() > cutoff + pd.Timedelta(days=self._CYCLE_BARS_START_SLACK_DAYS):
+                return None
+            trimmed = cycle_bars.loc[idx >= cutoff]
+            return trimmed if not trimmed.empty else None
+        except Exception as exc:  # noqa: BLE001 - fall back to the store read
+            logger.debug("ForecastTracker: cycle bars unusable for %s: %s", symbol, exc)
+            return None
 
     def _resolve_due_date_prices(
         self,
@@ -1818,8 +2120,7 @@ class ForecastTracker:
         if not ids:
             return 0
         try:
-            with self._lock:
-                conn = self._get_conn()
+            with self._write_txn() as conn:
                 before = conn.total_changes
                 conn.executemany(
                     """UPDATE forecast_errors
@@ -1827,8 +2128,8 @@ class ForecastTracker:
                        WHERE id = ? AND unscorable_reason IS NULL""",
                     [(UNSCORABLE_ORIGIN_BELOW_MIN, rid) for rid in ids],
                 )
-                conn.commit()
-                return int(conn.total_changes - before)
+                changed = int(conn.total_changes - before)
+            return changed
         except Exception as exc:
             self._safe_rollback()
             logger.warning("ForecastTracker.mark_unscorable failed: %s", exc)
