@@ -720,10 +720,8 @@ def test_p_value_is_calibrated_under_the_null():
     clusters = [f"w{c}" for c in range(12) for _ in range(5)]
     rejects05 = rejects01 = trials = 0
     for k in range(400):
-        d = rng.normal(0.0, 0.01, size=len(clusters))
-        d = d - d.mean()  # exactly zero mean: the null, with realistic spread
-        d = d + rng.normal(0.0, 0.0015, size=12).repeat(5) - 0.0  # week effects, still mean ~0
-        d = d - d.mean()
+        # True mean 0 (the sample mean is NOT forced to 0), with week effects.
+        d = rng.normal(0.0, 0.01, size=len(clusters)) + rng.normal(0.0, 0.0015, size=12).repeat(5)
         r = rpt.sign_flip_lower_bound(list(d), clusters, alpha=0.05, draws=300, seed=k)
         trials += 1
         rejects05 += r["p_value"] <= 0.05
