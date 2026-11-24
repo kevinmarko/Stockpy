@@ -419,6 +419,37 @@ def _isolate_repo_watchlist_in_tests(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _isolate_repo_prompt_cache_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    """Tests never read the operator's repo-root ``output/prompt_cache/``.
+
+    ``CacheManager``'s default (and ``get_registry()``'s fallback) is the bare
+    relative ``output/prompt_cache``, resolved against the pytest cwd. In a
+    checkout that holds real cached prompt versions (the main one) the registry
+    resolved ``gravity.step_01`` from ``cache`` instead of ``baseline`` and
+    ``test_pilots_api::TestPromptsRead`` failed (2026-11-23,
+    docs/known_issues/pytest_loads_live_dotenv_2026_11.md). Only a path that is
+    ``<repo>/output/prompt_cache`` is redirected, to an empty per-test dir; a
+    test's own ``CacheManager(tmp_path)`` is untouched.
+    """
+    from pathlib import Path
+
+    import prompt_registry.cache as _pc
+
+    _repo_cache = str(Path(os.path.abspath(os.path.dirname(__file__))) / "output" / "prompt_cache")
+    _real_init = _pc.CacheManager.__init__
+
+    def _init(self: Any, cache_dir: Any = _pc._DEFAULT_CACHE_DIR, **kwargs: Any) -> None:
+        try:
+            if os.path.abspath(os.fspath(cache_dir)) == _repo_cache:
+                cache_dir = tmp_path / "prompt_cache_isolated"
+        except (OSError, TypeError, ValueError):
+            pass
+        _real_init(self, cache_dir, **kwargs)
+
+    monkeypatch.setattr(_pc.CacheManager, "__init__", _init)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_daily_alert_guard_in_tests(monkeypatch, tmp_path):
     """Per-test once-per-day alert claims (observability/daily_alert_guard.py),
     so one test's claim can never suppress another test's alert."""

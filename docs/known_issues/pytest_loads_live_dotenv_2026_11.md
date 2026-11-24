@@ -58,6 +58,15 @@ nonexistent file. A test's own tmp watchlist (or one written into a chdir'd tmp 
 Verified by running the full `make ci` in a worktree with the operator's `.env`, `watchlist.txt` and
 `credentials.json` symlinked in (17472 passed, 16 skipped; read-only, links removed afterwards).
 
+## Follow-up 2: the repo-root `output/prompt_cache/` (2026-11-23)
+`test_pilots_api::TestPromptsRead` (2 tests) still failed from the main checkout: `gravity.step_01` resolved from
+`cache`, not `baseline`. `prompt_registry.cache.CacheManager`'s default (and `get_registry()`'s disabled-registry
+fallback) is the bare relative `output/prompt_cache`, resolved against the pytest cwd, and the main checkout holds
+real cached prompt versions there. Fixed by the autouse `_isolate_repo_prompt_cache_in_tests` fixture: it wraps
+`CacheManager.__init__` and redirects only `<repo>/output/prompt_cache` to an empty per-test dir; a test's own
+`CacheManager(tmp_path)` is untouched. Reproduced in a worktree by symlinking the main checkout's
+`output/prompt_cache` in (2 failed without the fixture, 14 passed with it).
+
 ## Still true
 - Real shell environment variables still reach `settings` (pydantic precedence); the existing
   `_field_default` booleans/secrets reset covers the shell-export case for those types.
