@@ -66,6 +66,7 @@ def live_control(monkeypatch, tmp_path):
         ATR: 2.5, DAILY: 0, SECTOR: 2, RUNUP: 0.0, FLOOR: 0.25, SKIP: True, VETO: False,
         "HMM_REGIME_GATE_MODE": "size_down", "ENTRY_DECISION_LOG_ENABLED": True,
         "RULE_STUDY_AUTO_ADOPT_ENABLED": True, "RUNTIME_FLAGS_REFRESH_ENABLED": True,
+        "MACRO_REGIME_GATE_ENABLED": False,  # S3 baseline: the macro gate as deployed (off)
     }.items():
         monkeypatch.setattr(settings, k, v)
     _BASELINE["obj"] = settings.model_copy()

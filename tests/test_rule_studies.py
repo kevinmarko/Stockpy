@@ -96,7 +96,7 @@ def _live(**over):
         PAPER_PIPELINE_SKIP_REGIME_GATES=True,
         HMM_REGIME_GATE_MODE="size_down",
         ENTRY_DECISION_LOG_ENABLED=True,  # the arms are fed from the decision log
-        HMM_RISK_OFF_BLOCK_THRESHOLD=0.8, MACRO_REGIME_GATE_ENABLED=True, MAX_POSITION_WEIGHT=1.0,
+        HMM_RISK_OFF_BLOCK_THRESHOLD=0.8, MACRO_REGIME_GATE_ENABLED=False, MAX_POSITION_WEIGHT=1.0,
     )
     base.update(over)
     return SimpleNamespace(**base)
@@ -143,8 +143,10 @@ def test_s3_shipped_defaults_pause_the_study():
     assert live.ENTRY_DECISION_LOG_ENABLED is True  # ships on
     reason = rs.pause_reason(_s3(), live)
     assert reason is not None and reason.startswith(rs.PAUSE_ENTRY_CONTROL_MISMATCH)
+    # The macro gate's shipped default (on) is not the deployed one (off) either.
     assert rs.pause_reason(_s3(), SimpleNamespace(**{
-        **vars(live), "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY": 0, "PAPER_PIPELINE_MAX_RUNUP_20D": 0.0})) is None
+        **vars(live), "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY": 0, "PAPER_PIPELINE_MAX_RUNUP_20D": 0.0,
+        "MACRO_REGIME_GATE_ENABLED": False})) is None
 
 
 @pytest.mark.parametrize("field,value", [
@@ -280,7 +282,7 @@ def test_s3_pauses_when_the_entry_decision_log_is_off():
         PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=0, PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR=2,
         PAPER_PIPELINE_MAX_RUNUP_20D=0, HMM_BEAR_MIN_SIZE_MULTIPLIER=0.25,
         PAPER_PIPELINE_SKIP_REGIME_GATES=True, HMM_REGIME_GATE_MODE="size_down",
-        PAPER_PIPELINE_ATR_STOP_MULTIPLE=2.5, HMM_RISK_OFF_BLOCK_THRESHOLD=0.8, MACRO_REGIME_GATE_ENABLED=True, MAX_POSITION_WEIGHT=1.0,
+        PAPER_PIPELINE_ATR_STOP_MULTIPLE=2.5, HMM_RISK_OFF_BLOCK_THRESHOLD=0.8, MACRO_REGIME_GATE_ENABLED=False, MAX_POSITION_WEIGHT=1.0,
     )
     assert rs._entry_pause_reason(s3, SimpleNamespace(ENTRY_DECISION_LOG_ENABLED=True, **live)) is None
     assert rs._entry_pause_reason(s3, SimpleNamespace(ENTRY_DECISION_LOG_ENABLED=False, **live)) == (
@@ -289,7 +291,7 @@ def test_s3_pauses_when_the_entry_decision_log_is_off():
 
 
 @pytest.mark.parametrize("name,value", [
-    ("HMM_RISK_OFF_BLOCK_THRESHOLD", 0.6), ("MACRO_REGIME_GATE_ENABLED", False), ("MAX_POSITION_WEIGHT", 0.2),
+    ("HMM_RISK_OFF_BLOCK_THRESHOLD", 0.6), ("MACRO_REGIME_GATE_ENABLED", True), ("MAX_POSITION_WEIGHT", 0.2),
 ])
 def test_s3_pauses_when_a_registered_baseline_setting_changes(name, value):
     """Arm F's veto threshold / macro gate and the D/E clamp are registered:

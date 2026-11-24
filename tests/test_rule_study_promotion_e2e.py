@@ -65,6 +65,7 @@ def env(monkeypatch, tmp_path):
         ATR: 2.5, SECTOR: 2, "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY": 0,
         "PAPER_PIPELINE_MAX_RUNUP_20D": 0.0, "PAPER_PIPELINE_SKIP_REGIME_GATES": True,
         "HMM_REGIME_GATE_MODE": "size_down", "ENTRY_DECISION_LOG_ENABLED": True,
+        "MACRO_REGIME_GATE_ENABLED": False,
         "RULE_STUDY_AUTO_ADOPT_ENABLED": True,
     }.items():
         monkeypatch.setattr(settings, k, v)

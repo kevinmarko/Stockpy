@@ -657,8 +657,13 @@ Dated and append-only.
   added so an adopted arm does in live what it was measured under:
   - The study also pauses while any of these live settings differs from its
     registered value (`RuleStudy.baseline_settings`): `HMM_RISK_OFF_BLOCK_THRESHOLD`
-    0.8 and `MACRO_REGIME_GATE_ENABLED` true (what arm F's veto withholds),
-    `MAX_POSITION_WEIGHT` 1.0 (D's and E's weight clamp).
+    0.8 and `MACRO_REGIME_GATE_ENABLED` false (what arm F's veto withholds),
+    `MAX_POSITION_WEIGHT` 1.0 (D's and E's weight clamp). The macro gate is
+    registered as deployed: the operator runs with it off, so arm F's macro
+    veto is the gate-off rule (missing macro data, or a RECESSION / CREDIT
+    EVENT regime), not every VIX/Sahm kill-switch reading. Corrected the same
+    day, before the start: the first version registered the shipped default
+    (true), which paused the study against the live deployment.
   - It also pauses while the new paper-only `PAPER_PIPELINE_REGIME_VETO_ENABLED`
     is on (arm A has no veto); arm F's veto is that switch, which applies the
     full regime veto (macro kill switch, HMM risk-off above the threshold, no

@@ -163,6 +163,7 @@ def paper_env(monkeypatch, wall, tmp_path):
         "RULE_ARM_SLEEVE_WEIGHT_SCALE": SCALE, "OUTPUT_DIR": tmp_path,
         "FORWARD_TEST_SKIP_REGIME_GATES": True, "MAX_ORDER_RATE_PER_MIN": 1000,
         "RISK_GATE_ENFORCE_MARKET_HOURS": True, "MAX_POSITION_WEIGHT": 1.0,
+        "MACRO_REGIME_GATE_ENABLED": False,  # S3 baseline: the macro gate as deployed (off)
         # The live paper control = arm A's profile, so the study is unpaused.
         "ENTRY_DECISION_LOG_ENABLED": True, "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY": 0,
         "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR": 2, "PAPER_PIPELINE_MAX_RUNUP_20D": 0.0,

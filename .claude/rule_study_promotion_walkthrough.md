@@ -48,3 +48,11 @@ change.
 - The paper floor's gross-cap shrink touches Kelly Target only.
 - `tests/test_rule_study_promotion_e2e.py` proves an adoption changes real paper orders after the
   daemon's refresh, a rollback reverts it, and the kill flag writes nothing.
+
+## Post-deploy fix (2026-11-24, before S3's start)
+The live check after the deploy showed S3's shadow paused:
+`entry_control_changed:MACRO_REGIME_GATE_ENABLED=False != registered True`. The operator runs with
+the macro regime gate off (`.env`), and amendment 3 had registered the shipped default. S3's
+`baseline_settings` now registers the gate as deployed (False), so arm F's macro veto is the
+gate-off rule (missing macro data, RECESSION / CREDIT EVENT). The study had not started, so no leg
+was lost. The test fixtures that build arm A's control set the deployed value.
