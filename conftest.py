@@ -1116,6 +1116,22 @@ def _isolate_rule_shadow_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) 
 
 
 @pytest.fixture(autouse=True)
+def _isolate_rule_study_promotion_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Redirect every bare ``RuleStudyPromotionStore()`` (no explicit ``db_url``)
+    to a private per-test temp file instead of the operator's real
+    ``quant_platform.db``. ``scripts/rule_study_promotion.py`` and the daily
+    evidence timer write the ``rule_study_promotions`` audit table
+    (``data/rule_study_promotion_store.py``); an unredirected test would put
+    fake promotions in it (and a fake ``applied`` row blocks the study's real
+    promotion for good). A test passing its own ``db_url`` still wins.
+    """
+    import data.rule_study_promotion_store as _rsp
+
+    isolated_url = f"sqlite:///{tmp_path / 'isolated_rule_study_promotion.db'}"
+    monkeypatch.setattr(_rsp, "resolve_database_url", _redirect_default_db_url(_rsp, isolated_url))
+
+
+@pytest.fixture(autouse=True)
 def _isolate_pit_feature_store_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     """Point the default ``PITFeatureStore()`` cache directory at a per-test
     temp dir instead of ``settings.LOCAL_DATA_ROOT / "ml_feature_cache"``.
@@ -1252,6 +1268,9 @@ def _session_baseline_store_isolation(tmp_path_factory) -> Any:
         _rss, f"sqlite:///{base / 'session_rule_shadow.db'}"))
     mp.setattr(_eds, "resolve_database_url", _redirect_default_db_url(
         _eds, f"sqlite:///{base / 'session_entry_decisions.db'}"))
+    import data.rule_study_promotion_store as _rsp
+    mp.setattr(_rsp, "resolve_database_url", _redirect_default_db_url(
+        _rsp, f"sqlite:///{base / 'session_rule_study_promotion.db'}"))
     mp.setenv(_rf.PATH_OVERRIDE_ENV_VAR, str(base / _rf.STORE_FILENAME))
     try:
         yield
