@@ -385,6 +385,40 @@ class Settings(BaseSettings):
             "each cycle, so they get the account's cash first."
         ),
     )
+    RULE_ARM_SLEEVES_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Paper-trade every arm of each active entry-rule study (S3, "
+            "execution/rule_arm_sleeves.py) as its own sleeve in the FMP paper account, "
+            "strategy_id 'rulearm/<study>/<arm>', arm A included as the like-for-like "
+            "control. Entries come from the cycle's main_pipeline BUY candidates under "
+            "the arm's rules; exits are the live ATR stop and signal exits. Paper only: "
+            "same gates as the other sleeves (never when going live, regular US hours, "
+            "kill switch, risk gate). Sleeve trades never count toward the feature "
+            "freeze, never reach transactions_store (Kelly) and never enter "
+            "main_pipeline's risk context."
+        ),
+    )
+    RULE_ARM_SLEEVE_CASH: float = Field(
+        default=5000.0,
+        gt=0.0,
+        description=(
+            "Notional each rule-arm sleeve starts with. Sleeve equity is this plus its "
+            "own realized and unrealized P&L; an entry buys the arm's sizing weight x "
+            "sleeve equity at the live quote."
+        ),
+    )
+    RULE_ARM_MAX_ACCOUNT_FRACTION: float = Field(
+        default=0.25,
+        gt=0.0,
+        le=1.0,
+        description=(
+            "Ceiling on all rule-arm sleeves' combined gross position value as a "
+            "fraction of paper account equity. An entry that would pass it is skipped "
+            "and counted. main_pipeline trades earlier in each cycle, so it gets the "
+            "account's cash first."
+        ),
+    )
     RULE_STUDIES_ENABLED: bool = Field(
         default=True,
         description=(

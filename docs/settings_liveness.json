@@ -13,9 +13,9 @@
   ],
   "counts": {
     "live_safe": 365,
-    "no_op": 2,
+    "no_op": 5,
     "restart_required": 77,
-    "total": 444
+    "total": 447
   },
   "dynamic_sites": [
     {
@@ -558,6 +558,9 @@
   ],
   "no_op": [
     "PROMPT_MAX_CHARS",
+    "RULE_ARM_MAX_ACCOUNT_FRACTION",
+    "RULE_ARM_SLEEVES_ENABLED",
+    "RULE_ARM_SLEEVE_CASH",
     "SENTIMENT_PIT_MIN_MONTHS"
   ],
   "poisoned_dynamic_sites": [],
