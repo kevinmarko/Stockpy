@@ -578,6 +578,11 @@ _FEATURES_OFF_BASELINE_FOR_TESTS = {
     "HMM_CREDIT_SPREAD_FEATURE_ENABLED": False,
     "SIZING_CAP_ESCALATION_ENABLED": False,
     "FORECAST_NAIVE_GATE_ENABLED": False,
+    # Rule-study shadow ledger (execution/rule_shadow.py): writes
+    # rule_shadow_legs each cycle and adds open-leg symbols to the universe.
+    # Pinned ON by tests/test_rule_studies.py.
+    "RULE_STUDIES_ENABLED": False,
+    "RULE_STUDY_MAX_UNIVERSE_SYMBOLS": 0,
 }
 
 
@@ -1090,6 +1095,22 @@ def _isolate_entry_decision_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_pat
 
 
 @pytest.fixture(autouse=True)
+def _isolate_rule_shadow_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Redirect every bare ``RuleShadowStore()`` (no explicit ``db_url``) to a
+    private per-test temp file instead of the operator's real
+    ``quant_platform.db``. The daemon's ``RuleShadowStep`` writes the
+    ``rule_shadow_legs`` ledger (``data/rule_shadow_store.py``) and the
+    universe builder reads it, so an unredirected test would open fake legs
+    in the real table. A test passing its own ``db_url`` (or pointing
+    ``settings.DATABASE_URL`` at its own temp DB) still wins.
+    """
+    import data.rule_shadow_store as _rss
+
+    isolated_url = f"sqlite:///{tmp_path / 'isolated_rule_shadow.db'}"
+    monkeypatch.setattr(_rss, "resolve_database_url", _redirect_default_db_url(_rss, isolated_url))
+
+
+@pytest.fixture(autouse=True)
 def _isolate_pit_feature_store_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     """Point the default ``PITFeatureStore()`` cache directory at a per-test
     temp dir instead of ``settings.LOCAL_DATA_ROOT / "ml_feature_cache"``.
@@ -1200,6 +1221,8 @@ def _session_baseline_store_isolation(tmp_path_factory) -> Any:
     import runtime_flags as _rf
     import sizing.cap_audit_store as _cas
     import data.signal_score_panel_store as _ssp
+    import data.rule_shadow_store as _rss
+    import data.entry_decision_store as _eds
 
     base = tmp_path_factory.mktemp("session_store_isolation")
     mp = pytest.MonkeyPatch()
@@ -1217,6 +1240,13 @@ def _session_baseline_store_isolation(tmp_path_factory) -> Any:
         _rhs, f"sqlite:///{base / 'session_pipeline_runs.db'}"))
     mp.setattr(_ltp, "resolve_database_url", _redirect_default_db_url(
         _ltp, f"sqlite:///{base / 'session_live_trade_proposals.db'}"))
+    # Cycle-written ledgers: RuleShadowStep's rule_shadow_legs and the
+    # entry-decision log (a module-scoped cycle fixture runs before the
+    # per-test redirects).
+    mp.setattr(_rss, "resolve_database_url", _redirect_default_db_url(
+        _rss, f"sqlite:///{base / 'session_rule_shadow.db'}"))
+    mp.setattr(_eds, "resolve_database_url", _redirect_default_db_url(
+        _eds, f"sqlite:///{base / 'session_entry_decisions.db'}"))
     mp.setenv(_rf.PATH_OVERRIDE_ENV_VAR, str(base / _rf.STORE_FILENAME))
     try:
         yield

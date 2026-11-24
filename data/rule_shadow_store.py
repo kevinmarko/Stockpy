@@ -1,0 +1,386 @@
+"""Shadow ledger of the pre-registered rule studies (``execution/rule_studies.py``).
+
+Table ``rule_shadow_legs``: one row per (study, arm, symbol, main_pipeline
+entry). A leg is virtual: no order, no capital, nothing on the paper account.
+``execution/rule_shadow.py`` opens one leg per arm when main_pipeline opens a
+paper position, anchored on main_pipeline's own entry price and entry ATR,
+and closes it on the cycle's dashboard row (signal exit, then the arm's ATR
+stop). ``scripts/rule_study_report.py`` reads it.
+
+* Unique on ``(study_id, arm, symbol, source_entry_ts)``: opening a leg is
+  insert-or-ignore, so re-running a cycle never duplicates a leg.
+* ``status``: ``open`` | ``closed`` | ``row_lost`` (no dashboard row for
+  ``rows_missing_sessions`` consecutive ET sessions; excluded from pairs).
+  A closed or lost leg is never re-closed (every transition is guarded by
+  ``status = 'open'`` in the UPDATE).
+* Timestamps are UTC. They are stored naive (SQLite has no time zone) and
+  read back as UTC-aware pandas timestamps.
+* Floats are stored only when finite; a missing value is NULL, never 0.0
+  (CONSTRAINT #4). ``entry_atr`` NULL means the leg is stop-ineligible.
+* Resolved through ``db_config.py``. Read methods degrade to an empty frame
+  on a DB error unless ``strict=True`` (CONSTRAINT #6); write methods raise
+  so the caller decides (the runner wraps them).
+"""
+from __future__ import annotations
+
+import logging
+import math
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterable, List, Mapping, Optional
+
+import pandas as pd
+from sqlalchemy import Column, DateTime, Float, Integer, String, UniqueConstraint, inspect, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import declarative_base, sessionmaker
+
+from db_config import create_db_engine, resolve_database_url, session_scope
+
+logger = logging.getLogger(__name__)
+
+Base = declarative_base()
+
+TABLE_NAME = "rule_shadow_legs"
+
+STATUS_OPEN = "open"
+STATUS_CLOSED = "closed"
+STATUS_ROW_LOST = "row_lost"
+
+#: Consecutive ET sessions without a dashboard row before a leg is row_lost.
+ROW_LOST_AFTER_SESSIONS = 3
+
+FRAME_COLUMNS = [
+    "id", "study_id", "arm", "symbol", "source_entry_ts", "source_entry_price", "qty",
+    "market_cap", "atr_multiple", "entry_atr", "atr_source", "opened_at", "opened_cycle_id",
+    "status", "exit_ts", "exit_price", "close_reason", "exit_cycle_id", "gross_ret", "net_ret",
+    "holding_days", "last_price", "last_seen_at", "rows_missing_sessions",
+    "last_missing_session", "lost_at",
+]
+_TS_COLUMNS = ("source_entry_ts", "opened_at", "exit_ts", "last_seen_at", "lost_at")
+
+
+class RuleShadowLeg(Base):
+    __tablename__ = TABLE_NAME
+    __table_args__ = (
+        UniqueConstraint("study_id", "arm", "symbol", "source_entry_ts", name="uq_rule_shadow_leg"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    study_id = Column(String(64), nullable=False, index=True)
+    arm = Column(String(8), nullable=False)
+    symbol = Column(String(32), nullable=False, index=True)
+    source_entry_ts = Column(DateTime, nullable=False)  # naive UTC: main_pipeline entry_ts
+    source_entry_price = Column(Float, nullable=False)  # main_pipeline avg_entry_price (anchor)
+    qty = Column(Float, nullable=True)  # main_pipeline qty, for the per-share cost terms
+    market_cap = Column(Float, nullable=True)  # row Market Cap at open (cost tier); NULL = unknown
+    atr_multiple = Column(Float, nullable=False)
+    entry_atr = Column(Float, nullable=True)  # NULL -> stop-ineligible (signal exits only)
+    atr_source = Column(String(32), nullable=True)
+    opened_at = Column(DateTime, nullable=False)
+    opened_cycle_id = Column(String(64), nullable=True)
+    status = Column(String(16), nullable=False, default=STATUS_OPEN, index=True)
+    exit_ts = Column(DateTime, nullable=True)
+    exit_price = Column(Float, nullable=True)
+    close_reason = Column(String(32), nullable=True)
+    exit_cycle_id = Column(String(64), nullable=True)
+    gross_ret = Column(Float, nullable=True)
+    net_ret = Column(Float, nullable=True)
+    holding_days = Column(Float, nullable=True)
+    last_price = Column(Float, nullable=True)
+    last_seen_at = Column(DateTime, nullable=True)
+    rows_missing_sessions = Column(Integer, nullable=False, default=0)
+    last_missing_session = Column(String(10), nullable=True)  # ET date of the last bump
+    lost_at = Column(DateTime, nullable=True)
+
+
+def _finite(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def naive_utc(dt: Any) -> Optional[datetime]:
+    """A naive-UTC ``datetime`` (naive input is taken as UTC); None if unusable."""
+    if dt is None:
+        return None
+    if isinstance(dt, pd.Timestamp):
+        if pd.isna(dt):
+            return None
+        dt = dt.to_pydatetime()
+    if isinstance(dt, str):
+        try:
+            dt = datetime.fromisoformat(dt.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if not isinstance(dt, datetime):
+        return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def _clip(value: Any, n: int) -> Optional[str]:
+    if value is None:
+        return None
+    return str(value)[:n]
+
+
+class RuleShadowStore:
+    """Store for ``rule_shadow_legs``. ``readonly=True`` never creates or writes."""
+
+    def __init__(self, db_url: Optional[str] = None, readonly: bool = False) -> None:
+        db_url = db_url or resolve_database_url()
+        self._readonly = readonly
+        self._table_ready = False
+        if readonly:
+            from db_config import create_readonly_db_engine
+
+            self.engine = create_readonly_db_engine(db_url)
+        else:
+            self.engine = create_db_engine(db_url)
+        self.Session = sessionmaker(bind=self.engine)
+
+    # -- internals ------------------------------------------------------------
+    def _ensure_table(self) -> None:
+        """Lazy ``CREATE TABLE IF NOT EXISTS`` (write mode only)."""
+        if self._readonly:
+            raise RuntimeError("RuleShadowStore is read-only; cannot write.")
+        if not self._table_ready:
+            Base.metadata.create_all(self.engine)
+            self._table_ready = True
+
+    def _has_table(self) -> bool:
+        if self._table_ready:
+            return True
+        return bool(inspect(self.engine).has_table(TABLE_NAME))
+
+    # -- writes ---------------------------------------------------------------
+    def open_legs(self, legs: Iterable[Mapping[str, Any]], *, opened_at: datetime,
+                  opened_cycle_id: Optional[str] = None) -> int:
+        """Insert-or-ignore legs keyed by (study_id, arm, symbol, source_entry_ts).
+
+        Each mapping needs ``study_id``, ``arm``, ``symbol``,
+        ``source_entry_ts``, ``source_entry_price`` and ``atr_multiple``;
+        ``qty``, ``market_cap``, ``entry_atr`` and ``atr_source`` are
+        optional. A leg missing a key field or a usable entry price is
+        skipped (never stored with a guessed anchor). Returns rows inserted.
+        Raises on a DB error.
+        """
+        self._ensure_table()
+        opened = naive_utc(opened_at)
+        rows: List[RuleShadowLeg] = []
+        keys = set()
+        for leg in legs:
+            study_id = _clip(leg.get("study_id"), 64)
+            arm = _clip(leg.get("arm"), 8)
+            symbol = (_clip(leg.get("symbol"), 32) or "").strip().upper()
+            src_ts = naive_utc(leg.get("source_entry_ts"))
+            price = _finite(leg.get("source_entry_price"))
+            mult = _finite(leg.get("atr_multiple"))
+            if not (study_id and arm and symbol and src_ts is not None):
+                continue
+            if price is None or price <= 0 or mult is None or mult <= 0:
+                continue
+            key = (study_id, arm, symbol, src_ts)
+            if key in keys:
+                continue
+            keys.add(key)
+            entry_atr = _finite(leg.get("entry_atr"))
+            if entry_atr is not None and entry_atr <= 0:
+                entry_atr = None
+            rows.append(RuleShadowLeg(
+                study_id=study_id, arm=arm, symbol=symbol, source_entry_ts=src_ts,
+                source_entry_price=price, qty=_finite(leg.get("qty")),
+                market_cap=_finite(leg.get("market_cap")), atr_multiple=mult,
+                entry_atr=entry_atr,
+                atr_source=_clip(leg.get("atr_source"), 32) if entry_atr is not None else "unavailable",
+                opened_at=opened, opened_cycle_id=_clip(opened_cycle_id, 64),
+                status=STATUS_OPEN, rows_missing_sessions=0,
+            ))
+        if not rows:
+            return 0
+        with session_scope(self.Session) as session:
+            existing = set()
+            for st, arm, sym, ts in session.query(
+                RuleShadowLeg.study_id, RuleShadowLeg.arm, RuleShadowLeg.symbol,
+                RuleShadowLeg.source_entry_ts,
+            ).filter(RuleShadowLeg.symbol.in_({r.symbol for r in rows})).all():
+                existing.add((st, arm, sym, naive_utc(ts)))
+            new = [r for r in rows
+                   if (r.study_id, r.arm, r.symbol, r.source_entry_ts) not in existing]
+        if not new:
+            return 0
+        try:
+            with session_scope(self.Session) as session:
+                session.add_all(new)
+            return len(new)
+        except IntegrityError:
+            # A concurrent writer inserted some of them: fall back to one by one.
+            inserted = 0
+            for r in new:
+                try:
+                    with session_scope(self.Session) as session:
+                        session.add(RuleShadowLeg(**{
+                            c.name: getattr(r, c.name) for c in RuleShadowLeg.__table__.columns
+                            if c.name != "id"
+                        }))
+                    inserted += 1
+                except IntegrityError:
+                    continue
+            return inserted
+
+    def close_leg(
+        self,
+        leg_id: int,
+        *,
+        exit_ts: datetime,
+        exit_price: Optional[float],
+        close_reason: str,
+        exit_cycle_id: Optional[str],
+        gross_ret: Optional[float],
+        net_ret: Optional[float],
+        holding_days: Optional[float],
+    ) -> bool:
+        """Close an OPEN leg. Returns False when it was not open (idempotent)."""
+        self._ensure_table()
+        with session_scope(self.Session) as session:
+            res = session.execute(
+                update(RuleShadowLeg)
+                .where(RuleShadowLeg.id == int(leg_id), RuleShadowLeg.status == STATUS_OPEN)
+                .values(
+                    status=STATUS_CLOSED,
+                    exit_ts=naive_utc(exit_ts),
+                    exit_price=_finite(exit_price),
+                    close_reason=_clip(close_reason, 32),
+                    exit_cycle_id=_clip(exit_cycle_id, 64),
+                    gross_ret=_finite(gross_ret),
+                    net_ret=_finite(net_ret),
+                    holding_days=_finite(holding_days),
+                )
+            )
+            return bool(res.rowcount)
+
+    def mark_seen(self, leg_ids: Iterable[int], *, price: Any, seen_at: datetime) -> int:
+        """Record a dashboard sighting: ``last_seen_at``, ``last_price`` (only
+        when finite and > 0) and reset the consecutive-missing counter.
+        Open legs only. Returns rows updated."""
+        ids = [int(i) for i in leg_ids]
+        if not ids:
+            return 0
+        self._ensure_table()
+        values: Dict[str, Any] = {
+            "last_seen_at": naive_utc(seen_at),
+            "rows_missing_sessions": 0,
+            "last_missing_session": None,
+        }
+        px = _finite(price)
+        if px is not None and px > 0:
+            values["last_price"] = px
+        with session_scope(self.Session) as session:
+            res = session.execute(
+                update(RuleShadowLeg)
+                .where(RuleShadowLeg.id.in_(ids), RuleShadowLeg.status == STATUS_OPEN)
+                .values(**values)
+            )
+            return int(res.rowcount or 0)
+
+    def bump_missing(
+        self,
+        leg_ids: Iterable[int],
+        *,
+        session_date: str,
+        now: datetime,
+        lost_after: int = ROW_LOST_AFTER_SESSIONS,
+    ) -> Dict[str, int]:
+        """Count one missing ET session per open leg (at most once per
+        ``session_date``); a leg reaching ``lost_after`` becomes ``row_lost``.
+        Returns ``{"bumped": n, "row_lost": m}``."""
+        ids = [int(i) for i in leg_ids]
+        out = {"bumped": 0, "row_lost": 0}
+        if not ids:
+            return out
+        self._ensure_table()
+        sdate = str(session_date)[:10]
+        lost_at = naive_utc(now)
+        with session_scope(self.Session) as session:
+            legs = (
+                session.query(RuleShadowLeg)
+                .filter(RuleShadowLeg.id.in_(ids), RuleShadowLeg.status == STATUS_OPEN)
+                .all()
+            )
+            for leg in legs:
+                if leg.last_missing_session == sdate:
+                    continue
+                leg.rows_missing_sessions = int(leg.rows_missing_sessions or 0) + 1
+                leg.last_missing_session = sdate
+                out["bumped"] += 1
+                if leg.rows_missing_sessions >= int(lost_after):
+                    leg.status = STATUS_ROW_LOST
+                    leg.lost_at = lost_at
+                    out["row_lost"] += 1
+        return out
+
+    def mark_row_lost(self, leg_id: int, *, now: datetime) -> bool:
+        """Mark one OPEN leg ``row_lost`` explicitly. False when not open."""
+        self._ensure_table()
+        with session_scope(self.Session) as session:
+            res = session.execute(
+                update(RuleShadowLeg)
+                .where(RuleShadowLeg.id == int(leg_id), RuleShadowLeg.status == STATUS_OPEN)
+                .values(status=STATUS_ROW_LOST, lost_at=naive_utc(now))
+            )
+            return bool(res.rowcount)
+
+    # -- reads ----------------------------------------------------------------
+    def read_frame(
+        self,
+        study_id: Optional[str] = None,
+        status: Optional[str] = None,
+        *,
+        strict: bool = False,
+    ) -> pd.DataFrame:
+        """All legs (optionally one study / one status), ordered by id, with
+        UTC-aware timestamp columns. Empty frame when the table does not
+        exist yet, or on a DB error unless ``strict``."""
+        try:
+            if not self._has_table():
+                return pd.DataFrame(columns=FRAME_COLUMNS)
+            session = self.Session()
+            try:
+                q = session.query(*[getattr(RuleShadowLeg, c) for c in FRAME_COLUMNS])
+                if study_id is not None:
+                    q = q.filter(RuleShadowLeg.study_id == str(study_id))
+                if status is not None:
+                    q = q.filter(RuleShadowLeg.status == str(status))
+                rows = q.order_by(RuleShadowLeg.id).all()
+            finally:
+                session.close()
+        except Exception as exc:  # noqa: BLE001 -- dead-letter read
+            if strict:
+                raise
+            logger.warning("RuleShadowStore read failed: %s", exc)
+            return pd.DataFrame(columns=FRAME_COLUMNS)
+        df = pd.DataFrame([tuple(r) for r in rows], columns=FRAME_COLUMNS)
+        for c in _TS_COLUMNS:
+            df[c] = pd.to_datetime(df[c], utc=True, errors="coerce")
+        return df
+
+    def open_legs_frame(self, study_id: Optional[str] = None, *, strict: bool = False) -> pd.DataFrame:
+        return self.read_frame(study_id=study_id, status=STATUS_OPEN, strict=strict)
+
+    def open_leg_symbols(self, limit: Optional[int] = None) -> List[str]:
+        """Distinct symbols with an open leg, newest source entry first,
+        capped at ``limit`` (None = all; <= 0 = none). [] on failure."""
+        if limit is not None and int(limit) <= 0:
+            return []
+        df = self.open_legs_frame()
+        if df.empty:
+            return []
+        latest = df.groupby("symbol")["source_entry_ts"].max()
+        # Newest first; ties broken by symbol so the cap is deterministic.
+        order = sorted(latest.items(), key=lambda kv: (-kv[1].value if pd.notna(kv[1]) else 0, kv[0]))
+        out = [str(sym) for sym, _ in order]
+        return out if limit is None else out[: int(limit)]

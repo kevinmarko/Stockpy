@@ -1,0 +1,436 @@
+"""Rule-study shadow ledger: virtual legs that mirror main_pipeline's paper entries.
+
+Design: ``.claude/abc_rule_testing_pr_b_implementation_plan.md`` (Revision 2)
+and the pre-registration in each study's doc (``docs/experiments/s2_atr_stop.md``).
+
+Every new main_pipeline paper entry (ET entry date on or after a study's
+``start_date``) opens one leg per study arm in ``rule_shadow_legs``
+(``data/rule_shadow_store.py``), anchored on main_pipeline's own
+``avg_entry_price`` and its entry-snapshot ATR. Each regular-hours cycle then
+evaluates every open leg on the cycle's dashboard row, the SAME row for every
+arm:
+
+1. **Signal exit** -- the first row for the symbol has an upper-cased
+   ``Action Signal`` in :data:`EXIT_SIGNALS` (the set main_pipeline acts on).
+   The leg closes at the row ``Price`` with ``close_reason`` ``signal_<x>``.
+2. **ATR stop** -- otherwise
+   ``execution/paper_entry_rules.py::evaluate_atr_stop`` at the arm's
+   multiple, anchored on the leg's entry price and entry ATR; closes at the
+   row ``Price`` with ``close_reason`` ``stop_atr``.
+
+Exits are evaluated on the legs that were open BEFORE this cycle's new legs
+are opened. A leg with no row this cycle stays open and counts one missing
+ET session (once per session); after
+``data.rule_shadow_store.ROW_LOST_AFTER_SESSIONS`` consecutive sessions it
+becomes ``row_lost``. A leg with no ATR at all (no entry snapshot ATR and no
+row ATR at open) is stop-ineligible: signal exits only, never a guessed stop.
+
+Nothing here places an order or touches the paper account: the paper store
+is only read. Returns are priced with the paper broker's own cost model
+(``execution/cost_model.py::TieredCostModel.calculate_cost``, one buy at
+the entry price and one sell at the exit price, ``market`` orders, the
+row's ``Market Cap`` tier or the model's unknown-cap fallback), and
+``net_ret`` follows ``paper_closed_trades.realized_pnl_pct``'s definition:
+P&L net of both legs' costs over the entry notional.
+
+:func:`run_rule_shadow` never raises: any failure is logged and returned in
+the summary's ``error`` field. Every write is preceded by a ``may_persist()``
+call; the first False stops all further writes for the cycle.
+"""
+from __future__ import annotations
+
+import logging
+import math
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+
+import pandas as pd
+
+logger = logging.getLogger(__name__)
+
+# Must equal main_orchestrator.EXIT_SIGNALS (pinned by
+# tests/test_rule_shadow.py); copied so this module stays off the
+# orchestrator import chain.
+EXIT_SIGNALS = frozenset({"SELL", "TRIM", "RISK REDUCE", "AVOID"})
+# Must equal execution.trade_context.EXIT_SIGNAL_CLOSE_REASONS (pinned by a test).
+SIGNAL_CLOSE_REASONS: Dict[str, str] = {
+    "SELL": "signal_sell",
+    "TRIM": "signal_trim",
+    "RISK REDUCE": "signal_risk_reduce",
+    "AVOID": "signal_avoid",
+}
+STOP_ATR_CLOSE_REASON = "stop_atr"
+PIPELINE_STRATEGY_ID = "main_pipeline"
+
+ATR_SOURCE_ENTRY_SNAPSHOT = "entry_snapshot"
+ATR_SOURCE_ROW_AT_OPEN = "dashboard_at_open"
+ATR_SOURCE_UNAVAILABLE = "unavailable"
+
+SKIP_STOP_INELIGIBLE = "stop_ineligible_no_atr"
+
+
+@dataclass(frozen=True)
+class LegExit:
+    close_reason: str
+    exit_price: Optional[float]
+    detail: str
+
+
+def _positive_finite(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if (math.isfinite(f) and f > 0) else None
+
+
+def _utc(dt: Any) -> Optional[datetime]:
+    if dt is None:
+        return None
+    try:
+        ts = pd.Timestamp(dt)
+    except (TypeError, ValueError):
+        return None
+    if pd.isna(ts):
+        return None
+    ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+    return ts.to_pydatetime()
+
+
+def _et_date(dt: datetime):
+    from shared.market_hours import et_session_date
+
+    return et_session_date(dt)
+
+
+# ---------------------------------------------------------------------------
+# Pure evaluation
+# ---------------------------------------------------------------------------
+
+def rows_by_symbol(dashboard_df: Optional[pd.DataFrame]) -> Dict[str, Mapping[str, Any]]:
+    """``{SYMBOL: row}``; with duplicate rows the FIRST row wins (as in
+    ``main_orchestrator._execute_broker_orders``'s ``rows_by_symbol``)."""
+    out: Dict[str, Mapping[str, Any]] = {}
+    if dashboard_df is None or getattr(dashboard_df, "empty", True):
+        return out
+    for row in dashboard_df.to_dict("records"):
+        sym = str(row.get("Symbol", "") or "").strip().upper()
+        if sym:
+            out.setdefault(sym, row)
+    return out
+
+
+def signal_exit_reason(row: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """``signal_<x>`` when the row's upper-cased Action Signal is an exit signal."""
+    if row is None:
+        return None
+    sig = str(row.get("Action Signal", "") or "").strip().upper()
+    if sig in EXIT_SIGNALS:
+        return SIGNAL_CLOSE_REASONS[sig]
+    return None
+
+
+def evaluate_leg_exit(leg: Mapping[str, Any], row: Mapping[str, Any]) -> Tuple[Optional[LegExit], str]:
+    """``(exit, reason)`` for one open leg on its symbol's dashboard row.
+
+    Signal exit first (closes at the row Price; a missing/unusable Price
+    still closes, with ``exit_price`` None so its return is unmeasured, never
+    guessed). Otherwise the arm's ATR stop; a leg without an entry ATR is
+    stop-ineligible.
+    """
+    from execution.paper_entry_rules import evaluate_atr_stop
+
+    price = _positive_finite(row.get("Price"))
+    reason = signal_exit_reason(row)
+    if reason is not None:
+        return LegExit(reason, price, "signal"), "signal"
+    entry_atr = _positive_finite(leg.get("entry_atr"))
+    if entry_atr is None:
+        return None, SKIP_STOP_INELIGIBLE
+    mult = _positive_finite(leg.get("atr_multiple"))
+    if mult is None:
+        return None, SKIP_STOP_INELIGIBLE
+    decision, why = evaluate_atr_stop(
+        symbol=str(leg.get("symbol", "")),
+        entry_price=leg.get("source_entry_price"),
+        price=row.get("Price"),
+        entry_atr=entry_atr,
+        current_atr=row.get("ATR"),
+        multiple=mult,
+    )
+    if decision is None:
+        return None, why
+    return LegExit(
+        STOP_ATR_CLOSE_REASON, decision.price_at_decision,
+        f"stop_level={decision.stop_level:.6g} atr={decision.atr:.6g} x{decision.multiple:g}",
+    ), "triggered"
+
+
+def leg_returns(
+    entry_price: Any,
+    exit_price: Any,
+    *,
+    qty: Any = None,
+    market_cap: Any = None,
+    cost_model: Any = None,
+) -> Tuple[Optional[float], Optional[float]]:
+    """``(gross_ret, net_ret)`` of a long round trip; ``(None, None)`` when
+    either price is unusable. ``net_ret`` deducts the paper broker's cost
+    model on both sides over the entry notional (``realized_pnl_pct``'s
+    definition). ``qty`` only affects the per-share terms (FINRA TAF); an
+    unknown qty prices one share."""
+    entry = _positive_finite(entry_price)
+    exit_ = _positive_finite(exit_price)
+    if entry is None or exit_ is None:
+        return None, None
+    gross = exit_ / entry - 1.0
+    q = _positive_finite(qty) or 1.0
+    mc = _positive_finite(market_cap)
+    try:
+        if cost_model is None:
+            from execution.cost_model import TieredCostModel
+
+            cost_model = TieredCostModel()
+        buy = float(cost_model.calculate_cost("buy", q, entry, "market", mc)["total_dollars"])
+        sell = float(cost_model.calculate_cost("sell", q, exit_, "market", mc)["total_dollars"])
+    except Exception as exc:  # noqa: BLE001 -- net unmeasured, gross still honest
+        logger.warning("Rule shadow: cost model failed (%s); net return unavailable.", exc)
+        return gross, None
+    notional = entry * q
+    if notional < 1e-12:
+        return gross, None
+    net = ((exit_ - entry) * q - buy - sell) / notional
+    return gross, (net if math.isfinite(net) else None)
+
+
+def holding_days(source_entry_ts: Any, exit_ts: Any) -> Optional[float]:
+    a, b = _utc(source_entry_ts), _utc(exit_ts)
+    if a is None or b is None:
+        return None
+    return (b - a).total_seconds() / 86400.0
+
+
+def plan_new_legs(
+    study: Any,
+    *,
+    positions: Iterable[Mapping[str, Any]],
+    entry_ts_by_symbol: Mapping[str, Any],
+    entry_indicators_by_symbol: Mapping[str, Any],
+    rows: Mapping[str, Mapping[str, Any]],
+    existing_entries: Set[Tuple[str, str, datetime]],
+) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
+    """Legs to open for one study: one per arm for each main_pipeline long
+    position whose ET entry date is on/after the study start and that has
+    no leg yet. Returns ``(legs, skipped {symbol: reason})``."""
+    from execution.paper_entry_rules import entry_atr_from_indicators
+
+    legs: List[Dict[str, Any]] = []
+    skipped: Dict[str, str] = {}
+    for pos in positions:
+        sym = str(pos.get("symbol", "") or "").strip().upper()
+        if not sym:
+            continue
+        qty = _positive_finite(pos.get("qty"))
+        if qty is None:
+            skipped[sym] = "not_long"
+            continue
+        entry_ts = _utc(entry_ts_by_symbol.get(sym))
+        if entry_ts is None:
+            skipped[sym] = "entry_ts_unavailable"
+            continue
+        if _et_date(entry_ts) < study.start_date:
+            skipped[sym] = "before_study_start"
+            continue
+        key = (study.study_id, sym, entry_ts.replace(tzinfo=None))
+        if key in existing_entries:
+            continue
+        entry_price = _positive_finite(pos.get("avg_entry_price"))
+        if entry_price is None:
+            skipped[sym] = "entry_price_unavailable"
+            continue
+        row = rows.get(sym) or {}
+        atr = entry_atr_from_indicators(entry_indicators_by_symbol.get(sym))
+        atr_source = ATR_SOURCE_ENTRY_SNAPSHOT
+        if atr is None:
+            atr = _positive_finite(row.get("ATR"))
+            atr_source = ATR_SOURCE_ROW_AT_OPEN if atr is not None else ATR_SOURCE_UNAVAILABLE
+        for arm in study.arm_ids:
+            legs.append({
+                "study_id": study.study_id,
+                "arm": arm,
+                "symbol": sym,
+                "source_entry_ts": entry_ts,
+                "source_entry_price": entry_price,
+                "qty": qty,
+                "market_cap": _positive_finite(row.get("Market Cap")),
+                "atr_multiple": float(study.arms[arm]),
+                "entry_atr": atr,
+                "atr_source": atr_source,
+            })
+    return legs, skipped
+
+
+# ---------------------------------------------------------------------------
+# Runner
+# ---------------------------------------------------------------------------
+
+class _PersistBlocked(Exception):
+    pass
+
+
+def run_rule_shadow(
+    *,
+    dashboard_df: Optional[pd.DataFrame],
+    store: Any,
+    paper_store: Any,
+    now: datetime,
+    may_persist: Callable[[], bool],
+    market_open: bool,
+    studies: Optional[Sequence[Any]] = None,
+    settings_obj: Any = None,
+    cycle_id: Optional[str] = None,
+    cost_model: Any = None,
+) -> Dict[str, Any]:
+    """Advance every active study's shadow ledger by one cycle. Never raises.
+
+    ``store`` is a write-mode ``RuleShadowStore``; ``paper_store`` a
+    ``PaperAccountStore`` (read only: ``open_positions_by_strategy``,
+    ``open_position_entry_ts_by_strategy``, ``open_position_entry_indicators``).
+    ``may_persist`` is called before every write; the first False (or a
+    raise) stops the cycle's writes. ``market_open`` False -> nothing is
+    evaluated or written. ``cycle_id`` defaults to ``now``'s ISO string.
+    """
+    now_utc = _utc(now) or datetime.now(timezone.utc)
+    summary: Dict[str, Any] = {
+        "ran": False,
+        "market_open": bool(market_open),
+        "cycle_id": cycle_id or now_utc.isoformat(),
+        "legs_evaluated": 0,
+        "closed": 0,
+        "closed_by_reason": {},
+        "seen": 0,
+        "missing_bumped": 0,
+        "row_lost": 0,
+        "opened": 0,
+        "studies": {},
+        "persist_blocked": False,
+        "error": None,
+    }
+    cycle = summary["cycle_id"]
+
+    def _gate() -> None:
+        try:
+            ok = bool(may_persist())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Rule shadow: may_persist raised (%s); writing nothing more.", exc)
+            ok = False
+        if not ok:
+            summary["persist_blocked"] = True
+            raise _PersistBlocked()
+
+    try:
+        if not market_open:
+            summary["skipped_reason"] = "market_closed"
+            return summary
+        if studies is None:
+            from execution.rule_studies import active_studies
+
+            studies = active_studies()
+        studies = list(studies)
+        if not studies:
+            summary["skipped_reason"] = "no_active_studies"
+            return summary
+        from execution.rule_studies import pause_reason
+
+        by_id = {s.study_id: s for s in studies}
+        rows = rows_by_symbol(dashboard_df)
+        session_date = _et_date(now_utc).isoformat()
+        summary["ran"] = True
+
+        # -- Phase 1: exits on the legs open BEFORE this cycle's new legs ----
+        open_df = store.open_legs_frame(strict=True)
+        if not open_df.empty:
+            open_df = open_df[open_df["study_id"].isin(by_id.keys())]
+        seen: Dict[str, List[int]] = {}
+        missing: List[int] = []
+        for leg in open_df.to_dict("records"):
+            summary["legs_evaluated"] += 1
+            sym = str(leg.get("symbol") or "").upper()
+            row = rows.get(sym)
+            if row is None:
+                missing.append(int(leg["id"]))
+                continue
+            ex, _why = evaluate_leg_exit(leg, row)
+            if ex is None:
+                seen.setdefault(sym, []).append(int(leg["id"]))
+                continue
+            gross, net = leg_returns(
+                leg.get("source_entry_price"), ex.exit_price,
+                qty=leg.get("qty"), market_cap=leg.get("market_cap"), cost_model=cost_model,
+            )
+            _gate()
+            if store.close_leg(
+                int(leg["id"]), exit_ts=now_utc, exit_price=ex.exit_price,
+                close_reason=ex.close_reason, exit_cycle_id=cycle,
+                gross_ret=gross, net_ret=net,
+                holding_days=holding_days(leg.get("source_entry_ts"), now_utc),
+            ):
+                summary["closed"] += 1
+                cbr = summary["closed_by_reason"]
+                cbr[ex.close_reason] = cbr.get(ex.close_reason, 0) + 1
+        for sym, ids in seen.items():
+            _gate()
+            summary["seen"] += int(store.mark_seen(ids, price=rows[sym].get("Price"), seen_at=now_utc) or 0)
+        if missing:
+            _gate()
+            res = store.bump_missing(missing, session_date=session_date, now=now_utc) or {}
+            summary["missing_bumped"] += int(res.get("bumped", 0))
+            summary["row_lost"] += int(res.get("row_lost", 0))
+
+        # -- Phase 2: open legs for new main_pipeline entries ---------------
+        positions = (paper_store.open_positions_by_strategy([PIPELINE_STRATEGY_ID]) or {}).get(
+            PIPELINE_STRATEGY_ID, [])
+        entry_ts_raw = paper_store.open_position_entry_ts_by_strategy([PIPELINE_STRATEGY_ID]) or {}
+        entry_ts_by_symbol = {
+            str(sym).upper(): ts for (sid, sym), ts in entry_ts_raw.items() if sid == PIPELINE_STRATEGY_ID
+        }
+        try:
+            indicators = paper_store.open_position_entry_indicators(PIPELINE_STRATEGY_ID) or {}
+        except Exception as exc:  # noqa: BLE001 -- fall back to the row ATR, recorded in atr_source
+            logger.warning("Rule shadow: entry snapshots unavailable (%s); using the row ATR.", exc)
+            indicators = {}
+        all_legs = store.read_frame(strict=True)
+        existing: Set[Tuple[str, str, datetime]] = set()
+        for r in all_legs[["study_id", "symbol", "source_entry_ts"]].itertuples(index=False):
+            ts = _utc(r.source_entry_ts)
+            if ts is not None:
+                existing.add((str(r.study_id), str(r.symbol).upper(), ts.replace(tzinfo=None)))
+        for study in studies:
+            info: Dict[str, Any] = {"paused": None, "opened": 0, "skipped": {}}
+            summary["studies"][study.study_id] = info
+            why = pause_reason(study, settings_obj)
+            if why is not None:
+                info["paused"] = why
+                continue
+            legs, skipped = plan_new_legs(
+                study, positions=positions, entry_ts_by_symbol=entry_ts_by_symbol,
+                entry_indicators_by_symbol=indicators, rows=rows, existing_entries=existing,
+            )
+            info["skipped"] = {k: v for k, v in skipped.items() if v != "before_study_start"}
+            if not legs:
+                continue
+            _gate()
+            n = int(store.open_legs(legs, opened_at=now_utc, opened_cycle_id=cycle) or 0)
+            info["opened"] = n
+            summary["opened"] += n
+        return summary
+    except _PersistBlocked:
+        logger.info("Rule shadow: may_persist() is False; stopped writing for this cycle.")
+        return summary
+    except Exception as exc:  # noqa: BLE001 -- never crash the cycle (CONSTRAINT #6)
+        logger.warning("Rule shadow ledger failed this cycle: %s", exc, exc_info=True)
+        summary["error"] = f"{type(exc).__name__}: {exc}"
+        return summary
