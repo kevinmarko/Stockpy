@@ -659,6 +659,30 @@ def test_open_legs_are_marked_at_the_last_completed_session_close_not_todays_bar
     assert bt["mtm"] and bt["span"][-1] == days[4]
 
 
+def test_open_sleeve_leg_with_unknown_fees_is_estimated_not_dropped():
+    """An open sleeve leg whose real entry fees are unknown is booked exactly
+    like a shadow leg (cost-model entry + exit) and flagged, so one unknown fee
+    never makes the arm permanently unmeasurable (contradicts None)."""
+    days = DAYS[:6]
+    today = days[5]
+    sym = rpt.StoredCloses(_series(days, [100, 101, 103, 102, 104, 150]), today)
+    spy = rpt.StoredCloses(_series(days, [400] * 6), today)
+    cal = rpt.session_days(days[0], today)
+    pos = {d: i for i, d in enumerate(cal)}
+    shadow = _e_leg(ENT, "B", days[1], "O", W, None, status="open")
+    shadow["source_entry_price"] = 100.5
+    want = rpt._leg_book(shadow, sym, spy, 1.0, cal, pos, cal[-1])
+    for bad in (None, float("nan"), -1.0):
+        sleeve = dict(shadow, **{rpt.SLEEVE_ENTRY_FEES_KEY: bad})
+        got = rpt._leg_book(sleeve, sym, spy, 1.0, cal, pos, cal[-1])
+        assert got["unmeasured"] is None and got["fees_estimated"] is True
+        assert got["values"] == pytest.approx(want["values"])
+    assert want["fees_estimated"] is False
+    # Known fees: the real entry fees, only the exit cost estimated (not flagged).
+    known = rpt._leg_book(dict(shadow, **{rpt.SLEEVE_ENTRY_FEES_KEY: 0.0}), sym, spy, 1.0, cal, pos, cal[-1])
+    assert known["unmeasured"] is None and known["fees_estimated"] is False
+
+
 def test_a_losing_week_beyond_1_5x_controls_blocks_adopt():
     # A never loses a week (loss 0); B wins every other week but has one losing week.
     days = rpt.session_days(ENT.start_date, date(2027, 2, 26))
@@ -1490,7 +1514,7 @@ def test_sleeve_legs_from_rows_use_real_fills_and_fees():
     short, bbb = legs["B"]
     assert short["status"].startswith("short")  # never a sleeve leg: the book leaves it unmeasured
     assert bbb["status"] == "open" and bbb["notional"] == 200.0 and bbb[rpt.SLEEVE_ENTRY_FEES_KEY] == 0.4
-    # Unknown open fees stay None (the leg is unmeasured, never charged 0).
+    # Unknown open fees stay None (never charged 0; the book estimates them).
     legs = _sleeve_legs(opens=opens, entry_ts={(_sid("B"), "BBB"): _utc(d, "10:30")})
     assert legs["B"][0][rpt.SLEEVE_ENTRY_FEES_KEY] is None
 
@@ -1553,8 +1577,17 @@ def test_open_positions_pay_their_entry_fees_and_the_model_exit_cost():
     assert free["book_total"] == pytest.approx((1000.0 / CASH) * exit_cost)
     assert paid["book_total"] - free["book_total"] == pytest.approx(-5.0 / CASH)
     assert free["open"] == 1 and free["legs_unmeasured"] == 0
+    assert free["legs_entry_fees_estimated"] == 0
+    # Unknown fees: estimated with the cost model (entry + exit, like a shadow
+    # leg) and counted, never 0 and never a permanently unmeasured arm.
     unknown = book(None)
-    assert unknown["legs_unmeasured"] == 1 and unknown["book_total"] is None and unknown["unmeasured_reason"]
+    from execution.rule_shadow import leg_returns
+
+    _g, net = leg_returns(100.0, 100.0, qty=10.0, market_cap=None)
+    assert unknown["legs_unmeasured"] == 0 and unknown["unmeasured_reason"] is None
+    assert unknown["legs_entry_fees_estimated"] == 1
+    assert unknown["book_total"] == pytest.approx((1000.0 / CASH) * net)
+    assert unknown["book_total"] < free["book_total"]  # the estimate charges an entry cost too
 
 
 @pytest.mark.parametrize("shadow_mean, expected", [
