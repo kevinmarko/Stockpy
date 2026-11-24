@@ -402,10 +402,13 @@ class Settings(BaseSettings):
         ge=0,
         le=200,
         description=(
-            "Cap on how many symbols with an open rule-study shadow leg are kept in "
-            "the analysis universe after main_pipeline has closed them (so the leg "
-            "still gets a dashboard row to exit on). Oldest legs beyond the cap are "
-            "reported as row_lost, never guessed. 0 disables the universe addition."
+            "Per-study cap on how many symbols with an open rule-study shadow leg are "
+            "added to the analysis universe for that leg alone (newest legs first, "
+            "counted after the symbols already in the universe), so the leg still gets "
+            "a dashboard row to exit on. Each active study gets its own cap, so at most "
+            "cap x active studies symbols are added. A study's legs beyond its cap get "
+            "no row and are reported row_lost, never guessed. 0 disables the universe "
+            "addition."
         ),
     )
     PAPER_PIPELINE_PROBE_WEIGHT: float = Field(

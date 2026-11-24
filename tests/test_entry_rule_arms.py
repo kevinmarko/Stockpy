@@ -30,7 +30,7 @@ def entry_study(profiles, study_id="s3_entry_rules"):
     return RuleStudy(
         study_id=study_id, title="test entry study", doc_path="docs/experiments/s3_entry_rules.md",
         start_date=date(2026, 11, 25), kind=KIND_ENTRY, arms={a: 2.5 for a in profiles},
-        entry_profiles=profiles, planned_days=60, min_divergent_days=40,
+        entry_profiles=profiles, planned_days=60, min_divergent_weeks=8, min_agreement_entries=30, max_row_lost_share=0.10, benchmark_symbol="SPY",
     )
 
 

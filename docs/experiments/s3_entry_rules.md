@@ -371,12 +371,12 @@ registers only the trigger.
 - **Missed live positions.** A main_pipeline position opened after the start
   date on a cycle the shadow step missed has no arm-A leg, so it never counts
   toward arm A's sector cap.
-- **Candidate order.** Cap decisions replay the order in which the candidates
-  were recorded. With the execution priority queue on
-  (`EXECUTION_PRIORITY_QUEUE_ENABLED`), queued names are recorded at drain
-  time, so that order can differ from the live loop's processing order and
-  the path-dependent caps (B's lifted sector cap, G's daily cap) may be
-  replayed on a different path. The study no longer pauses on it.
+- **Candidate order.** Cap decisions replay the live loop's processing order:
+  `_execute_broker_orders` captures that order (after its entry-cap reorder)
+  and publishes the candidates sorted by it, even when the execution priority
+  queue (`EXECUTION_PRIORITY_QUEUE_ENABLED`) records queued names at drain
+  time. So the study does not pause on the queue. A candidate the loop never
+  reached keeps its recorded position at the end.
 - **Signal quality is fixed.** The candidates are the ones the pipeline
   produced. The study cannot say anything about better signals.
 - **Survivorship.** Legs follow live decisions, so entries are not

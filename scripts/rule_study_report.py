@@ -1327,7 +1327,9 @@ def _load_observed_sessions(store: Any, study: RuleStudy) -> Tuple[Optional[set]
     if not callable(fn):
         return None, "RuleShadowStore.observed_sessions is not available", False
     try:
-        got = fn(study.study_id)
+        # strict=True: a DB error must raise (DATA UNAVAILABLE), never come
+        # back as an empty set that reads as "no sessions observed".
+        got = fn(study.study_id, strict=True)
     except Exception as exc:  # noqa: BLE001 -- reported; never frozen
         return None, f"observed sessions unreadable: {type(exc).__name__}: {exc}", True
     if got is None:

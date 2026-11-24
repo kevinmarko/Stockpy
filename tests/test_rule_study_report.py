@@ -1107,7 +1107,7 @@ def test_main_passes_observed_sessions_and_stored_spy(monkeypatch):
     rss.RuleShadowStore()._ensure_table()
     seen = {}
     monkeypatch.setattr(rss.RuleShadowStore, "observed_sessions",
-                        lambda self, study_id: seen.setdefault("id", study_id) and {"2026-11-25"}, raising=False)
+                        lambda self, study_id, *, strict=False: seen.setdefault("id", study_id) and {"2026-11-25"}, raising=False)
     monkeypatch.setattr(rpt, "_load_benchmark_closes", lambda symbol, since, today: seen.setdefault("sym", symbol))
     real_build = rpt.build_report
 
@@ -1119,3 +1119,24 @@ def test_main_passes_observed_sessions_and_stored_spy(monkeypatch):
     assert rpt.main(["--study", "s3_entry_rules", "--json"]) == 0
     assert seen["id"] == "s3_entry_rules" and seen["sym"] == "SPY"
     assert seen["kwargs"]["observed_sessions"] == {"2026-11-25"} and seen["kwargs"]["benchmark"] == "SPY"
+
+
+def test_observed_sessions_are_read_strictly_so_a_db_error_is_unavailable():
+    """A DB error in the store must surface as DATA UNAVAILABLE, never as an
+    empty set (no observed sessions) that a hard-stop read could freeze."""
+
+    import scripts.rule_study_report as rsr
+    from execution.rule_studies import get_study
+
+    calls = []
+
+    class _Store:
+        def observed_sessions(self, study_id, *, strict=False):
+            calls.append(strict)
+            if strict:
+                raise RuntimeError("db locked")
+            return set()
+
+    got, reason, raised = rsr._load_observed_sessions(_Store(), get_study("s3_entry_rules"))
+    assert calls == [True]
+    assert got is None and raised is True and "db locked" in reason
