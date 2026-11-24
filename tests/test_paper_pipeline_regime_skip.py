@@ -430,3 +430,18 @@ def test_entry_rule_off_semantics():
     )
     assert budget.remaining_entries is None
     assert budget.entry_count_unavailable is False
+
+
+def test_paper_regime_floor_resizes_kill_switch_held_buys_too(monkeypatch, tmp_path):
+    """Stage 3 review: the paper-only floor rescale runs AFTER the macro-held
+    BUYs are restored, so they are re-sized like every other paper BUY."""
+    s = main_orchestrator.settings
+    monkeypatch.setattr(s, "HMM_REGIME_GATE_MODE", "size_down", raising=False)
+    monkeypatch.setattr(s, "HMM_BEAR_MIN_SIZE_MULTIPLIER", 0.25, raising=False)
+    monkeypatch.setattr(s, "MAX_POSITION_WEIGHT", 0.20, raising=False)
+    monkeypatch.setattr(s, "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER", 0.50, raising=False)
+    macro = _macro(vix=35.0, hmm_on=0.1)  # kill switch on; p below both floors
+    df = _held_buy_df(**{"Kelly Target": 0.02, "Regime_Multiplier": 0.25})
+    broker, _ = _run(monkeypatch, df, macro=macro, skip_on=True, tmp_path=tmp_path)
+    # 0.02 x 0.50 / 0.25 = 0.04 of 100k equity at $10 -> 400 shares (not 200).
+    assert [(o.symbol, o.qty) for o in broker.submitted] == [("AGNC", pytest.approx(400.0))]

@@ -1865,8 +1865,7 @@ async def _execute_broker_orders(
                 probe_gross_left = max(0.0, gross_cap - existing / equity_now)
 
         now = datetime.now(timezone.utc)
-        # Paper-only regime floor (None = unchanged): re-sizes BUY rows only.
-        records = _paper_regime_floor_rows(final_df.to_dict("records"), macro_dto)
+        records = final_df.to_dict("records")
         # Dry runs place nothing, so they log nothing: a "taken" row must mean
         # an order the paper broker actually accepted.
         decision_recorder = None if dry_run else _new_entry_decision_recorder(cycle_id, now)
@@ -1957,6 +1956,10 @@ async def _execute_broker_orders(
                     "Paper regime gates skipped: %d macro-held BUY row(s) are paper BUY candidates.",
                     _restored,
                 )
+
+        # Paper-only regime floor (None = unchanged): re-sizes the BUY rows,
+        # after the macro-held BUYs above are restored so they are re-sized too.
+        records[:] = _paper_regime_floor_rows(records, macro_dto)
 
         # Entry discipline + ATR stop + earnings blackout + run-up filter
         # (execution/paper_entry_rules.py). With every rule at 0, entry_budget
