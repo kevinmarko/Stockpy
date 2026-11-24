@@ -785,7 +785,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/rule_study_promotion_store.py:102",
+        "site": "data/rule_study_promotion_store.py:121",
         "via": []
       },
       {
@@ -1003,7 +1003,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/rule_study_promotion_store.py:103",
+        "site": "data/rule_study_promotion_store.py:122",
         "via": []
       },
       {
@@ -1311,7 +1311,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/rule_study_promotion_store.py:103",
+        "site": "data/rule_study_promotion_store.py:122",
         "via": []
       },
       {
@@ -2732,7 +2732,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "execution/rule_study_promotion.py:453",
+        "site": "execution/rule_study_promotion.py:621",
         "via": []
       },
       {

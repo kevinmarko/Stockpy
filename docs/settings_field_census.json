@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "938b0e4403491eb68f6be00688377c176692aef9",
+    "git_commit": "ea36dabc5db14288967c2f2ca81d9c7718363e24",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -4257,7 +4257,7 @@
       {
         "field": "RULE_STUDY_AUTO_ADOPT_ENABLED",
         "name_literal_sites": [
-          "execution/rule_study_promotion.py:453",
+          "execution/rule_study_promotion.py:621",
           "settings_keysets.py:473"
         ],
         "name_literal_site_count": 2,
