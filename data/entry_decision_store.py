@@ -170,6 +170,15 @@ class EntryDecision:
     rule_earnings: Optional[str] = None
     rule_cooldown: Optional[str] = None
     rule_caps: Optional[str] = None
+    #: The regime vetoes' verdict for this candidate (entry-rule study S3 arm F):
+    #: None = no regime veto would apply, "macro_kill_switch" / "hmm_regime" =
+    #: that veto would have blocked it had the paper path not skipped the
+    #: regime gates, "unavailable" = could not be judged (no HMM reading /
+    #: macro DTO). Same vocabulary rules as the other ``rule_*`` verdicts.
+    rule_regime: Optional[str] = None
+    #: HMM risk-on probability the cycle sized with (None when unmeasured), so
+    #: an arm can recompute max(floor, p) at its own regime floor.
+    hmm_risk_on_probability: Optional[float] = None
 
 
 _DECISION_FIELDS = frozenset(EntryDecision.__dataclass_fields__)
