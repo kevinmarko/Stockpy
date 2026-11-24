@@ -8,10 +8,18 @@ Plan: `.claude/s3_entry_rule_arms_implementation_plan.md` (approved 2026-11-24, 
 - [x] Arm entry simulator, entry-study legs and the `weight` column (B1, Opus)
 - [x] Entry-study pause, decision-log columns and the report's entry branch (B2, Sonnet)
 - [x] Pre-registration `docs/experiments/s3_entry_rules.md` (B3, Sonnet)
-- [x] Would-be weight for rule-withheld BUYs; pause S3 under the priority queue (lead, from B1's findings)
+- [x] Would-be weight for rule-withheld BUYs (lead, from B1's findings)
 - [x] Docs: execution, testing, history, CLAUDE/AGENTS
-- [ ] Port the report's entry branch into `execution/rule_study_read.py` once the UI PR-1 lands
-- [ ] Fable pre-PR review; fix the findings
+- [x] Fable pre-PR review; fixed (raw-sum sign-flip p, NaN Kelly gets no probe, arm-own stop cooldown, one write for all arms)
+- [x] Review wave 1 (3 reviewers: pipeline, bugs/wiring, maths); fixed:
+  - Re-registered S3 against the deployed live control (A = live; B–G change one rule each, G and C re-apply the caps the operator turned off); dropped the priority-queue pause (candidates are published in the live loop's order instead)
+  - Lead: candidates in loop order, `open_at_start`, `kill_switch_active`, arm F veto mirrors `_kill_switch_forces_hold`, RuleShadowStep hand-off test
+  - Sim/ledger (Opus): cycle-wide blocks, pre-study holdings from `open_at_start`, `rule_study_runs` marker + `observed_sessions`, pause WARNING, per-study universe cap, migration race, perf
+  - Report (Opus): SPY market adjustment, observed sessions only, per-arm divergent weeks + NOT_MEASURED, exact sign-flip p, Holm tie-break, agreement minimum, row_lost block; pre-registration amended before the start
+  - Integration: strict `observed_sessions` read in the report
+- [x] Merged main (#1342, #1343); ported the S3 read into `execution/rule_study_read.py`; the API passes S3 its observed sessions and decisions
+- [ ] Review wave 2 (3 fresh reviewers); fix the findings
+- [ ] Merge main again (#1344 webapp panels)
 - [ ] `make local-ci` green, PR, merge, sync the main checkout
 
 ## Stage 2: paper arm sleeves
