@@ -4145,6 +4145,15 @@ class TestSendTestAlert:
         assert "slack**: ❌ Failed" in result
 
     def test_import_resolves_without_error(self, monkeypatch):
+        # Stub only the transport: what this pins is that
+        # ``from alerting_mcp.notifier import send`` resolves inside the tool.
+        # Unstubbed, the default channel list made this test POST a real "Test
+        # Alert" push to https://ntfy.sh/investyo-alerts on every suite run
+        # (found by the 2026-11-24 offline-suite network sweep).
+        import alerting_mcp.notifier as notifier_mod
+
+        monkeypatch.setattr(notifier_mod, "send", lambda title, msg, priority="default": {})
+
         result = srv.send_test_alert()
         assert "Test alert failed" not in result
 

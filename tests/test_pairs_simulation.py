@@ -4,6 +4,12 @@ import pytest
 from signals.pairs_trading import generate_pairs_signals
 from pairs.simulation import run_pairs_backtrader_simulation
 
+from tests._offline_network_guard import block_external_network  # noqa: F401  (fixture)
+
+# Hermetic: this module reaches SEC EDGAR / Yahoo / Wikipedia only by accident (see
+# tests/_offline_network_guard.py); fail those calls like a blocked network does.
+pytestmark = pytest.mark.usefixtures("block_external_network")
+
 def test_pairs_backtrader_simulation():
     """
     Test that the Backtrader pairs trading backtester runs successfully
