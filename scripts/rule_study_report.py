@@ -244,8 +244,10 @@ def sign_flip_lower_bound(
         if g < 2:
             return {"n": n, "mean": mean, "lower_bound": None, "clusters": g,
                     "reason": "fewer than 2 entry-week clusters"}
-        return {"n": n, "mean": mean, "lower_bound": mean, "clusters": g,
-                "reason": "degenerate spread (all d equal within each week)"}
+        # No spread across weeks means no measurable uncertainty, not zero
+        # uncertainty: report no bound (inference unavailable), never the mean.
+        return {"n": n, "mean": mean, "lower_bound": None, "clusters": g,
+                "reason": "degenerate spread across week clusters: lower bound unavailable"}
     rng = np.random.default_rng(int(seed))
     signs = rng.choice(np.array([-1.0, 1.0]), size=(int(draws), g))
     # Elementwise multiply-sum, not ``@``: Accelerate BLAS on macOS raises spurious
@@ -435,6 +437,10 @@ def build_report(
             res["verdict"] = VERDICT_ADOPT
             res["verdict_reason"] = "lower bound > 0 and 5th-percentile trade no worse than control"
             adopt.append((float(inf["lower_bound"]), arm))
+        elif inf["lower_bound"] is None:
+            res["verdict"] = VERDICT_KEEP
+            res["verdict_reason"] = (f"inference unavailable ({inf['reason']}); "
+                                     "cannot adopt, keep the control value")
         else:
             res["verdict"] = VERDICT_KEEP
             res["verdict_reason"] = "decision rule not met; keep the control value"
@@ -477,10 +483,14 @@ def format_report(rep: Dict[str, Any]) -> str:
     lines.append(
         f"  excluded non-rule real closes: {ag['excluded_non_rule_close']}, pending today: {ag['pending_today']}"
     )
+    if rep.get("data_unavailable"):
+        lines.append(f"DATA UNAVAILABLE: {rep['data_unavailable']}. Nothing computed or frozen; rerun.")
     if not rep["read_point"]:
         lines.append("Read point not reached: progress only (no differences, no verdict).")
         return "\n".join(lines)
     lines.append(f"READ POINT ({rep['read_point_reason']}).")
+    if rep.get("read_pending"):
+        lines.append(f"  READ PENDING, not frozen: {rep['read_pending']}. The next run tries again.")
     if rep.get("frozen_read_path"):
         lines.append(f"  Frozen read of {rep['today_et']} ET ({rep['frozen_read_path']}); later runs print this read.")
     if rep.get("frozen_read_error"):
@@ -521,12 +531,30 @@ def frozen_read_path(study: RuleStudy) -> Path:
     return Path(settings.OUTPUT_DIR) / "rule_studies" / f"{study.study_id}_read.json"
 
 
-def freeze_or_load_read(study: RuleStudy, rep: Dict[str, Any], path: Optional[Path] = None) -> Dict[str, Any]:
+def read_pending_reason(rep: Mapping[str, Any]) -> Optional[str]:
+    """Why a read-point report must not be frozen yet: the shadow agreement or
+    an arm's verdict is unavailable (a transient gap, not a finding)."""
+    ag = rep.get("shadow_agreement") or {}
+    if ag.get("rate") is None:
+        return f"shadow agreement unavailable: {ag.get('reason')}"
+    for arm, r in sorted((rep.get("results") or {}).items()):
+        if r.get("verdict") is None:
+            return f"arm {arm} verdict unavailable: {r.get('verdict_reason')}"
+    return None
+
+
+def freeze_or_load_read(
+    study: RuleStudy, rep: Dict[str, Any], path: Optional[Path] = None,
+    *, data_unavailable: Optional[str] = None,
+) -> Dict[str, Any]:
     """The pre-registered single read. The first report at the read point is
     written to ``path`` (atomically); every later run prints that frozen read
     instead of recomputing, so the verdict cannot drift as legs keep moving.
     Before the read point nothing is written. A frozen file that cannot be
-    read is reported as such, never silently replaced."""
+    read is reported as such, never silently replaced. A report that could not
+    load its data (``data_unavailable``) or whose agreement/verdict is
+    unavailable is never frozen: it is marked ``read_pending`` and the next run
+    tries again, so a transient failure cannot become the study's one read."""
     path = path or frozen_read_path(study)
     if path.exists():
         try:
@@ -538,8 +566,18 @@ def freeze_or_load_read(study: RuleStudy, rep: Dict[str, Any], path: Optional[Pa
             return out
         frozen["frozen_read_path"] = str(path)
         return frozen
+    if data_unavailable:
+        out = dict(rep)
+        out["results"], out["recommended_arm"] = None, None
+        out["data_unavailable"] = data_unavailable
+        if out.get("read_point"):
+            out["read_pending"] = data_unavailable
+        return out
     if not rep.get("read_point"):
         return rep
+    pending = read_pending_reason(rep)
+    if pending is not None:
+        return dict(rep, read_pending=pending)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".json.tmp")
@@ -559,15 +597,24 @@ def main(argv=None) -> int:
     from data.rule_shadow_store import RuleShadowStore
 
     studies = [get_study(args.study)] if args.study else list(active_studies())
-    legs = RuleShadowStore(readonly=True).read_frame()
+    legs_error: Optional[str] = None
+    try:
+        legs = RuleShadowStore(readonly=True).read_frame(strict=True)
+    except Exception as exc:  # noqa: BLE001 -- reported; never frozen as an empty read
+        legs, legs_error = pd.DataFrame(), f"shadow legs unreadable: {type(exc).__name__}: {exc}"
     real = _load_real_closes()
+    unavailable = legs_error or (None if real is not None else "real main_pipeline closes unreadable")
     today = _today_et()
-    reports = [freeze_or_load_read(s, build_report(s, legs, real, today)) for s in studies if s is not None]
+    reports = [
+        freeze_or_load_read(s, build_report(s, legs, real, today), data_unavailable=unavailable)
+        for s in studies if s is not None
+    ]
     if args.json:
         print(json.dumps(reports, default=str, indent=2))
     else:
         print("\n\n".join(format_report(r) for r in reports) if reports else "No rule studies registered.")
-    return 0
+    # Non-zero when a report could not load its data (never a silent empty read).
+    return 2 if any(r.get("data_unavailable") for r in reports) else 0
 
 
 if __name__ == "__main__":

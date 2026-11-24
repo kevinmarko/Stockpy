@@ -64,7 +64,6 @@ STOP_ATR_CLOSE_REASON = "stop_atr"
 PIPELINE_STRATEGY_ID = "main_pipeline"
 
 ATR_SOURCE_ENTRY_SNAPSHOT = "entry_snapshot"
-ATR_SOURCE_ROW_AT_OPEN = "dashboard_at_open"
 ATR_SOURCE_UNAVAILABLE = "unavailable"
 
 SKIP_STOP_INELIGIBLE = "stop_ineligible_no_atr"
@@ -123,6 +122,21 @@ def rows_by_symbol(dashboard_df: Optional[pd.DataFrame]) -> Dict[str, Mapping[st
     return out
 
 
+def exit_rows_by_symbol(dashboard_df: Optional[pd.DataFrame]) -> Dict[str, Mapping[str, Any]]:
+    """``{SYMBOL: first row carrying an exit signal}``. The live path exits a
+    symbol when ANY of its dashboard rows has an exit signal
+    (``main_orchestrator``'s ``signal_exit_symbols`` and its per-record exit
+    loop), so a duplicate HOLD row ahead of a SELL row must not hide the exit."""
+    out: Dict[str, Mapping[str, Any]] = {}
+    if dashboard_df is None or getattr(dashboard_df, "empty", True):
+        return out
+    for row in dashboard_df.to_dict("records"):
+        sym = str(row.get("Symbol", "") or "").strip().upper()
+        if sym and sym not in out and signal_exit_reason(row) is not None:
+            out[sym] = row
+    return out
+
+
 def signal_exit_reason(row: Optional[Mapping[str, Any]]) -> Optional[str]:
     """``signal_<x>`` when the row's upper-cased Action Signal is an exit signal."""
     if row is None:
@@ -138,8 +152,9 @@ def evaluate_leg_exit(leg: Mapping[str, Any], row: Mapping[str, Any]) -> Tuple[O
 
     Signal exit first (closes at the row Price; a missing/unusable Price
     still closes, with ``exit_price`` None so its return is unmeasured, never
-    guessed). Otherwise the arm's ATR stop; a leg without an entry ATR is
-    stop-ineligible.
+    guessed). Otherwise the arm's ATR stop, with the live rule's ATR choice:
+    the entry-snapshot ATR when the leg has one, else the CURRENT row ATR on
+    every cycle (``paper_entry_rules.evaluate_atr_stop``).
     """
     from execution.paper_entry_rules import evaluate_atr_stop
 
@@ -147,9 +162,7 @@ def evaluate_leg_exit(leg: Mapping[str, Any], row: Mapping[str, Any]) -> Tuple[O
     reason = signal_exit_reason(row)
     if reason is not None:
         return LegExit(reason, price, "signal"), "signal"
-    entry_atr = _positive_finite(leg.get("entry_atr"))
-    if entry_atr is None:
-        return None, SKIP_STOP_INELIGIBLE
+    entry_atr = _positive_finite(leg.get("entry_atr"))  # None -> current row ATR
     mult = _positive_finite(leg.get("atr_multiple"))
     if mult is None:
         return None, SKIP_STOP_INELIGIBLE
@@ -165,7 +178,8 @@ def evaluate_leg_exit(leg: Mapping[str, Any], row: Mapping[str, Any]) -> Tuple[O
         return None, why
     return LegExit(
         STOP_ATR_CLOSE_REASON, decision.price_at_decision,
-        f"stop_level={decision.stop_level:.6g} atr={decision.atr:.6g} x{decision.multiple:g}",
+        f"stop_level={decision.stop_level:.6g} atr={decision.atr:.6g} x{decision.multiple:g} "
+        f"atr_source={decision.atr_source}",
     ), "triggered"
 
 
@@ -262,11 +276,11 @@ def plan_new_legs(
             skipped[sym] = "entry_price_unavailable"
             continue
         row = rows.get(sym) or {}
+        # Entry-snapshot ATR only (the live rule's frozen ATR). Without one the
+        # leg keeps entry_atr None and its stop reads the CURRENT row ATR each
+        # cycle, exactly like evaluate_atr_stops; never freeze the row ATR here.
         atr = entry_atr_from_indicators(entry_indicators_by_symbol.get(sym))
-        atr_source = ATR_SOURCE_ENTRY_SNAPSHOT
-        if atr is None:
-            atr = _positive_finite(row.get("ATR"))
-            atr_source = ATR_SOURCE_ROW_AT_OPEN if atr is not None else ATR_SOURCE_UNAVAILABLE
+        atr_source = ATR_SOURCE_ENTRY_SNAPSHOT if atr is not None else ATR_SOURCE_UNAVAILABLE
         for arm in study.arm_ids:
             legs.append({
                 "study_id": study.study_id,
@@ -357,6 +371,7 @@ def run_rule_shadow(
 
         by_id = {s.study_id: s for s in studies}
         rows = rows_by_symbol(dashboard_df)
+        exit_rows = exit_rows_by_symbol(dashboard_df)
         session_date = _et_date(now_utc).isoformat()
         summary["ran"] = True
 
@@ -369,7 +384,7 @@ def run_rule_shadow(
         for leg in open_df.to_dict("records"):
             summary["legs_evaluated"] += 1
             sym = str(leg.get("symbol") or "").upper()
-            row = rows.get(sym)
+            row = exit_rows.get(sym) or rows.get(sym)
             if row is None:
                 missing.append(int(leg["id"]))
                 continue
@@ -409,8 +424,11 @@ def run_rule_shadow(
         }
         try:
             indicators = paper_store.open_position_entry_indicators(PIPELINE_STRATEGY_ID) or {}
-        except Exception as exc:  # noqa: BLE001 -- fall back to the row ATR, recorded in atr_source
-            logger.warning("Rule shadow: entry snapshots unavailable (%s); using the row ATR.", exc)
+        except Exception as exc:  # noqa: BLE001 -- no snapshot ATR: legs open with entry_atr None
+            logger.warning(
+                "Rule shadow: entry snapshots unavailable (%s); legs open without an entry ATR "
+                "(stops use the current row ATR).", exc,
+            )
             indicators = {}
         all_legs = store.read_frame(strict=True)
         existing: Set[Tuple[str, str, datetime]] = set()
