@@ -180,3 +180,110 @@ B1 and B2 are independent of the checkpoint review's outcome and start immediate
     rows with `experiment_arm` set;
   - `feature_freeze_status.py` count unchanged;
   - `rule_arm_report.py` shows the pair as open.
+
+---
+
+## Revision 2 (2026-11-23, after Fable's checkpoint review): S2 runs as a shadow ledger
+
+This revision supersedes "Arm runner", "Step", "Report", "Settings" and B3 above. The ids, the isolation
+work and the `experiment_arm` wiring (commit 1c8a9e86c) stay. They are the base for later
+entry-rule studies, where an arm's book genuinely differs from A's.
+
+**Why the switch.** Fable's review found that live mirrored arms differ from A for reasons other than
+the stop multiple:
+- (H2) a cash, gross-cap, risk-gate or stale-quote miss hits one arm only;
+- (H3) exits land a cycle apart;
+- (H4) fill drift moves the arm's stop anchor and makes d never exactly 0;
+- (H7) idempotency pitfalls: `_already_filled` reports FILLED at an unapplied quote, the store's
+  `entry_ts` is naive UTC, and REJECTED rows are upserted;
+- (H6) A re-enters while C still holds, which collides on the (symbol, strategy_id) key.
+
+An in-cycle shadow ledger evaluates every arm, A included, on **the same dashboard row, at the same
+price, in the same cycle**. That makes pairing exact, removes H2/H3/H4/H6/H7, and needs no capital
+(the FMP paper fills are a deterministic cost model anyway, so live fills add little realism here).
+Disclosed loss: a few seconds of quote drift between decision and fill. Costs are applied with the same
+`execution/cost_model.py` model the paper broker uses.
+
+### Design
+- **Store** `data/rule_shadow_store.py`, table `rule_shadow_legs`, DB via `db_config`, plus a conftest
+  fixture `_isolate_rule_shadow_db_in_tests` (the `_isolate_entry_decision_db_in_tests` pattern).
+  - Leg key: `(study_id, arm, symbol, source_entry_ts)`, unique, so a write is idempotent.
+  - Columns:
+    - `atr_multiple`
+    - `source_entry_price`, the entry anchor: A's `avg_entry_price`
+    - `entry_atr`, `atr_source`
+    - `opened_at`, `status` (`open` | `closed` | `row_lost`)
+    - `exit_ts`, `exit_price`, `close_reason` (`signal_<x>` | `stop_atr`)
+    - `exit_cycle_id`
+    - `gross_ret`, `net_ret` (cost model)
+    - `holding_days`
+    - `last_price`, `last_seen_at` (for mark-to-market), `rows_missing_sessions`
+  - Timestamps are UTC-aware.
+- **Registry** `execution/rule_studies.py`:
+  - `RuleStudy(study_id, doc_path, start_date, control_arm="A", arms={"A": 2.5, "B": 2.0, "C": 3.5},
+    control_setting="PAPER_PIPELINE_ATR_STOP_MULTIPLE", planned_entries=100, min_divergent=25,
+    hard_stop_weeks=26, status)`.
+  - `MAX_ACTIVE_STUDIES = 2`.
+  - A study **pauses new legs** (existing legs still run to exit) when the live control
+    (`PAPER_PIPELINE_ATR_STOP_MULTIPLE`) no longer equals arm A's value.
+- **Runner** `execution/rule_shadow.py`. It is pure evaluation plus `run_rule_shadow(...)`, never raises,
+  and checks `may_persist` before every write.
+  - **Opening legs:** each main_pipeline open paper position with `entry_ts ≥ study start` and no legs
+    yet opens one leg per arm, A included.
+    - Anchor: A's `avg_entry_price` and A's entry-snapshot ATR (`open_position_entry_indicators`).
+    - Missing entry ATR falls back to the row's `ATR`, recorded in `atr_source`. If there is no ATR at
+      all, the legs are opened with `entry_atr` NULL and are stop-ineligible, never guessed.
+    - Late detection (a missed cycle) still anchors exactly, because the anchor is A's entry, not the
+      cycle's price.
+  - **Exits:** evaluate open legs only while the US regular session is open, the same as A.
+    1. **Signal exit:** the first dashboard row per symbol has an upper-cased `Action Signal` in
+       `EXIT_SIGNALS`. Exit at the row `Price`.
+    2. **Stop:** otherwise `paper_entry_rules.evaluate_atr_stop(entry_price=source_entry_price, price=row
+       Price, entry_atr, current_atr=row ATR, multiple=arm)`. Exit at the row `Price`.
+
+    The exit snapshot is taken before any new legs open in that cycle (H5).
+  - **No row:** the leg stays open and `rows_missing_sessions` is incremented. After 3 missing sessions
+    the status becomes `row_lost` (excluded from pairs, counted in the report).
+  - **Validation of the A leg:** the report compares A-shadow exits with A's real `paper_closed_trades`
+    (`close_reason` and date) and prints the agreement rate. A low rate means the shadow does not
+    replicate A, so S2 is not readable.
+- **Universe (H1)** in `pipeline/advisory_inputs.py`: union the symbols of open shadow legs (newest
+  first, capped by `RULE_STUDY_MAX_UNIVERSE_SYMBOLS`) into `build_universe_detailed`, as its own named
+  source so the funnel diagnostic counts it. On any failure it degrades to an empty set.
+- **Step** `RuleShadowStep` (`pipeline/production_steps.py`), right after `BrokerExecutionStep`.
+  - It reads `ctx.dashboard_df` and the paper store, read-only.
+  - Gates:
+    - `RULE_STUDIES_ENABLED`
+    - `should_persist(ctx)` (the synthetic/abandoned gate)
+    - `ADVISORY_ONLY` does not gate it (it places no orders), but a going-live account
+      (`resolve_broker_backend() is None`) does, since then there are no main_pipeline paper entries.
+  - Result goes in `ctx.context_extras["rule_shadow"]`.
+- **Report** `scripts/rule_study_report.py`, read-only.
+  - **Cohort:** the first `planned_entries` source entries by entry date. Open legs are marked to market
+    at `last_price` (Fable: completed-pair-only censors C's long holds).
+  - **Per entry:** `d_B = net_ret_B − net_ret_A`, and likewise `d_C`. A pair is divergent when the close
+    reason or exit cycle differs from A's.
+  - **Inference:**
+    - mean d with a sign-flip / wild-cluster bootstrap, clustered by entry ISO week;
+    - one-sided 97.5% lower bound (Bonferroni across 2 arms);
+    - the 5th-percentile trade compared with A's;
+    - secondary: holding days and return per capital-day.
+  - **Before the read point** it prints progress only: entries, divergent count, weeks elapsed, and
+    the A-shadow agreement rate. It prints no d.
+  - The read point is the planned entries with ≥ `min_divergent` divergent, or the hard stop at 26 weeks
+    (verdict "underpowered" if short). `--json`.
+- **Pre-registration (`docs/experiments/s2_atr_stop.md`), per Fable:**
+  - Power: σ_d ≈ 3.5% (assumed 25% divergent × σ 7%), giving n ≈ 96 for an MDE of 1% per trade.
+  - Plan: 100 entries, ≥ 25 divergent, hard stop at 26 weeks.
+  - Decision: adopt an arm only if its one-sided 97.5% lower bound on mean d is > 0 and its
+    5th-percentile trade is no worse than A's. Otherwise keep 2.5 and report "underpowered" (not
+    "no effect") if short of n.
+  - Before the read, run an offline replay of A's past entries on daily bars to estimate the divergence
+    rate and σ_d. It is a pre-read only and never the verdict; it can be a follow-up script.
+- **Settings:** `RULE_STUDIES_ENABLED=True` and `RULE_STUDY_MAX_UNIVERSE_SYMBOLS=25` (replacing
+  `RULE_ARMS_ENABLED` / `RULE_ARM_MAX_ACCOUNT_FRACTION`).
+
+**Build:**
+- B3 (Opus) owns the store, the conftest fixture, the registry, the runner, the universe hook, the report
+  and their tests.
+- The lead owns the step, the orchestrator wiring, the settings regen, the docs and the study doc.

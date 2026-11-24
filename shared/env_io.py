@@ -135,8 +135,8 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "MODULE_SLEEVE_CASH",
     "MODULE_SLEEVE_MAX_HOLD_DAYS",
     "MODULE_SLEEVE_MAX_ACCOUNT_FRACTION",
-    "RULE_ARMS_ENABLED",  # bool — paper rule-study arms mirroring main_pipeline entries (2026-11-23)
-    "RULE_ARM_MAX_ACCOUNT_FRACTION",  # float — gross cap for all rule-study arms (2026-11-23)
+    "RULE_STUDIES_ENABLED",  # bool — rule-study shadow ledger over main_pipeline entries (2026-11-23)
+    "RULE_STUDY_MAX_UNIVERSE_SYMBOLS",  # int — universe cap for open rule-study shadow legs (2026-11-23)
     "EDGE_RATIO_SCORING_MIN_TRADES",
     "EDGE_RATIO_SCORING_LOOKBACK_TRADES",
     "EDGE_RATIO_SCORING_PRIOR_TRADES",

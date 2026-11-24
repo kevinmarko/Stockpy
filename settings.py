@@ -385,27 +385,27 @@ class Settings(BaseSettings):
             "each cycle, so they get the account's cash first."
         ),
     )
-    RULE_ARMS_ENABLED: bool = Field(
+    RULE_STUDIES_ENABLED: bool = Field(
         default=True,
         description=(
-            "Run the pre-registered rule studies in execution/rule_studies.py "
-            "(execution/rule_arms.py): each study arm, strategy_id "
-            "'rulearm/<study>/<arm>', mirrors every new main_pipeline paper entry "
-            "with the same quantity in the same session and differs from the live "
-            "pipeline (arm A) in one exit rule only, so paired per-entry returns "
-            "measure that rule. Paper only, same gates as main_pipeline. Arm trades "
-            "never count toward the feature freeze, never reach transactions_store "
-            "(Kelly) and never enter main_pipeline's risk context."
+            "Run the pre-registered rule studies in execution/rule_studies.py as a "
+            "shadow ledger (execution/rule_shadow.py, table rule_shadow_legs): every "
+            "new main_pipeline paper entry opens one virtual leg per study arm at "
+            "main_pipeline's own entry price, and each leg exits on the same "
+            "dashboard row by the same exit signals, differing in one exit rule "
+            "only (e.g. the ATR-stop multiple). No orders, no capital: legs never "
+            "touch the paper account, the feature freeze or Kelly."
         ),
     )
-    RULE_ARM_MAX_ACCOUNT_FRACTION: float = Field(
-        default=0.15,
-        gt=0.0,
-        le=1.0,
+    RULE_STUDY_MAX_UNIVERSE_SYMBOLS: int = Field(
+        default=25,
+        ge=0,
+        le=200,
         description=(
-            "Ceiling on all rule-study arms' combined gross position value as a "
-            "fraction of paper account equity. A mirrored entry that would pass it "
-            "is skipped (and reported as an unpaired entry); exits always run."
+            "Cap on how many symbols with an open rule-study shadow leg are kept in "
+            "the analysis universe after main_pipeline has closed them (so the leg "
+            "still gets a dashboard row to exit on). Oldest legs beyond the cap are "
+            "reported as row_lost, never guessed. 0 disables the universe addition."
         ),
     )
     PAPER_PIPELINE_PROBE_WEIGHT: float = Field(
