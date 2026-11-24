@@ -63,8 +63,8 @@ lands on the other side of zero from the shadow's mean D by more than 0.5 SE
 not cover more than 10% of the read sessions for the arm or A, when the arm or
 A skipped more than 10% of its attempted entries for capacity
 (``capacity_skips.jsonl``), when more than 10% of the divergent sleeve legs
-of the arm and A pooled, by count or by entry notional, are lost evidence and
-at least 2 legs are lost (a leg diverges when the other side has no leg on
+of the arm and A pooled, by count or by entry notional, are lost evidence with
+no realized P&L for the add-back and at least 2 such legs are lost (a leg diverges when the other side has no leg on
 its symbol and entry session; a never-measurable leg, e.g. a short, is
 dropped from both books as in the shadow read; a trade without an entry time
 counts as lost and, when the other side holds the symbol, drops that symbol
@@ -313,8 +313,10 @@ def _format_sleeves(rep: Dict[str, Any]) -> List[str]:
             line += f"; vs {ctl} {_fmt_pct(x['sleeve_d'])} (SE {se}, {x['weeks']} weeks)"
             if x.get("legs_lost"):
                 pct = (lambda v: "n/a" if v is None else f"{v:.1%}")  # noqa: E731
-                line += (f" [lost evidence {x['legs_lost']} legs: {pct(x.get('lost_evidence_share'))} of "
-                         f"divergent legs / {pct(x.get('lost_weight_share'))} of notional ({arm} "
+                line += (f" [lost evidence {x['legs_lost']} legs ({x.get('legs_lost_unaccounted')} without a "
+                         f"realized P&L: {pct(x.get('unaccounted_share'))} of divergent legs / "
+                         f"{pct(x.get('unaccounted_weight_share'))} of notional); all lost: "
+                         f"{pct(x.get('lost_evidence_share'))} / {pct(x.get('lost_weight_share'))} ({arm} "
                          f"{pct(x.get('lost_evidence_share_arm'))}, {ctl} "
                          f"{pct(x.get('lost_evidence_share_control'))} of legs)]")
             if x.get("sleeve_d_with_dropped") is not None:

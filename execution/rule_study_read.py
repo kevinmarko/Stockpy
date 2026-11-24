@@ -1420,7 +1420,12 @@ def _sleeve_pair(recs_x: List[Dict[str, Any]], recs_a: List[Dict[str, Any]], cal
     Lost evidence: a divergent leg wholly dropped or missing a leg close (a
     SPY gap drops leg-days only). ``lost_share`` / ``lost_weight_share`` pool
     both sides (count; entry notional, None when a notional is unknown);
-    ``*_arm`` / ``*_control`` are each side's, for information.
+    ``*_arm`` / ``*_control`` are each side's, for information. The guard
+    reads ``unaccounted_share`` / ``unaccounted_weight_share``: the same
+    pooled shares counting only the lost legs the add-back cannot account
+    for (no realized P&L: open, no weight or net return, exiting after the
+    last book session); a lost leg the add-back covers stays in the
+    divergent denominator only.
 
     ``addback``: what the dropped evidence would add to ``d`` (X minus A, a
     share of cash): each closed leg (exit by the last book session) wholly
@@ -1511,6 +1516,10 @@ def _sleeve_pair(recs_x: List[Dict[str, Any]], recs_a: List[Dict[str, Any]], cal
         return sum(1 for r in recs if r["key"] not in lost_keys for t in r["book"]["span"]
                    if (r["sym"], t) in lost_days or t in spy_days)
 
+    # A lost leg is accounted for exactly when the add-back booked its
+    # realized P&L (the same test as the add-back loop above).
+    unacc = [leg for leg in lost_x + lost_a if not _realized(leg)]
+
     return {
         "d": d,
         "nonzero_weeks": int((sums.abs() > _ZERO_CLUSTER_TOL).sum()),
@@ -1526,6 +1535,9 @@ def _sleeve_pair(recs_x: List[Dict[str, Any]], recs_a: List[Dict[str, Any]], cal
         "lost_share_control": _count_share(lost_a, every_a),
         "lost_weight_share_arm": _weight_share(lost_x, every_x),
         "lost_weight_share_control": _weight_share(lost_a, every_a),
+        "lost_unaccounted": len(unacc),
+        "unaccounted_share": _count_share(unacc, every_x + every_a),
+        "unaccounted_weight_share": _weight_share(unacc, every_x + every_a),
         "addback": add if n_add else None,
         "addback_legs": n_add,
         "addback_unadjusted": n_unadj,
@@ -1785,8 +1797,9 @@ def build_sleeve_read(
     than ``SLEEVE_MAX_CAPACITY_SKIP_SHARE`` of its attempted entries for
     capacity (capacity-bound); a leg is pending a close; more than
     ``SLEEVE_MAX_LOST_EVIDENCE_SHARE`` of the divergent sleeve legs of the arm
-    and A pooled, by count or by entry notional, are lost evidence, with at
-    least ``SLEEVE_MIN_LOST_LEGS`` legs lost ("lost evidence"); fewer than 2
+    and A pooled, by count or by entry notional, are lost evidence the
+    add-back cannot account for (no realized P&L), with at least
+    ``SLEEVE_MIN_LOST_LEGS`` such legs ("lost evidence"); fewer than 2
     book weeks; fewer than ``SLEEVE_MIN_DIVERGENT_WEEKS`` non-zero weeks of D
     ("too few divergent sleeve weeks": with one, SE equals |sum| and the
     comparison is float rounding); the SE is degenerate ("sleeve did not
@@ -1810,7 +1823,9 @@ def build_sleeve_read(
     lost leg of its side. A SPY gap drops leg-days, never a whole leg.
     ``lost_evidence_share`` (count) and ``lost_weight_share`` (entry
     notional) pool both sides' divergent legs; ``*_arm`` / ``*_control`` are
-    each side's, for information. ``nonzero_weeks`` counts weeks of the
+    each side's, for information. The guard reads ``unaccounted_share`` /
+    ``unaccounted_weight_share``: only the lost legs whose realized P&L the
+    add-back cannot use (``legs_lost_unaccounted`` of ``legs_lost``). ``nonzero_weeks`` counts weeks of the
     divergent legs' own D only (never fill noise on shared names).
 
     Dropped legs are not random (a delisting loses, an acquisition gains), and
@@ -2032,6 +2047,7 @@ def build_sleeve_read(
         if arm != ctl:
             x.update(sleeve_d=None, sleeve_d_with_dropped=None, sleeve_d_se=None, weeks=None,
                      nonzero_weeks=None, leg_days_dropped=None, divergent_legs=None, legs_lost=None,
+                     legs_lost_unaccounted=None, unaccounted_share=None, unaccounted_weight_share=None,
                      dropped_symbols=None, lost_evidence_share=None, lost_weight_share=None,
                      lost_evidence_share_arm=None, lost_evidence_share_control=None,
                      lost_weight_share_arm=None, lost_weight_share_control=None,
@@ -2048,6 +2064,9 @@ def build_sleeve_read(
                          nonzero_weeks=sp["nonzero_weeks"], leg_days_dropped=sp["leg_days_dropped"],
                          divergent_legs=sp["divergent_arm"] + sp["divergent_control"],
                          legs_lost=sp["lost_arm"] + sp["lost_control"],
+                         legs_lost_unaccounted=sp["lost_unaccounted"],
+                         unaccounted_share=sp["unaccounted_share"],
+                         unaccounted_weight_share=sp["unaccounted_weight_share"],
                          dropped_symbols=sp["dropped_symbols"],
                          lost_evidence_share=sp["lost_share"], lost_weight_share=sp["lost_weight_share"],
                          lost_evidence_share_arm=sp["lost_share_arm"],
@@ -2056,11 +2075,13 @@ def build_sleeve_read(
                          lost_weight_share_control=sp["lost_weight_share_control"],
                          dropped_raw_pnl=sp["addback"], addback_legs=sp["addback_legs"],
                          addback_unadjusted=sp["addback_unadjusted"], dropped_open_legs=sp["dropped_open_legs"])
-                if x["legs_lost"] >= SLEEVE_MIN_LOST_LEGS:
-                    for label, sh in (("divergent legs", sp["lost_share"]),
-                                      ("divergent notional", sp["lost_weight_share"])):
+                n_un = x["legs_lost_unaccounted"]
+                if n_un >= SLEEVE_MIN_LOST_LEGS:
+                    for label, sh in (("divergent legs", sp["unaccounted_share"]),
+                                      ("divergent notional", sp["unaccounted_weight_share"])):
                         if sh is not None and sh > SLEEVE_MAX_LOST_EVIDENCE_SHARE:
-                            lost_bad.append(f"{sh:.1%} of {label} ({x['legs_lost']} legs lost, arm {arm} and {ctl})")
+                            lost_bad.append(f"{sh:.1%} of {label} ({n_un} lost legs without a realized P&L, "
+                                            f"arm {arm} and {ctl})")
             reason = None
             if not frozen_shadow:
                 reason = "shadow read not frozen: progress only"
@@ -2082,7 +2103,7 @@ def build_sleeve_read(
                     reason = "sleeve legs pending a stored close"
                 elif lost_bad:
                     reason = (f"lost evidence: more than {SLEEVE_MAX_LOST_EVIDENCE_SHARE:.0%} of the pooled "
-                              "divergent sleeve legs unmeasured, missing a close or without an entry time: "
+                              "divergent sleeve legs lost with no realized P&L for the add-back: "
                               + "; ".join(lost_bad))
                 elif x["sleeve_d_se"] is None:
                     reason = f"fewer than 2 book weeks ({x['weeks']})"
