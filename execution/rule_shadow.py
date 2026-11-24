@@ -25,6 +25,32 @@ ET session (once per session); after
 becomes ``row_lost``. A leg with no ATR at all (no entry snapshot ATR and no
 row ATR at open) is stop-ineligible: signal exits only, never a guessed stop.
 
+That is how EXIT studies (``kind="exit"``, S2) open legs. ENTRY studies
+(``kind="entry"``, S3) never open legs from main_pipeline's entries: each arm
+decides its own entries from the cycle's BUY candidates
+(``entry_candidates``, the entry-decision recorder's rows) via
+``execution/entry_rule_arms.py::plan_entry_arm_legs``. Their legs open at the
+recorded decision price, keyed on the cycle's decision time, with a sizing
+``weight``, only in the decision's own ET session, under the same
+``may_persist`` / regular-hours / ``pause_reason`` gates; they then exit
+through the same loop as every other leg (the study's one shared ATR
+multiple). Their entry ATR is the decision row's ``ATR`` (what a live entry
+snapshot would record), else none (the stop then reads the current row ATR).
+Each cycle in which an entry study's arms evaluated the candidates (unpaused,
+regular hours, persist allowed, no error; also a session with no BUY
+candidate) records one ``rule_study_runs`` row, written in the SAME
+transaction as that cycle's legs (``RuleShadowStore.open_legs_and_record_run``,
+one ``may_persist`` check right before it), so the report knows which
+sessions were observed and no cycle's legs exist without their marker. Its
+status is ``"ok"``, or ``"unmeasured:<cause>"`` when the cycle state the arms
+need was unknown (kill switch state unknown, live entry count unavailable):
+such a session is not counted as observed.
+
+Each cycle reads a bounded part of the ledger, not all of it
+(``RuleShadowStore.read_ledger_window``): open legs, legs entered since the
+previous ET day, stop closes inside the cooldown window, and every leg of a
+symbol main_pipeline holds.
+
 Nothing here places an order or touches the paper account: the paper store
 is only read. Returns are priced with the paper broker's own cost model
 (``execution/cost_model.py::TieredCostModel.calculate_cost``, one buy at
@@ -42,7 +68,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import pandas as pd
@@ -245,11 +271,16 @@ def plan_new_legs(
     whose legs could not open that day (step disabled, paused or failing)
     is skipped as ``late_open``: by then the arms may already have missed
     exit rows, and its entry may have been made under a different live rule,
-    so it would not be a clean pair."""
+    so it would not be a clean pair.
+
+    Exit studies only: an entry study (``kind="entry"``) gets no legs here
+    (its arms decide their own entries, :func:`_open_entry_study_legs`)."""
     from execution.paper_entry_rules import entry_atr_from_indicators
 
     legs: List[Dict[str, Any]] = []
     skipped: Dict[str, str] = {}
+    if _is_entry_study(study):
+        return legs, skipped
     for pos in positions:
         sym = str(pos.get("symbol", "") or "").strip().upper()
         if not sym:
@@ -305,6 +336,359 @@ class _PersistBlocked(Exception):
     pass
 
 
+def _is_entry_study(study: Any) -> bool:
+    from execution.rule_studies import KIND_ENTRY
+
+    return getattr(study, "kind", None) == KIND_ENTRY
+
+
+def _setting(settings_obj: Any, name: str) -> Any:
+    """``settings_obj.<name>``, else the live ``settings`` singleton's."""
+    if settings_obj is not None and hasattr(settings_obj, name):
+        return getattr(settings_obj, name)
+    from settings import settings as live
+
+    return getattr(live, name, None)
+
+
+def _live_regime_floor(study: Any, settings_obj: Any) -> float:
+    """The live size-down floor; the control arm's registered floor when the
+    setting is missing or non-finite (the study pauses on a mismatch)."""
+    control = float(study.entry_profiles[study.control_arm].regime_size_floor)
+    try:
+        raw = _setting(settings_obj, "HMM_BEAR_MIN_SIZE_MULTIPLIER")
+        v = float(raw) if raw is not None and not isinstance(raw, bool) else float("nan")
+    except (TypeError, ValueError):
+        v = float("nan")
+    return v if math.isfinite(v) else control
+
+
+def _stop_cooldown_since(now_utc: datetime, settings_obj: Any) -> Optional[datetime]:
+    """Start (naive UTC) of the live stop re-entry cooldown window, or None
+    when the live cooldown is off. Same rule as main_orchestrator: the
+    cooldown applies only while the ATR stop is on, and a stop on ET day D
+    blocks re-entry through D + N (``paper_entry_rules.cooldown_since_utc``).
+    An unreadable setting fails closed to the registered default window."""
+    from execution.paper_entry_rules import cooldown_since_utc
+
+    try:
+        atr = float(_setting(settings_obj, "PAPER_PIPELINE_ATR_STOP_MULTIPLE") or 0.0)
+        days = int(_setting(settings_obj, "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS") or 0)
+    except (TypeError, ValueError):
+        atr, days = 1.0, 5
+    if not (atr > 0) or days <= 0:
+        return None
+    return cooldown_since_utc(now_utc, days)
+
+
+def _ledger_window_start(now_utc: datetime) -> datetime:
+    """Start (UTC) of the previous ET calendar day: the earliest
+    ``source_entry_ts`` the entry arms' session counts can need (they read
+    this ET session; one day of margin, as ``arm_states_from_legs`` keeps)."""
+    from zoneinfo import ZoneInfo
+
+    et = ZoneInfo("America/New_York")
+    day = _et_date(now_utc)
+    start = datetime(day.year, day.month, day.day, tzinfo=et)
+    return (start - timedelta(days=1)).astimezone(timezone.utc)
+
+
+def _existing_entry_keys(all_legs: pd.DataFrame, symbols: Set[str]) -> Set[Tuple[str, str, datetime]]:
+    """``{(study_id, SYMBOL, naive-UTC source_entry_ts)}`` of the ledger's
+    legs for ``symbols`` (``plan_new_legs``'s ``existing_entries``)."""
+    if all_legs is None or not len(all_legs) or not symbols:
+        return set()
+    d = all_legs.assign(_sym=all_legs["symbol"].astype(str).str.upper())
+    d = d[d["_sym"].isin(symbols)]
+    if d.empty:
+        return set()
+    d = d.assign(_ts=pd.to_datetime(d["source_entry_ts"], utc=True, errors="coerce"))
+    d = d[d["_ts"].notna()]
+    naive = d["_ts"].dt.tz_localize(None)
+    return {(str(sid), sym, t.to_pydatetime())
+            for sid, sym, t in zip(d["study_id"], d["_sym"], naive)}
+
+
+def _closed_entry_ts_this_session(paper_store: Any, symbol: str, session_day: Any) -> Optional[datetime]:
+    """``entry_ts`` (UTC) of ``symbol``'s main_pipeline ``paper_closed_trades``
+    row closed in ET session ``session_day`` (the latest one), or None when
+    there is none or it cannot be read. Read only."""
+    try:
+        rows = paper_store.get_full_closed_trades(symbol=symbol, limit=20) or []
+    except Exception as exc:  # noqa: BLE001 -- unresolved; the caller takes the stricter reading
+        logger.warning("Rule shadow: closed trades for %s unreadable (%s).", symbol, exc)
+        return None
+    for r in rows:  # most recent exit first
+        if not isinstance(r, Mapping) or str(r.get("strategy_id") or "") != PIPELINE_STRATEGY_ID:
+            continue
+        exit_ts = _utc(r.get("exit_ts"))
+        if exit_ts is None or _et_date(exit_ts) != session_day:
+            continue
+        ts = _utc(r.get("entry_ts"))
+        if ts is not None:
+            return ts
+    return None
+
+
+def _pre_study_open_symbols(
+    study: Any,
+    entry_candidates: Mapping[str, Any],
+    *,
+    positions: Sequence[Mapping[str, Any]],
+    entry_ts_by_symbol: Mapping[str, Any],
+    paper_store: Any,
+    decided: datetime,
+    control_open_symbols: Set[str] = frozenset(),
+) -> Tuple[List[str], List[str], Dict[str, Any]]:
+    """main_pipeline's real positions open at the START of the cycle that
+    the arms' own legs do not stand for. They count toward every arm's sector
+    cap, as they do toward the live one. Returns ``(symbols,
+    entered_today, info)``.
+
+    Two kinds count:
+
+    * **pre-study**: entered before ``study.start_date``, or with an entry
+      time that cannot be resolved (the stricter reading,
+      ``info["unresolved"]``);
+    * **exogenous post-start**: entered on/after the start, but with no open
+      leg of this study's CONTROL arm (``control_open_symbols``). The study
+      opened no legs in the cycle live bought it (a step timeout, an S3
+      error, ``late_open``, a pause, a skipped step), so no arm counts it
+      through its own legs (``info["exogenous_post_start"]``). Without this
+      arm A would enter a same-sector name live skipped at ``sector_cap``.
+      A symbol with an open control-arm leg is already counted through the
+      arms' own legs.
+
+    ``entered_today`` is the exogenous ones live entered earlier in this ET
+    session (before this decision): they also count toward the arms' daily
+    caps (``plan_entry_arm_legs(exogenous_entries_today=...)``).
+
+    From ``entry_candidates["open_at_start"]`` (``[{"symbol", "entry_ts"}]``,
+    the live loop's view before this cycle's sells). A missing ``entry_ts``
+    is resolved from the paper store: the open position's ``entry_ts`` when
+    still open (and entered before this decision), else the matching
+    main_pipeline ``paper_closed_trades`` row closed in this ET session (sold
+    this cycle). Without the key (or with a malformed one) it falls back to
+    the paper store's CURRENT open positions, read after this cycle's sells,
+    and logs that."""
+    info: Dict[str, Any] = {"source": "open_at_start", "unresolved": [], "exogenous_post_start": []}
+    session_day = _et_date(decided)
+    control_open = {str(s).upper() for s in control_open_symbols}
+    out: List[str] = []
+    today: List[str] = []
+
+    def _classify(sym: str, ts: Optional[datetime]) -> None:
+        if ts is None:
+            info["unresolved"].append(sym)
+            out.append(sym)
+        elif _et_date(ts) < study.start_date:
+            out.append(sym)
+        elif sym not in control_open:
+            info["exogenous_post_start"].append(sym)
+            out.append(sym)
+            if _et_date(ts) == session_day and ts < decided:
+                today.append(sym)
+
+    raw = entry_candidates.get("open_at_start")
+    if not isinstance(raw, (list, tuple)):
+        info["source"] = "paper_store_fallback"
+        logger.warning(
+            "Rule shadow %s: entry_candidates has no usable open_at_start; pre-study holdings "
+            "read from the paper store's current positions (after this cycle's sells).",
+            study.study_id,
+        )
+        for pos in positions:
+            sym = str(pos.get("symbol", "") or "").strip().upper()
+            if sym:
+                ts = _utc(entry_ts_by_symbol.get(sym))
+                # A position bought this cycle is not a holding the cycle started with.
+                if ts is None or ts < decided:
+                    _classify(sym, ts)
+    else:
+        for item in raw:
+            if not isinstance(item, Mapping):
+                continue
+            sym = str(item.get("symbol") or "").strip().upper()
+            if not sym:
+                continue
+            ts = _utc(item.get("entry_ts"))
+            if ts is None:
+                open_ts = _utc(entry_ts_by_symbol.get(sym))
+                # An open position entered at/after this decision is a re-buy
+                # this cycle, not the holding the cycle started with.
+                ts = open_ts if open_ts is not None and open_ts < decided else None
+            if ts is None:
+                ts = _closed_entry_ts_this_session(paper_store, sym, session_day)
+            _classify(sym, ts)
+    if info["unresolved"]:
+        logger.warning(
+            "Rule shadow %s: entry time unresolved for %s; counted as pre-study holdings.",
+            study.study_id, ", ".join(info["unresolved"]),
+        )
+    if info["exogenous_post_start"]:
+        logger.warning(
+            "Rule shadow %s: live positions with no control-arm leg (the study missed their "
+            "entry cycle) counted like pre-study holdings: %s",
+            study.study_id, ", ".join(info["exogenous_post_start"]),
+        )
+    return out, today, info
+
+
+def _control_open_symbols(study: Any, open_before: pd.DataFrame) -> Set[str]:
+    """Symbols with an open leg of the study's control arm (before exits)."""
+    if open_before is None or not len(open_before):
+        return set()
+    d = open_before[(open_before["study_id"].astype(str) == str(study.study_id))
+                    & (open_before["arm"].astype(str) == str(study.control_arm))]
+    return set(d["symbol"].astype(str).str.upper())
+
+
+def _run_status(plan: Any) -> str:
+    """The ``rule_study_runs`` status of a cycle whose arms evaluated the
+    candidates: ``"ok"``, or ``"unmeasured:<cause>"`` when the cycle state
+    the arms need could not be measured (the kill switch state unknown, or
+    today's live entry count unavailable), so the session is not counted as
+    observed. A known, active kill switch is a measured state: ``"ok"``."""
+    from data.rule_shadow_store import RUN_STATUS_OK, RUN_STATUS_UNMEASURED_PREFIX
+    from execution.entry_rule_arms import CYCLE_BLOCK_KILL_SWITCH_UNKNOWN, ENTRY_COUNT_UNAVAILABLE
+
+    if getattr(plan, "cycle_block", None) == CYCLE_BLOCK_KILL_SWITCH_UNKNOWN:
+        return f"{RUN_STATUS_UNMEASURED_PREFIX}{CYCLE_BLOCK_KILL_SWITCH_UNKNOWN}"
+    if getattr(plan, "entry_count_unavailable", False):
+        return f"{RUN_STATUS_UNMEASURED_PREFIX}{ENTRY_COUNT_UNAVAILABLE}"
+    return RUN_STATUS_OK
+
+
+def _open_entry_study_legs(
+    study: Any,
+    info: Dict[str, Any],
+    summary: Dict[str, Any],
+    *,
+    entry_candidates: Optional[Mapping[str, Any]],
+    store: Any,
+    open_before: pd.DataFrame,
+    all_legs: pd.DataFrame,
+    positions: Sequence[Mapping[str, Any]],
+    entry_ts_by_symbol: Mapping[str, Any],
+    paper_store: Any,
+    rows: Mapping[str, Mapping[str, Any]],
+    now_utc: datetime,
+    cycle: str,
+    gate: Callable[[], None],
+    settings_obj: Any,
+) -> None:
+    """Open one entry study's arm legs for this cycle (``info["entry"]``
+    records why nothing opened). When the arms evaluated the cycle's
+    candidates without error, also record the ``rule_study_runs`` marker
+    (behind the same single gate check as the legs). A persist block
+    propagates; any other failure is recorded and the cycle goes on (no legs
+    and no marker for this study)."""
+    entry = info["entry"]
+    try:
+        from execution.entry_rule_arms import arm_states_from_legs, plan_entry_arm_legs
+
+        if not entry_candidates:
+            entry["skipped_reason"] = "no_candidates"
+            return
+        cands = entry_candidates.get("candidates") if isinstance(entry_candidates, Mapping) else None
+        decided = _utc(entry_candidates.get("decided_at")) if isinstance(entry_candidates, Mapping) else None
+        if not isinstance(cands, (list, tuple)) or decided is None:
+            entry["skipped_reason"] = "candidates_malformed"
+            return
+        entry["candidates"] = len(cands)
+        decided_day = _et_date(decided)
+        if decided_day < study.start_date:
+            entry["skipped_reason"] = "before_study_start"
+            return
+        if decided_day != _et_date(now_utc):
+            # Stale candidates: legs open only in the decision's own session.
+            entry["skipped_reason"] = "late_open"
+            logger.warning("Rule shadow %s: candidates from %s are outside this session (late_open).",
+                           study.study_id, decided_day.isoformat())
+            return
+        session = _et_date(now_utc).isoformat()
+        if not cands:
+            # The live loop ran this session and had no BUY candidate: an
+            # observed session in which no arm can enter (a measured zero).
+            entry["skipped_reason"] = "no_candidates"
+            gate()
+            store.open_legs_and_record_run(
+                [], opened_at=now_utc, opened_cycle_id=cycle, study_id=study.study_id,
+                session_date=session, cycle_id=cycle, ran_at=now_utc,
+            )
+            entry["run_recorded"] = True
+            entry["run_status"] = "ok"
+            return
+        pre_study, exog_today, pre_info = _pre_study_open_symbols(
+            study, entry_candidates, positions=positions, entry_ts_by_symbol=entry_ts_by_symbol,
+            paper_store=paper_store, decided=decided,
+            control_open_symbols=_control_open_symbols(study, open_before),
+        )
+        entry["pre_study_source"] = pre_info["source"]
+        entry["pre_study_unresolved"] = len(pre_info["unresolved"])
+        entry["pre_study_exogenous_post_start"] = len(pre_info["exogenous_post_start"])
+        states = arm_states_from_legs(
+            study, open_before, all_legs, session_date=_et_date(now_utc), exclude_source_ts=decided,
+            cooldown_since=_stop_cooldown_since(now_utc, settings_obj),
+        )
+        plan = plan_entry_arm_legs(
+            study, cands, states, decided_at=decided,
+            cycle_id=str(entry_candidates.get("cycle_id") or cycle),
+            pre_study_open_symbols=pre_study, rows_by_symbol=rows,
+            max_position_weight=_setting(settings_obj, "MAX_POSITION_WEIGHT"),
+            live_regime_floor=_live_regime_floor(study, settings_obj),
+            # A missing key or None is unknown: the planner withholds every
+            # arm-only entry (fail closed).
+            kill_switch_active=entry_candidates.get("kill_switch_active"),
+            exogenous_entries_today=exog_today,
+        )
+        entry["cycle_block"] = plan.cycle_block
+        entry["entry_count_unavailable"] = bool(plan.entry_count_unavailable)
+        if plan.error is not None:
+            entry["error"] = plan.error
+            return
+        for arm in study.arm_ids:
+            planned = sum(1 for leg in plan.legs if leg["arm"] == arm)
+            entry["arms"][arm] = {"planned": planned, "opened": 0, "skipped": dict(plan.skipped.get(arm, {}))}
+        status = _run_status(plan)
+        # ONE gate check right before ONE transaction holding every arm's legs
+        # AND the run marker: an abandon between per-arm writes would leave
+        # some arms with this cycle's legs and the others without (breaking
+        # the pairing), and a failed marker write must not leave legs behind.
+        gate()
+        n = int(store.open_legs_and_record_run(
+            plan.legs, opened_at=now_utc, opened_cycle_id=cycle, study_id=study.study_id,
+            session_date=session, cycle_id=cycle, ran_at=now_utc, status=status,
+        ) or 0)
+        entry["run_recorded"] = True
+        entry["run_status"] = status
+        if plan.legs:
+            info["opened"] += n
+            summary["opened"] += n
+            # Per-arm counts: the planned legs whose key was not in the ledger
+            # read this cycle (insert-or-ignore skips those). Every planned
+            # leg is keyed on this cycle's decision time, so only the ledger
+            # rows at that time can match.
+            existing: Set[Tuple[str, str]] = set()
+            if all_legs is not None and len(all_legs):
+                ts = pd.to_datetime(all_legs["source_entry_ts"], utc=True, errors="coerce")
+                same = all_legs[(all_legs["study_id"].astype(str) == str(study.study_id))
+                                & (ts == pd.Timestamp(decided))]
+                existing = set(zip(same["arm"].astype(str), same["symbol"].astype(str).str.upper()))
+            for leg in plan.legs:
+                if (leg["arm"], leg["symbol"]) not in existing:
+                    entry["arms"][leg["arm"]]["opened"] += 1
+            if sum(a["opened"] for a in entry["arms"].values()) != n:
+                # A concurrent writer inserted some: the total is the store's count.
+                logger.info("Rule shadow %s: per-arm opened counts are estimates this cycle (%d inserted).",
+                            study.study_id, n)
+    except _PersistBlocked:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- this study opens nothing more; the cycle goes on
+        logger.warning("Rule shadow %s: entry legs failed this cycle: %s", study.study_id, exc, exc_info=True)
+        entry["error"] = f"{type(exc).__name__}: {exc}"
+
+
 def run_rule_shadow(
     *,
     dashboard_df: Optional[pd.DataFrame],
@@ -317,6 +701,7 @@ def run_rule_shadow(
     settings_obj: Any = None,
     cycle_id: Optional[str] = None,
     cost_model: Any = None,
+    entry_candidates: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Advance every active study's shadow ledger by one cycle. Never raises.
 
@@ -326,6 +711,27 @@ def run_rule_shadow(
     ``may_persist`` is called before every write; the first False (or a
     raise) stops the cycle's writes. ``market_open`` False -> nothing is
     evaluated or written. ``cycle_id`` defaults to ``now``'s ISO string.
+
+    ``entry_candidates`` (entry studies only): None, or
+    ``{"cycle_id", "decided_at", "candidates": [EntryDecision fields, in the
+    live loop's processing order], "kill_switch_active": bool | None,
+    "open_at_start": [{"symbol", "entry_ts"}]}`` (``main_orchestrator.
+    _publish_entry_candidates``). Without it an entry study opens nothing
+    this cycle (its existing legs still exit). A missing or None
+    ``kill_switch_active`` withholds every arm-only entry (fail closed);
+    ``open_at_start`` gives the pre-study holdings as the cycle started
+    (:func:`_pre_study_open_symbols`). Each entry study's summary entry
+    carries an ``"entry"`` section: candidates seen, why nothing was planned,
+    ``cycle_block``, ``entry_count_unavailable``, ``pre_study_source`` /
+    ``pre_study_unresolved`` / ``pre_study_exogenous_post_start`` (live
+    positions bought after the start in a cycle the study missed),
+    ``run_recorded`` and ``run_status`` (the ``rule_study_runs`` marker),
+    and per-arm ``planned``/``opened``/``skipped`` counts. An
+    ``entry_candidates`` of None or ``{}`` (not handed off) writes no
+    marker; a well-formed one with ``candidates == []`` does (a measured
+    zero-entry session).
+    ``summary["paused"]`` maps each paused study to its reason (also logged
+    as a WARNING once per cycle).
     """
     now_utc = _utc(now) or datetime.now(timezone.utc)
     summary: Dict[str, Any] = {
@@ -341,6 +747,7 @@ def run_rule_shadow(
         "opened": 0,
         "studies": {},
         "persist_blocked": False,
+        "paused": {},
         "error": None,
     }
     cycle = summary["cycle_id"]
@@ -379,6 +786,9 @@ def run_rule_shadow(
         open_df = store.open_legs_frame(strict=True)
         if not open_df.empty:
             open_df = open_df[open_df["study_id"].isin(by_id.keys())]
+        # Entry arms count open legs as the live budget counts positions: at
+        # cycle start, before this cycle's exits.
+        open_before = open_df.copy()
         seen: Dict[str, List[int]] = {}
         missing: List[int] = []
         for leg in open_df.to_dict("records"):
@@ -430,18 +840,44 @@ def run_rule_shadow(
                 "(stops use the current row ATR).", exc,
             )
             indicators = {}
-        all_legs = store.read_frame(strict=True)
-        existing: Set[Tuple[str, str, datetime]] = set()
-        for r in all_legs[["study_id", "symbol", "source_entry_ts"]].itertuples(index=False):
-            ts = _utc(r.source_entry_ts)
-            if ts is not None:
-                existing.add((str(r.study_id), str(r.symbol).upper(), ts.replace(tzinfo=None)))
+        held = {str(p.get("symbol", "") or "").strip().upper() for p in positions}
+        held.discard("")
+        # A bounded read, not the whole ledger: open legs, legs entered since
+        # the previous ET day (the arms' session counts, this cycle's keys),
+        # stop closes inside the cooldown window, and every leg of a held
+        # symbol (exit studies key legs on a held position's entry).
+        all_legs = store.read_ledger_window(
+            list(by_id.keys()), entries_since=_ledger_window_start(now_utc),
+            stop_closes_since=_stop_cooldown_since(now_utc, settings_obj), symbols=held,
+            strict=True,
+        )
+        existing = _existing_entry_keys(all_legs, held)
         for study in studies:
             info: Dict[str, Any] = {"paused": None, "opened": 0, "skipped": {}}
             summary["studies"][study.study_id] = info
+            is_entry = _is_entry_study(study)
+            if is_entry:
+                info["entry"] = {"candidates": 0, "skipped_reason": None, "error": None,
+                                 "arms": {}, "run_recorded": False}
             why = pause_reason(study, settings_obj)
             if why is not None:
                 info["paused"] = why
+                summary["paused"][study.study_id] = why
+                # Once per cycle per study: a paused study is silent otherwise.
+                logger.warning("Rule shadow %s: paused (%s); no new legs this cycle, open legs still exit.",
+                               study.study_id, why)
+                continue
+            if is_entry:
+                # Entry studies never mirror main_pipeline's entries: their
+                # arms decide from the cycle's BUY candidates.
+                _open_entry_study_legs(
+                    study, info, summary,
+                    entry_candidates=entry_candidates, store=store,
+                    open_before=open_before, all_legs=all_legs, positions=positions,
+                    entry_ts_by_symbol=entry_ts_by_symbol, paper_store=paper_store,
+                    rows=rows, now_utc=now_utc,
+                    cycle=cycle, gate=_gate, settings_obj=settings_obj,
+                )
                 continue
             legs, skipped = plan_new_legs(
                 study, positions=positions, entry_ts_by_symbol=entry_ts_by_symbol,

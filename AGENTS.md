@@ -153,8 +153,10 @@ reads a gated execution queue the pipeline writes.
   except on missing macro data, the probe ignores the regime multiplier; the advisory path and the
   Robinhood queue keep both vetoes), and closes on `RISK REDUCE`) → `RuleShadowStep` (the
   pre-registered rule studies' shadow ledger, `execution/rule_shadow.py` / `rule_studies.py`: one
-  virtual leg per study arm for each new main_pipeline entry, exits evaluated on the same row; no
-  orders, no capital, never counts toward the freeze or Kelly; `docs/experiments/`) →
+  virtual leg per study arm for each new main_pipeline entry, exits evaluated on the same row, and
+  for entry-rule studies (S3, `execution/entry_rule_arms.py`) legs each arm opens from the cycle's
+  BUY candidates under its own caps/regime rules; no orders, no capital, never counts toward the
+  freeze or Kelly; `docs/experiments/`) →
   `StrategyForwardTestStep` (paper-trades every
   variant of the SPY timing strategies as its own sleeve, `strategy_id` `"<pilot>/<variant>"`, in
   the same paper account under the same gates: `execution/forward_test_sleeves.py`; sleeve trades

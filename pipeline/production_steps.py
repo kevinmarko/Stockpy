@@ -157,6 +157,11 @@ _RULE_STUDY_OBSERVE_PASS_KEY = "rule_study_observe_pass"
 #: close evaluates the shadow legs on the same session decision as the real
 #: orders (a separate later read could say "closed" after a real close).
 _BROKER_MARKET_CLOCK_KEY = "broker_market_clock"
+#: ``{"cycle_id", "decided_at", "candidates": [...]}`` -- this cycle's
+#: main_pipeline BUY-candidate decisions (``main_orchestrator.
+#: _publish_entry_candidates``), in memory only, for RuleShadowStep's
+#: entry-rule study arms (S3, ``execution/entry_rule_arms.py``).
+_ENTRY_CANDIDATES_KEY = "entry_candidates"
 
 
 def _record_broker_market_clock(ctx: "RunContext") -> Optional[dict]:
@@ -5060,6 +5065,11 @@ class BrokerExecutionStep(PipelineStep):
             # that names the parameter; a stand-in keeps its call shape).
             if clock is not None and _accepts_kwarg(main_orchestrator._execute_broker_orders, "market_open"):
                 broker_kwargs["market_open"] = bool(clock["open"])
+            # The cycle's BUY-candidate decisions, copied back in memory for
+            # RuleShadowStep's entry-rule arms (S3).
+            candidates_out: dict = {}
+            if _accepts_kwarg(main_orchestrator._execute_broker_orders, "entry_candidates_out"):
+                broker_kwargs["entry_candidates_out"] = candidates_out
             await main_orchestrator._execute_broker_orders(
                 ctx.dashboard_df, effective_dry_run, macro_dto=ctx.macro_dto,
                 # Entry-decision log: checked at write time, so a cycle that is
@@ -5067,6 +5077,12 @@ class BrokerExecutionStep(PipelineStep):
                 may_persist=lambda: should_persist(ctx),
                 **broker_kwargs,
             )
+            # Handed off even with no BUY candidate (``candidates == []``): a
+            # session the live loop ran with nothing to buy is a measured zero
+            # for the S3 arms (it gets its run marker). Nothing published
+            # (no recorder, log write failed) leaves the key unset.
+            if isinstance(candidates_out.get("candidates"), list):
+                ctx.context_extras[_ENTRY_CANDIDATES_KEY] = candidates_out
 
 
 class StrategyForwardTestStep(PipelineStep):
@@ -5207,6 +5223,13 @@ class RuleShadowStep(PipelineStep):
             # (docs/known_issues/daemon_step_timeout_leftover_threads_2026_11.md).
             stop = threading.Event()
 
+            # Entry-rule arms (S3) decide from this cycle's BUY candidates;
+            # passed only to a runner that names the parameter.
+            shadow_kwargs: dict = {}
+            entry_candidates = ctx.context_extras.get(_ENTRY_CANDIDATES_KEY)
+            if entry_candidates is not None and _accepts_kwarg(run_rule_shadow, "entry_candidates"):
+                shadow_kwargs["entry_candidates"] = entry_candidates
+
             def _run() -> dict:
                 is_open = market_open if market_open is not None else bool(is_us_market_open_now(now))
                 return run_rule_shadow(
@@ -5216,6 +5239,7 @@ class RuleShadowStep(PipelineStep):
                     now=now,
                     may_persist=lambda: not stop.is_set() and should_persist(ctx),
                     market_open=is_open,
+                    **shadow_kwargs,
                 )
 
             try:

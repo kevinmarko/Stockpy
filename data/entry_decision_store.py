@@ -46,6 +46,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 from sqlalchemy import Column, DateTime, Float, Integer, String, UniqueConstraint, func, inspect, text, update
 from sqlalchemy import null as sqlalchemy_null
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from db_config import create_db_engine, resolve_database_url, session_scope
@@ -70,10 +71,13 @@ FRAME_COLUMNS = [
     "sector", "signal", "outcome", "reason", "detail", "rule_value", "threshold",
     "kelly_target", "effective_weight", "regime_multiplier", "sizing_source", "decision_price", "price_source", "fill_price",
     "roc_20", "rule_runup", "rule_earnings", "rule_cooldown", "rule_caps",
+    "rule_regime", "hmm_risk_on_probability", "would_be_weight",
     *FWD_COLUMNS, *SPY_COLUMNS, "fill_status", "filled_at", "written_at",
 ]
 # Nullable REAL columns added after the table first shipped; migrated on init.
-_ADDED_REAL_COLUMNS = ("effective_weight", "regime_multiplier")
+_ADDED_REAL_COLUMNS = ("effective_weight", "regime_multiplier", "hmm_risk_on_probability", "would_be_weight")
+# Nullable VARCHAR columns added the same way (name -> SQL type).
+_ADDED_STRING_COLUMNS = {"rule_regime": "VARCHAR(64)"}
 PENDING_COLUMNS = ["id", "trading_date", "symbol", "decision_price", "outcome", *FWD_COLUMNS, *SPY_COLUMNS]
 
 
@@ -108,6 +112,9 @@ class EntryDecisionRow(Base):
     rule_earnings = Column(String(64), nullable=True)
     rule_cooldown = Column(String(64), nullable=True)
     rule_caps = Column(String(64), nullable=True)
+    rule_regime = Column(String(64), nullable=True)  # regime veto verdict (S3 arm F)
+    hmm_risk_on_probability = Column(Float, nullable=True)  # HMM P(risk-on) the cycle sized with
+    would_be_weight = Column(Float, nullable=True)  # weight a rule-withheld BUY would have had (S3)
     fwd_ret_5d = Column(Float, nullable=True)
     fwd_ret_10d = Column(Float, nullable=True)
     fwd_ret_20d = Column(Float, nullable=True)
@@ -170,6 +177,19 @@ class EntryDecision:
     rule_earnings: Optional[str] = None
     rule_cooldown: Optional[str] = None
     rule_caps: Optional[str] = None
+    #: The regime vetoes' verdict for this candidate (entry-rule study S3 arm F):
+    #: None = no regime veto would apply, "macro_kill_switch" / "hmm_regime" =
+    #: that veto would have blocked it had the paper path not skipped the
+    #: regime gates, "unavailable" = could not be judged (no HMM reading /
+    #: macro DTO). Same vocabulary rules as the other ``rule_*`` verdicts.
+    rule_regime: Optional[str] = None
+    #: HMM risk-on probability the cycle sized with (None when unmeasured), so
+    #: an arm can recompute max(floor, p) at its own regime floor.
+    hmm_risk_on_probability: Optional[float] = None
+    #: The weight a rule-withheld BUY would have been sized at (Kelly Target,
+    #: else the probe), so the S3 entry arms that relax that rule can size it
+    #: and the arm's leg weight can be reproduced later. None when not computable.
+    would_be_weight: Optional[float] = None
 
 
 _DECISION_FIELDS = frozenset(EntryDecision.__dataclass_fields__)
@@ -253,17 +273,31 @@ class EntryDecisionStore:
 
     def _migrate_added_columns(self) -> None:
         """Idempotent: ``ALTER TABLE ADD COLUMN`` each ``_ADDED_REAL_COLUMNS``
-        entry the existing table lacks (``create_all`` never adds columns)."""
+        entry the existing table lacks (``create_all`` never adds columns).
+        A concurrent writer adding the same column between our inspect and
+        our ALTER ("duplicate column") is fine once a re-inspect shows it."""
         have = self._table_columns()
         if have is None:
             return
-        missing = [c for c in _ADDED_REAL_COLUMNS if c not in have]
+        wanted = {**{c: "REAL" for c in _ADDED_REAL_COLUMNS}, **_ADDED_STRING_COLUMNS}
+        missing = [c for c in wanted if c not in have]
         if not missing:
             return
-        with self.engine.begin() as conn:
-            for col in missing:
-                conn.execute(text(f"ALTER TABLE {EntryDecisionRow.__tablename__} ADD COLUMN {col} REAL"))
-        logger.info("EntryDecisionStore: added columns %s to entry_decisions.", missing)
+        added = []
+        for col in missing:
+            try:
+                with self.engine.begin() as conn:
+                    conn.execute(text(
+                        f"ALTER TABLE {EntryDecisionRow.__tablename__} ADD COLUMN {col} {wanted[col]}"
+                    ))
+                added.append(col)
+            except OperationalError as exc:
+                msg = str(getattr(exc, "orig", None) or exc).lower()
+                dup = "duplicate column" in msg or "already exists" in msg
+                if not dup or col not in (self._table_columns() or set()):
+                    raise
+        if added:
+            logger.info("EntryDecisionStore: added columns %s to entry_decisions.", added)
 
     # -- writes ---------------------------------------------------------------
     def write_cycle(self, recorder: EntryDecisionRecorder) -> int:
@@ -309,6 +343,9 @@ class EntryDecisionStore:
                     rule_earnings=_clip(d.rule_earnings, 64),
                     rule_cooldown=_clip(d.rule_cooldown, 64),
                     rule_caps=_clip(d.rule_caps, 64),
+                    rule_regime=_clip(d.rule_regime, 64),
+                    hmm_risk_on_probability=_finite(d.hmm_risk_on_probability),
+                    would_be_weight=_finite(d.would_be_weight),
                     written_at=now,
                 ))
             session.add_all(new)
@@ -350,7 +387,7 @@ class EntryDecisionStore:
     def _frame(self, q_builder, columns: List[str], strict: bool = False) -> pd.DataFrame:
         """Rows as a frame. A DB error degrades to an empty frame, unless
         ``strict`` (then it raises, so a caller can tell "unreadable" from
-        "empty": the Pilots API read)."""
+        "empty": the Pilots API read and the rule-study report)."""
         try:
             session = self.Session()
             try:
@@ -358,9 +395,9 @@ class EntryDecisionStore:
             finally:
                 session.close()
         except Exception as exc:  # noqa: BLE001 -- dead-letter read
+            logger.warning("EntryDecisionStore read failed: %s", exc)
             if strict:
                 raise
-            logger.warning("EntryDecisionStore read failed: %s", exc)
             return pd.DataFrame(columns=columns)
         if not rows:
             return pd.DataFrame(columns=columns)
@@ -384,6 +421,9 @@ class EntryDecisionStore:
         strategy_id: Optional[str] = "main_pipeline",
         strict: bool = False,
     ) -> pd.DataFrame:
+        """Decision rows. A DB error returns an empty frame unless ``strict``,
+        which re-raises so a reader (the rule-study report) can tell an
+        unreadable log from an empty one."""
         def _q(session):
             q = session.query(*self._select(FRAME_COLUMNS))
             if since_trading_date is not None:

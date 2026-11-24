@@ -103,9 +103,23 @@
       "rules": []
     },
     {
+      "expr": "getattr(live, name, None)",
+      "file": "execution/rule_shadow.py",
+      "line": 351,
+      "resolved_by_factory": null,
+      "rules": []
+    },
+    {
       "expr": "getattr(settings_obj, study.control_setting, None)",
       "file": "execution/rule_studies.py",
-      "line": 155,
+      "line": 323,
+      "resolved_by_factory": null,
+      "rules": []
+    },
+    {
+      "expr": "getattr(settings_obj, field_name)",
+      "file": "execution/rule_studies.py",
+      "line": 364,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -173,7 +187,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 432,
+  "files_scanned": 433,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MACRO_SCORE_PENALTY",
@@ -550,13 +564,13 @@
   "read_forms": {
     "attr": 991,
     "factory_param": 4,
-    "getattr_const": 394,
+    "getattr_const": 399,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 280,
     "factory_param": 4,
-    "getattr_const": 223,
+    "getattr_const": 224,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -715,7 +729,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/entry_decision_store.py:231",
+        "site": "data/entry_decision_store.py:251",
         "via": []
       },
       {
@@ -742,7 +756,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/rule_shadow_store.py:135",
+        "site": "data/rule_shadow_store.py:191",
         "via": []
       },
       {
@@ -906,7 +920,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/entry_decision_store.py:236",
+        "site": "data/entry_decision_store.py:256",
         "via": []
       },
       {
@@ -915,7 +929,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/entry_decision_store.py:238",
+        "site": "data/entry_decision_store.py:258",
         "via": []
       },
       {
@@ -942,7 +956,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/rule_shadow_store.py:141",
+        "site": "data/rule_shadow_store.py:197",
         "via": []
       },
       {
@@ -951,7 +965,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/rule_shadow_store.py:143",
+        "site": "data/rule_shadow_store.py:199",
         "via": []
       },
       {
@@ -1205,7 +1219,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/entry_decision_store.py:236",
+        "site": "data/entry_decision_store.py:256",
         "via": []
       },
       {
@@ -1214,7 +1228,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/entry_decision_store.py:238",
+        "site": "data/entry_decision_store.py:258",
         "via": []
       },
       {
@@ -1241,7 +1255,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/rule_shadow_store.py:141",
+        "site": "data/rule_shadow_store.py:197",
         "via": []
       },
       {
@@ -1250,7 +1264,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/rule_shadow_store.py:143",
+        "site": "data/rule_shadow_store.py:199",
         "via": []
       },
       {
@@ -2167,7 +2181,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/entry_decision_store.py:236",
+        "site": "data/entry_decision_store.py:256",
         "via": []
       },
       {
@@ -2185,7 +2199,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/rule_shadow_store.py:141",
+        "site": "data/rule_shadow_store.py:197",
         "via": []
       },
       {

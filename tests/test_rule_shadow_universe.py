@@ -28,15 +28,15 @@ def _quiet_other_sources(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "RULE_STUDY_MAX_UNIVERSE_SYMBOLS", 25)
 
 
-def _open(symbols):
+def _open(symbols, study_id="s2_atr_stop", day0=0):
     st = RuleShadowStore()  # conftest-isolated default DB
     legs = []
     for i, sym in enumerate(symbols):
         for arm, mult in (("A", 2.5), ("B", 2.0), ("C", 3.5)):
-            legs.append({"study_id": "s2_atr_stop", "arm": arm, "symbol": sym,
-                         "source_entry_ts": T0 + timedelta(days=i), "source_entry_price": 100.0,
-                         "qty": 1.0, "atr_multiple": mult, "entry_atr": 2.0,
-                         "atr_source": "entry_snapshot"})
+            legs.append({"study_id": study_id, "arm": arm, "symbol": sym,
+                         "source_entry_ts": T0 + timedelta(days=day0 + i), "source_entry_price": 100.0,
+                         "qty": 1.0, "atr_multiple": mult if study_id == "s2_atr_stop" else 2.5,
+                         "entry_atr": 2.0, "atr_source": "entry_snapshot"})
     st.open_legs(legs, opened_at=T0)
     return st
 
@@ -90,11 +90,30 @@ def test_cap_keeps_the_newest_entries(monkeypatch):
     assert "OLD1" not in build.symbols
 
 
+def test_cap_is_per_study_so_one_study_cannot_crowd_out_another(monkeypatch):
+    # S3's arm-only legs are newer and many; S2's older legs keep their own slots.
+    _open(["S2OLD1", "S2OLD2", "S2OLD3"], study_id="s2_atr_stop")
+    _open([f"S3N{i}" for i in range(5)], study_id="s3_entry_rules", day0=10)
+    monkeypatch.setattr(settings, "RULE_STUDY_MAX_UNIVERSE_SYMBOLS", 2)
+    build = ai.build_universe_detailed(None)
+    assert build.rule_study_observe_only == frozenset({"S2OLD2", "S2OLD3", "S3N3", "S3N4"})
+    assert "S2OLD1" not in build.symbols and "S3N0" not in build.symbols
+
+
+def test_a_symbol_in_both_studies_is_added_once(monkeypatch):
+    _open(["BOTH", "S2ONLY"], study_id="s2_atr_stop")
+    _open(["BOTH"], study_id="s3_entry_rules", day0=5)
+    monkeypatch.setattr(settings, "RULE_STUDY_MAX_UNIVERSE_SYMBOLS", 1)
+    build = ai.build_universe_detailed(None)
+    # s2's newest is S2ONLY, s3's is BOTH: both studies keep one slot each.
+    assert build.rule_study_observe_only == frozenset({"S2ONLY", "BOTH"})
+
+
 def test_store_failure_is_an_empty_source_with_a_warning(monkeypatch, caplog):
-    def boom(self, limit=None):
+    def boom(self, study_ids):
         raise RuntimeError("db locked")
 
-    monkeypatch.setattr(RuleShadowStore, "open_leg_symbols", boom)
+    monkeypatch.setattr(RuleShadowStore, "open_leg_symbols_by_study", boom)
     with caplog.at_level(logging.WARNING, logger=ai.logger.name):
         build = ai.build_universe_detailed(None)
     assert build.rule_study_legs == frozenset()

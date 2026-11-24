@@ -214,7 +214,7 @@ class UniverseBuild:
     #: Symbols with an open shadow leg of an active rule study
     #: (``data/rule_shadow_store.py``) that are in the universe: the ones
     #: another source already added plus the ones step 7 below added for the
-    #: leg alone (capped by ``RULE_STUDY_MAX_UNIVERSE_SYMBOLS``, newest first),
+    #: leg alone (``RULE_STUDY_MAX_UNIVERSE_SYMBOLS`` per study, newest first),
     #: so a leg main_pipeline already closed still gets a dashboard row to exit on.
     rule_study_legs: FrozenSet[str] = frozenset()
     #: The subset of ``rule_study_legs`` that is in the universe ONLY because
@@ -277,18 +277,23 @@ def _open_pipeline_paper_symbols() -> set:
 def _rule_study_leg_symbols(universe: Iterable[str]) -> Tuple[set, set]:
     """``(legs, added)`` for universe source 7 (rule-study shadow legs).
 
-    Reads the symbols with an open leg of an ACTIVE study
+    Reads the symbols with an open leg of each ACTIVE study
     (``execution/rule_studies.py::active_studies``, the same set
     ``run_rule_shadow`` evaluates; a closed or removed study's legs pin
-    nothing), newest source entry first. ``added`` is the ones no other
-    source already put in ``universe``, capped at
-    ``settings.RULE_STUDY_MAX_UNIVERSE_SYMBOLS`` AFTER that subtraction, so
-    names main_pipeline still holds (the newest legs) never use up the cap the
-    older legs need. ``legs`` is ``added`` plus the leg symbols already in the
-    universe. Both empty while ``RULE_STUDIES_ENABLED`` is off or the cap is
-    0. Read-only, database only. Fails soft to two empty sets with a warning
-    (CONSTRAINT #6); legs beyond the cap get no row and are reported
-    ``row_lost`` by the shadow runner.
+    nothing), newest source entry first within each study. The cap
+    ``settings.RULE_STUDY_MAX_UNIVERSE_SYMBOLS`` applies PER STUDY: each
+    active study adds up to that many of its own leg symbols that no other
+    source already put in ``universe`` (the cap counts AFTER that
+    subtraction, so names main_pipeline still holds never use it up), and
+    ``added`` is the union over the studies. So one study's many legs (S3's
+    arm-only entries) cannot crowd another study's (S2's) out of the
+    universe; at most ``cap x active studies`` symbols are added. ``legs`` is
+    ``added`` plus the leg symbols already in the universe. Both empty while
+    ``RULE_STUDIES_ENABLED`` is off or the cap is 0. Read-only, database
+    only. Fails soft to two empty sets with a warning (CONSTRAINT #6); a
+    study's legs beyond its cap get no row (unless another study's cap or
+    another source keeps the symbol) and are reported ``row_lost`` by the
+    shadow runner.
     """
     try:
         if not bool(getattr(settings, "RULE_STUDIES_ENABLED", False)):
@@ -302,20 +307,35 @@ def _rule_study_leg_symbols(universe: Iterable[str]) -> Tuple[set, set]:
         study_ids = [s.study_id for s in active_studies()]
         if not study_ids:
             return set(), set()
-        ordered = [str(s).upper() for s in RuleShadowStore(readonly=True).open_leg_symbols(study_ids=study_ids)]
+        by_study = RuleShadowStore(readonly=True).open_leg_symbols_by_study(study_ids)
+        ordered_by_study = {
+            sid: [str(s).upper() for s in (by_study.get(sid) or [])] for sid in study_ids
+        }
     except Exception as exc:  # noqa: BLE001 -- universe build must never fail on this
         logger.warning("Universe: could not read open rule-study shadow legs: %s", exc)
         return set(), set()
     present = {str(s).upper() for s in universe}
-    candidates = [s for s in ordered if s not in present]
-    added = set(candidates[:cap])
-    if len(candidates) > cap:
+    added: set = set()
+    every_leg: set = set()
+    for sid in study_ids:
+        ordered = ordered_by_study[sid]
+        every_leg.update(ordered)
+        candidates = [s for s in ordered if s not in present]
+        added.update(candidates[:cap])
+        dropped = candidates[cap:]
+        if dropped:
+            logger.warning(
+                "Universe: %d symbol(s) with open %s shadow legs are beyond its "
+                "RULE_STUDY_MAX_UNIVERSE_SYMBOLS=%d (per study) cap: %s",
+                len(dropped), sid, cap, ", ".join(dropped),
+            )
+    unkept = sorted(s for s in every_leg if s not in present and s not in added)
+    if unkept:
         logger.warning(
-            "Universe: %d symbol(s) with open rule-study shadow legs are beyond "
-            "RULE_STUDY_MAX_UNIVERSE_SYMBOLS=%d and get no row this cycle: %s",
-            len(candidates) - cap, cap, ", ".join(candidates[cap:]),
+            "Universe: rule-study shadow-leg symbols that get no row this cycle: %s",
+            ", ".join(unkept),
         )
-    return {s for s in ordered if s in present} | added, added
+    return {s for s in every_leg if s in present} | added, added
 
 
 def _agentic_held_symbols() -> set:
@@ -411,7 +431,7 @@ def build_universe_detailed(
          always merged in LAST — see below for why the ordering matters).
       6. Open ``main_pipeline`` paper positions and 7. symbols with an open
          shadow leg of an active rule study (the ones no other source added,
-         capped by ``RULE_STUDY_MAX_UNIVERSE_SYMBOLS``), unioned after 5 for the
+         up to ``RULE_STUDY_MAX_UNIVERSE_SYMBOLS`` per study), unioned after 5 for the
          same reasons.
 
     When ``settings.SYMBOL_RATING_AUTO_DROP_ENABLED`` is on, the held ∪

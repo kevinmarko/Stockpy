@@ -8,7 +8,18 @@ the same dashboard rows (``execution/rule_shadow.py``). The pre-registration
 (question, arms, n, decision rule) lives in each study's ``doc_path``;
 ``scripts/rule_study_report.py`` reads the ledger against it.
 
-Only exit-rule studies on the ATR-stop multiple exist today (S2). A study
+Two kinds of study exist:
+
+* ``kind="exit"`` (S2): arms differ in the ATR-stop multiple; every new
+  main_pipeline paper entry opens one leg per arm.
+* ``kind="entry"`` (S3): arms differ in the ENTRY rules (daily/sector caps,
+  run-up cap, regime sizing floor, regime veto), described by
+  :class:`EntryArmProfile`. Each arm decides its own entries from the cycle's
+  BUY candidates (the entry-decision recorder) and its legs open at the
+  recorded decision price with a sizing ``weight``; all arms share one exit
+  rule (``arms`` holds the same ATR multiple for every arm).
+
+A study
 **pauses** (no NEW legs; existing legs still run to exit) while the live
 control setting no longer equals arm A's value, because pairs opened under a
 different live rule would not be comparable.
@@ -28,13 +39,56 @@ from execution.rule_arm_ids import rule_arm_id
 #: Hard ceiling on concurrently active studies (checked at import and by a test).
 MAX_ACTIVE_STUDIES = 2
 
+KIND_EXIT = "exit"
+KIND_ENTRY = "entry"
+
 STATUS_ACTIVE = "active"
 STATUS_CLOSED = "closed"
 
 PAUSE_CONTROL_UNAVAILABLE = "control_setting_unavailable"
 PAUSE_CONTROL_MISMATCH = "control_setting_changed"
+PAUSE_ENTRY_CONTROL_MISMATCH = "entry_control_changed"
+PAUSE_ENTRY_CONTROL_UNAVAILABLE = "entry_control_unavailable"
+PAUSE_ENTRY_DECISION_LOG_OFF = "entry_decision_log_off"
 
 _CONTROL_TOL = 1e-9
+
+
+@dataclass(frozen=True)
+class EntryArmProfile:
+    """One entry-study arm's entry rules (``kind="entry"`` studies only).
+
+    ``None`` for a cap means that rule is OFF for this arm. Rules the arms do
+    not vary (earnings blackout, stop re-entry cooldown, the kill switch,
+    risk-gate checks other than the regime ones) apply to every arm exactly
+    as they did live.
+    """
+
+    #: Max new entries per ET session (live: PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY).
+    max_new_entries_per_day: Optional[int]
+    #: Max open positions per sector (live: PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR).
+    max_positions_per_sector: Optional[int]
+    #: Max 20-day run-up of a new entry (live: PAPER_PIPELINE_MAX_RUNUP_20D).
+    max_runup_20d: Optional[float]
+    #: Regime sizing multiplier = max(floor, HMM risk-on probability); 1.0 =
+    #: no regime sizing (live: HMM_BEAR_MIN_SIZE_MULTIPLIER in size_down mode).
+    regime_size_floor: float
+    #: True = a BUY the regime vetoes would have blocked (macro kill switch,
+    #: or HMM risk-off above HMM_RISK_OFF_BLOCK_THRESHOLD) opens no leg
+    #: (live paper skips them: PAPER_PIPELINE_SKIP_REGIME_GATES=True).
+    regime_veto: bool
+
+
+#: The live paper settings an entry study's control arm must equal, as
+#: ``(settings field, EntryArmProfile attribute)``; ``None`` in the profile
+#: matches a live 0 ("off"). ``regime_veto`` is checked separately against
+#: PAPER_PIPELINE_SKIP_REGIME_GATES / HMM_REGIME_GATE_MODE.
+ENTRY_CONTROL_SETTINGS: Tuple[Tuple[str, str], ...] = (
+    ("PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", "max_new_entries_per_day"),
+    ("PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", "max_positions_per_sector"),
+    ("PAPER_PIPELINE_MAX_RUNUP_20D", "max_runup_20d"),
+    ("HMM_BEAR_MIN_SIZE_MULTIPLIER", "regime_size_floor"),
+)
 
 
 @dataclass(frozen=True)
@@ -48,6 +102,8 @@ class RuleStudy:
     arms: Mapping[str, float]
     control_arm: str = "A"
     control_setting: str = "PAPER_PIPELINE_ATR_STOP_MULTIPLE"
+    #: Exit studies' read point (entries). Entry studies read on
+    #: ``planned_days`` / ``min_divergent_weeks`` instead and ignore these.
     planned_entries: int = 100
     min_divergent: int = 25
     hard_stop_weeks: int = 26
@@ -61,13 +117,40 @@ class RuleStudy:
     #: Seed and draw count of the report's sign-flip cluster bootstrap.
     bootstrap_seed: int = 20261124
     bootstrap_draws: int = 10_000
-    #: One-sided level of the per-arm lower bound (Bonferroni over 2 arms).
+    #: One-sided level of the per-arm lower bound. S2: Bonferroni over its 2
+    #: treatment arms. Entry studies (S3): the family-wise level of Holm's
+    #: step-down across all treatment arms.
     one_sided_alpha: float = 0.025
     extra: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    #: ``"exit"`` (arms = ATR multiples) or ``"entry"`` (arms = the shared
+    #: ATR multiple; ``entry_profiles`` = each arm's entry rules).
+    kind: str = KIND_EXIT
+    entry_profiles: Mapping[str, EntryArmProfile] = field(default_factory=lambda: MappingProxyType({}))
+    #: Entry studies read on OBSERVED ET sessions, not entries (same-day
+    #: entries are correlated): the read point is ``planned_days`` sessions in
+    #: ``RuleShadowStore.observed_sessions`` (the study ran unpaused), or the
+    #: hard stop. None for exit studies.
+    planned_days: Optional[int] = None
+    #: Entry studies, PER ARM: an arm is NOT_MEASURED unless at least this many
+    #: ET ISO weeks of observed sessions are divergent for it (some session in
+    #: the week where its (symbol, weight) entry set differs from the
+    #: control's). Replaces the old study-wide ``min_divergent_days``.
+    min_divergent_weeks: Optional[int] = None
+    #: Entry studies: live ``taken`` entries in observed sessions needed before
+    #: the A-shadow agreement is measured (exit studies use
+    #: ``min_comparable_closes``).
+    min_agreement_entries: Optional[int] = None
+    #: Entry studies: an arm (or the control) whose row_lost share of legs is
+    #: above this cannot be ADOPT; it becomes KEEP with that reason.
+    max_row_lost_share: Optional[float] = None
+    #: Entry studies: every leg is market-adjusted (beta 1) by this symbol's
+    #: stored daily-close return over the leg's own holding window.
+    benchmark_symbol: Optional[str] = None
 
     def __post_init__(self) -> None:
-        # Freeze the mapping so the frozen dataclass is genuinely immutable.
+        # Freeze the mappings so the frozen dataclass is genuinely immutable.
         object.__setattr__(self, "arms", MappingProxyType(dict(self.arms)))
+        object.__setattr__(self, "entry_profiles", MappingProxyType(dict(self.entry_profiles)))
 
     @property
     def control_value(self) -> float:
@@ -96,6 +179,50 @@ RULE_STUDIES: Tuple[RuleStudy, ...] = (
         hard_stop_weeks=26,
         min_shadow_agreement=0.90,
     ),
+    RuleStudy(
+        study_id="s3_entry_rules",
+        title="S3: entry caps and regime levels (one change per arm vs live)",
+        doc_path="docs/experiments/s3_entry_rules.md",
+        start_date=date(2026, 11, 25),
+        kind=KIND_ENTRY,
+        # One shared exit rule (the live 2.5x ATR stop + signal exits).
+        arms={a: 2.5 for a in "ABCDEFG"},
+        # Arm A = the live paper control as deployed on 2026-11-24 (runtime
+        # flags: daily cap 0 = off, sector cap 2, run-up cap 0 = off, regime
+        # floor 0.25, regime vetoes skipped on paper). Each other arm changes
+        # ONE rule: loosen the one cap still on, re-apply each cap the
+        # operator turned off on 2026-11-23, or change the regime handling.
+        entry_profiles={
+            "A": EntryArmProfile(None, 2, None, 0.25, False),     # live control
+            "B": EntryArmProfile(None, None, None, 0.25, False),  # sector cap off
+            "C": EntryArmProfile(None, 2, 0.10, 0.25, False),     # run-up cap 0.10 back on
+            "D": EntryArmProfile(None, 2, None, 0.50, False),     # regime floor 0.50
+            "E": EntryArmProfile(None, 2, None, 1.00, False),     # no regime sizing
+            "F": EntryArmProfile(None, 2, None, 0.25, True),      # regime veto applied
+            "G": EntryArmProfile(3, 2, None, 0.25, False),        # daily cap 3 back on
+        },
+        control_arm="A",
+        control_setting="PAPER_PIPELINE_ATR_STOP_MULTIPLE",
+        planned_entries=100,
+        min_divergent=25,
+        planned_days=60,
+        min_divergent_weeks=8,
+        min_agreement_entries=30,
+        max_row_lost_share=0.10,
+        benchmark_symbol="SPY",
+        hard_stop_weeks=26,
+        min_shadow_agreement=0.90,
+        # Family-wise one-sided level across the 6 treatment arms; the report
+        # applies Holm's step-down to the arms' bounds.
+        one_sided_alpha=0.05,
+    ),
+)
+
+
+#: RuleStudy fields only an entry study may set (None on exit studies).
+ENTRY_ONLY_FIELDS: Tuple[str, ...] = (
+    "planned_days", "min_divergent_weeks", "min_agreement_entries",
+    "max_row_lost_share", "benchmark_symbol",
 )
 
 
@@ -120,10 +247,49 @@ def validate_registry(studies: Tuple[RuleStudy, ...] = RULE_STUDIES) -> None:
             raise ValueError(f"{st.study_id}: planned_entries/min_divergent/hard_stop_weeks must be > 0")
         if not (0.0 < st.min_shadow_agreement <= 1.0):
             raise ValueError(f"{st.study_id}: min_shadow_agreement must be in (0, 1]")
+        if st.kind not in (KIND_EXIT, KIND_ENTRY):
+            raise ValueError(f"{st.study_id}: unknown kind {st.kind!r}")
+        if st.kind == KIND_ENTRY:
+            _validate_entry_study(st)
+        else:
+            if st.entry_profiles:
+                raise ValueError(f"{st.study_id}: entry_profiles only apply to kind='entry'")
+            for name in ENTRY_ONLY_FIELDS:
+                if getattr(st, name) is not None:
+                    raise ValueError(f"{st.study_id}: {name} only applies to kind='entry'")
         if st.status == STATUS_ACTIVE:
             n_active += 1
     if n_active > MAX_ACTIVE_STUDIES:
         raise ValueError(f"{n_active} active rule studies > MAX_ACTIVE_STUDIES={MAX_ACTIVE_STUDIES}")
+
+
+def _validate_entry_study(st: RuleStudy) -> None:
+    if set(st.entry_profiles) != set(st.arms):
+        raise ValueError(f"{st.study_id}: entry_profiles must cover exactly the arms")
+    if len({float(v) for v in st.arms.values()}) != 1:
+        raise ValueError(f"{st.study_id}: entry-study arms share one exit rule (one ATR multiple)")
+    for name in ("planned_days", "min_divergent_weeks", "min_agreement_entries"):
+        v = getattr(st, name)
+        if v is None or isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+            raise ValueError(f"{st.study_id}: entry studies need {name} as an integer > 0")
+    share = st.max_row_lost_share
+    if share is None or isinstance(share, bool) or not (math.isfinite(float(share)) and 0.0 < float(share) <= 1.0):
+        raise ValueError(f"{st.study_id}: entry studies need max_row_lost_share in (0, 1]")
+    if not (isinstance(st.benchmark_symbol, str) and st.benchmark_symbol.strip()):
+        raise ValueError(f"{st.study_id}: entry studies need a benchmark_symbol (market adjustment)")
+    for arm, prof in st.entry_profiles.items():
+        for cap in (prof.max_new_entries_per_day, prof.max_positions_per_sector):
+            if cap is not None and (isinstance(cap, bool) or int(cap) != cap or cap <= 0):
+                raise ValueError(f"{st.study_id}/{arm}: caps are None (off) or positive integers")
+        if prof.max_runup_20d is not None:
+            r = float(prof.max_runup_20d)
+            if not (math.isfinite(r) and r > 0):
+                raise ValueError(f"{st.study_id}/{arm}: max_runup_20d is None (off) or finite > 0")
+        f = float(prof.regime_size_floor)
+        if not (math.isfinite(f) and 0.0 <= f <= 1.0):
+            raise ValueError(f"{st.study_id}/{arm}: regime_size_floor must be in [0, 1]")
+        if not isinstance(prof.regime_veto, bool):
+            raise ValueError(f"{st.study_id}/{arm}: regime_veto must be a bool")
 
 
 validate_registry()
@@ -146,8 +312,10 @@ def pause_reason(study: RuleStudy, settings_obj: Any = None) -> Optional[str]:
     """Why the study opens no NEW legs right now, or None when it may.
 
     Paused when the live control setting is missing, non-finite, <= 0 or
-    differs from arm A's registered value. Fails closed (paused) on any read
-    error. Existing legs keep running either way.
+    differs from arm A's registered value; for an entry study also while any
+    live entry rule or the regime handling differs from arm A's profile
+    (:func:`_entry_pause_reason`). Fails closed (paused) on any read error.
+    Existing legs keep running either way.
     """
     try:
         if settings_obj is None:
@@ -163,9 +331,63 @@ def pause_reason(study: RuleStudy, settings_obj: Any = None) -> Optional[str]:
                 f"{PAUSE_CONTROL_MISMATCH}:{study.control_setting}={live} "
                 f"!= arm {study.control_arm} {study.control_value}"
             )
+        if study.kind == KIND_ENTRY:
+            return _entry_pause_reason(study, settings_obj)
         return None
     except Exception:  # noqa: BLE001 -- fail closed
         return PAUSE_CONTROL_UNAVAILABLE
+
+
+def _entry_pause_reason(study: RuleStudy, settings_obj: Any) -> Optional[str]:
+    """Entry-study half of :func:`pause_reason`: the live paper entry rules
+    must equal arm A's profile, or arm A is not a faithful control and pairs
+    opened under a different live rule would not be comparable.
+
+    Checks, in order: each ``ENTRY_CONTROL_SETTINGS`` field against arm A's
+    profile (``None`` in the profile matches a live ``None`` or 0 = off), then
+    the regime handling (arm A ``regime_veto=False`` needs
+    ``PAPER_PIPELINE_SKIP_REGIME_GATES`` on and ``HMM_REGIME_GATE_MODE ==
+    "size_down"``; ``regime_veto=True`` needs the regime gates not skipped).
+    A missing or non-numeric setting is "unavailable" (fail closed).
+    """
+    prof = study.entry_profiles.get(study.control_arm)
+    if prof is None:
+        return PAUSE_ENTRY_CONTROL_UNAVAILABLE
+    # The arms are fed from the entry-decision recorder: with the log off no
+    # candidates are published, so say the study is paused rather than let it
+    # look like it is collecting.
+    if getattr(settings_obj, "ENTRY_DECISION_LOG_ENABLED", None) is not True:
+        return PAUSE_ENTRY_DECISION_LOG_OFF
+    for field_name, attr in ENTRY_CONTROL_SETTINGS:
+        if not hasattr(settings_obj, field_name):
+            return f"{PAUSE_ENTRY_CONTROL_UNAVAILABLE}:{field_name}"
+        raw = getattr(settings_obj, field_name)
+        want = getattr(prof, attr)
+        if raw is not None and (isinstance(raw, bool) or not isinstance(raw, (int, float))):
+            return f"{PAUSE_ENTRY_CONTROL_UNAVAILABLE}:{field_name}"
+        if raw is not None and not math.isfinite(float(raw)):
+            return f"{PAUSE_ENTRY_CONTROL_UNAVAILABLE}:{field_name}"
+        if want is None:
+            if raw is None or abs(float(raw)) <= _CONTROL_TOL:
+                continue
+            return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:{field_name}={raw} != arm {study.control_arm} off"
+        if raw is None:
+            return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:{field_name}=off != arm {study.control_arm} {want}"
+        if abs(float(raw) - float(want)) > _CONTROL_TOL:
+            return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:{field_name}={raw} != arm {study.control_arm} {want}"
+    skip = getattr(settings_obj, "PAPER_PIPELINE_SKIP_REGIME_GATES", None)
+    mode = getattr(settings_obj, "HMM_REGIME_GATE_MODE", None)
+    if not isinstance(skip, bool):
+        return f"{PAUSE_ENTRY_CONTROL_UNAVAILABLE}:PAPER_PIPELINE_SKIP_REGIME_GATES"
+    if prof.regime_veto:
+        if skip:
+            return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:PAPER_PIPELINE_SKIP_REGIME_GATES=True != arm {study.control_arm} veto"
+    else:
+        if not skip:
+            return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:PAPER_PIPELINE_SKIP_REGIME_GATES=False != arm {study.control_arm} no veto"
+        if mode != "size_down":
+            return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:HMM_REGIME_GATE_MODE={mode!r} != size_down"
+    return None
 
 
 def is_paused(study: RuleStudy, settings_obj: Any = None) -> bool:

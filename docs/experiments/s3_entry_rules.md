@@ -1,0 +1,529 @@
+# S3: entry caps and regime levels
+
+Status: registered 2026-11-24, amended twice on 2026-11-24 before the start
+(see Amendments). The study starts on ET session 2026-11-25.
+Template and rules: [README.md](README.md). Implementation plan:
+`.claude/s3_entry_rule_arms_implementation_plan.md`.
+
+## Question
+
+Are main_pipeline's entry rules, as deployed, the right ones? Since
+2026-11-23 the live paper control runs with the daily-entry cap and the
+20-day run-up cap off (runtime flags), the per-sector cap at 2, the regime
+size-down floor at 0.25, and the regime vetoes skipped on paper. In
+particular:
+
+- Would it do better with the one cap still on (the sector cap) removed, or
+  with either cap the operator turned off put back?
+- What regime handling works best: the 0.25 size-down floor, 0.5, no regime
+  sizing, or the block-mode regime vetoes?
+
+## Evidence source
+
+The rule-study shadow ledger: table `rule_shadow_legs`, written by
+`execution/rule_shadow.py` from `RuleShadowStep`, with the arms' entry
+decisions made from the entry-decision log's BUY candidates. No paper capital
+is used. Nothing reaches the paper account, the feature freeze, Kelly or the
+Robinhood queue.
+
+Why a shadow study and not live arms: main_pipeline made 32 trades over 4
+entry days and has not entered anything since 2026-11-02. Arms that split the
+paper account would each get a handful of trades a month. A shadow arm costs
+no capital, so it takes every BUY candidate its rules allow, on the same
+candidates, prices and days as the live rules. That pairs the comparison.
+
+## Arms
+
+Every arm shares the live exit rule: the 2.5×ATR stop
+(`PAPER_PIPELINE_ATR_STOP_MULTIPLE`) plus the signal exits. Each treatment arm
+changes one rule from arm A. The values below are the registry values in
+`execution/rule_studies.py` (`EntryArmProfile`); "off" is `None` in the
+registry and 0 in the live setting.
+
+| Arm | Daily cap | Sector cap | Run-up cap | Regime floor | Regime veto | The one difference |
+|-----|-----------|------------|------------|--------------|-------------|--------------------|
+| A | off | 2 | off | 0.25 | no | control, the deployed live rules |
+| B | off | off | off | 0.25 | no | sector cap off |
+| C | off | 2 | 0.10 | 0.25 | no | run-up cap 0.10 back on |
+| D | off | 2 | off | 0.50 | no | regime floor 0.50 |
+| E | off | 2 | off | 1.00 | no | no regime sizing (multiplier 1.0) |
+| F | off | 2 | off | 0.25 | yes | block-mode regime vetoes applied |
+| G | 3 | 2 | off | 0.25 | no | daily cap 3 back on |
+
+Live setting each column maps to (arm A's value, which the live setting must
+equal or the study pauses):
+
+- Daily cap: `PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY` (0 = off; field default 3).
+- Sector cap: `PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR` (2).
+- Run-up cap: `PAPER_PIPELINE_MAX_RUNUP_20D` (0 = off; field default 0.10).
+- Regime floor: `HMM_BEAR_MIN_SIZE_MULTIPLIER` (0.25), with
+  `HMM_REGIME_GATE_MODE` = `size_down`. The arm's multiplier is
+  `max(floor, HMM risk-on p)`; arm E uses 1.0.
+- Regime veto: live paper skips the regime vetoes
+  (`PAPER_PIPELINE_SKIP_REGIME_GATES` on). Arm F applies the block-mode
+  regime vetoes: no entry when the macro kill switch would force a hold
+  (the rule of `strategy_engine._kill_switch_forces_hold`: always while
+  `MACRO_REGIME_GATE_ENABLED` is on; with it off, when the macro inputs are
+  missing or the regime is RECESSION or CREDIT EVENT), or when the HMM
+  risk-off probability is above `HMM_RISK_OFF_BLOCK_THRESHOLD`.
+
+The shipped field defaults (daily cap 3, run-up cap 0.10) are not arm A, so a
+deployment without the 2026-11-23 runtime flags pauses the study.
+
+**Arms D and E are scalar multiples of arm A.** The caps count entries, not
+weights, so D and E take exactly A's names on every session; only the size
+changes. Each leg's weight is A's weight × `r`, with
+`r = max(floor, p) / max(0.25, p)` (before the `MAX_POSITION_WEIGHT` clamp).
+So `D_D(d) = Σ (r − 1) × w_A × excess` over A's legs, which is
+`(r − 1) × R_A(d)` when p is the same for the day's legs. For D, `r = 1`
+whenever p ≥ 0.5 (no divergence), up to 2 when p ≤ 0.25. For E,
+`r = 1 / max(0.25, p)`, above 1 unless p = 1. Their test is therefore:
+"is A's own beta-adjusted return, while it holds the low-p entries, above
+zero?" D and E therefore get nearly the same p-value: the recommendation rule
+below never prefers E for being more leveraged. The metric and the drawdown
+guard stay as registered for them; the consequence for the guard is stated
+under the decision rule.
+
+Rules no arm varies (earnings blackout, stop re-entry cooldown, kill switch,
+the risk-gate checks other than the regime ones) apply to every arm as they
+did live.
+
+While the live control settings no longer equal arm A's values, the study
+opens no new legs (existing legs run to exit): pairs opened under a different
+live rule would not be comparable.
+
+## Mechanism
+
+1. Arms decide entries from the cycle's BUY candidates in the entry-decision
+   log, using the per-rule verdicts recorded there, walking them in the
+   recorded order. At zero capital.
+2. A leg opens at its `source_entry_price`: the paper fill price for a
+   candidate live took with a recorded fill, else the recorded decision price,
+   net of the paper cost model.
+   Its weight is the recorded sizing weight × the arm's regime multiplier
+   `max(floor, HMM risk-on p)`, clamped to `MAX_POSITION_WEIGHT`. Arm E uses a
+   multiplier of 1.0. A candidate with no decision price opens nothing.
+3. Path-dependent caps (the daily count and the per-sector count) are counted
+   from each arm's own legs plus the holdings that existed before the study.
+4. Exits are the shared S2-style exit loop on the cycle's dashboard row: a
+   signal exit first, otherwise the 2.5×ATR stop. A leg with no dashboard row
+   for 3 sessions becomes `row_lost`. Names kept only for open legs are
+   observe-only (the shared cap `RULE_STUDY_MAX_UNIVERSE_SYMBOLS`, default 25,
+   counts S2 and S3 leg symbols together), as in S2.
+5. Legs are stored in `rule_shadow_legs`, idempotent per (study, arm, symbol,
+   decision).
+6. The ledger records each ET session on which the entry study actually ran
+   unpaused (`RuleShadowStore.observed_sessions`). Only those sessions are
+   **observed**.
+
+## Primary metric
+
+A calendar-time, beta-adjusted daily book per arm (amended 2026-11-24, second
+amendment). For each completed NYSE session t:
+
+`book_arm(t) = Σ weight × (r_leg(t) − β_leg × r_SPY(t))` over the arm's legs
+open on t, and `D_arm(t) = book_arm(t) − book_A(t)`.
+
+- **Which legs.** The legs each arm entered on the FIRST 60 observed sessions
+  (fixed n; at the hard stop with fewer, all of them). Later sessions never
+  enter or move the read.
+- **Daily returns from stored bars.** `r_leg(t)` comes from the symbol's stored
+  daily closes (`HistoricalStore.read_stored_bars`; no fetch, no new data
+  source): the entry session runs from the leg's entry price to that
+  session's close, each later session close to close, and the exit session
+  from the previous close to the exit price. The round-trip cost of the paper
+  cost model is booked on the exit session. `r_SPY(t)` is SPY's stored
+  close-to-close return.
+- **Open legs.** A leg still open, or one that exits on the day the report
+  runs, is marked at the stored close of the last COMPLETED session before
+  that day (with the exit cost the paper cost model would charge there). A
+  bar dated the report's own day is never used: it may be a partial
+  intraday bar.
+- **Per-leg beta.** OLS of the symbol's daily returns on SPY's over at most
+  120 sessions strictly before the entry session, at least 60, then Vasicek
+  shrinkage toward the cross-sectional mean beta of the read's own legs (when
+  at least 10 legs have a beta; else the raw beta). With too little history
+  the beta is 1 and the leg is counted as `beta_fallback`. The shrinkage is
+  toward the book's own mean, not toward 1: a fixed pull toward 1 biased
+  every beta of a high-beta book the same way, and with market drift that
+  bias showed up as a false edge for D and E (0.67 b + 0.33: D and E rejected
+  10% at a nominal 5% under beta 1.5 and a rally).
+- **Why calendar time.** Booking a leg's whole multi-week return to its entry
+  week made neighbouring weeks share the (beta − 1) × market and style moves
+  of overlapping holds, and the statistics review's null simulations
+  rejected far too often (family false-ADOPT rates up to 11.8%; raw per-arm
+  rejection 11–26% for D and E). In calendar time each session's factor move
+  lands in one week only.
+- **Missing data.** A leg that cannot be measured at all (`row_lost`, no
+  weight or entry price, no exit price) is dropped from BOTH books of the
+  pair. A missing stored close inside a symbol's stored range drops that
+  symbol's leg-days on the affected sessions from both books; a missing SPY
+  return drops that session for every leg. All of this is counted and
+  capped (the lost-evidence rule below), never treated as 0. A close
+  missing after the symbol's (or SPY's) last stored bar keeps the read
+  pending only while that last bar is at most 3 completed sessions old, so
+  a symbol whose bars stopped never pends the read forever; after that the
+  gap is final and counted.
+- A session where an arm holds nothing has `book = 0` for that arm (no
+  position, no return).
+- One metric only. Per-trade mean return, the 5th-percentile trade and the
+  count of extra entries are secondary and exploratory: they cannot change
+  the decision. The worst-week drawdown and the lost-evidence share are
+  guards in the decision rule below: they can only block an ADOPT, never
+  cause one.
+
+This captures both what an arm adds (more entries) and how it sizes them
+(regime levels).
+
+**Measured null rates.** `tests/test_rule_study_report.py::_null_rates` runs
+zero-edge books through the real read in the review's design: every leg its
+own symbol with daily log return β × market + style + 2% idiosyncratic
+(β ~ N(mean, 0.3)), intraday entry and exit, 10–20 session holds, 60 read
+sessions; B = A plus 0–3 extra legs on an entry day, D = 2× A's weight,
+E = 4×, G = A without the legs beyond 3 a session. Zero edge means a zero
+expected *net simple* return beyond β × SPY's: the log returns carry the
+−σ²/2 compensator and the cost is 0. 400 seeded trials per scenario (seed 7;
+raw = the arm's own p ≤ 0.05, over all trials; family ADOPT = any arm ADOPT):
+
+| Scenario | Raw at 5%: B | D (= E) | G | Family ADOPT |
+|---|---|---|---|---|
+| 1. β 1, no drift, 25% entry sessions | 4.0% | 4.8% | 6.2% | 1.0% |
+| 2. β 1.3 + drift 0.08%/session | 3.0% | 4.0% | 7.2% | 1.0% |
+| 3. β 1.5 + rally 0.15%/session | 2.5% | 3.3% | 7.2% | 1.0% |
+| 4. style factor 0.8%/session, 50% entry sessions | 4.8% | 6.2% | 5.0% | 1.5% |
+| 5. β 1.3 + style + drift, 50% entry sessions | 4.8% | 4.3% | 5.8% | 1.3% |
+| 6. β 0.6 + drift 0.15%/session, 50% entry sessions | 5.0% | 4.8% | 4.8% | 1.0% |
+
+At 400 trials one rate has a binomial standard error of about 1.1 points. A
+1,500-trial rerun (seed 13) of scenarios 1, 2 and 4 gives B 4.9 / 4.0 / 5.6%,
+D 4.9 / 4.2 / 4.5%, G 5.1 / 5.3 / 5.9% and family ADOPT 1.0 / 1.0 / 2.3%: the
+7.2% cells above are sampling noise. The same 400 trials with a 0.2% cost and
+zero *gross* edge put G at 6.2–8.7% and B, D and E at 1.3–4.5%: with a cost,
+fewer legs is a real net edge, which the test is meant to find. Without the
+−σ²/2 compensator every leg earns about +0.02% a session, a real edge too, and
+D and E (which add A's own book) reject at 6–7%. For comparison, the review
+measured family false-ADOPT rates of 3.7–11.8% for the earlier entry-cohort
+read on the same designs.
+
+## Unit of analysis and inference
+
+- **Unit:** one completed calendar session of the daily book, paired across
+  arms.
+- **Clusters:** calendar ISO weeks. A week cluster is the sum of D over that
+  week's sessions: the arm's concurrent extra P&L that week.
+- **Zeros:** sessions where an arm held the same legs at the same weights as
+  A give D = 0, so the test makes no normality assumption.
+- **Test:** one-sided week-clustered sign-flip p-value of mean D ≤ 0, on the
+  raw week sums. With at most 16 non-zero week clusters the p-value is exact:
+  all 2^k sign patterns of the k non-zero week sums are enumerated (zero weeks
+  cannot change the total). Above 16 it is a seeded Monte Carlo of 10,000
+  draws.
+- **Multiplicity:** Holm step-down across the 6 treatment arms (B–G) at a
+  family-wise one-sided α = 0.05. An arm with no p-value stays in the family.
+  Arms are ranked by p, ties by arm letter (one ranking for the adjusted p
+  and the thresholds); tied arms all get the stricter threshold.
+- **The lower bound shown is not the test.** The report prints a centred,
+  unadjusted 95% wild-bootstrap lower bound next to each arm, labelled
+  "unadjusted display bound, not the test". It plays no part in any verdict
+  or in choosing the recommended arm.
+
+## Minimum n and power
+
+**Read point: 60 observed ET sessions from 2026-11-25, or the hard stop.**
+Sessions the study did not observe (paused, daemon down, shadow step failed)
+are reported separately; no leg is entered on them, so they are not in the
+read point and add no legs to the book. The read uses the legs of the first
+60 observed sessions only.
+
+**Per-arm requirement: 8 divergent ISO weeks** (`min_divergent_weeks`). A
+session is divergent for an arm when the arm's set of (symbol, weight) entries
+differs from A's; a week is divergent for an arm when any of its observed
+sessions is. For D and E a weight-only difference is the divergence, by
+design. An arm with fewer than 8 divergent weeks is **NOT_MEASURED**.
+
+Why per arm and not study-wide: main_pipeline entered on about 10% of
+sessions, so the earlier requirement of 40 divergent sessions in 26 weeks was
+out of reach, and a study-wide count never guaranteed that any one arm was
+measured.
+
+**The smallest attainable p.** With exact enumeration over k non-zero
+calendar-week clusters, the smallest p the test can return is 2^-k (every week positive).
+Holm's first step is 0.05/6 ≈ 0.0083, so an arm at that step needs at least
+7 non-zero weeks, all positive (2^-7 ≈ 0.0078); its last step, 0.05, needs at
+least 5. An arm whose smallest attainable p is above its own Holm threshold
+(α / (6 − r) at its rank r in the step-down order) cannot be rejected
+whatever its data, and is **NOT_MEASURED**, not KEEP.
+
+Indicative power, from a simulation in the statistics review (not measured on
+this ledger):
+
+| Entry pattern | Per-trade edge | Power at 0.01 | Power at 0.05 |
+|---|---|---|---|
+| ~6 trades/week, spread out | 4% | 49% | 81% |
+| ~6 trades/week, spread out | 6% | 82% | 98% |
+| Bursty | 8% | 13% | 53% |
+| C-like rare extra trades | 10% | <5% | 29% |
+
+What this can and cannot detect:
+
+- The per-session standard deviation of D on this ledger is not measured yet.
+  The table above is a simulation, not a property of this study.
+- With about 12 week clusters and Holm over 6 arms, only a large and
+  consistent edge is detectable. A small edge comes back KEEP, which means
+  "not shown", not "no effect". An arm that diverges in bursts or rarely
+  (C, and G while the daily cap seldom binds) will likely be NOT_MEASURED.
+- A pre-read replay of the log on stored data may estimate the variance before
+  the read. It is never the verdict.
+
+## One fixed-horizon read
+
+- **Read point:** the first report run after 60 observed ET sessions from
+  2026-11-25. The read then uses the legs of exactly those 60 sessions.
+- **Hard stop:** 26 weeks after the start date, 2027-05-26. If that comes
+  first, read what exists; each arm is still judged against its own
+  divergent-week and smallest-p requirements.
+- **Before the read point**, `scripts/rule_study_report.py` prints progress
+  only: observed and unobserved sessions, divergent sessions and weeks per
+  arm, legs per arm, open/closed/`row_lost` counts, weeks elapsed and arm A's
+  agreement. It prints no D, no mean, no lower bound and no verdict.
+- **The read is frozen.** The first report run at or after the read point
+  that can freeze writes `OUTPUT_DIR/rule_studies/s3_entry_rules_read.json`;
+  every later run prints that file, so legs that keep closing cannot move the
+  verdict.
+- **Nothing is shown before it is frozen.** While the read is pending, or the
+  freeze could not be written, the report (text and JSON) shows no D, no
+  p-value, no Holm p, no mean and no verdict: only why it is pending.
+- **The read never freezes on unreadable or unavailable data.** An unreadable
+  file is reported as an error and never overwritten. The read stays pending
+  while the observed sessions are unavailable (the store cannot list them), the
+  stored closes (SPY's or a leg symbol's) are unavailable or not yet stored
+  (within the 3-session grace above), the live entry decisions are unreadable
+  (including a transient "unable to open database file": only a confirmed
+  absent DB file or a missing table counts as an empty log), or the agreement
+  is unavailable before the hard stop (see Shadow validity for the one
+  exception at the hard stop).
+
+## Decision rule
+
+For each treatment arm X, in this order:
+
+1. Agreement below 0.90: SHADOW_INVALID (every arm).
+2. Fewer than 8 divergent weeks, no non-zero week cluster, or a smallest
+   attainable p above its Holm threshold: NOT_MEASURED.
+3. ADOPT only if all hold:
+   - Holm's step-down rejects the null for X: X's market-adjusted daily
+     difference from A is shown to be positive at the family-wise one-sided
+     0.05 level.
+   - The drawdown rule holds: X's worst calendar week of summed D is no worse
+     than 1.5× arm A's worst calendar week of its own book. With
+     `loss_D = max(0, −(worst weekly ΣD))` and `loss_A = max(0, −(worst
+     weekly Σbook_A))`, the rule holds when `loss_D ≤ 1.5 × loss_A`. When arm
+     A has no losing week (`loss_A = 0`), any negative week of D blocks
+     ADOPT. If it cannot be measured, there is no ADOPT.
+   - Lost evidence is at most 0.10 (`max_row_lost_share`), on the DIVERGENT
+     legs only: X's legs A does not hold at the same weight, and A's legs X
+     does not hold at the same weight. A divergent leg has lost evidence when
+     it is `row_lost` or otherwise unmeasured, or any of its leg-days was
+     dropped (a missing leg close or SPY return). The higher of X's and A's
+     shares counts. Above it, X is KEEP with that reason, so an arm cannot
+     lose the legs that carry its difference silently.
+4. Otherwise KEEP: the live value stays.
+
+The drawdown guard for D and E: with a constant ratio r,
+`loss_D = (r − 1) × loss_A`, so the guard holds when r ≤ 2.5. For D, r ≤ 2,
+so the guard never binds. For E, r = 1 / max(0.25, p) is above 2.5 when the
+HMM risk-on probability p is below 0.4: in a worst week with p below 0.4, E
+cannot be ADOPT, whatever its p-value.
+
+**Recommended arm.** If several arms are ADOPT, the recommended arm is the one
+with the smallest Holm-adjusted p, then the SMALLER |mean D| (the change
+closer to the control), then the arm letter. The display lower bound is never
+used. A sizing-only arm (one that differs from A only in the regime floor)
+may be recommended only if every sizing-only arm with a floor nearer A's is
+also ADOPT: E (no regime sizing) needs D (floor 0.50). D and E test nearly the
+same thing (A's own excess on low-p sessions, scaled), so they get nearly the
+same p, and "the larger mean D" would always have picked E, the most
+leveraged arm. Each ADOPT arm is reported; the adoption step applies only the
+recommended one (see "What happens on ADOPT").
+
+## Shadow validity
+
+Arm A's simulated entries must replicate what main_pipeline really took.
+
+- **Agreement:** the Jaccard overlap of arm A's entered (symbol, ET session)
+  set with the live `taken` rows of the entry-decision log (main_pipeline),
+  both restricted to the observed sessions, must be at least 0.90. "Taken"
+  means the paper broker accepted the order, not that it filled.
+- **Minimum:** at least 30 live taken entries in observed sessions
+  (`min_agreement_entries`). With fewer, agreement is unavailable: no verdict
+  and no freeze, the read stays pending, except at the hard stop.
+- **At the hard stop**, if agreement is still unavailable for too few live
+  entries, every arm is NOT_MEASURED and that read may freeze, so the study
+  never pends forever. Unreadable decisions are a data gap, not this case:
+  they keep the read pending.
+- **What agreement does and does not show.** Arm A starts from the same
+  candidates as live, so the overlap mainly detects cycles the shadow missed
+  and gross replay errors. It does not validate the run-up, cap or weight
+  simulation of arms B–G, and it ignores weights; the arm-A golden test in
+  `tests/test_entry_rule_arms.py` covers the replay logic instead.
+- Below 0.90, every arm's verdict is SHADOW_INVALID.
+
+## What counts as inconclusive
+
+Each of these keeps the live value:
+
+- KEEP: the arm was measured and did not meet the decision rule.
+- NOT_MEASURED: the arm had fewer than 8 divergent weeks, could not reach its
+  Holm threshold, or (at the hard stop) the agreement could not be measured.
+  This means "not measured", not "no effect".
+- SHADOW_INVALID: agreement is below 0.90.
+
+An inconclusive read can lead to a new, separately registered study. It is
+never a re-read of this one.
+
+## What happens on ADOPT
+
+Stage 3 of the plan is approved: the recommended arm's value is applied
+automatically to the paper pipeline's paper-only settings.
+
+- One change per study read: the recommended arm, chosen by the registered
+  tie-break above.
+- Every change writes an audit row, sends a push alert and has a one-step
+  rollback.
+- It never touches real money or the Robinhood queue (`PAPER_TRADING`,
+  `ADVISORY_ONLY`, every `ROBINHOOD_*` key, queue mode, notional caps and
+  credentials are outside what it may write).
+- The next study starts from the new control: arm A is pinned to the adopted
+  live value.
+
+The mechanics are specified in the plan's Stage 3 section; this file
+registers only the trigger.
+
+## Honest limits
+
+- **Beta adjustment is approximate.** One beta per leg, from at most 120
+  sessions before entry, shrunk toward the book's mean; a beta that moves
+  during the hold, or a style or sector move SPY does not carry, stays in the
+  book (calendar-time clustering keeps such moves inside the week they
+  happen, which is what makes the test valid under them, but they still add
+  noise).
+- **Entry and exit sessions are partial.** A leg enters and exits intraday,
+  but SPY's return on those sessions is the full close-to-close session, so
+  the part of the entry and exit sessions' market move before entry (or
+  after exit) is subtracted though the leg did not hold it. Under a positive
+  drift this biases D slightly against arms with more entries; it is
+  symmetric in noise.
+- **A constant-weight book.** Each leg's weight is applied to every daily
+  return of its hold (a daily-rebalanced book), so the sum of a leg's daily
+  contributions is not exactly its compounded round-trip return.
+- **Prices: adjusted bars, raw quotes.** SPY's and the legs' stored bars are
+  dividend-adjusted (`FMP_BARS_ADJUSTMENT`), so the closes the book marks
+  with are on one convention, and the earlier mismatch between a raw leg
+  price and an adjusted SPY window is gone for the sessions in between. What
+  remains: a leg's entry and exit prices are raw quotes (the decision or fill
+  price and the exit price), so the entry-session and exit-session returns
+  compare a raw quote with an adjusted close: where the stored adjusted close
+  and the raw price differ by a dividend adjustment, that difference lands in
+  those two sessions.
+- **Calendar.** Sessions come from the NYSE holiday calendar (`holidays`
+  package); without it every weekday counts, and a holiday then shows as a
+  missing close (dropped and counted).
+- **Shadow fills.** Legs open at the recorded decision price plus the cost
+  model. There is no market impact and no cash constraint, so an arm that takes
+  many more entries is credited with fills and capital the real account may not
+  have.
+- **Rule-skipped candidates.** A candidate a live rule skipped never reached
+  the later checks (risk gate, quote). A looser arm is assumed to pass them,
+  which biases the looser arm (B) and D's and E's larger sizes optimistically.
+  This is disclosed; how big the effect is will be reported.
+- **Sizing of rule-skipped candidates.** A candidate withheld at the run-up or
+  cap rules was never sized live, so the arm sizes it at the weight it would
+  have had: its Kelly Target, else the paper probe for that row. The probe's
+  gross budget for the cycle and the path-dependent risk checks (portfolio
+  heat, gross cap, position limits) are not re-simulated for the extra names.
+- **Only live candidates.** An arm can enter only names the live loop saw as
+  BUY candidates that cycle; it cannot discover others.
+- **Holdings sold this cycle.** Pre-study holdings are read after the cycle's
+  orders, so one sold in the same cycle no longer counts toward that cycle's
+  sector caps.
+- **Arm F is stricter than the live risk gate when the HMM is unmeasured.**
+  With no HMM reading the risk gate's `hmm_regime` check passes, but arm F
+  records the regime verdict as unavailable and withholds the entry (fail
+  closed). Arm F therefore measures "the block-mode regime vetoes, plus no
+  entries when the regime cannot be read".
+- **Larger regime sizes skip the gross cap.** Arms D and E scale every leg's
+  weight up (clamped per position to `MAX_POSITION_WEIGHT`), but the
+  cycle-wide `MAX_PORTFOLIO_GROSS` cap is not re-applied, so their total
+  exposure can exceed what the real account would allow.
+- **Missed live positions.** A main_pipeline position opened after the start
+  date on a cycle the shadow step missed has no arm-A leg, so it never counts
+  toward arm A's sector cap.
+- **Candidate order.** Cap decisions replay the live loop's processing order:
+  `_execute_broker_orders` captures that order (after its entry-cap reorder)
+  and publishes the candidates sorted by it, even when the execution priority
+  queue (`EXECUTION_PRIORITY_QUEUE_ENABLED`) records queued names at drain
+  time. So the study does not pause on the queue. A candidate the loop never
+  reached keeps its recorded position at the end.
+- **Signal quality is fixed.** The candidates are the ones the pipeline
+  produced. The study cannot say anything about better signals.
+- **Survivorship.** Legs follow live decisions, so entries are not
+  survivorship-biased, but names that leave the universe become `row_lost` and
+  are counted and shown.
+- **Pre-study holdings.** Holdings that existed before 2026-11-25 seed every
+  arm's sector counts, which can make early sessions look more constrained
+  than a steady state would.
+- **Regime mix.** One regime may dominate the 60 sessions, so a regime level
+  that wins here may not win in another regime. D's and E's results are
+  conditional on how often p was low.
+
+## Amendments
+
+Dated and append-only.
+
+- **2026-11-24, before the start (no leg had opened).** After the statistics
+  and wiring review of the registration:
+  - Arms re-registered against the deployed live control (daily and run-up
+    caps off): A–G as in the table, 6 treatment arms, Holm over 6.
+  - Legs are market-adjusted by SPY over their own holding window (beta 1),
+    because overlapping holds made neighbouring week clusters dependent.
+  - Only observed sessions (the study ran unpaused) count, for D, the read
+    point, the clusters and the agreement; the earlier "any decision-log row"
+    evidence of a session is dropped.
+  - The study-wide "40 divergent sessions" requirement is replaced by a
+    per-arm 8 divergent weeks (`min_divergent_weeks`); the read point is 60
+    observed sessions or the hard stop; NOT_MEASURED replaces UNDERPOWERED
+    and also covers an arm whose smallest attainable p is above its Holm
+    threshold.
+  - Exact sign-flip p-values up to 16 non-zero week clusters.
+  - The lower bound is labelled a display number; the recommended arm is the
+    smallest Holm-adjusted p, then the larger mean D.
+  - Agreement needs 30 live taken entries in observed sessions
+    (`min_agreement_entries`) and cannot pend past the hard stop.
+  - A row_lost share above 0.10 (arm or control) blocks ADOPT
+    (`max_row_lost_share`).
+  - Stated plainly: D and E are scalar multiples of A, and what that means
+    for their test and the drawdown guard; arm F's veto is the block-mode
+    regime veto.
+- **2026-11-24, second amendment, before the start (no leg had opened).**
+  After the second statistics and wiring review (its null simulations showed
+  the entry-cohort read over-rejecting under beta ≠ 1, style factors and
+  drift):
+  - The metric is a calendar-time daily book per arm: each open leg's daily
+    return from stored bars minus its beta × SPY's daily return, D = book_X −
+    book_A, clustered by calendar ISO week. Per-leg beta from 120 sessions
+    before entry (at least 60), Vasicek-shrunk toward the read's mean beta;
+    fallback 1, counted.
+  - Closes are accepted only for sessions before the report's day; open legs
+    are marked at the last completed session's stored close; a close missing
+    after a symbol's last stored bar pends only for 3 completed sessions.
+  - Fixed n: the read uses the legs of the first 60 observed sessions. While
+    the read is pending or not frozen, no D, p or verdict is shown.
+  - Recommended arm: smallest Holm p, then the smaller |mean D|; E only if D
+    is ADOPT too.
+  - The lost-evidence guard (`max_row_lost_share`, 0.10) counts row_lost,
+    unmeasured and dropped leg-days, over the divergent legs only.
+  - Holm's adjusted p and thresholds share one ranking; tied arms get the
+    stricter threshold.
+  - A transient "unable to open database file" on the entry-decision log is
+    DATA UNAVAILABLE, not an empty log.
+  - The null-rate claim is replaced by the measured rates above.
