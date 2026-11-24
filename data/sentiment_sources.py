@@ -278,6 +278,33 @@ class SentimentSource(ABC):
         Must return ``[]`` (never raise) on any network/parse/config failure.
         """
 
+    # Fetch coverage (2026-11-24). ``fetch()`` returns ``[]`` both for "no
+    # news" and for "the request failed", so the composite cannot tell a
+    # complete fetch from a truncated one. A source whose server honours an
+    # explicit ``[since, until]`` window and that walks it newest-first sets
+    # ``reports_coverage = True`` and implements ``fetch_range``; the composite
+    # then keeps a durable per-(symbol, source) fetched-through interval for it
+    # (``sentiment_fetch_coverage``) instead of the newest-archived-document
+    # high-water mark. Single-request feeds (RSS, StockTwits, ...) leave it
+    # False: they cannot return older items anyway, so the document mark
+    # cannot open a gap for them.
+    reports_coverage: bool = False
+
+    def fetch_range(
+        self, symbol: str, since: datetime, until: datetime,
+    ) -> Tuple[List[SentimentDocument], Optional[datetime]]:
+        """Documents published in ``[since, until]``, plus how much of that
+        range was fetched completely.
+
+        The second value is the oldest instant ``c`` such that ``[c, until]``
+        was fetched with no skipped or failed part (``c == since`` means the
+        whole range), or ``None`` when not even the newest part completed.
+        An EMPTY result that completed is complete: it reports ``since``.
+        Never raises for network/parse failures (same contract as ``fetch``).
+        Only sources with ``reports_coverage = True`` implement it.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not report fetch coverage")
+
 
 # ---------------------------------------------------------------------------
 # Financial Modeling Prep (FMP) — company news, opt-in primary source.
@@ -313,15 +340,38 @@ class FMPNewsSource(SentimentSource):
     """
 
     name = "fmp_news"
+    # FMP serves ``from``/``to`` windows newest-first, so a pagination run cut
+    # short (deadline, page cap, vendor error) still leaves a complete
+    # ``[oldest article seen, until]``: the composite keeps a fetched-through
+    # interval for this source and re-requests the older remainder later,
+    # instead of the newest-archived-document mark skipping it for good.
+    reports_coverage = True
 
     def fetch(self, symbol: str, since: datetime) -> List[SentimentDocument]:
+        docs, _ = self.fetch_range(symbol, since, datetime.now(timezone.utc))
+        return docs
+
+    def fetch_range(
+        self, symbol: str, since: datetime, until: datetime,
+    ) -> Tuple[List[SentimentDocument], Optional[datetime]]:
+        """Articles published in ``[since, until]`` plus fetch coverage (see
+        ``SentimentSource.fetch_range``).
+
+        Pages run newest-first. Pagination that ends on its own (a short or
+        empty page) covers the whole range and reports ``since``; that
+        includes the part older than ``NEWS_LOOKBACK_DAYS``, which this plan
+        does not serve, so there is nothing more to fetch there (GDELT's
+        floor rule). A run cut by the deadline, the page cap or an FMP error
+        reports the oldest ``publishedDate`` it reached; a failure on the
+        first page, or no FMP key, reports ``None`` (nothing claimed).
+        """
         try:
             from settings import settings as _settings
 
             if not getattr(_settings, "FMP_NEWS_ENABLED", False):
-                return []
+                return [], None
             if not getattr(_settings, "FMP_API_KEY", None):
-                return []
+                return [], None
 
             from data.fmp_client import FMPUnavailable, parse_news_published_date, stock_news
             from signals.news_catalyst import (
@@ -332,18 +382,25 @@ class FMPNewsSource(SentimentSource):
 
             page_limit = int(getattr(_settings, "FMP_NEWS_PAGE_LIMIT", 100) or 100)
             max_pages = int(getattr(_settings, "FMP_NEWS_MAX_PAGES", 10) or 10)
+            now = datetime.now(timezone.utc)
+            until = min(until, now)
             # Never ask further back than the headline signal's own window
             # (NEWS_LOOKBACK_DAYS), which FMP serves on this plan. A longer
             # ingestion window (SENTIMENT_INGESTION_LOOKBACK_DAYS=400 live)
             # made FMP refuse the `from` value for every symbol, so this
             # source returned nothing at all (review 2026-11-23).
+            requested_since = since
             news_days = int(getattr(_settings, "NEWS_LOOKBACK_DAYS", 0) or 0)
             if news_days > 0:
-                since = max(since, datetime.now(timezone.utc) - timedelta(days=news_days))
+                since = max(since, now - timedelta(days=news_days))
+            if since > until:
+                return [], requested_since
             from_date = since.astimezone(timezone.utc).date().isoformat()
-            to_date = datetime.now(timezone.utc).date().isoformat()
+            to_date = until.astimezone(timezone.utc).date().isoformat()
 
             raw_articles: List[Dict[str, Any]] = []
+            complete = False
+            pages_ok = 0
             for page in range(max_pages):
                 if self.deadline_exceeded():
                     break
@@ -358,25 +415,42 @@ class FMPNewsSource(SentimentSource):
                 except FMPUnavailable as exc:
                     logger.info("FMPNewsSource.fetch(%s) unavailable: %s", symbol, exc)
                     break
-                if not isinstance(batch, list) or not batch:
+                if not isinstance(batch, list):
+                    break
+                pages_ok += 1
+                if not batch:
+                    complete = True
                     break
                 raw_articles.extend(batch)
                 if len(batch) < page_limit:
-                    break  # short page -- no more to fetch
+                    complete = True  # short page -- no more to fetch
+                    break
+
+            dated = [
+                (article, parse_news_published_date(str(article.get("publishedDate", ""))))
+                for article in raw_articles
+            ]
+            if complete:
+                reached: Optional[datetime] = requested_since
+            elif pages_ok == 0:
+                reached = None
+            else:
+                stamps = [d for _, d in dated if d is not None]
+                # Oldest article reached, never claimed below the window.
+                reached = min(max(min(stamps), since), until) if stamps else None
 
             if not raw_articles:
-                return []
+                return [], reached
 
             pipeline = _get_finbert_pipeline() if _settings.FINBERT_ENABLED else None
             headlines = [str(a.get("title", "")) for a in raw_articles]
             scored = score_headlines(headlines, pipeline=pipeline)
 
             docs: List[SentimentDocument] = []
-            for article, dist in zip(raw_articles, scored):
+            for (article, as_of), dist in zip(dated, scored):
                 title = str(article.get("title", ""))
                 if not title:
                     continue
-                as_of = parse_news_published_date(str(article.get("publishedDate", "")))
                 if as_of is None or as_of < since:
                     continue
                 score = max(-1.0, min(1.0, _distribution_to_signed(dist)))
@@ -384,10 +458,10 @@ class FMPNewsSource(SentimentSource):
                     as_of=as_of, symbol=symbol.upper(), source_name=self.name,
                     text_content=title, raw_sentiment_score=score,
                 ))
-            return docs
+            return docs, reached
         except Exception as exc:
             logger.warning("FMPNewsSource.fetch(%s) failed: %s", symbol, exc)
-            return []
+            return [], None
 
 
 # ---------------------------------------------------------------------------
@@ -936,11 +1010,36 @@ class GDELTSource(SentimentSource):
     # out on windows that could never answer (review 2026-11-23).
     _MAX_LOOKBACK_DAYS = 90
 
+    reports_coverage = True
+
     def fetch(self, symbol: str, since: datetime) -> List[SentimentDocument]:
+        docs, _ = self.fetch_range(symbol, since, datetime.now(timezone.utc))
+        return docs
+
+    def fetch_range(
+        self, symbol: str, since: datetime, until: datetime,
+    ) -> Tuple[List[SentimentDocument], Optional[datetime]]:
+        """Walk ``[since, until]`` in ``_CHUNK_DAYS`` windows, newest first.
+
+        Coverage (see ``SentimentSource.fetch_range``): starts at ``until``
+        and moves down to each window's start while every window so far
+        completed. It stops moving at the first window that failed
+        (``_fetch_window_checked`` -> ``None``; later windows are still
+        fetched and their documents returned, but not claimed as covered)
+        and at a deadline, cooldown or ``GDELTUnavailable`` break. A walk that
+        reached the floor with no gap reports ``since``: the part of the range
+        older than ``_MAX_LOOKBACK_DAYS`` is beyond what GDELT serves, so
+        there is nothing more to fetch there. A window that returned the
+        250-record cap counts as complete: GDELT serves no more for that
+        query, and asking again returns the same cap.
+        """
         now = datetime.now(timezone.utc)
+        until = min(until, now)
         docs: List[SentimentDocument] = []
         floor = max(since, now - timedelta(days=self._MAX_LOOKBACK_DAYS))
-        window_end = now
+        window_end = until
+        covered_from = until
+        contiguous = True
         windows = 0
         while window_end > floor and windows < self._MAX_WINDOWS:
             if self.deadline_exceeded():
@@ -953,7 +1052,7 @@ class GDELTSource(SentimentSource):
                 break
             window_start = max(window_end - timedelta(days=self._CHUNK_DAYS), floor)
             try:
-                docs.extend(self._fetch_window(symbol, window_start, window_end))
+                window_docs = self._fetch_window_checked(symbol, window_start, window_end)
             except GDELTUnavailable as exc:
                 logger.log(
                     logging.INFO
@@ -965,9 +1064,19 @@ class GDELTSource(SentimentSource):
                     symbol, windows, exc, len(docs),
                 )
                 break
+            if window_docs is None:
+                contiguous = False
+            else:
+                docs.extend(window_docs)
+                if contiguous:
+                    covered_from = window_start
             window_end = window_start
             windows += 1
-        return docs
+        if contiguous and window_end <= floor:
+            return docs, since
+        if covered_from < until:
+            return docs, covered_from
+        return docs, None
 
     def _fetch_window(
         self, symbol: str, window_start: datetime, window_end: datetime,
@@ -978,6 +1087,14 @@ class GDELTSource(SentimentSource):
         abandon the rest of the range; every other failure is swallowed and
         returns ``[]`` (one bad window is not fatal to the others).
         """
+        return self._fetch_window_checked(symbol, window_start, window_end) or []
+
+    def _fetch_window_checked(
+        self, symbol: str, window_start: datetime, window_end: datetime,
+    ) -> Optional[List[SentimentDocument]]:
+        """``_fetch_window`` that returns ``None`` instead of ``[]`` when a
+        swallowed failure (bad JSON, HTTP 4xx, ...) means the window was NOT
+        fetched, so ``fetch_range`` never claims it as covered."""
         try:
             resp = _gdelt_get(
                 {
@@ -1018,7 +1135,7 @@ class GDELTSource(SentimentSource):
                 "GDELTSource.fetch(%s) window [%s, %s] failed: %s",
                 symbol, window_start.isoformat(), window_end.isoformat(), exc,
             )
-            return []
+            return None
 
     @staticmethod
     def _parse_seendate(raw: str) -> Optional[datetime]:
@@ -1987,6 +2104,11 @@ class CompositeSentimentSource:
         # Per-(SYMBOL, source_name) newest archived as_of, loaded lazily once
         # per cycle (``reset_cycle`` clears it). ``None`` = not loaded yet.
         self._high_water_marks: Optional[Dict[Tuple[str, str], datetime]] = None
+        # Per-(SYMBOL, source_name) fetched-through interval for sources with
+        # ``reports_coverage`` (``sentiment_fetch_coverage``), loaded lazily
+        # once per cycle; updated in place when ``fetch_and_archive`` persists
+        # a new interval. ``None`` = not loaded yet.
+        self._fetch_coverage: Optional[Dict[Tuple[str, str], Tuple[datetime, datetime]]] = None
 
     @staticmethod
     def _build_enabled_sources() -> Dict[str, SentimentSource]:
@@ -2033,6 +2155,118 @@ class CompositeSentimentSource:
         )
         with self._state_lock:
             self._high_water_marks = None
+            self._fetch_coverage = None
+
+    def _get_fetch_coverage(self) -> Dict[Tuple[str, str], Tuple[datetime, datetime]]:
+        """The persisted per-(symbol, source) fetched-through intervals, read
+        once per cycle and cached on the instance. Any failure caches ``{}``:
+        every coverage source then fetches its full lookback this cycle, the
+        safe direction (CONSTRAINT #6)."""
+        with self._state_lock:
+            if self._fetch_coverage is not None:
+                return self._fetch_coverage
+            coverage: Dict[Tuple[str, str], Tuple[datetime, datetime]] = {}
+            try:
+                from data.historical_store import HistoricalStore
+                loaded = HistoricalStore().get_sentiment_fetch_coverage()
+                if isinstance(loaded, dict):
+                    coverage = loaded
+            except Exception as exc:
+                logger.warning(
+                    "CompositeSentimentSource: fetch-coverage read failed (%s); "
+                    "using the full lookback window this cycle.", exc,
+                )
+                coverage = {}
+            self._fetch_coverage = coverage
+            return coverage
+
+    @staticmethod
+    def _fetch_with_coverage(
+        source: SentimentSource,
+        symbol: str,
+        record: Optional[Tuple[datetime, datetime]],
+        lookback_start: datetime,
+        overlap: timedelta,
+        now: datetime,
+    ) -> Tuple[List[SentimentDocument], Optional[Tuple[datetime, datetime]]]:
+        """Fetch what ``record`` (the persisted ``[lo, hi]`` fully-fetched
+        interval, or ``None``) does not cover, newest part first, and return
+        the documents plus the new interval to persist (``None`` = leave the
+        stored one as it is).
+
+        1. Newest gap: ``[max(lookback_start, hi - overlap), now]`` (the whole
+           lookback when there is no valid record).
+        2. If that completed down to ``hi`` the intervals join into
+           ``[lo, now]``; if ``lo`` is still above the lookback (an earlier
+           cycle was cut short) the older gap ``[lookback_start, lo + overlap]``
+           is fetched next, again newest first, and the interval extends down
+           to wherever that walk stayed complete.
+        3. If step 1 was cut short above ``hi``, the two intervals are
+           disjoint and only the newer one is kept: the next cycle then
+           extends it backwards (step 2) and re-fetches the dropped older one
+           rather than claiming the gap between them.
+        Nothing completed -> ``None``: the record is not advanced.
+        """
+        if record is not None:
+            lo, hi = record
+            if not (
+                isinstance(lo, datetime) and isinstance(hi, datetime)
+                and lo.tzinfo is not None and hi.tzinfo is not None
+                and lo <= hi <= now
+            ):
+                record = None
+        if record is None:
+            docs, reached = source.fetch_range(symbol, lookback_start, now)
+            return list(docs), ((reached, now) if reached is not None else None)
+
+        lo, hi = record
+        docs: List[SentimentDocument] = []
+        newest_since = max(lookback_start, hi - overlap)
+        if newest_since < now:
+            new_docs, reached = source.fetch_range(symbol, newest_since, now)
+            docs.extend(new_docs)
+        else:
+            reached = now
+        if reached is None:
+            return docs, None
+        if reached > hi:
+            return docs, (reached, now)
+        covered_from = min(lo, reached)
+        if covered_from > lookback_start and not source.deadline_exceeded():
+            older_until = min(now, covered_from + overlap)
+            old_docs, older_reached = source.fetch_range(symbol, lookback_start, older_until)
+            docs.extend(old_docs)
+            if older_reached is not None and older_reached <= older_until:
+                covered_from = min(covered_from, older_reached)
+        return docs, (covered_from, now)
+
+    def _persist_fetch_coverage(
+        self, updates: Dict[Tuple[str, str], Tuple[datetime, datetime]],
+    ) -> None:
+        """Write each new interval, and mirror the ones that were written into
+        this cycle's in-memory copy. Best-effort (CONSTRAINT #6): a failed
+        write leaves the old interval, so the next cycle re-fetches."""
+        if not updates:
+            return
+        try:
+            from data.historical_store import HistoricalStore
+            store = HistoricalStore()
+        except Exception as exc:
+            logger.warning("CompositeSentimentSource: fetch-coverage write failed: %s", exc)
+            return
+        for (symbol_key, source_name), (lo, hi) in updates.items():
+            try:
+                ok = store.save_sentiment_fetch_coverage(symbol_key, source_name, lo, hi)
+            except Exception as exc:
+                logger.warning(
+                    "CompositeSentimentSource: fetch-coverage write for %s/%s failed: %s",
+                    symbol_key, source_name, exc,
+                )
+                ok = False
+            if ok:
+                with self._state_lock:
+                    if self._fetch_coverage is not None:
+                        self._fetch_coverage[(symbol_key, source_name)] = (lo, hi)
 
     def _get_high_water_marks(self) -> Dict[Tuple[str, str], datetime]:
         """The archive's per-(symbol, source) newest ``as_of``, read once per
@@ -2073,6 +2307,18 @@ class CompositeSentimentSource:
 
     def fetch_all(self, symbol: str, since: Optional[datetime] = None) -> List[SentimentDocument]:
         """Fetch and merge documents for ``symbol`` from every enabled source.
+        See ``_fetch_all_impl``. Never writes fetch coverage: nothing was
+        archived (``fetch_and_archive`` does both)."""
+        docs, _ = self._fetch_all_impl(symbol, since)
+        return docs
+
+    def _fetch_all_impl(
+        self, symbol: str, since: Optional[datetime] = None,
+    ) -> Tuple[List[SentimentDocument], Dict[Tuple[str, str], Tuple[datetime, datetime]]]:
+        """Fetch and merge documents for ``symbol`` from every enabled source,
+        plus the new fetch-coverage interval of each ``reports_coverage``
+        source that advanced (persisted by ``fetch_and_archive`` only after
+        the archive write succeeded).
 
         Sources are polled in ``_SOURCE_PRIORITY`` order; once the per-cycle
         document budget (``settings.SENTIMENT_MAX_DOCUMENTS_PER_CYCLE``) is
@@ -2102,11 +2348,14 @@ class CompositeSentimentSource:
                     _settings.SENTIMENT_INGESTION_MAX_SECONDS_PER_CYCLE,
                 )
                 self._deadline_logged = True
-            return []
+            return [], {}
 
         # Per-source window. An explicit ``since`` (the backfill script) is
-        # used as-is for every source. Otherwise each source is asked only
-        # for what it has not archived yet: since its (symbol, source)
+        # used as-is for every source and neither reads nor writes coverage.
+        # Otherwise a ``reports_coverage`` source (GDELT) is asked for what
+        # its persisted fetched-through interval does not cover
+        # (``_fetch_with_coverage``), and any other source only for what it
+        # has not archived yet: since its (symbol, source) newest-archived
         # high-water mark minus SENTIMENT_INGESTION_HWM_OVERLAP_HOURS, never
         # earlier than the lookback. Content is unchanged by this -- archived
         # rows dedup on doc_key and scoring reads the DB aggregate -- it only
@@ -2126,6 +2375,7 @@ class CompositeSentimentSource:
                 overlap_hours = 24.0
             overlap = timedelta(hours=overlap_hours)
         symbol_key = str(symbol).upper()
+        coverage_updates: Dict[Tuple[str, str], Tuple[datetime, datetime]] = {}
 
         merged: List[SentimentDocument] = []
         seen_hashes: set = set()
@@ -2156,15 +2406,23 @@ class CompositeSentimentSource:
             # budget instead of overrunning it — the between-sources check
             # above cannot interrupt a call already in progress.
             source.deadline = self._cycle_deadline
-            if explicit_since is not None:
-                since_src = explicit_since
-            else:
-                source_name = getattr(source, "name", "") or name
-                since_src = self._since_for_source(
-                    lookback_start, marks.get((symbol_key, source_name)), overlap, now_utc,
-                )
+            source_name = getattr(source, "name", "") or name
             try:
-                docs = source.fetch(symbol, since_src)
+                if explicit_since is not None:
+                    docs = source.fetch(symbol, explicit_since)
+                elif getattr(source, "reports_coverage", False):
+                    coverage = self._get_fetch_coverage()
+                    docs, new_interval = self._fetch_with_coverage(
+                        source, symbol, coverage.get((symbol_key, source_name)),
+                        lookback_start, overlap, now_utc,
+                    )
+                    if new_interval is not None:
+                        coverage_updates[(symbol_key, source_name)] = new_interval
+                else:
+                    since_src = self._since_for_source(
+                        lookback_start, marks.get((symbol_key, source_name)), overlap, now_utc,
+                    )
+                    docs = source.fetch(symbol, since_src)
                 with self._state_lock:
                     self._consecutive_failures[name] = 0
             except Exception as exc:
@@ -2229,7 +2487,7 @@ class CompositeSentimentSource:
                 with self._state_lock:
                     self._documents_this_cycle += 1
 
-        return merged
+        return merged, coverage_updates
 
     def fetch_and_archive(
         self, symbol: str, since: Optional[datetime] = None,
@@ -2247,15 +2505,20 @@ class CompositeSentimentSource:
         was never called) -- the LLM step then only bounds itself by
         ``SENTIMENT_LLM_VERIFICATION_MAX_CALLS_PER_CYCLE``.
         """
-        docs = self.fetch_all(symbol, since)
+        docs, coverage_updates = self._fetch_all_impl(symbol, since)
         remaining_seconds: Optional[float] = None
         if self._cycle_deadline is not None:
             remaining_seconds = self._cycle_deadline - time.monotonic()
-        self._archive(docs, remaining_seconds=remaining_seconds)
+        archived = self._archive(docs, remaining_seconds=remaining_seconds)
+        # Coverage claims "everything in this interval is archived", so it is
+        # written only after the archive write succeeded (an empty complete
+        # fetch counts) and never when the audit archive is off.
+        if archived and coverage_updates:
+            self._persist_fetch_coverage(coverage_updates)
         return docs
 
     @staticmethod
-    def _archive(docs: List[SentimentDocument], remaining_seconds: Optional[float] = None) -> None:
+    def _archive(docs: List[SentimentDocument], remaining_seconds: Optional[float] = None) -> bool:
         """Score (Phase 4 credibility) then persist a batch of documents.
 
         Credibility scoring runs once per batch here -- the only call site
@@ -2265,13 +2528,18 @@ class CompositeSentimentSource:
         ``score_documents()`` to bound its optional LLM-verification step
         (Sentiment Pipeline Phase 2 PR2) by the same per-cycle wall-clock
         budget this class already enforces for fetching.
+
+        Returns ``True`` when the batch is durably archived (an empty batch
+        with the audit enabled counts), ``False`` when the audit is off or
+        the write failed -- ``fetch_and_archive`` advances fetch coverage
+        only on ``True``.
         """
-        if not docs:
-            return
         try:
             from settings import settings as _settings
             if not _settings.SENTIMENT_AUDIT_ENABLED:
-                return
+                return False
+            if not docs:
+                return True
             from data.historical_store import HistoricalStore
             from signals.credibility import score_documents
 
@@ -2287,9 +2555,10 @@ class CompositeSentimentSource:
                 row["verification_method"] = score.verification_method
                 row["final_weighted_score"] = doc.raw_sentiment_score * score.credibility_weight
                 rows.append(row)
-            HistoricalStore().save_sentiment_documents(rows)
+            return HistoricalStore().save_sentiment_documents(rows) is not False
         except Exception as exc:
             logger.warning("CompositeSentimentSource: audit archive failed: %s", exc)
+            return False
 
 
 # ---------------------------------------------------------------------------

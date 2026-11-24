@@ -276,6 +276,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "MARKET_DATA_PROVIDER",
     "MARKET_DATA_QUOTE_TTL_SECONDS",
     "MARKET_DATA_BARS_TTL_SECONDS",
+    "API_BAR_CACHE_TTL_SECONDS",  # int — API-side read-only bar cache (shared/api_bar_cache.py)
     # In-process, never-persisted quote-latency instrumentation
     # (market_data_latency.py) feeding Mission Control's data-latency
     # heatmap. Non-secret, read-only diagnostic -- carries no credential.
@@ -601,6 +602,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "FORECAST_SKILL_MIN_OBS",
     "FUNDAMENTALS_CACHE_TTL_SECONDS",
     "FUNDAMENTALS_NEG_CACHE_TTL_SECONDS",
+    "FUNDAMENTALS_STATIC_TTL_SECONDS",
     "HMM_N_STATES",
     "HMM_RETRAIN_FREQ_DAYS",
     "HMM_COVARIANCE_TYPE",

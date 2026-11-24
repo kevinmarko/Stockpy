@@ -224,10 +224,10 @@ def get_bars(
     behaving.
     """
     symbol = symbol.upper()
-    store = HistoricalStore(readonly=True)
-    provider = get_provider()
+    from shared.api_bar_cache import get_bars_cached  # per-(symbol, lookback, ET date) TTL cache
     try:
-        df = store.get_bars(symbol, lookback_days=lookback_days, provider=provider)
+        df = get_bars_cached(symbol, lookback_days, lambda: HistoricalStore(readonly=True).get_bars(
+            symbol, lookback_days=lookback_days, provider=get_provider()))
     except Exception as exc:  # dead-letter: bad symbol / provider outage
         logger.warning("data_api: bars fetch failed for %s: %s", symbol, exc)
         return []
@@ -286,6 +286,16 @@ def trigger_symbol_backfill(symbol: str) -> Dict[str, Any]:
 
     if df is None or df.empty:
         return {"symbol": sym, "rows_persisted": 0, "last_bar_date": None, "status": "no_data"}
+
+    # Bars were just persisted: drop this process's cached read-only frames
+    # of the symbol so GET /data/bars is not up to API_BAR_CACHE_TTL_SECONDS
+    # behind the store.
+    try:
+        from shared.api_bar_cache import invalidate_symbol
+
+        invalidate_symbol(sym)
+    except Exception as exc:  # noqa: BLE001 - invalidation must not fail the backfill
+        logger.debug("data_api: bar cache invalidation failed for %s: %s", sym, exc)
 
     last_date = df.index[-1]
     last_str = last_date.strftime("%Y-%m-%d") if hasattr(last_date, "strftime") else str(last_date)
@@ -1676,12 +1686,12 @@ async def post_data_sync() -> Dict[str, Any]:
     echoing the request/computed value rather than the stale settings
     singleton)."""
     try:
-        snapshot = fetch_account_snapshot(force=False)
+        snapshot = await asyncio.to_thread(fetch_account_snapshot, force=False)
     except Exception as exc:  # noqa: BLE001
         logger.warning("data_api: account snapshot unavailable for sync: %s", exc)
         snapshot = None
 
-    snap = load_snapshot()
+    snap = await asyncio.to_thread(load_snapshot)
     forecast_syms = [
         s.get("symbol") for s in (snap or {}).get("signals", []) if s.get("symbol")
     ]

@@ -644,7 +644,8 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
     if module_name == "run_status":
         allowed = allowed | {"datetime", "os", "re"}
     if module_name == "scoring":
-        allowed = allowed | {"datetime", "pilots", "scripts"}
+        # threading: load_snapshot's lock-guarded parsed-snapshot cache.
+        allowed = allowed | {"datetime", "pilots", "scripts", "threading"}
     if module_name == "readiness":
         # GET /readiness: every project import is lazy, inside a function --
         # data.paper_account_store (read-only store), sqlalchemy.inspect (the

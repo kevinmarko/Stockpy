@@ -480,6 +480,30 @@ CREATE TABLE IF NOT EXISTS sentiment_llm_verification_cache (
 """
 
 # ─────────────────────────────────────────────────────────────────────────────
+# DDL — sentiment_fetch_coverage (fetched-through marker, 2026-11-24)
+#
+# Per-(SYMBOL, source_name) contiguous interval [covered_from, covered_to]
+# (UTC ISO text) that a coverage-reporting source
+# (``SentimentSource.reports_coverage``, today GDELT) fetched COMPLETELY and
+# whose documents were archived. Written only by
+# ``CompositeSentimentSource.fetch_and_archive`` after the archive write
+# succeeded; read once per cycle to decide each source's window. Unlike the
+# newest-archived-doc high-water mark it moves when an empty fetch completes
+# (a quiet symbol) and does not move past a window a truncated fetch skipped.
+# ─────────────────────────────────────────────────────────────────────────────
+
+_SENTIMENT_FETCH_COVERAGE_DDL = """
+CREATE TABLE IF NOT EXISTS sentiment_fetch_coverage (
+    symbol        TEXT NOT NULL,
+    source_name   TEXT NOT NULL,
+    covered_from  TEXT NOT NULL,
+    covered_to    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    PRIMARY KEY (symbol, source_name)
+)
+"""
+
+# ─────────────────────────────────────────────────────────────────────────────
 # DDL — finbert_score_cache (FinBERT local batch inference)
 #
 # Caches a headline's FinBERT (or lexicon-fallback) 3-class softmax score by
@@ -1018,6 +1042,7 @@ class HistoricalStore:
                 conn.execute(_SENTIMENT_INGESTION_AUDIT_INDEX_DDL)
                 conn.execute(_SENTIMENT_INGESTION_AUDIT_ASOF_INDEX_DDL)
                 conn.execute(_SENTIMENT_LLM_VERIFICATION_CACHE_DDL)
+                conn.execute(_SENTIMENT_FETCH_COVERAGE_DDL)
                 conn.execute(_FINBERT_SCORE_CACHE_DDL)
                 conn.execute(_RAG_INDEXED_DOCS_DDL)
                 conn.execute(_RAG_INDEXED_DOCS_INDEX_DDL)
@@ -3775,7 +3800,7 @@ class HistoricalStore:
             as_of_et = as_of_et + timedelta(days=1)
         return as_of_et.strftime("%Y-%m-%d")
 
-    def save_sentiment_documents(self, documents: List[Dict[str, Any]]) -> None:
+    def save_sentiment_documents(self, documents: List[Dict[str, Any]]) -> bool:
         """Persist a batch of ingested sentiment documents, one row each.
 
         Each dict in ``documents`` must carry: ``as_of`` (datetime), ``symbol``,
@@ -3793,9 +3818,12 @@ class HistoricalStore:
 
         Dead-letter resilient (CONSTRAINT #6): any failure is logged and
         swallowed so an ingestion-side write can never block the live pipeline.
+        Returns ``True`` when the batch was written (or was empty), ``False``
+        on a swallowed failure -- ``CompositeSentimentSource`` advances a
+        source's fetch coverage only on ``True``.
         """
         if not documents:
-            return
+            return True
         try:
             now_ts = self._now_utc_iso()
             rows = []
@@ -3854,8 +3882,10 @@ class HistoricalStore:
                 "(%d already archived).",
                 inserted, len(rows) - inserted,
             )
+            return True
         except Exception as exc:
             logger.warning("HistoricalStore.save_sentiment_documents failed: %s", exc)
+            return False
 
     # ─────────────────────────────────────────────────────────────────────────
     # Public API — sentiment_llm_verification_cache (Sentiment Pipeline
@@ -4224,6 +4254,103 @@ class HistoricalStore:
                 "HistoricalStore.get_sentiment_high_water_marks failed: %s", exc
             )
             return {}
+
+    @staticmethod
+    def _coverage_iso(value: datetime) -> str:
+        return value.astimezone(timezone.utc).isoformat()
+
+    @staticmethod
+    def _parse_coverage_iso(raw: Any) -> Optional[datetime]:
+        if not raw:
+            return None
+        try:
+            parsed = datetime.fromisoformat(str(raw))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            return None
+        return parsed.astimezone(timezone.utc)
+
+    def get_sentiment_fetch_coverage(self) -> Dict[Tuple[str, str], Tuple[datetime, datetime]]:
+        """Every ``(SYMBOL, source_name) -> (covered_from, covered_to)`` row of
+        ``sentiment_fetch_coverage`` as tz-aware UTC datetimes. One query.
+
+        A row whose timestamps do not parse, are naive, or are inverted
+        (``covered_from > covered_to``) is skipped -- the caller then treats
+        that pair as uncovered and fetches the full lookback, the safe
+        direction. Returns ``{}`` on any failure (CONSTRAINT #6)."""
+        try:
+            from db_config import session_scope, get_dbapi_connection
+            with self._lock:
+                with session_scope(self.Session) as session:
+                    raw_conn = session.connection().connection
+                    conn = get_dbapi_connection(raw_conn)
+                    rows = conn.execute(
+                        "SELECT symbol, source_name, covered_from, covered_to "
+                        "FROM sentiment_fetch_coverage"
+                    ).fetchall()
+            out: Dict[Tuple[str, str], Tuple[datetime, datetime]] = {}
+            for symbol, source_name, raw_from, raw_to in rows:
+                if symbol is None or source_name is None:
+                    continue
+                lo = self._parse_coverage_iso(raw_from)
+                hi = self._parse_coverage_iso(raw_to)
+                if lo is None or hi is None or lo > hi:
+                    continue
+                out[(str(symbol).upper(), str(source_name))] = (lo, hi)
+            return out
+        except Exception as exc:
+            logger.warning("HistoricalStore.get_sentiment_fetch_coverage failed: %s", exc)
+            return {}
+
+    def save_sentiment_fetch_coverage(
+        self,
+        symbol: str,
+        source_name: str,
+        covered_from: datetime,
+        covered_to: datetime,
+    ) -> bool:
+        """Upsert one ``(SYMBOL, source_name)`` coverage interval. Refuses
+        (``False``) naive or inverted bounds rather than storing a marker
+        that would hide a gap. Never raises (CONSTRAINT #6)."""
+        try:
+            if (
+                not isinstance(covered_from, datetime)
+                or not isinstance(covered_to, datetime)
+                or covered_from.tzinfo is None
+                or covered_to.tzinfo is None
+                or covered_from > covered_to
+            ):
+                logger.warning(
+                    "HistoricalStore.save_sentiment_fetch_coverage(%s, %s): refusing "
+                    "invalid interval [%r, %r].",
+                    symbol, source_name, covered_from, covered_to,
+                )
+                return False
+            from db_config import session_scope, get_dbapi_connection
+            with self._lock:
+                with session_scope(self.Session) as session:
+                    raw_conn = session.connection().connection
+                    conn = get_dbapi_connection(raw_conn)
+                    conn.execute(
+                        "INSERT OR REPLACE INTO sentiment_fetch_coverage "
+                        "(symbol, source_name, covered_from, covered_to, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (
+                            str(symbol).upper(),
+                            str(source_name),
+                            self._coverage_iso(covered_from),
+                            self._coverage_iso(covered_to),
+                            self._now_utc_iso(),
+                        ),
+                    )
+            return True
+        except Exception as exc:
+            logger.warning(
+                "HistoricalStore.save_sentiment_fetch_coverage(%s, %s) failed: %s",
+                symbol, source_name, exc,
+            )
+            return False
 
     # ─────────────────────────────────────────────────────────────────────────
     # Public API — rag_indexed_docs (Phase 2 PR3: RAG Portfolio Contextualizer)

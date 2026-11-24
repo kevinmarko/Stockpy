@@ -103,13 +103,37 @@
 
 **`data/signal_score_panel_store.py` (2026-11)** — `signal_module_scores_daily(trading_date, symbol, module, raw_score, run_id, written_at)`, unique per (ET trading day, symbol, module), first write of the day wins, finite raw (pre-weight) scores only. Written by `StrategyEvalStep` (vectorized real-data cycles) and `scripts/backfill_signal_score_panel.py`; read by `signals/dynamic_weights.py`. Resolved through `db_config.py`; isolated in tests by `_isolate_signal_score_panel_db_in_tests` + the session baseline.
 
+### Fundamentals and API bar caches (2026-11-24)
+
+- **FMP fundamentals TTLs** (`data/market_data.py`). Quote/TTM fundamentals and dividends use
+  `FUNDAMENTALS_CACHE_TTL_SECONDS` scaled by a deterministic per-symbol factor in (0.5, 1.0]
+  (`_symbol_ttl_factor`, crc32), memory and disk alike, so a universe filled in one cycle doesn't expire in
+  one. Profile, shares-float and dividends payloads use `FUNDAMENTALS_STATIC_TTL_SECONDS` (memory + disk
+  under `_fund_disk_dir()/static/`; 0 disables). A cached profile never supplies price; market cap comes
+  from the fresh quote.
+- **Beta** (`FMPProvider._compute_beta`) reads symbol and SPY daily closes from `HistoricalStore` when the
+  stored series covers the beta window (see `_stored_daily_returns` for the coverage, staleness and gap
+  rules; only under `FMP_BARS_ADJUSTMENT="dividend-adjusted"`), else fetches as before. Missing → NaN.
+- **API bar cache** (`shared/api_bar_cache.py`, API processes only, not the daemon path): per-(symbol,
+  lookback, ET date) frames for `API_BAR_CACHE_TTL_SECONDS`, single-flight, copies in and out; never
+  caches empty, stale (`STALE_BARS_ATTR`) or partial (`PARTIAL_BAR_ATTR`) frames. `invalidate_symbol()` is
+  called by `POST /data/backfill/{symbol}` (per process). Reset: `reset_api_bar_cache()`.
+
 ### Sentiment and news ingest: incremental fetches (2026-11-24)
 
 See `docs/known_issues/daemon_cycle_bottleneck_review_2026_11_24.md` for the measurements behind this.
 
-- **High-water mark.** `CompositeSentimentSource.fetch_all(symbol)` with no `since` gives each source
-  `max(now − SENTIMENT_INGESTION_LOOKBACK_DAYS, newest archived as_of for (symbol, source) −
-  SENTIMENT_INGESTION_HWM_OVERLAP_HOURS)`. The marks come from one grouped query per cycle,
+- **Fetch coverage (GDELT, FMP news).** A `reports_coverage = True` source has a persisted fetched-through
+  interval per (symbol, source) in `sentiment_fetch_coverage` (`HistoricalStore.get_/save_sentiment_fetch_coverage`).
+  `GDELTSource.fetch_range()` reports how far back it fetched with no skipped window;
+  `FMPNewsSource.fetch_range()` reports the whole range when pagination ends on its own, else the oldest
+  article it reached (nothing on a first-page failure). The composite fetches
+  the newest gap `[hi − overlap, now]`, then, if an earlier cycle was cut short, the older gap
+  `[lookback, lo + overlap]`, and widens the interval only over completed ranges. It is written only after
+  the archive write succeeds and is never read or written for an explicit `since`.
+- **High-water mark (other sources).** `CompositeSentimentSource.fetch_all(symbol)` with no `since` gives
+  each non-coverage source `max(now − SENTIMENT_INGESTION_LOOKBACK_DAYS, newest archived as_of for
+  (symbol, source) − SENTIMENT_INGESTION_HWM_OVERLAP_HOURS)`. The marks come from one grouped query per cycle,
   `HistoricalStore.get_sentiment_high_water_marks()` (SQLite `julianday`, so it returns `{}` on Postgres,
   and any failure falls back to the plain lookback). An explicit `since` (the backfill script) bypasses it.
   Stored content is unchanged: archive rows dedup on `doc_key`, and scoring reads the DB aggregate.
@@ -125,8 +149,9 @@ See `docs/known_issues/daemon_cycle_bottleneck_review_2026_11_24.md` for the mea
   `reset_sector_heat_cache()`.
 - **FMP headlines.** `signals/news_catalyst._fetch_company_headlines_fmp` keeps a per-(symbol, lookback)
   cache (`reset_headline_cache()`).
-  - Within `NEWS_HEADLINE_FULL_REFRESH_SECONDS` on the same ET date, it pages only until a newest-first
-    page reaches a cached article, then merges and trims to the window.
+  - Within a per-symbol jittered 0.5–1.0x `NEWS_HEADLINE_FULL_REFRESH_SECONDS`, it pages only until a
+    newest-first page reaches a cached article, then merges, trims to the window and cuts to the newest
+    `FMP_NEWS_MAX_PAGES x FMP_NEWS_PAGE_LIMIT` (what a full fetch returns).
   - A fetch with any failed page never replaces the cache.
   - FinBERT cache lookups are one batched `HistoricalStore.get_finbert_scores(hashes)` read.
 - **Attention.**

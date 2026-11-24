@@ -895,6 +895,11 @@ def reset_fmp_bars_adjustment_warning() -> None:
     _fmp_bars_adjustment_warned = False
 
 
+# Guards the lazy creation of FMPProvider's per-instance locks for instances
+# built with ``__new__`` (test fixtures). A lock, not a cache.
+_FMP_LAZY_INIT_LOCK = threading.Lock()
+
+
 class FMPProvider(MarketDataProvider):
     """Financial Modeling Prep (FMP) market-data provider.
 
@@ -947,6 +952,125 @@ class FMPProvider(MarketDataProvider):
         # YahooFundamentalsProvider's cache shape exactly.
         self._spy_returns_cache: Optional[pd.Series] = None
         self._spy_cached_at: float = 0.0
+        self._init_local_caches()
+
+    # Minimum overlapping daily returns data.fmp_fundamentals.compute_beta
+    # needs (its ``min_obs`` default). A stored-bars leg shorter than this
+    # falls back to the network fetch.
+    _BETA_MIN_OBS = 60
+    # Stored-bar beta is used only when it matches the network window: the
+    # first stored close within this many days of the requested window start,
+    # the last stored close at most this old (calendar days; ~2 sessions over
+    # a long weekend), and no hole between consecutive closes wider than a
+    # Fri->Tue holiday weekend.
+    _BETA_WINDOW_START_SLACK_DAYS = 7
+    _BETA_MAX_LAST_BAR_AGE_DAYS = 4
+    _BETA_MAX_INTERNAL_GAP_DAYS = 5
+
+    def _init_local_caches(self) -> None:
+        """Per-instance caches: the slow-moving endpoints and the bars store.
+        Lazily re-run for instances built with ``__new__`` (test fixtures)."""
+        # (symbol, endpoint) -> (raw payload, wall-clock saved_at)
+        self._static_cache: Dict[Tuple[str, str], Tuple[Any, float]] = {}
+        self._static_lock = threading.Lock()
+        # (resolved DB url, readonly HistoricalStore) for stored-bar beta.
+        self._bars_store_entry: Optional[Tuple[str, Any]] = None
+        self._bars_store_lock = threading.Lock()
+
+    def _ensure_local_caches(self) -> None:
+        if getattr(self, "_static_lock", None) is None:
+            with _FMP_LAZY_INIT_LOCK:
+                if getattr(self, "_static_lock", None) is None:
+                    self._init_local_caches()
+
+    def clear_static_cache(self) -> None:
+        """Forget the in-memory slow-moving endpoint payloads."""
+        self._ensure_local_caches()
+        with self._static_lock:
+            self._static_cache.clear()
+
+    def _static_payload(self, symbol: str, endpoint: str, fetch_fn: Any) -> Any:
+        """Raw payload of one slow-moving endpoint, from memory, then disk,
+        then FMP. ``None`` (never cached) when FMP is unavailable. Returns
+        ``(payload, from_cache)``."""
+        import copy
+
+        from data.fmp_client import FMPUnavailable
+
+        self._ensure_local_caches()
+        sym = symbol.upper()
+        key = (sym, endpoint)
+        try:
+            base_ttl = int(settings.FUNDAMENTALS_STATIC_TTL_SECONDS)
+        except (AttributeError, TypeError, ValueError):
+            base_ttl = 0
+        if base_ttl <= 0:
+            # 0 (or an invalid value) disables the static cache: no memory or
+            # disk read, no write -- every call fetches from FMP.
+            try:
+                return fetch_fn(symbol), False
+            except FMPUnavailable:
+                return None, False
+        ttl = _jittered_ttl(sym, base_ttl)
+        now = _wall_clock()
+        with self._static_lock:
+            entry = self._static_cache.get(key)
+        if entry is not None:
+            payload, saved_at = entry
+            if 0 <= now - saved_at <= ttl:
+                return copy.deepcopy(payload), True
+            with self._static_lock:
+                self._static_cache.pop(key, None)
+        on_disk = _fund_static_disk_get(sym, endpoint, ttl)
+        if on_disk is not None:
+            payload, saved_at = on_disk
+            with self._static_lock:
+                self._static_cache[key] = (payload, saved_at)
+            return copy.deepcopy(payload), True
+        try:
+            payload = fetch_fn(symbol)
+        except FMPUnavailable:
+            return None, False
+        if self._static_payload_is_cacheable(endpoint, payload):
+            with self._static_lock:
+                self._static_cache[key] = (copy.deepcopy(payload), now)
+            _fund_static_disk_put(sym, endpoint, payload, now)
+        return payload, False
+
+    @staticmethod
+    def _static_payload_is_cacheable(endpoint: str, payload: Any) -> bool:
+        """An empty /dividends list is a real answer ("no dividends"); an
+        empty profile / shares-float payload may be a transient vendor glitch
+        and is refetched next time rather than pinned for a day."""
+        if payload is None:
+            return False
+        if endpoint == "dividends":
+            return isinstance(payload, list)
+        return bool(payload)
+
+    @staticmethod
+    def _refresh_cached_profile(profile: Any, quote: Any) -> Any:
+        """A CACHED profile is up to FUNDAMENTALS_STATIC_TTL_SECONDS old, so its
+        price-sensitive fields are not served as current: ``price`` is dropped
+        (map_fundamentals' currentPrice fallback must not use a day-old
+        price), and ``marketCap`` is taken from the fresh quote when the quote
+        carries a finite one. Without a fresh quote marketCap the cached
+        profile's (real, up to a day old) marketCap is kept."""
+        first = _fmp_first_row(profile)
+        if first is None:
+            return profile
+        row = dict(first)
+        row.pop("price", None)
+        q = _fmp_first_row(quote)
+        if q is not None:
+            mc = q.get("marketCap")
+            try:
+                mc_f = float(mc) if mc is not None else float("nan")
+            except (TypeError, ValueError):
+                mc_f = float("nan")
+            if math.isfinite(mc_f):
+                row["marketCap"] = mc_f
+        return [row]
 
     def get_latest_quote(self, symbol: str) -> Quote:
         """Fetch the latest quote via FMP's ``/quote`` endpoint.
@@ -1217,19 +1341,124 @@ class FMPProvider(MarketDataProvider):
         except Exception:  # pragma: no cover - defensive
             return None
 
+    def _bars_store(self) -> Optional[Any]:
+        """The readonly ``HistoricalStore`` for stored-bar beta, built once per
+        resolved DB url (not per symbol) under a lock. ``None`` on failure."""
+        self._ensure_local_caches()
+        try:
+            from data import historical_store as _hs
+
+            url = _hs.resolve_database_url()
+            with self._bars_store_lock:
+                entry = self._bars_store_entry
+                if entry is not None and entry[0] == url:
+                    return entry[1]
+                store = _hs.HistoricalStore(db_path=url, readonly=True)
+                self._bars_store_entry = (url, store)
+                return store
+        except Exception as exc:  # noqa: BLE001 - fall back to the network leg
+            logger.debug("FMPProvider: bars store unavailable for beta: %s", exc)
+            return None
+
+    def _stored_daily_returns(self, symbol: str) -> Optional[pd.Series]:
+        """Daily returns from the closes already stored in ``price_bars``,
+        over the SAME calendar window :meth:`_fetch_daily_returns` requests
+        (``_beta_lookback_calendar_days`` back from today), with no network
+        call. Stored closes are on the ``FMP_BARS_ADJUSTMENT`` scale, so this
+        is used only while that is ``dividend-adjusted`` -- the variant the
+        network beta leg always requests.
+
+        The stored series is used only when it is equivalent to what the
+        network leg would return; otherwise ``None`` and the caller falls
+        back to the network exactly as before:
+
+        * it reaches back to the window start (first stored date no later
+          than ``_BETA_WINDOW_START_SLACK_DAYS`` after it) -- a store that
+          only covers the recent part of the window would compute beta over
+          a shorter sample than the network leg;
+        * its last bar is recent (at most ``_BETA_MAX_LAST_BAR_AGE_DAYS``
+          calendar days old, ~2 sessions over a long weekend);
+        * NULL / non-numeric closes are DROPPED before the pct-change (the
+          network leg skips rows without a close), so a missing close never
+          becomes a padded, fabricated 0.0 return;
+        * no internal gap between consecutive closes exceeds
+          ``_BETA_MAX_INTERNAL_GAP_DAYS`` calendar days (a hole in the
+          store, not a market holiday);
+        * at least ``_BETA_MIN_OBS`` returns.
+
+        In practice the pipeline backfills ``BARS_BACKFILL_DAYS`` (504
+        calendar days), shorter than the ~806-calendar-day beta window, so
+        the store will often fail the window-start check and beta goes to the
+        network. That is the honest outcome: a shorter stored sample is not
+        silently substituted for the requested one.
+
+        Symbol and SPY legs are aligned on common dates by
+        ``data.fmp_fundamentals.compute_beta``'s inner join, the same as the
+        network path. Never raises."""
+        try:
+            variant = str(
+                getattr(settings, "FMP_BARS_ADJUSTMENT", "dividend-adjusted")
+                or "dividend-adjusted"
+            )
+            if variant != "dividend-adjusted":
+                return None
+            store = self._bars_store()
+            if store is None:
+                return None
+            lookback = self._beta_lookback_calendar_days()
+            df = store.read_stored_bars(symbol.upper(), lookback_days=lookback)
+            if df is None or df.empty or "Close" not in df.columns:
+                return None
+            closes = pd.to_numeric(df["Close"], errors="coerce")
+            closes = closes[~closes.index.duplicated(keep="last")].sort_index()
+            closes = closes.astype("float64").replace([float("inf"), float("-inf")], float("nan")).dropna()
+            if len(closes) < 2:
+                return None
+            idx = pd.DatetimeIndex(closes.index)
+            today = pd.Timestamp(date.today())
+            window_start = today - pd.Timedelta(days=lookback)
+            if idx[0].normalize() > window_start + pd.Timedelta(
+                days=self._BETA_WINDOW_START_SLACK_DAYS
+            ):
+                return None
+            if (today - idx[-1].normalize()).days > self._BETA_MAX_LAST_BAR_AGE_DAYS:
+                return None
+            gaps = idx.normalize().to_series().diff().dropna()
+            if not gaps.empty and gaps.max() > pd.Timedelta(
+                days=self._BETA_MAX_INTERNAL_GAP_DAYS
+            ):
+                return None
+            rets = closes.pct_change(fill_method=None).dropna()
+            if len(rets) < self._BETA_MIN_OBS:
+                return None
+            return rets.astype("float64")
+        except Exception as exc:  # noqa: BLE001 - fall back to the network leg
+            logger.debug("FMPProvider: stored returns for %s unavailable: %s", symbol, exc)
+            return None
+
+    def _daily_returns(self, symbol: str) -> Optional[pd.Series]:
+        """Stored-bar returns first, FMP network returns when the store is
+        too short / unusable. ``None`` when neither is available."""
+        stored = self._stored_daily_returns(symbol)
+        if stored is not None:
+            logger.debug("FMPProvider: beta leg %s served from stored bars.", symbol)
+            return stored
+        return self._fetch_daily_returns(symbol)
+
     def _spy_returns(self) -> Optional[pd.Series]:
         """Fetch SPY daily returns once, cached with a ~6h monotonic TTL —
         shared across every symbol within a run so a multi-symbol cycle does
-        not refetch the benchmark leg once per ticker. Returns ``None`` on
-        any failure (:func:`_fetch_daily_returns` already dead-letters), in
-        which case any prior good cached series is kept rather than cleared."""
+        not refetch the benchmark leg once per ticker. Stored SPY bars are
+        used first (:meth:`_daily_returns`). Returns ``None`` on any failure
+        (:func:`_fetch_daily_returns` already dead-letters), in which case any
+        prior good cached series is kept rather than cleared."""
         now = time.monotonic()
         if (
             self._spy_returns_cache is not None
             and (now - self._spy_cached_at) <= self._SPY_CACHE_TTL_SECONDS
         ):
             return self._spy_returns_cache
-        fresh = self._fetch_daily_returns("SPY")
+        fresh = self._daily_returns("SPY")
         if fresh is None or fresh.empty:
             return self._spy_returns_cache  # keep any prior good series
         self._spy_returns_cache = fresh
@@ -1238,11 +1467,15 @@ class FMPProvider(MarketDataProvider):
 
     def _compute_beta(self, symbol: str) -> float:
         """``Cov(stock, SPY) / Var(SPY)`` via ``data.fmp_fundamentals.compute_beta``.
-        Never fabricates a neutral 1.0 on failure — degrades to NaN."""
+        Each leg reads the closes already in ``price_bars`` first and fetches
+        FMP EOD bars only when the stored history is too short
+        (:meth:`_daily_returns`). Never fabricates a neutral 1.0 (or 0.0) on
+        failure — degrades to NaN, which ``map_fundamentals`` also uses for a
+        missing beta."""
         try:
             from data.fmp_fundamentals import compute_beta as _compute_beta_fn
 
-            stock_returns = self._fetch_daily_returns(symbol)
+            stock_returns = self._daily_returns(symbol)
             market_returns = self._spy_returns()
             return _compute_beta_fn(stock_returns, market_returns)
         except Exception:  # pragma: no cover - defensive
@@ -1272,12 +1505,16 @@ class FMPProvider(MarketDataProvider):
                     return None
 
             quote = _safe(fmp_client.quote, symbol)
-            profile = _safe(fmp_client.profile, symbol)
+            # Slow-moving endpoints: cached for FUNDAMENTALS_STATIC_TTL_SECONDS
+            # (memory + disk) so a quote/TTM refresh does not refetch them.
+            profile, profile_cached = self._static_payload(symbol, "profile", fmp_client.profile)
+            if profile_cached:
+                profile = self._refresh_cached_profile(profile, quote)
             key_metrics_ttm = _safe(fmp_client.key_metrics_ttm, symbol)
             ratios_ttm = _safe(fmp_client.ratios_ttm, symbol)
             income_statement_ttm = _safe(fmp_client.income_statement_ttm, symbol)
-            dividends = _safe(fmp_client.dividends, symbol)
-            shares_float = _safe(fmp_client.shares_float, symbol)
+            dividends, _ = self._static_payload(symbol, "dividends", fmp_client.dividends)
+            shares_float, _ = self._static_payload(symbol, "shares_float", fmp_client.shares_float)
 
             beta = self._compute_beta(symbol)
 
@@ -1392,6 +1629,40 @@ class FMPProvider(MarketDataProvider):
 
 
 # ---------------------------------------------------------------------------
+# Per-symbol TTL jitter (staggered fundamentals expiry)
+# ---------------------------------------------------------------------------
+#
+# Every symbol used to share one fundamentals expiry, so the whole universe
+# expired in the same cycle and AsyncDataFetchStep went from ~15 s to ~112 s
+# once every FUNDAMENTALS_CACHE_TTL_SECONDS (measured 2026-11-24). Each
+# symbol's TTL is now scaled by a deterministic factor in (0.5, 1.0] taken
+# from a stable hash of the symbol, so expiries spread over the last half of
+# the window. The band is wide on purpose: at the live 18000 s TTL with hourly
+# cycles a (0.8, 1.0] band spans one cycle, so expiries stayed in lockstep;
+# (0.5, 1.0] spreads them over ~2.5 h (~2-3 cycles). An overnight gap longer
+# than the TTL still expires every entry at the first morning cycle -- that
+# is unavoidable for a TTL cache and only the first cycle pays it. zlib.crc32,
+# not hash(): Python's str hash is salted per process, which would reshuffle
+# the factors on every daemon restart and break the memory/disk agreement.
+
+_FUNDAMENTALS_TTL_JITTER_FRACTION = 0.5
+
+
+def _symbol_ttl_factor(symbol: str) -> float:
+    """Deterministic per-symbol TTL multiplier in ``(0.5, 1.0]``."""
+    import zlib
+
+    digest = zlib.crc32(str(symbol).strip().upper().encode("utf-8")) & 0xFFFFFFFF
+    frac = digest / float(2 ** 32)  # [0, 1)
+    return 1.0 - _FUNDAMENTALS_TTL_JITTER_FRACTION * frac
+
+
+def _jittered_ttl(symbol: str, base_ttl_seconds: float) -> float:
+    """``base_ttl_seconds`` scaled by :func:`_symbol_ttl_factor`."""
+    return float(base_ttl_seconds) * _symbol_ttl_factor(symbol)
+
+
+# ---------------------------------------------------------------------------
 # In-process TTL fundamentals cache
 # ---------------------------------------------------------------------------
 
@@ -1414,8 +1685,18 @@ class _FundamentalsCache:
     ``_QuoteCache``).
     """
 
-    def __init__(self, ttl_seconds: int = 21_600, neg_ttl_seconds: Optional[int] = None) -> None:
+    def __init__(
+        self,
+        ttl_seconds: int = 21_600,
+        neg_ttl_seconds: Optional[int] = None,
+        *,
+        jitter: bool = False,
+    ) -> None:
         self._ttl = max(1, int(ttl_seconds))
+        # jitter=True scales each symbol's POSITIVE TTL by
+        # _symbol_ttl_factor (0.5..1.0] so entries put in the same cycle
+        # expire in different cycles. The short negative TTL is not jittered.
+        self._jitter = bool(jitter)
         # Negative TTL defaults to settings.FUNDAMENTALS_NEG_CACHE_TTL_SECONDS
         # when not explicitly provided, so callers that don't know about the
         # split (e.g. older test fixtures) still get the shorter recovery
@@ -1434,7 +1715,12 @@ class _FundamentalsCache:
         if entry is None:
             return None
         payload, cached_at, is_negative = entry
-        ttl = self._neg_ttl if is_negative else self._ttl
+        if is_negative:
+            ttl: float = self._neg_ttl
+        elif getattr(self, "_jitter", False):
+            ttl = _jittered_ttl(symbol, self._ttl)
+        else:
+            ttl = self._ttl
         if time.monotonic() - cached_at > ttl:
             # pop, not del: two threads expiring the same key must not KeyError.
             self._store.pop(symbol, None)
@@ -1505,7 +1791,7 @@ def _fund_disk_decode(obj: Dict[str, Any]) -> Any:
     return obj
 
 
-def _fund_disk_get(symbol: str, ttl_seconds: int) -> Optional[Tuple[Dict[str, Any], float]]:
+def _fund_disk_get(symbol: str, ttl_seconds: float) -> Optional[Tuple[Dict[str, Any], float]]:
     """(payload, age_seconds) for a fresh on-disk entry, else None. Never raises."""
     import json
 
@@ -1572,6 +1858,109 @@ def _fund_disk_clear() -> None:
                     pass
     except Exception as exc:  # noqa: BLE001
         logger.debug("Fundamentals disk cache clear failed: %s", exc)
+    _fund_static_disk_clear()
+
+
+# ---------------------------------------------------------------------------
+# Slow-moving FMP endpoints cache (profile / shares-float / dividends)
+# ---------------------------------------------------------------------------
+#
+# FMPProvider.get_fundamentals makes seven FMP calls per symbol. Three of them
+# change on a quarterly-or-slower clock (company profile, share counts,
+# dividend history) and are cached per (symbol, endpoint) for
+# FUNDAMENTALS_STATIC_TTL_SECONDS (default 24 h, same per-symbol jitter), in
+# memory on the FMPProvider instance and here on disk (raw FMP JSON, one file
+# per symbol+endpoint under the fundamentals disk-cache dir's ``static/``
+# subdir, so the per-test redirect of ``_fund_disk_dir`` covers it). Quote and
+# the TTM endpoints are still fetched on every refresh. A failed fetch (None)
+# is never cached.
+
+_FMP_STATIC_ENDPOINTS: Tuple[str, ...] = ("profile", "shares_float", "dividends")
+
+
+def _wall_clock() -> float:
+    """Wall-clock seconds for the static-endpoint cache (patchable in tests)."""
+    return time.time()
+
+
+def _fund_static_disk_dir():
+    return _fund_disk_dir() / "static"
+
+
+def _fund_static_disk_file(symbol: str, endpoint: str):
+    safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in symbol.upper())
+    return _fund_static_disk_dir() / f"{safe}__{endpoint}.json"
+
+
+def _fund_static_disk_get(
+    symbol: str, endpoint: str, ttl_seconds: float
+) -> Optional[Tuple[Any, float]]:
+    """(payload, saved_at) for a fresh on-disk static entry, else None. Never raises."""
+    import json
+
+    try:
+        path = _fund_static_disk_file(symbol, endpoint)
+        if not path.is_file():
+            return None
+        with path.open("r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+        saved_at = float(doc["saved_at"])
+        age = _wall_clock() - saved_at
+        if age < 0 or age > ttl_seconds or "payload" not in doc or doc["payload"] is None:
+            return None
+        return doc["payload"], saved_at
+    except Exception as exc:  # noqa: BLE001 - a bad file is a cache miss
+        logger.debug("Static fundamentals disk read failed for %s/%s: %s", symbol, endpoint, exc)
+        return None
+
+
+def _fund_static_disk_put(symbol: str, endpoint: str, payload: Any, saved_at: float) -> None:
+    """Atomically write one raw static payload. Never raises."""
+    import json
+    import os
+    import tempfile
+
+    if payload is None:
+        return
+    try:
+        text = json.dumps(
+            {"saved_at": float(saved_at), "symbol": symbol.upper(),
+             "endpoint": endpoint, "payload": payload}
+        )
+    except (TypeError, ValueError) as exc:
+        logger.debug("Static %s for %s not written to disk: %s", endpoint, symbol, exc)
+        return
+    try:
+        path = _fund_static_disk_file(symbol, endpoint)
+        with _fund_disk_lock:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                os.replace(tmp, path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+    except Exception as exc:  # noqa: BLE001 - the cache is best-effort
+        logger.debug("Static fundamentals disk write failed for %s/%s: %s", symbol, endpoint, exc)
+
+
+def _fund_static_disk_clear() -> None:
+    """Delete every on-disk static-endpoint entry. Never raises."""
+    try:
+        directory = _fund_static_disk_dir()
+        if directory.is_dir():
+            for f in directory.glob("*.json"):
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Static fundamentals disk cache clear failed: %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -1715,12 +2104,14 @@ class CompositeProvider(MarketDataProvider):
         self._fundamentals_cache = _FundamentalsCache(
             ttl_seconds=int(settings.FUNDAMENTALS_CACHE_TTL_SECONDS),
             neg_ttl_seconds=int(settings.FUNDAMENTALS_NEG_CACHE_TTL_SECONDS),
+            jitter=True,
         )
         # Same TTLs for get_dividends (dividend history is as slow-moving as
         # the fundamentals it feeds).
         self._dividends_cache = _FundamentalsCache(
             ttl_seconds=int(settings.FUNDAMENTALS_CACHE_TTL_SECONDS),
             neg_ttl_seconds=int(settings.FUNDAMENTALS_NEG_CACHE_TTL_SECONDS),
+            jitter=True,
         )
         self._quote_provider: MarketDataProvider = self._select_quote_provider()
         # Two-gate capability convention: MARKET_DATA_PROVIDER=fmp selects
@@ -2417,6 +2808,7 @@ class CompositeProvider(MarketDataProvider):
             self._fundamentals_cache = _FundamentalsCache(
                 ttl_seconds=int(settings.FUNDAMENTALS_CACHE_TTL_SECONDS),
                 neg_ttl_seconds=int(settings.FUNDAMENTALS_NEG_CACHE_TTL_SECONDS),
+                jitter=True,
             )
 
         sym = symbol.upper()
@@ -2425,7 +2817,9 @@ class CompositeProvider(MarketDataProvider):
         if cached is not None:
             logger.debug("CompositeProvider: fundamentals cache HIT for %s.", sym)
             return cached
-        on_disk = _fund_disk_get(sym, int(settings.FUNDAMENTALS_CACHE_TTL_SECONDS))
+        on_disk = _fund_disk_get(
+            sym, _jittered_ttl(sym, int(settings.FUNDAMENTALS_CACHE_TTL_SECONDS))
+        )
         if on_disk is not None:
             payload, age = on_disk
             logger.debug("CompositeProvider: fundamentals disk-cache HIT for %s (%.0fs old).", sym, age)
@@ -2569,6 +2963,7 @@ class CompositeProvider(MarketDataProvider):
             self._dividends_cache = _FundamentalsCache(
                 ttl_seconds=int(settings.FUNDAMENTALS_CACHE_TTL_SECONDS),
                 neg_ttl_seconds=int(settings.FUNDAMENTALS_NEG_CACHE_TTL_SECONDS),
+                jitter=True,
             )
         sym = symbol.upper()
         cached = self._dividends_cache.get(sym)
@@ -2697,6 +3092,9 @@ class CompositeProvider(MarketDataProvider):
         clear_spy = getattr(provider, "clear_spy_cache", None)
         if callable(clear_spy):
             clear_spy()
+        clear_static = getattr(provider, "clear_static_cache", None)
+        if callable(clear_static):
+            clear_static()
 
 
 # ---------------------------------------------------------------------------

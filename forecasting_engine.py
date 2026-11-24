@@ -13,6 +13,7 @@ import importlib.util
 import logging
 import math
 import threading
+import time
 import warnings
 from datetime import datetime, timezone
 
@@ -412,10 +413,70 @@ class ForecastingEngine:
         # them once per cycle (pop_guard_stats) for one aggregated log line.
         self._guard_lock = threading.Lock()
         self._guard_stats: Dict[str, int] = {}
+        # 2026-11-24: per-phase wall-clock seconds summed over every
+        # generate_forecast call (all worker threads) since the last
+        # pop_phase_timings(). Measurement only: never read by any forecast.
+        self._phase_lock = threading.Lock()
+        self._phase_seconds: Dict[str, float] = {}
+        self._phase_symbols = 0
 
     def _bump_guard_stat(self, key: str, n: int = 1) -> None:
         with self._guard_lock:
             self._guard_stats[key] = self._guard_stats.get(key, 0) + n
+
+    def _add_phase(self, key: str, seconds: float) -> None:
+        # getattr: an engine built without __init__ (test doubles) just
+        # records nothing -- a timer must never break a forecast.
+        lock = getattr(self, "_phase_lock", None)
+        if lock is None:
+            return
+        with lock:
+            self._phase_seconds[key] = self._phase_seconds.get(key, 0.0) + float(seconds)
+
+    def _count_phase_symbol(self) -> None:
+        lock = getattr(self, "_phase_lock", None)
+        if lock is None:
+            return
+        with lock:
+            self._phase_symbols += 1
+
+    @contextlib.contextmanager
+    def _phase(self, key: str) -> Iterator[None]:
+        """Add the block's wall-clock time to phase ``key`` (measurement
+        only; the block's result and exceptions pass through unchanged)."""
+        t0 = time.perf_counter()
+        try:
+            yield
+        finally:
+            self._add_phase(key, time.perf_counter() - t0)
+
+    def pop_phase_timings(self) -> Dict[str, Any]:
+        """Return and reset the per-phase timers accumulated since the last
+        pop: ``{"symbols": n, "seconds": {phase: s}}``. Phases: ``total``
+        (whole generate_forecast), ``fits`` (ARIMA + Holt-Winters fits and
+        their per-horizon forecasts), ``cnn_lstm``, ``prophet``,
+        ``monte_carlo``, ``garch_sigma``, ``tracker_read`` (naive-gate stats
+        and skill-weight reads) and ``tracker_write`` (update_actuals and
+        record_forecasts, including any wait for the tracker lock). Seconds
+        are summed over worker threads, so they can exceed the step's wall
+        time."""
+        lock = getattr(self, "_phase_lock", None)
+        if lock is None:
+            return {"symbols": 0, "seconds": {}}
+        with lock:
+            out = {"symbols": self._phase_symbols, "seconds": dict(self._phase_seconds)}
+            self._phase_seconds = {}
+            self._phase_symbols = 0
+        return out
+
+    def ledger_batch(self) -> "contextlib.AbstractContextManager":
+        """``ForecastTracker.batch()`` of the attached tracker (one commit for
+        one symbol's ledger writes), or a no-op context without one."""
+        from forecasting.forecast_tracker import ForecastTracker
+        tracker = getattr(self, "_tracker", None)
+        if isinstance(tracker, ForecastTracker):
+            return tracker.batch()
+        return contextlib.nullcontext()
 
     def pop_guard_stats(self) -> Dict[str, int]:
         """Return and reset the F2 guard counters accumulated since the last
@@ -1945,7 +2006,7 @@ class ForecastingEngine:
     # ORCHESTRATOR
     # =========================================================================
 
-    def generate_forecast(self, row: Union[pd.Series, Mapping[str, Any]], current_price: float, history_series: Optional[pd.Series] = None, history_df: Optional[pd.DataFrame] = None, precomputed_garch_annual_vol: Optional[float] = None, precomputed_garch_term_structure: Optional[Dict[int, float]] = None, *, persist: bool = True) -> Dict[str, Any]:
+    def generate_forecast(self, row: Union[pd.Series, Mapping[str, Any]], current_price: float, history_series: Optional[pd.Series] = None, history_df: Optional[pd.DataFrame] = None, precomputed_garch_annual_vol: Optional[float] = None, precomputed_garch_term_structure: Optional[Dict[int, float]] = None, *, persist: bool = True, cycle_bars: Optional[pd.DataFrame] = None) -> Dict[str, Any]:
         """
         Generates forecasts and maps them to SCHEMA KEYS:
         Forecast_10, Forecast_30, Forecast_60, Forecast_90.
@@ -2014,6 +2075,13 @@ class ForecastingEngine:
         if not current_price or current_price == 0:
             return results
 
+        # cycle_bars (keyword, default None): ONLY ForecastingStep passes it --
+        # the cycle's store-served bars frame, for
+        # ForecastTracker.update_actuals(cycle_bars=). Other callers (the
+        # advisory path's direct provider fallback, the MCP server) leave it
+        # None so the tracker keeps its own HistoricalStore read.
+        _t_total0 = time.perf_counter()
+        self._count_phase_symbol()
         try:
             sector = row.get('sector', 'Unknown')
             
@@ -2071,10 +2139,11 @@ class ForecastingEngine:
             # (when supplied by a caller that already fit GJR-GARCH on this same
             # DataFrame) avoids a redundant refit inside the engine.
             needed_horizons = sorted(set(horizons) | {target_days})
-            mc_sigma_by_horizon, sigma_from_garch = self._estimate_daily_sigma_multi_horizon(
-                history_df, sigma, needed_horizons, precomputed_garch_term_structure,
-                return_source=True,
-            )
+            with self._phase("garch_sigma"):
+                mc_sigma_by_horizon, sigma_from_garch = self._estimate_daily_sigma_multi_horizon(
+                    history_df, sigma, needed_horizons, precomputed_garch_term_structure,
+                    return_source=True,
+                )
 
             # Forecasting rebuild F2 guard inputs (see apply_forecast_guards).
             # last_close: the last Close of the price history the models were
@@ -2146,8 +2215,9 @@ class ForecastingEngine:
             arima_fit = None
             hw_fit = None
             if len(close_prices) > 30:
-                arima_fit = self.run_arima_fit(close_prices)
-                hw_fit = self.run_holt_winters_fit(close_prices)
+                with self._phase("fits"):
+                    arima_fit = self.run_arima_fit(close_prices)
+                    hw_fit = self.run_holt_winters_fit(close_prices)
 
             # 1. Primary (Target_Days) columns ARIMA / MC_Target / MC_Lower /
             # MC_Upper are taken from the GUARDED per-horizon results in the
@@ -2168,10 +2238,11 @@ class ForecastingEngine:
             # outputs below, instead of retraining a fresh model per horizon.
             lstm_multi: Dict[int, float] = {h: 0.0 for h in horizons}
             if TENSORFLOW_AVAILABLE and history_df is not None and len(history_df) >= 70:
-                lstm_multi = self.run_cnn_lstm_forecast(
-                    history_df, horizons=tuple(horizons), ticker=persist_ticker,
-                    persist=persist,
-                )
+                with self._phase("cnn_lstm"):
+                    lstm_multi = self.run_cnn_lstm_forecast(
+                        history_df, horizons=tuple(horizons), ticker=persist_ticker,
+                        persist=persist,
+                    )
 
             # Run Facebook Prophet ONCE (30-day only; it is expensive) and stash its
             # forecast so it can both feed the h=30 blend below AND populate the
@@ -2180,10 +2251,11 @@ class ForecastingEngine:
             prophet_30_lower = float('nan')
             prophet_30_upper = float('nan')
             if PROPHET_AVAILABLE and history_series is not None and len(history_series) > 30:
-                prophet_yhat_30, prophet_30_lower, prophet_30_upper = self.run_prophet_forecast(
-                    history_series, days_forward=30, ticker=persist_ticker,
-                    persist=persist,
-                )
+                with self._phase("prophet"):
+                    prophet_yhat_30, prophet_30_lower, prophet_30_upper = self.run_prophet_forecast(
+                        history_series, days_forward=30, ticker=persist_ticker,
+                        persist=persist,
+                    )
 
             # Step 2a: update actuals for all horizons BEFORE generating new forecasts.
             # This ensures the skill weights computed below reflect the latest error data.
@@ -2196,8 +2268,15 @@ class ForecastingEngine:
             # skill-weighted blending is enabled.
             if self._tracker is not None and persist:
                 # One call for every horizon: one historical-bar read per symbol.
+                # cycle_bars: the cycle's own bars stand in for the tracker's
+                # HistoricalStore read when they cover the same window and are
+                # not a substituted frame (ForecastTracker._cycle_bars_for_window).
                 try:
-                    self._tracker.update_actuals(symbol, list(horizons), current_price, now_utc)
+                    with self._phase("tracker_write"):
+                        self._tracker.update_actuals(
+                            symbol, list(horizons), current_price, now_utc,
+                            cycle_bars=cycle_bars,
+                        )
                 except Exception as _exc:
                     logger.debug("ForecastTracker.update_actuals skipped for %s: %s", symbol, _exc)
 
@@ -2212,9 +2291,10 @@ class ForecastingEngine:
             gate_stats: Optional[Dict[str, Any]] = None
             if self._tracker is not None:
                 try:
-                    gate_stats = self._tracker.naive_gate_stats(
-                        symbol, horizons, window_days=gate["window_days"], as_of=now_utc,
-                    )
+                    with self._phase("tracker_read"):
+                        gate_stats = self._tracker.naive_gate_stats(
+                            symbol, horizons, window_days=gate["window_days"], as_of=now_utc,
+                        )
                 except Exception as _exc:
                     logger.debug("ForecastTracker.naive_gate_stats skipped for %s: %s", symbol, _exc)
                     gate_stats = {"by_horizon": {}, "reason": "error"}
@@ -2226,12 +2306,14 @@ class ForecastingEngine:
 
                 # Run statistical time-series models (reusing the single fits above)
                 if len(close_prices) > 30:
-                    a_res = self.forecast_from_arima_fit(arima_fit, h)
-                    h_res = self.forecast_from_hw_fit(hw_fit, h, close_prices)
+                    with self._phase("fits"):
+                        a_res = self.forecast_from_arima_fit(arima_fit, h)
+                        h_res = self.forecast_from_hw_fit(hw_fit, h, close_prices)
 
-                _mc = self.run_monte_carlo(
-                    current_price, mu, mc_sigma_by_horizon[h], days_forward=h, return_median=True,
-                )
+                with self._phase("monte_carlo"):
+                    _mc = self.run_monte_carlo(
+                        current_price, mu, mc_sigma_by_horizon[h], days_forward=h, return_median=True,
+                    )
                 m_res, mc_lo, mc_hi = _mc[0], _mc[1], _mc[2]
                 # The median (4th element) feeds only the measurement-only
                 # monte_carlo_median ledger row below; None if absent.
@@ -2302,11 +2384,12 @@ class ForecastingEngine:
                     try:
                         from settings import settings as _settings
                         if _settings.FORECAST_SKILL_WEIGHTING_ENABLED:
-                            skill_weights = self._tracker.get_skill_weights(
-                                symbol, h,
-                                window_days=_settings.FORECAST_SKILL_WINDOW_DAYS,
-                                min_obs=_settings.FORECAST_SKILL_MIN_OBS,
-                            )
+                            with self._phase("tracker_read"):
+                                skill_weights = self._tracker.get_skill_weights(
+                                    symbol, h,
+                                    window_days=_settings.FORECAST_SKILL_WINDOW_DAYS,
+                                    min_obs=_settings.FORECAST_SKILL_MIN_OBS,
+                                )
                     except Exception as _exc:
                         logger.debug("ForecastTracker.get_skill_weights skipped for %s h=%d: %s", symbol, h, _exc)
 
@@ -2413,11 +2496,12 @@ class ForecastingEngine:
                             record_kwargs["gate_meta"] = gate_meta
                         if blend_meta is not None:
                             record_kwargs["blend_meta"] = blend_meta
-                        self._tracker.record_forecasts(
-                            symbol, h, recordable_forecasts, now_utc,
-                            model_bounds={"monte_carlo": (mc_lo, mc_hi)} if "monte_carlo" in recordable_forecasts else None,
-                            **record_kwargs,
-                        )
+                        with self._phase("tracker_write"):
+                            self._tracker.record_forecasts(
+                                symbol, h, recordable_forecasts, now_utc,
+                                model_bounds={"monte_carlo": (mc_lo, mc_hi)} if "monte_carlo" in recordable_forecasts else None,
+                                **record_kwargs,
+                            )
                     except Exception as _exc:
                         logger.debug("ForecastTracker.record_forecasts skipped for %s h=%d: %s", symbol, h, _exc)
 
@@ -2485,12 +2569,14 @@ class ForecastingEngine:
             if target_days not in horizons:
                 t_raw: Dict[str, float] = {}
                 if len(close_prices) > 30:
-                    t_arima = self.forecast_from_arima_fit(arima_fit, target_days)
+                    with self._phase("fits"):
+                        t_arima = self.forecast_from_arima_fit(arima_fit, target_days)
                     if t_arima > 0:
                         t_raw["arima"] = t_arima
-                t_mc, t_lo, t_hi = self.run_monte_carlo(
-                    current_price, mu, mc_sigma_by_horizon[target_days], days_forward=target_days,
-                )
+                with self._phase("monte_carlo"):
+                    t_mc, t_lo, t_hi = self.run_monte_carlo(
+                        current_price, mu, mc_sigma_by_horizon[target_days], days_forward=target_days,
+                    )
                 if t_mc > 0:
                     t_raw["monte_carlo"] = t_mc
                 t_guarded, _t_drops = apply_forecast_guards(
@@ -2516,5 +2602,7 @@ class ForecastingEngine:
             # Is_Fallback flag, and made the callers' fallbacks unreachable.
             logger.error(f"Forecasting Engine Error for {row.get('Symbol', 'Unknown')}: {e}")
             raise
+        finally:
+            self._add_phase("total", time.perf_counter() - _t_total0)
 
         return results
