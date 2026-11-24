@@ -37,6 +37,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 
+from execution.rule_arm_voids import VOIDED_CLOSE_REASON, is_voided_entry
 from execution.rule_shadow import STOP_ATR_CLOSE_REASON, leg_returns
 from execution.rule_studies import KIND_ENTRY, RuleStudy
 
@@ -840,24 +841,27 @@ def _book_records(
         recs[arm].append({
             "key": key, "sym": sym_name,
             "wkey": None if w is None else round(w, _WEIGHT_KEY_DECIMALS),
-            "beta": beta, "beta_fallback": beta is None, "book": book,
+            "beta": beta, "beta_fallback": beta is None, "book": book, "leg": leg,
         })
     cal_days = [d for d in cal if first is not None and d >= first]
     return {"recs": recs, "cal_days": cal_days}
 
 
-def _paired_book(recs_x: List[Dict[str, Any]], recs_a: List[Dict[str, Any]],
-                 cal_days: List[date]) -> Dict[str, Any]:
-    """D(t) = book_X(t) - book_A(t) with pairwise drops: a leg unmeasured on
-    either side drops its (symbol, entry session) from both books; a missing
-    leg close drops that symbol's leg-days on that session from both books; a
-    session without a SPY return is dropped from every leg. Also the
-    lost-evidence counts over the DIVERGENT legs (arm-only legs, or legs whose
-    weight differs from the control's) of each side: ``lost_share_*`` =
-    ``lost_*`` / ``divergent_*`` (None with no divergent leg on that side).
-    The shadow read and the paper-sleeve read both use this one function."""
+def _pair_parts(recs_x: List[Dict[str, Any]], recs_a: List[Dict[str, Any]], cal_days: List[date],
+                *, by_key: bool = False, drop_syms: frozenset = frozenset()) -> Dict[str, Any]:
+    """The pairwise drops behind :func:`_paired_book` and the sleeve read's
+    :func:`_sleeve_pair`: a leg unmeasured on either side (or of a symbol in
+    ``drop_syms``) drops its (symbol, entry session) from both books; a
+    missing leg close drops that symbol's leg-days on that session from both
+    books; a session without a SPY return is dropped from every leg.
+
+    DIVERGENT legs: with ``by_key`` False (the shadow) a leg whose (key,
+    weight) the other side lacks, so a weight-only difference diverges; with
+    ``by_key`` True (the paper sleeves, whose weights are fill notional over
+    cash and differ by fill noise on a shared name) a leg whose (symbol, entry
+    session) the other side lacks."""
     both = recs_x + recs_a
-    lost_keys = {r["key"] for r in both if r["book"]["unmeasured"]}
+    lost_keys = {r["key"] for r in both if r["book"]["unmeasured"] or r["sym"] in drop_syms}
     lost_days = {(r["sym"], t) for r in both for t in r["book"]["dropped"]}
     spy_days = {t for r in both for t in r["book"]["spy_dropped"]}
 
@@ -871,23 +875,42 @@ def _paired_book(recs_x: List[Dict[str, Any]], recs_a: List[Dict[str, Any]],
                     out[t] += v
         return out
 
-    bx, ba = _book(recs_x), _book(recs_a)
-
     def _affected(r):
         return (r["key"] in lost_keys
                 or any((r["sym"], t) in lost_days or t in spy_days for t in r["book"]["span"]))
+
+    if by_key:
+        keys_x, keys_a = {r["key"] for r in recs_x}, {r["key"] for r in recs_a}
+        div_x = [r for r in recs_x if r["key"] not in keys_a]
+        div_a = [r for r in recs_a if r["key"] not in keys_x]
+    else:
+        set_x = {(r["key"], r["wkey"]) for r in recs_x}
+        set_a = {(r["key"], r["wkey"]) for r in recs_a}
+        div_x = [r for r in recs_x if (r["key"], r["wkey"]) not in set_a]
+        div_a = [r for r in recs_a if (r["key"], r["wkey"]) not in set_x]
+    return {"lost_keys": lost_keys, "lost_days": lost_days, "spy_days": spy_days, "book": _book,
+            "affected": _affected, "div_x": div_x, "div_a": div_a,
+            "bx": _book(recs_x), "ba": _book(recs_a)}
+
+
+def _paired_book(recs_x: List[Dict[str, Any]], recs_a: List[Dict[str, Any]],
+                 cal_days: List[date]) -> Dict[str, Any]:
+    """D(t) = book_X(t) - book_A(t) with the pairwise drops of
+    :func:`_pair_parts` (divergence by (key, weight)). Also the lost-evidence
+    counts over the DIVERGENT legs (arm-only legs, or legs whose weight
+    differs from the control's) of each side: ``lost_share_*`` = ``lost_*`` /
+    ``divergent_*`` (None with no divergent leg on that side). The shadow
+    read's pair."""
+    p = _pair_parts(recs_x, recs_a, cal_days)
+    lost_keys, lost_days, spy_days = p["lost_keys"], p["lost_days"], p["spy_days"]
+    bx, ba, div_x, div_a = p["bx"], p["ba"], p["div_x"], p["div_a"]
 
     def _dropped_leg_days(recs):
         return sum(1 for r in recs if r["key"] not in lost_keys for t in r["book"]["span"]
                    if (r["sym"], t) in lost_days or t in spy_days)
 
-    set_x = {(r["key"], r["wkey"]) for r in recs_x}
-    set_a = {(r["key"], r["wkey"]) for r in recs_a}
-    div_x = [r for r in recs_x if (r["key"], r["wkey"]) not in set_a]
-    div_a = [r for r in recs_a if (r["key"], r["wkey"]) not in set_x]
-
-    lost_x = sum(1 for r in div_x if _affected(r))
-    lost_a = sum(1 for r in div_a if _affected(r))
+    lost_x = sum(1 for r in div_x if p["affected"](r))
+    lost_a = sum(1 for r in div_a if p["affected"](r))
 
     return {
         "d": [bx[t] - ba[t] for t in cal_days],
@@ -1306,8 +1329,8 @@ SLEEVE_BLOCK_NOTE = (
     "recommended arm")
 #: ``sleeve_contradicts`` is True only when the sleeve's book difference lies on
 #: the other side of zero from the shadow's mean D by more than this many
-#: week-cluster standard errors.
-SLEEVE_CONTRADICT_SE = 1.0
+#: week-cluster standard errors (0.5: an operator-approved amendment; was 1.0).
+SLEEVE_CONTRADICT_SE = 0.5
 SLEEVE_NOT_RUN_SIZING_ONLY = "not_run_sizing_only"
 SLEEVE_STATUS_PROGRESS = "progress"
 SLEEVE_STATUS_PENDING = "pending"
@@ -1325,7 +1348,8 @@ SLEEVE_MIN_DIVERGENT_WEEKS = 4
 #: from both books of the pair, as the shadow does (:func:`_paired_book`); a
 #: sleeve trade with no entry time cannot be placed on a day and is lost
 #: evidence of its arm (numerator and denominator). More than this share of
-#: the arm's or A's divergent sleeve legs lost -> no contradicts value.
+#: the arm's or A's divergent sleeve legs lost, by count or by entry
+#: notional -> no contradicts value.
 SLEEVE_MAX_LOST_EVIDENCE_SHARE = 0.10
 
 
@@ -1335,6 +1359,90 @@ def _sign(value: Optional[float]) -> Optional[int]:
     if f is None:
         return None
     return 0 if abs(f) < _DEGENERATE_STD else (1 if f > 0 else -1)
+
+
+def _sleeve_notional(leg: Mapping[str, Any]) -> Optional[float]:
+    """A sleeve leg's absolute entry notional (its weight share), else None."""
+    n = _finite(leg.get("notional"))
+    if n is not None and n >= 0:
+        return n
+    p0, q = _finite(leg.get("source_entry_price")), _finite(leg.get("qty"))
+    return abs(p0 * q) if p0 is not None and q is not None else None
+
+
+def _sleeve_raw_pnl(leg: Mapping[str, Any]) -> Optional[float]:
+    """A sleeve leg's raw realized P&L as a share of sleeve cash (``net_ret``
+    x weight: a closed trade's realized P&L over the cash), else None (an open
+    position, or a trade without a realized P&L)."""
+    net, w = _finite(leg.get("net_ret")), _weight(leg)
+    return net * w if net is not None and w is not None else None
+
+
+def _sleeve_pair(recs_x: List[Dict[str, Any]], recs_a: List[Dict[str, Any]], cal_days: List[date],
+                 wk: List[str], untimed_x: List[Mapping[str, Any]],
+                 untimed_a: List[Mapping[str, Any]]) -> Dict[str, Any]:
+    """The paper-sleeve pair X vs A (:func:`_pair_parts` with divergence by
+    (symbol, entry session), never by fill-noise weight).
+
+    A sleeve trade without an entry time (``untimed_*``) cannot be paired by
+    key: when the other side holds the same symbol, every leg of that symbol
+    leaves both books of this pair. Each untimed trade is a divergent, lost
+    leg of its side (numerator and denominator). Per side: ``lost_share`` (a
+    count) and ``lost_weight_share`` (entry notional; None when a needed
+    notional is unknown) of the divergent legs lost (wholly dropped or missing
+    leg-days). ``dropped_raw`` = the raw realized P&L (share of cash) of the
+    wholly dropped legs that have one, X minus A: what adding them back could
+    move ``d`` by. ``nonzero_weeks`` counts weeks where the divergent legs'
+    own D is non-zero (a shared name's fill noise is not a divergent week)."""
+    syms_x, syms_a = {r["sym"] for r in recs_x}, {r["sym"] for r in recs_a}
+    ux = {str(leg.get("symbol") or "").upper() for leg in untimed_x}
+    ua = {str(leg.get("symbol") or "").upper() for leg in untimed_a}
+    drop = frozenset((ux & syms_a) | (ua & syms_x))
+    p = _pair_parts(recs_x, recs_a, cal_days, by_key=True, drop_syms=drop)
+    lost_keys, lost_days, spy_days = p["lost_keys"], p["lost_days"], p["spy_days"]
+    d = [p["bx"][t] - p["ba"][t] for t in cal_days]
+    bdx, bda = p["book"](p["div_x"]), p["book"](p["div_a"])
+    d_div = [bdx[t] - bda[t] for t in cal_days]
+    sums = (pd.Series(d_div, dtype=float).groupby(pd.Series(wk, dtype=object)).sum()
+            if d_div else pd.Series(dtype=float))
+
+    def _side(div, untimed):
+        lost = [r["leg"] for r in div if p["affected"](r)] + list(untimed)
+        every = [r["leg"] for r in div] + list(untimed)
+        if not every:
+            return None, None
+        notional = [_sleeve_notional(leg) for leg in every]
+        lost_n = [_sleeve_notional(leg) for leg in lost]
+        if any(n is None for n in notional) or sum(notional) < _DEGENERATE_STD:
+            wshare = None
+        else:
+            wshare = sum(lost_n) / sum(notional)
+        return len(lost) / len(every), wshare
+
+    share_x, wshare_x = _side(p["div_x"], untimed_x)
+    share_a, wshare_a = _side(p["div_a"], untimed_a)
+    raw_x = [_sleeve_raw_pnl(r["leg"]) for r in recs_x if r["key"] in lost_keys] + [
+        _sleeve_raw_pnl(leg) for leg in untimed_x]
+    raw_a = [_sleeve_raw_pnl(r["leg"]) for r in recs_a if r["key"] in lost_keys] + [
+        _sleeve_raw_pnl(leg) for leg in untimed_a]
+
+    def _dropped_leg_days(recs):
+        return sum(1 for r in recs if r["key"] not in lost_keys for t in r["book"]["span"]
+                   if (r["sym"], t) in lost_days or t in spy_days)
+
+    return {
+        "d": d,
+        "nonzero_weeks": int((sums.abs() > _ZERO_CLUSTER_TOL).sum()),
+        "leg_days_dropped": _dropped_leg_days(recs_x) + _dropped_leg_days(recs_a),
+        "divergent_arm": len(p["div_x"]) + len(untimed_x),
+        "divergent_control": len(p["div_a"]) + len(untimed_a),
+        "dropped_symbols": sorted(drop),
+        "lost_share_arm": share_x, "lost_share_control": share_a,
+        "lost_weight_share_arm": wshare_x, "lost_weight_share_control": wshare_a,
+        "dropped_raw": sum(v for v in raw_x if v is not None) - sum(v for v in raw_a if v is not None),
+        "dropped_with_raw": sum(1 for v in raw_x + raw_a if v is not None),
+        "dropped_without_raw": sum(1 for v in raw_x + raw_a if v is None),
+    }
 
 
 def _fixed_read_days(study: RuleStudy, days: List[date]) -> List[date]:
@@ -1382,7 +1490,8 @@ def sleeve_legs_from_rows(
     fill, ``net_ret`` = realized P&L, net of every fee, over the entry
     notional) and one per open position (its average fill, entry time and the
     entry fees really paid, ``SLEEVE_ENTRY_FEES_KEY``; None when unknown, and
-    the book then estimates its entry cost with the cost model and flags it). ``notional`` is the entry notional; the read
+    the book then estimates its entry cost with the cost model and flags it).
+    ``notional`` is the entry notional; the read
     sets ``weight`` = notional / ``RULE_ARM_SLEEVE_CASH``. Shorts are not
     sleeve legs (status says so; the book leaves them unmeasured).
 
@@ -1417,6 +1526,7 @@ def sleeve_legs_from_rows(
                 "qty": qty,
                 "market_cap": _finite(r.get("market_cap")),
                 "notional": notional,
+                "close_reason": r.get("close_reason"),
             })
         for p in open_by_sid.get(sid, []) or []:
             sym = str(p.get("symbol") or "").upper()
@@ -1553,6 +1663,7 @@ def build_sleeve_read(
     sleeve_cash: Optional[float] = None,
     shadow_legs: Optional[pd.DataFrame] = None,
     shadow_legs_error: Optional[str] = None,
+    voided_entries: Optional[Iterable[Tuple[str, str, str, Any]]] = None,
 ) -> Dict[str, Any]:
     """The paper-sleeve read of an entry study, on the shadow's method.
 
@@ -1586,11 +1697,13 @@ def build_sleeve_read(
     than ``SLEEVE_MAX_CAPACITY_SKIP_SHARE`` of its attempted entries for
     capacity (capacity-bound); a leg is pending a close; more than
     ``SLEEVE_MAX_LOST_EVIDENCE_SHARE`` of the arm's or A's divergent sleeve
-    legs are lost evidence ("lost evidence", naming each share); fewer than 2
+    legs, by count or by notional, are lost evidence ("lost evidence", naming
+    each share; an unknown lost notional also withholds it); fewer than 2
     book weeks; fewer than ``SLEEVE_MIN_DIVERGENT_WEEKS`` non-zero weeks of D
     ("too few divergent sleeve weeks": with one, SE equals |sum| and the
     comparison is float rounding); the SE is degenerate ("sleeve did not
-    diverge from control"); the shadow's mean D is 0 or unmeasured; or the
+    diverge from control"); the shadow's mean D is 0 or unmeasured; the
+    dropped legs' raw P&L could flip the answer; or the
     arm's sleeve does not run (``not_run_sizing_only``). Before the shadow
     freezes the block is progress: book totals and sleeve_d, no shadow sign,
     no contradicts.
@@ -1598,17 +1711,33 @@ def build_sleeve_read(
     Never-measurable legs (a short trade or position, no weight or entry
     price, closed without exit data, an entry or exit session not in the
     calendar) are permanent, so they never pend and never by themselves
-    withhold the check: as in the shadow read (:func:`_paired_book`) such a
+    withhold the check: as in the shadow read (:func:`_pair_parts`) such a
     leg's (symbol, entry session) is dropped from both books of the pair, and
-    a leg missing a close loses those leg-days in both. ``lost_evidence_share_arm``
-    / ``_control`` = the pair's divergent legs (arm-only, or at another weight)
-    so affected, over the divergent legs, with each side's sleeve trades that
-    have no entry time (they cannot be placed on a day) counted in both the
-    numerator and the denominator of that side; A's lost legs count against
-    every arm whose pair they diverge in, A's untimed trades against every
-    arm. Per arm ``legs_unmeasured`` and ``legs_without_entry_time`` count
-    them and ``unmeasured_reason`` (informational) says what the arm's book
-    left out.
+    a leg missing a close loses those leg-days in both (:func:`_sleeve_pair`).
+    A leg is DIVERGENT when the other side has no leg on its (symbol, entry
+    session): a sleeve's weight is its fill notional over the cash, so a
+    shared name at a slightly different fill is not a divergence (the shadow
+    keeps its (key, weight) rule). A sleeve trade with no entry time cannot be
+    paired: when the other side holds that symbol every leg of it leaves both
+    books of the pair, and the trade is a divergent, lost leg of its side.
+    ``lost_evidence_share_*`` (count) and ``lost_weight_share_*`` (entry
+    notional) are the lost share of each side's divergent legs; A's count
+    against every arm whose pair they diverge in. ``nonzero_weeks`` counts
+    weeks of the divergent legs' own D only (never fill noise on shared
+    names). Dropped legs are not random (a delisting loses, an acquisition
+    gains): ``dropped_raw_pnl`` sums the wholly dropped legs' raw realized P&L
+    (X minus A, as a share of cash) where they have one, and when adding it to
+    ``sleeve_d`` would flip the answer there is none ("dropped legs could flip
+    it"). Per arm ``legs_unmeasured``, ``legs_without_entry_time`` and
+    ``legs_voided`` count them; ``unmeasured_reason`` (informational) says
+    what the arm's book left out.
+
+    Voided sleeve entries (``execution.rule_arm_voids.is_voided_entry``, or
+    the ``(study_id, arm, SYMBOL, ET session date)`` tuples in
+    ``voided_entries`` when given) are not sleeve-read legs at all: the open
+    position, and any closed trade with ``close_reason``
+    ``VOIDED_CLOSE_REASON`` (the voided entry's sell), are never booked, never
+    lost evidence and never untimed (``legs_voided`` counts them).
 
     ``pending`` (None when the read may freeze) names any transient gap: the
     shadow read not frozen, unreadable sleeve rows, observed sessions, bars or
@@ -1685,19 +1814,35 @@ def build_sleeve_read(
 
     run = sleeve_run_arms(study)
     ctl = study.control_arm
+    voided = (None if voided_entries is None else
+              {(str(v[0]), str(v[1]), str(v[2]).upper(), str(v[3])[:10]) for v in voided_entries})
+
+    def _is_voided(arm: str, leg: Mapping[str, Any], sym: str, day: Optional[date]) -> bool:
+        if str(leg.get("close_reason") or "") == VOIDED_CLOSE_REASON:
+            return True  # the voided entry's sell: its closed trade
+        if voided is None:
+            return is_voided_entry(study.study_id, arm, sym, day)
+        return day is not None and (study.study_id, arm, sym, day.isoformat()) in voided
+
     by_arm_day: Dict[str, Dict[date, List[Mapping[str, Any]]]] = {a: {} for a in study.arm_ids}
-    no_time: Dict[str, int] = {a: 0 for a in run}
+    untimed: Dict[str, List[Dict[str, Any]]] = {a: [] for a in run}
+    n_voided: Dict[str, int] = {a: 0 for a in run}
     for arm in run:
         for leg in sleeve_legs.get(arm, []) or []:
             day = _leg_day(leg)
+            sym = str(leg.get("symbol") or "").upper()
+            if _is_voided(arm, leg, sym, day):
+                n_voided[arm] += 1  # not a sleeve-read leg at all
+                continue
+            n = _finite(leg.get("notional"))
+            wleg = dict(leg, weight=(n / cash) if n is not None and n >= 0 else None)
             if day is None:
-                no_time[arm] += 1
+                untimed[arm].append(wleg)
                 continue
             if day not in read_set:
                 continue
-            n = _finite(leg.get("notional"))
-            by_arm_day[arm].setdefault(day, []).append(
-                dict(leg, weight=(n / cash) if n is not None and n >= 0 else None))
+            by_arm_day[arm].setdefault(day, []).append(wleg)
+    no_time = {a: len(untimed[a]) for a in run}
     has_legs = any(by_arm_day[a] for a in run)
     # Every close as of the pinned date (nothing from book_today on), with the
     # pending grace counted to the real today.
@@ -1745,11 +1890,8 @@ def build_sleeve_read(
             [f"{no_time[arm]} sleeve trades without an entry time"] if no_time[arm] else [])
         return f"arm {arm}: " + ", ".join(parts) if parts else None
 
-    def _lost_share(lost: int, divergent: int, untimed: int) -> Optional[float]:
-        # A trade with no entry time cannot be matched to the other book: it
-        # counts as a divergent leg AND as lost evidence.
-        den = divergent + untimed
-        return ((lost + untimed) / den) if den else None
+    def _contradicts(sign: int, d: float, se: float) -> bool:
+        return bool(sign * d < -SLEEVE_CONTRADICT_SE * se)
 
     arms: Dict[str, Dict[str, Any]] = {}
     for arm in study.arm_ids:
@@ -1770,6 +1912,7 @@ def build_sleeve_read(
             "legs_unmeasured": sum(1 for r in rs if r["book"]["unmeasured"]),
             "legs_entry_fees_estimated": sum(1 for r in rs if r["book"].get("fees_estimated")),
             "legs_without_entry_time": no_time[arm],
+            "legs_voided": n_voided[arm],
             "legs_pending": sum(1 for r in rs if r["book"]["pending"]),
             "beta_fallback": sum(1 for r in rs if r["beta_fallback"]),
             # The arm's own book over its measured legs; None while a close is
@@ -1786,27 +1929,35 @@ def build_sleeve_read(
         }
         if arm != ctl:
             x.update(sleeve_d=None, sleeve_d_se=None, weeks=None, nonzero_weeks=None,
-                     leg_days_dropped=None, divergent_legs=None, lost_evidence_share_arm=None,
-                     lost_evidence_share_control=None, shadow_sign=None, sleeve_contradicts=None,
-                     contradicts_reason=None)
+                     leg_days_dropped=None, divergent_legs=None, dropped_symbols=None,
+                     lost_evidence_share_arm=None, lost_evidence_share_control=None,
+                     lost_weight_share_arm=None, lost_weight_share_control=None,
+                     dropped_raw_pnl=None, dropped_legs_with_raw_pnl=None, dropped_legs_without_raw_pnl=None,
+                     shadow_sign=None, sleeve_contradicts=None, contradicts_reason=None)
             lost_bad: List[str] = []
             if not pending_legs:
-                # The shadow's pairwise drops and lost-evidence counts (one
-                # implementation), plus each side's trades without an entry time.
-                pb = _paired_book(rs, recs[ctl], cal_days)
-                se, k = _week_cluster_se(pb["d"], wk)
-                sums = (pd.Series(pb["d"], dtype=float).groupby(pd.Series(wk, dtype=object)).sum()
-                        if pb["d"] else pd.Series(dtype=float))
-                share_x = _lost_share(pb["lost_arm"], pb["divergent_arm"], no_time[arm])
-                share_a = _lost_share(pb["lost_control"], pb["divergent_control"], no_time[ctl])
-                x.update(sleeve_d=float(sum(pb["d"])), sleeve_d_se=se, weeks=k,
-                         nonzero_weeks=int((sums.abs() > _ZERO_CLUSTER_TOL).sum()),
-                         leg_days_dropped=pb["leg_days_dropped"],
-                         divergent_legs=pb["divergent_arm"] + pb["divergent_control"]
-                         + no_time[arm] + no_time[ctl],
-                         lost_evidence_share_arm=share_x, lost_evidence_share_control=share_a)
-                lost_bad = [f"{a} {sh:.1%}" for a, sh in ((arm, share_x), (ctl, share_a))
-                            if sh is not None and sh > SLEEVE_MAX_LOST_EVIDENCE_SHARE]
+                sp = _sleeve_pair(rs, recs[ctl], cal_days, wk, untimed[arm], untimed[ctl])
+                se, k = _week_cluster_se(sp["d"], wk)
+                x.update(sleeve_d=float(sum(sp["d"])), sleeve_d_se=se, weeks=k,
+                         nonzero_weeks=sp["nonzero_weeks"], leg_days_dropped=sp["leg_days_dropped"],
+                         divergent_legs=sp["divergent_arm"] + sp["divergent_control"],
+                         dropped_symbols=sp["dropped_symbols"],
+                         lost_evidence_share_arm=sp["lost_share_arm"],
+                         lost_evidence_share_control=sp["lost_share_control"],
+                         lost_weight_share_arm=sp["lost_weight_share_arm"],
+                         lost_weight_share_control=sp["lost_weight_share_control"],
+                         dropped_raw_pnl=sp["dropped_raw"], dropped_legs_with_raw_pnl=sp["dropped_with_raw"],
+                         dropped_legs_without_raw_pnl=sp["dropped_without_raw"])
+                for who, side in ((arm, "arm"), (ctl, "control")):
+                    cnt, wsh = sp[f"lost_share_{side}"], sp[f"lost_weight_share_{side}"]
+                    if cnt is None:
+                        continue  # no divergent leg on that side: nothing to lose
+                    if cnt > SLEEVE_MAX_LOST_EVIDENCE_SHARE:
+                        lost_bad.append(f"{who} {cnt:.1%} of divergent legs")
+                    if wsh is None and cnt > 0:
+                        lost_bad.append(f"{who} weight share unmeasured (a lost leg's notional is unknown)")
+                    elif wsh is not None and wsh > SLEEVE_MAX_LOST_EVIDENCE_SHARE:
+                        lost_bad.append(f"{who} {wsh:.1%} of divergent notional")
             reason = None
             if not frozen_shadow:
                 reason = "shadow read not frozen: progress only"
@@ -1828,8 +1979,8 @@ def build_sleeve_read(
                     reason = "sleeve legs pending a stored close"
                 elif lost_bad:
                     reason = (f"lost evidence: more than {SLEEVE_MAX_LOST_EVIDENCE_SHARE:.0%} of the divergent "
-                              "sleeve legs unmeasured, missing a close or without an entry time: arm(s) "
-                              + ", ".join(lost_bad))
+                              "sleeve legs (by count or notional) unmeasured, missing a close or without an "
+                              "entry time: " + "; ".join(lost_bad))
                 elif x["sleeve_d_se"] is None:
                     reason = f"fewer than 2 book weeks ({x['weeks']})"
                 elif x["nonzero_weeks"] < SLEEVE_MIN_DIVERGENT_WEEKS:
@@ -1842,8 +1993,16 @@ def build_sleeve_read(
                 elif x["shadow_sign"] == 0:
                     reason = "shadow mean D is 0"
                 else:
-                    x["sleeve_contradicts"] = bool(
-                        x["shadow_sign"] * x["sleeve_d"] < -SLEEVE_CONTRADICT_SE * x["sleeve_d_se"])
+                    got = _contradicts(x["shadow_sign"], x["sleeve_d"], x["sleeve_d_se"])
+                    # Dropped legs are not random (a delisting loses, an
+                    # acquisition gains): when adding back the dropped legs'
+                    # raw realized P&L would flip the answer, give none.
+                    alt = x["sleeve_d"] + x["dropped_raw_pnl"]
+                    if x["dropped_legs_with_raw_pnl"] and _contradicts(x["shadow_sign"], alt, x["sleeve_d_se"]) != got:
+                        reason = (f"dropped legs could flip it: adding their raw realized P&L "
+                                  f"({x['dropped_raw_pnl']:+.4%}) moves sleeve_d to {alt:+.4%}")
+                    else:
+                        x["sleeve_contradicts"] = got
             x["contradicts_reason"] = reason
         arms[arm] = x
     block["arms"] = arms
