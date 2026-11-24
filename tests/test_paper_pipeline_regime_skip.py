@@ -194,7 +194,6 @@ def test_kill_switch_held_buy_trades_on_paper_only_with_skip_on(monkeypatch, tmp
     assert [(o.symbol, o.qty) for o in broker.submitted] == [("AGNC", pytest.approx(200.0))]
     assert gate.skips == [_REGIME_CHECKS]
 
-    monkeypatch.undo()
     broker, gate = _run(monkeypatch, _held_buy_df(), macro=macro, skip_on=False, tmp_path=tmp_path)
     assert broker.submitted == []  # HOLD stays HOLD; nothing reaches the gate
     assert gate.skips == []
@@ -211,7 +210,6 @@ def test_real_macro_check_blocks_a_buy_with_skip_off_not_on(monkeypatch, tmp_pat
     assert gate.skips == [frozenset()]
     assert [r.check_name for r in gate.results[0] if not r.passed] == ["macro_kill_switch"]
 
-    monkeypatch.undo()
     monkeypatch.setattr(main_orchestrator.settings, "HMM_REGIME_GATE_MODE", "block", raising=False)
     broker, _ = _run(monkeypatch, df, macro=macro, skip_on=True, tmp_path=tmp_path)
     assert [o.symbol for o in broker.submitted] == ["AGNC"]
@@ -228,7 +226,6 @@ def test_real_hmm_check_blocks_a_buy_with_skip_off_not_on(monkeypatch, tmp_path)
     assert broker.submitted == []
     assert [r.check_name for r in gate.results[0] if not r.passed] == ["hmm_regime"]
 
-    monkeypatch.undo()
     monkeypatch.setattr(main_orchestrator.settings, "HMM_REGIME_GATE_MODE", "block", raising=False)
     broker, _ = _run(monkeypatch, df, macro=macro, skip_on=True, tmp_path=tmp_path)
     assert [o.symbol for o in broker.submitted] == ["AGNC"]
@@ -469,8 +466,7 @@ def test_paper_regime_veto_withholds_what_arm_f_measured(monkeypatch, tmp_path, 
     broker, gate = _run(monkeypatch, df, macro=_macro(**macro_kw), skip_on=skip_on, tmp_path=tmp_path)
     assert broker.submitted == [] and gate.skips == []  # withheld before the risk gate
     if skip_on:
-        monkeypatch.undo()
-        monkeypatch.setattr(s, "HMM_REGIME_GATE_MODE", "size_down", raising=False)
+        monkeypatch.setattr(s, "PAPER_PIPELINE_REGIME_VETO_ENABLED", False, raising=False)
         broker, _ = _run(monkeypatch, df, macro=_macro(**macro_kw), skip_on=True, tmp_path=tmp_path)
         assert [o.symbol for o in broker.submitted] == ["AGNC"]
 
