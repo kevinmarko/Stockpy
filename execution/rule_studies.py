@@ -47,6 +47,8 @@ STATUS_CLOSED = "closed"
 
 PAUSE_CONTROL_UNAVAILABLE = "control_setting_unavailable"
 PAUSE_CONTROL_MISMATCH = "control_setting_changed"
+PAUSE_ENTRY_CONTROL_MISMATCH = "entry_control_changed"
+PAUSE_ENTRY_CONTROL_UNAVAILABLE = "entry_control_unavailable"
 
 _CONTROL_TOL = 1e-9
 
@@ -264,8 +266,10 @@ def pause_reason(study: RuleStudy, settings_obj: Any = None) -> Optional[str]:
     """Why the study opens no NEW legs right now, or None when it may.
 
     Paused when the live control setting is missing, non-finite, <= 0 or
-    differs from arm A's registered value. Fails closed (paused) on any read
-    error. Existing legs keep running either way.
+    differs from arm A's registered value; for an entry study also while any
+    live entry rule or the regime handling differs from arm A's profile
+    (:func:`_entry_pause_reason`). Fails closed (paused) on any read error.
+    Existing legs keep running either way.
     """
     try:
         if settings_obj is None:
@@ -281,9 +285,58 @@ def pause_reason(study: RuleStudy, settings_obj: Any = None) -> Optional[str]:
                 f"{PAUSE_CONTROL_MISMATCH}:{study.control_setting}={live} "
                 f"!= arm {study.control_arm} {study.control_value}"
             )
+        if study.kind == KIND_ENTRY:
+            return _entry_pause_reason(study, settings_obj)
         return None
     except Exception:  # noqa: BLE001 -- fail closed
         return PAUSE_CONTROL_UNAVAILABLE
+
+
+def _entry_pause_reason(study: RuleStudy, settings_obj: Any) -> Optional[str]:
+    """Entry-study half of :func:`pause_reason`: the live paper entry rules
+    must equal arm A's profile, or arm A is not a faithful control and pairs
+    opened under a different live rule would not be comparable.
+
+    Checks, in order: each ``ENTRY_CONTROL_SETTINGS`` field against arm A's
+    profile (``None`` in the profile matches a live ``None`` or 0 = off), then
+    the regime handling (arm A ``regime_veto=False`` needs
+    ``PAPER_PIPELINE_SKIP_REGIME_GATES`` on and ``HMM_REGIME_GATE_MODE ==
+    "size_down"``; ``regime_veto=True`` needs the regime gates not skipped).
+    A missing or non-numeric setting is "unavailable" (fail closed).
+    """
+    prof = study.entry_profiles.get(study.control_arm)
+    if prof is None:
+        return PAUSE_ENTRY_CONTROL_UNAVAILABLE
+    for field_name, attr in ENTRY_CONTROL_SETTINGS:
+        if not hasattr(settings_obj, field_name):
+            return f"{PAUSE_ENTRY_CONTROL_UNAVAILABLE}:{field_name}"
+        raw = getattr(settings_obj, field_name)
+        want = getattr(prof, attr)
+        if raw is not None and (isinstance(raw, bool) or not isinstance(raw, (int, float))):
+            return f"{PAUSE_ENTRY_CONTROL_UNAVAILABLE}:{field_name}"
+        if raw is not None and not math.isfinite(float(raw)):
+            return f"{PAUSE_ENTRY_CONTROL_UNAVAILABLE}:{field_name}"
+        if want is None:
+            if raw is None or abs(float(raw)) <= _CONTROL_TOL:
+                continue
+            return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:{field_name}={raw} != arm {study.control_arm} off"
+        if raw is None:
+            return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:{field_name}=off != arm {study.control_arm} {want}"
+        if abs(float(raw) - float(want)) > _CONTROL_TOL:
+            return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:{field_name}={raw} != arm {study.control_arm} {want}"
+    skip = getattr(settings_obj, "PAPER_PIPELINE_SKIP_REGIME_GATES", None)
+    mode = getattr(settings_obj, "HMM_REGIME_GATE_MODE", None)
+    if not isinstance(skip, bool):
+        return f"{PAUSE_ENTRY_CONTROL_UNAVAILABLE}:PAPER_PIPELINE_SKIP_REGIME_GATES"
+    if prof.regime_veto:
+        if skip:
+            return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:PAPER_PIPELINE_SKIP_REGIME_GATES=True != arm {study.control_arm} veto"
+    else:
+        if not skip:
+            return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:PAPER_PIPELINE_SKIP_REGIME_GATES=False != arm {study.control_arm} no veto"
+        if mode != "size_down":
+            return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:HMM_REGIME_GATE_MODE={mode!r} != size_down"
+    return None
 
 
 def is_paused(study: RuleStudy, settings_obj: Any = None) -> bool:

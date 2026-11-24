@@ -70,10 +70,13 @@ FRAME_COLUMNS = [
     "sector", "signal", "outcome", "reason", "detail", "rule_value", "threshold",
     "kelly_target", "effective_weight", "regime_multiplier", "sizing_source", "decision_price", "price_source", "fill_price",
     "roc_20", "rule_runup", "rule_earnings", "rule_cooldown", "rule_caps",
+    "rule_regime", "hmm_risk_on_probability",
     *FWD_COLUMNS, *SPY_COLUMNS, "fill_status", "filled_at", "written_at",
 ]
 # Nullable REAL columns added after the table first shipped; migrated on init.
-_ADDED_REAL_COLUMNS = ("effective_weight", "regime_multiplier")
+_ADDED_REAL_COLUMNS = ("effective_weight", "regime_multiplier", "hmm_risk_on_probability")
+# Nullable VARCHAR columns added the same way (name -> SQL type).
+_ADDED_STRING_COLUMNS = {"rule_regime": "VARCHAR(64)"}
 PENDING_COLUMNS = ["id", "trading_date", "symbol", "decision_price", "outcome", *FWD_COLUMNS, *SPY_COLUMNS]
 
 
@@ -108,6 +111,8 @@ class EntryDecisionRow(Base):
     rule_earnings = Column(String(64), nullable=True)
     rule_cooldown = Column(String(64), nullable=True)
     rule_caps = Column(String(64), nullable=True)
+    rule_regime = Column(String(64), nullable=True)  # regime veto verdict (S3 arm F)
+    hmm_risk_on_probability = Column(Float, nullable=True)  # HMM P(risk-on) the cycle sized with
     fwd_ret_5d = Column(Float, nullable=True)
     fwd_ret_10d = Column(Float, nullable=True)
     fwd_ret_20d = Column(Float, nullable=True)
@@ -266,12 +271,15 @@ class EntryDecisionStore:
         have = self._table_columns()
         if have is None:
             return
-        missing = [c for c in _ADDED_REAL_COLUMNS if c not in have]
+        wanted = {**{c: "REAL" for c in _ADDED_REAL_COLUMNS}, **_ADDED_STRING_COLUMNS}
+        missing = [c for c in wanted if c not in have]
         if not missing:
             return
         with self.engine.begin() as conn:
             for col in missing:
-                conn.execute(text(f"ALTER TABLE {EntryDecisionRow.__tablename__} ADD COLUMN {col} REAL"))
+                conn.execute(text(
+                    f"ALTER TABLE {EntryDecisionRow.__tablename__} ADD COLUMN {col} {wanted[col]}"
+                ))
         logger.info("EntryDecisionStore: added columns %s to entry_decisions.", missing)
 
     # -- writes ---------------------------------------------------------------
@@ -318,6 +326,8 @@ class EntryDecisionStore:
                     rule_earnings=_clip(d.rule_earnings, 64),
                     rule_cooldown=_clip(d.rule_cooldown, 64),
                     rule_caps=_clip(d.rule_caps, 64),
+                    rule_regime=_clip(d.rule_regime, 64),
+                    hmm_risk_on_probability=_finite(d.hmm_risk_on_probability),
                     written_at=now,
                 ))
             session.add_all(new)
@@ -356,7 +366,7 @@ class EntryDecisionStore:
             )
 
     # -- reads ----------------------------------------------------------------
-    def _frame(self, q_builder, columns: List[str]) -> pd.DataFrame:
+    def _frame(self, q_builder, columns: List[str], strict: bool = False) -> pd.DataFrame:
         try:
             session = self.Session()
             try:
@@ -365,6 +375,8 @@ class EntryDecisionStore:
                 session.close()
         except Exception as exc:  # noqa: BLE001 -- dead-letter read
             logger.warning("EntryDecisionStore read failed: %s", exc)
+            if strict:
+                raise
             return pd.DataFrame(columns=columns)
         if not rows:
             return pd.DataFrame(columns=columns)
@@ -386,7 +398,11 @@ class EntryDecisionStore:
         self,
         since_trading_date: Optional[str] = None,
         strategy_id: Optional[str] = "main_pipeline",
+        strict: bool = False,
     ) -> pd.DataFrame:
+        """Decision rows. A DB error returns an empty frame unless ``strict``,
+        which re-raises so a reader (the rule-study report) can tell an
+        unreadable log from an empty one."""
         def _q(session):
             q = session.query(*self._select(FRAME_COLUMNS))
             if since_trading_date is not None:
@@ -395,7 +411,7 @@ class EntryDecisionStore:
                 q = q.filter(EntryDecisionRow.strategy_id == strategy_id)
             return q.order_by(EntryDecisionRow.id).all()
 
-        return self._frame(_q, FRAME_COLUMNS)
+        return self._frame(_q, FRAME_COLUMNS, strict=strict)
 
     def pending_fills(self) -> pd.DataFrame:
         """Rows whose fill_status is NULL or "pending" (not yet final), every

@@ -301,3 +301,79 @@ def test_pending_fills_takes_no_horizon_argument(tmp_path):
 
     st = _store(tmp_path)
     assert list(inspect.signature(st.pending_fills).parameters) == []
+
+
+def test_rule_regime_and_hmm_probability_round_trip(tmp_path):
+    st = _store(tmp_path)
+    r = _rec()
+    r.record(_taken("a", rule_regime="hmm_regime", hmm_risk_on_probability=0.31))
+    r.record(_taken("b", rule_regime=None, hmm_risk_on_probability=float("nan")))
+    r.record(_skipped("c", rule_regime="unavailable", hmm_risk_on_probability=None))
+    r.record(_taken("d", hmm_risk_on_probability=float("inf")))
+    st.write_cycle(r)
+    df = st.read_frame().set_index("symbol")
+    assert "rule_regime" in FRAME_COLUMNS and "hmm_risk_on_probability" in FRAME_COLUMNS
+    assert df.loc["A", "rule_regime"] == "hmm_regime" and df.loc["A", "hmm_risk_on_probability"] == pytest.approx(0.31)
+    assert df.loc["C", "rule_regime"] == "unavailable"
+    for sym in ("B", "C", "D"):  # NaN / None / inf -> NULL, never 0
+        assert pd.isna(df.loc[sym, "hmm_risk_on_probability"]), sym
+    assert pd.isna(df.loc["B", "rule_regime"]) and pd.isna(df.loc["D", "rule_regime"])
+
+
+def test_rule_regime_is_clipped_and_recorder_keywords(tmp_path):
+    st = _store(tmp_path)
+    r = _rec()
+    r.record(symbol="x", outcome=OUTCOME_TAKEN, reason=REASON_SUBMITTED, rule_regime="r" * 200,
+             hmm_risk_on_probability=0.5)
+    st.write_cycle(r)
+    row = st.read_frame().iloc[0]
+    assert len(row.rule_regime) == 64 and row.hmm_risk_on_probability == pytest.approx(0.5)
+
+
+def test_new_columns_migrate_onto_an_existing_table(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "pre_s3.db"
+    con = sqlite3.connect(path)
+    # the table as it stood before S3: effective_weight/regime_multiplier present, the two new columns absent
+    con.execute(
+        "CREATE TABLE entry_decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, cycle_id VARCHAR(64) NOT NULL, "
+        "decided_at DATETIME NOT NULL, trading_date VARCHAR(10), symbol VARCHAR(32), strategy_id VARCHAR(64), "
+        "sector VARCHAR(64), signal VARCHAR(32), outcome VARCHAR(16) NOT NULL, reason VARCHAR(96) NOT NULL, "
+        "detail VARCHAR(256), rule_value FLOAT, threshold FLOAT, kelly_target FLOAT, effective_weight FLOAT, "
+        "regime_multiplier FLOAT, sizing_source VARCHAR(16), "
+        "decision_price FLOAT, price_source VARCHAR(32), fill_price FLOAT, roc_20 FLOAT, rule_runup VARCHAR(64), "
+        "rule_earnings VARCHAR(64), rule_cooldown VARCHAR(64), rule_caps VARCHAR(64), fwd_ret_5d FLOAT, "
+        "fwd_ret_10d FLOAT, fwd_ret_20d FLOAT, spy_ret_5d FLOAT, spy_ret_10d FLOAT, spy_ret_20d FLOAT, "
+        "fill_status VARCHAR(32), filled_at DATETIME, written_at DATETIME NOT NULL, "
+        "CONSTRAINT uq_entry_decisions_cycle_symbol UNIQUE (cycle_id, symbol, strategy_id))")
+    con.execute("INSERT INTO entry_decisions (cycle_id, decided_at, trading_date, symbol, strategy_id, outcome, "
+                "reason, written_at) VALUES ('old', '2026-11-20 15:00:00', '2026-11-20', 'OLD', "
+                "'main_pipeline', 'taken', 'submitted', '2026-11-20 15:00:00')")
+    con.commit()
+    con.close()
+    url = f"sqlite:///{path}"
+    ro = EntryDecisionStore(url, readonly=True).read_frame()  # unmigrated read-only: new columns read as NULL
+    assert list(ro.columns) == FRAME_COLUMNS and pd.isna(ro.iloc[0].rule_regime)
+    st = EntryDecisionStore(url)
+    EntryDecisionStore(url)  # idempotent second init
+    con = sqlite3.connect(path)
+    cols = [r[1] for r in con.execute("PRAGMA table_info(entry_decisions)")]
+    con.close()
+    assert cols.count("rule_regime") == 1 and cols.count("hmm_risk_on_probability") == 1
+    r = _rec()
+    r.record(_taken("new", rule_regime="macro_kill_switch", hmm_risk_on_probability=0.9))
+    st.write_cycle(r)
+    df = st.read_frame().set_index("symbol")
+    assert pd.isna(df.loc["OLD", "rule_regime"]) and pd.isna(df.loc["OLD", "hmm_risk_on_probability"])
+    assert df.loc["NEW", "rule_regime"] == "macro_kill_switch"
+    assert df.loc["NEW", "hmm_risk_on_probability"] == pytest.approx(0.9)
+
+
+def test_read_frame_strict_raises_where_lenient_returns_empty(tmp_path):
+    st = EntryDecisionStore(f"sqlite:///{tmp_path / 'never_created.db'}", readonly=True)
+    assert st.read_frame().empty  # lenient: honest empty frame
+    with pytest.raises(Exception):
+        st.read_frame(strict=True)  # strict: the unreadable log is distinguishable from an empty one
+    ok = _store(tmp_path, name="ok.db")
+    assert ok.read_frame(strict=True).empty

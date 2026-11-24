@@ -82,3 +82,143 @@ def test_rule_study_settings_ship_on():
     # shipped defaults stay ON (default-value policy).
     assert Settings.model_fields["RULE_STUDIES_ENABLED"].default is True
     assert Settings.model_fields["RULE_STUDY_MAX_UNIVERSE_SYMBOLS"].default == 25
+
+
+# -- S3 (kind="entry") ---------------------------------------------------------
+
+def _live(**over):
+    base = dict(
+        PAPER_PIPELINE_ATR_STOP_MULTIPLE=2.5,
+        PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=3,
+        PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR=2,
+        PAPER_PIPELINE_MAX_RUNUP_20D=0.10,
+        HMM_BEAR_MIN_SIZE_MULTIPLIER=0.25,
+        PAPER_PIPELINE_SKIP_REGIME_GATES=True,
+        HMM_REGIME_GATE_MODE="size_down",
+    )
+    base.update(over)
+    return SimpleNamespace(**base)
+
+
+def _s3():
+    return rs.get_study("s3_entry_rules")
+
+
+def test_s3_registered_values():
+    s3 = _s3()
+    assert s3.kind == rs.KIND_ENTRY and s3.treatment_arms == ("B", "C", "D", "E", "F")
+    assert (s3.planned_days, s3.min_divergent_days, s3.one_sided_alpha) == (60, 40, 0.05)
+    assert s3.entry_profiles["A"] == rs.EntryArmProfile(3, 2, 0.10, 0.25, False)
+
+
+def test_s3_not_paused_when_live_equals_arm_a():
+    assert rs.pause_reason(_s3(), _live()) is None
+
+
+def test_s3_shipped_defaults_equal_arm_a():
+    live = SimpleNamespace(**{
+        f: Settings.model_fields[f].default
+        for f in (
+            "PAPER_PIPELINE_ATR_STOP_MULTIPLE", "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY",
+            "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", "PAPER_PIPELINE_MAX_RUNUP_20D",
+            "HMM_BEAR_MIN_SIZE_MULTIPLIER", "PAPER_PIPELINE_SKIP_REGIME_GATES", "HMM_REGIME_GATE_MODE",
+        )
+    })
+    assert rs.pause_reason(_s3(), live) is None
+
+
+@pytest.mark.parametrize("field,value", [
+    ("PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", 4),
+    ("PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", 0),  # live off != arm A's 3
+    ("PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", 3),
+    ("PAPER_PIPELINE_MAX_RUNUP_20D", 0.20),
+    ("PAPER_PIPELINE_MAX_RUNUP_20D", 0.0),
+    ("HMM_BEAR_MIN_SIZE_MULTIPLIER", 0.5),
+    ("PAPER_PIPELINE_SKIP_REGIME_GATES", False),
+    ("HMM_REGIME_GATE_MODE", "block"),
+    ("PAPER_PIPELINE_ATR_STOP_MULTIPLE", 2.0),
+])
+def test_s3_paused_when_a_live_entry_rule_differs(field, value):
+    reason = rs.pause_reason(_s3(), _live(**{field: value}))
+    assert reason is not None and reason.startswith(
+        (rs.PAUSE_ENTRY_CONTROL_MISMATCH, rs.PAUSE_CONTROL_MISMATCH))
+    assert rs.is_paused(_s3(), _live(**{field: value}))
+
+
+@pytest.mark.parametrize("field", [
+    "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR",
+    "PAPER_PIPELINE_MAX_RUNUP_20D", "HMM_BEAR_MIN_SIZE_MULTIPLIER", "PAPER_PIPELINE_SKIP_REGIME_GATES",
+])
+def test_s3_paused_when_a_setting_is_missing_or_bad(field):
+    live = _live()
+    delattr(live, field)
+    assert rs.pause_reason(_s3(), live).startswith(rs.PAUSE_ENTRY_CONTROL_UNAVAILABLE)
+    if field != "PAPER_PIPELINE_SKIP_REGIME_GATES":
+        assert rs.is_paused(_s3(), _live(**{field: "x"}))
+        assert rs.is_paused(_s3(), _live(**{field: float("nan")}))
+        assert rs.is_paused(_s3(), _live(**{field: True}))
+    assert rs.is_paused(_s3(), _live(PAPER_PIPELINE_SKIP_REGIME_GATES=None))
+
+
+def test_s3_none_in_profile_matches_live_zero_or_none():
+    base = _s3()
+    prof = dict(base.entry_profiles)
+    prof["A"] = rs.EntryArmProfile(None, 2, 0.10, 0.25, False)
+    st = replace(base, entry_profiles=prof)
+    assert rs.pause_reason(st, _live(PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=0)) is None
+    assert rs.pause_reason(st, _live(PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=None)) is None
+    assert rs.is_paused(st, _live(PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=3))
+
+
+def test_s3_regime_veto_control_needs_gates_not_skipped():
+    base = _s3()
+    prof = dict(base.entry_profiles)
+    prof["A"] = rs.EntryArmProfile(3, 2, 0.10, 0.25, True)
+    st = replace(base, entry_profiles=prof)
+    assert rs.pause_reason(st, _live(PAPER_PIPELINE_SKIP_REGIME_GATES=False)) is None
+    assert rs.is_paused(st, _live(PAPER_PIPELINE_SKIP_REGIME_GATES=True))
+
+
+def test_exit_study_pause_ignores_entry_settings():
+    # S2 behavior is unchanged: only the ATR multiple matters.
+    s2 = rs.get_study("s2_atr_stop")
+    assert rs.pause_reason(s2, SimpleNamespace(PAPER_PIPELINE_ATR_STOP_MULTIPLE=2.5)) is None
+
+
+def _bad_entry_study(**changes):
+    return replace(_s3(), **changes)
+
+
+def test_validate_entry_study_rules():
+    base = _s3()
+    rs.validate_registry((base,))
+    prof = dict(base.entry_profiles)
+    with pytest.raises(ValueError, match="cover exactly"):
+        rs.validate_registry((_bad_entry_study(entry_profiles={k: v for k, v in prof.items() if k != "F"}),))
+    with pytest.raises(ValueError, match="share one exit rule"):
+        rs.validate_registry((_bad_entry_study(arms={**dict(base.arms), "B": 2.0}),))
+    with pytest.raises(ValueError, match="planned_days"):
+        rs.validate_registry((_bad_entry_study(planned_days=None),))
+    with pytest.raises(ValueError, match="planned_days"):
+        rs.validate_registry((_bad_entry_study(min_divergent_days=0),))
+    for bad in (0, -1, 2.5, True):
+        with pytest.raises(ValueError, match="caps"):
+            rs.validate_registry((_bad_entry_study(
+                entry_profiles={**prof, "B": rs.EntryArmProfile(bad, 2, 0.1, 0.25, False)}),))
+    for bad in (0.0, -0.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="max_runup_20d"):
+            rs.validate_registry((_bad_entry_study(
+                entry_profiles={**prof, "C": rs.EntryArmProfile(3, 2, bad, 0.25, False)}),))
+    for bad in (-0.1, 1.5, float("nan")):
+        with pytest.raises(ValueError, match="regime_size_floor"):
+            rs.validate_registry((_bad_entry_study(
+                entry_profiles={**prof, "D": rs.EntryArmProfile(3, 2, 0.1, bad, False)}),))
+    with pytest.raises(ValueError, match="regime_veto"):
+        rs.validate_registry((_bad_entry_study(
+            entry_profiles={**prof, "F": rs.EntryArmProfile(3, 2, 0.1, 0.25, 1)}),))
+
+
+def test_entry_profiles_only_for_entry_studies():
+    s2 = rs.get_study("s2_atr_stop")
+    with pytest.raises(ValueError, match="entry_profiles only apply"):
+        rs.validate_registry((replace(s2, entry_profiles={"A": rs.EntryArmProfile(3, 2, 0.1, 0.25, False)}),))
