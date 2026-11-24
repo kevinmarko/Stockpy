@@ -48,6 +48,15 @@ SECTOR = "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR"
 
 @pytest.fixture(autouse=True)
 def env(monkeypatch, tmp_path):
+    # A rollback deletes the override and the daemon's refresh restores the
+    # .env/default baseline; the reverted-behaviour checks assume that
+    # baseline is the shipped 2.5 stop / sector cap 2.
+    from settings import Settings
+
+    fresh = Settings()
+    if (abs(float(fresh.PAPER_PIPELINE_ATR_STOP_MULTIPLE) - 2.5) > 1e-9
+            or int(fresh.PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR) != 2):
+        pytest.skip("a local .env overrides the ATR stop or the sector cap baseline")
     out = tmp_path / "output"
     (out / "rule_studies").mkdir(parents=True)
     monkeypatch.setattr(settings, "OUTPUT_DIR", out)
