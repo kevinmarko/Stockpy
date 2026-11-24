@@ -1606,7 +1606,7 @@ def test_open_positions_pay_their_entry_fees_and_the_model_exit_cost():
 
 @pytest.mark.parametrize("shadow_mean, expected", [
     (0.002, False),    # sleeve agrees with the shadow
-    (-0.002, True),    # sleeve on the other side, far beyond one SE
+    (-0.002, True),    # sleeve on the other side, far beyond SLEEVE_CONTRADICT_SE
     (0.0, None),       # no shadow direction
     (None, None),      # shadow D unmeasured
 ])
@@ -1619,16 +1619,22 @@ def test_sleeve_contradicts_truth_table(shadow_mean, expected):
     assert blk["pending"] is None and blk["status"] == rpt.SLEEVE_STATUS_PROGRESS  # ready to freeze
 
 
-def test_contradicts_needs_more_than_one_se():
-    # B's edge is noise around zero: a small negative sum inside one SE is not a contradiction.
+@pytest.mark.parametrize("loss, expected", [
+    (-0.0100, False),  # sleeve D ~ -0.43 SE: inside SLEEVE_CONTRADICT_SE, not a contradiction
+    (-0.0105, True),   # ~ -0.87 SE: beyond 0.5 SE (was inside the old 1.0 SE)
+])
+def test_contradicts_needs_more_than_contradict_se(loss, expected):
+    # B's edge is noise around zero; only a sum beyond SLEEVE_CONTRADICT_SE contradicts.
+    assert rpt.SLEEVE_CONTRADICT_SE == 0.5
     rows = []
     for i, d in enumerate(DAYS):
         rows.append(_closed_row("A", f"S{i}", d, 100.0, 100.0, qty=10.0))
         rows.append(_closed_row("B", f"S{i}", d, 100.0, 100.0, qty=10.0))
-        rows.append(_closed_row("B", f"X{i}", d, 100.0, 100.0 * (1 + (0.01 if i % 2 else -0.0105)), qty=10.0))
+        rows.append(_closed_row("B", f"X{i}", d, 100.0, 100.0 * (1 + (0.01 if i % 2 else loss)), qty=10.0))
     b = _sleeve_read(_sleeve_legs(rows), _frozen_shadow({"B": 0.001}))["arms"]["B"]
     assert b["sleeve_d"] < 0 and abs(b["sleeve_d"]) < b["sleeve_d_se"]
-    assert b["sleeve_contradicts"] is False
+    assert (abs(b["sleeve_d"]) > rpt.SLEEVE_CONTRADICT_SE * b["sleeve_d_se"]) is expected
+    assert b["sleeve_contradicts"] is expected
 
 
 @pytest.mark.parametrize("shadow_mean", [0.003, -0.003, 0.0, None])
@@ -1637,6 +1643,493 @@ def test_identical_arms_never_contradict(shadow_mean):
     c = blk["arms"]["C"]  # C's sleeve traded exactly A's trades
     assert c["sleeve_d"] == 0.0 and c["sleeve_contradicts"] is not True
     assert c["sleeve_contradicts"] in (False, None)
+
+
+def _short_row(arm, sym, day, exit_=95.0, qty=10.0):
+    return _closed_row(arm, sym, day, 100.0, exit_, qty=qty, side="SELL")
+
+
+def _untimed_row(arm, sym, day):
+    return dict(_closed_row(arm, sym, day, 100.0, 101.0, qty=10.0), entry_ts=None)
+
+
+def _nopnl_row(arm, sym, day, qty=10.0):
+    """A closed sleeve trade with no realized P&L: never measurable, and the
+    add-back cannot account for it (lost evidence that counts in the guard)."""
+    return dict(_closed_row(arm, sym, day, 100.0, 100.0, qty=qty), realized_pnl=None)
+
+
+def _noisy_b(days=DAYS, b_extra=0.01, fill=0.0001):
+    """_winning_b with B filling A's shared names slightly off (a different
+    weight on every shared key: fill notional over the cash)."""
+    rows = []
+    for i, d in enumerate(days):
+        rows.append(_closed_row("A", f"S{i}", d, 100.0, 100.0, qty=10.0))
+        rows.append(_closed_row("B", f"S{i}", d, 100.0 * (1 + fill), 100.0, qty=10.0))
+        rows.append(_closed_row("B", f"X{i}", d, 100.0, 100.0 * (1 + b_extra + 0.002 * ((i % 3) - 1)), qty=10.0))
+    return rows
+
+
+def test_one_short_among_measured_legs_is_dropped_pairwise_not_a_dead_arm():
+    """One never-measurable sleeve leg (a short) no longer removes the check
+    from its arm: its key leaves both books and it counts as lost evidence."""
+    shadow = _frozen_shadow({"B": -0.002})
+    base = _sleeve_read(_sleeve_legs(_winning_b()), shadow)["arms"]["B"]
+    assert base["sleeve_contradicts"] is True and base["lost_evidence_share"] == 0.0
+    assert base["legs_measured"] == base["legs_total"] == base["legs"]
+    blk = _sleeve_read(_sleeve_legs(_winning_b() + [_short_row("B", "SHRT", DAYS[5])]), shadow)
+    b = blk["arms"]["B"]
+    assert b["legs_unmeasured"] == 1 and b["legs"] == base["legs"] + 1
+    assert b["legs_measured"] == base["legs_measured"] and b["legs_total"] == base["legs_total"] + 1
+    assert b["unmeasured_reason"] == "arm B: 1 sleeve legs unmeasured"  # informational only
+    assert b["lost_evidence_share_arm"] == pytest.approx(1 / 44)  # 1 of B's 44 divergent legs
+    assert b["lost_evidence_share"] == pytest.approx(1 / 44) and b["legs_lost"] == 1  # pooled (A has none)
+    assert b["legs_lost_unaccounted"] == 0 and b["unaccounted_share"] == 0.0  # the add-back booked its P&L
+    assert b["lost_evidence_share_control"] is None
+    assert b["sleeve_contradicts"] is True and b["contradicts_reason"] is None
+    assert b["sleeve_d"] == base["sleeve_d"] and b["sleeve_d_se"] == base["sleeve_d_se"]
+    assert b["book_total"] == base["book_total"]
+    # The short's realized P&L (-5% x 0.2) is the add-back, never market-adjusted.
+    assert b["dropped_raw_pnl"] == pytest.approx(-0.01) and b["addback_unadjusted"] == 1
+    assert b["sleeve_d_with_dropped"] == pytest.approx(base["sleeve_d"] - 0.01)
+    assert b["contradicts_fired"] == "both"
+    assert blk["pending"] is None and blk["max_lost_evidence_share"] == rpt.SLEEVE_MAX_LOST_EVIDENCE_SHARE
+    # The short's (symbol, entry session) key leaves BOTH books: A's measured
+    # leg on that key (a +5% winner) no longer moves D ...
+    a_leg = _closed_row("A", "SHRT", DAYS[5], 100.0, 105.0, qty=10.0)
+    both = _sleeve_read(_sleeve_legs(_winning_b() + [_short_row("B", "SHRT", DAYS[5]), a_leg]), shadow)
+    assert both["arms"]["B"]["sleeve_d"] == base["sleeve_d"]
+    assert both["arms"]["A"]["book_total"] == pytest.approx(0.2 * 0.05)  # A's own book keeps it
+    # ... while without the short it is A's leg alone and D falls by its return.
+    only_a = _sleeve_read(_sleeve_legs(_winning_b() + [a_leg]), shadow)["arms"]["B"]
+    assert only_a["sleeve_d"] == pytest.approx(base["sleeve_d"] - 0.2 * 0.05)
+    # Both sides hold the key, so neither leg is divergent (a weight difference
+    # on a shared key is fill noise); its P&L still enters the add-back, X - A.
+    for qty in (10.0, 20.0):
+        a_q = _closed_row("A", "SHRT", DAYS[5], 100.0, 105.0, qty=qty)
+        b = _sleeve_read(_sleeve_legs(_winning_b() + [_short_row("B", "SHRT", DAYS[5]), a_q]), shadow)["arms"]["B"]
+        assert b["sleeve_d"] == base["sleeve_d"] and b["legs_lost"] == 0
+        assert b["lost_evidence_share"] == pytest.approx(0.0) and b["sleeve_contradicts"] is True
+        assert b["dropped_raw_pnl"] == pytest.approx(-0.05 * 0.2 - 0.05 * qty * 100.0 / CASH)
+        assert b["addback_legs"] == 2 and b["addback_unadjusted"] == 1  # A's long is adjusted (flat SPY)
+    # One lost A-only leg: pooled 1 of 44 divergent legs, measured on the rest.
+    b = _sleeve_read(_sleeve_legs(_winning_b() + [_short_row("A", "ASHT", DAYS[5])]), shadow)["arms"]["B"]
+    assert b["lost_evidence_share_control"] == 1.0 and b["lost_evidence_share"] == pytest.approx(1 / 44)
+    assert b["sleeve_contradicts"] is True
+
+
+@pytest.mark.parametrize("n_short, blocked", [(4, False), (5, True)])
+def test_pooled_lost_evidence_share_above_ten_percent_withholds_contradicts(n_short, blocked):
+    # The sleeve agrees with the shadow (no contradiction): only then may lost
+    # evidence withhold the read, turning that False into None.
+    rows = _winning_b() + [_nopnl_row("B", f"SH{i}", DAYS[i]) for i in range(n_short)]
+    blk = _sleeve_read(_sleeve_legs(rows), _frozen_shadow({"B": 0.002}))
+    b = blk["arms"]["B"]
+    share = n_short / (43 + n_short)  # 4/47 = 8.5%, 5/48 = 10.4%
+    assert b["unaccounted_share"] == pytest.approx(share) and b["unaccounted_weight_share"] == pytest.approx(share)
+    assert b["legs_lost"] == b["legs_lost_unaccounted"] == n_short and b["dropped_open_legs"] == n_short
+    assert b["sleeve_d"] is not None  # measured on the surviving legs
+    text = rpt.format_report(dict(_e_report(_entry_legs()), sleeves=blk))
+    assert (f"[lost evidence {n_short} legs ({n_short} not accounted for: {share:.1%} of divergent legs / "
+            f"{share:.1%} of notional); all lost: {share:.1%} / {share:.1%}") in text
+    assert "left out of the book (dropped pairwise): arm B:" in text
+    if blocked:
+        assert b["sleeve_contradicts"] is None and b["contradicts_reason"].startswith("lost evidence")
+        assert "10.4% of divergent legs" in b["contradicts_reason"]
+    else:
+        assert b["sleeve_contradicts"] is False and b["contradicts_reason"] is None
+
+
+def test_lost_evidence_never_turns_a_contradiction_into_none():
+    """W1: a book that contradicts the shadow stays True however much
+    evidence is lost; the lost-evidence guard can only withhold a False."""
+    rows = _winning_b() + [_nopnl_row("B", f"SH{i}", DAYS[i]) for i in range(8)]  # 8/51 = 15.7% lost
+    b = _sleeve_read(_sleeve_legs(rows), _frozen_shadow({"B": -0.002}))["arms"]["B"]
+    assert b["unaccounted_share"] == pytest.approx(8 / 51) and b["legs_lost_unaccounted"] == 8
+    assert b["sleeve_contradicts"] is True and b["contradicts_fired"] == "book"
+    assert b["contradicts_reason"] is None
+    # The same lost evidence with a book that agrees: None, with the reason.
+    b = _sleeve_read(_sleeve_legs(rows), _frozen_shadow({"B": 0.002}))["arms"]["B"]
+    assert b["sleeve_contradicts"] is None and b["contradicts_reason"].startswith("lost evidence")
+
+
+def test_lost_legs_the_add_back_accounts_for_do_not_withhold_the_read():
+    """Five dropped shorts with a realized P&L: 10.4% of the divergent legs
+    are lost, but the add-back books every one, so none counts in the guard."""
+    rows = _winning_b() + [_short_row("B", f"SH{i}", DAYS[i], exit_=100.0) for i in range(5)]
+    b = _sleeve_read(_sleeve_legs(rows), _frozen_shadow({"B": -0.002}))["arms"]["B"]
+    assert b["legs_lost"] == 5 and b["lost_evidence_share"] == pytest.approx(5 / 48)
+    assert b["legs_lost_unaccounted"] == 0 and b["unaccounted_share"] == 0.0 and b["addback_legs"] == 5
+    assert b["sleeve_contradicts"] is True and b["contradicts_reason"] is None
+
+
+def _winning_b_on(extra_days):
+    """_winning_b with B's extra (divergent) legs only on ``extra_days``."""
+    keep = {f"X{DAYS.index(d)}" for d in extra_days}
+    return [r for r in _winning_b() if not r["symbol"].startswith("X") or r["symbol"] in keep]
+
+
+def test_lost_evidence_needs_at_least_two_lost_legs():
+    """B has 8 divergent legs (one every sixth session) and agrees with the
+    shadow. One unaccounted A leg (1 of 9 = 11.1%) never withholds the read;
+    two (2 of 10 = 20%) do."""
+    shadow = _frozen_shadow({"B": 0.002})
+    rows = _winning_b_on(DAYS[::6])
+    one = _sleeve_read(_sleeve_legs(rows + [_nopnl_row("A", "AS0", DAYS[1])]), shadow)["arms"]["B"]
+    assert one["legs_lost_unaccounted"] == 1 and one["unaccounted_share"] == pytest.approx(1 / 9)
+    assert one["sleeve_contradicts"] is False
+    two = _sleeve_read(_sleeve_legs(rows + [_nopnl_row("A", f"AS{i}", DAYS[i]) for i in (1, 2)]),
+                       shadow)["arms"]["B"]
+    assert two["legs_lost_unaccounted"] == 2 and two["sleeve_contradicts"] is None
+    assert two["contradicts_reason"].startswith("lost evidence")
+
+
+def test_a_trade_without_entry_time_is_lost_evidence_of_its_arm():
+    shadow = _frozen_shadow({"B": -0.002, "C": -0.002})
+    base = _sleeve_read(_sleeve_legs(_winning_b()), shadow)["arms"]["B"]
+    b = _sleeve_read(_sleeve_legs(_winning_b() + [_untimed_row("B", "NT", DAYS[3])]), shadow)["arms"]["B"]
+    assert b["legs_without_entry_time"] == 1 and b["legs"] == base["legs"]  # never placed on a day
+    assert b["legs_total"] == base["legs_total"] + 1
+    assert b["lost_evidence_share_arm"] == pytest.approx(1 / 44)  # numerator AND denominator
+    assert b["sleeve_contradicts"] is True and b["sleeve_d"] == base["sleeve_d"]
+    assert b["dropped_raw_pnl"] == pytest.approx(0.01 * 0.2) and b["addback_unadjusted"] == 1  # no session
+    assert "1 sleeve trades without an entry time" in b["unmeasured_reason"]
+    # Five untimed trades with a realized P&L: lost, but accounted for by the add-back.
+    rows = _winning_b() + [_untimed_row("B", f"NT{i}", DAYS[i]) for i in range(5)]
+    b = _sleeve_read(_sleeve_legs(rows), shadow)["arms"]["B"]
+    assert b["lost_evidence_share"] == pytest.approx(5 / 48) and b["legs_lost_unaccounted"] == 0
+    assert b["sleeve_contradicts"] is True
+    # Five untimed trades without one: unaccounted, 10.4% > 10% (a book that agrees: None).
+    rows = _winning_b() + [dict(_untimed_row("B", f"NT{i}", DAYS[i]), realized_pnl=None) for i in range(5)]
+    b = _sleeve_read(_sleeve_legs(rows), _frozen_shadow({"B": 0.002}))["arms"]["B"]
+    assert b["unaccounted_share"] == pytest.approx(5 / 48) and b["sleeve_contradicts"] is None
+    # A's untimed trade is lost evidence in every pair (pooled with the arm's legs).
+    blk = _sleeve_read(_sleeve_legs(_winning_b() + [_untimed_row("A", "NTA", DAYS[3])]), shadow)
+    assert blk["arms"]["B"]["lost_evidence_share"] == pytest.approx(1 / 44)
+    assert blk["arms"]["B"]["sleeve_contradicts"] is True
+    assert blk["arms"]["C"]["lost_evidence_share_control"] == 1.0 and blk["arms"]["C"]["legs_lost"] == 1
+
+
+def test_sleeve_divergence_is_by_key_not_by_fill_noise_weight():
+    """Shared names filled at slightly different prices are not divergent in
+    the sleeve read, so they never pad the lost-share denominator."""
+    shadow = _frozen_shadow({"B": -0.002})
+    b = _sleeve_read(_sleeve_legs(_noisy_b()), shadow)["arms"]["B"]
+    assert b["divergent_legs"] == 43  # B's X legs only, not 43 + 2 x 43 weight-mismatched S legs
+    # Under the shadow's (key, weight) rule the 5 shorts would be 5/134 = 3.7%;
+    # by key they are 5 of 48 divergent legs: 10.4% > 10%.
+    rows = _noisy_b() + [_nopnl_row("B", f"SH{i}", DAYS[i]) for i in range(5)]
+    b = _sleeve_read(_sleeve_legs(rows), _frozen_shadow({"B": 0.002}))["arms"]["B"]
+    assert b["unaccounted_share"] == pytest.approx(5 / 48) and b["sleeve_contradicts"] is None
+
+
+def test_fill_noise_alone_is_not_a_divergent_week():
+    """B holds exactly A's names at slightly different fills: D is non-zero
+    every week, but no leg diverges by key, so there are no divergent weeks."""
+    rows = []
+    for i, d in enumerate(DAYS):
+        rows.append(_closed_row("A", f"S{i}", d, 100.0, 101.0, qty=10.0))
+        rows.append(_closed_row("B", f"S{i}", d, 100.05, 101.0 + 0.3 * ((i % 3) - 1), qty=10.0))
+    b = _sleeve_read(_sleeve_legs(rows), _frozen_shadow({"B": -0.002}))["arms"]["B"]
+    assert abs(b["sleeve_d"]) > 0 and b["weeks"] == 10 and b["divergent_legs"] == 0
+    assert b["nonzero_weeks"] == 0 and b["sleeve_contradicts"] is None
+    assert "too few divergent sleeve weeks" in b["contradicts_reason"]
+
+
+def test_an_untimed_trade_drops_its_symbol_from_both_books_and_divergent_sets():
+    shadow = _frozen_shadow({"B": -0.002})
+    base = _sleeve_read(_sleeve_legs(_winning_b()), shadow)["arms"]["B"]
+    a_q = _closed_row("A", "Q", DAYS[2], 100.0, 110.0, qty=10.0)  # A's twin of B's untimed Q
+    b = _sleeve_read(_sleeve_legs(_winning_b() + [a_q, _untimed_row("B", "Q", DAYS[2])]), shadow)["arms"]["B"]
+    assert b["dropped_symbols"] == ["Q"]
+    assert b["sleeve_d"] == base["sleeve_d"]  # A's +10% Q leg left A's book in this pair
+    # A's dropped Q leaves A's divergent set (neither numerator nor denominator);
+    # B's untimed trade stays lost on B's side.
+    assert b["lost_evidence_share_control"] is None
+    assert b["lost_evidence_share_arm"] == pytest.approx(1 / 44) and b["legs_lost"] == 1
+    # Add-back: B's untimed Q (+1% x 0.2, raw) minus A's dropped Q (+10% x 0.2, flat SPY).
+    assert b["dropped_raw_pnl"] == pytest.approx(0.002 - 0.02)
+    assert b["sleeve_contradicts"] is True and b["contradicts_fired"] == "both"
+    # No twin on the other side: nothing is dropped, only the untimed trade counts.
+    b = _sleeve_read(_sleeve_legs(_winning_b() + [_untimed_row("B", "NT", DAYS[2])]), shadow)["arms"]["B"]
+    assert b["dropped_symbols"] == [] and b["sleeve_contradicts"] is True
+
+
+def test_dropped_notional_share_above_ten_percent_withholds_contradicts():
+    shadow = _frozen_shadow({"B": 0.002})  # a book that agrees: lost evidence may withhold it
+    big = _nopnl_row("B", "BIG", DAYS[4], qty=100.0)
+    # One big lost leg: 18.9% of the divergent notional, but a single lost leg.
+    b = _sleeve_read(_sleeve_legs(_winning_b() + [big]), shadow)["arms"]["B"]
+    assert b["unaccounted_weight_share"] == pytest.approx(10000.0 / 53000.0) and b["sleeve_contradicts"] is False
+    # Two lost legs: 2 of 45 legs (4.4%) but 11000 of 54000 notional (20.4%).
+    small = _nopnl_row("B", "SML", DAYS[5])
+    b = _sleeve_read(_sleeve_legs(_winning_b() + [big, small]), shadow)["arms"]["B"]
+    assert b["unaccounted_share"] == pytest.approx(2 / 45)
+    assert b["unaccounted_weight_share"] == pytest.approx(11000.0 / 54000.0)
+    assert b["sleeve_contradicts"] is None and "20.4% of divergent notional" in b["contradicts_reason"]
+
+
+def test_unknown_divergent_notional_withholds_instead_of_passing():
+    """W4: two lost legs whose notional is unknown (no quantity): the count
+    share is only 2 of 45, but the notional guard cannot pass silently."""
+    unk = [dict(_closed_row("B", f"UNK{i}", DAYS[3 + i], 100.0, 100.0, qty=10.0), qty=None) for i in range(2)]
+    b = _sleeve_read(_sleeve_legs(_winning_b() + unk), _frozen_shadow({"B": 0.002}))["arms"]["B"]
+    assert b["unaccounted_share"] == pytest.approx(2 / 45) and b["unaccounted_weight_share"] is None
+    assert b["divergent_notional_unknown"] is True
+    assert b["sleeve_contradicts"] is None and "divergent notional unknown" in b["contradicts_reason"]
+    # It still never withholds a contradiction.
+    b = _sleeve_read(_sleeve_legs(_winning_b() + unk), _frozen_shadow({"B": -0.002}))["arms"]["B"]
+    assert b["sleeve_contradicts"] is True
+
+
+def test_an_untimed_trade_realized_after_the_pin_is_not_added_back():
+    """W5: an untimed closed trade that exits after the last book session is
+    realized after the pin: no add-back, a dropped leg without a realized P&L."""
+    late = dict(_untimed_row("B", "LATE", DAYS[3]), exit_ts=_utc(ENT_TODAY, "15:00"))
+    b = _sleeve_read(_sleeve_legs(_winning_b() + [late]), _frozen_shadow({"B": 0.002}))["arms"]["B"]
+    assert b["legs_without_entry_time"] == 1 and b["dropped_open_legs"] == 1
+    assert b["dropped_raw_pnl"] is None and b["addback_legs"] == 0 and b["legs_lost_unaccounted"] == 1
+
+
+def test_a_shared_key_with_a_leg_the_add_back_cannot_use_adds_nothing():
+    """W3: B's short and A's trade without a net return share (SHK, session):
+    the key is dropped from both books, adds nothing, and both legs are
+    unaccounted (numerator and denominator)."""
+    rows = _winning_b() + [_short_row("B", "SHK", DAYS[5]), _nopnl_row("A", "SHK", DAYS[5])]
+    b = _sleeve_read(_sleeve_legs(rows), _frozen_shadow({"B": 0.002}))["arms"]["B"]
+    assert b["shared_key_legs_unaccounted"] == 2 and b["legs_lost_unaccounted"] == 2
+    assert b["unaccounted_share"] == pytest.approx(2 / 45)
+    assert b["dropped_raw_pnl"] is None and b["addback_legs"] == 0  # B's short P&L is not added alone
+    # Both legs realized: the key adds back both, X minus A.
+    a_ok = _closed_row("A", "SHK", DAYS[5], 100.0, 105.0, qty=10.0)
+    b = _sleeve_read(_sleeve_legs(_winning_b() + [_short_row("B", "SHK", DAYS[5]), a_ok]),
+                     _frozen_shadow({"B": 0.002}))["arms"]["B"]
+    assert b["shared_key_legs_unaccounted"] == 0 and b["addback_legs"] == 2
+    assert b["dropped_raw_pnl"] == pytest.approx(-0.05 * 0.2 - 0.05 * 0.2)
+
+
+def test_an_open_delisted_arm_only_loser_vetoes_through_a_stale_mark():
+    """W2: B's open HLT (never sold) is dropped from the pair (A holds an
+    untimed HLT trade). Its last stored close after entry (the last book
+    session: a stored bar, not a halt) shows -60%: the stale mark adds it back
+    and the sleeve contradicts a positive shadow."""
+    opens = {_sid("B"): [{"symbol": "HLT", "qty": 10.0, "avg_entry_price": 100.0}]}
+    ets = {(_sid("B"), "HLT"): _utc(DAYS[3], "10:00")}
+    closes = {"HLT": pd.Series([100.0] * (len(DAYS) - 4) + [40.0], index=pd.to_datetime(DAYS[3:]))}
+    shadow = _frozen_shadow({"B": 0.002})
+    base = _sleeve_read(_sleeve_legs(_winning_b()), shadow)["arms"]["B"]
+    assert base["sleeve_contradicts"] is False
+    legs = _sleeve_legs(_winning_b() + [_untimed_row("A", "HLT", DAYS[2])], opens=opens, entry_ts=ets,
+                        fees={(_sid("B"), "HLT"): 0.0})
+    b = _sleeve_read(legs, shadow, leg_closes=closes)["arms"]["B"]
+    assert b["dropped_symbols"] == ["HLT"] and b["addback_stale_marks"] == 1 and b["addback_worst_case"] == 0
+    assert b["dropped_raw_pnl"] == pytest.approx(0.2 * (40.0 / 100.0 - 1.0) - 0.01 * 0.2)  # minus A's +1%
+    assert b["sleeve_contradicts"] is True and b["contradicts_fired"] == "with_dropped"
+
+
+@pytest.mark.parametrize("shadow_mean", [0.002, -0.002])
+def test_a_halted_open_loser_takes_the_worst_case(shadow_mean):
+    """B's open HAL (never sold) has bars near its entry price that stop 5
+    completed sessions before the pin (more than CLOSE_PENDING_GRACE_SESSIONS:
+    the runner's row_lost rule). A halted name's value is unknown, so it takes
+    the worst case toward a contradiction, as with no close at all."""
+    assert rpt.CLOSE_PENDING_GRACE_SESSIONS == 3
+    opens = {_sid("B"): [{"symbol": "HAL", "qty": 10.0, "avg_entry_price": 100.0}]}
+    ets = {(_sid("B"), "HAL"): _utc(DAYS[10], "10:00")}
+    closes = {"HAL": pd.Series(100.5, index=pd.to_datetime(DAYS[10:-5]))}  # last bar DAYS[-6]
+    legs = _sleeve_legs(_winning_b(), opens=opens, entry_ts=ets, fees={(_sid("B"), "HAL"): 0.0})
+    shadow = _frozen_shadow({"B": shadow_mean})
+    blk = _sleeve_read(legs, shadow, leg_closes=closes)
+    assert blk["pending"] is None  # 5 sessions old: a gap, not a pending close
+    b = blk["arms"]["B"]
+    assert b["addback_worst_case"] == 1 and b["addback_worst_case_stale_close"] == 1
+    assert b["addback_stale_marks"] == 0 and b["legs_lost_unaccounted"] == 0
+    if shadow_mean > 0:
+        assert b["sleeve_d_with_dropped"] == pytest.approx(b["sleeve_d"] - 0.2)
+        assert b["sleeve_contradicts"] is True and b["contradicts_fired"] == "with_dropped"
+    else:
+        assert b["sleeve_d_with_dropped"] == pytest.approx(b["sleeve_d"])  # nothing against a negative shadow
+        assert b["sleeve_contradicts"] is True and b["contradicts_fired"] == "both"
+
+
+@pytest.mark.parametrize("shadow_mean", [0.002, -0.002])
+def test_an_open_loser_with_no_close_after_entry_takes_the_worst_case(shadow_mean):
+    """W2: B's open NBR has no stored close at all: its worst case toward a
+    contradiction (-w on the arm side against a positive shadow; nothing
+    against a negative one) can only add a veto."""
+    opens = {_sid("B"): [{"symbol": "NBR", "qty": 10.0, "avg_entry_price": 100.0}]}
+    ets = {(_sid("B"), "NBR"): _utc(DAYS[3], "10:00")}
+    legs = _sleeve_legs(_winning_b(), opens=opens, entry_ts=ets, fees={(_sid("B"), "NBR"): 0.0})
+    shadow = _frozen_shadow({"B": shadow_mean})
+    base = _sleeve_read(_sleeve_legs(_winning_b()), shadow)["arms"]["B"]
+    b = _sleeve_read(legs, shadow)["arms"]["B"]
+    assert b["addback_worst_case"] == 1 and b["legs_lost_unaccounted"] == 0 and b["dropped_raw_pnl"] is None
+    assert b["addback_worst_case_stale_close"] == 0
+    if shadow_mean > 0:
+        assert base["sleeve_contradicts"] is False
+        assert b["sleeve_d_with_dropped"] == pytest.approx(b["sleeve_d"] - 0.2)
+        assert b["sleeve_contradicts"] is True and b["contradicts_fired"] == "with_dropped"
+    else:
+        assert b["sleeve_d_with_dropped"] == pytest.approx(b["sleeve_d"])  # the worst case adds nothing here
+        assert b["sleeve_contradicts"] is True and base["sleeve_contradicts"] is True
+
+
+@pytest.mark.parametrize("shadow_mean, fired", [(0.002, "with_dropped"), (-0.002, "book")])
+def test_dropped_legs_pnl_can_only_add_a_contradiction(shadow_mean, fired):
+    """Hidden evidence leans toward the control: the sleeve contradicts when
+    the book OR the book with the dropped legs' P&L added back does; the
+    add-back never withholds the verdict (never None)."""
+    shadow = _frozen_shadow({"B": shadow_mean})
+    base = _sleeve_read(_sleeve_legs(_winning_b()), shadow)["arms"]["B"]
+    bust = _short_row("B", "BUST", DAYS[4], exit_=55.0)  # a dropped short that lost 45%
+    b = _sleeve_read(_sleeve_legs(_winning_b() + [bust]), shadow)["arms"]["B"]
+    assert b["sleeve_d"] == base["sleeve_d"] > 0
+    assert b["dropped_raw_pnl"] == pytest.approx(-0.45 * 0.2)
+    assert b["sleeve_d_with_dropped"] == pytest.approx(base["sleeve_d"] - 0.09) and b["sleeve_d_with_dropped"] < 0
+    assert b["sleeve_contradicts"] is True and b["contradicts_fired"] == fired and b["contradicts_reason"] is None
+    # The base agrees with a positive shadow; a negative one is contradicted on the book.
+    assert base["sleeve_contradicts"] is (shadow_mean < 0)
+
+
+def test_a_delisted_loser_adds_back_its_lost_leg_days():
+    """A divergent long whose bars stop mid-hold (a delisting) and that closed
+    at -50%: the book keeps only its stored days; the add-back is its
+    realized P&L, market-adjusted, minus what the book kept."""
+    shadow = _frozen_shadow({"B": 0.002})
+    base = _sleeve_read(_sleeve_legs(_winning_b()), shadow)["arms"]["B"]
+    dls = _closed_row("B", "DLS", DAYS[2], 100.0, 50.0, qty=10.0, exit_day=DAYS[8])
+    closes = {"DLS": pd.Series(100.0, index=pd.to_datetime(DAYS[:5]))}  # no bar after DAYS[4]
+    b = _sleeve_read(_sleeve_legs(_winning_b() + [dls]), shadow, leg_closes=closes)["arms"]["B"]
+    assert b["legs_lost"] == 1 and b["leg_days_dropped"] >= 4 and b["legs_unmeasured"] == 0
+    assert b["sleeve_d"] == pytest.approx(base["sleeve_d"])  # its stored days were flat
+    assert b["dropped_raw_pnl"] == pytest.approx(-0.5 * 0.2) and b["addback_unadjusted"] == 0
+    assert b["sleeve_contradicts"] is True and b["contradicts_fired"] == "with_dropped"
+
+
+def test_the_add_back_is_market_adjusted_with_the_book_beta():
+    """A dropped long that only rode the market (+1% a day SPY, beta 1) adds
+    back ~0, not its raw +5.1%."""
+    spy_days = rpt.session_days(date(2026, 9, 1), date(2027, 6, 1))
+    spy = pd.Series([100.0 * 1.01 ** k for k in range(len(spy_days))], index=pd.to_datetime(spy_days))
+    px = 100.0 * 1.01 ** 5
+    mkt = _closed_row("B", "MKT", DAYS[10], 100.0, px, qty=10.0, exit_day=DAYS[14])
+    rows = _winning_b() + [mkt, _untimed_row("A", "MKT", DAYS[10])]  # A's untimed twin drops B's MKT
+    b = _sleeve_read(_sleeve_legs(rows), _frozen_shadow({"B": 0.002}), benchmark=spy)["arms"]["B"]
+    assert b["dropped_symbols"] == ["MKT"]
+    raw_b = (px / 100.0 - 1.0) * 0.2
+    assert b["dropped_raw_pnl"] == pytest.approx(raw_b - 0.2 * 1.0 * 0.05 - 0.01 * 0.2)  # minus A's raw +1%
+    assert b["addback_legs"] == 2 and b["addback_unadjusted"] == 1  # A's untimed trade has no session
+
+
+def test_no_dropped_pnl_is_none_never_zero_and_open_drops_are_counted():
+    shadow = _frozen_shadow({"B": -0.002})
+    b = _sleeve_read(_sleeve_legs(_winning_b()), shadow)["arms"]["B"]
+    assert b["dropped_raw_pnl"] is None and b["sleeve_d_with_dropped"] is None and b["addback_legs"] == 0
+    assert b["sleeve_contradicts"] is True and b["contradicts_fired"] == "book"
+    opens = {_sid("B"): [{"symbol": "OSH", "qty": -5.0, "avg_entry_price": 100.0}]}  # a short position
+    legs = _sleeve_legs(_winning_b(), opens=opens, entry_ts={(_sid("B"), "OSH"): _utc(DAYS[3], "10:00")})
+    b = _sleeve_read(legs, shadow)["arms"]["B"]
+    assert b["legs_unmeasured"] == 1 and b["dropped_open_legs"] == 1
+    assert b["dropped_raw_pnl"] is None and b["sleeve_contradicts"] is True
+
+
+def test_a_spy_gap_drops_leg_days_not_whole_sleeve_legs():
+    """On the sleeve path a session without a SPY return drops those leg-days
+    from every leg, never a whole leg as lost evidence."""
+    spy = _flat_spy()
+    spy = spy[spy.index.date != DAYS[10]]
+    b = _sleeve_read(_sleeve_legs(_winning_b()), _frozen_shadow({"B": -0.002}), benchmark=spy)["arms"]["B"]
+    assert b["leg_days_dropped"] > 0 and b["legs_lost"] == 0 and b["lost_evidence_share"] == 0.0
+    assert b["sleeve_contradicts"] is True
+
+
+def test_voided_sleeve_entries_are_not_sleeve_read_legs():
+    shadow = _frozen_shadow({"B": -0.002})
+    base = _sleeve_read(_sleeve_legs(_winning_b()), shadow)["arms"]["B"]
+    opens = {_sid("B"): [{"symbol": "OPN", "qty": 10.0, "avg_entry_price": 100.0}]}
+    ets = {(_sid("B"), "OPN"): _utc(DAYS[6], "10:00")}
+    rows = _winning_b() + [_short_row("B", "SHV", DAYS[7])]
+    legs = _sleeve_legs(rows, opens=opens, entry_ts=ets, fees={(_sid("B"), "OPN"): 0.0})
+    void = [(ENT.study_id, "B", "opn", DAYS[6]), (ENT.study_id, "B", "SHV", DAYS[7].isoformat()),
+            (ENT.study_id, "C", "SHV", DAYS[7].isoformat())]  # another arm's key voids nothing in B
+    b = _sleeve_read(legs, shadow, voided_entries=void)["arms"]["B"]
+    assert b["legs_voided"] == 2 and b["legs"] == base["legs"]  # the open position and the short
+    assert b["legs_unmeasured"] == 0 and b["legs_without_entry_time"] == 0
+    assert b["lost_evidence_share"] == 0.0 and b["dropped_raw_pnl"] is None
+    assert b["sleeve_d"] == base["sleeve_d"] and b["sleeve_contradicts"] is True
+    # Unvoided, the short is lost evidence and the open position is booked.
+    b = _sleeve_read(legs, shadow, leg_closes={"OPN": _flat_spy(price=100.0)})["arms"]["B"]
+    assert b["legs_voided"] == 0 and b["legs"] == base["legs"] + 2 and b["legs_unmeasured"] == 1
+
+
+def test_the_registered_void_list_drives_the_sleeve_read_by_default():
+    """By default the sleeve read uses execution.rule_arm_voids: a voided
+    entry's open position and its sell (close_reason VOIDED_CLOSE_REASON,
+    whatever its entry time) are not sleeve-read legs."""
+    from execution.rule_arm_voids import VOIDED_CLOSE_REASON, is_voided_entry
+
+    assert is_voided_entry("s3_entry_rules", "C", "cboe", "2026-11-24")
+    assert not is_voided_entry("s3_entry_rules", "A", "CBOE", "2026-11-24")
+    shadow = _frozen_shadow({"C": -0.002})
+    base = _sleeve_read(_sleeve_legs(_winning_b()), shadow)["arms"]["C"]
+    opens = {_sid("C"): [{"symbol": "CBOE", "qty": 2.0, "avg_entry_price": 365.62}]}
+    ets = {(_sid("C"), "CBOE"): _utc(date(2026, 11, 24), "10:00")}
+    sold = dict(_closed_row("C", "RNR", DAYS[3], 250.0, 251.0, qty=2.0), close_reason=VOIDED_CLOSE_REASON)
+    sold_untimed = dict(sold, symbol="CVX", entry_ts=None)
+    legs = _sleeve_legs(_winning_b() + [sold, sold_untimed], opens=opens, entry_ts=ets,
+                        fees={(_sid("C"), "CBOE"): 0.0})
+    c = _sleeve_read(legs, shadow)["arms"]["C"]
+    assert c["legs_voided"] == 3 and c["legs"] == base["legs"]
+    assert c["legs_without_entry_time"] == 0 and c["legs_unmeasured"] == 0
+    assert c["divergent_legs"] == base["divergent_legs"] and c["sleeve_d"] == base["sleeve_d"]
+    # The same sell without the void reason is an ordinary (divergent) C leg.
+    plain = dict(sold, close_reason="signal_sell")
+    c = _sleeve_read(_sleeve_legs(_winning_b() + [plain]), shadow)["arms"]["C"]
+    assert c["legs_voided"] == 0 and c["legs"] == base["legs"] + 1
+
+
+def test_a_same_session_rebuy_after_the_void_cutoff_is_a_normal_sleeve_leg():
+    """C re-buys CBOE at 21:30 UTC on 2026-11-24 (16:30 ET, after the
+    voided pre-fix entry's 21:00 UTC cutoff): an ordinary sleeve-read leg."""
+    from execution.rule_arm_voids import is_voided_entry
+
+    assert not is_voided_entry("s3_entry_rules", "C", "CBOE", "2026-11-24", entry_ts="2026-11-24T21:30:00")
+    assert is_voided_entry("s3_entry_rules", "C", "CBOE", "2026-11-24", entry_ts="2026-11-24T15:00:00")
+    # A study whose read starts on 2026-11-24, so that session is a read session.
+    study = replace(ENT, start_date=date(2026, 11, 24))
+    day = date(2026, 11, 24)
+    pre = {_sid("C"): [{"symbol": "CBOE", "qty": 2.0, "avg_entry_price": 365.62}]}
+
+    def read(ts):
+        legs = rpt.sleeve_legs_from_rows(study, [], pre, {(_sid("C"), "CBOE"): ts}, {(_sid("C"), "CBOE"): 0.0})
+        return rpt.build_sleeve_read(study, None, ENT_TODAY, sleeve_legs=legs, observed_sessions=[day],
+                                     benchmark=_flat_spy(), leg_closes={"CBOE": _flat_spy(price=365.62)},
+                                     capacity=[], sleeve_cash=CASH)["arms"]["C"]
+
+    early = read("2026-11-24T15:00:00")  # 10:00 ET: the voided pre-fix entry
+    assert early["legs_voided"] == 1 and early["legs"] == 0
+    late = read("2026-11-24T21:30:00")  # the re-buy after the cutoff: booked
+    assert late["legs_voided"] == 0 and late["legs"] == 1 and late["legs_measured"] == 1
+
+
+def test_paired_book_counts_back_the_shadow_shares_and_the_shadow_read_is_unchanged():
+    """The sleeve read reuses _paired_book; the shadow read's output keys and
+    shares are unchanged, and shadow legs never carry sleeve entry fees."""
+    legs = _entry_legs()
+    assert rpt.SLEEVE_ENTRY_FEES_KEY not in legs.columns
+    lost = (legs["arm"] == "B") & legs["symbol"].isin([f"X{i}" for i in range(0, len(DAYS), 3)])
+    legs.loc[lost, ["status", "net_ret"]] = ["row_lost", None]
+    rep = _e_report(legs)
+    b = rep["results"]["B"]
+    assert b["lost_evidence_share_arm"] == pytest.approx(15 / 43) and b["lost_evidence_share_control"] is None
+    for k in ("lost_arm", "lost_control", "divergent_arm", "divergent_control"):
+        assert k not in b  # the new counts stay internal to the pair
+    pb = rpt._paired_book(
+        [{"key": ("X", DAYS[0]), "sym": "X", "wkey": 0.1, "beta": 1.0, "beta_fallback": False,
+          "book": {"values": {}, "span": [], "dropped": set(), "spy_dropped": set(), "unmeasured": "short",
+                   "mtm": False, "pending": False}}], [], [DAYS[0]])
+    assert (pb["lost_arm"], pb["divergent_arm"], pb["lost_share_arm"]) == (1, 1, 1.0)
+    assert (pb["lost_control"], pb["divergent_control"], pb["lost_share_control"]) == (0, 0, None)
 
 
 def test_capacity_bound_or_unknown_capacity_is_none():
@@ -1928,7 +2421,8 @@ def test_cli_prints_the_sleeve_section():
 # -- the market-move simulation -----------------------------------------------------
 
 def _sleeve_sim(n_trials, seed, *, edge, market=0.05, fill_sd=0.001, miss=0.0, raw_too=False,
-                shadow_bias=0.0, path_miss=False, positive_shadow_only=None):
+                shadow_bias=0.0, path_miss=False, positive_shadow_only=None, bad_share=0.0,
+                delist=False, with_none=False):
     """Seeded sleeve-vs-shadow simulation through the real books. Each trial:
     SPY moves +-``market`` over the read (sign random), names with beta ~
     N(1.2, 0.3) and 2%/day idio (zero expected simple excess return, plus
@@ -1952,7 +2446,17 @@ def _sleeve_sim(n_trials, seed, *, edge, market=0.05, fill_sd=0.001, miss=0.0, r
     when ``positive_shadow_only`` (default: whenever there is an edge or a
     bias, i.e. only ADOPT-like shadows). Returns (share of trials with
     sleeve_contradicts True, share where the old raw-P&L sign disagreed with
-    the shadow, trials counted)."""
+    the shadow, trials counted).
+
+    ``bad_share``: each sleeve trade is, with that probability, made
+    never-measurable (booked as a short) or untimed (no entry time), half and
+    half. ``delist``: B's first extra leg is a delisting-style loser: its bars
+    stop two sessions after entry and it closes at half its entry price (in
+    the shadow and the sleeve). ``delist="open"``: the same loser is never
+    sold (a halted name: the broker rejects its stale quotes), so the sleeve
+    holds it as an open position past the pin; ``"open_crash"``: also its last
+    stored bar is already at half its entry price. ``with_none``: also return the share of
+    counted trials whose sleeve_contradicts is None."""
     import numpy as np
 
     if positive_shadow_only is None:
@@ -1970,14 +2474,17 @@ def _sleeve_sim(n_trials, seed, *, edge, market=0.05, fill_sd=0.001, miss=0.0, r
         return _stored_closes(cal, today, c)
 
     rng = np.random.default_rng(seed)
-    contra = raw_dis = counted = 0
+    contra = raw_dis = counted = n_none = 0
     for _ in range(n_trials):
         sgn = 1.0 if rng.random() < 0.5 else -1.0
         mkt = rng.normal(0.0, 0.01, T)
         mkt[i0:i0 + 30] += sgn * market / 30.0
         spy = stored(100.0 * np.exp(np.cumsum(mkt - 0.5 * 0.01 ** 2)))
         closes, shadow_rows, sleeve_rows = {}, [], []
+        opens, open_ets, open_fees = {}, {}, {}
+        delist_sym = [None]
         b_extra_closed = []  # (exit index, realized pnl) of B's extra sleeve legs
+        delisted = [not delist]  # True once the trial's delisted loser exists
 
         def name(extra):
             sym = f"S{len(closes)}"
@@ -2000,6 +2507,17 @@ def _sleeve_sim(n_trials, seed, *, edge, market=0.05, fill_sd=0.001, miss=0.0, r
                     p0 = c[e - 1] * np.exp(rng.random() * lr[e])
                     px = c[j - 1] * np.exp(rng.random() * lr[j])
                     s0 = p0 * (1.0 - shadow_bias) if extra else p0
+                    if extra and not delisted[0]:
+                        delisted[0] = True
+                        delist_sym[0] = sym
+                        px = 0.5 * p0
+                        s0 = p0 * (1.0 - shadow_bias)
+                        sc = closes[sym]
+                        sc.closes = {t: v for t, v in sc.closes.items() if t <= cal[e + 2]}
+                        if delist == "open_crash":
+                            sc.closes[cal[e + 2]] = 0.5 * p0
+                        sc.dates = sorted(sc.closes)
+                        sc.last = sc.dates[-1]
                     _g, net = leg_returns(s0, px, qty=1.0)
                     for arm in arms:
                         shadow_rows.append({"study_id": study.study_id, "arm": arm, "symbol": sym,
@@ -2013,8 +2531,16 @@ def _sleeve_sim(n_trials, seed, *, edge, market=0.05, fill_sd=0.001, miss=0.0, r
                             continue
                         f0, fx = p0 * np.exp(rng.normal(0, fill_sd)), px * np.exp(rng.normal(0, fill_sd))
                         qty = 0.02 * CASH / f0
+                        if delist in ("open", "open_crash") and sym == delist_sym[0]:
+                            sid = _sid(arm, study)  # never sold: an open position past the pin
+                            opens.setdefault(sid, []).append({"symbol": sym, "qty": qty, "avg_entry_price": f0})
+                            open_ets[(sid, sym)] = _utc(cal[e], "10:00")
+                            open_fees[(sid, sym)] = 0.0005 * f0 * qty
+                            continue
                         r = _closed_row(arm, sym, cal[e], f0, fx, qty=qty, fees=0.0005 * f0 * qty,
                                         exit_day=cal[j])
+                        if bad_share and rng.random() < bad_share:
+                            r = dict(r, entry_ts=None) if rng.random() < 0.5 else dict(r, side="SELL")
                         sleeve_rows.append(r)
                         if extra:
                             b_extra_closed.append((j, r["realized_pnl"]))
@@ -2030,7 +2556,8 @@ def _sleeve_sim(n_trials, seed, *, edge, market=0.05, fill_sd=0.001, miss=0.0, r
                   "book": {"calendar_window": [cal_days[0].isoformat(), cal_days[-1].isoformat()]},
                   "results": {"B": {"mean_d": mean_d}}}
         blk = rpt.build_sleeve_read(study, shadow, today,
-                                    sleeve_legs=rpt.sleeve_legs_from_rows(study, sleeve_rows, {}, {}, {}),
+                                    sleeve_legs=rpt.sleeve_legs_from_rows(study, sleeve_rows, opens, open_ets,
+                                                                          open_fees),
                                     observed_sessions={d.isoformat() for d in read}, benchmark=spy,
                                     leg_closes=closes, capacity=coverage, sleeve_cash=CASH,
                                     shadow_legs=shadow_legs)
@@ -2040,27 +2567,37 @@ def _sleeve_sim(n_trials, seed, *, edge, market=0.05, fill_sd=0.001, miss=0.0, r
             continue  # only ADOPT-like shadows (mean D > 0)
         counted += 1
         contra += b["sleeve_contradicts"] is True
+        n_none += b["sleeve_contradicts"] is None
         if raw_too:
             raw = {a: sum(r["realized_pnl"] for r in sleeve_rows if r["strategy_id"] == _sid(a, study)) / CASH
                    for a in "AB"}
             raw_dis += (raw["B"] - raw["A"]) * mean_d < 0
-    return contra / max(1, counted), raw_dis / max(1, counted), counted
+    out = (contra / max(1, counted), raw_dis / max(1, counted), counted)
+    return out + (n_none / max(1, counted),) if with_none else out
 
 
-@pytest.mark.parametrize("kw", [dict(), dict(miss=0.2, fill_sd=0.005)])
-def test_market_move_simulation_zero_edge_rarely_contradicts(kw):
+@pytest.mark.parametrize("kw, limit", [(dict(), 0.05), (dict(miss=0.2, fill_sd=0.005), 0.15)])
+def test_market_move_simulation_zero_edge_rarely_contradicts(kw, limit):
     """Zero edge in a +-5% market: the old raw-P&L sign disagreed with the
-    shadow ~40% of the time; sleeve_contradicts stays at or below ~5%, even
-    with sleeves that miss a fifth of their trades and fill 0.5% off."""
+    shadow ~40% of the time. Perfect sleeves never contradict (0%). Sleeves
+    that miss a fifth of their trades and fill 0.5% off contradict a
+    zero-edge shadow more often at SLEEVE_CONTRADICT_SE = 0.5 (the approved
+    amendment) than at the old 1.0. Measured over 400 trials (seed 11):
+    4.8% at 1.0, 11.5% at 0.5; 12.0% at 0.5 over 400 trials of this test's
+    seed 5 (12.5% on its 120), so that case's bound moved from 5% to 15%. This is a false CONTRADICTION at
+    zero edge, not a veto of a true edge (those bounds are unchanged, below)."""
     rate, raw, n = _sleeve_sim(120, 5, edge=0.0, raw_too=True, **kw)
     assert n >= 100
-    assert rate <= 0.05, rate
+    assert rate <= limit, rate
     assert raw >= 0.25, raw  # the simulation really moves the market
 
 
 @pytest.mark.parametrize("kw", [dict(), dict(miss=0.2, fill_sd=0.005)])
 def test_market_move_simulation_true_edge_is_rarely_vetoed(kw):
-    """A true edge with an ADOPT-like shadow (mean D > 0): vetoed at most ~10%."""
+    """A true edge with an ADOPT-like shadow (mean D > 0): vetoed at most ~10%.
+    Measured at SLEEVE_CONTRADICT_SE 0.5 over 400 trials: 0.0% (perfect
+    sleeves), 3.6% (misses + fill noise, seed 11) / 5.0% (seed 6, the
+    add-back OR rule included); 0.0% / 1.1% at the old 1.0 (seed 11)."""
     rate, raw, n = _sleeve_sim(150, 6, edge=0.003, raw_too=True, **kw)
     assert n >= 80
     assert rate <= 0.10, rate
@@ -2069,9 +2606,10 @@ def test_market_move_simulation_true_edge_is_rarely_vetoed(kw):
 def test_power_simulation_a_shadow_edge_the_sleeves_do_not_have_is_sometimes_vetoed():
     """Power, measured (not a target): the shadow books B's extra legs 4%
     better than the real fills, so the shadow's D is positive while the
-    sleeves' true D is 0. The veto needs the sleeve beyond one SE on the
-    other side, so it fires only some of the time: ~24% (400 trials, seed 11;
-    ~13% with a 2% bias). A sleeve at true zero cannot reliably refute a
+    sleeves' true D is 0. The veto needs the sleeve beyond SLEEVE_CONTRADICT_SE
+    (0.5) SE on the other side, so it fires only some of the time: ~35-38%
+    (400 trials, seeds 7 and 11; ~24% at the old 1.0 SE, ~13% there with a
+    2% bias). A sleeve at true zero cannot reliably refute a
     shadow; the veto is a backstop against a clearly opposite sleeve, not a
     test of the shadow."""
     rate, _raw, n = _sleeve_sim(150, 7, edge=0.0, shadow_bias=0.04)
@@ -2079,11 +2617,16 @@ def test_power_simulation_a_shadow_edge_the_sleeves_do_not_have_is_sometimes_vet
     assert 0.08 <= rate <= 0.45, rate  # well above the ~0-5% false-contradiction rate
 
 
-@pytest.mark.parametrize("edge, limit", [(0.003, 0.10), (0.0, 0.05)])
+@pytest.mark.parametrize("edge, limit", [(0.003, 0.10), (0.0, 0.10)])
 def test_path_dependent_misses_rarely_veto(edge, limit):
     """B's sleeve skips new extra legs while its closed extra legs are down
-    (a path-dependent miss). Measured over 400 trials (seed 11): false veto
-    ~2.4% with a true edge, false contradiction ~2.8% at zero edge."""
+    (a path-dependent miss). Measured over 400 trials at
+    SLEEVE_CONTRADICT_SE 0.5: false veto 4.3% (seed 11) / 3.7% (seed 8) with
+    a true edge, contradiction 6.0% (seed 11) / 4.5% (seed 8) at zero edge
+    (2.4% / 2.0% at the old 1.0 SE, seed 11). At zero edge the shadow's ADOPT
+    would itself be false, so a veto there costs nothing (it keeps the
+    control; amendment 6); the zero-edge bound is 10%, above every measured
+    rate, not tuned to this seed."""
     rate, _raw, n = _sleeve_sim(150, 8, edge=edge, path_miss=True)
     assert n >= 80
     assert rate <= limit, rate
@@ -2293,3 +2836,69 @@ def test_shadow_freeze_text_is_unchanged_by_the_write_once_publish(tmp_path):
     rpt.freeze_or_load_read(ENT, rep, path)
     want = json.dumps({k: v for k, v in rep.items() if k != "sleeves"}, default=str, indent=2)
     assert path.read_text() == want
+
+
+@pytest.mark.parametrize("kw, lo, hi", [
+    (dict(edge=0.0), 0.0, 0.10),
+    (dict(edge=0.003), 0.0, 0.10),  # a true edge: the same <= 10% false-veto bound as the plain simulations
+    (dict(edge=0.0, shadow_bias=0.04), 0.20, 0.55),
+])
+def test_simulation_with_unmeasurable_and_untimed_legs(kw, lo, hi):
+    """About 4% of sleeve trades are never-measurable (shorts) or untimed.
+    The add-back books each one's realized P&L, so none is unaccounted lost
+    evidence and the check is never withheld. Measured at
+    SLEEVE_CONTRADICT_SE 0.5 (seed 9): contradicts 1.3% / 0.0% / 37.6% on
+    these 150 trials (2.0% / 0.0% / 38.9% over 400; shadow z >= 2: 0.0% of
+    17, 0.0% of 110, 13.0% of 177), None 0%."""
+    rate, _raw, n, none = _sleeve_sim(150, 9, bad_share=0.04, with_none=True, **kw)
+    assert n >= 80
+    assert lo <= rate <= hi, rate
+    assert none <= 0.05, none
+
+
+@pytest.mark.parametrize("kw, lo, hi", [
+    (dict(edge=0.0), 0.30, 0.65),
+    (dict(edge=0.003), 0.40, 0.75),
+    (dict(edge=0.0, shadow_bias=0.04), 0.85, 1.0),
+])
+def test_simulation_with_a_delisted_loser_the_shadow_cannot_see(kw, lo, hi):
+    """The same 4% bad legs, plus one delisting-style loser in B (bars stop
+    two sessions after entry, closes at -50%: about -1% of sleeve cash on D,
+    more than the true edge's median sleeve D of ~0.6% in a 20-session book).
+    The shadow book drops those leg-days too, so the shadow cannot see the
+    loss; the add-back can, and the OR rule vetoes on it (contradicts_fired
+    "with_dropped"). These vetoes keep the control because the arm really
+    lost more than its edge gained, so they are not false vetoes of a true
+    edge (that bound is the test above). Measured at SLEEVE_CONTRADICT_SE 0.5
+    (seed 9): contradicts 49.3% / 56.4% / 96.6% on these 150 trials (45.3% /
+    61.2% / 96.2% over 400; shadow z >= 2: 66.7% of 15, 28.8% of 104, 92.7%
+    of 178), None 0%. The delisting alone (no bad legs, 200 trials): 40.5% /
+    63.3%."""
+    rate, _raw, n, none = _sleeve_sim(150, 9, bad_share=0.04, delist=True, with_none=True, **kw)
+    assert n >= 80
+    assert lo <= rate <= hi, rate
+    assert none <= 0.05, none
+
+
+@pytest.mark.parametrize("kw, lo, hi", [
+    (dict(edge=0.0), 0.30, 0.65),
+    (dict(edge=0.003), 0.90, 1.0),
+    (dict(edge=0.0, shadow_bias=0.04), 0.90, 1.0),
+])
+def test_simulation_with_an_open_halted_loser(kw, lo, hi):
+    """The delisted loser of the test above, never sold (a halted name: the
+    broker rejects its stale quotes), so the sleeve still holds it at the pin.
+    Its bars stop two sessions after entry, at least 13 sessions before the
+    pin: more than CLOSE_PENDING_GRACE_SESSIONS, so its value is unknown and
+    it takes the worst case toward a contradiction (-w: about -2% of sleeve
+    cash on D, ~3x a true edge's median sleeve D in a 20-session book). By
+    design a halted arm-side position therefore vetoes almost every positive
+    shadow, a true edge included: an unknown position keeps the control.
+    Measured at SLEEVE_CONTRADICT_SE 0.5 (seed 9): contradicts 46.0% / 99.2%
+    / 100% on these 150 trials (48.5% / 98.6% / 100% over 400; shadow z >= 2:
+    100% of 14, 96.2% of 106, 100% of 192), None 0%. Before the stale-close
+    rule its stale mark showed no loss: 2.0% / 0.0% / 40.1%."""
+    rate, _raw, n, none = _sleeve_sim(150, 9, bad_share=0.04, delist="open", with_none=True, **kw)
+    assert n >= 80
+    assert lo <= rate <= hi, rate
+    assert none <= 0.05, none
