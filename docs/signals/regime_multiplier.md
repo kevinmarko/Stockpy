@@ -573,3 +573,10 @@ spread stays on and remains unvalidated before 2024-04. Log: `docs/VALIDATION_ST
 > off by default. `paper_rules_family` records the ensemble as the calibration cell's `"E"`, so
 > main_pipeline reads as unvalidated until the family is re-run. Details:
 > `docs/regime_model_tuning_guide.md`, "Fit ensemble".
+>
+> **Re-validation on the ensemble (2026-11-23):** `paper_rules_family` passes. Sharpe 0.881, DSR
+> 1.000, MaxDD 8.7%, PBO 0.400 (was 0.733), `deployable=True`; the harness selects V3R (raw HMM).
+> The calibrated variants ran at the grid-selected T = 20, not the live T = 64. The live paper-rules
+> config matches no pre-registered variant and probe sizing is not replayed, so main_pipeline is
+> still unvalidated. Details: `docs/VALIDATION_STRATEGY_FIX_LOG.md`, "paper_rules_family on the HMM
+> fit ensemble".
