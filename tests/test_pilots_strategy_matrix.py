@@ -662,6 +662,23 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # tool, no project imports) and pandas. copy/threading/time back the
         # in-process TTL cache.
         allowed = allowed | {"copy", "data", "datetime", "pandas", "threading", "time", "validation"}
+    if module_name == "rule_studies":
+        # GET /strategy/rule-studies: every project import is lazy, inside a
+        # function -- execution.rule_studies (stdlib + settings registry),
+        # execution.rule_study_read (numpy/pandas report core moved out of
+        # scripts/rule_study_report.py; no bootstrap, no engine) and
+        # data.rule_shadow_store (read-only engine). It only reads the frozen
+        # read file, never writes it. copy/threading/time back the TTL cache;
+        # datetime the timestamps.
+        allowed = allowed | {"copy", "data", "datetime", "execution", "threading", "time"}
+    if module_name == "entry_decisions":
+        # GET /strategy/entry-decisions: lazy data.entry_decision_store
+        # (read-only engine), execution.entry_decision_read (numpy/pandas report
+        # core moved out of scripts/entry_decision_report.py; stored SPY bars via
+        # a read-only HistoricalStore, no network), execution.entry_decision_stats
+        # and pandas; `pilots` for pilots.rule_studies' JSON sanitizer.
+        # copy/threading/time back the TTL cache.
+        allowed = allowed | {"copy", "data", "datetime", "execution", "pandas", "pilots", "threading", "time"}
     if module_name == "pit_validation":
         # GET /validation/pit-coverage + /validation/pit-audit: lazy
         # data.historical_store.HistoricalStore(readonly=True) and

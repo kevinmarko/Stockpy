@@ -347,7 +347,10 @@ class EntryDecisionStore:
             )
 
     # -- reads ----------------------------------------------------------------
-    def _frame(self, q_builder, columns: List[str]) -> pd.DataFrame:
+    def _frame(self, q_builder, columns: List[str], strict: bool = False) -> pd.DataFrame:
+        """Rows as a frame. A DB error degrades to an empty frame, unless
+        ``strict`` (then it raises, so a caller can tell "unreadable" from
+        "empty": the Pilots API read)."""
         try:
             session = self.Session()
             try:
@@ -355,6 +358,8 @@ class EntryDecisionStore:
             finally:
                 session.close()
         except Exception as exc:  # noqa: BLE001 -- dead-letter read
+            if strict:
+                raise
             logger.warning("EntryDecisionStore read failed: %s", exc)
             return pd.DataFrame(columns=columns)
         if not rows:
@@ -377,6 +382,7 @@ class EntryDecisionStore:
         self,
         since_trading_date: Optional[str] = None,
         strategy_id: Optional[str] = "main_pipeline",
+        strict: bool = False,
     ) -> pd.DataFrame:
         def _q(session):
             q = session.query(*self._select(FRAME_COLUMNS))
@@ -386,7 +392,7 @@ class EntryDecisionStore:
                 q = q.filter(EntryDecisionRow.strategy_id == strategy_id)
             return q.order_by(EntryDecisionRow.id).all()
 
-        return self._frame(_q, FRAME_COLUMNS)
+        return self._frame(_q, FRAME_COLUMNS, strict=strict)
 
     def pending_fills(self) -> pd.DataFrame:
         """Rows whose fill_status is NULL or "pending" (not yet final), every

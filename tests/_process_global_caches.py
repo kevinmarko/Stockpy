@@ -67,6 +67,10 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     ProcessCache("engine.portfolio_exposure", "_SECTOR_MAP_CACHE", "container", None),
     ProcessCache("engine.portfolio_exposure", "_SECTOR_MAP_LOADED", "attr", False),
     ProcessCache("data.paper_account_store", "_OPTION_CHAIN_CACHE", "container", None),
+    # GET /strategy/rule-studies and /strategy/entry-decisions TTL caches: keyed by
+    # (today, output_dir) / (since), not by the DB or settings a test redirects.
+    ProcessCache("pilots.rule_studies", "_cache", "container", None),
+    ProcessCache("pilots.entry_decisions", "_cache", "container", None),
 )
 
 RESETTABLE_NAMES = frozenset(c.name for c in RESETTABLE)
