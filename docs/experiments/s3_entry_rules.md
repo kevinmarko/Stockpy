@@ -480,38 +480,49 @@ registers only the trigger.
 
 This is **not** a change to the pre-registered test. The arms, the metric, the
 sample, the decision rule and the verdicts above are unchanged. Stage 2 adds a
-second, exploratory view of the same arms with real paper fills.
+second view of the same arms with real paper fills, read separately.
 
-Each arm, A included, also trades as a paper sleeve in the FMP paper account
-(`rulearm/s3_entry_rules/<arm>`, `experiment_arm` `s3_entry_rules:<arm>`;
-`execution/rule_arm_sleeves.py`). Each starts with `RULE_ARM_SLEEVE_CASH`
-($5,000), and all seven together stay within `RULE_ARM_MAX_ACCOUNT_FRACTION`
-(25%) of account equity. They use the same entry candidates, the same planner
-and the same exits (signal exits, 2.5×ATR stop) as the shadow legs, so real
-fills, cash limits and costs sit beside the zero-capital shadow.
+The arms that change an entry rule (A, B, C, F, G) also trade as paper sleeves
+in the FMP paper account (`rulearm/s3_entry_rules/<arm>`, `experiment_arm`
+`s3_entry_rules:<arm>`; `execution/rule_arm_sleeves.py`). They use the same
+entry candidates, the same planner and the same exits (signal exits, 2.5×ATR
+stop) as the shadow legs.
 
+- **D and E get no sleeve.** They differ from A only in the regime size floor;
+  at a fixed size scale their sleeves would buy A's names at other sizes and
+  add cost without a different decision. The shadow read covers them.
 - **Why an arm-A sleeve exists.** Live main_pipeline sizes off the whole
-  account, so its P&L% is not comparable with a $5,000 sleeve's. The like-for-like
-  difference is `sleeve_d(X) = return(sleeve X) − return(sleeve A)`, with the same
-  cash base and mechanics.
-- **The pre-study set is empty.** Each sleeve is its own portfolio from its
-  first session; the shadow instead seeds main_pipeline's pre-study holdings
-  into every arm's caps. Early sleeve sessions are therefore less constrained
-  than the shadow's.
-- **Other disclosed differences.** A sleeve holds on a missing row and counts it
-  (the shadow marks a leg `row_lost` after 3 sessions); sleeve fills carry real
-  slippage and costs; the cash and gross caps can skip an entry the shadow
-  would take.
-- **The report's `sleeves` block** is exploratory and shown as progress, before
-  and after the read point. Per arm: first fill, realized, unrealized and total
-  paper P&L, `return` = total / `RULE_ARM_SLEEVE_CASH`, `sleeve_d`, the sign of
-  the shadow's mean D (`shadow_sign`, hidden while the results are hidden) and
-  `sleeve_agrees` (the two signs match; None when either side is unmeasured
-  or zero).
-- **It never changes a verdict.** No verdict, p-value, Holm threshold or
-  `recommended_arm` reads the block.
-- **Stage 3 uses `sleeve_agrees` as a veto.** An arm the shadow read marks ADOPT
-  is adopted only when its sleeve agrees in sign (plan Stage 3).
+  account, so only a sleeve is comparable with a sleeve. Arm A's sleeve counts
+  main_pipeline's own book toward its caps, so it takes what live takes; the
+  other sleeves start from an empty pre-study set.
+- **Sizing.** qty = 0.5 × arm weight × $5,000 / live quote, the same base in
+  every sleeve; a sleeve's own equity caps its gross. Buys keep 10% of account
+  cash for main_pipeline, and all sleeves stay within 30% of equity.
+- **Capacity.** Every entry a sleeve skips for cash, the reserve or the gross
+  cap is logged (`OUTPUT_DIR/rule_arm_sleeves/capacity_skips.jsonl`). An arm
+  with any such skip in the read window is capacity-bound and its sleeve read
+  cannot contradict the shadow.
+- **The sleeve read** (`execution/rule_study_read.py::build_sleeve_read`) uses
+  the shadow's method on the sleeve's real fills: the same read sessions, the
+  same calendar-time beta-adjusted book (book weight = entry notional /
+  $5,000; open positions pay their entry fees and the model's exit cost). Per
+  treatment arm it reports `sleeve_d` vs A with its week-cluster SE and, once
+  the shadow read is frozen, `sleeve_contradicts`: True only when the sleeve is
+  on the other side of zero from the shadow's mean D by more than 1 SE; None
+  when unmeasured, capacity-bound, capacity unknown or not run (D, E).
+- **It is frozen on its own**, in `OUTPUT_DIR/rule_studies/s3_entry_rules_sleeve_read.json`,
+  once the shadow read is frozen and nothing is pending. It never changes a
+  shadow verdict and the shadow's frozen file never contains it. Before the
+  shadow freeze the report shows it as progress only, with no shadow sign.
+- **Measured false-veto rate.** In seeded zero-edge simulations a sleeve
+  contradicts the shadow in 0–3.1% of trials at realistic divergence and 9.2%
+  at the extreme setting (40% of trades missed, 1% fill noise). A veto only
+  keeps the control.
+- **Stage 3 vetoes on `sleeve_contradicts` True only**, read from the frozen
+  sleeve file. None is not a veto.
+- **Other disclosed differences.** Sleeve fills carry real slippage and costs; a
+  sleeve holds on a missing row (reported `row_lost` after 3 sessions, never
+  sold on it).
 
 ## Amendments
 

@@ -11,11 +11,12 @@ Plan: `.claude/rule_arm_sleeves_implementation_plan.md` (Stage 2 of
 - [x] `RuleArmSleeveStep`, universe source `_rule_arm_sleeve_symbols`, macro DTO hand-off (lead)
 - [x] Docs: execution, testing, CLAUDE/AGENTS, `docs/experiments/s3_entry_rules.md`, history, walkthrough (B3, Sonnet)
 - [ ] Isolation tests end to end (freeze, Kelly, transactions, main risk context) (lead)
-- [ ] Review wave 1 (3 reviewers: data pipeline, bugs/wiring, maths); fix verified findings
+- [x] Review wave 1 (3 reviewers: data pipeline, bugs/wiring, maths); fix verified findings (runner 86b18f5ad, lead cc24e5801, fixed sizing base 607334de3, sleeve read rebuilt bd7a92d7a)
+- [x] Docs updated for the wave-1 behaviour (D/E not run, sizing base and scale, reserve, arm-A seeding, real clock, capacity log, sleeve read and its separate freeze, step after ModuleSleeveStep)
 - [ ] Review wave 2 (3 fresh reviewers); fix verified findings
 - [ ] `make local-ci` green (table pasted in the PR)
 - [ ] PR, merge, sync the main checkout
 
 ## Deploy
 - [ ] Restart the daemon after the merge
-- [ ] Live check during the next regular session: `paper_orders` / `paper_positions` by `strategy_id LIKE 'rulearm/s3_entry_rules/%'`; account gross under the 25% ceiling; `feature_freeze_status` count unchanged
+- [ ] Live check during the next regular session: `paper_orders` / `paper_positions` by `strategy_id LIKE 'rulearm/s3_entry_rules/%'`; rule-arm gross under the 30% backstop; `feature_freeze_status` count unchanged

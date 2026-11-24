@@ -46,3 +46,22 @@ Real PAPER orders from the first regular session after deploy; no real money, no
 To be filled in before the PR: targeted tests, `make local-ci` table, and the live check after
 deploy (`paper_orders` / `paper_positions` by `rulearm/s3_entry_rules/%`, gross under the ceiling,
 freeze count unchanged).
+
+## Review wave 1 changes (2026-11-24)
+
+- **Sleeve read rebuilt.** The first sleeve block compared raw P&L signs, which a ±5% market move
+  flipped about 40–50% of the time at zero edge. It now uses the shadow's calendar-time,
+  beta-adjusted book on the same read sessions, with a week-cluster SE. `sleeve_contradicts` is True
+  only beyond 1 SE, and the read freezes in its own file. Zero-edge false-veto rate: 0–3.1% at
+  realistic divergence, 9.2% at the extreme setting (kept: a false veto only keeps the control).
+- **Capacity.** At $5,000 per sleeve and weights up to ~0.2, capacity bound on day one. Sizing is
+  now 0.5 × weight × the fixed $5,000 base; capacity skips are logged and make an arm's sleeve read
+  unable to veto.
+- **D and E dropped as sleeves** (sizing-only: same names as A at other sizes).
+- **Arm A mirrors live**: main_pipeline's book counts toward its caps.
+- **Correctness:** real wall clock for market hours (a stale broker clock could trade after the
+  close), cap slots spent only on accepted orders, the paper regime-skip switch, live quotes,
+  fees in equity, only filled sells free cash, a 10% cash reserve for main_pipeline, and a rotated
+  arm order.
+- **Wiring:** the step moved after `ModuleSleeveStep`; the universe source for sleeve-held names has
+  its own gate, cap and failure handling.

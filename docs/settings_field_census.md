@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `86b18f5ad5ae7f31c38a34bcb9cf41b165d79c7a`
+- Measured at commit: `bd7a92d7a4b4e727409c59e96467d9c422a7afd3`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -247,7 +247,7 @@ _S.settings, _dsr_settings, _gravity_settings, _guard_settings, _mt_settings, _o
 
 | Form | Total reads | Distinct fields reached |
 |---|---|---|
-| (a) `settings.KEY` | 886 | 277 |
+| (a) `settings.KEY` | 888 | 277 |
 | (b) `getattr(settings, "KEY", default)` | 414 | 228 |
 | (c) `getattr(settings, <var>)` (dynamic) | 24 sites | n/a — key not statically known |
 | (d) `os.environ` / `os.getenv("KEY")` | 2 | 2 |

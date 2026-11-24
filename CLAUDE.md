@@ -157,8 +157,6 @@ reads a gated execution queue the pipeline writes.
   for entry-rule studies (S3, `execution/entry_rule_arms.py`) legs each arm opens from the cycle's
   BUY candidates under its own caps/regime rules; no orders, no capital, never counts toward the
   freeze or Kelly; `docs/experiments/`) →
-  `RuleArmSleeveStep` (paper sleeves per S3 arm, `rulearm/<study>/<arm>`, same gates and isolation
-  as the other sleeves: `execution/rule_arm_sleeves.py`) →
   `StrategyForwardTestStep` (paper-trades every
   variant of the SPY timing strategies as its own sleeve, `strategy_id` `"<pilot>/<variant>"`, in
   the same paper account under the same gates: `execution/forward_test_sleeves.py`; sleeve trades
@@ -166,7 +164,9 @@ reads a gated execution queue the pipeline writes.
   risk context) → `ModuleSleeveStep` (each registered signal module, plus a seeded random
   control, holds its top-`MODULE_SLEEVE_TOP_K` names by raw module score as sleeve `"module/<name>"`,
   picked once per ET session from the cycle's scores, same gates and isolation as the forward-test
-  sleeves: `execution/module_sleeves.py`) → `StateSnapshotStep`.
+  sleeves: `execution/module_sleeves.py`) → `RuleArmSleeveStep` (paper sleeves for the S3 arms
+  that change an entry rule, `rulearm/<study>/<arm>`, after the other sleeves have claimed their
+  cash, same gates and isolation: `execution/rule_arm_sleeves.py`) → `StateSnapshotStep`.
 - **`settings.DAEMON_AGENTIC_QUEUE_MODE`** (`off` | `shadow` | `primary`, default `off`, a
   `DANGEROUS_KEYS` member) controls `AgenticQueueStep`. `shadow` writes the advisory source and
   `execution_queue.json` under `OUTPUT_DIR/shadow/` with no side effects; `primary` makes the daemon
