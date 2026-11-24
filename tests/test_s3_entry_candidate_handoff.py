@@ -206,10 +206,36 @@ def test_runup_skipped_buy_carries_its_would_be_weight(monkeypatch):
     assert cand["would_be_weight"] == 0.05            # what it would have been sized at
 
 
-def test_would_be_weight_is_not_a_store_column():
-    from data.entry_decision_store import FRAME_COLUMNS
+def test_would_be_weight_round_trips_through_the_store(monkeypatch):
+    from data.entry_decision_store import EntryDecisionStore, FRAME_COLUMNS
+    from tests.test_paper_entry_rules import _filters
 
-    assert "would_be_weight" not in FRAME_COLUMNS
+    assert "would_be_weight" in FRAME_COLUMNS
+    _flags(monkeypatch)
+    _filters(monkeypatch, runup=0.10)
+    _log_on(monkeypatch)
+    _stack(monkeypatch)
+    row = {**_row("RUN", "BUY", 0.05, 20.0, "Tech"), "ROC_20": 0.30}
+    asyncio.run(main_orchestrator._execute_broker_orders(
+        pd.DataFrame([row]), dry_run=False, may_persist=lambda: True, cycle_id="cyc-s3",
+    ))
+    rows = EntryDecisionStore().read_frame()
+    r = rows[rows["symbol"] == "RUN"].iloc[0]
+    assert r["would_be_weight"] == 0.05
+    assert pd.isna(r["effective_weight"]) or r["effective_weight"] is None
+
+
+def test_nan_kelly_never_becomes_a_probe_weight():
+    row = {"Symbol": "AAA", "Regime_Multiplier": 0.5, "Meta_Label_Composite": 1.0, "GARCH_Vol": 0.3}
+    # Live never sizes a NaN Kelly Target (kelly_unmeasured), probe or not.
+    assert main_orchestrator._would_be_weight(row, float("nan"), 0.02) is None
+
+
+def test_macro_kill_switch_on_the_dto_is_a_veto_for_every_row():
+    dto = SimpleNamespace(hmm_risk_on_probability=0.9, hmm_risk_off_block_threshold=0.8, killSwitch=True)
+    assert main_orchestrator._regime_veto_verdict({"Action Signal": "BUY"}, dto) == "macro_kill_switch"
+    dto_off = SimpleNamespace(hmm_risk_on_probability=0.9, hmm_risk_off_block_threshold=0.8, killSwitch=False)
+    assert main_orchestrator._regime_veto_verdict({"Action Signal": "BUY"}, dto_off) is None
 
 
 # ── S3 pauses while the priority queue reorders candidates ──────────────────

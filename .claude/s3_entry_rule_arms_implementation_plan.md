@@ -67,7 +67,7 @@ taken entries on at least 90% of candidates, or every verdict is SHADOW_INVALID 
      decision price opens nothing (CONSTRAINT #4).
 3. **Exits.** These are the same as S2 arm A (2.5× ATR stop plus signal exits) on the cycle's dashboard
    row. A leg on a name the universe no longer holds keeps its row through the same observe-only
-   retention, with its own cap `RULE_STUDY_S3_MAX_UNIVERSE_SYMBOLS` (default 25). A leg with no row for
+   retention, sharing S2's cap `RULE_STUDY_MAX_UNIVERSE_SYMBOLS` (default 25; a separate S3 cap was not needed). A leg with no row for
    3 sessions becomes `row_lost`.
 4. **Storage.** Legs go in the existing `rule_shadow_legs` table. A nullable `weight` column is added
    (idempotent migration), and the table stays idempotent per (study, arm, symbol, decision).

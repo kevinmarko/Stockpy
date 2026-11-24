@@ -1146,7 +1146,11 @@ def _would_be_weight(row: Any, kelly: float, probe_weight: float) -> Optional[fl
     the probe is on and would apply; None otherwise. For the rule-study entry
     arms (S3) only; spends nothing and never changes an order. Never raises."""
     try:
-        if math.isfinite(kelly) and kelly > 0:
+        # A NaN Kelly Target is never sized live (``kelly_unmeasured``): no
+        # probe either, so no weight (CONSTRAINT #4).
+        if not math.isfinite(kelly):
+            return None
+        if kelly > 0:
             return float(kelly)
         if probe_weight > 0:
             w, why = _probe_weight_for_row(row, probe_weight)
@@ -1178,6 +1182,10 @@ def _regime_veto_verdict(row: Optional[Dict[str, Any]], macro_dto: Any) -> Optio
     when neither veto applies. Never raises."""
     try:
         if row is not None and str(row.get("Action_Signal_Advisory", "") or "").strip():
+            return "macro_kill_switch"
+        if macro_dto is not None and getattr(macro_dto, "killSwitch", None) is True:
+            # The macro kill switch was on this cycle: every new long was
+            # held by it (whether or not this row was rewritten to HOLD).
             return "macro_kill_switch"
         p = _hmm_risk_on_or_none(macro_dto)
         if macro_dto is None or p is None:

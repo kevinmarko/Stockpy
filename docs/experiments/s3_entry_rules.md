@@ -75,8 +75,8 @@ live rule would not be comparable.
 4. Exits are the shared S2-style exit loop on the cycle's dashboard row: a
    signal exit first, otherwise the 2.5×ATR stop. A leg with no dashboard row
    for 3 sessions becomes `row_lost`. Names kept only for open legs are
-   observe-only (cap `RULE_STUDY_S3_MAX_UNIVERSE_SYMBOLS`, default 25), as in
-   S2.
+   observe-only (the shared cap `RULE_STUDY_MAX_UNIVERSE_SYMBOLS`, default 25,
+   counts S2 and S3 leg symbols together), as in S2.
 5. Legs are stored in `rule_shadow_legs`, idempotent per (study, arm, symbol,
    decision).
 
@@ -93,9 +93,10 @@ entered nothing has `R = 0` for that arm (no position, no return). A leg whose
 return cannot be measured (`row_lost`, no price, no weight) is left out of `R`
 and counted, never treated as 0. Net return is the round trip after the paper cost model;
 a leg still open at the read is marked to market at its last seen price. One
-metric only. Per-trade mean return, the 5th-percentile trade, the count of
-extra entries and drawdown are secondary and exploratory: they cannot change
-the decision.
+metric only. Per-trade mean return, the 5th-percentile trade and the count of
+extra entries are secondary and exploratory: they cannot change the decision.
+The worst-week drawdown is not a second metric but a guard in the decision
+rule below: it can only block an ADOPT, never cause one.
 
 This captures both what an arm adds (more entries) and how it sizes them
 (regime levels).
@@ -117,7 +118,10 @@ This captures both what an arm adds (more entries) and how it sizes them
 
 Same-day entries are correlated, so the read point is set in days, not trades:
 **60 ET sessions from 2026-11-25, with at least 40 divergent sessions** (a
-session where some arm's daily return differed from A's).
+session where some arm's set of (symbol, weight) entries differed from A's).
+Only sessions where the study is known to have run count toward both numbers;
+sessions it did not observe (paused, daemon down, shadow step failed) are
+reported separately and never counted as zero-difference sessions.
 
 Honest statement of what this can and cannot detect:
 
@@ -180,6 +184,11 @@ Arm A's simulated entries must replicate what main_pipeline really took.
   set with the live `taken` rows of the entry-decision log (main_pipeline,
   completed sessions from the start date) must be at least 0.90. "Taken" means
   the paper broker accepted the order, not that it filled.
+- **What agreement does and does not show.** Arm A starts from the same
+  candidates as live, so the overlap mainly detects cycles the shadow missed
+  and gross replay errors. It does not validate the run-up, cap or weight
+  simulation of arms B–F, and it ignores weights; the arm-A golden test in
+  `tests/test_entry_rule_arms.py` covers the replay logic instead.
 - Below 0.90, every arm's verdict is SHADOW_INVALID.
 - With too few live entries to measure it, agreement is unavailable and the
   read is pending: no verdict, and the read is not frozen.
@@ -232,6 +241,18 @@ registers only the trigger.
 - **Holdings sold this cycle.** Pre-study holdings are read after the cycle's
   orders, so one sold in the same cycle no longer counts toward that cycle's
   sector caps.
+- **Arm F is stricter than the live risk gate when the HMM is unmeasured.**
+  With no HMM reading the risk gate's `hmm_regime` check passes, but arm F
+  records the regime verdict as unavailable and withholds the entry (fail
+  closed). Arm F therefore measures "the regime veto, plus no entries when the
+  regime cannot be read".
+- **Larger regime sizes skip the gross cap.** Arms D and E scale every leg's
+  weight up (clamped per position to `MAX_POSITION_WEIGHT`), but the
+  cycle-wide `MAX_PORTFOLIO_GROSS` cap is not re-applied, so their total
+  exposure can exceed what the real account would allow.
+- **Missed live positions.** A main_pipeline position opened after the start
+  date on a cycle the shadow step missed has no arm-A leg, so it never counts
+  toward arm A's sector cap.
 - **Candidate order.** Cap decisions replay the live loop's order. With the
   execution priority queue on (`EXECUTION_PRIORITY_QUEUE_ENABLED`, default off)
   that order is not recorded faithfully, so the study pauses instead.

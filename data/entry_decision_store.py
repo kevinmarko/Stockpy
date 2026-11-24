@@ -70,11 +70,11 @@ FRAME_COLUMNS = [
     "sector", "signal", "outcome", "reason", "detail", "rule_value", "threshold",
     "kelly_target", "effective_weight", "regime_multiplier", "sizing_source", "decision_price", "price_source", "fill_price",
     "roc_20", "rule_runup", "rule_earnings", "rule_cooldown", "rule_caps",
-    "rule_regime", "hmm_risk_on_probability",
+    "rule_regime", "hmm_risk_on_probability", "would_be_weight",
     *FWD_COLUMNS, *SPY_COLUMNS, "fill_status", "filled_at", "written_at",
 ]
 # Nullable REAL columns added after the table first shipped; migrated on init.
-_ADDED_REAL_COLUMNS = ("effective_weight", "regime_multiplier", "hmm_risk_on_probability")
+_ADDED_REAL_COLUMNS = ("effective_weight", "regime_multiplier", "hmm_risk_on_probability", "would_be_weight")
 # Nullable VARCHAR columns added the same way (name -> SQL type).
 _ADDED_STRING_COLUMNS = {"rule_regime": "VARCHAR(64)"}
 PENDING_COLUMNS = ["id", "trading_date", "symbol", "decision_price", "outcome", *FWD_COLUMNS, *SPY_COLUMNS]
@@ -113,6 +113,7 @@ class EntryDecisionRow(Base):
     rule_caps = Column(String(64), nullable=True)
     rule_regime = Column(String(64), nullable=True)  # regime veto verdict (S3 arm F)
     hmm_risk_on_probability = Column(Float, nullable=True)  # HMM P(risk-on) the cycle sized with
+    would_be_weight = Column(Float, nullable=True)  # weight a rule-withheld BUY would have had (S3)
     fwd_ret_5d = Column(Float, nullable=True)
     fwd_ret_10d = Column(Float, nullable=True)
     fwd_ret_20d = Column(Float, nullable=True)
@@ -184,9 +185,9 @@ class EntryDecision:
     #: HMM risk-on probability the cycle sized with (None when unmeasured), so
     #: an arm can recompute max(floor, p) at its own regime floor.
     hmm_risk_on_probability: Optional[float] = None
-    #: In memory only (not a store column): the weight a rule-withheld BUY
-    #: would have been sized at (Kelly Target, else the probe), so the S3
-    #: entry arms that relax that rule can size it. None when not computable.
+    #: The weight a rule-withheld BUY would have been sized at (Kelly Target,
+    #: else the probe), so the S3 entry arms that relax that rule can size it
+    #: and the arm's leg weight can be reproduced later. None when not computable.
     would_be_weight: Optional[float] = None
 
 
@@ -332,6 +333,7 @@ class EntryDecisionStore:
                     rule_caps=_clip(d.rule_caps, 64),
                     rule_regime=_clip(d.rule_regime, 64),
                     hmm_risk_on_probability=_finite(d.hmm_risk_on_probability),
+                    would_be_weight=_finite(d.would_be_weight),
                     written_at=now,
                 ))
             session.add_all(new)
