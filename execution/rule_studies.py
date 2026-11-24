@@ -102,7 +102,7 @@ class RuleStudy:
     control_arm: str = "A"
     control_setting: str = "PAPER_PIPELINE_ATR_STOP_MULTIPLE"
     #: Exit studies' read point (entries). Entry studies read on
-    #: ``planned_days`` / ``min_divergent_days`` instead and ignore these.
+    #: ``planned_days`` / ``min_divergent_weeks`` instead and ignore these.
     planned_entries: int = 100
     min_divergent: int = 25
     hard_stop_weeks: int = 26
@@ -125,12 +125,26 @@ class RuleStudy:
     #: ATR multiple; ``entry_profiles`` = each arm's entry rules).
     kind: str = KIND_EXIT
     entry_profiles: Mapping[str, EntryArmProfile] = field(default_factory=lambda: MappingProxyType({}))
-    #: Entry studies read on ET sessions, not entries (same-day entries are
-    #: correlated): the read point is ``planned_days`` sessions since
-    #: ``start_date`` with at least ``min_divergent_days`` sessions where some
-    #: arm's daily return differed from the control's. None for exit studies.
+    #: Entry studies read on OBSERVED ET sessions, not entries (same-day
+    #: entries are correlated): the read point is ``planned_days`` sessions in
+    #: ``RuleShadowStore.observed_sessions`` (the study ran unpaused), or the
+    #: hard stop. None for exit studies.
     planned_days: Optional[int] = None
-    min_divergent_days: Optional[int] = None
+    #: Entry studies, PER ARM: an arm is NOT_MEASURED unless at least this many
+    #: ET ISO weeks of observed sessions are divergent for it (some session in
+    #: the week where its (symbol, weight) entry set differs from the
+    #: control's). Replaces the old study-wide ``min_divergent_days``.
+    min_divergent_weeks: Optional[int] = None
+    #: Entry studies: live ``taken`` entries in observed sessions needed before
+    #: the A-shadow agreement is measured (exit studies use
+    #: ``min_comparable_closes``).
+    min_agreement_entries: Optional[int] = None
+    #: Entry studies: an arm (or the control) whose row_lost share of legs is
+    #: above this cannot be ADOPT; it becomes KEEP with that reason.
+    max_row_lost_share: Optional[float] = None
+    #: Entry studies: every leg is market-adjusted (beta 1) by this symbol's
+    #: stored daily-close return over the leg's own holding window.
+    benchmark_symbol: Optional[str] = None
 
     def __post_init__(self) -> None:
         # Freeze the mappings so the frozen dataclass is genuinely immutable.
@@ -191,13 +205,23 @@ RULE_STUDIES: Tuple[RuleStudy, ...] = (
         planned_entries=100,
         min_divergent=25,
         planned_days=60,
-        min_divergent_days=40,
+        min_divergent_weeks=8,
+        min_agreement_entries=30,
+        max_row_lost_share=0.10,
+        benchmark_symbol="SPY",
         hard_stop_weeks=26,
         min_shadow_agreement=0.90,
         # Family-wise one-sided level across the 6 treatment arms; the report
         # applies Holm's step-down to the arms' bounds.
         one_sided_alpha=0.05,
     ),
+)
+
+
+#: RuleStudy fields only an entry study may set (None on exit studies).
+ENTRY_ONLY_FIELDS: Tuple[str, ...] = (
+    "planned_days", "min_divergent_weeks", "min_agreement_entries",
+    "max_row_lost_share", "benchmark_symbol",
 )
 
 
@@ -226,8 +250,12 @@ def validate_registry(studies: Tuple[RuleStudy, ...] = RULE_STUDIES) -> None:
             raise ValueError(f"{st.study_id}: unknown kind {st.kind!r}")
         if st.kind == KIND_ENTRY:
             _validate_entry_study(st)
-        elif st.entry_profiles:
-            raise ValueError(f"{st.study_id}: entry_profiles only apply to kind='entry'")
+        else:
+            if st.entry_profiles:
+                raise ValueError(f"{st.study_id}: entry_profiles only apply to kind='entry'")
+            for name in ENTRY_ONLY_FIELDS:
+                if getattr(st, name) is not None:
+                    raise ValueError(f"{st.study_id}: {name} only applies to kind='entry'")
         if st.status == STATUS_ACTIVE:
             n_active += 1
     if n_active > MAX_ACTIVE_STUDIES:
@@ -239,8 +267,15 @@ def _validate_entry_study(st: RuleStudy) -> None:
         raise ValueError(f"{st.study_id}: entry_profiles must cover exactly the arms")
     if len({float(v) for v in st.arms.values()}) != 1:
         raise ValueError(f"{st.study_id}: entry-study arms share one exit rule (one ATR multiple)")
-    if not (st.planned_days and st.planned_days > 0 and st.min_divergent_days and st.min_divergent_days > 0):
-        raise ValueError(f"{st.study_id}: entry studies need planned_days and min_divergent_days > 0")
+    for name in ("planned_days", "min_divergent_weeks", "min_agreement_entries"):
+        v = getattr(st, name)
+        if v is None or isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+            raise ValueError(f"{st.study_id}: entry studies need {name} as an integer > 0")
+    share = st.max_row_lost_share
+    if share is None or isinstance(share, bool) or not (math.isfinite(float(share)) and 0.0 < float(share) <= 1.0):
+        raise ValueError(f"{st.study_id}: entry studies need max_row_lost_share in (0, 1]")
+    if not (isinstance(st.benchmark_symbol, str) and st.benchmark_symbol.strip()):
+        raise ValueError(f"{st.study_id}: entry studies need a benchmark_symbol (market adjustment)")
     for arm, prof in st.entry_profiles.items():
         for cap in (prof.max_new_entries_per_day, prof.max_positions_per_sector):
             if cap is not None and (isinstance(cap, bool) or int(cap) != cap or cap <= 0):

@@ -89,9 +89,9 @@ def test_rule_study_settings_ship_on():
 def _live(**over):
     base = dict(
         PAPER_PIPELINE_ATR_STOP_MULTIPLE=2.5,
-        PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=3,
+        PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=0,  # deployed live control: daily cap off
         PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR=2,
-        PAPER_PIPELINE_MAX_RUNUP_20D=0.10,
+        PAPER_PIPELINE_MAX_RUNUP_20D=0.0,  # run-up cap off
         HMM_BEAR_MIN_SIZE_MULTIPLIER=0.25,
         PAPER_PIPELINE_SKIP_REGIME_GATES=True,
         HMM_REGIME_GATE_MODE="size_down",
@@ -106,16 +106,28 @@ def _s3():
 
 def test_s3_registered_values():
     s3 = _s3()
-    assert s3.kind == rs.KIND_ENTRY and s3.treatment_arms == ("B", "C", "D", "E", "F")
-    assert (s3.planned_days, s3.min_divergent_days, s3.one_sided_alpha) == (60, 40, 0.05)
-    assert s3.entry_profiles["A"] == rs.EntryArmProfile(3, 2, 0.10, 0.25, False)
+    assert s3.kind == rs.KIND_ENTRY and s3.treatment_arms == ("B", "C", "D", "E", "F", "G")
+    assert (s3.planned_days, s3.min_divergent_weeks, s3.one_sided_alpha) == (60, 8, 0.05)
+    assert (s3.min_agreement_entries, s3.max_row_lost_share, s3.benchmark_symbol) == (30, 0.10, "SPY")
+    assert not hasattr(s3, "min_divergent_days")
+    P = rs.EntryArmProfile
+    assert dict(s3.entry_profiles) == {
+        "A": P(None, 2, None, 0.25, False), "B": P(None, None, None, 0.25, False),
+        "C": P(None, 2, 0.10, 0.25, False), "D": P(None, 2, None, 0.50, False),
+        "E": P(None, 2, None, 1.00, False), "F": P(None, 2, None, 0.25, True),
+        "G": P(3, 2, None, 0.25, False),
+    }
 
 
 def test_s3_not_paused_when_live_equals_arm_a():
     assert rs.pause_reason(_s3(), _live()) is None
 
 
-def test_s3_shipped_defaults_equal_arm_a():
+def test_s3_shipped_defaults_pause_the_study():
+    # Arm A is the DEPLOYED live control (runtime flags turned the daily and
+    # run-up caps off on 2026-11-23), not the shipped field defaults (3 / 0.10):
+    # a checkout without those runtime flags pauses S3 instead of pairing legs
+    # against a different control.
     live = SimpleNamespace(**{
         f: Settings.model_fields[f].default
         for f in (
@@ -124,15 +136,18 @@ def test_s3_shipped_defaults_equal_arm_a():
             "HMM_BEAR_MIN_SIZE_MULTIPLIER", "PAPER_PIPELINE_SKIP_REGIME_GATES", "HMM_REGIME_GATE_MODE",
         )
     })
-    assert rs.pause_reason(_s3(), live) is None
+    reason = rs.pause_reason(_s3(), live)
+    assert reason is not None and reason.startswith(rs.PAUSE_ENTRY_CONTROL_MISMATCH)
+    assert rs.pause_reason(_s3(), SimpleNamespace(**{
+        **vars(live), "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY": 0, "PAPER_PIPELINE_MAX_RUNUP_20D": 0.0})) is None
 
 
 @pytest.mark.parametrize("field,value", [
     ("PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", 4),
-    ("PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", 0),  # live off != arm A's 3
+    ("PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", 3),  # live 3 != arm A's off
     ("PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", 3),
     ("PAPER_PIPELINE_MAX_RUNUP_20D", 0.20),
-    ("PAPER_PIPELINE_MAX_RUNUP_20D", 0.0),
+    ("PAPER_PIPELINE_MAX_RUNUP_20D", 0.10),
     ("HMM_BEAR_MIN_SIZE_MULTIPLIER", 0.5),
     ("PAPER_PIPELINE_SKIP_REGIME_GATES", False),
     ("HMM_REGIME_GATE_MODE", "block"),
@@ -161,10 +176,7 @@ def test_s3_paused_when_a_setting_is_missing_or_bad(field):
 
 
 def test_s3_none_in_profile_matches_live_zero_or_none():
-    base = _s3()
-    prof = dict(base.entry_profiles)
-    prof["A"] = rs.EntryArmProfile(None, 2, 0.10, 0.25, False)
-    st = replace(base, entry_profiles=prof)
+    st = _s3()  # arm A: daily cap None (off)
     assert rs.pause_reason(st, _live(PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=0)) is None
     assert rs.pause_reason(st, _live(PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=None)) is None
     assert rs.is_paused(st, _live(PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=3))
@@ -173,7 +185,7 @@ def test_s3_none_in_profile_matches_live_zero_or_none():
 def test_s3_regime_veto_control_needs_gates_not_skipped():
     base = _s3()
     prof = dict(base.entry_profiles)
-    prof["A"] = rs.EntryArmProfile(3, 2, 0.10, 0.25, True)
+    prof["A"] = rs.EntryArmProfile(None, 2, None, 0.25, True)
     st = replace(base, entry_profiles=prof)
     assert rs.pause_reason(st, _live(PAPER_PIPELINE_SKIP_REGIME_GATES=False)) is None
     assert rs.is_paused(st, _live(PAPER_PIPELINE_SKIP_REGIME_GATES=True))
@@ -199,8 +211,17 @@ def test_validate_entry_study_rules():
         rs.validate_registry((_bad_entry_study(arms={**dict(base.arms), "B": 2.0}),))
     with pytest.raises(ValueError, match="planned_days"):
         rs.validate_registry((_bad_entry_study(planned_days=None),))
-    with pytest.raises(ValueError, match="planned_days"):
-        rs.validate_registry((_bad_entry_study(min_divergent_days=0),))
+    for name, bad in (("planned_days", 0), ("min_divergent_weeks", None), ("min_divergent_weeks", 0),
+                      ("min_divergent_weeks", 2.5), ("min_divergent_weeks", True),
+                      ("min_agreement_entries", None), ("min_agreement_entries", -1)):
+        with pytest.raises(ValueError, match=name):
+            rs.validate_registry((_bad_entry_study(**{name: bad}),))
+    for bad in (None, 0.0, 1.5, float("nan"), True):
+        with pytest.raises(ValueError, match="max_row_lost_share"):
+            rs.validate_registry((_bad_entry_study(max_row_lost_share=bad),))
+    for bad in (None, "", "  "):
+        with pytest.raises(ValueError, match="benchmark_symbol"):
+            rs.validate_registry((_bad_entry_study(benchmark_symbol=bad),))
     for bad in (0, -1, 2.5, True):
         with pytest.raises(ValueError, match="caps"):
             rs.validate_registry((_bad_entry_study(
@@ -222,3 +243,14 @@ def test_entry_profiles_only_for_entry_studies():
     s2 = rs.get_study("s2_atr_stop")
     with pytest.raises(ValueError, match="entry_profiles only apply"):
         rs.validate_registry((replace(s2, entry_profiles={"A": rs.EntryArmProfile(3, 2, 0.1, 0.25, False)}),))
+
+
+@pytest.mark.parametrize("field,value", [
+    ("planned_days", 60), ("min_divergent_weeks", 8), ("min_agreement_entries", 30),
+    ("max_row_lost_share", 0.1), ("benchmark_symbol", "SPY"),
+])
+def test_entry_only_fields_are_rejected_on_exit_studies(field, value):
+    s2 = rs.get_study("s2_atr_stop")
+    assert getattr(s2, field) is None
+    with pytest.raises(ValueError, match=f"{field} only applies"):
+        rs.validate_registry((replace(s2, **{field: value}),))
