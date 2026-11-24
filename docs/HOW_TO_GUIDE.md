@@ -28,6 +28,8 @@ A practical reference for running, configuring, and interpreting every part of t
 20. [Troubleshooting Common Problems](#20-troubleshooting-common-problems)
 21. [Running the Read-Only State API Securely](#21-running-the-read-only-state-api-securely)
 22. [Using the Retrospective Learning Loop](#22-using-the-retrospective-learning-loop)
+23. [Paper outcome attribution](#23-paper-outcome-attribution-scriptspaper_outcome_reportpy)
+24. [Rule testing](#24-rule-testing)
 
 ---
 
@@ -2377,3 +2379,55 @@ inflate it; it is a comparison aid, not a daily-return Sharpe. The same data fee
 a module sleeve's excess over control is shrunk by `n / (n + DYNAMIC_WEIGHTS_PAPER_PRIOR_N)`
 (default 30) and shown per module in the Strategy Matrix "Dynamic weights" panel, where it only
 changes scores if `DYNAMIC_SIGNAL_WEIGHTS_MODE` is `on` (default `shadow`).
+
+
+## 24. Rule testing
+
+**Where:** Strategy Report Card, section "Rule testing" (read-only). It holds two panels: the
+pre-registered rule studies (`GET /strategy/rule-studies`) and the entry-decision log
+(`GET /strategy/entry-decisions`). Each panel loads on its own, so one failing does not blank the
+other.
+
+### Rule studies (S2, the ATR stop)
+
+A rule study paper-trades the live rule against alternatives on the same entries, as shadow legs
+(virtual positions: no orders, no capital, never counted toward the feature freeze). Each study
+card shows its progress and one **read state**:
+
+| read_state | What it means |
+|---|---|
+| `collecting` | The planned entries or divergent pairs are not reached yet. Progress only; no results. |
+| `read_point_reached_unfrozen` | The read point is reached but nothing is frozen yet. Still no results; the daily timer freezes the read. |
+| `read_pending` | The read point is reached but the read cannot be frozen yet. No results yet. |
+| `frozen` | The read is frozen and written once. Per-arm results and the verdict show only now. |
+| `frozen_unreadable` | A frozen read exists but cannot be parsed. Nothing is shown from it, and the panel says so. |
+| `data_unavailable` | The study's data could not be read. Every number reads "unavailable", never 0. |
+
+**Why the parameters are read-only.** The arms, planned entries, minimum divergent pairs, hard
+stop, minimum A-shadow agreement and significance level are pre-registered in
+`execution/rule_studies.py` and `docs/experiments/s2_atr_stop.md`. Changing them after data comes
+in would void the pre-registration, so changing one is a docs plus code change, not a form.
+
+**The setting a study reads is different.** The live value of `PAPER_PIPELINE_ATR_STOP_MULTIPLE` is
+still edited in Paper Broker, Trade-quality controls (the card links there). If it no longer
+equals the control arm's value, the study is **paused**: no new legs open and existing legs run to
+exit. The card and the controls row both show the live value, the arm value and what to do.
+**To resume,** set the setting back to the control arm's value; the next cycle opens legs again.
+A setting that cannot be read also pauses the study (it fails closed).
+
+**Frozen read.** The daily rule-evidence timer (`scripts/com.investyo.daily-rule-evidence.plist`)
+fills the entry-decision outcomes and, once the read point is reached, freezes the study's read to
+`OUTPUT_DIR/rule_studies/<study>_read.json`. The webapp never writes it; a page load has no side
+effects. Results are shown only from that file, so there is exactly one look at the data.
+
+### Entry decisions (S1, the run-up filter)
+
+The log records every BUY candidate the paper pipeline took or skipped, with the reason, and the
+forward return that followed. Skipped-versus-taken differences are descriptive, not causal.
+For the S1 study (the 20-day run-up cap) the result is **withheld**: the difference and its
+standard error appear only once the study's pre-registered floor (dates, rows, no-bars share,
+horizon, all shown in the panel) is met. Until then the panel shows the withheld text and the
+progress toward the floor. Other groups are exploratory and carry no multiplicity correction.
+
+The `PAPER_PIPELINE_MAX_RUNUP_20D` row in Trade-quality controls says S1 is measuring that rule.
+There is no registered value to compare against, so no mismatch warning is shown.
