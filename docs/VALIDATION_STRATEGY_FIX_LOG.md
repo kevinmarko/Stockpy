@@ -3736,6 +3736,61 @@ recorded as `{T: 64, k: 1, w: 0.5, F: 0.03}`. Results:
 
 Nothing was re-tuned to change the verdict: the live configuration is still **not validated**.
 
+### paper_rules_family on the HMM fit ensemble (2026-11-23): PASS, live config still unvalidated
+
+**Re-run after #1330** (`HMM_ENSEMBLE_SEEDS` [42, 1, 2] × `HMM_ENSEMBLE_WINDOW_DAYS` [504, 730]).
+Command: `python -m scripts.refresh_validations --strategies paper_rules_family --workers 2`, run
+from the main checkout at `f24b24ad7`, cold PIT cache, finished 20:16 ET. The ensemble's PIT HMM
+gave readings on 5,388 of 5,508 rows, 2005-06-24..2026-11-23.
+
+**Family verdict.** 10 harness trials, 15 effective; harness-selected variant `V3R`, which is raw
+HMM, not calibrated:
+
+| | Sharpe | DSR | MaxDD | PBO | coverage | deployable |
+|---|---|---|---|---|---|---|
+| this run | 0.881 | 1.000 | 8.7% | **0.400** | 101/101 | `True` |
+| BAA10Y single-fit run (above) | 0.756 | — | — | 0.733 | — | `False` |
+
+PBO is below 0.5, so the family passes. Sharpe variance across variants is now 0.0045 (it was
+0.0007), so the variants are less alike than on the single-fit run.
+
+**Calibration test.** It passes at the grid cell `{T: 20, k: 1}`: Kendall tau 1.0, monotone over
+five populated buckets, 4,888 readings, ambiguous rate 0.1%. So V1/V2/V3/V3X ran at **T = 20**, not
+the live T = 64. Their recorded cell is `{T: 20, k: 1, w: 0.5, F: 0.03, C: BAA10Y, E:
+s1,2,42|w504,730}`. These numbers do not validate the live T = 64.
+
+**Per variant.** DSR is deflated for 15 trials, and every variant's is ≥ 0.993.
+
+| variant | full-sample Sharpe | full-sample MaxDD | from-2025 Sharpe |
+|---|---|---|---|
+| V3R | 0.886 | 13.1% | 0.429 |
+| V3RX | 0.881 | 12.8% | 0.326 |
+| V2 | 0.816 | 15.9% | 0.520 |
+| V0X | 0.800 | 18.4% | 0.607 |
+| V3X | 0.768 | 18.5% | 0.396 |
+| V3 | 0.757 | 18.2% | 0.560 |
+| NONE | 0.750 | 18.0% | 0.356 |
+| V0 | 0.742 | 19.6% | 0.660 |
+| V1 | 0.690 | 24.5% | 0.413 |
+| N | 0.677 | 29.9% | 0.353 |
+
+The family's best variants use the raw HMM. The calibrated ones (V1–V3X) sit mid-pack, so this run
+is not evidence that the calibration itself adds return.
+
+**Preflight.** `check_validation_reports` no longer reports a calibration mismatch: the ensemble
+`E` matches live. It still fails main_pipeline for reasons unrelated to this change:
+- the live paper-rules config (`entry_cap 0, sector_cap 2, atr_stop 2.5, cooldown 5, max_runup_20d
+  0.0`) matches no pre-registered variant;
+- `PAPER_PIPELINE_PROBE_WEIGHT` cold-start sizing is not replayed.
+
+The live configuration is therefore **still not validated**. Nothing was re-tuned to reach this
+verdict. The per-variant registry entries were not re-run, so their own single-trial rows are older.
+
+**Open for the operator** (not acted on):
+- whether the live temperature should follow the calibration test (T = 20 now, T = 1 on the
+  previous run, live is T = 64);
+- whether the live paper-rules config should be brought back to a pre-registered variant.
+
 ### paper_rules_family with the BAA10Y credit input (2026-11-23): honest FAIL on PBO
 
 **Re-run with the long-history credit input (2026-11-23, after #1326: `HMM_CREDIT_SPREAD_SERIES=BAA10Y`).**
