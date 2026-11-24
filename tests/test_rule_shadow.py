@@ -434,3 +434,233 @@ def test_legs_open_only_in_the_entry_session(tmp_path):
     # The same entry, still in its own ET session, opens normally.
     s = _run(st, _paper(), _df(("AAPL", "BUY", 101.0, 2.0)), now=T0 + timedelta(hours=5))
     assert s["opened"] == 3
+
+
+# -- entry studies (S3): legs from the cycle's BUY candidates -----------------
+
+S3 = get_study("s3_entry_rules")
+# A Wednesday 15:00 UTC = 10:00 ET, on the S3 start date.
+T3 = datetime(2026, 11, 25, 15, 0, tzinfo=timezone.utc)
+LIVE3 = SimpleNamespace(
+    PAPER_PIPELINE_ATR_STOP_MULTIPLE=2.5, PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=3,
+    PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR=2, PAPER_PIPELINE_MAX_RUNUP_20D=0.10,
+    HMM_BEAR_MIN_SIZE_MULTIPLIER=0.25, PAPER_PIPELINE_SKIP_REGIME_GATES=True,
+    HMM_REGIME_GATE_MODE="size_down", MAX_POSITION_WEIGHT=0.10,
+)
+
+
+@pytest.fixture
+def entry_pause(monkeypatch):
+    """Entry-study pause verdict under test control (exit studies keep the
+    real rule), so these tests pin the runner, not the pause vocabulary."""
+    from execution import rule_studies
+
+    real = rule_studies.pause_reason
+    state = {"reason": None}
+
+    def fake(study, settings_obj=None):
+        if getattr(study, "kind", None) == rule_studies.KIND_ENTRY:
+            return state["reason"]
+        return real(study, settings_obj)
+
+    monkeypatch.setattr(rule_studies, "pause_reason", fake)
+    return state
+
+
+def _cand3(sym, outcome="taken", reason="submitted", sector="Tech", price=100.0, ew=0.02, **kw):
+    d = {"symbol": sym, "outcome": outcome, "reason": reason, "sector": sector,
+         "decision_price": price, "effective_weight": ew, "kelly_target": ew,
+         "regime_multiplier": 0.6, "hmm_risk_on_probability": 0.6, "roc_20": 0.01,
+         "rule_regime": None}
+    d.update(kw)
+    return d
+
+
+def _ec(*cands, decided=T3, cycle="cyc-1"):
+    return {"cycle_id": cycle, "decided_at": decided, "candidates": list(cands)}
+
+
+def _run3(store, ec, now=T3, paper=None, df=None, studies=(S3,), **kw):
+    if df is None:
+        if ec:
+            df = _df(*[(c["symbol"], "BUY", c["decision_price"] or 1.0, 2.0) for c in ec["candidates"]])
+        else:
+            df = _df(("AAPL", "HOLD", 100.0, 2.0))
+    return _run(store, paper or FakePaperStore(), df, now=now, settings_obj=LIVE3,
+                studies=list(studies), entry_candidates=ec, **kw)
+
+
+def _s3(store):
+    return store.read_frame("s3_entry_rules")
+
+
+def test_entry_study_opens_no_exit_style_legs_from_main_pipeline_entries(tmp_path, entry_pause):
+    st = _store(tmp_path)
+    paper = _paper(ts=datetime(2026, 11, 25, 14, 45))
+    s = _run(st, paper, _df(("AAPL", "BUY", 101.0, 2.0)), now=T3, settings_obj=LIVE3,
+             studies=[get_study("s2_atr_stop"), S3])
+    assert s["error"] is None
+    assert s["studies"]["s2_atr_stop"]["opened"] == 3
+    assert s["studies"]["s3_entry_rules"]["opened"] == 0
+    assert s["studies"]["s3_entry_rules"]["entry"]["skipped_reason"] == "no_candidates"
+    assert set(st.read_frame()["study_id"]) == {"s2_atr_stop"}
+    assert rsh.plan_new_legs(S3, positions=paper.positions, entry_ts_by_symbol=paper.entry_ts,
+                             entry_indicators_by_symbol={}, rows={}, existing_entries=set()) == ([], {})
+
+
+def test_entry_candidates_open_one_leg_per_entering_arm(tmp_path, entry_pause):
+    st = _store(tmp_path)
+    s = _run3(st, _ec(_cand3("AAA"), _cand3("BBB", "skipped", "runup_20d_above_max", ew=None,
+                                            kelly_target=0.03, roc_20=0.3)))
+    assert s["error"] is None
+    e = s["studies"]["s3_entry_rules"]["entry"]
+    assert e["candidates"] == 2 and e["skipped_reason"] is None and e["error"] is None
+    legs = _s3(st)
+    # AAA in all six arms; BBB (run-up-skipped live) in C only.
+    assert len(legs) == 7 and s["opened"] == 7
+    assert sorted(legs[legs["symbol"] == "BBB"]["arm"]) == ["C"]
+    assert e["arms"]["C"] == {"planned": 2, "opened": 2, "skipped": {}}
+    assert e["arms"]["A"]["skipped"] == {"runup_20d_above_max": 1}
+    assert legs[(legs["arm"] == "C") & (legs["symbol"] == "BBB")]["weight"].iloc[0] == pytest.approx(0.03)
+    a = legs[(legs["arm"] == "A") & (legs["symbol"] == "AAA")].iloc[0]
+    assert a["source_entry_ts"] == pd.Timestamp(T3) and a["source_entry_price"] == 100.0
+    assert a["weight"] == pytest.approx(0.02) and a["atr_multiple"] == 2.5 and a["entry_atr"] == 2.0
+    e_leg = legs[(legs["arm"] == "E") & (legs["symbol"] == "AAA")].iloc[0]
+    assert e_leg["weight"] == pytest.approx(0.02 / 0.6)
+
+
+def test_entry_legs_respect_may_persist(tmp_path, entry_pause):
+    st = _store(tmp_path)
+    s = _run3(st, _ec(_cand3("AAA")), may=lambda: False)
+    assert s["persist_blocked"] is True and s["opened"] == 0
+    assert st.read_frame().empty
+
+
+def test_entry_legs_gate_checked_per_write(tmp_path, entry_pause):
+    st = _store(tmp_path)
+    calls = []
+
+    def may():
+        calls.append(1)
+        return len(calls) <= 2  # two arms' writes, then the cycle is abandoned
+
+    s = _run3(st, _ec(_cand3("AAA")), may=may)
+    assert s["persist_blocked"] is True and s["opened"] == 2
+    assert sorted(_s3(st)["arm"]) == ["A", "B"]
+
+
+def test_entry_legs_need_the_market_open(tmp_path, entry_pause):
+    st = _store(tmp_path)
+    s = _run3(st, _ec(_cand3("AAA")), market_open=False)
+    assert s["ran"] is False and st.read_frame().empty
+
+
+def test_paused_entry_study_opens_nothing(tmp_path, entry_pause):
+    st = _store(tmp_path)
+    entry_pause["reason"] = "control_setting_changed:PAPER_PIPELINE_MAX_RUNUP_20D=0.2"
+    s = _run3(st, _ec(_cand3("AAA")))
+    assert s["studies"]["s3_entry_rules"]["paused"].startswith("control_setting_changed")
+    assert s["opened"] == 0 and st.read_frame().empty
+
+
+def test_entry_legs_are_idempotent_per_decision(tmp_path, entry_pause):
+    st = _store(tmp_path)
+    ec = _ec(_cand3("AAA"), _cand3("BBB", sector="Health"))
+    assert _run3(st, ec)["opened"] == 12
+    s = _run3(st, ec)
+    assert s["opened"] == 0 and len(_s3(st)) == 12
+
+
+def test_stale_and_pre_start_candidates_open_nothing(tmp_path, entry_pause):
+    st = _store(tmp_path)
+    s = _run3(st, _ec(_cand3("AAA"), decided=T3 - timedelta(days=1)))
+    assert s["studies"]["s3_entry_rules"]["entry"]["skipped_reason"] == "before_study_start"
+    s = _run3(st, _ec(_cand3("AAA")), now=T3 + timedelta(days=1))
+    assert s["studies"]["s3_entry_rules"]["entry"]["skipped_reason"] == "late_open"
+    assert st.read_frame().empty
+
+
+@pytest.mark.parametrize("bad,why", [
+    ({"candidates": "x", "decided_at": T3}, "candidates_malformed"),
+    ({"candidates": [], "decided_at": T3}, "no_candidates"),
+    ({"decided_at": "garbage", "candidates": [{}]}, "candidates_malformed"),
+    ("not a mapping", "candidates_malformed"),
+])
+def test_malformed_candidates_are_reported_not_raised(tmp_path, entry_pause, bad, why):
+    st = _store(tmp_path)
+    s = _run(st, FakePaperStore(), _df(("AAA", "BUY", 1.0, 1.0)), now=T3, settings_obj=LIVE3,
+             studies=[S3], entry_candidates=bad)
+    assert s["error"] is None and s["opened"] == 0
+    assert s["studies"]["s3_entry_rules"]["entry"]["skipped_reason"] == why
+
+
+def test_entry_legs_exit_through_the_shared_loop(tmp_path, entry_pause):
+    st = _store(tmp_path)
+    _run3(st, _ec(_cand3("AAA")))
+    s = _run3(st, None, now=T3 + timedelta(hours=1), df=_df(("AAA", "SELL", 98.0, 2.0)))
+    assert s["closed"] == 6 and s["closed_by_reason"] == {"signal_sell": 6}
+    legs = _s3(st)
+    assert set(legs["status"]) == {"closed"} and set(legs["gross_ret"].round(6)) == {-0.02}
+
+
+def test_entry_leg_atr_stop_uses_the_decision_row_atr(tmp_path, entry_pause):
+    st = _store(tmp_path)
+    _run3(st, _ec(_cand3("AAA")))  # row ATR 2.0 -> stop at 100 - 2.5 x 2 = 95
+    s = _run3(st, None, now=T3 + timedelta(hours=1), df=_df(("AAA", "HOLD", 95.5, 9.0)))
+    assert s["closed"] == 0
+    s = _run3(st, None, now=T3 + timedelta(hours=2), df=_df(("AAA", "HOLD", 95.0, 9.0)))
+    assert s["closed_by_reason"] == {"stop_atr": 6}
+
+
+def test_daily_cap_counts_the_arms_earlier_legs_this_session(tmp_path, entry_pause):
+    st = _store(tmp_path)
+    _run3(st, _ec(_cand3("X1", sector="S1"), _cand3("X2", sector="S2")))
+    later = T3 + timedelta(minutes=15)
+    s = _run3(st, _ec(_cand3("Y1", sector="S3"), _cand3("Y2", sector="S4"), decided=later, cycle="cyc-2"),
+              now=later)
+    arms = s["studies"]["s3_entry_rules"]["entry"]["arms"]
+    assert arms["A"]["planned"] == 1 and arms["A"]["skipped"] == {"daily_entry_cap": 1}
+    assert arms["B"]["planned"] == 2
+    # Next session the daily count starts again.
+    nxt = T3 + timedelta(days=1)
+    s = _run3(st, _ec(_cand3("Z1", sector="S5"), decided=nxt, cycle="cyc-3"), now=nxt)
+    assert s["studies"]["s3_entry_rules"]["entry"]["arms"]["A"]["planned"] == 1
+
+
+def test_pre_study_positions_count_toward_the_sector_cap(tmp_path, entry_pause):
+    st = _store(tmp_path)
+    paper = FakePaperStore(
+        positions=[{"symbol": "OLD1", "qty": 1.0, "avg_entry_price": 10.0},
+                   {"symbol": "NEW1", "qty": 1.0, "avg_entry_price": 10.0}],
+        entry_ts={"OLD1": datetime(2026, 11, 20, 15, 0), "NEW1": datetime(2026, 11, 25, 14, 0)},
+    )
+    df = _df(("OLD1", "HOLD", 10.0, 1.0), ("NEW1", "HOLD", 10.0, 1.0),
+             ("T1", "BUY", 100.0, 2.0), ("T2", "BUY", 100.0, 2.0)).assign(sector="Tech")
+    s = _run3(st, _ec(_cand3("T1"), _cand3("T2")), paper=paper, df=df)
+    arms = s["studies"]["s3_entry_rules"]["entry"]["arms"]
+    # OLD1 (pre-study, Tech) + T1 fill Tech's two slots; NEW1 is post-study
+    # (an arm's own legs stand for it), so it does not count.
+    assert arms["A"]["planned"] == 1 and arms["A"]["skipped"] == {"sector_cap": 1}
+    assert arms["B"]["planned"] == 2
+
+
+def test_entry_study_failure_does_not_stop_exit_studies(tmp_path, entry_pause, monkeypatch):
+    from execution import entry_rule_arms
+
+    def boom(*a, **k):
+        raise RuntimeError("arm state broke")
+
+    monkeypatch.setattr(entry_rule_arms, "arm_states_from_legs", boom)
+    st = _store(tmp_path)
+    paper = _paper(ts=datetime(2026, 11, 25, 14, 45))
+    s = _run(st, paper, _df(("AAPL", "BUY", 101.0, 2.0)), now=T3, settings_obj=LIVE3,
+             studies=[S3, get_study("s2_atr_stop")], entry_candidates=_ec(_cand3("AAPL")))
+    assert s["error"] is None
+    assert "arm state broke" in s["studies"]["s3_entry_rules"]["entry"]["error"]
+    assert s["studies"]["s2_atr_stop"]["opened"] == 3
+
+
+def test_entry_legs_never_touch_the_paper_account(tmp_path, entry_pause):
+    paper = FakePaperStore()
+    _run3(_store(tmp_path), _ec(_cand3("AAA")), paper=paper)
+    assert paper.writes == 0

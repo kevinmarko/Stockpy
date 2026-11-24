@@ -1,0 +1,499 @@
+"""Entry-rule study arms (S3): which BUY candidates each arm would enter.
+
+Design: ``.claude/s3_entry_rule_arms_implementation_plan.md`` ("Arms", "How it
+works"). Pure and deterministic: no I/O, no settings writes, never raises.
+
+Input is the cycle's main_pipeline BUY candidates as the entry-decision
+recorder kept them (``data/entry_decision_store.py::EntryDecision`` fields, in
+the live loop's processing order: ``main_orchestrator._publish_entry_candidates``).
+For every arm of a ``kind="entry"`` study (``execution/rule_studies.py``,
+:class:`~execution.rule_studies.EntryArmProfile`) the candidates are walked in
+that order and each one is decided in the live chain's order:
+
+1. **What every arm shares, as recorded live.** A candidate the live loop
+   skipped for a reason the arms do not vary (stop cooldown, earnings
+   blackout, a global rule failure, kill switch, ``cycle_error``, a risk-gate
+   or broker reject, ``unsizable``, ``kelly_nonpositive``, the probe being
+   withheld, sleeve-short cash, ...) opens no leg in ANY arm: counted as
+   ``live:<reason>``. The arms vary only the last two rules of the live chain
+   (run-up, then caps), so a candidate the live loop stopped at one of those
+   already passed every shared rule before it.
+2. **Run-up** (:func:`execution.paper_entry_rules.runup_reason`) at the arm's
+   ``max_runup_20d`` on the recorded ``roc_20``; an arm with the cap off
+   ignores it. An unmeasured ``roc_20`` withholds (the live rule fails closed).
+3. **Caps** (:class:`execution.paper_entry_rules.EntryBudget`, the live class):
+   the daily count is the arm's own legs opened this ET session; the
+   per-sector count is the arm's own open legs plus main_pipeline's real open
+   positions entered before the study started, with each open symbol's
+   sector read from this cycle's dashboard rows (``UNKNOWN`` without one), as
+   the live budget does. A leg opened this cycle spends the budget, so caps
+   are path-dependent in candidate order. A live ``entry_count_unavailable``
+   (the live loop could not count today's fills) withholds in every arm whose
+   daily cap is on (fail closed) and does not apply to an arm without one.
+4. **Measured inputs.** No finite positive decision price, or no measured
+   weight, opens nothing (CONSTRAINT #4).
+5. **Regime veto** (arms with ``regime_veto`` only): ``rule_regime`` naming a
+   veto (``macro_kill_switch``/``hmm_regime``) or an unjudgeable verdict
+   (``unavailable``/``error``/``not_evaluated``/missing) withholds; ``None``
+   and ``"off"`` pass. Checked after the caps, like the live risk gate at
+   submission, and like it never spends a cap slot.
+
+**Weight.** The recorded ``effective_weight`` (the weight the live order was
+sized at); for a candidate the live loop withheld before sizing, the raw
+``kelly_target`` when it is finite and > 0 (the live loop sizes such a BUY at
+exactly its Kelly Target). A zero-Kelly candidate withheld before sizing would
+have been probe-sized, which the recorder does not keep: no leg
+(``weight_unmeasured``). The arm's regime level rescales it:
+``weight x max(arm_floor, p) / live_multiplier``, where ``live_multiplier``
+is the recorded ``regime_multiplier`` (else ``max(live_floor, p)``) and ``p``
+is the recorded HMM risk-on probability; with ``p`` unmeasured, a live
+multiplier above the live floor IS ``p``, and one at the floor means
+``p <= live_floor``, so an arm floor at or above the live floor gives
+``arm_floor``. An arm at the live floor keeps the weight unchanged. The
+result is clamped to ``MAX_POSITION_WEIGHT``.
+
+Honest limits (also in ``docs/experiments/s3_entry_rules.md``): a candidate an
+arm enters that the live loop stopped at a varied rule never reached sizing,
+the risk gate or the broker, so those later stages are assumed to pass; the
+probe's gross budget and path-dependent risk checks (heat, gross, positions)
+are not re-simulated for arms that enter more names; and only names the live
+loop saw as BUY candidates (not held live) can be entered.
+"""
+from __future__ import annotations
+
+import logging
+import math
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+
+logger = logging.getLogger(__name__)
+
+OUTCOME_TAKEN = "taken"
+OUTCOME_SKIPPED = "skipped"
+
+#: Live skip reasons of the rules the arms vary (paper_entry_rules' strings).
+RUNUP_REASONS = frozenset({"runup_20d_above_max", "runup_20d_unavailable"})
+CAP_REASONS = frozenset({"daily_entry_cap", "sector_cap"})
+ENTRY_COUNT_UNAVAILABLE = "entry_count_unavailable"
+VARIED_REASONS = RUNUP_REASONS | CAP_REASONS | {ENTRY_COUNT_UNAVAILABLE}
+
+#: ``rule_regime`` values that let a vetoing arm enter.
+REGIME_PASS_VALUES = (None, "off")
+#: ``rule_regime`` values meaning the veto could not be judged (fail closed).
+REGIME_UNJUDGED_VALUES = frozenset({"unavailable", "error", "not_evaluated"})
+
+# Arm-level skip reasons (stable strings: tests and the report agree on them).
+LIVE_PREFIX = "live:"
+SKIP_ALREADY_OPEN = "already_open"
+SKIP_DUPLICATE = "duplicate_candidate"
+SKIP_BAD_CANDIDATE = "bad_candidate"
+SKIP_PRICE_UNMEASURED = "price_unmeasured"
+SKIP_WEIGHT_UNMEASURED = "weight_unmeasured"
+SKIP_REGIME_MULTIPLIER_UNMEASURED = "regime_multiplier_unmeasured"
+SKIP_REGIME_P_UNMEASURED = "regime_p_unmeasured"
+SKIP_REGIME_VETO = "regime_veto"
+SKIP_REGIME_UNAVAILABLE = "regime_unavailable"
+SKIP_ARM_STATE_UNAVAILABLE = "arm_state_unavailable"
+SKIP_MAX_WEIGHT_UNAVAILABLE = "max_position_weight_unavailable"
+SKIP_ERROR = "error"
+
+ATR_SOURCE_DECISION_ROW = "decision_row"
+ATR_SOURCE_UNAVAILABLE = "unavailable"
+
+_TOL = 1e-9
+
+
+@dataclass(frozen=True)
+class ArmState:
+    """One arm's ledger state before this cycle's candidates.
+
+    ``open_symbols``: symbols with an open leg of this arm (open BEFORE this
+    cycle's exits, as the live budget counts positions at cycle start).
+    ``entries_today``: legs of this arm opened earlier this ET session (any
+    status)."""
+
+    open_symbols: frozenset = frozenset()
+    entries_today: int = 0
+
+
+@dataclass
+class EntryArmPlan:
+    """Result of :func:`plan_entry_arm_legs`.
+
+    ``legs``: rows for ``RuleShadowStore.open_legs`` (with ``weight``).
+    ``skipped``: ``{arm: {reason: count}}``. ``decisions``: ``{arm: {SYMBOL:
+    None (entered) | reason}}`` in candidate order. ``error``: set when the
+    whole plan failed (then no legs)."""
+
+    legs: List[Dict[str, Any]] = field(default_factory=list)
+    skipped: Dict[str, Dict[str, int]] = field(default_factory=dict)
+    decisions: Dict[str, Dict[str, Optional[str]]] = field(default_factory=dict)
+    error: Optional[str] = None
+
+    def entered(self, arm: str) -> List[str]:
+        return [s for s, why in self.decisions.get(arm, {}).items() if why is None]
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+def _positive_finite(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if (math.isfinite(f) and f > 0) else None
+
+
+def _probability(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if (math.isfinite(f) and 0.0 <= f <= 1.0) else None
+
+
+def _utc(dt: Any) -> Optional[datetime]:
+    if not isinstance(dt, datetime):
+        try:
+            import pandas as pd
+
+            ts = pd.Timestamp(dt)
+            if pd.isna(ts):
+                return None
+            dt = ts.to_pydatetime()
+        except Exception:  # noqa: BLE001
+            return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def is_varied_reason(reason: Any) -> bool:
+    """True for a live skip reason produced by a rule the entry arms vary."""
+    return str(reason or "") in VARIED_REASONS
+
+
+def candidate_weight(cand: Mapping[str, Any]) -> Optional[float]:
+    """The weight the live loop sized (or, withheld before sizing, would have
+    sized at exactly) this candidate at; None when not measured."""
+    w = _positive_finite(cand.get("effective_weight"))
+    if w is not None:
+        return w
+    return _positive_finite(cand.get("kelly_target"))
+
+
+def arm_weight(
+    cand: Mapping[str, Any],
+    profile: Any,
+    *,
+    live_floor: float,
+    max_position_weight: float,
+) -> Tuple[Optional[float], Optional[str]]:
+    """``(weight, None)`` for the arm's regime level, or ``(None, reason)``."""
+    base = candidate_weight(cand)
+    if base is None:
+        return None, SKIP_WEIGHT_UNMEASURED
+    arm_floor = float(profile.regime_size_floor)
+    if abs(arm_floor - float(live_floor)) <= _TOL:
+        ratio = 1.0
+    else:
+        p = _probability(cand.get("hmm_risk_on_probability"))
+        live_mult = _positive_finite(cand.get("regime_multiplier"))
+        if live_mult is None and p is not None:
+            live_mult = max(float(live_floor), p) if max(float(live_floor), p) > 0 else None
+        if live_mult is None:
+            return None, SKIP_REGIME_MULTIPLIER_UNMEASURED
+        if p is not None:
+            arm_mult = max(arm_floor, p)
+        elif live_mult > float(live_floor) + _TOL:
+            arm_mult = max(arm_floor, live_mult)  # above the floor the multiplier IS p
+        elif arm_floor >= float(live_floor) - _TOL:
+            arm_mult = arm_floor  # p <= live floor <= arm floor
+        else:
+            return None, SKIP_REGIME_P_UNMEASURED
+        ratio = arm_mult / live_mult
+    w = base * ratio
+    if not math.isfinite(w) or w <= 0:
+        return None, SKIP_WEIGHT_UNMEASURED
+    return min(w, float(max_position_weight)), None
+
+
+def regime_veto_reason(cand: Mapping[str, Any]) -> Optional[str]:
+    """Why a vetoing arm withholds this candidate, or None to allow it."""
+    if "rule_regime" not in cand:
+        return SKIP_REGIME_UNAVAILABLE
+    v = cand.get("rule_regime")
+    if v in REGIME_PASS_VALUES:
+        return None
+    if str(v) in REGIME_UNJUDGED_VALUES:
+        return SKIP_REGIME_UNAVAILABLE
+    return f"{SKIP_REGIME_VETO}:{v}"
+
+
+def sector_lookup(rows_by_symbol: Optional[Mapping[str, Mapping[str, Any]]]) -> Dict[str, str]:
+    """``{SYMBOL: sector bucket}`` from this cycle's dashboard rows (live's
+    ``sector_by_symbol``)."""
+    from execution.paper_entry_rules import row_sector
+
+    out: Dict[str, str] = {}
+    for sym, row in (rows_by_symbol or {}).items():
+        try:
+            out[str(sym).upper()] = row_sector(row)
+        except Exception:  # noqa: BLE001 -- an unreadable row is UNKNOWN, like no row
+            continue
+    return out
+
+
+def arm_states_from_legs(
+    study: Any,
+    open_legs: Any,
+    all_legs: Any,
+    *,
+    session_date: Any,
+    exclude_source_ts: Any = None,
+) -> Dict[str, ArmState]:
+    """Per-arm :class:`ArmState` from shadow-ledger frames.
+
+    ``open_legs``: legs open BEFORE this cycle's exits. ``all_legs``: every
+    leg (any status), for the session count. Legs whose ``source_entry_ts``
+    equals ``exclude_source_ts`` (this cycle's own decision time) are left
+    out, so re-planning the same cycle gives the same legs and the store's
+    insert-or-ignore keeps it idempotent. Raises on unusable frames (the
+    caller fails closed)."""
+    import pandas as pd
+
+    from shared.market_hours import et_session_date
+
+    excl = _utc(exclude_source_ts)
+    excl_ts = pd.Timestamp(excl) if excl is not None else None
+
+    def _study_rows(df: Any) -> Any:
+        if df is None or len(df) == 0:
+            return pd.DataFrame(columns=["arm", "symbol", "source_entry_ts"])
+        d = df[df["study_id"].astype(str) == str(study.study_id)]
+        ts = pd.to_datetime(d["source_entry_ts"], utc=True, errors="coerce")
+        d = d.assign(_ts=ts)
+        if excl_ts is not None:
+            d = d[d["_ts"] != excl_ts]
+        return d
+
+    o = _study_rows(open_legs)
+    a = _study_rows(all_legs)
+    out: Dict[str, ArmState] = {}
+    if len(a):
+        a_dates = a["_ts"].map(lambda t: et_session_date(t.to_pydatetime()) if pd.notna(t) else None)
+        today = a[a_dates == session_date]
+        counts = today.groupby(today["arm"].astype(str)).size().to_dict()
+    else:
+        counts = {}
+    if len(o):
+        opens = {
+            str(arm): frozenset(str(s).upper() for s in grp["symbol"])
+            for arm, grp in o.groupby(o["arm"].astype(str))
+        }
+    else:
+        opens = {}
+    for arm in study.arm_ids:
+        out[arm] = ArmState(open_symbols=opens.get(arm, frozenset()), entries_today=int(counts.get(arm, 0)))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# The simulator
+# ---------------------------------------------------------------------------
+
+def _decide_one(
+    cand: Mapping[str, Any],
+    sym: str,
+    profile: Any,
+    budget: Any,
+    open_now: Set[str],
+    *,
+    live_floor: float,
+    max_position_weight: float,
+) -> Tuple[Optional[str], Optional[float], Optional[str]]:
+    """``(reason, weight, sector)`` for one candidate in one arm; reason None
+    = enter. Pure: the caller spends the budget."""
+    from execution.paper_entry_rules import normalize_sector, runup_reason
+
+    outcome = str(cand.get("outcome") or "")
+    live_reason = str(cand.get("reason") or "")
+    if outcome == OUTCOME_TAKEN:
+        pass
+    elif outcome == OUTCOME_SKIPPED and is_varied_reason(live_reason):
+        pass
+    elif outcome == OUTCOME_SKIPPED:
+        return f"{LIVE_PREFIX}{live_reason or 'unknown'}", None, None
+    else:
+        return SKIP_BAD_CANDIDATE, None, None
+    if sym in open_now:
+        return SKIP_ALREADY_OPEN, None, None
+    # Run-up, at the arm's own cap (off -> ignored).
+    if profile.max_runup_20d is not None:
+        why = runup_reason({"ROC_20": cand.get("roc_20")}, float(profile.max_runup_20d))
+        if why is not None:
+            return why, None, None
+    # Caps (the live EntryBudget, on the arm's own counts).
+    sector = normalize_sector(cand.get("sector"))
+    if live_reason == ENTRY_COUNT_UNAVAILABLE and outcome == OUTCOME_SKIPPED and profile.max_new_entries_per_day:
+        return ENTRY_COUNT_UNAVAILABLE, None, None
+    if budget is not None:
+        why = budget.check(sector)
+        if why is not None:
+            return why, None, None
+    if _positive_finite(cand.get("decision_price")) is None:
+        return SKIP_PRICE_UNMEASURED, None, None
+    weight, why = arm_weight(cand, profile, live_floor=live_floor, max_position_weight=max_position_weight)
+    if why is not None:
+        return why, None, None
+    if profile.regime_veto:
+        why = regime_veto_reason(cand)
+        if why is not None:
+            return why, None, None
+    return None, weight, sector
+
+
+def plan_entry_arm_legs(
+    study: Any,
+    candidates: Sequence[Mapping[str, Any]],
+    arm_state: Mapping[str, ArmState],
+    *,
+    decided_at: Any,
+    cycle_id: Optional[str] = None,
+    pre_study_open_symbols: Iterable[str] = (),
+    rows_by_symbol: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    max_position_weight: Optional[float] = None,
+    live_regime_floor: Optional[float] = None,
+) -> EntryArmPlan:
+    """Legs each arm of the entry ``study`` opens from this cycle's
+    ``candidates``. Never raises.
+
+    ``arm_state``: ``{arm: ArmState}``; an arm missing from it opens nothing
+    (``arm_state_unavailable``). ``pre_study_open_symbols``: main_pipeline's
+    real open positions entered before ``study.start_date`` (they count
+    toward every arm's sector cap). ``rows_by_symbol``: this cycle's dashboard
+    rows (sectors of open symbols; ``Market Cap`` and ``ATR`` for the leg).
+    ``max_position_weight`` defaults to ``settings.MAX_POSITION_WEIGHT``;
+    ``live_regime_floor`` to the control arm's ``regime_size_floor`` (the
+    study pauses when the live floor differs from it). Every leg's
+    ``source_entry_ts`` is ``decided_at`` and its entry price the recorded
+    ``decision_price``; ``cycle_id`` is informational (the caller stamps
+    ``opened_cycle_id``).
+    """
+    plan = EntryArmPlan()
+    try:
+        from execution.paper_entry_rules import EntryBudget, UNKNOWN_SECTOR
+
+        profiles = dict(getattr(study, "entry_profiles", {}) or {})
+        arm_ids = list(getattr(study, "arm_ids", None) or profiles.keys())
+        for arm in arm_ids:
+            plan.skipped[arm] = {}
+            plan.decisions[arm] = {}
+        src_ts = _utc(decided_at)
+        if src_ts is None:
+            plan.error = "decided_at_unavailable"
+            return plan
+        if live_regime_floor is None:
+            live_regime_floor = float(profiles[study.control_arm].regime_size_floor)
+        if max_position_weight is None:
+            from settings import settings as _s
+
+            max_position_weight = getattr(_s, "MAX_POSITION_WEIGHT", None)
+        max_w = _positive_finite(max_position_weight)
+        live_floor = float(live_regime_floor)
+        if not math.isfinite(live_floor):
+            raise ValueError("live regime floor is not finite")
+        sectors = sector_lookup(rows_by_symbol)
+        pre_study = {str(s).upper() for s in pre_study_open_symbols if str(s).strip()}
+        rows = {str(k).upper(): v for k, v in (rows_by_symbol or {}).items()}
+        cands = list(candidates or [])
+
+        for arm in arm_ids:
+            skipped = plan.skipped[arm]
+            decisions = plan.decisions[arm]
+
+            def _skip(sym: str, why: str) -> None:
+                skipped[why] = skipped.get(why, 0) + 1
+                if sym:
+                    decisions.setdefault(sym, why)
+
+            profile = profiles.get(arm)
+            state = arm_state.get(arm) if isinstance(arm_state, Mapping) else None
+            fail_all = None
+            if profile is None or not isinstance(state, ArmState):
+                fail_all = SKIP_ARM_STATE_UNAVAILABLE
+            elif max_w is None:
+                fail_all = SKIP_MAX_WEIGHT_UNAVAILABLE
+            if fail_all is not None:
+                for c in cands:
+                    _skip(str((c or {}).get("symbol") or "").strip().upper(), fail_all)
+                continue
+            open_now: Set[str] = {str(s).upper() for s in state.open_symbols}
+            budget = None
+            daily = profile.max_new_entries_per_day
+            per_sector = profile.max_positions_per_sector
+            if daily is not None or per_sector is not None:
+                counts: Dict[str, int] = {}
+                for s in open_now | pre_study:
+                    sec = sectors.get(s, UNKNOWN_SECTOR)
+                    counts[sec] = counts.get(sec, 0) + 1
+                budget = EntryBudget(
+                    remaining_entries=(None if daily is None else max(0, int(daily) - int(state.entries_today))),
+                    max_per_sector=int(per_sector or 0),
+                    sector_counts=counts,
+                )
+            seen: Set[str] = set()
+            for cand in cands:
+                sym = ""
+                try:
+                    if not isinstance(cand, Mapping):
+                        _skip("", SKIP_BAD_CANDIDATE)
+                        continue
+                    sym = str(cand.get("symbol") or "").strip().upper()
+                    if not sym:
+                        _skip("", SKIP_BAD_CANDIDATE)
+                        continue
+                    if sym in seen:
+                        skipped[SKIP_DUPLICATE] = skipped.get(SKIP_DUPLICATE, 0) + 1
+                        continue
+                    seen.add(sym)
+                    why, weight, sector = _decide_one(
+                        cand, sym, profile, budget, open_now,
+                        live_floor=live_floor, max_position_weight=max_w,
+                    )
+                    if why is not None:
+                        _skip(sym, why)
+                        continue
+                    if budget is not None:
+                        budget.record(sector)
+                    open_now.add(sym)
+                    decisions[sym] = None
+                    row = rows.get(sym) or {}
+                    atr = _positive_finite(row.get("ATR"))
+                    plan.legs.append({
+                        "study_id": study.study_id,
+                        "arm": arm,
+                        "symbol": sym,
+                        "source_entry_ts": src_ts,
+                        "source_entry_price": _positive_finite(cand.get("decision_price")),
+                        "qty": None,
+                        "market_cap": _positive_finite(row.get("Market Cap")),
+                        "atr_multiple": float(study.arms[arm]),
+                        "entry_atr": atr,
+                        "atr_source": ATR_SOURCE_DECISION_ROW if atr is not None else ATR_SOURCE_UNAVAILABLE,
+                        "weight": weight,
+                        "sector": sector,
+                    })
+                except Exception as exc:  # noqa: BLE001 -- fail closed for this candidate
+                    logger.warning("Entry arms %s/%s: candidate %s failed (%s); no leg.",
+                                   getattr(study, "study_id", "?"), arm, sym or "?", exc)
+                    _skip(sym, SKIP_ERROR)
+        return plan
+    except Exception as exc:  # noqa: BLE001 -- never raises (CONSTRAINT #6)
+        logger.warning("Entry arms plan failed: %s", exc, exc_info=True)
+        return EntryArmPlan(skipped=plan.skipped, decisions={}, error=f"{type(exc).__name__}: {exc}")

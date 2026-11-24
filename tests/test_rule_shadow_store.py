@@ -156,6 +156,58 @@ def test_strict_read_raises_on_db_error(tmp_path):
         st.read_frame(strict=True)
 
 
+def test_weight_round_trips_and_exit_legs_leave_it_null(tmp_path):
+    st = _store(tmp_path)
+    st.open_legs([_leg("A", weight=0.025), _leg("B", mult=2.0), _leg("C", mult=3.5, weight=float("nan")),
+                  _leg("D", weight=0.0), _leg("E", weight=-0.1)], opened_at=T0)
+    w = st.read_frame().set_index("arm")["weight"]
+    assert w["A"] == pytest.approx(0.025)
+    assert w[["B", "C", "D", "E"]].isna().all()  # missing / non-finite / non-positive -> NULL, never 0
+
+
+def _old_table_db(tmp_path):
+    """A rule_shadow_legs table as it shipped before the weight column, with one leg."""
+    from sqlalchemy import Column, MetaData, Table, create_engine
+
+    path = tmp_path / "old.db"
+    engine = create_engine(f"sqlite:///{path}")
+    md = MetaData()
+    cols = [Column(c.name, c.type, primary_key=c.primary_key, nullable=c.nullable)
+            for c in rss.RuleShadowLeg.__table__.columns if c.name != "weight"]
+    Table(rss.TABLE_NAME, md, *cols)
+    md.create_all(engine)
+    with engine.begin() as conn:
+        conn.execute(md.tables[rss.TABLE_NAME].insert().values(
+            study_id="s2_atr_stop", arm="A", symbol="OLD", source_entry_ts=T0.replace(tzinfo=None),
+            source_entry_price=100.0, atr_multiple=2.5, opened_at=T0.replace(tzinfo=None),
+            status="open", rows_missing_sessions=0,
+        ))
+    engine.dispose()
+    return path
+
+
+def test_migration_adds_weight_to_an_old_table_idempotently(tmp_path):
+    from sqlalchemy import inspect as sa_inspect
+
+    path = _old_table_db(tmp_path)
+    # A read-only store on the old table never migrates and reads weight as None.
+    ro = RuleShadowStore(f"sqlite:///{path}", readonly=True)
+    df = ro.read_frame(strict=True)
+    assert list(df.columns) == FRAME_COLUMNS and len(df) == 1 and pd.isna(df["weight"].iloc[0])
+    assert "weight" not in {c["name"] for c in sa_inspect(ro.engine).get_columns(rss.TABLE_NAME)}
+    # A writer adds the column on first write, keeps the old row, and stores the new weight.
+    st = RuleShadowStore(f"sqlite:///{path}")
+    assert st.open_legs([_leg("A", sym="NEW", weight=0.04)], opened_at=T0) == 1
+    df = st.read_frame(strict=True).set_index("symbol")
+    assert pd.isna(df.loc["OLD", "weight"]) and df.loc["NEW", "weight"] == pytest.approx(0.04)
+    # Idempotent: a second writer on the migrated table changes nothing.
+    st2 = RuleShadowStore(f"sqlite:///{path}")
+    assert st2.open_legs([_leg("B", sym="NEW2", weight=0.01)], opened_at=T0) == 1
+    names = [c["name"] for c in sa_inspect(st2.engine).get_columns(rss.TABLE_NAME)]
+    assert names.count("weight") == 1
+    assert len(RuleShadowStore(f"sqlite:///{path}", readonly=True).read_frame()) == 3
+
+
 def test_default_store_is_isolated_by_conftest(tmp_path):
     # conftest's _isolate_rule_shadow_db_in_tests redirects a bare store.
     url = rss.resolve_database_url()

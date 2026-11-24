@@ -25,6 +25,18 @@ ET session (once per session); after
 becomes ``row_lost``. A leg with no ATR at all (no entry snapshot ATR and no
 row ATR at open) is stop-ineligible: signal exits only, never a guessed stop.
 
+That is how EXIT studies (``kind="exit"``, S2) open legs. ENTRY studies
+(``kind="entry"``, S3) never open legs from main_pipeline's entries: each arm
+decides its own entries from the cycle's BUY candidates
+(``entry_candidates``, the entry-decision recorder's rows) via
+``execution/entry_rule_arms.py::plan_entry_arm_legs``. Their legs open at the
+recorded decision price, keyed on the cycle's decision time, with a sizing
+``weight``, only in the decision's own ET session, under the same
+``may_persist`` / regular-hours / ``pause_reason`` gates; they then exit
+through the same loop as every other leg (the study's one shared ATR
+multiple). Their entry ATR is the decision row's ``ATR`` (what a live entry
+snapshot would record), else none (the stop then reads the current row ATR).
+
 Nothing here places an order or touches the paper account: the paper store
 is only read. Returns are priced with the paper broker's own cost model
 (``execution/cost_model.py::TieredCostModel.calculate_cost``, one buy at
@@ -245,11 +257,16 @@ def plan_new_legs(
     whose legs could not open that day (step disabled, paused or failing)
     is skipped as ``late_open``: by then the arms may already have missed
     exit rows, and its entry may have been made under a different live rule,
-    so it would not be a clean pair."""
+    so it would not be a clean pair.
+
+    Exit studies only: an entry study (``kind="entry"``) gets no legs here
+    (its arms decide their own entries, :func:`_open_entry_study_legs`)."""
     from execution.paper_entry_rules import entry_atr_from_indicators
 
     legs: List[Dict[str, Any]] = []
     skipped: Dict[str, str] = {}
+    if _is_entry_study(study):
+        return legs, skipped
     for pos in positions:
         sym = str(pos.get("symbol", "") or "").strip().upper()
         if not sym:
@@ -305,6 +322,121 @@ class _PersistBlocked(Exception):
     pass
 
 
+def _is_entry_study(study: Any) -> bool:
+    from execution.rule_studies import KIND_ENTRY
+
+    return getattr(study, "kind", None) == KIND_ENTRY
+
+
+def _setting(settings_obj: Any, name: str) -> Any:
+    """``settings_obj.<name>``, else the live ``settings`` singleton's."""
+    if settings_obj is not None and hasattr(settings_obj, name):
+        return getattr(settings_obj, name)
+    from settings import settings as live
+
+    return getattr(live, name, None)
+
+
+def _live_regime_floor(study: Any, settings_obj: Any) -> float:
+    """The live size-down floor; the control arm's registered floor when the
+    setting is missing or non-finite (the study pauses on a mismatch)."""
+    control = float(study.entry_profiles[study.control_arm].regime_size_floor)
+    try:
+        raw = _setting(settings_obj, "HMM_BEAR_MIN_SIZE_MULTIPLIER")
+        v = float(raw) if raw is not None and not isinstance(raw, bool) else float("nan")
+    except (TypeError, ValueError):
+        v = float("nan")
+    return v if math.isfinite(v) else control
+
+
+def _open_entry_study_legs(
+    study: Any,
+    info: Dict[str, Any],
+    summary: Dict[str, Any],
+    *,
+    entry_candidates: Optional[Mapping[str, Any]],
+    store: Any,
+    open_before: pd.DataFrame,
+    all_legs: pd.DataFrame,
+    positions: Sequence[Mapping[str, Any]],
+    entry_ts_by_symbol: Mapping[str, Any],
+    rows: Mapping[str, Mapping[str, Any]],
+    now_utc: datetime,
+    cycle: str,
+    gate: Callable[[], None],
+    settings_obj: Any,
+) -> None:
+    """Open one entry study's arm legs for this cycle (``info["entry"]``
+    records why nothing opened). A persist block propagates; any other
+    failure is recorded and the cycle goes on (no legs for this study)."""
+    entry = info["entry"]
+    try:
+        from execution.entry_rule_arms import arm_states_from_legs, plan_entry_arm_legs
+
+        if not entry_candidates:
+            entry["skipped_reason"] = "no_candidates"
+            return
+        cands = entry_candidates.get("candidates") if isinstance(entry_candidates, Mapping) else None
+        decided = _utc(entry_candidates.get("decided_at")) if isinstance(entry_candidates, Mapping) else None
+        if not isinstance(cands, (list, tuple)) or decided is None:
+            entry["skipped_reason"] = "candidates_malformed"
+            return
+        entry["candidates"] = len(cands)
+        if not cands:
+            entry["skipped_reason"] = "no_candidates"
+            return
+        decided_day = _et_date(decided)
+        if decided_day < study.start_date:
+            entry["skipped_reason"] = "before_study_start"
+            return
+        if decided_day != _et_date(now_utc):
+            # Stale candidates: legs open only in the decision's own session.
+            entry["skipped_reason"] = "late_open"
+            logger.warning("Rule shadow %s: candidates from %s are outside this session (late_open).",
+                           study.study_id, decided_day.isoformat())
+            return
+        # main_pipeline's real open positions entered before the study (or
+        # with an unknown entry time: counted, the stricter reading) count
+        # toward every arm's sector cap, as they do toward the live one.
+        pre_study = []
+        for pos in positions:
+            sym = str(pos.get("symbol", "") or "").strip().upper()
+            if not sym:
+                continue
+            ts = _utc(entry_ts_by_symbol.get(sym))
+            if ts is None or _et_date(ts) < study.start_date:
+                pre_study.append(sym)
+        states = arm_states_from_legs(
+            study, open_before, all_legs, session_date=_et_date(now_utc), exclude_source_ts=decided,
+        )
+        plan = plan_entry_arm_legs(
+            study, cands, states, decided_at=decided,
+            cycle_id=str(entry_candidates.get("cycle_id") or cycle),
+            pre_study_open_symbols=pre_study, rows_by_symbol=rows,
+            max_position_weight=_setting(settings_obj, "MAX_POSITION_WEIGHT"),
+            live_regime_floor=_live_regime_floor(study, settings_obj),
+        )
+        if plan.error is not None:
+            entry["error"] = plan.error
+            return
+        for arm in study.arm_ids:
+            legs = [leg for leg in plan.legs if leg["arm"] == arm]
+            arm_info = {"planned": len(legs), "opened": 0, "skipped": dict(plan.skipped.get(arm, {}))}
+            entry["arms"][arm] = arm_info
+            if not legs:
+                continue
+            gate()
+            n = int(store.open_legs(legs, opened_at=now_utc, opened_cycle_id=cycle) or 0)
+            arm_info["opened"] = n
+            info["opened"] += n
+            summary["opened"] += n
+    except _PersistBlocked:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- this study opens nothing more; the cycle goes on
+        logger.warning("Rule shadow %s: entry legs failed this cycle: %s", study.study_id, exc, exc_info=True)
+        entry["error"] = f"{type(exc).__name__}: {exc}"
+
+
 def run_rule_shadow(
     *,
     dashboard_df: Optional[pd.DataFrame],
@@ -317,6 +449,7 @@ def run_rule_shadow(
     settings_obj: Any = None,
     cycle_id: Optional[str] = None,
     cost_model: Any = None,
+    entry_candidates: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Advance every active study's shadow ledger by one cycle. Never raises.
 
@@ -326,6 +459,14 @@ def run_rule_shadow(
     ``may_persist`` is called before every write; the first False (or a
     raise) stops the cycle's writes. ``market_open`` False -> nothing is
     evaluated or written. ``cycle_id`` defaults to ``now``'s ISO string.
+
+    ``entry_candidates`` (entry studies only): None, or
+    ``{"cycle_id", "decided_at", "candidates": [EntryDecision fields, in the
+    live loop's processing order]}`` (``main_orchestrator.
+    _publish_entry_candidates``). Without it an entry study opens nothing
+    this cycle (its existing legs still exit). Each entry study's summary
+    entry carries an ``"entry"`` section (candidates seen, why nothing was
+    planned, and per-arm ``planned``/``opened``/``skipped`` counts).
     """
     now_utc = _utc(now) or datetime.now(timezone.utc)
     summary: Dict[str, Any] = {
@@ -379,6 +520,9 @@ def run_rule_shadow(
         open_df = store.open_legs_frame(strict=True)
         if not open_df.empty:
             open_df = open_df[open_df["study_id"].isin(by_id.keys())]
+        # Entry arms count open legs as the live budget counts positions: at
+        # cycle start, before this cycle's exits.
+        open_before = open_df.copy()
         seen: Dict[str, List[int]] = {}
         missing: List[int] = []
         for leg in open_df.to_dict("records"):
@@ -439,9 +583,23 @@ def run_rule_shadow(
         for study in studies:
             info: Dict[str, Any] = {"paused": None, "opened": 0, "skipped": {}}
             summary["studies"][study.study_id] = info
+            is_entry = _is_entry_study(study)
+            if is_entry:
+                info["entry"] = {"candidates": 0, "skipped_reason": None, "error": None, "arms": {}}
             why = pause_reason(study, settings_obj)
             if why is not None:
                 info["paused"] = why
+                continue
+            if is_entry:
+                # Entry studies never mirror main_pipeline's entries: their
+                # arms decide from the cycle's BUY candidates.
+                _open_entry_study_legs(
+                    study, info, summary,
+                    entry_candidates=entry_candidates, store=store,
+                    open_before=open_before, all_legs=all_legs, positions=positions,
+                    entry_ts_by_symbol=entry_ts_by_symbol, rows=rows, now_utc=now_utc,
+                    cycle=cycle, gate=_gate, settings_obj=settings_obj,
+                )
                 continue
             legs, skipped = plan_new_legs(
                 study, positions=positions, entry_ts_by_symbol=entry_ts_by_symbol,

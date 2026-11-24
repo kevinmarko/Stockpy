@@ -1,11 +1,14 @@
 """Shadow ledger of the pre-registered rule studies (``execution/rule_studies.py``).
 
-Table ``rule_shadow_legs``: one row per (study, arm, symbol, main_pipeline
-entry). A leg is virtual: no order, no capital, nothing on the paper account.
-``execution/rule_shadow.py`` opens one leg per arm when main_pipeline opens a
-paper position, anchored on main_pipeline's own entry price and entry ATR,
-and closes it on the cycle's dashboard row (signal exit, then the arm's ATR
-stop). ``scripts/rule_study_report.py`` reads it.
+Table ``rule_shadow_legs``: one row per (study, arm, symbol, entry). A leg is
+virtual: no order, no capital, nothing on the paper account.
+``execution/rule_shadow.py`` opens them: for an exit study, one leg per arm
+when main_pipeline opens a paper position, anchored on main_pipeline's own
+entry price and entry ATR (``source_entry_ts`` = its entry time); for an
+entry study, one leg per arm whose entry rules take a BUY candidate, at the
+recorded decision price (``source_entry_ts`` = the cycle's decision time),
+with a ``weight``. Every leg closes on the cycle's dashboard row (signal
+exit, then the arm's ATR stop). ``scripts/rule_study_report.py`` reads it.
 
 * Unique on ``(study_id, arm, symbol, source_entry_ts)``: opening a leg is
   insert-or-ignore, so re-running a cycle never duplicates a leg.
@@ -17,6 +20,11 @@ stop). ``scripts/rule_study_report.py`` reads it.
   read back as UTC-aware pandas timestamps.
 * Floats are stored only when finite; a missing value is NULL, never 0.0
   (CONSTRAINT #4). ``entry_atr`` NULL means the leg is stop-ineligible.
+* ``weight`` (nullable): an entry-study leg's sizing weight (fraction of
+  equity, ``execution/entry_rule_arms.py``); exit-study legs leave it NULL.
+  It was added after the table first shipped, so write-mode use adds it to an
+  existing table with an idempotent ``ALTER TABLE ADD COLUMN``, and reads
+  select only the columns the table has (a missing one reads as None).
 * Resolved through ``db_config.py``. Read methods degrade to an empty frame
   on a DB error unless ``strict=True`` (CONSTRAINT #6); write methods raise
   so the caller decides (the runner wraps them).
@@ -29,7 +37,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 import pandas as pd
-from sqlalchemy import Column, DateTime, Float, Integer, String, UniqueConstraint, inspect, update
+from sqlalchemy import Column, DateTime, Float, Integer, String, UniqueConstraint, inspect, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import declarative_base, sessionmaker
 
@@ -53,8 +61,10 @@ FRAME_COLUMNS = [
     "market_cap", "atr_multiple", "entry_atr", "atr_source", "opened_at", "opened_cycle_id",
     "status", "exit_ts", "exit_price", "close_reason", "exit_cycle_id", "gross_ret", "net_ret",
     "holding_days", "last_price", "last_seen_at", "rows_missing_sessions",
-    "last_missing_session", "lost_at",
+    "last_missing_session", "lost_at", "weight",
 ]
+#: Nullable REAL columns added after the table first shipped; migrated on write.
+_ADDED_REAL_COLUMNS = ("weight",)
 _TS_COLUMNS = ("source_entry_ts", "opened_at", "exit_ts", "last_seen_at", "lost_at")
 
 
@@ -90,6 +100,7 @@ class RuleShadowLeg(Base):
     rows_missing_sessions = Column(Integer, nullable=False, default=0)
     last_missing_session = Column(String(10), nullable=True)  # ET date of the last bump
     lost_at = Column(DateTime, nullable=True)
+    weight = Column(Float, nullable=True)  # entry-study sizing weight; NULL for exit studies
 
 
 def _finite(value: Any) -> Optional[float]:
@@ -150,7 +161,29 @@ class RuleShadowStore:
             raise RuntimeError("RuleShadowStore is read-only; cannot write.")
         if not self._table_ready:
             Base.metadata.create_all(self.engine)
+            self._migrate_added_columns()
             self._table_ready = True
+
+    def _table_columns(self) -> Optional[set]:
+        """Column names of the existing table; None when it does not exist."""
+        insp = inspect(self.engine)
+        if not insp.has_table(TABLE_NAME):
+            return None
+        return {c["name"] for c in insp.get_columns(TABLE_NAME)}
+
+    def _migrate_added_columns(self) -> None:
+        """Idempotent ``ALTER TABLE ADD COLUMN`` for each ``_ADDED_REAL_COLUMNS``
+        entry an existing table lacks (``create_all`` never adds columns)."""
+        have = self._table_columns()
+        if have is None:
+            return
+        missing = [c for c in _ADDED_REAL_COLUMNS if c not in have]
+        if not missing:
+            return
+        with self.engine.begin() as conn:
+            for col in missing:
+                conn.execute(text(f"ALTER TABLE {TABLE_NAME} ADD COLUMN {col} REAL"))
+        logger.info("RuleShadowStore: added columns %s to %s.", missing, TABLE_NAME)
 
     def _has_table(self) -> bool:
         if self._table_ready:
@@ -164,9 +197,10 @@ class RuleShadowStore:
 
         Each mapping needs ``study_id``, ``arm``, ``symbol``,
         ``source_entry_ts``, ``source_entry_price`` and ``atr_multiple``;
-        ``qty``, ``market_cap``, ``entry_atr`` and ``atr_source`` are
-        optional. A leg missing a key field or a usable entry price is
-        skipped (never stored with a guessed anchor). Returns rows inserted.
+        ``qty``, ``market_cap``, ``entry_atr``, ``atr_source`` and ``weight``
+        (stored only when finite and > 0, else NULL) are optional. A leg
+        missing a key field or a usable entry price is skipped (never stored
+        with a guessed anchor). Returns rows inserted.
         Raises on a DB error.
         """
         self._ensure_table()
@@ -191,6 +225,9 @@ class RuleShadowStore:
             entry_atr = _finite(leg.get("entry_atr"))
             if entry_atr is not None and entry_atr <= 0:
                 entry_atr = None
+            weight = _finite(leg.get("weight"))
+            if weight is not None and weight <= 0:
+                weight = None
             rows.append(RuleShadowLeg(
                 study_id=study_id, arm=arm, symbol=symbol, source_entry_ts=src_ts,
                 source_entry_price=price, qty=_finite(leg.get("qty")),
@@ -198,7 +235,7 @@ class RuleShadowStore:
                 entry_atr=entry_atr,
                 atr_source=_clip(leg.get("atr_source"), 32) if entry_atr is not None else "unavailable",
                 opened_at=opened, opened_cycle_id=_clip(opened_cycle_id, 64),
-                status=STATUS_OPEN, rows_missing_sessions=0,
+                status=STATUS_OPEN, rows_missing_sessions=0, weight=weight,
             ))
         if not rows:
             return 0
@@ -348,9 +385,13 @@ class RuleShadowStore:
         try:
             if not self._has_table():
                 return pd.DataFrame(columns=FRAME_COLUMNS)
+            # Select only the columns the table has: an older table read
+            # through a read-only store (never migrated) lacks the added ones.
+            have = None if self._table_ready else self._table_columns()
+            cols = [c for c in FRAME_COLUMNS if have is None or c in have]
             session = self.Session()
             try:
-                q = session.query(*[getattr(RuleShadowLeg, c) for c in FRAME_COLUMNS])
+                q = session.query(*[getattr(RuleShadowLeg, c) for c in cols])
                 if study_id is not None:
                     q = q.filter(RuleShadowLeg.study_id == str(study_id))
                 if status is not None:
@@ -363,7 +404,11 @@ class RuleShadowStore:
                 raise
             logger.warning("RuleShadowStore read failed: %s", exc)
             return pd.DataFrame(columns=FRAME_COLUMNS)
-        df = pd.DataFrame([tuple(r) for r in rows], columns=FRAME_COLUMNS)
+        df = pd.DataFrame([tuple(r) for r in rows], columns=cols)
+        for c in FRAME_COLUMNS:
+            if c not in df.columns:
+                df[c] = None
+        df = df[FRAME_COLUMNS]
         for c in _TS_COLUMNS:
             df[c] = pd.to_datetime(df[c], utc=True, errors="coerce")
         return df
