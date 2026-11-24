@@ -26,11 +26,13 @@ Exits (first, every cycle, also while the study is paused or
 
     0. a registered voided entry
        (:data:`execution.rule_arm_voids.VOIDED_SLEEVE_ENTRIES`: study, arm,
-       symbol and the ET session of the position's ``entry_ts``) sells the
-       whole position whatever its P&L, close reason
+       symbol and the ET session of the position's ``entry_ts``, entered
+       before the registry's cutoff, so a later re-buy never matches) sells
+       the whole position whatever its P&L, close reason
        :data:`execution.rule_arm_voids.VOIDED_CLOSE_REASON`
        (``voided_pre_fix_seed``). An unreadable entry time voids nothing that
-       cycle;
+       cycle; a voided position with no row is held (WARNING) until a row
+       exists; a failed void check falls through to 1. and 2.;
     1. an ``Action Signal`` in :data:`execution.rule_shadow.EXIT_SIGNALS` sells
        the whole position, close reason ``signal_<signal>`` (the
        ``execution/trade_context.py`` strings main_pipeline records);
@@ -63,8 +65,10 @@ Entries (only while ``pause_reason(study)`` is None)
     already represent through its control arm. "Represented" (the report's
     ``control_mirrored``) = sleeve A's longs at the start of the cycle, its
     BUYs this ET session, and the symbols with a SHADOW control-arm leg open
-    at the start of the cycle (opened before the decision; still open, or
-    closed / row-lost at or after it). The shadow legs are zero-capital and
+    at the start of the cycle (opened before the cycle's start, still open or
+    closed / row-lost at or after it; the cycle's start is ``min(now,
+    decided)``, at or before the shadow's own clock stamps for this cycle:
+    ``_shadow_cycle_start``). The shadow legs are zero-capital and
     exit on live's anchors, so they cover a live entry A failed to fill
     (capacity, its own quote, qty rounding, the deadline) or has since sold
     on its own stop while live holds it:
@@ -91,6 +95,15 @@ Entries (only while ``pause_reason(study)`` is None)
       represented set unknown (a control position with a non-finite qty, A's
       BUYs today or the shadow ledger unreadable) -> every non-control arm
       with a sector or daily cap opens nothing;
+    * known gap (disclosed, not fixed): a non-control arm that wanted a
+      represented name but dropped it for a reason that is not one of its
+      rules (sleeve cash, the gross cap, the cash reserve, an unmeasured
+      quote, qty rounding to 0, a deferral, an order error) neither holds it
+      nor counts it, so that arm can undercount the name's sector (and its
+      day) and enter a name live's caps would have refused. The read's
+      capacity-bound guard (an arm whose capacity skips exceed its share of
+      attempted entries) covers the cash and gross-cap part; quote, rounding,
+      deferral and order-error drops are not covered;
     * sector of a held name: its row, else the sector the sleeve recorded at
       entry, else ``UNKNOWN`` (as the live budget);
     * the sleeve's own stop cooldown (its ``stop_atr`` closes within
@@ -758,28 +771,33 @@ def _control_mirrored(ctrl: Optional["_Sleeve"], ctrl_buys_today: Optional[Seque
     return out
 
 
-def _shadow_control_open_at(shadow_store: Any, study: Any, decided: datetime) -> Set[str]:
+def _shadow_cycle_start(now: datetime, decided: datetime) -> datetime:
+    """The instant that splits the shadow's stamps into "before this cycle"
+    and "this cycle". The shadow stamps ``opened_at`` / ``exit_ts`` /
+    ``lost_at`` with its own clock: the broker step's market clock
+    (``clock["at"]``, the runner's ``now``), read BEFORE the live loop sets
+    ``decided_at``, so ``now < decided``; without that clock it uses its own
+    ``datetime.now()``, taken after the live loop, so ``decided`` precedes it.
+    Either way ``min(now, decided)`` is at or before every stamp of this
+    cycle and after every stamp of an earlier cycle. (The shadow's cycle id
+    is that clock's ISO string, not ``entry_candidates["cycle_id"]``, so the
+    ids cannot be matched.)"""
+    return min(now, decided)
+
+
+def _shadow_control_open_at(shadow_store: Any, study: Any, cycle_start: datetime) -> Set[str]:
     """Symbols with a leg of ``study``'s CONTROL arm in the shadow ledger that
     was open at the start of this cycle (as ``execution.rule_shadow``'s
     ``_control_open_symbols`` reads the legs open before the cycle): opened
-    before ``decided``, and still open, or closed / row-lost at or after
-    ``decided`` (by this cycle's shadow step, which runs first). Read only;
-    raises when the ledger cannot be read (the caller fails closed)."""
-    from data.rule_shadow_store import STATUS_OPEN
-
-    df = shadow_store.read_frame(study_id=str(study.study_id), strict=True)
+    before ``cycle_start`` (:func:`_shadow_cycle_start`), and still open, or
+    closed / row-lost at or after it (by this cycle's shadow step, which runs
+    first). Reads only those legs (``RuleShadowStore.legs_open_at``); raises
+    when the ledger cannot be read (the caller fails closed)."""
+    df = shadow_store.legs_open_at(str(study.study_id), str(study.control_arm), cycle_start,
+                                   strict=True)
     if df is None or not len(df):
         return set()
-    import pandas as pd
-
-    dec = pd.Timestamp(_utc(decided))
-    d = df[df["arm"].astype(str) == str(study.control_arm)]
-    opened_before = d["opened_at"].notna() & (d["opened_at"] < dec)
-    still_open = d["status"].astype(str) == STATUS_OPEN
-    closed_after = d["exit_ts"].notna() & (d["exit_ts"] >= dec)
-    lost_after = d["lost_at"].notna() & (d["lost_at"] >= dec)
-    keep = opened_before & (still_open | closed_after | lost_after)
-    return {str(s).strip().upper() for s in d.loc[keep, "symbol"] if str(s).strip()}
+    return {str(s).strip().upper() for s in df["symbol"] if str(s).strip()}
 
 
 def _main_post_start(study: Any, entry_candidates: Mapping[str, Any], main_open: Optional[Set[str]],
@@ -823,20 +841,31 @@ def _main_post_start(study: Any, entry_candidates: Mapping[str, Any], main_open:
     return out
 
 
-def _seed_reads(shadow_store: Any, study: Any, entry_candidates: Mapping[str, Any],
+def _seed_reads(shadow: Callable[[], Any], study: Any, entry_candidates: Mapping[str, Any],
                 main_open: Optional[Set[str]], main_open_ts: Optional[Mapping[str, Any]],
-                paper_store: Any, decided: datetime) -> Tuple[Set[str], Set[str]]:
+                paper_store: Any, decided: datetime, cycle_start: datetime
+                ) -> Tuple[Set[str], Set[str]]:
     """``(shadow control symbols open at cycle start, main_pipeline's
-    post-start names)`` for one study, in one thread hop. ``shadow_store``
-    None opens a read-only ``RuleShadowStore``. Raises when the shadow ledger
-    cannot be read (the caller fails closed)."""
-    if shadow_store is None:
-        from data.rule_shadow_store import RuleShadowStore
-
-        shadow_store = RuleShadowStore(readonly=True)
-    shadow_ctrl = _shadow_control_open_at(shadow_store, study, decided)
+    post-start names)`` for one study, in one thread hop. ``shadow()`` returns
+    the (once-per-run) shadow store. Raises when the shadow ledger cannot be
+    read (the caller fails closed)."""
+    shadow_ctrl = _shadow_control_open_at(shadow(), study, cycle_start)
     post_start = _main_post_start(study, entry_candidates, main_open, main_open_ts, paper_store, decided)
     return shadow_ctrl, post_start
+
+
+def _voided_session(sl: "_Sleeve", sym: str, entry_ts: Any) -> Optional[Any]:
+    """The ET entry session of a registered voided entry (study, arm, symbol,
+    session, and entered before the registry's cutoff), else None (also when
+    the entry time is unknown)."""
+    from execution.rule_arm_voids import is_voided_entry
+    from execution.rule_shadow import _et_date
+
+    ts = _utc(entry_ts)
+    if ts is None:
+        return None
+    session = _et_date(ts)
+    return session if is_voided_entry(sl.study_id, sl.arm, sym, session, entry_ts=ts) else None
 
 
 def _void_exit_for(sl: "_Sleeve", pos: Any, row: Mapping[str, Any],
@@ -844,16 +873,11 @@ def _void_exit_for(sl: "_Sleeve", pos: Any, row: Mapping[str, Any],
     """The full sell of a registered voided entry
     (``execution.rule_arm_voids.VOIDED_SLEEVE_ENTRIES``), whatever its P&L;
     None when the position is not voided or its entry time is unknown."""
-    from execution.rule_arm_voids import VOIDED_CLOSE_REASON, is_voided_entry
-    from execution.rule_shadow import _et_date
+    from execution.rule_arm_voids import VOIDED_CLOSE_REASON
     from execution.trade_context import CONTEXT_SCHEMA_VERSION
 
-    ts = _utc(entry_ts)
-    if ts is None:
-        return None
-    sym = str(pos.symbol).upper()
-    session = _et_date(ts)
-    if not is_voided_entry(sl.study_id, sl.arm, sym, session):
+    session = _voided_session(sl, str(pos.symbol).upper(), entry_ts)
+    if session is None:
         return None
     payload = {"exit_trigger": "voided_entry", "entry_session": session.isoformat(),
                "held_qty": _json_num(_float_or_nan(getattr(pos, "qty", None))),
@@ -1162,10 +1186,24 @@ async def run_rule_arm_sleeves(
                         logger.warning("rule-arm sleeves %s: %s has had no row for %d ET sessions "
                                        "(row_lost); still held, never sold on a missing row",
                                        sid, sym, len(days))
+                    try:
+                        if _voided_session(sl, sym, open_ts) is not None:
+                            logger.warning("rule-arm sleeves %s: voided entry %s has no row this "
+                                           "cycle; held until a row exists, then sold", sid, sym)
+                    except Exception:  # noqa: BLE001 -- a log line only
+                        pass
                     continue
+                # A registered voided entry is sold whatever its P&L. Its own
+                # try: a failed check falls through to the normal exits.
+                ex, why = None, ""
                 try:
                     ex = _void_exit_for(sl, p, row, open_ts)
                     why = "voided"
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("rule-arm sleeves %s %s: void check failed (%s); normal exits "
+                                   "apply", sid, sym, exc)
+                    ex = None
+                try:
                     if ex is None:
                         ex, why = _exit_for(p, row, sl.multiple, inds.get(sym))
                 except Exception as exc:  # noqa: BLE001 -- unevaluated: hold, never guess
@@ -1372,6 +1410,17 @@ async def run_rule_arm_sleeves(
         # check and the denominator of its capacity-skip share).
         evaluated: Dict[str, Dict[str, Any]] = {}
         study_inputs: Dict[str, Dict[str, Any]] = {}
+        # The shadow ledger (read only), opened at most once per run and only
+        # when a study evaluates candidates. Called from the to_thread hops
+        # below, one at a time.
+        shadow_holder: Dict[str, Any] = {"store": shadow_store}
+
+        def _shadow() -> Any:
+            if shadow_holder["store"] is None:
+                from data.rule_shadow_store import RuleShadowStore
+
+                shadow_holder["store"] = RuleShadowStore(readonly=True)
+            return shadow_holder["store"]
         blocked = (ENTRY_DISABLED if not entries_enabled
                    else ENTRY_ACCOUNT_UNAVAILABLE if account_error is not None else None)
         if not entries_enabled:
@@ -1420,8 +1469,8 @@ async def run_rule_arm_sleeves(
             ctrl_buys = None if state["buys_today"] is None else state["buys_today"].get(ctrl_sid, [])
             try:
                 shadow_ctrl, post_start = await asyncio.to_thread(
-                    _seed_reads, shadow_store, st, entry_candidates, main_open,
-                    state["main_open_ts"], store, decided)
+                    _seed_reads, _shadow, st, entry_candidates, main_open,
+                    state["main_open_ts"], store, decided, _shadow_cycle_start(now, decided))
             except Exception as exc:  # noqa: BLE001 -- unknown: capped non-control arms open nothing
                 logger.warning("rule-arm sleeves %s: shadow control legs unreadable (%s); capped "
                                "non-control arms open nothing this cycle", st.study_id, exc)

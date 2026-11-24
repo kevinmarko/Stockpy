@@ -591,6 +591,23 @@ class RuleShadowStore:
             any_of.append(RuleShadowLeg.symbol.in_(syms))
         return self._query_frame([RuleShadowLeg.study_id.in_(ids), or_(*any_of)], strict=strict)
 
+    def legs_open_at(self, study_id: str, arm: str, at: datetime, *, strict: bool = True) -> pd.DataFrame:
+        """Legs of one study arm that were open at the instant ``at``: opened
+        before it, and still open, or closed / marked ``row_lost`` at or after
+        it. Only those rows are read (not the study's history). Same frame
+        shape as :meth:`read_frame`; ``strict`` (default True) raises on a DB
+        error."""
+        t = naive_utc(at)
+        if t is None:
+            raise ValueError("legs_open_at needs a time")
+        return self._query_frame([
+            RuleShadowLeg.study_id == str(study_id),
+            RuleShadowLeg.arm == str(arm),
+            RuleShadowLeg.opened_at < t,
+            or_(RuleShadowLeg.status == STATUS_OPEN, RuleShadowLeg.exit_ts >= t,
+                RuleShadowLeg.lost_at >= t),
+        ], strict=strict)
+
     def _query_frame(self, filters: Sequence[Any], *, strict: bool) -> pd.DataFrame:
         try:
             if not self._has_table():
