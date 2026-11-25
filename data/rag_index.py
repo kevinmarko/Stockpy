@@ -428,6 +428,10 @@ class DocumentVectorStore:
             indexed_count = 0
             for rec in pending:
                 if rec["ingest_id"] in evicted_set:
+                    # Embedded and indexed this run, then FIFO-evicted in the
+                    # same run: still a newly indexed document (the return
+                    # contract), just never marked since it is already gone.
+                    indexed_count += 1
                     continue
                 if store.record_rag_indexed_doc(**rec) is not False:
                     indexed_count += 1

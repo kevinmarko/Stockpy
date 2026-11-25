@@ -7,6 +7,7 @@
  *  - `value-quality` has curve:null ("no backtest series yet"), never a fake line.
  */
 
+import { MOCK_MODE } from "./mockMode";
 import { ApiError, ForecastBackfillConflictError, JobConflictError, JobsListResponse } from "./types";
 import type { EntryDecisionComparison, EntryDecisionGroup, EntryDecisionsResponse, RuleStudiesResponse, RuleStudy, RuleStudyDetailResponse, RuleStudyEntryRow, RuleStudyPromotionsResponse, RuleStudyRollbackResult, ForwardTestSnapshot, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
   RetrospectiveTradeRecord,
@@ -1086,7 +1087,6 @@ export function __resetMockRatingOverrides() {
   };
 }
 
-const MOCK_MODE = "review" as const; // paper-first: nothing is ever placed
 
 
 
@@ -12009,6 +12009,9 @@ export const mockApi = {
         written: ["MACRO_REGIME_GATE_ENABLED"],
         enabled,
         applies: "next_daemon_restart",
+        ok: true,
+        store_override_synced: false,
+        store_conflict: null,
         note:
           "Written to .env. settings is not patched in-process — this API " +
           "and any already-launched pipeline still use the previous value " +

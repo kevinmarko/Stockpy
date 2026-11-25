@@ -79,3 +79,11 @@ All 59 write/command endpoints carry a gate. Control API (`/run`, `/pipeline/*`,
   `PUT /strategy/modules` rejects NaN/inf.
 - `data_api` macro scores: `_clamp01_to_100`'s inputs are finite-guarded by `_snapshot_macro_float`.
 - `PUT /data/universe` syncs the runtime-flags store; `/settings/*` live-apply through `write_override`.
+
+## Resolution of O1 (2026-11-25)
+
+Fixed on branch `real-money-nan-fail-closed` (operator-approved plan): the store sync, as proposed, with `ok` /
+`store_override_synced` / `store_conflict` in the response and a warning in the webapp. The typed key-name confirmation
+was **not** added, by operator decision (keep the toggle easy to turn off and on); its gates stay the command token,
+`MACRO_GATE_WRITES_ENABLED` and the reason box. Write-up:
+`docs/known_issues/macro_gate_toggle_ignores_runtime_flags_override_2026_11.md`.

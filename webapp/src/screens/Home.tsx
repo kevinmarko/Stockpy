@@ -1,6 +1,10 @@
 import { useCustomViews, useHomeSlug } from "../customViews";
-import { CustomView } from "./CustomView";
+import { lazyNamed } from "../lazyScreen";
 import { Dashboard } from "./Dashboard";
+
+// Only rendered when a saved view is set as home, so its code (and the widget
+// registry it pulls in) stays out of the entry chunk for everyone else.
+const CustomView = lazyNamed(() => import("./CustomView"), "CustomView");
 
 /**
  * `/` — the operator's home. Renders the saved custom view chosen with "Set

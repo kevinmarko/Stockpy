@@ -76,6 +76,37 @@ are $9.61 to $9.93 in today's scale.
 * **Prophet default weight 0.0.** It still runs and is still recorded, so its skill keeps
   being measured. An operator override in `runtime_flags.json` still wins.
 
+## Follow-up: a price score beside total return (2026-11-25)
+
+Merging this fix together with the Monte Carlo band fix (#1366) left one mismatch.
+#1366 makes Monte Carlo forecast the **price** (its drift has the dividend yield taken
+out) and widens each symbol's band from its past misses, read from `actual_price`. This fix
+makes `actual_price` the **total-return** outcome. A band checked against total return
+counts every dividend as a miss, so dividend payers' bands would be widened for no reason,
+more so at long horizons.
+
+So every scored row now keeps both outcomes:
+
+| Column | What it is | Who reads it |
+|---|---|---|
+| `actual_price` | Total return: `origin * close(due) / close(reference)` | Point-forecast skill, blend weights, the naive gate, `squared_error` |
+| `actual_price_raw` (new) | The plain share price on the due date | Monte Carlo band calibration (`mc_band_calibration`), `coverage_report`, `interval_score_stats`, the observability coverage aggregate |
+
+* `_raw_due_price`: the `naive` row recorded on the due date (the live price the pipeline
+  saw, never rescaled), else the stored due-date close. The stored close is the price when
+  it is read soon after the due date, as the live scorer does; read after a later ex-date
+  (a backlog for a symbol that has left the universe) it is lower by the dividends paid
+  since.
+* `band_actual_sql(cols)` is `COALESCE(actual_price_raw, actual_price)`. Rows scored before
+  the column existed fall back to `actual_price`, which the scoring rule of that time
+  recorded as the plain due-date close.
+* `plan_actuals` returns `raw` and `update_actuals` writes it. `plan_rescore` returns
+  `rescore_raw` (rows whose price score is missing or off) and `apply_raw_rescore` writes
+  only that column. `scripts/rescore_forecast_ledger.py` reports `price score to fill`
+  in its dry run and fills it with `--write` (operator's call).
+* Additive migration (`ALTER TABLE ... ADD COLUMN actual_price_raw REAL`), no backfill on
+  open.
+
 ## Evidence: model scorecard (live ledger, 2026-07-10 to 11-24)
 
 The scoring rule above was applied independently, from a read-only extract:
@@ -108,6 +139,10 @@ The scoring rule above was applied independently, from a read-only extract:
 * **CNN-LSTM:** its losses are from before the 2026-11-19 scaler fix, and the fixed version
   has no matured forecast yet. It is already outside the published blend; re-score it once
   its h=10 forecasts mature (from about 2026-12-03).
+* **Monte Carlo's point skill** is still measured on total return, like every model's, while
+  its forecast is now a price forecast (#1366). Its MSE and the naive gate therefore see it
+  low by about the dividend yield over the horizon (about 0.25% at 10 days for a 6% yielder,
+  small next to its errors). Left as is: total return is the agreed basis for model weights.
 * **ARIMA and the Monte Carlo mean:** no skill, but the naive gate
   (`FORECAST_NAIVE_GATE_ENABLED`, on since 2026-11-21) already keeps them out of the
   published forecast until they beat naive. Removing ARIMA, or using Monte Carlo's direction
@@ -121,4 +156,4 @@ The scoring rule above was applied independently, from a read-only extract:
 
 ## Tests
 
-`tests/test_forecast_scoring_dividend_consistency.py`.
+`tests/test_forecast_scoring_dividend_consistency.py`, `tests/test_forecast_price_score.py`.
