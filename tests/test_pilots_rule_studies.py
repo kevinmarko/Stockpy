@@ -48,9 +48,11 @@ def _one(tmp_path, today=TODAY):
 
 
 def _ident(study=None):
-    """The identity fields a CLI-frozen report embeds (start_date, arms)."""
+    """The identity fields a CLI-frozen report embeds: start_date, arms and the
+    registry's freeze_identity (rebased_at, entry_profiles), like a genuine file."""
     study = study or SMALL
-    return {"start_date": study.start_date.isoformat(), "arms": dict(study.arms)}
+    return {"start_date": study.start_date.isoformat(), "arms": dict(study.arms),
+            **rsr.freeze_identity(study)}
 
 
 def _write_frozen(tmp_path, text):

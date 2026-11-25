@@ -5353,10 +5353,12 @@ _PAPER_BROKER_GROUPS = [
     (
         "Extended-hours paper fills",
         [
-            # Bounds mirror settings.py: spread gt=0, buffer ge=0, age gt=0.
+            # Bounds mirror settings.py: spread gt=0, buffers ge=0, age gt=0.
             ("PAPER_EXT_MAX_SPREAD_BPS", "float", {"min": 0.5, "max": 1000.0, "step": 5.0}),
             ("PAPER_EXT_LIMIT_BUFFER_BPS", "float", {"min": 0.0, "max": 500.0, "step": 1.0}),
             ("PAPER_EXT_MAX_QUOTE_AGE_SECONDS", "float", {"min": 1.0, "max": 3600.0, "step": 10.0}),
+            # Exits sell below the bid by this wider buffer (settings.py: ge=0, le=500).
+            ("PAPER_EXT_EXIT_LIMIT_BUFFER_BPS", "float", {"min": 0.0, "max": 500.0, "step": 5.0}),
         ],
     ),
     (

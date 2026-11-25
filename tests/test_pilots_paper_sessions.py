@@ -426,6 +426,7 @@ def test_paper_broker_settings_groups():
         "PAPER_EXT_MAX_SPREAD_BPS": {"min": 0.5, "max": 1000.0, "step": 5.0},
         "PAPER_EXT_LIMIT_BUFFER_BPS": {"min": 0.0, "max": 500.0, "step": 1.0},
         "PAPER_EXT_MAX_QUOTE_AGE_SECONDS": {"min": 1.0, "max": 3600.0, "step": 10.0},
+        "PAPER_EXT_EXIT_LIMIT_BUFFER_BPS": {"min": 0.0, "max": 500.0, "step": 5.0},
     }
     sleeves = [k for k, _kind, _e in groups["Sleeve budgets"]]
     assert sleeves == ["FORWARD_TEST_SLEEVE_CASH", "MODULE_SLEEVE_CASH", "RULE_ARM_SLEEVE_CASH"]

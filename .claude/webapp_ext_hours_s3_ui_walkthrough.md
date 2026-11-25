@@ -49,7 +49,7 @@ The Pilots PWA now shows the 2026-11-25 paper-trading changes. It only reads dat
 - **Entry decisions:** `ext_*` skip reasons show as readable labels, with the raw code on hover.
 - **Help:** the extended-hours settings, starting cash and sleeve budgets come from live `/thresholds`. The help
   covers the ship-off defaults for the caps, the earnings blackout and the cooldown.
-- **Settings:** the Paper Broker settings screen has two new groups, "Extended-hours paper fills" and "Sleeve budgets".
+- **Settings:** the Paper Broker settings screen has two new groups, "Extended-hours paper fills" (including the exit limit buffer) and "Sleeve budgets".
 
 ## Verification
 - Targeted pytest: 912 passed, then 230 passed after the last backend round.

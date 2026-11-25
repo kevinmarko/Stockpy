@@ -14700,6 +14700,17 @@ const PAPER_BROKER_TUNABLE_DEFS: MockTunableDef[] = [
     description: "An aftermarket bid/ask older than this many seconds is stale: no extended-hours paper fill.",
   },
   {
+    group: "Extended-hours paper fills",
+    key: "PAPER_EXT_EXIT_LIMIT_BUFFER_BPS",
+    type: "number",
+    value: 50.0,
+    default: 50.0,
+    min: 0,
+    max: 500,
+    step: 5,
+    description: "Extended-hours paper exits sell at bid x (1 - buffer), a wider buffer so a falling pre-market gap still fills at the bid (bps).",
+  },
+  {
     group: "Sleeve budgets",
     key: "FORWARD_TEST_SLEEVE_CASH",
     type: "number",
