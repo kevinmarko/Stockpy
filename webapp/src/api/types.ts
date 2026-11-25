@@ -5605,7 +5605,65 @@ export interface RuleStudy {
   read_state: RuleStudyReadState;
   read_state_detail: string | null;
   progress: RuleStudyProgress | null;
+  /**
+   * n toward the pre-registered planned n and a projected date at the trailing entry rate
+   * (backlog F1). Counts and dates only, never an outcome, so it is safe before the planned n.
+   * null on a study whose read failed outright; optional for an older backend.
+   */
+  sample_eta?: RuleStudySampleEta | null;
   frozen_read: RuleStudyFrozenRead | null;
+}
+
+/**
+ * `shared/study_sample_eta.py::project_eta`. `eta_date` is null with `eta_unavailable_reason`
+ * set when fewer than `min_entries` units arrived in the window, the rate is 0 (stalled), or a
+ * count is unknown; null with no reason once `reached`. Never a guessed date.
+ */
+export interface SampleEtaRow {
+  /** "entries" | "sessions" | "legs" | "thinned rows". */
+  unit: string;
+  n: number | null;
+  /** Read from the registration; null = no planned n of its own (an S3 arm). */
+  planned_n: number | null;
+  /** n / planned_n; null when either is unknown. */
+  progress: number | null;
+  reached: boolean | null;
+  window_days: number | null;
+  window_start: string | null;
+  window_end: string | null;
+  window_entries: number | null;
+  rate_per_week: number | null;
+  eta_date: string | null;
+  eta_unavailable_reason: string | null;
+  /** true when the projected date falls after the registered hard stop; null when either is unknown. */
+  after_hard_stop: boolean | null;
+  hard_stop_date: string | null;
+  unparsed_dates: number | null;
+  is_control?: boolean;
+}
+
+export interface RuleStudySampleEta {
+  /** "entries" (S2) or "sessions" (S3). */
+  unit: string;
+  /** The registry field `planned_n` came from, e.g. "planned_entries" / "planned_days". */
+  planned_n_field: string;
+  window_days: number;
+  min_entries: number;
+  note: string;
+  study: SampleEtaRow | null;
+  arms: Record<string, SampleEtaRow>;
+}
+
+/** S1's block on `EntryDecisionStudyGate`: thinned rows per group toward `min_rows`. */
+export interface EntryDecisionSampleEta {
+  unit: string;
+  planned_n_field: string;
+  window_days: number;
+  min_entries: number;
+  lag_days: number;
+  lag_note: string;
+  note: string;
+  groups: Record<"skipped" | "taken", SampleEtaRow & { dates_n: number | null; dates_planned: number | null; dates_progress: number | null }>;
 }
 
 /** One row of `RuleStudy.entry_rules_check`. For the caps and the floor a null
@@ -5816,6 +5874,8 @@ export interface EntryDecisionStudyGate {
   };
   skipped: EntryDecisionGroupCounts;
   taken: EntryDecisionGroupCounts;
+  /** Counts and arrival rate only (backlog F1); optional for an older backend. */
+  sample_eta?: EntryDecisionSampleEta | null;
   /** Present only when `gate_met`. */
   pooled?: EntryDecisionComparison;
   kelly_strata?: EntryDecisionKellyStrata;

@@ -178,6 +178,27 @@ class FMPPaperBroker(BrokerBase):
                 submitted_at=datetime.now(timezone.utc),
             )
 
+        # 1b. Idempotency: a client_order_id the ledger already FILLED returns
+        # that stored fill -- its own price, qty and time -- with no quote
+        # fetch, no cost calculation and no second stream event. The store's
+        # apply_fill is a no-op for it anyway; before this the broker priced
+        # the retry off a NEW quote (or rejected it on a stale one) and
+        # reported that as the fill
+        # (docs/known_issues/paper_filled_retry_repriced_2026_11.md). Only for
+        # a real id: the "unknown" placeholder is shared by id-less intents.
+        if intent.client_order_id:
+            try:
+                stored = await asyncio.to_thread(self.store.get_filled_order, client_order_id)
+            except Exception as exc:  # noqa: BLE001 - fall through; apply_fill still dedups
+                logger.warning(f"FMPPaperBroker: filled-order lookup for {client_order_id} failed: {exc}")
+                stored = None
+            if stored is not None:
+                logger.info(
+                    "FMPPaperBroker: %s already FILLED (%s x %s @ %s); returning the stored fill.",
+                    client_order_id, intent.symbol, stored.filled_qty, stored.filled_avg_price,
+                )
+                return stored
+
         # 2. Check quantity. `not (finite and > 0)`: a NaN qty is False for
         # `qty <= 0` too, and used to slip through to the fill.
         try:
@@ -235,10 +256,10 @@ class FMPPaperBroker(BrokerBase):
                     leg_qty = float(intent.qty) * leg_ratio
                     leg_price = float(leg.get("price", leg.get("ask" if leg_side == "buy" else "bid", 0.0)) or 0.0)
 
-                    # If leg price not explicitly given, check for contract data or default limit price
-                    if leg_price <= 0 and intent.limit_price and intent.limit_price > 0:
-                        leg_price = float(intent.limit_price) / max(1, len(intent.legs))
-
+                    # A leg with no real price (price / ask / bid) rejects the
+                    # whole order below. It used to borrow limit_price / n_legs,
+                    # a made-up price (CONSTRAINT #4;
+                    # docs/known_issues/paper_multileg_fabricated_leg_price_2026_11.md).
                     if not (math.isfinite(leg_price) and leg_price > 0):  # NaN passes `<= 0`
                         return self._error_result(
                             client_order_id,
@@ -273,9 +294,11 @@ class FMPPaperBroker(BrokerBase):
                             f"Limit price {intent.limit_price} not marketable at current net credit {abs(net_price)}",
                             OrderStatus.REJECTED,
                         )
-                    exec_net_price = intent.limit_price if is_debit else -intent.limit_price
-                else:
-                    exec_net_price = net_price
+                # The limit only BOUNDS the fill (checked above); the order books
+                # at the legs' own net price. It used to book AT the limit,
+                # overpaying a debit / under-receiving a credit by the gap
+                # (docs/known_issues/paper_multileg_limit_sets_price_2026_11.md).
+                exec_net_price = net_price
 
                 strike_width = None
                 if len(strikes) >= 2:

@@ -434,3 +434,67 @@ def test_read_ledger_window_is_strict_by_default(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError):
         st.read_ledger_window(["s3_entry_rules"], entries_since=T0)
     assert st.read_ledger_window(["s3_entry_rules"], entries_since=T0, strict=False).empty
+
+
+# -- F3 (execution sweep P7): guard-blocked ATR stops ------------------------------
+
+def _old_table_without_guard_columns(tmp_path):
+    """A rule_shadow_legs table as it shipped before the guard columns."""
+    from sqlalchemy import Column, MetaData, Table, create_engine
+
+    path = tmp_path / "old_guard.db"
+    engine = create_engine(f"sqlite:///{path}")
+    md = MetaData()
+    guard = {"guard_blocked_cycles", "guard_min_price_ratio", "guard_first_blocked_at"}
+    cols = [Column(c.name, c.type, primary_key=c.primary_key, nullable=c.nullable)
+            for c in rss.RuleShadowLeg.__table__.columns if c.name not in guard]
+    Table(rss.TABLE_NAME, md, *cols)
+    md.create_all(engine)
+    with engine.begin() as conn:
+        conn.execute(md.tables[rss.TABLE_NAME].insert().values(
+            study_id="s2_atr_stop", arm="A", symbol="OLD", source_entry_ts=T0.replace(tzinfo=None),
+            source_entry_price=100.0, atr_multiple=2.5, opened_at=T0.replace(tzinfo=None),
+            status="open", rows_missing_sessions=0,
+        ))
+    engine.dispose()
+    return path
+
+
+def test_migration_adds_the_guard_columns_to_an_old_table(tmp_path):
+    from sqlalchemy import inspect as sa_inspect
+
+    path = _old_table_without_guard_columns(tmp_path)
+    ro = RuleShadowStore(f"sqlite:///{path}", readonly=True)
+    df = ro.read_frame(strict=True)
+    assert list(df.columns) == FRAME_COLUMNS and df["guard_blocked_cycles"].isna().all()
+    st = RuleShadowStore(f"sqlite:///{path}")
+    old_id = int(st.read_frame(strict=True)["id"].iloc[0])
+    assert st.mark_guard_blocked(old_id, price_ratio=0.4, at=T0) is True
+    names = [c["name"] for c in sa_inspect(st.engine).get_columns(rss.TABLE_NAME)]
+    for c in ("guard_blocked_cycles", "guard_min_price_ratio", "guard_first_blocked_at"):
+        assert names.count(c) == 1
+    row = RuleShadowStore(f"sqlite:///{path}", readonly=True).read_frame(strict=True).iloc[0]
+    assert row["guard_blocked_cycles"] == 1 and row["guard_min_price_ratio"] == pytest.approx(0.4)
+
+
+def test_mark_guard_blocked_counts_keeps_the_lowest_ratio_and_first_time(tmp_path):
+    st = RuleShadowStore(f"sqlite:///{tmp_path / 'g.db'}")
+    st.open_legs([_leg("A"), _leg("B", mult=2.0)], opened_at=T0)
+    df = st.read_frame(strict=True).set_index("arm")
+    a, b = int(df.loc["A", "id"]), int(df.loc["B", "id"])
+    assert pd.isna(df.loc["A", "guard_blocked_cycles"])  # never blocked -> NULL, not 0
+    assert st.mark_guard_blocked(a, price_ratio=0.45, at=T0)
+    assert st.mark_guard_blocked(a, price_ratio=0.30, at=T0 + timedelta(hours=1))
+    assert st.mark_guard_blocked(a, price_ratio=0.40, at=T0 + timedelta(hours=2))
+    for bad in (None, float("nan"), float("inf"), 0.0, -1.0, "x"):
+        assert st.mark_guard_blocked(a, price_ratio=bad, at=T0) is False
+    df = st.read_frame(strict=True).set_index("arm")
+    assert df.loc["A", "guard_blocked_cycles"] == 3
+    assert df.loc["A", "guard_min_price_ratio"] == pytest.approx(0.30)
+    assert df.loc["A", "guard_first_blocked_at"] == pd.Timestamp(T0)
+    assert df.loc["A", "status"] == "open" and pd.isna(df.loc["A", "close_reason"])
+    assert pd.isna(df.loc["B", "guard_blocked_cycles"])
+    # Closed legs are never touched.
+    assert st.close_leg(b, exit_ts=T0, exit_price=40.0, close_reason="signal_sell", exit_cycle_id="c",
+                        gross_ret=-0.6, net_ret=-0.6, holding_days=1.0)
+    assert st.mark_guard_blocked(b, price_ratio=0.4, at=T0) is False
