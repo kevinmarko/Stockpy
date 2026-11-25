@@ -3469,8 +3469,8 @@ class Settings(BaseSettings):
             # cross-sectional modules (cross_sectional_momentum, multifactor).
             # NOTE: its raw inputs (accrual_ratio, gross_profitability)
             # reach the live per-cycle universe only when
-            # SNEQR_LIVE_QUALITY_FACTS_ENABLED is True (default False). With
-            # the flag off this module contributes 0.0 (neutral, via its own
+            # SNEQR_LIVE_QUALITY_FACTS_ENABLED is True (default True since
+            # 2026-11-21). With the flag off this module contributes 0.0 (neutral, via its own
             # WARNING-logged missing-column guard) -- see
             # docs/signals/sector_quality_rank.md's Live Inputs section.
             "sector_quality_rank": 15.0,
