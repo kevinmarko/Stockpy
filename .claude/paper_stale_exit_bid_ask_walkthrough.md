@@ -42,3 +42,14 @@ is rejected as before.
 ## Verification
 
 See the PR body (targeted tests + `local_ci.py --profile quick`).
+
+## Follow-up (parent review, ported from PR #1455)
+
+- Kill switch `PAPER_FILL_STALE_QUOTE_BOOK_FALLBACK_ENABLED` (default true, paper only) in
+  `settings.py`, `.env.example`, `shared/env_io.py::ALLOWED_KEYS`; settings census and liveness
+  regenerated after merging main.
+- Session floor: `book.get(..., not_before=<today's 09:30 ET open>)`, from
+  `paper_session_window(now, "pre")[1]`; None (holiday / unknown calendar) → no fill,
+  `ext_window_unknown`.
+- Reject reason suffix `; quote book: <why>` when the book cannot rescue the order
+  (`extended_quotes` codes, or `entry_drift` for the 100 bps entry bound).

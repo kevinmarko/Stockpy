@@ -58,17 +58,26 @@ Branch `paper-stale-exit-bid-ask`. **Paper behaviour changed**: which orders
 fill. When the FMP quote of a regular-session paper order is stale (or of
 unknown age) and the cycle's shared `ExtendedQuoteBook` holds a FRESH bid/ask
 for the symbol (the book's own rules, and its timestamp within
-`PAPER_FILL_MAX_QUOTE_AGE_SECONDS`), `FMPPaperBroker._bid_ask_fallback` fills
-a SELL at the bid and a BUY at the ask:
+`PAPER_FILL_MAX_QUOTE_AGE_SECONDS`, and printed at or after today's 09:30 ET
+open), `FMPPaperBroker._bid_ask_fallback` fills a SELL at the bid and a BUY at
+the ask. Kill switch: `PAPER_FILL_STALE_QUOTE_BOOK_FALLBACK_ENABLED` (default
+true, paper only; `.env.example`, `shared/env_io.py` `ALLOWED_KEYS`).
 
 - the cost model runs once with `spread_paid=True` (as on the extended-hours
   path), so the real spread is not charged a second time as a modelled
   half-spread plus slippage;
 - a LIMIT order is still checked against that bid/ask: the limit bounds the
   fill, never sets it;
-- an entry (an order that does not reduce a held position) fills this way
-  only within 100 bps (`_BID_ASK_FALLBACK_MAX_ENTRY_DRIFT_BPS`) of the stale
-  FMP price it was sized on; exits are not bounded;
+- **entry drift bound:** an entry (an order that does not reduce a held
+  position) fills this way only within 100 bps
+  (`_BID_ASK_FALLBACK_MAX_ENTRY_DRIFT_BPS`) of the stale FMP price it was
+  sized and risk-gated on, and the fill records `drift_bps`; past it the entry
+  is rejected (`; quote book: entry_drift`). Exits are not bounded;
+- **session floor:** the book is asked only for quotes printed at or after
+  today's 09:30 ET regular open; on a holiday or an unknown calendar there is
+  no floor, so no fill (`ext_window_unknown`);
+- **reject reason:** when the book cannot rescue the order, the reason ends in
+  `; quote book: <why>`, so `paper_stuck_exits` says why it is still stuck;
 - the fill records `price_source: "bid_ask_fallback"` and the quote's age in
   `OrderResult.quote_context` and in the entry snapshot / exit context;
 - the fill clears this session's reject entry for the (symbol, side)
@@ -88,9 +97,9 @@ during regular hours for a name like CRAC, whose `/quote` was frozen for
 hours. If it does not, the book returns `ext_stale_quote` / `ext_no_quote` and
 the order is rejected as before (fail closed). The first regular-session
 cycles' `bid_ask_fallback` log lines will show which. Regression tests:
-`tests/test_fmp_paper_broker_stale_bid_ask_fallback.py` (13 of its 24 tests
-fail on the pre-change `origin/main`; the "before" and no-fresh-book tests pass
-on both).
+`tests/test_fmp_paper_broker_stale_bid_ask_fallback.py`. The kill switch,
+session floor and reason suffix were ported from PR #1455
+(`paper-stale-exit-quote-book-pricing`, exits only), closed in favour of this one.
 
 ## Note
 

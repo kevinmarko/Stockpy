@@ -38,9 +38,18 @@ from execution.fmp_paper_broker import (
 )
 
 
+# A regular-session moment on a trading day (Tue 2026-11-24 11:00 ET): the
+# fallback's session floor (today's 09:30 ET open) depends on the calendar.
+NOW = datetime(2026, 11, 24, 16, 0, tzinfo=timezone.utc)
+REGULAR_OPEN = datetime(2026, 11, 24, 14, 30, tzinfo=timezone.utc)
+THANKSGIVING = datetime(2026, 11, 26, 16, 0, tzinfo=timezone.utc)
+
+
 @pytest.fixture(autouse=True)
 def _isolated(monkeypatch):
+    monkeypatch.setattr("execution.fmp_paper_broker._wall_clock_utc", lambda: NOW)
     monkeypatch.setattr("settings.settings.PAPER_FILL_MAX_QUOTE_AGE_SECONDS", 900.0, raising=False)
+    monkeypatch.setattr("settings.settings.PAPER_FILL_STALE_QUOTE_BOOK_FALLBACK_ENABLED", True, raising=False)
     # The yfinance fallback stays off: these tests are about the book only.
     monkeypatch.setattr("settings.settings.PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED", False, raising=False)
     stale_quote_rejects.reset()
@@ -70,7 +79,7 @@ class _Book:
 def _quote(symbol, bid, ask, age_s=30.0, bid_size=500.0, ask_size=400.0):
     return ExtQuote(
         symbol=symbol, bid=bid, ask=ask, bid_size=bid_size, ask_size=ask_size,
-        ts=datetime.now(timezone.utc) - timedelta(seconds=age_s),
+        ts=NOW - timedelta(seconds=age_s),
     )
 
 
@@ -374,3 +383,126 @@ class TestExtendedPathUnchanged:
         q.assert_not_called()
         assert res.status == OrderStatus.REJECTED
         assert (res.quote_context or {}).get("price_source") is None
+
+
+class TestKillSwitch:
+    def test_default_is_on(self):
+        from settings import Settings
+
+        assert Settings.model_fields["PAPER_FILL_STALE_QUOTE_BOOK_FALLBACK_ENABLED"].default is True
+
+    def test_setting_off_rejects_as_before_without_touching_the_book(self, monkeypatch):
+        monkeypatch.setattr("settings.settings.PAPER_FILL_STALE_QUOTE_BOOK_FALLBACK_ENABLED", False)
+        book = _Book(_quote("CRAC", bid=4.90, ask=4.94))
+        broker = _broker(book, symbol="CRAC", held=10.0)
+        res = _submit(broker, _intent("crac_off", "CRAC", OrderSide.SELL, 10.0),
+                      _fmp("CRAC", 5.10, CRAC_FMP_AGE))
+        assert res.status == OrderStatus.REJECTED
+        assert "quote book" not in res.error_message   # no rescue attempted
+        assert book.calls == []
+        assert _qty(broker, "CRAC") == pytest.approx(10.0)
+
+    def test_env_allowlisted_and_documented(self):
+        from shared.env_io import ALLOWED_KEYS
+
+        assert "PAPER_FILL_STALE_QUOTE_BOOK_FALLBACK_ENABLED" in ALLOWED_KEYS
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, ".env.example")) as fh:
+            assert "PAPER_FILL_STALE_QUOTE_BOOK_FALLBACK_ENABLED=true" in fh.read()
+
+
+class TestSessionFloor:
+    def test_book_is_asked_for_quotes_since_todays_regular_open(self):
+        book = _Book(_quote("CRAC", bid=4.90, ask=4.94))
+        broker = _broker(book, symbol="CRAC", held=10.0)
+        res = _submit(broker, _intent("crac_floor", "CRAC", OrderSide.SELL, 10.0),
+                      _fmp("CRAC", 5.10, CRAC_FMP_AGE))
+        assert res.status == OrderStatus.FILLED
+        assert book.calls[0][1] == REGULAR_OPEN
+
+    def test_real_book_rejects_a_pre_open_print(self):
+        """A pre-market print (09:25 ET) is fresh enough by age, but it was
+        stamped before today's open: the real book calls it stale."""
+        from execution.extended_quotes import ExtendedQuoteBook
+
+        now = datetime(2026, 11, 24, 14, 32, tzinfo=timezone.utc)  # 09:32 ET
+        printed = datetime(2026, 11, 24, 14, 25, tzinfo=timezone.utc)
+        payload = [{"symbol": "CRAC", "bidPrice": 4.90, "askPrice": 4.92, "bidSize": 3,
+                    "askSize": 2, "timestamp": printed.timestamp() * 1000}]
+        book = ExtendedQuoteBook(max_age_seconds=900, max_spread_bps=75,
+                                 fetch=lambda s: payload, clock=lambda: now)
+        broker = _broker(book, symbol="CRAC", held=10.0)
+        with patch("execution.fmp_paper_broker._wall_clock_utc", lambda: now):
+            res = _submit(broker, _intent("crac_preopen", "CRAC", OrderSide.SELL, 10.0),
+                          _fmp("CRAC", 5.10, CRAC_FMP_AGE))
+        assert res.status == OrderStatus.REJECTED
+        assert res.error_message.endswith("; quote book: ext_stale_quote")
+
+    def test_real_book_fills_a_print_after_the_open(self):
+        from execution.extended_quotes import ExtendedQuoteBook
+
+        now = datetime(2026, 11, 24, 14, 40, tzinfo=timezone.utc)
+        printed = datetime(2026, 11, 24, 14, 39, tzinfo=timezone.utc)
+        payload = [{"symbol": "CRAC", "bidPrice": 4.90, "askPrice": 4.92, "bidSize": 3,
+                    "askSize": 2, "timestamp": printed.timestamp() * 1000}]
+        book = ExtendedQuoteBook(max_age_seconds=300, max_spread_bps=75,
+                                 fetch=lambda s: payload, clock=lambda: now)
+        broker = _broker(book, symbol="CRAC", held=10.0)
+        with patch("execution.fmp_paper_broker._wall_clock_utc", lambda: now):
+            res = _submit(broker, _intent("crac_postopen", "CRAC", OrderSide.SELL, 10.0),
+                          _fmp("CRAC", 5.10, CRAC_FMP_AGE))
+        assert res.status == OrderStatus.FILLED
+        assert res.filled_avg_price == pytest.approx(4.90)
+        assert res.quote_context["quote_age_s"] == pytest.approx(60.0)
+
+    def test_holiday_fails_closed(self, monkeypatch):
+        monkeypatch.setattr("execution.fmp_paper_broker._wall_clock_utc", lambda: THANKSGIVING)
+        book = _Book(_quote("CRAC", bid=4.90, ask=4.94))
+        broker = _broker(book, symbol="CRAC", held=10.0)
+        res = _submit(broker, _intent("crac_holiday", "CRAC", OrderSide.SELL, 10.0),
+                      _fmp("CRAC", 5.10, CRAC_FMP_AGE))
+        assert res.status == OrderStatus.REJECTED
+        assert res.error_message.endswith("; quote book: ext_window_unknown")
+        assert book.calls == []
+
+    def test_unknown_calendar_fails_closed(self, monkeypatch):
+        import shared.market_hours as mh
+
+        monkeypatch.setattr(mh, "paper_session_window", lambda now, s: None)
+        book = _Book(_quote("CRAC", bid=4.90, ask=4.94))
+        broker = _broker(book, symbol="CRAC", held=10.0)
+        res = _submit(broker, _intent("crac_nocal", "CRAC", OrderSide.SELL, 10.0),
+                      _fmp("CRAC", 5.10, CRAC_FMP_AGE))
+        assert res.status == OrderStatus.REJECTED
+        assert "quote book: ext_window_unknown" in res.error_message
+        assert book.calls == []
+
+
+class TestRejectReasonSuffix:
+    @pytest.mark.parametrize("book,why", [
+        (_Book(None, reason="ext_no_quote"), "ext_no_quote"),
+        (_Book(raises=RuntimeError("down")), "ext_fetch_failed"),
+        (_Book(_quote("CRAC", bid=4.95, ask=4.90)), "ext_bad_quote"),
+        (_Book(_quote("CRAC", bid=4.90, ask=4.94, age_s=1200.0)), "ext_stale_quote"),
+    ])
+    def test_why_the_book_could_not_rescue_is_in_the_reason(self, book, why):
+        broker = _broker(book, symbol="CRAC", held=10.0)
+        res = _submit(broker, _intent("crac_why", "CRAC", OrderSide.SELL, 10.0),
+                      _fmp("CRAC", 5.10, CRAC_FMP_AGE))
+        assert res.status == OrderStatus.REJECTED
+        assert res.error_message.endswith(f"; quote book: {why}")
+        # ...and so in the #1430 tally / paper_stuck_exits.
+        (row,) = stale_quote_rejects.stuck_exits(["CRAC"])
+        assert row["reason"].endswith(f"; quote book: {why}")
+
+    def test_entry_drift_reason(self):
+        book = _Book(_quote("NTDOY", bid=15.45, ask=15.50))
+        res = _submit(_broker(book), _intent("nt_drift_why", "NTDOY", OrderSide.BUY, 5.0),
+                      _fmp("NTDOY", 15.00, 950.0))
+        assert res.error_message.endswith("; quote book: entry_drift")
+
+    def test_no_book_no_suffix(self):
+        res = _submit(_broker(None, symbol="CRAC", held=10.0),
+                      _intent("crac_nosfx", "CRAC", OrderSide.SELL, 10.0),
+                      _fmp("CRAC", 5.10, CRAC_FMP_AGE))
+        assert "quote book" not in res.error_message

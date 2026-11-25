@@ -21,7 +21,9 @@ submits equity market orders exclusively):
     OrderResult.quote_context.
   - Stale FMP quote (regular session): when the FMP /quote is older than
     PAPER_FILL_MAX_QUOTE_AGE_SECONDS (or of unknown age) and the injected
-    ExtendedQuoteBook holds a FRESH bid/ask (same age rule), a SELL fills at
+    ExtendedQuoteBook holds a FRESH bid/ask (same age rule, printed since
+    today's 09:30 ET open; PAPER_FILL_STALE_QUOTE_BOOK_FALLBACK_ENABLED,
+    default on), a SELL fills at
     the bid and a BUY at the ask (cost model once, spread_paid), recorded as
     price_source "bid_ask_fallback" with the quote age; else rejected as
     before (FMPPaperBroker._bid_ask_fallback).
@@ -137,6 +139,8 @@ BID_ASK_FALLBACK_SOURCE = "bid_ask_fallback"
 #: order is rejected as stale, as before. Exits are not bounded (they reduce
 #: risk, and a stuck exit is the failure this fallback fixes).
 _BID_ASK_FALLBACK_MAX_ENTRY_DRIFT_BPS = 100.0
+#: The ``"; quote book: <why>"`` reason when that drift bound refused an entry.
+BID_ASK_FALLBACK_ENTRY_DRIFT = "entry_drift"
 
 
 def _with_fill_source(context_kwargs: dict, fallback_context: dict, decision_context) -> dict:
@@ -476,10 +480,14 @@ class FMPPaperBroker(BrokerBase):
                         # First choice: a FRESH real bid/ask from the cycle's
                         # shared quote book (SELL at the bid, BUY at the ask),
                         # held to the same age rule. None = nothing fresh.
-                        bid_ask = await self._bid_ask_fallback(
+                        bid_ask, book_why = await self._bid_ask_fallback(
                             intent, max_age=max_age, fmp_price=raw_price,
                             fmp_age=quote_age, fmp_reason=reason, reduces=reduces,
                         )
+                        if bid_ask is None and book_why:
+                            # Why the book could not rescue it, in the reject
+                            # reason (and so in paper_stuck_exits).
+                            reason = f"{reason}; quote book: {book_why}"
                         if bid_ask is not None:
                             raw_price, fallback_context = bid_ask
                             spread_paid = True
@@ -896,12 +904,21 @@ class FMPPaperBroker(BrokerBase):
         fmp_reason: str,
         reduces: bool,
     ):
-        """``(fill_price, fallback_context)`` from a FRESH bid/ask in the
-        broker's injected quote book (the cycle's shared ``ExtendedQuoteBook``)
-        when the FMP ``/quote`` is stale, else None (the caller then tries the
-        yfinance fallback and rejects exactly as before).
+        """``((fill_price, fallback_context), None)`` from a FRESH bid/ask in
+        the broker's injected quote book (the cycle's shared
+        ``ExtendedQuoteBook``) when the FMP ``/quote`` is stale, else
+        ``(None, why)`` (the caller then tries the yfinance fallback and
+        rejects exactly as before, with ``"; quote book: <why>"`` appended to
+        the reason). ``why`` is None when no rescue was attempted (no book, or
+        ``PAPER_FILL_STALE_QUOTE_BOOK_FALLBACK_ENABLED`` off), else a reason
+        code (``execution/extended_quotes.py`` vocabulary, or
+        ``entry_drift`` for the entry bound).
 
-        * No book injected -> None (no private book, no new vendor path).
+        * No book injected, or the setting off -> no attempt (no private book,
+          no new vendor path).
+        * Session floor: only a quote printed at or after today's 09:30 ET
+          regular open counts (``not_before``); a holiday or an unknown
+          calendar has no floor, so no fill (fail closed).
         * The book's own verdict must be usable (its age limit, spread cap,
           crossed / non-finite / zero-size rules), AND the quote's own
           timestamp must be within ``max_age`` (``PAPER_FILL_MAX_QUOTE_AGE_SECONDS``,
@@ -914,29 +931,38 @@ class FMPPaperBroker(BrokerBase):
 
         Never raises; never returns a stale or invented price."""
         book = self._quote_book
-        if book is None:
-            return None
+        if book is None or not bool(getattr(settings, "PAPER_FILL_STALE_QUOTE_BOOK_FALLBACK_ENABLED", True)):
+            return None, None
+        eq = _ext_codes()
         symbol = intent.symbol
-        try:
-            from execution import extended_quotes as eq
 
-            quote, why = await asyncio.to_thread(
-                lambda: book.get(symbol, not_before=None, wait_seconds=eq.FILL_QUOTE_WAIT_SECONDS)
-            )
+        def _floor_and_get():
+            from shared.market_hours import paper_session_window
+
+            pre = paper_session_window(_wall_clock_utc(), "pre")
+            if pre is None:
+                # Not a trading day, or the calendar is unknown: no session
+                # floor, so no fill (fail closed).
+                return None, eq.EXT_WINDOW_UNKNOWN
+            regular_open = pre[1]  # the pre-market window ends at the 09:30 ET open
+            return book.get(symbol, not_before=regular_open, wait_seconds=eq.FILL_QUOTE_WAIT_SECONDS)
+
+        try:
+            quote, why = await asyncio.to_thread(_floor_and_get)
         except Exception as exc:  # noqa: BLE001 - fail closed
             logger.warning(f"FMPPaperBroker: FMP {fmp_reason} for {symbol}; quote book failed: {exc}")
-            return None
+            return None, eq.EXT_FETCH_FAILED
         if quote is None:
             logger.info(
                 f"FMPPaperBroker: FMP {fmp_reason} for {symbol}; no fresh bid/ask in the "
                 f"quote book either ({why})"
             )
-            return None
+            return None, why or eq.EXT_NO_QUOTE
         bid = _finite_or_none(getattr(quote, "bid", None))
         ask = _finite_or_none(getattr(quote, "ask", None))
         if bid is None or ask is None or bid <= 0 or ask <= 0 or bid > ask:
             logger.warning(f"FMPPaperBroker: quote book bid/ask for {symbol} invalid ({bid} / {ask})")
-            return None
+            return None, eq.EXT_BAD_QUOTE
         ts = getattr(quote, "ts", None)
         age = None
         if isinstance(ts, datetime) and ts.tzinfo is not None:
@@ -946,13 +972,13 @@ class FMPPaperBroker(BrokerBase):
                 age = None
         if age is None or not math.isfinite(age):
             logger.warning(f"FMPPaperBroker: quote book bid/ask for {symbol} has no usable timestamp")
-            return None
+            return None, eq.EXT_STALE_QUOTE
         if age > max_age:
             logger.info(
                 f"FMPPaperBroker: FMP {fmp_reason} for {symbol}; quote book bid/ask is "
                 f"{age:.0f}s old too (max {max_age:.0f}s)"
             )
-            return None
+            return None, eq.EXT_STALE_QUOTE
         # The book tolerates a few seconds of clock skew into the future;
         # record such an age as 0, never as a negative age.
         age = max(0.0, age)
@@ -971,7 +997,7 @@ class FMPPaperBroker(BrokerBase):
                 f"price this entry was sized on (max {_BID_ASK_FALLBACK_MAX_ENTRY_DRIFT_BPS:.0f} bps); "
                 "not filling it off the quote book"
             )
-            return None
+            return None, BID_ASK_FALLBACK_ENTRY_DRIFT
         spread_bps = (ask - bid) / ((ask + bid) / 2.0) * 1e4
         context = {
             "price_source": BID_ASK_FALLBACK_SOURCE,
@@ -996,7 +1022,7 @@ class FMPPaperBroker(BrokerBase):
             f"{intent.side.value} at the quote book's {side_word} {price} ({age:.0f}s old) "
             f"[{BID_ASK_FALLBACK_SOURCE}]"
         )
-        return float(price), context
+        return (float(price), context), None
 
     @staticmethod
     def _fresh_fallback_price(symbol: str, max_age: float, fmp_reason: str) -> Optional[float]:
