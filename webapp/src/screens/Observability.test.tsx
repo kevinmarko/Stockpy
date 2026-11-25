@@ -529,6 +529,20 @@ describe("Observability (Mission Control) screen (real mock API)", () => {
     expect(await screen.findByText("Total realized P&L")).toBeInTheDocument();
   });
 
+  it("a strategy row with an unmeasured P&L renders '—' in a neutral colour, never green", async () => {
+    const { mockApi } = await import("../api/mock");
+    const real = await mockApi.getObservabilitySummary();
+    const [first, ...rest] = real.strategy_pnl.rows;
+    vi.spyOn(api, "getObservabilitySummary").mockResolvedValueOnce({
+      ...real,
+      strategy_pnl: { ...real.strategy_pnl, rows: [{ ...first, realized_pnl: null }, ...rest] },
+    });
+    renderScreen();
+    const rows = await screen.findAllByTestId("strategy-pnl-row");
+    const cell = within(rows[0]).getByText("—");
+    expect(cell.style.color).toBe("var(--text-muted)");
+  });
+
   it("no closed trades yet renders the honest reason, never a fabricated P&L table", async () => {
     vi.spyOn(api, "getObservabilitySummary").mockResolvedValueOnce(COLD_START);
     renderScreen();
