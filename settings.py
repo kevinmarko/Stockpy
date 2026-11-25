@@ -2756,11 +2756,17 @@ class Settings(BaseSettings):
         ),
     )
     FORECAST_PROPHET_WEIGHT: float = Field(
-        default=0.25,
+        default=0.0,
         description=(
             "Weight given to the Prophet 30-day forecast when blending it into the "
             "static ensemble at the 30-day horizon: final = base*(1-w) + prophet*w. "
-            "0.0 disables Prophet's influence on the blend."
+            "0.0 disables Prophet's influence on the blend. Default 0.0 since "
+            "2026-11-25 (was 0.25): on the live ledger (3,237 matured 30-day "
+            "forecasts, 399 symbols, Jul-Nov 2026) Prophet's mean |log error| was "
+            "1.41x the naive price-stays-flat forecast's, significantly worse "
+            "(Diebold-Mariano p~0.001). Prophet still runs and is still recorded "
+            "to the ledger, so its skill keeps being measured; see "
+            "docs/known_issues/forecast_scoring_dividend_readjustment_2026_11.md."
         ),
     )
     FORECAST_MC_RANDOM_SEED: Optional[int] = Field(

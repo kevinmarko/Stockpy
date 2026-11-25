@@ -1931,7 +1931,7 @@ class ForecastingEngine:
         # original static return value.
         prophet_price = model_forecasts.get("prophet", 0.0)
         if prophet_price > 0:
-            w = float(getattr(_settings, "FORECAST_PROPHET_WEIGHT", 0.25))
+            w = float(getattr(_settings, "FORECAST_PROPHET_WEIGHT", 0.0))
             w = min(max(w, 0.0), 1.0)
             base = base * (1.0 - w) + prophet_price * w
             if w >= 1.0:
