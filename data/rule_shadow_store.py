@@ -556,11 +556,28 @@ class RuleShadowStore:
         status: Optional[str] = None,
         *,
         strict: bool = False,
+        since: Optional[datetime] = None,
+        study_ids: Optional[Iterable[str]] = None,
     ) -> pd.DataFrame:
         """All legs (optionally one study / one status), ordered by id, with
         UTC-aware timestamp columns. Empty frame when the table does not
-        exist yet, or on a DB error unless ``strict``."""
+        exist yet, or on a DB error unless ``strict``.
+
+        ``study_ids`` (None = every study; an empty iterable = no legs):
+        only those studies' legs. ``since`` (an instant; naive = UTC): only
+        legs whose ``opened_at`` or ``source_entry_ts`` is at or after it
+        (like :meth:`observed_sessions`). Both go into the SQL ``WHERE``."""
         filters = []
+        if study_ids is not None:
+            ids = sorted({str(x) for x in study_ids})
+            if not ids:
+                return pd.DataFrame(columns=FRAME_COLUMNS)
+            filters.append(RuleShadowLeg.study_id.in_(ids))
+        if since is not None:
+            t = naive_utc(since)
+            if t is None:
+                raise ValueError("read_frame: unusable since")
+            filters.append(or_(RuleShadowLeg.opened_at >= t, RuleShadowLeg.source_entry_ts >= t))
         if study_id is not None:
             filters.append(RuleShadowLeg.study_id == str(study_id))
         if status is not None:

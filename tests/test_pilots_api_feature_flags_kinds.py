@@ -178,4 +178,10 @@ def test_trade_quality_panel_turn_on_values_are_the_shipped_defaults():
             assert Settings.model_fields[key].default == 0, key
             assert s3_cap[key] == proposed, key
             continue
+        if key == "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS":
+            # Off by default since 2026-11-25 (operator: no entry caps; S3
+            # amendment 8); the button proposes the old 5 days.
+            assert Settings.model_fields[key].default == 0, key
+            assert proposed == 5, key
+            continue
         assert Settings.model_fields[key].default == proposed, key

@@ -447,14 +447,21 @@ def _cap_order(cands: Sequence[Any], decided: datetime) -> List[Any]:
     last, then the neutral daily hash of the decision's ET date, then the
     symbol (``paper_entry_rules.order_rows_for_entry_caps``). Malformed
     entries keep their place at the end."""
-    from execution.paper_entry_rules import _kelly_sort_value, neutral_tiebreak
+    import hashlib
+
+    from execution.paper_entry_rules import _kelly_sort_value, et_date_str
 
     good = [c for c in cands if isinstance(c, Mapping) and str(c.get("symbol") or "").strip()]
     bad = [c for c in cands if not (isinstance(c, Mapping) and str(c.get("symbol") or "").strip())]
+    # paper_entry_rules.neutral_tiebreak (sha256 of "<ET date>|<SYMBOL>"), with
+    # the decision's ET date computed once for the cycle, not per candidate
+    # (tests/test_s3_rebase_sleeve_parity.py pins the equality).
+    et_day = et_date_str(decided)
 
     def _key(c: Mapping[str, Any]) -> Tuple[float, str, str]:
         sym = str(c.get("symbol")).strip().upper()
-        return (-_kelly_sort_value({"Kelly Target": c.get("kelly_target")}), neutral_tiebreak(sym, decided), sym)
+        tie = hashlib.sha256(f"{et_day}|{sym}".encode("utf-8")).hexdigest()
+        return (-_kelly_sort_value({"Kelly Target": c.get("kelly_target")}), tie, sym)
 
     return sorted(good, key=_key) + bad
 
@@ -654,6 +661,12 @@ def plan_entry_arm_legs(
     when the live loop started this cycle
     (``entry_candidates["kill_switch_active"]``); None means unknown, which
     withholds every arm-only entry (fail closed, :func:`cycle_block_reason`).
+
+    ``study.arm_ids`` may be a subset of the study's arms (the sleeves re-plan
+    one arm at a time): ``study.control_arm`` and its profile in
+    ``study.entry_profiles`` must still be the real study's control, because
+    the capped arms' walk order (:func:`_cap_order`) follows whether the
+    CONTROL is uncapped, never the planned arm's own profile.
     """
     plan = EntryArmPlan()
     try:
@@ -693,9 +706,19 @@ def plan_entry_arm_legs(
         # the control uncapped (S3 amendment 8) the recorded order is live's
         # dashboard order, so an arm that puts a cap back walks the candidates
         # in the order live WOULD use under that cap.
+        # The control's profile is the REAL study's control, also when the
+        # caller plans one arm (the sleeves' one-arm study carries it).
         live_uncapped = ctl_prof is not None and (
             ctl_prof.max_new_entries_per_day is None and ctl_prof.max_positions_per_sector is None)
-        cap_ordered = _cap_order(cands, src_ts) if live_uncapped else cands
+        # Sorted lazily: only an arm with a budget walks it.
+        cap_ordered_box: List[Any] = []
+
+        def _cap_ordered() -> List[Any]:
+            if not live_uncapped:
+                return cands
+            if not cap_ordered_box:
+                cap_ordered_box.append(_cap_order(cands, src_ts))
+            return cap_ordered_box[0]
 
         for arm in arm_ids:
             skipped = plan.skipped[arm]
@@ -736,7 +759,7 @@ def plan_entry_arm_legs(
                     sector_counts=counts,
                 )
             seen: Set[str] = set()
-            walk = cap_ordered if budget is not None else cands
+            walk = _cap_ordered() if budget is not None else cands
             for cand in walk:
                 sym = ""
                 try:

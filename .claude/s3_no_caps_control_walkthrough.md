@@ -47,6 +47,13 @@ Everything from 2026-11-24 up to the instant was made under the old arms (A had 
   Live state read on 2026-11-25 (read-only): only old sleeve B holds positions, 8 names worth $35
   at cost (CBOE, RNR, MA, CVX, CRAC on 11-24; SYF, KNSL, PSX on 11-25); A, C, F, G hold nothing.
   All 8 are sold at the first cycle after deploy.
+- **Pre-start sleeve positions in the runner (fixer 1).** A position entered before the instant is
+  `pre_start` in the runner's sleeve state: it is never mirrored as the control's holding, its gross
+  does not count against the new study's budget (budget = equity - study gross), and its sell
+  proceeds are not credited to the new arms. A new-arm buy of a symbol the sleeve still holds from
+  before the instant (its void sell not filled yet) is dropped with `pre_start_position_held`, since
+  buying would average into that position and be voided with it. Realized P&L and fees count only
+  for trades entered at or after the instant (`_realized_since`).
 - **Shadow legs:** kept in `rule_shadow_legs` and still run to exit, but `legs_from_start` drops them
   from the shadow read and progress counts, `arm_states_from_legs` ignores them (holdings, daily
   count, stop cooldown), and `_control_open_symbols` / `_shadow_control_open_at` ignore old arm-A
@@ -87,6 +94,8 @@ one that matters.
 | `PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY` | 3 | 0 (off) |
 | `PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR` | 2 | 0 (off) |
 | `PAPER_PIPELINE_MAX_RUNUP_20D` | 0.10 | 0 (off) |
+| `PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS` | 5 | 0 (off) |
+| `PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS` | 5 | 0 (off) |
 | `FMP_PAPER_STARTING_CASH` | 100,000 | 1,000,000 |
 | `FORWARD_TEST_SLEEVE_CASH` | 2,000 | 20,000 |
 | `MODULE_SLEEVE_CASH` | 1,500 | 15,000 |
@@ -97,6 +106,29 @@ one that matters.
 `max_per_sector > 0`, `max_runup > 0`). Live still needs `PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR=0`
 in the runtime-flags store (the local `.env` says 2) or the study pauses. Stage 3 keys are unchanged:
 B writes sector cap 2, C run-up 0.10, G daily cap 3, D/E the paper floor, F the paper veto.
+
+## Read-side changes (fixer 2)
+
+- **Frozen shadow read** now carries `rebased_at` (ISO-8601 UTC string or null) and `entry_profiles`
+  (`{arm_id: EntryArmProfile as a dict}`). `freeze_or_load_read` treats a stored file whose
+  `start_date`, `arms`, `rebased_at` or `entry_profiles` differ from the registry as stale: it moves
+  it to `<study>_read.stale-<UTC stamp>.json` and rebuilds. A legacy file without `rebased_at` is
+  stale only when the registry study has one; one without `entry_profiles` is not judged on them.
+- `legs_from_start` is applied to the shadow legs that feed the sleeve read's Vasicek beta prior.
+- `RuleShadowStore.read_frame(..., since=, study_ids=)` pushes the filters into SQL; the report CLI
+  reads each entry study's legs from its start instant only.
+- **Sleeve cash in the weight.** A sleeve leg's weight is `notional / sleeve_cash` from the cash
+  recorded in the entry snapshot (`key_indicators_json["sleeve_cash"]`), falling back to the current
+  `RULE_ARM_SLEEVE_CASH` for a leg without one. Changing the sleeve cash mid-study therefore no
+  longer rescales past legs; only legs entered before the runner recorded it use the current value.
+- `study_starts_at` / `study_rebased_at` are memoised on `(study_id, rebased_at, start_date)`.
+- **Frozen sleeve read** (integrator) now also carries `start_date`, `rebased_at` and
+  `entry_profiles`. `freeze_or_load_sleeve_read` retires a stored sleeve read whose identity differs
+  (`_sleeve_frozen_is_stale`), the same way as the shadow read. Stage 3 promotion
+  (`_frozen_shadow_read`, `_sleeve_state`) refuses a stale frozen shadow or sleeve read
+  (`read_stale (...)` / waiting), so a read frozen before a re-base can never drive an adoption,
+  even when promotion runs before the report has retired it.
+- `_START_CACHE` is classified in `tests/_process_global_caches.py` as a pure memo (its key holds every input).
 
 ## Capacity (measured, read-only)
 
@@ -123,6 +155,15 @@ Headroom for main_pipeline in a $1M account:
 
 ## Not done / open
 
+- **The no-caps live config has no replay variant yet.** `execution/validation_owner.py` maps the
+  shipped defaults (calibrated, ATR stop 2.5, no caps, cooldown 0, blackout 0) to no `VARIANTS`
+  entry, so `resolve_validation("main_pipeline")` is `deployable=False` with "matches no
+  pre-registered variant (unvalidated)" and the go-live preflight shows main_pipeline as
+  unvalidated. That is fail-closed and intended (`validation_owner.py`'s logic is unchanged;
+  `tests/test_validation_owner.py::TestShippedNoCapsDefaultsAreUnvalidated`; the V3X tests now set
+  V3X's settings explicitly through `_v3x_live`). `RISK_GATE_VALIDATION_OWNER_ENABLED` defaults to
+  False and is not set live, so no paper order is blocked by it. Follow-up: define a no-caps replay
+  variant and re-run the paper-rules family validation.
 - `webapp/src/api/mock.ts` still has the old S3 arms in its fixture (mock data only; the live
   payload comes from the registry). Not changed, to avoid a UI change without a browser check.
 - `TradeQualityControlsPanel.tsx`'s "Turn on" values (3, 2, 0.10) are now the S3 arms' cap values,

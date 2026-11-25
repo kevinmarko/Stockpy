@@ -121,8 +121,24 @@ def _rd(name: str) -> Path:
     return Path(settings.OUTPUT_DIR) / "rule_studies" / name
 
 
+def _identity(study_id: str, sleeve: bool = False) -> dict:
+    """What a real report embeds, so promotion's stale-read check
+    (``rule_study_read._frozen_is_stale``) accepts the fixture: the registry
+    study's ``start_date``, ``arms`` (shadow read only) and ``freeze_identity``."""
+    from execution import rule_study_read as rr
+
+    st = get_study(study_id)
+    if st is None:
+        return {}
+    out = {"start_date": st.start_date.isoformat(), **rr.freeze_identity(st)}
+    if not sleeve:
+        out["arms"] = dict(st.arms)
+    return out
+
+
 def freeze(study_id: str, arm: str | None, verdicts: dict | None = None, **extra) -> Path:
     body = {
+        **_identity(study_id),
         "study_id": study_id,
         "recommended_arm": arm,
         "results": {a: {"verdict": v} for a, v in (verdicts or ({arm: "ADOPT"} if arm else {})).items()},
@@ -143,7 +159,7 @@ def freeze_s2(arm, verdicts=None, **extra) -> Path:
 
 def freeze_sleeve(study_id: str, arm: str, contradicts, status: str = "frozen", **entry) -> Path:
     p = _rd(f"{study_id}_sleeve_read.json")
-    p.write_text(json.dumps({"study_id": study_id, "status": status,
+    p.write_text(json.dumps({**_identity(study_id, sleeve=True), "study_id": study_id, "status": status,
                              "arms": {arm: {"sleeve_contradicts": contradicts, **entry}}}))
     return p
 
@@ -250,8 +266,14 @@ class TestDerive:
         two = dataclasses.replace(st, entry_profiles=profiles)
         change, why = rsp.derive_change(two, "B")
         assert change is None and why.startswith("registry_arm_not_single_change")
-        freeze(S3, "B")
-        freeze_sleeve(S3, "B", False)
+        # Reads frozen for `two` itself (its entry_profiles), else promotion
+        # would skip them as stale before judging the arm.
+        from execution import rule_study_read as rr
+
+        profiles_id = rr.freeze_identity(two)["entry_profiles"]
+        freeze(S3, "B", entry_profiles=profiles_id)
+        sp = freeze_sleeve(S3, "B", False)
+        sp.write_text(json.dumps({**json.loads(sp.read_text()), "entry_profiles": profiles_id}))
         res = rsp.run_study(two)
         assert res.status == "refused" and "registry_arm_not_single_change" in res.reason
         assert not res.wrote and store_flags() == {}
@@ -904,6 +926,17 @@ class TestRealFrozenReads:
         from tests import test_rule_study_report as R
 
         monkeypatch.setattr(rsp, "_today_et", lambda: R.ENT_TODAY)
+
+    @pytest.fixture(autouse=True)
+    def _registry_s3_is_the_reads_study(self, monkeypatch):
+        # The fake S3 ledger is built without the re-base instant
+        # (tests/test_rule_study_report.py: rebased_at=None), so its frozen
+        # reads carry rebased_at=None. Register S3 the same way, or promotion
+        # would rightly refuse those reads as frozen for another definition.
+        import execution.rule_studies as rs
+
+        monkeypatch.setattr(rs, "RULE_STUDIES", tuple(
+            dataclasses.replace(s, rebased_at=None) if s.study_id == S3 else s for s in rs.RULE_STUDIES))
 
     def test_s3_then_s2_from_real_frozen_reads(self, alerts):
         from execution import rule_study_read as rr

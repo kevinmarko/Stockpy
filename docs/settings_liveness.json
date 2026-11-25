@@ -126,28 +126,28 @@
     {
       "expr": "getattr(settings_obj, study.control_setting, None)",
       "file": "execution/rule_studies.py",
-      "line": 427,
+      "line": 444,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings_obj, field_name)",
       "file": "execution/rule_studies.py",
-      "line": 475,
+      "line": 492,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings_obj, name)",
       "file": "execution/rule_studies.py",
-      "line": 491,
+      "line": 508,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings_obj, PAPER_REGIME_VETO_KEY, False)",
       "file": "execution/rule_studies.py",
-      "line": 503,
+      "line": 520,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -600,7 +600,7 @@
   "read_forms": {
     "attr": 1001,
     "factory_param": 4,
-    "getattr_const": 425,
+    "getattr_const": 424,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {

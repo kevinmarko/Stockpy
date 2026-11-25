@@ -931,12 +931,12 @@ def test_symbols_closed_with_reason_since_reads_only_matching_stops(tmp_path):
     assert got == set(["A"])
 
 
-def test_cooldown_default_is_five_and_is_registered():
+def test_cooldown_default_is_off_and_is_registered():
     from settings import Settings
     from settings_keysets import DANGEROUS_KEYS
     from shared.env_io import ALLOWED_KEYS
     key = "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS"
-    assert Settings.model_fields[key].default == 5
+    assert Settings.model_fields[key].default == 0  # off since 2026-11-25 (S3 amendment 8)
     assert key in DANGEROUS_KEYS
     assert key in ALLOWED_KEYS
 
@@ -1077,7 +1077,7 @@ def test_filter_settings_default_on_bounded_and_need_typed_confirmation():
     from settings_keysets import DANGEROUS_KEYS, SAFETY_CRITICAL_KEY_REASONS
     from shared.env_io import ALLOWED_KEYS
     fields = Settings.model_fields
-    assert fields["PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS"].default == 5
+    assert fields["PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS"].default == 0  # off since 2026-11-25 (S3 amendment 8)
     assert fields["PAPER_PIPELINE_MAX_RUNUP_20D"].default == 0.0  # off since 2026-11-25 (S3 amendment 8)
     for key in ("PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", "PAPER_PIPELINE_MAX_RUNUP_20D"):
         assert key in DANGEROUS_KEYS

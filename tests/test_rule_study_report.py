@@ -360,7 +360,7 @@ def test_main_exits_nonzero_and_freezes_nothing_when_legs_unreadable(monkeypatch
 # stay the same books: amendment 8 re-based the registered S3 to start at an
 # instant inside 2026-11-25 (rebased_at), which the fixture leaves out (the
 # registered date and instant are pinned in tests/test_rule_studies.py; the
-# re-base's own filtering is tested below with the real instant).
+# re-base's own filtering is tested in tests/test_s3_no_caps_rebase.py with the real instant).
 S3 = replace(get_study("s3_entry_rules"), start_date=date(2026, 11, 25), rebased_at=None)
 # Small read point so the synthetic book stays readable; same rules/arms as S3.
 ENT_TODAY = date(2027, 1, 29)

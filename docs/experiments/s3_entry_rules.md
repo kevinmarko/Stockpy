@@ -27,7 +27,11 @@ thing that may stop a buy is the one rule that arm tests. The shared exits
 checks that protect the account itself, and a buy that cannot be priced (a
 stale or unusable quote, including the extended-hours `ext_*` quote reasons
 and the vendor-outage block) apply to every arm alike; no other cap stops an
-entry.
+entry. The earnings blackout and the 5-day stop re-entry cooldown were removed
+too (operator, 2026-11-25: defaults `PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS` and
+`PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS` are now 0), so no arm or live skips
+a buy for an upcoming earnings date or a recent stop-out. The ATR stop exit
+itself stays as a shared exit.
 
 ## Evidence source
 
@@ -102,9 +106,11 @@ below never prefers E for being more leveraged. The metric and the drawdown
 guard stay as registered for them; the consequence for the guard is stated
 under the decision rule.
 
-Rules no arm varies (earnings blackout, stop re-entry cooldown, kill switch,
-the risk-gate checks other than the regime ones) apply to every arm as they
-did live.
+Rules no arm varies (kill switch, the risk-gate checks other than the regime
+ones, the ATR stop exit) apply to every arm as they did live. The earnings
+blackout and the stop re-entry cooldown are no longer among them: both are
+off (0) since 2026-11-25 (amendment 8), in live and in every arm. The logic
+stays, so setting either above 0 again would apply it to every arm alike.
 
 While the live control settings no longer equal arm A's values, the study
 opens no new legs (existing legs run to exit): pairs opened under a different
@@ -860,7 +866,12 @@ Dated and append-only.
   arm tests putting ONE thing back (the table under Arms):
   - **The rule.** In every arm, shadow and sleeve, the only thing that may stop
     a buy is the one rule that arm tests, plus the shared exits, the kill
-    switch and the risk-gate checks that protect the account itself. No arm
+    switch and the risk-gate checks that protect the account itself. The
+    earnings blackout (`PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS`, was 5) and the
+    5-day stop re-entry cooldown (`PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS`,
+    was 5) are removed as well (operator, 2026-11-25): both defaults are now 0,
+    so no arm or live skips a buy for an upcoming earnings date or a recent
+    stop-out; the ATR stop exit stays shared. No arm
     tests two things at once, so no arm was split; the 7 arms stay.
   - **The start.** S3 restarts at the re-base instant inside ET session
     2026-11-25 (`RuleStudy.rebased_at` = `S3_REBASE_CUTOFF_UTC`, set to the
@@ -878,8 +889,9 @@ Dated and append-only.
     markers and capacity rows from before the instant are left out the same
     way. main_pipeline positions entered before the instant are pre-study
     holdings (they seed arm B's sector counts).
-  - **Defaults.** The shipped defaults of the three caps are now 0 (off), so a
-    fresh deployment's entry rules equal arm A.
+  - **Defaults.** The shipped defaults of the three caps, the earnings
+    blackout and the stop re-entry cooldown are now 0 (off), so a fresh
+    deployment's entry rules equal arm A.
   - **Sleeve size.** The paper account was topped up to about $1M, so
     `RULE_ARM_SLEEVE_CASH` goes from $5,000 to $50,000 (10×, like the other
     sleeves). No sleeve skipped a buy for capacity on 2026-11-24/25 (capacity

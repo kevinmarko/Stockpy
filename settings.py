@@ -595,7 +595,7 @@ class Settings(BaseSettings):
         ),
     )
     PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS: int = Field(
-        default=5,
+        default=0,
         ge=0,
         le=30,
         description=(
@@ -605,7 +605,8 @@ class Settings(BaseSettings):
             "US/Eastern day D, new BUYs of that symbol are withheld through day D + this "
             "many days, so a name whose row still says BUY is not re-bought the next "
             "cycle. If the stop history can't be read, no new BUYs that cycle (fail "
-            "closed). 0 = no cooldown."
+            "closed). 0 = no cooldown. Default 0 (off) since 2026-11-25, operator: no entry "
+            "caps; S3 amendment 8."
         ),
     )
     # 2026-11-20 (paper-losses write-up, Options 5 and 3): two more opt-in
@@ -613,7 +614,7 @@ class Settings(BaseSettings):
     # 2026-11-21 (operator: features ship on). execution/paper_entry_rules.py holds the logic;
     # they change WHICH BUYs go, never a size, and never touch an exit.
     PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS: int = Field(
-        default=5,
+        default=0,
         ge=0,
         le=30,
         description=(
@@ -626,8 +627,9 @@ class Settings(BaseSettings):
             "(earnings_date_unavailable). A fresh fetch with no upcoming date (ETFs) "
             "is allowed. Needs FMP_EARNINGS_ENABLED (otherwise the table goes stale "
             "and every BUY is withheld). Exits always run. Not validated by any "
-            "replay; measured forward on the paper ledger. Default 5 (operator, "
-            "2026-11-21: features ship on); 0 = off. Never applies to the Robinhood queue."
+            "replay; measured forward on the paper ledger. Default 0 (off) since "
+            "2026-11-25, operator: no entry caps; S3 amendment 8 (was 5). Never applies to "
+            "the Robinhood queue."
         ),
     )
     PAPER_PIPELINE_MAX_RUNUP_20D: float = Field(

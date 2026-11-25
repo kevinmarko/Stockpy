@@ -343,6 +343,13 @@ def _frozen_shadow_read(study: RuleStudy, path: Path) -> Tuple[Optional[Dict[str
         return None, sha, "read_unparseable (not an object)"
     if rd.get("study_id") != study.study_id:
         return None, sha, f"read_study_mismatch ({rd.get('study_id')!r})"
+    from execution import rule_study_read as _read  # noqa: PLC0415
+
+    stale = _read._frozen_is_stale(study, rd)
+    if stale is not None:
+        # Frozen for an older definition of the study (e.g. before a re-base):
+        # never adopt on it; the next report retires it and freezes anew.
+        return None, sha, f"read_stale ({stale} changed)"
     for bad in ("read_pending", "frozen_read_error", "data_unavailable"):
         if rd.get(bad):
             return None, sha, f"read_not_frozen ({bad})"
@@ -366,6 +373,11 @@ def _sleeve_state(study: RuleStudy, path: Path, arm: str) -> Tuple[str, Optional
         return "waiting", sha, f"sleeve read {err}"
     if not isinstance(sl, dict) or sl.get("study_id") != study.study_id:
         return "waiting", sha, "sleeve read does not match the study"
+    from execution import rule_study_read as _read  # noqa: PLC0415
+
+    stale = _read._sleeve_frozen_is_stale(study, sl)
+    if stale is not None:
+        return "waiting", sha, f"sleeve read is stale ({stale} changed)"
     if sl.get("status") != SLEEVE_STATUS_FROZEN:
         return "waiting", sha, f"sleeve read status is {sl.get('status')!r}, not frozen"
     arms = sl.get("arms")

@@ -74,6 +74,15 @@ def env(monkeypatch, tmp_path):
     # The frozen reads are dated R.TODAY (S2) and R.ENT_TODAY (S3); run "today"
     # on the later one so neither is future-dated nor past the 30-session expiry.
     monkeypatch.setattr(rsp, "_today_et", lambda: R.ENT_TODAY)
+    # The fake S3 ledger's reads are built without the re-base instant
+    # (R.ENT: rebased_at=None); register S3 the same way, or promotion would
+    # rightly refuse them as frozen for another definition of the study.
+    import dataclasses
+
+    import execution.rule_studies as rs
+
+    monkeypatch.setattr(rs, "RULE_STUDIES", tuple(
+        dataclasses.replace(s, rebased_at=None) if s.study_id == S3 else s for s in rs.RULE_STUDIES))
     import alerting
 
     monkeypatch.setattr(alerting, "notify", lambda *a, **k: True)
@@ -83,7 +92,10 @@ def env(monkeypatch, tmp_path):
 def _freeze_settled(study_id):
     """A frozen read with no ADOPT arm: the study is settled, nothing to adopt."""
     p = settings.OUTPUT_DIR / "rule_studies" / f"{study_id}_read.json"
-    p.write_text(json.dumps({"study_id": study_id, "recommended_arm": None, "results": {"B": {"verdict": "KEEP"}}}))
+    st = get_study(study_id)
+    ident = {"start_date": st.start_date.isoformat(), "arms": dict(st.arms), **rr.freeze_identity(st)}
+    p.write_text(json.dumps({**ident, "study_id": study_id, "recommended_arm": None,
+                             "results": {"B": {"verdict": "KEEP"}}}))
 
 
 def _freeze_real_s2():

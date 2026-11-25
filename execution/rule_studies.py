@@ -32,7 +32,7 @@ import math
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timezone
 from types import MappingProxyType
-from typing import Any, Mapping, Optional, Tuple
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 from execution.rule_arm_ids import rule_arm_id
 from execution.rule_arm_voids import S3_REBASE_CUTOFF_UTC
@@ -281,6 +281,36 @@ ENTRY_ONLY_FIELDS: Tuple[str, ...] = (
 )
 
 
+#: Memo of the ET conversions below, keyed on what they depend on (the study
+#: dataclass is not hashable; ``replace(..., rebased_at=...)`` in tests changes
+#: the key, so a stale value is never served).
+_START_CACHE: Dict[Tuple[Any, Any, Any], Tuple[Optional[datetime], datetime]] = {}
+
+
+def _start_pair(study: Any) -> Tuple[Optional[datetime], datetime]:
+    """``(re-base instant or None, start instant)`` for ``study``, memoised."""
+    key = (getattr(study, "study_id", None), getattr(study, "rebased_at", None),
+           getattr(study, "start_date", None))
+    hit = _START_CACHE.get(key)
+    if hit is not None:
+        return hit
+    from zoneinfo import ZoneInfo  # noqa: PLC0415
+
+    et = ZoneInfo("America/New_York")
+    cut = getattr(study, "rebased_at", None)
+    rebased: Optional[datetime] = None
+    if isinstance(cut, datetime) and cut.tzinfo is not None \
+            and cut.astimezone(et).date() == study.start_date:
+        rebased = cut.astimezone(timezone.utc)
+    start = rebased if rebased is not None else datetime.combine(
+        study.start_date, time(0, 0), tzinfo=et).astimezone(timezone.utc)
+    pair = (rebased, start)
+    if len(_START_CACHE) > 256:
+        _START_CACHE.clear()
+    _START_CACHE[key] = pair
+    return pair
+
+
 def study_starts_at(study: Any) -> datetime:
     """The instant (aware UTC) the study starts: its re-base instant
     (``RuleStudy.rebased_at``, :func:`study_rebased_at`) when it has one inside
@@ -289,26 +319,13 @@ def study_starts_at(study: Any) -> datetime:
     Everything stamped before it (entries, shadow legs, run markers,
     capacity rows, live decisions) belongs to the study's earlier arm
     definitions, or to no study at all."""
-    cut = study_rebased_at(study)
-    if cut is not None:
-        return cut
-    from zoneinfo import ZoneInfo  # noqa: PLC0415
-
-    return datetime.combine(study.start_date, time(0, 0),
-                            tzinfo=ZoneInfo("America/New_York")).astimezone(timezone.utc)
+    return _start_pair(study)[1]
 
 
 def study_rebased_at(study: Any) -> Optional[datetime]:
     """The study's re-base instant (aware UTC) when it has one inside its
     ``start_date`` ET session (``RuleStudy.rebased_at``), else None."""
-    cut = getattr(study, "rebased_at", None)
-    if not isinstance(cut, datetime) or cut.tzinfo is None:
-        return None
-    from zoneinfo import ZoneInfo  # noqa: PLC0415
-
-    if cut.astimezone(ZoneInfo("America/New_York")).date() != study.start_date:
-        return None
-    return cut.astimezone(timezone.utc)
+    return _start_pair(study)[0]
 
 
 def is_on_or_after_start(study: Any, ts: Any) -> Optional[bool]:
