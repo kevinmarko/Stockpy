@@ -185,6 +185,35 @@ describe("PaperBroker", () => {
     expect(screen.getByText("10.00%")).toBeInTheDocument(); // realized P&L %
   });
 
+  it("a closed trade with an unmeasured P&L % renders '—' in a neutral colour, never green", async () => {
+    // realized_pnl_pct is null when the entry price was degenerate. The cell
+    // used to colour `(null ?? 0) >= 0` -- green, as if the trade had gained.
+    vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({ equity: 100000, cash: 100000, buying_power: 100000 });
+    vi.mocked(api.getPaperBrokerPositions).mockResolvedValue([]);
+    vi.mocked(api.getPaperBrokerOrders).mockResolvedValue([]);
+    vi.mocked(api.getPaperBrokerClosedTrades).mockResolvedValue([
+      {
+        trade_id: 7, strategy_id: "main_pipeline", pilot_id: null, experiment_arm: null,
+        symbol: "NVDA", side: "BUY", qty: 1,
+        entry_ts: "2026-08-10T00:00:00Z", entry_price: 100, exit_ts: "2026-08-11T00:00:00Z", exit_price: 90,
+        commission: 0, realized_pnl: -10, realized_pnl_pct: null, holding_period_days: 1, close_reason: "flatten",
+        leg_group_id: null, entry_session: null, entry_session_source: null, entry_ext_quote: null,
+        exit_session: null, exit_session_source: null, exit_ext_quote: null,
+      },
+    ]);
+    render(
+      <MemoryRouter>
+        <PaperBroker />
+      </MemoryRouter>
+    );
+    fireEvent.click(await screen.findByTestId("paper-view-closed"));
+    const row = (await screen.findByText("NVDA")).closest("tr") as HTMLElement;
+    const cells = within(row).getAllByRole("cell");
+    const pctCell = cells.find((c) => c.textContent === "—") as HTMLElement;
+    expect(pctCell).toBeDefined();
+    expect(pctCell.style.color).toBe("var(--text-muted)");
+  });
+
   it("a rejected order with a null price renders '—', never '$0.00'", async () => {
     vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({ equity: 100000, cash: 100000, buying_power: 100000 });
     vi.mocked(api.getPaperBrokerPositions).mockResolvedValue([]);
