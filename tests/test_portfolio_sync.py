@@ -391,6 +391,64 @@ def test_held_unpriced_robinhood_position_with_none_market_value(monkeypatch):
     assert report.held_total_equity() == pytest.approx(100 * 5.0)
 
 
+def test_held_position_with_null_stored_qty_has_unknown_market_value(monkeypatch, tmp_path):
+    """A stored position whose qty is NULL comes back from HistoricalStore as
+    0 shares (PortfolioPosition's documented "not held" sentinel; the live
+    fetch does the same for a holding with no quantity). The sync report then
+    marked it held with market_value = 0 * price = 0.0 -- a fabricated
+    valuation (CONSTRAINT #4). The share count is unknown, so quantity and
+    market_value are NaN and the position adds nothing to held equity."""
+    import sqlite3 as _sqlite3
+
+    import data.market_data as md
+    from data import portfolio_sync as ps
+    from data.historical_store import HistoricalStore
+    from data.robinhood_portfolio import AccountSnapshot, PortfolioPosition
+
+    db = tmp_path / "hs.db"
+    store = HistoricalStore(db_path=str(db))
+    pos = PortfolioPosition(
+        symbol="NOQTY", quantity=3.0, average_cost=50.0, current_price=60.0,
+        market_value=180.0, unrealized_pl=30.0, unrealized_pl_pct=20.0,
+        dividends_received=0.0, name="N",
+    )
+    snap_id = store.save_account_snapshot(AccountSnapshot(
+        fetched_at=datetime.now(timezone.utc), buying_power=1.0, total_equity=2.0,
+        total_dividends=0.0, positions={"NOQTY": pos},
+    ))
+    with _sqlite3.connect(db) as conn:
+        conn.execute(
+            "UPDATE account_positions SET qty = NULL, market_value = NULL "
+            "WHERE snapshot_id = ?", (snap_id,),
+        )
+    loaded = store.latest_account_snapshot()
+    assert loaded.positions["NOQTY"].quantity == 0.0  # the store's sentinel
+
+    monkeypatch.setattr(md, "get_provider", lambda: _FakeProvider(covered={"NOQTY"}))
+    report = ps.build_sync_report(loaded)
+
+    sym = report.symbols["NOQTY"]
+    assert sym.held is True
+    assert sym.current_price == sym.current_price  # a real live quote
+    assert sym.market_value != sym.market_value, "unknown qty -> NaN, never 0.0"
+    assert sym.quantity != sym.quantity
+    assert report.held_total_equity() == pytest.approx(0.0)
+    assert report.held_total_equity() == report.held_total_equity()  # never NaN
+
+
+def test_held_position_with_unknown_qty_keeps_robinhood_reported_value(monkeypatch):
+    """With no share count but a real Robinhood-reported market value (its
+    ``equity`` field), that real value is kept rather than discarded."""
+    import data.market_data as md
+    from data import portfolio_sync as ps
+
+    held = {"RHMV": _FakePosition("RHMV", 0.0, 50.0, 60.0, 180.0)}
+    monkeypatch.setattr(md, "get_provider", lambda: _FakeProvider(covered={"RHMV"}))
+    report = ps.build_sync_report(_FakeSnapshot(positions=held))
+    assert report.symbols["RHMV"].market_value == pytest.approx(180.0)
+    assert report.held_total_equity() == pytest.approx(180.0)
+
+
 def test_held_position_with_unknown_average_cost_does_not_crash(monkeypatch):
     """``PortfolioPosition.average_cost`` is None when Robinhood (or the stored
     row) gave no average cost. The per-symbol loop used to do
@@ -674,6 +732,73 @@ def test_async_sync_now_persist_swallows_env_io_failure(monkeypatch, tmp_path):
     assert report.n_total == 1
     # Cache still persisted.
     assert (tmp_path / "sync_report.json").exists()
+
+
+def _persist_with_env_spy(monkeypatch, tmp_path, symbols):
+    """Run _persist_sync_report for a report over *symbols* with the .env
+    write spied (never the real .env); return the spied writes."""
+    from data import portfolio_sync as ps
+    import shared.env_io as env_io
+
+    monkeypatch.setattr(ps, "_CACHE_PATH", tmp_path / "sync_report.json")
+    writes: list = []
+    monkeypatch.setattr(env_io, "write_setting", lambda k, v: writes.append((k, v)) or "")
+    report = ps.SyncReport(
+        generated_at=datetime.now(timezone.utc),
+        positions=(),
+        watchlists={},
+        symbols={s: _status(ps, s) for s in symbols},
+        provider_source="test",
+        fundamentals_source="test",
+    )
+    ps._persist_sync_report(report, persist_default_tickers=True)
+    return writes
+
+
+def _status(ps, sym):
+    nan = float("nan")
+    return ps.SymbolStatus(
+        symbol=sym, coverage=ps.CoverageStatus.UNKNOWN, held=False, quantity=0.0,
+        avg_cost=nan, current_price=nan, cost_basis_delta_per_share=nan,
+        market_value=nan, is_stale_quote=False, quote_source="",
+        has_fundamentals=False, forecast_available=False, watchlists=(),
+        diagnostic="",
+    )
+
+
+def test_persist_default_tickers_updates_a_stored_runtime_flags_override(monkeypatch, tmp_path):
+    """CLAUDE.md: a .env write of a key must also update or clear that key's
+    runtime-flags store override, or the stored value silently wins
+    (precedence: shell env > store > .env). DEFAULT_TICKERS is neither a
+    secret nor a bootstrap key, so the writer accepts it into the store; a
+    sync that rewrote only .env left the old stored list in force."""
+    import runtime_flags
+    import runtime_flags_writer
+    from settings import settings
+
+    monkeypatch.setattr(settings, "DEFAULT_TICKERS", ["OLD"])
+    seeded = runtime_flags_writer.write_override("DEFAULT_TICKERS", ["OLD", "STALE"], actor="test")
+    assert seeded.ok, seeded.reason
+
+    writes = _persist_with_env_spy(monkeypatch, tmp_path, ["AAPL", "MSFT"])
+
+    assert writes == [("DEFAULT_TICKERS", ["AAPL", "MSFT"])]
+    flags, error = runtime_flags.load_store()
+    assert error is None
+    assert flags.get("DEFAULT_TICKERS") == ["AAPL", "MSFT"]
+    assert list(settings.DEFAULT_TICKERS) == ["AAPL", "MSFT"]
+
+
+def test_persist_default_tickers_creates_no_store_entry_when_none_existed(monkeypatch, tmp_path):
+    """No stored override -> the .env write alone is effective; nothing is
+    added to the runtime-flags store."""
+    import runtime_flags
+
+    writes = _persist_with_env_spy(monkeypatch, tmp_path, ["AAPL"])
+
+    assert writes == [("DEFAULT_TICKERS", ["AAPL"])]
+    flags, _error = runtime_flags.load_store()
+    assert "DEFAULT_TICKERS" not in flags
 
 
 # ---------------------------------------------------------------------------

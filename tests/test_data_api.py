@@ -661,6 +661,25 @@ def test_put_universe_writes_default_tickers(monkeypatch):
     assert written["value"] == ["AAPL", "NVDA"]
 
 
+def test_put_universe_updates_a_stored_runtime_flags_override(monkeypatch):
+    """A stored DEFAULT_TICKERS override (store > .env) used to keep winning
+    after PUT /data/universe rewrote .env; the endpoint now rewrites it too."""
+    import runtime_flags
+    import runtime_flags_writer
+
+    monkeypatch.setattr(settings, "DEFAULT_TICKERS", ["OLD"])
+    assert runtime_flags_writer.write_override("DEFAULT_TICKERS", ["OLD"], actor="test").ok
+    monkeypatch.setattr("shared.env_io.write_setting", lambda key, value: ".env")
+    with mock.patch.object(settings, "STATE_API_TOKEN", "secret"):
+        resp = client.put(
+            "/data/universe", json=["aapl"], headers={"Authorization": "Bearer secret"},
+        )
+    assert resp.status_code == 200
+    flags, _error = runtime_flags.load_store()
+    assert flags.get("DEFAULT_TICKERS") == ["AAPL"]
+    assert list(settings.DEFAULT_TICKERS) == ["AAPL"]
+
+
 # ---------------------------------------------------------------------------
 # GET /data/quotes
 # ---------------------------------------------------------------------------
@@ -1753,5 +1772,6 @@ def test_explain_ticker_malformed_quantity_degrades_honestly(monkeypatch):
     # crash. avg_cost is a genuine float and survives unaffected.
     assert trk["quantity"] is None
     assert trk["avg_cost"] == 100.0
-    assert any("Held in portfolio (0.0 shares @ $100.00)" in r for r in trk["reasons"])
+    # The reason text says "unknown", not a fabricated "0.0 shares".
+    assert any("Held in portfolio (unknown shares @ $100.00)" in r for r in trk["reasons"])
 

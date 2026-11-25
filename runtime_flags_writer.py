@@ -219,6 +219,7 @@ __all__ = [
     "audit_path",
     "write_override",
     "delete_override",
+    "sync_override_after_env_write",
     "BASELINE_REVERTED",
     "BASELINE_NOT_FIELD",
     "BASELINE_BOOTSTRAP",
@@ -1141,3 +1142,33 @@ def _delete_override_inner(
         persisted=True,
         applies=applies,
     )
+
+
+def sync_override_after_env_write(
+    key: str, raw_value: Any, *, actor: str = "", path: Optional[Any] = None
+) -> Optional[WriteResult]:
+    """Keep a stored override in step with a ``.env`` write of the same key.
+
+    Precedence is shell env > this store > ``.env``, so a ``.env`` write of a
+    key the store also holds is silently shadowed by the stored value. Call
+    this right after such a write: when the store holds an override for
+    *key*, it is rewritten to *raw_value* via :func:`write_override` (same
+    gates, audit and live apply); when it holds none, nothing is written --
+    the ``.env`` write is already effective -- and ``None`` is returned.
+
+    Never raises (CONSTRAINT #6). An unreadable store returns ``None``: its
+    read path applies nothing either, so the ``.env`` value is the one in
+    force.
+    """
+    try:
+        flags, error = runtime_flags.load_store(path)
+    except Exception as exc:  # pragma: no cover - load_store never raises
+        logger.warning(
+            "runtime_flags_writer: could not read the store to sync %s (%s).",
+            key,
+            type(exc).__name__,
+        )
+        return None
+    if error is not None or key not in flags:
+        return None
+    return write_override(key, raw_value, actor=actor, path=path)
