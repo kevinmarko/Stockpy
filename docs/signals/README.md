@@ -216,6 +216,12 @@ Code and contract: `docs/architecture/validation-and-signals.md` ("Dynamic signa
 
 ---
 
+## Weight versus influence (`scripts/signal_influence_report.py`)
+
+A module's weight in `SIGNAL_WEIGHTS` is only a multiplier. What a module does to the composite depends on how much its raw score *varies across symbols within a session* (its ranking influence: `|weight| x sd`) and on its *average level* (a constant shift, `weight x mean`, which moves how many names clear a buy threshold without re-ranking any of them). A module with a large weight but a near-constant or always-0 score therefore has almost no ranking influence; a never-positive module is a pure penalty on every name. Run `python scripts/signal_influence_report.py --by-session` (read-only, from `signal_module_scores_daily`) to see nominal weight share, influence share, share of composite variance, % zero / missing / positive and the level shift side by side. Caveats: flat `SIGNAL_WEIGHTS` are used (regime and dynamic weights are not stored in the panel) and the composite is `sum(weight x raw)` without the aggregator'"'"'s 50 base, clamp, gates or coverage floor. A module with no within-session variance reports share 0 and reason `constant`; one that cannot be measured is NaN.
+
+---
+
 ## Related non-module docs
 
 These docs live in this directory because they're closely related to signal
