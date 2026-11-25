@@ -8,5 +8,5 @@
 - [x] F3 multi-leg limit bounds fill
 - [x] F4 no fabricated leg price
 - [x] Architecture docs updated
-- [ ] Targeted tests + local_ci quick
-- [ ] Walkthrough, draft PR
+- [x] Targeted tests + local_ci quick
+- [x] Walkthrough, draft PR (#1440)
