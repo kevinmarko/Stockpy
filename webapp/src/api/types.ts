@@ -599,6 +599,15 @@ export interface Thresholds {
   dynamic_weights_min_multiplier?: number | null;
   dynamic_weights_ic_horizon_days?: number | null;
   dynamic_weights_ic_window_days?: number | null;
+  /** Extended-hours paper fills (live settings.PAPER_EXT_*). null/absent = unavailable, shown as "—". */
+  paper_ext_max_spread_bps?: number | null;
+  paper_ext_limit_buffer_bps?: number | null;
+  paper_ext_max_quote_age_seconds?: number | null;
+  /** Live paper-account seed and sleeve budgets (settings.*_CASH). */
+  fmp_paper_starting_cash?: number | null;
+  forward_test_sleeve_cash?: number | null;
+  module_sleeve_cash?: number | null;
+  rule_arm_sleeve_cash?: number | null;
 }
 
 /**
@@ -4397,6 +4406,51 @@ export interface ForecastBackfillJob {
   seconds_remaining: number;
 }
 
+// ---------------------------------------------------------------------------
+// Extended-hours paper sessions (pilots/paper_sessions.py). A session is
+// "regular" | "pre" | "post"; null = unknown (render "unknown", never
+// "Regular"). Quote fields are null when not recorded or non-finite (render "—").
+// ---------------------------------------------------------------------------
+export type PaperSession = "regular" | "pre" | "post";
+/** Where a session reading came from: the order's order_kind, the entry
+ *  snapshot's key_indicators_json["session"], the entry order found via the
+ *  snapshot's client_order_id, or the closed trade's exit_context_json["exit_session"]. */
+export type PaperSessionSource = "order_kind" | "entry_snapshot" | "entry_order" | "exit_context";
+
+/** The bid/ask an extended-hours paper fill used (OrderResult.quote_context minus session). */
+export interface PaperExtQuote {
+  bid: number | null;
+  ask: number | null;
+  bid_size: number | null;
+  ask_size: number | null;
+  quote_ts: string | null;
+  quote_age_s: number | null;
+  spread_bps: number | null;
+  limit_price: number | null;
+  fill_side: "ask" | "bid" | null;
+  qty_over_touch_size: number | null;
+}
+
+/** GET /pilots/paper-broker/session — the paper session clock right now. */
+export interface PaperSessionStatus {
+  generated_at: string;
+  /** "closed" = clock known and no paper session now; "unknown" = the clock/calendar could not be read. */
+  state: "pre" | "regular" | "post" | "closed" | "unknown";
+  session: PaperSession | null;
+  /** UTC ISO bounds of the current pre/post window (null in regular/closed/unknown). */
+  window_start: string | null;
+  window_end: string | null;
+  reason: string | null;
+  settings: {
+    max_spread_bps: number | null;
+    limit_buffer_bps: number | null;
+    max_quote_age_seconds: number | null;
+  };
+  /** Today's (ET) entry-decision skips with an ext_* reason; null + ext_skips_error when unreadable. */
+  ext_skips_today: { reason: string; count: number }[] | null;
+  ext_skips_error: string | null;
+}
+
 export interface PaperBrokerAccount {
   equity: number;
   cash: number;
@@ -4414,6 +4468,9 @@ export interface PaperBrokerPosition {
   strategy_id: string | null;
   pilot_id: string | null;
   experiment_arm: string | null;
+  entry_session: PaperSession | null;
+  entry_session_source: PaperSessionSource | null;
+  entry_ext_quote: PaperExtQuote | null;
 }
 
 export interface PaperBrokerOrder {
@@ -4430,6 +4487,13 @@ export interface PaperBrokerOrder {
   strategy_id: string | null;
   pilot_id: string | null;
   experiment_arm: string | null;
+  /** Raw paper_orders.order_kind ("ext_pre" / "ext_post"; null = regular). */
+  order_kind?: string | null;
+  /** From order_kind: ext_pre -> pre, ext_post -> post, anything else -> regular. */
+  session: PaperSession | null;
+  session_source: PaperSessionSource | null;
+  /** The fill quote from the entry snapshot with this client_order_id (extended fills only). */
+  ext_quote: PaperExtQuote | null;
 }
 
 // Realized-PnL history for a flattened/expired/rolled paper position --
@@ -4471,6 +4535,9 @@ export interface PaperPortfolioPosition {
   pct_of_equity: number | null;
   entry_ts: string | null;
   holding_days: number | null;
+  entry_session: PaperSession | null;
+  entry_session_source: PaperSessionSource | null;
+  entry_ext_quote: PaperExtQuote | null;
 }
 
 export interface PaperPortfolioOwner {
@@ -4591,6 +4658,13 @@ export interface PaperBrokerClosedTrade {
   // trade_context.py). null when never captured -- not reconstructed.
   exit_context_json?: string | null;
   leg_group_id: string | null;
+  entry_session: PaperSession | null;
+  entry_session_source: PaperSessionSource | null;
+  entry_ext_quote: PaperExtQuote | null;
+  /** exit_context_json["exit_session"]; null = unknown (not recorded). */
+  exit_session: PaperSession | null;
+  exit_session_source: PaperSessionSource | null;
+  exit_ext_quote: PaperExtQuote | null;
 }
 
 export interface PaperBrokerResetResult {
@@ -5357,6 +5431,10 @@ export interface RuleStudyPreregistered {
   benchmark_symbol?: string;
   bootstrap_draws: number;
   bootstrap_seed?: number;
+  /** Re-based study (S3 amendment 8): UTC ISO instant it restarted under its current arms; null = never re-based. */
+  rebased_at?: string | null;
+  /** UTC ISO instant the study starts (the re-base instant, else 00:00 ET of start_date). Legs before it are excluded. */
+  starts_at?: string | null;
 }
 
 export interface RuleStudyLegCounts {
@@ -5512,6 +5590,10 @@ export interface RuleStudyDetailResponse {
   amendments: RuleStudyAmendment[] | null;
   amendments_error: string | null;
   doc_path: string | null;
+  rebased_at?: string | null;
+  starts_at?: string | null;
+  /** Entries dropped from this view because they were entered before `starts_at`; null when not countable. */
+  excluded_before_start?: number | null;
 }
 
 /** One `rule_study_promotions` audit row (Stage 3 auto-adoption). */
