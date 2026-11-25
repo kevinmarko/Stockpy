@@ -543,6 +543,26 @@ class YFinanceProvider(MarketDataProvider):
 # Yahoo-derived statement-computed fundamentals provider
 # ---------------------------------------------------------------------------
 
+# One lock for every provider's SPY benchmark fetch: the first caller fetches
+# while concurrent fundamentals threads wait and then read the cache, instead
+# of each downloading SPY. After a failed fetch, the benchmark is not retried
+# for this long, so one outage costs one fetch per window, not one per symbol.
+_SPY_FETCH_LOCK = threading.Lock()
+_SPY_RETRY_AFTER_FAILURE_SECONDS = 300.0
+
+
+def _spy_cache_fresh(provider: Any, now: float) -> bool:
+    return (
+        provider._spy_returns_cache is not None
+        and (now - provider._spy_cached_at) <= provider._SPY_CACHE_TTL_SECONDS
+    )
+
+
+def _spy_recently_failed(provider: Any, now: float) -> bool:
+    failed_at = getattr(provider, "_spy_failed_at", None)
+    return failed_at is not None and (now - failed_at) < _SPY_RETRY_AFTER_FAILURE_SECONDS
+
+
 class YahooFundamentalsProvider:
     """Statement-derived fundamentals from free Yahoo Finance data.
 
@@ -568,6 +588,7 @@ class YahooFundamentalsProvider:
         # don't refetch the benchmark once per ticker).
         self._spy_returns_cache: Optional[pd.Series] = None
         self._spy_cached_at: float = 0.0
+        self._spy_failed_at: Optional[float] = None
 
     @property
     def source_name(self) -> str:
@@ -611,30 +632,33 @@ class YahooFundamentalsProvider:
         ``beta = NaN``). Index is tz-stripped so it aligns with per-symbol
         returns.
         """
-        now = time.monotonic()
-        if (
-            self._spy_returns_cache is not None
-            and (now - self._spy_cached_at) <= self._SPY_CACHE_TTL_SECONDS
-        ):
+        if _spy_cache_fresh(self, time.monotonic()):
             return self._spy_returns_cache
-        try:
-            import yfinance as yf  # type: ignore
+        with _SPY_FETCH_LOCK:
+            now = time.monotonic()
+            if _spy_cache_fresh(self, now) or _spy_recently_failed(self, now):
+                return self._spy_returns_cache
+            try:
+                import yfinance as yf  # type: ignore
 
-            hist = yf.Ticker("SPY").history(period=self._beta_period(), auto_adjust=True)
-            if hist is None or hist.empty or "Close" not in hist.columns:
-                return self._spy_returns_cache  # keep any prior good series
-            rets = hist["Close"].pct_change().dropna()
-            rets.index = self._tz_strip(rets.index)
-            self._spy_returns_cache = rets
-            self._spy_cached_at = now
-            return rets
-        except Exception as exc:  # noqa: BLE001 — dead-letter, beta degrades to NaN
-            logger.warning(
-                "YahooFundamentalsProvider: SPY market-return fetch failed: %s — "
-                "beta will be NaN",
-                exc,
-            )
-            return self._spy_returns_cache
+                hist = yf.Ticker("SPY").history(period=self._beta_period(), auto_adjust=True)
+                if hist is None or hist.empty or "Close" not in hist.columns:
+                    self._spy_failed_at = now
+                    return self._spy_returns_cache  # keep any prior good series
+                rets = hist["Close"].pct_change().dropna()
+                rets.index = self._tz_strip(rets.index)
+                self._spy_returns_cache = rets
+                self._spy_cached_at = now
+                self._spy_failed_at = None
+                return rets
+            except Exception as exc:  # noqa: BLE001 — dead-letter, beta degrades to NaN
+                self._spy_failed_at = now
+                logger.warning(
+                    "YahooFundamentalsProvider: SPY market-return fetch failed: %s — "
+                    "beta will be NaN",
+                    exc,
+                )
+                return self._spy_returns_cache
 
     def get_fundamentals(self, symbol: str) -> Dict[str, Any]:
         """Fetch yfinance statement frames and delegate math to
@@ -738,6 +762,7 @@ class YahooFundamentalsProvider:
         """Evict the cached SPY market-return series (forced refresh)."""
         self._spy_returns_cache = None
         self._spy_cached_at = 0.0
+        self._spy_failed_at = None
 
 
 # ---------------------------------------------------------------------------
@@ -1018,6 +1043,7 @@ class FMPProvider(MarketDataProvider):
         # YahooFundamentalsProvider's cache shape exactly.
         self._spy_returns_cache: Optional[pd.Series] = None
         self._spy_cached_at: float = 0.0
+        self._spy_failed_at: Optional[float] = None
         self._init_local_caches()
 
     # Minimum overlapping daily returns data.fmp_fundamentals.compute_beta
@@ -1521,18 +1547,20 @@ class FMPProvider(MarketDataProvider):
         used first (:meth:`_daily_returns`). Returns ``None`` on any failure
         (:func:`_fetch_daily_returns` already dead-letters), in which case any
         prior good cached series is kept rather than cleared."""
-        now = time.monotonic()
-        if (
-            self._spy_returns_cache is not None
-            and (now - self._spy_cached_at) <= self._SPY_CACHE_TTL_SECONDS
-        ):
+        if _spy_cache_fresh(self, time.monotonic()):
             return self._spy_returns_cache
-        fresh = self._daily_returns("SPY")
-        if fresh is None or fresh.empty:
-            return self._spy_returns_cache  # keep any prior good series
-        self._spy_returns_cache = fresh
-        self._spy_cached_at = now
-        return fresh
+        with _SPY_FETCH_LOCK:
+            now = time.monotonic()
+            if _spy_cache_fresh(self, now) or _spy_recently_failed(self, now):
+                return self._spy_returns_cache
+            fresh = self._daily_returns("SPY")
+            if fresh is None or fresh.empty:
+                self._spy_failed_at = now
+                return self._spy_returns_cache  # keep any prior good series
+            self._spy_returns_cache = fresh
+            self._spy_cached_at = now
+            self._spy_failed_at = None
+            return fresh
 
     def _compute_beta(self, symbol: str) -> float:
         """``Cov(stock, SPY) / Var(SPY)`` via ``data.fmp_fundamentals.compute_beta``.
