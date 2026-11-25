@@ -42,8 +42,8 @@ decision. Severity: SOP §2, S1 Critical … S4 Low.
 
 | # | Where | Finding | Sev | Evidence | Status |
 |---|-------|---------|-----|----------|--------|
-| F1 | `sizing/position_sizer.py:215-219` `clamp_with_binding`, `:504-537` `apply_portfolio_gross_cap` | A non-finite ceiling disables the clamp. `max(0.0, min(v, nan))` is `v` (`nan < v` is False), so `MAX_POSITION_WEIGHT=nan` leaves `size_position`'s re-clamp a no-op (and StrategyEngine's own clamp at `strategy_engine.py:913` too); `MAX_PORTFOLIO_GROSS=nan` makes `min(1.0, nan/gross)` = 1.0, so the cycle-wide gross cap never binds. Both keys are GUI-writable and the validator accepts `"nan"`/`"inf"`. | S3 | Probe: `size_position(0.5, …, max_position_weight=nan).final_weight == 0.5`; `apply_portfolio_gross_cap({A:1.5,B:1.5}, max_gross=nan)` returns them unscaled. Paper path only (advisory uses its own literal 5% `CONFIG` cap). | fixed (see below) |
-| F2 | `sizing/vol_target.py:48-59` `volatility_target_weight` | A non-finite `target_vol` (or a non-`float` NaN `realized_vol`, e.g. `np.float32`) returns `max_leverage`: `min(max_leverage, nan)` is `max_leverage`. Through `cold_start_vol_target_weight` that becomes a full `KELLY_CAP` weight from a NaN setting (CONSTRAINT #4: fabricated size). `VOL_TARGET` is GUI-writable and accepts `"nan"`. | S3 | Probe: `volatility_target_weight(0.2, target_vol=nan) == 2.0`; `cold_start_vol_target_weight(0.2, 30, …, target_vol=nan, kelly_cap=0.2) == (0.2, '…kelly_cap)')`; `volatility_target_weight(np.float32('nan')) == 2.0`. StrategyEngine path only (advisory passes a literal 0.10). | fixed (see below) |
+| F1 | `sizing/position_sizer.py:215-219` `clamp_with_binding`, `:504-537` `apply_portfolio_gross_cap` | A non-finite ceiling disables the clamp. `max(0.0, min(v, nan))` is `v` (`nan < v` is False), so `MAX_POSITION_WEIGHT=nan` leaves `size_position`'s re-clamp a no-op (and StrategyEngine's own clamp at `strategy_engine.py:913` too); `MAX_PORTFOLIO_GROSS=nan` makes `min(1.0, nan/gross)` = 1.0, so the cycle-wide gross cap never binds. Both keys are GUI-writable and the validator accepts `"nan"`/`"inf"`. | S3 | Probe: `size_position(0.5, …, max_position_weight=nan).final_weight == 0.5`; `apply_portfolio_gross_cap({A:1.5,B:1.5}, max_gross=nan)` returns them unscaled. Paper path only (advisory uses its own literal 5% `CONFIG` cap). | fixed |
+| F2 | `sizing/vol_target.py:48-59` `volatility_target_weight` | A non-finite `target_vol` (or a non-`float` NaN `realized_vol`, e.g. `np.float32`) returns `max_leverage`: `min(max_leverage, nan)` is `max_leverage`. Through `cold_start_vol_target_weight` that becomes a full `KELLY_CAP` weight from a NaN setting (CONSTRAINT #4: fabricated size). `VOL_TARGET` is GUI-writable and accepts `"nan"`. | S3 | Probe: `volatility_target_weight(0.2, target_vol=nan) == 2.0`; `cold_start_vol_target_weight(0.2, 30, …, target_vol=nan, kelly_cap=0.2) == (0.2, '…kelly_cap)')`; `volatility_target_weight(np.float32('nan')) == 2.0`. StrategyEngine path only (advisory passes a literal 0.10). | fixed |
 
 ## Plausible: recorded, not fixed
 
@@ -75,5 +75,7 @@ module-level caches (`_CYCLE_*`, `_BOOTSTRAP_MEMO`) are lock-guarded and bounded
 
 | # | Commit | Regression test | Write-up |
 |---|--------|-----------------|----------|
-| F1 | _pending_ | | |
-| F2 | _pending_ | | |
+| F1 | `806e67364` | `tests/test_position_sizer_nonfinite_ceiling.py` (13 cases; 8 failed before) | `docs/known_issues/sizing_nonfinite_ceiling_disables_clamp_2026_11.md` |
+| F2 | see `git log` (commit after F1) | `tests/test_vol_target_nonfinite_inputs.py` (failed before: `target_vol=nan` → 2.0) | `docs/known_issues/vol_target_nan_input_saturates_at_max_leverage_2026_11.md` |
+
+Targeted verification (2026-11-25): every `tests/*.py` importing `clamp_with_binding` / `apply_portfolio_gross_cap` / `size_position` (13 files, 316 passed) and `tests/test_vol_target*.py`, `test_kelly*.py`, `test_sizing_properties.py`, `test_strategy_engine.py`, `test_advisory_sizing_guardrail.py` (215 passed). Full gates not run (operator's session).
