@@ -1699,14 +1699,22 @@ class ForecastTracker:
         # ``scripts/rescore_forecast_ledger.py --write`` fills it
         # (``apply_raw_rescore`` writes the error with it).
         reason = " AND unscorable_reason IS NULL" if "unscorable_reason" in cols else ""
-        conn.execute(
-            f"""UPDATE forecast_errors
-               SET squared_error_raw = (actual_price_raw - forecast_price)
-                                     * (actual_price_raw - forecast_price)
-               WHERE squared_error_raw IS NULL
+        pending = f"""squared_error_raw IS NULL
                  AND actual_price_raw IS NOT NULL
                  AND actual_price IS NOT NULL{reason}"""  # nosec B608 -- fixed SQL text only
-        )
+        # Read first: an UPDATE takes the ledger's write lock even when it
+        # matches no row, and some callers construct a write-mode tracker per
+        # request (api/data_api.py) while the forecasting step's workers
+        # already contend on that lock. Steady state is a read, no write lock.
+        if conn.execute(
+            f"SELECT 1 FROM forecast_errors WHERE {pending} LIMIT 1"  # nosec B608 -- fixed SQL text only
+        ).fetchone() is not None:
+            conn.execute(
+                f"""UPDATE forecast_errors
+                   SET squared_error_raw = (actual_price_raw - forecast_price)
+                                         * (actual_price_raw - forecast_price)
+                   WHERE {pending}"""  # nosec B608 -- fixed SQL text only
+            )
 
     # -------------------------------------------------------------------------
     # Public API
