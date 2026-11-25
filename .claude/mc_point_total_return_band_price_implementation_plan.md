@@ -20,8 +20,7 @@ Plan:
    so the band (scored on price since #1412) is unchanged from #1366.
 3. Tests: spy on the drift and shift, the draw-for-draw equivalence, published
    keys end to end, point unbiased on total return in the coverage simulation.
-4. Docs: known-issues entries and README row. Regenerate
-   `docs/settings_liveness.json` (it was already stale on main).
+4. Docs: known-issues entries and README row.
 
 Out of scope: `forecast_tracker.py` (owned by #1412's work), the other
 models' bases, ETF yields, a pooled calibration fallback.
