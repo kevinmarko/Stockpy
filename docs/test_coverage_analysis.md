@@ -168,7 +168,7 @@ and false positives (a bare package-level import that doesn't actually exercise 
 |--------|-------|------------------|----------------|----------------|
 | `simulation_engine.py` | 258 | **81%** via `test_simulation_engine.py` (Phase 3, confirmed still in place). | High — CLAUDE.md mandates every new strategy be *proven here* before wiring into `strategy_engine.py`. | Done. |
 | `main_orchestrator.py` | 1,519 | **51%** via `test_main_orchestrator.py` (Phase 3, confirmed still in place). | High — the async master pipeline. | Done; live-broker/reconciliation branches remain the residual gap (unchanged from original audit). |
-| `evaluation_engine.py` | 1,013 | **43%** via `test_evaluation_engine.py` (Phase 3, confirmed still in place). | High — feeds sizing and reporting. | Done; residual gap unchanged from original audit. |
+| `evaluation_engine.py` | 2,189 | **82%** via `test_evaluation_engine.py` + `test_evaluation_engine_module_helpers.py` (measured 2026-11-25, up from 43%; 86% with every `test_evaluation_engine*.py` file). | High — feeds sizing and reporting. | Done; the module-level helpers (`scoring_edge_ratios`, `calibration_curve`, `calculate_equity_curve_metrics`, `recommendation_tracking_report`) are now covered. Residual gap: `evaluate_portfolio`'s Brinson-Fachler compat and data-provider fallback branches and the `__main__` demo. |
 | `strategy_engine.py` | 668 | **76%** via `test_strategy_engine.py` (Phase 3, confirmed still in place). | High — core signal-generation + tactical-range + sizing surface. | Done. |
 | `research_engine.py` | 498 | **52%** via `test_research_engine.py` (Phase 3, confirmed still in place). | Medium — analytics feeding risk/attribution. | Done; residual gap unchanged from original audit. |
 | `diagnostics_and_visuals.py` | 1,115 | **Partial**, unchanged since the original audit — HTML-report path covered (`test_html_report.py`, `test_diagnostics_extra.py`); broader Plotly/chart-generation helpers are not. | Medium — active report path. | Still open: figure objects build from fixtures, empty/degraded inputs render placeholders not crashes. |
@@ -208,7 +208,7 @@ Closed the highest risk × gap items:
 1. `test_simulation_engine.py` — restores the "prove strategies here" gate (258 lines → 81%).
 2. ~~`test_reporting_engine.py`~~ — moot; `reporting_engine.py` was deleted upstream as dead code
    before this landed.
-3. `test_evaluation_engine.py` (43%), `test_main_orchestrator.py` (51%), `test_strategy_engine.py`
+3. `test_evaluation_engine.py` (43%, 82% since 2026-11-25 with `test_evaluation_engine_module_helpers.py`), `test_main_orchestrator.py` (51%), `test_strategy_engine.py`
    (76%) — pin the large orchestration/evaluation/signal surfaces directly rather than incidentally.
 4. `test_research_engine.py` (52%) — covers sector/dividend/leverage/momentum-slope/slippage/
    options-vol-edge/CoVaR known-answer cases.
