@@ -5,10 +5,12 @@ Owning suite for engine/advisory.py's OWN guardrail telemetry:
 ``_compute_kelly_sizing_detailed()`` and ``Recommendation.sizing_was_capped``/
 ``.sizing_binding_constraint``.
 
-This is advisory's independent sizing path -- deliberately decoupled from
-``settings.MAX_POSITION_WEIGHT`` / ``sizing.position_sizer.size_position()``
-(see engine/advisory.py's CONFIG "Advisory-layer position size cap" note) --
-but it DOES reuse ``sizing.position_sizer.detect_raw_cap_binding()`` /
+This is advisory's PRE-regime sizing step -- decoupled from
+``settings.MAX_POSITION_WEIGHT`` (see engine/advisory.py's CONFIG
+"Advisory-layer position size cap" note); since 2026-11-25 ``evaluate()``
+composes its result through ``sizing.position_sizer.size_position()``
+(tests/test_advisory_queue_sizing_parity.py) and its cold-start fallback uses
+the paper pipeline's ``cold_start_vol_target_weight`` -- and it reuses ``sizing.position_sizer.detect_raw_cap_binding()`` /
 ``clamp_with_binding()`` internally (CONSTRAINT #7), so this file locks in
 that the reuse produces the exact same guardrail decisions the hand-rolled
 comparisons it replaced would have, across both the Kelly and vol-target
@@ -22,7 +24,7 @@ import pandas as pd
 import pytest
 
 from engine.advisory import ADVISORY_MAX_POSITION_PCT, CONFIG, _compute_kelly_sizing_detailed
-from sizing.position_sizer import KELLY_CAP, VOL_TARGET_LEVERAGE
+from sizing.position_sizer import COLD_START_KELLY_CAP, KELLY_CAP
 from transactions_store import TransactionsStore
 
 
@@ -107,7 +109,9 @@ class TestAggregateLowerBoundNoFloor:
         final_pct, _capped, _binding = _compute_kelly_sizing_detailed(
             garch_vol=0.20, transactions_store=empty_store, max_pct=0.75,
         )
-        assert final_pct == pytest.approx(0.5)  # 0.10 / 0.20, the existing fallback
+        # True cold start (29 model trades < 30), the paper pipeline's rule since
+        # 2026-11-25: vol-target 0.10/0.20 = 0.5, capped at kelly_cap 0.20, ramped 29/30.
+        assert final_pct == pytest.approx(CONFIG["kelly_cap"] * 29 / 30)
 
     def test_non_model_trades_never_reach_the_sample(self, empty_store):
         # 30 strong-edge MCP/manual rows: not model evidence -> vol-target fallback.
@@ -120,7 +124,8 @@ class TestAggregateLowerBoundNoFloor:
         final_pct, _capped, _binding = _compute_kelly_sizing_detailed(
             garch_vol=0.20, transactions_store=empty_store, max_pct=0.75,
         )
-        assert final_pct == pytest.approx(0.5)
+        # No model trades at all: the cold-start ramp is 0/30 -> no size.
+        assert final_pct == pytest.approx(0.0)
 
 
 class TestPostCutoverRampLiveQueue:
@@ -140,7 +145,7 @@ class TestPostCutoverRampLiveQueue:
         )
         assert final_pct == pytest.approx(0.0)
 
-    def test_true_cold_start_keeps_the_existing_fallback(self, empty_store, monkeypatch):
+    def test_true_cold_start_ramps_on_all_model_trades(self, empty_store, monkeypatch):
         from settings import settings
 
         _seed_trades(empty_store, n_wins=5, win_ret=0.01, n_losses=5, loss_ret=0.08)
@@ -149,21 +154,28 @@ class TestPostCutoverRampLiveQueue:
         final_pct, _capped, _binding = _compute_kelly_sizing_detailed(
             garch_vol=0.20, transactions_store=empty_store, max_pct=0.75,
         )
-        assert final_pct == pytest.approx(0.5)  # 10 model trades < 30: unchanged
+        # 10 model trades < 30 in all: a true cold start, ramped on all 10 (the
+        # paper rule): min(0.5, kelly_cap 0.20) x 10/30. It used to be the full 0.5.
+        assert final_pct == pytest.approx(CONFIG["kelly_cap"] * 10 / 30)
 
 
 class TestVolTargetFallbackCapDetection:
-    def test_vol_target_leverage_binds_at_low_realized_vol(self, empty_store):
-        """No trade history -> vol-target fallback; target_vol(0.10)/garch_vol(0.01)=10.0,
-        saturating the fallback's own max_leverage=2.0."""
+    """Cold-start fallback cap telemetry since 2026-11-25. The weight is capped at
+    CONFIG["kelly_cap"] (0.20) before the n/30 ramp, as on the paper pipeline,
+    so the 2.0 max_leverage can no longer bind here (0.20 < 2.0). 15 model
+    trades give a 0.5 ramp."""
+
+    def test_cold_start_kelly_cap_is_reported_but_not_a_cap_event(self, empty_store):
+        _seed_trades(empty_store, n_wins=5, win_ret=0.01, n_losses=10, loss_ret=0.08)
         final_pct, was_capped, binding = _compute_kelly_sizing_detailed(
-            garch_vol=0.01, transactions_store=empty_store, max_pct=5.0,  # generous max_pct so it isn't the binding constraint
+            garch_vol=0.01, transactions_store=empty_store, max_pct=5.0,
         )
-        assert was_capped is True
-        assert binding == VOL_TARGET_LEVERAGE
-        assert final_pct == pytest.approx(2.0)
+        assert final_pct == pytest.approx(CONFIG["kelly_cap"] * 0.5)
+        assert binding == COLD_START_KELLY_CAP
+        assert was_capped is False  # binds by design for nearly every name
 
     def test_advisory_max_position_pct_binds_on_fallback_path_too(self, empty_store):
+        _seed_trades(empty_store, n_wins=5, win_ret=0.01, n_losses=10, loss_ret=0.08)
         final_pct, was_capped, binding = _compute_kelly_sizing_detailed(
             garch_vol=0.01, transactions_store=empty_store, max_pct=0.05,
         )
@@ -172,14 +184,14 @@ class TestVolTargetFallbackCapDetection:
         assert final_pct == pytest.approx(0.05)
 
     def test_no_binding_on_fallback_path_under_both_ceilings(self, empty_store):
-        """target_vol(0.10)/garch_vol(0.20) = 0.5 raw -- well under
-        max_leverage=2.0, and max_pct=0.75 is generous enough not to clamp it."""
+        """target_vol 0.10 / garch_vol 1.0 = 0.1, under kelly_cap 0.20; ramp 0.5."""
+        _seed_trades(empty_store, n_wins=5, win_ret=0.01, n_losses=10, loss_ret=0.08)
         final_pct, was_capped, binding = _compute_kelly_sizing_detailed(
-            garch_vol=0.20, transactions_store=empty_store, max_pct=0.75,
+            garch_vol=1.0, transactions_store=empty_store, max_pct=0.75,
         )
         assert was_capped is False
         assert binding is None
-        assert final_pct == pytest.approx(0.5)
+        assert final_pct == pytest.approx(0.05)
 
 
 class TestCannotSizeDegradesCleanly:

@@ -37,6 +37,16 @@ Coverage (new surfaces):
                                   Forecasting->Strategy in order.
   TestWriteStateSnapshot        : _write_state_snapshot emits parseable JSON with
                                   the documented keys; empty frame still writes.
+  Section 10 (residual branches, T3 2026-11-25): written against the lines NO
+                                  test file reached (measured suite-wide, not just
+                                  here) -- the data-freshness gate, run_pipeline's
+                                  inner-context wiring, the pure order helpers'
+                                  error arms, snapshot/validation/daily-summary
+                                  degrade paths, _main_body_impl skip/failure
+                                  paths, main(), and nine _execute_broker_orders
+                                  branches on the in-memory MockBroker stack.
+                                  What stays untestable offline, and why:
+                                  docs/test_coverage_analysis.md, Phase 7.
 
 All network / broker / sheets I/O is offline (MockDataEngine + monkeypatch).
 Full-pipeline tests request the shared `disable_historical_store` fixture
@@ -56,8 +66,9 @@ import asyncio
 import json
 import math
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -77,6 +88,15 @@ from main_orchestrator import (
 from data_engine import MockDataEngine
 from dto_models import MacroEconomicDTO
 from macro_engine import MacroEngine
+from tests.test_execute_broker_orders import (
+    MockBroker,
+    _FakeKillSwitch,
+    _install_enabled_broker_stack,
+    _install_fmp_paper_stack,
+    _make_ts_store,
+    _tagged_pos,
+)
+from tests.test_paper_entry_rules import _earnings, _filters, _flags, _orders, _row
 
 
 # ---------------------------------------------------------------------------
@@ -873,3 +893,847 @@ class TestRobinhoodAccountCacheIntegration:
         assert not hasattr(mo, "RobinhoodClient")
         assert hasattr(mo, "fetch_account_snapshot")
         assert hasattr(mo, "account_snapshot_to_robinhood_positions")
+
+
+# ===========================================================================
+# 10. Residual branches (T3, 2026-11-25): lines no test in the suite reached.
+#     Every test here is offline: settings are monkeypatched (auto-restored),
+#     stores are replaced by hand-written fakes, and the broker-path tests
+#     reuse the in-memory MockBroker stack of tests/test_execute_broker_orders.py
+#     (no FMPPaperBroker, no quote fetch, no real DB writes).
+# ===========================================================================
+
+class _RaisingAttr:
+    """Descriptor whose read raises -- stands in for a DTO/ctx field that
+    blows up on access. A property on a hand-written class, never a bare
+    MagicMock (tests/test_control_api.py pins that convention)."""
+
+    def __init__(self, exc=None):
+        self.exc = exc if exc is not None else RuntimeError("unreadable")
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self
+        raise self.exc
+
+
+class TestDataFreshnessGate:
+    """_mark_data_refreshed / _data_is_fresh: the cross-cycle data-freshness
+    marker. Unreadable or missing markers fail toward pulling (False)."""
+
+    def _marker(self, monkeypatch, tmp_path):
+        path = tmp_path / "last_data_refresh.txt"
+        monkeypatch.setattr(mo, "_DATA_REFRESH_MARKER", str(path))
+        monkeypatch.setattr(mo.settings, "OUTPUT_DIR", tmp_path, raising=False)
+        return path
+
+    def test_fresh_after_mark(self, monkeypatch, tmp_path):
+        path = self._marker(monkeypatch, tmp_path)
+        mo._mark_data_refreshed()
+        assert path.exists()
+        assert mo._data_is_fresh(3600) is True
+
+    def test_stale_marker_is_not_fresh(self, monkeypatch, tmp_path):
+        from datetime import timedelta
+
+        path = self._marker(monkeypatch, tmp_path)
+        path.write_text((datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(), encoding="utf-8")
+        assert mo._data_is_fresh(3600) is False
+
+    def test_future_dated_marker_is_not_fresh(self, monkeypatch, tmp_path):
+        # A clock-skewed marker (age < 0) must not suppress pulls forever.
+        from datetime import timedelta
+
+        path = self._marker(monkeypatch, tmp_path)
+        path.write_text((datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(), encoding="utf-8")
+        assert mo._data_is_fresh(3600) is False
+
+    def test_missing_or_garbled_marker_is_not_fresh(self, monkeypatch, tmp_path):
+        path = self._marker(monkeypatch, tmp_path)
+        assert mo._data_is_fresh(3600) is False  # missing
+        path.write_text("not-a-timestamp", encoding="utf-8")
+        assert mo._data_is_fresh(3600) is False  # unparseable
+
+    def test_non_positive_ttl_disables_gate(self, monkeypatch, tmp_path):
+        self._marker(monkeypatch, tmp_path)
+        mo._mark_data_refreshed()
+        assert mo._data_is_fresh(0) is False
+        assert mo._data_is_fresh(-5) is False
+
+
+class TestNewSinkIfSupported:
+    def test_uninspectable_callable_gets_no_sink(self):
+        class _BadSignature:
+            __signature__ = "not a Signature"
+
+            def __call__(self, sink=None):
+                return None
+
+        assert mo._new_sink_if_supported(_BadSignature()) is None
+
+    def test_sink_keyword_gets_a_fresh_sink_and_plain_fn_none(self):
+        from data.partial_results import PartialResults
+
+        assert isinstance(mo._new_sink_if_supported(lambda de, sink=None: None), PartialResults)
+        assert mo._new_sink_if_supported(lambda de: None) is None
+
+
+class TestRunPipelineInnerContextWiring:
+    """run_pipeline copies the outer cycle's provenance onto its inner
+    RunContext. The step runner is replaced by a capturing fake so the
+    wiring is checked without running the engines."""
+
+    def _capture(self, monkeypatch):
+        import pipeline.runner as runner_mod
+
+        seen = {}
+
+        class _CapturingRunner:
+            def __init__(self, steps):
+                seen["steps"] = [type(s).__name__ for s in steps]
+
+            def run(self, ctx, progress=None):
+                seen["ctx"] = ctx
+
+        monkeypatch.setattr(runner_mod, "PipelineRunner", _CapturingRunner)
+        return seen
+
+    def test_observe_only_symbols_and_fabricated_keys_reach_inner_ctx(self, monkeypatch):
+        from pipeline.production_steps import _RULE_STUDY_OBSERVE_ONLY_KEY
+
+        seen = self._capture(monkeypatch)
+        out = run_pipeline(
+            ["AAPL"], {}, {}, {},
+            macro_raw_fabricated_keys={"VIXCLS"},
+            rule_study_observe_only=frozenset({" msft ", "aapl"}),
+        )
+        extras = seen["ctx"].context_extras
+        assert extras[_RULE_STUDY_OBSERVE_ONLY_KEY] == ["AAPL", "MSFT"]  # stripped, upper, sorted
+        assert extras["macro_raw_fabricated_keys"] == frozenset({"VIXCLS"})
+        assert seen["steps"] == [
+            "MacroStep", "TrendVolatilityStep", "ProcessingStep", "ForecastingStep", "StrategyEvalStep",
+        ]
+        # Nothing ran, so the 3-tuple is honestly empty (never fabricated).
+        assert out == (None, None, None)
+
+    def test_no_observe_only_and_unknown_provenance_leave_keys_absent(self, monkeypatch):
+        from pipeline.production_steps import _RULE_STUDY_OBSERVE_ONLY_KEY
+
+        seen = self._capture(monkeypatch)
+        run_pipeline(["AAPL"], {}, {}, {})
+        extras = seen["ctx"].context_extras
+        assert _RULE_STUDY_OBSERVE_ONLY_KEY not in extras
+        # None = provenance unknown; MacroStep then fails closed on its own.
+        assert "macro_raw_fabricated_keys" not in extras
+
+
+class TestKellyLedgerHasModelHistory:
+    def _patch(self, monkeypatch, *, n_all=None, exc=None):
+        import sizing.kelly as kelly_mod
+        import transactions_store as ts_mod
+
+        monkeypatch.setattr(ts_mod, "TransactionsStore", lambda *a, **k: object())
+
+        def _closed(store):
+            if exc is not None:
+                raise exc
+            return pd.DataFrame()
+
+        monkeypatch.setattr(kelly_mod, "cached_closed_trades", _closed)
+        monkeypatch.setattr(
+            kelly_mod, "aggregate_kelly_lower_bound",
+            lambda closed, fraction, cap: (0.0, 0, n_all, "test"),
+        )
+        tel = mock.MagicMock()
+        monkeypatch.setattr(mo, "telemetry", tel)
+        return kelly_mod.MIN_TRADES_REQUIRED, tel
+
+    def test_enough_model_trades_is_true(self, monkeypatch):
+        need, _ = self._patch(monkeypatch, n_all=10_000)
+        assert need <= 10_000
+        assert mo._kelly_ledger_has_model_history() is True
+
+    def test_too_few_model_trades_is_false(self, monkeypatch):
+        import sizing.kelly as kelly_mod
+
+        self._patch(monkeypatch, n_all=kelly_mod.MIN_TRADES_REQUIRED - 1)
+        assert mo._kelly_ledger_has_model_history() is False
+
+    def test_unreadable_ledger_fails_closed_with_warning(self, monkeypatch):
+        _, tel = self._patch(monkeypatch, exc=RuntimeError("db locked"))
+        assert mo._kelly_ledger_has_model_history() is False
+        assert "probe floor withheld" in str(tel.warning.call_args_list)
+
+
+def _intent(symbol="AAA", side="buy", qty=10.0):
+    return SimpleNamespace(symbol=symbol, side=SimpleNamespace(value=side), qty=qty)
+
+
+class TestFillCashDeltaUnmeasurable:
+    """Anything unmeasurable is conservative: a BUY spends everything, a SELL
+    frees nothing (never a guessed fill value)."""
+
+    def test_garbled_filled_qty_on_accepted_buy_spends_intended_cost(self):
+        res = SimpleNamespace(status="accepted", filled_qty="??", filled_avg_price=None)
+        assert mo._fill_cash_delta(_intent(qty=10.0), res, {"AAA": 20.0}) == pytest.approx(-200.0)
+
+    def test_garbled_cycle_price_on_buy_spends_everything(self):
+        res = SimpleNamespace(status="accepted", filled_qty=0.0, filled_avg_price=None)
+        assert mo._fill_cash_delta(_intent(), res, {"AAA": "n/a"}) == float("-inf")
+
+    def test_garbled_fill_price_on_sell_frees_nothing(self):
+        res = SimpleNamespace(status="filled", filled_qty=5.0, filled_avg_price="bad")
+        assert mo._fill_cash_delta(_intent(side="sell", qty=5.0), res, {"AAA": 20.0}) == 0.0
+
+
+class _DtoUnavailableRaises:
+    data_unavailable = _RaisingAttr()
+
+
+def test_macro_data_unavailable_fails_closed_on_unreadable_dto():
+    assert mo._macro_data_unavailable(_DtoUnavailableRaises()) is True
+    assert mo._macro_measured(_DtoUnavailableRaises()) is False
+
+
+class _MacroKillSwitchRaises:
+    hmm_risk_on_probability = "not-a-number"
+    hmm_risk_off_block_threshold = "bad"
+    killSwitch = _RaisingAttr()
+    data_unavailable = False
+
+
+class TestTagRegimeGatesSkipped:
+    def _entry_ctx(self, payload="{}"):
+        return {"kind": "entry", "key_indicators_json": payload}
+
+    def test_non_entry_or_non_dict_context_is_returned_unchanged(self):
+        exit_ctx = {"kind": "exit", "key_indicators_json": "{}"}
+        assert mo._tag_regime_gates_skipped(exit_ctx, {}, None, frozenset()) is exit_ctx
+        assert mo._tag_regime_gates_skipped(None, {}, None, frozenset()) is None
+
+    def test_non_object_json_is_left_alone(self):
+        ctx = self._entry_ctx("[1, 2]")
+        assert mo._tag_regime_gates_skipped(ctx, {}, None, frozenset()) is ctx
+
+    def test_unreadable_macro_fields_are_tagged_none_not_guessed(self):
+        out = mo._tag_regime_gates_skipped(
+            self._entry_ctx(), {"Action Signal": "HOLD"}, _MacroKillSwitchRaises(),
+            frozenset({"hmm_regime"}),
+        )
+        data = json.loads(out["key_indicators_json"])
+        assert data["regime_gates_skipped"] is True
+        assert data["regime_skipped_risk_checks"] == ["hmm_regime"]
+        assert data["regime_hmm_risk_off_prob"] is None
+        assert data["regime_hmm_risk_off_block_threshold"] is None
+        assert data["regime_macro_kill_switch"] is None
+        assert data["regime_macro_data_unavailable"] is False
+        assert data["action_signal_advisory"] == "HOLD"
+
+    def test_oversized_payload_drops_text_keys_in_order_and_marks_truncated(self, monkeypatch):
+        import execution.trade_context as tc
+
+        monkeypatch.setattr(tc, "_ENTRY_JSON_BUDGET", 400)
+        payload = json.dumps({
+            "advisory_rationale": "x" * 600,  # dropped first
+            "macro_inputs": None,             # already None: skipped, not re-marked
+            "score_components": {"a": 1},     # kept: budget met before its turn
+        })
+        out = mo._tag_regime_gates_skipped(self._entry_ctx(payload), {}, None, frozenset())
+        data = json.loads(out["key_indicators_json"])
+        assert data["advisory_rationale"] is None
+        assert data["context_status"] == "truncated"
+        assert data["score_components"] == {"a": 1}
+        assert len(out["key_indicators_json"]) <= 400
+
+    def test_still_oversized_after_every_drop_keeps_going_honestly(self, monkeypatch):
+        import execution.trade_context as tc
+
+        monkeypatch.setattr(tc, "_ENTRY_JSON_BUDGET", 50)
+        payload = json.dumps({
+            "advisory_rationale": None,  # already None: the loop moves past it
+            "macro_inputs": "m" * 100,
+            "hmm_regime_state": "h" * 100,
+            "signal_weight_multipliers_applied": "s" * 100,
+            "score_components": "c" * 100,
+            "edge": "e" * 200,           # not droppable: the tags still land
+        })
+        out = mo._tag_regime_gates_skipped(self._entry_ctx(payload), {}, None, frozenset())
+        data = json.loads(out["key_indicators_json"])
+        for key in mo._REGIME_TAG_DROP_ORDER:
+            assert data[key] is None
+        assert data["context_status"] == "truncated"
+        assert data["edge"] == "e" * 200
+        assert data["regime_gates_skipped"] is True
+
+    def test_missing_budget_constant_falls_back_to_8000(self, monkeypatch):
+        import execution.trade_context as tc
+
+        monkeypatch.delattr(tc, "_ENTRY_JSON_BUDGET")
+        payload = json.dumps({"advisory_rationale": "y" * 9000})
+        out = mo._tag_regime_gates_skipped(self._entry_ctx(payload), {}, None, frozenset())
+        data = json.loads(out["key_indicators_json"])
+        assert data["advisory_rationale"] is None  # 9000 > 8000 fallback budget
+
+    def test_nan_in_existing_payload_returns_ctx_unchanged_with_warning(self, monkeypatch):
+        tel = mock.MagicMock()
+        monkeypatch.setattr(mo, "telemetry", tel)
+        ctx = self._entry_ctx('{"edge": NaN}')  # json.loads accepts it; allow_nan=False dumps refuse
+        assert mo._tag_regime_gates_skipped(ctx, {}, None, frozenset()) is ctx
+        assert "Regime-skip tag unavailable" in str(tel.warning.call_args_list)
+
+
+class TestMeasurementHelpersNeverBlockTrading:
+    def test_entry_decision_recorder_import_failure_returns_none(self, monkeypatch):
+        import data.entry_decision_store as eds
+
+        monkeypatch.setattr(mo.settings, "ENTRY_DECISION_LOG_ENABLED", True, raising=False)
+
+        def _boom(*a, **k):
+            raise RuntimeError("store schema mismatch")
+
+        monkeypatch.setattr(eds, "EntryDecisionRecorder", _boom)
+        tel = mock.MagicMock()
+        monkeypatch.setattr(mo, "telemetry", tel)
+        assert mo._new_entry_decision_recorder("cyc", datetime.now(timezone.utc)) is None
+        assert "Entry-decision log unavailable" in str(tel.warning.call_args_list)
+
+    def test_would_be_weight_cases(self, monkeypatch):
+        assert mo._would_be_weight({}, float("nan"), 0.01) is None  # unmeasured Kelly: no probe
+        assert mo._would_be_weight({}, 0.04, 0.01) == pytest.approx(0.04)
+        assert mo._would_be_weight({}, 0.0, 0.0) is None
+
+        def _boom(row, w):
+            raise RuntimeError("probe blew up")
+
+        monkeypatch.setattr(mo, "_probe_weight_for_row", _boom)
+        assert mo._would_be_weight({}, 0.0, 0.01) is None
+
+    def test_kill_switch_unreadable_is_none(self, monkeypatch):
+        import execution.order_manager as om
+
+        def _boom(*a, **k):
+            raise OSError("sentinel dir unreadable")
+
+        monkeypatch.setattr(om, "GlobalKillSwitch", _boom)
+        assert mo._kill_switch_active_now() is None
+
+    def test_publish_entry_candidates_noop_and_failure_clears(self):
+        out = {"stale": 1}
+        mo._publish_entry_candidates(None, out)
+        assert out == {"stale": 1}  # no recorder: untouched
+
+        class _BrokenRecorder:
+            cycle_id = "c"
+            decided_at = "t"
+
+            def decisions(self):
+                raise RuntimeError("corrupt")
+
+        out = {"cycle_id": "old"}
+        mo._publish_entry_candidates(_BrokenRecorder(), out)
+        assert out == {}  # never a half-written handoff to the S3 arms
+
+    def test_record_entry_decision_noop_and_swallowed_failure(self):
+        mo._record_entry_decision(None, "AAA", "taken", "ok")  # no recorder: no-op
+
+        class _BrokenRecorder:
+            def record(self, decision):
+                raise RuntimeError("full")
+
+        mo._record_entry_decision(_BrokenRecorder(), "AAA", "taken", "ok", {"Kelly Target": 0.1})
+
+    def test_all_entry_rule_verdicts_off_error_and_raising_rule(self):
+        class _Rules:
+            def earnings_blackout_reason(self, *a):
+                return None
+
+            def runup_reason(self, row, threshold):
+                raise ValueError("ROC_20 missing")
+
+            def row_sector(self, row):
+                return "Tech"
+
+        common = {
+            "cooldown_symbols": set(), "earnings_info": {},
+            "now": datetime.now(timezone.utc), "entry_budget": None,
+        }
+        out = mo._all_entry_rule_verdicts(
+            _Rules(), {}, "AAA", cooldown_days=0, earnings_blackout_days=3,
+            earnings_today_et=None, max_runup_20d=0.5, caps_on=True, **common,
+        )
+        assert out == {
+            "rule_cooldown": "off",
+            "rule_earnings": "error",  # no ET date: cannot be evaluated
+            "rule_runup": "error",     # the rule raised
+            "rule_caps": "error",      # caps on, no budget
+        }
+        out = mo._all_entry_rule_verdicts(
+            None, {}, "AAA", cooldown_days=2, earnings_blackout_days=0,
+            earnings_today_et=None, max_runup_20d=0.0, caps_on=False, **common,
+        )
+        assert out["rule_cooldown"] == "error"  # enabled but rules module unavailable
+
+
+class TestPaperRegimeFloorRowsDegrade:
+    """_paper_regime_floor_rows withholds BUYs (never sizes them up blind)
+    when any input it needs is unreadable."""
+
+    def _settings(self, monkeypatch, **over):
+        base = {
+            "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER": 0.6, "HMM_REGIME_GATE_MODE": "size_down",
+            "HMM_BEAR_MIN_SIZE_MULTIPLIER": 0.25, "MAX_POSITION_WEIGHT": 0.1,
+            "MAX_PORTFOLIO_GROSS": 1.0,
+        }
+        base.update(over)
+        for k, v in base.items():
+            monkeypatch.setattr(mo.settings, k, v, raising=False)
+
+    def _rows(self):
+        return [
+            {"Symbol": "AAA", "Action Signal": "BUY", "Regime_Multiplier": 0.25,
+             "Kelly Target": 0.02, "Kelly_Target_Post_Regime": 0.02},
+            {"Symbol": "HHH", "Action Signal": "HOLD", "Regime_Multiplier": 0.25, "Kelly Target": 0.0},
+        ]
+
+    @pytest.mark.parametrize("over", [
+        {"PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER": "abc"},   # unparseable floor
+        {"PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER": float("nan")},  # non-finite floor
+        {"MAX_POSITION_WEIGHT": "x"},                            # no position cap
+    ])
+    def test_unreadable_input_withholds_buys_keeps_holds(self, monkeypatch, over):
+        self._settings(monkeypatch, **over)
+        rows = self._rows()
+        out = mo._paper_regime_floor_rows(rows, SimpleNamespace(hmm_risk_on_probability=0.1))
+        assert out[0]["Kelly Target"] == 0.0
+        assert out[0]["Regime_Multiplier"] == 0.0
+        assert out[0]["Kelly_Target_Post_Regime"] == 0.0
+        assert out[1] is rows[1]
+
+    def test_unreadable_row_multiplier_is_left_alone(self, monkeypatch):
+        self._settings(monkeypatch)
+        row = {"Symbol": "AAA", "Action Signal": "BUY", "Regime_Multiplier": "x", "Kelly Target": 0.02}
+        out = mo._paper_regime_floor_rows([row], SimpleNamespace(hmm_risk_on_probability=0.1))
+        assert out[0] is row
+
+    def test_zero_kelly_is_not_scaled_and_bad_gross_cap_skips_shrink(self, monkeypatch):
+        self._settings(monkeypatch, MAX_PORTFOLIO_GROSS="x")
+        rows = [
+            {"Symbol": "AAA", "Action Signal": "BUY", "Regime_Multiplier": 0.25,
+             "Kelly Target": 0.02, "Kelly_Target_Post_Regime": 0.0},
+        ]
+        out = mo._paper_regime_floor_rows(rows, SimpleNamespace(hmm_risk_on_probability=0.1))
+        assert out[0]["Regime_Multiplier"] == pytest.approx(0.6)
+        assert out[0]["Kelly Target"] == pytest.approx(0.02 * 0.6 / 0.25)  # ratio 2.4, under the 0.1 cap
+        assert out[0]["Kelly_Target_Post_Regime"] == 0.0  # zero stays zero
+
+    def test_withhold_regime_without_post_regime_column(self):
+        out = mo._withhold_regime({"Kelly Target": 0.05, "Regime_Multiplier": 1.0})
+        assert out == {"Kelly Target": 0.0, "Regime_Multiplier": 0.0}
+
+
+def test_regime_veto_verdict_unreadable_threshold_is_unavailable():
+    dto = SimpleNamespace(killSwitch=False, hmm_risk_on_probability=0.5, hmm_risk_off_block_threshold="bad")
+    assert mo._regime_veto_verdict({}, dto) == "unavailable"
+
+
+class TestSnapshotHelpers:
+    def test_json_safe_numpy_float32(self):
+        assert mo._json_safe(np.float32("nan")) is None
+        assert mo._json_safe({"a": [np.float32(1.5)]}) == {"a": [1.5]}
+
+    def test_macro_raw_reading_unreadable_mapping_is_none(self):
+        class _BadDict(dict):
+            def get(self, *a, **k):
+                raise RuntimeError("bad")
+
+        assert mo._macro_raw_reading(_BadDict(VIXCLS=15.0), "VIXCLS") is None
+        assert mo._macro_raw_reading({"VIXCLS": 15.0}, "VIXCLS", {"VIXCLS"}) is None  # fabricated
+        assert mo._macro_raw_reading({"VIXCLS": 15.0}, "VIXCLS") == pytest.approx(15.0)
+
+    def test_snapshot_regime_label_skips_blank_candidates(self):
+        assert mo._snapshot_regime_label("  ", {"market_regime": "RISK ON"}) == "RISK ON"
+        assert mo._snapshot_regime_label("", {"market_regime": "   "}) == "UNKNOWN"
+
+    def test_rotation_failure_keeps_snapshot_and_blank_recommendation_is_ignored(
+        self, monkeypatch, tmp_path
+    ):
+        import scripts.snapshot_diff as sd
+
+        monkeypatch.setattr(mo.settings, "OUTPUT_DIR", tmp_path, raising=False)
+
+        def _boom(*a, **k):
+            raise OSError("history dir read-only")
+
+        monkeypatch.setattr(sd, "rotate_snapshot", _boom)
+        final_df = pd.DataFrame([{"Symbol": "AAPL", "Action Signal": "HOLD", "Price": 190.0}])
+        _write_state_snapshot({}, final_df, ["AAPL"], recommendations=[SimpleNamespace(symbol="  ")])
+        data = json.loads((tmp_path / "state_snapshot.json").read_text(encoding="utf-8"))
+        assert [s["symbol"] for s in data["signals"]] == ["AAPL"]
+
+
+class TestValidateDashboardGenericFailure:
+    """A non-SchemaErrors validator failure: non-strict logs and returns
+    False, strict raises PipelineFatalError (chained)."""
+
+    def _boom(self, monkeypatch, exc):
+        def _validate(df, lazy=True):
+            raise exc
+
+        monkeypatch.setattr(mo.config.DashboardSchema, "validate", _validate)
+        tel = mock.MagicMock()
+        monkeypatch.setattr(mo, "telemetry", tel)
+        return tel
+
+    def test_non_strict_returns_false(self, monkeypatch):
+        tel = self._boom(monkeypatch, RuntimeError("pandera internal"))
+        assert mo._validate_dashboard(pd.DataFrame({"Symbol": ["A"]}), strict=False) is False
+        assert tel.error.called
+
+    def test_strict_raises_fatal(self, monkeypatch):
+        self._boom(monkeypatch, RuntimeError("pandera internal"))
+        with pytest.raises(mo.PipelineFatalError) as ei:
+            mo._validate_dashboard(pd.DataFrame({"Symbol": ["A"]}), strict=True)
+        assert isinstance(ei.value.__cause__, RuntimeError)
+
+    def test_schema_errors_with_unreadable_failure_cases_still_reported(self, monkeypatch):
+        import pandera as pa
+
+        class _OddSchemaErrors(pa.errors.SchemaErrors):
+            def __init__(self):
+                Exception.__init__(self, "odd")
+
+            failure_cases = _RaisingAttr()
+
+        tel = self._boom(monkeypatch, _OddSchemaErrors())
+        assert mo._validate_dashboard(pd.DataFrame({"Symbol": ["A"]}), strict=False) is False
+        assert tel.error.call_args.args[1] == -1  # unknown count, not a fabricated 0
+
+
+class _SummaryCtx:
+    """Hand-written cycle-context fake (it has a raising property, so not a
+    MagicMock)."""
+
+    def __init__(self, macro_dto=None, dashboard_df=None, raise_df=False):
+        self.macro_dto = macro_dto
+        self._df = dashboard_df
+        self._raise_df = raise_df
+        self.context_extras = {}
+
+    @property
+    def dashboard_df(self):
+        if self._raise_df:
+            raise RuntimeError("frame gone")
+        return self._df
+
+
+class TestBuildDailySummaryDegrades:
+    def _closed(self, monkeypatch, frame=None, exc=None):
+        import transactions_store as ts_mod
+
+        class _Store:
+            def closed_trades_df(self):
+                if exc is not None:
+                    raise exc
+                return frame
+
+        monkeypatch.setattr(ts_mod, "TransactionsStore", lambda *a, **k: _Store())
+
+    def test_malformed_row_is_skipped_not_fatal(self, monkeypatch):
+        # Naive UTC, exactly what TransactionsStore.close_trade stores.
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        self._closed(monkeypatch, pd.DataFrame([
+            {"exit_ts": now, "entry_price": 10.0, "exit_price": 12.0, "shares": 5.0,
+             "side": "long", "strategy": "main_pipeline"},
+            {"exit_ts": now, "entry_price": "garbled", "exit_price": 12.0, "shares": 5.0,
+             "side": "long", "strategy": "main_pipeline"},
+            {"exit_ts": now, "entry_price": 20.0, "exit_price": 18.0, "shares": 1.0,
+             "side": "short", "strategy": None},
+        ]))
+        pnl, _ = mo._build_daily_summary(_SummaryCtx(dashboard_df=pd.DataFrame({"a": [1]})))
+        assert pnl == {"main_pipeline": pytest.approx(10.0), "unattributed": pytest.approx(2.0)}
+
+    def test_every_section_degrades_independently(self, monkeypatch):
+        import pipeline.synthetic_gate as sg
+
+        self._closed(monkeypatch, exc=RuntimeError("db locked"))
+
+        def _boom(ctx):
+            raise RuntimeError("gate unreadable")
+
+        monkeypatch.setattr(sg, "is_cycle_synthetic", _boom)
+
+        class _Macro:
+            killSwitch = _RaisingAttr()
+
+        pnl, warnings = mo._build_daily_summary(_SummaryCtx(macro_dto=_Macro(), raise_df=True))
+        assert pnl == {}  # empty, never a fabricated 0.0 entry
+        assert warnings == []
+
+
+class TestMainBodyImplEdges:
+    def test_fresh_data_skips_interval_cycle(self, monkeypatch):
+        monkeypatch.setattr(mo, "_data_is_fresh", lambda ttl: True)
+        monkeypatch.setattr(mo.settings, "DATA_FRESHNESS_TTL_SECONDS", 900, raising=False)
+        assert asyncio.run(mo._main_body_impl(False, force=False)) is mo.CYCLE_SKIPPED
+
+    def test_summary_dispatch_failure_is_non_fatal(self, monkeypatch):
+        import pipeline.runner as runner_mod
+
+        sentinel = object()
+
+        class _NoopRunner:
+            def __init__(self, steps):
+                pass
+
+            async def run(self, ctx, progress=None):
+                ctx.macro_dto = sentinel
+
+        monkeypatch.setattr(runner_mod, "AsyncPipelineRunner", _NoopRunner)
+
+        def _boom(ctx):
+            raise RuntimeError("ntfy down")
+
+        monkeypatch.setattr(mo, "_dispatch_daily_summary", _boom)
+        tel = mock.MagicMock()
+        monkeypatch.setattr(mo, "telemetry", tel)
+        assert asyncio.run(mo._main_body_impl(True, mode="data")) is sentinel
+        assert "Daily summary dispatch failed" in str(tel.warning.call_args_list)
+
+    def test_synthetic_progress_note_failure_never_fails_the_cycle(self, monkeypatch):
+        import pipeline.runner as runner_mod
+        from pipeline.synthetic_gate import is_cycle_synthetic
+
+        seen = {}
+
+        class _SyntheticRunner:
+            def __init__(self, steps):
+                pass
+
+            async def run(self, ctx, progress=None):
+                # What AsyncDataFetchStep sets on MockDataEngine data.
+                ctx.context_extras["data_is_synthetic"] = True
+                seen["ctx"] = ctx
+
+        class _BrokenProgress:
+            def set_message(self, msg):
+                raise RuntimeError("progress store gone")
+
+        monkeypatch.setattr(runner_mod, "AsyncPipelineRunner", _SyntheticRunner)
+        monkeypatch.setattr(mo, "_dispatch_daily_summary", lambda ctx: None)
+        tel = mock.MagicMock()
+        monkeypatch.setattr(mo, "telemetry", tel)
+        asyncio.run(mo._main_body_impl(True, mode="data", progress=_BrokenProgress()))
+        assert is_cycle_synthetic(seen["ctx"]) is True
+        assert "Synthetic-data progress message skipped" in str(tel.debug.call_args_list)
+        assert "finished successfully" in str(tel.info.call_args_list)
+
+
+class TestMainEntryPoint:
+    """main(): .env loaded from ENV_PATH, CLI/setting dry-run merge, and the
+    heartbeat task cancelled on success and on a fatal cycle."""
+
+    def _patch(self, monkeypatch, *, body_exc=None):
+        seen = {"dotenv": [], "body": [], "hb_cancelled": False}
+        monkeypatch.setattr(mo, "_load_dotenv", lambda path, override: seen["dotenv"].append((path, override)))
+
+        async def _hb(output_dir, interval=60):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                seen["hb_cancelled"] = True
+                raise
+
+        async def _body(effective_dry_run, strict=False):
+            await asyncio.sleep(0)  # let the heartbeat task start
+            seen["body"].append((effective_dry_run, strict))
+            if body_exc is not None:
+                raise body_exc
+
+        monkeypatch.setattr(mo, "_heartbeat", _hb)
+        monkeypatch.setattr(mo, "_main_body", _body)
+        monkeypatch.setattr(mo, "telemetry", mock.MagicMock())
+        return seen
+
+    def test_settings_dry_run_wins_and_heartbeat_cancelled(self, monkeypatch):
+        seen = self._patch(monkeypatch)
+        monkeypatch.setattr(mo.settings, "DRY_RUN", True, raising=False)
+        asyncio.run(mo.main(dry_run=False, strict=True))
+        assert seen["body"] == [(True, True)]
+        assert seen["dotenv"] == [(mo.ENV_PATH, False)]  # anchored, never overriding the shell
+        assert seen["hb_cancelled"] is True
+
+    def test_fatal_cycle_propagates_and_heartbeat_still_cancelled(self, monkeypatch):
+        seen = self._patch(monkeypatch, body_exc=mo.PipelineFatalError("fetch failed"))
+        monkeypatch.setattr(mo.settings, "DRY_RUN", False, raising=False)
+        with pytest.raises(mo.PipelineFatalError):
+            asyncio.run(mo.main(dry_run=False))
+        assert seen["body"] == [(False, False)]
+        assert seen["hb_cancelled"] is True
+
+
+# ---------------------------------------------------------------------------
+# _execute_broker_orders residual branches (in-memory MockBroker only).
+# ---------------------------------------------------------------------------
+
+def _logged(method) -> str:
+    """Every call of a telemetry mock method, %-formatted the way the logger would."""
+    out = []
+    for c in method.call_args_list:
+        if c.args:
+            try:
+                out.append(str(c.args[0]) % c.args[1:])
+            except (TypeError, ValueError):
+                out.append(" ".join(map(str, c.args)))
+    return "\n".join(out)
+
+
+def _run_orders(df, **kw):
+    asyncio.run(mo._execute_broker_orders(df, dry_run=False, **kw))
+
+
+def _paper_stack(monkeypatch, *, broker, log=False, queue=False):
+    _flags(monkeypatch, queue=queue)
+    monkeypatch.setattr(mo.settings, "ENTRY_DECISION_LOG_ENABLED", log, raising=False)
+    return _install_fmp_paper_stack(monkeypatch, broker=broker, ts_store=_make_ts_store(), market_open=True)
+
+
+class _NoAccountBroker(MockBroker):
+    async def get_account(self):
+        raise ConnectionError("paper ledger unreadable")
+
+
+class TestExecuteBrokerOrdersResidualBranches:
+    def test_unreadable_account_skips_buys_but_exits_still_run(self, monkeypatch):
+        broker = _NoAccountBroker(positions=[_tagged_pos("HELD", 5.0, mo.PIPELINE_STRATEGY_ID)])
+        _paper_stack(monkeypatch, broker=broker)
+        _run_orders(pd.DataFrame([
+            _row("AAA", "BUY", 0.05, 20.0),
+            _row("HELD", "SELL", 0.0, 50.0),
+        ]))
+        # No equity -> the BUY cannot be sized (never a guessed share count).
+        from execution.broker_base import OrderSide
+
+        assert _orders(broker) == [("HELD", OrderSide.SELL, 5.0)]
+
+    def test_kill_switch_on_an_exit_aborts_with_log_off(self, monkeypatch):
+        broker = MockBroker(positions=[_tagged_pos("HELD", 5.0, mo.PIPELINE_STRATEGY_ID)])
+        _flags(monkeypatch)
+        monkeypatch.setattr(mo.settings, "ENTRY_DECISION_LOG_ENABLED", False, raising=False)
+        tel = _install_enabled_broker_stack(
+            monkeypatch, broker=broker, ts_store=_make_ts_store(),
+            kill_switch=_FakeKillSwitch(active=True),
+        )
+        _run_orders(pd.DataFrame([
+            _row("HELD", "SELL", 0.0, 50.0),
+            _row("AAA", "BUY", 0.05, 20.0),
+        ]))
+        assert broker.submitted == []
+        assert "Kill switch is ACTIVE" in str(tel.critical.call_args_list)
+
+    def test_logging_failure_during_kill_switch_abort_never_escapes(self, monkeypatch):
+        # The exit hits the kill switch first (no entry row is logged for an
+        # exit), so the abort logs every remaining BUY candidate via
+        # _rec_rest. A failure inside that logging must not escape the abort.
+        broker = MockBroker(positions=[_tagged_pos("HELD", 5.0, mo.PIPELINE_STRATEGY_ID)])
+        _flags(monkeypatch)
+        monkeypatch.setattr(mo.settings, "ENTRY_DECISION_LOG_ENABLED", True, raising=False)
+        tel = _install_enabled_broker_stack(
+            monkeypatch, broker=broker, ts_store=_make_ts_store(),
+            kill_switch=_FakeKillSwitch(active=True),
+        )
+
+        def _boom(macro_dto):
+            raise RuntimeError("regime reader broke")
+
+        monkeypatch.setattr(mo, "_hmm_risk_on_or_none", _boom)
+        _run_orders(pd.DataFrame([
+            _row("HELD", "SELL", 0.0, 50.0),
+            _row("AAA", "BUY", 0.05, 20.0),
+        ]), may_persist=lambda: True, cycle_id="cyc-ks-log")
+        assert broker.submitted == []
+        assert "Kill switch is ACTIVE" in _logged(tel.critical)
+        assert "Entry-decision kill_switch rows failed" in _logged(tel.debug)
+
+    def test_exit_submit_error_is_logged_and_cycle_continues(self, monkeypatch):
+        broker = MockBroker(
+            positions=[_tagged_pos("HELD", 5.0, mo.PIPELINE_STRATEGY_ID)], raise_on_symbols={"HELD"},
+        )
+        tel = _paper_stack(monkeypatch, broker=broker, log=True)
+        _run_orders(pd.DataFrame([
+            _row("HELD", "SELL", 0.0, 50.0),
+            _row("AAA", "BUY", 0.05, 20.0),
+        ]), may_persist=lambda: True, cycle_id="cyc-exit-err")
+        assert [o[0] for o in _orders(broker)] == ["AAA"]
+        assert "Order submission failed for HELD" in _logged(tel.error)
+
+    def test_row_without_symbol_is_skipped(self, monkeypatch):
+        broker = MockBroker()
+        _paper_stack(monkeypatch, broker=broker)
+        _run_orders(pd.DataFrame([
+            _row("", "BUY", 0.05, 20.0),
+            _row("AAA", "BUY", 0.05, 20.0),
+        ]))
+        assert [o[0] for o in _orders(broker)] == ["AAA"]
+
+    def test_entry_rule_crash_withholds_that_buy_only(self, monkeypatch):
+        import execution.paper_entry_rules as per
+
+        broker = MockBroker(positions=[_tagged_pos("HELD", 5.0, mo.PIPELINE_STRATEGY_ID)])
+        tel = _paper_stack(monkeypatch, broker=broker)
+        _filters(monkeypatch, runup=0.5)
+
+        def _boom(row, threshold):
+            raise ValueError("ROC_20 unreadable")
+
+        monkeypatch.setattr(per, "runup_reason", _boom)
+        _run_orders(pd.DataFrame([
+            _row("AAA", "BUY", 0.05, 20.0),
+            _row("HELD", "SELL", 0.0, 50.0),
+        ]))
+        assert [o[0] for o in _orders(broker)] == ["HELD"]  # the exit is unaffected
+        assert "Entry rules failed for AAA" in _logged(tel.warning)
+
+    def test_earnings_blackout_with_no_buy_candidates_reads_nothing(self, monkeypatch):
+        broker = MockBroker(positions=[_tagged_pos("HELD", 5.0, mo.PIPELINE_STRATEGY_ID)])
+        _paper_stack(monkeypatch, broker=broker)
+        _filters(monkeypatch, blackout=3)
+        calls: list = []
+        _earnings(monkeypatch, {}, calls=calls)
+        _run_orders(pd.DataFrame([
+            _row("HELD", "SELL", 0.0, 50.0),
+            _row("HHH", "HOLD", 0.0, 10.0),
+        ]))
+        assert calls == []
+        assert [o[0] for o in _orders(broker)] == ["HELD"]
+
+    def test_paper_regime_veto_lets_a_risk_on_buy_through(self, monkeypatch):
+        broker = MockBroker()
+        _paper_stack(monkeypatch, broker=broker)
+        monkeypatch.setattr(mo.settings, "PAPER_PIPELINE_REGIME_VETO_ENABLED", True, raising=False)
+        monkeypatch.setattr(mo.settings, "HMM_RISK_OFF_BLOCK_THRESHOLD", 0.7, raising=False)
+        macro = MacroEconomicDTO(
+            yield_curve_10y_2y=0.42, high_yield_oas=3.1, inflation_rate=2.5,
+            sahm_rule_indicator=0.13, vix_value=15.0, hmm_risk_on_probability=0.95,
+        )
+        assert mo._regime_veto_verdict({}, macro) is None
+        _run_orders(pd.DataFrame([_row("AAA", "BUY", 0.05, 20.0)]), macro_dto=macro)
+        assert [o[0] for o in _orders(broker)] == ["AAA"]
+
+    @pytest.mark.parametrize("log", [False, True])
+    def test_priority_queue_order_error_does_not_stop_the_drain(self, monkeypatch, log):
+        from data.entry_decision_store import EntryDecisionStore
+
+        broker = MockBroker(raise_on_symbols={"AAA"})
+        tel = _paper_stack(monkeypatch, broker=broker, queue=True, log=log)
+        _run_orders(pd.DataFrame([
+            _row("AAA", "BUY", 0.05, 20.0),
+            _row("BBB", "BUY", 0.02, 5.0),
+        ]), may_persist=lambda: True, cycle_id="cyc-queue-err")
+        assert [o[0] for o in _orders(broker)] == ["BBB"]
+        assert "Order submission failed for AAA" in _logged(tel.error)
+        if log:
+            # Logged once, at submission, as submit_error -- never a second
+            # order_error row from the drain loop.
+            rows = EntryDecisionStore().read_frame()
+            aaa = rows[rows["symbol"] == "AAA"]
+            assert list(zip(aaa["outcome"], aaa["reason"])) == [("skipped", "submit_error")]

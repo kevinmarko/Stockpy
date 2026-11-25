@@ -520,8 +520,10 @@ def test_each_order_is_judged_at_its_own_time(paper_env, monkeypatch):
 
 
 def test_gross_cap_limits_new_module_exposure(paper_env, monkeypatch):
-    # Account equity 100k x 0.01 = $1000: room for two $500 entries only.
-    monkeypatch.setattr(settings, "MODULE_SLEEVE_MAX_ACCOUNT_FRACTION", 0.01, raising=False)
+    # Account equity $1M (FMP_PAPER_STARTING_CASH, since 2026-11-25) x 0.001 =
+    # $1000: room for two $500 entries only.
+    assert settings.FMP_PAPER_STARTING_CASH == 1_000_000.0
+    monkeypatch.setattr(settings, "MODULE_SLEEVE_MAX_ACCOUNT_FRACTION", 0.001, raising=False)
     broker = _FakeBroker(QUOTES)
     _run(broker)
     total = sum(q * QUOTES[s] for d in _held(broker).values() for s, q in d.items())

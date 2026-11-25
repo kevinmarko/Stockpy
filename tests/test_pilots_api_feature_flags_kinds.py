@@ -157,10 +157,31 @@ def test_trade_quality_panel_turn_on_values_are_the_shipped_defaults():
     ).read_text()
     pairs = re.findall(r'key: "([A-Z0-9_]+)",.*?proposed: ([^,\n]+),', src, re.S)
     assert len(pairs) == 7
+    # The three entry caps ship OFF since 2026-11-25 (operator: no caps; S3
+    # amendment 8). Their "Turn on" value is the one S3's arm measures for that
+    # cap (G daily 3, B sector 2, C run-up 0.10), so the two cannot drift apart.
+    from execution.rule_studies import get_study
+
+    prof = get_study("s3_entry_rules").entry_profiles
+    s3_cap = {
+        "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY": prof["G"].max_new_entries_per_day,
+        "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR": prof["B"].max_positions_per_sector,
+        "PAPER_PIPELINE_MAX_RUNUP_20D": prof["C"].max_runup_20d,
+    }
     for key, raw in pairs:
         if raw == "null":
             continue  # the cooldown has no button of its own
         proposed = {"true": True, "false": False}.get(raw)
         if proposed is None:
             proposed = float(raw)
+        if key in s3_cap:
+            assert Settings.model_fields[key].default == 0, key
+            assert s3_cap[key] == proposed, key
+            continue
+        if key == "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS":
+            # Off by default since 2026-11-25 (operator: no entry caps; S3
+            # amendment 8); the button proposes the old 5 days.
+            assert Settings.model_fields[key].default == 0, key
+            assert proposed == 5, key
+            continue
         assert Settings.model_fields[key].default == proposed, key

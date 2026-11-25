@@ -319,19 +319,22 @@ def test_entry_study_card_reads_its_observed_sessions(monkeypatch, tmp_path):
     progress block is real, not 'observed sessions unavailable'."""
     seen = {}
 
-    def observed(self, study_id, *, strict=False):
+    def observed(self, study_id, *, strict=False, since=None):
         seen["strict"] = strict
+        seen["since"] = since
         return {"2026-11-25"}
 
     _s3_only(monkeypatch, observed)
     s = _one(tmp_path, today=date(2026, 11, 27))
-    assert seen == {"strict": True}
+    # A re-based study (S3 amendment 8) counts only runs at or after its cutoff.
+    assert seen == {"strict": True, "since": rs.study_starts_at(_S3)}
+    assert seen["since"] == _S3.rebased_at
     assert s["kind"] == "entry" and s["read_state"] == "collecting"
     assert s["frozen_read"] is None
 
 
 def test_entry_study_card_unreadable_sessions_are_data_unavailable(monkeypatch, tmp_path):
-    def observed(self, study_id, *, strict=False):
+    def observed(self, study_id, *, strict=False, since=None):
         raise RuntimeError("db locked")
 
     _s3_only(monkeypatch, observed)
@@ -352,7 +355,7 @@ def test_entry_report_without_results_is_not_pending_for_want_of_them():
 
 
 def test_entry_study_card_shows_its_own_preregistration_and_session_progress(monkeypatch, tmp_path):
-    _s3_only(monkeypatch, lambda self, study_id, *, strict=False: {"2026-11-25"})
+    _s3_only(monkeypatch, lambda self, study_id, *, strict=False, since=None: {"2026-11-25"})
     s = _one(tmp_path, today=date(2026, 11, 27))
     pre = s["preregistered"]
     assert pre["planned_days"] == 60 and pre["min_divergent_weeks"] == 8
@@ -365,14 +368,14 @@ def test_entry_study_card_shows_its_own_preregistration_and_session_progress(mon
 def test_entry_study_does_not_need_the_real_closes(monkeypatch, tmp_path):
     """S3's agreement is against the entry-decision log, so unreadable paper
     closes (S2's source) do not make its card unavailable."""
-    _s3_only(monkeypatch, lambda self, study_id, *, strict=False: {"2026-11-25"})
+    _s3_only(monkeypatch, lambda self, study_id, *, strict=False, since=None: {"2026-11-25"})
     monkeypatch.setattr(rsr, "_load_real_closes", lambda: None)
     s = _one(tmp_path, today=date(2026, 11, 27))
     assert s["read_state"] == "collecting"
 
 
 def test_frozen_entry_study_skips_the_decision_log_read(monkeypatch, tmp_path):
-    _s3_only(monkeypatch, lambda self, study_id, *, strict=False: {"2026-11-25"})
+    _s3_only(monkeypatch, lambda self, study_id, *, strict=False, since=None: {"2026-11-25"})
 
     def no_read(since):
         raise AssertionError("the decision log is read for a frozen study")

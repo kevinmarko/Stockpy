@@ -477,6 +477,8 @@ def _pre_study_open_symbols(
     this cycle). Without the key (or with a malformed one) it falls back to
     the paper store's CURRENT open positions, read after this cycle's sells,
     and logs that."""
+    from execution.rule_studies import is_on_or_after_start
+
     info: Dict[str, Any] = {"source": "open_at_start", "unresolved": [], "exogenous_post_start": []}
     session_day = _et_date(decided)
     control_open = {str(s).upper() for s in control_open_symbols}
@@ -487,7 +489,10 @@ def _pre_study_open_symbols(
         if ts is None:
             info["unresolved"].append(sym)
             out.append(sym)
-        elif _et_date(ts) < study.start_date:
+        elif not is_on_or_after_start(study, ts):
+            # Before the study's start instant (its start session's midnight
+            # ET, or its re-base cutoff inside that session): a pre-study
+            # holding for every arm.
             out.append(sym)
         elif sym not in control_open:
             info["exogenous_post_start"].append(sym)
@@ -541,11 +546,19 @@ def _pre_study_open_symbols(
 
 
 def _control_open_symbols(study: Any, open_before: pd.DataFrame) -> Set[str]:
-    """Symbols with an open leg of the study's control arm (before exits)."""
+    """Symbols with an open leg of the study's control arm (before exits),
+    entered at or after the study's start instant (a leg of the arms before a
+    re-base stands for no arm of the re-based study)."""
+    from execution.rule_studies import study_rebased_at
+
     if open_before is None or not len(open_before):
         return set()
     d = open_before[(open_before["study_id"].astype(str) == str(study.study_id))
                     & (open_before["arm"].astype(str) == str(study.control_arm))]
+    cut = study_rebased_at(study)
+    if cut is not None and len(d):
+        ts = pd.to_datetime(d["source_entry_ts"], utc=True, errors="coerce")
+        d = d[~(ts.notna() & (ts < pd.Timestamp(cut)))]
     return set(d["symbol"].astype(str).str.upper())
 
 
@@ -603,7 +616,11 @@ def _open_entry_study_legs(
             return
         entry["candidates"] = len(cands)
         decided_day = _et_date(decided)
-        if decided_day < study.start_date:
+        from execution.rule_studies import is_on_or_after_start
+
+        if not is_on_or_after_start(study, decided):
+            # Before the start instant (a re-base cutoff inside the start
+            # session included): the cycle belongs to no arm of this study.
             entry["skipped_reason"] = "before_study_start"
             return
         if decided_day != _et_date(now_utc):
@@ -695,6 +712,52 @@ def _open_entry_study_legs(
         entry["error"] = f"{type(exc).__name__}: {exc}"
 
 
+@dataclass(frozen=True)
+class _BidOnly:
+    """A bid-only stand-in for ``ExtQuote`` (``ext_price_rows`` reads ``.bid``)."""
+
+    bid: float
+
+
+class _MainDecisionQuotes:
+    """Memo-only quote source for an extended-session shadow cycle: a symbol
+    main_pipeline held at the cycle start answers with main_pipeline's own
+    decision-time bid and reason (``main_ext_quotes``), never a later quote,
+    so a leg that mirrors main_pipeline cannot be repriced away from the
+    decision main_pipeline acted on. A held name whose exit or stop was not
+    sent (no usable bid at submission) or not marketable reads as unpriced:
+    main_pipeline still holds it, so the legs hold too. Every other symbol
+    falls through to the shared book's memo (``peek``)."""
+
+    def __init__(self, main: Mapping[str, Any], book: Any) -> None:
+        from execution import extended_quotes as eq
+
+        self._eq = eq
+        self._book = book
+        reasons = main.get("reasons") if isinstance(main.get("reasons"), Mapping) else {}
+        bids = main.get("bids") if isinstance(main.get("bids"), Mapping) else {}
+        not_sent = main.get("not_sent") if isinstance(main.get("not_sent"), Mapping) else {}
+        self.held = {str(k).strip().upper() for k in reasons} | {str(k).strip().upper() for k in bids}
+        self.held.discard("")
+        self._reasons = {str(k).strip().upper(): v for k, v in reasons.items()}
+        self._bids = {str(k).strip().upper(): _positive_finite(v) for k, v in bids.items()}
+        self._not_sent = {str(k).strip().upper(): v for k, v in not_sent.items()}
+
+    def peek(self, symbol: str, *, not_before: Optional[datetime] = None) -> Tuple[Any, Optional[str]]:
+        sym = str(symbol or "").strip().upper()
+        if sym not in self.held:
+            return self._book.peek(sym, not_before=not_before)
+        if sym in self._not_sent:
+            return None, str(self._not_sent[sym] or self._eq.EXT_NO_QUOTE)
+        bid = self._bids.get(sym)
+        if self._reasons.get(sym) is None and bid is not None:
+            return _BidOnly(bid), None
+        return None, self._reasons.get(sym) or self._eq.EXT_NO_QUOTE
+
+    def get(self, symbol: str, *, not_before: Optional[datetime] = None) -> Tuple[Any, Optional[str]]:
+        return self.peek(symbol, not_before=not_before)
+
+
 def run_rule_shadow(
     *,
     dashboard_df: Optional[pd.DataFrame],
@@ -708,8 +771,28 @@ def run_rule_shadow(
     cycle_id: Optional[str] = None,
     cost_model: Any = None,
     entry_candidates: Optional[Mapping[str, Any]] = None,
+    paper_session: Any = "unset",
+    quote_book: Any = None,
+    main_ext_quotes: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Advance every active study's shadow ledger by one cycle. Never raises.
+
+    Paper sessions: with ``paper_session`` given (the broker step's reading:
+    "regular" / "pre" / "post" / None = closed) it decides, not
+    ``market_open``; the ledger is evaluated in the regular AND the extended
+    sessions, so main_pipeline's pre/post entries get their legs in their own
+    session (no ``late_open``). In "pre"/"post" every open leg's row is priced
+    at the shared ``quote_book``'s BID (its signal exit and ATR stop close
+    there; no usable bid -> Price NaN, so that leg is not closed this cycle,
+    never at the stale close); S3 arm entries open at the candidates' recorded
+    ``decision_price``, which is the ask in those sessions.
+    ``main_ext_quotes`` (``main_orchestrator._execute_broker_orders(
+    ext_quotes_out=)``: ``{"session", "bids", "reasons", "not_sent"}``) are
+    main_pipeline's decision-time bids for the names it held: a leg on one of
+    them is priced from those (memo only, never refetched, so arm A exits
+    exactly where main_pipeline did; an exit main_pipeline could not send
+    holds), and only the other symbols are prefetched from the book. Used
+    only when its ``session`` is this cycle's.
 
     ``store`` is a write-mode ``RuleShadowStore``; ``paper_store`` a
     ``PaperAccountStore`` (read only: ``open_positions_by_strategy``,
@@ -740,9 +823,13 @@ def run_rule_shadow(
     as a WARNING once per cycle).
     """
     now_utc = _utc(now) or datetime.now(timezone.utc)
+    session_given = paper_session != "unset"
+    if session_given:
+        market_open = paper_session in ("regular", "pre", "post")
     summary: Dict[str, Any] = {
         "ran": False,
         "market_open": bool(market_open),
+        "paper_session": paper_session if session_given else ("regular" if market_open else None),
         "cycle_id": cycle_id or now_utc.isoformat(),
         "legs_evaluated": 0,
         "closed": 0,
@@ -792,6 +879,29 @@ def run_rule_shadow(
         open_df = store.open_legs_frame(strict=True)
         if not open_df.empty:
             open_df = open_df[open_df["study_id"].isin(by_id.keys())]
+        unpriced: Set[str] = set()
+        if session_given and paper_session in ("pre", "post"):
+            # Extended session: every open leg is priced at the shared book's
+            # bid (the same quote the paper orders used).
+            from execution import extended_quotes as eq
+
+            book = quote_book if quote_book is not None else eq.ExtendedQuoteBook()
+            nb = eq.session_not_before(now_utc, paper_session)
+            leg_syms = sorted({str(x).upper() for x in open_df.get("symbol", pd.Series(dtype=str))
+                               .dropna().tolist()}) if not open_df.empty else []
+            source: Any = book
+            if isinstance(main_ext_quotes, Mapping) and main_ext_quotes.get("session") == paper_session:
+                # main_pipeline's held names: its own decision-time bids.
+                source = _MainDecisionQuotes(main_ext_quotes, book)
+                summary["ext_main_priced"] = sorted(s_ for s_ in leg_syms if s_ in source.held)
+            fetch_syms = [s_ for s_ in leg_syms if not (source is not book and s_ in source.held)]
+            if fetch_syms:
+                book.prefetch(fetch_syms, deadline_seconds=eq.prefetch_deadline_seconds(book),
+                              not_before=nb, may_continue=may_persist)
+            rows, reasons = eq.ext_price_rows(rows, source, leg_syms, not_before=nb, peek=True)
+            exit_rows, _ = eq.ext_price_rows(exit_rows, source, leg_syms, not_before=nb, peek=True)
+            unpriced = {s_ for s_, r_ in reasons.items() if r_ is not None}
+            summary["ext_unpriced"] = sorted(unpriced)
         # Entry arms count open legs as the live budget counts positions: at
         # cycle start, before this cycle's exits.
         open_before = open_df.copy()
@@ -803,6 +913,10 @@ def run_rule_shadow(
             row = exit_rows.get(sym) or rows.get(sym)
             if row is None:
                 missing.append(int(leg["id"]))
+                continue
+            if sym in unpriced:
+                # Extended session, no usable bid: held this cycle, as the
+                # live exit is (no close at an unmeasured or stale price).
                 continue
             ex, _why = evaluate_leg_exit(leg, row)
             if ex is None:
