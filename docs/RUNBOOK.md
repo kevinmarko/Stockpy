@@ -1076,6 +1076,30 @@ python -m observability.trade_postmortem --last 5 --json
 Anything that was never persisted (no entry snapshot before 2026-10-09, no `post_trade_evaluation`
 log record for MFE/MAE, no history snapshot near the event) prints as `unavailable (<reason>)`.
 
+To line the live trades up against what the validated paper-rules backtest did (read-only, `mode=ro`,
+no network, `main_pipeline` only, no S1/S2/S3 arm data):
+
+```bash
+python scripts/paper_backtest_reconcile.py --start 2026-09-28 --end 2026-11-25            # live-only diagnostics
+python scripts/paper_backtest_reconcile.py --backtest-trades v3x_trades.json --json       # + gap classes vs the replay
+```
+
+Per trade it prints entry/exit, gross return, SPY over the same span, sessions held, exit reason, the
+ATR stop level the rules would have set (2.5 x ATR14 from stored bars dated **before** the ET entry
+date, so nothing after entry moves it; `--atr-multiple` overrides) and the gap classes
+`stop_not_applied` (not closed by `stop_atr` although a daily close or the exit price breached that
+level; the label says whether the stop was already live then), `missing_in_backtest`,
+`missing_in_live`, `exit_timing_later` / `_earlier` and `entry_price_gap` (`--match-sessions`,
+default 3; `--entry-gap`, default 1%). The summary gives win rate, average win/loss, payoff and the
+break-even win rate `1 / (1 + payoff)` for live and backtest, the first exit date of every
+`close_reason` (when each exit rule actually fired live), and live losers' max adverse excursion from
+stored daily lows (`n/a` when bars are missing, never 0). The replay itself cannot run offline (its
+score panel downloads OHLCV) and `refresh_validations` does not persist per-trade lists, so the
+backtest side comes from `--backtest-trades`: a JSON list in `SimResult.trades` shape (e.g.
+`_paper_rules_family(closes)["sims"]["V3X"].trades`). Without it the backtest fields are null and
+the report says so. Bars are dividend-adjusted vs raw live fills, and an intraday-only stop breach
+is invisible on daily bars.
+
 **Cutover 2026-11-17 — scoring parity and honest inputs (Phases 1–2 of
 `.claude/scoring_parity_and_input_defaults_implementation_plan.md`).** From the first daemon cycle
 after this change is merged and the daemon restarted, both the `main_pipeline` paper decisions and
