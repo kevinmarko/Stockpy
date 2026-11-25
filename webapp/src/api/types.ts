@@ -1195,6 +1195,12 @@ export interface ForecastModelError {
   n: number; // completed observations this figure is computed over
   rmse: number | null; // null only if the underlying aggregate wasn't finite
   mae: number | null;
+  /** The same errors scored on the plain share price instead of total return
+   *  (`actual_price_raw`), over the `n_price_return` rows that carry it.
+   *  null (never the total-return figure) when no row does. */
+  n_price_return: number;
+  rmse_price_return: number | null;
+  mae_price_return: number | null;
 }
 
 export interface ForecastSkill {
@@ -2933,22 +2939,36 @@ export interface ForecastGateEvaluation {
   fallback_to_naive: boolean;
 }
 
+/** Monte-Carlo band coverage against one realized outcome. */
+export interface ForecastCoverageCell {
+  n: number;
+  empirical: number | null;
+  nominal: number | null;
+  reason: string | null;
+}
+
 export interface ForecastSummaryHorizon {
   /** "gated_blend" when the gate is on, else "blend". */
   published_model: string;
+  /** Skill scored on TOTAL RETURN (price plus dividends) — the blend-weight / gate basis. */
   skill: ForecastSkillRow[];
   skill_reason: string | null;
+  /** The same skill scored on the PLAIN SHARE PRICE. Rows without a price
+   *  outcome are left out, never scored on total return instead. */
+  skill_price_return: ForecastSkillRow[];
+  skill_price_return_reason: string | null;
   gate: {
     last_decision: ForecastGateDecision | null;
     evaluation: ForecastGateEvaluation | null;
     evaluation_note: string;
     reason: string | null;
   };
-  mc_coverage: {
-    n: number;
-    empirical: number | null;
-    nominal: number | null;
-    reason: string | null;
+  /** Price, with a total-return fallback on rows scored before the price column (what calibration reads). */
+  mc_coverage: ForecastCoverageCell;
+  /** The band checked strictly against each outcome, no fallback between them. */
+  mc_coverage_by_convention: {
+    price_return: ForecastCoverageCell;
+    total_return: ForecastCoverageCell;
   };
 }
 
@@ -2958,6 +2978,8 @@ export interface ForecastSummary {
   as_of: string | null;
   window_days: number | null;
   gate: ForecastGateSettings;
+  /** field -> the outcome it is scored on ("total_return", "price_return", ...). */
+  scoring_conventions: Record<string, string>;
   /** Keyed "10" | "30" | "60" | "90"; `{}` when the ledger is unavailable. */
   horizons: Record<string, ForecastSummaryHorizon>;
   reason: string | null;

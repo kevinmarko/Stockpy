@@ -93,7 +93,8 @@ def forecast_skill_view(symbol: str, horizon_days: int = _DEFAULT_HORIZON) -> Di
 
         {symbol, horizon_days, reliability_curve: [{model_name, horizon_days,
          bin_center, mean_pct_error, count}], skill_weights: {model: weight},
-         error_by_model: [{model_name, n, rmse, mae}], pending, completed,
+         error_by_model: [{model_name, n, rmse, mae, n_price_return,
+         rmse_price_return, mae_price_return}], pending, completed,
          matched_skill: {n_common_days, models: [{model_name, n,
          median_abs_log_error, naive_median_abs_log_error, pct_beating_naive,
          sign_test_p}], excluded_models: {model: why}, reason}, reason}
@@ -168,6 +169,11 @@ def forecast_skill_view(symbol: str, horizon_days: int = _DEFAULT_HORIZON) -> Di
                 "n": int(row.get("n") or 0),
                 "rmse": _finite_or_none(row.get("rmse")),
                 "mae": _finite_or_none(row.get("mae")),
+                # Same errors on the plain share price (2026-11-25); None,
+                # never the total-return figure, when no row carries it.
+                "n_price_return": int(row.get("n_price_return") or 0),
+                "rmse_price_return": _finite_or_none(row.get("rmse_price_return")),
+                "mae_price_return": _finite_or_none(row.get("mae_price_return")),
             }
             for row in raw_errors
         ]
