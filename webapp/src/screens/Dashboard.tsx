@@ -132,7 +132,7 @@ function DashboardBody() {
         <CockpitCard title="Today's decisions" testId="widget-today-decisions">
           <TodayDecisionsWidget />
         </CockpitCard>
-        <CockpitCard title="Feature-freeze progress" testId="widget-freeze-progress">
+        <CockpitCard title="Paper track record" testId="widget-freeze-progress">
           <FreezeProgressWidget />
         </CockpitCard>
       </div>

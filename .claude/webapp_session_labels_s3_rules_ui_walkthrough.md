@@ -47,7 +47,7 @@ the label returns `None` for that row and never breaks the read.
   - The clock-based session columns on the Paper Broker and in the position workbench.
 - **Why:** these labelled a row by the clock time it was stamped, including "Market closed". #1381 labels each row by the session it was actually recorded in (`pilots/paper_sessions.py`: `order_kind`, the entry snapshot's `session`, the exit context's `exit_session`). That is what the fill was. A clock label can mislabel an order whose decision and fill fall on different sides of 16:00.
 - **Control text, also removed:**
-  - `ruleStudyRules.ts::entryRulesSummary`.
+  - `ruleStudyRules.ts::entryRulesSummary` and its tests in `ruleStudyRules.test.ts`, including #1395's addition (naming arm H's blackout in that summary; arm H's "5 days" stays in #1381's "Earnings blackout" column and `differs_by`, asserted in `RuleTests.test.tsx`).
   - The "control: no entry caps · …" arm text.
   - The "back on (control off)" `differs_by` wording in `pilots/rule_study_lab.py`.
   - #1381's control label ("no-caps control") and `differs_by` ("sector cap 2 (control off)") are the ones kept.

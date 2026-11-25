@@ -1021,7 +1021,7 @@ python scripts/feature_freeze_status.py --live-quotes   # opt in: mark open posi
 The step-7 feature freeze is over (ended 2026-11-24 at 31 closed trades; minimum 30). The script keeps its
 name and now reports the paper track record: closed `main_pipeline` paper trades toward the target of 50.
 
-The same numbers are on the webapp's **Today** screen (`/`, Freeze progress tile), served by the read-only `GET /readiness`, which calls this script's `collect_status()`. The CLI stays canonical; the tile shows "unavailable — <reason>" rather than a count when the paper DB cannot be read.
+The same numbers are on the webapp's **Today** screen (`/`, Paper track record tile), served by the read-only `GET /readiness`, which calls this script's `collect_status()`. The CLI stays canonical; the tile shows "unavailable — <reason>" rather than a count when the paper DB cannot be read.
 
 **Exit codes:** 0 once `closed_pipeline_trades >= --min` (default 30, the freeze's old minimum), 2 below
 it. With the freeze over the code is informational; nothing gates on it. Only `paper_closed_trades` rows with `strategy_id == "main_pipeline"` count.
@@ -1865,6 +1865,7 @@ python -c "from shared import daemon_client as d; print(d.trigger_run())"   # da
 #   .env:
 ROBINHOOD_EXECUTION_MODE=live
 ROBINHOOD_MAX_NOTIONAL_PER_ORDER=500     # REQUIRED > 0 for live; preflight fails otherwise
+ROBINHOOD_MIN_NOTIONAL_PER_ORDER=100     # optional (default 0 = off): round a sized BUY up to $100, never above the cap
 python scripts/preflight_check.py        # check_robinhood_execution_mode warns (live) / fails (no cap)
 python -c "from shared import daemon_client as d; print(d.trigger_run())"   # queue now carries allow_place=true where gated-OK
 # In Claude Code:  /rh-execute  → previews, then for each allow_place=true intent asks for an

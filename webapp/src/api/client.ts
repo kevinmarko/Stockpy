@@ -930,7 +930,7 @@ const liveApi = {
   // ---- Agentic Trading tab ----
   getAgenticStatus: () => http<AgenticStatus>("/agentic/status"),
   getAgenticApprovals: () => http<AgenticApprovals>("/agentic/approvals"),
-  /** GET /readiness — feature-freeze progress + the 90-day track-record gate
+  /** GET /readiness — the paper track record (closed-trade count) + the 90-day track-record gate
    * (read tier). Each block may be `{available:false, reason}`. */
   getReadiness: () => http<ReadinessResponse>("/readiness"),
   /** GET /risk/var-es — one-day historical VaR/ES per held position and for

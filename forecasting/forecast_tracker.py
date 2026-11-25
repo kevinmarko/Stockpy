@@ -223,6 +223,11 @@ ORIGIN_PROXY_MAX_AGE_DAYS = 7
 # left PENDING ("scale_mismatch"): never scored, never marked.
 ORIGIN_BAR_SCALE_TOLERANCE = 0.05
 
+# ``plan_rescore``: an already-scored row is re-scored only when today's rule
+# moves its actual by more than this relative amount (float/rounding noise and
+# 2-decimal vendor prices stay as they are).
+RESCORE_REL_TOLERANCE = 1e-4
+
 # Origin sources that are the price actually used at forecast time (not a
 # stored-bar stand-in), i.e. the ones the scale check can compare to bars.
 _EXACT_ORIGIN_SOURCES = frozenset({"origin_price", "naive_same_cycle", "naive_same_day"})
@@ -985,6 +990,80 @@ def _resolve_origin(origin_col, forecast_ts, day, by_ts, by_day, closes):
     if proxy is not None:
         return proxy, "bar_close"
     return None, None
+
+
+# US/Eastern session bounds for :func:`_reference_close`. A cycle at or after
+# the close, or before the open, prices the symbol at a completed session's
+# close; a cycle in between prices it mid-session.
+_SESSION_OPEN_ET = (9, 30)
+_SESSION_CLOSE_ET = (16, 0)
+
+
+def _reference_close(closes, forecast_ts, day) -> Optional[float]:
+    """The stored close that a row's live origin price corresponds to, read
+    from the SAME (current) bar series as the due-date close:
+
+    * a cycle at or after the 16:00 ET close: the forecast day's own bar;
+    * a pre-market cycle, or a weekend / holiday stamp: the last close
+      strictly before the forecast day (:func:`_prior_close`, same
+      ``ORIGIN_PROXY_MAX_AGE_DAYS`` limit);
+    * a cycle during the session (09:30-16:00 ET): ``None``. Its origin is a
+      mid-session price that matches no stored close, so no scale can be
+      measured; the row keeps the plain due-date close.
+
+    ``None`` too when the needed bar does not exist. Never a bar after the
+    forecast day. Never raises."""
+    if closes is None or not day:
+        return None
+    try:
+        d = pd.Timestamp(day)
+        t = pd.Timestamp(forecast_ts)
+        if t.tzinfo is None:
+            t = t.tz_localize("UTC")
+        t_et = t.tz_convert(_EASTERN_TZ_NAME)
+        hm = (t_et.hour, t_et.minute)
+        same_et_day = t_et.strftime("%Y-%m-%d") == d.strftime("%Y-%m-%d")
+        if not same_et_day:
+            return None
+        is_session_day = d in closes.index
+        if is_session_day and hm >= _SESSION_CLOSE_ET:
+            ref = float(closes.loc[d])
+            return ref if math.isfinite(ref) and ref > 0 else None
+        if is_session_day and hm >= _SESSION_OPEN_ET:
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    return _prior_close(closes, day)
+
+
+def _consistent_due_price(due_close: float, origin: Optional[float], source: Optional[str],
+                          ref_close: Optional[float]) -> float:
+    """Due-date price expressed in the forecast day's price scale.
+
+    ``price_bars`` holds the vendor's split- AND dividend-adjusted closes
+    (``settings.FMP_BARS_ADJUSTMENT='dividend-adjusted'``) and is rescaled in
+    place after every ex-date and split, while a row's origin and forecast
+    stay in the raw price the model saw. Comparing a raw origin with a bar
+    that was rescaled after the forecast understates the realized move by
+    every dividend paid since (MFA ~5%, PSEC 2-8% on the 2026-11 ledger).
+    So the realized move is measured INSIDE one series and applied to the
+    origin: ``origin * due_close / ref_close`` -- the total-return
+    equivalent price, which no later re-adjustment can change.
+
+    Only for an exact origin (``_EXACT_ORIGIN_SOURCES``) with a reference
+    close. A ``bar_close`` proxy origin IS the reference close (factor 1), and
+    a row without a reference (a mid-session cycle, see :func:`_reference_close`)
+    keeps the plain due-date close, as before. Never raises."""
+    try:
+        if source not in _EXACT_ORIGIN_SOURCES:
+            return float(due_close)
+        o = _positive_or_none(origin)
+        r = _positive_or_none(ref_close)
+        if o is None or r is None or not math.isfinite(o) or not math.isfinite(r):
+            return float(due_close)
+        return float(due_close) * o / r
+    except Exception:  # noqa: BLE001
+        return float(due_close)
 
 
 def _restrict_to_common_days(done: "pd.DataFrame", need: "Iterable[str]") -> "pd.DataFrame":
@@ -1975,8 +2054,10 @@ class ForecastTracker:
         due_scorable: list = []
         due_unscorable: list = []
         not_due = 0
+        resolved: Dict[int, Tuple[Optional[float], Optional[str], object, object]] = {}
         for row_id, forecast_ts, day, origin_col, reason, due in rows:
             origin, source = _resolve_origin(origin_col, forecast_ts, day, by_ts, by_day, closes)
+            resolved[row_id] = (origin, source, forecast_ts, day)
             if check_scale:
                 if source is None:
                     origin_unknown.append(row_id)
@@ -2002,6 +2083,12 @@ class ForecastTracker:
                 self._resolve_due_date_prices(symbol, due_scorable + due_unscorable, closes=closes)
                 if closes is not None else {}
             )
+            # Same-series realized move (dividend / split re-adjustment safe):
+            # see _consistent_due_price.
+            for rid in list(prices):
+                origin, source, forecast_ts, day = resolved.get(rid, (None, None, None, None))
+                ref = _reference_close(closes, forecast_ts, day)
+                prices[rid] = _consistent_due_price(prices[rid], origin, source, ref)
         else:
             fallback = _positive_or_none(actual_price)
             prices = (
@@ -2239,6 +2326,119 @@ class ForecastTracker:
         except Exception as exc:
             self._safe_rollback()
             logger.warning("ForecastTracker.mark_unscorable failed: %s", exc)
+            return 0
+
+    def plan_rescore(
+        self,
+        symbol: str,
+        *,
+        bars: "Optional[pd.DataFrame | pd.Series]" = None,
+        rel_tol: float = RESCORE_REL_TOLERANCE,
+    ) -> Dict[str, object]:
+        """READ-ONLY: ALREADY-SCORED, scorable rows of ``symbol`` whose stored
+        ``actual_price`` disagrees with what today's scoring rule gives them.
+
+        Older ledger rows were scored by rules since fixed: up to 5 days early
+        (``forecast_tracker_early_actualization.md``), at whatever price was
+        current when a backlog cleared (F5), or against a bar the vendor had
+        rescaled for a dividend/split after the forecast
+        (:func:`_consistent_due_price`). This recomputes each row the same way
+        :meth:`plan_actuals` scores a pending row today: the close of its own
+        due date (``ET day + BDay(h)``, NYSE-holiday gaps only), measured in
+        the forecast day's price scale.
+
+        Returns ``{"rescore": {row_id: new_price}, "changes": {row_id:
+        (model_name, horizon_days, old_price, new_price)}, "unresolved":
+        [row_id], "checked": int, "bars_loaded": bool}``. A row whose due date
+        has no stored bar is ``unresolved`` and never touched -- an old actual
+        is never replaced by
+        a guess (CONSTRAINT #4). A row counts as changed only when
+        ``|new / old - 1| > rel_tol``. Unscorable rows are not candidates.
+        Raises only on a DB error.
+        """
+        out: Dict[str, object] = {
+            "rescore": {}, "changes": {}, "unresolved": [], "checked": 0, "bars_loaded": False,
+        }
+        with self._lock:
+            conn = self._get_conn()
+            cols = ledger_columns(conn)
+            origin_expr = "origin_price" if "origin_price" in cols else "NULL"
+            day_expr = "forecast_day" if "forecast_day" in cols else "NULL"
+            reason_clause = " AND unscorable_reason IS NULL" if "unscorable_reason" in cols else ""
+            rows = conn.execute(
+                f"""SELECT id, model_name, horizon_days, forecast_ts, {day_expr}, {origin_expr},
+                           actual_price
+                    FROM forecast_errors
+                    WHERE symbol = ? AND actual_price IS NOT NULL{reason_clause}""",  # nosec B608
+                (symbol.upper(),),
+            ).fetchall()
+            naive_rows = conn.execute(
+                f"""SELECT forecast_ts, {day_expr}, forecast_price FROM forecast_errors
+                   WHERE symbol = ? AND model_name = ? ORDER BY forecast_ts, id""",  # nosec B608
+                (symbol.upper(), MODEL_NAIVE),
+            ).fetchall() if rows else []
+        if not rows:
+            return out
+        by_ts, by_day = _naive_origin_maps(naive_rows)
+        planned = []
+        oldest = None
+        for row_id, model, h, forecast_ts, forecast_day, origin_col, old in rows:
+            day = forecast_day or _et_day_of_ts_str(str(forecast_ts))
+            due = _due_of_ts_str(str(forecast_ts), int(h))
+            if day is None or due is None:
+                out["unresolved"].append(row_id)
+                continue
+            planned.append((row_id, str(model), int(h), forecast_ts, day, origin_col, old, due))
+            d = pd.Timestamp(day)
+            oldest = d if oldest is None else min(oldest, d)
+        out["checked"] = len(rows)
+        if not planned:
+            return out
+        closes = self._load_closes(symbol, oldest - pd.Timedelta(days=ORIGIN_PROXY_MAX_AGE_DAYS), bars)
+        out["bars_loaded"] = closes is not None
+        if closes is None:
+            out["unresolved"].extend(r[0] for r in planned)
+            return out
+        prices = self._resolve_due_date_prices(symbol, [(r[0], r[7]) for r in planned], closes=closes)
+        for row_id, model, h, forecast_ts, day, origin_col, old, due in planned:
+            if row_id not in prices:
+                out["unresolved"].append(row_id)
+                continue
+            origin, source = _resolve_origin(origin_col, forecast_ts, day, by_ts, by_day, closes)
+            ref = _reference_close(closes, forecast_ts, day)
+            new = _consistent_due_price(prices[row_id], origin, source, ref)
+            old_f = _positive_or_none(old)
+            if old_f is None or abs(new / old_f - 1.0) > float(rel_tol):
+                out["rescore"][row_id] = new
+                out["changes"][row_id] = (model, h, old_f, new)
+        return out
+
+    def apply_rescore(self, rescore: Mapping[int, float]) -> int:
+        """Write :meth:`plan_rescore`'s ``rescore`` map: ``actual_price`` and
+        the matching ``squared_error`` for each ALREADY-SCORED, scorable row.
+        Pending and unscorable rows are never touched, ``forecast_price`` and
+        every other column are kept, and nothing is deleted. Returns the
+        number of rows changed; 0 on any DB error (never raises)."""
+        items = [(float(p), float(p), float(p), int(rid)) for rid, p in rescore.items()
+                 if _positive_or_none(p) is not None]
+        if not items:
+            return 0
+        try:
+            with self._write_txn() as conn:
+                cols = ledger_columns(conn)
+                reason_clause = " AND unscorable_reason IS NULL" if "unscorable_reason" in cols else ""
+                before = conn.total_changes
+                conn.executemany(
+                    f"""UPDATE forecast_errors
+                       SET actual_price  = ?,
+                           squared_error = (? - forecast_price) * (? - forecast_price)
+                       WHERE id = ? AND actual_price IS NOT NULL{reason_clause}""",  # nosec B608
+                    items,
+                )
+                return int(conn.total_changes - before)
+        except Exception as exc:
+            self._safe_rollback()
+            logger.warning("ForecastTracker.apply_rescore failed: %s", exc)
             return 0
 
     def get_skill_weights(

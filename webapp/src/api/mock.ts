@@ -2261,6 +2261,8 @@ const MOCK_DANGEROUS_KEYS = new Set([
   "ADVISORY_ONLY",
   "DRY_RUN",
   "ROBINHOOD_EXECUTION_MODE",
+  // 2026-11-25: real-money BUY round-up floor (never above the per-order cap).
+  "ROBINHOOD_MIN_NOTIONAL_PER_ORDER",
   "DAEMON_AGENTIC_QUEUE_MODE",
   // 2026-11-21: dynamic signal-weight mode (signals/dynamic_weights.py).
   "DYNAMIC_SIGNAL_WEIGHTS_MODE",
@@ -4389,6 +4391,17 @@ const FEATURE_FLAGS_TUNABLE_DEFS: MockTunableDef[] = [
     options: ["off", "review", "live"],
     description:
       "Moving this to 'live' is what lets the Robinhood execution bridge place real orders.",
+  },
+  {
+    group: "Write & Execution Gates",
+    key: "ROBINHOOD_MIN_NOTIONAL_PER_ORDER",
+    type: "number",
+    value: 0,
+    default: 0,
+    min: 0,
+    step: 10,
+    description:
+      "Dollar floor for a real-money Robinhood BUY: a sized BUY below it is rounded up to it, never above ROBINHOOD_MAX_NOTIONAL_PER_ORDER and never for a BUY sized at 0. 0 = off.",
   },
   {
     group: "Write & Execution Gates",
@@ -7903,7 +7916,7 @@ const MOCK_COMMAND_MANIFEST: CommandManifest = {
  * of its own) to exercise the "field genuinely absent" rendering path too.
  */
 // Honest fixtures for GET /readiness (pilots/readiness.py). The default is the
-// REALISTIC current state: still frozen (7 of 30 closed main_pipeline trades),
+// REALISTIC state: 7 of the target 50 closed main_pipeline trades (below the old 30 minimum),
 // one operator-excluded trade, a low-sample win rate, one open position with
 // no stored mark (unmeasured, never 0), and the track-record block UNAVAILABLE
 // (PAPER_TRADING_START_DATE unset) so the degraded path always renders.
