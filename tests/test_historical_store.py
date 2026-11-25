@@ -995,6 +995,46 @@ class TestGetFundamentalsRaw:
         result = store.get_fundamentals_raw("FAIL", provider=provider)
         assert result == {}
 
+    def test_empty_provider_response_does_not_shadow_older_row(self, tmp_path):
+        """Regression (bug sweep 2026-11, data layer, F2): a stale row forced a
+        live fetch, the provider answered {} (a transient Yahoo/FMP failure),
+        and get_fundamentals_raw upserted it as today's row with all-NULL
+        columns and raw_json '{}'. That row shadowed the older real one:
+        for max_age_days both readers served it as a fresh cache hit
+        (get_fundamentals_raw -> {}, get_fundamentals -> pe_ratio NaN) and
+        never retried the provider. get_fundamentals() already refused to
+        cache an empty response; get_fundamentals_raw must do the same."""
+        import sqlite3 as _sqlite3
+
+        db = str(tmp_path / "fund.db")
+        store = HistoricalStore(db_path=db)
+        five_days_ago = (datetime.now(timezone.utc) - timedelta(days=5)).strftime("%Y-%m-%d")
+        with _sqlite3.connect(db) as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO fundamentals_history
+                    (symbol, as_of, pe_ratio, raw_json, source, fetched_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                ("XOM", five_days_ago, 20.0, '{"trailingPE": 20.0}',
+                 "yfinance", datetime.now(timezone.utc).isoformat()),
+            )
+            conn.commit()
+        provider = _make_mock_provider(raw={})
+
+        assert store.get_fundamentals_raw("XOM", max_age_days=1, provider=provider) == {}
+
+        # Nothing new was written: the older real row is still the latest one.
+        with _sqlite3.connect(db) as conn:
+            rows = conn.execute(
+                "SELECT as_of, pe_ratio FROM fundamentals_history WHERE symbol='XOM'"
+            ).fetchall()
+        assert rows == [(five_days_ago, 20.0)]
+
+        # The next call retries the provider instead of serving a cached {}.
+        store.get_fundamentals_raw("XOM", max_age_days=1, provider=provider)
+        assert provider.get_fundamentals.call_count == 2
+
     def test_missing_raw_json_falls_through_to_live_fetch(self, tmp_path):
         """A fresh row whose raw_json is NULL (e.g. written by an older code
         path) must fall through to a live fetch rather than returning {}."""
