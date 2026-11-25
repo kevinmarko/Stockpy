@@ -40,16 +40,21 @@ endif
 # ── Main gate ─────────────────────────────────────────────────────────────────
 verify: _check_env test _live_run
 
+# Reads the values through settings (shell env > runtime-flags store > .env, the
+# repo's one config path; CLAUDE.md "Read config via settings.X"), not
+# load_dotenv() + os.environ. The optional names are the live fields: RH_MFA_SECRET
+# was retired with the TOTP login (settings.py) and the push topic is
+# ALERT_NTFY_TOPIC (alerting.notify), so the old list always reported those two
+# "missing" whatever .env held.
 _check_env:
 	@echo ""
 	@echo "=== Step 1 / 3  Environment check ==="
 	@$(PYTHON) -c "\
-from dotenv import load_dotenv; load_dotenv(); \
-import os; \
+from settings import settings as s; \
 required = ['FRED_API_KEY']; \
-optional = ['RH_USERNAME', 'RH_PASSWORD', 'RH_MFA_SECRET', 'NTFY_TOPIC']; \
-missing_req = [k for k in required if not os.environ.get(k)]; \
-missing_opt = [k for k in optional if not os.environ.get(k)]; \
+optional = ['RH_USERNAME', 'RH_PASSWORD', 'ALERT_NTFY_TOPIC']; \
+missing_req = [k for k in required if not getattr(s, k, None)]; \
+missing_opt = [k for k in optional if not getattr(s, k, None)]; \
 [print(f'  MISSING (required): {k}') for k in missing_req]; \
 [print(f'  missing (optional): {k}') for k in missing_opt]; \
 print('  Env check OK' if not missing_req else ''); \

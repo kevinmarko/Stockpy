@@ -31,8 +31,10 @@ personal quantitative trading *advisory* platform, hosted on a Mac mini.
 - Storage: SQLite via `PaperAccountStore`
 - Frontend: React/TypeScript PWA
 - Market data: FMP (primary), yfinance (fallback)
-- Execution: **manual only**, via Robinhood — nothing in this system places
-  live trades automatically
+- Execution: **human-confirmed only** for real money, via Robinhood — the
+  daemon's automated orders go to the FMP paper ledger only, and a live
+  Robinhood order needs the operator's confirmation (in chat, or a tap in the
+  Robinhood app when trade approvals are on for the Agentic account)
 - MCP integration: `investyo` server, both a local registration
   (`investyo-platform`, always current) and a GCP-hosted one (`investyo`,
   drifts on redeploy — check the serving commit SHA header before trusting
@@ -51,7 +53,7 @@ loses.
 ### 1 — Advisory-only is absolute
 
 Nothing in this system may submit a live order. Autopilot generates
-BUY/SELL/HOLD signals; a human places every trade manually. Any surface that
+BUY/SELL/HOLD signals; a human confirms every real-money trade. Any surface that
 *could* place an order — a new UI action button, an MCP tool
 (`place_equity_order` and friends), agent-generated code that calls a broker
 API — must explicitly state whether it's a review ticket or a live order
@@ -114,6 +116,8 @@ Autopilot decision, confirm all of:
 - **DSR > 0.95** (Deflated Sharpe Ratio)
 - **Net-of-cost Sharpe > 0.5**
 - **Max Drawdown < 30%**
+- **Universe coverage >= 90%** (`MIN_UNIVERSE_COVERAGE_PCT`) of the strategy's
+  declared universe fetched, for cross-sectional strategies
 - **Stress-scenario gate** (options-selling strategies only) — survives all
   four canonical shock windows (`OCT_2008`, `FEB_2018`, `MAR_2020`,
   `AUG_2024`) in `validation/stress_scenarios.py`
@@ -216,7 +220,7 @@ recently the underlying subsystem itself is gone: the entire options desk
 analytics) was archived to `legacy/` in the 2026-09 options-desk retirement
 (the step 3d/3d'/4a/4b/4c/4e/4f entries in `docs/FEATURE_TIER_HISTORY.md`'s "2026-09 CLAUDE.md slimming — relocated entries" section; see `legacy/README.md`
 for the full module list). `scripts/refresh_validations.py::STRATEGY_REGISTRY`
-has 20 entries today and none of those six names. A claim about that
+has 37 entries today and none of those six names. A claim about that
 subsystem's daemon wiring or registry status is therefore not checkable
 against the active codebase at all any more — restating specific numbers or
 statuses here is exactly the kind of claim that goes stale between one
@@ -225,14 +229,16 @@ already-flagged gaps" section for the maintained, current answer instead of
 trusting anything reproduced here.
 
 - A Robinhood MCP live-order server (`place_equity_order` and similar
-  tools) shares its connection with the read-only account tools, has no
-  vendor-side read-only mode, and its one-confirmation-per-order safety
-  invariant is enforced entirely by prose in
-  `.claude/skills/robinhood-execution/SKILL.md` (pinned only by a
-  verbatim-string test, not code) — see
-  `docs/known_issues/robinhood_confirmation_gate_is_prose_only.md`. Confirm
-  its status before assuming it's inert; there is currently no code-level
-  interception point for it.
+  tools) shares its connection with the read-only account tools and has no
+  vendor-side read-only mode. Two things now back the prose confirmation in
+  `.claude/skills/robinhood-execution/SKILL.md` (itself pinned by a
+  verbatim-string test): Robinhood trade approvals on the Agentic account
+  (the operator's app tap, which no agent can give; closed for those orders on
+  2026-11-02), and, during an unattended agentic cycle only, the
+  `.claude/hooks/guard_agentic_orders.sh` `PreToolUse` hook
+  (`execution/agentic_order_guard.py`). Still open: an attended `/rh-execute`
+  session on an account with approvals off relies on the prose gate alone — see
+  `docs/known_issues/robinhood_confirmation_gate_is_prose_only.md`.
 - Before restating any other "known gap" claim — registry status, a gate
   being wired/unwired, universe coverage — grep the live code yourself and
   check `docs/known_issues/README.md` for the current, actively-maintained

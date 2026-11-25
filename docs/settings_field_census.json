@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "7c7f91c0e0d232f32eae3f75c417c80450ec8966",
+    "git_commit": "4f4651feadabc162d319f2f3720ddf74ae6bbb92",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -2166,7 +2166,7 @@
         "route": "/strategy/rule-studies/promotions/{promotion_id}/rollback",
         "method": "POST",
         "function": "post_strategy_rule_study_rollback",
-        "line": 2537,
+        "line": 2538,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2183,7 +2183,7 @@
         "route": "/decisions",
         "method": "POST",
         "function": "create_decision",
-        "line": 2839,
+        "line": 2840,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2200,7 +2200,7 @@
         "route": "/agentic/scan-config",
         "method": "PUT",
         "function": "put_agentic_scan_config",
-        "line": 3206,
+        "line": 3207,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2221,7 +2221,7 @@
         "route": "/agentic/watch",
         "method": "POST",
         "function": "post_agentic_watch",
-        "line": 3235,
+        "line": 3236,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2242,7 +2242,7 @@
         "route": "/rlhf/proposals",
         "method": "POST",
         "function": "create_rlhf_proposal",
-        "line": 3363,
+        "line": 3364,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2259,7 +2259,7 @@
         "route": "/rlhf/proposals/{proposal_id}/review",
         "method": "POST",
         "function": "review_rlhf_proposal",
-        "line": 3429,
+        "line": 3430,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2276,7 +2276,7 @@
         "route": "/rlhf/export-sft",
         "method": "POST",
         "function": "export_rlhf_sft",
-        "line": 3478,
+        "line": 3479,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2293,7 +2293,7 @@
         "route": "/llm/setting",
         "method": "PUT",
         "function": "set_llm_setting",
-        "line": 3583,
+        "line": 3584,
         "writes_env": true,
         "env_write_calls_direct": [
           "write_setting"
@@ -2318,7 +2318,7 @@
         "route": "/brokerage/connect",
         "method": "POST",
         "function": "connect_brokerage",
-        "line": 3732,
+        "line": 3733,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2335,7 +2335,7 @@
         "route": "/brokerage/disconnect",
         "method": "POST",
         "function": "disconnect_brokerage",
-        "line": 3773,
+        "line": 3774,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2352,7 +2352,7 @@
         "route": "/brokerage/refresh",
         "method": "POST",
         "function": "refresh_brokerage",
-        "line": 3796,
+        "line": 3797,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2369,7 +2369,7 @@
         "route": "/brokerage/login/cancel/{job_id}",
         "method": "POST",
         "function": "cancel_brokerage_login",
-        "line": 3857,
+        "line": 3858,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2386,7 +2386,7 @@
         "route": "/automation/run",
         "method": "POST",
         "function": "trigger_automation_run",
-        "line": 4153,
+        "line": 4154,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2403,7 +2403,7 @@
         "route": "/automation/pause",
         "method": "POST",
         "function": "pause_automation",
-        "line": 4193,
+        "line": 4194,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2420,7 +2420,7 @@
         "route": "/automation/resume",
         "method": "POST",
         "function": "resume_automation",
-        "line": 4219,
+        "line": 4220,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2437,7 +2437,7 @@
         "route": "/automation/schedule/interval",
         "method": "PUT",
         "function": "set_automation_interval",
-        "line": 4250,
+        "line": 4251,
         "writes_env": true,
         "env_write_calls_direct": [
           "write_setting"
@@ -2464,7 +2464,7 @@
         "route": "/strategy/modules",
         "method": "PUT",
         "function": "set_strategy_modules",
-        "line": 4333,
+        "line": 4334,
         "writes_env": true,
         "env_write_calls_direct": [
           "write_many_atomic"
@@ -2487,7 +2487,7 @@
         "route": "/automation/execution-mode",
         "method": "PUT",
         "function": "update_execution_mode",
-        "line": 4420,
+        "line": 4421,
         "writes_env": true,
         "env_write_calls_direct": [
           "write_setting"
@@ -2506,7 +2506,7 @@
         "route": "/settings/tunables",
         "method": "PUT",
         "function": "put_settings_tunables",
-        "line": 4983,
+        "line": 4984,
         "writes_env": true,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [
@@ -2525,7 +2525,7 @@
         "route": "/settings/tunables",
         "method": "PATCH",
         "function": "put_settings_tunables",
-        "line": 4983,
+        "line": 4984,
         "writes_env": true,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [
@@ -2544,7 +2544,7 @@
         "route": "/settings/sentiment",
         "method": "PUT",
         "function": "put_settings_sentiment",
-        "line": 5581,
+        "line": 5582,
         "writes_env": true,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [
@@ -2563,7 +2563,7 @@
         "route": "/settings/sentiment",
         "method": "PATCH",
         "function": "put_settings_sentiment",
-        "line": 5581,
+        "line": 5582,
         "writes_env": true,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [
@@ -2582,7 +2582,7 @@
         "route": "/settings/sector-selection",
         "method": "PUT",
         "function": "put_settings_sector_selection",
-        "line": 5606,
+        "line": 5607,
         "writes_env": true,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [
@@ -2601,7 +2601,7 @@
         "route": "/settings/sector-selection",
         "method": "PATCH",
         "function": "put_settings_sector_selection",
-        "line": 5606,
+        "line": 5607,
         "writes_env": true,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [
@@ -2620,7 +2620,7 @@
         "route": "/settings/paper-broker",
         "method": "PUT",
         "function": "put_settings_paper_broker",
-        "line": 5629,
+        "line": 5630,
         "writes_env": true,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [
@@ -2639,7 +2639,7 @@
         "route": "/settings/paper-broker",
         "method": "PATCH",
         "function": "put_settings_paper_broker",
-        "line": 5629,
+        "line": 5630,
         "writes_env": true,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [
@@ -2658,7 +2658,7 @@
         "route": "/settings/feature-flags",
         "method": "PUT",
         "function": "put_feature_flags_settings",
-        "line": 5742,
+        "line": 5743,
         "writes_env": true,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [
@@ -2677,7 +2677,7 @@
         "route": "/settings/feature-flags",
         "method": "PATCH",
         "function": "put_feature_flags_settings",
-        "line": 5742,
+        "line": 5743,
         "writes_env": true,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [
@@ -2696,7 +2696,7 @@
         "route": "/settings/fmp",
         "method": "PUT",
         "function": "put_settings_fmp",
-        "line": 5771,
+        "line": 5772,
         "writes_env": true,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [
@@ -2715,7 +2715,7 @@
         "route": "/settings/fmp",
         "method": "PATCH",
         "function": "put_settings_fmp",
-        "line": 5771,
+        "line": 5772,
         "writes_env": true,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [
@@ -2734,7 +2734,7 @@
         "route": "/settings/reference",
         "method": "PUT",
         "function": "put_settings_reference",
-        "line": 5983,
+        "line": 5984,
         "writes_env": true,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [
@@ -2753,7 +2753,7 @@
         "route": "/settings/reference",
         "method": "PATCH",
         "function": "put_settings_reference",
-        "line": 5983,
+        "line": 5984,
         "writes_env": true,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [
@@ -2772,7 +2772,7 @@
         "route": "/dead-letter/retry",
         "method": "POST",
         "function": "post_dead_letter_retry",
-        "line": 6127,
+        "line": 6128,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2793,7 +2793,7 @@
         "route": "/prompts/pin",
         "method": "PUT",
         "function": "put_prompts_pin",
-        "line": 6324,
+        "line": 6325,
         "writes_env": true,
         "env_write_calls_direct": [
           "write_setting"
@@ -2816,7 +2816,7 @@
         "route": "/rag/query",
         "method": "POST",
         "function": "post_rag_query",
-        "line": 6415,
+        "line": 6416,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2833,7 +2833,7 @@
         "route": "/pilots/paper-broker/reset",
         "method": "POST",
         "function": "post_paper_broker_reset",
-        "line": 6653,
+        "line": 6654,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2850,7 +2850,7 @@
         "route": "/pilots/paper-broker/order",
         "method": "POST",
         "function": "post_paper_broker_equity_order",
-        "line": 6662,
+        "line": 6663,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2867,7 +2867,7 @@
         "route": "/pilots/execution/{token}/approve",
         "method": "POST",
         "function": "post_live_trade_approve",
-        "line": 6690,
+        "line": 6691,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2884,7 +2884,7 @@
         "route": "/pilots/execution/{token}/reject",
         "method": "POST",
         "function": "post_live_trade_reject",
-        "line": 6714,
+        "line": 6715,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -3196,7 +3196,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 456,
+    "files_scanned": 460,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [
@@ -3230,7 +3230,7 @@
     ],
     "distinct_settings_alias_count": 27,
     "form_a_attribute": {
-      "total_reads": 905,
+      "total_reads": 906,
       "distinct_fields": 283,
       "counts": {
         "OUTPUT_DIR": 135,
@@ -3304,6 +3304,7 @@
         "BROWSER_DIAGNOSTICS_ENABLED": 3,
         "BROWSER_DIAGNOSTICS_TIMEOUT_SECONDS": 3,
         "CNN_LSTM_SUBPROCESS_ISOLATION_ENABLED": 3,
+        "DYNAMIC_SIGNAL_WEIGHTS_IC_HORIZON_DAYS": 3,
         "FORECAST_NAIVE_GATE_MIN_IMPROVEMENT": 3,
         "FRED_REQUEST_TIMEOUT_SECONDS": 3,
         "FUNDAMENTALS_REFRESH_DAYS": 3,
@@ -3348,7 +3349,6 @@
         "DISCORD_WEBHOOK_URL": 2,
         "DUAL_MOMENTUM_RISKY_ASSETS": 2,
         "DUAL_MOMENTUM_SAFE_ASSET": 2,
-        "DYNAMIC_SIGNAL_WEIGHTS_IC_HORIZON_DAYS": 2,
         "DYNAMIC_SIGNAL_WEIGHTS_IC_WINDOW_DAYS": 2,
         "EDGAR_USER_AGENT": 2,
         "FMP_API_KEY": 2,
@@ -3519,7 +3519,7 @@
       }
     },
     "form_b_getattr_literal": {
-      "total_reads": 433,
+      "total_reads": 434,
       "distinct_fields": 236,
       "counts": {
         "FMP_API_KEY": 15,
@@ -3579,6 +3579,7 @@
         "FORECAST_PROPHET_WEIGHT": 2,
         "GEMINI_CHAT_MODEL": 2,
         "HMM_RISK_OFF_BLOCK_THRESHOLD": 2,
+        "KELLY_SAMPLE_START_DATE": 2,
         "LGBM_RANKER_NATIVE_MULTIINDEX_CV_ENABLED": 2,
         "LOCAL_LLM_MODEL": 2,
         "MAX_PORTFOLIO_GROSS": 2,
@@ -3702,7 +3703,6 @@
         "HMM_RISK_ON_DOWNGRADE_THRESHOLD": 1,
         "JULES_APPROVAL_TTL_SECONDS": 1,
         "JULES_DISPATCH_COOLDOWN_SECONDS": 1,
-        "KELLY_SAMPLE_START_DATE": 1,
         "KILLSWITCH_SAHM_THRESHOLD_AGREED": 1,
         "KILLSWITCH_VIX_THRESHOLD_AGREED": 1,
         "LLM_COMMENTARY_CACHE_PATH": 1,
@@ -3790,22 +3790,22 @@
         },
         {
           "file": "api/pilots_api.py",
-          "line": 3652,
+          "line": 3653,
           "expr": "getattr(settings, body.key)"
         },
         {
           "file": "api/pilots_api.py",
-          "line": 4920,
+          "line": 4921,
           "expr": "getattr(settings, key, None)"
         },
         {
           "file": "api/pilots_api.py",
-          "line": 5025,
+          "line": 5026,
           "expr": "getattr(settings, key, None)"
         },
         {
           "file": "api/pilots_api.py",
-          "line": 5902,
+          "line": 5903,
           "expr": "getattr(settings, key, None)"
         },
         {
@@ -4276,7 +4276,7 @@
       {
         "field": "BROKER_BACKEND",
         "name_literal_sites": [
-          "api/pilots_api.py:5450",
+          "api/pilots_api.py:5451",
           "settings_keysets.py:346"
         ],
         "name_literal_site_count": 2,
@@ -4285,7 +4285,7 @@
       {
         "field": "CORRELATION_CLUSTER_LOOKBACK_DAYS",
         "name_literal_sites": [
-          "api/pilots_api.py:4668"
+          "api/pilots_api.py:4669"
         ],
         "name_literal_site_count": 1,
         "likely_dynamic_read": true
@@ -4293,7 +4293,7 @@
       {
         "field": "EDGAR_FULLTEXT_CHUNK_TOKENS",
         "name_literal_sites": [
-          "api/pilots_api.py:5401"
+          "api/pilots_api.py:5402"
         ],
         "name_literal_site_count": 1,
         "likely_dynamic_read": true
@@ -4301,7 +4301,7 @@
       {
         "field": "EDGAR_FULLTEXT_FORMS",
         "name_literal_sites": [
-          "api/pilots_api.py:5400"
+          "api/pilots_api.py:5401"
         ],
         "name_literal_site_count": 1,
         "likely_dynamic_read": true
@@ -4309,7 +4309,7 @@
       {
         "field": "FMP_ECON_INDICATORS",
         "name_literal_sites": [
-          "api/pilots_api.py:5540"
+          "api/pilots_api.py:5541"
         ],
         "name_literal_site_count": 1,
         "likely_dynamic_read": true

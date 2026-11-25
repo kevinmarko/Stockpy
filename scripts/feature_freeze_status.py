@@ -29,6 +29,13 @@ older entry costs exists (``paper_orders`` has no commission column), so they
 are disclosed (``entry_costs_unrecorded``, ``entry_costs_unrecorded_open``,
 ``pnl_basis``), never estimated into the total.
 
+``kelly_pace`` (``sizing/kelly_pace.py``, backlog F5) reports how fast the
+production Kelly sample is filling: qualifying closes per week over a trailing
+window, ``sizing.kelly.MIN_TRADES_REQUIRED``, the trades still needed and a
+straight-line projected date, or ``unavailable`` with a reason (pace 0, too
+few weeks of data). It reads the transactions ``trades`` ledger Kelly reads,
+not the paper ledger this gate counts, and never changes the gate.
+
 Exit codes: 0 = the minimum (``--min``, default 30) is reached; 2 = still
 frozen. It never writes anything.
 
@@ -824,7 +831,7 @@ def format_quality(q: Dict[str, Any]) -> List[str]:
 
 
 def collect_status(min_trades: int = FREEZE_MIN_TRADES, *, live_quotes: bool = False,
-                   store: Any = None,
+                   store: Any = None, kelly_closed_df: Any = None,
                    n_bootstraps: int = DEFAULT_INDEPENDENCE_BOOTSTRAPS) -> Dict[str, Any]:
     """The full freeze status dict: ``summarize(...)`` plus a ``quality`` block.
 
@@ -834,7 +841,9 @@ def collect_status(min_trades: int = FREEZE_MIN_TRADES, *, live_quotes: bool = F
     raise (callers decide how to degrade). The quality block is informational
     only: its own failure becomes ``{"error": ...}`` and never changes the
     gate fields. It reads the database only (no network) unless
-    ``live_quotes`` is set.
+    ``live_quotes`` is set. ``kelly_pace`` (``sizing/kelly_pace.py``) is the
+    Kelly sample's pace and projected fill date, read from the transactions
+    ledger Kelly reads (``kelly_closed_df`` overrides that read, for tests).
     """
     if store is None:
         from data.paper_account_store import PaperAccountStore
@@ -869,7 +878,30 @@ def collect_status(min_trades: int = FREEZE_MIN_TRADES, *, live_quotes: bool = F
                                        n_bootstraps=n_bootstraps)
     except Exception as exc:  # noqa: BLE001
         s["quality"] = {"error": f"{type(exc).__name__}: {exc}"}
+    # Kelly sample pace / ETA (backlog F5): informational, never changes the
+    # gate. Reads the transactions ``trades`` ledger Kelly reads (not the paper
+    # ledger counted above) and never raises.
+    from sizing.kelly_pace import collect_kelly_pace
+
+    s["kelly_pace"] = collect_kelly_pace(kelly_closed_df)
     return s
+
+
+def format_kelly_pace(k: Optional[Dict[str, Any]]) -> str:
+    """One line: Kelly sample size, pace and projected fill date (or why not)."""
+    if not k:
+        return "Kelly sample pace: unavailable"
+    if k.get("n_sample") is None:
+        return f"Kelly sample pace: unavailable ({k.get('reason')})"
+    pace = k.get("trades_per_week")
+    pace_txt = "n/a" if pace is None else f"{pace:.2f}/week over {k.get('observed_weeks', 0):.1f} weeks"
+    head = (f"Kelly sample: {k['n_sample']} of {k['kelly_min_trades']} model trades since "
+            f"{k.get('kelly_sample_start_date') or 'the start'} ({k['trades_needed']} needed); pace {pace_txt}")
+    if k.get("status") == "projected":
+        return f"{head}; projected full around {k['projected_date']} (straight line)"
+    if k.get("status") == "reached":
+        return f"{head}; sample full"
+    return f"{head}; projected date unavailable ({k.get('reason')})"
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -911,6 +943,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                   "their eventual realized P&L will be gross of entry costs too.")
         for ex in s["excluded_pipeline_trades"]:
             print(f"Excluded from the count: trade {ex['trade_id']} {ex['symbol']} -- {ex['reason']}")
+        print(format_kelly_pace(s.get("kelly_pace")))
         for line in format_quality(s["quality"]):
             print(line)
     return 0 if s["freeze_can_end"] else 2

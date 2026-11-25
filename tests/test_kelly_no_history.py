@@ -134,9 +134,15 @@ def test_per_strategy_scale_in_zero_at_no_trades():
     assert tag == "vol_target_fallback(scalein=0.00,n=0)"
 
 
-def test_per_strategy_scale_in_half_at_15_trades():
+def test_per_strategy_scale_in_half_at_15_trades(monkeypatch):
     """WS3 primary slot: 15 per-strategy trades -> fallback weight is 0.5x the
     un-scaled vol-target weight (15/30)."""
+    from settings import settings
+
+    # Per-strategy Kelly reads model evidence only (since 2026-11-25): allowlist
+    # the synthetic id and lift the date cut (its trades are dated 2024).
+    monkeypatch.setattr(settings, "MODEL_TRADE_STRATEGIES", ["main_pipeline", "my-strat"])
+    monkeypatch.setattr(settings, "KELLY_SAMPLE_START_DATE", "")
     store = _FakeStore(_strategy_trades("my-strat", 15))
     weight, tag = kelly_sizing_for_strategy(
         store, strategy_id="my-strat", realized_vol=0.60, target_vol=0.10, max_leverage=2.0

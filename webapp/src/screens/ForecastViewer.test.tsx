@@ -95,8 +95,63 @@ describe("ForecastViewer — Forecasts screen (real mock API)", () => {
     const ledger = within(await screen.findByTestId("forecast-ledger"));
     await ledger.findByTestId("forecast-gate-block");
     fireEvent.click(ledger.getByRole("tab", { name: "90d" }));
-    expect(await ledger.findByText(/No skill rows: no completed forecasts in window/)).toBeInTheDocument();
+    const total = within(await ledger.findByTestId("forecast-skill-total-return"));
+    expect(await total.findByText(/No skill rows: no completed forecasts in window/)).toBeInTheDocument();
     expect(ledger.getByTestId("forecast-mc-coverage").textContent).toContain("unavailable (insufficient_history");
+  });
+
+  // ── both scoring conventions side by side (operator, 2026-11-25) ──────────
+
+  it("AAPL ledger: price-return and total-return scores side by side, clearly labelled", async () => {
+    renderScreen("/forecast?symbol=AAPL");
+    const ledger = within(await screen.findByTestId("forecast-ledger"));
+    const total = within(await ledger.findByTestId("forecast-skill-total-return"));
+    const price = within(ledger.getByTestId("forecast-skill-price-return"));
+    expect(total.getByText("Total return (incl. dividends)")).toBeInTheDocument();
+    expect(price.getByText("Price return")).toBeInTheDocument();
+    // The existing table keeps its name; the price-return one sits next to it.
+    expect(total.getByRole("table", { name: "Skill vs naive" })).toBeInTheDocument();
+    const priceTable = price.getByRole("table", { name: "Skill vs naive, price return" });
+    expect(within(priceTable).getByText("monte_carlo")).toBeInTheDocument();
+    // The one-line note says what the difference is and that MC forecasts the raw price.
+    const note = ledger.getByTestId("forecast-convention-note").textContent ?? "";
+    expect(note).toMatch(/Price return/);
+    expect(note).toMatch(/total return \(incl\. dividends\)/);
+    expect(note).toMatch(/Monte Carlo forecasts the raw price/);
+    // MC band coverage: the existing line stays, plus one line per convention.
+    expect(ledger.getByTestId("forecast-mc-coverage").textContent).toContain("83% of outcomes inside the band");
+    expect(ledger.getByTestId("forecast-mc-coverage-price-return").textContent).toBe(
+      "Price return: 86% inside the band (nominal 90%, n = 80)"
+    );
+    expect(ledger.getByTestId("forecast-mc-coverage-total-return").textContent).toBe(
+      "Total return (incl. dividends): 79% inside the band (nominal 90%, n = 84)"
+    );
+  });
+
+  it("JNJ ledger (degraded): price return has no outcomes yet and shows 'unavailable', never 0", async () => {
+    renderScreen("/forecast?symbol=JNJ");
+    const ledger = within(await screen.findByTestId("forecast-ledger"));
+    const price = within(await ledger.findByTestId("forecast-skill-price-return"));
+    expect(price.getByText(/No skill rows: no completed forecasts in window/)).toBeInTheDocument();
+    expect(price.queryByRole("table")).toBeNull();
+    // Total return still has its rows: one convention missing never blanks the other.
+    const total = within(ledger.getByTestId("forecast-skill-total-return"));
+    expect(total.getByRole("table", { name: "Skill vs naive" })).toBeInTheDocument();
+    const cov = ledger.getByTestId("forecast-mc-coverage-price-return").textContent ?? "";
+    expect(cov).toBe("Price return: unavailable (insufficient_history (n=0 < min_obs=5))");
+    expect(cov).not.toMatch(/0%/);
+    expect(ledger.getByTestId("forecast-mc-coverage-total-return").textContent).toContain("79% inside the band");
+  });
+
+  it("AGNC ledger read error: both conventions say unavailable with the reason", async () => {
+    renderScreen("/forecast?symbol=AGNC");
+    const ledger = within(await screen.findByTestId("forecast-ledger"));
+    const price = within(await ledger.findByTestId("forecast-skill-price-return"));
+    expect(price.getByText("No skill rows: error.")).toBeInTheDocument();
+    expect(ledger.getByTestId("forecast-mc-coverage-price-return").textContent).toBe("Price return: unavailable (error)");
+    expect(ledger.getByTestId("forecast-mc-coverage-total-return").textContent).toBe(
+      "Total return (incl. dividends): unavailable (error)"
+    );
   });
 
   it("MSFT: the gate published naive — naive badges and a naive gate evaluation", async () => {
@@ -134,7 +189,8 @@ describe("ForecastViewer — Forecasts screen (real mock API)", () => {
     expect(h60.getByText("—")).toBeInTheDocument();
     expect(h60.getByText("not recorded")).toBeInTheDocument();
     expect(screen.getByText(/Case A: a loss plus a bearish 30-day forecast/)).toBeInTheDocument();
-    expect(await screen.findByText("No skill rows: error.")).toBeInTheDocument();
+    const totalSkill = within(await screen.findByTestId("forecast-skill-total-return"));
+    expect(totalSkill.getByText("No skill rows: error.")).toBeInTheDocument();
     expect(screen.getByText(/Evaluation now:/).parentElement?.textContent).toContain("unavailable (error)");
   });
 

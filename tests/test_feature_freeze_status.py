@@ -320,8 +320,10 @@ def test_gate_exit_code_unaffected_by_quality_failure(monkeypatch, tmp_path, cap
     bad = json.loads(capsys.readouterr().out)
     assert ok_rc == bad_rc == expected_rc
     assert "RuntimeError" in bad["quality"]["error"]
-    assert ({k: v for k, v in ok.items() if k != "quality"}
-            == {k: v for k, v in bad.items() if k != "quality"})
+    # kelly_pace carries the call time (window_end), so it differs run to run;
+    # it is covered by tests/test_kelly_pace.py.
+    assert ({k: v for k, v in ok.items() if k not in ("quality", "kelly_pace")}
+            == {k: v for k, v in bad.items() if k not in ("quality", "kelly_pace")})
 
 
 def test_live_quotes_opt_in_missing_symbol_is_none_not_cost_basis(monkeypatch, tmp_path, capsys):

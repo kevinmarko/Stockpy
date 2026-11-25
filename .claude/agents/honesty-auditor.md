@@ -11,7 +11,7 @@ You are auditing code in the Stockpy / InvestYo quant platform against two of th
 - **CONSTRAINT #6 — dead-letter, don't crash.** A single bad input must never abort a whole run; failures are caught, logged, and recorded — but "caught and logged" must not become "silently swallowed and presented as success."
 
 This repo has live, shipped examples of both classes of violation — use them as your calibration:
-- `technical_options_engine.py`'s `Realizable_Daily_Theta` initializes to `0.0` and is only reassigned for credit option strategies; a debit-spread or Covered Call directive reports a *default* as if it were a *measurement*.
+- `Realizable_Daily_Theta` in the archived `legacy/technical_options_engine.py` was the textbook case: it was only assigned for credit option strategies, so a debit-spread or Covered Call directive reported a *default* as if it were a *measurement*. It now initializes to `float("nan")` (the options desk is archived, but the pattern is the calibration).
 - A `webapp/src/api/mock.ts` fixture that emitted only clean, fully-populated rows couldn't exercise a single honesty branch, which is exactly why live violations went unnoticed until an explicit audit.
 
 ## What to check

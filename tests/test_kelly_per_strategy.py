@@ -33,6 +33,8 @@ from sizing.kelly import (
     kelly_sizing_for_strategy,
     MIN_TRADES_REQUIRED,
 )
+import sizing.kelly as kelly_mod
+from settings import settings
 from sizing.vol_target import volatility_target_weight
 from strategy_engine import StrategyEngine
 from transactions_store import TransactionsStore
@@ -45,6 +47,21 @@ from transactions_store import TransactionsStore
 REALIZED_VOL = 0.20
 STRAT_MOMENTUM = "momentum_v1"
 STRAT_MEAN_REV = "mean_reversion_v1"
+
+@pytest.fixture(autouse=True)
+def _per_strategy_ids_are_model_evidence(monkeypatch):
+    """Per-strategy Kelly reads model evidence only (since 2026-11-25:
+    ``MODEL_TRADE_STRATEGIES`` allowlist and ``KELLY_SAMPLE_START_DATE`` cut,
+    docs/known_issues/per_strategy_kelly_sample_bypassed_model_policy_2026_11.md).
+    These tests exercise the per-strategy mechanics on synthetic strategy ids
+    and dates, so they allowlist those ids and lift the date cut; the policy
+    itself is pinned by tests/test_kelly_per_strategy.py::TestModelEvidenceOnly
+    and tests/test_paper_track_record_integrity_e2e.py."""
+    from settings import settings
+
+    monkeypatch.setattr(settings, "MODEL_TRADE_STRATEGIES", ["main_pipeline", "momentum_v1", "mean_reversion_v1"])
+    monkeypatch.setattr(settings, "KELLY_SAMPLE_START_DATE", "")
+
 
 
 def _seed_store(
@@ -288,3 +305,70 @@ class TestStrategyEngineDispatch:
 
         assert tag == "vol_target_fallback(scalein=0.00,n=0)"
         assert math.isclose(weight, 0.0, abs_tol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# Regression (2026-11-25): the per-strategy sample is model evidence only
+# docs/known_issues/per_strategy_kelly_sample_bypassed_model_policy_2026_11.md
+# ---------------------------------------------------------------------------
+
+class TestModelEvidenceOnly:
+    """The per-strategy path keeps exactly the rows the aggregate path keeps:
+    allowlisted ids, no option contracts, no EXCLUDED_TRADES, entered on or
+    after KELLY_SAMPLE_START_DATE. Before the fix it kept every row tagged
+    with the strategy id (the e2e scenario measured n=7 where 5 were evidence)."""
+
+    POST = pd.Timestamp("2026-11-20 15:00")  # naive UTC, like the trades ledger
+    PRE = pd.Timestamp("2026-11-10 15:00")
+
+    @pytest.fixture(autouse=True)
+    def _live_policy(self, monkeypatch):
+        # Override the file's autouse allowlist: the production policy.
+        monkeypatch.setattr(settings, "MODEL_TRADE_STRATEGIES", ["main_pipeline"])
+        monkeypatch.setattr(settings, "KELLY_SAMPLE_START_DATE", "2026-11-17")
+
+    def _store(self, rows):
+        store = TransactionsStore(db_url="sqlite:///:memory:")
+        for i, (symbol, strategy, entry_ts, ret) in enumerate(rows):
+            tid = store.record_trade(symbol=symbol, side="long", entry_ts=entry_ts.to_pydatetime(),
+                                     entry_price=100.0, shares=1.0, strategy=strategy)
+            store.close_trade(tid, (entry_ts + pd.Timedelta(days=1, minutes=i)).to_pydatetime(),
+                              100.0 * (1.0 + ret))
+        return store
+
+    def test_pre_cutover_rows_are_not_in_the_sample(self):
+        rows = [(f"P{i}", "main_pipeline", self.POST + pd.Timedelta(minutes=i), 0.02 if i % 2 else -0.01)
+                for i in range(6)]
+        rows += [(f"O{i}", "main_pipeline", self.PRE + pd.Timedelta(minutes=i), -0.05) for i in range(4)]
+        store = self._store(rows)
+        _p, _b, n = estimate_win_rate_and_payoff_per_strategy(store, "main_pipeline", min_trades=1)
+        assert n == 6  # was 10 before the fix
+        rets = kelly_mod._get_per_strategy_returns(store.closed_trades_df(), "main_pipeline")
+        assert len(rets) == 6 and (rets > -0.05 + 1e-9).all()
+
+    def test_operator_excluded_trade_is_not_in_the_sample(self, monkeypatch):
+        from execution import model_trade_policy as mtp
+
+        entry = self.POST + pd.Timedelta(minutes=99)
+        rows = [("KEEP", "main_pipeline", self.POST, 0.02), ("RULED", "main_pipeline", entry, -0.30)]
+        monkeypatch.setitem(mtp.EXCLUDED_TRADES, (999, "RULED", entry.tz_localize("UTC").isoformat()),
+                            "regression fixture")
+        store = self._store(rows)
+        _p, _b, n = estimate_win_rate_and_payoff_per_strategy(store, "main_pipeline", min_trades=1)
+        assert n == 1  # was 2 before the fix
+
+    def test_option_contract_is_not_in_the_sample(self):
+        rows = [("AAPL", "main_pipeline", self.POST, 0.02),
+                ("AAPL 2026-12-18 $200 C", "main_pipeline", self.POST, 0.50)]
+        store = self._store(rows)
+        assert estimate_win_rate_and_payoff_per_strategy(store, "main_pipeline", min_trades=1)[2] == 1
+
+    def test_a_strategy_outside_the_allowlist_has_no_evidence(self):
+        rows = [(f"M{i}", STRAT_MOMENTUM, self.POST + pd.Timedelta(minutes=i), 0.03 if i % 3 else -0.01)
+                for i in range(40)]
+        store = self._store(rows)
+        assert estimate_win_rate_and_payoff_per_strategy(store, STRAT_MOMENTUM)[2] == 0
+        weight, tag = kelly_sizing_for_strategy(store, strategy_id=STRAT_MOMENTUM, realized_vol=REALIZED_VOL)
+        # Before the fix: 40 trades -> bootstrap Kelly on a non-model strategy.
+        assert not tag.startswith("bootstrap_kelly"), tag
+        assert "scalein=0.00" in tag and weight == 0.0

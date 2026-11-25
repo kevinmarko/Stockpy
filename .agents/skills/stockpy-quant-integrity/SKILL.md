@@ -144,6 +144,8 @@ passed" — check all of:
 - **DSR > 0.95** (Deflated Sharpe Ratio)
 - **Net-of-cost Sharpe > 0.5**
 - **Max Drawdown < 30%**
+- **Universe coverage >= 90%** (`MIN_UNIVERSE_COVERAGE_PCT`) of the strategy's
+  declared universe actually fetched, for cross-sectional strategies
 - **Stress-scenario gate**, for anything options-selling — must survive all
   four canonical shock windows (`OCT_2008`, `FEB_2018`, `MAR_2020`,
   `AUG_2024`) in `validation/stress_scenarios.py`
@@ -215,8 +217,8 @@ because they aren't mentioned in whatever task you're on:
   for the full module list). Confirmed directly against live code: none of
   `manage_0dte_exits`, `OPTIONS_0DTE_ENABLED`, or `override_deployability_gate`
   appear anywhere outside `legacy/` any more, and
-  `scripts/refresh_validations.py::STRATEGY_REGISTRY` has 20 entries with
-  none of the six options-selling names above. The previous version of this
+  `scripts/refresh_validations.py::STRATEGY_REGISTRY` has none of the six
+  options-selling names above (it has 37 entries today; see the next bullet). The previous version of this
   bullet described a live 0DTE gate "wired into `desktop/daemon_runtime.py`'s
   `_timer_loop`" and a mix of registered/ungateable-stub options pilots —
   that whole subsystem no longer exists in the active codebase, so neither
@@ -226,7 +228,10 @@ because they aren't mentioned in whatever task you're on:
   `legacy/README.md`.
 - **Is the strategy registry otherwise honest?** Don't hallucinate that a
   strategy is registered if it isn't. As of this check, the live
-  `STRATEGY_REGISTRY` (`scripts/refresh_validations.py`) has 20 entries:
+  `STRATEGY_REGISTRY` (`scripts/refresh_validations.py`) has 37 entries: these
+  20 signal/strategy ones, plus 11 `paper_rules_*` entries (the paper rule-testing
+  loop's pre-registered variants and the combined `paper_rules_family`) and 6
+  `signal_replay_weighting_*` entries:
   `rsi2_mean_reversion`, `timeseries_momentum`, `macd_trend`,
   `coppock_momentum`, `multifactor_lowvol_size`, `garch_vol_target`,
   `cross_sectional_momentum`, `relative_strength_xsec`, `rsi14_extremes`,

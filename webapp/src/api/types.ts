@@ -1195,6 +1195,12 @@ export interface ForecastModelError {
   n: number; // completed observations this figure is computed over
   rmse: number | null; // null only if the underlying aggregate wasn't finite
   mae: number | null;
+  /** The same errors scored on the plain share price instead of total return
+   *  (`actual_price_raw`), over the `n_price_return` rows that carry it.
+   *  null (never the total-return figure) when no row does. */
+  n_price_return: number;
+  rmse_price_return: number | null;
+  mae_price_return: number | null;
 }
 
 export interface ForecastSkill {
@@ -2933,22 +2939,36 @@ export interface ForecastGateEvaluation {
   fallback_to_naive: boolean;
 }
 
+/** Monte-Carlo band coverage against one realized outcome. */
+export interface ForecastCoverageCell {
+  n: number;
+  empirical: number | null;
+  nominal: number | null;
+  reason: string | null;
+}
+
 export interface ForecastSummaryHorizon {
   /** "gated_blend" when the gate is on, else "blend". */
   published_model: string;
+  /** Skill scored on TOTAL RETURN (price plus dividends) — the blend-weight / gate basis. */
   skill: ForecastSkillRow[];
   skill_reason: string | null;
+  /** The same skill scored on the PLAIN SHARE PRICE. Rows without a price
+   *  outcome are left out, never scored on total return instead. */
+  skill_price_return: ForecastSkillRow[];
+  skill_price_return_reason: string | null;
   gate: {
     last_decision: ForecastGateDecision | null;
     evaluation: ForecastGateEvaluation | null;
     evaluation_note: string;
     reason: string | null;
   };
-  mc_coverage: {
-    n: number;
-    empirical: number | null;
-    nominal: number | null;
-    reason: string | null;
+  /** Price, with a total-return fallback on rows scored before the price column (what calibration reads). */
+  mc_coverage: ForecastCoverageCell;
+  /** The band checked strictly against each outcome, no fallback between them. */
+  mc_coverage_by_convention: {
+    price_return: ForecastCoverageCell;
+    total_return: ForecastCoverageCell;
   };
 }
 
@@ -2958,6 +2978,8 @@ export interface ForecastSummary {
   as_of: string | null;
   window_days: number | null;
   gate: ForecastGateSettings;
+  /** field -> the outcome it is scored on ("total_return", "price_return", ...). */
+  scoring_conventions: Record<string, string>;
   /** Keyed "10" | "30" | "60" | "90"; `{}` when the ledger is unavailable. */
   horizons: Record<string, ForecastSummaryHorizon>;
   reason: string | null;
@@ -5417,6 +5439,31 @@ export interface PaperOutcomeForwardTest {
   reason: string | null;
 }
 
+/** Kelly sample pace (`sizing/kelly_pace.py`, backlog F5). Counts the transactions `trades`
+ * ledger the way production Kelly does; ignores the panel's `since`. `projected_date` is null
+ * unless `status === "projected"`; `reason` says why. `trades_per_week` is a count per week. */
+export type KellyPaceStatus = "projected" | "reached" | "unavailable";
+
+export interface KellyPace {
+  status: KellyPaceStatus;
+  reason: string | null;
+  /** sizing.kelly.MIN_TRADES_REQUIRED, read from the code; null when the read failed. */
+  kelly_min_trades: number | null;
+  /** settings.KELLY_SAMPLE_START_DATE (YYYY-MM-DD) or null when there is no cut. */
+  kelly_sample_start_date?: string | null;
+  n_sample: number | null;
+  trades_needed: number | null;
+  window_weeks?: number;
+  window_start?: string;
+  window_end?: string;
+  observed_weeks?: number;
+  n_closed_in_window?: number;
+  n_exit_unknown?: number;
+  trades_per_week: number | null;
+  projected_date: string | null;
+  basis?: string;
+}
+
 export interface PaperOutcomesSnapshot {
   generated_at: string;
   since: string | null;
@@ -5425,6 +5472,8 @@ export interface PaperOutcomesSnapshot {
   strategies: PaperOutcomeStrategy[];
   modules: PaperOutcomeModule[];
   forward_tests: PaperOutcomeForwardTest[];
+  /** Kelly sample pace; null when the endpoint's fallback could not compute it. */
+  kelly_pace?: KellyPace | null;
   /** Set when the backend could not compute outcomes ("paper outcomes unavailable: ..."). */
   error?: string;
 }

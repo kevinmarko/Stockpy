@@ -44,6 +44,21 @@ def _capped(base: float, scale_in: float, scale_tag: str, cap: float = KELLY_CAP
         return cap * scale_in, f"vol_target_fallback({scale_tag},kelly_cap)"
     return base * scale_in, f"vol_target_fallback({scale_tag})"
 STRATEGY_A = "momentum_v1"
+
+@pytest.fixture(autouse=True)
+def _per_strategy_ids_are_model_evidence(monkeypatch):
+    """Per-strategy Kelly reads model evidence only (since 2026-11-25:
+    ``MODEL_TRADE_STRATEGIES`` allowlist and ``KELLY_SAMPLE_START_DATE`` cut,
+    docs/known_issues/per_strategy_kelly_sample_bypassed_model_policy_2026_11.md).
+    These tests exercise the per-strategy mechanics on synthetic strategy ids
+    and dates, so they allowlist those ids and lift the date cut; the policy
+    itself is pinned by tests/test_kelly_per_strategy.py::TestModelEvidenceOnly
+    and tests/test_paper_track_record_integrity_e2e.py."""
+    from settings import settings
+
+    monkeypatch.setattr(settings, "MODEL_TRADE_STRATEGIES", ["main_pipeline", "momentum_v1"])
+    monkeypatch.setattr(settings, "KELLY_SAMPLE_START_DATE", "")
+
 STRATEGY_B = "mean_reversion_v1"
 
 
