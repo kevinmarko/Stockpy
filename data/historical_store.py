@@ -5616,15 +5616,46 @@ def _market_holidays(first_year: int, last_year: int) -> pd.DatetimeIndex:
         )
 
 
+# ``_nyse_sessions`` memo (efficiency review 2026-11, E5): every symbol's
+# ``get_bars`` asks for the same ``(max_date, today)`` span, two or three times,
+# and each answer was a fresh ``bdate_range`` + holiday ``isin``. Key: the
+# normalized ``(start, end)``. Each entry also keeps the holiday index it was
+# built from, and a hit is served only while ``_market_holidays`` still returns
+# that very object, so clearing or rebuilding the calendar (the
+# ``holidays``-package fallback tests do) can never serve sessions computed from
+# another calendar. Values are immutable ``DatetimeIndex`` objects, safe to share
+# across threads. Bounded: cleared when full (the working set is a few spans).
+_SESSIONS_CACHE: Dict[Tuple[pd.Timestamp, pd.Timestamp], Tuple[int, int, pd.DatetimeIndex, pd.DatetimeIndex]] = {}
+_SESSIONS_CACHE_LOCK = threading.Lock()
+_SESSIONS_CACHE_MAX = 512
+
+
+def reset_nyse_sessions_cache() -> None:
+    """Empty the ``_nyse_sessions`` memo (tests)."""
+    with _SESSIONS_CACHE_LOCK:
+        _SESSIONS_CACHE.clear()
+
+
 def _nyse_sessions(start, end) -> pd.DatetimeIndex:
     """NYSE session dates (tz-naive midnight) in ``[start, end]``."""
-    days = pd.bdate_range(
-        start=pd.Timestamp(start).normalize(), end=pd.Timestamp(end).normalize()
-    )
+    key = (pd.Timestamp(start).normalize(), pd.Timestamp(end).normalize())
+    with _SESSIONS_CACHE_LOCK:
+        hit = _SESSIONS_CACHE.get(key)
+    if hit is not None:
+        first_year, last_year, closed_then, sessions = hit
+        if _market_holidays(first_year, last_year) is closed_then:
+            return sessions
+    days = pd.bdate_range(start=key[0], end=key[1])
     if len(days) == 0:
         return days
-    closed = _market_holidays(int(days[0].year), int(days[-1].year))
-    return days[~days.isin(closed)]
+    first_year, last_year = int(days[0].year), int(days[-1].year)
+    closed = _market_holidays(first_year, last_year)
+    sessions = days[~days.isin(closed)]
+    with _SESSIONS_CACHE_LOCK:
+        if len(_SESSIONS_CACHE) >= _SESSIONS_CACHE_MAX:
+            _SESSIONS_CACHE.clear()
+        _SESSIONS_CACHE[key] = (first_year, last_year, closed, sessions)
+    return sessions
 
 
 def _is_nyse_session(day) -> bool:

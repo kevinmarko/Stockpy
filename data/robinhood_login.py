@@ -541,11 +541,24 @@ def _launch(job: LoginJobState, *, username: str, password: str) -> LoginJobStat
 
     job._process = proc
 
-    with os.fdopen(creds_w, "w", encoding="utf-8") as fh:
-        if username and password:
-            fh.write(json.dumps({"username": username, "password": password}) + "\n")
-        else:
-            fh.write("\n")
+    try:
+        with os.fdopen(creds_w, "w", encoding="utf-8") as fh:
+            if username and password:
+                fh.write(json.dumps({"username": username, "password": password}) + "\n")
+            else:
+                fh.write("\n")
+    except BrokenPipeError:
+        # The child exited (or crashed at startup) before reading the line,
+        # so its read end is closed. The fd is closed either way (the file
+        # object's close() closes it even when the flush fails). That is the
+        # child's outcome to report, not a reason to raise out of
+        # start_login: the job is registered as usual, the event drain sees
+        # whatever the child emitted before exiting (or EOF), and the
+        # deadline thread fails a job that never reported a result.
+        logger.warning(
+            "robinhood_login: login worker %s exited before reading its credentials "
+            "line; its events decide the job's outcome.", job_id,
+        )
     # Writing then closing (the `with` block above) sends EOF to the child's
     # read end after exactly one line, whether or not credentials were sent.
 
