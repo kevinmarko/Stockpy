@@ -257,6 +257,10 @@ describe("RuleTests", () => {
       });
       renderAt("/strategies/rule-tests?study=s3_entry_rules");
       const banner = await screen.findByTestId("rule-tests-rebase-s3_entry_rules");
+      // The banner first renders from the list's preregistered copy ("loading…",
+      // generic control text) until the detail resolves: wait for detail-derived
+      // text before the synchronous assertions, or they race the re-render.
+      await waitFor(() => expect(banner).toHaveTextContent("Arm A is now the no-caps control"));
       expect(banner).toHaveTextContent("Re-based");
       expect(banner).toHaveTextContent("Arm A is now the no-caps control");
       expect(banner).toHaveTextContent("excluded from the read");
@@ -272,7 +276,10 @@ describe("RuleTests", () => {
       });
       renderAt("/strategies/rule-tests?study=s3_entry_rules");
       const el = await screen.findByTestId("rule-tests-rebase-excluded-s3_entry_rules");
-      expect(el).toHaveTextContent("excluded count unavailable");
+      // The element first renders "loading…" (the list already carries
+      // rebased_at) until the detail resolves: wait for the text, not just
+      // the element, or the assertion races the re-render under load.
+      await waitFor(() => expect(el).toHaveTextContent("excluded count unavailable"));
       expect(el).not.toHaveTextContent(/\b0 excluded/);
     });
 
