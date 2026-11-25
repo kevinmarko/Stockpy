@@ -444,20 +444,19 @@ def test_ext_skips_without_strategy_column_still_counts(decisions_db):
     assert out["ext_skips_today"] == [{"reason": "ext_stale_quote", "count": 1, "symbols": 1}]
 
 
-def test_skips_cache_miss_disposes_its_engine(decisions_db, monkeypatch):
+def test_skips_cache_miss_uses_the_shared_engine_and_leaves_it_open(decisions_db):
+    """A skips-cache miss reads through the shared read-only engine, so there
+    is no per-miss engine to build or dispose."""
+    import data.paper_account_store as pas
+
     _decisions_table(decisions_db)
-    disposed = []
-    real = ps._engine_of
-
-    def _spy(store):
-        eng = real(store)
-        orig = eng.dispose
-        eng.dispose = lambda *a, **k: (disposed.append(1), orig(*a, **k))[1]
-        return eng
-
-    monkeypatch.setattr(ps, "_engine_of", _spy)
+    pas.reset_shared_readonly_engines()
     out = ps.compute_session_status(datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc))
-    assert out["ext_skips_today"] and disposed == [1]
+    assert out["ext_skips_today"]
+    engines = list(pas._SHARED_READONLY_ENGINES.values())
+    assert len(engines) == 1
+    with engines[0].connect() as conn:  # still open for the next reader
+        conn.exec_driver_sql("SELECT 1")
 
 
 def test_settings_block_has_exit_limit_buffer(monkeypatch):
