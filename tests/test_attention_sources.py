@@ -27,11 +27,18 @@ from settings import settings
 
 
 @pytest.fixture(autouse=True)
-def _reset_attention_state():
+def _reset_attention_state(monkeypatch):
+    from data import google_trends_client
     from data.attention_sources import reset_attention_caches
     reset_attention_caches()
+    # The pytrends overlay takes a turn on google_trends_client's shared
+    # spacing and feeds its failure counter: start each test with a fresh
+    # budget and no real sleeps.
+    google_trends_client.reset_limiter_state()
+    monkeypatch.setattr(settings, "GOOGLE_TRENDS_MIN_REQUEST_INTERVAL_SECONDS", 0.0)
     yield
     reset_attention_caches()
+    google_trends_client.reset_limiter_state()
 
 
 # ---------------------------------------------------------------------------
@@ -645,3 +652,115 @@ class TestWikipediaDailyCacheDeadlineCooldown:
             src.fetch_daily_series("C2", 30)
             src.fetch_daily_series("D2", 30)
             assert get.call_count == 10  # no cooldown yet (only 2 consecutive)
+
+
+# ---------------------------------------------------------------------------
+# Bug sweep 2026-11 (data layer), group C: P1 / P10
+# ---------------------------------------------------------------------------
+
+
+def test_get_attention_source_concurrent_first_access_builds_one_instance(monkeypatch):
+    """Regression (P1): the check-then-set singleton was unlocked, so racing
+    first callers each built a WikipediaPageviewsSource and kept only the last."""
+    import threading
+    import time
+
+    import data.attention_sources as attn
+
+    built = []
+
+    class _SlowSource:
+        def __init__(self):
+            built.append(self)
+            time.sleep(0.05)  # widen the window between the check and the set
+
+    attn.reset_attention_source()
+    monkeypatch.setattr(attn, "WikipediaPageviewsSource", _SlowSource)
+    n = 8
+    barrier = threading.Barrier(n)
+    got = []
+
+    def _worker():
+        barrier.wait()
+        got.append(attn.get_attention_source())
+
+    threads = [threading.Thread(target=_worker) for _ in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    try:
+        assert len(got) == n
+        assert len(built) == 1, f"{len(built)} instances built for {n} concurrent first calls"
+        assert all(s is got[0] for s in got)
+    finally:
+        attn.reset_attention_source()
+
+
+class TestPytrendsOverlaySharesGoogleTrendsBudget:
+    """Regression (P10): the overlay built its own TrendReq and called it with
+    no request spacing, and its failures never reached
+    data.google_trends_client's failure counter, so the two Trends consumers
+    did not share one budget or one cooldown."""
+
+    @pytest.fixture(autouse=True)
+    def _fresh_trends_state(self):
+        from data import google_trends_client
+        google_trends_client.reset_limiter_state()
+        yield
+        google_trends_client.reset_limiter_state()
+
+    @staticmethod
+    def _module(build_payload_exc=None):
+        import pandas as pd
+        instance = MagicMock()
+        if build_payload_exc is not None:
+            instance.build_payload.side_effect = build_payload_exc
+        instance.interest_over_time.return_value = pd.DataFrame({"AAPL": [10.0, 20.0, 30.0]})
+        module = MagicMock()
+        module.TrendReq.return_value = instance
+        return module
+
+    def test_overlay_request_waits_on_the_shared_spacing(self, monkeypatch):
+        from data import google_trends_client
+        calls = []
+        real = google_trends_client.wait_for_request_slot if hasattr(
+            google_trends_client, "wait_for_request_slot") else None
+        assert real is not None, "google_trends_client exposes no shared request-slot function"
+
+        def _spy(*a, **k):
+            calls.append((a, k))
+            return True
+
+        monkeypatch.setattr(google_trends_client, "wait_for_request_slot", _spy)
+        with patch.dict("sys.modules", {"pytrends": MagicMock(), "pytrends.request": self._module()}):
+            assert _fetch_pytrends_attention_score("AAPL", 90) is not None
+        assert len(calls) == 1
+
+    def test_overlay_spacing_honours_the_trends_min_interval(self, monkeypatch):
+        """A second overlay request right after a Trends request must wait
+        GOOGLE_TRENDS_MIN_REQUEST_INTERVAL_SECONDS (here: skip, because the
+        wait would cross the caller's deadline)."""
+        import time as _time
+
+        from data import google_trends_client
+        monkeypatch.setattr(settings, "GOOGLE_TRENDS_MIN_REQUEST_INTERVAL_SECONDS", 60.0)
+        monkeypatch.setattr(google_trends_client, "_last_request_time", _time.monotonic())
+        module = self._module()
+        with patch.dict("sys.modules", {"pytrends": MagicMock(), "pytrends.request": module}):
+            result = _fetch_pytrends_attention_score(
+                "AAPL", 90, deadline=_time.monotonic() + 1.0,
+            )
+        assert result is None
+        module.TrendReq.assert_not_called()
+
+    def test_overlay_failures_feed_the_shared_failure_counter(self, monkeypatch):
+        from data import google_trends_client
+        monkeypatch.setattr(settings, "GOOGLE_TRENDS_MIN_REQUEST_INTERVAL_SECONDS", 0.0)
+        monkeypatch.setattr(settings, "GOOGLE_TRENDS_COOLDOWN_THRESHOLD", 2)
+        module = self._module(build_payload_exc=Exception("429 Too Many Requests"))
+        with patch.dict("sys.modules", {"pytrends": MagicMock(), "pytrends.request": module}):
+            _fetch_pytrends_attention_score("AAPL", 90)
+            _fetch_pytrends_attention_score("MSFT", 90)
+        assert google_trends_client._consecutive_failures == 2
+        assert google_trends_client.is_in_cooldown()
