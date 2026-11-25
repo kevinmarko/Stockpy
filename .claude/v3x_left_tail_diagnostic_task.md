@@ -10,5 +10,5 @@
 - [x] Report under docs/experiments/
 - [x] Fix-log entry
 - [x] Walkthrough
-- [ ] Targeted tests + local_ci quick
-- [ ] Draft PR
+- [x] Targeted tests + local_ci quick
+- [x] Draft PR (#1443)
