@@ -123,6 +123,33 @@ class TestNoOpOnNonPositiveInterval:
         assert not state_path.exists()
 
 
+class TestNonFiniteInterval:
+    """NaN used to pass the ``<= 0`` check and then fail every ``elapsed <
+    nan`` comparison -- spacing silently off; +inf reached ``time.sleep(inf)``
+    while holding the lock (OverflowError out of a "never raises" function,
+    or a sleep forever). Both now warn and space by the bounded fallback."""
+
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+    def test_non_finite_interval_spaces_by_the_bounded_fallback(
+        self, tmp_path, fake_clock, bad, caplog, monkeypatch,
+    ):
+        monkeypatch.setattr(throttle_mod, "_nonfinite_warned", False)
+        state_path = tmp_path / "x.state"
+        fallback = throttle_mod._NONFINITE_INTERVAL_FALLBACK_SECONDS
+        assert 0 < fallback < 60
+        with caplog.at_level("WARNING", logger="data.cross_process_throttle"):
+            wait_turn(state_path, bad)
+            fake_clock.now += 1.0
+            wait_turn(state_path, bad)
+        assert fake_clock.sleeps == [pytest.approx(fallback - 1.0, abs=1e-9)]
+        assert "not finite" in caplog.text
+
+    def test_negative_infinity_is_a_no_op_like_any_negative(self, tmp_path):
+        state_path = tmp_path / "x.state"
+        wait_turn(state_path, float("-inf"))
+        assert not state_path.exists()
+
+
 class TestSpacingArithmetic:
     def test_first_call_never_sleeps(self, tmp_path, fake_clock):
         state_path = tmp_path / "x.state"
