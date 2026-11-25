@@ -148,7 +148,13 @@ def _ingest_orders_best_effort(emit) -> None:
                 return None
             return inner_resolver(url)
 
-        fills = fetch_filled_orders(force=True, symbol_resolver=_time_bounded_resolver)
+        # fall_back_to_cache=False: on a failed fetch, record nothing. Stale
+        # cached fills passed to record_fills() would bump last_seen_at and make
+        # last_ingested_at report an ingest that never happened; the except
+        # below logs "orders ingest failed" instead.
+        fills = fetch_filled_orders(
+            force=True, symbol_resolver=_time_bounded_resolver, fall_back_to_cache=False,
+        )
 
         store = BrokerFillsStore()
         counts = store.record_fills(fills)

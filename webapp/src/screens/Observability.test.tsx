@@ -529,6 +529,20 @@ describe("Observability (Mission Control) screen (real mock API)", () => {
     expect(await screen.findByText("Total realized P&L")).toBeInTheDocument();
   });
 
+  it("a strategy row with an unmeasured P&L renders '—' in a neutral colour, never green", async () => {
+    const { mockApi } = await import("../api/mock");
+    const real = await mockApi.getObservabilitySummary("1M");
+    const [first, ...rest] = real.strategy_pnl.rows;
+    vi.spyOn(api, "getObservabilitySummary").mockResolvedValueOnce({
+      ...real,
+      strategy_pnl: { ...real.strategy_pnl, rows: [{ ...first, realized_pnl: null }, ...rest] },
+    });
+    renderScreen();
+    const rows = await screen.findAllByTestId("strategy-pnl-row");
+    const cell = within(rows[0]).getByText("—");
+    expect(cell.style.color).toBe("var(--text-muted)");
+  });
+
   it("no closed trades yet renders the honest reason, never a fabricated P&L table", async () => {
     vi.spyOn(api, "getObservabilitySummary").mockResolvedValueOnce(COLD_START);
     renderScreen();
@@ -613,6 +627,9 @@ describe("Observability (Mission Control) screen — macro regime gate toggle", 
         written: ["MACRO_REGIME_GATE_ENABLED"],
         enabled: false,
         applies: "next_daemon_restart",
+        ok: true,
+        store_override_synced: false,
+        store_conflict: null,
         note: "Written to .env.",
       });
     renderScreen();
@@ -647,6 +664,9 @@ describe("Observability (Mission Control) screen — macro regime gate toggle", 
         written: ["MACRO_REGIME_GATE_ENABLED"],
         enabled: true,
         applies: "next_daemon_restart",
+        ok: true,
+        store_override_synced: false,
+        store_conflict: null,
         note: "Written to .env.",
       });
     renderScreen();
@@ -661,6 +681,30 @@ describe("Observability (Mission Control) screen — macro regime gate toggle", 
     await waitFor(() =>
       expect(putSpy).toHaveBeenCalledWith(true, "re-enabling before going live")
     );
+  });
+
+  it("warns when a stored override could not be updated (ok=false)", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, "getObservabilitySummary").mockResolvedValue({
+      ...WRITABLE_ON,
+      regime: { ...WRITABLE_ON.regime, macro_regime_gate_enabled: false },
+    });
+    vi.spyOn(api, "putMacroGate").mockResolvedValueOnce({
+      written: ["MACRO_REGIME_GATE_ENABLED"],
+      enabled: true,
+      applies: "next_daemon_restart",
+      ok: false,
+      store_override_synced: false,
+      store_conflict: "store is read-only",
+      note: "Written to .env, but a stored runtime-flags override of this key could not be updated (store is read-only). The stored value still wins until it is cleared (Settings → Feature Flags).",
+    });
+    renderScreen();
+
+    await user.click(await screen.findByRole("switch", { name: /Macro regime gate: OFF/ }));
+    await user.type(screen.getByLabelText("Reason"), "re-enabling");
+    await user.click(screen.getByRole("button", { name: "Enable" }));
+
+    expect(await screen.findByText(/The stored value still wins/)).toBeInTheDocument();
   });
 
   it("shows a caution note when the gate is off", async () => {

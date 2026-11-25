@@ -13,13 +13,26 @@ Coverage:
   - EvaluationEngine.calculate_brinson_fachler   (Series path + DataFrame compat path)
   - EvaluationEngine.calculate_portfolio_heat    (direct)
   - EvaluationEngine.evaluate_portfolio          (portfolio-heat breach → "AVOID (HEAT LIMIT)")
+  - _price_at_or_before                          (ascending fast path + descending/shuffled fallback)
 
 No-fabricated-metrics contract (CONSTRAINT #4): insufficient/invalid inputs must
 yield NaN (never a fabricated 0.0) for the excursion/edge surfaces — asserted below.
 
+Coverage extension (2026-11-25, 43% -> 85%), the classes at the end of this file:
+  - scoring_edge_ratios / _shrink_edge_ratio     (skip rules, shrinkage, lookahead perturbation)
+  - calculate_equity_curve_metrics               (independent Sharpe/MaxDD/CAGR/Calmar math)
+  - _maybe_fetch_intraday_hold_period            (opt-in hourly bars, degrade-to-None paths)
+  - evaluate_portfolio                           (batched provider, BF, CoVaR, broker fallback)
+  - edge branches only of calibration_curve / recommendation_tracking_report
+    (read failures, open trades, prewarm fallback) -- their main behavior stays
+    in the files below. The _price_at_or_before row-order bug this work found
+    was fixed in #1372; its tests are TestPriceAtOrBefore below.
+
 Existing files checked to avoid duplication (their surfaces are NOT re-tested here):
   - tests/test_calibration.py                    (calibration_curve + helpers)
-  - tests/test_recommendation_tracking.py        (recommendation_tracking_report, _price_at_or_before)
+  - tests/test_recommendation_tracking.py        (recommendation_tracking_report; two basic
+                                                  _price_at_or_before smoke tests — the row-order
+                                                  cases live in TestPriceAtOrBefore here)
   - tests/test_no_fabricated_metrics.py          (evaluate_portfolio default injection / CoVaR default)
   - tests/test_evaluate_portfolio_zero_positions.py (zero-position BF fallback)
 
@@ -1040,3 +1053,873 @@ class TestEvaluatePortfolioWithHistory:
         # Entry 14:30 on 06-20; that day's bar has the only Low below entry.
         row = self._run("long", [101.0, 103.0, 102.0], [92.0, 99.0, 98.0])
         assert math.isclose(row["MAE"], 0.08, abs_tol=1e-9)
+
+
+# ===========================================================================
+# TestPriceAtOrBefore — evaluation_engine._price_at_or_before
+# ===========================================================================
+
+
+class TestPriceAtOrBefore:
+    """The Close at or before a target date, whatever the index's row order.
+
+    It feeds ``recommendation_tracking_report``'s model entry/exit prices. The
+    fast path (ascending index) uses ``searchsorted``; any other order takes the
+    fallback, which until 2026-11-25 returned ``subset["Close"].iloc[-1]`` — the
+    last row in ROW order. On a descending index that is the OLDEST bar at/before
+    the target, so the "entry price" silently became the first bar of the
+    history. A shuffled index got the right answer only by luck.
+    """
+
+    # Business days Mon 2026-01-05 .. Fri 2026-01-16, closing 100..109.
+    _DATES = pd.date_range("2026-01-05", "2026-01-16", freq="B")
+    _CLOSES = [float(100 + i) for i in range(10)]
+
+    def _ascending(self) -> pd.DataFrame:
+        return pd.DataFrame({"Close": self._CLOSES}, index=self._DATES)
+
+    def test_ascending_fast_path_returns_latest_close(self):
+        from evaluation_engine import _price_at_or_before
+        # Sat 2026-01-10 -> Fri 2026-01-09's close.
+        assert _price_at_or_before(self._ascending(), datetime(2026, 1, 10)) == 104.0
+
+    def test_unsorted_descending_path_returns_latest_close(self):
+        from evaluation_engine import _price_at_or_before
+        bars = self._ascending().iloc[::-1]
+        assert not bars.index.is_monotonic_increasing  # really the fallback
+        # The bug returned 100.0 (the oldest bar) here.
+        assert _price_at_or_before(bars, datetime(2026, 1, 10)) == 104.0
+
+    @pytest.mark.parametrize("seed", [0, 1, 2, 3, 4])
+    def test_shuffled_index_matches_ascending_for_every_target(self, seed):
+        from evaluation_engine import _price_at_or_before
+        asc = self._ascending()
+        shuffled = asc.sample(frac=1.0, random_state=seed)
+        if shuffled.index.is_monotonic_increasing:  # pragma: no cover
+            pytest.skip("permutation happened to be sorted")
+        for target in pd.date_range("2026-01-05", "2026-01-20", freq="D"):
+            expected = _price_at_or_before(asc, target.to_pydatetime())
+            got = _price_at_or_before(shuffled, target.to_pydatetime())
+            assert got == expected, f"seed={seed} target={target.date()}"
+
+    def test_intraday_target_on_a_bar_date_includes_that_bar(self):
+        from evaluation_engine import _price_at_or_before
+        # The target is normalized to midnight, so 15:30 on Wed 01-07 still
+        # includes 01-07's bar on both paths.
+        target = datetime(2026, 1, 7, 15, 30)
+        assert _price_at_or_before(self._ascending(), target) == 102.0
+        assert _price_at_or_before(self._ascending().iloc[::-1], target) == 102.0
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_target_before_first_bar_is_nan_not_zero(self, reverse):
+        from evaluation_engine import _price_at_or_before
+        bars = self._ascending()
+        if reverse:
+            bars = bars.iloc[::-1]
+        # CONSTRAINT #4: no bar at/before the target is NaN, never 0.0.
+        assert math.isnan(_price_at_or_before(bars, datetime(2026, 1, 2)))
+
+    @pytest.mark.parametrize("bars", [None, pd.DataFrame()])
+    def test_empty_or_missing_bars_is_nan(self, bars):
+        from evaluation_engine import _price_at_or_before
+        assert math.isnan(_price_at_or_before(bars, datetime(2026, 1, 10)))
+
+
+# ===========================================================================
+# Coverage extension (2026-11-25, cloud credit buildout T2): module-level
+# surfaces and evaluate_portfolio branches the classes above never reached.
+# Every expected value is computed independently in the test (plain pandas /
+# numpy over the same bars), never by calling the engine helper under test.
+# ===========================================================================
+
+from datetime import date
+
+from evaluation_engine import (
+    MIN_SNAPSHOTS_FOR_STATS,
+    _shrink_edge_ratio,
+    calculate_equity_curve_metrics,
+    calibration_curve,
+    recommendation_tracking_report,
+    scoring_edge_ratios,
+)
+
+
+def _daily_bars(n: int = 30, start: str = "2026-03-02", base: float = 100.0,
+                step: float = 1.0) -> pd.DataFrame:
+    """Business-day bars at naive midnight; High/Low are Close +/- 2%."""
+    idx = pd.bdate_range(start, periods=n)
+    close = base + step * np.arange(n, dtype=float)
+    return pd.DataFrame(
+        {"Open": close, "High": close * 1.02, "Low": close * 0.98, "Close": close},
+        index=idx,
+    )
+
+
+def _day(bars: pd.DataFrame, i: int) -> str:
+    return bars.index[i].strftime("%Y-%m-%d")
+
+
+def _trade(bars, i, j, *, symbol="AAPL", side="long", entry_price=None):
+    """A closed trade entering at bar i's Close and exiting on bar j's date."""
+    px = float(bars["Close"].iloc[i]) if entry_price is None else entry_price
+    return {"symbol": symbol, "side": side, "entry_ts": _day(bars, i),
+            "entry_price": px, "exit_ts": _day(bars, j)}
+
+
+def _trades_df(rows) -> pd.DataFrame:
+    return pd.DataFrame(rows, columns=["symbol", "side", "entry_ts", "entry_price", "exit_ts"])
+
+
+def _ref_excursion(bars, i, j, entry, side="long"):
+    """Independent (mae, mfe) over bars i..j inclusive."""
+    hold = bars.iloc[i:j + 1]
+    up = (hold["High"].max() - entry) / entry
+    down = (entry - hold["Low"].min()) / entry
+    if side == "long":
+        return max(0.0, down), max(0.0, up)
+    return max(0.0, up), max(0.0, down)
+
+
+def _ref_ratio(bars, spans, side="long", prior=0):
+    maes, mfes = [], []
+    for i, j in spans:
+        mae, mfe = _ref_excursion(bars, i, j, float(bars["Close"].iloc[i]), side)
+        maes.append(mae)
+        mfes.append(mfe)
+    r = float(np.mean(mfes)) / float(np.mean(maes))
+    n = len(spans)
+    return (n * r + prior) / (n + prior) if prior else r
+
+
+class TestShrinkEdgeRatio:
+    def test_zero_prior_returns_ratio_unchanged(self):
+        assert _shrink_edge_ratio(2.5, 10, 0) == 2.5
+
+    def test_shrinks_toward_one(self):
+        assert math.isclose(_shrink_edge_ratio(3.0, 10, 10), (30.0 + 10.0) / 20.0)
+
+    def test_nan_stays_nan_never_zero(self):
+        assert math.isnan(_shrink_edge_ratio(float("nan"), 10, 10))
+
+    def test_non_positive_n_returns_ratio(self):
+        assert _shrink_edge_ratio(2.0, 0, 10) == 2.0
+
+    def test_negative_prior_clamped_to_zero(self):
+        assert _shrink_edge_ratio(2.0, 5, -3) == 2.0
+
+
+class TestScoringEdgeRatios:
+    SPANS = ((0, 3), (5, 8), (10, 14))
+
+    def _run(self, rows, bars, **kw):
+        kw.setdefault("min_trades", 3)
+        kw.setdefault("prior_trades", 0)
+        return scoring_edge_ratios(_trades_df(rows), {"AAPL": bars}, **kw)
+
+    # -- bad / empty input -> {} (never a fabricated value) -------------------
+    @pytest.mark.parametrize("trades", [None, pd.DataFrame(), "not a frame"])
+    def test_no_trades_returns_empty(self, trades):
+        assert scoring_edge_ratios(trades, {"AAPL": _daily_bars()}) == {}
+
+    def test_no_bars_returns_empty(self):
+        bars = _daily_bars()
+        assert scoring_edge_ratios(_trades_df([_trade(bars, 0, 3)]), {}) == {}
+        assert scoring_edge_ratios(_trades_df([_trade(bars, 0, 3)]), None) == {}
+
+    def test_missing_required_columns_returns_empty(self):
+        df = pd.DataFrame({"symbol": ["AAPL"], "entry_ts": ["2026-03-02"]})
+        assert scoring_edge_ratios(df, {"AAPL": _daily_bars()}) == {}
+
+    def test_uncoercible_min_trades_returns_empty(self):
+        bars = _daily_bars()
+        rows = [_trade(bars, i, j) for i, j in self.SPANS]
+        assert scoring_edge_ratios(_trades_df(rows), {"AAPL": bars}, min_trades="x") == {}
+
+    # -- the measured value ---------------------------------------------------
+    def test_long_ratio_matches_independent_mean_mfe_over_mean_mae(self):
+        bars = _daily_bars()
+        out = self._run([_trade(bars, i, j) for i, j in self.SPANS], bars)
+        assert set(out) == {"AAPL"}
+        assert math.isclose(out["AAPL"], _ref_ratio(bars, self.SPANS), rel_tol=1e-12)
+
+    def test_short_side_swaps_excursions(self):
+        bars = _daily_bars()
+        rows = [_trade(bars, i, j, side="short") for i, j in self.SPANS]
+        out = self._run(rows, bars)
+        assert math.isclose(out["AAPL"], _ref_ratio(bars, self.SPANS, side="short"),
+                            rel_tol=1e-12)
+
+    def test_prior_trades_shrinks_toward_neutral(self):
+        bars = _daily_bars()
+        out = self._run([_trade(bars, i, j) for i, j in self.SPANS], bars, prior_trades=10)
+        assert math.isclose(out["AAPL"], _ref_ratio(bars, self.SPANS, prior=10),
+                            rel_tol=1e-12)
+
+    def test_below_min_trades_symbol_omitted(self):
+        bars = _daily_bars()
+        out = self._run([_trade(bars, i, j) for i, j in self.SPANS[:2]], bars)
+        assert out == {}
+
+    def test_lookback_keeps_most_recent_measurable_trades(self):
+        bars = _daily_bars()
+        spans = [(0, 2), (3, 5), (6, 9), (11, 14)]
+        out = self._run([_trade(bars, i, j) for i, j in spans], bars,
+                        min_trades=2, lookback_trades=2)
+        assert math.isclose(out["AAPL"], _ref_ratio(bars, spans[-2:]), rel_tol=1e-12)
+
+    def test_lookback_below_min_is_raised_to_min(self):
+        bars = _daily_bars()
+        spans = [(0, 2), (3, 5), (6, 9)]
+        out = self._run([_trade(bars, i, j) for i, j in spans], bars,
+                        min_trades=3, lookback_trades=1)
+        assert math.isclose(out["AAPL"], _ref_ratio(bars, spans), rel_tol=1e-12)
+
+    def test_symbol_keys_normalized_but_result_keyed_by_bars_key(self):
+        bars = _daily_bars()
+        rows = [_trade(bars, i, j, symbol="  aapl ") for i, j in self.SPANS]
+        out = scoring_edge_ratios(_trades_df(rows), {"Aapl": bars, "": bars},
+                                  min_trades=3, prior_trades=0)
+        assert list(out) == ["Aapl"]
+
+    def test_symbol_without_trades_is_omitted(self):
+        bars = _daily_bars()
+        rows = [_trade(bars, i, j) for i, j in self.SPANS]
+        out = scoring_edge_ratios(_trades_df(rows), {"AAPL": bars, "MSFT": bars},
+                                  min_trades=3, prior_trades=0)
+        assert set(out) == {"AAPL"}
+
+    def test_open_trade_rows_are_ignored(self):
+        bars = _daily_bars()
+        rows = [_trade(bars, i, j) for i, j in self.SPANS]
+        rows.append({**_trade(bars, 16, 18), "exit_ts": None})
+        out = self._run(rows, bars)
+        assert math.isclose(out["AAPL"], _ref_ratio(bars, self.SPANS), rel_tol=1e-12)
+
+    # -- skipped (unmeasurable) trades never count toward the minimum --------
+    def test_truncated_hold_is_skipped(self):
+        bars = _daily_bars()
+        rows = [_trade(bars, i, j) for i, j in self.SPANS[:2]]
+        rows.append({"symbol": "AAPL", "side": "long", "entry_ts": "2025-12-01",
+                     "entry_price": 100.0, "exit_ts": _day(bars, 4)})
+        assert self._run(rows, bars) == {}
+
+    def test_one_session_daily_hold_is_skipped(self):
+        bars = _daily_bars()
+        rows = [_trade(bars, i, j) for i, j in self.SPANS[:2]] + [_trade(bars, 20, 20)]
+        assert self._run(rows, bars) == {}
+
+    def test_split_scaled_fill_is_skipped(self):
+        bars = _daily_bars()
+        rows = [_trade(bars, i, j) for i, j in self.SPANS[:2]]
+        rows.append(_trade(bars, 10, 14, entry_price=float(bars["Close"].iloc[10]) * 4))
+        assert self._run(rows, bars) == {}
+
+    def test_non_numeric_entry_price_is_skipped(self):
+        bars = _daily_bars()
+        rows = [_trade(bars, i, j) for i, j in self.SPANS[:2]]
+        rows.append(_trade(bars, 10, 14, entry_price="n/a"))
+        assert self._run(rows, bars) == {}
+
+    def test_entry_on_session_without_bar_is_skipped(self):
+        bars = _daily_bars()
+        # 2026-03-07 is a Saturday: no entry-session bar to scale-check against.
+        rows = [_trade(bars, i, j) for i, j in self.SPANS[:2]]
+        rows.append({"symbol": "AAPL", "side": "long", "entry_ts": "2026-03-07",
+                     "entry_price": 105.0, "exit_ts": _day(bars, 14)})
+        assert self._run(rows, bars) == {}
+
+    def test_missing_entry_ts_is_skipped(self):
+        bars = _daily_bars()
+        rows = [_trade(bars, i, j) for i, j in self.SPANS[:2]]
+        rows.append({**_trade(bars, 10, 14), "entry_ts": None})
+        assert self._run(rows, bars) == {}
+
+    def test_unknown_side_is_skipped(self):
+        bars = _daily_bars()
+        rows = [_trade(bars, i, j) for i, j in self.SPANS[:2]]
+        rows.append(_trade(bars, 10, 14, side="sideways"))
+        assert self._run(rows, bars) == {}
+
+    def test_flat_trades_give_nan_not_zero_so_symbol_omitted(self):
+        # Mean MAE 0 -> the ratio is undefined -> omitted, never 0.0 or inf.
+        idx = pd.bdate_range("2026-03-02", periods=20)
+        flat = pd.DataFrame({"High": 100.0, "Low": 100.0, "Close": 100.0}, index=idx)
+        rows = [_trade(flat, i, j) for i, j in self.SPANS]
+        assert self._run(rows, flat) == {}
+
+    @pytest.mark.parametrize("tol, kept", [(0.02, True), ("bad", False),
+                                           (-1.0, False), (float("nan"), False)])
+    def test_scale_tolerance_bad_values_fail_closed_to_strictest(self, tol, kept):
+        bars = _daily_bars()
+        rows = [_trade(bars, i, j) for i, j in self.SPANS[:2]]
+        # Fill 1% above the entry session's High: inside a 2% tolerance only.
+        rows.append(_trade(bars, 10, 14, entry_price=float(bars["High"].iloc[10]) * 1.01))
+        out = self._run(rows, bars, scale_tolerance=tol)
+        assert ("AAPL" in out) is kept
+
+    # -- bars shapes ----------------------------------------------------------
+    def test_bars_without_high_low_omitted(self):
+        bars = _daily_bars()
+        rows = [_trade(bars, i, j) for i, j in self.SPANS]
+        assert self._run(rows, bars[["Close"]]) == {}
+
+    def test_string_index_and_unsorted_bars_are_normalized(self):
+        bars = _daily_bars()
+        rows = [_trade(bars, i, j) for i, j in self.SPANS]
+        shuffled = bars.iloc[::-1].copy()
+        shuffled.index = shuffled.index.strftime("%Y-%m-%d")
+        out = self._run(rows, shuffled)
+        assert math.isclose(out["AAPL"], _ref_ratio(bars, self.SPANS), rel_tol=1e-12)
+
+    def test_one_bad_symbol_drops_only_that_symbol(self):
+        bars = _daily_bars()
+        rows = [_trade(bars, i, j) for i, j in self.SPANS]
+        rows += [_trade(bars, i, j, symbol="BAD") for i, j in self.SPANS]
+        broken = bars.copy()
+        broken.index = ["not-a-date"] * len(broken)
+        out = scoring_edge_ratios(_trades_df(rows), {"AAPL": bars, "BAD": broken},
+                                  min_trades=3, prior_trades=0)
+        assert set(out) == {"AAPL"}
+
+    def test_intraday_same_day_hold_is_measured(self):
+        idx = pd.date_range("2026-03-02 14:00", periods=7, freq="1h")
+        close = np.array([100.0, 101.0, 99.0, 102.0, 103.0, 98.0, 100.0])
+        bars = pd.DataFrame({"High": close + 0.5, "Low": close - 0.5, "Close": close},
+                            index=idx)
+        rows = [{"symbol": "AAPL", "side": "long", "entry_ts": "2026-03-02 15:00",
+                 "entry_price": 101.0, "exit_ts": "2026-03-02 18:00"}]
+        out = scoring_edge_ratios(_trades_df(rows), {"AAPL": bars},
+                                  min_trades=1, prior_trades=0)
+        hold = bars.loc["2026-03-02 15:00":"2026-03-02 18:00"]
+        mfe = (hold["High"].max() - 101.0) / 101.0
+        mae = (101.0 - hold["Low"].min()) / 101.0
+        assert math.isclose(out["AAPL"], mfe / mae, rel_tol=1e-12)
+
+    def test_intraday_hold_with_no_bars_is_unmeasured(self):
+        idx = pd.date_range("2026-03-02 14:00", periods=7, freq="1h")
+        bars = pd.DataFrame({"High": 101.0, "Low": 99.0, "Close": 100.0}, index=idx)
+        bars = bars.drop(index=bars.index[2:5])  # gap 16:00..18:00
+        rows = [{"symbol": "AAPL", "side": "long", "entry_ts": "2026-03-02 16:10",
+                 "entry_price": 100.0, "exit_ts": "2026-03-02 18:50"}]
+        assert scoring_edge_ratios(_trades_df(rows), {"AAPL": bars},
+                                   min_trades=1, prior_trades=0) == {}
+
+    def test_tz_aware_intraday_bars(self):
+        idx = pd.date_range("2026-03-02 14:00", periods=7, freq="1h", tz="UTC")
+        close = np.linspace(100.0, 106.0, 7)
+        bars = pd.DataFrame({"High": close + 1.0, "Low": close - 1.0, "Close": close},
+                            index=idx)
+        rows = [{"symbol": "AAPL", "side": "long", "entry_ts": "2026-03-02T15:00:00Z",
+                 "entry_price": 101.0, "exit_ts": "2026-03-02T19:00:00Z"}]
+        out = scoring_edge_ratios(_trades_df(rows), {"AAPL": bars},
+                                  min_trades=1, prior_trades=0)
+        assert "AAPL" in out and math.isfinite(out["AAPL"])
+
+    # -- lookahead -------------------------------------------------------------
+    def test_trade_exiting_after_last_bar_is_invisible(self):
+        bars = _daily_bars(n=16)
+        rows = [_trade(bars, i, j) for i, j in self.SPANS]
+        base = self._run(rows, bars)
+        rows.append({"symbol": "AAPL", "side": "long", "entry_ts": _day(bars, 12),
+                     "entry_price": float(bars["Close"].iloc[12]), "exit_ts": "2026-06-01"})
+        assert self._run(rows, bars) == base
+
+    def test_perturbing_bars_after_last_exit_leaves_result_bit_identical(self):
+        bars = _daily_bars(n=30)
+        rows = [_trade(bars, i, j) for i, j in self.SPANS]  # last exit = bar 14
+        base = self._run(rows, bars)
+        mutated = bars.copy()
+        rng = np.random.default_rng(7)
+        mutated.iloc[15:, :] = rng.uniform(1.0, 1000.0, size=mutated.iloc[15:, :].shape)
+        assert self._run(rows, mutated) == base  # exact float equality
+
+
+class TestCalibrationCurveEdges:
+    class _Store:
+        def __init__(self, df=None, exc=None):
+            self._df, self._exc = df, exc
+
+        def closed_trades_df(self):
+            if self._exc is not None:
+                raise self._exc
+            return self._df
+
+    def test_read_failure_returns_empty_schema(self):
+        out = calibration_curve(self._Store(exc=RuntimeError("db down")))
+        assert out.empty and "win_rate" in out.columns
+
+    def test_no_conviction_column_returns_empty(self):
+        df = pd.DataFrame({"entry_price": [1.0], "exit_price": [2.0], "side": ["long"]})
+        assert calibration_curve(self._Store(df)).empty
+
+    def test_all_rows_missing_values_returns_empty(self):
+        df = pd.DataFrame({"conviction": [np.nan], "entry_price": [1.0],
+                           "exit_price": [2.0], "side": ["long"]})
+        assert calibration_curve(self._Store(df)).empty
+
+    def test_side_aware_wins_and_min_bin_size(self):
+        df = pd.DataFrame({
+            "conviction": [0.85, 0.86, 0.87, 0.88, 0.15],
+            "entry_price": [100.0, 100.0, 100.0, 100.0, 100.0],
+            "exit_price": [110.0, 90.0, 95.0, 105.0, 120.0],
+            "side": ["long", "short", "long", None, "long"],
+        })
+        out = calibration_curve(self._Store(df), n_bins=10, min_trades_per_bin=4)
+        assert len(out) == 10
+        hi = out[(out["bin_low"] >= 0.8 - 1e-9) & (out["bin_high"] <= 0.9 + 1e-9)].iloc[0]
+        # long win, short win (90 < 100), long loss, None->long win: 3 / 4.
+        assert hi["count"] == 4 and math.isclose(hi["win_rate"], 0.75)
+        lo = out[(out["bin_low"] >= 0.1 - 1e-9) & (out["bin_high"] <= 0.2 + 1e-9)].iloc[0]
+        assert lo["count"] == 1 and math.isnan(lo["win_rate"])  # below min: NaN
+        empty_bin = out[out["count"] == 0].iloc[0]
+        assert math.isnan(empty_bin["conviction_mean"])
+
+
+def _equity_frame(values, start="2026-01-01", freq="D"):
+    idx = pd.date_range(start, periods=len(values), freq=freq)
+    return pd.DataFrame({"fetched_at": idx, "total_equity": values})
+
+
+class TestEquityCurveMetrics:
+    def _assert_all_nan(self, out, n):
+        assert out["n_snapshots"] == n
+        for k in ("sharpe_ratio", "calmar_ratio", "max_drawdown",
+                  "max_drawdown_duration_days", "cagr"):
+            assert math.isnan(out[k]), k
+
+    @pytest.mark.parametrize("frame", [
+        None,
+        pd.DataFrame(),
+        pd.DataFrame({"fetched_at": ["2026-01-01"]}),
+        pd.DataFrame({"total_equity": [1.0]}),
+    ])
+    def test_empty_or_malformed_is_all_nan(self, frame):
+        self._assert_all_nan(calculate_equity_curve_metrics(frame), 0)
+
+    def test_unparseable_timestamps_all_dropped(self):
+        df = pd.DataFrame({"fetched_at": ["nope", "never"], "total_equity": [1.0, 2.0]})
+        self._assert_all_nan(calculate_equity_curve_metrics(df), 0)
+
+    def test_too_few_snapshots_reports_count_but_nan_stats(self):
+        n = MIN_SNAPSHOTS_FOR_STATS - 1
+        out = calculate_equity_curve_metrics(_equity_frame(100.0 + np.arange(n)))
+        self._assert_all_nan(out, n)
+
+    def test_flat_curve_ratios_nan_but_drawdown_and_cagr_real_zero(self):
+        out = calculate_equity_curve_metrics(_equity_frame([100.0] * 25))
+        assert math.isnan(out["sharpe_ratio"]) and math.isnan(out["calmar_ratio"])
+        assert out["max_drawdown"] == 0.0
+        assert out["max_drawdown_duration_days"] == 0.0
+        assert out["cagr"] == 0.0
+        assert out["n_snapshots"] == 25
+
+    def test_known_curve_matches_independent_math(self):
+        vals = 100.0 + np.arange(25, dtype=float)
+        vals[10], vals[11] = 105.0, 108.0      # peak 109 at day 9; under water days 10-11
+        out = calculate_equity_curve_metrics(_equity_frame(vals))
+        rets = np.diff(vals) / vals[:-1]
+        exp_sharpe = rets.mean() / rets.std(ddof=1) * math.sqrt(252)
+        exp_dd = (105.0 - 109.0) / 109.0
+        exp_cagr = (vals[-1] / vals[0]) ** (365.25 / 24.0) - 1.0
+        assert math.isclose(out["sharpe_ratio"], exp_sharpe, rel_tol=1e-9)
+        assert math.isclose(out["max_drawdown"], exp_dd, rel_tol=1e-12)
+        assert out["max_drawdown_duration_days"] == 1.0
+        assert math.isclose(out["cagr"], exp_cagr, rel_tol=1e-9)
+        assert math.isclose(out["calmar_ratio"], exp_cagr / abs(exp_dd), rel_tol=1e-9)
+
+    def test_risk_free_rate_lowers_sharpe(self):
+        vals = 100.0 * np.cumprod(1 + np.linspace(-0.01, 0.02, 25))
+        base = calculate_equity_curve_metrics(_equity_frame(vals))
+        rf = calculate_equity_curve_metrics(_equity_frame(vals), risk_free_rate=0.05)
+        assert rf["sharpe_ratio"] < base["sharpe_ratio"]
+
+    def test_same_day_snapshots_deduped_to_last(self):
+        vals = 100.0 + np.arange(25, dtype=float)
+        df = _equity_frame(vals)
+        extra = pd.DataFrame({"fetched_at": [pd.Timestamp("2026-01-01 01:00")],
+                              "total_equity": [1.0]})  # later same-day value wins
+        out = calculate_equity_curve_metrics(pd.concat([extra, df.iloc[::-1]]))
+        # 2026-01-01 00:00 (100) sorts before 01:00 (1.0): the LAST one is 1.0.
+        assert out["n_snapshots"] == 25
+        exp_cagr = (vals[-1] / 1.0) ** (365.25 / (24.0 - 1.0 / 24.0)) - 1.0
+        assert math.isclose(out["cagr"], exp_cagr, rel_tol=1e-9)
+
+    def test_non_positive_start_gives_nan_cagr_and_calmar(self):
+        vals = np.concatenate([[0.0], 100.0 + np.arange(24, dtype=float)])
+        out = calculate_equity_curve_metrics(_equity_frame(vals))
+        assert math.isnan(out["cagr"]) and math.isnan(out["calmar_ratio"])
+
+    def test_non_numeric_equity_degrades_with_row_count(self):
+        df = _equity_frame(["abc"] * 25)
+        self._assert_all_nan(calculate_equity_curve_metrics(df), 25)
+
+
+class _FakeHistoricalStore:
+    def __init__(self, bars, bulk_exc=None, missing_exc=False):
+        self._bars, self._bulk_exc, self._missing_exc = bars, bulk_exc, missing_exc
+        self.single_calls = []
+
+    def get_bars_bulk(self, symbols, lookback_days):
+        if self._bulk_exc is not None:
+            raise self._bulk_exc
+        return {s: self._bars[s] for s in symbols if s in self._bars}
+
+    def get_bars(self, sym, lookback_days):
+        self.single_calls.append(sym)
+        if sym not in self._bars:
+            if self._missing_exc:
+                raise RuntimeError("vendor down")
+            return pd.DataFrame()
+        return self._bars[sym]
+
+
+class _FakeTradeStore:
+    def __init__(self, histories, exc_for=()):
+        self._h, self._exc_for = histories, set(exc_for)
+
+    def get_trade_history(self, sym):
+        if sym in self._exc_for:
+            raise RuntimeError("store down")
+        return self._h.get(sym, pd.DataFrame())
+
+
+def _write_log(path, entries):
+    import json as _json
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.writelines(_json.dumps(e) + "\n" for e in entries)
+    return path
+
+
+def _entry(symbol="AAPL", action="passed", signal="BUY", conviction=0.5,
+           ts="2026-01-05T15:00:00Z", trade_id=None):
+    return {"symbol": symbol, "action_taken": action, "signal_action": signal,
+            "conviction": conviction, "notes": "", "timestamp": ts,
+            "signal_ts": ts, "trade_id": trade_id}
+
+
+class TestRecommendationTrackingEdges:
+    TODAY = date(2026, 3, 30)
+
+    def _bars(self):
+        return _daily_bars(n=60, start="2026-01-02", base=100.0, step=1.0)
+
+    def test_unreadable_log_returns_empty_sentinel(self, tmp_path):
+        out = recommendation_tracking_report(tmp_path, horizon_days=10, _today=self.TODAY,
+                                             historical_store=_FakeHistoricalStore({}))
+        assert out["rows"] == [] and out["n_signals"] == 0 and out["horizon_days"] == 10
+        assert math.isnan(out["model_return_30d"]) and math.isnan(out["delta"])
+
+    def test_no_buy_signals(self, tmp_path):
+        log = _write_log(tmp_path / "d.jsonl", [_entry(signal="SELL"), _entry(signal="HOLD")])
+        out = recommendation_tracking_report(log, _today=self.TODAY,
+                                             historical_store=_FakeHistoricalStore({}))
+        assert out["n_signals"] == 0 and out["rows"] == []
+
+    def test_full_join_model_actual_and_delta(self, tmp_path):
+        bars = self._bars()
+        log = _write_log(tmp_path / "d.jsonl", [
+            _entry(action="acted", conviction=0.8, trade_id=1, ts="2026-01-05T15:00:00Z"),
+            _entry(action="acted", conviction=None, trade_id=2, ts="2026-01-12T15:00:00Z"),
+            _entry(action="passed", conviction=0.4, ts="2026-03-25T15:00:00Z"),  # not complete
+        ])
+        th = pd.DataFrame({
+            "trade_id": [1, 2],
+            "entry_price": [100.0, 110.0],
+            "exit_price": [120.0, None],          # trade 2 still open
+            "entry_ts": ["2026-01-05 15:00", "2026-01-12 15:00"],
+            "exit_ts": ["2026-01-25 15:00", None],
+        })
+        out = recommendation_tracking_report(
+            log, transactions_store=_FakeTradeStore({"AAPL": th}), horizon_days=30,
+            historical_store=_FakeHistoricalStore({"AAPL": bars}), _today=self.TODAY,
+        )
+        assert out["n_signals"] == 3 and out["n_acted"] == 2
+        assert out["n_completed"] == 2 and out["n_with_exit"] == 2
+        r0, r1, r2 = out["rows"]
+        # Model return: close at/before signal date vs at/before signal + 30d.
+        e0 = float(bars.loc[:"2026-01-05", "Close"].iloc[-1])
+        x0 = float(bars.loc[:"2026-02-04", "Close"].iloc[-1])
+        assert math.isclose(r0["model_return"], (x0 - e0) / e0)
+        assert math.isclose(r0["actual_return"], 0.20) and r0["days_held"] == 20
+        # Open trade: latest bar close is the surrogate exit; no days_held.
+        last = float(bars["Close"].iloc[-1])
+        assert math.isclose(r1["actual_return"], (last - 110.0) / 110.0)
+        assert r1["days_held"] is None and r1["conviction"] == 1.0
+        assert r2["completed"] is False and math.isnan(r2["model_return"])
+        e1 = float(bars.loc[:"2026-01-12", "Close"].iloc[-1])
+        x1 = float(bars.loc[:"2026-02-11", "Close"].iloc[-1])
+        m1 = (x1 - e1) / e1
+        exp_model = (0.8 * r0["model_return"] + 1.0 * m1) / 1.8
+        assert math.isclose(out["model_return_30d"], exp_model)
+        exp_op = np.mean([0.20, (last - 110.0) / 110.0])
+        assert math.isclose(out["operator_return_30d"], exp_op)
+        assert math.isclose(out["delta"], exp_op - exp_model)
+
+    def test_unknown_trade_store_error_and_no_store_stay_nan(self, tmp_path):
+        bars = self._bars()
+        log = _write_log(tmp_path / "d.jsonl", [
+            _entry(symbol="AAPL", action="acted", trade_id=99),
+            _entry(symbol="MSFT", action="acted", trade_id=1),
+        ])
+        th = pd.DataFrame({"trade_id": [1], "entry_price": [100.0], "exit_price": [110.0],
+                           "entry_ts": [None], "exit_ts": [None]})
+        out = recommendation_tracking_report(
+            log, transactions_store=_FakeTradeStore({"AAPL": th}, exc_for={"MSFT"}),
+            historical_store=_FakeHistoricalStore({"AAPL": bars, "MSFT": bars}),
+            _today=self.TODAY,
+        )
+        assert out["n_acted"] == 2 and out["n_with_exit"] == 0
+        assert all(math.isnan(r["actual_return"]) for r in out["rows"])
+        assert math.isnan(out["operator_return_30d"]) and math.isnan(out["delta"])
+        # No transactions store at all: acted, but nothing to join.
+        out2 = recommendation_tracking_report(
+            log, historical_store=_FakeHistoricalStore({"AAPL": bars}), _today=self.TODAY)
+        assert out2["n_acted"] == 2 and out2["n_with_exit"] == 0
+
+    def test_bulk_prewarm_failure_falls_back_per_symbol(self, tmp_path):
+        bars = self._bars()
+        log = _write_log(tmp_path / "d.jsonl", [_entry(symbol="AAPL"), _entry(symbol="ZZZ")])
+        hs = _FakeHistoricalStore({"AAPL": bars}, bulk_exc=RuntimeError("bulk down"),
+                                  missing_exc=True)
+        out = recommendation_tracking_report(log, historical_store=hs, _today=self.TODAY)
+        assert sorted(hs.single_calls) == ["AAPL", "ZZZ"]
+        aapl, zzz = out["rows"]
+        assert math.isfinite(aapl["model_return"])
+        assert math.isnan(zzz["model_entry_price"]) and math.isnan(zzz["model_return"])
+
+    def test_bad_timestamp_row_skipped_but_counted(self, tmp_path):
+        log = _write_log(tmp_path / "d.jsonl", [_entry(ts="not-a-time")])
+        out = recommendation_tracking_report(
+            log, historical_store=_FakeHistoricalStore({"AAPL": self._bars()}),
+            _today=self.TODAY)
+        assert out["n_signals"] == 1 and out["rows"] == []
+
+    def test_zero_total_conviction_gives_nan_model_return(self, tmp_path):
+        log = _write_log(tmp_path / "d.jsonl", [_entry(conviction=0.0)])
+        out = recommendation_tracking_report(
+            log, historical_store=_FakeHistoricalStore({"AAPL": self._bars()}),
+            _today=self.TODAY)
+        assert out["n_completed"] == 1
+        assert math.isfinite(out["rows"][0]["model_return"])
+        assert math.isnan(out["model_return_30d"])
+
+    def test_model_return_ignores_bars_after_horizon(self, tmp_path):
+        # Lookahead: bars after signal + horizon must not move the model return.
+        bars = self._bars()
+        log = _write_log(tmp_path / "d.jsonl", [_entry(ts="2026-01-05T15:00:00Z")])
+        kw = {"horizon_days": 10, "_today": self.TODAY}
+        base = recommendation_tracking_report(
+            log, historical_store=_FakeHistoricalStore({"AAPL": bars}), **kw)
+        mutated = bars.copy()
+        mutated.loc["2026-01-16":, "Close"] = 1e6
+        out = recommendation_tracking_report(
+            log, historical_store=_FakeHistoricalStore({"AAPL": mutated}), **kw)
+        assert out["rows"][0]["model_return"] == base["rows"][0]["model_return"]
+
+
+class TestMaybeFetchIntradayHoldPeriod:
+    class _Provider:
+        def __init__(self, df=None, exc=None):
+            self._df, self._exc = df, exc
+
+        def get_intraday_bars(self, symbol, lookback_days, interval):
+            if self._exc is not None:
+                raise self._exc
+            return self._df
+
+    ENTRY = pd.Timestamp("2026-03-02 15:00")
+    EXIT = pd.Timestamp("2026-03-02 18:00")
+
+    def _call(self, provider, symbol="AAPL"):
+        return EvaluationEngine._maybe_fetch_intraday_hold_period(
+            symbol, provider, self.ENTRY, self.EXIT)
+
+    def _hourly(self, tz=None):
+        idx = pd.date_range("2026-03-02 14:00", periods=7, freq="1h", tz=tz)
+        return pd.DataFrame({"High": 101.0, "Low": 99.0, "Close": 100.0}, index=idx)
+
+    def test_missing_symbol_or_provider(self):
+        assert self._call(self._Provider(self._hourly()), symbol=None) is None
+        assert self._call(None) is None
+
+    def test_flag_off_returns_none(self, monkeypatch):
+        from settings import settings
+        monkeypatch.setattr(settings, "EXCURSION_INTRADAY_ENABLED", False)
+        assert self._call(self._Provider(self._hourly())) is None
+
+    def test_flag_on_slices_naive_aware_and_string_indexes(self, monkeypatch):
+        from settings import settings
+        monkeypatch.setattr(settings, "EXCURSION_INTRADAY_ENABLED", True)
+        naive = self._call(self._Provider(self._hourly()))
+        assert len(naive) == 4 and naive.index[0] == self.ENTRY
+        aware = self._call(self._Provider(self._hourly(tz="UTC")))
+        assert len(aware) == 4 and aware.index.tz is None
+        as_str = self._hourly()
+        as_str.index = as_str.index.strftime("%Y-%m-%d %H:%M")
+        assert len(self._call(self._Provider(as_str))) == 4
+
+    @pytest.mark.parametrize("provider_df, exc", [
+        (None, None), (pd.DataFrame(), None), (None, RuntimeError("down")),
+    ])
+    def test_flag_on_degrades_to_none(self, monkeypatch, provider_df, exc):
+        from settings import settings
+        monkeypatch.setattr(settings, "EXCURSION_INTRADAY_ENABLED", True)
+        assert self._call(self._Provider(provider_df, exc)) is None
+
+    def test_flag_on_window_without_bars_is_none(self, monkeypatch):
+        from settings import settings
+        monkeypatch.setattr(settings, "EXCURSION_INTRADAY_ENABLED", True)
+        later = self._hourly()
+        later.index = later.index + pd.Timedelta(days=3)
+        assert self._call(self._Provider(later)) is None
+
+
+class _InjectedStore:
+    """Duck-typed TransactionsStore: only the batch read evaluate_portfolio uses."""
+
+    def __init__(self, histories):
+        self._h = histories
+
+    def get_trade_histories_batch(self, symbols):
+        return {s: self._h[s].copy() for s in symbols if s in self._h}
+
+
+class TestEvaluatePortfolioBranches:
+    def _hist(self):
+        idx = pd.date_range("2026-06-20", periods=5, freq="D")
+        return pd.DataFrame({"High": [101.0, 105.0, 110.0, 108.0, 104.0],
+                             "Low": [99.0, 98.0, 95.0, 97.0, 101.0],
+                             "Close": [100.0, 103.0, 107.0, 105.0, 103.0]}, index=idx)
+
+    def _trade_df(self, exit_ts="2026-06-24"):
+        return pd.DataFrame({"entry_ts": ["2026-06-20"], "exit_ts": [exit_ts],
+                             "entry_price": [100.0], "side": ["long"]})
+
+    def test_fetch_technical_raw_provider_and_attribution_and_covar(self):
+        class _Provider:
+            def __init__(self):
+                self.calls = []
+
+            def fetch_technical_raw(self, symbols):
+                self.calls.append(list(symbols))
+                return {"AAPL": hist}
+
+        hist = self._hist()
+        prov = _Provider()
+        df = pd.DataFrame({
+            "Symbol": ["AAPL", "MSFT"], "sector": ["Tech", "Energy"],
+            "position_size": [6000.0, 4000.0], "Price": [102.0, 50.0],
+            "VaR_95": [-0.04, -0.08], "Beta": [1.5, 0.5],
+            "Relative_Strength": [0.10, 0.02],
+        })
+        bench = pd.DataFrame({"sector": ["Tech", "Energy"], "weight": [0.5, 0.5],
+                              "return": [0.05, 0.01]})
+        out = EvaluationEngine().evaluate_portfolio(
+            df, bench, data_provider=prov,
+            transactions_store=_InjectedStore({"AAPL": self._trade_df()}),
+            account_equity=100_000.0,
+        )
+        assert prov.calls == [["AAPL", "MSFT"]]  # one batched pre-fetch
+        a, m = out.iloc[0], out.iloc[1]
+        assert math.isclose(a["MAE"], 0.05) and math.isclose(a["MFE"], 0.10)
+        assert math.isclose(a["Realized Slippage"],
+                            EvaluationEngine().calculate_realized_slippage(100.0, 102.0))
+        assert math.isnan(m["MAE"]) and math.isnan(m["Edge Ratio"])  # no trade history
+        # stop_loss_pct is derived from |VaR_95|.
+        assert list(out["stop_loss_pct"]) == [0.04, 0.08]
+        exp_heat = EvaluationEngine().calculate_portfolio_heat(
+            out, account_equity=100_000.0)
+        assert math.isclose(a["Portfolio_Heat"], exp_heat)
+        # Brinson-Fachler: Tech allocation = (0.6 - 0.5) * 0.05 (Brinson-Hood-
+        # Beebower form used by calculate_brinson_fachler's Series path).
+        bf = EvaluationEngine().calculate_brinson_fachler(
+            pd.Series({"Tech": 0.6, "Energy": 0.4}), bench.set_index("sector")["weight"],
+            pd.Series({"Tech": 0.10, "Energy": 0.02}), bench.set_index("sector")["return"])
+        assert math.isclose(a["BF_Allocation"], round(bf.loc["Tech", "BF_Allocation"], 4))
+        assert math.isclose(m["BF_Selection"], round(bf.loc["Energy", "BF_Selection"], 4))
+        exp_covar = EvaluationEngine().calculate_tail_dependency(-0.04, 1.5)
+        assert math.isclose(a["CoVaR Proxy"], exp_covar)
+
+    def test_prefetch_failure_leaves_excursions_nan(self):
+        class _Broken:
+            def fetch_technical_raw(self, symbols):
+                raise RuntimeError("vendor down")
+
+        df = pd.DataFrame({"Symbol": ["AAPL"], "position_size": [5000.0],
+                           "stop_loss_pct": [0.05]})
+        out = EvaluationEngine().evaluate_portfolio(
+            df, data_provider=_Broken(),
+            transactions_store=_InjectedStore({"AAPL": self._trade_df()}))
+        row = out.iloc[0]
+        assert math.isnan(row["MAE"]) and math.isnan(row["MFE"])
+        assert math.isnan(row["BF_Allocation"]) and math.isnan(row["CoVaR Proxy"])
+
+    def test_unsupported_provider_type_gives_nan(self):
+        df = pd.DataFrame({"Symbol": ["AAPL"], "position_size": [5000.0],
+                           "stop_loss_pct": [0.05]})
+        out = EvaluationEngine().evaluate_portfolio(
+            df, data_provider=object(),
+            transactions_store=_InjectedStore({"AAPL": self._trade_df()}))
+        assert math.isnan(out.iloc[0]["MAE"])
+
+    def test_open_trade_measured_through_now(self):
+        df = pd.DataFrame({"Symbol": ["AAPL"], "position_size": [5000.0],
+                           "stop_loss_pct": [0.05]})
+        out = EvaluationEngine().evaluate_portfolio(
+            df, data_provider={"AAPL": self._hist()},
+            transactions_store=_InjectedStore({"AAPL": self._trade_df(exit_ts=None)}))
+        assert math.isclose(out.iloc[0]["MFE"], 0.10)
+
+    def test_no_position_or_stop_columns_are_nan_not_invented(self):
+        df = pd.DataFrame({"Symbol": ["AAPL"]})
+        out = EvaluationEngine().evaluate_portfolio(df, transactions_store=_InjectedStore({}))
+        assert math.isnan(out.iloc[0]["position_size"])
+        assert math.isnan(out.iloc[0]["stop_loss_pct"])
+
+    def test_heat_breach_also_halts_pre_macro_action(self):
+        df = pd.DataFrame({"Symbol": ["AAPL"], "position_size": [50_000.0],
+                           "stop_loss_pct": [0.5], "Action Signal": ["BUY"],
+                           "Action_Signal_Pre_Macro": ["STRONG BUY"]})
+        out = EvaluationEngine().evaluate_portfolio(
+            df, transactions_store=_InjectedStore({}), account_equity=100_000.0)
+        assert out.iloc[0]["Action Signal"] == "AVOID (HEAT LIMIT)"
+        assert out.iloc[0]["Action_Signal_Pre_Macro"] == "AVOID (HEAT LIMIT)"
+
+    def test_broker_fallback_used_only_without_internal_history(self, monkeypatch):
+        from types import SimpleNamespace
+
+        import data.broker_fills_store as bfs
+        from settings import settings
+
+        class _FakeBroker:
+            def __init__(self, readonly=False):
+                pass
+
+            def closed_trades(self):
+                mk = lambda sym, px: SimpleNamespace(
+                    symbol=sym, entry_ts="2026-06-20", exit_ts="2026-06-24",
+                    entry_price=px, exit_price=px * 1.03, quantity=10.0)
+                return [mk("AAPL", 100.0), mk("AAPL", 999.0)]  # newest first
+
+        monkeypatch.setattr(settings, "EVAL_BROKER_TRADES_ENABLED", True)
+        monkeypatch.setattr(bfs, "BrokerFillsStore", _FakeBroker)
+        df = pd.DataFrame({"Symbol": ["AAPL"], "position_size": [5000.0],
+                           "stop_loss_pct": [0.05]})
+        out = _patched_ee().evaluate_portfolio(df, data_provider={"AAPL": self._hist()})
+        assert math.isclose(out.iloc[0]["MAE"], 0.05)  # newest broker trade (100.0)
+        assert math.isclose(out.iloc[0]["Edge Ratio"], 2.0)
+
+    def test_broker_fallback_failure_degrades_to_nan(self, monkeypatch):
+        import data.broker_fills_store as bfs
+        from settings import settings
+
+        class _Boom:
+            def __init__(self, readonly=False):
+                raise RuntimeError("fills db missing")
+
+        monkeypatch.setattr(settings, "EVAL_BROKER_TRADES_ENABLED", True)
+        monkeypatch.setattr(bfs, "BrokerFillsStore", _Boom)
+        df = pd.DataFrame({"Symbol": ["AAPL"], "position_size": [5000.0],
+                           "stop_loss_pct": [0.05]})
+        out = _patched_ee().evaluate_portfolio(df, data_provider={"AAPL": self._hist()})
+        assert math.isnan(out.iloc[0]["MAE"])

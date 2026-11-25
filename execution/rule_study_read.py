@@ -37,7 +37,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 
-from execution.rule_arm_voids import VOIDED_CLOSE_REASON, is_voided_entry
+from execution.rule_arm_voids import VOIDED_CLOSE_REASONS, is_rebase_voided, is_voided_entry
 from execution.rule_shadow import STOP_ATR_CLOSE_REASON, leg_returns
 from execution.rule_studies import KIND_ENTRY, RuleStudy
 
@@ -69,6 +69,22 @@ def _ts(value: Any) -> Optional[pd.Timestamp]:
     if pd.isna(t):
         return None
     return t.tz_localize("UTC") if t.tzinfo is None else t.tz_convert("UTC")
+
+
+def _parse_instant(value: Any) -> Optional[datetime]:
+    """An ISO-8601 instant as an aware-UTC ``datetime`` (naive = UTC), else
+    None. The capacity log writes ``recorded_at`` as ``datetime.isoformat()``,
+    so the stdlib parser reads every line a scalar ``pd.to_datetime`` would."""
+    if isinstance(value, datetime):
+        t = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            t = datetime.fromisoformat(value.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    return t.replace(tzinfo=timezone.utc) if t.tzinfo is None else t.astimezone(timezone.utc)
 
 
 def _et_date(value: Any) -> Optional[date]:
@@ -544,6 +560,7 @@ def profile_difference(study: RuleStudy, arm: str) -> str:
         ("max_runup_20d", "20d run-up cap"),
         ("regime_size_floor", "regime size floor"),
         ("regime_veto", "regime veto"),
+        ("earnings_blackout_days", "earnings blackout days"),
     ):
         if getattr(x, attr) != getattr(a, attr):
             parts.append(f"{label} {_v(getattr(a, attr))} -> {_v(getattr(x, attr))}")
@@ -558,6 +575,27 @@ def _leg_day(leg: Mapping[str, Any]) -> Optional[date]:
 def _weight(leg: Mapping[str, Any]) -> Optional[float]:
     w = _finite(leg.get("weight"))
     return w if (w is not None and w >= 0.0) else None
+
+
+def legs_from_start(legs: Optional[pd.DataFrame], study: RuleStudy) -> Optional[pd.DataFrame]:
+    """The study's legs without those entered before its start instant
+    (``rule_studies.study_starts_at``: a re-base cutoff inside the start
+    session, S3 amendment 8). Such legs were opened under the arms' earlier
+    definitions; they are never part of this study's read, its progress
+    counts or its agreement. A leg whose entry time cannot be parsed is kept
+    (its entry day decides, as before)."""
+    from execution.rule_studies import study_rebased_at
+
+    cut = study_rebased_at(study)
+    if cut is None or legs is None or legs.empty or "source_entry_ts" not in legs.columns:
+        return legs
+    mine = (legs["study_id"] == study.study_id).to_numpy()
+    if not mine.any():
+        return legs
+    ts = pd.to_datetime(legs["source_entry_ts"].to_numpy()[mine], utc=True, errors="coerce")
+    before = np.zeros(len(legs), dtype=bool)
+    before[mine] = np.asarray(~pd.isna(ts) & (ts < pd.Timestamp(cut)))
+    return legs[~before] if before.any() else legs
 
 
 def entry_day_legs(legs: pd.DataFrame, study: RuleStudy) -> Dict[str, Dict[date, List[Mapping[str, Any]]]]:
@@ -955,7 +993,8 @@ def _sizing_only_floor(study: RuleStudy, arm: str) -> Optional[float]:
     that floor (a scalar multiple of the control, like D and E), else None."""
     a, x = study.entry_profiles[study.control_arm], study.entry_profiles[arm]
     same = all(getattr(a, f) == getattr(x, f) for f in (
-        "max_new_entries_per_day", "max_positions_per_sector", "max_runup_20d", "regime_veto"))
+        "max_new_entries_per_day", "max_positions_per_sector", "max_runup_20d", "regime_veto",
+        "earnings_blackout_days"))
     return float(x.regime_size_floor) if same and x.regime_size_floor != a.regime_size_floor else None
 
 
@@ -1042,6 +1081,15 @@ def entry_agreement(
         df = decisions
         if "strategy_id" in df.columns:
             df = df[df["strategy_id"] == "main_pipeline"]
+        if "decided_at" in df.columns:
+            # A live decision before the study's start instant (a re-base
+            # cutoff inside the start session) has no arm-A leg by design.
+            from execution.rule_studies import study_rebased_at
+
+            cut = study_rebased_at(study)
+            if cut is not None:
+                dts = pd.to_datetime(df["decided_at"], utc=True, errors="coerce")
+                df = df[~(dts.notna() & (dts < pd.Timestamp(cut)))]
         df = df[df["outcome"] == "taken"]
         for sym, td in zip(df["symbol"], df["trading_date"]):
             if sym is None or td is None or pd.isna(td) or str(td)[:10] not in obs:
@@ -1095,6 +1143,7 @@ def _build_entry_core(
     weeks_elapsed_fn: Callable[[RuleStudy, date], float] = weeks_elapsed,
     lower_bound_fn: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
+    legs = legs_from_start(legs, study)
     by_arm_day = entry_day_legs(legs, study)
     leg_counts = _leg_counts(legs, study)
     weeks = weeks_elapsed_fn(study, today)
@@ -1110,6 +1159,7 @@ def _build_entry_core(
         "title": study.title,
         "doc_path": study.doc_path,
         "start_date": study.start_date.isoformat(),
+        **freeze_identity(study),
         "today_et": today.isoformat(),
         "arms": dict(study.arms),
         "control_arm": ctl,
@@ -1672,6 +1722,7 @@ def sleeve_legs_from_rows(
     entry_ts_by_key: Mapping[Tuple[str, str], Any],
     fees_by_key: Mapping[Tuple[str, str], Any],
     market_cap_by_key: Optional[Mapping[Tuple[str, str], Any]] = None,
+    sleeve_cash_by_key: Optional[Mapping[Tuple[str, str], Any]] = None,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """``{arm: [leg]}`` for each run arm's sleeve (``rulearm/<study>/<arm>``),
     in the shadow's leg shape: one leg per closed trade (its entry and exit
@@ -1713,6 +1764,7 @@ def sleeve_legs_from_rows(
                 "net_ret": (pnl / notional) if pnl is not None and notional and notional >= _DEGENERATE_STD else None,
                 "qty": qty,
                 "market_cap": _finite(r.get("market_cap")),
+                "sleeve_cash": _finite(r.get("sleeve_cash")),
                 "notional": notional,
                 "close_reason": r.get("close_reason"),
             })
@@ -1729,6 +1781,7 @@ def sleeve_legs_from_rows(
                 "net_ret": None,
                 "qty": qty,
                 "market_cap": _finite((market_cap_by_key or {}).get((sid, sym))),
+                "sleeve_cash": _finite((sleeve_cash_by_key or {}).get((sid, sym))),
                 SLEEVE_ENTRY_FEES_KEY: _finite(fees_by_key.get((sid, sym))),
                 "notional": (p0 * qty) if p0 is not None and qty is not None and qty > 0 else None,
             })
@@ -1764,11 +1817,23 @@ def _capacity_by_arm(study: RuleStudy, capacity: Iterable[Mapping[str, Any]],
     covered: Dict[str, set] = {a: set() for a in by_sid.values()}
     attempted: Dict[str, int] = {a: 0 for a in by_sid.values()}
     skip_rows: Dict[str, List[Tuple[str, str, int]]] = {a: [] for a in by_sid.values()}
+    from execution.rule_studies import study_rebased_at, study_starts_at
+
+    starts = study_starts_at(study)
+    start_day = starts.astimezone(_ET).date().isoformat()
+    rebased = study_rebased_at(study) is not None
     for rec in capacity:
         arm = by_sid.get(str(rec.get("strategy_id") or ""))
         day = str(rec.get("session_date") or "")[:10]
         if arm is None or day not in days:
             continue
+        if rebased and day == start_day:
+            # On the start session, only rows written at or after the start
+            # instant (a re-base cutoff): earlier cycles ran the old arms. An
+            # unreadable time there is not the study's (it cannot be placed).
+            at = _parse_instant(rec.get("recorded_at"))
+            if at is None or at < starts:
+                continue
         reason = str(rec.get("reason") or "unknown")
         if reason == CYCLE_RAN_REASON:
             n = _int_count(rec.get("attempted"))
@@ -1954,6 +2019,8 @@ def build_sleeve_read(
     block: Dict[str, Any] = {
         "kind": "sleeve_read",
         "study_id": study.study_id,
+        "start_date": study.start_date.isoformat(),
+        **freeze_identity(study),
         "note": SLEEVE_BLOCK_NOTE,
         "status": SLEEVE_STATUS_PROGRESS,
         "pending": None,
@@ -1985,6 +2052,8 @@ def build_sleeve_read(
         block["status"] = SLEEVE_STATUS_PENDING if frozen_shadow and block["pending"] else SLEEVE_STATUS_PROGRESS
         return block
 
+    # The beta prior reads the shadow legs: never the arms' pre-re-base ones.
+    shadow_legs = legs_from_start(shadow_legs, study)
     book_today = today
     if frozen_shadow:
         try:
@@ -2025,9 +2094,15 @@ def build_sleeve_read(
     voided = (None if voided_entries is None else
               {(str(v[0]), str(v[1]), str(v[2]).upper(), str(v[3])[:10]) for v in voided_entries})
 
+    from execution.rule_studies import study_rebased_at
+
+    rebased_at = study_rebased_at(study)
+
     def _is_voided(arm: str, leg: Mapping[str, Any], sym: str, day: Optional[date]) -> bool:
-        if str(leg.get("close_reason") or "") == VOIDED_CLOSE_REASON:
+        if str(leg.get("close_reason") or "") in VOIDED_CLOSE_REASONS:
             return True  # the voided entry's sell: its closed trade
+        if is_rebase_voided(rebased_at, day, entry_ts=leg.get("source_entry_ts")):
+            return True  # entered under the arms before the study's re-base
         if voided is None:
             # The entry time, so a later same-session re-buy is never voided.
             return is_voided_entry(study.study_id, arm, sym, day, entry_ts=leg.get("source_entry_ts"))
@@ -2044,7 +2119,13 @@ def build_sleeve_read(
                 n_voided[arm] += 1  # not a sleeve-read leg at all
                 continue
             n = _finite(leg.get("notional"))
-            wleg = dict(leg, weight=(n / cash) if n is not None and n >= 0 else None)
+            # The cash the sleeve had when the leg was entered (its entry
+            # snapshot), so a mid-study change of RULE_ARM_SLEEVE_CASH never
+            # rescales past legs; the current cash for a leg without one.
+            leg_cash = _finite(leg.get("sleeve_cash"))
+            if leg_cash is None or leg_cash <= 0:
+                leg_cash = cash
+            wleg = dict(leg, weight=(n / leg_cash) if n is not None and n >= 0 else None)
             if day is None:
                 untimed[arm].append(wleg)
                 continue
@@ -2330,8 +2411,22 @@ def freeze_or_load_sleeve_read(study: RuleStudy, block: Dict[str, Any],
             out["status"] = SLEEVE_STATUS_PENDING
             out["frozen_read_error"] = f"{path}: {exc}"
             return out
-        frozen["frozen_read_path"] = str(path)
-        return frozen
+        stale = _sleeve_frozen_is_stale(study, frozen) if isinstance(frozen, dict) else "unreadable"
+        if stale is None:
+            frozen["frozen_read_path"] = str(path)
+            return frozen
+        # Frozen for an older definition of the study (a re-base, changed
+        # profiles): keep it for audit, then rebuild like the shadow read.
+        try:
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            os.replace(path, path.with_name(f"{path.stem}.stale-{stamp}{path.suffix}"))
+        except FileNotFoundError:
+            pass  # a concurrent run already retired it
+        except Exception as exc:  # noqa: BLE001 -- reported; never replaced
+            out = _hide_sleeve_verdicts(block)
+            out["status"] = SLEEVE_STATUS_PENDING
+            out["frozen_read_error"] = f"{path}: stale frozen sleeve read ({stale} changed) could not be retired: {exc}"
+            return out
     if not block.get("shadow_frozen") or block.get("pending") or block.get("arms") is None:
         return block
     rec = dict(block, status=SLEEVE_STATUS_FROZEN)
@@ -2426,6 +2521,7 @@ def build_report(
         "title": study.title,
         "doc_path": study.doc_path,
         "start_date": study.start_date.isoformat(),
+        **freeze_identity(study),
         "today_et": today.isoformat(),
         "arms": dict(study.arms),
         "control_arm": study.control_arm,
@@ -2611,8 +2707,27 @@ def _snapshot_market_cap(raw: Any) -> Optional[float]:
     return mc if mc is not None and mc > 0 else None
 
 
+def _snapshot_sleeve_cash(raw: Any) -> Optional[float]:
+    """The sleeve cash the runner recorded at entry (``key_indicators_json
+    ["sleeve_cash"]``); None when absent or not a positive number."""
+    try:
+        ind = json.loads(raw) if raw else None
+    except (TypeError, ValueError):
+        return None
+    c = _finite(ind.get("sleeve_cash")) if isinstance(ind, dict) else None
+    return c if c is not None and c > 0 else None
+
+
 def _sleeve_market_caps(store: Any, ids: List[str], snapshot_ids: Iterable[Any]
                         ) -> Tuple[Dict[str, Optional[float]], Dict[Tuple[str, str], Optional[float]]]:
+    """:func:`_sleeve_snapshot_fields` without the sleeve cash."""
+    by_snap, by_key, _c1, _c2 = _sleeve_snapshot_fields(store, ids, snapshot_ids)
+    return by_snap, by_key
+
+
+def _sleeve_snapshot_fields(store: Any, ids: List[str], snapshot_ids: Iterable[Any]
+                            ) -> Tuple[Dict[str, Optional[float]], Dict[Tuple[str, str], Optional[float]],
+                                       Dict[str, Optional[float]], Dict[Tuple[str, str], Optional[float]]]:
     """``({snapshot_id: market cap}, {(strategy_id, SYMBOL): market cap})``
     from the entry snapshots of the given closed trades and of the open
     sleeve positions (database only). A DB without the snapshot table gives
@@ -2624,15 +2739,18 @@ def _sleeve_market_caps(store: Any, ids: List[str], snapshot_ids: Iterable[Any]
 
     insp = sa_inspect(store.engine)
     if not insp.has_table("paper_entry_snapshots"):
-        return {}, {}
+        return {}, {}, {}, {}
     snaps = sorted({str(x) for x in snapshot_ids if x})
     by_snap: Dict[str, Optional[float]] = {}
     by_key: Dict[Tuple[str, str], Optional[float]] = {}
+    cash_snap: Dict[str, Optional[float]] = {}
+    cash_key: Dict[Tuple[str, str], Optional[float]] = {}
     with session_scope(store.Session) as session:
         for i in range(0, len(snaps), 500):
             for sid_, raw in (session.query(PaperEntrySnapshot.snapshot_id, PaperEntrySnapshot.key_indicators_json)
                               .filter(PaperEntrySnapshot.snapshot_id.in_(snaps[i:i + 500])).all()):
                 by_snap[str(sid_)] = _snapshot_market_cap(raw)
+                cash_snap[str(sid_)] = _snapshot_sleeve_cash(raw)
         if ids and insp.has_table("paper_positions"):
             rows = (session.query(PaperPosition.strategy_id, PaperPosition.symbol,
                                   PaperEntrySnapshot.key_indicators_json)
@@ -2641,7 +2759,8 @@ def _sleeve_market_caps(store: Any, ids: List[str], snapshot_ids: Iterable[Any]
             for sid_, sym, raw in rows:
                 if sid_ and sym:
                     by_key[(str(sid_), str(sym).upper())] = _snapshot_market_cap(raw)
-    return by_snap, by_key
+                    cash_key[(str(sid_), str(sym).upper())] = _snapshot_sleeve_cash(raw)
+    return by_snap, by_key, cash_snap, cash_key
 
 
 def sleeve_strategy_ids(study: RuleStudy) -> List[str]:
@@ -2670,9 +2789,11 @@ def _load_sleeve_legs(
         entry_ts = store.open_position_entry_ts_by_strategy(ids)
         fees = _open_entry_fees(store, ids)
         mine = [r for r in closed_rows if str(r.get("strategy_id") or "") in id_set]
-        by_snap, caps = _sleeve_market_caps(store, ids, (r.get("entry_snapshot_id") for r in mine))
-        rows = [dict(r, market_cap=by_snap.get(str(r.get("entry_snapshot_id") or ""))) for r in mine]
-        return sleeve_legs_from_rows(study, rows, opens, entry_ts, fees, caps), None
+        by_snap, caps, cash_snap, cash_key = _sleeve_snapshot_fields(
+            store, ids, (r.get("entry_snapshot_id") for r in mine))
+        rows = [dict(r, market_cap=by_snap.get(str(r.get("entry_snapshot_id") or "")),
+                     sleeve_cash=cash_snap.get(str(r.get("entry_snapshot_id") or ""))) for r in mine]
+        return sleeve_legs_from_rows(study, rows, opens, entry_ts, fees, caps, cash_key), None
     except Exception as exc:  # noqa: BLE001 -- the sleeve read pends; never the shadow read
         logger.warning("rule study: sleeve positions unreadable: %s", exc)
         return None, f"sleeve positions unreadable: {type(exc).__name__}: {exc}"
@@ -2756,10 +2877,16 @@ def _load_observed_sessions(store: Any, study: RuleStudy) -> Tuple[Optional[set]
     fn = getattr(store, "observed_sessions", None) if store is not None else None
     if not callable(fn):
         return None, "RuleShadowStore.observed_sessions is not available", False
+    from execution.rule_studies import study_rebased_at, study_starts_at
+
+    rebased = study_rebased_at(study) is not None
     try:
         # strict=True: a DB error must raise (DATA UNAVAILABLE), never come
-        # back as an empty set that reads as "no sessions observed".
-        got = fn(study.study_id, strict=True)
+        # back as an empty set that reads as "no sessions observed". A
+        # re-based study counts only runs at or after its cutoff: a session
+        # observed only by the old arms' cycles is not observed.
+        got = (fn(study.study_id, strict=True, since=study_starts_at(study)) if rebased
+               else fn(study.study_id, strict=True))
     except Exception as exc:  # noqa: BLE001 -- reported; never frozen
         return None, f"observed sessions unreadable: {type(exc).__name__}: {exc}", True
     if got is None:
@@ -2851,6 +2978,59 @@ def read_pending_reason(rep: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
+def freeze_identity(study: RuleStudy) -> Dict[str, Any]:
+    """The registry facts a frozen read is only valid for, embedded in every
+    report: ``rebased_at`` (ISO-8601 UTC string, or None for a study with no
+    re-base) and ``entry_profiles`` (``{arm_id: EntryArmProfile as a plain
+    dict}``; ``{}`` for a study without them). :func:`freeze_or_load_read`
+    treats a stored file whose ``start_date``, ``arms``, ``rebased_at`` or
+    ``entry_profiles`` differ from these as stale."""
+    import dataclasses
+
+    from execution.rule_studies import study_rebased_at
+
+    cut = study_rebased_at(study)
+    return {
+        "rebased_at": cut.isoformat() if cut is not None else None,
+        "entry_profiles": {str(a): dataclasses.asdict(p) for a, p in study.entry_profiles.items()},
+    }
+
+
+def _frozen_is_stale(study: RuleStudy, frozen: Mapping[str, Any]) -> Optional[str]:
+    """Why a stored frozen read no longer matches the registry (a re-base, a
+    changed arm or profile), else None. A legacy file without ``rebased_at``
+    counts as ``rebased_at=None``; one without ``entry_profiles`` is not
+    judged on them (it predates the key)."""
+    ident = freeze_identity(study)
+    if frozen.get("start_date") != study.start_date.isoformat():
+        return "start_date"
+    try:
+        if json.loads(json.dumps(frozen.get("arms"))) != json.loads(json.dumps(dict(study.arms))):
+            return "arms"
+    except (TypeError, ValueError):
+        return "arms"
+    if frozen.get("rebased_at") != ident["rebased_at"]:
+        return "rebased_at"
+    if "entry_profiles" in frozen and frozen.get("entry_profiles") != ident["entry_profiles"]:
+        return "entry_profiles"
+    return None
+
+
+def _sleeve_frozen_is_stale(study: RuleStudy, frozen: Mapping[str, Any]) -> Optional[str]:
+    """:func:`_frozen_is_stale` for a frozen sleeve read (whose ``arms`` holds
+    per-arm results, not the registry's arms): ``start_date`` (when stored),
+    ``rebased_at`` (a file without it counts as None) and ``entry_profiles``
+    (when stored)."""
+    ident = freeze_identity(study)
+    if "start_date" in frozen and frozen.get("start_date") != study.start_date.isoformat():
+        return "start_date"
+    if frozen.get("rebased_at") != ident["rebased_at"]:
+        return "rebased_at"
+    if "entry_profiles" in frozen and frozen.get("entry_profiles") != ident["entry_profiles"]:
+        return "entry_profiles"
+    return None
+
+
 def freeze_or_load_read(
     study: RuleStudy, rep: Dict[str, Any], path: Optional[Path] = None,
     *, data_unavailable: Optional[str] = None,
@@ -2873,9 +3053,23 @@ def freeze_or_load_read(
             out["results"], out["recommended_arm"] = None, None
             out["frozen_read_error"] = f"{path}: {exc}"
             return out
-        frozen.pop("sleeves", None)  # the shadow read never carries the sleeve read
-        frozen["frozen_read_path"] = str(path)
-        return frozen
+        stale = _frozen_is_stale(study, frozen) if isinstance(frozen, dict) else "unreadable"
+        if stale is None:
+            frozen.pop("sleeves", None)  # the shadow read never carries the sleeve read
+            frozen["frozen_read_path"] = str(path)
+            return frozen
+        # The registry moved on (a re-base, changed arms): that read answers
+        # an older study. Keep it for audit, then rebuild from the new one.
+        try:
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            os.replace(path, path.with_name(f"{path.stem}.stale-{stamp}{path.suffix}"))
+        except FileNotFoundError:
+            pass  # a concurrent run already retired it
+        except Exception as exc:  # noqa: BLE001
+            out = dict(rep)
+            out["results"], out["recommended_arm"] = None, None
+            out["frozen_read_error"] = f"{path}: stale frozen read ({stale} changed) could not be retired: {exc}"
+            return out
     if data_unavailable:
         out = dict(rep)
         out["results"], out["recommended_arm"] = None, None

@@ -55,7 +55,6 @@ import { ModelHealthPanel } from "../components/ModelHealthPanel";
 // Layouts defined via CSS directly now
 
 export function AgenticTrading() {
-  const { mode } = useExecutionMode();
   const status = useApi<AgenticStatus>(() => api.getAgenticStatus(), []);
   const brokerageStatus = useApi<BrokerageStatus>(() => api.getBrokerageStatus(), []);
 
@@ -70,6 +69,8 @@ export function AgenticTrading() {
 
   const [refreshToken, setRefreshToken] = useState(0);
   const [showAuthModal, setShowAuthModal] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [disconnectError, setDisconnectError] = useState<string | null>(null);
   // Persisted (not just component state) so the operator's last-viewed
   // ladder ticker survives a reload -- a non-sensitive UI preference, the
   // exact case usePersistedState documents itself for.
@@ -144,11 +145,6 @@ export function AgenticTrading() {
               label={brokerageStatus.data?.connected ? "Robinhood Connected" : "Robinhood Disconnected"}
               tone={brokerageStatus.data?.connected ? "growth" : "caution"}
             />
-            <Chip
-              label={`Broker: ${mode}`}
-              title="In-app paper broker execution mode (ADVISORY_ONLY / PAPER_TRADING). Separate from the Robinhood queue mode."
-              tone={mode === "LIVE" ? "decline" : mode === "PAPER" ? "caution" : "muted"}
-            />
           </div>
           <p style={{ color: theme.textSecondary, marginTop: "var(--s-1)", marginBottom: 0 }}>
             What the agent is doing, what it's found, and the gated controls that drive it.
@@ -167,20 +163,21 @@ export function AgenticTrading() {
             variant="neutral"
             onClick={refreshAll}
             pending={isRefreshingData}
-            title="Log in to Robinhood again (a device-approval push to your phone) to pull a fresh account snapshot, then reload."
+            title="Starts a new Robinhood login: sends a device-approval push to your phone, and once you approve it pulls a fresh account snapshot and reloads this screen."
           >
-            {isRefreshingData ? "Refreshing Data…" : "Refresh Data 🔄"}
+            {isRefreshingData ? "Waiting for phone approval…" : "Re-login to Robinhood (phone push)"}
           </Button>
 
           {brokerageStatus.data?.connected ? (
             <Button
               variant="neutral"
               onClick={async () => {
+                setDisconnectError(null);
                 try {
                   await api.disconnectBrokerage();
                   brokerageStatus.reload();
                 } catch (e) {
-                  console.error("Failed to disconnect:", e);
+                  setDisconnectError(e instanceof Error ? e.message : "Could not disconnect Robinhood.");
                 }
               }}
               style={{ color: theme.decline, borderColor: theme.decline }}
@@ -210,9 +207,16 @@ export function AgenticTrading() {
         </Notice>
       )}
 
+      {disconnectError && (
+        <Notice variant="warn" style={{ marginBottom: "var(--s-3)" }}>
+          <span>⚠️</span>
+          <span>Failed to disconnect Robinhood: {disconnectError}</span>
+        </Notice>
+      )}
+
       {status.stale && <StaleDataNotice cachedAt={status.cachedAt} onRetry={status.reload} />}
-      {status.loading && <Loading lines={3} />}
-      {!status.loading && status.error && (
+      {status.loading && !status.data && <Loading lines={3} />}
+      {status.error && !status.data && (
         <ErrorState message={status.error} status={status.status} onRetry={status.reload} />
       )}
       
@@ -226,33 +230,15 @@ export function AgenticTrading() {
               grid-template-rows: auto;
               align-items: start;
             }
-            .dashboard-layout > [data-grid-area="agent_status"] { grid-column: span 12; }
-            .dashboard-layout > [data-grid-area="discovery"] { grid-column: span 12; }
-            .dashboard-layout > [data-grid-area="execution"] { grid-column: span 12; }
-            .dashboard-layout > [data-grid-area="approvals"] { grid-column: span 12; }
-            .dashboard-layout > [data-grid-area="holdings"] { grid-column: span 12; }
-            .dashboard-layout > [data-grid-area="advanced_visuals"] { grid-column: span 12; }
-            .dashboard-layout > [data-grid-area="rlhf"] { grid-column: span 12; }
-            .dashboard-layout > [data-grid-area="decision"] { grid-column: span 6; }
-            .dashboard-layout > [data-grid-area="controls"] { grid-column: span 6; }
+            .dashboard-layout > [data-grid-area] { grid-column: span 12; }
           }
         `}</style>
 
           {/* Agent Status */}
           <div data-grid-area="agent_status" style={{ display: "flex", flexDirection: "column", height: "100%" }}>
-            {!status.loading && !status.error && status.data && (
+            {!status.error && status.data && (
               <AgentStatusHeader data={status.data} onRefreshAll={refreshAll} />
             )}
-          </div>
-
-          {/* Discovery */}
-          <div data-grid-area="discovery" style={{ display: "flex", flexDirection: "column", height: "100%" }}>
-            <DiscoverySection refreshToken={refreshToken} />
-          </div>
-
-          {/* Execution Queue */}
-          <div id="execution-queue" data-grid-area="execution" style={{ display: "flex", flexDirection: "column", height: "100%" }}>
-            <ExecutionQueueSection />
           </div>
 
           {/* Pending approvals (four-agent cycle; read-only, approve in the Robinhood app) */}
@@ -260,59 +246,19 @@ export function AgenticTrading() {
             <PendingApprovalsSection refreshToken={refreshToken} />
           </div>
 
+          {/* Execution Queue */}
+          <div id="execution-queue" data-grid-area="execution" style={{ display: "flex", flexDirection: "column", height: "100%" }}>
+            <ExecutionQueueSection refreshToken={refreshToken} />
+          </div>
+
+          {/* Controls */}
+          <div data-grid-area="controls" style={{ display: "flex", flexDirection: "column", height: "100%" }}>
+            <ControlsSection status={status.data} onChanged={status.reload} />
+          </div>
           {/* Agentic holdings file (GET /agentic/holdings): age, stale badge,
               whether the daemon still reads it, skipped rows greyed out */}
           <div id="agentic-holdings" data-grid-area="holdings" style={{ display: "flex", flexDirection: "column", height: "100%" }}>
             <AgenticHoldingsSection refreshToken={refreshToken} />
-          </div>
-
-          {/* Advanced Quantitative Visualizations Section */}
-          <div data-grid-area="advanced_visuals" className="card card-pad" style={{ display: "flex", flexDirection: "column", height: "100%" }}>
-            <div style={{ marginBottom: 'var(--s-2)', paddingBottom: 'var(--s-1)', borderBottom: `1px solid ${theme.border}` }}>
-              <h2 style={{ fontSize: "var(--t-title)", margin: 0 }}>Advanced Quantitative Visualizations</h2>
-            </div>
-            <div
-              style={{
-                flex: 1,
-                display: "grid",
-                gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))",
-                gap: "var(--s-4)",
-                overflowY: "auto",
-                minHeight: 0
-              }}
-            >
-              <div style={{ display: "flex", flexDirection: "column", gap: "var(--s-2)" }}>
-                <div style={{ display: "flex", alignItems: "center", gap: "var(--s-2)", marginBottom: "var(--s-2)" }}>
-                  <label htmlFor="ladder-ticker-input" style={{ fontSize: "var(--t-caption)", fontWeight: 600, color: theme.textSecondary }}>
-                    Ladder Ticker:
-                  </label>
-                  <input
-                    id="ladder-ticker-input"
-                    data-testid="ladder-ticker-input"
-                    type="text"
-                    value={ladderSymbol}
-                    onChange={(e) => setLadderSymbol(e.target.value.toUpperCase())}
-                    style={{
-                      background: theme.surface2,
-                      color: theme.textPrimary,
-                      border: `1px solid ${theme.border}`,
-                      borderRadius: "var(--r-sm)",
-                      padding: "4px 8px",
-                      width: "80px",
-                      fontSize: "var(--t-caption)",
-                      fontWeight: 600,
-                    }}
-                  />
-                </div>
-                <ActiveTraderLadder symbol={debouncedLadderSymbol} />
-              </div>
-              <ModelHealthPanel />
-            </div>
-          </div>
-
-          {/* RLHF Review Queue */}
-          <div data-grid-area="rlhf" style={{ display: "flex", flexDirection: "column", height: "100%" }}>
-            <RlhfReviewQueue refreshToken={refreshToken} />
           </div>
 
           {/* Decision Journal */}
@@ -320,10 +266,68 @@ export function AgenticTrading() {
             <DecisionJournalSection refreshToken={refreshToken} />
           </div>
 
-          {/* Controls */}
-          <div data-grid-area="controls" style={{ display: "flex", flexDirection: "column", height: "100%" }}>
-            <ControlsSection status={status.data} onChanged={status.reload} />
+          {/* Discovery */}
+          <div data-grid-area="discovery" style={{ display: "flex", flexDirection: "column", height: "100%" }}>
+            <DiscoverySection refreshToken={refreshToken} />
           </div>
+
+          {/* RLHF Review Queue */}
+          <div data-grid-area="rlhf" style={{ display: "flex", flexDirection: "column", height: "100%" }}>
+            <RlhfReviewQueue refreshToken={refreshToken} />
+          </div>
+
+          {/* Advanced visualizations: collapsed by default so the demo ladder's
+              WebSocket + REST calls don't run on page load. */}
+          <div data-grid-area="advanced_visuals" className="card card-pad" style={{ display: "flex", flexDirection: "column" }}>
+            <button
+              type="button"
+              data-testid="advanced-visuals-toggle"
+              aria-expanded={showAdvanced}
+              onClick={() => setShowAdvanced((v) => !v)}
+              className="btn btn-neutral"
+              style={{ alignSelf: "flex-start" }}
+            >
+              {showAdvanced ? "▼" : "▶"} Advanced visualizations (demo ladder)
+            </button>
+            {showAdvanced && (
+              <div
+                style={{
+                  marginTop: "var(--s-3)",
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))",
+                  gap: "var(--s-4)",
+                }}
+              >
+                <div style={{ display: "flex", flexDirection: "column", gap: "var(--s-2)" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: "var(--s-2)", marginBottom: "var(--s-2)" }}>
+                    <label htmlFor="ladder-ticker-input" style={{ fontSize: "var(--t-caption)", fontWeight: 600, color: theme.textSecondary }}>
+                      Ladder Ticker:
+                    </label>
+                    <input
+                      id="ladder-ticker-input"
+                      data-testid="ladder-ticker-input"
+                      type="text"
+                      value={ladderSymbol}
+                      onChange={(e) => setLadderSymbol(e.target.value.toUpperCase())}
+                      style={{
+                        background: theme.surface2,
+                        color: theme.textPrimary,
+                        border: `1px solid ${theme.border}`,
+                        borderRadius: "var(--r-sm)",
+                        padding: "4px 8px",
+                        width: "80px",
+                        fontSize: "var(--t-caption)",
+                        fontWeight: 600,
+                      }}
+                    />
+                  </div>
+                  <ActiveTraderLadder symbol={debouncedLadderSymbol} />
+                </div>
+                <ModelHealthPanel symbol={debouncedLadderSymbol} />
+              </div>
+            )}
+          </div>
+
       </div>
 
       {showAuthModal && (
@@ -426,8 +430,12 @@ function AgentStatusHeader({
         />
       </div>
       <div style={{ marginTop: "var(--s-3)" }}>
-        <Button variant="neutral" onClick={onRefreshAll}>
-          Refresh all
+        <Button
+          variant="neutral"
+          onClick={onRefreshAll}
+          title="Starts a new Robinhood login: sends a device-approval push to your phone, then reloads every card on this screen once the login finishes."
+        >
+          Re-login & refresh all (phone push)
         </Button>
       </div>
     </SectionCard>
@@ -554,11 +562,11 @@ function DiscoverySection({ refreshToken }: { refreshToken: number }) {
       sub="Symbols surfaced by a Robinhood broker scan, cross-referenced against the platform's own advisory engine — run via the agentic-discovery skill in Claude Code, not automatically."
     >
       {discovery.stale && <StaleDataNotice cachedAt={discovery.cachedAt} onRetry={discovery.reload} />}
-      {discovery.loading && <Loading lines={2} />}
-      {!discovery.loading && discovery.error && (
+      {discovery.loading && !discovery.data && <Loading lines={2} />}
+      {discovery.error && !discovery.data && (
         <ErrorState message={discovery.error} status={discovery.status} onRetry={discovery.reload} />
       )}
-      {!discovery.loading && !discovery.error && discovery.data && (
+      {!discovery.error && discovery.data && (
         <>
           {/* Candidate-list freshness (backlog finding #5): the whole file is
               a single overwrite snapshot (pilots/discovery.py +
@@ -913,14 +921,14 @@ function DecisionJournalSection({ refreshToken }: { refreshToken: number }) {
 
   return (
     <SectionCard title="Decision journal" sub="What you've actually done about recent recommendations, most recent first.">
-      {decisions.loading && <Loading lines={2} />}
-      {!decisions.loading && decisions.error && (
+      {decisions.loading && !decisions.data && <Loading lines={2} />}
+      {decisions.error && !decisions.data && (
         <ErrorState message={decisions.error} status={decisions.status} onRetry={decisions.reload} />
       )}
       {!decisions.loading && !decisions.error && (!decisions.data || decisions.data.length === 0) && (
         <EmptyState title="No decisions logged yet" hint="Log a decision from a symbol's detail page." />
       )}
-      {!decisions.loading && !decisions.error && decisions.data && decisions.data.length > 0 && (
+      {!decisions.error && decisions.data && decisions.data.length > 0 && (
         <div className="list">
           {decisions.data.map((d, i) => {
             const label = (

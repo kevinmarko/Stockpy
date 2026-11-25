@@ -50,19 +50,20 @@ SECTOR = "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR"
 def env(monkeypatch, tmp_path):
     # A rollback deletes the override and the daemon's refresh restores the
     # .env/default baseline; the reverted-behaviour checks assume that
-    # baseline is the shipped 2.5 stop / sector cap 2.
+    # baseline is the shipped 2.5 stop / sector cap 0 (off, since S3
+    # amendment 8, 2026-11-25).
     from settings import Settings
 
     fresh = Settings()
     if (abs(float(fresh.PAPER_PIPELINE_ATR_STOP_MULTIPLE) - 2.5) > 1e-9
-            or int(fresh.PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR) != 2):
+            or int(fresh.PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR) != 0):
         pytest.skip("a local .env overrides the ATR stop or the sector cap baseline")
     out = tmp_path / "output"
     (out / "rule_studies").mkdir(parents=True)
     monkeypatch.setattr(settings, "OUTPUT_DIR", out)
     monkeypatch.setenv(runtime_flags.PATH_OVERRIDE_ENV_VAR, str(tmp_path / "runtime_flags.json"))
     for k, v in {
-        ATR: 2.5, SECTOR: 2, "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY": 0,
+        ATR: 2.5, SECTOR: 0, "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY": 0,
         "PAPER_PIPELINE_MAX_RUNUP_20D": 0.0, "PAPER_PIPELINE_SKIP_REGIME_GATES": True,
         "HMM_REGIME_GATE_MODE": "size_down", "ENTRY_DECISION_LOG_ENABLED": True,
         "MACRO_REGIME_GATE_ENABLED": False,
@@ -73,6 +74,15 @@ def env(monkeypatch, tmp_path):
     # The frozen reads are dated R.TODAY (S2) and R.ENT_TODAY (S3); run "today"
     # on the later one so neither is future-dated nor past the 30-session expiry.
     monkeypatch.setattr(rsp, "_today_et", lambda: R.ENT_TODAY)
+    # The fake S3 ledger's reads are built without the re-base instant
+    # (R.ENT: rebased_at=None); register S3 the same way, or promotion would
+    # rightly refuse them as frozen for another definition of the study.
+    import dataclasses
+
+    import execution.rule_studies as rs
+
+    monkeypatch.setattr(rs, "RULE_STUDIES", tuple(
+        dataclasses.replace(s, rebased_at=None) if s.study_id == S3 else s for s in rs.RULE_STUDIES))
     import alerting
 
     monkeypatch.setattr(alerting, "notify", lambda *a, **k: True)
@@ -82,7 +92,10 @@ def env(monkeypatch, tmp_path):
 def _freeze_settled(study_id):
     """A frozen read with no ADOPT arm: the study is settled, nothing to adopt."""
     p = settings.OUTPUT_DIR / "rule_studies" / f"{study_id}_read.json"
-    p.write_text(json.dumps({"study_id": study_id, "recommended_arm": None, "results": {"B": {"verdict": "KEEP"}}}))
+    st = get_study(study_id)
+    ident = {"start_date": st.start_date.isoformat(), "arms": dict(st.arms), **rr.freeze_identity(st)}
+    p.write_text(json.dumps({**ident, "study_id": study_id, "recommended_arm": None,
+                             "results": {"B": {"verdict": "KEEP"}}}))
 
 
 def _freeze_real_s2():
@@ -147,20 +160,20 @@ def test_s2_adoption_tightens_the_stop_after_the_daemon_refresh(monkeypatch):
     assert _stop_orders(monkeypatch) == [("STP", OrderSide.SELL, 12.0)]
 
 
-def test_s3_sector_cap_off_admits_a_third_same_sector_buy(monkeypatch):
+def test_s3_sector_cap_2_skips_a_third_same_sector_buy(monkeypatch):
     _freeze_settled(S2)
     _freeze_real_s3()
     daemon = Daemon()
     res = rsp.run_study(get_study(S3))
-    assert (res.status, res.key, res.value_after) == ("applied", SECTOR, 0), res.reason
-    assert _store() == {SECTOR: 0}
+    assert (res.status, res.key, res.value_after) == ("applied", SECTOR, 2), res.reason
+    assert _store() == {SECTOR: 2}
 
-    monkeypatch.setattr(settings, SECTOR, 2)
-    assert _tech_buy_symbols(monkeypatch) == ["T1", "T2"]  # T3 skipped by the cap of 2
+    monkeypatch.setattr(settings, SECTOR, 0)  # this process has not refreshed yet
+    assert _tech_buy_symbols(monkeypatch) == ["T1", "T2", "T3"]
 
     daemon.wake()
-    assert settings.PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR == 0
-    assert _tech_buy_symbols(monkeypatch) == ["T1", "T2", "T3"]
+    assert settings.PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR == 2
+    assert _tech_buy_symbols(monkeypatch) == ["T1", "T2"]  # T3 skipped by the cap of 2
 
 
 def test_rollback_reverts_the_stop_after_the_next_refresh(monkeypatch):
@@ -186,16 +199,16 @@ def test_rollback_reverts_the_sector_cap_after_the_next_refresh(monkeypatch):
     _freeze_real_s3()
     daemon = Daemon()
     pid = rsp.run_study(get_study(S3)).promotion_id
-    monkeypatch.setattr(settings, SECTOR, 2)
+    monkeypatch.setattr(settings, SECTOR, 0)
     daemon.wake()
-    assert _tech_buy_symbols(monkeypatch) == ["T1", "T2", "T3"]
+    assert _tech_buy_symbols(monkeypatch) == ["T1", "T2"]
 
     assert rsp.rollback(pid).status == "rolled_back"
     assert SECTOR not in _store()
-    monkeypatch.setattr(settings, SECTOR, 0)
+    monkeypatch.setattr(settings, SECTOR, 2)
     daemon.wake()
-    assert settings.PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR == 2
-    assert _tech_buy_symbols(monkeypatch) == ["T1", "T2"]
+    assert settings.PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR == 0
+    assert _tech_buy_symbols(monkeypatch) == ["T1", "T2", "T3"]
 
 
 def test_kill_flag_off_writes_nothing_and_behaviour_is_unchanged(monkeypatch):

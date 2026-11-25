@@ -62,6 +62,7 @@ import math
 import os
 import tempfile
 import threading
+import time as _time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
@@ -75,6 +76,11 @@ from settings import settings
 logger = logging.getLogger("StrategyForwardTest")
 
 SLEEVE_SYMBOL = "SPY"
+
+
+def _monotonic() -> float:
+    """Monotonic seconds (tests patch this to advance a run past a session end)."""
+    return _time.monotonic()
 
 #: Bars needed for every phase-1 adapter to measure its last bar (Sortino's
 #: 504-day window plus SMA-200 warm-up). Fewer cycle bars -> one top-up fetch.
@@ -411,6 +417,10 @@ class ForwardTestReport:
     #: Risk-gate checks the sleeve orders skipped (sorted names).
     skipped_risk_checks: List[str] = field(default_factory=list)
     sleeves: List[Dict[str, Any]] = field(default_factory=list)
+    #: Paper session the orders were for: "regular" / "pre" / "post".
+    paper_session: Optional[str] = None
+    #: Extended sessions: the quote book's reason when SPY had no usable quote.
+    ext_quote_reason: Optional[str] = None
 
 
 def _session_bounds_utc(session_date) -> Tuple[datetime, datetime]:
@@ -508,13 +518,32 @@ async def run_forward_tests(
     fetch_history: Optional[Callable[[], Optional[pd.DataFrame]]] = _default_fetch,
     market_open: Optional[Callable[[datetime], bool]] = None,
     may_persist: Optional[Callable[[], bool]] = None,
+    quote_book: Any = None,
 ) -> ForwardTestReport:
     """Compute every sleeve's target and place the paper orders. Never raises.
 
+    Sessions: the paper session clock (``shared.market_hours.paper_session``
+    with ``market_open(now)`` as the regular reading when given) opens the
+    regular session and the pre/post extended sessions. In pre/post the SPY
+    price is the shared ``quote_book``'s bid/ask (execution/extended_quotes.py;
+    the broker step's book, or one made here): plans are sized off the mid,
+    each order is a LIMIT with ``session`` set (BUY at the ask, SELL at the
+    bid); no usable quote -> every sleeve skips ("no live SPY quote"). The
+    once-per-session rule stays keyed by the ET date, so the day's first
+    tradable cycle (often 04:00 ET pre-market) may use a sleeve's one trade.
+
     ``may_persist`` (the step passes ``should_persist(ctx)``) is re-checked in
-    the worker thread right before the start-of-day equity write, so a thread
-    left running after a step timeout never writes for an abandoned cycle."""
+    the worker thread right before the start-of-day equity write and before
+    every order, so a thread left running after a step timeout never writes or
+    trades for an abandoned cycle."""
     now = now or datetime.now(timezone.utc)
+    t_start = _monotonic()
+
+    def _wall_now() -> datetime:
+        """The time now: the run's ``now`` plus the monotonic time elapsed
+        since it began (the real wall clock when ``now`` was not injected)."""
+        return now + timedelta(seconds=max(0.0, _monotonic() - t_start))
+
     report = ForwardTestReport(False, None, now.isoformat())
     try:
         if not getattr(settings, "FORWARD_TEST_ENABLED", True):
@@ -528,11 +557,18 @@ async def run_forward_tests(
         if resolve_broker_backend() is None:
             report.reason = "going live: the automated paper path places no orders"
             return report
-        from shared.market_hours import et_session_date, is_us_market_open_now
+        from execution import extended_quotes as eq
+        from shared.market_hours import et_session_date
 
-        if not (market_open or is_us_market_open_now)(now):
+        # paper_session may call FMP market hours: off the event loop. A clock
+        # failure falls back to the regular reading (open -> regular, else closed).
+        paper_sess = await asyncio.to_thread(
+            eq.paper_session_or_regular, now, market_open, label="forward test")
+        if paper_sess is None:
             report.reason = "US market closed"
             return report
+        ext = paper_sess if eq.is_extended(paper_sess) else None
+        report.paper_session = paper_sess
         session = et_session_date(now)
         report.session_date = session.isoformat()
 
@@ -552,19 +588,40 @@ async def run_forward_tests(
         from execution.risk_gate import PreTradeRiskGate, RiskContext
         from execution import start_of_day_equity as sod
 
+        if ext is not None and quote_book is None:
+            quote_book = eq.ExtendedQuoteBook()
         if broker is None:
             from execution.fmp_paper_broker import FMPPaperBroker
 
-            broker = FMPPaperBroker()
-        quote_fn = getattr(broker, "get_live_quote_price", None)
+            broker = FMPPaperBroker(quote_book=quote_book) if ext is not None else FMPPaperBroker()
         price = float("nan")
-        if quote_fn is not None:
+        buy_px = sell_px = float("nan")
+        if ext is not None:
+            # Extended session: the shared book's bid/ask, never /quote.
             try:
-                price = float(await quote_fn(SLEEVE_SYMBOL))
-            except Exception as exc:  # noqa: BLE001 - no quote -> skip, never the stale close
-                logger.warning("forward test: live SPY quote failed (%s)", exc)
+                got = await asyncio.to_thread(
+                    eq.prefetch_then_peek, quote_book, [SLEEVE_SYMBOL],
+                    not_before=eq.session_not_before(now, ext), may_continue=may_persist)
+                q, why = got[SLEEVE_SYMBOL]
+            except Exception as exc:  # noqa: BLE001 - no quote -> skip
+                q, why = None, eq.EXT_FETCH_FAILED
+                logger.warning("forward test: extended SPY quote failed (%s)", exc)
+            if q is not None:
+                price, buy_px, sell_px = q.mid, q.ask, q.bid
+            else:
+                report.ext_quote_reason = why
+                logger.info("forward test: no usable %s-market SPY quote (%s)", ext, why)
+        else:
+            quote_fn = getattr(broker, "get_live_quote_price", None)
+            if quote_fn is not None:
+                try:
+                    price = float(await quote_fn(SLEEVE_SYMBOL))
+                except Exception as exc:  # noqa: BLE001 - no quote -> skip, never the stale close
+                    logger.warning("forward test: live SPY quote failed (%s)", exc)
         if not (math.isfinite(price) and price > 0):
             price = float("nan")
+        if ext is None:
+            buy_px = sell_px = price
         report.price = _json_num(price)
         ids = all_sleeve_ids()
         open_pos = await broker.get_open_positions()
@@ -644,6 +701,7 @@ async def run_forward_tests(
             start_of_day_equity=start_of_day_equity,
             timestamp=now,
             is_premium_sell_strategy=False,
+            paper_session=ext,
         )
         risk_skip = sleeve_risk_skip()
         report.skipped_risk_checks = sorted(risk_skip)
@@ -674,7 +732,26 @@ async def run_forward_tests(
         for plan in plans:
             flipped = False
             for o in plan.orders:
+                if may_persist is not None and not may_persist():
+                    # An abandoned cycle (step timeout, cycle ended) places
+                    # nothing more: a paper order is a durable write too.
+                    results.setdefault(o.strategy_id, []).append(
+                        {"side": o.side, "qty": o.qty, "status": "skipped",
+                         "error": "cycle abandoned"})
+                    continue
                 try:
+                    # The cycle's session was read at the start; a long run can
+                    # outlast it (15:59:58 -> 16:00). Re-read the clock right
+                    # before each order: a changed session skips the order
+                    # (never a regular MARKET after the close).
+                    wall = _wall_now()
+                    cur_sess = await asyncio.to_thread(
+                        eq.paper_session_or_regular, wall, market_open, label="forward test")
+                    if cur_sess != paper_sess:
+                        results.setdefault(o.strategy_id, []).append(
+                            {"side": o.side, "qty": o.qty, "status": "skipped",
+                             "error": eq.EXT_SESSION_ENDED})
+                        break
                     intent = OrderIntent(
                         strategy_id=o.strategy_id,
                         symbol=SLEEVE_SYMBOL,
@@ -685,6 +762,27 @@ async def run_forward_tests(
                         target_qty=abs(o.target_qty),
                         allow_short=o.allow_short,
                     )
+                    if ext is not None:
+                        # LIMIT a buffer through the touch; filled at the ask
+                        # (BUY) / bid (SELL) while marketable. A closing
+                        # order re-reads the quote right before submission
+                        # and uses the wider exit buffer.
+                        intent.order_type = OrderType.LIMIT
+                        if o.closing:
+                            lim, _touch, why = await asyncio.to_thread(
+                                eq.fresh_exit_limit, quote_book, SLEEVE_SYMBOL,
+                                not_before=eq.session_not_before(now, ext), side=o.side.upper())
+                            if lim is None:
+                                results.setdefault(o.strategy_id, []).append(
+                                    {"side": o.side, "qty": o.qty, "status": "skipped",
+                                     "error": why})
+                                break
+                            intent.limit_price = lim
+                        else:
+                            intent.limit_price = eq.ext_limit_price(
+                                o.side.upper(), buy_px if o.side == "buy" else sell_px)
+                    # The known session (the fill is tagged with it).
+                    intent.session = ext or "regular"
                     intent.decision_context = (
                         {"kind": "exit", "close_reason": "rebalance"} if o.closing else
                         {"kind": "entry", "provenance": "signal_driven",
@@ -694,18 +792,18 @@ async def run_forward_tests(
                              f"{plan.target_qty * price / plan.sleeve_equity:+.3f} of sleeve equity"
                          )[:500]}
                     )
-                    ctx = risk_ctx
+                    ctx = dataclasses.replace(risk_ctx, timestamp=wall)
                     if not o.closing and flipped:
                         # The flip's close filled: judge the open against the
                         # book without that position. With the stale snapshot
                         # a short->long open would look like a buy-to-cover
                         # and skip every risk-increasing check.
-                        ctx = dataclasses.replace(risk_ctx, open_positions=[
+                        ctx = dataclasses.replace(ctx, open_positions=[
                             p for p in risk_ctx.open_positions
                             if not (p.strategy_id == o.strategy_id
                                     and p.symbol.upper() == SLEEVE_SYMBOL)])
                     if o.side == "buy" and not o.closing:
-                        need = o.qty * price * (1.0 + SHORT_COLLATERAL_CUSHION)
+                        need = o.qty * buy_px * (1.0 + SHORT_COLLATERAL_CUSHION)
                         free = cash_now - sum(reserves.values())
                         if not (math.isfinite(need) and math.isfinite(free) and need <= free):
                             results.setdefault(o.strategy_id, []).append(
@@ -716,7 +814,7 @@ async def run_forward_tests(
                     # The flip's open gets its own client_order_id bucket: with
                     # |held| == target its (strategy, symbol, side, qty) equal
                     # the close's, and the shared id would dedup it away.
-                    coid_ts = now + timedelta(seconds=60) if ctx is not risk_ctx else now
+                    coid_ts = now + timedelta(seconds=60) if (not o.closing and flipped) else now
                     res = await om.submit_order_with_idempotency(
                         intent, timestamp=coid_ts, risk_context=ctx)
                     results.setdefault(o.strategy_id, []).append(
@@ -736,7 +834,7 @@ async def run_forward_tests(
                     if o.side == "buy" and (ok or has_fill):
                         # An accepted/pending BUY can still fill: charge the
                         # larger of its filled value and its intended cost.
-                        spent = max(o.qty * price, (filled if has_fill else 0.0) * fpx)
+                        spent = max(o.qty * buy_px, (filled if has_fill else 0.0) * fpx)
                         cash_now -= spent if math.isfinite(spent) else float("inf")
                     elif o.side == "sell" and has_fill:
                         cash_now += filled * fpx

@@ -45,7 +45,7 @@ export const GLOSSARY: Record<string, GlossaryValue> = {
   "read point":
     "The moment a rule study has gathered the planned number of entries and enough divergent pairs (or hit its hard stop). Until then the study only shows progress; reaching it does not show results by itself, because the read must first be frozen.",
   "shadow leg":
-    "A virtual, never-traded copy of a position that follows one arm of a rule study (for example a different ATR stop multiple). Shadow legs use no orders and no capital and never count toward the feature freeze; they exist so arms can be compared on the same entries.",
+    "A virtual, never-traded copy of a position that follows one arm of a rule study (for example a different ATR stop multiple). Shadow legs use no orders and no capital and never count toward the paper track record; they exist so arms can be compared on the same entries.",
   "a-shadow agreement":
     "How often the control arm's shadow leg closes the same way the real paper trade did. It checks the shadow replay is faithful before any arm is compared against it. Below the study's pre-registered minimum, the study is marked shadow-invalid and no arm can be adopted.",
   "divergent pair":
@@ -58,6 +58,17 @@ export const GLOSSARY: Record<string, GlossaryValue> = {
     "The single, final analysis of a study, written once to a file by the daily rule-evidence report and never recomputed. Results are shown only from the frozen read, so the data cannot be looked at repeatedly until a flattering answer appears.",
   "paper broker":
     "A simulated trading environment that tracks mock cash and positions without risking real money, allowing strategies to be tested against real-time market data.",
+  "paper sessions":
+    // The session hours are fixed US-exchange calendar constants, not tunables (so literals are fine here):
+    // pre-market 04:00-09:30 ET, regular 09:30-16:00 ET, after-hours 16:00-20:00 ET; on half days the
+    // regular session ends 13:00 and after-hours runs 13:00-17:00 ET.
+    "The paper account now trades in three sessions: pre-market (04:00-09:30 ET), regular (09:30-16:00 ET) and after-hours (16:00-20:00 ET; on half days the close is 13:00 and after-hours runs 13:00-17:00 ET). Every paper order, fill and position records the session it happened in; one recorded as 'unknown' was not captured, never assumed regular. Real money and the Robinhood queue stay regular-hours only: extended-hours trading happens on paper alone.",
+  "extended-hours fills": (t) =>
+    `Outside regular hours a paper order must be a LIMIT order, and it fills against the real bid/ask, not the last price: a buy fills at the ask and a sell at the bid, and the limit buffer (how far the limit price may sit beyond the quote) is ${fmtNum(t?.paper_ext_limit_buffer_bps, 1)} bps (exits use a separate limit buffer of ${fmtNum(t?.paper_ext_exit_limit_buffer_bps, 1)} bps). An entry is skipped, with an ext_* reason you can read on the screen, when the bid/ask spread is wider than ${fmtNum(t?.paper_ext_max_spread_bps, 1)} bps or the quote is older than ${fmtNum(t?.paper_ext_max_quote_age_seconds, 0)} seconds. Extended-hours fills count toward the paper track record and the Kelly sizing sample, exactly like regular-hours fills.`,
+  "paper account size": (t) =>
+    `The paper account starts from ${fmtUsd(t?.fmp_paper_starting_cash)}. The strategy sleeves hold their own budgets inside it: ${fmtUsd(t?.forward_test_sleeve_cash)} per forward-test sleeve, ${fmtUsd(t?.module_sleeve_cash)} per signal-module sleeve and ${fmtUsd(t?.rule_arm_sleeve_cash)} per rule-arm sleeve. A value the server did not report shows '—'.`,
+  "s3 re-base":
+    "The S3 entry-rule study was restarted ('re-based') at the instant shown on the Rule tests screen. Arm A is now the no-caps control, and every other arm changes exactly one rule versus A (the arm table lists each difference). Legs, decisions and capacity rows from before that instant ran under the old arm definitions, so they are excluded from the read, and sleeve entries from before it were sold with the close reason 'Voided (pre-re-base arm)'. The excluded count is shown on the banner; when it cannot be counted it reads 'unavailable', never 0. Which arm is ahead stays hidden until the frozen read, as before.",
   "tiered cost model":
     "A fee estimation model that applies different slippage and commission rates based on trade size and asset liquidity, rather than a flat fixed rate.",
   "slippage":
@@ -275,11 +286,17 @@ export const TAB_HELP: Record<string, TabHelp> = {
       "The one place an operator can approve or reject a REAL live-trade proposal an MCP tool has queued against your actual brokerage account. There is no MCP-callable equivalent — this screen IS the human-in-the-loop enforcement surface, not just a convenience view. A proposal expires on its own if nobody acts on it in time.",
     keyConcepts: ["live trade proposal", "advisory only"],
   },
+  "rule-tests": {
+    title: "Rule Tests",
+    description:
+      "Pre-registered paper studies of one trading rule each. You see progress only until a study's read is frozen, never which arm is ahead. When a study has been re-based, a banner states the re-base instant, which arm is the control and how many earlier entries were excluded. Entry decisions skipped outside regular hours carry an ext_* reason, shown in plain words with the raw code on hover.",
+    keyConcepts: ["frozen read", "s3 re-base", "extended-hours fills"],
+  },
   "paper-broker": {
     title: "Paper Broker",
     description:
-      "A local simulated brokerage for end-to-end execution testing. Orders are executed against real-time market data with simulated slippage. The Trade-quality controls panel shows which pipeline trade-quality rules (entry cap, sector cap, ATR stop, earnings blackout, run-up filter, calibrated regime; all on by default) are on and switches one off, or back on at its shipped default, with typed confirmation.",
-    keyConcepts: ["paper broker", "tiered cost model", "slippage"],
+      "A local simulated brokerage for end-to-end execution testing. Orders are executed against real-time market data with simulated slippage. The Trade-quality controls panel shows which pipeline trade-quality rules (entry cap, sector cap, ATR stop, earnings blackout, run-up filter, calibrated regime) are on and switches one off, or back on at its shipped default, with typed confirmation; under an entry rule the S3 study pins it notes the study's control value and whether live matches. Since 2026-11-25 the daily entry cap, the sector cap and the run-up filter ship off, because the S3 study measures each one, and the earnings blackout and the re-entry cooldown after a stop ship off too (entry filters removed); the ATR stop and the calibrated regime stay on. Paper trading also runs in the pre-market and after-hours sessions: each order, fill and position shows its session, and extended-hours orders are LIMIT orders filled at the real bid/ask. Real money and Robinhood stay regular-hours only.",
+    keyConcepts: ["paper broker", "paper sessions", "extended-hours fills", "paper account size", "tiered cost model", "slippage"],
   },
 
   trends: {
@@ -299,7 +316,7 @@ export const TAB_HELP: Record<string, TabHelp> = {
   dashboard: {
     title: "Today",
     description:
-      "Your morning check. Needs attention lists what is waiting on you, each with a link to fix it. System health says \"Systems healthy\" only when every part of the machinery was read live and is fine — anything unreadable shows as unknown, never green. Today's decisions counts what you recorded today (UTC). Feature-freeze progress counts closed pipeline paper trades toward the minimum (scripts/feature_freeze_status.py stays canonical). Advisory only: nothing here places an order. Any saved Data App can replace this screen via \"Set as home\"; Today stays at /today.",
+      "Your morning check. Needs attention lists what is waiting on you, each with a link to fix it. System health says \"Systems healthy\" only when every part of the machinery was read live and is fine — anything unreadable shows as unknown, never green. Today's decisions counts what you recorded today (UTC). Paper track record counts closed pipeline paper trades toward the target of 50 (the feature freeze it used to track ended 2026-11-24) (scripts/feature_freeze_status.py stays canonical). Advisory only: nothing here places an order. Any saved Data App can replace this screen via \"Set as home\"; Today stays at /today.",
     keyConcepts: ["advisory only", "kill switch", "win rate", "realized p&l"],
   },
   pilots: {
@@ -563,7 +580,7 @@ export const TAB_HELP: Record<string, TabHelp> = {
   "settings-reference": {
     title: "Settings Reference",
     description:
-      "A complete read-only catalog of every platform configuration setting across 13 functional domains. Surfaces default values, live process values (secrets masked), liveness behavior (immediately, restart required, no-op, or env-pinned), and direct links to active settings editor screens.",
+      "A complete read-only catalog of every platform configuration setting, grouped by functional domain. Surfaces default values, live process values (secrets masked), liveness behavior (immediately, restart required, no-op, or env-pinned), and direct links to active settings editor screens.",
     keyConcepts: ["advisory only", "liveness", "settings reference"],
   },
   "pilots-manager": {
@@ -575,7 +592,7 @@ export const TAB_HELP: Record<string, TabHelp> = {
   "strategy-report-card": {
     title: "Strategy Report Card",
     description:
-      "Each Pilot's validated backtest (Predicted) shown beside its live paper-trading track record (Actual). They are two independent measurements with different methodology, so they are never blended into one verdict. A value that cannot be measured shows '—', and a strategy seen only in closed paper trades has no Predicted side. The Paper sleeves panel lists every variant of the SPY timing strategies, each paper-traded as its own sleeve in the paper account (its target exposure from the last completed bar, holdings, closed trades and realized P&L); their trades never count toward the feature freeze or feed the main pipeline's sizing. Sleeves skip the risk gate's regime vetoes (HMM regime, macro kill switch), because none of their backtests has one; the panel says so when it applies. The global kill switch, daily-loss limit and market hours still stop them. The Paper outcomes panel shows what each strategy and each signal module actually earned in paper: a per-strategy table, a module leaderboard ranked by excess vs the random control (the control is pinned as the baseline), and how well each module's score predicted the main pipeline's own trades. The Paper sleeves table adds expectancy and paper vs backtest Sharpe from the same data. The Rule testing section shows the pre-registered paper studies of trade-quality rules: the ATR stop study (its planned entries, shadow-leg progress, A-shadow agreement, divergent pairs and, once frozen, a verdict per arm) and the entry-decision log that measures the run-up filter (a withheld entry is compared with one that was taken, with a clustered standard error). It is read-only on purpose: the study's parameters are fixed in advance, and editing them mid-study would void the pre-registration, so changing one is a docs and code change. A study reads its results once, from a frozen read written by the daily rule-evidence timer, never from a live recompute, and shows no results before then. The live rules themselves are edited in Paper Broker, Trade-quality controls. Changing the setting a study reads pauses it: no new legs open and existing legs run to exit, until the setting is set back to the control arm's value.",
+      "Each Pilot's validated backtest (Predicted) shown beside its live paper-trading track record (Actual). They are two independent measurements with different methodology, so they are never blended into one verdict. A value that cannot be measured shows '—', and a strategy seen only in closed paper trades has no Predicted side. The Paper sleeves panel lists every variant of the SPY timing strategies, each paper-traded as its own sleeve in the paper account (its target exposure from the last completed bar, holdings, closed trades and realized P&L); their trades never count toward the paper track record or feed the main pipeline's sizing. Sleeves skip the risk gate's regime vetoes (HMM regime, macro kill switch), because none of their backtests has one; the panel says so when it applies. The global kill switch, daily-loss limit and market hours still stop them. The Paper outcomes panel shows what each strategy and each signal module actually earned in paper: a per-strategy table, a module leaderboard ranked by excess vs the random control (the control is pinned as the baseline), and how well each module's score predicted the main pipeline's own trades. The Paper sleeves table adds expectancy and paper vs backtest Sharpe from the same data. The Rule testing section shows the pre-registered paper studies of trade-quality rules: the ATR stop study (its planned entries, shadow-leg progress, A-shadow agreement, divergent pairs and, once frozen, a verdict per arm) and the entry-decision log that measures the run-up filter (a withheld entry is compared with one that was taken, with a clustered standard error). It is read-only on purpose: the study's parameters are fixed in advance, and editing them mid-study would void the pre-registration, so changing one is a docs and code change. A study reads its results once, from a frozen read written by the daily rule-evidence timer, never from a live recompute, and shows no results before then. The live rules themselves are edited in Paper Broker, Trade-quality controls. Changing the setting a study reads pauses it: no new legs open and existing legs run to exit, until the setting is set back to the control arm's value.",
     keyConcepts: ["deployable", "pbo", "dsr", "sharpe ratio", "max drawdown", "expectancy", "excess vs control", "minimum sample (min-n)", "read point", "shadow leg", "a-shadow agreement", "divergent pair", "sign-flip lower bound", "two-way clustered se", "frozen read"],
   },
   "forecast-backfill": {

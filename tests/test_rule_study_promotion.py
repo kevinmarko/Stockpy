@@ -63,7 +63,7 @@ def live_control(monkeypatch, tmp_path):
     (out / "rule_studies").mkdir(parents=True)
     monkeypatch.setattr(settings, "OUTPUT_DIR", out)
     for k, v in {
-        ATR: 2.5, DAILY: 0, SECTOR: 2, RUNUP: 0.0, FLOOR: 0.25, SKIP: True, VETO: False,
+        ATR: 2.5, DAILY: 0, SECTOR: 0, RUNUP: 0.0, FLOOR: 0.25, SKIP: True, VETO: False,
         "HMM_REGIME_GATE_MODE": "size_down", "ENTRY_DECISION_LOG_ENABLED": True,
         "RULE_STUDY_AUTO_ADOPT_ENABLED": True, "RUNTIME_FLAGS_REFRESH_ENABLED": True,
         "MACRO_REGIME_GATE_ENABLED": False,  # S3 baseline: the macro gate as deployed (off)
@@ -121,8 +121,24 @@ def _rd(name: str) -> Path:
     return Path(settings.OUTPUT_DIR) / "rule_studies" / name
 
 
+def _identity(study_id: str, sleeve: bool = False) -> dict:
+    """What a real report embeds, so promotion's stale-read check
+    (``rule_study_read._frozen_is_stale``) accepts the fixture: the registry
+    study's ``start_date``, ``arms`` (shadow read only) and ``freeze_identity``."""
+    from execution import rule_study_read as rr
+
+    st = get_study(study_id)
+    if st is None:
+        return {}
+    out = {"start_date": st.start_date.isoformat(), **rr.freeze_identity(st)}
+    if not sleeve:
+        out["arms"] = dict(st.arms)
+    return out
+
+
 def freeze(study_id: str, arm: str | None, verdicts: dict | None = None, **extra) -> Path:
     body = {
+        **_identity(study_id),
         "study_id": study_id,
         "recommended_arm": arm,
         "results": {a: {"verdict": v} for a, v in (verdicts or ({arm: "ADOPT"} if arm else {})).items()},
@@ -143,7 +159,7 @@ def freeze_s2(arm, verdicts=None, **extra) -> Path:
 
 def freeze_sleeve(study_id: str, arm: str, contradicts, status: str = "frozen", **entry) -> Path:
     p = _rd(f"{study_id}_sleeve_read.json")
-    p.write_text(json.dumps({"study_id": study_id, "status": status,
+    p.write_text(json.dumps({**_identity(study_id, sleeve=True), "study_id": study_id, "status": status,
                              "arms": {arm: {"sleeve_contradicts": contradicts, **entry}}}))
     return p
 
@@ -226,7 +242,7 @@ class TestDerive:
         assert why is None and (ch.key, ch.value, ch.control_value) == (key, value, 2.5)
 
     @pytest.mark.parametrize("arm,key,value,control", [
-        ("B", SECTOR, 0, 2),
+        ("B", SECTOR, 2, 0),
         ("C", RUNUP, 0.10, 0.0),
         ("D", FLOOR, 0.50, 0.25),
         ("E", FLOOR, 1.00, 0.25),
@@ -246,12 +262,18 @@ class TestDerive:
     def test_two_differing_keys_refused(self):
         st = get_study(S3)
         profiles = dict(st.entry_profiles)
-        profiles["B"] = dataclasses.replace(profiles["B"], max_runup_20d=0.10)  # sector off AND run-up on
+        profiles["B"] = dataclasses.replace(profiles["B"], max_runup_20d=0.10)  # sector cap 2 AND run-up on
         two = dataclasses.replace(st, entry_profiles=profiles)
         change, why = rsp.derive_change(two, "B")
         assert change is None and why.startswith("registry_arm_not_single_change")
-        freeze(S3, "B")
-        freeze_sleeve(S3, "B", False)
+        # Reads frozen for `two` itself (its entry_profiles), else promotion
+        # would skip them as stale before judging the arm.
+        from execution import rule_study_read as rr
+
+        profiles_id = rr.freeze_identity(two)["entry_profiles"]
+        freeze(S3, "B", entry_profiles=profiles_id)
+        sp = freeze_sleeve(S3, "B", False)
+        sp.write_text(json.dumps({**json.loads(sp.read_text()), "entry_profiles": profiles_id}))
         res = rsp.run_study(two)
         assert res.status == "refused" and "registry_arm_not_single_change" in res.reason
         assert not res.wrote and store_flags() == {}
@@ -284,7 +306,7 @@ class TestApply:
         assert "sleeve" not in row["reason"]  # an exit study has no sleeve check
 
     @pytest.mark.parametrize("arm,key,value", [
-        ("B", SECTOR, 0), ("C", RUNUP, 0.10), ("D", FLOOR, 0.50),
+        ("B", SECTOR, 2), ("C", RUNUP, 0.10), ("D", FLOOR, 0.50),
         ("E", FLOOR, 1.00), ("F", VETO, True), ("G", DAILY, 3),
     ])
     def test_s3_every_arm_applies_its_one_key(self, arm, key, value):
@@ -298,6 +320,22 @@ class TestApply:
         assert len(row["sleeve_read_sha256"]) == 64
         if key == FLOOR:
             assert paper_regime_floor(settings) == value
+
+    def test_arm_h_is_report_only(self, alerts):
+        # H (the earnings blackout) varies a key auto-adoption never writes:
+        # an ADOPT on it is reported every run, nothing is written or recorded.
+        assert "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS" not in rsp.ALLOWED_KEYS
+        ch, why = rsp.derive_change(get_study(S3), "H")
+        assert ch is None and why.startswith(rsp.MANUAL_ADOPTION_REASON)
+        assert "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS" in why and "operator" in why
+        freeze(S3, "H")
+        freeze_sleeve(S3, "H", False)
+        for _ in range(2):
+            res = run(S3)
+            assert res.status == rsp.S_MANUAL and res.reason.startswith(rsp.MANUAL_ADOPTION_REASON)
+            assert not res.wrote
+        assert store_flags() == {} and rows() == [] and alerts == []
+        assert rsp._live_value("PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", settings) == 0
 
     def test_acts_on_recommended_arm_only(self):
         # Another arm is ADOPT too, but the pre-registered recommendation is D.
@@ -422,12 +460,12 @@ class TestApply:
         assert rsp.run_all()[0].status == "failed"
 
     def test_override_before_recorded_when_store_had_one(self):
-        rfw.write_override(SECTOR, 2, actor="test")  # an override equal to control
+        rfw.write_override(SECTOR, 0, actor="test")  # an override equal to control
         freeze(S3, "B")
         freeze_sleeve(S3, "B", False)
         assert run(S3).status == "applied"
         (row,) = rows()
-        assert json.loads(row["override_before"]) == 2 and json.loads(row["value_before"]) == 2
+        assert json.loads(row["override_before"]) == 0 and json.loads(row["value_before"]) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -537,7 +575,7 @@ class TestCrossStudy:
         assert res.status == "deferred" and "pending: apply" in res.reason
         assert run(S3).status == "applied"  # S3's sector key is not one of S2's control settings
         res = run(S2)
-        assert res.status == "applied" and store_flags() == {SECTOR: 0, ATR: 3.5}
+        assert res.status == "applied" and store_flags() == {SECTOR: 2, ATR: 3.5}
         adopted = [a for a in alerts if "adopted" in a[0] and S2 in a[0]]
         assert len(adopted) == 1
         assert f"Combined with {S3}:B ({SECTOR}) — the combination was not measured" in adopted[0][1]
@@ -566,6 +604,7 @@ class TestCrossStudy:
         assert rsp.control_keys(get_study(S2)) == {ATR}
         assert rsp.control_keys(get_study(S3)) == {
             ATR, DAILY, SECTOR, RUNUP, FLOOR, VETO, SKIP, "HMM_REGIME_GATE_MODE",
+            "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS",  # arm H (amendment 8): live must keep it off
             "HMM_RISK_OFF_BLOCK_THRESHOLD", "MACRO_REGIME_GATE_ENABLED", "MAX_POSITION_WEIGHT"}
 
     def test_every_baseline_setting_is_a_control_key(self):
@@ -603,7 +642,7 @@ class TestCrossStudy:
         freeze(S3, "B")
         freeze_sleeve(S3, "B", False)
         assert RuleStudyPromotionStore().claim_slot(
-            token="s3run", **_row_kw(S3, key=SECTOR, value_before="2", value_after="0")) is not None
+            token="s3run", **_row_kw(S3, key=SECTOR, value_before="0", value_after="2")) is not None
         res = run(S2)
         assert res.status == "deferred" and "its own promotion is pending: busy" in res.reason
         assert store_flags() == {}
@@ -638,7 +677,7 @@ class TestEntryBaseline:
         assert pause_reason(get_study(S3), settings) is not None
         freeze(S3, "B")
         freeze_sleeve(S3, "B", False)
-        assert run(S3).status == "applied" and store_flags() == {SECTOR: 0}
+        assert run(S3).status == "applied" and store_flags() == {SECTOR: 2}
 
     def test_exit_studies_have_no_entry_baseline(self, monkeypatch):
         monkeypatch.setattr(settings, RUNUP, 0.10)
@@ -733,13 +772,13 @@ class TestConcurrencyAndRecovery:
     def test_audit_failure_after_the_write_restores_a_previous_override(self, monkeypatch):
         from data.rule_study_promotion_store import RuleStudyPromotionStore
 
-        rfw.write_override(SECTOR, 2, actor="operator")
+        rfw.write_override(SECTOR, 0, actor="operator")
         monkeypatch.setattr(RuleStudyPromotionStore, "finish_applied", lambda self, *a, **k: False)
         freeze(S3, "B")
         freeze_sleeve(S3, "B", False)
         res = run(S3)
         assert res.status == "failed" and "the write was undone" in res.reason
-        assert store_flags() == {SECTOR: 2}
+        assert store_flags() == {SECTOR: 0}
 
     def test_a_failed_undo_is_reported_as_still_changed(self, monkeypatch, alerts):
         from data.rule_study_promotion_store import RuleStudyPromotionStore
@@ -905,6 +944,17 @@ class TestRealFrozenReads:
 
         monkeypatch.setattr(rsp, "_today_et", lambda: R.ENT_TODAY)
 
+    @pytest.fixture(autouse=True)
+    def _registry_s3_is_the_reads_study(self, monkeypatch):
+        # The fake S3 ledger is built without the re-base instant
+        # (tests/test_rule_study_report.py: rebased_at=None), so its frozen
+        # reads carry rebased_at=None. Register S3 the same way, or promotion
+        # would rightly refuse those reads as frozen for another definition.
+        import execution.rule_studies as rs
+
+        monkeypatch.setattr(rs, "RULE_STUDIES", tuple(
+            dataclasses.replace(s, rebased_at=None) if s.study_id == S3 else s for s in rs.RULE_STUDIES))
+
     def test_s3_then_s2_from_real_frozen_reads(self, alerts):
         from execution import rule_study_read as rr
         from tests import test_rule_study_report as R
@@ -920,7 +970,7 @@ class TestRealFrozenReads:
         assert sleeve["arms"]["B"]["sleeve_contradicts"] is False
         res = run(S3)
         assert res.status == "applied", res.reason
-        assert (res.arm, res.key, res.value_after) == ("B", SECTOR, 0) and store_flags() == {SECTOR: 0}
+        assert (res.arm, res.key, res.value_after) == ("B", SECTOR, 2) and store_flags() == {SECTOR: 2}
         assert "sleeve: agreed" in res.reason and "Sleeve: agreed" in alerts[-1][1]
 
         s2 = get_study(S2)
@@ -929,7 +979,7 @@ class TestRealFrozenReads:
         assert read["frozen_read_path"] == str(rr.frozen_read_path(s2)) and read["recommended_arm"] == "B"
         res = run(S2)
         assert res.status == "applied", res.reason
-        assert store_flags() == {SECTOR: 0, ATR: 2.0}
+        assert store_flags() == {SECTOR: 2, ATR: 2.0}
         assert f"Combined with {S3}:B ({SECTOR})" in alerts[-1][1]
 
     def test_a_real_contradicting_sleeve_read_vetoes(self, alerts):
@@ -1006,14 +1056,14 @@ class TestRollback:
         assert len(alerts) == 2 and "rolled back" in alerts[1][0]
 
     def test_rollback_restores_previous_override(self):
-        rfw.write_override(SECTOR, 2, actor="test")
+        rfw.write_override(SECTOR, 0, actor="test")
         freeze(S3, "B")
         freeze_sleeve(S3, "B", False)
         pid = run(S3).promotion_id
-        assert store_flags() == {SECTOR: 0}
+        assert store_flags() == {SECTOR: 2}
         res = rsp.rollback(pid)
         assert res.status == "rolled_back"
-        assert store_flags() == {SECTOR: 2} and settings.PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR == 2
+        assert store_flags() == {SECTOR: 0} and settings.PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR == 0
 
     def test_rollback_refused_after_outside_change(self, alerts):
         freeze_s2("B")
@@ -1199,6 +1249,20 @@ class TestCli:
         by = {r["study_id"]: r for r in out["results"]}
         assert by[S2]["status"] == "would_apply" and by[S3]["reason"] == "no_recommended_arm"  # freeze_s2 froze S3 as KEEP
         assert store_flags() == {} and rows() == []
+
+    def test_manual_adoption_is_reported_not_an_error_or_adoption(self, capsys, alerts):
+        # Arm H's ADOPT is report-only: the CLI prints it, exits 0 (never a
+        # BAD status), and writes no setting, audit row or alert.
+        assert rsp.S_MANUAL not in rsp.BAD_STATUSES
+        freeze(S3, "H")
+        freeze_sleeve(S3, "H", False)
+        assert self._main(["--json"]) == 0
+        out = json.loads(capsys.readouterr().out)
+        by = {r["study_id"]: r for r in out["results"]}
+        assert out["ok"] is True and by[S3]["status"] == rsp.S_MANUAL and by[S3]["arm"] == "H"
+        assert store_flags() == {} and rows() == [] and alerts == []
+        assert self._main([]) == 0
+        assert "manual_adoption" in capsys.readouterr().out
 
     def test_default_run_status_and_rollback(self, capsys):
         freeze_s2("B")
@@ -1419,10 +1483,10 @@ class TestFreshView:
         assert view.PAPER_PIPELINE_ATR_STOP_MULTIPLE == 3.25 and view.PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR != 7
 
     def test_an_override_deleted_by_another_process_is_seen_before_the_write(self, monkeypatch, alerts):
-        # .env says sector cap 5; this process still holds an override of 2
+        # .env says sector cap 5; this process still holds an override of 0
         # (the control) that another process has since deleted from the store.
         set_env(monkeypatch, SECTOR, 5)
-        monkeypatch.setattr(settings, SECTOR, 2)
+        monkeypatch.setattr(settings, SECTOR, 0)
         freeze(S3, "B")
         freeze_sleeve(S3, "B", False)
         res = run(S3)

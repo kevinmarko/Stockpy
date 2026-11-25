@@ -119,11 +119,30 @@ describe("CustomView screen", () => {
     });
     renderAt("doomed");
 
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
     await user.click(screen.getByTestId("custom-view-delete"));
+    expect(confirmSpy).toHaveBeenCalledWith(expect.stringContaining("Doomed"));
+    confirmSpy.mockRestore();
     expect(await screen.findByTestId("create-data-app-screen")).toBeInTheDocument();
 
     const raw = JSON.parse(localStorage.getItem("stockpy.custom-views:v1") as string);
     expect(raw).toHaveLength(0);
+  });
+
+  it("cancelling the delete confirmation keeps the view open and saved", async () => {
+    const user = userEvent.setup();
+    addOrUpdateView({ name: "Keeper", widgets: widgets({ edgeByStrategy: true }) });
+    renderAt("keeper");
+
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+    await user.click(await screen.findByTestId("custom-view-delete"));
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    confirmSpy.mockRestore();
+
+    expect(screen.getByTestId("custom-view-delete")).toBeInTheDocument();
+    expect(screen.queryByTestId("create-data-app-screen")).not.toBeInTheDocument();
+    const raw = JSON.parse(localStorage.getItem("stockpy.custom-views:v1") as string);
+    expect(raw).toHaveLength(1);
   });
 
   it("REGRESSION (review finding): the view disappearing via an EXTERNAL write (not this component's own Delete button) falls back to the honest empty state instead of crashing", async () => {
@@ -176,7 +195,7 @@ describe("CustomView screen", () => {
     renderAt("ops");
     const health = screen.getByRole("heading", { name: "System health" }).closest("section") as HTMLElement;
     expect(await within(health).findByTestId("system-health-verdict")).toBeInTheDocument();
-    const freeze = screen.getByRole("heading", { name: "Feature-freeze progress" }).closest("section") as HTMLElement;
-    expect(await within(freeze).findByTestId("freeze-count")).toHaveTextContent("7 / 30");
+    const freeze = screen.getByRole("heading", { name: "Paper track record" }).closest("section") as HTMLElement;
+    expect(await within(freeze).findByTestId("freeze-count")).toHaveTextContent("7 / 50");
   });
 });

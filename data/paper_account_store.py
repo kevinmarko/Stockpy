@@ -16,7 +16,7 @@ from datetime import datetime, timezone, date
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 
-from sqlalchemy import Column, Integer, String, Float, DateTime, case, inspect, text, Text, func
+from sqlalchemy import Column, Integer, String, Float, DateTime, case, inspect, literal, text, Text, func
 from sqlalchemy.orm import declarative_base, defer, deferred, sessionmaker
 
 from db_config import resolve_database_url, create_db_engine, session_scope
@@ -342,7 +342,7 @@ class PaperEntrySnapshot(Base):
     entry_price = Column(Float, nullable=False)
     side = Column(String(10), nullable=False)
     qty = Column(Float, nullable=False)
-    client_order_id = Column(String(100), nullable=True)
+    client_order_id = Column(String(100), nullable=True, index=True)
     provenance = Column(String(20), nullable=False, default="unknown")
     provenance_tag = Column(String(100), nullable=True)
     conviction = Column(Float, nullable=True)
@@ -390,6 +390,34 @@ _OPTION_SYMBOL_REGEX = re.compile(
 )
 
 
+
+def _invalid_option_order_inputs(
+    net_cash_impact: Any,
+    commission_and_fees: Any,
+    collateral_required: Any,
+) -> Optional[str]:
+    """Reason string when a multi-leg/roll order's cash inputs are unusable,
+    else None. NaN passes `x < 0` / `x > 0` comparisons silently, so every
+    value is checked for finiteness first (CLAUDE.md: NaN never passes a
+    clamp). ``collateral_required`` may be None (no collateral needed)."""
+    try:
+        nci = float(net_cash_impact)
+        fees = float(commission_and_fees)
+    except (TypeError, ValueError):
+        return "net_cash_impact/commission_and_fees not numeric"
+    if not math.isfinite(nci):
+        return "net_cash_impact not finite"
+    if not (math.isfinite(fees) and fees >= 0.0):
+        return "commission_and_fees not finite and >= 0"
+    if collateral_required is not None:
+        try:
+            coll = float(collateral_required)
+        except (TypeError, ValueError):
+            return "collateral_required not numeric"
+        if not math.isfinite(coll):
+            return "collateral_required not finite"
+    return None
+
 class PaperAccountStore:
 
     def __init__(self, db_url: Optional[str] = None, *, readonly: bool = False):
@@ -408,6 +436,7 @@ class PaperAccountStore:
         else:
             self.engine = create_db_engine(db_url)
             Base.metadata.create_all(self.engine)
+            self._ensure_entry_snapshot_order_index()
         self.Session = sessionmaker(bind=self.engine)
 
         # transactions_store bridge (PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED,
@@ -431,6 +460,18 @@ class PaperAccountStore:
             self._ensure_account_exists()
             if getattr(settings, "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", False):
                 self._init_transactions_bridge(db_url)
+
+    def _ensure_entry_snapshot_order_index(self) -> None:
+        """Index ``paper_entry_snapshots.client_order_id`` on a pre-existing
+        table (``create_all`` only indexes tables it creates). Write mode only;
+        best-effort, a failure just leaves lookups unindexed."""
+        try:
+            with self.engine.begin() as conn:
+                conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_paper_entry_snapshots_client_order_id "
+                    "ON paper_entry_snapshots (client_order_id)"))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("paper_entry_snapshots client_order_id index not created: %s", exc)
 
     def _init_transactions_bridge(self, db_url: str) -> None:
         """Construct the companion TransactionsStore used by
@@ -1020,6 +1061,35 @@ class PaperAccountStore:
             )
         return {(str(sid), str(sym).upper()): ts for sid, sym, ts in rows if sid and sym}
 
+    def open_position_entry_info_by_strategy(
+        self, strategy_ids: Iterable[str]
+    ) -> Dict[Tuple[str, str], Tuple[Optional[datetime], Optional[str]]]:
+        """``{(strategy_id, SYMBOL): (entry_ts, entry_snapshot_id)}`` for open
+        positions of the given ids, in one query (the Paper Broker portfolio
+        read needs both; pilots/paper_portfolio.py). Either value is None when
+        unknown (never fabricated); on a database that predates the
+        ``entry_snapshot_id`` column every snapshot id is None. Database only;
+        raises on a database error (a fresh read-only DB with no
+        ``paper_positions`` table means none)."""
+        ids = [str(s) for s in strategy_ids]
+        if not ids:
+            return {}
+        insp = inspect(self.engine)
+        if not insp.has_table("paper_positions"):
+            return {}
+        has_snap = any(c["name"] == "entry_snapshot_id" for c in insp.get_columns("paper_positions"))
+        snap_col = PaperPosition.entry_snapshot_id if has_snap else literal(None)
+        with session_scope(self.Session) as session:
+            rows = (
+                session.query(PaperPosition.strategy_id, PaperPosition.symbol, PaperPosition.entry_ts, snap_col)
+                .filter(PaperPosition.qty != 0, PaperPosition.strategy_id.in_(ids))
+                .all()
+            )
+        return {
+            (str(sid), str(sym).upper()): (ts, str(snap) if snap else None)
+            for sid, sym, ts, snap in rows if sid and sym
+        }
+
     def closed_trade_stats_by_strategy(self, strategy_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
         """``{strategy_id: {"n": closed trades, "realized_pnl": sum (net of
         costs), "wins": count with realized_pnl > 0, "last_exit_ts": iso|None}}``
@@ -1122,7 +1192,6 @@ class PaperAccountStore:
             except Exception:
                 return []
 
-        results = []
         self.last_unpriced_symbols = []
         with session_scope(self.Session) as session:
             positions = self._detach_positions(
@@ -1132,8 +1201,14 @@ class PaperAccountStore:
             return []
 
         prices = self._resolve_position_prices(positions)
-        unpriced = set(self.last_unpriced_symbols)
+        return self._position_snapshots(positions, prices)
 
+    def _position_snapshots(self, positions: List[Any], prices: Dict[str, float]) -> List[PositionSnapshot]:
+        """``PositionSnapshot``s for detached ``positions`` marked at ``prices``
+        (from ``_resolve_position_prices``, whose ``last_unpriced_symbols``
+        flags the cost-basis fallbacks)."""
+        unpriced = set(self.last_unpriced_symbols)
+        results: List[PositionSnapshot] = []
         for p in positions:
             current_price = prices.get(p.symbol.upper(), p.avg_entry_price)
             market_value = float(p.qty) * float(current_price)
@@ -1142,7 +1217,7 @@ class PaperAccountStore:
             else:
                 # Short position: gain when current price is lower than entry price
                 unrealized_pl = (float(p.avg_entry_price) - float(current_price)) * abs(float(p.qty))
-            
+
             results.append(PositionSnapshot(
                 symbol=p.symbol,
                 qty=float(p.qty),
@@ -1155,6 +1230,38 @@ class PaperAccountStore:
                 mark_is_estimated=p.symbol.upper().strip() in unpriced,
             ))
         return results
+
+    def get_account_and_positions(self) -> Tuple[AccountSnapshot, List[PositionSnapshot]]:
+        """``(get_account(), get_open_positions())`` from ONE database read and
+        ONE live mark, so the two agree (a fill landing between two separate
+        reads can't split them) and the positions are priced once, not twice.
+
+        Same values as the two calls made back to back. A read-only store
+        missing either table falls back to those two calls, which keep their
+        own missing-table behavior.
+        """
+        if self._readonly:
+            try:
+                insp = inspect(self.engine)
+                both = insp.has_table("paper_account") and insp.has_table("paper_positions")
+            except Exception:
+                both = False
+            if not both:
+                return self.get_account(), self.get_open_positions()
+
+        with session_scope(self.Session) as session:
+            acc = session.query(PaperAccount).filter_by(id=1).first()
+            cash = float(acc.cash_balance) if acc else 0.0
+            positions = self._detach_positions(
+                session.query(PaperPosition).filter(PaperPosition.qty != 0).all()
+            )
+
+        self.last_unpriced_symbols = []
+        if not positions:
+            return AccountSnapshot(equity=cash, cash=cash, buying_power=cash), []
+        snapshots = self._position_snapshots(positions, self._resolve_position_prices(positions))
+        equity = cash + sum(float(ps.market_value) for ps in snapshots)
+        return AccountSnapshot(equity=equity, cash=cash, buying_power=cash), snapshots
 
     def reset_account(self, starting_cash: Optional[float] = None) -> None:
         """
@@ -1436,6 +1543,19 @@ class PaperAccountStore:
             if not (math.isfinite(fees_val) and fees_val >= 0.0):
                 raise ValueError("Commission and fees must be finite and non-negative")
         except (ValueError, TypeError):
+            # Idempotency first: a retry of an already-FILLED client_order_id
+            # is a no-op that returns the original result, whatever its inputs.
+            # This reject branch used to run before that check and overwrite
+            # the FILLED row with REJECTED, so the next valid retry filled (and
+            # debited cash) a second time
+            # (docs/known_issues/paper_apply_fill_filled_order_overwrite_2026_11.md).
+            with session_scope(self.Session) as session:
+                if self._already_filled(session, client_order_id):
+                    logger.info(
+                        "Paper fill %s already applied; ignoring a duplicate with "
+                        "invalid inputs.", client_order_id,
+                    )
+                    return True
             logger.warning(
                 f"Rejecting single-leg order {client_order_id}: invalid fill_price "
                 f"{fill_price}, qty {qty} or commission_and_fees {commission_and_fees}"
@@ -1701,14 +1821,26 @@ class PaperAccountStore:
                 logger.info("Paper fill %s already applied; skipping duplicate.", client_order_id)
                 return True
 
-            # Validate all legs have a positive fill_price before processing
+            # Validate every leg's fill_price/qty and the order-level cash
+            # inputs before processing. `x <= 0.0` is False for NaN, so the
+            # check is `not (isfinite(x) and x > 0)` (same as apply_fill): a
+            # NaN that got through would make `acc.cash_balance +=
+            # net_cash_impact` NaN for good (bug sweep 2026-11, P4).
+            _ml_reason = _invalid_option_order_inputs(
+                net_cash_impact, commission_and_fees, collateral_required
+            )
             for leg in legs:
                 try:
                     price = float(leg.get("fill_price", 0.0))
-                    if price <= 0.0:
-                        raise ValueError("Price must be positive")
+                    if not (math.isfinite(price) and price > 0.0):
+                        raise ValueError("Price must be positive and finite")
+                    leg_qty_chk = float(leg.get("qty", contracts))
+                    if not (math.isfinite(leg_qty_chk) and leg_qty_chk > 0.0):
+                        raise ValueError("Leg qty must be positive and finite")
+                    if _ml_reason is not None:
+                        raise ValueError(_ml_reason)
                 except (ValueError, TypeError):
-                    logger.warning(f"Rejecting multi-leg order {client_order_id}: missing or invalid fill_price in leg")
+                    logger.warning(f"Rejecting multi-leg order {client_order_id}: missing or invalid fill_price/qty/cash input in leg")
                     self._insert_order(
                         # Bare `symbol`, matching every other rejection/success
                         # path in this file -- strategy attribution lives in
@@ -1721,6 +1853,14 @@ class PaperAccountStore:
                         strategy_id, pilot_id, experiment_arm, None, "parent"
                     )
                     return False
+            if _ml_reason is not None:  # an order with no legs skips the loop
+                logger.warning("Rejecting multi-leg order %s: %s", client_order_id, _ml_reason)
+                self._insert_order(
+                    session, client_order_id, symbol, "SELL",
+                    float(contracts), 0.0, None, OrderStatus.REJECTED, float(contracts),
+                    strategy_id, pilot_id, experiment_arm, None, "parent"
+                )
+                return False
 
             # Check cash sufficiency
             if net_cash_impact < 0 and acc.cash_balance < abs(net_cash_impact):
@@ -1959,23 +2099,41 @@ class PaperAccountStore:
                 logger.info("Paper fill %s already applied; skipping duplicate.", client_order_id)
                 return True
 
-            # Validate all legs have a positive price before processing
+            # Validate all legs have a positive, finite price and qty (and the
+            # order-level cash inputs are finite) before processing -- the
+            # same NaN-safe form as apply_fill (bug sweep 2026-11, P4).
+            _roll_reason = _invalid_option_order_inputs(
+                net_cash_impact, commission_and_fees, collateral_required
+            )
             for leg in all_legs:
                 try:
                     price_val = leg.get("fill_price")
                     if price_val is None:
                         price_val = leg.get("raw_price")
                     price = float(price_val if price_val is not None else 0.0)
-                    if price <= 0.0:
-                        raise ValueError("Price must be positive")
+                    if not (math.isfinite(price) and price > 0.0):
+                        raise ValueError("Price must be positive and finite")
+                    leg_qty_chk = float(leg.get("qty", contracts))
+                    if not (math.isfinite(leg_qty_chk) and leg_qty_chk > 0.0):
+                        raise ValueError("Leg qty must be positive and finite")
+                    if _roll_reason is not None:
+                        raise ValueError(_roll_reason)
                 except (ValueError, TypeError):
-                    logger.warning(f"Rejecting roll order {client_order_id}: missing or invalid fill_price/raw_price in leg")
+                    logger.warning(f"Rejecting roll order {client_order_id}: missing or invalid fill_price/raw_price/qty/cash input in leg")
                     self._insert_order(
                         session, client_order_id, f"ROLL {symbol}", "BUY" if net_cash_impact < 0 else "SELL",
                         float(contracts), 0.0, None, OrderStatus.REJECTED, float(contracts),
                         strategy_id, pilot_id, experiment_arm, None, "parent"
                     )
                     return False
+            if _roll_reason is not None:  # a roll with no legs skips the loop
+                logger.warning("Rejecting roll order %s: %s", client_order_id, _roll_reason)
+                self._insert_order(
+                    session, client_order_id, f"ROLL {symbol}", "SELL",
+                    float(contracts), 0.0, None, OrderStatus.REJECTED, float(contracts),
+                    strategy_id, pilot_id, experiment_arm, None, "parent"
+                )
+                return False
 
             # Check cash sufficiency
             if net_cash_impact < 0 and acc.cash_balance < abs(net_cash_impact):
@@ -2256,6 +2414,18 @@ class PaperAccountStore:
             )
             session.add(po)
         else:
+            # A FILLED row is terminal: cash and the position already moved for
+            # it, so no later write (every reject branch lands here) may turn it
+            # back into something _already_filled() would not recognise.
+            if (
+                str(getattr(po.status, "value", po.status)) == OrderStatus.FILLED.value
+                and str(getattr(status, "value", status)) != OrderStatus.FILLED.value
+            ):
+                logger.warning(
+                    "Paper order %s is already FILLED; refusing to overwrite it "
+                    "with %s.", client_order_id, getattr(status, "value", status),
+                )
+                return
             po.status = status
             po.filled_qty = filled_qty
             po.filled_avg_price = fill_price
@@ -2918,8 +3088,17 @@ class PaperAccountStore:
                 # Resolve underlying spot price
                 spot = None
                 quote = quotes.get(ticker.upper())
-                if quote and getattr(quote, "price", None):
-                    spot = float(quote.price)
+                if quote is not None:
+                    try:
+                        _spot_raw = float(getattr(quote, "price", None))
+                    except (TypeError, ValueError):
+                        _spot_raw = None
+                    # A NaN spot is truthy and `max(0.0, nan - strike)` is
+                    # 0.0, so it used to settle an in-the-money option
+                    # EXPIRED worthless. Non-finite or <= 0 is "spot unknown"
+                    # (bug sweep 2026-11, P4).
+                    if _spot_raw is not None and math.isfinite(_spot_raw) and _spot_raw > 0.0:
+                        spot = _spot_raw
                 if spot is None:
                     # No honest spot price available -- do NOT fabricate one
                     # (CONSTRAINT #4). Leave the position open so a later
@@ -2927,7 +3106,7 @@ class PaperAccountStore:
                     # settle it at its actual intrinsic value instead of
                     # silently forcing it to zero.
                     logger.warning(
-                        "settle_expired_options: no quote available for %s "
+                        "settle_expired_options: no usable (finite, > 0) quote for %s "
                         "(expired %s); skipping settlement rather than "
                         "fabricating spot=strike.",
                         ticker, exp_str,

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime, timezone
 
 import pandas as pd
 import pytest
@@ -45,6 +45,14 @@ def _one(tmp_path, today=TODAY):
     assert out["error"] is None and len(out["studies"]) == 1
     json.dumps(out, allow_nan=False)  # strict JSON: no NaN/inf anywhere
     return out["studies"][0]
+
+
+def _ident(study=None):
+    """The identity fields a CLI-frozen report embeds: start_date, arms and the
+    registry's freeze_identity (rebased_at, entry_profiles), like a genuine file."""
+    study = study or SMALL
+    return {"start_date": study.start_date.isoformat(), "arms": dict(study.arms),
+            **rsr.freeze_identity(study)}
 
 
 def _write_frozen(tmp_path, text):
@@ -106,7 +114,7 @@ def test_frozen_read_is_returned_verbatim_with_nan_nulled(monkeypatch, tmp_path)
     legs = _cohort(SMALL, 24)
     _feed(monkeypatch, legs, _real(legs))
     _write_frozen(tmp_path, json.dumps({
-        "study_id": SMALL.study_id, "today_et": "2026-12-20", "recommended_arm": "B",
+        **_ident(), "study_id": SMALL.study_id, "today_et": "2026-12-20", "recommended_arm": "B",
         "results": {"B": {"verdict": "ADOPT", "mean_d": 0.01, "lower_bound": float("nan")}},
     }))
     s = _one(tmp_path)
@@ -119,7 +127,7 @@ def test_frozen_read_is_returned_verbatim_with_nan_nulled(monkeypatch, tmp_path)
 
 def test_frozen_wins_even_when_data_is_unavailable(monkeypatch, tmp_path):
     _feed(monkeypatch, pd.DataFrame(), None)
-    _write_frozen(tmp_path, json.dumps({"study_id": SMALL.study_id, "today_et": "2026-12-20",
+    _write_frozen(tmp_path, json.dumps({**_ident(), "study_id": SMALL.study_id, "today_et": "2026-12-20",
                                         "results": {"B": {"verdict": "KEEP"}}}))
     assert _one(tmp_path)["read_state"] == "frozen"
 
@@ -134,7 +142,7 @@ def test_a_frozen_file_that_is_not_this_studys_read_is_unreadable(monkeypatch, t
     legs = _cohort(SMALL, 24)
     _feed(monkeypatch, legs, _real(legs))
     if body.get("study_id") == "__SELF__":
-        body = dict(body, study_id=SMALL.study_id)
+        body = dict(body, study_id=SMALL.study_id, **_ident())
     _write_frozen(tmp_path, json.dumps(body))
     s = _one(tmp_path)
     assert s["read_state"] == "frozen_unreadable" and s["frozen_read"] is None
@@ -319,19 +327,22 @@ def test_entry_study_card_reads_its_observed_sessions(monkeypatch, tmp_path):
     progress block is real, not 'observed sessions unavailable'."""
     seen = {}
 
-    def observed(self, study_id, *, strict=False):
+    def observed(self, study_id, *, strict=False, since=None):
         seen["strict"] = strict
+        seen["since"] = since
         return {"2026-11-25"}
 
     _s3_only(monkeypatch, observed)
     s = _one(tmp_path, today=date(2026, 11, 27))
-    assert seen == {"strict": True}
+    # A re-based study (S3 amendment 8) counts only runs at or after its cutoff.
+    assert seen == {"strict": True, "since": rs.study_starts_at(_S3)}
+    assert seen["since"] == _S3.rebased_at
     assert s["kind"] == "entry" and s["read_state"] == "collecting"
     assert s["frozen_read"] is None
 
 
 def test_entry_study_card_unreadable_sessions_are_data_unavailable(monkeypatch, tmp_path):
-    def observed(self, study_id, *, strict=False):
+    def observed(self, study_id, *, strict=False, since=None):
         raise RuntimeError("db locked")
 
     _s3_only(monkeypatch, observed)
@@ -352,7 +363,7 @@ def test_entry_report_without_results_is_not_pending_for_want_of_them():
 
 
 def test_entry_study_card_shows_its_own_preregistration_and_session_progress(monkeypatch, tmp_path):
-    _s3_only(monkeypatch, lambda self, study_id, *, strict=False: {"2026-11-25"})
+    _s3_only(monkeypatch, lambda self, study_id, *, strict=False, since=None: {"2026-11-25"})
     s = _one(tmp_path, today=date(2026, 11, 27))
     pre = s["preregistered"]
     assert pre["planned_days"] == 60 and pre["min_divergent_weeks"] == 8
@@ -365,14 +376,14 @@ def test_entry_study_card_shows_its_own_preregistration_and_session_progress(mon
 def test_entry_study_does_not_need_the_real_closes(monkeypatch, tmp_path):
     """S3's agreement is against the entry-decision log, so unreadable paper
     closes (S2's source) do not make its card unavailable."""
-    _s3_only(monkeypatch, lambda self, study_id, *, strict=False: {"2026-11-25"})
+    _s3_only(monkeypatch, lambda self, study_id, *, strict=False, since=None: {"2026-11-25"})
     monkeypatch.setattr(rsr, "_load_real_closes", lambda: None)
     s = _one(tmp_path, today=date(2026, 11, 27))
     assert s["read_state"] == "collecting"
 
 
 def test_frozen_entry_study_skips_the_decision_log_read(monkeypatch, tmp_path):
-    _s3_only(monkeypatch, lambda self, study_id, *, strict=False: {"2026-11-25"})
+    _s3_only(monkeypatch, lambda self, study_id, *, strict=False, since=None: {"2026-11-25"})
 
     def no_read(since):
         raise AssertionError("the decision log is read for a frozen study")
@@ -380,7 +391,7 @@ def test_frozen_entry_study_skips_the_decision_log_read(monkeypatch, tmp_path):
     monkeypatch.setattr(rsr, "_load_entry_decisions", no_read)
     p = tmp_path / "rule_studies" / f"{_S3.study_id}_read.json"
     p.parent.mkdir(parents=True)
-    p.write_text(json.dumps({"study_id": _S3.study_id, "today_et": "2026-11-27",
+    p.write_text(json.dumps({**_ident(_S3), "study_id": _S3.study_id, "today_et": "2026-11-27",
                              "results": {"B": {"verdict": "KEEP"}}}))
     s = _one(tmp_path, today=date(2026, 11, 27))
     assert s["read_state"] == "frozen"
@@ -409,3 +420,360 @@ def test_concurrent_misses_compute_once(monkeypatch, tmp_path):
     for t in threads:
         t.join(5)
     assert len(calls) == 1
+
+
+# -- re-base (S3 amendment 8) -------------------------------------------------------
+
+def test_preregistered_carries_start_fields_without_rebase(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 5)
+    _feed(monkeypatch, legs, _real(legs))
+    pre = _one(tmp_path)["preregistered"]
+    rebased, starts = prs.study_start(SMALL)
+    assert pre["starts_at"] == starts.isoformat()
+    assert pre["rebased_at"] == (rebased.isoformat() if rebased else None)
+    # 00:00 ET of start_date when the study was never re-based.
+    if rebased is None:
+        from zoneinfo import ZoneInfo
+        assert starts.astimezone(ZoneInfo("America/New_York")).date() == SMALL.start_date
+        assert starts.astimezone(ZoneInfo("America/New_York")).hour == 0
+
+
+def test_preregistered_uses_the_registry_start_helpers(monkeypatch, tmp_path):
+    cut = datetime(2026, 11, 25, 19, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(rs, "study_starts_at", lambda study: cut, raising=False)
+    monkeypatch.setattr(rs, "study_rebased_at", lambda study: cut, raising=False)
+    legs = _cohort(SMALL, 5)
+    _feed(monkeypatch, legs, _real(legs))
+    pre = _one(tmp_path)["preregistered"]
+    assert pre["rebased_at"] == pre["starts_at"] == cut.isoformat()
+
+
+def _frozen_with(tmp_path, **override):
+    body = {**_ident(), "study_id": SMALL.study_id, "today_et": "2026-12-20",
+            "results": {"B": {"verdict": "ADOPT"}}}
+    body.update(override)
+    return _write_frozen(tmp_path, json.dumps(body))
+
+
+def test_frozen_read_with_matching_content_is_accepted(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 24)
+    _feed(monkeypatch, legs, _real(legs))
+    # JSON round-trip floats vs registry values compare numerically
+    _frozen_with(tmp_path, arms={k: float(v) for k, v in SMALL.arms.items()})
+    assert _one(tmp_path)["read_state"] == "frozen"
+
+
+def test_frozen_read_with_a_different_start_date_is_unreadable(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 24)
+    _feed(monkeypatch, legs, _real(legs))
+    _frozen_with(tmp_path, start_date="2020-01-01")
+    s = _one(tmp_path)
+    assert s["read_state"] == "frozen_unreadable" and s["frozen_read"] is None
+    assert "start_date" in s["read_state_detail"]
+
+
+def test_frozen_read_with_different_arms_is_unreadable(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 24)
+    _feed(monkeypatch, legs, _real(legs))
+    _frozen_with(tmp_path, arms={"A": 2.5, "B": 2.0, "C": 9.9})
+    s = _one(tmp_path)
+    assert s["read_state"] == "frozen_unreadable" and s["frozen_read"] is None
+    assert "arms" in s["read_state_detail"]
+
+
+def test_frozen_read_missing_identity_fields_rule(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 24)
+    _feed(monkeypatch, legs, _real(legs))
+    _write_frozen(tmp_path, json.dumps({"study_id": SMALL.study_id, "today_et": "2026-12-20",
+                                        "results": {"B": {"verdict": "ADOPT"}}}))
+    # never re-based: arms cannot have changed, a legacy file without the keys reads
+    assert _one(tmp_path)["read_state"] == "frozen"
+    # re-based: a file that cannot prove its definitions fails closed
+    prs.clear_cache()
+    cut = datetime(2026, 11, 25, 19, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(rs, "study_rebased_at", lambda study: cut, raising=False)
+    monkeypatch.setattr(rs, "study_starts_at", lambda study: cut, raising=False)
+    assert _one(tmp_path)["read_state"] == "frozen_unreadable"
+
+
+def test_frozen_read_mtime_is_irrelevant(monkeypatch, tmp_path):
+    """An old-arm read stays unreadable however fresh its mtime (copy/restore/touch),
+    and a matching read stays frozen however old its mtime."""
+    import os
+    import time
+
+    legs = _cohort(SMALL, 24)
+    _feed(monkeypatch, legs, _real(legs))
+    p = _frozen_with(tmp_path, arms={"A": 1.0, "B": 2.0, "C": 3.0})
+    now = time.time()
+    os.utime(p, (now + 86400, now + 86400))  # touched into the future
+    assert _one(tmp_path)["read_state"] == "frozen_unreadable"
+    prs.clear_cache()
+    p.write_text(json.dumps({**_ident(), "study_id": SMALL.study_id, "today_et": "2026-12-20",
+                             "results": {"B": {"verdict": "ADOPT"}}}))
+    os.utime(p, (1, 1))  # epoch-old
+    assert _one(tmp_path)["read_state"] == "frozen"
+
+
+# -- read_frame pushdown (S3 amendment 8) -------------------------------------------
+
+class _PushdownStore:
+    """A store whose read_frame takes since= / study_ids= (records each call)."""
+
+    def __init__(self, frames):
+        self.frames, self.calls = frames, []
+
+    def read_frame(self, study_id=None, status=None, *, strict=False, since=None, study_ids=None):
+        self.calls.append({"strict": strict, "since": since,
+                           "study_ids": None if study_ids is None else list(study_ids)})
+        key = tuple(study_ids) if study_ids is not None else None
+        return self.frames.get(key, pd.DataFrame(columns=["id", "study_id"]))
+
+
+def test_read_study_legs_pushes_down_only_the_rebased_study(monkeypatch):
+    plain, rebased_study = replace(SMALL, study_id="plain"), replace(SMALL, study_id="rebased")
+    cut = datetime(2026, 11, 25, 20, 45, tzinfo=timezone.utc)
+    real_start = prs.study_start
+    monkeypatch.setattr(prs, "study_start",
+                        lambda s: (cut, cut) if s.study_id == "rebased" else real_start(s))
+    store = _PushdownStore({
+        ("plain",): pd.DataFrame({"id": [1, 4], "study_id": ["plain", "plain"]}),
+        ("rebased",): pd.DataFrame({"id": [3], "study_id": ["rebased"]}),
+    })
+    df = prs.read_study_legs(store, [plain, rebased_study], strict=True)
+    assert store.calls == [
+        {"strict": True, "since": cut, "study_ids": ["rebased"]},
+        {"strict": True, "since": None, "study_ids": ["plain"]},
+    ]
+    assert df["id"].tolist() == [1, 3, 4]  # ordered by leg id, like read_frame
+
+
+def test_read_study_legs_reads_whole_on_an_older_store():
+    class _Old:
+        def __init__(self):
+            self.kw = None
+
+        def read_frame(self, study_id=None, status=None, *, strict=False):
+            self.kw = {"study_id": study_id, "strict": strict}
+            return pd.DataFrame({"id": [7]})
+
+    old = _Old()
+    assert prs.read_study_legs(old, [SMALL], strict=True)["id"].tolist() == [7]
+    assert old.kw == {"study_id": None, "strict": True}
+
+
+def test_read_study_legs_strict_errors_propagate():
+    class _Broken(_PushdownStore):
+        def read_frame(self, *a, **k):
+            raise RuntimeError("database is locked")
+
+    with pytest.raises(RuntimeError):
+        prs.read_study_legs(_Broken({}), [SMALL], strict=True)
+
+
+def test_count_legs_before_start_counts_in_sql(monkeypatch, tmp_path):
+    store = rss.RuleShadowStore(db_url=f"sqlite:///{tmp_path / 'legs.db'}")
+    cut = datetime(2026, 11, 25, 20, 45, tzinfo=timezone.utc)
+    early, late = datetime(2026, 11, 25, 15, 0, tzinfo=timezone.utc), datetime(2026, 11, 25, 21, 0, tzinfo=timezone.utc)
+    legs = [{"study_id": SMALL.study_id, "arm": arm, "symbol": sym, "source_entry_ts": ts,
+             "source_entry_price": 10.0, "atr_multiple": 2.5}
+            for sym, ts in (("AAA", early), ("BBB", early), ("CCC", late)) for arm in ("A", "B")]
+    assert store.open_legs(legs, opened_at=late) == 6
+    assert prs.count_legs_before_start(store, SMALL) == 0  # never re-based: nothing excluded
+    monkeypatch.setattr(prs, "study_start", lambda s: (cut, cut))
+    assert prs.count_legs_before_start(store, SMALL) == 4
+    assert prs.count_legs_before_start(store, replace(SMALL, study_id="other")) == 0
+
+
+def test_count_legs_before_start_is_none_when_unreadable(monkeypatch):
+    cut = datetime(2026, 11, 25, 20, 45, tzinfo=timezone.utc)
+    monkeypatch.setattr(prs, "study_start", lambda s: (cut, cut))
+
+    class _NoEngine:
+        @property
+        def engine(self):
+            raise RuntimeError("no engine")
+
+    assert prs.count_legs_before_start(_NoEngine(), SMALL) is None  # unavailable, never 0
+
+
+def test_count_legs_before_start_missing_table_is_zero(monkeypatch, tmp_path):
+    from sqlalchemy import create_engine
+
+    cut = datetime(2026, 11, 25, 20, 45, tzinfo=timezone.utc)
+    monkeypatch.setattr(prs, "study_start", lambda s: (cut, cut))
+
+    class _Empty:
+        engine = create_engine(f"sqlite:///{tmp_path / 'empty.db'}")
+
+    assert prs.count_legs_before_start(_Empty(), SMALL) == 0
+
+
+# -- frozen identity: rebased_at and entry_profiles ---------------------------------
+
+def test_frozen_read_with_a_different_rebased_at_is_unreadable(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 24)
+    _feed(monkeypatch, legs, _real(legs))
+    cut = datetime(2026, 11, 25, 20, 45, tzinfo=timezone.utc)
+    monkeypatch.setattr(rs, "study_rebased_at", lambda study: cut, raising=False)
+    monkeypatch.setattr(rs, "study_starts_at", lambda study: cut, raising=False)
+    _frozen_with(tmp_path, rebased_at=None)  # frozen before the re-base
+    s = _one(tmp_path)
+    assert s["read_state"] == "frozen_unreadable" and "rebased_at" in s["read_state_detail"]
+    prs.clear_cache()
+    _frozen_with_path = tmp_path / "rule_studies" / f"{SMALL.study_id}_read.json"
+    body = json.loads(_frozen_with_path.read_text())
+    body["rebased_at"] = cut.isoformat()
+    _frozen_with_path.write_text(json.dumps(body))
+    assert _one(tmp_path)["read_state"] == "frozen"
+
+
+def test_frozen_read_with_rebased_at_on_a_never_rebased_study_is_unreadable(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 24)
+    _feed(monkeypatch, legs, _real(legs))
+    _frozen_with(tmp_path, rebased_at="2026-11-25T20:45:00+00:00")
+    assert _one(tmp_path)["read_state"] == "frozen_unreadable"
+
+
+def test_frozen_read_entry_profiles_compared_through_freeze_identity(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 24)
+    _feed(monkeypatch, legs, _real(legs))
+    want = {"A": {"earnings_blackout_days": 0}, "H": {"earnings_blackout_days": 5}}
+    monkeypatch.setattr(rsr, "freeze_identity",
+                        lambda study: {"rebased_at": None, "entry_profiles": want}, raising=False)
+    _frozen_with(tmp_path, entry_profiles={"A": {"earnings_blackout_days": 0},
+                                           "H": {"earnings_blackout_days": 3}})
+    s = _one(tmp_path)
+    assert s["read_state"] == "frozen_unreadable" and "entry profiles" in s["read_state_detail"]
+    prs.clear_cache()
+    _frozen_with_path = tmp_path / "rule_studies" / f"{SMALL.study_id}_read.json"
+    body = json.loads(_frozen_with_path.read_text())
+    body["entry_profiles"] = want
+    _frozen_with_path.write_text(json.dumps(body))
+    assert _one(tmp_path)["read_state"] == "frozen"
+    prs.clear_cache()
+    body.pop("entry_profiles")  # predates the key: not judged on it
+    _frozen_with_path.write_text(json.dumps(body))
+    assert _one(tmp_path)["read_state"] == "frozen"
+
+
+def test_read_study_legs_keeps_numeric_dtype_across_an_all_none_frame(monkeypatch):
+    import warnings
+
+    a, b = replace(SMALL, study_id="a"), replace(SMALL, study_id="b")
+    cut = datetime(2026, 11, 25, 20, 45, tzinfo=timezone.utc)
+    monkeypatch.setattr(prs, "study_start", lambda s: (cut, cut) if s.study_id == "b" else (None, cut))
+    store = _PushdownStore({
+        ("a",): pd.DataFrame({"id": [1], "study_id": ["a"], "net_ret": [0.02]}),
+        ("b",): pd.DataFrame({"id": [2], "study_id": ["b"], "net_ret": pd.Series([None], dtype=object)}),
+    })
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        df = prs.read_study_legs(store, [a, b])
+    assert df["net_ret"].dtype.kind == "f" and df["net_ret"].isna().tolist() == [False, True]
+
+
+# -- entry_rules_check: live paper entry rules vs the control arm (settings only) --
+
+def _rules(card):
+    return {r["rule"]: r for r in card["entry_rules_check"]}
+
+
+def _s3_with_control(monkeypatch, profile):
+    """S3 with a test-chosen control profile, so these tests don't pin the
+    registry's current arm values (they are re-based by amendment)."""
+    s3 = replace(_S3, entry_profiles={**dict(_S3.entry_profiles), _S3.control_arm: profile})
+    _s3_only(monkeypatch, lambda self, study_id, *, strict=False: {"2026-11-25"})
+    monkeypatch.setattr(rs, "RULE_STUDIES", (s3,))
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_SKIP_REGIME_GATES", True)
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_REGIME_VETO_ENABLED", False)
+    monkeypatch.setattr(settings, "HMM_REGIME_GATE_MODE", "size_down")
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER", 0.25)
+    return s3
+
+
+def test_entry_rules_check_no_caps_control_with_live_caps_off(monkeypatch, tmp_path):
+    _s3_with_control(monkeypatch, rs.EntryArmProfile(None, None, None, 0.25, False))
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", 0)
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", 0)
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_MAX_RUNUP_20D", 0.0)
+    rows = _rules(_one(tmp_path, today=date(2026, 11, 27)))
+    # earnings_blackout_days: S3 arm H's rule, added to the control profile by
+    # amendment 8 (#1387) after this check was written; off in the control.
+    assert set(rows) == {"max_new_entries_per_day", "max_positions_per_sector",
+                         "max_runup_20d", "regime_size_floor", "regime_veto",
+                         "earnings_blackout_days"}
+    assert rows["earnings_blackout_days"]["label"] == "Earnings blackout"
+    assert rows["earnings_blackout_days"]["matches"] is True
+    sector = rows["max_positions_per_sector"]
+    # 0 = off is reported as None (off), never as a cap of 0.
+    assert sector == {"rule": "max_positions_per_sector", "label": "Sector cap",
+                      "setting": "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR",
+                      "live": None, "live_readable": True, "control": None, "matches": True}
+    assert rows["regime_size_floor"]["live"] == 0.25 and rows["regime_size_floor"]["matches"] is True
+    assert rows["regime_veto"]["live"] is False and rows["regime_veto"]["matches"] is True
+
+
+def test_entry_rules_check_live_sector_cap_on_differs_from_no_caps_control(monkeypatch, tmp_path):
+    _s3_with_control(monkeypatch, rs.EntryArmProfile(None, None, None, 0.25, False))
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", 0)
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", 2)
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_MAX_RUNUP_20D", 0.0)
+    card = _one(tmp_path, today=date(2026, 11, 27))
+    sector = _rules(card)["max_positions_per_sector"]
+    assert sector["live"] == 2.0 and sector["control"] is None and sector["matches"] is False
+    # The same comparison the pause check makes: the study is paused on it.
+    assert card["paused"] is True and "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR" in card["pause_reason"]
+
+
+def test_entry_rules_check_capped_control_matches_live_cap(monkeypatch, tmp_path):
+    _s3_with_control(monkeypatch, rs.EntryArmProfile(None, 2, None, 0.25, False))
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", 2)
+    sector = _rules(_one(tmp_path, today=date(2026, 11, 27)))["max_positions_per_sector"]
+    assert sector["live"] == 2.0 and sector["control"] == 2.0 and sector["matches"] is True
+
+
+def test_entry_rules_check_unreadable_live_value_is_not_a_value(monkeypatch, tmp_path):
+    _s3_with_control(monkeypatch, rs.EntryArmProfile(None, None, None, 0.25, False))
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", True)  # a bool is not a cap
+    sector = _rules(_one(tmp_path, today=date(2026, 11, 27)))["max_positions_per_sector"]
+    assert sector["live_readable"] is False and sector["live"] is None and sector["matches"] is None
+
+
+def test_entry_rules_check_regime_veto_block_mode_counts_as_veto(monkeypatch, tmp_path):
+    _s3_with_control(monkeypatch, rs.EntryArmProfile(None, None, None, 0.25, False))
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_SKIP_REGIME_GATES", False)
+    monkeypatch.setattr(settings, "HMM_REGIME_GATE_MODE", "block")
+    veto = _rules(_one(tmp_path, today=date(2026, 11, 27)))["regime_veto"]
+    assert veto["live"] is True and veto["control"] is False and veto["matches"] is False
+
+
+def test_entry_rules_check_is_null_for_an_exit_study(monkeypatch, tmp_path):
+    _feed(monkeypatch, pd.DataFrame(), [])
+    assert _one(tmp_path)["entry_rules_check"] is None
+
+
+def test_entry_rules_check_carries_no_outcome_fields(monkeypatch, tmp_path):
+    """No peeking: the check is settings only, never a return, P&L or close."""
+    _s3_with_control(monkeypatch, rs.EntryArmProfile(None, None, None, 0.25, False))
+    for row in _one(tmp_path, today=date(2026, 11, 27))["entry_rules_check"]:
+        assert set(row) == {"rule", "label", "setting", "live", "live_readable", "control", "matches"}
+
+
+def test_entry_rules_check_veto_row_follows_pause_reason(monkeypatch, tmp_path):
+    """A no-veto control also needs the regime gates skipped in size_down mode
+    (pause_reason's rule): with the gates not skipped the row does not match."""
+    _s3_with_control(monkeypatch, rs.EntryArmProfile(None, None, None, 0.25, False))
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_SKIP_REGIME_GATES", False)
+    monkeypatch.setattr(settings, "HMM_REGIME_GATE_MODE", "size_down")
+    card = _one(tmp_path, today=date(2026, 11, 27))
+    veto = _rules(card)["regime_veto"]
+    assert veto["live"] is False and veto["control"] is False and veto["matches"] is False
+    assert card["paused"] is True
+
+
+def test_entry_rules_check_zero_control_reads_off(monkeypatch, tmp_path):
+    _s3_with_control(monkeypatch, rs.EntryArmProfile(None, 0, None, 0.25, False))
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", 0)
+    row = _rules(_one(tmp_path, today=date(2026, 11, 27)))["max_positions_per_sector"]
+    assert row["control"] is None and row["matches"] is True

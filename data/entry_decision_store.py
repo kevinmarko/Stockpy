@@ -71,13 +71,13 @@ FRAME_COLUMNS = [
     "sector", "signal", "outcome", "reason", "detail", "rule_value", "threshold",
     "kelly_target", "effective_weight", "regime_multiplier", "sizing_source", "decision_price", "price_source", "fill_price",
     "roc_20", "rule_runup", "rule_earnings", "rule_cooldown", "rule_caps",
-    "rule_regime", "hmm_risk_on_probability", "would_be_weight",
+    "rule_regime", "hmm_risk_on_probability", "would_be_weight", "session",
     *FWD_COLUMNS, *SPY_COLUMNS, "fill_status", "filled_at", "written_at",
 ]
 # Nullable REAL columns added after the table first shipped; migrated on init.
 _ADDED_REAL_COLUMNS = ("effective_weight", "regime_multiplier", "hmm_risk_on_probability", "would_be_weight")
 # Nullable VARCHAR columns added the same way (name -> SQL type).
-_ADDED_STRING_COLUMNS = {"rule_regime": "VARCHAR(64)"}
+_ADDED_STRING_COLUMNS = {"rule_regime": "VARCHAR(64)", "session": "VARCHAR(16)"}
 PENDING_COLUMNS = ["id", "trading_date", "symbol", "decision_price", "outcome", *FWD_COLUMNS, *SPY_COLUMNS]
 
 
@@ -115,6 +115,7 @@ class EntryDecisionRow(Base):
     rule_regime = Column(String(64), nullable=True)  # regime veto verdict (S3 arm F)
     hmm_risk_on_probability = Column(Float, nullable=True)  # HMM P(risk-on) the cycle sized with
     would_be_weight = Column(Float, nullable=True)  # weight a rule-withheld BUY would have had (S3)
+    session = Column(String(16), nullable=True)  # paper session: regular / pre / post (None = before 2026-11-25)
     fwd_ret_5d = Column(Float, nullable=True)
     fwd_ret_10d = Column(Float, nullable=True)
     fwd_ret_20d = Column(Float, nullable=True)
@@ -190,6 +191,13 @@ class EntryDecision:
     #: else the probe), so the S3 entry arms that relax that rule can size it
     #: and the arm's leg weight can be reproduced later. None when not computable.
     would_be_weight: Optional[float] = None
+    #: The paper session the decision was made in: "regular", "pre" or "post"
+    #: (shared/market_hours.py::paper_session). In "pre"/"post" the
+    #: decision_price is the extended-hours ask (price_source "ext_ask") and a
+    #: candidate with no usable quote is skipped with the quote book's reason
+    #: (execution/extended_quotes.py, e.g. "ext_spread_too_wide"). None on rows
+    #: written before extended-hours paper trading (2026-11-25).
+    session: Optional[str] = None
 
 
 _DECISION_FIELDS = frozenset(EntryDecision.__dataclass_fields__)
@@ -346,6 +354,7 @@ class EntryDecisionStore:
                     rule_regime=_clip(d.rule_regime, 64),
                     hmm_risk_on_probability=_finite(d.hmm_risk_on_probability),
                     would_be_weight=_finite(d.would_be_weight),
+                    session=_clip(d.session, 16),
                     written_at=now,
                 ))
             session.add_all(new)

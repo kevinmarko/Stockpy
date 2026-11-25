@@ -53,9 +53,9 @@ which is the Asness-Frazzini-Pedersen (2019) "Quality Minus Junk" construction
 choice. The two modules are complementary, not redundant, and both may be
 active in the aggregate score simultaneously.
 
-LIVE INPUTS (2026-11): opt-in, default OFF
---------------------------------------------
-``settings.SNEQR_LIVE_QUALITY_FACTS_ENABLED`` (default ``False``) makes
+LIVE INPUTS (2026-11): default ON since 2026-11-21
+---------------------------------------------------
+``settings.SNEQR_LIVE_QUALITY_FACTS_ENABLED`` (default ``True``) makes
 ``processing_engine.calculate_fundamental_metrics()`` add both raw inputs to
 the live cycle universe, computed from SEC EDGAR XBRL company facts by
 ``data/sneqr_live_quality_facts.py`` (same math as the backfill:
@@ -208,7 +208,7 @@ SECTOR_COL_FALLBACK = "Sector"
 # Raw factor-input columns this module needs from universe_df. In the live
 # per-cycle path they are written by
 # processing_engine.calculate_fundamental_metrics() only when
-# settings.SNEQR_LIVE_QUALITY_FACTS_ENABLED is True (default False) -- see the
+# settings.SNEQR_LIVE_QUALITY_FACTS_ENABLED is True (the default) -- see the
 # module docstring's "LIVE INPUTS" section.
 # Names are chosen to match this codebase's existing convention (semantic,
 # already-transformed ratio columns written by processing_engine.py --
@@ -352,7 +352,7 @@ class SectorNeutralQualitySignal(SignalModule):
                 logger.warning(
                     "SectorNeutralQualitySignal.pre_compute: missing raw input "
                     "columns %s -- the live SEC EDGAR inputs are not wired "
-                    "because SNEQR_LIVE_QUALITY_FACTS_ENABLED is off (default). "
+                    "because SNEQR_LIVE_QUALITY_FACTS_ENABLED is off (it defaults on). "
                     "Module is inert; scores will be empty (neutral). See "
                     "docs/signals/sector_quality_rank.md's Live Inputs section.",
                     missing_inputs,

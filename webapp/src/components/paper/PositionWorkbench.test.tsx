@@ -171,3 +171,56 @@ describe("PositionWorkbench detail", () => {
     await waitFor(() => expect(screen.getByText("Couldn't load")).toBeInTheDocument());
   });
 });
+
+describe("PositionWorkbench session error", () => {
+  it("the summary-row session tag carries the backend session_error", () => {
+    const first = MOCK_PAPER_PORTFOLIO.positions[0];
+    const portfolio: PaperPortfolioResponse = {
+      ...MOCK_PAPER_PORTFOLIO,
+      positions: [{ ...first, session_error: "orders db unreadable" }],
+    };
+    renderWb({ portfolio });
+    const row = screen.getAllByTestId("position-row")[0];
+    const tag = within(row).getByTestId("session-tag");
+    expect(tag.getAttribute("title")).toContain("Session error: orders db unreadable");
+  });
+
+  it("the expanded leg quote row spans every column of the legs table", async () => {
+    renderWb({ selectedSymbol: "MFIN" });
+    const toggle = await screen.findAllByRole("button", { name: /Show entry quote for/ });
+    await userEvent.click(toggle[0]);
+    const cell = (await screen.findByTestId("leg-quote-row")).querySelector("td")!;
+    const headers = cell.closest("table")!.querySelectorAll("thead th").length;
+    expect(Number(cell.getAttribute("colspan"))).toBe(headers);
+  });
+});
+
+describe("PositionWorkbench layout", () => {
+  const original = window.matchMedia;
+  afterEach(() => {
+    window.matchMedia = original;
+  });
+  function stubWide(wide: boolean) {
+    window.matchMedia = ((q: string) => ({
+      matches: wide, media: q, onchange: null,
+      addEventListener: () => {}, removeEventListener: () => {},
+      addListener: () => {}, removeListener: () => {}, dispatchEvent: () => false,
+    })) as unknown as typeof window.matchMedia;
+  }
+
+  it("wide: two columns with a sticky detail pane beside the list", () => {
+    stubWide(true);
+    renderWb();
+    const wb = screen.getByTestId("position-workbench");
+    expect(wb.style.gridTemplateColumns).toContain("340px");
+    expect(screen.getByTestId("position-detail-pane").style.position).toBe("sticky");
+  });
+
+  it("narrow: stacked, detail not sticky", () => {
+    stubWide(false);
+    renderWb();
+    expect(screen.getByTestId("position-workbench").style.gridTemplateColumns).not.toContain("340px");
+    expect(screen.getByTestId("position-detail-pane").style.position).not.toBe("sticky");
+  });
+});
+

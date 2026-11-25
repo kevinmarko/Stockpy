@@ -51,11 +51,12 @@ describe("Home (/)", () => {
     expect(await screen.findByTestId("dashboard-title")).toHaveTextContent("Today");
   });
 
-  it("home set to an existing view -> renders that view, with a way back to Today", () => {
+  it("home set to an existing view -> renders that view, with a way back to Today", async () => {
     addOrUpdateView({ name: "Macro Desk", widgets: ONLY_MACRO });
     setHomeSlug("macro-desk");
     renderHome();
-    expect(screen.getByRole("heading", { name: "Macro Desk" })).toBeInTheDocument();
+    // CustomView is lazy-loaded (route-level code splitting), so await its first render.
+    expect(await screen.findByRole("heading", { name: "Macro Desk" })).toBeInTheDocument();
     expect(screen.queryByTestId("dashboard-title")).not.toBeInTheDocument();
     expect(screen.getByTestId("custom-view-is-home")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Open the Today cockpit" })).toHaveAttribute("href", "/today");
@@ -71,7 +72,7 @@ describe("Home (/)", () => {
     const { view } = addOrUpdateView({ name: "Macro Desk", widgets: ONLY_MACRO });
     setHomeSlug(view.slug);
     renderHome();
-    expect(screen.getByRole("heading", { name: "Macro Desk" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Macro Desk" })).toBeInTheDocument();
     act(() => {
       removeView(view.id);
     });

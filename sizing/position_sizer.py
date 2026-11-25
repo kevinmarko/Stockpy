@@ -90,6 +90,23 @@ def _is_measured(value: object) -> bool:
         return False
 
 
+def _is_usable_ceiling(value: object) -> bool:
+    """True for a ceiling that can bound a weight: a non-NaN number >= 0.
+
+    ``+inf`` is usable and means "no cap" (``min(v, inf)`` is ``v``), as it
+    always has. NaN, a negative number (incl. ``-inf``), None or a non-number
+    is unusable: ``min(v, nan)`` is ``v``, so a NaN ceiling would silently
+    disable the clamp, and a negative one would flip signs.
+    """
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return False
+    return not math.isnan(f) and f >= 0.0
+
+
 @dataclass(frozen=True)
 class CapEventSummary:
     """Recent cap-history for one (symbol, strategy_id) pair, read by the
@@ -170,8 +187,10 @@ def detect_raw_cap_binding(
         # The cold-start / post-cutover fallbacks cap at KELLY_CAP since
         # 2026-11-23 and say so in their tag (sizing/vol_target.py::
         # KELLY_CAP_TAG_SUFFIX). Read the tag rather than compare against
-        # ``kelly_cap``: advisory's own vol-target path is not KELLY_CAP-capped
-        # and passes kelly_cap=0.0.
+        # ``kelly_cap``: the tag is set by the function that applied the cap,
+        # whichever cap it was (advisory's own vol-target path, through the same
+        # cold_start_vol_target_weight since 2026-11-25, caps at its
+        # CONFIG["kelly_cap"], not settings.KELLY_CAP).
         from sizing.vol_target import KELLY_CAP_TAG_SUFFIX
         if KELLY_CAP_TAG_SUFFIX in path_tag:
             return COLD_START_KELLY_CAP
@@ -212,6 +231,14 @@ def clamp_with_binding(
     """
     if value is None or (isinstance(value, float) and math.isnan(value)):
         return float("nan"), None
+    # A NaN or negative ceiling (e.g. MAX_POSITION_WEIGHT=nan from a settings
+    # write) would disable the clamp: min(value, nan) is `value`. An unusable
+    # ceiling fails closed to 0.0 and is reported as the binding constraint.
+    # +inf still means "no cap".
+    if not _is_usable_ceiling(ceiling):
+        logger.warning("clamp_with_binding: %s ceiling %r is unusable; weight 0.0.",
+                       constraint_name, ceiling)
+        return 0.0, constraint_name
     clamped = max(0.0, min(value, ceiling))
     bound = constraint_name if value > ceiling + epsilon else None
     return clamped, bound
@@ -513,6 +540,24 @@ def apply_portfolio_gross_cap(
             "they cannot silently disable the cap for every other name -- "
             "each keeps its own untouched (still non-finite) weight.",
             len(nonfinite_symbols), sorted(nonfinite_symbols),
+        )
+
+    if not _is_usable_ceiling(max_gross):
+        # An unusable ceiling (NaN, -inf, negative -- e.g. a bad
+        # MAX_PORTFOLIO_GROSS settings write) used to disable the cap
+        # (min(1.0, nan / gross) is 1.0) or flip every weight negative. A
+        # risk ceiling fails closed: every finite name goes to 0.0. +inf is
+        # usable and means "no cap", as it always has.
+        logger.warning(
+            "apply_portfolio_gross_cap: max_gross=%r is unusable; every finite weight -> 0.0.",
+            max_gross,
+        )
+        scaled = {symbol: 0.0 for symbol in finite_weights}
+        for symbol in nonfinite_symbols:
+            scaled[symbol] = per_name_weights[symbol]
+        return PortfolioCapResult(
+            scaled_weights=scaled, scale_factor=0.0, was_capped=True,
+            binding_constraint=PORTFOLIO_GROSS, method="unusable_max_gross",
         )
 
     if cov_matrix is not None and target_vol is not None:

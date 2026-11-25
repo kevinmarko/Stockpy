@@ -121,12 +121,10 @@ CURRENT_DEBT: List[str] = [
     "Current Debt",
     "Current Debt And Capital Lease Obligation",
 ]
-# Last-resort COARSE PROXY for total debt: total liabilities overstates debt
-# (it includes payables, deferred revenue, etc.) — used only when nothing
-# better is present.
-TOTAL_LIABILITIES: List[str] = [
-    "Total Liabilities Net Minority Interest",
-]
+# There is deliberately no total-liabilities fallback: total liabilities is not
+# debt (payables, deferred revenue, ...), so a debtToEquity built from it is a
+# fabricated ratio. No debt row -> NaN (docs/known_issues/
+# data_sweep_quotes_and_fmp_feeds_2026_11.md, P15b).
 CURRENT_ASSETS: List[str] = [
     "Current Assets",
     "Total Current Assets",
@@ -258,14 +256,18 @@ def _ttm(
     return _row_latest(df_annual, aliases)
 
 
+# Market-variance floor for beta: the repo-wide degenerate guard (CLAUDE.md,
+# validation/metrics.py::_DEGENERATE_STD).
+_DEGENERATE_VAR = 1e-12
+
+
 def _total_debt(balance_sheet: Optional[pd.DataFrame]) -> float:
     """
     Total debt with graceful fallbacks:
       1. "Total Debt" pre-summed row.
       2. Long Term Debt + Current Debt (if either present).
-      3. Total Liabilities Net Minority Interest — COARSE PROXY (overstates debt;
-         includes payables/deferred items).  Last resort only.
-    NaN when none available.  Never raises.
+    NaN when neither is available -- never total liabilities, which is not
+    debt (CONSTRAINT #4).  Never raises.
     """
     try:
         td = _row_latest(balance_sheet, TOTAL_DEBT)
@@ -276,8 +278,7 @@ def _total_debt(balance_sheet: Optional[pd.DataFrame]) -> float:
         parts = [p for p in (ltd, cd) if np.isfinite(p)]
         if parts:
             return float(np.sum(parts))
-        # Coarse proxy — total liabilities.
-        return _row_latest(balance_sheet, TOTAL_LIABILITIES)
+        return _NAN
     except Exception:  # pragma: no cover - defensive
         return _NAN
 
@@ -453,7 +454,9 @@ def compute_fundamentals(
                 m = joined["m"].to_numpy(dtype="float64")
                 cov = np.cov(s, m)  # sample covariance matrix (ddof=1)
                 var_m = cov[1, 1]
-                if np.isfinite(var_m) and var_m > 0:
+                # Degenerate guard (< 1e-12, never an exact > 0): a
+                # near-constant market series makes beta a ratio of noise.
+                if np.isfinite(var_m) and var_m >= _DEGENERATE_VAR:
                     b = cov[0, 1] / var_m  # self-consistent ddof
                     if np.isfinite(b):
                         beta = float(b)

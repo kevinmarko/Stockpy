@@ -120,7 +120,7 @@ def test_fetch_failure_retried_then_reported():
     assert b.get("x") == (None, eq.EXT_FETCH_FAILED)  # retry (attempt 2)
     assert b.get("X") == (None, eq.EXT_FETCH_FAILED)  # budget spent: no third call
     assert len(calls) == 2
-    assert b.stats() == {"fetches": 2, "reasons": {eq.EXT_FETCH_FAILED: 2}}
+    assert b.stats() == {"fetches": 2, "refetches": 0, "symbols": 0, "reasons": {eq.EXT_FETCH_FAILED: 2}}
     assert b.get("") == (None, eq.EXT_NO_QUOTE)
 
 
@@ -637,3 +637,257 @@ def test_fmp_skip_during_refetch_spends_no_refetch_budget():
     assert b.get("A") == (None, eq.EXT_FMP_UNAVAILABLE)
     assert b.get("A")[1] is None  # the refetch budget was still there
     assert len(calls) == 3
+
+
+# -- PR-2: may_continue and prefetch_then_peek ----------------------------------
+
+def test_prefetch_may_continue_false_stops_fetching():
+    from datetime import datetime, timezone
+
+    now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+    calls = []
+    b = eq.ExtendedQuoteBook(max_age_seconds=300, max_spread_bps=75,
+                             fetch=lambda s: calls.append(s) or [], clock=lambda: now)
+    left = iter([True, False])
+    out = b.prefetch(["A", "B", "C"], deadline_seconds=60, may_continue=lambda: next(left, False))
+    assert calls == ["A"]
+    assert out == {"A": eq.EXT_NO_QUOTE, "B": eq.EXT_PREFETCH_DEADLINE, "C": eq.EXT_PREFETCH_DEADLINE}
+
+    def _raise():
+        raise RuntimeError("gate unreadable")
+
+    calls.clear()
+    b2 = eq.ExtendedQuoteBook(max_age_seconds=300, max_spread_bps=75,
+                              fetch=lambda s: calls.append(s) or [], clock=lambda: now)
+    b2.prefetch(["A"], deadline_seconds=60, may_continue=_raise)
+    assert calls == [], "an unreadable gate stops fetching (fail closed)"
+
+
+def test_prefetch_then_peek_reads_only_the_memo_after_the_deadline(monkeypatch):
+    from datetime import datetime, timezone
+
+    now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+    t = {"v": 0.0}
+    calls = []
+
+    def fetch(s):
+        calls.append(s)
+        t["v"] += 2.0
+        return []
+
+    monkeypatch.setattr(eq, "prefetch_deadline_seconds", lambda book=None: 1.0)
+    b = eq.ExtendedQuoteBook(max_age_seconds=300, max_spread_bps=75, fetch=fetch,
+                             clock=lambda: now, monotonic=lambda: t["v"])
+    got = eq.prefetch_then_peek(b, ["a", "B", "a"], not_before=None)
+    assert calls == ["A"]
+    assert got == {"A": (None, eq.EXT_NO_QUOTE), "B": (None, eq.EXT_PREFETCH_DEADLINE)}
+
+
+# -- extended-hours PR-2 fixes: refetch rules, cycle budget, get wait cap ----------
+
+def _consumer_fetch(now, calls):
+    """Fetch returning a quote printed 'now' on the book's fake clock."""
+    def fetch(sym):
+        calls.append(sym)
+        return [row(ts=int(now[0].timestamp() * 1000))]
+    return fetch
+
+
+def test_three_consumer_sequence_stays_usable_across_the_cycle():
+    """Prefetches at t+0, t+330 and t+660 (module, rule-arm steps...) each get a
+    fresh quote: bounded-prefetch refetches do not spend the get() cap."""
+    now = [NOW]
+    calls = []
+    b = eq.ExtendedQuoteBook(max_age_seconds=300, max_spread_bps=100,
+                             fetch=_consumer_fetch(now, calls), clock=lambda: now[0])
+    assert b.prefetch(["A"], deadline_seconds=60) == {"A": None}
+    for t in (330, 660):
+        now[0] = _at(t)
+        assert b.prefetch(["A"], deadline_seconds=60) == {"A": None}, t
+    assert len(calls) == 3
+    # ... and the unbounded get path (fresh exit) still has its own one refetch.
+    now[0] = _at(990)
+    assert b.get("A")[1] is None
+    assert len(calls) == 4
+
+
+def test_unbounded_get_cap_unchanged_after_bounded_refetches():
+    now = [NOW]
+    calls = []
+    b = eq.ExtendedQuoteBook(max_age_seconds=300, max_spread_bps=100,
+                             fetch=_consumer_fetch(now, calls), clock=lambda: now[0])
+    b.get("A")
+    now[0] = _at(330)
+    assert b.get("A")[1] is None  # the one allowed get() refetch
+    now[0] = _at(660)
+    assert b.get("A") == (None, eq.EXT_STALE_QUOTE)  # cap spent on the get path
+    assert b.prefetch(["A"], deadline_seconds=60) == {"A": None}  # a bounded prefetch still refreshes
+    assert len(calls) == 3
+
+
+def test_refetch_skipped_inside_the_minimum_interval_after_a_failed_refetch():
+    """A failed refetch stamps the symbol's last try: the next consumer within
+    60 s does not hammer the vendor again; after the gap it retries."""
+    now = [NOW]
+    outcomes = [[row(ts=int(NOW_S * 1000))], RuntimeError("vendor down"),
+                [row(ts=int((NOW_S + 400) * 1000))]]
+    b, calls = _aging_book(outcomes, now)
+    b.get("A")
+    now[0] = _at(330)
+    assert b.prefetch(["A"], deadline_seconds=10) == {"A": eq.EXT_FETCH_FAILED}  # refetch failed
+    assert len(calls) == 2
+    now[0] = _at(350)  # 20 s after the failed try
+    assert b.prefetch(["A"], deadline_seconds=10) == {"A": eq.EXT_STALE_QUOTE}
+    assert len(calls) == 2, "inside the minimum interval: no fetch"
+    now[0] = _at(400)  # 70 s after it
+    assert b.prefetch(["A"], deadline_seconds=10) == {"A": None}
+    assert len(calls) == 3
+
+
+def test_refetch_skipped_when_quote_was_already_old_at_fetch():
+    """An illiquid name returns the same print: a quote already older than
+    max_age/2 when fetched is not refetched when it ages out."""
+    now = [NOW]
+    calls = []
+    b = eq.ExtendedQuoteBook(max_age_seconds=300, max_spread_bps=100, clock=lambda: now[0],
+                             fetch=lambda s: calls.append(s) or [row(ts=int((NOW_S - 200) * 1000))])
+    assert b.get("A")[1] is None  # age 200 at fetch (> 150): usable, but old
+    now[0] = _at(150)  # age 350: aged out
+    assert b.prefetch(["A"], deadline_seconds=10) == {"A": eq.EXT_STALE_QUOTE}
+    assert len(calls) == 1, "no wasted refetch"
+
+
+def test_cycle_budget_caps_the_prefetch_deadline(monkeypatch):
+    t = [100.0]
+    b = eq.ExtendedQuoteBook(max_age_seconds=300, max_spread_bps=100, fetch=lambda s: [],
+                             monotonic=lambda: t[0], cycle_budget_seconds=240)
+    assert b.cycle_remaining_seconds() == pytest.approx(240.0)
+    monkeypatch.setattr("settings.settings.PIPELINE_STEP_TIMEOUT_SECONDS", 1800)
+    assert eq.prefetch_deadline_seconds(b) == pytest.approx(120.0)  # per-consumer cap binds
+    t[0] = 100.0 + 200.0
+    assert eq.prefetch_deadline_seconds(b) == pytest.approx(40.0)  # the cycle remainder binds
+    t[0] = 100.0 + 500.0
+    assert b.cycle_remaining_seconds() == 0.0
+    assert eq.prefetch_deadline_seconds(b) == 0.0  # floored at 0
+
+
+def test_no_book_or_no_budget_keeps_the_per_consumer_value():
+    plain = eq.ExtendedQuoteBook(max_age_seconds=300, max_spread_bps=100, fetch=lambda s: [])
+    assert plain.cycle_remaining_seconds() is None
+    base = eq.prefetch_deadline_seconds()
+    assert eq.prefetch_deadline_seconds(None) == base
+    assert eq.prefetch_deadline_seconds(plain) == base
+
+
+def test_invalid_cycle_budget_rejected():
+    for bad in (0, -1, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            eq.ExtendedQuoteBook(max_age_seconds=300, max_spread_bps=100, cycle_budget_seconds=bad)
+
+
+def test_prefetch_with_zero_deadline_fetches_nothing_and_marks_deadline():
+    calls = []
+    b = eq.ExtendedQuoteBook(max_age_seconds=300, max_spread_bps=100,
+                             fetch=lambda s: calls.append(s) or [row()])
+    out = b.prefetch(["A", "B"], deadline_seconds=0)
+    assert calls == []
+    assert out == {"A": eq.EXT_PREFETCH_DEADLINE, "B": eq.EXT_PREFETCH_DEADLINE}
+    assert b.peek("A")[1] == eq.EXT_PREFETCH_DEADLINE
+
+
+def test_prefetch_stops_at_an_exhausted_cycle_budget():
+    t = [0.0]
+    calls = []
+    b = eq.ExtendedQuoteBook(max_age_seconds=300, max_spread_bps=100,
+                             fetch=lambda s: calls.append(s) or [row()],
+                             monotonic=lambda: t[0], cycle_budget_seconds=5)
+    t[0] = 6.0  # the cycle budget is gone; the caller still passed a long deadline
+    out = b.prefetch(["A"], deadline_seconds=100)
+    assert calls == [] and out == {"A": eq.EXT_PREFETCH_DEADLINE}
+
+
+def test_get_wait_seconds_times_out_without_blocking_and_memoizes_later():
+    gate = threading.Event()
+
+    def slow(sym):
+        gate.wait(5)
+        return [row()]
+
+    b = eq.ExtendedQuoteBook(max_age_seconds=300, max_spread_bps=100, fetch=slow,
+                             clock=lambda: NOW)
+    t0 = time.monotonic()
+    assert b.get("A", wait_seconds=0.1) == (None, eq.EXT_GET_TIMEOUT)
+    assert time.monotonic() - t0 < 2.0
+    gate.set()
+    for _ in range(100):
+        if b.peek("A")[0] is not None:
+            break
+        time.sleep(0.02)
+    assert b.peek("A")[0] is not None, "the in-flight fetch still memoized"
+    assert b.get("A", wait_seconds=0.1)[1] is None  # memo hit never waits
+
+
+def test_fresh_exit_limit_falls_back_to_the_peeked_quote_on_timeout():
+    class Book:
+        def __init__(self, quote, why):
+            self.quote, self.why = quote, why
+
+        def get(self, symbol, *, not_before=None, wait_seconds=None):
+            assert wait_seconds == 5.0
+            return None, eq.EXT_GET_TIMEOUT
+
+        def peek(self, symbol, *, not_before=None):
+            return self.quote, self.why
+
+    q = eq.ExtQuote("A", 100.0, 100.2, 10.0, 10.0, NOW)
+    limit, touch, why = eq.fresh_exit_limit(Book(q, None), "A", not_before=None, wait_seconds=5.0)
+    assert why is None and touch == 100.0 and limit is not None and limit < 100.0
+    # Peeked memo aged out: the book's own reason, never a guessed price.
+    assert eq.fresh_exit_limit(Book(None, eq.EXT_STALE_QUOTE), "A", not_before=None,
+                               wait_seconds=5.0) == (None, None, eq.EXT_STALE_QUOTE)
+    # Nothing memoized: the timeout itself.
+    assert eq.fresh_exit_limit(Book(None, eq.EXT_NOT_FETCHED), "A", not_before=None,
+                               wait_seconds=5.0) == (None, None, eq.EXT_GET_TIMEOUT)
+
+
+def test_paper_session_or_regular_clock_failure_fallback(monkeypatch):
+    import shared.market_hours as mh
+
+    def boom(now, regular_open=None):
+        raise RuntimeError("clock down")
+
+    monkeypatch.setattr(mh, "paper_session", boom)
+    assert eq.paper_session_or_regular(NOW, lambda _n: True) == "regular"
+    assert eq.paper_session_or_regular(NOW, lambda _n: False) is None
+
+    def bad_open(_n):
+        raise RuntimeError("hours down")
+
+    assert eq.paper_session_or_regular(NOW, bad_open) is None  # unknown: closed
+    monkeypatch.setattr(mh, "is_us_market_open_now", lambda n: True)
+    assert eq.paper_session_or_regular(NOW) == "regular"
+
+
+@pytest.mark.parametrize("field", ["PAPER_EXT_LIMIT_BUFFER_BPS", "PAPER_EXT_EXIT_LIMIT_BUFFER_BPS"])
+def test_limit_buffer_bps_is_bounded(field):
+    """>= 10000 bps would make a SELL limit <= 0; the buffer is capped at 500."""
+    from pydantic import ValidationError
+
+    from settings import Settings
+
+    assert getattr(Settings(_env_file=None, **{field: 500.0}), field) == 500.0
+    assert getattr(Settings(_env_file=None, **{field: 0.0}), field) == 0.0
+    for bad in (500.01, 10000.0, -1.0):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, **{field: bad})
+
+
+def test_cycle_quote_budget_setting_defaults_on_and_must_be_positive():
+    from pydantic import ValidationError
+
+    from settings import Settings
+
+    assert Settings(_env_file=None).PAPER_EXT_CYCLE_QUOTE_BUDGET_SECONDS == 240.0
+    for bad in (0.0, -5.0):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, PAPER_EXT_CYCLE_QUOTE_BUDGET_SECONDS=bad)
