@@ -30,6 +30,15 @@ logger = logging.getLogger(__name__)
 # (e.g. 1e-13 rather than exactly 0.0) -- see CLAUDE.md's "Degenerate-std
 # guard convention": never compare a computed float to 0 with ==.
 _QTY_EPSILON = 1e-9
+
+# paper_orders statuses after which cash and the position have moved and the
+# client_order_id is spent (apply_fill's idempotency, the overwrite guard,
+# get_filled_order). A paper PARTIALLY_FILLED is terminal: the participation cap
+# cancels the remainder (FMPPaperBroker has no resting book).
+_TERMINAL_FILL_STATUSES = frozenset({
+    OrderStatus.FILLED.value,
+    OrderStatus.PARTIALLY_FILLED.value,
+})
 # paper_closed_trades.close_reason vocabulary guard (String(20)).
 _CLOSE_REASON_RE = re.compile(r"[a-z][a-z0-9_]{0,19}")
 
@@ -40,6 +49,24 @@ _OPTION_MULTIPLIER = 100.0
 
 def _is_option_symbol(sym: str) -> bool:
     return " " in sym and "$" in sym
+
+
+def _naive_utc_or_none(value: Any) -> Optional[datetime]:
+    """A naive-UTC datetime from a DB value (a datetime, or SQLite's text
+    form ``YYYY-MM-DD HH:MM:SS[.ffffff]`` from a raw ``text()`` query)."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value
+    try:
+        parsed = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed
 
 
 def _reserved_short_proceeds(positions: Iterable[Any]) -> float:
@@ -416,6 +443,81 @@ class PaperEntrySnapshot(Base):
         }
 
 
+#: ``paper_corporate_actions.action_type`` values.
+CORPORATE_ACTION_SPLIT = "split"
+CORPORATE_ACTION_DIVIDEND = "dividend"
+#: ``paper_corporate_action_effects.status`` values.
+CA_EFFECT_APPLIED = "applied"    # split adjusted the position / leg
+CA_EFFECT_SKIPPED = "skipped"    # eligible-looking but not adjusted (reason says why)
+CA_EFFECT_ACCRUED = "accrued"    # dividend entitlement booked, cash not yet moved
+CA_EFFECT_PAID = "paid"          # dividend cash moved on the pay date
+
+
+class PaperCorporateAction(Base):
+    """One applied corporate action (split or cash dividend) per symbol and
+    ex-date. The primary key is the exactly-once guard: the row is inserted in
+    the SAME transaction as the position/cash changes, so a second attempt
+    (restart, retry, a second cycle that day, another process) hits the key
+    and rolls back without touching anything."""
+    __tablename__ = 'paper_corporate_actions'
+
+    symbol = Column(String(64), primary_key=True)
+    ex_date = Column(String(10), primary_key=True)       # YYYY-MM-DD (ET calendar date)
+    action_type = Column(String(16), primary_key=True)   # "split" | "dividend"
+    numerator = Column(Float, nullable=True)             # split only
+    denominator = Column(Float, nullable=True)           # split only
+    ratio = Column(Float, nullable=True)                 # split only: numerator / denominator
+    amount_per_share = Column(Float, nullable=True)      # dividend only: raw declared $/share
+    pay_date = Column(String(10), nullable=True)         # dividend only: date cash moves
+    pay_date_source = Column(String(16), nullable=True)  # "fmp_payment_date" | "ex_date_fallback"
+    source = Column(String(32), nullable=False, default="fmp")
+    applied_at = Column(DateTime, nullable=False)
+    positions_applied = Column(Integer, nullable=False, default=0)
+    positions_skipped = Column(Integer, nullable=False, default=0)
+    shadow_legs_adjusted = Column(Integer, nullable=False, default=0)
+    detail_json = Column(Text, nullable=True)
+
+
+class PaperCorporateActionEffect(Base):
+    """What one corporate action did to one paper position (or why it did
+    not). Dividends carry the cash ``amount`` (positive = received by a long,
+    negative = owed by a short) attributed to ``strategy_id``; they are income
+    on the account, never a trade (no paper_orders row, no closed trade, no
+    transactions_store row)."""
+    __tablename__ = 'paper_corporate_action_effects'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    symbol = Column(String(64), nullable=False, index=True)
+    ex_date = Column(String(10), nullable=False)
+    action_type = Column(String(16), nullable=False)
+    strategy_id = Column(String(100), nullable=True, index=True)
+    pilot_id = Column(String(100), nullable=True)
+    experiment_arm = Column(String(100), nullable=True)
+    status = Column(String(16), nullable=False)
+    reason = Column(String(200), nullable=True)
+    qty_before = Column(Float, nullable=True)
+    qty_after = Column(Float, nullable=True)
+    avg_before = Column(Float, nullable=True)
+    avg_after = Column(Float, nullable=True)
+    eligible_qty = Column(Float, nullable=True)          # dividend: qty held at the prior close
+    amount = Column(Float, nullable=True)                # dividend: signed cash
+    pay_date = Column(String(10), nullable=True)
+    created_at = Column(DateTime, nullable=False)
+    paid_at = Column(DateTime, nullable=True)
+
+
+class PaperCorporateActionCheck(Base):
+    """A successful FMP corporate-action fetch for one symbol in one ET
+    session: later cycles that session do not refetch it. A failed fetch
+    writes no row, so the next cycle retries."""
+    __tablename__ = 'paper_corporate_action_checks'
+
+    symbol = Column(String(64), primary_key=True)
+    session_date = Column(String(10), primary_key=True)
+    action_type = Column(String(16), primary_key=True)
+    checked_at = Column(DateTime, nullable=False)
+
+
 _OPTION_SYMBOL_REGEX = re.compile(
     r"^([A-Z0-9]+)\s+(\d{4}-\d{2}-\d{2})\s+\$?(\d+(?:\.\d+)?)\s+(CALL|PUT)$",
     re.IGNORECASE,
@@ -514,6 +616,11 @@ _READ_INDEX_DDL = (
     ("paper_closed_trades (symbol, exit_ts)",
      "CREATE INDEX IF NOT EXISTS ix_paper_closed_trades_symbol_exit "
      "ON paper_closed_trades (symbol, exit_ts)"),
+    # get_full_closed_trades(symbol=None): ORDER BY exit_ts DESC LIMIT n over the
+    # whole table. The (symbol, exit_ts) index cannot serve it (symbol leads).
+    ("paper_closed_trades (exit_ts)",
+     "CREATE INDEX IF NOT EXISTS ix_paper_closed_trades_exit_ts "
+     "ON paper_closed_trades (exit_ts)"),
 )
 
 
@@ -1034,8 +1141,12 @@ class PaperAccountStore:
             positions = self._detach_positions(
                 session.query(PaperPosition).filter(PaperPosition.qty != 0).all()
             )
+            accrued = self._accrued_dividends_in(session)
 
-        equity = cash
+        # Booked-but-unpaid dividends (receivable minus payable) are part of
+        # equity, so equity does not dip on the ex-date and jump on the pay
+        # date; buying power stays cash-only until the cash moves.
+        equity = cash + accrued
         self.last_unpriced_symbols = []
         if positions:
             prices = self._resolve_position_prices(positions)
@@ -1128,6 +1239,86 @@ class PaperAccountStore:
                 )
                 .count()
             )
+
+    def partially_filled_orders_between(
+        self, strategy_id: str, start_utc: datetime, end_utc: datetime, side: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """``partially_filled`` orders tagged ``strategy_id`` with
+        ``start_utc <= timestamp < end_utc`` (naive UTC), newest first, as
+        ``{client_order_id, symbol, side, qty, filled_qty, timestamp}``
+        (``qty`` = ordered). Only the paper participation cap writes this
+        status. Database only; raises on a database error. A read-only store
+        with no table yet means none."""
+        if self._readonly and not inspect(self.engine).has_table("paper_orders"):
+            return []
+        with session_scope(self.Session) as session:
+            q = session.query(PaperOrder).filter(
+                PaperOrder.strategy_id == strategy_id,
+                func.lower(PaperOrder.status) == OrderStatus.PARTIALLY_FILLED.value,
+                PaperOrder.timestamp >= start_utc,
+                PaperOrder.timestamp < end_utc,
+            )
+            if side:
+                q = q.filter(func.lower(PaperOrder.side) == str(side).lower())
+            return [
+                {
+                    "client_order_id": po.client_order_id,
+                    "symbol": po.symbol,
+                    "side": str(po.side).lower(),
+                    "qty": po.qty,
+                    "filled_qty": po.filled_qty,
+                    "timestamp": po.timestamp.replace(tzinfo=timezone.utc).isoformat()
+                    if po.timestamp is not None else None,
+                }
+                for po in q.order_by(PaperOrder.timestamp.desc()).all()
+            ]
+
+    def filled_qty_between(self, symbol: str, start_utc: datetime, end_utc: datetime) -> float:
+        """Total shares filled (both sides, every strategy; statuses filled and
+        partially_filled) in ``symbol`` with ``start_utc <= timestamp < end_utc``
+        (naive UTC). The paper participation cap subtracts it so the cap is a
+        share of the day's volume, not of each order. Database only; raises on
+        a database error. A read-only store with no table yet means 0."""
+        if self._readonly and not inspect(self.engine).has_table("paper_orders"):
+            return 0.0
+        with session_scope(self.Session) as session:
+            total = (
+                session.query(func.coalesce(func.sum(PaperOrder.filled_qty), 0.0))
+                .filter(
+                    PaperOrder.symbol == str(symbol).upper(),
+                    func.lower(PaperOrder.status).in_(tuple(_TERMINAL_FILL_STATUSES)),
+                    PaperOrder.timestamp >= start_utc,
+                    PaperOrder.timestamp < end_utc,
+                )
+                .scalar()
+            )
+        return float(total or 0.0)
+
+    def strategies_with_partial_orders_between(
+        self, strategy_ids: Iterable[str], start_utc: datetime, end_utc: datetime
+    ) -> set:
+        """The ``strategy_ids`` with a ``partially_filled`` order (either side)
+        with ``start_utc <= timestamp < end_utc`` (naive UTC): an order the
+        paper participation cap cut short. Database only; raises on a database
+        error. A read-only store with no table yet means none."""
+        ids = [str(s) for s in strategy_ids]
+        if not ids:
+            return set()
+        if self._readonly and not inspect(self.engine).has_table("paper_orders"):
+            return set()
+        with session_scope(self.Session) as session:
+            rows = (
+                session.query(PaperOrder.strategy_id)
+                .filter(
+                    PaperOrder.strategy_id.in_(ids),
+                    func.lower(PaperOrder.status) == OrderStatus.PARTIALLY_FILLED.value,
+                    PaperOrder.timestamp >= start_utc,
+                    PaperOrder.timestamp < end_utc,
+                )
+                .distinct()
+                .all()
+            )
+        return {r[0] for r in rows}
 
     def strategies_with_orders_between(
         self, strategy_ids: Iterable[str], start_utc: datetime, end_utc: datetime
@@ -1263,6 +1454,9 @@ class PaperAccountStore:
                 "wins": int(wins or 0),
                 "last_exit_ts": last.isoformat() if last is not None else None,
             }
+        # Dividend income is NOT folded in here: this stays closed trades
+        # only. Sleeve equity adds ``corporate_action_income_by_strategy``
+        # separately, under its own ``income_pnl`` label.
         return out
 
     def open_position_entry_indicators(self, strategy_id: str) -> Dict[str, Optional[Dict[str, Any]]]:
@@ -1394,12 +1588,13 @@ class PaperAccountStore:
             positions = self._detach_positions(
                 session.query(PaperPosition).filter(PaperPosition.qty != 0).all()
             )
+            accrued = self._accrued_dividends_in(session)
 
         self.last_unpriced_symbols = []
         if not positions:
-            return AccountSnapshot(equity=cash, cash=cash, buying_power=cash), []
+            return AccountSnapshot(equity=cash + accrued, cash=cash, buying_power=cash), []
         snapshots = self._position_snapshots(positions, self._resolve_position_prices(positions))
-        equity = cash + sum(float(ps.market_value) for ps in snapshots)
+        equity = cash + accrued + sum(float(ps.market_value) for ps in snapshots)
         return AccountSnapshot(
             equity=equity, cash=cash, buying_power=self._buying_power(cash, positions),
         ), snapshots
@@ -1622,11 +1817,18 @@ class PaperAccountStore:
         entry_snapshot_id: Optional[str] = None,
         close_reason: Optional[str] = None,
         exit_context_json: Optional[str] = None,
+        ordered_qty: Optional[float] = None,
     ) -> bool:
 
         """
         Updates cash and position. Returns True if successful, False if insufficient funds/inventory.
         Records the order.
+
+        ``ordered_qty`` (keyword-only, default None): the quantity the order
+        asked for when ``qty`` is only the part that filled (a paper
+        participation-capped partial fill, ``status="partially_filled"``; the
+        remainder is cancelled). ``paper_orders.qty`` records it and
+        ``filled_qty`` records ``qty``. None = the order filled in full.
 
         ``collateral_required``, when provided, is checked against available cash
         before a short position is opened or increased (mirroring the check
@@ -1906,7 +2108,13 @@ class PaperAccountStore:
             else:
                 return False
 
-            self._insert_order(session, client_order_id, symbol, side, qty, qty, fill_price, status, target_qty, strategy_id, pilot_id, experiment_arm, leg_group_id, order_kind)
+            try:
+                _ordered = float(ordered_qty) if ordered_qty is not None else qty
+                if not (math.isfinite(_ordered) and _ordered >= qty):
+                    _ordered = qty
+            except (TypeError, ValueError):
+                _ordered = qty
+            self._insert_order(session, client_order_id, symbol, side, _ordered, qty, fill_price, status, target_qty, strategy_id, pilot_id, experiment_arm, leg_group_id, order_kind)
             return True
 
     def apply_multi_leg_fill(
@@ -2434,6 +2642,697 @@ class PaperAccountStore:
 
             return True
 
+    # ------------------------------------------------------------------
+    # Corporate actions (splits, cash dividends)
+    # docs/known_issues/paper_corporate_actions_2026_11.md
+    # ------------------------------------------------------------------
+    @staticmethod
+    def ex_date_start_utc(ex_date: str) -> datetime:
+        """Naive-UTC instant the ex-date begins (00:00 America/New_York).
+
+        A position opened before this instant was held at the prior close: it
+        is split-adjusted and entitled to the dividend. One opened at or after
+        it (pre-market included) already traded at post-action prices."""
+        from zoneinfo import ZoneInfo
+
+        d = date.fromisoformat(str(ex_date)[:10])
+        start = datetime(d.year, d.month, d.day, tzinfo=ZoneInfo("America/New_York"))
+        return start.astimezone(timezone.utc).replace(tzinfo=None)
+
+    def _has_table(self, name: str) -> bool:
+        try:
+            return bool(inspect(self.engine).has_table(name))
+        except Exception:  # noqa: BLE001 -- a missing table reads as absent
+            return False
+
+    def corporate_action_watchlist(self) -> Tuple[Dict[str, datetime], List[Tuple[str, str]]]:
+        """Symbols a split or dividend could change, with the earliest instant
+        anything about them was booked: ``({SYMBOL: earliest naive-UTC
+        anchor}, [(SYMBOL, strategy_id) with unknown entry_ts])``.
+
+        Anchors are open non-option paper positions' ``entry_ts`` and open
+        ``rule_shadow_legs`` rows' ``opened_at`` (same database). An action
+        whose ex-date starts at or before the anchor cannot touch the symbol,
+        so the caller ignores it. A position with no ``entry_ts`` cannot be
+        placed before or after an ex-date: it is listed, never guessed
+        (CONSTRAINT #4). Database only; raises on a database error."""
+        anchors: Dict[str, datetime] = {}
+        unknown: List[Tuple[str, str]] = []
+        if not self._has_table("paper_positions"):
+            return anchors, unknown
+        with session_scope(self.Session) as session:
+            rows = (
+                session.query(PaperPosition.symbol, PaperPosition.strategy_id, PaperPosition.entry_ts)
+                .filter(PaperPosition.qty != 0)
+                .all()
+            )
+            legs: List[Tuple[Any, Any]] = []
+            if self._has_table("rule_shadow_legs"):
+                legs = list(session.execute(text(
+                    "SELECT symbol, opened_at FROM rule_shadow_legs WHERE status = 'open'"
+                )).fetchall())
+        for sym, sid, ts in rows:
+            s = str(sym or "").upper().strip()
+            if not s or _is_option_symbol(s):
+                continue
+            if ts is None:
+                unknown.append((s, str(sid)))
+                continue
+            if s not in anchors or ts < anchors[s]:
+                anchors[s] = ts
+        for sym, opened in legs:
+            s = str(sym or "").upper().strip()
+            ts = _naive_utc_or_none(opened)
+            if not s or ts is None or _is_option_symbol(s):
+                continue
+            if s not in anchors or ts < anchors[s]:
+                anchors[s] = ts
+        return anchors, unknown
+
+    def corporate_action_checked_symbols(self, session_date: str, action_type: str) -> set:
+        """Symbols already fetched successfully this ET session."""
+        if not self._has_table("paper_corporate_action_checks"):
+            return set()
+        with session_scope(self.Session) as session:
+            rows = (
+                session.query(PaperCorporateActionCheck.symbol)
+                .filter(PaperCorporateActionCheck.session_date == session_date,
+                        PaperCorporateActionCheck.action_type == action_type)
+                .all()
+            )
+        return {str(r[0]).upper() for r in rows if r[0]}
+
+    def mark_corporate_action_checked(self, symbols: Iterable[str], session_date: str, action_type: str) -> int:
+        """Record a successful fetch (idempotent). Returns rows written."""
+        if self._readonly:
+            raise RuntimeError("Cannot write corporate-action checks in readonly mode.")
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        n = 0
+        with session_scope(self.Session) as session:
+            for sym in {str(s).upper().strip() for s in symbols if s}:
+                if session.get(PaperCorporateActionCheck, (sym, session_date, action_type)) is None:
+                    session.add(PaperCorporateActionCheck(
+                        symbol=sym, session_date=session_date, action_type=action_type, checked_at=now))
+                    n += 1
+        return n
+
+    def corporate_action_applied(self, symbol: str, ex_date: str, action_type: str) -> bool:
+        if not self._has_table("paper_corporate_actions"):
+            return False
+        with session_scope(self.Session) as session:
+            return session.get(
+                PaperCorporateAction, (symbol.upper().strip(), str(ex_date)[:10], action_type)
+            ) is not None
+
+    @staticmethod
+    def _filled_after(session, symbol: str, strategy_id: str, since_utc: datetime) -> List[Tuple[datetime, float]]:
+        """``[(timestamp, signed filled qty)]`` of FILLED paper orders for this
+        position at or after ``since_utc`` (buy +, sell -), oldest first."""
+        rows = (
+            session.query(PaperOrder.timestamp, PaperOrder.side, PaperOrder.filled_qty)
+            .filter(PaperOrder.symbol == symbol,
+                    PaperOrder.strategy_id == strategy_id,
+                    PaperOrder.status == OrderStatus.FILLED.value,
+                    PaperOrder.timestamp >= since_utc)
+            .order_by(PaperOrder.timestamp)
+            .all()
+        )
+        out: List[Tuple[datetime, float]] = []
+        for ts, side, q in rows:
+            try:
+                qf = float(q or 0.0)
+            except (TypeError, ValueError):
+                continue
+            sign = 1.0 if str(side or "").lower().strip() == "buy" else -1.0
+            out.append((ts, sign * qf))
+        return out
+
+    def _rebase_split_through_fills(self, session, pos: "PaperPosition", ex_start: datetime,
+                                    ratio: float) -> Optional[Tuple[float, float, int]]:
+        """``(qty, avg, reductions)`` for a position that traded after a split
+        it had not been adjusted for; None when it cannot be rebuilt exactly.
+
+        Average-cost bookkeeping is invertible: an add moves total cost
+        ``C = qty x avg`` by ``fill qty x fill price``; a reduction scales it
+        by ``qty_after / qty_before`` and leaves avg alone. So today's
+        ``(qty, C)`` is walked back through the later FILLED orders (and any
+        later split already applied) to the prior close, the split is applied
+        there (``qty x ratio``, ``C`` unchanged), and the same events are
+        replayed forward. ``reductions`` counts post-ex fills that closed
+        shares: their closed trades were booked on the old basis and are
+        reported, never rewritten."""
+        sym, sid = str(pos.symbol), pos.strategy_id
+        rows = (
+            session.query(PaperOrder.timestamp, PaperOrder.side, PaperOrder.filled_qty,
+                          PaperOrder.filled_avg_price)
+            .filter(PaperOrder.symbol == sym, PaperOrder.strategy_id == sid,
+                    PaperOrder.status == OrderStatus.FILLED.value,
+                    PaperOrder.timestamp >= ex_start)
+            .all()
+        )
+        events: List[Tuple[datetime, int, str, float, float]] = []
+        for ts, side, q, px in rows:
+            qf, pf = _positive_finite(q), _positive_finite(px)
+            if qf is None or pf is None:
+                return None  # a fill without a real qty/price: cannot rebuild
+            sign = 1.0 if str(side or "").lower().strip() == "buy" else -1.0
+            events.append((ts, 1, "fill", sign * qf, pf))
+        for sx, r in (
+            session.query(PaperCorporateAction.ex_date, PaperCorporateAction.ratio)
+            .join(PaperCorporateActionEffect,
+                  (PaperCorporateActionEffect.symbol == PaperCorporateAction.symbol)
+                  & (PaperCorporateActionEffect.ex_date == PaperCorporateAction.ex_date)
+                  & (PaperCorporateActionEffect.action_type == PaperCorporateAction.action_type))
+            .filter(PaperCorporateAction.symbol == sym,
+                    PaperCorporateAction.action_type == CORPORATE_ACTION_SPLIT,
+                    PaperCorporateActionEffect.strategy_id == sid,
+                    PaperCorporateActionEffect.status == CA_EFFECT_APPLIED)
+            .all()
+        ):
+            s_start, rf = self.ex_date_start_utc(sx), _positive_finite(r)
+            if s_start > ex_start and rf is not None:
+                events.append((s_start, 0, "split", rf, 0.0))
+        events.sort(key=lambda e: (e[0], e[1]))
+        q, c = float(pos.qty), float(pos.qty) * float(pos.avg_entry_price)
+        for _ts, _o, kind, a, px in reversed(events):  # walk back to the prior close
+            if kind == "split":
+                q /= a
+                continue
+            q_before = q - a
+            if abs(q_before) < _QTY_EPSILON or abs(q) < _QTY_EPSILON:
+                return None
+            if (a > 0) == (q_before > 0):   # an add
+                c -= a * px
+            else:                             # a reduction
+                c *= q_before / q
+            q = q_before
+        if abs(q) < _QTY_EPSILON or (q > 0) != (float(pos.qty) > 0):
+            return None
+        q *= ratio                            # the split, at the prior close
+        reductions = 0
+        for _ts, _o, kind, a, px in events:   # replay forward on the new basis
+            if kind == "split":
+                q *= a
+                continue
+            q_after = q + a
+            if abs(q_after) < _QTY_EPSILON or (q_after > 0) != (q > 0):
+                return None
+            if (a > 0) == (q > 0):
+                c += a * px
+            else:
+                c *= q_after / q
+                reductions += 1
+            q = q_after
+        avg = c / q
+        if not (math.isfinite(q) and math.isfinite(avg) and avg > 0) or (q > 0) != (float(pos.qty) > 0):
+            return None
+        return q, avg, reductions
+
+    @staticmethod
+    def _adjust_entry_snapshot_for_split(session, snapshot_id: Optional[str], ratio: float,
+                                         symbol: str, ex_date: str) -> bool:
+        """Put a split-adjusted position's entry snapshot on the new share
+        basis: ``entry_price / r``, ``qty * r`` and the per-share ATR the ATR
+        stops read (``atr_at_entry / r``). The originals are kept under
+        ``key_indicators.corporate_actions`` so the decision record stays
+        recoverable. Returns True when a snapshot was changed."""
+        if not snapshot_id:
+            return False
+        snap = session.query(PaperEntrySnapshot).filter_by(snapshot_id=snapshot_id).first()
+        if snap is None:
+            return False
+        note: Dict[str, Any] = {"action": CORPORATE_ACTION_SPLIT, "ex_date": ex_date, "ratio": ratio,
+                                "entry_price_before": snap.entry_price, "qty_before": snap.qty}
+        try:
+            snap.entry_price = float(snap.entry_price) / ratio
+            snap.qty = float(snap.qty) * ratio
+        except (TypeError, ValueError):
+            return False
+        indicators: Optional[Dict[str, Any]] = None
+        if snap.key_indicators_json:
+            try:
+                parsed = json.loads(snap.key_indicators_json)
+                indicators = parsed if isinstance(parsed, dict) else None
+            except (TypeError, ValueError):
+                indicators = None
+        if indicators is not None:
+            from execution.paper_entry_rules import ENTRY_ATR_KEY
+
+            atr = _positive_finite(indicators.get(ENTRY_ATR_KEY))
+            if atr is not None:
+                note["atr_at_entry_before"] = atr
+                indicators[ENTRY_ATR_KEY] = atr / ratio
+            indicators.setdefault("corporate_actions", []).append(note)
+            snap.key_indicators_json = json.dumps(indicators, default=str)
+        return True
+
+    def _bind_ts(self, ts: datetime) -> Any:
+        """A naive-UTC datetime bound for a raw ``text()`` comparison: SQLite
+        stores SQLAlchemy ``DateTime`` as ``YYYY-MM-DD HH:MM:SS.ffffff`` text,
+        so the bound value uses that exact format (string order = time order);
+        other dialects take the datetime."""
+        if self.engine.dialect.name == "sqlite":
+            return ts.strftime("%Y-%m-%d %H:%M:%S.%f")
+        return ts
+
+    def _adjust_shadow_legs_for_split(self, session, symbol: str, ratio: float, ex_start: datetime) -> int:
+        """Open ``rule_shadow_legs`` of ``symbol`` opened before the ex-date
+        start move to the new share basis (anchor price, ATR / r, qty * r), in
+        the caller's transaction. Their exits compare post-split rows to the
+        anchor; left alone a 4:1 split reads as a -75% leg and trips its ATR
+        stop. Returns legs changed (0 when the table is not in this DB)."""
+        if not self._has_table("rule_shadow_legs"):
+            return 0
+        res = session.execute(
+            text(
+                "UPDATE rule_shadow_legs SET "
+                "source_entry_price = source_entry_price / :r, "
+                "qty = CASE WHEN qty IS NULL THEN NULL ELSE qty * :r END, "
+                "entry_atr = CASE WHEN entry_atr IS NULL THEN NULL ELSE entry_atr / :r END, "
+                "last_price = CASE WHEN last_price IS NOT NULL AND last_seen_at < :ex "
+                "THEN last_price / :r ELSE last_price END "
+                "WHERE status = 'open' AND symbol = :s AND opened_at < :ex"
+            ),
+            {"r": float(ratio), "s": symbol, "ex": self._bind_ts(ex_start)},
+        )
+        return int(res.rowcount or 0)
+
+    def apply_split(self, symbol: str, ex_date: str, numerator: float, denominator: float,
+                    *, source: str = "fmp") -> Dict[str, Any]:
+        """Apply one stock split to every open paper position held across it,
+        exactly once (``paper_corporate_actions`` primary key).
+
+        ``ratio = numerator / denominator`` (4-for-1 = 4, 1-for-10 = 0.1).
+        A position whose ``entry_ts`` is before the ex-date start gets
+        ``qty * ratio`` and ``avg_entry_price / ratio``: cost basis, market
+        value and the short-proceeds reserve are unchanged, a short keeps its
+        sign, entry fees and realized P&L are untouched. No cash in lieu: a
+        fractional result is kept as a fractional paper qty.
+
+        Not adjusted (an effect row records why): an option symbol, a position
+        opened at/after the ex-date (no row: it already traded post-split), an
+        unknown ``entry_ts``, and a position with FILLED orders at/after the
+        ex-date start (the split was missed while it traded: its pre- and
+        post-split cost cannot be told apart, so it is left for the operator
+        and logged at ERROR).
+
+        Returns ``{"status": "applied"|"already_applied"|"invalid", "ratio",
+        "applied": [...], "skipped": [...], "shadow_legs": n}``."""
+        from sqlalchemy.exc import IntegrityError
+
+        if self._readonly:
+            raise RuntimeError("Cannot apply a corporate action in readonly mode.")
+        sym = str(symbol or "").upper().strip()
+        ex = str(ex_date or "")[:10]
+        out: Dict[str, Any] = {"status": "invalid", "symbol": sym, "ex_date": ex, "ratio": None,
+                               "applied": [], "skipped": [], "shadow_legs": 0}
+        num, den = _positive_finite(numerator), _positive_finite(denominator)
+        try:
+            ex_start = self.ex_date_start_utc(ex)
+        except (TypeError, ValueError):
+            out["reason"] = "ex_date_unparseable"
+            return out
+        if not sym or num is None or den is None or _is_option_symbol(sym):
+            out["reason"] = "invalid_split_inputs"
+            return out
+        ratio = num / den
+        out["ratio"] = ratio
+        if abs(ratio - 1.0) < 1e-12:
+            out["reason"] = "ratio_is_one"
+            return out
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        try:
+            with session_scope(self.Session) as session:
+                # The account row lock serialises this with fills (SQLite
+                # serialises writers anyway); the event row is the real guard.
+                session.query(PaperAccount).filter_by(id=1).with_for_update().first()
+                if session.get(PaperCorporateAction, (sym, ex, CORPORATE_ACTION_SPLIT)) is not None:
+                    out["status"] = "already_applied"
+                    return out
+                event = PaperCorporateAction(
+                    symbol=sym, ex_date=ex, action_type=CORPORATE_ACTION_SPLIT,
+                    numerator=num, denominator=den, ratio=ratio, source=source, applied_at=now,
+                )
+                session.add(event)
+                session.flush()  # a concurrent writer's row raises here
+                positions = (
+                    session.query(PaperPosition)
+                    .filter(PaperPosition.symbol == sym, PaperPosition.qty != 0)
+                    .with_for_update()
+                    .all()
+                )
+                for pos in positions:
+                    base = dict(symbol=sym, ex_date=ex, action_type=CORPORATE_ACTION_SPLIT,
+                                strategy_id=pos.strategy_id, pilot_id=pos.pilot_id,
+                                experiment_arm=pos.experiment_arm, created_at=now,
+                                qty_before=float(pos.qty), avg_before=float(pos.avg_entry_price))
+                    if pos.entry_ts is not None and pos.entry_ts >= ex_start:
+                        continue  # opened on/after the ex-date: already post-split
+                    reason = None
+                    rebased = None
+                    if pos.entry_ts is None:
+                        reason = "entry_ts_unknown"
+                    elif self._filled_after(session, sym, pos.strategy_id, ex_start):
+                        # The split was listed (or applied) late and the
+                        # position traded since: rebuild the basis exactly
+                        # from the fills instead of leaving a -75% mark.
+                        rebased = self._rebase_split_through_fills(session, pos, ex_start, ratio)
+                        if rebased is None:
+                            reason = "fills_after_ex_date_unreconstructable"
+                    if reason is not None:
+                        session.add(PaperCorporateActionEffect(status=CA_EFFECT_SKIPPED, reason=reason, **base))
+                        out["skipped"].append({"strategy_id": pos.strategy_id, "reason": reason})
+                        logger.error(
+                            "Paper split %s %s (ratio %.6g) NOT applied to %s/%s: %s. Its qty/avg "
+                            "stay on the old share basis; operator review needed "
+                            "(docs/known_issues/paper_corporate_actions_2026_11.md).",
+                            sym, ex, ratio, pos.strategy_id, sym, reason,
+                        )
+                        continue
+                    note = None
+                    if rebased is None:
+                        pos.qty = float(pos.qty) * ratio
+                        pos.avg_entry_price = float(pos.avg_entry_price) / ratio
+                    else:
+                        pos.qty, pos.avg_entry_price, n_reductions = rebased
+                        note = "rebased_through_post_ex_fills"
+                        if n_reductions:
+                            # Closes booked after the ex-date used the old
+                            # basis; the closed-trade ledger is never rewritten.
+                            note += f";closed_trades_after_ex_on_old_basis={n_reductions}"
+                            out.setdefault("distorted_closes", []).append(
+                                {"strategy_id": pos.strategy_id, "count": n_reductions})
+                            logger.error(
+                                "Paper split %s %s applied late to %s/%s: %d close(s) after the "
+                                "ex-date were booked on the pre-split basis and stay as booked "
+                                "(operator review; docs/known_issues/paper_corporate_actions_2026_11.md).",
+                                sym, ex, pos.strategy_id, sym, n_reductions,
+                            )
+                    snap_changed = self._adjust_entry_snapshot_for_split(
+                        session, pos.entry_snapshot_id, ratio, sym, ex)
+                    if not snap_changed:
+                        note = "no_entry_snapshot" if note is None else note + ";no_entry_snapshot"
+                    session.add(PaperCorporateActionEffect(
+                        status=CA_EFFECT_APPLIED, qty_after=float(pos.qty),
+                        avg_after=float(pos.avg_entry_price), reason=note, **base))
+                    out["applied"].append({"strategy_id": pos.strategy_id, "qty_before": base["qty_before"],
+                                           "qty_after": float(pos.qty), "avg_before": base["avg_before"],
+                                           "avg_after": float(pos.avg_entry_price), "note": note})
+                out["shadow_legs"] = self._adjust_shadow_legs_for_split(session, sym, ratio, ex_start)
+                event.positions_applied = len(out["applied"])
+                event.positions_skipped = len(out["skipped"])
+                event.shadow_legs_adjusted = out["shadow_legs"]
+                event.detail_json = json.dumps({"applied": out["applied"], "skipped": out["skipped"]},
+                                               default=str)
+                out["status"] = "applied"
+        except IntegrityError:
+            out.update(status="already_applied", applied=[], skipped=[], shadow_legs=0)
+            return out
+        logger.info(
+            "Paper split %s ex %s ratio %.6g applied: %d position(s) adjusted, %d skipped, "
+            "%d shadow leg(s).", sym, ex, ratio, len(out["applied"]), len(out["skipped"]),
+            out["shadow_legs"],
+        )
+        return out
+
+    def open_stock_position_symbols(self) -> set:
+        """Upper-cased symbols of open non-option paper positions (any strategy)."""
+        if not self._has_table("paper_positions"):
+            return set()
+        with session_scope(self.Session) as session:
+            rows = session.query(PaperPosition.symbol).filter(PaperPosition.qty != 0).distinct().all()
+        return {str(r[0]).upper().strip() for r in rows
+                if r[0] and not _is_option_symbol(str(r[0]).upper().strip())}
+
+    def _qty_at_prior_close(self, session, pos: "PaperPosition", ex_start: datetime) -> Optional[float]:
+        """The position's qty at the close before ``ex_start``, in the share
+        basis of that date: today's qty with every later FILLED order and
+        every later applied split walked back (newest first; a fill stamped at
+        a split's start is after it). None when the walk crosses zero (the
+        position was not continuously held) or produces a non-finite value."""
+        sym, sid = str(pos.symbol), pos.strategy_id
+        events: List[Tuple[datetime, int, str, float]] = [
+            (ts, 1, "fill", signed) for ts, signed in self._filled_after(session, sym, sid, ex_start)
+        ]
+        splits = (
+            session.query(PaperCorporateAction.ex_date, PaperCorporateAction.ratio)
+            .join(PaperCorporateActionEffect,
+                  (PaperCorporateActionEffect.symbol == PaperCorporateAction.symbol)
+                  & (PaperCorporateActionEffect.ex_date == PaperCorporateAction.ex_date)
+                  & (PaperCorporateActionEffect.action_type == PaperCorporateAction.action_type))
+            .filter(PaperCorporateAction.symbol == sym,
+                    PaperCorporateAction.action_type == CORPORATE_ACTION_SPLIT,
+                    PaperCorporateActionEffect.strategy_id == sid,
+                    PaperCorporateActionEffect.status == CA_EFFECT_APPLIED)
+            .all()
+        )
+        for sx, ratio in splits:
+            s_start = self.ex_date_start_utc(sx)
+            r = _positive_finite(ratio)
+            if s_start > ex_start and r is not None:
+                events.append((s_start, 0, "split", r))
+        q = float(pos.qty)
+        for _ts, _order, kind, val in sorted(events, key=lambda e: (e[0], e[1]), reverse=True):
+            q = q / val if kind == "split" else q - val
+        if not math.isfinite(q) or abs(q) < _QTY_EPSILON or (q > 0) != (float(pos.qty) > 0):
+            return None
+        return q
+
+    def accrue_dividend(self, symbol: str, ex_date: str, amount_per_share: float,
+                        pay_date: Optional[str] = None, *, source: str = "fmp") -> Dict[str, Any]:
+        """Book one cash dividend for every open paper position held at the
+        close before the ex-date, exactly once per (symbol, ex_date).
+
+        Entitlement = qty at the prior close (``_qty_at_prior_close``) x the
+        raw declared ``amount_per_share``: positive for a long (receivable),
+        negative for a short (it owes the dividend). The cash moves on
+        ``pay_date`` (``pay_due_dividends``); with no pay date it is the
+        ex-date. Until paid the amount counts in account equity (a broker's
+        dividend accrual) but not in buying power. Attributed to the holding
+        ``strategy_id``. Not a trade: no paper_orders row, no closed trade, no
+        transactions_store row, so Kelly and trade counts never see it."""
+        from sqlalchemy.exc import IntegrityError
+
+        if self._readonly:
+            raise RuntimeError("Cannot apply a corporate action in readonly mode.")
+        sym = str(symbol or "").upper().strip()
+        ex = str(ex_date or "")[:10]
+        out: Dict[str, Any] = {"status": "invalid", "symbol": sym, "ex_date": ex,
+                               "amount_per_share": None, "pay_date": None,
+                               "accrued": [], "skipped": []}
+        dps = _positive_finite(amount_per_share)
+        try:
+            ex_start = self.ex_date_start_utc(ex)
+            pay = date.fromisoformat(str(pay_date)[:10]).isoformat() if pay_date else ex
+        except (TypeError, ValueError):
+            out["reason"] = "date_unparseable"
+            return out
+        if not sym or dps is None or _is_option_symbol(sym):
+            out["reason"] = "invalid_dividend_inputs"
+            return out
+        if pay < ex:
+            pay = ex  # a pay date before the ex-date is a vendor error; never pay early
+        out.update(amount_per_share=dps, pay_date=pay)
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        try:
+            with session_scope(self.Session) as session:
+                session.query(PaperAccount).filter_by(id=1).with_for_update().first()
+                if session.get(PaperCorporateAction, (sym, ex, CORPORATE_ACTION_DIVIDEND)) is not None:
+                    out["status"] = "already_applied"
+                    return out
+                event = PaperCorporateAction(
+                    symbol=sym, ex_date=ex, action_type=CORPORATE_ACTION_DIVIDEND,
+                    amount_per_share=dps, pay_date=pay,
+                    pay_date_source="fmp_payment_date" if pay_date else "ex_date_fallback",
+                    source=source, applied_at=now,
+                )
+                session.add(event)
+                session.flush()
+                positions = (
+                    session.query(PaperPosition)
+                    .filter(PaperPosition.symbol == sym, PaperPosition.qty != 0)
+                    .all()
+                )
+                for pos in positions:
+                    if pos.entry_ts is not None and pos.entry_ts >= ex_start:
+                        continue  # bought on/after the ex-date: not entitled
+                    base = dict(symbol=sym, ex_date=ex, action_type=CORPORATE_ACTION_DIVIDEND,
+                                strategy_id=pos.strategy_id, pilot_id=pos.pilot_id,
+                                experiment_arm=pos.experiment_arm, created_at=now, pay_date=pay,
+                                qty_before=float(pos.qty), avg_before=float(pos.avg_entry_price))
+                    held = None if pos.entry_ts is None else self._qty_at_prior_close(session, pos, ex_start)
+                    if held is None:
+                        reason = "entry_ts_unknown" if pos.entry_ts is None else "qty_at_prior_close_unknown"
+                        session.add(PaperCorporateActionEffect(status=CA_EFFECT_SKIPPED, reason=reason, **base))
+                        out["skipped"].append({"strategy_id": pos.strategy_id, "reason": reason})
+                        logger.error(
+                            "Paper dividend %s ex %s NOT booked for %s/%s: %s (operator review; "
+                            "docs/known_issues/paper_corporate_actions_2026_11.md).",
+                            sym, ex, pos.strategy_id, sym, reason,
+                        )
+                        continue
+                    amount = held * dps
+                    session.add(PaperCorporateActionEffect(
+                        status=CA_EFFECT_ACCRUED, eligible_qty=held, amount=amount, **base))
+                    out["accrued"].append({"strategy_id": pos.strategy_id, "eligible_qty": held,
+                                           "amount": amount})
+                event.positions_applied = len(out["accrued"])
+                event.positions_skipped = len(out["skipped"])
+                event.detail_json = json.dumps({"accrued": out["accrued"], "skipped": out["skipped"]},
+                                               default=str)
+                out["status"] = "applied"
+        except IntegrityError:
+            out.update(status="already_applied", accrued=[], skipped=[])
+            return out
+        logger.info("Paper dividend %s ex %s $%.6g/sh booked for %d position(s) (pay %s), %d skipped.",
+                    sym, ex, dps, len(out["accrued"]), pay, len(out["skipped"]))
+        return out
+
+    def pay_due_dividends(self, today: str) -> List[Dict[str, Any]]:
+        """Move the cash of every accrued dividend whose pay date is on or
+        before ``today`` (ET date): long +amount, short -amount (a short pays
+        it). Idempotent: an effect flips ``accrued`` -> ``paid`` in the same
+        transaction as the cash, so a retry pays nothing twice."""
+        if self._readonly:
+            raise RuntimeError("Cannot pay dividends in readonly mode.")
+        if not self._has_table("paper_corporate_action_effects"):
+            return []
+        today = str(today)[:10]
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        paid: List[Dict[str, Any]] = []
+        with session_scope(self.Session) as session:
+            acc = session.query(PaperAccount).filter_by(id=1).with_for_update().first()
+            if acc is None:
+                return []
+            due = (
+                session.query(PaperCorporateActionEffect)
+                .filter(PaperCorporateActionEffect.action_type == CORPORATE_ACTION_DIVIDEND,
+                        PaperCorporateActionEffect.status == CA_EFFECT_ACCRUED,
+                        PaperCorporateActionEffect.pay_date <= today)
+                .with_for_update()
+                .all()
+            )
+            for eff in due:
+                amt = eff.amount
+                if amt is None or not math.isfinite(float(amt)):
+                    continue
+                acc.cash_balance = float(acc.cash_balance) + float(amt)
+                eff.status = CA_EFFECT_PAID
+                eff.paid_at = now
+                paid.append({"symbol": eff.symbol, "ex_date": eff.ex_date, "strategy_id": eff.strategy_id,
+                             "amount": float(amt), "pay_date": eff.pay_date})
+        if paid:
+            logger.info("Paper dividends paid: %d payment(s), net $%.2f.", len(paid),
+                        sum(p["amount"] for p in paid))
+        return paid
+
+    def _accrued_dividends_in(self, session) -> float:
+        """Signed total of booked-but-unpaid dividends (receivable - payable)."""
+        if not self._ca_effects_table_ready():
+            return 0.0
+        total = (
+            session.query(func.sum(PaperCorporateActionEffect.amount))
+            .filter(PaperCorporateActionEffect.action_type == CORPORATE_ACTION_DIVIDEND,
+                    PaperCorporateActionEffect.status == CA_EFFECT_ACCRUED)
+            .scalar()
+        )
+        try:
+            t = float(total or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+        return t if math.isfinite(t) else 0.0
+
+    def _ca_effects_table_ready(self) -> bool:
+        """True once ``paper_corporate_action_effects`` exists (write mode
+        creates it; a read-only store on an older DB may not have it). A True
+        answer is cached; a False one is re-checked."""
+        if getattr(self, "_ca_effects_ready", False):
+            return True
+        ready = self._has_table("paper_corporate_action_effects")
+        self._ca_effects_ready = ready
+        return ready
+
+    def corporate_action_income_by_strategy(
+        self, strategy_ids: Iterable[str], since_ex_date: Optional[str] = None
+    ) -> Dict[str, float]:
+        """``{strategy_id: signed dividend income}`` booked (accrued or paid)
+        for the given ids, optionally only ex-dates on/after ``since_ex_date``.
+        Database only; {} when the ledger does not exist."""
+        ids = [str(s) for s in strategy_ids]
+        if not ids or not self._ca_effects_table_ready():
+            return {}
+        with session_scope(self.Session) as session:
+            q = (
+                session.query(PaperCorporateActionEffect.strategy_id,
+                              func.sum(PaperCorporateActionEffect.amount))
+                .filter(PaperCorporateActionEffect.strategy_id.in_(ids),
+                        PaperCorporateActionEffect.action_type == CORPORATE_ACTION_DIVIDEND,
+                        PaperCorporateActionEffect.status.in_([CA_EFFECT_ACCRUED, CA_EFFECT_PAID]))
+            )
+            if since_ex_date:
+                q = q.filter(PaperCorporateActionEffect.ex_date >= str(since_ex_date)[:10])
+            rows = q.group_by(PaperCorporateActionEffect.strategy_id).all()
+        return {str(sid): float(v or 0.0) for sid, v in rows if sid}
+
+    def corporate_action_attention(self, limit: int = 50) -> List[Dict[str, Any]]:
+        """Ledger rows the operator must look at, newest first: skipped
+        effects (position NOT adjusted / dividend NOT booked) and late splits
+        whose post-ex closes stay on the old basis. Read every cycle into the
+        state snapshot so they stay visible until fixed, not only in the log of
+        the cycle that found them. [] when the ledger does not exist."""
+        if not self._ca_effects_table_ready():
+            return []
+        with session_scope(self.Session) as session:
+            rows = (
+                session.query(PaperCorporateActionEffect)
+                .filter((PaperCorporateActionEffect.status == CA_EFFECT_SKIPPED)
+                        | (PaperCorporateActionEffect.reason.like("%closed_trades_after_ex_on_old_basis%")))
+                .order_by(PaperCorporateActionEffect.ex_date.desc(), PaperCorporateActionEffect.id.desc())
+                .limit(int(limit))
+                .all()
+            )
+            return [{"symbol": r.symbol, "ex_date": r.ex_date, "action_type": r.action_type,
+                     "strategy_id": r.strategy_id, "status": r.status, "reason": r.reason}
+                    for r in rows]
+
+    def get_corporate_actions(self, limit: int = 100) -> List[Dict[str, Any]]:
+        """Applied corporate actions, newest ex-date first, each with its
+        per-position effects. Database only; [] when the ledger does not exist."""
+        if not self._has_table("paper_corporate_actions"):
+            return []
+        with session_scope(self.Session) as session:
+            events = (
+                session.query(PaperCorporateAction)
+                .order_by(PaperCorporateAction.ex_date.desc(), PaperCorporateAction.symbol)
+                .limit(int(limit))
+                .all()
+            )
+            out: List[Dict[str, Any]] = []
+            for e in events:
+                effects = (
+                    session.query(PaperCorporateActionEffect)
+                    .filter_by(symbol=e.symbol, ex_date=e.ex_date, action_type=e.action_type)
+                    .order_by(PaperCorporateActionEffect.id)
+                    .all()
+                )
+                out.append({
+                    "symbol": e.symbol, "ex_date": e.ex_date, "action_type": e.action_type,
+                    "ratio": e.ratio, "numerator": e.numerator, "denominator": e.denominator,
+                    "amount_per_share": e.amount_per_share, "pay_date": e.pay_date,
+                    "pay_date_source": e.pay_date_source, "source": e.source,
+                    "applied_at": e.applied_at.isoformat() if e.applied_at else None,
+                    "positions_applied": e.positions_applied, "positions_skipped": e.positions_skipped,
+                    "shadow_legs_adjusted": e.shadow_legs_adjusted,
+                    "effects": [{
+                        "strategy_id": f.strategy_id, "status": f.status, "reason": f.reason,
+                        "qty_before": f.qty_before, "qty_after": f.qty_after,
+                        "avg_before": f.avg_before, "avg_after": f.avg_after,
+                        "eligible_qty": f.eligible_qty, "amount": f.amount, "pay_date": f.pay_date,
+                        "paid_at": f.paid_at.isoformat() if f.paid_at else None,
+                    } for f in effects],
+                })
+        return out
+
     def retag_position(self, symbol: str, from_strategy_id: str, to_strategy_id: str) -> bool:
         """
         One-off backfill primitive: move a ``PaperPosition`` row from
@@ -2536,11 +3435,14 @@ class PaperAccountStore:
 
     @staticmethod
     def _already_filled(session, client_order_id) -> bool:
-        """True when ``client_order_id`` already has a FILLED paper_orders row."""
+        """True when ``client_order_id`` already has a FILLED or PARTIALLY_FILLED
+        paper_orders row. A paper partial fill is terminal (the participation
+        cap cancels the remainder, there is no resting book), so cash and the
+        position already moved for it and a retry must not fill again."""
         if not client_order_id:
             return False
         po = session.query(PaperOrder).filter_by(client_order_id=client_order_id).first()
-        return po is not None and str(getattr(po.status, "value", po.status)) == OrderStatus.FILLED.value
+        return po is not None and str(getattr(po.status, "value", po.status)) in _TERMINAL_FILL_STATUSES
 
     def _insert_order(self, session, client_order_id, symbol, side, qty, filled_qty, fill_price, status, target_qty=None, strategy_id=None, pilot_id=None, experiment_arm=None, leg_group_id=None, order_kind=None):
         # We use a derived broker_order_id
@@ -2571,8 +3473,8 @@ class PaperAccountStore:
             # it, so no later write (every reject branch lands here) may turn it
             # back into something _already_filled() would not recognise.
             if (
-                str(getattr(po.status, "value", po.status)) == OrderStatus.FILLED.value
-                and str(getattr(status, "value", status)) != OrderStatus.FILLED.value
+                str(getattr(po.status, "value", po.status)) in _TERMINAL_FILL_STATUSES
+                and str(getattr(status, "value", status)) not in _TERMINAL_FILL_STATUSES
             ):
                 logger.warning(
                     "Paper order %s is already FILLED; refusing to overwrite it "
@@ -2923,9 +3825,10 @@ class PaperAccountStore:
         return results
 
     def get_filled_order(self, client_order_id: str) -> Optional[OrderResult]:
-        """The stored FILLED ``OrderResult`` for ``client_order_id``, or None.
+        """The stored FILLED (or terminal PARTIALLY_FILLED) ``OrderResult`` for
+        ``client_order_id``, or None.
 
-        None when the id is empty, unknown, not FILLED, or the table does not
+        None when the id is empty, unknown, not filled, or the table does not
         exist yet. ``FMPPaperBroker.submit_order`` uses it so a resubmitted
         FILLED id returns the fill the ledger booked (price, qty, time) instead
         of a fresh quote (docs/known_issues/paper_filled_retry_repriced_2026_11.md).
@@ -2940,13 +3843,13 @@ class PaperAccountStore:
                 return None
         with session_scope(self.Session) as session:
             po = session.query(PaperOrder).filter_by(client_order_id=client_order_id).first()
-            if po is None or str(getattr(po.status, "value", po.status)) != OrderStatus.FILLED.value:
+            if po is None or str(getattr(po.status, "value", po.status)) not in _TERMINAL_FILL_STATUSES:
                 return None
             ts = po.timestamp.replace(tzinfo=timezone.utc) if po.timestamp is not None else None
             return OrderResult(
                 client_order_id=po.client_order_id,
                 broker_order_id=po.broker_order_id,
-                status=OrderStatus.FILLED,
+                status=OrderStatus(str(getattr(po.status, "value", po.status))),
                 filled_qty=po.filled_qty,
                 filled_avg_price=po.filled_avg_price,
                 submitted_at=ts,

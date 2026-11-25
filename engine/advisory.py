@@ -686,11 +686,30 @@ def benchmark_close_series(
     return None
 
 
+def prepared_benchmark_for_rs(context_extras: Optional[Dict[str, Any]] = None) -> Any:
+    """What ``technical_metrics_vs_benchmark`` should measure against: the
+    cycle's ``context_extras["benchmark_prepared"]`` (a
+    ``processing_engine.PreparedBenchmark`` built once per cycle by
+    ``pipeline.advisory_inputs.build_context_extras``) when present, else the
+    raw benchmark close series, else ``None``. ``benchmark_return_over_window``
+    returns the same value for either form; the prepared one just skips
+    re-normalizing SPY for every symbol. Never raises."""
+    try:
+        from processing_engine import PreparedBenchmark
+
+        prepared = (context_extras or {}).get("benchmark_prepared")
+        if isinstance(prepared, PreparedBenchmark):
+            return prepared
+    except Exception as exc:  # noqa: BLE001 -- fall back to the raw series
+        logger.debug("advisory: prepared benchmark unavailable — %s", exc)
+    return benchmark_close_series(context_extras)
+
+
 def technical_metrics_vs_benchmark(
     pe: Any,
     symbol: str,
     bars_df: pd.DataFrame,
-    benchmark_close: Optional[pd.Series],
+    benchmark_close: Any,
 ) -> Dict[str, Any]:
     """``pe.calculate_technical_metrics({symbol: bars})[symbol]`` with
     ``"RS vs SPY"`` measured against ``benchmark_close``.
@@ -1173,7 +1192,7 @@ def evaluate(
             # its return over the symbol's window (see
             # technical_metrics_vs_benchmark).
             tech = technical_metrics_vs_benchmark(
-                pe, symbol, bars_df, benchmark_close_series(context_extras),
+                pe, symbol, bars_df, prepared_benchmark_for_rs(context_extras),
             )
         except Exception as exc:
             logger.warning("advisory[%s]: technical metrics failed — %s", symbol, exc)

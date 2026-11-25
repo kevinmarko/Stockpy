@@ -109,6 +109,7 @@ from diagnostics_and_visuals import (
 from reporting.progress import ProgressReporter
 from reporting.state_snapshot import (
     _safe_float_or_none,
+    _build_rating_store,
     _rating_consecutive_cycles,
     _rating_is_excluded,
 )
@@ -1728,7 +1729,10 @@ async def _execute_broker_orders(
                 "fmp_paper: %s-market paper session: LIMIT orders at the real bid/ask.", ext_session,
             )
         else:
-            broker = FMPPaperBroker()
+            # Regular session: the cycle's shared book (when the caller has
+            # one) prices only a stale-FMP-quote order off its fresh bid/ask
+            # (FMPPaperBroker._bid_ask_fallback); None keeps the rejection.
+            broker = FMPPaperBroker(quote_book=quote_book)
         risk_gate = PreTradeRiskGate()
         # PAPER_PIPELINE_SKIP_REGIME_GATES (default on): main_pipeline's paper
         # orders skip the regime vetoes (hmm_regime, and macro_kill_switch
@@ -3161,6 +3165,41 @@ def _paper_stuck_exits_for_snapshot() -> Optional[list]:
         return None
 
 
+def _paper_partial_exits_for_snapshot() -> Optional[list]:
+    """Open ``main_pipeline`` paper positions partly closed this ET session:
+    a SELL the paper participation cap filled only in part
+    (``partially_filled``, remainder cancelled) whose symbol is still held
+    long. Each row: symbol, ordered and filled quantity of the last such SELL,
+    the quantity still held, the number of partial SELLs today and the last
+    one's time. The closer sends the remainder on a later cycle while its exit
+    condition holds. ``[]`` = none; ``None`` (never a fabricated "none") when
+    the ledger could not be read. Telemetry only; never raises."""
+    try:
+        from data.paper_account_store import PaperAccountStore
+        from execution.paper_entry_rules import et_day_bounds_utc
+
+        store = PaperAccountStore(readonly=True)
+        held = {
+            str(r["symbol"]).upper(): float(r.get("qty") or 0.0)
+            for r in store.open_positions_by_strategy([PIPELINE_STRATEGY_ID]).get(PIPELINE_STRATEGY_ID, [])
+        }
+        start, end = et_day_bounds_utc(datetime.now(timezone.utc))
+        out: Dict[str, dict] = {}
+        for o in store.partially_filled_orders_between(PIPELINE_STRATEGY_ID, start, end, side="sell"):
+            sym = str(o["symbol"]).upper()
+            if held.get(sym, 0.0) <= 0:
+                continue
+            row = out.setdefault(sym, {
+                "symbol": sym, "ordered_qty": o["qty"], "filled_qty": o["filled_qty"],
+                "held_qty": held[sym], "partial_sells_today": 0, "last_partial_at": o["timestamp"],
+            })
+            row["partial_sells_today"] += 1
+        return sorted(out.values(), key=lambda r: r["symbol"])
+    except Exception as exc:  # CONSTRAINT #6
+        logger.debug("paper_partial_exits snapshot field skipped: %s", exc)
+        return None
+
+
 def _write_state_snapshot(
     macro_raw: dict,
     final_df: "pd.DataFrame",
@@ -3180,6 +3219,7 @@ def _write_state_snapshot(
     hmm_data_as_of: Optional[str] = None,
     signal_weights_used: Optional[dict] = None,
     dynamic_signal_weights: Optional[dict] = None,
+    paper_corporate_actions: Optional[dict] = None,
 ) -> None:
     """Persist a JSON state snapshot to OUTPUT_DIR/state_snapshot.json.
 
@@ -3281,6 +3321,7 @@ def _write_state_snapshot(
             return _macro_raw_reading(macro_raw, key, macro_fabricated_keys)
 
         signals = []
+        _rating_store = _build_rating_store()  # one read-only store per snapshot write
         held_symbols = set()
         if not final_df.empty:
             for row in final_df.to_dict("records"):
@@ -3484,11 +3525,12 @@ def _write_state_snapshot(
                     # writer uses, sourced identically from the DB-backed store,
                     # so parity between the two writers is structural, not
                     # incidental (see tests/test_state_snapshot_parity.py).
-                    "symbol_rating_consecutive_bad_cycles": _rating_consecutive_cycles(sym),
+                    "symbol_rating_consecutive_bad_cycles": _rating_consecutive_cycles(sym, store=_rating_store),
                     # NaN shares = the Robinhood snapshot was unknown this cycle:
                     # pass is_held=None (unknown), never a fabricated "not held".
                     "symbol_rating_excluded": _rating_is_excluded(
                         sym, is_held=None if math.isnan(shares) else shares > 0,
+                        store=_rating_store,
                     ),
                 })
                 if recs_by_symbol is not None:
@@ -3576,6 +3618,9 @@ def _write_state_snapshot(
             # (telemetry only; see _paper_stuck_exits_for_snapshot). null when
             # it could not be read, [] when nothing is stuck.
             "paper_stuck_exits": _paper_stuck_exits_for_snapshot(),
+            # main_pipeline positions partly closed this ET session by the
+            # paper participation cap (see _paper_partial_exits_for_snapshot).
+            "paper_partial_exits": _paper_partial_exits_for_snapshot(),
             # The regime-resolved signal weights this cycle's scores were
             # ACTUALLY aggregated with (dynamic multipliers folded in only in
             # DYNAMIC_SIGNAL_WEIGHTS_MODE=on). pilots/scoring.py backs raw
@@ -3589,6 +3634,14 @@ def _write_state_snapshot(
             # null in mode off or when the step did not run.
             "dynamic_signal_weights": (
                 dynamic_signal_weights if isinstance(dynamic_signal_weights, dict) else None
+            ),
+            # This cycle's paper splits/dividends step (execution/
+            # paper_corporate_actions.py::snapshot_summary): counts, FMP/symbol
+            # failures (retried next cycle), positions with no entry_ts, and the
+            # ledger's outstanding operator items. null when the step did not
+            # run this cycle (never a fabricated "all clear").
+            "paper_corporate_actions": (
+                paper_corporate_actions if isinstance(paper_corporate_actions, dict) else None
             ),
             "signals": signals,
         }
@@ -3856,6 +3909,7 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
         AdvisoryOverlayStep,
         AgenticQueueStep,
         BrokerExecutionStep,
+        PaperCorporateActionsStep,
         RuleShadowStep,
         RuleArmSleeveStep,
         StrategyForwardTestStep,
@@ -3886,8 +3940,11 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
         # AdvisoryOverlayStep and AgenticQueueStep are sync, so the runner
         # bounds them with PIPELINE_STEP_TIMEOUT_SECONDS; AgenticQueueStep is
         # a no-op unless DAEMON_AGENTIC_QUEUE_MODE is shadow/primary (step 5.2).
+        # PaperCorporateActionsStep runs before anything marks or trades the
+        # paper account (splits/dividends, once per ET session).
         steps = [
             AsyncDataFetchStep(),
+            PaperCorporateActionsStep(),
             RunPipelineStep(),
             AdvisoryOverlayStep(),
             AgenticQueueStep(),

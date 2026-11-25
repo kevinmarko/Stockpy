@@ -928,11 +928,17 @@ ORCHESTRATOR_ONLY_TOP_LEVEL_FIELDS: set[str] = {
     # Open main_pipeline paper positions whose SELL was rejected for a stale
     # quote this ET session -- execution/stale_quote_rejects.py (telemetry only).
     "paper_stuck_exits",
+    # Open main_pipeline paper positions partly closed this ET session by the
+    # paper participation cap -- main_orchestrator._paper_partial_exits_for_snapshot.
+    "paper_partial_exits",
     # The weights the cycle's scores were aggregated with, and the dynamic
     # signal-weight decision block -- StrategyEvalStep via
     # signals/dynamic_weights.py (plan .claude/dynamic_signal_weights_implementation_plan.md).
     "signal_weights_used",
     "dynamic_signal_weights",
+    # PaperCorporateActionsStep's per-cycle summary + outstanding ledger items
+    # -- execution/paper_corporate_actions.py::snapshot_summary.
+    "paper_corporate_actions",
 }
 
 

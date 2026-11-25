@@ -910,11 +910,9 @@ def _build_sync_report_response() -> Dict[str, Any]:
     ``rating.symbol_rating_store.SymbolRatingStore`` (Part 1 of the Symbol
     Rating subsystem — this endpoint never writes to that store, only reads):
     ``rating_consecutive_bad_cycles`` (int) and ``rating_excluded`` (bool,
-    True only for a non-held symbol whose consecutive-BAD streak has reached
-    ``settings.SYMBOL_RATING_DROP_THRESHOLD_CYCLES`` — mirrors
-    ``SymbolRatingStore.get_excluded_symbols``'s own "never exclude a held
-    symbol" rule so the badge can't disagree with what auto-drop would
-    actually do). Enrichment is best-effort and self-contained to this file
+    membership in ``SymbolRatingStore.get_excluded_symbols`` — the store's
+    own auto-drop rule, so the badge can't disagree with what auto-drop would
+    actually do, including its fail-open on an unknown holding). Enrichment is best-effort and self-contained to this file
     (``data/portfolio_sync.py`` is untouched) — a rating-store failure
     (missing DB, import error, etc.) degrades to leaving the two keys off
     every symbol rather than failing the whole endpoint (CONSTRAINT #6)."""
@@ -953,11 +951,19 @@ def _build_sync_report_response() -> Dict[str, Any]:
 
         store = SymbolRatingStore(readonly=True)
         threshold = _settings.SYMBOL_RATING_DROP_THRESHOLD_CYCLES
-        for sym, entry in (resp.get("symbols") or {}).items():
-            is_held = bool(entry.get("held"))
-            cycles = store.get_consecutive_bad_cycles(sym)
-            entry["rating_consecutive_bad_cycles"] = cycles
-            entry["rating_excluded"] = (not is_held) and cycles >= threshold
+        symbols_map = resp.get("symbols") or {}
+        # Two batched reads (not one query per symbol). ``rating_excluded`` is
+        # the store's OWN auto-drop rule (newest row's measured holding + BAD
+        # streak), never re-derived from this report's ``held`` flag: with no
+        # account snapshot every symbol reads as not held, which would badge
+        # symbols excluded that auto-drop keeps (holding unknown -> fail open).
+        cycles_by_sym = store.get_consecutive_bad_cycles_bulk(symbols_map.keys())
+        excluded = store.get_excluded_symbols(
+            threshold_cycles=threshold, known_symbols=symbols_map.keys(),
+        )
+        for sym, entry in symbols_map.items():
+            entry["rating_consecutive_bad_cycles"] = cycles_by_sym.get(str(sym).upper(), 0)
+            entry["rating_excluded"] = str(sym).upper() in excluded
     except Exception as exc:
         logger.warning("data_api: symbol-rating enrichment failed for sync report (%s)", exc)
         # Degrade: leave symbols without the two new keys rather than failing
@@ -1095,8 +1101,11 @@ def explain_ticker(symbol: str) -> Dict[str, Any]:
         store_rating = SymbolRatingStore(readonly=True)
         rating_bad_cycles = store_rating.get_consecutive_bad_cycles(sym)
         threshold = getattr(settings, "SYMBOL_RATING_DROP_THRESHOLD_CYCLES", 5)
-        is_held_flag = bool(status_entry.held) if status_entry else False
-        rating_excluded = (not is_held_flag) and (rating_bad_cycles is not None and rating_bad_cycles >= threshold)
+        # The store's own auto-drop rule for this one symbol (see the sync
+        # report): a missing account snapshot must never read as "not held".
+        rating_excluded = sym.upper() in store_rating.get_excluded_symbols(
+            threshold_cycles=threshold, known_symbols=[sym],
+        )
     except Exception as exc:
         logger.warning("data_api: rating lookup failed for explain %s: %s", sym, exc)
 
