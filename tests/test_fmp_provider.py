@@ -588,6 +588,15 @@ class TestGetFundamentals:
         assert not math.isnan(beta1)
         assert not math.isnan(beta2)
 
+    def test_failed_spy_fetch_is_not_repeated_per_symbol(self):
+        """Regression (bug_sweep_data_layer_2026_11): with no prior series,
+        a failed SPY leg was re-fetched for every symbol's beta."""
+        provider = self._provider()
+        with patch.object(provider, "_daily_returns", return_value=None) as leg:
+            for _ in range(5):
+                assert provider._spy_returns() is None
+        assert leg.call_count == 1
+
     def test_spy_fetch_failure_keeps_prior_cached_series(self):
         """A transient SPY fetch failure after a prior success must reuse
         the cached series rather than clobbering it with None."""
