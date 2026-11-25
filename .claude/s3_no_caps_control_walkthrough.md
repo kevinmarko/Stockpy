@@ -57,6 +57,19 @@ Everything from 2026-11-24 up to the instant was made under the old arms (A had 
 - **Agreement** drops live decisions with `decided_at` before the instant; **capacity log** rows on
   the start session written before it (or with no `recorded_at`) are not the study's.
 
+## With extended-hours paper trading (PR-2)
+
+Rebased onto `paper-extended-hours-pr2`. The re-base instant is an instant, not a session boundary,
+so it splits whichever paper session it lands in. Voided sells go into the same exit list as
+signal and stop exits. In pre/post they go out as a LIMIT a buffer under a fresh bid, tagged with
+the session; with no usable bid they are held and retried, never sold at the close
+(`tests/test_s3_no_caps_rebase.py::test_old_arm_positions_are_sold_in_post_as_limits_at_a_fresh_bid`).
+Observed sessions are ET dates, so a pre-, regular- or post-session run after the instant counts
+11-25. The S3 doc's extended-hours amendment and amendment 8 cross-reference each other. "The rule"
+also names a buy that cannot be priced (stale quote, `ext_*` quote reasons, the vendor-outage
+block) as a shared stop. The runner tests use a fixed instant (13:00 ET) so they do not depend on
+the placeholder.
+
 ## Planner fix found on the way
 
 With live uncapped, the decision log records candidates in dashboard order (live Kelly-orders only

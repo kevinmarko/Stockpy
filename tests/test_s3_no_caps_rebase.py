@@ -226,32 +226,90 @@ from tests.test_rule_arm_sleeves import (  # noqa: E402,F401
 )
 
 
-def test_old_arm_sleeve_positions_are_sold_as_voided_rebase(paper_env, monkeypatch, wall):
-    """With the real (re-based) S3 registered: every sleeve position entered
-    before the cutoff, any arm, is sold in full at the next cycle with
-    ``voided_rebase``; one entered after it is a normal position."""
+#: A fixed re-base instant for the runner tests (13:00 ET), so they do not move
+#: when S3_REBASE_CUTOFF_UTC is set to the real deploy time.
+RUN_CUT = datetime(2026, 11, 25, 18, 0, tzinfo=timezone.utc)
+RUN_S3 = replace(REAL_S3, rebased_at=RUN_CUT)
+
+
+def _register_run_s3(monkeypatch):
     monkeypatch.setattr(rs, "RULE_STUDIES", tuple(
-        REAL_S3 if s.study_id == REAL_S3.study_id else s for s in rs.RULE_STUDIES))
+        RUN_S3 if s.study_id == RUN_S3.study_id else s for s in rs.RULE_STUDIES))
     monkeypatch.setattr(settings, "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", 0, raising=False)
-    assert rs.pause_reason(REAL_S3) is None
-    now = CUT + timedelta(minutes=30)  # 14:30 ET, regular hours
-    px = {"AAA": 50.0, "BBB": 100.0, "CCC": 25.0, "DDD": 20.0}
-    broker = _FakeBroker(px)
+    assert rs.pause_reason(RUN_S3) is None
+
+
+def _seed_old_and_new(monkeypatch, broker, px):
+    """A (11-24) and G (just before the instant) are old-arm entries; B's is after it."""
     for when, arm, sym in ((datetime(2026, 11, 24, 15, 0, tzinfo=timezone.utc), "A", "AAA"),
-                           (BEFORE, "G", "BBB"), (AFTER, "B", "CCC")):
+                           (RUN_CUT - timedelta(minutes=1), "G", "BBB"),
+                           (RUN_CUT + timedelta(minutes=5), "B", "CCC")):
         _freeze_store_clock(monkeypatch, when)
         broker.store.apply_fill(client_order_id=f"seed-{arm}-{sym}", symbol=sym, side="buy", qty=1.0,
                                 fill_price=px[sym], strategy_id=sid(arm))
+
+
+def test_old_arm_sleeve_positions_are_sold_as_voided_rebase(paper_env, monkeypatch, wall):
+    """With the re-based S3 registered: every sleeve position entered before
+    the instant, any arm, is sold in full at the next cycle with
+    ``voided_rebase``; one entered after it is a normal position."""
+    _register_run_s3(monkeypatch)
+    now = RUN_CUT + timedelta(minutes=30)  # 13:30 ET, regular hours
+    px = {"AAA": 50.0, "BBB": 100.0, "CCC": 25.0, "DDD": 20.0}
+    broker = _FakeBroker(px)
+    _seed_old_and_new(monkeypatch, broker, px)
     _freeze_store_clock(monkeypatch, now)
     _at(monkeypatch, wall, now)
     rows = {s: _row(s, p, sector="Tech", signal="HOLD") for s, p in px.items()}
     report = _run(broker, rows=rows, now=now, payload=_payload([], decided=now - timedelta(minutes=2)))
+    assert report.paper_session == "regular"
     held = {k: set(v) for k, v in _held(broker).items()}
     assert held.get(sid("B")) == {"CCC"}
     assert sid("A") not in held and sid("G") not in held
     assert _closed(broker, sid("A"))["AAA"]["close_reason"] == VOIDED_REBASE_CLOSE_REASON
     assert _closed(broker, sid("G"))["BBB"]["close_reason"] == VOIDED_REBASE_CLOSE_REASON
     assert [e["close_reason"] for e in _sleeve(report, "G")["exits"]] == [VOIDED_REBASE_CLOSE_REASON]
+
+
+def test_old_arm_positions_are_sold_in_post_as_limits_at_a_fresh_bid(monkeypatch, tmp_path):
+    """After the close (post session) the voided sells go out like every
+    extended-hours exit: a LIMIT a buffer under a fresh bid, tagged ``post``;
+    a voided name without a usable bid is held (retried), never sold at the
+    close; the post-instant position is untouched."""
+    from execution.broker_base import OrderSide, OrderType
+    from tests.test_paper_extended_sessions_sleeves import _book, _payload as _q, _ras_env
+
+    post = datetime(2026, 11, 25, 22, 0, tzinfo=timezone.utc)  # Wed 17:00 ET
+    tr, _ras, _w = _ras_env(monkeypatch, tmp_path, post)
+    monkeypatch.setattr("execution.risk_gate._wall_clock_utc", lambda: post)
+    monkeypatch.setattr("shared.market_hours.is_us_market_open_now", lambda now: False)
+    _register_run_s3(monkeypatch)
+    px = {"AAA": 50.0, "BBB": 100.0, "CCC": 25.0}
+    broker = tr._FakeBroker(dict(tr.PRICES, **px))
+    _seed_old_and_new(monkeypatch, broker, px)
+    _freeze_store_clock(monkeypatch, post)
+    rows = {s: tr._row(s, p, sector="Tech", signal="HOLD") for s, p in px.items()}
+    # AAA: a usable bid; BBB: too wide (no usable bid); CCC: usable.
+    book = _book({"AAA": _q(49.95, 49.97, post), "BBB": _q(90.0, 100.0, post),
+                  "CCC": _q(24.98, 24.99, post)}, post)
+    report = tr._run(broker, rows=rows, now=post, payload=tr._payload([], decided=post),
+                     market_open=lambda _n: False, quote_book=book)
+    assert report.ran, report.reason
+    assert report.paper_session == "post"
+    sells = [i for i in broker.submitted if i.side is OrderSide.SELL]
+    (aaa,) = [i for i in sells if i.symbol == "AAA"]
+    assert aaa.order_type is OrderType.LIMIT and aaa.session == "post"
+    assert aaa.limit_price == pytest.approx(
+        49.95 * (1 - float(settings.PAPER_EXT_EXIT_LIMIT_BUFFER_BPS) / 1e4))
+    assert _closed(broker, sid("A"))["AAA"]["close_reason"] == VOIDED_REBASE_CLOSE_REASON
+    # No usable bid: not sent, still held for the next cycle.
+    assert not [i for i in sells if i.symbol == "BBB"]
+    assert "BBB" in _held(broker).get(sid("G"), {})
+    g = [o for o in tr._sleeve(report, "G")["orders"] if o["symbol"] == "BBB"]
+    assert g and g[0]["status"] == "skipped" and g[0]["error"] == "ext_spread_too_wide"
+    # The post-instant position is a normal (HOLD) position.
+    assert not [i for i in sells if i.symbol == "CCC"]
+    assert "CCC" in _held(broker).get(sid("B"), {})
 
 
 # ---------------------------------------------------------------------------
