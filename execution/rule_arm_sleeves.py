@@ -437,6 +437,11 @@ def _float_or_nan(value: Any) -> float:
 def _utc(dt: Any) -> Optional[datetime]:
     if dt is None:
         return None
+    # pd.NaT subclasses datetime, so it would skip the pd.isna branch below and
+    # come back as NaT (recorded as a real decision time). NaT is the one
+    # datetime unequal to itself: treat it as unknown.
+    if isinstance(dt, datetime) and dt != dt:
+        return None
     if not isinstance(dt, datetime):
         try:
             import pandas as pd

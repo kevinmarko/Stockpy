@@ -3069,6 +3069,27 @@ def _live_weight_deployability_for_snapshot() -> Optional[dict]:
         return None
 
 
+def _paper_stuck_exits_for_snapshot() -> Optional[list]:
+    """Open ``main_pipeline`` paper positions whose SELL the paper broker
+    rejected for a stale quote this ET session, with the last quote age
+    (null when the age was unknown) and the session's reject count
+    (``execution/stale_quote_rejects.py``). ``[]`` = none stuck; ``None``
+    (never a fabricated "none stuck") when the positions or the tally could
+    not be read. Never raises, so it can never block the snapshot write."""
+    try:
+        from data.paper_account_store import PaperAccountStore
+        from execution import stale_quote_rejects
+
+        open_rows = PaperAccountStore(readonly=True).open_positions_by_strategy(
+            [PIPELINE_STRATEGY_ID]
+        ).get(PIPELINE_STRATEGY_ID, [])
+        held_long = [r["symbol"] for r in open_rows if float(r.get("qty") or 0.0) > 0]
+        return stale_quote_rejects.stuck_exits(held_long, strategy_id=PIPELINE_STRATEGY_ID)
+    except Exception as exc:  # CONSTRAINT #6
+        logger.debug("paper_stuck_exits snapshot field skipped: %s", exc)
+        return None
+
+
 def _write_state_snapshot(
     macro_raw: dict,
     final_df: "pd.DataFrame",
@@ -3476,6 +3497,10 @@ def _write_state_snapshot(
             # deployable / unknown / never run (observability only; changes no
             # weight). null when it could not be evaluated, never "all clear".
             "live_weight_deployability": _live_weight_deployability_for_snapshot(),
+            # Paper exits stuck behind stale FMP quotes this ET session
+            # (telemetry only; see _paper_stuck_exits_for_snapshot). null when
+            # it could not be read, [] when nothing is stuck.
+            "paper_stuck_exits": _paper_stuck_exits_for_snapshot(),
             # The regime-resolved signal weights this cycle's scores were
             # ACTUALLY aggregated with (dynamic multipliers folded in only in
             # DYNAMIC_SIGNAL_WEIGHTS_MODE=on). pilots/scoring.py backs raw
