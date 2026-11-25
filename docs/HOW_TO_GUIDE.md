@@ -130,7 +130,7 @@ There are no broker API keys to configure: Alpaca was removed 2026-09-30 and the
 | `FMP_NEWS_ENABLED` | `true` | When `true` (and `FMP_API_KEY` is set), Financial Modeling Prep becomes the PRIMARY company-news/earnings-date provider for the `news_catalyst` signal, Opal research briefs, and the Antigravity sentiment agent — recommended, since FMP covers ≥6 months of real news history. Finnhub was removed 2026-09, so FMP is the only news provider; with it off the news-catalyst headline source is empty |
 | `FUNDAMENTALS_SOURCE` | `fmp` | Fundamentals backend: `fmp` (default), `yahoo` (statement-derived), or `yfinance_info` (raw `.info` fallback) |
 | `FORECAST_USE_GARCH_SIGMA` | `true` | Use the GJR-GARCH(1,1) volatility (annualized, converted to daily via ÷√252) as the Monte Carlo sigma, so the MC confidence band widens in turbulent regimes and tightens in calm ones. `false` restores the naive historical-stdev sigma |
-| `FORECAST_PROPHET_WEIGHT` | `0.25` | Weight `w` given to the Prophet 30-day forecast when blending it into the 30-day ensemble: `final = base*(1-w) + prophet*w`. `0.0` disables Prophet's influence on the blend (Prophet must also be installed to have any effect) |
+| `FORECAST_PROPHET_WEIGHT` | `0.0` (was `0.25` before 2026-11-25) | Weight `w` given to the Prophet 30-day forecast when blending it into the 30-day ensemble: `final = base*(1-w) + prophet*w`. `0.0` disables Prophet's influence on the blend (Prophet must also be installed to have any effect) |
 
 ### Exploring Platform Settings (Settings Reference & Dictionary)
 
@@ -283,7 +283,7 @@ grouped as General, Data, Trading and Models & AI. Its main screens:
   - **Needs attention** lists each open item with a link to fix it: phone approvals waiting, a stale queue, the daemon down, the kill switch on, alerts and burn-in safety failures.
   - **System health** says "Systems healthy" only when every input was read live and is fine. Anything it could not read shows as *unknown*, never green. It covers the machinery only; open work is in Needs attention.
   - **Today's decisions** shows what you recorded today (UTC day): acted, modified or passed.
-  - **Feature-freeze progress** shows N of 30 closed pipeline paper trades, with excluded trades and their reasons, the burn-in days and the 90-day track-record gate. It shows "unavailable — reason" rather than a guess when the paper database can't be read. `python scripts/feature_freeze_status.py` stays the canonical count.
+  - **Paper track record** (it was "Feature-freeze progress" until the freeze ended on 2026-11-24) shows N of the target 50 closed pipeline paper trades, with excluded trades and their reasons, the burn-in days and the 90-day track-record gate. It shows "unavailable — reason" rather than a guess when the paper database can't be read. `python scripts/feature_freeze_status.py` stays the canonical count.
 
   Any saved Data App can replace Today as home with its **Set as home** button, and Today stays reachable at `/today`.
 - **Pipeline** (`/pipeline`) — daemon status, run triggers ("Run full advisory pipeline"
@@ -763,7 +763,7 @@ kill-switch state at entry, so outcomes can be split by regime. The **advisory r
 and the Robinhood queue are unchanged**: they keep both vetoes. Set
 `PAPER_PIPELINE_SKIP_REGIME_GATES=false` to give the paper pipeline the vetoes back.
 
-Sleeve trades never count toward the feature freeze, never feed the main pipeline's Kelly
+Sleeve trades never count toward the paper track record (closed `main_pipeline` trades), never feed the main pipeline's Kelly
 sizing or scoring Edge Ratio, and stay out of the main pipeline's risk checks. See them on
 **Strategies → Report Card**: the *Paper sleeves* panel shows each sleeve's target, holding,
 closed trades and realized P&L, and each Pilot's *Actual* column includes its sleeves' trades.
@@ -1747,6 +1747,9 @@ Set `ROBINHOOD_EXECUTION_MODE` in `.env`. Roll out strictly `off → review → 
 
 `ROBINHOOD_MAX_NOTIONAL_PER_ORDER` is a hard per-order dollar ceiling; `live`
 requires it `> 0` or `preflight_check.py` fails.
+`ROBINHOOD_MIN_NOTIONAL_PER_ORDER` (default `0` = off) is an optional floor: a BUY the risk
+sizing put below it is rounded up to it, but never above the cap and never for a BUY sized at
+`0`. A rounded-up intent says so (`min_notional_applied`, with the original `sized_notional`).
 
 ### Running it
 
@@ -2417,7 +2420,7 @@ other.
 ### Rule studies (S2, the ATR stop)
 
 A rule study paper-trades the live rule against alternatives on the same entries, as shadow legs
-(virtual positions: no orders, no capital, never counted toward the feature freeze). Each study
+(virtual positions: no orders, no capital, never counted toward the paper track record). Each study
 card shows its progress and one **read state**:
 
 | read_state | What it means |

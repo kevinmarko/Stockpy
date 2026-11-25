@@ -577,8 +577,11 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # (data+logging+typing only, no heavy engine), plus
         # data.paper_account_store already covered by the `data` allowance
         # below. `pilots` is allowed here for that one narrow composition,
-        # matching pilots.discovery's identical precedent above.
-        allowed = allowed | {"data", "pilots", "datetime", "execution"}
+        # matching pilots.discovery's identical precedent above. `shared` is
+        # shared.market_hours.classify_paper_session (stdlib + zoneinfo, the
+        # `holidays` calendar lazily; no network) for the order/trade session
+        # labels (2026-11-25).
+        allowed = allowed | {"data", "pilots", "datetime", "execution", "shared"}
     if module_name == "paper_portfolio":
         # pilots.paper_portfolio (the Paper Broker portfolio workbench) reads,
         # all in lazy function-local imports: data.paper_account_store
@@ -587,8 +590,9 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # sector normalizer (stdlib + execution.agentic_preflight, no engine);
         # scripts.feature_freeze_status for the track-record count and the
         # stored-fundamentals sector read (the same tool GET /readiness
-        # uses). datetime is stdlib.
-        allowed = allowed | {"data", "execution", "scripts", "datetime"}
+        # uses). datetime is stdlib. `pilots` is pilots.paper_broker's session
+        # annotators for the detail's orders and closed trades (2026-11-25).
+        allowed = allowed | {"data", "execution", "scripts", "datetime", "pilots"}
     if module_name == "paper_equity_order":
         # pilots.paper_equity_order (the equity-only Quick Trade order path,
         # split off the options desk in 2026-09) imports exactly the three

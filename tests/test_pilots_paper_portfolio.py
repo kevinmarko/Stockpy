@@ -66,7 +66,11 @@ def _add_closed(store, symbol, strategy_id, pnl, reason="signal_sell", trade_id=
 
 
 @pytest.fixture
-def marks(monkeypatch):
+def marks(monkeypatch, tmp_path):
+    # A per-test OUTPUT_DIR: the state-snapshot sector test writes
+    # state_snapshot.json there, and the session OUTPUT_DIR is shared by every
+    # xdist worker, so another worker's detail test could read its "Energy".
+    monkeypatch.setattr(settings, "OUTPUT_DIR", tmp_path / "output")
     prices: dict = {}
     monkeypatch.setattr(pas, "_fetch_stock_prices", lambda symbols: {s: prices[s] for s in symbols if s in prices})
     return prices
@@ -263,6 +267,10 @@ def test_detail_no_bars_and_orders_closed_shape(store, marks):
     assert len(out["closed_trades"]) == 1
     assert "exit_context_json" not in out["closed_trades"][0]
     assert out["closed_trades"][0]["realized_pnl"] == pytest.approx(2.0)
+    # Each closed trade carries its entry/exit session label (a known value or None).
+    labels = {None, "pre", "regular", "post", "closed"}
+    assert out["closed_trades"][0]["entry_session"] in labels
+    assert out["closed_trades"][0]["exit_session"] in labels
     assert out["orders"] == []
 
 

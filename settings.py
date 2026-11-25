@@ -229,10 +229,13 @@ class Settings(BaseSettings):
     )
 
     FMP_PAPER_STARTING_CASH: float = Field(
-        default=100000.0,
+        default=1000000.0,
         description="Starting cash balance seeded into a fresh FMPPaperBroker "
         "virtual account (data/paper_account_store.py) the first time it's "
-        "constructed. Only takes effect when BROKER_BACKEND='fmp_paper'.",
+        "constructed. Only takes effect when BROKER_BACKEND='fmp_paper'. Default "
+        "$1,000,000 since 2026-11-25 (operator: the live account was topped up "
+        "from about $100k to about $1M; changing it never re-seeds an existing "
+        "account).",
     )
     BROKER_BACKEND: Literal["fmp_paper"] = Field(
         default="fmp_paper",
@@ -287,7 +290,7 @@ class Settings(BaseSettings):
         ),
     )
     FORWARD_TEST_SLEEVE_CASH: float = Field(
-        default=2000.0,
+        default=20000.0,
         gt=0.0,
         description=(
             "Notional each forward-test sleeve starts with. A sleeve's equity is "
@@ -356,7 +359,7 @@ class Settings(BaseSettings):
         ),
     )
     MODULE_SLEEVE_CASH: float = Field(
-        default=1500.0,
+        default=15000.0,
         gt=0.0,
         description=(
             "Notional each signal-module sleeve starts with. Sleeve equity is this "
@@ -400,7 +403,7 @@ class Settings(BaseSettings):
         ),
     )
     RULE_ARM_SLEEVE_CASH: float = Field(
-        default=5000.0,
+        default=45000.0,
         gt=0.0,
         description=(
             "Notional each rule-arm sleeve starts with. Sleeve equity is this plus its "
@@ -408,7 +411,12 @@ class Settings(BaseSettings):
             "sleeve's gross (each sleeve is its own budget). An entry buys "
             "RULE_ARM_SLEEVE_WEIGHT_SCALE x the arm's sizing weight x this fixed "
             "notional at the live quote, so the same decision is the same size in "
-            "every sleeve."
+            "every sleeve. Default $45,000 (was $5,000, then $50,000 for a day on "
+            "2026-11-25): six S3 run sleeves (A, B, C, F, G, H) x $45k = $270k fit "
+            "under the RULE_ARM_MAX_ACCOUNT_FRACTION cap (0.30 x about $994.6k = "
+            "$298.4k) with about 10% headroom, so gross_cap skips cannot hit the "
+            "arms unevenly. Each buy records the cash it was sized on, so the read "
+            "weights past legs by their own base."
         ),
     )
     RULE_ARM_SLEEVE_WEIGHT_SCALE: float = Field(
@@ -432,8 +440,9 @@ class Settings(BaseSettings):
         description=(
             "Backstop ceiling on all rule-arm sleeves' combined gross position value as "
             "a fraction of paper account equity (each sleeve is already limited to its "
-            "own equity, so with five run sleeves of RULE_ARM_SLEEVE_CASH it rarely "
-            "binds). An entry that would pass it is skipped and counted as a capacity "
+            "own equity, so with six run sleeves of RULE_ARM_SLEEVE_CASH, $270k of a "
+            "~$1M account, it binds only after the sleeves gain about 10%). An entry "
+            "that would pass it is skipped and counted as a capacity "
             "skip. main_pipeline trades earlier in each cycle, so it gets the "
             "account's cash first, and sleeve buys never take account cash below a "
             "10% reserve."
@@ -544,7 +553,7 @@ class Settings(BaseSettings):
     # (operator: features ship on). execution/paper_entry_rules.py holds the logic; they
     # change WHICH orders go, never their size.
     PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY: int = Field(
-        default=3,
+        default=0,
         ge=0,
         le=100,
         description=(
@@ -554,12 +563,13 @@ class Settings(BaseSettings):
             "Target descending, then a neutral daily hash -- never by signal score. If today's "
             "count can't be read from the paper ledger, no new entries that cycle "
             "(fail closed). A BUY the risk gate or broker rejects does not use up "
-            "the allowance. Default 3 (on since 2026-11-21); 0 = unlimited. Never "
-            "applies to the Robinhood queue."
+            "the allowance. 0 = unlimited, the default since 2026-11-25 (operator: no "
+            "entry caps; S3 arm G measures a cap of 3). Never applies to the "
+            "Robinhood queue."
         ),
     )
     PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR: int = Field(
-        default=2,
+        default=0,
         ge=0,
         le=100,
         description=(
@@ -567,8 +577,9 @@ class Settings(BaseSettings):
             "dashboard sector after a new BUY (BUYs accepted earlier in the same "
             "cycle count). A missing or blank sector is its own 'UNKNOWN' bucket "
             "and is capped like any sector, never exempt. Open positions with no "
-            "dashboard row this cycle count as UNKNOWN. Default 2 (on since 2026-11-21); 0 = off."
-            " Never applies to the Robinhood queue."
+            "dashboard row this cycle count as UNKNOWN. 0 = off, the default since "
+            "2026-11-25 (operator: no entry caps; S3 arm B measures a cap of 2). Never "
+            "applies to the Robinhood queue."
         ),
     )
     PAPER_PIPELINE_ATR_STOP_MULTIPLE: float = Field(
@@ -587,7 +598,7 @@ class Settings(BaseSettings):
         ),
     )
     PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS: int = Field(
-        default=5,
+        default=0,
         ge=0,
         le=30,
         description=(
@@ -597,7 +608,8 @@ class Settings(BaseSettings):
             "US/Eastern day D, new BUYs of that symbol are withheld through day D + this "
             "many days, so a name whose row still says BUY is not re-bought the next "
             "cycle. If the stop history can't be read, no new BUYs that cycle (fail "
-            "closed). 0 = no cooldown."
+            "closed). 0 = no cooldown. Default 0 (off) since 2026-11-25, operator: no entry "
+            "caps; S3 amendment 8."
         ),
     )
     # 2026-11-20 (paper-losses write-up, Options 5 and 3): two more opt-in
@@ -605,7 +617,7 @@ class Settings(BaseSettings):
     # 2026-11-21 (operator: features ship on). execution/paper_entry_rules.py holds the logic;
     # they change WHICH BUYs go, never a size, and never touch an exit.
     PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS: int = Field(
-        default=5,
+        default=0,
         ge=0,
         le=30,
         description=(
@@ -618,12 +630,13 @@ class Settings(BaseSettings):
             "(earnings_date_unavailable). A fresh fetch with no upcoming date (ETFs) "
             "is allowed. Needs FMP_EARNINGS_ENABLED (otherwise the table goes stale "
             "and every BUY is withheld). Exits always run. Not validated by any "
-            "replay; measured forward on the paper ledger. Default 5 (operator, "
-            "2026-11-21: features ship on); 0 = off. Never applies to the Robinhood queue."
+            "replay; measured forward on the paper ledger. Default 0 (off) since "
+            "2026-11-25, operator: no entry caps; S3 amendment 8 (was 5). Never applies to "
+            "the Robinhood queue."
         ),
     )
     PAPER_PIPELINE_MAX_RUNUP_20D: float = Field(
-        default=0.10,
+        default=0.0,
         ge=0.0,
         le=2.0,
         allow_inf_nan=False,
@@ -632,8 +645,9 @@ class Settings(BaseSettings):
             "dashboard's 20-day run-up ROC_20 (Close[t-1] / Close[t-21] - 1) is "
             "above this fraction (0.10 = +10%); a value equal to it passes. A "
             "missing, NaN, non-numeric or infinite ROC_20 withholds the BUY "
-            "(runup_20d_unavailable), never read as 0. Exits always run. Default "
-            "0.10 (the replay's convention; on since 2026-11-21); 0 = off. Never applies to the Robinhood queue."
+            "(runup_20d_unavailable), never read as 0. Exits always run. 0 = off, "
+            "the default since 2026-11-25 (operator: no entry caps; S3 arm C measures "
+            "0.10, the replay's convention). Never applies to the Robinhood queue."
         ),
     )
     PAPER_PIPELINE_REGIME_VETO_ENABLED: bool = Field(
@@ -727,9 +741,34 @@ class Settings(BaseSettings):
     PAPER_EXT_LIMIT_BUFFER_BPS: float = Field(
         default=10.0,
         ge=0.0,
+        le=500.0,
         description=(
             "Extended-hours paper orders are LIMIT orders: BUY limit = ask x (1 + buffer), SELL "
             "limit = bid x (1 - buffer). The fill is at the bid/ask, bounded by the limit."
+        ),
+    )
+    PAPER_EXT_EXIT_LIMIT_BUFFER_BPS: float = Field(
+        default=50.0,
+        ge=0.0,
+        le=500.0,
+        description=(
+            "Extended-hours paper exits (risk-reducing SELLs: signal exits, RISK REDUCE, ATR "
+            "stops, sleeve closes) use a wider buffer: limit = bid x (1 - buffer), taken from a "
+            "fresh bid right before submission, so a falling pre-market gap still fills at the "
+            "bid instead of being rejected as not marketable every cycle. Paper only; the fill "
+            "stays at the bid, bounded by the limit."
+        ),
+    )
+    PAPER_EXT_CYCLE_QUOTE_BUDGET_SECONDS: float = Field(
+        default=240.0,
+        gt=0.0,
+        description=(
+            "Extended-hours paper trading: one wall-clock budget, in seconds, for ALL of a "
+            "cycle's bounded aftermarket-quote prefetches (main pipeline, sleeves, shadow ledger), "
+            "measured from when the cycle's shared quote book is built. Each prefetch is capped at "
+            "min(its own per-consumer cap, what is left of this budget); once spent, later "
+            "consumers fetch nothing and read the memo (ext_prefetch_deadline). Fresh-exit "
+            "fetches are not bounded by it. Paper only."
         ),
     )
     # 2026-11-16: FMP's /quote for ET (Energy Transfer) froze at 2026-10-16
@@ -1990,6 +2029,21 @@ class Settings(BaseSettings):
         default=0.0,
         description="Max USD notional per Robinhood order when building the queue (0 = unset).",
     )
+    # Real-money round-up (operator, 2026-11-25): a BUY the risk sizing put below
+    # this many dollars is raised to it when the queue is built -- but never above
+    # ROBINHOOD_MAX_NOTIONAL_PER_ORDER (the hard cap is applied last and always
+    # wins) and never for a BUY sized at 0 (fail-closed sizing stays 0). Opt-in
+    # like every real-money switch: 0 (default) = off, the queue unchanged. A
+    # DANGEROUS_KEYS member (settings_keysets.py): it can raise an order's size.
+    ROBINHOOD_MIN_NOTIONAL_PER_ORDER: float = Field(
+        default=0.0,
+        ge=0.0,
+        description=(
+            "Min USD notional per Robinhood BUY when building the queue: a sized BUY "
+            "below it is rounded up to it, never above ROBINHOOD_MAX_NOTIONAL_PER_ORDER "
+            "and never for a BUY sized at 0 (0 = off)."
+        ),
+    )
     # Limit-order buffer in basis points (1 bps = 0.01%) applied when building the
     # execution queue.  0 (default) = MARKET orders, byte-identical to the legacy
     # behaviour.  A positive value flips every emitted intent to a LIMIT order and
@@ -2702,11 +2756,17 @@ class Settings(BaseSettings):
         ),
     )
     FORECAST_PROPHET_WEIGHT: float = Field(
-        default=0.25,
+        default=0.0,
         description=(
             "Weight given to the Prophet 30-day forecast when blending it into the "
             "static ensemble at the 30-day horizon: final = base*(1-w) + prophet*w. "
-            "0.0 disables Prophet's influence on the blend."
+            "0.0 disables Prophet's influence on the blend. Default 0.0 since "
+            "2026-11-25 (was 0.25): on the live ledger (3,237 matured 30-day "
+            "forecasts, 399 symbols, Jul-Nov 2026) Prophet's mean |log error| was "
+            "1.41x the naive price-stays-flat forecast's, significantly worse "
+            "(Diebold-Mariano p~0.001). Prophet still runs and is still recorded "
+            "to the ledger, so its skill keeps being measured; see "
+            "docs/known_issues/forecast_scoring_dividend_readjustment_2026_11.md."
         ),
     )
     FORECAST_MC_RANDOM_SEED: Optional[int] = Field(
@@ -3469,8 +3529,8 @@ class Settings(BaseSettings):
             # cross-sectional modules (cross_sectional_momentum, multifactor).
             # NOTE: its raw inputs (accrual_ratio, gross_profitability)
             # reach the live per-cycle universe only when
-            # SNEQR_LIVE_QUALITY_FACTS_ENABLED is True (default False). With
-            # the flag off this module contributes 0.0 (neutral, via its own
+            # SNEQR_LIVE_QUALITY_FACTS_ENABLED is True (default True since
+            # 2026-11-21). With the flag off this module contributes 0.0 (neutral, via its own
             # WARNING-logged missing-column guard) -- see
             # docs/signals/sector_quality_rank.md's Live Inputs section.
             "sector_quality_rank": 15.0,

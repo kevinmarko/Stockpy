@@ -195,6 +195,9 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
         "pilots.settings_meta:_cache", "scripts.clean_forecast_ledger:_et_day_for_hour",
         "shared.observability_telemetry:_cached_process", "sizing.kelly:_BOOTSTRAP_MEMO",  # key = returns bytes + parameters
         "data.frozen_quote_detector:_ET",
+        # key = (study_id, rebased_at, start_date), every input of the ET
+        # conversion it memoises; bounded at 256 entries.
+        "execution.rule_studies:_START_CACHE",
         # holidays.NYSE() from local package data; a failed build (package
         # missing) raises and is never cached, and tests/test_paper_session_clock.py
         # clears it around its simulated-missing-package tests.

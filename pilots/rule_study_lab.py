@@ -124,6 +124,7 @@ def _arm_rows(study: Any) -> List[Dict[str, Any]]:
                 "max_runup_20d": _finite(prof.max_runup_20d),
                 "regime_size_floor": _finite(prof.regime_size_floor),
                 "regime_veto": bool(prof.regime_veto),
+                "earnings_blackout_days": getattr(prof, "earnings_blackout_days", None),
             }
         rows.append(row)
     by_arm = {r["arm"]: r for r in rows}
@@ -141,6 +142,7 @@ def _arm_rows(study: Any) -> List[Dict[str, Any]]:
             "max_runup_20d": "run-up cap",
             "regime_size_floor": "regime floor",
             "regime_veto": "regime veto",
+            "earnings_blackout_days": "earnings blackout days",
         }
         for key, label in labels.items():
             if a.get(key) != c.get(key):
@@ -150,7 +152,12 @@ def _arm_rows(study: Any) -> List[Dict[str, Any]]:
                     if isinstance(v, bool):
                         return "on" if v else "off"
                     return str(v)
-                diffs.append(f"{label} {fmt(a.get(key))} (control {fmt(c.get(key))})")
+                av, cv = a.get(key), c.get(key)
+                if cv is None and av is not None and not isinstance(av, bool):
+                    # The control has the rule off and this arm puts it back.
+                    diffs.append(f"{label} {fmt(av)} back on (control off)")
+                else:
+                    diffs.append(f"{label} {fmt(av)} (control {fmt(cv)})")
         r["differs_by"] = "; ".join(diffs) if diffs else None
     return rows
 

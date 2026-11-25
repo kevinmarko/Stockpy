@@ -319,19 +319,22 @@ def test_entry_study_card_reads_its_observed_sessions(monkeypatch, tmp_path):
     progress block is real, not 'observed sessions unavailable'."""
     seen = {}
 
-    def observed(self, study_id, *, strict=False):
+    def observed(self, study_id, *, strict=False, since=None):
         seen["strict"] = strict
+        seen["since"] = since
         return {"2026-11-25"}
 
     _s3_only(monkeypatch, observed)
     s = _one(tmp_path, today=date(2026, 11, 27))
-    assert seen == {"strict": True}
+    # A re-based study (S3 amendment 8) counts only runs at or after its cutoff.
+    assert seen == {"strict": True, "since": rs.study_starts_at(_S3)}
+    assert seen["since"] == _S3.rebased_at
     assert s["kind"] == "entry" and s["read_state"] == "collecting"
     assert s["frozen_read"] is None
 
 
 def test_entry_study_card_unreadable_sessions_are_data_unavailable(monkeypatch, tmp_path):
-    def observed(self, study_id, *, strict=False):
+    def observed(self, study_id, *, strict=False, since=None):
         raise RuntimeError("db locked")
 
     _s3_only(monkeypatch, observed)
@@ -352,7 +355,7 @@ def test_entry_report_without_results_is_not_pending_for_want_of_them():
 
 
 def test_entry_study_card_shows_its_own_preregistration_and_session_progress(monkeypatch, tmp_path):
-    _s3_only(monkeypatch, lambda self, study_id, *, strict=False: {"2026-11-25"})
+    _s3_only(monkeypatch, lambda self, study_id, *, strict=False, since=None: {"2026-11-25"})
     s = _one(tmp_path, today=date(2026, 11, 27))
     pre = s["preregistered"]
     assert pre["planned_days"] == 60 and pre["min_divergent_weeks"] == 8
@@ -365,14 +368,14 @@ def test_entry_study_card_shows_its_own_preregistration_and_session_progress(mon
 def test_entry_study_does_not_need_the_real_closes(monkeypatch, tmp_path):
     """S3's agreement is against the entry-decision log, so unreadable paper
     closes (S2's source) do not make its card unavailable."""
-    _s3_only(monkeypatch, lambda self, study_id, *, strict=False: {"2026-11-25"})
+    _s3_only(monkeypatch, lambda self, study_id, *, strict=False, since=None: {"2026-11-25"})
     monkeypatch.setattr(rsr, "_load_real_closes", lambda: None)
     s = _one(tmp_path, today=date(2026, 11, 27))
     assert s["read_state"] == "collecting"
 
 
 def test_frozen_entry_study_skips_the_decision_log_read(monkeypatch, tmp_path):
-    _s3_only(monkeypatch, lambda self, study_id, *, strict=False: {"2026-11-25"})
+    _s3_only(monkeypatch, lambda self, study_id, *, strict=False, since=None: {"2026-11-25"})
 
     def no_read(since):
         raise AssertionError("the decision log is read for a frozen study")
@@ -409,3 +412,90 @@ def test_concurrent_misses_compute_once(monkeypatch, tmp_path):
     for t in threads:
         t.join(5)
     assert len(calls) == 1
+
+
+# -- entry_rules_check: live paper entry rules vs the control arm (settings only) --
+
+def _rules(card):
+    return {r["rule"]: r for r in card["entry_rules_check"]}
+
+
+def _s3_with_control(monkeypatch, profile):
+    """S3 with a test-chosen control profile, so these tests don't pin the
+    registry's current arm values (they are re-based by amendment)."""
+    s3 = replace(_S3, entry_profiles={**dict(_S3.entry_profiles), _S3.control_arm: profile})
+    _s3_only(monkeypatch, lambda self, study_id, *, strict=False: {"2026-11-25"})
+    monkeypatch.setattr(rs, "RULE_STUDIES", (s3,))
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_SKIP_REGIME_GATES", True)
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_REGIME_VETO_ENABLED", False)
+    monkeypatch.setattr(settings, "HMM_REGIME_GATE_MODE", "size_down")
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER", 0.25)
+    return s3
+
+
+def test_entry_rules_check_no_caps_control_with_live_caps_off(monkeypatch, tmp_path):
+    _s3_with_control(monkeypatch, rs.EntryArmProfile(None, None, None, 0.25, False))
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", 0)
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", 0)
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_MAX_RUNUP_20D", 0.0)
+    rows = _rules(_one(tmp_path, today=date(2026, 11, 27)))
+    # earnings_blackout_days: S3 arm H's rule, added to the control profile by
+    # amendment 8 (#1387) after this check was written; off in the control.
+    assert set(rows) == {"max_new_entries_per_day", "max_positions_per_sector",
+                         "max_runup_20d", "regime_size_floor", "regime_veto",
+                         "earnings_blackout_days"}
+    assert rows["earnings_blackout_days"]["label"] == "Earnings blackout"
+    assert rows["earnings_blackout_days"]["matches"] is True
+    sector = rows["max_positions_per_sector"]
+    # 0 = off is reported as None (off), never as a cap of 0.
+    assert sector == {"rule": "max_positions_per_sector", "label": "Sector cap",
+                      "setting": "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR",
+                      "live": None, "live_readable": True, "control": None, "matches": True}
+    assert rows["regime_size_floor"]["live"] == 0.25 and rows["regime_size_floor"]["matches"] is True
+    assert rows["regime_veto"]["live"] is False and rows["regime_veto"]["matches"] is True
+
+
+def test_entry_rules_check_live_sector_cap_on_differs_from_no_caps_control(monkeypatch, tmp_path):
+    _s3_with_control(monkeypatch, rs.EntryArmProfile(None, None, None, 0.25, False))
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", 0)
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", 2)
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_MAX_RUNUP_20D", 0.0)
+    card = _one(tmp_path, today=date(2026, 11, 27))
+    sector = _rules(card)["max_positions_per_sector"]
+    assert sector["live"] == 2.0 and sector["control"] is None and sector["matches"] is False
+    # The same comparison the pause check makes: the study is paused on it.
+    assert card["paused"] is True and "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR" in card["pause_reason"]
+
+
+def test_entry_rules_check_capped_control_matches_live_cap(monkeypatch, tmp_path):
+    _s3_with_control(monkeypatch, rs.EntryArmProfile(None, 2, None, 0.25, False))
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", 2)
+    sector = _rules(_one(tmp_path, today=date(2026, 11, 27)))["max_positions_per_sector"]
+    assert sector["live"] == 2.0 and sector["control"] == 2.0 and sector["matches"] is True
+
+
+def test_entry_rules_check_unreadable_live_value_is_not_a_value(monkeypatch, tmp_path):
+    _s3_with_control(monkeypatch, rs.EntryArmProfile(None, None, None, 0.25, False))
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", True)  # a bool is not a cap
+    sector = _rules(_one(tmp_path, today=date(2026, 11, 27)))["max_positions_per_sector"]
+    assert sector["live_readable"] is False and sector["live"] is None and sector["matches"] is None
+
+
+def test_entry_rules_check_regime_veto_block_mode_counts_as_veto(monkeypatch, tmp_path):
+    _s3_with_control(monkeypatch, rs.EntryArmProfile(None, None, None, 0.25, False))
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_SKIP_REGIME_GATES", False)
+    monkeypatch.setattr(settings, "HMM_REGIME_GATE_MODE", "block")
+    veto = _rules(_one(tmp_path, today=date(2026, 11, 27)))["regime_veto"]
+    assert veto["live"] is True and veto["control"] is False and veto["matches"] is False
+
+
+def test_entry_rules_check_is_null_for_an_exit_study(monkeypatch, tmp_path):
+    _feed(monkeypatch, pd.DataFrame(), [])
+    assert _one(tmp_path)["entry_rules_check"] is None
+
+
+def test_entry_rules_check_carries_no_outcome_fields(monkeypatch, tmp_path):
+    """No peeking: the check is settings only, never a return, P&L or close."""
+    _s3_with_control(monkeypatch, rs.EntryArmProfile(None, None, None, 0.25, False))
+    for row in _one(tmp_path, today=date(2026, 11, 27))["entry_rules_check"]:
+        assert set(row) == {"rule", "label", "setting", "live", "live_readable", "control", "matches"}
