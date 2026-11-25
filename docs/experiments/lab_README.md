@@ -178,3 +178,22 @@ on one bar series, with a re-score tool) once that lands.
 
 - 2026-11-25: registered with phase 0. Nothing in the lab runs yet; phase 1
   (backtest gate) and phase 2 (lab engine) are separate PRs.
+- 2026-11-25 (phase 1, before any backtest data was read): the backtest
+  runner is `scripts/lab_backtest.py`, with the arm rules in
+  `validation/lab_books.py` and rule 7's test in `validation/lab_stats.py`.
+  Four choices the rules above leave open, fixed now:
+  1. Universe prices (rule 1): the backtest applies the universe rule to FMP
+     `non-split-adjusted` bars for every rebalance, 2005 to 2026, instead of
+     `price_bars` from 2015. Split-adjusted history shows old prices far
+     below what traded, which would misapply the $5 floor, and one source
+     removes a seam at 2015. The live snapshot still comes from
+     `scripts/build_lab_universe.py`.
+  2. Timing: signal at the month-end close, trade at the next session's
+     close, returns from the session after.
+  3. Costs (rule 3): `TieredCostModel` per trade at its large-cap spread
+     tier; uninvested cash earns 0%. The harness gate (rule 4) gets these
+     net returns with its flat turnover charge set to 0, so nothing is
+     charged twice. Lab gate runs never write to the validation history.
+  4. Inference (rule 7): blocks never wrap around the end of the sample;
+     p = (1 + count) / (1 + draws); seed 20261125.
+

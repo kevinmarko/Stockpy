@@ -92,3 +92,14 @@ runs 12 more months with no change and is read again by the same rule.
 ## Dated notes
 
 - 2026-11-25: registered.
+- 2026-11-25 (phase 1 code, before any backtest data was read): the
+  comparison starts at the managed arm's first fill, after its 126-session
+  volatility warm-up, so the backtest covers about 2006-07 to 2026-11
+  (20.4 years, detecting a Sharpe gain of about 0.25 at rho 0.9, not 0.24).
+  The 12-1 return uses closes 22 and 252 sessions back, as the existing
+  `cross_sectional_momentum` adapter does. The trailing volatility is the
+  band book's own daily return over the 126 sessions to the signal close.
+  A month with no VIX print in the last 5 sessions does not trigger the
+  crash filter and is counted in the read. The band-only book (band without
+  scaling) is reported as exploratory.
+
