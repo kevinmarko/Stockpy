@@ -2168,11 +2168,22 @@ def get_execution_queue(
     raw snapshot totals. Never 500s."""
     snapshot = execution_panel.read_execution_queue()
     if snapshot is None:
+        # No queue file: report the live kill switch and the configured mode /
+        # cap rather than a hard-coded "inactive / off / $0" (CONSTRAINT #4) --
+        # the switch can be on with no queue written (e.g. after
+        # /automation/pause). An unreadable switch reads as active (fail closed,
+        # as queue_builder does). docs/known_issues/
+        # execution_queue_empty_branch_fabricated_state_2026_11.md
+        try:
+            ks_active = bool(GlobalKillSwitch().is_active())
+        except Exception as exc:  # noqa: BLE001 - display only; fail closed
+            logger.warning("execution-queue: kill-switch read failed (%s); reporting active.", type(exc).__name__)
+            ks_active = True
         return {
             "generated_at": None,
-            "mode": "off",
-            "kill_switch_active": False,
-            "max_notional_per_order": 0.0,
+            "mode": str(settings.ROBINHOOD_EXECUTION_MODE),
+            "kill_switch_active": ks_active,
+            "max_notional_per_order": float(settings.ROBINHOOD_MAX_NOTIONAL_PER_ORDER),
             "n_intents": 0,
             "n_placeable": 0,
             "stale": False,
