@@ -10,6 +10,12 @@ tests/test_agentic_order_guard.py (the order guard) do not:
   be read), `git -C <dir> stash`, `(git stash)` / `x;git stash`, and short-flag
   clusters such as `git commit -anm`.
 * .claude/hooks/block_env_write.sh -- denies writes to a file named exactly `.env`.
+* .claude/hooks/block_env_bash_write.sh -- the Bash-tool half of that policy
+  (`echo X >> .env`, `tee .env`, `sed -i .env`, `cp x .env`, ... used to bypass
+  the Edit|Write hook); reads of `.env` stay allowed. ENV_BASH_CASES pins it.
+* .claude/settings.json permissions -- no order-power tool is ever allowlisted,
+  and the read-only Robinhood entries are the same under every server spelling
+  (docs/known_issues/claude_settings_mcp_allowlist_audit_2026_11.md).
 * .claude/hooks/webapp_typecheck.sh -- a failing typecheck exits 2 with the tsc
   output on STDERR (Claude Code feeds only stderr back on a PostToolUse exit 2;
   the errors used to go to stdout, so the model saw an empty message).
@@ -123,6 +129,149 @@ def test_block_env_write(path, expected, newline):
     proc = _run_hook("block_env_write.sh", {"tool_name": "Write", "tool_input": {"file_path": path}},
                      newline=newline)
     assert _decision(proc) == expected
+
+
+# ---------------------------------------------------------------------------
+# block_env_bash_write.sh
+# ---------------------------------------------------------------------------
+
+ENV_BASH_CASES = [
+    # (command, expected) -- writes to a basename-`.env` file are denied
+    ("echo X >> .env", "deny"),
+    ("echo X > .env", "deny"),
+    # downloads and touch (coordinator review: these slipped through the first version)
+    ("curl -o .env http://example.invalid/x", "deny"),
+    ("curl -s -o ./.env http://example.invalid/x", "deny"),
+    ("curl --output .env http://example.invalid/x", "deny"),
+    ("curl --output=.env http://example.invalid/x", "deny"),
+    ("curl -o.env http://example.invalid/x", "deny"),
+    ("wget -O .env http://example.invalid/x", "deny"),
+    ("wget -O.env http://example.invalid/x", "deny"),
+    ("wget --output-document=.env http://example.invalid/x", "deny"),
+    ("sudo curl -o /opt/investyo/.env http://example.invalid/x", "deny"),
+    ("touch .env", "deny"),
+    ("curl -o /tmp/x http://example.invalid/.env", "allow"),
+    ("curl -sS http://localhost:8600/health", "allow"),
+    ("wget -O .env.example http://example.invalid/x", "allow"),
+    ("touch .env.example", "allow"),
+    ("printf 'A=1' > ./.env", "deny"),
+    ("printf x >./.env", "deny"),
+    ("cat > .env <<EOF\nA=1\nEOF", "deny"),
+    ("echo x >| .env", "deny"),
+    ("echo x &> .env", "deny"),
+    ("echo x 2> .env", "deny"),
+    ("echo x >>/opt/investyo/.env", "deny"),
+    ("tee .env", "deny"),
+    ("echo x | tee -a .env", "deny"),
+    ("echo x | sudo tee -a /opt/investyo/.env > /dev/null", "deny"),
+    ("sed -i 's/a/b/' .env", "deny"),
+    ("sed -i.bak -e s/a/b/ .env", "deny"),
+    ("sed -Ei s/a/b/ ./.env", "deny"),
+    ("sed --in-place s/a/b/ .env", "deny"),
+    ("perl -pi -e s/a/b/ .env", "deny"),
+    ("cp foo .env", "deny"),
+    ("cp .env.example .env", "deny"),
+    ("cp -f /tmp/x ./.env", "deny"),
+    ("mv x .env", "deny"),
+    ("mv .env .env.bak", "deny"),                # moves the real file away
+    ("cp /backup/.env .", "deny"),               # creates ./.env
+    ("cp /backup/.env ./", "deny"),
+    ("cp -t . /backup/.env", "deny"),
+    ("rm .env", "deny"),
+    ("rm -f ./.env", "deny"),
+    ("truncate -s 0 .env", "deny"),
+    ("dd if=/dev/zero of=.env", "deny"),
+    ("ln -sf /tmp/x .env", "deny"),
+    ("cd /opt && echo x >> .env", "deny"),
+    ("FOO=1 tee .env < /dev/null", "deny"),
+    ("echo ok;echo X>>.env", "deny"),
+    ("(echo x > .env)", "deny"),
+    ("{ echo x; } > .env", "deny"),
+    ("echo a | xargs -I{} cp {} .env", "deny"),
+    ("true && cp a .env 2>/dev/null", "deny"),
+    ("echo ok\necho X >> .env", "deny"),           # a later line counts too
+    # reads, other dotenv-like files and unrelated commands stay allowed
+    ("cat .env", "allow"),
+    ("grep X .env", "allow"),
+    ("source .env", "allow"),
+    (". .env", "allow"),
+    ("cp .env.example /tmp/x", "allow"),
+    ("cp .env /tmp/x", "allow"),
+    ("diff .env .env.example", "allow"),
+    ("sed -n 1p .env", "allow"),
+    ("sed s/a/b/ .env > .env.new", "allow"),
+    ("cat .env.example > .env.local", "allow"),
+    ("echo x > foo.env", "allow"),
+    ("cp .env.example .env.local", "allow"),
+    ("grep -c X .env > /tmp/out 2>&1", "allow"),
+    ("wc -l < .env", "allow"),
+    ("tee /tmp/x < .env", "allow"),
+    ("cat .env | tee /tmp/x", "allow"),
+    ("ls -la .env .env.example", "allow"),
+    ("test -f .env && echo yes", "allow"),
+    ("rm .env.bak", "allow"),
+    ("sed -i s/a/b/ .env.example", "allow"),
+    ("echo x >> .env.example", "allow"),
+    ("git status", "allow"),
+    ("", "allow"),
+]
+
+
+@needs_bash_jq
+@pytest.mark.parametrize("newline", [True, False], ids=["nl", "no-nl"])
+@pytest.mark.parametrize("command,expected", ENV_BASH_CASES)
+def test_block_env_bash_write(command, expected, newline):
+    proc = _run_hook("block_env_bash_write.sh", {"tool_name": "Bash", "tool_input": {"command": command}},
+                     newline=newline)
+    assert _decision(proc) == expected, command
+    assert proc.stderr == ""
+
+
+def test_block_env_bash_write_is_wired_on_bash():
+    cmds = [h["command"] for event, matcher, h in _hook_commands() if event == "PreToolUse" and matcher == "Bash"]
+    assert any(c.endswith("/block_env_bash_write.sh") for c in cmds)
+    hook = next(h for e, m, h in _hook_commands() if h["command"].endswith("/block_env_bash_write.sh"))
+    assert hook.get("timeout") == 10
+
+
+# ---------------------------------------------------------------------------
+# settings.json permission allowlist
+# ---------------------------------------------------------------------------
+
+_RH_SERVERS = ("robinhood-trading", "Robinhood", "claude_ai_Robinhood")
+_ORDER_POWER = re.compile(r"__(?:place|cancel|exercise|decline|review)_")
+
+
+def _allow():
+    return json.loads(SETTINGS.read_text())["permissions"]["allow"]
+
+
+def test_allowlist_has_no_order_power_tools():
+    """Allowlisting is a widening: only read-only MCP tools may be pre-approved."""
+    for entry in _allow():
+        if entry.startswith("mcp__"):
+            assert not _ORDER_POWER.search(entry), entry
+            assert "*" not in entry, entry
+
+
+def test_robinhood_read_entries_identical_under_every_server_spelling():
+    """Same rule the rh-* agents follow (tests/test_rh_agent_tool_allowlists.py): how the
+    Robinhood MCP is connected must not change what is pre-approved."""
+    by_server = {s: {e.split("__", 2)[2] for e in _allow() if e.startswith(f"mcp__{s}__")} for s in _RH_SERVERS}
+    base = by_server["robinhood-trading"]
+    assert base and all(t.startswith(("get_", "list_")) for t in base)
+    for server, names in by_server.items():
+        assert names == base, server
+
+
+def test_investyo_connector_uuid_entries_mirror_investyo_platform():
+    """mcp__6923c6a7-...__* is the claude.ai custom connector for the same InvestYo MCP
+    server (kept on purpose, see the known_issues note): it must list exactly the
+    investyo-platform tools, never more."""
+    def tools(prefix):
+        return {e.split("__", 2)[2] for e in _allow() if e.startswith(prefix)}
+    uuid_tools = tools("mcp__6923c6a7-e67c-40a1-ab2f-53bf08c55489__")
+    assert uuid_tools and uuid_tools == tools("mcp__investyo-platform__")
 
 
 # ---------------------------------------------------------------------------

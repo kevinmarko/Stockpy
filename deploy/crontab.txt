@@ -24,7 +24,18 @@
 # 22:00 UTC = 17:00 EST / 18:00 EDT. It was 21:00 UTC ("1 hour after the
 # close"), which is only true in EDT: from November to March that is 16:00 ET,
 # the close itself, before the day's bars are final.
-0 22 * * 1-5 cd /opt/investyo && .venv/bin/python main_orchestrator.py >> /opt/investyo/logs/pipeline.log 2>&1 && .venv/bin/python scripts/daily_briefing.py >> /opt/investyo/logs/daily_briefing.log 2>&1
+#
+# Daemon overlap (2026-11): deploy/setup_*.sh also install investyo-daemon.service,
+# whose single-flight run slot is in-process only, so a second standalone
+# main_orchestrator.py here could run alongside a daemon cycle (two writers of
+# the DB, state_snapshot.json and, in DAEMON_AGENTIC_QUEUE_MODE=primary, the
+# execution queue and its pushes). deploy/run_daily_pipeline.py therefore asks
+# the daemon for the cycle (POST /run, attaching to a full cycle already in
+# flight) and waits for it, and only runs main_orchestrator.py itself when no
+# daemon is installed or running. The job stays even with the daemon installed:
+# ORCHESTRATOR_INTERVAL_SECONDS defaults to 0 (on-demand), so it is the daily
+# cycle there too. See docs/known_issues/vps_cron_pipeline_daemon_overlap_2026_11.md.
+0 22 * * 1-5 cd /opt/investyo && .venv/bin/python deploy/run_daily_pipeline.py >> /opt/investyo/logs/pipeline.log 2>&1 && .venv/bin/python scripts/daily_briefing.py >> /opt/investyo/logs/daily_briefing.log 2>&1
 
 # ── Daily: Strategy validation staleness/deployability alert (08:00 UTC) ────
 # Fires a CRITICAL alert (via ALERT_WEBHOOK_URL / DISCORD_WEBHOOK_URL /

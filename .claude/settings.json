@@ -31,6 +31,12 @@
       "mcp__robinhood-trading__get_equity_positions",
       "mcp__robinhood-trading__get_portfolio",
       "mcp__robinhood-trading__get_scans",
+      "mcp__Robinhood__get_equity_positions",
+      "mcp__Robinhood__get_portfolio",
+      "mcp__Robinhood__get_scans",
+      "mcp__claude_ai_Robinhood__get_equity_positions",
+      "mcp__claude_ai_Robinhood__get_portfolio",
+      "mcp__claude_ai_Robinhood__get_scans",
       "mcp__investyo-platform__query_investyo_db",
       "mcp__investyo-platform__list_jules_sources",
       "mcp__investyo-platform__list_pilots",
@@ -65,6 +71,11 @@
           {
             "type": "command",
             "command": "bash \"${CLAUDE_PROJECT_DIR:-.}\"/.claude/hooks/git_bash_guard.sh",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PROJECT_DIR:-.}\"/.claude/hooks/block_env_bash_write.sh",
             "timeout": 10
           }
         ]
