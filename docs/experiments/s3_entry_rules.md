@@ -800,3 +800,19 @@ Dated and append-only.
   loser, is never silently ignored. Positions with a recent close are still
   marked at it, and realized losses are still added back. Measured rates are
   under "Paper sleeves (Stage 2)".
+
+- **2026-11-25, amendment: extended-hours sessions (operator; from the deploy
+  of extended-hours paper trading PR-2).** Paper trading now also runs in the
+  pre-market (04:00–09:30 ET) and after-hours (16:00–20:00 ET; 13:00–17:00 on
+  NYSE half days) sessions. Every arm is evaluated in the same sessions as
+  live, on the same cycle's candidates, with the same quotes: one shared
+  bid/ask book per cycle (`execution/extended_quotes.py`). An entry made in
+  those sessions is priced at the ask (live's fill for a taken candidate, the
+  recorded ask as `decision_price` for an arm-only entry); exits and the ATR
+  stop are evaluated and priced at the bid. A candidate live skipped for a
+  quote reason (`ext_*`) is skipped by every arm as `live:<reason>`; two or
+  more symbols with a vendor-outage reason (`ext_fetch_failed`,
+  `ext_fmp_unavailable`) block the cycle as `live:ext_quote_outage`. The
+  sleeves trade the same sessions. No read point, arm, metric or threshold
+  changes; the session of each entry is recorded (`entry_decisions.session`,
+  the entry snapshot), so the read can split pre/post/regular.

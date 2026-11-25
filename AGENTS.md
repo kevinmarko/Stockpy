@@ -157,7 +157,11 @@ reads a gated execution queue the pipeline writes.
   `ProcessingStep` → `ForecastingStep` → `StrategyEvalStep`) → `AdvisoryOverlayStep` (runs
   `engine/advisory.py::evaluate()` per symbol and keeps the `Recommendation`s) → `AgenticQueueStep`
   → `BrokerExecutionStep` (paper orders on the FMP paper ledger only, never when going
-  live; trades only in regular US hours, skips reconciliation, acts only on `main_pipeline` positions, sizes
+  live; trades in regular US hours and the pre/post paper sessions (04:00–09:30 / 16:00–20:00 ET,
+  13:00–17:00 on half days; always on for paper since 2026-11-25: there LIMIT orders at the real
+  bid/ask of the cycle's one shared `execution/extended_quotes.py::ExtendedQuoteBook`, which every
+  paper sleeve and the shadow ledger also price off; Robinhood stays regular hours), skips
+  reconciliation, acts only on `main_pipeline` positions, sizes
   zero-Kelly buys with `PAPER_PIPELINE_PROBE_WEIGHT` at cold start and afterwards as a paper floor
   (`PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY`, never the Robinhood queue) (holiday-aware hours, stale
   quotes rejected), skips the regime vetoes on paper while `PAPER_PIPELINE_SKIP_REGIME_GATES`
