@@ -1303,6 +1303,21 @@ class ForecastTracker:
         WHERE forecast_day IS NOT NULL
     """
 
+    # Pending-row index (perf, 2026-11-25). PARTIAL (actual_price IS NULL):
+    # plan_actuals runs once per symbol per cycle under self._lock and looks
+    # for that symbol's PENDING rows. The general index above leads with
+    # model_name after symbol, so that query could only seek on symbol and
+    # walked the symbol's whole history (~30k rows) to find ~2k pending ones.
+    # A row leaves this index when update_actuals stamps its actual_price, so
+    # it stays the size of the pending backlog. It changes which rows SQLite
+    # visits, never which rows match; plan_actuals sorts its candidates back
+    # into the old (model_name, horizon_days, forecast_ts, id) order.
+    _PENDING_INDEX_DDL = """
+    CREATE INDEX IF NOT EXISTS idx_fe_pending_symbol_horizon
+        ON forecast_errors (symbol, horizon_days)
+        WHERE actual_price IS NULL
+    """
+
     def __init__(self, db_path: Optional[str] = None, *, readonly: bool = False) -> None:
         if db_path is None:
             # This class talks to sqlite directly (sqlite3.connect(), not
@@ -1572,6 +1587,7 @@ class ForecastTracker:
                 # Only after the migration above: on a pre-F1 table the
                 # forecast_day column must exist before it can be indexed.
                 conn.execute(self._DAY_INDEX_DDL)
+                conn.execute(self._PENDING_INDEX_DDL)
                 conn.commit()
             finally:
                 conn.close()
@@ -2069,6 +2085,11 @@ class ForecastTracker:
                       AND actual_price IS NULL""",  # nosec B608
                 [symbol.upper(), *horizons, as_of_ts.isoformat()],
             ).fetchall()
+            # The pending-row index returns rows in (horizon_days, id) order;
+            # restore the order the general index always gave (model_name,
+            # horizon_days, forecast_ts, id) so the plan's dicts/lists are
+            # identical. Sorting ~2k tuples is cheap next to the scan saved.
+            candidates.sort(key=lambda r: (r[1], r[4], r[2], r[0]))
             # Always read: the naive row of a row's DUE day is its plain-price
             # outcome (_raw_due_price), as well as the origin of a row with
             # no origin_price.
