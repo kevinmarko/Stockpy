@@ -85,7 +85,12 @@ export function LiveTradeApprovals() {
                 hint="Nothing is queued for approval right now. Any proposal an MCP tool raises will appear here for you to approve or reject before it can reach the broker."
               />
             ) : (
-              <div style={{ background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}`, overflow: "hidden" }}>
+              // overflowX "auto", not "hidden": on a phone the nine columns are wider
+              // than the screen, and "hidden" clipped the Approve / Reject column away.
+              <div
+                data-testid="live-trade-table-wrap"
+                style={{ background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}`, overflowX: "auto" }}
+              >
                 <table style={{ width: "100%", borderCollapse: "collapse", textAlign: "left" }}>
                   <thead>
                     <tr style={{ borderBottom: `1px solid ${theme.border}` }}>
