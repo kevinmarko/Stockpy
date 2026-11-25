@@ -92,9 +92,7 @@ class TestUtcAndNumbers:
         assert ras._utc("not a date") is None
         assert ras._utc(object()) is None
 
-    @pytest.mark.xfail(strict=True, reason="BUG: execution/rule_arm_sleeves.py:_utc (~line 440) tests "
-                       "isinstance(dt, datetime), which pd.NaT satisfies (NaT subclasses datetime), "
-                       "so the pd.isna -> None branch is skipped and _utc(NaT) returns NaT, not None")
+    # Was xfail(strict): _utc(pd.NaT) returned NaT. Fixed 2026-11-25 (docs/known_issues/rule_arm_sleeves_nat_decision_time_2026_11.md).
     def test_nat_is_unknown_none(self):
         assert ras._utc(pd.NaT) is None
 
@@ -482,9 +480,7 @@ class TestShadowControlOpenAtDegrades:
         (t,) = out["AAA"]
         assert type(t) is datetime
 
-    @pytest.mark.xfail(strict=True, reason="BUG: _utc(pd.NaT) returns NaT (see TestUtcAndNumbers), so "
-                       "_shadow_control_open_at records a NaT as a leg's decision time instead of "
-                       "leaving the symbol with no known time")
+    # Was xfail(strict): a NaT source_entry_ts was recorded as a decision time. Fixed 2026-11-25.
     def test_an_unknown_source_entry_ts_records_no_time(self):
         df = pd.DataFrame({"symbol": ["BBB"], "source_entry_ts": [pd.NaT]})
         out = ras._shadow_control_open_at(self._Shadow(df), S3, self.START)

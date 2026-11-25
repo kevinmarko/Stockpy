@@ -50,4 +50,5 @@ one request per cycle. The columns are diagnostic only (no signal reads them), s
 
 The insider feed (`mark_insider_fetched` on an empty `fetch_insider_stats`) has the same failure-equals-empty
 contract. That stamp hides no data, so the only cost is a refresh up to `FMP_INSIDER_REFRESH_DAYS` late. It is
-recorded as P5 in the findings file. A clean fix needs a strict mode in `data/fmp_feeds_market.py`.
+recorded as P5 in the findings file. Fixed 2026-11-25 with a strict mode in `data/fmp_feeds_market.py`:
+`insider_feed_stamp_on_failed_fetch_2026_11.md`.
