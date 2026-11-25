@@ -758,3 +758,22 @@ def test_entry_rules_check_carries_no_outcome_fields(monkeypatch, tmp_path):
     _s3_with_control(monkeypatch, rs.EntryArmProfile(None, None, None, 0.25, False))
     for row in _one(tmp_path, today=date(2026, 11, 27))["entry_rules_check"]:
         assert set(row) == {"rule", "label", "setting", "live", "live_readable", "control", "matches"}
+
+
+def test_entry_rules_check_veto_row_follows_pause_reason(monkeypatch, tmp_path):
+    """A no-veto control also needs the regime gates skipped in size_down mode
+    (pause_reason's rule): with the gates not skipped the row does not match."""
+    _s3_with_control(monkeypatch, rs.EntryArmProfile(None, None, None, 0.25, False))
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_SKIP_REGIME_GATES", False)
+    monkeypatch.setattr(settings, "HMM_REGIME_GATE_MODE", "size_down")
+    card = _one(tmp_path, today=date(2026, 11, 27))
+    veto = _rules(card)["regime_veto"]
+    assert veto["live"] is False and veto["control"] is False and veto["matches"] is False
+    assert card["paused"] is True
+
+
+def test_entry_rules_check_zero_control_reads_off(monkeypatch, tmp_path):
+    _s3_with_control(monkeypatch, rs.EntryArmProfile(None, 0, None, 0.25, False))
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", 0)
+    row = _rules(_one(tmp_path, today=date(2026, 11, 27)))["max_positions_per_sector"]
+    assert row["control"] is None and row["matches"] is True

@@ -305,8 +305,9 @@ def _entry_rules_check(study: Any, settings_obj: Any) -> Optional[List[Dict[str,
         return None
     rows: List[Dict[str, Any]] = []
     for setting, attr in rs.ENTRY_CONTROL_SETTINGS:
-        want = getattr(prof, attr)
-        control = None if want is None else float(want)
+        # A profile without the field (an older registry) reads as off, per row;
+        # 0 and None both mean off, like the live side and pause_reason.
+        _ok, control = _live_rule_number(getattr(prof, attr, None))
         if setting == rs.PAPER_REGIME_FLOOR_KEY:
             floor = rs.paper_regime_floor(settings_obj)
             readable, live = (floor is not None), floor
@@ -333,14 +334,20 @@ def _entry_rules_check(study: Any, settings_obj: Any) -> Optional[List[Dict[str,
     mode = getattr(settings_obj, "HMM_REGIME_GATE_MODE", None)
     readable = isinstance(skip, bool) and isinstance(veto, bool)
     live_veto: Optional[bool] = (veto or (not skip and mode == "block")) if readable else None
+    want_veto = bool(getattr(prof, "regime_veto", False))
+    matches_veto: Optional[bool] = None
+    if live_veto is not None:
+        # pause_reason's rule: a no-veto control also needs the regime gates
+        # skipped in size_down mode, so "no veto" alone is not a match.
+        matches_veto = live_veto if want_veto else (not live_veto and skip and mode == "size_down")
     rows.append({
         "rule": "regime_veto",
         "label": "Regime veto",
         "setting": rs.PAPER_REGIME_VETO_KEY,
         "live": live_veto,
         "live_readable": readable,
-        "control": bool(prof.regime_veto),
-        "matches": None if live_veto is None else live_veto == bool(prof.regime_veto),
+        "control": want_veto,
+        "matches": matches_veto,
     })
     return rows
 

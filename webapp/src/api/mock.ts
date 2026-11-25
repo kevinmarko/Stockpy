@@ -9763,7 +9763,6 @@ export const MOCK_RULE_STUDIES = {
         { rule: "max_runup_20d", label: "20-day run-up cap", setting: "PAPER_PIPELINE_MAX_RUNUP_20D", live: null, live_readable: false, control: null, matches: null },
         { rule: "regime_size_floor", label: "Regime size floor", setting: "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER", live: 0.25, live_readable: true, control: 0.25, matches: true },
         { rule: "earnings_blackout_days", label: "Earnings blackout", setting: "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", live: null, live_readable: true, control: null, matches: true },
-      { rule: "earnings_blackout_days", label: "Earnings blackout", setting: "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", live: null, live_readable: true, control: null, matches: true },
         { rule: "regime_veto", label: "Regime veto", setting: "PAPER_PIPELINE_REGIME_VETO_ENABLED", live: false, live_readable: true, control: false, matches: true },
       ],
     }),

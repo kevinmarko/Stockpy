@@ -1,5 +1,7 @@
 # Walkthrough: webapp session labels + S3 rules UI
 
+> **Trimmed (2026-11-25, #1381):** the session labels (`classify_paper_session`, `annotate_*_sessions`, `SessionBadge`) and the S3 control text (`entryRulesSummary`, "back on (control off)") described below were removed. Only `entry_rules_check` remains. See "Trimmed by #1381" at the end of the walkthrough.
+
 ## Session labels
 `shared/market_hours.py::classify_paper_session(ts)` turns a stored timestamp into
 `"pre" | "regular" | "post" | "closed"` or `None`. It never reads the network (the live

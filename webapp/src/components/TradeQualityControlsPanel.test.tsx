@@ -234,6 +234,14 @@ describe("TradeQualityControlsPanel", () => {
     expect(note).toHaveTextContent("Changing it pauses the study");
   });
 
+  it("notes S3 under the earnings blackout too: arm A has it off and it is off live", async () => {
+    vi.mocked(api.getRuleStudies).mockResolvedValue(MOCK_RULE_STUDIES.lab);
+    vi.mocked(api.getFeatureFlags).mockResolvedValue(flags({ PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS: 0 }));
+    renderPanel();
+    const note = await screen.findByTestId("trade-quality-study-running-PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS");
+    expect(note).toHaveTextContent("Study s3_entry_rules's control, arm A, has this off, matching live.");
+  });
+
   it("warns under the sector cap when the live cap differs from S3's no-caps control", async () => {
     vi.mocked(api.getRuleStudies).mockResolvedValue(MOCK_RULE_STUDIES.lab_sector_cap_differs);
     vi.mocked(api.getFeatureFlags).mockResolvedValue(flags({ PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR: 2 }));

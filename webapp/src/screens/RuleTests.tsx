@@ -696,7 +696,7 @@ function ArmsTab({ study: s, detail }: { study: ReadableStudy; detail: RuleStudy
               )}
               <td style={{ color: theme.textSecondary }}>{a.is_control
                   ? isEntry
-                    ? `control: ${controlRuleLabel(a.entry_rules)}`
+                    ? (controlRuleLabel(a.entry_rules) === "no-caps control" ? "no-caps control" : `control: ${controlRuleLabel(a.entry_rules)}`)
                     : "control: the live rule"
                   : a.differs_by ?? "unavailable"}</td>
             </tr>
