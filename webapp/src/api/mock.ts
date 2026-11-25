@@ -9,7 +9,7 @@
 
 import { MOCK_MODE } from "./mockMode";
 import { ApiError, ForecastBackfillConflictError, JobConflictError, JobsListResponse } from "./types";
-import type { EntryDecisionComparison, EntryDecisionGroup, EntryDecisionsResponse, RuleStudiesResponse, RuleStudy, RuleStudyDetailResponse, RuleStudyEntryRow, RuleStudyPromotionsResponse, RuleStudyRollbackResult, ForwardTestSnapshot, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
+import type { EntryDecisionComparison, EntryDecisionGroup, EntryDecisionsResponse, RuleStudiesResponse, RuleStudy, RuleStudyDetailResponse, RuleStudyEntryRow, RuleStudyPromotionsResponse, RuleStudyRollbackResult, ForwardTestSnapshot, KellyPace, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
   RetrospectiveTradeRecord,
   BatchRetrospectiveInsightsResponse,
   BridgeReliabilityResponse,
@@ -10102,6 +10102,38 @@ const ED_WITHHELD: EntryDecisionsResponse = {
   registered_studies: ED_S1_REGISTERED,
 };
 
+/** Kelly sample pace fixtures (sizing/kelly_pace.py shapes): projected, reached, unavailable. */
+const KELLY_PACE_BASIS =
+  "transactions `trades` ledger (what production Kelly reads), allowlisted model strategies, no option " +
+  "contracts or EXCLUDED_TRADES, entered on/after KELLY_SAMPLE_START_DATE, rows with unusable prices dropped; " +
+  "pace = qualifying closes (by exit time) per week over the trailing window; straight-line projection";
+export const MOCK_KELLY_PACE: Record<"projected" | "reached" | "unavailable", KellyPace> = {
+  unavailable: {
+    status: "unavailable",
+    reason: "only 1.1 weeks of data in the window (projection needs >= 2)",
+    kelly_min_trades: 30, kelly_sample_start_date: "2026-11-17", n_sample: 4, trades_needed: 26,
+    window_weeks: 4, window_start: "2026-11-17T00:00:00+00:00", window_end: "2026-11-25T12:00:00+00:00",
+    observed_weeks: 1.143, n_closed_in_window: 4, n_exit_unknown: 0, trades_per_week: 3.5,
+    projected_date: null, basis: KELLY_PACE_BASIS,
+  },
+  projected: {
+    status: "projected",
+    reason: "18 more trades at 3.00/week (straight line from the last 4.0 weeks)",
+    kelly_min_trades: 30, kelly_sample_start_date: "2026-11-17", n_sample: 12, trades_needed: 18,
+    window_weeks: 4, window_start: "2026-11-21T12:00:00+00:00", window_end: "2026-12-19T12:00:00+00:00",
+    observed_weeks: 4, n_closed_in_window: 12, n_exit_unknown: 0, trades_per_week: 3,
+    projected_date: "2027-01-30", basis: KELLY_PACE_BASIS,
+  },
+  reached: {
+    status: "reached",
+    reason: "the sample already holds 31 >= 30 trades",
+    kelly_min_trades: 30, kelly_sample_start_date: "2026-11-17", n_sample: 31, trades_needed: 0,
+    window_weeks: 4, window_start: "2026-12-30T12:00:00+00:00", window_end: "2027-01-27T12:00:00+00:00",
+    observed_weeks: 4, n_closed_in_window: 13, n_exit_unknown: 0, trades_per_week: 3.25,
+    projected_date: null, basis: KELLY_PACE_BASIS,
+  },
+};
+
 export const MOCK_ENTRY_DECISIONS = {
   withheld: ED_WITHHELD,
   /** Gate met: the pooled S1 result (with SE) is shown. */
@@ -10265,7 +10297,7 @@ export const mockApi = {
       if (since === "error") {
         return {
           generated_at: new Date().toISOString(), since, min_n: null,
-          strategies: [], modules: [], forward_tests: [],
+          strategies: [], modules: [], forward_tests: [], kelly_pace: null,
           error: "paper outcomes unavailable: ImportError: No module named 'pilots.paper_outcomes'",
         };
       }
@@ -10330,6 +10362,11 @@ export const mockApi = {
             sharpe_proxy: 0.61, backtest_sharpe: null, backtest_win_rate: null,
             reason: "no validated backtest for this variant" },
         ],
+        // Default = the honest live shape on 2026-11-25 (sample started 2026-11-17, < 2 weeks of data).
+        // `since: "kelly-projected"` / `"kelly-reached"` exercise the other shapes.
+        kelly_pace: since === "kelly-projected" ? MOCK_KELLY_PACE.projected
+          : since === "kelly-reached" ? MOCK_KELLY_PACE.reached
+          : MOCK_KELLY_PACE.unavailable,
       };
     },
     getStrategyForwardTests: async (): Promise<ForwardTestSnapshot> => {
