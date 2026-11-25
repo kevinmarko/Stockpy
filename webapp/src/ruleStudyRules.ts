@@ -9,7 +9,7 @@ import type { RuleStudy, RuleStudyArmDef, RuleStudyEntryRuleCheck } from "./api/
 type EntryRules = NonNullable<RuleStudyArmDef["entry_rules"]>;
 
 /** e.g. "no entry caps · regime floor 0.25 · no regime veto", or
- *  "sector cap 2 · daily and run-up caps off · regime floor 0.25 · no regime veto". */
+ *  "sector cap 2 · daily, run-up and earnings blackout rules off · regime floor 0.25 · no regime veto". */
 export function entryRulesSummary(rules: EntryRules | null | undefined): string {
   if (!rules) return "rules unavailable";
   const on: string[] = [];
@@ -20,10 +20,15 @@ export function entryRulesSummary(rules: EntryRules | null | undefined): string 
   else on.push(`sector cap ${rules.max_positions_per_sector}`);
   if (rules.max_runup_20d == null) off.push("run-up");
   else on.push(`run-up cap ${rules.max_runup_20d}`);
+  // Arm H's rule. Older backends omit the field; it is then treated as off,
+  // which is what the registry default is.
+  const blackout = rules.earnings_blackout_days ?? null;
+  if (blackout == null) off.push("earnings blackout");
+  else on.push(`earnings blackout ${blackout}d`);
   const caps =
     on.length === 0
       ? ["no entry caps"]
-      : [...on, ...(off.length ? [`${joinWords(off)} cap${off.length > 1 ? "s" : ""} off`] : [])];
+      : [...on, ...(off.length ? [`${joinWords(off)} ${off.length > 1 ? "rules" : "rule"} off`] : [])];
   const floor = rules.regime_size_floor == null ? "regime floor unavailable" : `regime floor ${rules.regime_size_floor}`;
   return [...caps, floor, rules.regime_veto ? "regime veto on" : "no regime veto"].join(" · ");
 }
