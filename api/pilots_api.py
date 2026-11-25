@@ -3572,6 +3572,28 @@ def set_llm_setting(body: LlmSettingUpdateRequest) -> Dict[str, Any]:
         applied_value = getattr(settings, body.key)
 
     env_io.write_setting(body.key, body.value)
+    # A stored runtime-flags override of this key beats .env (and is re-applied
+    # on every daemon refresh/restart), so it is rewritten too or the old value
+    # silently comes back. Several of these keys are also live-applied into the
+    # store by PUT /settings/sentiment and /settings/reference. Best-effort:
+    # the .env write above stands (docs/known_issues/
+    # llm_setting_write_ignores_runtime_flags_override_2026_11.md).
+    try:
+        import runtime_flags_writer  # noqa: PLC0415 - lazy, like _apply_live_overrides
+
+        synced = runtime_flags_writer.sync_override_after_env_write(
+            body.key, applied_value, actor="pilots_api:llm_setting",
+        )
+        if synced is not None and not synced.ok:
+            logger.warning(
+                "llm setting: %s written to .env, but the stored runtime-flags "
+                "override could not be updated (%s).", body.key, synced.reason,
+            )
+    except Exception as exc:  # noqa: BLE001 - store sync failure is non-fatal
+        logger.warning(
+            "llm setting: store-override sync for %s failed (%s).",
+            body.key, type(exc).__name__,
+        )
     return {
         "written": [body.key],
         "value": applied_value,

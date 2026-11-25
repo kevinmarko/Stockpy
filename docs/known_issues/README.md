@@ -143,3 +143,4 @@ Three of these (`cnn_lstm_tf_deadlock.md`, `lightgbm_faiss_libomp_collision_segf
 `robinhood_device_approval_login_hang_risk.md`) are also individually cross-linked from
 CLAUDE.md's own architecture bullets, since the production fixes they informed are
 load-bearing. The rest are indexed here only.
+| [`llm_setting_write_ignores_runtime_flags_override_2026_11.md`](llm_setting_write_ignores_runtime_flags_override_2026_11.md) | **Fixed (2026-11-25).** `PUT /llm/setting` wrote `.env` but left a stored runtime-flags override of the same key in force (the sentiment and reference editors put several LLM toggles there), so the operator's write reverted on the next daemon refresh or restart. It now syncs the store override after the `.env` write. |
