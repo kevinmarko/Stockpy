@@ -117,3 +117,36 @@ def test_half_life_lookback_prefix_only_uses_warmup():
 
     # Perturb everything after the warmup prefix; the pre-cutoff signal is causal.
     _assert_causal_up_to_cutoff(y_s, x_s, cutoff=63)
+
+
+def test_pairs_no_lookahead_inside_the_warmup_prefix():
+    """Bars BEFORE the end of the half-life warmup prefix must not see it either.
+
+    The z-score window length is fitted on the first ``half_life_lookback``
+    (63) bars, so a z-score at bar 40 computed with that window used bars
+    41..62. Perturbing only bars after 40 used to change 36 of the 40 earlier
+    z-scores (docs/known_issues/pairs_warmup_prefix_lookahead_2026_11.md).
+    """
+    rng = np.random.default_rng(1)
+    n = 300
+    dates = pd.date_range("2020-01-01", periods=n, freq="B")
+    x = 100.0 + np.cumsum(rng.normal(0, 1, n))
+    spread = np.zeros(n)
+    for i in range(1, n):
+        spread[i] = 0.8 * spread[i - 1] + rng.normal(0, 1)
+    y = 1.5 * x + 5.0 + spread
+    y_s = pd.Series(y, index=dates)
+    x_s = pd.Series(x, index=dates)
+    cutoff = 40
+    base = generate_pairs_signals(y_s, x_s)
+    # A realistic future (a drifting spread), not an extreme one: the extreme
+    # rescale in _assert_causal_up_to_cutoff clamps to the same half-life.
+    y_pert = y_s.copy()
+    y_pert.iloc[cutoff + 1:] += np.cumsum(rng.normal(0, 3, n - cutoff - 1))
+    pert = generate_pairs_signals(y_pert, x_s)
+    for col in ("z_score", "position"):
+        a = base[col].iloc[: cutoff + 1].to_numpy()
+        b = pert[col].iloc[: cutoff + 1].to_numpy()
+        assert np.array_equal(np.isnan(a), np.isnan(b)), f"{col}: NaN mask diverged before cutoff"
+        mask = ~np.isnan(a)
+        np.testing.assert_allclose(a[mask], b[mask], rtol=0, atol=0, err_msg=f"{col} lookahead")

@@ -29,7 +29,7 @@ def _rep(study):
 # --- 1. frozen read identity -------------------------------------------------
 def test_freeze_identity_shapes():
     ident = rsr.freeze_identity(S3)
-    assert ident["rebased_at"] == CUT.isoformat() == "2026-11-25T20:45:00+00:00"
+    assert ident["rebased_at"] == CUT.isoformat() == "2026-11-25T20:20:00+00:00"
     assert set(ident["entry_profiles"]) == set(S3.arms)
     assert ident["entry_profiles"]["B"] == {
         "max_new_entries_per_day": None, "max_positions_per_sector": 2, "max_runup_20d": None,

@@ -1391,6 +1391,100 @@ def test_bridge_records_net_of_cost_exit_price(monkeypatch):
     assert "fill 100" in row["notes"]
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Bug sweep 2026-11 (data layer, P4): NaN inputs to the multi-leg / roll fills
+# and a NaN spot in settle_expired_options.
+# docs/known_issues/data_sweep_paper_rag_jules_2026_11.md
+# ─────────────────────────────────────────────────────────────────────────────
+
+_NAN = float("nan")
+_INF = float("inf")
+
+
+def _good_spread_legs():
+    return [
+        {"symbol": "AAPL 2026-09-18 $150.00 CALL", "side": "buy", "qty": 1.0, "fill_price": 500.0},
+        {"symbol": "AAPL 2026-09-18 $155.00 CALL", "side": "sell", "qty": 1.0, "fill_price": 300.0},
+    ]
+
+
+@pytest.mark.parametrize("leg_override,kwargs_override", [
+    ({"fill_price": _NAN}, {}),
+    ({"fill_price": _INF}, {}),
+    ({"qty": _NAN}, {}),
+    ({"qty": 0.0}, {}),
+    ({}, {"net_cash_impact": _NAN}),
+    ({}, {"commission_and_fees": _NAN}),
+    ({}, {"commission_and_fees": -1.0}),
+    ({}, {"collateral_required": _NAN}),
+])
+def test_apply_multi_leg_fill_rejects_non_finite_inputs(store, leg_override, kwargs_override):
+    """`price <= 0.0` is False for NaN, so a NaN leg price used to fill, and a
+    NaN net_cash_impact made `acc.cash_balance += net_cash_impact` turn the
+    paper cash balance NaN for good. The whole order must be REJECTED with
+    cash and positions untouched."""
+    legs = _good_spread_legs()
+    legs[1] = {**legs[1], **leg_override}
+    kwargs = dict(
+        client_order_id="multi_nan", symbol="AAPL", strategy_name="Bull Call Spread",
+        contracts=1, legs=legs, net_cash_impact=-201.30, commission_and_fees=1.30,
+    )
+    kwargs.update(kwargs_override)
+    cash_before = store.get_account().cash
+    assert store.apply_multi_leg_fill(**kwargs) is False
+    assert store.get_account().cash == pytest.approx(cash_before)
+    assert store.get_open_positions() == []
+    [order] = store.get_orders()
+    assert order.status == OrderStatus.REJECTED
+
+
+@pytest.mark.parametrize("close_leg_override,kwargs_override", [
+    ({"fill_price": _NAN}, {}),
+    ({"fill_price": None, "raw_price": _NAN}, {}),
+    ({"qty": _NAN}, {}),
+    ({}, {"net_cash_impact": _NAN}),
+    ({}, {"commission_and_fees": _NAN}),
+    ({}, {"collateral_required": _NAN}),
+])
+def test_apply_roll_fill_rejects_non_finite_inputs(store, close_leg_override, kwargs_override):
+    """Same NaN hole as the multi-leg fill: a NaN leg price (or the
+    net_cash_impact derived from it) must reject the roll, never NaN the cash."""
+    close_legs = [{"symbol": "AAPL 2026-09-18 $150.00 CALL", "side": "sell", "qty": 1.0,
+                   "fill_price": 550.0, **close_leg_override}]
+    open_legs = [{"symbol": "AAPL 2026-10-16 $150.00 CALL", "side": "buy", "qty": 1.0, "fill_price": 600.0}]
+    cash_before = store.get_account().cash
+    assert store.apply_roll_fill(
+        client_order_id="roll_nan", symbol="AAPL", close_legs=close_legs,
+        open_legs=open_legs, contracts=1, **kwargs_override,
+    ) is False
+    assert store.get_account().cash == pytest.approx(cash_before)
+    assert store.get_open_positions() == []
+    [order] = store.get_orders()
+    assert order.status == OrderStatus.REJECTED
+
+
+@pytest.mark.parametrize("bad_spot", [_NAN, _INF, -5.0, 0.0])
+def test_settle_expired_options_unknown_spot_skips_never_settles_worthless(store, bad_spot):
+    """A NaN spot is truthy, and `max(0.0, nan - strike)` is 0.0, so an
+    in-the-money option used to settle EXPIRED worthless. A non-finite or
+    non-positive spot is "spot unknown": leave the position open this run."""
+    from datetime import date
+
+    assert store.apply_fill("itm_call", "AAPL 2023-01-20 $150.00 CALL", "buy", 2.0, 5.0, status="FILLED")
+    cash_before = store.get_account().cash
+
+    class BadQuote:
+        price = bad_spot
+
+    class Provider:
+        def get_quotes_batch(self, symbols):
+            return {s.upper(): BadQuote() for s in symbols}
+
+    settled = store.settle_expired_options(market_provider=Provider(), current_date=date(2024, 1, 1))
+    assert settled == []
+    assert store.get_account().cash == pytest.approx(cash_before)
+    [pos] = store.get_open_positions()
+    assert pos.qty == pytest.approx(2.0)
 def test_entry_snapshot_client_order_id_index_exists_after_write_init(tmp_path):
     from sqlalchemy import inspect
 

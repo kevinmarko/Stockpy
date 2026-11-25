@@ -74,6 +74,9 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     # GET /strategy/rule-studies/{study_id}/detail TTL cache (30 s): keyed by
     # study_id, not by the DB or OUTPUT_DIR a test redirects.
     ProcessCache("pilots.rule_study_lab", "_cache", "container", None),
+    # In-memory copy of each sector-embedding cache file, keyed by path: a test
+    # that patches _EMBEDDING_CACHE_PATH to a tmp file fills it with fake vectors.
+    ProcessCache("data.sector_embeddings", "_EMBEDDING_CACHE", "container", None),
     # GET /pilots/paper-broker/session TTL cache (15 s payload, 30 s ext skips):
     # keyed by ET date, not by the DB or settings a test redirects.
     ProcessCache("pilots.paper_sessions", "_cache", "container", None),
@@ -172,6 +175,7 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
         "data.fmp_client:_fmp_not_found_paths",
         "data.edgar_fundamentals:_edgar_consecutive_failures", "data.edgar_fundamentals:_edgar_cooldown_logged",
         "data.edgar_fundamentals:_edgar_cooldown_until", "data.edgar_fundamentals:_last_request_time",
+        "data.edgar_fundamentals:_cik_fetch_failed_until",  # cleared by reset_edgar_rate_limiter()
         "data.attention_sources:_wiki_consecutive_429s", "data.attention_sources:_wiki_cooldown_logged",
         "data.attention_sources:_wiki_cooldown_until", "data.attention_sources:_wiki_last_request_time",
         "data.attention_sources:_wiki_series_cache", "data.attention_sources:_wiki_missing_titles",

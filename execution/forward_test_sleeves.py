@@ -533,8 +533,9 @@ async def run_forward_tests(
     tradable cycle (often 04:00 ET pre-market) may use a sleeve's one trade.
 
     ``may_persist`` (the step passes ``should_persist(ctx)``) is re-checked in
-    the worker thread right before the start-of-day equity write, so a thread
-    left running after a step timeout never writes for an abandoned cycle."""
+    the worker thread right before the start-of-day equity write and before
+    every order, so a thread left running after a step timeout never writes or
+    trades for an abandoned cycle."""
     now = now or datetime.now(timezone.utc)
     t_start = _monotonic()
 
@@ -731,6 +732,13 @@ async def run_forward_tests(
         for plan in plans:
             flipped = False
             for o in plan.orders:
+                if may_persist is not None and not may_persist():
+                    # An abandoned cycle (step timeout, cycle ended) places
+                    # nothing more: a paper order is a durable write too.
+                    results.setdefault(o.strategy_id, []).append(
+                        {"side": o.side, "qty": o.qty, "status": "skipped",
+                         "error": "cycle abandoned"})
+                    continue
                 try:
                     # The cycle's session was read at the start; a long run can
                     # outlast it (15:59:58 -> 16:00). Re-read the clock right
