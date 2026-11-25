@@ -2400,3 +2400,291 @@ class TestForecastHelpers:
         assert df["GARCH_Vol"].isna().all()
         ps._apply_strategy_score_column(df, {"A": {"Score": 0}, "B": {"Score": "junk"}})
         assert df["Score"].iloc[0] == 0.0 and np.isnan(df["Score"].iloc[1])
+
+
+# ---------------------------------------------------------------------------
+# Symbol ratings
+# ---------------------------------------------------------------------------
+class _FakeRatingStore:
+    last = None
+
+    def __init__(self, *a, **k):
+        type(self).recorded = None
+        type(self).has_today = False
+
+    def has_cycle_since(self, since):
+        type(self).since = since
+        if isinstance(type(self).has_today, Exception):
+            raise type(self).has_today
+        return type(self).has_today
+
+    def record_ratings(self, events, cycle_id):
+        type(self).recorded = (events, cycle_id)
+
+
+class TestSymbolRatings:
+    def test_cadence_disabled(self, monkeypatch):
+        monkeypatch.setattr(settings_mod.settings, "SYMBOL_RATING_ENABLED", False)
+        assert ps._daemon_should_record_ratings(datetime.now(timezone.utc)) is False
+
+    def test_cadence_closed_market_never_records(self, monkeypatch):
+        monkeypatch.setattr(settings_mod.settings, "SYMBOL_RATING_ENABLED", True)
+        with mock.patch("shared.market_hours.is_us_market_open_now", return_value=False):
+            assert ps._daemon_should_record_ratings(datetime.now(timezone.utc)) is False
+
+    def test_cadence_one_cycle_per_et_day(self, monkeypatch):
+        monkeypatch.setattr(settings_mod.settings, "SYMBOL_RATING_ENABLED", True)
+        now = datetime(2026, 11, 25, 15, 0, tzinfo=timezone.utc)   # 10:00 ET
+        with mock.patch("shared.market_hours.is_us_market_open_now", return_value=True), \
+             mock.patch("rating.symbol_rating_store.SymbolRatingStore", _FakeRatingStore):
+            assert ps._daemon_should_record_ratings(now) is True
+            assert _FakeRatingStore.since.hour == 0 and _FakeRatingStore.since.day == 25
+            assert _FakeRatingStore.since.utcoffset().total_seconds() == -5 * 3600
+
+            class Done(_FakeRatingStore):
+                def __init__(self, *a, **k):
+                    pass
+
+                def has_cycle_since(self, since):
+                    return True
+
+            with mock.patch("rating.symbol_rating_store.SymbolRatingStore", Done):
+                assert ps._daemon_should_record_ratings(now) is False
+
+    def test_cadence_read_failure_means_do_not_write(self, monkeypatch):
+        monkeypatch.setattr(settings_mod.settings, "SYMBOL_RATING_ENABLED", True)
+
+        class Boom(_FakeRatingStore):
+            def has_cycle_since(self, since):
+                raise RuntimeError("db unreadable")
+
+        with mock.patch("shared.market_hours.is_us_market_open_now", return_value=True), \
+             mock.patch("rating.symbol_rating_store.SymbolRatingStore", Boom):
+            assert ps._daemon_should_record_ratings(datetime.now(timezone.utc)) is False
+
+    def test_record_skips_unscored_rows_rather_than_fabricating_a_rating(self, monkeypatch):
+        monkeypatch.setattr(settings_mod.settings, "SYMBOL_RATING_ENABLED", True)
+        df = pd.DataFrame({
+            "Symbol": ["GOOD", "NOSCORE", "NOACTION", "HELD"],
+            "Score": [40.0, float("nan"), 10.0, -5.0],
+            "Action Signal": ["BUY", "BUY", None, "HOLD"],
+            "Robinhood Shares": [0.0, 0.0, 0.0, 3.0]})
+        with mock.patch("rating.symbol_rating_store.SymbolRatingStore", _FakeRatingStore):
+            n = ps._record_symbol_ratings(df, "cycle-1")
+        events, cycle = _FakeRatingStore.recorded
+        assert n == 2 and cycle == "cycle-1"
+        assert [e["symbol"] for e in events] == ["GOOD", "HELD"]
+        assert [e["is_held"] for e in events] == [False, True]
+
+    def test_record_noops(self, monkeypatch):
+        monkeypatch.setattr(settings_mod.settings, "SYMBOL_RATING_ENABLED", True)
+        assert ps._record_symbol_ratings(None, "c") == 0
+        assert ps._record_symbol_ratings(pd.DataFrame(), "c") == 0
+        monkeypatch.setattr(settings_mod.settings, "SYMBOL_RATING_ENABLED", False)
+        assert ps._record_symbol_ratings(_dash(), "c") == 0
+
+
+# ---------------------------------------------------------------------------
+# FMP diagnostic feeds: fail closed to NaN
+# ---------------------------------------------------------------------------
+class TestFmpEconCalendar:
+    def _df(self):
+        return pd.DataFrame({"Symbol": ["AAPL", "MSFT"]})
+
+    def _patch(self, monkeypatch, events):
+        monkeypatch.setattr(settings_mod.settings, "FMP_ECON_CALENDAR_ENABLED", True)
+        seen = {}
+
+        def fake(from_date, to_date):
+            seen.update(frm=from_date, to=to_date)
+            if isinstance(events, Exception):
+                raise events
+            return events
+
+        return mock.patch("data.fmp_feeds_market.fetch_economics_calendar", fake), seen
+
+    def test_disabled_or_empty_leaves_nan(self, monkeypatch):
+        monkeypatch.setattr(settings_mod.settings, "FMP_ECON_CALENDAR_ENABLED", False)
+        df = self._df()
+        ps._apply_fmp_econ_calendar(df)
+        assert df["Next_Macro_Event"].isna().all()
+        monkeypatch.setattr(settings_mod.settings, "FMP_ECON_CALENDAR_ENABLED", True)
+        empty = pd.DataFrame({"Symbol": []})
+        ps._apply_fmp_econ_calendar(empty)
+        assert "Next_Macro_Event" in empty.columns
+
+    def test_prefers_us_high_impact_then_any_high_then_first_upcoming(self, monkeypatch):
+        from datetime import date, timedelta
+        from zoneinfo import ZoneInfo
+
+        today = datetime.now(ZoneInfo("America/New_York")).date()
+        d = lambda n: (today + timedelta(days=n)).isoformat()
+        events = [
+            {"date": d(-3) + " 08:30:00", "event": "Stale", "country": "US", "impact": "High"},
+            {"date": d(1) + " 08:30:00", "event": "Low UK", "country": "UK", "impact": "Low"},
+            {"date": d(2) + " 08:30:00", "event": "High DE", "country": "DE", "impact": "High"},
+            {"date": d(3) + " 08:30:00", "event": "CPI", "country": "us", "impact": "high"},
+        ]
+        p, seen = self._patch(monkeypatch, events)
+        df = self._df()
+        with p:
+            ps._apply_fmp_econ_calendar(df)
+        assert df["Next_Macro_Event"].tolist() == ["CPI", "CPI"]
+        assert df["Next_Macro_Event_Date"].tolist() == [d(3)] * 2
+        assert (date.fromisoformat(seen["to"]) - date.fromisoformat(seen["frm"])).days == 60
+
+        p, _ = self._patch(monkeypatch, events[:3])
+        df = self._df()
+        with p:
+            ps._apply_fmp_econ_calendar(df)
+        assert df["Next_Macro_Event"].iloc[0] == "High DE"
+
+        p, _ = self._patch(monkeypatch, events[:2])
+        df = self._df()
+        with p:
+            ps._apply_fmp_econ_calendar(df)
+        assert df["Next_Macro_Event"].iloc[0] == "Low UK"
+
+    def test_only_past_or_no_events_leaves_nan(self, monkeypatch):
+        p, _ = self._patch(monkeypatch, [{"date": "2000-01-01", "event": "Old"}])
+        df = self._df()
+        with p:
+            ps._apply_fmp_econ_calendar(df)
+        assert df["Next_Macro_Event"].isna().all()
+        p, _ = self._patch(monkeypatch, [])
+        with p:
+            ps._apply_fmp_econ_calendar(df)
+        assert df["Next_Macro_Event_Date"].isna().all()
+
+    def test_event_without_a_name_is_not_published(self, monkeypatch):
+        p, _ = self._patch(monkeypatch, [{"date": "2999-01-01", "event": ""}])
+        df = self._df()
+        with p:
+            ps._apply_fmp_econ_calendar(df)
+        assert df["Next_Macro_Event"].isna().all()
+
+    def test_vendor_failure_is_nan_not_a_crash(self, monkeypatch):
+        p, _ = self._patch(monkeypatch, RuntimeError("fmp 500"))
+        df = self._df()
+        with p:
+            ps._apply_fmp_econ_calendar(df)
+        assert df["Next_Macro_Event"].isna().all()
+
+
+class _FakeSectorStore:
+    def __init__(self, latest, snapshots):
+        self.latest, self.snapshots, self.upserts = latest, snapshots, []
+
+    def latest_sector_snapshot_date(self):
+        return self.latest
+
+    def upsert_sector_snapshots(self, rows):
+        self.upserts.append(rows)
+
+    def get_sector_snapshots(self, as_of):
+        return self.snapshots
+
+
+class TestFmpSector:
+    def _df(self):
+        return pd.DataFrame({"Symbol": ["A", "B", "C"],
+                             "sector": ["Technology", "Energy", "Unknown"]})
+
+    def _run(self, monkeypatch, store, fetched=None):
+        monkeypatch.setattr(settings_mod.settings, "FMP_SECTOR_SNAPSHOT_ENABLED", True)
+        df = self._df()
+        fetch = mock.Mock(return_value=fetched)
+        with mock.patch("data.historical_store.HistoricalStore", lambda *a, **k: store), \
+             mock.patch("data.fmp_feeds_market.fetch_sector_snapshot", fetch):
+            ps._apply_fmp_sector(df)
+        return df, fetch
+
+    def test_disabled_or_no_sector_column_leaves_nan(self, monkeypatch):
+        monkeypatch.setattr(settings_mod.settings, "FMP_SECTOR_SNAPSHOT_ENABLED", False)
+        df = self._df()
+        ps._apply_fmp_sector(df)
+        assert df["Sector_PE"].isna().all()
+        monkeypatch.setattr(settings_mod.settings, "FMP_SECTOR_SNAPSHOT_ENABLED", True)
+        bare = pd.DataFrame({"Symbol": ["A"]})
+        ps._apply_fmp_sector(bare)
+        assert bare["Sector_PE"].isna().all()
+
+    def test_uncovered_sector_stays_nan_not_an_average(self, monkeypatch):
+        from datetime import date
+
+        store = _FakeSectorStore(date.today().isoformat(), {
+            "Technology": {"pe": 28.5, "change_pct": 0.4},
+            "Energy": {"pe": None, "change_pct": "bad"}})
+        df, fetch = self._run(monkeypatch, store)
+        fetch.assert_not_called()                      # already fetched today
+        assert df["Sector_PE"].iloc[0] == 28.5 and df["Sector_1D_Change"].iloc[0] == 0.4
+        assert df[["Sector_PE", "Sector_1D_Change"]].iloc[1].isna().all()  # None / junk -> NaN
+        assert df[["Sector_PE", "Sector_1D_Change"]].iloc[2].isna().all()  # unknown sector
+
+    def test_stale_archive_triggers_one_fetch_and_upsert(self, monkeypatch):
+        store = _FakeSectorStore("2000-01-01", {"Technology": {"pe": 1.0, "change_pct": 2.0}})
+        df, fetch = self._run(monkeypatch, store, fetched=[{"sector": "Technology"}])
+        fetch.assert_called_once()
+        assert store.upserts == [[{"sector": "Technology"}]]
+        assert df["Sector_PE"].iloc[0] == 1.0
+
+    def test_empty_fetch_and_empty_archive_leave_nan(self, monkeypatch):
+        store = _FakeSectorStore(None, {})
+        df, _ = self._run(monkeypatch, store, fetched=None)
+        assert store.upserts == []
+        assert df["Sector_PE"].isna().all()
+
+    def test_store_failure_is_nan_not_a_crash(self, monkeypatch):
+        monkeypatch.setattr(settings_mod.settings, "FMP_SECTOR_SNAPSHOT_ENABLED", True)
+        df = self._df()
+        with mock.patch("data.historical_store.HistoricalStore",
+                        side_effect=RuntimeError("sqlite locked")):
+            ps._apply_fmp_sector(df)
+        assert df["Sector_PE"].isna().all()
+
+
+class TestFmpFeedsFailClosedOnStoreFailure:
+    @pytest.mark.parametrize("flag,fn,cols", [
+        ("FMP_ANALYST_ENABLED", "_apply_fmp_analyst", "_FMP_ANALYST_COLUMNS"),
+        ("FMP_EARNINGS_ENABLED", "_apply_fmp_earnings", "_FMP_EARNINGS_COLUMNS"),
+        ("FMP_INSIDER_ENABLED", "_apply_fmp_insider", "_FMP_INSIDER_COLUMNS"),
+    ])
+    def test_unreadable_archive_leaves_every_column_nan(self, monkeypatch, flag, fn, cols):
+        monkeypatch.setattr(settings_mod.settings, flag, True)
+        df = pd.DataFrame({"Symbol": ["AAPL"], "Price": [10.0]})
+        with mock.patch("data.historical_store.HistoricalStore",
+                        side_effect=RuntimeError("sqlite locked")):
+            getattr(ps, fn)(df)
+        for col in getattr(ps, cols):
+            assert df[col].isna().all(), col
+
+    @pytest.mark.parametrize("flag,fn,cols", [
+        ("FMP_ANALYST_ENABLED", "_apply_fmp_analyst", "_FMP_ANALYST_COLUMNS"),
+        ("FMP_EARNINGS_ENABLED", "_apply_fmp_earnings", "_FMP_EARNINGS_COLUMNS"),
+        ("FMP_INSIDER_ENABLED", "_apply_fmp_insider", "_FMP_INSIDER_COLUMNS"),
+    ])
+    def test_empty_frame_or_missing_symbol_column_never_touch_the_store(self, monkeypatch, flag, fn, cols):
+        monkeypatch.setattr(settings_mod.settings, flag, True)
+        with mock.patch("data.historical_store.HistoricalStore",
+                        side_effect=AssertionError("store must not be opened")):
+            for df in (pd.DataFrame(), pd.DataFrame({"Price": [1.0]})):
+                getattr(ps, fn)(df)
+                for col in getattr(ps, cols):
+                    assert df[col].isna().all()
+
+    def test_next_feed_deadline_shares_budget_and_never_starves_the_last_feed(self):
+        import time
+
+        now = time.monotonic()
+        # plenty left: this feed may not eat the floor reserved for the two behind it
+        d = ps._fmp_next_feed_deadline(now + 100.0, 10.0, 3)
+        assert 0.0 < d - now <= 100.0 - 10.0 * 2 + 0.5
+        # too little for everyone's floor: plain even split
+        d = ps._fmp_next_feed_deadline(now + 6.0, 10.0, 3)
+        assert d - now == pytest.approx(2.0, abs=0.5)
+        # the last feed gets whatever genuinely remains
+        d = ps._fmp_next_feed_deadline(now + 50.0, 10.0, 1)
+        assert d - now == pytest.approx(50.0, abs=0.5)
+        # exhausted budget: deadline is "now", not a negative share
+        assert ps._fmp_next_feed_deadline(now - 5.0, 10.0, 2) <= time.monotonic() + 0.01
+        assert ps._fmp_next_feed_deadline(now + 9.0, 10.0, 0) == now + 9.0
