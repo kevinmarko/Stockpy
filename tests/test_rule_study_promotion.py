@@ -340,7 +340,7 @@ class TestApply:
     def test_acts_on_recommended_arm_only(self):
         # Another arm is ADOPT too, but the pre-registered recommendation is D.
         freeze(S3, "D", {"B": "ADOPT", "D": "ADOPT"})
-        freeze_sleeve(S3, "D", None)
+        freeze_sleeve(S3, "D", None, contradicts_reason="not_run_sizing_only", not_run="not_run_sizing_only")
         assert run(S3).arm == "D"
         assert store_flags() == {FLOOR: 0.50}
 
@@ -481,11 +481,18 @@ class TestSleeve:
         assert res.status == "refused" and "sleeve_contradicts" in res.reason
         assert store_flags() == {} and len(alerts) == 1
 
-    @pytest.mark.parametrize("val", [None, False])
-    def test_none_and_false_do_not_veto(self, val):
+    def test_false_does_not_veto(self):
         freeze(S3, "D")
-        freeze_sleeve(S3, "D", val)
+        freeze_sleeve(S3, "D", False)
         assert run(S3).status == "applied"
+
+    def test_none_blocks(self):
+        # F2: "could not decide" is not "agreed" (it used to apply).
+        freeze(S3, "D")
+        freeze_sleeve(S3, "D", None)
+        res = run(S3)
+        assert res.status == "refused" and res.reason.startswith("sleeve_undecided:")
+        assert store_flags() == {}
 
     def test_no_sleeve_file_waits_and_retries(self):
         freeze(S3, "D")
@@ -1667,8 +1674,6 @@ class TestStaleReadExpiry:
 class TestAlertContents:
     @pytest.mark.parametrize("arm,contradicts,entry,note", [
         ("B", False, {}, "sleeve: agreed"),
-        ("B", None, {"contradicts_reason": "sleeve runner coverage"}, "sleeve: not checked — sleeve runner coverage"),
-        ("C", None, {}, "sleeve: not checked — no reason given"),
         ("D", None, {"not_run": "not_run_sizing_only", "contradicts_reason": "not_run_sizing_only"},
          "no sleeve (sizing-only arm)"),
     ])
@@ -1746,3 +1751,54 @@ class TestAlertContents:
         rsp.rollback(run(S2).promotion_id)
         assert "rolled back" in alerts[-1][0] and "next wake" in alerts[-1][1]
         assert "adoption ledger" in alerts[-1][1]
+
+
+# ---------------------------------------------------------------------------
+# F2 (execution sweep P8): an undecided sleeve read blocks auto-adoption
+# ---------------------------------------------------------------------------
+
+
+class TestSleeveUndecidedFailsClosed:
+    """A frozen sleeve read that could not decide (``sleeve_contradicts`` not
+    a bool) blocks auto-adoption; it used to apply with a "sleeve: not
+    checked" note."""
+
+    @pytest.mark.parametrize("arm,contradicts,entry,detail", [
+        ("B", None, {"contradicts_reason": "sleeve runner coverage"}, "sleeve runner coverage"),
+        ("C", None, {}, "no reason given"),
+        ("B", "maybe", {"contradicts_reason": "x"}, "x"),  # not a bool: ambiguous
+        # A sizing-only claim for an arm the registry says runs a sleeve.
+        ("B", None, {"not_run": "not_run_sizing_only", "contradicts_reason": "not_run_sizing_only"},
+         "not a sizing-only arm"),
+    ])
+    def test_undecided_sleeve_refuses_and_records_the_reason(self, alerts, arm, contradicts, entry, detail):
+        freeze(S3, arm)
+        freeze_sleeve(S3, arm, contradicts, **entry)
+        res = run(S3)
+        assert res.status == "refused" and res.reason.startswith("sleeve_undecided:")
+        assert detail in res.reason and not res.wrote
+        assert store_flags() == {}
+        r = rows()
+        assert len(r) == 1 and r[0]["status"] == "refused" and r[0]["reason"] == res.reason
+        assert len(alerts) == 1 and "refused" in alerts[0][0]
+        # Later runs stay refused and do not re-alert the same reason.
+        assert run(S3).status == "refused" and len(alerts) == 1 and store_flags() == {}
+
+    def test_undecided_sleeve_is_reported_in_a_dry_run(self):
+        freeze(S3, "B")
+        freeze_sleeve(S3, "B", None, contradicts_reason="capacity unknown: x")
+        res = run(S3, dry_run=True)
+        assert res.status == "refused" and res.reason.startswith("sleeve_undecided:") and rows() == []
+
+    def test_registry_check_failure_is_undecided(self, monkeypatch):
+        import execution.rule_arm_sleeves as ras
+
+        def boom(_study):
+            raise RuntimeError("registry unreadable")
+
+        monkeypatch.setattr(ras, "sizing_only_arms", boom)
+        freeze(S3, "D")
+        freeze_sleeve(S3, "D", None, contradicts_reason="not_run_sizing_only", not_run="not_run_sizing_only")
+        res = run(S3)
+        assert res.status == "refused" and res.reason.startswith("sleeve_undecided:")
+        assert store_flags() == {}

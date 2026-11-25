@@ -90,6 +90,10 @@ Each study file must state:
   planned n is reached. They print no verdict and no group difference, and
   that includes exploratory flags and replay tools. A replay over stored
   dashboards is a separate pre-read and never stands in for a study's read.
+- The Rule Tests screen's sample-size table (n, the registered planned n, progress and a
+  projected date at the trailing 28-day entry rate, "unavailable" with a reason under 5 entries
+  or a stalled rate) is progress only: counts and dates, no outcome
+  (`shared/study_sample_eta.py`).
 - One primary metric per study. Secondary metrics are exploratory and cannot
   change the decision.
 - A study file is append-only after registration. Corrections are added as

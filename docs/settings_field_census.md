@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `c8beea4cfadfec0afcfe1c6d176f8d4efce1e584`
+- Measured at commit: `345c60bcd023930ea0dbcdffc50bf834ce018ff9`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -232,7 +232,7 @@ Module-level helpers in this file that write `.env` directly: `_validate_and_wri
 
 ## 7. Read-form census
 
-Scope: **450** production `.py` files (excludes `tests/`, `test_*.py`, `conftest.py`, `.venv/`, `webapp/`, `node_modules/`).
+Scope: **451** production `.py` files (excludes `tests/`, `test_*.py`, `conftest.py`, `.venv/`, `webapp/`, `node_modules/`).
 
 Files that could not be parsed: **0**
 
@@ -246,7 +246,7 @@ _S.settings, _dsr_settings, _gravity_settings, _guard_settings, _mt_settings, _o
 | Form | Total reads | Distinct fields reached |
 |---|---|---|
 | (a) `settings.KEY` | 902 | 283 |
-| (b) `getattr(settings, "KEY", default)` | 432 | 236 |
+| (b) `getattr(settings, "KEY", default)` | 433 | 236 |
 | (c) `getattr(settings, <var>)` (dynamic) | 28 sites | n/a — key not statically known |
 | (d) `os.environ` / `os.getenv("KEY")` | 2 | 2 |
 
@@ -465,7 +465,7 @@ The key is not a literal, so no static analysis can attribute these to a field n
 | `data/robinhood_portfolio.py:85` | `getattr(_settings, name, None)` |
 | `execution/agentic_preflight.py:1194` | `getattr(settings, name)` |
 | `execution/extended_quotes.py:831` | `getattr(settings, key, default)` |
-| `execution/rule_shadow.py:351` | `getattr(live, name, None)` |
+| `execution/rule_shadow.py:391` | `getattr(live, name, None)` |
 | `execution/rule_studies.py:115` | `getattr(settings_obj, PAPER_REGIME_FLOOR_KEY, None)` |
 | `execution/rule_studies.py:483` | `getattr(settings_obj, study.control_setting, None)` |
 | `execution/rule_studies.py:531` | `getattr(settings_obj, field_name)` |

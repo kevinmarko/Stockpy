@@ -1195,6 +1195,12 @@ export interface ForecastModelError {
   n: number; // completed observations this figure is computed over
   rmse: number | null; // null only if the underlying aggregate wasn't finite
   mae: number | null;
+  /** The same errors scored on the plain share price instead of total return
+   *  (`actual_price_raw`), over the `n_price_return` rows that carry it.
+   *  null (never the total-return figure) when no row does. */
+  n_price_return: number;
+  rmse_price_return: number | null;
+  mae_price_return: number | null;
 }
 
 export interface ForecastSkill {
@@ -2933,22 +2939,36 @@ export interface ForecastGateEvaluation {
   fallback_to_naive: boolean;
 }
 
+/** Monte-Carlo band coverage against one realized outcome. */
+export interface ForecastCoverageCell {
+  n: number;
+  empirical: number | null;
+  nominal: number | null;
+  reason: string | null;
+}
+
 export interface ForecastSummaryHorizon {
   /** "gated_blend" when the gate is on, else "blend". */
   published_model: string;
+  /** Skill scored on TOTAL RETURN (price plus dividends) — the blend-weight / gate basis. */
   skill: ForecastSkillRow[];
   skill_reason: string | null;
+  /** The same skill scored on the PLAIN SHARE PRICE. Rows without a price
+   *  outcome are left out, never scored on total return instead. */
+  skill_price_return: ForecastSkillRow[];
+  skill_price_return_reason: string | null;
   gate: {
     last_decision: ForecastGateDecision | null;
     evaluation: ForecastGateEvaluation | null;
     evaluation_note: string;
     reason: string | null;
   };
-  mc_coverage: {
-    n: number;
-    empirical: number | null;
-    nominal: number | null;
-    reason: string | null;
+  /** Price, with a total-return fallback on rows scored before the price column (what calibration reads). */
+  mc_coverage: ForecastCoverageCell;
+  /** The band checked strictly against each outcome, no fallback between them. */
+  mc_coverage_by_convention: {
+    price_return: ForecastCoverageCell;
+    total_return: ForecastCoverageCell;
   };
 }
 
@@ -2958,6 +2978,8 @@ export interface ForecastSummary {
   as_of: string | null;
   window_days: number | null;
   gate: ForecastGateSettings;
+  /** field -> the outcome it is scored on ("total_return", "price_return", ...). */
+  scoring_conventions: Record<string, string>;
   /** Keyed "10" | "30" | "60" | "90"; `{}` when the ledger is unavailable. */
   horizons: Record<string, ForecastSummaryHorizon>;
   reason: string | null;
@@ -5583,7 +5605,65 @@ export interface RuleStudy {
   read_state: RuleStudyReadState;
   read_state_detail: string | null;
   progress: RuleStudyProgress | null;
+  /**
+   * n toward the pre-registered planned n and a projected date at the trailing entry rate
+   * (backlog F1). Counts and dates only, never an outcome, so it is safe before the planned n.
+   * null on a study whose read failed outright; optional for an older backend.
+   */
+  sample_eta?: RuleStudySampleEta | null;
   frozen_read: RuleStudyFrozenRead | null;
+}
+
+/**
+ * `shared/study_sample_eta.py::project_eta`. `eta_date` is null with `eta_unavailable_reason`
+ * set when fewer than `min_entries` units arrived in the window, the rate is 0 (stalled), or a
+ * count is unknown; null with no reason once `reached`. Never a guessed date.
+ */
+export interface SampleEtaRow {
+  /** "entries" | "sessions" | "legs" | "thinned rows". */
+  unit: string;
+  n: number | null;
+  /** Read from the registration; null = no planned n of its own (an S3 arm). */
+  planned_n: number | null;
+  /** n / planned_n; null when either is unknown. */
+  progress: number | null;
+  reached: boolean | null;
+  window_days: number | null;
+  window_start: string | null;
+  window_end: string | null;
+  window_entries: number | null;
+  rate_per_week: number | null;
+  eta_date: string | null;
+  eta_unavailable_reason: string | null;
+  /** true when the projected date falls after the registered hard stop; null when either is unknown. */
+  after_hard_stop: boolean | null;
+  hard_stop_date: string | null;
+  unparsed_dates: number | null;
+  is_control?: boolean;
+}
+
+export interface RuleStudySampleEta {
+  /** "entries" (S2) or "sessions" (S3). */
+  unit: string;
+  /** The registry field `planned_n` came from, e.g. "planned_entries" / "planned_days". */
+  planned_n_field: string;
+  window_days: number;
+  min_entries: number;
+  note: string;
+  study: SampleEtaRow | null;
+  arms: Record<string, SampleEtaRow>;
+}
+
+/** S1's block on `EntryDecisionStudyGate`: thinned rows per group toward `min_rows`. */
+export interface EntryDecisionSampleEta {
+  unit: string;
+  planned_n_field: string;
+  window_days: number;
+  min_entries: number;
+  lag_days: number;
+  lag_note: string;
+  note: string;
+  groups: Record<"skipped" | "taken", SampleEtaRow & { dates_n: number | null; dates_planned: number | null; dates_progress: number | null }>;
 }
 
 /** One row of `RuleStudy.entry_rules_check`. For the caps and the floor a null
@@ -5794,6 +5874,8 @@ export interface EntryDecisionStudyGate {
   };
   skipped: EntryDecisionGroupCounts;
   taken: EntryDecisionGroupCounts;
+  /** Counts and arrival rate only (backlog F1); optional for an older backend. */
+  sample_eta?: EntryDecisionSampleEta | null;
   /** Present only when `gate_met`. */
   pooled?: EntryDecisionComparison;
   kelly_strata?: EntryDecisionKellyStrata;

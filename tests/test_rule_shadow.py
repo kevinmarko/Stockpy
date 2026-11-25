@@ -1153,3 +1153,82 @@ def test_entry_legs_never_touch_the_paper_account(tmp_path, entry_pause):
     paper = FakePaperStore()
     _run3(_store(tmp_path), _ec(_cand3("AAA")), paper=paper)
     assert paper.writes == 0
+
+
+# -- F3 (execution sweep P7): the stop guard's blocked stops are recorded ------------
+
+def test_guard_skip_reason_equals_paper_entry_rules():
+    from execution import paper_entry_rules as per
+
+    assert rsh.STOP_SKIP_IMPLAUSIBLE_PRICE_RATIO == per.STOP_SKIP_IMPLAUSIBLE_PRICE_RATIO
+
+
+@pytest.mark.parametrize("leg_over,row_over,expected", [
+    ({}, {"Price": 40.0}, 0.4),                       # gap below 50%: the stop would have fired
+    ({"entry_atr": None}, {"Price": 40.0, "ATR": 2.0}, 0.4),  # current row ATR, like the live rule
+    ({"entry_atr": None}, {"Price": 40.0, "ATR": float("nan")}, None),  # no ATR: no stop either way
+    ({}, {"Price": 50.0}, None),                      # ratio 0.5 is inside the guard band
+    ({}, {"Price": 250.0}, None),                     # upper band: a long above 2x is never stopped
+    ({"atr_multiple": None}, {"Price": 40.0}, None),
+    ({"atr_multiple": 40.0}, {"Price": 40.0}, None),  # stop level 20: not crossed at 40
+    ({}, {"Price": 40.0, "Action Signal": "SELL"}, None),  # a signal exit is not a blocked stop
+    ({"source_entry_price": None}, {"Price": 40.0}, None),
+])
+def test_guard_blocked_stop(leg_over, row_over, expected):
+    leg = {"symbol": "AAPL", "source_entry_price": 100.0, "entry_atr": 2.0, "atr_multiple": 2.5, **leg_over}
+    row = {"Action Signal": "HOLD", "ATR": 9.9, **row_over}
+    got = rsh.guard_blocked_stop(leg, row)
+    assert got == (pytest.approx(expected) if expected is not None else None)
+    # The live decision is untouched: no stop fires below the guard.
+    ex, why = rsh.evaluate_leg_exit(leg, row)
+    if expected is not None:
+        assert ex is None and why == rsh.STOP_SKIP_IMPLAUSIBLE_PRICE_RATIO
+
+
+def test_a_guard_blocked_stop_is_recorded_and_the_leg_stays_open(tmp_path):
+    st = _store(tmp_path)
+    _run(st, _paper(), _df(("AAPL", "BUY", 101.0, 2.0)))
+    # A gap from 100 to 40: every arm's stop level is crossed, the guard blocks all three.
+    s = _run(st, _paper(), _df(("AAPL", "HOLD", 40.0, 2.0)), now=T0 + timedelta(hours=1))
+    assert s["guard_blocked"] == 3 and s["closed"] == 0
+    legs = _legs(st)
+    assert (legs["status"] == "open").all() and legs["close_reason"].isna().all()
+    assert (legs["guard_blocked_cycles"] == 1).all()
+    assert legs["guard_min_price_ratio"].tolist() == pytest.approx([0.4, 0.4, 0.4])
+    assert (legs["last_price"] == 40.0).all()  # still seen, marked at the row price
+    # Deeper the next cycle: counted again, the lowest ratio kept.
+    s = _run(st, _paper(), _df(("AAPL", "HOLD", 30.0, 2.0)), now=T0 + timedelta(hours=2))
+    legs = _legs(st)
+    assert s["guard_blocked"] == 3 and (legs["guard_blocked_cycles"] == 2).all()
+    assert legs["guard_min_price_ratio"].tolist() == pytest.approx([0.3, 0.3, 0.3])
+    # It later exits on its signal, with its real return: the block stays on the leg.
+    s = _run(st, _paper(), _df(("AAPL", "SELL", 35.0, 2.0)), now=T0 + timedelta(hours=3))
+    legs = _legs(st)
+    assert s["closed_by_reason"] == {"signal_sell": 3}
+    assert (legs["close_reason"] == "signal_sell").all() and (legs["guard_blocked_cycles"] == 2).all()
+
+
+def test_an_ordinary_cycle_records_no_guard_block(tmp_path):
+    st = _store(tmp_path)
+    _run(st, _paper(), _df(("AAPL", "BUY", 101.0, 2.0)))
+    s = _run(st, _paper(), _df(("AAPL", "HOLD", 99.0, 2.0)), now=T0 + timedelta(hours=1))
+    assert s["guard_blocked"] == 0 and _legs(st)["guard_blocked_cycles"].isna().all()
+
+
+def test_a_failed_guard_record_never_stops_the_cycle(tmp_path, monkeypatch):
+    st = _store(tmp_path)
+    _run(st, _paper(), _df(("AAPL", "BUY", 101.0, 2.0)))
+
+    def boom(*a, **k):
+        raise RuntimeError("db hiccup")
+
+    monkeypatch.setattr(st, "mark_guard_blocked", boom)
+    s = _run(st, _paper(), _df(("AAPL", "HOLD", 40.0, 2.0)), now=T0 + timedelta(hours=1))
+    assert s["error"] is None and s["guard_blocked"] == 0 and s["seen"] == 3
+
+
+def test_may_persist_false_records_no_guard_block(tmp_path):
+    st = _store(tmp_path)
+    _run(st, _paper(), _df(("AAPL", "BUY", 101.0, 2.0)))
+    s = _run(st, _paper(), _df(("AAPL", "HOLD", 40.0, 2.0)), now=T0 + timedelta(hours=1), may=lambda: False)
+    assert s["persist_blocked"] and _legs(st)["guard_blocked_cycles"].isna().all()
