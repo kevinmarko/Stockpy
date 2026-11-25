@@ -196,7 +196,7 @@ still runs, and retries are then suppressed for 7 days. Same class as the #1406 
 only on a real response.
 Payoff: medium. Effort: S. Risk: low. Money: no. Kind: Enhancement.
 
-**B5. `is_held=False` recorded when the Robinhood snapshot is unknown.**
+**B5. `is_held=False` recorded when the Robinhood snapshot is unknown.** — *Done 2026-11-25 (branch `symbol-rating-is-held-unknown`).*
 What and why: pipeline sweep P6 (`_record_symbol_ratings`). The rating store records a fabricated
 "not held" that feeds auto-drops. Record None.
 Payoff: medium (auto-drop could remove a held name from the universe). Effort: S. Risk: low.
