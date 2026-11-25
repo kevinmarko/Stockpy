@@ -89,6 +89,7 @@ from execution.forward_test_sleeves import (
     _qty,
     apply_gross_cap,
     sleeve_equity,
+    sleeve_income_by_strategy,
     sleeve_risk_skip,
     sleeve_short_reserve,
 )
@@ -305,6 +306,7 @@ def plan_module_sleeve(
     positions: Mapping[str, SleeveState],
     *,
     realized_pnl: float,
+    income_pnl: float = 0.0,
     quotes: Mapping[str, float],
     sleeve_cash: float,
     k: int,
@@ -316,7 +318,8 @@ def plan_module_sleeve(
     nan = float("nan")
     held = {s: st for s, st in positions.items() if st.held_qty and st.held_qty > 0}
     unrealized = sum(float(st.unrealized_pl) for st in held.values())
-    equity = sleeve_equity(sleeve_cash, realized_pnl, unrealized)
+    # Dividend income (paper corporate actions) is part of the sleeve's money.
+    equity = sleeve_equity(sleeve_cash, realized_pnl + income_pnl, unrealized)
     plan = ModuleSleevePlan(sel.strategy_id, equity, nan, skip=sel.skip)
     targets = set(sel.target_symbols)
     for s in sorted(held):
@@ -610,6 +613,7 @@ async def run_module_sleeves(
 
         all_ids = sorted(selections)
         stats = await asyncio.to_thread(store.closed_trade_stats_by_strategy, all_ids)
+        income = await asyncio.to_thread(sleeve_income_by_strategy, store, all_ids)
 
         # Live quotes only for names a sleeve may buy (the fill price).
         want = sorted({t["symbol"] for sid, sel in selections.items() for t in sel.targets
@@ -667,6 +671,7 @@ async def run_module_sleeves(
             sel = selections[sid]
             realized = float((stats.get(sid) or {}).get("realized_pnl") or 0.0)
             plans.append(plan_module_sleeve(sel, states.get(sid, {}), realized_pnl=realized,
+                                            income_pnl=float(income.get(sid, 0.0)),
                                             quotes=quotes, sleeve_cash=sleeve_cash, k=k,
                                             session_date=session))
         if ext is not None:
@@ -874,6 +879,7 @@ async def run_module_sleeves(
                 "strategy_id": p.strategy_id, "module": sel.module,
                 "targets": sel.target_symbols, "skip": p.skip,
                 "held": sorted(held), "sleeve_equity": _json_num(p.sleeve_equity),
+                "income_pnl": _json_num(float(income.get(p.strategy_id, 0.0))),
                 "notes": p.notes, "orders": results.get(p.strategy_id, []),
             })
         report.ran = True

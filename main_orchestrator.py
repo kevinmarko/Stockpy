@@ -3184,6 +3184,7 @@ def _write_state_snapshot(
     hmm_data_as_of: Optional[str] = None,
     signal_weights_used: Optional[dict] = None,
     dynamic_signal_weights: Optional[dict] = None,
+    paper_corporate_actions: Optional[dict] = None,
 ) -> None:
     """Persist a JSON state snapshot to OUTPUT_DIR/state_snapshot.json.
 
@@ -3596,6 +3597,14 @@ def _write_state_snapshot(
             "dynamic_signal_weights": (
                 dynamic_signal_weights if isinstance(dynamic_signal_weights, dict) else None
             ),
+            # This cycle's paper splits/dividends step (execution/
+            # paper_corporate_actions.py::snapshot_summary): counts, FMP/symbol
+            # failures (retried next cycle), positions with no entry_ts, and the
+            # ledger's outstanding operator items. null when the step did not
+            # run this cycle (never a fabricated "all clear").
+            "paper_corporate_actions": (
+                paper_corporate_actions if isinstance(paper_corporate_actions, dict) else None
+            ),
             "signals": signals,
         }
         # HMM_REGIME_CALIBRATION_ENABLED (passed by the caller from the live
@@ -3862,6 +3871,7 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
         AdvisoryOverlayStep,
         AgenticQueueStep,
         BrokerExecutionStep,
+        PaperCorporateActionsStep,
         RuleShadowStep,
         RuleArmSleeveStep,
         StrategyForwardTestStep,
@@ -3892,8 +3902,11 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
         # AdvisoryOverlayStep and AgenticQueueStep are sync, so the runner
         # bounds them with PIPELINE_STEP_TIMEOUT_SECONDS; AgenticQueueStep is
         # a no-op unless DAEMON_AGENTIC_QUEUE_MODE is shadow/primary (step 5.2).
+        # PaperCorporateActionsStep runs before anything marks or trades the
+        # paper account (splits/dividends, once per ET session).
         steps = [
             AsyncDataFetchStep(),
+            PaperCorporateActionsStep(),
             RunPipelineStep(),
             AdvisoryOverlayStep(),
             AgenticQueueStep(),

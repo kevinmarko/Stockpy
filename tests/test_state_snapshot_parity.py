@@ -933,6 +933,9 @@ ORCHESTRATOR_ONLY_TOP_LEVEL_FIELDS: set[str] = {
     # signals/dynamic_weights.py (plan .claude/dynamic_signal_weights_implementation_plan.md).
     "signal_weights_used",
     "dynamic_signal_weights",
+    # PaperCorporateActionsStep's per-cycle summary + outstanding ledger items
+    # -- execution/paper_corporate_actions.py::snapshot_summary.
+    "paper_corporate_actions",
 }
 
 

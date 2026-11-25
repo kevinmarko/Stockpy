@@ -709,6 +709,18 @@ class Settings(BaseSettings):
             "live defaults since #1249 match no replayed variant, so on it would withhold every BUY."
         ),
     )
+    PAPER_CORPORATE_ACTIONS_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Paper ledger only: once per ET session, before any paper mark or order, apply FMP "
+            "stock splits (qty x ratio, avg / ratio) and cash dividends (long credited, short "
+            "debited, paid on FMP's pay date) to open paper positions held across the ex-date, "
+            "exactly once per symbol/ex-date (paper_corporate_actions). FMP unavailable = nothing "
+            "applied, retried next cycle. Never touches the Robinhood account. Off = raw marks only "
+            "(a split reads as a loss, dividends are never credited). "
+            "docs/known_issues/paper_corporate_actions_2026_11.md"
+        ),
+    )
     PAPER_FILL_MAX_QUOTE_AGE_SECONDS: float = Field(
         default=900.0,
         ge=0.0,

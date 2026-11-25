@@ -169,7 +169,9 @@ reads a gated execution queue the pipeline writes.
   (`docs/RUNBOOK.md` §3.15). Step 5.6 removed the `ORCHESTRATOR_DAEMON_ENABLED` flag: non-dry
   runs from `shared/orchestrator_runner.py::launch_orchestrator` always try the daemon first.
 - **Daemon pipeline steps** (`pipeline/production_steps.py`, assembled in `main_orchestrator.py`):
-  `AsyncDataFetchStep` → `RunPipelineStep` (inner `MacroStep` → `TrendVolatilityStep` →
+  `AsyncDataFetchStep` → `PaperCorporateActionsStep` (FMP splits and cash dividends applied to
+  open paper positions once per ET session, exactly once per symbol/ex-date, before anything marks or
+  trades the paper account: `execution/paper_corporate_actions.py`) → `RunPipelineStep` (inner `MacroStep` → `TrendVolatilityStep` →
   `ProcessingStep` → `ForecastingStep` → `StrategyEvalStep`) → `AdvisoryOverlayStep` (runs
   `engine/advisory.py::evaluate()` per symbol and keeps the `Recommendation`s) → `AgenticQueueStep`
   → `BrokerExecutionStep` (paper orders on the FMP paper ledger only, never when going

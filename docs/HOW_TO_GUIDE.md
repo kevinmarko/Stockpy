@@ -697,6 +697,27 @@ session it happened in. A session shown as "unknown" was not recorded; it is nev
 - The paper account starts at a larger balance, with the sleeve budgets scaled to match; the help panel
   shows the live starting cash and per-sleeve budgets.
 
+### Splits and dividends on paper positions
+
+Once per ET session, before the cycle marks or trades the paper account, the daemon checks FMP for
+stock splits and cash dividends on every symbol the paper account holds (every owner: main pipeline,
+pilot, module and rule-arm sleeves) and applies the ones whose ex-date has come.
+
+- **Splits:** a position held across the ex-date gets qty × ratio and its average price ÷ ratio (a
+  4-for-1 turns 100 shares at $100 into 400 at $25), so its value and P&L don't jump. Shorts adjust the
+  same way. Its entry ATR and any rule-study shadow legs move to the new share basis too.
+- **Dividends:** a long held at the close before the ex-date earns shares × dividend; a short owes it.
+  The amount shows as accrued in equity from the ex-date and moves into cash on FMP's pay date (the
+  ex-date when FMP has none). It counts as that owner's income, not as a trade: no order, no closed
+  trade, nothing toward the track record or Kelly sizing.
+- Each action is applied once, however many cycles or restarts happen. When FMP can't be reached
+  nothing is applied and the next cycle retries. A position bought on or after the ex-date is left alone.
+- Two cases are left for you, logged at ERROR and recorded as skipped: a position with no recorded open
+  time, and a position that traded after a split it missed (its cost can't be split honestly). Options
+  are never adjusted.
+- `PAPER_CORPORATE_ACTIONS_ENABLED` (default on) turns it off. Details:
+  `docs/known_issues/paper_corporate_actions_2026_11.md`.
+
 On the Rule Tests screen, a study that was re-based shows a banner with the re-base instant: arm A is the
 no-caps control, each other arm changes one rule, and legs entered before that instant are excluded from
 the read (their close reason reads "Voided (pre-re-base arm)").

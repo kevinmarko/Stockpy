@@ -5238,6 +5238,56 @@ class AgenticQueueStep(PipelineStep):
         return queue_path
 
 
+class PaperCorporateActionsStep(PipelineStep):
+    """Applies stock splits and cash dividends to the paper
+    ledger (``execution/paper_corporate_actions.py``), right after
+    ``AsyncDataFetchStep``: the first point the cycle knows whether its data is
+    synthetic, and before any step marks or trades the paper account.
+
+    Paper ledger only (never the Robinhood account), so ``ADVISORY_ONLY`` does
+    not gate it; ``PAPER_CORPORATE_ACTIONS_ENABLED`` does. Writes nothing on a
+    synthetic, abandoned or forced-account (dry-run) cycle, and checks
+    ``should_persist(ctx)`` again before every write. Each symbol is fetched
+    from FMP once per ET session; FMP unavailable = nothing applied, retried
+    next cycle. Never raises.
+    """
+    name = "paper_corporate_actions"
+
+    async def run(self, ctx: RunContext) -> None:
+        if not getattr(settings, "PAPER_CORPORATE_ACTIONS_ENABLED", True):
+            return
+        if not should_persist(ctx) or ctx.force_account:
+            telemetry.info("Paper corporate actions skipped: synthetic, abandoned or dry-run cycle.")
+            return
+        try:
+            from data.paper_account_store import PaperAccountStore
+            from execution.paper_corporate_actions import run_paper_corporate_actions
+
+            def _run() -> Any:
+                return run_paper_corporate_actions(
+                    PaperAccountStore(), may_persist=lambda: should_persist(ctx))
+
+            report = await asyncio.to_thread(_run)
+        except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6: never crash the cycle
+            telemetry.error(f"Paper corporate actions failed (nothing applied this cycle): {exc}")
+            return
+        ctx.context_extras["paper_corporate_actions"] = report.to_dict()
+        applied = [s for s in report.splits if s.get("status") == "applied"]
+        booked = [d for d in report.dividends if d.get("status") == "applied"]
+        if applied or booked or report.payments or report.fetch_failed or report.new_attention:
+            telemetry.info(
+                "Paper corporate actions (%s): %d split(s) applied, %d dividend(s) booked, "
+                "%d dividend payment(s), %d fetch/symbol failure(s) (retried next cycle), "
+                "%d new item(s) needing review.",
+                report.session_date, len(applied), len(booked), len(report.payments),
+                len(report.fetch_failed), len(report.new_attention),
+            )
+        if report.attention:
+            telemetry.warning(
+                "Paper corporate actions: %d ledger item(s) need operator review (see "
+                "state_snapshot.json paper_corporate_actions.attention).", len(report.attention))
+
+
 class BrokerExecutionStep(PipelineStep):
     """Executes gated paper orders on the local FMP paper ledger
     (``main_orchestrator._execute_broker_orders``) from the strategy Kelly
@@ -5737,6 +5787,13 @@ class StateSnapshotStep(PipelineStep):
         # used this cycle, so off/shadow snapshots stay byte-identical.
         if ctx.context_extras.get(MODE_USED_KEY) == "primary":
             snapshot_kwargs["recommendations"] = list(ctx.recommendations or [])
+        # PaperCorporateActionsStep's summary (only to a writer that names the
+        # parameter; a stand-in keeps its call shape).
+        if _accepts_kwarg(_write_state_snapshot, "paper_corporate_actions"):
+            from execution.paper_corporate_actions import snapshot_summary
+
+            snapshot_kwargs["paper_corporate_actions"] = snapshot_summary(
+                ctx.context_extras.get("paper_corporate_actions"))
         # Re-checked right before the write (pipeline/cycle_abandon.py): the
         # cycle may have been abandoned while this step was building the payload.
         if is_cycle_abandoned(ctx):
