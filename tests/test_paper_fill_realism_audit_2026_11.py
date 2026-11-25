@@ -221,3 +221,28 @@ class TestMultiLegLimitBoundsFill:
         res, cash_delta = _multi_leg(broker, legs, limit=1.90)
         assert res.status == OrderStatus.REJECTED
         assert cash_delta == 0.0
+
+
+class TestMultiLegNoFabricatedLegPrice:
+    def test_leg_without_a_price_rejects_instead_of_borrowing_the_limit(self):
+        broker = _broker()
+        legs = [{"symbol": _LONG, "side": "buy"}, {"symbol": _SHORT, "side": "sell"}]
+        res, cash_delta = _multi_leg(broker, legs, limit=2.00)
+        # Before the fix: FILLED @ 2.00 from two invented 1.00 legs, cash -201.30.
+        assert res.status == OrderStatus.REJECTED
+        assert "missing price for option leg" in (res.error_message or "").lower()
+        assert cash_delta == 0.0
+
+    def test_one_priced_one_unpriced_leg_rejects(self):
+        broker = _broker()
+        legs = [{"symbol": _LONG, "side": "buy", "price": 3.0}, {"symbol": _SHORT, "side": "sell"}]
+        res, cash_delta = _multi_leg(broker, legs, limit=2.50)
+        assert res.status == OrderStatus.REJECTED
+        assert cash_delta == 0.0
+
+    def test_bid_ask_fields_still_price_a_leg(self):
+        broker = _broker()
+        legs = [{"symbol": _LONG, "side": "buy", "ask": 3.0}, {"symbol": _SHORT, "side": "sell", "bid": 1.0}]
+        res, _ = _multi_leg(broker, legs, limit=2.50)
+        assert res.status == OrderStatus.FILLED
+        assert res.filled_avg_price == pytest.approx(2.00)

@@ -256,10 +256,10 @@ class FMPPaperBroker(BrokerBase):
                     leg_qty = float(intent.qty) * leg_ratio
                     leg_price = float(leg.get("price", leg.get("ask" if leg_side == "buy" else "bid", 0.0)) or 0.0)
 
-                    # If leg price not explicitly given, check for contract data or default limit price
-                    if leg_price <= 0 and intent.limit_price and intent.limit_price > 0:
-                        leg_price = float(intent.limit_price) / max(1, len(intent.legs))
-
+                    # A leg with no real price (price / ask / bid) rejects the
+                    # whole order below. It used to borrow limit_price / n_legs,
+                    # a made-up price (CONSTRAINT #4;
+                    # docs/known_issues/paper_multileg_fabricated_leg_price_2026_11.md).
                     if not (math.isfinite(leg_price) and leg_price > 0):  # NaN passes `<= 0`
                         return self._error_result(
                             client_order_id,
