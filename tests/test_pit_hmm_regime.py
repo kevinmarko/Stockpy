@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from typing import Dict, Optional
+from typing import Any, Dict, List, Optional
 from unittest.mock import patch
 
 import numpy as np
@@ -165,6 +165,74 @@ class TestPointInTime:
             assert np.array_equal(a[c].to_numpy(), b[c].to_numpy(), equal_nan=True), c
         # The mutation was real: something after t changed.
         assert not base.loc[base.index > t, "raw_risk_on"].equals(mutated.loc[mutated.index > t, "raw_risk_on"])
+        # Positive control: the readings are real values that move with their last
+        # input row (not underflowed to exactly 0.0/1.0, where a leaked row would
+        # change nothing and this test could not see it). The default one-session
+        # macro lag makes the feature matrix end at the session BEFORE t (t's own
+        # close is dropped by the join), so change that last row's close and the
+        # reading at t must change. `end=t` stops the walk; fits only (cells=()).
+        assert 0.0 < base.loc[t, "raw_risk_on"] < 1.0
+        prev = spy.index[spy.index.get_loc(t) - 1]
+        assert pd.Timestamp(base.loc[t, "features_as_of"]) == prev
+        spy3 = spy.copy()
+        spy3[prev] = spy3[prev] * 0.9
+        at_t = _build(spy3, macro, start=start, end=t, cells=())
+        assert at_t.index[-1] == t
+        assert at_t.loc[t, "raw_risk_on"] != base.loc[t, "raw_risk_on"]
+
+    @pytest.mark.parametrize("lag", [0, 1, 2])
+    def test_feature_inputs_never_include_rows_after_the_step(self, lag):
+        """Input-side lookahead guard. At the walk step for date ``t`` the feature
+        matrix builder must be handed SPY closes dated <= t (exactly ending at t)
+        and macro dated <= the session ``lag`` sessions back. Recorded at the
+        ``build_feature_matrix`` seam, so it catches any peek of future rows (even
+        one row) whether or not it would have moved a posterior; the perturbation
+        tests above only see a leak that changes a reading. ``fit`` raises, so each
+        step is a ``fit_predict_failed`` no-reading and the walk costs milliseconds.
+
+        This runs the real ``build_pit_hmm_series`` (no ``shared_builds`` memo: a
+        memo hit would skip the seam), uncached, with the two seams patched."""
+        import regime.hmm_regime as hmm
+
+        # 140 sessions are enough: every walk step is checked and fit never runs.
+        spy, macro = _data(n=140)
+        real_bfm = hmm.build_feature_matrix
+        calls: List[Dict[str, Any]] = []
+
+        def recording_bfm(spy_price_df, *args, **kwargs):
+            macro_max = {}
+            for i, s in enumerate(args):
+                if isinstance(s, pd.Series):
+                    macro_max[f"arg{i}"] = s.index.max() if len(s) else None
+            for name, s in kwargs.items():
+                if isinstance(s, pd.Series):
+                    macro_max[name] = s.index.max() if len(s) else None
+            calls.append({"close_max": spy_price_df.index.max(), "macro_max": macro_max})
+            return real_bfm(spy_price_df, *args, **kwargs)
+
+        with patch.object(hmm, "build_feature_matrix", recording_bfm), \
+                patch.object(HMMRegimeDetector, "fit", side_effect=RuntimeError("no fit needed")) as fit:
+            f = _build(spy, macro, cells=(), config=_config(macro_lag_sessions=lag))
+        assert fit.called  # the patched seam was the one the walk used
+        assert (f["status"].str.startswith("fit_predict_failed")
+                | f["status"].eq("insufficient_feature_rows")).all()
+        # one feature-matrix call per walked session, in order
+        assert len(calls) == len(spy.index) == len(f)
+        saw_macro = checked_equal = 0
+        for pos, (t, call) in enumerate(zip(spy.index, calls)):
+            assert call["close_max"] == t, (t, call["close_max"])
+            for name, mx in call["macro_max"].items():
+                if mx is None:  # no macro row old enough yet (pos < lag)
+                    assert pos < lag
+                    continue
+                saw_macro += 1
+                limit = spy.index[pos - lag]
+                assert mx <= limit, (t, name, mx, limit)
+                checked_equal += int(mx == limit)
+        # Not vacuous: macro was seen on most steps, and (the synthetic macro has a
+        # row for every session) the cut is exactly the lagged session.
+        assert saw_macro >= 2 * (len(spy.index) - lag)
+        assert checked_equal == saw_macro
 
     def test_truncated_input_reproduces_the_prefix(self, shared_builds):
         spy, macro = _data()
@@ -245,6 +313,12 @@ class TestRefitCadence:
         cfg = _config()
         f = _build(spy, macro, config=cfg)
         first = f.index[f["status"] == "ok"][0]
+        # Scope: the first reading's calibrated risk-on is exactly 0.0 by
+        # construction (see test_calibrated_cells_use_the_config_transition_floor),
+        # so this test cannot see a temperature, smoothing or floor mistake in the
+        # calibrated columns; it pins the raw reading, the feature window and the
+        # macro lag at the first fit. test_every_refit_is_cold_and_matches_a_fresh_detector
+        # (later refits, every calibrated column) covers temperature/smoothing.
         win = spy[(spy.index >= first - pd.Timedelta(days=cfg.window_calendar_days)) & (spy.index <= first)]
         # Default FRED lag: macro dated <= the previous SPY session.
         prev = spy.index[spy.index.get_loc(first) - cfg.macro_lag_sessions]
@@ -323,6 +397,9 @@ class TestRefitCadence:
         # refit must equal a fresh detector fitted on that date's window alone.
         # (The default 260-session series, shared with the other tests: it has 28
         # refits, the check only needs > 5 and compares refits 1-3 and the last.)
+        # Every calibrated column of both cells (not only risk_on: a swapped
+        # p_bull/p_bear or a wrong label would leave risk_on intact) is compared,
+        # and so is one NON-refit date read through the first compared refit's fit.
         spy, macro = _data()
         cfg = _config()
         assert cfg.warm_start_refits is False
@@ -330,19 +407,58 @@ class TestRefitCadence:
         ok = f[f["status"] == "ok"]
         refit_dates = ok.index[ok["refit"].astype(bool)]
         assert len(refit_dates) > 5
+        compared: List[pd.Timestamp] = []
+        non_refit_checked = 0
+
+        def check_cell_columns(d, feats, det):
+            for t_, k_ in CELLS:
+                cal = det.calibrated_regime(feats, temperature=t_, smoothing_sessions=k_, sideways_weight=0.5,
+                                            transition_floor=cfg.transition_floor)
+                ro = cal["calibrated_risk_on_probability"]
+                for fld, want in (("risk_on", ro), ("risk_score", cal.get("risk_score")),
+                                  ("p_bear", cal.get("p_bear")), ("p_bull", cal.get("p_bull")),
+                                  ("p_sideways", cal.get("p_sideways"))):
+                    got = f.loc[d, pit.cal_column(t_, k_, fld)]
+                    assert (np.isnan(got) if want is None else got == want), (d, t_, k_, fld, got, want)
+                got_label = f.loc[d, pit.cal_column(t_, k_, "label")]
+                want_label = cal.get("regime_state_label") if ro is not None else None
+                assert (got_label is None) if want_label is None else got_label == want_label, (d, t_, k_)
+                got_amb = f.loc[d, pit.cal_column(t_, k_, "ambiguous")]
+                assert bool(got_amb) == bool(cal.get("labels_ambiguous")), (d, t_, k_)
+
         for t in list(refit_dates[1:4]) + [refit_dates[-1]]:
             feats = self._window_features(spy, macro, cfg, t)
             det = HMMRegimeDetector(n_states=cfg.n_states, retrain_freq_days=cfg.retrain_freq_days,
                                     random_state=cfg.random_state, covariance_type=cfg.covariance_type,
                                     n_iter=cfg.n_iter, tol=cfg.tol, n_inits=cfg.n_inits)
             det.fit(feats)
-            assert f.loc[t, "raw_risk_on"] == det.predict_proba(feats)["risk_on_probability"]
+            raw = det.predict_proba(feats)
+            assert f.loc[t, "raw_risk_on"] == raw["risk_on_probability"]
+            assert f.loc[t, "raw_label"] == raw["regime_state_label"]
             assert f.loc[t, "fit_id"] == det.fit_id()
-            for t_, k_ in CELLS:
-                cal = det.calibrated_regime(feats, temperature=t_, smoothing_sessions=k_, sideways_weight=0.5)
-                got = f.loc[t, pit.cal_column(t_, k_, "risk_on")]
-                want = cal["calibrated_risk_on_probability"]
-                assert (np.isnan(got) if want is None else got == want)
+            check_cell_columns(t, feats, det)
+            compared.append(t)
+            # A non-refit date on this fit: the replay keeps the fit (the retrain
+            # gate holds) and reads the NEW window through it, so a fresh detector
+            # fitted on t's window and read on that later window must agree.
+            later = ok.index[(ok.index > t) & ~ok["refit"].astype(bool).to_numpy()
+                             & (ok["fit_date"] == f.loc[t, "fit_date"]).to_numpy()]
+            if non_refit_checked == 0 and len(later):
+                d = later[min(2, len(later) - 1)]
+                assert not bool(f.loc[d, "refit"]) and f.loc[d, "fit_id"] == det.fit_id()
+                feats_d = self._window_features(spy, macro, cfg, d)
+                assert f.loc[d, "raw_risk_on"] == det.predict_proba(feats_d)["risk_on_probability"]
+                check_cell_columns(d, feats_d, det)
+                compared.append(d)
+                non_refit_checked += 1
+        assert non_refit_checked == 1
+        # Not saturated: some compared posterior column holds a value strictly
+        # between 0 and 1, so the comparisons above can see a temperature,
+        # smoothing or label mistake (all-0/1 posteriors agree under any of them).
+        posterior_cols = [pit.cal_column(t_, k_, fld) for t_, k_ in CELLS
+                          for fld in ("risk_on", "risk_score", "p_bear", "p_bull", "p_sideways")]
+        interior = f.loc[compared, posterior_cols]
+        assert ((interior > 0) & (interior < 1)).any().any()
 
     def test_warm_start_refits_flag_keeps_the_single_warm_chain(self):
         spy, macro = _data()
@@ -555,6 +671,20 @@ class TestEnsemble:
         ens = pit.build_pit_hmm_ensemble_series(spy, macro, cells=CELLS, config=cfg, cache=False, start=start)
         frames = [_build(spy, macro, config=_config(random_state=s), start=start) for s in (42, 7, 9)]
         t_, k_ = CELLS[1]
+
+        def col(fld):
+            return pit.cal_column(t_, k_, fld)
+
+        def same(got, want):
+            if want is None:
+                return got is None or pd.isna(got)
+            return got == pytest.approx(want, abs=1e-12)
+
+        # A p_bull/p_bear swap in the combine leaves risk_on (1 - risk_score) intact,
+        # so the two must differ somewhere for the per-column checks below to see it.
+        assert (ens[col("p_bull")] - ens[col("p_bear")]).abs().max() > 1e-6
+        assert (ens[col("members_used")] > 0).any()
+        n_read = 0
         for d in ens.index[::7]:
             readings = []
             for s, f in zip((42, 7, 9), frames):
@@ -562,20 +692,24 @@ class TestEnsemble:
                 if r["status"] != "ok":
                     readings.append({"seed": s, "window_days": 200, "calibration": None, "excluded_reason": r["status"]})
                     continue
-                ro = r[pit.cal_column(t_, k_, "risk_on")]
+                ro = r[col("risk_on")]
                 readings.append({"seed": s, "window_days": 200, "excluded_reason": None, "calibration": {
                     "calibrated_risk_on_probability": None if pd.isna(ro) else float(ro),
-                    "p_bull": r[pit.cal_column(t_, k_, "p_bull")], "p_sideways": r[pit.cal_column(t_, k_, "p_sideways")],
-                    "p_bear": r[pit.cal_column(t_, k_, "p_bear")],
-                    "labels_ambiguous": bool(r[pit.cal_column(t_, k_, "ambiguous")]),
-                    "regime_state_label": r[pit.cal_column(t_, k_, "label")], "sideways_weight": 0.5,
+                    "p_bull": r[col("p_bull")], "p_sideways": r[col("p_sideways")],
+                    "p_bear": r[col("p_bear")],
+                    "labels_ambiguous": bool(r[col("ambiguous")]),
+                    "regime_state_label": r[col("label")], "sideways_weight": 0.5,
                     "as_of": r["features_as_of"]}})
-            want = combine_calibrated(readings)["calibrated_risk_on_probability"]
-            got = ens.loc[d, pit.cal_column(t_, k_, "risk_on")]
-            if want is None:
-                assert pd.isna(got)
-            else:
-                assert got == pytest.approx(want, abs=1e-12)
+            comb = combine_calibrated(readings)
+            for fld, want in (("risk_on", comb["calibrated_risk_on_probability"]), ("risk_score", comb["risk_score"]),
+                              ("p_bull", comb["p_bull"]), ("p_sideways", comb["p_sideways"]),
+                              ("p_bear", comb["p_bear"])):
+                assert same(ens.loc[d, col(fld)], want), (d, fld, ens.loc[d, col(fld)], want)
+            assert same(ens.loc[d, col("label")], comb["regime_state_label"]), d
+            assert bool(ens.loc[d, col("ambiguous")]) == bool(comb["labels_ambiguous"]), d
+            assert ens.loc[d, col("members_used")] == comb["members_used"], d
+            n_read += int(comb["members_used"] > 0)
+        assert n_read >= 3  # real combined readings were compared, not only refusals
 
     def test_mutating_after_t_leaves_ensemble_readings_up_to_t_bit_identical(self):
         spy, macro = _data()
