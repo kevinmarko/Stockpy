@@ -69,6 +69,7 @@ dependency upgrade re-introduced the old call signature.
 | Insufficient price history (< 20 bars) | GARCH estimator returns NaN → no GARCH penalty applied. Module does not fabricate a score. |
 | `garch_vol` between 0.25 and 0.40 | No penalty applied — the 0.40 threshold is intentionally conservative to avoid false positives on legitimately volatile growth stocks. |
 | RS-MACD fed as `edge_ratio` (live queue) | Fixed 2026-11-17 (scoring-parity Phase 1, reason F): `engine/advisory.py` passed the RS-MACD slope as `edge_ratio`. It scored nothing only because RS-MACD was NaN without SPY; once SPY was wired in (reason E) it would have scored ±15 from a number that is not an Edge Ratio. The advisory path no longer takes `edge_ratio` from technicals; since 2026-11-22 it scores the realized Edge Ratio below, the same value as the pipeline. See [`docs/known_issues/scoring_path_divergence_live_queue_2026_11.md`](../known_issues/scoring_path_divergence_live_queue_2026_11.md). |
+| Neither input usable (2026-11-25) | No usable edge ratio (NaN or <= 0, the module's own test) and no GARCH vol: explanation `EDGE_GARCH_NOT_REPORTED_EXPLANATION`, score 0.0 as before on both scoring paths; one usable input stays silent. `is_missing_input` reads the line so the placeholder never enters the IC panel or the module sleeves ([`ic_panel_placeholder_scores_2026_11.md`](../known_issues/ic_panel_placeholder_scores_2026_11.md)). |
 
 ---
 

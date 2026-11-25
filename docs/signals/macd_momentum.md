@@ -68,6 +68,7 @@ intentional and validated by the strategy harness.
 | MACD or Aroon Oscillator missing on the paper pipeline (`StrategyEvalStep`) | Fixed 2026-11-17 (scoring-parity Phase 2, reason A): the vectorized input builder filled missing MACD line/signal AND the Aroon Oscillator with 0.0, so `0.0 > 0.0` is False scored "-15 MACD Bearish Crossover" (and the 0.0 oscillator gated MACD scoring on). Both now stay NaN on both scoring paths, so the two rows above apply as documented. |
 | Whipsaw in trending market | MACD may flip between bullish/bearish multiple times. Each flip is scored independently. Over a week of whipsaws, the aggregate contribution averages toward 0. |
 | High-VIX day during trending regime | Aroon Oscillator may still show trend direction even if VIX spikes. The `macro_regime` module handles the VIX penalty independently. |
+| No input to score (2026-11-25) | `aroon_osc` missing: explanation `AROON_NOT_REPORTED_EXPLANATION` ("0pts: MACD not scored (Aroon Oscillator not reported)"); MACD line or signal missing: `MACD_NOT_REPORTED_EXPLANATION`. Score unchanged (0.0) on both scoring paths. `is_missing_input` reads these lines so the 0.0 never enters the IC panel or the module sleeves ([`ic_panel_placeholder_scores_2026_11.md`](../known_issues/ic_panel_placeholder_scores_2026_11.md)). |
 
 ---
 
