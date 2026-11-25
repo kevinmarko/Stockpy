@@ -345,12 +345,14 @@ class SymbolRatingStore:
                     grouped_rows[symbol].append((tier, is_held, held_known))
 
                 excluded: "set[str]" = set()
+                unknown_holding = 0
                 for symbol, rows in grouped_rows.items():
                     if not rows:
                         continue
                     if rows[0][1]:
                         continue  # currently held -- never excluded, see rating.symbol_rating.should_exclude
                     if rows[0][2] is not None and not rows[0][2]:
+                        unknown_holding += 1
                         continue  # holding unknown (held_known=False) -- fail open, keep tracking
                     consecutive = 0
                     for tier, _is_held, _held_known in rows:
@@ -359,6 +361,12 @@ class SymbolRatingStore:
                         consecutive += 1
                     if consecutive >= threshold_cycles:
                         excluded.add(symbol)
+                if unknown_holding:
+                    # One line per call: a long Robinhood outage silently
+                    # disabling auto-drop must be visible in the logs.
+                    logger.warning(
+                        "auto-drop: %d symbol(s) skipped, holding unknown", unknown_holding,
+                    )
                 return excluded
             finally:
                 session.close()

@@ -15,20 +15,36 @@ from numeric_utils import safe_float as _safe_float_or_none  # noqa: F401 -- re-
 from settings import settings
 
 
-def _rating_consecutive_cycles(symbol: str) -> Optional[int]:
-    """Best-effort read of ``rating.symbol_rating_store.SymbolRatingStore
-    .get_consecutive_bad_cycles`` for *symbol*. ``None`` (never a fabricated
-    0) on any failure -- CONSTRAINT #6, mirrors this module's own
-    swallow-all-errors contract; a snapshot write must never fail on it."""
+def _build_rating_store():
+    """One read-only ``SymbolRatingStore`` for a whole snapshot write (each
+    construction probes the table's columns, so a per-symbol store is wasted
+    work). ``None`` on any failure -- the helpers then fall back to building
+    their own, which degrades exactly as before (CONSTRAINT #6)."""
     try:
         from rating.symbol_rating_store import SymbolRatingStore
 
-        return SymbolRatingStore(readonly=True).get_consecutive_bad_cycles(symbol)
+        return SymbolRatingStore(readonly=True)
     except Exception:
         return None
 
 
-def _rating_is_excluded(symbol: str, *, is_held: Optional[bool]) -> bool:
+def _rating_consecutive_cycles(symbol: str, *, store=None) -> Optional[int]:
+    """Best-effort read of ``rating.symbol_rating_store.SymbolRatingStore
+    .get_consecutive_bad_cycles`` for *symbol*. ``None`` (never a fabricated
+    0) on any failure -- CONSTRAINT #6, mirrors this module's own
+    swallow-all-errors contract; a snapshot write must never fail on it.
+    Pass ``store`` (from ``_build_rating_store``) to reuse one store."""
+    try:
+        if store is None:
+            from rating.symbol_rating_store import SymbolRatingStore
+
+            store = SymbolRatingStore(readonly=True)
+        return store.get_consecutive_bad_cycles(symbol)
+    except Exception:
+        return None
+
+
+def _rating_is_excluded(symbol: str, *, is_held: Optional[bool], store=None) -> bool:
     """Diagnostic-only: would this symbol currently be dropped by
     ``settings.SYMBOL_RATING_AUTO_DROP_ENABLED`` (regardless of whether that
     flag is actually on)? A held symbol is never excluded (see
@@ -41,7 +57,7 @@ def _rating_is_excluded(symbol: str, *, is_held: Optional[bool]) -> bool:
     never fabricates an exclusion."""
     if is_held is None or is_held:
         return False
-    cycles = _rating_consecutive_cycles(symbol)
+    cycles = _rating_consecutive_cycles(symbol, store=store)
     if cycles is None:
         return False
     return cycles >= settings.SYMBOL_RATING_DROP_THRESHOLD_CYCLES
