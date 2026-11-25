@@ -75,15 +75,48 @@ Candidate indexes tried on the copy (outputs of all 602 per-symbol calls compare
 |---|---|---|---|---|---|---|
 | none (today) | — | 453 MB | 46.4 | 36.4 | 34.1 | |
 | `(symbol, horizon_days, forecast_ts)` full | 1.85 s | +~150 MB | — | 32.4 | 27.6 | rejected: +33 % DB size for ~15 % on two reads |
-| `(symbol, horizon_days, forecast_ts) WHERE actual_price IS NULL` | 0.89 s | small (182k rows) | 22.5 | — | — | **taken** (see §3) |
+| `(symbol, horizon_days, forecast_ts) WHERE actual_price IS NULL` | 0.89 s | 64 MB | 22.5 | — | — | superseded by the slimmer one below |
+| `(symbol, horizon_days) WHERE actual_price IS NULL` | 1.35 s | **19.7 MB** | 18.8 | — | — | **taken** (§3.1) |
 
-With the indexes the content of every result was identical; only `plan_actuals`'
-row order changed (it relied on the implicit index order), so the fix sorts the
-candidates back into that exact order.
+The pending backlog is bigger than the tracked universe suggests: **1,332,616 of
+2,507,910 rows are pending** across 1,000 symbols (1.13 M of them from 2026-08, from
+symbols no longer in the universe); 182,732 belong to the 86 currently-forecast
+symbols. With the indexes the content of every result was identical; only
+`plan_actuals`' row order changed (it relied on the implicit index order), so the fix
+sorts the candidates back into that exact order.
 
 ## 3. Changes made
 
-(filled in per commit below)
+### 3.1 Partial pending-row index for `ForecastTracker.plan_actuals`
+
+`forecasting/forecast_tracker.py`: `_PENDING_INDEX_DDL`
+(`idx_fe_pending_symbol_horizon ON forecast_errors (symbol, horizon_days) WHERE
+actual_price IS NULL`), created by `_ensure_table` (`IF NOT EXISTS`; one-time ~1.4 s
+build on the live-sized ledger at the first non-readonly tracker construction).
+`plan_actuals` sorts its candidates by `(model_name, horizon_days, forecast_ts, id)`,
+the order the general index always returned them in.
+
+Equivalence, on the copy of the live ledger (86 symbols, h = 10/30/60/90, as_of
+2026-11-25 20:00 UTC): all 602 per-symbol results of `plan_actuals`,
+`naive_gate_stats`, `mc_band_calibration` and `get_skill_weights` are **identical,
+order-strict, exact floats** (pickles byte-identical) between old code/no index and
+new code/index. Tests: `tests/test_forecast_tracker.py::TestPendingRowIndex` (plan
+identical incl. dict order, with and without `check_scale`; ledger after
+`update_actuals` identical row-for-row; the order test fails if the sort is removed,
+checked by mutation).
+
+Benchmark, the `plan_actuals` candidate query over the 86 symbols (this SQL runs
+under the tracker's shared lock, the forecasting step's critical path):
+
+| | SQLite VM instructions (×1000, 3 reps) | best-of-3 wall |
+|---|---|---|
+| before | 40,893 | 931 ms |
+| after | 8,284 (4.9× fewer) | 154 ms (6×) |
+
+Whole `plan_actuals` per symbol (incl. Python planning): 46–49 ms → 17–19 ms on
+repeat runs (noisy, page-cache dependent). Expected effect on the daemon: ~0.8 s less
+lock-held time per cycle single-threaded, more under the step's GIL contention. Not
+measured on the live daemon in this run.
 
 ## 4. Operator items / not done
 
