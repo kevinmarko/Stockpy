@@ -6,6 +6,7 @@ import type {
   RuleStudiesResponse,
   RuleStudy,
   RuleStudyDetailResponse,
+  RuleStudyGuardBlocked,
   RuleStudyPromotionRow,
   RuleStudyPromotionsResponse,
   RuleStudyRollbackResult,
@@ -734,6 +735,8 @@ function ArmTable({ study: s, detail }: { study: ReadableStudy; detail: RuleStud
   const frozen = s.read_state === "frozen";
   const results = s.frozen_read?.results ?? null;
   const isEntry = s.kind === "entry";
+  // F3 disclosure: an exit study's progress carries the key (null when the legs are unreadable).
+  const showGuard = !isEntry && pr.guard_blocked_per_arm !== undefined;
   const reason = s.read_state === "data_unavailable" && s.read_state_detail ? s.read_state_detail : "progress unreadable";
   const cell = (v: number | null | undefined) => (v == null ? unavailable(pr.legs_per_arm == null ? reason : null) : String(v));
   return (
@@ -748,6 +751,11 @@ function ArmTable({ study: s, detail }: { study: ReadableStudy; detail: RuleStud
             <th className="num">Lost</th>
             <th className="num">{isEntry ? "Divergent weeks" : "Divergent pairs"}</th>
             <th className="num">Lost share</th>
+            {showGuard && (
+              <th className="num" title={GUARD_TITLE}>
+                Guard-blocked
+              </th>
+            )}
             <th style={{ textAlign: "left" }}>Result</th>
           </tr>
         </thead>
@@ -781,6 +789,11 @@ function ArmTable({ study: s, detail }: { study: ReadableStudy; detail: RuleStud
                 <td className="num" title={share == null ? "no legs yet, so unmeasured" : undefined}>
                   {share == null ? "unavailable" : pctOrUnavailable(share, 1)}
                 </td>
+                {showGuard && (
+                  <td className="num" data-testid={`rule-tests-guard-${s.study_id}-${arm}`}>
+                    {guardCell(pr.guard_blocked_per_arm, arm, isControl, reason)}
+                  </td>
+                )}
                 <td>
                   {isControl ? (
                     <span style={{ color: theme.textMuted }}>baseline</span>
@@ -797,8 +810,31 @@ function ArmTable({ study: s, detail }: { study: ReadableStudy; detail: RuleStud
           })}
         </tbody>
       </Table>
+      {showGuard && (
+        <div style={{ fontSize: "var(--t-caption)", color: theme.textMuted, marginTop: "var(--s-1)" }}>
+          Guard-blocked: legs whose ATR stop the bad-price guard held because the price was below half the entry
+          price. They are not stop hits and are not dropped: they stay in the comparison with their real later
+          outcome, as the live position does. Shown as legs (cohort pairs touched) for each treatment arm.
+        </div>
+      )}
     </div>
   );
+}
+
+const GUARD_TITLE =
+  "Legs whose ATR stop the >50% bad-price guard blocked at least once. Disclosure only: they stay in the read with their real outcome.";
+
+/** "legs" for the control, "legs (cohort pairs)" for a treatment arm; unavailable (never 0) when unreadable. */
+function guardCell(
+  g: Record<string, RuleStudyGuardBlocked> | null | undefined,
+  arm: string,
+  isControl: boolean,
+  reason: string,
+): string {
+  if (g == null) return unavailable(reason);
+  const row = g[arm];
+  if (row == null) return unavailable("not reported for this arm");
+  return isControl || row.cohort_pairs == null ? String(row.legs) : `${row.legs} (${row.cohort_pairs})`;
 }
 
 // ---- Arms -------------------------------------------------------------------

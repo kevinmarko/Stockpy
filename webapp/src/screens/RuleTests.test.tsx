@@ -492,6 +492,52 @@ describe("RuleTests polling, S1 prefetch, unknown id, entries paging", () => {
   });
 });
 
+describe("RuleTests guard-blocked disclosure (backlog F3)", () => {
+  it("S2 shows guard-blocked legs per arm: control as legs, treatment as legs (cohort pairs)", async () => {
+    renderAt();
+    expect(await screen.findByTestId("rule-tests-guard-s2_atr_stop-A")).toHaveTextContent(/^0$/);
+    expect(screen.getByTestId("rule-tests-guard-s2_atr_stop-B")).toHaveTextContent(/^0 \(0\)$/);
+    expect(screen.getByTestId("rule-tests-guard-s2_atr_stop-C")).toHaveTextContent(/^1 \(1\)$/);
+    expect(screen.getByTestId("rule-tests-arms-s2_atr_stop")).toHaveTextContent("Guard-blocked");
+  });
+
+  it("an entry study (S3) has no guard-blocked column", async () => {
+    renderAt("/strategies/rule-tests?study=s3_entry_rules");
+    const table = await screen.findByTestId("rule-tests-arms-s3_entry_rules");
+    expect(table).not.toHaveTextContent("Guard-blocked");
+    expect(screen.queryByTestId("rule-tests-guard-s3_entry_rules-A")).not.toBeInTheDocument();
+  });
+
+  it("unreadable legs show unavailable, never 0", async () => {
+    const lab = MOCK_RULE_STUDIES.lab;
+    vi.spyOn(api, "getRuleStudies").mockResolvedValue({
+      ...lab,
+      studies: lab.studies.map((st) =>
+        st.study_id === "s2_atr_stop" && st.progress ? { ...st, progress: { ...st.progress, guard_blocked_per_arm: null } } : st
+      ),
+    });
+    renderAt();
+    const cell = await screen.findByTestId("rule-tests-guard-s2_atr_stop-C");
+    expect(cell).toHaveTextContent(/unavailable/);
+    expect(cell).not.toHaveTextContent(/^0/);
+  });
+
+  it("an older backend without the field shows no column", async () => {
+    const lab = MOCK_RULE_STUDIES.lab;
+    vi.spyOn(api, "getRuleStudies").mockResolvedValue({
+      ...lab,
+      studies: lab.studies.map((st) => {
+        if (!st.progress) return st;
+        const { guard_blocked_per_arm: _drop, ...rest } = st.progress;
+        return { ...st, progress: rest };
+      }),
+    });
+    renderAt();
+    const table = await screen.findByTestId("rule-tests-arms-s2_atr_stop");
+    expect(table).not.toHaveTextContent("Guard-blocked");
+  });
+});
+
 describe("estimatePace", () => {
   const exit = (MOCK_RULE_STUDIES.lab.studies as RuleStudy[]).find((s) => s.study_id === "s2_atr_stop") as ReadableStudy;
   const entry = (MOCK_RULE_STUDIES.lab.studies as RuleStudy[]).find((s) => s.study_id === "s3_entry_rules") as ReadableStudy;

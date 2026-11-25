@@ -26,6 +26,18 @@ from pipeline.production_steps import (
 from tests.test_production_steps_fund_dtos_dead_letter import VALID_INFO, _make_ctx, _ohlcv
 
 
+def _real_telemetry():
+    """The logger ``ps.telemetry`` forwards to. Patch THIS, never the proxy:
+    ``monkeypatch.setattr(ps.telemetry, "info", ...)`` reads the attribute
+    through ``TelemetryProxy.__getattr__`` and, on undo, writes that bound
+    method back as an instance attribute of the proxy. The proxy then stops
+    forwarding ``info`` for the rest of the worker, and a later test that
+    patches ``main_orchestrator.telemetry.info``
+    (``test_production_steps_input_coverage.py``) sees nothing."""
+    import main_orchestrator
+    return main_orchestrator.telemetry
+
+
 def _inputs():
     tech_raw = {
         "AAA": _ohlcv(300, 1),
@@ -83,7 +95,7 @@ class TestProcessingPhaseTimer:
 
     def test_logs_one_line_with_every_phase(self, monkeypatch):
         seen = []
-        monkeypatch.setattr(ps.telemetry, "info",
+        monkeypatch.setattr(_real_telemetry(), "info",
                             lambda msg, *a, **k: seen.append(msg % a if a else msg))
         tech_raw, fund_raw = _inputs()
         ctx = _make_ctx(fund_raw, tech_raw)
@@ -100,7 +112,7 @@ class TestProcessingPhaseTimer:
         def _boom(msg, *a, **k):
             if str(msg).startswith("Processing phases"):
                 raise RuntimeError("log sink down")
-        monkeypatch.setattr(ps.telemetry, "info", _boom)
+        monkeypatch.setattr(_real_telemetry(), "info", _boom)
         tech_raw, fund_raw = _inputs()
         ctx = _make_ctx(fund_raw, tech_raw)
         ctx.symbols = ["AAA", "BBB"]
@@ -128,7 +140,7 @@ class TestPhaseClock:
 
     def test_log_formats_missing_phases_as_zero(self, monkeypatch):
         seen = []
-        monkeypatch.setattr(ps.telemetry, "info",
+        monkeypatch.setattr(_real_telemetry(), "info",
                             lambda msg, *a, **k: seen.append(msg % a))
         _PhaseClock().log(1.5, 2, 1)  # nothing timed: still one well-formed line
         assert seen == [

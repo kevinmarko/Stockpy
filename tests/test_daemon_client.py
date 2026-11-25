@@ -1,4 +1,4 @@
-"""Fully offline unit tests for gui/daemon_client.py.
+"""Fully offline unit tests for shared/daemon_client.py.
 
 Every test monkeypatches ``urllib.request.urlopen`` (patched at
 ``shared.daemon_client.urllib.request.urlopen`` since the module imports

@@ -260,6 +260,12 @@ Code and contract: `docs/architecture/validation-and-signals.md` ("Dynamic signa
 
 ---
 
+## Weight versus influence (`scripts/signal_influence_report.py`)
+
+A module's weight in `SIGNAL_WEIGHTS` is only a multiplier. What a module does to the composite depends on how much its raw score *varies across symbols within a session* (its ranking influence: `|weight| x sd`) and on its *average level* (a constant shift, `weight x mean`, which moves how many names clear a buy threshold without re-ranking any of them). A module with a large weight but a near-constant or always-0 score therefore has almost no ranking influence; a never-positive module is a pure penalty on every name. Run `python scripts/signal_influence_report.py --by-session` (read-only, from `signal_module_scores_daily`) to see nominal weight share, influence share, share of composite variance, % zero / missing / positive and the level shift side by side. Caveats: flat `SIGNAL_WEIGHTS` are used (regime and dynamic weights are not stored in the panel) and the composite is `sum(weight x raw)` without the aggregator'"'"'s 50 base, clamp, gates or coverage floor. Two spreads are shown: `sd` (within-session sd where the module is present) and `sd0` (the same with a missing score counted as 0, which is what the composite sees). `sd0` drives influence (`|weight| x sd0`), and the variance share is always the covariance decomposition `cov(w x raw_filled, C) / var(C)` on that same zero-filled contribution, so shares sum to 100%. A module that is constant where present but missing elsewhere therefore gets its real share (the present/missing split itself ranks names; note `constant where present: influence comes from missingness`). Only a module whose zero-filled series has no within-session variance (`sd0 < 1e-12`) reports share 0 and reason `constant`; one that cannot be measured is NaN.
+
+---
+
 ## Related non-module docs
 
 These docs live in this directory because they're closely related to signal
