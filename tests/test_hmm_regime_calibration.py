@@ -853,9 +853,11 @@ class TestSettings:
     ])
     def test_validators_reject_out_of_range(self, key, bad):
         from pydantic import ValidationError
-        from settings import Settings
+        from settings import Settings, settings
+        # settings.model_copy(), not Settings.model_construct(): see
+        # tests/test_no_bare_settings_model_construct_in_tests.py.
         with pytest.raises(ValidationError):
-            Settings.__pydantic_validator__.validate_assignment(Settings.model_construct(), key, bad)
+            Settings.__pydantic_validator__.validate_assignment(settings.model_copy(), key, bad)
 
     def test_master_flag_is_dangerous_and_gui_writable(self):
         from settings_keysets import DANGEROUS_KEYS
@@ -1078,9 +1080,9 @@ class TestEnsembleSettings:
     def test_invalid_ensemble_is_refused(self, field, value):
         from pydantic import ValidationError
 
-        from settings import Settings
+        from settings import Settings, settings
         with pytest.raises(ValidationError):
-            Settings.__pydantic_validator__.validate_assignment(Settings.model_construct(), field, value)
+            Settings.__pydantic_validator__.validate_assignment(settings.model_copy(), field, value)
 
     def test_shipped_default_is_three_seeds_by_two_windows(self):
         from settings import Settings

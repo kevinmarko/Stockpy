@@ -503,11 +503,13 @@ class TestStaticTtlSetting:
     def test_negative_static_ttl_is_rejected(self):
         from pydantic import ValidationError
 
-        from settings import Settings
+        from settings import Settings, settings
 
+        # settings.model_copy(), not Settings.model_construct(): see
+        # tests/test_no_bare_settings_model_construct_in_tests.py.
         with pytest.raises(ValidationError):
             Settings.__pydantic_validator__.validate_assignment(
-                Settings.model_construct(), "FUNDAMENTALS_STATIC_TTL_SECONDS", -5
+                settings.model_copy(), "FUNDAMENTALS_STATIC_TTL_SECONDS", -5
             )
 
     def test_zero_static_ttl_disables_the_cache(self, provider, fmp_calls, clock, monkeypatch):
