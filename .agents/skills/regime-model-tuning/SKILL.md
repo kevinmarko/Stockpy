@@ -41,17 +41,26 @@ design.
 
 ## 1. The HMM regime detector (`regime/hmm_regime.py`)
 
-`HMMRegimeDetector(n_states=3, retrain_freq_days=7, random_state=42)` — a
-3-state Gaussian HMM (Hamilton 1989 regime-switching), constructed fresh
-every cycle by `MacroEngine.__init__` with `n_states=settings.HMM_N_STATES`
-(default `3`) and `retrain_freq_days=settings.HMM_RETRAIN_FREQ_DAYS`
-(default `7`).
+`HMMRegimeDetector(n_states=3, retrain_freq_days=7, random_state=42,
+covariance_type="diag", n_iter=150, tol=1e-4, n_inits=1)` — a
+3-state Gaussian HMM (Hamilton 1989 regime-switching), constructed in
+`MacroEngine.__init__` (the daemon keeps the engine, and so the fit, warm
+between cycles) from `settings.HMM_N_STATES` (default `3`),
+`HMM_RETRAIN_FREQ_DAYS` (`7`), `HMM_COVARIANCE_TYPE` (`diag`), `HMM_N_ITER`
+(`150`), `HMM_TOL` and `HMM_N_INITS`. With `HMM_REGIME_CALIBRATION_ENABLED`
+(default on) the risk-on value every consumer reads is not this single fit but
+the calibrated measure averaged over a fit ensemble — see "The calibrated
+measure" below.
 
 **Public surface, in call order:**
 
-1. `build_feature_matrix(spy_price_df, vix_series, yield_curve_series)` —
-   builds the 4-column feature frame: `spy_return`, `realized_vol_20d`
-   (20-day rolling std, annualized ×√252), `vix_level`, `yield_curve_spread`.
+1. `build_feature_matrix(spy_price_df, vix_series, yield_curve_series,
+   credit_spread_series=None, ...)` — builds the feature frame: `spy_return`,
+   `realized_vol_20d` (20-day rolling std, annualized ×√252), `vix_level`,
+   `yield_curve_spread`, plus `credit_spread` while
+   `HMM_CREDIT_SPREAD_FEATURE_ENABLED` (default on; the series is
+   `HMM_CREDIT_SPREAD_SERIES`, default `BAA10Y`), and optionally the T10YIE
+   inflation and 20D-60D vol-term-spread columns (both default off).
    Rows with any NaN are dropped, never fabricated. Indices are normalized
    (tz stripped, time-of-day stripped) so yfinance's tz-aware intraday
    timestamps and FRED's naive-midnight index align on calendar date rather
@@ -63,12 +72,14 @@ every cycle by `MacroEngine.__init__` with `n_states=settings.HMM_N_STATES`
    retroactively change a recent fit's distributional fingerprint within the
    same retrain cycle). Standardizes features (zero-mean/unit-std, degenerate
    std guarded to `1.0`) before fitting `hmmlearn.hmm.GaussianHMM(n_components=n_states,
-   covariance_type="diag", n_iter=100)`.
+   covariance_type=self.covariance_type, n_iter=self.n_iter)`.
 3. `.identify_states_by_vol()` — ranks the fitted hidden states by total
    **variance** of `model.covars_`, ascending. For `n_states == 3`: lowest
    variance → `"bull"`, middle → `"sideways"`, highest → `"bear"`. This is
    the entire mechanism by which "risk-on" gets defined — it is a purely
    statistical low-vol/high-vol ranking, not a directional (up/down) label.
+   (Variance extraction depends on `covariance_type`; `spherical`/`tied` once
+   mislabeled states — `docs/known_issues/hmm_regime_state_mislabeling_spherical_tied.md`.)
 4. `.predict_proba(features_df)` — returns `{p_state_0..p_state_{n-1},
    dominant_state, risk_on_probability}`, where `risk_on_probability` is the
    probability mass on whichever state(s) are labeled `"bull"`.
@@ -87,23 +98,46 @@ same-day close, because it's answering "what state are we in as of today's
 close", not predicting tomorrow.
 
 **Wiring into the DTO**: `MacroEngine.compute_hmm_risk_on_probability(spy_price_df)`
-(`macro_engine.py`) calls the above and returns `Optional[float]` — `None`
+(`macro_engine.py`) calls the above and returns `Optional[Dict[str, Any]]` (the
+full `predict_proba` result, or the calibrated record) — `None`
 (never fabricated) when SPY price history or VIX/yield-curve history is
-unavailable. `main_orchestrator.run_pipeline()` passes the SPY tech-raw frame
+unavailable, or fewer than `HMM_MIN_FIT_ROWS` (100) aligned rows exist. `main_orchestrator.run_pipeline()` passes the SPY tech-raw frame
 in; the result lands on `MacroEconomicDTO.hmm_risk_on_probability`, which
 `config.COLUMN_SCHEMA`'s `HMM_Risk_On_Probability` column surfaces per-row.
 
+### The calibrated measure and the fit ensemble
+
+With `HMM_REGIME_CALIBRATION_ENABLED` (default on since 2026-11-21) the value
+that lands on `MacroEconomicDTO.hmm_risk_on_probability` (and so feeds the
+regime sizing multiplier, the RISK ON downgrade, the RECESSION kill-switch
+agreement and the `hmm_regime` check together) comes from
+`HMMRegimeDetector.calibrated_regime()`: states are labelled by mean risk
+(`identify_states_by_mean_risk`, not variance), posteriors are tempered and
+smoothed, and `risk_on = 1 - clip(HMM_SIDEWAYS_RISK_WEIGHT * P(sideways) +
+P(bear))`. It is then averaged over a fit ensemble
+(`HMM_ENSEMBLE_SEEDS` x `HMM_ENSEMBLE_WINDOW_DAYS`, default seeds `[42, 1, 2]`
+and windows `[504, 730]`), needing a majority of usable fits. Ambiguous labels
+give `None`, never a guessed label. One fit's risk-on moved by a median 0.33
+across seeds/windows on the same day, which is why a single fit is not used.
+`docs/regime_model_tuning_guide.md` (section "Calibrated regime measure") is the
+full reference; read it before changing any `HMM_*` setting.
+
 ## 2. Where the HMM output actually gates something
 
-`execution/risk_gate.py`'s `hmm_regime` check (`PreTradeRiskGate`, around
-line 364): blocks new BUY orders when
+`execution/risk_gate.py`'s `hmm_regime` check (`PreTradeRiskGate.hmm_regime_check`,
+around line 671): when
 `1.0 - context.macro.hmm_risk_on_probability > settings.HMM_RISK_OFF_BLOCK_THRESHOLD`
-(default `0.80`) — i.e. risk-off probability above 80%. If `context.macro`
-is `None` or `hmm_risk_on_probability` is `None`, the check is skipped
-(fail-open on missing data, not fail-closed — consistent with this module's
-"never crash on missing telemetry" convention; verify this against the
-current source before relying on it, since risk-gate fail behavior is
-exactly the kind of thing that gets tightened over time).
+(default `0.80`) it vetoes a risk-increasing order **only in
+`settings.HMM_REGIME_GATE_MODE == "block"`**. The default is `"size_down"`
+(operator, 2026-11-23): the check passes with a "size-down mode" note and the
+regime sizing multiplier (floored at `HMM_BEAR_MIN_SIZE_MULTIPLIER`, default
+`0.25`) shrinks the order instead. Risk-reducing orders skip the check. If
+`context.macro` is `None` or `hmm_risk_on_probability` is `None`, the check
+is skipped (fail-open on a missing HMM reading, not fail-closed); the
+missing-macro-data protection is the separate `data_unavailable` kill switch.
+The paper pipeline additionally skips this check while
+`PAPER_PIPELINE_SKIP_REGIME_GATES` (default on) — see CLAUDE.md's daemon
+pipeline-steps bullet.
 
 This is a **different** gate from the platform's macro kill switch
 (`PreTradeRiskGate.macro_kill_switch_check`, gated by
@@ -111,7 +145,9 @@ This is a **different** gate from the platform's macro kill switch
 or HY OAS > 6% — see CLAUDE.md's Execution section and the Macro Regime Gate entry in `docs/FEATURE_TIER_HISTORY.md`'s "2026-09 CLAUDE.md slimming — relocated entries" section) — that one reads
 `MacroEconomicDTO.killSwitch`, not the HMM. Don't conflate the two when
 diagnosing a blocked BUY; check which check's name (`hmm_regime` vs. the
-kill-switch check) actually appears in the risk-gate's rejection reason.
+kill-switch check) actually appears in the risk-gate's rejection reason. In
+`size_down` mode a high HMM risk-off reading never appears as a rejection at
+all, so a blocked BUY there is not the HMM check.
 
 ## 3. The VRP gate (options-selling only — separate system, archived)
 
@@ -143,6 +179,7 @@ pytest tests/test_hmm_no_lookahead.py -v
 pytest tests/test_hmm_synthetic.py -v
 pytest tests/test_hmm_state_persistence.py -v
 pytest tests/test_macro_hmm_integration.py -v
+pytest tests/test_hmm_regime_calibration.py -v   # calibrated measure + ensemble
 ```
 
 ## 5. Common failure modes & fixes
@@ -152,8 +189,9 @@ Before assuming the model is broken, check `retrain_freq_days` — a call to
 `.fit()` within `HMM_RETRAIN_FREQ_DAYS` (7) of the last real fit is a
 documented no-op, not a bug. If more than 7 days have genuinely elapsed and
 it's still not transitioning, the more likely cause is the input feature
-history: `build_feature_matrix` drops any row with a NaN in any of its 4
-columns, so a gap in VIX or yield-curve history (not just SPY) silently
+history: `build_feature_matrix` drops any row with a NaN in any of its feature
+columns (5 with the default credit-spread input), so a gap in VIX,
+yield-curve or credit-spread history (not just SPY) silently
 shrinks the fitted window. Confirm `vix_series`/`yield_curve_series`
 coverage before touching `n_states` or the transition structure.
 

@@ -3425,6 +3425,12 @@ def _compute_paper_rules_family(closes: pd.DataFrame, *, cache: bool = True) -> 
         "sims": sims,
         "errors": errors,
         "y": universe_rets,
+        # The simulator inputs, so a read-only diagnostic can re-run a variant
+        # with one rule toggled on the SAME data
+        # (validation/paper_rules_tail_attribution.py). No adapter reads them.
+        "market": market,
+        "regimes": regimes,
+        "sim_kwargs": dict(sim_kwargs),
         "family_diagnostics": {
             "calibration_test": calibration_test,
             "calibration": calibration,

@@ -40,14 +40,19 @@ these numbers elsewhere, and never loosen them to force a pass:
 | Net-of-cost Sharpe | `> 0.50` | higher is better |
 | Max Drawdown | `< 0.30` (30%) | lower is better |
 
-`ValidationReport.deployable` (`validation/harness.py:262`) is `True` **iff
-all four pass** — see the property's own docstring for the exact boolean
+`ValidationReport.deployable` (`validation/harness.py:431`) is `True` **iff
+all four pass plus two guards** — see the property's own docstring for the exact boolean
 composition (`pbo_pass and dsr_pass and sharpe_pass and max_dd_pass and
-self.stress_gate_passed`). `sharpe`/`max_dd` failing gates also fail closed on
+self.stress_gate_passed and self.universe_coverage_ok`). `universe_coverage_ok`
+fails closed when a cross-sectional strategy fetched fewer than
+`MIN_UNIVERSE_COVERAGE_PCT` (0.90, `validation/thresholds.py`) of its declared
+universe, so a verdict can't depend on which tickers happened to download. `sharpe`/`max_dd` failing gates also fail closed on
 `NaN` (`np.isnan(...)` guard), never silently pass a broken computation.
 
-**Options-selling addendum** (`validation/harness.py:191`,
-`validation/stress_scenarios.py`): any strategy selling premium (Put Credit
+**Options-selling addendum** (`validation/harness.py:298`'s `is_options_selling`,
+`validation/stress_scenarios.py`; no entry in today's `STRATEGY_REGISTRY` uses it —
+the options-selling adapters went to `legacy/` with the options desk — but the
+gate stays in the harness): any strategy selling premium (Put Credit
 Spreads, Iron Condors, ...) needs a 5th gate — construct the harness with
 `is_options_selling=True` and a `stress_returns_fn: Callable[[str, str],
 pd.Series]` (start, end) → daily strategy returns, replayed across four
@@ -58,13 +63,13 @@ in **every** window — `passes_stress_gate()` fails closed if
 `stress_returns_fn` is omitted (an options-selling strategy that was never
 stress-tested is never deployable, no exceptions). The stress summary prints
 at the top of the validation report (`format_stress_summary`,
-`validation/harness.py:1038`).
+`validation/stress_scenarios.py:300`).
 
 ## 2. Run a validation pass
 
 **The real, adapter-backed workflow** is `scripts/refresh_validations.py`,
 not `validation/harness.py`'s own bare CLI. `harness.py`'s `main()`
-(`validation/harness.py:1098`) is a thin demo wired to a hardcoded
+(`validation/harness.py:1651`) is a thin demo wired to a hardcoded
 buy-and-hold-SPY `strategy_fn` — useful for sanity-checking the harness
 mechanics in isolation, not for validating a real `STRATEGY_REGISTRY`
 strategy (`--strategy <name>` there is just a report label, not a registry
@@ -76,7 +81,7 @@ python3 -m validation.harness --strategy <name> --start YYYY-MM-DD --end YYYY-MM
 
 For an actual registered strategy, use `scripts/refresh_validations.py`
 (`STRATEGY_REGISTRY: Dict[str, Tuple[adapter_fn, turnover, universe]]` at
-`scripts/refresh_validations.py:2207` — check this dict for the exact
+`scripts/refresh_validations.py:4384` — check this dict for the exact
 strategy id and its `(adapter_fn, avg_daily_turnover, universe_tickers)`
 tuple before running):
 
@@ -87,7 +92,7 @@ python -m scripts.refresh_validations --strategies <name> \
 python -m scripts.refresh_validations --json
 ```
 
-Key flags (`scripts/refresh_validations.py:2674`'s `main()`): `--strategies`
+Key flags (`scripts/refresh_validations.py:5251`'s `main()`): `--strategies`
 (comma-separated, default = all keys in `STRATEGY_REGISTRY`), `--start`/`--end`
 (default `2005-01-01`..today), `--output-dir` (default `reports/`),
 `--n-cpcv-splits`/`--n-test-splits` (CPCV configuration — leave at the
@@ -102,9 +107,8 @@ Note the repo has no live-market network access in this sandboxed dev/CI
 environment (documented repeatedly across `docs/VALIDATION_STRATEGY_FIX_LOG.md`'s fix entries) — a real
 re-run against fresh data requires an environment with that access. Don't
 claim a re-verification happened if it didn't; say so honestly in the
-documentation step (§4) exactly as the existing entries do (e.g. the ETF
-transmission sizing bullets' "no live-market network access, so no
-`validation/harness.py` re-verification could be run").
+documentation step (§4) exactly as the existing entries do (e.g. the fix log's "no live-market network access" disclosures,
+such as the one near line 2043 of `docs/VALIDATION_STRATEGY_FIX_LOG.md`).
 
 ## 3. Interpreting a failure — what each metric failing actually means
 
@@ -247,11 +251,27 @@ existing entries' shape:
 | What | Where |
 |---|---|
 | Gate thresholds (single source of truth) | `validation/thresholds.py` |
-| `deployable` property logic | `validation/harness.py:262` (`ValidationReport.deployable`) |
-| Options-selling stress gate | `validation/stress_scenarios.py` (+ `validation/harness.py:191`'s `is_options_selling`/`stress_returns_fn`) |
-| `STRATEGY_REGISTRY` (adapter, turnover, universe per strategy) | `scripts/refresh_validations.py:2207` |
+| `deployable` property logic | `validation/harness.py:431` (`ValidationReport.deployable`) |
+| Options-selling stress gate | `validation/stress_scenarios.py` (+ `validation/harness.py:298`'s `is_options_selling`/`stress_returns_fn`) |
+| `STRATEGY_REGISTRY` (adapter, turnover, universe per strategy) | `scripts/refresh_validations.py:4384` |
 | Cost model (mandatory, no static assumptions) | `execution/cost_model.py::TieredCostModel` |
 | CLI entry point (real workflow) | `python -m scripts.refresh_validations --strategies <name> ...` |
 | Fix-log rollup + rule statement | `docs/VALIDATION_STRATEGY_FIX_LOG.md` |
 | Per-strategy doc template | `docs/signals/rsi_extremes.md`'s `## Backtest Validation` section |
 | `Pilot.validation_strategy_id` join | `pilots/catalog.py` (see `new-signal-module` skill §6) |
+
+## Gotchas
+
+- **Per-variant rows are not authoritative.** Registry entries that expand a
+  family (`paper_rules_*` variants) run one trial each, so their own DSR is not
+  deflated; cite the combined family entry (`paper_rules_family`) instead
+  (`scripts/refresh_validations.py`'s `deployable_authoritative: False` note).
+- **Scope the gate to the strategy that places orders.** Preflight's blocking
+  `validation_reports` check judges only `main_pipeline`'s verdict
+  (`execution/validation_owner.py::resolve_validation`); other registry rows
+  are warning-only research candidates
+  (`docs/known_issues/validation_gate_wrong_population_2026_11.md`).
+- **Control strategies must not reach the real `validation_runs` table.**
+  `harness.run()` writes a durable DB row under `settings.LOCAL_DATA_ROOT`
+  even with a temp `reports_dir`; see
+  `docs/known_issues/gravity_synthetic_controls_in_validation_runs.md`.

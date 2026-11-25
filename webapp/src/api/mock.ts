@@ -9,7 +9,7 @@
 
 import { MOCK_MODE } from "./mockMode";
 import { ApiError, ForecastBackfillConflictError, JobConflictError, JobsListResponse } from "./types";
-import type { EntryDecisionComparison, EntryDecisionGroup, EntryDecisionsResponse, RuleStudiesResponse, RuleStudy, RuleStudySampleEta, SampleEtaRow, RuleStudyDetailResponse, RuleStudyEntryRow, RuleStudyPromotionsResponse, RuleStudyRollbackResult, ForwardTestSnapshot, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
+import type { EntryDecisionComparison, EntryDecisionGroup, EntryDecisionsResponse, RuleStudiesResponse, RuleStudy, RuleStudySampleEta, SampleEtaRow, RuleStudyDetailResponse, RuleStudyEntryRow, RuleStudyPromotionsResponse, RuleStudyRollbackResult, ForwardTestSnapshot, KellyPace, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
   RetrospectiveTradeRecord,
   BatchRetrospectiveInsightsResponse,
   BridgeReliabilityResponse,
@@ -5534,11 +5534,19 @@ function mockForecast(ticker: string, horizon = 30): ForecastSkill {
     .map((m) => {
       const rmse = +(1 + rng() * 8).toFixed(2);
       const mae = +(rmse * (0.7 + rng() * 0.25)).toFixed(2);
+      const n = Math.floor(rng() * completed * 0.6) + 5;
+      // Price-return twin (actual_price_raw). The last model has no price
+      // outcomes recorded (rows scored before the price column): null, never
+      // the total-return figure — the degraded shape the UI must handle.
+      const noPrice = m === models[models.length - 1];
       return {
         model_name: m,
-        n: Math.floor(rng() * completed * 0.6) + 5,
+        n,
         rmse,
         mae,
+        n_price_return: noPrice ? 0 : Math.max(1, n - 3),
+        rmse_price_return: noPrice ? null : +(rmse * (0.92 + rng() * 0.06)).toFixed(2),
+        mae_price_return: noPrice ? null : +(mae * (0.92 + rng() * 0.06)).toFixed(2),
       };
     })
     .sort((a, b) => a.rmse - b.rmse);
@@ -10233,6 +10241,38 @@ const ED_WITHHELD: EntryDecisionsResponse = {
   registered_studies: ED_S1_REGISTERED,
 };
 
+/** Kelly sample pace fixtures (sizing/kelly_pace.py shapes): projected, reached, unavailable. */
+const KELLY_PACE_BASIS =
+  "transactions `trades` ledger (what production Kelly reads), allowlisted model strategies, no option " +
+  "contracts or EXCLUDED_TRADES, entered on/after KELLY_SAMPLE_START_DATE, rows with unusable prices dropped; " +
+  "pace = qualifying closes (by exit time) per week over the trailing window; straight-line projection";
+export const MOCK_KELLY_PACE: Record<"projected" | "reached" | "unavailable", KellyPace> = {
+  unavailable: {
+    status: "unavailable",
+    reason: "only 1.1 weeks of data in the window (projection needs >= 2)",
+    kelly_min_trades: 30, kelly_sample_start_date: "2026-11-17", n_sample: 4, trades_needed: 26,
+    window_weeks: 4, window_start: "2026-11-17T00:00:00+00:00", window_end: "2026-11-25T12:00:00+00:00",
+    observed_weeks: 1.143, n_closed_in_window: 4, n_exit_unknown: 0, trades_per_week: 3.5,
+    projected_date: null, basis: KELLY_PACE_BASIS,
+  },
+  projected: {
+    status: "projected",
+    reason: "18 more trades at 3.00/week (straight line from the last 4.0 weeks)",
+    kelly_min_trades: 30, kelly_sample_start_date: "2026-11-17", n_sample: 12, trades_needed: 18,
+    window_weeks: 4, window_start: "2026-11-21T12:00:00+00:00", window_end: "2026-12-19T12:00:00+00:00",
+    observed_weeks: 4, n_closed_in_window: 12, n_exit_unknown: 0, trades_per_week: 3,
+    projected_date: "2027-01-30", basis: KELLY_PACE_BASIS,
+  },
+  reached: {
+    status: "reached",
+    reason: "the sample already holds 31 >= 30 trades",
+    kelly_min_trades: 30, kelly_sample_start_date: "2026-11-17", n_sample: 31, trades_needed: 0,
+    window_weeks: 4, window_start: "2026-12-30T12:00:00+00:00", window_end: "2027-01-27T12:00:00+00:00",
+    observed_weeks: 4, n_closed_in_window: 13, n_exit_unknown: 0, trades_per_week: 3.25,
+    projected_date: null, basis: KELLY_PACE_BASIS,
+  },
+};
+
 export const MOCK_ENTRY_DECISIONS = {
   withheld: ED_WITHHELD,
   /** Gate met: the pooled S1 result (with SE) is shown. */
@@ -10396,7 +10436,7 @@ export const mockApi = {
       if (since === "error") {
         return {
           generated_at: new Date().toISOString(), since, min_n: null,
-          strategies: [], modules: [], forward_tests: [],
+          strategies: [], modules: [], forward_tests: [], kelly_pace: null,
           error: "paper outcomes unavailable: ImportError: No module named 'pilots.paper_outcomes'",
         };
       }
@@ -10461,6 +10501,11 @@ export const mockApi = {
             sharpe_proxy: 0.61, backtest_sharpe: null, backtest_win_rate: null,
             reason: "no validated backtest for this variant" },
         ],
+        // Default = the honest live shape on 2026-11-25 (sample started 2026-11-17, < 2 weeks of data).
+        // `since: "kelly-projected"` / `"kelly-reached"` exercise the other shapes.
+        kelly_pace: since === "kelly-projected" ? MOCK_KELLY_PACE.projected
+          : since === "kelly-reached" ? MOCK_KELLY_PACE.reached
+          : MOCK_KELLY_PACE.unavailable,
       };
     },
     getStrategyForwardTests: async (): Promise<ForwardTestSnapshot> => {
@@ -14553,8 +14598,11 @@ function mockSummaryHorizon(
       published_model: published,
       skill: [],
       skill_reason: "error",
+      skill_price_return: [],
+      skill_price_return_reason: "error",
       gate: { last_decision: null, evaluation: null, evaluation_note: MOCK_EVAL_NOTE, reason: "error" },
       mc_coverage: { n: 0, empirical: null, nominal: null, reason: "error" },
+      mc_coverage_by_convention: { price_return: { n: 0, empirical: null, nominal: null, reason: "error" }, total_return: { n: 0, empirical: null, nominal: null, reason: "error" } },
     };
   }
   if (kind === "cold" || (kind === "populated" && h === 90)) {
@@ -14563,6 +14611,8 @@ function mockSummaryHorizon(
       published_model: published,
       skill: [],
       skill_reason: "no completed forecasts in window",
+      skill_price_return: [],
+      skill_price_return_reason: "no completed forecasts in window",
       gate: {
         last_decision: kind === "cold" ? null : lastDecision([], true),
         evaluation: { admitted: [], rejected: {}, fallback_to_naive: true },
@@ -14570,6 +14620,10 @@ function mockSummaryHorizon(
         reason: "no completed forecasts in window",
       },
       mc_coverage: { n: 0, empirical: null, nominal: 0.9, reason: "insufficient_history (n=0 < min_obs=5)" },
+      mc_coverage_by_convention: {
+        price_return: { n: 0, empirical: null, nominal: 0.9, reason: "insufficient_history (n=0 < min_obs=5)" },
+        total_return: { n: 0, empirical: null, nominal: 0.9, reason: "insufficient_history (n=0 < min_obs=5)" },
+      },
     };
   }
   if (kind === "naive") {
@@ -14581,6 +14635,13 @@ function mockSummaryHorizon(
         mockSkill("monte_carlo", 72, round2(0.034 * scale * 1000) / 1000, round2(0.028 * scale * 1000) / 1000, 0.38, 0.05, null),
       ],
       skill_reason: null,
+      // MSFT barely pays a dividend: the two conventions nearly agree.
+      skill_price_return: [
+        mockSkill("arima", 72, round2(0.031 * scale * 1000) / 1000, round2(0.028 * scale * 1000) / 1000, 0.42, 0.21, 0.49),
+        mockSkill("blend", 72, round2(0.029 * scale * 1000) / 1000, round2(0.028 * scale * 1000) / 1000, 0.47, 0.7, 0.51),
+        mockSkill("monte_carlo", 72, round2(0.033 * scale * 1000) / 1000, round2(0.028 * scale * 1000) / 1000, 0.39, 0.06, null),
+      ],
+      skill_price_return_reason: null,
       gate: {
         last_decision: lastDecision([], true),
         evaluation: {
@@ -14596,6 +14657,10 @@ function mockSummaryHorizon(
         reason: null,
       },
       mc_coverage: { n: 72, empirical: 0.93, nominal: 0.9, reason: null },
+      mc_coverage_by_convention: {
+        price_return: { n: 72, empirical: 0.93, nominal: 0.9, reason: null },
+        total_return: { n: 72, empirical: 0.92, nominal: 0.9, reason: null },
+      },
     };
   }
   // populated / preF3
@@ -14606,10 +14671,25 @@ function mockSummaryHorizon(
     mockSkill("holt_winters", 84, round2(0.026 * scale * 1000) / 1000, round2(0.029 * scale * 1000) / 1000, 0.58, 0.16, 0.54),
     mockSkill("monte_carlo", 84, round2(0.03 * scale * 1000) / 1000, round2(0.029 * scale * 1000) / 1000, 0.45, 0.47, null),
   ];
+  // Price-return twin. JNJ (preF3) was scored before the price column
+  // existed: no price outcomes, so the price-return side is unavailable
+  // (empty + reason / null coverage), never a copy of the total-return side.
+  const pricePending = kind === "preF3";
+  const skillPrice = pricePending
+    ? []
+    : [
+        mockSkill("arima", 80, round2(0.023 * scale * 1000) / 1000, round2(0.028 * scale * 1000) / 1000, 0.61, 0.07, 0.57),
+        mockSkill("blend", 80, round2(0.024 * scale * 1000) / 1000, round2(0.028 * scale * 1000) / 1000, 0.57, 0.28, 0.55),
+        mockSkill("cnn_lstm", 20, round2(0.027 * scale * 1000) / 1000, round2(0.03 * scale * 1000) / 1000, 0.55, null, null),
+        mockSkill("holt_winters", 80, round2(0.025 * scale * 1000) / 1000, round2(0.028 * scale * 1000) / 1000, 0.59, 0.14, 0.54),
+        mockSkill("monte_carlo", 80, round2(0.027 * scale * 1000) / 1000, round2(0.028 * scale * 1000) / 1000, 0.5, 0.9, null),
+      ];
   return {
     published_model: published,
     skill,
     skill_reason: null,
+    skill_price_return: skillPrice,
+    skill_price_return_reason: pricePending ? "no completed forecasts in window" : null,
     gate: {
       last_decision: kind === "preF3" ? null : lastDecision(["arima", "holt_winters"], false),
       evaluation: {
@@ -14625,15 +14705,37 @@ function mockSummaryHorizon(
       reason: kind === "preF3" ? "ledger predates F3 (no gated_blend rows yet)" : null,
     },
     mc_coverage: { n: 84, empirical: 0.83, nominal: 0.9, reason: null },
+    mc_coverage_by_convention: {
+      price_return: pricePending
+        ? { n: 0, empirical: null, nominal: 0.9, reason: "insufficient_history (n=0 < min_obs=5)" }
+        : { n: 80, empirical: 0.86, nominal: 0.9, reason: null },
+      total_return: { n: 84, empirical: 0.79, nominal: 0.9, reason: null },
+    },
   };
 }
+
+// pilots/forecasts.py::SCORING_CONVENTIONS_NOTE
+const MOCK_SCORING_CONVENTIONS: Record<string, string> = {
+  skill: "total_return",
+  skill_price_return: "price_return",
+  mc_coverage: "price_return_with_total_return_fallback",
+  mc_coverage_by_convention: "price_return and total_return, each strict",
+};
 
 export function mockForecastSummary(ticker: string): ForecastSummary {
   const sym = ticker.trim().toUpperCase();
   const gate = { ...MOCK_FORECAST_GATE };
   if (sym === "ZZZZ") {
     // pilots/forecasts.py::_empty_summary — the ledger reader could not open.
-    return { symbol: sym, as_of: null, window_days: gate.window_days, gate, horizons: {}, reason: "forecast ledger unavailable" };
+    return {
+      symbol: sym,
+      as_of: null,
+      window_days: gate.window_days,
+      gate,
+      scoring_conventions: { ...MOCK_SCORING_CONVENTIONS },
+      horizons: {},
+      reason: "forecast ledger unavailable",
+    };
   }
   const asOf = new Date();
   const kind =
@@ -14646,6 +14748,7 @@ export function mockForecastSummary(ticker: string): ForecastSummary {
     as_of: asOf.toISOString(),
     window_days: gate.window_days,
     gate,
+    scoring_conventions: { ...MOCK_SCORING_CONVENTIONS },
     horizons,
     reason: anyData ? null : "No matured forecast history for this symbol yet.",
   };

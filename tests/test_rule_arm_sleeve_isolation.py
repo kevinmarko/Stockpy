@@ -22,7 +22,7 @@ import asyncio
 
 import pytest
 
-from execution.module_sleeve_ids import is_paper_sleeve_strategy
+from execution.module_sleeve_ids import main_pipeline_risk_positions
 from execution.rule_arm_ids import experiment_arm_tag, is_rule_arm_strategy
 from scripts.feature_freeze_status import pipeline_owned
 from settings import settings
@@ -105,9 +105,9 @@ def test_main_pipeline_book_and_risk_context_exclude_the_sleeve(closed_sleeve):
     # Sleeve positions are still open next to main_pipeline's ZZZ.
     open_pos = asyncio.run(broker.get_open_positions())
     assert {p.strategy_id for p in open_pos} >= {PIPELINE_ID, sid("A")}
-    # The same filters main_orchestrator applies to build main_pipeline's
-    # own positions (`own_pos`) and RiskContext.open_positions.
-    risk_positions = [p for p in open_pos if not is_paper_sleeve_strategy(p.strategy_id)]
+    # The filter main_orchestrator builds RiskContext.open_positions with, and
+    # its `own_pos` filter (main_pipeline's own positions).
+    risk_positions = main_pipeline_risk_positions(open_pos)
     own_pos = [p for p in open_pos if p.strategy_id == PIPELINE_ID]
     assert {p.symbol for p in risk_positions} == {"ZZZ"}
     assert {p.symbol for p in own_pos} == {"ZZZ"}
