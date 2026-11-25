@@ -58,4 +58,30 @@ Baseline numbers (80 symbols, 360–600 bars each):
 
 ## Results
 
-(filled in per commit below)
+All offline, synthetic data, this cloud container (4 cores). Best-of runs; the
+processing benchmark is noisy (±5 % run to run), so its call count is given too.
+
+| commit | item | before | after | identical-result proof |
+|---|---|---|---|---|
+| 1 | E1 read indexes, 41 strategies, 50k orders / 10k closed trades | 641 ms per pass | 186 ms (3.4×) | `tests/test_paper_account_store_read_indexes.py`: every read equal with the indexes present and dropped; `EXPLAIN QUERY PLAN` uses them |
+| 1 | same, 5k orders / 1k closed trades | 206 ms | 159 ms | (floor is ~0.6 ms per session: E7) |
+| 1 | E2 `has_any_open_position` | raised `AttributeError` | works | same test file |
+| 2 | E3 SPY prepared once, 81 frames | RS helpers 346 ms profiled, 3.72 M calls | 278 ms, 3.64 M calls; step ~1.5 s either way | `tests/test_processing_engine_spy_prep.py`; plus a one-off comparison of the whole result dict against the pre-change module on 8 input sets (unsorted, NaN, tz-aware, no SPY, short SPY, SPY without Close, late listing): 0 mismatches, same exceptions |
+| 2 | E4 phase timing | no log line | `ProcessingEngine phase technical indicators / fundamentals ...` | `test_phase_timing_logged_at_info_for_a_batch_and_debug_for_one` |
+| 3 | E5 sessions memo, warm `get_bars_bulk`, 80 symbols | 214–238 ms | 168–184 ms (~20 %) | `tests/test_historical_store_sessions_cache.py`: equal to the uncached computation over 300+ spans and 8 threads; `bdate_range` calls for 50 symbols 100 → 2 |
+
+Honest read: none of this moves the daemon cycle by much. The cycle's big costs are
+`strategy` (news ingestion + FinBERT), `forecasting` (the ledger lock, being fixed on
+`perf-daemon-cycle`) and network fetches. E1 matters more over time, because the paper
+tables only grow. E4 is the piece that lets the next pass explain the 38–60 s
+`processing` cycles.
+
+## Follow-ups (not done here)
+
+- E6: memoize `PaperAccountStore`'s write-mode schema/migration work per process,
+  like `HistoricalStore._ENSURED_DB_PATHS` (~9 ms per construction).
+- E7: decide whether file-SQLite stores should keep `NullPool` (0.6 ms floor per
+  query, four PRAGMAs per connection). Cross-cutting; needs its own plan.
+- Read the new `ProcessingEngine phase fundamentals` line on the live daemon after the
+  next restart: if `HistoricalStore refresh` is the 38–60 s, the per-ticker refresh loop
+  is sequential and could be batched; if it is SNEQR, look at EDGAR pacing.
