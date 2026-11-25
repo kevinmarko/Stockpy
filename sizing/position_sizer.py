@@ -214,6 +214,13 @@ def clamp_with_binding(
     """
     if value is None or (isinstance(value, float) and math.isnan(value)):
         return float("nan"), None
+    # A non-finite ceiling (e.g. MAX_POSITION_WEIGHT=nan from a settings
+    # write) would disable the clamp: min(value, nan) is `value`. An unusable
+    # ceiling fails closed to 0.0 and is reported as the binding constraint.
+    if not _is_measured(ceiling):
+        logger.warning("clamp_with_binding: %s ceiling %r is not finite; weight 0.0.",
+                       constraint_name, ceiling)
+        return 0.0, constraint_name
     clamped = max(0.0, min(value, ceiling))
     bound = constraint_name if value > ceiling + epsilon else None
     return clamped, bound
@@ -515,6 +522,23 @@ def apply_portfolio_gross_cap(
             "they cannot silently disable the cap for every other name -- "
             "each keeps its own untouched (still non-finite) weight.",
             len(nonfinite_symbols), sorted(nonfinite_symbols),
+        )
+
+    if not _is_measured(max_gross) or float(max_gross) < 0.0:
+        # An unusable ceiling (NaN, -inf, negative -- e.g. a bad
+        # MAX_PORTFOLIO_GROSS settings write) used to disable the cap
+        # (min(1.0, nan / gross) is 1.0) or flip every weight negative. A
+        # risk ceiling fails closed: every finite name goes to 0.0.
+        logger.warning(
+            "apply_portfolio_gross_cap: max_gross=%r is unusable; every finite weight -> 0.0.",
+            max_gross,
+        )
+        scaled = {symbol: 0.0 for symbol in finite_weights}
+        for symbol in nonfinite_symbols:
+            scaled[symbol] = per_name_weights[symbol]
+        return PortfolioCapResult(
+            scaled_weights=scaled, scale_factor=0.0, was_capped=True,
+            binding_constraint=PORTFOLIO_GROSS, method="unusable_max_gross",
         )
 
     if cov_matrix is not None and target_vol is not None:
