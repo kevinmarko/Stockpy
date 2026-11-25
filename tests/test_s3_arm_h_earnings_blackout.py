@@ -105,7 +105,7 @@ def test_a_candidate_without_the_column_fails_closed():
     assert era.earnings_verdict_reason({}) == era.SKIP_EARNINGS_VERDICT_UNAVAILABLE
 
 
-def test_unreadable_earnings_table_withholds_h_only():
+def test_missing_earnings_row_withholds_h_only():
     v = _verdict(info="missing")
     assert v == rules.SKIP_EARNINGS_DATE_UNAVAILABLE
     cands = [{**_cand("UNK", 0.03, sector="Energy"), "rule_earnings": v},

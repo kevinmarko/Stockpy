@@ -2302,8 +2302,12 @@ async def _execute_broker_orders(
                     if _entry_rules.is_buy_candidate(r, open_symbols)
                 })
                 if _buy_syms:
-                    earnings_info = HistoricalStore(readonly=True).next_earnings_by_symbol(
-                        _buy_syms, on_or_after=earnings_today_et.isoformat(),
+                    _live_on_or_after = earnings_today_et.isoformat()
+                    # Off the event loop (a sync DB read inside async def).
+                    earnings_info = await asyncio.to_thread(
+                        lambda: HistoricalStore(readonly=True).next_earnings_by_symbol(
+                            _buy_syms, on_or_after=_live_on_or_after,
+                        )
                     )
                 telemetry.info(
                     "Earnings blackout on: %d days from %s; earnings rows found for %d of %d BUY "
@@ -2324,9 +2328,21 @@ async def _execute_broker_orders(
             # live BUY. An unreadable table leaves earnings_info empty, so every
             # candidate's verdict is earnings_date_unavailable (the arm withholds:
             # fail closed, as the live rule would).
+            if not bool(getattr(settings, "FMP_EARNINGS_ENABLED", False)):
+                telemetry.warning(
+                    "Observed earnings blackout (%d days, a rule-study arm; live's is off) but "
+                    "FMP_EARNINGS_ENABLED is False: the earnings table is not refreshed, so arm H "
+                    "withholds every candidate whose earnings row is older than %d h as %s "
+                    "(live entries unaffected).",
+                    earnings_observe_days, _entry_rules.EARNINGS_MAX_FETCH_AGE_HOURS,
+                    _entry_rules.SKIP_EARNINGS_DATE_UNAVAILABLE,
+                )
             try:
-                from data.historical_store import HistoricalStore
+                # Set first: with it known and earnings_info empty, every
+                # candidate's verdict is earnings_date_unavailable (a None date
+                # would log "error", which arm H reads as verdict_unavailable).
                 earnings_today_et = now.astimezone(_entry_rules.ET).date()
+                from data.historical_store import HistoricalStore
                 _buy_syms = sorted({
                     str(r.get("Symbol", "")).upper() for r in records
                     if _entry_rules.is_buy_candidate(r, open_symbols)
