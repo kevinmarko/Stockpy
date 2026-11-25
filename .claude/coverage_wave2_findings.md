@@ -49,3 +49,16 @@ The 9 failures were pre-existing and unrelated to this work (not investigated he
 3. `execution/kill_switch.py` — only 40 missed but 57%, the lowest of any safety gate; tests only, no behaviour change.
 
 Skipped on purpose: `agentic_*` / `queue_builder.py` (real-money path; tests would be fine, but the hard limit puts any bug they find out of reach, and the kill switch is the higher-value safety gap).
+
+## After (full offline suite, cloud, 2026-11-25, rebased branch)
+
+20,187 passed, 7 failed (pre-existing, same as baseline), 29 skipped, 2 xfailed.
+
+| Module | Before | After |
+|---|---|---|
+| `pipeline/production_steps.py` | 280 missed, 87% | 134 missed, 94% |
+| `execution/rule_arm_sleeves.py` | 155 missed, 86% | 77 missed, 93% |
+| `execution/kill_switch.py` | 40 missed, 57% | 1 missed, 98% |
+
+Bug found (strict xfail, no production change): `rule_arm_sleeves._utc(pd.NaT)` returns NaT, not None.
+Details in `docs/test_coverage_analysis.md` Phase 8.

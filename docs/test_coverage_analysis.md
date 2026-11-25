@@ -566,6 +566,34 @@ first): `pipeline/production_steps.py` (2,296 stmts, 280 missed, 87%, the most m
 |--------|----------------------------------------|--------|-------|
 | `execution/kill_switch.py` | `pytest tests/test_kill_switch.py [tests/test_kill_switch_cli.py] --cov=execution.kill_switch` | 54% (43 missed) | **98%** (1 missed: the `__main__` guard) |
 
+**Re-measured over the full offline suite (2026-11-25, cloud, `-n 4`, branch coverage on).** Same command
+as the baseline, `--cov` narrowed to the three picks: 20,187 passed, 7 failed (the same pre-existing
+`test_gemini_live_chat.py` and stale-generated-artifact failures as the baseline), 29 skipped, 2 xfailed.
+
+| Module | Before (full suite) | After (full suite) | New test file |
+|--------|---------------------|--------------------|---------------|
+| `pipeline/production_steps.py` | 2,296 stmts, 280 missed, 87% | **134 missed, 94%** | `tests/test_production_steps_coverage_wave2.py` (236 tests) |
+| `execution/rule_arm_sleeves.py` | 1,221 stmts, 155 missed, 86% | **77 missed, 93%** | `tests/test_rule_arm_sleeves_coverage_wave2.py` |
+| `execution/kill_switch.py` | 105 stmts, 40 missed, 57% | **1 missed, 98%** | `tests/test_kill_switch_cli.py` |
+
+`tests/test_production_steps_coverage_wave2.py` covers the degraded and fail-closed branches the other
+`test_production_steps_*` files miss: `AgenticQueueStep` in each queue mode and its shadow writers (an
+advisory-source failure composes no queue), the forward-test, module and rule-arm sleeve steps
+(synthetic and abandoned cycles never call a runner; a timeout stops ordering), `RuleShadowStep`'s
+timeout, the inner `MacroStep`/`ProcessingStep`/`ForecastingStep` and `AdvisoryOverlayStep` failure
+paths, the rule-study observe pass, dynamic signal-weight and module-score publishing, symbol ratings,
+the FMP economic-calendar and sector feeds, the state-snapshot gates, the broker clock helpers, the trend/volatility step's term-structure
+feed, and the FMP analyst/earnings/insider overlays (an unreadable archive leaves every column NaN, an
+empty frame never opens the store, the shared feed deadline never starves the last feed). No bug found.
+
+**One real bug, pinned as two strict xfails, production code unchanged:**
+`execution/rule_arm_sleeves.py::_utc` checks `isinstance(dt, datetime)` before `pd.isna`, and `pd.NaT`
+is a `datetime` instance, so `_utc(pd.NaT)` returns `NaT` instead of `None`. Downstream,
+`_shadow_control_open_at` then records a `NaT` as a leg's decision time instead of leaving the symbol
+with no known time. Paper-only (rule-arm sleeves), never the Robinhood queue. Tests:
+`TestUtcAndNumbers::test_nat_is_unknown_none` and `test_an_unknown_source_entry_ts_records_no_time`.
+When it is fixed, both xfails flip to XPASS and fail, which is the reminder to drop the markers.
+
 `tests/test_kill_switch_cli.py` covers the `python -m execution.kill_switch` CLI (every command, the
 `--status` output with both switches on, off, and with empty hand-touched sentinels, and the argparse
 rejection of zero or two commands), the unreadable-sentinel paths (a sentinel that is a directory, or
