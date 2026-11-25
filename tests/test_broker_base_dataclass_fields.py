@@ -36,7 +36,7 @@ def test_order_intent_field_order_is_unchanged():
     assert [f.name for f in dataclasses.fields(OrderIntent)] == [
         "strategy_id", "symbol", "side", "qty", "order_type", "limit_price",
         "time_in_force", "target_qty", "client_order_id", "legs", "dry_run",
-        "priority", "decision_context", "allow_short", "experiment_arm",
+        "priority", "decision_context", "allow_short", "experiment_arm", "session",
     ]
 
 

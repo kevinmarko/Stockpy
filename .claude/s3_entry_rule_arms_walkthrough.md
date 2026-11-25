@@ -35,14 +35,17 @@ loop. Legs and the session's `rule_study_runs` marker are written together in on
 which is undone as a whole if it fails.
 
 ## Arms
-Arm A is the deployed live control: no daily cap, sector cap 2, no run-up cap, size-down floor
-0.25, and regime vetoes skipped on paper. Each other arm changes one rule:
-- B: no sector cap.
+Since amendment 8 (2026-11-25, operator: no caps; `.claude/s3_no_caps_control_walkthrough.md`)
+arm A is the live control with no entry caps: no daily cap, no sector cap, no run-up cap,
+size-down floor 0.25, and regime vetoes skipped on paper. Each other arm puts back one rule:
+- B: sector cap 2.
 - C: run-up cap 0.10.
 - D: regime floor 0.50.
 - E: no regime sizing.
 - F: regime veto applied.
 - G: daily cap 3.
+
+(Before amendment 8, arm A had a sector cap of 2 and B was "no sector cap".)
 
 ## Validity
 - **Golden test:** the arm-A test drives the real `_execute_broker_orders` against the registered

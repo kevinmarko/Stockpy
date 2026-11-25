@@ -51,7 +51,7 @@ describe("navigation taxonomy", () => {
 
   it.each([
     ["trade", ["Agent", "Live Trade Approvals", "Paper Broker", "Portfolio", "Trade History", "Retrospective Journal", "Attribution", "Commands"]],
-    ["strategies", ["Strategy Health", "Strategy Report Card", "Strategy Insights", "Strategy Matrix", "Calibration"]],
+    ["strategies", ["Strategy Health", "Strategy Report Card", "Strategy Insights", "Strategy Matrix", "Calibration", "Rule Tests"]],
     [
       "research",
       [
@@ -191,6 +191,7 @@ describe("tabbed screens (Phase C2 folds)", () => {
       { id: "insights", label: "Insights", to: "/strategies/insights" },
       { id: "matrix", label: "Matrix", to: "/strategies/matrix" },
       { id: "calibration", label: "Calibration", to: "/strategies/calibration" },
+      { id: "rule-tests", label: "Rule Tests", to: "/strategies/rule-tests" },
     ]);
   });
 

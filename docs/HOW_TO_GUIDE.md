@@ -130,7 +130,7 @@ There are no broker API keys to configure: Alpaca was removed 2026-09-30 and the
 | `FMP_NEWS_ENABLED` | `true` | When `true` (and `FMP_API_KEY` is set), Financial Modeling Prep becomes the PRIMARY company-news/earnings-date provider for the `news_catalyst` signal, Opal research briefs, and the Antigravity sentiment agent — recommended, since FMP covers ≥6 months of real news history. Finnhub was removed 2026-09, so FMP is the only news provider; with it off the news-catalyst headline source is empty |
 | `FUNDAMENTALS_SOURCE` | `fmp` | Fundamentals backend: `fmp` (default), `yahoo` (statement-derived), or `yfinance_info` (raw `.info` fallback) |
 | `FORECAST_USE_GARCH_SIGMA` | `true` | Use the GJR-GARCH(1,1) volatility (annualized, converted to daily via ÷√252) as the Monte Carlo sigma, so the MC confidence band widens in turbulent regimes and tightens in calm ones. `false` restores the naive historical-stdev sigma |
-| `FORECAST_PROPHET_WEIGHT` | `0.25` | Weight `w` given to the Prophet 30-day forecast when blending it into the 30-day ensemble: `final = base*(1-w) + prophet*w`. `0.0` disables Prophet's influence on the blend (Prophet must also be installed to have any effect) |
+| `FORECAST_PROPHET_WEIGHT` | `0.0` (was `0.25` before 2026-11-25) | Weight `w` given to the Prophet 30-day forecast when blending it into the 30-day ensemble: `final = base*(1-w) + prophet*w`. `0.0` disables Prophet's influence on the blend (Prophet must also be installed to have any effect) |
 
 ### Exploring Platform Settings (Settings Reference & Dictionary)
 
@@ -283,7 +283,7 @@ grouped as General, Data, Trading and Models & AI. Its main screens:
   - **Needs attention** lists each open item with a link to fix it: phone approvals waiting, a stale queue, the daemon down, the kill switch on, alerts and burn-in safety failures.
   - **System health** says "Systems healthy" only when every input was read live and is fine. Anything it could not read shows as *unknown*, never green. It covers the machinery only; open work is in Needs attention.
   - **Today's decisions** shows what you recorded today (UTC day): acted, modified or passed.
-  - **Feature-freeze progress** shows N of 30 closed pipeline paper trades, with excluded trades and their reasons, the burn-in days and the 90-day track-record gate. It shows "unavailable — reason" rather than a guess when the paper database can't be read. `python scripts/feature_freeze_status.py` stays the canonical count.
+  - **Paper track record** (it was "Feature-freeze progress" until the freeze ended on 2026-11-24) shows N of the target 50 closed pipeline paper trades, with excluded trades and their reasons, the burn-in days and the 90-day track-record gate. It shows "unavailable — reason" rather than a guess when the paper database can't be read. `python scripts/feature_freeze_status.py` stays the canonical count.
 
   Any saved Data App can replace Today as home with its **Set as home** button, and Today stays reachable at `/today`.
 - **Pipeline** (`/pipeline`) — daemon status, run triggers ("Run full advisory pipeline"
@@ -660,6 +660,47 @@ The harness also runs walk-forward analysis (rolling train/test splits) and repo
 
 Paper trading = running with real market data and real logic, but simulated money (no real orders). This is mandatory before going live.
 
+### The Paper Broker screen
+
+**Where:** Trade → Paper Broker. The strip at the top shows equity, cash and buying power. Below it:
+
+- **Portfolio** (default): the summary first (net and gross exposure, unrealized and realized P&L,
+  win rate, and the main_pipeline track record "N of 50"), then allocation by owner. One paper
+  account holds several owners: the main pipeline, pilot sleeves, module sleeves, rule-arm sleeves
+  and manual trades. Only **main pipeline** trades count toward the track record and position sizing,
+  so it is marked "counts". Click an owner to filter the position list; click a symbol in the movers
+  or concentration lists to open it. The position list on the left searches, filters by owner,
+  merges the same symbol across owners and sorts; the right pane shows the selected symbol's legs,
+  entry date, holding days, the main pipeline's ATR stop and distance to it, a price chart since
+  entry, and its orders and closed trades. **Buy** / **Sell** open the Trade tab with it quoted.
+- **Trade**: Quick Trade for any FMP-quotable symbol (manual, paper only).
+- **Orders**, **Closed trades** (with the Autopsy link) and **Trade quality controls**.
+
+Values that can't be measured (no quote, no entry ATR, no stored prices) say "unavailable" with the
+reason rather than showing 0.
+
+### Paper trading sessions
+
+The paper account trades in three sessions: **pre-market** (04:00-09:30 ET), **regular** (09:30-16:00 ET)
+and **after-hours** (16:00-20:00 ET; on half days the close is 13:00 and after-hours runs 13:00-17:00 ET).
+The Paper Broker screen shows the current session, and every order, fill and position records the
+session it happened in. A session shown as "unknown" was not recorded; it is never assumed to be regular.
+
+- Outside regular hours an order must be a **LIMIT** order and fills at the real bid/ask (a buy at the
+  ask, a sell at the bid). An entry is skipped, with an `ext_*` reason shown in words, when the spread is
+  wider than the max spread, the quote is older than the max quote age, or no usable quote exists. The
+  max spread, limit buffer and max quote age are live settings; the help panel on the screen quotes the
+  current values.
+- Extended-hours fills count toward the paper track record and the Kelly sizing sample, like any other
+  main pipeline fill.
+- Real money and Robinhood stay regular-hours only. Extended-hours trading is paper only.
+- The paper account starts at a larger balance, with the sleeve budgets scaled to match; the help panel
+  shows the live starting cash and per-sleeve budgets.
+
+On the Rule Tests screen, a study that was re-based shows a banner with the re-base instant: arm A is the
+no-caps control, each other arm changes one rule, and legs entered before that instant are excluded from
+the read (their close reason reads "Voided (pre-re-base arm)").
+
 ### Start paper trading
 
 1. No broker credentials are needed: the automated pipeline trades on the local FMP paper ledger (Alpaca was removed 2026-09-30).
@@ -744,7 +785,7 @@ kill-switch state at entry, so outcomes can be split by regime. The **advisory r
 and the Robinhood queue are unchanged**: they keep both vetoes. Set
 `PAPER_PIPELINE_SKIP_REGIME_GATES=false` to give the paper pipeline the vetoes back.
 
-Sleeve trades never count toward the feature freeze, never feed the main pipeline's Kelly
+Sleeve trades never count toward the paper track record (closed `main_pipeline` trades), never feed the main pipeline's Kelly
 sizing or scoring Edge Ratio, and stay out of the main pipeline's risk checks. See them on
 **Strategies → Report Card**: the *Paper sleeves* panel shows each sleeve's target, holding,
 closed trades and realized P&L, and each Pilot's *Actual* column includes its sleeves' trades.
@@ -1728,6 +1769,9 @@ Set `ROBINHOOD_EXECUTION_MODE` in `.env`. Roll out strictly `off → review → 
 
 `ROBINHOOD_MAX_NOTIONAL_PER_ORDER` is a hard per-order dollar ceiling; `live`
 requires it `> 0` or `preflight_check.py` fails.
+`ROBINHOOD_MIN_NOTIONAL_PER_ORDER` (default `0` = off) is an optional floor: a BUY the risk
+sizing put below it is rounded up to it, but never above the cap and never for a BUY sized at
+`0`. A rounded-up intent says so (`min_notional_applied`, with the original `sized_notional`).
 
 ### Running it
 
@@ -2383,7 +2427,14 @@ changes scores if `DYNAMIC_SIGNAL_WEIGHTS_MODE` is `on` (default `shadow`).
 
 ## 24. Rule testing
 
-**Where:** Strategy Report Card, section "Rule testing" (read-only). It holds two panels: the
+**Where:** Strategies → **Rule Tests** (`/strategies/rule-tests`) is the full screen: pick a study on
+the left (S1, S2, S3), read its Overview, Arms, Entries, Pre-registration and Results tabs, and use the
+control room below for auto-adoption, rollbacks and the daily read. Before a study's read is frozen
+the screen shows progress only; the Entries tab shows how many legs of each entry are open or closed,
+never which arm closed, and the Results tab stays locked. The same studies also appear, read-only, on
+the Strategy Report Card, section "Rule testing".
+
+**Report Card panels:** Strategy Report Card, section "Rule testing" (read-only). It holds two panels: the
 pre-registered rule studies (`GET /strategy/rule-studies`) and the entry-decision log
 (`GET /strategy/entry-decisions`). Each panel loads on its own, so one failing does not blank the
 other.
@@ -2391,7 +2442,7 @@ other.
 ### Rule studies (S2, the ATR stop)
 
 A rule study paper-trades the live rule against alternatives on the same entries, as shadow legs
-(virtual positions: no orders, no capital, never counted toward the feature freeze). Each study
+(virtual positions: no orders, no capital, never counted toward the paper track record). Each study
 card shows its progress and one **read state**:
 
 | read_state | What it means |

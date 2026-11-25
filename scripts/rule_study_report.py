@@ -134,6 +134,13 @@ from execution.rule_study_read import (  # noqa: E402,F401
     DRAWDOWN_MULTIPLE,
     entry_agreement,
     entry_day_legs,
+    legs_from_start,
+    freeze_identity,
+    _frozen_is_stale,
+    _sleeve_frozen_is_stale,
+    _parse_instant,
+    _snapshot_sleeve_cash,
+    _sleeve_snapshot_fields,
     entry_sign_flip_test,
     entry_table,
     _ET,
@@ -222,7 +229,7 @@ from execution.rule_study_read import (  # noqa: E402,F401
     _WEIGHT_KEY_DECIMALS,
     _ZERO_CLUSTER_TOL,
 )
-from execution.rule_studies import KIND_ENTRY, RULE_STUDIES, RuleStudy, active_studies, get_study  # noqa: E402,F401
+from execution.rule_studies import KIND_ENTRY, RULE_STUDIES, RuleStudy, active_studies, get_study, study_starts_at  # noqa: E402,F401
 
 
 def build_report(
@@ -322,9 +329,11 @@ def _format_sleeves(rep: Dict[str, Any]) -> List[str]:
             if x.get("sleeve_d_with_dropped") is not None:
                 line += (f" [with dropped legs {_fmt_pct(x['sleeve_d_with_dropped'])}"
                          f" ({x['addback_legs']} legs added, {x.get('addback_stale_marks')} at a stale mark, "
-                         f"{x.get('addback_worst_case')} at the worst case ("
-                         f"{x.get('addback_worst_case_stale_close')} with stale closes), {x['addback_unadjusted']} not "
+                         f"{x['addback_unadjusted']} not "
                          f"market-adjusted)]")
+            if x.get("unpriced_open_legs"):
+                line += (f" [{x['unpriced_open_legs']} open legs with no usable close, left out after their "
+                         f"last close ({x.get('unpriced_open_stale_close')} with stale closes)]")
             if x.get("dropped_open_legs"):
                 line += f" [{x['dropped_open_legs']} dropped legs without a realized P&L]"
             if block.get("shadow_frozen"):
@@ -532,7 +541,17 @@ def main(argv=None) -> int:
     store = None
     try:
         store = RuleShadowStore(readonly=True)
-        legs = store.read_frame(strict=True)
+        # Only the active studies' legs, and an entry study's only from its
+        # start instant (the ledger holds every study's history).
+        parts = []
+        for st in studies:
+            if st is None:
+                continue
+            kw: Dict[str, Any] = {"study_ids": [st.study_id]}
+            if st.kind == KIND_ENTRY:
+                kw["since"] = study_starts_at(st)
+            parts.append(store.read_frame(strict=True, **kw))
+        legs = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
     except Exception as exc:  # noqa: BLE001 -- reported; never frozen as an empty read
         legs, legs_error = pd.DataFrame(), f"shadow legs unreadable: {type(exc).__name__}: {exc}"
     today = _today_et()
@@ -570,7 +589,7 @@ def main(argv=None) -> int:
             extra = dict(observed_sessions=observed, observed_error=observed_error, benchmark=benchmark,
                          leg_closes=leg_closes)
             sleeve_in = dict(sleeve_legs=sleeve_legs, sleeves_error=sleeves_error, capacity=capacity,
-                             capacity_error=capacity_error, shadow_legs=None if legs_error else legs,
+                             capacity_error=capacity_error, shadow_legs=None if legs_error else legs_from_start(legs, s),
                              shadow_legs_error=legs_error, **extra)
             if unavailable is None:
                 unavailable = decisions_error or (observed_error if observed_raised else None)

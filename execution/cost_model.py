@@ -65,10 +65,16 @@ class TieredCostModel:
         shares: float,
         price: float,
         order_type: str = "market",
-        market_cap: Optional[float] = None
+        market_cap: Optional[float] = None,
+        spread_paid: bool = False,
     ) -> Dict[str, float]:
         """
         Calculates execution costs for a single transaction (buy or sell).
+
+        ``spread_paid=True`` means the fill already crossed a real bid/ask
+        (extended-hours paper fills at the ask/bid), so the modelled half-spread
+        and market-order slippage are 0; commission, SEC fee and TAF are
+        unchanged. Default False = the original behavior.
         """
         side = side.lower().strip()
         order_type = order_type.lower().strip()
@@ -81,10 +87,12 @@ class TieredCostModel:
         spread_bps = self.spread_bps_by_liquidity.get(tier, 1.0)
         # Bid-ask spread cost is half-spread per transaction side
         spread = shares * price * (spread_bps / 2.0 / 10000.0)
+        if spread_paid:
+            spread = 0.0
         
         # 3. Market impact / Slippage (only for market orders)
         slippage = 0.0
-        if order_type == "market":
+        if order_type == "market" and not spread_paid:
             slippage = shares * price * (self.slippage_bps_market_order / 10000.0)
             
         # 4. Regulatory fees (SEC & TAF apply ONLY to sells)
@@ -114,13 +122,14 @@ class TieredCostModel:
         shares: float,
         price: float,
         order_type: str = "market",
-        market_cap: Optional[float] = None
+        market_cap: Optional[float] = None,
+        spread_paid: bool = False,
     ) -> Dict[str, float]:
         """
         Estimates total round-trip cost (buy side + sell side) for a position.
         """
-        buy_costs = self.calculate_cost("buy", shares, price, order_type, market_cap)
-        sell_costs = self.calculate_cost("sell", shares, price, order_type, market_cap)
+        buy_costs = self.calculate_cost("buy", shares, price, order_type, market_cap, spread_paid)
+        sell_costs = self.calculate_cost("sell", shares, price, order_type, market_cap, spread_paid)
         
         total_dollars = buy_costs["total_dollars"] + sell_costs["total_dollars"]
         trade_value = shares * price

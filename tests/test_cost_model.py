@@ -96,3 +96,22 @@ def test_estimate_round_trip_cost_zero_trade_value_no_division_by_zero():
     round_trip = model.estimate_round_trip_cost("AAPL", shares=0, price=150.0, order_type="market")
 
     assert round_trip["total_bps"] == 0.0
+
+
+def test_spread_paid_zeroes_spread_and_slippage_keeps_fees():
+    model = TieredCostModel()
+    base = model.calculate_cost("sell", 1000, 100.0, "market", None)
+    paid = model.calculate_cost("sell", 1000, 100.0, "market", None, spread_paid=True)
+    assert base["spread"] > 0 and base["slippage"] > 0
+    assert paid["spread"] == 0.0 and paid["slippage"] == 0.0
+    for k in ("commission", "sec_fee", "taf"):
+        assert paid[k] == base[k]
+    assert paid["total_dollars"] == pytest.approx(paid["commission"] + paid["sec_fee"] + paid["taf"])
+
+
+def test_spread_paid_default_false_is_identical():
+    model = TieredCostModel()
+    assert model.calculate_cost("buy", 10, 50.0, "limit", 1e9) == model.calculate_cost(
+        "buy", 10, 50.0, "limit", 1e9, spread_paid=False)
+    rt = model.estimate_round_trip_cost("X", 10, 50.0, "market", None, spread_paid=True)
+    assert rt["spread"] == 0.0 and rt["slippage"] == 0.0

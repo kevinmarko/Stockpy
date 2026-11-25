@@ -8,7 +8,7 @@
  */
 
 import { ApiError, ForecastBackfillConflictError, JobConflictError, JobsListResponse } from "./types";
-import type { EntryDecisionComparison, EntryDecisionGroup, EntryDecisionsResponse, RuleStudiesResponse, RuleStudy, ForwardTestSnapshot, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
+import type { EntryDecisionComparison, EntryDecisionGroup, EntryDecisionsResponse, RuleStudiesResponse, RuleStudy, RuleStudyDetailResponse, RuleStudyEntryRow, RuleStudyPromotionsResponse, RuleStudyRollbackResult, ForwardTestSnapshot, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
   RetrospectiveTradeRecord,
   BatchRetrospectiveInsightsResponse,
   BridgeReliabilityResponse,
@@ -212,6 +212,10 @@ import type { EntryDecisionComparison, EntryDecisionGroup, EntryDecisionsRespons
   DataSyncResult,
   ProviderStatus,
   PaperBrokerAccount,
+  PaperExtQuote,
+  PaperSession,
+  PaperSessionSource,
+  PaperSessionStatus,
   PaperBrokerPosition,
   PaperBrokerOrder,
   PaperBrokerClosedTrade,
@@ -2257,6 +2261,8 @@ const MOCK_DANGEROUS_KEYS = new Set([
   "ADVISORY_ONLY",
   "DRY_RUN",
   "ROBINHOOD_EXECUTION_MODE",
+  // 2026-11-25: real-money BUY round-up floor (never above the per-order cap).
+  "ROBINHOOD_MIN_NOTIONAL_PER_ORDER",
   "DAEMON_AGENTIC_QUEUE_MODE",
   // 2026-11-21: dynamic signal-weight mode (signals/dynamic_weights.py).
   "DYNAMIC_SIGNAL_WEIGHTS_MODE",
@@ -2729,13 +2735,13 @@ const TUNABLE_DEFS: MockTunableDef[] = [
     group: "Regime Model",
     key: "HMM_CALIBRATION_TEMPERATURE",
     type: "number",
-    value: 64.0,
-    default: 64.0,
+    value: 20.0,
+    default: 20.0,
     min: 1,
     max: 128,
     step: 1,
     description:
-      "Temperature T (>= 1.0) for the calibrated HMM measure: each row's emission log-likelihood is divided by T before the forward pass. Default 64 (2026-11-23) undoes the evidence inflation of the persistent level features; 1.0 = no tempering. Used only when HMM_REGIME_CALIBRATION_ENABLED is True.",
+      "Temperature T (>= 1.0) for the calibrated HMM measure: each row's emission log-likelihood is divided by T before the forward pass. Default 20 (2026-11-25, the validated V3X cell; 64 on 11-23..11-25) undoes the evidence inflation of the persistent level features; 1.0 = no tempering. Used only when HMM_REGIME_CALIBRATION_ENABLED is True.",
   },
   // 2026-11-23: transition floor, served by the live "Regime Model" group.
   {
@@ -4388,6 +4394,17 @@ const FEATURE_FLAGS_TUNABLE_DEFS: MockTunableDef[] = [
   },
   {
     group: "Write & Execution Gates",
+    key: "ROBINHOOD_MIN_NOTIONAL_PER_ORDER",
+    type: "number",
+    value: 0,
+    default: 0,
+    min: 0,
+    step: 10,
+    description:
+      "Dollar floor for a real-money Robinhood BUY: a sized BUY below it is rounded up to it, never above ROBINHOOD_MAX_NOTIONAL_PER_ORDER and never for a BUY sized at 0. 0 = off.",
+  },
+  {
+    group: "Write & Execution Gates",
     key: "DAEMON_AGENTIC_QUEUE_MODE",
     type: "enum",
     value: "off",
@@ -4705,8 +4722,9 @@ const FEATURE_FLAGS_TUNABLE_DEFS: MockTunableDef[] = [
     group: "Write & Execution Gates",
     key: "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS",
     type: "number",
-    value: 5,
-    default: 5,
+    // Off by default since 2026-11-25 (operator: entry filters removed).
+    value: 0,
+    default: 0,
     min: 0,
     max: 30,
     step: 1,
@@ -7898,7 +7916,7 @@ const MOCK_COMMAND_MANIFEST: CommandManifest = {
  * of its own) to exercise the "field genuinely absent" rendering path too.
  */
 // Honest fixtures for GET /readiness (pilots/readiness.py). The default is the
-// REALISTIC current state: still frozen (7 of 30 closed main_pipeline trades),
+// REALISTIC state: 7 of the target 50 closed main_pipeline trades (below the old 30 minimum),
 // one operator-excluded trade, a low-sample win rate, one open position with
 // no stored mark (unmeasured, never 0), and the track-record block UNAVAILABLE
 // (PAPER_TRADING_START_DATE unset) so the degraded path always renders.
@@ -9486,7 +9504,12 @@ const S2_PREREG: NonNullable<RuleStudy["preregistered"]> = {
   one_sided_alpha: 0.025,
   bootstrap_draws: 10000,
   bootstrap_seed: 20261124,
+  rebased_at: null,
+  starts_at: "2026-11-24T05:00:00+00:00", // 00:00 ET of start_date (never re-based)
 };
+
+/** Sample re-base instant of the S3 fixtures (mock only; the live value comes from the registry). */
+const S3_MOCK_REBASED_AT = "2026-11-25T19:00:00+00:00";
 
 function s2Study(over: Partial<RuleStudy>): RuleStudy {
   return {
@@ -9559,9 +9582,204 @@ function ruleStudiesPayload(studies: RuleStudy[], error: string | null = null): 
   return { generated_at: RS_GENERATED_AT, today_et: "2026-11-24", error, studies };
 }
 
+/** S3 (entry study, re-based: arm A = no caps, B..G each put one rule back): plans in
+ *  sessions, not entries; one arm (B, sector cap 2 back on) has legs since the re-base. */
+export function s3Study(over: Partial<RuleStudy>): RuleStudy {
+  return {
+    study_id: "s3_entry_rules",
+    title: "S3: entry caps and regime levels (one change per arm vs live)",
+    doc_path: "docs/experiments/s3_entry_rules.md",
+    status: "active",
+    kind: "entry",
+    preregistered: {
+      start_date: "2026-11-25",
+      rebased_at: S3_MOCK_REBASED_AT,
+      starts_at: S3_MOCK_REBASED_AT,
+      arms: { A: 2.5, B: 2.5, C: 2.5, D: 2.5, E: 2.5, F: 2.5, G: 2.5, H: 2.5 },
+      control_arm: "A",
+      // Like the live payload: an entry study has no single control_setting.
+      planned_days: 60,
+      min_divergent_weeks: 8,
+      min_agreement_entries: 30,
+      max_row_lost_share: 0.1,
+      benchmark_symbol: "SPY",
+      hard_stop_weeks: 26,
+      min_shadow_agreement: 0.9,
+      one_sided_alpha: 0.05,
+      bootstrap_draws: 10000,
+      bootstrap_seed: 20261124,
+    },
+    live_control_value: 2.5,
+    // Live paper entry rules vs arm A (settings only). The sector cap is off
+    // live (0), matching arm A's "no caps" control.
+    entry_rules_check: [
+      { rule: "max_new_entries_per_day", label: "Daily entry cap", setting: "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", live: null, live_readable: true, control: null, matches: true },
+      { rule: "max_positions_per_sector", label: "Sector cap", setting: "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", live: null, live_readable: true, control: null, matches: true },
+      { rule: "max_runup_20d", label: "20-day run-up cap", setting: "PAPER_PIPELINE_MAX_RUNUP_20D", live: null, live_readable: true, control: null, matches: true },
+      { rule: "regime_size_floor", label: "Regime size floor", setting: "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER", live: 0.25, live_readable: true, control: 0.25, matches: true },
+      { rule: "earnings_blackout_days", label: "Earnings blackout", setting: "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", live: null, live_readable: true, control: null, matches: true },
+      { rule: "regime_veto", label: "Regime veto", setting: "PAPER_PIPELINE_REGIME_VETO_ENABLED", live: false, live_readable: true, control: false, matches: true },
+    ],
+    paused: false,
+    pause_reason: null,
+    read_state: "collecting",
+    read_state_detail: null,
+    progress: {
+      entries: 0,
+      legs_per_arm: {
+        A: { open: 0, closed: 0, row_lost: 0, total: 0 },
+        B: { open: 5, closed: 0, row_lost: 0, total: 5 },
+        C: { open: 0, closed: 0, row_lost: 0, total: 0 },
+        D: { open: 0, closed: 0, row_lost: 0, total: 0 },
+        E: { open: 0, closed: 0, row_lost: 0, total: 0 },
+        F: { open: 0, closed: 0, row_lost: 0, total: 0 },
+        G: { open: 0, closed: 0, row_lost: 0, total: 0 },
+      },
+      divergent_pairs_in_cohort: null,
+      weeks_elapsed: 0.14,
+      // Honest: arms with no legs have an unmeasured share (null), not 0.
+      row_lost_share: { A: null, B: 0, C: null, D: null, E: null, F: null, G: null },
+      shadow_agreement: {
+        definition: "jaccard of arm A (symbol, ET session) entries vs live taken entry decisions, observed sessions only",
+        rate: null,
+        matches: 0,
+        comparable: 7,
+        live_taken: 7,
+        shadow_entries: 0,
+        threshold: 0.9,
+        min_entries: 30,
+        reason: "7 live taken entries in observed sessions < 30 needed",
+        excluded_non_rule_close: null,
+      },
+      read_point: false,
+      read_point_reason: null,
+      sessions: 1,
+      planned_days: 60,
+      unobserved_sessions: 0,
+      divergent_weeks_per_arm: { B: 1, C: 0, D: 0, E: 0, F: 0, G: 0 },
+      min_divergent_weeks: 8,
+      hard_stop: false,
+    },
+    frozen_read: null,
+    ...over,
+  };
+}
+
+const RS_DETAIL_WITHHELD =
+  "Before the frozen read, an entry shows only how many of its legs are open, closed or lost, never which arm closed (pre-registration: no peeking).";
+
+function s2Entry(symbol: string, open: number, closed: number): RuleStudyEntryRow {
+  return { symbol, entry_ts: "2026-11-24T15:07:00+00:00", arms_with_leg: ["A", "B", "C"], counts: { open, closed, row_lost: 0 }, per_arm: null };
+}
+
+export const MOCK_RULE_STUDY_DETAIL: Record<string, RuleStudyDetailResponse> = {
+  s2_atr_stop: {
+    generated_at: RS_GENERATED_AT,
+    study_id: "s2_atr_stop",
+    error: null,
+    read_state: "collecting",
+    per_arm_outcomes_visible: false,
+    withheld_reason: RS_DETAIL_WITHHELD,
+    arms: [
+      { arm: "A", is_control: true, atr_stop_multiple: 2.5, entry_rules: null, differs_by: null },
+      { arm: "B", is_control: false, atr_stop_multiple: 2.0, entry_rules: null, differs_by: "ATR stop 2.0× (control 2.5×)" },
+      { arm: "C", is_control: false, atr_stop_multiple: 3.5, entry_rules: null, differs_by: "ATR stop 3.5× (control 2.5×)" },
+    ],
+    entries: [
+      s2Entry("CRAI", 3, 0), s2Entry("NXST", 2, 1), s2Entry("STX", 3, 0), s2Entry("FIX", 1, 2),
+      s2Entry("PBF", 3, 0), s2Entry("PK", 3, 0),
+      // A leg with no entry time (honest null) renders "unavailable", not a fake date.
+      { symbol: "WMT", entry_ts: null, arms_with_leg: ["A", "B", "C"], counts: { open: 3, closed: 0, row_lost: 0 }, per_arm: null },
+    ],
+    entries_error: null,
+    amendments: [],
+    amendments_error: null,
+    doc_path: "docs/experiments/s2_atr_stop.md",
+    rebased_at: null,
+    starts_at: "2026-11-24T05:00:00+00:00",
+    excluded_before_start: 0,
+  },
+  s3_entry_rules: {
+    generated_at: RS_GENERATED_AT,
+    study_id: "s3_entry_rules",
+    error: null,
+    read_state: "collecting",
+    per_arm_outcomes_visible: false,
+    withheld_reason: RS_DETAIL_WITHHELD,
+    arms: [
+      { arm: "A", is_control: true, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: null, max_runup_20d: null, regime_size_floor: 0.25, regime_veto: false, earnings_blackout_days: null }, differs_by: null },
+      { arm: "B", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: 2, max_runup_20d: null, regime_size_floor: 0.25, regime_veto: false, earnings_blackout_days: null }, differs_by: "sector cap 2 (control off)" },
+      { arm: "C", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: null, max_runup_20d: 0.1, regime_size_floor: 0.25, regime_veto: false, earnings_blackout_days: null }, differs_by: "run-up cap 0.1 (control off)" },
+      { arm: "D", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: null, max_runup_20d: null, regime_size_floor: 0.5, regime_veto: false, earnings_blackout_days: null }, differs_by: "regime floor 0.5 (control 0.25)" },
+      { arm: "E", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: null, max_runup_20d: null, regime_size_floor: 1, regime_veto: false, earnings_blackout_days: null }, differs_by: "regime floor 1.0 (control 0.25)" },
+      { arm: "F", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: null, max_runup_20d: null, regime_size_floor: 0.25, regime_veto: true, earnings_blackout_days: null }, differs_by: "regime veto on (control off)" },
+      { arm: "G", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: 3, max_positions_per_sector: null, max_runup_20d: null, regime_size_floor: 0.25, regime_veto: false, earnings_blackout_days: null }, differs_by: "daily cap 3 (control off)" },
+      { arm: "H", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: null, max_runup_20d: null, regime_size_floor: 0.25, regime_veto: false, earnings_blackout_days: 5 }, differs_by: "earnings blackout days 5 (control off)" },
+    ],
+    // Honest degraded branch: the shadow ledger could not be read.
+    entries: null,
+    entries_error: "shadow legs unreadable: OperationalError: database is locked",
+    amendments: [
+      { title: "2026-11-24, before the start (no leg had opened)", date: "2026-11-24" },
+      { title: "2026-11-24, amendment 4: the start moves to 2026-11-24 (operator; before any leg opened)", date: "2026-11-24" },
+      { title: "Amendment with no date in its title", date: null },
+    ],
+    amendments_error: null,
+    doc_path: "docs/experiments/s3_entry_rules.md",
+    rebased_at: S3_MOCK_REBASED_AT,
+    starts_at: S3_MOCK_REBASED_AT,
+    // The shadow ledger is unreadable in this branch, so nothing could be counted.
+    excluded_before_start: null,
+  },
+};
+
+export const MOCK_RULE_STUDY_PROMOTIONS: Record<"empty" | "history" | "error", RuleStudyPromotionsResponse> = {
+  empty: {
+    generated_at: RS_GENERATED_AT, error: null, auto_adopt_enabled: true, rollback_writes_enabled: true,
+    rows: [], adoptions: 0, cumulative_false_adoption_bound: 0,
+    bound_note: "1 − Π(1 − α) over every adoption so far (README adoption ledger); 0 while nothing has been adopted.",
+  },
+  history: {
+    generated_at: RS_GENERATED_AT, error: null, auto_adopt_enabled: true, rollback_writes_enabled: true,
+    rows: [
+      { id: 2, study_id: "s3_entry_rules", arm: null, key: null, value_before: null, value_after: null, status: "refused",
+        reason: "sleeve read disagrees with the shadow read", actor: "rule_study_promotion:s3_entry_rules:B",
+        status_since: "2027-02-20T21:00:00+00:00", created_at: "2027-02-20T21:00:00+00:00", updated_at: "2027-02-20T21:00:00+00:00" },
+      { id: 1, study_id: "s2_atr_stop", arm: "C", key: "PAPER_PIPELINE_ATR_STOP_MULTIPLE", value_before: 2.5, value_after: 3.5,
+        status: "applied", reason: "applied: frozen ADOPT", actor: "rule_study_promotion:s2_atr_stop:C",
+        status_since: "2027-03-02T21:00:00+00:00", created_at: "2027-03-02T21:00:00+00:00", updated_at: "2027-03-02T21:00:00+00:00" },
+    ],
+    adoptions: 1, cumulative_false_adoption_bound: 0.025,
+    bound_note: "1 − Π(1 − α) over every adoption so far (README adoption ledger); 0 while nothing has been adopted.",
+  },
+  error: {
+    generated_at: RS_GENERATED_AT, error: "promotion audit unreadable: OperationalError: no such column",
+    auto_adopt_enabled: null, rollback_writes_enabled: null, rows: [], adoptions: null,
+    cumulative_false_adoption_bound: null, bound_note: null,
+  },
+};
+
 export const MOCK_RULE_STUDIES = {
   /** Early state: agreement unavailable (fewer than the minimum comparable closes). */
   collecting: ruleStudiesPayload([s2Study({})]),
+  /** The Rule Tests screen's default: S2 (exit) beside S3 (entry). */
+  lab: ruleStudiesPayload([s2Study({}), s3Study({})]),
+  /** S3 paused: the live sector cap is 2 while arm A (the no-caps control) has it off. */
+  lab_sector_cap_differs: ruleStudiesPayload([
+    s2Study({}),
+    s3Study({
+      paused: true,
+      pause_reason: "entry_control_changed:PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR=2 != arm A off",
+      entry_rules_check: [
+        { rule: "max_new_entries_per_day", label: "Daily entry cap", setting: "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", live: null, live_readable: true, control: null, matches: true },
+        { rule: "max_positions_per_sector", label: "Sector cap", setting: "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", live: 2, live_readable: true, control: null, matches: false },
+        { rule: "max_runup_20d", label: "20-day run-up cap", setting: "PAPER_PIPELINE_MAX_RUNUP_20D", live: null, live_readable: false, control: null, matches: null },
+        { rule: "regime_size_floor", label: "Regime size floor", setting: "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER", live: 0.25, live_readable: true, control: 0.25, matches: true },
+        { rule: "earnings_blackout_days", label: "Earnings blackout", setting: "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", live: null, live_readable: true, control: null, matches: true },
+        { rule: "regime_veto", label: "Regime veto", setting: "PAPER_PIPELINE_REGIME_VETO_ENABLED", live: false, live_readable: true, control: false, matches: true },
+      ],
+    }),
+  ]),
   /** Live setting 3.0 != arm A 2.5: no new legs open. */
   paused: ruleStudiesPayload([
     s2Study({
@@ -10012,7 +10230,28 @@ export const mockApi = {
     },
     getRuleStudies: async (): Promise<RuleStudiesResponse> => {
       await delay(300);
-      return MOCK_RULE_STUDIES.collecting;
+      return MOCK_RULE_STUDIES.lab;
+    },
+    getRuleStudyDetail: async (studyId: string): Promise<RuleStudyDetailResponse> => {
+      await delay(250);
+      const d = MOCK_RULE_STUDY_DETAIL[studyId];
+      if (!d) throw new ApiError("No registered rule study", 404);
+      return d;
+    },
+    getRuleStudyPromotions: async (): Promise<RuleStudyPromotionsResponse> => {
+      await delay(250);
+      return MOCK_RULE_STUDY_PROMOTIONS.empty;
+    },
+    rollbackRuleStudyPromotion: async (promotionId: number, dryRun: boolean): Promise<RuleStudyRollbackResult> => {
+      await delay(300);
+      if (dryRun) {
+        return { study_id: "s2_atr_stop", status: "would_rollback", reason: "live value still equals the promoted value",
+          key: "PAPER_PIPELINE_ATR_STOP_MULTIPLE", value_before: 3.5, value_after: 3.5, promotion_id: promotionId,
+          wrote: false, dry_run: true, applies: null };
+      }
+      return { study_id: "s2_atr_stop", status: "refused",
+        reason: "live_changed_since_apply: PAPER_PIPELINE_ATR_STOP_MULTIPLE=3.0 != value written 3.5; roll back by hand",
+        promotion_id: promotionId, wrote: false, dry_run: false, applies: null };
     },
     getEntryDecisions: async (since?: string): Promise<EntryDecisionsResponse> => {
       await delay(300);
@@ -10102,7 +10341,7 @@ export const mockApi = {
       };
       return {
         enabled: true,
-        sleeve_cash: 2000,
+        sleeve_cash: 20000,
         targets_available: true,
         generated_at: new Date().toISOString(),
         session_date: "2026-11-23",
@@ -10944,6 +11183,16 @@ export const mockApi = {
       dynamic_weights_min_multiplier: 0.25,
       dynamic_weights_ic_horizon_days: 10,
       dynamic_weights_ic_window_days: 60,
+      // Extended-hours paper fills + paper account / sleeve budgets (settings defaults
+      // at the $1M paper scale).
+      paper_ext_max_spread_bps: 75,
+      paper_ext_limit_buffer_bps: 10,
+      paper_ext_max_quote_age_seconds: 300,
+      paper_ext_exit_limit_buffer_bps: 50,
+      fmp_paper_starting_cash: 1000000,
+      forward_test_sleeve_cash: 20000,
+      module_sleeve_cash: 15000,
+      rule_arm_sleeve_cash: 45000,
     });
   },
 
@@ -13553,10 +13802,32 @@ export const mockApi = {
     // Seed on first read too: tickets gate orders on this cash figure, so an
     // unseeded $0 account made the very first mock order impossible.
     ensureMockPaperAccountSeeded();
-    return paperAccount;
+    // Every mock position is marked at its fill price, so nothing is unpriced.
+    const account: PaperBrokerAccount = { ...paperAccount, unpriced_symbols: [], error: null };
+    return account;
   },
   async getPaperBrokerPositions() {
     return paperPositions;
+  },
+  async getPaperBrokerSession() {
+    return delay(structuredClone(mockPaperSession.current));
+  },
+  async getPaperPortfolio() {
+    return delay(MOCK_PAPER_PORTFOLIO);
+  },
+  async getPaperPositionDetail(symbol: string) {
+    const sym = symbol.toUpperCase();
+    if (sym === MOCK_PAPER_POSITION_DETAIL.symbol) return delay(MOCK_PAPER_POSITION_DETAIL);
+    const legs = MOCK_PAPER_PORTFOLIO.positions.filter((p) => p.symbol === sym);
+    if (legs.length === 0) return delay(mockPaperPositionNotHeld(sym));
+    return delay({
+      ...mockPaperPositionNotHeld(sym),
+      legs: legs.map((l) => ({ ...l, stop: null, stop_reason: l.owner_kind === "main_pipeline" ? "entry ATR unavailable" : "not main_pipeline" })),
+      net_qty: legs.reduce((a, l) => a + l.qty, 0),
+      net_value: legs.some((l) => l.market_value == null) ? null : legs.reduce((a, l) => a + (l.market_value as number), 0),
+      orders: paperOrders.filter((o) => o.symbol === sym),
+      closed_trades: paperClosedTrades.filter((t) => t.symbol === sym),
+    });
   },
   async getPaperBrokerOrders(_limit?: number) {
     return paperOrders;
@@ -14419,8 +14690,8 @@ const PAPER_BROKER_TUNABLE_DEFS: MockTunableDef[] = [
     group: "Paper Broker Configuration",
     key: "FMP_PAPER_STARTING_CASH",
     type: "number",
-    value: 100000.0,
-    default: 100000.0,
+    value: 1000000.0,
+    default: 1000000.0,
     min: 0,
     max: 10000000,
     step: 1000,
@@ -14436,9 +14707,220 @@ const PAPER_BROKER_TUNABLE_DEFS: MockTunableDef[] = [
     description:
       "Gates POST /pilots/paper-broker/reset. If false, resets are blocked.",
   },
+  {
+    group: "Extended-hours paper fills",
+    key: "PAPER_EXT_MAX_SPREAD_BPS",
+    type: "number",
+    value: 75.0,
+    default: 75.0,
+    min: 0.5,
+    max: 1000,
+    step: 5,
+    description: "Extended-hours paper fills skip a quote whose bid/ask spread over the mid is wider than this (bps).",
+  },
+  {
+    group: "Extended-hours paper fills",
+    key: "PAPER_EXT_LIMIT_BUFFER_BPS",
+    type: "number",
+    value: 10.0,
+    default: 10.0,
+    min: 0,
+    max: 500,
+    step: 1,
+    description: "Extended-hours paper orders are LIMIT orders: BUY at ask x (1 + buffer), SELL at bid x (1 - buffer) (bps).",
+  },
+  {
+    group: "Extended-hours paper fills",
+    key: "PAPER_EXT_MAX_QUOTE_AGE_SECONDS",
+    type: "number",
+    value: 300.0,
+    default: 300.0,
+    min: 1,
+    max: 3600,
+    step: 10,
+    description: "An aftermarket bid/ask older than this many seconds is stale: no extended-hours paper fill.",
+  },
+  {
+    group: "Extended-hours paper fills",
+    key: "PAPER_EXT_EXIT_LIMIT_BUFFER_BPS",
+    type: "number",
+    value: 50.0,
+    default: 50.0,
+    min: 0,
+    max: 500,
+    step: 5,
+    description: "Extended-hours paper exits sell at bid x (1 - buffer), a wider buffer so a falling pre-market gap still fills at the bid (bps).",
+  },
+  {
+    group: "Sleeve budgets",
+    key: "FORWARD_TEST_SLEEVE_CASH",
+    type: "number",
+    value: 20000.0,
+    default: 20000.0,
+    min: 1,
+    max: 1000000,
+    step: 500,
+    description: "Notional each forward-test (Pilot variant) sleeve starts with.",
+  },
+  {
+    group: "Sleeve budgets",
+    key: "MODULE_SLEEVE_CASH",
+    type: "number",
+    value: 15000.0,
+    default: 15000.0,
+    min: 1,
+    max: 1000000,
+    step: 500,
+    description: "Notional each signal-module sleeve starts with.",
+  },
+  {
+    group: "Sleeve budgets",
+    key: "RULE_ARM_SLEEVE_CASH",
+    type: "number",
+    value: 45000.0,
+    default: 45000.0,
+    min: 1,
+    max: 1000000,
+    step: 500,
+    description: "Notional each rule-arm sleeve starts with.",
+  },
 ];
 
-let paperAccount: PaperBrokerAccount = { equity: 0, cash: 0, buying_power: 0 };
+// ---------------------------------------------------------------------------
+// Extended-hours paper sessions (pilots/paper_sessions.py). Honest branches:
+// a pre-market fill with its full quote, a post-market fill whose quote is
+// missing bid_size and spread, a regular order (order_kind null, session from
+// the order time), legacy closed trades with both sessions unknown, a closed
+// trade exited in the post session and one exited in the regular session.
+// ---------------------------------------------------------------------------
+export const MOCK_EXT_QUOTE_FULL: PaperExtQuote = {
+  bid: 187.42, ask: 187.61, bid_size: 400, ask_size: 300,
+  quote_ts: "2026-11-23T13:14:52+00:00", quote_age_s: 8, spread_bps: 10.13,
+  limit_price: 187.8, fill_side: "ask", qty_over_touch_size: 0.004,
+};
+/** A post-session quote the vendor sent without bid_size; spread not computable. */
+export const MOCK_EXT_QUOTE_PARTIAL: PaperExtQuote = {
+  bid: 712.1, ask: 714.95, bid_size: null, ask_size: 40,
+  quote_ts: "2026-11-20T22:09:31+00:00", quote_age_s: 29, spread_bps: null,
+  limit_price: 715.66, fill_side: "ask", qty_over_touch_size: null,
+};
+
+const MOCK_UNKNOWN_SESSIONS = {
+  entry_session: null, entry_session_source: null, entry_ext_quote: null,
+  exit_session: null, exit_session_source: null, exit_ext_quote: null,
+  session_error: null,
+} as const;
+
+/** Mirrors pilots/paper_sessions.py's order-time rule (no holiday calendar in the mock:
+ *  weekday 09:30-16:00 ET reads regular, anything else unknown). */
+function mockRegularByClock(iso: string): boolean {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York", weekday: "short", hour: "2-digit", minute: "2-digit", hour12: false,
+  }).formatToParts(new Date(iso));
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+  if (get("weekday") === "Sat" || get("weekday") === "Sun") return false;
+  const minutes = (Number(get("hour")) % 24) * 60 + Number(get("minute"));
+  return minutes >= 570 && minutes <= 960;
+}
+function mockOrderTimeSession(iso: string): { session: PaperSession | null; session_source: PaperSessionSource | null } {
+  return mockRegularByClock(iso) ? { session: "regular", session_source: "order_time" } : { session: null, session_source: null };
+}
+function mockEntryFromOrderTime(iso: string) {
+  return mockRegularByClock(iso)
+    ? { entry_session: "regular" as const, entry_session_source: "entry_order" as const, entry_ext_quote: null, session_error: null }
+    : { entry_session: null, entry_session_source: null, entry_ext_quote: null, session_error: null };
+}
+
+const MOCK_EXT_PAPER_ORDERS: PaperBrokerOrder[] = [
+  {
+    order_id: "mock_ext_pre_fix_1", symbol: "FIX", side: "BUY", qty: 1.2, price: 187.61,
+    status: "filled", filled_qty: 1.2, filled_avg_price: 187.61, created_at: "2026-11-23T13:15:00+00:00",
+    strategy_id: "main_pipeline", pilot_id: null, experiment_arm: null,
+    order_kind: "ext_pre", session: "pre", session_source: "order_kind", ext_quote: MOCK_EXT_QUOTE_FULL,
+    session_error: null,
+  },
+  {
+    order_id: "mock_ext_post_idxx_1", symbol: "IDXX", side: "BUY", qty: 0.42, price: 714.95,
+    status: "filled", filled_qty: 0.42, filled_avg_price: 714.95, created_at: "2026-11-20T22:10:00+00:00",
+    strategy_id: "module/news_catalyst", pilot_id: null, experiment_arm: null,
+    order_kind: "ext_post", session: "post", session_source: "order_kind", ext_quote: MOCK_EXT_QUOTE_PARTIAL,
+    session_error: null,
+  },
+];
+
+const MOCK_EXT_PAPER_CLOSED_TRADES: PaperBrokerClosedTrade[] = [
+  {
+    trade_id: 106, strategy_id: "main_pipeline", pilot_id: null, experiment_arm: null,
+    symbol: "NVDA", side: "BUY", qty: 2, entry_ts: "2026-11-24T15:20:00+00:00", entry_price: 181.2,
+    exit_ts: "2026-11-24T22:40:00+00:00", exit_price: 183.05, commission: 0.37,
+    realized_pnl: 3.33, realized_pnl_pct: 0.01021, holding_period_days: 0.3,
+    close_reason: "signal_sell",
+    exit_context_json: JSON.stringify({ exit_session: "post", ext_quote: { bid: 183.05, ask: 183.31, fill_side: "bid", spread_bps: 14.2 } }),
+    leg_group_id: null,
+    entry_session: "regular", entry_session_source: "entry_snapshot", entry_ext_quote: null,
+    exit_session: "post", exit_session_source: "exit_context",
+    exit_ext_quote: { bid: 183.05, ask: 183.31, bid_size: null, ask_size: null, quote_ts: null, quote_age_s: null,
+                      spread_bps: 14.2, limit_price: null, fill_side: "bid", qty_over_touch_size: null },
+    session_error: null,
+  },
+  {
+    trade_id: 107, strategy_id: "main_pipeline", pilot_id: null, experiment_arm: null,
+    symbol: "COST", side: "BUY", qty: 0.5, entry_ts: "2026-11-21T12:30:00+00:00", entry_price: 902.4,
+    exit_ts: "2026-11-24T16:05:00+00:00", exit_price: 898.1, commission: 0.45,
+    realized_pnl: -2.6, realized_pnl_pct: -0.00476, holding_period_days: 3.15,
+    close_reason: "stop_atr",
+    exit_context_json: JSON.stringify({ exit_session: "regular" }),
+    leg_group_id: null,
+    entry_session: "pre", entry_session_source: "entry_snapshot",
+    entry_ext_quote: { ...MOCK_EXT_QUOTE_FULL, bid: 902.1, ask: 902.4, limit_price: 903.3, quote_ts: "2026-11-21T12:29:50+00:00" },
+    exit_session: "regular", exit_session_source: "exit_context", exit_ext_quote: null,
+    session_error: null,
+  },
+];
+
+export const MOCK_PAPER_SESSION_PRE: PaperSessionStatus = {
+  generated_at: "2026-11-25T13:00:00+00:00",
+  state: "pre",
+  session: "pre",
+  clock_source: "offline_calendar",
+  window_start: "2026-11-25T09:00:00+00:00",
+  window_end: "2026-11-25T14:30:00+00:00",
+  reason: null,
+  settings: { max_spread_bps: 75, limit_buffer_bps: 10, max_quote_age_seconds: 300, exit_limit_buffer_bps: 50 },
+  ext_skips_today: [
+    { reason: "ext_spread_too_wide", count: 120, symbols: 4 },
+    { reason: "ext_stale_quote", count: 2, symbols: 1 },
+  ],
+  ext_skips_error: null,
+  ext_skips_scope: "main_pipeline entry decisions only (names = distinct symbols, decisions = one row per cycle and symbol); blocked extended exits and sleeve skips are not recorded",
+};
+export const MOCK_PAPER_SESSION_CLOSED: PaperSessionStatus = {
+  ...MOCK_PAPER_SESSION_PRE,
+  generated_at: "2026-11-26T02:00:00+00:00",
+  state: "closed",
+  session: null,
+  window_start: null,
+  window_end: null,
+  reason: "outside the paper sessions today (pre 04:00-09:30 ET, regular to 16:00 ET, post 16:00 ET + 4 h)",
+  ext_skips_today: [],
+};
+export const MOCK_PAPER_SESSION_UNKNOWN: PaperSessionStatus = {
+  ...MOCK_PAPER_SESSION_PRE,
+  state: "unknown",
+  session: null,
+  window_start: null,
+  window_end: null,
+  reason: "NYSE holiday calendar unavailable",
+  ext_skips_today: null,
+  ext_skips_error: "entry_decisions has no session column yet (extended-hours entry decisions are not recorded on this database)",
+};
+/** What mockApi.getPaperBrokerSession serves; tests flip it (e.g. `mockPaperSession.current = MOCK_PAPER_SESSION_CLOSED`). */
+export const mockPaperSession: { current: PaperSessionStatus } = { current: MOCK_PAPER_SESSION_PRE };
+
+// The mock's own ledger state is always numeric; getPaperBrokerAccount serves
+// it as the PaperBrokerAccount contract (unpriced_symbols / error added).
+type MockPaperAccountState = { equity: number; cash: number; buying_power: number };
+let paperAccount: MockPaperAccountState = { equity: 0, cash: 0, buying_power: 0 };
 // Distinguishes "never seeded" from "legitimately drained to zero by
 // trading" -- the account's cash/equity values alone can't tell those apart,
 // since both are genuinely 0 in the drained case.
@@ -14446,10 +14928,908 @@ let paperAccountInitialized = false;
 
 function ensureMockPaperAccountSeeded(): void {
   if (!paperAccountInitialized) {
-    paperAccount = { equity: 100000, cash: 100000, buying_power: 100000 };
+    paperAccount = { equity: 1000000, cash: 1000000, buying_power: 1000000 };
     paperAccountInitialized = true;
   }
 }
+/**
+ * Paper portfolio workbench fixtures (GET /pilots/paper-broker/portfolio,
+ * /pilots/paper-broker/positions/{symbol}/detail). A 20-position slice of the live
+ * paper book on 2026-11-25, with honest branches: one module position is unpriced
+ * (null mark, excluded from P&L sums and counted in unpriced_positions), ABR has no
+ * entry time, and the macd-trend SPY leg is a SHORT (negative market value).
+ */
+export const MOCK_PAPER_PORTFOLIO: import("./types").PaperPortfolioResponse = {
+ "generated_at": "2026-11-25T15:00:00+00:00",
+ "error": null,
+ "account": {
+  "equity": 1004624.19,
+  "cash": 978337.96,
+  "long_value": 9974.57,
+  "short_value": -1992.32,
+  "gross_exposure": 11966.89,
+  "net_exposure": 7982.25,
+  "gross_pct": 0.011912,
+  "net_pct": 0.007946
+ },
+ "unrealized_pl": -391.8,
+ "unpriced_positions": 1,
+ "positions": [
+  {
+   "symbol": "MFIN",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "owner_label": "main_pipeline",
+   "counts_toward_track_record": true,
+   "side": "long",
+   "qty": 24.950032,
+   "avg_cost": 9.705,
+   "current_price": 9.69,
+   "market_value": 241.77,
+   "unrealized_pl": -0.37,
+   "unrealized_pl_pct": -0.00155,
+   "pct_of_equity": 0.000241,
+   "entry_ts": "2026-11-17T15:00:00+00:00",
+   "holding_days": 8.0,
+   "entry_session": "regular",
+   "entry_session_source": "entry_order",
+   "entry_ext_quote": null
+  },
+  {
+   "symbol": "WTM",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "owner_label": "main_pipeline",
+   "counts_toward_track_record": true,
+   "side": "long",
+   "qty": 0.108726,
+   "avg_cost": 2213.084,
+   "current_price": 2210.6,
+   "market_value": 240.35,
+   "unrealized_pl": -0.27,
+   "unrealized_pl_pct": -0.00112,
+   "pct_of_equity": 0.000239,
+   "entry_ts": "2026-11-18T15:01:00+00:00",
+   "holding_days": 7.0,
+   "entry_session": "regular",
+   "entry_session_source": "entry_order",
+   "entry_ext_quote": null
+  },
+  {
+   "symbol": "AM",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "owner_label": "main_pipeline",
+   "counts_toward_track_record": true,
+   "side": "long",
+   "qty": 24.82492,
+   "avg_cost": 19.77,
+   "current_price": 20.1,
+   "market_value": 498.98,
+   "unrealized_pl": 8.19,
+   "unrealized_pl_pct": 0.01669,
+   "pct_of_equity": 0.000497,
+   "entry_ts": "2026-11-19T15:02:00+00:00",
+   "holding_days": 6.0,
+   "entry_session": "regular",
+   "entry_session_source": "entry_order",
+   "entry_ext_quote": null
+  },
+  {
+   "symbol": "CRAI",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "owner_label": "main_pipeline",
+   "counts_toward_track_record": true,
+   "side": "long",
+   "qty": 1.737655,
+   "avg_cost": 228.9399,
+   "current_price": 224.42,
+   "market_value": 389.96,
+   "unrealized_pl": -7.85,
+   "unrealized_pl_pct": -0.01974,
+   "pct_of_equity": 0.000388,
+   "entry_ts": "2026-11-20T15:03:00+00:00",
+   "holding_days": 5.0,
+   "entry_session": "regular",
+   "entry_session_source": "entry_order",
+   "entry_ext_quote": null
+  },
+  {
+   "symbol": "NXST",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "owner_label": "main_pipeline",
+   "counts_toward_track_record": true,
+   "side": "long",
+   "qty": 1.916984,
+   "avg_cost": 205.8178,
+   "current_price": 205.13,
+   "market_value": 393.23,
+   "unrealized_pl": -1.32,
+   "unrealized_pl_pct": -0.00334,
+   "pct_of_equity": 0.000391,
+   "entry_ts": "2026-11-21T15:04:00+00:00",
+   "holding_days": 4.0,
+   "entry_session": null,
+   "entry_session_source": null,
+   "entry_ext_quote": null
+  },
+  {
+   "symbol": "STX",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "owner_label": "main_pipeline",
+   "counts_toward_track_record": true,
+   "side": "long",
+   "qty": 0.740182,
+   "avg_cost": 482.0,
+   "current_price": 482.48,
+   "market_value": 357.12,
+   "unrealized_pl": 0.36,
+   "unrealized_pl_pct": 0.001,
+   "pct_of_equity": 0.000355,
+   "entry_ts": "2026-11-22T15:05:00+00:00",
+   "holding_days": 3.0,
+   "entry_session": null,
+   "entry_session_source": null,
+   "entry_ext_quote": null
+  },
+  {
+   "symbol": "FIX",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "owner_label": "main_pipeline",
+   "counts_toward_track_record": true,
+   "side": "long",
+   "qty": 0.332291,
+   "avg_cost": 1106.61,
+   "current_price": 1096.56,
+   "market_value": 364.38,
+   "unrealized_pl": -3.34,
+   "unrealized_pl_pct": -0.00908,
+   "pct_of_equity": 0.000363,
+   "entry_ts": "2026-11-23T13:15:00+00:00",
+   "holding_days": 2.07,
+   "entry_session": "pre",
+   "entry_session_source": "entry_snapshot",
+   "entry_ext_quote": {
+    "bid": 187.42,
+    "ask": 187.61,
+    "bid_size": 400,
+    "ask_size": 300,
+    "quote_ts": "2026-11-23T13:14:52+00:00",
+    "quote_age_s": 8.0,
+    "spread_bps": 10.13,
+    "limit_price": 187.8,
+    "fill_side": "ask",
+    "qty_over_touch_size": 0.004
+   }
+  },
+  {
+   "symbol": "PBF",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "owner_label": "main_pipeline",
+   "counts_toward_track_record": true,
+   "side": "long",
+   "qty": 6.479865,
+   "avg_cost": 58.13,
+   "current_price": 57.81,
+   "market_value": 374.6,
+   "unrealized_pl": -2.07,
+   "unrealized_pl_pct": -0.0055,
+   "pct_of_equity": 0.000373,
+   "entry_ts": "2026-11-17T15:07:00+00:00",
+   "holding_days": 8.0,
+   "entry_session": "regular",
+   "entry_session_source": "entry_order",
+   "entry_ext_quote": null
+  },
+  {
+   "symbol": "PK",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "owner_label": "main_pipeline",
+   "counts_toward_track_record": true,
+   "side": "long",
+   "qty": 24.143543,
+   "avg_cost": 15.94,
+   "current_price": 16.02,
+   "market_value": 386.78,
+   "unrealized_pl": 1.93,
+   "unrealized_pl_pct": 0.00502,
+   "pct_of_equity": 0.000385,
+   "entry_ts": "2026-11-18T15:08:00+00:00",
+   "holding_days": 6.99,
+   "entry_session": "regular",
+   "entry_session_source": "entry_order",
+   "entry_ext_quote": null
+  },
+  {
+   "symbol": "WMT",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "owner_label": "main_pipeline",
+   "counts_toward_track_record": true,
+   "side": "long",
+   "qty": 2.971523,
+   "avg_cost": 132.37,
+   "current_price": 132.31,
+   "market_value": 393.16,
+   "unrealized_pl": -0.18,
+   "unrealized_pl_pct": -0.00045,
+   "pct_of_equity": 0.000391,
+   "entry_ts": "2026-11-19T15:09:00+00:00",
+   "holding_days": 5.99,
+   "entry_session": "regular",
+   "entry_session_source": "entry_order",
+   "entry_ext_quote": null
+  },
+  {
+   "symbol": "ABR",
+   "strategy_id": "Manual Trade",
+   "owner_kind": "manual",
+   "owner_label": "Manual Trade",
+   "counts_toward_track_record": false,
+   "side": "long",
+   "qty": 95.2381,
+   "avg_cost": 5.25,
+   "current_price": 1.1,
+   "market_value": 104.76,
+   "unrealized_pl": -395.24,
+   "unrealized_pl_pct": -0.79048,
+   "pct_of_equity": 0.000104,
+   "entry_ts": null,
+   "holding_days": null,
+   "entry_session": null,
+   "entry_session_source": null,
+   "entry_ext_quote": null
+  },
+  {
+   "symbol": "GOOG",
+   "strategy_id": "Manual Trade",
+   "owner_kind": "manual",
+   "owner_label": "Manual Trade",
+   "counts_toward_track_record": false,
+   "side": "long",
+   "qty": 12.0,
+   "avg_cost": 276.58,
+   "current_price": 276.58,
+   "market_value": 3318.96,
+   "unrealized_pl": 0.0,
+   "unrealized_pl_pct": 0.0,
+   "pct_of_equity": 0.003304,
+   "entry_ts": "2026-11-21T15:01:00+00:00",
+   "holding_days": 4.0,
+   "entry_session": null,
+   "entry_session_source": null,
+   "entry_ext_quote": null
+  },
+  {
+   "symbol": "SPY",
+   "strategy_id": "macd-trend/MACD_LongShort",
+   "owner_kind": "pilot",
+   "owner_label": "macd-trend/MACD_LongShort",
+   "counts_toward_track_record": false,
+   "side": "short",
+   "qty": -2.77181,
+   "avg_cost": 721.55,
+   "current_price": 718.78,
+   "market_value": -1992.32,
+   "unrealized_pl": 7.68,
+   "unrealized_pl_pct": -0.00384,
+   "pct_of_equity": 0.001983,
+   "entry_ts": "2026-11-22T15:02:00+00:00",
+   "holding_days": 3.0,
+   "entry_session": null,
+   "entry_session_source": null,
+   "entry_ext_quote": null
+  },
+  {
+   "symbol": "SPY",
+   "strategy_id": "rsi-reversal/RSI14_OversoldLong",
+   "owner_kind": "pilot",
+   "owner_label": "rsi-reversal/RSI14_OversoldLong",
+   "counts_toward_track_record": false,
+   "side": "long",
+   "qty": 2.77181,
+   "avg_cost": 721.55,
+   "current_price": 718.78,
+   "market_value": 1992.32,
+   "unrealized_pl": -7.68,
+   "unrealized_pl_pct": -0.00384,
+   "pct_of_equity": 0.001983,
+   "entry_ts": "2026-11-23T15:03:00+00:00",
+   "holding_days": 2.0,
+   "entry_session": "regular",
+   "entry_session_source": "entry_snapshot",
+   "entry_ext_quote": null
+  },
+  {
+   "symbol": "AGNC",
+   "strategy_id": "module/control_random",
+   "owner_kind": "module",
+   "owner_label": "control_random",
+   "counts_toward_track_record": false,
+   "side": "long",
+   "qty": 37.593984,
+   "avg_cost": 7.98,
+   "current_price": null,
+   "market_value": null,
+   "unrealized_pl": null,
+   "unrealized_pl_pct": null,
+   "pct_of_equity": null,
+   "entry_ts": "2026-11-17T15:04:00+00:00",
+   "holding_days": 8.0,
+   "entry_session": "regular",
+   "entry_session_source": "entry_snapshot",
+   "entry_ext_quote": null
+  },
+  {
+   "symbol": "STX",
+   "strategy_id": "module/cross_sectional_momentum",
+   "owner_kind": "module",
+   "owner_label": "cross_sectional_momentum",
+   "counts_toward_track_record": false,
+   "side": "long",
+   "qty": 0.624167,
+   "avg_cost": 480.12,
+   "current_price": 482.48,
+   "market_value": 301.15,
+   "unrealized_pl": 1.47,
+   "unrealized_pl_pct": 0.00492,
+   "pct_of_equity": 0.0003,
+   "entry_ts": "2026-11-18T15:05:00+00:00",
+   "holding_days": 7.0,
+   "entry_session": "regular",
+   "entry_session_source": "entry_snapshot",
+   "entry_ext_quote": null
+  },
+  {
+   "symbol": "DIV",
+   "strategy_id": "module/multifactor",
+   "owner_kind": "module",
+   "owner_label": "multifactor",
+   "counts_toward_track_record": false,
+   "side": "long",
+   "qty": 16.255757,
+   "avg_cost": 18.455,
+   "current_price": 18.5,
+   "market_value": 300.73,
+   "unrealized_pl": 0.73,
+   "unrealized_pl_pct": 0.00244,
+   "pct_of_equity": 0.000299,
+   "entry_ts": "2026-11-19T15:06:00+00:00",
+   "holding_days": 6.0,
+   "entry_session": "regular",
+   "entry_session_source": "entry_snapshot",
+   "entry_ext_quote": null
+  },
+  {
+   "symbol": "IDXX",
+   "strategy_id": "module/news_catalyst",
+   "owner_kind": "module",
+   "owner_label": "news_catalyst",
+   "counts_toward_track_record": false,
+   "side": "long",
+   "qty": 0.430018,
+   "avg_cost": 697.6447,
+   "current_price": 712.08,
+   "market_value": 306.21,
+   "unrealized_pl": 6.21,
+   "unrealized_pl_pct": 0.02069,
+   "pct_of_equity": 0.000305,
+   "entry_ts": "2026-11-20T22:10:00+00:00",
+   "holding_days": 4.7,
+   "entry_session": "post",
+   "entry_session_source": "entry_snapshot",
+   "entry_ext_quote": {
+    "bid": 712.1,
+    "ask": 714.95,
+    "bid_size": null,
+    "ask_size": 40,
+    "quote_ts": "2026-11-20T22:09:31+00:00",
+    "quote_age_s": 29.0,
+    "spread_bps": null,
+    "limit_price": 715.66,
+    "fill_side": "ask",
+    "qty_over_touch_size": null
+   }
+  },
+  {
+   "symbol": "CBOE",
+   "strategy_id": "rulearm/s3_entry_rules/C",
+   "owner_kind": "rulearm",
+   "owner_label": "s3_entry_rules/C",
+   "counts_toward_track_record": false,
+   "side": "long",
+   "qty": 0.013912,
+   "avg_cost": 365.62,
+   "current_price": 362.52,
+   "market_value": 5.04,
+   "unrealized_pl": -0.04,
+   "unrealized_pl_pct": -0.00848,
+   "pct_of_equity": 5e-06,
+   "entry_ts": "2026-11-21T15:08:00+00:00",
+   "holding_days": 3.99,
+   "entry_session": null,
+   "entry_session_source": null,
+   "entry_ext_quote": null
+  },
+  {
+   "symbol": "RNR",
+   "strategy_id": "rulearm/s3_entry_rules/C",
+   "owner_kind": "rulearm",
+   "owner_label": "s3_entry_rules/C",
+   "counts_toward_track_record": false,
+   "side": "long",
+   "qty": 0.014796,
+   "avg_cost": 343.76,
+   "current_price": 342.98,
+   "market_value": 5.07,
+   "unrealized_pl": -0.01,
+   "unrealized_pl_pct": -0.00227,
+   "pct_of_equity": 5e-06,
+   "entry_ts": "2026-11-22T15:09:00+00:00",
+   "holding_days": 2.99,
+   "entry_session": null,
+   "entry_session_source": null,
+   "entry_ext_quote": null
+  }
+ ],
+ "owners": [
+  {
+   "owner_kind": "main_pipeline",
+   "label": "Main pipeline",
+   "counts_toward_track_record": true,
+   "positions": 10,
+   "strategies": 1,
+   "long_value": 3640.33,
+   "short_value": 0,
+   "net_value": 3640.33,
+   "pct_of_equity": 0.003624,
+   "unrealized_pl": -4.92,
+   "unpriced_positions": 0
+  },
+  {
+   "owner_kind": "pilot",
+   "label": "Pilot sleeves",
+   "counts_toward_track_record": false,
+   "positions": 2,
+   "strategies": 2,
+   "long_value": 1992.32,
+   "short_value": -1992.32,
+   "net_value": 0.0,
+   "pct_of_equity": 0.003966,
+   "unrealized_pl": 0.0,
+   "unpriced_positions": 0
+  },
+  {
+   "owner_kind": "module",
+   "label": "Module sleeves",
+   "counts_toward_track_record": false,
+   "positions": 4,
+   "strategies": 4,
+   "long_value": 908.09,
+   "short_value": 0,
+   "net_value": 908.09,
+   "pct_of_equity": 0.000904,
+   "unrealized_pl": 8.41,
+   "unpriced_positions": 1
+  },
+  {
+   "owner_kind": "rulearm",
+   "label": "Rule-arm sleeves",
+   "counts_toward_track_record": false,
+   "positions": 2,
+   "strategies": 1,
+   "long_value": 10.11,
+   "short_value": 0,
+   "net_value": 10.11,
+   "pct_of_equity": 1e-05,
+   "unrealized_pl": -0.05,
+   "unpriced_positions": 0
+  },
+  {
+   "owner_kind": "manual",
+   "label": "Manual trades",
+   "counts_toward_track_record": false,
+   "positions": 2,
+   "strategies": 1,
+   "long_value": 3423.72,
+   "short_value": 0,
+   "net_value": 3423.72,
+   "pct_of_equity": 0.003408,
+   "unrealized_pl": -395.24,
+   "unpriced_positions": 0
+  }
+ ],
+ "contributors": [
+  {
+   "symbol": "AM",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "unrealized_pl": 8.19,
+   "unrealized_pl_pct": 0.01669
+  },
+  {
+   "symbol": "SPY",
+   "strategy_id": "macd-trend/MACD_LongShort",
+   "owner_kind": "pilot",
+   "unrealized_pl": 7.68,
+   "unrealized_pl_pct": -0.00384
+  },
+  {
+   "symbol": "IDXX",
+   "strategy_id": "module/news_catalyst",
+   "owner_kind": "module",
+   "unrealized_pl": 6.21,
+   "unrealized_pl_pct": 0.02069
+  },
+  {
+   "symbol": "PK",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "unrealized_pl": 1.93,
+   "unrealized_pl_pct": 0.00502
+  },
+  {
+   "symbol": "STX",
+   "strategy_id": "module/cross_sectional_momentum",
+   "owner_kind": "module",
+   "unrealized_pl": 1.47,
+   "unrealized_pl_pct": 0.00492
+  }
+ ],
+ "detractors": [
+  {
+   "symbol": "ABR",
+   "strategy_id": "Manual Trade",
+   "owner_kind": "manual",
+   "unrealized_pl": -395.24,
+   "unrealized_pl_pct": -0.79048
+  },
+  {
+   "symbol": "CRAI",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "unrealized_pl": -7.85,
+   "unrealized_pl_pct": -0.01974
+  },
+  {
+   "symbol": "SPY",
+   "strategy_id": "rsi-reversal/RSI14_OversoldLong",
+   "owner_kind": "pilot",
+   "unrealized_pl": -7.68,
+   "unrealized_pl_pct": -0.00384
+  },
+  {
+   "symbol": "FIX",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "unrealized_pl": -3.34,
+   "unrealized_pl_pct": -0.00908
+  },
+  {
+   "symbol": "PBF",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "unrealized_pl": -2.07,
+   "unrealized_pl_pct": -0.0055
+  }
+ ],
+ "concentration": {
+  "largest": {
+   "symbol": "GOOG",
+   "strategy_id": "Manual Trade",
+   "market_value": 3318.96,
+   "pct_of_equity": 0.003304
+  },
+  "top5_pct": 0.008158,
+  "multi_owner_symbols": [
+   {
+    "symbol": "STX",
+    "strategy_ids": [
+     "main_pipeline",
+     "module/cross_sectional_momentum"
+    ],
+    "net_value": 658.27
+   },
+   {
+    "symbol": "SPY",
+    "strategy_ids": [
+     "macd-trend/MACD_LongShort",
+     "rsi-reversal/RSI14_OversoldLong"
+    ],
+    "net_value": 0.0
+   }
+  ]
+ },
+ "realized": {
+  "trades": 33,
+  "realized_pnl": -5308.19,
+  "wins": 10,
+  "losses": 23,
+  "win_rate": 0.303,
+  "by_close_reason": [
+   {
+    "close_reason": "signal_risk_reduce",
+    "trades": 26,
+    "realized_pnl": -2909.21
+   },
+   {
+    "close_reason": "stop_atr",
+    "trades": 4,
+    "realized_pnl": -2397.69
+   },
+   {
+    "close_reason": "flatten",
+    "trades": 3,
+    "realized_pnl": -1.3
+   }
+  ],
+  "main_pipeline": {
+   "trades": 32,
+   "realized_pnl": -5307.19,
+   "win_rate": 0.3125
+  }
+ },
+ "track_record": {
+  "closed": 31,
+  "target": 50,
+  "reason": null
+ }
+};
+
+export const MOCK_PAPER_POSITION_DETAIL: import("./types").PaperPositionDetailResponse = {
+ "generated_at": "2026-11-25T15:00:00+00:00",
+ "symbol": "MFIN",
+ "error": null,
+ "legs": [
+  {
+   "symbol": "MFIN",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "owner_label": "main_pipeline",
+   "counts_toward_track_record": true,
+   "side": "long",
+   "qty": 24.950032,
+   "avg_cost": 9.705,
+   "current_price": 9.69,
+   "market_value": 241.77,
+   "unrealized_pl": -0.37,
+   "unrealized_pl_pct": -0.00155,
+   "pct_of_equity": 0.000241,
+   "entry_ts": "2026-11-17T15:00:00+00:00",
+   "holding_days": 8.0,
+   "stop": {
+    "level": 8.9772,
+    "distance_pct": 0.0794,
+    "multiple": 2.5,
+    "atr": 0.2911,
+    "atr_source": "entry_snapshot"
+   },
+   "stop_reason": null,
+   "entry_session": "regular",
+   "entry_session_source": "entry_order",
+   "entry_ext_quote": null
+  }
+ ],
+ "net_qty": 24.950032,
+ "net_value": 241.77,
+ "sector": "Technology",
+ "sector_reason": null,
+ "price_history": {
+  "points": [
+   {
+    "date": "2026-10-20",
+    "close": 9.67
+   },
+   {
+    "date": "2026-10-21",
+    "close": 9.72
+   },
+   {
+    "date": "2026-10-22",
+    "close": 9.69
+   },
+   {
+    "date": "2026-10-23",
+    "close": 9.74
+   },
+   {
+    "date": "2026-10-26",
+    "close": 9.74
+   },
+   {
+    "date": "2026-10-27",
+    "close": 9.71
+   },
+   {
+    "date": "2026-10-28",
+    "close": 9.67
+   },
+   {
+    "date": "2026-10-29",
+    "close": 9.73
+   },
+   {
+    "date": "2026-10-30",
+    "close": 9.7
+   },
+   {
+    "date": "2026-11-02",
+    "close": 9.69
+   },
+   {
+    "date": "2026-11-03",
+    "close": 9.74
+   },
+   {
+    "date": "2026-11-04",
+    "close": 9.71
+   },
+   {
+    "date": "2026-11-05",
+    "close": 9.68
+   },
+   {
+    "date": "2026-11-06",
+    "close": 9.74
+   },
+   {
+    "date": "2026-11-09",
+    "close": 9.73
+   },
+   {
+    "date": "2026-11-10",
+    "close": 9.7
+   },
+   {
+    "date": "2026-11-11",
+    "close": 9.67
+   },
+   {
+    "date": "2026-11-12",
+    "close": 9.72
+   },
+   {
+    "date": "2026-11-13",
+    "close": 9.69
+   },
+   {
+    "date": "2026-11-16",
+    "close": 9.68
+   },
+   {
+    "date": "2026-11-17",
+    "close": 9.74
+   },
+   {
+    "date": "2026-11-18",
+    "close": 9.71
+   },
+   {
+    "date": "2026-11-19",
+    "close": 9.67
+   },
+   {
+    "date": "2026-11-20",
+    "close": 9.73
+   },
+   {
+    "date": "2026-11-23",
+    "close": 9.72
+   },
+   {
+    "date": "2026-11-24",
+    "close": 9.69
+   }
+  ],
+  "source": "historical_store"
+ },
+ "price_history_reason": null,
+ "orders": [
+  {
+   "order_id": "fef8058be560668a51c6157c294b927821909aa266ed3d61",
+   "symbol": "MFIN",
+   "side": "BUY",
+   "qty": 24.950032,
+   "price": 9.705,
+   "status": "filled",
+   "filled_qty": 24.950032,
+   "filled_avg_price": 9.705,
+   "created_at": "2026-11-23T19:58:27.348342+00:00",
+   "strategy_id": "main_pipeline",
+   "pilot_id": null,
+   "experiment_arm": null,
+   "order_kind": null,
+   "session": "regular",
+   "session_source": "order_time",
+   "ext_quote": null
+  },
+  {
+   "order_id": "c57c92ae9142d517a152bf264ecd8607c876a8743a5f5f78",
+   "symbol": "MFIN",
+   "side": "SELL",
+   "qty": 687.055367,
+   "price": 10.0936,
+   "status": "filled",
+   "filled_qty": 687.055367,
+   "filled_avg_price": 10.0936,
+   "created_at": "2026-11-06T14:57:37.585392+00:00",
+   "strategy_id": "main_pipeline",
+   "pilot_id": null,
+   "experiment_arm": null,
+   "order_kind": null,
+   "session": "regular",
+   "session_source": "order_time",
+   "ext_quote": null
+  }
+ ],
+ "closed_trades": [
+  {
+   "trade_id": 20,
+   "strategy_id": "main_pipeline",
+   "pilot_id": null,
+   "experiment_arm": null,
+   "symbol": "MFIN",
+   "side": "BUY",
+   "qty": 687.055367,
+   "entry_ts": "2026-11-02T14:43:51.166124+00:00",
+   "entry_price": 9.86,
+   "exit_ts": "2026-11-06T14:57:37.580160+00:00",
+   "exit_price": 10.0936,
+   "commission": 10.709133434504166,
+   "realized_pnl": 149.78700029669648,
+   "realized_pnl_pct": 0.02369168356997981,
+   "holding_period_days": 4.009564977268518,
+   "close_reason": "signal_risk_reduce",
+   "leg_group_id": null,
+   "entry_session": null,
+   "entry_session_source": null,
+   "entry_ext_quote": null,
+   "exit_session": null,
+   "exit_session_source": null,
+   "exit_ext_quote": null
+  }
+ ]
+};
+
+/** A symbol not held now: no legs, and an honest reason for the missing history and sector. */
+export function mockPaperPositionNotHeld(symbol: string): import("./types").PaperPositionDetailResponse {
+  return {
+    generated_at: MOCK_PAPER_PORTFOLIO.generated_at,
+    symbol,
+    error: null,
+    legs: [],
+    net_qty: 0,
+    net_value: null,
+    sector: null,
+    sector_reason: "no dashboard row for this symbol",
+    price_history: null,
+    price_history_reason: "no stored bars for this symbol",
+    orders: [],
+    closed_trades: [],
+  };
+}
+
+export const MOCK_PAPER_PORTFOLIO_ERROR: import("./types").PaperPortfolioResponse = {
+  generated_at: MOCK_PAPER_PORTFOLIO.generated_at,
+  error: "paper account unreadable: OperationalError: database is locked",
+  account: null,
+  unrealized_pl: null,
+  unpriced_positions: 0,
+  positions: [],
+  owners: [],
+  contributors: [],
+  detractors: [],
+  concentration: { largest: null, top5_pct: null, multi_owner_symbols: [] },
+  realized: { trades: 0, realized_pnl: null, wins: 0, losses: 0, win_rate: null, by_close_reason: [], main_pipeline: { trades: 0, realized_pnl: null, win_rate: null } },
+  track_record: { closed: null, target: null, reason: "paper account unreadable" },
+};
+
 let paperPositions: PaperBrokerPosition[] = [];
 // Honesty fixture: a REJECTED order (insufficient buying power) has no fill,
 // so data/paper_account_store.py::get_full_orders returns price null and
@@ -14468,9 +15848,15 @@ let paperOrders: PaperBrokerOrder[] = [
     strategy_id: "main_pipeline",
     pilot_id: null,
     experiment_arm: null,
+    // order_kind NULL and 10:02 ET on a trading day: regular by the order-time rule.
+    order_kind: null,
+    session: "regular",
+    session_source: "order_time",
+    ext_quote: null,
   },
+  ...MOCK_EXT_PAPER_ORDERS,
 ];
-let paperClosedTrades: PaperBrokerClosedTrade[] = MOCK_RETROSPECTIVE_TRADES.map(t => ({
+let paperClosedTrades: PaperBrokerClosedTrade[] = [...MOCK_EXT_PAPER_CLOSED_TRADES, ...MOCK_RETROSPECTIVE_TRADES.map((t): PaperBrokerClosedTrade => ({
   trade_id: t.trade_id,
   strategy_id: t.strategy_id,
   pilot_id: t.pilot_id,
@@ -14489,7 +15875,9 @@ let paperClosedTrades: PaperBrokerClosedTrade[] = MOCK_RETROSPECTIVE_TRADES.map(
   close_reason: t.close_reason,
   exit_context_json: t.exit_context ? JSON.stringify(t.exit_context) : null,
   leg_group_id: null,
-}));
+  // Legacy rows (before the session tags): entry and exit session unknown.
+  ...MOCK_UNKNOWN_SESSIONS,
+}))];
 let paperClosedTradeIdSeq = 105;
 
 /**
@@ -14538,6 +15926,8 @@ function pushMockClosedTrade(params: {
     close_reason: closeReason,
     exit_context_json: null, // manual Quick Trade close: no exit context (live parity)
     leg_group_id: null,
+    // No snapshot tag and no exit context on a manual close: both sides unknown.
+    ...MOCK_UNKNOWN_SESSIONS,
   });
 }
 
@@ -14672,6 +16062,8 @@ function applyMockStockFill(params: {
         strategy_id: null,
         pilot_id: null,
         experiment_arm: null,
+        // A manual Quick Trade writes no session tag; the order-time rule decides.
+        ...mockEntryFromOrderTime(new Date().toISOString()),
       });
     }
   }
@@ -14691,6 +16083,9 @@ function applyMockStockFill(params: {
     strategy_id: null,
     pilot_id: null,
     experiment_arm: null,
+    order_kind: null,
+    ...mockOrderTimeSession(new Date().toISOString()),
+    ext_quote: null,
   });
 
   return {

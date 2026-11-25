@@ -3,7 +3,7 @@ import logging
 import threading
 import time
 from datetime import datetime, timedelta
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import pandas as pd
 
@@ -68,6 +68,51 @@ def is_in_cooldown() -> bool:
             and _consecutive_failures >= settings.GOOGLE_TRENDS_COOLDOWN_THRESHOLD
             and time.monotonic() < _cooldown_until
         )
+
+
+def wait_for_request_slot(deadline: Optional[float] = None) -> bool:
+    """Take a turn on the shared Google Trends request spacing.
+
+    Every pytrends request in the process -- this module's window fetches and
+    ``data.attention_sources``' per-symbol overlay -- waits here so the two
+    consumers share one ``GOOGLE_TRENDS_MIN_REQUEST_INTERVAL_SECONDS`` budget
+    instead of each pacing itself. The lock is held across the sleep (see the
+    module-level comment). Returns ``False`` without sleeping when the wait
+    would end past ``deadline`` (a ``time.monotonic()`` value), so a bounded
+    caller can skip the request instead of overrunning its budget.
+    """
+    global _last_request_time
+    interval = float(settings.GOOGLE_TRENDS_MIN_REQUEST_INTERVAL_SECONDS)
+    with _state_lock:
+        now = time.monotonic()
+        wait = 0.0
+        if interval > 0:
+            wait = max(0.0, interval - (now - _last_request_time))
+        if deadline is not None and now + wait >= deadline:
+            return False
+        if wait > 0:
+            time.sleep(wait)
+        _last_request_time = time.monotonic()
+    return True
+
+
+def note_request_success() -> None:
+    """Record a successful pytrends request (closes the failure streak)."""
+    global _consecutive_failures
+    with _state_lock:
+        _consecutive_failures = 0
+
+
+def note_request_failure() -> bool:
+    """Record a failed pytrends request; True when it opened the cooldown."""
+    global _consecutive_failures, _cooldown_until
+    with _state_lock:
+        _consecutive_failures += 1
+        threshold = settings.GOOGLE_TRENDS_COOLDOWN_THRESHOLD
+        if threshold > 0 and _consecutive_failures >= threshold:
+            _cooldown_until = time.monotonic() + settings.GOOGLE_TRENDS_COOLDOWN_SECONDS
+            return True
+    return False
 
 
 def _drop_partial_rows(df: pd.DataFrame, query_term: str) -> pd.DataFrame:
@@ -194,15 +239,9 @@ def fetch_overlapping_windows(
             )
             return []
 
-        # Enforce minimum request interval. The lock is held across the
-        # sleep itself (not just the read/write around it) -- see the
-        # module-level comment above for why.
-        if settings.GOOGLE_TRENDS_MIN_REQUEST_INTERVAL_SECONDS > 0:
-            with _state_lock:
-                elapsed = time.monotonic() - _last_request_time
-                if elapsed < settings.GOOGLE_TRENDS_MIN_REQUEST_INTERVAL_SECONDS:
-                    time.sleep(settings.GOOGLE_TRENDS_MIN_REQUEST_INTERVAL_SECONDS - elapsed)
-                _last_request_time = time.monotonic()
+        # Enforce minimum request interval (shared with the attention
+        # overlay; the lock is held across the sleep).
+        wait_for_request_slot()
 
         attempt = 0
         success = False
@@ -232,18 +271,11 @@ def fetch_overlapping_windows(
 
                 series = df[query_term]
                 success = True
-                with _state_lock:
-                    _consecutive_failures = 0 # reset on success
+                note_request_success()
 
             except Exception as e: # Catch all, including requests and pytrends exceptions
                 attempt += 1
-                cooldown_triggered = False
-                with _state_lock:
-                    _consecutive_failures += 1
-                    # Apply cooldown if threshold hit
-                    if settings.GOOGLE_TRENDS_COOLDOWN_THRESHOLD > 0 and _consecutive_failures >= settings.GOOGLE_TRENDS_COOLDOWN_THRESHOLD:
-                        _cooldown_until = time.monotonic() + settings.GOOGLE_TRENDS_COOLDOWN_SECONDS
-                        cooldown_triggered = True
+                cooldown_triggered = note_request_failure()
 
                 logger.warning(
                     "Google Trends request failed (attempt %d/%d) for %s: %s",

@@ -451,6 +451,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     # (step 5.2). Non-secret; a DANGEROUS_KEYS member (settings_keysets.py).
     "DAEMON_AGENTIC_QUEUE_MODE",
     "ROBINHOOD_MAX_NOTIONAL_PER_ORDER",
+    "ROBINHOOD_MIN_NOTIONAL_PER_ORDER",   # float — BUY round-up floor (never above the cap); DANGEROUS_KEYS member (settings_keysets.py)
     "ROBINHOOD_LIMIT_BUFFER_BPS",
     "AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED",  # bool — agentic preflight HMM/regime BUY veto; DANGEROUS_KEYS member (settings_keysets.py)
     "ROBINHOOD_AUTO_REFRESH_ENABLED",
@@ -734,6 +735,11 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "RISK_GATE_VALIDATION_OWNER_ENABLED",  # bool — withhold main_pipeline paper BUYs unless the live config's validation passes (2026-11-21); DANGEROUS_KEYS member
     "PAPER_FILL_MAX_QUOTE_AGE_SECONDS",
     "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED",  # bool — opt-in yfinance fallback for a stale FMP paper-fill quote (2026-11-16)
+    "PAPER_EXT_MAX_SPREAD_BPS",  # float — extended-hours paper fills skip quotes wider than this (bps over the mid)
+    "PAPER_EXT_LIMIT_BUFFER_BPS",  # float — extended-hours paper LIMIT price buffer beyond the ask/bid (bps)
+    "PAPER_EXT_EXIT_LIMIT_BUFFER_BPS",  # float — wider extended-hours paper buffer below the bid for exits (bps)
+    "PAPER_EXT_MAX_QUOTE_AGE_SECONDS",  # float — max age of an extended-hours paper-fill quote; cannot be disabled
+    "PAPER_EXT_CYCLE_QUOTE_BUDGET_SECONDS",  # float — one wall-clock budget (s) for all of a cycle's extended-hours quote prefetches
     "PAPER_OPTION_MARK_CACHE_SECONDS",
     "OPTIONS_RISK_FREE_RATE",
     # --- Weekly Digest (pilots/weekly_digest.py, desktop/daemon_runtime.py::

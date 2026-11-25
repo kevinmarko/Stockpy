@@ -132,10 +132,19 @@ def _patched_evaluate(symbol: str, macro_dto: Any, sector: str = "Technology") -
             "ROC_12M": 0.08, "SMA_200": 95.0, "SMA_5": 101.0, "RS-MACD": 0.2,
         }}
 
+    # A faithful fake of StrategyEngine.evaluate_security(): the real engine
+    # always reports the regime multiplier (bear_sizing_multiplier of the HMM
+    # reading, NaN when unmeasured) and the meta-label composite (1.0 with no
+    # MetaLabeler registered), which advisory now composes the BUY size with.
+    from signals.regime_multiplier import bear_sizing_multiplier
     fake_strategy_out = {
         "Action Signal": "BUY",
         "Score": 65,
         "Kelly Target": 0.03,
+        "Regime_Multiplier": bear_sizing_multiplier(
+            getattr(macro_dto, "hmm_risk_on_probability", None)
+        ),
+        "Meta_Label_Composite": 1.0,
         "buyRange": "$98-$105",
         "sellRange": "Sell Zone: $108-$114 | Stop @ $95",
     }

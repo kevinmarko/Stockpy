@@ -1350,3 +1350,31 @@ class TestCompanyProfile:
             res = company_profile("AAPL")
             assert res is None
 
+
+
+class TestRequestSkippedSubclass:
+    """Zero-network skips raise FMPRequestSkipped (still an FMPUnavailable)
+    with a ``cause``; real failed requests stay plain FMPUnavailable."""
+
+    def test_missing_key_cause(self, clock, monkeypatch):
+        from data.fmp_client import FMPRequestSkipped
+
+        monkeypatch.setattr(settings, "FMP_API_KEY", None)
+        with pytest.raises(FMPRequestSkipped) as exc:
+            _fmp_get("quote", {"symbol": "AAPL"})
+        assert exc.value.cause == "no_api_key"
+        assert isinstance(exc.value, FMPUnavailable)
+
+    def test_cooldown_cause_and_real_failure_is_not_a_skip(self, clock, client_settings, monkeypatch):
+        from data.fmp_client import FMPRequestSkipped
+
+        monkeypatch.setattr(settings, "FMP_COOLDOWN_THRESHOLD", 1)
+        with patch("data.fmp_client.requests.get", side_effect=RuntimeError("read timed out")):
+            with pytest.raises(FMPUnavailable) as first:
+                _fmp_get("quote", {"symbol": "AAPL"})
+        assert not isinstance(first.value, FMPRequestSkipped)  # a real request failed
+        with patch("data.fmp_client.requests.get", return_value=_resp(200)) as get:
+            with pytest.raises(FMPRequestSkipped) as exc:
+                _fmp_get("quote", {"symbol": "MSFT"})
+        assert get.call_count == 0
+        assert exc.value.cause == "cooldown"

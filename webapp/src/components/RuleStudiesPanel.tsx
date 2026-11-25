@@ -29,17 +29,17 @@ import { ErrorState, InfoTip, Loading, Notice } from "./ui";
 export const CONTROLS_LINK = "/paper-broker#trade-quality-controls";
 
 /** A study card whose parameters and progress block were read (only a failed read lacks them). */
-type ReadableStudy = RuleStudy & { preregistered: RuleStudyPreregistered; progress: RuleStudyProgress };
+export type ReadableStudy = RuleStudy & { preregistered: RuleStudyPreregistered; progress: RuleStudyProgress };
 
-function isReadable(s: RuleStudy): s is ReadableStudy {
+export function isReadable(s: RuleStudy): s is ReadableStudy {
   return s.preregistered != null && s.progress != null;
 }
 
-function stateLabel(state: string): string {
+export function stateLabel(state: string): string {
   return (STATE_LABEL as Record<string, string>)[state] ?? state;
 }
 
-function stateTip(state: string): string {
+export function stateTip(state: string): string {
   return (STATE_TIP as Record<string, string>)[state] ?? "Unrecognised read state.";
 }
 const MONO = { fontFamily: "monospace" } as const;
@@ -73,22 +73,22 @@ function progressUnreadableReason(s: RuleStudy): string {
   return s.read_state === "data_unavailable" && s.read_state_detail ? s.read_state_detail : "progress unreadable";
 }
 
-function unavailable(reason?: string | null): string {
+export function unavailable(reason?: string | null): string {
   return reason ? `unavailable: ${reason}` : "unavailable";
 }
 
-function numOrUnavailable(v: number | null | undefined, digits?: number): string {
+export function numOrUnavailable(v: number | null | undefined, digits?: number): string {
   if (v == null || !Number.isFinite(v)) return "unavailable";
   return digits == null ? String(v) : v.toFixed(digits);
 }
 
-function pctOrUnavailable(v: number | null | undefined, digits = 2, signed = false): string {
+export function pctOrUnavailable(v: number | null | undefined, digits = 2, signed = false): string {
   if (v == null || !Number.isFinite(v)) return "unavailable";
   return fmtPct(v, digits, { fromFraction: true, signed });
 }
 
 /** A labelled progress bar. `value`/`max` null renders "unavailable: reason" with no bar (never an empty 0 bar). */
-function Meter({
+export function Meter({
   label,
   value,
   max,
@@ -179,7 +179,7 @@ function RuleStudiesBody({ data }: { data: RuleStudiesResponse }) {
   );
 }
 
-function PauseBanner({ study: s }: { study: ReadableStudy }) {
+export function PauseBanner({ study: s }: { study: ReadableStudy }) {
   const p = s.preregistered;
   const armA = p.arms[p.control_arm];
   const unreadable = s.pause_reason === "control_setting_unavailable";
@@ -189,6 +189,8 @@ function PauseBanner({ study: s }: { study: ReadableStudy }) {
         <strong>Paused.</strong>{" "}
         {unreadable ? (
           <>live setting unreadable — paused (fails closed).</>
+        ) : !p.control_setting ? (
+          <>the live entry rules no longer match arm {p.control_arm}&apos;s ({s.pause_reason ?? "reason unavailable"}).</>
         ) : (
           <>
             Live {p.control_setting} is {numOrUnavailable(s.live_control_value)} but arm {p.control_arm} is{" "}
@@ -421,7 +423,7 @@ function ArmRow({ arm, r, level }: { arm: string; r: RuleStudyArmResult; level: 
   );
 }
 
-function FrozenResults({ study: s }: { study: ReadableStudy }) {
+export function FrozenResults({ study: s }: { study: ReadableStudy }) {
   const fr = s.frozen_read;
   const results = fr?.results ?? null;
   const p = s.preregistered;

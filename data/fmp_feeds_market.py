@@ -445,13 +445,19 @@ def fetch_economics_calendar(from_date: Optional[str] = None, to_date: Optional[
             event_name = str(row.get("event") or "").strip()
             event_date = str(row.get("date") or "").strip()
             if event_name and event_date:
+                # A missing country/impact is None, never a guess: the old
+                # "US"/"High" fill made an unrated row outrank real US/High
+                # events in _apply_fmp_econ_calendar (CONSTRAINT #4;
+                # docs/known_issues/econ_calendar_fabricated_impact_country_2026_11.md).
+                country = str(row.get("country") or "").strip() or None
+                impact = str(row.get("impact") or "").strip() or None
                 events.append({
                     "event": event_name,
                     "date": event_date,
-                    "country": str(row.get("country") or "US"),
+                    "country": country,
                     "actual": _safe_float(row.get("actual")),
                     "estimate": _safe_float(row.get("estimate")),
-                    "impact": str(row.get("impact") or "High"),
+                    "impact": impact,
                 })
         if events:
             _ECON_CALENDAR_CACHE[cache_key] = events

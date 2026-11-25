@@ -10,7 +10,7 @@
 import { mockApi, MOCK_META } from "./mock";
 import { ApiError, ForecastBackfillConflictError, JobConflictError, JobsListResponse } from "./types";
 import { readCacheEntry, writeCacheEntryThrottled } from "./offlineCache";
-import type { EntryDecisionsResponse, RuleStudiesResponse, ForwardTestSnapshot, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
+import type { EntryDecisionsResponse, RuleStudiesResponse, RuleStudyDetailResponse, RuleStudyPromotionsResponse, RuleStudyRollbackResult, ForwardTestSnapshot, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
   ExplainTickerResponse,
   RetrospectiveTradeRecord,
   BatchRetrospectiveInsightsResponse,
@@ -440,6 +440,14 @@ const liveApi = {
       since ? `/strategy/paper-outcomes?since=${encodeURIComponent(since)}` : "/strategy/paper-outcomes"
     ),
   getRuleStudies: () => http<RuleStudiesResponse>("/strategy/rule-studies"),
+  getRuleStudyDetail: (studyId: string) =>
+    http<RuleStudyDetailResponse>(`/strategy/rule-studies/${encodeURIComponent(studyId)}/detail`),
+  getRuleStudyPromotions: () => http<RuleStudyPromotionsResponse>("/strategy/rule-studies/promotions"),
+  rollbackRuleStudyPromotion: (promotionId: number, dryRun: boolean) =>
+    http<RuleStudyRollbackResult>(`/strategy/rule-studies/promotions/${promotionId}/rollback`, {
+      method: "POST",
+      body: JSON.stringify({ dry_run: dryRun }),
+    }),
   getEntryDecisions: (since?: string) =>
     http<EntryDecisionsResponse>(
       since ? `/strategy/entry-decisions?since=${encodeURIComponent(since)}` : "/strategy/entry-decisions"
@@ -922,7 +930,7 @@ const liveApi = {
   // ---- Agentic Trading tab ----
   getAgenticStatus: () => http<AgenticStatus>("/agentic/status"),
   getAgenticApprovals: () => http<AgenticApprovals>("/agentic/approvals"),
-  /** GET /readiness — feature-freeze progress + the 90-day track-record gate
+  /** GET /readiness — the paper track record (closed-trade count) + the 90-day track-record gate
    * (read tier). Each block may be `{available:false, reason}`. */
   getReadiness: () => http<ReadinessResponse>("/readiness"),
   /** GET /risk/var-es — one-day historical VaR/ES per held position and for
@@ -1232,7 +1240,13 @@ const liveApi = {
     
   // ---- Paper Broker ----
   getPaperBrokerAccount: () => http<PaperBrokerAccount>("/pilots/paper-broker/account"),
+  getPaperPortfolio: () => http<import("./types").PaperPortfolioResponse>("/pilots/paper-broker/portfolio"),
+  getPaperPositionDetail: (symbol: string) =>
+    http<import("./types").PaperPositionDetailResponse>(
+      `/pilots/paper-broker/positions/${encodeURIComponent(symbol)}/detail`
+    ),
   getPaperBrokerPositions: () => http<PaperBrokerPosition[]>("/pilots/paper-broker/positions"),
+  getPaperBrokerSession: () => http<import("./types").PaperSessionStatus>("/pilots/paper-broker/session"),
   getPaperBrokerOrders: (limit = 100) => http<PaperBrokerOrder[]>(`/pilots/paper-broker/orders?limit=${limit}`),
   getPaperBrokerClosedTrades: (limit = 100, symbol?: string) =>
     http<PaperBrokerClosedTrade[]>(

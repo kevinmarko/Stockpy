@@ -407,15 +407,18 @@ export type CoverageStatus = "full" | "stale" | "quotes_only" | "equity_only" | 
 /**
  * One entry of `GET /data/sync-report`'s `symbols` map — mirrors
  * `data.portfolio_sync.SymbolStatus.to_dict()` exactly. `quantity` is a real
- * `0.0` for a genuinely un-held symbol (not a null-worthy "unknown"); every
- * other numeric leaf is `null` when the live probe didn't resolve it (e.g. no
- * quote for an EQUITY_ONLY symbol) — never a fabricated 0.0 (CONSTRAINT #4).
+ * `0.0` for a genuinely un-held symbol (not a null-worthy "unknown"), and
+ * `null` for a HELD symbol whose share count is unknown (Robinhood / the stored
+ * snapshot gave none; its `market_value` is then `null` too unless Robinhood
+ * reported one); every other numeric leaf is `null` when the live probe didn't
+ * resolve it (e.g. no quote for an EQUITY_ONLY symbol) — never a fabricated
+ * 0.0 (CONSTRAINT #4).
  */
 export interface SyncReportSymbol {
   symbol: string;
   coverage: CoverageStatus;
   held: boolean;
-  quantity: number;
+  quantity: number | null;
   avg_cost: number | null;
   current_price: number | null;
   cost_basis_delta_per_share: number | null;
@@ -599,6 +602,17 @@ export interface Thresholds {
   dynamic_weights_min_multiplier?: number | null;
   dynamic_weights_ic_horizon_days?: number | null;
   dynamic_weights_ic_window_days?: number | null;
+  /** Extended-hours paper fills (live settings.PAPER_EXT_*). null/absent = unavailable, shown as "—". */
+  paper_ext_max_spread_bps?: number | null;
+  paper_ext_limit_buffer_bps?: number | null;
+  paper_ext_max_quote_age_seconds?: number | null;
+  /** Extended-hours exit limit buffer (PAPER_EXT_EXIT_LIMIT_BUFFER_BPS); null on a backend that predates it. */
+  paper_ext_exit_limit_buffer_bps?: number | null;
+  /** Live paper-account seed and sleeve budgets (settings.*_CASH). */
+  fmp_paper_starting_cash?: number | null;
+  forward_test_sleeve_cash?: number | null;
+  module_sleeve_cash?: number | null;
+  rule_arm_sleeve_cash?: number | null;
 }
 
 /**
@@ -3417,7 +3431,7 @@ export interface AgenticStatus {
 }
 
 // ---------------------------------------------------------------------------
-// GET /readiness (pilots/readiness.py) — feature-freeze progress + the 90-day
+// GET /readiness (pilots/readiness.py) — the paper track record (closed-trade count) + the 90-day
 // track-record gate. Each block is EITHER `{available:false, reason}` (and
 // nothing else) OR the full measured shape. A missing paper_closed_trades
 // table is "unavailable", never a 0 count (CONSTRAINT #4).
@@ -4397,10 +4411,73 @@ export interface ForecastBackfillJob {
   seconds_remaining: number;
 }
 
+// ---------------------------------------------------------------------------
+// Extended-hours paper sessions (pilots/paper_sessions.py). A session is
+// "regular" | "pre" | "post"; null = unknown (render "unknown", never
+// "Regular"). Quote fields are null when not recorded or non-finite (render "—").
+// ---------------------------------------------------------------------------
+export type PaperSession = "regular" | "pre" | "post";
+/** Where a session reading came from: the order's order_kind (ext_pre/ext_post),
+ *  the order's timestamp inside the regular session by the offline NYSE clock
+ *  (order_time: a NULL order_kind is "regular" only then), the entry snapshot's
+ *  key_indicators_json["session"], the entry order found via the snapshot's
+ *  client_order_id, or the closed trade's exit_context_json["exit_session"]. */
+export type PaperSessionSource = "order_kind" | "order_time" | "entry_snapshot" | "entry_order" | "exit_context";
+
+/** The bid/ask an extended-hours paper fill used (OrderResult.quote_context minus session). */
+export interface PaperExtQuote {
+  bid: number | null;
+  ask: number | null;
+  bid_size: number | null;
+  ask_size: number | null;
+  quote_ts: string | null;
+  quote_age_s: number | null;
+  spread_bps: number | null;
+  limit_price: number | null;
+  fill_side: "ask" | "bid" | null;
+  qty_over_touch_size: number | null;
+}
+
+/** GET /pilots/paper-broker/session — the paper session clock right now. */
+export interface PaperSessionStatus {
+  generated_at: string;
+  /** "closed" = clock known and no paper session now; "unknown" = the clock/calendar could not be read. */
+  state: "pre" | "regular" | "post" | "closed" | "unknown";
+  session: PaperSession | null;
+  /** The clock is the offline NYSE calendar (no FMP market-open call). */
+  clock_source: "offline_calendar";
+  /** UTC ISO bounds of the current pre/post window (null in regular/closed/unknown). */
+  window_start: string | null;
+  window_end: string | null;
+  reason: string | null;
+  settings: {
+    max_spread_bps: number | null;
+    limit_buffer_bps: number | null;
+    max_quote_age_seconds: number | null;
+    /** Buffer applied to extended-hours exit limits; null when the setting does not exist yet. */
+    exit_limit_buffer_bps: number | null;
+  };
+  /** Today's (ET) entry-decision skips with an ext_* reason; null + ext_skips_error when unreadable. */
+  /** count = decision rows (one per cycle and symbol); symbols = distinct names. */
+  ext_skips_today: { reason: string; count: number; symbols: number }[] | null;
+  ext_skips_error: string | null;
+  /** What ext_skips_today covers (main_pipeline entry decisions only). */
+  ext_skips_scope: string;
+}
+
+/**
+ * GET /pilots/paper-broker/account (pilots/paper_broker.py::get_account).
+ * When the account table or its row is missing, or any read fails, the three
+ * numbers are null and `error` says why (never a fabricated 0). Otherwise
+ * `unpriced_symbols` lists positions with no live mark; while it is non-empty,
+ * `equity` values those positions at cost basis.
+ */
 export interface PaperBrokerAccount {
-  equity: number;
-  cash: number;
-  buying_power: number;
+  equity: number | null;
+  cash: number | null;
+  buying_power: number | null;
+  unpriced_symbols?: string[] | null;
+  error?: string | null;
 }
 
 export interface PaperBrokerPosition {
@@ -4414,6 +4491,11 @@ export interface PaperBrokerPosition {
   strategy_id: string | null;
   pilot_id: string | null;
   experiment_arm: string | null;
+  entry_session: PaperSession | null;
+  entry_session_source: PaperSessionSource | null;
+  entry_ext_quote: PaperExtQuote | null;
+  /** Set when the session lookup itself failed (null fields then mean "unreadable", not "not recorded"). */
+  session_error?: string | null;
 }
 
 export interface PaperBrokerOrder {
@@ -4430,6 +4512,16 @@ export interface PaperBrokerOrder {
   strategy_id: string | null;
   pilot_id: string | null;
   experiment_arm: string | null;
+  /** Raw paper_orders.order_kind ("ext_pre" / "ext_post"; null = regular). */
+  order_kind?: string | null;
+  /** ext_pre -> pre, ext_post -> post (order_kind); a NULL order_kind -> regular only when the
+   *  order time is inside the regular session by the offline clock (order_time); else null. */
+  session: PaperSession | null;
+  session_source: PaperSessionSource | null;
+  /** The fill quote from the entry snapshot with this client_order_id (extended fills only). */
+  ext_quote: PaperExtQuote | null;
+  /** Set when the fill-quote lookup failed. */
+  session_error?: string | null;
 }
 
 // Realized-PnL history for a flattened/expired/rolled paper position --
@@ -4437,6 +4529,141 @@ export interface PaperBrokerOrder {
 // PaperClosedTrade / get_full_closed_trades). realized_pnl_pct and
 // holding_period_days are genuinely nullable (CONSTRAINT #4 -- never
 // fabricated to 0/0.0 on a degenerate avg_entry_price).
+// ---------------------------------------------------------------------------
+// Paper portfolio workbench (GET /pilots/paper-broker/portfolio and
+// GET /pilots/paper-broker/positions/{symbol}/detail, pilots/paper_portfolio.py).
+// Money is in dollars, *_pct and *_pct_of_equity are FRACTIONS (0.035 = 3.5%).
+// Every number can be null when it cannot be measured: render "unavailable"
+// (with the reason when one is given), never 0 (CONSTRAINT #4).
+// ---------------------------------------------------------------------------
+
+/** Who owns a position in the shared paper account, from its `strategy_id`:
+ *  `main_pipeline` exactly; `module/...`; `rulearm/...`; `Manual Trade`/`manual...`;
+ *  any other id with a "/" is a Pilot forward-test sleeve (`<pilot>/<variant>`);
+ *  everything else (null, "untagged", "hedge") is `other`. Only main_pipeline counts
+ *  toward the paper track record and Kelly. */
+export type PaperOwnerKind = "main_pipeline" | "pilot" | "module" | "rulearm" | "manual" | "other";
+
+export interface PaperPortfolioPosition {
+  symbol: string;
+  strategy_id: string | null;
+  owner_kind: PaperOwnerKind;
+  /** Short display label of the owner, e.g. "module/momentum" -> "momentum". */
+  owner_label: string;
+  counts_toward_track_record: boolean;
+  /** From the sign of qty; a short has a negative market_value. */
+  side: "long" | "short";
+  qty: number;
+  avg_cost: number | null;
+  current_price: number | null;
+  market_value: number | null;
+  unrealized_pl: number | null;
+  unrealized_pl_pct: number | null;
+  /** |market_value| / equity. */
+  pct_of_equity: number | null;
+  entry_ts: string | null;
+  holding_days: number | null;
+  entry_session: PaperSession | null;
+  entry_session_source: PaperSessionSource | null;
+  entry_ext_quote: PaperExtQuote | null;
+  /** Set when the session lookup failed. */
+  session_error?: string | null;
+}
+
+export interface PaperPortfolioOwner {
+  owner_kind: PaperOwnerKind;
+  label: string;
+  counts_toward_track_record: boolean;
+  positions: number;
+  /** Distinct strategy_ids in this group (e.g. 12 module sleeves). */
+  strategies: number;
+  long_value: number;
+  short_value: number;
+  /** long_value + short_value (short_value is negative). */
+  net_value: number;
+  pct_of_equity: number | null;
+  unrealized_pl: number | null;
+  unpriced_positions: number;
+}
+
+export interface PaperPortfolioMover {
+  symbol: string;
+  strategy_id: string | null;
+  owner_kind: PaperOwnerKind;
+  unrealized_pl: number;
+  unrealized_pl_pct: number | null;
+}
+
+export interface PaperPortfolioResponse {
+  generated_at: string;
+  /** A top-level read failure; the rest is then empty/null. */
+  error: string | null;
+  account: {
+    equity: number | null;
+    cash: number | null;
+    long_value: number;
+    /** Negative for shorts. */
+    short_value: number;
+    gross_exposure: number;
+    net_exposure: number;
+    gross_pct: number | null;
+    net_pct: number | null;
+  } | null;
+  /** Sum over priced positions; null when none is priced. */
+  unrealized_pl: number | null;
+  /** Positions with no current mark (excluded from P&L sums, counted here). */
+  unpriced_positions: number;
+  positions: PaperPortfolioPosition[];
+  /** One row per owner kind present, main_pipeline first. */
+  owners: PaperPortfolioOwner[];
+  /** Top 5 by unrealized $ (positive only) / bottom 5 (negative only). */
+  contributors: PaperPortfolioMover[];
+  detractors: PaperPortfolioMover[];
+  concentration: {
+    largest: { symbol: string; strategy_id: string | null; market_value: number; pct_of_equity: number | null } | null;
+    /** Share of equity in the 5 largest positions by |market_value|. */
+    top5_pct: number | null;
+    /** Symbols held by more than one owner, with their net value across owners. */
+    multi_owner_symbols: { symbol: string; strategy_ids: string[]; net_value: number | null }[];
+  };
+  realized: {
+    trades: number;
+    realized_pnl: number | null;
+    wins: number;
+    losses: number;
+    /** null when there are no closed trades. */
+    win_rate: number | null;
+    by_close_reason: { close_reason: string; trades: number; realized_pnl: number | null }[];
+    /** Same numbers for main_pipeline only (what counts). */
+    main_pipeline: { trades: number; realized_pnl: number | null; win_rate: number | null };
+  };
+  /** Closed main_pipeline paper trades that count toward the track record; null when unreadable. */
+  track_record: { closed: number | null; target: number | null; reason: string | null };
+}
+
+export interface PaperPositionLeg extends PaperPortfolioPosition {
+  /** main_pipeline longs only: the ATR stop (entry ATR preferred). null + stop_reason otherwise. */
+  stop: { level: number; distance_pct: number | null; multiple: number; atr: number; atr_source: string } | null;
+  stop_reason: string | null;
+}
+
+export interface PaperPositionDetailResponse {
+  generated_at: string;
+  symbol: string;
+  error: string | null;
+  /** Every open leg of this symbol across owners (empty when it is not held now). */
+  legs: PaperPositionLeg[];
+  net_qty: number;
+  net_value: number | null;
+  sector: string | null;
+  sector_reason: string | null;
+  /** Stored daily closes (oldest first) from the earliest leg's entry, or the last 60 sessions. */
+  price_history: { points: { date: string; close: number }[]; source: string } | null;
+  price_history_reason: string | null;
+  orders: PaperBrokerOrder[];
+  closed_trades: PaperBrokerClosedTrade[];
+}
+
 export interface PaperBrokerClosedTrade {
   trade_id: number;
   strategy_id: string | null;
@@ -4461,6 +4688,15 @@ export interface PaperBrokerClosedTrade {
   // trade_context.py). null when never captured -- not reconstructed.
   exit_context_json?: string | null;
   leg_group_id: string | null;
+  entry_session: PaperSession | null;
+  entry_session_source: PaperSessionSource | null;
+  entry_ext_quote: PaperExtQuote | null;
+  /** exit_context_json["exit_session"]; null = unknown (not recorded). */
+  exit_session: PaperSession | null;
+  exit_session_source: PaperSessionSource | null;
+  exit_ext_quote: PaperExtQuote | null;
+  /** Set when the entry-session lookup failed (the exit side is read from the row itself). */
+  session_error?: string | null;
 }
 
 export interface PaperBrokerResetResult {
@@ -5205,16 +5441,32 @@ export interface RuleStudyPreregistered {
   start_date: string;
   arms: Record<string, number>;
   control_arm: string;
-  /** The settings key whose live value is the control arm (e.g. PAPER_PIPELINE_ATR_STOP_MULTIPLE). */
-  control_setting: string;
-  planned_entries: number;
-  min_divergent: number;
+  /** The settings key whose live value is the control arm (e.g. PAPER_PIPELINE_ATR_STOP_MULTIPLE).
+   *  Absent on an entry study (S3), whose control is a set of settings (`baseline_settings`). */
+  control_setting?: string;
+  /** Exit studies (S2). Absent on an entry study (S3), which plans in days instead. */
+  planned_entries?: number;
+  /** Exit studies (S2). */
+  min_divergent?: number;
   hard_stop_weeks: number;
   min_shadow_agreement: number;
-  min_comparable_closes: number;
+  /** Exit studies (S2). */
+  min_comparable_closes?: number;
   one_sided_alpha: number;
+  /** Entry studies (S3): planned ET sessions before the read. */
+  planned_days?: number;
+  /** Entry studies (S3): divergent weeks each treatment arm needs. */
+  min_divergent_weeks?: number;
+  /** Entry studies (S3): live taken entries the A-shadow agreement needs. */
+  min_agreement_entries?: number;
+  max_row_lost_share?: number;
+  benchmark_symbol?: string;
   bootstrap_draws: number;
   bootstrap_seed?: number;
+  /** Re-based study (S3 amendment 8): UTC ISO instant it restarted under its current arms; null = never re-based. */
+  rebased_at?: string | null;
+  /** UTC ISO instant the study starts (the re-base instant, else 00:00 ET of start_date). Legs before it are excluded. */
+  starts_at?: string | null;
 }
 
 export interface RuleStudyLegCounts {
@@ -5231,9 +5483,15 @@ export interface RuleStudyShadowAgreement {
   matches: number | null;
   comparable: number | null;
   excluded_non_rule_close: number | null;
-  pending_today: number | null;
+  pending_today?: number | null;
   threshold: number;
-  min_comparable: number;
+  /** Exit studies: comparable closes needed. */
+  min_comparable?: number;
+  /** Entry studies: live taken entries needed, and what the rate measures. */
+  min_entries?: number;
+  live_taken?: number | null;
+  shadow_entries?: number | null;
+  definition?: string;
   reason: string | null;
 }
 
@@ -5247,6 +5505,13 @@ export interface RuleStudyProgress {
   shadow_agreement: RuleStudyShadowAgreement | null;
   read_point: boolean | null;
   read_point_reason: string | null;
+  /** Entry studies (S3) only. */
+  sessions?: number | null;
+  planned_days?: number | null;
+  unobserved_sessions?: number | null;
+  divergent_weeks_per_arm?: Record<string, number> | null;
+  min_divergent_weeks?: number | null;
+  hard_stop?: boolean | null;
 }
 
 export type RuleStudyVerdict = "ADOPT" | "KEEP" | "UNDERPOWERED" | "SHADOW_INVALID";
@@ -5299,6 +5564,12 @@ export interface RuleStudy {
   preregistered: RuleStudyPreregistered | null;
   /** Live value of `preregistered.control_setting`; null when unreadable (never 0). */
   live_control_value: number | null;
+  /**
+   * Entry studies only (null otherwise): each entry rule's live paper value
+   * next to the control arm's registered value, as the pause check compares
+   * them. Settings only, never an outcome, so it is safe before a frozen read.
+   */
+  entry_rules_check?: RuleStudyEntryRuleCheck[] | null;
   paused: boolean | null;
   /** e.g. "control_setting_unavailable" or "control_setting_changed"; null when not paused. */
   pause_reason: string | null;
@@ -5306,6 +5577,129 @@ export interface RuleStudy {
   read_state_detail: string | null;
   progress: RuleStudyProgress | null;
   frozen_read: RuleStudyFrozenRead | null;
+}
+
+/** One row of `RuleStudy.entry_rules_check`. For the caps and the floor a null
+ *  `live` / `control` means the rule is off; for `regime_veto` they are booleans. */
+export interface RuleStudyEntryRuleCheck {
+  rule:
+    | "max_new_entries_per_day"
+    | "max_positions_per_sector"
+    | "max_runup_20d"
+    | "regime_size_floor"
+    | "earnings_blackout_days"
+    | "regime_veto";
+  label: string;
+  setting: string;
+  live: number | boolean | null;
+  /** false when the live setting could not be read: `live` is then not a value. */
+  live_readable: boolean;
+  control: number | boolean | null;
+  /** null when the live value is unreadable. */
+  matches: boolean | null;
+}
+
+/** One arm's definition (`GET /strategy/rule-studies/{id}/detail`, from the registry). */
+export interface RuleStudyArmDef {
+  arm: string;
+  is_control: boolean;
+  atr_stop_multiple: number | null;
+  /** Entry studies only; a null cap means that rule is off for the arm. */
+  entry_rules: {
+    max_new_entries_per_day: number | null;
+    max_positions_per_sector: number | null;
+    max_runup_20d: number | null;
+    regime_size_floor: number | null;
+    regime_veto: boolean;
+    /** S3 arm H: days of earnings blackout; null = off. Optional: absent on payloads from before arm H. */
+    earnings_blackout_days?: number | null;
+  } | null;
+  /** What the arm changes versus the control; null for the control. */
+  differs_by: string | null;
+}
+
+export type RuleStudyLegStatus = "open" | "closed" | "row_lost";
+
+/** One entry (symbol + entry time) and its legs. */
+export interface RuleStudyEntryRow {
+  symbol: string;
+  entry_ts: string | null;
+  arms_with_leg: string[];
+  /** Legs across the arms by status. Before the frozen read this is all there is. */
+  counts: Record<RuleStudyLegStatus, number>;
+  /** Per-arm status, ONLY once the read is frozen (null before: no peeking). */
+  per_arm: Record<string, { status: string; close_reason: string | null }> | null;
+}
+
+export interface RuleStudyAmendment {
+  title: string;
+  date: string | null;
+}
+
+export interface RuleStudyDetailResponse {
+  generated_at: string;
+  study_id: string;
+  error: string | null;
+  read_state: RuleStudyReadState | null;
+  per_arm_outcomes_visible: boolean;
+  withheld_reason: string | null;
+  arms: RuleStudyArmDef[];
+  /** null (with `entries_error`) when the shadow ledger is unreadable; never an empty list for that. */
+  entries: RuleStudyEntryRow[] | null;
+  entries_error: string | null;
+  amendments: RuleStudyAmendment[] | null;
+  amendments_error: string | null;
+  doc_path: string | null;
+  rebased_at?: string | null;
+  starts_at?: string | null;
+  /** Shadow LEGS (ledger rows, not entry groups) dropped from `entries` because they were entered
+   *  before `starts_at` (they ran the earlier arm definitions); null when not countable. */
+  excluded_before_start?: number | null;
+}
+
+/** One `rule_study_promotions` audit row (Stage 3 auto-adoption). */
+export interface RuleStudyPromotionRow {
+  id: number;
+  study_id: string;
+  arm: string | null;
+  key: string | null;
+  value_before: unknown;
+  value_after: unknown;
+  status: string;
+  reason: string | null;
+  actor: string | null;
+  status_since: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface RuleStudyPromotionsResponse {
+  generated_at: string;
+  error: string | null;
+  auto_adopt_enabled: boolean | null;
+  /** GENERAL_SETTINGS_WRITES_ENABLED: the rollback button's write gate. */
+  rollback_writes_enabled: boolean | null;
+  rows: RuleStudyPromotionRow[];
+  adoptions: number | null;
+  /** 1 − Π(1 − α) over every adoption; null (with `bound_note`) when an alpha is unknown. */
+  cumulative_false_adoption_bound: number | null;
+  bound_note: string | null;
+}
+
+/** `POST /strategy/rule-studies/promotions/{id}/rollback` (a `PromotionResult`). */
+export interface RuleStudyRollbackResult {
+  study_id: string;
+  /** "would_rollback" (preview) | "rolled_back" | "refused" | "failed". */
+  status: string;
+  reason: string;
+  arm?: string | null;
+  key?: string | null;
+  value_before?: unknown;
+  value_after?: unknown;
+  promotion_id: number;
+  wrote?: boolean;
+  dry_run: boolean;
+  applies: "next_daemon_cycle" | null;
 }
 
 export interface RuleStudiesResponse {

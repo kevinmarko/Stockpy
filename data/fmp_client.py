@@ -66,8 +66,8 @@ transport error (timeout/DNS/reset)    no       yes             ``FMPUnavailable
   (one VALUE off-plan, e.g. ^VIX)                               value skipped, endpoint stays live
 404                                    no       no              ``FMPUnavailable``
 200, empty ``[]`` / ``{}``             no       no              returned as-is; callers decide
-breaker open / no API key /            —        —               ``FMPUnavailable``, ZERO network
-  dead endpoint
+breaker open / no API key /            —        —               ``FMPRequestSkipped`` (an
+  dead endpoint                                                 ``FMPUnavailable``), ZERO network
 =====================================  =======  ==============  ==============================
 
 401 and 403 deliberately do NOT advance the breaker: neither is evidence that
@@ -226,6 +226,22 @@ class FMPUnavailable(Exception):
     CONSTRAINT #6: callers convert this to ``{}`` / ``[]`` / ``NaN``. It never
     escapes into the pipeline.
     """
+
+
+class FMPRequestSkipped(FMPUnavailable):
+    """The request was skipped with ZERO network: no API key, an open
+    cooldown, or an endpoint / parameter value latched as out of plan.
+
+    ``cause`` is ``"no_api_key"``, ``"cooldown"``, ``"dead_endpoint"`` or
+    ``"dead_param_value"``. Still an ``FMPUnavailable``: every existing handler
+    degrades exactly as before. Lets a caller with a per-symbol retry budget
+    (``execution/extended_quotes.py``) tell an instant skip from a real failed
+    request, so a skip does not burn an attempt.
+    """
+
+    def __init__(self, message: str, cause: str) -> None:
+        super().__init__(message)
+        self.cause = cause
 
 
 class FMPNotFound(FMPUnavailable):
@@ -732,8 +748,8 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
         # no key has simply not enabled FMP, and every FMP_*_ENABLED gate
         # defaults False, so this path is normal for a fresh clone.
         _bump(path, "skipped")
-        raise FMPUnavailable(
-            "FMP_API_KEY is not set (settings.FMP_API_KEY); request skipped."
+        raise FMPRequestSkipped(
+            "FMP_API_KEY is not set (settings.FMP_API_KEY); request skipped.", "no_api_key"
         )
 
     latch = _latch_key(path, params)
@@ -741,20 +757,23 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
         dead_key = next((k for k in (latch, path) if k in _fmp_dead_endpoints), None)
     if dead_key is not None:
         _bump(path, "skipped")
-        raise FMPUnavailable(f"FMP endpoint '{dead_key}' is out of plan; request skipped.")
+        raise FMPRequestSkipped(
+            f"FMP endpoint '{dead_key}' is out of plan; request skipped.", "dead_endpoint"
+        )
     with _fmp_state_lock:
         dead_value = next(
             (k for k in _param_value_keys(path, params) if k in _fmp_dead_param_values), None
         )
     if dead_value is not None:
         _bump(path, "skipped")
-        raise FMPUnavailable(
-            f"FMP request '{dead_value}' is outside the plan (that value only); request skipped."
+        raise FMPRequestSkipped(
+            f"FMP request '{dead_value}' is outside the plan (that value only); request skipped.",
+            "dead_param_value",
         )
 
     if _fmp_in_cooldown():
         _bump(path, "skipped")
-        raise FMPUnavailable("FMP cooldown is open; request skipped.")
+        raise FMPRequestSkipped("FMP cooldown is open; request skipped.", "cooldown")
 
     base = str(getattr(_settings, "FMP_BASE_URL", "")).rstrip("/")
     timeout = float(getattr(_settings, "FMP_TIMEOUT_SECONDS", 10.0))
@@ -931,6 +950,15 @@ def _sym(symbol: str) -> str:
 def quote(symbol: str) -> Any:
     """Latest quote for one symbol (``/quote``)."""
     return _fmp_get("quote", {"symbol": _sym(symbol)})
+
+
+def aftermarket_quote(symbol: str) -> Any:
+    """Latest pre/post-market bid/ask for one symbol (``/aftermarket-quote``).
+
+    Per-symbol only: ``/batch-aftermarket-quote`` is not on this plan (HTTP 402).
+    ``timestamp`` is in milliseconds.
+    """
+    return _fmp_get("aftermarket-quote", {"symbol": _sym(symbol)})
 
 
 def exchange_market_hours(exchange: str = "NASDAQ") -> Any:

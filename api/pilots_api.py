@@ -113,7 +113,7 @@ from typing import Any, Dict, List, Literal, Optional, Union
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from api._redact import install_redacting_exception_handler, redact_line
 from numeric_utils import safe_float as _safe_float
 
@@ -708,6 +708,8 @@ class PilotSimulationRequest(BaseModel):
     real current portfolio — must be positive (a zero/negative allocation
     isn't a "what-if", it's a no-op or a withdrawal, neither of which this
     endpoint models)."""
+    # NaN/Infinity rejected with a 422 (docs/known_issues/pilots_api_nonfinite_request_bodies_2026_11.md).
+    model_config = ConfigDict(allow_inf_nan=False)
 
     allocation_amount: float = Field(..., gt=0.0)
 
@@ -767,6 +769,8 @@ class DecisionCreateRequest(BaseModel):
     journal (``gui/decision_log.py``). ``action_taken`` is validated against the
     ``{acted, passed, modified}`` set (422 with a stable ``invalid_action`` tag
     otherwise — the frontend branches on the tag, not the message)."""
+    # NaN/Infinity rejected with a 422 (docs/known_issues/pilots_api_nonfinite_request_bodies_2026_11.md).
+    model_config = ConfigDict(allow_inf_nan=False)
 
     symbol: str = Field(..., min_length=1)
     action_taken: str = Field(..., min_length=1)
@@ -2059,11 +2063,12 @@ def get_commands() -> Dict[str, Any]:
 
 
 def _optional_float_setting(name: str) -> Optional[float]:
-    """``settings.<name>`` as a float, or None when the field is absent/unusable."""
+    """``settings.<name>`` as a finite float, or None when the field is absent/unusable."""
     v = getattr(settings, name, None)
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
-    return float(v)
+    f = float(v)
+    return f if math.isfinite(f) else None
 
 
 @app.get("/thresholds", dependencies=[Depends(require_read_token)])
@@ -2117,6 +2122,16 @@ def get_thresholds() -> Dict[str, Optional[float]]:
         "dynamic_weights_min_multiplier": _optional_float_setting("DYNAMIC_SIGNAL_WEIGHTS_MIN_MULTIPLIER"),
         "dynamic_weights_ic_horizon_days": _optional_float_setting("DYNAMIC_SIGNAL_WEIGHTS_IC_HORIZON_DAYS"),
         "dynamic_weights_ic_window_days": _optional_float_setting("DYNAMIC_SIGNAL_WEIGHTS_IC_WINDOW_DAYS"),
+        # Extended-hours paper fills and the paper account / sleeve budgets, live
+        # from settings (finite or null), so help text never re-types them.
+        "paper_ext_max_spread_bps": _optional_float_setting("PAPER_EXT_MAX_SPREAD_BPS"),
+        "paper_ext_limit_buffer_bps": _optional_float_setting("PAPER_EXT_LIMIT_BUFFER_BPS"),
+        "paper_ext_max_quote_age_seconds": _optional_float_setting("PAPER_EXT_MAX_QUOTE_AGE_SECONDS"),
+        "paper_ext_exit_limit_buffer_bps": _optional_float_setting("PAPER_EXT_EXIT_LIMIT_BUFFER_BPS"),
+        "fmp_paper_starting_cash": _optional_float_setting("FMP_PAPER_STARTING_CASH"),
+        "forward_test_sleeve_cash": _optional_float_setting("FORWARD_TEST_SLEEVE_CASH"),
+        "module_sleeve_cash": _optional_float_setting("MODULE_SLEEVE_CASH"),
+        "rule_arm_sleeve_cash": _optional_float_setting("RULE_ARM_SLEEVE_CASH"),
     }
 
 
@@ -2153,11 +2168,22 @@ def get_execution_queue(
     raw snapshot totals. Never 500s."""
     snapshot = execution_panel.read_execution_queue()
     if snapshot is None:
+        # No queue file: report the live kill switch and the configured mode /
+        # cap rather than a hard-coded "inactive / off / $0" (CONSTRAINT #4) --
+        # the switch can be on with no queue written (e.g. after
+        # /automation/pause). An unreadable switch reads as active (fail closed,
+        # as queue_builder does). docs/known_issues/
+        # execution_queue_empty_branch_fabricated_state_2026_11.md
+        try:
+            ks_active = bool(GlobalKillSwitch().is_active())
+        except Exception as exc:  # noqa: BLE001 - display only; fail closed
+            logger.warning("execution-queue: kill-switch read failed (%s); reporting active.", type(exc).__name__)
+            ks_active = True
         return {
             "generated_at": None,
-            "mode": "off",
-            "kill_switch_active": False,
-            "max_notional_per_order": 0.0,
+            "mode": str(settings.ROBINHOOD_EXECUTION_MODE),
+            "kill_switch_active": ks_active,
+            "max_notional_per_order": float(settings.ROBINHOOD_MAX_NOTIONAL_PER_ORDER),
             "n_intents": 0,
             "n_placeable": 0,
             "stale": False,
@@ -2407,6 +2433,101 @@ def get_strategy_rule_studies() -> Dict[str, Any]:
             "error": f"rule studies unavailable: {type(exc).__name__}: {exc}",
             "studies": [],
         }
+
+
+@app.get("/strategy/rule-studies/promotions", dependencies=[Depends(require_read_token)])
+def get_strategy_rule_study_promotions() -> Dict[str, Any]:
+    """The rule-study adoption audit (``pilots/rule_study_lab.py::compute_promotions``):
+    the ``rule_study_promotions`` rows newest first, ``auto_adopt_enabled``,
+    ``rollback_writes_enabled`` and the README's cumulative false-adoption bound.
+    Fail-open read tier; never a 500."""
+    try:
+        from pilots import rule_study_lab as _lab
+
+        return _lab.compute_promotions()
+    except Exception as exc:  # noqa: BLE001 -- ImportError included; fail open
+        logger.warning("rule study promotions unavailable: %s", exc)
+        return {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "error": f"rule study promotions unavailable: {type(exc).__name__}: {exc}",
+            "auto_adopt_enabled": None,
+            "rollback_writes_enabled": None,
+            "rows": [],
+            "adoptions": None,
+            "cumulative_false_adoption_bound": None,
+            "bound_note": None,
+        }
+
+
+class RuleStudyRollbackRequest(BaseModel):
+    """``dry_run`` true previews the rollback (nothing written); false performs it."""
+
+    dry_run: bool = True
+
+
+@app.post(
+    "/strategy/rule-studies/promotions/{promotion_id}/rollback",
+    dependencies=[Depends(require_command_token), Depends(require_general_settings_writes_enabled)],
+)
+def post_strategy_rule_study_rollback(promotion_id: int, body: RuleStudyRollbackRequest) -> Dict[str, Any]:
+    """Undo one applied rule-study adoption
+    (``execution/rule_study_promotion.py::rollback``, the same path as
+    ``scripts/rule_study_promotion.py --rollback``): restores the paper setting's
+    previous runtime-flags override, audited, with a push alert. Refuses (``status``
+    ``refused`` + ``reason``) unless the live value still equals the promoted value.
+    Fail-closed command tier plus ``GENERAL_SETTINGS_WRITES_ENABLED``: it writes one
+    allowlisted paper-only runtime flag, the same risk class as the ``/settings/*``
+    editors, never a real-money key. ``dry_run`` defaults to true, so a bare POST
+    previews. Never a 500: an unexpected failure is ``status`` ``failed``."""
+    try:
+        from execution import rule_study_promotion as _promo
+
+        result = _promo.rollback(promotion_id, dry_run=bool(body.dry_run))
+        out = result.as_dict()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("rule study rollback failed: %s", type(exc).__name__)
+        out = {"study_id": f"promotion:{promotion_id}", "status": "failed",
+               "reason": f"unexpected:{type(exc).__name__}", "dry_run": bool(body.dry_run)}
+    out["promotion_id"] = promotion_id
+    # A runtime-flags write reaches the daemon on its next wake (RUNTIME_FLAGS_REFRESH_ENABLED).
+    out["applies"] = "next_daemon_cycle" if out.get("wrote") else None
+    if out.get("wrote"):
+        try:
+            from pilots import rule_studies as _rs
+
+            _rs.clear_cache()
+        except Exception:  # noqa: BLE001
+            logger.warning("rule studies cache clear failed after rollback", exc_info=True)
+    return out
+
+
+@app.get("/strategy/rule-studies/{study_id}/detail", dependencies=[Depends(require_read_token)])
+def get_strategy_rule_study_detail(study_id: str) -> Dict[str, Any]:
+    """One study's arms, entries and amendments
+    (``pilots/rule_study_lab.py::compute_study_detail``). No peeking: before the
+    frozen read an entry shows only open/closed/lost counts across its arms, never
+    which arm closed. 404 ``unknown_study`` for an unregistered id. Fail-open read
+    tier; never a 500."""
+    try:
+        from pilots import rule_study_lab as _lab
+
+        payload = _lab.compute_study_detail(study_id)
+    except Exception as exc:  # noqa: BLE001 -- ImportError included; fail open
+        logger.warning("rule study detail unavailable: %s", exc)
+        return {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "study_id": study_id,
+            "error": f"rule study detail unavailable: {type(exc).__name__}: {exc}",
+            "read_state": None, "per_arm_outcomes_visible": False, "withheld_reason": None,
+            "arms": [], "entries": None, "entries_error": None,
+            "amendments": None, "amendments_error": None, "doc_path": None,
+        }
+    if payload.get("error") == "unknown_study":
+        raise HTTPException(
+            status_code=404,
+            detail={"error": "unknown_study", "message": f"No registered rule study {study_id!r}."},
+        )
+    return payload
 
 
 _SINCE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -3466,6 +3587,28 @@ def set_llm_setting(body: LlmSettingUpdateRequest) -> Dict[str, Any]:
         applied_value = getattr(settings, body.key)
 
     env_io.write_setting(body.key, body.value)
+    # A stored runtime-flags override of this key beats .env (and is re-applied
+    # on every daemon refresh/restart), so it is rewritten too or the old value
+    # silently comes back. Several of these keys are also live-applied into the
+    # store by PUT /settings/sentiment and /settings/reference. Best-effort:
+    # the .env write above stands (docs/known_issues/
+    # llm_setting_write_ignores_runtime_flags_override_2026_11.md).
+    try:
+        import runtime_flags_writer  # noqa: PLC0415 - lazy, like _apply_live_overrides
+
+        synced = runtime_flags_writer.sync_override_after_env_write(
+            body.key, applied_value, actor="pilots_api:llm_setting",
+        )
+        if synced is not None and not synced.ok:
+            logger.warning(
+                "llm setting: %s written to .env, but the stored runtime-flags "
+                "override could not be updated (%s).", body.key, synced.reason,
+            )
+    except Exception as exc:  # noqa: BLE001 - store sync failure is non-fatal
+        logger.warning(
+            "llm setting: store-override sync for %s failed (%s).",
+            body.key, type(exc).__name__,
+        )
     return {
         "written": [body.key],
         "value": applied_value,
@@ -4535,7 +4678,7 @@ _TUNABLE_GROUPS: List[tuple] = [
             # HMM_REGIME_CALIBRATION_ENABLED (Feature Flags) is on. Bounds
             # mirror settings.py's field validators (T >= 1 has no upper
             # validator; 128 is an editor cap, not a model limit; the
-            # default is 64 since 2026-11-23).
+            # default is 20 since 2026-11-25, 64 before).
             ("HMM_CALIBRATION_TEMPERATURE", "float", {"min": 1.0, "max": 128.0, "step": 1.0}),
             ("HMM_CALIBRATION_TRANSITION_FLOOR", "float", {"min": 0.0, "max": 0.5, "step": 0.01}),
             # Read only while HMM_CREDIT_SPREAD_FEATURE_ENABLED (Feature Flags).
@@ -5242,6 +5385,25 @@ _PAPER_BROKER_GROUPS = [
             ("BROKER_BACKEND", "enum", {"options": ["fmp_paper"]}),
             ("FMP_PAPER_STARTING_CASH", "float", {"min": 0.0, "max": 10000000.0, "step": 1000.0}),
             ("PAPER_BROKER_WRITES_ENABLED", "bool", {}),
+        ],
+    ),
+    (
+        "Extended-hours paper fills",
+        [
+            # Bounds mirror settings.py: spread gt=0, buffers ge=0, age gt=0.
+            ("PAPER_EXT_MAX_SPREAD_BPS", "float", {"min": 0.5, "max": 1000.0, "step": 5.0}),
+            ("PAPER_EXT_LIMIT_BUFFER_BPS", "float", {"min": 0.0, "max": 500.0, "step": 1.0}),
+            ("PAPER_EXT_MAX_QUOTE_AGE_SECONDS", "float", {"min": 1.0, "max": 3600.0, "step": 10.0}),
+            # Exits sell below the bid by this wider buffer (settings.py: ge=0, le=500).
+            ("PAPER_EXT_EXIT_LIMIT_BUFFER_BPS", "float", {"min": 0.0, "max": 500.0, "step": 5.0}),
+        ],
+    ),
+    (
+        "Sleeve budgets",
+        [
+            ("FORWARD_TEST_SLEEVE_CASH", "float", {"min": 1.0, "max": 1000000.0, "step": 500.0}),
+            ("MODULE_SLEEVE_CASH", "float", {"min": 1.0, "max": 1000000.0, "step": 500.0}),
+            ("RULE_ARM_SLEEVE_CASH", "float", {"min": 1.0, "max": 1000000.0, "step": 500.0}),
         ],
     ),
 ]
@@ -6067,6 +6229,26 @@ def get_prompt(prompt_id: str, version: Optional[str] = Query(default=None)) -> 
     return prompt_registry_reader.get_prompt_body(prompt_id, version=version)
 
 
+def _current_prompt_pins() -> Dict[str, str]:
+    """Merge base for ``PUT /prompts/pin``: the pins already in ``.env``.
+
+    The endpoint writes ``.env`` only and never patches ``settings``, so the
+    in-process ``settings.PROMPT_REGISTRY_PINS`` is stale after the first pin;
+    merging onto it made a second pin (before a restart) silently drop the
+    first (docs/known_issues/prompt_pin_second_write_drops_first_2026_11.md).
+    Falls back to ``settings`` when ``.env`` has no value or an unparseable /
+    non-dict one."""
+    try:
+        raw = env_io.get_value("PROMPT_REGISTRY_PINS", "")
+        if raw and raw.strip():
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return {str(k): str(v) for k, v in parsed.items()}
+    except Exception as exc:  # noqa: BLE001 - fall back to the live view
+        logger.warning("prompts pin: could not read .env pins (%s); using settings.", type(exc).__name__)
+    return dict(settings.PROMPT_REGISTRY_PINS or {})
+
+
 @app.put(
     "/prompts/pin",
     dependencies=[
@@ -6105,7 +6287,7 @@ def put_prompts_pin(body: PromptPinRequest) -> Dict[str, Any]:
             detail={"error": "invalid_prompt_id", "message": "prompt_id must not be empty."},
         )
 
-    pins: Dict[str, str] = dict(settings.PROMPT_REGISTRY_PINS or {})
+    pins: Dict[str, str] = _current_prompt_pins()
 
     if body.version is None:
         pins.pop(prompt_id, None)
@@ -6130,6 +6312,20 @@ def put_prompts_pin(body: PromptPinRequest) -> Dict[str, Any]:
         )
 
     env_io.write_setting("PROMPT_REGISTRY_PINS", pins)
+    # Keep a stored runtime-flags override in step (it would beat .env).
+    try:
+        import runtime_flags_writer  # noqa: PLC0415 - lazy
+
+        synced = runtime_flags_writer.sync_override_after_env_write(
+            "PROMPT_REGISTRY_PINS", pins, actor="pilots_api:prompts_pin",
+        )
+        if synced is not None and not synced.ok:
+            logger.warning(
+                "prompts pin: written to .env, but the stored runtime-flags "
+                "override could not be updated (%s).", synced.reason,
+            )
+    except Exception as exc:  # noqa: BLE001 - store sync failure is non-fatal
+        logger.warning("prompts pin: store-override sync failed (%s).", type(exc).__name__)
 
     return {
         "prompt_id": prompt_id,
@@ -6190,10 +6386,16 @@ def post_rag_query(body: RagQueryRequest) -> Dict[str, Any]:
 
 
 class PaperBrokerResetRequest(BaseModel):
+    # NaN/Infinity rejected with a 422 (docs/known_issues/pilots_api_nonfinite_request_bodies_2026_11.md).
+    model_config = ConfigDict(allow_inf_nan=False)
+
     cash: Optional[float] = Field(default=None, gt=0)
 
 
 class EquityOrderRequestModel(BaseModel):
+    # NaN/Infinity rejected with a 422 (docs/known_issues/pilots_api_nonfinite_request_bodies_2026_11.md).
+    model_config = ConfigDict(allow_inf_nan=False)
+
     symbol: str
     side: Optional[str] = "buy"
     quantity: Optional[float] = None
@@ -6218,24 +6420,128 @@ class RollOrderRequest(BaseModel):
 
 @app.get("/pilots/paper-broker/account", dependencies=[Depends(require_read_token)])
 def get_paper_broker_account() -> Dict[str, Any]:
-    from pilots.paper_broker import get_account
-    return get_account()
+    """Paper account totals (pilots/paper_broker.py::get_account). Never 500s: a
+    failure is all-None numbers with ``error`` set, never a fabricated 0."""
+    try:
+        from pilots.paper_broker import get_account
+        return get_account()
+    except Exception as exc:  # noqa: BLE001 -- honest unavailable shape, never a 500
+        logger.warning("GET /pilots/paper-broker/account failed: %s", exc)
+        return {"equity": None, "cash": None, "buying_power": None, "unpriced_symbols": None,
+                "error": f"paper account unavailable: {type(exc).__name__}: {exc}"}
 
 @app.get("/pilots/paper-broker/positions", dependencies=[Depends(require_read_token)])
 def get_paper_broker_positions() -> List[Dict[str, Any]]:
-    from pilots.paper_broker import get_positions
-    return get_positions()
+    """Open paper positions. A read failure is a 503, never an empty list (which
+    would claim "no positions")."""
+    try:
+        from pilots.paper_broker import get_positions
+        return get_positions()
+    except Exception as exc:  # noqa: BLE001 -- 503, never a fabricated empty list
+        logger.warning("GET /pilots/paper-broker/positions failed: %s", exc)
+        raise HTTPException(
+            status_code=503, detail=f"paper positions unavailable: {type(exc).__name__}: {exc}",
+        ) from exc
 
 @app.get("/pilots/paper-broker/orders", dependencies=[Depends(require_read_token)])
-def get_paper_broker_orders(status: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
-    from pilots.paper_broker import get_orders
-    return get_orders(status=status, limit=limit)
+def get_paper_broker_orders(
+    status: Optional[str] = None, limit: int = Query(100, ge=1, le=1000),
+) -> List[Dict[str, Any]]:
+    """Recent paper orders with their session (order_kind / order time) and fill quote.
+    A read failure is a 503, never an empty list (which would claim "no orders")."""
+    try:
+        from pilots.paper_broker import get_orders
+        return get_orders(status=status, limit=limit)
+    except Exception as exc:  # noqa: BLE001 -- 503, never a fabricated empty list
+        logger.warning("GET /pilots/paper-broker/orders failed: %s", exc)
+        raise HTTPException(
+            status_code=503, detail=f"paper orders unavailable: {type(exc).__name__}: {exc}",
+        ) from exc
 
 @app.get("/pilots/paper-broker/closed-trades", dependencies=[Depends(require_read_token)])
-def get_paper_broker_closed_trades(symbol: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
-    """Realized-PnL history for flattened/expired/rolled paper positions."""
-    from pilots.paper_broker import get_closed_trades
-    return get_closed_trades(symbol=symbol, limit=limit)
+def get_paper_broker_closed_trades(
+    symbol: Optional[str] = None, limit: int = Query(100, ge=1, le=1000),
+) -> List[Dict[str, Any]]:
+    """Realized-PnL history for flattened/expired/rolled paper positions, with
+    each trade's entry and exit session. A read failure is a 503, never an empty
+    list (which would claim "no closed trades")."""
+    try:
+        from pilots.paper_broker import get_closed_trades
+        return get_closed_trades(symbol=symbol, limit=limit)
+    except Exception as exc:  # noqa: BLE001 -- 503, never a fabricated empty list
+        logger.warning("GET /pilots/paper-broker/closed-trades failed: %s", exc)
+        raise HTTPException(
+            status_code=503, detail=f"paper closed trades unavailable: {type(exc).__name__}: {exc}",
+        ) from exc
+
+@app.get("/pilots/paper-broker/session", dependencies=[Depends(require_read_token)])
+def get_paper_broker_session() -> Dict[str, Any]:
+    """The paper session clock now (pre / regular / post / closed / unknown) from
+    the OFFLINE NYSE calendar (no FMP call), its window, the live PAPER_EXT_*
+    settings and today's ext_* entry-decision skips (pilots/paper_sessions.py,
+    15 s cache). A sync ``def`` so FastAPI runs it in its threadpool. Never 500s."""
+    try:
+        from pilots.paper_sessions import compute_session_status
+        return compute_session_status()
+    except Exception as exc:  # noqa: BLE001 -- honest unknown shape, never a 500
+        logger.warning("GET /pilots/paper-broker/session failed: %s", exc)
+        try:
+            from pilots.paper_sessions import session_status_fallback
+            return session_status_fallback(exc)
+        except Exception:  # noqa: BLE001 -- the module itself failed to import
+            reason = f"session status unavailable: {type(exc).__name__}: {exc}"
+            return {"generated_at": datetime.now(timezone.utc).isoformat(), "state": "unknown",
+                    "session": None, "window_start": None, "window_end": None, "reason": reason,
+                    "clock_source": "offline_calendar",
+                    "settings": {"max_spread_bps": None, "limit_buffer_bps": None,
+                                 "max_quote_age_seconds": None, "exit_limit_buffer_bps": None},
+                    "ext_skips_today": None, "ext_skips_error": reason,
+                    "ext_skips_scope": "main_pipeline entry decisions only"}
+
+@app.get("/pilots/paper-broker/portfolio", dependencies=[Depends(require_read_token)])
+def get_paper_broker_portfolio() -> Dict[str, Any]:
+    """Paper portfolio workbench: exposure, owners, movers, concentration,
+    realized and the main_pipeline track record (pilots/paper_portfolio.py).
+    Never 500s: a failure is the empty shape with ``error`` set."""
+    try:
+        from pilots.paper_portfolio import compute_portfolio
+        return compute_portfolio()
+    except Exception as exc:  # noqa: BLE001 -- honest empty shape, never a 500
+        logger.warning("GET /pilots/paper-broker/portfolio failed: %s", exc)
+        try:
+            from pilots.paper_portfolio import portfolio_fallback
+            return portfolio_fallback(exc)
+        except Exception:  # noqa: BLE001 -- the helper itself failed to import
+            return {"generated_at": datetime.now(timezone.utc).isoformat(),
+                    "error": f"paper portfolio unavailable: {type(exc).__name__}: {exc}",
+                    "account": None, "unrealized_pl": None, "unpriced_positions": 0,
+                    "positions": [], "owners": [], "contributors": [], "detractors": [],
+                    "concentration": {"largest": None, "top5_pct": None, "multi_owner_symbols": []},
+                    "realized": {"trades": 0, "realized_pnl": None, "wins": 0, "losses": 0,
+                                 "win_rate": None, "by_close_reason": [],
+                                 "main_pipeline": {"trades": 0, "realized_pnl": None, "win_rate": None}},
+                    "track_record": {"closed": None, "target": None, "reason": "unavailable"}}
+
+@app.get("/pilots/paper-broker/positions/{symbol}/detail", dependencies=[Depends(require_read_token)])
+def get_paper_broker_position_detail(symbol: str) -> Dict[str, Any]:
+    """Every open leg of ``symbol`` across owners, its ATR stop (main_pipeline
+    longs), sector, stored price history, orders and closed trades. A symbol
+    not held now is 200 with ``legs: []``. Never 500s."""
+    try:
+        from pilots.paper_portfolio import compute_position_detail
+        return compute_position_detail(symbol)
+    except Exception as exc:  # noqa: BLE001 -- honest empty shape, never a 500
+        logger.warning("GET /pilots/paper-broker/positions/%s/detail failed: %s", symbol, exc)
+        try:
+            from pilots.paper_portfolio import detail_fallback
+            return detail_fallback(symbol, exc)
+        except Exception:  # noqa: BLE001
+            reason = f"position detail unavailable: {type(exc).__name__}: {exc}"
+            return {"generated_at": datetime.now(timezone.utc).isoformat(),
+                    "symbol": str(symbol or "").upper(), "error": reason, "legs": [],
+                    "net_qty": 0.0, "net_value": None, "sector": None, "sector_reason": reason,
+                    "price_history": None, "price_history_reason": reason,
+                    "orders": [], "closed_trades": []}
 
 @app.get("/pilots/paper-broker/trades/{trade_id}/retrospective", dependencies=[Depends(require_read_token)])
 def get_paper_broker_trade_retrospective(trade_id: int) -> dict[str, Any]:

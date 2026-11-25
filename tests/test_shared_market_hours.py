@@ -141,6 +141,18 @@ class TestIsUsMarketOpenNow:
         monkeypatch.setattr(aa, "_fmp_market_is_open", lambda: None)
         assert aa.is_us_market_open_now(self._utc(2026, 10, 2, 11, 0)) is True
 
+    def test_cache_holds_one_atomic_entry(self, monkeypatch):
+        # (at, value) is stored and read as ONE tuple, so a concurrent reader
+        # never pairs one call's timestamp with another call's value.
+        import shared.market_hours as aa
+        monkeypatch.setattr(aa, "_fmp_market_is_open", lambda: True)
+        t0 = self._utc(2026, 10, 2, 11, 0)
+        assert aa._MARKET_OPEN_CACHE == {"entry": None}
+        aa.is_us_market_open_now(t0)
+        assert aa._MARKET_OPEN_CACHE == {"entry": (t0, True)}
+        aa.reset_market_open_cache()
+        assert aa._MARKET_OPEN_CACHE == {"entry": None}
+
     def test_answer_is_cached_for_sixty_seconds(self, monkeypatch):
         import shared.market_hours as aa
         calls = []

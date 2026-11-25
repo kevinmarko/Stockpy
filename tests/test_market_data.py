@@ -845,6 +845,55 @@ class TestSingleton:
             p2 = get_provider()
         assert p1 is not p2
 
+    @pytest.mark.parametrize(
+        "getter_name, reset_name, class_name",
+        [
+            ("get_provider", "reset_provider", "CompositeProvider"),
+            ("get_options_provider", "reset_options_provider", "CompositeOptionsProvider"),
+        ],
+    )
+    def test_concurrent_first_access_builds_one_instance(
+        self, monkeypatch, getter_name, reset_name, class_name
+    ):
+        """Regression (bug sweep 2026-11, data layer): ``get_bars_bulk`` runs
+        ``get_bars -> _resolve_provider(None) -> get_provider()`` on up to
+        ``DATA_FETCH_MAX_CONCURRENCY`` worker threads. With an unlocked
+        check-then-set, a cold process built one CompositeProvider per racing
+        thread and kept only the last, so every other thread's quote/bars/
+        fundamentals caches were thrown away. All threads must share one."""
+        import threading
+        import data.market_data as md
+
+        built = []
+
+        class _SlowProvider:
+            def __init__(self):
+                built.append(self)
+                time.sleep(0.05)  # widen the window between the check and the set
+
+        getattr(md, reset_name)()
+        monkeypatch.setattr(md, class_name, _SlowProvider)
+        getter = getattr(md, getter_name)
+        n = 8
+        barrier = threading.Barrier(n)
+        got = []
+
+        def _worker():
+            barrier.wait()
+            got.append(getter())
+
+        threads = [threading.Thread(target=_worker) for _ in range(n)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        try:
+            assert len(got) == n
+            assert len(built) == 1, f"{len(built)} instances built for {n} concurrent first calls"
+            assert all(p is got[0] for p in got)
+        finally:
+            getattr(md, reset_name)()
+
 
 # ---------------------------------------------------------------------------
 # 9. Fundamentals cache

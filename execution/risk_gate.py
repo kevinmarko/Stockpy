@@ -139,6 +139,14 @@ class RiskContext:
     halt_state: Optional[HaltState | str] = None
     halt_reason: Optional[str] = None
     timestamp: Optional[datetime] = None
+    #: ``"pre"`` / ``"post"`` only on paper extended-hours paths.
+    #: ``market_hours_check`` then passes iff the intent's ``session`` is the
+    #: same, ``PAPER_TRADING`` is on, and
+    #: the wall clock (``shared.market_hours.paper_session`` with the offline,
+    #: no-network regular-session reading) is in that session; otherwise the
+    #: regular-hours rule applies. ``None`` (every other
+    #: caller, incl. the Robinhood queue) = regular-hours rule, unchanged.
+    paper_session: Optional[str] = None
 
 
 # check method -> the ``check_name`` it reports (the name ``run_all(skip=...)``
@@ -212,6 +220,11 @@ def _increases_risk(intent: OrderIntent, context: RiskContext) -> bool:
 ACCOUNT_LEVEL_CHECKS = frozenset({
     "max_position_size", "portfolio_heat", "max_correlation", "daily_loss_limit",
 })
+
+
+def _wall_clock_utc() -> datetime:
+    """The real current UTC time (tests patch this)."""
+    return datetime.now(timezone.utc)
 
 
 class PreTradeRiskGate:
@@ -740,6 +753,38 @@ class PreTradeRiskGate:
         if now_utc.tzinfo is None:
             now_utc = now_utc.replace(tzinfo=timezone.utc)
         now_et = now_utc.astimezone(_ET)
+        ext = getattr(context, "paper_session", None)
+        if (
+            ext in ("pre", "post")
+            and getattr(intent, "session", None) == ext
+            and bool(getattr(settings, "PAPER_TRADING", False))
+        ):
+            # Paper extended hours: the WALL clock (never context.timestamp, a
+            # cycle-start time) must be in that session. Anything else --
+            # mismatch, closed, clock failure -- falls through to the RTH rule
+            # below, which blocks pre-/post-market (fail closed). The gate runs
+            # synchronously inside OrderManager's async submit, so it uses the
+            # OFFLINE regular-session reading (weekday clock + NYSE holiday
+            # calendar, no network) and never is_us_market_open_now's FMP
+            # read. The broker re-checks with the FMP-backed reading off the
+            # event loop before it fills.
+            wall_utc = _wall_clock_utc()
+            try:
+                from shared.market_hours import (
+                    offline_us_market_open as _offline_open,
+                    paper_session as _paper_session,
+                )
+
+                actual = _paper_session(wall_utc, regular_open=_offline_open(wall_utc))
+            except Exception as exc:  # noqa: BLE001 - fail closed via the RTH rule
+                logger.warning("market_hours_check: paper session clock unavailable: %s", exc)
+                actual = None
+            if actual == ext:
+                wall_et = wall_utc.astimezone(_ET)
+                return RiskCheckResult(
+                    name, True,
+                    f"paper extended session {ext}: {wall_et.strftime('%H:%M')} ET",
+                )
         open_t = now_et.replace(hour=_RTH_OPEN[0], minute=_RTH_OPEN[1], second=0, microsecond=0)
         close_t = now_et.replace(hour=_RTH_CLOSE[0], minute=_RTH_CLOSE[1], second=0, microsecond=0)
         if not (open_t <= now_et <= close_t):

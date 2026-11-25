@@ -99,6 +99,77 @@ class TestIngestOrdersBestEffort:
         assert len(logs) == 1
         assert "failed" in logs[0]["message"]
 
+    def test_failed_fetch_does_not_refresh_last_ingested_at_from_stale_cache(
+        self, monkeypatch, tmp_path
+    ):
+        """Regression (bug sweep 2026-11, data layer, O2; CONSTRAINT #4):
+        the forced fetch swallowed its failure and returned the stale JSON
+        cache, and the worker then called record_fills() on it, which set
+        last_seen_at = now on every cached fill. BrokerFillsStore.last_ingested_at()
+        (shown by pilots/trade_history.py) then reported an ingest that never
+        happened. Uses the REAL fetch_filled_orders: outside the login worker
+        it refuses to log in and raises, which is the failure path."""
+        from datetime import datetime, timedelta, timezone
+
+        monkeypatch.setattr("settings.settings.BROKER_TRADE_INGEST_ENABLED", True)
+        monkeypatch.setattr("settings.settings.RH_ORDER_INGEST_BUDGET_SECONDS", 60)
+        monkeypatch.setattr("settings.settings.RH_ORDER_SYMBOL_RESOLVE_MAX", 0)
+        monkeypatch.delenv("RH_LOGIN_WORKER", raising=False)
+
+        import data.broker_fills_store as bfs
+        import data.robinhood_orders as rho
+        from data.robinhood_orders import OrderFill
+
+        db_url = f"sqlite:///{tmp_path}/ingest_stale.db"
+        monkeypatch.setattr(bfs, "resolve_database_url", lambda: db_url)
+        monkeypatch.setattr(rho, "_CACHE_PATH", tmp_path / "robinhood_orders.json")
+
+        fill = OrderFill(
+            symbol="AAPL", side="buy", quantity=1.0, price=1.0,
+            timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc), order_id="stale-1",
+        )
+        rho._write_cache([fill])
+        store = bfs.BrokerFillsStore(db_url=db_url)
+        store.record_fills([fill])
+        # Make the real last ingest clearly old.
+        old = (datetime.now(timezone.utc) - timedelta(days=3)).replace(tzinfo=None)
+        with bfs.session_scope(store.Session) as session:
+            session.query(bfs.BrokerOrderFill).update({"last_seen_at": old})
+        before = bfs.BrokerFillsStore(db_url=db_url, readonly=True).last_ingested_at()
+
+        emit, events = _collecting_emit()
+        worker._ingest_orders_best_effort(emit)
+
+        after = bfs.BrokerFillsStore(db_url=db_url, readonly=True).last_ingested_at()
+        assert after == before, "a failed fetch must not look like a fresh ingest"
+        logs = [e["message"] for e in events if e.get("event") == "log"]
+        assert len(logs) == 1 and "failed" in logs[0], logs
+
+    def test_fetch_filled_orders_can_refuse_the_stale_cache(self, monkeypatch, tmp_path):
+        """The opt-out the worker uses: with fall_back_to_cache=False a fetch
+        failure propagates instead of serving stale fills; the default (every
+        other caller) still degrades to the cache."""
+        from datetime import datetime, timezone
+
+        import data.robinhood_orders as rho
+        from data.robinhood_orders import OrderFill
+
+        monkeypatch.setattr(rho, "_CACHE_PATH", tmp_path / "robinhood_orders.json")
+        rho._write_cache([OrderFill(
+            symbol="AAPL", side="buy", quantity=1.0, price=1.0,
+            timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc), order_id="c1",
+        )])
+
+        def _boom():
+            raise RuntimeError("network down")
+
+        assert len(rho.fetch_filled_orders(force=True, orders_fetcher=_boom,
+                                           symbol_resolver=lambda u: "AAPL")) == 1
+        with pytest.raises(RuntimeError, match="network down"):
+            rho.fetch_filled_orders(force=True, orders_fetcher=_boom,
+                                    symbol_resolver=lambda u: "AAPL",
+                                    fall_back_to_cache=False)
+
     def test_symbol_resolve_max_zero_still_completes(self, monkeypatch, tmp_path):
         """Budget exhausted immediately -- ingest still completes, just with
         unresolved symbols skipped, never a crash."""

@@ -1,6 +1,6 @@
 # Feature: Google Trends Stitching & Abnormal Search Volume Index (ASVI)
 
-**File:** `data/trends_stitcher.py` (`GoogleTrendsStitcher`, `ASVICalculator`, `FMPDataLoader`)
+**File:** `data/trends_stitcher.py` (`GoogleTrendsStitcher`, `ASVICalculator`)
 **Related Files:** `data/attention_sources.py`, `data/sector_selection_heat.py`, `data/fmp_client.py`, `data/google_trends_client.py` (live `pytrends` fetcher), `data/trends_store.py` (SQLite persistence), `desktop/daemon_runtime.py::maybe_refresh_google_trends` (daemon scheduling), `pipeline/production_steps.py` (`Google_Trends_ASVI` diagnostic dashboard column)
 **Research Grounding:** Da, Engelberg & Gao (2011), "In Search of Attention," *Journal of Finance* 66(5): 1461-1499.
 
@@ -36,33 +36,29 @@ This module implements the end-to-end data ingestion, overlapping stitching, and
 
 
 ```
-┌───────────────────────────┐      ┌──────────────────────────┐
-│ Google Trends API / Feeds │      │ Financial Modeling Prep  │
-│ (Raw 90-day daily SVI)    │      │ (Daily OHLCV Bars)       │
-└─────────────┬─────────────┘      └────────────┬─────────────┘
-              │                                 │
-              ▼                                 ▼
-┌───────────────────────────┐      ┌──────────────────────────┐
-│   GoogleTrendsStitcher    │      │      FMPDataLoader       │
-│ (Scaling Factor Alignment)│      │  (EMA, MACD, RSI-14)     │
-└─────────────┬─────────────┘      └────────────┬─────────────┘
-              │                                 │
-              ▼                                 │
-┌───────────────────────────┐                   │
-│      ASVICalculator       │                   │
-│   (Causal Log-Median)     │                   │
-└─────────────┬─────────────┘                   │
-              │                                 │
-              ▼                                 ▼
-       [ ASVI Attention ]               [ Technical State ]
-              │                                 │
-              └───────────────┬─────────────────┘
-                              ▼
-                ┌───────────────────────────┐
-                │ Sequence Input Tensor X_t │
-                │ (Econometric / ML Models) │
-                └───────────────────────────┘
+┌───────────────────────────┐
+│ Google Trends API / Feeds │
+│ (Raw 90-day daily SVI)    │
+└─────────────┬─────────────┘
+              ▼
+┌───────────────────────────┐
+│   GoogleTrendsStitcher    │
+│ (Scaling Factor Alignment)│
+└─────────────┬─────────────┘
+              ▼
+┌───────────────────────────┐
+│      ASVICalculator       │
+│   (Causal Log-Median)     │
+└─────────────┬─────────────┘
+              ▼
+       [ ASVI Attention ]
 ```
+
+`data/trends_stitcher.py` used to ship an `FMPDataLoader` next to these two
+classes. Despite the name it never called FMP: it generated a seeded random
+walk of OHLCV bars and filled the RSI warm-up with 50.0. Nothing called it, and
+it was deleted in 2026-11 (`docs/known_issues/data_sweep_sentiment_and_edgar_2026_11.md`,
+P18). Real bars come from `data/market_data.py::get_provider()`.
 
 ---
 
@@ -101,19 +97,6 @@ The rolling median strictly operates on $SVI$ shifted by 1 day ($t-1$), ensuring
 
 **Warm-up rows are NaN.** The first 7 rows have no prior data to form a baseline, so their ASVI is NaN. Until 2026-10 they were filled with the median of the first 84 days, which includes dates after $t$ (a lookahead). `tests/test_trends_stitcher.py::test_asvi_no_lookahead_in_warmup_perturbation` pins this with cutoffs inside the first lookback window. The dashboard takes the last valid value, so it is unaffected unless a term has 7 or fewer stored days, in which case it now shows NaN.
 
-### C. Technical Indicators (`FMPDataLoader`)
-Computes normalized input features for sequence modeling:
-- **Exponential Moving Averages**:
-  $$\text{EMA}_{12, t} = \alpha_{12} P_t + (1 - \alpha_{12}) \text{EMA}_{12, t-1}, \quad \alpha = \frac{2}{N+1}$$
-  $$\text{EMA}_{26, t} = \alpha_{26} P_t + (1 - \alpha_{26}) \text{EMA}_{26, t-1}$$
-- **Moving Average Convergence Divergence**:
-  $$\text{MACD}_t = \text{EMA}_{12, t} - \text{EMA}_{26, t}$$
-  $$\text{Signal}_t = \text{EMA}_9(\text{MACD}_t)$$
-  $$\text{Hist}_t = \text{MACD}_t - \text{Signal}_t$$
-- **Relative Strength Index (14-day)**:
-  $$\text{RS} = \frac{\text{SMA}_{14}(\text{Gain})}{\text{SMA}_{14}(\text{Loss}) + \epsilon}$$
-  $$\text{RSI}_{14} = 100 - \frac{100}{1 + \text{RS}}$$
-
 ---
 
 ## 3. Testing & Verification
@@ -121,7 +104,6 @@ Computes normalized input features for sequence modeling:
 Unit tests are implemented in `tests/test_trends_stitcher.py`:
 - `TestGoogleTrendsStitcher`: Verifies exact rescaling recovery across overlapping windows and multi-window chaining.
 - `TestASVICalculator`: Verifies log-median reference output and runs perturbation testing to prove zero lookahead bias.
-- `TestFMPDataLoader`: Verifies indicator computation accuracy and bounds.
 
 ### D. Visualizations
 - **Search Attention viewer (live, 2026-10):** the Pilots PWA screen `/research/trends` (`webapp/src/screens/TrendsAttention.tsx`) shows, per term, the raw downloaded windows, a seams table (overlap sums, applied factor, pair factor, degenerate-guard flag), the rescaled windows with the stitched series, the ASVI line, and an honesty strip (latest attempt, age, staleness, recompute check). It is served by two read-only endpoints on the data API (port 8603): `GET /data/trends/terms` (every term with data, plus tracked-universe coverage) and `GET /data/trends/svi?term=` (the full per-term view; a valid term with no data returns 200 with `status: "no_data"`, never 404). Both build their payload in `data/trends_view.py`, which reads `TrendsStore` only. **Neither endpoint makes a network call:** no pytrends, no Google, no FMP. The viewer displays what the daemon already saved and recomputes the stitch from the saved raw windows to compare it with the stored series. See [HOW_TO_GUIDE.md](../HOW_TO_GUIDE.md) ("Reading the Search Attention screen") for the operator's reading guide.

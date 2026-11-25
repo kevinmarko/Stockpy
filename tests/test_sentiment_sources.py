@@ -534,6 +534,82 @@ class TestEdgarSource:
                 docs = src.fetch("AAPL", datetime.now(timezone.utc) - timedelta(days=1))
         assert docs == []
 
+    @staticmethod
+    def _sec_responses(url, *args, **kwargs):
+        resp = MagicMock()
+        resp.raise_for_status = MagicMock()
+        if url == EdgarSource._TICKERS_URL:
+            resp.json.return_value = {
+                str(i): {"ticker": t, "cik_str": 1000 + i}
+                for i, t in enumerate(["AAPL", "MSFT", "NVDA", "AMZN", "META", "TSLA"])
+            }
+        else:
+            resp.json.return_value = {"filings": {"recent": {
+                "form": [], "filingDate": [], "primaryDocDescription": [],
+            }}}
+        return resp
+
+    def test_every_sec_request_goes_through_the_shared_edgar_throttle(self):
+        """Regression (bug sweep 2026-11, data layer, F5): the always-on 8-K
+        path sent its company_tickers.json and data.sec.gov submissions
+        requests with no throttle at all (only the opt-in EFTS and filing-text
+        paths called edgar_fundamentals._throttle), despite the class docstring
+        and CLAUDE.md's one-limiter-per-host rule. SEC's ~10 req/s budget is
+        per IP across every EDGAR endpoint, so each request must take a turn."""
+        events = []
+
+        def _get(url, *args, **kwargs):
+            events.append(("get", url))
+            return self._sec_responses(url)
+
+        src = EdgarSource()
+        with patch("settings.settings.EDGAR_USER_AGENT", "Test test@example.com"), \
+                patch("settings.settings.EDGAR_FULLTEXT_ENABLED", False), \
+                patch("data.edgar_fundamentals._throttle", side_effect=lambda: events.append(("throttle",))), \
+                patch("data.sentiment_sources.requests.get", side_effect=_get):
+            src.fetch("AAPL", datetime.now(timezone.utc) - timedelta(days=1))
+            src.fetch("MSFT", datetime.now(timezone.utc) - timedelta(days=1))
+
+        gets = [i for i, e in enumerate(events) if e[0] == "get"]
+        assert len(gets) == 3  # tickers once (cached), then one submissions per symbol
+        for i in gets:
+            assert i > 0 and events[i - 1] == ("throttle",), events
+
+    def test_concurrent_first_fetches_download_the_ticker_map_once(self):
+        """Same sweep: the lazy ticker->CIK map had no lock, and NewsCatalyst
+        fans fetch_and_archive out over a thread pool, so W workers each
+        downloaded the multi-MB company_tickers.json on a cold source."""
+        import threading
+        import time as _time
+
+        ticker_downloads = []
+
+        def _get(url, *args, **kwargs):
+            if url == EdgarSource._TICKERS_URL:
+                ticker_downloads.append(url)
+                _time.sleep(0.05)
+            return self._sec_responses(url)
+
+        src = EdgarSource()
+        symbols = ["AAPL", "MSFT", "NVDA", "AMZN", "META", "TSLA"]
+        barrier = threading.Barrier(len(symbols))
+
+        def _worker(sym):
+            barrier.wait()
+            src.fetch(sym, datetime.now(timezone.utc) - timedelta(days=1))
+
+        with patch("settings.settings.EDGAR_USER_AGENT", "Test test@example.com"), \
+                patch("settings.settings.EDGAR_FULLTEXT_ENABLED", False), \
+                patch("data.edgar_fundamentals._throttle"), \
+                patch("data.sentiment_sources.requests.get", side_effect=_get):
+            threads = [threading.Thread(target=_worker, args=(s,)) for s in symbols]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+
+        assert len(ticker_downloads) == 1
+
 
 class TestEdgarFullTextSearch:
     """EDGAR full-text search (EFTS) + 10-K/10-Q body-text ingestion --
@@ -1389,3 +1465,112 @@ def test_unknown_sentiment_source_warns_once_and_names_the_valid_ones(monkeypatc
     msgs = [r.getMessage() for r in caplog.records if "unknown source" in r.getMessage()]
     assert len(msgs) == 1 and "'reddit'" in msgs[0] and "yahoo_rss" in msgs[0]
     assert "reddit" not in first
+
+
+# ---------------------------------------------------------------------------
+# Bug sweep 2026-11 (data layer), group C: P1 / P5 / P6
+# ---------------------------------------------------------------------------
+
+
+def test_get_sentiment_source_concurrent_first_access_builds_one_instance(monkeypatch):
+    """Regression (P1): the check-then-set singleton was unlocked, so racing
+    first callers each built a CompositeSentimentSource and kept only the
+    last one (losing the others' caches)."""
+    import threading
+    import time
+
+    import data.sentiment_sources as ss
+
+    built = []
+
+    class _SlowSource:
+        def __init__(self):
+            built.append(self)
+            time.sleep(0.05)  # widen the window between the check and the set
+
+    ss.reset_sentiment_source()
+    monkeypatch.setattr(ss, "CompositeSentimentSource", _SlowSource)
+    n = 8
+    barrier = threading.Barrier(n)
+    got = []
+
+    def _worker():
+        barrier.wait()
+        got.append(ss.get_sentiment_source())
+
+    threads = [threading.Thread(target=_worker) for _ in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    try:
+        assert len(got) == n
+        assert len(built) == 1, f"{len(built)} instances built for {n} concurrent first calls"
+        assert all(s is got[0] for s in got)
+    finally:
+        ss.reset_sentiment_source()
+
+
+class TestEdgar8KBlankDescription:
+    """Regression (P5): a blank primaryDocDescription was archived as the
+    made-up text "<SYM> 8-K filing" with a lexicon score (CONSTRAINT #4)."""
+
+    @staticmethod
+    def _responses(descriptions):
+        def _get(url, *args, **kwargs):
+            resp = MagicMock()
+            resp.raise_for_status = MagicMock()
+            if url == EdgarSource._TICKERS_URL:
+                resp.json.return_value = {"0": {"ticker": "AAPL", "cik_str": 320193}}
+            else:
+                resp.json.return_value = {"filings": {"recent": {
+                    "form": ["8-K"] * len(descriptions),
+                    "filingDate": ["2026-07-21"] * len(descriptions),
+                    "primaryDocDescription": list(descriptions),
+                }}}
+            return resp
+        return _get
+
+    def test_blank_description_is_not_archived_as_fabricated_text(self):
+        src = EdgarSource()
+        with patch("settings.settings.EDGAR_USER_AGENT", "Test test@example.com"), \
+             patch("settings.settings.EDGAR_FULLTEXT_ENABLED", False), \
+             patch("data.edgar_fundamentals._throttle"), \
+             patch("data.sentiment_sources.requests.get",
+                   side_effect=self._responses(["", "   ", None, "Material event"])):
+            docs = src.fetch("AAPL", datetime(2026, 7, 1, tzinfo=timezone.utc))
+        assert [d.text_content for d in docs] == ["Material event"]
+        assert not any("8-K filing" in d.text_content for d in docs)
+
+
+class TestGDELTToneToScore:
+    """Regression (P6): a NaN tone clamped to +1.0 (``min(1.0, nan)`` is 1.0)
+    and an unparseable tone became a made-up 0.0. Both now fall back to
+    headline scoring, the same as a missing tone."""
+
+    @staticmethod
+    def _fetch_with_tone(tone):
+        src = GDELTSource()
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status = MagicMock()
+        mock_resp.json.return_value = {"articles": [
+            {"title": "Apple rallies on new product", "seendate": "20260721T140000Z", "tone": tone},
+        ]}
+        fixed_now = datetime(2026, 7, 21, tzinfo=timezone.utc)
+        since = datetime(2026, 7, 20, tzinfo=timezone.utc)
+        with patch("data.sentiment_sources.requests.get", return_value=mock_resp), \
+             patch.object(GDELTSource, "_score", staticmethod(lambda text: -0.25)), \
+             patch("data.sentiment_sources.datetime") as mock_dt:
+            mock_dt.now.return_value = fixed_now
+            mock_dt.strptime = datetime.strptime
+            return src.fetch("AAPL", since)
+
+    @pytest.mark.parametrize("tone", [float("nan"), "nan", float("inf"), "-inf", "not-a-number", [1]])
+    def test_non_finite_or_unparseable_tone_falls_back_to_headline_score(self, tone):
+        docs = self._fetch_with_tone(tone)
+        assert len(docs) == 1
+        assert docs[0].raw_sentiment_score == pytest.approx(-0.25)
+
+    def test_finite_tone_still_scaled_and_clamped(self):
+        assert self._fetch_with_tone(5.0)[0].raw_sentiment_score == pytest.approx(0.5)
+        assert self._fetch_with_tone(-500.0)[0].raw_sentiment_score == -1.0

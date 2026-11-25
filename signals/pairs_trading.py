@@ -86,6 +86,11 @@ def generate_pairs_signals(
         np.where(spread_std >= 1e-12, (spread - spread_mean) / spread_std, np.nan),
         index=spread.index,
     )
+    # The window length above was fitted on bars [0, warmup), so a z-score at
+    # any bar before warmup - 1 would use bars after it (lookahead inside the
+    # prefix: docs/known_issues/pairs_warmup_prefix_lookahead_2026_11.md).
+    # Those bars get no z-score, hence no position.
+    z_score.iloc[: max(0, warmup - 1)] = np.nan
     
     # Rolling adf p-value
     rolling_p = rolling_adf_pvalue(spread, window=adf_window)

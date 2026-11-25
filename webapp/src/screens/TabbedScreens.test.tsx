@@ -69,7 +69,7 @@ describe("Strategies tabs", () => {
     const items = NAV_ITEMS.filter((it) => it.section === "strategies");
     expect(STRATEGIES_TABS.map((t) => t.to)).toEqual(items.map((it) => it.to));
     renderAt("/strategies");
-    expect(tabNames("Strategies views")).toEqual(["Health", "Report Card", "Insights", "Matrix", "Calibration"]);
+    expect(tabNames("Strategies views")).toEqual(["Health", "Report Card", "Insights", "Matrix", "Calibration", "Rule Tests"]);
   });
 
   it("/strategies opens Health without changing the URL, and only that tab mounts (no other tab fetches)", async () => {
@@ -147,16 +147,16 @@ describe("Strategies tabs", () => {
     expect(tab("Report Card")).toHaveAttribute("aria-selected", "true");
 
     await user.keyboard("{ArrowLeft}{ArrowLeft}");
-    expect(tab("Calibration")).toHaveFocus();
-    expect(probe()).toBe("/strategies/calibration");
+    expect(tab("Rule Tests")).toHaveFocus();
+    expect(probe()).toBe("/strategies/rule-tests");
 
     await user.keyboard("{Home}");
     expect(tab("Health")).toHaveFocus();
     expect(probe()).toBe("/strategies/health");
 
     await user.keyboard("{End}");
-    expect(tab("Calibration")).toHaveFocus();
-    expect(probe()).toBe("/strategies/calibration");
+    expect(tab("Rule Tests")).toHaveFocus();
+    expect(probe()).toBe("/strategies/rule-tests");
   });
 
   it("an unknown tab redirects (replace) to /strategies", async () => {

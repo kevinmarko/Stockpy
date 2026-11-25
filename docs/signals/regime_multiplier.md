@@ -115,8 +115,8 @@ These are reporting-only: nothing sizes or gates on the raw value. Details:
 
 **Saturation fix (2026-11-23).** At the old default T = 1 the calibrated value was saturated (one
 state above 99.9%) on 90% of days in a 2024-11..2026-11 walk-forward, and read risk-on 0.0 live on
-2026-11-23, so this multiplier sized every new entry at 0. `HMM_CALIBRATION_TEMPERATURE` is now 64
-and the new `HMM_CALIBRATION_TRANSITION_FLOOR` (0.03) mixes the transition matrix toward uniform.
+2026-11-23, so this multiplier sized every new entry at 0. `HMM_CALIBRATION_TEMPERATURE` went to 64
+(and back to 20 on 2026-11-25, the validated V3X cell; see the next note) and the new `HMM_CALIBRATION_TRANSITION_FLOOR` (0.03) mixes the transition matrix toward uniform.
 Saturation fell to 1.1% of days. Live on 2026-11-23 (data as of the 11-20 sell-off, VIX 35.9) the
 reading is risk-on 0.0145 (P(bear) 0.985): not saturated, and still a near-zero multiplier, which
 fits a 9% drawdown. The value ranks forward stress but is not a calibrated probability.
@@ -335,7 +335,8 @@ Honest status:
   trades) and one tech/semis cluster (dropping that day gives -0.20; about 11-20 effective trades).
   Allowing for a search across five ceilings the best effect has p = 0.11. If it is trialled later,
   0.10 is the only defensible value (fixed before any result existed); other ceilings would be
-  in-sample. Feature freeze: flipping any entry filter before 30 closed trades confounds the ledger.
+  in-sample. (Written during the feature freeze, which ended 2026-11-24: flipping an entry filter before 30 closed
+  trades would have confounded the ledger. Entry filters are now tested as S3 arms.)
 - `PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS` also stays 0. A read-only event study on the ledger found
   no negative drift around earnings (12 in-window events, mean 3-day abnormal return -1.0%, p = 0.48;
   264 historical events -0.1%, SE 0.4%): earnings exposure adds variance, not drift. With a median
@@ -580,3 +581,8 @@ spread stays on and remains unvalidated before 2024-04. Log: `docs/VALIDATION_ST
 > config matches no pre-registered variant and probe sizing is not replayed, so main_pipeline is
 > still unvalidated. Details: `docs/VALIDATION_STRATEGY_FIX_LOG.md`, "paper_rules_family on the HMM
 > fit ensemble".
+>
+> **Temperature back to 20 (2026-11-25):** the live default now equals the validated cell's T = 20.
+> On the same replay T = 20 and T = 64 correlate 0.992; T = 20 saturates on 5.9% of days vs 2.0%
+> and is below risk-on 0.20 on 27.8% vs 25.3%. Details: `docs/regime_model_tuning_guide.md`,
+> "Temperature back to 20".

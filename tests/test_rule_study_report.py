@@ -356,10 +356,12 @@ def test_main_exits_nonzero_and_freezes_nothing_when_legs_unreadable(monkeypatch
 # =============================================================================
 
 # The synthetic entry books and the sleeve simulations below were calibrated on
-# the 2026-11-25 calendar; amendment 4 moved the registered start to 11-24.
-# Pin the fixtures' calendar so they stay the same books (the registered
-# date itself is pinned in tests/test_rule_studies.py).
-S3 = replace(get_study("s3_entry_rules"), start_date=date(2026, 11, 25))
+# the 2026-11-25 calendar from midnight ET. Pin the fixtures' calendar so they
+# stay the same books: amendment 8 re-based the registered S3 to start at an
+# instant inside 2026-11-25 (rebased_at), which the fixture leaves out (the
+# registered date and instant are pinned in tests/test_rule_studies.py; the
+# re-base's own filtering is tested in tests/test_s3_no_caps_rebase.py with the real instant).
+S3 = replace(get_study("s3_entry_rules"), start_date=date(2026, 11, 25), rebased_at=None)
 # Small read point so the synthetic book stays readable; same rules/arms as S3.
 ENT_TODAY = date(2027, 1, 29)
 DAYS = rpt.session_days(S3.start_date, ENT_TODAY)  # 43 sessions over 10 ISO weeks
@@ -469,7 +471,8 @@ def test_holm_thresholds_follow_the_step_down_rank():
 
 
 def test_profile_difference_names_the_one_change():
-    assert rpt.profile_difference(S3, "B") == "sector cap 2 -> off"
+    # Amendment 8: the control has no caps; B, C and G each put one back.
+    assert rpt.profile_difference(S3, "B") == "sector cap off -> 2"
     assert rpt.profile_difference(S3, "C") == "20d run-up cap off -> 0.1"
     assert rpt.profile_difference(S3, "D") == "regime size floor 0.25 -> 0.5"
     assert rpt.profile_difference(S3, "E") == "regime size floor 0.25 -> 1"
@@ -565,7 +568,7 @@ def test_entry_read_adopts_the_clear_winner_and_keeps_the_rest():
     assert b["mean_d"] > 0 and b["p_holm"] >= b["p_value"]
     # Every one of B's 10 weeks is positive: the exact p is the smallest attainable, 2^-10.
     assert b["p_method"] == "exact" and b["p_value"] == pytest.approx(2 ** -10)
-    assert b["p_holm"] == pytest.approx(6 * b["p_value"])  # B has the smallest p; 6 treatment arms
+    assert b["p_holm"] == pytest.approx(7 * b["p_value"])  # B has the smallest p; 7 treatment arms (H added)
     assert b["lower_bound_note"] == rpt.LOWER_BOUND_NOTE
     assert rep["recommended_arm"] == "B"
     # C and G are identical to A: no divergent week -> NOT_MEASURED, never ADOPT or KEEP.
@@ -1332,7 +1335,7 @@ def test_main_passes_observed_sessions_and_stored_spy(monkeypatch):
     rss.RuleShadowStore()._ensure_table()
     seen = {}
     monkeypatch.setattr(rss.RuleShadowStore, "observed_sessions",
-                        lambda self, study_id, *, strict=False: seen.setdefault("id", study_id) and {"2026-11-25"}, raising=False)
+                        lambda self, study_id, *, strict=False, since=None: seen.setdefault("id", study_id) and {"2026-11-25"}, raising=False)
     monkeypatch.setattr(rpt, "_load_benchmark_closes", lambda symbol, since, today: seen.setdefault("sym", symbol))
     real_build = rpt.build_report
 
@@ -1357,7 +1360,7 @@ def test_observed_sessions_are_read_strictly_so_a_db_error_is_unavailable():
     calls = []
 
     class _Store:
-        def observed_sessions(self, study_id, *, strict=False):
+        def observed_sessions(self, study_id, *, strict=False, since=None):
             calls.append(strict)
             if strict:
                 raise RuntimeError("db locked")
@@ -1509,9 +1512,9 @@ def test_run_arms_skip_the_sizing_only_arms():
     from execution.rule_arm_sleeves import sizing_only_arms
 
     assert sizing_only_arms(S3) == {"D", "E"}  # the runner's rule, not hard-coded letters
-    assert rpt.sleeve_run_arms(S3) == ("A", "B", "C", "F", "G")
+    assert rpt.sleeve_run_arms(S3) == ("A", "B", "C", "F", "G", "H")
     assert rpt._sizing_only_floor(S3, "D") is not None and rpt._sizing_only_floor(S3, "E") is not None
-    assert rpt.sleeve_strategy_ids(S3) == [f"rulearm/s3_entry_rules/{a}" for a in "ABCFG"]
+    assert rpt.sleeve_strategy_ids(S3) == [f"rulearm/s3_entry_rules/{a}" for a in "ABCFGH"]
 
 
 def test_sleeve_legs_from_rows_use_real_fills_and_fees():
@@ -1521,7 +1524,7 @@ def test_sleeve_legs_from_rows_use_real_fills_and_fees():
               _closed_row("D", "DDD", d, 100.0, 101.0)]  # a sizing-only arm: never a sleeve leg
     opens = {_sid("B"): [{"symbol": "bbb", "qty": 4.0, "avg_entry_price": 50.0}]}
     legs = _sleeve_legs(closed, opens, {(_sid("B"), "BBB"): _utc(d, "10:30")}, {(_sid("B"), "BBB"): 0.4})
-    assert set(legs) == {"A", "B", "C", "F", "G"}
+    assert set(legs) == {"A", "B", "C", "F", "G", "H"}
     (a,) = legs["A"]
     assert a["notional"] == 200.0 and a["net_ret"] == pytest.approx((6.0 - 1.0) / 200.0)
     assert a["status"] == "closed" and a["exit_price"] == 103.0
@@ -1922,56 +1925,125 @@ def test_an_open_delisted_arm_only_loser_vetoes_through_a_stale_mark():
     legs = _sleeve_legs(_winning_b() + [_untimed_row("A", "HLT", DAYS[2])], opens=opens, entry_ts=ets,
                         fees={(_sid("B"), "HLT"): 0.0})
     b = _sleeve_read(legs, shadow, leg_closes=closes)["arms"]["B"]
-    assert b["dropped_symbols"] == ["HLT"] and b["addback_stale_marks"] == 1 and b["addback_worst_case"] == 0
+    assert b["dropped_symbols"] == ["HLT"] and b["addback_stale_marks"] == 1 and b["unpriced_open_legs"] == 0
     assert b["dropped_raw_pnl"] == pytest.approx(0.2 * (40.0 / 100.0 - 1.0) - 0.01 * 0.2)  # minus A's +1%
     assert b["sleeve_contradicts"] is True and b["contradicts_fired"] == "with_dropped"
 
 
 @pytest.mark.parametrize("shadow_mean", [0.002, -0.002])
-def test_a_halted_open_loser_takes_the_worst_case(shadow_mean):
-    """B's open HAL (never sold) has bars near its entry price that stop 5
-    completed sessions before the pin (more than CLOSE_PENDING_GRACE_SESSIONS:
-    the runner's row_lost rule). A halted name's value is unknown, so it takes
-    the worst case toward a contradiction, as with no close at all."""
+def test_a_halted_open_position_is_left_out_not_a_total_loss(shadow_mean):
+    """Amendment 7: B's open HAL (never sold) has bars near its entry price
+    that stop 5 completed sessions before the pin (more than
+    CLOSE_PENDING_GRACE_SESSIONS: the runner's row_lost rule). Its value is
+    unknown, so it is left out of both sides (adds nothing) and counts as one
+    unaccounted lost leg; one leg is below SLEEVE_MIN_LOST_LEGS, so the read
+    gives the same verdict as without it."""
     assert rpt.CLOSE_PENDING_GRACE_SESSIONS == 3
     opens = {_sid("B"): [{"symbol": "HAL", "qty": 10.0, "avg_entry_price": 100.0}]}
     ets = {(_sid("B"), "HAL"): _utc(DAYS[10], "10:00")}
     closes = {"HAL": pd.Series(100.5, index=pd.to_datetime(DAYS[10:-5]))}  # last bar DAYS[-6]
     legs = _sleeve_legs(_winning_b(), opens=opens, entry_ts=ets, fees={(_sid("B"), "HAL"): 0.0})
     shadow = _frozen_shadow({"B": shadow_mean})
+    base = _sleeve_read(_sleeve_legs(_winning_b()), shadow)["arms"]["B"]
     blk = _sleeve_read(legs, shadow, leg_closes=closes)
     assert blk["pending"] is None  # 5 sessions old: a gap, not a pending close
     b = blk["arms"]["B"]
-    assert b["addback_worst_case"] == 1 and b["addback_worst_case_stale_close"] == 1
-    assert b["addback_stale_marks"] == 0 and b["legs_lost_unaccounted"] == 0
-    if shadow_mean > 0:
-        assert b["sleeve_d_with_dropped"] == pytest.approx(b["sleeve_d"] - 0.2)
-        assert b["sleeve_contradicts"] is True and b["contradicts_fired"] == "with_dropped"
-    else:
-        assert b["sleeve_d_with_dropped"] == pytest.approx(b["sleeve_d"])  # nothing against a negative shadow
-        assert b["sleeve_contradicts"] is True and b["contradicts_fired"] == "both"
+    assert b["unpriced_open_legs"] == 1 and b["unpriced_open_stale_close"] == 1
+    assert b["addback_stale_marks"] == 0 and b["legs_lost_unaccounted"] == 1
+    assert b["sleeve_d_with_dropped"] is None or b["sleeve_d_with_dropped"] == pytest.approx(b["sleeve_d"])
+    assert b["sleeve_contradicts"] is base["sleeve_contradicts"]
+    assert b["sleeve_contradicts"] is (shadow_mean < 0)  # B's book wins: only a negative shadow is contradicted
 
 
 @pytest.mark.parametrize("shadow_mean", [0.002, -0.002])
-def test_an_open_loser_with_no_close_after_entry_takes_the_worst_case(shadow_mean):
-    """W2: B's open NBR has no stored close at all: its worst case toward a
-    contradiction (-w on the arm side against a positive shadow; nothing
-    against a negative one) can only add a veto."""
+def test_an_open_position_with_no_close_after_entry_is_left_out(shadow_mean):
+    """Amendment 7: B's open NBR has no stored close at all: value unknown, so
+    it adds nothing (no worst-case loss) and is one unaccounted lost leg."""
     opens = {_sid("B"): [{"symbol": "NBR", "qty": 10.0, "avg_entry_price": 100.0}]}
     ets = {(_sid("B"), "NBR"): _utc(DAYS[3], "10:00")}
     legs = _sleeve_legs(_winning_b(), opens=opens, entry_ts=ets, fees={(_sid("B"), "NBR"): 0.0})
     shadow = _frozen_shadow({"B": shadow_mean})
     base = _sleeve_read(_sleeve_legs(_winning_b()), shadow)["arms"]["B"]
     b = _sleeve_read(legs, shadow)["arms"]["B"]
-    assert b["addback_worst_case"] == 1 and b["legs_lost_unaccounted"] == 0 and b["dropped_raw_pnl"] is None
-    assert b["addback_worst_case_stale_close"] == 0
-    if shadow_mean > 0:
-        assert base["sleeve_contradicts"] is False
-        assert b["sleeve_d_with_dropped"] == pytest.approx(b["sleeve_d"] - 0.2)
-        assert b["sleeve_contradicts"] is True and b["contradicts_fired"] == "with_dropped"
-    else:
-        assert b["sleeve_d_with_dropped"] == pytest.approx(b["sleeve_d"])  # the worst case adds nothing here
-        assert b["sleeve_contradicts"] is True and base["sleeve_contradicts"] is True
+    assert b["unpriced_open_legs"] == 1 and b["unpriced_open_stale_close"] == 0
+    assert b["legs_lost_unaccounted"] == 1 and b["dropped_raw_pnl"] is None
+    assert b["sleeve_contradicts"] is base["sleeve_contradicts"] is (shadow_mean < 0)
+
+
+def _open_b_like(arm, sym, day, qty=10.0):
+    return ({_sid(arm): [{"symbol": sym, "qty": qty, "avg_entry_price": 100.0}]},
+            {(_sid(arm), sym): _utc(day, "10:00")}, {(_sid(arm), sym): 0.0})
+
+
+def test_a_halted_position_keeps_its_loss_up_to_the_last_close():
+    """Amendment 7 leaves out only the unknown part after the bars stop: a
+    loss the book already saw (HAL down 40% before its halt) stays in D."""
+    opens, ets, fees = _open_b_like("B", "HAL", DAYS[10])
+    shadow = _frozen_shadow({"B": 0.002})
+    base = _sleeve_read(_sleeve_legs(_winning_b()), shadow)["arms"]["B"]
+    flat = {"HAL": pd.Series(100.0, index=pd.to_datetime(DAYS[10:-5]))}
+    fell = {"HAL": pd.Series(60.0, index=pd.to_datetime(DAYS[10:-5]))}
+    legs = _sleeve_legs(_winning_b(), opens=opens, entry_ts=ets, fees=fees)
+    b_flat = _sleeve_read(legs, shadow, leg_closes=flat)["arms"]["B"]
+    b_fell = _sleeve_read(legs, shadow, leg_closes=fell)["arms"]["B"]
+    assert b_flat["sleeve_d"] == pytest.approx(base["sleeve_d"])
+    assert b_fell["sleeve_d"] == pytest.approx(base["sleeve_d"] - 0.4 * 0.2)  # w = 0.2
+    assert b_fell["unpriced_open_legs"] == 1 and b_fell["unpriced_open_stale_close"] == 1
+
+
+def test_one_large_unpriced_position_withholds_the_verdict():
+    """Amendment 7: one unpriced open leg is below SLEEVE_MIN_LOST_LEGS, but
+    when it holds more than SLEEVE_MAX_LOST_EVIDENCE_SHARE of the divergent
+    notional it still turns an agreeing read into None (never a veto), so one
+    big unknown loss is never silently ignored. A contradiction stays True."""
+    opens, ets, fees = _open_b_like("B", "BIG", DAYS[3], qty=200.0)
+    legs = _sleeve_legs(_winning_b(), opens=opens, entry_ts=ets, fees=fees)
+    pos = _sleeve_read(legs, _frozen_shadow({"B": 0.002}))["arms"]["B"]
+    assert pos["unpriced_open_legs"] == 1 and pos["legs_lost_unaccounted"] == 1
+    assert pos["unpriced_weight_share"] > rpt.SLEEVE_MAX_LOST_EVIDENCE_SHARE
+    assert pos["sleeve_contradicts"] is None and "no usable close" in pos["contradicts_reason"]
+    neg = _sleeve_read(legs, _frozen_shadow({"B": -0.002}))["arms"]["B"]
+    assert neg["sleeve_contradicts"] is True
+
+
+def test_an_unpriced_control_side_position_is_left_out():
+    """Amendment 7 on arm A's side: A's open NBR with no close adds nothing
+    (no +w worst case) and is one unaccounted lost leg of the pair."""
+    opens, ets, fees = _open_b_like("A", "NBR", DAYS[3])
+    shadow = _frozen_shadow({"B": 0.002})
+    base = _sleeve_read(_sleeve_legs(_winning_b()), shadow)["arms"]["B"]
+    b = _sleeve_read(_sleeve_legs(_winning_b(), opens=opens, entry_ts=ets, fees=fees), shadow)["arms"]["B"]
+    assert b["unpriced_open_legs"] == 1 and b["legs_lost_unaccounted"] == 1
+    assert b["sleeve_d"] == pytest.approx(base["sleeve_d"]) and b["dropped_raw_pnl"] is None
+    assert b["sleeve_contradicts"] is base["sleeve_contradicts"] is False
+
+
+def test_a_shared_key_with_an_unpriced_side_adds_nothing():
+    """A key both sides hold, open with no close on both: the add-back cannot
+    value it, so both legs are unaccounted shared-key legs (not unpriced
+    divergent legs) and nothing is added."""
+    oa, ea, fa = _open_b_like("A", "SHR", DAYS[3])
+    ob, eb, fb = _open_b_like("B", "SHR", DAYS[3])
+    legs = _sleeve_legs(_winning_b(), opens={**oa, **ob}, entry_ts={**ea, **eb}, fees={**fa, **fb})
+    b = _sleeve_read(legs, _frozen_shadow({"B": 0.002}))["arms"]["B"]
+    assert b["dropped_raw_pnl"] is None and b["unpriced_open_legs"] == 0
+
+
+def test_two_unpriced_open_positions_over_the_limit_withhold_the_verdict():
+    """Amendment 7: unpriced open legs are unaccounted lost evidence. Two of
+    them (SLEEVE_MIN_LOST_LEGS) above SLEEVE_MAX_LOST_EVIDENCE_SHARE of the
+    divergent legs turn an agreeing read into None ("re-read later"), never
+    into a veto."""
+    assert rpt.SLEEVE_MIN_LOST_LEGS == 2
+    syms = [f"NB{i}" for i in range(12)]
+    opens = {_sid("B"): [{"symbol": s_, "qty": 10.0, "avg_entry_price": 100.0} for s_ in syms]}
+    ets = {(_sid("B"), s_): _utc(DAYS[3], "10:00") for s_ in syms}
+    fees = {(_sid("B"), s_): 0.0 for s_ in syms}
+    b = _sleeve_read(_sleeve_legs(_winning_b(), opens=opens, entry_ts=ets, fees=fees),
+                     _frozen_shadow({"B": 0.002}))["arms"]["B"]
+    assert b["unpriced_open_legs"] == 12 and b["legs_lost_unaccounted"] == 12
+    assert b["unaccounted_share"] > rpt.SLEEVE_MAX_LOST_EVIDENCE_SHARE
+    assert b["sleeve_contradicts"] is None and b["contradicts_reason"].startswith("lost evidence")
 
 
 @pytest.mark.parametrize("shadow_mean, fired", [(0.002, "with_dropped"), (-0.002, "book")])
@@ -2881,23 +2953,21 @@ def test_simulation_with_a_delisted_loser_the_shadow_cannot_see(kw, lo, hi):
 
 
 @pytest.mark.parametrize("kw, lo, hi", [
-    (dict(edge=0.0), 0.30, 0.65),
-    (dict(edge=0.003), 0.90, 1.0),
-    (dict(edge=0.0, shadow_bias=0.04), 0.90, 1.0),
+    (dict(edge=0.0), 0.0, 0.06),
+    (dict(edge=0.003), 0.0, 0.03),
+    (dict(edge=0.0, shadow_bias=0.04), 0.25, 0.60),
 ])
 def test_simulation_with_an_open_halted_loser(kw, lo, hi):
     """The delisted loser of the test above, never sold (a halted name: the
     broker rejects its stale quotes), so the sleeve still holds it at the pin.
     Its bars stop two sessions after entry, at least 13 sessions before the
-    pin: more than CLOSE_PENDING_GRACE_SESSIONS, so its value is unknown and
-    it takes the worst case toward a contradiction (-w: about -2% of sleeve
-    cash on D, ~3x a true edge's median sleeve D in a 20-session book). By
-    design a halted arm-side position therefore vetoes almost every positive
-    shadow, a true edge included: an unknown position keeps the control.
-    Measured at SLEEVE_CONTRADICT_SE 0.5 (seed 9): contradicts 46.0% / 99.2%
-    / 100% on these 150 trials (48.5% / 98.6% / 100% over 400; shadow z >= 2:
-    100% of 14, 96.2% of 106, 100% of 192), None 0%. Before the stale-close
-    rule its stale mark showed no loss: 2.0% / 0.0% / 40.1%."""
+    pin: more than CLOSE_PENDING_GRACE_SESSIONS, so its value is unknown.
+    Amendment 7: it is left out of both sides (one unaccounted lost leg, below
+    SLEEVE_MIN_LOST_LEGS), so one stuck name no longer decides the read.
+    Measured at SLEEVE_CONTRADICT_SE 0.5 (seed 9): contradicts 2.0% / 0.0% /
+    42.3% on these 150 trials (2.0% / 0.0% / 40.1% over 400), None 0%; the
+    same simulation with no delisting gives 1.3% / 0.0% / 37.6%. Before
+    amendment 7 the worst-case total loss gave 46.0% / 99.2% / 100%."""
     rate, _raw, n, none = _sleeve_sim(150, 9, bad_share=0.04, delist="open", with_none=True, **kw)
     assert n >= 80
     assert lo <= rate <= hi, rate

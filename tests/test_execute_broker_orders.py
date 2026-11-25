@@ -202,6 +202,13 @@ def _install_enabled_broker_stack(
     monkeypatch.setattr(main_orchestrator.settings, "BROKER_BACKEND", "fmp_paper", raising=False)
     monkeypatch.setattr(fmp_mod, "FMPPaperBroker", lambda *a, **k: broker)
     monkeypatch.setattr(agent_mod, "is_us_market_open_now", lambda now: market_open)
+    # The paper session clock pinned to the same reading (regular or closed),
+    # so a test never depends on whether the wall clock is in a pre/post
+    # session. Extended sessions: tests/test_execute_broker_orders_extended.py.
+    monkeypatch.setattr(
+        agent_mod, "paper_session",
+        lambda now, regular_open=None: "regular" if market_open else None,
+    )
     monkeypatch.setattr(ts_mod, "TransactionsStore", lambda *a, **k: ts_store)
     monkeypatch.setattr(risk_mod, "PreTradeRiskGate", lambda *a, **k: _PassThroughRiskGate())
     monkeypatch.setattr(om_mod, "GlobalKillSwitch", lambda *a, **k: kill_switch)

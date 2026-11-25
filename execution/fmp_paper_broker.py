@@ -14,6 +14,11 @@ submits equity market orders exclusively):
     limit order can never later fill on its own -- rejecting it is the
     honest outcome, not silently filling at a price the order didn't ask
     for and not silently accepting an order that will sit forever.
+  - Extended-hours orders (OrderIntent.session "pre"/"post", paper only):
+    LIMIT fill-or-REJECT at the real ask (BUY) / bid (SELL) of the caller's
+    injected ExtendedQuoteBook, only while the wall clock is in that
+    session (always on for paper; no switch). The quote used is returned in
+    OrderResult.quote_context.
   - Multi-leg options orders (OrderIntent.legs non-empty): priced per leg
     from the caller-supplied leg prices and filled atomically via
     PaperAccountStore.apply_multi_leg_fill. The options import is lazy so
@@ -57,8 +62,83 @@ def _short_kwargs(intent: OrderIntent, fill_price: float) -> dict:
     return {"allow_short": True, "collateral_required": float(intent.qty) * float(fill_price)}
 
 
+def _finite_or_none(value) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _merge_json(raw: Optional[str], extra: dict) -> str:
+    """``raw`` (a JSON object string or None) with ``extra``'s keys added.
+    A non-object ``raw`` is kept under ``"original"``."""
+    import json
+
+    base: dict = {}
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            parsed = raw
+        base = parsed if isinstance(parsed, dict) else {"original": parsed}
+    base.update(extra)
+    return json.dumps(base, default=str)
+
+
+def _with_ext_session(context_kwargs: dict, quote_context: dict, decision_context) -> dict:
+    """``context_kwargs`` plus the extended-hours session tag (see the caller).
+    Never raises: on any failure the kwargs are returned unchanged."""
+    try:
+        out = dict(context_kwargs)
+        session = quote_context.get("session")
+        quote = {k: v for k, v in quote_context.items() if k != "session"}
+        extra = {"ext_quote": quote} if quote else {}  # a regular fill has no ext quote
+        kind = decision_context.get("kind") if isinstance(decision_context, dict) else None
+        if kind == "entry":
+            out["key_indicators_json"] = _merge_json(
+                out.get("key_indicators_json"), {"session": session, **extra},
+            )
+        # Merge into a closing fill's exit context when one was built. NULL
+        # still means "context unavailable": a decision context that carries
+        # the key with None (build_exit_context failed) stays NULL. An exit
+        # context whose caller never builds an exit_context_json at all (the
+        # forward-test / module sleeves' {"kind": "exit", "close_reason"})
+        # gets a fresh one with just the session, so their closes are tagged
+        # too. An opening BUY (entry or no context) never gets one.
+        if out.get("exit_context_json") is not None:
+            out["exit_context_json"] = _merge_json(
+                out.get("exit_context_json"), {"exit_session": session, **extra},
+            )
+        elif kind == "exit" and "exit_context_json" not in decision_context:
+            out["exit_context_json"] = _merge_json(None, {"exit_session": session, **extra})
+        return out
+    except Exception as exc:  # noqa: BLE001 - telemetry only, never blocks the fill
+        logger.warning("FMPPaperBroker: extended session tag not recorded: %s", exc)
+        return context_kwargs
+
+
+def _wall_clock_utc() -> datetime:
+    """The real current UTC time (tests patch this)."""
+    return datetime.now(timezone.utc)
+
+
+def _ext_codes():
+    """execution/extended_quotes.py (reason codes), imported lazily."""
+    from execution import extended_quotes
+
+    return extended_quotes
+
+
 class FMPPaperBroker(BrokerBase):
-    def __init__(self, db_url: Optional[str] = None, *, readonly: bool = False):
+    def __init__(self, db_url: Optional[str] = None, *, readonly: bool = False, quote_book=None):
+        # Extended-hours quote source (execution/extended_quotes.py
+        # ExtendedQuoteBook), injected by the caller so one book is shared per
+        # cycle. None = extended-session intents are rejected; there is no
+        # private fallback book.
+        self._quote_book = quote_book
         self.store = PaperAccountStore(db_url, readonly=readonly)
         self.cost_model = TieredCostModel()
         self.stream_queue: asyncio.Queue[TradeUpdateEvent] = asyncio.Queue()
@@ -109,6 +189,24 @@ class FMPPaperBroker(BrokerBase):
                 client_order_id, f"Invalid order quantity {intent.qty}", OrderStatus.REJECTED
             )
 
+        # 2b. Paper extended session ("pre"/"post"). None / "regular" skips all
+        # of this and takes the unchanged regular path below.
+        ext_session = getattr(intent, "session", None)
+        if ext_session not in (None, "regular", "pre", "post"):
+            return self._error_result(
+                client_order_id, f"unknown order session '{ext_session}'", OrderStatus.REJECTED,
+                quote_context={"session": ext_session, "reject_reason": _ext_codes().EXT_UNKNOWN_SESSION},
+            )
+        if ext_session not in ("pre", "post"):
+            ext_session = None
+        if ext_session and intent.legs:
+            return self._error_result(
+                client_order_id,
+                "Extended-hours orders are not supported for multi-leg/options intents",
+                OrderStatus.REJECTED,
+                quote_context={"session": ext_session, "reject_reason": _ext_codes().EXT_MULTI_LEG},
+            )
+
         # 3. Multi-leg options execution branch
         if intent.legs:
             try:
@@ -141,7 +239,7 @@ class FMPPaperBroker(BrokerBase):
                     if leg_price <= 0 and intent.limit_price and intent.limit_price > 0:
                         leg_price = float(intent.limit_price) / max(1, len(intent.legs))
 
-                    if leg_price <= 0:
+                    if not (math.isfinite(leg_price) and leg_price > 0):  # NaN passes `<= 0`
                         return self._error_result(
                             client_order_id,
                             f"Missing price for option leg {leg_symbol}; cannot honestly execute.",
@@ -250,100 +348,115 @@ class FMPPaperBroker(BrokerBase):
                 logger.error(f"FMPPaperBroker multi-leg execution error: {exc}")
                 return self._error_result(client_order_id, f"Multi-leg execution failed: {exc}")
 
-        # 4. Single equity order: Fetch live quote
-        try:
+        order_kind = None
+        spread_paid = False
+        quote_context = None
+        if ext_session:
+            # Extended hours: LIMIT only, filled at the real bid (SELL) / ask
+            # (BUY) of the caller's shared quote book, only when marketable
+            # against the limit. The limit bounds the fill, never sets it.
+            ext_fill = await self._extended_fill_price(intent, ext_session, client_order_id)
+            if isinstance(ext_fill, OrderResult):
+                return ext_fill
+            raw_price, quote_context = ext_fill
+            market_cap = None
+            order_kind = f"ext_{ext_session}"
+            spread_paid = True
+        else:
+            # 4. Single equity order: Fetch live quote
+            try:
 
-            # quote() returns a list of dicts, e.g. [{"symbol": "AAPL", "price": 150.0, "marketCap": 2e9}]
-            resp = await asyncio.to_thread(fmp_client.quote, intent.symbol)
-            if not resp or not isinstance(resp, list):
-                logger.error(f"FMPPaperBroker: Empty or invalid quote for {intent.symbol}")
-                return self._error_result(client_order_id, "Quote not found or invalid format")
+                # quote() returns a list of dicts, e.g. [{"symbol": "AAPL", "price": 150.0, "marketCap": 2e9}]
+                resp = await asyncio.to_thread(fmp_client.quote, intent.symbol)
+                if not resp or not isinstance(resp, list):
+                    logger.error(f"FMPPaperBroker: Empty or invalid quote for {intent.symbol}")
+                    return self._error_result(client_order_id, "Quote not found or invalid format")
 
-            quote_data = resp[0]
-            raw_price = float(quote_data.get("price", 0.0))
-            if not (math.isfinite(raw_price) and raw_price > 0):  # NaN-safe
-                logger.error(f"FMPPaperBroker: Invalid price {raw_price} for {intent.symbol}")
-                return self._error_result(client_order_id, f"Invalid price {raw_price}")
+                quote_data = resp[0]
+                raw_price = float(quote_data.get("price", 0.0))
+                if not (math.isfinite(raw_price) and raw_price > 0):  # NaN-safe
+                    logger.error(f"FMPPaperBroker: Invalid price {raw_price} for {intent.symbol}")
+                    return self._error_result(client_order_id, f"Invalid price {raw_price}")
 
-            # A fill must be priced off a CURRENT quote. On a holiday, early
-            # close or trading halt FMP keeps serving the last trade; filling
-            # at that stale price is a fill no real market order would get.
-            # A quote of UNKNOWN age (no timestamp, or one that is not a
-            # finite, representable epoch -- e.g. NaN, which used to compare
-            # as fresh) is treated exactly like a too-old one (fail closed),
-            # including the yfinance fallback below. The parse is shared with
-            # FMPProvider (data/market_data.py::parse_fmp_quote_timestamp).
-            max_age = float(getattr(settings, "PAPER_FILL_MAX_QUOTE_AGE_SECONDS", 900) or 0)
-            if max_age > 0:
-                from data.market_data import parse_fmp_quote_timestamp
+                # A fill must be priced off a CURRENT quote. On a holiday, early
+                # close or trading halt FMP keeps serving the last trade; filling
+                # at that stale price is a fill no real market order would get.
+                # A quote of UNKNOWN age (no timestamp, or one that is not a
+                # finite, representable epoch -- e.g. NaN, which used to compare
+                # as fresh) is treated exactly like a too-old one (fail closed),
+                # including the yfinance fallback below. The parse is shared with
+                # FMPProvider (data/market_data.py::parse_fmp_quote_timestamp).
+                max_age = float(getattr(settings, "PAPER_FILL_MAX_QUOTE_AGE_SECONDS", 900) or 0)
+                if max_age > 0:
+                    from data.market_data import parse_fmp_quote_timestamp
 
-                quote_dt, ts_reason = parse_fmp_quote_timestamp(quote_data.get("timestamp"))
-                quote_age = None if quote_dt is None else time.time() - quote_dt.timestamp()
-                if quote_age is None or quote_age > max_age:
-                    if quote_age is not None:
-                        reason = f"quote is {quote_age:.0f}s old (max {max_age:.0f}s)"
-                    elif quote_data.get("timestamp") is None:
-                        reason = "quote has no timestamp"
-                    else:
-                        reason = f"quote age unknown: {ts_reason}"
-                    # The yfinance fallback only ever prices a POSITION-
-                    # REDUCING order (a SELL of a held long, a BUY covering a
-                    # held short). An entry was sized and risk-gated on the
-                    # frozen FMP price, so filling it at a different live
-                    # price would breach the caps it was checked against
-                    # with no drift bound; entries keep the rejection.
-                    # Both calls do blocking I/O (SQLite read, yfinance), so
-                    # they run together off the event loop.
-                    def _fallback() -> Optional[float]:
-                        return (
-                            self._fresh_fallback_price(intent.symbol, max_age, reason)
-                            if self._reduces_existing_position(intent)
-                            else None
-                        )
+                    quote_dt, ts_reason = parse_fmp_quote_timestamp(quote_data.get("timestamp"))
+                    quote_age = None if quote_dt is None else time.time() - quote_dt.timestamp()
+                    if quote_age is None or quote_age > max_age:
+                        if quote_age is not None:
+                            reason = f"quote is {quote_age:.0f}s old (max {max_age:.0f}s)"
+                        elif quote_data.get("timestamp") is None:
+                            reason = "quote has no timestamp"
+                        else:
+                            reason = f"quote age unknown: {ts_reason}"
+                        # The yfinance fallback only ever prices a POSITION-
+                        # REDUCING order (a SELL of a held long, a BUY covering a
+                        # held short). An entry was sized and risk-gated on the
+                        # frozen FMP price, so filling it at a different live
+                        # price would breach the caps it was checked against
+                        # with no drift bound; entries keep the rejection.
+                        # Both calls do blocking I/O (SQLite read, yfinance), so
+                        # they run together off the event loop.
+                        def _fallback() -> Optional[float]:
+                            return (
+                                self._fresh_fallback_price(intent.symbol, max_age, reason)
+                                if self._reduces_existing_position(intent)
+                                else None
+                            )
 
-                    fallback_price = await asyncio.to_thread(_fallback)
-                    if fallback_price is None:
-                        logger.warning(f"FMPPaperBroker: rejecting {intent.symbol}: {reason}")
-                        return self._error_result(
-                            client_order_id, f"Stale quote: {reason}", OrderStatus.REJECTED
-                        )
-                    raw_price = fallback_price
+                        fallback_price = await asyncio.to_thread(_fallback)
+                        if fallback_price is None:
+                            logger.warning(f"FMPPaperBroker: rejecting {intent.symbol}: {reason}")
+                            return self._error_result(
+                                client_order_id, f"Stale quote: {reason}", OrderStatus.REJECTED
+                            )
+                        raw_price = fallback_price
 
-            # marketCap is genuinely unmeasured when FMP omits it, not zero --
-            # a fabricated 0.0 previously routed straight into
-            # TieredCostModel.get_liquidity_tier's smallest-market-cap bucket
-            # ("illiquid", 20.0 bps) instead of its unknown-market-cap
-            # fallback ("large_cap", 1.0 bps), a ~20x cost misclassification
-            # (CONSTRAINT #4: missing data must surface as None, never a
-            # fabricated default that looks like a real measurement).
-            raw_market_cap = quote_data.get("marketCap")
-            market_cap = float(raw_market_cap) if raw_market_cap else None
+                # marketCap is genuinely unmeasured when FMP omits it, not zero --
+                # a fabricated 0.0 previously routed straight into
+                # TieredCostModel.get_liquidity_tier's smallest-market-cap bucket
+                # ("illiquid", 20.0 bps) instead of its unknown-market-cap
+                # fallback ("large_cap", 1.0 bps), a ~20x cost misclassification
+                # (CONSTRAINT #4: missing data must surface as None, never a
+                # fabricated default that looks like a real measurement).
+                raw_market_cap = quote_data.get("marketCap")
+                market_cap = float(raw_market_cap) if raw_market_cap else None
 
-        except Exception as e:
-            logger.error(f"FMPPaperBroker: Failed to fetch quote for {intent.symbol}: {e}")
-            return self._error_result(client_order_id, f"FMP quote failed: {e}")
+            except Exception as e:
+                logger.error(f"FMPPaperBroker: Failed to fetch quote for {intent.symbol}: {e}")
+                return self._error_result(client_order_id, f"FMP quote failed: {e}")
 
-        # 4. Limit orders: no resting-order book in V1, so an order that
-        # isn't marketable RIGHT NOW against the current quote is honestly
-        # rejected rather than silently filled at a price the order never
-        # asked for, or silently accepted and left to sit forever.
-        if intent.order_type == OrderType.LIMIT:
-            if intent.limit_price is None:
-                return self._error_result(
-                    client_order_id, "LIMIT order missing limit_price", OrderStatus.REJECTED
+            # 4. Limit orders: no resting-order book in V1, so an order that
+            # isn't marketable RIGHT NOW against the current quote is honestly
+            # rejected rather than silently filled at a price the order never
+            # asked for, or silently accepted and left to sit forever.
+            if intent.order_type == OrderType.LIMIT:
+                if intent.limit_price is None:
+                    return self._error_result(
+                        client_order_id, "LIMIT order missing limit_price", OrderStatus.REJECTED
+                    )
+                marketable = (
+                    raw_price <= intent.limit_price
+                    if intent.side == OrderSide.BUY
+                    else raw_price >= intent.limit_price
                 )
-            marketable = (
-                raw_price <= intent.limit_price
-                if intent.side == OrderSide.BUY
-                else raw_price >= intent.limit_price
-            )
-            if not marketable:
-                return self._error_result(
-                    client_order_id,
-                    f"Limit price {intent.limit_price} not marketable at current quote "
-                    f"{raw_price} (FMPPaperBroker has no resting-order book in V1)",
-                    OrderStatus.REJECTED,
-                )
+                if not marketable:
+                    return self._error_result(
+                        client_order_id,
+                        f"Limit price {intent.limit_price} not marketable at current quote "
+                        f"{raw_price} (FMPPaperBroker has no resting-order book in V1)",
+                        OrderStatus.REJECTED,
+                    )
 
         # 5. Calculate execution costs
         costs = self.cost_model.calculate_cost(
@@ -351,7 +464,8 @@ class FMPPaperBroker(BrokerBase):
             shares=intent.qty,
             price=raw_price,
             order_type=intent.order_type.value,
-            market_cap=market_cap
+            market_cap=market_cap,
+            **({"spread_paid": True} if spread_paid else {}),
         )
         
         # TieredCostModel.calculate_cost's total_dollars already bundles
@@ -374,10 +488,30 @@ class FMPPaperBroker(BrokerBase):
         except Exception as ctx_err:  # noqa: BLE001
             logger.warning(f"FMPPaperBroker: decision context ignored for {intent.symbol}: {ctx_err}")
             context_kwargs = {}
+        # Extended-hours fills carry their session and the quote they used
+        # into the entry snapshot (key_indicators_json["session"/"ext_quote"],
+        # only when the intent has an entry context) and the closed trade
+        # (exit_context_json["exit_session"/"ext_quote"]; the store reads it
+        # only on a closing fill). A regular fill whose caller KNEW the session
+        # (intent.session == "regular": main_pipeline and every paper sleeve)
+        # gets session "regular" / exit_session "regular" the same way, so a
+        # new regular-hours trade is told apart from a legacy untagged one;
+        # an intent with session None (manual, MCP, older callers) is untouched.
+        if quote_context is not None:
+            context_kwargs = _with_ext_session(
+                context_kwargs, quote_context, getattr(intent, "decision_context", None),
+            )
+        elif getattr(intent, "session", None) == "regular":
+            context_kwargs = _with_ext_session(
+                context_kwargs, {"session": "regular"}, getattr(intent, "decision_context", None),
+            )
         # A/B/C rule-testing arm tag: forwarded only when set, so an untagged
         # intent makes exactly the apply_fill call it always made.
         _arm = getattr(intent, "experiment_arm", None)
         arm_kwargs = {"experiment_arm": _arm} if _arm else {}
+        # Extended-hours session tag (paper_orders.order_kind); absent on the
+        # regular path so that call is unchanged.
+        kind_kwargs = {"order_kind": order_kind} if order_kind else {}
         success = await asyncio.to_thread(
             self.store.apply_fill,
             client_order_id=client_order_id,
@@ -390,12 +524,19 @@ class FMPPaperBroker(BrokerBase):
             status=OrderStatus.FILLED.value,
             strategy_id=getattr(intent, "strategy_id", "untagged"),
             **arm_kwargs,
+            **kind_kwargs,
             **context_kwargs,
             **_short_kwargs(intent, fill_price),
         )
         
         if not success:
-            return self._error_result(client_order_id, "Insufficient funds or inventory", OrderStatus.REJECTED)
+            return self._error_result(
+                client_order_id, "Insufficient funds or inventory", OrderStatus.REJECTED,
+                quote_context=(
+                    {**quote_context, "reject_reason": _ext_codes().EXT_INSUFFICIENT_FUNDS}
+                    if quote_context is not None else None
+                ),
+            )
             
         # 7. Result and Stream Event
         broker_order_id = f"FMP-{client_order_id}"
@@ -408,7 +549,8 @@ class FMPPaperBroker(BrokerBase):
             filled_qty=intent.qty,
             filled_avg_price=fill_price,
             submitted_at=now,
-            filled_at=now
+            filled_at=now,
+            quote_context=quote_context,
         )
         
         event = TradeUpdateEvent(
@@ -429,6 +571,133 @@ class FMPPaperBroker(BrokerBase):
             logger.error(f"FMPPaperBroker: Failed to enqueue stream event: {e}")
             
         return result
+
+    async def _extended_fill_price(self, intent: OrderIntent, session: str, client_order_id: str):
+        """``(fill_price, quote_context)`` for a marketable extended-hours
+        LIMIT intent, or the REJECTED :class:`OrderResult`. Fails closed on
+        every unknown: feature off, wall clock not in ``session`` (before AND
+        after the quote fetch), no shared quote book, no session window, no
+        usable quote, unmarketable limit. Every rejection carries
+        ``quote_context = {"session", "reject_reason", <known quote fields>}``
+        with a machine-readable code from ``execution/extended_quotes.py``."""
+        eq = _ext_codes()
+        ctx: dict = {"session": session}
+
+        def reject(message: str, code: str) -> OrderResult:
+            logger.warning(f"FMPPaperBroker: rejecting extended-hours {intent.symbol}: {message}")
+            return self._error_result(
+                client_order_id, message, OrderStatus.REJECTED,
+                quote_context={**ctx, "reject_reason": code},
+            )
+
+        try:
+            limit = float(intent.limit_price) if intent.limit_price is not None else None
+        except (TypeError, ValueError):
+            limit = None
+        if intent.order_type != OrderType.LIMIT or limit is None or not (math.isfinite(limit) and limit > 0):
+            return reject("extended-hours orders must be LIMIT", eq.EXT_NOT_LIMIT)
+        ctx["limit_price"] = limit
+        if self._quote_book is None:
+            return reject("extended-hours order without a shared quote book", eq.EXT_NO_BOOK)
+
+        def _clock():
+            from shared.market_hours import paper_session, paper_session_window
+
+            now = _wall_clock_utc()
+            return now, paper_session(now), paper_session_window(now, session)
+
+        try:
+            # paper_session may read FMP market hours (blocking I/O).
+            _now_utc, actual, window = await asyncio.to_thread(_clock)
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            return reject(f"extended-hours session clock unavailable: {exc}", eq.EXT_CLOCK_FAILED)
+        if actual != session:
+            return reject(
+                f"extended-hours '{session}' order outside its session (session now: {actual or 'closed'})",
+                eq.EXT_WRONG_SESSION,
+            )
+        if window is None:
+            return reject(f"extended-hours '{session}' session window unknown", eq.EXT_WINDOW_UNKNOWN)
+        try:
+            ext_quote, ext_reason = await asyncio.to_thread(
+                lambda: self._quote_book.get(
+                    intent.symbol, not_before=window[0],
+                    wait_seconds=eq.FILL_QUOTE_WAIT_SECONDS,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            return reject(f"Extended-hours quote unavailable: {exc}", eq.EXT_FETCH_FAILED)
+        # The fetch can take seconds (FMP timeout + retries): age the quote and
+        # re-check the session against a reading taken AFTER it returned.
+        after_utc = _wall_clock_utc()
+
+        if ext_quote is not None:
+            bid = _finite_or_none(getattr(ext_quote, "bid", None))
+            ask = _finite_or_none(getattr(ext_quote, "ask", None))
+            ts = getattr(ext_quote, "ts", None)
+            age = None
+            quote_ts = None
+            if isinstance(ts, datetime) and ts.tzinfo is not None:
+                quote_ts = ts.astimezone(timezone.utc).isoformat()
+                try:
+                    age = (after_utc - ts).total_seconds()
+                except Exception:  # noqa: BLE001 - age unknown
+                    age = None
+                if age is not None and not (math.isfinite(age) and age >= 0):
+                    age = None
+            spread_bps = None
+            if bid is not None and ask is not None and bid > 0 and ask >= bid:
+                spread = (ask - bid) / ((ask + bid) / 2.0) * 1e4
+                spread_bps = spread if math.isfinite(spread) else None
+            ctx.update({
+                "bid": bid,
+                "ask": ask,
+                "bid_size": _finite_or_none(getattr(ext_quote, "bid_size", None)),
+                "ask_size": _finite_or_none(getattr(ext_quote, "ask_size", None)),
+                "quote_ts": quote_ts,
+                "quote_age_s": age,
+                "spread_bps": spread_bps,
+            })
+
+        try:
+            still_in_session = after_utc < window[1]
+        except Exception:  # noqa: BLE001 - unknown: fail closed
+            still_in_session = False
+        if not still_in_session:
+            return reject(
+                f"extended-hours '{session}' session ended while the quote was fetched",
+                eq.EXT_WRONG_SESSION,
+            )
+        if ext_quote is None:
+            return reject(
+                f"Extended-hours quote unavailable: {ext_reason}", ext_reason or eq.EXT_NO_QUOTE
+            )
+        if ctx["bid"] is None or ctx["ask"] is None or ctx["bid"] <= 0 or ctx["ask"] <= 0 or ctx["bid"] > ctx["ask"]:
+            return reject(
+                f"Extended-hours quote has an invalid bid/ask ({ctx['bid']} / {ctx['ask']})",
+                eq.EXT_BAD_QUOTE,
+            )
+
+        if intent.side == OrderSide.BUY:
+            price, side_word, touch = ctx["ask"], "ask", ctx["ask_size"]
+            marketable = price <= limit
+        else:
+            price, side_word, touch = ctx["bid"], "bid", ctx["bid_size"]
+            marketable = price >= limit
+        if not marketable:
+            return reject(
+                f"Limit price {intent.limit_price} not marketable at {side_word} {price} "
+                "(extended-hours; FMPPaperBroker has no resting-order book)",
+                eq.EXT_NOT_MARKETABLE,
+            )
+        quote_context = {
+            **ctx,
+            "fill_side": side_word,
+            "qty_over_touch_size": (
+                float(intent.qty) / touch if touch is not None and touch > 0 else None
+            ),
+        }
+        return float(price), quote_context
 
     async def get_live_quote_price(self, symbol: str) -> Optional[float]:
         """The current FMP quote this broker would fill a ``symbol`` order at,
@@ -538,14 +807,22 @@ class FMPPaperBroker(BrokerBase):
         )
         return price
 
-    def _error_result(self, client_order_id: str, message: str, status: OrderStatus = OrderStatus.ERROR) -> OrderResult:
+    def _error_result(
+        self,
+        client_order_id: str,
+        message: str,
+        status: OrderStatus = OrderStatus.ERROR,
+        *,
+        quote_context: Optional[dict] = None,
+    ) -> OrderResult:
         now = datetime.now(timezone.utc)
         return OrderResult(
             client_order_id=client_order_id,
             broker_order_id=None,
             status=status,
             error_message=message,
-            submitted_at=now
+            submitted_at=now,
+            quote_context=quote_context,
         )
 
     async def cancel_order(self, broker_order_id: str) -> bool:

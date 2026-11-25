@@ -75,6 +75,18 @@ class LGBMRankerSignal(SignalModule):
         if universe_df.empty:
             return
 
+        # Key the cross-section by ticker. Both production callers pass a
+        # RangeIndex frame with a ``Symbol`` column (the pipeline's
+        # dashboard_df, advisory_inputs' pd.DataFrame(rows)), while compute()
+        # looks a ticker up by its Symbol and build_pit_feature_matrix expects
+        # a ticker index. Keyed by row number, every lookup missed and the
+        # module scored a neutral 0.5 rank for every ticker
+        # (docs/known_issues/lgbm_ranker_signal_range_index_keys_2026_11.md).
+        if "Symbol" in universe_df.columns:
+            universe_df = universe_df.set_index(
+                universe_df["Symbol"].astype(str).to_numpy(), drop=False
+            )
+
         # A non-deployable model must not move scores (CONSTRAINT #6, fail closed):
         # skip the feature build and predict entirely and stay neutral.
         if not _registry_deployable():
