@@ -50,7 +50,7 @@ Read the matching section in full before acting:
 | How to read `output/daemon.json` | §3.13 |
 | Shutdown taking longer than expected | §3.14 |
 | Macro kill switch / regime changed right after the 2026-11-18 data-pipeline fixes | §3.18 |
-| Log shows `Cycle abandoned (step '...' timed out ...)`, leftover worker threads | §3.19 ("A step timed out and left threads running"; RUNBOOK has two sections numbered 3.19) |
+| Log shows `Cycle abandoned (step '...' timed out ...)`, leftover worker threads | §3.23 ("A step timed out and left threads running") |
 
 §3.5b/§3.5c are worth reading even though they describe *fixed* bugs — if
 either symptom resurfaces, that's a regression, and the section's own
