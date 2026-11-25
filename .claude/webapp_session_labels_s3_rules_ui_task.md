@@ -11,3 +11,4 @@
 - [x] Docs + help text
 - [ ] `make local-ci`
 - [ ] PR (after the operator's go-ahead)
+- [x] Trimmed by #1381 (operator, 2026-11-25): session labels and control text removed, `entry_rules_check` kept (see the walkthrough)

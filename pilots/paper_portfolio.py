@@ -143,8 +143,13 @@ def classify_owner(strategy_id: Optional[str]) -> Tuple[str, str]:
 # positions
 # ---------------------------------------------------------------------------
 
-def _position_rows(store: Any, now: datetime) -> Tuple[List[Dict[str, Any]], Optional[float], Optional[float]]:
-    """``(positions, equity, cash)``: every open position, marked by the store."""
+def _position_rows(store: Any, now: datetime) -> Tuple[
+        List[Dict[str, Any]], Optional[float], Optional[float], Optional[Dict[Tuple[str, str], Optional[str]]]]:
+    """``(positions, equity, cash, snapshot_ids)``: every open position, marked
+    by the store. Session fields are NOT added here (``_enrich_positions``
+    does it): the detail view needs them for one symbol only. ``snapshot_ids``
+    is ``{(strategy_id, SYMBOL): entry_snapshot_id}`` when the entry-time read
+    also returned it (one ``paper_positions`` query), else None."""
     snapshots = store.get_open_positions()
     account = store.get_account()
     equity = _finite(getattr(account, "equity", None))
@@ -152,10 +157,18 @@ def _position_rows(store: Any, now: datetime) -> Tuple[List[Dict[str, Any]], Opt
 
     ids = sorted({str(p.strategy_id) for p in snapshots if p.strategy_id})
     try:
-        entry_ts_map = store.open_position_entry_ts_by_strategy(ids) if ids else {}
+        info_fn = getattr(store, "open_position_entry_info_by_strategy", None)
+        if info_fn is not None:  # (entry_ts, entry_snapshot_id) in the one paper_positions read
+            info = info_fn(ids) if ids else {}
+            entry_ts_map = {k: v[0] for k, v in info.items()}
+            snapshot_ids = {k: v[1] for k, v in info.items()}
+        else:  # ts only: enrichment reads the snapshot ids itself
+            entry_ts_map = store.open_position_entry_ts_by_strategy(ids) if ids else {}
+            snapshot_ids = None
     except Exception as exc:  # noqa: BLE001 -- entry time unknown, never guessed
         logger.warning("paper portfolio: entry_ts read failed: %s", exc)
         entry_ts_map = {}
+        snapshot_ids = None
 
     rows: List[Dict[str, Any]] = []
     for p in snapshots:
@@ -189,7 +202,37 @@ def _position_rows(store: Any, now: datetime) -> Tuple[List[Dict[str, Any]], Opt
             "holding_days": hold,
         })
     rows.sort(key=lambda r: (OWNER_ORDER.index(r["owner_kind"]), -abs(r["market_value"] or 0.0), r["symbol"]))
-    return rows, equity, cash
+    return rows, equity, cash, snapshot_ids
+
+
+_SESSION_FIELDS = {
+    "enrich_positions": ("entry_session", "entry_session_source", "entry_ext_quote"),
+    "enrich_orders": ("session", "session_source", "ext_quote"),
+    "enrich_closed_trades": ("entry_session", "entry_session_source", "entry_ext_quote",
+                             "exit_session", "exit_session_source", "exit_ext_quote"),
+}
+
+
+def _enrich_positions(rows: List[Dict[str, Any]], store: Any,
+                      snapshot_ids: Optional[Dict[Tuple[str, str], Optional[str]]]) -> None:
+    """``_enrich`` for open positions, reusing the already-read snapshot ids."""
+    _enrich(rows, store, "enrich_positions",
+            **({} if snapshot_ids is None else {"snapshot_ids": snapshot_ids}))
+
+
+def _enrich(rows: List[Dict[str, Any]], store: Any, fn_name: str, **kwargs: Any) -> None:
+    """Add the extended-hours session fields (pilots.paper_sessions) in place.
+    Never raises: on failure the fields are None and ``session_error`` says why."""
+    try:
+        from pilots import paper_sessions
+
+        getattr(paper_sessions, fn_name)(rows, store, **kwargs)
+    except Exception as exc:  # noqa: BLE001 -- session unknown, never guessed
+        logger.warning("paper portfolio: %s failed: %s", fn_name, exc)
+        for r in rows:
+            for f in _SESSION_FIELDS[fn_name]:
+                r[f] = None
+            r["session_error"] = f"session lookup failed: {_err(exc)}"
 
 
 def _exposure(rows: List[Dict[str, Any]]) -> Tuple[float, float]:
@@ -370,7 +413,8 @@ def compute_portfolio(*, store: Any = None, now: Optional[datetime] = None) -> D
             from data.paper_account_store import PaperAccountStore
 
             store = PaperAccountStore(readonly=True)
-        rows, equity, cash = _position_rows(store, now)
+        rows, equity, cash, snapshot_ids = _position_rows(store, now)
+        _enrich_positions(rows, store, snapshot_ids)
     except Exception as exc:  # noqa: BLE001
         logger.warning("paper portfolio: positions unreadable: %s", exc)
         return _empty_portfolio(f"paper positions unreadable: {_err(exc)}", now)
@@ -551,7 +595,7 @@ def compute_position_detail(symbol: str, *, store: Any = None, now: Optional[dat
             from data.paper_account_store import PaperAccountStore
 
             store = PaperAccountStore(readonly=True)
-        rows, _equity, _cash = _position_rows(store, now)
+        rows, _equity, _cash, snapshot_ids = _position_rows(store, now)
     except Exception as exc:  # noqa: BLE001
         logger.warning("paper detail: positions unreadable: %s", exc)
         return _empty_detail(sym, f"paper positions unreadable: {_err(exc)}", now)
@@ -559,6 +603,7 @@ def compute_position_detail(symbol: str, *, store: Any = None, now: Optional[dat
     try:
         errors: List[str] = []
         legs_raw = [r for r in rows if r["symbol"] == sym]
+        _enrich_positions(legs_raw, store, snapshot_ids)  # this symbol's legs only
 
         entry_indicators: Dict[str, Any] = {}
         indicators_error: Optional[str] = None
@@ -587,20 +632,18 @@ def compute_position_detail(symbol: str, *, store: Any = None, now: Optional[dat
         try:
             orders = [o for o in store.get_full_orders(limit=_ORDERS_SCAN_LIMIT)
                       if str(o.get("symbol", "")).upper() == sym][:DETAIL_ORDERS_LIMIT]
+            _enrich(orders, store, "enrich_orders")
         except Exception as exc:  # noqa: BLE001
             orders = []
             errors.append(f"orders unreadable: {_err(exc)}")
         try:
             closed = store.get_full_closed_trades(symbol=sym, limit=DETAIL_CLOSED_LIMIT)
+            _enrich(closed, store, "enrich_closed_trades")  # reads exit_context_json before it is dropped
             closed = [{k: v for k, v in t.items() if k != "exit_context_json"} for t in closed]
         except Exception as exc:  # noqa: BLE001
             closed = []
             errors.append(f"closed trades unreadable: {_err(exc)}")
 
-        from pilots.paper_broker import annotate_order_sessions, annotate_trade_sessions  # noqa: PLC0415
-
-        annotate_order_sessions(orders)
-        annotate_trade_sessions(closed)
         return {
             "generated_at": _iso(now),
             "symbol": sym,

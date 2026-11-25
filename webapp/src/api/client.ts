@@ -1246,6 +1246,7 @@ const liveApi = {
       `/pilots/paper-broker/positions/${encodeURIComponent(symbol)}/detail`
     ),
   getPaperBrokerPositions: () => http<PaperBrokerPosition[]>("/pilots/paper-broker/positions"),
+  getPaperBrokerSession: () => http<import("./types").PaperSessionStatus>("/pilots/paper-broker/session"),
   getPaperBrokerOrders: (limit = 100) => http<PaperBrokerOrder[]>(`/pilots/paper-broker/orders?limit=${limit}`),
   getPaperBrokerClosedTrades: (limit = 100, symbol?: string) =>
     http<PaperBrokerClosedTrade[]>(

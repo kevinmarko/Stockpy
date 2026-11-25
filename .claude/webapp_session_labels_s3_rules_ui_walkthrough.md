@@ -1,5 +1,7 @@
 # Walkthrough: webapp session labels + S3 rules UI
 
+> **Trimmed (2026-11-25, #1381):** the session labels (`classify_paper_session`, `annotate_*_sessions`, `SessionBadge`) and the S3 control text (`entryRulesSummary`, "back on (control off)") described below were removed. Only `entry_rules_check` remains. See "Trimmed by #1381" at the end of the walkthrough.
+
 ## Session labels
 `shared/market_hours.py::classify_paper_session(ts)` turns a stored timestamp into
 `"pre" | "regular" | "post" | "closed"` or `None`. It never reads the network (the live
@@ -33,3 +35,26 @@ the label returns `None` for that row and never breaks the read.
 - Webapp: typecheck, vitest (RuleTests, PaperBroker, TradeQualityControlsPanel, SessionBadge,
   ruleStudyRules), browser on mock data and on a local `api.pilots_api` with a temp
   `LOCAL_DATA_ROOT` seeded with four orders (pre / regular / post / closed all rendered).
+
+## Trimmed by #1381 (2026-11-25, operator: "Yes, trim #1374")
+
+#1374 merged before the trim, so #1381 removed its overlapping parts when it merged main. Only `entry_rules_check` is kept.
+
+- **Removed:**
+  - `shared/market_hours.py::classify_paper_session`, `SESSION_LABELS` and `tests/test_shared_market_hours_session_labels.py`.
+  - `pilots/paper_broker.py::annotate_order_sessions` / `annotate_trade_sessions` and their call in `pilots/paper_portfolio.py::compute_position_detail`.
+  - `webapp/src/components/SessionBadge.tsx` (and its test), the `TradingSession` type and the mock's `mockTradingSession`.
+  - The clock-based session columns on the Paper Broker and in the position workbench.
+- **Why:** these labelled a row by the clock time it was stamped, including "Market closed". #1381 labels each row by the session it was actually recorded in (`pilots/paper_sessions.py`: `order_kind`, the entry snapshot's `session`, the exit context's `exit_session`). That is what the fill was. A clock label can mislabel an order whose decision and fill fall on different sides of 16:00.
+- **Control text, also removed:**
+  - `ruleStudyRules.ts::entryRulesSummary` and its tests in `ruleStudyRules.test.ts`, including #1395's addition (naming arm H's blackout in that summary; arm H's "5 days" stays in #1381's "Earnings blackout" column and `differs_by`, asserted in `RuleTests.test.tsx`).
+  - The "control: no entry caps · …" arm text.
+  - The "back on (control off)" `differs_by` wording in `pilots/rule_study_lab.py`.
+  - #1381's control label ("no-caps control") and `differs_by` ("sector cap 2 (control off)") are the ones kept.
+- **Kept, end to end:**
+  - `pilots/rule_studies.py::_entry_rules_check` (now with the `earnings_blackout_days` row for S3 arm H) and `RuleStudyEntryRuleCheck` in `types.ts`.
+  - The mock fixtures.
+  - The Rule Tests Live control settings card (`EntryRulesCheck`).
+  - The Trade-quality controls panel note (`ruleStudyRules.ts::entryStudyRuleFor` / `fmtRuleValue`; the blackout reads "N days").
+  - Their tests and docs.
+  - The per-test `OUTPUT_DIR` fix in `tests/test_pilots_paper_portfolio.py`.

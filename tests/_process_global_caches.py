@@ -71,6 +71,9 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     # (today, output_dir) / (since), not by the DB or settings a test redirects.
     ProcessCache("pilots.rule_studies", "_cache", "container", None),
     ProcessCache("pilots.entry_decisions", "_cache", "container", None),
+    # GET /pilots/paper-broker/session TTL cache (15 s payload, 30 s ext skips):
+    # keyed by ET date, not by the DB or settings a test redirects.
+    ProcessCache("pilots.paper_sessions", "_cache", "container", None),
 )
 
 RESETTABLE_NAMES = frozenset(c.name for c in RESETTABLE)

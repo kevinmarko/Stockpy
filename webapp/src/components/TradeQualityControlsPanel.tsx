@@ -22,15 +22,25 @@ import { entryStudyRuleFor, fmtRuleValue } from "../ruleStudyRules";
  * back on at its shipped default, through the same typed confirmation and the
  * same `PUT /settings/feature-flags` the Feature Flags screen uses.
  *
- * The "Turn on" values are the shipped Settings defaults (settings.py); a
- * test pins that they match. Any other value is set in Feature Flags.
+ * The three entry caps (daily, sector, run-up) ship OFF since 2026-11-25
+ * (operator: "no caps"; S3 amendment 8). Their "Turn on" value is the value
+ * S3's arm measures for that cap (G daily 3, B sector 2, C run-up 0.10), not a
+ * shipped default. The earnings blackout and the stop re-entry cooldown ship
+ * off too since 2026-11-25 (operator: entry filters removed); the blackout's
+ * "Turn on" offers 5 days, the value it shipped with until then, and the
+ * cooldown has no button of its own. The ATR stop and the calibrated regime
+ * still ship on and "Turn on" restores their shipped default (settings.py).
+ * tests/test_pilots_api_feature_flags_kinds.py pins these. Any other value is
+ * set in Feature Flags.
  */
 
 interface ControlDef {
   key: string;
   label: string;
   summary: string;
-  /** Value offered by "Turn on" (the shipped default). `null` = none. */
+  /** Value offered by "Turn on": the shipped default; for the three entry caps
+   *  (shipped off) the value S3's arm measures; for the earnings blackout
+   *  (shipped off) the 5 days it shipped with until 2026-11-25. `null` = none. */
   proposed: number | boolean | null;
   format: (v: number) => string;
   /** Read only while another control is on (the stop's re-entry cooldown). */
@@ -264,8 +274,11 @@ export function TradeQualityControlsPanel() {
           )}
         </div>
         <div style={{ color: theme.textMuted, fontSize: 12, marginTop: 4 }}>
-          All six ship on by default. &quot;Turn on&quot; restores the shipped default; set any
-          other value in Feature Flags.
+          The daily, sector and run-up caps ship off (no caps); &quot;Turn on&quot; offers the
+          value the S3 rule study measures for that cap. The earnings blackout and the re-entry
+          cooldown ship off too; the blackout&apos;s &quot;Turn on&quot; offers the 5 days it used to ship
+          with. The ATR stop and the calibrated regime ship on, and &quot;Turn on&quot; restores their
+          shipped default. Set any other value in Feature Flags.
         </div>
       </div>
 
