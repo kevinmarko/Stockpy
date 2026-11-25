@@ -11,5 +11,5 @@
 - [x] `docs/known_issues/` write-up + README row
 - [x] `sizing/kelly.py` docstring; CLAUDE.md/AGENTS.md sizing bullet (mirrored)
 - [x] Findings file: after-fix results
-- [ ] Targeted tests + `scripts/local_ci.py --profile quick`
-- [ ] Walkthrough; draft PR with the CI table; report
+- [x] Targeted tests (1251 passed) + `scripts/local_ci.py --profile quick` (all PASS except ml-lookahead: 6 test_forecast_backfill failures, the same 6 fail on clean origin/main)
+- [x] Walkthrough; draft PR #1445 with the CI table; report
