@@ -1042,6 +1042,24 @@ round trips while the pipeline's conviction positions stay open and never count:
   symbols are not marked.
 - **Sector concentration**: share of open cost basis by sector, from the latest stored fundamentals
   snapshot (not point in time); unknown sectors are counted separately.
+- **Independent bets** (JSON: `quality.independence`): trades per entry session (the US/Eastern
+  date of `entry_ts`), the largest and top-3 session shares, the mean trade return with two 95%
+  bootstrap intervals (resampling single trades, and resampling whole entry sessions), the design
+  effect and the effective n, and the bootstrap Kelly 5th percentile under both schemes
+  (`--bootstraps N`, default 10,000, fixed seed 42; `validation/cluster_bootstrap.py`).
+
+  *Why count sessions, not trades.* Trades entered in the same session share one market day, one
+  regime read and one scoring pass, so when that day goes wrong they go wrong together. Fifteen
+  entries on one day are closer to one bet in fifteen pieces than to fifteen bets. Resampling
+  whole sessions keeps that dependence; resampling trades pretends it isn't there. The ratio of the
+  two variances of the mean is the design effect, and `n / design effect` is how many independent
+  trades the sample is worth. Example: 33 closes from 5 sessions with a design effect of ~1.9 are
+  worth about 17 independent trades, so the trade-resampled interval is too narrow and "n ≥ 30"
+  overstates what the record shows. With fewer than 10 sessions the session bootstrap is itself
+  unreliable (its interval tends to be too narrow) and the report says so; with one session there
+  is no session interval (`None` + reason). The Kelly figures here are a diagnostic: production
+  sizing is still `sizing/kelly.py::aggregate_kelly_lower_bound` on the transactions ledger, which
+  this report never changes.
 
 If the quality block fails it prints `Quality report unavailable: <reason>` (JSON:
 `quality.error`) and the gate result and exit code are unaffected.

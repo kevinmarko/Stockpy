@@ -540,3 +540,91 @@ def test_main_reports_gross_basis_in_text_and_json(monkeypatch, tmp_path, capsys
     text = capsys.readouterr().out
     assert "gross of entry costs for 2 of 2 closes" in text
     assert "1 open pipeline position(s) have no recorded entry costs" in text
+
+
+# ---------------------------------------------------------------------------
+# Independent bets: session-clustered statistics (informational only)
+# ---------------------------------------------------------------------------
+
+def _session_trades(sessions, seed=0, shock_sd=0.05, noise_sd=0.005):
+    """Closed pipeline trades; ``sessions`` maps ET date -> trade count. Each
+    session shares one return shock (clustered when shock_sd >> noise_sd)."""
+    import numpy as np
+    rng = np.random.default_rng(seed)
+    out = []
+    for day, k in sessions.items():
+        shock = rng.normal(-0.02, shock_sd)
+        for _ in range(k):
+            r = shock + rng.normal(0.0, noise_sd)
+            out.append({"strategy_id": "main_pipeline", "symbol": "SPY", "side": "LONG",
+                        "entry_ts": f"{day}T15:00:00+00:00", "entry_price": 100.0,
+                        "exit_price": 100.0 * (1.0 + r), "realized_pnl": r})
+    return out
+
+
+_LIVE_SHAPE = {"2026-09-30": 8, "2026-10-01": 1, "2026-10-09": 15, "2026-11-02": 8, "2026-11-24": 1}
+
+
+def test_independence_clustered_sessions_shrink_effective_n():
+    ind = ffs.independence_stats(_session_trades(_LIVE_SHAPE), n_bootstraps=2000)
+    assert ind["n_trades"] == 33 and ind["n_clusters"] == 5
+    assert ind["trades_per_cluster"]["2026-10-09"] == 15
+    assert ind["top3_cluster_share"] == pytest.approx(31 / 33)
+    assert ind["design_effect"] > 1.5
+    assert ind["effective_n"] < 33 / 1.5
+    assert any("unreliable" in n for n in ind["notes"])  # 5 < 10 sessions
+    assert ind["kelly"]["iid"] is not None and ind["kelly"]["cluster"] is not None
+    assert ind["cluster_unit"].startswith("entry session")
+
+
+def test_independence_unclustered_design_effect_near_one():
+    sessions = {f"2026-10-{d:02d}": 3 for d in range(1, 21)}
+    ind = ffs.independence_stats(_session_trades(sessions, shock_sd=0.0, noise_sd=0.05),
+                                 n_bootstraps=2000)
+    assert 0.4 < ind["design_effect"] < 1.8
+    assert not any("unreliable" in n for n in ind["notes"])
+
+
+def test_independence_one_session_is_none_with_reason():
+    ind = ffs.independence_stats(_session_trades({"2026-10-09": 6}), n_bootstraps=500)
+    assert ind["mean_ci_cluster"] is None and ind["design_effect"] is None
+    assert "at least 2" in ind["reasons"]["cluster"]
+    text = "\n".join(ffs.format_independence(ind))
+    assert "resampling sessions n/a" in text and "at least 2" in text
+
+
+def test_independence_is_deterministic():
+    t = _session_trades(_LIVE_SHAPE)
+    assert ffs.independence_stats(t, n_bootstraps=1000) == ffs.independence_stats(t, n_bootstraps=1000)
+
+
+def test_independence_et_session_and_missing_entry_ts():
+    t = _session_trades({"2026-10-01": 2})
+    t[0]["entry_ts"] = "2026-10-01T02:00:00+00:00"  # 22:00 ET on 09-30: its own session
+    t[1]["entry_ts"] = None
+    ind = ffs.independence_stats(t + _session_trades({"2026-10-02": 2}), n_bootstraps=500)
+    assert set(ind["trades_per_cluster"]) == {"2026-09-30", "2026-10-02"}
+    assert ind["n_without_return_or_session"] == 1
+
+
+def test_independence_failure_is_an_error_block_not_a_crash(monkeypatch):
+    import validation.cluster_bootstrap as cb
+
+    def _raise(*a, **k):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(cb, "cluster_bootstrap_stats", _raise)
+    ind = ffs.independence_stats(_session_trades(_LIVE_SHAPE))
+    assert "boom" in ind["error"]
+    assert ffs.format_independence(ind) == ["  Independent bets: unavailable (RuntimeError: boom)"]
+
+
+def test_main_prints_independence_and_bootstraps_flag(monkeypatch, tmp_path, capsys):
+    _point_store_at_tmp_db(monkeypatch, tmp_path, n_closed=2)
+    rc = ffs.main(["--json", "--bootstraps", "300"])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 2
+    assert out["quality"]["independence"]["n_bootstraps"] == 300
+    ffs.main(["--bootstraps", "300"])
+    text = capsys.readouterr().out
+    assert "Independent bets" in text and "Design effect" in text
