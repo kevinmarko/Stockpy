@@ -787,6 +787,22 @@ class Settings(BaseSettings):
             "stale FMP quote. Paper ledger only."
         ),
     )
+    # 2026-11-25: a thin name's FMP /quote can stay frozen for hours while its
+    # bid/ask keeps updating (sell CRAC rejected 8 times on quotes 3.7-5.2 h
+    # old, 2026-11-21..25, with the yfinance fallback on). Paper behavior, so
+    # it ships on (default-value policy).
+    PAPER_FILL_STALE_EXIT_QUOTE_BOOK_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "When FMPPaperBroker's FMP quote is stale in regular hours and the order reduces a "
+            "held position (closing a long, covering a short, same strategy), fill it at the "
+            "real bid (sell) / ask (cover) from an extended-hours quote book "
+            "(FMP /aftermarket-quote), held to that book's rules (PAPER_EXT_MAX_QUOTE_AGE_SECONDS, "
+            "PAPER_EXT_MAX_SPREAD_BPS, printed since today's 09:30 ET open) and to "
+            "PAPER_FILL_MAX_QUOTE_AGE_SECONDS. Tried before the yfinance fallback. Entries keep "
+            "the stale rejection. False = never. Paper ledger only (main_pipeline's broker)."
+        ),
+    )
     PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES: list[str] = Field(
         default_factory=lambda: ["Manual Trade", "Delta Hedge", "untagged"],
         description=(

@@ -186,3 +186,38 @@ Tests: `tests/test_fmp_quote_missing_timestamp.py` (parser matrix, provider
 single and batch, fill-path regression across missing/null/NaN/inf/garbage/
 out-of-range for entries and closes with the flag on and off, marking,
 latency).
+
+## Added 2026-11-25: price a stale exit off the quote book first
+
+The yfinance fallback needs a recent *trade*. A thin name can go hours without
+one: on 2026-11-21..25 `sell CRAC` was rejected 8 times on FMP quotes 3.7–5.2 h
+old with the fallback on. A bid/ask *quote* can be fresh while nothing trades.
+
+With `PAPER_FILL_STALE_EXIT_QUOTE_BOOK_ENABLED` (default **on**, paper only),
+`FMPPaperBroker._stale_exit_book_fill` is tried **before** the yfinance fallback,
+for the same position-reducing orders only (entries and adds keep the rejection):
+
+- It reads `ExtendedQuoteBook.get` (FMP `/aftermarket-quote`). The book's rules
+  apply: quote age within `PAPER_EXT_MAX_QUOTE_AGE_SECONDS` (300 s), spread within
+  `PAPER_EXT_MAX_SPREAD_BPS` (75 bps), not crossed, no zero displayed size, and
+  printed at or after today's 09:30 ET open. The age is re-checked against
+  `PAPER_FILL_MAX_QUOTE_AGE_SECONDS` after the fetch. A non-trading day or an
+  unknown calendar means no rescue.
+- A SELL of a held long fills at the **bid**, a BUY covering a held short at the
+  **ask**, with `spread_paid=True` in the cost model.
+- The fill's `quote_context` (`price_source: "stale_exit_quote_book"`, the bid/ask,
+  sizes, quote time and age, spread, the FMP reason) lands in the closed trade's
+  `exit_context_json["ext_quote"]` with `exit_session: "regular"`. `order_kind`
+  stays NULL.
+- Only main_pipeline's regular-hours broker is given a book
+  (`main_orchestrator._execute_broker_orders`). Sleeves and manual orders are
+  unchanged.
+- When the book cannot price it, the yfinance fallback runs as before, and if
+  that fails too the reject reason ends with `quote book: <reason>`.
+
+**Unverified:** whether FMP `/aftermarket-quote` serves a fresh bid/ask during
+*regular* hours is not recorded anywhere in this repo, and the change was built
+after the close. If it does not, every attempt reads `quote book: ext_stale_quote`
+and behavior is exactly as before. The first regular session's `paper_stuck_exits`
+and broker log lines will show which.
+

@@ -51,11 +51,20 @@ Regression tests: `tests/test_fmp_paper_broker_stale_quote_reject_hygiene.py`.
 5 of its 12 tests fail on `origin/main`: the ERROR→INFO level, the broker
 recording, and the three snapshot-field tests.
 
-## Not done (proposal)
+## Follow-up: stale exits priced off the quote book (2026-11-25)
 
-Pricing a stale **exit** off the extended-hours `ExtendedQuoteBook` bid/ask
-(`execution/extended_quotes.py`) would unstick CRAC-type exits, but it changes
-which orders fill, so it is out of scope here. See the PR's proposal section.
+The proposal from this PR was built in `paper-stale-exit-quote-book-pricing`
+(`PAPER_FILL_STALE_EXIT_QUOTE_BOOK_ENABLED`, default on, paper only). A
+position-reducing regular-hours order whose FMP `/quote` is stale is now filled
+at the real bid (SELL) / ask (BUY to cover) of an `ExtendedQuoteBook`, when that
+quote passes the book's rules and `PAPER_FILL_MAX_QUOTE_AGE_SECONDS`. When it
+cannot, the reject stays and its reason names the book's verdict
+(`...; quote book: ext_stale_quote`), which `paper_stuck_exits` shows. See
+`docs/known_issues/fmp_quote_frozen_paper_close_rejected_2026_11_16.md`
+("Added 2026-11-25").
+
+## Limits
+
 The tally is per process: it lives in the daemon, which both trades and writes
 the snapshot. A daemon restart starts the count over, so after a restart the
 first repeat logs at ERROR once more.

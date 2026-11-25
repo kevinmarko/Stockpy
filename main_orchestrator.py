@@ -1728,7 +1728,18 @@ async def _execute_broker_orders(
                 "fmp_paper: %s-market paper session: LIMIT orders at the real bid/ask.", ext_session,
             )
         else:
-            broker = FMPPaperBroker()
+            # Regular hours: a book of its own, used ONLY to price a
+            # position-reducing order whose FMP /quote is stale at the real
+            # bid/ask (PAPER_FILL_STALE_EXIT_QUOTE_BOOK_ENABLED). Fetches
+            # nothing unless such an exit is rejected as stale.
+            stale_exit_book = None
+            if getattr(settings, "PAPER_FILL_STALE_EXIT_QUOTE_BOOK_ENABLED", True):
+                try:
+                    from execution.extended_quotes import ExtendedQuoteBook
+                    stale_exit_book = ExtendedQuoteBook()
+                except Exception as exc:  # noqa: BLE001 - no rescue, as before
+                    telemetry.warning("fmp_paper: stale-exit quote book unavailable: %s", exc)
+            broker = FMPPaperBroker(stale_exit_quote_book=stale_exit_book)
         risk_gate = PreTradeRiskGate()
         # PAPER_PIPELINE_SKIP_REGIME_GATES (default on): main_pipeline's paper
         # orders skip the regime vetoes (hmm_regime, and macro_kill_switch

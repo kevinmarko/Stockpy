@@ -236,7 +236,21 @@ def test_regular_session_orders_stay_market_without_session(monkeypatch):
     (buy,) = broker.submitted
     assert buy.order_type is OrderType.MARKET and buy.session == "regular" and buy.limit_price is None
     assert buy.qty == pytest.approx(100.0)
-    assert ctor.call_args.kwargs == {}, "the regular broker call is unchanged"
+    # Regular hours: the broker gets a private book used only to price a
+    # position-reducing order whose FMP quote is stale
+    # (PAPER_FILL_STALE_EXIT_QUOTE_BOOK_ENABLED, default on), never the
+    # cycle's shared extended-hours book.
+    assert set(ctor.call_args.kwargs) == {"stale_exit_quote_book"}
+    assert isinstance(ctor.call_args.kwargs["stale_exit_quote_book"], ExtendedQuoteBook)
+
+
+def test_regular_session_stale_exit_book_off_passes_none(monkeypatch):
+    monkeypatch.setattr("settings.settings.PAPER_FILL_STALE_EXIT_QUOTE_BOOK_ENABLED", False, raising=False)
+    broker = MockBroker(equity=100_000.0)
+    ctor, _t = _install(monkeypatch, broker=broker, now=datetime(2026, 10, 5, 15, 0, tzinfo=timezone.utc))
+    _run(_df([{"Symbol": "AAPL", "Action Signal": "BUY", "Kelly Target": 0.1, "Price": 100.0}]),
+         session="regular", book=None)
+    assert ctor.call_args.kwargs == {"stale_exit_quote_book": None}
 
 
 def test_no_book_passed_builds_one_for_the_cycle(monkeypatch):
