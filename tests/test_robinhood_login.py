@@ -319,6 +319,54 @@ def _wait_until_awaiting(job, timeout: float = 5.0) -> None:
     pytest.fail("child never left the 'starting' phase")
 
 
+class _ExitedBeforeCredsPopen:
+    """Wraps the stub-redirecting proxy and waits for the child to EXIT before
+    returning it, so ``_launch``'s credentials write always meets a pipe with
+    no reader. That is the race a loaded ``make local-ci`` run hit
+    (2026-11-25): the ``success`` stub never reads ``--creds-fd``, and when the
+    parent was descheduled between ``Popen`` and the write, ``start_login``
+    raised ``BrokenPipeError``."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def Popen(self, argv, *args, **kwargs):
+        proc = self._inner.Popen(argv, *args, **kwargs)
+        proc.wait(timeout=10)
+        return proc
+
+
+class TestWorkerExitsBeforeReadingCredentials:
+    @pytest.fixture
+    def _child_exits_first(self, monkeypatch, _stub_worker):
+        monkeypatch.setattr(robinhood_login, "subprocess", _ExitedBeforeCredsPopen(_stub_worker))
+
+    @pytest.mark.parametrize("mode,creds", [
+        ("refresh", {}),
+        ("connect", {"username": "u@example.com", "password": "pw"}),
+    ])
+    def test_child_result_still_decides_the_job(self, monkeypatch, _child_exits_first, mode, creds) -> None:
+        _set_behavior(monkeypatch, "success")
+        job = robinhood_login.start_login(mode, **creds)  # must not raise BrokenPipeError
+        _wait_until_terminal(job)
+        assert job.state == "succeeded"
+        assert robinhood_login.get_login_state(job.job_id) is job
+
+    def test_worker_dead_at_startup_fails_the_job_and_frees_the_slot(self, monkeypatch, _child_exits_first) -> None:
+        _set_behavior(monkeypatch, "exit_silently")
+        job = robinhood_login.start_login("refresh")
+        _wait_until_terminal(job)
+        assert job.state == "failed"
+        assert job.error_code == "child_start_failed"
+        _set_behavior(monkeypatch, "success")
+        again = robinhood_login.start_login("refresh")  # the cross-process lock was released
+        assert again is not job
+        _wait_until_terminal(again)
+
+
 class TestSingleFlight:
     @pytest.fixture(autouse=True)
     def _long_deadline(self, monkeypatch):
