@@ -300,3 +300,29 @@ def test_concept_tuple_covers_every_tag_the_ratios_read():
         "Assets", "ProfitLoss", "CashFlowsFromUsedInOperatingActivities",
         "GrossProfit", "Revenue", "CostOfSales",
     }
+
+
+@pytest.mark.parametrize("assets_val", [-1200.0, 1e-15, 0.0])
+def test_non_positive_or_degenerate_assets_give_nan_ratios(assets_val):
+    """Bug sweep 2026-11 (data layer, P16): ``assets != 0.0`` is an exact-zero
+    check, so a negative Assets value (a bad tag or sign error) or a
+    near-zero one produced a sign-flipped or exploding ratio. Assets is a
+    positive balance; anything below the 1e-12 degenerate guard is missing."""
+    assets = [_pt(None, "2023-09-30", assets_val, Q3_FILED)]
+    out = sq.sneqr_quality_ratios_asof(
+        _facts(NetIncomeLoss=_fy(100), NetCashProvidedByUsedInOperatingActivities=_fy(80),
+               GrossProfit=_fy(400), Assets=assets),
+        date(2023, 11, 1),
+    )
+    assert math.isnan(out["accrual_ratio"])
+    assert math.isnan(out["gross_profitability"])
+
+
+def test_positive_assets_still_divide():
+    out = sq.sneqr_quality_ratios_asof(
+        _facts(NetIncomeLoss=_fy(100), NetCashProvidedByUsedInOperatingActivities=_fy(80),
+               GrossProfit=_fy(400), Assets=ASSETS),
+        date(2023, 11, 1),
+    )
+    assert out["accrual_ratio"] == pytest.approx(-(100 - 80) / 1200)
+    assert out["gross_profitability"] == pytest.approx(400 / 1200)

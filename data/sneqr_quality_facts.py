@@ -183,6 +183,9 @@ def _same_period_flows(facts: Mapping[str, Any], groups: Sequence[Sequence[str]]
     return None
 
 
+_DEGENERATE_ASSETS = 1e-12  # CLAUDE.md degenerate-divisor guard
+
+
 def sneqr_quality_ratios_asof(facts: Mapping[str, Any], as_of: date, *,
                               max_period_age_days: Optional[int] = None) -> Dict[str, float]:
     """``accrual_ratio`` / ``gross_profitability`` as they stood on ``as_of``.
@@ -216,7 +219,9 @@ def sneqr_quality_ratios_asof(facts: Mapping[str, Any], as_of: date, *,
     if min_period_end is not None and assets_v is not None and (
             not assets_v.period_end or assets_v.period_end < min_period_end):
         assets = None
-    has_assets = assets is not None and math.isfinite(assets) and assets != 0.0
+    # Total assets is a positive balance: a negative value (bad tag / sign
+    # error) or one under the degenerate guard is missing, never a divisor.
+    has_assets = assets is not None and math.isfinite(assets) and assets >= _DEGENERATE_ASSETS
 
     accrual_ratio = float("nan")
     flows = _same_period_flows(facts, [g["net_income"], g["cfo"]], as_of, min_period_end, namespace)
