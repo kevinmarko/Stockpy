@@ -6,5 +6,5 @@
 - [x] Run against the pre-#1410 code: 12 failed, 12 passed. Against main: 24 passed
 - [x] Update the known-issues write-up and the README row
 - [x] Run `tests/test_market_data.py` in full: 180 passed
-- [ ] Run the quick local-ci gate
-- [ ] Open a draft PR
+- [x] Run the quick local-ci gate: all selected steps passed
+- [x] Open a draft PR
