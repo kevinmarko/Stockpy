@@ -1916,7 +1916,10 @@ class HistoricalStore:
                     if raw_json_str:
                         try:
                             parsed = json.loads(raw_json_str)
-                            if isinstance(parsed, dict):
+                            # An empty dict is a cached provider failure (a row
+                            # written before the empty-response guard below),
+                            # not data: fall through to the live fetch.
+                            if isinstance(parsed, dict) and parsed:
                                 logger.debug(
                                     "HistoricalStore.get_fundamentals_raw(%s): "
                                     "cache hit (age %d d).", symbol, age_days,
@@ -1964,6 +1967,16 @@ class HistoricalStore:
             return {}
 
         # ── Step 3: upsert into DB (same write path get_fundamentals() uses) ──
+        # Never cache an empty provider response (see get_fundamentals()): the
+        # next call within max_age_days would read back "{}" as a fresh hit
+        # and hide the last good row until the TTL expired.
+        if not raw:
+            logger.warning(
+                "HistoricalStore.get_fundamentals_raw(%s): provider returned an "
+                "empty response; skipping DB upsert so the next call retries.",
+                symbol,
+            )
+            return raw
         if self._readonly:
             # Read-only engine (API processes): the write-back could only fail
             # with "attempt to write a readonly database". Serve, don't cache.

@@ -955,6 +955,40 @@ class TestGetFundamentalsRaw:
         assert "trailingPE" in result
         provider.get_fundamentals.assert_called_once_with("MSFT")
 
+    def test_empty_provider_response_is_not_cached(self, tmp_path):
+        """Regression (bug_sweep_data_layer_2026_11): an empty provider dict
+        was upserted as raw_json "{}" and the next call within max_age_days
+        returned it as a fresh cache hit instead of retrying."""
+        db = str(tmp_path / "fund.db")
+        store = HistoricalStore(db_path=db)
+        empty = _make_mock_provider(raw={})
+        assert store.get_fundamentals_raw("AAPL", provider=empty) == {}
+
+        good = _make_mock_provider(raw={"trailingPE": 25.0, "sector": "Technology"})
+        result = store.get_fundamentals_raw("AAPL", max_age_days=1, provider=good)
+        good.get_fundamentals.assert_called_once_with("AAPL")
+        assert result.get("sector") == "Technology"
+
+    def test_previously_cached_empty_row_is_a_miss(self, tmp_path):
+        """A fresh row already holding raw_json "{}" (written before the fix)
+        must fall through to the live fetch, not be served as data."""
+        import sqlite3 as _sqlite3
+
+        db = str(tmp_path / "fund.db")
+        store = HistoricalStore(db_path=db)
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        with _sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO fundamentals_history "
+                "(symbol, as_of, raw_json, source, fetched_at) VALUES (?, ?, ?, ?, ?)",
+                ("AAPL", today, "{}", "yfinance", datetime.now(timezone.utc).isoformat()),
+            )
+            conn.commit()
+        good = _make_mock_provider(raw={"trailingPE": 25.0, "sector": "Technology"})
+        result = store.get_fundamentals_raw("AAPL", max_age_days=1, provider=good)
+        good.get_fundamentals.assert_called_once_with("AAPL")
+        assert result.get("sector") == "Technology"
+
     def test_stale_row_refetches(self, tmp_path):
         """A row older than max_age_days triggers a live refetch."""
         import sqlite3 as _sqlite3
