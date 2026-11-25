@@ -76,6 +76,10 @@ def _mnfe(name: str) -> str:
 
 # Hook tunables an operator may have exported: they would silently change what the scenarios below measure.
 _HOOK_TUNABLES = ("STOCKPY_HOOK_", "STOCKPY_VERIFY_", "STOCKPY_STOP_", "STOCKPY_EDIT_")
+# Interpreter-probe limits for scenarios that are not about probing (see World.env). They are under the
+# 180 s subprocess timeout of _run, so a real hang still fails the test instead of stalling it.
+_TEST_PROBE_TIMEOUT = "60"
+_TEST_PROBE_BUDGET = "90"
 
 
 def _clean_env(extra=None):
@@ -215,6 +219,14 @@ class World:
             "PATH": f"{self.shim}{os.pathsep}{os.environ['PATH']}",
             "STOCKPY_VERIFY_CACHE_DIR": str(self.cache),
             "TMPDIR": str(self.tmpdir),
+            # Generous interpreter-probe limits (production defaults: 10 s each, 15 s total). The probe imports
+            # pytest + pydantic_settings with the real interpreter, and under a full `-n auto` suite on a
+            # small machine that cold import can exceed 10 s: the probe then times out, the hook reports
+            # "hook skipped", runs no tests, and caches the interpreter as bad for 120 s (so later tests in
+            # this module skip too). Tests that exercise probe bounding set their own values via env_extra,
+            # which is applied after this and wins.
+            "STOCKPY_VERIFY_PROBE_TIMEOUT": _TEST_PROBE_TIMEOUT,
+            "STOCKPY_VERIFY_PROBE_BUDGET": _TEST_PROBE_BUDGET,
         }
         extra.update(self.env_extra)
         return _clean_env(extra)
@@ -728,6 +740,17 @@ def test_total_interpreter_probing_is_bounded(world):
     assert proc.returncode == 0 and proc.stdout == "" and "hook skipped" in proc.stderr
     assert len(world.probes()) <= 3, world.probes()
     assert elapsed < 12, f"probing took {elapsed:.1f}s with a 2s probe budget"
+
+
+def test_world_env_gives_scenarios_generous_probe_limits_that_env_extra_overrides(world):
+    """A cold probe slower than the 10 s production default (seen under a full `-n auto` suite on 4 cores)
+    made the hook skip, so `world.calls()` came back empty in unrelated tests. Scenarios get generous probe
+    limits by default; the probe-bounding tests above still set their own."""
+    env = world.env()
+    assert int(env["STOCKPY_VERIFY_PROBE_TIMEOUT"]) >= 60 and int(env["STOCKPY_VERIFY_PROBE_BUDGET"]) >= 90
+    world.env_extra.update(STOCKPY_VERIFY_PROBE_TIMEOUT="1", STOCKPY_VERIFY_PROBE_BUDGET="2")
+    env = world.env()
+    assert (env["STOCKPY_VERIFY_PROBE_TIMEOUT"], env["STOCKPY_VERIFY_PROBE_BUDGET"]) == ("1", "2")
 
 
 # ---------------------------------------------------------------------------------------------------
