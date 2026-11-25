@@ -295,6 +295,29 @@ def _score_unavailable_line(name: str, score: Any, weight: Any) -> str:
     )
 
 
+def _regime_gate(module: Any, name: str, macro: Any) -> Tuple[bool, Optional[str]]:
+    """``(is_active, failure_line)`` for one module's ``is_active_in_regime``.
+
+    A gate that RAISES leaves the module out for this call, the same as an
+    inactive module (no score, no meta-label input, no explanation lines),
+    logged at WARNING and reported in a warning line -- the per-module
+    isolation #1431 gave ``run_pre_compute`` / ``compute_all*``. It never
+    crashes aggregation (CONSTRAINT #6). Only the coverage floor keeps such
+    a module's core group applicable (``_core_groups_applicable``), so a
+    broken gate never drops the floor either.
+    """
+    try:
+        return bool(module.is_active_in_regime(macro)), None
+    except Exception as exc:  # noqa: BLE001 -- a broken gate must not crash scoring
+        logger.warning(
+            "SignalAggregator: %s.is_active_in_regime raised %s: %s; module left out.",
+            name, type(exc).__name__, exc,
+        )
+        return False, (
+            f"{name}: regime gate failed ({type(exc).__name__}); module left out of the aggregate"
+        )
+
+
 def _meta_unavailable_line(name: str, value: Any) -> str:
     return (
         f"{name}: meta-label probability unavailable ({_fmt_value(value)}); "
@@ -644,7 +667,10 @@ class SignalAggregator:
                 continue
 
             module = self.registry.get(name)
-            if not module.is_active_in_regime(context.macro):
+            is_active, gate_failure = _regime_gate(module, name, context.macro)
+            if not is_active:
+                if gate_failure:
+                    warnings.append(gate_failure)
                 continue
 
             # Tier 2.1: use regime-resolved weight (may differ from self.weights[name])
@@ -844,7 +870,11 @@ class SignalAggregator:
             # stay conditional on the module passing both gates.
             is_disabled = name in settings.DISABLED_SIGNAL_MODULES
             module = self.registry.get(name)
-            is_regime_active = module.is_active_in_regime(context.macro)
+            if is_disabled:
+                # Disabled first, as in aggregate(): its gate is never called.
+                is_regime_active, gate_failure = True, None
+            else:
+                is_regime_active, gate_failure = _regime_gate(module, name, context.macro)
             gated = is_disabled or not is_regime_active
 
             # `df_out['meta_label_proba']` already carries the SignalOutput
@@ -948,6 +978,8 @@ class SignalAggregator:
                 # only parses `output.explanation` after its own gating
                 # `continue`.
                 if gated:
+                    if gate_failure:
+                        warnings_map[ticker].append(gate_failure)
                     continue
 
                 # Same order as aggregate(): the guard's own lines first,
