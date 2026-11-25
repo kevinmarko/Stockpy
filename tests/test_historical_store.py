@@ -1200,6 +1200,35 @@ class TestMacroHistory:
         # DataEngine must NOT be called on the second call
         de_second.fetch_macro_history.assert_not_called()
 
+    def test_readonly_store_never_tops_up(self, tmp_path):
+        """Regression (bug sweep 2026-11, data layer, F3): a read-only store
+        (the Data API's GET /data/macro/history) ran DataEngine.fetch_macro_history()
+        -- every configured FRED series, full history -- whenever the requested
+        series was stale OR had no rows at all (any unknown ?series=), on every
+        request. The upsert can never write on a read-only engine and the re-read
+        returns the same cache, so each fetch was discarded. Read-only reads must
+        serve the cache without touching FRED, and serve exactly what is cached."""
+        import sqlite3 as _sqlite3
+
+        db = str(tmp_path / "macro.db")
+        macro_df = _make_macro_df(30)
+        HistoricalStore(db_path=db).get_macro("VIXCLS", data_engine=_make_mock_data_engine(macro_df))
+        # Age the cache past MACRO_REFRESH_HOURS so a write-mode store would top up.
+        stale = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+        with _sqlite3.connect(db) as conn:
+            conn.execute("UPDATE macro_history SET fetched_at=?", (stale,))
+            conn.commit()
+
+        ro = HistoricalStore(db_path=db, readonly=True)
+        de = _make_mock_data_engine(macro_df)
+        for _ in range(3):
+            assert ro.get_macro("NOTASERIES", data_engine=de).empty
+        vix = ro.get_macro("VIXCLS", data_engine=de)
+
+        de.fetch_macro_history.assert_not_called()
+        assert len(vix) == 30
+        assert vix.iloc[-1] == pytest.approx(macro_df["VIXCLS"].iloc[-1])
+
     def test_macro_total_failure_empty_series(self, tmp_path):
         """DB error + DataEngine error → empty Series, no raise (CONSTRAINT #6)."""
         db = str(tmp_path / "macro.db")
