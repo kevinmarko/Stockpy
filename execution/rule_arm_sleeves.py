@@ -704,7 +704,17 @@ def _realized_since(store: Any, sids: Sequence[str], since: datetime) -> Dict[st
                         or_(PaperClosedTrade.entry_ts.is_(None), PaperClosedTrade.entry_ts >= naive))
                 .group_by(PaperClosedTrade.strategy_id)
                 .all())
-    return {str(sid): {"realized_pnl": float(pnl or 0.0)} for sid, pnl in rows if sid}
+    out = {str(sid): {"realized_pnl": float(pnl or 0.0)} for sid, pnl in rows if sid}
+    # Paper dividend income (corporate actions) with an ex-date on/after the
+    # start counts toward the re-based arm's equity, like its trades.
+    income_fn = getattr(store, "corporate_action_income_by_strategy", None)
+    if callable(income_fn):
+        from zoneinfo import ZoneInfo
+
+        since_et = since.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+        for sid, income in (income_fn(ids, since_ex_date=since_et) or {}).items():
+            out.setdefault(str(sid), {"realized_pnl": 0.0})["realized_pnl"] += float(income)
+    return out
 
 
 def _read_cycle_state(store: Any, sids: Sequence[str], held_sids: Sequence[str],

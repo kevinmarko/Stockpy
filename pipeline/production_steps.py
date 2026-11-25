@@ -5225,7 +5225,7 @@ class AgenticQueueStep(PipelineStep):
 
 
 class PaperCorporateActionsStep(PipelineStep):
-    """Applies stock splits (and, from part 2, cash dividends) to the paper
+    """Applies stock splits and cash dividends to the paper
     ledger (``execution/paper_corporate_actions.py``), right after
     ``AsyncDataFetchStep``: the first point the cycle knows whether its data is
     synthetic, and before any step marks or trades the paper account.
@@ -5259,10 +5259,13 @@ class PaperCorporateActionsStep(PipelineStep):
             return
         ctx.context_extras["paper_corporate_actions"] = report.to_dict()
         applied = [s for s in report.splits if s.get("status") == "applied"]
-        if applied or report.fetch_failed:
+        booked = [d for d in report.dividends if d.get("status") == "applied"]
+        if applied or booked or report.payments or report.fetch_failed:
             telemetry.info(
-                "Paper corporate actions (%s): %d split(s) applied, %d fetch failure(s).",
-                report.session_date, len(applied), len(report.fetch_failed),
+                "Paper corporate actions (%s): %d split(s) applied, %d dividend(s) booked, "
+                "%d dividend payment(s), %d fetch failure(s).",
+                report.session_date, len(applied), len(booked), len(report.payments),
+                len(report.fetch_failed),
             )
 
 

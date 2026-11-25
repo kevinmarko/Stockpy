@@ -25,7 +25,18 @@ from data.paper_account_store import (
     PaperPosition,
 )
 from db_config import session_scope
-from execution.paper_corporate_actions import parse_splits, run_paper_corporate_actions
+from execution.paper_corporate_actions import (
+    parse_dividends,
+    parse_splits,
+    run_paper_corporate_actions as _run_ca,
+)
+
+
+def run_paper_corporate_actions(store, **kw):
+    """The runner with no dividend history unless a test passes one."""
+    kw.setdefault("fetch_dividends", lambda s: [])
+    kw.setdefault("fetch_splits", lambda s: [])
+    return _run_ca(store, **kw)
 
 ENTRY = datetime(2026, 1, 5, 15, 0)          # naive UTC, a Monday regular session
 EX = "2026-03-02"                            # ex-date after ENTRY
@@ -363,3 +374,284 @@ class TestSplitSideState:
             assert s.query(PaperOrder).count() == n_orders
             assert s.query(PaperClosedTrade).count() == 0
         assert store.get_account().cash == cash
+
+
+# ---------------------------------------------------------------------------
+# Part 2: cash dividends
+# ---------------------------------------------------------------------------
+def _divs_payload(symbol="X", ex=EX, amount=1.0, pay="2026-03-20", adj=None):
+    row = {"symbol": symbol, "date": ex, "recordDate": ex, "paymentDate": pay,
+           "declarationDate": "2026-02-10", "dividend": amount,
+           "adjDividend": amount if adj is None else adj, "frequency": "Quarterly"}
+    if pay is None:
+        row.pop("paymentDate")
+    return [row]
+
+
+def _effects(store):
+    with session_scope(store.Session) as s:
+        return [(e.strategy_id, e.status, e.eligible_qty, e.amount, e.pay_date, e.reason)
+                for e in s.query(PaperCorporateActionEffect).order_by(PaperCorporateActionEffect.id)]
+
+
+class TestDividendLongShort:
+    def test_long_accrues_on_ex_date_and_is_paid_on_pay_date(self, monkeypatch):
+        """The audit's case: 100 sh at $100, $1.00 dividend, ex-date mark $99."""
+        store = _store()
+        _open(store, qty=100.0, price=100.0)
+        before = _equity_at(store, monkeypatch, 100.0)
+        r = run_paper_corporate_actions(store, now=NOW_EX, fetch_dividends=lambda s: _divs_payload())
+        assert [d["status"] for d in r.dividends] == ["applied"] and r.payments == []
+        acct_cash = store.get_account().cash
+        # Ex-date: mark drops by the dividend, the receivable keeps equity whole.
+        assert _equity_at(store, monkeypatch, 99.0) == pytest.approx(before)
+        assert store.get_account().cash == acct_cash
+        assert store.get_account().buying_power == pytest.approx(acct_cash)   # not spendable yet
+        # Pay date: cash moves, equity unchanged.
+        r2 = run_paper_corporate_actions(store, now=datetime(2026, 3, 20, 14, tzinfo=timezone.utc),
+                                         fetch_dividends=lambda s: _divs_payload())
+        assert [p["amount"] for p in r2.payments] == [pytest.approx(100.0)]
+        assert store.get_account().cash == pytest.approx(acct_cash + 100.0)
+        assert _equity_at(store, monkeypatch, 99.0) == pytest.approx(before)
+
+    def test_short_owes_the_dividend(self, monkeypatch):
+        store = _store()
+        _open(store, qty=100.0, price=100.0, sid="fwd/x", short=True)
+        before = _equity_at(store, monkeypatch, 100.0)
+        run_paper_corporate_actions(store, now=NOW_EX, fetch_dividends=lambda s: _divs_payload(pay=None))
+        assert _effects(store) == [("fwd/x", "paid", pytest.approx(-100.0), pytest.approx(-100.0),
+                                    EX, None)]
+        # The short gains $100 on the mark and pays $100: equity unchanged.
+        assert _equity_at(store, monkeypatch, 99.0) == pytest.approx(before)
+
+    def test_no_pay_date_pays_on_ex_date(self):
+        store = _store()
+        _open(store)
+        cash = store.get_account().cash
+        r = run_paper_corporate_actions(store, now=NOW_EX, fetch_dividends=lambda s: _divs_payload(pay=None))
+        assert r.dividends[0]["pay_date"] == EX
+        assert store.get_account().cash == pytest.approx(cash + 100.0)
+        assert store.get_corporate_actions()[0]["pay_date_source"] == "ex_date_fallback"
+
+    def test_position_bought_on_ex_date_not_entitled(self):
+        store = _store()
+        _open(store, when=PaperAccountStore.ex_date_start_utc(EX))
+        r = store.accrue_dividend("X", EX, 1.0, "2026-03-20")
+        assert r["accrued"] == [] and _effects(store) == []
+
+    def test_raw_dividend_used_not_adjusted(self):
+        events, err = parse_dividends("X", _divs_payload(amount=0.04, adj=0.004))
+        assert err is None and events[0].amount_per_share == 0.04
+        assert parse_dividends("X", [{"symbol": "X", "date": EX, "adjDividend": 1.0}]) == ([], None)
+
+
+class TestDividendQtyAtPriorClose:
+    def test_fills_after_ex_date_walked_back(self):
+        """FMP was down on the ex-date; the position added 50 sh the day
+        after; the catch-up still pays on the 100 held at the prior close."""
+        store = _store()
+        _open(store, qty=100.0, price=100.0)
+        assert store.apply_fill("add", "X", "buy", 50.0, 99.0, 0.0, strategy_id="main_pipeline")
+        with session_scope(store.Session) as s:
+            s.query(PaperOrder).filter_by(client_order_id="add").update({"timestamp": datetime(2026, 3, 3, 15)})
+        r = store.accrue_dividend("X", EX, 1.0, "2026-03-20")
+        assert r["accrued"][0]["eligible_qty"] == pytest.approx(100.0)
+        assert r["accrued"][0]["amount"] == pytest.approx(100.0)
+
+    def test_split_after_dividend_walked_back(self):
+        """Dividend ex 2026-02-02 (raw $1.00 on the old shares), then a 4:1
+        split ex 2026-03-02 applied first: 400 sh today, 100 at the prior close."""
+        store = _store()
+        _open(store, qty=100.0, price=100.0)
+        store.apply_split("X", EX, 4, 1)
+        r = store.accrue_dividend("X", "2026-02-02", 1.0, "2026-02-20")
+        assert r["accrued"][0]["eligible_qty"] == pytest.approx(100.0)
+        assert r["accrued"][0]["amount"] == pytest.approx(100.0)
+
+    def test_runner_applies_split_before_dividend_catch_up(self):
+        store = _store()
+        _open(store, qty=100.0, price=100.0)
+        r = run_paper_corporate_actions(
+            store, now=datetime(2026, 3, 5, 14, tzinfo=timezone.utc),
+            fetch_splits=lambda s: _splits_payload(),
+            fetch_dividends=lambda s: _divs_payload(ex="2026-02-02", pay="2026-02-20", amount=1.0)
+            + _divs_payload(ex="2026-03-03", pay="2026-03-25", amount=0.25),
+        )
+        amounts = sorted(d["accrued"][0]["amount"] for d in r.dividends)
+        assert amounts == [pytest.approx(100.0), pytest.approx(100.0)]   # 100 x $1, 400 x $0.25
+        assert [p["amount"] for p in r.payments] == [pytest.approx(100.0)]   # only Feb's pay date passed
+
+
+class TestDividendExactlyOnceAndAttribution:
+    def test_two_runs_and_restart_book_once(self):
+        store = _store()
+        _open(store)
+        cash = store.get_account().cash
+        payload = lambda s: _divs_payload(pay=None)  # noqa: E731
+        run_paper_corporate_actions(store, now=NOW_EX, fetch_dividends=payload)
+        run_paper_corporate_actions(store, now=NOW_EX, fetch_dividends=payload)
+        restarted = PaperAccountStore(db_url=str(store.engine.url))
+        run_paper_corporate_actions(restarted, now=datetime(2026, 3, 3, 14, tzinfo=timezone.utc),
+                                    fetch_dividends=payload)
+        assert restarted.accrue_dividend("X", EX, 1.0)["status"] == "already_applied"
+        assert restarted.pay_due_dividends("2026-12-31") == []
+        assert restarted.get_account().cash == pytest.approx(cash + 100.0)
+        assert len(_effects(store)) == 1
+
+    def test_income_attributed_to_holding_strategy(self):
+        store = _store()
+        _open(store, qty=100.0, sid="main_pipeline")
+        _open(store, qty=40.0, sid="module/momentum")
+        store.accrue_dividend("X", EX, 0.5, None)
+        store.pay_due_dividends(EX)
+        stats = store.closed_trade_stats_by_strategy(["main_pipeline", "module/momentum", "other"])
+        assert stats["main_pipeline"]["income_pnl"] == pytest.approx(50.0)
+        assert stats["module/momentum"]["income_pnl"] == pytest.approx(20.0)
+        assert stats["module/momentum"]["realized_pnl"] == pytest.approx(20.0)
+        assert stats["module/momentum"]["n"] == 0 and stats["module/momentum"]["wins"] == 0
+        assert "other" not in stats
+
+    def test_income_added_to_trade_realized(self):
+        store = _store()
+        _open(store, qty=100.0, sid="a")
+        store.accrue_dividend("X", EX, 1.0, None)
+        assert store.apply_fill("c", "X", "sell", 100.0, 101.0, 0.0, strategy_id="a")
+        st = store.closed_trade_stats_by_strategy(["a"])["a"]
+        assert st["trade_realized_pnl"] == pytest.approx(100.0)
+        assert st["income_pnl"] == pytest.approx(100.0)
+        assert st["realized_pnl"] == pytest.approx(200.0)
+        assert st["n"] == 1
+
+    def test_dividend_is_not_a_trade(self):
+        from transactions_store import TransactionsStore
+
+        store = _store()
+        _open(store)
+        with session_scope(store.Session) as s:
+            n_orders = s.query(PaperOrder).count()
+        store.accrue_dividend("X", EX, 1.0, None)
+        store.pay_due_dividends(EX)
+        with session_scope(store.Session) as s:
+            assert s.query(PaperOrder).count() == n_orders
+            assert s.query(PaperClosedTrade).count() == 0
+        assert store.count_closed_trades("main_pipeline") == 0
+        ts = TransactionsStore(db_url=str(store.engine.url))
+        with store.engine.connect() as c:
+            has_trades = store._has_table("trades")
+            n = c.execute(text("SELECT COUNT(*) FROM trades")).scalar() if has_trades else 0
+        assert n == 0 and ts is not None
+
+    def test_fmp_dividends_unavailable_applies_nothing_and_retries(self):
+        from data.fmp_client import FMPUnavailable
+
+        store = _store()
+        _open(store)
+        cash = store.get_account().cash
+
+        def down(sym):
+            raise FMPUnavailable("503")
+
+        r = run_paper_corporate_actions(store, now=NOW_EX, fetch_dividends=down)
+        assert "dividend:X" in r.fetch_failed and r.dividends == []
+        assert store.get_account().cash == cash
+        assert store.corporate_action_checked_symbols("2026-03-02", "dividend") == set()
+        assert store.corporate_action_checked_symbols("2026-03-02", "split") == {"X"}
+        r2 = run_paper_corporate_actions(store, now=NOW_EX, fetch_dividends=lambda s: _divs_payload(pay=None))
+        assert [d["status"] for d in r2.dividends] == ["applied"]
+
+    def test_split_fetch_failure_holds_back_dividends(self):
+        store = _store()
+        _open(store)
+
+        def down(sym):
+            raise RuntimeError("boom")
+
+        r = run_paper_corporate_actions(store, now=NOW_EX, fetch_splits=down,
+                                        fetch_dividends=lambda s: pytest.fail("fetched dividends"))
+        assert r.dividends == []
+
+    def test_paid_after_position_closed(self):
+        store = _store()
+        _open(store)
+        store.accrue_dividend("X", EX, 1.0, "2026-03-20")
+        assert store.apply_fill("c", "X", "sell", 100.0, 99.0, 0.0, strategy_id="main_pipeline")
+        cash = store.get_account().cash
+        r = run_paper_corporate_actions(store, now=datetime(2026, 3, 20, 14, tzinfo=timezone.utc))
+        assert r.reason == "no_open_stock_positions"
+        assert store.get_account().cash == pytest.approx(cash + 100.0)
+
+
+class TestPipelineStep:
+    def _ctx(self, synthetic=False, force=False):
+        from pipeline.context import RunContext
+
+        ctx = RunContext(
+            force_account=force, started_at=datetime.now(), watchlist_file="watchlist.txt",
+            fetch_account_snapshot_fn=lambda *a, **k: None, build_macro_dto_fn=lambda: None,
+            get_provider_fn=lambda: None, fetch_bars_fn=lambda *a: {},
+            build_context_extras_fn=lambda *a: {}, advisory_evaluate_fn=lambda *a, **k: None,
+        )
+        ctx.context_extras["data_is_synthetic"] = synthetic
+        return ctx
+
+    @pytest.mark.parametrize("synthetic,force", [(True, False), (False, True)])
+    def test_skips_synthetic_and_dry_run(self, monkeypatch, synthetic, force):
+        import asyncio
+
+        from pipeline.production_steps import PaperCorporateActionsStep
+
+        monkeypatch.setattr("execution.paper_corporate_actions.run_paper_corporate_actions",
+                            lambda *a, **k: pytest.fail("ran"))
+        ctx = self._ctx(synthetic=synthetic, force=force)
+        asyncio.run(PaperCorporateActionsStep().run(ctx))
+        assert "paper_corporate_actions" not in ctx.context_extras
+
+    def test_runs_and_never_raises(self, monkeypatch):
+        import asyncio
+
+        from pipeline.production_steps import PaperCorporateActionsStep
+
+        def boom(*a, **k):
+            raise RuntimeError("db locked")
+
+        monkeypatch.setattr("execution.paper_corporate_actions.run_paper_corporate_actions", boom)
+        ctx = self._ctx()
+        asyncio.run(PaperCorporateActionsStep().run(ctx))   # logged, not raised
+        assert "paper_corporate_actions" not in ctx.context_extras
+
+    def test_disabled_setting(self, monkeypatch):
+        import asyncio
+
+        from pipeline.production_steps import PaperCorporateActionsStep
+
+        monkeypatch.setattr("settings.settings.PAPER_CORPORATE_ACTIONS_ENABLED", False)
+        monkeypatch.setattr("execution.paper_corporate_actions.run_paper_corporate_actions",
+                            lambda *a, **k: pytest.fail("ran"))
+        asyncio.run(PaperCorporateActionsStep().run(self._ctx()))
+
+    def test_step_runs_before_any_paper_mark_or_order(self):
+        import inspect as _inspect
+
+        import main_orchestrator
+
+        src = _inspect.getsource(main_orchestrator)
+        i_fetch = src.index("            AsyncDataFetchStep(),\n            PaperCorporateActionsStep(),")
+        assert i_fetch < src.index("            RunPipelineStep(),\n            AdvisoryOverlayStep(),")
+
+    def test_runs_with_should_persist_and_records_report(self, monkeypatch):
+        import asyncio
+
+        from execution.paper_corporate_actions import CorporateActionsReport
+        from pipeline.production_steps import PaperCorporateActionsStep
+
+        seen = {}
+
+        def fake(store, *, may_persist):
+            seen["may_persist"] = may_persist()
+            return CorporateActionsReport(ran=True, session_date="2026-03-02")
+
+        monkeypatch.setattr("execution.paper_corporate_actions.run_paper_corporate_actions", fake)
+        ctx = self._ctx()
+        asyncio.run(PaperCorporateActionsStep().run(ctx))
+        assert seen == {"may_persist": True}
+        assert ctx.context_extras["paper_corporate_actions"]["ran"] is True
