@@ -379,3 +379,32 @@ on one bar series, with a re-score tool) once that lands.
     kept with the frozen file.
   - A group still needs its 12-month paper edge read before any adoption,
     so the Holm result is an input to that read, not an adoption by itself.
+- 2026-11-25, last note of the day (operator, confirmed directly after
+  conflicting figures reached different sessions; this note supersedes the
+  cash figures in the note just above, nothing else; still before any lab
+  backtest read existed).
+
+  **1. Per-arm cash: $500, for every lab arm (L1 to L8 and both shared
+  controls).** "Lab trades at real scale": this replaces rule 2's $5,000 per
+  arm for every group, the original four included. It is recorded before any
+  of their data was read, so no registered comparison is affected except in
+  scale.
+  - Consequence to check in phase 2, before any arm trades:
+    `lab/control/equal_weight` holds the whole 500-name universe, about $1 a
+    name at $500, and `lab/control/random` about $5 for each of its 100 names.
+    The paper broker must fill fractional shares at that size, and
+    `TieredCostModel` costs must be charged on these small fills without a
+    per-order minimum distorting the comparison. If either fails, phase 2
+    reports it and the operator decides before 2027-01-04 (for example a
+    larger control only).
+  - Every arm still compares against its control at the same $500 scale, so
+    d_t is unaffected by the change except through costs.
+
+  **2. Lab ledger: $500,000** (`PAPER_LAB_STARTING_CASH`), separate from the
+  main $1M paper account. At $500 per arm, the 15 possible paper arms commit
+  $7,500. The rest is unassigned. Giving any arm more cash, or adding arms,
+  still needs its own dated note first.
+
+  **3. The guard: both parts stay in force**, (A) Holm with m fixed at 8 and
+  (B) beat the L9 lottery's 90th percentile, exactly as in the note above.
+  A draft that recorded only (A) (PR #1465) was closed unmerged.
