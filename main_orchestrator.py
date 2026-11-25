@@ -3109,6 +3109,7 @@ def _write_state_snapshot(
     hmm_data_as_of: Optional[str] = None,
     signal_weights_used: Optional[dict] = None,
     dynamic_signal_weights: Optional[dict] = None,
+    paper_corporate_actions: Optional[dict] = None,
 ) -> None:
     """Persist a JSON state snapshot to OUTPUT_DIR/state_snapshot.json.
 
@@ -3514,6 +3515,14 @@ def _write_state_snapshot(
             # null in mode off or when the step did not run.
             "dynamic_signal_weights": (
                 dynamic_signal_weights if isinstance(dynamic_signal_weights, dict) else None
+            ),
+            # This cycle's paper splits/dividends step (execution/
+            # paper_corporate_actions.py::snapshot_summary): counts, FMP/symbol
+            # failures (retried next cycle), positions with no entry_ts, and the
+            # ledger's outstanding operator items. null when the step did not
+            # run this cycle (never a fabricated "all clear").
+            "paper_corporate_actions": (
+                paper_corporate_actions if isinstance(paper_corporate_actions, dict) else None
             ),
             "signals": signals,
         }

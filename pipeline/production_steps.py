@@ -5260,13 +5260,18 @@ class PaperCorporateActionsStep(PipelineStep):
         ctx.context_extras["paper_corporate_actions"] = report.to_dict()
         applied = [s for s in report.splits if s.get("status") == "applied"]
         booked = [d for d in report.dividends if d.get("status") == "applied"]
-        if applied or booked or report.payments or report.fetch_failed:
+        if applied or booked or report.payments or report.fetch_failed or report.new_attention:
             telemetry.info(
                 "Paper corporate actions (%s): %d split(s) applied, %d dividend(s) booked, "
-                "%d dividend payment(s), %d fetch failure(s).",
+                "%d dividend payment(s), %d fetch/symbol failure(s) (retried next cycle), "
+                "%d new item(s) needing review.",
                 report.session_date, len(applied), len(booked), len(report.payments),
-                len(report.fetch_failed),
+                len(report.fetch_failed), len(report.new_attention),
             )
+        if report.attention:
+            telemetry.warning(
+                "Paper corporate actions: %d ledger item(s) need operator review (see "
+                "state_snapshot.json paper_corporate_actions.attention).", len(report.attention))
 
 
 class BrokerExecutionStep(PipelineStep):
@@ -5768,6 +5773,13 @@ class StateSnapshotStep(PipelineStep):
         # used this cycle, so off/shadow snapshots stay byte-identical.
         if ctx.context_extras.get(MODE_USED_KEY) == "primary":
             snapshot_kwargs["recommendations"] = list(ctx.recommendations or [])
+        # PaperCorporateActionsStep's summary (only to a writer that names the
+        # parameter; a stand-in keeps its call shape).
+        if _accepts_kwarg(_write_state_snapshot, "paper_corporate_actions"):
+            from execution.paper_corporate_actions import snapshot_summary
+
+            snapshot_kwargs["paper_corporate_actions"] = snapshot_summary(
+                ctx.context_extras.get("paper_corporate_actions"))
         # Re-checked right before the write (pipeline/cycle_abandon.py): the
         # cycle may have been abandoned while this step was building the payload.
         if is_cycle_abandoned(ctx):

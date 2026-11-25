@@ -2660,6 +2660,87 @@ class PaperAccountStore:
             out.append((ts, sign * qf))
         return out
 
+    def _rebase_split_through_fills(self, session, pos: "PaperPosition", ex_start: datetime,
+                                    ratio: float) -> Optional[Tuple[float, float, int]]:
+        """``(qty, avg, reductions)`` for a position that traded after a split
+        it had not been adjusted for; None when it cannot be rebuilt exactly.
+
+        Average-cost bookkeeping is invertible: an add moves total cost
+        ``C = qty x avg`` by ``fill qty x fill price``; a reduction scales it
+        by ``qty_after / qty_before`` and leaves avg alone. So today's
+        ``(qty, C)`` is walked back through the later FILLED orders (and any
+        later split already applied) to the prior close, the split is applied
+        there (``qty x ratio``, ``C`` unchanged), and the same events are
+        replayed forward. ``reductions`` counts post-ex fills that closed
+        shares: their closed trades were booked on the old basis and are
+        reported, never rewritten."""
+        sym, sid = str(pos.symbol), pos.strategy_id
+        rows = (
+            session.query(PaperOrder.timestamp, PaperOrder.side, PaperOrder.filled_qty,
+                          PaperOrder.filled_avg_price)
+            .filter(PaperOrder.symbol == sym, PaperOrder.strategy_id == sid,
+                    PaperOrder.status == OrderStatus.FILLED.value,
+                    PaperOrder.timestamp >= ex_start)
+            .all()
+        )
+        events: List[Tuple[datetime, int, str, float, float]] = []
+        for ts, side, q, px in rows:
+            qf, pf = _positive_finite(q), _positive_finite(px)
+            if qf is None or pf is None:
+                return None  # a fill without a real qty/price: cannot rebuild
+            sign = 1.0 if str(side or "").lower().strip() == "buy" else -1.0
+            events.append((ts, 1, "fill", sign * qf, pf))
+        for sx, r in (
+            session.query(PaperCorporateAction.ex_date, PaperCorporateAction.ratio)
+            .join(PaperCorporateActionEffect,
+                  (PaperCorporateActionEffect.symbol == PaperCorporateAction.symbol)
+                  & (PaperCorporateActionEffect.ex_date == PaperCorporateAction.ex_date)
+                  & (PaperCorporateActionEffect.action_type == PaperCorporateAction.action_type))
+            .filter(PaperCorporateAction.symbol == sym,
+                    PaperCorporateAction.action_type == CORPORATE_ACTION_SPLIT,
+                    PaperCorporateActionEffect.strategy_id == sid,
+                    PaperCorporateActionEffect.status == CA_EFFECT_APPLIED)
+            .all()
+        ):
+            s_start, rf = self.ex_date_start_utc(sx), _positive_finite(r)
+            if s_start > ex_start and rf is not None:
+                events.append((s_start, 0, "split", rf, 0.0))
+        events.sort(key=lambda e: (e[0], e[1]))
+        q, c = float(pos.qty), float(pos.qty) * float(pos.avg_entry_price)
+        for _ts, _o, kind, a, px in reversed(events):  # walk back to the prior close
+            if kind == "split":
+                q /= a
+                continue
+            q_before = q - a
+            if abs(q_before) < _QTY_EPSILON or abs(q) < _QTY_EPSILON:
+                return None
+            if (a > 0) == (q_before > 0):   # an add
+                c -= a * px
+            else:                             # a reduction
+                c *= q_before / q
+            q = q_before
+        if abs(q) < _QTY_EPSILON or (q > 0) != (float(pos.qty) > 0):
+            return None
+        q *= ratio                            # the split, at the prior close
+        reductions = 0
+        for _ts, _o, kind, a, px in events:   # replay forward on the new basis
+            if kind == "split":
+                q *= a
+                continue
+            q_after = q + a
+            if abs(q_after) < _QTY_EPSILON or (q_after > 0) != (q > 0):
+                return None
+            if (a > 0) == (q > 0):
+                c += a * px
+            else:
+                c *= q_after / q
+                reductions += 1
+            q = q_after
+        avg = c / q
+        if not (math.isfinite(q) and math.isfinite(avg) and avg > 0) or (q > 0) != (float(pos.qty) > 0):
+            return None
+        return q, avg, reductions
+
     @staticmethod
     def _adjust_entry_snapshot_for_split(session, snapshot_id: Optional[str], ratio: float,
                                          symbol: str, ex_date: str) -> bool:
@@ -2801,10 +2882,16 @@ class PaperAccountStore:
                     if pos.entry_ts is not None and pos.entry_ts >= ex_start:
                         continue  # opened on/after the ex-date: already post-split
                     reason = None
+                    rebased = None
                     if pos.entry_ts is None:
                         reason = "entry_ts_unknown"
                     elif self._filled_after(session, sym, pos.strategy_id, ex_start):
-                        reason = "fills_after_ex_date"
+                        # The split was listed (or applied) late and the
+                        # position traded since: rebuild the basis exactly
+                        # from the fills instead of leaving a -75% mark.
+                        rebased = self._rebase_split_through_fills(session, pos, ex_start, ratio)
+                        if rebased is None:
+                            reason = "fills_after_ex_date_unreconstructable"
                     if reason is not None:
                         session.add(PaperCorporateActionEffect(status=CA_EFFECT_SKIPPED, reason=reason, **base))
                         out["skipped"].append({"strategy_id": pos.strategy_id, "reason": reason})
@@ -2815,17 +2902,35 @@ class PaperAccountStore:
                             sym, ex, ratio, pos.strategy_id, sym, reason,
                         )
                         continue
-                    pos.qty = float(pos.qty) * ratio
-                    pos.avg_entry_price = float(pos.avg_entry_price) / ratio
+                    note = None
+                    if rebased is None:
+                        pos.qty = float(pos.qty) * ratio
+                        pos.avg_entry_price = float(pos.avg_entry_price) / ratio
+                    else:
+                        pos.qty, pos.avg_entry_price, n_reductions = rebased
+                        note = "rebased_through_post_ex_fills"
+                        if n_reductions:
+                            # Closes booked after the ex-date used the old
+                            # basis; the closed-trade ledger is never rewritten.
+                            note += f";closed_trades_after_ex_on_old_basis={n_reductions}"
+                            out.setdefault("distorted_closes", []).append(
+                                {"strategy_id": pos.strategy_id, "count": n_reductions})
+                            logger.error(
+                                "Paper split %s %s applied late to %s/%s: %d close(s) after the "
+                                "ex-date were booked on the pre-split basis and stay as booked "
+                                "(operator review; docs/known_issues/paper_corporate_actions_2026_11.md).",
+                                sym, ex, pos.strategy_id, sym, n_reductions,
+                            )
                     snap_changed = self._adjust_entry_snapshot_for_split(
                         session, pos.entry_snapshot_id, ratio, sym, ex)
+                    if not snap_changed:
+                        note = "no_entry_snapshot" if note is None else note + ";no_entry_snapshot"
                     session.add(PaperCorporateActionEffect(
                         status=CA_EFFECT_APPLIED, qty_after=float(pos.qty),
-                        avg_after=float(pos.avg_entry_price),
-                        reason=None if snap_changed else "no_entry_snapshot", **base))
+                        avg_after=float(pos.avg_entry_price), reason=note, **base))
                     out["applied"].append({"strategy_id": pos.strategy_id, "qty_before": base["qty_before"],
                                            "qty_after": float(pos.qty), "avg_before": base["avg_before"],
-                                           "avg_after": float(pos.avg_entry_price)})
+                                           "avg_after": float(pos.avg_entry_price), "note": note})
                 out["shadow_legs"] = self._adjust_shadow_legs_for_split(session, sym, ratio, ex_start)
                 event.positions_applied = len(out["applied"])
                 event.positions_skipped = len(out["skipped"])
@@ -3061,6 +3166,27 @@ class PaperAccountStore:
                 q = q.filter(PaperCorporateActionEffect.ex_date >= str(since_ex_date)[:10])
             rows = q.group_by(PaperCorporateActionEffect.strategy_id).all()
         return {str(sid): float(v or 0.0) for sid, v in rows if sid}
+
+    def corporate_action_attention(self, limit: int = 50) -> List[Dict[str, Any]]:
+        """Ledger rows the operator must look at, newest first: skipped
+        effects (position NOT adjusted / dividend NOT booked) and late splits
+        whose post-ex closes stay on the old basis. Read every cycle into the
+        state snapshot so they stay visible until fixed, not only in the log of
+        the cycle that found them. [] when the ledger does not exist."""
+        if not self._ca_effects_table_ready():
+            return []
+        with session_scope(self.Session) as session:
+            rows = (
+                session.query(PaperCorporateActionEffect)
+                .filter((PaperCorporateActionEffect.status == CA_EFFECT_SKIPPED)
+                        | (PaperCorporateActionEffect.reason.like("%closed_trades_after_ex_on_old_basis%")))
+                .order_by(PaperCorporateActionEffect.ex_date.desc(), PaperCorporateActionEffect.id.desc())
+                .limit(int(limit))
+                .all()
+            )
+            return [{"symbol": r.symbol, "ex_date": r.ex_date, "action_type": r.action_type,
+                     "strategy_id": r.strategy_id, "status": r.status, "reason": r.reason}
+                    for r in rows]
 
     def get_corporate_actions(self, limit: int = 100) -> List[Dict[str, Any]]:
         """Applied corporate actions, newest ex-date first, each with its

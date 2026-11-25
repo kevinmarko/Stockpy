@@ -184,16 +184,49 @@ class TestSplitEligibility:
         before = 100_000.0 - 0.0
         assert _equity_at(store, monkeypatch, 25.0) == pytest.approx(before)
 
-    def test_fills_after_ex_date_skipped_and_recorded(self):
+    def test_late_split_rebased_through_an_add_after_ex_date(self, monkeypatch):
+        """FMP listed the 4:1 late; the position bought 10 more at $25 after
+        the ex-date. Rebuilt exactly: 400 + 10 sh, cost 10,000 + 250."""
         store = _store()
         _open(store, qty=100.0, price=100.0)
         assert store.apply_fill("late", "X", "buy", 10.0, 25.0, 0.0, strategy_id="main_pipeline")
         res = store.apply_split("X", EX, 4, 1)
-        assert res["skipped"] == [{"strategy_id": "main_pipeline", "reason": "fills_after_ex_date"}]
-        assert _pos(store) == (110.0, pytest.approx((10_000 + 250) / 110))
+        assert res["skipped"] == [] and res["applied"][0]["note"].startswith("rebased_through_post_ex_fills")
+        qty, avg = _pos(store)
+        assert qty == pytest.approx(410.0) and avg == pytest.approx(10_250.0 / 410.0)
+        assert _equity_at(store, monkeypatch, 25.0) == pytest.approx(100_000.0)   # no fake loss
+
+    def test_late_split_with_close_after_ex_date_flagged_and_alerted(self, monkeypatch):
+        sent = []
+        monkeypatch.setattr("alerting.notify", lambda t, m, p="default": sent.append((t, m, p)) or True)
+        store = _store()
+        _open(store, qty=100.0, price=100.0)
+        # A sale of 40 post-split shares at $25 before the split was applied:
+        # booked on the $100 basis (the closed trade keeps that, flagged).
+        assert store.apply_fill("cut", "X", "sell", 40.0, 25.0, 0.0, strategy_id="main_pipeline")
+        r = run_paper_corporate_actions(store, now=NOW_EX, fetch_splits=lambda s: _splits_payload())
+        qty, avg = _pos(store)
+        assert qty == pytest.approx(360.0) and avg == pytest.approx(25.0)
+        assert r.splits[0]["distorted_closes"] == [{"strategy_id": "main_pipeline", "count": 1}]
+        assert r.attention and "closed_trades_after_ex_on_old_basis=1" in r.attention[0]["reason"]
+        assert len(sent) == 1 and "pre-split basis" in sent[0][1] and sent[0][2] == "high"
         with session_scope(store.Session) as s:
-            eff = s.query(PaperCorporateActionEffect).one()
-            assert eff.status == "skipped" and eff.reason == "fills_after_ex_date"
+            assert s.query(PaperClosedTrade).one().realized_pnl == pytest.approx(-3_000.0)  # not rewritten
+        # Visible every later cycle too, but alerted only once.
+        r2 = run_paper_corporate_actions(store, now=NOW_EX)
+        assert r2.attention == r.attention and len(sent) == 1
+
+    def test_late_split_unreconstructable_fill_is_skipped_loudly(self):
+        store = _store()
+        _open(store, qty=100.0, price=100.0)
+        assert store.apply_fill("late", "X", "buy", 10.0, 25.0, 0.0, strategy_id="main_pipeline")
+        with session_scope(store.Session) as s:
+            s.query(PaperOrder).filter_by(client_order_id="late").update({"filled_avg_price": None})
+        res = store.apply_split("X", EX, 4, 1)
+        assert res["skipped"] == [{"strategy_id": "main_pipeline",
+                                   "reason": "fills_after_ex_date_unreconstructable"}]
+        assert _pos(store)[0] == 110.0
+        assert store.corporate_action_attention()[0]["status"] == "skipped"
 
     def test_unknown_entry_ts_skipped(self):
         store = _store()
@@ -270,6 +303,29 @@ class TestRunnerGates:
         # No check marker was written, so the next cycle the same session refetches.
         r2 = run_paper_corporate_actions(store, now=NOW_EX, fetch_splits=lambda s: _splits_payload())
         assert [s["status"] for s in r2.splits] == ["applied"]
+
+    def test_one_symbol_failing_does_not_skip_the_rest(self, monkeypatch):
+        store = _store()
+        _open(store, symbol="AAA", coid="a")
+        _open(store, symbol="BBB", coid="b")
+        real = store.apply_split
+
+        def flaky(symbol, *a, **k):
+            if symbol == "AAA":
+                raise RuntimeError("database is locked")
+            return real(symbol, *a, **k)
+
+        monkeypatch.setattr(store, "apply_split", flaky)
+        r = run_paper_corporate_actions(store, now=NOW_EX,
+                                        fetch_splits=lambda s: _splits_payload(symbol=s))
+        assert r.fetch_failed == {"error:AAA": "RuntimeError: database is locked"}
+        assert [x["symbol"] for x in r.splits] == ["BBB"]
+        assert _pos(store, symbol="BBB") == (pytest.approx(400.0), pytest.approx(25.0))
+        assert store.corporate_action_checked_symbols("2026-03-02", "split") == {"BBB"}   # AAA retried
+        monkeypatch.setattr(store, "apply_split", real)
+        r2 = run_paper_corporate_actions(store, now=NOW_EX,
+                                         fetch_splits=lambda s: _splits_payload(symbol=s))
+        assert [x["symbol"] for x in r2.splits] == ["AAA"]
 
     def test_malformed_payload_is_a_failure_not_no_splits(self):
         store = _store()
@@ -686,3 +742,43 @@ class TestPipelineStep:
         asyncio.run(PaperCorporateActionsStep().run(ctx))
         assert seen == {"may_persist": True}
         assert ctx.context_extras["paper_corporate_actions"]["ran"] is True
+
+
+class TestSnapshotVisibility:
+    def test_summary_counts_failures_skips_and_attention(self):
+        from execution.paper_corporate_actions import snapshot_summary
+
+        store = _store()
+        _open(store, symbol="AAA", coid="a")
+        _open(store, symbol="BBB", coid="b", when=None)    # unknown entry_ts
+
+        def splits(sym):
+            if sym == "AAA":
+                raise RuntimeError("FMP 503")
+            return []
+
+        r = run_paper_corporate_actions(store, now=NOW_EX, fetch_splits=splits)
+        summary = snapshot_summary(r.to_dict())
+        assert summary["fetch_failed"] == {"split:AAA": "RuntimeError: FMP 503"}
+        assert summary["unknown_entry_ts"] == ["main_pipeline/BBB"]
+        assert summary["splits_applied"] == 0 and summary["attention"] == []
+        assert snapshot_summary(None) is None
+
+    def test_state_snapshot_carries_the_block(self, tmp_path, monkeypatch):
+        import json as _json
+
+        import pandas as pd
+
+        import main_orchestrator as mo
+        from settings import settings as _settings
+
+        monkeypatch.setattr(_settings, "OUTPUT_DIR", tmp_path)
+        monkeypatch.setattr(_settings, "DATABASE_URL", f"sqlite:///{tmp_path / 'r.db'}")
+        df = pd.DataFrame([{"Symbol": "AAPL", "Action Signal": "BUY", "Price": 1.0}])
+        block = {"session_date": "2026-03-02", "fetch_failed": {"split:X": "503"}, "attention": []}
+        mo._write_state_snapshot({}, df, ["AAPL"], paper_corporate_actions=block)
+        snap = _json.loads((tmp_path / "state_snapshot.json").read_text(encoding="utf-8"))
+        assert snap["paper_corporate_actions"] == block
+        mo._write_state_snapshot({}, df, ["AAPL"])
+        snap = _json.loads((tmp_path / "state_snapshot.json").read_text(encoding="utf-8"))
+        assert snap["paper_corporate_actions"] is None
