@@ -167,7 +167,7 @@ and false positives (a bare package-level import that doesn't actually exercise 
 | Module | Lines | Current coverage | Risk if broken | Proposed tests |
 |--------|-------|------------------|----------------|----------------|
 | `simulation_engine.py` | 258 | **81%** via `test_simulation_engine.py` (Phase 3, confirmed still in place). | High — CLAUDE.md mandates every new strategy be *proven here* before wiring into `strategy_engine.py`. | Done. |
-| `main_orchestrator.py` | 1,519 | **51%** via `test_main_orchestrator.py` (Phase 3, confirmed still in place). | High — the async master pipeline. | Done; live-broker/reconciliation branches remain the residual gap (unchanged from original audit). |
+| `main_orchestrator.py` | 3,518 (1,310 stmts) | **2026-11-25 re-measured (task T3):** `test_main_orchestrator.py` alone 24% (the old 51% was measured when the file was 1,519 lines); with the new `test_main_orchestrator_residual_branches.py` the two owning files reach 75%, the new file alone 70%, and the 119 test files that import the module reach **98%** (89% before; missed statements 151 → 26, partial branches 23 → 5, and the last two of those were closed after that run). | High — the async master pipeline. | Done. The residual is listed under "`main_orchestrator.py`: offline-untestable residual" below; none of it is a broker or reconciliation branch. |
 | `evaluation_engine.py` | 1,013 | **43%** via `test_evaluation_engine.py` (Phase 3, confirmed still in place). | High — feeds sizing and reporting. | Done; residual gap unchanged from original audit. |
 | `strategy_engine.py` | 668 | **76%** via `test_strategy_engine.py` (Phase 3, confirmed still in place). | High — core signal-generation + tactical-range + sizing surface. | Done. |
 | `research_engine.py` | 498 | **52%** via `test_research_engine.py` (Phase 3, confirmed still in place). | Medium — analytics feeding risk/attribution. | Done; residual gap unchanged from original audit. |
@@ -189,6 +189,28 @@ and false positives (a bare package-level import that doesn't actually exercise 
 | `cli_introspect/targets.py` / `cli_introspect/capture.py` | 39 / 143 (9 / 64 stmts) | **0% / 39% (measured) — lower than the "solid" characterization a same-named `test_cli_introspect.py` file would suggest.** The 10 end-to-end subprocess-capture tests exercise the happy path of a couple of manifest targets; most of the module's branch/error-handling surface (and `targets.py` entirely) isn't reached. | Low — build-tooling for the command manifest, not trading-critical. | Open, low priority. |
 
 ---
+
+### `main_orchestrator.py`: offline-untestable residual (2026-11-25, task T3)
+
+Measured with `pytest $(grep -l main_orchestrator tests/test_*.py) -m "not network and not slow"
+--cov=main_orchestrator`. The live-broker and reconciliation branches that were the old residual are now
+covered offline: going live places no pipeline orders, and the FMP paper path skips reconciliation. Both
+are exercised against the in-memory `MockBroker` in `tests/test_execute_broker_orders.py`. What is left,
+and why an offline test can't usefully reach it:
+
+- **Lines 15–23 and 3486–3511, the `if __name__ == "__main__":` blocks.** One re-execs under `.venv`;
+  the other parses argv, runs a real `asyncio.run(main())` and turns `PipelineFatalError` into exit 1.
+  Reaching them means running the file as a script, which starts a full cycle against live settings, the
+  network and `~/.stockpy_local`. `main()` itself is covered with `_main_body`/`_heartbeat` faked.
+- **Lines 46–55, the import-time TensorFlow guard.** It runs once, when the module is first imported.
+  Covering the "setting unreadable" and "isolation off" paths means re-importing `main_orchestrator`
+  in a process whose other tests already hold references to it. A subprocess import would work, but it
+  would load TensorFlow and add seconds to `make ci` for a two-line `try/except ImportError`.
+- **Lines 1970–1971, the `except` inside the `_rec_rest` closure.** The loop iterates plain dicts the
+  function built itself, and `_rec` never raises, so nothing reachable from the public signature can
+  raise there. It is a defensive guard.
+- **Lines 2622–2623, `float(numpy.floating)` failing inside `_json_safe`.** `float()` on a numpy
+  floating value doesn't raise, and numpy is a hard dependency, so this guard can't be reached either.
 
 ## Recommendations — prioritized roadmap
 
