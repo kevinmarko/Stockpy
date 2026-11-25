@@ -5439,6 +5439,31 @@ export interface PaperOutcomeForwardTest {
   reason: string | null;
 }
 
+/** Kelly sample pace (`sizing/kelly_pace.py`, backlog F5). Counts the transactions `trades`
+ * ledger the way production Kelly does; ignores the panel's `since`. `projected_date` is null
+ * unless `status === "projected"`; `reason` says why. `trades_per_week` is a count per week. */
+export type KellyPaceStatus = "projected" | "reached" | "unavailable";
+
+export interface KellyPace {
+  status: KellyPaceStatus;
+  reason: string | null;
+  /** sizing.kelly.MIN_TRADES_REQUIRED, read from the code; null when the read failed. */
+  kelly_min_trades: number | null;
+  /** settings.KELLY_SAMPLE_START_DATE (YYYY-MM-DD) or null when there is no cut. */
+  kelly_sample_start_date?: string | null;
+  n_sample: number | null;
+  trades_needed: number | null;
+  window_weeks?: number;
+  window_start?: string;
+  window_end?: string;
+  observed_weeks?: number;
+  n_closed_in_window?: number;
+  n_exit_unknown?: number;
+  trades_per_week: number | null;
+  projected_date: string | null;
+  basis?: string;
+}
+
 export interface PaperOutcomesSnapshot {
   generated_at: string;
   since: string | null;
@@ -5447,6 +5472,8 @@ export interface PaperOutcomesSnapshot {
   strategies: PaperOutcomeStrategy[];
   modules: PaperOutcomeModule[];
   forward_tests: PaperOutcomeForwardTest[];
+  /** Kelly sample pace; null when the endpoint's fallback could not compute it. */
+  kelly_pace?: KellyPace | null;
   /** Set when the backend could not compute outcomes ("paper outcomes unavailable: ..."). */
   error?: string;
 }

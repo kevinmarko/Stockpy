@@ -2051,7 +2051,7 @@ def test_pilots_api_never_imports_heavy_engines():
     shared.daemon_client — never by importing the daemon object directly via
     api.control_api.get_daemon(), which only works in the single co-hosted
     deployment shape (PILOTS_API_ENABLED=True) and not the documented
-    standalone one. See gui/daemon_client.py's module docstring."""
+    standalone one. See shared/daemon_client.py's module docstring."""
     src = pathlib.Path(pilots_api.__file__).read_text(encoding="utf-8")
     tree = ast.parse(src)
 

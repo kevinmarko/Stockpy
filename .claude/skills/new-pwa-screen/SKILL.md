@@ -6,9 +6,10 @@ description: Add a new screen to the Stockpy Pilots PWA (webapp/). Use when aske
 # Adding a screen to the Pilots PWA
 
 This encodes the exact sequence used to add the Options Analytics and Strategy
-Matrix screens (see `webapp/src/screens/OptionsMatrix.tsx` and
-`StrategyMatrix.tsx` for worked examples), including the two traps that bit
-those PRs before they were caught.
+Matrix screens (see `webapp/src/screens/StrategyMatrix.tsx` and
+`PaperBroker.tsx` for current worked examples; the Options Analytics screen,
+`OptionsMatrix.tsx`, was archived with the options desk), including the two
+traps that bit those PRs before they were caught.
 
 ## Fixed order (don't skip or reorder)
 
@@ -54,7 +55,12 @@ those PRs before they were caught.
 6. **`webapp/src/screens/Foo.test.tsx`** — co-located test file. Cover the
    honesty branches from step 3's fixture, not just the happy path: null
    field renders "—" not "0"/"NaN"; empty-with-reason renders the reason;
-   error/cold-start (404) renders the honest empty state.
+   error/cold-start (404) renders the honest empty state. If the screen embeds
+   child panels that fetch on their own (e.g. `DynamicWeightsPanel` inside
+   `StrategyMatrix`), stub those `api` calls in a `beforeEach` — unstubbed, they
+   hit the mock client's real ~260 ms `delay()` and an unscoped
+   `getByText(name)` finds duplicates only on a slow run. Look cards up by a
+   `data-testid` instead (the load-dependent flake fixed in #1352 and #1353).
 
 ## Nav placement — one NAV_ITEMS entry, everything else follows
 

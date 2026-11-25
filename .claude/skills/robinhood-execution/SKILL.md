@@ -237,7 +237,10 @@ overrides (the coordinator passes them verbatim):
   run's `cycle.json` and `preflight.json` say `rehearsal: true`; always
   `review` mode). The daemon's `hmm_regime` risk-gate check blocked every
   intent and nothing else did, so the cycle runs only to exercise the chain
-  for the burn-in. The preflight's `rehearsal_selected` intents take the place
+  for the burn-in. (A rehearsal needs the gate to block on regime: with
+  `HMM_REGIME_GATE_MODE=size_down`, the default since 2026-11-23, a risk-off
+  reading only shrinks the size and no longer blocks via `hmm_regime`, so a
+  rehearsal arises only in `block` mode.) The preflight's `rehearsal_selected` intents take the place
   of the passed ones: **preview each with `review_equity_order` at its
   verdict's `qty` and `limit_price`, exactly as a passed intent, and never
   call `place_equity_order`**. Their verdicts keep `passed: false` (and
@@ -338,7 +341,7 @@ overrides (the coordinator passes them verbatim):
        `floor(sellable * exit_fraction)` whole shares; preview only if that
        is below one share.
      - **Partial trim** (`exit_kind: "trim"`, or `qty: null` with a
-       `target_notional`; a Pilot-follow rebalance-down). Resolve it exactly
+       `target_notional`; a rebalance-down). Resolve it exactly
        like a BUY: call `get_equity_quotes` for a live price, compute
        `qty = floor(target_notional / price)`, then **cap `qty` at the held
        share count** (`get_equity_positions`) so a trim can never oversell,
@@ -512,12 +515,13 @@ overrides (the coordinator passes them verbatim):
    skipped, point the operator to `$OUTPUT_DIR/execution_receipts.jsonl`,
    `$OUTPUT_DIR/execution_placed.jsonl`, and the Robinhood app, and invite any
    follow-up questions rather than treating the run as over the moment the last
-   intent is handled. Note that after the run, `execution/receipts_store.py`
-   reconciles the receipts/ledger against the account's **actual** Robinhood
-   fills (via `get_equity_orders`), and the **Robinhood panel in the GUI Command
-   Center surfaces that reconciliation** — direct the operator there to confirm
-   every intent the ledger records as placed shows a matching real fill (and to
-   catch any drift).
+   intent is handled. Note that `execution/receipts_store.py::reconcile`
+   can match the receipts/ledger against the account's **actual** Robinhood
+   fills (reconstructed from `get_equity_orders`). The Streamlit Command Center
+   panel that used to show this is gone (the webapp has no ledger-vs-fills view),
+   so direct the operator to check the ledger against the Robinhood app's
+   orders to confirm every intent recorded as placed shows a matching real fill
+   (and to catch any drift).
 
 ## Invariants (never violate)
 

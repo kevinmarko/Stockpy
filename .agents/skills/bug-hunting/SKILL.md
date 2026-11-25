@@ -28,7 +28,7 @@ Activate this skill when any of the following apply:
 # Quick scan (AST audit + webapp typecheck + targeted pytest + known issues)
 python3 scripts/bug_hunter.py --quick
 
-# Comprehensive scan (adds Gravity AI 94-step audit + validation reports)
+# Comprehensive scan (adds the Gravity AI Review Suite audit + validation reports)
 python3 scripts/bug_hunter.py
 
 # With JSON report for machine processing
@@ -79,7 +79,7 @@ a crash is never a silent pass.
 | **Webapp Typecheck** | TypeScript compilation, mock/live API type parity |
 | **Preflight Check** | Kill switch, DB existence, FRED key, Robinhood session, calibration drift, alert channels |
 | **Pytest Suite** | Unit/integration tests, lookahead perturbation (quick mode includes `test_quantitative_models.py`) |
-| **Gravity AI Suite** | 94+ deep platform audit steps: DB resilience, historical store routing, LLM commentary safety, Robinhood bridge, prompt registry |
+| **Gravity AI Suite** | Deep platform audit (`step_NN_*` checks, numbered through `step_94`): DB resilience, historical store routing, LLM commentary safety, Robinhood bridge, prompt registry |
 | **Validation Reports** | Strategy deployability gate staleness (PBO/DSR/Sharpe/MaxDD) |
 
 ## Root-Cause Investigation Workflow
@@ -93,7 +93,8 @@ When a finding is surfaced:
    - Lazy import converted to top-level? → circular dependency
    - Env var read without `settings.py` declaration? → undeclared config
    - `robin_stocks` import outside `execution/`? → quarantine violation
-   - `mockApi.ts` missing method matching `client.ts`? → API parity drift
+   - `webapp/src/api/mock.ts` missing a method matching `client.ts`? → API parity drift
+   - Per-symbol loop doing per-symbol-invariant work, blocking I/O in `async def`, or an unlocked lazy init on shared state? → run the performance/concurrency checklist in `docs/BUG_HUNTING_PROCESS.md` §4.E (CLAUDE.md, "Performance and concurrency")
 5. **Write regression test** in `tests/test_<module>.py`.
 6. **If Severity 1-2, log the incident** in `docs/incident_log.md` and optionally create `docs/known_issues/<date>_<name>.md`.
 

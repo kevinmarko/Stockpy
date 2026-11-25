@@ -76,7 +76,7 @@ def _commit_out(db, **kw):
 
 def test_contract_shape_and_min_n(db):
     out = _commit_out(db)
-    assert set(out) == {"generated_at", "since", "min_n", "strategies", "modules", "forward_tests"}
+    assert set(out) == {"generated_at", "since", "min_n", "strategies", "modules", "forward_tests", "kelly_pace"}
     assert out["min_n"] == {"stats": 5, "sharpe": 10, "ic": 10}
     assert out["since"] is None
     json.dumps(out, allow_nan=False)  # JSON-serializable, no NaN

@@ -147,7 +147,7 @@ make verify
 
 There is no standalone CLI for `observability.alerts.send_alert()` directly
 — exercise it via `pytest` against the module (check for
-`tests/test_observability_alerts.py`-style coverage) or via whatever code
+`tests/test_alerts.py`, `tests/test_execution_alerts.py`) or via whatever code
 path you're adding the trigger to.
 
 ## 4. Common failure modes & fixes
@@ -174,6 +174,13 @@ call site reached at all (see the caller list in §1: in
 `off`/`shadow` the daemon sends none of these pushes); (3) is a `dedup_key` silently
 suppressing it because a prior identical-key call fired within the last
 `ALERT_DEDUP_WINDOW_SECONDS`.
+
+**An ntfy push with an emoji or em-dash title never arrives.** HTTP headers are
+Latin-1, so a non-ASCII `Title` raised inside `urlopen` and the push was lost
+(56 drops in 2026-11). Both ntfy senders (`alerting.notify` and
+`alerting_mcp/notifier.py::_send_ntfy`) now encode the title through
+`alerting.ntfy_header_value()`; any new ntfy sender must do the same
+(`docs/known_issues/ntfy_non_latin1_title_dropped_pushes_2026_11.md`).
 
 **You're tempted to add a Telegram/PagerDuty/SMS channel.** Neither of the
 two general dispatchers implements this today — `observability/alerts.py`
