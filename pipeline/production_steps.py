@@ -162,6 +162,11 @@ _BROKER_MARKET_CLOCK_KEY = "broker_market_clock"
 #: _publish_entry_candidates``), in memory only, for RuleShadowStep's
 #: entry-rule study arms (S3, ``execution/entry_rule_arms.py``).
 _ENTRY_CANDIDATES_KEY = "entry_candidates"
+#: ``{"session", "bids", "reasons", "not_sent"}`` -- main_pipeline's
+#: decision-time extended-hours quotes for its held names (``main_orchestrator.
+#: _execute_broker_orders(ext_quotes_out=)``), in memory only, so
+#: RuleShadowStep's legs that mirror main_pipeline exit on the same bids.
+_MAIN_EXT_QUOTES_KEY = "main_ext_quotes"
 
 
 def _record_broker_market_clock(ctx: "RunContext") -> Optional[dict]:
@@ -174,8 +179,11 @@ def _record_broker_market_clock(ctx: "RunContext") -> Optional[dict]:
     None = closed). In "pre"/"post" the cycle's one shared
     ``ExtendedQuoteBook`` is created here and stored under
     ``execution.extended_quotes.CTX_BOOK_KEY`` (main_pipeline, every sleeve
-    and the shadow ledger price off it). None when the clock could not be
-    read. Never raises."""
+    and the shadow ledger price off it), with the cycle-wide quote budget
+    ``PAPER_EXT_CYCLE_QUOTE_BUDGET_SECONDS`` counted from here, so all its
+    consumers together never spend more than that on prefetches. None when
+    the clock could not be read. Never raises. Synchronous and blocking (the
+    clock may call FMP): async callers run it via ``asyncio.to_thread``."""
     try:
         from shared.market_hours import is_us_market_open_now, paper_session
 
@@ -197,7 +205,11 @@ def _record_broker_market_clock(ctx: "RunContext") -> Optional[dict]:
             from execution.extended_quotes import CTX_BOOK_KEY, ExtendedQuoteBook
 
             if ctx.context_extras.get(CTX_BOOK_KEY) is None:
-                ctx.context_extras[CTX_BOOK_KEY] = ExtendedQuoteBook()
+                ctx.context_extras[CTX_BOOK_KEY] = ExtendedQuoteBook(
+                    cycle_budget_seconds=float(
+                        getattr(settings, "PAPER_EXT_CYCLE_QUOTE_BUDGET_SECONDS", 240.0) or 240.0
+                    ),
+                )
         return clock
     except Exception as exc:  # noqa: BLE001 -- each consumer reads the clock itself
         telemetry.warning(f"Could not record the broker market clock ({exc}).")
@@ -5119,7 +5131,8 @@ class BrokerExecutionStep(PipelineStep):
             )
             return
 
-        clock = _record_broker_market_clock(ctx)
+        # Off the event loop: the clock may call FMP (market hours).
+        clock = await asyncio.to_thread(_record_broker_market_clock, ctx)
         if getattr(settings, "ADVISORY_ONLY", True):
             telemetry.info(
                 "📋 ADVISORY_ONLY=True — pipeline produced %d signals; broker "
@@ -5142,8 +5155,8 @@ class BrokerExecutionStep(PipelineStep):
             if clock is not None and _accepts_kwarg(main_orchestrator._execute_broker_orders, "paper_session"):
                 broker_kwargs["paper_session"] = clock.get("session") or "closed"
             # The broker orders prefetch it once, inside their own gates
-            # (main_pipeline's held names first, then its BUY candidates,
-            # then the sleeves' held names).
+            # (main_pipeline's held names first, then its BUY candidates; the
+            # sleeves prefetch their own held names when they run).
             book = _cycle_quote_book(ctx)
             if book is not None and _accepts_kwarg(main_orchestrator._execute_broker_orders, "quote_book"):
                 broker_kwargs["quote_book"] = book
@@ -5152,6 +5165,11 @@ class BrokerExecutionStep(PipelineStep):
             candidates_out: dict = {}
             if _accepts_kwarg(main_orchestrator._execute_broker_orders, "entry_candidates_out"):
                 broker_kwargs["entry_candidates_out"] = candidates_out
+            # main_pipeline's decision-time extended-hours bids (pre/post
+            # only), copied back for RuleShadowStep's mirrored legs.
+            ext_quotes_out: dict = {}
+            if _accepts_kwarg(main_orchestrator._execute_broker_orders, "ext_quotes_out"):
+                broker_kwargs["ext_quotes_out"] = ext_quotes_out
             await main_orchestrator._execute_broker_orders(
                 ctx.dashboard_df, effective_dry_run, macro_dto=ctx.macro_dto,
                 # Entry-decision log: checked at write time, so a cycle that is
@@ -5165,6 +5183,8 @@ class BrokerExecutionStep(PipelineStep):
             # (no recorder, log write failed) leaves the key unset.
             if isinstance(candidates_out.get("candidates"), list):
                 ctx.context_extras[_ENTRY_CANDIDATES_KEY] = candidates_out
+            if isinstance(ext_quotes_out.get("reasons"), dict):
+                ctx.context_extras[_MAIN_EXT_QUOTES_KEY] = ext_quotes_out
             _log_ext_book_stats(ctx, "execution")
 
 
@@ -5196,7 +5216,7 @@ class StrategyForwardTestStep(PipelineStep):
                     macro_dto=ctx.macro_dto,
                     dry_run=bool(ctx.force_account),
                     may_persist=lambda: should_persist(ctx),
-                    # The broker step's session and the shared quote book.
+                    # The shared quote book only (the sleeve reads its own clock).
                     **_clock_kwargs(ctx, run_forward_tests),
                 ),
                 timeout=timeout,
@@ -5245,7 +5265,7 @@ class ModuleSleeveStep(PipelineStep):
                     dry_run=bool(ctx.force_account),
                     may_persist=lambda: should_persist(ctx),
                     output_dir=output_dir,
-                    # The broker step's session and the shared quote book.
+                    # The shared quote book only (the sleeve reads its own clock).
                     **_clock_kwargs(ctx, run_module_sleeves),
                 ),
                 timeout=timeout,
@@ -5335,6 +5355,11 @@ class RuleShadowStep(PipelineStep):
                     shadow_kwargs["paper_session"] = sess
                     if sess in ("pre", "post"):
                         shadow_kwargs["quote_book"] = book if book is not None else ExtendedQuoteBook()
+                        # main_pipeline's decision-time bids: the legs that
+                        # mirror its positions exit on them, not a later quote.
+                        main_ext = ctx.context_extras.get(_MAIN_EXT_QUOTES_KEY)
+                        if main_ext is not None and _accepts_kwarg(run_rule_shadow, "main_ext_quotes"):
+                            shadow_kwargs["main_ext_quotes"] = main_ext
                 return run_rule_shadow(
                     dashboard_df=shadow_rows,
                     store=RuleShadowStore(),

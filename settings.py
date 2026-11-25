@@ -727,6 +727,7 @@ class Settings(BaseSettings):
     PAPER_EXT_LIMIT_BUFFER_BPS: float = Field(
         default=10.0,
         ge=0.0,
+        le=500.0,
         description=(
             "Extended-hours paper orders are LIMIT orders: BUY limit = ask x (1 + buffer), SELL "
             "limit = bid x (1 - buffer). The fill is at the bid/ask, bounded by the limit."
@@ -735,12 +736,25 @@ class Settings(BaseSettings):
     PAPER_EXT_EXIT_LIMIT_BUFFER_BPS: float = Field(
         default=50.0,
         ge=0.0,
+        le=500.0,
         description=(
             "Extended-hours paper exits (risk-reducing SELLs: signal exits, RISK REDUCE, ATR "
             "stops, sleeve closes) use a wider buffer: limit = bid x (1 - buffer), taken from a "
             "fresh bid right before submission, so a falling pre-market gap still fills at the "
             "bid instead of being rejected as not marketable every cycle. Paper only; the fill "
             "stays at the bid, bounded by the limit."
+        ),
+    )
+    PAPER_EXT_CYCLE_QUOTE_BUDGET_SECONDS: float = Field(
+        default=240.0,
+        gt=0.0,
+        description=(
+            "Extended-hours paper trading: one wall-clock budget, in seconds, for ALL of a "
+            "cycle's bounded aftermarket-quote prefetches (main pipeline, sleeves, shadow ledger), "
+            "measured from when the cycle's shared quote book is built. Each prefetch is capped at "
+            "min(its own per-consumer cap, what is left of this budget); once spent, later "
+            "consumers fetch nothing and read the memo (ext_prefetch_deadline). Fresh-exit "
+            "fetches are not bounded by it. Paper only."
         ),
     )
     # 2026-11-16: FMP's /quote for ET (Energy Transfer) froze at 2026-10-16

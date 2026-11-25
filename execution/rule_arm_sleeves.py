@@ -319,9 +319,10 @@ def _market_open_now(at: datetime) -> bool:
 def _paper_session_now(at: datetime) -> Optional[str]:
     """The paper session ("regular" / "pre" / "post" / None) at ``at``, with
     :func:`_market_open_now` as the regular-hours reading."""
-    from shared.market_hours import paper_session
+    from execution.extended_quotes import paper_session_or_regular
 
-    return paper_session(at, regular_open=_market_open_now(at))
+    # A clock failure falls back to the regular reading (open -> regular, else closed).
+    return paper_session_or_regular(at, _market_open_now, label="rule-arm sleeves")
 
 
 # ---------------------------------------------------------------------------
@@ -1161,11 +1162,10 @@ async def run_rule_arm_sleeves(
         from shared.market_hours import et_session_date
 
         if market_open is not None:
-            try:
-                cycle_session["v"] = eq.resolve_paper_session(now, market_open)
-            except Exception as exc:  # noqa: BLE001 -- unknown: closed (fail closed)
-                logger.warning("rule-arm sleeves: paper session clock unavailable (%s)", exc)
-                cycle_session["v"] = None
+            # A clock failure falls back to the regular reading (open ->
+            # regular, else closed); market_open is the caller's, so no I/O.
+            cycle_session["v"] = eq.paper_session_or_regular(
+                now, market_open, label="rule-arm sleeves")
             if cycle_session["v"] is None:
                 report.reason = "US market closed"
                 return report
@@ -1248,7 +1248,7 @@ async def run_rule_arm_sleeves(
                 # One bounded prefetch: held names (exits, stops) first, then
                 # this cycle's BUY candidates (entries); memo reads after it.
                 quote_book.prefetch(held_syms + cand_syms,
-                                    deadline_seconds=eq.prefetch_deadline_seconds(),
+                                    deadline_seconds=eq.prefetch_deadline_seconds(quote_book),
                                     not_before=nb, may_continue=_may_persist)
                 return eq.ext_price_rows(rows, quote_book, held_syms, not_before=nb, peek=True)
 

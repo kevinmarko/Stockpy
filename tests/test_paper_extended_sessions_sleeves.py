@@ -436,3 +436,59 @@ def test_forward_test_started_after_the_close_sends_no_regular_order(monkeypatch
     assert report.paper_session == "post"
     assert broker.submitted and all(
         i.order_type is OrderType.LIMIT and i.session == "post" for i in broker.submitted)
+
+
+def test_forward_test_run_crossing_the_close_skips_instead_of_a_regular_market_order(
+        monkeypatch, ext_gate_clock):
+    """A run that starts at 15:59:58 and reaches its orders after 16:00 re-reads
+    the clock right before each order: the regular session is over, so the
+    order is skipped (ext_session_ended), never a regular MARKET."""
+    from tests import test_strategy_forward_test as tf
+    import execution.forward_test_sleeves as fwd
+
+    start = datetime(2026, 11, 23, 20, 59, 58, tzinfo=timezone.utc)  # Mon 15:59:58 ET
+    close = datetime(2026, 11, 23, 21, 0, tzinfo=timezone.utc)
+    gen = tf.paper_env.__wrapped__(monkeypatch)
+    next(gen)
+    ext_gate_clock["at"] = start
+    ticks = iter([0.0])
+    # The first reading is the run's start; every later one is 5 s on.
+    monkeypatch.setattr(fwd, "_monotonic", lambda: next(ticks, 5.0))
+    broker = tf._FakeBroker()
+    report = asyncio.run(fwd.run_forward_tests(
+        bars_by_symbol={"SPY": pd.DataFrame({"Close": tf._spy(end="2026-11-20")})},
+        macro_dto=tf._macro(), now=start, broker=broker, fetch_history=None,
+        market_open=lambda n: n < close))
+    assert report.ran and report.paper_session == "regular"
+    assert broker.submitted == [], "no order after the 16:00 close"
+    orders = [o for s in report.sleeves for o in s["orders"]]
+    assert orders and all(o["status"] == "skipped" and o["error"] == "ext_session_ended"
+                          for o in orders)
+
+
+def test_forward_test_risk_timestamp_is_the_wall_time_not_the_run_start(monkeypatch, ext_gate_clock):
+    from tests import test_strategy_forward_test as tf
+    import execution.forward_test_sleeves as fwd
+
+    start = datetime(2026, 11, 23, 15, 0, tzinfo=timezone.utc)  # Mon 10:00 ET, regular
+    gen = tf.paper_env.__wrapped__(monkeypatch)
+    next(gen)
+    ext_gate_clock["at"] = start
+    ticks = iter([0.0])
+    monkeypatch.setattr(fwd, "_monotonic", lambda: next(ticks, 90.0))
+    stamps = []
+    import execution.order_manager as om
+
+    orig = om.OrderManager.submit_order_with_idempotency
+
+    async def spy(self, intent, *, timestamp=None, risk_context=None, **kw):
+        stamps.append(risk_context.timestamp)
+        return await orig(self, intent, timestamp=timestamp, risk_context=risk_context, **kw)
+
+    monkeypatch.setattr(om.OrderManager, "submit_order_with_idempotency", spy)
+    broker = tf._FakeBroker()
+    asyncio.run(fwd.run_forward_tests(
+        bars_by_symbol={"SPY": pd.DataFrame({"Close": tf._spy(end="2026-11-20")})},
+        macro_dto=tf._macro(), now=start, broker=broker, fetch_history=None,
+        market_open=lambda _n: True))
+    assert stamps and all(t == start + timedelta(seconds=90) for t in stamps)

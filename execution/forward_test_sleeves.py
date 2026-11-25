@@ -62,6 +62,7 @@ import math
 import os
 import tempfile
 import threading
+import time as _time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
@@ -75,6 +76,11 @@ from settings import settings
 logger = logging.getLogger("StrategyForwardTest")
 
 SLEEVE_SYMBOL = "SPY"
+
+
+def _monotonic() -> float:
+    """Monotonic seconds (tests patch this to advance a run past a session end)."""
+    return _time.monotonic()
 
 #: Bars needed for every phase-1 adapter to measure its last bar (Sortino's
 #: 504-day window plus SMA-200 warm-up). Fewer cycle bars -> one top-up fetch.
@@ -530,6 +536,13 @@ async def run_forward_tests(
     the worker thread right before the start-of-day equity write, so a thread
     left running after a step timeout never writes for an abandoned cycle."""
     now = now or datetime.now(timezone.utc)
+    t_start = _monotonic()
+
+    def _wall_now() -> datetime:
+        """The time now: the run's ``now`` plus the monotonic time elapsed
+        since it began (the real wall clock when ``now`` was not injected)."""
+        return now + timedelta(seconds=max(0.0, _monotonic() - t_start))
+
     report = ForwardTestReport(False, None, now.isoformat())
     try:
         if not getattr(settings, "FORWARD_TEST_ENABLED", True):
@@ -546,11 +559,10 @@ async def run_forward_tests(
         from execution import extended_quotes as eq
         from shared.market_hours import et_session_date
 
-        try:
-            paper_sess = eq.resolve_paper_session(now, market_open)
-        except Exception as exc:  # noqa: BLE001 - unknown session: closed (fail closed)
-            logger.warning("forward test: paper session clock unavailable (%s)", exc)
-            paper_sess = None
+        # paper_session may call FMP market hours: off the event loop. A clock
+        # failure falls back to the regular reading (open -> regular, else closed).
+        paper_sess = await asyncio.to_thread(
+            eq.paper_session_or_regular, now, market_open, label="forward test")
         if paper_sess is None:
             report.reason = "US market closed"
             return report
@@ -720,6 +732,18 @@ async def run_forward_tests(
             flipped = False
             for o in plan.orders:
                 try:
+                    # The cycle's session was read at the start; a long run can
+                    # outlast it (15:59:58 -> 16:00). Re-read the clock right
+                    # before each order: a changed session skips the order
+                    # (never a regular MARKET after the close).
+                    wall = _wall_now()
+                    cur_sess = await asyncio.to_thread(
+                        eq.paper_session_or_regular, wall, market_open, label="forward test")
+                    if cur_sess != paper_sess:
+                        results.setdefault(o.strategy_id, []).append(
+                            {"side": o.side, "qty": o.qty, "status": "skipped",
+                             "error": eq.EXT_SESSION_ENDED})
+                        break
                     intent = OrderIntent(
                         strategy_id=o.strategy_id,
                         symbol=SLEEVE_SYMBOL,
@@ -760,13 +784,13 @@ async def run_forward_tests(
                              f"{plan.target_qty * price / plan.sleeve_equity:+.3f} of sleeve equity"
                          )[:500]}
                     )
-                    ctx = risk_ctx
+                    ctx = dataclasses.replace(risk_ctx, timestamp=wall)
                     if not o.closing and flipped:
                         # The flip's close filled: judge the open against the
                         # book without that position. With the stale snapshot
                         # a short->long open would look like a buy-to-cover
                         # and skip every risk-increasing check.
-                        ctx = dataclasses.replace(risk_ctx, open_positions=[
+                        ctx = dataclasses.replace(ctx, open_positions=[
                             p for p in risk_ctx.open_positions
                             if not (p.strategy_id == o.strategy_id
                                     and p.symbol.upper() == SLEEVE_SYMBOL)])
@@ -782,7 +806,7 @@ async def run_forward_tests(
                     # The flip's open gets its own client_order_id bucket: with
                     # |held| == target its (strategy, symbol, side, qty) equal
                     # the close's, and the shared id would dedup it away.
-                    coid_ts = now + timedelta(seconds=60) if ctx is not risk_ctx else now
+                    coid_ts = now + timedelta(seconds=60) if (not o.closing and flipped) else now
                     res = await om.submit_order_with_idempotency(
                         intent, timestamp=coid_ts, risk_context=ctx)
                     results.setdefault(o.strategy_id, []).append(

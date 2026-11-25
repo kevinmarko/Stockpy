@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 372,
+    "live_safe": 373,
     "no_op": 2,
     "restart_required": 81,
-    "total": 455
+    "total": 456
   },
   "dynamic_sites": [
     {
@@ -105,7 +105,7 @@
     {
       "expr": "getattr(settings, key, default)",
       "file": "execution/extended_quotes.py",
-      "line": 690,
+      "line": 831,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -461,6 +461,7 @@
     "ORCHESTRATOR_EXTENDED_HOURS_ONLY",
     "OVERNIGHT_LIQUIDITY_DEPTH_HEURISTIC",
     "PAPER_BROKER_WRITES_ENABLED",
+    "PAPER_EXT_CYCLE_QUOTE_BUDGET_SECONDS",
     "PAPER_FILL_MAX_QUOTE_AGE_SECONDS",
     "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED",
     "PAPER_OPTION_MARK_CACHE_SECONDS",
@@ -599,13 +600,13 @@
   "read_forms": {
     "attr": 1001,
     "factory_param": 4,
-    "getattr_const": 424,
+    "getattr_const": 425,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 283,
     "factory_param": 4,
-    "getattr_const": 230,
+    "getattr_const": 231,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -2531,7 +2532,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "main_orchestrator.py:131",
+        "site": "main_orchestrator.py:132",
         "via": []
       },
       {
@@ -2659,7 +2660,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "execution/extended_quotes.py:688",
+        "site": "execution/extended_quotes.py:829",
         "via": []
       }
     ],
@@ -2670,7 +2671,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "execution/extended_quotes.py:688",
+        "site": "execution/extended_quotes.py:829",
         "via": []
       }
     ],
@@ -2681,7 +2682,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "execution/extended_quotes.py:328",
+        "site": "execution/extended_quotes.py:346",
         "via": []
       }
     ],
@@ -2692,7 +2693,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "execution/extended_quotes.py:330",
+        "site": "execution/extended_quotes.py:348",
         "via": []
       }
     ],

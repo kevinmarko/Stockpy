@@ -12,6 +12,8 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+import json
+
 import pytest
 
 from execution import extended_quotes as eq
@@ -48,7 +50,7 @@ class FakeBook:
         self.reasons = reasons or {}
         self.calls = []
 
-    def get(self, symbol, *, not_before=None):
+    def get(self, symbol, *, not_before=None, wait_seconds=None):
         self.calls.append((symbol, not_before))
         if symbol in self.quotes:
             return self.quotes[symbol], None
@@ -150,7 +152,7 @@ def test_no_quote_rejects_with_reason(tmp_path):
 
 def test_quote_book_exception_fails_closed(tmp_path):
     class Boom:
-        def get(self, s, *, not_before=None):
+        def get(self, s, *, not_before=None, wait_seconds=None):
             raise RuntimeError("boom")
 
     r = _run(_broker(tmp_path, Boom()), _intent())
@@ -387,7 +389,7 @@ def test_reject_code_is_the_book_reason(tmp_path, reason):
 
 def test_reject_code_book_exception(tmp_path):
     class Boom:
-        def get(self, s, *, not_before=None):
+        def get(self, s, *, not_before=None, wait_seconds=None):
             raise RuntimeError("boom")
 
     assert _code(_run(_broker(tmp_path, Boom()), _intent())) == eq.EXT_FETCH_FAILED
@@ -431,7 +433,7 @@ def test_future_quote_ts_gives_unknown_age(tmp_path):
 
 def test_quote_age_uses_post_fetch_clock(tmp_path, _clock):
     class SlowBook(FakeBook):
-        def get(self, symbol, *, not_before=None):
+        def get(self, symbol, *, not_before=None, wait_seconds=None):
             out = super().get(symbol, not_before=not_before)
             _clock.now = PRE_NOW + timedelta(seconds=7)  # the fetch took 7 s
             return out
@@ -446,7 +448,7 @@ def test_session_ending_during_fetch_rejected(tmp_path, _clock):
     _clock.now = pre_end - timedelta(seconds=2)
 
     class SlowBook(FakeBook):
-        def get(self, symbol, *, not_before=None):
+        def get(self, symbol, *, not_before=None, wait_seconds=None):
             out = super().get(symbol, not_before=not_before)
             _clock.now = pre_end  # the window is [04:00, 09:30)
             return out
@@ -527,14 +529,27 @@ def test_regular_fill_kwargs_unchanged_by_ext_tagging():
     out = _with_ext_session(kw, {"session": "pre", "bid": 1.0}, None)
     assert kw == {"close_reason": "x"}, "input not mutated"
     assert "key_indicators_json" not in out, "no entry snapshot is created without an entry context"
-    assert "exit_session" in out["exit_context_json"]
+    # No exit context was built (NULL = "context unavailable"): stays absent.
+    assert "exit_context_json" not in out
+
+    kw2 = {"close_reason": "x", "exit_context_json": json.dumps({"signal": "SELL"})}
+    out2 = _with_ext_session(kw2, {"session": "pre", "bid": 1.0}, {"kind": "exit"})
+    merged = json.loads(out2["exit_context_json"])
+    assert merged["signal"] == "SELL" and merged["exit_session"] == "pre"
+
+    # An opening BUY never gets an exit context.
+    entry = _with_ext_session({}, {"session": "pre", "bid": 1.0}, {"kind": "entry"})
+    assert "exit_context_json" not in entry
+    assert json.loads(entry["key_indicators_json"])["session"] == "pre"
 
 
 def test_regular_fill_with_known_session_is_tagged_regular(tmp_path, monkeypatch):
     """A regular-hours fill whose caller set session="regular" gets
     key_indicators_json["session"] = "regular" on its entry snapshot and
-    exit_context_json["exit_session"] = "regular" on its close; a fill with
-    session None (manual / legacy callers) gets neither key."""
+    exit_context_json["exit_session"] = "regular" on its close (a sleeve close
+    that never builds an exit context gets one with just the session; a close
+    whose build failed stays NULL); a fill with session None (manual / legacy
+    callers) gets neither key."""
     import json
     import time as _time
 
@@ -560,6 +575,10 @@ def test_regular_fill_with_known_session_is_tagged_regular(tmp_path, monkeypatch
     # Legacy-style fills (session None): no session keys at all.
     assert _order("l_b1", OrderSide.BUY, None, dict(entry_ctx)).status == OrderStatus.FILLED
     assert _order("l_s1", OrderSide.SELL, None, dict(exit_ctx)).status == OrderStatus.FILLED
+    # A regular close whose exit context build failed (key present, None).
+    assert _order("n_b1", OrderSide.BUY, "regular", dict(entry_ctx)).status == OrderStatus.FILLED
+    failed_ctx = {"kind": "exit", "close_reason": "atr_stop", "exit_context_json": None}
+    assert _order("n_s1", OrderSide.SELL, "regular", failed_ctx).status == OrderStatus.FILLED
 
     con = sqlite3.connect(str(b.store.engine.url.database))
     try:
@@ -570,6 +589,22 @@ def test_regular_fill_with_known_session_is_tagged_regular(tmp_path, monkeypatch
     finally:
         con.close()
     assert snaps[0] == {"ATR": 2.0, "session": "regular"}
+    # A sleeve-style close (no exit_context_json key at all) is still tagged.
     assert exits[0] == {"exit_session": "regular"}
     assert "session" not in snaps[1]
     assert exits[1] is None or "exit_session" not in exits[1]
+    assert exits[2] is None, "a close whose exit context could not be built stays NULL"
+
+
+def test_broker_quote_read_has_a_wait_cap_and_rejects_on_timeout(tmp_path):
+    seen = {}
+
+    class SlowBook(FakeBook):
+        def get(self, symbol, *, not_before=None, wait_seconds=None):
+            seen["wait"] = wait_seconds
+            return None, eq.EXT_GET_TIMEOUT
+
+    r = _run(_broker(tmp_path, SlowBook()), _intent())
+    assert seen["wait"] == eq.FILL_QUOTE_WAIT_SECONDS
+    assert _code(r) == eq.EXT_GET_TIMEOUT
+    assert r.filled_avg_price is None

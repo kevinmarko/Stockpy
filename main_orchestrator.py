@@ -60,6 +60,7 @@ import sys
 import json
 import logging
 import math
+import time
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import dataclasses
@@ -1574,6 +1575,7 @@ async def _execute_broker_orders(
     entry_candidates_out: Optional[Dict[str, Any]] = None,
     paper_session: Optional[str] = None,
     quote_book: Optional[Any] = None,
+    ext_quotes_out: Optional[Dict[str, Any]] = None,
 ) -> None:
     """
     Translate signal → desired position → delta → orders and submit via
@@ -1624,6 +1626,13 @@ async def _execute_broker_orders(
       priced at the bid (limit bid x (1 - buffer)). A name with no usable
       quote is skipped with the book's reason (entry-decision ``reason`` and
       the skip counts); never the stale dashboard close (CONSTRAINT #4).
+      With ``ext_quotes_out`` (a dict) main_pipeline's decision-time quotes
+      are copied there in memory for RuleShadowStep, so the shadow legs that
+      mirror main_pipeline's positions exit on the SAME bids (no later
+      refetch that could reprice them): ``{"session", "bids": {SYM: bid},
+      "reasons": {SYM: book reason or None} (every main_pipeline-held name),
+      "not_sent": {SYM: reason}}`` (exits / stops not sent for want of a
+      usable bid at submission, or rejected as not marketable).
     """
     if getattr(settings, "ADVISORY_ONLY", True):
         telemetry.info(
@@ -1682,15 +1691,18 @@ async def _execute_broker_orders(
         if paper_session is None:
             if market_open is None:
                 _now_clk = datetime.now(timezone.utc)
+                # Both clock reads can do network I/O (FMP market hours):
+                # off the event loop.
                 try:
                     from execution.extended_quotes import resolve_paper_session
-                    paper_session = resolve_paper_session(_now_clk)
+                    paper_session = await asyncio.to_thread(resolve_paper_session, _now_clk)
                 except Exception as exc:  # noqa: BLE001 -- the regular reading decides
                     # The extended clock failed: fall back to the regular
                     # reading (regular when open, else closed), never block RTH.
                     try:
                         from shared.market_hours import is_us_market_open_now
-                        paper_session = "regular" if is_us_market_open_now(_now_clk) else None
+                        _open_now = await asyncio.to_thread(is_us_market_open_now, _now_clk)
+                        paper_session = "regular" if _open_now else None
                     except Exception:  # noqa: BLE001 -- unknown: closed
                         paper_session = None
                     telemetry.warning(
@@ -1905,7 +1917,9 @@ async def _execute_broker_orders(
                 if _lim is None:
                     _why_x = _why_x or "ext_no_quote"
                     ext_skips[_why_x] = ext_skips.get(_why_x, 0) + 1
-                    telemetry.warning(
+                    ext_exit_not_sent[_sym] = _why_x
+                    # Counted in the cycle's aggregated ext_skips line.
+                    telemetry.debug(
                         "Exit %s not sent this %s-market cycle: no usable bid at submission (%s); "
                         "retried next cycle.", _sym, ext_session, _why_x,
                     )
@@ -1944,6 +1958,7 @@ async def _execute_broker_orders(
                     from execution.extended_quotes import EXT_NOT_MARKETABLE, ext_reject_reason
                     if ext_reject_reason(result) == EXT_NOT_MARKETABLE:
                         ext_exit_not_marketable[_sym] = ext_exit_not_marketable.get(_sym, 0) + 1
+                        ext_exit_not_sent[_sym] = EXT_NOT_MARKETABLE
                         telemetry.warning(
                             "Extended-hours exit %s not marketable: the bid fell below its limit "
                             "between quote and fill (%s); retried next cycle.",
@@ -2035,6 +2050,10 @@ async def _execute_broker_orders(
         # Symbols already logged this cycle (a kill-switch abort logs the rest).
         recorded_syms: set = set()
         _RULE_KEYS = ("rule_cooldown", "rule_earnings", "rule_runup", "rule_caps")
+        # Extended session: each priced BUY candidate's ask verdict (None =
+        # usable ask). Filled by the prefetch below; set here so _rec can read
+        # it even when an abort logs the candidates before the prefetch ran.
+        ext_buy_reason: Dict[str, Optional[str]] = {}
 
         def _rec(symbol: str, outcome: str, reason: str, row: Optional[Dict[str, Any]] = None, **kw: Any) -> None:
             """Log one BUY-candidate decision (no-op with the log off).
@@ -2056,12 +2075,21 @@ async def _execute_broker_orders(
                 fields = {k: "off" for k in _RULE_KEYS}
             fields["kelly_target"] = _finite_or_none((row or {}).get("Kelly Target"))
             fields["regime_multiplier"] = _finite_or_none((row or {}).get("Regime_Multiplier"))
-            _pxf =_finite_or_none(prices.get(sym))
-            fields["decision_price"] = _pxf if _pxf is not None and _pxf > 0 else None
-            fields["price_source"] = (
-                ("ext_ask" if ext_session is not None else "dashboard_price")
-                if fields["decision_price"] is not None else None
-            )
+            _pxf = _finite_or_none(prices.get(sym))
+            _pxf = _pxf if _pxf is not None and _pxf > 0 else None
+            if ext_session is not None:
+                # Extended session: the decision price is the ask, and only a
+                # name whose ask the book actually served has one. A BUY that
+                # was never priced (every BUY withheld by a rule, a Kelly <= 0
+                # row with no probe, ...) still has the stale dashboard close
+                # in ``prices``: no decision price, never labelled an ask
+                # (CONSTRAINT #4; the S3 arms open nothing on it).
+                _pxf = _pxf if ext_buy_reason.get(sym, "missing") is None else None
+                fields["decision_price"] = _pxf
+                fields["price_source"] = "ext_ask" if _pxf is not None else None
+            else:
+                fields["decision_price"] = _pxf
+                fields["price_source"] = "dashboard_price" if _pxf is not None else None
             fields["session"] = paper_session
             fields["roc_20"] = _finite_or_none((row or {}).get("ROC_20"))
             fields["rule_regime"] = _regime_veto_verdict(row, macro_dto)
@@ -2278,17 +2306,21 @@ async def _execute_broker_orders(
         # Extended session: one prefetch of the shared book for the held
         # main_pipeline names (exits, stops: the bid) and the BUY candidates
         # (entries: the ask; also the S3 arms' decision price for an arm-only
-        # entry), bounded by a deadline. Held names' rows get Price = bid for
-        # the ATR stop; a BUY candidate's price is its ask. A name with no
+        # entry), bounded by a deadline that is also capped by the cycle's
+        # remaining quote budget (``prefetch_deadline_seconds(book)``, shared
+        # with the sleeves and the shadow). Held names' rows get Price = bid
+        # for the ATR stop; a BUY candidate's price is its ask. A name with no
         # usable quote keeps its book reason and is skipped (never the stale
         # dashboard close).
-        ext_buy_reason: Dict[str, Optional[str]] = {}
         ext_bid: Dict[str, float] = {}
         ext_bid_reason: Dict[str, Optional[str]] = {}
         ext_skips: Dict[str, int] = {}
         # Extended exits the broker rejected as not marketable (counted apart
         # from the BUY skips: a stop that keeps missing is an operator signal).
         ext_exit_not_marketable: Dict[str, int] = {}
+        # Exits / stops not sent or not filled this cycle, by symbol (for the
+        # shadow's arm A, via ``ext_quotes_out``).
+        ext_exit_not_sent: Dict[str, str] = {}
         stop_rows: Dict[str, Any] = rows_by_symbol
         if ext_session is not None:
             from execution import extended_quotes as _eq
@@ -2299,43 +2331,68 @@ async def _execute_broker_orders(
             # probe (the loop's own condition). Names a cap / run-up /
             # cooldown rule will skip stay in: the S3 entry arms vary those
             # rules, and an arm-only entry needs the ask as its decision price.
-            _buy_syms: List[str] = []
+            # Strongest first (Kelly Target, then Score, descending; then the
+            # symbol), so a deadline cut drops the weakest names.
+            _buy_keys: Dict[str, tuple] = {}
             if buys_blocked_reason is None:
                 for _r in records:
                     _s = str(_r.get("Symbol", "")).upper()
                     _k = _finite_or_none(_r.get("Kelly Target"))
-                    if (_s and _s not in open_symbols and _s not in _buy_syms
+                    if (_s and _s not in open_symbols and _s not in _buy_keys
                             and "BUY" in str(_r.get("Action Signal", "")).upper()
                             and ((_k is not None and _k > 0) or probe_weight > 0)):
-                        _buy_syms.append(_s)
-            # Other paper strategies' held equities (the sleeves' exits),
-            # fetched last so they never delay main_pipeline's own names.
-            _sleeve_held = sorted({
-                str(p.symbol).upper() for p in open_pos
-                if p.strategy_id != PIPELINE_STRATEGY_ID and is_paper_sleeve_strategy(p.strategy_id)
-                and str(p.symbol).upper() not in open_symbols
-                and str(p.symbol).replace(".", "").replace("-", "").isalpha()
-            })
+                        _sc = _finite_or_none(_r.get("Score"))
+                        _buy_keys[_s] = (
+                            -(_k if _k is not None else 0.0),
+                            -(_sc if _sc is not None else float("-inf")),
+                            _s,
+                        )
+            _buy_syms: List[str] = sorted(_buy_keys, key=_buy_keys.__getitem__)
+            # The sleeves' held names are not prefetched here: each sleeve
+            # prefetches its own right before it runs.
             _may_continue = (lambda: bool(may_persist())) if may_persist is not None else None
 
-            def _ext_lookup(held=_held_syms, buys=_buy_syms, sleeve=_sleeve_held, nb=_nb):
+            def _ext_lookup(held=_held_syms, buys=_buy_syms, nb=_nb):
                 # ONE bounded prefetch, most important first: main_pipeline's
-                # held names (exits, stops), its BUY candidates, then the
-                # sleeves' held names. After it only the memo is read (peek):
-                # no FMP call outlives the deadline.
+                # held names (exits, stops), then its BUY candidates. After it
+                # only the memo is read (peek): no FMP call outlives the
+                # deadline.
+                _deadline = _eq.prefetch_deadline_seconds(quote_book)
+                _t0 = time.monotonic()
                 quote_book.prefetch(
-                    list(held) + list(buys) + list(sleeve),
-                    deadline_seconds=_eq.prefetch_deadline_seconds(), not_before=nb,
+                    list(held) + list(buys),
+                    deadline_seconds=_deadline, not_before=nb,
                     may_continue=_may_continue,
                 )
+                # One bounded second pass over held names whose fetch failed
+                # in transit (not ``ext_fmp_unavailable``: the client refused
+                # the call, a retry now would be refused too), so a single
+                # transport blip does not hold an exit for an hour.
+                _retry = [
+                    s_ for s_ in held
+                    if quote_book.peek(s_, not_before=nb)[1] == _eq.EXT_FETCH_FAILED
+                ]
+                _retried = 0
+                if _retry:
+                    _left = min(
+                        _deadline - (time.monotonic() - _t0),
+                        _eq.prefetch_deadline_seconds(quote_book),
+                    )
+                    if _left > 0:
+                        _retried = len(_retry)
+                        quote_book.prefetch(
+                            _retry, deadline_seconds=_left, not_before=nb,
+                            may_continue=_may_continue,
+                        )
                 rows_out, held_reasons = _eq.ext_price_rows(
                     rows_by_symbol, quote_book, held, not_before=nb, peek=True,
                 )
                 asks = {s: quote_book.peek(s, not_before=nb) for s in buys}
-                return rows_out, held_reasons, asks
+                return rows_out, held_reasons, asks, _retried
 
+            _retried_held = 0
             try:
-                stop_rows, ext_bid_reason, _asks = await asyncio.to_thread(_ext_lookup)
+                stop_rows, ext_bid_reason, _asks, _retried_held = await asyncio.to_thread(_ext_lookup)
             except Exception as exc:  # noqa: BLE001 -- no quotes: nothing trades this cycle
                 telemetry.warning("Extended-hours quote lookup failed (%s); no orders this cycle.", exc)
                 stop_rows = {s: {**r, "Price": float("nan")} for s, r in rows_by_symbol.items()}
@@ -2357,12 +2414,21 @@ async def _execute_broker_orders(
                     # No usable ask: no decision price (CONSTRAINT #4).
                     prices[_s] = float("nan")
                     ext_buy_reason[_s] = _why or _eq.EXT_NO_QUOTE
+            if ext_quotes_out is not None:
+                # main_pipeline's decision-time quotes for the shadow ledger
+                # (in memory; ``not_sent`` fills in as the loop runs).
+                ext_quotes_out.update({
+                    "session": ext_session,
+                    "bids": dict(ext_bid),
+                    "reasons": {s: ext_bid_reason.get(s) for s in _held_syms},
+                    "not_sent": ext_exit_not_sent,
+                })
             telemetry.info(
                 "Extended-hours (%s) quotes: %d/%d held bids, %d/%d BUY-candidate asks usable "
-                "(%d sleeve-held names prefetched; book %s).",
+                "(%d held names retried after a failed fetch; book %s).",
                 ext_session, len(ext_bid), len(_held_syms),
                 sum(1 for v in ext_buy_reason.values() if v is None), len(_buy_syms),
-                len(_sleeve_held), quote_book.stats(),
+                _retried_held, quote_book.stats(),
             )
 
         if _entry_rules is not None and atr_multiple > 0 and own_pos:
@@ -2649,7 +2715,9 @@ async def _execute_broker_orders(
                     if ext_session is not None and symbol not in ext_bid:
                         _why_ext = ext_bid_reason.get(symbol) or "ext_not_fetched"
                         ext_skips[_why_ext] = ext_skips.get(_why_ext, 0) + 1
-                        telemetry.warning(
+                        ext_exit_not_sent[symbol] = _why_ext
+                        # Counted in the cycle's aggregated ext_skips line.
+                        telemetry.debug(
                             "Exit %s for %s not sent this %s-market cycle: no usable bid (%s); "
                             "retried next cycle.", signal, symbol, ext_session, _why_ext,
                         )

@@ -547,11 +547,10 @@ async def run_module_sleeves(
         from execution import extended_quotes as eq
         from shared.market_hours import et_session_date
 
-        try:
-            paper_sess = eq.resolve_paper_session(now, market_open)
-        except Exception as exc:  # noqa: BLE001 - unknown session: closed (fail closed)
-            logger.warning("module sleeves: paper session clock unavailable (%s)", exc)
-            paper_sess = None
+        # paper_session may call FMP market hours: off the event loop. A clock
+        # failure falls back to the regular reading (open -> regular, else closed).
+        paper_sess = await asyncio.to_thread(
+            eq.paper_session_or_regular, now, market_open, label="module sleeves")
         if paper_sess is None:
             report.reason = "US market closed"
             return report

@@ -101,9 +101,19 @@ def _with_ext_session(context_kwargs: dict, quote_context: dict, decision_contex
             out["key_indicators_json"] = _merge_json(
                 out.get("key_indicators_json"), {"session": session, **extra},
             )
-        out["exit_context_json"] = _merge_json(
-            out.get("exit_context_json"), {"exit_session": session, **extra},
-        )
+        # Merge into a closing fill's exit context when one was built. NULL
+        # still means "context unavailable": a decision context that carries
+        # the key with None (build_exit_context failed) stays NULL. An exit
+        # context whose caller never builds an exit_context_json at all (the
+        # forward-test / module sleeves' {"kind": "exit", "close_reason"})
+        # gets a fresh one with just the session, so their closes are tagged
+        # too. An opening BUY (entry or no context) never gets one.
+        if out.get("exit_context_json") is not None:
+            out["exit_context_json"] = _merge_json(
+                out.get("exit_context_json"), {"exit_session": session, **extra},
+            )
+        elif kind == "exit" and "exit_context_json" not in decision_context:
+            out["exit_context_json"] = _merge_json(None, {"exit_session": session, **extra})
         return out
     except Exception as exc:  # noqa: BLE001 - telemetry only, never blocks the fill
         logger.warning("FMPPaperBroker: extended session tag not recorded: %s", exc)
@@ -610,7 +620,10 @@ class FMPPaperBroker(BrokerBase):
             return reject(f"extended-hours '{session}' session window unknown", eq.EXT_WINDOW_UNKNOWN)
         try:
             ext_quote, ext_reason = await asyncio.to_thread(
-                lambda: self._quote_book.get(intent.symbol, not_before=window[0])
+                lambda: self._quote_book.get(
+                    intent.symbol, not_before=window[0],
+                    wait_seconds=eq.FILL_QUOTE_WAIT_SECONDS,
+                )
             )
         except Exception as exc:  # noqa: BLE001 - fail closed
             return reject(f"Extended-hours quote unavailable: {exc}", eq.EXT_FETCH_FAILED)
