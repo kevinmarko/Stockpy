@@ -3736,6 +3736,26 @@ recorded as `{T: 64, k: 1, w: 0.5, F: 0.03}`. Results:
 
 Nothing was re-tuned to change the verdict: the live configuration is still **not validated**.
 
+### Live HMM temperature follows the calibration test: T 64 -> 20 (2026-11-25)
+
+The operator answered the first open question below: the live temperature follows the calibration
+test. `HMM_CALIBRATION_TEMPERATURE`'s default goes from 64 to **20**, the cell the ensemble run's
+calibration test selected and V3X was validated at (`{T: 20, k: 1, w: 0.5, F: 0.03, C: BAA10Y, E:
+s1,2,42|w504,730}`). Every component of that cell now equals the shipped defaults. T = 64 is not
+validated and that work is deferred.
+
+- **No re-run, no re-tuning.** The 11-23 report stands as is. A re-run with the new default computes
+  six grid cells instead of seven (20 was already in the grid); `EFFECTIVE_TRIALS` stays 15, and the
+  cell choice reads only the grid, so the shipped T matters only when no cell passes.
+- **What changes live**, measured on the six cached ensemble members of the 11-23 run (full table in
+  `docs/regime_model_tuning_guide.md`, "Temperature back to 20"): T = 20 and T = 64 correlate
+  0.992; saturated days 5.9% vs 2.0%; days below risk-on 0.20 27.8% vs 25.3%; crossings of 0.20
+  3.85 vs 3.94 a year (2005-2026).
+- **Still not validated as a whole.** On 2026-11-25 the live runtime-flags store held
+  `PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=0` and `PAPER_PIPELINE_MAX_RUNUP_20D=0.0`, so the live
+  paper rules match no variant and `match_variant` returns before the cell comparison. Probe sizing
+  and the earnings blackout are not replayed. The verdict for main_pipeline stays **not validated**.
+
 ### paper_rules_family on the HMM fit ensemble (2026-11-23): PASS, live config still unvalidated
 
 **Re-run after #1330** (`HMM_ENSEMBLE_SEEDS` [42, 1, 2] × `HMM_ENSEMBLE_WINDOW_DAYS` [504, 730]).
