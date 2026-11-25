@@ -335,7 +335,8 @@ Honest status:
   trades) and one tech/semis cluster (dropping that day gives -0.20; about 11-20 effective trades).
   Allowing for a search across five ceilings the best effect has p = 0.11. If it is trialled later,
   0.10 is the only defensible value (fixed before any result existed); other ceilings would be
-  in-sample. Feature freeze: flipping any entry filter before 30 closed trades confounds the ledger.
+  in-sample. (Written during the feature freeze, which ended 2026-11-24: flipping an entry filter before 30 closed
+  trades would have confounded the ledger. Entry filters are now tested as S3 arms.)
 - `PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS` also stays 0. A read-only event study on the ledger found
   no negative drift around earnings (12 in-window events, mean 3-day abnormal return -1.0%, p = 0.48;
   264 historical events -0.1%, SE 0.4%): earnings exposure adds variance, not drift. With a median

@@ -184,11 +184,11 @@ reads a gated execution queue the pipeline writes.
   virtual leg per study arm for each new main_pipeline entry, exits evaluated on the same row, and
   for entry-rule studies (S3, `execution/entry_rule_arms.py`) legs each arm opens from the cycle's
   BUY candidates under its own caps/regime rules; no orders, no capital, never counts toward the
-  freeze or Kelly; `docs/experiments/`) →
+  paper track record or Kelly; `docs/experiments/`) →
   `StrategyForwardTestStep` (paper-trades every
   variant of the SPY timing strategies as its own sleeve, `strategy_id` `"<pilot>/<variant>"`, in
   the same paper account under the same gates: `execution/forward_test_sleeves.py`; sleeve trades
-  never count toward the freeze, never reach `transactions_store` and never enter main_pipeline's
+  never count toward the paper track record, never reach `transactions_store` and never enter main_pipeline's
   risk context) → `ModuleSleeveStep` (each registered signal module, plus a seeded random
   control, holds its top-`MODULE_SLEEVE_TOP_K` names by raw module score as sleeve `"module/<name>"`,
   picked once per ET session from the cycle's scores, same gates and isolation as the forward-test
