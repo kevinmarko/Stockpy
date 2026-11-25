@@ -1,0 +1,273 @@
+"""main_orchestrator._execute_broker_orders in the paper extended sessions
+(pre 04:00-09:30 ET, post 16:00-20:00 ET).
+
+Offline: the broker is tests/test_execute_broker_orders.py's MockBroker, the
+quotes come from a real ExtendedQuoteBook over an injected fetch, and the
+clock is frozen inside a session. Pins: LIMIT intents with ``session`` set,
+BUY sized off the ask, exits and the ATR stop at the bid, a name with no usable
+quote skipped with the book's reason (decision log + skip counts), the
+session column, and the session gate (overnight / regular unchanged).
+"""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict
+from unittest.mock import MagicMock
+
+import pytest
+
+import main_orchestrator
+from execution.broker_base import OrderSide, OrderType
+from execution.extended_quotes import ExtendedQuoteBook
+from tests.test_execute_broker_orders import (
+    MockBroker,
+    _FakeKillSwitch,
+    _PassThroughRiskGate,
+    _df,
+    _make_ts_store,
+    _tagged_pos,
+)
+
+# 2026-10-05 is a Monday (an NYSE trading day). 12:00 UTC = 08:00 ET (pre);
+# 21:00 UTC = 17:00 ET (post); 02:00 UTC next day = 22:00 ET (closed).
+PRE_NOW = datetime(2026, 10, 5, 12, 0, 0, tzinfo=timezone.utc)
+POST_NOW = datetime(2026, 10, 5, 21, 0, 0, tzinfo=timezone.utc)
+PID = main_orchestrator.PIPELINE_STRATEGY_ID
+
+
+def _payload(bid: float, ask: float, at: datetime, size: float = 100.0) -> list:
+    return [{"symbol": "X", "bidPrice": bid, "askPrice": ask, "bidSize": size,
+             "askSize": size, "timestamp": int((at - timedelta(seconds=20)).timestamp() * 1000)}]
+
+
+def _book(quotes: Dict[str, Any], now: datetime) -> ExtendedQuoteBook:
+    calls: list = []
+
+    def fetch(sym: str):
+        calls.append(sym)
+        q = quotes.get(sym)
+        if isinstance(q, Exception):
+            raise q
+        return q if q is not None else []
+
+    book = ExtendedQuoteBook(max_age_seconds=300, max_spread_bps=75, fetch=fetch, clock=lambda: now)
+    book.calls = calls  # type: ignore[attr-defined]
+    return book
+
+
+def _install(monkeypatch, *, broker: MockBroker, now: datetime, rules_off: bool = True):
+    import execution.fmp_paper_broker as fmp_mod
+    import execution.order_manager as om_mod
+    import execution.risk_gate as risk_mod
+    import transactions_store as ts_mod
+
+    monkeypatch.setattr(main_orchestrator.settings, "ADVISORY_ONLY", False, raising=False)
+    monkeypatch.setattr(main_orchestrator.settings, "PAPER_TRADING", True, raising=False)
+    monkeypatch.setattr(main_orchestrator.settings, "BROKER_BACKEND", "fmp_paper", raising=False)
+    monkeypatch.setattr(main_orchestrator.settings, "PAPER_EXT_LIMIT_BUFFER_BPS", 10.0, raising=False)
+    monkeypatch.setattr(main_orchestrator.settings, "PAPER_PIPELINE_PROBE_WEIGHT", 0.0, raising=False)
+    if rules_off:
+        for key in ("PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR",
+                    "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS"):
+            monkeypatch.setattr(main_orchestrator.settings, key, 0, raising=False)
+        for key in ("PAPER_PIPELINE_ATR_STOP_MULTIPLE", "PAPER_PIPELINE_MAX_RUNUP_20D"):
+            monkeypatch.setattr(main_orchestrator.settings, key, 0.0, raising=False)
+    ctor = MagicMock(name="FMPPaperBroker", return_value=broker)
+    monkeypatch.setattr(fmp_mod, "FMPPaperBroker", ctor)
+    monkeypatch.setattr(ts_mod, "TransactionsStore", lambda *a, **k: _make_ts_store())
+    monkeypatch.setattr(risk_mod, "PreTradeRiskGate", lambda *a, **k: _PassThroughRiskGate())
+    monkeypatch.setattr(om_mod, "GlobalKillSwitch", lambda *a, **k: _FakeKillSwitch(active=False))
+
+    class _Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz is not None else now.replace(tzinfo=None)
+
+    monkeypatch.setattr(main_orchestrator, "datetime", _Frozen)
+    telemetry_mock = MagicMock()
+    monkeypatch.setattr(main_orchestrator, "telemetry", telemetry_mock)
+    return ctor, telemetry_mock
+
+
+def _run(df, *, session, book, **kw):
+    asyncio.run(main_orchestrator._execute_broker_orders(
+        df, dry_run=False, paper_session=session, quote_book=book, **kw))
+
+
+def test_pre_market_buy_is_a_limit_sized_off_the_ask(monkeypatch):
+    broker = MockBroker(equity=100_000.0)
+    ctor, _t = _install(monkeypatch, broker=broker, now=PRE_NOW)
+    book = _book({"AAPL": _payload(199.8, 200.0, PRE_NOW)}, PRE_NOW)
+    _run(_df([{"Symbol": "AAPL", "Action Signal": "BUY", "Kelly Target": 0.1, "Price": 150.0}]),
+         session="pre", book=book)
+
+    assert ctor.call_args.kwargs.get("quote_book") is book, "the shared book reaches the broker"
+    (buy,) = broker.submitted
+    assert buy.side is OrderSide.BUY
+    assert buy.order_type is OrderType.LIMIT
+    assert buy.session == "pre"
+    # 0.1 x 100k / ask 200 (not the stale dashboard 150)
+    assert buy.qty == pytest.approx(main_orchestrator._kelly_target_qty(0.1, 100_000.0, 200.0))
+    assert buy.limit_price == pytest.approx(200.0 * (1 + 10 / 1e4))
+
+
+def test_post_market_signal_exit_is_a_limit_at_the_bid(monkeypatch):
+    broker = MockBroker(positions=[_tagged_pos("MSFT", 5.0, PID)], equity=100_000.0)
+    _install(monkeypatch, broker=broker, now=POST_NOW)
+    book = _book({"MSFT": _payload(300.0, 300.2, POST_NOW)}, POST_NOW)
+    _run(_df([{"Symbol": "MSFT", "Action Signal": "RISK REDUCE", "Kelly Target": 0.0, "Price": 310.0}]),
+         session="post", book=book)
+
+    (sell,) = broker.submitted
+    assert sell.side is OrderSide.SELL and sell.qty == pytest.approx(5.0)
+    assert sell.order_type is OrderType.LIMIT and sell.session == "post"
+    assert sell.limit_price == pytest.approx(300.0 * (1 - 10 / 1e4))
+
+
+def test_exit_with_no_usable_bid_is_not_sent(monkeypatch):
+    broker = MockBroker(positions=[_tagged_pos("MSFT", 5.0, PID)], equity=100_000.0)
+    _install(monkeypatch, broker=broker, now=POST_NOW)
+    # 300 / 310 is far wider than 75 bps: ext_spread_too_wide.
+    book = _book({"MSFT": _payload(300.0, 310.0, POST_NOW)}, POST_NOW)
+    _run(_df([{"Symbol": "MSFT", "Action Signal": "SELL", "Kelly Target": 0.0, "Price": 305.0}]),
+         session="post", book=book)
+    assert broker.submitted == [], "never a sell priced off the stale close"
+
+
+def test_atr_stop_is_evaluated_at_the_bid(monkeypatch):
+    # Entry 100, ATR 2, multiple 2 -> stop level 96. Dashboard close 99 (no
+    # stop), pre-market bid 95 (stop).
+    broker = MockBroker(positions=[_tagged_pos("SPY", 2.0, PID)], equity=100_000.0)
+    _install(monkeypatch, broker=broker, now=PRE_NOW)
+    monkeypatch.setattr(main_orchestrator.settings, "PAPER_PIPELINE_ATR_STOP_MULTIPLE", 2.0, raising=False)
+    monkeypatch.setattr(main_orchestrator.settings, "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS", 0,
+                        raising=False)
+    book = _book({"SPY": _payload(95.0, 95.05, PRE_NOW)}, PRE_NOW)
+    _run(_df([{"Symbol": "SPY", "Action Signal": "HOLD", "Kelly Target": 0.0, "Price": 99.0,
+               "ATR": 2.0}]), session="pre", book=book)
+    (sell,) = broker.submitted
+    assert sell.side is OrderSide.SELL and sell.order_type is OrderType.LIMIT
+    assert sell.session == "pre"
+    assert sell.limit_price == pytest.approx(95.0 * (1 - 10 / 1e4))
+    assert sell.decision_context.get("close_reason") == "stop_atr"
+
+
+def test_atr_stop_not_triggered_by_the_stale_close(monkeypatch):
+    # The dashboard close 95 is below the stop, the live bid 99 is not: no stop.
+    broker = MockBroker(positions=[_tagged_pos("SPY", 2.0, PID)], equity=100_000.0)
+    _install(monkeypatch, broker=broker, now=PRE_NOW)
+    monkeypatch.setattr(main_orchestrator.settings, "PAPER_PIPELINE_ATR_STOP_MULTIPLE", 2.0, raising=False)
+    monkeypatch.setattr(main_orchestrator.settings, "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS", 0,
+                        raising=False)
+    book = _book({"SPY": _payload(99.0, 99.05, PRE_NOW)}, PRE_NOW)
+    _run(_df([{"Symbol": "SPY", "Action Signal": "HOLD", "Kelly Target": 0.0, "Price": 95.0,
+               "ATR": 2.0}]), session="pre", book=book)
+    assert broker.submitted == []
+
+
+def test_buy_without_usable_ask_is_skipped_with_the_book_reason(monkeypatch):
+    broker = MockBroker(equity=100_000.0)
+    _install(monkeypatch, broker=broker, now=PRE_NOW)
+    recorders: list = []
+
+    def _new(cycle_id, now):
+        from data.entry_decision_store import EntryDecisionRecorder
+
+        r = EntryDecisionRecorder(cycle_id or "c1", now)
+        recorders.append(r)
+        return r
+
+    monkeypatch.setattr(main_orchestrator, "_new_entry_decision_recorder", _new)
+    out: dict = {}
+    book = _book({"AAPL": _payload(199.8, 200.0, PRE_NOW),
+                  "THIN": _payload(10.0, 11.0, PRE_NOW)}, PRE_NOW)
+    _run(_df([
+        {"Symbol": "AAPL", "Action Signal": "BUY", "Kelly Target": 0.1, "Price": 150.0},
+        {"Symbol": "THIN", "Action Signal": "BUY", "Kelly Target": 0.1, "Price": 10.0},
+        {"Symbol": "GONE", "Action Signal": "BUY", "Kelly Target": 0.1, "Price": 10.0},
+    ]), session="pre", book=book, may_persist=lambda: False, entry_candidates_out=out)
+
+    assert [i.symbol for i in broker.submitted] == ["AAPL"]
+    (rec,) = recorders
+    by = {d.symbol: d for d in rec.decisions()}
+    assert by["THIN"].outcome == "skipped" and by["THIN"].reason == "ext_spread_too_wide"
+    assert by["GONE"].reason == "ext_no_quote"
+    assert by["THIN"].decision_price is None and by["THIN"].price_source is None
+    assert by["AAPL"].decision_price == pytest.approx(200.0)
+    assert by["AAPL"].price_source == "ext_ask"
+    assert {d.session for d in rec.decisions()} == {"pre"}
+
+
+def test_one_prefetch_covers_held_and_buy_candidates(monkeypatch):
+    broker = MockBroker(positions=[_tagged_pos("MSFT", 5.0, PID)], equity=100_000.0)
+    _install(monkeypatch, broker=broker, now=PRE_NOW)
+    book = _book({"AAPL": _payload(199.8, 200.0, PRE_NOW),
+                  "MSFT": _payload(300.0, 300.2, PRE_NOW)}, PRE_NOW)
+    _run(_df([
+        {"Symbol": "AAPL", "Action Signal": "BUY", "Kelly Target": 0.1, "Price": 150.0},
+        {"Symbol": "MSFT", "Action Signal": "HOLD", "Kelly Target": 0.0, "Price": 310.0},
+        {"Symbol": "IBM", "Action Signal": "HOLD", "Kelly Target": 0.0, "Price": 10.0},
+    ]), session="pre", book=book)
+    assert sorted(book.calls) == ["AAPL", "MSFT"], "held + BUY candidates only, each once"
+
+
+@pytest.mark.parametrize("session", ["closed", None])
+def test_closed_session_places_nothing(monkeypatch, session):
+    broker = MockBroker(equity=100_000.0)
+    ctor, telemetry_mock = _install(monkeypatch, broker=broker, now=PRE_NOW)
+    import shared.market_hours as mh
+
+    monkeypatch.setattr(mh, "paper_session", lambda now, regular_open=None: None)
+    _run(_df([{"Symbol": "AAPL", "Action Signal": "BUY", "Kelly Target": 0.1, "Price": 150.0}]),
+         session=session, book=None)
+    assert broker.submitted == []
+    ctor.assert_not_called()
+    logged = " ".join(str(c.args[0]) for c in telemetry_mock.info.call_args_list if c.args)
+    assert "US market closed" in logged
+
+
+def test_regular_session_orders_stay_market_without_session(monkeypatch):
+    broker = MockBroker(equity=100_000.0)
+    ctor, _t = _install(monkeypatch, broker=broker, now=datetime(2026, 10, 5, 15, 0, tzinfo=timezone.utc))
+    _run(_df([{"Symbol": "AAPL", "Action Signal": "BUY", "Kelly Target": 0.1, "Price": 100.0}]),
+         session="regular", book=None)
+    (buy,) = broker.submitted
+    assert buy.order_type is OrderType.MARKET and buy.session is None and buy.limit_price is None
+    assert buy.qty == pytest.approx(100.0)
+    assert ctor.call_args.kwargs == {}, "the regular broker call is unchanged"
+
+
+def test_no_book_passed_builds_one_for_the_cycle(monkeypatch):
+    broker = MockBroker(equity=100_000.0)
+    ctor, _t = _install(monkeypatch, broker=broker, now=PRE_NOW)
+    import execution.extended_quotes as eq
+
+    made: list = []
+
+    class _B(ExtendedQuoteBook):
+        def __init__(self, **kw):
+            super().__init__(max_age_seconds=300, max_spread_bps=75,
+                             fetch=lambda s: _payload(99.9, 100.0, PRE_NOW), clock=lambda: PRE_NOW)
+            made.append(self)
+
+    monkeypatch.setattr(eq, "ExtendedQuoteBook", _B)
+    _run(_df([{"Symbol": "AAPL", "Action Signal": "BUY", "Kelly Target": 0.1, "Price": 150.0}]),
+         session="pre", book=None)
+    assert len(made) == 1 and ctor.call_args.kwargs["quote_book"] is made[0]
+    assert broker.submitted[0].session == "pre"
+
+
+def test_gate_reason_maps_ext_rejects():
+    from execution.broker_base import OrderResult, OrderStatus
+
+    def res(code):
+        return OrderResult(client_order_id="x", broker_order_id=None, status=OrderStatus.REJECTED,
+                           error_message="extended", quote_context={"session": "pre", "reject_reason": code})
+
+    assert main_orchestrator._gate_reason_from_result(res("ext_stale_quote")) == "ext_stale_quote"
+    assert main_orchestrator._gate_reason_from_result(res("ext_not_marketable")) == "ext_not_marketable"
+    assert main_orchestrator._gate_reason_from_result(res("ext_fetch_failed")) == "ext_fetch_failed"
+    # Cycle-level ext failures keep the generic broker reject (cycle-wide for S3).
+    assert main_orchestrator._gate_reason_from_result(res("ext_wrong_session")) == "rejected:rejected"
+    assert main_orchestrator._gate_reason_from_result(res("ext_insufficient_funds")) == "rejected:rejected"

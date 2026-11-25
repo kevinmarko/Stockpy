@@ -479,3 +479,52 @@ def test_regular_rejections_carry_no_quote_context(tmp_path, monkeypatch):
     with patch("data.fmp_client.quote", return_value=[]):
         r = _run(b, _intent(order_type=OrderType.MARKET, limit_price=None, session=None))
     assert r.status != OrderStatus.FILLED and r.quote_context is None
+
+
+# -- PR-2: the fill's session and quote are persisted -------------------------
+
+def test_quote_context_persisted_in_entry_snapshot_and_exit_context(tmp_path, _clock):
+    import json
+
+    book = FakeBook({"AAPL": _q(99.9, 100.1)})
+    b = _broker(tmp_path, book)
+    buy = _intent(client_order_id="pb1", strategy_id="main_pipeline")
+    buy.decision_context = {"kind": "entry", "provenance": "signal_driven",
+                            "key_indicators_json": json.dumps({"ATR": 1.5})}
+    assert _run(b, buy).status == OrderStatus.FILLED
+    con = sqlite3.connect(str(b.store.engine.url.database))
+    try:
+        (raw,) = con.execute("SELECT key_indicators_json FROM paper_entry_snapshots").fetchone()
+    finally:
+        con.close()
+    ind = json.loads(raw)
+    assert ind["ATR"] == 1.5, "the caller's indicators are kept"
+    assert ind["session"] == "pre"
+    assert ind["ext_quote"]["ask"] == 100.1 and ind["ext_quote"]["fill_side"] == "ask"
+
+    _clock.now = POST_NOW
+    book.quotes["AAPL"] = _q(99.9, 100.1, at=POST_NOW)
+    sell = _intent(client_order_id="ps1", strategy_id="main_pipeline", side=OrderSide.SELL,
+                   limit_price=99.8, session="post")
+    sell.decision_context = {"kind": "exit", "close_reason": "signal_sell",
+                             "exit_context_json": json.dumps({"signal": "SELL"})}
+    assert _run(b, sell).status == OrderStatus.FILLED
+    con = sqlite3.connect(str(b.store.engine.url.database))
+    try:
+        (raw,) = con.execute("SELECT exit_context_json FROM paper_closed_trades").fetchone()
+    finally:
+        con.close()
+    ex = json.loads(raw)
+    assert ex["signal"] == "SELL"
+    assert ex["exit_session"] == "post"
+    assert ex["ext_quote"]["bid"] == 99.9 and ex["ext_quote"]["fill_side"] == "bid"
+
+
+def test_regular_fill_kwargs_unchanged_by_ext_tagging():
+    from execution.fmp_paper_broker import _with_ext_session
+
+    kw = {"close_reason": "x"}
+    out = _with_ext_session(kw, {"session": "pre", "bid": 1.0}, None)
+    assert kw == {"close_reason": "x"}, "input not mutated"
+    assert "key_indicators_json" not in out, "no entry snapshot is created without an entry context"
+    assert "exit_session" in out["exit_context_json"]

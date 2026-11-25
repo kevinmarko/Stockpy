@@ -606,3 +606,131 @@ class ExtendedQuoteBook:
         outcomes at fetch time (fetch failures included)."""
         with self._lock:
             return {"fetches": self._fetches, "reasons": dict(self._reasons)}
+
+
+# ---------------------------------------------------------------------------
+# PR-2 wiring helpers (shared by main_pipeline, every sleeve and the shadow)
+# ---------------------------------------------------------------------------
+
+EXTENDED_SESSIONS = ("pre", "post")
+
+#: Book reasons that mean the vendor did not serve us (S3 quote-outage rule).
+#: ``ext_stale_quote`` / ``ext_no_quote`` / ``ext_spread_too_wide`` are a
+#: served answer about a thin or quiet name, not an outage.
+EXT_OUTAGE_REASONS = frozenset({EXT_FETCH_FAILED, EXT_FMP_UNAVAILABLE})
+
+#: Per-symbol reasons a paper caller records as a skip (book reasons plus the
+#: broker's "quote moved past the limit"). Every other broker extended reject
+#: (wrong session, no book, clock, window, funds) is a cycle-level failure and
+#: keeps the caller's generic reject reason.
+EXT_SYMBOL_REASONS = frozenset({
+    EXT_NO_QUOTE, EXT_STALE_QUOTE, EXT_SPREAD_TOO_WIDE, EXT_BAD_QUOTE,
+    EXT_FETCH_FAILED, EXT_FMP_UNAVAILABLE, EXT_PREFETCH_DEADLINE, EXT_NOT_FETCHED,
+    EXT_NOT_MARKETABLE,
+})
+
+#: ``context_extras`` key of the cycle's one shared book (pipeline/production_steps.py).
+CTX_BOOK_KEY = "ext_quote_book"
+
+
+def is_extended(session: Any) -> bool:
+    return session in EXTENDED_SESSIONS
+
+
+def resolve_paper_session(
+    now_utc: datetime, market_open: Optional[Callable[[datetime], bool]] = None,
+) -> Optional[str]:
+    """``shared.market_hours.paper_session(now_utc)`` with the regular-session
+    reading from ``market_open(now_utc)`` when given (the broker step's one
+    clock reading, or a test's), else read live. A raise is the caller's to
+    handle (they fail closed: no session = no trading)."""
+    from shared.market_hours import paper_session
+
+    regular = None if market_open is None else bool(market_open(now_utc))
+    return paper_session(now_utc, regular_open=regular)
+
+
+def session_not_before(now_utc: datetime, session: Any) -> Optional[datetime]:
+    """The ``not_before`` floor for ``session``'s quotes (its window start);
+    None for a regular session or an unknown window."""
+    if not is_extended(session):
+        return None
+    from shared.market_hours import paper_session_window
+
+    window = paper_session_window(now_utc, session)
+    return window[0] if window else None
+
+
+def ext_limit_price(side: str, touch: Optional[float]) -> Optional[float]:
+    """The LIMIT an extended-hours paper order carries: ask x (1 + buffer)
+    for a BUY, bid x (1 - buffer) for a SELL (``PAPER_EXT_LIMIT_BUFFER_BPS``).
+    The broker still fills at the touch; the limit only bounds it."""
+    from settings import settings
+
+    return ExtendedQuoteBook.limit_price(
+        side, touch, float(getattr(settings, "PAPER_EXT_LIMIT_BUFFER_BPS", 10.0)),
+    )
+
+
+def prefetch_deadline_seconds() -> float:
+    """Wall-clock budget for one prefetch: a quarter of the step timeout, at
+    most 120 s (about 460 symbols at the measured 0.26 s per call)."""
+    from settings import settings
+
+    step = _finite(getattr(settings, "PIPELINE_STEP_TIMEOUT_SECONDS", 1800)) or 1800.0
+    return max(1.0, min(120.0, 0.25 * step))
+
+
+def ext_reject_reason(result: Any) -> Optional[str]:
+    """The per-symbol extended-hours reason of a broker result
+    (``OrderResult.quote_context["reject_reason"]`` in
+    :data:`EXT_SYMBOL_REASONS`), else None."""
+    qc = getattr(result, "quote_context", None)
+    if not isinstance(qc, dict):
+        return None
+    why = qc.get("reject_reason")
+    return why if why in EXT_SYMBOL_REASONS else None
+
+
+def quote_summary(quote: Optional[ExtQuote]) -> Optional[Dict[str, Any]]:
+    """JSON-safe summary of a quote (decision context, report rows)."""
+    if quote is None:
+        return None
+    return {
+        "bid": quote.bid, "ask": quote.ask, "bid_size": quote.bid_size,
+        "ask_size": quote.ask_size, "quote_ts": quote.ts.isoformat(),
+        "spread_bps": round(quote.spread_bps, 3),
+    }
+
+
+def ext_price_rows(
+    rows: Any, book: Any, symbols: Iterable[str], *, not_before: Optional[datetime],
+) -> Tuple[Dict[str, Any], Dict[str, Optional[str]]]:
+    """``(rows', reasons)``: a copy of ``{SYMBOL: row}`` where each of
+    ``symbols`` (held names: exits and stops) has ``Price`` replaced by the
+    book's BID (the price a sell gets in an extended session), and the
+    dashboard price kept as ``Price_Regular_Close``. A symbol with no usable
+    bid gets ``Price`` NaN, so a stop on it is not evaluated and a signal exit
+    has no price (never the stale close; CONSTRAINT #4). ``reasons`` maps each
+    symbol to its book reason (None = usable). Uses ``book.get`` (may fetch:
+    synchronous, run it off the event loop)."""
+    out: Dict[str, Any] = {str(k).strip().upper(): v for k, v in dict(rows or {}).items()}
+    reasons: Dict[str, Optional[str]] = {}
+    for raw in symbols:
+        sym = str(raw or "").strip().upper()
+        if not sym or sym in reasons:
+            continue
+        try:
+            quote, why = book.get(sym, not_before=not_before)
+        except Exception as exc:  # noqa: BLE001 - fail closed for this symbol
+            logger.warning("extended quote for %s failed: %s", sym, type(exc).__name__)
+            quote, why = None, EXT_FETCH_FAILED
+        reasons[sym] = why
+        row = out.get(sym)
+        if row is None:
+            continue
+        new = dict(row)
+        new["Price_Regular_Close"] = row.get("Price")
+        new["Price"] = quote.bid if quote is not None else float("nan")
+        out[sym] = new
+    return out, reasons

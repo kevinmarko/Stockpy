@@ -72,6 +72,43 @@ def _finite_or_none(value) -> Optional[float]:
     return f if math.isfinite(f) else None
 
 
+def _merge_json(raw: Optional[str], extra: dict) -> str:
+    """``raw`` (a JSON object string or None) with ``extra``'s keys added.
+    A non-object ``raw`` is kept under ``"original"``."""
+    import json
+
+    base: dict = {}
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            parsed = raw
+        base = parsed if isinstance(parsed, dict) else {"original": parsed}
+    base.update(extra)
+    return json.dumps(base, default=str)
+
+
+def _with_ext_session(context_kwargs: dict, quote_context: dict, decision_context) -> dict:
+    """``context_kwargs`` plus the extended-hours session tag (see the caller).
+    Never raises: on any failure the kwargs are returned unchanged."""
+    try:
+        out = dict(context_kwargs)
+        session = quote_context.get("session")
+        quote = {k: v for k, v in quote_context.items() if k != "session"}
+        kind = decision_context.get("kind") if isinstance(decision_context, dict) else None
+        if kind == "entry":
+            out["key_indicators_json"] = _merge_json(
+                out.get("key_indicators_json"), {"session": session, "ext_quote": quote},
+            )
+        out["exit_context_json"] = _merge_json(
+            out.get("exit_context_json"), {"exit_session": session, "ext_quote": quote},
+        )
+        return out
+    except Exception as exc:  # noqa: BLE001 - telemetry only, never blocks the fill
+        logger.warning("FMPPaperBroker: extended session tag not recorded: %s", exc)
+        return context_kwargs
+
+
 def _wall_clock_utc() -> datetime:
     """The real current UTC time (tests patch this)."""
     return datetime.now(timezone.utc)
@@ -440,6 +477,15 @@ class FMPPaperBroker(BrokerBase):
         except Exception as ctx_err:  # noqa: BLE001
             logger.warning(f"FMPPaperBroker: decision context ignored for {intent.symbol}: {ctx_err}")
             context_kwargs = {}
+        # Extended-hours fills carry their session and the quote they used
+        # into the entry snapshot (key_indicators_json["session"/"ext_quote"],
+        # only when the intent has an entry context) and the closed trade
+        # (exit_context_json["exit_session"/"ext_quote"]; the store reads it
+        # only on a closing fill). Regular fills are untouched.
+        if quote_context is not None:
+            context_kwargs = _with_ext_session(
+                context_kwargs, quote_context, getattr(intent, "decision_context", None),
+            )
         # A/B/C rule-testing arm tag: forwarded only when set, so an untagged
         # intent makes exactly the apply_fill call it always made.
         _arm = getattr(intent, "experiment_arm", None)
