@@ -76,6 +76,6 @@ module-level caches (`_CYCLE_*`, `_BOOTSTRAP_MEMO`) are lock-guarded and bounded
 | # | Commit | Regression test | Write-up |
 |---|--------|-----------------|----------|
 | F1 | `806e67364` | `tests/test_position_sizer_nonfinite_ceiling.py` (13 cases; 8 failed before) | `docs/known_issues/sizing_nonfinite_ceiling_disables_clamp_2026_11.md` |
-| F2 | see `git log` (commit after F1) | `tests/test_vol_target_nonfinite_inputs.py` (failed before: `target_vol=nan` → 2.0) | `docs/known_issues/vol_target_nan_input_saturates_at_max_leverage_2026_11.md` |
+| F2 | `144e8caae` | `tests/test_vol_target_nonfinite_inputs.py` (failed before: `target_vol=nan` → 2.0) | `docs/known_issues/vol_target_nan_input_saturates_at_max_leverage_2026_11.md` |
 
 Targeted verification (2026-11-25): every `tests/*.py` importing `clamp_with_binding` / `apply_portfolio_gross_cap` / `size_position` (13 files, 316 passed) and `tests/test_vol_target*.py`, `test_kelly*.py`, `test_sizing_properties.py`, `test_strategy_engine.py`, `test_advisory_sizing_guardrail.py` (215 passed). Full gates not run (operator's session).
