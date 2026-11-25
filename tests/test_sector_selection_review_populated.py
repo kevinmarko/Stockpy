@@ -29,6 +29,15 @@ _DOC_SEQ = itertools.count()
 from data.sector_selection_heat import compute_spec_sector_heat
 
 
+# A second sector with a different volume: min-max normalisation needs a
+# real cross-sector range (one sector alone is "no_cross_sector_range").
+_SECTORS = ["Technology", "Healthcare"]
+
+
+def _other_sector_docs(n=1):
+    return [_doc(symbol="JNJ", source_name="gdelt", final_weighted_score=0.1) for _ in range(n)]
+
+
 def _doc(**overrides):
     base = dict(
         as_of=datetime(2026, 7, 21, 14, 0, tzinfo=timezone.utc),  # 10:00 ET
@@ -49,12 +58,13 @@ class TestReviewTermGenuinelyPopulated:
             _doc(source_name="gdelt", final_weighted_score=0.4),
             _doc(source_name="reddit", final_weighted_score=0.2),
             _doc(source_name="reddit", final_weighted_score=-0.1),
+            *_other_sector_docs(),
         ])
 
         with patch("settings.settings.SECTOR_SELECTION_ENABLED", True):
             result = compute_spec_sector_heat(
-                ["Technology"],
-                ticker_sector_map={"AAPL": "Technology"},
+                _SECTORS,
+                ticker_sector_map={"AAPL": "Technology", "JNJ": "Healthcare"},
                 as_of=datetime(2026, 7, 21, 20, 30, tzinfo=timezone.utc),  # post-close
                 historical_store=store,
             )
@@ -72,12 +82,13 @@ class TestReviewTermGenuinelyPopulated:
         store.save_sentiment_documents([
             _doc(source_name="gdelt", final_weighted_score=0.4),
             _doc(source_name="stocktwits", final_weighted_score=0.3),
+            *_other_sector_docs(),
         ])
 
         with patch("settings.settings.SECTOR_SELECTION_ENABLED", True):
             result = compute_spec_sector_heat(
-                ["Technology"],
-                ticker_sector_map={"AAPL": "Technology"},
+                _SECTORS,
+                ticker_sector_map={"AAPL": "Technology", "JNJ": "Healthcare"},
                 as_of=datetime(2026, 7, 21, 20, 30, tzinfo=timezone.utc),
                 historical_store=store,
             )
@@ -94,12 +105,13 @@ class TestReviewTermGenuinelyPopulated:
         store.save_sentiment_documents([
             _doc(source_name="gdelt", final_weighted_score=0.4),
             _doc(source_name="yahoo_rss", final_weighted_score=0.1),
+            *_other_sector_docs(),
         ])
 
         with patch("settings.settings.SECTOR_SELECTION_ENABLED", True):
             result = compute_spec_sector_heat(
-                ["Technology"],
-                ticker_sector_map={"AAPL": "Technology"},
+                _SECTORS,
+                ticker_sector_map={"AAPL": "Technology", "JNJ": "Healthcare"},
                 as_of=datetime(2026, 7, 21, 20, 30, tzinfo=timezone.utc),
                 historical_store=store,
             )
@@ -120,12 +132,13 @@ class TestReviewTermGenuinelyPopulated:
             # This cycle's actual news for the symbol under test -- no
             # comment-class row this specific window.
             _doc(symbol="AAPL", source_name="gdelt", final_weighted_score=0.4),
+            *_other_sector_docs(2),
         ])
 
         with patch("settings.settings.SECTOR_SELECTION_ENABLED", True):
             result = compute_spec_sector_heat(
-                ["Technology"],
-                ticker_sector_map={"AAPL": "Technology", "MSFT": "Technology"},
+                _SECTORS,
+                ticker_sector_map={"AAPL": "Technology", "MSFT": "Technology", "JNJ": "Healthcare"},
                 as_of=datetime(2026, 7, 21, 20, 30, tzinfo=timezone.utc),
                 historical_store=store,
             )

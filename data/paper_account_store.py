@@ -390,6 +390,34 @@ _OPTION_SYMBOL_REGEX = re.compile(
 )
 
 
+
+def _invalid_option_order_inputs(
+    net_cash_impact: Any,
+    commission_and_fees: Any,
+    collateral_required: Any,
+) -> Optional[str]:
+    """Reason string when a multi-leg/roll order's cash inputs are unusable,
+    else None. NaN passes `x < 0` / `x > 0` comparisons silently, so every
+    value is checked for finiteness first (CLAUDE.md: NaN never passes a
+    clamp). ``collateral_required`` may be None (no collateral needed)."""
+    try:
+        nci = float(net_cash_impact)
+        fees = float(commission_and_fees)
+    except (TypeError, ValueError):
+        return "net_cash_impact/commission_and_fees not numeric"
+    if not math.isfinite(nci):
+        return "net_cash_impact not finite"
+    if not (math.isfinite(fees) and fees >= 0.0):
+        return "commission_and_fees not finite and >= 0"
+    if collateral_required is not None:
+        try:
+            coll = float(collateral_required)
+        except (TypeError, ValueError):
+            return "collateral_required not numeric"
+        if not math.isfinite(coll):
+            return "collateral_required not finite"
+    return None
+
 class PaperAccountStore:
 
     def __init__(self, db_url: Optional[str] = None, *, readonly: bool = False):
@@ -1756,14 +1784,26 @@ class PaperAccountStore:
                 logger.info("Paper fill %s already applied; skipping duplicate.", client_order_id)
                 return True
 
-            # Validate all legs have a positive fill_price before processing
+            # Validate every leg's fill_price/qty and the order-level cash
+            # inputs before processing. `x <= 0.0` is False for NaN, so the
+            # check is `not (isfinite(x) and x > 0)` (same as apply_fill): a
+            # NaN that got through would make `acc.cash_balance +=
+            # net_cash_impact` NaN for good (bug sweep 2026-11, P4).
+            _ml_reason = _invalid_option_order_inputs(
+                net_cash_impact, commission_and_fees, collateral_required
+            )
             for leg in legs:
                 try:
                     price = float(leg.get("fill_price", 0.0))
-                    if price <= 0.0:
-                        raise ValueError("Price must be positive")
+                    if not (math.isfinite(price) and price > 0.0):
+                        raise ValueError("Price must be positive and finite")
+                    leg_qty_chk = float(leg.get("qty", contracts))
+                    if not (math.isfinite(leg_qty_chk) and leg_qty_chk > 0.0):
+                        raise ValueError("Leg qty must be positive and finite")
+                    if _ml_reason is not None:
+                        raise ValueError(_ml_reason)
                 except (ValueError, TypeError):
-                    logger.warning(f"Rejecting multi-leg order {client_order_id}: missing or invalid fill_price in leg")
+                    logger.warning(f"Rejecting multi-leg order {client_order_id}: missing or invalid fill_price/qty/cash input in leg")
                     self._insert_order(
                         # Bare `symbol`, matching every other rejection/success
                         # path in this file -- strategy attribution lives in
@@ -1776,6 +1816,14 @@ class PaperAccountStore:
                         strategy_id, pilot_id, experiment_arm, None, "parent"
                     )
                     return False
+            if _ml_reason is not None:  # an order with no legs skips the loop
+                logger.warning("Rejecting multi-leg order %s: %s", client_order_id, _ml_reason)
+                self._insert_order(
+                    session, client_order_id, symbol, "SELL",
+                    float(contracts), 0.0, None, OrderStatus.REJECTED, float(contracts),
+                    strategy_id, pilot_id, experiment_arm, None, "parent"
+                )
+                return False
 
             # Check cash sufficiency
             if net_cash_impact < 0 and acc.cash_balance < abs(net_cash_impact):
@@ -2014,23 +2062,41 @@ class PaperAccountStore:
                 logger.info("Paper fill %s already applied; skipping duplicate.", client_order_id)
                 return True
 
-            # Validate all legs have a positive price before processing
+            # Validate all legs have a positive, finite price and qty (and the
+            # order-level cash inputs are finite) before processing -- the
+            # same NaN-safe form as apply_fill (bug sweep 2026-11, P4).
+            _roll_reason = _invalid_option_order_inputs(
+                net_cash_impact, commission_and_fees, collateral_required
+            )
             for leg in all_legs:
                 try:
                     price_val = leg.get("fill_price")
                     if price_val is None:
                         price_val = leg.get("raw_price")
                     price = float(price_val if price_val is not None else 0.0)
-                    if price <= 0.0:
-                        raise ValueError("Price must be positive")
+                    if not (math.isfinite(price) and price > 0.0):
+                        raise ValueError("Price must be positive and finite")
+                    leg_qty_chk = float(leg.get("qty", contracts))
+                    if not (math.isfinite(leg_qty_chk) and leg_qty_chk > 0.0):
+                        raise ValueError("Leg qty must be positive and finite")
+                    if _roll_reason is not None:
+                        raise ValueError(_roll_reason)
                 except (ValueError, TypeError):
-                    logger.warning(f"Rejecting roll order {client_order_id}: missing or invalid fill_price/raw_price in leg")
+                    logger.warning(f"Rejecting roll order {client_order_id}: missing or invalid fill_price/raw_price/qty/cash input in leg")
                     self._insert_order(
                         session, client_order_id, f"ROLL {symbol}", "BUY" if net_cash_impact < 0 else "SELL",
                         float(contracts), 0.0, None, OrderStatus.REJECTED, float(contracts),
                         strategy_id, pilot_id, experiment_arm, None, "parent"
                     )
                     return False
+            if _roll_reason is not None:  # a roll with no legs skips the loop
+                logger.warning("Rejecting roll order %s: %s", client_order_id, _roll_reason)
+                self._insert_order(
+                    session, client_order_id, f"ROLL {symbol}", "SELL",
+                    float(contracts), 0.0, None, OrderStatus.REJECTED, float(contracts),
+                    strategy_id, pilot_id, experiment_arm, None, "parent"
+                )
+                return False
 
             # Check cash sufficiency
             if net_cash_impact < 0 and acc.cash_balance < abs(net_cash_impact):
@@ -2985,8 +3051,17 @@ class PaperAccountStore:
                 # Resolve underlying spot price
                 spot = None
                 quote = quotes.get(ticker.upper())
-                if quote and getattr(quote, "price", None):
-                    spot = float(quote.price)
+                if quote is not None:
+                    try:
+                        _spot_raw = float(getattr(quote, "price", None))
+                    except (TypeError, ValueError):
+                        _spot_raw = None
+                    # A NaN spot is truthy and `max(0.0, nan - strike)` is
+                    # 0.0, so it used to settle an in-the-money option
+                    # EXPIRED worthless. Non-finite or <= 0 is "spot unknown"
+                    # (bug sweep 2026-11, P4).
+                    if _spot_raw is not None and math.isfinite(_spot_raw) and _spot_raw > 0.0:
+                        spot = _spot_raw
                 if spot is None:
                     # No honest spot price available -- do NOT fabricate one
                     # (CONSTRAINT #4). Leave the position open so a later
@@ -2994,7 +3069,7 @@ class PaperAccountStore:
                     # settle it at its actual intrinsic value instead of
                     # silently forcing it to zero.
                     logger.warning(
-                        "settle_expired_options: no quote available for %s "
+                        "settle_expired_options: no usable (finite, > 0) quote for %s "
                         "(expired %s); skipping settlement rather than "
                         "fabricating spot=strike.",
                         ticker, exp_str,

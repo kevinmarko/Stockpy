@@ -155,6 +155,27 @@ def test_submit_order_fills_multi_leg_options_order():
 
 
 
+@pytest.mark.parametrize("bad_price", [float("nan"), float("inf")])
+def test_submit_order_rejects_non_finite_option_leg_price(bad_price):
+    """Bug sweep 2026-11 (data layer, P4): `leg_price <= 0` is False for NaN,
+    so a NaN leg price used to reach the paper ledger as a real fill price.
+    It must be rejected as a missing price before any ledger write."""
+    broker = FMPPaperBroker(db_url=_db_url())
+    cash_before = broker.store.get_account().cash
+    intent = _intent(
+        strategy_id="bull_call_spread", symbol="AAPL", qty=1.0,
+        legs=[
+            {"symbol": "AAPL 2026-09-18 $150.00 CALL", "ratio_qty": 1.0, "side": OrderSide.BUY, "price": 2.50},
+            {"symbol": "AAPL 2026-09-18 $155.00 CALL", "ratio_qty": 1.0, "side": OrderSide.SELL, "price": bad_price},
+        ],
+    )
+    result = asyncio.run(broker.submit_order(intent))
+    assert result.status == OrderStatus.REJECTED
+    assert "missing price for option leg" in (result.error_message or "").lower()
+    assert broker.store.get_open_positions() == []
+    assert broker.store.get_account().cash == pytest.approx(cash_before)
+
+
 def test_submit_order_rejects_non_positive_quantity():
     broker = FMPPaperBroker(db_url=_db_url())
     with patch("data.fmp_client.quote") as mock_quote:
