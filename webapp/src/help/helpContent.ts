@@ -32,6 +32,12 @@ export interface TabHelp {
 /** A glossary definition: static prose, or a live-threshold template. */
 export type GlossaryValue = string | ((t: Thresholds | null) => string);
 
+/** One-line note the Forecasts screen shows beside its side-by-side
+ *  price-return / total-return scores (operator decision 2026-11-25: show
+ *  both conventions). Same text as the "price vs total return" glossary entry. */
+export const FORECAST_CONVENTION_NOTE =
+  "Price return scores a forecast against the plain share price, which drops by the dividend on each ex-date; total return (incl. dividends) adds the dividends back. Monte Carlo forecasts the raw price (its drift has the dividend yield taken out), so on dividend payers it looks low, and its band looks too narrow, on total return. Skill weights and the naive gate use total return.";
+
 /** term key (lower-case) → plain-English definition. */
 export const GLOSSARY: Record<string, GlossaryValue> = {
   "live trade proposal":
@@ -133,6 +139,7 @@ export const GLOSSARY: Record<string, GlossaryValue> = {
     "A multi-horizon, probabilistic price projection — never a guarantee. An input that can't be computed shows '—', never a fabricated number.",
   "naive gate": (t) =>
     `A check on each model before its forecast is blended: a model is admitted only if, on matured outcomes in the recent skill window (its length is shown on the Forecasts screen), its median log error is at least ${fmtPct(t?.forecast_gate_min_improvement, 1, { fromFraction: true })} lower than that of the naive 'price stays flat' forecast, on at least ${fmtNum(t?.forecast_gate_min_obs, 0)} scored pairs. If no model qualifies, the naive forecast is published (the 'naive' badge). When the gate is off it runs in shadow: its decisions are recorded but the plain blend is published. The Forecasts screen shows which mode is live.`,
+  "price vs total return": FORECAST_CONVENTION_NOTE,
   "skill vs naive":
     "How a model's past forecasts compare with the naive forecast (today's price, unchanged) on the same days: the median absolute log error of each (0.02 is about 2%), the share of days the model was closer, a sign-test p-value (a small p means the win/loss split is unlikely to be luck) and how often it called the direction right. Only matured outcomes count; a model with no scored days shows the reason instead of a number.",
   "forecast z":
@@ -375,7 +382,7 @@ export const TAB_HELP: Record<string, TabHelp> = {
     title: "Forecasts",
     description:
       "The pipeline's published 10/30/60/90-day forecasts for every tracked symbol, read from the last run (nothing is refit here), with their Monte Carlo bands and badges when a horizon published the naive forecast or a fallback. Pick a symbol to see what its forecast changed this cycle (score points, the action tier without them, advisory rules, the sell-zone top) and its ledger: skill against the naive 'price stays flat' forecast per model, and what the naive gate admitted or rejected and why. Anything not measured shows '—' or 'unavailable' with the reason, never a fabricated number.",
-    keyConcepts: ["forecast", "naive gate", "skill vs naive", "mc band coverage", "forecast z"],
+    keyConcepts: ["forecast", "naive gate", "skill vs naive", "price vs total return", "mc band coverage", "forecast z"],
   },
   sentiment: {
     title: "Sentiment Dynamics",
