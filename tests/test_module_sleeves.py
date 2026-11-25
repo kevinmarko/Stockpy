@@ -760,7 +760,14 @@ def test_main_pipeline_risk_context_excludes_module_sleeves():
 
     import main_orchestrator
 
+    from types import SimpleNamespace
+
+    from execution.module_sleeve_ids import CONTROL_SLEEVE_ID, main_pipeline_risk_positions
+
     src = inspect.getsource(main_orchestrator._execute_broker_orders)
-    assert "is_paper_sleeve_strategy(p.strategy_id)" in src
+    assert "open_positions=main_pipeline_risk_positions(open_pos)" in src
+    book = [SimpleNamespace(strategy_id=s) for s in
+            ("main_pipeline", "module/momentum", CONTROL_SLEEVE_ID, "Manual Trade")]
+    assert [p.strategy_id for p in main_pipeline_risk_positions(book)] == ["main_pipeline", "Manual Trade"]
     own = "own_pos = [p for p in open_pos if p.strategy_id == PIPELINE_STRATEGY_ID]"
     assert own in src

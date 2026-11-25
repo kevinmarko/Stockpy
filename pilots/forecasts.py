@@ -291,6 +291,33 @@ def _skill_rows(models: Any) -> List[Dict[str, Any]]:
     return rows
 
 
+#: Which realized outcome each existing field is scored on (2026-11-25,
+#: operator: "show both"). ``skill`` is total return (price plus dividends,
+#: ``actual_price``) -- the basis of the blend weights and the naive gate.
+#: ``mc_coverage`` is the plain share price with a total-return fallback for
+#: rows scored before the price column existed (``band_actual_sql``), the
+#: same outcome the band calibration reads. The ``*_price_return`` /
+#: ``mc_coverage_by_convention`` fields score each convention strictly, with
+#: no fallback between them.
+SCORING_CONVENTIONS_NOTE: Dict[str, str] = {
+    "skill": "total_return",
+    "skill_price_return": "price_return",
+    "mc_coverage": "price_return_with_total_return_fallback",
+    "mc_coverage_by_convention": "price_return and total_return, each strict",
+}
+
+
+def _coverage_cell(cov: Any) -> Dict[str, Any]:
+    cov = cov if isinstance(cov, Mapping) else {}
+    n_cov = cov.get("n")
+    return {
+        "n": int(n_cov) if isinstance(n_cov, int) else 0,
+        "empirical": _finite_or_none(cov.get("empirical_coverage")),
+        "nominal": _finite_or_none(cov.get("nominal_coverage")),
+        "reason": cov.get("reason"),
+    }
+
+
 def _empty_summary(sym: str, reason: str) -> Dict[str, Any]:
     gate = _gate_settings()
     return {
@@ -298,6 +325,7 @@ def _empty_summary(sym: str, reason: str) -> Dict[str, Any]:
         "as_of": None,
         "window_days": gate["window_days"],
         "gate": gate,
+        "scoring_conventions": dict(SCORING_CONVENTIONS_NOTE),
         "horizons": {},
         "reason": reason,
     }
@@ -319,13 +347,28 @@ def forecast_summary(
             skill: [{model, n, median_abs_log_error, naive_median_abs_log_error,
                      pct_beating_naive, wins, losses, ties, sign_test_p,
                      direction_hit_rate, direction_n}], skill_reason,
+            skill_price_return: [same row shape], skill_price_return_reason,
             gate: {last_decision: null | {forecast_day, forecast_ts,
                                           fallback_to_naive, admitted},
                    evaluation: null | {admitted, rejected: {model: reason},
                                        fallback_to_naive},
                    evaluation_note, reason},
-            mc_coverage: {n, empirical, nominal, reason}}},
+            mc_coverage: {n, empirical, nominal, reason},
+            mc_coverage_by_convention: {price_return: {n, empirical, nominal,
+                                                       reason},
+                                        total_return: {...}}}},
+         scoring_conventions: {field: convention},
          reason}
+
+    Two scoring conventions are shown side by side (operator, 2026-11-25):
+    ``skill`` scores every model on total return (``actual_price``) and
+    ``skill_price_return`` on the plain share price (``actual_price_raw``);
+    rows without the price outcome are left out of the latter, never filled
+    from the total-return one. ``mc_coverage`` is unchanged (price, with a
+    total-return fallback on old rows); ``mc_coverage_by_convention`` checks
+    the band against each outcome strictly. The Monte Carlo band forecasts
+    the price (its drift has the dividend yield taken out), so its
+    total-return coverage reads low on dividend payers by design.
 
     ``skill`` uses ``ForecastTracker.skill_vs_naive`` over
     ``FORECAST_SKILL_WINDOW_DAYS``; the gate ``evaluation`` is
@@ -366,6 +409,7 @@ def forecast_summary(
         "as_of": now.isoformat(),
         "window_days": window,
         "gate": gate,
+        "scoring_conventions": dict(SCORING_CONVENTIONS_NOTE),
         "horizons": {},
         "reason": None,
     }
@@ -393,6 +437,19 @@ def forecast_summary(
         cell["skill"] = _skill_rows(skill.get("models") if isinstance(skill, Mapping) else None)
         cell["skill_reason"] = (skill.get("reason") if isinstance(skill, Mapping) else "error") or None
         any_data = any_data or bool(cell["skill"])
+
+        try:
+            skill_pr = tracker.skill_vs_naive(h, window, symbol=sym, convention="price_return")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("skill_vs_naive(price_return) failed for %s h=%d: %s", sym, h, exc)
+            skill_pr = {"models": {}, "reason": "error"}
+        cell["skill_price_return"] = _skill_rows(
+            skill_pr.get("models") if isinstance(skill_pr, Mapping) else None
+        )
+        cell["skill_price_return_reason"] = (
+            (skill_pr.get("reason") if isinstance(skill_pr, Mapping) else "error") or None
+        )
+        any_data = any_data or bool(cell["skill_price_return"])
 
         gate_reason = gate_stats.get("reason") if isinstance(gate_stats, Mapping) else "error"
         evaluation = None
@@ -432,15 +489,19 @@ def forecast_summary(
         except Exception as exc:  # noqa: BLE001
             logger.debug("coverage_report failed for %s h=%d: %s", sym, h, exc)
             cov = {"n": 0, "empirical_coverage": None, "nominal_coverage": None, "reason": "error"}
-        cov = cov if isinstance(cov, Mapping) else {}
-        n_cov = cov.get("n")
-        cell["mc_coverage"] = {
-            "n": int(n_cov) if isinstance(n_cov, int) else 0,
-            "empirical": _finite_or_none(cov.get("empirical_coverage")),
-            "nominal": _finite_or_none(cov.get("nominal_coverage")),
-            "reason": cov.get("reason"),
-        }
+        cell["mc_coverage"] = _coverage_cell(cov)
         any_data = any_data or bool(cell["mc_coverage"]["n"])
+        by_conv: Dict[str, Any] = {}
+        for conv in ("price_return", "total_return"):
+            try:
+                c = tracker.coverage_report(
+                    sym, h, window_days=window, model_name=MODEL_MONTE_CARLO, convention=conv,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("coverage_report(%s) failed for %s h=%d: %s", conv, sym, h, exc)
+                c = {"n": 0, "empirical_coverage": None, "nominal_coverage": None, "reason": "error"}
+            by_conv[conv] = _coverage_cell(c)
+        cell["mc_coverage_by_convention"] = by_conv
         out["horizons"][str(h)] = cell
 
     if not any_data:

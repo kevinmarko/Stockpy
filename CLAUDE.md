@@ -542,7 +542,8 @@ below comes from a defect found on 2026-11-22.
   regime multiplier and meta-label composite (unmeasured → 0) and keeps its own, tighter 5% per-position cap. Production Kelly (StrategyEngine's aggregate path and the advisory
   path, both via `sizing/kelly.py::aggregate_kelly_lower_bound`) reads only allowlisted model
   trades (`execution/model_trade_policy.py`) entered on or after `KELLY_SAMPLE_START_DATE` from the
-  `transactions_store` `trades` ledger and sizes from a bootstrap lower bound; manual and broker
+  `transactions_store` `trades` ledger and sizes from a bootstrap lower bound (the per-strategy path,
+  `kelly_sizing_for_strategy`, which no production caller uses, samples the same way); manual and broker
   trades still must never be written there
   (`data/broker_fills_store.py` stays structurally separate).
 - Snapshot parity: fields added to `output/state_snapshot.json` must be written by both writers or
