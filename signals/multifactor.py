@@ -26,13 +26,15 @@ Two-phase hook pattern, same convention as CrossSectionalMomentumSignal:
       quality_factor_score, low_vol_score, log_market_cap, Market Cap)
       written into universe_df by processing_engine.calculate_fundamental_metrics().
       Excludes microcaps (Market Cap < settings.MULTIFACTOR_MICROCAP_THRESHOLD)
-      from the cross-sectional z-scoring population, z-scores each input,
+      and names with no market cap reported (their own "unknown" bucket, not
+      microcap) from the cross-sectional z-scoring population. A duplicate
+      Symbol keeps its first row (logged). Z-scores each input,
       winsorizes at +/-3, averages into per-factor Z's and a composite, and
       stores everything in context.multifactor_scores keyed by ticker.
 
   compute(row, context)              -- once PER TICKER
       Looks up the ticker's composite Z from context.multifactor_scores and
-      maps it to [-1, +1] via tanh(z / 2). Microcap-excluded or
+      maps it to [-1, +1] via tanh(z / 2). Microcap-excluded, unknown-cap or
       data-unavailable tickers get a neutral 0.0 score (never a fabricated
       factor exposure).
 
@@ -128,6 +130,7 @@ def _zscore_winsorize(series: pd.Series, limit: float = WINSOR_LIMIT) -> pd.Seri
 _UNAVAILABLE_PREFIX = "WARNING: Multifactor scores unavailable for "
 _MICROCAP_SUFFIX = " excluded from multifactor scoring (microcap)."
 _NAN_COMPOSITE_PREFIX = "WARNING: Multifactor composite is NaN for "
+_UNKNOWN_CAP_PREFIX = "WARNING: Market cap not reported for "
 
 
 class MultifactorSignal(SignalModule):
@@ -176,17 +179,42 @@ class MultifactorSignal(SignalModule):
             )
             return
 
+        # A duplicate Symbol made is_microcap.loc[ticker] a Series and bool()
+        # raised, which (before #1431) aborted every module's pre_compute.
+        # Keep the first occurrence, deterministically, and say which symbols
+        # were dropped; everyone else is scored as usual.
+        dup_mask = universe_df[SYMBOL_COL].duplicated(keep="first")
+        if dup_mask.any():
+            dropped = sorted({str(s) for s in universe_df.loc[dup_mask, SYMBOL_COL]})
+            logger.warning(
+                "MultifactorSignal.pre_compute: %d duplicate Symbol row(s) dropped "
+                "(first occurrence kept): %s",
+                int(dup_mask.sum()), ", ".join(dropped),
+            )
+            universe_df = universe_df.loc[~dup_mask]
+
         df = universe_df.set_index(SYMBOL_COL)
-        market_cap = df.get(MARKET_CAP_COL, pd.Series(float("nan"), index=df.index))
+        market_cap = pd.to_numeric(
+            df.get(MARKET_CAP_COL, pd.Series(float("nan"), index=df.index)), errors="coerce"
+        )
 
         microcap_threshold = settings.MULTIFACTOR_MICROCAP_THRESHOLD
-        is_microcap = market_cap.fillna(0.0) < microcap_threshold
+        # Unknown is unknown: an unreported (NaN) market cap is its own bucket,
+        # not "microcap" (it used to be fillna(0.0) < threshold). It is still
+        # left out of the cross-sectional population (no size tilt, no effect
+        # on anyone else's z-scores) and gets no exposure: a missing cap is
+        # often a tiny name, so scoring it on the other factors alone is an
+        # operator decision, not made here.
+        is_unknown_cap = market_cap.isna()
+        is_microcap = (market_cap < microcap_threshold) & ~is_unknown_cap
+        is_excluded = is_microcap | is_unknown_cap
 
         scores: Dict[str, Dict[str, float]] = {}
 
-        # Microcaps are excluded from the cross-sectional population entirely
-        # (they neither contribute to the mean/std nor receive an exposure).
-        eligible_df = df.loc[~is_microcap]
+        # Microcaps and unknown caps are excluded from the cross-sectional
+        # population entirely (they neither contribute to the mean/std nor
+        # receive an exposure).
+        eligible_df = df.loc[~is_excluded]
 
         b2m_z = _zscore_winsorize(eligible_df["book_to_market"])
         ey_z = _zscore_winsorize(eligible_df["earnings_yield"])
@@ -202,14 +230,15 @@ class MultifactorSignal(SignalModule):
         ).mean(axis=1, skipna=True).clip(lower=-WINSOR_LIMIT, upper=WINSOR_LIMIT)
 
         for ticker in df.index:
-            if ticker in is_microcap.index and bool(is_microcap.loc[ticker]):
+            if ticker in is_excluded.index and bool(is_excluded.loc[ticker]):
                 scores[str(ticker)] = {
                     "Value_Z": float("nan"),
                     "Quality_Z": float("nan"),
                     "LowVol_Z": float("nan"),
                     "Size_Z": float("nan"),
                     "Multifactor_Composite": float("nan"),
-                    "excluded_microcap": True,
+                    "excluded_microcap": bool(is_microcap.loc[ticker]),
+                    "excluded_unknown_market_cap": bool(is_unknown_cap.loc[ticker]),
                 }
                 continue
 
@@ -220,6 +249,7 @@ class MultifactorSignal(SignalModule):
                 "Size_Z": float(size_z.get(ticker, float("nan"))),
                 "Multifactor_Composite": float(composite.get(ticker, float("nan"))),
                 "excluded_microcap": False,
+                "excluded_unknown_market_cap": False,
             }
 
         context.multifactor_scores = scores
@@ -229,8 +259,9 @@ class MultifactorSignal(SignalModule):
         # floods the log without adding signal beyond the once-a-day production
         # case DEBUG already covers.
         logger.debug(
-            "MultifactorSignal.pre_compute: scored %d tickers (%d microcap-excluded).",
-            len(scores), int(is_microcap.sum()),
+            "MultifactorSignal.pre_compute: scored %d tickers (%d microcap-excluded, "
+            "%d with no market cap reported).",
+            len(scores), int(is_microcap.sum()), int(is_unknown_cap.sum()),
         )
 
     # ------------------------------------------------------------------ #
@@ -238,15 +269,16 @@ class MultifactorSignal(SignalModule):
     # ------------------------------------------------------------------ #
 
     def is_missing_input(self, ticker: str, output: SignalOutput) -> bool:
-        """compute()'s three no-score branches, by reason string
-        (``SignalModule.is_missing_input``): scores unavailable, microcap
-        excluded, NaN composite. Not confidence: it is ``|score|``, so a real
+        """compute()'s four no-score branches, by reason string
+        (``SignalModule.is_missing_input``): scores unavailable, market cap
+        not reported, microcap excluded, NaN composite. Not confidence: it is ``|score|``, so a real
         0.0 composite also has confidence 0.0.
         """
         text = str(getattr(output, "explanation", ""))
         return (
             text.startswith(_UNAVAILABLE_PREFIX)
             or text.startswith(_NAN_COMPOSITE_PREFIX)
+            or text.startswith(_UNKNOWN_CAP_PREFIX)
             or (text.startswith("DETAIL: ") and text.endswith(_MICROCAP_SUFFIX))
         )
 
@@ -254,7 +286,8 @@ class MultifactorSignal(SignalModule):
         """Map this ticker's composite Z-score to a [-1, +1] score via tanh(z/2).
 
         Returns a neutral 0.0 score (never a fabricated factor exposure) if
-        the ticker is microcap-excluded, missing from context.multifactor_scores,
+        the ticker is microcap-excluded, has no market cap reported, is missing
+        from context.multifactor_scores,
         or its composite is NaN (e.g. insufficient cross-sectional population).
         """
         ticker: str = str(row.get(SYMBOL_COL, ""))
@@ -266,6 +299,16 @@ class MultifactorSignal(SignalModule):
                 confidence=0.0,
                 explanation=(
                     f"{_UNAVAILABLE_PREFIX}{ticker}. "
+                    "Score set to 0 (neutral)."
+                ),
+            )
+
+        if entry.get("excluded_unknown_market_cap"):
+            return SignalOutput(
+                score=0.0,
+                confidence=0.0,
+                explanation=(
+                    f"{_UNKNOWN_CAP_PREFIX}{ticker}: excluded from multifactor scoring. "
                     "Score set to 0 (neutral)."
                 ),
             )
