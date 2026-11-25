@@ -113,7 +113,7 @@ from typing import Any, Dict, List, Literal, Optional, Union
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from api._redact import install_redacting_exception_handler, redact_line
 from numeric_utils import safe_float as _safe_float
 
@@ -708,6 +708,8 @@ class PilotSimulationRequest(BaseModel):
     real current portfolio — must be positive (a zero/negative allocation
     isn't a "what-if", it's a no-op or a withdrawal, neither of which this
     endpoint models)."""
+    # NaN/Infinity rejected with a 422 (docs/known_issues/pilots_api_nonfinite_request_bodies_2026_11.md).
+    model_config = ConfigDict(allow_inf_nan=False)
 
     allocation_amount: float = Field(..., gt=0.0)
 
@@ -767,6 +769,8 @@ class DecisionCreateRequest(BaseModel):
     journal (``gui/decision_log.py``). ``action_taken`` is validated against the
     ``{acted, passed, modified}`` set (422 with a stable ``invalid_action`` tag
     otherwise — the frontend branches on the tag, not the message)."""
+    # NaN/Infinity rejected with a 422 (docs/known_issues/pilots_api_nonfinite_request_bodies_2026_11.md).
+    model_config = ConfigDict(allow_inf_nan=False)
 
     symbol: str = Field(..., min_length=1)
     action_taken: str = Field(..., min_length=1)
@@ -2164,11 +2168,22 @@ def get_execution_queue(
     raw snapshot totals. Never 500s."""
     snapshot = execution_panel.read_execution_queue()
     if snapshot is None:
+        # No queue file: report the live kill switch and the configured mode /
+        # cap rather than a hard-coded "inactive / off / $0" (CONSTRAINT #4) --
+        # the switch can be on with no queue written (e.g. after
+        # /automation/pause). An unreadable switch reads as active (fail closed,
+        # as queue_builder does). docs/known_issues/
+        # execution_queue_empty_branch_fabricated_state_2026_11.md
+        try:
+            ks_active = bool(GlobalKillSwitch().is_active())
+        except Exception as exc:  # noqa: BLE001 - display only; fail closed
+            logger.warning("execution-queue: kill-switch read failed (%s); reporting active.", type(exc).__name__)
+            ks_active = True
         return {
             "generated_at": None,
-            "mode": "off",
-            "kill_switch_active": False,
-            "max_notional_per_order": 0.0,
+            "mode": str(settings.ROBINHOOD_EXECUTION_MODE),
+            "kill_switch_active": ks_active,
+            "max_notional_per_order": float(settings.ROBINHOOD_MAX_NOTIONAL_PER_ORDER),
             "n_intents": 0,
             "n_placeable": 0,
             "stale": False,
@@ -3572,6 +3587,28 @@ def set_llm_setting(body: LlmSettingUpdateRequest) -> Dict[str, Any]:
         applied_value = getattr(settings, body.key)
 
     env_io.write_setting(body.key, body.value)
+    # A stored runtime-flags override of this key beats .env (and is re-applied
+    # on every daemon refresh/restart), so it is rewritten too or the old value
+    # silently comes back. Several of these keys are also live-applied into the
+    # store by PUT /settings/sentiment and /settings/reference. Best-effort:
+    # the .env write above stands (docs/known_issues/
+    # llm_setting_write_ignores_runtime_flags_override_2026_11.md).
+    try:
+        import runtime_flags_writer  # noqa: PLC0415 - lazy, like _apply_live_overrides
+
+        synced = runtime_flags_writer.sync_override_after_env_write(
+            body.key, applied_value, actor="pilots_api:llm_setting",
+        )
+        if synced is not None and not synced.ok:
+            logger.warning(
+                "llm setting: %s written to .env, but the stored runtime-flags "
+                "override could not be updated (%s).", body.key, synced.reason,
+            )
+    except Exception as exc:  # noqa: BLE001 - store sync failure is non-fatal
+        logger.warning(
+            "llm setting: store-override sync for %s failed (%s).",
+            body.key, type(exc).__name__,
+        )
     return {
         "written": [body.key],
         "value": applied_value,
@@ -6192,6 +6229,26 @@ def get_prompt(prompt_id: str, version: Optional[str] = Query(default=None)) -> 
     return prompt_registry_reader.get_prompt_body(prompt_id, version=version)
 
 
+def _current_prompt_pins() -> Dict[str, str]:
+    """Merge base for ``PUT /prompts/pin``: the pins already in ``.env``.
+
+    The endpoint writes ``.env`` only and never patches ``settings``, so the
+    in-process ``settings.PROMPT_REGISTRY_PINS`` is stale after the first pin;
+    merging onto it made a second pin (before a restart) silently drop the
+    first (docs/known_issues/prompt_pin_second_write_drops_first_2026_11.md).
+    Falls back to ``settings`` when ``.env`` has no value or an unparseable /
+    non-dict one."""
+    try:
+        raw = env_io.get_value("PROMPT_REGISTRY_PINS", "")
+        if raw and raw.strip():
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return {str(k): str(v) for k, v in parsed.items()}
+    except Exception as exc:  # noqa: BLE001 - fall back to the live view
+        logger.warning("prompts pin: could not read .env pins (%s); using settings.", type(exc).__name__)
+    return dict(settings.PROMPT_REGISTRY_PINS or {})
+
+
 @app.put(
     "/prompts/pin",
     dependencies=[
@@ -6230,7 +6287,7 @@ def put_prompts_pin(body: PromptPinRequest) -> Dict[str, Any]:
             detail={"error": "invalid_prompt_id", "message": "prompt_id must not be empty."},
         )
 
-    pins: Dict[str, str] = dict(settings.PROMPT_REGISTRY_PINS or {})
+    pins: Dict[str, str] = _current_prompt_pins()
 
     if body.version is None:
         pins.pop(prompt_id, None)
@@ -6255,6 +6312,20 @@ def put_prompts_pin(body: PromptPinRequest) -> Dict[str, Any]:
         )
 
     env_io.write_setting("PROMPT_REGISTRY_PINS", pins)
+    # Keep a stored runtime-flags override in step (it would beat .env).
+    try:
+        import runtime_flags_writer  # noqa: PLC0415 - lazy
+
+        synced = runtime_flags_writer.sync_override_after_env_write(
+            "PROMPT_REGISTRY_PINS", pins, actor="pilots_api:prompts_pin",
+        )
+        if synced is not None and not synced.ok:
+            logger.warning(
+                "prompts pin: written to .env, but the stored runtime-flags "
+                "override could not be updated (%s).", synced.reason,
+            )
+    except Exception as exc:  # noqa: BLE001 - store sync failure is non-fatal
+        logger.warning("prompts pin: store-override sync failed (%s).", type(exc).__name__)
 
     return {
         "prompt_id": prompt_id,
@@ -6315,10 +6386,16 @@ def post_rag_query(body: RagQueryRequest) -> Dict[str, Any]:
 
 
 class PaperBrokerResetRequest(BaseModel):
+    # NaN/Infinity rejected with a 422 (docs/known_issues/pilots_api_nonfinite_request_bodies_2026_11.md).
+    model_config = ConfigDict(allow_inf_nan=False)
+
     cash: Optional[float] = Field(default=None, gt=0)
 
 
 class EquityOrderRequestModel(BaseModel):
+    # NaN/Infinity rejected with a 422 (docs/known_issues/pilots_api_nonfinite_request_bodies_2026_11.md).
+    model_config = ConfigDict(allow_inf_nan=False)
+
     symbol: str
     side: Optional[str] = "buy"
     quantity: Optional[float] = None

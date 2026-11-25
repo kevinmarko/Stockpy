@@ -100,3 +100,31 @@ def install_redacting_exception_handler(app) -> None:
             content={"detail": detail},
             headers=getattr(exc, "headers", None),
         )
+
+    # FastAPI's default 422 handler echoes each error's ``input`` (and ``ctx``)
+    # and renders with ``allow_nan=False``, so a body carrying a bare ``NaN`` /
+    # ``Infinity`` token that FAILED validation came back as a 500 instead of
+    # a 422. Non-finite floats are replaced with their string form here
+    # (docs/known_issues/pilots_api_nonfinite_request_bodies_2026_11.md).
+    from fastapi.encoders import jsonable_encoder
+    from fastapi.exceptions import RequestValidationError
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error_nonfinite_safe(request, exc: RequestValidationError) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content={"detail": _finite_or_str(jsonable_encoder(exc.errors()))},
+        )
+
+
+def _finite_or_str(value):
+    """Recursively replace non-finite floats with ``"nan"``/``"inf"``/``"-inf"``."""
+    import math
+
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: _finite_or_str(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite_or_str(v) for v in value]
+    return value
