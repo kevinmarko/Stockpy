@@ -168,3 +168,31 @@ def test_wrapper_prunes_logs_older_than_30_days(tmp_path):
     assert proc.returncode == 0, proc.stderr
     assert not old.exists()
     assert keep.exists()
+
+
+# ---------------------------------------------------------------------------
+# Memory guard (2026-11-25, docs/known_issues/mac_mini_ram_exhaustion_2026_11.md)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.skipif(not Path("/bin/bash").exists(), reason="needs /bin/bash")
+def test_wrapper_caps_workers_and_prechecks_memory(tmp_path):
+    proc, log_dir = _run_wrapper(tmp_path, 0)
+    assert proc.returncode == 0, proc.stderr
+    text = (log_dir / "latest.log").read_text()
+    assert ("fake make called with: local-ci ARGS=--profile nightly --max-workers 2 "
+            "--precheck-gib 5 --precheck-wait 3600") in text
+
+
+@pytest.mark.skipif(not Path("/bin/bash").exists(), reason="needs /bin/bash")
+def test_a_deferred_run_exits_zero_and_says_deferred(tmp_path):
+    # local_ci.py exits 75 (EX_DEFERRED) when the memory precheck never passed: nothing ran.
+    proc, log_dir = _run_wrapper(tmp_path, 75)
+    assert proc.returncode == 0, proc.stderr
+    status = (log_dir / "last_status").read_text()
+    assert "exit=deferred" in status
+    assert "nothing ran" in (log_dir / "latest.log").read_text()
+
+
+def test_wrapper_deferred_code_matches_local_ci():
+    from scripts import local_ci
+    assert f"EX_DEFERRED={local_ci.EX_DEFERRED}" in WRAPPER.read_text()
