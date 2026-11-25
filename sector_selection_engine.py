@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 import math
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +33,7 @@ def run_sector_selection(
     top_n: Optional[int] = None,
     historical_store: Optional[Any] = None,
     correlation_store: Optional[Any] = None,
+    may_persist: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """Compute (and best-effort persist) the full candidate-sector ranking
     for each symbol in ``targets``.
@@ -47,6 +48,12 @@ def run_sector_selection(
 
     Returns ``{}`` immediately, with no DB/network activity, when
     ``settings.SECTOR_SELECTION_ENABLED`` is False or ``targets`` is empty.
+
+    ``may_persist``, when given, is called right before each
+    ``record_correlations`` write; a falsy answer (or one that raises) skips
+    that write, the ranking is still returned. The pipeline passes
+    ``lambda: should_persist(ctx)`` so a synthetic or abandoned cycle writes
+    nothing (``pipeline/cycle_abandon.py``).
     """
     from settings import settings
 
@@ -97,6 +104,13 @@ def run_sector_selection(
         results[target] = rows
 
         if rows and correlation_store is not None:
+            if may_persist is not None:
+                try:
+                    allowed = bool(may_persist())
+                except Exception:
+                    allowed = False
+                if not allowed:
+                    continue
             try:
                 correlation_store.record_correlations(
                     rows, as_of=resolved_as_of, target_symbol=target,

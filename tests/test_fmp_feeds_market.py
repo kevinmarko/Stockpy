@@ -569,7 +569,7 @@ class TestApplyFmpInsiderCadenceGate:
         ) as mock_fetch:
             _apply_fmp_insider(df)
 
-        mock_fetch.assert_called_once_with("AAPL")
+        mock_fetch.assert_called_once_with("AAPL", strict=True)
         assert df["Insider_Buy_Sell_Ratio"].iloc[0] == pytest.approx(0.77)
         # And it was actually persisted, not just used in-memory this cycle.
         assert real_store.get_insider_stats("AAPL")
