@@ -4004,3 +4004,31 @@ recommended. Only the counts are disclosed so far.
 
 **Not done:** why the point-in-time HMM reading exists on only 13% of days (macro store history?);
 extending it would give the replay real evidence for 2007-2022 and change the question.
+
+## 2026-11-25 — V3X left-tail attribution tool (backlog F4): diagnostic, not run on real data yet
+
+**Not a gate change: no threshold, window, variant, trial count, flag or live rule changed, and no
+verdict moved.** V3X's honest FAIL stands. This adds a read-only, in-sample tool that attributes a
+replay's worst trades and days to rules:
+`python -m validation.paper_rules_tail_attribution`.
+
+- **Measured here:** the cloud session had no FMP key or network, so the real V3X numbers were
+  **not reproduced**. The tool was checked on a synthetic market with planted catastrophic trades.
+- **Arithmetic on the published 2026-11-21 figures** (not a new measurement):
+  - PSR(0) with Sharpe 0.326, skew −2.96, kurtosis 106 and n = 5,003 is 0.9196. That matches the
+    published DSR of 0.919.
+  - With normal tails it would be 0.927, so the tail costs about 0.007 of DSR. V3X misses 0.95 on
+    its Sharpe level (about 0.39 needed).
+  - With positions on 7.7% of days, the published skew and kurtosis are consistent with an
+    ordinary active book (skew about −0.8, excess kurtosis about 5) that is flat most of the time.
+  - So the moments alone do not show catastrophic trades.
+- **Plumbing:** additive disclosures only, and the existing replay and refresh tests pass unchanged:
+  - `SimResult.open_at_end`;
+  - `entry_fee` / `exit_fee` on each replay trade;
+  - `_compute_paper_rules_family` also returns `market`, `regimes` and `sim_kwargs`.
+- **Open:** run
+  `python -m validation.paper_rules_tail_attribution --source fmp --start 2005-01-01` on the Mac.
+  V3X has not been the live configuration since 2026-11-25 (S3 amendment 8); the tool's
+  `live_2026_11_25` row approximates the current one.
+
+Report, method and S2/S3 hypotheses: `docs/experiments/v3x_left_tail_attribution_2026_11.md`.

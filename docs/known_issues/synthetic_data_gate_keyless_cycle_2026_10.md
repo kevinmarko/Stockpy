@@ -121,6 +121,8 @@ Mock-only date (a holiday, or today before FRED publishes) stays until deleted b
 Log files are streamed in full (the 465 MB `stack_daemon.log` included, whose oldest lines are the
 pre-gate ones), and the main checkout's `output/` is scanned too when the script runs from a worktree.
 
+Sections 5-8 (2026-11-25: risk-gate fixture lines, frozen snapshot macro values, `source=test` rows, `forecast_errors` duplicate density, each with an earliest clean date, plus `--out` JSON manifest) are described in `live_record_test_fixture_contamination_2026_11.md`.
+
 It changes nothing; cleanup stays a separate, explicit step.
 
 ## Module-scoped test fixtures still leaked (fixed 2026-11-15)

@@ -215,7 +215,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 455,
+  "files_scanned": 461,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MACRO_SCORE_PENALTY",
@@ -605,7 +605,7 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 1011,
+    "attr": 1014,
     "factory_param": 4,
     "getattr_const": 436,
     "os_environ": 2
@@ -645,7 +645,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "settings_keysets.py:346",
+        "site": "settings_keysets.py:347",
         "via": []
       }
     ],
