@@ -5510,6 +5510,8 @@ export interface RuleStudyArmDef {
     max_runup_20d: number | null;
     regime_size_floor: number | null;
     regime_veto: boolean;
+    /** Days before earnings an entry is blocked; null/absent = off (S3 amendment 8, arm H). */
+    earnings_blackout_days?: number | null;
   } | null;
   /** What the arm changes versus the control; null for the control. */
   differs_by: string | null;

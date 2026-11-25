@@ -9687,6 +9687,8 @@ export const MOCK_RULE_STUDY_DETAIL: Record<string, RuleStudyDetailResponse> = {
       { arm: "E", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: null, max_runup_20d: null, regime_size_floor: 1, regime_veto: false }, differs_by: "regime floor 1.0 (control 0.25)" },
       { arm: "F", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: null, max_runup_20d: null, regime_size_floor: 0.25, regime_veto: true }, differs_by: "regime veto on (control off)" },
       { arm: "G", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: 3, max_positions_per_sector: null, max_runup_20d: null, regime_size_floor: 0.25, regime_veto: false }, differs_by: "daily cap 3 back on (control off)" },
+      // Arm H (S3 amendment 8): the earnings blackout back on, report-only.
+      { arm: "H", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: null, max_runup_20d: null, regime_size_floor: 0.25, regime_veto: false, earnings_blackout_days: 5 }, differs_by: "earnings blackout days 5 back on (control off)" },
     ],
     // Honest degraded branch: the shadow ledger could not be read.
     entries: null,

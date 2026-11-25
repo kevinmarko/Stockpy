@@ -12,10 +12,19 @@ describe("entryRulesSummary", () => {
 
   it("names the caps that are on and the ones that are off", () => {
     expect(entryRulesSummary({ ...NO_CAPS, max_positions_per_sector: 2 })).toBe(
-      "sector cap 2 · daily and run-up caps off · regime floor 0.25 · no regime veto",
+      "sector cap 2 · daily, run-up and earnings blackout rules off · regime floor 0.25 · no regime veto",
     );
     expect(entryRulesSummary({ ...NO_CAPS, max_positions_per_sector: 2, max_runup_20d: 0.1, regime_veto: true })).toBe(
-      "sector cap 2 · run-up cap 0.1 · daily cap off · regime floor 0.25 · regime veto on",
+      "sector cap 2 · run-up cap 0.1 · daily and earnings blackout rules off · regime floor 0.25 · regime veto on",
+    );
+  });
+
+  it("arm H's earnings blackout is named when on (S3 amendment 8)", () => {
+    expect(entryRulesSummary({ ...NO_CAPS, earnings_blackout_days: 5 })).toBe(
+      "earnings blackout 5d · daily, sector and run-up rules off · regime floor 0.25 · no regime veto",
+    );
+    expect(entryRulesSummary({ ...NO_CAPS, earnings_blackout_days: null })).toBe(
+      "no entry caps · regime floor 0.25 · no regime veto",
     );
   });
 
