@@ -614,6 +614,11 @@ class SimResult:
     daily: pd.DataFrame
     trades: List[Dict[str, Any]]
     counters: Dict[str, int]
+    # Positions still open on the last replay date (not in ``trades``): symbol,
+    # entry date / price / ATR / fee, shares and the last close used to mark
+    # them. Disclosure for ``validation/paper_rules_tail_attribution.py``; no
+    # metric reads it, and it never changes ``returns`` / ``trades``.
+    open_at_end: List[Dict[str, Any]] = field(default_factory=list)
 
 
 def simulate_paper_rules(
@@ -695,6 +700,7 @@ def simulate_paper_rules(
     equity_prev = cash
 
     sod_equity = cash
+    open_at_end: List[Dict[str, Any]] = []
     for i, d in enumerate(dates):
         entries_today = 0
         exits_today = 0
@@ -725,7 +731,9 @@ def simulate_paper_rules(
                 counters["exits_stop_atr" if reason == "stop_atr" else "exits_risk_reduce"] += 1
                 trades.append({"symbol": tickers[j], "entry_date": p["entry_date"], "entry_price": p["entry_price"],
                                "exit_date": d, "exit_price": o, "reason": reason, "shares": sh,
-                               "pnl": sh * (o - p["entry_price"]) - fee - p["entry_fee"]})
+                               "pnl": sh * (o - p["entry_price"]) - fee - p["entry_fee"],
+                               # Disclosure (tail attribution); pnl already nets both.
+                               "entry_fee": p["entry_fee"], "exit_fee": fee})
                 if reason == "stop_atr" and spec.cooldown_days > 0:
                     cooldown_until[j] = d + pd.Timedelta(days=int(spec.cooldown_days))
                 del pending_sells[j]
@@ -788,6 +796,12 @@ def simulate_paper_rules(
         equity_prev = equity
         if i == len(dates) - 1:
             counters["held_at_end_score_missing"] = int(sum(1 for j in pos if not _fin(S[i, j])))
+            open_at_end = [
+                {"symbol": tickers[j], "entry_date": p["entry_date"], "entry_price": p["entry_price"],
+                 "entry_atr": p["entry_atr"], "entry_fee": p["entry_fee"], "shares": p["shares"],
+                 "last_close": last_close.get(j, p["entry_price"]), "last_date": d}
+                for j, p in pos.items()
+            ]
             break
 
         # ---- decisions at today's close, for tomorrow's open ----
@@ -876,7 +890,8 @@ def simulate_paper_rules(
         pending_buys = cands
 
     daily = pd.DataFrame(rec).set_index("date")
-    return SimResult(returns=daily["return"].astype(float), daily=daily, trades=trades, counters=counters)
+    return SimResult(returns=daily["return"].astype(float), daily=daily, trades=trades, counters=counters,
+                     open_at_end=open_at_end)
 
 
 # ---------------------------------------------------------------------------
