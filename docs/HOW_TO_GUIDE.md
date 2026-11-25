@@ -2383,7 +2383,14 @@ changes scores if `DYNAMIC_SIGNAL_WEIGHTS_MODE` is `on` (default `shadow`).
 
 ## 24. Rule testing
 
-**Where:** Strategy Report Card, section "Rule testing" (read-only). It holds two panels: the
+**Where:** Strategies → **Rule Tests** (`/strategies/rule-tests`) is the full screen: pick a study on
+the left (S1, S2, S3), read its Overview, Arms, Entries, Pre-registration and Results tabs, and use the
+control room below for auto-adoption, rollbacks and the daily read. Before a study's read is frozen
+the screen shows progress only; the Entries tab shows how many legs of each entry are open or closed,
+never which arm closed, and the Results tab stays locked. The same studies also appear, read-only, on
+the Strategy Report Card, section "Rule testing".
+
+**Report Card panels:** Strategy Report Card, section "Rule testing" (read-only). It holds two panels: the
 pre-registered rule studies (`GET /strategy/rule-studies`) and the entry-decision log
 (`GET /strategy/entry-decisions`). Each panel loads on its own, so one failing does not blank the
 other.

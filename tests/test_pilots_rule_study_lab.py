@@ -1,0 +1,280 @@
+"""Tests for ``pilots/rule_study_lab.py`` and the Rule Tests endpoints
+(``GET /strategy/rule-studies/{id}/detail``, ``GET .../promotions``,
+``POST .../promotions/{id}/rollback``).
+
+The no-peeking rule is the one that matters: before a study's frozen read an
+entry row carries only open/closed/lost counts, never which arm closed.
+"""
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+
+import pytest
+from fastapi.testclient import TestClient
+
+from api import pilots_api
+from data import rule_shadow_store as rss
+from data.rule_study_promotion_store import RuleStudyPromotion, RuleStudyPromotionStore
+from execution import rule_studies as rs
+from execution import rule_study_promotion as promo
+from pilots import rule_study_lab as lab
+from settings import settings
+
+client = TestClient(pilots_api.app, client=("127.0.0.1", 54123))
+_CMD = "cmd-tok"
+_ENTRY_TS = datetime(2026, 11, 24, 15, 0, tzinfo=timezone.utc)
+_FORBIDDEN_KEYS = ("close_reason", "net_ret", "gross_ret", "exit_price", "last_price")
+
+
+@pytest.fixture(autouse=True)
+def _open_read_tier(monkeypatch):
+    monkeypatch.setattr(settings, "STATE_API_TOKEN", "", raising=False)
+
+
+def _keys(obj, acc=None):
+    acc = set() if acc is None else acc
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            acc.add(k)
+            _keys(v, acc)
+    elif isinstance(obj, list):
+        for v in obj:
+            _keys(v, acc)
+    return acc
+
+
+def _seed_s2_entry():
+    """One S2 entry: arm B closed by its stop, A and C still open."""
+    store = rss.RuleShadowStore()
+    legs = [{"study_id": "s2_atr_stop", "arm": arm, "symbol": "AAPL", "source_entry_ts": _ENTRY_TS,
+             "source_entry_price": 100.0, "atr_multiple": mult}
+            for arm, mult in (("A", 2.5), ("B", 2.0), ("C", 3.5))]
+    assert store.open_legs(legs, opened_at=_ENTRY_TS) == 3
+    df = store.read_frame(study_id="s2_atr_stop")
+    leg_id = int(df.loc[df["arm"] == "B", "id"].iloc[0])
+    assert store.close_leg(leg_id, exit_ts=_ENTRY_TS, exit_price=95.0, close_reason="stop_atr",
+                           exit_cycle_id="c1", gross_ret=-0.05, net_ret=-0.051, holding_days=1.0)
+
+
+# -- parse_amendments --------------------------------------------------------------
+
+def test_parse_amendments_heading_with_date():
+    out = lab.parse_amendments("# T\n\n## Amendment 2026-11-23 (cap)\ntext\n")
+    assert out == [{"title": "Amendment 2026-11-23 (cap)", "date": "2026-11-23"}]
+
+
+def test_parse_amendments_section_bullets_only_inside_section():
+    text = (
+        "## Rules\n- **2026-01-01, not an amendment.**\n\n"
+        "## Amendments\n\n"
+        "- **2026-11-24, amendment 3 (start moved).** body text\n"
+        "- plain bullet ignored\n"
+        "- **Amendment without a date.**\n\n"
+        "## Later\n- **2026-12-01, outside again.**\n"
+    )
+    out = lab.parse_amendments(text)
+    assert [a["date"] for a in out] == ["2026-11-24", None]
+    assert out[0]["title"] == "2026-11-24, amendment 3 (start moved)"
+    assert out[1]["title"] == "Amendment without a date"
+
+
+def test_parse_amendments_empty_text():
+    assert lab.parse_amendments("") == []
+
+
+# -- compute_study_detail: arms ----------------------------------------------------
+
+def test_unknown_study():
+    out = lab.compute_study_detail("nope")
+    assert out["error"] == "unknown_study" and out["arms"] == [] and out["entries"] is None
+
+
+def test_s2_arm_rows():
+    out = lab.compute_study_detail("s2_atr_stop")
+    assert out["error"] is None
+    arms = {a["arm"]: a for a in out["arms"]}
+    assert {k: v["atr_stop_multiple"] for k, v in arms.items()} == {"A": 2.5, "B": 2.0, "C": 3.5}
+    assert arms["A"]["is_control"] and not arms["B"]["is_control"]
+    assert arms["A"]["differs_by"] is None
+    assert "ATR stop" in arms["B"]["differs_by"] and "ATR stop" in arms["C"]["differs_by"]
+    assert arms["B"]["entry_rules"] is None
+
+
+def test_s3_arm_rows_have_entry_rules():
+    out = lab.compute_study_detail("s3_entry_rules")
+    arms = {a["arm"]: a for a in out["arms"]}
+    assert sorted(arms) == list("ABCDEFG")
+    assert all(a["entry_rules"] is not None for a in arms.values())
+    assert "sector cap" in arms["B"]["differs_by"]
+    assert arms["B"]["entry_rules"]["max_positions_per_sector"] is None
+    assert arms["A"]["entry_rules"]["max_positions_per_sector"] == 2
+
+
+def test_detail_reads_amendments_from_doc():
+    out = lab.compute_study_detail("s3_entry_rules")
+    assert out["amendments_error"] is None and isinstance(out["amendments"], list)
+    assert out["amendments"], "S3 doc has dated amendments"
+
+
+# -- no peeking --------------------------------------------------------------------
+
+def test_no_peeking_before_frozen(monkeypatch):
+    _seed_s2_entry()
+    monkeypatch.setattr(lab, "_read_state", lambda sid: "collecting")
+    out = lab.compute_study_detail("s2_atr_stop")
+    assert out["per_arm_outcomes_visible"] is False and out["withheld_reason"]
+    assert out["entries_error"] is None and len(out["entries"]) == 1
+    row = out["entries"][0]
+    assert row["symbol"] == "AAPL" and row["arms_with_leg"] == ["A", "B", "C"]
+    assert row["counts"] == {"open": 2, "closed": 1, "row_lost": 0}
+    assert row["per_arm"] is None
+    keys = _keys(json.loads(json.dumps(out, default=str)))
+    assert not keys & set(_FORBIDDEN_KEYS)
+    blob = json.dumps(out, default=str)
+    assert "stop_atr" not in blob
+
+
+def test_frozen_shows_per_arm_status(monkeypatch):
+    _seed_s2_entry()
+    monkeypatch.setattr(lab, "_read_state", lambda sid: "frozen")
+    out = lab.compute_study_detail("s2_atr_stop")
+    assert out["per_arm_outcomes_visible"] is True and out["withheld_reason"] is None
+    per_arm = out["entries"][0]["per_arm"]
+    assert per_arm["B"]["status"] == "closed" and per_arm["B"]["close_reason"] == "stop_atr"
+    assert per_arm["A"]["status"] == "open" and per_arm["C"]["status"] == "open"
+    # prices and returns stay out even after the read
+    assert not _keys(out) & {"net_ret", "gross_ret", "exit_price", "last_price"}
+
+
+def test_shadow_store_unreadable(monkeypatch):
+    def boom(self, *a, **k):
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(lab, "_read_state", lambda sid: "collecting")
+    monkeypatch.setattr(rss.RuleShadowStore, "read_frame", boom)
+    out = lab.compute_study_detail("s2_atr_stop")
+    assert out["entries"] is None and "db locked" in out["entries_error"]
+    assert out["arms"], "arms still shown"
+
+
+# -- compute_promotions ------------------------------------------------------------
+
+def _seed_promotion(study_id, status, arm="B"):
+    store = RuleStudyPromotionStore()
+    store.ensure_table()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    with store.Session() as s:
+        s.add(RuleStudyPromotion(study_id=study_id, arm=arm, key="K", value_before="2.5",
+                                 value_after="2.0", status=status, reason="r", actor="t",
+                                 attempts=1, created_at=now, updated_at=now, status_since=now))
+        s.commit()
+
+
+def test_promotions_empty():
+    out = lab.compute_promotions()
+    assert out["rows"] == [] and out["adoptions"] == 0
+    assert out["cumulative_false_adoption_bound"] == 0.0 and out["error"] is None
+
+
+def test_promotions_bound_counts_applied_and_rolled_back_not_refused(monkeypatch):
+    monkeypatch.setattr(settings, "RULE_STUDY_AUTO_ADOPT_ENABLED", True)
+    monkeypatch.setattr(settings, "GENERAL_SETTINGS_WRITES_ENABLED", False)
+    _seed_promotion("s2_atr_stop", "applied")
+    _seed_promotion("s3_entry_rules", "rolled_back", arm="D")
+    out = lab.compute_promotions()
+    assert out["adoptions"] == 2 and len(out["rows"]) == 2
+    a3 = rs.get_study("s3_entry_rules").one_sided_alpha
+    assert out["cumulative_false_adoption_bound"] == pytest.approx(1 - (1 - 0.025) * (1 - a3), abs=1e-12)
+    assert out["auto_adopt_enabled"] is True and out["rollback_writes_enabled"] is False
+    assert all(r["value_before"] == 2.5 for r in out["rows"])  # JSON-decoded
+
+
+def test_promotions_refused_row_does_not_count(monkeypatch):
+    monkeypatch.setattr(settings, "RULE_STUDY_AUTO_ADOPT_ENABLED", False)
+    _seed_promotion("s2_atr_stop", "refused")
+    out = lab.compute_promotions()
+    assert len(out["rows"]) == 1 and out["adoptions"] == 0
+    assert out["cumulative_false_adoption_bound"] == 0.0
+    assert out["auto_adopt_enabled"] is False
+
+
+# -- endpoints ---------------------------------------------------------------------
+
+def test_detail_endpoint_200_and_404():
+    r = client.get("/strategy/rule-studies/s2_atr_stop/detail")
+    assert r.status_code == 200 and r.json()["study_id"] == "s2_atr_stop"
+    assert r.json()["error"] is None
+    r = client.get("/strategy/rule-studies/nope/detail")
+    assert r.status_code == 404 and r.json()["detail"]["error"] == "unknown_study"
+
+
+def test_promotions_endpoint_200():
+    r = client.get("/strategy/rule-studies/promotions")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["rows"] == [] and body["adoptions"] == 0
+
+
+def _post(body=None, token=_CMD, pid=7):
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    return client.post(f"/strategy/rule-studies/promotions/{pid}/rollback", json=body, headers=headers)
+
+
+def test_rollback_forbidden_when_writes_disabled(monkeypatch):
+    monkeypatch.setattr(settings, "FOLLOW_API_TOKEN", _CMD)
+    monkeypatch.setattr(settings, "GENERAL_SETTINGS_WRITES_ENABLED", False)
+    assert _post({}).status_code == 403
+
+
+def test_rollback_command_token_unset_is_403(monkeypatch):
+    monkeypatch.setattr(settings, "FOLLOW_API_TOKEN", None)
+    monkeypatch.setattr(settings, "GENERAL_SETTINGS_WRITES_ENABLED", True)
+    assert _post({}).status_code == 403
+
+
+def test_rollback_wrong_token_is_401(monkeypatch):
+    monkeypatch.setattr(settings, "FOLLOW_API_TOKEN", _CMD)
+    monkeypatch.setattr(settings, "GENERAL_SETTINGS_WRITES_ENABLED", True)
+    assert _post({}, token="wrong").status_code == 401
+
+
+def _fake_rollback(monkeypatch, *, wrote):
+    calls = []
+
+    def fake(pid, *, dry_run):
+        calls.append((pid, dry_run))
+        return promo.PromotionResult(study_id="s2_atr_stop", status="rolled_back" if wrote else "dry_run",
+                                     reason="ok", promotion_id=pid, wrote=wrote, dry_run=dry_run)
+
+    monkeypatch.setattr(promo, "rollback", fake)
+    monkeypatch.setattr(settings, "FOLLOW_API_TOKEN", _CMD)
+    monkeypatch.setattr(settings, "GENERAL_SETTINGS_WRITES_ENABLED", True)
+    return calls
+
+
+def test_rollback_bare_body_is_dry_run(monkeypatch):
+    calls = _fake_rollback(monkeypatch, wrote=False)
+    r = _post({})
+    assert r.status_code == 200 and calls == [(7, True)]
+    body = r.json()
+    assert body["promotion_id"] == 7 and body["applies"] is None and body["wrote"] is False
+
+
+def test_rollback_real_sets_applies(monkeypatch):
+    calls = _fake_rollback(monkeypatch, wrote=True)
+    r = _post({"dry_run": False})
+    assert r.status_code == 200 and calls == [(7, False)]
+    body = r.json()
+    assert body["promotion_id"] == 7 and body["applies"] == "next_daemon_cycle" and body["wrote"] is True
+
+
+def test_rollback_unexpected_failure_is_failed_not_500(monkeypatch):
+    _fake_rollback(monkeypatch, wrote=False)
+
+    def boom(pid, *, dry_run):
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(promo, "rollback", boom)
+    r = _post({"dry_run": False})
+    assert r.status_code == 200 and r.json()["status"] == "failed" and r.json()["applies"] is None

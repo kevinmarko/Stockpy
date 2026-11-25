@@ -10,7 +10,7 @@
 import { mockApi, MOCK_META } from "./mock";
 import { ApiError, ForecastBackfillConflictError, JobConflictError, JobsListResponse } from "./types";
 import { readCacheEntry, writeCacheEntryThrottled } from "./offlineCache";
-import type { EntryDecisionsResponse, RuleStudiesResponse, ForwardTestSnapshot, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
+import type { EntryDecisionsResponse, RuleStudiesResponse, RuleStudyDetailResponse, RuleStudyPromotionsResponse, RuleStudyRollbackResult, ForwardTestSnapshot, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
   ExplainTickerResponse,
   RetrospectiveTradeRecord,
   BatchRetrospectiveInsightsResponse,
@@ -440,6 +440,14 @@ const liveApi = {
       since ? `/strategy/paper-outcomes?since=${encodeURIComponent(since)}` : "/strategy/paper-outcomes"
     ),
   getRuleStudies: () => http<RuleStudiesResponse>("/strategy/rule-studies"),
+  getRuleStudyDetail: (studyId: string) =>
+    http<RuleStudyDetailResponse>(`/strategy/rule-studies/${encodeURIComponent(studyId)}/detail`),
+  getRuleStudyPromotions: () => http<RuleStudyPromotionsResponse>("/strategy/rule-studies/promotions"),
+  rollbackRuleStudyPromotion: (promotionId: number, dryRun: boolean) =>
+    http<RuleStudyRollbackResult>(`/strategy/rule-studies/promotions/${promotionId}/rollback`, {
+      method: "POST",
+      body: JSON.stringify({ dry_run: dryRun }),
+    }),
   getEntryDecisions: (since?: string) =>
     http<EntryDecisionsResponse>(
       since ? `/strategy/entry-decisions?since=${encodeURIComponent(since)}` : "/strategy/entry-decisions"

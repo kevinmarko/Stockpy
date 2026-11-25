@@ -672,6 +672,14 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # read file, never writes it. copy/threading/time back the TTL cache;
         # datetime the timestamps.
         allowed = allowed | {"copy", "data", "datetime", "execution", "threading", "time"}
+    if module_name == "rule_study_lab":
+        # GET /strategy/rule-studies/{id}/detail + /promotions: every project
+        # import is lazy, inside a function -- execution.rule_studies (registry),
+        # data.rule_shadow_store (readonly engine), data.rule_study_promotion_store
+        # (read only, never creates the table), settings, and `pilots` for
+        # pilots.rule_studies' cached read_state. re parses the study doc's
+        # amendments; datetime the timestamps.
+        allowed = allowed | {"data", "datetime", "execution", "pilots", "re"}
     if module_name == "entry_decisions":
         # GET /strategy/entry-decisions: lazy data.entry_decision_store
         # (read-only engine), execution.entry_decision_read (numpy/pandas report

@@ -2409,6 +2409,101 @@ def get_strategy_rule_studies() -> Dict[str, Any]:
         }
 
 
+@app.get("/strategy/rule-studies/promotions", dependencies=[Depends(require_read_token)])
+def get_strategy_rule_study_promotions() -> Dict[str, Any]:
+    """The rule-study adoption audit (``pilots/rule_study_lab.py::compute_promotions``):
+    the ``rule_study_promotions`` rows newest first, ``auto_adopt_enabled``,
+    ``rollback_writes_enabled`` and the README's cumulative false-adoption bound.
+    Fail-open read tier; never a 500."""
+    try:
+        from pilots import rule_study_lab as _lab
+
+        return _lab.compute_promotions()
+    except Exception as exc:  # noqa: BLE001 -- ImportError included; fail open
+        logger.warning("rule study promotions unavailable: %s", exc)
+        return {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "error": f"rule study promotions unavailable: {type(exc).__name__}: {exc}",
+            "auto_adopt_enabled": None,
+            "rollback_writes_enabled": None,
+            "rows": [],
+            "adoptions": None,
+            "cumulative_false_adoption_bound": None,
+            "bound_note": None,
+        }
+
+
+class RuleStudyRollbackRequest(BaseModel):
+    """``dry_run`` true previews the rollback (nothing written); false performs it."""
+
+    dry_run: bool = True
+
+
+@app.post(
+    "/strategy/rule-studies/promotions/{promotion_id}/rollback",
+    dependencies=[Depends(require_command_token), Depends(require_general_settings_writes_enabled)],
+)
+def post_strategy_rule_study_rollback(promotion_id: int, body: RuleStudyRollbackRequest) -> Dict[str, Any]:
+    """Undo one applied rule-study adoption
+    (``execution/rule_study_promotion.py::rollback``, the same path as
+    ``scripts/rule_study_promotion.py --rollback``): restores the paper setting's
+    previous runtime-flags override, audited, with a push alert. Refuses (``status``
+    ``refused`` + ``reason``) unless the live value still equals the promoted value.
+    Fail-closed command tier plus ``GENERAL_SETTINGS_WRITES_ENABLED``: it writes one
+    allowlisted paper-only runtime flag, the same risk class as the ``/settings/*``
+    editors, never a real-money key. ``dry_run`` defaults to true, so a bare POST
+    previews. Never a 500: an unexpected failure is ``status`` ``failed``."""
+    try:
+        from execution import rule_study_promotion as _promo
+
+        result = _promo.rollback(promotion_id, dry_run=bool(body.dry_run))
+        out = result.as_dict()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("rule study rollback failed: %s", type(exc).__name__)
+        out = {"study_id": f"promotion:{promotion_id}", "status": "failed",
+               "reason": f"unexpected:{type(exc).__name__}", "dry_run": bool(body.dry_run)}
+    out["promotion_id"] = promotion_id
+    # A runtime-flags write reaches the daemon on its next wake (RUNTIME_FLAGS_REFRESH_ENABLED).
+    out["applies"] = "next_daemon_cycle" if out.get("wrote") else None
+    if out.get("wrote"):
+        try:
+            from pilots import rule_studies as _rs
+
+            _rs.clear_cache()
+        except Exception:  # noqa: BLE001
+            logger.warning("rule studies cache clear failed after rollback", exc_info=True)
+    return out
+
+
+@app.get("/strategy/rule-studies/{study_id}/detail", dependencies=[Depends(require_read_token)])
+def get_strategy_rule_study_detail(study_id: str) -> Dict[str, Any]:
+    """One study's arms, entries and amendments
+    (``pilots/rule_study_lab.py::compute_study_detail``). No peeking: before the
+    frozen read an entry shows only open/closed/lost counts across its arms, never
+    which arm closed. 404 ``unknown_study`` for an unregistered id. Fail-open read
+    tier; never a 500."""
+    try:
+        from pilots import rule_study_lab as _lab
+
+        payload = _lab.compute_study_detail(study_id)
+    except Exception as exc:  # noqa: BLE001 -- ImportError included; fail open
+        logger.warning("rule study detail unavailable: %s", exc)
+        return {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "study_id": study_id,
+            "error": f"rule study detail unavailable: {type(exc).__name__}: {exc}",
+            "read_state": None, "per_arm_outcomes_visible": False, "withheld_reason": None,
+            "arms": [], "entries": None, "entries_error": None,
+            "amendments": None, "amendments_error": None, "doc_path": None,
+        }
+    if payload.get("error") == "unknown_study":
+        raise HTTPException(
+            status_code=404,
+            detail={"error": "unknown_study", "message": f"No registered rule study {study_id!r}."},
+        )
+    return payload
+
+
 _SINCE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 

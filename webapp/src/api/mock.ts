@@ -8,7 +8,7 @@
  */
 
 import { ApiError, ForecastBackfillConflictError, JobConflictError, JobsListResponse } from "./types";
-import type { EntryDecisionComparison, EntryDecisionGroup, EntryDecisionsResponse, RuleStudiesResponse, RuleStudy, ForwardTestSnapshot, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
+import type { EntryDecisionComparison, EntryDecisionGroup, EntryDecisionsResponse, RuleStudiesResponse, RuleStudy, RuleStudyDetailResponse, RuleStudyEntryRow, RuleStudyPromotionsResponse, RuleStudyRollbackResult, ForwardTestSnapshot, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
   RetrospectiveTradeRecord,
   BatchRetrospectiveInsightsResponse,
   BridgeReliabilityResponse,
@@ -9559,9 +9559,167 @@ function ruleStudiesPayload(studies: RuleStudy[], error: string | null = null): 
   return { generated_at: RS_GENERATED_AT, today_et: "2026-11-24", error, studies };
 }
 
+/** S3 (entry study): plans in sessions, not entries; one arm (B, sector cap off) has legs. */
+export function s3Study(over: Partial<RuleStudy>): RuleStudy {
+  return {
+    study_id: "s3_entry_rules",
+    title: "S3: entry caps and regime levels (one change per arm vs live)",
+    doc_path: "docs/experiments/s3_entry_rules.md",
+    status: "active",
+    kind: "entry",
+    preregistered: {
+      start_date: "2026-11-24",
+      arms: { A: 2.5, B: 2.5, C: 2.5, D: 2.5, E: 2.5, F: 2.5, G: 2.5 },
+      control_arm: "A",
+      // Like the live payload: an entry study has no single control_setting.
+      planned_days: 60,
+      min_divergent_weeks: 8,
+      min_agreement_entries: 30,
+      max_row_lost_share: 0.1,
+      benchmark_symbol: "SPY",
+      hard_stop_weeks: 26,
+      min_shadow_agreement: 0.9,
+      one_sided_alpha: 0.05,
+      bootstrap_draws: 10000,
+      bootstrap_seed: 20261124,
+    },
+    live_control_value: 2.5,
+    paused: false,
+    pause_reason: null,
+    read_state: "collecting",
+    read_state_detail: null,
+    progress: {
+      entries: 0,
+      legs_per_arm: {
+        A: { open: 0, closed: 0, row_lost: 0, total: 0 },
+        B: { open: 5, closed: 0, row_lost: 0, total: 5 },
+        C: { open: 0, closed: 0, row_lost: 0, total: 0 },
+        D: { open: 0, closed: 0, row_lost: 0, total: 0 },
+        E: { open: 0, closed: 0, row_lost: 0, total: 0 },
+        F: { open: 0, closed: 0, row_lost: 0, total: 0 },
+        G: { open: 0, closed: 0, row_lost: 0, total: 0 },
+      },
+      divergent_pairs_in_cohort: null,
+      weeks_elapsed: 0.14,
+      // Honest: arms with no legs have an unmeasured share (null), not 0.
+      row_lost_share: { A: null, B: 0, C: null, D: null, E: null, F: null, G: null },
+      shadow_agreement: {
+        definition: "jaccard of arm A (symbol, ET session) entries vs live taken entry decisions, observed sessions only",
+        rate: null,
+        matches: 0,
+        comparable: 7,
+        live_taken: 7,
+        shadow_entries: 0,
+        threshold: 0.9,
+        min_entries: 30,
+        reason: "7 live taken entries in observed sessions < 30 needed",
+        excluded_non_rule_close: null,
+      },
+      read_point: false,
+      read_point_reason: null,
+      sessions: 1,
+      planned_days: 60,
+      unobserved_sessions: 0,
+      divergent_weeks_per_arm: { B: 1, C: 0, D: 0, E: 0, F: 0, G: 0 },
+      min_divergent_weeks: 8,
+      hard_stop: false,
+    },
+    frozen_read: null,
+    ...over,
+  };
+}
+
+const RS_DETAIL_WITHHELD =
+  "Before the frozen read, an entry shows only how many of its legs are open, closed or lost, never which arm closed (pre-registration: no peeking).";
+
+function s2Entry(symbol: string, open: number, closed: number): RuleStudyEntryRow {
+  return { symbol, entry_ts: "2026-11-24T15:07:00+00:00", arms_with_leg: ["A", "B", "C"], counts: { open, closed, row_lost: 0 }, per_arm: null };
+}
+
+export const MOCK_RULE_STUDY_DETAIL: Record<string, RuleStudyDetailResponse> = {
+  s2_atr_stop: {
+    generated_at: RS_GENERATED_AT,
+    study_id: "s2_atr_stop",
+    error: null,
+    read_state: "collecting",
+    per_arm_outcomes_visible: false,
+    withheld_reason: RS_DETAIL_WITHHELD,
+    arms: [
+      { arm: "A", is_control: true, atr_stop_multiple: 2.5, entry_rules: null, differs_by: null },
+      { arm: "B", is_control: false, atr_stop_multiple: 2.0, entry_rules: null, differs_by: "ATR stop 2.0× (control 2.5×)" },
+      { arm: "C", is_control: false, atr_stop_multiple: 3.5, entry_rules: null, differs_by: "ATR stop 3.5× (control 2.5×)" },
+    ],
+    entries: [
+      s2Entry("CRAI", 3, 0), s2Entry("NXST", 2, 1), s2Entry("STX", 3, 0), s2Entry("FIX", 1, 2),
+      s2Entry("PBF", 3, 0), s2Entry("PK", 3, 0),
+      // A leg with no entry time (honest null) renders "unavailable", not a fake date.
+      { symbol: "WMT", entry_ts: null, arms_with_leg: ["A", "B", "C"], counts: { open: 3, closed: 0, row_lost: 0 }, per_arm: null },
+    ],
+    entries_error: null,
+    amendments: [],
+    amendments_error: null,
+    doc_path: "docs/experiments/s2_atr_stop.md",
+  },
+  s3_entry_rules: {
+    generated_at: RS_GENERATED_AT,
+    study_id: "s3_entry_rules",
+    error: null,
+    read_state: "collecting",
+    per_arm_outcomes_visible: false,
+    withheld_reason: RS_DETAIL_WITHHELD,
+    arms: [
+      { arm: "A", is_control: true, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: 2, max_runup_20d: null, regime_size_floor: 0.25, regime_veto: false }, differs_by: null },
+      { arm: "B", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: null, max_runup_20d: null, regime_size_floor: 0.25, regime_veto: false }, differs_by: "sector cap off (control 2)" },
+      { arm: "C", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: 2, max_runup_20d: 0.1, regime_size_floor: 0.25, regime_veto: false }, differs_by: "run-up cap 0.1 (control off)" },
+      { arm: "D", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: 2, max_runup_20d: null, regime_size_floor: 0.5, regime_veto: false }, differs_by: "regime floor 0.5 (control 0.25)" },
+      { arm: "E", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: 2, max_runup_20d: null, regime_size_floor: 1, regime_veto: false }, differs_by: "regime floor 1.0 (control 0.25)" },
+      { arm: "F", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: 2, max_runup_20d: null, regime_size_floor: 0.25, regime_veto: true }, differs_by: "regime veto on (control off)" },
+      { arm: "G", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: 3, max_positions_per_sector: 2, max_runup_20d: null, regime_size_floor: 0.25, regime_veto: false }, differs_by: "daily cap 3 (control off)" },
+    ],
+    // Honest degraded branch: the shadow ledger could not be read.
+    entries: null,
+    entries_error: "shadow legs unreadable: OperationalError: database is locked",
+    amendments: [
+      { title: "2026-11-24, before the start (no leg had opened)", date: "2026-11-24" },
+      { title: "2026-11-24, amendment 4: the start moves to 2026-11-24 (operator; before any leg opened)", date: "2026-11-24" },
+      { title: "Amendment with no date in its title", date: null },
+    ],
+    amendments_error: null,
+    doc_path: "docs/experiments/s3_entry_rules.md",
+  },
+};
+
+export const MOCK_RULE_STUDY_PROMOTIONS: Record<"empty" | "history" | "error", RuleStudyPromotionsResponse> = {
+  empty: {
+    generated_at: RS_GENERATED_AT, error: null, auto_adopt_enabled: true, rollback_writes_enabled: true,
+    rows: [], adoptions: 0, cumulative_false_adoption_bound: 0,
+    bound_note: "1 − Π(1 − α) over every adoption so far (README adoption ledger); 0 while nothing has been adopted.",
+  },
+  history: {
+    generated_at: RS_GENERATED_AT, error: null, auto_adopt_enabled: true, rollback_writes_enabled: true,
+    rows: [
+      { id: 2, study_id: "s3_entry_rules", arm: null, key: null, value_before: null, value_after: null, status: "refused",
+        reason: "sleeve read disagrees with the shadow read", actor: "rule_study_promotion:s3_entry_rules:B",
+        status_since: "2027-02-20T21:00:00+00:00", created_at: "2027-02-20T21:00:00+00:00", updated_at: "2027-02-20T21:00:00+00:00" },
+      { id: 1, study_id: "s2_atr_stop", arm: "C", key: "PAPER_PIPELINE_ATR_STOP_MULTIPLE", value_before: 2.5, value_after: 3.5,
+        status: "applied", reason: "applied: frozen ADOPT", actor: "rule_study_promotion:s2_atr_stop:C",
+        status_since: "2027-03-02T21:00:00+00:00", created_at: "2027-03-02T21:00:00+00:00", updated_at: "2027-03-02T21:00:00+00:00" },
+    ],
+    adoptions: 1, cumulative_false_adoption_bound: 0.025,
+    bound_note: "1 − Π(1 − α) over every adoption so far (README adoption ledger); 0 while nothing has been adopted.",
+  },
+  error: {
+    generated_at: RS_GENERATED_AT, error: "promotion audit unreadable: OperationalError: no such column",
+    auto_adopt_enabled: null, rollback_writes_enabled: null, rows: [], adoptions: null,
+    cumulative_false_adoption_bound: null, bound_note: null,
+  },
+};
+
 export const MOCK_RULE_STUDIES = {
   /** Early state: agreement unavailable (fewer than the minimum comparable closes). */
   collecting: ruleStudiesPayload([s2Study({})]),
+  /** The Rule Tests screen's default: S2 (exit) beside S3 (entry). */
+  lab: ruleStudiesPayload([s2Study({}), s3Study({})]),
   /** Live setting 3.0 != arm A 2.5: no new legs open. */
   paused: ruleStudiesPayload([
     s2Study({
@@ -10012,7 +10170,28 @@ export const mockApi = {
     },
     getRuleStudies: async (): Promise<RuleStudiesResponse> => {
       await delay(300);
-      return MOCK_RULE_STUDIES.collecting;
+      return MOCK_RULE_STUDIES.lab;
+    },
+    getRuleStudyDetail: async (studyId: string): Promise<RuleStudyDetailResponse> => {
+      await delay(250);
+      const d = MOCK_RULE_STUDY_DETAIL[studyId];
+      if (!d) throw new ApiError("No registered rule study", 404);
+      return d;
+    },
+    getRuleStudyPromotions: async (): Promise<RuleStudyPromotionsResponse> => {
+      await delay(250);
+      return MOCK_RULE_STUDY_PROMOTIONS.empty;
+    },
+    rollbackRuleStudyPromotion: async (promotionId: number, dryRun: boolean): Promise<RuleStudyRollbackResult> => {
+      await delay(300);
+      if (dryRun) {
+        return { study_id: "s2_atr_stop", status: "would_rollback", reason: "live value still equals the promoted value",
+          key: "PAPER_PIPELINE_ATR_STOP_MULTIPLE", value_before: 3.5, value_after: 3.5, promotion_id: promotionId,
+          wrote: false, dry_run: true, applies: null };
+      }
+      return { study_id: "s2_atr_stop", status: "refused",
+        reason: "live_changed_since_apply: PAPER_PIPELINE_ATR_STOP_MULTIPLE=3.0 != value written 3.5; roll back by hand",
+        promotion_id: promotionId, wrote: false, dry_run: false, applies: null };
     },
     getEntryDecisions: async (since?: string): Promise<EntryDecisionsResponse> => {
       await delay(300);

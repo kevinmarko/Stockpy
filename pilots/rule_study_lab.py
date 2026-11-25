@@ -1,0 +1,336 @@
+"""pilots/rule_study_lab.py -- the Rule Tests screen's per-study detail and adoption history.
+=========================================================================================
+
+Two read-only payloads for the Pilots PWA "Rule Tests" screen:
+
+* :func:`compute_study_detail` (``GET /strategy/rule-studies/{study_id}/detail``): one
+  study's arm definitions, its entries (one row per symbol and entry time) and the
+  dated amendments in its pre-registration doc.
+* :func:`compute_promotions` (``GET /strategy/rule-studies/promotions``): the
+  ``rule_study_promotions`` audit rows (Stage 3 auto-adoption), the
+  ``RULE_STUDY_AUTO_ADOPT_ENABLED`` value, and the cumulative false-adoption bound
+  of the README's adoption ledger.
+
+**No peeking (docs/experiments/README.md "Rules").** Before a study's frozen read,
+an entry row says only which arms opened a leg and how many of those legs are
+open, closed or lost. It never says *which* arm closed: per-arm outcomes, prices,
+returns, close reasons and holding days stay out until ``read_state`` is
+``frozen``. After the read, each arm's status and close reason are shown; prices
+and returns still are not (the frozen read carries the pre-registered metric).
+
+Honesty: unmeasurable values are null with a reason, never 0 (CONSTRAINT #4).
+Never raises: a failure is an honest empty shape with ``error`` set
+(CONSTRAINT #6). Read-only: the shadow store opens ``readonly=True`` and the
+promotion store is only read when its table already exists (never created).
+
+Dependency-light at import (stdlib only); every project import is lazy, inside
+a function (``tests/test_pilots_strategy_matrix.py`` allowlist).
+"""
+from __future__ import annotations
+
+import logging
+import math
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
+
+__all__ = ["compute_study_detail", "compute_promotions", "parse_amendments", "UNKNOWN_STUDY"]
+
+UNKNOWN_STUDY = "unknown_study"
+_FROZEN = "frozen"
+_LEG_STATUSES = ("open", "closed", "row_lost")
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+# Promotion statuses that count as an adoption in the README's ledger.
+_ADOPTED_STATUSES = ("applied", "rolled_back")
+
+_AMEND_HEADING = re.compile(r"^#{2,4}\s+(Amendment\b.*)$", re.IGNORECASE)
+_AMEND_SECTION = re.compile(r"^##\s+Amendments\s*$", re.IGNORECASE)
+_AMEND_BULLET = re.compile(r"^-\s+\*\*(.+?)\*\*")
+_DATE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _finite(value: Any) -> Optional[float]:
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _iso(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    try:
+        if value != value:  # NaT / NaN
+            return None
+    except Exception:  # noqa: BLE001
+        pass
+    iso = getattr(value, "isoformat", None)
+    return iso() if callable(iso) else str(value)
+
+
+def parse_amendments(text: str) -> List[Dict[str, Optional[str]]]:
+    """The dated amendments of a study doc, in file order: every ``## Amendment ...``
+    heading, plus every ``- **...**`` bullet directly under a ``## Amendments``
+    section. ``date`` is the first YYYY-MM-DD in the title, else None."""
+    out: List[Dict[str, Optional[str]]] = []
+    in_section = False
+    for line in text.splitlines():
+        stripped = line.rstrip()
+        if stripped.startswith("## ") or stripped.startswith("# "):
+            in_section = bool(_AMEND_SECTION.match(stripped))
+            if in_section:
+                continue
+        m = _AMEND_HEADING.match(stripped)
+        if m and not _AMEND_SECTION.match(stripped):
+            title = m.group(1).strip()
+        elif in_section:
+            b = _AMEND_BULLET.match(stripped)
+            if not b:
+                continue
+            title = b.group(1).strip().rstrip(".")
+        else:
+            continue
+        d = _DATE.search(title)
+        out.append({"title": title, "date": d.group(1) if d else None})
+    return out
+
+
+def _arm_rows(study: Any) -> List[Dict[str, Any]]:
+    """One row per arm: its value(s) and what it changes versus the control."""
+    control = getattr(study, "control_arm", "A")
+    rows: List[Dict[str, Any]] = []
+    profiles = dict(getattr(study, "entry_profiles", {}) or {})
+    for arm in sorted(dict(study.arms)):
+        row: Dict[str, Any] = {
+            "arm": arm,
+            "is_control": arm == control,
+            "atr_stop_multiple": _finite(study.arms[arm]),
+            "entry_rules": None,
+            "differs_by": None,
+        }
+        prof = profiles.get(arm)
+        if prof is not None:
+            row["entry_rules"] = {
+                "max_new_entries_per_day": prof.max_new_entries_per_day,
+                "max_positions_per_sector": prof.max_positions_per_sector,
+                "max_runup_20d": _finite(prof.max_runup_20d),
+                "regime_size_floor": _finite(prof.regime_size_floor),
+                "regime_veto": bool(prof.regime_veto),
+            }
+        rows.append(row)
+    by_arm = {r["arm"]: r for r in rows}
+    ctrl = by_arm.get(control)
+    for r in rows:
+        if r["is_control"] or ctrl is None:
+            continue
+        diffs: List[str] = []
+        if r["atr_stop_multiple"] != ctrl["atr_stop_multiple"]:
+            diffs.append(f"ATR stop {r['atr_stop_multiple']}× (control {ctrl['atr_stop_multiple']}×)")
+        a, c = r["entry_rules"] or {}, ctrl["entry_rules"] or {}
+        labels = {
+            "max_new_entries_per_day": "daily cap",
+            "max_positions_per_sector": "sector cap",
+            "max_runup_20d": "run-up cap",
+            "regime_size_floor": "regime floor",
+            "regime_veto": "regime veto",
+        }
+        for key, label in labels.items():
+            if a.get(key) != c.get(key):
+                def fmt(v: Any) -> str:
+                    if v is None:
+                        return "off"
+                    if isinstance(v, bool):
+                        return "on" if v else "off"
+                    return str(v)
+                diffs.append(f"{label} {fmt(a.get(key))} (control {fmt(c.get(key))})")
+        r["differs_by"] = "; ".join(diffs) if diffs else None
+    return rows
+
+
+def _read_state(study_id: str) -> Optional[str]:
+    """The study's ``read_state`` from the card payload (cached 30 s), or None."""
+    try:
+        from pilots import rule_studies as _rs  # noqa: PLC0415
+
+        for card in _rs.compute_rule_studies().get("studies", []):
+            if card.get("study_id") == study_id:
+                return card.get("read_state")
+    except Exception:  # noqa: BLE001
+        logger.warning("rule_study_lab: read_state lookup failed", exc_info=True)
+    return None
+
+
+def _entries(study: Any, frozen: bool) -> Dict[str, Any]:
+    """Group the study's legs by (symbol, source_entry_ts)."""
+    try:
+        from data.rule_shadow_store import RuleShadowStore  # noqa: PLC0415
+
+        df = RuleShadowStore(readonly=True).read_frame(study_id=study.study_id, strict=True)
+    except Exception as exc:  # noqa: BLE001 -- reported, never an empty ledger
+        return {"entries": None, "entries_error": f"shadow legs unreadable: {type(exc).__name__}: {exc}"}
+    arms = sorted(dict(study.arms))
+    groups: Dict[tuple, Dict[str, Any]] = {}
+    for rec in df.to_dict("records") if len(df) else []:
+        key = (str(rec.get("symbol")), _iso(rec.get("source_entry_ts")))
+        g = groups.setdefault(key, {
+            "symbol": key[0],
+            "entry_ts": key[1],
+            "arms_with_leg": [],
+            "counts": {s: 0 for s in _LEG_STATUSES},
+            "per_arm": {} if frozen else None,
+        })
+        arm = str(rec.get("arm"))
+        status = str(rec.get("status"))
+        if arm not in g["arms_with_leg"]:
+            g["arms_with_leg"].append(arm)
+        if status in g["counts"]:
+            g["counts"][status] += 1
+        if frozen:
+            g["per_arm"][arm] = {"status": status, "close_reason": rec.get("close_reason")}
+    rows = sorted(groups.values(), key=lambda g: (g["entry_ts"] or "", g["symbol"]))
+    for g in rows:
+        g["arms_with_leg"] = [a for a in arms if a in g["arms_with_leg"]]
+    return {"entries": rows, "entries_error": None}
+
+
+def compute_study_detail(study_id: str) -> Dict[str, Any]:
+    """The detail payload for one registered study (``error`` = ``unknown_study``
+    when the id is not registered). Never raises."""
+    payload: Dict[str, Any] = {
+        "generated_at": _now_iso(),
+        "study_id": study_id,
+        "error": None,
+        "read_state": None,
+        "per_arm_outcomes_visible": False,
+        "withheld_reason": None,
+        "arms": [],
+        "entries": None,
+        "entries_error": None,
+        "amendments": None,
+        "amendments_error": None,
+        "doc_path": None,
+    }
+    try:
+        from execution import rule_studies as _registry  # noqa: PLC0415
+
+        study = next((s for s in _registry.RULE_STUDIES if s.study_id == study_id), None)
+    except Exception as exc:  # noqa: BLE001
+        payload["error"] = f"registry unavailable: {type(exc).__name__}: {exc}"
+        return payload
+    if study is None:
+        payload["error"] = UNKNOWN_STUDY
+        return payload
+    payload["doc_path"] = study.doc_path
+    try:
+        payload["arms"] = _arm_rows(study)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("rule_study_lab: arm rows failed", exc_info=True)
+        payload["arms"] = []
+        payload["error"] = f"arms unavailable: {type(exc).__name__}: {exc}"
+    state = _read_state(study_id)
+    payload["read_state"] = state
+    frozen = state == _FROZEN
+    payload["per_arm_outcomes_visible"] = frozen
+    if not frozen:
+        payload["withheld_reason"] = (
+            "Before the frozen read, an entry shows only how many of its legs are open, closed "
+            "or lost, never which arm closed (pre-registration: no peeking)."
+        )
+    payload.update(_entries(study, frozen))
+    try:
+        text = (_REPO_ROOT / study.doc_path).read_text(encoding="utf-8")
+        payload["amendments"] = parse_amendments(text)
+    except Exception as exc:  # noqa: BLE001
+        payload["amendments_error"] = f"doc unreadable: {type(exc).__name__}"
+    return payload
+
+
+def _dec(text: Any) -> Any:
+    if text is None:
+        return None
+    try:
+        import json  # noqa: PLC0415
+
+        return json.loads(text)
+    except Exception:  # noqa: BLE001
+        return text
+
+
+def compute_promotions(limit: int = 100) -> Dict[str, Any]:
+    """The adoption audit rows, newest first, plus the auto-adopt flag and the
+    cumulative false-adoption bound. Never raises."""
+    payload: Dict[str, Any] = {
+        "generated_at": _now_iso(),
+        "error": None,
+        "auto_adopt_enabled": None,
+        "rollback_writes_enabled": None,
+        "rows": [],
+        "adoptions": None,
+        "cumulative_false_adoption_bound": None,
+        "bound_note": None,
+    }
+    try:
+        from settings import settings as _settings  # noqa: PLC0415
+
+        payload["auto_adopt_enabled"] = bool(_settings.RULE_STUDY_AUTO_ADOPT_ENABLED)
+        payload["rollback_writes_enabled"] = bool(_settings.GENERAL_SETTINGS_WRITES_ENABLED)
+    except Exception as exc:  # noqa: BLE001
+        payload["error"] = f"settings unavailable: {type(exc).__name__}"
+    try:
+        from data.rule_study_promotion_store import RuleStudyPromotionStore  # noqa: PLC0415
+
+        raw = RuleStudyPromotionStore().list_rows(limit)  # read only; never creates the table
+    except Exception as exc:  # noqa: BLE001
+        payload["error"] = f"promotion audit unreadable: {type(exc).__name__}: {exc}"
+        return payload
+    alphas: Dict[str, float] = {}
+    try:
+        from execution import rule_studies as _registry  # noqa: PLC0415
+
+        alphas = {s.study_id: float(s.one_sided_alpha) for s in _registry.RULE_STUDIES}
+    except Exception:  # noqa: BLE001
+        logger.warning("rule_study_lab: registry alphas unavailable", exc_info=True)
+    rows = []
+    for r in raw:
+        rows.append({
+            "id": r.get("id"),
+            "study_id": r.get("study_id"),
+            "arm": r.get("arm"),
+            "key": r.get("key"),
+            "value_before": _dec(r.get("value_before")),
+            "value_after": _dec(r.get("value_after")),
+            "status": r.get("status"),
+            "reason": r.get("reason"),
+            "actor": r.get("actor"),
+            "status_since": _iso(r.get("status_since")),
+            "created_at": _iso(r.get("created_at")),
+            "updated_at": _iso(r.get("updated_at")),
+        })
+    payload["rows"] = rows
+    adopted = [r for r in rows if r["status"] in _ADOPTED_STATUSES]
+    payload["adoptions"] = len(adopted)
+    survive = 1.0
+    missing = []
+    for r in adopted:
+        a = alphas.get(r["study_id"])
+        if a is None:
+            missing.append(r["study_id"])
+            continue
+        survive *= 1.0 - a
+    if missing:
+        payload["bound_note"] = f"alpha unknown for {', '.join(sorted(set(missing)))}: bound unavailable"
+    else:
+        payload["cumulative_false_adoption_bound"] = 1.0 - survive
+        payload["bound_note"] = (
+            "1 − Π(1 − α) over every adoption so far (README adoption ledger); "
+            "0 while nothing has been adopted."
+        )
+    return payload

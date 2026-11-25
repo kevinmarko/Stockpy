@@ -12,9 +12,9 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 371,
+    "live_safe": 372,
     "no_op": 2,
-    "restart_required": 78,
+    "restart_required": 77,
     "total": 451
   },
   "dynamic_sites": [
@@ -56,28 +56,28 @@
     {
       "expr": "getattr(settings, body.key)",
       "file": "api/pilots_api.py",
-      "line": 3466,
+      "line": 3561,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 4712,
+      "line": 4807,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 4817,
+      "line": 4912,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 5675,
+      "line": 5770,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -208,7 +208,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 438,
+  "files_scanned": 439,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MACRO_SCORE_PENALTY",
@@ -524,6 +524,7 @@
     "RULE_ARM_SLEEVE_CASH",
     "RULE_ARM_SLEEVE_WEIGHT_SCALE",
     "RULE_STUDIES_ENABLED",
+    "RULE_STUDY_AUTO_ADOPT_ENABLED",
     "RULE_STUDY_MAX_UNIVERSE_SYMBOLS",
     "RUNTIME_FLAGS_REFRESH_ENABLED",
     "RUNTIME_FLAGS_REFRESH_INTERVAL_SECONDS",
@@ -589,13 +590,13 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 996,
+    "attr": 998,
     "factory_param": 4,
     "getattr_const": 421,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
-    "attr": 280,
+    "attr": 281,
     "factory_param": 4,
     "getattr_const": 230,
     "os_environ": 2
@@ -620,7 +621,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5242",
+        "site": "api/pilots_api.py:5337",
         "via": []
       },
       {
@@ -669,7 +670,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:4460",
+        "site": "api/pilots_api.py:4555",
         "via": []
       }
     ],
@@ -1547,7 +1548,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5193",
+        "site": "api/pilots_api.py:5288",
         "via": []
       }
     ],
@@ -1558,7 +1559,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5192",
+        "site": "api/pilots_api.py:5287",
         "via": []
       }
     ],
@@ -1604,7 +1605,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5313",
+        "site": "api/pilots_api.py:5408",
         "via": []
       }
     ],
@@ -2732,26 +2733,6 @@
         "via": []
       }
     ],
-    "RULE_STUDY_AUTO_ADOPT_ENABLED": [
-      {
-        "discarded": false,
-        "form": "name_literal",
-        "rules": [
-          "dynamic_name_literal_unattributable"
-        ],
-        "site": "execution/rule_study_promotion.py:834",
-        "via": []
-      },
-      {
-        "discarded": false,
-        "form": "name_literal",
-        "rules": [
-          "dynamic_name_literal_unattributable"
-        ],
-        "site": "settings_keysets.py:473",
-        "via": []
-      }
-    ],
     "SENTIMENT_INGESTION_MAX_SECONDS_PER_CYCLE": [
       {
         "discarded": false,
@@ -2870,7 +2851,7 @@
   ],
   "restart_required_reason_counts": {
     "cross_module_init_helper": 108,
-    "dynamic_name_literal_unattributable": 9,
+    "dynamic_name_literal_unattributable": 7,
     "indirect_init_helper_d1": 7,
     "init_body": 8,
     "init_self_assign": 41,
@@ -2884,8 +2865,7 @@
     "EDGAR_FULLTEXT_CHUNK_TOKENS",
     "EDGAR_FULLTEXT_FORMS",
     "FMP_ECON_INDICATORS",
-    "PROMPT_REGISTRY_REFRESH_SECONDS",
-    "RULE_STUDY_AUTO_ADOPT_ENABLED"
+    "PROMPT_REGISTRY_REFRESH_SECONDS"
   ],
   "status": "ok"
 }
