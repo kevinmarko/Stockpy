@@ -2,11 +2,12 @@
 # InvestYo Quant Platform — Scheduled Cron Jobs
 # =============================================================================
 # Install: crontab deploy/crontab.txt
-# All times are UTC. Adjust for your timezone if needed.
-# US Eastern market close = 20:00 UTC (16:00 ET)
+# All times are UTC (cron on Ubuntu has no CRON_TZ, so nothing follows DST).
+# US Eastern market close (16:00 ET) = 20:00 UTC in EDT (Mar-Nov) but
+# 21:00 UTC in EST (Nov-Mar); pick UTC times that are right in both.
 # =============================================================================
 
-# ── Daily: Full pipeline refresh + morning digest (weekdays, 1 hour after market close) ──
+# ── Daily: Full pipeline refresh + morning digest (weekdays, after market close) ──
 # Runs the master orchestrator (fetches latest price bars, EDGAR filings,
 # macro indicators, and computes composite signals for the active universe),
 # then generates the read-only morning digest from its output. Chained with
@@ -20,7 +21,10 @@
 # what this comment historically claimed. No job anywhere in this crontab
 # actually ran main_orchestrator.py, so DailySignals never got a single row
 # written on a cron-only deployment with no investyo-daemon.service running.
-0 21 * * 1-5 cd /opt/investyo && .venv/bin/python main_orchestrator.py >> /opt/investyo/logs/pipeline.log 2>&1 && .venv/bin/python scripts/daily_briefing.py >> /opt/investyo/logs/daily_briefing.log 2>&1
+# 22:00 UTC = 17:00 EST / 18:00 EDT. It was 21:00 UTC ("1 hour after the
+# close"), which is only true in EDT: from November to March that is 16:00 ET,
+# the close itself, before the day's bars are final.
+0 22 * * 1-5 cd /opt/investyo && .venv/bin/python main_orchestrator.py >> /opt/investyo/logs/pipeline.log 2>&1 && .venv/bin/python scripts/daily_briefing.py >> /opt/investyo/logs/daily_briefing.log 2>&1
 
 # ── Daily: Strategy validation staleness/deployability alert (08:00 UTC) ────
 # Fires a CRITICAL alert (via ALERT_WEBHOOK_URL / DISCORD_WEBHOOK_URL /
@@ -58,4 +62,14 @@
 0 7 3 * * cd /opt/investyo && ./scripts/refresh_validations.sh >> /opt/investyo/logs/validations.log 2>&1
 
 # ── Daily: SQLite database backup (03:00 UTC) ──────────────────────────────
-0 3 * * * cp /opt/investyo/quant_platform.db /opt/investyo/backups/quant_platform_$(date +\%Y\%m\%d).db 2>/dev/null; find /opt/investyo/backups -name "*.db" -mtime +7 -delete
+# The DB lives under LOCAL_DATA_ROOT (settings.py / db_config.DEFAULT_DB_FILE,
+# default ~/.stockpy_local/quant_platform.db; cron sets $HOME to the service
+# user's home), not in /opt/investyo: the old `cp /opt/investyo/quant_platform.db`
+# copied a file that no longer exists and its `2>/dev/null` hid that, so no
+# backup was ever made. `sqlite3 .backup` (sqlite3 is installed by
+# deploy/setup_*.sh) takes a consistent copy of a live WAL-mode DB; a plain
+# `cp` can miss the -wal file's committed pages. A failure now lands in
+# logs/db_backup.log instead of /dev/null (the existence check: sqlite3 would
+# otherwise CREATE an empty DB at a wrong path and back that up). Edit the path if .env moves
+# LOCAL_DATA_ROOT or points DATABASE_URL elsewhere.
+0 3 * * * DB="$HOME/.stockpy_local/quant_platform.db"; if [ -f "$DB" ]; then sqlite3 "$DB" ".backup '/opt/investyo/backups/quant_platform_$(date +\%Y\%m\%d).db'"; else echo "$(date -u) no DB at $DB, nothing backed up"; fi >> /opt/investyo/logs/db_backup.log 2>&1; find /opt/investyo/backups -name "*.db" -mtime +7 -delete
