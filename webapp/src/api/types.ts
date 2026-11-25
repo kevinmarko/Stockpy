@@ -4437,6 +4437,136 @@ export interface PaperBrokerOrder {
 // PaperClosedTrade / get_full_closed_trades). realized_pnl_pct and
 // holding_period_days are genuinely nullable (CONSTRAINT #4 -- never
 // fabricated to 0/0.0 on a degenerate avg_entry_price).
+// ---------------------------------------------------------------------------
+// Paper portfolio workbench (GET /pilots/paper-broker/portfolio and
+// GET /pilots/paper-broker/positions/{symbol}/detail, pilots/paper_portfolio.py).
+// Money is in dollars, *_pct and *_pct_of_equity are FRACTIONS (0.035 = 3.5%).
+// Every number can be null when it cannot be measured: render "unavailable"
+// (with the reason when one is given), never 0 (CONSTRAINT #4).
+// ---------------------------------------------------------------------------
+
+/** Who owns a position in the shared paper account, from its `strategy_id`:
+ *  `main_pipeline` exactly; `module/...`; `rulearm/...`; `Manual Trade`/`manual...`;
+ *  any other id with a "/" is a Pilot forward-test sleeve (`<pilot>/<variant>`);
+ *  everything else (null, "untagged", "hedge") is `other`. Only main_pipeline counts
+ *  toward the paper track record and Kelly. */
+export type PaperOwnerKind = "main_pipeline" | "pilot" | "module" | "rulearm" | "manual" | "other";
+
+export interface PaperPortfolioPosition {
+  symbol: string;
+  strategy_id: string | null;
+  owner_kind: PaperOwnerKind;
+  /** Short display label of the owner, e.g. "module/momentum" -> "momentum". */
+  owner_label: string;
+  counts_toward_track_record: boolean;
+  /** From the sign of qty; a short has a negative market_value. */
+  side: "long" | "short";
+  qty: number;
+  avg_cost: number | null;
+  current_price: number | null;
+  market_value: number | null;
+  unrealized_pl: number | null;
+  unrealized_pl_pct: number | null;
+  /** |market_value| / equity. */
+  pct_of_equity: number | null;
+  entry_ts: string | null;
+  holding_days: number | null;
+}
+
+export interface PaperPortfolioOwner {
+  owner_kind: PaperOwnerKind;
+  label: string;
+  counts_toward_track_record: boolean;
+  positions: number;
+  /** Distinct strategy_ids in this group (e.g. 12 module sleeves). */
+  strategies: number;
+  long_value: number;
+  short_value: number;
+  /** long_value + short_value (short_value is negative). */
+  net_value: number;
+  pct_of_equity: number | null;
+  unrealized_pl: number | null;
+  unpriced_positions: number;
+}
+
+export interface PaperPortfolioMover {
+  symbol: string;
+  strategy_id: string | null;
+  owner_kind: PaperOwnerKind;
+  unrealized_pl: number;
+  unrealized_pl_pct: number | null;
+}
+
+export interface PaperPortfolioResponse {
+  generated_at: string;
+  /** A top-level read failure; the rest is then empty/null. */
+  error: string | null;
+  account: {
+    equity: number | null;
+    cash: number | null;
+    long_value: number;
+    /** Negative for shorts. */
+    short_value: number;
+    gross_exposure: number;
+    net_exposure: number;
+    gross_pct: number | null;
+    net_pct: number | null;
+  } | null;
+  /** Sum over priced positions; null when none is priced. */
+  unrealized_pl: number | null;
+  /** Positions with no current mark (excluded from P&L sums, counted here). */
+  unpriced_positions: number;
+  positions: PaperPortfolioPosition[];
+  /** One row per owner kind present, main_pipeline first. */
+  owners: PaperPortfolioOwner[];
+  /** Top 5 by unrealized $ (positive only) / bottom 5 (negative only). */
+  contributors: PaperPortfolioMover[];
+  detractors: PaperPortfolioMover[];
+  concentration: {
+    largest: { symbol: string; strategy_id: string | null; market_value: number; pct_of_equity: number | null } | null;
+    /** Share of equity in the 5 largest positions by |market_value|. */
+    top5_pct: number | null;
+    /** Symbols held by more than one owner, with their net value across owners. */
+    multi_owner_symbols: { symbol: string; strategy_ids: string[]; net_value: number | null }[];
+  };
+  realized: {
+    trades: number;
+    realized_pnl: number | null;
+    wins: number;
+    losses: number;
+    /** null when there are no closed trades. */
+    win_rate: number | null;
+    by_close_reason: { close_reason: string; trades: number; realized_pnl: number | null }[];
+    /** Same numbers for main_pipeline only (what counts). */
+    main_pipeline: { trades: number; realized_pnl: number | null; win_rate: number | null };
+  };
+  /** Closed main_pipeline paper trades that count toward the track record; null when unreadable. */
+  track_record: { closed: number | null; target: number | null; reason: string | null };
+}
+
+export interface PaperPositionLeg extends PaperPortfolioPosition {
+  /** main_pipeline longs only: the ATR stop (entry ATR preferred). null + stop_reason otherwise. */
+  stop: { level: number; distance_pct: number | null; multiple: number; atr: number; atr_source: string } | null;
+  stop_reason: string | null;
+}
+
+export interface PaperPositionDetailResponse {
+  generated_at: string;
+  symbol: string;
+  error: string | null;
+  /** Every open leg of this symbol across owners (empty when it is not held now). */
+  legs: PaperPositionLeg[];
+  net_qty: number;
+  net_value: number | null;
+  sector: string | null;
+  sector_reason: string | null;
+  /** Stored daily closes (oldest first) from the earliest leg's entry, or the last 60 sessions. */
+  price_history: { points: { date: string; close: number }[]; source: string } | null;
+  price_history_reason: string | null;
+  orders: PaperBrokerOrder[];
+  closed_trades: PaperBrokerClosedTrade[];
+}
+
 export interface PaperBrokerClosedTrade {
   trade_id: number;
   strategy_id: string | null;
