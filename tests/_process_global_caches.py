@@ -67,6 +67,9 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     ProcessCache("engine.portfolio_exposure", "_SECTOR_MAP_CACHE", "container", None),
     ProcessCache("engine.portfolio_exposure", "_SECTOR_MAP_LOADED", "attr", False),
     ProcessCache("data.paper_account_store", "_OPTION_CHAIN_CACHE", "container", None),
+    # Per-ET-session stale-quote reject tally (paper broker telemetry): a test's
+    # rejects would raise a later test's counts and stuck-exit list.
+    ProcessCache("execution.stale_quote_rejects", "_REJECTS", "container", None),
     # GET /strategy/rule-studies and /strategy/entry-decisions TTL caches: keyed by
     # (today, output_dir) / (since), not by the DB or settings a test redirects.
     ProcessCache("pilots.rule_studies", "_cache", "container", None),
@@ -85,6 +88,10 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     # GET /pilots/paper-broker/session TTL cache (15 s payload, 30 s ext skips):
     # keyed by ET date, not by the DB or settings a test redirects.
     ProcessCache("pilots.paper_sessions", "_cache", "container", None),
+    # Shared read-only engines for the Pilots API's paper reads, keyed by DB URL
+    # (each test resolves its own temp DB, so tests never share one); the root
+    # conftest's _reset_network_source_caches_in_tests also disposes them.
+    ProcessCache("data.paper_account_store", "_SHARED_READONLY_ENGINES", "container", None),
 )
 
 RESETTABLE_NAMES = frozenset(c.name for c in RESETTABLE)

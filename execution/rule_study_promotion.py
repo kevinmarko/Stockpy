@@ -195,8 +195,8 @@ class _Decision:
     sleeve_sha256: Optional[str] = None
     alert: bool = False  # alert when this decision is first recorded
     intent: Optional[Dict[str, Any]] = None  # the applying row (recover)
-    #: Entry studies: what the sleeve check found ("sleeve: agreed", "sleeve:
-    #: not checked — <reason>", "no sleeve (sizing-only arm)").
+    #: Entry studies: what the sleeve check found ("sleeve: agreed" or "no
+    #: sleeve (sizing-only arm)"; an undecided sleeve refuses instead).
     sleeve_note: Optional[str] = None
 
 
@@ -369,15 +369,35 @@ def _frozen_shadow_read(study: RuleStudy, path: Path) -> Tuple[Optional[Dict[str
     return rd, sha, ""
 
 
+def _registry_sizing_only(study: RuleStudy, arm: str) -> Optional[bool]:
+    """Whether the REGISTRY says ``arm`` is a sizing-only arm (no sleeve):
+    True / False, or None when the check itself fails (never raises)."""
+    try:
+        from execution.rule_arm_sleeves import sizing_only_arms  # noqa: PLC0415
+
+        return arm in sizing_only_arms(study)
+    except Exception:  # noqa: BLE001 -- unknown: the caller fails closed
+        logger.warning("rule_study_promotion: sizing-only arm check failed", exc_info=True)
+        return None
+
+
 def _sleeve_state(study: RuleStudy, path: Path, arm: str) -> Tuple[str, Optional[str], str]:
-    """``(state, sha, detail)``; state is ``waiting``, ``veto`` or ``ok``.
+    """``(state, sha, detail)``; state is ``waiting``, ``veto``, ``undecided``
+    or ``ok``.
 
     Anything but a parsed, study-matching, frozen read is ``waiting`` (fail
-    closed). Only ``sleeve_contradicts is True`` vetoes. On ``ok`` the detail
-    says what the check found, for the audit reason and the applied alert:
-    ``sleeve: agreed`` (False), ``sleeve: not checked — <contradicts_reason>``
-    (None: the sleeve could not decide), or ``no sleeve (sizing-only arm)``
-    (D/E: the runner never runs their sleeve).
+    closed). ``sleeve_contradicts is True`` vetoes. A frozen read that could
+    not decide (``sleeve_contradicts`` is not a bool: None with its
+    ``contradicts_reason``, or anything else) is ``undecided``, which BLOCKS
+    adoption (fail closed; execution sweep P8 / backlog F2,
+    ``docs/known_issues/rule_study_adoption_sleeve_undecided_2026_11.md``).
+    The one ``ok`` without a sleeve verdict is a sizing-only arm (D/E: the
+    runner never runs their sleeve), and only when the registry
+    (:func:`execution.rule_arm_sleeves.sizing_only_arms`) confirms the read's
+    claim; a claim the registry does not confirm, or cannot check, is
+    ``undecided``. On ``ok`` the detail says what the check found, for the
+    audit reason and the applied alert: ``sleeve: agreed`` (False) or ``no
+    sleeve (sizing-only arm)``.
     """
     if not path.exists():
         return "waiting", None, "sleeve read not frozen yet (no file)"
@@ -400,12 +420,22 @@ def _sleeve_state(study: RuleStudy, path: Path, arm: str) -> Tuple[str, Optional
     contradicts = entry.get("sleeve_contradicts")
     if contradicts is True:
         return "veto", sha, "the paper sleeve contradicts the shadow read"
-    why = entry.get("contradicts_reason")
-    if entry.get("not_run") == SLEEVE_NOT_RUN_SIZING_ONLY or why == SLEEVE_NOT_RUN_SIZING_ONLY:
-        return "ok", sha, "no sleeve (sizing-only arm)"
     if contradicts is False:
         return "ok", sha, "sleeve: agreed"
-    return "ok", sha, f"sleeve: not checked — {why or 'no reason given'}"
+    why = entry.get("contradicts_reason")
+    if entry.get("not_run") == SLEEVE_NOT_RUN_SIZING_ONLY or why == SLEEVE_NOT_RUN_SIZING_ONLY:
+        sizing_only = _registry_sizing_only(study, arm)
+        if sizing_only is True:
+            return "ok", sha, "no sleeve (sizing-only arm)"
+        if sizing_only is None:
+            return "undecided", sha, (f"the sleeve read says arm {arm} has no sleeve (sizing-only) and "
+                                      "the registry check failed")
+        return "undecided", sha, (f"the sleeve read says arm {arm} has no sleeve (sizing-only), but the "
+                                  "registry says it is not a sizing-only arm")
+    if contradicts is not None:
+        return "undecided", sha, (f"sleeve_contradicts is {contradicts!r}, not a bool"
+                                  f" ({why or 'no reason given'})")
+    return "undecided", sha, f"the paper sleeve could not decide ({why or 'no reason given'})"
 
 
 def _today_et() -> date:
@@ -814,6 +844,13 @@ def _decide_inner(study: RuleStudy, store: Any, settings_obj: Any, *, nested: bo
         if state == "veto":
             return _Decision("refuse", f"sleeve_contradicts: {detail}", status=S_REFUSED, arm=arm,
                              change=change, sleeve_sha256=sleeve_sha, alert=True, **base)
+        if state == "undecided":
+            # Fail closed (backlog F2): a frozen sleeve read never changes, so
+            # this stands until the read expires or the operator decides.
+            logger.warning("rule_study_promotion: %s arm %s not adopted: sleeve undecided: %s",
+                           study.study_id, arm, detail)
+            return _Decision("refuse", f"sleeve_undecided: {detail}; decide by hand", status=S_REFUSED,
+                             arm=arm, change=change, sleeve_sha256=sleeve_sha, alert=True, **base)
         sleeve_note = detail
     extra = dict(arm=arm, change=change, sleeve_sha256=sleeve_sha, sleeve_note=sleeve_note, **base)
     live = _live_value(change.key, settings_obj)

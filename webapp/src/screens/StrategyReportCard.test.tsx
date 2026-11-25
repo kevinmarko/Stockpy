@@ -4,6 +4,7 @@ import { MemoryRouter } from "react-router";
 import { StrategyReportCard } from "./StrategyReportCard";
 import { api } from "../api/client";
 import { sortModules } from "./PaperOutcomesPanel";
+import { MOCK_KELLY_PACE } from "../api/mock";
 
 function renderScreen() {
   return render(
@@ -128,6 +129,22 @@ describe("StrategyReportCard", () => {
     const aroon = within(panel).getByTestId("forward-test-row-aroon_trend/Aroon_Trend_Gated");
     expect(within(aroon).getByText("aroon_trend")).toBeInTheDocument();
   });
+  it("a sleeve whose win count is unmeasured shows '— won', never a fabricated '0 won'", async () => {
+    const { mockApi } = await import("../api/mock");
+    const real = await mockApi.getStrategyForwardTests();
+    const target = real.sleeves.find((s) => (s.closed_trades ?? 0) > 0)!;
+    vi.spyOn(api, "getStrategyForwardTests").mockResolvedValueOnce({
+      ...real,
+      sleeves: real.sleeves.map((s) => (s.strategy_id === target.strategy_id ? { ...s, wins: null } : s)),
+    });
+    renderScreen();
+    const panel = await screen.findByTestId("forward-test-panel");
+    const row = await within(panel).findByTestId(`forward-test-row-${target.strategy_id}`);
+    expect(within(row).getByText(`${target.closed_trades} (— won)`)).toBeInTheDocument();
+    expect(within(row).queryByText(/\(0 won\)/)).not.toBeInTheDocument();
+    vi.restoreAllMocks();
+  });
+
   describe("Paper outcomes panel", () => {
     afterEach(() => vi.restoreAllMocks());
 
@@ -181,6 +198,38 @@ describe("StrategyReportCard", () => {
       const tf = within(panel).getByTestId("forward-test-row-trend-following/TSMOM_ROC_12M_vol10pct");
       expect(within(tf).getByText("— / 0.94")).toBeInTheDocument();
       expect(spy).toHaveBeenCalledTimes(1);
+    });
+
+    it("shows the Kelly sample pace as unavailable with the backend's reason (default mock)", async () => {
+      renderScreen();
+      const pace = await screen.findByTestId("kelly-pace");
+      expect(pace).toHaveAttribute("data-status", "unavailable");
+      expect(within(pace).getByTestId("kelly-pace-sample")).toHaveTextContent("4 of 30 since 2026-11-17");
+      expect(within(pace).getByTestId("kelly-pace-needed")).toHaveTextContent("26");
+      expect(within(pace).getByTestId("kelly-pace-eta")).toHaveTextContent("unavailable");
+      expect(within(pace).getByTestId("kelly-pace-reason")).toHaveTextContent("Why no date: only 1.1 weeks");
+    });
+
+    it("shows a projected Kelly date only when the backend projected one", async () => {
+      vi.spyOn(api, "getPaperOutcomes").mockResolvedValue({
+        generated_at: "2026-12-19T00:00:00Z", since: null, min_n: { stats: 5, sharpe: 10, ic: 10 },
+        strategies: [], modules: [], forward_tests: [], kelly_pace: MOCK_KELLY_PACE.projected,
+      });
+      renderScreen();
+      const pace = await screen.findByTestId("kelly-pace");
+      expect(pace).toHaveAttribute("data-status", "projected");
+      expect(within(pace).getByTestId("kelly-pace-eta")).toHaveTextContent("around 2027-01-30");
+      expect(within(pace).getByTestId("kelly-pace-rate")).toHaveTextContent("3.00 / week (last 4.0 weeks)");
+      expect(within(pace).getByTestId("kelly-pace-sample")).toHaveTextContent("12 of 30");
+    });
+
+    it("says the Kelly pace is unavailable when the payload has none", async () => {
+      vi.spyOn(api, "getPaperOutcomes").mockResolvedValue({
+        generated_at: "2026-12-19T00:00:00Z", since: null, min_n: { stats: 5, sharpe: 10, ic: 10 },
+        strategies: [], modules: [], forward_tests: [], kelly_pace: null,
+      });
+      renderScreen();
+      expect(await screen.findByTestId("kelly-pace-missing")).toHaveTextContent("Kelly sample pace unavailable.");
     });
 
     it("shows the backend's fail-open error instead of tables", async () => {

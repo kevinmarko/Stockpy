@@ -1142,7 +1142,7 @@ def _default_paper_loader(modules: List[str]) -> Dict[str, Dict[str, Any]]:
     try:
         from pilots.paper_outcomes import compute_paper_outcomes
 
-        out = compute_paper_outcomes()
+        out = compute_paper_outcomes(include_kelly_pace=False)
         if out.get("error"):
             return {}
         wanted = set(modules)

@@ -124,6 +124,12 @@ def _zscore_winsorize(series: pd.Series, limit: float = WINSOR_LIMIT) -> pd.Seri
     return z.clip(lower=-limit, upper=limit)
 
 
+# Reason strings of compute()'s no-score branches (read by is_missing_input).
+_UNAVAILABLE_PREFIX = "WARNING: Multifactor scores unavailable for "
+_MICROCAP_SUFFIX = " excluded from multifactor scoring (microcap)."
+_NAN_COMPOSITE_PREFIX = "WARNING: Multifactor composite is NaN for "
+
+
 class MultifactorSignal(SignalModule):
     """
     Fama-French-style multifactor (Value, Quality, Low-Vol, Size) cross-
@@ -231,6 +237,19 @@ class MultifactorSignal(SignalModule):
     # Phase 2: called once per ticker                                       #
     # ------------------------------------------------------------------ #
 
+    def is_missing_input(self, ticker: str, output: SignalOutput) -> bool:
+        """compute()'s three no-score branches, by reason string
+        (``SignalModule.is_missing_input``): scores unavailable, microcap
+        excluded, NaN composite. Not confidence: it is ``|score|``, so a real
+        0.0 composite also has confidence 0.0.
+        """
+        text = str(getattr(output, "explanation", ""))
+        return (
+            text.startswith(_UNAVAILABLE_PREFIX)
+            or text.startswith(_NAN_COMPOSITE_PREFIX)
+            or (text.startswith("DETAIL: ") and text.endswith(_MICROCAP_SUFFIX))
+        )
+
     def compute(self, row: pd.Series, context: SignalContext) -> SignalOutput:
         """Map this ticker's composite Z-score to a [-1, +1] score via tanh(z/2).
 
@@ -246,7 +265,7 @@ class MultifactorSignal(SignalModule):
                 score=0.0,
                 confidence=0.0,
                 explanation=(
-                    f"WARNING: Multifactor scores unavailable for {ticker}. "
+                    f"{_UNAVAILABLE_PREFIX}{ticker}. "
                     "Score set to 0 (neutral)."
                 ),
             )
@@ -255,7 +274,7 @@ class MultifactorSignal(SignalModule):
             return SignalOutput(
                 score=0.0,
                 confidence=0.0,
-                explanation=f"DETAIL: {ticker} excluded from multifactor scoring (microcap).",
+                explanation=f"DETAIL: {ticker}{_MICROCAP_SUFFIX}",
             )
 
         composite = entry.get("Multifactor_Composite", float("nan"))
@@ -264,7 +283,7 @@ class MultifactorSignal(SignalModule):
                 score=0.0,
                 confidence=0.0,
                 explanation=(
-                    f"WARNING: Multifactor composite is NaN for {ticker} "
+                    f"{_NAN_COMPOSITE_PREFIX}{ticker} "
                     "(insufficient cross-sectional data). Score set to 0 (neutral)."
                 ),
             )

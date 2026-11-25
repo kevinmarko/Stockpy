@@ -12,8 +12,13 @@
 set -uo pipefail
 
 input=""
+first_line=""
 if [ ! -t 0 ]; then
-  if IFS= read -r -t 1 first_line; then
+  # `read` returns non-zero at EOF when the JSON has no trailing newline but still fills the variable,
+  # so test the variable, not read's status (as verify_targeted_tests.sh does). Testing the status
+  # left `input` empty for newline-less JSON, i.e. this hook silently allowed.
+  IFS= read -r -t 1 first_line || true
+  if [ -n "$first_line" ]; then
     input="$(printf '%s\n' "$first_line"; cat)"
   fi
 fi

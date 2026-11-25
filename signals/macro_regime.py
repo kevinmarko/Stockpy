@@ -23,6 +23,14 @@ class MacroRegimeSignal(SignalModule):
     name = "macro_regime"
     required_features = ["sector"]
 
+    def is_missing_input(self, ticker: str, output: SignalOutput) -> bool:
+        """confidence 0.0 is emitted only by the no-macro branch below: a placeholder,
+        not a score (``SignalModule.is_missing_input``)."""
+        try:
+            return float(output.confidence) == 0.0
+        except (TypeError, ValueError):
+            return False
+
     def compute(self, row: pd.Series, context: SignalContext) -> SignalOutput:
         if context.macro is None:
             return SignalOutput(score=0.0, confidence=0.0, explanation="")

@@ -238,3 +238,42 @@ def test_fill_counts_are_null_on_a_table_without_fill_columns(monkeypatch):
     _feed(monkeypatch, df)
     fr = _get()["fill_freshness"]
     assert fr == {"last_filled_at": None, "pending_rows": None, "no_bars_rows": None, "filled_rows": None}
+
+
+# -- S1 sample size and ETA (backlog F1) ---------------------------------------------
+
+def test_s1_sample_eta_counts_thinned_rows_toward_the_registered_floor(monkeypatch):
+    from execution.entry_decision_stats import REGISTERED_STUDIES
+    from shared.study_sample_eta import ETA_FIELDS
+
+    _feed(monkeypatch, _study_df(10, 3))
+    s = _get()["study"]
+    eta = s["sample_eta"]
+    cfg = REGISTERED_STUDIES["s1"]
+    assert eta["unit"] == "thinned rows" and eta["planned_n_field"] == "min_rows"
+    assert eta["lag_days"] == 15 and "10-session return" in eta["lag_note"]
+    assert set(eta["groups"]) == {"skipped", "taken"}
+    for name in ("skipped", "taken"):
+        g = eta["groups"][name]
+        assert set(ETA_FIELDS) <= set(g)
+        assert g["planned_n"] == cfg["min_rows"] and g["dates_planned"] == cfg["min_dates"]
+        assert g["n"] == s[name]["thinned_rows"] and g["dates_n"] == s[name]["thinned_dates"]
+        assert g["is_control"] == (name == "taken")
+    # FAR is long after the fixture's last decision: the log has stalled.
+    assert eta["groups"]["skipped"]["eta_date"] is None
+
+
+def test_s1_sample_eta_carries_no_comparison_before_the_gate(monkeypatch):
+    _feed(monkeypatch, _study_df(10, 3))
+    s = _get()["study"]
+    assert s["gate_met"] is False
+
+    def keys(o):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                yield k
+                yield from keys(v)
+
+    found = set(keys(s["sample_eta"]))
+    for w in ("diff", "p_value", "pvalue", "se", "mean", "summary", "kelly", "pooled", "ret"):
+        assert not any(k == w or w in k.split("_") for k in found), w

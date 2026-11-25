@@ -20,8 +20,13 @@
 set -uo pipefail
 
 input=""
+first_line=""
 if [ ! -t 0 ]; then
-  if IFS= read -r -t 1 first_line; then
+  # `read` returns non-zero at EOF when the JSON has no trailing newline but still fills the variable,
+  # so test the variable, not read's status (as verify_targeted_tests.sh does). Testing the status
+  # left `input` empty for newline-less JSON, i.e. this hook silently allowed.
+  IFS= read -r -t 1 first_line || true
+  if [ -n "$first_line" ]; then
     input="$(printf '%s\n' "$first_line"; cat)"
   fi
 fi
@@ -44,25 +49,46 @@ deny() {
 # parser (quoted arguments with embedded spaces, e.g. a commit -m message,
 # split into multiple tokens; that's fine here since we only ever match on
 # bare flag tokens like `-a`/`--amend`, never on message content).
-read -r -a tokens <<< "$command"
+#
+# Every line, not just the first: a bare `read -a` stops at the first newline,
+# so a multi-line command (`cd x &&<newline>git stash`) used to slip through.
+# `-d ''` reads to EOF; read then returns 1, which is expected here.
+# Shell separators and grouping (; & | ( ) ` { }) become spaces first, so
+# `(git stash)`, `{ git stash; }`, `x;git stash` and `a&&git stash` still
+# expose the bare `git` / `stash` tokens.
+normalized="${command//[;&|()\`\{\}]/ }"
+tokens=()
+read -r -d '' -a tokens <<< "$normalized" || true
+n=${#tokens[@]}
 
 is_git_commit=false
 is_git_add=false
 is_ruff_check=false
 is_git_stash=false
-for i in "${!tokens[@]}"; do
-  if [ "${tokens[$i]}" = "git" ] && [ "${tokens[$((i + 1))]:-}" = "commit" ]; then
-    is_git_commit=true
+i=0
+while [ "$i" -lt "$n" ]; do
+  tok="${tokens[$i]}"
+  if [ "$tok" = "git" ] || [ "${tok##*/}" = "git" ]; then
+    # Skip git's global options to find the subcommand, so `git -C dir stash`
+    # or `git -c k=v commit --amend` are seen as stash / commit.
+    j=$((i + 1))
+    while [ "$j" -lt "$n" ]; do
+      case "${tokens[$j]}" in
+        -C | -c | --git-dir | --work-tree | --namespace | --exec-path | --config-env) j=$((j + 2)) ;;
+        -*) j=$((j + 1)) ;;
+        *) break ;;
+      esac
+    done
+    case "${tokens[$j]:-}" in
+      commit) is_git_commit=true ;;
+      add) is_git_add=true ;;
+      stash) is_git_stash=true ;;
+    esac
   fi
-  if [ "${tokens[$i]}" = "git" ] && [ "${tokens[$((i + 1))]:-}" = "add" ]; then
-    is_git_add=true
-  fi
-  if [ "${tokens[$i]}" = "ruff" ] && [ "${tokens[$((i + 1))]:-}" = "check" ]; then
+  if [ "$tok" = "ruff" ] && [ "${tokens[$((i + 1))]:-}" = "check" ]; then
     is_ruff_check=true
   fi
-  if [ "${tokens[$i]}" = "git" ] && [ "${tokens[$((i + 1))]:-}" = "stash" ]; then
-    is_git_stash=true
-  fi
+  i=$((i + 1))
 done
 
 if $is_git_stash; then
@@ -72,7 +98,8 @@ fi
 if $is_git_commit; then
   for t in "${tokens[@]}"; do
     case "$t" in
-      --amend | --no-verify | -n | -a | -am)
+      # A short-flag cluster such as -anm / -nm / -qa also carries -a / -n.
+      --amend | --amend=* | --no-verify | --all | -n | -a | -am | -[A-Za-z]*[an]*)
         deny "git commit with -a/--amend/--no-verify/-n requires manual approval -- the allowlist only covers a plain 'git commit -m ...'. Run it yourself, or ask for explicit confirmation."
         ;;
     esac
@@ -82,7 +109,8 @@ fi
 if $is_git_add; then
   for t in "${tokens[@]}"; do
     case "$t" in
-      -A | --all | -p | --patch | -f | --force | .)
+      # Also short-flag clusters (-Af, -fp, ...) and the bare pathspecs `.` / `:/` / `*`.
+      -A | --all | -p | --patch | -f | --force | . | ./ | :/ | '*' | -[A-Za-z]*[Apf]*)
         deny "git add with -A/--all/-p/--patch/-f/--force/'.' requires manual approval -- the allowlist only covers explicitly-named files. Run it yourself, or ask for explicit confirmation."
         ;;
     esac
@@ -92,7 +120,7 @@ fi
 if $is_ruff_check; then
   for t in "${tokens[@]}"; do
     case "$t" in
-      --fix | --unsafe-fixes)
+      --fix | --fix=* | --unsafe-fixes)
         deny "ruff check --fix mutates source files -- the allowlist only covers a read-only lint pass. Run it yourself, or ask for explicit confirmation."
         ;;
     esac

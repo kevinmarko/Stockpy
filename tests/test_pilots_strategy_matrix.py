@@ -618,7 +618,11 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # engine (sqlalchemy text() queries -- no store class, no engine) and
         # classifies strategy ids via execution.forward_test_ids (a stdlib-only
         # leaf, imported lazily). statistics/datetime/zoneinfo are stdlib.
-        allowed = allowed | {"sqlalchemy", "db_config", "execution", "datetime", "statistics", "zoneinfo"}
+        # sizing: the lazy, try/except-wrapped sizing.kelly_pace import that adds
+        # the Kelly sample pace (``kelly_pace``) to the payload (backlog F5); it
+        # is not imported at module load, so the API import path stays light.
+        allowed = allowed | {"sqlalchemy", "db_config", "execution", "datetime", "statistics", "zoneinfo",
+                             "sizing"}
     if module_name == "prompt_registry":
         allowed = allowed | {"prompt_registry"}
     if module_name == "catalog":
@@ -695,8 +699,9 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # frames (warnings: quiet pandas' all-NA concat deprecation), and one COUNT
         # on rule_shadow_legs -- the same libraries
         # data.rule_shadow_store already loads.
+        # shared (lazy, sample_eta): shared.study_sample_eta, stdlib-only ETA math.
         allowed = allowed | {"copy", "data", "datetime", "execution", "threading", "time", "zoneinfo",
-                             "inspect", "pandas", "sqlalchemy", "warnings"}
+                             "inspect", "pandas", "sqlalchemy", "warnings", "shared"}
     if module_name == "rule_study_lab":
         # GET /strategy/rule-studies/{id}/detail + /promotions: every project
         # import is lazy, inside a function -- execution.rule_studies (registry),

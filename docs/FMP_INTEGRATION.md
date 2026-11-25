@@ -89,7 +89,7 @@ All 32 settings live in `settings.py` under `# --- 25. Financial Modeling Prep (
 | `FMP_BARS_ADJUSTMENT` | `str` | `"dividend-adjusted"` | Which `/historical-price-eod` variant bars are pulled from: `"dividend-adjusted"`, `"light"`, `"full"`, or `"non-split-adjusted"`. **Not cosmetic — see §4, the single highest-risk setting in this integration.** |
 | `FMP_ANALYST_REFRESH_HOURS` | `int` | `24` | Hours before a symbol's cached analyst consensus is re-fetched. |
 | `FMP_EARNINGS_REFRESH_HOURS` | `int` | `12` | Hours before a symbol's cached earnings rows are re-fetched. |
-| `FMP_INSIDER_REFRESH_DAYS` | `int` | `7` | Days before a symbol's cached insider statistics are re-fetched. |
+| `FMP_INSIDER_REFRESH_DAYS` | `int` | `7` | Days before a symbol's cached insider statistics are re-fetched. A symbol is stamped "fetched" only when FMP answered (rows or an empty list); a failed fetch is retried next cycle (`docs/known_issues/insider_feed_stamp_on_failed_fetch_2026_11.md`). |
 | `FMP_INSIDER_MIN_LAG_DAYS` | `int` | `45` | Minimum days a quarter must have been closed before its insider aggregate is consumed (Form 4s keep landing after quarter-end). A deliberate conservative judgment call, not a derived constant. |
 | `FMP_ECON_INDICATORS` | `str` | `"unemploymentRate"` | Comma-separated `/economic-indicators` series names fetched when `FMP_MACRO_ENABLED=True` (e.g. `"unemploymentRate,GDP,CPI"`). A plain comma-separated string, not JSON — matches the `SENTIMENT_SOURCES` convention. |
 | `FMP_NEWS_PAGE_LIMIT` | `int` | `100` | Articles requested per `/news/stock` page. Only consulted when `FMP_NEWS_ENABLED=True`. See §7. |

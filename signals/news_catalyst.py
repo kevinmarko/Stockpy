@@ -1397,6 +1397,34 @@ class NewsCatalystSignal(SignalModule):
         except Exception as exc:
             logger.warning("NewsCatalystSignal: news_history archive failed: %s", exc)
 
+    def _measured_inputs(self, symbol: str) -> Tuple[bool, float]:
+        """``(had_real_headlines, social_score)`` for ``symbol`` from this
+        cycle's pre_compute state; ``social_score`` is NaN when no social
+        reading was measured. Shared by compute() and is_missing_input()."""
+        archive_raw = self._news_archive_scores.get(symbol, float("nan"))
+        had_real_headlines = not math.isnan(archive_raw)
+
+        social_entry = self._sentiment_credibility.get(symbol)
+        social_score = float("nan")
+        if social_entry is not None:
+            # credibility_weighted_sentiment can be NaN when
+            # HistoricalStore.get_sentiment_aggregate_by_symbol's weight_sum
+            # underflows (<= 1e-12) with a document still present; treated
+            # as "no social reading" (an unguarded NaN would corrupt every
+            # module's contribution via the aggregator's score * weight).
+            try:
+                social_score = float(social_entry.get("credibility_weighted_sentiment", float("nan")))
+            except (TypeError, ValueError):
+                social_score = float("nan")
+        return had_real_headlines, social_score
+
+    def is_missing_input(self, ticker: str, output: SignalOutput) -> bool:
+        """Neither the headline score nor a social reading was measured for
+        ``ticker`` this cycle (``SignalModule.is_missing_input``): compute()
+        then returns the 0.0 headline placeholder, which is not a score."""
+        had_real_headlines, social_score = self._measured_inputs(str(ticker).upper())
+        return not had_real_headlines and not math.isfinite(social_score)
+
     def compute(self, row: pd.Series, context: SignalContext) -> SignalOutput:
         """Return the credibility-weighted blend of the FMP-headline
         score and the multi-source social sentiment aggregate for this symbol.
@@ -1419,22 +1447,8 @@ class NewsCatalystSignal(SignalModule):
         # headlines" from "no headlines, fell back to neutral". _news_archive_scores
         # is the honest counterpart: it stays NaN exactly on that zero-headline/
         # fetch-error day (see _score_via_provider), so it's the correct signal here.
-        archive_raw = self._news_archive_scores.get(symbol, float("nan"))
-        had_real_headlines = not math.isnan(archive_raw)
+        had_real_headlines, social_score = self._measured_inputs(symbol)
         confidence = 0.75 if had_real_headlines else 0.5
-
-        social_entry = self._sentiment_credibility.get(symbol)
-        social_score = float("nan")
-        if social_entry is not None:
-            # credibility_weighted_sentiment can be NaN when
-            # HistoricalStore.get_sentiment_aggregate_by_symbol's weight_sum
-            # underflows (<= 1e-12) with a document still present; treated
-            # as "no social reading" (an unguarded NaN would corrupt every
-            # module's contribution via the aggregator's score * weight).
-            try:
-                social_score = float(social_entry.get("credibility_weighted_sentiment", float("nan")))
-            except (TypeError, ValueError):
-                social_score = float("nan")
         has_social = math.isfinite(social_score)
 
         # Graduated degrade over the two inputs (the same rule as
