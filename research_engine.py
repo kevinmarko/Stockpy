@@ -24,6 +24,17 @@ logger = logging.getLogger("ResearchEngine")
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 
+def rs_series_by_date(s: pd.Series) -> pd.Series:
+    """``s`` re-indexed by tz-naive calendar date (time of day dropped), one
+    row per date (last kept). The alignment step of
+    ``AdvancedResearchEngine.calculate_relative_strength_momentum_slope``;
+    module-level so a caller can build SPY's once per cycle. Returns a copy."""
+    idx = s.index.tz_localize(None) if s.index.tz is not None else s.index
+    out = s.copy()
+    out.index = idx.normalize()
+    return out[~out.index.duplicated(keep='last')]
+
+
 class AdvancedResearchEngine:
     """
     State-of-the-art analytical engine. Vectorizes and calculates metrics 21-30 
@@ -244,7 +255,9 @@ class AdvancedResearchEngine:
         return min(1.0, max(0.0, (1.5 - debt_to_equity) / 1.5))
 
     # EXPLANATION: Estimate linear OLS slope of asset's relative strength ratio to SPY closes over 20 days.
-    def calculate_relative_strength_momentum_slope(self, asset_closes: pd.Series, spy_closes: pd.Series) -> float:
+    def calculate_relative_strength_momentum_slope(
+        self, asset_closes: pd.Series, spy_closes: pd.Series, *, spy_by_date: Optional[pd.Series] = None,
+    ) -> float:
         """
         [Topic 27] RS Momentum Slope (RS-MACD).
         Tracks whether the asset's outperformance relative to SPY is
@@ -269,6 +282,12 @@ class AdvancedResearchEngine:
         NaN (never 0.0) when unmeasurable: fewer than 30 bars in either
         series, fewer than 20 shared bars, a non-positive or non-finite close
         in the window, or a numerical failure.
+
+        ``spy_by_date`` (optional): ``rs_series_by_date(pd.Series(spy_closes,
+        dtype=float))`` computed once by a caller that scores many assets
+        against the same SPY series (``ProcessingEngine
+        .calculate_technical_metrics``). Used only on the dated path; the
+        result is identical to letting this method build it.
         """
         nan = float('nan')
         if asset_closes is None or spy_closes is None or len(asset_closes) < 30 or len(spy_closes) < 30:
@@ -283,13 +302,10 @@ class AdvancedResearchEngine:
             if asset_dated != spy_dated:
                 return nan
             if asset_dated:
-                def _by_date(s: pd.Series) -> pd.Series:
-                    idx = s.index.tz_localize(None) if s.index.tz is not None else s.index
-                    out = s.copy()
-                    out.index = idx.normalize()
-                    return out[~out.index.duplicated(keep='last')]
-
-                joined = pd.concat([_by_date(asset), _by_date(spy)], axis=1, join='inner').sort_index()
+                spy_dated_series = spy_by_date if spy_by_date is not None else rs_series_by_date(spy)
+                joined = pd.concat(
+                    [rs_series_by_date(asset), spy_dated_series], axis=1, join='inner'
+                ).sort_index()
                 pair = joined.dropna().tail(window)
                 a_vals, s_vals = pair.iloc[:, 0].to_numpy(), pair.iloc[:, 1].to_numpy()
             else:
