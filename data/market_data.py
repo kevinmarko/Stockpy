@@ -212,6 +212,22 @@ class MarketDataProvider(ABC):
 # yfinance provider
 # ---------------------------------------------------------------------------
 
+def _usable_fmp_price(raw: Any) -> Optional[float]:
+    """An FMP quote ``price`` as a float, or ``None`` when it is missing,
+    non-numeric, non-finite or ``<= 0``. Every unusable value takes the same
+    path as a missing price, matching ``YFinanceProvider.get_latest_trade``'s
+    ``not isfinite or <= 0`` rule."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        price = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(price) or price <= 0:
+        return None
+    return price
+
+
 class YFinanceProvider(MarketDataProvider):
     """Delayed quote/bar provider backed by yfinance (unofficial, ~15-min lag).
 
@@ -240,16 +256,17 @@ class YFinanceProvider(MarketDataProvider):
             # only as attributes. getattr(..., default) mirrors .get()'s
             # None-on-missing semantics without the camelCase trap, and
             # tolerates keys (bid/ask) FastInfo doesn't expose at all.
+            last_price = getattr(fi, "last_price", None)
+            from_previous_close = not last_price
             price = float(
-                getattr(fi, "last_price", None)
+                last_price
                 or getattr(fi, "previous_close", None)
                 or float("nan")
             )
             bid = float(getattr(fi, "bid", None) or float("nan"))
             ask = float(getattr(fi, "ask", None) or float("nan"))
 
-            # fast_info doesn't always expose a precise intraday timestamp
-            ts = datetime.now(timezone.utc)
+            ts, ts_reason = self._quote_time(t, symbol, price, from_previous_close)
 
             return Quote(
                 symbol=symbol.upper(),
@@ -259,19 +276,75 @@ class YFinanceProvider(MarketDataProvider):
                 timestamp=ts,
                 is_stale=True,   # yfinance is always considered delayed
                 source=self.SOURCE,
+                timestamp_unavailable_reason=ts_reason,
             )
         except Exception as exc:
             logger.error("YFinanceProvider.get_latest_quote(%s) failed: %s", symbol, exc)
             raise MarketDataError(f"yfinance quote fetch failed for {symbol}: {exc}") from exc
+
+    # Relative tolerance for "this bar's close IS the previous_close": a cent
+    # on a $100 stock. Only used to decide whether the newest bar dates a
+    # previous_close fallback price; a mismatch leaves the age unknown.
+    _PREV_CLOSE_BAR_MATCH_REL_TOL = 1e-4
+
+    @staticmethod
+    def _newest_minute_bar(ticker: Any) -> Optional[Tuple[float, pd.Timestamp]]:
+        """``(close, bar_start_utc)`` of the most recent session's newest
+        1-minute bar (``period="1d"``: before the open that is the previous
+        session's last bar), or ``None`` when there is none or its close is
+        not a positive finite number. A tz-naive index is read as UTC. One
+        yfinance ``history`` call; raises whatever yfinance raises."""
+        df = ticker.history(period="1d", interval="1m", auto_adjust=False)
+        if not isinstance(df, pd.DataFrame) or df.empty or "Close" not in df.columns:
+            return None
+        close = df["Close"].dropna()
+        if close.empty:
+            return None
+        price = float(close.iloc[-1])
+        if not math.isfinite(price) or price <= 0:
+            return None
+        ts = pd.Timestamp(close.index[-1])
+        ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+        return price, ts
+
+    def _quote_time(
+        self, ticker: Any, symbol: str, price: float, from_previous_close: bool
+    ) -> Tuple[Optional[datetime], Optional[str]]:
+        """The quote's real time: the newest 1-minute bar's start (UTC), or
+        ``(None, reason)`` -- never the fetch time, which would make a quote
+        of unknown age read as fresh (the ``Quote.timestamp`` contract).
+
+        A ``previous_close`` fallback price is dated by the bar only when the
+        bar's close is that same price; otherwise its age stays unknown.
+        Costs one extra small yfinance call per quote
+        (docs/known_issues/data_sweep_quotes_and_fmp_feeds_2026_11.md, O1)."""
+        if not math.isfinite(price):
+            return None, "yfinance gave no price, so no quote time"
+        try:
+            bar = self._newest_minute_bar(ticker)
+        except Exception as exc:  # noqa: BLE001 - honest unknown age, never a crash
+            logger.debug("YFinanceProvider: %s bar-time fetch failed: %s", symbol, exc)
+            return None, f"yfinance gave no bar time ({type(exc).__name__})"
+        if bar is None:
+            return None, "yfinance gave no bar time"
+        bar_close, bar_ts = bar
+        if from_previous_close and not math.isclose(
+            bar_close, price, rel_tol=self._PREV_CLOSE_BAR_MATCH_REL_TOL
+        ):
+            return None, (
+                "price is yfinance previous_close and the newest bar is a "
+                "different price, so its time is unknown"
+            )
+        return bar_ts.to_pydatetime(), None
 
     def get_latest_trade(
         self, symbol: str, *, now: Optional[datetime] = None
     ) -> Optional[Tuple[float, datetime]]:
         """Last traded price with its REAL timestamp, from today's 1-minute bars.
 
-        Unlike ``get_latest_quote`` (whose ``timestamp`` is the fetch time,
-        because ``fast_info`` carries none), this reads the newest 1-minute
-        bar and returns ``(close, bar_start_utc)``. The bar's start time is
+        This reads the newest 1-minute bar (the same helper
+        ``get_latest_quote`` dates its quote with) and returns
+        ``(close, bar_start_utc)`` only when that bar is from today. The bar's start time is
         used as the timestamp, which overstates the age by at most a minute
         (conservative for a freshness check). Unadjusted prices: the current
         trade, not a dividend-adjusted history.
@@ -288,17 +361,10 @@ class YFinanceProvider(MarketDataProvider):
         try:
             import yfinance as yf  # type: ignore
 
-            df = yf.Ticker(symbol).history(period="1d", interval="1m", auto_adjust=False)
-            if df is None or df.empty or "Close" not in df.columns:
+            bar = self._newest_minute_bar(yf.Ticker(symbol))
+            if bar is None:
                 return None
-            close = df["Close"].dropna()
-            if close.empty:
-                return None
-            price = float(close.iloc[-1])
-            if not math.isfinite(price) or price <= 0:
-                return None
-            ts = pd.Timestamp(close.index[-1])
-            ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+            price, ts = bar
             now_ts = pd.Timestamp(now if now is not None else datetime.now(timezone.utc))
             now_ts = now_ts.tz_localize("UTC") if now_ts.tzinfo is None else now_ts
             bar_day_et = ts.tz_convert("America/New_York").date()
@@ -1097,10 +1163,15 @@ class FMPProvider(MarketDataProvider):
                     f"FMP returned an empty/malformed quote payload for {symbol}"
                 )
 
-            price = row.get("price")
+            price = _usable_fmp_price(row.get("price"))
             if price is None:
+                # Missing, non-numeric, non-finite or <= 0: no usable price, so
+                # the composite chain falls back and nothing is cached
+                # (CONSTRAINT #4; docs/known_issues/
+                # data_sweep_quotes_and_fmp_feeds_2026_11.md, P3).
                 raise MarketDataError(
-                    f"FMP quote payload for {symbol} has no 'price' field"
+                    f"FMP quote payload for {symbol} has no usable 'price' "
+                    f"(got {row.get('price')!r})"
                 )
 
             timestamp, ts_reason = parse_fmp_quote_timestamp(row.get("timestamp"))
@@ -1109,7 +1180,7 @@ class FMPProvider(MarketDataProvider):
 
             return Quote(
                 symbol=symbol.upper(),
-                price=float(price),
+                price=price,
                 bid=float("nan"),
                 ask=float("nan"),
                 timestamp=timestamp,
@@ -1193,12 +1264,10 @@ class FMPProvider(MarketDataProvider):
                 if not isinstance(row, dict):
                     continue
                 sym = str(row.get("symbol") or "").upper().strip()
-                price = row.get("price")
-                if not sym or price is None:
-                    continue
-                try:
-                    price_f = float(price)
-                except (TypeError, ValueError):
+                price_f = _usable_fmp_price(row.get("price"))
+                if not sym or price_f is None:
+                    # Same rule as get_latest_quote: an unusable price is a
+                    # missing one, so the symbol is left for the next provider.
                     continue
                 timestamp, ts_reason = parse_fmp_quote_timestamp(row.get("timestamp"))
                 out[sym] = Quote(

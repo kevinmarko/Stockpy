@@ -827,6 +827,52 @@ class TestFetchEconomicsCalendar:
         reset_econ_calendar_cache()
 
 
+class TestEconCalendarCacheTtlAndBound:
+    """P13 (docs/known_issues/data_sweep_quotes_and_fmp_feeds_2026_11.md): the
+    cache expires (so a day's ``actual`` values refresh) and keeps a bounded
+    number of keys."""
+
+    def test_entry_expires_after_ttl_and_refetches_actuals(self, monkeypatch):
+        import data.fmp_feeds_market as feeds
+
+        feeds.reset_econ_calendar_cache()
+        clock = [1000.0]
+        monkeypatch.setattr(feeds, "_econ_cache_clock", lambda: clock[0], raising=False)
+        ttl = getattr(feeds, "_ECON_CALENDAR_CACHE_TTL_SECONDS", 3600)
+        payloads = [
+            [{"event": "CPI", "date": "2026-08-20", "actual": None, "estimate": 0.2}],
+            [{"event": "CPI", "date": "2026-08-20", "actual": 0.3, "estimate": 0.2}],
+        ]
+        with patch("data.fmp_client.economics_calendar", side_effect=payloads) as api:
+            first = fetch_economics_calendar(from_date="2026-08-20")
+            clock[0] += ttl - 1
+            assert fetch_economics_calendar(from_date="2026-08-20")[0]["actual"] is None
+            assert api.call_count == 1
+            clock[0] += 2
+            refreshed = fetch_economics_calendar(from_date="2026-08-20")
+        assert first[0]["actual"] is None
+        assert refreshed[0]["actual"] == pytest.approx(0.3)
+        assert api.call_count == 2
+        feeds.reset_econ_calendar_cache()
+
+    def test_cache_keeps_at_most_max_keys(self, monkeypatch):
+        import data.fmp_feeds_market as feeds
+
+        feeds.reset_econ_calendar_cache()
+        max_keys = getattr(feeds, "_ECON_CALENDAR_CACHE_MAX_KEYS", 32)
+        n = max_keys + 5
+        with patch("data.fmp_client.economics_calendar",
+                   return_value=[{"event": "CPI", "date": "2026-08-20"}]):
+            for i in range(n):
+                fetch_economics_calendar(from_date=f"2026-08-{i:03d}")
+        assert len(feeds._ECON_CALENDAR_CACHE) == max_keys
+        # The newest keys survive; the oldest were evicted.
+        assert f"2026-08-{n - 1:03d}:None" in feeds._ECON_CALENDAR_CACHE
+        assert "2026-08-000:None" not in feeds._ECON_CALENDAR_CACHE
+        feeds.reset_econ_calendar_cache()
+        assert feeds._ECON_CALENDAR_CACHE == {}
+
+
 class TestApplyFmpEconCalendar:
     def test_gate_off_is_noop(self, monkeypatch):
         monkeypatch.setattr(settings, "FMP_ECON_CALENDAR_ENABLED", False)

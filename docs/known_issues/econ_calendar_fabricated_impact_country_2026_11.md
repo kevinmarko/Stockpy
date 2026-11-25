@@ -37,4 +37,4 @@ passes after (`impact`/`country` are `None`, `Next_Macro_Event == "CPI MoM"`).
 ## Not changed
 
 `_ECON_CALENDAR_CACHE` has no TTL or size bound; its key includes the date window, so a long-lived process adds
-about one entry per day and never refreshes a day's `actual` values. Low impact; listed in the findings file.
+about one entry per day and never refreshes a day's `actual` values. Low impact; listed in the findings file. Fixed later the same day: [`data_sweep_quotes_and_fmp_feeds_2026_11.md`](data_sweep_quotes_and_fmp_feeds_2026_11.md) (P13).

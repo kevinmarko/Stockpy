@@ -47,7 +47,8 @@ which is the shape assumed here. ``grade_score`` is
     (strongBuy + buy - sell - strongSell) / total
 
 where ``total = strongBuy + buy + hold + sell + strongSell``, and ``None``
-(surfaces as NaN) when ``total <= 0`` or none of the five fields are present,
+(surfaces as NaN) when ``total <= 0`` or any of the five counts is missing or
+non-numeric (a missing count is unknown, never 0),
 so an unexpected payload still degrades to an honest NaN (CONSTRAINT #4).
 """
 
@@ -81,20 +82,26 @@ def _first_record(payload: Any) -> Dict[str, Any]:
 
 def _derive_grade_score(record: Dict[str, Any]) -> Optional[float]:
     """``(strongBuy + buy - sell - strongSell) / total`` from one
-    grades-consensus record. ``None`` when ``total <= 0`` (no coverage, or the
-    assumed field names are wrong for this account's payload — see the
-    module docstring) rather than a fabricated 0.0/neutral score."""
-    strong_buy = _safe_float(record.get("strongBuy"))
-    buy = _safe_float(record.get("buy"))
-    hold = _safe_float(record.get("hold"))
-    sell = _safe_float(record.get("sell"))
-    strong_sell = _safe_float(record.get("strongSell"))
-    total = sum(v for v in (strong_buy, buy, hold, sell, strong_sell) if v is not None)
+    grades-consensus record, where ``total`` is the sum of all five counts.
+
+    All five counts (``strongBuy``, ``buy``, ``hold``, ``sell``,
+    ``strongSell``) are required: the numerator uses four and the
+    denominator all five, so a missing or non-numeric one is an unknown, not
+    a zero. ``None`` when any is missing/non-numeric/non-finite, or when
+    ``total <= 0`` (no coverage), rather than a fabricated 0.0/neutral score
+    (CONSTRAINT #4; a ``{"hold": 5}`` payload used to score 0.0 --
+    docs/known_issues/data_sweep_quotes_and_fmp_feeds_2026_11.md, P15a)."""
+    counts = [_safe_float(record.get(k)) for k in _GRADE_COUNT_FIELDS]
+    if any(v is None for v in counts):
+        return None
+    strong_buy, buy, _hold, sell, strong_sell = counts
+    total = sum(counts)
     if total <= 0:
         return None
-    return (
-        (strong_buy or 0.0) + (buy or 0.0) - (sell or 0.0) - (strong_sell or 0.0)
-    ) / total
+    return (strong_buy + buy - sell - strong_sell) / total
+
+
+_GRADE_COUNT_FIELDS = ("strongBuy", "buy", "hold", "sell", "strongSell")
 
 
 def fetch_analyst_snapshot(symbol: str) -> Dict[str, Any]:

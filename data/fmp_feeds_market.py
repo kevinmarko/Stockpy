@@ -75,6 +75,8 @@ BOTH operands of the division (``total_acquired`` can independently be
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from typing import Any, Dict, List, Optional
 
 from numeric_utils import safe_float as _safe_float
@@ -419,13 +421,43 @@ def fetch_realized_volatility(symbol: str) -> Dict[str, Optional[float]]:
         return {"hv_10": None, "hv_30": None, "hv_90": None}
 
 
+# ``"{from_date}:{to_date}" -> (stored_at_monotonic, events)``. Bounded in time
+# and size (docs/known_issues/data_sweep_quotes_and_fmp_feeds_2026_11.md, P13):
+# a day's ``actual`` values arrive after the release, so an entry must expire
+# (1 h: the feed is one request per cycle and the releases it reports are
+# hours apart), and the daemon adds about one key per day, so only the newest
+# _ECON_CALENDAR_CACHE_MAX_KEYS keys are kept (insertion order = recency).
 _ECON_CALENDAR_CACHE: Dict[str, Any] = {}
+_ECON_CALENDAR_CACHE_TTL_SECONDS = 3600.0
+_ECON_CALENDAR_CACHE_MAX_KEYS = 32
+_ECON_CALENDAR_CACHE_LOCK = threading.Lock()
+_econ_cache_clock = time.monotonic
 
 
 def reset_econ_calendar_cache() -> None:
     """Clear the in-memory economics calendar cache (used by tests and daily resets)."""
-    global _ECON_CALENDAR_CACHE
-    _ECON_CALENDAR_CACHE.clear()
+    with _ECON_CALENDAR_CACHE_LOCK:
+        _ECON_CALENDAR_CACHE.clear()
+
+
+def _econ_cache_get(key: str) -> Optional[List[Dict[str, Any]]]:
+    with _ECON_CALENDAR_CACHE_LOCK:
+        entry = _ECON_CALENDAR_CACHE.get(key)
+        if entry is None:
+            return None
+        stored_at, events = entry
+        if _econ_cache_clock() - stored_at >= _ECON_CALENDAR_CACHE_TTL_SECONDS:
+            _ECON_CALENDAR_CACHE.pop(key, None)
+            return None
+        return events
+
+
+def _econ_cache_put(key: str, events: List[Dict[str, Any]]) -> None:
+    with _ECON_CALENDAR_CACHE_LOCK:
+        _ECON_CALENDAR_CACHE.pop(key, None)  # re-insert at the newest position
+        _ECON_CALENDAR_CACHE[key] = (_econ_cache_clock(), events)
+        while len(_ECON_CALENDAR_CACHE) > _ECON_CALENDAR_CACHE_MAX_KEYS:
+            _ECON_CALENDAR_CACHE.pop(next(iter(_ECON_CALENDAR_CACHE)), None)
 
 
 def fetch_economics_calendar(from_date: Optional[str] = None, to_date: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -434,8 +466,9 @@ def fetch_economics_calendar(from_date: Optional[str] = None, to_date: Optional[
     CONSTRAINT #6: Never raises.
     """
     cache_key = f"{from_date}:{to_date}"
-    if cache_key in _ECON_CALENDAR_CACHE:
-        return _ECON_CALENDAR_CACHE[cache_key]
+    cached = _econ_cache_get(cache_key)
+    if cached is not None:
+        return cached
     try:
         from data.fmp_client import FMPUnavailable, economics_calendar
         payload = economics_calendar(from_date=from_date, to_date=to_date)
@@ -460,7 +493,7 @@ def fetch_economics_calendar(from_date: Optional[str] = None, to_date: Optional[
                     "impact": impact,
                 })
         if events:
-            _ECON_CALENDAR_CACHE[cache_key] = events
+            _econ_cache_put(cache_key, events)
         return events
     except Exception as exc:
         _warn_feed_failure("fetch_economics_calendar failed: %s", exc=exc)

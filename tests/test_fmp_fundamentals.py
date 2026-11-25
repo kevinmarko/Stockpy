@@ -546,6 +546,26 @@ class TestBetaParity:
         assert math.isnan(compute_beta(None, None))
         assert math.isnan(compute_beta(pd.Series(dtype="float64"), pd.Series(dtype="float64")))
 
+    @pytest.mark.parametrize("kind", ["near_constant", "constant", "inf"])
+    def test_degenerate_market_variance_is_nan_in_both(self, kind):
+        """P16 (docs/known_issues/data_sweep_quotes_and_fmp_feeds_2026_11.md):
+        market variance below the 1e-12 degenerate floor, or non-finite, gives
+        NaN beta in both implementations (was an exact ``<= 0`` check)."""
+        n = 80
+        idx = pd.date_range("2024-01-01", periods=n, freq="B")
+        rng = np.random.default_rng(11)
+        if kind == "near_constant":
+            m_vals = 0.001 + rng.normal(0.0, 1e-9, size=n)
+        elif kind == "constant":
+            m_vals = np.full(n, 0.001)
+        else:
+            m_vals = rng.normal(0.0, 0.01, size=n)
+            m_vals[10] = np.inf
+        m = pd.Series(m_vals, index=idx)
+        s = pd.Series(rng.normal(0.0, 0.01, size=n), index=idx)
+        assert math.isnan(compute_beta(s, m))
+        assert math.isnan(self._yahoo_beta(s, m))
+
     def test_min_obs_is_configurable(self):
         s, m = self._synthetic_returns(n=30, slope=1.5, seed=3)
         assert math.isnan(compute_beta(s, m, min_obs=60))

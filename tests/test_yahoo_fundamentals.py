@@ -540,3 +540,66 @@ class TestCurrentRatioDTOWiring:
             beta=1.0,
         )
         assert math.isnan(dto.current_ratio)
+
+
+# --------------------------------------------------------------------------- #
+# Data-layer sweep 2026-11 (docs/known_issues/data_sweep_quotes_and_fmp_feeds_2026_11.md)
+# --------------------------------------------------------------------------- #
+def _balance_sheet(rows: dict) -> pd.DataFrame:
+    base = {
+        "Stockholders Equity": [1000.0, 900.0],
+        "Current Assets": [800.0, 700.0],
+        "Current Liabilities": [400.0, 350.0],
+    }
+    base.update(rows)
+    return stmt(base, dates=_A_DATES)
+
+
+class TestDebtToEquityNeverFromTotalLiabilities:
+    """P15b: total liabilities is not debt (it includes payables, deferred
+    revenue, ...). With no debt row, debtToEquity is NaN, not liabilities/equity."""
+
+    def test_only_total_liabilities_gives_nan(self):
+        bs = _balance_sheet({"Total Liabilities Net Minority Interest": [2500.0, 2400.0]})
+        res = compute_fundamentals(**base_kwargs(balance_sheet=bs))
+        assert math.isnan(res["debtToEquity"])
+
+    def test_long_term_plus_current_debt_still_used(self):
+        bs = _balance_sheet({
+            "Long Term Debt": [1200.0, 1100.0],
+            "Current Debt": [300.0, 250.0],
+            "Total Liabilities Net Minority Interest": [2500.0, 2400.0],
+        })
+        res = compute_fundamentals(**base_kwargs(balance_sheet=bs))
+        assert res["debtToEquity"] == pytest.approx(150.0, abs=1e-6)
+
+
+class TestBetaDegenerateMarketVariance:
+    """P16: a near-zero market variance is degenerate (``< 1e-12``), so beta is
+    NaN instead of a huge ratio of noise."""
+
+    def _series(self, m_values, seed=3):
+        n = len(m_values)
+        idx = pd.date_range("2024-01-01", periods=n, freq="B")
+        rng = np.random.default_rng(seed)
+        m = pd.Series(m_values, index=idx)
+        s = pd.Series(rng.normal(0.0, 0.01, size=n), index=idx)
+        return s, m
+
+    def test_near_constant_market_gives_nan(self):
+        rng = np.random.default_rng(11)
+        s, m = self._series(0.001 + rng.normal(0.0, 1e-9, size=80))
+        res = compute_fundamentals(**base_kwargs(stock_returns=s, market_returns=m))
+        assert math.isnan(res["beta"])
+
+    def test_constant_market_gives_nan(self):
+        s, m = self._series(np.full(80, 0.001))
+        res = compute_fundamentals(**base_kwargs(stock_returns=s, market_returns=m))
+        assert math.isnan(res["beta"])
+
+    def test_non_finite_market_variance_gives_nan(self):
+        vals = np.random.default_rng(5).normal(0.0, 0.01, size=80)
+        vals[10] = np.inf
+        s, m = self._series(vals)
+        res = compute_fundamentals(**base_kwargs(stock_returns=s, market_returns=m))
+        assert math.isnan(res["beta"])

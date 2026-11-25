@@ -102,6 +102,20 @@ class TestDeriveGradeScore:
         assert _derive_grade_score({}) is None
         assert _derive_grade_score({"consensus": "Buy"}) is None
 
+    @pytest.mark.parametrize("record", [
+        {"hold": 5},
+        {"strongBuy": 10, "buy": 15, "sell": 2, "strongSell": 1},       # no hold
+        {"strongBuy": 10, "buy": 15, "hold": 5, "sell": 2},             # no strongSell
+        {"strongBuy": 10, "buy": None, "hold": 5, "sell": 2, "strongSell": 1},
+        {"strongBuy": 10, "buy": "n/a", "hold": 5, "sell": 2, "strongSell": 1},
+        {"strongBuy": 10, "buy": float("nan"), "hold": 5, "sell": 2, "strongSell": 1},
+    ])
+    def test_partial_payload_is_none_not_a_score_from_zero_filled_counts(self, record):
+        """P15a (docs/known_issues/data_sweep_quotes_and_fmp_feeds_2026_11.md):
+        a missing count used to count as 0, so ``{"hold": 5}`` scored a
+        plausible neutral 0.0. Every count the formula needs must be present."""
+        assert _derive_grade_score(record) is None
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # fetch_analyst_snapshot
