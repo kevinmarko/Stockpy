@@ -65,6 +65,10 @@ XSEC_RETURN_COL = "XSec_12_1M"
 SYMBOL_COL = "Symbol"
 
 
+# Reason prefix of compute()'s rank-unavailable placeholder (read by is_missing_input).
+RANK_UNAVAILABLE_PREFIX = "WARNING: Cross-sectional rank unavailable for "
+
+
 class CrossSectionalMomentumSignal(SignalModule):
     """
     Jegadeesh-Titman cross-sectional momentum signal module.
@@ -146,6 +150,14 @@ class CrossSectionalMomentumSignal(SignalModule):
     # Phase 2: called once per ticker                                       #
     # ------------------------------------------------------------------ #
 
+    def is_missing_input(self, ticker: str, output: SignalOutput) -> bool:
+        """The rank-unavailable branch's reason string (``SignalModule.is_missing_input``).
+
+        Not confidence: it is ``|score|`` here, so a real median rank (score
+        0.0) also has confidence 0.0.
+        """
+        return str(getattr(output, "explanation", "")).startswith(RANK_UNAVAILABLE_PREFIX)
+
     def compute(self, row: pd.Series, context: SignalContext) -> SignalOutput:
         """Map this ticker's cross-sectional rank to a [-1, +1] score.
 
@@ -169,7 +181,7 @@ class CrossSectionalMomentumSignal(SignalModule):
                 score=0.0,
                 confidence=0.0,
                 explanation=(
-                    f"WARNING: Cross-sectional rank unavailable for {ticker}. "
+                    f"{RANK_UNAVAILABLE_PREFIX}{ticker}. "
                     "Score set to 0 (neutral)."
                 ),
             )

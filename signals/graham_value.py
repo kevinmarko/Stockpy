@@ -37,6 +37,11 @@ class GrahamValueSignal(SignalModule):
     name = "graham_value"
     required_features = ["current_price"]
 
+    def is_missing_input(self, ticker: str, output: SignalOutput) -> bool:
+        """The not-reported branch (``SignalModule.is_missing_input``): its
+        0.0 is an exclusion, not a measured Graham value."""
+        return str(getattr(output, "explanation", "")) == UNAVAILABLE_EXPLANATION
+
     def compute_vectorized(self, df: pd.DataFrame, context: SignalContext) -> pd.DataFrame:
         current_price = df["current_price"]
         # Column absent -> every row "unavailable" (NaN), never 0.0 (which

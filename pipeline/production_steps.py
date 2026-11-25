@@ -3276,14 +3276,24 @@ def _module_score_rows(vectorized_results: Optional[dict]) -> list:
 
     A module whose pre_compute was skipped (operator-disabled) has only
     neutral placeholder outputs this cycle: it is left out (an honest gap)
-    rather than recorded as a day of fabricated 0.0 scores. Never raises.
+    rather than recorded as a day of fabricated 0.0 scores. Likewise a single
+    output the module itself marks as its missing-input placeholder
+    (``SignalModule.is_missing_input``: e.g. lgbm_ranker's neutral 0.5 rank,
+    a cross-sectional rank that was unavailable) is left out, while a real
+    0.0 score is kept; the dynamic-weights IC must not rank placeholders
+    (docs/known_issues/ic_panel_placeholder_scores_2026_11.md). A hook that
+    raises drops that row too (never record a value we could not vouch for).
+    Never raises.
     """
     try:
         from signals.registry import global_registry
         skipped_modules = set(getattr(global_registry, "last_pre_compute_skipped", ()) or ())
+        modules = global_registry.get_all()
     except Exception:  # noqa: BLE001 -- telemetry only
         skipped_modules = set()
+        modules = {}
     rows = []
+    hook_failures: Dict[str, str] = {}
     try:
         for ticker, result in (vectorized_results or {}).items():
             outputs = result[4] if isinstance(result, tuple) and len(result) > 4 else {}
@@ -3291,11 +3301,25 @@ def _module_score_rows(vectorized_results: Optional[dict]) -> list:
                 if str(module) in skipped_modules:
                     continue
                 score = getattr(out, "score", None)
-                if _finite_number(score):
-                    rows.append((str(ticker), str(module), float(score)))
+                if not _finite_number(score):
+                    continue
+                signal_module = modules.get(str(module))
+                if signal_module is not None:
+                    try:
+                        if signal_module.is_missing_input(str(ticker), out):
+                            continue
+                    except Exception as exc:  # noqa: BLE001 -- drop the row, keep the cycle
+                        hook_failures.setdefault(str(module), str(exc))
+                        continue
+                rows.append((str(ticker), str(module), float(score)))
     except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
         telemetry.warning("Per-module score extraction failed (non-fatal): %s", exc)
         return []
+    if hook_failures:
+        telemetry.warning(
+            "Per-module score rows dropped: is_missing_input raised for %s (non-fatal)",
+            hook_failures,
+        )
     return rows
 
 

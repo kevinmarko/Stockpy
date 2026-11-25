@@ -279,6 +279,10 @@ def _resolve_sector_column(universe_df: pd.DataFrame) -> Optional[str]:
     return None
 
 
+# Reason prefix of compute()'s rank-unavailable placeholder (read by is_missing_input).
+RANK_UNAVAILABLE_PREFIX = "WARNING: Sector-neutral quality rank unavailable for "
+
+
 class SectorNeutralQualitySignal(SignalModule):
     """
     Sector-Neutral Earnings-Quality Rank (SNEQR): accrual quality +
@@ -442,6 +446,14 @@ class SectorNeutralQualitySignal(SignalModule):
     # Phase 2: called once per ticker                                       #
     # ------------------------------------------------------------------ #
 
+    def is_missing_input(self, ticker: str, output: SignalOutput) -> bool:
+        """The rank-unavailable branch's reason string (``SignalModule.is_missing_input``).
+
+        Not confidence: it is ``|score|`` here, so a real median percentile
+        (score 0.0) also has confidence 0.0.
+        """
+        return str(getattr(output, "explanation", "")).startswith(RANK_UNAVAILABLE_PREFIX)
+
     def compute(self, row: pd.Series, context: SignalContext) -> SignalOutput:
         """Map this ticker's sector-relative quality percentile to [-1, +1].
 
@@ -465,7 +477,7 @@ class SectorNeutralQualitySignal(SignalModule):
                 score=0.0,
                 confidence=0.0,
                 explanation=(
-                    f"WARNING: Sector-neutral quality rank unavailable for "
+                    f"{RANK_UNAVAILABLE_PREFIX}"
                     f"{ticker}. Score set to 0 (neutral)."
                 ),
             )
