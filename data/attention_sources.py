@@ -582,7 +582,9 @@ def _abnormal_attention_score(
 # Optional pytrends (Google Trends) supplementary path -- NEVER load-bearing.
 # ---------------------------------------------------------------------------
 
-def _fetch_pytrends_attention_score(symbol: str, lookback_days: int) -> Optional[float]:
+def _fetch_pytrends_attention_score(
+    symbol: str, lookback_days: int, *, deadline: Optional[float] = None,
+) -> Optional[float]:
     """Best-effort, strictly supplementary Google Trends overlay.
 
     Only ever called when Wikipedia produced no usable score for ``symbol``
@@ -597,18 +599,25 @@ def _fetch_pytrends_attention_score(symbol: str, lookback_days: int) -> Optional
       - never raises -- any exception (429/`TooManyRequestsError`, timeout,
         the optional `pytrends` package not being installed, a malformed
         response) degrades silently to ``None`` (CONSTRAINT #6);
-      - never fabricates a value on failure (CONSTRAINT #4).
+      - never fabricates a value on failure (CONSTRAINT #4);
+      - takes a turn on ``data.google_trends_client``'s shared request
+        spacing (``GOOGLE_TRENDS_MIN_REQUEST_INTERVAL_SECONDS``) before its
+        request, and reports the outcome to that client's failure counter,
+        so both Trends consumers share one budget and one cooldown. When the
+        spacing wait would cross ``deadline`` (``time.monotonic()``) the
+        overlay is skipped.
     """
     # Skip while Google Trends is rate-limiting us: the shared client's own
     # cooldown (data.google_trends_client) or this overlay's cooldown after
     # repeated 429s. Without this, every symbol paid a TrendReq build + 429.
     try:
-        from data.google_trends_client import is_in_cooldown as _gt_in_cooldown
-        if _gt_in_cooldown():
+        from data import google_trends_client as _gt
+        if _gt.is_in_cooldown():
             logger.debug("pytrends overlay skipped for %s: Google Trends client cooldown.", symbol)
             return None
     except Exception as exc:  # pragma: no cover -- defensive
-        logger.debug("google_trends_client cooldown check failed: %s", exc)
+        logger.debug("google_trends_client import / cooldown check failed: %s", exc)
+        return None
     if _pytrends_in_cooldown():
         logger.debug("pytrends overlay skipped for %s: overlay 429 cooldown.", symbol)
         return None
@@ -619,6 +628,10 @@ def _fetch_pytrends_attention_score(symbol: str, lookback_days: int) -> Optional
             "pytrends not installed / import failed (%s); skipping optional overlay.", exc,
         )
         return None
+    # One shared Google Trends request budget (CLAUDE.md: one limiter per host).
+    if not _gt.wait_for_request_slot(deadline=deadline):
+        logger.debug("pytrends overlay skipped for %s: request spacing would cross the deadline.", symbol)
+        return None
     try:
         # Built per call on purpose: build_payload() mutates the client's
         # request state, so one shared TrendReq is not safe across threads.
@@ -626,7 +639,20 @@ def _fetch_pytrends_attention_score(symbol: str, lookback_days: int) -> Optional
         months = max(1, int(lookback_days) // 30)
         pytrends.build_payload([symbol], timeframe=f"today {months}-m")
         df = pytrends.interest_over_time()
-        _pytrends_note_success()
+    except Exception as exc:
+        # Deliberately broad and logged at WARNING, not ERROR: a pytrends
+        # failure (most commonly an HTTP 429) is routine and expected, not
+        # a pipeline-level problem -- see docstring above.
+        _pytrends_note_failure(exc)
+        _gt.note_request_failure()
+        logger.warning(
+            "pytrends optional overlay failed for %s (non-fatal, never "
+            "load-bearing): %s", symbol, exc,
+        )
+        return None
+    _pytrends_note_success()
+    _gt.note_request_success()
+    try:
         if df is None or df.empty or symbol not in df.columns:
             return None
         series = df[symbol].astype(float)
@@ -636,13 +662,11 @@ def _fetch_pytrends_attention_score(symbol: str, lookback_days: int) -> Optional
         baseline = float(series.iloc[:-1].median())
         return math.log1p(recent) - math.log1p(baseline)
     except Exception as exc:
-        # Deliberately broad and logged at WARNING, not ERROR: a pytrends
-        # failure (most commonly an HTTP 429) is routine and expected, not
-        # a pipeline-level problem -- see docstring above.
-        _pytrends_note_failure(exc)
+        # A malformed response after a successful request: not a Trends
+        # failure, so it touches neither cooldown counter.
         logger.warning(
-            "pytrends optional overlay failed for %s (non-fatal, never "
-            "load-bearing): %s", symbol, exc,
+            "pytrends optional overlay got an unusable response for %s "
+            "(non-fatal, never load-bearing): %s", symbol, exc,
         )
         return None
 
@@ -652,6 +676,7 @@ def _fetch_pytrends_attention_score(symbol: str, lookback_days: int) -> Optional
 # ---------------------------------------------------------------------------
 
 _default_source: Optional[WikipediaPageviewsSource] = None
+_SINGLETON_INIT_LOCK = threading.Lock()
 
 
 def get_attention_source() -> WikipediaPageviewsSource:
@@ -659,12 +684,18 @@ def get_attention_source() -> WikipediaPageviewsSource:
 
     Constructing on first call so import-time side effects are avoided
     (mirrors ``data.market_data.get_provider()`` /
-    ``data.sentiment_sources.get_sentiment_source()``).
+    ``data.sentiment_sources.get_sentiment_source()``), double-checked under
+    ``_SINGLETON_INIT_LOCK`` so concurrent first callers share one instance.
     """
     global _default_source
-    if _default_source is None:
-        _default_source = WikipediaPageviewsSource()
-    return _default_source
+    source = _default_source
+    if source is None:
+        with _SINGLETON_INIT_LOCK:
+            source = _default_source
+            if source is None:
+                source = WikipediaPageviewsSource()
+                _default_source = source
+    return source
 
 
 def reset_attention_source() -> None:
@@ -730,7 +761,7 @@ def compute_attention_score(
             return score
 
     if _settings.PYTRENDS_ENABLED:
-        pytrends_score = _fetch_pytrends_attention_score(symbol, lookback_days)
+        pytrends_score = _fetch_pytrends_attention_score(symbol, lookback_days, deadline=deadline)
         if pytrends_score is not None and not math.isnan(pytrends_score):
             return pytrends_score
 
