@@ -5524,11 +5524,25 @@ export interface RuleStudyShadowAgreement {
   reason: string | null;
 }
 
+export interface RuleStudyGuardBlocked {
+  legs: number;
+  cohort: number;
+  cohort_pairs?: number;
+}
+
 /** Progress numbers (`build_report(..., compute_results=False)`). All null when `data_unavailable`. */
 export interface RuleStudyProgress {
   entries: number | null;
   legs_per_arm: Record<string, RuleStudyLegCounts> | null;
   divergent_pairs_in_cohort: Record<string, number> | null;
+  /**
+   * Exit studies (S2) only, a disclosure (backlog F3): per arm, legs whose ATR stop the >50% bad-price
+   * guard blocked at least once (`legs` = all entries, `cohort` = the read's cohort, `cohort_pairs` =
+   * cohort pairs where the arm's or the control's leg was blocked; treatment arms only). Such legs stay
+   * in d with their real later outcome. null when the legs are unreadable; absent on entry studies and
+   * an older backend.
+   */
+  guard_blocked_per_arm?: Record<string, RuleStudyGuardBlocked> | null;
   weeks_elapsed: number | null;
   row_lost_share: Record<string, number | null> | null;
   shadow_agreement: RuleStudyShadowAgreement | null;
