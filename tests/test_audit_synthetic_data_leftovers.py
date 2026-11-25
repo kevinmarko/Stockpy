@@ -371,3 +371,208 @@ class TestMain:
         monkeypatch.setattr(db_config, "resolve_database_url", lambda: f"sqlite:///{db}")
         assert audit.main([]) == 0
         assert f"Database: {db}" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------- #
+# 5-8. Live-record sections
+# --------------------------------------------------------------------------- #
+import json
+from datetime import datetime, timezone
+
+NOW = datetime(2026, 11, 25, 12, 0, tzinfo=timezone.utc)
+
+
+def _gate_line(ts: str, sid: str = "main_pipeline", reason: str = "kill switch") -> str:
+    return json.dumps({"ts": ts, "check": "c", "reason": reason, "symbol": "AAPL",
+                       "side": "buy", "qty": 1, "strategy_id": sid})
+
+
+class TestRiskGateLog:
+    def _write(self, tmp_path: Path, lines) -> Path:
+        p = tmp_path / "risk_gate_blocks.jsonl"
+        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return p
+
+    def test_rules_overlap_dedupe_and_informational_hour(self, tmp_path: Path) -> None:
+        fixture_reason = "order $1,000 exceeds max $1,000 (100% of $1,000 equity)"
+        p = self._write(tmp_path, [
+            _gate_line("2026-10-01T14:30:11+00:00"),                              # clean
+            _gate_line("2026-10-02T15:00:00+00:00"),                              # clean, on the hour
+            _gate_line("2026-10-03T14:31:00+00:00", sid="test"),                  # strategy only
+            _gate_line("2024-01-05T10:11:12+00:00", sid="test_strategy",
+                       reason=fixture_reason),                                    # 3 rules overlap
+            _gate_line("2024-01-06T10:11:12+00:00"),                              # ts only
+            _gate_line("2026-11-02T10:11:12+00:00", reason=fixture_reason),       # reason only
+            _gate_line("2026-11-03T09:00:00+00:00", sid="mcp-agent"),             # strategy, on the hour
+            "not json",
+            "",
+        ])
+        r = audit.scan_risk_gate_log([p], now=NOW)
+        assert r["lines"] == 7 and r["unparseable_json_lines"] == 1
+        assert r["suspect_lines"] == 5            # the overlap line counts once
+        assert r["clean_lines"] == 2
+        assert r["per_rule"] == {"test_strategy_id": 3, "ts_outside_lifetime": 2,
+                                 "fixture_reason": 2, "ts_unparseable": 0}
+        assert r["overlaps"] == {"test_strategy_id+ts_outside_lifetime+fixture_reason": 1}
+        assert r["latest_suspect_ts"].startswith("2026-11-03T09:00:00")
+        assert r["earliest_clean_date"] == "2026-11-04"
+        # on-the-hour is informational: the clean 15:00 line is not suspect
+        assert r["on_the_hour_lines_informational"] == 2
+        assert r["suspect_by_strategy_id"]["test"] == 1
+
+    def test_on_the_hour_alone_is_not_suspect(self, tmp_path: Path) -> None:
+        p = self._write(tmp_path, [_gate_line("2026-10-02T15:00:00+00:00")])
+        r = audit.scan_risk_gate_log([p], now=NOW)
+        assert r["suspect_lines"] == 0 and r["on_the_hour_lines_informational"] == 1
+        assert r["earliest_clean_date"] is None
+
+    def test_missing_file_is_unavailable(self) -> None:
+        assert audit.scan_risk_gate_log([])["available"] is False
+
+
+def _snap(out: Path, day: str, **kw) -> None:
+    h = out / "history"
+    h.mkdir(exist_ok=True)
+    body = {"market_regime": "RISK_ON", "vix": 20.26, "yield_curve": 0.5,
+            "sahm_rule": 0.1, "high_yield_oas": 3.0}
+    body.update(kw)
+    (h / f"state_snapshot_{day.replace('-', '')}T140000Z.json").write_text(json.dumps(body))
+
+
+class TestSnapshotHistory:
+    def _db(self, tmp_path: Path, rows) -> sqlite3.Connection:
+        c = sqlite3.connect(tmp_path / "m.db")
+        c.execute("CREATE TABLE macro_history (series_id TEXT, date TEXT, value REAL, "
+                  "source TEXT, fetched_at TEXT)")
+        c.executemany("INSERT INTO macro_history VALUES (?,?,?, 'fred','x')", rows)
+        return c
+
+    def test_flags_frozen_vix_but_ignores_run_where_fred_was_flat(self, tmp_path: Path) -> None:
+        days = [f"2026-10-{d:02d}" for d in range(1, 8)]  # 7 snapshot dates
+        for d in days:
+            _snap(tmp_path, d, market_regime="UNKNOWN")
+        # vix frozen at 20.26 and FRED VIXCLS moved -> flagged.
+        # yield_curve frozen at 0.5 but FRED T10Y2Y flat at 0.5 -> not flagged.
+        rows = [("VIXCLS", d, 14.0 + i) for i, d in enumerate(days)]
+        rows += [("T10Y2Y", d, 0.5) for d in days]
+        c = self._db(tmp_path, rows)
+        r = audit.scan_snapshot_history(audit._find_snapshots([tmp_path]), c, min_run=5)
+        vix = r["series"]["VIXCLS"]
+        assert len(vix["frozen_runs"]) == 1
+        run = vix["frozen_runs"][0]
+        assert (run["first"], run["last"], run["days"], run["value"]) == (
+            "2026-10-01", "2026-10-07", 7, 20.26)
+        assert run["fred_min"] == 14.0 and run["fred_max"] == 20.0
+        t10 = r["series"]["T10Y2Y"]
+        assert t10["frozen_runs"] == [] and len(t10["runs_where_fred_also_flat"]) == 1
+        # SAHM / OAS have no FRED rows: unverifiable, never flagged
+        assert r["series"]["SAHMREALTIME"]["frozen_runs"] == []
+        assert len(r["series"]["SAHMREALTIME"]["runs_fred_unverifiable"]) == 1
+        assert r["market_regime_unknown"]["snapshots"] == 7
+        assert r["earliest_clean_date"] == "2026-10-08"
+
+    def test_value_change_breaks_the_run_and_short_runs_are_ignored(self, tmp_path: Path) -> None:
+        for i in range(1, 9):
+            _snap(tmp_path, f"2026-10-{i:02d}", vix=20.0 if i <= 3 else 21.0 + i)
+        c = self._db(tmp_path, [("VIXCLS", f"2026-10-{i:02d}", 10.0 + i) for i in range(1, 9)])
+        r = audit.scan_snapshot_history(audit._find_snapshots([tmp_path]), c, min_run=5)
+        assert r["series"]["VIXCLS"]["frozen_runs"] == []
+
+    def test_no_db_marks_runs_unverifiable(self, tmp_path: Path) -> None:
+        for i in range(1, 7):
+            _snap(tmp_path, f"2026-10-{i:02d}")
+        r = audit.scan_snapshot_history(audit._find_snapshots([tmp_path]), None, min_run=5)
+        assert r["fred_comparison"] == "unavailable"
+        assert r["series"]["VIXCLS"]["frozen_runs"] == []
+        assert len(r["series"]["VIXCLS"]["runs_fred_unverifiable"]) == 1
+
+    def test_no_snapshots_is_unavailable(self, tmp_path: Path) -> None:
+        assert audit.scan_snapshot_history([], None)["available"] is False
+
+
+class TestTestSourceRows:
+    def test_counts_source_test_in_any_table_and_midnight_noon_info(self, db: Path) -> None:
+        with _connect(db) as c:
+            c.execute("INSERT INTO macro_history VALUES ('VIXCLS','2026-05-01',9.9,'test','x')")
+            c.execute("INSERT INTO macro_history VALUES ('VIXCLS','2026-05-02',9.9,'TEST','x')")
+            c.execute("INSERT INTO macro_history VALUES ('VIXCLS','2026-05-03',9.9,'fred','x')")
+            c.execute("CREATE TABLE other (id INTEGER, source TEXT, recorded_at TEXT)")
+            c.execute("INSERT INTO other VALUES (1,'test','2026-06-01T10:00:00')")
+            c.execute("INSERT INTO other VALUES (2,'real','2026-06-02T12:00:00')")
+            r = audit.scan_test_source_rows(c)
+        assert r["rows_source_test"] == 3
+        assert r["by_table"]["macro_history"]["rows_source_test"] == 2
+        assert r["by_table"]["other"]["rows_source_test"] == 1
+        assert r["earliest_clean_date"] == "2026-06-02"
+        # noon row is informational only, not counted as test
+        assert r["midnight_or_noon_timestamps_informational"]["other"]["rows"] == 1
+
+
+class TestForecastDuplicates:
+    def test_flags_months_with_median_over_two(self, db: Path) -> None:
+        with _connect(db) as c:
+            c.execute("DELETE FROM forecast_errors")
+            rows = []
+            for day in (1, 2, 3):                       # July: 4 rows per key
+                for _ in range(4):
+                    rows.append(("AAPL", "arima", 10, f"2026-07-0{day}T14:00:00+00:00", 1.0))
+            for day in (1, 2, 3):                       # September: 1 row per key
+                rows.append(("AAPL", "arima", 10, f"2026-09-0{day}T14:00:00+00:00", 1.0))
+            c.executemany("INSERT INTO forecast_errors (symbol, model_name, horizon_days, "
+                          "forecast_ts, forecast_price, recorded_at) VALUES (?,?,?,?,?,'x')", rows)
+            r = audit.scan_forecast_duplicates(c)
+        assert r["flagged_months"] == ["2026-07"]
+        assert r["months"]["2026-07"]["median_rows_per_key"] == 4
+        assert r["months"]["2026-07"]["excess_rows"] == 9
+        assert r["months"]["2026-09"]["flagged"] is False
+        assert r["earliest_clean_month"] == "2026-08"
+
+    def test_et_date_groups_late_utc_with_same_et_day(self, db: Path) -> None:
+        with _connect(db) as c:
+            c.execute("DELETE FROM forecast_errors")
+            # 02:00 UTC on the 2nd is still the 1st in New York
+            c.executemany("INSERT INTO forecast_errors (symbol, model_name, horizon_days, "
+                          "forecast_ts, forecast_price, recorded_at) VALUES ('A','m',10,?,1.0,'x')",
+                          [("2026-07-01T14:00:00+00:00",), ("2026-07-02T02:00:00+00:00",)])
+            r = audit.scan_forecast_duplicates(c)
+        assert r["months"]["2026-07"]["keys"] == 1 and r["months"]["2026-07"]["max_rows_per_key"] == 2
+
+    def test_median_helper_even_and_odd(self) -> None:
+        from collections import Counter
+        assert audit._hist_median(Counter({1: 1, 3: 1})) == 2.0
+        assert audit._hist_median(Counter({1: 2, 5: 1})) == 1.0
+
+
+class TestLiveRecordDriver:
+    def test_broken_section_fails_soft_and_rest_runs(self, db: Path, tmp_path: Path,
+                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+        def boom(*a, **k):
+            raise RuntimeError("kaboom")
+
+        monkeypatch.setattr(audit, "scan_test_source_rows", boom)
+        (tmp_path / "risk_gate_blocks.jsonl").write_text(_gate_line("2026-10-03T14:31:00+00:00", sid="test") + "\n")
+        r = audit.run(str(db), [tmp_path], 60.0, MOCK_VALUES)
+        assert "kaboom" in r["test_source_rows"]["error"]
+        assert r["risk_gate_blocks"]["suspect_lines"] == 1
+        assert r["forecast_duplicates"]["available"] is True
+        text = "\n".join(audit.format_report(r))
+        assert "unavailable: RuntimeError: kaboom" in text
+        assert "5. risk_gate_blocks.jsonl" in text and "8. forecast_errors" in text
+
+    def test_run_stays_read_only_and_out_writes_only_manifest(
+            self, db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+        monkeypatch.setattr(audit, "_REPO_ROOT", tmp_path)
+        monkeypatch.setattr(audit, "mock_macro_values", lambda: MOCK_VALUES)
+        before = _sha(db)
+        out = tmp_path / "manifest.json"
+        assert audit.main(["--db", str(db), "--out", str(out), "--log-dir", str(tmp_path / "none")]) == 0
+        assert _sha(db) == before
+        data = json.loads(out.read_text())
+        assert "risk_gate_blocks" in data and "snapshot_history" in data
+        assert data["forecast_duplicates"]["available"] is True
+
+    def test_file_sections_still_print_when_db_missing(self, tmp_path: Path) -> None:
+        (tmp_path / "risk_gate_blocks.jsonl").write_text(_gate_line("2026-10-03T14:31:00+00:00", sid="test") + "\n")
+        r = audit.run(str(tmp_path / "nope.db"), [tmp_path], 60.0)
+        text = "\n".join(audit.format_report(r))
+        assert "database file not found" in text and "suspect 1" in text
