@@ -34,28 +34,40 @@ export function RetrospectiveDetailModal({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    // Per-effect flag: a response for an earlier tradeId must never overwrite the current one.
+    let cancelled = false;
     if (initialTrade) {
       setTrade(initialTrade);
       setError(null);
-      return;
+      return () => {
+        cancelled = true;
+      };
     }
     if (isOpen && tradeId != null) {
+      // Drop the previous trade so its numbers never show under the newly requested id.
+      setTrade(null);
       setLoading(true);
       setError(null);
       api
         .getRetrospectiveTrade(tradeId)
         .then((data) => {
+          if (cancelled) return;
           setTrade(data);
           setLoading(false);
         })
         .catch((err) => {
+          if (cancelled) return;
           setError(err?.message || `Failed to load retrospective trade ${tradeId}`);
           setLoading(false);
         });
     } else if (!isOpen) {
       setTrade(null);
       setError(null);
+      setLoading(false);
     }
+    return () => {
+      cancelled = true;
+    };
   }, [isOpen, tradeId, initialTrade]);
 
   if (!isOpen) return null;

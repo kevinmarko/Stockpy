@@ -6420,30 +6420,59 @@ class RollOrderRequest(BaseModel):
 
 @app.get("/pilots/paper-broker/account", dependencies=[Depends(require_read_token)])
 def get_paper_broker_account() -> Dict[str, Any]:
-    from pilots.paper_broker import get_account
-    return get_account()
+    """Paper account totals (pilots/paper_broker.py::get_account). Never 500s: a
+    failure is all-None numbers with ``error`` set, never a fabricated 0."""
+    try:
+        from pilots.paper_broker import get_account
+        return get_account()
+    except Exception as exc:  # noqa: BLE001 -- honest unavailable shape, never a 500
+        logger.warning("GET /pilots/paper-broker/account failed: %s", exc)
+        return {"equity": None, "cash": None, "buying_power": None, "unpriced_symbols": None,
+                "error": f"paper account unavailable: {type(exc).__name__}: {exc}"}
 
 @app.get("/pilots/paper-broker/positions", dependencies=[Depends(require_read_token)])
 def get_paper_broker_positions() -> List[Dict[str, Any]]:
-    from pilots.paper_broker import get_positions
-    return get_positions()
+    """Open paper positions. A read failure is a 503, never an empty list (which
+    would claim "no positions")."""
+    try:
+        from pilots.paper_broker import get_positions
+        return get_positions()
+    except Exception as exc:  # noqa: BLE001 -- 503, never a fabricated empty list
+        logger.warning("GET /pilots/paper-broker/positions failed: %s", exc)
+        raise HTTPException(
+            status_code=503, detail=f"paper positions unavailable: {type(exc).__name__}: {exc}",
+        ) from exc
 
 @app.get("/pilots/paper-broker/orders", dependencies=[Depends(require_read_token)])
 def get_paper_broker_orders(
     status: Optional[str] = None, limit: int = Query(100, ge=1, le=1000),
 ) -> List[Dict[str, Any]]:
-    """Recent paper orders with their session (order_kind / order time) and fill quote."""
-    from pilots.paper_broker import get_orders
-    return get_orders(status=status, limit=limit)
+    """Recent paper orders with their session (order_kind / order time) and fill quote.
+    A read failure is a 503, never an empty list (which would claim "no orders")."""
+    try:
+        from pilots.paper_broker import get_orders
+        return get_orders(status=status, limit=limit)
+    except Exception as exc:  # noqa: BLE001 -- 503, never a fabricated empty list
+        logger.warning("GET /pilots/paper-broker/orders failed: %s", exc)
+        raise HTTPException(
+            status_code=503, detail=f"paper orders unavailable: {type(exc).__name__}: {exc}",
+        ) from exc
 
 @app.get("/pilots/paper-broker/closed-trades", dependencies=[Depends(require_read_token)])
 def get_paper_broker_closed_trades(
     symbol: Optional[str] = None, limit: int = Query(100, ge=1, le=1000),
 ) -> List[Dict[str, Any]]:
     """Realized-PnL history for flattened/expired/rolled paper positions, with
-    each trade's entry and exit session."""
-    from pilots.paper_broker import get_closed_trades
-    return get_closed_trades(symbol=symbol, limit=limit)
+    each trade's entry and exit session. A read failure is a 503, never an empty
+    list (which would claim "no closed trades")."""
+    try:
+        from pilots.paper_broker import get_closed_trades
+        return get_closed_trades(symbol=symbol, limit=limit)
+    except Exception as exc:  # noqa: BLE001 -- 503, never a fabricated empty list
+        logger.warning("GET /pilots/paper-broker/closed-trades failed: %s", exc)
+        raise HTTPException(
+            status_code=503, detail=f"paper closed trades unavailable: {type(exc).__name__}: {exc}",
+        ) from exc
 
 @app.get("/pilots/paper-broker/session", dependencies=[Depends(require_read_token)])
 def get_paper_broker_session() -> Dict[str, Any]:

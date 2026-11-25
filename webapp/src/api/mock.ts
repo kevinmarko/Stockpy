@@ -13802,7 +13802,9 @@ export const mockApi = {
     // Seed on first read too: tickets gate orders on this cash figure, so an
     // unseeded $0 account made the very first mock order impossible.
     ensureMockPaperAccountSeeded();
-    return paperAccount;
+    // Every mock position is marked at its fill price, so nothing is unpriced.
+    const account: PaperBrokerAccount = { ...paperAccount, unpriced_symbols: [], error: null };
+    return account;
   },
   async getPaperBrokerPositions() {
     return paperPositions;
@@ -14915,7 +14917,10 @@ export const MOCK_PAPER_SESSION_UNKNOWN: PaperSessionStatus = {
 /** What mockApi.getPaperBrokerSession serves; tests flip it (e.g. `mockPaperSession.current = MOCK_PAPER_SESSION_CLOSED`). */
 export const mockPaperSession: { current: PaperSessionStatus } = { current: MOCK_PAPER_SESSION_PRE };
 
-let paperAccount: PaperBrokerAccount = { equity: 0, cash: 0, buying_power: 0 };
+// The mock's own ledger state is always numeric; getPaperBrokerAccount serves
+// it as the PaperBrokerAccount contract (unpriced_symbols / error added).
+type MockPaperAccountState = { equity: number; cash: number; buying_power: number };
+let paperAccount: MockPaperAccountState = { equity: 0, cash: 0, buying_power: 0 };
 // Distinguishes "never seeded" from "legitimately drained to zero by
 // trading" -- the account's cash/equity values alone can't tell those apart,
 // since both are genuinely 0 in the drained case.

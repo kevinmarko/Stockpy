@@ -4465,10 +4465,19 @@ export interface PaperSessionStatus {
   ext_skips_scope: string;
 }
 
+/**
+ * GET /pilots/paper-broker/account (pilots/paper_broker.py::get_account).
+ * When the account table or its row is missing, or any read fails, the three
+ * numbers are null and `error` says why (never a fabricated 0). Otherwise
+ * `unpriced_symbols` lists positions with no live mark; while it is non-empty,
+ * `equity` values those positions at cost basis.
+ */
 export interface PaperBrokerAccount {
-  equity: number;
-  cash: number;
-  buying_power: number;
+  equity: number | null;
+  cash: number | null;
+  buying_power: number | null;
+  unpriced_symbols?: string[] | null;
+  error?: string | null;
 }
 
 export interface PaperBrokerPosition {

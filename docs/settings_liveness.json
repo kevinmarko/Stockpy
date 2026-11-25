@@ -35,7 +35,7 @@
     {
       "expr": "getattr(settings, token_setting_name, None)",
       "file": "api/auth.py",
-      "line": 150,
+      "line": 165,
       "resolved_by_factory": "make_command_token_guard",
       "rules": []
     },
@@ -49,35 +49,35 @@
     {
       "expr": "getattr(settings, name, None)",
       "file": "api/pilots_api.py",
-      "line": 2063,
+      "line": 2067,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, body.key)",
       "file": "api/pilots_api.py",
-      "line": 3572,
+      "line": 3587,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 4818,
+      "line": 4855,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 4923,
+      "line": 4960,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 5800,
+      "line": 5837,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -601,7 +601,7 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 1001,
+    "attr": 1003,
     "factory_param": 4,
     "getattr_const": 431,
     "os_environ": 2
@@ -632,7 +632,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5348",
+        "site": "api/pilots_api.py:5385",
         "via": []
       },
       {
@@ -681,7 +681,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:4566",
+        "site": "api/pilots_api.py:4603",
         "via": []
       }
     ],
@@ -1559,7 +1559,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5299",
+        "site": "api/pilots_api.py:5336",
         "via": []
       }
     ],
@@ -1570,7 +1570,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5298",
+        "site": "api/pilots_api.py:5335",
         "via": []
       }
     ],
@@ -1616,7 +1616,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5438",
+        "site": "api/pilots_api.py:5475",
         "via": []
       }
     ],
