@@ -159,6 +159,64 @@ describe("SettingsManager screen", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: /Save/ })).toBeEnabled());
   });
 
+  // Regression: the post-save reload hides the form while it refetches, which
+  // remounts it. The mock refetch used to resolve in the same React batch, so the
+  // "loading" render never committed and the test passed by luck (and flaked under
+  // load). A deliberately slow refetch makes the remount happen on EVERY run.
+  const slowRefetch = (first: TunablesResponse, later: TunablesResponse) =>
+    vi
+      .spyOn(api, "getTunables")
+      .mockResolvedValueOnce(first)
+      .mockImplementation(() => new Promise((r) => setTimeout(() => r(later), 150)));
+
+  it("a rejected-only save does not reload, so the key stays dirty with its reason", async () => {
+    const get = slowRefetch(baseTunables(), baseTunables());
+    vi.spyOn(api, "updateTunables").mockResolvedValue({
+      written: {},
+      rejected: { "Kelly Fraction": "out_of_range: must be within [0, 1]." },
+      applies: "next_daemon_restart",
+    });
+    renderScreen();
+    const input = (await screen.findByLabelText("Kelly Fraction")) as HTMLInputElement;
+    await userEvent.clear(input);
+    await userEvent.type(input, "0.6");
+    await userEvent.click(screen.getByRole("button", { name: /Save/ }));
+    expect(await screen.findByTestId("rejected-Kelly Fraction")).toHaveTextContent(/out_of_range/);
+    // Outlast the slow refetch: had one been fired, the form would have remounted
+    // at the fetched value (0.5) with Save disabled by now.
+    await new Promise((r) => setTimeout(r, 400));
+    expect(get).toHaveBeenCalledTimes(1);
+    expect((screen.getByLabelText("Kelly Fraction") as HTMLInputElement).value).toBe("0.6");
+    expect(screen.getByRole("button", { name: /Save 1 change/ })).toBeEnabled();
+    expect(screen.getByTestId("rejected-Kelly Fraction")).toBeInTheDocument();
+  });
+
+  it("a mixed save refreshes the written key and keeps the rejected key dirty", async () => {
+    const refetched = baseTunables();
+    refetched.groups[0].fields[1].value = 24; // Macro Refresh Hours as the server now has it
+    const get = slowRefetch(baseTunables(), refetched);
+    vi.spyOn(api, "updateTunables").mockResolvedValue({
+      written: { "Macro Refresh Hours": 24 },
+      rejected: { "Kelly Fraction": "out_of_range: must be within [0, 1]." },
+      applies: "next_daemon_restart",
+    });
+    renderScreen();
+    const kelly = (await screen.findByLabelText("Kelly Fraction")) as HTMLInputElement;
+    await userEvent.clear(kelly);
+    await userEvent.type(kelly, "0.6");
+    const macro = screen.getByLabelText("Macro Refresh Hours") as HTMLInputElement;
+    await userEvent.type(macro, "24");
+    await userEvent.click(screen.getByRole("button", { name: /Save 2 changes/ }));
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(2)); // the reload fired
+    // The form remounts once the slow refetch lands; wait on the fetched value.
+    await waitFor(() =>
+      expect((screen.getByLabelText("Macro Refresh Hours") as HTMLInputElement).value).toBe("24"),
+    );
+    expect((screen.getByLabelText("Kelly Fraction") as HTMLInputElement).value).toBe("0.6");
+    expect(screen.getByTestId("rejected-Kelly Fraction")).toHaveTextContent(/out_of_range/);
+    expect(screen.getByRole("button", { name: /Save 1 change/ })).toBeEnabled();
+  });
+
   it("surfaces written keys and resets the dirty baseline for them", async () => {
     vi.spyOn(api, "getTunables").mockResolvedValue(baseTunables());
     vi.spyOn(api, "updateTunables").mockResolvedValue({
