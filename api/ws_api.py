@@ -41,7 +41,6 @@ once an endpoint is reachable from outside this machine (e.g. via the
 from __future__ import annotations
 
 import asyncio
-import hmac
 import json
 import logging
 import math
@@ -49,7 +48,7 @@ from typing import Optional
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Query
 
-from api.auth import is_loopback_host
+from api.auth import is_loopback_host, tokens_match
 from settings import settings
 
 logger = logging.getLogger(__name__)
@@ -76,10 +75,10 @@ def _check_ws_token(
     server_token = getattr(settings, "STATE_API_TOKEN", None)
     if not server_token:
         return is_loopback_host(client_host)
-    if token and hmac.compare_digest(token, server_token):
+    if token and tokens_match(token, server_token):
         return True
     if auth_header and auth_header.startswith("Bearer "):
-        return hmac.compare_digest(auth_header[len("Bearer "):], server_token)
+        return tokens_match(auth_header[len("Bearer "):], server_token)
     return False
 
 
@@ -320,14 +319,16 @@ async def ws_live_chat_endpoint(
     auth_header = websocket.headers.get("authorization")
     client_host = websocket.client.host if websocket.client else None
     if not _check_ws_token(token, auth_header, client_host):
-        await websocket.close(code=4003)
+        # Accept-then-close so the browser sees 4003, not a 1006 retry loop
+        # (docs/known_issues/ws_live_chat_close_before_accept_2026_11.md).
+        await _reject_ws(websocket)
         logger.warning("ws_live_chat_endpoint: rejected unauthenticated connection")
         return
 
     if not getattr(settings, "AI_GENERATION_API_ENABLED", True) or not getattr(
         settings, "GEMINI_LIVE_CHAT_ENABLED", True
     ):
-        await websocket.close(code=4003)
+        await _reject_ws(websocket)
         logger.warning("ws_live_chat_endpoint: rejected because AI generation or Live Chat is disabled")
         return
 

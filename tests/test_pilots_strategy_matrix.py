@@ -577,11 +577,8 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # (data+logging+typing only, no heavy engine), plus
         # data.paper_account_store already covered by the `data` allowance
         # below. `pilots` is allowed here for that one narrow composition,
-        # matching pilots.discovery's identical precedent above. `shared` is
-        # shared.market_hours.classify_paper_session (stdlib + zoneinfo, the
-        # `holidays` calendar lazily; no network) for the order/trade session
-        # labels (2026-11-25).
-        allowed = allowed | {"data", "pilots", "datetime", "execution", "shared"}
+        # matching pilots.discovery's identical precedent above.
+        allowed = allowed | {"data", "pilots", "datetime", "execution"}
     if module_name == "paper_portfolio":
         # pilots.paper_portfolio (the Paper Broker portfolio workbench) reads,
         # all in lazy function-local imports: data.paper_account_store
@@ -590,9 +587,16 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # sector normalizer (stdlib + execution.agentic_preflight, no engine);
         # scripts.feature_freeze_status for the track-record count and the
         # stored-fundamentals sector read (the same tool GET /readiness
-        # uses). datetime is stdlib. `pilots` is pilots.paper_broker's session
-        # annotators for the detail's orders and closed trades (2026-11-25).
+        # uses). datetime is stdlib.
+        # `pilots` for pilots.paper_sessions (the extended-hours session tags).
         allowed = allowed | {"data", "execution", "scripts", "datetime", "pilots"}
+    if module_name == "paper_sessions":
+        # pilots.paper_sessions (extended-hours session tags + GET
+        # /pilots/paper-broker/session): lazy data.paper_account_store
+        # (readonly engine), shared.market_hours (offline calendar), settings
+        # and sqlalchemy core (bulk IN reads); copy/threading/time back the TTL
+        # cache, zoneinfo the ET clock.
+        allowed = allowed | {"copy", "data", "datetime", "shared", "sqlalchemy", "threading", "time", "zoneinfo"}
     if module_name == "paper_equity_order":
         # pilots.paper_equity_order (the equity-only Quick Trade order path,
         # split off the options desk in 2026-09) imports exactly the three
@@ -685,7 +689,14 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # data.rule_shadow_store (read-only engine). It only reads the frozen
         # read file, never writes it. copy/threading/time back the TTL cache;
         # datetime the timestamps.
-        allowed = allowed | {"copy", "data", "datetime", "execution", "threading", "time"}
+        # zoneinfo: the 00:00 ET start fallback before execution.rule_studies.study_starts_at exists.
+        # inspect/pandas/sqlalchemy (lazy, read_study_legs / count_legs_before_start):
+        # the read_frame pushdown signature probe, concatenating the per-study
+        # frames (warnings: quiet pandas' all-NA concat deprecation), and one COUNT
+        # on rule_shadow_legs -- the same libraries
+        # data.rule_shadow_store already loads.
+        allowed = allowed | {"copy", "data", "datetime", "execution", "threading", "time", "zoneinfo",
+                             "inspect", "pandas", "sqlalchemy", "warnings"}
     if module_name == "rule_study_lab":
         # GET /strategy/rule-studies/{id}/detail + /promotions: every project
         # import is lazy, inside a function -- execution.rule_studies (registry),
@@ -693,7 +704,10 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # (read only, never creates the table), settings, and `pilots` for
         # pilots.rule_studies' cached read_state. re parses the study doc's
         # amendments; datetime the timestamps.
-        allowed = allowed | {"data", "datetime", "execution", "pilots", "re"}
+        # pandas: the legs_from_start fallback before execution.rule_study_read has it.
+        # copy/threading/time back the per-study detail TTL cache.
+        allowed = allowed | {"copy", "data", "datetime", "execution", "pandas", "pilots", "re",
+                             "threading", "time"}
     if module_name == "entry_decisions":
         # GET /strategy/entry-decisions: lazy data.entry_decision_store
         # (read-only engine), execution.entry_decision_read (numpy/pandas report

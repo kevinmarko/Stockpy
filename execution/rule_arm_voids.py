@@ -45,11 +45,12 @@ VOIDED_CLOSE_REASONS: FrozenSet[str] = frozenset({VOIDED_CLOSE_REASON, VOIDED_RE
 
 #: S3 amendment 8: the instant (UTC) the re-based S3 starts, inside ET session
 #: 2026-11-25 (``execution/rule_studies.py`` registers it as S3's
-#: ``rebased_at``): 2026-11-25 20:45 UTC, 15:45 ET, inside the regular
+#: ``rebased_at``): 2026-11-25 20:20 UTC, 15:20 ET, inside the regular
 #: session and before after-hours (operator, set at deploy; the daemon restarts
-#: on the new code before it). Entries, shadow legs, run markers, capacity rows
+#: on the new code before it). Moved forward from 20:45 UTC the same day, before
+#: either instant was reached, so the study starts collecting sooner. Entries, shadow legs, run markers, capacity rows
 #: and live decisions stamped before it belong to the old arms.
-S3_REBASE_CUTOFF_UTC = datetime(2026, 11, 25, 20, 45, tzinfo=timezone.utc)
+S3_REBASE_CUTOFF_UTC = datetime(2026, 11, 25, 20, 20, tzinfo=timezone.utc)
 
 #: ``(study_id, arm, SYMBOL, entry ET session "YYYY-MM-DD")``. A position
 #: matches only when all four do: the same symbol entered by another arm or

@@ -239,7 +239,7 @@ class FMPPaperBroker(BrokerBase):
                     if leg_price <= 0 and intent.limit_price and intent.limit_price > 0:
                         leg_price = float(intent.limit_price) / max(1, len(intent.legs))
 
-                    if leg_price <= 0:
+                    if not (math.isfinite(leg_price) and leg_price > 0):  # NaN passes `<= 0`
                         return self._error_result(
                             client_order_id,
                             f"Missing price for option leg {leg_symbol}; cannot honestly execute.",

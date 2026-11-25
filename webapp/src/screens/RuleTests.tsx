@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router";
 import { api } from "../api/client";
 import type {
@@ -15,8 +15,10 @@ import { useAutoPoll } from "../hooks/useAutoPoll";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { fmtDate, fmtDateTime } from "../format";
 import { theme } from "../theme";
+import { closeReasonLabel } from "../lib/closeReasons";
 import { Modal } from "../components/Modal";
 import { Toggle } from "../components/Toggle";
+import { TabGuide } from "../components/TabGuide";
 import { EntryDecisionPanel } from "../components/EntryDecisionPanel";
 import {
   CONTROLS_LINK,
@@ -32,7 +34,7 @@ import {
   type ReadableStudy,
 } from "../components/RuleStudiesPanel";
 import { Button, ErrorState, InfoTip, Input, Loading, Notice, Table } from "../components/ui";
-import { entryRulesSummary, fmtRuleValue } from "../ruleStudyRules";
+import { fmtRuleValue } from "../ruleStudyRules";
 
 /**
  * Rule Tests -- the pre-registered paper rule studies (docs/experiments/), one screen.
@@ -129,12 +131,31 @@ export function RuleTests() {
   const studies = useApi<RuleStudiesResponse>(() => api.getRuleStudies(), []);
   const entryLog = useApi<EntryDecisionsResponse>(() => api.getEntryDecisions(), []);
   const promotions = useApi<RuleStudyPromotionsResponse>(() => api.getRuleStudyPromotions(), []);
-  useAutoPoll(studies.reload, "observability", { hasError: studies.error != null });
-
+  // One poll refreshes everything on screen, so the rail, the open study's tabs, the S1 chip and the
+  // control room never disagree. `pollTick` tells the open StudyPane to reload its own detail.
+  const [pollTick, setPollTick] = useState(0);
+  const { reload: reloadStudies } = studies;
+  const { reload: reloadEntryLog } = entryLog;
+  const { reload: reloadPromotions } = promotions;
   const [params, setParams] = useSearchParams();
   const list = studies.data?.studies ?? [];
-  const selectedId = params.get("study") ?? list[0]?.study_id ?? null;
+  const requestedId = params.get("study");
+  const knownRequest = requestedId != null && (requestedId === S1_ID || list.some((s) => s.study_id === requestedId));
+  // An id in the URL that matches no study (stale link): say so and fall back to the first study.
+  const unknownId = requestedId != null && !knownRequest && list.length > 0 ? requestedId : null;
+  const selectedId = knownRequest ? requestedId : (list[0]?.study_id ?? null);
   const tab = (TABS.find((t) => t.id === params.get("tab"))?.id ?? "overview") as TabId;
+
+  // The S1 log feeds only the S1 rail chip and pane: it is fetched once on mount (so the chip renders)
+  // and re-polled only while S1 is the open study.
+  const s1Open = selectedId === S1_ID;
+  const pollAll = useCallback(() => {
+    reloadStudies();
+    if (s1Open) reloadEntryLog();
+    reloadPromotions();
+    setPollTick((t) => t + 1);
+  }, [reloadStudies, reloadEntryLog, reloadPromotions, s1Open]);
+  useAutoPoll(pollAll, "observability", { hasError: studies.error != null });
 
   const select = (id: string) => {
     const next = new URLSearchParams(params);
@@ -162,6 +183,8 @@ export function RuleTests() {
         </p>
       </header>
 
+      <TabGuide tabKey="rule-tests" />
+
       {studies.loading && !studies.data && <Loading lines={4} />}
       {!studies.loading && studies.error && (
         <ErrorState message={studies.error} status={studies.status} onRetry={studies.reload} />
@@ -181,11 +204,16 @@ export function RuleTests() {
             onSelect={select}
             horizontal={!wide}
           />
-          <div style={{ minWidth: 0 }}>
+          <div style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: "var(--s-2)" }}>
+            {unknownId != null && (
+              <Notice variant="warn" data-testid="rule-tests-unknown-study">
+                Study {unknownId} not found. Showing {list[0] ? shortName(list[0]) : "the first study"} instead.
+              </Notice>
+            )}
             {selectedId === S1_ID ? (
-              <S1Pane />
+              <S1Pane entryLog={entryLog} />
             ) : selected ? (
-              <StudyPane study={selected} tab={tab} onTab={selectTab} />
+              <StudyPane key={selected.study_id} study={selected} tab={tab} onTab={selectTab} pollTick={pollTick} />
             ) : (
               <div className="empty">No rule studies are registered.</div>
             )}
@@ -314,14 +342,14 @@ function RailButton({
 // S1 (entry-decision log) pane
 // ---------------------------------------------------------------------------
 
-function S1Pane() {
+function S1Pane({ entryLog }: { entryLog: ReturnType<typeof useApi<EntryDecisionsResponse>> }) {
   return (
     <div data-testid="rule-tests-s1" style={{ minWidth: 0 }}>
       <p style={{ fontSize: "var(--t-caption)", color: theme.textSecondary, marginTop: 0 }}>
         S1 is a log study: it compares the BUY candidates the run-up cap would skip with the ones it would take, using
         stored forward returns. It costs no capital and has no arms. Its comparison stays withheld until its gate is met.
       </p>
-      <EntryDecisionPanel />
+      <EntryDecisionPanel prefetched={entryLog} />
     </div>
   );
 }
@@ -330,8 +358,65 @@ function S1Pane() {
 // Study pane (S2, S3)
 // ---------------------------------------------------------------------------
 
-function StudyPane({ study: s, tab, onTab }: { study: RuleStudy; tab: TabId; onTab: (t: TabId) => void }) {
+/**
+ * What the re-base did to the control, derived from the arm definitions only (never per-arm outcomes).
+ * Null when the defs are not loaded or the study is not an entry study.
+ */
+function controlDescription(study: RuleStudy, detail: RuleStudyDetailResponse | null): string | null {
+  if (study.kind !== "entry" || detail == null) return null;
+  const control = detail.arms.find((a) => a.is_control);
+  if (!control) return null;
+  const r = control.entry_rules;
+  const noCaps = r != null && r.max_new_entries_per_day == null && r.max_positions_per_sector == null && r.max_runup_20d == null;
+  if (noCaps) return `Arm ${control.arm} is now the no-caps control; each other arm changes one rule (see the arm table).`;
+  return `Arm ${control.arm} is the control; each other arm changes one rule (see the arm table).`;
+}
+
+/**
+ * Banner for a re-based study (S3 amendment 8). Once the detail payload has loaded it is
+ * authoritative (an explicit null `rebased_at` = not re-based); the list's `preregistered`
+ * copy is only a fallback while the detail is still loading.
+ */
+function RebaseBanner({ study: s, detail, loading }: { study: RuleStudy; detail: RuleStudyDetailResponse | null; loading: boolean }) {
+  const rebasedAt = detail ? (detail.rebased_at ?? null) : (s.preregistered?.rebased_at ?? null);
+  if (!rebasedAt) return null;
+  const startsAt = detail ? (detail.starts_at ?? rebasedAt) : (s.preregistered?.starts_at ?? rebasedAt);
+  const excluded = detail?.excluded_before_start;
+  const control = controlDescription(s, detail);
+  return (
+    <Notice variant="info" data-testid={`rule-tests-rebase-${s.study_id}`}>
+      Re-based {fmtDateTime(rebasedAt)}.{" "}
+      {control ?? "The study was re-based."} Legs entered before {fmtDateTime(startsAt)} ran under the old definitions and are excluded from the read.{" "}
+      <span data-testid={`rule-tests-rebase-excluded-${s.study_id}`}>
+        {detail == null
+          ? loading ? "loading…" : "excluded count unavailable"
+          : excluded == null ? "excluded count unavailable" : `${excluded} ${excluded === 1 ? "leg" : "legs"} excluded (pre-re-base)`}
+      </span>
+    </Notice>
+  );
+}
+
+function StudyPane({
+  study: s,
+  tab,
+  onTab,
+  pollTick,
+}: {
+  study: RuleStudy;
+  tab: TabId;
+  onTab: (t: TabId) => void;
+  pollTick: number;
+}) {
   const detail = useApi<RuleStudyDetailResponse>(() => api.getRuleStudyDetail(s.study_id), [s.study_id]);
+  // The parent's poll bumps `pollTick`; reload (not a deps change, which would clear `currentData` and
+  // blank the tabs) so the detail stays mounted while it refetches.
+  const { reload: reloadDetail } = detail;
+  const lastTick = useRef(pollTick);
+  useEffect(() => {
+    if (lastTick.current === pollTick) return;
+    lastTick.current = pollTick;
+    reloadDetail();
+  }, [pollTick, reloadDetail]);
   const d = detail.currentData;
   return (
     <div style={{ ...PANEL, display: "flex", flexDirection: "column", gap: "var(--s-3)" }} data-testid={`rule-tests-pane-${s.study_id}`}>
@@ -348,6 +433,8 @@ function StudyPane({ study: s, tab, onTab }: { study: RuleStudy; tab: TabId; onT
         {" · "}
         <span style={MONO}>{s.doc_path}</span>
       </div>
+
+      <RebaseBanner study={s} detail={d ?? null} loading={detail.loading} />
 
       <div role="tablist" aria-label={`${shortName(s)} views`} style={{ display: "flex", gap: 4, flexWrap: "wrap", borderBottom: `1px solid ${theme.border}` }}>
         {TABS.map((t) => (
@@ -429,6 +516,61 @@ function OverviewTab({ study: s, detail }: { study: ReadableStudy; detail: RuleS
   );
 }
 
+export type PaceEstimate =
+  | { kind: "weeks"; weeks: number; capped: boolean; hardStopWeeks: number; unit: string }
+  | { kind: "reached"; unit: string }
+  | { kind: "unavailable"; reason: string };
+
+const finiteNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+
+/**
+ * Weeks until the planned sample is collected, at the pace so far (done / weeks elapsed), capped by the
+ * hard stop. Counts only the planned entries (exit studies) or planned sessions (entry studies); the
+ * divergence requirements are not modelled. Any missing or zero input returns an unavailable reason,
+ * never a guessed number (CONSTRAINT #4).
+ */
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+
+export function estimatePace(study: ReadableStudy, nowMs: number = Date.now()): PaceEstimate {
+  const p = study.preregistered;
+  const pr = study.progress;
+  const isEntry = study.kind === "entry";
+  const unit = isEntry ? "sessions" : "entries";
+  const done = isEntry ? pr.sessions : pr.entries;
+  const planned = isEntry ? p.planned_days : p.planned_entries;
+  // weeks_elapsed runs from the registry start_date (it is what the hard stop counts), but a re-based
+  // study counts only legs after the re-base instant, so its pace is measured from rebased_at instead.
+  let elapsed = pr.weeks_elapsed;
+  if (p.rebased_at != null) {
+    const rebasedMs = Date.parse(p.rebased_at);
+    if (!Number.isFinite(rebasedMs)) return { kind: "unavailable", reason: "re-base time unreadable" };
+    elapsed = (nowMs - rebasedMs) / WEEK_MS;
+  }
+  const sinceStart = pr.weeks_elapsed;
+  const hardStop = p.hard_stop_weeks;
+  if (!finiteNum(done)) return { kind: "unavailable", reason: `${unit} observed not reported` };
+  if (!finiteNum(planned) || planned <= 0) return { kind: "unavailable", reason: `planned ${unit} not registered` };
+  if (!finiteNum(hardStop) || hardStop <= 0) return { kind: "unavailable", reason: "hard stop not registered" };
+  if (done >= planned) return { kind: "reached", unit };
+  if (!finiteNum(elapsed) || elapsed <= 0) return { kind: "unavailable", reason: "no elapsed time yet, so no pace to measure" };
+  if (done <= 0) return { kind: "unavailable", reason: `no ${unit} yet, so no pace to measure` };
+  if (!finiteNum(sinceStart)) return { kind: "unavailable", reason: "weeks since the study start not reported" };
+  const remainingAtPace = (planned / (done / elapsed)) - elapsed;
+  const remainingToStop = Math.max(0, hardStop - sinceStart);
+  const capped = remainingAtPace > remainingToStop;
+  const weeks = Math.ceil(capped ? remainingToStop : remainingAtPace);
+  return { kind: "weeks", weeks, capped, hardStopWeeks: hardStop, unit };
+}
+
+function paceText(e: PaceEstimate): string {
+  if (e.kind === "unavailable") return `Pace unavailable: ${e.reason}.`;
+  if (e.kind === "reached") return `Planned ${e.unit} already reached.`;
+  const w = `${e.weeks} ${e.weeks === 1 ? "week" : "weeks"}`;
+  return e.capped
+    ? `About ${w} to the read point at the current pace (planned ${e.unit} only), capped by the hard stop at ${e.hardStopWeeks} weeks.`
+    : `About ${w} to the read point at the current pace (planned ${e.unit} only; hard stop at ${e.hardStopWeeks} weeks).`;
+}
+
 function ReadPointChecklist({ study: s }: { study: ReadableStudy }) {
   const p = s.preregistered;
   const pr = s.progress;
@@ -507,6 +649,11 @@ function ReadPointChecklist({ study: s }: { study: ReadableStudy }) {
         text={`${pr.weeks_elapsed} of ${p.hard_stop_weeks} (hard stop)`}
         reason={reason}
       />
+      {!pr.read_point && (
+        <div style={{ fontSize: "var(--t-caption)", color: theme.textSecondary }} data-testid={`rule-tests-pace-${s.study_id}`}>
+          {paceText(estimatePace(s))}
+        </div>
+      )}
       <div style={{ fontSize: "var(--t-caption)", color: theme.textMuted }}>
         {pr.read_point ? "Read point reached." : "Read point not reached."}
         {pr.read_point_reason ? ` ${pr.read_point_reason}.` : ""}
@@ -514,6 +661,13 @@ function ReadPointChecklist({ study: s }: { study: ReadableStudy }) {
       </div>
     </div>
   );
+}
+
+/** Control-arm label from its own entry rules (all three caps null = no caps); unknown rules are not guessed. */
+function controlRuleLabel(r: RuleStudyDetailResponse["arms"][number]["entry_rules"] | undefined): string {
+  if (r == null) return "see Arms tab";
+  const noCaps = r.max_new_entries_per_day == null && r.max_positions_per_sector == null && r.max_runup_20d == null;
+  return noCaps ? "no-caps control" : "live entry rules";
 }
 
 function ArmTable({ study: s, detail }: { study: ReadableStudy; detail: RuleStudyDetailResponse | null }) {
@@ -561,9 +715,7 @@ function ArmTable({ study: s, detail }: { study: ReadableStudy; detail: RuleStud
                 </td>
                 <td style={{ color: theme.textSecondary }}>
                   {isEntry
-                    ? (isControl
-                        ? `control: ${def ? entryRulesSummary(def.entry_rules) : "the live entry rules"}`
-                        : def?.differs_by ?? "see Arms tab")
+                    ? (def?.differs_by ?? (isControl ? controlRuleLabel(def?.entry_rules) : "see Arms tab"))
                     : `${p.arms[arm]}× ATR stop`}
                 </td>
                 <td className="num">{cell(legs?.open)}</td>
@@ -615,6 +767,7 @@ function ArmsTab({ study: s, detail }: { study: ReadableStudy; detail: RuleStudy
                 <th className="num">Run-up cap</th>
                 <th className="num">Regime floor</th>
                 <th style={{ textAlign: "left" }}>Regime veto</th>
+                <th className="num">Earnings blackout</th>
               </>
             ) : (
               <th className="num">ATR stop</th>
@@ -633,13 +786,20 @@ function ArmsTab({ study: s, detail }: { study: ReadableStudy; detail: RuleStudy
                   <td className="num">{fmtCap(a.entry_rules?.max_runup_20d)}</td>
                   <td className="num">{numOrUnavailable(a.entry_rules?.regime_size_floor ?? null)}</td>
                   <td>{a.entry_rules == null ? "unavailable" : a.entry_rules.regime_veto ? "yes" : "no"}</td>
+                  <td className="num">
+                    {a.entry_rules == null
+                      ? "unavailable"
+                      : a.entry_rules.earnings_blackout_days
+                        ? `${a.entry_rules.earnings_blackout_days} days`
+                        : "off"}
+                  </td>
                 </>
               ) : (
                 <td className="num">{a.atr_stop_multiple == null ? "unavailable" : `${a.atr_stop_multiple}×`}</td>
               )}
               <td style={{ color: theme.textSecondary }}>{a.is_control
                   ? isEntry
-                    ? `control (the live rules): ${entryRulesSummary(a.entry_rules)}`
+                    ? (controlRuleLabel(a.entry_rules) === "no-caps control" ? "no-caps control" : `control: ${controlRuleLabel(a.entry_rules)}`)
                     : "control: the live rule"
                   : a.differs_by ?? "unavailable"}</td>
             </tr>
@@ -655,7 +815,24 @@ function ArmsTab({ study: s, detail }: { study: ReadableStudy; detail: RuleStudy
 
 // ---- Entries ----------------------------------------------------------------
 
+const ENTRIES_PAGE = 50;
+
+/** Newest entry first; an entry with no readable time sorts last (never given a made-up time). */
+export function newestFirst<T extends { entry_ts: string | null }>(rows: readonly T[]): T[] {
+  const t = (r: T) => (r.entry_ts == null ? NaN : Date.parse(r.entry_ts));
+  return [...rows].sort((a, b) => {
+    const ta = t(a);
+    const tb = t(b);
+    if (Number.isNaN(ta) && Number.isNaN(tb)) return 0;
+    if (Number.isNaN(ta)) return 1;
+    if (Number.isNaN(tb)) return -1;
+    return tb - ta;
+  });
+}
+
 function EntriesTab({ detail }: { detail: RuleStudyDetailResponse }) {
+  const [shown, setShown] = useState(ENTRIES_PAGE);
+  const sorted = useMemo(() => newestFirst(detail.entries ?? []), [detail.entries]);
   if (detail.entries == null) {
     return (
       <Notice variant="warn" data-testid="rule-tests-entries-error">
@@ -696,7 +873,7 @@ function EntriesTab({ detail }: { detail: RuleStudyDetailResponse }) {
             </tr>
           </thead>
           <tbody>
-            {detail.entries.map((e) => (
+            {sorted.slice(0, shown).map((e) => (
               <tr key={`${e.symbol}-${e.entry_ts ?? "na"}`}>
                 <td style={{ fontWeight: 600 }}>{e.symbol}</td>
                 <td>{e.entry_ts == null ? "unavailable" : fmtDateTime(e.entry_ts)}</td>
@@ -707,7 +884,7 @@ function EntriesTab({ detail }: { detail: RuleStudyDetailResponse }) {
                     return (
                       <td key={a}>
                         {leg == null ? "—" : leg.status}
-                        {leg?.close_reason ? <span style={{ color: theme.textMuted }}> ({leg.close_reason})</span> : null}
+                        {leg?.close_reason ? <span style={{ color: theme.textMuted }} title={leg.close_reason}> ({closeReasonLabel(leg.close_reason)})</span> : null}
                       </td>
                     );
                   })
@@ -722,6 +899,16 @@ function EntriesTab({ detail }: { detail: RuleStudyDetailResponse }) {
             ))}
           </tbody>
         </Table>
+      </div>
+      <div style={{ display: "flex", alignItems: "center", gap: "var(--s-2)", flexWrap: "wrap", fontSize: "var(--t-caption)", color: theme.textMuted }}>
+        <span data-testid="rule-tests-entries-count">
+          Showing {Math.min(shown, sorted.length)} of {sorted.length}, newest first
+        </span>
+        {shown < sorted.length && (
+          <Button onClick={() => setShown((n) => n + ENTRIES_PAGE)} data-testid="rule-tests-entries-more">
+            Show {ENTRIES_PAGE} more
+          </Button>
+        )}
       </div>
     </div>
   );

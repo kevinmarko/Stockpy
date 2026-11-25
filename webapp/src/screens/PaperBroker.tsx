@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useSearchParams } from "react-router";
 import { api } from "../api/client";
 import { useApi } from "../hooks/useApi";
@@ -10,11 +10,14 @@ import { SymbolInput } from "../components/SymbolInput";
 import { theme } from "../theme";
 import { EquityOrderTicket } from "../components/EquityOrderTicket";
 import { TradeQualityControlsPanel } from "../components/TradeQualityControlsPanel";
-import type { PaperOwnerKind, PaperPortfolioResponse, Quote } from "../api/types";
+import type { PaperBrokerClosedTrade, PaperBrokerOrder, PaperOwnerKind, PaperPortfolioResponse, Quote } from "../api/types";
 import { PortfolioAnalytics } from "../components/paper/PortfolioAnalytics";
 import { PositionWorkbench } from "../components/paper/PositionWorkbench";
 import { fmtUsd } from "../format";
-import { SessionBadge } from "../components/SessionBadge";
+import { closeReasonLabel } from "../lib/closeReasons";
+import { ExtQuoteDetail } from "../components/paper/ExtQuoteDetail";
+import { PaperSessionIndicator } from "../components/paper/PaperSessionIndicator";
+import { SessionTag } from "../components/paper/SessionTag";
 
 // Loading/error placeholder for the screen's core (always-on) data sections.
 function CoreSectionLoading({ label }: { label: string }) {
@@ -42,14 +45,315 @@ const PAPER_VIEWS: { id: PaperView; label: string }[] = [
   { id: "controls", label: "Trade quality controls" },
 ];
 
+// One module-level formatter: building a Date + toLocaleString per row re-created an
+// Intl formatter for every row on every render. An unparseable stamp is "—", never "Invalid Date".
+const ROW_TS_FORMAT = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "medium" });
+function fmtRowTs(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? "—" : ROW_TS_FORMAT.format(d);
+}
+
+const ORDER_COLS = 9;
+const CLOSED_COLS = 12;
+
+// Memoized rows: with stable props (row object from the API, a boolean, a useCallback toggle),
+// toggling one row's quote detail re-renders that row only.
+const OrderRow = memo(function OrderRow({ o, open, onToggle }: { o: PaperBrokerOrder; open: boolean; onToggle: (id: string) => void }) {
+  const orderExt = o.session === "pre" || o.session === "post";
+  return (
+    <Fragment>
+      <tr style={{ borderBottom: open ? "none" : `1px solid ${theme.border}` }}>
+        <td style={{ padding: "12px 16px", whiteSpace: "nowrap" }}>{fmtRowTs(o.created_at)}</td>
+        <td style={{ padding: "12px 16px", fontWeight: 500 }}>{o.symbol}</td>
+        <td style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 13 }}>{o.strategy_id ?? "—"}</td>
+        <td style={{ padding: "12px 16px", whiteSpace: "nowrap" }} data-testid={`paper-order-session-${o.order_id}`}>
+          {/* session_error is the fill-quote lookup failing; the order's own session (order_kind / time)
+              is still valid, so the error goes to the quote detail only. */}
+          <SessionTag session={o.session} source={o.session_source} />
+          <button
+            type="button"
+            aria-expanded={open}
+            aria-label={`${open ? "Hide" : "Show"} extended-hours quote for order ${o.order_id}`}
+            onClick={() => onToggle(o.order_id)}
+            style={{ marginLeft: 6, background: "none", border: "none", color: theme.accent, cursor: "pointer", fontSize: 12 }}
+          >
+            {open ? "Hide quote" : "Quote"}
+          </button>
+        </td>
+        <td style={{ padding: "12px 16px", color: o.side === "BUY" ? theme.growth : theme.decline }}>{o.side}</td>
+        <td style={{ padding: "12px 16px", textAlign: "right" }}>{o.qty}</td>
+        {/* price is null for an unfilled/rejected order -- "—", never "$0.00" */}
+        <td style={{ padding: "12px 16px", textAlign: "right" }} data-testid={`paper-order-price-${o.order_id}`}>{fmtUsd(o.price)}</td>
+        <td style={{ padding: "12px 16px" }}>{o.status}</td>
+        <td style={{ padding: "12px 16px", textAlign: "right" }}>
+          {o.filled_qty} {o.filled_avg_price != null ? ` @ $${o.filled_avg_price.toFixed(2)}` : ""}
+        </td>
+      </tr>
+      {open && (
+        <tr style={{ borderBottom: `1px solid ${theme.border}` }} data-testid={`paper-order-quote-${o.order_id}`}>
+          <td colSpan={ORDER_COLS} style={{ padding: "4px 16px 12px" }}>
+            <ExtQuoteDetail quote={o.ext_quote} side={o.side} extended={orderExt} /* SELL-only pointer: an order row cannot tell whether a BUY covers a short */ session={o.session} error={o.session_error} />
+          </td>
+        </tr>
+      )}
+    </Fragment>
+  );
+});
+
+const ClosedTradeRow = memo(function ClosedTradeRow({
+  t, open, onToggle, onAutopsy,
+}: { t: PaperBrokerClosedTrade; open: boolean; onToggle: (id: number) => void; onAutopsy: (id: number) => void }) {
+  return (
+    <Fragment>
+      <tr style={{ borderBottom: open ? "none" : `1px solid ${theme.border}` }}>
+        <td style={{ padding: "12px 16px", whiteSpace: "nowrap" }}>{fmtRowTs(t.exit_ts)}</td>
+        <td style={{ padding: "12px 16px", fontWeight: 500 }}>{t.symbol}</td>
+        <td style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 13 }}>{t.strategy_id ?? "—"}</td>
+        <td style={{ padding: "12px 16px", whiteSpace: "nowrap" }} data-testid={`paper-trade-session-${t.trade_id}`}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "flex-start" }}>
+            <SessionTag prefix="entry" session={t.entry_session} source={t.entry_session_source} error={t.session_error} testId="session-tag-entry" />
+            <SessionTag prefix="exit" session={t.exit_session} source={t.exit_session_source} testId="session-tag-exit" />
+            <button
+              type="button"
+              aria-expanded={open}
+              aria-label={`${open ? "Hide" : "Show"} extended-hours quotes for trade ${t.trade_id}`}
+              onClick={() => onToggle(t.trade_id)}
+              style={{ background: "none", border: "none", padding: 0, color: theme.accent, cursor: "pointer", fontSize: 12 }}
+            >
+              {open ? "Hide quotes" : "Quotes"}
+            </button>
+          </div>
+        </td>
+        <td style={{ padding: "12px 16px", color: t.side === "BUY" ? theme.growth : theme.decline }}>{t.side}</td>
+        <td style={{ padding: "12px 16px", textAlign: "right" }}>{t.qty}</td>
+        <td style={{ padding: "12px 16px", textAlign: "right" }}>${t.entry_price.toFixed(2)}</td>
+        <td style={{ padding: "12px 16px", textAlign: "right" }}>${t.exit_price.toFixed(2)}</td>
+        <td style={{ padding: "12px 16px", textAlign: "right", color: t.realized_pnl >= 0 ? theme.growth : theme.decline }}>
+          ${t.realized_pnl.toFixed(2)}
+        </td>
+        <td style={{ padding: "12px 16px", textAlign: "right", color: (t.realized_pnl_pct ?? 0) >= 0 ? theme.growth : theme.decline }}>
+          {t.realized_pnl_pct != null ? `${(t.realized_pnl_pct * 100).toFixed(2)}%` : "—"}
+        </td>
+        <td style={{ padding: "12px 16px", color: theme.textSecondary }} title={t.close_reason}>{closeReasonLabel(t.close_reason)}</td>
+        <td style={{ padding: "12px 16px", textAlign: "center" }}>
+          <button
+            type="button"
+            className="btn btn-neutral"
+            onClick={() => onAutopsy(t.trade_id)}
+            style={{ padding: "4px 8px", fontSize: 11 }}
+          >
+            Autopsy &rarr;
+          </button>
+        </td>
+      </tr>
+      {open && (
+        <tr style={{ borderBottom: `1px solid ${theme.border}` }} data-testid={`paper-trade-quote-${t.trade_id}`}>
+          <td colSpan={CLOSED_COLS} style={{ padding: "4px 16px 12px", display: "table-cell" }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <ExtQuoteDetail title="Entry quote" quote={t.entry_ext_quote} session={t.entry_session} error={t.session_error} />
+              {/* session_error covers the entry lookup only; the exit session is read from the row itself. */}
+              <ExtQuoteDetail title="Exit quote" quote={t.exit_ext_quote} session={t.exit_session} />
+            </div>
+          </td>
+        </tr>
+      )}
+    </Fragment>
+  );
+});
+
+/**
+ * Refetch a kept-mounted section when its tab is shown again (or when dataVersion bumps while
+ * shown). While hidden nothing fetches; the hidden bump is covered by the refetch on next show.
+ * Existing rows stay on screen during the reload (useApi keeps `data`).
+ */
+function useRefreshWhenShown<T>(state: { data: T | null; reload: () => void }, active: boolean, dataVersion: number) {
+  const reloadRef = useRef(state.reload);
+  reloadRef.current = state.reload;
+  const mounted = useRef(false);
+  useEffect(() => {
+    if (!mounted.current) { mounted.current = true; return; } // first mount: useApi already fetches
+    if (active) reloadRef.current();
+  }, [active, dataVersion]);
+  const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
+  useEffect(() => { if (state.data) setUpdatedAt(new Date()); }, [state.data]);
+  return updatedAt;
+}
+
+function FreshnessCaption({ loading, hasData, updatedAt, testId }: { loading: boolean; hasData: boolean; updatedAt: Date | null; testId: string }) {
+  if (!hasData) return null;
+  return (
+    <div data-testid={testId} style={{ fontSize: 11, color: theme.textSecondary, marginTop: 6 }}>
+      {loading ? "refreshing\u2026" : updatedAt ? `updated ${updatedAt.toLocaleTimeString()}` : null}
+    </div>
+  );
+}
+
+function OrdersSection({ dataVersion, active }: { dataVersion: number; active: boolean }) {
+  const orders = useApi(() => api.getPaperBrokerOrders(100));
+  const updatedAt = useRefreshWhenShown(orders, active, dataVersion);
+  const [openOrders, setOpenOrders] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleOrder = useCallback((id: string) =>
+    setOpenOrders((prev) => {
+      const next = new Set(prev);
+      if (!next.delete(id)) next.add(id);
+      return next;
+    }), []);
+  return (
+    <div>
+  
+            <h2 style={{ fontSize: 18, fontWeight: 600, marginBottom: 12 }}>Orders (Last 100)</h2>
+            <div style={{ background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}`, overflowX: "auto" }}>
+              <table style={{ width: "100%", borderCollapse: "collapse", textAlign: "left" }}>
+                <thead>
+                  <tr style={{ borderBottom: `1px solid ${theme.border}` }}>
+                    <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Date</th>
+                    <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Symbol</th>
+                    <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Strategy</th>
+                    <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Session</th>
+                    <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Side</th>
+                    <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600, textAlign: "right" }}>Qty</th>
+                    <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600, textAlign: "right" }}>Price</th>
+                    <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Status</th>
+                    <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600, textAlign: "right" }}>Filled</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {orders.loading && !orders.data && (
+                    <tr>
+                      <td colSpan={ORDER_COLS} style={{ padding: 24, textAlign: "center", color: theme.textSecondary }}>Loading orders...</td>
+                    </tr>
+                  )}
+                  {orders.error && !orders.data && (
+                    <tr>
+                      <td colSpan={ORDER_COLS} style={{ padding: 24, textAlign: "center", color: theme.decline }}>Failed to load orders: {orders.error}</td>
+                    </tr>
+                  )}
+                  {orders.data?.length === 0 && (
+                    <tr>
+                      <td colSpan={ORDER_COLS} style={{ padding: 24, textAlign: "center", color: theme.textSecondary }}>No recent orders</td>
+                    </tr>
+                  )}
+                  {orders.data?.map(o => (
+                    <OrderRow key={o.order_id} o={o} open={openOrders.has(o.order_id)} onToggle={toggleOrder} />
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <FreshnessCaption loading={orders.loading} hasData={!!orders.data} updatedAt={updatedAt} testId="paper-orders-fresh" />
+          </div>);
+}
+
+function ClosedTradesSection({ dataVersion, active, onAutopsy }: { dataVersion: number; active: boolean; onAutopsy: (id: number) => void }) {
+  const closedTrades = useApi(() => api.getPaperBrokerClosedTrades(100));
+  const updatedAt = useRefreshWhenShown(closedTrades, active, dataVersion);
+  const [openTrades, setOpenTrades] = useState<ReadonlySet<number>>(() => new Set());
+  const toggleTrade = useCallback((id: number) =>
+    setOpenTrades((prev) => {
+      const next = new Set(prev);
+      if (!next.delete(id)) next.add(id);
+      return next;
+    }), []);
+  return (
+    <div>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+              <h2 style={{ fontSize: 18, fontWeight: 600, margin: 0 }}>Closed Trades</h2>
+              <Link
+                to="/retrospective"
+                style={{
+                  fontSize: 13,
+                  color: "#818cf8",
+                  textDecoration: "none",
+                  fontWeight: 600,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                }}
+              >
+                View Retrospective Journal &rarr;
+              </Link>
+            </div>
+            <div style={{ background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}`, overflowX: "auto" }}>
+              <table style={{ width: "100%", borderCollapse: "collapse", textAlign: "left" }}>
+                <thead>
+                  <tr style={{ borderBottom: `1px solid ${theme.border}` }}>
+                    <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Exit Time</th>
+                    <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Symbol</th>
+                    <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Strategy</th>
+                    <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Session (entry / exit)</th>
+                    <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Side</th>
+                    <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600, textAlign: "right" }}>Qty</th>
+                    <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600, textAlign: "right" }}>Entry Price</th>
+                    <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600, textAlign: "right" }}>Exit Price</th>
+                    <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600, textAlign: "right" }}>Realized P&L</th>
+                    <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600, textAlign: "right" }}>Realized P&L %</th>
+                    <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Close Reason</th>
+                    <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600, textAlign: "center" }}>Autopsy</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {closedTrades.loading && !closedTrades.data && (
+                    <tr>
+                      <td colSpan={CLOSED_COLS} style={{ padding: 24, textAlign: "center", color: theme.textSecondary }}>Loading closed trades...</td>
+                    </tr>
+                  )}
+                  {closedTrades.error && !closedTrades.data && (
+                    <tr>
+                      <td colSpan={CLOSED_COLS} style={{ padding: 24, textAlign: "center", color: theme.decline }}>Failed to load closed trades: {closedTrades.error}</td>
+                    </tr>
+                  )}
+                  {closedTrades.data?.length === 0 && (
+                    <tr>
+                      <td colSpan={CLOSED_COLS} style={{ padding: 24, textAlign: "center", color: theme.textSecondary }}>No closed trades</td>
+                    </tr>
+                  )}
+                  {closedTrades.data?.map(t => (
+                    <ClosedTradeRow key={t.trade_id} t={t} open={openTrades.has(t.trade_id)} onToggle={toggleTrade} onAutopsy={onAutopsy} />
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <FreshnessCaption loading={closedTrades.loading} hasData={!!closedTrades.data} updatedAt={updatedAt} testId="paper-closed-fresh" />
+          </div>);
+}
+
 export function PaperBroker() {
   const account = useApi(() => api.getPaperBrokerAccount());
   const portfolio = useApi<PaperPortfolioResponse>(() => api.getPaperPortfolio());
-  const orders = useApi(() => api.getPaperBrokerOrders(100));
-  const closedTrades = useApi(() => api.getPaperBrokerClosedTrades(100));
+  // Bumped after a reset / ticket clear so the lazily mounted Orders and Closed trades sections refetch.
+  const [dataVersion, setDataVersion] = useState(0);
 
   const [showResetModal, setShowResetModal] = useState(false);
-  const [resetCash, setResetCash] = useState(100000);
+  // Reset cash comes from the live FMP_PAPER_STARTING_CASH setting (GET /thresholds),
+  // never a guessed number: the field stays empty/disabled until it loads, and empty
+  // when the setting is unavailable. `resetCashInput` holds only what the operator typed.
+  // Deliberately a fresh GET /thresholds, not help/thresholds.ts's session-cached loader: a reset
+  // must show the starting cash as it is now, and the cached copy can be stale after a settings change.
+  // It is fetched when the modal opens, not at mount, so the prefill is current.
+  const [thresholdsData, setThresholdsData] = useState<Awaited<ReturnType<typeof api.getThresholds>> | null>(null);
+  const [thresholdsLoading, setThresholdsLoading] = useState(false);
+  const thresholdsSeq = useRef(0);
+  const loadThresholds = useCallback(() => {
+    const seq = ++thresholdsSeq.current;
+    setThresholdsData(null);
+    setThresholdsLoading(true);
+    api.getThresholds().then(
+      (d) => { if (seq === thresholdsSeq.current) { setThresholdsData(d); setThresholdsLoading(false); } },
+      () => { if (seq === thresholdsSeq.current) { setThresholdsData(null); setThresholdsLoading(false); } },
+    );
+  }, []);
+  const [resetCashInput, setResetCashInput] = useState<string | null>(null);
+  const liveStartingCash = thresholdsData?.fmp_paper_starting_cash ?? null;
+  const resetCashText = resetCashInput ?? (liveStartingCash != null ? String(liveStartingCash) : "");
+  const resetCash = resetCashText.trim() === "" ? null : Number(resetCashText);
+  const resetCashValid = resetCash != null && Number.isFinite(resetCash) && resetCash > 0;
+  const resetCashLoading = thresholdsLoading;
+  // Opening starts from the live setting and closing discards what was typed, so a stale value never persists.
+  // Both also clear the previous attempt's mutation error so a reopened modal starts clean.
+  const resetMutation = useMutation((cash: number) => api.resetPaperBroker(cash));
+  const resetMutationReset = resetMutation.reset;
+  const openResetModal = () => { resetMutationReset(); setResetCashInput(null); setShowResetModal(true); loadThresholds(); };
+  const closeResetModal = () => { resetMutationReset(); thresholdsSeq.current++; setThresholdsLoading(false); setResetCashInput(null); setShowResetModal(false); };
   const [retroTradeId, setRetroTradeId] = useState<number | null>(null);
 
   // Quick Trade state -- a free-text "trade any FMP-quotable symbol" entry
@@ -64,15 +368,16 @@ export function PaperBroker() {
   const [quickTradeError, setQuickTradeError] = useState<string | null>(null);
   const [quickTradeLoading, setQuickTradeLoading] = useState(false);
 
-  const resetMutation = useMutation((cash: number) => api.resetPaperBroker(cash));
-
   const handleReset = async () => {
-    await resetMutation.run(resetCash);
-    if (!resetMutation.error) {
-      setShowResetModal(false);
+    if (!resetCashValid || resetCash == null) return;
+    // run() resolves undefined when the request failed (the error is on the hook); a stale
+    // `resetMutation.error` read after the await would still be the previous render's value.
+    const result = await resetMutation.run(resetCash);
+    if (result !== undefined) {
+      closeResetModal();
       account.reload();
       portfolio.reload();
-      orders.reload();
+      setDataVersion((v) => v + 1);
     }
   };
 
@@ -87,6 +392,12 @@ export function PaperBroker() {
       : searchParams.get("quickTradeSymbol")
         ? "trade"
         : "portfolio");
+  const [ordersSeen, setOrdersSeen] = useState(false);
+  const [closedSeen, setClosedSeen] = useState(false);
+  useEffect(() => {
+    if (view === "orders") setOrdersSeen(true);
+    if (view === "closed") setClosedSeen(true);
+  }, [view]);
   const setView = (v: PaperView) => {
     const next = new URLSearchParams(searchParams);
     next.set("view", v);
@@ -164,7 +475,7 @@ export function PaperBroker() {
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", width: "100%", overflow: "hidden" }}>
       <div style={{
-        padding: "16px 24px",
+        padding: "10px 16px",
         borderBottom: `1px solid ${theme.border}`,
         display: "flex",
         justifyContent: "space-between",
@@ -172,14 +483,14 @@ export function PaperBroker() {
         flexShrink: 0
       }}>
         <div>
-          <h1 style={{ margin: 0, fontSize: 24, fontWeight: 600 }}>Paper Broker</h1>
+          <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>Paper Broker</h1>
           <div style={{ fontSize: 12, color: theme.textSecondary, marginTop: 2 }}>
             Simulated execution against real market quotes
           </div>
         </div>
         <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
           <button
-            onClick={() => setShowResetModal(true)}
+            onClick={openResetModal}
             style={{
               padding: "8px 14px",
               background: theme.surface,
@@ -197,8 +508,8 @@ export function PaperBroker() {
       </div>
 
 
-      <div style={{ flex: 1, overflowY: "auto", padding: 24, display: "flex", flexDirection: "column", gap: 24 }}>
-        <TabGuide tabKey="paper-broker" />
+      <div style={{ flex: 1, overflowY: "auto", padding: "12px 16px 24px", display: "flex", flexDirection: "column", gap: 12 }}>
+        <PaperSessionIndicator />
 
         {account.loading && !account.data && (
           <CoreSectionLoading label="Loading account summary..." />
@@ -207,19 +518,33 @@ export function PaperBroker() {
           <CoreSectionError label="Failed to load account summary" error={account.error} />
         )}
         {account.data && (
-          <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }} data-testid="paper-account-strip">
-            <div style={{ flex: "1 1 160px", padding: 16, background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}` }}>
-              <div style={{ color: theme.textSecondary, fontSize: 13, marginBottom: 4 }}>Equity</div>
-              <div style={{ fontSize: 24, fontWeight: 600 }}>${account.data.equity.toLocaleString("en-US", { minimumFractionDigits: 2 })}</div>
+          <div
+            data-testid="paper-account-strip"
+            style={{ padding: "10px 16px", background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}` }}
+          >
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "8px 28px", alignItems: "baseline" }}>
+              {([
+                { label: "Equity", value: account.data.equity, id: "equity" },
+                { label: "Cash", value: account.data.cash, id: "cash" },
+                { label: "Buying Power", value: account.data.buying_power, id: "buying-power" },
+              ] as const).map((m) => (
+                <div key={m.id} style={{ display: "flex", flexDirection: "column", minWidth: 0 }} data-testid={`paper-account-${m.id}`}>
+                  <span style={{ color: theme.textSecondary, fontSize: 12 }}>{m.label}</span>
+                  {/* null = the backend could not value it: "—", never $0.00 */}
+                  <span style={{ fontSize: 20, fontWeight: 600 }}>{fmtUsd(m.value)}</span>
+                </div>
+              ))}
             </div>
-            <div style={{ flex: "1 1 160px", padding: 16, background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}` }}>
-              <div style={{ color: theme.textSecondary, fontSize: 13, marginBottom: 4 }}>Cash</div>
-              <div style={{ fontSize: 24, fontWeight: 600 }}>${account.data.cash.toLocaleString("en-US", { minimumFractionDigits: 2 })}</div>
-            </div>
-            <div style={{ flex: "1 1 160px", padding: 16, background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}` }}>
-              <div style={{ color: theme.textSecondary, fontSize: 13, marginBottom: 4 }}>Buying Power</div>
-              <div style={{ fontSize: 24, fontWeight: 600 }}>${account.data.buying_power.toLocaleString("en-US", { minimumFractionDigits: 2 })}</div>
-            </div>
+            {account.data.unpriced_symbols && account.data.unpriced_symbols.length > 0 && (
+              <div data-testid="paper-account-unpriced" style={{ fontSize: 12, color: theme.caution, marginTop: 4 }}>
+                Equity partly at cost: {account.data.unpriced_symbols.join(", ")}
+              </div>
+            )}
+            {account.data.error && (
+              <div data-testid="paper-account-error" role="alert" style={{ fontSize: 12, color: theme.caution, marginTop: 4 }}>
+                &#9888; {account.data.error}
+              </div>
+            )}
           </div>
         )}
 
@@ -248,6 +573,8 @@ export function PaperBroker() {
             </button>
           ))}
         </div>
+
+        <TabGuide tabKey="paper-broker" />
 
         {view === "trade" && (
           <div role="tabpanel">
@@ -316,7 +643,7 @@ export function PaperBroker() {
                   setQuickTradeQuote(null);
                   account.reload();
                   portfolio.reload();
-                  orders.reload();
+                  setDataVersion((v) => v + 1);
                 }}
               />
             </>
@@ -361,165 +688,25 @@ export function PaperBroker() {
           </div>
         )}
 
-        {view === "orders" && (
-        <div>
-
-          <h2 style={{ fontSize: 18, fontWeight: 600, marginBottom: 4 }}>Orders (Last 100)</h2>
-          <p style={{ fontSize: 12, color: theme.textMuted, margin: "0 0 12px" }} data-testid="paper-session-note">
-            Session is read from each order&apos;s own time with the NYSE calendar: pre-market 04:00-09:30 ET,
-            after-hours the 4 hours after the close. &quot;unavailable&quot; means it can&apos;t be told.
-          </p>
-          <div style={{ background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}`, overflowX: "auto" }}>
-            <table style={{ width: "100%", borderCollapse: "collapse", textAlign: "left" }}>
-              <thead>
-                <tr style={{ borderBottom: `1px solid ${theme.border}` }}>
-                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Date</th>
-                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Session</th>
-                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Symbol</th>
-                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Strategy</th>
-                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Side</th>
-                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600, textAlign: "right" }}>Qty</th>
-                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600, textAlign: "right" }}>Price</th>
-                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Status</th>
-                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600, textAlign: "right" }}>Filled</th>
-                </tr>
-              </thead>
-              <tbody>
-                {orders.loading && !orders.data && (
-                  <tr>
-                    <td colSpan={9} style={{ padding: 24, textAlign: "center", color: theme.textSecondary }}>Loading orders...</td>
-                  </tr>
-                )}
-                {orders.error && !orders.data && (
-                  <tr>
-                    <td colSpan={9} style={{ padding: 24, textAlign: "center", color: theme.decline }}>Failed to load orders: {orders.error}</td>
-                  </tr>
-                )}
-                {orders.data?.length === 0 && (
-                  <tr>
-                    <td colSpan={9} style={{ padding: 24, textAlign: "center", color: theme.textSecondary }}>No recent orders</td>
-                  </tr>
-                )}
-                {orders.data?.map(o => (
-                  <tr key={o.order_id} style={{ borderBottom: `1px solid ${theme.border}` }}>
-                    <td style={{ padding: "12px 16px", whiteSpace: "nowrap" }}>{new Date(o.created_at).toLocaleString()}</td>
-                    <td style={{ padding: "12px 16px" }}>
-                      <SessionBadge session={o.session} testId={`paper-order-session-${o.order_id}`} />
-                    </td>
-                    <td style={{ padding: "12px 16px", fontWeight: 500 }}>{o.symbol}</td>
-                    <td style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 13 }}>{o.strategy_id ?? "—"}</td>
-                    <td style={{ padding: "12px 16px", color: o.side === "BUY" ? theme.growth : theme.decline }}>{o.side}</td>
-                    <td style={{ padding: "12px 16px", textAlign: "right" }}>{o.qty}</td>
-                    {/* price is null for an unfilled/rejected order -- "—", never "$0.00" */}
-                    <td style={{ padding: "12px 16px", textAlign: "right" }} data-testid={`paper-order-price-${o.order_id}`}>{fmtUsd(o.price)}</td>
-                    <td style={{ padding: "12px 16px" }}>{o.status}</td>
-                    <td style={{ padding: "12px 16px", textAlign: "right" }}>
-                      {o.filled_qty} {o.filled_avg_price != null ? ` @ $${o.filled_avg_price.toFixed(2)}` : ""}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+        {/* Orders / Closed trades load the first time their tab opens and then stay mounted
+            (hidden); each refetches in the background when its tab is shown again (rows stay on
+            screen) and never while hidden. */}
+        {(view === "orders" || ordersSeen) && (
+          <div style={{ display: view === "orders" ? "block" : "none" }} data-testid="paper-orders-section">
+            <OrdersSection dataVersion={dataVersion} active={view === "orders"} />
           </div>
-        </div>
-
         )}
 
-        {view === "closed" && (
-        <div>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
-            <h2 style={{ fontSize: 18, fontWeight: 600, margin: 0 }}>Closed Trades</h2>
-            <Link
-              to="/retrospective"
-              style={{
-                fontSize: 13,
-                color: "#818cf8",
-                textDecoration: "none",
-                fontWeight: 600,
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 4,
-              }}
-            >
-              View Retrospective Journal &rarr;
-            </Link>
+        {(view === "closed" || closedSeen) && (
+          <div style={{ display: view === "closed" ? "block" : "none" }} data-testid="paper-closed-section">
+            <ClosedTradesSection dataVersion={dataVersion} active={view === "closed"} onAutopsy={setRetroTradeId} />
           </div>
-          <div style={{ background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}`, overflowX: "auto" }}>
-            <table style={{ width: "100%", borderCollapse: "collapse", textAlign: "left" }}>
-              <thead>
-                <tr style={{ borderBottom: `1px solid ${theme.border}` }}>
-                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Exit Time</th>
-                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Session (entry → exit)</th>
-                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Symbol</th>
-                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Strategy</th>
-                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Side</th>
-                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600, textAlign: "right" }}>Qty</th>
-                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600, textAlign: "right" }}>Entry Price</th>
-                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600, textAlign: "right" }}>Exit Price</th>
-                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600, textAlign: "right" }}>Realized P&L</th>
-                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600, textAlign: "right" }}>Realized P&L %</th>
-                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Close Reason</th>
-                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600, textAlign: "center" }}>Autopsy</th>
-                </tr>
-              </thead>
-              <tbody>
-                {closedTrades.loading && !closedTrades.data && (
-                  <tr>
-                    <td colSpan={12} style={{ padding: 24, textAlign: "center", color: theme.textSecondary }}>Loading closed trades...</td>
-                  </tr>
-                )}
-                {closedTrades.error && !closedTrades.data && (
-                  <tr>
-                    <td colSpan={12} style={{ padding: 24, textAlign: "center", color: theme.decline }}>Failed to load closed trades: {closedTrades.error}</td>
-                  </tr>
-                )}
-                {closedTrades.data?.length === 0 && (
-                  <tr>
-                    <td colSpan={12} style={{ padding: 24, textAlign: "center", color: theme.textSecondary }}>No closed trades</td>
-                  </tr>
-                )}
-                {closedTrades.data?.map(t => (
-                  <tr key={t.trade_id} style={{ borderBottom: `1px solid ${theme.border}` }}>
-                    <td style={{ padding: "12px 16px", whiteSpace: "nowrap" }}>{new Date(t.exit_ts).toLocaleString()}</td>
-                    <td style={{ padding: "12px 16px", whiteSpace: "nowrap" }} data-testid={`paper-trade-sessions-${t.trade_id}`}>
-                      <SessionBadge session={t.entry_session} /> <span style={{ color: theme.textMuted }}>→</span>{" "}
-                      <SessionBadge session={t.exit_session} />
-                    </td>
-                    <td style={{ padding: "12px 16px", fontWeight: 500 }}>{t.symbol}</td>
-                    <td style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 13 }}>{t.strategy_id ?? "—"}</td>
-                    <td style={{ padding: "12px 16px", color: t.side === "BUY" ? theme.growth : theme.decline }}>{t.side}</td>
-                    <td style={{ padding: "12px 16px", textAlign: "right" }}>{t.qty}</td>
-                    <td style={{ padding: "12px 16px", textAlign: "right" }}>${t.entry_price.toFixed(2)}</td>
-                    <td style={{ padding: "12px 16px", textAlign: "right" }}>${t.exit_price.toFixed(2)}</td>
-                    <td style={{ padding: "12px 16px", textAlign: "right", color: t.realized_pnl >= 0 ? theme.growth : theme.decline }}>
-                      ${t.realized_pnl.toFixed(2)}
-                    </td>
-                    <td style={{ padding: "12px 16px", textAlign: "right", color: (t.realized_pnl_pct ?? 0) >= 0 ? theme.growth : theme.decline }}>
-                      {t.realized_pnl_pct != null ? `${(t.realized_pnl_pct * 100).toFixed(2)}%` : "—"}
-                    </td>
-                    <td style={{ padding: "12px 16px", color: theme.textSecondary }}>{t.close_reason}</td>
-                    <td style={{ padding: "12px 16px", textAlign: "center" }}>
-                      <button
-                        type="button"
-                        className="btn btn-neutral"
-                        onClick={() => setRetroTradeId(t.trade_id)}
-                        style={{ padding: "4px 8px", fontSize: 11 }}
-                      >
-                        Autopsy &rarr;
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
         )}
       </div>
 
 
       {showResetModal && (
-        <Modal ariaLabel="Reset Paper Broker" onClose={() => setShowResetModal(false)}>
+        <Modal ariaLabel="Reset Paper Broker" onClose={closeResetModal}>
           <div style={{ padding: 24 }}>
             <h2 style={{ margin: "0 0 16px 0" }}>Reset Paper Broker</h2>
             <p style={{ margin: "0 0 16px 0", color: theme.textSecondary, lineHeight: 1.5 }}>
@@ -529,8 +716,11 @@ export function PaperBroker() {
               <label style={{ display: "block", marginBottom: 8, fontSize: 14, fontWeight: 500 }}>Starting Cash</label>
               <input 
                 type="number" 
-                value={resetCash} 
-                onChange={e => setResetCash(Number(e.target.value))}
+                value={resetCashText}
+                aria-label="Starting cash"
+                disabled={resetCashLoading}
+                placeholder={resetCashLoading ? "Loading…" : liveStartingCash == null ? "Enter starting cash" : undefined}
+                onChange={e => setResetCashInput(e.target.value)}
                 style={{
                   width: "100%",
                   padding: "8px 12px",
@@ -548,7 +738,7 @@ export function PaperBroker() {
             )}
             <div style={{ display: "flex", gap: 12, justifyContent: "flex-end" }}>
               <button 
-                onClick={() => setShowResetModal(false)}
+                onClick={closeResetModal}
                 style={{
                   padding: "8px 16px",
                   background: "transparent",
@@ -562,14 +752,14 @@ export function PaperBroker() {
               </button>
               <button 
                 onClick={handleReset}
-                disabled={resetMutation.pending}
+                disabled={resetMutation.pending || !resetCashValid}
                 style={{
                   padding: "8px 16px",
                   background: theme.decline,
                   border: "none",
                   color: "#fff",
                   borderRadius: 4,
-                  cursor: resetMutation.pending ? "not-allowed" : "pointer",
+                  cursor: resetMutation.pending || !resetCashValid ? "not-allowed" : "pointer",
                   fontWeight: 500
                 }}
               >

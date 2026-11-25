@@ -37,6 +37,21 @@ bearer_scheme = HTTPBearer(auto_error=False)
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
 
+def tokens_match(presented: Optional[str], expected: str) -> bool:
+    """Constant-time token comparison that never raises.
+
+    ``hmac.compare_digest`` on two ``str`` raises ``TypeError`` when either
+    holds a non-ASCII character, so a ``Bearer \u00e9`` header (Starlette decodes
+    headers as latin-1) or a ``?token=`` with an accented character turned an
+    auth rejection into an unhandled 500. Comparing the UTF-8 bytes keeps the
+    constant-time property and rejects such a token like any other mismatch
+    (docs/known_issues/api_auth_non_ascii_token_500_2026_11.md)."""
+    return hmac.compare_digest(
+        (presented or "").encode("utf-8", "surrogatepass"),
+        (expected or "").encode("utf-8", "surrogatepass"),
+    )
+
+
 def is_loopback_host(host: Optional[str]) -> bool:
     """True if *host* is a loopback address, or ``None`` (some ASGI
     transports don't expose a client address at all — treated as loopback so
@@ -83,7 +98,7 @@ def require_read_token(
             )
         return
     presented = credentials.credentials if credentials else ""
-    if not hmac.compare_digest(presented, token):
+    if not tokens_match(presented, token):
         raise HTTPException(status_code=401, detail="Invalid or missing bearer token")
 
 
@@ -111,7 +126,7 @@ def require_stream_token(
             )
         return
     presented = (credentials.credentials if credentials else "") or (token or "")
-    if not hmac.compare_digest(presented, st_token):
+    if not tokens_match(presented, st_token):
         raise HTTPException(status_code=401, detail="Invalid or missing bearer token")
 
 
@@ -133,7 +148,7 @@ def require_write_token(
             detail="Write endpoint disabled: STATE_API_TOKEN not configured.",
         )
     presented = credentials.credentials if credentials else ""
-    if not hmac.compare_digest(presented, token):
+    if not tokens_match(presented, token):
         raise HTTPException(status_code=401, detail="Invalid or missing bearer token")
 
 
@@ -151,7 +166,7 @@ def make_command_token_guard(token_setting_name: str, disabled_detail: str):
         if not token:
             raise HTTPException(status_code=403, detail=disabled_detail)
         presented = credentials.credentials if credentials else ""
-        if not hmac.compare_digest(presented, token):
+        if not tokens_match(presented, token):
             raise HTTPException(status_code=401, detail="Invalid or missing bearer token")
 
     _guard.__name__ = f"require_{token_setting_name.lower()}_guard"

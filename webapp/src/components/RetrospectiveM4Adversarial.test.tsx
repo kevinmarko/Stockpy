@@ -409,8 +409,13 @@ describe("Milestone 4 Adversarial UI State Testing (WP-H)", () => {
           holding_period_days: null,
           close_reason: "unknown",
           leg_group_id: null,
+          // Legacy trade: no session recorded (unknown, never "regular").
           entry_session: null,
-          exit_session: "regular",
+          entry_session_source: null,
+          entry_ext_quote: null,
+          exit_session: null,
+          exit_session_source: null,
+          exit_ext_quote: null,
         },
       ];
 

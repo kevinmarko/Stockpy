@@ -677,6 +677,10 @@ def test_thresholds_shape_and_live_values(monkeypatch):
         "forecast_gate_min_improvement", "forecast_gate_min_obs",
         "dynamic_weights_min_multiplier", "dynamic_weights_ic_horizon_days",
         "dynamic_weights_ic_window_days",
+        "paper_ext_max_spread_bps", "paper_ext_limit_buffer_bps", "paper_ext_max_quote_age_seconds",
+        "paper_ext_exit_limit_buffer_bps",
+        "fmp_paper_starting_cash", "forward_test_sleeve_cash", "module_sleeve_cash",
+        "rule_arm_sleeve_cash",
     }
     assert body["pbo_max"] == PBO_MAX
     assert body["dsr_min"] == DSR_MIN
@@ -696,9 +700,27 @@ def test_thresholds_shape_and_live_values(monkeypatch):
         ("dynamic_weights_min_multiplier", "DYNAMIC_SIGNAL_WEIGHTS_MIN_MULTIPLIER"),
         ("dynamic_weights_ic_horizon_days", "DYNAMIC_SIGNAL_WEIGHTS_IC_HORIZON_DAYS"),
         ("dynamic_weights_ic_window_days", "DYNAMIC_SIGNAL_WEIGHTS_IC_WINDOW_DAYS"),
+        # Extended-hours paper fills + paper account / sleeve budgets (live, never literals).
+        ("paper_ext_max_spread_bps", "PAPER_EXT_MAX_SPREAD_BPS"),
+        ("paper_ext_limit_buffer_bps", "PAPER_EXT_LIMIT_BUFFER_BPS"),
+        ("paper_ext_max_quote_age_seconds", "PAPER_EXT_MAX_QUOTE_AGE_SECONDS"),
+        ("paper_ext_exit_limit_buffer_bps", "PAPER_EXT_EXIT_LIMIT_BUFFER_BPS"),
+        ("fmp_paper_starting_cash", "FMP_PAPER_STARTING_CASH"),
+        ("forward_test_sleeve_cash", "FORWARD_TEST_SLEEVE_CASH"),
+        ("module_sleeve_cash", "MODULE_SLEEVE_CASH"),
+        ("rule_arm_sleeve_cash", "RULE_ARM_SLEEVE_CASH"),
     ):
         live = getattr(settings, field, None)
         assert body[key] == (float(live) if isinstance(live, (int, float)) else None)
+
+
+def test_thresholds_paper_values_follow_live_settings_and_null_non_finite(monkeypatch):
+    monkeypatch.setattr(settings, "STATE_API_TOKEN", "", raising=False)
+    monkeypatch.setattr(settings, "MODULE_SLEEVE_CASH", 4321.0, raising=False)
+    monkeypatch.setattr(settings, "PAPER_EXT_MAX_SPREAD_BPS", float("nan"), raising=False)
+    body = client.get("/thresholds").json()
+    assert body["module_sleeve_cash"] == 4321.0
+    assert body["paper_ext_max_spread_bps"] is None  # NaN is unavailable, never a number
 
 
 def test_thresholds_never_depends_on_snapshot(tmp_path, monkeypatch):
@@ -5406,8 +5428,15 @@ class TestPromptsPinWrite:
 
     def setup_method(self):
         _reset_prompt_registry_singleton()
+        # The pin merge base is the .env value (api/pilots_api.py
+        # _current_prompt_pins); never read the operator's real .env here.
+        self._env_read = mock.patch.object(
+            pilots_api.env_io, "get_value", return_value=""
+        )
+        self._env_read.start()
 
     def teardown_method(self):
+        self._env_read.stop()
         _reset_prompt_registry_singleton()
 
     def test_fails_closed_when_prompt_registry_writes_disabled(self):

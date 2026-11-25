@@ -840,6 +840,109 @@ class TestDispatchLedgerLock:
             _os.unlink(lock_path)
 
 
+
+def _dead_pid() -> int:
+    """PID of a process that has already exited (and been reaped)."""
+    import subprocess
+    import sys as _sys
+
+    proc = subprocess.Popen([_sys.executable, "-c", "pass"])
+    proc.wait(timeout=60)
+    return proc.pid
+
+
+class TestDispatchLockStaleRecovery:
+    """Bug sweep 2026-11 (data layer, P8): the O_CREAT|O_EXCL lock had no
+    stale-lock recovery, so a process killed while holding it blocked every
+    later dispatch (JulesUnavailable after 10 s) until the file was deleted by
+    hand. docs/known_issues/data_sweep_paper_rag_jules_2026_11.md"""
+
+    @pytest.fixture
+    def fast_lock(self, monkeypatch):
+        import data.jules_client as jc
+
+        monkeypatch.setattr(jc, "_LOCK_ACQUIRE_TIMEOUT_SECONDS", 0.3)
+        monkeypatch.setattr(jc, "_LOCK_POLL_INTERVAL_SECONDS", 0.02)
+        return jc
+
+    def _dispatch(self):
+        token = _approve("do the thing", "sources/github/acme/widgets", "main", "Title")
+        with patch(
+            "data.jules_client.requests.get", return_value=_resp(200, SOURCES_PAYLOAD)
+        ), patch(
+            "data.jules_client.requests.post", return_value=_resp(200, SESSION_PAYLOAD)
+        ) as post:
+            result = dispatch_session(
+                "do the thing", "sources/github/acme/widgets", "main", "Title",
+                confirm=True, approval_token=token,
+            )
+        return result, post
+
+    def test_lock_left_by_a_dead_process_is_recovered(self, isolated_output_dir, fast_lock):
+        lock_path = isolated_output_dir / "jules_dispatched.jsonl.lock"
+        lock_path.write_text(f"{_dead_pid()} {time.time()}\n")
+        result, post = self._dispatch()
+        assert result == SESSION_PAYLOAD
+        post.assert_called_once()
+        assert not lock_path.exists()
+
+    def test_lock_older_than_the_stale_bound_is_recovered(self, isolated_output_dir, fast_lock):
+        lock_path = isolated_output_dir / "jules_dispatched.jsonl.lock"
+        old = time.time() - fast_lock._lock_stale_after_seconds() - 5.0
+        lock_path.write_text(f"{os.getpid()} {old}\n")  # live pid, but far too old
+        os.utime(lock_path, (old, old))
+        result, post = self._dispatch()
+        assert result == SESSION_PAYLOAD
+        post.assert_called_once()
+
+    def test_fresh_lock_of_a_live_process_still_blocks(self, isolated_output_dir, fast_lock):
+        token = _approve("do the thing", "sources/github/acme/widgets", "main", "Title")
+        lock_path = isolated_output_dir / "jules_dispatched.jsonl.lock"
+        lock_path.write_text(f"{os.getpid()} {time.time()}\n")
+        with patch(
+            "data.jules_client.requests.get", return_value=_resp(200, SOURCES_PAYLOAD)
+        ), patch("data.jules_client.requests.post") as post:
+            with pytest.raises(JulesUnavailable, match="Timed out waiting"):
+                dispatch_session(
+                    "do the thing", "sources/github/acme/widgets", "main", "Title",
+                    confirm=True, approval_token=token,
+                )
+        post.assert_not_called()
+        assert lock_path.exists()
+
+    def test_acquired_lock_records_pid_and_timestamp(self, isolated_output_dir, fast_lock):
+        lock_path = isolated_output_dir / "jules_dispatched.jsonl.lock"
+        with fast_lock._dispatch_lock():
+            pid_s, ts_s = lock_path.read_text().split()
+        assert int(pid_s) == os.getpid()
+        assert abs(float(ts_s) - time.time()) < 60
+        assert not lock_path.exists()
+
+    def test_break_is_serialised_by_the_break_lock(self, isolated_output_dir, fast_lock):
+        """Two processes must never both "break" and both acquire: a breaker
+        only removes the lock while it holds the separate break lock and after
+        re-checking staleness under it. With the break lock held elsewhere,
+        nothing is removed."""
+        lock_path = isolated_output_dir / "jules_dispatched.jsonl.lock"
+        lock_path.write_text(f"{_dead_pid()} {time.time()}\n")
+        break_path = fast_lock._break_lock_path(lock_path)
+        break_path.write_text(f"{os.getpid()} {time.time()}\n")
+        assert fast_lock._try_break_stale_lock(lock_path) is False
+        assert lock_path.exists()
+        break_path.unlink()
+        assert fast_lock._try_break_stale_lock(lock_path) is True
+        assert not lock_path.exists()
+        assert not break_path.exists()
+
+    def test_break_rechecks_the_lock_it_removes(self, isolated_output_dir, fast_lock):
+        """A lock that was replaced by a live holder's fresh lock is not stale
+        any more and must not be removed."""
+        lock_path = isolated_output_dir / "jules_dispatched.jsonl.lock"
+        lock_path.write_text(f"{os.getpid()} {time.time()}\n")
+        assert fast_lock._try_break_stale_lock(lock_path) is False
+        assert lock_path.exists()
+
+
 class TestRequestDispatchApproval:
     """Phase 1: request_dispatch_approval() returns a usable token/hash/
     expiry, and a matching dispatch_session() call succeeds."""

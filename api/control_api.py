@@ -796,12 +796,17 @@ def stream_job_logs(
     def _read_lines_chunked(path, offset, max_lines=1000):
         with open(path, "r", encoding="utf-8", errors="replace") as f:
             f.seek(offset)
+            # Each line carries its own END offset: the SSE ``id`` is where a
+            # Last-Event-ID reconnect resumes, so it must point just past the
+            # line it labels. (Every line used to carry the chunk's START
+            # offset, so a reconnect replayed the whole last chunk, up to
+            # 1000 lines: docs/known_issues/control_api_sse_resume_replays_chunk_2026_11.md.)
             lines = []
             for _ in range(max_lines):
                 line = f.readline()
                 if not line:
                     break
-                lines.append(line)
+                lines.append((line, f.tell()))
             return lines, f.tell()
 
     def _check_size(path):
@@ -845,9 +850,9 @@ def stream_job_logs(
             if size > current_offset:
                 lines, new_offset = await asyncio.to_thread(_read_lines_chunked, log_path, current_offset)
                 if lines:
-                    for line in lines:
+                    for line, line_end in lines:
                         scrubbed = redact_line(line.rstrip("\n"))
-                        yield f"id: {current_offset}\ndata: {scrubbed}\n\n"
+                        yield f"id: {line_end}\ndata: {scrubbed}\n\n"
                     current_offset = new_offset
                     sent_any = True
 
