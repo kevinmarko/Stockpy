@@ -7,14 +7,12 @@ Provides production modules for:
 2. ASVICalculator: Calculates Abnormal Search Volume Index (ASVI) per Da, Engelberg & Gao (2011),
    isolating attention shocks via a strictly causal, no-lookahead rolling log-median filter:
        ASVI_t = ln(SVI_t) - ln(Median(SVI_{t-k ... t-1}))
-3. FMPDataLoader: Ingests/formats historical daily OHLCV bars and computes technical indicators
-   (EMA, MACD, RSI) for econometric and deep learning sequence input tensors.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, List, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
@@ -220,82 +218,3 @@ class ASVICalculator:
         # Compute final ASVI
         asvi = ln_svi - ln_median
         return asvi
-
-
-class FMPDataLoader:
-    """Simulates or interfaces with Financial Modeling Prep (FMP) API to load historical daily OHLCV
-    bars and compute key technical indicators (EMA, RSI, MACD) required for sequence input tensors.
-    """
-
-    def __init__(self, api_key: Optional[str] = None):
-        self.api_key = api_key or "demo"
-
-    def fetch_historical_ohlcv(
-        self,
-        symbol: str,
-        start_date: str,
-        end_date: str,
-        seed: int = 42,
-    ) -> pd.DataFrame:
-        """Fetches or generates standardized daily OHLCV bars.
-        In offline / testing mode, generates a realistic geometric Brownian motion price walk.
-        """
-        # Generate trading dates
-        date_range = pd.date_range(start=start_date, end=end_date, freq="B")
-        n_days = len(date_range)
-        if n_days == 0:
-            return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
-
-        rng = np.random.default_rng(seed)
-        price_changes = rng.normal(loc=0.0005, scale=0.015, size=n_days)
-        initial_price = 100.0
-        close_prices = initial_price * np.exp(np.cumsum(price_changes))
-
-        high_prices = close_prices * (1 + np.abs(rng.normal(0, 0.005, n_days)))
-        low_prices = close_prices * (1 - np.abs(rng.normal(0, 0.005, n_days)))
-        open_prices = np.roll(close_prices, 1)
-        open_prices[0] = initial_price
-        volumes = rng.integers(1000000, 5000000, size=n_days).astype(float)
-
-        df = pd.DataFrame(
-            {
-                "open": open_prices,
-                "high": high_prices,
-                "low": low_prices,
-                "close": close_prices,
-                "volume": volumes,
-            },
-            index=date_range,
-        )
-
-        df.index.name = "date"
-        return df
-
-    @staticmethod
-    def compute_technical_indicators(df: pd.DataFrame) -> pd.DataFrame:
-        """Computes fast and slow Exponential Moving Averages (EMA), Relative Strength Index (RSI),
-        and Moving Average Convergence Divergence (MACD) on the OHLCV dataframe.
-        """
-        if df.empty or "close" not in df.columns:
-            return df.copy()
-
-        out = df.copy()
-
-        # 1. EMAs
-        out["ema_12"] = out["close"].ewm(span=12, adjust=False).mean()
-        out["ema_26"] = out["close"].ewm(span=26, adjust=False).mean()
-
-        # 2. MACD
-        out["macd"] = out["ema_12"] - out["ema_26"]
-        out["macd_signal"] = out["macd"].ewm(span=9, adjust=False).mean()
-        out["macd_hist"] = out["macd"] - out["macd_signal"]
-
-        # 3. RSI (14-day)
-        delta = out["close"].diff()
-        gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
-        loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
-        rs = gain / (loss + 1e-9)
-        out["rsi_14"] = 100.0 - (100.0 / (1.0 + rs))
-        out["rsi_14"] = out["rsi_14"].fillna(50.0)
-
-        return out
