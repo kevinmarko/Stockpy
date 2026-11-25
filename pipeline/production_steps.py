@@ -41,7 +41,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import numpy as np
 import pandas as pd
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from pipeline.base import PipelineStep
 from pipeline.context import RunContext
@@ -2423,7 +2423,10 @@ def _apply_google_trends_asvi(dashboard_df: pd.DataFrame, *, now: Optional[datet
         dashboard_df['Google_Trends_ASVI'] = float('nan')
 
 
-def _apply_sector_selection(dashboard_df: pd.DataFrame) -> None:
+def _apply_sector_selection(
+    dashboard_df: pd.DataFrame,
+    may_persist: Optional[Callable[[], bool]] = None,
+) -> None:
     """Compute and durably persist each tracked symbol's semantic Related
     Sector Selection ranking (``sector_selection_engine.run_sector_selection``)
     so the webapp's Sector Selection screen (``GET /sector/selection``,
@@ -2456,12 +2459,20 @@ def _apply_sector_selection(dashboard_df: pd.DataFrame) -> None:
     module's own plain ``logger`` rather than the ``telemetry`` proxy (whose
     ``__getattr__`` lazily imports ``main_orchestrator`` on first attribute
     access, defeating the light import footprint).
+
+    ``may_persist`` is the write-time gate (``StrategyEvalStep`` passes
+    ``lambda: should_persist(ctx)``): checked before any work starts and again
+    right before each ``record_correlations`` write, because the cycle can be
+    abandoned while the SBERT ranking runs. ``None`` keeps the old behaviour.
     """
     if not settings.SECTOR_SELECTION_ENABLED:
         return
     if dashboard_df is None or dashboard_df.empty or 'Symbol' not in dashboard_df.columns:
         return
     try:
+        if may_persist is not None and not may_persist():
+            # The ranking is only computed to be persisted; nothing to do.
+            return
         from sector_selection_engine import run_sector_selection, _build_correlation_store
         from data.historical_store import HistoricalStore
 
@@ -2483,7 +2494,9 @@ def _apply_sector_selection(dashboard_df: pd.DataFrame) -> None:
         if not stale_targets:
             return
 
-        run_sector_selection(stale_targets, correlation_store=correlation_store)
+        run_sector_selection(
+            stale_targets, correlation_store=correlation_store, may_persist=may_persist,
+        )
     except Exception as exc:
         logger.warning("Sector Selection computation failed (non-fatal): %s", exc)
 
@@ -3020,14 +3033,25 @@ def _apply_fmp_insider(dashboard_df: pd.DataFrame, deadline: Optional[float] = N
                     due = True
 
             if due:
-                fetched_rows = fetch_insider_stats(sym)
+                fetched_rows = fetch_insider_stats(sym, strict=True)
                 if fetched_rows:
                     store.upsert_insider_stats(fetched_rows)
-                else:
-                    # Persist a no-data sentinel so the cadence gate
-                    # evaluates as fresh on subsequent cycles — prevents
-                    # endlessly re-fetching symbols with no insider data.
+                elif fetched_rows is not None:
+                    # FMP answered and lists no insider quarters: persist the
+                    # no-data sentinel so the cadence gate evaluates as fresh
+                    # on subsequent cycles -- prevents endlessly re-fetching
+                    # symbols with no insider data.
                     store.mark_insider_fetched(sym)
+                else:
+                    # The fetch FAILED (None: an outage, a 429, a rejected
+                    # key, an unreadable payload). Stamp nothing: a stamp
+                    # would claim "checked" for an unchecked symbol and
+                    # suppress retries for FMP_INSIDER_REFRESH_DAYS. Archived
+                    # rows are still read back below; the next cycle retries.
+                    logger.info(
+                        "FMP insider feed: fetch failed for %s; not stamped "
+                        "fetched (retried next cycle).", sym,
+                    )
 
             # ── Read back the FULL archive and apply the minimum-lag filter
             # ourselves -- get_insider_stats() deliberately does not, so the
@@ -3661,7 +3685,7 @@ class StrategyEvalStep(PipelineStep):
         # settings.SECTOR_SELECTION_ENABLED is False (the default). See
         # _apply_sector_selection's own docstring for the daily-refresh gate
         # that keeps this from inserting duplicate rows under --interval.
-        _apply_sector_selection(ctx.dashboard_df)
+        _apply_sector_selection(ctx.dashboard_df, may_persist=lambda: should_persist(ctx))
 
         # Financial Modeling Prep diagnostic feeds -- eight columns across
         # four independently-gated feeds (analyst / earnings / insider /
