@@ -388,7 +388,8 @@ class TestRunOrder:
 
 class TestWorkers:
     @pytest.mark.parametrize("cpus,gib,expected", [
-        (10, 8.0, 6),    # memory-bound: 8 / 1.25
+        (10, 8.0, 4),    # memory-bound: (8 - 3 reserve) / 1.25
+        (10, 3.0, 1),    # everything inside the reserve: still one worker
         (10, 64.0, 8),   # capped
         (4, 64.0, 3),    # one core left free
         (10, 0.5, 1),    # never zero

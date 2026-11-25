@@ -342,7 +342,11 @@ export function Portfolio() {
               <Tile 
                 label="Avg return" 
                 value={fmtPct(realized.data.summary.avg_return_pct, 1, { signed: true })}
-                tone={(realized.data.summary.avg_return_pct ?? 0) >= 0 ? "pos" : "neg"}
+                tone={
+                  realized.data.summary.avg_return_pct == null
+                    ? undefined
+                    : realized.data.summary.avg_return_pct >= 0 ? "pos" : "neg"
+                }
               />
               <Tile 
                 label="Avg win" 
@@ -378,7 +382,7 @@ export function Portfolio() {
                         className="num"
                         style={{
                           fontWeight: 700,
-                          color: (t.realized_pnl ?? 0) >= 0 ? theme.growth : theme.decline,
+                          color: t.realized_pnl == null ? theme.textMuted : t.realized_pnl >= 0 ? theme.growth : theme.decline,
                         }}
                       >
                         {fmtSignedUsd(t.realized_pnl)}
@@ -405,14 +409,16 @@ export function Portfolio() {
             // An unpriced holding (no Robinhood price) arrives with null
             // market_value / unrealized_pl -- "—", never $0 or a -100% loss.
             const plUnknown = pos.unrealized_pl == null;
-            const isPositive = (pos.unrealized_pl ?? 0) >= 0;
-            const bgColor = isPositive ? "rgba(16, 185, 129, 0.05)" : "rgba(239, 68, 68, 0.05)";
-            const borderColor = isPositive ? "rgba(16, 185, 129, 0.2)" : "rgba(239, 68, 68, 0.2)";
+            // ...and an unknown P&L gets a neutral card, not a green "gain" tint.
+            const isPositive = !plUnknown && (pos.unrealized_pl as number) >= 0;
+            const bgColor = plUnknown ? undefined : isPositive ? "rgba(16, 185, 129, 0.05)" : "rgba(239, 68, 68, 0.05)";
+            const borderColor = plUnknown ? undefined : isPositive ? "rgba(16, 185, 129, 0.2)" : "rgba(239, 68, 68, 0.2)";
             return (
               <Link
                 key={pos.symbol}
                 to={`/symbol/${pos.symbol}`}
                 className="card card-pad"
+                data-testid={`portfolio-position-card-${pos.symbol}`}
                 style={{
                   backgroundColor: bgColor,
                   borderColor: borderColor,

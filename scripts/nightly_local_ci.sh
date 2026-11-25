@@ -23,8 +23,22 @@
 #     <LOCAL_DATA_ROOT>/logs/nightly_ci/last_status                        "<stamp> exit=<rc> log=<path>"
 # Run logs older than 30 days are deleted at the end of each run.
 #
-# Exit code: the exit code of `make local-ci` (0 = every step passed), or 1 if
-# the log directory cannot be created.
+# MEMORY GUARD (2026-11-25, after the 16 GB Mac mini ran out of RAM; see
+# docs/known_issues/mac_mini_ram_exhaustion_2026_11.md). The run passes local_ci.py:
+#   --max-workers $NIGHTLY_CI_MAX_WORKERS     xdist workers at most (default 2)
+#   --precheck-gib $NIGHTLY_CI_MIN_FREE_GIB   start only with this much free memory, normal
+#                                             macOS memory pressure and no other test suite or
+#                                             webapp build running (default 5)
+#   --precheck-wait $NIGHTLY_CI_PRECHECK_WAIT_SECONDS   keep looking for this long (default
+#                                             3600 = until 23:30) before giving up
+# and local_ci.py's own mid-run guard kills the suite if free memory stays under 1 GiB or
+# pressure turns critical. A run the precheck gives up on is DEFERRED: nothing ran, the log and
+# last_status say why, and the job exits 0 (it is not a red run, but it is not a green one
+# either: check last_status). Override any of the three by exporting it before this script,
+# e.g. in the plist's EnvironmentVariables.
+#
+# Exit code: the exit code of `make local-ci` (0 = every step passed), 0 for a deferred run,
+# or 1 if the log directory cannot be created.
 # =============================================================================
 
 set -u
@@ -51,22 +65,34 @@ mkdir -p "$LOG_DIR" || exit 1
 STAMP="$(date +%Y%m%d_%H%M%S)"
 LOG="$LOG_DIR/nightly_ci_$STAMP.log"
 
+MAX_WORKERS="${NIGHTLY_CI_MAX_WORKERS:-2}"
+MIN_FREE_GIB="${NIGHTLY_CI_MIN_FREE_GIB:-5}"
+PRECHECK_WAIT="${NIGHTLY_CI_PRECHECK_WAIT_SECONDS:-3600}"
+CI_ARGS="--profile nightly --max-workers $MAX_WORKERS --precheck-gib $MIN_FREE_GIB --precheck-wait $PRECHECK_WAIT"
+EX_DEFERRED=75
+
 {
     echo "nightly local CI: start $(date '+%Y-%m-%d %H:%M:%S %Z')"
     echo "repo: $REPO_ROOT"
     echo "head: $(git rev-parse --short HEAD 2>/dev/null || echo unavailable) ($(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unavailable))"
-    echo "command: make local-ci ARGS=\"--profile nightly\""
+    echo "command: make local-ci ARGS=\"$CI_ARGS\""
     echo ""
 } >"$LOG" 2>&1
 
-make local-ci ARGS="--profile nightly" >>"$LOG" 2>&1
+make local-ci ARGS="$CI_ARGS" >>"$LOG" 2>&1
 RC=$?
 
 echo "" >>"$LOG"
-echo "nightly local CI: end $(date '+%Y-%m-%d %H:%M:%S %Z') exit=$RC" >>"$LOG"
-
 ln -sf "$LOG" "$LOG_DIR/latest.log"
-echo "$STAMP exit=$RC log=$LOG" >"$LOG_DIR/last_status"
+if [ "$RC" -eq "$EX_DEFERRED" ]; then
+    # The memory precheck never passed: nothing ran. Not a failure, so exit 0, but say so.
+    echo "nightly local CI: end $(date '+%Y-%m-%d %H:%M:%S %Z') exit=deferred (low memory or another heavy job; nothing ran)" >>"$LOG"
+    echo "$STAMP exit=deferred log=$LOG" >"$LOG_DIR/last_status"
+    RC=0
+else
+    echo "nightly local CI: end $(date '+%Y-%m-%d %H:%M:%S %Z') exit=$RC" >>"$LOG"
+    echo "$STAMP exit=$RC log=$LOG" >"$LOG_DIR/last_status"
+fi
 
 find "$LOG_DIR" -name 'nightly_ci_*.log' -type f -mtime +30 -delete 2>/dev/null
 

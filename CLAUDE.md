@@ -298,7 +298,7 @@ python -c "from shared import daemon_client as d; print(d.trigger_run())"   # on
 # ── Tests & gates ─────────────────────────────────────────────────────────────
 pytest tests/test_<module>.py        # targeted tests; add ::test_name for one test
 make ci                              # offline suite: pytest -m "not network and not slow" -n auto --dist loadgroup (root conftest.py caps OMP/OpenBLAS/MKL threads to 1: uncapped, xdist workers oversubscribe the cores and the suite stalls)
-make local-ci [ARGS="--profile quick"]   # everything the retired GitHub Actions ran: lint, offline+slow suites, coverage floor, webapp, bandit, pip-audit, ML leakage (scripts/local_ci.py; --list shows the steps). Its pytest suites hold a machine-wide lock, so a second run waits instead of competing for memory: start it, don't hand-queue it (--no-wait to fail instead; --workers N to pin xdist)
+make local-ci [ARGS="--profile quick"]   # everything the retired GitHub Actions ran: lint, offline+slow suites, coverage floor, webapp, bandit, pip-audit, ML leakage (scripts/local_ci.py; --list shows the steps). Its pytest suites hold a machine-wide lock, so a second run waits instead of competing for memory: start it, don't hand-queue it (--no-wait to fail instead; --workers N to pin xdist). Memory guard: auto workers keep 3 GiB free, a step is killed if free memory stays under 1 GiB (--abort-below-gib), --max-workers caps auto and --precheck-gib defers a run (exit 75) while the Mac is busy. Never run full suites, webapp builds or headless agent waves on the 16 GB Mac: use cloud sessions (docs/known_issues/mac_mini_ram_exhaustion_2026_11.md)
 make verify                          # env check + pytest + one standalone dry-run cycle (queue mode forced off: no queue/orders/pushes; fails on synthetic data) + summary (./verify.command = same)
 python scripts/preflight_check.py [--json]   # pre-live readiness gate (exit 0 = all pass)
 
@@ -447,11 +447,14 @@ below comes from a defect found on 2026-11-22.
   `conftest.py::pytest_configure` installs `tests/_offline_network_guard.py` once per process (xdist
   controller and each worker, so collection-time imports and module-/session-scoped fixtures are covered), and
   the `tryfirst` `pytest_runtest_setup` / `pytest_runtest_teardown` hooks switch it per test through a global
-  flag. While it is on, every non-loopback `urllib` / `requests` / `curl_cffi` call fails the way a refused
-  connection does, and `data.edgar_fundamentals._http_get` is refused before its throttle (a test that mocks
-  `urlopen` drives the real function). A test that really needs the live network is
+  flag. While it is on, every non-loopback `urllib` / `requests` / `curl_cffi` / `httpx` call and every
+  external `socket.socket.connect` (smtplib, asyncio, anything on `socket`) fails the way a refused connection
+  does, and `data.edgar_fundamentals._http_get` is refused before its throttle (a test that mocks `urlopen`
+  drives the real function). A loopback address on a configured proxy's port counts as external (the sandbox
+  egress proxy listens on `127.0.0.1`). A test that really needs the live network is
   `@pytest.mark.network` (function, class, module or parametrize level); nothing else opts in or out, so never
-  add a per-module `usefixtures("block_external_network")`. Raw `socket.connect` is not blocked.
+  add a per-module `usefixtures("block_external_network")`. Not covered: native C clients, uvloop, DNS,
+  subprocesses.
   `tests/test_offline_network_guard_pinned.py` pins it, including that a module making a real `yf.download` /
   `requests` / `urlopen` call is `network`-marked (`docs/known_issues/offline_suite_hidden_network_2026_11.md`).
   `OUTPUT_DIR` and `LOCAL_DATA_ROOT` are redirected differently: the root `conftest.py` sets each as an

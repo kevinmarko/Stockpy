@@ -234,6 +234,11 @@ ALLOWED_KEYS: tuple[str, ...] = (
     # run, restarts the daemon, or bypasses any write gate.
     "PIPELINE_STALL_ALERT_ENABLED",
     "PIPELINE_STALL_ALERT_SECONDS",
+    # Read-only daemon memory watch (maybe_warn_on_memory, 2026-11-25). Same blast
+    # radius as the stall watchdog: it can only change whether a WARNING fires.
+    "DAEMON_MEMORY_GUARD_ENABLED",
+    "DAEMON_MEMORY_WARN_RSS_GB",
+    "DAEMON_MEMORY_WARN_AVAILABLE_GB",
     # Structural per-step timeout for AsyncPipelineRunner.run() (pipeline/runner.py).
     # Non-secret; a GUI bug here can only change how soon a wedged step fails.
     "PIPELINE_STEP_TIMEOUT_SECONDS",

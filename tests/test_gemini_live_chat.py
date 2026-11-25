@@ -57,9 +57,11 @@ class TestAuthAndGating:
     def test_rejects_invalid_token(self, monkeypatch):
         monkeypatch.setattr(settings, "STATE_API_TOKEN", "secret-token-123")
 
-        with pytest.raises(WebSocketDisconnect) as exc_info:
-            with client.websocket_connect("/ws/chat/live?token=wrong-token"):
-                pass
+        # Accept-then-close (#1408 F7): the handshake succeeds, the 4003 arrives on
+        # the first receive (a pre-accept close would read as 1006 in a browser).
+        with client.websocket_connect("/ws/chat/live?token=wrong-token") as ws:
+            with pytest.raises(WebSocketDisconnect) as exc_info:
+                ws.receive_text()
         assert exc_info.value.code == 4003
 
     def test_accepts_valid_token_query(self, monkeypatch):
@@ -86,17 +88,21 @@ class TestAuthAndGating:
     def test_rejects_when_ai_generation_disabled(self, monkeypatch):
         monkeypatch.setattr(settings, "AI_GENERATION_API_ENABLED", False)
 
-        with pytest.raises(WebSocketDisconnect) as exc_info:
-            with client.websocket_connect("/ws/chat/live"):
-                pass
+        # Accept-then-close (#1408 F7): the handshake succeeds, the 4003 arrives on
+        # the first receive (a pre-accept close would read as 1006 in a browser).
+        with client.websocket_connect("/ws/chat/live") as ws:
+            with pytest.raises(WebSocketDisconnect) as exc_info:
+                ws.receive_text()
         assert exc_info.value.code == 4003
 
     def test_rejects_when_live_chat_disabled(self, monkeypatch):
         monkeypatch.setattr(settings, "GEMINI_LIVE_CHAT_ENABLED", False)
 
-        with pytest.raises(WebSocketDisconnect) as exc_info:
-            with client.websocket_connect("/ws/chat/live"):
-                pass
+        # Accept-then-close (#1408 F7): the handshake succeeds, the 4003 arrives on
+        # the first receive (a pre-accept close would read as 1006 in a browser).
+        with client.websocket_connect("/ws/chat/live") as ws:
+            with pytest.raises(WebSocketDisconnect) as exc_info:
+                ws.receive_text()
         assert exc_info.value.code == 4003
 
     def test_notifies_and_closes_when_gemini_key_missing(self, monkeypatch):
@@ -127,9 +133,11 @@ class TestLoopbackOnlyFailOpen:
         monkeypatch.setattr(settings, "STATE_API_TOKEN", None)
         non_loopback_client = TestClient(app, client=("203.0.113.5", 54321))
 
-        with pytest.raises(WebSocketDisconnect) as exc_info:
-            with non_loopback_client.websocket_connect("/ws/chat/live"):
-                pass
+        # Accept-then-close (#1408 F7): the handshake succeeds, the 4003 arrives on
+        # the first receive (a pre-accept close would read as 1006 in a browser).
+        with non_loopback_client.websocket_connect("/ws/chat/live") as ws:
+            with pytest.raises(WebSocketDisconnect) as exc_info:
+                ws.receive_text()
         assert exc_info.value.code == 4003
 
     def test_loopback_caller_still_allowed_when_token_unset(self, monkeypatch):
