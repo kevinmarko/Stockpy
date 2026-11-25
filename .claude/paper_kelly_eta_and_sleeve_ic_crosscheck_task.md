@@ -7,5 +7,5 @@
 - [x] F5 webapp types/mock/panel + vitest
 - [x] F6 `signals/sleeve_ic_crosscheck.py` + CLI + tests
 - [x] Docs (signals README, architecture, testing index)
-- [ ] Targeted tests, typecheck, vitest, local_ci quick
-- [ ] Walkthrough, draft PR
+- [x] Targeted tests, typecheck, vitest, local_ci quick (ml-lookahead red on main too)
+- [x] Walkthrough, draft PR
