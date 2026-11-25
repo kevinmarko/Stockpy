@@ -439,8 +439,13 @@ def test_entry_rules_check_no_caps_control_with_live_caps_off(monkeypatch, tmp_p
     monkeypatch.setattr(settings, "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", 0)
     monkeypatch.setattr(settings, "PAPER_PIPELINE_MAX_RUNUP_20D", 0.0)
     rows = _rules(_one(tmp_path, today=date(2026, 11, 27)))
+    # earnings_blackout_days: S3 arm H's rule, added to the control profile by
+    # amendment 8 (#1387) after this check was written; off in the control.
     assert set(rows) == {"max_new_entries_per_day", "max_positions_per_sector",
-                         "max_runup_20d", "regime_size_floor", "regime_veto"}
+                         "max_runup_20d", "regime_size_floor", "regime_veto",
+                         "earnings_blackout_days"}
+    assert rows["earnings_blackout_days"]["label"] == "Earnings blackout"
+    assert rows["earnings_blackout_days"]["matches"] is True
     sector = rows["max_positions_per_sector"]
     # 0 = off is reported as None (off), never as a cap of 0.
     assert sector == {"rule": "max_positions_per_sector", "label": "Sector cap",

@@ -137,6 +137,9 @@ _ENTRY_RULE_LABELS = {
     "max_positions_per_sector": "Sector cap",
     "max_runup_20d": "20-day run-up cap",
     "regime_size_floor": "Regime size floor",
+    # S3 arm H (amendment 8, #1387); same wording as the webapp's
+    # TradeQualityControlsPanel row for PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS.
+    "earnings_blackout_days": "Earnings blackout",
 }
 
 
