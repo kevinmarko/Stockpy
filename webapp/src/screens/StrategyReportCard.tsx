@@ -422,7 +422,7 @@ function ForwardTestRow({ sleeve: s, outcome }: { sleeve: ForwardTestSleeve; out
       </td>
       <td style={{ textAlign: "right", fontFamily: "monospace" }}>{fmtUsd(s.sleeve_equity)}</td>
       <td style={{ textAlign: "right", fontFamily: "monospace" }}>
-        {s.closed_trades == null ? "—" : `${s.closed_trades}${s.closed_trades > 0 ? ` (${s.wins ?? 0} won)` : ""}`}
+        {s.closed_trades == null ? "—" : `${s.closed_trades}${s.closed_trades > 0 ? ` (${s.wins == null ? "—" : s.wins} won)` : ""}`}
       </td>
       <td style={{ textAlign: "right", fontFamily: "monospace", color: pnlColor }}>{fmtUsd(s.realized_pnl)}</td>
       <td

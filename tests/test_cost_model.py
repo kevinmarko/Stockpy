@@ -115,3 +115,43 @@ def test_spread_paid_default_false_is_identical():
         "buy", 10, 50.0, "limit", 1e9, spread_paid=False)
     rt = model.estimate_round_trip_cost("X", 10, 50.0, "market", None, spread_paid=True)
     assert rt["spread"] == 0.0 and rt["slippage"] == 0.0
+
+
+# --- B10 / execution sweep P2: a non-finite market cap is "unknown" -------------
+# NaN failed every `>=` and fell through to "illiquid" (20 bps), so a NaN cost
+# $1.50 on 10 x $100 where an unknown (None) cap costs $0.55. Non-finite now
+# takes the same documented unknown-cap tier as None.
+
+
+@pytest.mark.parametrize("bad_cap", [float("nan"), float("inf"), float("-inf")])
+def test_nonfinite_market_cap_uses_unknown_tier(bad_cap):
+    model = TieredCostModel()
+    assert model.get_liquidity_tier(bad_cap) == TieredCostModel.UNKNOWN_MARKET_CAP_TIER
+    assert model.get_liquidity_tier(bad_cap) == model.get_liquidity_tier(None) == "large_cap"
+    nan_cost = model.calculate_cost("buy", 10, 100.0, "market", bad_cap)["total_dollars"]
+    none_cost = model.calculate_cost("buy", 10, 100.0, "market", None)["total_dollars"]
+    assert nan_cost == pytest.approx(none_cost) == pytest.approx(0.55)
+
+
+def test_numpy_nan_market_cap_uses_unknown_tier():
+    import numpy as np
+
+    model = TieredCostModel()
+    assert model.get_liquidity_tier(np.float64("nan")) == "large_cap"
+    assert model.get_liquidity_tier(np.float32("nan")) == "large_cap"
+
+
+@pytest.mark.parametrize(
+    "cap, tier",
+    [
+        (0.0, "illiquid"),        # a measured 0.0 stays the smallest bucket
+        (-1.0, "illiquid"),
+        (299_999_999.0, "illiquid"),
+        (300e6, "small_cap"),
+        (2e9, "mid_cap"),
+        (10e9, "large_cap"),
+        (3e12, "large_cap"),
+    ],
+)
+def test_measured_market_cap_tiers_unchanged(cap, tier):
+    assert TieredCostModel().get_liquidity_tier(cap) == tier

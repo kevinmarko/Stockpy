@@ -7,6 +7,7 @@ and slippage. Integrates with Backtrader and VectorBT.
 """
 
 import logging
+import math
 from typing import Dict, Any, Optional
 import numpy as np
 
@@ -46,10 +47,29 @@ class TieredCostModel:
         self.slippage_bps_market_order = slippage_bps_market_order
         self.options_per_contract = options_per_contract
 
+    # The tier for an UNKNOWN market cap: None (FMP omitted it, a backtest with
+    # no cap) and, since B10 / execution sweep P2, any non-finite value. It is
+    # the code base's long-standing choice (see fmp_paper_broker.py's marketCap
+    # comment and validation/paper_rules_replay.py), not a measurement. A NaN
+    # used to fail every `>=` below and land in "illiquid" (20 bps), ~3x the
+    # cost of an unknown cap on a market order.
+    UNKNOWN_MARKET_CAP_TIER = "large_cap"
+
     def get_liquidity_tier(self, market_cap: Optional[float]) -> str:
-        """Categorize stock into a liquidity tier based on market cap."""
+        """Categorize stock into a liquidity tier based on market cap.
+
+        ``None`` or a non-finite value (NaN, +/-inf) is an unknown cap and gets
+        ``UNKNOWN_MARKET_CAP_TIER``. A measured value, 0.0 and negatives
+        included, uses the size buckets as before.
+        """
         if market_cap is None:
-            return "large_cap"
+            return self.UNKNOWN_MARKET_CAP_TIER
+        if not math.isfinite(market_cap):
+            logger.warning(
+                "Cost model: non-finite market cap %r is unknown; using the %r tier.",
+                market_cap, self.UNKNOWN_MARKET_CAP_TIER,
+            )
+            return self.UNKNOWN_MARKET_CAP_TIER
         if market_cap >= 10e9:  # > $10B
             return "large_cap"
         elif market_cap >= 2e9:  # $2B - $10B

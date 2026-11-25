@@ -1770,8 +1770,12 @@ Set `ROBINHOOD_EXECUTION_MODE` in `.env`. Roll out strictly `off → review → 
 `ROBINHOOD_MAX_NOTIONAL_PER_ORDER` is a hard per-order dollar ceiling; `live`
 requires it `> 0` or `preflight_check.py` fails.
 `ROBINHOOD_MIN_NOTIONAL_PER_ORDER` (default `0` = off) is an optional floor: a BUY the risk
-sizing put below it is rounded up to it, but never above the cap and never for a BUY sized at
-`0`. A rounded-up intent says so (`min_notional_applied`, with the original `sized_notional`).
+sizing put below it is rounded up to it, but only when the floor fits under the cap, the advisory's
+5% single-name cap (5% of equity) and your buying power, and never for a BUY sized at `0`. A BUY the
+floor cannot afford is dropped instead of rounded (unknown buying power counts as "cannot afford"):
+the daemon log says why at INFO, and the queue lists it under `min_notional_dropped` with the limit
+that blocked it. So keep the floor at or below the cap. A rounded-up intent says so
+(`min_notional_applied`, with the original `sized_notional`).
 
 ### Running it
 

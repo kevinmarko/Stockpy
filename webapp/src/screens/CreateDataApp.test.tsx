@@ -138,12 +138,31 @@ describe("CreateDataApp screen", () => {
     renderScreen();
 
     expect(await screen.findByTestId("data-app-row-doomed-view")).toBeInTheDocument();
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
     await user.click(screen.getByTestId("data-app-delete-doomed-view"));
+    expect(confirmSpy).toHaveBeenCalledWith(expect.stringContaining("Doomed View"));
+    confirmSpy.mockRestore();
 
     expect(screen.queryByTestId("data-app-row-doomed-view")).not.toBeInTheDocument();
     expect(screen.getByText("No Data Apps yet")).toBeInTheDocument();
     const raw = JSON.parse(localStorage.getItem("stockpy.custom-views:v1") as string);
     expect(raw).toHaveLength(0);
+  });
+
+  it("cancelling the delete confirmation keeps the view in the list and in storage", async () => {
+    const user = userEvent.setup();
+    addOrUpdateView({ name: "Kept View", widgets: widgets({ edgeByStrategy: true }) });
+    renderScreen();
+
+    expect(await screen.findByTestId("data-app-row-kept-view")).toBeInTheDocument();
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+    await user.click(screen.getByTestId("data-app-delete-kept-view"));
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    confirmSpy.mockRestore();
+
+    expect(screen.getByTestId("data-app-row-kept-view")).toBeInTheDocument();
+    const raw = JSON.parse(localStorage.getItem("stockpy.custom-views:v1") as string);
+    expect(raw).toHaveLength(1);
   });
 
   it("REGRESSION (review finding): unchecking a single widget checkbox saves exactly that partial widgets object, not a wrong key", async () => {
