@@ -457,9 +457,12 @@ class TestPriceAtOrBefore:
         assert _price_at_or_before(b, datetime(2026, 1, 7)) == 11.0
         assert math.isnan(_price_at_or_before(b, datetime(2026, 1, 1)))
 
-    def test_unsorted_fallback(self):
+    def test_unsorted_index_returns_the_latest_date_not_the_last_row(self):
+        # Rows Jan 8, Jan 5, Jan 6: the close at/before Jan 9 is Jan 8's 12.0,
+        # the latest DATE, not the last ROW (11.0). The last-row answer was the
+        # bug fixed in #1372 (this test first pinned it; corrected on merge).
         b = self._bars().iloc[[2, 0, 1]]
-        assert _price_at_or_before(b, datetime(2026, 1, 9)) == 11.0  # last row <= target
+        assert _price_at_or_before(b, datetime(2026, 1, 9)) == 12.0
         assert math.isnan(_price_at_or_before(b, datetime(2026, 1, 1)))
 
     def test_empty_or_none(self):

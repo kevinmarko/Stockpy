@@ -4630,7 +4630,7 @@ _TUNABLE_GROUPS: List[tuple] = [
             # HMM_REGIME_CALIBRATION_ENABLED (Feature Flags) is on. Bounds
             # mirror settings.py's field validators (T >= 1 has no upper
             # validator; 128 is an editor cap, not a model limit; the
-            # default is 64 since 2026-11-23).
+            # default is 20 since 2026-11-25, 64 before).
             ("HMM_CALIBRATION_TEMPERATURE", "float", {"min": 1.0, "max": 128.0, "step": 1.0}),
             ("HMM_CALIBRATION_TRANSITION_FLOOR", "float", {"min": 0.0, "max": 0.5, "step": 0.01}),
             # Read only while HMM_CREDIT_SPREAD_FEATURE_ENABLED (Feature Flags).
