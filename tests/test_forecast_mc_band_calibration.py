@@ -190,6 +190,26 @@ class TestGenerateForecastPriceBandTotalReturnPoint:
             checked += 1
         assert checked, "no horizon published a band"
 
+    def test_point_above_the_price_band_is_published_without_breaking(self, engine, monkeypatch):
+        """A low-volatility, high-yield name: over 90 days the dividend taken
+        out of the band (ln(1.5) * 90 / 252, about 14.5%) is larger than the
+        band's half-width, so the total-return point sits ABOVE the price band.
+        Nothing may assume lower <= point <= upper (the published blend never
+        promised it either: ARIMA and the others are not inside the Monte Carlo
+        band by construction). Every horizon still publishes a valid band."""
+        from settings import settings as _settings
+        monkeypatch.setattr(_settings, "FORECAST_MC_RANDOM_SEED", 5, raising=False)
+        rng = np.random.default_rng(8)
+        closes = 40.0 * np.exp(np.cumsum(rng.normal(0.0, 0.002, 25)))
+        hist = pd.Series(closes, index=pd.date_range("2025-01-01", periods=25, freq="B"), name="Close")
+        out = engine.generate_forecast({"Symbol": "HIYLD", "Div Yield": 0.50}, float(hist.iloc[-1]), hist,
+                                       persist=False)
+        for h in (10, 30, 60, 90):
+            lo, hi, pt = out.get(f"Forecast_{h}_Lower"), out.get(f"Forecast_{h}_Upper"), out.get(f"Forecast_{h}")
+            assert lo is not None and hi is not None and pt is not None, (h, out)
+            assert 0 < lo < hi and math.isfinite(pt) and pt > 0, (h, lo, hi, pt)
+        assert out["Forecast_90"] > out["Forecast_90_Upper"], out  # the case this test is about
+
 
 # ---------------------------------------------------------------------------
 # 2. run_monte_carlo(band_scale=)
