@@ -216,7 +216,9 @@ class TestMacdMomentum:
         """MACD is only scored when aroon_osc is present -- this IS guarded."""
         out = self._score(macd_line=10.0, macd_signal=1.0)
         assert out.score == 0.0
-        assert out.explanation == ""
+        # Disclosed (the IC panel's placeholder marker), not silent.
+        from signals.macd_momentum import AROON_NOT_REPORTED_EXPLANATION
+        assert out.explanation == AROON_NOT_REPORTED_EXPLANATION
 
     def test_bullish_crossover_adds_10pts(self):
         out = self._score(aroon_osc=60.0, macd_line=1.0, macd_signal=0.5)
@@ -359,7 +361,9 @@ class TestRelativeStrength:
         )  # deliberately no "relative_strength" column
         out = RelativeStrengthSignal().compute_vectorized(df, _signal_context())
         assert (out["score"] == 0.0).all()
-        assert (out["explanation"] == "").all()
+        # Disclosed as not reported (the IC panel's placeholder marker).
+        from signals.relative_strength import RS_NOT_REPORTED_EXPLANATION
+        assert (out["explanation"] == RS_NOT_REPORTED_EXPLANATION).all()
 
 
 # ============================================================================

@@ -4,18 +4,32 @@ InvestYo Quant Platform - Sortino Drawdown Signal Module
 Phase 4C: Handles Sortino ratio reward and drawdown penalty scoring.
 """
 
+import numpy as np
 import pandas as pd
 from signals.base import SignalModule, SignalContext, SignalOutput
 from signals.registry import global_registry
+
+
+# Disclosed when neither the Sortino ratio nor the max drawdown was reported:
+# the 0.0 is an exclusion, not a measured profile (read by is_missing_input).
+# One of the two measured is a real (partial) reading and stays silent.
+SORTINO_DD_NOT_REPORTED_EXPLANATION = "0pts: Sortino ratio and max drawdown not reported"
 
 
 class SortinoDrawdownSignal(SignalModule):
     name = "sortino_drawdown"
     required_features = []
 
+    def is_missing_input(self, ticker: str, output: SignalOutput) -> bool:
+        """Neither input reported: the 0.0 is a placeholder (``SignalModule.is_missing_input``)."""
+        return str(getattr(output, "explanation", "")) == SORTINO_DD_NOT_REPORTED_EXPLANATION
+
     def compute_vectorized(self, df: pd.DataFrame, context: SignalContext) -> pd.DataFrame:
-        sortino = df.get("sortino_ratio", pd.Series(0.0, index=df.index))
-        drawdown = df.get("max_drawdown", pd.Series(0.0, index=df.index))
+        # An absent column is "not reported" (NaN), never a fabricated 0.0
+        # (CONSTRAINT #4). Score-identical to the old 0.0 default: 0.0 fails
+        # both "> 2.0" and "< -0.25", exactly as NaN fails notna().
+        sortino = df.get("sortino_ratio", pd.Series(np.nan, index=df.index, dtype=float))
+        drawdown = df.get("max_drawdown", pd.Series(np.nan, index=df.index, dtype=float))
         
         score = pd.Series(0.0, index=df.index)
         exps = pd.Series("", index=df.index)
@@ -34,6 +48,8 @@ class SortinoDrawdownSignal(SignalModule):
         exps[steep_d & has_exp] += "\n" + dd_msg
         exps[steep_d & ~has_exp] = dd_msg
         
+        exps[~valid_s & ~valid_d] = SORTINO_DD_NOT_REPORTED_EXPLANATION
+
         score /= 10.0
         
         return pd.DataFrame({
@@ -58,6 +74,11 @@ class SortinoDrawdownSignal(SignalModule):
             if max_drawdown < -0.25:
                 exps.append(f"-10pts: Steep Drawdown ({max_drawdown*100:.1f}%)")
                 points -= 10.0
+
+        sortino_missing = sortino_ratio is None or pd.isna(sortino_ratio)
+        drawdown_missing = max_drawdown is None or pd.isna(max_drawdown)
+        if sortino_missing and drawdown_missing:
+            exps.append(SORTINO_DD_NOT_REPORTED_EXPLANATION)
 
         # Normalization (Max absolute adjustment is 10.0)
         weight = 10.0

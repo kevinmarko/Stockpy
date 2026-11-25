@@ -10,9 +10,20 @@ from signals.base import SignalModule, SignalContext, SignalOutput
 from signals.registry import global_registry
 
 
+# Disclosed when neither a usable edge ratio (finite and > 0, the module's own
+# test) nor a GARCH volatility was reported: the 0.0 is an exclusion, not a
+# measured profile (read by is_missing_input). One input usable is a real
+# (partial) reading and stays silent.
+EDGE_GARCH_NOT_REPORTED_EXPLANATION = "0pts: Edge ratio and GARCH volatility not reported"
+
+
 class EdgeGarchSignal(SignalModule):
     name = "edge_garch"
     required_features = []
+
+    def is_missing_input(self, ticker: str, output: SignalOutput) -> bool:
+        """Neither input usable: the 0.0 is a placeholder (``SignalModule.is_missing_input``)."""
+        return str(getattr(output, "explanation", "")) == EDGE_GARCH_NOT_REPORTED_EXPLANATION
 
     def compute_vectorized(self, df: pd.DataFrame, context: SignalContext) -> pd.DataFrame:
         # An absent column is "not measured" (NaN), never a fabricated 0.0
@@ -46,6 +57,8 @@ class EdgeGarchSignal(SignalModule):
         exps[high_vol & has_exp] += "\n" + garch_msg
         exps[high_vol & ~has_exp] = garch_msg
         
+        exps[~valid_edge & ~valid_garch] = EDGE_GARCH_NOT_REPORTED_EXPLANATION
+
         score /= 35.0
         
         return pd.DataFrame({
@@ -73,6 +86,11 @@ class EdgeGarchSignal(SignalModule):
             if garch_vol > 0.40:
                 exps.append(f"-20pts: Extreme GARCH Volatility ({garch_vol*100:.1f}%) - High Tail Risk")
                 points -= 20.0
+
+        edge_usable = edge_ratio is not None and not pd.isna(edge_ratio) and edge_ratio > 0.0
+        garch_usable = garch_vol is not None and not pd.isna(garch_vol)
+        if not edge_usable and not garch_usable:
+            exps.append(EDGE_GARCH_NOT_REPORTED_EXPLANATION)
 
         # Normalization (Max absolute adjustment is 35.0)
         weight = 35.0
