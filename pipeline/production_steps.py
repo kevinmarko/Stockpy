@@ -41,7 +41,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import numpy as np
 import pandas as pd
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from pipeline.base import PipelineStep
 from pipeline.context import RunContext
@@ -856,6 +856,14 @@ def _paper_account_equity() -> Optional[float]:
         telemetry.warning("Paper account equity unreadable for portfolio heat (%s); heat unmeasured.", exc)
         return None
     if not (math.isfinite(equity) and equity > 0):
+        # Truly unknown denominator: stays None (CONSTRAINT #4). Logged with the
+        # value so the daemon log can tell this branch from the unreadable one
+        # above (it was silent until 2026-11-25:
+        # docs/known_issues/paper_heat_account_equity_unknown_2026_11.md).
+        telemetry.warning(
+            "Paper account equity is %r (not finite and positive) for portfolio heat; "
+            "heat unmeasured.", equity,
+        )
         return None
     return equity
 
@@ -2492,7 +2500,10 @@ def _apply_google_trends_asvi(dashboard_df: pd.DataFrame, *, now: Optional[datet
         dashboard_df['Google_Trends_ASVI'] = float('nan')
 
 
-def _apply_sector_selection(dashboard_df: pd.DataFrame) -> None:
+def _apply_sector_selection(
+    dashboard_df: pd.DataFrame,
+    may_persist: Optional[Callable[[], bool]] = None,
+) -> None:
     """Compute and durably persist each tracked symbol's semantic Related
     Sector Selection ranking (``sector_selection_engine.run_sector_selection``)
     so the webapp's Sector Selection screen (``GET /sector/selection``,
@@ -2525,12 +2536,20 @@ def _apply_sector_selection(dashboard_df: pd.DataFrame) -> None:
     module's own plain ``logger`` rather than the ``telemetry`` proxy (whose
     ``__getattr__`` lazily imports ``main_orchestrator`` on first attribute
     access, defeating the light import footprint).
+
+    ``may_persist`` is the write-time gate (``StrategyEvalStep`` passes
+    ``lambda: should_persist(ctx)``): checked before any work starts and again
+    right before each ``record_correlations`` write, because the cycle can be
+    abandoned while the SBERT ranking runs. ``None`` keeps the old behaviour.
     """
     if not settings.SECTOR_SELECTION_ENABLED:
         return
     if dashboard_df is None or dashboard_df.empty or 'Symbol' not in dashboard_df.columns:
         return
     try:
+        if may_persist is not None and not may_persist():
+            # The ranking is only computed to be persisted; nothing to do.
+            return
         from sector_selection_engine import run_sector_selection, _build_correlation_store
         from data.historical_store import HistoricalStore
 
@@ -2552,7 +2571,9 @@ def _apply_sector_selection(dashboard_df: pd.DataFrame) -> None:
         if not stale_targets:
             return
 
-        run_sector_selection(stale_targets, correlation_store=correlation_store)
+        run_sector_selection(
+            stale_targets, correlation_store=correlation_store, may_persist=may_persist,
+        )
     except Exception as exc:
         logger.warning("Sector Selection computation failed (non-fatal): %s", exc)
 
@@ -3089,14 +3110,25 @@ def _apply_fmp_insider(dashboard_df: pd.DataFrame, deadline: Optional[float] = N
                     due = True
 
             if due:
-                fetched_rows = fetch_insider_stats(sym)
+                fetched_rows = fetch_insider_stats(sym, strict=True)
                 if fetched_rows:
                     store.upsert_insider_stats(fetched_rows)
-                else:
-                    # Persist a no-data sentinel so the cadence gate
-                    # evaluates as fresh on subsequent cycles — prevents
-                    # endlessly re-fetching symbols with no insider data.
+                elif fetched_rows is not None:
+                    # FMP answered and lists no insider quarters: persist the
+                    # no-data sentinel so the cadence gate evaluates as fresh
+                    # on subsequent cycles -- prevents endlessly re-fetching
+                    # symbols with no insider data.
                     store.mark_insider_fetched(sym)
+                else:
+                    # The fetch FAILED (None: an outage, a 429, a rejected
+                    # key, an unreadable payload). Stamp nothing: a stamp
+                    # would claim "checked" for an unchecked symbol and
+                    # suppress retries for FMP_INSIDER_REFRESH_DAYS. Archived
+                    # rows are still read back below; the next cycle retries.
+                    logger.info(
+                        "FMP insider feed: fetch failed for %s; not stamped "
+                        "fetched (retried next cycle).", sym,
+                    )
 
             # ── Read back the FULL archive and apply the minimum-lag filter
             # ourselves -- get_insider_stats() deliberately does not, so the
@@ -3442,14 +3474,24 @@ def _module_score_rows(vectorized_results: Optional[dict]) -> list:
 
     A module whose pre_compute was skipped (operator-disabled) has only
     neutral placeholder outputs this cycle: it is left out (an honest gap)
-    rather than recorded as a day of fabricated 0.0 scores. Never raises.
+    rather than recorded as a day of fabricated 0.0 scores. Likewise a single
+    output the module itself marks as its missing-input placeholder
+    (``SignalModule.is_missing_input``: e.g. lgbm_ranker's neutral 0.5 rank,
+    a cross-sectional rank that was unavailable) is left out, while a real
+    0.0 score is kept; the dynamic-weights IC must not rank placeholders
+    (docs/known_issues/ic_panel_placeholder_scores_2026_11.md). A hook that
+    raises drops that row too (never record a value we could not vouch for).
+    Never raises.
     """
     try:
         from signals.registry import global_registry
         skipped_modules = set(getattr(global_registry, "last_pre_compute_skipped", ()) or ())
+        modules = global_registry.get_all()
     except Exception:  # noqa: BLE001 -- telemetry only
         skipped_modules = set()
+        modules = {}
     rows = []
+    hook_failures: Dict[str, str] = {}
     try:
         for ticker, result in (vectorized_results or {}).items():
             outputs = result[4] if isinstance(result, tuple) and len(result) > 4 else {}
@@ -3457,11 +3499,25 @@ def _module_score_rows(vectorized_results: Optional[dict]) -> list:
                 if str(module) in skipped_modules:
                     continue
                 score = getattr(out, "score", None)
-                if _finite_number(score):
-                    rows.append((str(ticker), str(module), float(score)))
+                if not _finite_number(score):
+                    continue
+                signal_module = modules.get(str(module))
+                if signal_module is not None:
+                    try:
+                        if signal_module.is_missing_input(str(ticker), out):
+                            continue
+                    except Exception as exc:  # noqa: BLE001 -- drop the row, keep the cycle
+                        hook_failures.setdefault(str(module), str(exc))
+                        continue
+                rows.append((str(ticker), str(module), float(score)))
     except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
         telemetry.warning("Per-module score extraction failed (non-fatal): %s", exc)
         return []
+    if hook_failures:
+        telemetry.warning(
+            "Per-module score rows dropped: is_missing_input raised for %s (non-fatal)",
+            hook_failures,
+        )
     return rows
 
 
@@ -3730,7 +3786,7 @@ class StrategyEvalStep(PipelineStep):
         # settings.SECTOR_SELECTION_ENABLED is False (the default). See
         # _apply_sector_selection's own docstring for the daily-refresh gate
         # that keeps this from inserting duplicate rows under --interval.
-        _apply_sector_selection(ctx.dashboard_df)
+        _apply_sector_selection(ctx.dashboard_df, may_persist=lambda: should_persist(ctx))
 
         # Financial Modeling Prep diagnostic feeds -- eight columns across
         # four independently-gated feeds (analyst / earnings / insider /

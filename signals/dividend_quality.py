@@ -55,6 +55,13 @@ class DividendQualitySignal(SignalModule):
     name = "dividend_quality"
     required_features = []
 
+    def is_missing_input(self, ticker: str, output: SignalOutput) -> bool:
+        """Yield not reported, or a payer whose payout ratio was not reported
+        (``SignalModule.is_missing_input``). A measured 0% yield stays a real 0."""
+        return str(getattr(output, "explanation", "")) in (
+            YIELD_NOT_REPORTED_EXPLANATION, UNKNOWN_SUSTAINABILITY_EXPLANATION,
+        )
+
     def compute_vectorized(self, df: pd.DataFrame, context: SignalContext) -> pd.DataFrame:
         # Absent columns mean "not reported" (NaN), never 0.0 / False: a
         # False default used to score -25 "yield trap" for every payer.

@@ -1568,3 +1568,33 @@ def test_get_account_and_positions_readonly_missing_tables_keeps_the_old_shapes(
     account, positions = readonly_store.get_account_and_positions()
     assert (account.equity, account.cash, account.buying_power) == (0.0, 0.0, 0.0)
     assert positions == []
+
+
+# --- B8 residual: expired-contract intrinsic on a non-finite spot --------------
+# resolve_option_price_per_share's expired branch did `max(0.0, spot - strike)`
+# on an unchecked spot: NaN gave 0.0 (a made-up "worthless" price, for a put as
+# well as a call) and +inf gave inf. No usable spot now means no price (None),
+# the same rule settle_expired_options uses.
+
+
+@pytest.mark.parametrize("bad_spot", [float("nan"), float("inf"), float("-inf"), 0.0, -5.0])
+@pytest.mark.parametrize("opt_type", ["call", "put"])
+def test_expired_option_price_without_usable_spot_is_none(bad_spot, opt_type):
+    from datetime import datetime, timezone
+
+    from data.paper_account_store import resolve_option_price_per_share
+
+    now = datetime(2026, 11, 25, tzinfo=timezone.utc)
+    assert resolve_option_price_per_share("AAPL", "2026-11-20", 100.0, opt_type, bad_spot, now) is None
+
+
+def test_expired_option_price_with_real_spot_is_intrinsic():
+    from datetime import datetime, timezone
+
+    from data.paper_account_store import resolve_option_price_per_share
+
+    now = datetime(2026, 11, 25, tzinfo=timezone.utc)
+    assert resolve_option_price_per_share("AAPL", "2026-11-20", 100.0, "call", 120.0, now) == 20.0
+    assert resolve_option_price_per_share("AAPL", "2026-11-20", 100.0, "put", 120.0, now) == 0.0
+    assert resolve_option_price_per_share("AAPL", "2026-11-20", 100.0, "put", 80.0, now) == 20.0
+    assert resolve_option_price_per_share("AAPL", "2026-11-20", 100.0, "call", None, now) is None
