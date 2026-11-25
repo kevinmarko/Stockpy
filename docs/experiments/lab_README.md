@@ -348,3 +348,43 @@ on one bar series, with a re-score tool) once that lands.
      L8 and the equal-weight control: $18,000, total $63,000, still over),
      which also changes their cost profile; cutting every arm to $3,333
      would change L1 to L4's registered rule 2 and needs its own dated note.
+- 2026-11-25 (operator decisions, later the same day; before any lab
+  backtest read was recorded in any study file). Two decisions, recorded
+  append-only; nothing above is edited.
+
+  **1. Lab ledger raised to $500,000.** The separate lab paper ledger of the
+  note above is now $500,000 (paper money, still separate from the main $1M
+  paper account). Per-arm cash stays $5,000 (rule 2 is unchanged), so every
+  one of the 15 possible paper arms fits: $75,000 committed if all pass the
+  gate, $425,000 unassigned. The cash-gap options in the note above are
+  void. Unassigned cash is not given to any arm; raising per-arm cash, or
+  putting L9 strategies on paper, needs its own dated note before it
+  happens.
+
+  **2. Guard (A), Holm, is signed off and in force. Guard (B), beat the
+  lottery, is not**: it stays a reported, exploratory number beside each
+  backtest read and cannot change a decision.
+
+  How (A) works, fixed now:
+  - Family: the eight groups that can adopt, L1 to L8. m = 8, fixed now. A
+    group that never gets a backtest read (for example L4 if it is never
+    approved) counts with p = 1, so m cannot shrink after results are seen.
+    L9 (never adopted) and the forecast studies F1 and F2 are not in the
+    family; L2's IC gate stays a separate, additional gate.
+  - The p-value is each group's one-sided backtest p for d_t (rule 7),
+    exactly as its file defines it.
+  - Thresholds, smallest p first: 0.00625, 0.00714, 0.00833, 0.0100,
+    0.0125, 0.0167, 0.0250, 0.0500. Group (i) passes only if every smaller
+    p passed its own threshold too (Holm's step-down).
+  - Where it binds: edge-read condition 1 above ("beat its control on d_t,
+    with one-sided p < 0.05") becomes "passes Holm in this family". It is
+    applied at each group's edge read, using every backtest read written by
+    then and p = 1 for the rest; a later read can only add p-values, so a
+    group that passed Holm cannot lose that pass by waiting.
+  - What it does not change: rule 4's gate still decides which arms get
+    paper cash from 2027-01-04. Holm decides adoption only.
+  - Each group file's decision rule already says its backtest p-value must
+    also pass the guard once it is signed off, so no group file is edited.
+  - If a frozen backtest read (`OUTPUT_DIR/lab_studies/`) already existed on
+    the operator's machine before this note, the guard binds only the groups
+    not yet read, per the note above; none is recorded in any study file.
