@@ -1,5 +1,6 @@
 """Pins for the function-local imports of ``vectorbt``, ``yfinance`` and sklearn's
-``MinMaxScaler`` (2026-11 test-infrastructure follow-up).
+``MinMaxScaler``, and for the lazily imported ``prophet`` (2026-11 test-infrastructure
+follow-up).
 
 Why: ``simulation_engine``, ``data_engine`` and ``forecasting_engine`` used to import
 these at module top, which cost ~2 s of CPU per importer (vectorbt drags numba, IPython
@@ -16,6 +17,13 @@ So: behavior tests for ``fetch_options_chain``, ``optimize_strategy_vectorbt`` a
 ``ForecastingEngine.fit_scalers_on_train`` (dead code today, but it is the lookahead-safe
 scaler helper and had no test at all), plus one fresh-interpreter test that the import
 really is lazy.
+
+``prophet`` (with ``cmdstanpy``, ~0.6 s per importer) is lazy in ``forecasting_engine``
+too, with a third way to go wrong: the fit site must look ``Prophet`` up through the
+module global, because tests patch ``forecasting_engine.Prophet`` with a fake and a
+function-local ``from prophet import Prophet`` would silently shadow it. A present but
+broken install must stay an honest NaN triple with one WARNING, never a value.
+``TestRunProphetForecastLazyProphet`` pins all three.
 """
 from __future__ import annotations
 
@@ -124,15 +132,140 @@ class TestFitScalersOnTrainLazySklearn:
 
 
 # --------------------------------------------------------------------------------------
+# forecasting_engine: prophet
+# --------------------------------------------------------------------------------------
+def _prophet_history(n: int = 60) -> pd.Series:
+    rng = np.random.default_rng(3)
+    idx = pd.bdate_range("2026-01-02", periods=n)
+    return pd.Series(100.0 + np.cumsum(rng.normal(0.0, 1.0, n)), index=idx)
+
+
+class _FakeProphet:
+    """Stand-in for ``prophet.Prophet`` with a recognisable forecast."""
+
+    instances: list = []
+
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self.fit_rows = None
+        _FakeProphet.instances.append(self)
+
+    def fit(self, df):
+        self.fit_rows = len(df)
+        return self
+
+    def make_future_dataframe(self, periods, freq="D"):
+        return pd.DataFrame({"ds": pd.bdate_range("2026-06-01", periods=periods)})
+
+    def predict(self, future):
+        n = len(future)
+        return pd.DataFrame({"yhat": [123.0] * n, "yhat_lower": [120.0] * n, "yhat_upper": [126.0] * n})
+
+
+def _unbind_prophet(monkeypatch, fe) -> None:
+    """Remove a bound ``Prophet`` global for this test only. The ``setitem`` records
+    whether it was bound, so teardown leaves the module exactly as it was found
+    (``delitem`` alone records nothing for an absent key)."""
+    monkeypatch.setitem(fe.__dict__, "Prophet", None)
+    monkeypatch.delitem(fe.__dict__, "Prophet")
+
+
+class TestRunProphetForecastLazyProphet:
+    def test_availability_is_a_real_module_global_without_importing_prophet(self):
+        import forecasting_engine as fe
+
+        assert isinstance(fe.__dict__["PROPHET_AVAILABLE"], bool)
+        with pytest.raises(AttributeError, match="has no attribute 'NoSuchName'"):
+            fe.NoSuchName  # noqa: B018 - __getattr__ handles only "Prophet"
+
+    def test_a_patched_fake_prophet_is_the_class_the_fit_uses(self, monkeypatch):
+        import forecasting_engine as fe
+
+        monkeypatch.setattr(fe, "PROPHET_AVAILABLE", True)
+        monkeypatch.setattr(fe, "Prophet", _FakeProphet, raising=False)
+        monkeypatch.setattr(_FakeProphet, "instances", [])
+        history = _prophet_history()
+
+        result = fe.ForecastingEngine().run_prophet_forecast(history, 30)
+
+        assert result == (123.0, 120.0, 126.0)
+        assert len(_FakeProphet.instances) == 1
+        fake = _FakeProphet.instances[0]
+        assert fake.kwargs == {
+            "daily_seasonality": False, "weekly_seasonality": True, "yearly_seasonality": False,
+        }
+        assert fake.fit_rows == len(history)
+
+    def test_real_prophet_is_imported_on_first_use_and_bound(self, monkeypatch):
+        prophet = pytest.importorskip("prophet")
+        import forecasting_engine as fe
+
+        monkeypatch.setattr(fe, "PROPHET_AVAILABLE", True)
+        monkeypatch.setattr(fe, "_PROPHET_IMPORT_ERROR", None)
+        _unbind_prophet(monkeypatch, fe)
+
+        assert fe.Prophet is prophet.Prophet  # module __getattr__ -> lazy import
+        assert fe.__dict__["Prophet"] is prophet.Prophet  # bound: later lookups are plain globals
+
+        _unbind_prophet(monkeypatch, fe)
+        yhat, lower, upper = fe.ForecastingEngine().run_prophet_forecast(_prophet_history(), 5)
+        assert all(np.isfinite(v) for v in (yhat, lower, upper))
+        assert lower <= yhat <= upper
+        assert fe.__dict__["Prophet"] is prophet.Prophet
+
+    def test_a_broken_install_is_a_nan_triple_and_one_warning(self, monkeypatch, caplog):
+        import forecasting_engine as fe
+
+        monkeypatch.setitem(sys.modules, "prophet", None)  # installed, but the import raises
+        monkeypatch.setattr(fe, "PROPHET_AVAILABLE", True)
+        monkeypatch.setattr(fe, "_PROPHET_IMPORT_ERROR", None)
+        _unbind_prophet(monkeypatch, fe)
+        engine = fe.ForecastingEngine()
+
+        with caplog.at_level("DEBUG", logger="ForecastingEngine"):
+            first = engine.run_prophet_forecast(_prophet_history(), 30)
+            second = engine.run_prophet_forecast(_prophet_history(), 30)
+
+        for triple in (first, second):
+            assert len(triple) == 3 and all(np.isnan(v) for v in triple), triple
+        warnings = [
+            r for r in caplog.records if r.name == "ForecastingEngine" and r.levelname == "WARNING"
+        ]
+        assert len(warnings) == 1, [r.getMessage() for r in warnings]
+        assert "failed to import" in warnings[0].getMessage()
+        assert isinstance(fe._PROPHET_IMPORT_ERROR, ImportError)
+        assert "Prophet" not in fe.__dict__
+        # Attribute access fails as AttributeError, so monkeypatch.setattr(..., raising=False)
+        # and getattr(..., default) still work on a machine without a usable prophet.
+        assert getattr(fe, "Prophet", None) is None
+
+    def test_an_uninstalled_prophet_never_attempts_the_import(self, monkeypatch, caplog):
+        import forecasting_engine as fe
+
+        monkeypatch.setitem(sys.modules, "prophet", None)
+        monkeypatch.setattr(fe, "PROPHET_AVAILABLE", False)
+        monkeypatch.setattr(fe, "_PROPHET_IMPORT_ERROR", None)
+        _unbind_prophet(monkeypatch, fe)
+
+        with caplog.at_level("DEBUG", logger="ForecastingEngine"):
+            triple = fe.ForecastingEngine().run_prophet_forecast(_prophet_history(), 30)
+            assert getattr(fe, "Prophet", None) is None
+
+        assert all(np.isnan(v) for v in triple)
+        assert fe._PROPHET_IMPORT_ERROR is None  # nothing tried, nothing cached
+        assert not [r for r in caplog.records if r.levelname == "WARNING"]
+
+
+# --------------------------------------------------------------------------------------
 # The import really is lazy (fresh interpreter, so nothing else pre-loaded it)
 # --------------------------------------------------------------------------------------
-def test_importing_the_engines_does_not_load_vectorbt_yfinance_or_sklearn():
+def test_importing_the_engines_does_not_load_heavy_optional_libraries():
     child = textwrap.dedent(
         """
         import json, sys
         sys.path.insert(0, sys.argv[1])
         import data_engine, forecasting_engine, simulation_engine  # noqa: F401
-        heavy = ("vectorbt", "yfinance", "sklearn")
+        heavy = ("vectorbt", "yfinance", "sklearn", "prophet", "cmdstanpy")
         print("RESULT" + json.dumps({m: (m in sys.modules) for m in heavy}))
         """
     )

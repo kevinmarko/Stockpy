@@ -166,13 +166,77 @@ class _WorkerFunctionRef:
 _FIT_PREDICT_CNN_LSTM = _WorkerFunctionRef("fit_predict_cnn_lstm")
 _LOAD_PREDICT_CNN_LSTM = _WorkerFunctionRef("load_predict_cnn_lstm")
 
-# Import libraries with robust fallback flags
+# Prophet is imported lazily (2026-11). ``from prophet import Prophet`` pulls in
+# cmdstanpy and cost ~0.6 s in every process that imports this module (each
+# pytest-xdist worker, the MCP server, scripts), most of which never fit a
+# Prophet model. PROPHET_AVAILABLE says whether it is installed, without
+# importing it; the class is imported on first use by ``_prophet_class()`` and
+# bound as the module global ``Prophet``, which is also what a plain
+# ``forecasting_engine.Prophet`` attribute access resolves to (module
+# ``__getattr__`` below). The fit site must keep looking the class up through
+# that module global, never a function-local ``from prophet import Prophet``:
+# tests patch ``forecasting_engine.Prophet`` with a fake, and a local import
+# would shadow the patch. A present-but-broken install (find_spec succeeds, the
+# import raises) is reported once at WARNING and every Prophet forecast is
+# then the same NaN triple as an uninstalled one (CONSTRAINT #4 / #6).
 try:
-    from prophet import Prophet  # type: ignore
-    PROPHET_AVAILABLE = True
-except ImportError:
+    PROPHET_AVAILABLE = importlib.util.find_spec("prophet") is not None
+except (ImportError, ValueError):
     PROPHET_AVAILABLE = False
+if not PROPHET_AVAILABLE:
     logger.debug("prophet library not available. Prophet forecasting will fall back.")
+
+_PROPHET_IMPORT_LOCK = threading.Lock()
+# The exception the lazy prophet import raised, or None while it has not
+# failed. Set once; later calls then skip the import (and the warning).
+_PROPHET_IMPORT_ERROR: Optional[BaseException] = None
+
+
+def _prophet_class() -> Optional[type]:
+    """The ``prophet.Prophet`` class, imported on first use; None when unusable.
+
+    Returns the module global ``Prophet`` when it is already bound (an earlier
+    import, or a test's patched fake), else imports prophet and binds it.
+    Returns None without trying when prophet is not installed, and None when
+    the import failed (logged once at WARNING, then cached): the caller turns
+    None into the NaN triple, never into a forecast.
+    """
+    global _PROPHET_IMPORT_ERROR
+    cls = globals().get("Prophet")
+    if cls is not None:
+        return cls
+    if not PROPHET_AVAILABLE or _PROPHET_IMPORT_ERROR is not None:
+        return None
+    with _PROPHET_IMPORT_LOCK:
+        cls = globals().get("Prophet")
+        if cls is not None:
+            return cls
+        if _PROPHET_IMPORT_ERROR is not None:
+            return None
+        try:
+            from prophet import Prophet as _imported  # type: ignore
+        except Exception as exc:  # noqa: BLE001 - broken install -> Prophet excluded (NaN), never a crash
+            _PROPHET_IMPORT_ERROR = exc
+            logger.warning(
+                "prophet is installed but failed to import (%s: %s). Prophet forecasts "
+                "are excluded (NaN) for the rest of this process.",
+                type(exc).__name__, exc,
+            )
+            return None
+        globals()["Prophet"] = _imported
+        return _imported
+
+
+def __getattr__(name: str) -> Any:
+    """Module attribute fallback (PEP 562), only for the lazily imported ``Prophet``."""
+    if name == "Prophet":
+        cls = _prophet_class()
+        if cls is not None:
+            return cls
+        raise AttributeError(
+            f"module {__name__!r} has no attribute 'Prophet' (prophet is not installed or failed to import)"
+        ) from _PROPHET_IMPORT_ERROR
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # Per-sector primary-forecast config: ``days`` (the Target_Days horizon for
 # ARIMA / MC_Target / MC_Lower / MC_Upper) and ``model`` (the preferred model
@@ -937,6 +1001,15 @@ class ForecastingEngine:
                     model = None
 
             if model is None:
+                # Resolved through the module global (lazy import above); a
+                # broken install yields None -> the NaN triple, never a value.
+                # It runs BEFORE the setLevel below: importing prophet sets its
+                # own logger to INFO, which would undo the silencing on the
+                # first fit of the process.
+                prophet_cls = _prophet_class()
+                if prophet_cls is None:
+                    return nan_triplet
+
                 # Silence Prophet logger
                 logging.getLogger('prophet').setLevel(logging.ERROR)
 
@@ -948,7 +1021,7 @@ class ForecastingEngine:
                 # Ensure ds is timezone-naive
                 df_prophet['ds'] = pd.to_datetime(df_prophet['ds']).dt.tz_localize(None)
 
-                model = Prophet(daily_seasonality=False, weekly_seasonality=True, yearly_seasonality=False)
+                model = prophet_cls(daily_seasonality=False, weekly_seasonality=True, yearly_seasonality=False)
                 with _quiet_fit_warnings():
                     model.fit(df_prophet)
 
