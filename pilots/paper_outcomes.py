@@ -18,7 +18,8 @@ platform closes is already in ``paper_closed_trades`` (with the entry decision's
 Contract (WS4's API and UI are built against it; do not rename fields)::
 
     {"generated_at", "since", "min_n": {"stats", "sharpe", "ic"},
-     "strategies": [...], "modules": [...], "forward_tests": [...]}
+     "strategies": [...], "modules": [...], "forward_tests": [...],
+     "kelly_pace": {...}}   # sizing/kelly_pace.py; ignores ``since``
 
 Formulas (all ``*_pct`` and ``win_rate`` are FRACTIONS: 0.012 = 1.2%):
 
@@ -400,8 +401,11 @@ def _empty(since: Optional[str], error: Optional[str] = None) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 # public API
 # ---------------------------------------------------------------------------
-def compute_paper_outcomes(since: Optional[str] = None, db_url: Optional[str] = None) -> Dict[str, Any]:
-    """Realized paper outcomes (see module docstring). Never raises."""
+def compute_paper_outcomes(since: Optional[str] = None, db_url: Optional[str] = None,
+                           *, include_kelly_pace: bool = True) -> Dict[str, Any]:
+    """Realized paper outcomes (see module docstring), plus ``kelly_pace`` unless
+    ``include_kelly_pace`` is False (the dynamic weights' per-cycle paper loader
+    does not need it). Never raises."""
     try:
         since_naive: Optional[str] = None
         if since:
@@ -410,10 +414,28 @@ def compute_paper_outcomes(since: Optional[str] = None, db_url: Optional[str] = 
                 return _empty(since, f"invalid since {since!r} (expected an ISO date or datetime)")
             since_naive = dt.replace(tzinfo=None).isoformat(sep=" ")
         closed, opened, snaps, valid = _read_all(db_url, since_naive)
-        return _build(since, closed, opened, snaps, valid)
+        out = _build(since, closed, opened, snaps, valid)
     except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
         logger.warning("compute_paper_outcomes failed: %s", exc)
-        return _empty(since, f"{type(exc).__name__}: {exc}"[:300])
+        out = _empty(since, f"{type(exc).__name__}: {exc}"[:300])
+    if include_kelly_pace:
+        out["kelly_pace"] = _kelly_pace()
+    return out
+
+
+def _kelly_pace() -> Dict[str, Any]:
+    """The Kelly sample's pace and projected fill date (``sizing/kelly_pace.py``,
+    backlog F5). Lazy import: it reads the transactions ``trades`` ledger Kelly
+    reads (pandas), not the paper ledgers above, and ignores ``since`` (the Kelly
+    sample has its own start, ``KELLY_SAMPLE_START_DATE``). Never raises."""
+    try:
+        from sizing.kelly_pace import collect_kelly_pace
+
+        return collect_kelly_pace()
+    except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
+        return {"status": "unavailable", "reason": f"{type(exc).__name__}: {exc}"[:300],
+                "projected_date": None, "trades_per_week": None, "n_sample": None,
+                "trades_needed": None, "kelly_min_trades": None}
 
 
 def _build(since, closed, opened, snaps, valid) -> Dict[str, Any]:
