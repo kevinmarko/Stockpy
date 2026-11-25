@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `1f0f4e6d49aecb5d81a47dcd057cee0c315bf41f`
+- Measured at commit: `059e0b5f3d481d6390495acf213230c80a7d8a88`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -245,7 +245,7 @@ _S.settings, _dsr_settings, _gravity_settings, _guard_settings, _mt_settings, _o
 
 | Form | Total reads | Distinct fields reached |
 |---|---|---|
-| (a) `settings.KEY` | 893 | 280 |
+| (a) `settings.KEY` | 895 | 280 |
 | (b) `getattr(settings, "KEY", default)` | 426 | 232 |
 | (c) `getattr(settings, <var>)` (dynamic) | 28 sites | n/a — key not statically known |
 | (d) `os.environ` / `os.getenv("KEY")` | 2 | 2 |
@@ -271,7 +271,7 @@ referenced by name somewhere and is probably read dynamically.
 | `PROMPT_MAX_CHARS` | _none_ | no read and no name reference found |
 | `PROMPT_REGISTRY_REFRESH_SECONDS` | `Gravity AI Review Suite.py:10541` | likely read dynamically |
 | `SENTIMENT_PIT_MIN_MONTHS` | _none_ | no read and no name reference found |
-| `UNIVERSE_SYNC_ENABLED` | `api/data_api.py:1648`, `pilots/feature_flags.py:49` | likely read dynamically |
+| `UNIVERSE_SYNC_ENABLED` | `api/data_api.py:1666`, `pilots/feature_flags.py:49` | likely read dynamically |
 
 ### Fields reachable ONLY via form (b) or (d), never via (a) — **166**
 
@@ -475,8 +475,8 @@ The key is not a literal, so no static analysis can attribute these to a field n
 | `execution/validation_owner.py:268` | `getattr(settings_obj, setting, None)` |
 | `llm/status_store.py:212` | `getattr(settings, attr, None)` |
 | `observability/data_health.py:580` | `getattr(settings, name)` |
-| `runtime_flags_writer.py:968` | `getattr(settings_module.settings, key, None)` |
-| `runtime_flags_writer.py:977` | `getattr(settings_module.settings, key, None)` |
+| `runtime_flags_writer.py:969` | `getattr(settings_module.settings, key, None)` |
+| `runtime_flags_writer.py:978` | `getattr(settings_module.settings, key, None)` |
 | `scripts/scoring_parity_diff.py:453` | `getattr(settings, key)` |
 | `scripts/step5_4_verify_cycle.py:167` | `getattr(settings, key, None)` |
 | `scripts/step5_4_verify_cycle.py:275` | `getattr(settings, name)` |

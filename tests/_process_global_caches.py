@@ -179,7 +179,8 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
         "data.google_trends_client:_last_request_time",
     ),
     _WARN_ONCE: (
-        "data.cross_process_throttle:_no_fcntl_warned", "data.historical_store:_FROZEN_WARNED",
+        "data.cross_process_throttle:_no_fcntl_warned", "data.cross_process_throttle:_nonfinite_warned",
+        "data.historical_store:_FROZEN_WARNED",
         "data.historical_store:_NEWER_SCHEMA_WARNED", "data.historical_store:_NYSE_CALENDAR_FALLBACK_WARNED",
         "data.market_data:_fmp_bars_adjustment_warned", "data.rag_index:_faiss_threads_capped",
         "data.robinhood_login:_warned_no_xlock", "data.sentiment_sources:_UNKNOWN_SOURCES_WARNED",

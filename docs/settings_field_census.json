@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "1f0f4e6d49aecb5d81a47dcd057cee0c315bf41f",
+    "git_commit": "059e0b5f3d481d6390495acf213230c80a7d8a88",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3085,7 +3085,7 @@
           "route": "/data/ai/commentary/{symbol}",
           "method": "POST",
           "function": "generate_commentary",
-          "line": 1365,
+          "line": 1383,
           "writes_env": false,
           "env_write_calls_direct": [],
           "env_write_calls_via_helper": [],
@@ -3102,7 +3102,7 @@
           "route": "/data/ai/chart/{symbol}",
           "method": "POST",
           "function": "generate_chart_insight",
-          "line": 1408,
+          "line": 1426,
           "writes_env": false,
           "env_write_calls_direct": [],
           "env_write_calls_via_helper": [],
@@ -3119,7 +3119,7 @@
           "route": "/data/ai/research/{symbol}",
           "method": "POST",
           "function": "generate_research",
-          "line": 1510,
+          "line": 1528,
           "writes_env": false,
           "env_write_calls_direct": [],
           "env_write_calls_via_helper": [],
@@ -3136,7 +3136,7 @@
           "route": "/data/sync",
           "method": "POST",
           "function": "post_data_sync",
-          "line": 1659,
+          "line": 1677,
           "writes_env": false,
           "env_write_calls_direct": [],
           "env_write_calls_via_helper": [],
@@ -3157,7 +3157,7 @@
           "route": "/api/chat",
           "method": "POST",
           "function": "chat_endpoint",
-          "line": 2248,
+          "line": 2266,
           "writes_env": false,
           "env_write_calls_direct": [],
           "env_write_calls_via_helper": [],
@@ -3220,7 +3220,7 @@
     ],
     "distinct_settings_alias_count": 27,
     "form_a_attribute": {
-      "total_reads": 893,
+      "total_reads": 895,
       "distinct_fields": 280,
       "counts": {
         "OUTPUT_DIR": 134,
@@ -3271,6 +3271,7 @@
         "HMM_N_STATES": 4,
         "HMM_REGIME_CALIBRATION_ENABLED": 4,
         "JULES_API_KEY": 4,
+        "MACRO_REFRESH_HOURS": 4,
         "MCP_DATABASE_URL_RO": 4,
         "META_LABEL_MIN_CONFIDENCE": 4,
         "MULTIFACTOR_MICROCAP_THRESHOLD": 4,
@@ -3358,7 +3359,6 @@
         "LLM_COMMENTARY_TIMEOUT_SECONDS": 2,
         "LLM_WRITES_ENABLED": 2,
         "MACRO_GATE_WRITES_ENABLED": 2,
-        "MACRO_REFRESH_HOURS": 2,
         "MARKET_DATA_BARS_TTL_SECONDS": 2,
         "MARKET_DATA_LATENCY_TRACKING_ENABLED": 2,
         "MARKET_DATA_QUOTE_TTL_SECONDS": 2,
@@ -3863,12 +3863,12 @@
         },
         {
           "file": "runtime_flags_writer.py",
-          "line": 968,
+          "line": 969,
           "expr": "getattr(settings_module.settings, key, None)"
         },
         {
           "file": "runtime_flags_writer.py",
-          "line": 977,
+          "line": 978,
           "expr": "getattr(settings_module.settings, key, None)"
         },
         {
@@ -4334,7 +4334,7 @@
       {
         "field": "UNIVERSE_SYNC_ENABLED",
         "name_literal_sites": [
-          "api/data_api.py:1648",
+          "api/data_api.py:1666",
           "pilots/feature_flags.py:49"
         ],
         "name_literal_site_count": 2,
