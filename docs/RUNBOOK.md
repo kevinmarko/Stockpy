@@ -1463,7 +1463,7 @@ order `error`, rule-arm `skips`, shadow `ext_unpriced`)
 
 | Reason | Meaning | Action |
 |---|---|---|
-| `ext_spread_too_wide` | spread > `PAPER_EXT_MAX_SPREAD_BPS` (75) | normal for thin names |
+| `ext_spread_too_wide` | spread > `PAPER_EXT_MAX_SPREAD_BPS` (75) for an entry, > `PAPER_EXT_EXIT_MAX_SPREAD_BPS` (300) for an exit / stop | normal for thin names |
 | `ext_stale_quote` | quote older than `PAPER_EXT_MAX_QUOTE_AGE_SECONDS` (300 s) or printed before the session opened | normal for quiet names |
 | `ext_no_quote` | no quote, or a zero bid/ask size | normal pre-market |
 | `ext_bad_quote` | crossed / non-positive / malformed quote | check one by hand if it repeats |
@@ -1479,6 +1479,19 @@ Exits are re-priced off a fresh bid right before submission with the wider
 `PAPER_EXT_EXIT_LIMIT_BUFFER_BPS` (50 bps); an exit the bid still fell through is logged as
 `Extended-hours (pre) exits rejected as not marketable this cycle: SYM=n` — if one name repeats
 every cycle in a fast gap, raise the exit buffer (paper only) or wait for the open.
+**Stops on thin names.** A held name with no fill-usable bid still gets its ATR stop judged, on a
+stop-check bid: the same session's quote up to `PAPER_EXT_STOP_CHECK_MAX_AGE_SECONDS` (2 h) old
+and `PAPER_EXT_STOP_CHECK_MAX_SPREAD_BPS` (500) wide (log: `Extended-hours (post) ATR stops judged
+on a stop-check bid ... N triggered [...]`). A triggered stop is sent only with a fresh fill-usable
+bid at submission; otherwise `Exit SYM not sent this post-market cycle: no usable bid at
+submission (...)` and it is re-checked every cycle (at the latest the 04:00 pre-market or the
+open). `ATR stop not evaluated for SYM: price_unavailable` now means the name had no quote at all
+from this session (or one wider than 500 bps). All five are paper-only settings.
+A name whose quote just stands unchanged (thin after-hours names often do for 20-50 min)
+stays not-sent: the one forced re-read at submission returns the same old print, so expect
+the stop to fill at the next fresh print, the 04:00 pre-market or the open. A stop whose fresh
+bid is back above the stop level is held (`stop_not_confirmed`). Wide-but-fresh quotes (up to
+300 bps) do fill.
 The daily-loss limit's start-of-day equity is now taken at the day's first tradable cycle
 (usually 04:00 ET pre-market), so it includes the overnight gap.
 Expect, from the 2026-11-25 sample, about half the names to be unquotable pre-market.
@@ -1660,6 +1673,22 @@ the repo: `<LOCAL_DATA_ROOT>/logs/nightly_ci/latest.log` (newest run, the `local
 table is at the end), one `nightly_ci_<stamp>.log` per run (kept 30 days) and `last_status`
 (`<stamp> exit=<rc> log=<path>`; `exit=0` means every step passed). The nightly suite hits live
 upstreams, so a red run can be upstream flake: read the failing test before acting on it.
+
+**Settings artifacts.** Before the suite, the job refreshes the three generated settings
+artifacts on main (`docs/settings_field_census.json`/`.md`, `docs/settings_liveness.json`) with
+`scripts/regenerate_settings_artifacts.py --push`. Pull requests no longer regenerate them
+(`docs/known_issues/generated_settings_artifacts_pr_conflicts_2026_11.md`). It works in a throwaway
+`git worktree` of a fresh `origin/main`, never in your checkout, and does nothing when the
+freshness tests already pass (a changed `meta.git_commit` alone is not stale). Otherwise it
+regenerates, refuses to commit if any other file changed, re-runs the freshness tests, commits
+only those three files and pushes to `main` without forcing; a push that lost a race is retried
+once from a fresh fetch. Its result is `<LOCAL_DATA_ROOT>/logs/nightly_ci/settings_artifacts_status`
+(`exit=0` fresh or pushed, `1` a step failed, `3` another file changed, `4` the push was rejected,
+for example by a branch rule), and it never changes the suite's exit code. Turn it off with
+`NIGHTLY_REGEN_SETTINGS_ARTIFACTS=0` in the plist's `EnvironmentVariables`. Try it by hand as a
+dry run (no push): `.venv/bin/python scripts/regenerate_settings_artifacts.py`. To check a tree's
+artifacts yourself: `STOCKPY_CHECK_GENERATED_ARTIFACTS=1 pytest tests/test_measure_settings_census.py
+tests/test_settings_liveness.py`.
 
 **Uninstall:**
 

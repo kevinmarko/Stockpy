@@ -176,7 +176,7 @@ def _record_broker_market_clock(ctx: "RunContext") -> Optional[dict]:
     shadow legs act on ONE reading). ``{"at", "open", "session"}``: ``open``
     is the regular-hours reading, ``session`` the paper session
     (``shared.market_hours.paper_session``: "regular" / "pre" / "post" /
-    None = closed). In "pre"/"post" the cycle's one shared
+    None = closed). In "regular"/"pre"/"post" the cycle's one shared
     ``ExtendedQuoteBook`` is created here and stored under
     ``execution.extended_quotes.CTX_BOOK_KEY`` (main_pipeline, every sleeve
     and the shadow ledger price off it), with the cycle-wide quote budget
@@ -201,7 +201,12 @@ def _record_broker_market_clock(ctx: "RunContext") -> Optional[dict]:
             )
         clock = {"at": at, "open": is_open, "session": session}
         ctx.context_extras[_BROKER_MARKET_CLOCK_KEY] = clock
-        if session in ("pre", "post"):
+        # The regular session gets the shared book too: the paper broker
+        # prices a stale-FMP-quote order off its fresh bid/ask
+        # (FMPPaperBroker._bid_ask_fallback). Every other book consumer is
+        # gated on the extended session, and a regular cycle fetches only the
+        # stale-quote symbols (never a prefetch).
+        if session in ("pre", "post", "regular"):
             from execution.extended_quotes import CTX_BOOK_KEY, ExtendedQuoteBook
 
             if ctx.context_extras.get(CTX_BOOK_KEY) is None:
@@ -2282,12 +2287,19 @@ def _record_symbol_ratings(dashboard_df: Optional[pd.DataFrame], cycle_id: str) 
         if _raw_action is None or (isinstance(_raw_action, float) and pd.isna(_raw_action)):
             continue
         _score = float(_raw_score)
+        # NaN "Robinhood Shares" = the account snapshot was unknown this cycle
+        # (StrategyEvalStep writes 0.0 for a measured "not held"). Record the
+        # holding as unknown (None), never as a fabricated "not held"
+        # (CONSTRAINT #4): auto-drop reads the newest row's holding
+        # (docs/known_issues/symbol_rating_unknown_holding_recorded_not_held_2026_11.md).
+        _shares = pd.to_numeric(row.get("Robinhood Shares", 0.0), errors="coerce")
+        _is_held = None if pd.isna(_shares) else bool(float(_shares) > 0)
         events.append({
             "symbol": row["Symbol"],
             "score": _score,
             "action_signal": str(_raw_action) or None,
             "tier": classify_tier(_score, settings.SYMBOL_RATING_BAD_SCORE_THRESHOLD),
-            "is_held": float(row.get("Robinhood Shares", 0.0) or 0.0) > 0,
+            "is_held": _is_held,
             "cycle_id": cycle_id,
         })
     SymbolRatingStore().record_ratings(events, cycle_id=cycle_id)
@@ -2344,20 +2356,22 @@ def _apply_symbol_rating_columns(dashboard_df: pd.DataFrame) -> None:
         symbols_upper.map(cycles_by_symbol).astype(float).fillna(0.0)
     )
 
-    # Vectorized (was dashboard_df.apply(_excluded, axis=1)). NaN-safe by
-    # construction: pandas' `NaN > 0` and `NaN.notna()`-guarded comparisons
-    # both evaluate False the same way the original per-row `float(x) or 0.0`
-    # / `pd.notna(cycles)` guards did -- no behavior change, see the PR
-    # description for the full equivalence argument.
+    # Vectorized (was dashboard_df.apply(_excluded, axis=1)). NaN shares are
+    # handled explicitly below (unknown holding), not by `NaN > 0` being False.
     shares_col = (
         dashboard_df["Robinhood Shares"]
         if "Robinhood Shares" in dashboard_df.columns
         else pd.Series(0.0, index=dashboard_df.index)
     )
-    is_held = pd.to_numeric(shares_col, errors="coerce").fillna(0.0) > 0
+    shares_num = pd.to_numeric(shares_col, errors="coerce")
+    # NaN shares = the Robinhood snapshot was unknown: the holding is unknown,
+    # so the symbol never shows as excluded -- the same fail-open rule as
+    # SymbolRatingStore.get_excluded_symbols (B5). A missing column keeps the
+    # old "not held" reading (only test frames lack it).
+    held_or_unknown = shares_num.isna() | (shares_num > 0)
     cycles = dashboard_df['Symbol_Rating_Consecutive_Bad_Cycles']
     dashboard_df['Symbol_Rating_Excluded'] = np.where(
-        is_held, "No", np.where(cycles >= threshold, "Yes", "No")
+        held_or_unknown, "No", np.where(cycles >= threshold, "Yes", "No")
     )
 
 
@@ -5224,6 +5238,56 @@ class AgenticQueueStep(PipelineStep):
         return queue_path
 
 
+class PaperCorporateActionsStep(PipelineStep):
+    """Applies stock splits and cash dividends to the paper
+    ledger (``execution/paper_corporate_actions.py``), right after
+    ``AsyncDataFetchStep``: the first point the cycle knows whether its data is
+    synthetic, and before any step marks or trades the paper account.
+
+    Paper ledger only (never the Robinhood account), so ``ADVISORY_ONLY`` does
+    not gate it; ``PAPER_CORPORATE_ACTIONS_ENABLED`` does. Writes nothing on a
+    synthetic, abandoned or forced-account (dry-run) cycle, and checks
+    ``should_persist(ctx)`` again before every write. Each symbol is fetched
+    from FMP once per ET session; FMP unavailable = nothing applied, retried
+    next cycle. Never raises.
+    """
+    name = "paper_corporate_actions"
+
+    async def run(self, ctx: RunContext) -> None:
+        if not getattr(settings, "PAPER_CORPORATE_ACTIONS_ENABLED", True):
+            return
+        if not should_persist(ctx) or ctx.force_account:
+            telemetry.info("Paper corporate actions skipped: synthetic, abandoned or dry-run cycle.")
+            return
+        try:
+            from data.paper_account_store import PaperAccountStore
+            from execution.paper_corporate_actions import run_paper_corporate_actions
+
+            def _run() -> Any:
+                return run_paper_corporate_actions(
+                    PaperAccountStore(), may_persist=lambda: should_persist(ctx))
+
+            report = await asyncio.to_thread(_run)
+        except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6: never crash the cycle
+            telemetry.error(f"Paper corporate actions failed (nothing applied this cycle): {exc}")
+            return
+        ctx.context_extras["paper_corporate_actions"] = report.to_dict()
+        applied = [s for s in report.splits if s.get("status") == "applied"]
+        booked = [d for d in report.dividends if d.get("status") == "applied"]
+        if applied or booked or report.payments or report.fetch_failed or report.new_attention:
+            telemetry.info(
+                "Paper corporate actions (%s): %d split(s) applied, %d dividend(s) booked, "
+                "%d dividend payment(s), %d fetch/symbol failure(s) (retried next cycle), "
+                "%d new item(s) needing review.",
+                report.session_date, len(applied), len(booked), len(report.payments),
+                len(report.fetch_failed), len(report.new_attention),
+            )
+        if report.attention:
+            telemetry.warning(
+                "Paper corporate actions: %d ledger item(s) need operator review (see "
+                "state_snapshot.json paper_corporate_actions.attention).", len(report.attention))
+
+
 class BrokerExecutionStep(PipelineStep):
     """Executes gated paper orders on the local FMP paper ledger
     (``main_orchestrator._execute_broker_orders``) from the strategy Kelly
@@ -5723,6 +5787,13 @@ class StateSnapshotStep(PipelineStep):
         # used this cycle, so off/shadow snapshots stay byte-identical.
         if ctx.context_extras.get(MODE_USED_KEY) == "primary":
             snapshot_kwargs["recommendations"] = list(ctx.recommendations or [])
+        # PaperCorporateActionsStep's summary (only to a writer that names the
+        # parameter; a stand-in keeps its call shape).
+        if _accepts_kwarg(_write_state_snapshot, "paper_corporate_actions"):
+            from execution.paper_corporate_actions import snapshot_summary
+
+            snapshot_kwargs["paper_corporate_actions"] = snapshot_summary(
+                ctx.context_extras.get("paper_corporate_actions"))
         # Re-checked right before the write (pipeline/cycle_abandon.py): the
         # cycle may have been abandoned while this step was building the payload.
         if is_cycle_abandoned(ctx):

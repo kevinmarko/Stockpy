@@ -369,7 +369,9 @@ def _ctx():
 
 
 @pytest.mark.parametrize("regular,session,want_book", [
-    (False, "pre", True), (False, "post", True), (True, "regular", False), (False, None, False),
+    # The regular session shares a book too (paper-stale-exit-bid-ask): the
+    # broker prices a stale-FMP-quote order off its fresh bid/ask.
+    (False, "pre", True), (False, "post", True), (True, "regular", True), (False, None, False),
 ])
 def test_broker_clock_records_session_and_shares_one_book(monkeypatch, regular, session, want_book):
     import pipeline.production_steps as ps

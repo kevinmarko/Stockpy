@@ -215,7 +215,7 @@ provider).
 
 ### Symbol rating and automatic exclusion
 
-Every tracked symbol gets a GOOD/BAD rating from the platform's scoring engine each cycle, persisted to a durable history (`rating/symbol_rating_store.py`). When `SYMBOL_RATING_AUTO_DROP_ENABLED` is turned on (it's `False` by default), a symbol with enough consecutive BAD-rated cycles in a row (`SYMBOL_RATING_DROP_THRESHOLD_CYCLES`, 5 by default) can be automatically excluded from tracking and buying — but a symbol you currently hold is **never** auto-excluded, regardless of its rating streak. The Pilots PWA's Tracked Universe screen (`GET /data/sync-report`) shows each symbol's consecutive-BAD-cycle count and an "Excluded" badge for anything currently dropped; a "Re-include" button (`POST /universe/{symbol}/reinclude`) lets you manually undo an exclusion at any time without waiting for a GOOD-rated cycle.
+Every tracked symbol gets a GOOD/BAD rating from the platform's scoring engine each cycle, persisted to a durable history (`rating/symbol_rating_store.py`). When `SYMBOL_RATING_AUTO_DROP_ENABLED` is on (the default since 2026-11-21), a symbol with enough consecutive BAD-rated cycles in a row (`SYMBOL_RATING_DROP_THRESHOLD_CYCLES`, 5 by default) can be automatically excluded from tracking and buying — but a symbol you currently hold is **never** auto-excluded, regardless of its rating streak. If the Robinhood account could not be read when a symbol was last rated, its holding is recorded as unknown and it is not auto-excluded either: "don't know" means keep tracking. The Pilots PWA's Tracked Universe screen (`GET /data/sync-report`) shows each symbol's consecutive-BAD-cycle count and an "Excluded" badge for anything currently dropped; a "Re-include" button (`POST /universe/{symbol}/reinclude`) lets you manually undo an exclusion at any time without waiting for a GOOD-rated cycle.
 
 ---
 
@@ -727,6 +727,27 @@ stock trades:
 - `PAPER_FILL_MARKET_IMPACT_ENABLED=false` turns off the impact cost and the mid-size assumption.
   Backtests are not affected by any of this.
 
+### Splits and dividends on paper positions
+
+Once per ET session, before the cycle marks or trades the paper account, the daemon checks FMP for
+stock splits and cash dividends on every symbol the paper account holds (every owner: main pipeline,
+pilot, module and rule-arm sleeves) and applies the ones whose ex-date has come.
+
+- **Splits:** a position held across the ex-date gets qty × ratio and its average price ÷ ratio (a
+  4-for-1 turns 100 shares at $100 into 400 at $25), so its value and P&L don't jump. Shorts adjust the
+  same way. Its entry ATR and any rule-study shadow legs move to the new share basis too.
+- **Dividends:** a long held at the close before the ex-date earns shares × dividend; a short owes it.
+  The amount shows as accrued in equity from the ex-date and moves into cash on FMP's pay date (the
+  ex-date when FMP has none). It counts as that owner's income, not as a trade: no order, no closed
+  trade, nothing toward the track record or Kelly sizing.
+- Each action is applied once, however many cycles or restarts happen. When FMP can't be reached
+  nothing is applied and the next cycle retries. A position bought on or after the ex-date is left alone.
+- Two cases are left for you, logged at ERROR and recorded as skipped: a position with no recorded open
+  time, and a position that traded after a split it missed (its cost can't be split honestly). Options
+  are never adjusted.
+- `PAPER_CORPORATE_ACTIONS_ENABLED` (default on) turns it off. Details:
+  `docs/known_issues/paper_corporate_actions_2026_11.md`.
+
 On the Rule Tests screen, a study that was re-based shows a banner with the re-base instant: arm A is the
 no-caps control, each other arm changes one rule, and legs entered before that instant are excluded from
 the read (their close reason reads "Voided (pre-re-base arm)").
@@ -824,6 +845,52 @@ The *Paper outcomes* panel above it shows what each strategy and each signal mod
 ### Minimum paper trading period
 
 The preflight check requires **90 days** of continuous paper trading before going live. This is enforced via `PAPER_TRADING_START_DATE` in your `.env`.
+
+### Check paper costs against your real fills
+
+Paper results only predict real-money results if paper charges what real trades cost. The paper
+broker fills at FMP's last trade price and then deducts `TieredCostModel`'s charge (half the bid-ask
+spread for the stock's size tier, plus 5 bps for a market order, plus sell-side fees). This report
+compares that charge with what your real Robinhood fills actually cost.
+
+Run it on the Mac, where your real fills live (it reads them with a read-only database connection
+and writes nothing except the report):
+
+```bash
+cd ~/path/to/stockpy
+.venv/bin/python -m scripts.paper_cost_calibration --fetch --interval 1min \
+    --out ~/Desktop/paper_cost_calibration.md
+```
+
+- `--fetch` downloads intraday bars and today's market caps from FMP (read-only). If your FMP plan
+  refuses 1-minute bars, the fills come back as unmeasured with the reason. Try `--interval 5min`.
+  Hourly bars are too coarse: most fills will be more than the 5-minute limit from a bar, so they
+  stay unmeasured unless you raise `--max-reference-age-seconds`, which makes the numbers noisier.
+- `--since 2026-10-01`, `--symbol AAPL` narrow the fills. `--order-type limit` prices the model
+  without the market-order slippage (Robinhood does not record which type a fill was).
+- `--market-caps caps.csv` (`symbol,market_cap`) replaces today's caps with your own, for example
+  caps as of the fill dates.
+- `--quotes-csv quotes.csv` (`symbol,timestamp,bid,ask`, UTC) uses the bid/ask midpoint as the
+  reference when you have one. The platform does not store bid/ask history itself.
+
+**How to read it.** *Realized* is how far each fill was from the reference price, in basis points,
+with **positive meaning it cost you** (you bought above it or sold below it). *Model* is what paper
+would have charged for the same order. Each bucket (size tier, buy/sell, regular/extended session,
+order size) gets a verdict:
+
+| Verdict | Meaning | What it implies for paper |
+|---|---|---|
+| model too cheap | real fills cost more than paper charges, and the gap is bigger than the noise | paper results are **optimistic** |
+| model too expensive | real fills cost less | paper results are **pessimistic** |
+| within noise | no difference the data can detect | nothing to change yet |
+| too few fills (n=…) | fewer than 10 fills to compare | wait for more trades |
+| no model figure | extended-hours fills with no stored bid/ask, or overnight fills | paper prices these at the live bid/ask, so there is nothing stored to compare with |
+
+Read the per-tier and per-size rows, not only the "all fills" row. Errors in opposite directions
+(too cheap for large caps, too expensive for small caps) can cancel out in the pooled row. Fills with
+no usable reference price are listed at the end and left out. A reference price is never guessed.
+The exact definitions are in `docs/architecture/execution.md` ("Paper cost calibration vs real
+fills").
 
 ---
 

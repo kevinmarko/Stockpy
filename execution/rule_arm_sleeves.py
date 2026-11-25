@@ -568,6 +568,8 @@ class _Sleeve:
     positions: List[Any] = field(default_factory=list)
     entries_allowed: bool = False
     realized: float = 0.0
+    #: Paper dividend income (corporate actions): in equity, reported apart.
+    income: float = 0.0
     unrealized: float = 0.0
     fees: float = 0.0
     equity: float = float("nan")
@@ -707,6 +709,31 @@ def _realized_since(store: Any, sids: Sequence[str], since: datetime) -> Dict[st
     return {str(sid): {"realized_pnl": float(pnl or 0.0)} for sid, pnl in rows if sid}
 
 
+def _income_by_sid(store: Any, ids: Sequence[str],
+                   since_by_sid: Mapping[str, Optional[datetime]]) -> Dict[str, float]:
+    """Paper dividend income per sleeve (corporate-actions ledger), kept apart
+    from realized trade P&L. A re-based sleeve counts only ex-dates on/after
+    its start (ET date). {} when the store has no such read."""
+    fn = getattr(store, "corporate_action_income_by_strategy", None)
+    if not callable(fn):
+        return {}
+    from zoneinfo import ZoneInfo
+
+    out: Dict[str, float] = {}
+    plain = [x for x in ids if since_by_sid.get(x) is None]
+    if plain:
+        out.update(fn(plain) or {})
+    groups: Dict[str, List[str]] = {}
+    for x in ids:
+        since = since_by_sid.get(x)
+        if since is not None:
+            groups.setdefault(since.astimezone(ZoneInfo("America/New_York")).date().isoformat(),
+                              []).append(x)
+    for since_et, members in groups.items():
+        out.update(fn(members, since_ex_date=since_et) or {})
+    return {str(k): float(v) for k, v in out.items()}
+
+
 def _read_cycle_state(store: Any, sids: Sequence[str], held_sids: Sequence[str],
                       day_start: datetime, day_end: datetime,
                       cooldown_since: Optional[datetime], no_row_path: Path,
@@ -740,6 +767,11 @@ def _read_cycle_state(store: Any, sids: Sequence[str], held_sids: Sequence[str],
         out["stats"] = stats
     except Exception as exc:  # noqa: BLE001 -- realized P&L unknown: no new entries
         logger.warning("rule-arm sleeves: closed-trade stats unreadable (%s)", exc)
+    try:
+        out["income"] = _income_by_sid(store, ids, dict(since_by_sid or {}))
+    except Exception as exc:  # noqa: BLE001 -- income unknown: equity on trades only, as before the ledger
+        logger.warning("rule-arm sleeves: dividend income unreadable (%s); equity uses trades only", exc)
+        out["income"] = {}
     try:
         # Filled BUYs this ET session, the sleeves' and main_pipeline's
         # (count_filled_buys_between's filter, with symbols and times).
@@ -1182,10 +1214,21 @@ def _exit_for(pos: Any, row: Mapping[str, Any], multiple: Optional[float],
         return {"close_reason": reason, "detail": f"signal {sig}", "decision_context": ctx}, "signal"
     if multiple is None:
         return None, HOLD_STOP_UNKNOWN_STUDY
+    # Extended session: Price is the fill-usable bid; without one the stop is
+    # judged on the stop-check bid (detection only: the exit is sent only with
+    # a fresh fill-usable bid at submission), exactly as main_pipeline.
+    stop_px = row.get("Price")
+    try:
+        fill_px_ok = math.isfinite(float(stop_px))
+    except (TypeError, ValueError):
+        fill_px_ok = False
+    stop_check = not fill_px_ok and "Price_Stop_Check" in row
+    if stop_check:
+        stop_px = row.get("Price_Stop_Check")
     decision, why = evaluate_atr_stop(
         symbol=sym,
         entry_price=getattr(pos, "avg_entry_price", None),
-        price=row.get("Price"),
+        price=stop_px,
         entry_atr=entry_atr_from_indicators(indicators),
         current_atr=row.get("ATR"),
         multiple=multiple,
@@ -1196,11 +1239,17 @@ def _exit_for(pos: Any, row: Mapping[str, Any], multiple: Optional[float],
         row, held_qty=qty, entry_price=decision.entry_price, atr=decision.atr,
         atr_source=decision.atr_source, multiple=decision.multiple,
         stop_level=decision.stop_level, price_at_decision=decision.price_at_decision,
+        stop_check_quote=row.get("Stop_Check_Quote") if stop_check else None,
     )
     detail = (f"price {decision.price_at_decision:.6g} <= stop {decision.stop_level:.6g} "
               f"(entry {decision.entry_price:.6g} - {decision.multiple:g} x ATR "
               f"{decision.atr:.6g} [{decision.atr_source}])")
-    return {"close_reason": STOP_ATR_CLOSE_REASON, "detail": detail, "decision_context": ctx}, "triggered"
+    out = {"close_reason": STOP_ATR_CLOSE_REASON, "detail": detail, "decision_context": ctx}
+    if stop_check:
+        # Judged on a stop-check bid: sent only if a fresh bid confirms it.
+        out["stop_check"] = True
+        out["stop_level"] = decision.stop_level
+    return out, "triggered"
 
 
 def _entry_context(row: Mapping[str, Any], sleeve: _Sleeve, leg: Mapping[str, Any],
@@ -1392,7 +1441,7 @@ async def run_rule_arm_sleeves(
         if broker is None:
             from execution.fmp_paper_broker import FMPPaperBroker
 
-            broker = FMPPaperBroker(quote_book=quote_book) if ext is not None else FMPPaperBroker()
+            broker = FMPPaperBroker(quote_book=quote_book)
         store = getattr(broker, "store", None)
         # The one read nothing can run without: unknown positions -> failed.
         open_pos = await broker.get_open_positions()
@@ -1443,7 +1492,10 @@ async def run_rule_arm_sleeves(
                 quote_book.prefetch(held_syms + cand_syms,
                                     deadline_seconds=eq.prefetch_deadline_seconds(quote_book),
                                     not_before=nb, may_continue=_may_persist)
-                return eq.ext_price_rows(rows, quote_book, held_syms, not_before=nb, peek=True)
+                # Priced for SELLs (exit spread cap), each with its stop-check
+                # bid (detection only), exactly as main_pipeline.
+                return eq.ext_price_rows(rows, quote_book, held_syms, not_before=nb, peek=True,
+                                         exit=True, stop_check=True)
 
             try:
                 exit_rows, ext_bid_reason = await asyncio.to_thread(_bids)
@@ -1498,6 +1550,7 @@ async def run_rule_arm_sleeves(
             sl.unrealized, sl.gross, sl.study_gross = unreal, gross, own_gross
             sl.realized = (_float_or_nan((stats.get(sid) or {}).get("realized_pnl") or 0.0)
                            if stats is not None else nan)
+            sl.income = float((state.get("income") or {}).get(sid, 0.0))
             if fees is None:
                 sl.fees = nan
             elif not sl.pre_start:
@@ -1507,7 +1560,7 @@ async def run_rule_arm_sleeves(
             else:
                 sl.fees = sum(_float_or_nan(f) for (s_, sym_), f in fees_by_pos.items()
                               if s_ == sid and sym_ not in sl.pre_start)
-            sl.equity = sleeve_equity(sleeve_cash, sl.realized, sl.unrealized) - sl.fees
+            sl.equity = sleeve_equity(sleeve_cash, sl.realized + sl.income, sl.unrealized) - sl.fees
             total_gross += gross
         report.gross = _json_num(total_gross)
 
@@ -1580,6 +1633,8 @@ async def run_rule_arm_sleeves(
                     "price": _positive_finite(row.get("Price")),
                     "mark": abs(mv) / qty if qty else nan,
                     "pre_start": sym in sl.pre_start,
+                    "stop_check": bool(ex.get("stop_check")),
+                    "stop_level": ex.get("stop_level"),
                     "decision_context": ex["decision_context"]})
 
         # The no-row state depends only on the exit decisions above: written
@@ -1722,6 +1777,10 @@ async def run_rule_arm_sleeves(
             return filled, fpx, status
 
         # -- Exits first ------------------------------------------------------
+        # A symbol whose fresh exit bid could not be had this cycle (timeout,
+        # failure, unusable quote) is not asked again for the next sleeve
+        # holding it: one hung FMP read must not cost every sleeve its wait.
+        exit_bid_failed: Dict[str, Optional[str]] = {}
         for sid in order:
             sl = sleeves[sid]
             for o in sells.get(sid, []):
@@ -1735,10 +1794,25 @@ async def run_rule_arm_sleeves(
                 px = o["price"] if o["price"] is not None else nan
                 if ext is not None:
                     # A fresh bid right before submission (the prefetched one
-                    # may be minutes old); none usable: not sent, retried.
-                    _lim, _bid, _why = (None, None, ext_bid_reason.get(o["symbol"]) or eq.EXT_NOT_FETCHED) \
-                        if not math.isfinite(px) else await asyncio.to_thread(
-                            eq.fresh_exit_limit, quote_book, o["symbol"], not_before=nb)
+                    # may be minutes old, or unusable for a stop judged on its
+                    # stop-check bid); none usable: not sent, retried.
+                    if not math.isfinite(px) and not o.get("stop_check"):
+                        # No prefetched bid and not a stop-check stop: not
+                        # sent, exactly as main_pipeline skips such an exit.
+                        _lim, _bid, _why = None, None, ext_bid_reason.get(o["symbol"]) or eq.EXT_NOT_FETCHED
+                    elif o["symbol"] in exit_bid_failed:
+                        _lim, _bid, _why = None, None, exit_bid_failed[o["symbol"]]
+                    else:
+                        _lim, _bid, _why = await asyncio.to_thread(
+                            eq.fresh_exit_limit, quote_book, o["symbol"], not_before=nb,
+                            force_refresh=bool(o.get("stop_check")))
+                        if _lim is None:
+                            exit_bid_failed[o["symbol"]] = _why
+                    _lvl = o.get("stop_level") if o.get("stop_check") else None
+                    if _lim is not None and _lvl is not None and _bid is not None and _bid > _lvl:
+                        # Triggered on an older stop-check bid; the fresh bid is
+                        # back above the stop: held (as main_pipeline).
+                        _lim, _why = None, "stop_not_confirmed"
                     if _lim is None:
                         _note(sl, base, "skipped", _why)
                         continue
@@ -2221,6 +2295,7 @@ def _fill_report(report: RuleArmSleeveReport, sleeves: Mapping[str, _Sleeve],
             "entries_allowed": sl.entries_allowed,
             "sleeve_equity": None if est else _json_num(sl.equity),
             "realized_pnl": _json_num(sl.realized),
+            "income_pnl": _json_num(sl.income),
             "unrealized_pnl": None if est else _json_num(sl.unrealized),
             "open_entry_fees": _json_num(sl.fees), "gross": _json_num(sl.gross),
             "held": sorted(str(p.symbol).upper() for p in sl.held_longs()),

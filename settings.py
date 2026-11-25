@@ -709,6 +709,18 @@ class Settings(BaseSettings):
             "live defaults since #1249 match no replayed variant, so on it would withhold every BUY."
         ),
     )
+    PAPER_CORPORATE_ACTIONS_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Paper ledger only: once per ET session, before any paper mark or order, apply FMP "
+            "stock splits (qty x ratio, avg / ratio) and cash dividends (long credited, short "
+            "debited, paid on FMP's pay date) to open paper positions held across the ex-date, "
+            "exactly once per symbol/ex-date (paper_corporate_actions). FMP unavailable = nothing "
+            "applied, retried next cycle. Never touches the Robinhood account. Off = raw marks only "
+            "(a split reads as a loss, dividends are never credited). "
+            "docs/known_issues/paper_corporate_actions_2026_11.md"
+        ),
+    )
     PAPER_FILL_MAX_QUOTE_AGE_SECONDS: float = Field(
         default=900.0,
         ge=0.0,
@@ -726,6 +738,39 @@ class Settings(BaseSettings):
             "Extended-hours paper fills: a symbol whose aftermarket bid/ask spread (over the mid) "
             "is wider than this many basis points is skipped (ext_spread_too_wide), never filled. "
             "Measured 2026-11-25 08:47 ET: median 88 bps; 31 of 68 held/watchlist names within 75."
+        ),
+    )
+    PAPER_EXT_EXIT_MAX_SPREAD_BPS: float = Field(
+        default=300.0,
+        gt=0.0,
+        description=(
+            "Extended-hours paper exits only (an order that reduces a held position: signal "
+            "exits, RISK REDUCE, ATR stops, sleeve closes): the widest bid/ask spread (bps over "
+            "the mid) an exit may still fill against. Entries keep PAPER_EXT_MAX_SPREAD_BPS; an "
+            "effective exit cap is never below it. The fill stays at the real bid (the spread is "
+            "paid, not hidden), and the quote-age limit is unchanged. Measured 2026-11-25 17:31 "
+            "ET: held names FIX 87, VLO 108, DINO 227, SHEL 278 bps were fresh but blocked at 75."
+        ),
+    )
+    PAPER_EXT_STOP_CHECK_MAX_AGE_SECONDS: float = Field(
+        default=7200.0,
+        gt=0.0,
+        description=(
+            "Extended-hours ATR stops only: whether a stop has TRIGGERED may be judged on an "
+            "aftermarket bid up to this old (it must still be printed in the current session). "
+            "Detection only: the stop is sent only with a fill-usable bid taken right before "
+            "submission (PAPER_EXT_MAX_QUOTE_AGE_SECONDS, PAPER_EXT_EXIT_MAX_SPREAD_BPS); "
+            "otherwise it is logged as triggered-not-sent and re-checked next cycle. Thin names' "
+            "after-hours quotes often stand unchanged for 20-50 min (measured 2026-11-25)."
+        ),
+    )
+    PAPER_EXT_STOP_CHECK_MAX_SPREAD_BPS: float = Field(
+        default=500.0,
+        gt=0.0,
+        description=(
+            "Extended-hours ATR stops only: the widest bid/ask spread (bps over the mid) whose "
+            "bid may decide that a stop has triggered (a wider quote's bid is a stub, not a "
+            "price). Detection only, like PAPER_EXT_STOP_CHECK_MAX_AGE_SECONDS."
         ),
     )
     PAPER_EXT_MAX_QUOTE_AGE_SECONDS: float = Field(
@@ -825,6 +870,23 @@ class Settings(BaseSettings):
             "market cap is looked up in the FMP profile and, if still unknown, priced at the "
             "mid_cap tier instead of large_cap. False = the pre-2026-11-25 paper cost (backtest "
             "callers of TieredCostModel are unaffected either way). Paper ledger only."
+        ),
+    )
+    # 2026-11-25 (branch paper-stale-exit-bid-ask): a thin name's FMP /quote can
+    # stay frozen for hours while its bid/ask keeps updating (sell CRAC rejected
+    # 8 times on quotes 3.7-5.2 h old, 2026-11-21..25). Paper behavior, so it
+    # ships on (default-value policy); this is the kill switch.
+    PAPER_FILL_STALE_QUOTE_BOOK_FALLBACK_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "When FMPPaperBroker's FMP quote is stale in regular hours (older than "
+            "PAPER_FILL_MAX_QUOTE_AGE_SECONDS or of unknown age), fill the order at the real bid "
+            "(SELL) / ask (BUY) of the cycle's shared quote book (FMP /aftermarket-quote), held to "
+            "that book's rules (PAPER_EXT_MAX_QUOTE_AGE_SECONDS, PAPER_EXT_MAX_SPREAD_BPS), to "
+            "PAPER_FILL_MAX_QUOTE_AGE_SECONDS, and printed since today's 09:30 ET open (a holiday "
+            "or unknown calendar: no fill). Exits always qualify; an entry only within 100 bps of "
+            "the stale price it was sized on. Tried before the yfinance fallback; otherwise the "
+            "order is rejected as before. False = never. Paper ledger only."
         ),
     )
     PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES: list[str] = Field(

@@ -992,3 +992,14 @@ Dated and append-only.
     and the hard stop (2027-05-26) are unchanged. H's verdict is report-only:
     auto-adoption never writes the blackout. The study now pauses if live turns
     its blackout on (`ENTRY_CONTROL_SETTINGS`).
+- **2026-11-25, thin-name stops in extended hours (operator: "fix the
+  after-hours stop gap for thin names").** In the pre-market and after-hours
+  sessions an exit (a stop, a signal exit, a close) may now fill against a
+  spread up to `PAPER_EXT_EXIT_MAX_SPREAD_BPS` (300 bps, at the real bid;
+  entries keep 75), and an ATR stop on a held name without a fill-usable bid
+  is judged on a detection-only stop-check bid (same session, at most 2 h old,
+  at most 500 bps wide) and sent only with a fresh fill-usable bid. This is an
+  exit change: it applies identically to every arm's sleeve (A–H) and to live,
+  so the arms still differ in exactly one entry rule. Entries, the arms, the
+  metrics, the read point (60 observed sessions) and the hard stop are
+  unchanged.

@@ -1666,6 +1666,8 @@ class TestMainBodyStepSelection(unittest.TestCase):
             self._capture_steps_for_mode("full"),
             [
                 "AsyncDataFetchStep",
+                # Splits/dividends on the paper ledger, before any paper mark or order.
+                "PaperCorporateActionsStep",
                 "RunPipelineStep",
                 "AdvisoryOverlayStep",
                 "AgenticQueueStep",

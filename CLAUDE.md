@@ -169,7 +169,9 @@ reads a gated execution queue the pipeline writes.
   (`docs/RUNBOOK.md` §3.15). Step 5.6 removed the `ORCHESTRATOR_DAEMON_ENABLED` flag: non-dry
   runs from `shared/orchestrator_runner.py::launch_orchestrator` always try the daemon first.
 - **Daemon pipeline steps** (`pipeline/production_steps.py`, assembled in `main_orchestrator.py`):
-  `AsyncDataFetchStep` → `RunPipelineStep` (inner `MacroStep` → `TrendVolatilityStep` →
+  `AsyncDataFetchStep` → `PaperCorporateActionsStep` (FMP splits and cash dividends applied to
+  open paper positions once per ET session, exactly once per symbol/ex-date, before anything marks or
+  trades the paper account: `execution/paper_corporate_actions.py`) → `RunPipelineStep` (inner `MacroStep` → `TrendVolatilityStep` →
   `ProcessingStep` → `ForecastingStep` → `StrategyEvalStep`) → `AdvisoryOverlayStep` (runs
   `engine/advisory.py::evaluate()` per symbol and keeps the `Recommendation`s) → `AgenticQueueStep`
   → `BrokerExecutionStep` (paper orders on the FMP paper ledger only, never when going
@@ -179,8 +181,9 @@ reads a gated execution queue the pipeline writes.
   paper sleeve and the shadow ledger also price off; Robinhood stays regular hours), skips
   reconciliation, acts only on `main_pipeline` positions, sizes
   zero-Kelly buys with `PAPER_PIPELINE_PROBE_WEIGHT` at cold start and afterwards as a paper floor
-  (`PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY`, never the Robinhood queue) (holiday-aware hours, stale
-  quotes rejected), skips the regime vetoes on paper while `PAPER_PIPELINE_SKIP_REGIME_GATES`
+  (`PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY`, never the Robinhood queue) (holiday-aware hours; a stale
+  FMP quote fills at the cycle book's fresh bid (SELL) / ask (BUY), tagged `bid_ask_fallback`,
+  else is rejected), skips the regime vetoes on paper while `PAPER_PIPELINE_SKIP_REGIME_GATES`
   (default on: kill-switch-held BUYs trade, the risk gate skips `hmm_regime`/`macro_kill_switch`
   except on missing macro data, the probe is still scaled by the regime multiplier; the advisory path and the
   Robinhood queue keep both vetoes), and closes on `RISK REDUCE`) → `RuleShadowStep` (the
