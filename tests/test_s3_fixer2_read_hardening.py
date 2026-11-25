@@ -32,7 +32,8 @@ def test_freeze_identity_shapes():
     assert set(ident["entry_profiles"]) == set(S3.arms)
     assert ident["entry_profiles"]["B"] == {
         "max_new_entries_per_day": None, "max_positions_per_sector": 2, "max_runup_20d": None,
-        "regime_size_floor": 0.25, "regime_veto": False}
+        "regime_size_floor": 0.25, "regime_veto": False, "earnings_blackout_days": None}
+    assert ident["entry_profiles"]["H"]["earnings_blackout_days"] == 5
     json.dumps(ident)
     assert rsr.freeze_identity(replace(S3, rebased_at=None))["rebased_at"] is None
 

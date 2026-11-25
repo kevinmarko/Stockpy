@@ -33,6 +33,8 @@ PRE_REBASE_PROFILES = {
 PRE_REBASE_S3 = replace(
     get_study("s3_entry_rules"), start_date=date(2026, 11, 24), rebased_at=None,
     entry_profiles=PRE_REBASE_PROFILES,
+    # Arms A-G only: arm H (the earnings blackout) was added with amendment 8.
+    arms={a: 2.5 for a in PRE_REBASE_PROFILES},
 )
 
 

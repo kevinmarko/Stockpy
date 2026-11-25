@@ -130,6 +130,48 @@ B writes sector cap 2, C run-up 0.10, G daily cap 3, D/E the paper floor, F the 
   even when promotion runs before the report has retired it.
 - `_START_CACHE` is classified in `tests/_process_global_caches.py` as a pure memo (its key holds every input).
 
+## Arm H: the earnings blackout (separate commit)
+
+Operator request ("we need to do a study for that and see if it does anything"), pre-registered
+with amendment 8, before the re-base instant.
+
+- **Registry.** `EntryArmProfile.earnings_blackout_days: Optional[int] = None` (last field, so every
+  positional construction is unchanged). H = A plus `earnings_blackout_days=5`, the only field that
+  differs (`tests/test_rule_studies.py::test_s3_registered_values` now compares every profile field).
+  `validate_registry` accepts None or an int > 0 and at most one window per study (live logs one
+  verdict per candidate). `PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS` joined `ENTRY_CONTROL_SETTINGS`, so
+  live turning its blackout on pauses S3, and S3's `control_keys` now include it.
+- **Pricing it like live (step 2).** With the blackout off, `rule_earnings` was logged "off" for every
+  candidate, so H could not read a verdict. Now, while live's own blackout is off and the decision
+  log is on, `_execute_broker_orders` reads the earnings table once for the BUY candidates and logs
+  each candidate's verdict at `earnings_observation_days()` (5) with `paper_entry_rules`'s own check,
+  without acting on it. A failed read leaves `earnings_info` empty, so every verdict is
+  `earnings_date_unavailable` (fail closed for H), logged at INFO and never a cycle block. H reads the
+  logged verdict in the shared planner (`entry_rule_arms._decide_one`, after the cooldown, before the
+  run-up cap), so shadow and sleeve are the same code; an unusable verdict is H's own
+  `earnings_verdict_unavailable`. Live orders are unchanged (tested).
+- **Sleeve and capital (step 3).** H gets a sleeve (`sizing_only_arms` excludes only floor-only arms):
+  six sleeves × $50,000 = $300,000 = `RULE_ARM_MAX_ACCOUNT_FRACTION` 0.30 × $1,000,000, exactly. It does
+  **not** fit cleanly: the 2026-11-25 book read above (cash $968,710 + about $25.9k of positions at
+  cost) is about $994.6k, so the cap is about $298.4k, about $1.6k short of six fully deployed sleeves.
+  Sleeves are far from full today (rule-arm gross $35), so nothing binds now; but if all six fill, or
+  the account is below $1M, or the sleeves gain in aggregate, the backstop binds and buys are counted
+  as `gross_cap` capacity skips (visible in `capacity_skips.jsonl` and the sleeve read's capacity
+  check). Not raised: that is the operator's call (lower `RULE_ARM_SLEEVE_CASH` to about $49k, or
+  raise the fraction). Account-wide worst case by sleeve cash:
+  forward $300k + module $285k + rule-arm $300k = $885k, leaving about $115k (11.5%) against the 10%
+  main_pipeline cash reserve (was $165k with five rule-arm sleeves).
+- **Adoption (step 4).** `PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS` is not one of the six auto-adoption
+  keys and was not added. `derive_change(S3, "H")` returns `manual_adoption_only: ...`; the decision
+  is a `skip` with status `manual_adoption` (`S_MANUAL`): no row, no alert, no write, every run says
+  so. A read recommending H therefore adopts nothing automatically (no fallback arm).
+- **Power.** Holm over 7 treatment arms: first step 0.05/7 = 0.0071, which needs 8 all-positive
+  non-zero weeks (was 7 at 0.0083). The read point and hard stop are unchanged.
+- **Touched outside S3's own files.** `pilots/rule_study_lab.py`: two additive lines, the
+  `earnings_blackout_days` key in each arm's `entry_rules` dict and its "earnings blackout days"
+  label in `differs_by` (nothing else). `webapp/` untouched (an extra JSON key; `mock.ts` not
+  changed). `tests/_s3_pre_rebase_fixture.py` keeps the pre-re-base study at arms A-G.
+
 ## Capacity (measured, read-only)
 
 `~/.stockpy_local/output/rule_arm_sleeves/capacity_skips.jsonl`, 2026-11-24/25: 40 rows, all

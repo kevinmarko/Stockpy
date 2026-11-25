@@ -199,6 +199,34 @@ CYCLE_BLOCK_KILL_SWITCH_ACTIVE = "kill_switch_active"
 CYCLE_BLOCK_KILL_SWITCH_UNKNOWN = "kill_switch_unknown"
 #: The live cooldown's own skip string (main_orchestrator / paper_entry_rules).
 SKIP_STOP_REENTRY_COOLDOWN = "stop_reentry_cooldown"
+#: An arm with an earnings blackout (S3 arm H) whose candidate has no usable
+#: would-withhold verdict in the log (``rule_earnings`` "off", "error",
+#: "not_evaluated", missing or unknown): withheld, never guessed (fail closed).
+#: The arm's own reason, not a cycle block: no other arm is affected.
+SKIP_EARNINGS_VERDICT_UNAVAILABLE = "earnings_verdict_unavailable"
+
+
+def earnings_verdict_reason(cand: Mapping[str, Any]) -> Optional[str]:
+    """Why an arm with an earnings blackout withholds ``cand``, from the
+    verdict live logged (``rule_earnings``, computed by
+    ``paper_entry_rules.earnings_blackout_reason`` at the arm's window while
+    live's own blackout is off: ``main_orchestrator``'s observed blackout).
+    None (passes), ``earnings_within_blackout``, ``earnings_date_unavailable``
+    (no fresh earnings row, or the table unreadable: the live rule's own fail
+    closed), else :data:`SKIP_EARNINGS_VERDICT_UNAVAILABLE`."""
+    from execution.paper_entry_rules import (
+        SKIP_EARNINGS_DATE_UNAVAILABLE,
+        SKIP_EARNINGS_WITHIN_BLACKOUT,
+    )
+
+    if not isinstance(cand, Mapping) or "rule_earnings" not in cand:
+        return SKIP_EARNINGS_VERDICT_UNAVAILABLE
+    v = cand.get("rule_earnings")
+    if v is None:
+        return None
+    if v in (SKIP_EARNINGS_WITHIN_BLACKOUT, SKIP_EARNINGS_DATE_UNAVAILABLE):
+        return str(v)
+    return SKIP_EARNINGS_VERDICT_UNAVAILABLE
 #: The close_reason the shadow exit loop gives an ATR-stop exit
 #: (execution.rule_shadow.STOP_ATR_CLOSE_REASON; pinned by a test).
 STOP_ATR_CLOSE_REASON = "stop_atr"
@@ -602,6 +630,11 @@ def _decide_one(
     # The arm's own stop re-entry cooldown (first in the live chain's order).
     if sym in cooldown:
         return SKIP_STOP_REENTRY_COOLDOWN, None, None
+    # Earnings blackout (second in the live chain), from live's logged verdict.
+    if getattr(profile, "earnings_blackout_days", None):
+        why = earnings_verdict_reason(cand)
+        if why is not None:
+            return why, None, None
     # Run-up, at the arm's own cap (off -> ignored).
     if profile.max_runup_20d is not None:
         why = runup_reason({"ROC_20": cand.get("roc_20")}, float(profile.max_runup_20d))

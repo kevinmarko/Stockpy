@@ -60,9 +60,8 @@ class EntryArmProfile:
     """One entry-study arm's entry rules (``kind="entry"`` studies only).
 
     ``None`` for a cap means that rule is OFF for this arm. Rules the arms do
-    not vary (earnings blackout, stop re-entry cooldown, the kill switch,
-    risk-gate checks other than the regime ones) apply to every arm exactly
-    as they did live.
+    not vary (stop re-entry cooldown, the kill switch, risk-gate checks other
+    than the regime ones) apply to every arm exactly as they did live.
     """
 
     #: Max new entries per ET session (live: PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY).
@@ -78,6 +77,11 @@ class EntryArmProfile:
     #: or HMM risk-off above HMM_RISK_OFF_BLOCK_THRESHOLD) opens no leg
     #: (live paper skips them: PAPER_PIPELINE_SKIP_REGIME_GATES=True).
     regime_veto: bool
+    #: Earnings blackout window in days (live: PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS);
+    #: None = off. The arm reads the entry-decision log's ``rule_earnings``
+    #: verdict, which live computes at this window while its own rule is off
+    #: (:func:`earnings_observation_days`). S3 amendment 8, arm H.
+    earnings_blackout_days: Optional[int] = None
 
 
 #: The live paper settings an entry study's control arm must equal, as
@@ -96,6 +100,7 @@ ENTRY_CONTROL_SETTINGS: Tuple[Tuple[str, str], ...] = (
     ("PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", "max_positions_per_sector"),
     ("PAPER_PIPELINE_MAX_RUNUP_20D", "max_runup_20d"),
     (PAPER_REGIME_FLOOR_KEY, "regime_size_floor"),
+    ("PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", "earnings_blackout_days"),
 )
 
 
@@ -232,7 +237,7 @@ RULE_STUDIES: Tuple[RuleStudy, ...] = (
         rebased_at=S3_REBASE_CUTOFF_UTC,
         kind=KIND_ENTRY,
         # One shared exit rule (the live 2.5x ATR stop + signal exits).
-        arms={a: 2.5 for a in "ABCDEFG"},
+        arms={a: 2.5 for a in "ABCDEFGH"},
         # Arm A = the live paper control with NO entry caps (daily, sector and
         # run-up caps all off; regime floor 0.25; regime vetoes skipped on
         # paper). Each other arm puts back ONE rule, and that rule is the only
@@ -246,6 +251,11 @@ RULE_STUDIES: Tuple[RuleStudy, ...] = (
             "E": EntryArmProfile(None, None, None, 1.00, False),  # no regime sizing
             "F": EntryArmProfile(None, None, None, 0.25, True),   # regime veto applied
             "G": EntryArmProfile(3, None, None, 0.25, False),     # daily cap 3 back on
+            # Added at pre-registration, before the re-base instant (operator,
+            # 2026-11-25: "we need to do a study for that"): the 5-day
+            # earnings blackout back on. Report-only: auto-adoption never
+            # writes PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS.
+            "H": EntryArmProfile(None, None, None, 0.25, False, earnings_blackout_days=5),
         },
         control_arm="A",
         control_setting="PAPER_PIPELINE_ATR_STOP_MULTIPLE",
@@ -258,7 +268,7 @@ RULE_STUDIES: Tuple[RuleStudy, ...] = (
         benchmark_symbol="SPY",
         hard_stop_weeks=26,
         min_shadow_agreement=0.90,
-        # Family-wise one-sided level across the 6 treatment arms; the report
+        # Family-wise one-sided level across the 7 treatment arms; the report
         # applies Holm's step-down to the arms' bounds.
         one_sided_alpha=0.05,
         # Amendment 2026-11-24 (before the start): what arm F's veto and the
@@ -411,9 +421,38 @@ def _validate_entry_study(st: RuleStudy) -> None:
             raise ValueError(f"{st.study_id}/{arm}: regime_size_floor must be in [0, 1]")
         if not isinstance(prof.regime_veto, bool):
             raise ValueError(f"{st.study_id}/{arm}: regime_veto must be a bool")
+        eb = prof.earnings_blackout_days
+        if eb is not None and (isinstance(eb, bool) or not isinstance(eb, int) or eb <= 0):
+            raise ValueError(f"{st.study_id}/{arm}: earnings_blackout_days is None (off) or an integer > 0")
+    windows = {p.earnings_blackout_days for p in st.entry_profiles.values() if p.earnings_blackout_days}
+    if len(windows) > 1:
+        # Live logs ONE would-withhold verdict per candidate (at
+        # earnings_observation_days); two windows could not both be priced.
+        raise ValueError(f"{st.study_id}: at most one earnings_blackout_days window across the arms")
 
 
 validate_registry()
+
+
+def earnings_observation_days(studies: Optional[Tuple[RuleStudy, ...]] = None) -> int:
+    """The earnings-blackout window an active entry study's arm tests (S3's
+    arm H: 5), or 0 when none does. While live's own blackout is off, the
+    paper loop computes and logs each BUY candidate's would-withhold verdict
+    at this window (``rule_earnings``) without acting on it, so the arm
+    prices the rule exactly as live would. Never raises (unreadable -> 0,
+    and the arm then fails closed on a missing verdict)."""
+    try:
+        best = 0
+        for st in active_studies(studies):
+            if st.kind != KIND_ENTRY:
+                continue
+            for prof in (st.entry_profiles or {}).values():
+                days = getattr(prof, "earnings_blackout_days", None)
+                if isinstance(days, int) and not isinstance(days, bool) and days > best:
+                    best = days
+        return best
+    except Exception:  # noqa: BLE001 -- observation only
+        return 0
 
 
 def active_studies(studies: Optional[Tuple[RuleStudy, ...]] = None) -> Tuple[RuleStudy, ...]:

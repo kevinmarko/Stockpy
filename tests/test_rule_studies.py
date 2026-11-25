@@ -1,6 +1,7 @@
 """Tests for execution/rule_studies.py (rule-study registry, S2)."""
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import replace
 from datetime import date
 from types import SimpleNamespace
@@ -137,6 +138,7 @@ def _live(**over):
         PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=0,  # deployed live control: daily cap off
         PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR=0,  # sector cap off (amendment 8)
         PAPER_PIPELINE_MAX_RUNUP_20D=0.0,  # run-up cap off
+        PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS=0,  # earnings blackout off (arm H tests it)
         HMM_BEAR_MIN_SIZE_MULTIPLIER=0.25,
         PAPER_PIPELINE_SKIP_REGIME_GATES=True,
         HMM_REGIME_GATE_MODE="size_down",
@@ -153,7 +155,7 @@ def _s3():
 
 def test_s3_registered_values():
     s3 = _s3()
-    assert s3.kind == rs.KIND_ENTRY and s3.treatment_arms == ("B", "C", "D", "E", "F", "G")
+    assert s3.kind == rs.KIND_ENTRY and s3.treatment_arms == ("B", "C", "D", "E", "F", "G", "H")
     assert (s3.planned_days, s3.min_divergent_weeks, s3.one_sided_alpha) == (60, 8, 0.05)
     assert (s3.min_agreement_entries, s3.max_row_lost_share, s3.benchmark_symbol) == (30, 0.10, "SPY")
     assert not hasattr(s3, "min_divergent_days")
@@ -164,13 +166,43 @@ def test_s3_registered_values():
         "C": P(None, None, 0.10, 0.25, False), "D": P(None, None, None, 0.50, False),
         "E": P(None, None, None, 1.00, False), "F": P(None, None, None, 0.25, True),
         "G": P(3, None, None, 0.25, False),
+        "H": P(None, None, None, 0.25, False, earnings_blackout_days=5),  # earnings blackout 5 back on
     }
     a = s3.entry_profiles["A"]
+    fields = [f.name for f in dataclasses.fields(rs.EntryArmProfile)]
+    assert "earnings_blackout_days" in fields
     for arm in s3.treatment_arms:
         p = s3.entry_profiles[arm]
-        diffs = [f for f in ("max_new_entries_per_day", "max_positions_per_sector", "max_runup_20d",
-                             "regime_size_floor", "regime_veto") if getattr(p, f) != getattr(a, f)]
+        # Every profile field, so a field added later is covered too.
+        diffs = [f for f in fields if getattr(p, f) != getattr(a, f)]
         assert len(diffs) == 1, (arm, diffs)  # one rule per arm: no arm tests two things
+    assert [f for f in fields if getattr(s3.entry_profiles["H"], f) != getattr(a, f)] == [
+        "earnings_blackout_days"]
+
+
+def test_earnings_observation_days_is_arm_hs_window():
+    assert rs.earnings_observation_days() == 5
+    assert rs.earnings_observation_days(()) == 0
+    no_h = replace(_s3(), entry_profiles={k: v for k, v in _s3().entry_profiles.items() if k != "H"},
+                   arms={k: v for k, v in _s3().arms.items() if k != "H"})
+    assert rs.earnings_observation_days((no_h,)) == 0
+
+
+def test_registry_rejects_a_bad_or_second_earnings_window():
+    prof = dict(_s3().entry_profiles)
+    for bad in (0, -1, True, 2.5):
+        with pytest.raises(ValueError, match="earnings_blackout_days"):
+            rs.validate_registry((replace(_s3(), entry_profiles={
+                **prof, "H": rs.EntryArmProfile(None, None, None, 0.25, False, earnings_blackout_days=bad)}),))
+    with pytest.raises(ValueError, match="one earnings_blackout_days window"):
+        rs.validate_registry((replace(_s3(), entry_profiles={
+            **prof, "G": rs.EntryArmProfile(None, None, None, 0.25, False, earnings_blackout_days=3)}),))
+
+
+def test_s3_pauses_when_the_live_earnings_blackout_is_on():
+    reason = rs.pause_reason(_s3(), _live(PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS=5))
+    assert reason is not None and "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS" in reason
+    assert rs.pause_reason(_s3(), _live(PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS=0)) is None
 
 
 def test_s3_not_paused_when_live_equals_arm_a():
@@ -187,7 +219,7 @@ def test_s3_shipped_defaults_match_arm_a_except_the_macro_gate():
         for f in (
             "PAPER_PIPELINE_ATR_STOP_MULTIPLE", "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY",
             "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", "PAPER_PIPELINE_MAX_RUNUP_20D",
-            "HMM_BEAR_MIN_SIZE_MULTIPLIER", "PAPER_PIPELINE_SKIP_REGIME_GATES", "HMM_REGIME_GATE_MODE",
+            "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", "HMM_BEAR_MIN_SIZE_MULTIPLIER", "PAPER_PIPELINE_SKIP_REGIME_GATES", "HMM_REGIME_GATE_MODE",
             "ENTRY_DECISION_LOG_ENABLED", "HMM_RISK_OFF_BLOCK_THRESHOLD", "MACRO_REGIME_GATE_ENABLED",
             "MAX_POSITION_WEIGHT",
         )
@@ -333,7 +365,7 @@ def test_s3_pauses_when_the_entry_decision_log_is_off():
     s3 = next(st for st in rs.RULE_STUDIES if st.study_id == "s3_entry_rules")
     live = dict(
         PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=0, PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR=0,
-        PAPER_PIPELINE_MAX_RUNUP_20D=0, HMM_BEAR_MIN_SIZE_MULTIPLIER=0.25,
+        PAPER_PIPELINE_MAX_RUNUP_20D=0, PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS=0, HMM_BEAR_MIN_SIZE_MULTIPLIER=0.25,
         PAPER_PIPELINE_SKIP_REGIME_GATES=True, HMM_REGIME_GATE_MODE="size_down",
         PAPER_PIPELINE_ATR_STOP_MULTIPLE=2.5, HMM_RISK_OFF_BLOCK_THRESHOLD=0.8, MACRO_REGIME_GATE_ENABLED=False, MAX_POSITION_WEIGHT=1.0,
     )

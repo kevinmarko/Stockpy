@@ -321,6 +321,22 @@ class TestApply:
         if key == FLOOR:
             assert paper_regime_floor(settings) == value
 
+    def test_arm_h_is_report_only(self, alerts):
+        # H (the earnings blackout) varies a key auto-adoption never writes:
+        # an ADOPT on it is reported every run, nothing is written or recorded.
+        assert "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS" not in rsp.ALLOWED_KEYS
+        ch, why = rsp.derive_change(get_study(S3), "H")
+        assert ch is None and why.startswith(rsp.MANUAL_ADOPTION_REASON)
+        assert "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS" in why and "operator" in why
+        freeze(S3, "H")
+        freeze_sleeve(S3, "H", False)
+        for _ in range(2):
+            res = run(S3)
+            assert res.status == rsp.S_MANUAL and res.reason.startswith(rsp.MANUAL_ADOPTION_REASON)
+            assert not res.wrote
+        assert store_flags() == {} and rows() == [] and alerts == []
+        assert rsp._live_value("PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", settings) == 0
+
     def test_acts_on_recommended_arm_only(self):
         # Another arm is ADOPT too, but the pre-registered recommendation is D.
         freeze(S3, "D", {"B": "ADOPT", "D": "ADOPT"})
@@ -588,6 +604,7 @@ class TestCrossStudy:
         assert rsp.control_keys(get_study(S2)) == {ATR}
         assert rsp.control_keys(get_study(S3)) == {
             ATR, DAILY, SECTOR, RUNUP, FLOOR, VETO, SKIP, "HMM_REGIME_GATE_MODE",
+            "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS",  # arm H (amendment 8): live must keep it off
             "HMM_RISK_OFF_BLOCK_THRESHOLD", "MACRO_REGIME_GATE_ENABLED", "MAX_POSITION_WEIGHT"}
 
     def test_every_baseline_setting_is_a_control_key(self):

@@ -568,7 +568,7 @@ def test_entry_read_adopts_the_clear_winner_and_keeps_the_rest():
     assert b["mean_d"] > 0 and b["p_holm"] >= b["p_value"]
     # Every one of B's 10 weeks is positive: the exact p is the smallest attainable, 2^-10.
     assert b["p_method"] == "exact" and b["p_value"] == pytest.approx(2 ** -10)
-    assert b["p_holm"] == pytest.approx(6 * b["p_value"])  # B has the smallest p; 6 treatment arms
+    assert b["p_holm"] == pytest.approx(7 * b["p_value"])  # B has the smallest p; 7 treatment arms (H added)
     assert b["lower_bound_note"] == rpt.LOWER_BOUND_NOTE
     assert rep["recommended_arm"] == "B"
     # C and G are identical to A: no divergent week -> NOT_MEASURED, never ADOPT or KEEP.
@@ -1512,9 +1512,9 @@ def test_run_arms_skip_the_sizing_only_arms():
     from execution.rule_arm_sleeves import sizing_only_arms
 
     assert sizing_only_arms(S3) == {"D", "E"}  # the runner's rule, not hard-coded letters
-    assert rpt.sleeve_run_arms(S3) == ("A", "B", "C", "F", "G")
+    assert rpt.sleeve_run_arms(S3) == ("A", "B", "C", "F", "G", "H")
     assert rpt._sizing_only_floor(S3, "D") is not None and rpt._sizing_only_floor(S3, "E") is not None
-    assert rpt.sleeve_strategy_ids(S3) == [f"rulearm/s3_entry_rules/{a}" for a in "ABCFG"]
+    assert rpt.sleeve_strategy_ids(S3) == [f"rulearm/s3_entry_rules/{a}" for a in "ABCFGH"]
 
 
 def test_sleeve_legs_from_rows_use_real_fills_and_fees():
@@ -1524,7 +1524,7 @@ def test_sleeve_legs_from_rows_use_real_fills_and_fees():
               _closed_row("D", "DDD", d, 100.0, 101.0)]  # a sizing-only arm: never a sleeve leg
     opens = {_sid("B"): [{"symbol": "bbb", "qty": 4.0, "avg_entry_price": 50.0}]}
     legs = _sleeve_legs(closed, opens, {(_sid("B"), "BBB"): _utc(d, "10:30")}, {(_sid("B"), "BBB"): 0.4})
-    assert set(legs) == {"A", "B", "C", "F", "G"}
+    assert set(legs) == {"A", "B", "C", "F", "G", "H"}
     (a,) = legs["A"]
     assert a["notional"] == 200.0 and a["net_ret"] == pytest.approx((6.0 - 1.0) / 200.0)
     assert a["status"] == "closed" and a["exit_price"] == 103.0

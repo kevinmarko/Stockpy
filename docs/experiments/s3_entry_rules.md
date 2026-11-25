@@ -3,7 +3,8 @@
 Status: registered 2026-11-24, amended on 2026-11-24 and 2026-11-25 (see Amendments). **Re-based
 on 2026-11-25 (amendment 8, operator: no caps):** the study restarts inside ET session 2026-11-25 at
 the re-base instant (`RuleStudy.rebased_at`, `execution/rule_arm_voids.py::S3_REBASE_CUTOFF_UTC`)
-with the arms below. Legs, sleeve entries, run markers, capacity rows and live decisions from before
+with the arms below (arm H, the earnings blackout, was added at the same
+pre-registration, before the instant). Legs, sleeve entries, run markers, capacity rows and live decisions from before
 that instant belong to the earlier arms and are not part of either read.
 Template and rules: [README.md](README.md). Implementation plan:
 `.claude/s3_entry_rule_arms_implementation_plan.md`.
@@ -17,7 +18,8 @@ the regime size-down floor is 0.25, and the regime vetoes are skipped on
 paper. In particular:
 
 - Would it do better with any one of those caps put back (sector cap 2,
-  run-up cap 0.10, daily cap 3)?
+  run-up cap 0.10, daily cap 3), or with the 5-day earnings blackout put back
+  (arm H, added at pre-registration before the re-base instant)?
 - What regime handling works best: the 0.25 size-down floor, 0.5, no regime
   sizing, or the block-mode regime vetoes?
 
@@ -29,9 +31,11 @@ stale or unusable quote, including the extended-hours `ext_*` quote reasons
 and the vendor-outage block) apply to every arm alike; no other cap stops an
 entry. The earnings blackout and the 5-day stop re-entry cooldown were removed
 too (operator, 2026-11-25: defaults `PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS` and
-`PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS` are now 0), so no arm or live skips
-a buy for an upcoming earnings date or a recent stop-out. The ATR stop exit
-itself stays as a shared exit.
+`PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS` are now 0), so live and arms A–G
+never skip a buy for an upcoming earnings date, and no arm skips one for a
+recent stop-out. Arm H tests putting the 5-day earnings blackout back (its one
+rule; operator: "we need to do a study for that and see if it does anything").
+The ATR stop exit itself stays as a shared exit.
 
 ## Evidence source
 
@@ -55,20 +59,24 @@ changes one rule from arm A. The values below are the registry values in
 `execution/rule_studies.py` (`EntryArmProfile`); "off" is `None` in the
 registry and 0 in the live setting.
 
-| Arm | Daily cap | Sector cap | Run-up cap | Regime floor | Regime veto | The one difference |
-|-----|-----------|------------|------------|--------------|-------------|--------------------|
-| A | off | off | off | 0.25 | no | control: the live rules, no caps |
-| B | off | 2 | off | 0.25 | no | sector cap 2 back on |
-| C | off | off | 0.10 | 0.25 | no | run-up cap 0.10 back on |
-| D | off | off | off | 0.50 | no | regime floor 0.50 |
-| E | off | off | off | 1.00 | no | no regime sizing (multiplier 1.0) |
-| F | off | off | off | 0.25 | yes | block-mode regime vetoes applied |
-| G | 3 | off | off | 0.25 | no | daily cap 3 back on |
+| Arm | Daily cap | Sector cap | Run-up cap | Regime floor | Regime veto | Earnings blackout | The one difference |
+|-----|-----------|------------|------------|--------------|-------------|-------------------|--------------------|
+| A | off | off | off | 0.25 | no | off | control: the live rules, no caps |
+| B | off | 2 | off | 0.25 | no | off | sector cap 2 back on |
+| C | off | off | 0.10 | 0.25 | no | off | run-up cap 0.10 back on |
+| D | off | off | off | 0.50 | no | off | regime floor 0.50 |
+| E | off | off | off | 1.00 | no | off | no regime sizing (multiplier 1.0) |
+| F | off | off | off | 0.25 | yes | off | block-mode regime vetoes applied |
+| G | 3 | off | off | 0.25 | no | off | daily cap 3 back on |
+| H | off | off | off | 0.25 | no | 5 days | earnings blackout 5 days back on |
 
 (Arms as of amendment 8. The arms before it, 2026-11-24 to the re-base, had
-arm A = sector cap 2 and every other arm built on that; see Amendments.)
+arm A = sector cap 2 and every other arm built on that; see Amendments. Arm H
+was added with amendment 8, before the re-base instant, so no data from after
+the instant existed when it was registered.)
 No arm tests two things at once: each treatment arm differs from A in exactly
-one column (`tests/test_rule_studies.py::test_s3_registered_values`).
+one profile field (`tests/test_rule_studies.py::test_s3_registered_values`
+compares every `EntryArmProfile` field).
 
 Live setting each column maps to (arm A's value, which the live setting must
 equal or the study pauses):
@@ -76,6 +84,8 @@ equal or the study pauses):
 - Daily cap: `PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY` (0 = off; the field default since 2026-11-25).
 - Sector cap: `PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR` (0 = off; the field default since 2026-11-25).
 - Run-up cap: `PAPER_PIPELINE_MAX_RUNUP_20D` (0 = off; the field default since 2026-11-25).
+- Earnings blackout: `PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS` (0 = off; the field
+  default since 2026-11-25). Live setting it above 0 pauses the study.
 - Regime floor: `HMM_BEAR_MIN_SIZE_MULTIPLIER` (0.25), with
   `HMM_REGIME_GATE_MODE` = `size_down`. The arm's multiplier is
   `max(floor, HMM risk-on p)`; arm E uses 1.0.
@@ -107,10 +117,10 @@ guard stay as registered for them; the consequence for the guard is stated
 under the decision rule.
 
 Rules no arm varies (kill switch, the risk-gate checks other than the regime
-ones, the ATR stop exit) apply to every arm as they did live. The earnings
-blackout and the stop re-entry cooldown are no longer among them: both are
-off (0) since 2026-11-25 (amendment 8), in live and in every arm. The logic
-stays, so setting either above 0 again would apply it to every arm alike.
+ones, the ATR stop exit) apply to every arm as they did live. The stop
+re-entry cooldown is off (0) since 2026-11-25 (amendment 8), in live and in
+every arm; setting it above 0 again would apply it to every arm alike. The
+earnings blackout is off in live and in arms A–G, and arm H varies it.
 
 While the live control settings no longer equal arm A's values, the study
 opens no new legs (existing legs run to exit): pairs opened under a different
@@ -147,6 +157,20 @@ live rule would not be comparable.
    descending, then the neutral daily hash, then the symbol), and a candidate
    with no recorded sector takes its dashboard row's sector (live's own
    `row_sector`), never UNKNOWN for a known sector.
+8. **Arm H prices the earnings blackout as live would (amendment 8).** While
+   live's own blackout is off, the paper loop still computes each BUY
+   candidate's would-withhold verdict at H's window (5 days,
+   `rule_studies.earnings_observation_days`) with live's own check
+   (`paper_entry_rules.earnings_blackout_reason`: earnings 0–5 calendar days
+   ahead, ET, withholds; 6+ passes) on one read of the earnings table, and
+   logs it as the entry-decision log's `rule_earnings`. It never withholds a
+   live buy. H's shadow legs and its sleeve read that logged verdict through
+   the shared planner, second in live's order (after the stop cooldown, before
+   the run-up cap). It fails closed: no fresh earnings row, or an unreadable
+   earnings table, is `earnings_date_unavailable` (the live rule's own
+   reason), and a verdict live could not compute ("off", "error",
+   "not_evaluated", missing) is H's own `earnings_verdict_unavailable`. Both
+   withhold only H's entry; no other arm is affected. No verdict is guessed.
 
 ## Primary metric
 
@@ -250,7 +274,8 @@ read on the same designs.
   all 2^k sign patterns of the k non-zero week sums are enumerated (zero weeks
   cannot change the total). Above 16 it is a seeded Monte Carlo of 10,000
   draws.
-- **Multiplicity:** Holm step-down across the 6 treatment arms (B–G) at a
+- **Multiplicity:** Holm step-down across the 7 treatment arms (B–H; H added
+  with amendment 8) at a
   family-wise one-sided α = 0.05. An arm with no p-value stays in the family.
   Arms are ranked by p, ties by arm letter (one ranking for the adjusted p
   and the thresholds); tied arms all get the stricter threshold.
@@ -281,10 +306,11 @@ measured.
 
 **The smallest attainable p.** With exact enumeration over k non-zero
 calendar-week clusters, the smallest p the test can return is 2^-k (every week positive).
-Holm's first step is 0.05/6 ≈ 0.0083, so an arm at that step needs at least
-7 non-zero weeks, all positive (2^-7 ≈ 0.0078); its last step, 0.05, needs at
-least 5. An arm whose smallest attainable p is above its own Holm threshold
-(α / (6 − r) at its rank r in the step-down order) cannot be rejected
+Holm's first step is 0.05/7 ≈ 0.0071 (it was 0.05/6 ≈ 0.0083 before arm H),
+so an arm at that step needs at least 8 non-zero weeks, all positive
+(2^-8 ≈ 0.0039; 2^-7 ≈ 0.0078 is no longer enough); its last step, 0.05,
+needs at least 5. An arm whose smallest attainable p is above its own Holm
+threshold (α / (7 − r) at its rank r in the step-down order) cannot be rejected
 whatever its data, and is **NOT_MEASURED**, not KEEP.
 
 Indicative power, from a simulation in the statistics review (not measured on
@@ -301,12 +327,23 @@ What this can and cannot detect:
 
 - The per-session standard deviation of D on this ledger is not measured yet.
   The table above is a simulation, not a property of this study.
-- With about 12 week clusters and Holm over 6 arms, only a large and
+- With about 12 week clusters and Holm over 7 arms, only a large and
   consistent edge is detectable. A small edge comes back KEEP, which means
   "not shown", not "no effect". An arm that diverges in bursts or rarely
   (C, and G while the daily cap seldom binds) will likely be NOT_MEASURED.
   Since amendment 8, B diverges only on sessions where a sector already holds
-  two names, so it is in the same position as C and G.
+  two names, so it is in the same position as C and G. H diverges only on
+  sessions where a candidate has earnings within 5 days (or no fresh earnings
+  row); with roughly one quarterly report per name, that is a minority of
+  candidates, so H is likely bursty too and may well be NOT_MEASURED. A
+  KEEP or NOT_MEASURED for H says "not shown", not "the blackout is useless".
+- Adding H costs every arm some power: the first Holm step falls from 0.0083
+  to 0.0071 and needs 8 all-positive non-zero weeks instead of 7.
+- **An observational read comes free.** Because live logs `rule_earnings` for
+  every BUY candidate, the entry-decision log alone also shows how often the
+  blackout would have withheld and how the withheld names did after
+  (`scripts/entry_decision_report.py`). That is an observational read, not the
+  test: it is unpaired and is never the verdict.
 - A pre-read replay of the log on stored data may estimate the variance before
   the read. It is never the verdict.
 
@@ -401,7 +438,7 @@ Arm A's simulated entries must replicate what main_pipeline really took.
 - **What agreement does and does not show.** Arm A starts from the same
   candidates as live, so the overlap mainly detects cycles the shadow missed
   and gross replay errors. It does not validate the run-up, cap or weight
-  simulation of arms B–G, and it ignores weights; the arm-A golden test in
+  simulation of arms B–H, and it ignores weights; the arm-A golden test in
   `tests/test_entry_rule_arms.py` covers the replay logic instead.
 - Below 0.90, every arm's verdict is SHADOW_INVALID.
 
@@ -519,8 +556,8 @@ This is **not** a change to the pre-registered test. The arms, the metric, the
 sample, the decision rule and the verdicts above are unchanged. Stage 2 adds a
 second view of the same arms with real paper fills, read separately.
 
-The arms that change an entry rule (A, B, C, F, G; amendment 8: B sector cap 2, C run-up cap,
-F regime veto, G daily cap) also trade as paper sleeves
+The arms that change an entry rule (A, B, C, F, G, H; amendment 8: B sector cap 2, C run-up cap,
+F regime veto, G daily cap, H earnings blackout) also trade as paper sleeves
 in the FMP paper account (`rulearm/s3_entry_rules/<arm>`, `experiment_arm`
 `s3_entry_rules:<arm>`; `execution/rule_arm_sleeves.py`). They use the same
 entry candidates, the same planner and the same exits (signal exits, 2.5×ATR
@@ -543,6 +580,13 @@ stop) as the shadow legs.
 - **Sizing.** qty = 0.25 × arm weight × `RULE_ARM_SLEEVE_CASH` ($50,000 since amendment 8; $5,000 before) / live quote, the same base in
   every sleeve; a sleeve's own equity caps its gross. Buys keep 10% of account
   cash for main_pipeline, and all sleeves stay within 30% of equity.
+  With H there are six sleeves: 6 × $50,000 = $300,000, exactly
+  `RULE_ARM_MAX_ACCOUNT_FRACTION` (0.30) of a $1,000,000 account. The backstop
+  therefore binds once the sleeves are near full while account equity is below
+  $1M (about $994.6k at cost on 2026-11-25), or the sleeves are up in
+  aggregate; buys it stops are counted `gross_cap` capacity skips (never
+  hidden, and part of the sleeve read's capacity check). The fraction was not
+  raised.
 - **Capacity and coverage.** Every cycle that evaluated a sleeve's entries logs
   a `cycle_ran` row (with the entries the planner wanted) and any entries
   skipped for cash, the reserve or the gross cap
@@ -683,6 +727,13 @@ automatically (plan `.claude/rule_study_promotion_implementation_plan.md`).
   `PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR=2`, C `PAPER_PIPELINE_MAX_RUNUP_20D=0.10`,
   G `PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=3`: each puts one cap back on
   main_pipeline's paper entries.
+- **H is report-only.** `PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS` is not one of
+  the six keys and is not added to them. If the frozen read recommends H, the
+  promotion records nothing and writes nothing: every run reports
+  `manual_adoption` (`derive_change` returns `manual_adoption_only`), and
+  turning the blackout back on is the operator's manual call. Because there is
+  no fallback to another arm, a read that recommends H adopts nothing
+  automatically.
 - **Regime arms are paper-only.** D and E write
   `PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER` (0.50 / 1.00), which re-sizes only
   main_pipeline's paper BUYs by the same rescale the arms used (then scaled
@@ -917,3 +968,16 @@ Dated and append-only.
   - The S3 shadow read and the sleeve read restart from the instant. The metric,
     the decision rule, the thresholds and Stage 3 are unchanged; B, C and G
     adopt by writing their cap value (2, 0.10, 3).
+  - **Arm H, the earnings blackout (operator: "we need to do a study for that
+    and see if it does anything").** Added in the same pre-registration, before
+    the re-base instant, so no post-instant data existed: arm A plus a 5-day
+    earnings blackout (`EntryArmProfile.earnings_blackout_days=5`; None in every
+    other arm), the only field it changes. Live keeps its blackout off and logs
+    each candidate's would-withhold verdict at 5 days without acting on it
+    (Mechanism, item 8), so H, live and the shadow price the rule the same way;
+    an unreadable earnings table withholds H's entry (fail closed). H gets a
+    paper sleeve like B, C, F and G. Holm now runs over 7 treatment arms (first
+    step 0.0071, 8 all-positive weeks). The read point (60 observed sessions)
+    and the hard stop (2027-05-26) are unchanged. H's verdict is report-only:
+    auto-adoption never writes the blackout. The study now pauses if live turns
+    its blackout on (`ENTRY_CONTROL_SETTINGS`).

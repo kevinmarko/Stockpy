@@ -56,6 +56,16 @@ def _flags(monkeypatch, *, entries=0, sector=0, atr=0.0, queue=False, cooldown=0
     monkeypatch.setattr(s, "EXECUTION_QUEUE_LEAK_RATE_PER_SEC", -1, raising=False)
 
 
+def _no_observed_blackout(monkeypatch):
+    """No rule-study arm observes the earnings blackout (S3 arm H does, in the
+    registry): pins these tests to live's own rules, so "the earnings store is
+    never read while the blackout is off" still means what it says.
+    tests/test_s3_arm_h_earnings_blackout.py covers the observed path."""
+    import execution.rule_studies as rs
+
+    monkeypatch.setattr(rs, "earnings_observation_days", lambda studies=None: 0)
+
+
 def _entries_today(monkeypatch, value):
     import data.paper_account_store as pas
 
@@ -190,6 +200,7 @@ def test_defaults_submit_exactly_the_old_order_list(monkeypatch, queue):
 
 def test_defaults_never_read_the_ledger_for_entry_rules(monkeypatch):
     _flags(monkeypatch)
+    _no_observed_blackout(monkeypatch)
     _entries_today(monkeypatch, RuntimeError("must not be called"))
     _entry_indicators(monkeypatch, RuntimeError("must not be called"))
     broker, tel = _stack(monkeypatch, positions=_golden_positions())
@@ -1039,6 +1050,7 @@ def test_new_filters_off_submit_exactly_the_old_order_list(monkeypatch, queue):
     _flags(monkeypatch, queue=queue)
     _filters(monkeypatch, blackout=0, runup=0.0)
     _probe_on(monkeypatch)
+    _no_observed_blackout(monkeypatch)
     import data.historical_store as hs
 
     def _must_not_read(*_a, **_k):
@@ -1271,6 +1283,7 @@ def test_earnings_store_read_only_for_buy_candidates(monkeypatch):
 def test_earnings_store_not_read_when_only_the_runup_filter_is_on(monkeypatch):
     _flags(monkeypatch)
     _filters(monkeypatch, runup=0.10)
+    _no_observed_blackout(monkeypatch)
     _earnings(monkeypatch, AssertionError("must not be read"))
     broker, tel = _stack(monkeypatch)
     _run(pd.DataFrame([_row("OK", "BUY", 0.05, 10.0, ROC_20=0.05)]))

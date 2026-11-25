@@ -560,6 +560,7 @@ def profile_difference(study: RuleStudy, arm: str) -> str:
         ("max_runup_20d", "20d run-up cap"),
         ("regime_size_floor", "regime size floor"),
         ("regime_veto", "regime veto"),
+        ("earnings_blackout_days", "earnings blackout days"),
     ):
         if getattr(x, attr) != getattr(a, attr):
             parts.append(f"{label} {_v(getattr(a, attr))} -> {_v(getattr(x, attr))}")
@@ -992,7 +993,8 @@ def _sizing_only_floor(study: RuleStudy, arm: str) -> Optional[float]:
     that floor (a scalar multiple of the control, like D and E), else None."""
     a, x = study.entry_profiles[study.control_arm], study.entry_profiles[arm]
     same = all(getattr(a, f) == getattr(x, f) for f in (
-        "max_new_entries_per_day", "max_positions_per_sector", "max_runup_20d", "regime_veto"))
+        "max_new_entries_per_day", "max_positions_per_sector", "max_runup_20d", "regime_veto",
+        "earnings_blackout_days"))
     return float(x.regime_size_floor) if same and x.regime_size_floor != a.regime_size_floor else None
 
 
