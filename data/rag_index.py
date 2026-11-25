@@ -382,7 +382,7 @@ class DocumentVectorStore:
                         index_dim = index_dim or len(vec)
                         idx = self._get_or_create_index(index_dim, store)
                         if idx is None:
-                            return indexed_count
+                            return 0  # nothing saved or marked yet
                     idx = self._index
                     if idx.d != len(vec):
                         logger.warning(

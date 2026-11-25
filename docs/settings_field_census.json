@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "91a3f0212c54ea701a5efaf11a8011854236477e",
+    "git_commit": "49bdb7bb4fc1ea2791b6463f189863c37d8ea478",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3211,7 +3211,7 @@
     ],
     "distinct_settings_alias_count": 27,
     "form_a_attribute": {
-      "total_reads": 893,
+      "total_reads": 894,
       "distinct_fields": 280,
       "counts": {
         "OUTPUT_DIR": 134,
@@ -3293,6 +3293,7 @@
         "HMM_RISK_OFF_BLOCK_THRESHOLD": 3,
         "HMM_STANDARDIZE_FEATURES_ENABLED": 3,
         "HMM_VOL_TERM_SPREAD_FEATURE_ENABLED": 3,
+        "JULES_REQUEST_TIMEOUT_SECONDS": 3,
         "MACRO_REGIME_GATE_ENABLED": 3,
         "MAX_PORTFOLIO_GROSS": 3,
         "MCP_OAUTH_ISSUER_URL": 3,
@@ -3341,7 +3342,6 @@
         "GOOGLE_TRENDS_WINDOW_DAYS": 2,
         "GRAVITY_AI_RUNNER_OUTPUT_PATH": 2,
         "JULES_ENABLED": 2,
-        "JULES_REQUEST_TIMEOUT_SECONDS": 2,
         "LIVE_TRADE_EXECUTION_ENABLED": 2,
         "LLM_COMMENTARY_ALERT_PROVIDER": 2,
         "LLM_COMMENTARY_ENABLED": 2,

@@ -278,7 +278,7 @@ def _lock_stale_after_seconds() -> float:
     from settings import settings
 
     try:
-        timeout = float(getattr(settings, "JULES_REQUEST_TIMEOUT_SECONDS", 30))
+        timeout = float(settings.JULES_REQUEST_TIMEOUT_SECONDS)
     except (TypeError, ValueError):
         timeout = 30.0
     if not (math.isfinite(timeout) and timeout > 0.0):
