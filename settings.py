@@ -705,16 +705,6 @@ class Settings(BaseSettings):
         ),
     )
     # Extended-hours paper trading (2026-11-25, .claude/paper_extended_hours_implementation_plan.md).
-    PAPER_EXTENDED_HOURS_ENABLED: bool = Field(
-        default=True,
-        description=(
-            "Paper ledger only: main_pipeline and every paper sleeve may trade in the US "
-            "pre-market (04:00-09:30 ET) and after-hours (16:00-20:00 ET; 13:00-17:00 on NYSE "
-            "half days) as LIMIT orders filled at FMP's aftermarket bid/ask "
-            "(shared.market_hours.paper_session). False = regular hours only. Never applies to "
-            "the Robinhood queue or any real-money path."
-        ),
-    )
     PAPER_EXT_MAX_SPREAD_BPS: float = Field(
         default=75.0,
         gt=0.0,

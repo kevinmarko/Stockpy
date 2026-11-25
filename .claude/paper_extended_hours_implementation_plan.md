@@ -26,7 +26,7 @@ number of entries.
   `nyse_early_close(date)` (new, rule-based: Jul 3 / day after Thanksgiving / Dec 24 when they
   are trading weekdays) moving post to 13:00–17:00. Unknown calendar → None (fail closed).
 - Every paper caller switches from `is_us_market_open_now` to `paper_session(...) is not None`
-  when `PAPER_EXTENDED_HOURS_ENABLED`; the broker step's single clock reading
+  (always on for paper: the operator dropped the on/off switch on 2026-11-25); the broker step's single clock reading
   (`production_steps.py::_record_broker_market_clock`, L167) records the session too and
   is passed down as today. Robinhood/agentic callers (`agentic_cycle`, `agentic_order_guard`,
   `agentic_preflight`, `agentic_dryrun`, `queue_builder`) are not touched.
@@ -86,7 +86,7 @@ number of entries.
 - `aftermarket-quote` size units are unverified; no size cap until Phase 0 confirms them.
 
 ## Settings (ship on, paper only — say so in the PR)
-`PAPER_EXTENDED_HOURS_ENABLED=True`, `PAPER_EXT_MAX_SPREAD_BPS=75`, `PAPER_EXT_LIMIT_BUFFER_BPS=10`.
+`PAPER_EXT_MAX_SPREAD_BPS=75`, `PAPER_EXT_LIMIT_BUFFER_BPS=10`.
 `RISK_GATE_ENFORCE_MARKET_HOURS` unchanged.
 
 ## Phase 0 result (2026-11-25 08:47 ET, 68 held + watchlist names)
@@ -137,7 +137,8 @@ Fable: Phase 0 plan review, pre-PR diff review; 2 waves × 3 reviewers on PR-2.
   deadline_seconds=)`, `reasons()`, `stats()`; reasons add `ext_fetch_failed` (retried, count it
   toward the S3 quote-outage rule), `ext_prefetch_deadline`, `ext_not_fetched`.
 - The broker requires an injected shared book (one per cycle in `ctx`, passed to main, every sleeve
-  and the shadow), checks the setting and the wall-clock session, and returns the quote in
+  and the shadow), checks the wall-clock session, and returns the quote in
   `OrderResult.quote_context` (not yet persisted: PR-2 writes it into the entry snapshot / exit
   context). The risk gate's extended pass needs `intent.session == context.paper_session`,
-  the setting, `PAPER_TRADING` and the wall clock.
+  `PAPER_TRADING` and the wall clock. No on/off switch (operator 2026-11-25: always on for paper;
+  `PAPER_EXTENDED_HOURS_ENABLED` was removed; turning it off means reverting).

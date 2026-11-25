@@ -55,7 +55,7 @@ served answer about a thin or quiet name, not an outage.
 
 Broker reasons: :class:`execution.fmp_paper_broker.FMPPaperBroker` rejects an
 extended-hours order with ``OrderResult.quote_context["reject_reason"]`` set to
-one of the book reasons above or one of ``EXT_DISABLED``,
+one of the book reasons above or one of
 ``EXT_UNKNOWN_SESSION``, ``EXT_MULTI_LEG``, ``EXT_NOT_LIMIT``, ``EXT_NO_BOOK``,
 ``EXT_CLOCK_FAILED``, ``EXT_WRONG_SESSION``, ``EXT_WINDOW_UNKNOWN``,
 ``EXT_NOT_MARKETABLE``, ``EXT_INSUFFICIENT_FUNDS`` (defined here so callers
@@ -88,7 +88,6 @@ EXT_NOT_FETCHED = "ext_not_fetched"
 EXT_FMP_UNAVAILABLE = "ext_fmp_unavailable"
 
 # Broker-side extended-hours reject codes (OrderResult.quote_context["reject_reason"]).
-EXT_DISABLED = "ext_disabled"
 EXT_WRONG_SESSION = "ext_wrong_session"
 EXT_NO_BOOK = "ext_no_book"
 EXT_WINDOW_UNKNOWN = "ext_window_unknown"

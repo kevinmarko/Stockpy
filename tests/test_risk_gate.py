@@ -863,7 +863,7 @@ class TestMarketHoursPaperExtendedSession:
     """RiskContext.paper_session: paper extended hours only; default unchanged.
 
     The extended pass needs context.paper_session == intent.session in
-    {"pre","post"}, PAPER_EXTENDED_HOURS_ENABLED, PAPER_TRADING and the WALL
+    {"pre","post"}, PAPER_TRADING and the WALL
     clock (execution.risk_gate._wall_clock_utc, patched here) in that session;
     anything else is the unchanged RTH rule."""
 
@@ -872,7 +872,6 @@ class TestMarketHoursPaperExtendedSession:
 
     @pytest.fixture(autouse=True)
     def _enabled(self, monkeypatch):
-        monkeypatch.setattr(settings, "PAPER_EXTENDED_HOURS_ENABLED", True)
         monkeypatch.setattr(settings, "PAPER_TRADING", True)
         # Default: the wall clock is the context time; tests override.
         self._wall = None
@@ -934,12 +933,6 @@ class TestMarketHoursPaperExtendedSession:
             assert not r.passed
             assert "outside RTH (09:30" in r.reason
         assert seen == []  # the session clock is never consulted
-
-    def test_setting_off_blocks(self, monkeypatch):
-        monkeypatch.setattr(settings, "PAPER_EXTENDED_HOURS_ENABLED", False)
-        monkeypatch.setattr("shared.market_hours.paper_session", lambda now, **kw: "pre")
-        r = self._check("pre", "pre", self._PRE)
-        assert not r.passed and "outside RTH (09:30" in r.reason
 
     def test_not_paper_trading_blocks(self, monkeypatch):
         monkeypatch.setattr(settings, "PAPER_TRADING", False)

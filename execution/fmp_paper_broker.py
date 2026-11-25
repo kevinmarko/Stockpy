@@ -16,8 +16,8 @@ submits equity market orders exclusively):
     for and not silently accepting an order that will sit forever.
   - Extended-hours orders (OrderIntent.session "pre"/"post", paper only):
     LIMIT fill-or-REJECT at the real ask (BUY) / bid (SELL) of the caller's
-    injected ExtendedQuoteBook, only while PAPER_EXTENDED_HOURS_ENABLED and
-    the wall clock is in that session. The quote used is returned in
+    injected ExtendedQuoteBook, only while the wall clock is in that
+    session (always on for paper; no switch). The quote used is returned in
     OrderResult.quote_context.
   - Multi-leg options orders (OrderIntent.legs non-empty): priced per leg
     from the caller-supplied leg prices and filled atomically via
@@ -525,11 +525,6 @@ class FMPPaperBroker(BrokerBase):
                 quote_context={**ctx, "reject_reason": code},
             )
 
-        if not bool(getattr(settings, "PAPER_EXTENDED_HOURS_ENABLED", False)):
-            return reject(
-                "extended-hours paper trading is disabled (PAPER_EXTENDED_HOURS_ENABLED=false)",
-                eq.EXT_DISABLED,
-            )
         try:
             limit = float(intent.limit_price) if intent.limit_price is not None else None
         except (TypeError, ValueError):

@@ -12,7 +12,7 @@ Nothing in production sets `OrderIntent.session` or `RiskContext.paper_session`,
   apart from indentation.
 - **Costs** `TieredCostModel.calculate_cost(spread_paid=True)`: no modelled spread/slippage; fees kept.
 - **Risk gate**: paper-only extended pass; the Robinhood queue never sets `paper_session`.
-- **Settings**: `PAPER_EXTENDED_HOURS_ENABLED` (True), `PAPER_EXT_MAX_SPREAD_BPS` (75),
+- **Settings** (no on/off switch: always on for paper, operator 2026-11-25): `PAPER_EXT_MAX_SPREAD_BPS` (75),
   `PAPER_EXT_LIMIT_BUFFER_BPS` (10), `PAPER_EXT_MAX_QUOTE_AGE_SECONDS` (300).
 
 ## Review

@@ -141,7 +141,7 @@ class RiskContext:
     timestamp: Optional[datetime] = None
     #: ``"pre"`` / ``"post"`` only on paper extended-hours paths.
     #: ``market_hours_check`` then passes iff the intent's ``session`` is the
-    #: same, ``PAPER_EXTENDED_HOURS_ENABLED`` and ``PAPER_TRADING`` are on, and
+    #: same, ``PAPER_TRADING`` is on, and
     #: the wall clock (``shared.market_hours.paper_session`` with the offline,
     #: no-network regular-session reading) is in that session; otherwise the
     #: regular-hours rule applies. ``None`` (every other
@@ -757,7 +757,6 @@ class PreTradeRiskGate:
         if (
             ext in ("pre", "post")
             and getattr(intent, "session", None) == ext
-            and bool(getattr(settings, "PAPER_EXTENDED_HOURS_ENABLED", False))
             and bool(getattr(settings, "PAPER_TRADING", False))
         ):
             # Paper extended hours: the WALL clock (never context.timestamp, a

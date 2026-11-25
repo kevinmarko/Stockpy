@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 373,
+    "live_safe": 372,
     "no_op": 3,
     "restart_required": 79,
-    "total": 455
+    "total": 454
   },
   "dynamic_sites": [
     {
@@ -454,7 +454,6 @@
     "ORCHESTRATOR_EXTENDED_HOURS_ONLY",
     "OVERNIGHT_LIQUIDITY_DEPTH_HEURISTIC",
     "PAPER_BROKER_WRITES_ENABLED",
-    "PAPER_EXTENDED_HOURS_ENABLED",
     "PAPER_FILL_MAX_QUOTE_AGE_SECONDS",
     "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED",
     "PAPER_OPTION_MARK_CACHE_SECONDS",
@@ -594,13 +593,13 @@
   "read_forms": {
     "attr": 1001,
     "factory_param": 4,
-    "getattr_const": 425,
+    "getattr_const": 423,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 283,
     "factory_param": 4,
-    "getattr_const": 231,
+    "getattr_const": 230,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -2654,7 +2653,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "execution/extended_quotes.py:329",
+        "site": "execution/extended_quotes.py:328",
         "via": []
       }
     ],
@@ -2665,7 +2664,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "execution/extended_quotes.py:331",
+        "site": "execution/extended_quotes.py:330",
         "via": []
       }
     ],

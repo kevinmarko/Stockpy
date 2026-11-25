@@ -39,7 +39,6 @@ def _clock(monkeypatch):
     # Regular session closed (no FMP market-hours call); pre/post come from
     # the real session clock.
     monkeypatch.setattr("shared.market_hours.is_us_market_open_now", lambda now: False)
-    monkeypatch.setattr("settings.settings.PAPER_EXTENDED_HOURS_ENABLED", True)
     return clock
 
 
@@ -245,15 +244,6 @@ def test_unknown_session_window_rejected(tmp_path, monkeypatch):
     assert book.calls == []
 
 
-def test_feature_disabled_rejected(tmp_path, monkeypatch):
-    monkeypatch.setattr("settings.settings.PAPER_EXTENDED_HOURS_ENABLED", False)
-    book = FakeBook({"AAPL": _q(99.9, 100.1)})
-    r = _run(_broker(tmp_path, book), _intent())
-    assert r.status == OrderStatus.REJECTED
-    assert "PAPER_EXTENDED_HOURS_ENABLED=false" in r.error_message
-    assert book.calls == []
-
-
 def test_no_injected_book_rejected(tmp_path):
     b = FMPPaperBroker(db_url=_db_url(tmp_path))
     r = _run(b, _intent())
@@ -371,9 +361,6 @@ def test_reject_codes_static_paths(tmp_path, monkeypatch, _clock):
     assert _code(r) == eq.EXT_NO_BOOK and r.quote_context["limit_price"] == 100.2
     r = _run(_broker(tmp_path, book, "ws"), _intent(session="post"))
     assert _code(r) == eq.EXT_WRONG_SESSION
-    monkeypatch.setattr("settings.settings.PAPER_EXTENDED_HOURS_ENABLED", False)
-    r = _run(_broker(tmp_path, book, "d"), _intent())
-    assert _code(r) == eq.EXT_DISABLED
     assert book.calls == []
 
 
