@@ -53,3 +53,8 @@ AST guard covers the known mechanism everywhere; the session check covers new
 mechanisms on fresh machines (cloud sessions, a new checkout). A process outside
 pytest that creates the root during a run (a daemon starting on the same machine)
 would trip the check falsely; its message says to remove the folder and run again.
+
+`make local-ci` is one such case by design: `scripts/local_ci.py` imports the real `settings` to
+place its machine-wide suite lock under `LOCAL_DATA_ROOT/locks/`, which creates the root (and its
+`output/`) before pytest starts. So under `make local-ci` the session check never fires; under plain
+`make ci` / `pytest` on a fresh machine it does. The AST guard runs in both.
