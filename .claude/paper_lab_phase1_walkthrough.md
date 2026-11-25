@@ -31,3 +31,21 @@
 No orders, no sleeves, no Pilot or settings changes, no writes to the trading
 database, no validation-history rows. The only file written is the frozen
 read, and only on request.
+
+## Code review fixes (2026-11-25, before any backtest data was read)
+
+A code review of PRs 1394, 1399 and 1404 for bugs, speed and math found
+these in the L1 code; each has a test that fails without the fix.
+
+- Gate: one configuration per arm makes the harness's PBO 0 by construction,
+  so the lab gate reports PBO as not measurable (`harness_pbo` kept).
+- Crash filter: reads SPY's as-traded close (its price level), not the
+  dividend-adjusted series.
+- Costs: trades are priced at the as-traded close for the cost model, so
+  per-share fees count real shares; adjusted closes stay the returns source.
+- Arm summaries cover the comparison window only.
+- Degenerate-std guard (`< 1e-12`) in `realized_vol` and `managed_exposure`.
+- `--bars-cache` without `--end` reuses an earlier day's cache.
+- Speed: `simulate_book` builds its session set once, not per fill.
+
+Dated notes: `lab_README.md` and `l1_momentum.md`.

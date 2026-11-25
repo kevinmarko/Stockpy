@@ -217,3 +217,81 @@ def test_run_l1_needs_spy():
     data = {"adj_close": pd.DataFrame({"A": [1.0]}), "raw_close": pd.DataFrame(), "raw_volume": pd.DataFrame()}
     with pytest.raises(RuntimeError, match="SPY"):
         bt.run_l1(data, pd.Series(dtype=float), set(), None, object())
+
+
+# --- code review fixes ------------------------------------------------------
+
+def _l1_data_with_spy(env, raw_spy, adj_spy):
+    syms = [f"S{i:02d}" for i in range(N_NAMES)]
+    bars = env["fetch"](syms, "", "", "x")
+    adj = bt.wide(bars, "Close")
+    raw = adj.copy()
+    adj["SPY"] = adj_spy
+    raw["SPY"] = raw_spy
+    vol = bt.wide(bars, "Volume")
+    vol["SPY"] = 1e6
+    return {"adj_close": adj, "raw_close": raw, "raw_volume": vol, "requested": len(syms) + 1,
+            "fetched_returns": len(syms) + 1, "fetched_universe": len(syms) + 1}
+
+
+def test_crash_filter_reads_spys_price_level_not_its_total_return(env):
+    from execution.cost_model import TieredCostModel
+    from scripts.build_lab_universe import UniverseRule
+
+    cal = env["fetch"].cal
+    t = np.arange(len(cal)) / 252.0
+    price = pd.Series(100.0 * np.exp(-0.01 * t), index=cal)  # price drifts down 1% a year
+    total = price * np.exp(0.02 * t)  # but with 2% dividends the total return is up
+    vix = pd.Series(30.0, index=cal)
+    data = _l1_data_with_spy(env, price, total)
+    rep = bt.run_l1(data, vix, {"SPY"}, None, TieredCostModel(), n_draws=100, rule=UniverseRule(size=20))
+    known = [e for e in rep["exposure_log"] if e["exposure"] is not None]
+    assert known and rep["exploratory"]["crash_filter_months"] == len(known)
+
+
+def test_arm_summaries_cover_the_comparison_window(env):
+    from execution.cost_model import TieredCostModel
+    from scripts.build_lab_universe import UniverseRule
+
+    syms = [f"S{i:02d}" for i in range(N_NAMES)] + ["SPY"]
+    bars = env["fetch"](syms, "", "", "x")
+    data = {"adj_close": bt.wide(bars, "Close"), "raw_close": bt.wide(bars, "Close"),
+            "raw_volume": bt.wide(bars, "Volume"), "requested": len(syms),
+            "fetched_returns": len(syms), "fetched_universe": len(syms)}
+    rep = bt.run_l1(data, pd.Series(dtype=float), {"SPY"}, None, TieredCostModel(),
+                    n_draws=100, rule=UniverseRule(size=20))
+    t0 = rep["comparison_start"]
+    assert {a["start"] for a in rep["arms"].values()} == {t0}
+
+
+def test_gate_reports_pbo_as_not_measurable(env):
+    from validation import lab_books
+
+    class NoCost:
+        def calculate_cost(self, *a, **k):
+            return {"total_bps": 0.0}
+
+    cal = pd.bdate_range("2020-01-01", periods=300)
+    close = pd.DataFrame({"A": 100 * np.exp(np.linspace(0, 0.3, 300))}, index=cal)
+    book = lab_books.simulate_book("x", close, {cal[1]: {"A": 1.0}}, NoCost())
+    report = bt.gate_book(book, None, "l1", env["tmp"] / "rep", harness_cls=FakeHarness, cost_model=NoCost())
+    # One configuration per arm: the harness's PBO (0.2 from the fake) is kept
+    # for the record but never reported as a pass.
+    assert report["pbo"] is None and report["harness_pbo"] == 0.2 and report["n_trials"] == 1
+    assert "not measurable" in report["pbo_note"]
+
+
+def test_bars_cache_without_end_is_reused_on_a_later_day(env):
+    cache = env["tmp"] / "bars.pkl"
+    syms = ["S00", "S01", "SPY"]
+    first = bt.load_bars(syms, "2015-01-01", "2026-11-25", env["fetch"], cache)
+    assert first["end"] == "2026-11-25"
+
+    def refuse(*a, **k):
+        raise AssertionError("should have used the cache")
+
+    again = bt.load_bars(syms, "2015-01-01", "2026-11-26", refuse, cache, match_end=False)
+    assert again["end"] == "2026-11-25"
+    pd.testing.assert_frame_equal(again["adj_close"], first["adj_close"])
+    with pytest.raises(AssertionError, match="cache"):
+        bt.load_bars(syms, "2015-01-01", "2026-11-26", refuse, cache)  # an explicit --end must match
