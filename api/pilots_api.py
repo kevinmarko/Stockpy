@@ -2472,6 +2472,7 @@ def get_strategy_paper_outcomes(since: Optional[str] = None) -> Dict[str, Any]:
             "strategies": [],
             "modules": [],
             "forward_tests": [],
+            "kelly_pace": None,
             "error": f"paper outcomes unavailable: {type(exc).__name__}: {exc}",
         }
 

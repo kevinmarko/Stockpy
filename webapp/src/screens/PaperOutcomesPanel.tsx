@@ -1,4 +1,5 @@
 import type {
+  KellyPace,
   PaperOutcomeModule,
   PaperOutcomeStrategy,
   PaperOutcomesSnapshot,
@@ -213,6 +214,70 @@ function AttributionTable({ modules }: { modules: PaperOutcomeModule[] }) {
   );
 }
 
+/**
+ * Kelly sample pace (`kelly_pace`, `sizing/kelly_pace.py`): how many model trades the Kelly
+ * sample holds, the minimum (from the backend, never a literal), the pace and the projected
+ * date. "unavailable" shows the backend's reason; a date is never invented here.
+ */
+export function KellyPaceSection({ pace }: { pace: KellyPace | null | undefined }) {
+  if (!pace) {
+    return (
+      <div className="empty" data-testid="kelly-pace-missing">
+        Kelly sample pace unavailable.
+      </div>
+    );
+  }
+  const known = pace.n_sample != null && pace.kelly_min_trades != null;
+  const paceText =
+    pace.trades_per_week == null
+      ? "—"
+      : `${fmtNum(pace.trades_per_week, 2)} / week` +
+        (pace.observed_weeks != null ? ` (last ${fmtNum(pace.observed_weeks, 1)} weeks)` : "");
+  let eta: string;
+  if (pace.status === "projected" && pace.projected_date) eta = `around ${pace.projected_date}`;
+  else if (pace.status === "reached") eta = "sample full";
+  else eta = "unavailable";
+  return (
+    <div data-testid="kelly-pace" data-status={pace.status} style={{ fontSize: "var(--t-caption)" }}>
+      <table className="table" style={{ width: "100%" }}>
+        <tbody>
+          <tr>
+            <td style={{ color: theme.textMuted }}>Model trades in the Kelly sample</td>
+            <td style={MONO} data-testid="kelly-pace-sample">
+              {known ? `${pace.n_sample} of ${pace.kelly_min_trades}` : "—"}
+              {pace.kelly_sample_start_date ? ` since ${pace.kelly_sample_start_date}` : ""}
+            </td>
+          </tr>
+          <tr>
+            <td style={{ color: theme.textMuted }}>Still needed</td>
+            <td style={MONO} data-testid="kelly-pace-needed">{pace.trades_needed ?? "—"}</td>
+          </tr>
+          <tr>
+            <td style={{ color: theme.textMuted }}>Closed per week</td>
+            <td style={MONO} data-testid="kelly-pace-rate">{paceText}</td>
+          </tr>
+          <tr>
+            <td style={{ color: theme.textMuted }}>Projected full</td>
+            <td
+              style={{ ...MONO, color: pace.status === "unavailable" ? theme.textMuted : theme.textPrimary }}
+              title={pace.reason ?? undefined}
+              data-testid="kelly-pace-eta"
+            >
+              {eta}
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      {pace.reason && (
+        <p style={{ color: theme.textMuted, margin: "var(--s-1) 0 0" }} data-testid="kelly-pace-reason">
+          {pace.status === "unavailable" ? "Why no date: " : ""}
+          {pace.reason}
+        </p>
+      )}
+    </div>
+  );
+}
+
 export function PaperOutcomesPanel({
   data,
   loading,
@@ -270,6 +335,12 @@ export function PaperOutcomesPanel({
                 tip="Each signal module trades its own paper sleeve. Modules are ranked by expectancy minus the random control's; the control row is the baseline a module must beat."
               >
                 <ModuleLeaderboard modules={data.modules} strategies={data.strategies} />
+              </Section>
+              <Section
+                title="Kelly sample pace"
+                tip="Kelly sizing stays off until enough of the pipeline's own model trades have closed since the Kelly sample start date. This shows how many there are, how many are still needed, how many close per week lately, and a straight-line date when that pace holds. It ignores the 'since' filter above."
+              >
+                <KellyPaceSection pace={data.kelly_pace} />
               </Section>
               <Section
                 title="Main pipeline attribution"

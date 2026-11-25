@@ -618,7 +618,11 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # engine (sqlalchemy text() queries -- no store class, no engine) and
         # classifies strategy ids via execution.forward_test_ids (a stdlib-only
         # leaf, imported lazily). statistics/datetime/zoneinfo are stdlib.
-        allowed = allowed | {"sqlalchemy", "db_config", "execution", "datetime", "statistics", "zoneinfo"}
+        # sizing: the lazy, try/except-wrapped sizing.kelly_pace import that adds
+        # the Kelly sample pace (``kelly_pace``) to the payload (backlog F5); it
+        # is not imported at module load, so the API import path stays light.
+        allowed = allowed | {"sqlalchemy", "db_config", "execution", "datetime", "statistics", "zoneinfo",
+                             "sizing"}
     if module_name == "prompt_registry":
         allowed = allowed | {"prompt_registry"}
     if module_name == "catalog":
