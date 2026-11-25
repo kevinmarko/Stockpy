@@ -102,6 +102,18 @@ Microcap tickers:
 - Receive `Multifactor_Composite = 0.0` (neutral) from this module specifically.
 - Are never assigned a fabricated score.
 
+**No market cap reported (NaN) is not a microcap** (fixed 2026-11-25, signals sweep P3). It used
+to be `fillna(0.0) < threshold`, i.e. labelled "microcap". It now has its own bucket: the entry
+carries `excluded_unknown_market_cap = True` (and `excluded_microcap = False`), the name is still
+left out of the z-scoring population (no size tilt, no effect on anyone else's z-scores), and
+`compute()` returns 0.0 with a DETAIL line "Market cap not reported for …", flagged by `is_missing_input`.
+Scoring such a name on value/quality/low-vol alone is an operator decision (a missing cap is often
+a tiny name), not made here.
+
+**Duplicate `Symbol` rows** (fixed 2026-11-25, sweep P2): the row with the most measured inputs is
+kept (earliest on a tie, so a NaN-filled duplicate never wins) and the dropped symbols are logged at
+WARNING; everyone else scores. It used to raise `ValueError`.
+
 ---
 
 ## Failure Modes

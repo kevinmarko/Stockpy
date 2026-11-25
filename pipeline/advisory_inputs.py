@@ -1331,6 +1331,16 @@ def build_context_extras(
             # (engine.advisory.technical_metrics_vs_benchmark).
             if "Close" in _bench.columns:
                 extras["benchmark_close"] = _bench.sort_index()["Close"]
+                # ...and normalized once (NaNs dropped, tz-naive dates, sorted,
+                # de-duplicated) so each symbol's window return is a lookup, not a
+                # re-normalization of the whole SPY series. Same value as the raw
+                # series gives (tests/test_advisory_prepared_benchmark_parity.py).
+                try:
+                    from processing_engine import PreparedBenchmark
+
+                    extras["benchmark_prepared"] = PreparedBenchmark(extras["benchmark_close"])
+                except Exception as exc:  # noqa: BLE001 -- evaluate() falls back to the raw series
+                    logger.debug("advisory inputs: prepared benchmark unavailable — %s", exc)
 
         # news_catalyst.pre_compute() (run inside run_pre_compute above) wrote
         # per-symbol FinBERT scores onto shared_ctx.news_sentiment_scores. Empty /

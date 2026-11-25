@@ -1277,6 +1277,20 @@ def dividends(symbol: str) -> Any:
     return _fmp_get("dividends", {"symbol": _sym(symbol)})
 
 
+def splits(symbol: str) -> Any:
+    """Historical (and announced) stock splits (``/splits``), newest first.
+
+    Row shape checked through the FMP connector on 2026-11-25 (NVDA):
+    ``{"symbol", "date", "numerator", "denominator", "splitType"}``, where
+    ``date`` is the effective (ex) date and a 10-for-1 split reads
+    ``numerator=10, denominator=1``. Whether THIS account's plan serves the
+    endpoint was not verified from the sandbox: an out-of-plan 403 latches the
+    path for the process like any other endpoint. Consumer:
+    ``execution/paper_corporate_actions.py`` (paper split adjustment).
+    """
+    return _fmp_get("splits", {"symbol": _sym(symbol)})
+
+
 def price_target_consensus(symbol: str) -> Any:
     """Analyst price-target consensus (``/price-target-consensus``).
 

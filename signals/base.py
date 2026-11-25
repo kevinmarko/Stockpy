@@ -37,8 +37,8 @@ class SignalContext:
     multifactor_scores : dict[str, dict[str, float]]
         Per-ticker Fama-French-style factor scores keyed by ticker, each a
         dict with keys "Value_Z", "Quality_Z", "LowVol_Z", "Size_Z",
-        "Multifactor_Composite", "excluded_microcap" (bool). Populated once
-        per cycle by signals/multifactor.py's pre_compute(). Empty dict when
+        "Multifactor_Composite", "excluded_microcap", "excluded_unknown_market_cap"
+        (bools). Populated once per cycle by multifactor.pre_compute(). Empty dict when
         the multifactor module hasn't run pre_compute yet this cycle.
     """
     bar: MarketBarDTO

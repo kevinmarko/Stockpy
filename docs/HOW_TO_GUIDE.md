@@ -697,6 +697,57 @@ session it happened in. A session shown as "unknown" was not recorded; it is nev
 - The paper account starts at a larger balance, with the sleeve budgets scaled to match; the help panel
   shows the live starting cash and per-sleeve budgets.
 
+### How big paper orders fill (volume-aware fills)
+
+Paper fills now behave more like a real market for orders that are large compared with how much a
+stock trades:
+
+- **Participation cap.** In regular hours the paper account can fill at most a set share (default 5%)
+  of a stock's average daily volume (ADV, from its recent daily bars, else the FMP company profile)
+  per day, counting every strategy's fills in that stock that day. Above
+  that it **partially fills**: the order shows status `partially_filled`, the Orders list shows both
+  the ordered and the filled quantity, and the rest is cancelled. Strategies that re-balance each cycle
+  simply order the remainder next time, the way a trader would work a large order over days. Before and
+  after the regular session the cap is 0.5% of ADV. The size showing at the bid or ask is reported
+  on the order (how many times the order exceeds it) but does not limit the fill, because FMP does
+  not say whether those sizes are shares or 100-share lots.
+  Both shares are live settings (`PAPER_FILL_MAX_ADV_PARTICIPATION`, `PAPER_EXT_MAX_ADV_PARTICIPATION`;
+  0 turns the ADV part off).
+- **Market impact cost.** A bigger order also costs more per share: the fill's cost adds
+  volatility × √(order shares ÷ ADV) of the trade value (the "square-root law" from the market-impact
+  literature, with its constant set to 1.0, the conservative end). A 100-share order in a mega-cap adds
+  about 0.2 bp; an order of 5% of a thin small cap's daily volume adds about 90 bp per side.
+- **When the volume or volatility is unknown,** there is no cap and no impact charge, and the order's
+  details say why; nothing is guessed.
+- **A partly closed position** (an exit that hit the cap) stays open with the rest of the shares; the
+  strategy sells the remainder on its next cycle while its exit reason still holds. The state
+  snapshot's `paper_partial_exits` lists the pipeline's partly closed positions for the day.
+- **Unknown company size.** When FMP has no market cap for the stock, even in its company profile, the
+  fill is priced as a mid-size company, not as a mega-cap (the cheaper assumption it used before).
+- `PAPER_FILL_MARKET_IMPACT_ENABLED=false` turns off the impact cost and the mid-size assumption.
+  Backtests are not affected by any of this.
+
+### Splits and dividends on paper positions
+
+Once per ET session, before the cycle marks or trades the paper account, the daemon checks FMP for
+stock splits and cash dividends on every symbol the paper account holds (every owner: main pipeline,
+pilot, module and rule-arm sleeves) and applies the ones whose ex-date has come.
+
+- **Splits:** a position held across the ex-date gets qty × ratio and its average price ÷ ratio (a
+  4-for-1 turns 100 shares at $100 into 400 at $25), so its value and P&L don't jump. Shorts adjust the
+  same way. Its entry ATR and any rule-study shadow legs move to the new share basis too.
+- **Dividends:** a long held at the close before the ex-date earns shares × dividend; a short owes it.
+  The amount shows as accrued in equity from the ex-date and moves into cash on FMP's pay date (the
+  ex-date when FMP has none). It counts as that owner's income, not as a trade: no order, no closed
+  trade, nothing toward the track record or Kelly sizing.
+- Each action is applied once, however many cycles or restarts happen. When FMP can't be reached
+  nothing is applied and the next cycle retries. A position bought on or after the ex-date is left alone.
+- Two cases are left for you, logged at ERROR and recorded as skipped: a position with no recorded open
+  time, and a position that traded after a split it missed (its cost can't be split honestly). Options
+  are never adjusted.
+- `PAPER_CORPORATE_ACTIONS_ENABLED` (default on) turns it off. Details:
+  `docs/known_issues/paper_corporate_actions_2026_11.md`.
+
 On the Rule Tests screen, a study that was re-based shows a banner with the re-base instant: arm A is the
 no-caps control, each other arm changes one rule, and legs entered before that instant are excluded from
 the read (their close reason reads "Voided (pre-re-base arm)").

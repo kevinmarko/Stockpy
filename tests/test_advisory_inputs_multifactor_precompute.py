@@ -293,11 +293,11 @@ class TestBuildContextExtrasMultifactor:
         self, disable_historical_store
     ) -> None:
         """A symbol with no fundamentals available at all must not receive a
-        fabricated factor exposure. Its Market Cap defaults to NaN ->
-        fillna(0.0) < MULTIFACTOR_MICROCAP_THRESHOLD, so
-        signals/multifactor.py's own microcap-exclusion path (not a missing
-        dict entry) is what neutralizes it -- compute() maps
-        excluded_microcap=True to a 0.0 score, never a fabricated one.
+        fabricated factor exposure. Its Market Cap defaults to NaN, which
+        signals/multifactor.py puts in its own "no market cap reported"
+        bucket (not microcap -- signals sweep P3, 2026-11) and excludes from
+        the population (not a missing dict entry) -- compute() maps
+        excluded_unknown_market_cap=True to a 0.0 score, never a fabricated one.
 
         Two real-data symbols (AAPL, MSFT) are included alongside NODATA so
         the cross-sectional z-score population clears _zscore_winsorize()'s
@@ -313,5 +313,6 @@ class TestBuildContextExtrasMultifactor:
 
         scores = extras.get("multifactor_scores", {})
         assert np.isfinite(scores["AAPL"]["Multifactor_Composite"])
-        assert scores["NODATA"]["excluded_microcap"] is True
+        assert scores["NODATA"]["excluded_unknown_market_cap"] is True
+        assert scores["NODATA"]["excluded_microcap"] is False
         assert np.isnan(scores["NODATA"]["Multifactor_Composite"])
