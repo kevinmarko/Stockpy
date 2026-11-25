@@ -18,6 +18,14 @@ class TimeSeriesMomentumSignal(SignalModule):
     required_features = ["ROC_12M", "GARCH_Vol"]
     meta_label_features = ["Vol_20", "Vol_50", "RSI_14", "MACD", "MACD_Signal", "Vol_Ratio", "ROC_12M", "ROC_6M", "GARCH_Vol", "SMA_5", "SMA_200", "RSI_2"]
 
+    def is_missing_input(self, ticker: str, output: SignalOutput) -> bool:
+        """confidence 0.0 is emitted only for missing ROC_12M / GARCH_Vol (a
+        measured row's confidence is its vol scalar, > 0): a placeholder (``SignalModule.is_missing_input``)."""
+        try:
+            return float(output.confidence) == 0.0
+        except (TypeError, ValueError):
+            return False
+
     def compute_vectorized(self, df: pd.DataFrame, context: SignalContext) -> pd.DataFrame:
         roc_12m = df["ROC_12M"]
         garch_vol = df["GARCH_Vol"]

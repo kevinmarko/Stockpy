@@ -215,7 +215,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 449,
+  "files_scanned": 450,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MACRO_SCORE_PENALTY",
@@ -644,7 +644,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "settings_keysets.py:345",
+        "site": "settings_keysets.py:346",
         "via": []
       }
     ],
@@ -789,7 +789,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:424",
+        "site": "data/paper_account_store.py:428",
         "via": []
       },
       {
@@ -989,7 +989,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:435",
+        "site": "data/paper_account_store.py:439",
         "via": []
       },
       {
@@ -998,7 +998,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:437",
+        "site": "data/paper_account_store.py:441",
         "via": []
       },
       {
@@ -1297,7 +1297,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:435",
+        "site": "data/paper_account_store.py:439",
         "via": []
       },
       {
@@ -1306,7 +1306,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:437",
+        "site": "data/paper_account_store.py:441",
         "via": []
       },
       {
@@ -1630,9 +1630,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/paper_account_store.py:573",
+        "site": "data/paper_account_store.py:577",
         "via": [
-          460
+          464
         ]
       }
     ],
@@ -2259,7 +2259,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:435",
+        "site": "data/paper_account_store.py:439",
         "via": []
       },
       {
@@ -2688,7 +2688,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/paper_account_store.py:461",
+        "site": "data/paper_account_store.py:465",
         "via": []
       }
     ],
