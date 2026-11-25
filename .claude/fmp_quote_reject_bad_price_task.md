@@ -8,5 +8,5 @@
 - [x] Regression tests: before 11 failed / 1 passed, after 12 passed
 - [x] Wider sweep: 2218 passed (60 files)
 - [x] Docs
-- [ ] Quick gate
+- [x] Quick gate (rebased, clean tree at 5c1509a: all selected steps passed)
 - [ ] PR
