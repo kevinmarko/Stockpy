@@ -14,7 +14,7 @@ weight or sleeve-trading change.
   `signal_module_scores_daily` and `price_bars`.
 
 ## F5: Kelly sample pace
-1. `pilots/kelly_pace.py` (new, stdlib at import; pandas/kelly imports lazy):
+1. `sizing/kelly_pace.py` (new, stdlib at import; pandas/kelly imports lazy). Built at this path instead of the first-drafted `pilots/kelly_pace.py`: the pilots/ dependency-light AST guard counts lazy imports too.
    - `pace_and_eta(exit_times, n_sample, *, min_required, since, now, window_weeks=4, min_weeks=2)`
      pure. Trailing window = `[max(now - window_weeks, since), now]`; pace = closes in the window /
      observed weeks; needed = `max(0, min_required - n_sample)`; status `reached` | `projected` |
