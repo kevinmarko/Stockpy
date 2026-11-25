@@ -234,3 +234,8 @@ or has no parseable `generated_at`, so always write `generated_at`.
   discovering and scoring a candidate is not the same as watching it. Step 7
   only acts on symbols the operator explicitly named in this conversation.
 - **Respect `AGENTIC_MAX_CANDIDATES`.** Don't write an unbounded candidate list.
+- **Don't confuse this skill with `skills/discovery_skill.py`.** That Python
+  module (its `run_scan` is not the Robinhood scanner) only re-ranks symbols
+  already in `state_snapshot.json` and writes `<OUTPUT_DIR>/advisory_scan_results.json`;
+  it must never write `scan_candidates.json`, which only this skill writes
+  (`docs/known_issues/discovery_skill_clobbers_scan_candidates.md`).

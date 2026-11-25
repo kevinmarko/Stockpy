@@ -41,6 +41,8 @@ Read the matching section in full before acting:
 | MCP client shows "Server Disconnected" | §3.12 |
 | How to read `output/daemon.json` | §3.13 |
 | Shutdown taking longer than expected | §3.14 |
+| Macro kill switch / regime changed right after the 2026-11-18 data-pipeline fixes | §3.18 |
+| Log shows `Cycle abandoned (step '...' timed out ...)`, leftover worker threads | §3.19 ("A step timed out and left threads running"; RUNBOOK has two sections numbered 3.19) |
 
 §3.5b/§3.5c are worth reading even though they describe *fixed* bugs — if
 either symptom resurfaces, that's a regression, and the section's own
@@ -54,11 +56,12 @@ is the fast way to confirm it before assuming something new is wrong.
 if the MCP server is connected, or `investyo_mcp_server.py::read_platform_logs(lines=50)`
 directly) pulls two things: (1) the most recent `ExecutionLogs` DB rows
 (timestamp/status/ticker_count/duration/error_message), and (2) a tail of
-the real rotating log file — `logs/investyo.log`, written by
+the real rotating log file — `<settings.LOCAL_DATA_ROOT>/logs/investyo.log`
+(default `~/.stockpy_local/logs/investyo.log`), written by
 `alerting.py::setup_logging()`'s `RotatingFileHandler` (10 MB × 5 backups).
 **Note the fix this tool already needed once**: it used to only
-`os.listdir(".")`, so it never found `logs/investyo.log` one directory down
-— now it checks `logs/` first, then the cwd. If you're troubleshooting this
+`os.listdir(".")`, so it never found the log one directory down
+— now it reads the `LOCAL_DATA_ROOT/logs` file first, not a CWD-relative `logs/`. If you're troubleshooting this
 tool itself rather than using it, that's the exact bug class to check for.
 
 **`docs/known_issues/`** — check here before assuming a symptom is new.
@@ -146,7 +149,7 @@ NaN).
 
 Back up the DB before any destructive investigation:
 ```bash
-cp quant_platform.db quant_platform_backup_$(date +%Y%m%d_%H%M%S).db
+cp ~/.stockpy_local/quant_platform.db ~/.stockpy_local/quant_platform_backup_$(date +%Y%m%d_%H%M%S).db   # or resolve via db_config.resolve_database_url()
 ```
 
 ## 4. Record it — `docs/incident_log.md`, every time
@@ -167,8 +170,8 @@ deleted."* The real template, copied verbatim from the file:
 - **Follow-up:** open items, watchlist entries, Gravity steps added
 ```
 
-Pair this with `output/decision_log.jsonl` (via the Reports tab → Decision
-Journal, entry type `"modified"`) for the per-signal operator log RUNBOOK §6
+Pair this with `<OUTPUT_DIR>/decision_log.jsonl` (via the Decision Journal on
+the Agentic Trading screen / `POST /decisions`, entry type `"modified"`) for the per-signal operator log RUNBOOK §6
 references — the incident log is the narrative record, `decision_log.jsonl`
 is the structured per-symbol trail the calibration tracker correlates
 against.
@@ -188,7 +191,7 @@ advisory mode).** Confirm only one `main_orchestrator.py`/daemon process is
 running (`ps aux | grep orchestrator`), and check for a stale process
 holding `ORCHESTRATOR_API_PORT` (default 8601) per the "Operational note" in the persistent-orchestrator-daemon entry of `docs/FEATURE_TIER_HISTORY.md`'s "2026-09 CLAUDE.md slimming — relocated entries" section — a
 stale daemon holding the port doesn't crash a new one, it just delays its
-`output/daemon.json` write up to 5s while it polls, which can look like a
+`<OUTPUT_DIR>/daemon.json` write up to 5s while it polls, which can look like a
 hang.
 
 **A `.env` value looks set but the code reports it as missing.** This is
