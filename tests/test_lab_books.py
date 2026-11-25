@@ -314,3 +314,67 @@ def test_l1_decisions_never_see_the_fill_day_close():
     before_e = [e for e in base["exposure_log"] if pd.Timestamp(e["signal_day"]) < f]
     after_e = [e for e in after["exposure_log"] if pd.Timestamp(e["signal_day"]) < f]
     assert before_e == after_e
+
+
+# --- code review fixes ------------------------------------------------------
+
+class ShareCountCost:
+    """Charges 1 bp per share traded, so the bps depend on the share count."""
+
+    def __init__(self):
+        self.prices = []
+
+    def calculate_cost(self, side, shares, price, **_):
+        self.prices.append(price)
+        return {"total_bps": 0.0}
+
+
+def test_costs_are_priced_at_the_as_traded_close_when_given():
+    cal = pd.bdate_range("2020-01-01", periods=4)
+    adjusted = pd.DataFrame({"A": 1.0}, index=cal)  # far below what traded (pre-split, adjusted)
+    traded = pd.DataFrame({"A": 100.0}, index=cal)
+    sched = {cal[1]: {"A": 1.0}}
+    seen = ShareCountCost()
+    lb.simulate_book("t", adjusted, sched, seen, trade_prices=traded)
+    assert seen.prices == [100.0]
+    seen_adj = ShareCountCost()
+    lb.simulate_book("t", adjusted, sched, seen_adj)
+    assert seen_adj.prices == [1.0]  # without trade prices: the adjusted close, as before
+    # a missing as-traded close falls back to the adjusted one, never to nothing
+    gap = traded.copy()
+    gap.loc[cal[1], "A"] = np.nan
+    seen_gap = ShareCountCost()
+    lb.simulate_book("t", adjusted, sched, seen_gap, trade_prices=gap)
+    assert seen_gap.prices == [1.0]
+
+
+def test_tiered_cost_model_counts_real_shares_with_trade_prices():
+    cal = pd.bdate_range("2020-01-01", periods=4)
+    adjusted = pd.DataFrame({"A": 0.30}, index=cal)
+    traded = pd.DataFrame({"A": 30.0}, index=cal)
+    sched = {cal[1]: {"A": 1.0}, cal[2]: {}}  # buy, then sell everything
+    adj_book = lb.simulate_book("t", adjusted, sched, TieredCostModel(), trade_prices=None)
+    real_book = lb.simulate_book("t", adjusted, sched, TieredCostModel(), trade_prices=traded)
+    # the sell's per-share TAF is 100x smaller at the real price
+    assert real_book.costs.iloc[2] < adj_book.costs.iloc[2]
+
+
+def test_summary_covers_only_the_window_it_is_given():
+    cal = pd.bdate_range("2020-01-01", periods=200)
+    close = pd.DataFrame({"A": 100 * np.exp(np.linspace(0, 0.5, 200)), "B": 100.0}, index=cal)
+    sched = {cal[1]: {"A": 1.0}, cal[100]: {"B": 1.0}}
+    book = lb.simulate_book("t", close, sched, FlatCost(10.0))
+    whole = book.summary()
+    tail = book.summary(cal[120])
+    assert whole["start"] == str(cal[1].date()) and tail["start"] == str(cal[120].date())
+    assert whole["fills"] == 2 and tail["fills"] == 0
+    assert tail["days"] == 80
+    assert tail["total_cost"] == 0.0 and whole["total_cost"] > 0
+
+
+def test_realized_vol_treats_a_near_constant_book_as_degenerate():
+    cal = pd.bdate_range("2020-01-01", periods=130)
+    flat = pd.Series(1e-3, index=cal) + pd.Series(np.arange(130) * 1e-18, index=cal)
+    assert lb.realized_vol(flat, cal[-1], 126) is None
+    out = lb.managed_exposure(flat, cal[-1], pd.Series(100.0, index=cal), None, cal)
+    assert out["exposure"] is None

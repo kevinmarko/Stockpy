@@ -134,3 +134,31 @@ rule.
   7. Coverage first: `--coverage-only` prints each input's coverage by year
      without computing any return. That table goes here as a dated note
      before the backtest read is run.
+- 2026-11-25 (phase 1 code review, still before any backtest or coverage
+  data was read): four corrections to how the inputs are built, so the
+  ranking follows the factors and not which data happens to be missing.
+  1. Composite spread: the mean of k z-scores has a smaller spread than one
+     z-score, so a name with fewer inputs landed in the top 20% more often.
+     Each name's mean is now divided by the cross-sectional standard
+     deviation of the mean among the names with the same number of inputs
+     that day (both arms; the control has one or two inputs). A count held
+     by fewer than 5 names that day has no spread to measure, so those
+     names are not ranked. Averaging over the inputs a name has is
+     unchanged.
+  2. Age limit: an EDGAR filing or a fundamentals report more than 400 days
+     old on the signal day is missing, not carried (a 10-K cycle plus its
+     filing lag). Before this, a name whose data stopped updating was still
+     ranked on years-old numbers.
+  3. Splits: each EPS is priced in the share units of the day its row was
+     written. The as-traded close on the report date is multiplied by the
+     split factor between the report date and the write date, with splits
+     found where the as-traded move and the adjusted move differ by more
+     than 25%. A row written before any later split is priced as before; a
+     row backfilled after a split no longer gives a yield a quarter (or 4x)
+     of its true value.
+  4. EDGAR cache: a symbol whose EDGAR fetch came back empty (which is also
+     what a rate limit or outage looks like) is fetched again on the next
+     run instead of being cached as having no facts.
+  The cost model now prices each trade at the as-traded close, and every
+  arm's summary covers the comparison window (see the lab_README.md note of
+  the same date).

@@ -74,9 +74,10 @@ def test_input_with_too_few_values_in_a_group_is_skipped():
 
 
 def test_multifactor_composite_falls_back_to_low_vol():
-    inputs = pd.DataFrame({"low_vol": [-0.1, -0.2, -0.3], "size": [np.nan] * 3}, index=list("abc"))
+    inputs = pd.DataFrame({"low_vol": [-0.1, -0.2, -0.3, -0.4, -0.5, -0.6], "size": [np.nan] * 6},
+                          index=list("abcdef"))
     score = lq.multifactor_composite(inputs)
-    assert list(score.sort_values(ascending=False).index) == ["a", "b", "c"]
+    assert list(score.sort_values(ascending=False).index) == list("abcdef")
 
 
 # ---------------------------------------------------------------------------
@@ -259,3 +260,74 @@ def test_l3_decisions_never_see_data_from_the_fill_day_on():
                 assert a.holdings[d] == b.holdings[d], (arm, d)
         pd.testing.assert_series_equal(a.returns.loc[: f - pd.Timedelta(days=1)],
                                        b.returns.loc[: f - pd.Timedelta(days=1)])
+
+
+# ---------------------------------------------------------------------------
+# Code review fixes
+# ---------------------------------------------------------------------------
+
+def test_count_balanced_mean_gives_every_input_count_the_same_spread():
+    rng = np.random.default_rng(3)
+    n = 400
+    z = pd.DataFrame(rng.normal(size=(n, 4)), index=[f"N{i}" for i in range(n)])
+    z.iloc[: n // 2, 1:] = np.nan  # half the names have one input, half have four
+    plain = lq._mean_of_available(z)
+    one, four = plain.iloc[: n // 2], plain.iloc[n // 2:]
+    assert one.std() > 1.6 * four.std()  # the bias: one-input names fill the tails
+    balanced = lq.count_balanced_mean(z)
+    assert balanced.iloc[: n // 2].std() == pytest.approx(1.0)
+    assert balanced.iloc[n // 2:].std() == pytest.approx(1.0)
+    top = balanced.sort_values(ascending=False).index[: n // 5]
+    share_one = np.mean([int(t[1:]) < n // 2 for t in top])
+    assert 0.35 < share_one < 0.65  # roughly half, not most
+
+
+def test_count_balanced_mean_leaves_out_a_count_too_rare_to_measure():
+    z = pd.DataFrame({"a": [1.0, -1.0, 0.5, -0.5, 0.2, 2.0], "b": [0.3, -0.2, 0.1, 0.4, -0.3, np.nan]},
+                     index=list("pqrstu"))
+    out = lq.count_balanced_mean(z)
+    assert "u" not in out.index  # the only one-input name: no spread to scale by, so no score
+    assert len(out) == 5
+
+
+def test_split_index_sees_splits_not_dividends():
+    days = pd.bdate_range("2020-01-01", periods=6)
+    adj = pd.DataFrame({"A": [100.0, 101.0, 102.0, 103.0, 104.0, 105.0]}, index=days)
+    raw = pd.DataFrame({"A": [100.0, 101.0, 102.0 * 0.99, 103.0 * 0.99 / 4, 104.0 * 0.99 / 4, np.nan]},
+                       index=days)
+    idx = lq.split_index(raw, adj)["A"]
+    assert list(idx.iloc[:3]) == [1.0, 1.0, 1.0]  # the 1% ex-dividend drop is not a split
+    assert idx.iloc[3] == pytest.approx(0.25) and idx.iloc[5] == pytest.approx(0.25)
+
+
+def test_earnings_yield_volatility_handles_rows_rewritten_after_a_split():
+    days = pd.bdate_range("2010-01-01", "2013-12-31")
+    reports = pd.date_range("2010-03-31", periods=9, freq="QE")
+    eps = [1.0, 1.1, 0.9, 1.2, 1.0, 1.3, 1.1, 1.4, 1.2]
+    split = pd.Timestamp("2012-06-15")
+    raw = pd.Series(np.where(days < split, 80.0, 20.0), index=days)  # 4-for-1 split
+    adj = pd.Series(20.0, index=days)
+    splits = lq.split_index(raw.to_frame("A"), adj.to_frame("A"))["A"]
+    honest = _fund([(d, d, e, 0.5, 1e9) for d, e in zip(reports, [e if d < split else e / 4
+                                                                     for d, e in zip(reports, eps)])])
+    want = lq.earnings_yield_volatility(honest, raw, splits=splits)
+    # Every row backfilled in 2013, after the split, with EPS in post-split units.
+    backfilled = _fund([(d, pd.Timestamp("2013-06-28"), e / 4, 0.5, 1e9) for d, e in zip(reports, eps)])
+    got = lq.earnings_yield_volatility(backfilled, raw, splits=splits)
+    assert got == pytest.approx(want)
+    unadjusted = lq.earnings_yield_volatility(backfilled, raw)  # no split index: the bias the fix removes
+    assert unadjusted != pytest.approx(want)
+
+
+def test_inputs_older_than_the_age_limit_are_missing():
+    day = pd.Timestamp("2014-03-31")
+    old = pd.DataFrame({"accrual_ratio": [0.1], "gross_profitability": [0.2]},
+                       index=pd.to_datetime(["2012-10-01"]))
+    assert lq.edgar_inputs_asof({"A": old}, ["A"], day).loc["A", "accrual_ratio"] == 0.1  # no limit: old behaviour
+    assert lq.edgar_inputs_asof({"A": old}, ["A"], day, max_age_days=400).loc["A"].isna().all()
+    f = _fund([("2012-09-30", "2012-10-05", 1.0, 0.5, 1e9)])
+    price = pd.DataFrame({"A": 50.0}, index=pd.bdate_range("2012-01-01", "2014-04-30"))
+    got = lq.fundamentals_inputs_asof({"A": f}, price, ["A"], day)
+    assert got.loc["A"].isna().all()
+    fresh = lq.fundamentals_inputs_asof({"A": f}, price, ["A"], pd.Timestamp("2013-03-29"))
+    assert fresh.loc["A", "leverage"] == -0.5 and fresh.loc["A", "market_cap"] == 1e9

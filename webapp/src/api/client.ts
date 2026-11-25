@@ -930,7 +930,7 @@ const liveApi = {
   // ---- Agentic Trading tab ----
   getAgenticStatus: () => http<AgenticStatus>("/agentic/status"),
   getAgenticApprovals: () => http<AgenticApprovals>("/agentic/approvals"),
-  /** GET /readiness — feature-freeze progress + the 90-day track-record gate
+  /** GET /readiness — the paper track record (closed-trade count) + the 90-day track-record gate
    * (read tier). Each block may be `{available:false, reason}`. */
   getReadiness: () => http<ReadinessResponse>("/readiness"),
   /** GET /risk/var-es — one-day historical VaR/ES per held position and for
@@ -1246,6 +1246,7 @@ const liveApi = {
       `/pilots/paper-broker/positions/${encodeURIComponent(symbol)}/detail`
     ),
   getPaperBrokerPositions: () => http<PaperBrokerPosition[]>("/pilots/paper-broker/positions"),
+  getPaperBrokerSession: () => http<import("./types").PaperSessionStatus>("/pilots/paper-broker/session"),
   getPaperBrokerOrders: (limit = 100) => http<PaperBrokerOrder[]>(`/pilots/paper-broker/orders?limit=${limit}`),
   getPaperBrokerClosedTrades: (limit = 100, symbol?: string) =>
     http<PaperBrokerClosedTrade[]>(

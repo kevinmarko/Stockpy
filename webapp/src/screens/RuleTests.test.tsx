@@ -52,6 +52,18 @@ describe("RuleTests", () => {
     expect(armC).not.toHaveTextContent("0.0%");
   });
 
+  it("S3 arms tab: arm H shows its earnings blackout and its one difference; other arms read off", async () => {
+    renderAt("/strategies/rule-tests?study=s3_entry_rules&tab=arms");
+    const table = await screen.findByTestId("rule-tests-armdefs-s3_entry_rules");
+    const head = within(table).getAllByRole("columnheader").map((h) => h.textContent);
+    expect(head).toContain("Earnings blackout");
+    const rowH = within(table).getByText("H").closest("tr")!;
+    expect(rowH).toHaveTextContent("5 days");
+    expect(rowH).toHaveTextContent("earnings blackout days 5 (control off)");
+    const rowG = within(table).getByText("G").closest("tr")!;
+    expect(rowG).not.toHaveTextContent("5 days");
+  });
+
   it("entries tab before the read: counts per entry and the withheld notice, never per-arm status", async () => {
     renderAt("/strategies/rule-tests?study=s2_atr_stop&tab=entries");
     const table = await screen.findByTestId("rule-tests-entries");
@@ -120,6 +132,42 @@ describe("RuleTests", () => {
     expect(screen.getByTestId("rule-tests-live-s3_entry_rules")).not.toHaveTextContent("undefined");
   });
 
+  it("S3 arms: the control is the no-caps control and each arm is described by the rule it changes", async () => {
+    renderAt("/strategies/rule-tests?study=s3_entry_rules");
+    const armA = await screen.findByTestId("rule-tests-arm-s3_entry_rules-A");
+    await waitFor(() => expect(armA).toHaveTextContent("no-caps control"));
+    expect(screen.getByTestId("rule-tests-arm-s3_entry_rules-B")).toHaveTextContent("sector cap 2 (control off)");
+    expect(screen.getByTestId("rule-tests-arm-s3_entry_rules-G")).toHaveTextContent("daily cap 3 (control off)");
+    // No peeking: every treatment arm's result is still locked.
+    for (const arm of "BCDEFG") {
+      expect(screen.getByTestId(`rule-tests-locked-s3_entry_rules-${arm}`)).toHaveTextContent("at read point");
+    }
+    expect(screen.getByTestId("rule-tests-arms-s3_entry_rules")).not.toHaveTextContent(/ADOPT|KEEP|UNDERPOWERED|%\s*return/i);
+  });
+
+  it("control room: S3's live entry rules next to arm A, with the sector cap off on both", async () => {
+    renderAt();
+    const sector = await screen.findByTestId("rule-tests-entry-rule-s3_entry_rules-max_positions_per_sector");
+    expect(within(sector).getByTestId("live")).toHaveTextContent("off");
+    expect(within(sector).getByTestId("control")).toHaveTextContent("off");
+    expect(within(sector).getByTestId("match")).toHaveTextContent("matches");
+    expect(sector).toHaveAttribute("title", "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR");
+    expect(screen.getByTestId("rule-tests-entry-rule-s3_entry_rules-regime_size_floor")).toHaveTextContent("0.25");
+  });
+
+  it("control room: a live sector cap that differs from arm A shows the study paused; an unreadable rule is unavailable", async () => {
+    vi.spyOn(api, "getRuleStudies").mockResolvedValue(MOCK_RULE_STUDIES.lab_sector_cap_differs);
+    renderAt();
+    const sector = await screen.findByTestId("rule-tests-entry-rule-s3_entry_rules-max_positions_per_sector");
+    expect(within(sector).getByTestId("live")).toHaveTextContent("2");
+    expect(within(sector).getByTestId("control")).toHaveTextContent("off");
+    expect(within(sector).getByTestId("match")).toHaveTextContent("differs: study paused");
+    const runup = screen.getByTestId("rule-tests-entry-rule-s3_entry_rules-max_runup_20d");
+    expect(within(runup).getByTestId("live")).toHaveTextContent("unavailable");
+    expect(within(runup).getByTestId("match")).toHaveTextContent("(unavailable)");
+    expect(screen.getByTestId("rule-tests-live-s3_entry_rules")).toHaveTextContent("paused");
+  });
+
   it("control room: an unreadable audit shows its error and unavailable counts, never 0", async () => {
     vi.spyOn(api, "getRuleStudyPromotions").mockResolvedValue(MOCK_RULE_STUDY_PROMOTIONS.error);
     renderAt();
@@ -179,5 +227,107 @@ describe("RuleTests", () => {
     vi.spyOn(api, "getRuleStudies").mockRejectedValue(new Error("boom"));
     renderAt();
     expect(await screen.findByText(/boom/)).toBeInTheDocument();
+  });
+
+  describe("S3 re-base", () => {
+    const base = MOCK_RULE_STUDY_DETAIL.s3_entry_rules;
+    const REBASED = "2026-11-25T15:30:00+00:00";
+
+    it("shows the banner with the excluded count when the payload carries rebased_at", async () => {
+      vi.spyOn(api, "getRuleStudyDetail").mockResolvedValue({
+        ...base,
+        rebased_at: REBASED,
+        starts_at: REBASED,
+        excluded_before_start: 7,
+      });
+      renderAt("/strategies/rule-tests?study=s3_entry_rules");
+      const banner = await screen.findByTestId("rule-tests-rebase-s3_entry_rules");
+      expect(banner).toHaveTextContent("Re-based");
+      expect(banner).toHaveTextContent("Arm A is now the no-caps control");
+      expect(banner).toHaveTextContent("excluded from the read");
+      expect(screen.getByTestId("rule-tests-rebase-excluded-s3_entry_rules")).toHaveTextContent("7 legs excluded (pre-re-base)");
+    });
+
+    it("says the excluded count is unavailable when it is null, never 0", async () => {
+      vi.spyOn(api, "getRuleStudyDetail").mockResolvedValue({
+        ...base,
+        rebased_at: REBASED,
+        starts_at: REBASED,
+        excluded_before_start: null,
+      });
+      renderAt("/strategies/rule-tests?study=s3_entry_rules");
+      const el = await screen.findByTestId("rule-tests-rebase-excluded-s3_entry_rules");
+      expect(el).toHaveTextContent("excluded count unavailable");
+      expect(el).not.toHaveTextContent(/\b0 excluded/);
+    });
+
+    it("has no banner without rebased_at", async () => {
+      vi.spyOn(api, "getRuleStudyDetail").mockResolvedValue({ ...base, rebased_at: null, starts_at: null });
+      renderAt("/strategies/rule-tests?study=s3_entry_rules");
+      await screen.findByTestId("rule-tests-pane-s3_entry_rules");
+      await waitFor(() => expect(screen.queryByTestId("rule-tests-rebase-s3_entry_rules")).not.toBeInTheDocument());
+    });
+
+    it("reads loading, not unavailable, while the detail is in flight (list already carries rebased_at)", async () => {
+      vi.spyOn(api, "getRuleStudyDetail").mockReturnValue(new Promise<RuleStudyDetailResponse>(() => {}));
+      renderAt("/strategies/rule-tests?study=s3_entry_rules");
+      const el = await screen.findByTestId("rule-tests-rebase-excluded-s3_entry_rules");
+      expect(el).toHaveTextContent("loading…");
+      expect(el).not.toHaveTextContent("unavailable");
+      // Fallback banner from the list copy, with generic wording (the control is not known yet).
+      expect(screen.getByTestId("rule-tests-rebase-s3_entry_rules")).toHaveTextContent("The study was re-based");
+    });
+
+    it("a non-entry study gets the generic re-base copy, not the S3 control wording", async () => {
+      const s2 = MOCK_RULE_STUDY_DETAIL.s2_atr_stop;
+      vi.spyOn(api, "getRuleStudyDetail").mockResolvedValue({ ...s2, rebased_at: REBASED, starts_at: REBASED, excluded_before_start: 3 });
+      renderAt("/strategies/rule-tests?study=s2_atr_stop");
+      const banner = await screen.findByTestId("rule-tests-rebase-s2_atr_stop");
+      expect(banner).toHaveTextContent("The study was re-based");
+      expect(banner).toHaveTextContent("excluded from the read");
+      expect(banner).not.toHaveTextContent("no-caps control");
+    });
+
+    it("the control row label comes from the control arm's entry rules, not from rebased_at", async () => {
+      const mk = (rules: { max_new_entries_per_day: number | null; max_positions_per_sector: number | null; max_runup_20d: number | null }) => ({
+        ...base,
+        arms: base.arms.map((a) => ({ ...a, differs_by: null, entry_rules: a.is_control ? { ...(a.entry_rules ?? {}), ...rules } : a.entry_rules })),
+      }) as RuleStudyDetailResponse;
+      const spy = vi.spyOn(api, "getRuleStudyDetail");
+      spy.mockResolvedValue(mk({ max_new_entries_per_day: null, max_positions_per_sector: null, max_runup_20d: null }));
+      const { unmount } = renderAt("/strategies/rule-tests?study=s3_entry_rules");
+      const row = await screen.findByTestId("rule-tests-arm-s3_entry_rules-A");
+      await waitFor(() => expect(row).toHaveTextContent("no-caps control"));
+      unmount();
+      spy.mockResolvedValue(mk({ max_new_entries_per_day: 3, max_positions_per_sector: null, max_runup_20d: null }));
+      renderAt("/strategies/rule-tests?study=s3_entry_rules");
+      const row2 = await screen.findByTestId("rule-tests-arm-s3_entry_rules-A");
+      await waitFor(() => expect(row2).toHaveTextContent("live entry rules"));
+    });
+
+    it("labels voided_rebase and voided_pre_fix_seed close reasons, raw code on hover", async () => {
+      vi.spyOn(api, "getRuleStudyDetail").mockResolvedValue({
+        ...base,
+        read_state: "frozen",
+        per_arm_outcomes_visible: true,
+        withheld_reason: null,
+        arms: base.arms.length ? base.arms : [],
+        entries: [
+          {
+            symbol: "ZZZ",
+            entry_ts: "2026-11-24T15:07:00+00:00",
+            arms_with_leg: ["A", "B"],
+            counts: { open: 0, closed: 2, row_lost: 0 },
+            per_arm: {
+              A: { status: "closed", close_reason: "voided_rebase" },
+              B: { status: "closed", close_reason: "voided_pre_fix_seed" },
+            },
+          },
+        ],
+      });
+      renderAt("/strategies/rule-tests?study=s3_entry_rules&tab=entries");
+      expect(await screen.findByText("(Voided (pre-re-base arm))")).toHaveAttribute("title", "voided_rebase");
+      expect(screen.getByText("(Voided (pre-fix seed))")).toBeInTheDocument();
+    });
   });
 });

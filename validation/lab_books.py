@@ -71,6 +71,9 @@ __all__ = [
 ]
 
 TRADING_DAYS_PER_YEAR: float = 252.0
+#: A computed standard deviation below this is treated as degenerate
+#: (CLAUDE.md degenerate-std guard; the same value as lab_stats).
+_DEGENERATE_STD: float = 1e-12
 #: The shared random control's sleeve id (lab_README.md rule 5).
 CONTROL_SLEEVE_ID: str = "lab/control/random"
 #: Names held by the random control: 20% of the 500-name universe.
@@ -315,7 +318,7 @@ def realized_vol(returns: pd.Series, day: pd.Timestamp, window: int) -> Optional
     if len(x) < window:
         return None
     sd = float(x.iloc[-window:].std(ddof=1))
-    if not math.isfinite(sd):
+    if not math.isfinite(sd) or sd < _DEGENERATE_STD:
         return None
     return sd * math.sqrt(TRADING_DAYS_PER_YEAR)
 
@@ -371,6 +374,11 @@ def managed_exposure(
     exposure = min(max_exposure, vol_target / trailing realized vol of the
     unscaled momentum book), halved when SPY closed below its close
     ``crash_lookback`` sessions earlier **and** VIX is above the threshold.
+    ``spy_close`` must be SPY's as-traded close (its price level, as the
+    study registers it), not the dividend-adjusted series: in that series
+    the close a year back is scaled down by a year of dividends, which
+    would miss months when the price is slightly below its level a year
+    earlier.
     Everything is read at ``day`` or before (Barroso and Santa-Clara 2015
     scale by the strategy's own trailing volatility; Daniel and Moskowitz
     2016 show momentum crashes cluster after market falls in high-volatility
@@ -383,7 +391,7 @@ def managed_exposure(
     day = pd.Timestamp(day)
     vol = realized_vol(book_returns, day, params.vol_window)
     out: Dict[str, Any] = {"exposure": None, "vol": vol, "crash": False, "vix_known": False, "vix": None}
-    if vol is None or vol <= 0:
+    if vol is None or vol < _DEGENERATE_STD:
         return out
     exposure = min(params.max_exposure, params.vol_target / vol)
     spy = pd.Series(spy_close, dtype=float).reindex(calendar).ffill()
@@ -430,16 +438,25 @@ class BookResult:
         valid = self.returns.dropna()
         return pd.Timestamp(valid.index[0]) if not valid.empty else None
 
-    def summary(self) -> Dict[str, Any]:
-        """Plain numbers for the backtest report."""
+    def summary(self, start: Optional[pd.Timestamp] = None) -> Dict[str, Any]:
+        """Plain numbers for the backtest report, over the days from
+        ``start`` (the study's comparison window) when it is given, so every
+        arm is summarized over the same period as the read."""
         from validation.lab_stats import annualized_sharpe, max_drawdown
 
         r = self.returns.dropna()
+        turnover = self.turnover
+        holdings = self.holdings
+        if start is not None:
+            start = pd.Timestamp(start)
+            r = r.loc[start:]
+            turnover = turnover.loc[start:]
+            holdings = {d: v for d, v in holdings.items() if pd.Timestamp(d) >= start}
         years = len(r) / TRADING_DAYS_PER_YEAR if len(r) else 0.0
         growth = float((1.0 + r).prod()) if len(r) else float("nan")
         cagr = growth ** (1.0 / years) - 1.0 if years > 0 and growth > 0 else None
         vol = float(r.std(ddof=1) * math.sqrt(TRADING_DAYS_PER_YEAR)) if len(r) > 1 else None
-        names = [len(v) for v in self.holdings.values()]
+        names = [len(v) for v in holdings.values()]
         return {
             "name": self.name,
             "start": str(r.index[0].date()) if len(r) else None,
@@ -450,8 +467,8 @@ class BookResult:
             "sharpe": annualized_sharpe(r),
             "max_drawdown": max_drawdown(r),
             "total_cost": float(self.costs.loc[r.index].sum()) if len(r) else 0.0,
-            "mean_turnover_per_fill": float(self.turnover.mean()) if len(self.turnover) else None,
-            "fills": int(len(self.turnover)),
+            "mean_turnover_per_fill": float(turnover.mean()) if len(turnover) else None,
+            "fills": int(len(turnover)),
             "mean_names_held": float(np.mean(names)) if names else None,
             "mean_exposure": float(self.exposure.loc[r.index].mean()) if len(r) else None,
             "unfillable": int(self.unfillable),
@@ -460,6 +477,11 @@ class BookResult:
 
 def _trade_bps(cost_model: Any, side: str, notional: float, price: float) -> float:
     """Cost of one trade in basis points of its value, from the cost model.
+
+    ``price`` must be the as-traded price: the model's per-share fees (the
+    FINRA TAF on sells, any per-share commission) depend on the share count,
+    and a split- and dividend-adjusted price from years back is far below
+    what traded, which would inflate the count many times over.
 
     Market cap is not passed, so ``TieredCostModel`` uses its large-cap
     spread tier; the lab universe is the 500 most liquid US names, almost
@@ -477,6 +499,7 @@ def simulate_book(
     schedule: Mapping[pd.Timestamp, Mapping[str, float]],
     cost_model: Any,
     sleeve_cash: float = 5_000.0,
+    trade_prices: Optional[pd.DataFrame] = None,
 ) -> BookResult:
     """Run one arm: hold ``schedule[f]`` from the close of each fill day f.
 
@@ -484,6 +507,10 @@ def simulate_book(
     dates by symbols. ``schedule`` maps fill days to target weights (fractions
     of NAV; their sum is the invested fraction, at most 1). See the module
     docstring for the accounting.
+
+    ``trade_prices`` are as-traded closes (same layout) used only to price
+    each trade for the cost model; where one is missing the adjusted close
+    is used. Without them, every trade is priced at the adjusted close.
     """
     if not schedule:
         empty = pd.Series(dtype=float)
@@ -492,6 +519,11 @@ def simulate_book(
     cols = [str(c) for c in closes.columns]
     col_pos = {c: i for i, c in enumerate(cols)}
     prices = closes.to_numpy(dtype=float)
+    if trade_prices is not None:
+        tp = trade_prices.reindex(index=cal, columns=cols).to_numpy(dtype=float)
+        cost_prices = np.where(np.isfinite(tp) & (tp > 0), tp, prices)
+    else:
+        cost_prices = prices
     held_prices = pd.DataFrame(prices, index=cal).ffill().to_numpy(dtype=float)
     with np.errstate(invalid="ignore", divide="ignore"):
         rets = held_prices[1:] / held_prices[:-1] - 1.0
@@ -499,7 +531,8 @@ def simulate_book(
     rets = np.where(np.isfinite(rets), rets, 0.0)
 
     fills = {pd.Timestamp(k): v for k, v in schedule.items()}
-    unknown = [f for f in fills if f not in set(cal)]
+    sessions = set(cal)
+    unknown = [f for f in fills if f not in sessions]
     if unknown:
         raise ValueError(f"fill day {unknown[0].date()} is not a session in the closes index")
 
@@ -544,7 +577,7 @@ def simulate_book(
             dw = target - w
             for j in np.nonzero(np.abs(dw) > 1e-12)[0]:
                 side = "buy" if dw[j] > 0 else "sell"
-                c += abs(dw[j]) * _trade_bps(cost_model, side, abs(dw[j]) * sleeve_cash, prices[t, j]) / 10_000.0
+                c += abs(dw[j]) * _trade_bps(cost_model, side, abs(dw[j]) * sleeve_cash, cost_prices[t, j]) / 10_000.0
             turnover[day] = float(np.abs(dw).sum())
             holdings[day] = tuple(sorted(kept))
             w = target
@@ -588,6 +621,7 @@ def build_l1_books(
     sleeve_cash: float = 5_000.0,
     params: L1Params = L1Params(),
     exec_lag: int = 1,
+    trade_prices: Optional[pd.DataFrame] = None,
 ) -> Dict[str, Any]:
     """Build L1's two arms, the shared random control, and the exploratory
     band-only book (``docs/experiments/l1_momentum.md``).
@@ -602,7 +636,8 @@ def build_l1_books(
       can show which part did the work. It cannot change the decision.
 
     ``universe`` maps each signal day to its member symbols (from
-    ``pit_universe``). The comparison window starts on the managed arm's
+    ``pit_universe``). ``spy_close`` is SPY's as-traded close, for the crash
+    filter; ``trade_prices`` are as-traded closes for the cost model. The comparison window starts on the managed arm's
     first fill (after its 6-month volatility warm-up); the report trims every
     arm to that window.
     """
@@ -629,7 +664,7 @@ def build_l1_books(
         band_sched[f] = _equal_weights(held)
         ctrl_sched[f] = _equal_weights(random_selection(universe[s], s))
 
-    band_book = simulate_book("band_only", closes, band_sched, cost_model, sleeve_cash)
+    band_book = simulate_book("band_only", closes, band_sched, cost_model, sleeve_cash, trade_prices)
 
     managed_sched: Dict[pd.Timestamp, Dict[str, float]] = {}
     exposure_log: List[Dict[str, Any]] = []
@@ -649,9 +684,9 @@ def build_l1_books(
         managed_sched[fills[s]] = _equal_weights(band_names[s], info["exposure"])
 
     books = {
-        "raw": simulate_book("raw", closes, raw_sched, cost_model, sleeve_cash),
-        "managed": simulate_book("managed", closes, managed_sched, cost_model, sleeve_cash),
-        "control": simulate_book("control", closes, ctrl_sched, cost_model, sleeve_cash),
+        "raw": simulate_book("raw", closes, raw_sched, cost_model, sleeve_cash, trade_prices),
+        "managed": simulate_book("managed", closes, managed_sched, cost_model, sleeve_cash, trade_prices),
+        "control": simulate_book("control", closes, ctrl_sched, cost_model, sleeve_cash, trade_prices),
         "band_only": band_book,
     }
     known = [e for e in exposure_log if e["exposure"] is not None]

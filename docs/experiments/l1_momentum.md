@@ -103,3 +103,11 @@ runs 12 more months with no change and is read again by the same rule.
   crash filter and is counted in the read. The band-only book (band without
   scaling) is reported as exploratory.
 
+- 2026-11-25 (phase 1 code review, still before any backtest data was
+  read): the crash filter reads SPY's as-traded close, its price level, as
+  the managed arm's rule says ("SPY closes below its level 12 months
+  earlier"). The first version read the dividend-adjusted series, whose
+  close a year back is scaled down by a year of dividends (about 1.5 to 2%),
+  so it missed months when the price sat just below its level a year
+  earlier. The adjusted series stays the trading calendar and the source of
+  returns.

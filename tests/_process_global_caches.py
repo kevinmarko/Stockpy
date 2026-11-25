@@ -71,6 +71,9 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     # (today, output_dir) / (since), not by the DB or settings a test redirects.
     ProcessCache("pilots.rule_studies", "_cache", "container", None),
     ProcessCache("pilots.entry_decisions", "_cache", "container", None),
+    # GET /pilots/paper-broker/session TTL cache (15 s payload, 30 s ext skips):
+    # keyed by ET date, not by the DB or settings a test redirects.
+    ProcessCache("pilots.paper_sessions", "_cache", "container", None),
 )
 
 RESETTABLE_NAMES = frozenset(c.name for c in RESETTABLE)
@@ -179,7 +182,8 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
         "data.google_trends_client:_last_request_time",
     ),
     _WARN_ONCE: (
-        "data.cross_process_throttle:_no_fcntl_warned", "data.historical_store:_FROZEN_WARNED",
+        "data.cross_process_throttle:_no_fcntl_warned", "data.cross_process_throttle:_nonfinite_warned",
+        "data.historical_store:_FROZEN_WARNED",
         "data.historical_store:_NEWER_SCHEMA_WARNED", "data.historical_store:_NYSE_CALENDAR_FALLBACK_WARNED",
         "data.market_data:_fmp_bars_adjustment_warned", "data.rag_index:_faiss_threads_capped",
         "data.robinhood_login:_warned_no_xlock", "data.sentiment_sources:_UNKNOWN_SOURCES_WARNED",

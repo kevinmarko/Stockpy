@@ -197,7 +197,31 @@ on one bar series, with a re-score tool) once that lands.
   4. Inference (rule 7): blocks never wrap around the end of the sample;
      p = (1 + count) / (1 + draws); seed 20261125.
 
+<<<<<<< HEAD
 - 2026-11-25 (phase 1, L3, before any backtest data was read): L3's runner
   is `scripts/lab_backtest.py --study l3` with `validation/lab_quality.py`.
   The four choices above hold for it too; its own choices are in
   [l3_quality.md](l3_quality.md)'s dated notes.
+=======
+- 2026-11-25 (phase 1 code review, still before any backtest data was
+  read): four corrections to the runner, none of which changes what a study
+  asks.
+  1. PBO (rule 4): the harness computes PBO by ranking the in-sample best
+     of several configurations against their out-of-sample median. Each lab
+     arm is one configuration, so the best is the median and the harness
+     reports PBO = 0 whatever the arm does. A lab gate therefore reports
+     PBO as not measurable instead of as a pass, and rule 4's gate is read
+     on its other three legs (DSR > 0.95 with one trial, net Sharpe > 0.5,
+     max drawdown < 30%). The harness's own number is kept in the frozen
+     read as `harness_pbo` for the record.
+  2. Costs (rule 3): each trade is priced at the as-traded close for the
+     cost model, so per-share fees (the FINRA TAF on sells) count the shares
+     that really traded. The adjusted close is used for returns only. Before
+     this, a split stock's old trades counted many times more shares than
+     traded.
+  3. Arm summaries: every arm's Sharpe, CAGR, drawdown, cost and turnover
+     in a read cover the study's comparison window, the same days as d_t.
+  4. Bars cache: with `--bars-cache` and no `--end`, a cache made on an
+     earlier day for the same symbols and start is reused, so a study's
+     coverage run and its read use the same bars.
+>>>>>>> paper-lab-phase1-backtests

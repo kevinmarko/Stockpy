@@ -42,7 +42,7 @@ The ATR stop exit itself stays as a shared exit.
 The rule-study shadow ledger: table `rule_shadow_legs`, written by
 `execution/rule_shadow.py` from `RuleShadowStep`, with the arms' entry
 decisions made from the entry-decision log's BUY candidates. No paper capital
-is used. Nothing reaches the paper account, the feature freeze, Kelly or the
+is used. Nothing reaches the paper account, the paper track record, Kelly or the
 Robinhood queue.
 
 Why a shadow study and not live arms: main_pipeline made 32 trades over 4
@@ -716,7 +716,7 @@ automatically (plan `.claude/rule_study_promotion_implementation_plan.md`).
   study, pre-registered in its own document, starts from the adopted value.
 - **What an automatic change means.** No typed confirmation; it takes effect
   at the daemon's next wake and applies to every later main_pipeline paper
-  trade; those trades feed the production Kelly ledger and the freeze count.
+  trade; those trades feed the production Kelly ledger and the paper track-record count.
   Positions opened or closed under it stay after a rollback, and a rollback
   does not re-arm the study. Live may still differ from the shadow where the
   shadow had no constraint (cash, the probe and portfolio gross caps, the risk

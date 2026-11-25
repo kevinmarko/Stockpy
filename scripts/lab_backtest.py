@@ -221,6 +221,11 @@ def load_edgar_facts(symbols: Sequence[str], fetch: FactsFetcher,
     The cache is keyed by symbol and only grows: a symbol already in it is
     not refetched. Fetches are one at a time, because the EDGAR client
     throttles to SEC's published rate limit.
+
+    Only symbols that came back with facts are cached. The EDGAR client
+    returns an empty frame for any failure, so an empty result may be a
+    rate limit or an outage, and it is fetched again on the next run
+    rather than kept as permanently missing.
     """
     held: Dict[str, pd.DataFrame] = {}
     if cache is not None and Path(cache).exists():
@@ -237,9 +242,14 @@ def load_edgar_facts(symbols: Sequence[str], fetch: FactsFetcher,
         held[sym] = frame if frame is not None else pd.DataFrame(columns=["accrual_ratio", "gross_profitability"])
         if i % 50 == 0:
             logger.info("EDGAR facts: %d of %d fetched", i, len(missing))
-    if cache is not None and missing:
+    empty = [s for s in missing if held[s] is None or held[s].empty]
+    if empty:
+        logger.warning("EDGAR facts: %d of %d symbols came back empty; they are retried on the next run",
+                       len(empty), len(missing))
+    if cache is not None and len(empty) < len(missing):
         Path(cache).parent.mkdir(parents=True, exist_ok=True)
-        pd.to_pickle({"kind": "edgar_sneqr_facts", "facts": held}, cache)
+        keep = {s: f for s, f in held.items() if f is not None and not f.empty}
+        pd.to_pickle({"kind": "edgar_sneqr_facts", "facts": keep}, cache)
     return {s: held[s] for s in symbols}
 
 
@@ -293,17 +303,31 @@ def load_bars(
     end: str,
     fetch: BarsFetcher,
     cache: Optional[Path],
+    *,
+    match_end: bool = True,
 ) -> Dict[str, Any]:
     """Return ``{"adj_close", "raw_close", "raw_volume", "requested",
-    "fetched_returns", "fetched_universe"}``, using ``cache`` when it exists
-    and matches the request, and writing it after a fetch."""
+    "fetched_returns", "fetched_universe", "end"}``, using ``cache`` when it
+    exists and matches the request, and writing it after a fetch.
+
+    ``match_end=False`` (the operator gave no ``--end``) reuses a cache made
+    for the same symbols, start and variants whatever day it ended on, so a
+    coverage run and the read made on a later day use the same bars; the
+    returned ``"end"`` is the cached one.
+    """
     key = {"symbols": symbols, "start": start, "end": end,
            "variants": [RETURNS_VARIANT, UNIVERSE_VARIANT]}
     if cache is not None and Path(cache).exists():
         payload = pd.read_pickle(cache)  # nosec B301 - the operator's own cache file, written by this script
-        if payload.get("key") == key:
-            logger.info("using cached bars from %s", cache)
-            return payload["data"]
+        cached_key = payload.get("key") if isinstance(payload, dict) else None
+        same = cached_key == key
+        if not same and not match_end and isinstance(cached_key, dict):
+            same = {k: v for k, v in cached_key.items() if k != "end"} == {k: v for k, v in key.items() if k != "end"}
+        if same:
+            logger.info("using cached bars from %s (ending %s)", cache, cached_key.get("end"))
+            data = dict(payload["data"])
+            data["end"] = cached_key.get("end")
+            return data
         logger.info("cache %s was made for a different request; refetching", cache)
     adj = fetch(symbols, start, end, RETURNS_VARIANT)
     raw = fetch(symbols, start, end, UNIVERSE_VARIANT)
@@ -314,6 +338,7 @@ def load_bars(
         "requested": len(symbols),
         "fetched_returns": len(adj),
         "fetched_universe": len(raw),
+        "end": end,
     }
     if cache is not None:
         Path(cache).parent.mkdir(parents=True, exist_ok=True)
@@ -395,8 +420,17 @@ def gate_book(book: lab_books.BookResult, start: Optional[pd.Timestamp], study: 
             strategy_name=name,
         )
         summary = report.to_summary_dict()
-        keep = ("deployable", "sharpe", "pbo", "dsr", "max_drawdown", "report_date")
-        return {k: summary.get(k) for k in keep}
+        keep = ("deployable", "sharpe", "dsr", "max_drawdown", "report_date")
+        out = {k: summary.get(k) for k in keep}
+        # PBO ranks the in-sample best of several configurations against the
+        # out-of-sample median. An arm is one configuration, so the best is
+        # the median and PBO is 0 by construction: it is reported as not
+        # measurable, never as a pass (lab_README.md dated note, 2026-11-25).
+        out["pbo"] = None
+        out["pbo_note"] = "not measurable: one configuration per arm, so the harness's PBO is 0 by construction"
+        out["harness_pbo"] = summary.get("pbo")
+        out["n_trials"] = 1
+        return out
     except Exception as exc:  # noqa: BLE001 -- a gate failure is a result, not a crash
         logger.error("gate failed for %s: %s", name, exc, exc_info=True)
         return {"deployable": False, "error": str(exc)}
@@ -410,9 +444,15 @@ def run_l1(data: Dict[str, Any], vix: pd.Series, exclusions: Iterable[str], excl
     adj = data["adj_close"]
     if CALENDAR_SYMBOL not in adj.columns or adj[CALENDAR_SYMBOL].dropna().empty:
         raise RuntimeError("SPY bars are missing; they are the calendar and the crash filter's market series")
-    spy = adj[CALENDAR_SYMBOL].dropna()
-    calendar = pd.DatetimeIndex(spy.index)
+    calendar = pd.DatetimeIndex(adj[CALENDAR_SYMBOL].dropna().index)
     closes = adj.reindex(calendar)
+    raw = data["raw_close"]
+    if CALENDAR_SYMBOL not in raw.columns or raw[CALENDAR_SYMBOL].dropna().empty:
+        raise RuntimeError("SPY's as-traded closes are missing; the crash filter reads SPY's price level")
+    # The crash filter reads SPY's price level, as the study registers it,
+    # so it gets the as-traded closes; the adjusted series is the calendar.
+    spy_price = raw[CALENDAR_SYMBOL].reindex(calendar)
+    trade_prices = raw.reindex(calendar)
     # The first signal day needs a full universe window and 12-1 momentum.
     first_ok = calendar[min(len(calendar) - 1, max(rule.window, 252))]
     signals = lab_books.month_end_signal_days(calendar, start=first_ok)
@@ -420,7 +460,8 @@ def run_l1(data: Dict[str, Any], vix: pd.Series, exclusions: Iterable[str], excl
         data["raw_close"], data["raw_volume"], calendar, signals,
         rule=rule, exclusions=exclusions, exclusions_sha256=exclusions_sha,
     )
-    built = lab_books.build_l1_books(closes, universe, spy, vix, cost_model, sleeve_cash=SLEEVE_CASH)
+    built = lab_books.build_l1_books(closes, universe, spy_price, vix, cost_model, sleeve_cash=SLEEVE_CASH,
+                                     trade_prices=trade_prices)
     books: Dict[str, lab_books.BookResult] = built["books"]
     t0 = built["comparison_start"]
     sub0 = max(pd.Timestamp(SUBPERIOD_START), t0) if t0 is not None else None
@@ -439,7 +480,8 @@ def run_l1(data: Dict[str, Any], vix: pd.Series, exclusions: Iterable[str], excl
             "crash_filter_months": built["crash_filter_months"],
             "vix_unknown_months": built["vix_unknown_months"],
         },
-        "arms": {k: b.summary() for k, b in books.items()},
+        # Every arm summarized over the comparison window, like the read.
+        "arms": {k: b.summary(t0) for k, b in books.items()},
         "params": asdict(built["params"]),
         "universe": {
             "rule": asdict(rule),
@@ -535,7 +577,8 @@ def run_l3(data: Dict[str, Any], u: Dict[str, Any], edgar_facts: Dict[str, pd.Da
             "quality_vs_control": compare(books["quality"].returns, books["control"].returns, t0, seed, n_draws),
             "multifactor_vs_control": compare(books["multifactor"].returns, books["control"].returns, t0, seed, n_draws),
         },
-        "arms": {k: b.summary() for k, b in books.items()},
+        # Every arm summarized over the comparison window, like the read.
+        "arms": {k: b.summary(t0) for k, b in books.items()},
         "coverage_by_rebalance": built["coverage"],
     })
     if gate is not None:
@@ -585,7 +628,7 @@ def summary_lines(report: Dict[str, Any]) -> List[str]:
         else:
             lines.append(
                 f"Gate {arm}: {'PASS' if g.get('deployable') else 'FAIL'} "
-                f"(Sharpe {_fmt(g.get('sharpe'), digits=2)}, PBO {_fmt(g.get('pbo'))}, "
+                f"(Sharpe {_fmt(g.get('sharpe'), digits=2)}, PBO not measurable with one configuration, "
                 f"DSR {_fmt(g.get('dsr'))}, max DD {_fmt(g.get('max_drawdown'), pct=True)})"
             )
     return lines
@@ -663,7 +706,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--study", choices=STUDIES, required=True)
     p.add_argument("--start", type=_parse_date, default=None,
                    help="first day of data (default: 2005-01-01 for l1, 2009-01-01 for l3)")
-    p.add_argument("--end", type=_parse_date, default=date.today().isoformat())
+    p.add_argument("--end", type=_parse_date, default=None,
+                   help="last day of bars (default today; with --bars-cache, the cached bars' end)")
     p.add_argument("--db", type=Path, default=None, help="local database (opened read-only)")
     p.add_argument("--candidates-file", type=Path, default=None, help="symbols to consider, instead of price_bars")
     p.add_argument("--exclude-file", type=Path, default=DEFAULT_EXCLUDE_FILE)
@@ -684,6 +728,9 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
          sector_of: Optional[Dict[str, str]] = None, peer_groups_fn: Optional[Callable[..., Any]] = None) -> int:
     args = build_parser().parse_args(argv)
     args.start = args.start or DEFAULT_STARTS[args.study]
+    end_given = args.end is not None
+    if not end_given:
+        args.end = date.today().isoformat()
     if args.coverage_only and args.study != "l3":
         print("--coverage-only is for --study l3", file=sys.stderr)
         return 1
@@ -713,7 +760,9 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
             fundamentals = read_fundamentals(conn, symbols) if args.study == "l3" else {}
         finally:
             conn.close()
-        data = load_bars(symbols, args.start, args.end, fetch or fmp_fetch_bars, args.bars_cache)
+        data = load_bars(symbols, args.start, args.end, fetch or fmp_fetch_bars, args.bars_cache,
+                         match_end=end_given)
+        args.end = data.get("end") or args.end
         if cost_model is None:
             from execution.cost_model import TieredCostModel
 

@@ -64,6 +64,20 @@ both were settled before any backtest data was read (dated note in
    changes the units between two reports. Dividing each EPS by the
    as-traded (non-split-adjusted) close on its report date gives earnings
    yield, which has no units and does not jump at a split.
+
+A row can be written (or rewritten) after a later split, with its EPS in
+post-split units. So each report's price is moved into the units of the
+day its row was written: the as-traded close on the report date times the
+split factor between the two dates (:func:`split_index`). For a row
+written before any later split the factor is 1.
+
+Code review fixes (dated note of 2026-11-25 in ``l3_quality.md``)
+-----------------------------------------------------------------
+* A name's composite is the mean of its z-scores divided by the spread of
+  that mean among names with the same number of inputs on that day, so a
+  name with fewer inputs is not more likely to land in the tails.
+* An input whose source row is older than ``max_input_age_days`` on the
+  signal day is missing, not carried.
 """
 from __future__ import annotations
 
@@ -114,6 +128,12 @@ class L3Params:
     min_std: float = 1e-12
     #: Days a price may be carried to price an old EPS report.
     max_price_staleness_days: int = 7
+    #: An EDGAR filing or fundamentals report older than this on the signal
+    #: day is too old to rank on (a 10-K cycle plus its filing lag).
+    max_input_age_days: int = 400
+    #: A day whose as-traded move differs from its adjusted move by more
+    #: than this factor (either way) is a split, not a dividend.
+    split_threshold: float = 1.25
 
 
 # ---------------------------------------------------------------------------
@@ -146,10 +166,40 @@ def _mean_of_available(frame: pd.DataFrame) -> pd.Series:
     return pd.Series(vals, index=frame.index, dtype=float)
 
 
+def count_balanced_mean(z: pd.DataFrame, params: L3Params = L3Params()) -> pd.Series:
+    """Mean of each row's finite z-scores, divided by the cross-sectional
+    standard deviation of that mean among the rows with the same number of
+    finite inputs.
+
+    The mean of k z-scores has a smaller spread than one z-score when
+    k > 1, so a plain mean puts names with fewer inputs in the tails more
+    often, and selection would follow which data is missing. Dividing by
+    each count's own spread on the day gives every count the same spread
+    whatever the inputs' correlation. A count held by fewer than
+    ``params.min_group_values`` names, or with a degenerate spread, has no
+    spread to measure, so its names get no score (never a guessed one).
+    """
+    if z.empty:
+        return pd.Series(dtype=float)
+    mean = _mean_of_available(z)
+    count = z.notna().sum(axis=1)
+    out = pd.Series(np.nan, index=z.index, dtype=float)
+    for k in sorted(set(int(c) for c in count if c > 0)):
+        idx = count.index[(count == k) & mean.notna()]
+        if len(idx) < params.min_group_values:
+            continue
+        sd = float(mean.loc[idx].std(ddof=1))
+        if not math.isfinite(sd) or sd < params.min_std:
+            continue
+        out.loc[idx] = mean.loc[idx] / sd
+    return out.dropna()
+
+
 def sector_neutral_composite(inputs: pd.DataFrame, groups: Mapping[str, Sequence[str]],
                              params: L3Params = L3Params()) -> pd.Series:
     """The quality composite: each input z-scored within each peer group,
-    then averaged over the inputs a name has.
+    then averaged over the inputs a name has, with each input count given
+    the same spread (:func:`count_balanced_mean`).
 
     ``inputs`` is indexed by symbol with one column per input (higher is
     better). A symbol in no group gets no score. An input with fewer than
@@ -170,16 +220,17 @@ def sector_neutral_composite(inputs: pd.DataFrame, groups: Mapping[str, Sequence
         return pd.Series(dtype=float)
     z_all = pd.concat(z_parts)
     z_all = z_all[~z_all.index.duplicated(keep="first")]
-    return _mean_of_available(z_all).dropna()
+    return count_balanced_mean(z_all, params)
 
 
 def multifactor_composite(inputs: pd.DataFrame, params: L3Params = L3Params()) -> pd.Series:
     """The Multifactor composite: each input z-scored across all names
     (``scripts/refresh_validations.py::_xsec_zscore``), then averaged over
-    the inputs a name has; a name with neither is left out."""
+    the inputs a name has, with each input count given the same spread
+    (:func:`count_balanced_mean`); a name with neither is left out."""
     z = pd.DataFrame({c: zscore(inputs[c], winsor=params.winsor, min_std=params.min_std)
                       for c in inputs.columns}, index=inputs.index)
-    return _mean_of_available(z).dropna()
+    return count_balanced_mean(z, params)
 
 
 # ---------------------------------------------------------------------------
@@ -187,9 +238,10 @@ def multifactor_composite(inputs: pd.DataFrame, params: L3Params = L3Params()) -
 # ---------------------------------------------------------------------------
 
 def edgar_inputs_asof(facts: Mapping[str, pd.DataFrame], symbols: Iterable[str],
-                      day: pd.Timestamp) -> pd.DataFrame:
+                      day: pd.Timestamp, max_age_days: Optional[int] = None) -> pd.DataFrame:
     """Gross profitability and accrual ratio from each symbol's EDGAR rows
-    (indexed by SEC filed date): the latest row filed on or before ``day``."""
+    (indexed by SEC filed date): the latest row filed on or before ``day``,
+    and missing when that filing is more than ``max_age_days`` old."""
     day = pd.Timestamp(day)
     rows: Dict[str, Dict[str, float]] = {}
     for sym in symbols:
@@ -197,7 +249,9 @@ def edgar_inputs_asof(facts: Mapping[str, pd.DataFrame], symbols: Iterable[str],
         gp = acc = float("nan")
         if frame is not None and not frame.empty:
             seen = frame.loc[:day]
-            if not seen.empty:
+            fresh = (not seen.empty and (max_age_days is None
+                     or (day - pd.Timestamp(seen.index[-1])).days <= int(max_age_days)))
+            if fresh:
                 last = seen.iloc[-1]
                 gp = float(pd.to_numeric(last.get("gross_profitability"), errors="coerce"))
                 acc = float(pd.to_numeric(last.get("accrual_ratio"), errors="coerce"))
@@ -221,54 +275,96 @@ def visible_reports(rows: Optional[pd.DataFrame], day: pd.Timestamp) -> pd.DataF
     return r.drop_duplicates("report_date", keep="last").reset_index(drop=True)
 
 
-def _price_on(raw_close: Optional[pd.Series], day: pd.Timestamp, max_days: int) -> Optional[float]:
-    """The as-traded close on ``day`` or the last session before it, at most
-    ``max_days`` calendar days earlier."""
-    if raw_close is None:
-        return None
-    s = raw_close.loc[:pd.Timestamp(day)].dropna()
-    if s.empty or (pd.Timestamp(day) - pd.Timestamp(s.index[-1])).days > max_days:
-        return None
-    p = float(s.iloc[-1])
-    return p if math.isfinite(p) and p > 0 else None
+def split_index(raw_close: pd.DataFrame, adj_close: pd.DataFrame,
+                threshold: float = 1.25) -> pd.DataFrame:
+    """Cumulative split factor per symbol, dates by symbols.
+
+    On each session the as-traded move divided by the adjusted move is 1 on
+    an ordinary day, a little under 1 on an ex-dividend day, and the split
+    ratio on a split day (0.25 for a 4-for-1). Ratios beyond ``threshold``
+    either way are splits; the index is their running product, so a price
+    on day r in the share units of day a is ``raw[r] * C[a] / C[r]``.
+    Missing closes are carried, so a split inside a gap is still seen.
+    """
+    cols = [c for c in raw_close.columns if c in adj_close.columns]
+    raw = raw_close[cols].astype(float).where(raw_close[cols] > 0).ffill()
+    adj = adj_close.reindex(raw.index)[cols].astype(float).where(lambda x: x > 0).ffill()
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = (raw / raw.shift(1)) / (adj / adj.shift(1))
+    ratio = ratio.replace([np.inf, -np.inf], np.nan)
+    is_split = (ratio > threshold) | (ratio < 1.0 / threshold)
+    factor = ratio.where(is_split, 1.0).fillna(1.0)
+    return factor.cumprod()
 
 
 def earnings_yield_volatility(reports: pd.DataFrame, raw_close: Optional[pd.Series],
-                              params: L3Params = L3Params()) -> float:
+                              params: L3Params = L3Params(),
+                              splits: Optional[pd.Series] = None) -> float:
     """Standard deviation of the changes in earnings yield across the last
     ``params.eps_reports`` distinct reported EPS values (see the module
-    docstring). NaN unless all of them can be priced."""
+    docstring). Each report's price is put in the share units of the day
+    its row was written, using ``splits`` (:func:`split_index`) when given.
+    NaN unless all of them can be priced."""
     if reports is None or reports.empty:
         return float("nan")
-    r = reports[["report_date", "eps"]].dropna()
-    r = r[np.isfinite(r["eps"].astype(float))]
-    if r.empty:
+    k = int(params.eps_reports)
+    rd = pd.to_datetime(reports["report_date"]).to_numpy(dtype="datetime64[ns]")
+    eps = pd.to_numeric(reports["eps"], errors="coerce").to_numpy(dtype=float)
+    wd = (pd.to_datetime(reports["as_of_day"]).to_numpy(dtype="datetime64[ns]")
+          if "as_of_day" in reports.columns else rd.copy())
+    ok = ~np.isnat(rd) & np.isfinite(eps)
+    rd, eps, wd = rd[ok], eps[ok], wd[ok]
+    if len(eps) == 0:
         return float("nan")
-    eps = r["eps"].astype(float)
-    r = r[eps.ne(eps.shift(1))]  # a repeated TTM value is the same report carried again
-    r = r.iloc[-params.eps_reports:]
-    if len(r) < params.eps_reports:
+    # A repeated TTM value is the same report carried again.
+    keep = np.ones(len(eps), dtype=bool)
+    keep[1:] = eps[1:] != eps[:-1]
+    rd, eps, wd = rd[keep][-k:], eps[keep][-k:], wd[keep][-k:]
+    if len(eps) < k or raw_close is None or len(raw_close) == 0:
         return float("nan")
-    ey: List[float] = []
-    for rd, e in zip(r["report_date"], r["eps"].astype(float)):
-        p = _price_on(raw_close, rd, params.max_price_staleness_days)
-        if p is None:
-            return float("nan")
-        ey.append(e / p)
-    sd = float(np.std(np.diff(ey), ddof=1))
+    px = raw_close.dropna() if raw_close.hasnans else raw_close
+    px_days = px.index.to_numpy(dtype="datetime64[ns]")
+    px_vals = px.to_numpy(dtype=float)
+    # Binary search for every report at once: this runs for every name at
+    # every rebalance.
+    i = np.searchsorted(px_days, rd, side="right") - 1
+    if (i < 0).any():
+        return float("nan")
+    stale = (rd - px_days[i]) > np.timedelta64(int(params.max_price_staleness_days), "D")
+    price = px_vals[i]
+    if stale.any() or not np.all(np.isfinite(price) & (price > 0)):
+        return float("nan")
+    if splits is not None and len(splits):
+        s_days = splits.index.to_numpy(dtype="datetime64[ns]")
+        s_vals = splits.to_numpy(dtype=float)
+
+        def at(days: np.ndarray) -> np.ndarray:
+            j = np.clip(np.searchsorted(s_days, days, side="right") - 1, 0, len(s_vals) - 1)
+            v = s_vals[j]
+            return np.where(np.isfinite(v) & (v > 0), v, 1.0)
+
+        written = np.where(np.isnat(wd), rd, wd)
+        price = price * at(written) / at(rd)
+    sd = float(np.std(np.diff(eps / price), ddof=1))
     return sd if math.isfinite(sd) else float("nan")
 
 
-def fundamentals_inputs_asof(rows: Mapping[str, pd.DataFrame], raw_close: pd.DataFrame,
+def fundamentals_inputs_asof(rows: Mapping[str, pd.DataFrame],
+                             raw_close: "pd.DataFrame | Mapping[str, pd.Series]",
                              symbols: Iterable[str], day: pd.Timestamp,
-                             params: L3Params = L3Params()) -> pd.DataFrame:
+                             params: L3Params = L3Params(),
+                             splits: Optional[pd.DataFrame] = None) -> pd.DataFrame:
     """Leverage, earnings volatility (both signed so higher is better) and
-    market cap for each symbol as of ``day``."""
+    market cap for each symbol as of ``day``. All three are missing when the
+    latest visible report is more than ``params.max_input_age_days`` old."""
+    day = pd.Timestamp(day)
     out: Dict[str, Dict[str, float]] = {}
     for sym in symbols:
         rep = visible_reports(rows.get(sym), day)
         lev = mcap = ev = float("nan")
-        if not rep.empty:
+        fresh = (not rep.empty
+                 and (day - pd.Timestamp(rep.iloc[-1]["report_date"])).days <= params.max_input_age_days)
+        if fresh:
             last = rep.iloc[-1]
             de = pd.to_numeric(last.get("debt_to_equity"), errors="coerce")
             if pd.notna(de) and math.isfinite(float(de)):
@@ -276,8 +372,10 @@ def fundamentals_inputs_asof(rows: Mapping[str, pd.DataFrame], raw_close: pd.Dat
             mc = pd.to_numeric(last.get("market_cap"), errors="coerce")
             if pd.notna(mc) and math.isfinite(float(mc)) and float(mc) > 0:
                 mcap = float(mc)
-            col = raw_close[sym] if sym in raw_close.columns else None
-            vol = earnings_yield_volatility(rep, col, params)
+            names = raw_close.columns if isinstance(raw_close, pd.DataFrame) else raw_close
+            col = raw_close[sym] if sym in names else None
+            sidx = splits[sym] if splits is not None and sym in splits.columns else None
+            vol = earnings_yield_volatility(rep, col, params, sidx)
             ev = -vol if math.isfinite(vol) else float("nan")
         out[str(sym)] = {"leverage": lev, "earnings_vol": ev, "market_cap": mcap}
     return pd.DataFrame.from_dict(out, orient="index", columns=["leverage", "earnings_vol", "market_cap"])
@@ -342,7 +440,8 @@ def build_l3_books(
     ratio rows (indexed by filed date); ``fundamentals`` maps symbol to its
     rows with :data:`FUNDAMENTALS_COLUMNS` (dates as Timestamps). ``closes``
     are dividend-adjusted (returns, low volatility); ``raw_close`` is as
-    traded (pricing old EPS reports).
+    traded (pricing old EPS reports, finding splits, and pricing trades
+    for the cost model's per-share fees).
 
     The comparison starts at the first fill where both arms hold names, and
     not before ``min_start`` (the study's 2010 start). Returns the books, the
@@ -350,6 +449,10 @@ def build_l3_books(
     """
     peer_groups_fn = peer_groups_fn or _default_peer_groups
     cal = pd.DatetimeIndex(closes.index)
+    splits = split_index(raw_close.reindex(cal), closes, params.split_threshold)
+    # Each name's as-traded closes, cleaned once rather than at every
+    # report lookup.
+    traded = {str(c): raw_close[c].dropna() for c in raw_close.columns}
     signals = sorted(pd.Timestamp(s) for s in universe)
     fills = fill_days(cal, signals, exec_lag)
 
@@ -365,8 +468,8 @@ def build_l3_books(
         members = [str(m) for m in universe[s] if str(m) in closes.columns]
         if not members:
             continue
-        edgar = edgar_inputs_asof(edgar_facts, members, s)
-        fund = fundamentals_inputs_asof(fundamentals, raw_close, members, s, params)
+        edgar = edgar_inputs_asof(edgar_facts, members, s, params.max_input_age_days)
+        fund = fundamentals_inputs_asof(fundamentals, traded, members, s, params, splits)
         q_inputs = pd.concat([edgar, fund[["leverage", "earnings_vol"]]], axis=1)[list(QUALITY_INPUTS)]
         groups = peer_groups_fn({m: sector_of.get(m) for m in members})
         q_score = sector_neutral_composite(q_inputs, groups, params)
@@ -399,9 +502,9 @@ def build_l3_books(
         coverage.append(row)
 
     books = {
-        "quality": simulate_book("quality", closes, q_sched, cost_model, sleeve_cash),
-        "multifactor": simulate_book("multifactor", closes, m_sched, cost_model, sleeve_cash),
-        "control": simulate_book("control", closes, c_sched, cost_model, sleeve_cash),
+        "quality": simulate_book("quality", closes, q_sched, cost_model, sleeve_cash, raw_close),
+        "multifactor": simulate_book("multifactor", closes, m_sched, cost_model, sleeve_cash, raw_close),
+        "control": simulate_book("control", closes, c_sched, cost_model, sleeve_cash, raw_close),
     }
     both = [f for f in sorted(q_sched) if q_sched[f] and m_sched.get(f)]
     if min_start is not None:
