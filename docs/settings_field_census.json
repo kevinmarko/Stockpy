@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "3e45b9b5e27b22df664e02b0ba8f926a7c1c254e",
+    "git_commit": "d1f94d9f67c6a8e171c3116561acf685d54623f5",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3196,7 +3196,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 451,
+    "files_scanned": 452,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [
@@ -3519,7 +3519,7 @@
       }
     },
     "form_b_getattr_literal": {
-      "total_reads": 432,
+      "total_reads": 433,
       "distinct_fields": 236,
       "counts": {
         "FMP_API_KEY": 15,
@@ -3544,6 +3544,7 @@
         "GRAVITY_AI_RUNNER_ENABLED": 4,
         "LOCAL_LLM_BASE_URL": 4,
         "MAX_ORDER_RATE_PER_MIN": 4,
+        "MCP_DATABASE_URL_RO": 4,
         "PAPER_FILL_MAX_QUOTE_AGE_SECONDS": 4,
         "ROBINHOOD_EXECUTION_MODE": 4,
         "DATA_FETCH_MAX_CONCURRENCY": 3,
@@ -3560,7 +3561,6 @@
         "HISTORICAL_STORE_ENABLED": 3,
         "HMM_INFLATION_FEATURE_ENABLED": 3,
         "MAX_POSITION_WEIGHT": 3,
-        "MCP_DATABASE_URL_RO": 3,
         "PAPER_PIPELINE_ATR_STOP_MULTIPLE": 3,
         "PAPER_PIPELINE_SKIP_REGIME_GATES": 3,
         "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED": 3,
