@@ -106,6 +106,11 @@ So every scored row now keeps both outcomes:
   in its dry run and fills it with `--write` (operator's call).
 * Additive migration (`ALTER TABLE ... ADD COLUMN actual_price_raw REAL`), no backfill on
   open.
+* Monte Carlo itself was then aligned with the two scores (branch
+  `mc-point-total-return-band-price`): its mean and median are back on the total-return
+  drift, scored on `actual_price` like every other model, and only its band is moved down
+  by the dividend yield over the horizon, scored on `actual_price_raw`. See
+  `forecast_mc_band_undercoverage_2026_11.md`.
 
 ## Evidence: model scorecard (live ledger, 2026-07-10 to 11-24)
 
