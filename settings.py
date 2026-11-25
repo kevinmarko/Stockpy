@@ -2029,6 +2029,21 @@ class Settings(BaseSettings):
         default=0.0,
         description="Max USD notional per Robinhood order when building the queue (0 = unset).",
     )
+    # Real-money round-up (operator, 2026-11-25): a BUY the risk sizing put below
+    # this many dollars is raised to it when the queue is built -- but never above
+    # ROBINHOOD_MAX_NOTIONAL_PER_ORDER (the hard cap is applied last and always
+    # wins) and never for a BUY sized at 0 (fail-closed sizing stays 0). Opt-in
+    # like every real-money switch: 0 (default) = off, the queue unchanged. A
+    # DANGEROUS_KEYS member (settings_keysets.py): it can raise an order's size.
+    ROBINHOOD_MIN_NOTIONAL_PER_ORDER: float = Field(
+        default=0.0,
+        ge=0.0,
+        description=(
+            "Min USD notional per Robinhood BUY when building the queue: a sized BUY "
+            "below it is rounded up to it, never above ROBINHOOD_MAX_NOTIONAL_PER_ORDER "
+            "and never for a BUY sized at 0 (0 = off)."
+        ),
+    )
     # Limit-order buffer in basis points (1 bps = 0.01%) applied when building the
     # execution queue.  0 (default) = MARKET orders, byte-identical to the legacy
     # behaviour.  A positive value flips every emitted intent to a LIMIT order and
@@ -2741,11 +2756,17 @@ class Settings(BaseSettings):
         ),
     )
     FORECAST_PROPHET_WEIGHT: float = Field(
-        default=0.25,
+        default=0.0,
         description=(
             "Weight given to the Prophet 30-day forecast when blending it into the "
             "static ensemble at the 30-day horizon: final = base*(1-w) + prophet*w. "
-            "0.0 disables Prophet's influence on the blend."
+            "0.0 disables Prophet's influence on the blend. Default 0.0 since "
+            "2026-11-25 (was 0.25): on the live ledger (3,237 matured 30-day "
+            "forecasts, 399 symbols, Jul-Nov 2026) Prophet's mean |log error| was "
+            "1.41x the naive price-stays-flat forecast's, significantly worse "
+            "(Diebold-Mariano p~0.001). Prophet still runs and is still recorded "
+            "to the ledger, so its skill keeps being measured; see "
+            "docs/known_issues/forecast_scoring_dividend_readjustment_2026_11.md."
         ),
     )
     FORECAST_MC_RANDOM_SEED: Optional[int] = Field(

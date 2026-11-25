@@ -286,6 +286,13 @@ SAFETY_CRITICAL_KEY_REASONS: dict[str, str] = {
         "alongside ADVISORY_ONLY and the kill switch as one of the "
         "independent execution gates that must not be weakened."
     ),
+    "ROBINHOOD_MIN_NOTIONAL_PER_ORDER": (
+        "Dollar floor for a real-money Robinhood BUY: the queue rounds a sized "
+        "BUY below it UP to it (never above ROBINHOOD_MAX_NOTIONAL_PER_ORDER, "
+        "never for a BUY sized at 0). Unlike the cap, which can only shrink an "
+        "order, this can enlarge one past what the risk sizing chose, so a "
+        "silent raise is a real-money change and needs typed confirmation."
+    ),
     "DAEMON_AGENTIC_QUEUE_MODE": (
         "off | shadow | primary. Decides which process writes the Robinhood "
         "execution queue the robinhood-execution skill places orders from. "

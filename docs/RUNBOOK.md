@@ -518,7 +518,7 @@ check: a non-pass withholds every `main_pipeline` BUY that cycle (telemetry
 WARNING "Validation owner: main_pipeline BUYs withheld this cycle -- …");
 exits, ATR stops and RISK REDUCE always run (`minimum_validation` never blocks
 a SELL). Turning it on while the live variant fails stops new paper entries —
-and so the feature-freeze trade count — until the config or the result
+and so the paper track-record count — until the config or the result
 changes. Turn it on/off from the Feature Flags screen (typed confirmation);
 rollback is setting it back to `false` (takes effect next cycle). It ships off
 as an operator-approved exception to the features-ship-on policy. Since #1249
@@ -1010,7 +1010,7 @@ crosses the 0.85 floor. Two traps seen on 2026-10-11/12:
 Also keep the Mac awake at 08:45 ET on weekdays: `daily-advisory` and the daemon both stop while it
 sleeps (missed 2026-10-08 and 10-09).
 
-### 3.16 Feature-freeze progress and trade quality (step 7)
+### 3.16 Paper track record and trade quality
 
 ```bash
 python scripts/feature_freeze_status.py            # text report
@@ -1018,10 +1018,13 @@ python scripts/feature_freeze_status.py --json     # machine output, adds a "qua
 python scripts/feature_freeze_status.py --live-quotes   # opt in: mark open positions from live quotes (network)
 ```
 
-The same numbers are on the webapp's **Today** screen (`/`, Freeze progress tile), served by the read-only `GET /readiness`, which calls this script's `collect_status()`. The CLI stays canonical; the tile shows "unavailable — <reason>" rather than a count when the paper DB cannot be read.
+The step-7 feature freeze is over (ended 2026-11-24 at 31 closed trades; minimum 30). The script keeps its
+name and now reports the paper track record: closed `main_pipeline` paper trades toward the target of 50.
 
-**The gate is unchanged:** exit 0 once `closed_pipeline_trades >= --min` (default 30), exit 2 while
-frozen. Only `paper_closed_trades` rows with `strategy_id == "main_pipeline"` count.
+The same numbers are on the webapp's **Today** screen (`/`, Paper track record tile), served by the read-only `GET /readiness`, which calls this script's `collect_status()`. The CLI stays canonical; the tile shows "unavailable — <reason>" rather than a count when the paper DB cannot be read.
+
+**Exit codes:** 0 once `closed_pipeline_trades >= --min` (default 30, the freeze's old minimum), 2 below
+it. With the freeze over the code is informational; nothing gates on it. Only `paper_closed_trades` rows with `strategy_id == "main_pipeline"` count.
 
 The extra "Trade quality" section is informational and read-only (the DB is opened `mode=ro`; no
 writes; no network by default). It exists because the closed-trade count can be reached by quick
@@ -1063,7 +1066,7 @@ pre-computed context as the paper pipeline (it lost up to 50 points of signal we
 missing technical input scores 0 instead of a bearish reading, a symbol with fewer than 2 of its 4
 core technical inputs measured is held at "HOLD (insufficient data)" (score 50: no entry, no
 data-driven exit), missing fundamentals are "unknown" instead of Graham −5, and portfolio heat is
-measured on the real paper book. **The freeze count is unchanged** (same `main_pipeline` rows, same
+measured on the real paper book. **The track-record count is unchanged** (same `main_pipeline` rows, same
 `EXCLUDED_TRADES`), but trades opened before and after 2026-11-17 come from different scoring
 models: when judging outcomes, split the closed trades by entry date at the cutover (e.g.
 `python -m observability.trade_postmortem --json` and compare `entry_ts` before/after
@@ -1322,7 +1325,7 @@ The script never overwrites a row the daemon already wrote.
 2. `dynamic_signal_weights.status` has been `ok` for the last few cycles, and the `reasons` read
    sensibly.
 3. Expect lower scores. There is no rescaling, so downweighted modules pull every score toward 50
-   and fewer names reach BUY. The feature-freeze trade count will then grow more slowly.
+   and fewer names reach BUY. The paper track-record count will then grow more slowly.
 
 **Flip:** set `DYNAMIC_SIGNAL_WEIGHTS_MODE=on` through the settings editor (typed confirmation) or the
 runtime flags store. The daemon re-reads the store each wake when `RUNTIME_FLAGS_REFRESH_ENABLED`;
@@ -1862,6 +1865,7 @@ python -c "from shared import daemon_client as d; print(d.trigger_run())"   # da
 #   .env:
 ROBINHOOD_EXECUTION_MODE=live
 ROBINHOOD_MAX_NOTIONAL_PER_ORDER=500     # REQUIRED > 0 for live; preflight fails otherwise
+ROBINHOOD_MIN_NOTIONAL_PER_ORDER=100     # optional (default 0 = off): round a sized BUY up to $100, never above the cap
 python scripts/preflight_check.py        # check_robinhood_execution_mode warns (live) / fails (no cap)
 python -c "from shared import daemon_client as d; print(d.trigger_run())"   # queue now carries allow_place=true where gated-OK
 # In Claude Code:  /rh-execute  → previews, then for each allow_place=true intent asks for an

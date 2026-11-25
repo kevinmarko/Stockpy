@@ -8892,7 +8892,7 @@ class GravityAIAuditor:
 
             # 12. Prophet ensemble overlay: prophet-absent byte-identical, prophet-present
             #     applies final = base*(1-w) + prophet*w with w = FORECAST_PROPHET_WEIGHT.
-            w = float(min(max(getattr(_s2, "FORECAST_PROPHET_WEIGHT", 0.25), 0.0), 1.0))
+            w = float(min(max(getattr(_s2, "FORECAST_PROPHET_WEIGHT", 0.0), 0.0), 1.0))
             base_models = {"arima": 100.0, "monte_carlo": 100.0}  # static blend → base = 100.0
             base_only = ForecastingEngine._blend_with_skill(
                 dict(base_models), {}, "MC", current_price=100.0

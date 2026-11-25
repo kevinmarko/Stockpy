@@ -340,6 +340,20 @@ def _max_notional() -> float:
         return 0.0
 
 
+def _min_notional() -> float:
+    """The per-BUY dollar floor (``ROBINHOOD_MIN_NOTIONAL_PER_ORDER``), >= 0; 0 = off.
+
+    Unreadable or non-finite reads as 0 (off): a floor can only ENLARGE a
+    real-money order, so a setting we cannot read must not raise anything.
+    """
+    try:
+        from settings import settings
+        value = _f(getattr(settings, "ROBINHOOD_MIN_NOTIONAL_PER_ORDER", 0.0))
+        return value if math.isfinite(value) and value > 0 else 0.0
+    except Exception:
+        return 0.0
+
+
 def _limit_buffer_bps() -> int:
     """Return the configured limit-order buffer in basis points (>=0).
 
@@ -458,6 +472,7 @@ def _intent_dict(
     strategy_id: str,
     limit_buffer_bps: int = 0,
     agentic_positions: Optional[Dict[str, Any]] = None,
+    min_notional: float = 0.0,
 ) -> Optional[Dict[str, Any]]:
     """Translate one Recommendation into a gated queue-intent dict, or ``None``.
 
@@ -504,14 +519,26 @@ def _intent_dict(
     exit_kind: Optional[str] = None  # SELL only: "full" | "fraction" | "trim"
     exit_fraction: Optional[float] = None  # set only when exit_kind == "fraction"
 
+    min_notional_applied = False
+    sized_notional: Optional[float] = None
     if action == "BUY":
         equity = _f(getattr(snapshot, "total_equity", 0.0))
         pct = _f(getattr(rec, "suggested_position_pct", 0.0))  # fraction, e.g. 0.05
         notional = equity * pct
-        if max_notional > 0:
-            notional = min(notional, max_notional)
+        # Order matters (operator, 2026-11-25): an unsized BUY (0 from fail-closed
+        # sizing) drops out FIRST, so the floor never turns "do not size" into a
+        # trade; then the floor rounds a small sized BUY up; the hard per-order
+        # cap is applied LAST and always wins. With min_notional == 0 this is
+        # the previous cap-then-drop logic exactly (a cap on a positive notional
+        # stays positive).
         if notional <= 0:
             return None
+        sized_notional = notional
+        if min_notional > 0 and notional < min_notional:
+            notional = min_notional
+            min_notional_applied = True
+        if max_notional > 0:
+            notional = min(notional, max_notional)
         target_notional = round(notional, 2)
         # Provisional qty for gating only, when we happen to hold the name.
         if held is not None:
@@ -633,6 +660,13 @@ def _intent_dict(
         "side": side.value,
         "qty": qty,
         "target_notional": target_notional,
+        **(
+            # Provenance only when the floor raised this BUY, so a reviewer sees
+            # the size was rounded up, from what (never a silent change, CONSTRAINT
+            # #4). Absent otherwise: with the floor off the queue is byte-identical.
+            {"min_notional_applied": True, "sized_notional": round(sized_notional, 2)}
+            if min_notional_applied and sized_notional is not None else {}
+        ),
         "order_type": order_type.value,
         # Resolved DOWNSTREAM from a live MCP quote at review time (see the
         # LIMIT-PRICE CONTRACT block above); always null in the headless queue.
@@ -761,6 +795,7 @@ def build_execution_queue(
         logger.warning("queue_builder: kill-switch check failed (%s); assuming ACTIVE for safety", exc)
 
     max_notional = _max_notional()
+    min_notional = _min_notional()
     limit_buffer_bps = _limit_buffer_bps()
     gate = PreTradeRiskGate()
     if not side_effects:
@@ -777,6 +812,7 @@ def build_execution_queue(
                 mode=resolved_mode,
                 kill_switch_active=kill_switch_active,
                 max_notional=max_notional,
+                min_notional=min_notional,
                 gate=gate,
                 context=context,
                 now=now,
@@ -796,6 +832,8 @@ def build_execution_queue(
         "mode": resolved_mode,
         "kill_switch_active": kill_switch_active,
         "max_notional_per_order": max_notional,
+        # Written only when the BUY floor is on, so the default queue is byte-identical.
+        **({"min_notional_per_order": min_notional} if min_notional > 0 else {}),
         "limit_buffer_bps": limit_buffer_bps,
         "deferred_account_checks": sorted(QUEUE_DEFERRED_CHECKS),
         "account_checks_owner": ACCOUNT_CHECKS_OWNER,

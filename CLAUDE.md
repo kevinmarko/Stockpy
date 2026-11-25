@@ -77,8 +77,11 @@ Applies to whichever agent does the work — Claude Code or Antigravity — with
     a night on main via `scripts/com.investyo.nightly-local-ci.plist` (`docs/RUNBOOK.md` §5.1b).
     A red nightly run is fixed first, before more runtime PRs merge. Run the full `make local-ci`
     before merging only when a PR touches shared test infrastructure (`conftest.py`,
-    `tests/_*.py`), dependencies (`requirements*.txt`, `webapp/package*.json`), or **real-money /
-    live-execution behavior** (Robinhood queue sizing or gating, `DANGEROUS_KEYS`).
+    `tests/_*.py`) or dependencies (`requirements*.txt`, `webapp/package*.json`). **Real-money /
+    live-execution changes** (Robinhood queue sizing or gating, `DANGEROUS_KEYS`) take the quick tier
+    while no real money is traded (operator, 2026-11-25: the focus is paper-trading tests and
+    research). Bring back the full pre-merge run for them before the operator turns live trading on
+    (`ROBINHOOD_EXECUTION_MODE=live`, or `PAPER_TRADING`/`ADVISORY_ONLY` set to false).
   `webapp/src/`
   changes: `npm run --prefix webapp typecheck` clean AND, for anything UI-visible, an actual
   `npm run dev` + browser check (console errors + visual confirmation) — a clean typecheck proves
@@ -184,11 +187,11 @@ reads a gated execution queue the pipeline writes.
   virtual leg per study arm for each new main_pipeline entry, exits evaluated on the same row, and
   for entry-rule studies (S3, `execution/entry_rule_arms.py`) legs each arm opens from the cycle's
   BUY candidates under its own caps/regime rules; no orders, no capital, never counts toward the
-  freeze or Kelly; `docs/experiments/`) →
+  paper track record or Kelly; `docs/experiments/`) →
   `StrategyForwardTestStep` (paper-trades every
   variant of the SPY timing strategies as its own sleeve, `strategy_id` `"<pilot>/<variant>"`, in
   the same paper account under the same gates: `execution/forward_test_sleeves.py`; sleeve trades
-  never count toward the freeze, never reach `transactions_store` and never enter main_pipeline's
+  never count toward the paper track record, never reach `transactions_store` and never enter main_pipeline's
   risk context) → `ModuleSleeveStep` (each registered signal module, plus a seeded random
   control, holds its top-`MODULE_SLEEVE_TOP_K` names by raw module score as sleeve `"module/<name>"`,
   picked once per ET session from the cycle's scores, same gates and isolation as the forward-test

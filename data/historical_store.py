@@ -98,6 +98,7 @@ import math
 import os
 import sqlite3
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple
@@ -296,6 +297,11 @@ _MACRO_PENDING_MAX_GAP_DAYS = 5
 # Minimum age (hours) of the last fetch before a pending observation is
 # retried: at most one extra FRED request per hour while it stays pending.
 _MACRO_PENDING_RETRY_HOURS = 1.0
+
+
+def _monotonic_now() -> float:
+    """Monotonic clock for get_macro's empty-series memory (patchable in tests)."""
+    return time.monotonic()
 
 # ─────────────────────────────────────────────────────────────────────────────
 # DDL — news_history (forward-archive only; see signals/news_catalyst.py)
@@ -954,6 +960,13 @@ class HistoricalStore:
         self.Session = sessionmaker(bind=self.engine)
         self._lock = threading.Lock()
         self._conn: Optional[sqlite3.Connection] = None
+        # get_macro(): series id -> monotonic time of the last top-up that ran
+        # and still left that series with no rows (unknown id, or an optional
+        # series FRED keeps failing). Bounds the full-FRED refetch to once per
+        # MACRO_REFRESH_HOURS per id instead of once per call. Own lock: the
+        # top-up itself runs outside it.
+        self._macro_empty_topup_at: Dict[str, float] = {}
+        self._macro_empty_lock = threading.Lock()
         if not readonly:
             self._ensure_tables()
 
@@ -2387,9 +2400,29 @@ class HistoricalStore:
                 "without a FRED top-up.", series_id,
             )
             needs_topup = False
+        # A series with no rows always "needs" a top-up, so without a memory a
+        # write-mode store re-ran fetch_macro_history() (every FRED series) on
+        # every call for an id FRED never returns. Skip it while a previous
+        # top-up that left this id empty is younger than MACRO_REFRESH_HOURS.
+        # Only consulted when the cache is empty: series with rows keep the
+        # normal fetched_at staleness rule above.
+        if needs_topup and cached_df.empty:
+            with self._macro_empty_lock:
+                last_empty = self._macro_empty_topup_at.get(series_id)
+            if last_empty is not None:
+                age_hours = (_monotonic_now() - last_empty) / 3600.0
+                if 0.0 <= age_hours < _s.MACRO_REFRESH_HOURS:
+                    logger.debug(
+                        "HistoricalStore.get_macro(%s): no rows, and a top-up "
+                        "%.1fh ago returned none; not refetching FRED until "
+                        "%dh have passed.", series_id, age_hours, _s.MACRO_REFRESH_HOURS,
+                    )
+                    needs_topup = False
+        topup_attempted = False
         if needs_topup:
             try:
                 _de = self._resolve_data_engine(data_engine)
+                topup_attempted = _de is not None
                 if _de is not None:
                     macro_df = _de.fetch_macro_history()
                     if macro_df is not None and not macro_df.empty:
@@ -2413,6 +2446,12 @@ class HistoricalStore:
                     "HistoricalStore.get_macro(%s): top-up failed: %s; "
                     "returning cached data.", series_id, exc,
                 )
+        if topup_attempted:
+            with self._macro_empty_lock:
+                if cached_df.empty:
+                    self._macro_empty_topup_at[series_id] = _monotonic_now()
+                else:
+                    self._macro_empty_topup_at.pop(series_id, None)
 
         if cached_df.empty:
             return pd.Series(dtype=float, name=series_id)
@@ -4106,21 +4145,30 @@ class HistoricalStore:
         try:
             from data.sentiment_source_class import classify_source
             from db_config import session_scope, get_dbapi_connection
-            placeholders = ",".join("?" for _ in symbols)
+            syms = sorted({str(s).upper() for s in symbols})
+            rows: list = []
             with self._lock:
                 with session_scope(self.Session) as session:
                     raw_conn = session.connection().connection
                     conn = get_dbapi_connection(raw_conn)
-                    cursor = conn.execute(
-                        f"""
-                        SELECT symbol, trading_day, source_name, final_weighted_score
-                        FROM sentiment_ingestion_audit
-                        WHERE trading_day >= ? AND trading_day <= ?
-                          AND symbol IN ({placeholders})
-                        """,  # nosec B608
-                        [start_day, end_day, *[str(s).upper() for s in symbols]],
-                    )
-                    rows = cursor.fetchall()
+                    # Chunks of 500 symbols (one statement each) stay under
+                    # SQLite's bound-variable limit; one unchunked IN (...)
+                    # over a large universe raised, and the except below
+                    # turned that into {} -- "no coverage" (same pattern as
+                    # next_earnings_by_symbol).
+                    for i in range(0, len(syms), 500):
+                        chunk = syms[i:i + 500]
+                        placeholders = ",".join("?" for _ in chunk)
+                        cursor = conn.execute(
+                            f"""
+                            SELECT symbol, trading_day, source_name, final_weighted_score
+                            FROM sentiment_ingestion_audit
+                            WHERE trading_day >= ? AND trading_day <= ?
+                              AND symbol IN ({placeholders})
+                            """,  # nosec B608
+                            [start_day, end_day, *chunk],
+                        )
+                        rows.extend(cursor.fetchall())
             if not rows:
                 return {}
             df = pd.DataFrame(
