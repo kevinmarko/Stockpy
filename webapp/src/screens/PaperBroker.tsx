@@ -18,6 +18,7 @@ import { closeReasonLabel } from "../lib/closeReasons";
 import { ExtQuoteDetail } from "../components/paper/ExtQuoteDetail";
 import { PaperSessionIndicator } from "../components/paper/PaperSessionIndicator";
 import { SessionTag } from "../components/paper/SessionTag";
+import { LabLedgerPanel } from "../components/paper/LabLedgerPanel";
 
 // Loading/error placeholder for the screen's core (always-on) data sections.
 function CoreSectionLoading({ label }: { label: string }) {
@@ -36,13 +37,15 @@ function CoreSectionError({ label, error }: { label: string; error: string }) {
   );
 }
 
-type PaperView = "portfolio" | "trade" | "orders" | "closed" | "controls";
+type PaperView = "portfolio" | "trade" | "orders" | "closed" | "controls" | "lab";
 const PAPER_VIEWS: { id: PaperView; label: string }[] = [
   { id: "portfolio", label: "Portfolio" },
   { id: "trade", label: "Trade" },
   { id: "orders", label: "Orders" },
   { id: "closed", label: "Closed trades" },
   { id: "controls", label: "Trade quality controls" },
+  // The separate paper-lab ledger (execution/paper_lab_ledger.py): its own cash and rows.
+  { id: "lab", label: "Lab ledger" },
 ];
 
 // One module-level formatter: building a Date + toLocaleString per row re-created an
@@ -489,6 +492,8 @@ export function PaperBroker() {
           </div>
         </div>
         <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+          {/* Resets the MAIN account only, so it is hidden on the Lab ledger tab. */}
+          {view !== "lab" && (
           <button
             onClick={openResetModal}
             style={{
@@ -504,6 +509,7 @@ export function PaperBroker() {
           >
             Reset Paper Account
           </button>
+          )}
         </div>
       </div>
 
@@ -511,13 +517,14 @@ export function PaperBroker() {
       <div style={{ flex: 1, overflowY: "auto", padding: "12px 16px 24px", display: "flex", flexDirection: "column", gap: 12 }}>
         <PaperSessionIndicator />
 
-        {account.loading && !account.data && (
+        {account.loading && !account.data && view !== "lab" && (
           <CoreSectionLoading label="Loading account summary..." />
         )}
-        {account.error && !account.data && (
+        {account.error && !account.data && view !== "lab" && (
           <CoreSectionError label="Failed to load account summary" error={account.error} />
         )}
-        {account.data && (
+        {/* The strip is the MAIN account; the Lab ledger tab shows the lab's own numbers instead. */}
+        {account.data && view !== "lab" && (
           <div
             data-testid="paper-account-strip"
             style={{ padding: "10px 16px", background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}` }}
@@ -691,6 +698,12 @@ export function PaperBroker() {
         {/* Orders / Closed trades load the first time their tab opens and then stay mounted
             (hidden); each refetches in the background when its tab is shown again (rows stay on
             screen) and never while hidden. */}
+        {view === "lab" && (
+          <div role="tabpanel">
+            <LabLedgerPanel />
+          </div>
+        )}
+
         {(view === "orders" || ordersSeen) && (
           <div style={{ display: view === "orders" ? "block" : "none" }} data-testid="paper-orders-section">
             <OrdersSection dataVersion={dataVersion} active={view === "orders"} />

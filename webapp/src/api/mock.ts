@@ -213,6 +213,7 @@ import type { EntryDecisionComparison, EntryDecisionGroup, EntryDecisionsRespons
   DataSyncResult,
   ProviderStatus,
   PaperBrokerAccount,
+  PaperLedger,
   PaperExtQuote,
   PaperSession,
   PaperSessionSource,
@@ -13989,7 +13990,8 @@ export const mockApi = {
     return delay(_mockForecastBackfillJobStatus(jobId, job));
   },
 
-  async getPaperBrokerAccount() {
+  async getPaperBrokerAccount(ledger?: PaperLedger) {
+    if (ledger === "lab") return delay(mockPaperLabAccount());
     // Seed on first read too: tickets gate orders on this cash figure, so an
     // unseeded $0 account made the very first mock order impossible.
     ensureMockPaperAccountSeeded();
@@ -13997,7 +13999,8 @@ export const mockApi = {
     const account: PaperBrokerAccount = { ...paperAccount, unpriced_symbols: [], error: null };
     return account;
   },
-  async getPaperBrokerPositions() {
+  async getPaperBrokerPositions(ledger?: PaperLedger) {
+    if (ledger === "lab") return delay(mockPaperLabRows("positions", MOCK_PAPER_LAB_POSITIONS));
     return paperPositions;
   },
   async getPaperBrokerSession() {
@@ -14020,10 +14023,12 @@ export const mockApi = {
       closed_trades: paperClosedTrades.filter((t) => t.symbol === sym),
     });
   },
-  async getPaperBrokerOrders(_limit?: number) {
+  async getPaperBrokerOrders(_limit?: number, ledger?: PaperLedger) {
+    if (ledger === "lab") return delay(mockPaperLabRows("orders", MOCK_PAPER_LAB_ORDERS));
     return paperOrders;
   },
-  async getPaperBrokerClosedTrades(limit = 100, symbol?: string) {
+  async getPaperBrokerClosedTrades(limit = 100, symbol?: string, ledger?: PaperLedger) {
+    if (ledger === "lab") return delay(mockPaperLabRows("closed trades", MOCK_PAPER_LAB_CLOSED).slice(0, limit));
     const rows = symbol ? paperClosedTrades.filter(t => t.symbol === symbol.toUpperCase()) : paperClosedTrades;
     return rows.slice(0, limit);
   },
@@ -15163,6 +15168,92 @@ export const MOCK_PAPER_SESSION_UNKNOWN: PaperSessionStatus = {
   ext_skips_today: null,
   ext_skips_error: "entry_decisions has no session column yet (extended-hours entry decisions are not recorded on this database)",
 };
+// ---- Paper-lab ledger (?ledger=lab) ----------------------------------------
+// The four honest states the live API can return. Default "seeded": the daemon
+// has created the ledger with its starting cash and the lab has not traded yet
+// (true until PAPER_LAB_START_DATE). Tests and manual checks flip it, e.g.
+// `mockPaperLab.current = "unavailable"`.
+export type MockPaperLabState = "seeded" | "running" | "not_created" | "unavailable";
+export const mockPaperLab: { current: MockPaperLabState } = { current: "seeded" };
+
+const MOCK_LAB_CONFIG = {
+  ledger: "lab" as const,
+  start_date: "2027-01-04",
+  configured_starting_cash: 8000,
+  arm_cash: 500,
+};
+
+const MOCK_PAPER_LAB_POSITIONS: PaperBrokerPosition[] = [
+  {
+    symbol: "MSFT", qty: 1.05, avg_cost: 476.2, current_price: 481.0, market_value: 505.05,
+    unrealized_pl: 5.04, unrealized_pl_pct: 0.0101, strategy_id: "lab/l1_momentum/managed",
+    pilot_id: null, experiment_arm: null, entry_session: "regular", entry_session_source: "order_time",
+    entry_ext_quote: null,
+  },
+  {
+    symbol: "KO", qty: 7.2, avg_cost: 69.4, current_price: null, market_value: null,
+    unrealized_pl: null, unrealized_pl_pct: null, strategy_id: "lab/l6_low_volatility/low_vol",
+    pilot_id: null, experiment_arm: null, entry_session: "regular", entry_session_source: "order_time",
+    entry_ext_quote: null,
+  },
+];
+
+const MOCK_PAPER_LAB_ORDERS: PaperBrokerOrder[] = [
+  {
+    order_id: "lab-mock-1", symbol: "MSFT", side: "BUY", qty: 1.05, price: 476.2, status: "filled",
+    filled_qty: 1.05, filled_avg_price: 476.2, created_at: "2027-01-04T20:59:00Z",
+    strategy_id: "lab/l1_momentum/managed", pilot_id: null, experiment_arm: null, order_kind: null,
+    session: "regular", session_source: "order_time", ext_quote: null,
+  },
+  {
+    order_id: "lab-mock-2", symbol: "KO", side: "BUY", qty: 7.2, price: null, status: "rejected",
+    filled_qty: 0, filled_avg_price: null, created_at: "2027-01-04T20:59:30Z",
+    strategy_id: "lab/l6_low_volatility/low_vol", pilot_id: null, experiment_arm: null, order_kind: null,
+    session: "regular", session_source: "order_time", ext_quote: null,
+  },
+];
+
+const MOCK_PAPER_LAB_CLOSED: PaperBrokerClosedTrade[] = [
+  {
+    trade_id: 9001, strategy_id: "lab/l5_short_term_reversal/losers", pilot_id: null, experiment_arm: null,
+    symbol: "INTC", side: "BUY", qty: 20, entry_ts: "2027-01-04T20:58:00Z", entry_price: 24.1,
+    exit_ts: "2027-01-11T20:58:00Z", exit_price: 23.4, commission: 0.02, realized_pnl: -14.02,
+    realized_pnl_pct: -0.0291, holding_period_days: 7, close_reason: "flatten", exit_context_json: null,
+    leg_group_id: null, entry_session: "regular", entry_session_source: "entry_order", entry_ext_quote: null,
+    exit_session: null, exit_session_source: null, exit_ext_quote: null,
+  },
+];
+
+function mockPaperLabAccount(): PaperBrokerAccount {
+  const state = mockPaperLab.current;
+  if (state === "not_created" || state === "unavailable") {
+    return {
+      equity: null, cash: null, buying_power: null, unpriced_symbols: null,
+      error: state === "not_created"
+        ? "lab ledger not created yet"
+        : "lab ledger unavailable: the main database is not a SQLite file; set PAPER_LAB_DATABASE_URL to a separate database for the lab",
+      ...MOCK_LAB_CONFIG,
+      started: false,
+    };
+  }
+  if (state === "seeded") {
+    return { equity: 8000, cash: 8000, buying_power: 8000, unpriced_symbols: [], error: null,
+             ...MOCK_LAB_CONFIG, started: false };
+  }
+  // running: KO has no live mark, so equity values it at cost and says so.
+  const cash = 8000 - 476.2 * 1.05 - 14.02 - 69.4 * 7.2;
+  const equity = cash + 505.05 + 69.4 * 7.2;
+  return { equity, cash, buying_power: cash, unpriced_symbols: ["KO"], error: null,
+           ...MOCK_LAB_CONFIG, started: true };
+}
+
+function mockPaperLabRows<T>(what: string, rows: T[]): T[] {
+  const state = mockPaperLab.current;
+  if (state === "not_created") throw new ApiError(`paper ${what} unavailable: lab ledger not created yet`, 503);
+  if (state === "unavailable") throw new ApiError(`paper ${what} unavailable: lab ledger unavailable`, 503);
+  return state === "running" ? structuredClone(rows) : [];
+}
+
 /** What mockApi.getPaperBrokerSession serves; tests flip it (e.g. `mockPaperSession.current = MOCK_PAPER_SESSION_CLOSED`). */
 export const mockPaperSession: { current: PaperSessionStatus } = { current: MOCK_PAPER_SESSION_PRE };
 

@@ -1864,6 +1864,8 @@ subsection.
 
 ```bash
 cp ~/.stockpy_local/quant_platform.db ~/.stockpy_local/quant_platform_backup_$(date +%Y%m%d_%H%M%S).db
+# The separate paper-lab ledger (execution/paper_lab_ledger.py, 2026-11-25) is its own file:
+cp ~/.stockpy_local/paper_lab.db ~/.stockpy_local/paper_lab_backup_$(date +%Y%m%d_%H%M%S).db
 ```
 
 ### Incident log

@@ -348,3 +348,23 @@ on one bar series, with a re-score tool) once that lands.
      L8 and the equal-weight control: $18,000, total $63,000, still over),
      which also changes their cost profile; cutting every arm to $3,333
      would change L1 to L4's registered rule 2 and needs its own dated note.
+
+- 2026-11-25 (operator decision, before any lab paper trading): **lab cash
+  source and size.** Rule 2's open call is closed. The lab trades a separate
+  paper ledger with its own database file and its own cash, never the main
+  $1M paper account (`execution/paper_lab_ledger.py`; the two ledgers' cash
+  can never cross). The operator's real trades will be hundreds of dollars,
+  so the lab is sized at that scale. **This amends rule 2 for every arm,
+  L1 to L4 included:** each paper arm gets **$500** (`PAPER_LAB_ARM_CASH`,
+  capped at $500), not $5,000. The ledger starts with **$8,000**
+  (`PAPER_LAB_STARTING_CASH`): the 15 arms in the cash check above at $500
+  are $7,500, plus a cushion for costs and fractional-share rounding, so the
+  shortfall that cash check found is gone. Lab paper trading starts
+  2027-01-04 (`PAPER_LAB_START_DATE`). What changes with the smaller size,
+  stated now so it is not read as a result later: fixed and per-share costs
+  are a larger share of a $500 arm, so each arm's paper cost profile differs
+  from a $5,000 one. The fidelity read's cost check (realized cost per trade
+  within 50% of `TieredCostModel`'s estimate) compares like with like and is
+  unchanged. The equal-weight control holds 500 names on $500, about $1 a
+  name, so fractional shares are required for it (phase 2 checks that before
+  it trades). No backtest data was read for this decision.

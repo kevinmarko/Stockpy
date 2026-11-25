@@ -198,7 +198,11 @@ reads a gated execution queue the pipeline writes.
   picked once per ET session from the cycle's scores, same gates and isolation as the forward-test
   sleeves: `execution/module_sleeves.py`) → `RuleArmSleeveStep` (paper sleeves for the S3 arms
   that change an entry rule, `rulearm/<study>/<arm>`, after the other sleeves have claimed their
-  cash, same gates and isolation: `execution/rule_arm_sleeves.py`) → `StateSnapshotStep`.
+  cash, same gates and isolation: `execution/rule_arm_sleeves.py`) → `StateSnapshotStep`. The paper
+  lab's sleeves (`lab/<group>/<arm>`, from 2027-01-04) trade a **separate paper ledger**, not the
+  main account: its own database file (`LOCAL_DATA_ROOT/paper_lab.db`) and cash ($8,000, $500 per
+  arm), opened only through `execution/paper_lab_ledger.py`; the main store refuses `lab/` ids and
+  the lab store accepts nothing else.
 - **`settings.DAEMON_AGENTIC_QUEUE_MODE`** (`off` | `shadow` | `primary`, default `off`, a
   `DANGEROUS_KEYS` member) controls `AgenticQueueStep`. `shadow` writes the advisory source and
   `execution_queue.json` under `OUTPUT_DIR/shadow/` with no side effects; `primary` makes the daemon

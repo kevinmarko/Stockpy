@@ -1,6 +1,30 @@
-# Implementation Plan: a separate $50,000 paper-lab ledger
+# Implementation Plan: a separate paper-lab ledger ($8,000, $500 per arm)
 
-Branch: `paper-lab-ledger-plan` (plan only). Build branch, once approved: `paper-lab-ledger`.
+Branch: `paper-lab-ledger-plan` (plan first, then the build on the same branch and PR).
+
+## Revision 2 (2026-11-25, after operator review): what changed before building
+
+The operator approved option (b) with the daemon-startup seed, and resized the lab to real
+scale: "my trades are going to be much smaller ... hundreds of dollars", "$500 or less" per arm.
+Main also gained L5 to L9 (#1464) while this plan was in review, so lab_README's cash check now
+counts **15** possible paper arms. The build therefore uses:
+
+- `PAPER_LAB_ARM_CASH` = **$500**, with a hard cap of $500 in the setting (`le=500`).
+- `PAPER_LAB_STARTING_CASH` = **$8,000** (15 x $500 = $7,500 plus a cushion), not $50,000. The
+  operator's first pick was a $5,000 ledger, made when the plan listed 8 arms; with 15 arms that
+  would not fit, so the default is $8,000 and the PR says so. It is one setting to change.
+- lab_README rule 2 is amended for every arm by an appended dated note ($500, not $5,000).
+- A refused order (wrong ledger) writes **nothing** (section 3.2 said "recorded REJECTED"): that
+  way no `lab/` row can ever land in the main database, even as a rejection.
+- `retag_position` is guarded too (it could move a main position onto a `lab/` id).
+- Webapp: a **Lab ledger tab** on Paper Broker (`?view=lab`) instead of a ledger switch. Same
+  reads; it leaves every main flow untouched (Quick Trade and Reset stay main-only; the main
+  strip and Reset button are hidden on the tab).
+- API main calls are made with exactly the old arguments (`get_account()` with no ledger), so
+  existing callers and test doubles are unaffected.
+- `PAPER_LAB_DATABASE_URL` is in `SECRET_KEYS` and `BOOTSTRAP_KEYS` like `DATABASE_URL`.
+
+Sections below are the reviewed plan; where they say $50,000 or a switch, Revision 2 wins.
 Tier: "Everything else" (`execution/`, `data/`), so this plan is reviewed before any code.
 Task tracker: `.claude/paper_lab_ledger_task.md`.
 

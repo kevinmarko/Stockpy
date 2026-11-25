@@ -142,6 +142,7 @@ import type { EntryDecisionsResponse, RuleStudiesResponse, RuleStudyDetailRespon
   MacroSentimentResponse,
   OrderBookLadderResponse,
   PaperBrokerAccount,
+  PaperLedger,
   PaperBrokerPosition,
   PaperBrokerOrder,
   PaperBrokerClosedTrade,
@@ -302,6 +303,12 @@ export const USE_MOCK = config.useMock;
 // body, signal or custom headers) are shared; the entry is dropped when the
 // request settles, so this never serves a stale response — it is not a cache.
 const inflightGets = new Map<string, Promise<unknown>>();
+
+/** `?ledger=lab` / `&ledger=lab` for the paper-lab ledger; "" for the main account, so a
+ *  main-account read keeps exactly its old URL. */
+function ledgerQs(ledger: PaperLedger | undefined, sep: "?" | "&"): string {
+  return ledger === "lab" ? `${sep}ledger=lab` : "";
+}
 
 function http<T>(
   path: string,
@@ -1239,18 +1246,22 @@ const liveApi = {
     }),
     
   // ---- Paper Broker ----
-  getPaperBrokerAccount: () => http<PaperBrokerAccount>("/pilots/paper-broker/account"),
+  // `ledger` omitted = the main account, today's exact URL; "lab" = the paper-lab ledger.
+  getPaperBrokerAccount: (ledger?: PaperLedger) =>
+    http<PaperBrokerAccount>(`/pilots/paper-broker/account${ledgerQs(ledger, "?")}`),
   getPaperPortfolio: () => http<import("./types").PaperPortfolioResponse>("/pilots/paper-broker/portfolio"),
   getPaperPositionDetail: (symbol: string) =>
     http<import("./types").PaperPositionDetailResponse>(
       `/pilots/paper-broker/positions/${encodeURIComponent(symbol)}/detail`
     ),
-  getPaperBrokerPositions: () => http<PaperBrokerPosition[]>("/pilots/paper-broker/positions"),
+  getPaperBrokerPositions: (ledger?: PaperLedger) =>
+    http<PaperBrokerPosition[]>(`/pilots/paper-broker/positions${ledgerQs(ledger, "?")}`),
   getPaperBrokerSession: () => http<import("./types").PaperSessionStatus>("/pilots/paper-broker/session"),
-  getPaperBrokerOrders: (limit = 100) => http<PaperBrokerOrder[]>(`/pilots/paper-broker/orders?limit=${limit}`),
-  getPaperBrokerClosedTrades: (limit = 100, symbol?: string) =>
+  getPaperBrokerOrders: (limit = 100, ledger?: PaperLedger) =>
+    http<PaperBrokerOrder[]>(`/pilots/paper-broker/orders?limit=${limit}${ledgerQs(ledger, "&")}`),
+  getPaperBrokerClosedTrades: (limit = 100, symbol?: string, ledger?: PaperLedger) =>
     http<PaperBrokerClosedTrade[]>(
-      `/pilots/paper-broker/closed-trades?limit=${limit}${symbol ? `&symbol=${encodeURIComponent(symbol)}` : ""}`
+      `/pilots/paper-broker/closed-trades?limit=${limit}${symbol ? `&symbol=${encodeURIComponent(symbol)}` : ""}${ledgerQs(ledger, "&")}`
     ),
   getRetrospectiveTrade: (tradeId: number) =>
     http<RetrospectiveTradeRecord>(`/pilots/paper-broker/trades/${tradeId}/retrospective`),

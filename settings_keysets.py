@@ -165,6 +165,14 @@ BOOTSTRAP_KEY_REASONS: dict[str, str] = {
         "concurrently-live read-only engines in one process disagree about "
         "whether their read-only guarantee is enforceable."
     ),
+    "PAPER_LAB_DATABASE_URL": (
+        "Same split-brain as DATABASE_URL, for the separate paper-lab ledger "
+        "(execution/paper_lab_ledger.py). Lab stores and brokers are opened at "
+        "different moments (daemon start, each lab step, each API read); a live "
+        "change would leave some writing lab fills to database A and others to "
+        "B, splitting one ledger's cash across two files with no error. SECRET "
+        "too (a DSN may embed credentials)."
+    ),
     "DB_POOL_SIZE": (
         "Consumed at the same one-shot site as DATABASE_URL "
         "(db_config.create_db_engine / create_readonly_db_engine, Postgres "
