@@ -9,5 +9,5 @@
 - [x] P6 regime-gate guard (aggregate + aggregate_vectorized)
 - [x] sha256 after == before
 - [x] known_issues write-up + README row; findings file statuses; signal docs
-- [ ] targeted tests + local_ci quick
-- [ ] walkthrough, draft PR
+- [x] targeted tests + full suite (41 network-only failures, same on main) + local_ci quick (all PASS)
+- [x] walkthrough, draft PR

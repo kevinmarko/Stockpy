@@ -32,3 +32,13 @@ sha256 on `origin/main` (clean worktree) and the branch:
 ## Docs
 `docs/known_issues/signals_sweep_leftovers_2026_11.md` + README row; `docs/signals/multifactor.md`
 (microcap section); findings file follow-ups; `signals/base.py` `SignalContext` docstring.
+
+## Verification
+- `tests/test_signals_sweep_leftovers.py` 13 passed (10 fail on main).
+- Full suite on the branch: 21,279 passed, 43 failed/errored. The same 43 ids rerun on a clean
+  `origin/main` worktree: 41 fail there too (all network: yfinance/Wikipedia 403 through this
+  container's proxy). The other 2 were this branch's: the `signals/base.py` allowlisted
+  `.apply(axis=1)` moved a line (docstring rewrapped back), and `docs/settings_liveness.json` line
+  numbers (regenerated). Both pass now (102 passed).
+- `local_ci.py --profile quick` on de57e28: lint, webapp-typecheck, webapp-test, webapp-build,
+  bandit PASS; ml-audit / ml-lookahead SKIPPED (no watched path changed).
