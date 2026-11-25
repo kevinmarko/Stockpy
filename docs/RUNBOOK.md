@@ -1862,6 +1862,7 @@ python -c "from shared import daemon_client as d; print(d.trigger_run())"   # da
 #   .env:
 ROBINHOOD_EXECUTION_MODE=live
 ROBINHOOD_MAX_NOTIONAL_PER_ORDER=500     # REQUIRED > 0 for live; preflight fails otherwise
+ROBINHOOD_MIN_NOTIONAL_PER_ORDER=100     # optional (default 0 = off): round a sized BUY up to $100, never above the cap
 python scripts/preflight_check.py        # check_robinhood_execution_mode warns (live) / fails (no cap)
 python -c "from shared import daemon_client as d; print(d.trigger_run())"   # queue now carries allow_place=true where gated-OK
 # In Claude Code:  /rh-execute  → previews, then for each allow_place=true intent asks for an

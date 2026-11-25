@@ -2029,6 +2029,21 @@ class Settings(BaseSettings):
         default=0.0,
         description="Max USD notional per Robinhood order when building the queue (0 = unset).",
     )
+    # Real-money round-up (operator, 2026-11-25): a BUY the risk sizing put below
+    # this many dollars is raised to it when the queue is built -- but never above
+    # ROBINHOOD_MAX_NOTIONAL_PER_ORDER (the hard cap is applied last and always
+    # wins) and never for a BUY sized at 0 (fail-closed sizing stays 0). Opt-in
+    # like every real-money switch: 0 (default) = off, the queue unchanged. A
+    # DANGEROUS_KEYS member (settings_keysets.py): it can raise an order's size.
+    ROBINHOOD_MIN_NOTIONAL_PER_ORDER: float = Field(
+        default=0.0,
+        ge=0.0,
+        description=(
+            "Min USD notional per Robinhood BUY when building the queue: a sized BUY "
+            "below it is rounded up to it, never above ROBINHOOD_MAX_NOTIONAL_PER_ORDER "
+            "and never for a BUY sized at 0 (0 = off)."
+        ),
+    )
     # Limit-order buffer in basis points (1 bps = 0.01%) applied when building the
     # execution queue.  0 (default) = MARKET orders, byte-identical to the legacy
     # behaviour.  A positive value flips every emitted intent to a LIMIT order and
