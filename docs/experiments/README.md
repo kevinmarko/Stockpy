@@ -38,16 +38,17 @@ differ in one exit rule only. `scripts/rule_study_report.py` reads it.
 
 - Best for exit rules (the ATR stop multiple, and later exit-signal variants),
   which the log cannot answer. It costs no capital, never touches the paper
-  account, the feature freeze or Kelly, and pairs arms exactly per entry.
+  account, the paper track record or Kelly, and pairs arms exactly per entry.
 - Caveat: it does not model an arm changing *which* entries happen (capital
   freed by an earlier exit, re-entry cooldowns). Those need paper-capital
   arms.
 
-**(c) Paper-capital rule arms (not used yet).** A copy of main_pipeline with
+**(c) Paper-capital rule arms (used by S3).** A copy of main_pipeline with
 one rule changed, trading in the paper account under strategy id
 `rulearm/<study>/<arm>`, tagged with `experiment_arm`. The ids and the
-isolation from the freeze and Kelly exist (`execution/rule_arm_ids.py`), but
-no arm runner does yet. Use it only for entry or sizing rules where the
+isolation from the track record and Kelly are in `execution/rule_arm_ids.py`;
+the runner is `execution/rule_arm_sleeves.py` (`RuleArmSleeveStep`), which
+trades S3's entry-rule arms. Use it only for entry or sizing rules where the
 shadow ledger cannot answer and an arm's book genuinely differs.
 
 ## Template: fill every field before data is read
@@ -101,9 +102,9 @@ Each study file must state:
   push alert and a rollback (`docs/RUNBOOK.md` §3.21). It never touches real
   money, Robinhood, queue mode or credentials. `RULE_STUDY_AUTO_ADOPT_ENABLED`
   off returns it to a recommendation the operator applies by hand.
-- **Paper changes still reach Kelly and the freeze.** main_pipeline's paper
+- **Paper changes still reach Kelly and the track record.** main_pipeline's paper
   closes under an adopted rule feed the production Kelly ledger (which also
-  sizes the advisory path and the Robinhood queue) and the feature-freeze count.
+  sizes the advisory path and the Robinhood queue) and the paper track-record count.
 - **One factor at a time.** Each study measures one rule against the live
   control of its time. Two adopted rules together were never measured.
 
@@ -126,3 +127,8 @@ one adoption was a false positive, and an adopted effect is biased upward
 | S1 | 20-day run-up cap (`PAPER_PIPELINE_MAX_RUNUP_20D`) | log | registered 2026-11-23 | [s1_runup_cap.md](s1_runup_cap.md) |
 | S2 | ATR stop multiple (`PAPER_PIPELINE_ATR_STOP_MULTIPLE`) | shadow ledger | registered 2026-11-23 | [s2_atr_stop.md](s2_atr_stop.md) |
 | S3 | Entry caps and regime levels (daily, sector and run-up caps; regime floor and veto) | shadow ledger, entry-decision log candidates | registered 2026-11-24 | [s3_entry_rules.md](s3_entry_rules.md) |
+
+Paper lab studies (strategy sleeves and forecast shadows, outside
+main_pipeline and outside `MAX_ACTIVE_STUDIES`) have their own rules and
+index in [lab_README.md](lab_README.md): L1 momentum, L2 ML ranker, L3
+quality, L4 ETF trend (proposed), F1 volatility and F2 bands.

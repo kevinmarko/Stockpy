@@ -37,7 +37,11 @@ that order and each one is decided in the live chain's order:
    every arm skips that name as ``live:stale_quote`` and the cycle is not
    blocked, unless two or more distinct symbols were rejected for a stale
    quote this cycle, which reads as a quote-feed outage and blocks as
-   ``live:stale_quote`` (S3 amendment 5). An *arm-only* entry (a candidate the live loop did
+   ``live:stale_quote`` (S3 amendment 5). In the pre/post paper sessions
+   the live skip is the quote book's own reason (``ext_*``), per symbol,
+   except that two or more distinct symbols with a vendor-outage reason
+   (``ext_fetch_failed`` / ``ext_fmp_unavailable``) block the cycle as
+   ``live:ext_quote_outage``. An *arm-only* entry (a candidate the live loop did
    NOT take) never reached them. So whenever the cycle shows one, every
    arm-only entry is withheld in every arm as ``cycle_blocked:<cause>``
    (:func:`cycle_block_reason`). The risk-gate checks are split into
@@ -152,13 +156,23 @@ CYCLE_ABORT_REASONS = frozenset({"kill_switch", "cycle_error"})
 #: a broker reject (``rejected:<status>``; a risk-gate block is
 #: ``risk_gate:<check>`` instead). In a broker or quote outage every live BUY
 #: fails this way, so an arm-only entry would have failed too: cycle-wide.
-BROKER_FAILURE_REASONS = frozenset({"submit_error", "order_error", "sleeve_short_cash"})
+#: ``ext_session_ended``: the extended paper session ended between the
+#: cycle's clock and the fill (main_orchestrator._gate_reason_from_result),
+#: so every later BUY of the cycle would fail the same way.
+BROKER_FAILURE_REASONS = frozenset({"submit_error", "order_error", "sleeve_short_cash",
+                                    "ext_session_ended"})
 REJECTED_PREFIX = "rejected:"
 #: The live broker's per-symbol stale-quote reject (main_orchestrator
 #: ``_gate_reason_from_result``). Per symbol, unless this many distinct
 #: symbols get it in one cycle (a quote-feed outage: cycle-wide).
 STALE_QUOTE_REASON = "stale_quote"
 STALE_QUOTE_OUTAGE_MIN_SYMBOLS = 2
+#: Extended-hours (pre/post) live skip reasons that mean the quote vendor did
+#: not serve us (execution/extended_quotes.py::EXT_OUTAGE_REASONS): two or more
+#: distinct symbols in one cycle is a quote outage (cycle-wide, blocked as
+#: ``live:ext_quote_outage``). Every other ``ext_*`` reason is per symbol.
+EXT_QUOTE_OUTAGE_REASONS = frozenset({"ext_fetch_failed", "ext_fmp_unavailable"})
+EXT_QUOTE_OUTAGE = "ext_quote_outage"
 
 #: ``rule_regime`` values that let a vetoing arm enter.
 REGIME_PASS_VALUES = (None, "off")
@@ -185,6 +199,34 @@ CYCLE_BLOCK_KILL_SWITCH_ACTIVE = "kill_switch_active"
 CYCLE_BLOCK_KILL_SWITCH_UNKNOWN = "kill_switch_unknown"
 #: The live cooldown's own skip string (main_orchestrator / paper_entry_rules).
 SKIP_STOP_REENTRY_COOLDOWN = "stop_reentry_cooldown"
+#: An arm with an earnings blackout (S3 arm H) whose candidate has no usable
+#: would-withhold verdict in the log (``rule_earnings`` "off", "error",
+#: "not_evaluated", missing or unknown): withheld, never guessed (fail closed).
+#: The arm's own reason, not a cycle block: no other arm is affected.
+SKIP_EARNINGS_VERDICT_UNAVAILABLE = "earnings_verdict_unavailable"
+
+
+def earnings_verdict_reason(cand: Mapping[str, Any]) -> Optional[str]:
+    """Why an arm with an earnings blackout withholds ``cand``, from the
+    verdict live logged (``rule_earnings``, computed by
+    ``paper_entry_rules.earnings_blackout_reason`` at the arm's window while
+    live's own blackout is off: ``main_orchestrator``'s observed blackout).
+    None (passes), ``earnings_within_blackout``, ``earnings_date_unavailable``
+    (no fresh earnings row, or the table unreadable: the live rule's own fail
+    closed), else :data:`SKIP_EARNINGS_VERDICT_UNAVAILABLE`."""
+    from execution.paper_entry_rules import (
+        SKIP_EARNINGS_DATE_UNAVAILABLE,
+        SKIP_EARNINGS_WITHIN_BLACKOUT,
+    )
+
+    if not isinstance(cand, Mapping) or "rule_earnings" not in cand:
+        return SKIP_EARNINGS_VERDICT_UNAVAILABLE
+    v = cand.get("rule_earnings")
+    if v is None:
+        return None
+    if v in (SKIP_EARNINGS_WITHIN_BLACKOUT, SKIP_EARNINGS_DATE_UNAVAILABLE):
+        return str(v)
+    return SKIP_EARNINGS_VERDICT_UNAVAILABLE
 #: The close_reason the shadow exit loop gives an ATR-stop exit
 #: (execution.rule_shadow.STOP_ATR_CLOSE_REASON; pinned by a test).
 STOP_ATR_CLOSE_REASON = "stop_atr"
@@ -314,6 +356,15 @@ def cycle_block_reason(candidates: Sequence[Any], kill_switch_active: Any) -> Op
              and str(c.get("reason") or "") == STALE_QUOTE_REASON}
     if len(stale) >= STALE_QUOTE_OUTAGE_MIN_SYMBOLS:
         return f"{LIVE_PREFIX}{STALE_QUOTE_REASON}"
+    # Extended sessions: only the vendor-outage book reasons count toward a
+    # quote outage (the vendor did not serve us). ext_stale_quote /
+    # ext_no_quote / ext_spread_too_wide are a served answer about a thin or
+    # quiet name and stay per symbol.
+    ext_out = {str(c.get("symbol") or "").upper() for c in candidates or ()
+               if isinstance(c, Mapping) and str(c.get("outcome") or "") == OUTCOME_SKIPPED
+               and str(c.get("reason") or "") in EXT_QUOTE_OUTAGE_REASONS}
+    if len(ext_out) >= STALE_QUOTE_OUTAGE_MIN_SYMBOLS:
+        return f"{LIVE_PREFIX}{EXT_QUOTE_OUTAGE}"
     for c in candidates or ():
         if not isinstance(c, Mapping) or str(c.get("outcome") or "") != OUTCOME_SKIPPED:
             continue
@@ -418,6 +469,31 @@ def sector_lookup(rows_by_symbol: Optional[Mapping[str, Mapping[str, Any]]]) -> 
     return out
 
 
+def _cap_order(cands: Sequence[Any], decided: datetime) -> List[Any]:
+    """``cands`` in the order live tries BUY candidates while a cap is on:
+    ``Kelly Target`` (the recorded ``kelly_target``) descending, non-finite
+    last, then the neutral daily hash of the decision's ET date, then the
+    symbol (``paper_entry_rules.order_rows_for_entry_caps``). Malformed
+    entries keep their place at the end."""
+    import hashlib
+
+    from execution.paper_entry_rules import _kelly_sort_value, et_date_str
+
+    good = [c for c in cands if isinstance(c, Mapping) and str(c.get("symbol") or "").strip()]
+    bad = [c for c in cands if not (isinstance(c, Mapping) and str(c.get("symbol") or "").strip())]
+    # paper_entry_rules.neutral_tiebreak (sha256 of "<ET date>|<SYMBOL>"), with
+    # the decision's ET date computed once for the cycle, not per candidate
+    # (tests/test_s3_rebase_sleeve_parity.py pins the equality).
+    et_day = et_date_str(decided)
+
+    def _key(c: Mapping[str, Any]) -> Tuple[float, str, str]:
+        sym = str(c.get("symbol")).strip().upper()
+        tie = hashlib.sha256(f"{et_day}|{sym}".encode("utf-8")).hexdigest()
+        return (-_kelly_sort_value({"Kelly Target": c.get("kelly_target")}), tie, sym)
+
+    return sorted(good, key=_key) + bad
+
+
 def arm_states_from_legs(
     study: Any,
     open_legs: Any,
@@ -443,6 +519,14 @@ def arm_states_from_legs(
 
     excl = _utc(exclude_source_ts)
     excl_ts = pd.Timestamp(excl) if excl is not None else None
+    # A re-based study (RuleStudy.rebased_at, S3 amendment 8): legs of the
+    # arms before the re-base are no arm's state.
+    start_ts = None
+    if getattr(study, "start_date", None) is not None:
+        from execution.rule_studies import study_rebased_at
+
+        cut = study_rebased_at(study)
+        start_ts = pd.Timestamp(cut) if cut is not None else None
 
     def _study_rows(df: Any) -> Any:
         if df is None or len(df) == 0:
@@ -450,6 +534,10 @@ def arm_states_from_legs(
         d = df[df["study_id"].astype(str) == str(study.study_id)]
         ts = pd.to_datetime(d["source_entry_ts"], utc=True, errors="coerce")
         d = d.assign(_ts=ts)
+        if start_ts is not None:
+            # Legs entered before the study's start instant (the arms before a
+            # re-base) are no arm's state: not its holdings, count or cooldown.
+            d = d[~(d["_ts"].notna() & (d["_ts"] < start_ts))]
         if excl_ts is not None:
             d = d[d["_ts"] != excl_ts]
         return d
@@ -542,6 +630,11 @@ def _decide_one(
     # The arm's own stop re-entry cooldown (first in the live chain's order).
     if sym in cooldown:
         return SKIP_STOP_REENTRY_COOLDOWN, None, None
+    # Earnings blackout (second in the live chain), from live's logged verdict.
+    if getattr(profile, "earnings_blackout_days", None):
+        why = earnings_verdict_reason(cand)
+        if why is not None:
+            return why, None, None
     # Run-up, at the arm's own cap (off -> ignored).
     if profile.max_runup_20d is not None:
         why = runup_reason({"ROC_20": cand.get("roc_20")}, float(profile.max_runup_20d))
@@ -601,6 +694,12 @@ def plan_entry_arm_legs(
     when the live loop started this cycle
     (``entry_candidates["kill_switch_active"]``); None means unknown, which
     withholds every arm-only entry (fail closed, :func:`cycle_block_reason`).
+
+    ``study.arm_ids`` may be a subset of the study's arms (the sleeves re-plan
+    one arm at a time): ``study.control_arm`` and its profile in
+    ``study.entry_profiles`` must still be the real study's control, because
+    the capped arms' walk order (:func:`_cap_order`) follows whether the
+    CONTROL is uncapped, never the planned arm's own profile.
     """
     plan = EntryArmPlan()
     try:
@@ -634,6 +733,25 @@ def plan_entry_arm_legs(
         count_unavailable = any_entry_count_unavailable(cands)
         plan.cycle_block = block
         plan.entry_count_unavailable = count_unavailable
+        ctl_prof = profiles.get(study.control_arm)
+        # Live orders BUY candidates by Kelly Target only while one of its
+        # caps is on (``paper_entry_rules.order_rows_for_entry_caps``). With
+        # the control uncapped (S3 amendment 8) the recorded order is live's
+        # dashboard order, so an arm that puts a cap back walks the candidates
+        # in the order live WOULD use under that cap.
+        # The control's profile is the REAL study's control, also when the
+        # caller plans one arm (the sleeves' one-arm study carries it).
+        live_uncapped = ctl_prof is not None and (
+            ctl_prof.max_new_entries_per_day is None and ctl_prof.max_positions_per_sector is None)
+        # Sorted lazily: only an arm with a budget walks it.
+        cap_ordered_box: List[Any] = []
+
+        def _cap_ordered() -> List[Any]:
+            if not live_uncapped:
+                return cands
+            if not cap_ordered_box:
+                cap_ordered_box.append(_cap_order(cands, src_ts))
+            return cap_ordered_box[0]
 
         for arm in arm_ids:
             skipped = plan.skipped[arm]
@@ -674,7 +792,8 @@ def plan_entry_arm_legs(
                     sector_counts=counts,
                 )
             seen: Set[str] = set()
-            for cand in cands:
+            walk = _cap_ordered() if budget is not None else cands
+            for cand in walk:
                 sym = ""
                 try:
                     if not isinstance(cand, Mapping):
@@ -688,6 +807,12 @@ def plan_entry_arm_legs(
                         skipped[SKIP_DUPLICATE] = skipped.get(SKIP_DUPLICATE, 0) + 1
                         continue
                     seen.add(sym)
+                    if budget is not None and not str(cand.get("sector") or "").strip():
+                        # Live records a candidate's sector only while an entry
+                        # rule is on; the dashboard row's sector (live's own
+                        # ``row_sector``) is the same bucket, so a capped arm
+                        # never counts a known sector as UNKNOWN.
+                        cand = dict(cand, sector=sectors.get(sym))
                     why, weight, sector = _decide_one(
                         cand, sym, profile, budget, open_now,
                         live_floor=live_floor, max_position_weight=max_w,

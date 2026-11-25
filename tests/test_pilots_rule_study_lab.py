@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 
+import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
@@ -104,11 +105,14 @@ def test_s2_arm_rows():
 def test_s3_arm_rows_have_entry_rules():
     out = lab.compute_study_detail("s3_entry_rules")
     arms = {a["arm"]: a for a in out["arms"]}
-    assert sorted(arms) == list("ABCDEFG")
+    assert sorted(arms) == list("ABCDEFGH")
     assert all(a["entry_rules"] is not None for a in arms.values())
     assert "sector cap" in arms["B"]["differs_by"]
-    assert arms["B"]["entry_rules"]["max_positions_per_sector"] is None
-    assert arms["A"]["entry_rules"]["max_positions_per_sector"] == 2
+    assert arms["B"]["entry_rules"]["max_positions_per_sector"] == 2  # amendment 8: B puts the cap back
+    assert arms["A"]["entry_rules"]["max_positions_per_sector"] is None  # the control has no caps
+    assert arms["H"]["entry_rules"]["earnings_blackout_days"] == 5
+    assert arms["A"]["entry_rules"]["earnings_blackout_days"] is None
+    assert "earnings blackout days" in arms["H"]["differs_by"]
 
 
 def test_detail_reads_amendments_from_doc():
@@ -278,3 +282,335 @@ def test_rollback_unexpected_failure_is_failed_not_500(monkeypatch):
     monkeypatch.setattr(promo, "rollback", boom)
     r = _post({"dry_run": False})
     assert r.status_code == 200 and r.json()["status"] == "failed" and r.json()["applies"] is None
+
+
+# -- re-base (S3 amendment 8): legs before the study's start instant -------------------
+
+def test_detail_drops_legs_before_start_even_after_frozen(monkeypatch):
+    """Legs entered before ``starts_at`` ran the earlier arm definitions: they
+    never show under the current arm letters, not even per-arm after the read."""
+    _seed_s2_entry()  # entered 2026-11-24 15:00 UTC, arm B closed by stop_atr
+    later = datetime(2026, 11, 24, 17, 0, tzinfo=timezone.utc)
+    store = rss.RuleShadowStore()
+    assert store.open_legs([{"study_id": "s2_atr_stop", "arm": "A", "symbol": "MSFT",
+                             "source_entry_ts": later, "source_entry_price": 50.0,
+                             "atr_multiple": 2.5}], opened_at=later) == 1
+    cutoff = datetime(2026, 11, 24, 16, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(rs, "study_starts_at", lambda study: cutoff, raising=False)
+    monkeypatch.setattr(rs, "study_rebased_at", lambda study: cutoff, raising=False)
+    monkeypatch.setattr(lab, "_read_state", lambda sid: "frozen")
+    out = lab.compute_study_detail("s2_atr_stop")
+    assert out["starts_at"] == cutoff.isoformat() and out["rebased_at"] == cutoff.isoformat()
+    assert [e["symbol"] for e in out["entries"]] == ["MSFT"]
+    assert out["excluded_before_start"] == 3  # legs (shadow rows), not entries
+    assert "stop_atr" not in json.dumps(out, default=str)
+
+
+def test_detail_start_fields_without_rebase():
+    _seed_s2_entry()  # entered after the S2 start: nothing excluded
+    out = lab.compute_study_detail("s2_atr_stop")
+    study = next(s for s in rs.RULE_STUDIES if s.study_id == "s2_atr_stop")
+    from pilots.rule_studies import study_start
+
+    rebased, starts = study_start(study)
+    assert out["starts_at"] == starts.isoformat()
+    assert out["rebased_at"] == (rebased.isoformat() if rebased else None)
+    assert out["excluded_before_start"] == 0
+
+
+def test_detail_start_filter_failure_hides_entries(monkeypatch):
+    _seed_s2_entry()
+
+    def _boom(df, study):
+        raise RuntimeError("filter broke")
+
+    monkeypatch.setattr(lab, "_legs_from_start", _boom)
+    out = lab.compute_study_detail("s2_atr_stop")
+    assert out["entries"] is None and "filter broke" in out["entries_error"]
+    assert out["excluded_before_start"] is None
+
+
+# -- _legs_from_start fallback is the registry's predicate ------------------------------
+
+def _frame(*, with_study_id=True):
+    import pandas as pd
+
+    rows = [
+        {"study_id": "s2_atr_stop", "arm": "A", "source_entry_ts": "2026-11-24T10:00:00+00:00"},
+        {"study_id": "s2_atr_stop", "arm": "B", "source_entry_ts": "2026-11-24T18:00:00+00:00"},
+        {"study_id": "s2_atr_stop", "arm": "C", "source_entry_ts": "not-a-timestamp"},
+        {"study_id": "other_study", "arm": "A", "source_entry_ts": "2026-11-24T10:00:00+00:00"},
+    ]
+    df = pd.DataFrame(rows)
+    return df if with_study_id else df.drop(columns=["study_id"])
+
+
+def _s2():
+    return next(s for s in rs.RULE_STUDIES if s.study_id == "s2_atr_stop")
+
+
+def test_legs_from_start_fallback_non_rebased_study_loses_nothing(monkeypatch):
+    from execution import rule_study_read as rsr
+
+    monkeypatch.setattr(rsr, "legs_from_start", None, raising=False)  # force the fallback
+    monkeypatch.setattr(rs, "study_rebased_at", lambda study: None, raising=False)
+    # a late starts_at must NOT cut a study that was never re-based
+    monkeypatch.setattr(rs, "study_starts_at",
+                        lambda study: datetime(2030, 1, 1, tzinfo=timezone.utc), raising=False)
+    df = _frame()
+    assert len(lab._legs_from_start(df, _s2())) == len(df)
+
+
+def test_legs_from_start_fallback_rebased_drops_only_pre_cutoff_own_legs(monkeypatch):
+    from execution import rule_study_read as rsr
+
+    monkeypatch.setattr(rsr, "legs_from_start", None, raising=False)
+    cut = datetime(2026, 11, 24, 16, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(rs, "study_rebased_at", lambda study: cut, raising=False)
+    monkeypatch.setattr(rs, "study_starts_at", lambda study: cut, raising=False)
+    kept = lab._legs_from_start(_frame(), _s2())
+    # dropped: only s2's pre-cutoff leg; kept: post-cutoff, unparseable, other study's
+    assert sorted(zip(kept["study_id"], kept["arm"])) == [
+        ("other_study", "A"), ("s2_atr_stop", "B"), ("s2_atr_stop", "C")]
+    # without a study_id column the cut applies to every row
+    assert len(lab._legs_from_start(_frame(with_study_id=False), _s2())) == 2
+
+
+def test_detail_excluded_before_start_zero_when_not_rebased(monkeypatch):
+    from execution import rule_study_read as rsr
+
+    monkeypatch.setattr(rsr, "legs_from_start", None, raising=False)
+    monkeypatch.setattr(rs, "study_rebased_at", lambda study: None, raising=False)
+    monkeypatch.setattr(rs, "study_starts_at",
+                        lambda study: datetime(2030, 1, 1, tzinfo=timezone.utc), raising=False)
+    _seed_s2_entry()
+    out = lab.compute_study_detail("s2_atr_stop")
+    assert out["excluded_before_start"] == 0 and len(out["entries"]) == 1
+
+
+def test_arm_rows_earnings_blackout_arm_h():
+    """S3 arm H (earnings blackout back on) shows its blackout days and a
+    differs_by line; a profile without the field reads as off, never a value."""
+    from types import SimpleNamespace
+
+    from pilots.rule_study_lab import _arm_rows
+
+    def prof(blackout=None, **kw):
+        base = dict(max_new_entries_per_day=None, max_positions_per_sector=None, max_runup_20d=None,
+                    regime_size_floor=0.25, regime_veto=False)
+        base.update(kw)
+        p = SimpleNamespace(**base)
+        if blackout is not None:
+            p.earnings_blackout_days = blackout
+        return p
+
+    study = SimpleNamespace(control_arm="A", arms={"A": 2.5, "G": 2.5, "H": 2.5},
+                            entry_profiles={"A": prof(), "G": prof(max_new_entries_per_day=3), "H": prof(blackout=5)})
+    rows = {r["arm"]: r for r in _arm_rows(study)}
+    assert rows["A"]["entry_rules"]["earnings_blackout_days"] is None
+    assert rows["H"]["entry_rules"]["earnings_blackout_days"] == 5
+    assert rows["H"]["differs_by"] == "earnings blackout days 5 (control off)"
+    assert "earnings" not in rows["G"]["differs_by"]
+    zero = SimpleNamespace(control_arm="A", arms={"A": 2.5, "B": 2.5},
+                           entry_profiles={"A": prof(), "B": prof(blackout=0)})
+    assert {r["arm"]: r for r in _arm_rows(zero)}["B"]["differs_by"] is None
+
+
+def test_detail_pushdown_filters_in_sql_and_counts_excluded_in_sql(monkeypatch):
+    """With a pushdown-capable store, the detail reads only this study's legs
+    from its start instant, and counts the pre-re-base legs with one SQL COUNT."""
+    _seed_s2_entry()  # 3 legs entered 2026-11-24 15:00 UTC
+    later = datetime(2026, 11, 24, 17, 0, tzinfo=timezone.utc)
+    store = rss.RuleShadowStore()
+    assert store.open_legs([{"study_id": "s2_atr_stop", "arm": "A", "symbol": "MSFT",
+                             "source_entry_ts": later, "source_entry_price": 50.0,
+                             "atr_multiple": 2.5}], opened_at=later) == 1
+    cutoff = datetime(2026, 11, 24, 16, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(rs, "study_starts_at", lambda study: cutoff, raising=False)
+    monkeypatch.setattr(rs, "study_rebased_at", lambda study: cutoff, raising=False)
+    orig = rss.RuleShadowStore.read_frame
+    calls = []
+
+    def pushdown(self, study_id=None, status=None, *, strict=False, since=None, study_ids=None):
+        calls.append({"since": since, "study_ids": None if study_ids is None else list(study_ids)})
+        df = orig(self, study_id, status, strict=strict)
+        if study_ids is not None:
+            df = df[df["study_id"].isin(list(study_ids))]
+        if since is not None:
+            t = pd.Timestamp(since)
+            df = df[(df["opened_at"] >= t) | (df["source_entry_ts"] >= t)]
+        return df.reset_index(drop=True)
+
+    monkeypatch.setattr(rss.RuleShadowStore, "read_frame", pushdown)
+    out = lab.compute_study_detail("s2_atr_stop")
+    assert {"since": cutoff, "study_ids": ["s2_atr_stop"]} in calls
+    assert [e["symbol"] for e in out["entries"]] == ["MSFT"]
+    assert out["excluded_before_start"] == 3  # counted in SQL, not from the loaded frame
+
+
+# -- compute_study_detail TTL cache ------------------------------------------------
+
+@pytest.fixture()
+def _fresh_detail_cache():
+    lab.clear_cache()
+    yield
+    lab.clear_cache()
+
+
+def _counting_detail(monkeypatch, payload):
+    calls = []
+
+    def fake(study_id):
+        calls.append(study_id)
+        return dict(payload, study_id=study_id, entries=[{"symbol": "AAPL"}])
+
+    monkeypatch.setattr(lab, "_compute_study_detail", fake)
+    return calls
+
+
+def test_detail_cache_hit_within_ttl(monkeypatch, _fresh_detail_cache):
+    calls = _counting_detail(monkeypatch, {"error": None, "entries_error": None, "amendments_error": None})
+    first = lab.compute_study_detail("s2_atr_stop")
+    first["entries"].append({"symbol": "MUTATED"})  # a caller's edit never reaches the cache
+    second = lab.compute_study_detail("s2_atr_stop")
+    assert calls == ["s2_atr_stop"]
+    assert second["entries"] == [{"symbol": "AAPL"}]
+    lab.compute_study_detail("s3_entry_rules")  # keyed by study_id
+    assert calls == ["s2_atr_stop", "s3_entry_rules"]
+
+
+def test_detail_cache_expires_after_ttl(monkeypatch, _fresh_detail_cache):
+    calls = _counting_detail(monkeypatch, {"error": None, "entries_error": None, "amendments_error": None})
+    monkeypatch.setattr(lab, "CACHE_TTL_SECONDS", -1.0)
+    lab.compute_study_detail("s2_atr_stop")
+    lab.compute_study_detail("s2_atr_stop")
+    assert calls == ["s2_atr_stop", "s2_atr_stop"]
+
+
+@pytest.mark.parametrize("field", ["error", "entries_error", "amendments_error"])
+def test_detail_failure_not_cached(monkeypatch, _fresh_detail_cache, field):
+    base = {"error": None, "entries_error": None, "amendments_error": None}
+    calls = _counting_detail(monkeypatch, dict(base, **{field: "boom"}))
+    lab.compute_study_detail("s2_atr_stop")
+    lab.compute_study_detail("s2_atr_stop")
+    assert calls == ["s2_atr_stop", "s2_atr_stop"]
+
+
+def test_detail_raising_compute_is_error_shape_not_cached(monkeypatch, _fresh_detail_cache):
+    calls = []
+
+    def boom(study_id):
+        calls.append(study_id)
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(lab, "_compute_study_detail", boom)
+    out = lab.compute_study_detail("s2_atr_stop")
+    assert "kaboom" in out["error"] and out["entries"] is None
+    lab.compute_study_detail("s2_atr_stop")
+    assert len(calls) == 2
+
+
+def test_detail_clear_cache_forces_recompute(monkeypatch, _fresh_detail_cache):
+    calls = _counting_detail(monkeypatch, {"error": None, "entries_error": None, "amendments_error": None})
+    lab.compute_study_detail("s2_atr_stop")
+    lab.clear_cache()
+    lab.compute_study_detail("s2_atr_stop")
+    assert calls == ["s2_atr_stop", "s2_atr_stop"]
+
+
+def test_detail_cache_skips_shadow_reread_on_real_path(monkeypatch, _fresh_detail_cache):
+    _seed_s2_entry()
+    monkeypatch.setattr(lab, "_read_state", lambda sid: "collecting")
+    reads = []
+    orig = rss.RuleShadowStore.read_frame
+
+    def counting(self, *a, **k):
+        reads.append(1)
+        return orig(self, *a, **k)
+
+    monkeypatch.setattr(rss.RuleShadowStore, "read_frame", counting)
+    first = lab.compute_study_detail("s2_atr_stop")
+    n = len(reads)
+    assert n >= 1 and first["entries_error"] is None
+    second = lab.compute_study_detail("s2_atr_stop")
+    assert len(reads) == n and second["entries"] == first["entries"]
+
+
+def _healthy_detail(monkeypatch):
+    calls = []
+    orig = lab._compute_study_detail
+
+    def counting(sid):
+        calls.append(sid)
+        return orig(sid)
+
+    monkeypatch.setattr(lab, "_compute_study_detail", counting)
+    monkeypatch.setattr(lab, "_read_state", lambda sid: "collecting")
+    monkeypatch.setattr(lab, "_entries", lambda study, frozen: {
+        "entries": [], "entries_error": None, "excluded_before_start": 0})
+    return calls
+
+
+def test_detail_healthy_is_cached_and_marker_stripped(monkeypatch, _fresh_detail_cache):
+    calls = _healthy_detail(monkeypatch)
+    out = lab.compute_study_detail("s2_atr_stop")
+    assert out["starts_at"] is not None and "_degraded" not in out
+    lab.compute_study_detail("s2_atr_stop")
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("breakage", ["start_fields", "read_state_none", "read_state_unknown", "arm_rows"])
+def test_detail_degraded_fallbacks_not_cached(monkeypatch, _fresh_detail_cache, breakage):
+    """A start-fields / read-state / arm-rows fallback must not be pinned for 30 s."""
+    import pilots.rule_studies as rs_mod
+
+    calls = _healthy_detail(monkeypatch)
+
+    def boom(*_a, **_k):
+        raise RuntimeError("gone")
+
+    if breakage == "start_fields":
+        monkeypatch.setattr(rs_mod, "_start_fields", boom)
+    elif breakage == "read_state_none":
+        monkeypatch.setattr(lab, "_read_state", lambda sid: None)
+    elif breakage == "read_state_unknown":
+        monkeypatch.setattr(lab, "_read_state", lambda sid: "bogus_state")
+    else:
+        monkeypatch.setattr(lab, "_arm_rows", boom)
+    first = lab.compute_study_detail("s2_atr_stop")
+    assert "_degraded" not in first
+    lab.compute_study_detail("s2_atr_stop")
+    assert len(calls) == 2, "degraded payload was cached"
+
+
+def test_detail_compute_lock_is_per_study(monkeypatch, _fresh_detail_cache):
+    """A slow cold compute of study A must not block study B."""
+    import threading
+
+    a_started, release_a = threading.Event(), threading.Event()
+    done_b = threading.Event()
+
+    def fake(study_id):
+        if study_id == "A":
+            a_started.set()
+            assert release_a.wait(5)
+        return {"study_id": study_id, "error": None, "entries_error": None,
+                "amendments_error": None}
+
+    monkeypatch.setattr(lab, "_compute_study_detail", fake)
+    ta = threading.Thread(target=lab.compute_study_detail, args=("A",))
+    ta.start()
+    assert a_started.wait(5)
+
+    def run_b():
+        lab.compute_study_detail("B")
+        done_b.set()
+
+    tb = threading.Thread(target=run_b)
+    tb.start()
+    try:
+        assert done_b.wait(3), "study B blocked behind study A's compute"
+    finally:
+        release_a.set()
+        ta.join(5)
+        tb.join(5)

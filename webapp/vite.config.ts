@@ -43,9 +43,9 @@ export default defineConfig(({ mode }) => {
           // not a warning, so this isn't cosmetic. Raised with real headroom
           // (not just past today's size) since this is a growing single-page
           // app and the next screen added would trip the same wall again at
-          // the old default. Actual code-splitting (dynamic import() per
-          // route) is the real long-term fix for the underlying bundle-size
-          // growth -- this raises the ceiling, it doesn't lower the bundle.
+          // the old default. Route-level code splitting (2026-11, lazyScreen.tsx)
+          // has since brought the largest chunk under 500 kB; the ceiling is
+          // kept as headroom.
           maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
           runtimeCaching: buildApiRuntimeCaching(baseUrls),
         },
@@ -96,19 +96,27 @@ export default defineConfig(({ mode }) => {
     build: {
       rollupOptions: {
         output: {
-          manualChunks(id) {
-            if (id.includes("node_modules")) {
-              if (id.includes("recharts") || id.includes("d3-")) {
-                return "vendor-charts";
-              }
-              if (
-                id.includes("react-router") ||
-                id.includes("/react-dom/") ||
-                id.includes("/react/")
-              ) {
-                return "vendor-react";
-              }
-            }
+          // Rolldown chunk groups (the old `manualChunks` function was run
+          // through rolldown's compat layer, which pulls each group's
+          // dependencies in recursively: react/react-dom code landed in
+          // vendor-charts, so the entry had to load the whole charting
+          // vendor chunk just for React exports). vendor-react has the higher
+          // priority, so it claims React first and vendor-charts only gets
+          // recharts/d3 and their own dependencies -- loaded only by screens
+          // and components that draw charts.
+          codeSplitting: {
+            groups: [
+              {
+                name: "vendor-react",
+                test: /node_modules[\\/](react|react-dom|react-router|scheduler)[\\/]/,
+                priority: 2,
+              },
+              {
+                name: "vendor-charts",
+                test: /node_modules[\\/](recharts|d3-[^\\/]+)[\\/]/,
+                priority: 1,
+              },
+            ],
           },
         },
       },

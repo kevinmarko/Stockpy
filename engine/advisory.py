@@ -41,9 +41,10 @@ from sizing.kelly import (
     aggregate_kelly_lower_bound,
     cached_closed_trades,
     estimate_win_rate_and_payoff,
+    MIN_TRADES_REQUIRED,
     post_cutover_scale_in,
 )
-from sizing.vol_target import volatility_target_weight
+from sizing.vol_target import KELLY_CAP_TAG_SUFFIX, cold_start_vol_target_weight
 
 # Advisory's own single-name ceiling (CONFIG["max_single_position_pct"]) is a
 # distinct, deliberately-tighter constraint than settings.MAX_POSITION_WEIGHT
@@ -1251,7 +1252,12 @@ def evaluate(
             # getter / _build_forecasting_engine(). ForecastTracker self-provisions
             # its forecast_errors table in quant_platform.db (its own default path).
             fe = forecasting_engine if forecasting_engine is not None else _get_forecasting_engine()
-            fc_row = pd.Series({"sector": fund_dto.sector, "Symbol": symbol})
+            # "Div Yield" (same key and units as the daemon's dashboard row)
+            # lets Monte Carlo forecast the PRICE rather than the
+            # dividend-adjusted total return (forecasting_engine.py,
+            # MC_DIVIDEND_DRIFT_ENABLED), so both paths agree.
+            fc_row = pd.Series({"sector": fund_dto.sector, "Symbol": symbol,
+                                "Div Yield": fund_dto.dividend_yield})
             fc_results = fe.generate_forecast(
                 row=fc_row,
                 current_price=current_price,
@@ -1636,23 +1642,53 @@ def evaluate(
     suggested_position_pct: float = 0.0
     sizing_was_capped: bool = False
     sizing_binding_constraint: Optional[str] = None
+    advisory_size_pre_regime: float = float("nan")
+    advisory_sizing_unmeasured: float = 0.0
     if final_action == "BUY":
-        suggested_position_pct, sizing_was_capped, sizing_binding_constraint = (
+        advisory_size_pre_regime, sizing_was_capped, sizing_binding_constraint = (
             _compute_kelly_sizing_detailed(
                 garch_vol=garch_vol,
                 transactions_store=resolved_store,
                 max_pct=CONFIG["max_single_position_pct"],
             )
         )
-        # Bear-regime size-down (operator, 2026-11-23): the BUY survived every
-        # gate above, so in a high HMM risk-off regime it is sized down rather
-        # than blocked downstream. Same multiplier as the pipeline path.
-        _bear_factor, _bear_note = _bear_regime_size_factor(macro_dto)
-        if _bear_note is not None:
-            suggested_position_pct = suggested_position_pct * _bear_factor
+        # Compose through the paper pipeline's own sizing pipeline
+        # (sizing/position_sizer.py::size_position): pre-regime weight x HMM
+        # regime multiplier x meta-label composite, re-clamped to advisory's
+        # tighter single-name cap. Both multipliers come from the
+        # StrategyEngine.evaluate_security() call above, on this same
+        # macro_dto -- the exact factors the paper pipeline applies. An
+        # unmeasured one (None/NaN, or strategy_out empty because the engine
+        # failed) sizes the new entry at 0: a missing risk opinion is not a
+        # "yes" (CONSTRAINT #4/#6). Operator sign-off 2026-11-25
+        # (docs/known_issues/advisory_invented_macro_defaults_2026_11.md item 4);
+        # before, this real-money path skipped both multipliers.
+        from sizing.position_sizer import size_position
+        _decision = size_position(
+            advisory_size_pre_regime,
+            regime_multiplier=strategy_out.get("Regime_Multiplier"),
+            meta_label_composite=strategy_out.get("Meta_Label_Composite"),
+            max_position_weight=CONFIG["max_single_position_pct"],
+        )
+        suggested_position_pct = _decision.final_weight
+        _sizing_note: Optional[str] = None
+        if _decision.unmeasured_inputs:
+            advisory_sizing_unmeasured = 1.0
+            _sizing_note = (
+                "Not sized: " + " and ".join(_decision.unmeasured_inputs)
+                + " unmeasured this cycle; a missing risk opinion is not a yes "
+                "(new entry sized at 0)."
+            )
+        else:
+            # The bear-regime size-down (operator, 2026-11-23) is now inside the
+            # regime multiplier (signals/regime_multiplier.py::bear_sizing_multiplier,
+            # the one formula), so it is NOT multiplied in a second time here;
+            # _bear_regime_size_factor only supplies its explanatory note.
+            _bear_factor, _sizing_note = _bear_regime_size_factor(macro_dto)
+        if _sizing_note is not None:
             macro_gate_reason = (
-                f"{macro_gate_reason} {_bear_note}".strip()
-                if macro_gate_reason else _bear_note
+                f"{macro_gate_reason} {_sizing_note}".strip()
+                if macro_gate_reason else _sizing_note
             )
 
     # ──────────────────────────────────────────────────────────────────────────
@@ -1829,6 +1865,10 @@ def evaluate(
         "regime_multiplier": _safe_float(strategy_out.get("Regime_Multiplier"), nan),
         "kelly_target_pre_regime": _safe_float(strategy_out.get("Kelly_Target_Pre_Regime"), nan),
         "kelly_target_post_regime": _safe_float(strategy_out.get("Kelly_Target_Post_Regime"), nan),
+        # This recommendation's own BUY size before / after the regime x
+        # meta-label composition (size_position); NaN when not a BUY.
+        "advisory_size_pre_regime": _safe_float(advisory_size_pre_regime, nan),
+        "advisory_sizing_unmeasured": advisory_sizing_unmeasured,
         # Fama-French factor Z-scores (signals/multifactor.py) — see _mf_scores
         # above. NaN (never fabricated) when unavailable for this symbol/cycle.
         "value_z": _safe_float(_mf_scores.get("Value_Z"), nan),
@@ -2035,10 +2075,11 @@ def _compute_kelly_sizing_detailed(
     (the fractional-Kelly formula's own cap) or the tighter
     ``CONFIG["max_single_position_pct"]`` single-name ceiling -- deliberately
     decoupled from ``settings.KELLY_CAP`` / ``settings.MAX_POSITION_WEIGHT``
-    (see CONFIG's "Advisory-layer position size cap" note above), so this is
-    NOT routed through ``sizing.position_sizer.size_position()``'s full
-    pipeline (which composes a regime multiplier / meta-label composite this
-    call site has no equivalent of). It DOES reuse that module's own
+    (see CONFIG's "Advisory-layer position size cap" note above). The value
+    returned here is the PRE-regime weight: since 2026-11-25 ``evaluate()``
+    composes it through ``sizing.position_sizer.size_position()`` with the
+    StrategyEngine's regime multiplier and meta-label composite (Step 10), so
+    the live queue applies the same factors as the paper pipeline. It DOES reuse that module's own
     ``detect_raw_cap_binding()`` / ``clamp_with_binding()`` comparison
     helpers (CONSTRAINT #7 -- integrate, don't reinvent even the cap-
     detection arithmetic a second time) plus its ``KELLY_CAP`` /
@@ -2072,24 +2113,36 @@ def _compute_kelly_sizing_detailed(
         if not math.isnan(raw):
             return _clamp_and_report(raw, max_pct, path_tag=kelly_tag, kelly_cap=CONFIG["kelly_cap"])
 
-        # Insufficient trade history — fall back to volatility targeting.
-        # When model history exists but the post-KELLY_SAMPLE_START_DATE
-        # sample is short, the weight ramps on the fresh evidence
-        # (n_sample / 30; 0.0 with none) instead of jumping to full vol-target
-        # -- on real money the date cut must never size LARGER than the
-        # measured evidence allowed (sizing.kelly.post_cutover_scale_in).
+        # Insufficient trade history — fall back to volatility targeting,
+        # through the SAME cold-start rule the paper pipeline sizes with
+        # (sizing/vol_target.py::cold_start_vol_target_weight, as in
+        # StrategyEngine._raw_kelly_or_vol_target_sizing): the vol-target
+        # weight is capped at this path's kelly_cap, then ramped by
+        # n / MIN_TRADES_REQUIRED. In a true cold start n is every model trade
+        # (0 trades -> 0.0); when model history exists but the
+        # post-KELLY_SAMPLE_START_DATE sample is short, n is the fresh sample
+        # (sizing.kelly.post_cutover_scale_in) -- on real money the date cut
+        # must never size LARGER than the measured evidence allowed. Only the
+        # advisory constants differ (target_vol 0.10, max_leverage 2.0,
+        # CONFIG["kelly_cap"]). Until 2026-11-25 the true cold start used the
+        # full vol-target weight with no ramp and no cap (operator sign-off,
+        # docs/known_issues/advisory_invented_macro_defaults_2026_11.md item 4).
         if garch_vol is not None and garch_vol > 0.0:
             max_leverage = 2.0
-            raw = volatility_target_weight(garch_vol, target_vol=0.10, max_leverage=max_leverage)
             post = post_cutover_scale_in(n_sample, n_all)
-            if post is not None:
-                return _clamp_and_report(
-                    raw * post, max_pct,
-                    path_tag=f"vol_target_postcut_ramp(scalein={post:.2f},n={n_sample},n_all={n_all})",
-                    max_leverage=max_leverage,
-                )
+            ramp_n = n_sample if post is not None else n_all
+            raw, tag = cold_start_vol_target_weight(
+                garch_vol, ramp_n,
+                min_trades=MIN_TRADES_REQUIRED, target_vol=0.10,
+                max_leverage=max_leverage, kelly_cap=CONFIG["kelly_cap"],
+            )
+            if post is not None and tag.startswith("vol_target_fallback("):
+                capped = KELLY_CAP_TAG_SUFFIX if KELLY_CAP_TAG_SUFFIX in tag else ""
+                tag = (f"vol_target_postcut_ramp(scalein={post:.2f},n={n_sample},"
+                       f"n_all={n_all}{capped})")
             return _clamp_and_report(
-                raw, max_pct, path_tag="vol_target_fallback", max_leverage=max_leverage,
+                raw, max_pct, path_tag=tag, kelly_cap=CONFIG["kelly_cap"],
+                max_leverage=max_leverage,
             )
 
     except Exception as exc:
@@ -2113,7 +2166,9 @@ def _clamp_and_report(
     ``size_position()``'s "most recent/most restrictive constraint wins"
     convention) -- entirely via ``sizing.position_sizer``'s reusable helpers.
     """
-    from sizing.position_sizer import detect_raw_cap_binding, clamp_with_binding
+    from sizing.position_sizer import (
+        COLD_START_KELLY_CAP, clamp_with_binding, detect_raw_cap_binding,
+    )
 
     raw_cap_hit = detect_raw_cap_binding(
         path_tag, raw, kelly_cap if kelly_cap is not None else 0.0,
@@ -2121,7 +2176,9 @@ def _clamp_and_report(
     )
     final_pct, clamp_hit = clamp_with_binding(raw, max_pct, ADVISORY_MAX_POSITION_PCT)
     binding = clamp_hit or raw_cap_hit
-    return final_pct, binding is not None, binding
+    # The cold-start kelly_cap binds for nearly every name by design: reported
+    # as the binding constraint but not a guardrail event, as in size_position().
+    return final_pct, binding is not None and binding != COLD_START_KELLY_CAP, binding
 
 
 def _dividends_received_text(dividends_received: Optional[float]) -> str:

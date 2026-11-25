@@ -198,18 +198,19 @@ def test_arm_c_takes_the_runup_skipped_name_and_the_order_effect_follows(live_cy
 
 @pytest.fixture
 def deployed_cycle(monkeypatch):
-    """One real _execute_broker_orders cycle under the deployed live control.
+    """One real _execute_broker_orders cycle under the deployed live control
+    (amendment 8: no entry caps).
 
     Held: HELD1 (Tech, sold this cycle on RISK REDUCE but counted at cycle
-    start) and HELD2 (Energy). Kelly order: AAA(Tech) TTT(Tech) RUN(Health,
+    start) and HELD2 (Energy). BUY candidates: AAA(Tech) TTT(Tech) RUN(Health,
     20d run-up 0.25) MMM(no sector) BBB(Health) ZZZ(Energy) EEE(Energy).
-    Live: TTT and EEE sector_cap (Tech: HELD1 + AAA; Energy: HELD2 + ZZZ);
-    everything else taken (no daily cap, no run-up cap).
+    Live takes every one (no daily, sector or run-up cap). Arm B's sector cap
+    of 2 would skip TTT (Tech: HELD1 + AAA) and EEE (Energy: HELD2 + ZZZ).
     """
     from tests.test_execute_broker_orders import _tagged_pos
     from tests.test_paper_entry_rules import _filters, _flags, _row, _stack
 
-    _flags(monkeypatch, entries=0, sector=2)
+    _flags(monkeypatch, entries=0, sector=0)
     _filters(monkeypatch, runup=0.0)
     monkeypatch.setattr(main_orchestrator.settings, "ENTRY_DECISION_LOG_ENABLED", True, raising=False)
     pipe = main_orchestrator.PIPELINE_STRATEGY_ID
@@ -243,27 +244,28 @@ def deployed_cycle(monkeypatch):
 
 
 def test_real_registry_arm_a_is_the_deployed_live_control():
+    # Amendment 8 (operator, 2026-11-25): the control has no entry caps.
     a = REAL_S3.entry_profiles["A"]
     assert (a.max_new_entries_per_day, a.max_positions_per_sector, a.max_runup_20d,
-            a.regime_size_floor, a.regime_veto) == (None, 2, None, 0.25, False)
+            a.regime_size_floor, a.regime_veto) == (None, None, None, 0.25, False)
 
 
 def test_deployed_arm_a_reproduces_the_live_taken_set(deployed_cycle):
     out, live_taken, plan = deployed_cycle
-    reasons = {c["symbol"]: (c["outcome"], c["reason"]) for c in out["candidates"]}
-    assert live_taken == ["AAA", "RUN", "MMM", "BBB", "ZZZ"]
-    assert reasons["TTT"] == ("skipped", "sector_cap") and reasons["EEE"] == ("skipped", "sector_cap")
+    assert sorted(live_taken) == sorted(["AAA", "TTT", "RUN", "MMM", "BBB", "ZZZ", "EEE"])
+    assert all(c["outcome"] == "taken" for c in out["candidates"])
     assert plan.error is None and plan.cycle_block is None
     assert plan.entered("A") == live_taken
-    for c in out["candidates"]:
-        if c["outcome"] == "skipped":
-            assert plan.decisions["A"][c["symbol"]] == c["reason"]
 
 
 def test_deployed_treatment_arms_change_one_rule_each(deployed_cycle):
     _, live_taken, plan = deployed_cycle
-    # B: sector cap off -> the two sector-capped names too.
-    assert plan.entered("B") == ["AAA", "TTT", "RUN", "MMM", "BBB", "ZZZ", "EEE"]
+    # B: sector cap 2 back on -> TTT (Tech: HELD1 + AAA) and EEE (Energy:
+    # HELD2 + ZZZ) skipped, the only difference from A.
+    assert plan.decisions["B"]["TTT"] == "sector_cap" and plan.decisions["B"]["EEE"] == "sector_cap"
+    # Live (uncapped) did not Kelly-order its candidates; a capped arm walks
+    # them in the order live uses under a cap: Kelly Target descending.
+    assert plan.entered("B") == ["AAA", "RUN", "MMM", "BBB", "ZZZ"]
     # C: run-up cap 0.10 back on -> RUN (0.25) withheld.
     assert plan.decisions["C"]["RUN"] == "runup_20d_above_max"
     assert plan.entered("C") == [s for s in live_taken if s != "RUN"]
@@ -272,9 +274,9 @@ def test_deployed_treatment_arms_change_one_rule_each(deployed_cycle):
     for arm in "DE":
         assert set(plan.decisions[arm].values()) == {era.SKIP_REGIME_MULTIPLIER_UNMEASURED}
     assert set(plan.decisions["F"].values()) == {era.SKIP_REGIME_UNAVAILABLE}
-    # G: daily cap 3 with one entry already today -> two more.
-    assert plan.entered("G") == ["AAA", "RUN"]
-    assert plan.decisions["G"]["MMM"] == "daily_entry_cap"
+    # G: daily cap 3 with one entry already today -> two more, by Kelly Target.
+    assert plan.entered("G") == ["AAA", "TTT"]
+    assert plan.decisions["G"]["RUN"] == "daily_entry_cap"
 
 
 # ---------------------------------------------------------------------------

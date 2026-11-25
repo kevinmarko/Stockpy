@@ -100,10 +100,12 @@ class TestGatingAndEmptyInputs:
 
 
 class TestGaussianFormula:
-    def test_single_sector_degenerate_midpoint(self):
+    def test_single_sector_has_no_cross_sector_range(self):
         """A single candidate sector has no cross-sector range to normalize
-        against -- x defaults to the 0.5 midpoint rather than dividing by
-        zero."""
+        against. It used to get a real-looking SHF from a placeholder x=0.5
+        midpoint; min-max normalization is undefined there, so SHF is NaN with
+        an explicit reason (bug sweep 2026-11, data layer, P15c). The observed
+        volumes stay real."""
         store = _FakeStore(
             daily={"AAPL": {"2026-07-21": {
                 "news_count": 10.0, "news_mean_score": 0.5,
@@ -115,8 +117,29 @@ class TestGaussianFormula:
             result = compute_spec_sector_heat(
                 ["Technology"], ticker_sector_map={"AAPL": "Technology"}, historical_store=store
             )
-        assert result["Technology"]["shf"] == pytest.approx(_gaussian(0.5))
-        assert result["Technology"]["degraded_reason"] is None
+        assert math.isnan(result["Technology"]["shf"])
+        assert result["Technology"]["degraded_reason"] == "no_cross_sector_range"
+        assert result["Technology"]["news_volume"] == pytest.approx(10.0)
+        assert result["Technology"]["review_volume"] == pytest.approx(5.0)
+
+    def test_all_sectors_tied_have_no_cross_sector_range(self):
+        """Every sector with the same combined volume: hi == lo, so no sector
+        can be placed on the [0, 1] scale -- all NaN, never all 0.5."""
+        row = {"news_count": 4.0, "news_mean_score": 0.0,
+               "comment_count": 1.0, "comment_mean_score": 0.0}
+        store = _FakeStore(
+            daily={"AAPL": {"2026-07-21": dict(row)}, "JNJ": {"2026-07-21": dict(row)}},
+            archive_depth={"reddit": {"document_count": 3}},
+        )
+        with patch("settings.settings.SECTOR_SELECTION_ENABLED", True):
+            result = compute_spec_sector_heat(
+                ["Technology", "Healthcare"],
+                ticker_sector_map={"AAPL": "Technology", "JNJ": "Healthcare"},
+                historical_store=store,
+            )
+        for sector in ("Technology", "Healthcare"):
+            assert math.isnan(result[sector]["shf"])
+            assert result[sector]["degraded_reason"] == "no_cross_sector_range"
 
     def test_max_volume_sector_scores_at_gaussian_center(self):
         """x normalizes to 1.0 (== b) for the highest-volume sector -- SHF
@@ -143,10 +166,16 @@ class TestGaussianFormula:
 
     def test_custom_gaussian_parameters_respected(self):
         store = _FakeStore(
-            daily={"AAPL": {"2026-07-21": {
-                "news_count": 4.0, "news_mean_score": 0.0,
-                "comment_count": 0.0, "comment_mean_score": float("nan"),
-            }}},
+            daily={
+                "AAPL": {"2026-07-21": {
+                    "news_count": 4.0, "news_mean_score": 0.0,
+                    "comment_count": 0.0, "comment_mean_score": float("nan"),
+                }},
+                "JNJ": {"2026-07-21": {
+                    "news_count": 1.0, "news_mean_score": 0.0,
+                    "comment_count": 0.0, "comment_mean_score": float("nan"),
+                }},
+            },
             archive_depth={"reddit": {"document_count": 1}},
         )
         with patch("settings.settings.SECTOR_SELECTION_ENABLED", True), \
@@ -154,9 +183,12 @@ class TestGaussianFormula:
              patch("settings.settings.SECTOR_SELECTION_HEAT_B", 0.5), \
              patch("settings.settings.SECTOR_SELECTION_HEAT_C", 0.3):
             result = compute_spec_sector_heat(
-                ["Technology"], ticker_sector_map={"AAPL": "Technology"}, historical_store=store
+                ["Technology", "Healthcare"],
+                ticker_sector_map={"AAPL": "Technology", "JNJ": "Healthcare"},
+                historical_store=store,
             )
-        assert result["Technology"]["shf"] == pytest.approx(_gaussian(0.5, a=1.0, b=0.5, c=0.3))
+        assert result["Technology"]["shf"] == pytest.approx(_gaussian(1.0, a=1.0, b=0.5, c=0.3))
+        assert result["Healthcare"]["shf"] == pytest.approx(_gaussian(0.0, a=1.0, b=0.5, c=0.3))
 
 
 class TestHonestDegradation:
@@ -179,35 +211,59 @@ class TestHonestDegradation:
         document_count > 0) -- review_volume must be NaN and SHF computed
         from news volume alone, even though get_sentiment_daily_by_source_
         class itself reports a 'real' zero comment_count for the day."""
+        quiet = {"comment_count": 0.0, "comment_mean_score": float("nan")}
+        store = _FakeStore(
+            daily={
+                "AAPL": {"2026-07-21": {"news_count": 5.0, "news_mean_score": 0.4, **quiet}},
+                "JNJ": {"2026-07-21": {"news_count": 1.0, "news_mean_score": 0.4, **quiet}},
+            },
+            archive_depth={"gdelt": {"document_count": 40}},  # no reddit/comment source at all
+        )
+        with patch("settings.settings.SECTOR_SELECTION_ENABLED", True):
+            result = compute_spec_sector_heat(
+                ["Technology", "Healthcare"],
+                ticker_sector_map={"AAPL": "Technology", "JNJ": "Healthcare"},
+                historical_store=store,
+            )
+        assert math.isnan(result["Technology"]["review_volume"])
+        assert result["Technology"]["degraded_reason"] == "review_unavailable"
+        # Still computes a real SHF from news volume alone (5 is the max -> x=1).
+        assert result["Technology"]["shf"] == pytest.approx(_gaussian(1.0))
+
+    def test_single_sector_without_review_channel_reports_no_range(self):
+        """A single sector has no cross-sector range: SHF is NaN (not a 0.5
+        midpoint), and that blocking reason wins over review_unavailable."""
         store = _FakeStore(
             daily={"AAPL": {"2026-07-21": {
                 "news_count": 5.0, "news_mean_score": 0.4,
                 "comment_count": 0.0, "comment_mean_score": float("nan"),
             }}},
-            archive_depth={"gdelt": {"document_count": 40}},  # no reddit/comment source at all
+            archive_depth={"gdelt": {"document_count": 40}},
         )
         with patch("settings.settings.SECTOR_SELECTION_ENABLED", True):
             result = compute_spec_sector_heat(
                 ["Technology"], ticker_sector_map={"AAPL": "Technology"}, historical_store=store
             )
         assert math.isnan(result["Technology"]["review_volume"])
-        assert result["Technology"]["degraded_reason"] == "review_unavailable"
-        # Still computes a real SHF from news volume alone (single sector -> midpoint).
-        assert result["Technology"]["shf"] == pytest.approx(_gaussian(0.5))
+        assert math.isnan(result["Technology"]["shf"])
+        assert result["Technology"]["degraded_reason"] == "no_cross_sector_range"
 
     def test_review_channel_previously_observed_but_quiet_this_window_is_a_real_zero(self):
         """Once the comment channel has EVER produced a document, a
         genuine zero this window is trusted as a real zero, not degraded."""
+        quiet = {"comment_count": 0.0, "comment_mean_score": float("nan")}
         store = _FakeStore(
-            daily={"AAPL": {"2026-07-21": {
-                "news_count": 5.0, "news_mean_score": 0.4,
-                "comment_count": 0.0, "comment_mean_score": float("nan"),
-            }}},
+            daily={
+                "AAPL": {"2026-07-21": {"news_count": 5.0, "news_mean_score": 0.4, **quiet}},
+                "JNJ": {"2026-07-21": {"news_count": 2.0, "news_mean_score": 0.4, **quiet}},
+            },
             archive_depth={"reddit": {"document_count": 12}},
         )
         with patch("settings.settings.SECTOR_SELECTION_ENABLED", True):
             result = compute_spec_sector_heat(
-                ["Technology"], ticker_sector_map={"AAPL": "Technology"}, historical_store=store
+                ["Technology", "Healthcare"],
+                ticker_sector_map={"AAPL": "Technology", "JNJ": "Healthcare"},
+                historical_store=store,
             )
         assert result["Technology"]["review_volume"] == pytest.approx(0.0)
         assert result["Technology"]["degraded_reason"] is None
@@ -227,25 +283,32 @@ class TestHonestDegradation:
             result = compute_spec_sector_heat(
                 ["Technology"], ticker_sector_map={"AAPL": "Technology"}, historical_store=store
             )
-        assert result["Technology"]["degraded_reason"] == "review_unavailable"
+        assert math.isnan(result["Technology"]["review_volume"])
 
     def test_mixed_observed_and_unobserved_sectors(self):
-        """One sector has real volume, another has none at all -- the
+        """Two sectors have real volume, a third has none at all -- the
         unobserved one is excluded from cross-sector normalization
-        entirely (unrankable), the observed one still computes normally."""
-        daily = {"AAPL": {"2026-07-21": {
-            "news_count": 8.0, "news_mean_score": 0.2,
-            "comment_count": 2.0, "comment_mean_score": 0.1,
-        }}}
+        entirely (unrankable), the observed ones still compute normally."""
+        daily = {
+            "AAPL": {"2026-07-21": {
+                "news_count": 8.0, "news_mean_score": 0.2,
+                "comment_count": 2.0, "comment_mean_score": 0.1,
+            }},
+            "XOM": {"2026-07-21": {
+                "news_count": 2.0, "news_mean_score": 0.2,
+                "comment_count": 1.0, "comment_mean_score": 0.1,
+            }},
+        }
         store = _FakeStore(daily=daily, archive_depth={"reddit": {"document_count": 5}})
         with patch("settings.settings.SECTOR_SELECTION_ENABLED", True):
             result = compute_spec_sector_heat(
-                ["Technology", "Healthcare"],
-                ticker_sector_map={"AAPL": "Technology", "JNJ": "Healthcare"},
+                ["Technology", "Healthcare", "Energy"],
+                ticker_sector_map={"AAPL": "Technology", "JNJ": "Healthcare", "XOM": "Energy"},
                 historical_store=store,
             )
         assert result["Technology"]["degraded_reason"] is None
-        assert not math.isnan(result["Technology"]["shf"])
+        assert result["Technology"]["shf"] == pytest.approx(_gaussian(1.0))
+        assert result["Energy"]["shf"] == pytest.approx(_gaussian(0.0))
         assert result["Healthcare"]["degraded_reason"] == "no_volume_observed"
         assert math.isnan(result["Healthcare"]["shf"])
 
@@ -260,8 +323,25 @@ class TestFailureResilience:
             result = compute_spec_sector_heat(
                 ["Technology"], ticker_sector_map={"AAPL": "Technology"}, historical_store=store
             )
-        assert result["Technology"]["degraded_reason"] == "no_volume_observed"
+        assert result["Technology"]["degraded_reason"] == "read_failed"
         assert math.isnan(result["Technology"]["shf"])
+
+    def test_store_exception_is_logged_and_not_reported_as_no_volume(self, caplog):
+        """A DB error used to come back as no_volume_observed for every
+        sector, with nothing logged (bug sweep 2026-11, P15c)."""
+        import logging
+
+        store = _FakeStore()
+        store.get_sentiment_daily_by_source_class = MagicMock(side_effect=RuntimeError("db is locked"))
+        with patch("settings.settings.SECTOR_SELECTION_ENABLED", True), \
+                caplog.at_level(logging.WARNING, logger="data.sector_selection_heat"):
+            result = compute_spec_sector_heat(
+                ["Technology", "Healthcare"],
+                ticker_sector_map={"AAPL": "Technology", "JNJ": "Healthcare"},
+                historical_store=store,
+            )
+        assert {r["degraded_reason"] for r in result.values()} == {"read_failed"}
+        assert any("db is locked" in rec.getMessage() for rec in caplog.records)
 
 
 class TestEndToEndAgainstRealHistoricalStore:
@@ -287,11 +367,12 @@ class TestEndToEndAgainstRealHistoricalStore:
             self._doc(symbol="AAPL", source_name="gdelt", final_weighted_score=0.3),
             self._doc(symbol="AAPL", source_name="yahoo_rss", final_weighted_score=0.5),
             self._doc(symbol="MSFT", source_name="edgar", final_weighted_score=0.1),
+            self._doc(symbol="JNJ", source_name="gdelt", final_weighted_score=0.2),
         ])
         with patch("settings.settings.SECTOR_SELECTION_ENABLED", True):
             result = compute_spec_sector_heat(
-                ["Technology"],
-                ticker_sector_map={"AAPL": "Technology", "MSFT": "Technology"},
+                ["Technology", "Healthcare"],
+                ticker_sector_map={"AAPL": "Technology", "MSFT": "Technology", "JNJ": "Healthcare"},
                 as_of=datetime(2026, 7, 21, 20, 30, tzinfo=timezone.utc),  # post-close
                 historical_store=store,
             )

@@ -695,7 +695,7 @@ class TestDiagnostics:
         f = Settings.model_fields
         assert (f["HMM_CALIBRATION_TEMPERATURE"].default, f["HMM_CALIBRATION_SMOOTHING_SESSIONS"].default,
                 f["HMM_SIDEWAYS_RISK_WEIGHT"].default,
-                f["HMM_CALIBRATION_TRANSITION_FLOOR"].default) == (64.0, 1, 0.5, 0.03)
+                f["HMM_CALIBRATION_TRANSITION_FLOOR"].default) == (20.0, 1, 0.5, 0.03)
 
     def test_family_selection_uses_fifteen_trials(self):
         idx = pd.bdate_range("2020-01-01", periods=600)

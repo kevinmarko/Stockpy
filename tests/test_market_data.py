@@ -421,6 +421,59 @@ class TestYahooFundamentalsProvider:
         fake.Ticker = ticker_factory
         monkeypatch.setitem(sys.modules, "yfinance", fake)
 
+    def test_failed_spy_fetch_is_not_repeated_per_symbol(self, monkeypatch):
+        """Regression (bug_sweep_data_layer_2026_11): a failed SPY fetch left
+        no timestamp, so every following symbol re-downloaded SPY."""
+        from data.market_data import YahooFundamentalsProvider
+        calls = []
+
+        class _T:
+            def history(self, **kw):
+                calls.append(kw)
+                raise RuntimeError("yahoo down")
+
+        self._install_yf(monkeypatch, lambda symbol: _T())
+        provider = YahooFundamentalsProvider()
+        for _ in range(5):
+            assert provider._spy_returns() is None
+        assert len(calls) == 1
+        provider.clear_spy_cache()
+        provider._spy_returns()
+        assert len(calls) == 2
+
+    def test_concurrent_cold_spy_fetch_happens_once(self, monkeypatch):
+        import threading as _threading
+        import numpy as np
+        from data.market_data import YahooFundamentalsProvider
+        calls = []
+        idx = pd.date_range("2024-01-01", periods=30, freq="B")
+
+        class _T:
+            def history(self, **kw):
+                calls.append(kw)
+                time.sleep(0.05)
+                return pd.DataFrame({"Close": np.linspace(400, 430, len(idx))}, index=idx)
+
+        self._install_yf(monkeypatch, lambda symbol: _T())
+        provider = YahooFundamentalsProvider()
+        barrier = _threading.Barrier(5)
+
+        results = []
+
+        def _w():
+            barrier.wait()
+            results.append(provider._spy_returns())
+
+        threads = [_threading.Thread(target=_w) for _ in range(5)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        assert len(calls) == 1
+        # Every waiter reads the one fetched series, not None.
+        assert len(results) == 5
+        assert all(r is not None and len(r) == len(idx) - 1 for r in results)
+
     def test_source_constant(self):
         from data.market_data import YahooFundamentalsProvider
         assert YahooFundamentalsProvider.SOURCE == "yahoo_computed"
@@ -844,6 +897,55 @@ class TestSingleton:
         with patch.multiple("settings.settings", MARKET_DATA_PROVIDER=None, FUNDAMENTALS_SOURCE="yahoo"):
             p2 = get_provider()
         assert p1 is not p2
+
+    @pytest.mark.parametrize(
+        "getter_name, reset_name, class_name",
+        [
+            ("get_provider", "reset_provider", "CompositeProvider"),
+            ("get_options_provider", "reset_options_provider", "CompositeOptionsProvider"),
+        ],
+    )
+    def test_concurrent_first_access_builds_one_instance(
+        self, monkeypatch, getter_name, reset_name, class_name
+    ):
+        """Regression (bug sweep 2026-11, data layer): ``get_bars_bulk`` runs
+        ``get_bars -> _resolve_provider(None) -> get_provider()`` on up to
+        ``DATA_FETCH_MAX_CONCURRENCY`` worker threads. With an unlocked
+        check-then-set, a cold process built one CompositeProvider per racing
+        thread and kept only the last, so every other thread's quote/bars/
+        fundamentals caches were thrown away. All threads must share one."""
+        import threading
+        import data.market_data as md
+
+        built = []
+
+        class _SlowProvider:
+            def __init__(self):
+                built.append(self)
+                time.sleep(0.05)  # widen the window between the check and the set
+
+        getattr(md, reset_name)()
+        monkeypatch.setattr(md, class_name, _SlowProvider)
+        getter = getattr(md, getter_name)
+        n = 8
+        barrier = threading.Barrier(n)
+        got = []
+
+        def _worker():
+            barrier.wait()
+            got.append(getter())
+
+        threads = [threading.Thread(target=_worker) for _ in range(n)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        try:
+            assert len(got) == n
+            assert len(built) == 1, f"{len(built)} instances built for {n} concurrent first calls"
+            assert all(p is got[0] for p in got)
+        finally:
+            getattr(md, reset_name)()
 
 
 # ---------------------------------------------------------------------------
@@ -2503,3 +2605,128 @@ class TestFMPBarsFrozenPrimary:
                 CompositeProvider().get_intraday_bars("ET", lookback_days=60)  # new cache key
         subs = [r for r in caplog.records if "serving the WHOLE" in r.getMessage()]
         assert [r.levelno for r in subs] == [logging.WARNING, logging.INFO]
+
+
+# ---------------------------------------------------------------------------
+# Data-layer sweep 2026-11 (docs/known_issues/data_sweep_quotes_and_fmp_feeds_2026_11.md)
+# ---------------------------------------------------------------------------
+
+_BAD_FMP_PRICES = [0, 0.0, -1.5, float("nan"), float("inf"), float("-inf"), "nan"]
+
+
+class TestFMPQuoteRejectsUnusablePrice:
+    """P3: a 0 / negative / non-finite FMP price is treated exactly like a
+    missing price -- never a Quote, so the composite falls back and caches
+    nothing (CONSTRAINT #4)."""
+
+    @pytest.mark.parametrize("bad", _BAD_FMP_PRICES)
+    def test_single_quote_with_unusable_price_raises(self, monkeypatch, bad):
+        from data.market_data import FMPProvider, MarketDataError
+
+        monkeypatch.setattr(
+            "data.fmp_client.quote",
+            lambda symbol: [{"symbol": "AAPL", "price": bad, "timestamp": 1700000000}],
+        )
+        with pytest.raises(MarketDataError):
+            FMPProvider(api_key="test-key-abc123").get_latest_quote("AAPL")
+
+    @pytest.mark.parametrize("bad", _BAD_FMP_PRICES)
+    def test_batch_row_with_unusable_price_is_absent(self, monkeypatch, bad):
+        from data.market_data import FMPProvider
+
+        monkeypatch.setattr(
+            "data.fmp_client.batch_quote",
+            lambda symbols: [
+                {"symbol": "AAPL", "price": bad, "timestamp": 1700000000},
+                {"symbol": "MSFT", "price": 300.5, "timestamp": 1700000000},
+            ],
+        )
+        out = FMPProvider(api_key="test-key-abc123").get_quotes_batch(["AAPL", "MSFT"])
+        assert "AAPL" not in out
+        assert out["MSFT"].price == pytest.approx(300.5)
+        assert math.isnan(out["MSFT"].bid) and math.isnan(out["MSFT"].ask)
+
+    def test_composite_falls_back_to_yfinance_and_does_not_cache_zero_price(self, monkeypatch):
+        from data.market_data import CompositeProvider, YFinanceProvider
+
+        monkeypatch.setattr(
+            "data.fmp_client.quote",
+            lambda symbol: [{"symbol": "AAPL", "price": 0, "timestamp": 1700000000}],
+        )
+        with patch.multiple(
+            "settings.settings",
+            MARKET_DATA_PROVIDER="fmp", FMP_API_KEY="test-key", FMP_FALLBACK_ENABLED=True,
+            FMP_QUOTES_ENABLED=True, FMP_BARS_ENABLED=True, FUNDAMENTALS_SOURCE="yahoo",
+        ):
+            cp = CompositeProvider()
+            yf_quote = _make_fake_quote("AAPL", "yfinance")
+            with patch.object(YFinanceProvider, "get_latest_quote", return_value=yf_quote):
+                out = cp.get_latest_quote("AAPL")
+        assert out is yf_quote
+        assert out.price == pytest.approx(100.0)
+
+
+class TestYFinanceQuoteTimestampIsTheBarTime:
+    """O1: a yfinance quote's ``timestamp`` is the real time of yfinance's
+    newest 1-minute bar, never the fetch time; ``None`` with a reason when no
+    bar time is available."""
+
+    @staticmethod
+    def _bars(ts_utc: str, close: float) -> pd.DataFrame:
+        idx = pd.DatetimeIndex([pd.Timestamp(ts_utc)]).tz_convert("America/New_York")
+        return pd.DataFrame({"Close": [close]}, index=idx)
+
+    def _quote(self, fast_info, history):
+        from data.market_data import YFinanceProvider
+
+        mock_ticker = MagicMock()
+        mock_ticker.fast_info = fast_info
+        if isinstance(history, Exception):
+            mock_ticker.history.side_effect = history
+        else:
+            mock_ticker.history.return_value = history
+        with patch("yfinance.Ticker", return_value=mock_ticker):
+            return YFinanceProvider().get_latest_quote("AAPL"), mock_ticker
+
+    def test_last_price_quote_carries_the_newest_bar_time(self):
+        q, ticker = self._quote(
+            _FakeFastInfo(last_price=150.0), self._bars("2026-11-20 20:59:00+00:00", 150.0)
+        )
+        assert q.price == 150.0
+        assert q.timestamp == datetime(2026, 11, 20, 20, 59, tzinfo=timezone.utc)
+        assert q.timestamp.utcoffset().total_seconds() == 0
+        assert q.timestamp_unavailable_reason is None
+        assert q.is_stale is True
+        assert ticker.history.call_count == 1  # at most one extra call
+
+    def test_no_bars_gives_none_timestamp_with_reason(self):
+        q, _ = self._quote(_FakeFastInfo(last_price=150.0), pd.DataFrame())
+        assert q.price == 150.0
+        assert q.timestamp is None
+        assert q.timestamp_unavailable_reason
+
+    def test_bar_fetch_failure_gives_none_timestamp_not_now(self):
+        q, _ = self._quote(_FakeFastInfo(last_price=150.0), RuntimeError("rate limit"))
+        assert q.price == 150.0
+        assert q.timestamp is None
+        assert q.timestamp_unavailable_reason
+
+    def test_previous_close_fallback_with_a_newer_bar_is_not_stamped_with_it(self):
+        """previous_close is yesterday's close; today's bar (a different
+        price) does not date it -- age unknown, never "now"."""
+        q, _ = self._quote(
+            _FakeFastInfo(last_price=None, previous_close=142.0),
+            self._bars("2026-11-20 15:00:00+00:00", 145.0),
+        )
+        assert q.price == 142.0
+        assert q.timestamp is None
+        assert "previous_close" in (q.timestamp_unavailable_reason or "")
+
+    def test_previous_close_fallback_matching_the_newest_bar_uses_its_time(self):
+        q, _ = self._quote(
+            _FakeFastInfo(last_price=None, previous_close=142.0),
+            self._bars("2026-11-19 20:59:00+00:00", 142.0),
+        )
+        assert q.price == 142.0
+        assert q.timestamp == datetime(2026, 11, 19, 20, 59, tzinfo=timezone.utc)
+        assert q.timestamp_unavailable_reason is None

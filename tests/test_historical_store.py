@@ -995,6 +995,46 @@ class TestGetFundamentalsRaw:
         result = store.get_fundamentals_raw("FAIL", provider=provider)
         assert result == {}
 
+    def test_empty_provider_response_does_not_shadow_older_row(self, tmp_path):
+        """Regression (bug sweep 2026-11, data layer, F2): a stale row forced a
+        live fetch, the provider answered {} (a transient Yahoo/FMP failure),
+        and get_fundamentals_raw upserted it as today's row with all-NULL
+        columns and raw_json '{}'. That row shadowed the older real one:
+        for max_age_days both readers served it as a fresh cache hit
+        (get_fundamentals_raw -> {}, get_fundamentals -> pe_ratio NaN) and
+        never retried the provider. get_fundamentals() already refused to
+        cache an empty response; get_fundamentals_raw must do the same."""
+        import sqlite3 as _sqlite3
+
+        db = str(tmp_path / "fund.db")
+        store = HistoricalStore(db_path=db)
+        five_days_ago = (datetime.now(timezone.utc) - timedelta(days=5)).strftime("%Y-%m-%d")
+        with _sqlite3.connect(db) as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO fundamentals_history
+                    (symbol, as_of, pe_ratio, raw_json, source, fetched_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                ("XOM", five_days_ago, 20.0, '{"trailingPE": 20.0}',
+                 "yfinance", datetime.now(timezone.utc).isoformat()),
+            )
+            conn.commit()
+        provider = _make_mock_provider(raw={})
+
+        assert store.get_fundamentals_raw("XOM", max_age_days=1, provider=provider) == {}
+
+        # Nothing new was written: the older real row is still the latest one.
+        with _sqlite3.connect(db) as conn:
+            rows = conn.execute(
+                "SELECT as_of, pe_ratio FROM fundamentals_history WHERE symbol='XOM'"
+            ).fetchall()
+        assert rows == [(five_days_ago, 20.0)]
+
+        # The next call retries the provider instead of serving a cached {}.
+        store.get_fundamentals_raw("XOM", max_age_days=1, provider=provider)
+        assert provider.get_fundamentals.call_count == 2
+
     def test_missing_raw_json_falls_through_to_live_fetch(self, tmp_path):
         """A fresh row whose raw_json is NULL (e.g. written by an older code
         path) must fall through to a live fetch rather than returning {}."""
@@ -1199,6 +1239,96 @@ class TestMacroHistory:
 
         # DataEngine must NOT be called on the second call
         de_second.fetch_macro_history.assert_not_called()
+
+    def test_readonly_store_never_tops_up(self, tmp_path):
+        """Regression (bug sweep 2026-11, data layer, F3): a read-only store
+        (the Data API's GET /data/macro/history) ran DataEngine.fetch_macro_history()
+        -- every configured FRED series, full history -- whenever the requested
+        series was stale OR had no rows at all (any unknown ?series=), on every
+        request. The upsert can never write on a read-only engine and the re-read
+        returns the same cache, so each fetch was discarded. Read-only reads must
+        serve the cache without touching FRED, and serve exactly what is cached."""
+        import sqlite3 as _sqlite3
+
+        db = str(tmp_path / "macro.db")
+        macro_df = _make_macro_df(30)
+        HistoricalStore(db_path=db).get_macro("VIXCLS", data_engine=_make_mock_data_engine(macro_df))
+        # Age the cache past MACRO_REFRESH_HOURS so a write-mode store would top up.
+        stale = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+        with _sqlite3.connect(db) as conn:
+            conn.execute("UPDATE macro_history SET fetched_at=?", (stale,))
+            conn.commit()
+
+        ro = HistoricalStore(db_path=db, readonly=True)
+        de = _make_mock_data_engine(macro_df)
+        for _ in range(3):
+            assert ro.get_macro("NOTASERIES", data_engine=de).empty
+        vix = ro.get_macro("VIXCLS", data_engine=de)
+
+        de.fetch_macro_history.assert_not_called()
+        assert len(vix) == 30
+        assert vix.iloc[-1] == pytest.approx(macro_df["VIXCLS"].iloc[-1])
+
+    def test_macro_write_mode_empty_series_topup_is_bounded(self, tmp_path, monkeypatch):
+        """A write-mode store asked for a series FRED never returns (unknown
+        id, or an optional series FRED keeps failing) used to re-run
+        fetch_macro_history() -- every FRED series -- on EVERY call, because
+        "no rows" always meant "needs top-up". After one top-up that leaves the
+        series empty, later calls skip the top-up until MACRO_REFRESH_HOURS has
+        passed; a failed top-up (FRED down) is remembered the same way."""
+        from settings import settings as _s
+
+        monkeypatch.setattr(_s, "MACRO_REFRESH_HOURS", 12)
+        db = str(tmp_path / "macro.db")
+        store = HistoricalStore(db_path=db)
+        de = _make_mock_data_engine(_make_macro_df(30))
+        for _ in range(4):
+            assert store.get_macro("NOTASERIES", data_engine=de).empty
+        assert de.fetch_macro_history.call_count == 1
+
+        failing = MagicMock()
+        failing.fetch_macro_history.side_effect = RuntimeError("FRED down")
+        for _ in range(3):
+            assert store.get_macro("BAA10Y", data_engine=failing).empty
+        assert failing.fetch_macro_history.call_count == 1
+
+    def test_macro_empty_series_memory_expires_and_spares_real_series(
+        self, tmp_path, monkeypatch,
+    ):
+        """The "fetched, nothing for this id" memory lapses after
+        MACRO_REFRESH_HOURS, and never suppresses the normal stale-refresh of a
+        series that DOES have rows."""
+        import sqlite3 as _sqlite3
+        from settings import settings as _s
+
+        monkeypatch.setattr(_s, "MACRO_REFRESH_HOURS", 12)
+        db = str(tmp_path / "macro.db")
+        store = HistoricalStore(db_path=db)
+        de = _make_mock_data_engine(_make_macro_df(30))
+        assert store.get_macro("NOTASERIES", data_engine=de).empty
+        assert de.fetch_macro_history.call_count == 1
+
+        # VIXCLS has rows (written by the top-up above); age them past the
+        # window -> the normal stale-refresh still runs.
+        stale = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+        with _sqlite3.connect(db) as conn:
+            conn.execute("UPDATE macro_history SET fetched_at=?", (stale,))
+            conn.commit()
+        assert len(store.get_macro("VIXCLS", data_engine=de)) == 30
+        assert de.fetch_macro_history.call_count == 2
+
+        # Expire the memory: the empty series is tried again.
+        import time as _time
+        later = _time.monotonic() + 13 * 3600.0
+        monkeypatch.setattr(hs, "_monotonic_now", lambda: later)
+        assert store.get_macro("NOTASERIES", data_engine=de).empty
+        assert de.fetch_macro_history.call_count == 3
+
+        # MACRO_REFRESH_HOURS=0 means "always refetch": no suppression at all.
+        monkeypatch.setattr(_s, "MACRO_REFRESH_HOURS", 0)
+        assert store.get_macro("NOTASERIES", data_engine=de).empty
+        assert store.get_macro("NOTASERIES", data_engine=de).empty
+        assert de.fetch_macro_history.call_count == 5
 
     def test_macro_total_failure_empty_series(self, tmp_path):
         """DB error + DataEngine error → empty Series, no raise (CONSTRAINT #6)."""

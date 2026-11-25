@@ -1,10 +1,10 @@
 # SNEQR never received its raw inputs in the live pipeline (2026-11)
 
-**Status:** Fixed (merged to `main` 2026-11-20 as #1221, follow-up #1230) behind an opt-in
-flag, `settings.SNEQR_LIVE_QUALITY_FACTS_ENABLED`, which **ships OFF**. With the flag
-off the live pipeline behaves exactly as before. Turning it on is the operator's call
-(it changes scores; approved as a new flag under the feature freeze). **The operator
-turned it on in the live deployment on 2026-11-20.**
+**Status:** Fixed (merged to `main` 2026-11-20 as #1221, follow-up #1230) behind
+`settings.SNEQR_LIVE_QUALITY_FACTS_ENABLED`. It first shipped off; **the operator turned it
+on in the live deployment on 2026-11-20, and its code default became `True` on 2026-11-21**
+(default-on policy; pinned by `tests/test_sneqr_live_quality_facts.py::test_flag_defaults_on`).
+The "ships OFF" / "flag ships off" wording in the sections below is the history as written at the time.
 
 ## Symptom
 
@@ -32,7 +32,7 @@ The warning text was also stale: an upstream computation existed, just not live.
 
 ## Fix
 
-- New setting `SNEQR_LIVE_QUALITY_FACTS_ENABLED: bool = False` (GUI-writable via
+- New setting `SNEQR_LIVE_QUALITY_FACTS_ENABLED: bool = False` (default flipped to `True` on 2026-11-21) (GUI-writable via
   `shared/env_io.py::ALLOWED_KEYS`; not a `DANGEROUS_KEYS` member, matching the other
   signal-input switches `SIGNAL_WEIGHTS`, `DISABLED_SIGNAL_MODULES`, `FINBERT_ENABLED`).
 - `data/sneqr_quality_facts.py`: the per-filed-date body was extracted, unchanged, into
@@ -69,7 +69,7 @@ failure isolation, time budget, end to end into `pre_compute`), plus the extende
 
 ## Not done / open
 
-- The flag ships off. ~~The deployability gate was not re-run here~~ **Re-run
+- ~~The flag ships off.~~ On by default since 2026-11-21. ~~The deployability gate was not re-run here~~ **Re-run
   2026-11-20:** still `deployable=True` on the twelve-month inputs (Sharpe 0.884, PBO
   0.000, DSR 1.000, MaxDD 23.0%, price coverage 100/100). Only 62 of the 100 backtest
   tickers ever have both ratios; most banks and utilities never report gross profit, so

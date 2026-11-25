@@ -545,10 +545,10 @@ def get_macro_history(
     from ``HistoricalStore``'s ``macro_history`` cache — distinct from
     ``GET /data/macro`` above, which is a current-snapshot SCALAR dict only.
 
-    Reads the local cache; ``get_macro()``'s own top-up logic still applies
-    (refreshes from FRED if stale and a key is configured) but never raises
-    on a missing key or an unwritable read-only connection — both degrade to
-    whatever's already cached (CONSTRAINT #6). A gap day (FRED didn't
+    Reads the local cache only: on this read-only store ``get_macro()`` skips
+    its FRED top-up (it could never persist it), so freshness comes from the
+    daemon's write-mode store. An unknown series is an empty list, never an
+    error (CONSTRAINT #6). A gap day (FRED didn't
     publish, e.g. a market holiday) is a real ``null``, never a fabricated
     carry-forward value.
     """
@@ -816,6 +816,22 @@ def update_universe(watchlist: List[str] = Body(...)) -> Dict[str, Any]:
     except Exception as exc:
         logger.warning("data_api: universe write failed: %s", exc)
         raise HTTPException(status_code=400, detail=f"Could not update universe: {redact_line(str(exc))}")
+    # A stored runtime-flags override of DEFAULT_TICKERS beats .env, so it is
+    # rewritten too or the old list silently stays in force (CLAUDE.md
+    # "Runtime flags store"). Best-effort: the .env write above stands.
+    try:
+        from runtime_flags_writer import sync_override_after_env_write
+
+        synced = sync_override_after_env_write(
+            "DEFAULT_TICKERS", symbols, actor="data_api:universe",
+        )
+        if synced is not None and not synced.ok:
+            logger.warning(
+                "data_api: universe written to .env, but the stored runtime-flags "
+                "override could not be updated (%s).", synced.reason,
+            )
+    except Exception as exc:  # noqa: BLE001 - store sync failure is non-fatal
+        logger.warning("data_api: universe store-override sync failed: %s", type(exc).__name__)
     return {"status": "updated", "symbols": symbols}
 
 
@@ -1102,7 +1118,9 @@ def explain_ticker(symbol: str) -> Dict[str, Any]:
 
         reasons: List[str] = []
         if is_held:
-            qty_str = f"{qty:.1f}" if qty is not None else "0.0"
+            # None = a held position whose share count is unknown (NaN in the
+            # SymbolStatus), never shown as a fabricated "0.0 shares".
+            qty_str = f"{qty:.1f}" if qty is not None else "unknown"
             cost_str = f"${avg_cost:.2f}" if avg_cost is not None else "N/A"
             reasons.append(f"Held in portfolio ({qty_str} shares @ {cost_str})")
         for w in watchlists_list:

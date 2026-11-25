@@ -166,13 +166,77 @@ class _WorkerFunctionRef:
 _FIT_PREDICT_CNN_LSTM = _WorkerFunctionRef("fit_predict_cnn_lstm")
 _LOAD_PREDICT_CNN_LSTM = _WorkerFunctionRef("load_predict_cnn_lstm")
 
-# Import libraries with robust fallback flags
+# Prophet is imported lazily (2026-11). ``from prophet import Prophet`` pulls in
+# cmdstanpy and cost ~0.6 s in every process that imports this module (each
+# pytest-xdist worker, the MCP server, scripts), most of which never fit a
+# Prophet model. PROPHET_AVAILABLE says whether it is installed, without
+# importing it; the class is imported on first use by ``_prophet_class()`` and
+# bound as the module global ``Prophet``, which is also what a plain
+# ``forecasting_engine.Prophet`` attribute access resolves to (module
+# ``__getattr__`` below). The fit site must keep looking the class up through
+# that module global, never a function-local ``from prophet import Prophet``:
+# tests patch ``forecasting_engine.Prophet`` with a fake, and a local import
+# would shadow the patch. A present-but-broken install (find_spec succeeds, the
+# import raises) is reported once at WARNING and every Prophet forecast is
+# then the same NaN triple as an uninstalled one (CONSTRAINT #4 / #6).
 try:
-    from prophet import Prophet  # type: ignore
-    PROPHET_AVAILABLE = True
-except ImportError:
+    PROPHET_AVAILABLE = importlib.util.find_spec("prophet") is not None
+except (ImportError, ValueError):
     PROPHET_AVAILABLE = False
+if not PROPHET_AVAILABLE:
     logger.debug("prophet library not available. Prophet forecasting will fall back.")
+
+_PROPHET_IMPORT_LOCK = threading.Lock()
+# The exception the lazy prophet import raised, or None while it has not
+# failed. Set once; later calls then skip the import (and the warning).
+_PROPHET_IMPORT_ERROR: Optional[BaseException] = None
+
+
+def _prophet_class() -> Optional[type]:
+    """The ``prophet.Prophet`` class, imported on first use; None when unusable.
+
+    Returns the module global ``Prophet`` when it is already bound (an earlier
+    import, or a test's patched fake), else imports prophet and binds it.
+    Returns None without trying when prophet is not installed, and None when
+    the import failed (logged once at WARNING, then cached): the caller turns
+    None into the NaN triple, never into a forecast.
+    """
+    global _PROPHET_IMPORT_ERROR
+    cls = globals().get("Prophet")
+    if cls is not None:
+        return cls
+    if not PROPHET_AVAILABLE or _PROPHET_IMPORT_ERROR is not None:
+        return None
+    with _PROPHET_IMPORT_LOCK:
+        cls = globals().get("Prophet")
+        if cls is not None:
+            return cls
+        if _PROPHET_IMPORT_ERROR is not None:
+            return None
+        try:
+            from prophet import Prophet as _imported  # type: ignore
+        except Exception as exc:  # noqa: BLE001 - broken install -> Prophet excluded (NaN), never a crash
+            _PROPHET_IMPORT_ERROR = exc
+            logger.warning(
+                "prophet is installed but failed to import (%s: %s). Prophet forecasts "
+                "are excluded (NaN) for the rest of this process.",
+                type(exc).__name__, exc,
+            )
+            return None
+        globals()["Prophet"] = _imported
+        return _imported
+
+
+def __getattr__(name: str) -> Any:
+    """Module attribute fallback (PEP 562), only for the lazily imported ``Prophet``."""
+    if name == "Prophet":
+        cls = _prophet_class()
+        if cls is not None:
+            return cls
+        raise AttributeError(
+            f"module {__name__!r} has no attribute 'Prophet' (prophet is not installed or failed to import)"
+        ) from _PROPHET_IMPORT_ERROR
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # Per-sector primary-forecast config: ``days`` (the Target_Days horizon for
 # ARIMA / MC_Target / MC_Lower / MC_Upper) and ``model`` (the preferred model
@@ -226,6 +290,25 @@ BLEND_REQUIRES_GATE_ADMISSION = frozenset({MODEL_CNN_LSTM})
 # F2 clamp (realized_daily_log_sigma). Same order as the 20-day window the
 # GARCH estimator itself falls back to.
 REALIZED_SIGMA_MIN_RETURNS = 20
+
+# Monte Carlo band fixes (2026-11-25, see
+# docs/known_issues/forecast_mc_band_undercoverage_2026_11.md). Both ship on;
+# set False (e.g. monkeypatch in a test, or edit here) to get the previous
+# behavior back byte-for-byte.
+#
+# MC_DIVIDEND_DRIFT_ENABLED: the price history is dividend-ADJUSTED (FMP
+# "dividend-adjusted" bars, a total-return series), so the drift Monte Carlo
+# measures includes the dividend, while the forecast and the ledger's outcome
+# are the PRICE on the due date, which drops by every dividend paid in between.
+# With this on the drift is lowered by the dividend yield (dashboard column
+# ``Div Yield``), turning the total-return forecast into a price forecast.
+MC_DIVIDEND_DRIFT_ENABLED = True
+# MC_BAND_CALIBRATION_ENABLED: widen each symbol's Monte Carlo band by the
+# factor ForecastTracker.mc_band_calibration measures from that symbol's own
+# past misses (needs a tracker; never narrows the band).
+MC_BAND_CALIBRATION_ENABLED = True
+# A reported yield at or above this is treated as bad data, not a dividend.
+MC_DIVIDEND_YIELD_MAX = 1.0
 
 
 def realized_daily_log_sigma(
@@ -629,7 +712,38 @@ class ForecastingEngine:
             return 0.0
         return mu_f * (1.0 - 1.0 / t2)
 
-    def run_monte_carlo(self, start_price: float, mu: float, sigma: float, days_forward: int, simulations: int = 4000, seed: Optional[int] = None, return_median: bool = False):
+    @staticmethod
+    def dividend_daily_log_drift(annual_yield: Any) -> Optional[float]:
+        """Daily log-price drift a dividend yield removes from a total-return
+        drift: ``ln(1 + y) / 252``.
+
+        A stock paying a fraction ``y`` of its price per year in dividends
+        drops by about that much in price (each ex-dividend date lowers the
+        price by the dividend), so on a dividend-adjusted (total-return)
+        history ``price log-drift = total-return log-drift - ln(1 + y)``
+        (continuous-yield approximation; ``ln(1.2) / 252 = 0.072%`` a day for a
+        20% yielder, about 2.2% over 30 trading days).
+
+        ``y`` is the fraction the rest of the platform uses
+        (``FundamentalDataDTO.dividend_yield``; 0.05 = 5%). Returns ``0.0``
+        for ``y == 0`` (a measured non-payer) and ``None`` -- "unknown",
+        leave the drift as it is -- for a missing, non-numeric, non-finite,
+        negative or implausible (``>= MC_DIVIDEND_YIELD_MAX``) value. Never a
+        made-up yield (CONSTRAINT #4). Never raises.
+        """
+        try:
+            if annual_yield is None or isinstance(annual_yield, bool):
+                return None
+            y = float(annual_yield)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(y) or y < 0.0 or y >= MC_DIVIDEND_YIELD_MAX:
+            return None
+        if y == 0.0:
+            return 0.0
+        return math.log1p(y) / 252.0
+
+    def run_monte_carlo(self, start_price: float, mu: float, sigma: float, days_forward: int, simulations: int = 4000, seed: Optional[int] = None, return_median: bool = False, band_scale: float = 1.0):
         """
         Runs Geometric Brownian Motion simulations.
 
@@ -655,6 +769,14 @@ class ForecastingEngine:
         (F1). ``E[S_T] = S_0 * exp((mu + 0.5*sigma^2)*T)``, which is a
         consequence of this formula (lognormal mean), not something to
         subtract out of the simulated path.
+
+        ``band_scale`` (default 1.0 = unchanged) widens the published p5/p95
+        band in log space around the simulated MEDIAN:
+        ``p = median * (p_raw / median) ** band_scale``. The mean and the
+        median themselves are untouched, so the Monte Carlo point forecast
+        and the blend do not move. It is the calibration factor
+        ``ForecastTracker.mc_band_calibration`` measures (2026-11-25); a
+        non-finite or non-positive value is ignored (treated as 1.0).
         """
         nan_triplet = (float('nan'),) * (4 if return_median else 3)
         try:
@@ -707,13 +829,19 @@ class ForecastingEngine:
             total_log_return = (daily_drift * days_forward) + np.sum(daily_diffusion, axis=1)
             terminal_prices  = start_price * np.exp(total_log_return)
 
-            stats = (
-                float(np.mean(terminal_prices)),
-                float(np.percentile(terminal_prices, 5)),
-                float(np.percentile(terminal_prices, 95)),
-            )
+            median = float(np.median(terminal_prices))
+            p5 = float(np.percentile(terminal_prices, 5))
+            p95 = float(np.percentile(terminal_prices, 95))
+            try:
+                k = float(band_scale)
+            except (TypeError, ValueError):
+                k = 1.0
+            if math.isfinite(k) and k > 0 and k != 1.0 and median > 0 and p5 > 0 and p95 > 0:
+                p5 = median * float(np.exp(k * np.log(p5 / median)))
+                p95 = median * float(np.exp(k * np.log(p95 / median)))
+            stats = (float(np.mean(terminal_prices)), p5, p95)
             if return_median:
-                return stats + (float(np.median(terminal_prices)),)
+                return stats + (median,)
             return stats
         except Exception as e:
             # NaN, not start_price x3: a flat 0% "forecast" here would be
@@ -937,6 +1065,15 @@ class ForecastingEngine:
                     model = None
 
             if model is None:
+                # Resolved through the module global (lazy import above); a
+                # broken install yields None -> the NaN triple, never a value.
+                # It runs BEFORE the setLevel below: importing prophet sets its
+                # own logger to INFO, which would undo the silencing on the
+                # first fit of the process.
+                prophet_cls = _prophet_class()
+                if prophet_cls is None:
+                    return nan_triplet
+
                 # Silence Prophet logger
                 logging.getLogger('prophet').setLevel(logging.ERROR)
 
@@ -948,7 +1085,7 @@ class ForecastingEngine:
                 # Ensure ds is timezone-naive
                 df_prophet['ds'] = pd.to_datetime(df_prophet['ds']).dt.tz_localize(None)
 
-                model = Prophet(daily_seasonality=False, weekly_seasonality=True, yearly_seasonality=False)
+                model = prophet_cls(daily_seasonality=False, weekly_seasonality=True, yearly_seasonality=False)
                 with _quiet_fit_warnings():
                     model.fit(df_prophet)
 
@@ -1867,7 +2004,7 @@ class ForecastingEngine:
         # original static return value.
         prophet_price = model_forecasts.get("prophet", 0.0)
         if prophet_price > 0:
-            w = float(getattr(_settings, "FORECAST_PROPHET_WEIGHT", 0.25))
+            w = float(getattr(_settings, "FORECAST_PROPHET_WEIGHT", 0.0))
             w = min(max(w, 0.0), 1.0)
             base = base * (1.0 - w) + prophet_price * w
             if w >= 1.0:
@@ -2127,6 +2264,19 @@ class ForecastingEngine:
                 sigma = float('nan')
                 close_prices = np.array([])
 
+            # Monte Carlo drift as a PRICE drift (2026-11-25): the history is
+            # dividend-adjusted (total return), so its drift includes the
+            # dividend, but the forecast and its scored outcome are the price,
+            # which drops on every ex-dividend date. Subtract the dividend
+            # yield (dashboard column "Div Yield", FundamentalDataDTO's
+            # fraction). An unknown yield leaves the drift unchanged. mu itself
+            # feeds nothing else, so only Monte Carlo moves.
+            mu_mc = mu
+            if MC_DIVIDEND_DRIFT_ENABLED and math.isfinite(mu):
+                div_drift = self.dividend_daily_log_drift(row.get('Div Yield'))
+                if div_drift is not None:
+                    mu_mc = mu - div_drift
+
             # 2. Multi-Horizon Forecasts (horizons defined up front so the
             # per-horizon GARCH sigma below can be computed for every horizon
             # -- including target_days -- in a single pass).
@@ -2303,6 +2453,30 @@ class ForecastingEngine:
                     logger.debug("ForecastTracker.naive_gate_stats skipped for %s: %s", symbol, _exc)
                     gate_stats = {"by_horizon": {}, "reason": "error"}
 
+            # Monte Carlo band calibration (2026-11-25): one read per symbol
+            # for every horizon, of outcomes that matured before today's
+            # US/Eastern day (no lookahead). 1.0 = the model's own band.
+            band_scale_by_h: Dict[int, float] = {}
+            if MC_BAND_CALIBRATION_ENABLED and self._tracker is not None:
+                try:
+                    with self._phase("tracker_read"):
+                        _cal = self._tracker.mc_band_calibration(
+                            symbol, needed_horizons, as_of=now_utc,
+                        )
+                    for _h, _info in (_cal.get("by_horizon") or {}).items():
+                        _k = float(_info.get("scale", 1.0))
+                        if math.isfinite(_k) and _k > 0:
+                            band_scale_by_h[int(_h)] = _k
+                except Exception as _exc:
+                    logger.debug("ForecastTracker.mc_band_calibration skipped for %s: %s", symbol, _exc)
+                    band_scale_by_h = {}
+
+            def _mc_band_kwargs(horizon: int) -> Dict[str, float]:
+                # Passed only when it changes something, so a stubbed
+                # run_monte_carlo without the keyword keeps working.
+                k = band_scale_by_h.get(int(horizon), 1.0)
+                return {"band_scale": k} if k != 1.0 else {}
+
             for h in horizons:
                 a_res = 0.0
                 h_res = 0.0
@@ -2316,7 +2490,8 @@ class ForecastingEngine:
 
                 with self._phase("monte_carlo"):
                     _mc = self.run_monte_carlo(
-                        current_price, mu, mc_sigma_by_horizon[h], days_forward=h, return_median=True,
+                        current_price, mu_mc, mc_sigma_by_horizon[h], days_forward=h, return_median=True,
+                        **_mc_band_kwargs(h),
                     )
                 m_res, mc_lo, mc_hi = _mc[0], _mc[1], _mc[2]
                 # The median (4th element) feeds only the measurement-only
@@ -2500,6 +2675,8 @@ class ForecastingEngine:
                             record_kwargs["gate_meta"] = gate_meta
                         if blend_meta is not None:
                             record_kwargs["blend_meta"] = blend_meta
+                        if "monte_carlo" in recordable_forecasts and _mc_band_kwargs(h):
+                            record_kwargs["model_band_scales"] = {"monte_carlo": band_scale_by_h[h]}
                         with self._phase("tracker_write"):
                             self._tracker.record_forecasts(
                                 symbol, h, recordable_forecasts, now_utc,
@@ -2579,7 +2756,8 @@ class ForecastingEngine:
                         t_raw["arima"] = t_arima
                 with self._phase("monte_carlo"):
                     t_mc, t_lo, t_hi = self.run_monte_carlo(
-                        current_price, mu, mc_sigma_by_horizon[target_days], days_forward=target_days,
+                        current_price, mu_mc, mc_sigma_by_horizon[target_days], days_forward=target_days,
+                        **_mc_band_kwargs(target_days),
                     )
                 if t_mc > 0:
                     t_raw["monte_carlo"] = t_mc

@@ -518,7 +518,7 @@ check: a non-pass withholds every `main_pipeline` BUY that cycle (telemetry
 WARNING "Validation owner: main_pipeline BUYs withheld this cycle -- …");
 exits, ATR stops and RISK REDUCE always run (`minimum_validation` never blocks
 a SELL). Turning it on while the live variant fails stops new paper entries —
-and so the feature-freeze trade count — until the config or the result
+and so the paper track-record count — until the config or the result
 changes. Turn it on/off from the Feature Flags screen (typed confirmation);
 rollback is setting it back to `false` (takes effect next cycle). It ships off
 as an operator-approved exception to the features-ship-on policy. Since #1249
@@ -1010,7 +1010,7 @@ crosses the 0.85 floor. Two traps seen on 2026-10-11/12:
 Also keep the Mac awake at 08:45 ET on weekdays: `daily-advisory` and the daemon both stop while it
 sleeps (missed 2026-10-08 and 10-09).
 
-### 3.16 Feature-freeze progress and trade quality (step 7)
+### 3.16 Paper track record and trade quality
 
 ```bash
 python scripts/feature_freeze_status.py            # text report
@@ -1018,10 +1018,13 @@ python scripts/feature_freeze_status.py --json     # machine output, adds a "qua
 python scripts/feature_freeze_status.py --live-quotes   # opt in: mark open positions from live quotes (network)
 ```
 
-The same numbers are on the webapp's **Today** screen (`/`, Freeze progress tile), served by the read-only `GET /readiness`, which calls this script's `collect_status()`. The CLI stays canonical; the tile shows "unavailable — <reason>" rather than a count when the paper DB cannot be read.
+The step-7 feature freeze is over (ended 2026-11-24 at 31 closed trades; minimum 30). The script keeps its
+name and now reports the paper track record: closed `main_pipeline` paper trades toward the target of 50.
 
-**The gate is unchanged:** exit 0 once `closed_pipeline_trades >= --min` (default 30), exit 2 while
-frozen. Only `paper_closed_trades` rows with `strategy_id == "main_pipeline"` count.
+The same numbers are on the webapp's **Today** screen (`/`, Paper track record tile), served by the read-only `GET /readiness`, which calls this script's `collect_status()`. The CLI stays canonical; the tile shows "unavailable — <reason>" rather than a count when the paper DB cannot be read.
+
+**Exit codes:** 0 once `closed_pipeline_trades >= --min` (default 30, the freeze's old minimum), 2 below
+it. With the freeze over the code is informational; nothing gates on it. Only `paper_closed_trades` rows with `strategy_id == "main_pipeline"` count.
 
 The extra "Trade quality" section is informational and read-only (the DB is opened `mode=ro`; no
 writes; no network by default). It exists because the closed-trade count can be reached by quick
@@ -1063,7 +1066,7 @@ pre-computed context as the paper pipeline (it lost up to 50 points of signal we
 missing technical input scores 0 instead of a bearish reading, a symbol with fewer than 2 of its 4
 core technical inputs measured is held at "HOLD (insufficient data)" (score 50: no entry, no
 data-driven exit), missing fundamentals are "unknown" instead of Graham −5, and portfolio heat is
-measured on the real paper book. **The freeze count is unchanged** (same `main_pipeline` rows, same
+measured on the real paper book. **The track-record count is unchanged** (same `main_pipeline` rows, same
 `EXCLUDED_TRADES`), but trades opened before and after 2026-11-17 come from different scoring
 models: when judging outcomes, split the closed trades by entry date at the cutover (e.g.
 `python -m observability.trade_postmortem --json` and compare `entry_ts` before/after
@@ -1322,7 +1325,7 @@ The script never overwrites a row the daemon already wrote.
 2. `dynamic_signal_weights.status` has been `ok` for the last few cycles, and the `reasons` read
    sensibly.
 3. Expect lower scores. There is no rescaling, so downweighted modules pull every score toward 50
-   and fewer names reach BUY. The feature-freeze trade count will then grow more slowly.
+   and fewer names reach BUY. The paper track-record count will then grow more slowly.
 
 **Flip:** set `DYNAMIC_SIGNAL_WEIGHTS_MODE=on` through the settings editor (typed confirmation) or the
 runtime flags store. The daemon re-reads the store each wake when `RUNTIME_FLAGS_REFRESH_ENABLED`;
@@ -1384,6 +1387,61 @@ python scripts/rule_study_promotion.py --rollback <id>   # undo one applied chan
   combined with, and the rollback command. After an applied or rolled-back change, add a row to
   the adoption ledger in `docs/experiments/README.md`.
 - The CLI exits 2 when any study is `refused`, `failed` or `expired` on that run.
+
+### 3.22 Extended-hours paper trading (pre-market and after-hours)
+
+Paper only, always on since 2026-11-25 (no switch: turning it off means reverting the PR).
+main_pipeline, every paper sleeve and the rule-study shadow ledger trade/evaluate in the
+pre-market (04:00–09:30 ET) and after-hours (16:00–20:00 ET; 13:00–17:00 on NYSE half days)
+sessions on NYSE trading days. Overnight, weekends and holidays stay closed. The Robinhood
+queue, the agentic agents and every real-money path are unchanged (regular hours only).
+
+**How it shows up**
+
+- Daemon log, each extended cycle: `fmp_paper: pre-market paper session: LIMIT orders at the
+  real bid/ask.`, `Extended-hours (pre) quotes: a/b held bids, c/d BUY-candidate asks usable (n
+  held names retried after a failed fetch; book ...)` and, after each paper step,
+  `Extended-hours quote book after <step>: {fetches, refetches, symbols, reasons}`. All the
+  cycle's prefetches share one budget, `PAPER_EXT_CYCLE_QUOTE_BUDGET_SECONDS` (240 s).
+- Orders: `paper_orders.order_kind` is `ext_pre` / `ext_post`; every extended order is a LIMIT
+  (BUY limit = ask × (1 + `PAPER_EXT_LIMIT_BUFFER_BPS`), SELL limit = bid × (1 − buffer)) and
+  fills at the live ask/bid, never at the stale `/quote` close. Costs keep commission/SEC/TAF
+  but no modelled spread or slippage (the bid/ask already paid it).
+- Positions: the entry snapshot's `key_indicators_json` has `session` (`pre`/`post`/`regular`)
+  and, for extended fills, `ext_quote` (bid, ask, sizes, quote time, age, spread, limit, fill
+  side); a closed trade's `exit_context_json` has `exit_session` and `ext_quote`. Rows without a
+  session key are from before 2026-11-25 (or a manual / MCP fill).
+- Entry-decision log (`entry_decisions`): new `session` column; in pre/post `decision_price` is
+  the ask (`price_source` `ext_ask`), set only for a name whose ask the book served; a BUY that
+  was never priced (all BUYs withheld, no usable ask) has no decision price.
+- These fills count toward the 50-trade track record and Kelly like regular fills.
+- Position marks (equity, heat, daily loss) still use `/quote` outside regular hours, i.e. the
+  prior close: a pre-market gap shows in the marks only at the open. Stops and exits use the bid.
+
+**Reading the ext reasons** (`execution/extended_quotes.py`; entry-decision `reason`, sleeve
+order `error`, rule-arm `skips`, shadow `ext_unpriced`)
+
+| Reason | Meaning | Action |
+|---|---|---|
+| `ext_spread_too_wide` | spread > `PAPER_EXT_MAX_SPREAD_BPS` (75) | normal for thin names |
+| `ext_stale_quote` | quote older than `PAPER_EXT_MAX_QUOTE_AGE_SECONDS` (300 s) or printed before the session opened | normal for quiet names |
+| `ext_no_quote` | no quote, or a zero bid/ask size | normal pre-market |
+| `ext_bad_quote` | crossed / non-positive / malformed quote | check one by hand if it repeats |
+| `ext_not_marketable` | the touch moved past the order's limit between quote and fill | retried next cycle |
+| `ext_fetch_failed` / `ext_fmp_unavailable` | FMP did not serve the quote (error, timeout, no key, cooldown) | vendor outage if many: two or more in one cycle block the S3 arm-only entries (`live:ext_quote_outage`) |
+| `ext_prefetch_deadline` / `ext_not_fetched` | the cycle's prefetch budget ran out before this symbol | many of these: FMP is slow; check the FMP throttle |
+| `ext_get_timeout` | a single quote read waited past its cap (fill read 30 s, fresh exit price 20 s); the fetch still finishes in the background | retried next cycle; many of these: FMP is slow |
+| `ext_session_ended` | the session changed between the decision and the order (e.g. a sleeve still running at 16:00 / 20:00) | none: the order is not sent; blocks that cycle's S3 arm-only entries |
+
+A BUY with one of these is skipped (logged); an exit or stop with no usable bid is not sent
+and is retried next cycle (`Extended-hours (post) exits not sent this cycle (no usable bid)`).
+Exits are re-priced off a fresh bid right before submission with the wider
+`PAPER_EXT_EXIT_LIMIT_BUFFER_BPS` (50 bps); an exit the bid still fell through is logged as
+`Extended-hours (pre) exits rejected as not marketable this cycle: SYM=n` — if one name repeats
+every cycle in a fast gap, raise the exit buffer (paper only) or wait for the open.
+The daily-loss limit's start-of-day equity is now taken at the day's first tradable cycle
+(usually 04:00 ET pre-market), so it includes the overnight gap.
+Expect, from the 2026-11-25 sample, about half the names to be unquotable pre-market.
 
 ---
 
@@ -1496,9 +1554,37 @@ no marker filter (network and slow tests included), the local replacement for th
 tests the checkout it is installed from exactly as it is (no fetch, pull or checkout), so install it
 from the checkout that tracks `main`. 22:30 is after the close and after the daemon's 04:00–20:00 ET
 window, and the run (3 h timeout at most) ends before the Sunday 02:00 `weekly-edgar` job.
+Since 2026-11-25 this run is part of the pre-merge gate (CLAUDE.md, "Verification is mandatory"):
+PRs merge on targeted tests plus `--profile quick`, and this nightly run is where the full suite
+catches what those miss, so it must be installed on the Mac that tracks `main`, and a red run is
+fixed before more runtime PRs merge.
 Like every `local_ci.py` run, its pytest suite takes the machine-wide suite lock
 (`<LOCAL_DATA_ROOT>/locks/local_ci_suite.lock`), so if a PR gate is still running at 22:30 the
 nightly run waits for it instead of running a second suite beside it.
+
+**Memory guard (2026-11-25).** The Mac mini has 16 GB, and on 2026-11-25 the Claude app crashed
+out of RAM while test suites, webapp builds, the daemon and several agent sessions ran at once
+(`docs/known_issues/mac_mini_ram_exhaustion_2026_11.md`). So the nightly run:
+
+- runs at most **2 xdist workers** (`NIGHTLY_CI_MAX_WORKERS`), and `--workers auto` everywhere now
+  keeps 3 GiB free for the rest of the machine before sizing workers;
+- **starts only when the Mac has room** (`--precheck-gib`): at least 5 GiB available
+  (`NIGHTLY_CI_MIN_FREE_GIB`), macOS memory pressure "normal", and no other test suite, vitest or
+  webapp build running (an agent's bare `pytest -n 3` counts, even though it skips the suite lock).
+  It looks again every minute for up to an hour (`NIGHTLY_CI_PRECHECK_WAIT_SECONDS`). If the Mac
+  never frees up, nothing runs and `last_status` reads `exit=deferred`; that is not a red run, but
+  a few deferred nights in a row mean the full suite is not being checked, so free the Mac up;
+- **stops itself** if free memory stays under 1 GiB or pressure turns "critical" mid-run (every
+  `local_ci.py` run does this, `--abort-below-gib`): the suite is killed and reported ERROR
+  "aborted to protect the machine". A red CI run is cheap; a Mac that starts killing apps is not.
+
+To change a threshold, add it to the installed plist's `EnvironmentVariables` (e.g.
+`NIGHTLY_CI_MAX_WORKERS`) and `launchctl unload` / `load` it again.
+
+Check the Mac's memory by hand (cheap, read-only): `memory_pressure | tail -1` (free percentage),
+`sysctl kern.memorystatus_vm_pressure_level` (1 normal, 2 warn, 4 critical) and
+`sysctl vm.swapusage`. The daemon logs its own RSS after every cycle (`Daemon memory (after run …)`)
+and alerts above `DAEMON_MEMORY_WARN_RSS_GB`.
 
 `install_schedule.command` does **not** install it. Install it by hand, from the repo root:
 
@@ -1803,6 +1889,7 @@ python -c "from shared import daemon_client as d; print(d.trigger_run())"   # da
 #   .env:
 ROBINHOOD_EXECUTION_MODE=live
 ROBINHOOD_MAX_NOTIONAL_PER_ORDER=500     # REQUIRED > 0 for live; preflight fails otherwise
+ROBINHOOD_MIN_NOTIONAL_PER_ORDER=100     # optional (default 0 = off): round a sized BUY up to $100, never above the cap
 python scripts/preflight_check.py        # check_robinhood_execution_mode warns (live) / fails (no cap)
 python -c "from shared import daemon_client as d; print(d.trigger_run())"   # queue now carries allow_place=true where gated-OK
 # In Claude Code:  /rh-execute  → previews, then for each allow_place=true intent asks for an

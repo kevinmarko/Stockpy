@@ -431,6 +431,7 @@ def fetch_filled_orders(
     cache_max_age_hours: float = 20.0,
     orders_fetcher: Optional[Callable[[], List[Dict[str, Any]]]] = None,
     symbol_resolver: Optional[Callable[[str], Optional[str]]] = None,
+    fall_back_to_cache: bool = True,
 ) -> List[OrderFill]:
     """Fetch and normalise the account's filled equity orders.  READ ONLY.
 
@@ -441,6 +442,12 @@ def fetch_filled_orders(
 
     On any network/auth failure the function degrades to the cached fills when
     available, else returns ``[]`` — it never raises (CONSTRAINT #6).
+
+    ``fall_back_to_cache=False`` makes a fetch failure propagate instead. The
+    ingest path (data/robinhood_login_worker.py) uses it: stale cached fills
+    handed to ``BrokerFillsStore.record_fills()`` would bump every row's
+    ``last_seen_at`` and report an ingest that never happened
+    (docs/known_issues/rh_fills_stale_cache_fake_freshness_2026_11.md).
     """
     if not force:
         cached = _read_cache(cache_max_age_hours)
@@ -490,6 +497,8 @@ def fetch_filled_orders(
         return fills
     except Exception as exc:
         logger.error("Robinhood order-history fetch failed: %s", exc)
+        if not fall_back_to_cache:
+            raise
         cached = _read_cache(max_age_hours=float("inf"))
         if cached is not None:
             logger.warning("Returning stale cached fills (%d) after fetch failure.", len(cached))

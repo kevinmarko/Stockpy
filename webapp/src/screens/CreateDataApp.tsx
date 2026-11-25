@@ -239,6 +239,9 @@ export function CreateDataApp() {
   };
 
   const handleDelete = (id: string, viewName: string) => {
+    // A Data App is the operator's own hand-built layout with no undo, so a
+    // single mis-tap on the trash icon must not erase it.
+    if (!window.confirm(`Delete the Data App "${viewName}"? This can't be undone.`)) return;
     const { persisted } = removeView(id);
     if (persisted) {
       toast.success(`Removed "${viewName}" from the sidebar.`);

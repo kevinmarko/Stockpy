@@ -7,7 +7,7 @@
  * cutover touches no component code.
  */
 
-import { mockApi, MOCK_META } from "./mock";
+import { MOCK_MODE } from "./mockMode";
 import { ApiError, ForecastBackfillConflictError, JobConflictError, JobsListResponse } from "./types";
 import { readCacheEntry, writeCacheEntryThrottled } from "./offlineCache";
 import type { EntryDecisionsResponse, RuleStudiesResponse, RuleStudyDetailResponse, RuleStudyPromotionsResponse, RuleStudyRollbackResult, ForwardTestSnapshot, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
@@ -930,7 +930,7 @@ const liveApi = {
   // ---- Agentic Trading tab ----
   getAgenticStatus: () => http<AgenticStatus>("/agentic/status"),
   getAgenticApprovals: () => http<AgenticApprovals>("/agentic/approvals"),
-  /** GET /readiness — feature-freeze progress + the 90-day track-record gate
+  /** GET /readiness — the paper track record (closed-trade count) + the 90-day track-record gate
    * (read tier). Each block may be `{available:false, reason}`. */
   getReadiness: () => http<ReadinessResponse>("/readiness"),
   /** GET /risk/var-es — one-day historical VaR/ES per held position and for
@@ -1246,6 +1246,7 @@ const liveApi = {
       `/pilots/paper-broker/positions/${encodeURIComponent(symbol)}/detail`
     ),
   getPaperBrokerPositions: () => http<PaperBrokerPosition[]>("/pilots/paper-broker/positions"),
+  getPaperBrokerSession: () => http<import("./types").PaperSessionStatus>("/pilots/paper-broker/session"),
   getPaperBrokerOrders: (limit = 100) => http<PaperBrokerOrder[]>(`/pilots/paper-broker/orders?limit=${limit}`),
   getPaperBrokerClosedTrades: (limit = 100, symbol?: string) =>
     http<PaperBrokerClosedTrade[]>(
@@ -1288,6 +1289,37 @@ const liveApi = {
     http<LiveTradeProposal>(`/pilots/execution/${encodeURIComponent(token)}/reject`, { method: "POST" }),
 };
 
+// mock.ts (~420 kB of offline fixtures) is fetched only in mock mode, on the
+// first API call, instead of shipping in every build's entry bundle. Every
+// `api` member returns a Promise, so a wrapper that awaits the module and
+// then calls the real mock method has the same call semantics. The method is
+// looked up at call time, so a test's vi.spyOn(mockApi, ...) still applies.
+let mockModule: Promise<typeof import("./mock")> | null = null;
+function loadMock(): Promise<typeof import("./mock")> {
+  return (mockModule ??= import("./mock"));
+}
+function lazyMockApi(): typeof liveApi {
+  const wrapped: Record<string, (...args: unknown[]) => Promise<unknown>> = {};
+  for (const key of Object.keys(liveApi)) {
+    wrapped[key] = (...args: unknown[]) =>
+      loadMock().then((m) =>
+        (m.mockApi as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>)[key](...args),
+      );
+  }
+  return wrapped as unknown as typeof liveApi;
+}
+
+/**
+ * Mock/live parity gate, type-only (erased at build, so it does not pull
+ * mock.ts back into the bundle): `mockApi` must be assignable to `liveApi`'s
+ * shape, so a mock method with the wrong return type, or a missing method,
+ * fails `tsc --noEmit`.
+ * (A real bug once shipped from exactly this gap — see docs/AUTOPILOT_PLAN.md.)
+ */
+export type MockApiParity = typeof import("./mock")["mockApi"] extends typeof liveApi ? true : never;
+const _mockApiParity: MockApiParity = true;
+void _mockApiParity;
+
 /**
  * The single API surface every screen consumes.
  *
@@ -1298,14 +1330,14 @@ const liveApi = {
  * `tsc --noEmit` reject any such drift in the one place both are in scope.
  * (A real bug once shipped from exactly this gap — see docs/AUTOPILOT_PLAN.md.)
  */
-export const api: typeof liveApi = USE_MOCK ? mockApi : liveApi;
+export const api: typeof liveApi = USE_MOCK ? lazyMockApi() : liveApi;
 
 /** Small runtime banner metadata for the UI (mode label etc.). */
 export const apiMeta = {
   useMock: USE_MOCK,
   baseUrl: BASE_URL,
   hasToken: Boolean(TOKEN),
-  mockMode: MOCK_META.mode,
+  mockMode: MOCK_MODE,
 };
 
 export { ApiError };

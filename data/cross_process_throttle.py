@@ -82,6 +82,7 @@ the mechanism identified above as causing the joint budget overrun.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
 from pathlib import Path
@@ -94,6 +95,19 @@ except ImportError:  # pragma: no cover - POSIX-only; this repo targets macOS/Li
     fcntl = None  # type: ignore[assignment]
 
 _no_fcntl_warned = False
+_nonfinite_warned = False
+
+# Spacing used when a caller passes a NaN or +inf ``min_interval`` (a broken
+# setting such as ``FMP_MIN_REQUEST_INTERVAL_SECONDS=nan``). NaN used to slip
+# past the ``<= 0`` check and fail every ``elapsed < nan`` comparison, so
+# spacing was silently OFF; +inf reached ``time.sleep(inf)`` while holding the
+# exclusive lock (OverflowError out of this "never raises" function, and every
+# other process queued on the lock). Neither is a usable rate, so the throttle
+# fails closed to a bounded spacing instead: 5 s, the strictest default any
+# caller uses (GDELT's documented one request per 5 s), so no host is pushed
+# past its limit and nothing waits unboundedly. -inf stays a no-op like every
+# other negative value (the codebase's "<= 0 disables" convention).
+_NONFINITE_INTERVAL_FALLBACK_SECONDS = 5.0
 
 
 def wait_turn(state_path: Path, min_interval: float) -> None:
@@ -109,9 +123,19 @@ def wait_turn(state_path: Path, min_interval: float) -> None:
     open here is the correct default, since the WORST case is a few extra
     requests issued slightly too fast, not a crash).
     """
-    global _no_fcntl_warned
+    global _no_fcntl_warned, _nonfinite_warned
     if min_interval <= 0:
         return
+    if not math.isfinite(min_interval):
+        if not _nonfinite_warned:
+            logger.warning(
+                "cross_process_throttle.wait_turn: min_interval %r is not finite "
+                "-- spacing %s by the %.1fs fallback instead (check the caller's "
+                "*_MIN_REQUEST_INTERVAL_SECONDS setting).",
+                min_interval, state_path, _NONFINITE_INTERVAL_FALLBACK_SECONDS,
+            )
+            _nonfinite_warned = True
+        min_interval = _NONFINITE_INTERVAL_FALLBACK_SECONDS
     if fcntl is None:
         if not _no_fcntl_warned:
             logger.warning(

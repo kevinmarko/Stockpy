@@ -330,7 +330,7 @@ function ForwardTestPanel({ outcomes }: { outcomes: PaperOutcomesSnapshot | null
         <h2 style={{ fontSize: "var(--t-title)", margin: 0, color: theme.textPrimary }}>Paper sleeves</h2>
         <InfoTip
           triggerClassName="chip"
-          content="Each variant of the SPY timing strategies trades as its own sleeve in the paper account, from the same position logic its backtest uses (the target is set at the last completed daily close). Sleeve trades never count toward the feature freeze and never feed the main pipeline's Kelly sizing or Edge Ratio."
+          content="Each variant of the SPY timing strategies trades as its own sleeve in the paper account, from the same position logic its backtest uses (the target is set at the last completed daily close). Sleeve trades never count toward the paper track record and never feed the main pipeline's Kelly sizing or Edge Ratio."
         >
           ?
         </InfoTip>
@@ -422,7 +422,7 @@ function ForwardTestRow({ sleeve: s, outcome }: { sleeve: ForwardTestSleeve; out
       </td>
       <td style={{ textAlign: "right", fontFamily: "monospace" }}>{fmtUsd(s.sleeve_equity)}</td>
       <td style={{ textAlign: "right", fontFamily: "monospace" }}>
-        {s.closed_trades == null ? "—" : `${s.closed_trades}${s.closed_trades > 0 ? ` (${s.wins ?? 0} won)` : ""}`}
+        {s.closed_trades == null ? "—" : `${s.closed_trades}${s.closed_trades > 0 ? ` (${s.wins == null ? "—" : s.wins} won)` : ""}`}
       </td>
       <td style={{ textAlign: "right", fontFamily: "monospace", color: pnlColor }}>{fmtUsd(s.realized_pnl)}</td>
       <td

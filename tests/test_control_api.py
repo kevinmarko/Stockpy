@@ -1262,8 +1262,9 @@ class TestJobsApi:
             resp = client.get(f"/jobs/{job_id}/stream?token=read-tok")
             assert resp.status_code == 200
             body = resp.text
-            assert "id: 0\ndata: line one\n\n" in body
-            assert "id: 0\ndata: line two\n\n" in body
+            # Each id is the offset just past its line (where a resume starts).
+            assert "id: 9\ndata: line one\n\n" in body
+            assert "id: 18\ndata: line two\n\n" in body
             assert "event: end\ndata: Job completed with exit code 0\n\n" in body
 
             # Resuming from an offset that already covers "line one" (its
@@ -1277,7 +1278,18 @@ class TestJobsApi:
             assert resumed.status_code == 200
             resumed_body = resumed.text
             assert "line one" not in resumed_body
-            assert f"id: {resume_offset}\ndata: line two\n\n" in resumed_body
+            assert "id: 18\ndata: line two\n\n" in resumed_body
+
+            # A Last-Event-ID reconnect after "line one" must not replay it
+            # (every line used to carry the chunk's start offset, 0, so the
+            # whole chunk came back).
+            reconnect = client.get(
+                f"/jobs/{job_id}/stream?token=read-tok",
+                headers={"Last-Event-ID": "9"},
+            )
+            assert reconnect.status_code == 200
+            assert "line one" not in reconnect.text
+            assert "id: 18\ndata: line two\n\n" in reconnect.text
 
     def test_stream_survives_non_missing_stat_error(self, monkeypatch, tmp_path):
         """A non-FileNotFoundError OSError from the size-check stat (a

@@ -46,6 +46,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -179,6 +180,9 @@ class DocumentVectorStore:
         self._store = store
         self._embedding_provider = embedding_provider
         self._index: Optional[Any] = None  # faiss.IndexIDMap, lazily created/loaded
+        # True once the on-disk index was looked for and found missing or
+        # unreadable (markers already cleared): don't re-read it per document.
+        self._disk_index_unusable = False
 
     # ─────────────────────────────────────────────────────────────────────
     # Dependency resolution
@@ -205,12 +209,15 @@ class DocumentVectorStore:
     # Index load/save/create
     # ─────────────────────────────────────────────────────────────────────
 
-    def _get_or_create_index(self, dim: int) -> Optional[Any]:
-        """Return the live ``faiss.IndexIDMap``, loading from disk or creating fresh.
+    def _load_existing_index(self, store: Optional[Any] = None) -> Optional[Any]:
+        """Load the on-disk index into ``self._index`` if it is not loaded yet.
 
-        Returns ``None`` when ``faiss`` is unavailable (checked by the
-        caller first in every public method, but re-checked here too since
-        this is also reachable from :meth:`search`).
+        The DB's ``rag_indexed_docs`` rows are only true while the index file
+        holds those vectors. When the file is missing or unreadable, the rows
+        are cleared (bug sweep 2026-11, P7) so the documents are re-indexed
+        on the next :meth:`index_new_documents` -- otherwise a corrupt file
+        made every later load start an empty index while every row stayed
+        "indexed", and those documents were never searchable again.
         """
         import faiss  # noqa: PLC0415
 
@@ -218,6 +225,8 @@ class DocumentVectorStore:
 
         if self._index is not None:
             return self._index
+        if self._disk_index_unusable:
+            return None
 
         if os.path.exists(self._index_path):
             try:
@@ -230,23 +239,79 @@ class DocumentVectorStore:
             except Exception as exc:
                 logger.warning(
                     "DocumentVectorStore: failed to read existing index at %s (%s); "
-                    "creating a fresh one.", self._index_path, exc,
+                    "clearing its indexed-document markers so they are re-indexed.",
+                    self._index_path, exc,
                 )
+        self._clear_indexed_markers(store)
+        self._disk_index_unusable = True
+        return None
+
+    def _clear_indexed_markers(self, store: Optional[Any]) -> None:
+        """Delete every ``rag_indexed_docs`` row (there is no index holding
+        them). Never raises."""
+        try:
+            store = store if store is not None else self._resolve_store()
+            count = int(store.get_rag_indexed_doc_count() or 0)
+            if count <= 0:
+                return
+            rows = store.get_oldest_rag_indexed_docs(count)
+            ids = [int(r[0]) for r in rows]
+            if ids and store.delete_rag_indexed_docs(ids):
+                logger.warning(
+                    "DocumentVectorStore: no usable index at %s; cleared %d "
+                    "indexed-document markers so they are re-indexed.",
+                    self._index_path, len(ids),
+                )
+        except Exception as exc:
+            logger.warning("DocumentVectorStore: could not clear indexed markers: %s", exc)
+
+    def _get_or_create_index(self, dim: int, store: Optional[Any] = None) -> Optional[Any]:
+        """Return the live ``faiss.IndexIDMap``, loading from disk or creating fresh.
+
+        Returns ``None`` when ``faiss`` is unavailable (checked by the
+        caller first in every public method, but re-checked here too since
+        this is also reachable from :meth:`search`).
+        """
+        import faiss  # noqa: PLC0415
+
+        if self._load_existing_index(store) is not None:
+            return self._index
 
         base = faiss.IndexFlatIP(dim)
         self._index = faiss.IndexIDMap(base)
         return self._index
 
-    def _save_index(self) -> None:
+    def _save_index(self) -> bool:
+        """Persist the index atomically (temp file in the same directory, then
+        ``os.replace``), so a crash or failed write never leaves a truncated
+        index at the final path. Returns ``True`` only once the file is in
+        place. Never raises."""
         import faiss  # noqa: PLC0415
 
         if self._index is None:
-            return
+            return False
+        directory = os.path.dirname(self._index_path) or "."
+        tmp_path = None
         try:
-            os.makedirs(os.path.dirname(self._index_path) or ".", exist_ok=True)
-            faiss.write_index(self._index, self._index_path)
+            os.makedirs(directory, exist_ok=True)
+            tmp_path = os.path.join(
+                directory,
+                f".{os.path.basename(self._index_path)}.{os.getpid()}.{uuid.uuid4().hex}.tmp",
+            )
+            faiss.write_index(self._index, tmp_path)
+            os.replace(tmp_path, self._index_path)
+            tmp_path = None
+            self._disk_index_unusable = False
+            return True
         except Exception as exc:
             logger.warning("DocumentVectorStore: failed to persist index: %s", exc)
+            return False
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
     @staticmethod
     def _normalize(vec: List[float]):
@@ -280,6 +345,12 @@ class DocumentVectorStore:
             return 0
         try:
             store = self._resolve_store()
+            # Load (or detect a missing/corrupt) index BEFORE asking which
+            # documents are pending: on a load failure the stale markers are
+            # cleared first, so the affected documents come back as pending
+            # in this same run.
+            if self._index is None:
+                self._load_existing_index(store)
             rows = store.get_unindexed_sentiment_documents(since)
             if not rows:
                 return 0
@@ -292,7 +363,10 @@ class DocumentVectorStore:
                 )
                 return 0
 
-            indexed_count = 0
+            # DB markers are recorded only AFTER the index file is written
+            # (bug sweep 2026-11, P7): a crash or a failed write must never
+            # leave rows saying "indexed" for vectors that are not on disk.
+            pending: List[Dict[str, Any]] = []
             index_dim: Optional[int] = None
             for row in rows:
                 try:
@@ -306,9 +380,9 @@ class DocumentVectorStore:
 
                     if self._index is None:
                         index_dim = index_dim or len(vec)
-                        idx = self._get_or_create_index(index_dim)
+                        idx = self._get_or_create_index(index_dim, store)
                         if idx is None:
-                            return indexed_count
+                            return 0  # nothing saved or marked yet
                     idx = self._index
                     if idx.d != len(vec):
                         logger.warning(
@@ -320,16 +394,17 @@ class DocumentVectorStore:
 
                     import numpy as np  # noqa: PLC0415
                     ingest_id = int(row["ingest_id"])
-                    idx.add_with_ids(
-                        vec.reshape(1, -1), np.array([ingest_id], dtype="int64")
-                    )
-                    store.record_rag_indexed_doc(
-                        ingest_id=ingest_id,
-                        doc_hash=_doc_hash(text),
-                        faiss_row=ingest_id,
-                        indexed_at=datetime.now(timezone.utc).isoformat(),
-                    )
-                    indexed_count += 1
+                    ids_arr = np.array([ingest_id], dtype="int64")
+                    # Re-adding an id (a marker write that failed last run)
+                    # replaces its vector instead of duplicating it.
+                    idx.remove_ids(ids_arr)
+                    idx.add_with_ids(vec.reshape(1, -1), ids_arr)
+                    pending.append({
+                        "ingest_id": ingest_id,
+                        "doc_hash": _doc_hash(text),
+                        "faiss_row": ingest_id,
+                        "indexed_at": datetime.now(timezone.utc).isoformat(),
+                    })
                 except Exception as exc:
                     logger.warning(
                         "DocumentVectorStore.index_new_documents: skipping "
@@ -337,9 +412,33 @@ class DocumentVectorStore:
                     )
                     continue
 
-            if indexed_count > 0:
-                self._evict_if_needed(store)
-                self._save_index()
+            if not pending:
+                return 0
+
+            evicted = self._evict_if_needed(store, pending_ids=[p["ingest_id"] for p in pending])
+            if not self._save_index():
+                # The in-memory index is now ahead of the file; drop it so
+                # the next use reloads what is really on disk. No markers
+                # were written, so these documents stay pending.
+                self._index = None
+                self._disk_index_unusable = False
+                return 0
+
+            evicted_set = set(evicted)
+            indexed_count = 0
+            for rec in pending:
+                if rec["ingest_id"] in evicted_set:
+                    # Embedded and indexed this run, then FIFO-evicted in the
+                    # same run: still a newly indexed document (the return
+                    # contract), just never marked since it is already gone.
+                    indexed_count += 1
+                    continue
+                if store.record_rag_indexed_doc(**rec) is not False:
+                    indexed_count += 1
+            pending_set = {p["ingest_id"] for p in pending}
+            stored_evicted = [i for i in evicted if i not in pending_set]
+            if stored_evicted:
+                store.delete_rag_indexed_docs(stored_evicted)
             return indexed_count
         except Exception as exc:
             logger.warning("DocumentVectorStore.index_new_documents failed: %s", exc)
@@ -402,8 +501,15 @@ class DocumentVectorStore:
     # Eviction
     # ─────────────────────────────────────────────────────────────────────
 
-    def _evict_if_needed(self, store: Any) -> None:
+    def _evict_if_needed(self, store: Any, pending_ids: Optional[List[int]] = None) -> List[int]:
         """FIFO-evict oldest indexed documents past ``RAG_INDEX_MAX_DOCUMENTS``.
+
+        ``pending_ids`` are documents added to the in-memory index this run
+        whose DB markers are not written yet (they are written only after
+        the index file is saved). Removes the evicted vectors from the
+        in-memory index and returns their ingest_ids; the caller deletes
+        their DB markers only once the index file is saved, so markers and
+        file stay consistent.
 
         Never raises (CONSTRAINT #6) — an eviction failure just means the
         index grows past the configured cap until the next successful run.
@@ -411,24 +517,35 @@ class DocumentVectorStore:
         try:
             from settings import settings  # noqa: PLC0415
 
+            pending_ids = list(pending_ids or [])
             max_docs = int(getattr(settings, "RAG_INDEX_MAX_DOCUMENTS", 5000) or 5000)
-            count = store.get_rag_indexed_doc_count()
+            stored_count = int(store.get_rag_indexed_doc_count() or 0)
+            count = stored_count + len(pending_ids)
             if count <= max_docs:
-                return
+                return []
             n_evict = count - max_docs
             oldest = store.get_oldest_rag_indexed_docs(n_evict)
-            if not oldest:
-                return
+            evict_ids = [int(row[0]) for row in oldest]
+            faiss_rows = [int(row[1]) for row in oldest]
+            if len(evict_ids) < n_evict:
+                # Fewer stored rows than needed: the oldest of this run's own
+                # documents go next (ingest_id order == FIFO order; a
+                # pending document's faiss row is its ingest_id).
+                extra = pending_ids[: n_evict - len(evict_ids)]
+                evict_ids += extra
+                faiss_rows += extra
+            if not evict_ids:
+                return []
 
             import numpy as np  # noqa: PLC0415
 
-            faiss_rows = [row[1] for row in oldest]
             if self._index is not None:
                 self._index.remove_ids(np.array(faiss_rows, dtype="int64"))
-            store.delete_rag_indexed_docs([row[0] for row in oldest])
             logger.info(
                 "DocumentVectorStore: evicted %d oldest documents (cap=%d).",
-                len(oldest), max_docs,
+                len(evict_ids), max_docs,
             )
+            return evict_ids
         except Exception as exc:
             logger.warning("DocumentVectorStore._evict_if_needed failed: %s", exc)
+            return []

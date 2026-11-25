@@ -7,36 +7,35 @@ import { theme } from "../../theme";
 import { Caption, makeCockpitWidget, sourceUnavailableReason } from "./shared";
 
 /**
- * FreezeProgressWidget — how far the platform is from ending the feature
- * freeze, read from `GET /readiness` (pilots/readiness.py, which calls the
+ * FreezeProgressWidget — the paper track record: closed main_pipeline paper
+ * trades toward the target (the step-7 feature freeze it used to track ended
+ * 2026-11-24), read from `GET /readiness` (pilots/readiness.py, which calls the
  * same functions as `scripts/feature_freeze_status.py` — the CLI stays the
  * canonical count). Also shows the agentic burn-in day count
  * (`/agentic/approvals.burnin`) and the track-record gate.
  *
  * Every block degrades on its own. An unavailable freeze block renders
- * "Freeze progress unavailable — <reason>", never 0/30; a win rate or P&L
+ * "Track record unavailable — <reason>", never 0/50; a win rate or P&L
  * on fewer than LOW_SAMPLE_TRADES closed trades is labelled "low sample".
  */
 
 // A display threshold for the "low sample" label (plan B2), not a gate: the
-// freeze minimum itself always comes from the payload's `min_trades`.
+// target itself always comes from the payload's `target_trades`.
 const LOW_SAMPLE_TRADES = 10;
 
-function ProgressBar({ n, min, target }: { n: number; min: number; target: number }) {
-  const scale = Math.max(target, min, n, 1);
+function ProgressBar({ n, target }: { n: number; target: number }) {
+  const scale = Math.max(target, n, 1);
   const pct = (v: number) => `${Math.min(100, (v / scale) * 100)}%`;
   return (
     <div
       role="progressbar"
       aria-valuemin={0}
-      aria-valuemax={min}
+      aria-valuemax={target}
       aria-valuenow={n}
-      aria-label={`${n} of ${min} closed pipeline trades`}
+      aria-label={`${n} of ${target} closed pipeline trades`}
       style={{ position: "relative", height: 10, borderRadius: 999, background: theme.surface2, border: `1px solid ${theme.border}`, margin: "var(--s-2) 0 var(--s-1)" }}
     >
-      <div style={{ width: pct(n), height: "100%", borderRadius: 999, background: n >= min ? theme.growth : theme.accent }} />
-      {/* minimum marker */}
-      <div title={`minimum ${min}`} style={{ position: "absolute", top: -3, bottom: -3, left: pct(min), width: 2, background: theme.textSecondary }} />
+      <div style={{ width: pct(n), height: "100%", borderRadius: 999, background: n >= target ? theme.growth : theme.accent }} />
     </div>
   );
 }
@@ -50,23 +49,24 @@ function FreezeBlock({ f }: { f: FreezeStatusAvailable }) {
   const quality = "error" in f.quality ? null : f.quality;
   const qualityError = "error" in f.quality ? f.quality.error : null;
   const nUnmarked = quality?.open_summary.n_unmarked ?? 0;
-  const remaining = Math.max(0, f.min_trades - n);
+  const remaining = Math.max(0, f.target_trades - n);
+  const reached = n >= f.target_trades;
 
   return (
     <div data-testid="freeze-available">
       <div style={{ display: "flex", alignItems: "baseline", gap: "var(--s-2)", flexWrap: "wrap" }}>
         <span className="num" style={{ fontSize: 26, fontWeight: 800 }} data-testid="freeze-count">
-          {n} / {f.min_trades}
+          {n} / {f.target_trades}
         </span>
         <span style={{ color: theme.textMuted, fontSize: "var(--t-caption)" }}>
-          closed main_pipeline trades · target {f.target_trades}
+          closed main_pipeline paper trades
         </span>
       </div>
-      <ProgressBar n={n} min={f.min_trades} target={f.target_trades} />
-      <div style={{ fontSize: "var(--t-caption)", fontWeight: 600, color: f.freeze_can_end ? theme.growth : theme.caution }} data-testid="freeze-verdict">
-        {f.freeze_can_end
-          ? "Minimum reached — ending the freeze is the operator's call"
-          : `Still frozen — ${remaining} more to the minimum`}
+      <ProgressBar n={n} target={f.target_trades} />
+      <div style={{ fontSize: "var(--t-caption)", fontWeight: 600, color: reached ? theme.growth : theme.textSecondary }} data-testid="freeze-verdict">
+        {reached
+          ? `Target of ${f.target_trades} reached`
+          : `${remaining} more to the target of ${f.target_trades}`}
       </div>
 
       <div className="tiles" style={{ marginTop: "var(--s-3)" }}>
@@ -138,13 +138,13 @@ function FreezeProgressInner({ data }: { data: CockpitData }) {
   } else if (!readiness) {
     freeze = (
       <div data-testid="freeze-unavailable" style={{ color: theme.caution, fontWeight: 600 }}>
-        Freeze progress unavailable — {sourceUnavailableReason(rd)}
+        Track record unavailable — {sourceUnavailableReason(rd)}
       </div>
     );
   } else if (!readiness.freeze.available) {
     freeze = (
       <div data-testid="freeze-unavailable" style={{ color: theme.caution, fontWeight: 600, overflowWrap: "anywhere" }}>
-        Freeze progress unavailable — {readiness.freeze.reason}
+        Track record unavailable — {readiness.freeze.reason}
       </div>
     );
   } else {

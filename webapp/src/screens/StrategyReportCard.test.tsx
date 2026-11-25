@@ -102,7 +102,7 @@ describe("StrategyReportCard", () => {
   it("lists the paper sleeves, honestly, beside the report card", async () => {
     renderScreen();
     const panel = await screen.findByTestId("forward-test-panel");
-    expect(await within(panel).findByText("Each sleeve starts with $2,000.00.", { exact: false })).toBeInTheDocument();
+    expect(await within(panel).findByText("Each sleeve starts with $20,000.00.", { exact: false })).toBeInTheDocument();
     // The regime vetoes the sleeves skip are stated, not hidden.
     expect(within(panel).getByText("Regime gates skipped for sleeves: HMM regime, macro kill switch.", { exact: false })).toBeInTheDocument();
 
@@ -128,6 +128,22 @@ describe("StrategyReportCard", () => {
     const aroon = within(panel).getByTestId("forward-test-row-aroon_trend/Aroon_Trend_Gated");
     expect(within(aroon).getByText("aroon_trend")).toBeInTheDocument();
   });
+  it("a sleeve whose win count is unmeasured shows '— won', never a fabricated '0 won'", async () => {
+    const { mockApi } = await import("../api/mock");
+    const real = await mockApi.getStrategyForwardTests();
+    const target = real.sleeves.find((s) => (s.closed_trades ?? 0) > 0)!;
+    vi.spyOn(api, "getStrategyForwardTests").mockResolvedValueOnce({
+      ...real,
+      sleeves: real.sleeves.map((s) => (s.strategy_id === target.strategy_id ? { ...s, wins: null } : s)),
+    });
+    renderScreen();
+    const panel = await screen.findByTestId("forward-test-panel");
+    const row = await within(panel).findByTestId(`forward-test-row-${target.strategy_id}`);
+    expect(within(row).getByText(`${target.closed_trades} (— won)`)).toBeInTheDocument();
+    expect(within(row).queryByText(/\(0 won\)/)).not.toBeInTheDocument();
+    vi.restoreAllMocks();
+  });
+
   describe("Paper outcomes panel", () => {
     afterEach(() => vi.restoreAllMocks());
 

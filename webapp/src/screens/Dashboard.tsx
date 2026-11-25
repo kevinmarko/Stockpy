@@ -16,8 +16,21 @@ import { TodayDecisionsWidget } from "../components/cockpit/TodayDecisionsWidget
 import { FreezeProgressWidget } from "../components/cockpit/FreezeProgressWidget";
 import { theme } from "../theme";
 import { fmtUsd, fmtSignedUsd } from "../format";
-import AccountPerformanceChart from "../components/AccountPerformanceChart";
-import { PortfolioPieChart } from "../components/PortfolioPieChart";
+import { lazyNamed } from "../lazyScreen";
+
+// The two charts are the only things on the first route that need recharts
+// (~475 kB raw / ~130 kB gzip): load them in their own chunk so the cockpit's
+// tiles and widgets paint first. Each fallback is a skeleton the chart's size.
+const AccountPerformanceChart = lazyNamed(
+  () => import("../components/AccountPerformanceChart"),
+  "default",
+  <div className="skeleton" style={{ height: 200 }} />,
+);
+const PortfolioPieChart = lazyNamed(
+  () => import("../components/PortfolioPieChart"),
+  "PortfolioPieChart",
+  <div className="skeleton" style={{ width: 148, height: 148 }} />,
+);
 
 /** Card frame shared by every Today section (same chrome the old Dashboard
  * widgets used). */
@@ -132,7 +145,7 @@ function DashboardBody() {
         <CockpitCard title="Today's decisions" testId="widget-today-decisions">
           <TodayDecisionsWidget />
         </CockpitCard>
-        <CockpitCard title="Feature-freeze progress" testId="widget-freeze-progress">
+        <CockpitCard title="Paper track record" testId="widget-freeze-progress">
           <FreezeProgressWidget />
         </CockpitCard>
       </div>

@@ -95,7 +95,7 @@ regime explainer and the agentic preflight regime re-check also read it, through
 | Setting | Default | Range | Meaning |
 |---|---|---|---|
 | `HMM_REGIME_CALIBRATION_ENABLED` | `True` | bool | master switch (typed confirmation) |
-| `HMM_CALIBRATION_TEMPERATURE` | `64.0` (was `1.0` until 2026-11-23) | >= 1.0 | divides each row's emission log-likelihood; 1 = no tempering |
+| `HMM_CALIBRATION_TEMPERATURE` | `20.0` (`64.0` 2026-11-23..11-25, `1.0` before) | >= 1.0 | divides each row's emission log-likelihood; 1 = no tempering |
 | `HMM_CALIBRATION_TRANSITION_FLOOR` | `0.03` (new 2026-11-23) | 0..0.5 | mixes the transition matrix with a uniform one; 0 = the fitted matrix |
 | `HMM_CALIBRATION_SMOOTHING_SESSIONS` | `1` | 1..20 | sessions averaged; a one-day flip moves the reading by at most 1/k |
 | `HMM_SIDEWAYS_RISK_WEIGHT` | `0.5` | 0..1 | weight of P(sideways) in the risk score |
@@ -104,8 +104,11 @@ Where to edit (2026-11-21): the master switch is on the Feature Flags screen and
 Broker screen's "Trade-quality controls" panel; T, k and w are in Settings → Tunables →
 "Regime Model" (`GET/PUT /settings/tunables`). Before that date no editor served T, k or w.
 
-T = 64 and the 0.03 floor were chosen on 2026-11-23 from the saturation study below, not by the
-PR C calibration test (no grid cell has ever passed it, so V1/V2/V3 run at the shipped defaults).
+The 0.03 floor was chosen on 2026-11-23 from the saturation study below. T was 64 from that study
+until 2026-11-25, when it went back to **20**: the 11-23 ensemble re-run of `paper_rules_family`
+passed the PR C calibration test at `{T: 20, k: 1}`, so V3X (the variant matching the shipped
+paper-rules defaults) was validated at T = 20, and T = 64 was never a tested cell. See
+"Temperature back to 20" below.
 
 **Result and sidecar.** With the flag on, the result dict gains `raw_risk_on_probability`,
 `raw_regime_state_label` and a `calibration` sub-dict (`p_bull`, `p_sideways`, `p_bear`,
@@ -266,11 +269,57 @@ the daemon, not a scratch fit.
 - **The veto's value is unproven.** In this 1.3-year sample, sessions the veto blocked were
   followed by a +3.5% SPY month, against +0.6% on open sessions. That is essentially one episode
   (2025), too thin to act on either way.
-- **The PR C calibration test still has not passed** at any cell. With the floor the replay's grid
-  cells all run at floor 0.03 (`PitHmmConfig.transition_floor`); V1/V2/V3 fall back to the shipped
-  defaults (T=64, k=1, floor 0.03). `execution/validation_owner.py` compares the live floor with the
+- **The PR C calibration test had not passed** at any cell when this section was written. With the
+  floor the replay's grid cells all run at floor 0.03 (`PitHmmConfig.transition_floor`); V1/V2/V3
+  fell back to the shipped defaults (then T=64, k=1, floor 0.03). It has since passed (T = 1 on the
+  BAA10Y single-fit run, then T = 20 on the ensemble run; see "Temperature back to 20"). `execution/validation_owner.py` compares the live floor with the
   validated cell's `F` (missing `F` = 0.0, a pre-floor run), so the go-live verdict reads
   unvalidated until `scripts/refresh_validations.py --strategies paper_rules_family` re-runs.
+
+### Temperature back to 20 (2026-11-25)
+
+**Why.** The 2026-11-23 ensemble re-run of `paper_rules_family`
+(`docs/VALIDATION_STRATEGY_FIX_LOG.md`) passed the pre-registered calibration test at the grid cell
+`{T: 20, k: 1}` (Kendall tau 1.0, five populated buckets, 4,888 readings), so V1/V2/V3/V3X ran at
+T = 20. The live default was T = 64, which is not in the grid
+(`validation/pit_hmm_regime.py::DEFAULT_CALIBRATION_GRID`), so no validation ever measured it. The
+operator chose to run the validated value. Validating T = 64 is left for later.
+
+**What T does, in one paragraph.** The filter's daily update multiplies yesterday's belief by that
+day's likelihood raised to 1/T. The HMM assumes each day is fresh evidence, but VIX, credit spread,
+20-day vol and the yield curve are slow levels (lag-1 autocorrelation 0.90 to 0.996), so the same
+information is counted again every day. Dividing by T counts each day as 1/T of an observation.
+Lower T means bigger daily moves and more extreme (saturated) probabilities; higher T means a
+smoother reading closer to the prior. The transition floor stops a state from becoming absorbing;
+it does not cap a single day's evidence.
+
+**Measured: T = 20 vs T = 64 on the same replay.** From the six cached ensemble members of the 11-23
+run (seeds 42/1/2 x windows 504/730, BAA10Y credit, floor 0.03, k = 1), combined with
+`build_pit_hmm_ensemble_series`'s own rule. 5,368 dated readings, 2005-06-24..2026-11-23.
+
+| window | T | mean risk-on | saturated days (<0.1% or >99.9%) | days risk-on < 0.20 | days < 0.30 | crossings of 0.20 / yr |
+|---|---|---|---|---|---|---|
+| full | 20 | 0.559 | 5.9% | 27.8% | 33.0% | 3.85 |
+| full | 64 | 0.545 | 2.0% | 25.3% | 32.7% | 3.94 |
+| 2025+ | 20 | 0.565 | 3.0% | 16.5% | 23.7% | 4.38 |
+| 2025+ | 64 | 0.559 | 0.7% | 15.4% | 22.8% | 4.38 |
+| 2008-01..2009-06 | 20 | 0.108 | 41.9% | 71.9% | 85.9% | 2.01 |
+| 2008-01..2009-06 | 64 | 0.103 | 19.4% | 71.9% | 87.3% | 2.01 |
+
+The two series correlate 0.992. Under the ensemble, T = 20 is close to T = 64: it saturates about
+three times as often (mostly inside crises, where both read deep risk-off) and sits below the 0.20
+line (risk-off > 0.80, the threshold of the `hmm_regime` veto and of the advisory path's bear-size
+cut) on 2.5 points more days. It does not flip across that line more often. The earlier "T = 20
+stayed saturated" findings were single-fit runs without the transition floor.
+
+**Limits.** This is the replay's weekly-refit point-in-time fit, not the daemon's warm detectors:
+on 2026-11-23 the replay read 0.49 at T = 64 while the daemon's sidecar read 0.26 for the same
+date, so the live T = 20 level cannot be read off this table. V3X's validation at T = 20 covers the
+V3X paper rules; the live paper-rules store values (entry cap 0, run-up filter 0) matched no
+variant on 2026-11-25, so the live configuration as a whole is still not validated.
+
+**Rollback.** Set `HMM_CALIBRATION_TEMPERATURE=64` (Settings → Tunables → "Regime Model", or the
+runtime flags store; the daemon re-reads it within a cycle, no restart needed).
 
 **Rollback.** Set `HMM_CALIBRATION_TEMPERATURE=1` and `HMM_CALIBRATION_TRANSITION_FLOOR=0`
 (Settings → Tunables → "Regime Model", or the runtime flags store).

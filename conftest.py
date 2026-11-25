@@ -1738,8 +1738,8 @@ def pytest_configure(config: pytest.Config) -> None:
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_setup(item: pytest.Item) -> None:
     """Switch the offline network guard for this test BEFORE any of its fixtures
-    are built: ON (non-loopback urllib / requests / curl_cffi / EDGAR calls fail
-    as a refused connection does) unless the test's closest ``network`` marker
+    are built: ON (non-loopback urllib / requests / curl_cffi / httpx / EDGAR
+    calls and external socket connects fail as a refused connection does) unless the test's closest ``network`` marker
     exists (class-, module- and parametrize-level marks included:
     ``tests/_offline_network_guard.py::_network_allowed``). A test that needs the
     live network is ``@pytest.mark.network``; a normal test never opts in to the

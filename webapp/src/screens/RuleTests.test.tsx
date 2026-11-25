@@ -1,11 +1,26 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { render, screen, within, waitFor } from "@testing-library/react";
+import { act, render, screen, within, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
-import { RuleTests } from "./RuleTests";
+import { RuleTests, estimatePace, newestFirst } from "./RuleTests";
 import { api } from "../api/client";
 import { MOCK_RULE_STUDIES, MOCK_RULE_STUDY_DETAIL, MOCK_RULE_STUDY_PROMOTIONS } from "../api/mock";
-import type { RuleStudyDetailResponse } from "../api/types";
+import type { RuleStudy, RuleStudyDetailResponse } from "../api/types";
+import type { ReadableStudy } from "../components/RuleStudiesPanel";
+
+// Records the reload callbacks screens hand to useAutoPoll (still delegating to the real hook), so a
+// test can fire one poll tick by hand.
+const polls = vi.hoisted(() => ({ fns: [] as Array<() => void> }));
+vi.mock("../hooks/useAutoPoll", async (orig) => {
+  const actual = await orig<typeof import("../hooks/useAutoPoll")>();
+  return {
+    ...actual,
+    useAutoPoll: (reload: () => void, cat?: Parameters<typeof actual.useAutoPoll>[1], opts?: Parameters<typeof actual.useAutoPoll>[2]) => {
+      polls.fns.push(reload);
+      return actual.useAutoPoll(reload, cat, opts);
+    },
+  };
+});
 
 function renderAt(path = "/strategies/rule-tests") {
   return render(
@@ -50,6 +65,18 @@ describe("RuleTests", () => {
     const armC = screen.getByTestId("rule-tests-arm-s3_entry_rules-C");
     expect(armC).toHaveTextContent("unavailable");
     expect(armC).not.toHaveTextContent("0.0%");
+  });
+
+  it("S3 arms tab: arm H shows its earnings blackout and its one difference; other arms read off", async () => {
+    renderAt("/strategies/rule-tests?study=s3_entry_rules&tab=arms");
+    const table = await screen.findByTestId("rule-tests-armdefs-s3_entry_rules");
+    const head = within(table).getAllByRole("columnheader").map((h) => h.textContent);
+    expect(head).toContain("Earnings blackout");
+    const rowH = within(table).getByText("H").closest("tr")!;
+    expect(rowH).toHaveTextContent("5 days");
+    expect(rowH).toHaveTextContent("earnings blackout days 5 (control off)");
+    const rowG = within(table).getByText("G").closest("tr")!;
+    expect(rowG).not.toHaveTextContent("5 days");
   });
 
   it("entries tab before the read: counts per entry and the withheld notice, never per-arm status", async () => {
@@ -120,6 +147,42 @@ describe("RuleTests", () => {
     expect(screen.getByTestId("rule-tests-live-s3_entry_rules")).not.toHaveTextContent("undefined");
   });
 
+  it("S3 arms: the control is the no-caps control and each arm is described by the rule it changes", async () => {
+    renderAt("/strategies/rule-tests?study=s3_entry_rules");
+    const armA = await screen.findByTestId("rule-tests-arm-s3_entry_rules-A");
+    await waitFor(() => expect(armA).toHaveTextContent("no-caps control"));
+    expect(screen.getByTestId("rule-tests-arm-s3_entry_rules-B")).toHaveTextContent("sector cap 2 (control off)");
+    expect(screen.getByTestId("rule-tests-arm-s3_entry_rules-G")).toHaveTextContent("daily cap 3 (control off)");
+    // No peeking: every treatment arm's result is still locked.
+    for (const arm of "BCDEFG") {
+      expect(screen.getByTestId(`rule-tests-locked-s3_entry_rules-${arm}`)).toHaveTextContent("at read point");
+    }
+    expect(screen.getByTestId("rule-tests-arms-s3_entry_rules")).not.toHaveTextContent(/ADOPT|KEEP|UNDERPOWERED|%\s*return/i);
+  });
+
+  it("control room: S3's live entry rules next to arm A, with the sector cap off on both", async () => {
+    renderAt();
+    const sector = await screen.findByTestId("rule-tests-entry-rule-s3_entry_rules-max_positions_per_sector");
+    expect(within(sector).getByTestId("live")).toHaveTextContent("off");
+    expect(within(sector).getByTestId("control")).toHaveTextContent("off");
+    expect(within(sector).getByTestId("match")).toHaveTextContent("matches");
+    expect(sector).toHaveAttribute("title", "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR");
+    expect(screen.getByTestId("rule-tests-entry-rule-s3_entry_rules-regime_size_floor")).toHaveTextContent("0.25");
+  });
+
+  it("control room: a live sector cap that differs from arm A shows the study paused; an unreadable rule is unavailable", async () => {
+    vi.spyOn(api, "getRuleStudies").mockResolvedValue(MOCK_RULE_STUDIES.lab_sector_cap_differs);
+    renderAt();
+    const sector = await screen.findByTestId("rule-tests-entry-rule-s3_entry_rules-max_positions_per_sector");
+    expect(within(sector).getByTestId("live")).toHaveTextContent("2");
+    expect(within(sector).getByTestId("control")).toHaveTextContent("off");
+    expect(within(sector).getByTestId("match")).toHaveTextContent("differs: study paused");
+    const runup = screen.getByTestId("rule-tests-entry-rule-s3_entry_rules-max_runup_20d");
+    expect(within(runup).getByTestId("live")).toHaveTextContent("unavailable");
+    expect(within(runup).getByTestId("match")).toHaveTextContent("(unavailable)");
+    expect(screen.getByTestId("rule-tests-live-s3_entry_rules")).toHaveTextContent("paused");
+  });
+
   it("control room: an unreadable audit shows its error and unavailable counts, never 0", async () => {
     vi.spyOn(api, "getRuleStudyPromotions").mockResolvedValue(MOCK_RULE_STUDY_PROMOTIONS.error);
     renderAt();
@@ -179,5 +242,266 @@ describe("RuleTests", () => {
     vi.spyOn(api, "getRuleStudies").mockRejectedValue(new Error("boom"));
     renderAt();
     expect(await screen.findByText(/boom/)).toBeInTheDocument();
+  });
+
+  describe("S3 re-base", () => {
+    const base = MOCK_RULE_STUDY_DETAIL.s3_entry_rules;
+    const REBASED = "2026-11-25T15:30:00+00:00";
+
+    it("shows the banner with the excluded count when the payload carries rebased_at", async () => {
+      vi.spyOn(api, "getRuleStudyDetail").mockResolvedValue({
+        ...base,
+        rebased_at: REBASED,
+        starts_at: REBASED,
+        excluded_before_start: 7,
+      });
+      renderAt("/strategies/rule-tests?study=s3_entry_rules");
+      const banner = await screen.findByTestId("rule-tests-rebase-s3_entry_rules");
+      expect(banner).toHaveTextContent("Re-based");
+      expect(banner).toHaveTextContent("Arm A is now the no-caps control");
+      expect(banner).toHaveTextContent("excluded from the read");
+      expect(screen.getByTestId("rule-tests-rebase-excluded-s3_entry_rules")).toHaveTextContent("7 legs excluded (pre-re-base)");
+    });
+
+    it("says the excluded count is unavailable when it is null, never 0", async () => {
+      vi.spyOn(api, "getRuleStudyDetail").mockResolvedValue({
+        ...base,
+        rebased_at: REBASED,
+        starts_at: REBASED,
+        excluded_before_start: null,
+      });
+      renderAt("/strategies/rule-tests?study=s3_entry_rules");
+      const el = await screen.findByTestId("rule-tests-rebase-excluded-s3_entry_rules");
+      expect(el).toHaveTextContent("excluded count unavailable");
+      expect(el).not.toHaveTextContent(/\b0 excluded/);
+    });
+
+    it("has no banner without rebased_at", async () => {
+      vi.spyOn(api, "getRuleStudyDetail").mockResolvedValue({ ...base, rebased_at: null, starts_at: null });
+      renderAt("/strategies/rule-tests?study=s3_entry_rules");
+      await screen.findByTestId("rule-tests-pane-s3_entry_rules");
+      await waitFor(() => expect(screen.queryByTestId("rule-tests-rebase-s3_entry_rules")).not.toBeInTheDocument());
+    });
+
+    it("reads loading, not unavailable, while the detail is in flight (list already carries rebased_at)", async () => {
+      vi.spyOn(api, "getRuleStudyDetail").mockReturnValue(new Promise<RuleStudyDetailResponse>(() => {}));
+      renderAt("/strategies/rule-tests?study=s3_entry_rules");
+      const el = await screen.findByTestId("rule-tests-rebase-excluded-s3_entry_rules");
+      expect(el).toHaveTextContent("loading…");
+      expect(el).not.toHaveTextContent("unavailable");
+      // Fallback banner from the list copy, with generic wording (the control is not known yet).
+      expect(screen.getByTestId("rule-tests-rebase-s3_entry_rules")).toHaveTextContent("The study was re-based");
+    });
+
+    it("a non-entry study gets the generic re-base copy, not the S3 control wording", async () => {
+      const s2 = MOCK_RULE_STUDY_DETAIL.s2_atr_stop;
+      vi.spyOn(api, "getRuleStudyDetail").mockResolvedValue({ ...s2, rebased_at: REBASED, starts_at: REBASED, excluded_before_start: 3 });
+      renderAt("/strategies/rule-tests?study=s2_atr_stop");
+      const banner = await screen.findByTestId("rule-tests-rebase-s2_atr_stop");
+      expect(banner).toHaveTextContent("The study was re-based");
+      expect(banner).toHaveTextContent("excluded from the read");
+      expect(banner).not.toHaveTextContent("no-caps control");
+    });
+
+    it("the control row label comes from the control arm's entry rules, not from rebased_at", async () => {
+      const mk = (rules: { max_new_entries_per_day: number | null; max_positions_per_sector: number | null; max_runup_20d: number | null }) => ({
+        ...base,
+        arms: base.arms.map((a) => ({ ...a, differs_by: null, entry_rules: a.is_control ? { ...(a.entry_rules ?? {}), ...rules } : a.entry_rules })),
+      }) as RuleStudyDetailResponse;
+      const spy = vi.spyOn(api, "getRuleStudyDetail");
+      spy.mockResolvedValue(mk({ max_new_entries_per_day: null, max_positions_per_sector: null, max_runup_20d: null }));
+      const { unmount } = renderAt("/strategies/rule-tests?study=s3_entry_rules");
+      const row = await screen.findByTestId("rule-tests-arm-s3_entry_rules-A");
+      await waitFor(() => expect(row).toHaveTextContent("no-caps control"));
+      unmount();
+      spy.mockResolvedValue(mk({ max_new_entries_per_day: 3, max_positions_per_sector: null, max_runup_20d: null }));
+      renderAt("/strategies/rule-tests?study=s3_entry_rules");
+      const row2 = await screen.findByTestId("rule-tests-arm-s3_entry_rules-A");
+      await waitFor(() => expect(row2).toHaveTextContent("live entry rules"));
+    });
+
+    it("labels voided_rebase and voided_pre_fix_seed close reasons, raw code on hover", async () => {
+      vi.spyOn(api, "getRuleStudyDetail").mockResolvedValue({
+        ...base,
+        read_state: "frozen",
+        per_arm_outcomes_visible: true,
+        withheld_reason: null,
+        arms: base.arms.length ? base.arms : [],
+        entries: [
+          {
+            symbol: "ZZZ",
+            entry_ts: "2026-11-24T15:07:00+00:00",
+            arms_with_leg: ["A", "B"],
+            counts: { open: 0, closed: 2, row_lost: 0 },
+            per_arm: {
+              A: { status: "closed", close_reason: "voided_rebase" },
+              B: { status: "closed", close_reason: "voided_pre_fix_seed" },
+            },
+          },
+        ],
+      });
+      renderAt("/strategies/rule-tests?study=s3_entry_rules&tab=entries");
+      expect(await screen.findByText("(Voided (pre-re-base arm))")).toHaveAttribute("title", "voided_rebase");
+      expect(screen.getByText("(Voided (pre-fix seed))")).toBeInTheDocument();
+    });
+  });
+});
+
+describe("RuleTests polling, S1 prefetch, unknown id, entries paging", () => {
+  it("one poll tick reloads the studies, the promotions and the open study's detail, but not the S1 log", async () => {
+    const studies = vi.spyOn(api, "getRuleStudies");
+    const detail = vi.spyOn(api, "getRuleStudyDetail");
+    const log = vi.spyOn(api, "getEntryDecisions");
+    const promos = vi.spyOn(api, "getRuleStudyPromotions");
+    renderAt("/strategies/rule-tests?study=s2_atr_stop&tab=entries");
+    await screen.findByTestId("rule-tests-entries");
+    await waitFor(() => expect(promos).toHaveBeenCalledTimes(1));
+    expect(detail).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledTimes(1);
+    act(() => polls.fns[polls.fns.length - 1]!());
+    await waitFor(() => {
+      expect(studies).toHaveBeenCalledTimes(2);
+      expect(detail).toHaveBeenCalledTimes(2);
+      expect(promos).toHaveBeenCalledTimes(2);
+    });
+    expect(log).toHaveBeenCalledTimes(1);
+    // Content stayed mounted through the refetch.
+    expect(screen.getByTestId("rule-tests-entries")).toBeInTheDocument();
+  });
+
+  it("a poll tick re-polls the S1 log while S1 is the open study", async () => {
+    const log = vi.spyOn(api, "getEntryDecisions");
+    renderAt("/strategies/rule-tests?study=s1");
+    await screen.findByTestId("entry-decision-panel");
+    expect(log).toHaveBeenCalledTimes(1);
+    act(() => polls.fns[polls.fns.length - 1]!());
+    await waitFor(() => expect(log).toHaveBeenCalledTimes(2));
+  });
+
+  it("S1 renders from the screen's one entry-decisions fetch (no second request)", async () => {
+    const log = vi.spyOn(api, "getEntryDecisions");
+    renderAt("/strategies/rule-tests?study=s1");
+    expect(await screen.findByTestId("entry-decision-panel")).toBeInTheDocument();
+    expect(await screen.findByTestId("entry-decision-gate")).toBeInTheDocument();
+    expect(log).toHaveBeenCalledTimes(1);
+  });
+
+  it("an unknown ?study= id shows a notice and falls back to the first study", async () => {
+    renderAt("/strategies/rule-tests?study=nope");
+    expect(await screen.findByTestId("rule-tests-unknown-study")).toHaveTextContent("Study nope not found");
+    expect(await screen.findByTestId("rule-tests-pane-s2_atr_stop")).toBeInTheDocument();
+    expect(screen.getByTestId("rule-tests-rail-s2_atr_stop")).toHaveAttribute("aria-current", "true");
+    expect(screen.queryByText("No rule studies are registered.")).not.toBeInTheDocument();
+  });
+
+  it("an empty study list says none are registered, with no not-found notice", async () => {
+    vi.spyOn(api, "getRuleStudies").mockResolvedValue({ ...MOCK_RULE_STUDIES.lab, studies: [] });
+    renderAt("/strategies/rule-tests?study=nope");
+    expect(await screen.findByText("No rule studies are registered.")).toBeInTheDocument();
+    expect(screen.queryByTestId("rule-tests-unknown-study")).not.toBeInTheDocument();
+  });
+
+  it("entries tab: newest first, 50 at a time, with a Showing N of M caption", async () => {
+    const user = userEvent.setup();
+    const base = MOCK_RULE_STUDY_DETAIL.s2_atr_stop;
+    const entries = Array.from({ length: 120 }, (_, i) => ({
+      symbol: `T${String(i).padStart(3, "0")}`,
+      entry_ts: new Date(Date.UTC(2026, 10, 1) + i * 3_600_000).toISOString(),
+      arms_with_leg: ["A"],
+      counts: { open: 1, closed: 0, row_lost: 0 },
+    }));
+    vi.spyOn(api, "getRuleStudyDetail").mockResolvedValue({ ...base, entries } as RuleStudyDetailResponse);
+    renderAt("/strategies/rule-tests?study=s2_atr_stop&tab=entries");
+    const table = await screen.findByTestId("rule-tests-entries");
+    const rows = () => within(table).getAllByRole("row").slice(1);
+    expect(rows()).toHaveLength(50);
+    expect(rows()[0]).toHaveTextContent("T119");
+    expect(screen.getByTestId("rule-tests-entries-count")).toHaveTextContent("Showing 50 of 120");
+    await user.click(screen.getByTestId("rule-tests-entries-more"));
+    expect(rows()).toHaveLength(100);
+    await user.click(screen.getByTestId("rule-tests-entries-more"));
+    expect(rows()).toHaveLength(120);
+    expect(screen.getByTestId("rule-tests-entries-count")).toHaveTextContent("Showing 120 of 120");
+    expect(screen.queryByTestId("rule-tests-entries-more")).not.toBeInTheDocument();
+  });
+
+  it("newestFirst sorts an entry with no time last and does not mutate its input", () => {
+    const rows = [
+      { entry_ts: null as string | null, k: "none" },
+      { entry_ts: "2026-11-01T00:00:00Z", k: "old" },
+      { entry_ts: "2026-11-03T00:00:00Z", k: "new" },
+    ];
+    expect(newestFirst(rows).map((r) => r.k)).toEqual(["new", "old", "none"]);
+    expect(rows[0]!.k).toBe("none");
+  });
+
+  it("overview shows a pace estimate from the payload", async () => {
+    renderAt();
+    expect(await screen.findByTestId("rule-tests-pace-s2_atr_stop")).toHaveTextContent(
+      /About \d+ weeks? to the read point at the current pace .*hard stop at 26 weeks/
+    );
+  });
+});
+
+describe("estimatePace", () => {
+  const exit = (MOCK_RULE_STUDIES.lab.studies as RuleStudy[]).find((s) => s.study_id === "s2_atr_stop") as ReadableStudy;
+  const entry = (MOCK_RULE_STUDIES.lab.studies as RuleStudy[]).find((s) => s.study_id === "s3_entry_rules") as ReadableStudy;
+  const withProgress = (s: ReadableStudy, progress: Partial<ReadableStudy["progress"]>, pre: Partial<ReadableStudy["preregistered"]> = {}): ReadableStudy => ({
+    ...s,
+    progress: { ...s.progress, ...progress },
+    preregistered: { ...s.preregistered, ...pre },
+  });
+
+  it("exit study: planned entries over the entries-per-week pace, minus time already elapsed", () => {
+    // 10 entries in 2 weeks -> 5/week -> 100 planned takes 20 weeks, 18 more.
+    const e = estimatePace(withProgress(exit, { entries: 10, weeks_elapsed: 2 }, { planned_entries: 100, hard_stop_weeks: 26 }));
+    expect(e).toMatchObject({ kind: "weeks", weeks: 18, capped: false, hardStopWeeks: 26, unit: "entries" });
+  });
+
+  it("a re-based study measures pace from rebased_at and the hard stop from the study start", () => {
+    // 10 post-re-base entries in 1 week since the re-base -> 10/week -> 100 takes 10 weeks, 9 more.
+    // The hard stop counts from start_date (weeks_elapsed 5): 21 weeks left, so it does not bind.
+    const now = Date.parse("2026-11-27T00:00:00Z");
+    const e = estimatePace(
+      withProgress(exit, { entries: 10, weeks_elapsed: 5 }, { planned_entries: 100, hard_stop_weeks: 26, rebased_at: "2026-11-20T00:00:00Z" }),
+      now
+    );
+    expect(e).toMatchObject({ kind: "weeks", weeks: 9, capped: false, hardStopWeeks: 26 });
+  });
+
+  it("is unavailable when rebased_at is unreadable", () => {
+    const e = estimatePace(
+      withProgress(exit, { entries: 10, weeks_elapsed: 5 }, { planned_entries: 100, hard_stop_weeks: 26, rebased_at: "not a time" })
+    );
+    expect(e).toEqual({ kind: "unavailable", reason: "re-base time unreadable" });
+  });
+
+  it("is capped by the hard stop when the pace would run past it", () => {
+    // 1 entry in 5 weeks -> 500 weeks to 100; only 21 weeks remain before a 26-week hard stop.
+    const e = estimatePace(withProgress(exit, { entries: 1, weeks_elapsed: 5 }, { planned_entries: 100, hard_stop_weeks: 26 }));
+    expect(e).toMatchObject({ kind: "weeks", weeks: 21, capped: true });
+  });
+
+  it("entry study uses sessions against planned sessions", () => {
+    // 5 sessions in 1 week, 60 planned -> 12 weeks, 11 more.
+    const e = estimatePace(withProgress(entry, { sessions: 5, weeks_elapsed: 1 }, { planned_days: 60, hard_stop_weeks: 26, rebased_at: null }));
+    expect(e).toMatchObject({ kind: "weeks", weeks: 11, capped: false, unit: "sessions" });
+  });
+
+  it("says the planned count is reached instead of an estimate", () => {
+    expect(estimatePace(withProgress(exit, { entries: 100, weeks_elapsed: 4 }, { planned_entries: 100 }))).toEqual({ kind: "reached", unit: "entries" });
+  });
+
+  it.each([
+    ["zero elapsed time", { entries: 3, weeks_elapsed: 0 }, {}, /no elapsed time/],
+    ["null elapsed time", { entries: 3, weeks_elapsed: null }, {}, /no elapsed time/],
+    ["no entries yet", { entries: 0, weeks_elapsed: 2 }, {}, /no entries yet/],
+    ["entries not reported", { entries: null, weeks_elapsed: 2 }, {}, /entries observed not reported/],
+    ["planned count missing", { entries: 3, weeks_elapsed: 2 }, { planned_entries: undefined }, /planned entries not registered/],
+    ["NaN elapsed time", { entries: 3, weeks_elapsed: Number.NaN }, {}, /no elapsed time/],
+  ])("unavailable with a reason: %s", (_n, progress, pre, reason) => {
+    const e = estimatePace(withProgress(exit, progress as never, pre as never));
+    expect(e.kind).toBe("unavailable");
+    expect((e as { reason: string }).reason).toMatch(reason);
   });
 });

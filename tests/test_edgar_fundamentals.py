@@ -781,3 +781,78 @@ class TestCooldownCircuitBreaker:
 
         assert call_count["n"] == 1
         assert all(r == "0000320193" for r in results)
+
+
+# ---------------------------------------------------------------------------
+# Bug sweep 2026-11 (data layer), group C: P11
+# ---------------------------------------------------------------------------
+
+
+class TestTransportErrorsAndCikFailureMemo:
+    """Regression (P11): a transport error (URLError, socket timeout) never
+    counted toward the EDGAR breaker, and get_cik remembered nothing about a
+    failed company_tickers.json download, so a serial pre-warm paid one full
+    10 s timeout per symbol while sec.gov was unreachable."""
+
+    @pytest.mark.parametrize("make_exc", [
+        lambda: edgar_fundamentals.urllib.error.URLError(ConnectionRefusedError(111, "refused")),
+        lambda: TimeoutError("timed out"),
+    ])
+    def test_transport_errors_open_the_cooldown(self, monkeypatch, reset_edgar_state, make_exc):
+        monkeypatch.setattr(settings, "EDGAR_COOLDOWN_THRESHOLD", 3)
+        monkeypatch.setattr(settings, "EDGAR_COOLDOWN_SECONDS", 300.0)
+        monkeypatch.setattr(edgar_fundamentals, "_REQUEST_DELAY", 0.0)
+        calls = {"n": 0}
+
+        def _fake_urlopen(req, timeout=10):
+            calls["n"] += 1
+            raise make_exc()
+
+        monkeypatch.setattr(edgar_fundamentals.urllib.request, "urlopen", _fake_urlopen)
+        for _ in range(3):
+            with pytest.raises(Exception):
+                edgar_fundamentals._http_get("https://x.test/y")
+        assert edgar_fundamentals._edgar_in_cooldown() is True
+        with pytest.raises(edgar_fundamentals.EdgarUnavailable):
+            edgar_fundamentals._http_get("https://x.test/y")
+        assert calls["n"] == 3
+
+    def test_failed_ticker_map_download_is_remembered(self, monkeypatch, reset_edgar_state):
+        monkeypatch.setattr(settings, "EDGAR_COOLDOWN_SECONDS", 300.0)
+        calls = {"n": 0}
+
+        def _failing_http_get(url):
+            calls["n"] += 1
+            raise edgar_fundamentals.urllib.error.URLError("unreachable")
+
+        monkeypatch.setattr(edgar_fundamentals, "_http_get", _failing_http_get)
+        for sym in ("AAPL", "MSFT", "NVDA", "AMZN"):
+            assert edgar_fundamentals.get_cik(sym) is None
+        assert calls["n"] == 1, f"company_tickers.json was requested {calls['n']} times"
+
+    def test_ticker_map_retried_after_the_window(self, monkeypatch, reset_edgar_state):
+        monkeypatch.setattr(settings, "EDGAR_COOLDOWN_SECONDS", 300.0)
+        responses = [edgar_fundamentals.urllib.error.URLError("unreachable"),
+                     b'{"0": {"cik_str": 320193, "ticker": "AAPL", "title": "Apple Inc."}}']
+
+        def _http_get(url):
+            r = responses.pop(0)
+            if isinstance(r, Exception):
+                raise r
+            return r
+
+        monkeypatch.setattr(edgar_fundamentals, "_http_get", _http_get)
+        assert edgar_fundamentals.get_cik("AAPL") is None
+        # Window expires -> the next call downloads again and succeeds.
+        monkeypatch.setattr(edgar_fundamentals, "_cik_fetch_failed_until", 0.0, raising=False)
+        assert edgar_fundamentals.get_cik("AAPL") == "0000320193"
+
+    def test_reset_clears_the_ticker_map_failure_memo(self, monkeypatch, reset_edgar_state):
+        monkeypatch.setattr(settings, "EDGAR_COOLDOWN_SECONDS", 300.0)
+        monkeypatch.setattr(
+            edgar_fundamentals, "_http_get",
+            mock.Mock(side_effect=edgar_fundamentals.urllib.error.URLError("x")),
+        )
+        assert edgar_fundamentals.get_cik("AAPL") is None
+        edgar_fundamentals.reset_edgar_rate_limiter()
+        assert getattr(edgar_fundamentals, "_cik_fetch_failed_until", 0.0) == 0.0

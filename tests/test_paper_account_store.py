@@ -12,6 +12,19 @@ from settings import settings
 # We will use an in-memory SQLite DB for tests
 TEST_DB_URL = "sqlite:///:memory:"
 
+@pytest.fixture(autouse=True)
+def _starting_cash_100k(monkeypatch):
+    """These tests are calibrated on a $100k paper account; the field default
+    became $1M on 2026-11-25 (pinned by test_starting_cash_default_is_1m)."""
+    monkeypatch.setattr(settings, "FMP_PAPER_STARTING_CASH", 100000.0)
+
+
+def test_starting_cash_default_is_1m():
+    from settings import Settings
+
+    assert Settings.model_fields["FMP_PAPER_STARTING_CASH"].default == 1_000_000.0
+
+
 @pytest.fixture
 def store():
     # Use write mode to create tables in memory
@@ -27,7 +40,7 @@ def readonly_store(tmp_path):
 
 def test_paper_account_creation(store):
     account = store.get_account()
-    # settings.FMP_PAPER_STARTING_CASH default (see settings.py)
+    # settings.FMP_PAPER_STARTING_CASH (pinned to $100k by the autouse fixture)
     assert account.cash == 100000.0
     assert account.equity == account.cash
 
@@ -1277,6 +1290,49 @@ def test_apply_fill_refuses_non_finite_inputs(store, qty, price, fees):
     assert store.get_open_positions() == []
 
 
+@pytest.mark.parametrize("bad_kwargs", [
+    {"commission_and_fees": float("nan")},
+    {"fill_price": float("nan")},
+    {"commission_and_fees": -1.0},
+])
+def test_retry_of_filled_order_with_invalid_input_stays_a_no_op(store, bad_kwargs):
+    """Regression (bug sweep 2026-11, data layer, F4): apply_fill validated its
+    inputs BEFORE the already-FILLED idempotency check, and the reject branch's
+    _insert_order overwrote the existing row's status. So a retry of a FILLED
+    client_order_id with a NaN/invalid price or fee turned the row into
+    REJECTED (cash and position untouched), and the next valid retry passed
+    _already_filled and debited cash a second time. A FILLED id must stay a
+    no-op that returns the original result (docs/BUG_HUNTING_PROCESS.md §4.B)."""
+    fill = {"fill_price": 100.0, "commission_and_fees": 1.0}
+    assert store.apply_fill("dup-1", "AAA", "buy", 10.0, **fill) is True
+    cash_after_first = store.get_account().cash
+
+    retry = {**fill, **bad_kwargs}
+    assert store.apply_fill("dup-1", "AAA", "buy", 10.0, **retry) is True
+    [order] = [o for o in store.get_orders(limit=10) if o.client_order_id == "dup-1"]
+    assert str(getattr(order.status, "value", order.status)) == "filled"
+
+    # A later valid retry must not fill again.
+    assert store.apply_fill("dup-1", "AAA", "buy", 10.0, **fill) is True
+    assert store.get_account().cash == pytest.approx(cash_after_first)
+    [pos] = store.get_open_positions()
+    assert pos.qty == pytest.approx(10.0)
+
+
+def test_insert_order_never_downgrades_a_filled_row(store):
+    """Store-level backstop for the same bug: no reject path may rewrite a
+    FILLED paper_orders row (every reject branch goes through _insert_order)."""
+    from db_config import session_scope
+    from execution.broker_base import OrderStatus
+
+    assert store.apply_fill("dup-2", "BBB", "buy", 5.0, 50.0) is True
+    with session_scope(store.Session) as session:
+        store._insert_order(session, "dup-2", "BBB", "buy", 5.0, 0.0, None, OrderStatus.REJECTED)
+    [order] = [o for o in store.get_orders(limit=10) if o.client_order_id == "dup-2"]
+    assert str(getattr(order.status, "value", order.status)) == "filled"
+    assert order.filled_qty == pytest.approx(5.0)
+
+
 def test_entry_fees_column_added_to_existing_db_with_zero_default(tmp_path):
     # A DB created before the column existed: the ALTER adds it, and the
     # existing row's entry fees -- genuinely unknown -- default to 0.0.
@@ -1333,3 +1389,182 @@ def test_bridge_records_net_of_cost_exit_price(monkeypatch):
     assert row["exit_price"] == pytest.approx(99.8871, abs=1e-9)
     assert (row["exit_price"] - row["entry_price"]) * row["shares"] == pytest.approx(-11.29, abs=1e-9)
     assert "fill 100" in row["notes"]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Bug sweep 2026-11 (data layer, P4): NaN inputs to the multi-leg / roll fills
+# and a NaN spot in settle_expired_options.
+# docs/known_issues/data_sweep_paper_rag_jules_2026_11.md
+# ─────────────────────────────────────────────────────────────────────────────
+
+_NAN = float("nan")
+_INF = float("inf")
+
+
+def _good_spread_legs():
+    return [
+        {"symbol": "AAPL 2026-09-18 $150.00 CALL", "side": "buy", "qty": 1.0, "fill_price": 500.0},
+        {"symbol": "AAPL 2026-09-18 $155.00 CALL", "side": "sell", "qty": 1.0, "fill_price": 300.0},
+    ]
+
+
+@pytest.mark.parametrize("leg_override,kwargs_override", [
+    ({"fill_price": _NAN}, {}),
+    ({"fill_price": _INF}, {}),
+    ({"qty": _NAN}, {}),
+    ({"qty": 0.0}, {}),
+    ({}, {"net_cash_impact": _NAN}),
+    ({}, {"commission_and_fees": _NAN}),
+    ({}, {"commission_and_fees": -1.0}),
+    ({}, {"collateral_required": _NAN}),
+])
+def test_apply_multi_leg_fill_rejects_non_finite_inputs(store, leg_override, kwargs_override):
+    """`price <= 0.0` is False for NaN, so a NaN leg price used to fill, and a
+    NaN net_cash_impact made `acc.cash_balance += net_cash_impact` turn the
+    paper cash balance NaN for good. The whole order must be REJECTED with
+    cash and positions untouched."""
+    legs = _good_spread_legs()
+    legs[1] = {**legs[1], **leg_override}
+    kwargs = dict(
+        client_order_id="multi_nan", symbol="AAPL", strategy_name="Bull Call Spread",
+        contracts=1, legs=legs, net_cash_impact=-201.30, commission_and_fees=1.30,
+    )
+    kwargs.update(kwargs_override)
+    cash_before = store.get_account().cash
+    assert store.apply_multi_leg_fill(**kwargs) is False
+    assert store.get_account().cash == pytest.approx(cash_before)
+    assert store.get_open_positions() == []
+    [order] = store.get_orders()
+    assert order.status == OrderStatus.REJECTED
+
+
+@pytest.mark.parametrize("close_leg_override,kwargs_override", [
+    ({"fill_price": _NAN}, {}),
+    ({"fill_price": None, "raw_price": _NAN}, {}),
+    ({"qty": _NAN}, {}),
+    ({}, {"net_cash_impact": _NAN}),
+    ({}, {"commission_and_fees": _NAN}),
+    ({}, {"collateral_required": _NAN}),
+])
+def test_apply_roll_fill_rejects_non_finite_inputs(store, close_leg_override, kwargs_override):
+    """Same NaN hole as the multi-leg fill: a NaN leg price (or the
+    net_cash_impact derived from it) must reject the roll, never NaN the cash."""
+    close_legs = [{"symbol": "AAPL 2026-09-18 $150.00 CALL", "side": "sell", "qty": 1.0,
+                   "fill_price": 550.0, **close_leg_override}]
+    open_legs = [{"symbol": "AAPL 2026-10-16 $150.00 CALL", "side": "buy", "qty": 1.0, "fill_price": 600.0}]
+    cash_before = store.get_account().cash
+    assert store.apply_roll_fill(
+        client_order_id="roll_nan", symbol="AAPL", close_legs=close_legs,
+        open_legs=open_legs, contracts=1, **kwargs_override,
+    ) is False
+    assert store.get_account().cash == pytest.approx(cash_before)
+    assert store.get_open_positions() == []
+    [order] = store.get_orders()
+    assert order.status == OrderStatus.REJECTED
+
+
+@pytest.mark.parametrize("bad_spot", [_NAN, _INF, -5.0, 0.0])
+def test_settle_expired_options_unknown_spot_skips_never_settles_worthless(store, bad_spot):
+    """A NaN spot is truthy, and `max(0.0, nan - strike)` is 0.0, so an
+    in-the-money option used to settle EXPIRED worthless. A non-finite or
+    non-positive spot is "spot unknown": leave the position open this run."""
+    from datetime import date
+
+    assert store.apply_fill("itm_call", "AAPL 2023-01-20 $150.00 CALL", "buy", 2.0, 5.0, status="FILLED")
+    cash_before = store.get_account().cash
+
+    class BadQuote:
+        price = bad_spot
+
+    class Provider:
+        def get_quotes_batch(self, symbols):
+            return {s.upper(): BadQuote() for s in symbols}
+
+    settled = store.settle_expired_options(market_provider=Provider(), current_date=date(2024, 1, 1))
+    assert settled == []
+    assert store.get_account().cash == pytest.approx(cash_before)
+    [pos] = store.get_open_positions()
+    assert pos.qty == pytest.approx(2.0)
+def test_entry_snapshot_client_order_id_index_exists_after_write_init(tmp_path):
+    from sqlalchemy import inspect
+
+    s = PaperAccountStore(db_url=f"sqlite:///{tmp_path / 'idx.db'}")
+    names = {i["name"] for i in inspect(s.engine).get_indexes("paper_entry_snapshots")}
+    assert "ix_paper_entry_snapshots_client_order_id" in names
+    # Also added to a table that predates the index.
+    with s.engine.begin() as conn:
+        conn.exec_driver_sql("DROP INDEX ix_paper_entry_snapshots_client_order_id")
+    s2 = PaperAccountStore(db_url=f"sqlite:///{tmp_path / 'idx.db'}")
+    names = {i["name"] for i in inspect(s2.engine).get_indexes("paper_entry_snapshots")}
+    assert "ix_paper_entry_snapshots_client_order_id" in names
+
+
+def test_open_position_entry_info_by_strategy_one_read(store):
+    """(entry_ts, entry_snapshot_id) per open position, in one read; unknown
+    values stay None (pilots/paper_portfolio.py uses it for the session tags)."""
+    from datetime import datetime
+
+    with session_scope(store.Session) as s:
+        s.add(PaperPosition(symbol="AAPL", strategy_id="main_pipeline", qty=2.0, avg_entry_price=100.0,
+                            entry_ts=datetime(2026, 11, 25, 15, 0), entry_snapshot_id="snap_a"))
+        s.add(PaperPosition(symbol="msft", strategy_id="main_pipeline", qty=1.0, avg_entry_price=50.0))
+        s.add(PaperPosition(symbol="GONE", strategy_id="main_pipeline", qty=0.0, avg_entry_price=10.0,
+                            entry_snapshot_id="snap_closed"))
+        s.add(PaperPosition(symbol="AAPL", strategy_id="module/x", qty=1.0, avg_entry_price=100.0,
+                            entry_snapshot_id="snap_other"))
+    info = store.open_position_entry_info_by_strategy(["main_pipeline"])
+    assert info == {
+        ("main_pipeline", "AAPL"): (datetime(2026, 11, 25, 15, 0), "snap_a"),
+        ("main_pipeline", "MSFT"): (None, None),
+    }
+    assert store.open_position_entry_info_by_strategy([]) == {}
+
+
+def test_open_position_entry_info_by_strategy_missing_table(tmp_path):
+    """A fresh database with no paper_positions table yet means no positions."""
+    db_file = tmp_path / "empty.db"
+    sqlite3.connect(db_file).close()
+    ro = PaperAccountStore(db_url=f"sqlite:///{db_file}", readonly=True)
+    assert ro.open_position_entry_info_by_strategy(["main_pipeline"]) == {}
+
+
+# ---------------------------------------------------------------------------
+# get_account_and_positions: one DB read, one live mark
+# ---------------------------------------------------------------------------
+
+def test_get_account_and_positions_matches_the_two_calls_with_one_mark(store):
+    calls = []
+
+    def fake_prices(symbols):
+        calls.append(list(symbols))
+        return {"AAPL": 160.0}  # MSFT has no quote: valued at cost and flagged
+
+    with patch("data.paper_account_store._fetch_stock_prices", side_effect=fake_prices):
+        store.apply_fill("both_1", "AAPL", "buy", 10.0, 150.0, 0.0)
+        store.apply_fill("both_2", "MSFT", "buy", 2.0, 300.0, 0.0)
+        account = store.get_account()
+        positions = store.get_open_positions()
+        calls.clear()
+
+        both_account, both_positions = store.get_account_and_positions()
+
+    assert len(calls) == 1  # priced once, not once per call
+    assert both_account == account
+    assert both_positions == positions
+    assert both_account.equity == account.cash + 1600.0 + 600.0
+    assert {p.symbol: p.mark_is_estimated for p in both_positions} == {"AAPL": False, "MSFT": True}
+    assert store.last_unpriced_symbols == ["MSFT"]
+
+
+def test_get_account_and_positions_with_no_positions_does_not_mark(store):
+    with patch("data.paper_account_store._fetch_stock_prices") as fetch:
+        account, positions = store.get_account_and_positions()
+    fetch.assert_not_called()
+    assert positions == []
+    assert account.equity == account.cash == account.buying_power == 100000.0
+
+
+def test_get_account_and_positions_readonly_missing_tables_keeps_the_old_shapes(readonly_store):
+    account, positions = readonly_store.get_account_and_positions()
+    assert (account.equity, account.cash, account.buying_power) == (0.0, 0.0, 0.0)
+    assert positions == []
