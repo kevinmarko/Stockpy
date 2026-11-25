@@ -196,7 +196,20 @@ def test_fractional_kelly_non_finite_p_is_nan():
     assert math.isnan(fractional_kelly(float("inf"), 2.0))
 
 
-def test_per_strategy_estimate_drops_bad_rows_and_recounts():
+@pytest.fixture
+def per_strategy_ids_are_model_evidence(monkeypatch):
+    """Per-strategy Kelly reads model evidence only (since 2026-11-25:
+    ``MODEL_TRADE_STRATEGIES`` allowlist and ``KELLY_SAMPLE_START_DATE`` cut,
+    docs/known_issues/per_strategy_kelly_sample_bypassed_model_policy_2026_11.md).
+    The bad-row / breakeven tests below run on the synthetic id ``"s"`` with
+    no entry dates, so they allowlist it and lift the date cut."""
+    from settings import settings
+
+    monkeypatch.setattr(settings, "MODEL_TRADE_STRATEGIES", ["main_pipeline", "s"])
+    monkeypatch.setattr(settings, "KELLY_SAMPLE_START_DATE", "")
+
+
+def test_per_strategy_estimate_drops_bad_rows_and_recounts(per_strategy_ids_are_model_evidence):
     from sizing.kelly import estimate_win_rate_and_payoff_per_strategy
 
     df = _even_book()
@@ -212,7 +225,7 @@ def test_per_strategy_estimate_drops_bad_rows_and_recounts():
     assert fractional_kelly(p, b) == 0.0
 
 
-def test_bootstrap_and_per_strategy_returns_skip_bad_rows():
+def test_bootstrap_and_per_strategy_returns_skip_bad_rows(per_strategy_ids_are_model_evidence):
     from sizing.kelly import _get_per_strategy_returns, bootstrap_kelly_confidence
 
     df = _even_book()
@@ -273,7 +286,7 @@ def test_breakeven_only_losses_leave_b_undefined():
     assert math.isnan(b)
 
 
-def test_per_strategy_estimate_uses_the_same_breakeven_convention():
+def test_per_strategy_estimate_uses_the_same_breakeven_convention(per_strategy_ids_are_model_evidence):
     from sizing.kelly import estimate_win_rate_and_payoff_per_strategy
 
     df = _book_from_returns([0.04] * 15 + [-0.02] * 10 + [0.0] * 10)

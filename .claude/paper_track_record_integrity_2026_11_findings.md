@@ -41,3 +41,41 @@ reported as an operator item rather than changed here.
 hand. It now calls `execution/module_sleeve_ids.py::main_pipeline_risk_positions`, the same filter
 under a name. Behaviour is unchanged; `test_orchestrator_builds_its_risk_context_with_the_shared_filter`
 pins the call site.
+
+## After the fix, measured 2026-11-25
+
+Command: `.venv/bin/python -m pytest tests/test_paper_track_record_integrity_e2e.py -q -p no:cacheprovider`
+Result: **15 passed, 0 failed.**
+
+| # | Property | Result |
+|---|---|---|
+| 1 | Freeze count = closed main_pipeline trades only | PASS (unchanged: 6 on the fixture, before and after) |
+| 2 | Aggregate Kelly sample | PASS (unchanged: n_sample 5, n_model_all 6) |
+| 3 | Per-strategy Kelly sample | **PASS after fix**: n = 5 (was 7); cold-start scale-in 5/30; sleeve and manual ids have 0 evidence |
+| 4 | Isolation of sleeves, rule arms, shadow legs, manual, hedge | PASS |
+| 5 | P&L attribution adds up | PASS |
+| 6 | Close across a restart counted once | PASS |
+| 7 | Partial close | PASS (close-event semantics, see the note above) |
+| 8 | Same-day re-entry not merged | PASS |
+
+Fix: `sizing/kelly.py::_per_strategy_model_sample`, which applies the `execution/model_trade_policy.py`
+rule and the `KELLY_SAMPLE_START_DATE` cut. Write-up:
+`docs/known_issues/per_strategy_kelly_sample_bypassed_model_policy_2026_11.md`.
+Regression: `tests/test_kelly_per_strategy.py::TestModelEvidenceOnly`. All 4 tests, plus the e2e
+per-strategy test, fail on the pre-fix `sizing/kelly.py` (checked by swapping the old file in) and
+pass after.
+
+**Live impact.** The live paper track record count is unchanged, because `feature_freeze_status`
+does not read Kelly. The live Kelly sample is unchanged too: no production caller passes a
+`strategy_id`, so production sizing always takes the aggregate path. On the fixture the
+per-strategy sample drops from 7 to 5.
+
+## Operator items (not changed here)
+
+1. **Partial-close counting semantics.** The track record and Kelly count close events, not round
+   trips, so a 2-slice close counts 2. That is unreachable for main_pipeline today, which always
+   sells its whole held quantity. Decide whether the 50-trade target should count round trips
+   before any partial-exit rule (e.g. a TRIM) is added to the pipeline.
+2. **Freeze count and option contracts.** `feature_freeze_status.pipeline_owned` does not drop
+   option-contract symbols, though Kelly's policy does. main_pipeline trades no options today, so
+   nothing differs; it only matters if the pipeline ever books an option under `main_pipeline`.
