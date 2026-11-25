@@ -428,11 +428,14 @@ below comes from a defect found on 2026-11-22.
   `conftest.py::pytest_configure` installs `tests/_offline_network_guard.py` once per process (xdist
   controller and each worker, so collection-time imports and module-/session-scoped fixtures are covered), and
   the `tryfirst` `pytest_runtest_setup` / `pytest_runtest_teardown` hooks switch it per test through a global
-  flag. While it is on, every non-loopback `urllib` / `requests` / `curl_cffi` call fails the way a refused
-  connection does, and `data.edgar_fundamentals._http_get` is refused before its throttle (a test that mocks
-  `urlopen` drives the real function). A test that really needs the live network is
+  flag. While it is on, every non-loopback `urllib` / `requests` / `curl_cffi` / `httpx` call and every
+  external `socket.socket.connect` (smtplib, asyncio, anything on `socket`) fails the way a refused connection
+  does, and `data.edgar_fundamentals._http_get` is refused before its throttle (a test that mocks `urlopen`
+  drives the real function). A loopback address on a configured proxy's port counts as external (the sandbox
+  egress proxy listens on `127.0.0.1`). A test that really needs the live network is
   `@pytest.mark.network` (function, class, module or parametrize level); nothing else opts in or out, so never
-  add a per-module `usefixtures("block_external_network")`. Raw `socket.connect` is not blocked.
+  add a per-module `usefixtures("block_external_network")`. Not covered: native C clients, uvloop, DNS,
+  subprocesses.
   `tests/test_offline_network_guard_pinned.py` pins it, including that a module making a real `yf.download` /
   `requests` / `urlopen` call is `network`-marked (`docs/known_issues/offline_suite_hidden_network_2026_11.md`).
   `OUTPUT_DIR` and `LOCAL_DATA_ROOT` are redirected differently: the root `conftest.py` sets each as an
