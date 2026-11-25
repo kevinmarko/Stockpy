@@ -21,8 +21,8 @@ Plan: `.claude/paper_corporate_actions_implementation_plan.md`. Write-up:
     splits, newest first) × raw dividend; signed by side; pay date = FMP `paymentDate` or the
     ex-date. `pay_due_dividends(today)`: accrued → paid with the cash, one transaction.
   * Equity (`get_account`, `get_account_and_positions`) adds unpaid accruals; buying power does not.
-  * `closed_trade_stats_by_strategy` folds income into `realized_pnl` (+ `trade_realized_pnl`,
-    `income_pnl`); `n`/`wins` stay trades only.
+  * `closed_trade_stats_by_strategy` unchanged (closed trades only); income via
+    `corporate_action_income_by_strategy` (review item 2).
 * `execution/paper_corporate_actions.py` — the runner: watchlist (positions of every strategy +
   open shadow legs, earliest anchor per symbol), per symbol splits then dividends, once per ET
   session, `may_persist` before every write, then payments.
@@ -58,3 +58,25 @@ cached elsewhere (entry-snapshot ATR for the ATR stops, rule-shadow anchors) are
 * That the operator's FMP plan serves `/splits` (connector-checked only). Out of plan = every
   split fetch fails closed with a WARNING each cycle.
 * No live daemon cycle was run.
+
+## Review round 1 (coordinating session, 2026-11-25)
+
+1. **Visibility** — `snapshot_summary` → `state_snapshot.json` `paper_corporate_actions`
+   (orchestrator-only, pinned in `tests/test_state_snapshot_parity.py`): counts, `fetch_failed`,
+   `unknown_entry_ts`, `new_attention`, and the ledger's outstanding `attention` items every
+   cycle; one high-priority `alerting.notify` per newly found item.
+2. **Contract** — `closed_trade_stats_by_strategy` reverted to closed trades only (no
+   income-only rows). Consumers checked: `forward_test_sleeves.py` (`SleeveState.income_pnl`,
+   report `income_pnl`), `module_sleeves.py` (`plan_module_sleeve(income_pnl=)`, report),
+   `rule_arm_sleeves.py` (`_Sleeve.income`, since-start income by ET ex-date, report),
+   `pilots/forward_tests.py` (`income_pnl`, None when unreadable). No gate reads
+   `realized_pnl` other than sleeve equity; every consumer uses `stats.get(sid) or {}`.
+3. **Late split** — `_rebase_split_through_fills` rebuilds the basis exactly; old-basis closes
+   flagged, unrebuildable fills skipped loudly. Both in the snapshot and pushed once.
+4. **Per-symbol isolation** — `_process_symbol` in its own try/except; `error:SYM`, no
+   marker, retried next cycle.
+5. **Open orders** — none can rest: only FILLED/REJECTED rows are stored; `ACCEPTED` is an
+   in-memory dry-run/duplicate result; `cancel_order` returns False. Nothing to adjust.
+
+Also merged `origin/main` (no force-push): took main's generated settings artifacts (#1462:
+PRs leave them alone) and kept both sides' rows in `docs/known_issues/README.md`.

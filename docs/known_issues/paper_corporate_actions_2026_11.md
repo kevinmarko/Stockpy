@@ -54,16 +54,22 @@ cash +$100.00 on the pay date; short **$0.00** (was +$100.00), cash −$100.00 o
 
 * The first cycle after deploy applies every past split and books every past dividend for open
   paper positions held across them (catch-up; only ex-dates after the position's `entry_ts`).
-* Account equity includes accrued, unpaid dividends; `closed_trade_stats_by_strategy`'s
-  `realized_pnl` (and so every sleeve's equity and the forward-test read) includes dividend income.
+* Account equity includes accrued, unpaid dividends. Every sleeve's equity includes its dividend
+  income, reported apart as `income_pnl` (sleeve reports, `pilots/forward_tests.py`).
+  `closed_trade_stats_by_strategy` is unchanged: closed trades only.
 
 ## Not handled (operator items)
 
 * A position with **unknown `entry_ts`** (legacy rows) is never adjusted: whether it was held
   across the ex-date cannot be told. Logged at WARNING each run, skipped rows at ERROR.
-* A position that **traded after a split it missed** (FMP down on the ex-date and a fill on the
-  symbol before the split was applied) is skipped with reason `fills_after_ex_date`: its pre-
-  and post-split cost cannot be separated. Fix by hand from `paper_corporate_action_effects`.
+* A position that **traded after a split it missed** (FMP listed it late, or was down on the
+  ex-date, and the symbol filled before the split was applied) is rebuilt exactly from its fills:
+  average-cost bookkeeping is walked back to the prior close, the split applied there, and the
+  fills replayed. Closes booked after the ex-date keep their (old-basis) realized P&L — the
+  closed-trade ledger is never rewritten — and are flagged
+  (`closed_trades_after_ex_on_old_basis=N`). A fill with no usable price cannot be rebuilt: that
+  position is skipped (`fills_after_ex_date_unreconstructable`). Both stay in the state
+  snapshot's `paper_corporate_actions.attention` every cycle and send one high-priority push.
 * A dividend for a position **closed before the catch-up ran** (opened before the ex-date,
   fully closed after it, the dividend not yet booked) is not booked: only open positions are
   scanned.
@@ -72,6 +78,21 @@ cash +$100.00 on the pay date; short **$0.00** (was +$100.00), cash −$100.00 o
 * Options, special/stock dividends paid in shares, spin-offs, mergers and symbol changes are out
   of scope. Shadow legs are rebased for splits but earn no dividends (they measure price exits).
 * No borrow fee on paper shorts (audit P2 remainder).
-* `fmp_client.splits` was shape-checked through the FMP connector, not against the operator's own
-  plan; an out-of-plan 403 latches the endpoint for the process and every split fetch then fails
-  closed (nothing applied, WARNING every cycle).
+* Plan coverage: the coordinating session probed the operator's live FMP plan on 2026-11-25:
+  `/splits` and `/dividends` both return data (NVDA 10:1 on 2024-06-10; a $0.25 dividend paying
+  2026-12-23). An out-of-plan 403 would latch the endpoint and every fetch would fail closed.
+
+## Visibility
+
+`state_snapshot.json` → `paper_corporate_actions` (null when the step did not run that cycle):
+splits applied / positions skipped, dividends booked / skipped, payments, `fetch_failed`
+(`split:SYM`, `dividend:SYM`, `error:SYM` — each retried next cycle, and a failed split fetch
+holds back that symbol's dividends), `unknown_entry_ts`, `new_attention` and `attention` (the
+ledger's outstanding skipped/old-basis items). One symbol's failure never skips the others.
+
+## Open orders
+
+No paper order rests across sessions, so none needs a split adjustment: the store writes only
+FILLED or REJECTED `paper_orders` rows (every `_insert_order` call), `FMPPaperBroker` fills or
+rejects each order at submission (`cancel_order` returns False: nothing rests), and `ACCEPTED`
+exists only as an in-memory result for dry-run and duplicate submissions, never stored.

@@ -64,9 +64,9 @@ coordinating session (plan approved there; no plan mode). Source findings:
   amounts are counted in account equity (like a broker's dividend accrual) so equity is
   continuous over the ex-date; buying power stays cash-only until paid.
 * Not a trade: no `paper_orders` row, no closed trade, nothing in `transactions_store`/Kelly, no
-  freeze count. Attributed to the holding `strategy_id`; `closed_trade_stats_by_strategy`
-  folds it into `realized_pnl` (new keys `trade_realized_pnl`, `income_pnl`) so every sleeve's
-  equity and the forward-test read include it.
+  freeze count. Attributed to the holding `strategy_id`; every sleeve adds it to its equity
+  and reports it as `income_pnl`, apart from realized trade P&L; `closed_trade_stats_by_strategy`
+  stays closed trades only (changed after review, item 2).
 
 ### Cycle hook
 `PaperCorporateActionsStep` right after `AsyncDataFetchStep` (the first point the synthetic flag
