@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "9232140e377dfce3d8cc9792209e78d2ada911e1",
+    "git_commit": "6a0a66ab55e7ae347ffdb4d498915a0a536e7759",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3196,7 +3196,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 455,
+    "files_scanned": 460,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [
@@ -3230,22 +3230,23 @@
     ],
     "distinct_settings_alias_count": 27,
     "form_a_attribute": {
-      "total_reads": 903,
+      "total_reads": 906,
       "distinct_fields": 283,
       "counts": {
         "OUTPUT_DIR": 135,
         "LOCAL_DATA_ROOT": 35,
-        "SIGNAL_WEIGHTS": 22,
+        "SIGNAL_WEIGHTS": 23,
         "DISABLED_SIGNAL_MODULES": 18,
         "FRED_API_KEY": 13,
         "FORECAST_SKILL_WINDOW_DAYS": 12,
         "DEFAULT_TICKERS": 11,
+        "KELLY_CAP": 11,
         "REGIME_SIGNAL_WEIGHTS": 11,
         "BARS_BACKFILL_DAYS": 10,
-        "KELLY_CAP": 10,
         "FORECAST_SKILL_MIN_OBS": 8,
         "MAX_LEVERAGE": 8,
         "HISTORICAL_STORE_ENABLED": 7,
+        "KELLY_FRACTION": 7,
         "MAX_POSITION_WEIGHT": 7,
         "ORCHESTRATOR_API_PORT": 7,
         "VOL_TARGET": 7,
@@ -3256,7 +3257,6 @@
         "HMM_CREDIT_SPREAD_SERIES": 6,
         "HMM_N_ITER": 6,
         "HMM_RETRAIN_FREQ_DAYS": 6,
-        "KELLY_FRACTION": 6,
         "STATE_API_TOKEN": 6,
         "AI_CHAT_TIMEOUT_SECONDS": 5,
         "CORS_ALLOWED_ORIGINS": 5,
