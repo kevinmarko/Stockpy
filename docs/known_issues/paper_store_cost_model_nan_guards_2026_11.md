@@ -69,8 +69,17 @@ matches how the rest of this file treats a non-positive quote.
 
 Before the fix 14 of these failed. After it, all 22 pass.
 
+## 3. The paper broker passed a NaN market cap through (follow-up)
+
+`FMPPaperBroker.submit_order` parsed the quote's cap with `float(raw) if raw else None`. NaN is
+truthy, so a NaN, +/-inf or the JSON string `"NaN"` reached `calculate_cost` as a number. After
+section 1 the price was already right, but the broker still handed on a value that looks like a
+measurement where a missing cap should be `None`, and the cost model logged a warning per order.
+The broker now turns a non-finite cap into `None` itself, with its own warning naming the symbol.
+Test: `tests/test_fmp_paper_broker.py::test_submit_order_nonfinite_market_cap_uses_none` (4 cases,
+all red before, green after). The fill price and cost do not change.
+
 ## Not changed
 
-The broker's `float(raw) if raw else None` still lets a NaN through to the cost model (now handled
-there for every caller). A non-numeric `marketCap` string still rejects the order as "FMP quote
-failed" (fail-closed; sweep P2 notes no evidence FMP sends one).
+A non-numeric `marketCap` string (e.g. `"abc"`) still raises inside the quote block and rejects the
+order as "FMP quote failed" (fail-closed; sweep P2 notes no evidence FMP sends one).

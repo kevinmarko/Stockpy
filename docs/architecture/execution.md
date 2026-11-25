@@ -103,6 +103,51 @@
 
 - **Paper-trade `strategy_id` standardization + Strategy Report Card (2026-09-06)** — see `docs/known_issues/paper_trade_strategy_id_vocabulary.md` for the full incident/fix write-up. The options-desk paper-trade writers (`pilots/dispersion_trading.py`, `pilots/copula_stat_arb.py`, `pilots/zero_dte_engine.py`, `execution/options_paper_executor.py`) were moved off free-text Title Case labels (`"Dispersion Arbitrage"`, `"Copula Stat Arb"`, `"0DTE Momentum Breakout"`, `"Earnings Crush"`) onto ten new `pilots.catalog` Pilot `id` slugs (`dispersion-trading`, `copula-stat-arb`, `zero-dte-momentum-breakout`, `earnings-crush`, `put-credit-spread`, `call-credit-spread`, `call-debit-spread`, `put-debit-spread`, `covered-call`, `iron-condor` — the last six resolved via a new `pilots.catalog.OPTIONS_DIRECTIVE_STRATEGY_TO_PILOT_ID` lookup keyed on `technical_options_engine.py`'s real `directive["Strategy"]` string), closing the Kelly-warm-up fragmentation the known-issues doc describes. All ten catalog entries are `weights={}` + `followable=False` (`category="Options"`) — options-desk paper-trading Pilots surfaced for report-card visibility, not yet real followable strategies. **`GET /strategy/report-card`** (`api/pilots_api.py`, fail-open `require_read_token`) is a new read endpoint backed by `pilots/strategy_report_card.py::strategy_report_card_rows()`, which cross-references each catalog Pilot's validated backtest (`ValidationHistoryStore.get_latest_per_strategy()`, the "predicted" side) against its real paper-trading history (`PaperAccountStore.get_full_closed_trades()`, the "actual" side, normalized onto the new ids via the module's own `LEGACY_STRATEGY_ID_ALIASES` map so pre-standardization trades still attribute). Every realized statistic is gated behind `MIN_TRADES_FOR_VERDICT = 10` — below 10 closed trades the row reports an honest `None`/"insufficient sample" reason rather than a noisy or fabricated verdict (CONSTRAINT #4). `main_pipeline` attribution and `execution/queue_builder.py`'s `"advisory"`/`"composed"` bucket remain deliberately out of scope (no principled single-strategy owner for a weighted-sum ensemble decision); `"Manual Trade"`, `"untagged"`, and `"Delta Hedge"` remain legitimate non-Pilot buckets.
 
+## Paper cost calibration vs real fills (2026-11)
+
+`validation/paper_cost_calibration.py` (pure: no I/O) and its CLI `scripts/paper_cost_calibration.py`
+(`python -m scripts.paper_cost_calibration --help`) measure whether `TieredCostModel`, as
+`FMPPaperBroker` applies it, charges what real Robinhood fills cost. This is **read-only analysis**.
+It changes no fill, cost or sizing behaviour and writes no store. Fills come from
+`BrokerFillsStore(readonly=True).all_fills()`, which uses a database-level read-only engine, or from
+`--fills-json`. The output is markdown on stdout or at `--out`. Nothing under `sizing/` or
+`execution/` imports it, so broker fills stay out of Kelly (`tests/test_broker_fills_store.py`'s
+guard still holds).
+
+- **Reference price, never fabricated.** The mid of a supplied bid/ask quote (`--quotes-csv`) at or
+  before the fill is used first. Otherwise the reference is the close of the last intraday bar that
+  **ended** at or before the fill (`--bars-dir` CSVs, or `--fetch` = FMP `/historical-chart/{interval}`;
+  only `1hour` was ever live-probed on the Starter plan). Bars are read as `America/New_York` wall
+  time labelled by bar start (`--bars-tz`, `--bar-label`). A bar that ends after the fill is never
+  read, so the reference cannot include the fill itself. A reference older than 300 s, or more than
+  500 bps from the fill (a split or a bad bar), leaves the fill **unmeasured**: it is listed with
+  the reason and excluded. No bid/ask history is archived by the platform; the extended-hours
+  `ExtendedQuoteBook` is live-only.
+- **Realized slippage** = side_sign × (fill − reference) / reference × 1e4, so **positive = cost to
+  us**.
+- **Model** = default `TieredCostModel().calculate_cost(side, qty, reference, order_type,
+  market_cap, spread_paid=session == "extended")`, exactly as the paper broker builds it. The
+  compared figure is the *implicit* part (half-spread + market-order slippage). Fees are reported but
+  kept out of the gap, because Robinhood charges regulatory fees outside the fill price. Session
+  comes from `shared.market_hours.paper_session` with the offline holiday-aware clock. *Regular*
+  sessions compare against the tier spread + slippage. *Extended* sessions are filled by paper at
+  the real ask/bid, so they compare against the quote's half-spread and have no model figure without
+  a quote. *Other* (overnight, holiday) has no paper equivalent. Tier comes from today's FMP quote
+  `marketCap` (`--fetch`) or `--market-caps`. An unknown cap uses `UNKNOWN_MARKET_CAP_TIER`, like the
+  paper broker.
+- **Aggregation** by all / tier / side / session / order size (<$1k, $1k–10k, $10k–100k, ≥$100k):
+  n, median, IQR, mean with a seeded iid percentile bootstrap 95% CI (10,000 draws), and the gap
+  (realized − model). Verdict on the gap CI: entirely above 0 = "model too cheap" (paper is
+  optimistic); below 0 = "model too expensive"; otherwise "within noise". Fewer than 10 compared
+  fills = "too few fills". The local bootstrap is used because `validation/lab_stats.py` is
+  moving-block for daily series and `cluster_bootstrap.py` is clustered; per-fill slippage is close
+  to independent.
+- **Known limits.** Fill time is Robinhood's `last_transaction_at`, and a multi-execution order's
+  average price spans earlier executions. Robinhood fills carry no order type (`--order-type`,
+  default market). Market caps are current, not as of the fill. Retuning `spread_bps_by_liquidity`
+  or `slippage_bps_market_order` from this report would change paper behaviour, so it needs its own
+  plan and PR. Tests: `tests/test_paper_cost_calibration.py`.
+
 ## Future extension point — automated Robinhood execution (not implemented)
 
 `settings.BROKER_BACKEND` is `Literal["fmp_paper"]` today; it could eventually accept `"robinhood"` as a second value. A going-live run resolves to no broker (`resolve_broker_backend()` returns `None`) rather than falling through to a live broker in `main_orchestrator.py::_execute_broker_orders` and `broker_live_execution_mcp.py`'s broker-construction helper — so this is a **documentation reservation only, zero behavior change** until a `RobinhoodBroker` class actually exists and is wired into that branch. A future `RobinhoodBroker(BrokerBase)` would need to implement the same six abstract async methods `FMPPaperBroker` already implements (the archived `AlpacaBroker` did too) — `submit_order`, `cancel_order`, `get_open_positions`, `get_account`, `get_orders`, `stream_trade_updates` (see `execution/broker_base.py`'s `BrokerBase` class) — using `FMPPaperBroker` as the implementation template, and would plug into `main_orchestrator.py`'s fully-automated pathway (A) above exactly like it does. This is genuinely new, unstarted work, not a small wrapper: it requires real `robin_stocks` order-submission code that does not exist anywhere in this codebase today — every existing `data/robinhood_*.py` module (`robinhood_login.py`, `robinhood_session.py`, `robinhood_portfolio.py`) is read-only (account/portfolio snapshots and login), never order placement. Building this would also mean deciding how it coexists with pathway (B)'s human-confirmed queue+skill bridge above, which remains the only sanctioned way to place a real Robinhood order until this extension point is built out.
