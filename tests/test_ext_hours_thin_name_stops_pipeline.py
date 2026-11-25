@@ -575,3 +575,94 @@ def test_rule_arm_stop_on_a_fill_usable_bid_is_held_when_the_submission_bid_reco
     eee = [o for o in b["orders"] if o["symbol"] == "EEE"]
     assert eee and eee[0]["status"] == "skipped" and eee[0]["error"] == "stop_not_confirmed"
     assert not [i for i in broker.submitted if i.symbol == "EEE"]
+
+
+# ---------------------------------------------------------------------------
+# G. Batch 2 review: an extended ATR stop with no finite level fails closed
+#    (evaluate_atr_stop cannot produce one today; the guard is defence in depth)
+# ---------------------------------------------------------------------------
+
+def _nan_level(monkeypatch, fn_name):
+    import dataclasses
+
+    from execution import paper_entry_rules as per
+
+    real = getattr(per, fn_name)
+
+    if fn_name == "evaluate_atr_stops":
+        def _patched(**kw):
+            trig, skips = real(**kw)
+            return {s: dataclasses.replace(d, stop_level=float("nan")) for s, d in trig.items()}, skips
+    else:
+        def _patched(**kw):
+            d, why = real(**kw)
+            return (None if d is None else dataclasses.replace(d, stop_level=float("nan"))), why
+    monkeypatch.setattr(per, fn_name, _patched)
+
+
+def test_pipeline_stop_check_stop_with_nan_level_is_not_sent(monkeypatch):
+    """Same prints as the forced-refresh test that SENDS (fresh bid 94.5 below
+    the stop), but the stop level is NaN: the fresh bid cannot be checked
+    against it, so the stop is held (stop_not_confirmed), never sent blind."""
+    broker, telemetry_mock = _stop_env(monkeypatch)
+    _nan_level(monkeypatch, "evaluate_atr_stops")
+    payloads = {1: _quote(95.0, 95.05, POST_NOW - timedelta(minutes=30)),
+                2: _quote(94.5, 94.6, POST_NOW - timedelta(seconds=5))}
+    book = _book({"SPY": lambda n: payloads.get(n, payloads[2])}, lambda: POST_NOW)
+    out: dict = {}
+    _run(_hold_df(), session="post", book=book, ext_quotes_out=out)
+
+    assert broker.submitted == []
+    assert out["not_sent"] == {"SPY": "stop_not_confirmed"}
+    assert any("ATR stop SPY not confirmed: no finite stop level" in s for s in _lines(telemetry_mock.info))
+
+
+def test_pipeline_fill_usable_stop_with_nan_level_is_not_sent(monkeypatch):
+    """#1472 re-checks EVERY extended stop's level at submission. A stop
+    triggered on a fill-usable bid (95 <= 96) whose level is NaN is held too,
+    even with a submission bid (94.5) under the real stop."""
+    broker, telemetry_mock = _stop_env(monkeypatch)
+    _nan_level(monkeypatch, "evaluate_atr_stops")
+    book = _book({"SPY": _quote(95.0, 95.05, POST_NOW - timedelta(seconds=20))}, lambda: POST_NOW)
+    monkeypatch.setattr(eq, "fresh_exit_limit", lambda *a, **k: (94.0, 94.5, None))
+    out: dict = {}
+    _run(_hold_df(), session="post", book=book, ext_quotes_out=out)
+
+    assert broker.submitted == []
+    assert out["not_sent"] == {"SPY": "stop_not_confirmed"}
+
+
+def test_rule_arm_stop_check_stop_with_nan_level_is_not_sent(monkeypatch, tmp_path, ext_gate_clock):
+    """The sleeve twin: a stop judged on its stop-check bid whose level is
+    NaN is skipped as stop_not_confirmed even with a fresh fill-usable bid."""
+    tr, broker, rows = _ras_held_eee(monkeypatch, tmp_path, ext_gate_clock)
+    _nan_level(monkeypatch, "evaluate_atr_stop")
+    clock = {"now": RA_POST - timedelta(seconds=400)}
+    first_print = clock["now"] - timedelta(seconds=20)
+
+    def _eee(n):
+        if n == 1:
+            return _quote(7.2, 7.21, first_print)
+        if n == 2:
+            return ConnectionError("blip")
+        return _quote(7.1, 7.11, clock["now"] - timedelta(seconds=10))
+
+    book = _book({"EEE": _eee}, lambda: clock["now"])
+    q, why = book.get("EEE", not_before=datetime(2026, 11, 25, 21, 0, tzinfo=timezone.utc))
+    assert why is None
+    clock["now"] = RA_POST
+    orig = eq.fresh_exit_limit
+
+    def _later(*a, **k):
+        clock["now"] = RA_POST + timedelta(seconds=90)
+        return orig(*a, **k)
+
+    monkeypatch.setattr(eq, "fresh_exit_limit", _later)
+    report = _ras_run(tr, broker, rows, book)
+
+    assert report.ran, report.reason
+    b = tr._sleeve(report, "B")
+    assert {e["symbol"]: e["close_reason"] for e in b["exits"]}.get("EEE") == "stop_atr"
+    eee = [o for o in b["orders"] if o["symbol"] == "EEE"]
+    assert eee and eee[0]["status"] == "skipped" and eee[0]["error"] == "stop_not_confirmed"
+    assert not [i for i in broker.submitted if i.symbol == "EEE"]

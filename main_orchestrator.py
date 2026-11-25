@@ -110,8 +110,8 @@ from reporting.progress import ProgressReporter
 from reporting.state_snapshot import (
     _safe_float_or_none,
     _build_rating_store,
-    _rating_consecutive_cycles,
-    _rating_is_excluded,
+    _rating_bulk,
+    _rating_excluded_from_bulk,
 )
 
 # Setup logging
@@ -1927,6 +1927,17 @@ async def _execute_broker_orders(
                     and bool(getattr(settings, "PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED", False)),
                 )
                 _lvl = stop_check_levels.get(_sym)
+                if _lim is not None and _sym in ext_stop_syms and _lvl is None:
+                    # An extended-session ATR stop with no finite stop level
+                    # cannot be re-checked against the submission bid: held,
+                    # re-checked next cycle (fail closed). evaluate_atr_stop
+                    # never triggers with a non-finite level today; this
+                    # guards the re-check against a future change.
+                    _lim, _why_x = None, "stop_not_confirmed"
+                    telemetry.info(
+                        "ATR stop %s not confirmed: no finite stop level to re-check the "
+                        "submission bid against; held, re-checked next cycle.", _sym,
+                    )
                 if _lim is not None and _lvl is not None and _bid is not None and _bid > _lvl:
                     # The stop triggered on an older bid, but the submission
                     # bid (fresh or standing) is back above the stop: not a stop now.
@@ -2431,6 +2442,9 @@ async def _execute_broker_orders(
         # the standing old-quote fallback) above it means the stop is not
         # confirmed (not sent).
         stop_check_levels: Dict[str, float] = {}
+        # Every ATR stop triggered in an extended session (finite level or not):
+        # a member without a level in stop_check_levels fails closed at submission.
+        ext_stop_syms: set = set()
         # Held names judged on their stop-check bid -> that quote (summary).
         stop_check_used: Dict[str, Any] = {}
         stop_rows: Dict[str, Any] = rows_by_symbol
@@ -2594,6 +2608,7 @@ async def _execute_broker_orders(
                 for _h, _d in (atr_stops.items() if ext_session is not None else ()):
                     # Every extended-session stop: the submission bid (fresh
                     # or standing) must still be at or below its level.
+                    ext_stop_syms.add(_h)
                     _lv = _finite_or_none(getattr(_d, "stop_level", None))
                     if _lv is not None:
                         stop_check_levels[_h] = _lv
@@ -3334,6 +3349,14 @@ def _write_state_snapshot(
 
         signals = []
         _rating_store = _build_rating_store()  # one read-only store per snapshot write
+        # Two batched rating reads for the whole write (not two per symbol).
+        # A missing store -> streak None (unknown), nobody excluded.
+        _rating_cycles, _rating_excluded = (None, set())
+        if _rating_store is not None and not final_df.empty:
+            _rating_cycles, _rating_excluded = _rating_bulk(
+                final_df.get("Symbol", pd.Series(dtype=object)).astype(str).str.upper().str.strip().tolist(),
+                store=_rating_store,
+            )
         held_symbols = set()
         if not final_df.empty:
             for row in final_df.to_dict("records"):
@@ -3537,12 +3560,16 @@ def _write_state_snapshot(
                     # writer uses, sourced identically from the DB-backed store,
                     # so parity between the two writers is structural, not
                     # incidental (see tests/test_state_snapshot_parity.py).
-                    "symbol_rating_consecutive_bad_cycles": _rating_consecutive_cycles(sym, store=_rating_store),
+                    # Excluded = membership in the store's own auto-drop set
+                    # (the rule api/data_api.py badges), never re-derived here.
+                    "symbol_rating_consecutive_bad_cycles": (
+                        None if _rating_cycles is None else int(_rating_cycles.get(sym, 0))
+                    ),
                     # NaN shares = the Robinhood snapshot was unknown this cycle:
                     # pass is_held=None (unknown), never a fabricated "not held".
-                    "symbol_rating_excluded": _rating_is_excluded(
-                        sym, is_held=None if math.isnan(shares) else shares > 0,
-                        store=_rating_store,
+                    "symbol_rating_excluded": _rating_excluded_from_bulk(
+                        sym, _rating_excluded,
+                        is_held=None if math.isnan(shares) else shares > 0,
                     ),
                 })
                 if recs_by_symbol is not None:

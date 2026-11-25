@@ -83,6 +83,7 @@ helper, ``core_input_coverage``), so both scoring paths agree.
 
 import logging
 import math
+import threading
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
@@ -295,13 +296,39 @@ def _score_unavailable_line(name: str, score: Any, weight: Any) -> str:
     )
 
 
+#: module name -> the ``macro`` object a raising regime gate was last logged
+#: at WARNING for. One macro DTO is shared by every ticker of a cycle (both the
+#: vectorized path and the per-ticker fallback, which builds a new aggregator
+#: per ticker), so its identity marks the cycle: a broken gate logs one WARNING
+#: per module per cycle, not one per ticker. The strong reference keeps the
+#: identity from being reused while it is remembered.
+_gate_failure_logged: Dict[str, Any] = {}
+_gate_failure_lock = threading.Lock()
+
+
+def reset_gate_failure_log() -> None:
+    """Forget which gate failures were logged (tests)."""
+    with _gate_failure_lock:
+        _gate_failure_logged.clear()
+
+
+def _first_gate_failure_this_cycle(name: str, macro: Any) -> bool:
+    """True the first time ``name``'s gate fails for this ``macro`` (cycle)."""
+    with _gate_failure_lock:
+        if name in _gate_failure_logged and _gate_failure_logged[name] is macro:
+            return False
+        _gate_failure_logged[name] = macro
+        return True
+
+
 def _regime_gate(module: Any, name: str, macro: Any) -> Tuple[bool, Optional[str]]:
     """``(is_active, failure_line)`` for one module's ``is_active_in_regime``.
 
     A gate that RAISES leaves the module out for this call, the same as an
     inactive module (no score, no meta-label input, no explanation lines),
     logged at WARNING and reported in a warning line -- the per-module
-    isolation #1431 gave ``run_pre_compute`` / ``compute_all*``. It never
+    isolation #1431 gave ``run_pre_compute`` / ``compute_all*`` (the WARNING
+    is logged once per module per cycle, repeats at DEBUG). It never
     crashes aggregation (CONSTRAINT #6). Only the coverage floor keeps such
     a module's core group applicable (``_core_groups_applicable``), so a
     broken gate never drops the floor either.
@@ -309,8 +336,10 @@ def _regime_gate(module: Any, name: str, macro: Any) -> Tuple[bool, Optional[str
     try:
         return bool(module.is_active_in_regime(macro)), None
     except Exception as exc:  # noqa: BLE001 -- a broken gate must not crash scoring
-        logger.warning(
-            "SignalAggregator: %s.is_active_in_regime raised %s: %s; module left out.",
+        log = logger.warning if _first_gate_failure_this_cycle(name, macro) else logger.debug
+        log(
+            "SignalAggregator: %s.is_active_in_regime raised %s: %s; module left out "
+            "(logged once per module per cycle).",
             name, type(exc).__name__, exc,
         )
         return False, (
