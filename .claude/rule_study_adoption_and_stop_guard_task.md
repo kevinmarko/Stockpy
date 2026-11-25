@@ -5,6 +5,6 @@
 - [x] F2 code + regression tests
 - [x] F3 store columns + shadow recording + report disclosure + tests
 - [x] known_issues write-ups + README rows + S2 doc section
-- [ ] Targeted tests green
-- [ ] local_ci quick profile
-- [ ] Walkthrough, draft PR
+- [x] Targeted tests green (1334 passed)
+- [x] local_ci quick profile (all selected steps passed)
+- [x] Walkthrough, draft PR
