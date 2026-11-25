@@ -25,6 +25,6 @@ Opus went to hooks/deploy because they are executable and partly safety-critical
 - `make local-ci` on the final tree as the pre-merge gate.
 
 ## Documentation
-- Skills/agents/commands updated in place; `docs/RUNBOOK.md` §3.19 duplicate renumbered.
+- Skills/agents/commands updated in place; `docs/RUNBOOK.md` §3.19 duplicate renumbered to §3.23.
 - Three known-issues write-ups (cron/daemon overlap, Bash `.env` bypass, allowlist audit).
 - CLAUDE.md/AGENTS.md rule 6 points at `.claude/archive/`.

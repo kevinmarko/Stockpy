@@ -29,7 +29,7 @@ discarded; the 21:00 UTC pipeline ran at the close in EST. The cron cycle now go
 exists and runs standalone otherwise, so the two can no longer write the queue and DB at once.
 
 **Clean-up.** 758 old plan/task/walkthrough files moved to `.claude/archive/` (renames only;
-anything still referenced stayed). RUNBOOK's duplicate §3.19 is now §3.22.
+anything still referenced stayed). RUNBOOK's duplicate §3.19 is now §3.23 (main added its own §3.22 during this PR).
 
 ## Behaviour changes
 - VPS: a daemon refusal (kill switch, auth) now skips that day's cron cycle and briefing

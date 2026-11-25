@@ -8,7 +8,7 @@
 - [x] Hooks: git guard bypasses, newline-less stdin, typecheck stderr, perl timeout fallback,
       `CLAUDE_PROJECT_DIR` command paths
 - [x] VPS: systemd write paths, DB backup, cron hour, setup scripts; Makefile `_check_env`
-- [x] RUNBOOK duplicate §3.19 → §3.22
+- [x] RUNBOOK duplicate §3.19 → §3.23
 
 ## Round 2
 - [x] `verify.command` env-key list
