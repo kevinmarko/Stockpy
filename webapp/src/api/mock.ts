@@ -2729,13 +2729,13 @@ const TUNABLE_DEFS: MockTunableDef[] = [
     group: "Regime Model",
     key: "HMM_CALIBRATION_TEMPERATURE",
     type: "number",
-    value: 64.0,
-    default: 64.0,
+    value: 20.0,
+    default: 20.0,
     min: 1,
     max: 128,
     step: 1,
     description:
-      "Temperature T (>= 1.0) for the calibrated HMM measure: each row's emission log-likelihood is divided by T before the forward pass. Default 64 (2026-11-23) undoes the evidence inflation of the persistent level features; 1.0 = no tempering. Used only when HMM_REGIME_CALIBRATION_ENABLED is True.",
+      "Temperature T (>= 1.0) for the calibrated HMM measure: each row's emission log-likelihood is divided by T before the forward pass. Default 20 (2026-11-25, the validated V3X cell; 64 on 11-23..11-25) undoes the evidence inflation of the persistent level features; 1.0 = no tempering. Used only when HMM_REGIME_CALIBRATION_ENABLED is True.",
   },
   // 2026-11-23: transition floor, served by the live "Regime Model" group.
   {

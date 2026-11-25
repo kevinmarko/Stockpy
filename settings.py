@@ -727,9 +727,34 @@ class Settings(BaseSettings):
     PAPER_EXT_LIMIT_BUFFER_BPS: float = Field(
         default=10.0,
         ge=0.0,
+        le=500.0,
         description=(
             "Extended-hours paper orders are LIMIT orders: BUY limit = ask x (1 + buffer), SELL "
             "limit = bid x (1 - buffer). The fill is at the bid/ask, bounded by the limit."
+        ),
+    )
+    PAPER_EXT_EXIT_LIMIT_BUFFER_BPS: float = Field(
+        default=50.0,
+        ge=0.0,
+        le=500.0,
+        description=(
+            "Extended-hours paper exits (risk-reducing SELLs: signal exits, RISK REDUCE, ATR "
+            "stops, sleeve closes) use a wider buffer: limit = bid x (1 - buffer), taken from a "
+            "fresh bid right before submission, so a falling pre-market gap still fills at the "
+            "bid instead of being rejected as not marketable every cycle. Paper only; the fill "
+            "stays at the bid, bounded by the limit."
+        ),
+    )
+    PAPER_EXT_CYCLE_QUOTE_BUDGET_SECONDS: float = Field(
+        default=240.0,
+        gt=0.0,
+        description=(
+            "Extended-hours paper trading: one wall-clock budget, in seconds, for ALL of a "
+            "cycle's bounded aftermarket-quote prefetches (main pipeline, sleeves, shadow ledger), "
+            "measured from when the cycle's shared quote book is built. Each prefetch is capped at "
+            "min(its own per-consumer cap, what is left of this budget); once spent, later "
+            "consumers fetch nothing and read the memo (ext_prefetch_deadline). Fresh-exit "
+            "fetches are not bounded by it. Paper only."
         ),
     )
     # 2026-11-16: FMP's /quote for ET (Energy Transfer) froze at 2026-10-16
@@ -2271,16 +2296,16 @@ class Settings(BaseSettings):
         ),
     )
     HMM_CALIBRATION_TEMPERATURE: float = Field(
-        default=64.0,
+        default=20.0,
         description=(
             "Temperature T (>= 1.0) for the calibrated HMM measure: each row's emission "
             "log-likelihood is divided by T before the forward pass. The HMM scores every "
             "day as independent evidence, but four of its five features are persistent "
             "levels (lag-1 autocorrelation 0.90-0.996: VIX, credit spread, 20d vol, yield "
             "curve), so one day counts as roughly (1+rho)/(1-rho) = 20-450 independent "
-            "draws and the posteriors saturate (P(bull) 1.6e-87 on 2026-11-23). 64 (since "
-            "2026-11-23) undoes that inflation; with HMM_CALIBRATION_TRANSITION_FLOOR it cut "
-            "saturated days from 90% to about 1% in a 2024-11..2026-11 walk-forward "
+            "draws and the posteriors saturate (P(bull) 1.6e-87 on 2026-11-23). 20 (since "
+            "2026-11-25; 64 on 11-23..11-25) is the cell paper_rules_family validated V3X at "
+            "(its calibration test passed at T=20,k=1 with the 0.03 floor; 64 was never tested) "
             "(docs/regime_model_tuning_guide.md). 1.0 = no tempering. Used only when "
             "HMM_REGIME_CALIBRATION_ENABLED is True."
         ),

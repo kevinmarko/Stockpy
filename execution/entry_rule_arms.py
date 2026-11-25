@@ -37,7 +37,11 @@ that order and each one is decided in the live chain's order:
    every arm skips that name as ``live:stale_quote`` and the cycle is not
    blocked, unless two or more distinct symbols were rejected for a stale
    quote this cycle, which reads as a quote-feed outage and blocks as
-   ``live:stale_quote`` (S3 amendment 5). An *arm-only* entry (a candidate the live loop did
+   ``live:stale_quote`` (S3 amendment 5). In the pre/post paper sessions
+   the live skip is the quote book's own reason (``ext_*``), per symbol,
+   except that two or more distinct symbols with a vendor-outage reason
+   (``ext_fetch_failed`` / ``ext_fmp_unavailable``) block the cycle as
+   ``live:ext_quote_outage``. An *arm-only* entry (a candidate the live loop did
    NOT take) never reached them. So whenever the cycle shows one, every
    arm-only entry is withheld in every arm as ``cycle_blocked:<cause>``
    (:func:`cycle_block_reason`). The risk-gate checks are split into
@@ -152,13 +156,23 @@ CYCLE_ABORT_REASONS = frozenset({"kill_switch", "cycle_error"})
 #: a broker reject (``rejected:<status>``; a risk-gate block is
 #: ``risk_gate:<check>`` instead). In a broker or quote outage every live BUY
 #: fails this way, so an arm-only entry would have failed too: cycle-wide.
-BROKER_FAILURE_REASONS = frozenset({"submit_error", "order_error", "sleeve_short_cash"})
+#: ``ext_session_ended``: the extended paper session ended between the
+#: cycle's clock and the fill (main_orchestrator._gate_reason_from_result),
+#: so every later BUY of the cycle would fail the same way.
+BROKER_FAILURE_REASONS = frozenset({"submit_error", "order_error", "sleeve_short_cash",
+                                    "ext_session_ended"})
 REJECTED_PREFIX = "rejected:"
 #: The live broker's per-symbol stale-quote reject (main_orchestrator
 #: ``_gate_reason_from_result``). Per symbol, unless this many distinct
 #: symbols get it in one cycle (a quote-feed outage: cycle-wide).
 STALE_QUOTE_REASON = "stale_quote"
 STALE_QUOTE_OUTAGE_MIN_SYMBOLS = 2
+#: Extended-hours (pre/post) live skip reasons that mean the quote vendor did
+#: not serve us (execution/extended_quotes.py::EXT_OUTAGE_REASONS): two or more
+#: distinct symbols in one cycle is a quote outage (cycle-wide, blocked as
+#: ``live:ext_quote_outage``). Every other ``ext_*`` reason is per symbol.
+EXT_QUOTE_OUTAGE_REASONS = frozenset({"ext_fetch_failed", "ext_fmp_unavailable"})
+EXT_QUOTE_OUTAGE = "ext_quote_outage"
 
 #: ``rule_regime`` values that let a vetoing arm enter.
 REGIME_PASS_VALUES = (None, "off")
@@ -314,6 +328,15 @@ def cycle_block_reason(candidates: Sequence[Any], kill_switch_active: Any) -> Op
              and str(c.get("reason") or "") == STALE_QUOTE_REASON}
     if len(stale) >= STALE_QUOTE_OUTAGE_MIN_SYMBOLS:
         return f"{LIVE_PREFIX}{STALE_QUOTE_REASON}"
+    # Extended sessions: only the vendor-outage book reasons count toward a
+    # quote outage (the vendor did not serve us). ext_stale_quote /
+    # ext_no_quote / ext_spread_too_wide are a served answer about a thin or
+    # quiet name and stay per symbol.
+    ext_out = {str(c.get("symbol") or "").upper() for c in candidates or ()
+               if isinstance(c, Mapping) and str(c.get("outcome") or "") == OUTCOME_SKIPPED
+               and str(c.get("reason") or "") in EXT_QUOTE_OUTAGE_REASONS}
+    if len(ext_out) >= STALE_QUOTE_OUTAGE_MIN_SYMBOLS:
+        return f"{LIVE_PREFIX}{EXT_QUOTE_OUTAGE}"
     for c in candidates or ():
         if not isinstance(c, Mapping) or str(c.get("outcome") or "") != OUTCOME_SKIPPED:
             continue

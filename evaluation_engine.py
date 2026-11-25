@@ -1866,10 +1866,15 @@ def _price_at_or_before(bars: pd.DataFrame, target: datetime) -> float:
             return float("nan")
         return float(bars["Close"].iloc[idx])
 
-    # Fallback: O(N) linear filter for unsorted index
+    # Fallback for a non-ascending index (descending, shuffled): filter, then
+    # sort by time. ``.iloc[-1]`` on the unsorted subset is the last row in ROW
+    # order, which on a descending index is the OLDEST bar at/before the target.
+    # A stable sort keeps duplicate timestamps in row order, matching the
+    # fast path (searchsorted side='right' picks the last duplicate).
     subset = bars.loc[bars.index <= ts]
     if subset.empty:
         return float("nan")
+    subset = subset.sort_index(kind="stable")
     return float(subset["Close"].iloc[-1])
 
 
