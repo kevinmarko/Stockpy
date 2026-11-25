@@ -531,7 +531,7 @@ describe("Observability (Mission Control) screen (real mock API)", () => {
 
   it("a strategy row with an unmeasured P&L renders '—' in a neutral colour, never green", async () => {
     const { mockApi } = await import("../api/mock");
-    const real = await mockApi.getObservabilitySummary();
+    const real = await mockApi.getObservabilitySummary("1M");
     const [first, ...rest] = real.strategy_pnl.rows;
     vi.spyOn(api, "getObservabilitySummary").mockResolvedValueOnce({
       ...real,
