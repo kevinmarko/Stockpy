@@ -75,7 +75,7 @@ Call that `<OUTPUT_DIR>`. Then:
   resolves against the working directory of the running daemon: the root of the
   checkout it was launched from (`scripts/install_stack_service.command` rewrites
   `com.investyo.stack`'s `WorkingDirectory` to the repo's real location,
-  `/Users/kevinlee/Stockpy-live` on the operator's machine). Call that `<WATCHLIST_DIR>`.
+  the main (live) checkout, e.g. `~/Stockpy-live`, on the operator's machine; that name is not fixed, so use the installed plist's `WorkingDirectory`). Call that `<WATCHLIST_DIR>`.
 
 The pipeline logs a WARNING when `scan_candidates.json` is more than 7 days old
 or has no parseable `generated_at`, so always write `generated_at`.

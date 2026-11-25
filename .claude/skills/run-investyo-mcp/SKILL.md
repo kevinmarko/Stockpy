@@ -30,7 +30,7 @@ calls one read-only tool, and prints the actual result.
   In this environment it was **already installed** in the repo's `.venv`
   (Python 3.12) at version 1.28.1 when first written (1.30.0 when re-checked 2026-11-25) -- confirmed via:
   ```
-  /Users/kevinlee/Stockpy-live/.venv/bin/python -m pip show mcp
+  .venv/bin/python -m pip show mcp
   ```
   No `pip install` was actually needed in this session. If your environment's
   `.venv` doesn't have it, install with `.venv/bin/pip install "mcp<2.0.0"`.
@@ -52,11 +52,12 @@ calls one read-only tool, and prints the actual result.
 
 ## Run (agent path)
 
-From the repo root (adjust the interpreter path if your own worktree has its
-own `.venv`):
+From the repo root. `<live checkout, e.g. ~/Stockpy-live>` is the operator's main
+checkout (the one with a real `.venv`); the name is not fixed, so substitute your
+own path, or use `.venv/bin/python` if your worktree has its own `.venv`:
 
 ```
-/Users/kevinlee/Stockpy-live/.venv/bin/python .claude/skills/run-investyo-mcp/driver.py
+<live checkout, e.g. ~/Stockpy-live>/.venv/bin/python .claude/skills/run-investyo-mcp/driver.py
 ```
 
 This calls `get_universe_status` (no arguments) by default -- a read-only
@@ -113,10 +114,10 @@ fresh container, 2026-11-25) the section instead shows `Error querying DB stats:
 
 - **This worktree has no `.venv` of its own.** `ls .venv` in the
   `skill-generator-gemini-mcp-15dff6` worktree returns nothing (only the main
-  checkout at `/Users/kevinlee/Stockpy-live/.venv` has one, Python 3.12 with
+  checkout (`<live checkout, e.g. ~/Stockpy-live>/.venv`) has one, Python 3.12 with
   `mcp==1.28.1` already installed). The fix used in this session was simply
   to invoke the driver with the main checkout's interpreter directly
-  (`/Users/kevinlee/Stockpy-live/.venv/bin/python .../driver.py`) rather than
+  (`<live checkout>/.venv/bin/python .../driver.py`) rather than
   assuming a local `.venv/bin/python` exists -- the server code and its
   dependencies aren't worktree-specific, so any `.venv` built from this
   repo's `requirements.txt` works. If you hit `ModuleNotFoundError: No module

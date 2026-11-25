@@ -48,7 +48,8 @@ agent owns it. Branch naming is lowercase-kebab (e.g. `fix-hmm-lookahead`) for e
    `task.md`, `tracker.md`, or any other generic name — must never be created anywhere in the repo
    (`.claude/`, `.agents/`, docs, scratch dirs), even transient ones you intend to delete: a
    concurrent agent can read, edit or collide with it first. Always prefix with the
-   task/feature/branch slug.
+   task/feature/branch slug. Older artifacts get moved into `.claude/archive/` (see its
+   README); `tests/test_claude_artifact_naming.py` rejects generic top-level names in `.claude/`.
 7. **After merging any PR**, sync the local main checkout immediately so the next session starts
    from the merged state:
    `git -C <main-checkout-path> fetch origin && git -C <main-checkout-path> merge --ff-only origin/main`.
