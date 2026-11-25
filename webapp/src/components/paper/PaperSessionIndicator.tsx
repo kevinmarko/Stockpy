@@ -130,6 +130,33 @@ export function IndicatorBody({ status }: { status: PaperSessionStatus }) {
   );
 }
 
+/** Total extended-hours skip decisions today, or null when the backend could not say. */
+export function totalExtSkips(status: PaperSessionStatus): number | null {
+  const rows = status.ext_skips_today;
+  return rows ? rows.reduce((n, r) => n + (Number.isFinite(r.count) ? r.count : 0), 0) : null;
+}
+
+/** One-line summary: state label, session tag, skip count and (optionally) a stale warning. */
+function IndicatorChip({ status, warn }: { status: PaperSessionStatus; warn: boolean }) {
+  const sessionForTag = status.state === "pre" || status.state === "post" || status.state === "regular" ? status.state : null;
+  const skips = totalExtSkips(status);
+  return (
+    <div data-testid="paper-session-chip" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, minWidth: 0 }}>
+      <span style={{ fontSize: 12, color: theme.textSecondary }}>Paper session</span>
+      <span data-testid="paper-session-chip-state" style={{ fontWeight: 700, fontSize: 14 }}>{stateLabel(status.state)}</span>
+      {sessionForTag && <SessionTag session={sessionForTag} testId="paper-session-chip-tag" />}
+      <span data-testid="paper-session-chip-skips" style={{ fontSize: 12, color: skips === null ? theme.caution : theme.textSecondary }}>
+        {skips === null ? "ext skips unavailable" : `${skips} ext ${skips === 1 ? "skip" : "skips"} today`}
+      </span>
+      {warn && (
+        <span data-testid="paper-session-chip-warning" style={{ fontSize: 12, color: theme.caution }}>
+          &#9888; stale
+        </span>
+      )}
+    </div>
+  );
+}
+
 function PaperSessionIndicatorImpl() {
   const { data, error, loading, reload, stale, cachedAt } = useApi<PaperSessionStatus>(() => api.getPaperBrokerSession());
   const visible = useTabVisible();
@@ -165,6 +192,7 @@ function PaperSessionIndicatorImpl() {
   // Applies to every render, not only a degraded one: a payload older than the limit (or with an
   // unreadable generated_at) can no longer say what the session clock is now.
   const payloadOld = shown != null && !(Date.now() - Date.parse(shown.generated_at) <= SESSION_MAX_AGE_MS);
+  const [expanded, setExpanded] = useState(false);
   const body: PaperSessionStatus | null = shown && (tooOld || payloadOld)
     ? { ...shown, state: "unknown", session: null, window_start: null, window_end: null, reason: null }
     : shown;
@@ -172,11 +200,28 @@ function PaperSessionIndicatorImpl() {
   return (
     <div
       data-testid="paper-session-indicator"
-      style={{ padding: 12, background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}` }}
+      style={{ padding: "8px 12px", background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}` }}
     >
       {body ? (
         <>
-          <IndicatorBody status={body} />
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <IndicatorChip status={body} warn={payloadOld || tooOld || degraded} />
+            <button
+              type="button"
+              data-testid="paper-session-toggle"
+              aria-expanded={expanded}
+              aria-controls="paper-session-details"
+              onClick={() => setExpanded((e) => !e)}
+              style={{ background: "none", border: "none", color: theme.accent, cursor: "pointer", fontSize: 12, flexShrink: 0 }}
+            >
+              {expanded ? "Hide details" : "Details"}
+            </button>
+          </div>
+          {expanded && (
+            <div id="paper-session-details" style={{ marginTop: 8 }}>
+              <IndicatorBody status={body} />
+            </div>
+          )}
           {payloadOld && (
             <div data-testid="paper-session-age-note" style={{ marginTop: 8, fontSize: 12, color: theme.caution }}>
               Status is older than 5 minutes

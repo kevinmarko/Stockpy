@@ -435,6 +435,7 @@ describe("PaperBroker", () => {
         <PaperBroker />
       </MemoryRouter>
     );
+    fireEvent.click(await screen.findByTestId("paper-session-toggle"));
     expect(await screen.findByTestId("paper-session-state")).toHaveTextContent("Unknown");
   });
 
@@ -817,4 +818,87 @@ describe("PaperBroker", () => {
       expect(await screen.findByText("Loading account summary...")).toBeInTheDocument();
     });
   });
+
+  it("null account values render '—', never $0.00; the error and unpriced symbols are shown", async () => {
+    vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({
+      equity: null, cash: 50000, buying_power: null, unpriced_symbols: ["AAPL", "MSFT"], error: "quote feed down",
+    } as never);
+    vi.mocked(api.getPaperBrokerOrders).mockResolvedValue([]);
+    render(
+      <MemoryRouter>
+        <PaperBroker />
+      </MemoryRouter>
+    );
+    expect(await screen.findByText("$50,000.00")).toBeInTheDocument();
+    expect(screen.getByTestId("paper-account-equity")).toHaveTextContent("—");
+    expect(screen.getByTestId("paper-account-buying-power")).toHaveTextContent("—");
+    expect(screen.getByTestId("paper-account-strip")).not.toHaveTextContent("$0.00");
+    expect(screen.getByTestId("paper-account-unpriced")).toHaveTextContent("partly at cost: AAPL, MSFT");
+    expect(screen.getByTestId("paper-account-error")).toHaveTextContent("quote feed down");
+  });
+
+  it("orders and closed trades are not fetched until their tab is first opened, and not refetched on reopen", async () => {
+    vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({ equity: 105000, cash: 50000, buying_power: 100000 });
+    vi.mocked(api.getPaperBrokerOrders).mockResolvedValue([]);
+    render(
+      <MemoryRouter>
+        <PaperBroker />
+      </MemoryRouter>
+    );
+    expect(await screen.findByText("$105,000.00")).toBeInTheDocument();
+    expect(api.getPaperBrokerOrders).not.toHaveBeenCalled();
+    expect(api.getPaperBrokerClosedTrades).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("paper-view-orders"));
+    expect(await screen.findByText("No recent orders")).toBeInTheDocument();
+    expect(api.getPaperBrokerOrders).toHaveBeenCalledTimes(1);
+    expect(api.getPaperBrokerClosedTrades).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("paper-view-closed"));
+    expect(await screen.findByText("No closed trades")).toBeInTheDocument();
+    expect(api.getPaperBrokerClosedTrades).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByTestId("paper-view-orders"));
+    fireEvent.click(screen.getByTestId("paper-view-closed"));
+    expect(api.getPaperBrokerOrders).toHaveBeenCalledTimes(1);
+    expect(api.getPaperBrokerClosedTrades).toHaveBeenCalledTimes(1);
+  });
+
+  it("a reset reloads the mounted orders and closed trades", async () => {
+    vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({ equity: 105000, cash: 50000, buying_power: 100000 });
+    vi.mocked(api.getPaperBrokerOrders).mockResolvedValue([]);
+    vi.mocked(api.resetPaperBroker).mockResolvedValue({ status: "reset", cash: 1000000 });
+    render(
+      <MemoryRouter>
+        <PaperBroker />
+      </MemoryRouter>
+    );
+    expect(await screen.findByText("$105,000.00")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("paper-view-orders"));
+    await screen.findByText("No recent orders");
+    fireEvent.click(screen.getByTestId("paper-view-closed"));
+    await screen.findByText("No closed trades");
+    fireEvent.click(screen.getByText("Reset Paper Account"));
+    await waitFor(() => expect(screen.getByLabelText("Starting cash")).toHaveValue(1000000));
+    fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+    await waitFor(() => expect(api.getPaperBrokerClosedTrades).toHaveBeenCalledTimes(2));
+    expect(api.getPaperBrokerOrders).toHaveBeenCalledTimes(2);
+  });
+
+  it("the previous reset error is cleared when the modal is reopened", async () => {
+    vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({ equity: 105000, cash: 50000, buying_power: 100000 });
+    vi.mocked(api.getPaperBrokerOrders).mockResolvedValue([]);
+    vi.mocked(api.resetPaperBroker).mockRejectedValue(new Error("reset blew up"));
+    render(
+      <MemoryRouter>
+        <PaperBroker />
+      </MemoryRouter>
+    );
+    expect(await screen.findByText("$105,000.00")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Reset Paper Account"));
+    await waitFor(() => expect(screen.getByLabelText("Starting cash")).toHaveValue(1000000));
+    fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+    expect(await screen.findByText("reset blew up")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Cancel"));
+    fireEvent.click(screen.getByText("Reset Paper Account"));
+    expect(screen.queryByText("reset blew up")).toBeNull();
+  });
 });
+

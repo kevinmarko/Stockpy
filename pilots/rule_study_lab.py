@@ -25,19 +25,40 @@ promotion store is only read when its table already exists (never created).
 
 Dependency-light at import (stdlib only); every project import is lazy, inside
 a function (``tests/test_pilots_strategy_matrix.py`` allowlist).
+A 30 s in-process TTL cache keyed by ``study_id`` (locked, one computation in
+flight, deep copies in and out; a payload with any error is never cached) sits
+on :func:`compute_study_detail`; :func:`clear_cache` resets it.
 """
 from __future__ import annotations
 
+import copy
 import logging
 import math
 import re
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["compute_study_detail", "compute_promotions", "parse_amendments", "UNKNOWN_STUDY"]
+__all__ = ["compute_study_detail", "compute_promotions", "parse_amendments", "UNKNOWN_STUDY",
+           "clear_cache", "CACHE_TTL_SECONDS"]
+
+CACHE_TTL_SECONDS = 30.0
+
+_cache_lock = threading.Lock()
+# One computation in flight: requests that miss the cache together wait for it
+# instead of each re-reading every shadow leg of the study.
+_compute_lock = threading.Lock()
+_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+
+def clear_cache() -> None:
+    """Drop every cached detail payload (tests; also safe in production)."""
+    with _cache_lock:
+        _cache.clear()
 
 UNKNOWN_STUDY = "unknown_study"
 _FROZEN = "frozen"
@@ -271,7 +292,40 @@ def _entries(study: Any, frozen: bool) -> Dict[str, Any]:
 
 def compute_study_detail(study_id: str) -> Dict[str, Any]:
     """The detail payload for one registered study (``error`` = ``unknown_study``
-    when the id is not registered). Never raises."""
+    when the id is not registered). Never raises.
+
+    Cached for :data:`CACHE_TTL_SECONDS` per ``study_id``; a payload with
+    ``error``, ``entries_error`` or ``amendments_error`` set is not cached, so the
+    next request retries."""
+    key = str(study_id)
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit is not None and hit[0] > time.monotonic():
+            return copy.deepcopy(hit[1])
+    with _compute_lock:
+        with _cache_lock:  # filled while this request waited for the lock?
+            hit = _cache.get(key)
+            if hit is not None and hit[0] > time.monotonic():
+                return copy.deepcopy(hit[1])
+        try:
+            payload = _compute_study_detail(study_id)
+        except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6; never cached
+            logger.warning("compute_study_detail failed: %s", exc)
+            return {"generated_at": _now_iso(), "study_id": study_id,
+                    "error": f"study detail unavailable: {type(exc).__name__}: {exc}",
+                    "read_state": None, "per_arm_outcomes_visible": False,
+                    "withheld_reason": None, "arms": [], "entries": None,
+                    "entries_error": None, "amendments": None, "amendments_error": None,
+                    "doc_path": None, "rebased_at": None, "starts_at": None,
+                    "excluded_before_start": None}
+        if not (payload.get("error") or payload.get("entries_error")
+                or payload.get("amendments_error")):
+            with _cache_lock:
+                _cache[key] = (time.monotonic() + CACHE_TTL_SECONDS, copy.deepcopy(payload))
+        return payload
+
+
+def _compute_study_detail(study_id: str) -> Dict[str, Any]:
     payload: Dict[str, Any] = {
         "generated_at": _now_iso(),
         "study_id": study_id,

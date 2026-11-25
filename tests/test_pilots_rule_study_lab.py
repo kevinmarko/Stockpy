@@ -446,3 +446,91 @@ def test_detail_pushdown_filters_in_sql_and_counts_excluded_in_sql(monkeypatch):
     assert {"since": cutoff, "study_ids": ["s2_atr_stop"]} in calls
     assert [e["symbol"] for e in out["entries"]] == ["MSFT"]
     assert out["excluded_before_start"] == 3  # counted in SQL, not from the loaded frame
+
+
+# -- compute_study_detail TTL cache ------------------------------------------------
+
+@pytest.fixture()
+def _fresh_detail_cache():
+    lab.clear_cache()
+    yield
+    lab.clear_cache()
+
+
+def _counting_detail(monkeypatch, payload):
+    calls = []
+
+    def fake(study_id):
+        calls.append(study_id)
+        return dict(payload, study_id=study_id, entries=[{"symbol": "AAPL"}])
+
+    monkeypatch.setattr(lab, "_compute_study_detail", fake)
+    return calls
+
+
+def test_detail_cache_hit_within_ttl(monkeypatch, _fresh_detail_cache):
+    calls = _counting_detail(monkeypatch, {"error": None, "entries_error": None, "amendments_error": None})
+    first = lab.compute_study_detail("s2_atr_stop")
+    first["entries"].append({"symbol": "MUTATED"})  # a caller's edit never reaches the cache
+    second = lab.compute_study_detail("s2_atr_stop")
+    assert calls == ["s2_atr_stop"]
+    assert second["entries"] == [{"symbol": "AAPL"}]
+    lab.compute_study_detail("s3_entry_rules")  # keyed by study_id
+    assert calls == ["s2_atr_stop", "s3_entry_rules"]
+
+
+def test_detail_cache_expires_after_ttl(monkeypatch, _fresh_detail_cache):
+    calls = _counting_detail(monkeypatch, {"error": None, "entries_error": None, "amendments_error": None})
+    monkeypatch.setattr(lab, "CACHE_TTL_SECONDS", -1.0)
+    lab.compute_study_detail("s2_atr_stop")
+    lab.compute_study_detail("s2_atr_stop")
+    assert calls == ["s2_atr_stop", "s2_atr_stop"]
+
+
+@pytest.mark.parametrize("field", ["error", "entries_error", "amendments_error"])
+def test_detail_failure_not_cached(monkeypatch, _fresh_detail_cache, field):
+    base = {"error": None, "entries_error": None, "amendments_error": None}
+    calls = _counting_detail(monkeypatch, dict(base, **{field: "boom"}))
+    lab.compute_study_detail("s2_atr_stop")
+    lab.compute_study_detail("s2_atr_stop")
+    assert calls == ["s2_atr_stop", "s2_atr_stop"]
+
+
+def test_detail_raising_compute_is_error_shape_not_cached(monkeypatch, _fresh_detail_cache):
+    calls = []
+
+    def boom(study_id):
+        calls.append(study_id)
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(lab, "_compute_study_detail", boom)
+    out = lab.compute_study_detail("s2_atr_stop")
+    assert "kaboom" in out["error"] and out["entries"] is None
+    lab.compute_study_detail("s2_atr_stop")
+    assert len(calls) == 2
+
+
+def test_detail_clear_cache_forces_recompute(monkeypatch, _fresh_detail_cache):
+    calls = _counting_detail(monkeypatch, {"error": None, "entries_error": None, "amendments_error": None})
+    lab.compute_study_detail("s2_atr_stop")
+    lab.clear_cache()
+    lab.compute_study_detail("s2_atr_stop")
+    assert calls == ["s2_atr_stop", "s2_atr_stop"]
+
+
+def test_detail_cache_skips_shadow_reread_on_real_path(monkeypatch, _fresh_detail_cache):
+    _seed_s2_entry()
+    monkeypatch.setattr(lab, "_read_state", lambda sid: "collecting")
+    reads = []
+    orig = rss.RuleShadowStore.read_frame
+
+    def counting(self, *a, **k):
+        reads.append(1)
+        return orig(self, *a, **k)
+
+    monkeypatch.setattr(rss.RuleShadowStore, "read_frame", counting)
+    first = lab.compute_study_detail("s2_atr_stop")
+    n = len(reads)
+    assert n >= 1 and first["entries_error"] is None
+    second = lab.compute_study_detail("s2_atr_stop")
+    assert len(reads) == n and second["entries"] == first["entries"]

@@ -10,11 +10,12 @@
  */
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { ForecastViewer } from "./ForecastViewer";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ForecastViewer, summarizeGateOutcomes } from "./ForecastViewer";
 import { api } from "../api/client";
 import { ApiError } from "../api/types";
 import { mockForecastsView } from "../api/mock";
+import type { ForecastRow, ForecastsView } from "../api/types";
 
 function renderScreen(path = "/forecast") {
   return render(
@@ -31,6 +32,7 @@ async function panel() {
 }
 
 describe("ForecastViewer — Forecasts screen (real mock API)", () => {
+  beforeEach(() => localStorage.clear());
   afterEach(() => vi.restoreAllMocks());
 
   it("reads the persisted routes only, never the old refit endpoint", async () => {
@@ -194,5 +196,67 @@ describe("ForecastViewer — Forecasts screen (real mock API)", () => {
     vi.spyOn(api, "getDataBars").mockResolvedValue([]);
     renderScreen("/forecast?symbol=AAPL");
     expect(await screen.findByText(/No price history in the store for this symbol/)).toBeInTheDocument();
+  });
+
+  it("a remembered symbol starts the bars and ledger fetches before /forecasts resolves", async () => {
+    localStorage.setItem("forecasts:last-symbol", JSON.stringify("MSFT"));
+    let release: (v: ForecastsView) => void = () => {};
+    vi.spyOn(api, "getForecasts").mockImplementation(() => new Promise<ForecastsView>((res) => (release = res)));
+    const summary = vi.spyOn(api, "getForecastSummary");
+    const bars = vi.spyOn(api, "getDataBars");
+    renderScreen();
+    await waitFor(() => expect(summary).toHaveBeenCalledWith("MSFT"));
+    await waitFor(() => expect(bars).toHaveBeenCalledWith("MSFT", 63));
+    release(mockForecastsView());
+    await screen.findByRole("table", { name: "Published forecasts" });
+    expect((await panel()).getByRole("heading", { name: "MSFT" })).toBeInTheDocument();
+  });
+
+  it("a remembered symbol missing from the snapshot is kept, with the not-in-snapshot notice", async () => {
+    localStorage.setItem("forecasts:last-symbol", JSON.stringify("TSLA"));
+    renderScreen();
+    const p = await panel();
+    expect(p.getByRole("heading", { name: "TSLA" })).toBeInTheDocument();
+    expect(p.getByText(/not in the latest pipeline snapshot/)).toBeInTheDocument();
+  });
+
+  it("with nothing remembered the first row is shown; selecting remembers the symbol", async () => {
+    renderScreen();
+    expect((await panel()).getByRole("heading", { name: "AAPL" })).toBeInTheDocument();
+    const table = screen.getByRole("table", { name: "Published forecasts" });
+    fireEvent.click(within(table).getByRole("button", { name: "JNJ" }));
+    await waitFor(() => expect(JSON.parse(localStorage.getItem("forecasts:last-symbol") ?? "null")).toBe("JNJ"));
+  });
+
+  it("the gate summary counts models, naive and unknown, and says shadow when the gate is off", async () => {
+    const base = mockForecastsView();
+    const cell = (gated_naive: boolean | null, is_fallback = false) => ({ ...base.rows[0].horizons["30"], gated_naive, is_fallback });
+    const mk = (symbol: string, c30: ReturnType<typeof cell> | undefined): ForecastRow => ({
+      ...base.rows[0],
+      symbol,
+      horizons: c30 ? { "30": c30 } : {},
+    });
+    const rows = [mk("A", cell(false)), mk("B", cell(false)), mk("C", cell(true, true)), mk("D", cell(null)), mk("E", undefined)];
+    vi.spyOn(api, "getForecasts").mockResolvedValue({ ...base, rows, gate: { ...base.gate, enabled: false } });
+    renderScreen();
+    const main = await screen.findByTestId("forecast-gate-summary-main");
+    expect(main.textContent).toContain("30d:");
+    expect(main.textContent).toContain("for 2 of 5 symbols");
+    expect(main.textContent).toContain("naive for 1");
+    expect(main.textContent).toContain("unknown 2");
+    expect(main.textContent).toContain("1 fallback");
+    expect(screen.getByTestId("forecast-gate-summary-shadow").textContent).toContain("plain blend");
+  });
+
+  it("summarizeGateOutcomes never counts a missing gate decision as either outcome", () => {
+    const base = mockForecastsView();
+    const c = base.rows[0].horizons["30"];
+    const rows: ForecastRow[] = [
+      { ...base.rows[0], horizons: { "30": { ...c, gated_naive: true, is_fallback: true } } },
+      { ...base.rows[0], horizons: { "30": { ...c, gated_naive: null } } },
+      { ...base.rows[0], horizons: {} },
+    ];
+    const got = summarizeGateOutcomes(rows, [30]);
+    expect(got).toEqual([{ horizon: 30, model: 0, naive: 1, unknown: 2, fallback: 1 }]);
   });
 });
