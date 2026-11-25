@@ -416,7 +416,7 @@ def compute_portfolio(*, store: Any = None, now: Optional[datetime] = None) -> D
         if store is None:
             from data.paper_account_store import PaperAccountStore
 
-            store = PaperAccountStore(readonly=True)
+            store = PaperAccountStore(readonly=True, shared_engine=True)
         rows, equity, cash, snapshot_ids = _position_rows(store, now)
         _enrich_positions(rows, store, snapshot_ids)
     except Exception as exc:  # noqa: BLE001
@@ -598,7 +598,7 @@ def compute_position_detail(symbol: str, *, store: Any = None, now: Optional[dat
         if store is None:
             from data.paper_account_store import PaperAccountStore
 
-            store = PaperAccountStore(readonly=True)
+            store = PaperAccountStore(readonly=True, shared_engine=True)
         rows, _equity, _cash, snapshot_ids = _position_rows(store, now)
     except Exception as exc:  # noqa: BLE001
         logger.warning("paper detail: positions unreadable: %s", exc)
