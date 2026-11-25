@@ -46,15 +46,17 @@ echo ""
 echo "=== Step 1 / 3  Environment check ==="
 
 ENV_OK=$("$PYTHON" - <<'PYEOF'
-from dotenv import load_dotenv
-load_dotenv()
-import os, sys
+# Reads through settings (shell env > runtime-flags store > .env), the repo's one
+# config path, mirroring the Makefile _check_env target. RH_MFA_SECRET was retired
+# with the TOTP login and the push topic is ALERT_NTFY_TOPIC.
+import sys
+from settings import settings as s
 
 required = ["FRED_API_KEY"]
-optional = ["RH_USERNAME", "RH_PASSWORD", "RH_MFA_SECRET", "NTFY_TOPIC"]
+optional = ["RH_USERNAME", "RH_PASSWORD", "ALERT_NTFY_TOPIC"]
 
-missing_req = [k for k in required if not os.environ.get(k)]
-missing_opt = [k for k in optional if not os.environ.get(k)]
+missing_req = [k for k in required if not getattr(s, k, None)]
+missing_opt = [k for k in optional if not getattr(s, k, None)]
 
 for k in missing_req:
     print(f"  MISSING (required): {k}")

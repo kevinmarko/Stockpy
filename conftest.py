@@ -1738,6 +1738,57 @@ def pytest_configure(config: pytest.Config) -> None:
     _offline_network_guard.install()
 
 
+# Backstop for the LOCAL_DATA_ROOT redirect above: the real default root (the
+# same literal as settings.LOCAL_DATA_ROOT's field default). Anything that
+# reaches it skipped the redirect -- e.g. Settings.model_construct(), which
+# ignores the environment (tests/test_no_bare_settings_model_construct_in_tests.py).
+# A machine that already has the root (the operator's Mac) cannot tell a new
+# entry from a live one, so this only fires where the root did not exist when the
+# run started (a fresh checkout, a cloud session): there the run must not create it.
+_REAL_LOCAL_DATA_ROOT = os.path.join(os.path.expanduser("~"), ".stockpy_local")
+_real_local_data_root_existed_at_start: Optional[bool] = None
+
+
+def pytest_sessionstart(session: pytest.Session) -> None:
+    """Record whether the real ``~/.stockpy_local`` exists as the run starts
+    (controller only: xdist workers start later and end earlier)."""
+    global _real_local_data_root_existed_at_start
+    if hasattr(session.config, "workerinput"):
+        return
+    _real_local_data_root_existed_at_start = os.path.exists(_REAL_LOCAL_DATA_ROOT)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    """Fail the run when it created the real ``~/.stockpy_local``: some test
+    escaped the conftest redirect and could as well have written the live DB."""
+    if hasattr(session.config, "workerinput"):
+        return
+    if _real_local_data_root_existed_at_start is not False:
+        return
+    if not os.path.exists(_REAL_LOCAL_DATA_ROOT):
+        return
+    created = sorted(
+        os.path.relpath(os.path.join(dirpath, name), _REAL_LOCAL_DATA_ROOT)
+        for dirpath, dirnames, filenames in os.walk(_REAL_LOCAL_DATA_ROOT)
+        for name in dirnames + filenames
+    )
+    message = (
+        f"This test run created the real data root {_REAL_LOCAL_DATA_ROOT} "
+        f"(entries: {created or 'none'}). A test skipped the conftest LOCAL_DATA_ROOT "
+        "redirect; find it (e.g. a bare Settings.model_construct()) and redirect it. "
+        "If another process on this machine created the folder during the run, "
+        "remove it and run again."
+    )
+    reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is not None:
+        reporter.write_sep("=", "real ~/.stockpy_local created", red=True)
+        reporter.write_line(message)
+    else:
+        sys.stderr.write(message + "\n")
+    session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_setup(item: pytest.Item) -> None:
     """Switch the offline network guard for this test BEFORE any of its fixtures

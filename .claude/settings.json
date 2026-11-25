@@ -31,6 +31,12 @@
       "mcp__robinhood-trading__get_equity_positions",
       "mcp__robinhood-trading__get_portfolio",
       "mcp__robinhood-trading__get_scans",
+      "mcp__Robinhood__get_equity_positions",
+      "mcp__Robinhood__get_portfolio",
+      "mcp__Robinhood__get_scans",
+      "mcp__claude_ai_Robinhood__get_equity_positions",
+      "mcp__claude_ai_Robinhood__get_portfolio",
+      "mcp__claude_ai_Robinhood__get_scans",
       "mcp__investyo-platform__query_investyo_db",
       "mcp__investyo-platform__list_jules_sources",
       "mcp__investyo-platform__list_pilots",
@@ -54,7 +60,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash .claude/hooks/block_env_write.sh",
+            "command": "bash \"${CLAUDE_PROJECT_DIR:-.}\"/.claude/hooks/block_env_write.sh",
             "timeout": 10
           }
         ]
@@ -64,7 +70,12 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash .claude/hooks/git_bash_guard.sh",
+            "command": "bash \"${CLAUDE_PROJECT_DIR:-.}\"/.claude/hooks/git_bash_guard.sh",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PROJECT_DIR:-.}\"/.claude/hooks/block_env_bash_write.sh",
             "timeout": 10
           }
         ]
@@ -74,7 +85,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash .claude/hooks/guard_agentic_orders.sh",
+            "command": "bash \"${CLAUDE_PROJECT_DIR:-.}\"/.claude/hooks/guard_agentic_orders.sh",
             "timeout": 15,
             "onFailure": "block"
           }
@@ -87,25 +98,25 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash .claude/hooks/webapp_typecheck.sh",
+            "command": "bash \"${CLAUDE_PROJECT_DIR:-.}\"/.claude/hooks/webapp_typecheck.sh",
             "timeout": 60,
             "statusMessage": "Typechecking webapp..."
           },
           {
             "type": "command",
-            "command": "bash .claude/hooks/verify_targeted_tests.sh",
+            "command": "bash \"${CLAUDE_PROJECT_DIR:-.}\"/.claude/hooks/verify_targeted_tests.sh",
             "timeout": 90,
             "statusMessage": "Running targeted tests..."
           },
           {
             "type": "command",
-            "command": "bash .claude/hooks/sync_agent_docs.sh",
+            "command": "bash \"${CLAUDE_PROJECT_DIR:-.}\"/.claude/hooks/sync_agent_docs.sh",
             "timeout": 15,
             "statusMessage": "Syncing CLAUDE.md/AGENTS.md..."
           },
           {
             "type": "command",
-            "command": "bash .claude/hooks/sync_launch_json.sh",
+            "command": "bash \"${CLAUDE_PROJECT_DIR:-.}\"/.claude/hooks/sync_launch_json.sh",
             "timeout": 15,
             "statusMessage": "Syncing launch.json..."
           }
@@ -116,7 +127,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash .claude/hooks/capture_agentic_mcp.sh",
+            "command": "bash \"${CLAUDE_PROJECT_DIR:-.}\"/.claude/hooks/capture_agentic_mcp.sh",
             "timeout": 15
           }
         ]
@@ -127,7 +138,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash .claude/hooks/verify_before_stop.sh",
+            "command": "bash \"${CLAUDE_PROJECT_DIR:-.}\"/.claude/hooks/verify_before_stop.sh",
             "timeout": 120
           }
         ]
