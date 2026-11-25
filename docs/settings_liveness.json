@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 372,
-    "no_op": 2,
-    "restart_required": 77,
-    "total": 451
+    "live_safe": 373,
+    "no_op": 3,
+    "restart_required": 79,
+    "total": 455
   },
   "dynamic_sites": [
     {
@@ -208,7 +208,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 440,
+  "files_scanned": 441,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MACRO_SCORE_PENALTY",
@@ -454,6 +454,7 @@
     "ORCHESTRATOR_EXTENDED_HOURS_ONLY",
     "OVERNIGHT_LIQUIDITY_DEPTH_HEURISTIC",
     "PAPER_BROKER_WRITES_ENABLED",
+    "PAPER_EXTENDED_HOURS_ENABLED",
     "PAPER_FILL_MAX_QUOTE_AGE_SECONDS",
     "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED",
     "PAPER_OPTION_MARK_CACHE_SECONDS",
@@ -585,20 +586,21 @@
     "WIKIPEDIA_ATTENTION_LOOKBACK_DAYS"
   ],
   "no_op": [
+    "PAPER_EXT_LIMIT_BUFFER_BPS",
     "PROMPT_MAX_CHARS",
     "SENTIMENT_PIT_MIN_MONTHS"
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 999,
+    "attr": 1001,
     "factory_param": 4,
-    "getattr_const": 422,
+    "getattr_const": 425,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
-    "attr": 281,
+    "attr": 283,
     "factory_param": 4,
-    "getattr_const": 230,
+    "getattr_const": 231,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -728,7 +730,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:252",
+        "site": "execution/risk_gate.py:265",
         "via": []
       }
     ],
@@ -1978,7 +1980,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:262",
+        "site": "execution/risk_gate.py:275",
         "via": []
       }
     ],
@@ -2174,7 +2176,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:247",
+        "site": "execution/risk_gate.py:260",
         "via": []
       }
     ],
@@ -2185,7 +2187,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:257",
+        "site": "execution/risk_gate.py:270",
         "via": []
       }
     ],
@@ -2196,7 +2198,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:244",
+        "site": "execution/risk_gate.py:257",
         "via": []
       }
     ],
@@ -2207,7 +2209,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:241",
+        "site": "execution/risk_gate.py:254",
         "via": []
       }
     ],
@@ -2645,6 +2647,28 @@
         "via": []
       }
     ],
+    "PAPER_EXT_MAX_QUOTE_AGE_SECONDS": [
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "init_body"
+        ],
+        "site": "execution/extended_quotes.py:329",
+        "via": []
+      }
+    ],
+    "PAPER_EXT_MAX_SPREAD_BPS": [
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "init_body"
+        ],
+        "site": "execution/extended_quotes.py:331",
+        "via": []
+      }
+    ],
     "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED": [
       {
         "discarded": false,
@@ -2718,7 +2742,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:267",
+        "site": "execution/risk_gate.py:280",
         "via": []
       }
     ],
@@ -2853,7 +2877,7 @@
     "cross_module_init_helper": 108,
     "dynamic_name_literal_unattributable": 7,
     "indirect_init_helper_d1": 7,
-    "init_body": 8,
+    "init_body": 10,
     "init_self_assign": 41,
     "method_self_assign": 7,
     "module_level": 50,

@@ -497,6 +497,13 @@ SAFETY_CRITICAL_KEY_REASONS: dict[str, str] = {
         "Robinhood queue keep both). Same blast radius as "
         "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY."
     ),
+    "PAPER_EXTENDED_HOURS_ENABLED": (
+        "Lets main_pipeline and every paper sleeve trade in the pre-market and "
+        "after-hours at FMP bid/ask (paper ledger only; the Robinhood queue and "
+        "real money stay regular-hours). Changes when paper trades fill and so "
+        "the feature-freeze count. Same blast radius as "
+        "PAPER_PIPELINE_SKIP_REGIME_GATES."
+    ),
     "RISK_GATE_VALIDATION_OWNER_ENABLED": (
         "Withholds EVERY automated main_pipeline paper BUY while the live "
         "configuration's paper-rules validation fails, is stale or is missing "

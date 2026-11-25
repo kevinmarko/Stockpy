@@ -6,9 +6,11 @@ Moved verbatim from ``engine/advisory_agent.py`` in shrink step 5.5, when that m
 
 from __future__ import annotations
 
+import functools
 import logging
+import threading
 from datetime import date, datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
@@ -49,7 +51,10 @@ def is_us_market_open(now_utc: datetime) -> bool:
     return open_t <= now_et <= close_t
 
 
-_MARKET_OPEN_CACHE: Dict[str, Any] = {"at": None, "value": None}
+# One ``(at, value)`` tuple under one key: a single dict store/load is atomic
+# under the GIL, so a concurrent reader never pairs one call's timestamp with
+# another call's value.
+_MARKET_OPEN_CACHE: Dict[str, Any] = {"entry": None}
 _MARKET_OPEN_CACHE_SECONDS = 60.0
 
 
@@ -80,15 +85,16 @@ def is_us_market_open_now(now_utc: datetime) -> bool:
     """
     if now_utc.tzinfo is None:
         now_utc = now_utc.replace(tzinfo=timezone.utc)
-    cached_at = _MARKET_OPEN_CACHE.get("at")
-    if cached_at is not None and abs((now_utc - cached_at).total_seconds()) < _MARKET_OPEN_CACHE_SECONDS:
-        return bool(_MARKET_OPEN_CACHE["value"])
+    entry = _MARKET_OPEN_CACHE.get("entry")
+    if entry is not None:
+        cached_at, cached_value = entry
+        if abs((now_utc - cached_at).total_seconds()) < _MARKET_OPEN_CACHE_SECONDS:
+            return bool(cached_value)
 
     value = _fmp_market_is_open()
     if value is None:
         value = offline_us_market_open(now_utc)
-    _MARKET_OPEN_CACHE["at"] = now_utc
-    _MARKET_OPEN_CACHE["value"] = value
+    _MARKET_OPEN_CACHE["entry"] = (now_utc, value)
     return value
 
 
@@ -115,8 +121,7 @@ def offline_us_market_open(now_utc: datetime) -> bool:
 
 def reset_market_open_cache() -> None:
     """Clear the 60 s market-open cache (tests)."""
-    _MARKET_OPEN_CACHE["at"] = None
-    _MARKET_OPEN_CACHE["value"] = None
+    _MARKET_OPEN_CACHE["entry"] = None
 
 
 def et_session_date(now_utc: datetime) -> date:
@@ -202,3 +207,167 @@ def last_completed_session_open(now_utc: datetime) -> Optional[datetime]:
             open_et = datetime.combine(day, _time(*_RTH_OPEN_HM), tzinfo=_ET)
             return open_et.astimezone(timezone.utc)
     return None
+
+
+# ---------------------------------------------------------------------------
+# Paper-ledger session clock (regular / pre / post)
+# ---------------------------------------------------------------------------
+
+_PRE_OPEN_HM = (4, 0)
+_EARLY_CLOSE_HM = (13, 0)
+_POST_WINDOW_HOURS = 4
+
+
+@functools.lru_cache(maxsize=1)
+def _nyse_calendar_cached() -> Any:
+    """The one ``holidays.NYSE()`` object, built once per process. Raises when
+    the package is unavailable; lru_cache does not cache a raise, so a failed
+    build is retried on the next call (tests that simulate the package missing
+    clear this cache first)."""
+    import holidays
+
+    return holidays.NYSE()
+
+
+# holidays.NYSE populates each year lazily on first lookup (a dict mutation),
+# so membership checks on the shared calendar are serialized.
+_NYSE_LOOKUP_LOCK = threading.Lock()
+
+
+def _nyse_calendar() -> Any:
+    """The cached ``holidays.NYSE()`` or None when the package is unavailable."""
+    try:
+        return _nyse_calendar_cached()
+    except Exception as exc:  # noqa: BLE001 -- no calendar: callers fail closed
+        logger.debug("NYSE holiday calendar unavailable (%s).", exc)
+        return None
+
+
+def is_nyse_trading_day(d: date) -> Optional[bool]:
+    """True iff ``d`` is a weekday and not a ``holidays.NYSE`` holiday.
+
+    ``None`` when the holiday package is unavailable (unknown; callers fail
+    closed). No network.
+    """
+    calendar = _nyse_calendar()
+    if calendar is None:
+        return None
+    if d.weekday() >= 5:
+        return False
+    with _NYSE_LOOKUP_LOCK:
+        return d not in calendar
+
+
+def nyse_early_close(d: date) -> Optional[bool]:
+    """True iff NYSE closes at 13:00 ET on ``d``; False otherwise; ``None``
+    when the holiday package is unavailable (unknown; callers fail closed).
+
+    Only these rules are applied (no other half days are modelled): July 3 when
+    it is a weekday trading day (so not when July 4 is a Saturday and July 3 is
+    the observed holiday); the day after Thanksgiving (4th Thursday of
+    November); December 24 when it is a weekday trading day. A date that is
+    not a trading day is never an early close. Consequently 2027-07-02 (the
+    Friday before the observed July 5 holiday) is NOT an early close under
+    these rules.
+    """
+    trading = is_nyse_trading_day(d)
+    if trading is None:
+        return None
+    if not trading:
+        return False
+    if d.month == 7 and d.day == 3:
+        return True
+    if d.month == 12 and d.day == 24:
+        return True
+    if d.month == 11 and d.weekday() == 4:
+        # Friday after the 4th Thursday: that Thursday is d - 1 day.
+        thursday = d.day - 1
+        return thursday >= 1 and (thursday - 1) // 7 == 3
+    return False
+
+
+def paper_session(
+    now_utc: datetime, *, regular_open: Optional[bool] = None,
+) -> Optional[str]:
+    """The paper ledger's session clock: ``"regular"``, ``"pre"``, ``"post"`` or None.
+
+    A naive datetime is read as UTC. ``regular_open`` is the caller's already
+    taken regular-session reading; when None it is read from
+    :func:`is_us_market_open_now` (looked up at call time; that reader keeps a
+    live 60 s cache, so pass the WALL clock, never a cycle-start timestamp).
+
+    * regular_open True -> ``"regular"``, except on an NYSE early-close day at
+      or after 13:00 ET, where it is ignored and the post rule applies (the
+      offline fallback of :func:`is_us_market_open_now` has no half-day data
+      and reads open until 16:00).
+    * Otherwise, only on an NYSE trading day (unknown calendar -> None):
+      04:00 <= ET < 09:30 -> ``"pre"``; close <= ET < close + 4 h ->
+      ``"post"`` with close 13:00 on an early-close day, else 16:00. An
+      unknown early-close reading gives no ``"post"`` (fail closed).
+    * ``regular_open`` False while the ET clock is inside the regular session
+      of a normal day (a halt or a data problem) -> None, never pre/post.
+    * Everything else (overnight, weekends, holidays) -> None.
+
+    Robinhood / real-money paths keep using :func:`is_us_market_open_now`.
+    """
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    if regular_open is None:
+        regular_open = bool(is_us_market_open_now(now_utc))
+    now_et = now_utc.astimezone(_ET)
+    day = now_et.date()
+    t = (now_et.hour, now_et.minute, now_et.second, now_et.microsecond)
+    if regular_open:
+        past_half_day_close = (
+            t >= _EARLY_CLOSE_HM + (0, 0) and nyse_early_close(day) is True
+        )
+        if not past_half_day_close:
+            return "regular"
+    if is_nyse_trading_day(day) is not True:
+        return None
+    early = nyse_early_close(day)
+    pre_open = _PRE_OPEN_HM + (0, 0)
+    rth_open = _RTH_OPEN_HM + (0, 0)
+    if pre_open <= t < rth_open:
+        return "pre"
+    if early is None:
+        return None
+    close_hm = _EARLY_CLOSE_HM if early else _RTH_CLOSE_HM
+    close_t = close_hm + (0, 0)
+    post_end = (close_hm[0] + _POST_WINDOW_HOURS, close_hm[1], 0, 0)
+    if close_t <= t < post_end:
+        return "post"
+    return None
+
+
+def paper_session_window(
+    now_utc: datetime, session: Optional[str],
+) -> Optional[Tuple[datetime, datetime]]:
+    """UTC ``(start, end)`` of today's (ET date of ``now_utc``) paper
+    ``session`` window: ``"pre"`` = [04:00, 09:30) ET; ``"post"`` =
+    [close, close + 4 h) with close 13:00 ET on an NYSE early-close day, else
+    16:00. None for any other ``session``, a non-trading day, or an unknown
+    calendar / early-close reading (fail closed). A naive datetime is read as
+    UTC. No network. Used as the ``not_before`` floor for extended-hours
+    quotes (a quote printed before the session opened is stale).
+    """
+    if session not in ("pre", "post"):
+        return None
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    from datetime import time as _time
+
+    day = now_utc.astimezone(_ET).date()
+    if is_nyse_trading_day(day) is not True:
+        return None
+    if session == "pre":
+        start_hm, end_hm = _PRE_OPEN_HM, _RTH_OPEN_HM
+    else:
+        early = nyse_early_close(day)
+        if early is None:
+            return None
+        start_hm = _EARLY_CLOSE_HM if early else _RTH_CLOSE_HM
+        end_hm = (start_hm[0] + _POST_WINDOW_HOURS, start_hm[1])
+    start = datetime.combine(day, _time(*start_hm), tzinfo=_ET)
+    end = datetime.combine(day, _time(*end_hm), tzinfo=_ET)
+    return start.astimezone(timezone.utc), end.astimezone(timezone.utc)
