@@ -606,7 +606,7 @@
   "read_forms": {
     "attr": 1010,
     "factory_param": 4,
-    "getattr_const": 432,
+    "getattr_const": 433,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
@@ -789,7 +789,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:455",
+        "site": "data/paper_account_store.py:506",
         "via": []
       },
       {
@@ -989,7 +989,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:466",
+        "site": "data/paper_account_store.py:520",
         "via": []
       },
       {
@@ -998,7 +998,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:468",
+        "site": "data/paper_account_store.py:522",
         "via": []
       },
       {
@@ -1297,7 +1297,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:466",
+        "site": "data/paper_account_store.py:520",
         "via": []
       },
       {
@@ -1306,7 +1306,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:468",
+        "site": "data/paper_account_store.py:522",
         "via": []
       },
       {
@@ -1630,9 +1630,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/paper_account_store.py:604",
+        "site": "data/paper_account_store.py:668",
         "via": [
-          491
+          545
         ]
       }
     ],
@@ -2255,11 +2255,22 @@
       },
       {
         "discarded": false,
+        "form": "getattr_const",
+        "rules": [
+          "indirect_init_helper_d1"
+        ],
+        "site": "data/paper_account_store.py:473",
+        "via": [
+          517
+        ]
+      },
+      {
+        "discarded": false,
         "form": "attr",
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:466",
+        "site": "data/paper_account_store.py:520",
         "via": []
       },
       {
@@ -2688,7 +2699,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/paper_account_store.py:492",
+        "site": "data/paper_account_store.py:546",
         "via": []
       }
     ],
@@ -2888,7 +2899,7 @@
   "restart_required_reason_counts": {
     "cross_module_init_helper": 108,
     "dynamic_name_literal_unattributable": 7,
-    "indirect_init_helper_d1": 7,
+    "indirect_init_helper_d1": 8,
     "init_body": 10,
     "init_self_assign": 41,
     "method_self_assign": 7,
