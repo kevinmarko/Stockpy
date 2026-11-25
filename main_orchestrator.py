@@ -1728,7 +1728,10 @@ async def _execute_broker_orders(
                 "fmp_paper: %s-market paper session: LIMIT orders at the real bid/ask.", ext_session,
             )
         else:
-            broker = FMPPaperBroker()
+            # Regular session: the cycle's shared book (when the caller has
+            # one) prices only a stale-FMP-quote order off its fresh bid/ask
+            # (FMPPaperBroker._bid_ask_fallback); None keeps the rejection.
+            broker = FMPPaperBroker(quote_book=quote_book)
         risk_gate = PreTradeRiskGate()
         # PAPER_PIPELINE_SKIP_REGIME_GATES (default on): main_pipeline's paper
         # orders skip the regime vetoes (hmm_regime, and macro_kill_switch

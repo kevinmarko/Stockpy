@@ -179,8 +179,9 @@ reads a gated execution queue the pipeline writes.
   paper sleeve and the shadow ledger also price off; Robinhood stays regular hours), skips
   reconciliation, acts only on `main_pipeline` positions, sizes
   zero-Kelly buys with `PAPER_PIPELINE_PROBE_WEIGHT` at cold start and afterwards as a paper floor
-  (`PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY`, never the Robinhood queue) (holiday-aware hours, stale
-  quotes rejected), skips the regime vetoes on paper while `PAPER_PIPELINE_SKIP_REGIME_GATES`
+  (`PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY`, never the Robinhood queue) (holiday-aware hours; a stale
+  FMP quote fills at the cycle book's fresh bid (SELL) / ask (BUY), tagged `bid_ask_fallback`,
+  else is rejected), skips the regime vetoes on paper while `PAPER_PIPELINE_SKIP_REGIME_GATES`
   (default on: kill-switch-held BUYs trade, the risk gate skips `hmm_regime`/`macro_kill_switch`
   except on missing macro data, the probe is still scaled by the regime multiplier; the advisory path and the
   Robinhood queue keep both vetoes), and closes on `RISK REDUCE`) → `RuleShadowStep` (the

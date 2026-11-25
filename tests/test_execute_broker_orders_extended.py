@@ -236,7 +236,21 @@ def test_regular_session_orders_stay_market_without_session(monkeypatch):
     (buy,) = broker.submitted
     assert buy.order_type is OrderType.MARKET and buy.session == "regular" and buy.limit_price is None
     assert buy.qty == pytest.approx(100.0)
-    assert ctor.call_args.kwargs == {}, "the regular broker call is unchanged"
+    # The regular broker gets whatever cycle book the caller holds (here None:
+    # no stale-quote bid/ask fallback), never a private one
+    # (paper-stale-exit-bid-ask).
+    assert ctor.call_args.kwargs == {"quote_book": None}
+
+
+def test_regular_session_broker_gets_the_cycle_book(monkeypatch):
+    broker = MockBroker(equity=100_000.0)
+    ctor, _t = _install(monkeypatch, broker=broker, now=datetime(2026, 10, 5, 15, 0, tzinfo=timezone.utc))
+    book = object()
+    _run(_df([{"Symbol": "AAPL", "Action Signal": "BUY", "Kelly Target": 0.1, "Price": 100.0}]),
+         session="regular", book=book)
+    (buy,) = broker.submitted
+    assert buy.order_type is OrderType.MARKET and buy.session == "regular"
+    assert ctor.call_args.kwargs == {"quote_book": book}
 
 
 def test_no_book_passed_builds_one_for_the_cycle(monkeypatch):

@@ -568,7 +568,7 @@ async def run_module_sleeves(
         if broker is None:
             from execution.fmp_paper_broker import FMPPaperBroker
 
-            broker = FMPPaperBroker(quote_book=quote_book) if ext is not None else FMPPaperBroker()
+            broker = FMPPaperBroker(quote_book=quote_book)
         store = broker.store
         open_pos = await broker.get_open_positions()
         mod_pos = [p for p in open_pos if is_module_sleeve_strategy(p.strategy_id)]

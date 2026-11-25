@@ -14,6 +14,10 @@ found. The tally serves two readers:
   still-open ``main_pipeline`` positions as ``paper_stuck_exits``
   (:func:`session_rejects`).
 
+When the broker later fills the same (symbol, side) off a fresh bid/ask
+(``FMPPaperBroker._bid_ask_fallback``), it calls :func:`clear`, so a filled
+exit stops showing as stuck.
+
 The state is process-local (the daemon process both trades and writes the
 snapshot), guarded by one lock, keyed by the ET session date (a new session
 drops the previous one's entries) and capped at ``_MAX_ENTRIES`` keys per
@@ -179,3 +183,20 @@ def reset() -> None:
     """Forget everything (tests)."""
     with _LOCK:
         _REJECTS.clear()
+
+
+def clear(symbol: Any, side: Any, *, now_utc: Optional[datetime] = None) -> bool:
+    """Drop this ET session's entry for (symbol, side): the broker filled that
+    order after all (a fresh bid/ask fallback), so it is no longer stuck and
+    ``paper_stuck_exits`` must stop listing it. A later stale reject starts a
+    new count (logged at ERROR again). Returns True when an entry was removed;
+    never raises."""
+    try:
+        now = now_utc or _now_utc()
+        session = _session_for(now)
+        with _LOCK:
+            _roll(session)
+            return _REJECTS.pop((session,) + _key(symbol, side), None) is not None
+    except Exception as exc:  # noqa: BLE001 - telemetry only (CONSTRAINT #6)
+        logger.debug("stale-quote reject entry not cleared for %s: %s", symbol, exc)
+        return False
