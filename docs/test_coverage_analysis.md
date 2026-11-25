@@ -505,7 +505,7 @@ has `tests/test_execute_broker_orders.py`, `tests/test_paper_entry_rules.py` and
 | Scope | Command | Before | After |
 |-------|---------|--------|-------|
 | Owning file only | `.venv/bin/python -m pytest tests/test_main_orchestrator.py --cov=main_orchestrator --cov-report=term-missing -q` | 24% (961 of 1,310 statements missed) | **67%** (400 missed) |
-| Every test file that imports the module | the same, over `grep -l main_orchestrator tests/test_*.py`, `-m "not network and not slow" -n 4 --dist loadgroup` | 89% (151 missed) | **98%** (26 missed) |
+| Every test file that imports the module | the same, over `grep -l main_orchestrator tests/test_*.py`, `-m "not network and not slow" -n 4 --dist loadgroup` | 89% (151 missed) | **98%** (24 missed) |
 
 The second number is the honest one: it is what nothing in the suite runs. The new tests (section 10 of
 `tests/test_main_orchestrator.py`) were written against that list, not against the owning-file list,
@@ -529,7 +529,7 @@ properties are hand-written classes, not bare `MagicMock`.
 not a production bug: `TransactionsStore.close_trade` always stores `exit_ts` as naive UTC, so the
 fixture was corrected to match the store.
 
-**Not testable offline** (the 26 statements still missed suite-wide):
+**Not testable offline** (of the 24 statements still missed suite-wide):
 
 - **Lines 17–23, the `__main__` venv re-exec.** It runs only when the file is the process's main
   module, and it starts a second interpreter (`subprocess.call` + `sys.exit`). Testing it means
