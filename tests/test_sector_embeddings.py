@@ -316,3 +316,99 @@ class TestSbertAvailabilityProbe:
 
         monkeypatch.setattr(sector_embeddings.importlib.util, "find_spec", _raise_value_error)
         assert sector_embeddings._sbert_installed() is False
+
+
+# ---------------------------------------------------------------------------
+# Bug sweep 2026-11 (data layer), group C: P9
+# ---------------------------------------------------------------------------
+
+
+class TestEmbeddingCacheFileHandling:
+    """Regression (P9): the cache JSON was re-read and parsed on every
+    embed_text, rewritten non-atomically with no lock, a corrupt file disabled
+    the cache silently (and was never repaired), and _MODEL_CACHE's lazy init
+    was unlocked."""
+
+    @staticmethod
+    def _patches(cache_path, fake_model):
+        from contextlib import ExitStack
+        stack = ExitStack()
+        stack.enter_context(patch.object(sector_embeddings, "SBERT_AVAILABLE", True))
+        stack.enter_context(patch.object(sector_embeddings, "_EMBEDDING_CACHE_PATH", cache_path))
+        stack.enter_context(patch.object(sector_embeddings, "_get_sbert_model", return_value=fake_model))
+        return stack
+
+    def test_cache_file_is_parsed_once_not_per_call(self, tmp_path):
+        fake_model = MagicMock()
+        fake_model.encode.return_value = [0.5, 0.5]
+        cache_path = tmp_path / "cache.json"
+        with self._patches(cache_path, fake_model), \
+             patch.object(sector_embeddings.json, "load", wraps=json.load) as spy_load:
+            embed_text("Technology sector", model_name="m", pooling="max")
+            for _ in range(5):
+                embed_text("Technology sector", model_name="m", pooling="max")
+            embed_text("Healthcare sector", model_name="m", pooling="max")
+        assert spy_load.call_count <= 1, f"cache file parsed {spy_load.call_count} times"
+
+    def test_corrupt_cache_file_warns_and_is_repaired(self, tmp_path, caplog):
+        import logging
+        fake_model = MagicMock()
+        fake_model.encode.return_value = [0.25, 0.75]
+        cache_path = tmp_path / "cache.json"
+        cache_path.write_text("{not valid json")
+        caplog.set_level(logging.WARNING, logger="data.sector_embeddings")
+        with self._patches(cache_path, fake_model):
+            vec = embed_text("Technology sector", model_name="m", pooling="max")
+        np.testing.assert_allclose(vec, [0.25, 0.75])
+        assert any("corrupt" in r.getMessage().lower() for r in caplog.records)
+        repaired = json.loads(cache_path.read_text())
+        assert len(repaired) == 1
+
+    def test_failed_write_leaves_the_previous_file_intact(self, tmp_path):
+        fake_model = MagicMock()
+        fake_model.encode.side_effect = [[1.0, 0.0], [0.0, 1.0]]
+        cache_path = tmp_path / "cache.json"
+        with self._patches(cache_path, fake_model):
+            embed_text("Technology sector", model_name="m", pooling="max")
+        before = json.loads(cache_path.read_text())
+        assert len(before) == 1
+
+        def _partial_dump(obj, f, *a, **k):
+            f.write("{")  # half-written file, then the process "crashes"
+            raise OSError("disk full")
+
+        with self._patches(cache_path, fake_model), \
+             patch.object(sector_embeddings.json, "dump", side_effect=_partial_dump):
+            embed_text("Healthcare sector", model_name="m", pooling="max")
+        assert json.loads(cache_path.read_text()) == before
+        assert not list(tmp_path.glob("*.tmp*")), "temp file left behind"
+
+    def test_model_built_once_under_concurrent_first_access(self, monkeypatch):
+        import threading
+        import time
+
+        built = []
+
+        class _SlowModel:
+            def __init__(self, *a, **k):
+                built.append(self)
+                time.sleep(0.05)
+
+        monkeypatch.setattr(sector_embeddings, "SentenceTransformer", _SlowModel, raising=False)
+        monkeypatch.setattr(sector_embeddings, "_MODEL_CACHE", {})
+        n = 8
+        barrier = threading.Barrier(n)
+        got = []
+
+        def _worker():
+            barrier.wait()
+            got.append(sector_embeddings._get_sbert_model("fake-model", "mean"))
+
+        threads = [threading.Thread(target=_worker) for _ in range(n)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        assert len(got) == n
+        assert len(built) == 1, f"{len(built)} models built for {n} concurrent first calls"
+        assert all(m is got[0] for m in got)

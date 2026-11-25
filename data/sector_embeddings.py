@@ -29,6 +29,9 @@ import hashlib
 import importlib.util
 import json
 import logging
+import os
+import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -84,6 +87,14 @@ _DESCRIPTIONS_PATH = Path(__file__).resolve().parent / "sector_descriptions.yaml
 _EMBEDDING_CACHE_PATH = settings.OUTPUT_DIR / "sector_embedding_cache.json"
 
 _MODEL_CACHE: Dict[tuple, Any] = {}
+# Held across a model build so concurrent first callers load it once.
+_MODEL_CACHE_LOCK = threading.Lock()
+
+# In-memory copy of each embedding-cache file, keyed by its path: parsed once
+# (not on every embed_text) and written back atomically. One lock guards the
+# load, the in-memory dict and the file write.
+_EMBEDDING_CACHE: Dict[Path, Dict[str, list]] = {}
+_EMBEDDING_CACHE_LOCK = threading.Lock()
 
 
 def load_sector_descriptions(path: Optional[Path] = None) -> Dict[str, str]:
@@ -222,9 +233,18 @@ def cosine_similarity(v1: Optional[np.ndarray], v2: Optional[np.ndarray]) -> flo
 
 def _get_sbert_model(model_name: str, pooling: str) -> Any:
     cache_key = (model_name, pooling)
-    if cache_key in _MODEL_CACHE:
-        return _MODEL_CACHE[cache_key]
+    model = _MODEL_CACHE.get(cache_key)
+    if model is not None:
+        return model
+    with _MODEL_CACHE_LOCK:
+        model = _MODEL_CACHE.get(cache_key)
+        if model is None:
+            model = _build_sbert_model(model_name, pooling)
+            _MODEL_CACHE[cache_key] = model
+    return model
 
+
+def _build_sbert_model(model_name: str, pooling: str) -> Any:
     if pooling == "max":
         word_embedding_model = models.Transformer(model_name)
         pooling_model = models.Pooling(
@@ -236,8 +256,6 @@ def _get_sbert_model(model_name: str, pooling: str) -> Any:
         model = SentenceTransformer(modules=[word_embedding_model, pooling_model])
     else:
         model = SentenceTransformer(model_name)  # ships with its own configured pooling
-
-    _MODEL_CACHE[cache_key] = model
     return model
 
 
@@ -245,27 +263,63 @@ def _content_hash(model_name: str, pooling: str, text: str) -> str:
     return hashlib.sha256(f"{model_name}|{pooling}|{text}".encode("utf-8")).hexdigest()
 
 
+def _loaded_embedding_cache(path: Path) -> Dict[str, list]:
+    """The in-memory cache for ``path``, loading the file on first use.
+
+    Caller holds ``_EMBEDDING_CACHE_LOCK``. A missing file is an empty cache;
+    a corrupt or unreadable one is logged at WARNING and treated as empty, so
+    the next write replaces it with a valid file.
+    """
+    cache = _EMBEDDING_CACHE.get(path)
+    if cache is not None:
+        return cache
+    cache = {}
+    if path.exists():
+        try:
+            with open(path, "r") as f:
+                loaded = json.load(f)
+            if not isinstance(loaded, dict):
+                raise ValueError(f"expected a JSON object, got {type(loaded).__name__}")
+            cache = loaded
+        except Exception as exc:
+            logger.warning(
+                "Sector embedding cache %s is corrupt or unreadable (%s); starting "
+                "fresh, the next write replaces it.", path, exc,
+            )
+    _EMBEDDING_CACHE[path] = cache
+    return cache
+
+
 def _read_embedding_cache(cache_key: str) -> Optional[list]:
     try:
-        if not _EMBEDDING_CACHE_PATH.exists():
-            return None
-        with open(_EMBEDDING_CACHE_PATH, "r") as f:
-            cache = json.load(f)
-        return cache.get(cache_key)
+        with _EMBEDDING_CACHE_LOCK:
+            return _loaded_embedding_cache(_EMBEDDING_CACHE_PATH).get(cache_key)
     except Exception as exc:
         logger.debug("_read_embedding_cache failed: %s", exc)
         return None
 
 
 def _write_embedding_cache(cache_key: str, vector: list) -> None:
+    path = _EMBEDDING_CACHE_PATH
     try:
-        _EMBEDDING_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        cache: Dict[str, list] = {}
-        if _EMBEDDING_CACHE_PATH.exists():
-            with open(_EMBEDDING_CACHE_PATH, "r") as f:
-                cache = json.load(f)
-        cache[cache_key] = vector
-        with open(_EMBEDDING_CACHE_PATH, "w") as f:
-            json.dump(cache, f)
+        with _EMBEDDING_CACHE_LOCK:
+            cache = _loaded_embedding_cache(path)
+            cache[cache_key] = vector
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # Atomic: write a temp file in the same directory, then os.replace,
+            # so a crash mid-write never leaves a truncated cache file.
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp",
+            )
+            try:
+                with os.fdopen(fd, "w") as f:
+                    json.dump(cache, f)
+                os.replace(tmp_name, path)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
     except Exception as exc:
         logger.debug("_write_embedding_cache failed (non-fatal): %s", exc)
