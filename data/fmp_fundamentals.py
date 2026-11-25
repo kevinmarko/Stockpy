@@ -205,6 +205,10 @@ def _dividends_to_series(dividends: Optional[List[Any]]) -> pd.Series:
 # --------------------------------------------------------------------------- #
 # Public API — beta, mirroring yahoo_fundamentals's Cov/Var definition.
 # --------------------------------------------------------------------------- #
+# Market-variance floor for beta (CLAUDE.md degenerate-std guard).
+_DEGENERATE_VAR = 1e-12
+
+
 def compute_beta(
     stock_returns: Optional[pd.Series],
     market_returns: Optional[pd.Series],
@@ -243,7 +247,10 @@ def compute_beta(
         m = joined["m"].to_numpy(dtype="float64")
         cov = np.cov(s, m)  # sample covariance matrix (ddof=1)
         var_m = cov[1, 1]
-        if not np.isfinite(var_m) or var_m <= 0:
+        # Degenerate guard (< 1e-12, never an exact <= 0), the same floor as
+        # data/yahoo_fundamentals.py's beta: a near-constant market series
+        # makes beta a ratio of noise.
+        if not np.isfinite(var_m) or var_m < _DEGENERATE_VAR:
             return _NAN
         b = cov[0, 1] / var_m
         return float(b) if np.isfinite(b) else _NAN

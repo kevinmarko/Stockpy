@@ -705,7 +705,9 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # pilots.rule_studies' cached read_state. re parses the study doc's
         # amendments; datetime the timestamps.
         # pandas: the legs_from_start fallback before execution.rule_study_read has it.
-        allowed = allowed | {"data", "datetime", "execution", "pandas", "pilots", "re"}
+        # copy/threading/time back the per-study detail TTL cache.
+        allowed = allowed | {"copy", "data", "datetime", "execution", "pandas", "pilots", "re",
+                             "threading", "time"}
     if module_name == "entry_decisions":
         # GET /strategy/entry-decisions: lazy data.entry_decision_store
         # (read-only engine), execution.entry_decision_read (numpy/pandas report

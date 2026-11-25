@@ -4036,7 +4036,9 @@ class Settings(BaseSettings):
         default=3,
         description=(
             "Consecutive FAILED data/edgar_fundamentals.py requests -- a "
-            "429/5xx HTTPError -- after which EDGAR calls (get_cik, "
+            "429/5xx HTTPError or a transport error (refused/reset "
+            "connection, DNS failure, timeout), as in data/fmp_client.py -- "
+            "after which EDGAR calls (get_cik, "
             "fetch_companyfacts) are SKIPPED outright for "
             "EDGAR_COOLDOWN_SECONDS, mirroring "
             "GDELT_COOLDOWN_THRESHOLD/FMP_COOLDOWN_THRESHOLD's pattern -- "
@@ -4056,7 +4058,9 @@ class Settings(BaseSettings):
         description=(
             "How long the EDGAR cooldown stays open once "
             "EDGAR_COOLDOWN_THRESHOLD consecutive failed requests have been "
-            "seen. Matches GDELT_COOLDOWN_SECONDS's default."
+            "seen. Matches GDELT_COOLDOWN_SECONDS's default. Also how long "
+            "get_cik remembers a failed company_tickers.json download "
+            "before asking SEC again."
         ),
     )
     SENTIMENT_MAX_DOCUMENTS_PER_CYCLE: int = Field(

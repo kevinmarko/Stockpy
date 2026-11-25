@@ -95,6 +95,15 @@ the review question) gets `news_volume=NaN`, `review_volume=NaN`,
 the cross-sector min-max normalization rather than folded in as a zero
 (an unknown quantity cannot be compared against known ones).
 
+When the min-max normalization itself is undefined -- fewer than two sectors
+with observed volume, or every observed sector tied -- no sector can be
+placed on the `[0, 1]` scale: `shf=NaN` with
+`degraded_reason="no_cross_sector_range"` (the observed volumes are kept), so
+those rows are unranked. Before 2026-11 such sectors got a placeholder
+`x=0.5` midpoint and a real-looking SHF. A failed store read gives every
+sector `degraded_reason="read_failed"` (logged at WARNING), distinct from
+`"no_volume_observed"` (`docs/known_issues/data_sweep_paper_rag_jules_2026_11.md`).
+
 Once the comment channel has produced at least one real document (see
 Sentiment Source Class Phase 4/5's StockTwits work and docs/RUNBOOK.md §5.3),
 `review_volume` reflects genuine per-window sums, including genuine zeros

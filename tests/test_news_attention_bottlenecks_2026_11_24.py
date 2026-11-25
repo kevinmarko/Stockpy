@@ -344,8 +344,15 @@ def fake_pytrends(monkeypatch):
     monkeypatch.setitem(sys.modules, "pytrends", pkg)
     monkeypatch.setitem(sys.modules, "pytrends.request", req)
     monkeypatch.setattr("data.google_trends_client.is_in_cooldown", lambda: False)
+    # The overlay shares google_trends_client's request spacing: no real sleeps.
+    monkeypatch.setattr(
+        "settings.settings.GOOGLE_TRENDS_MIN_REQUEST_INTERVAL_SECONDS", 0.0,
+    )
+    from data import google_trends_client
+    google_trends_client.reset_limiter_state()
     yield built, behavior
     attn.reset_attention_caches()
+    google_trends_client.reset_limiter_state()
 
 
 class TestPytrendsCooldown:

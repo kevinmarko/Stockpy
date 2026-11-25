@@ -6,7 +6,7 @@ import type {
   EntryDecisionsResponse,
   EntryDecisionStudyGate,
 } from "../api/types";
-import { useApi } from "../hooks/useApi";
+import { useApi, type AsyncState } from "../hooks/useApi";
 import { useAutoPoll } from "../hooks/useAutoPoll";
 import { fmtPct } from "../format";
 import { theme } from "../theme";
@@ -53,10 +53,26 @@ function countOrUnavailable(v: number | null | undefined): string {
   return v == null ? "unavailable" : String(v);
 }
 
-export function EntryDecisionPanel() {
-  const { data, loading, error, status, reload } = useApi<EntryDecisionsResponse>(() => api.getEntryDecisions(), []);
-  useAutoPoll(reload, "observability", { hasError: error != null });
+/** The slice of a parent's `useApi<EntryDecisionsResponse>` the panel renders from. */
+export type EntryDecisionsState = Pick<AsyncState<EntryDecisionsResponse>, "data" | "loading" | "error" | "reload"> &
+  Partial<Pick<AsyncState<EntryDecisionsResponse>, "status">>;
 
+/**
+ * With `prefetched` the panel renders the parent's fetch (the parent owns loading and polling, so there
+ * is one request, not two). Without it the panel fetches and auto-polls itself.
+ */
+export function EntryDecisionPanel({ prefetched }: { prefetched?: EntryDecisionsState } = {}) {
+  return prefetched ? <EntryDecisionView state={prefetched} /> : <SelfFetchingEntryDecisionPanel />;
+}
+
+function SelfFetchingEntryDecisionPanel() {
+  const state = useApi<EntryDecisionsResponse>(() => api.getEntryDecisions(), []);
+  useAutoPoll(state.reload, "observability", { hasError: state.error != null });
+  return <EntryDecisionView state={state} />;
+}
+
+function EntryDecisionView({ state }: { state: EntryDecisionsState }) {
+  const { data, loading, error, status = null, reload } = state;
   return (
     <section
       style={{

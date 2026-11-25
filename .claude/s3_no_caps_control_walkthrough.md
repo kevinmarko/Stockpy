@@ -24,7 +24,7 @@ Each treatment arm differs from A in exactly one rule (asserted in
 stay. Sleeves still run A, B, C, F, G (D and E are sizing-only).
 
 **Start.** `start_date = 2026-11-25` and `RuleStudy.rebased_at = S3_REBASE_CUTOFF_UTC`
-(`execution/rule_arm_voids.py`). **The constant is 2026-11-25 20:45 UTC (15:45 ET)**, set at deploy:
+(`execution/rule_arm_voids.py`). **The constant is 2026-11-25 20:20 UTC (15:20 ET)** (moved forward from 20:45 UTC before either was reached), set at deploy:
 inside the regular session and before after-hours, with the daemon restarted on the new code before
 it (it must stay inside ET session 2026-11-25 and timezone-aware, or `validate_registry` raises at
 import). `rule_studies.study_starts_at(study)` is

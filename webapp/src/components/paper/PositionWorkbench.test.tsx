@@ -194,3 +194,33 @@ describe("PositionWorkbench session error", () => {
     expect(Number(cell.getAttribute("colspan"))).toBe(headers);
   });
 });
+
+describe("PositionWorkbench layout", () => {
+  const original = window.matchMedia;
+  afterEach(() => {
+    window.matchMedia = original;
+  });
+  function stubWide(wide: boolean) {
+    window.matchMedia = ((q: string) => ({
+      matches: wide, media: q, onchange: null,
+      addEventListener: () => {}, removeEventListener: () => {},
+      addListener: () => {}, removeListener: () => {}, dispatchEvent: () => false,
+    })) as unknown as typeof window.matchMedia;
+  }
+
+  it("wide: two columns with a sticky detail pane beside the list", () => {
+    stubWide(true);
+    renderWb();
+    const wb = screen.getByTestId("position-workbench");
+    expect(wb.style.gridTemplateColumns).toContain("340px");
+    expect(screen.getByTestId("position-detail-pane").style.position).toBe("sticky");
+  });
+
+  it("narrow: stacked, detail not sticky", () => {
+    stubWide(false);
+    renderWb();
+    expect(screen.getByTestId("position-workbench").style.gridTemplateColumns).not.toContain("340px");
+    expect(screen.getByTestId("position-detail-pane").style.position).not.toBe("sticky");
+  });
+});
+

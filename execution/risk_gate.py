@@ -175,6 +175,23 @@ ALL_CHECK_NAMES = _ALL_CHECK_NAMES
 _QTY_TOL = 1e-9
 
 
+def _is_finite_number(value: object) -> bool:
+    """True for a real, finite number. NaN/inf/None/non-numbers are not.
+
+    Every comparison with NaN is False, so a NaN equity, price or quantity
+    used to slip past the ``<= 0`` guards below and then pass
+    ``notional > max_notional`` (docs/known_issues/
+    risk_gate_nonfinite_inputs_pass_2026_11.md). The checks that use this
+    fail closed for risk-increasing orders instead.
+    """
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError):
+        return False
+
+
 def _increases_risk(intent: OrderIntent, context: RiskContext) -> bool:
     """Whether ``intent`` adds exposure, the question every "don't add risk"
     check asks (soft halt, position size, heat, daily loss, macro kill switch,
@@ -412,13 +429,42 @@ class PreTradeRiskGate:
                 "open position(s) " + ", ".join(estimated) + " have no live mark "
                 "(valued at cost basis) — account equity is an estimate; failing closed for BUY",
             )
-        if context.account is None or context.account.equity <= 0:
+        if context.account is None:
+            return RiskCheckResult(name, True, "no account snapshot — skipping")
+        equity = context.account.equity
+        if not _is_finite_number(equity):
+            return RiskCheckResult(
+                name, False,
+                f"account equity is not a finite number ({equity!r}) — position size "
+                "unmeasured; failing closed for BUY",
+            )
+        if equity <= 0:
             return RiskCheckResult(name, True, "no account snapshot — skipping")
         price = context.current_prices.get(intent.symbol.upper())
-        if price is None or price <= 0:
+        if price is None:
             return RiskCheckResult(name, True, "no market price — skipping")
+        if not _is_finite_number(price):
+            return RiskCheckResult(
+                name, False,
+                f"{intent.symbol} market price is not a finite number ({price!r}) — "
+                "failing closed for BUY",
+            )
+        if price <= 0:
+            return RiskCheckResult(name, True, "no market price — skipping")
+        if not _is_finite_number(intent.qty):
+            return RiskCheckResult(
+                name, False,
+                f"{intent.symbol} order quantity is not a finite number ({intent.qty!r}) — "
+                "failing closed for BUY",
+            )
         notional = intent.qty * price
-        max_notional = self.max_position_size_pct * context.account.equity
+        max_notional = self.max_position_size_pct * equity
+        if not (_is_finite_number(notional) and _is_finite_number(max_notional)):
+            return RiskCheckResult(
+                name, False,
+                f"{intent.symbol} notional ({notional!r}) or limit ({max_notional!r}) is not "
+                "a finite number — failing closed for BUY",
+            )
         if notional > max_notional:
             return RiskCheckResult(
                 name, False,
@@ -449,12 +495,38 @@ class PreTradeRiskGate:
                 "(valued at cost basis, unrealized P&L unknown) — heat unmeasured; "
                 "failing closed for BUY",
             )
-        if context.account is None or context.account.equity <= 0:
+        if context.account is None:
             return RiskCheckResult(name, True, "no account snapshot — skipping")
+        equity = context.account.equity
+        if not _is_finite_number(equity):
+            return RiskCheckResult(
+                name, False,
+                f"account equity is not a finite number ({equity!r}) — heat unmeasured; "
+                "failing closed for BUY",
+            )
+        if equity <= 0:
+            return RiskCheckResult(name, True, "no account snapshot — skipping")
+        # A NaN unrealized P&L fails `< 0` and would silently drop out of the
+        # sum below, under-counting heat: unmeasured, so fail closed.
+        unmeasured_pl = sorted(
+            p.symbol for p in context.open_positions if not _is_finite_number(p.unrealized_pl)
+        )
+        if unmeasured_pl:
+            return RiskCheckResult(
+                name, False,
+                "open position(s) " + ", ".join(unmeasured_pl) + " have a non-finite "
+                "unrealized P&L — heat unmeasured; failing closed for BUY",
+            )
+        if not _is_finite_number(self.max_portfolio_heat):
+            return RiskCheckResult(
+                name, False,
+                f"heat limit is not a finite number ({self.max_portfolio_heat!r}) — "
+                "failing closed for BUY",
+            )
         adverse_pl = sum(
             abs(p.unrealized_pl) for p in context.open_positions if p.unrealized_pl < 0
         )
-        heat = adverse_pl / context.account.equity
+        heat = adverse_pl / equity
         if heat > self.max_portfolio_heat:
             reason = (
                 f"portfolio heat {heat*100:.2f}% > limit {self.max_portfolio_heat*100:.2f}% — "
@@ -675,6 +747,13 @@ class PreTradeRiskGate:
         name = "hmm_regime"
         if context.macro is None or context.macro.hmm_risk_on_probability is None:
             return RiskCheckResult(name, True, "HMM probability unavailable — skipping")
+        if not _is_finite_number(context.macro.hmm_risk_on_probability):
+            # Unmeasured is treated like missing (operator, 2026-11-25): skip,
+            # with an honest reason instead of "risk-off=nan <= threshold".
+            return RiskCheckResult(
+                name, True,
+                f"HMM probability unmeasured ({context.macro.hmm_risk_on_probability!r}) — skipping",
+            )
         if not _increases_risk(intent, context):
             return RiskCheckResult(name, True, f"risk-reducing {intent.side.value.upper()} — HMM check skipped")
         risk_off = 1.0 - context.macro.hmm_risk_on_probability

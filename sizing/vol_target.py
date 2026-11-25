@@ -45,7 +45,23 @@ def volatility_target_weight(
         (degenerate zero-vol case: there is no observed risk to size against,
         so we saturate at the leverage cap rather than divide by zero).
     """
-    if realized_vol is None or (isinstance(realized_vol, float) and math.isnan(realized_vol)):
+    if realized_vol is None:
+        return float("nan")
+    # Every input is finiteness-checked: min(max_leverage, nan) is
+    # max_leverage, so a NaN target_vol (a bad VOL_TARGET settings write) or a
+    # non-`float` NaN realized_vol (np.float32) used to size at the leverage
+    # cap. An undefined input is an undefined weight.
+    try:
+        realized_vol = float(realized_vol)
+        target_vol = float(target_vol)
+        max_leverage = float(max_leverage)
+    except (TypeError, ValueError):
+        return float("nan")
+    # max_leverage=+inf keeps its old meaning, "no leverage cap"; a NaN or
+    # negative one is unusable.
+    if not (math.isfinite(realized_vol) and math.isfinite(target_vol)):
+        return float("nan")
+    if math.isnan(max_leverage) or max_leverage < 0.0:
         return float("nan")
 
     if realized_vol <= 0:
