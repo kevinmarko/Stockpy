@@ -352,3 +352,208 @@ def test_stop_exit_context_records_the_stop_check_quote():
                                                 atr_source="entry", multiple=2, stop_level=96,
                                                 price_at_decision=95)["exit_context_json"])
     assert "price_source" not in plain and "stop_check_quote" not in plain
+
+
+# ---------------------------------------------------------------- old-quote stop exits (operator 2026-11-25)
+def _held_broker(tmp_path):
+    """A broker holding 10 AAA bought on a fresh quote; returns it."""
+    broker = _broker(tmp_path, _book(lambda s: _row(99.95, 100.05)))
+    assert asyncio.run(broker.submit_order(_intent())).status == OrderStatus.FILLED
+    return broker
+
+
+def test_peek_stop_exit_uses_the_stop_check_age_and_the_exit_spread():
+    b = _book(_row(50.0, 50.2, age_s=30 * 60))
+    b.prefetch(["AAA"], deadline_seconds=5, not_before=POST_START)
+    q, why = b.peek_stop_exit("AAA", not_before=POST_START)
+    assert why is None and q.bid == 50.0
+    wide = _book(_row(98.0, 102.0, age_s=30 * 60))  # 400 bps: fine for detection, not a fill
+    wide.prefetch(["AAA"], deadline_seconds=5, not_before=POST_START)
+    assert wide.peek_stop_check("AAA", not_before=POST_START)[1] is None
+    assert wide.peek_stop_exit("AAA", not_before=POST_START) == (None, eq.EXT_SPREAD_TOO_WIDE)
+    old = _book(_row(50.0, 50.2, age_s=3 * 3600))
+    old.prefetch(["AAA"], deadline_seconds=5, not_before=POST_START - timedelta(hours=4))
+    assert old.peek_stop_exit("AAA", not_before=POST_START - timedelta(hours=4))[1] == eq.EXT_STALE_QUOTE
+
+
+def test_fresh_exit_limit_old_quote_ok_falls_back_to_the_standing_quote():
+    b = _book(_row(50.0, 50.2, age_s=30 * 60))
+    b.prefetch(["AAA"], deadline_seconds=5, not_before=POST_START)
+    assert eq.fresh_exit_limit(b, "AAA", not_before=POST_START, wait_seconds=None,
+                               force_refresh=True)[2] == eq.EXT_STALE_QUOTE
+    lim, touch, why = eq.fresh_exit_limit(b, "AAA", not_before=POST_START, wait_seconds=None,
+                                          force_refresh=True, old_quote_ok=True)
+    assert why is None and touch == 50.0 and lim < 50.0
+
+
+@pytest.mark.parametrize("flag,enabled,qty,filled", [
+    (True, True, 10.0, True),     # a flagged stop that reduces the long: fills on the old quote
+    (False, True, 10.0, False),   # not flagged (entry, signal exit): the 300 s age still applies
+    (True, False, 10.0, False),   # setting off
+    (True, True, 25.0, False),    # would flip short: not reducing
+])
+def test_broker_old_quote_stop_exit(tmp_path, monkeypatch, _post_clock, flag, enabled, qty, filled):
+    monkeypatch.setattr(settings, "PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED", enabled)
+    broker = _held_broker(tmp_path)
+    old = _book(lambda s: _row(99.0, 99.4, age_s=30 * 60))  # 40 bps, 30 min old
+    broker._quote_book = old
+    intent = _intent(client_order_id="s1", side=OrderSide.SELL, qty=qty, limit_price=98.5)
+    intent.ext_old_quote_exit = flag
+    r = asyncio.run(broker.submit_order(intent))
+    if filled:
+        assert r.status == OrderStatus.FILLED and r.filled_avg_price == 99.0
+        assert r.quote_context.get("old_quote_exit") is True
+        assert r.quote_context["quote_age_s"] == pytest.approx(30 * 60, abs=5)
+    else:
+        assert r.status == OrderStatus.REJECTED
+        assert r.quote_context["reject_reason"] == eq.EXT_STALE_QUOTE
+
+
+
+def test_broker_flagged_buy_never_fills_on_the_old_quote(tmp_path, monkeypatch, _post_clock):
+    # The flag alone is not enough: an entry reduces nothing, so it keeps the 300 s age.
+    monkeypatch.setattr(settings, "PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED", True)
+    broker = _broker(tmp_path, _book(lambda s: _row(99.0, 99.4, age_s=30 * 60)))
+    intent = _intent(client_order_id="b1", limit_price=100.0)
+    intent.ext_old_quote_exit = True
+    r = asyncio.run(broker.submit_order(intent))
+    assert r.status == OrderStatus.REJECTED
+    assert r.quote_context["reject_reason"] == eq.EXT_STALE_QUOTE
+    assert "old_quote_exit" not in r.quote_context
+
+
+def test_broker_old_quote_stop_refused_past_the_exit_spread_cap(tmp_path, monkeypatch, _post_clock):
+    monkeypatch.setattr(settings, "PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED", True)
+    broker = _held_broker(tmp_path)
+    broker._quote_book = _book(lambda s: _row(98.0, 102.0, age_s=30 * 60))  # 400 bps > 300
+    intent = _intent(client_order_id="s2", side=OrderSide.SELL, qty=10.0, limit_price=97.0)
+    intent.ext_old_quote_exit = True
+    r = asyncio.run(broker.submit_order(intent))
+    assert r.status == OrderStatus.REJECTED
+    assert "old_quote_exit" not in r.quote_context
+
+def test_old_quote_exit_setting_ships_on():
+    from settings import Settings
+    from shared.env_io import ALLOWED_KEYS
+
+    assert Settings.model_fields["PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED"].default is True
+    assert "PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED" in ALLOWED_KEYS
+
+
+# ------------------------------------------- review A: one answer per cycle whoever spent the forced refresh
+def test_old_quote_fallback_is_the_same_after_a_failed_forced_refresh():
+    calls = []
+
+    def fetch(sym):
+        calls.append(sym)
+        if len(calls) == 1:
+            return _row(95.0, 95.05, age_s=30 * 60)
+        raise RuntimeError("transport blip")
+
+    b = ExtendedQuoteBook(fetch=fetch, clock=lambda: NOW, max_age_seconds=300, max_spread_bps=75,
+                          max_exit_spread_bps=300, stop_check_max_age_seconds=7200,
+                          stop_check_max_spread_bps=500)
+    b.prefetch(["AAA"], deadline_seconds=5, not_before=POST_START)
+    first = eq.fresh_exit_limit(b, "AAA", not_before=POST_START, wait_seconds=None,
+                                force_refresh=True, old_quote_ok=True)
+    second = eq.fresh_exit_limit(b, "AAA", not_before=POST_START, wait_seconds=None,
+                                 force_refresh=True, old_quote_ok=True)
+    assert first == second and first[1] == 95.0 and first[2] is None
+    assert len(calls) == 2  # the prefetch, then the one (failed) forced refresh
+
+
+def test_broker_old_quote_stop_after_a_failed_refetch(tmp_path, monkeypatch, _post_clock):
+    monkeypatch.setattr(settings, "PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED", True)
+    broker = _held_broker(tmp_path)
+    book = _book(lambda s: _row(99.0, 99.4, age_s=30 * 60))
+    book.prefetch(["AAA"], deadline_seconds=5, not_before=POST_START)
+    monkeypatch.setattr(book, "get", lambda *a, **k: (None, eq.EXT_FETCH_FAILED))
+    broker._quote_book = book
+    intent = _intent(client_order_id="s3", side=OrderSide.SELL, qty=10.0, limit_price=98.5)
+    intent.ext_old_quote_exit = True
+    r = asyncio.run(broker.submit_order(intent))
+    assert r.status == OrderStatus.FILLED and r.filled_avg_price == 99.0
+    assert r.quote_context.get("old_quote_exit") is True
+
+
+# ------------------------------------------- review A: shadow legs get old-quote stops, as live
+class _ShadowStore:
+    def __init__(self, legs):
+        import pandas as pd
+        self.legs = pd.DataFrame(legs)
+        self.closed: list = []
+
+    def open_legs_frame(self, strict=False):
+        return self.legs.copy()
+
+    def close_leg(self, leg_id, **kw):
+        self.closed.append((leg_id, kw))
+        return True
+
+    def mark_seen(self, ids, price=None, seen_at=None):
+        return len(ids)
+
+    def bump_missing(self, ids, **kw):
+        return {"bumped": len(ids), "row_lost": 0}
+
+    def read_ledger_window(self, *a, **k):
+        import pandas as pd
+        return pd.DataFrame()
+
+
+class _ShadowPaper:
+    def open_positions_by_strategy(self, ids):
+        return {}
+
+    def open_position_entry_ts_by_strategy(self, ids):
+        return {}
+
+    def open_position_entry_indicators(self, sid):
+        return {}
+
+
+def _shadow_leg(i, sym, mult):
+    return {"id": i, "study_id": "s2_test", "arm": "A", "symbol": sym,
+            "source_entry_ts": datetime(2026, 11, 20, 15, 0), "source_entry_price": 100.0,
+            "qty": 1.0, "market_cap": 5e10, "atr_multiple": mult, "entry_atr": 1.0}
+
+
+def _run_shadow(monkeypatch, legs, signal, *, main=None, enabled=True):
+    import pandas as pd
+    from types import SimpleNamespace
+    import execution.rule_shadow as rs
+
+    monkeypatch.setattr("execution.rule_studies.pause_reason", lambda *a, **k: None)
+    monkeypatch.setattr(settings, "PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED", enabled)
+    study = SimpleNamespace(study_id="s2_test", arm_ids=("A",), arms={"A": 2.0}, kind="exit",
+                            start_date=datetime(2026, 1, 1).date())
+    store = _ShadowStore(legs)
+    dash = pd.DataFrame([{"Symbol": "AAA", "Action Signal": signal, "Price": 99.5, "ATR": 1.0}])
+    book = _book(lambda s: _row(97.0, 97.2, age_s=30 * 60))  # 30 min old, 20 bps
+    out = rs.run_rule_shadow(dashboard_df=dash, store=store, paper_store=_ShadowPaper(), now=NOW,
+                             may_persist=lambda: True, market_open=False, studies=[study],
+                             paper_session="post", quote_book=book, main_ext_quotes=main)
+    return out, store
+
+
+def test_shadow_leg_stop_fires_on_the_standing_quote(monkeypatch):
+    # Tight leg (stop 98) fires at the standing bid 97; loose leg (stop 96) holds.
+    out, store = _run_shadow(monkeypatch, [_shadow_leg(1, "AAA", 2.0), _shadow_leg(2, "AAA", 4.0)],
+                             "HOLD")
+    assert [c[0] for c in store.closed] == [1]
+    assert store.closed[0][1]["exit_price"] == pytest.approx(97.0)
+    assert store.closed[0][1]["close_reason"] == "stop_atr"
+    assert out["ext_unpriced"] == ["AAA"] and out["ext_old_quote_stops"] == [1]
+
+
+@pytest.mark.parametrize("signal,enabled,main", [
+    ("SELL", True, None),    # a signal exit never closes on the standing quote
+    ("HOLD", False, None),   # setting off
+    ("HOLD", True, {"session": "post", "reasons": {"AAA": eq.EXT_STALE_QUOTE}, "bids": {},
+                    "not_sent": {"AAA": eq.EXT_STALE_QUOTE}, "sent_bids": {}}),  # main held it
+])
+def test_shadow_leg_holds_without_an_old_quote_stop(monkeypatch, signal, enabled, main):
+    out, store = _run_shadow(monkeypatch, [_shadow_leg(1, "AAA", 2.0)], signal,
+                             main=main, enabled=enabled)
+    assert store.closed == []
+    assert "ext_old_quote_stops" not in out

@@ -90,3 +90,19 @@ exit loop; fixed by remembering the failure per symbol for the rest of that loop
   rule-arm sleeves.
 - Every existing extended-hours, broker, orchestrator, sleeve and shadow test still
   passes.
+
+## Follow-up: old-quote stop exits (operator, 2026-11-25: "Allow old-quote exits")
+
+After #1466, a triggered stop on a quote that stood unchanged past 300 s was still not sent; the operator chose to let it fill.
+- `PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED` (on) switches it.
+- `ExtendedQuoteBook.peek_stop_exit` reads the session's standing quote: memo only, up to the stop-check age, within the 300 bps exit cap.
+- `fresh_exit_limit(old_quote_ok=True)` falls back to it after the forced refresh.
+- `OrderIntent.ext_old_quote_exit` is set on ATR-stop intents only.
+- The broker uses the fallback only for a flagged order that reduces a held position, at the bid; the fill records `quote_context["old_quote_exit"]`.
+- Main_pipeline and the rule-arm sleeves use it, and the shadow mirrors live's sells through `sent_bids`.
+- The shadow ledger's unpriced legs judge their ATR stop on the same standing quote (signal exits never; a name main held with its exit not sent stays held).
+- Disclosed: the fill can be far larger than the displayed bid size (`qty_over_touch_size`).
+
+### Reviews of the follow-up
+- Correctness (Opus): (1) a failed forced refresh made live hold while the rule arms, reading the memo later, sold: the fallback now applies whatever the refresh's outcome, in `fresh_exit_limit` and the broker; (2) the shadow's own legs had no old-quote stops (S2 tighter/looser arms): added; (3) a stop triggered on a fill-usable prefetch bid skipped the stop-level re-check: every extended stop now gets it; (4) setting wording fixed.
+- Efficiency (Sonnet): no new vendor calls or blocking; `_reduces_existing_position` now read once per order; `_old_ok` bound once; an unused fixture argument removed; gap tests added (flagged BUY, spread past the exit cap).

@@ -686,6 +686,29 @@ class ExtendedQuoteBook:
             max_spread_bps=self._stop_check_spread, not_before=not_before,
         )
 
+    def peek_stop_exit(
+        self, symbol: str, *, not_before: Optional[datetime] = None
+    ) -> Tuple[Optional[ExtQuote], Optional[str]]:
+        """Memo only: the quote a TRIGGERED ATR stop may fill against when it
+        is too old for a normal fill (operator 2026-11-25, "Allow old-quote
+        exits"; ``PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED``): the session's
+        standing quote up to the stop-check age (``not_before`` applies),
+        spread within the EXIT cap (not the looser stop-check spread: a stub
+        bid never prices a fill). Never fetches."""
+        key = self._key(symbol)
+        if not key:
+            return None, EXT_NO_QUOTE
+        with self._lock:
+            entry = self._memo.get(key)
+        if entry is None:
+            return self.peek(key, not_before=not_before)
+        if entry.quote is None:
+            return None, entry.reason
+        return _verdict(
+            entry.quote, now_utc=self._clock(), max_age_seconds=self._stop_check_age,
+            max_spread_bps=self._max_exit_spread, not_before=not_before,
+        )
+
     def get(
         self, symbol: str, *, not_before: Optional[datetime] = None,
         wait_seconds: Optional[float] = None, exit: bool = False,
@@ -1001,6 +1024,7 @@ def _takes_exit(fn: Callable[..., Any], name: str = "exit") -> bool:
 def fresh_exit_limit(
     book: Any, symbol: str, *, not_before: Optional[datetime], side: str = "SELL",
     wait_seconds: Optional[float] = FRESH_EXIT_WAIT_SECONDS, force_refresh: bool = False,
+    old_quote_ok: bool = False,
 ) -> Tuple[Optional[float], Optional[float], Optional[str]]:
     """``(limit, touch, reason)`` for a risk-reducing extended-hours order,
     from a FRESH ``book.get`` taken right before submission (refetches a
@@ -1014,6 +1038,10 @@ def fresh_exit_limit(
     bid): when the memoized quote is unusable, the book refreshes it once
     (``ExtendedQuoteBook.get(force_refresh=True)``), so the vendor's current
     print is read even where the normal refetch rules would refuse.
+    ``old_quote_ok=True`` (a triggered ATR stop, with
+    ``PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED``): when no quote is fill-usable
+    after that, the session's standing quote from
+    ``ExtendedQuoteBook.peek_stop_exit`` (older, exit spread cap) prices it.
     Synchronous (one symbol; run it off the event loop)."""
     try:
         quote, why = call_with_exit(book.get, symbol, not_before=not_before, wait_seconds=wait_seconds)
@@ -1027,6 +1055,14 @@ def fresh_exit_limit(
                 quote, why = peeked, None
             else:
                 why = peek_why if peek_why not in (None, EXT_NOT_FETCHED) else EXT_GET_TIMEOUT
+        if quote is None and old_quote_ok and hasattr(book, "peek_stop_exit"):
+            # Whatever the refresh's outcome (stale, too wide, a failed or
+            # throttled fetch, or the symbol's one forced refresh already
+            # spent by an earlier caller): the memo alone decides, so live and
+            # every rule-arm sleeve get the same answer in one cycle.
+            old, old_why = book.peek_stop_exit(symbol, not_before=not_before)
+            if old is not None:
+                quote, why = old, None
     except Exception as exc:  # noqa: BLE001 - fail closed for this order
         logger.warning("extended exit quote for %s failed: %s", symbol, type(exc).__name__)
         return None, None, EXT_FETCH_FAILED

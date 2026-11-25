@@ -1003,3 +1003,12 @@ Dated and append-only.
   so the arms still differ in exactly one entry rule. Entries, the arms, the
   metrics, the read point (60 observed sessions) and the hard stop are
   unchanged.
+- **2026-11-25, old-quote stop exits (operator: "Allow old-quote exits").**
+  In the extended sessions a triggered ATR stop with no fill-usable quote at
+  submission (after one forced refresh for a stop judged on its stop-check
+  bid; a failed refresh falls back the same way, so every arm and live get
+  one answer per cycle) now fills against the session's standing quote
+  (at most 2 h old, at most 300 bps wide, at its bid). Like the thin-name
+  amendment above, this is an exit change applied identically to every arm's
+  sleeve (A–H), to live and to the shadow's legs; entries, the arms, the metrics, the read point and
+  the hard stop are unchanged.
