@@ -888,6 +888,8 @@ class TestGetErrorByModel:
             "origin_price", "unscorable_reason",
             # 2026-11-25: Monte Carlo band calibration factor (monte_carlo rows).
             "band_scale",
+            # 2026-11-25: the plain due-date share price (price score).
+            "actual_price_raw",
         }
 
         rows = tracker.get_error_by_model("AAPL", 30, window_days=180)
@@ -1495,6 +1497,8 @@ class TestSchemaMigration:
         "origin_price", "unscorable_reason",
         # 2026-11-25: Monte Carlo band calibration factor (monte_carlo rows).
         "band_scale",
+        # 2026-11-25: the plain due-date share price (price score).
+        "actual_price_raw",
     }
 
     def test_migrates_old_schema_preserving_data(self, tmp_path):
