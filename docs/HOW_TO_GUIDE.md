@@ -679,6 +679,28 @@ Paper trading = running with real market data and real logic, but simulated mone
 Values that can't be measured (no quote, no entry ATR, no stored prices) say "unavailable" with the
 reason rather than showing 0.
 
+### Paper trading sessions
+
+The paper account trades in three sessions: **pre-market** (04:00-09:30 ET), **regular** (09:30-16:00 ET)
+and **after-hours** (16:00-20:00 ET; on half days the close is 13:00 and after-hours runs 13:00-17:00 ET).
+The Paper Broker screen shows the current session, and every order, fill and position records the
+session it happened in. A session shown as "unknown" was not recorded; it is never assumed to be regular.
+
+- Outside regular hours an order must be a **LIMIT** order and fills at the real bid/ask (a buy at the
+  ask, a sell at the bid). An entry is skipped, with an `ext_*` reason shown in words, when the spread is
+  wider than the max spread, the quote is older than the max quote age, or no usable quote exists. The
+  max spread, limit buffer and max quote age are live settings; the help panel on the screen quotes the
+  current values.
+- Extended-hours fills count toward the paper track record and the Kelly sizing sample, like any other
+  main pipeline fill.
+- Real money and Robinhood stay regular-hours only. Extended-hours trading is paper only.
+- The paper account starts at a larger balance, with the sleeve budgets scaled to match; the help panel
+  shows the live starting cash and per-sleeve budgets.
+
+On the Rule Tests screen, a study that was re-based shows a banner with the re-base instant: arm A is the
+no-caps control, each other arm changes one rule, and legs entered before that instant are excluded from
+the read (their close reason reads "Voided (pre-re-base arm)").
+
 ### Start paper trading
 
 1. No broker credentials are needed: the automated pipeline trades on the local FMP paper ledger (Alpaca was removed 2026-09-30).

@@ -2059,11 +2059,12 @@ def get_commands() -> Dict[str, Any]:
 
 
 def _optional_float_setting(name: str) -> Optional[float]:
-    """``settings.<name>`` as a float, or None when the field is absent/unusable."""
+    """``settings.<name>`` as a finite float, or None when the field is absent/unusable."""
     v = getattr(settings, name, None)
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
-    return float(v)
+    f = float(v)
+    return f if math.isfinite(f) else None
 
 
 @app.get("/thresholds", dependencies=[Depends(require_read_token)])
@@ -2117,6 +2118,16 @@ def get_thresholds() -> Dict[str, Optional[float]]:
         "dynamic_weights_min_multiplier": _optional_float_setting("DYNAMIC_SIGNAL_WEIGHTS_MIN_MULTIPLIER"),
         "dynamic_weights_ic_horizon_days": _optional_float_setting("DYNAMIC_SIGNAL_WEIGHTS_IC_HORIZON_DAYS"),
         "dynamic_weights_ic_window_days": _optional_float_setting("DYNAMIC_SIGNAL_WEIGHTS_IC_WINDOW_DAYS"),
+        # Extended-hours paper fills and the paper account / sleeve budgets, live
+        # from settings (finite or null), so help text never re-types them.
+        "paper_ext_max_spread_bps": _optional_float_setting("PAPER_EXT_MAX_SPREAD_BPS"),
+        "paper_ext_limit_buffer_bps": _optional_float_setting("PAPER_EXT_LIMIT_BUFFER_BPS"),
+        "paper_ext_max_quote_age_seconds": _optional_float_setting("PAPER_EXT_MAX_QUOTE_AGE_SECONDS"),
+        "paper_ext_exit_limit_buffer_bps": _optional_float_setting("PAPER_EXT_EXIT_LIMIT_BUFFER_BPS"),
+        "fmp_paper_starting_cash": _optional_float_setting("FMP_PAPER_STARTING_CASH"),
+        "forward_test_sleeve_cash": _optional_float_setting("FORWARD_TEST_SLEEVE_CASH"),
+        "module_sleeve_cash": _optional_float_setting("MODULE_SLEEVE_CASH"),
+        "rule_arm_sleeve_cash": _optional_float_setting("RULE_ARM_SLEEVE_CASH"),
     }
 
 
@@ -5339,6 +5350,25 @@ _PAPER_BROKER_GROUPS = [
             ("PAPER_BROKER_WRITES_ENABLED", "bool", {}),
         ],
     ),
+    (
+        "Extended-hours paper fills",
+        [
+            # Bounds mirror settings.py: spread gt=0, buffers ge=0, age gt=0.
+            ("PAPER_EXT_MAX_SPREAD_BPS", "float", {"min": 0.5, "max": 1000.0, "step": 5.0}),
+            ("PAPER_EXT_LIMIT_BUFFER_BPS", "float", {"min": 0.0, "max": 500.0, "step": 1.0}),
+            ("PAPER_EXT_MAX_QUOTE_AGE_SECONDS", "float", {"min": 1.0, "max": 3600.0, "step": 10.0}),
+            # Exits sell below the bid by this wider buffer (settings.py: ge=0, le=500).
+            ("PAPER_EXT_EXIT_LIMIT_BUFFER_BPS", "float", {"min": 0.0, "max": 500.0, "step": 5.0}),
+        ],
+    ),
+    (
+        "Sleeve budgets",
+        [
+            ("FORWARD_TEST_SLEEVE_CASH", "float", {"min": 1.0, "max": 1000000.0, "step": 500.0}),
+            ("MODULE_SLEEVE_CASH", "float", {"min": 1.0, "max": 1000000.0, "step": 500.0}),
+            ("RULE_ARM_SLEEVE_CASH", "float", {"min": 1.0, "max": 1000000.0, "step": 500.0}),
+        ],
+    ),
 ]
 
 _PAPER_BROKER_INDEX = {
@@ -6322,15 +6352,45 @@ def get_paper_broker_positions() -> List[Dict[str, Any]]:
     return get_positions()
 
 @app.get("/pilots/paper-broker/orders", dependencies=[Depends(require_read_token)])
-def get_paper_broker_orders(status: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
+def get_paper_broker_orders(
+    status: Optional[str] = None, limit: int = Query(100, ge=1, le=1000),
+) -> List[Dict[str, Any]]:
+    """Recent paper orders with their session (order_kind / order time) and fill quote."""
     from pilots.paper_broker import get_orders
     return get_orders(status=status, limit=limit)
 
 @app.get("/pilots/paper-broker/closed-trades", dependencies=[Depends(require_read_token)])
-def get_paper_broker_closed_trades(symbol: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
-    """Realized-PnL history for flattened/expired/rolled paper positions."""
+def get_paper_broker_closed_trades(
+    symbol: Optional[str] = None, limit: int = Query(100, ge=1, le=1000),
+) -> List[Dict[str, Any]]:
+    """Realized-PnL history for flattened/expired/rolled paper positions, with
+    each trade's entry and exit session."""
     from pilots.paper_broker import get_closed_trades
     return get_closed_trades(symbol=symbol, limit=limit)
+
+@app.get("/pilots/paper-broker/session", dependencies=[Depends(require_read_token)])
+def get_paper_broker_session() -> Dict[str, Any]:
+    """The paper session clock now (pre / regular / post / closed / unknown) from
+    the OFFLINE NYSE calendar (no FMP call), its window, the live PAPER_EXT_*
+    settings and today's ext_* entry-decision skips (pilots/paper_sessions.py,
+    15 s cache). A sync ``def`` so FastAPI runs it in its threadpool. Never 500s."""
+    try:
+        from pilots.paper_sessions import compute_session_status
+        return compute_session_status()
+    except Exception as exc:  # noqa: BLE001 -- honest unknown shape, never a 500
+        logger.warning("GET /pilots/paper-broker/session failed: %s", exc)
+        try:
+            from pilots.paper_sessions import session_status_fallback
+            return session_status_fallback(exc)
+        except Exception:  # noqa: BLE001 -- the module itself failed to import
+            reason = f"session status unavailable: {type(exc).__name__}: {exc}"
+            return {"generated_at": datetime.now(timezone.utc).isoformat(), "state": "unknown",
+                    "session": None, "window_start": None, "window_end": None, "reason": reason,
+                    "clock_source": "offline_calendar",
+                    "settings": {"max_spread_bps": None, "limit_buffer_bps": None,
+                                 "max_quote_age_seconds": None, "exit_limit_buffer_bps": None},
+                    "ext_skips_today": None, "ext_skips_error": reason,
+                    "ext_skips_scope": "main_pipeline entry decisions only"}
 
 @app.get("/pilots/paper-broker/portfolio", dependencies=[Depends(require_read_token)])
 def get_paper_broker_portfolio() -> Dict[str, Any]:

@@ -1,5 +1,7 @@
 # Webapp: session labels, S3 arm descriptions, live entry rules (implementation plan)
 
+> **Trimmed (2026-11-25, #1381):** the session labels (`classify_paper_session`, `annotate_*_sessions`, `SessionBadge`) and the S3 control text (`entryRulesSummary`, "back on (control off)") described below were removed. Only `entry_rules_check` remains. See "Trimmed by #1381" at the end of the walkthrough.
+
 Thread: "Show today's trading changes in the webapp" (2026-11-25).
 
 ## Goal

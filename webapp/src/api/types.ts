@@ -602,6 +602,17 @@ export interface Thresholds {
   dynamic_weights_min_multiplier?: number | null;
   dynamic_weights_ic_horizon_days?: number | null;
   dynamic_weights_ic_window_days?: number | null;
+  /** Extended-hours paper fills (live settings.PAPER_EXT_*). null/absent = unavailable, shown as "—". */
+  paper_ext_max_spread_bps?: number | null;
+  paper_ext_limit_buffer_bps?: number | null;
+  paper_ext_max_quote_age_seconds?: number | null;
+  /** Extended-hours exit limit buffer (PAPER_EXT_EXIT_LIMIT_BUFFER_BPS); null on a backend that predates it. */
+  paper_ext_exit_limit_buffer_bps?: number | null;
+  /** Live paper-account seed and sleeve budgets (settings.*_CASH). */
+  fmp_paper_starting_cash?: number | null;
+  forward_test_sleeve_cash?: number | null;
+  module_sleeve_cash?: number | null;
+  rule_arm_sleeve_cash?: number | null;
 }
 
 /**
@@ -4400,6 +4411,60 @@ export interface ForecastBackfillJob {
   seconds_remaining: number;
 }
 
+// ---------------------------------------------------------------------------
+// Extended-hours paper sessions (pilots/paper_sessions.py). A session is
+// "regular" | "pre" | "post"; null = unknown (render "unknown", never
+// "Regular"). Quote fields are null when not recorded or non-finite (render "—").
+// ---------------------------------------------------------------------------
+export type PaperSession = "regular" | "pre" | "post";
+/** Where a session reading came from: the order's order_kind (ext_pre/ext_post),
+ *  the order's timestamp inside the regular session by the offline NYSE clock
+ *  (order_time: a NULL order_kind is "regular" only then), the entry snapshot's
+ *  key_indicators_json["session"], the entry order found via the snapshot's
+ *  client_order_id, or the closed trade's exit_context_json["exit_session"]. */
+export type PaperSessionSource = "order_kind" | "order_time" | "entry_snapshot" | "entry_order" | "exit_context";
+
+/** The bid/ask an extended-hours paper fill used (OrderResult.quote_context minus session). */
+export interface PaperExtQuote {
+  bid: number | null;
+  ask: number | null;
+  bid_size: number | null;
+  ask_size: number | null;
+  quote_ts: string | null;
+  quote_age_s: number | null;
+  spread_bps: number | null;
+  limit_price: number | null;
+  fill_side: "ask" | "bid" | null;
+  qty_over_touch_size: number | null;
+}
+
+/** GET /pilots/paper-broker/session — the paper session clock right now. */
+export interface PaperSessionStatus {
+  generated_at: string;
+  /** "closed" = clock known and no paper session now; "unknown" = the clock/calendar could not be read. */
+  state: "pre" | "regular" | "post" | "closed" | "unknown";
+  session: PaperSession | null;
+  /** The clock is the offline NYSE calendar (no FMP market-open call). */
+  clock_source: "offline_calendar";
+  /** UTC ISO bounds of the current pre/post window (null in regular/closed/unknown). */
+  window_start: string | null;
+  window_end: string | null;
+  reason: string | null;
+  settings: {
+    max_spread_bps: number | null;
+    limit_buffer_bps: number | null;
+    max_quote_age_seconds: number | null;
+    /** Buffer applied to extended-hours exit limits; null when the setting does not exist yet. */
+    exit_limit_buffer_bps: number | null;
+  };
+  /** Today's (ET) entry-decision skips with an ext_* reason; null + ext_skips_error when unreadable. */
+  /** count = decision rows (one per cycle and symbol); symbols = distinct names. */
+  ext_skips_today: { reason: string; count: number; symbols: number }[] | null;
+  ext_skips_error: string | null;
+  /** What ext_skips_today covers (main_pipeline entry decisions only). */
+  ext_skips_scope: string;
+}
+
 export interface PaperBrokerAccount {
   equity: number;
   cash: number;
@@ -4417,17 +4482,12 @@ export interface PaperBrokerPosition {
   strategy_id: string | null;
   pilot_id: string | null;
   experiment_arm: string | null;
+  entry_session: PaperSession | null;
+  entry_session_source: PaperSessionSource | null;
+  entry_ext_quote: PaperExtQuote | null;
+  /** Set when the session lookup itself failed (null fields then mean "unreadable", not "not recorded"). */
+  session_error?: string | null;
 }
-
-/**
- * Which trading session a paper order or trade was stamped in
- * (`shared/market_hours.py::classify_paper_session`, from the row's own
- * timestamp): "pre" = 04:00-09:30 ET, "regular", "post" = the 4 h after the
- * close (13:00 on an NYSE half day), "closed" = no session (overnight, a
- * weekend or holiday). null = it cannot be told (no timestamp, or the NYSE
- * calendar is unavailable); render "unavailable", never assume regular.
- */
-export type TradingSession = "pre" | "regular" | "post" | "closed";
 
 export interface PaperBrokerOrder {
   order_id: string;
@@ -4443,8 +4503,16 @@ export interface PaperBrokerOrder {
   strategy_id: string | null;
   pilot_id: string | null;
   experiment_arm: string | null;
-  /** Session `created_at` fell in; null when it cannot be told. */
-  session: TradingSession | null;
+  /** Raw paper_orders.order_kind ("ext_pre" / "ext_post"; null = regular). */
+  order_kind?: string | null;
+  /** ext_pre -> pre, ext_post -> post (order_kind); a NULL order_kind -> regular only when the
+   *  order time is inside the regular session by the offline clock (order_time); else null. */
+  session: PaperSession | null;
+  session_source: PaperSessionSource | null;
+  /** The fill quote from the entry snapshot with this client_order_id (extended fills only). */
+  ext_quote: PaperExtQuote | null;
+  /** Set when the fill-quote lookup failed. */
+  session_error?: string | null;
 }
 
 // Realized-PnL history for a flattened/expired/rolled paper position --
@@ -4486,6 +4554,11 @@ export interface PaperPortfolioPosition {
   pct_of_equity: number | null;
   entry_ts: string | null;
   holding_days: number | null;
+  entry_session: PaperSession | null;
+  entry_session_source: PaperSessionSource | null;
+  entry_ext_quote: PaperExtQuote | null;
+  /** Set when the session lookup failed. */
+  session_error?: string | null;
 }
 
 export interface PaperPortfolioOwner {
@@ -4606,9 +4679,15 @@ export interface PaperBrokerClosedTrade {
   // trade_context.py). null when never captured -- not reconstructed.
   exit_context_json?: string | null;
   leg_group_id: string | null;
-  /** Sessions `entry_ts` / `exit_ts` fell in; null when they cannot be told. */
-  entry_session: TradingSession | null;
-  exit_session: TradingSession | null;
+  entry_session: PaperSession | null;
+  entry_session_source: PaperSessionSource | null;
+  entry_ext_quote: PaperExtQuote | null;
+  /** exit_context_json["exit_session"]; null = unknown (not recorded). */
+  exit_session: PaperSession | null;
+  exit_session_source: PaperSessionSource | null;
+  exit_ext_quote: PaperExtQuote | null;
+  /** Set when the entry-session lookup failed (the exit side is read from the row itself). */
+  session_error?: string | null;
 }
 
 export interface PaperBrokerResetResult {
@@ -5375,6 +5454,10 @@ export interface RuleStudyPreregistered {
   benchmark_symbol?: string;
   bootstrap_draws: number;
   bootstrap_seed?: number;
+  /** Re-based study (S3 amendment 8): UTC ISO instant it restarted under its current arms; null = never re-based. */
+  rebased_at?: string | null;
+  /** UTC ISO instant the study starts (the re-base instant, else 00:00 ET of start_date). Legs before it are excluded. */
+  starts_at?: string | null;
 }
 
 export interface RuleStudyLegCounts {
@@ -5490,7 +5573,13 @@ export interface RuleStudy {
 /** One row of `RuleStudy.entry_rules_check`. For the caps and the floor a null
  *  `live` / `control` means the rule is off; for `regime_veto` they are booleans. */
 export interface RuleStudyEntryRuleCheck {
-  rule: "max_new_entries_per_day" | "max_positions_per_sector" | "max_runup_20d" | "regime_size_floor" | "regime_veto";
+  rule:
+    | "max_new_entries_per_day"
+    | "max_positions_per_sector"
+    | "max_runup_20d"
+    | "regime_size_floor"
+    | "earnings_blackout_days"
+    | "regime_veto";
   label: string;
   setting: string;
   live: number | boolean | null;
@@ -5513,7 +5602,7 @@ export interface RuleStudyArmDef {
     max_runup_20d: number | null;
     regime_size_floor: number | null;
     regime_veto: boolean;
-    /** Days before earnings an entry is blocked; null/absent = off (S3 amendment 8, arm H). */
+    /** S3 arm H: days of earnings blackout; null = off. Optional: absent on payloads from before arm H. */
     earnings_blackout_days?: number | null;
   } | null;
   /** What the arm changes versus the control; null for the control. */
@@ -5552,6 +5641,11 @@ export interface RuleStudyDetailResponse {
   amendments: RuleStudyAmendment[] | null;
   amendments_error: string | null;
   doc_path: string | null;
+  rebased_at?: string | null;
+  starts_at?: string | null;
+  /** Shadow LEGS (ledger rows, not entry groups) dropped from `entries` because they were entered
+   *  before `starts_at` (they ran the earlier arm definitions); null when not countable. */
+  excluded_before_start?: number | null;
 }
 
 /** One `rule_study_promotions` audit row (Stage 3 auto-adoption). */

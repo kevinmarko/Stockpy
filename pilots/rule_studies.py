@@ -52,7 +52,8 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["compute_rule_studies", "clear_cache", "CACHE_TTL_SECONDS", "READ_STATES"]
+__all__ = ["compute_rule_studies", "clear_cache", "study_start", "read_study_legs",
+           "count_legs_before_start", "CACHE_TTL_SECONDS", "READ_STATES"]
 
 CACHE_TTL_SECONDS = 30.0
 
@@ -130,6 +131,139 @@ def _live_value(settings_obj: Any, name: str) -> Optional[float]:
         return None
 
 
+def study_start(study: Any) -> Tuple[Optional[datetime], datetime]:
+    """``(rebased_at, starts_at)`` (aware UTC) of a study, through the
+    registry's own ``execution.rule_studies.study_rebased_at`` /
+    ``study_starts_at`` (S3 amendment 8) when this checkout has them; before
+    that merge, never re-based and 00:00 ET of ``start_date``."""
+    rebased: Optional[datetime] = None
+    starts: Optional[datetime] = None
+    try:
+        from execution import rule_studies as rs
+
+        fn_rebased = getattr(rs, "study_rebased_at", None)
+        fn_starts = getattr(rs, "study_starts_at", None)
+        if callable(fn_rebased):
+            rebased = fn_rebased(study)
+        if callable(fn_starts):
+            starts = fn_starts(study)
+    except Exception:  # noqa: BLE001 -- the fallback below is the pre-merge definition
+        logger.warning("rule studies: study start helpers unavailable", exc_info=True)
+    if not isinstance(starts, datetime):
+        from zoneinfo import ZoneInfo
+
+        starts = datetime.combine(study.start_date, datetime.min.time(),
+                                  tzinfo=ZoneInfo("America/New_York")).astimezone(timezone.utc)
+    if not isinstance(rebased, datetime):
+        rebased = None
+    return rebased, starts
+
+
+def _read_frame_pushdown_supported(store: Any) -> bool:
+    """Whether ``store.read_frame`` takes ``since=`` / ``study_ids=`` (the
+    S3 amendment-8 store). An older store is read whole, as before."""
+    try:
+        import inspect
+
+        params = inspect.signature(store.read_frame).parameters
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return "since" in params and "study_ids" in params
+
+
+def read_study_legs(store: Any, studies: Any, *, strict: bool = True) -> Any:
+    """The shadow legs of ``studies`` (registry ``RuleStudy`` objects), with
+    each re-based study's pre-re-base legs filtered in SQL.
+
+    One ``read_frame(study_ids=[...])`` for the studies that were never
+    re-based, plus one ``read_frame(study_ids=[id], since=starts_at)`` per
+    re-based study. The SQL ``since`` keeps a leg whose ``opened_at`` OR
+    ``source_entry_ts`` is at or after the cutoff, so it is a superset of
+    what ``legs_from_start`` keeps; callers still apply ``legs_from_start``.
+    On a store without the pushdown this is ``read_frame(strict=strict)``.
+    Ordered by leg id. Raises (when ``strict``) like ``read_frame``."""
+    if not _read_frame_pushdown_supported(store):
+        return store.read_frame(strict=strict)
+    import pandas as pd
+
+    plain: list = []
+    frames: list = []
+    for study in studies:
+        sid = getattr(study, "study_id", None)
+        if sid is None:
+            continue
+        rebased, starts = study_start(study)
+        if rebased is None:
+            plain.append(str(sid))
+        else:
+            frames.append(store.read_frame(strict=strict, study_ids=[str(sid)], since=starts))
+    frames.insert(0, store.read_frame(strict=strict, study_ids=plain))
+    frames = [f for f in frames if f is not None]
+    if len(frames) == 1:
+        return frames[0]
+    non_empty = [f for f in frames if len(f)]
+    if not non_empty:
+        return frames[0]
+    if len(non_empty) == 1:
+        df = non_empty[0]
+    else:
+        import warnings
+
+        # A column that is all None in one frame (e.g. net_ret while every leg
+        # is open) is object dtype there; pandas deprecates ignoring all-NA
+        # entries in concat, so restore the numeric dtype explicitly.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FutureWarning)
+            df = pd.concat(non_empty, ignore_index=True)
+        for col in df.columns:
+            if df[col].dtype != object:
+                continue
+            kinds = {f[col].dtype.kind for f in non_empty if col in f.columns and f[col].notna().any()}
+            if kinds and kinds <= {"i", "u", "f"}:
+                df[col] = pd.to_numeric(df[col], errors="coerce")
+    if "id" in df.columns:
+        df = df.sort_values("id", kind="stable").reset_index(drop=True)
+    return df
+
+
+def count_legs_before_start(store: Any, study: Any) -> Optional[int]:
+    """How many of a re-based study's legs were entered before its re-base
+    instant (``source_entry_ts`` < cutoff): one SQL ``COUNT``, so the legs
+    themselves never load. 0 for a never-re-based study (nothing is
+    excluded); None when the count cannot be read (shown as unavailable,
+    never as 0)."""
+    rebased, _starts = study_start(study)
+    if rebased is None:
+        return 0
+    try:
+        from sqlalchemy import func, inspect as sa_inspect, select
+
+        from data.rule_shadow_store import RuleShadowLeg
+
+        engine = store.engine
+        # The store's own (cached) existence check when it has one.
+        has_table = getattr(store, "_has_table", None)
+        exists = (has_table(RuleShadowLeg.__tablename__) if callable(has_table)
+                  else sa_inspect(engine).has_table(RuleShadowLeg.__tablename__))
+        if not exists:
+            return 0
+        cut = rebased.astimezone(timezone.utc).replace(tzinfo=None)  # the column is naive UTC
+        stmt = (select(func.count()).select_from(RuleShadowLeg)
+                .where(RuleShadowLeg.study_id == str(study.study_id))
+                .where(RuleShadowLeg.source_entry_ts < cut))
+        with engine.connect() as conn:
+            return int(conn.execute(stmt).scalar_one())
+    except Exception:  # noqa: BLE001 -- unavailable, never a fabricated 0
+        logger.warning("rule studies: pre-re-base leg count failed", exc_info=True)
+        return None
+
+
+def _start_fields(study: Any) -> Dict[str, Optional[str]]:
+    rebased, starts = study_start(study)
+    return {"rebased_at": rebased.isoformat() if rebased is not None else None,
+            "starts_at": starts.isoformat()}
+
+
 # Display labels for the entry rules an entry study's control arm pins, in the
 # order execution.rule_studies.ENTRY_CONTROL_SETTINGS lists them.
 _ENTRY_RULE_LABELS = {
@@ -171,8 +305,9 @@ def _entry_rules_check(study: Any, settings_obj: Any) -> Optional[List[Dict[str,
         return None
     rows: List[Dict[str, Any]] = []
     for setting, attr in rs.ENTRY_CONTROL_SETTINGS:
-        want = getattr(prof, attr)
-        control = None if want is None else float(want)
+        # A profile without the field (an older registry) reads as off, per row;
+        # 0 and None both mean off, like the live side and pause_reason.
+        _ok, control = _live_rule_number(getattr(prof, attr, None))
         if setting == rs.PAPER_REGIME_FLOOR_KEY:
             floor = rs.paper_regime_floor(settings_obj)
             readable, live = (floor is not None), floor
@@ -199,19 +334,29 @@ def _entry_rules_check(study: Any, settings_obj: Any) -> Optional[List[Dict[str,
     mode = getattr(settings_obj, "HMM_REGIME_GATE_MODE", None)
     readable = isinstance(skip, bool) and isinstance(veto, bool)
     live_veto: Optional[bool] = (veto or (not skip and mode == "block")) if readable else None
+    want_veto = bool(getattr(prof, "regime_veto", False))
+    matches_veto: Optional[bool] = None
+    if live_veto is not None:
+        # pause_reason's rule: a no-veto control also needs the regime gates
+        # skipped in size_down mode, so "no veto" alone is not a match.
+        matches_veto = live_veto if want_veto else (not live_veto and skip and mode == "size_down")
     rows.append({
         "rule": "regime_veto",
         "label": "Regime veto",
         "setting": rs.PAPER_REGIME_VETO_KEY,
         "live": live_veto,
         "live_readable": readable,
-        "control": bool(prof.regime_veto),
-        "matches": None if live_veto is None else live_veto == bool(prof.regime_veto),
+        "control": want_veto,
+        "matches": matches_veto,
     })
     return rows
 
 
 def _preregistered(study: Any) -> Dict[str, Any]:
+    return {**_preregistered_core(study), **_start_fields(study)}
+
+
+def _preregistered_core(study: Any) -> Dict[str, Any]:
     if _is_entry(study):
         return {
             "start_date": study.start_date.isoformat(),
@@ -383,6 +528,11 @@ def _study_card(study: Any, legs: Any, legs_error: Optional[str], real: Any,
                 raise ValueError(f"study_id {frozen.get('study_id')!r} != {study.study_id!r}")
             if not isinstance(frozen.get("results"), dict) or not frozen["results"]:
                 raise ValueError("no per-arm results in the frozen read")
+            # A read frozen under earlier arm definitions (a re-base) is never shown
+            # as this study's read. File mtime proves nothing (a copy, restore or
+            # touch rewrites it), so the check is on the frozen CONTENT: the report
+            # embeds the start_date and the arms it was computed under.
+            _check_frozen_matches_study(frozen, study)
         except Exception as exc:  # noqa: BLE001
             card["read_state"] = READ_FROZEN_UNREADABLE
             card["read_state_detail"] = f"frozen read unreadable ({path}: {type(exc).__name__}: {exc}); no results shown"
@@ -417,6 +567,74 @@ def _study_card(study: Any, legs: Any, legs_error: Optional[str], real: Any,
     return card
 
 
+
+def _arms_equal(frozen_arms: Any, study_arms: Any) -> bool:
+    """Arm maps equal by key and numerically by value (JSON floats vs registry)."""
+    if not isinstance(frozen_arms, dict) or not isinstance(study_arms, Mapping):
+        return False
+    if {str(k) for k in frozen_arms} != {str(k) for k in study_arms}:
+        return False
+    for k, want in study_arms.items():
+        got = frozen_arms.get(k, frozen_arms.get(str(k)))
+        try:
+            if isinstance(want, bool) or isinstance(got, bool):
+                if got != want:
+                    return False
+            elif not math.isclose(float(got), float(want), rel_tol=1e-9, abs_tol=1e-12):
+                return False
+        except (TypeError, ValueError):
+            if got != want:
+                return False
+    return True
+
+
+def _check_frozen_matches_study(frozen: Dict[str, Any], study: Any) -> None:
+    """Raise ValueError unless the frozen report was computed under this study's
+    current start_date and arms.
+
+    A PRESENT value that differs always rejects. An ABSENT key rejects only a
+    re-based study (``study_start`` rebased is not None): the CLI's report has
+    embedded both keys since it was written, so a genuine file always has them,
+    but a never-re-based study's arms cannot have changed, so a legacy file
+    without them is still that study's read. A re-based study fails closed."""
+    rebased, _starts = study_start(study)
+    missing_ok = rebased is None
+    want_start = study.start_date.isoformat()
+    if "start_date" in frozen or not missing_ok:
+        if frozen.get("start_date") != want_start:
+            raise ValueError(f"frozen under start_date {frozen.get('start_date')!r}, study starts "
+                             f"{want_start!r}: it read the earlier arm definitions")
+    if "arms" in frozen or not missing_ok:
+        if not _arms_equal(frozen.get("arms"), study.arms):
+            raise ValueError(f"frozen under arms {frozen.get('arms')!r}, study arms are "
+                             f"{dict(study.arms)!r}: it read the earlier arm definitions")
+    # The registry's own freeze identity (S3 amendment 8) when this checkout
+    # has it, with its rules: a file without ``rebased_at`` counts as
+    # ``rebased_at=None``; one without ``entry_profiles`` is not judged on them.
+    want_rebased = rebased.isoformat() if rebased is not None else None
+    want_profiles = None
+    try:
+        from execution import rule_study_read as rsr
+
+        ident_fn = getattr(rsr, "freeze_identity", None)
+        if callable(ident_fn):
+            ident = ident_fn(study)
+            want_rebased = ident.get("rebased_at")
+            want_profiles = ident.get("entry_profiles")
+    except Exception:  # noqa: BLE001 -- the rebased_at check below still runs
+        logger.warning("rule studies: freeze_identity unavailable", exc_info=True)
+    if frozen.get("rebased_at") != want_rebased:
+        raise ValueError(f"frozen under rebased_at {frozen.get('rebased_at')!r}, study re-based at "
+                         f"{want_rebased!r}: it read the earlier arm definitions")
+    if want_profiles is not None and "entry_profiles" in frozen:
+        try:
+            same = json.loads(json.dumps(frozen.get("entry_profiles"))) == json.loads(json.dumps(want_profiles))
+        except (TypeError, ValueError):
+            same = False
+        if not same:
+            raise ValueError("frozen under different entry profiles: it read the earlier arm definitions")
+
+
 def _compute(today: Optional[date], output_dir: Optional[str]) -> Dict[str, Any]:
     from execution import rule_studies as rs
     from execution import rule_study_read as rsr
@@ -433,7 +651,7 @@ def _compute(today: Optional[date], output_dir: Optional[str]) -> Dict[str, Any]
         from data.rule_shadow_store import RuleShadowStore
 
         store = RuleShadowStore(readonly=True)
-        legs = store.read_frame(strict=True)
+        legs = read_study_legs(store, rs.RULE_STUDIES, strict=True)
     except Exception as exc:  # noqa: BLE001 -- reported; never shown as an empty ledger
         legs_error = f"shadow legs unreadable: {type(exc).__name__}: {exc}"
     real = rsr._load_real_closes()  # None when unreadable
