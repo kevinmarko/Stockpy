@@ -291,6 +291,9 @@ class TestGetAccountHonesty:
         with writer.Session() as s:
             s.add(pas.PaperPosition(symbol="ZZZZ", strategy_id="main_pipeline", qty=2.0,
                                     avg_entry_price=50.0))
+            # The same name in a second strategy: two positions, one symbol listed.
+            s.add(pas.PaperPosition(symbol="ZZZZ", strategy_id="module/momentum", qty=1.0,
+                                    avg_entry_price=50.0))
             s.commit()
         writer.engine.dispose()
 
@@ -302,7 +305,7 @@ class TestGetAccountHonesty:
         result = get_account()
         assert result["error"] is None
         assert result["unpriced_symbols"] == ["ZZZZ"]
-        assert result["cash"] == 1000.0 and result["equity"] == 1100.0  # partly at cost
+        assert result["cash"] == 1000.0 and result["equity"] == 1150.0  # partly at cost
 
     def test_store_read_failure_is_all_none_with_error(self, paper_db, monkeypatch):
         pas.PaperAccountStore(db_url=paper_db).engine.dispose()
