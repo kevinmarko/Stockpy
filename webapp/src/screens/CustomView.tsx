@@ -50,6 +50,8 @@ export function CustomView({ slug: slugProp }: { slug?: string } = {}) {
   }
 
   const handleDelete = () => {
+    // Same guard as the Data Apps list: a saved view has no undo.
+    if (!window.confirm(`Delete the Data App "${view.name}"? This can't be undone.`)) return;
     const { persisted } = removeView(view.id);
     if (persisted) {
       toast.success(`Removed "${view.name}" from the sidebar.`);

@@ -50,6 +50,19 @@ describe("LiveTradeApprovals", () => {
     expect(screen.getByText("$228.50")).toBeInTheDocument();
   });
 
+  it("the proposals table scrolls sideways on a narrow screen instead of clipping the Action column", async () => {
+    vi.mocked(api.getPendingLiveTrades).mockResolvedValue({ proposals: [PROPOSAL] });
+    render(
+      <MemoryRouter>
+        <LiveTradeApprovals />
+      </MemoryRouter>
+    );
+    const table = await screen.findByRole("table");
+    const wrap = table.parentElement as HTMLElement;
+    expect(wrap.style.overflow).not.toBe("hidden");
+    expect(wrap.style.overflowX).toBe("auto");
+  });
+
   it("renders an honest empty state when the queue is quiet", async () => {
     vi.mocked(api.getPendingLiveTrades).mockResolvedValue({ proposals: [] });
 

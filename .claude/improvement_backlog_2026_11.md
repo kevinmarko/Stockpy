@@ -190,7 +190,7 @@ timeout. #1401 made the forward-test sleeves check abandonment. Extend the same 
 module sleeves.
 Payoff: medium. Effort: S. Risk: low. Money: no. Kind: Enhancement.
 
-**B4. Insider feed stamps "fetched" on an outage.**
+**B4. Insider feed stamps "fetched" on an outage.** — *Done 2026-11-25 (branch `insider-stamp-and-sector-write-gate`).*
 What and why: pipeline sweep P5. `fetch_insider_stats` returns `[]` on failure, `mark_insider_fetched`
 still runs, and retries are then suppressed for 7 days. Same class as the #1406 analyst fix: stamp
 only on a real response.
@@ -202,7 +202,7 @@ What and why: pipeline sweep P6 (`_record_symbol_ratings`). The rating store rec
 Payoff: medium (auto-drop could remove a held name from the universe). Effort: S. Risk: low.
 Money: read-only of Robinhood state; it touches no orders. Kind: Enhancement.
 
-**B6. Sector-selection correlation write ignores `should_persist`.**
+**B6. Sector-selection correlation write ignores `should_persist`.** — *Done 2026-11-25 (branch `insider-stamp-and-sector-write-gate`).*
 What and why: pipeline sweep P7 (`_apply_sector_selection` → `record_correlations`). It is the only
 durable write in `StrategyEvalStep` with no synthetic/abandon gate.
 Payoff: low–medium. Effort: S. Risk: none. Money: no. Kind: Enhancement.
