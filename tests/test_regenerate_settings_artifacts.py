@@ -259,3 +259,79 @@ def test_real_artifact_set_matches_the_generators_outputs():
     expected = {str(Path(census.JSON_OUT).relative_to(repo)),
                 str(Path(census.MD_OUT).relative_to(repo)), sl.JSON_OUT_REL}
     assert set(rsa.ARTIFACTS) == expected
+
+
+# --- the push gate also runs the tests that depend on the artifacts' subject -------------------
+
+def _default_commands(operator, monkeypatch, *, stale):
+    """Run regenerate() with the default verify command and record every pytest command it
+    would run (no real pytest: the recorder answers 'stale' or 'fresh' itself)."""
+    seen: list[list[str]] = []
+    real = rsa._run_step
+
+    def fake(cmd, cwd, env):
+        if "pytest" in " ".join(cmd):
+            seen.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0 if not stale or len(seen) > 1 else 1, "", "")
+        return real(cmd, cwd, env)
+
+    monkeypatch.setattr(rsa, "_run_step", fake)
+    rsa.regenerate(operator, python=sys.executable, artifacts=(ARTIFACT,),
+                   generators=[("gen.py",)], push=False)
+    return seen
+
+
+def test_the_pre_push_verify_runs_the_dependent_tests_too(repos, monkeypatch):
+    """After regenerating, the gate that decides whether to push runs the freshness classes AND
+    the dependent guardrails, so a push is refused when they would fail."""
+    _origin, _seed, operator = repos
+    # A real regeneration is needed to reach the second pytest call: make gen.py change the artifact.
+    _advance_source(_seed, "v2")
+    _git(operator, "fetch", "-q", "origin")
+    cmds = _default_commands(operator, monkeypatch, stale=True)
+    assert len(cmds) == 2, cmds
+    stale_cmd, gate_cmd = cmds
+    for node in rsa.FRESHNESS_TESTS:
+        assert node in stale_cmd and node in gate_cmd
+    for node in rsa.DEPENDENT_TESTS:
+        assert node in gate_cmd, f"{node} missing from the pre-push gate"
+        assert node not in stale_cmd, "a dependent test must not decide staleness"
+
+
+def test_dependent_test_node_ids_exist():
+    """A renamed or removed dependent test must fail here, not silently shrink the gate
+    (pytest exits non-zero on a node id that matches nothing)."""
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider",
+         *rsa.DEPENDENT_TESTS],
+        cwd=str(rsa.REPO_ROOT), capture_output=True, text=True, timeout=300, check=False,
+    )
+    assert proc.returncode == 0, proc.stdout[-1500:] + proc.stderr[-500:]
+    assert "no tests ran" not in proc.stdout.lower()
+
+
+def test_no_test_outside_the_freshness_classes_reads_a_committed_settings_artifact():
+    """The class of bug this PR fixes: a test that reads docs/settings_liveness.json or
+    docs/settings_field_census.json directly sees a day-old copy on a PR. Only the freshness
+    tests (which skip on PRs and run nightly), the generators' own tests and the loader tests
+    that pass an explicit tmp path may name them; everything else computes live."""
+    allowed = {
+        "test_settings_liveness.py", "test_measure_settings_census.py",
+        "test_regenerate_settings_artifacts.py", "test_settings_meta.py",
+        "test_settings_keysets.py", "test_settings_reference.py",  # mention it in prose only
+    }
+    code_refs = ("read_text", "open(", "json.load")
+    offenders = []
+    for path in sorted((rsa.REPO_ROOT / "tests").glob("test_*.py")):
+        if path.name in allowed:
+            continue
+        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if ("settings_liveness.json" in line or "settings_field_census" in line) \
+                    and any(tok in line for tok in code_refs):
+                offenders.append(f"{path.name}:{n}")
+    assert not offenders, offenders
+    # And the two modules allowed to mention them in prose must not read them in code.
+    for name in ("test_settings_keysets.py", "test_settings_reference.py"):
+        text = (rsa.REPO_ROOT / "tests" / name).read_text(encoding="utf-8")
+        assert "LIVENESS_JSON" not in text and "CENSUS_JSON" not in text, name
+        assert "docs\" / \"settings_liveness.json" not in text, name
