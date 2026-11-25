@@ -420,6 +420,10 @@ class ExtendedQuoteBook:
         self._deadline_skipped: set = set()
         self._forced: set = set()  # symbols given their one forced refresh
         self._symbol_locks: Dict[str, threading.Lock] = {}
+        # Symbols whose WAITED get (wait_seconds) timed out this cycle, with
+        # the worker thread still finishing that fetch. A later waited get
+        # never waits on the same symbol again: see _get_entry.
+        self._wait_timed_out: Dict[str, threading.Thread] = {}
         self._fetches = 0
         self._reasons: Dict[str, int] = {}
 
@@ -716,12 +720,26 @@ class ExtendedQuoteBook:
         ``wait_seconds`` caps the wall-clock wait when the call needs the
         network: past it the call returns ``(None, "ext_get_timeout")`` and the
         fetch finishes in a daemon thread (it still memoizes). A call answered
-        from the memo never waits."""
+        from the memo never waits.
+
+        Once a waited get for a symbol has timed out, later waited gets for it
+        (the main loop's next order, then each sleeve's) do not wait again in
+        this book: while that fetch is still running they return
+        ``ext_get_timeout`` at once, and after it finished they read the memo
+        only (no new FMP call for the symbol this cycle). Unwaited gets and
+        :meth:`prefetch` are unaffected."""
         key = self._key(symbol)
         if not key:
             return None, EXT_NO_QUOTE
         if wait_seconds is None:
             return self._get(key, not_before, force=force)
+        with self._lock:
+            hung = self._wait_timed_out.get(key)
+        if hung is not None:
+            if hung.is_alive():
+                logger.debug("extended quote get for %s: earlier fetch still running", key)
+                return None, EXT_GET_TIMEOUT
+            return self._peek_entry(key, not_before=not_before)
         wait = _finite(wait_seconds)
         wait = 0.0 if wait is None or wait < 0 else wait
         quick = self._quick_verdict(key, not_before, False, force)
@@ -740,6 +758,8 @@ class ExtendedQuoteBook:
         worker.join(wait)
         if worker.is_alive():
             logger.warning("extended quote get for %s exceeded %.1fs", key, wait)
+            with self._lock:
+                self._wait_timed_out[key] = worker
             return None, EXT_GET_TIMEOUT
         if "error" in box:
             raise box["error"]

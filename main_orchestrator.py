@@ -110,8 +110,8 @@ from reporting.progress import ProgressReporter
 from reporting.state_snapshot import (
     _safe_float_or_none,
     _build_rating_store,
-    _rating_consecutive_cycles,
-    _rating_is_excluded,
+    _rating_bulk,
+    _rating_excluded_from_bulk,
 )
 
 # Setup logging
@@ -1923,6 +1923,17 @@ async def _execute_broker_orders(
                     force_refresh=_sym in stop_check_hit,
                 )
                 _lvl = stop_check_levels.get(_sym)
+                if _lim is not None and _sym in stop_check_hit and _lvl is None:
+                    # A stop judged on a stop-check bid with no finite stop
+                    # level cannot be confirmed against the fresh bid: held,
+                    # re-checked next cycle (fail closed). evaluate_atr_stop
+                    # never triggers with a non-finite level today; this
+                    # guards the re-check against a future change.
+                    _lim, _why_x = None, "stop_not_confirmed"
+                    telemetry.info(
+                        "ATR stop %s (judged on a stop-check bid) not confirmed: no finite stop "
+                        "level to re-check the fresh bid against; held, re-checked next cycle.", _sym,
+                    )
                 if _lim is not None and _lvl is not None and _bid is not None and _bid > _lvl:
                     # The stop triggered on an older stop-check bid, but the
                     # fresh bid is back above the stop level: not a stop now.
@@ -3322,6 +3333,14 @@ def _write_state_snapshot(
 
         signals = []
         _rating_store = _build_rating_store()  # one read-only store per snapshot write
+        # Two batched rating reads for the whole write (not two per symbol).
+        # A missing store -> streak None (unknown), nobody excluded.
+        _rating_cycles, _rating_excluded = (None, set())
+        if _rating_store is not None and not final_df.empty:
+            _rating_cycles, _rating_excluded = _rating_bulk(
+                final_df.get("Symbol", pd.Series(dtype=object)).astype(str).str.upper().str.strip().tolist(),
+                store=_rating_store,
+            )
         held_symbols = set()
         if not final_df.empty:
             for row in final_df.to_dict("records"):
@@ -3525,12 +3544,16 @@ def _write_state_snapshot(
                     # writer uses, sourced identically from the DB-backed store,
                     # so parity between the two writers is structural, not
                     # incidental (see tests/test_state_snapshot_parity.py).
-                    "symbol_rating_consecutive_bad_cycles": _rating_consecutive_cycles(sym, store=_rating_store),
+                    # Excluded = membership in the store's own auto-drop set
+                    # (the rule api/data_api.py badges), never re-derived here.
+                    "symbol_rating_consecutive_bad_cycles": (
+                        None if _rating_cycles is None else int(_rating_cycles.get(sym, 0))
+                    ),
                     # NaN shares = the Robinhood snapshot was unknown this cycle:
                     # pass is_held=None (unknown), never a fabricated "not held".
-                    "symbol_rating_excluded": _rating_is_excluded(
-                        sym, is_held=None if math.isnan(shares) else shares > 0,
-                        store=_rating_store,
+                    "symbol_rating_excluded": _rating_excluded_from_bulk(
+                        sym, _rating_excluded,
+                        is_held=None if math.isnan(shares) else shares > 0,
                     ),
                 })
                 if recs_by_symbol is not None:

@@ -44,7 +44,7 @@ import asyncio
 import logging
 import math
 import time
-from typing import AsyncIterator, Optional, List
+from typing import AsyncIterator, Dict, Optional, List
 from datetime import datetime, timezone
 
 from execution.broker_base import (
@@ -1138,7 +1138,10 @@ class FMPPaperBroker(BrokerBase):
           regular open counts (``not_before``); a holiday or an unknown
           calendar has no floor, so no fill (fail closed).
         * The book's own verdict must be usable (its age limit, spread cap,
-          crossed / non-finite / zero-size rules), AND the quote's own
+          crossed / non-finite / zero-size rules; an order that REDUCES a
+          held position is re-judged against the wider exit spread cap
+          ``PAPER_EXT_EXIT_MAX_SPREAD_BPS`` when only the spread failed, and
+          its context records ``exit_spread_cap``), AND the quote's own
           timestamp must be within ``max_age`` (``PAPER_FILL_MAX_QUOTE_AGE_SECONDS``,
           the rule the FMP quote failed). Unknown age -> None.
         * SELL at the bid, BUY at the ask. A LIMIT is checked against this
@@ -1163,8 +1166,19 @@ class FMPPaperBroker(BrokerBase):
                 # floor, so no fill (fail closed).
                 return None, eq.EXT_WINDOW_UNKNOWN
             regular_open = pre[1]  # the pre-market window ends at the 09:30 ET open
-            return book.get(symbol, not_before=regular_open, wait_seconds=eq.FILL_QUOTE_WAIT_SECONDS)
+            q, w = book.get(symbol, not_before=regular_open, wait_seconds=eq.FILL_QUOTE_WAIT_SECONDS)
+            if q is None and w == eq.EXT_SPREAD_TOO_WIDE and reduces:
+                # An order that reduces a held position may cross the wider
+                # exit spread (PAPER_EXT_EXIT_MAX_SPREAD_BPS), exactly as in
+                # _extended_fill_price: memo only, same quote, age and session
+                # floor; the fill stays at the real bid/ask. Entries keep the
+                # strict cap.
+                q, w = eq.call_with_exit(book.peek, symbol, not_before=regular_open)
+                if q is not None:
+                    exit_cap["used"] = True
+            return q, w
 
+        exit_cap: Dict[str, bool] = {}
         try:
             quote, why = await asyncio.to_thread(_floor_and_get)
         except Exception as exc:  # noqa: BLE001 - fail closed
@@ -1235,6 +1249,9 @@ class FMPPaperBroker(BrokerBase):
             "fmp_stale_reason": fmp_reason,
             "drift_bps": drift_bps,
         }
+        if exit_cap.get("used"):
+            # Priced under the exit spread cap, not the entry one.
+            context["exit_spread_cap"] = True
         logger.warning(
             f"FMPPaperBroker: FMP {fmp_reason} for {symbol}; pricing the "
             f"{intent.side.value} at the quote book's {side_word} {price} ({age:.0f}s old) "

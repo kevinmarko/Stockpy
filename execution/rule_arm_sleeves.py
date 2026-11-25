@@ -1808,7 +1808,12 @@ async def run_rule_arm_sleeves(
                             force_refresh=bool(o.get("stop_check")))
                         if _lim is None:
                             exit_bid_failed[o["symbol"]] = _why
-                    _lvl = o.get("stop_level") if o.get("stop_check") else None
+                    _lvl = _positive_finite(o.get("stop_level")) if o.get("stop_check") else None
+                    if _lim is not None and o.get("stop_check") and _lvl is None:
+                        # Judged on a stop-check bid but no finite stop level
+                        # to confirm it against: held, re-checked next cycle
+                        # (fail closed, as main_pipeline).
+                        _lim, _why = None, "stop_not_confirmed"
                     if _lim is not None and _lvl is not None and _bid is not None and _bid > _lvl:
                         # Triggered on an older stop-check bid; the fresh bid is
                         # back above the stop: held (as main_pipeline).
