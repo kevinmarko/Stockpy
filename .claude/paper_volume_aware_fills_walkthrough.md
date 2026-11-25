@@ -34,16 +34,18 @@ Branch `paper-volume-aware-fills`, base `origin/main` @ `13d461e`. Plan:
   Fixed by making a paper partial terminal (IOC semantics; there is no resting book).
 * **Unknown cap → mid, paper only.** The class default stays `large_cap` because every backtest caller
   passes no cap by convention; changing it would move them all. The broker passes `unknown_cap_tier`.
-* **Extended-hours touch size** read as shares (FMP doesn't document the unit; AAPL showed 71/15). If it
-  is really round lots, the cap is 100× too tight: a known, disclosed risk; revisit with live
-  `qty_over_touch_size` data.
+* **Extended-hours touch size** is disclosed, not enforced (review round 1). FMP doesn't document the
+  unit; live AAPL rows showed 71/15 (this session) and 100/2 (the reviewer's fetch): consistent with
+  shares, not conclusive. A binding cap read in the wrong unit would be 100× too tight, so the
+  extended-hours cap is ADV-only and `fill_context` reports `touch_size`/`qty_over_touch_size`.
 * **ADV unknown → no cap**, not a reject: a bar/profile outage must not stop paper trading; the reason
   is in `fill_context.notes` and logged.
 
 ## Before / after (measured)
 
 Script: `volume_fills_fixture.py` (session scratchpad), run unchanged on an `origin/main` worktree and
-on this branch. Fixture inputs are illustrative, not market data. Starting cash and paper store are a
+on this branch (re-run after review round 1; round trips sell on the next ET day, one row sells the
+same day). Fixture inputs are illustrative, not market data. Starting cash and paper store are a
 fresh temp DB per scenario.
 
 | Scenario | Tree | Filled | Buy cost | Sell cost | Round-trip P&L (gross) |
@@ -54,8 +56,12 @@ fresh temp DB per scenario.
 | | after | **10,000** (partially_filled, 5% ADV) | $1,007.66 (100.77 bp; impact 91.77 bp) | $1,062.63 | **$2,929.71** ($5,000) |
 | Unknown cap: 100 sh @50→51, no cap in quote or profile, ADV unknown | before | 100 | $2.75 (5.50 bp, large tier) | $2.96 | **$94.29** |
 | | after | 100 | $3.25 (6.50 bp, mid tier) | $3.47 | **$93.28** |
+| Thin small cap, buy and sell the **same ET day** | before | 15,000 / sell 15,000 | – | – | $7,216.38 |
+| | after | 10,000 / **sell REJECTED** (the buy used the day's 10,000-share cap; position carries to the next day) | – | – | – |
 | Extended hours: pre-market BUY 500 LIMIT 100.2, ask 100.1 × 200, ADV 1M | before | 500 @100.1 | cash out $50,050.00 | – | mark-to-bid −$100.00 |
-| | after | **200** @100.1 (touch_size cap) | cash out $20,020.00 | – | mark-to-bid −$40.00 |
+| | after | 500 @100.1 (ext cap 5,000; 2.5× the touch size, disclosed) | cash out $50,050.00 | – | mark-to-bid −$100.00 |
+| Extended hours, thin: same order, ADV 40k | before | 500 @100.1 | cash out $50,050.00 | – | mark-to-bid −$100.00 |
+| | after | **200** @100.1 (partially_filled, 0.5% × 40k) | cash out $20,020.00 | – | mark-to-bid −$40.00 |
 
 Backtest side (same script): `StrategyValidationHarness._apply_cost_model` on a 50-point fixture at
 turnover 0.2 → net sum 0.039 and cost 0.00022 per observation **before and after**; `calculate_cost`
@@ -83,3 +89,17 @@ large participations, a known divergence until backtests get per-trade ADV.
 * `.venv/bin/python scripts/local_ci.py --profile quick`: lint PASS, webapp-typecheck PASS,
   webapp-test PASS, webapp-build PASS, bandit PASS, ml-audit / ml-lookahead SKIPPED (no watched path).
 * Not run: the nightly profile (network/slow tests), and any live FMP fill.
+
+## Review round 1 (coordinating session)
+
+| Ask | Done |
+|-----|------|
+| 1. A capped SELL leaves a residual: prove every closer re-sends it next cycle; fix any that doesn't; telemetry | `tests/test_paper_partial_exit_followthrough.py` (8 tests): main_pipeline signal exit (RISK REDUCE) 100→75, ATR stop 40→30, module sleeve 40→30, every rule-arm resends its own residual, forward-test 4→3. Forward-test sleeves did NOT resend in the same session (`traded_today` once-per-session memo); fixed: a sleeve with a `partially_filled` order this session may finish it (`strategies_with_partial_orders_between`). Signal-driven closers hold the residual if the signal goes away (tested). The cap is now per symbol per ET day across the account (`filled_qty_between`), so per-cycle resends can't exceed it. Telemetry: snapshot `paper_partial_exits`. |
+| 2. Cache bars and profile separately; negative-cache missing data for the ET day | Done: source answers (incl. missing) cached for the day; only failed fetches retried after 600 s. |
+| 3. Touch-size unit unverified | Touch size disclosed, not enforced; ext cap ADV-only. |
+| 4. Single-flight cold lookups (optional) | Done: per-(kind, symbol, day) lock. |
+
+Round-1 verification: 224 test files (everything importing the cost model, broker, store, harness,
+the three sleeve modules or `main_orchestrator`, plus the guards) → **7470 passed, 5 skipped, 0 failed**
+(314 s). `local_ci.py --profile quick` on `9bb3c18`: all selected steps PASS (webapp-test included;
+the `RuleTests.test.tsx` failure seen on `bf9c210` did not recur and was not investigated further).
