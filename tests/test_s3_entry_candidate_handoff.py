@@ -373,7 +373,7 @@ def test_entry_study_does_not_pause_under_the_priority_queue():
     s3 = rs.get_study("s3_entry_rules")
     live = dict(
         PAPER_PIPELINE_ATR_STOP_MULTIPLE=2.5, PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=0,
-        PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR=2, PAPER_PIPELINE_MAX_RUNUP_20D=0.0,
+        PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR=0, PAPER_PIPELINE_MAX_RUNUP_20D=0.0, PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS=0,
         HMM_BEAR_MIN_SIZE_MULTIPLIER=0.25, PAPER_PIPELINE_SKIP_REGIME_GATES=True,
         HMM_REGIME_GATE_MODE="size_down", ENTRY_DECISION_LOG_ENABLED=True,
         HMM_RISK_OFF_BLOCK_THRESHOLD=0.8, MACRO_REGIME_GATE_ENABLED=False, MAX_POSITION_WEIGHT=1.0,
@@ -382,12 +382,12 @@ def test_entry_study_does_not_pause_under_the_priority_queue():
 
 
 def test_registered_arm_a_matches_the_deployed_control():
-    """Arm A is the live control as deployed on 2026-11-24 (daily and run-up caps off)."""
+    """Arm A is the live control as deployed since 2026-11-25 (amendment 8: every entry cap off)."""
     from execution import rule_studies as rs
 
     a = rs.get_study("s3_entry_rules").entry_profiles["A"]
     assert (a.max_new_entries_per_day, a.max_positions_per_sector, a.max_runup_20d,
-            a.regime_size_floor, a.regime_veto) == (None, 2, None, 0.25, False)
+            a.regime_size_floor, a.regime_veto) == (None, None, None, 0.25, False)  # amendment 8: no caps
 
 
 # ── RuleShadowStep reads the hand-off ───────────────────────────────────────

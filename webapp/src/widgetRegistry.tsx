@@ -49,7 +49,7 @@ export const WIDGET_LABELS: Record<keyof CustomViewWidgets, string> = {
   systemHealth: "System health (daemon, kill switch, queue)",
   needsAttention: "Needs attention",
   todayDecisions: "Today's decisions (UTC)",
-  freezeProgress: "Feature-freeze progress",
+  freezeProgress: "Paper track record",
 };
 
 /** "Every widget key, in stable order" -- derived from `WIDGET_LABELS`
@@ -77,7 +77,7 @@ export const WIDGET_COMPONENTS: Record<NonChatWidgetKey, { Component: ComponentT
   systemHealth: { Component: SystemHealthWidget, heading: "System health" },
   needsAttention: { Component: NeedsAttentionWidget, heading: "Needs attention" },
   todayDecisions: { Component: TodayDecisionsWidget, heading: "Today's decisions" },
-  freezeProgress: { Component: FreezeProgressWidget, heading: "Feature-freeze progress" },
+  freezeProgress: { Component: FreezeProgressWidget, heading: "Paper track record" },
 };
 
 /** The Today-cockpit widgets. They share one fetch: a screen rendering any of

@@ -12,6 +12,19 @@ from settings import settings
 # We will use an in-memory SQLite DB for tests
 TEST_DB_URL = "sqlite:///:memory:"
 
+@pytest.fixture(autouse=True)
+def _starting_cash_100k(monkeypatch):
+    """These tests are calibrated on a $100k paper account; the field default
+    became $1M on 2026-11-25 (pinned by test_starting_cash_default_is_1m)."""
+    monkeypatch.setattr(settings, "FMP_PAPER_STARTING_CASH", 100000.0)
+
+
+def test_starting_cash_default_is_1m():
+    from settings import Settings
+
+    assert Settings.model_fields["FMP_PAPER_STARTING_CASH"].default == 1_000_000.0
+
+
 @pytest.fixture
 def store():
     # Use write mode to create tables in memory
@@ -27,7 +40,7 @@ def readonly_store(tmp_path):
 
 def test_paper_account_creation(store):
     account = store.get_account()
-    # settings.FMP_PAPER_STARTING_CASH default (see settings.py)
+    # settings.FMP_PAPER_STARTING_CASH (pinned to $100k by the autouse fixture)
     assert account.cash == 100000.0
     assert account.equity == account.cash
 
@@ -1376,3 +1389,46 @@ def test_bridge_records_net_of_cost_exit_price(monkeypatch):
     assert row["exit_price"] == pytest.approx(99.8871, abs=1e-9)
     assert (row["exit_price"] - row["entry_price"]) * row["shares"] == pytest.approx(-11.29, abs=1e-9)
     assert "fill 100" in row["notes"]
+
+
+def test_entry_snapshot_client_order_id_index_exists_after_write_init(tmp_path):
+    from sqlalchemy import inspect
+
+    s = PaperAccountStore(db_url=f"sqlite:///{tmp_path / 'idx.db'}")
+    names = {i["name"] for i in inspect(s.engine).get_indexes("paper_entry_snapshots")}
+    assert "ix_paper_entry_snapshots_client_order_id" in names
+    # Also added to a table that predates the index.
+    with s.engine.begin() as conn:
+        conn.exec_driver_sql("DROP INDEX ix_paper_entry_snapshots_client_order_id")
+    s2 = PaperAccountStore(db_url=f"sqlite:///{tmp_path / 'idx.db'}")
+    names = {i["name"] for i in inspect(s2.engine).get_indexes("paper_entry_snapshots")}
+    assert "ix_paper_entry_snapshots_client_order_id" in names
+
+
+def test_open_position_entry_info_by_strategy_one_read(store):
+    """(entry_ts, entry_snapshot_id) per open position, in one read; unknown
+    values stay None (pilots/paper_portfolio.py uses it for the session tags)."""
+    from datetime import datetime
+
+    with session_scope(store.Session) as s:
+        s.add(PaperPosition(symbol="AAPL", strategy_id="main_pipeline", qty=2.0, avg_entry_price=100.0,
+                            entry_ts=datetime(2026, 11, 25, 15, 0), entry_snapshot_id="snap_a"))
+        s.add(PaperPosition(symbol="msft", strategy_id="main_pipeline", qty=1.0, avg_entry_price=50.0))
+        s.add(PaperPosition(symbol="GONE", strategy_id="main_pipeline", qty=0.0, avg_entry_price=10.0,
+                            entry_snapshot_id="snap_closed"))
+        s.add(PaperPosition(symbol="AAPL", strategy_id="module/x", qty=1.0, avg_entry_price=100.0,
+                            entry_snapshot_id="snap_other"))
+    info = store.open_position_entry_info_by_strategy(["main_pipeline"])
+    assert info == {
+        ("main_pipeline", "AAPL"): (datetime(2026, 11, 25, 15, 0), "snap_a"),
+        ("main_pipeline", "MSFT"): (None, None),
+    }
+    assert store.open_position_entry_info_by_strategy([]) == {}
+
+
+def test_open_position_entry_info_by_strategy_missing_table(tmp_path):
+    """A fresh database with no paper_positions table yet means no positions."""
+    db_file = tmp_path / "empty.db"
+    sqlite3.connect(db_file).close()
+    ro = PaperAccountStore(db_url=f"sqlite:///{db_file}", readonly=True)
+    assert ro.open_position_entry_info_by_strategy(["main_pipeline"]) == {}

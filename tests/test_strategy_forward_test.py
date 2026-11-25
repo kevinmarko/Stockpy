@@ -1066,3 +1066,21 @@ def test_only_forward_test_sleeves_pass_risk_skip():
                     offenders.append(f"{rel}:{n.lineno}")
     assert seen, "expected production OrderManager call sites"
     assert offenders == [], offenders
+
+
+def test_abandoned_cycle_places_no_more_orders(paper_env):
+    """``may_persist`` is re-checked before every order, not only before the
+    start-of-day write: once the cycle is abandoned (step timeout) a worker
+    still in the order loop places nothing more (CLAUDE.md abandon gate)."""
+    calls = {"n": 0}
+
+    def may_persist() -> bool:
+        calls["n"] += 1
+        return calls["n"] == 1  # live for the SOD write, abandoned after
+
+    broker = _FakeBroker()
+    report = _run(broker, may_persist=may_persist)
+    assert calls["n"] >= 2, "the order loop never consulted may_persist"
+    assert broker.submitted == []
+    skipped = [o for s in report.sleeves for o in s.get("orders", [])]
+    assert skipped and all(o["status"] == "skipped" for o in skipped)

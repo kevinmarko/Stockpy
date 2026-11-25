@@ -477,6 +477,8 @@ def _pre_study_open_symbols(
     this cycle). Without the key (or with a malformed one) it falls back to
     the paper store's CURRENT open positions, read after this cycle's sells,
     and logs that."""
+    from execution.rule_studies import is_on_or_after_start
+
     info: Dict[str, Any] = {"source": "open_at_start", "unresolved": [], "exogenous_post_start": []}
     session_day = _et_date(decided)
     control_open = {str(s).upper() for s in control_open_symbols}
@@ -487,7 +489,10 @@ def _pre_study_open_symbols(
         if ts is None:
             info["unresolved"].append(sym)
             out.append(sym)
-        elif _et_date(ts) < study.start_date:
+        elif not is_on_or_after_start(study, ts):
+            # Before the study's start instant (its start session's midnight
+            # ET, or its re-base cutoff inside that session): a pre-study
+            # holding for every arm.
             out.append(sym)
         elif sym not in control_open:
             info["exogenous_post_start"].append(sym)
@@ -541,11 +546,19 @@ def _pre_study_open_symbols(
 
 
 def _control_open_symbols(study: Any, open_before: pd.DataFrame) -> Set[str]:
-    """Symbols with an open leg of the study's control arm (before exits)."""
+    """Symbols with an open leg of the study's control arm (before exits),
+    entered at or after the study's start instant (a leg of the arms before a
+    re-base stands for no arm of the re-based study)."""
+    from execution.rule_studies import study_rebased_at
+
     if open_before is None or not len(open_before):
         return set()
     d = open_before[(open_before["study_id"].astype(str) == str(study.study_id))
                     & (open_before["arm"].astype(str) == str(study.control_arm))]
+    cut = study_rebased_at(study)
+    if cut is not None and len(d):
+        ts = pd.to_datetime(d["source_entry_ts"], utc=True, errors="coerce")
+        d = d[~(ts.notna() & (ts < pd.Timestamp(cut)))]
     return set(d["symbol"].astype(str).str.upper())
 
 
@@ -603,7 +616,11 @@ def _open_entry_study_legs(
             return
         entry["candidates"] = len(cands)
         decided_day = _et_date(decided)
-        if decided_day < study.start_date:
+        from execution.rule_studies import is_on_or_after_start
+
+        if not is_on_or_after_start(study, decided):
+            # Before the start instant (a re-base cutoff inside the start
+            # session included): the cycle belongs to no arm of this study.
             entry["skipped_reason"] = "before_study_start"
             return
         if decided_day != _et_date(now_utc):

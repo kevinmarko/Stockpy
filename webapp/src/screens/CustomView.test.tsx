@@ -176,7 +176,7 @@ describe("CustomView screen", () => {
     renderAt("ops");
     const health = screen.getByRole("heading", { name: "System health" }).closest("section") as HTMLElement;
     expect(await within(health).findByTestId("system-health-verdict")).toBeInTheDocument();
-    const freeze = screen.getByRole("heading", { name: "Feature-freeze progress" }).closest("section") as HTMLElement;
-    expect(await within(freeze).findByTestId("freeze-count")).toHaveTextContent("7 / 30");
+    const freeze = screen.getByRole("heading", { name: "Paper track record" }).closest("section") as HTMLElement;
+    expect(await within(freeze).findByTestId("freeze-count")).toHaveTextContent("7 / 50");
   });
 });

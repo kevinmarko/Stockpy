@@ -185,7 +185,7 @@ export const NAV_ITEMS: NavItem[] = [
     ico: Zap,
     match: (p) => p === "/" || p === "/today",
     section: "today",
-    description: "The operator cockpit: what needs you, system health, today's decisions and freeze progress.",
+    description: "The operator cockpit: what needs you, system health, today's decisions and the paper track record.",
   },
   {
     to: "/activity",

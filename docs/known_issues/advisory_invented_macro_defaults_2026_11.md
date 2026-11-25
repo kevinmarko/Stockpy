@@ -1,7 +1,7 @@
 # Advisory path: invented macro defaults, fallback forecasts in the overlay, per-symbol trade reads (2026-11)
 
-**Status:** Fixed (branch `fix-advisory-fallback-and-macro`, 2026-11-23) for items 1–3. Item 4 is
-**open** and deliberately not changed (it moves real money; it needs the operator's sign-off).
+**Status:** Fixed (branch `fix-advisory-fallback-and-macro`, 2026-11-23) for items 1–3. **Item 4 fixed
+2026-11-25 with the operator's sign-off** (it moves real money; live after the next daemon restart).
 
 Found by a read-only analyst review on 2026-11-23 (Area 2: honesty of `engine/advisory.py::evaluate`,
 which feeds the Robinhood execution queue, the MCP `get_recommendation` / `trigger_forecasting`
@@ -71,9 +71,9 @@ loops do per-symbol work only).
 **Fix.** Both go through `sizing.kelly.cached_closed_trades(store)`: one read per store per cycle
 inside `sizing_cycle_cache()`, a plain read outside it. Same data, same sizing.
 
-## 4. OPEN — live-queue BUY sizing ignores regime, meta-label and cold-start scale-in
+## 4. FIXED 2026-11-25 — live-queue BUY sizing ignored regime, meta-label and cold-start scale-in
 
-**Not changed (real money; the operator has not approved this).**
+**Operator sign-off 2026-11-25. The original finding follows; the fix is at the end of this section.**
 
 The Robinhood queue sizes a BUY from `Recommendation.suggested_position_pct`
 (`execution/queue_builder.py`, `pct = rec.suggested_position_pct`), which comes from
@@ -93,6 +93,65 @@ tighter `ADVISORY_MAX_POSITION_PCT` as the final clamp, and apply the same cold-
 Missing multipliers must fail closed (treated as the most restrictive value, never 1.0 silently),
 per CONSTRAINT #4/#6. Ship with a paper-vs-queue sizing parity test, and state the changed default
 sizes in the PR, since `git pull` would change real-money order sizes.
+
+**State before the fix (re-checked 2026-11-25).** A 2026-11-23 change had already added a bear-regime
+size-down (`_bear_regime_size_factor`), but only when HMM risk-off exceeded 0.80. Between risk-on 0.20
+and 1.0 the queue still sized ×1.0 where paper sized ×p. The meta-label composite was never applied. In a
+true cold start (< 30 model trades) the queue used the full vol-target weight. An unmeasured HMM sized at
+full and was stopped only by the agentic preflight's `REGIME_UNAVAILABLE` veto, which the
+`robinhood-execution` skill path does not run.
+
+**Fix (`engine/advisory.py`).**
+- `_compute_kelly_sizing_detailed` still yields the pre-regime weight: aggregate half-Kelly, or the
+  vol-target fallback. Its cold-start fallback now goes through
+  `sizing/vol_target.py::cold_start_vol_target_weight`, with the same `ramp_n` rule as
+  `StrategyEngine._raw_kelly_or_vol_target_sizing`: capped at `CONFIG["kelly_cap"]`, then ramped by n/30.
+  Advisory keeps its own constants (target vol 0.10, max leverage 2.0, cap 0.20).
+- `evaluate()` Step 10 composes that weight through `size_position()` with `strategy_out["Regime_Multiplier"]`
+  and `strategy_out["Meta_Label_Composite"]`. These come from the same `evaluate_security()` call on the
+  same macro DTO, so they are the factors paper applies. The 5% `max_single_position_pct` stays the
+  final ceiling.
+- An unmeasured multiplier (None/NaN, or an empty `strategy_out`) sizes the BUY at 0. The rationale then
+  says "Not sized: … unmeasured", `key_indicators["advisory_sizing_unmeasured"]` is 1.0, and the queue
+  drops the 0-notional BUY.
+- The old bear factor is no longer multiplied in. It is inside the regime multiplier
+  (`bear_sizing_multiplier`, the one formula), so applying it again would double-count to ×0.0625. It now
+  only supplies its rationale note.
+- New `key_indicators`: `advisory_size_pre_regime`, `advisory_sizing_unmeasured`.
+- A cold-start `kelly_cap` binding is reported as `cold_start_kelly_cap` but not as `sizing_was_capped`,
+  matching `size_position()`.
+
+**Size effect, from the functions themselves.** HMM regime × meta-label, on a pre-regime weight at the
+5% cap, in `size_down` mode:
+
+| HMM risk-on p | meta | before | after |
+|---|---|---|---|
+| 1.0 | 1.0 | 5.00% | 5.00% |
+| 1.0 | 0.5 | 5.00% | 2.50% |
+| 0.5 | 1.0 | 5.00% | 2.50% |
+| 0.5 | 0.5 | 5.00% | 1.25% |
+| 0.25 | 1.0 | 5.00% | 1.25% |
+| 0.1 | 1.0 | 1.25% | 1.25% |
+| unmeasured | any | 5.00% | 0.00% |
+
+The cold-start fallback, at GARCH vol 0.20 (vol-target weight 0.5):
+
+| model trades (all / since `KELLY_SAMPLE_START_DATE`) | before | after |
+|---|---|---|
+| 0 / 0 | 5.00% | 0.00% |
+| 15 / 15 | 5.00% | 5.00% |
+| 40 / 3 | 5.00% | 2.00% |
+| 40 / 10 | 5.00% | 5.00% |
+
+The live ledger already holds 30 or more model trades (the freeze ended at 31), so the true-cold-start
+row does not apply live today. The regime × meta-label rows do. The committed daemon golden
+(`tests/fixtures/run_once_advisory_golden/`) moved from a 5.00% BUY ($5,000 on $100k) to 0.48% ($480),
+which is 0.20 × 1/30 (one model trade in the fixture ledger) × regime 0.72. No setting was added or changed.
+
+**Tests.** `tests/test_advisory_queue_sizing_parity.py` (new; 8 of its 10 tests fail on the pre-fix
+code). Also `tests/test_advisory_sizing_guardrail.py`, `tests/test_bear_regime_size_down.py` and
+`tests/test_advisory.py`: the cold-start expectations were updated to the paper rule, and the mocked
+`evaluate_security` fakes now report the two multipliers the real engine always returns.
 
 ## Not changed / follow-ups
 

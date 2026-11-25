@@ -66,16 +66,31 @@ Applies to whichever agent does the work — Claude Code or Antigravity — with
   `tests/test_<module>.py` (or the fuller `make ci` gate) must show zero failures. GitHub Actions is
   no longer used (2026-10-29) and `.github/workflows/` was deleted (2026-10-30; the last copy of
   each file is in the parent of the commit that deleted it: `git show "$(git log --diff-filter=D -1
-  --format=%H -- .github/workflows/ci.yml)^:.github/workflows/ci.yml"`): there is no remote CI, so
-  `make local-ci` (it runs what the old workflows ran) is the pre-merge gate and its result goes in
-  the PR. `webapp/src/`
+  --format=%H -- .github/workflows/ci.yml)^:.github/workflows/ci.yml"`): there is no remote CI.
+  **The pre-merge gate is tiered (operator, 2026-11-25)**, and its result goes in the PR:
+  - *Docs, `.claude/` config, comments and test-only changes:* the changed or mapped
+    `tests/test_<module>.py` files (plus `tests/test_agent_docs_sync.py` for a CLAUDE.md/AGENTS.md
+    edit) must pass.
+  - *Runtime code (anything else):* those targeted tests plus `make local-ci ARGS="--profile quick"`
+    (lint, webapp typecheck/test/build, bandit, ML-leakage steps).
+  - *The full suite* (`--profile nightly`: offline + slow + network, coverage, pip-audit) runs once
+    a night on main via `scripts/com.investyo.nightly-local-ci.plist` (`docs/RUNBOOK.md` §5.1b).
+    A red nightly run is fixed first, before more runtime PRs merge. Run the full `make local-ci`
+    before merging only when a PR touches shared test infrastructure (`conftest.py`,
+    `tests/_*.py`) or dependencies (`requirements*.txt`, `webapp/package*.json`). **Real-money /
+    live-execution changes** (Robinhood queue sizing or gating, `DANGEROUS_KEYS`) take the quick tier
+    while no real money is traded (operator, 2026-11-25: the focus is paper-trading tests and
+    research). Bring back the full pre-merge run for them before the operator turns live trading on
+    (`ROBINHOOD_EXECUTION_MODE=live`, or `PAPER_TRADING`/`ADVISORY_ONLY` set to false).
+  `webapp/src/`
   changes: `npm run --prefix webapp typecheck` clean AND, for anything UI-visible, an actual
   `npm run dev` + browser check (console errors + visual confirmation) — a clean typecheck proves
   the code compiles, not that a screen renders or behaves as intended.
 - **Standing policy: no GitHub Actions, ever (operator, 2026-11-02).** CI is this repo's own local
   system (`make local-ci`), not GitHub. Never add, restore or stub a workflow — not even one that
   only reports a check name to satisfy a branch rule — and never wait on, re-run or cite remote CI
-  as evidence. Paste the `make local-ci` table into the PR as its verification. A GitHub branch rule
+  as evidence. Paste the tiered gate's results (the `local_ci.py` table when it ran) into the PR
+  as its verification. A GitHub branch rule
   that still requires CodeQL or the old workflow checks cannot be met by any push; only the operator
   can remove it (repo Settings → Rules), so say so once and don't retry the merge until they have.
 - **Claude Code enforces the Python half automatically.** `.claude/hooks/verify_targeted_tests.sh`
@@ -172,11 +187,11 @@ reads a gated execution queue the pipeline writes.
   virtual leg per study arm for each new main_pipeline entry, exits evaluated on the same row, and
   for entry-rule studies (S3, `execution/entry_rule_arms.py`) legs each arm opens from the cycle's
   BUY candidates under its own caps/regime rules; no orders, no capital, never counts toward the
-  freeze or Kelly; `docs/experiments/`) →
+  paper track record or Kelly; `docs/experiments/`) →
   `StrategyForwardTestStep` (paper-trades every
   variant of the SPY timing strategies as its own sleeve, `strategy_id` `"<pilot>/<variant>"`, in
   the same paper account under the same gates: `execution/forward_test_sleeves.py`; sleeve trades
-  never count toward the freeze, never reach `transactions_store` and never enter main_pipeline's
+  never count toward the paper track record, never reach `transactions_store` and never enter main_pipeline's
   risk context) → `ModuleSleeveStep` (each registered signal module, plus a seeded random
   control, holds its top-`MODULE_SLEEVE_TOP_K` names by raw module score as sleeve `"module/<name>"`,
   picked once per ET session from the cycle's scores, same gates and isolation as the forward-test
@@ -518,8 +533,9 @@ below comes from a defect found on 2026-11-22.
 - **Position sizing** has one source of truth: `StrategyEngine._calculate_kelly_sizing` →
   `sizing/kelly.py`/`sizing/vol_target.py`, composed with the regime multiplier and meta-label
   composite by `sizing/position_sizer.py::size_position()`, then clamped by `MAX_POSITION_WEIGHT` and
-  the cycle-wide `MAX_PORTFOLIO_GROSS` cap. The advisory path (`engine/advisory.py`) keeps its own,
-  tighter per-position cap. Production Kelly (StrategyEngine's aggregate path and the advisory
+  the cycle-wide `MAX_PORTFOLIO_GROSS` cap. The advisory path (`engine/advisory.py`, which sizes the real-money
+  Robinhood queue) composes its pre-regime weight through the same `size_position()` with StrategyEngine's
+  regime multiplier and meta-label composite (unmeasured → 0) and keeps its own, tighter 5% per-position cap. Production Kelly (StrategyEngine's aggregate path and the advisory
   path, both via `sizing/kelly.py::aggregate_kelly_lower_bound`) reads only allowlisted model
   trades (`execution/model_trade_policy.py`) entered on or after `KELLY_SAMPLE_START_DATE` from the
   `transactions_store` `trades` ledger and sizes from a bootstrap lower bound; manual and broker

@@ -2171,6 +2171,20 @@ async def _execute_broker_orders(
         )
         # Options 5 and 3 of the paper-losses write-up (both 0 = off).
         earnings_blackout_days = int(getattr(settings, "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", 0) or 0)
+        # Observation only (S3 amendment 8, arm H): while live's own blackout
+        # is off, each BUY candidate's would-withhold verdict is still computed
+        # at the window an active entry study tests and logged as
+        # rule_earnings, never acted on, so the arm prices the rule as live
+        # would. 0 when no study tests it or the registry is unreadable.
+        earnings_observe_days = 0
+        if earnings_blackout_days <= 0 and decision_recorder is not None:
+            try:
+                from execution.rule_studies import earnings_observation_days
+                earnings_observe_days = int(earnings_observation_days() or 0)
+            except Exception:  # noqa: BLE001 -- observation only; the arm fails closed
+                earnings_observe_days = 0
+        # The window rule_earnings is evaluated at: live's when on, else the observed one.
+        earnings_verdict_days = earnings_blackout_days if earnings_blackout_days > 0 else earnings_observe_days
         max_runup_20d = float(getattr(settings, "PAPER_PIPELINE_MAX_RUNUP_20D", 0.0) or 0.0)
         entry_budget: Optional[Any] = None
         entry_skips: Dict[str, int] = {}
@@ -2190,20 +2204,23 @@ async def _execute_broker_orders(
         for _r in records:
             rows_by_symbol.setdefault(str(_r.get("Symbol", "")).upper(), _r)
 
-        if (
+        live_rules_on = (
             max_entries > 0 or max_per_sector > 0 or atr_multiple > 0
             or earnings_blackout_days > 0 or max_runup_20d > 0
-        ):
+        )
+        if live_rules_on or earnings_observe_days > 0:
             entry_gate_on = True
             try:
-                # Imported only when a rule is on.
+                # Imported only when a rule is on (or observed).
                 from execution import paper_entry_rules as _entry_rules
             except Exception as exc:  # noqa: BLE001 -- fail closed for BUYs, exits still run
                 telemetry.warning(
                     "Paper entry rules unavailable (%s). No new paper entries and no ATR stops "
                     "this cycle.", exc,
                 )
-                buys_blocked_reason = "entry_rules_error"
+                # An observed-only rule never blocks live: its verdicts read "error".
+                if live_rules_on:
+                    buys_blocked_reason = "entry_rules_error"
                 _entry_rules = None
 
         if _entry_rules is not None and (max_entries > 0 or max_per_sector > 0):
@@ -2285,8 +2302,12 @@ async def _execute_broker_orders(
                     if _entry_rules.is_buy_candidate(r, open_symbols)
                 })
                 if _buy_syms:
-                    earnings_info = HistoricalStore(readonly=True).next_earnings_by_symbol(
-                        _buy_syms, on_or_after=earnings_today_et.isoformat(),
+                    _live_on_or_after = earnings_today_et.isoformat()
+                    # Off the event loop (a sync DB read inside async def).
+                    earnings_info = await asyncio.to_thread(
+                        lambda: HistoricalStore(readonly=True).next_earnings_by_symbol(
+                            _buy_syms, on_or_after=_live_on_or_after,
+                        )
                     )
                 telemetry.info(
                     "Earnings blackout on: %d days from %s; earnings rows found for %d of %d BUY "
@@ -2302,6 +2323,52 @@ async def _execute_broker_orders(
                 buys_blocked_reason = (
                     buys_blocked_reason or _entry_rules.SKIP_EARNINGS_DATE_UNAVAILABLE
                 )
+        elif _entry_rules is not None and earnings_observe_days > 0:
+            # Observed only: the same read, but nothing here can withhold a
+            # live BUY. An unreadable table leaves earnings_info empty, so every
+            # candidate's verdict is earnings_date_unavailable (the arm withholds:
+            # fail closed, as the live rule would).
+            if not bool(getattr(settings, "FMP_EARNINGS_ENABLED", False)):
+                telemetry.warning(
+                    "Observed earnings blackout (%d days, a rule-study arm; live's is off) but "
+                    "FMP_EARNINGS_ENABLED is False: the earnings table is not refreshed, so arm H "
+                    "withholds every candidate whose earnings row is older than %d h as %s "
+                    "(live entries unaffected).",
+                    earnings_observe_days, _entry_rules.EARNINGS_MAX_FETCH_AGE_HOURS,
+                    _entry_rules.SKIP_EARNINGS_DATE_UNAVAILABLE,
+                )
+            try:
+                # Set first: with it known and earnings_info empty, every
+                # candidate's verdict is earnings_date_unavailable (a None date
+                # would log "error", which arm H reads as verdict_unavailable).
+                earnings_today_et = now.astimezone(_entry_rules.ET).date()
+                from data.historical_store import HistoricalStore
+                _buy_syms = sorted({
+                    str(r.get("Symbol", "")).upper() for r in records
+                    if _entry_rules.is_buy_candidate(r, open_symbols)
+                })
+                if _buy_syms:
+                    _on_or_after = earnings_today_et.isoformat()
+                    # Off the event loop (a sync DB read inside async def).
+                    earnings_info = await asyncio.to_thread(
+                        lambda: HistoricalStore(readonly=True).next_earnings_by_symbol(
+                            _buy_syms, on_or_after=_on_or_after,
+                        )
+                    )
+                telemetry.info(
+                    "Earnings blackout observed only (%d days, a rule-study arm; live's is off): "
+                    "earnings rows found for %d of %d BUY candidates.",
+                    earnings_observe_days, len(earnings_info), len(_buy_syms),
+                )
+            except Exception as exc:  # noqa: BLE001 -- observation only
+                # info, not warning: live trading is unaffected; arm H counts
+                # each candidate as its own earnings_date_unavailable skip.
+                telemetry.info(
+                    "Observed earnings blackout: the earnings calendar is unavailable (%s); "
+                    "logged as %s, live entries unaffected.", exc,
+                    _entry_rules.SKIP_EARNINGS_DATE_UNAVAILABLE,
+                )
+                earnings_info = dict()
 
         # Extended session: one prefetch of the shared book for the held
         # main_pipeline names (exits, stops: the bid) and the BUY candidates
@@ -2487,7 +2554,7 @@ async def _execute_broker_orders(
                 rule_verdicts[symbol] = _all_entry_rule_verdicts(
                     _entry_rules, row, symbol,
                     cooldown_days=cooldown_days, cooldown_symbols=cooldown_symbols,
-                    earnings_blackout_days=earnings_blackout_days, earnings_info=earnings_info,
+                    earnings_blackout_days=earnings_verdict_days, earnings_info=earnings_info,
                     earnings_today_et=earnings_today_et, now=now,
                     max_runup_20d=max_runup_20d, entry_budget=entry_budget,
                     caps_on=(max_entries > 0 or max_per_sector > 0),

@@ -10,6 +10,7 @@ import { useApi } from "../hooks/useApi";
 import { useAutoPoll } from "../hooks/useAutoPoll";
 import { fmtPct } from "../format";
 import { theme } from "../theme";
+import { describeExtReason } from "../lib/extReasons";
 import { ErrorState, InfoTip, Loading, Notice } from "./ui";
 
 /**
@@ -128,7 +129,7 @@ function EntryDecisionBody({ data }: { data: EntryDecisionsResponse }) {
             <tbody>
               {reasons.map(([reason, n]) => (
                 <tr key={reason} data-testid={`entry-decision-reason-${reason}`}>
-                  <td>{reason}</td>
+                  <td title={reason}>{describeExtReason(reason)}</td>
                   <td style={{ ...MONO, textAlign: "right" }}>{n}</td>
                 </tr>
               ))}
@@ -230,7 +231,7 @@ function GateCard({ gate, data }: { gate: EntryDecisionStudyGate; data: EntryDec
 function GroupCard({ group: g, horizons }: { group: EntryDecisionGroup; horizons: number[] }) {
   return (
     <div style={{ border: `1px solid ${theme.border}`, borderRadius: 4, padding: "var(--s-2)" }} data-testid={`entry-decision-group-${g.name}`}>
-      <div style={{ color: theme.textPrimary, fontSize: "var(--t-caption)", fontWeight: 600 }}>{g.name}</div>
+      <div style={{ color: theme.textPrimary, fontSize: "var(--t-caption)", fontWeight: 600 }} title={g.name}>{describeExtReason(g.name)}</div>
       <div style={{ color: theme.textMuted, fontSize: "var(--t-caption)" }}>
         skipped: {g.treated.rows} rows on {g.treated.distinct_dates} dates; taken: {g.control.rows} rows on {g.control.distinct_dates} dates
       </div>

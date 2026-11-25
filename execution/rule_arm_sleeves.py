@@ -30,7 +30,9 @@ Exits (first, every cycle, also while the study is paused or
        before the registry's cutoff, so a later re-buy never matches) sells
        the whole position whatever its P&L, close reason
        :data:`execution.rule_arm_voids.VOIDED_CLOSE_REASON`
-       (``voided_pre_fix_seed``). An unreadable entry time voids nothing that
+       (``voided_pre_fix_seed``); every entry of a re-based study made before
+       its ``rebased_at`` (:func:`execution.rule_arm_voids.is_rebase_voided`) is sold the same
+       way, close reason ``voided_rebase`` (S3 amendment 8). An unreadable entry time voids nothing that
        cycle; a voided position with no row is held (WARNING) until a row
        exists; a failed void check falls through to 1. and 2.;
     1. an ``Action Signal`` in :data:`execution.rule_shadow.EXIT_SIGNALS` sells
@@ -271,6 +273,11 @@ SKIP_ABANDONED = "cycle_abandoned"
 SKIP_KILL_SWITCH = "kill_switch_active"
 SKIP_MARKET_CLOSED = "market_closed"
 SKIP_DEFERRED = "deferred"
+#: A candidate the sleeve still holds from before its study's start (an
+#: earlier arm's position whose void sell has not filled yet): buying would
+#: average into that position and keep its pre-start entry time, so the new
+#: buy would be voided with it. Dropped (the next candidate takes the slot).
+SKIP_PRE_START_HELD = "pre_start_position_held"
 # Capacity skips (also written to capacity_skips.jsonl).
 SKIP_SLEEVE_CASH = "sleeve_cash_exhausted"
 SKIP_ACCOUNT_CASH = "account_cash_insufficient"
@@ -510,27 +517,30 @@ def rotated(ids: Sequence[str], session_date: Any) -> List[str]:
 
 def _cooldown_since(now: datetime) -> Optional[datetime]:
     """Start (naive UTC) of the stop re-entry cooldown window, or None when
-    ``PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS`` is 0. The sleeves' ATR stop
-    is always on (the arm's multiple), so unlike live the window does not
-    depend on ``PAPER_PIPELINE_ATR_STOP_MULTIPLE`` (entries are paused
-    whenever that differs from arm A anyway). Unreadable -> 5 days."""
-    from execution.paper_entry_rules import cooldown_since_utc
+    the live cooldown is off: exactly the shadow's window
+    (``rule_shadow._stop_cooldown_since`` on the live settings), so a sleeve
+    and its shadow arm cool the same names. Off when
+    ``PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS`` is 0 (the default since
+    2026-11-25) or missing, or the ATR stop is off; an unreadable setting
+    fails closed to the 5-day window, as the shadow's does."""
+    from execution.rule_shadow import _stop_cooldown_since
 
-    try:
-        days = int(getattr(settings, "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS", 5))
-    except (TypeError, ValueError):
-        days = 5
-    if days <= 0:
-        return None
-    return cooldown_since_utc(now, days)
+    return _stop_cooldown_since(now, settings)
 
 
 def _one_arm_study(study: Any, arm: str) -> Any:
     """``study`` narrowed to one arm, for re-planning one sleeve (the planner
-    reads ``study_id``, ``arm_ids``, ``entry_profiles``, ``arms``)."""
+    reads ``study_id``, ``arm_ids``, ``entry_profiles``, ``arms``,
+    ``control_arm``). It plans only ``arm`` but keeps the REAL control arm
+    and its profile: the planner walks a capped arm's candidates in live's
+    capped (Kelly) order exactly when the control is uncapped, as the shadow
+    does (S3 amendment 8), so a sleeve B/G enters the same names in the same
+    order as its shadow arm."""
+    ctrl = study.control_arm
     return SimpleNamespace(study_id=study.study_id, arm_ids=(arm,),
-                           entry_profiles={arm: study.entry_profiles[arm]},
-                           arms={arm: study.arms[arm]}, control_arm=arm)
+                           entry_profiles={arm: study.entry_profiles[arm],
+                                           ctrl: study.entry_profiles[ctrl]},
+                           arms={arm: study.arms[arm]}, control_arm=ctrl)
 
 
 def _gate_reason(res: Any) -> str:
@@ -557,6 +567,12 @@ class _Sleeve:
     fees: float = 0.0
     equity: float = float("nan")
     gross: float = 0.0
+    #: Gross of the positions entered at or after the study start (the
+    #: sleeve's budget is its study equity less this).
+    study_gross: float = 0.0
+    #: Symbols held from before the study's start instant (an earlier arm's
+    #: entries, S3 amendment 8): not the arm's state, equity or budget.
+    pre_start: Set[str] = field(default_factory=set)
     mark_estimated: bool = False
     held_no_row: List[str] = field(default_factory=list)
     row_lost: List[str] = field(default_factory=list)
@@ -666,22 +682,57 @@ def _append_jsonl(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
             os.unlink(tmp)
 
 
+def _realized_since(store: Any, sids: Sequence[str], since: datetime) -> Dict[str, Dict[str, Any]]:
+    """``{strategy_id: {"realized_pnl": sum}}`` over the closed trades ENTERED
+    at or after ``since`` (or with no entry time: counted, the old
+    behaviour), one grouped query. Raises on a database error."""
+    from data.paper_account_store import PaperClosedTrade, session_scope
+    from sqlalchemy import func, or_
+
+    ids = [str(x) for x in sids]
+    if not ids:
+        return {}
+    naive = since.astimezone(timezone.utc).replace(tzinfo=None)
+    with session_scope(store.Session) as s:
+        rows = (s.query(PaperClosedTrade.strategy_id, func.sum(PaperClosedTrade.realized_pnl))
+                .filter(PaperClosedTrade.strategy_id.in_(ids),
+                        or_(PaperClosedTrade.entry_ts.is_(None), PaperClosedTrade.entry_ts >= naive))
+                .group_by(PaperClosedTrade.strategy_id)
+                .all())
+    return {str(sid): {"realized_pnl": float(pnl or 0.0)} for sid, pnl in rows if sid}
+
+
 def _read_cycle_state(store: Any, sids: Sequence[str], held_sids: Sequence[str],
                       day_start: datetime, day_end: datetime,
-                      cooldown_since: Optional[datetime], no_row_path: Path) -> Dict[str, Any]:
+                      cooldown_since: Optional[datetime], no_row_path: Path,
+                      since_by_sid: Optional[Mapping[str, Optional[datetime]]] = None) -> Dict[str, Any]:
     """Every store read the cycle needs, in one thread hop, batched across
     sleeves where the store allows. A failed read is None for what it
-    covers (the caller fails closed), never 0."""
+    covers (the caller fails closed), never 0.
+
+    ``since_by_sid``: each sleeve's study start instant (:func:`_sleeve_start`).
+    A sleeve with one gets the realized P&L of only the trades entered at or
+    after it (``stats``): an earlier arm's P&L (before a re-base) is not the
+    re-based arm's equity. One grouped query per distinct instant."""
     out: Dict[str, Any] = {"stats": None, "buys_today": None, "cooldown": None,
-                           "entry_fees": None, "indicators": {}, "main_open_ts": None,
-                           "sleeve_open_ts": None, "no_row": {}}
+                           "entry_fees": None, "fees_by_pos": None, "indicators": {},
+                           "main_open_ts": None, "sleeve_open_ts": None, "no_row": {}}
     from data.paper_account_store import PaperClosedTrade, PaperOrder, PaperPosition, session_scope
     from sqlalchemy import func
     from sqlalchemy.orm import undefer
 
     ids = list(sids)
     try:
-        out["stats"] = store.closed_trade_stats_by_strategy(ids) or {}
+        since_by_sid = dict(since_by_sid or {})
+        plain = [x for x in ids if since_by_sid.get(x) is None]
+        stats = (store.closed_trade_stats_by_strategy(plain) or {}) if plain else {}
+        groups: Dict[datetime, List[str]] = {}
+        for x in ids:
+            if since_by_sid.get(x) is not None:
+                groups.setdefault(since_by_sid[x], []).append(x)
+        for since, members in groups.items():
+            stats.update(_realized_since(store, members, since))
+        out["stats"] = stats
     except Exception as exc:  # noqa: BLE001 -- realized P&L unknown: no new entries
         logger.warning("rule-arm sleeves: closed-trade stats unreadable (%s)", exc)
     try:
@@ -705,14 +756,17 @@ def _read_cycle_state(store: Any, sids: Sequence[str], held_sids: Sequence[str],
     else:
         try:
             with session_scope(store.Session) as s:
-                rows = (s.query(PaperClosedTrade.strategy_id, PaperClosedTrade.symbol)
+                rows = (s.query(PaperClosedTrade.strategy_id, PaperClosedTrade.symbol,
+                            PaperClosedTrade.entry_ts)
                         .filter(PaperClosedTrade.strategy_id.in_(ids),
                                 PaperClosedTrade.close_reason == STOP_ATR_CLOSE_REASON,
                                 PaperClosedTrade.exit_ts >= cooldown_since)
                         .all())
-            cooled: Dict[str, Set[str]] = {}
-            for sid, sym in rows:
-                cooled.setdefault(str(sid), set()).add(str(sym).upper())
+            # {sid: [(SYMBOL, entry_ts)]}: the runner drops the stops of
+            # entries made before the sleeve's study start (an earlier arm's).
+            cooled: Dict[str, List[Tuple[str, Any]]] = {}
+            for sid, sym, ets in rows:
+                cooled.setdefault(str(sid), []).append((str(sym).upper(), ets))
             out["cooldown"] = cooled
         except Exception as exc:  # noqa: BLE001
             logger.warning("rule-arm sleeves: stop history unreadable (%s)", exc)
@@ -723,10 +777,14 @@ def _read_cycle_state(store: Any, sids: Sequence[str], held_sids: Sequence[str],
                     .filter(PaperPosition.qty != 0, PaperPosition.strategy_id.in_(ids))
                     .all())
             fees: Dict[str, float] = {}
+            by_pos: Dict[Tuple[str, str], float] = {}
             for p in rows:
                 f = _float_or_nan(p.entry_fees if p.entry_fees is not None else 0.0)
                 fees[str(p.strategy_id)] = fees.get(str(p.strategy_id), 0.0) + f
+                key = (str(p.strategy_id), str(p.symbol).upper())
+                by_pos[key] = by_pos.get(key, 0.0) + f
         out["entry_fees"] = fees
+        out["fees_by_pos"] = by_pos
     except Exception as exc:  # noqa: BLE001 -- equity unknown: no new entries
         logger.warning("rule-arm sleeves: open entry fees unreadable (%s)", exc)
     for sid in held_sids:
@@ -795,12 +853,16 @@ def _control_mirrored(ctrl: Optional["_Sleeve"], ctrl_buys_today: Optional[Seque
     if ctrl is None or ctrl_buys_today is None or shadow_control is None:
         return None
     out: Set[str] = set()
+    # A position sleeve A holds from before the study start (an earlier arm's,
+    # being voided) represents nothing in the study, as the shadow ignores its
+    # old control legs (rule_shadow._control_open_symbols).
+    old = set(getattr(ctrl, "pre_start", None) or ())
     for p in ctrl.positions:
         sym = str(getattr(p, "symbol", "") or "").strip().upper()
         q = _float_or_nan(getattr(p, "qty", None))
         if not math.isfinite(q):
             return None
-        if sym and q > 0:
+        if sym and q > 0 and sym not in old:
             out.add(sym)
     out.update(str(sym).strip().upper() for sym, _ts in ctrl_buys_today if str(sym).strip())
     out.update(str(s).strip().upper() for s in shadow_control if str(s).strip())
@@ -832,6 +894,9 @@ def _shadow_control_open_at(shadow_store: Any, study: Any, cycle_start: datetime
     study's ``source_entry_ts`` is the ``decided_at`` of the cycle that opened
     the leg. Reads only those legs (``RuleShadowStore.legs_open_at``); raises
     when the ledger cannot be read (the caller fails closed)."""
+    from execution.rule_studies import study_rebased_at
+
+    cut = study_rebased_at(study)
     df = shadow_store.legs_open_at(str(study.study_id), str(study.control_arm), cycle_start,
                                    strict=True)
     out: Dict[str, Set[datetime]] = {}
@@ -841,15 +906,57 @@ def _shadow_control_open_at(shadow_store: Any, study: Any, cycle_start: datetime
         s = str(sym or "").strip().upper()
         if not s:
             continue
-        out.setdefault(s, set())
         t = _utc(ts)
+        if cut is not None and t is not None and t < cut:
+            # A control leg of the arms before a re-base represents nothing
+            # in the re-based study.
+            continue
+        out.setdefault(s, set())
         if t is not None:
             # A plain datetime (the frame's cells are pandas Timestamps).
             out[s].add(t.to_pydatetime() if hasattr(t, "to_pydatetime") else t)
     return out
 
 
-def _evaluated_decisions(path: Path) -> Optional[Dict[str, Set[datetime]]]:
+#: Block size of the capacity log's backward read.
+_TAIL_BLOCK = 64 * 1024
+_SESSION_KEY = '"session_date": "'
+
+
+def _lines_from_tail(path: Path, block: int = _TAIL_BLOCK) -> Iterable[str]:
+    """The lines of ``path``, last first, read in ``block``-byte chunks from
+    the end, so a reader that stops early never reads the whole file. Raises
+    on an I/O error. Lines are decoded as UTF-8 (a bad byte is replaced; such
+    a line fails its JSON parse and is counted unusable)."""
+    with open(path, "rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        pos = fh.tell()
+        rest = b""
+        while pos > 0:
+            step = min(block, pos)
+            pos -= step
+            fh.seek(pos)
+            chunk = fh.read(step) + rest
+            parts = chunk.split(b"\n")
+            rest = parts[0]  # possibly cut mid-line: completed by the next block
+            for raw in reversed(parts[1:]):
+                yield raw.decode("utf-8", errors="replace")
+        if rest:
+            yield rest.decode("utf-8", errors="replace")
+
+
+def _row_session(line: str) -> Optional[str]:
+    """The ``session_date`` of a capacity-log line without parsing it (every
+    row is written with ``sort_keys`` and the default separators), or None."""
+    i = line.find(_SESSION_KEY)
+    if i < 0:
+        return None
+    v = line[i + len(_SESSION_KEY):i + len(_SESSION_KEY) + 10]
+    return v if len(v) == 10 and v[4] == "-" and v[7] == "-" else None
+
+
+def _evaluated_decisions(path: Path, *, since_session: Any = None,
+                         wanted: Optional[Set[datetime]] = None) -> Optional[Dict[str, Set[datetime]]]:
     """``{strategy_id: {decided_at}}`` of the cycles in which each sleeve's
     entries evaluated the candidates: its ``cycle_ran`` rows in the capacity
     log with ``entry_reason`` None. The decision time is the row's
@@ -858,33 +965,58 @@ def _evaluated_decisions(path: Path) -> Optional[Dict[str, Set[datetime]]]:
     built with ``cycle_id = now.isoformat()``, ``decided_at = now``, when the
     daemon passes no cycle id). A row whose time cannot be parsed is skipped.
     {} when the log does not exist yet (nothing evaluated); None when it
-    cannot be read (the caller fails closed)."""
+    cannot be read (the caller fails closed).
+
+    Only the rows the caller can use are parsed. ``since_session`` (an ET
+    date or ISO string): the log is read from its end (it is appended in
+    time order) and the read stops at the first row of an earlier session,
+    so a cycle reads only the sessions its open control legs come from, not
+    26 weeks of rows. A line without ``"cycle_ran"`` is never parsed.
+    ``wanted``: only these decision times are kept (the open control legs'
+    ``source_entry_ts``). A row out of order (an earlier session after a
+    later one) can end the read early: its legs then count as not
+    represented, the stricter reading for the arms' caps. Synchronous: call
+    it through ``asyncio.to_thread``."""
     if not path.exists():
         return {}
+    floor = None
+    if since_session is not None:
+        floor = since_session.isoformat() if hasattr(since_session, "isoformat") else str(since_session)
+        floor = floor[:10]
+    want = None if wanted is None else {t for t in (_utc(w) for w in wanted) if t is not None}
+    out: Dict[str, Set[datetime]] = {}
+    bad = 0
     try:
-        text = path.read_text(encoding="utf-8")
+        lines: Iterable[str] = (_lines_from_tail(path) if floor is not None
+                                else path.read_text(encoding="utf-8").splitlines())
+        for line in lines:
+            if not line.strip():
+                continue
+            if floor is not None:
+                sess = _row_session(line)
+                if sess is not None and sess < floor:
+                    break
+            if CYCLE_RAN_REASON not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                bad += 1
+                continue
+            if not isinstance(row, Mapping) or row.get("reason") != CYCLE_RAN_REASON \
+                    or row.get("entry_reason") is not None:
+                continue
+            t = _utc(row.get("decided_at") or row.get("cycle_id"))
+            sid = row.get("strategy_id")
+            if t is None or not sid:
+                bad += 1
+                continue
+            if want is not None and t not in want:
+                continue
+            out.setdefault(str(sid), set()).add(t)
     except Exception as exc:  # noqa: BLE001
         logger.warning("rule-arm sleeves: capacity log unreadable (%s)", exc)
         return None
-    out: Dict[str, Set[datetime]] = {}
-    bad = 0
-    for line in text.splitlines():
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-        except ValueError:
-            bad += 1
-            continue
-        if not isinstance(row, Mapping) or row.get("reason") != CYCLE_RAN_REASON \
-                or row.get("entry_reason") is not None:
-            continue
-        t = _utc(row.get("decided_at") or row.get("cycle_id"))
-        sid = row.get("strategy_id")
-        if t is None or not sid:
-            bad += 1
-            continue
-        out.setdefault(str(sid), set()).add(t)
     if bad:
         logger.warning("rule-arm sleeves: %d capacity-log rows unusable for the evaluated-cycle "
                        "match (skipped: their shadow legs are not represented)", bad)
@@ -903,6 +1035,7 @@ def _main_post_start(study: Any, entry_candidates: Mapping[str, Any], main_open:
     pre-study: never in the result, so never subtracted from a non-control
     arm's seed. Read only; never raises (a failed lookup is unresolved)."""
     from execution.rule_shadow import _closed_entry_ts_this_session, _et_date
+    from execution.rule_studies import is_on_or_after_start
 
     if not main_open:
         return set()
@@ -927,7 +1060,7 @@ def _main_post_start(study: Any, entry_candidates: Mapping[str, Any], main_open:
             except Exception as exc:  # noqa: BLE001 -- unresolved: pre-study (stricter)
                 logger.warning("rule-arm sleeves: entry time of %s unresolved (%s)", sym, exc)
                 ts = None
-        if ts is not None and _et_date(ts) >= study.start_date:
+        if ts is not None and is_on_or_after_start(study, ts):
             out.add(sym)
     return out
 
@@ -945,39 +1078,83 @@ def _seed_reads(shadow: Callable[[], Any], study: Any, entry_candidates: Mapping
     return shadow_ctrl, post_start
 
 
-def _voided_session(sl: "_Sleeve", sym: str, entry_ts: Any) -> Optional[Any]:
-    """The ET entry session of a registered voided entry (study, arm, symbol,
-    session, and entered before the registry's cutoff), else None (also when
-    the entry time is unknown)."""
-    from execution.rule_arm_voids import is_voided_entry
+def _sleeve_start(sl: "_Sleeve") -> Optional[datetime]:
+    """The instant (aware UTC) the sleeve's study starts
+    (``rule_studies.study_starts_at``: its re-base instant, else midnight ET
+    of its start date), the same instant the shadow filters its legs by
+    (``entry_rule_arms.arm_states_from_legs``). None for a sleeve whose study
+    is not registered (exits only)."""
+    if getattr(sl.study, "start_date", None) is None:
+        return None
+    from execution.rule_studies import study_starts_at
+
+    return study_starts_at(sl.study)
+
+
+def _before(ts: Any, start: Optional[datetime]) -> bool:
+    """True when ``ts`` is a known instant before ``start``. An unknown time
+    is not "before": the item keeps counting (the stricter reading for caps,
+    the cooldown and holdings; the old behaviour)."""
+    if start is None:
+        return False
+    t = _utc(ts)
+    return t is not None and t < start
+
+
+def _void_info(sl: "_Sleeve", sym: str, entry_ts: Any) -> Optional[Tuple[Any, str]]:
+    """``(ET entry session, close reason)`` of a voided entry (a registered
+    void: study, arm, symbol, session, entered before the registry's cutoff;
+    or an entry before its study's re-base), else None (also when the entry
+    time is unknown). Computed once per held position per cycle."""
     from execution.rule_shadow import _et_date
 
     ts = _utc(entry_ts)
     if ts is None:
         return None
     session = _et_date(ts)
-    return session if is_voided_entry(sl.study_id, sl.arm, sym, session, entry_ts=ts) else None
+    reason = _void_reason(sl, sym, session, ts)
+    return (session, reason) if reason is not None else None
+
+
+def _void_reason(sl: "_Sleeve", sym: str, session: Any, ts: Any) -> Optional[str]:
+    """The close reason a voided entry is sold with, or None: a listed void
+    (``rule_arm_voids.VOIDED_SLEEVE_ENTRIES``) first, else an entry made before
+    its registered study's re-base (``RuleStudy.rebased_at``, S3 amendment 8:
+    any arm, any symbol)."""
+    from execution.rule_arm_voids import (
+        VOIDED_CLOSE_REASON, VOIDED_REBASE_CLOSE_REASON, is_rebase_voided, is_voided_entry,
+    )
+    from execution.rule_studies import get_study, study_rebased_at
+
+    if is_voided_entry(sl.study_id, sl.arm, sym, session, entry_ts=ts):
+        return VOIDED_CLOSE_REASON
+    study = get_study(sl.study_id)
+    if study is not None and ts is not None and is_rebase_voided(study_rebased_at(study), session, entry_ts=ts):
+        return VOIDED_REBASE_CLOSE_REASON
+    return None
 
 
 def _void_exit_for(sl: "_Sleeve", pos: Any, row: Mapping[str, Any],
-                   entry_ts: Any) -> Optional[Dict[str, Any]]:
-    """The full sell of a registered voided entry
-    (``execution.rule_arm_voids.VOIDED_SLEEVE_ENTRIES``), whatever its P&L;
-    None when the position is not voided or its entry time is unknown."""
-    from execution.rule_arm_voids import VOIDED_CLOSE_REASON
+                   void: Optional[Tuple[Any, str]]) -> Optional[Dict[str, Any]]:
+    """The full sell of a voided entry (``void``: :func:`_void_info`'s
+    ``(session, close reason)``), whatever its P&L; None when the position is
+    not voided (``void`` None)."""
+    from execution.rule_arm_voids import VOIDED_REBASE_CLOSE_REASON
     from execution.trade_context import CONTEXT_SCHEMA_VERSION
 
-    session = _voided_session(sl, str(pos.symbol).upper(), entry_ts)
-    if session is None:
+    if void is None:
         return None
+    session, reason = void
+    registry = ("execution.rule_studies.RuleStudy.rebased_at" if reason == VOIDED_REBASE_CLOSE_REASON
+                else "execution.rule_arm_voids.VOIDED_SLEEVE_ENTRIES")
     payload = {"exit_trigger": "voided_entry", "entry_session": session.isoformat(),
                "held_qty": _json_num(_float_or_nan(getattr(pos, "qty", None))),
                "price_at_decision": _positive_finite(row.get("Price")),
-               "registry": "execution.rule_arm_voids.VOIDED_SLEEVE_ENTRIES"}
+               "registry": registry}
     ctx = {"kind": "exit", "context_schema_version": CONTEXT_SCHEMA_VERSION,
-           "close_reason": VOIDED_CLOSE_REASON,
+           "close_reason": reason,
            "exit_context_json": json.dumps(payload, allow_nan=False, default=str)}
-    return {"close_reason": VOIDED_CLOSE_REASON,
+    return {"close_reason": reason,
             "detail": f"voided entry of ET session {session.isoformat()} (registered, outcome-blind)",
             "decision_context": ctx}
 
@@ -1023,9 +1200,14 @@ def _exit_for(pos: Any, row: Mapping[str, Any], multiple: Optional[float],
 
 def _entry_context(row: Mapping[str, Any], sleeve: _Sleeve, leg: Mapping[str, Any],
                    cand: Mapping[str, Any], *, weight: float, scale: float, quote: float,
-                   decided_at: datetime, macro_dto: Any) -> Dict[str, Any]:
+                   decided_at: datetime, macro_dto: Any,
+                   sleeve_cash: Optional[float] = None) -> Dict[str, Any]:
     """main_pipeline's entry context (``atr_at_entry`` for the stop anchor)
-    with the arm's provenance and decision added. Never raises."""
+    with the arm's provenance and decision added. ``sleeve_cash`` is the
+    fixed base the BUY was sized on (``RULE_ARM_SLEEVE_CASH`` at the time),
+    recorded as ``key_indicators_json["sleeve_cash"]`` so the sleeve read can
+    take the leg's weight as ``notional / sleeve_cash`` after the setting
+    changes. Never raises."""
     from execution.trade_context import build_entry_context
 
     ctx = build_entry_context(row, sizing_source=SIZING_SOURCE, effective_weight=weight * scale,
@@ -1035,6 +1217,8 @@ def _entry_context(row: Mapping[str, Any], sleeve: _Sleeve, leg: Mapping[str, An
         ind = json.loads(ctx.get("key_indicators_json") or "{}")
         if isinstance(ind, dict):
             ind["sector"] = leg.get("sector")
+            # The sizing base (a float, or None when not measured; never a guess).
+            ind["sleeve_cash"] = _positive_finite(sleeve_cash)
             ind["rule_arm"] = _json_safe({
                 "study_id": sleeve.study_id, "arm": sleeve.arm,
                 "strategy_id": sleeve.strategy_id, "weight": weight, "weight_scale": scale,
@@ -1067,8 +1251,12 @@ def _candidate_gate(study: Any, entry_candidates: Any, now: datetime
     decided = _utc(entry_candidates.get("decided_at"))
     if not isinstance(cands, (list, tuple)) or decided is None:
         return ENTRY_CANDIDATES_MALFORMED, None, []
+    from execution.rule_studies import is_on_or_after_start
+
     day = et_session_date(decided)
-    if day < study.start_date:
+    if not is_on_or_after_start(study, decided):
+        # Before the study's start instant (a re-base cutoff inside the start
+        # session included).
         return ENTRY_BEFORE_START, decided, list(cands)
     if day != et_session_date(now):
         return ENTRY_STALE, decided, list(cands)
@@ -1186,7 +1374,7 @@ async def run_rule_arm_sleeves(
         from execution.rule_studies import get_study, pause_reason
 
         active = entry_studies(studies)
-        sleeve_cash = float(getattr(settings, "RULE_ARM_SLEEVE_CASH", 5000.0))
+        sleeve_cash = float(getattr(settings, "RULE_ARM_SLEEVE_CASH", 45000.0))
         # Read at call time; no fallback value: a missing or unusable scale
         # opens nothing (weight_scale_unmeasured), never a guessed size.
         scale = _positive_finite(getattr(settings, "RULE_ARM_SLEEVE_WEIGHT_SCALE", None))
@@ -1266,33 +1454,54 @@ async def run_rule_arm_sleeves(
 
         day_start, day_end = et_day_bounds_utc(now)
         no_row_path = state_dir / NO_ROW_FILENAME
+        starts = {sid_: _sleeve_start(sleeves[sid_]) for sid_ in sids}
         try:
             state = await asyncio.to_thread(_read_cycle_state, store, sids, held_sids, day_start,
-                                            day_end, _cooldown_since(now), no_row_path)
+                                            day_end, _cooldown_since(now), no_row_path, starts)
         except Exception as exc:  # noqa: BLE001 -- exits still run; entries fail closed
             logger.warning("rule-arm sleeves: store state unreadable (%s); exits only this cycle "
                            "(stops on the current row ATR)", exc)
             state = {"stats": None, "buys_today": None, "cooldown": None, "entry_fees": None,
-                     "indicators": {}, "main_open_ts": None, "sleeve_open_ts": None,
-                     "no_row": None}
+                     "fees_by_pos": None, "indicators": {}, "main_open_ts": None,
+                     "sleeve_open_ts": None, "no_row": None}
         stats, fees = state["stats"], state["entry_fees"]
+        fees_by_pos = state.get("fees_by_pos")
+        sleeve_open_ts = state.get("sleeve_open_ts")
 
-        # Equity and gross per sleeve; all sleeves' combined gross.
+        # Equity and gross per sleeve; all sleeves' combined gross. A position
+        # entered before its study's start instant (an earlier arm's, being
+        # voided: S3 amendment 8) is in the account's gross (it is real) but
+        # not in the arm's equity or budget, as the shadow's arm state leaves
+        # such legs out; nor is the realized P&L of trades entered before it.
         total_gross = 0.0
         for sid in sids:
             sl = sleeves[sid]
-            unreal, gross = 0.0, 0.0
+            start = starts.get(sid)
+            unreal, gross, own_gross = 0.0, 0.0, 0.0
             for p in sl.positions:
                 mv, upl = _float_or_nan(getattr(p, "market_value", None)), \
                     _float_or_nan(getattr(p, "unrealized_pl", None))
-                unreal += upl
                 gross += abs(mv)
+                sym_ = str(getattr(p, "symbol", "") or "").upper()
+                if _before((sleeve_open_ts or {}).get((sid, sym_)), start):
+                    sl.pre_start.add(sym_)
+                    continue
+                unreal += upl
+                own_gross += abs(mv)
                 if bool(getattr(p, "mark_is_estimated", False)):
                     sl.mark_estimated = True
-            sl.unrealized, sl.gross = unreal, gross
+            sl.unrealized, sl.gross, sl.study_gross = unreal, gross, own_gross
             sl.realized = (_float_or_nan((stats.get(sid) or {}).get("realized_pnl") or 0.0)
                            if stats is not None else nan)
-            sl.fees = _float_or_nan(fees.get(sid, 0.0)) if fees is not None else nan
+            if fees is None:
+                sl.fees = nan
+            elif not sl.pre_start:
+                sl.fees = _float_or_nan(fees.get(sid, 0.0))
+            elif fees_by_pos is None:
+                sl.fees = nan
+            else:
+                sl.fees = sum(_float_or_nan(f) for (s_, sym_), f in fees_by_pos.items()
+                              if s_ == sid and sym_ not in sl.pre_start)
             sl.equity = sleeve_equity(sleeve_cash, sl.realized, sl.unrealized) - sl.fees
             total_gross += gross
         report.gross = _json_num(total_gross)
@@ -1304,7 +1513,6 @@ async def run_rule_arm_sleeves(
         no_row_old = state["no_row"] or {}
         no_row_new: Dict[str, Dict[str, List[str]]] = {}
         sells: Dict[str, List[Dict[str, Any]]] = {}
-        sleeve_open_ts = state.get("sleeve_open_ts")
         if sleeve_open_ts is None:
             logger.warning("rule-arm sleeves: sleeve entry times unreadable; no voided entry is "
                            "sold this cycle")
@@ -1316,6 +1524,12 @@ async def run_rule_arm_sleeves(
                 row = exit_rows.get(sym)
                 # Unknown (unreadable) entry time -> not voided this cycle.
                 open_ts = (sleeve_open_ts or {}).get((sid, sym))
+                # Whether (and why) the entry is voided: once per position.
+                void, void_err = None, None
+                try:
+                    void = _void_info(sl, sym, open_ts)
+                except Exception as exc:  # noqa: BLE001 -- falls through to the normal exits
+                    void_err = exc
                 if row is None:
                     sl.held_no_row.append(sym)
                     sl.hold(HOLD_NO_ROW)
@@ -1326,18 +1540,17 @@ async def run_rule_arm_sleeves(
                         logger.warning("rule-arm sleeves %s: %s has had no row for %d ET sessions "
                                        "(row_lost); still held, never sold on a missing row",
                                        sid, sym, len(days))
-                    try:
-                        if _voided_session(sl, sym, open_ts) is not None:
-                            logger.warning("rule-arm sleeves %s: voided entry %s has no row this "
-                                           "cycle; held until a row exists, then sold", sid, sym)
-                    except Exception:  # noqa: BLE001 -- a log line only
-                        pass
+                    if void is not None:
+                        logger.warning("rule-arm sleeves %s: voided entry %s has no row this "
+                                       "cycle; held until a row exists, then sold", sid, sym)
                     continue
                 # A registered voided entry is sold whatever its P&L. Its own
                 # try: a failed check falls through to the normal exits.
                 ex, why = None, ""
                 try:
-                    ex = _void_exit_for(sl, p, row, open_ts)
+                    if void_err is not None:
+                        raise void_err
+                    ex = _void_exit_for(sl, p, row, void)
                     why = "voided"
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("rule-arm sleeves %s %s: void check failed (%s); normal exits "
@@ -1361,6 +1574,7 @@ async def run_rule_arm_sleeves(
                     "symbol": sym, "qty": qty, "close_reason": ex["close_reason"],
                     "price": _positive_finite(row.get("Price")),
                     "mark": abs(mv) / qty if qty else nan,
+                    "pre_start": sym in sl.pre_start,
                     "decision_context": ex["decision_context"]})
 
         # The no-row state depends only on the exit decisions above: written
@@ -1396,7 +1610,10 @@ async def run_rule_arm_sleeves(
             logger.warning("rule-arm sleeves: forward-test short reserve unreadable (%s); exits only", exc)
         reserve_cash = MAIN_PIPELINE_CASH_RESERVE_FRACTION * acct_equity
         gross_now = total_gross
-        budget: Dict[str, float] = {sid: sleeves[sid].equity - sleeves[sid].gross for sid in sids}
+        budget: Dict[str, float] = {sid: sleeves[sid].equity - sleeves[sid].study_gross for sid in sids}
+        # (sleeve id, SYMBOL) sold in full this cycle (a pre-start position
+        # gone: its symbol may be bought again as a new entry).
+        closed_now: Set[Tuple[str, str]] = set()
 
         from execution.broker_base import OrderIntent, OrderPriority, OrderSide, OrderType
         from execution.kill_switch import KillSwitchActiveError
@@ -1529,9 +1746,14 @@ async def run_rule_arm_sleeves(
                             and filled > 0 and math.isfinite(fpx):
                         credit = filled * fpx * (1.0 - SHORT_COLLATERAL_CUSHION)
                         cash_now += credit
-                        budget[sid] += credit
+                        if not o["pre_start"]:
+                            # An earlier arm's position was never in the arm's
+                            # budget: its proceeds are not the arm's either.
+                            budget[sid] += credit
                         if math.isfinite(o["mark"]):
                             gross_now -= filled * o["mark"]
+                        if filled >= o["qty"] * (1.0 - 1e-9):
+                            closed_now.add((sid, o["symbol"]))
                 except _Deferred:
                     _note(sl, base, "deferred", _DEFERRED_MSG)
                 except KillSwitchActiveError as exc:
@@ -1593,13 +1815,17 @@ async def run_rule_arm_sleeves(
                 shadow_holder["store"] = RuleShadowStore(readonly=True)
             return shadow_holder["store"]
 
-        # The sleeves' evaluated cycles (capacity log), read at most once per run.
-        ev_holder: Dict[str, Any] = {}
+        def _evaluated(shadow_ctrl_: Mapping[str, Set[datetime]]) -> Optional[Dict[str, Set[datetime]]]:
+            """The evaluated cycles (capacity log) for these open control
+            legs only: the sessions they were opened in onward, their
+            decision times (off the event loop: called through to_thread)."""
+            from execution.rule_shadow import _et_date
 
-        def _evaluated() -> Optional[Dict[str, Set[datetime]]]:
-            if "v" not in ev_holder:
-                ev_holder["v"] = _evaluated_decisions(state_dir / CAPACITY_FILENAME)
-            return ev_holder["v"]
+            wanted = {t for tss in shadow_ctrl_.values() for t in tss}
+            if not wanted:
+                return {}
+            return _evaluated_decisions(state_dir / CAPACITY_FILENAME,
+                                        since_session=min(_et_date(t) for t in wanted), wanted=wanted)
         blocked = (ENTRY_DISABLED if not entries_enabled
                    else ENTRY_ACCOUNT_UNAVAILABLE if account_error is not None else None)
         if not entries_enabled:
@@ -1642,12 +1868,25 @@ async def run_rule_arm_sleeves(
                 continue
             main_open, source = _main_open_at_start(entry_candidates, state["main_open_ts"], decided)
             info["main_open_source"] = source
+            from execution.rule_studies import study_starts_at
+
+            # The study's start instant: a re-base cutoff can fall inside this
+            # session, and everything before it belongs to the earlier arms.
+            st_start = study_starts_at(st)
             main_buys = None if state["buys_today"] is None else \
                 state["buys_today"].get(PIPELINE_STRATEGY_ID, [])
+            # Live's BUYs earlier this session, from the study start on: a buy
+            # before the start instant (a re-base cutoff mid-session) is a
+            # pre-study entry, as the shadow classifies it
+            # (rule_shadow._pre_study_open_symbols): it seeds the sector caps
+            # while held (main_open) but uses no arm's daily slot.
             exog_today = None if main_buys is None else {
-                sym for sym, ts in main_buys if (_utc(ts) is not None and _utc(ts) < decided)}
+                sym for sym, ts in main_buys
+                if (_utc(ts) is not None and st_start <= _utc(ts) < decided)}
             ctrl_sid = rule_arm_id(st.study_id, st.control_arm)
-            ctrl_buys = None if state["buys_today"] is None else state["buys_today"].get(ctrl_sid, [])
+            ctrl_buys = None if state["buys_today"] is None else [
+                (sym, ts) for sym, ts in state["buys_today"].get(ctrl_sid, [])
+                if not _before(ts, st_start)]
             try:
                 shadow_ctrl, post_start = await asyncio.to_thread(
                     _seed_reads, _shadow, st, entry_candidates, main_open,
@@ -1668,7 +1907,7 @@ async def run_rule_arm_sleeves(
             ev_by_sid = None
             if shadow_ctrl:
                 try:
-                    ev_by_sid = await asyncio.to_thread(_evaluated)
+                    ev_by_sid = await asyncio.to_thread(_evaluated, shadow_ctrl)
                 except Exception as exc:  # noqa: BLE001 -- unknown: fail closed
                     logger.warning("rule-arm sleeves: capacity log unreadable (%s)", exc)
                     ev_by_sid = None
@@ -1709,8 +1948,15 @@ async def run_rule_arm_sleeves(
                 sl.entries_allowed = True
                 prof = st.entry_profiles.get(sl.arm)
                 ctrl = st.entry_profiles.get(st.control_arm)
-                own_buys = None if state["buys_today"] is None else state["buys_today"].get(sid, [])
-                cooled = None if state["cooldown"] is None else state["cooldown"].get(sid, set())
+                # The arm's own state from its study start on, as the shadow's
+                # arm state (arm_states_from_legs): BUYs, stop-outs and
+                # holdings of entries made before it are an earlier arm's.
+                sl_start = starts.get(sid)
+                own_buys = None if state["buys_today"] is None else [
+                    (sym, ts) for sym, ts in state["buys_today"].get(sid, [])
+                    if not _before(ts, sl_start)]
+                cooled = None if state["cooldown"] is None else {
+                    sym for sym, ets in state["cooldown"].get(sid, []) if not _before(ets, sl_start)}
                 daily_on = bool(prof is not None and prof.max_new_entries_per_day)
                 sector_on = bool(prof is not None and prof.max_positions_per_sector)
                 # The control arm (A) is seeded with main_pipeline's whole book
@@ -1734,15 +1980,21 @@ async def run_rule_arm_sleeves(
                                    else mirrored & set(inp["post_start"]))
                     pre_open = (None if inp["main_open"] is None or represented is None
                                 else set(inp["main_open"]) - represented)
-                    # Live's BUYs today are post-start (the candidate gate holds
-                    # the decision on/after the study start).
+                    # exog_today holds only live's BUYs from the study start on
+                    # (a re-base instant can split the session: earlier BUYs
+                    # are pre-study and were left out above).
                     exog = (None if inp["exog_today"] is None or mirrored is None
                             else set(inp["exog_today"]) - mirrored)
                 # Unknown inputs an arm's rules need -> that arm opens nothing.
                 state_ok = (cooled is not None
                             and not (daily_on and (own_buys is None or exog is None))
                             and not (sector_on and pre_open is None))
-                open_syms = {str(p.symbol).upper() for p in sl.held_longs()}
+                held_now = {str(p.symbol).upper() for p in sl.held_longs()}
+                # A position from before the study start is no arm state (not
+                # held for already_open, not in the sector cap), but while it
+                # is still held a buy of the same name would average into it.
+                open_syms = held_now - sl.pre_start
+                old_held = {s_ for s_ in held_now & sl.pre_start if (sid, s_) not in closed_now}
                 today_syms = {sym for sym, _ts in (own_buys or [])}
                 entries_today = len(own_buys or [])
                 inds = state["indicators"].get(sid) or {}
@@ -1826,6 +2078,9 @@ async def run_rule_arm_sleeves(
                         leg = legs[0]
                         sym = leg["symbol"]
                         _fix(plan, sym)
+                        if sym in old_held:
+                            dropped[sym] = SKIP_PRE_START_HELD
+                            continue
                         weight = _positive_finite(leg.get("weight"))
                         if weight is None:
                             dropped[sym] = SKIP_WEIGHT_UNMEASURED
@@ -1863,7 +2118,8 @@ async def run_rule_arm_sleeves(
                             continue
                         row = rows.get(sym) or {}
                         ctx = _entry_context(row, sl, leg, by_sym.get(sym, {}), weight=weight, scale=scale,
-                                             quote=quote, decided_at=decided, macro_dto=macro_dto)
+                                             quote=quote, decided_at=decided, macro_dto=macro_dto,
+                                             sleeve_cash=sleeve_cash)
                         base = {"symbol": sym, "side": "buy", "qty": qty, "weight": weight, "quote": quote}
                         try:
                             res = await _send(sl, sym, "buy", qty, quote, ctx)

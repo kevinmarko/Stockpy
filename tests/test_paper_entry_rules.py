@@ -56,6 +56,16 @@ def _flags(monkeypatch, *, entries=0, sector=0, atr=0.0, queue=False, cooldown=0
     monkeypatch.setattr(s, "EXECUTION_QUEUE_LEAK_RATE_PER_SEC", -1, raising=False)
 
 
+def _no_observed_blackout(monkeypatch):
+    """No rule-study arm observes the earnings blackout (S3 arm H does, in the
+    registry): pins these tests to live's own rules, so "the earnings store is
+    never read while the blackout is off" still means what it says.
+    tests/test_s3_arm_h_earnings_blackout.py covers the observed path."""
+    import execution.rule_studies as rs
+
+    monkeypatch.setattr(rs, "earnings_observation_days", lambda studies=None: 0)
+
+
 def _entries_today(monkeypatch, value):
     import data.paper_account_store as pas
 
@@ -190,6 +200,7 @@ def test_defaults_submit_exactly_the_old_order_list(monkeypatch, queue):
 
 def test_defaults_never_read_the_ledger_for_entry_rules(monkeypatch):
     _flags(monkeypatch)
+    _no_observed_blackout(monkeypatch)
     _entries_today(monkeypatch, RuntimeError("must not be called"))
     _entry_indicators(monkeypatch, RuntimeError("must not be called"))
     broker, tel = _stack(monkeypatch, positions=_golden_positions())
@@ -744,8 +755,9 @@ def test_new_settings_default_on_and_need_typed_confirmation():
     from settings_keysets import DANGEROUS_KEYS
     from shared.env_io import ALLOWED_KEYS
     fields = Settings.model_fields
-    assert fields["PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY"].default == 3
-    assert fields["PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR"].default == 2
+    # Entry caps ship off since 2026-11-25 (operator: no caps; S3 amendment 8).
+    assert fields["PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY"].default == 0
+    assert fields["PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR"].default == 0
     assert fields["PAPER_PIPELINE_ATR_STOP_MULTIPLE"].default == 2.5
     for key in ("PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR",
                 "PAPER_PIPELINE_ATR_STOP_MULTIPLE"):
@@ -930,12 +942,12 @@ def test_symbols_closed_with_reason_since_reads_only_matching_stops(tmp_path):
     assert got == set(["A"])
 
 
-def test_cooldown_default_is_five_and_is_registered():
+def test_cooldown_default_is_off_and_is_registered():
     from settings import Settings
     from settings_keysets import DANGEROUS_KEYS
     from shared.env_io import ALLOWED_KEYS
     key = "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS"
-    assert Settings.model_fields[key].default == 5
+    assert Settings.model_fields[key].default == 0  # off since 2026-11-25 (S3 amendment 8)
     assert key in DANGEROUS_KEYS
     assert key in ALLOWED_KEYS
 
@@ -1038,6 +1050,7 @@ def test_new_filters_off_submit_exactly_the_old_order_list(monkeypatch, queue):
     _flags(monkeypatch, queue=queue)
     _filters(monkeypatch, blackout=0, runup=0.0)
     _probe_on(monkeypatch)
+    _no_observed_blackout(monkeypatch)
     import data.historical_store as hs
 
     def _must_not_read(*_a, **_k):
@@ -1076,8 +1089,8 @@ def test_filter_settings_default_on_bounded_and_need_typed_confirmation():
     from settings_keysets import DANGEROUS_KEYS, SAFETY_CRITICAL_KEY_REASONS
     from shared.env_io import ALLOWED_KEYS
     fields = Settings.model_fields
-    assert fields["PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS"].default == 5
-    assert fields["PAPER_PIPELINE_MAX_RUNUP_20D"].default == 0.10
+    assert fields["PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS"].default == 0  # off since 2026-11-25 (S3 amendment 8)
+    assert fields["PAPER_PIPELINE_MAX_RUNUP_20D"].default == 0.0  # off since 2026-11-25 (S3 amendment 8)
     for key in ("PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", "PAPER_PIPELINE_MAX_RUNUP_20D"):
         assert key in DANGEROUS_KEYS
         assert SAFETY_CRITICAL_KEY_REASONS[key]
@@ -1270,6 +1283,7 @@ def test_earnings_store_read_only_for_buy_candidates(monkeypatch):
 def test_earnings_store_not_read_when_only_the_runup_filter_is_on(monkeypatch):
     _flags(monkeypatch)
     _filters(monkeypatch, runup=0.10)
+    _no_observed_blackout(monkeypatch)
     _earnings(monkeypatch, AssertionError("must not be read"))
     broker, tel = _stack(monkeypatch)
     _run(pd.DataFrame([_row("OK", "BUY", 0.05, 10.0, ROC_20=0.05)]))
