@@ -45,7 +45,17 @@ KillSignal=SIGTERM
 # Security hardening
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=/opt/investyo
+# LOCAL_DATA_ROOT (settings.py, default ~/.stockpy_local) holds the SQLite DB,
+# OUTPUT_DIR, models, caches and logs -- for the service user that is
+# /home/investyo/.stockpy_local (deploy/setup_*.sh: `useradd --create-home`,
+# and they create this folder). ProtectSystem=strict makes EVERYTHING outside
+# ReadWritePaths read-only, /home included, so with only /opt/investyo listed
+# the service could not write its own DB or output (and cron, which runs
+# unsandboxed as the same user, wrote to the same default path the units
+# could not). Listing it keeps the units, cron and `sudo -u investyo ...` on
+# one LOCAL_DATA_ROOT. The leading `-` keeps a missing folder from failing
+# the unit at start; set LOCAL_DATA_ROOT in .env AND here if you move it.
+ReadWritePaths=/opt/investyo -/home/investyo/.stockpy_local
 PrivateTmp=true
 
 # Logging

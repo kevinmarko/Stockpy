@@ -18,11 +18,13 @@
 # (agentic-discovery) the same way -- see
 # docs/known_issues/skill_directory_manual_copy_drift.md for the full
 # incident writeup. MIRRORED_SKILL_NAMES only covers the two skills
-# confirmed to have no deliberate per-platform porting preamble; keep it in
-# sync with tests/test_skill_directory_parity.py::EXACT_MIRROR_SKILLS, which
-# is the test-level enforcement backstop for any edit this hook doesn't see
-# (e.g. one made outside Claude Code's own Edit/Write tools, or from
-# Antigravity -- see .agents/hooks/sync_agent_docs.sh for that side).
+# confirmed to have no deliberate per-platform porting preamble.
+# tests/test_skill_directory_parity.py is the test-level backstop for any
+# edit this hook doesn't see (e.g. one made outside Claude Code's own
+# Edit/Write tools, or from Antigravity -- see .agents/hooks/sync_agent_docs.sh
+# for that side): it checks EVERY skill present in both trees (after
+# stripping the .agents/ port header), so it no longer has a name list to
+# keep in sync with this one (its old EXACT_MIRROR_SKILLS is gone).
 #
 # WHY A PLAIN FILESYSTEM `cp` AND NOT THE EDIT/WRITE TOOL: writing the
 # destination via the Edit/Write tool would itself fire this same PostToolUse
@@ -30,15 +32,20 @@
 # bypasses the tool layer entirely so there's nothing to re-trigger.
 set -uo pipefail
 
-# Keep this in sync with tests/test_skill_directory_parity.py::EXACT_MIRROR_SKILLS.
+# Exact byte-for-byte mirrors only (no .agents/ port header), so a plain cp is right.
 MIRRORED_SKILL_NAMES=(
   "stockpy-master-prompt"
   "stockpy-quant-integrity"
 )
 
 input=""
+first_line=""
 if [ ! -t 0 ]; then
-  if IFS= read -r -t 1 first_line; then
+  # `read` returns non-zero at EOF when the JSON has no trailing newline but still fills the variable,
+  # so test the variable, not read's status (as verify_targeted_tests.sh does). Testing the status
+  # left `input` empty for newline-less JSON, i.e. this hook silently allowed.
+  IFS= read -r -t 1 first_line || true
+  if [ -n "$first_line" ]; then
     input="$(printf '%s\n' "$first_line"; cat)"
   fi
 fi

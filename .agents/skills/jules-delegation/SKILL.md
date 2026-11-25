@@ -138,6 +138,7 @@ specific reason to want the fire-and-forget behavior Jules provides.
 
 ## See also
 
-`docs/JULES_INTEGRATION.md` for the full setup/safety writeup (the file may
-not exist yet in every worktree depending on build timing, but it is the
-authoritative reference once merged).
+`docs/JULES_INTEGRATION.md` for the full setup/safety writeup (the authoritative
+reference). Note a second dispatch within `JULES_DISPATCH_COOLDOWN_SECONDS`
+(default 60s) of the last one is refused with `JulesDispatchCooldownActive`; that
+is a loop breaker, not a reason to retry or raise the setting.
