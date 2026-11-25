@@ -261,3 +261,214 @@ def test_run_pre_compute_fails_open_when_settings_unreadable(monkeypatch):
     assert reg_mod._operator_disabled_modules() == frozenset()
     registry.run_pre_compute(pd.DataFrame({"Symbol": ["X"]}), None)
     assert calls == ["alpha", "beta"]
+
+
+# ---------------------------------------------------------------------------
+# Per-module isolation (backlog B1 / signals sweep P1,
+# docs/known_issues/signal_registry_module_exception_aborts_cycle_2026_11.md):
+# one module raising in pre_compute / compute / compute_vectorized must not
+# abort the other modules, and its own output must be absent (never 0.0).
+# ---------------------------------------------------------------------------
+
+
+def _iso_context():
+    bar = MarketBarDTO(datetime(2026, 11, 25), "MOCK", 10.0, 10.0, 10.0, 10.0, 100)
+    return SignalContext(
+        bar=bar,
+        fundamentals=FundamentalDataDTO.unavailable("MOCK"),
+        macro=MacroEconomicDTO(0.1, 2.0, 1.0, 4.0),
+    )
+
+
+class _RankWriter(SignalModule):
+    """Cross-sectional fake: pre_compute fills xsec_percentile_ranks, compute
+    reads its ticker's rank (score = 2*rank - 1)."""
+
+    name = "rank_writer"
+    required_features = ["f"]
+
+    def pre_compute(self, universe_df, context):
+        for i, sym in enumerate(universe_df["Symbol"]):
+            context.xsec_percentile_ranks[sym] = (i + 1) / (len(universe_df) + 1)
+
+    def compute(self, row, context):
+        rank = context.xsec_percentile_ranks.get(row["Symbol"])
+        return SignalOutput(score=2.0 * rank - 1.0, confidence=1.0, explanation="rank")
+
+
+class _PlainA(SignalModule):
+    name = "plain_a"
+    required_features = ["f"]
+
+    def compute(self, row, context):
+        return SignalOutput(score=float(row["f"]) * 0.37, confidence=1.0, explanation="a")
+
+
+class _PlainB(SignalModule):
+    name = "plain_b"
+    required_features = ["f"]
+
+    def compute(self, row, context):
+        return SignalOutput(score=-float(row["f"]) * 0.11 + 0.05, confidence=1.0, explanation="b")
+
+
+class _RaisesInPreCompute(SignalModule):
+    """Writes PART of a context field, then raises (the half-written dict must
+    not survive), and its compute() would emit a fabricated 0.0."""
+
+    name = "raises_pre"
+    required_features = ["f"]
+
+    def pre_compute(self, universe_df, context):
+        context.multifactor_scores["PARTIAL"] = {"Multifactor_Composite": 0.0}
+        raise ValueError("boom in pre_compute")
+
+    def compute(self, row, context):
+        return SignalOutput(score=0.0, confidence=0.0, explanation="placeholder")
+
+
+class _RaisesInCompute(SignalModule):
+    name = "raises_compute"
+    required_features = ["f"]
+
+    def compute(self, row, context):
+        raise RuntimeError("boom in compute")
+
+
+class _RaisesInVectorized(SignalModule):
+    name = "raises_vectorized"
+    required_features = ["f"]
+
+    def compute(self, row, context):
+        return SignalOutput(score=0.5, confidence=1.0, explanation="row path ok")
+
+    def compute_vectorized(self, df, context):
+        raise RuntimeError("boom in compute_vectorized")
+
+
+def _iso_universe():
+    return pd.DataFrame(
+        {"Symbol": ["AAA", "BBB", "CCC"], "f": [0.3, -0.7, 1.1]},
+        index=["AAA", "BBB", "CCC"],
+    )
+
+
+def _iso_registry(*extra, before=True):
+    """Healthy modules with the failing one(s) registered FIRST (before=True)
+    so a non-isolated loop would never reach the healthy ones."""
+    registry = SignalRegistry()
+    healthy = [_RankWriter(), _PlainA(), _PlainB()]
+    for m in (list(extra) + healthy) if before else (healthy + list(extra)):
+        registry.register(m)
+    return registry
+
+
+_ISO_WEIGHTS = {"rank_writer": 7.0, "plain_a": 11.0, "plain_b": 5.0,
+                "raises_pre": 9.0, "raises_compute": 9.0, "raises_vectorized": 9.0}
+
+
+def test_pre_compute_exception_is_isolated_and_context_left_absent(monkeypatch, caplog):
+    from settings import settings
+
+    monkeypatch.setattr(settings, "DISABLED_SIGNAL_MODULES", [])
+    registry = _iso_registry(_RaisesInPreCompute())
+    ctx = _iso_context()
+    with caplog.at_level("WARNING", logger="signals.registry"):
+        registry.run_pre_compute(_iso_universe(), ctx)  # must not raise
+
+    # The later cross-sectional module still ran.
+    assert set(ctx.xsec_percentile_ranks) == {"AAA", "BBB", "CCC"}
+    # The failing module's half-written field was rolled back to empty.
+    assert ctx.multifactor_scores == {}
+    assert registry.last_pre_compute_failed == frozenset({"raises_pre"})
+    # Its outputs are placeholders this cycle: the score panel must skip it.
+    assert "raises_pre" in registry.last_pre_compute_skipped
+    assert any("raises_pre" in r.getMessage() and "boom in pre_compute" in r.getMessage()
+               for r in caplog.records if r.levelname == "WARNING")
+
+    # Absent (not 0.0) from both compute paths; the others are present.
+    row = _iso_universe().loc["AAA"]
+    outs = registry.compute_all(row, ctx)
+    assert "raises_pre" not in outs
+    assert set(outs) == {"rank_writer", "plain_a", "plain_b"}
+    vec = registry.compute_all_vectorized(_iso_universe(), ctx)
+    assert "raises_pre" not in vec
+    assert set(vec) == {"rank_writer", "plain_a", "plain_b"}
+
+
+def test_pre_compute_failure_resets_on_next_clean_run(monkeypatch):
+    from settings import settings
+
+    monkeypatch.setattr(settings, "DISABLED_SIGNAL_MODULES", [])
+    failing = _RaisesInPreCompute()
+    registry = _iso_registry(failing)
+    registry.run_pre_compute(_iso_universe(), _iso_context())
+    assert registry.last_pre_compute_failed == frozenset({"raises_pre"})
+
+    monkeypatch.setattr(failing, "pre_compute", lambda universe_df, context: None)
+    ctx = _iso_context()
+    registry.run_pre_compute(_iso_universe(), ctx)
+    assert registry.last_pre_compute_failed == frozenset()
+    assert registry.last_pre_compute_skipped == frozenset()
+    assert "raises_pre" in registry.compute_all(_iso_universe().loc["AAA"], ctx)
+
+
+def test_compute_exception_is_isolated_and_output_absent(caplog):
+    registry = _iso_registry(_RaisesInCompute())
+    ctx = _iso_context()
+    registry.run_pre_compute(_iso_universe(), ctx)
+    with caplog.at_level("WARNING", logger="signals.registry"):
+        outs = registry.compute_all(_iso_universe().loc["BBB"], ctx)
+    assert "raises_compute" not in outs
+    assert set(outs) == {"rank_writer", "plain_a", "plain_b"}
+    assert any("raises_compute" in r.getMessage() and "boom in compute" in r.getMessage()
+               for r in caplog.records if r.levelname == "WARNING")
+
+    # The default compute_vectorized calls compute() row by row: same isolation.
+    vec = registry.compute_all_vectorized(_iso_universe(), ctx)
+    assert "raises_compute" not in vec
+    assert set(vec) == {"rank_writer", "plain_a", "plain_b"}
+
+
+def test_compute_vectorized_exception_is_isolated_and_output_absent(caplog):
+    registry = _iso_registry(_RaisesInVectorized())
+    ctx = _iso_context()
+    registry.run_pre_compute(_iso_universe(), ctx)
+    with caplog.at_level("WARNING", logger="signals.registry"):
+        vec = registry.compute_all_vectorized(_iso_universe(), ctx)
+    assert "raises_vectorized" not in vec
+    assert set(vec) == {"rank_writer", "plain_a", "plain_b"}
+    assert any("raises_vectorized" in r.getMessage() for r in caplog.records
+               if r.levelname == "WARNING")
+
+
+@pytest.mark.parametrize("failing_cls", [_RaisesInPreCompute, _RaisesInCompute, _RaisesInVectorized])
+@pytest.mark.parametrize("before", [True, False])
+def test_survivor_scores_bit_identical_to_run_without_failing_module(monkeypatch, failing_cls, before):
+    """The aggregate score with a failing module isolated equals, bit for bit,
+    the score of a registry that never had that module (row and vectorized)."""
+    from settings import settings
+    from signals.aggregator import SignalAggregator
+
+    monkeypatch.setattr(settings, "DISABLED_SIGNAL_MODULES", [])
+
+    def _scores(registry):
+        ctx = _iso_context()
+        registry.run_pre_compute(_iso_universe(), ctx)
+        agg = SignalAggregator(registry, weights=dict(_ISO_WEIGHTS))
+        row_scores = {t: agg.aggregate(_iso_universe().loc[t], ctx)[0] for t in _iso_universe().index}
+        vec = agg.aggregate_vectorized(_iso_universe(), ctx)
+        vec_scores = {t: vec[t][0] for t in _iso_universe().index}
+        vec_outputs = {t: {n: o.score for n, o in vec[t][4].items()} for t in _iso_universe().index}
+        return row_scores, vec_scores, vec_outputs
+
+    baseline = _scores(_iso_registry())
+    with_failing = _scores(_iso_registry(failing_cls(), before=before))
+    if failing_cls is not _RaisesInVectorized:
+        # (_RaisesInVectorized's row-wise compute() works, so the row path
+        # rightly includes it; only its vectorized batch is isolated.)
+        assert with_failing[0] == baseline[0]
+    assert with_failing[1] == baseline[1]
+    assert with_failing[2] == baseline[2]
+    for t in _iso_universe().index:
+        assert failing_cls.name not in with_failing[2][t]
