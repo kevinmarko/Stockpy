@@ -1726,6 +1726,30 @@ def _stub_paper_marking_network_in_tests(request: pytest.FixtureRequest, monkeyp
     monkeypatch.setattr(_pas, "_fetch_option_chain", lambda underlying, expiration: None)
 
 
+@pytest.fixture(autouse=True)
+def _stub_paper_liquidity_network_in_tests(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep ``FMPPaperBroker``'s liquidity lookup network-free in tests.
+
+    Every equity paper fill asks ``execution/paper_liquidity.py`` for ADV,
+    daily volatility and (when the quote has none) the market cap, through two
+    live seams -- ``_fetch_daily_bars`` (CompositeProvider daily bars) and
+    ``_fetch_profile`` (FMP ``/profile``). Default stub: no data, so ADV,
+    volatility and the profile cap are unknown (no participation cap from ADV,
+    no impact term, an unknown cap priced at the mid tier) -- a test that needs
+    liquidity patches the seams itself. Tests of the real seams opt out with
+    ``@pytest.mark.real_paper_liquidity``. The cache is cleared either way.
+    """
+    try:
+        import execution.paper_liquidity as _pl
+    except Exception:
+        return
+    _pl.reset_cache()
+    if request.node.get_closest_marker("real_paper_liquidity") is not None:
+        return
+    monkeypatch.setattr(_pl, "_fetch_daily_bars", lambda symbol: None)
+    monkeypatch.setattr(_pl, "_fetch_profile", lambda symbol: None)
+
+
 def pytest_configure(config: pytest.Config) -> None:
     """Install the offline network guard once per process (controller and every
     xdist worker), before collection, so a collection-time import and a module-

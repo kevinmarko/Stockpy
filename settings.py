@@ -832,6 +832,46 @@ class Settings(BaseSettings):
             "stale FMP quote. Paper ledger only."
         ),
     )
+    # Volume-aware paper fills (2026-11-25, .claude/paper_volume_aware_fills_implementation_plan.md;
+    # audit P3/P4). Paper ledger only: the Robinhood queue never reads these.
+    PAPER_FILL_MAX_ADV_PARTICIPATION: float = Field(
+        default=0.05,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Regular-hours paper fills: the paper account fills at most this fraction of the "
+            "symbol's average daily volume (ADV, shares; from daily bars, else the FMP profile) "
+            "per ET day, counting every strategy's fills in the symbol that day. An order above "
+            "what is left is partially filled up to it (status partially_filled, remainder "
+            "cancelled); nothing left rejects it. ADV unknown = no cap (logged reason in the "
+            "order's fill_context). 0 disables the cap. Paper ledger only."
+        ),
+    )
+    PAPER_EXT_MAX_ADV_PARTICIPATION: float = Field(
+        default=0.005,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Extended-hours (pre/post) paper fills: at most this fraction of ADV per ET day "
+            "(minus the symbol's fills already today); the excess "
+            "is cancelled (partial fill). The displayed touch size is reported in the order's "
+            "fill_context (qty_over_touch_size) but not enforced, because FMP does not document "
+            "whether aftermarket sizes are shares or round lots. 0 disables the cap. "
+            "Paper ledger only."
+        ),
+    )
+    PAPER_FILL_MARKET_IMPACT_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Regular-hours paper fills add a square-root market-impact cost, "
+            "1.0 x daily volatility x sqrt(order shares / ADV) of the trade value "
+            "(execution/cost_model.py::TieredCostModel.IMPACT_Y, literature value). Unknown "
+            "ADV or volatility = no impact term, with the reason logged. Also: an unknown "
+            "market cap is looked up in the FMP profile and, if still unknown, priced at the "
+            "mid_cap tier instead of large_cap. False = the pre-2026-11-25 paper cost (backtest "
+            "callers of TieredCostModel are unaffected either way). Paper ledger only."
+        ),
+    )
     # 2026-11-25 (branch paper-stale-exit-bid-ask): a thin name's FMP /quote can
     # stay frozen for hours while its bid/ask keeps updating (sell CRAC rejected
     # 8 times on quotes 3.7-5.2 h old, 2026-11-21..25). Paper behavior, so it

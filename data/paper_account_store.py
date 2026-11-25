@@ -30,6 +30,15 @@ logger = logging.getLogger(__name__)
 # (e.g. 1e-13 rather than exactly 0.0) -- see CLAUDE.md's "Degenerate-std
 # guard convention": never compare a computed float to 0 with ==.
 _QTY_EPSILON = 1e-9
+
+# paper_orders statuses after which cash and the position have moved and the
+# client_order_id is spent (apply_fill's idempotency, the overwrite guard,
+# get_filled_order). A paper PARTIALLY_FILLED is terminal: the participation cap
+# cancels the remainder (FMPPaperBroker has no resting book).
+_TERMINAL_FILL_STATUSES = frozenset({
+    OrderStatus.FILLED.value,
+    OrderStatus.PARTIALLY_FILLED.value,
+})
 # paper_closed_trades.close_reason vocabulary guard (String(20)).
 _CLOSE_REASON_RE = re.compile(r"[a-z][a-z0-9_]{0,19}")
 
@@ -1231,6 +1240,86 @@ class PaperAccountStore:
                 .count()
             )
 
+    def partially_filled_orders_between(
+        self, strategy_id: str, start_utc: datetime, end_utc: datetime, side: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """``partially_filled`` orders tagged ``strategy_id`` with
+        ``start_utc <= timestamp < end_utc`` (naive UTC), newest first, as
+        ``{client_order_id, symbol, side, qty, filled_qty, timestamp}``
+        (``qty`` = ordered). Only the paper participation cap writes this
+        status. Database only; raises on a database error. A read-only store
+        with no table yet means none."""
+        if self._readonly and not inspect(self.engine).has_table("paper_orders"):
+            return []
+        with session_scope(self.Session) as session:
+            q = session.query(PaperOrder).filter(
+                PaperOrder.strategy_id == strategy_id,
+                func.lower(PaperOrder.status) == OrderStatus.PARTIALLY_FILLED.value,
+                PaperOrder.timestamp >= start_utc,
+                PaperOrder.timestamp < end_utc,
+            )
+            if side:
+                q = q.filter(func.lower(PaperOrder.side) == str(side).lower())
+            return [
+                {
+                    "client_order_id": po.client_order_id,
+                    "symbol": po.symbol,
+                    "side": str(po.side).lower(),
+                    "qty": po.qty,
+                    "filled_qty": po.filled_qty,
+                    "timestamp": po.timestamp.replace(tzinfo=timezone.utc).isoformat()
+                    if po.timestamp is not None else None,
+                }
+                for po in q.order_by(PaperOrder.timestamp.desc()).all()
+            ]
+
+    def filled_qty_between(self, symbol: str, start_utc: datetime, end_utc: datetime) -> float:
+        """Total shares filled (both sides, every strategy; statuses filled and
+        partially_filled) in ``symbol`` with ``start_utc <= timestamp < end_utc``
+        (naive UTC). The paper participation cap subtracts it so the cap is a
+        share of the day's volume, not of each order. Database only; raises on
+        a database error. A read-only store with no table yet means 0."""
+        if self._readonly and not inspect(self.engine).has_table("paper_orders"):
+            return 0.0
+        with session_scope(self.Session) as session:
+            total = (
+                session.query(func.coalesce(func.sum(PaperOrder.filled_qty), 0.0))
+                .filter(
+                    PaperOrder.symbol == str(symbol).upper(),
+                    func.lower(PaperOrder.status).in_(tuple(_TERMINAL_FILL_STATUSES)),
+                    PaperOrder.timestamp >= start_utc,
+                    PaperOrder.timestamp < end_utc,
+                )
+                .scalar()
+            )
+        return float(total or 0.0)
+
+    def strategies_with_partial_orders_between(
+        self, strategy_ids: Iterable[str], start_utc: datetime, end_utc: datetime
+    ) -> set:
+        """The ``strategy_ids`` with a ``partially_filled`` order (either side)
+        with ``start_utc <= timestamp < end_utc`` (naive UTC): an order the
+        paper participation cap cut short. Database only; raises on a database
+        error. A read-only store with no table yet means none."""
+        ids = [str(s) for s in strategy_ids]
+        if not ids:
+            return set()
+        if self._readonly and not inspect(self.engine).has_table("paper_orders"):
+            return set()
+        with session_scope(self.Session) as session:
+            rows = (
+                session.query(PaperOrder.strategy_id)
+                .filter(
+                    PaperOrder.strategy_id.in_(ids),
+                    func.lower(PaperOrder.status) == OrderStatus.PARTIALLY_FILLED.value,
+                    PaperOrder.timestamp >= start_utc,
+                    PaperOrder.timestamp < end_utc,
+                )
+                .distinct()
+                .all()
+            )
+        return {r[0] for r in rows}
+
     def strategies_with_orders_between(
         self, strategy_ids: Iterable[str], start_utc: datetime, end_utc: datetime
     ) -> set:
@@ -1728,11 +1817,18 @@ class PaperAccountStore:
         entry_snapshot_id: Optional[str] = None,
         close_reason: Optional[str] = None,
         exit_context_json: Optional[str] = None,
+        ordered_qty: Optional[float] = None,
     ) -> bool:
 
         """
         Updates cash and position. Returns True if successful, False if insufficient funds/inventory.
         Records the order.
+
+        ``ordered_qty`` (keyword-only, default None): the quantity the order
+        asked for when ``qty`` is only the part that filled (a paper
+        participation-capped partial fill, ``status="partially_filled"``; the
+        remainder is cancelled). ``paper_orders.qty`` records it and
+        ``filled_qty`` records ``qty``. None = the order filled in full.
 
         ``collateral_required``, when provided, is checked against available cash
         before a short position is opened or increased (mirroring the check
@@ -2012,7 +2108,13 @@ class PaperAccountStore:
             else:
                 return False
 
-            self._insert_order(session, client_order_id, symbol, side, qty, qty, fill_price, status, target_qty, strategy_id, pilot_id, experiment_arm, leg_group_id, order_kind)
+            try:
+                _ordered = float(ordered_qty) if ordered_qty is not None else qty
+                if not (math.isfinite(_ordered) and _ordered >= qty):
+                    _ordered = qty
+            except (TypeError, ValueError):
+                _ordered = qty
+            self._insert_order(session, client_order_id, symbol, side, _ordered, qty, fill_price, status, target_qty, strategy_id, pilot_id, experiment_arm, leg_group_id, order_kind)
             return True
 
     def apply_multi_leg_fill(
@@ -3333,11 +3435,14 @@ class PaperAccountStore:
 
     @staticmethod
     def _already_filled(session, client_order_id) -> bool:
-        """True when ``client_order_id`` already has a FILLED paper_orders row."""
+        """True when ``client_order_id`` already has a FILLED or PARTIALLY_FILLED
+        paper_orders row. A paper partial fill is terminal (the participation
+        cap cancels the remainder, there is no resting book), so cash and the
+        position already moved for it and a retry must not fill again."""
         if not client_order_id:
             return False
         po = session.query(PaperOrder).filter_by(client_order_id=client_order_id).first()
-        return po is not None and str(getattr(po.status, "value", po.status)) == OrderStatus.FILLED.value
+        return po is not None and str(getattr(po.status, "value", po.status)) in _TERMINAL_FILL_STATUSES
 
     def _insert_order(self, session, client_order_id, symbol, side, qty, filled_qty, fill_price, status, target_qty=None, strategy_id=None, pilot_id=None, experiment_arm=None, leg_group_id=None, order_kind=None):
         # We use a derived broker_order_id
@@ -3368,8 +3473,8 @@ class PaperAccountStore:
             # it, so no later write (every reject branch lands here) may turn it
             # back into something _already_filled() would not recognise.
             if (
-                str(getattr(po.status, "value", po.status)) == OrderStatus.FILLED.value
-                and str(getattr(status, "value", status)) != OrderStatus.FILLED.value
+                str(getattr(po.status, "value", po.status)) in _TERMINAL_FILL_STATUSES
+                and str(getattr(status, "value", status)) not in _TERMINAL_FILL_STATUSES
             ):
                 logger.warning(
                     "Paper order %s is already FILLED; refusing to overwrite it "
@@ -3720,9 +3825,10 @@ class PaperAccountStore:
         return results
 
     def get_filled_order(self, client_order_id: str) -> Optional[OrderResult]:
-        """The stored FILLED ``OrderResult`` for ``client_order_id``, or None.
+        """The stored FILLED (or terminal PARTIALLY_FILLED) ``OrderResult`` for
+        ``client_order_id``, or None.
 
-        None when the id is empty, unknown, not FILLED, or the table does not
+        None when the id is empty, unknown, not filled, or the table does not
         exist yet. ``FMPPaperBroker.submit_order`` uses it so a resubmitted
         FILLED id returns the fill the ledger booked (price, qty, time) instead
         of a fresh quote (docs/known_issues/paper_filled_retry_repriced_2026_11.md).
@@ -3737,13 +3843,13 @@ class PaperAccountStore:
                 return None
         with session_scope(self.Session) as session:
             po = session.query(PaperOrder).filter_by(client_order_id=client_order_id).first()
-            if po is None or str(getattr(po.status, "value", po.status)) != OrderStatus.FILLED.value:
+            if po is None or str(getattr(po.status, "value", po.status)) not in _TERMINAL_FILL_STATUSES:
                 return None
             ts = po.timestamp.replace(tzinfo=timezone.utc) if po.timestamp is not None else None
             return OrderResult(
                 client_order_id=po.client_order_id,
                 broker_order_id=po.broker_order_id,
-                status=OrderStatus.FILLED,
+                status=OrderStatus(str(getattr(po.status, "value", po.status))),
                 filled_qty=po.filled_qty,
                 filled_avg_price=po.filled_avg_price,
                 submitted_at=ts,

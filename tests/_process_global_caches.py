@@ -92,6 +92,10 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     # (each test resolves its own temp DB, so tests never share one); the root
     # conftest's _reset_network_source_caches_in_tests also disposes them.
     ProcessCache("data.paper_account_store", "_SHARED_READONLY_ENGINES", "container", None),
+    # Paper-fill liquidity (ADV / volatility / profile market cap) keyed by
+    # (symbol, ET date), not by the stubbed seams a test installs.
+    ProcessCache("execution.paper_liquidity", "_CACHE", "container", None),
+    ProcessCache("execution.paper_liquidity", "_KEY_LOCKS", "container", None),
 )
 
 RESETTABLE_NAMES = frozenset(c.name for c in RESETTABLE)
