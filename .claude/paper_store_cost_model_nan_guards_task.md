@@ -6,5 +6,5 @@
 - [x] Regression tests, red before the fix (14 failed)
 - [x] Fixes, tests green (22 passed)
 - [x] known_issues write-up + README row
-- [ ] Targeted tests + quick local-ci gate
-- [ ] Draft PR
+- [x] Targeted tests + quick local-ci gate (clean HEAD 30bed4e, all selected steps passed)
+- [x] Draft PR
