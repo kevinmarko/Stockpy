@@ -26,6 +26,7 @@ _INDEX_NAMES = (
     "ix_paper_orders_ts",
     "ix_paper_closed_trades_strategy",
     "ix_paper_closed_trades_symbol_exit",
+    "ix_paper_closed_trades_exit_ts",
 )
 _STRATS = [f"module/m{i}" for i in range(7)] + ["main_pipeline", "untagged"]
 _BASE = datetime(2026, 10, 1)
@@ -157,3 +158,19 @@ def test_has_any_open_position(tmp_path):
     assert store.has_any_open_position() is True
     store.apply_fill("sell-1", "AAPL", "sell", 2.0, 101.0, strategy_id="main_pipeline")
     assert store.has_any_open_position() is False
+
+
+def test_newest_closed_trades_uses_exit_ts_index_without_temp_sort(seeded):
+    """get_full_closed_trades(symbol=None) is ORDER BY exit_ts DESC LIMIT n: the
+    exit_ts index must serve it (no full scan + temp B-tree sort)."""
+    store, _db_file = seeded
+    sql = "EXPLAIN QUERY PLAN SELECT * FROM paper_closed_trades ORDER BY exit_ts DESC LIMIT 60"
+    with store.engine.connect() as conn:
+        plan = " | ".join(str(r[-1]) for r in conn.execute(text(sql)))
+    assert "ix_paper_closed_trades_exit_ts" in plan
+    assert "TEMP B-TREE" not in plan
+    with store.engine.begin() as conn:
+        conn.execute(text("DROP INDEX ix_paper_closed_trades_exit_ts"))
+    with store.engine.connect() as conn:
+        before = " | ".join(str(r[-1]) for r in conn.execute(text(sql)))
+    assert "TEMP B-TREE" in before  # documents the pre-fix plan

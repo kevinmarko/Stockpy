@@ -109,6 +109,7 @@ from diagnostics_and_visuals import (
 from reporting.progress import ProgressReporter
 from reporting.state_snapshot import (
     _safe_float_or_none,
+    _build_rating_store,
     _rating_consecutive_cycles,
     _rating_is_excluded,
 )
@@ -3284,6 +3285,7 @@ def _write_state_snapshot(
             return _macro_raw_reading(macro_raw, key, macro_fabricated_keys)
 
         signals = []
+        _rating_store = _build_rating_store()  # one read-only store per snapshot write
         held_symbols = set()
         if not final_df.empty:
             for row in final_df.to_dict("records"):
@@ -3487,11 +3489,12 @@ def _write_state_snapshot(
                     # writer uses, sourced identically from the DB-backed store,
                     # so parity between the two writers is structural, not
                     # incidental (see tests/test_state_snapshot_parity.py).
-                    "symbol_rating_consecutive_bad_cycles": _rating_consecutive_cycles(sym),
+                    "symbol_rating_consecutive_bad_cycles": _rating_consecutive_cycles(sym, store=_rating_store),
                     # NaN shares = the Robinhood snapshot was unknown this cycle:
                     # pass is_held=None (unknown), never a fabricated "not held".
                     "symbol_rating_excluded": _rating_is_excluded(
                         sym, is_held=None if math.isnan(shares) else shares > 0,
+                        store=_rating_store,
                     ),
                 })
                 if recs_by_symbol is not None:

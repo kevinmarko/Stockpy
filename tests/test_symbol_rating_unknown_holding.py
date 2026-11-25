@@ -78,6 +78,25 @@ class TestAutoDropFailsOpenOnUnknownHolding:
         assert "AAA" not in excluded  # unknown holding -> keep tracking
         assert "BBB" in excluded       # measured not held -> still dropped
 
+    def test_skipped_unknown_holdings_are_logged_once_per_call(self, db_url, caplog):
+        import logging
+
+        store = SymbolRatingStore(db_url=db_url)
+        store.record_ratings([_bad("AAA", None), _bad("BBB", None), _bad("CCC", False)])
+        with caplog.at_level(logging.INFO, logger=rating_store_mod.logger.name):
+            store.get_excluded_symbols(threshold_cycles=1)
+        msgs = [r.getMessage() for r in caplog.records if "auto-drop" in r.getMessage()]
+        assert msgs == ["auto-drop: 2 symbol(s) skipped, holding unknown"]
+
+    def test_no_log_when_every_holding_is_known(self, db_url, caplog):
+        import logging
+
+        store = SymbolRatingStore(db_url=db_url)
+        store.record_ratings([_bad("CCC", False)])
+        with caplog.at_level(logging.INFO, logger=rating_store_mod.logger.name):
+            store.get_excluded_symbols(threshold_cycles=1)
+        assert not [r for r in caplog.records if "auto-drop" in r.getMessage()]
+
     def test_unknown_cycle_still_counts_toward_the_bad_streak(self, db_url):
         """The tier is real data; only the holding is unknown. Once a later
         cycle measures "not held", the outage cycle's BAD still counts."""

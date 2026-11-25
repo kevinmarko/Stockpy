@@ -514,6 +514,11 @@ _READ_INDEX_DDL = (
     ("paper_closed_trades (symbol, exit_ts)",
      "CREATE INDEX IF NOT EXISTS ix_paper_closed_trades_symbol_exit "
      "ON paper_closed_trades (symbol, exit_ts)"),
+    # get_full_closed_trades(symbol=None): ORDER BY exit_ts DESC LIMIT n over the
+    # whole table. The (symbol, exit_ts) index cannot serve it (symbol leads).
+    ("paper_closed_trades (exit_ts)",
+     "CREATE INDEX IF NOT EXISTS ix_paper_closed_trades_exit_ts "
+     "ON paper_closed_trades (exit_ts)"),
 )
 
 
