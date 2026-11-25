@@ -348,3 +348,34 @@ on one bar series, with a re-score tool) once that lands.
      L8 and the equal-weight control: $18,000, total $63,000, still over),
      which also changes their cost profile; cutting every arm to $3,333
      would change L1 to L4's registered rule 2 and needs its own dated note.
+- 2026-11-25, later the same day (operator decisions; nothing above is
+  edited by this note). Recorded before any lab backtest read existed:
+  `OUTPUT_DIR/lab_studies/` held no frozen read when this was written.
+
+  **1. Lab cash: $100,000.** The separate lab paper ledger starts with
+  $100,000 (`PAPER_LAB_STARTING_CASH`). That covers every arm in the cash
+  check above ($75,000 with L4) with $25,000 of cushion for cost drift and
+  fractional-share rounding. Per-arm cash stays $5,000 (rule 2 unchanged), so
+  no group's registered rule changes and no priority order is needed.
+
+  **2. The multiple-testing guard is SIGNED OFF and in force.** Both parts
+  of the proposal above, (A) Holm across the groups' backtest p-values and
+  (B) beat the lottery's 90th percentile, are now required for adoption, on
+  top of each group's own decision rule. Because no backtest read existed at
+  sign-off, the guard binds every group that can adopt: L1 to L8 (L4 once it
+  is approved). L9 stays a benchmark and is never adopted.
+
+  How (A) is applied when reads arrive at different times (this fixes a
+  detail the proposal left open; it can only make the rule stricter, never
+  looser):
+  - m is fixed at **8** (L1 to L8), whether or not every group's backtest
+    read has run yet, and whether or not L4 is approved. A group without a
+    read counts as p = 1.
+  - Holm is re-run every time a backtest read is frozen, over the frozen
+    reads so far plus p = 1 for the rest. With p = 1 placeholders, a later
+    read can only move a group's threshold up (looser) or leave it, never
+    turn an earlier pass into a fail, and never lets a pass happen earlier
+    than the fixed-m rule allows. Each run is printed beside the read and
+    kept with the frozen file.
+  - A group still needs its 12-month paper edge read before any adoption,
+    so the Holm result is an input to that read, not an adoption by itself.
