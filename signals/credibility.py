@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import time
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
@@ -122,8 +123,14 @@ def _score_humanity(posts_per_minute: Optional[float]) -> float:
 
     ``None`` (cadence not computable -- single-post author, or source with
     no author concept) resolves to a neutral-leaning 0.7, not a penalty.
+    A non-finite cadence is unmeasured too and gets the same 0.7: it used to
+    fall through to ``max(0.0, 1.0 - nan)`` = 0.0, i.e. "bot". It is
+    reachable: a batch whose every ``as_of`` is NaT has a NaN span
+    (``NaT.total_seconds()``), and ``max(nan, 1.0)`` in
+    ``_batch_posts_per_minute`` keeps the NaN. (A single NaT among real
+    timestamps does not: pandas' max/min skip it.)
     """
-    if posts_per_minute is None:
+    if posts_per_minute is None or not math.isfinite(posts_per_minute):
         return 0.7
     if posts_per_minute <= 0:
         return 1.0
@@ -161,7 +168,20 @@ def score_document(
     verification_method = "placeholder" if llm_verification is None else "llm"
     is_bot = s_humanity < _BOT_HUMANITY_THRESHOLD
     composite = (s_authority + s_humanity + s_verification) / 3.0
-    weight = max(_MIN_CREDIBILITY_WEIGHT, min(_MAX_CREDIBILITY_WEIGHT, composite))
+    # Finiteness first: max(lo, min(hi, nan)) is hi, so a NaN composite (NaN
+    # follower count -> NaN authority, or a NaN LLM verdict) used to get the
+    # MAXIMUM weight. An unmeasured composite gets no boost: the floor weight.
+    # The NaN sub-score stays in the returned record (honest audit row).
+    if math.isfinite(composite):
+        weight = max(_MIN_CREDIBILITY_WEIGHT, min(_MAX_CREDIBILITY_WEIGHT, composite))
+    else:
+        logger.warning(
+            "credibility.score_document: non-finite composite for %s/%s "
+            "(authority=%r, humanity=%r, verification=%r); weight set to the floor %.2f.",
+            doc.source_name, doc.symbol, s_authority, s_humanity, s_verification,
+            _MIN_CREDIBILITY_WEIGHT,
+        )
+        weight = _MIN_CREDIBILITY_WEIGHT
     return CredibilityScore(
         s_authority=s_authority, s_humanity=s_humanity, s_verification=s_verification,
         credibility_weight=weight, is_bot=is_bot, verification_method=verification_method,
