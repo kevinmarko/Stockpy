@@ -390,6 +390,7 @@ class TestPaperBrokerReadRoutesNeverFabricate:
         assert resp.status_code == 200 and resp.json() == payload
 
     @pytest.mark.parametrize("path, helper, label", [
+        ("/pilots/paper-broker/positions", "get_positions", "paper positions unavailable"),
         ("/pilots/paper-broker/orders", "get_orders", "paper orders unavailable"),
         ("/pilots/paper-broker/closed-trades", "get_closed_trades", "paper closed trades unavailable"),
     ])

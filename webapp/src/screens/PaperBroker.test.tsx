@@ -837,7 +837,7 @@ describe("PaperBroker", () => {
     expect(screen.getByTestId("paper-account-error")).toHaveTextContent("quote feed down");
   });
 
-  it("orders and closed trades are not fetched until their tab is first opened, and not refetched on reopen", async () => {
+  it("orders and closed trades are not fetched until their tab is first opened, then refetch once per reopen", async () => {
     vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({ equity: 105000, cash: 50000, buying_power: 100000 });
     vi.mocked(api.getPaperBrokerOrders).mockResolvedValue([]);
     render(
@@ -855,13 +855,72 @@ describe("PaperBroker", () => {
     fireEvent.click(screen.getByTestId("paper-view-closed"));
     expect(await screen.findByText("No closed trades")).toBeInTheDocument();
     expect(api.getPaperBrokerClosedTrades).toHaveBeenCalledTimes(1);
+    // Reopening Orders refetches once in the background; Closed (hidden now) does not.
     fireEvent.click(screen.getByTestId("paper-view-orders"));
-    fireEvent.click(screen.getByTestId("paper-view-closed"));
-    expect(api.getPaperBrokerOrders).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(api.getPaperBrokerOrders).toHaveBeenCalledTimes(2));
     expect(api.getPaperBrokerClosedTrades).toHaveBeenCalledTimes(1);
   });
 
-  it("a reset reloads the mounted orders and closed trades", async () => {
+  it("reopening the Orders tab keeps the old rows visible while it refetches and shows freshness", async () => {
+    vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({ equity: 105000, cash: 50000, buying_power: 100000 });
+    const row = (id: string, symbol: string) => ({
+      symbol, side: "BUY", qty: 1, status: "filled", filled_qty: 1, filled_avg_price: 10, order_id: id, price: 10,
+      created_at: "2026-08-12T00:00:00Z", strategy_id: "s", pilot_id: null, experiment_arm: null,
+      session: null, session_source: null, ext_quote: null,
+    }) as unknown as PaperBrokerOrder;
+    vi.mocked(api.getPaperBrokerOrders).mockResolvedValueOnce([row("1", "OLDX")]);
+    render(
+      <MemoryRouter>
+        <PaperBroker />
+      </MemoryRouter>
+    );
+    expect(await screen.findByText("$105,000.00")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("paper-view-orders"));
+    expect(await screen.findByText("OLDX")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId("paper-orders-fresh")).toHaveTextContent(/^updated /));
+    fireEvent.click(screen.getByTestId("paper-view-closed"));
+    await screen.findByText("No closed trades");
+    expect(api.getPaperBrokerOrders).toHaveBeenCalledTimes(1);
+
+    let resolveNext: (v: PaperBrokerOrder[]) => void = () => {};
+    vi.mocked(api.getPaperBrokerOrders).mockImplementationOnce(() => new Promise((r) => { resolveNext = r; }));
+    fireEvent.click(screen.getByTestId("paper-view-orders"));
+    await waitFor(() => expect(api.getPaperBrokerOrders).toHaveBeenCalledTimes(2));
+    // Mid-refetch: old row still on screen, no skeleton, caption says refreshing.
+    expect(screen.getByText("OLDX")).toBeInTheDocument();
+    expect(screen.queryByText("Loading orders...")).toBeNull();
+    expect(screen.getByTestId("paper-orders-fresh")).toHaveTextContent("refreshing");
+    await act(async () => { resolveNext([row("2", "NEWX")]); });
+    expect(await screen.findByText("NEWX")).toBeInTheDocument();
+    expect(screen.queryByText("OLDX")).toBeNull();
+    await waitFor(() => expect(screen.getByTestId("paper-orders-fresh")).toHaveTextContent(/^updated /));
+  });
+
+  it("a reset while the Orders tab is hidden does not fetch until the tab is shown", async () => {
+    vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({ equity: 105000, cash: 50000, buying_power: 100000 });
+    vi.mocked(api.getPaperBrokerOrders).mockResolvedValue([]);
+    vi.mocked(api.resetPaperBroker).mockResolvedValue({ status: "reset", cash: 1000000 });
+    render(
+      <MemoryRouter>
+        <PaperBroker />
+      </MemoryRouter>
+    );
+    expect(await screen.findByText("$105,000.00")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("paper-view-orders"));
+    await screen.findByText("No recent orders");
+    fireEvent.click(screen.getByTestId("paper-view-closed"));
+    await screen.findByText("No closed trades");
+    fireEvent.click(screen.getByText("Reset Paper Account"));
+    await waitFor(() => expect(screen.getByLabelText("Starting cash")).toHaveValue(1000000));
+    fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+    await waitFor(() => expect(api.resetPaperBroker).toHaveBeenCalled());
+    await waitFor(() => expect(api.getPaperBrokerClosedTrades).toHaveBeenCalledTimes(2));
+    expect(api.getPaperBrokerOrders).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByTestId("paper-view-orders"));
+    await waitFor(() => expect(api.getPaperBrokerOrders).toHaveBeenCalledTimes(2));
+  });
+
+  it("a reset reloads the visible closed trades now and the hidden orders when shown", async () => {
     vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({ equity: 105000, cash: 50000, buying_power: 100000 });
     vi.mocked(api.getPaperBrokerOrders).mockResolvedValue([]);
     vi.mocked(api.resetPaperBroker).mockResolvedValue({ status: "reset", cash: 1000000 });
@@ -879,7 +938,10 @@ describe("PaperBroker", () => {
     await waitFor(() => expect(screen.getByLabelText("Starting cash")).toHaveValue(1000000));
     fireEvent.click(screen.getByRole("button", { name: "Reset" }));
     await waitFor(() => expect(api.getPaperBrokerClosedTrades).toHaveBeenCalledTimes(2));
-    expect(api.getPaperBrokerOrders).toHaveBeenCalledTimes(2);
+    // Orders is hidden: it refetches when shown, not now.
+    expect(api.getPaperBrokerOrders).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByTestId("paper-view-orders"));
+    await waitFor(() => expect(api.getPaperBrokerOrders).toHaveBeenCalledTimes(2));
   });
 
   it("the previous reset error is cleared when the modal is reopened", async () => {

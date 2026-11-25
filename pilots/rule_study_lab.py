@@ -49,9 +49,22 @@ __all__ = ["compute_study_detail", "compute_promotions", "parse_amendments", "UN
 CACHE_TTL_SECONDS = 30.0
 
 _cache_lock = threading.Lock()
-# One computation in flight: requests that miss the cache together wait for it
-# instead of each re-reading every shadow leg of the study.
-_compute_lock = threading.Lock()
+# One computation in flight per study_id: requests for the same study that miss the
+# cache together wait for it instead of each re-reading every shadow leg, while a
+# slow study never blocks another. Locks are created under ``_cache_lock``.
+class _StudyLocks:
+    """One lock per study_id (a handful of registered studies; never evicted)."""
+
+    def __init__(self) -> None:
+        self._locks: Dict[str, threading.Lock] = {}
+
+    def get(self, key: str) -> threading.Lock:
+        with _cache_lock:
+            return self._locks.setdefault(key, threading.Lock())
+
+
+_compute_locks = _StudyLocks()
+_DEGRADED = "_degraded"  # private marker: a fallback ran; stripped before return
 _cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
 
@@ -62,6 +75,17 @@ def clear_cache() -> None:
 
 UNKNOWN_STUDY = "unknown_study"
 _FROZEN = "frozen"
+
+
+def _known_read_state(state: Any) -> bool:
+    """True when ``state`` is one of the card payload's documented read states."""
+    try:
+        from pilots.rule_studies import READ_STATES  # noqa: PLC0415
+
+        return state in READ_STATES
+    except Exception:  # noqa: BLE001 -- unknown = not trusted enough to cache
+        return False
+
 _LEG_STATUSES = ("open", "closed", "row_lost")
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 # Promotion statuses that count as an adoption in the README's ledger.
@@ -295,14 +319,15 @@ def compute_study_detail(study_id: str) -> Dict[str, Any]:
     when the id is not registered). Never raises.
 
     Cached for :data:`CACHE_TTL_SECONDS` per ``study_id``; a payload with
-    ``error``, ``entries_error`` or ``amendments_error`` set is not cached, so the
+    ``error``, ``entries_error`` or ``amendments_error`` set, or one where a
+    start-field, arm-row or read-state lookup fell back, is not cached, so the
     next request retries."""
     key = str(study_id)
     with _cache_lock:
         hit = _cache.get(key)
         if hit is not None and hit[0] > time.monotonic():
             return copy.deepcopy(hit[1])
-    with _compute_lock:
+    with _compute_locks.get(key):
         with _cache_lock:  # filled while this request waited for the lock?
             hit = _cache.get(key)
             if hit is not None and hit[0] > time.monotonic():
@@ -318,7 +343,8 @@ def compute_study_detail(study_id: str) -> Dict[str, Any]:
                     "entries_error": None, "amendments": None, "amendments_error": None,
                     "doc_path": None, "rebased_at": None, "starts_at": None,
                     "excluded_before_start": None}
-        if not (payload.get("error") or payload.get("entries_error")
+        degraded = bool(payload.pop(_DEGRADED, False))
+        if not (degraded or payload.get("error") or payload.get("entries_error")
                 or payload.get("amendments_error")):
             with _cache_lock:
                 _cache[key] = (time.monotonic() + CACHE_TTL_SECONDS, copy.deepcopy(payload))
@@ -360,14 +386,18 @@ def _compute_study_detail(study_id: str) -> Dict[str, Any]:
         payload.update(_start_fields(study))
     except Exception:  # noqa: BLE001 -- null = unknown, never a guessed instant
         logger.warning("rule_study_lab: study start unavailable", exc_info=True)
+        payload[_DEGRADED] = True
     try:
         payload["arms"] = _arm_rows(study)
     except Exception as exc:  # noqa: BLE001
         logger.warning("rule_study_lab: arm rows failed", exc_info=True)
         payload["arms"] = []
+        payload[_DEGRADED] = True
         payload["error"] = f"arms unavailable: {type(exc).__name__}: {exc}"
     state = _read_state(study_id)
     payload["read_state"] = state
+    if not _known_read_state(state):  # None (lookup failed) or an unknown state
+        payload[_DEGRADED] = True
     frozen = state == _FROZEN
     payload["per_arm_outcomes_visible"] = frozen
     if not frozen:

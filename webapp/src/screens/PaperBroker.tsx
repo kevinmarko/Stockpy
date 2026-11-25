@@ -162,8 +162,36 @@ const ClosedTradeRow = memo(function ClosedTradeRow({
   );
 });
 
-function OrdersSection({ dataVersion }: { dataVersion: number }) {
-  const orders = useApi(() => api.getPaperBrokerOrders(100), [dataVersion]);
+/**
+ * Refetch a kept-mounted section when its tab is shown again (or when dataVersion bumps while
+ * shown). While hidden nothing fetches; the hidden bump is covered by the refetch on next show.
+ * Existing rows stay on screen during the reload (useApi keeps `data`).
+ */
+function useRefreshWhenShown<T>(state: { data: T | null; reload: () => void }, active: boolean, dataVersion: number) {
+  const reloadRef = useRef(state.reload);
+  reloadRef.current = state.reload;
+  const mounted = useRef(false);
+  useEffect(() => {
+    if (!mounted.current) { mounted.current = true; return; } // first mount: useApi already fetches
+    if (active) reloadRef.current();
+  }, [active, dataVersion]);
+  const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
+  useEffect(() => { if (state.data) setUpdatedAt(new Date()); }, [state.data]);
+  return updatedAt;
+}
+
+function FreshnessCaption({ loading, hasData, updatedAt, testId }: { loading: boolean; hasData: boolean; updatedAt: Date | null; testId: string }) {
+  if (!hasData) return null;
+  return (
+    <div data-testid={testId} style={{ fontSize: 11, color: theme.textSecondary, marginTop: 6 }}>
+      {loading ? "refreshing\u2026" : updatedAt ? `updated ${updatedAt.toLocaleTimeString()}` : null}
+    </div>
+  );
+}
+
+function OrdersSection({ dataVersion, active }: { dataVersion: number; active: boolean }) {
+  const orders = useApi(() => api.getPaperBrokerOrders(100));
+  const updatedAt = useRefreshWhenShown(orders, active, dataVersion);
   const [openOrders, setOpenOrders] = useState<ReadonlySet<string>>(() => new Set());
   const toggleOrder = useCallback((id: string) =>
     setOpenOrders((prev) => {
@@ -212,11 +240,13 @@ function OrdersSection({ dataVersion }: { dataVersion: number }) {
                 </tbody>
               </table>
             </div>
+            <FreshnessCaption loading={orders.loading} hasData={!!orders.data} updatedAt={updatedAt} testId="paper-orders-fresh" />
           </div>);
 }
 
-function ClosedTradesSection({ dataVersion, onAutopsy }: { dataVersion: number; onAutopsy: (id: number) => void }) {
-  const closedTrades = useApi(() => api.getPaperBrokerClosedTrades(100), [dataVersion]);
+function ClosedTradesSection({ dataVersion, active, onAutopsy }: { dataVersion: number; active: boolean; onAutopsy: (id: number) => void }) {
+  const closedTrades = useApi(() => api.getPaperBrokerClosedTrades(100));
+  const updatedAt = useRefreshWhenShown(closedTrades, active, dataVersion);
   const [openTrades, setOpenTrades] = useState<ReadonlySet<number>>(() => new Set());
   const toggleTrade = useCallback((id: number) =>
     setOpenTrades((prev) => {
@@ -283,6 +313,7 @@ function ClosedTradesSection({ dataVersion, onAutopsy }: { dataVersion: number; 
                 </tbody>
               </table>
             </div>
+            <FreshnessCaption loading={closedTrades.loading} hasData={!!closedTrades.data} updatedAt={updatedAt} testId="paper-closed-fresh" />
           </div>);
 }
 
@@ -658,16 +689,17 @@ export function PaperBroker() {
         )}
 
         {/* Orders / Closed trades load the first time their tab opens and then stay mounted
-            (hidden) so reopening never refetches; dataVersion reaches them after a reset/trade. */}
+            (hidden); each refetches in the background when its tab is shown again (rows stay on
+            screen) and never while hidden. */}
         {(view === "orders" || ordersSeen) && (
           <div style={{ display: view === "orders" ? "block" : "none" }} data-testid="paper-orders-section">
-            <OrdersSection dataVersion={dataVersion} />
+            <OrdersSection dataVersion={dataVersion} active={view === "orders"} />
           </div>
         )}
 
         {(view === "closed" || closedSeen) && (
           <div style={{ display: view === "closed" ? "block" : "none" }} data-testid="paper-closed-section">
-            <ClosedTradesSection dataVersion={dataVersion} onAutopsy={setRetroTradeId} />
+            <ClosedTradesSection dataVersion={dataVersion} active={view === "closed"} onAutopsy={setRetroTradeId} />
           </div>
         )}
       </div>

@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "b25f92a8d8416123f6aaeb53cf350a8b88ae921a",
+    "git_commit": "2df78ab305db77ed4e0ddbbf667d3ce50a419b10",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -2823,7 +2823,7 @@
         "route": "/pilots/paper-broker/reset",
         "method": "POST",
         "function": "post_paper_broker_reset",
-        "line": 6503,
+        "line": 6511,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2840,7 +2840,7 @@
         "route": "/pilots/paper-broker/order",
         "method": "POST",
         "function": "post_paper_broker_equity_order",
-        "line": 6512,
+        "line": 6520,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2857,7 +2857,7 @@
         "route": "/pilots/execution/{token}/approve",
         "method": "POST",
         "function": "post_live_trade_approve",
-        "line": 6540,
+        "line": 6548,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2874,7 +2874,7 @@
         "route": "/pilots/execution/{token}/reject",
         "method": "POST",
         "function": "post_live_trade_reject",
-        "line": 6564,
+        "line": 6572,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],

@@ -6355,8 +6355,16 @@ def get_paper_broker_account() -> Dict[str, Any]:
 
 @app.get("/pilots/paper-broker/positions", dependencies=[Depends(require_read_token)])
 def get_paper_broker_positions() -> List[Dict[str, Any]]:
-    from pilots.paper_broker import get_positions
-    return get_positions()
+    """Open paper positions. A read failure is a 503, never an empty list (which
+    would claim "no positions")."""
+    try:
+        from pilots.paper_broker import get_positions
+        return get_positions()
+    except Exception as exc:  # noqa: BLE001 -- 503, never a fabricated empty list
+        logger.warning("GET /pilots/paper-broker/positions failed: %s", exc)
+        raise HTTPException(
+            status_code=503, detail=f"paper positions unavailable: {type(exc).__name__}: {exc}",
+        ) from exc
 
 @app.get("/pilots/paper-broker/orders", dependencies=[Depends(require_read_token)])
 def get_paper_broker_orders(

@@ -228,24 +228,51 @@ describe("ForecastViewer — Forecasts screen (real mock API)", () => {
     await waitFor(() => expect(JSON.parse(localStorage.getItem("forecasts:last-symbol") ?? "null")).toBe("JNJ"));
   });
 
-  it("the gate summary counts models, naive and unknown, and says shadow when the gate is off", async () => {
+  const gateRows = (gatedFor: (i: number) => boolean | null | undefined, n = 5) => {
     const base = mockForecastsView();
-    const cell = (gated_naive: boolean | null, is_fallback = false) => ({ ...base.rows[0].horizons["30"], gated_naive, is_fallback });
-    const mk = (symbol: string, c30: ReturnType<typeof cell> | undefined): ForecastRow => ({
-      ...base.rows[0],
-      symbol,
-      horizons: c30 ? { "30": c30 } : {},
+    const rows: ForecastRow[] = Array.from({ length: n }, (_, i) => {
+      const g = gatedFor(i);
+      return {
+        ...base.rows[0],
+        symbol: `S${i}`,
+        horizons: (g === undefined ? {} : { "30": { ...base.rows[0].horizons["30"], gated_naive: g, is_fallback: g === true } }) as ForecastRow["horizons"],
+      };
     });
-    const rows = [mk("A", cell(false)), mk("B", cell(false)), mk("C", cell(true, true)), mk("D", cell(null)), mk("E", undefined)];
-    vi.spyOn(api, "getForecasts").mockResolvedValue({ ...base, rows, gate: { ...base.gate, enabled: false } });
+    return { base, rows };
+  };
+
+  it("with the gate enabled, counts models over recorded outcomes and names the unknown", async () => {
+    const { base, rows } = gateRows((i) => [false, false, true, null, undefined][i]);
+    vi.spyOn(api, "getForecasts").mockResolvedValue({ ...base, rows, gate: { ...base.gate, enabled: true } });
     renderScreen();
     const main = await screen.findByTestId("forecast-gate-summary-main");
     expect(main.textContent).toContain("30d:");
-    expect(main.textContent).toContain("for 2 of 5 symbols");
-    expect(main.textContent).toContain("naive for 1");
-    expect(main.textContent).toContain("unknown 2");
+    expect(main.textContent).toContain("a model beat naive for 2 of 3 recorded");
+    expect(main.textContent).toContain("naive published for 1");
+    expect(main.textContent).toContain("2 unknown");
     expect(main.textContent).toContain("1 fallback");
-    expect(screen.getByTestId("forecast-gate-summary-shadow").textContent).toContain("plain blend");
+    expect(main.textContent).not.toContain("would admit");
+    expect(screen.queryByTestId("forecast-gate-summary-shadow")).not.toBeInTheDocument();
+  });
+
+  it("in shadow the backend records no outcomes: no counts, a pointer to the report instead", async () => {
+    const { base, rows } = gateRows(() => null);
+    vi.spyOn(api, "getForecasts").mockResolvedValue({ ...base, rows, gate: { ...base.gate, enabled: false } });
+    renderScreen();
+    const main = await screen.findByTestId("forecast-gate-summary-main");
+    expect(main.textContent).toContain("Gate in shadow");
+    expect(main.textContent).toContain("forecast_skill_report --gate");
+    expect(main.textContent).not.toMatch(/\d+ of \d+/);
+    expect(main.textContent).not.toContain("would admit");
+  });
+
+  it("with the gate enabled and a horizon with no outcomes, says unavailable instead of 0 of N", async () => {
+    const { base, rows } = gateRows(() => undefined);
+    vi.spyOn(api, "getForecasts").mockResolvedValue({ ...base, rows, gate: { ...base.gate, enabled: true } });
+    renderScreen();
+    const main = await screen.findByTestId("forecast-gate-summary-main");
+    expect(main.textContent).toContain("gate outcomes unavailable for 30d");
+    expect(main.textContent).not.toMatch(/\d+ of \d+/);
   });
 
   it("summarizeGateOutcomes never counts a missing gate decision as either outcome", () => {

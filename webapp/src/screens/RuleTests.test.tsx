@@ -348,7 +348,7 @@ describe("RuleTests", () => {
 });
 
 describe("RuleTests polling, S1 prefetch, unknown id, entries paging", () => {
-  it("one poll tick reloads the studies, the S1 log, the promotions and the open study's detail", async () => {
+  it("one poll tick reloads the studies, the promotions and the open study's detail, but not the S1 log", async () => {
     const studies = vi.spyOn(api, "getRuleStudies");
     const detail = vi.spyOn(api, "getRuleStudyDetail");
     const log = vi.spyOn(api, "getEntryDecisions");
@@ -362,11 +362,20 @@ describe("RuleTests polling, S1 prefetch, unknown id, entries paging", () => {
     await waitFor(() => {
       expect(studies).toHaveBeenCalledTimes(2);
       expect(detail).toHaveBeenCalledTimes(2);
-      expect(log).toHaveBeenCalledTimes(2);
       expect(promos).toHaveBeenCalledTimes(2);
     });
+    expect(log).toHaveBeenCalledTimes(1);
     // Content stayed mounted through the refetch.
     expect(screen.getByTestId("rule-tests-entries")).toBeInTheDocument();
+  });
+
+  it("a poll tick re-polls the S1 log while S1 is the open study", async () => {
+    const log = vi.spyOn(api, "getEntryDecisions");
+    renderAt("/strategies/rule-tests?study=s1");
+    await screen.findByTestId("entry-decision-panel");
+    expect(log).toHaveBeenCalledTimes(1);
+    act(() => polls.fns[polls.fns.length - 1]!());
+    await waitFor(() => expect(log).toHaveBeenCalledTimes(2));
   });
 
   it("S1 renders from the screen's one entry-decisions fetch (no second request)", async () => {
@@ -449,6 +458,24 @@ describe("estimatePace", () => {
     expect(e).toMatchObject({ kind: "weeks", weeks: 18, capped: false, hardStopWeeks: 26, unit: "entries" });
   });
 
+  it("a re-based study measures pace from rebased_at and the hard stop from the study start", () => {
+    // 10 post-re-base entries in 1 week since the re-base -> 10/week -> 100 takes 10 weeks, 9 more.
+    // The hard stop counts from start_date (weeks_elapsed 5): 21 weeks left, so it does not bind.
+    const now = Date.parse("2026-11-27T00:00:00Z");
+    const e = estimatePace(
+      withProgress(exit, { entries: 10, weeks_elapsed: 5 }, { planned_entries: 100, hard_stop_weeks: 26, rebased_at: "2026-11-20T00:00:00Z" }),
+      now
+    );
+    expect(e).toMatchObject({ kind: "weeks", weeks: 9, capped: false, hardStopWeeks: 26 });
+  });
+
+  it("is unavailable when rebased_at is unreadable", () => {
+    const e = estimatePace(
+      withProgress(exit, { entries: 10, weeks_elapsed: 5 }, { planned_entries: 100, hard_stop_weeks: 26, rebased_at: "not a time" })
+    );
+    expect(e).toEqual({ kind: "unavailable", reason: "re-base time unreadable" });
+  });
+
   it("is capped by the hard stop when the pace would run past it", () => {
     // 1 entry in 5 weeks -> 500 weeks to 100; only 21 weeks remain before a 26-week hard stop.
     const e = estimatePace(withProgress(exit, { entries: 1, weeks_elapsed: 5 }, { planned_entries: 100, hard_stop_weeks: 26 }));
@@ -457,7 +484,7 @@ describe("estimatePace", () => {
 
   it("entry study uses sessions against planned sessions", () => {
     // 5 sessions in 1 week, 60 planned -> 12 weeks, 11 more.
-    const e = estimatePace(withProgress(entry, { sessions: 5, weeks_elapsed: 1 }, { planned_days: 60, hard_stop_weeks: 26 }));
+    const e = estimatePace(withProgress(entry, { sessions: 5, weeks_elapsed: 1 }, { planned_days: 60, hard_stop_weeks: 26, rebased_at: null }));
     expect(e).toMatchObject({ kind: "weeks", weeks: 11, capped: false, unit: "sessions" });
   });
 

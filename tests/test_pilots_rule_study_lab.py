@@ -534,3 +534,83 @@ def test_detail_cache_skips_shadow_reread_on_real_path(monkeypatch, _fresh_detai
     assert n >= 1 and first["entries_error"] is None
     second = lab.compute_study_detail("s2_atr_stop")
     assert len(reads) == n and second["entries"] == first["entries"]
+
+
+def _healthy_detail(monkeypatch):
+    calls = []
+    orig = lab._compute_study_detail
+
+    def counting(sid):
+        calls.append(sid)
+        return orig(sid)
+
+    monkeypatch.setattr(lab, "_compute_study_detail", counting)
+    monkeypatch.setattr(lab, "_read_state", lambda sid: "collecting")
+    monkeypatch.setattr(lab, "_entries", lambda study, frozen: {
+        "entries": [], "entries_error": None, "excluded_before_start": 0})
+    return calls
+
+
+def test_detail_healthy_is_cached_and_marker_stripped(monkeypatch, _fresh_detail_cache):
+    calls = _healthy_detail(monkeypatch)
+    out = lab.compute_study_detail("s2_atr_stop")
+    assert out["starts_at"] is not None and "_degraded" not in out
+    lab.compute_study_detail("s2_atr_stop")
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("breakage", ["start_fields", "read_state_none", "read_state_unknown", "arm_rows"])
+def test_detail_degraded_fallbacks_not_cached(monkeypatch, _fresh_detail_cache, breakage):
+    """A start-fields / read-state / arm-rows fallback must not be pinned for 30 s."""
+    import pilots.rule_studies as rs_mod
+
+    calls = _healthy_detail(monkeypatch)
+
+    def boom(*_a, **_k):
+        raise RuntimeError("gone")
+
+    if breakage == "start_fields":
+        monkeypatch.setattr(rs_mod, "_start_fields", boom)
+    elif breakage == "read_state_none":
+        monkeypatch.setattr(lab, "_read_state", lambda sid: None)
+    elif breakage == "read_state_unknown":
+        monkeypatch.setattr(lab, "_read_state", lambda sid: "bogus_state")
+    else:
+        monkeypatch.setattr(lab, "_arm_rows", boom)
+    first = lab.compute_study_detail("s2_atr_stop")
+    assert "_degraded" not in first
+    lab.compute_study_detail("s2_atr_stop")
+    assert len(calls) == 2, "degraded payload was cached"
+
+
+def test_detail_compute_lock_is_per_study(monkeypatch, _fresh_detail_cache):
+    """A slow cold compute of study A must not block study B."""
+    import threading
+
+    a_started, release_a = threading.Event(), threading.Event()
+    done_b = threading.Event()
+
+    def fake(study_id):
+        if study_id == "A":
+            a_started.set()
+            assert release_a.wait(5)
+        return {"study_id": study_id, "error": None, "entries_error": None,
+                "amendments_error": None}
+
+    monkeypatch.setattr(lab, "_compute_study_detail", fake)
+    ta = threading.Thread(target=lab.compute_study_detail, args=("A",))
+    ta.start()
+    assert a_started.wait(5)
+
+    def run_b():
+        lab.compute_study_detail("B")
+        done_b.set()
+
+    tb = threading.Thread(target=run_b)
+    tb.start()
+    try:
+        assert done_b.wait(3), "study B blocked behind study A's compute"
+    finally:
+        release_a.set()
+        ta.join(5)
+        tb.join(5)

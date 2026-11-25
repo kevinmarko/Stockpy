@@ -137,14 +137,6 @@ export function RuleTests() {
   const { reload: reloadStudies } = studies;
   const { reload: reloadEntryLog } = entryLog;
   const { reload: reloadPromotions } = promotions;
-  const pollAll = useCallback(() => {
-    reloadStudies();
-    reloadEntryLog();
-    reloadPromotions();
-    setPollTick((t) => t + 1);
-  }, [reloadStudies, reloadEntryLog, reloadPromotions]);
-  useAutoPoll(pollAll, "observability", { hasError: studies.error != null });
-
   const [params, setParams] = useSearchParams();
   const list = studies.data?.studies ?? [];
   const requestedId = params.get("study");
@@ -153,6 +145,17 @@ export function RuleTests() {
   const unknownId = requestedId != null && !knownRequest && list.length > 0 ? requestedId : null;
   const selectedId = knownRequest ? requestedId : (list[0]?.study_id ?? null);
   const tab = (TABS.find((t) => t.id === params.get("tab"))?.id ?? "overview") as TabId;
+
+  // The S1 log feeds only the S1 rail chip and pane: it is fetched once on mount (so the chip renders)
+  // and re-polled only while S1 is the open study.
+  const s1Open = selectedId === S1_ID;
+  const pollAll = useCallback(() => {
+    reloadStudies();
+    if (s1Open) reloadEntryLog();
+    reloadPromotions();
+    setPollTick((t) => t + 1);
+  }, [reloadStudies, reloadEntryLog, reloadPromotions, s1Open]);
+  useAutoPoll(pollAll, "observability", { hasError: studies.error != null });
 
   const select = (id: string) => {
     const next = new URLSearchParams(params);
@@ -526,14 +529,24 @@ const finiteNum = (v: unknown): v is number => typeof v === "number" && Number.i
  * divergence requirements are not modelled. Any missing or zero input returns an unavailable reason,
  * never a guessed number (CONSTRAINT #4).
  */
-export function estimatePace(study: ReadableStudy): PaceEstimate {
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+
+export function estimatePace(study: ReadableStudy, nowMs: number = Date.now()): PaceEstimate {
   const p = study.preregistered;
   const pr = study.progress;
   const isEntry = study.kind === "entry";
   const unit = isEntry ? "sessions" : "entries";
   const done = isEntry ? pr.sessions : pr.entries;
   const planned = isEntry ? p.planned_days : p.planned_entries;
-  const elapsed = pr.weeks_elapsed;
+  // weeks_elapsed runs from the registry start_date (it is what the hard stop counts), but a re-based
+  // study counts only legs after the re-base instant, so its pace is measured from rebased_at instead.
+  let elapsed = pr.weeks_elapsed;
+  if (p.rebased_at != null) {
+    const rebasedMs = Date.parse(p.rebased_at);
+    if (!Number.isFinite(rebasedMs)) return { kind: "unavailable", reason: "re-base time unreadable" };
+    elapsed = (nowMs - rebasedMs) / WEEK_MS;
+  }
+  const sinceStart = pr.weeks_elapsed;
   const hardStop = p.hard_stop_weeks;
   if (!finiteNum(done)) return { kind: "unavailable", reason: `${unit} observed not reported` };
   if (!finiteNum(planned) || planned <= 0) return { kind: "unavailable", reason: `planned ${unit} not registered` };
@@ -541,8 +554,9 @@ export function estimatePace(study: ReadableStudy): PaceEstimate {
   if (done >= planned) return { kind: "reached", unit };
   if (!finiteNum(elapsed) || elapsed <= 0) return { kind: "unavailable", reason: "no elapsed time yet, so no pace to measure" };
   if (done <= 0) return { kind: "unavailable", reason: `no ${unit} yet, so no pace to measure` };
+  if (!finiteNum(sinceStart)) return { kind: "unavailable", reason: "weeks since the study start not reported" };
   const remainingAtPace = (planned / (done / elapsed)) - elapsed;
-  const remainingToStop = Math.max(0, hardStop - elapsed);
+  const remainingToStop = Math.max(0, hardStop - sinceStart);
   const capped = remainingAtPace > remainingToStop;
   const weeks = Math.ceil(capped ? remainingToStop : remainingAtPace);
   return { kind: "weeks", weeks, capped, hardStopWeeks: hardStop, unit };
@@ -553,8 +567,8 @@ function paceText(e: PaceEstimate): string {
   if (e.kind === "reached") return `Planned ${e.unit} already reached.`;
   const w = `${e.weeks} ${e.weeks === 1 ? "week" : "weeks"}`;
   return e.capped
-    ? `About ${w} to the read point at the current pace (planned ${e.unit} only), but the hard stop at ${e.hardStopWeeks} weeks comes first.`
-    : `About ${w} to the read point at the current pace (planned ${e.unit} only; capped by the hard stop at ${e.hardStopWeeks} weeks).`;
+    ? `About ${w} to the read point at the current pace (planned ${e.unit} only), capped by the hard stop at ${e.hardStopWeeks} weeks.`
+    : `About ${w} to the read point at the current pace (planned ${e.unit} only; hard stop at ${e.hardStopWeeks} weeks).`;
 }
 
 function ReadPointChecklist({ study: s }: { study: ReadableStudy }) {

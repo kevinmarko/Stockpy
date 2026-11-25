@@ -17,7 +17,7 @@
  * `?symbol=` selects the symbol panel (links in from Symbol Detail and the
  * Model Health panel); without it the first universe row is shown.
  */
-import { memo, useCallback, useMemo, useState } from "react";
+import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { api } from "../api/client";
 import type {
@@ -132,16 +132,18 @@ export function summarizeGateOutcomes(rows: ForecastRow[], horizons: readonly nu
   });
 }
 
-function fmtGateCounts(c: GateHorizonCounts, total: number, enabled: boolean): string {
-  const parts = [
-    enabled
-      ? `a model beat naive for ${c.model} of ${total} symbols`
-      : `the gate would admit a model for ${c.model} of ${total} symbols`,
-    enabled ? `naive published for ${c.naive}` : `naive for ${c.naive}`,
-    `unknown ${c.unknown}`,
-  ];
+function fmtGateCounts(c: GateHorizonCounts, total: number): string {
+  const known = total - c.unknown;
+  if (known <= 0) return `${c.horizon}d: gate outcomes unavailable for ${c.horizon}d`;
+  const parts = [`a model beat naive for ${c.model} of ${known} recorded`, `naive published for ${c.naive}`];
+  if (c.unknown > 0) parts.push(`${c.unknown} unknown`);
   if (c.fallback > 0) parts.push(`${c.fallback} fallback`);
   return `${c.horizon}d: ${parts.join(" \u00b7 ")}`;
+}
+
+function fmtGateOther(c: GateHorizonCounts, total: number): string {
+  if (c.unknown >= total) return `${c.horizon}d: gate outcomes unavailable for ${c.horizon}d`;
+  return `${c.horizon}d: ${c.model} model / ${c.naive} naive / ${c.unknown} unknown${c.fallback > 0 ? ` / ${c.fallback} fallback` : ""}`;
 }
 
 function GateSummary({ rows, gate }: { rows: ForecastRow[]; gate: ForecastGateSettings }) {
@@ -149,20 +151,25 @@ function GateSummary({ rows, gate }: { rows: ForecastRow[]; gate: ForecastGateSe
   if (rows.length === 0) return null;
   const main = counts.find((c) => c.horizon === 30) ?? counts[0];
   const others = counts.filter((c) => c !== main);
+  // The backend writes Forecast_{h}_Gated_Naive only when the gate is enabled (null otherwise), so in
+  // shadow mode no outcome is recorded: say so instead of printing zeros.
+  if (!gate.enabled) {
+    return (
+      <div style={captionStyle} data-testid="forecast-gate-summary">
+        <strong style={{ color: theme.textSecondary }}>Is forecasting working?</strong>{" "}
+        <span data-testid="forecast-gate-summary-main">
+          Gate in shadow: per-symbol gate outcomes are not recorded in the snapshot (run forecast_skill_report --gate).
+        </span>
+        <span data-testid="forecast-gate-summary-shadow"> The plain blend is what is published.</span>
+      </div>
+    );
+  }
   return (
     <div style={captionStyle} data-testid="forecast-gate-summary">
       <strong style={{ color: theme.textSecondary }}>Is forecasting working?</strong>{" "}
-      <span data-testid="forecast-gate-summary-main">{fmtGateCounts(main, rows.length, gate.enabled)}</span>
-      {!gate.enabled && (
-        <span data-testid="forecast-gate-summary-shadow">
-          {" "}
-          — the gate is in shadow: these are the counts it would decide; the plain blend is what is published.
-        </span>
-      )}
+      <span data-testid="forecast-gate-summary-main">{fmtGateCounts(main, rows.length)}</span>
       <div data-testid="forecast-gate-summary-others">
-        {others
-          .map((c) => `${c.horizon}d: ${c.model} model / ${c.naive} naive / ${c.unknown} unknown${c.fallback > 0 ? ` / ${c.fallback} fallback` : ""}`)
-          .join(" \u00b7 ")}
+        {others.map((c) => fmtGateOther(c, rows.length)).join(" \u00b7 ")}
       </div>
     </div>
   );
@@ -612,14 +619,15 @@ export function ForecastViewer({ embedded = false }: { embedded?: boolean } = {}
   const [remembered, setRemembered] = usePersistedState<string | null>("forecasts:last-symbol", null);
   const symbol = requested ?? remembered ?? view.data?.rows[0]?.symbol ?? null;
   const row = symbol ? view.data?.rows.find((r) => r.symbol === symbol) ?? null : null;
-  const select = useCallback(
-    (sym: string) => {
-      const next = sym.trim().toUpperCase();
-      setRemembered(next || null);
-      setSearchParams({ symbol: next }, { replace: true });
-    },
-    [setRemembered, setSearchParams]
-  );
+  // Setter identities can change between renders; keep them in a ref so `select` (and the memoised
+  // UniverseRow it feeds) stays referentially stable.
+  const settersRef = useRef({ setRemembered, setSearchParams });
+  settersRef.current = { setRemembered, setSearchParams };
+  const select = useCallback((sym: string) => {
+    const next = sym.trim().toUpperCase();
+    settersRef.current.setRemembered(next || null);
+    settersRef.current.setSearchParams({ symbol: next }, { replace: true });
+  }, []);
 
   const zReason = useMemo(
     () =>
