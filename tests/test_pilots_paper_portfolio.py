@@ -25,6 +25,15 @@ def _naive(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc).replace(tzinfo=None)
 
 
+@pytest.fixture(autouse=True)
+def _per_test_output_dir(tmp_path, monkeypatch):
+    """Each test gets its own OUTPUT_DIR. The session-wide one is shared by
+    every xdist worker, so ``test_detail_sector_from_state_snapshot``'s
+    ``state_snapshot.json`` (sector "Energy") was read by a test on another
+    worker that expects no sector (seen in ``make local-ci``, 2026-11-25)."""
+    monkeypatch.setattr(settings, "OUTPUT_DIR", tmp_path / "output")
+
+
 @pytest.fixture
 def store():
     """Write-mode store on the isolated per-test DB (creates the tables)."""
