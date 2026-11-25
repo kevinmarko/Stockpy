@@ -368,7 +368,27 @@ class FMPPaperBroker(BrokerBase):
 
                         fallback_price = await asyncio.to_thread(_fallback)
                         if fallback_price is None:
-                            logger.warning(f"FMPPaperBroker: rejecting {intent.symbol}: {reason}")
+                            # Telemetry only (execution/stale_quote_rejects.py):
+                            # the reject below happens either way. A repeat for
+                            # the same symbol/side this ET session logs at
+                            # INFO with its running count.
+                            from execution import stale_quote_rejects
+
+                            n_rejects = stale_quote_rejects.record(
+                                intent.symbol,
+                                intent.side,
+                                quote_age_seconds=quote_age,
+                                reason=reason,
+                                strategy_id=getattr(intent, "strategy_id", None),
+                            )
+                            if n_rejects > 1:
+                                logger.info(
+                                    f"FMPPaperBroker: rejecting {intent.symbol}: {reason} "
+                                    f"(stale-quote reject #{n_rejects} for "
+                                    f"{intent.side.value} {intent.symbol} this session)"
+                                )
+                            else:
+                                logger.warning(f"FMPPaperBroker: rejecting {intent.symbol}: {reason}")
                             return self._error_result(
                                 client_order_id, f"Stale quote: {reason}", OrderStatus.REJECTED
                             )
