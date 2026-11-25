@@ -2666,6 +2666,123 @@ class TestFMPQuoteRejectsUnusablePrice:
         assert out.price == pytest.approx(100.0)
 
 
+_COMPOSITE_FMP_SETTINGS = dict(
+    MARKET_DATA_PROVIDER="fmp", FMP_API_KEY="test-key", FMP_FALLBACK_ENABLED=True,
+    FMP_QUOTES_ENABLED=True, FMP_BARS_ENABLED=True, FUNDAMENTALS_SOURCE="yahoo",
+)
+
+
+class TestFMPQuoteValidityB7:
+    """Backlog B7 (data sweep P3) follow-up: pins the rest of the brief's
+    cases on top of ``TestFMPQuoteRejectsUnusablePrice`` -- non-numeric
+    strings, numeric strings and valid prices passing through unchanged, the
+    bad quote never reaching the composite cache, and the composite BATCH
+    path falling back to yfinance. Mocked FMP payloads only (no network)."""
+
+    @pytest.mark.parametrize("bad", ["abc", "", "N/A", None, True, [], {}])
+    def test_non_numeric_price_raises(self, monkeypatch, bad):
+        from data.market_data import FMPProvider, MarketDataError
+
+        monkeypatch.setattr(
+            "data.fmp_client.quote",
+            lambda symbol: [{"symbol": "AAPL", "price": bad, "timestamp": 1700000000}],
+        )
+        with pytest.raises(MarketDataError):
+            FMPProvider(api_key="test-key-abc123").get_latest_quote("AAPL")
+
+    @pytest.mark.parametrize("raw, expected", [(187.25, 187.25), (42, 42.0), ("187.25", 187.25), (1e-4, 1e-4)])
+    def test_valid_price_is_unchanged(self, monkeypatch, raw, expected):
+        from data.market_data import FMPProvider
+
+        monkeypatch.setattr(
+            "data.fmp_client.quote",
+            lambda symbol: [{"symbol": "AAPL", "price": raw, "timestamp": 1700000000}],
+        )
+        q = FMPProvider(api_key="test-key-abc123").get_latest_quote("aapl")
+        assert q.symbol == "AAPL"
+        assert isinstance(q.price, float)
+        assert q.price == pytest.approx(expected)
+        assert q.source == "fmp"
+        assert math.isnan(q.bid) and math.isnan(q.ask)
+
+    @pytest.mark.parametrize("bad", _BAD_FMP_PRICES + ["abc"])
+    def test_bad_quote_is_not_cached_and_fallback_is_consulted(self, monkeypatch, bad):
+        from data.market_data import CompositeProvider, YFinanceProvider
+
+        fmp_calls = []
+
+        def _fmp_quote(symbol):
+            fmp_calls.append(symbol)
+            return [{"symbol": "AAPL", "price": bad, "timestamp": 1700000000}]
+
+        monkeypatch.setattr("data.fmp_client.quote", _fmp_quote)
+        with patch.multiple("settings.settings", **_COMPOSITE_FMP_SETTINGS):
+            cp = CompositeProvider()
+            yf_quote = _make_fake_quote("AAPL", "yfinance")
+            with patch.object(
+                YFinanceProvider, "get_latest_quote", return_value=yf_quote
+            ) as yf_mock:
+                out = cp.get_latest_quote("AAPL")
+        assert fmp_calls == ["AAPL"]
+        yf_mock.assert_called_once()
+        assert out is yf_quote
+        cached = cp._cache.get("AAPL")
+        assert cached is yf_quote
+        assert cached.source == "yfinance"
+
+    def test_bad_quote_without_fallback_raises_and_caches_nothing(self, monkeypatch):
+        from data.market_data import CompositeProvider, MarketDataError
+
+        fmp_calls = []
+
+        def _fmp_quote(symbol):
+            fmp_calls.append(symbol)
+            return [{"symbol": "AAPL", "price": float("nan"), "timestamp": 1700000000}]
+
+        monkeypatch.setattr("data.fmp_client.quote", _fmp_quote)
+        settings_no_fallback = dict(_COMPOSITE_FMP_SETTINGS, FMP_FALLBACK_ENABLED=False)
+        with patch.multiple("settings.settings", **settings_no_fallback):
+            cp = CompositeProvider()
+            with pytest.raises(MarketDataError):
+                cp.get_latest_quote("AAPL")
+            assert cp._cache.get("AAPL") is None
+            # A second call goes back to FMP: nothing was pinned for the TTL.
+            with pytest.raises(MarketDataError):
+                cp.get_latest_quote("AAPL")
+        assert fmp_calls == ["AAPL", "AAPL"]
+
+    @pytest.mark.parametrize("bad", [0, -3.0, float("nan"), "abc"])
+    def test_composite_batch_bad_row_falls_back_and_is_not_cached(self, monkeypatch, bad):
+        from data.market_data import CompositeProvider, YFinanceProvider
+
+        monkeypatch.setattr(
+            "data.fmp_client.batch_quote",
+            lambda symbols: [
+                {"symbol": "AAPL", "price": bad, "timestamp": 1700000000},
+                {"symbol": "MSFT", "price": 300.5, "timestamp": 1700000000},
+            ],
+        )
+        monkeypatch.setattr("data.fmp_client.is_endpoint_out_of_plan", lambda endpoint: False)
+        # The partial batch keeps FMP's single /quote in the chain; it is bad too.
+        monkeypatch.setattr(
+            "data.fmp_client.quote",
+            lambda symbol: [{"symbol": symbol, "price": bad, "timestamp": 1700000000}],
+        )
+        with patch.multiple("settings.settings", **_COMPOSITE_FMP_SETTINGS):
+            cp = CompositeProvider()
+            yf_quote = _make_fake_quote("AAPL", "yfinance")
+            with patch.object(
+                YFinanceProvider, "get_latest_quote", return_value=yf_quote
+            ) as yf_mock:
+                out = cp.get_quotes_batch(["AAPL", "MSFT"])
+        yf_mock.assert_called_once()
+        assert out["AAPL"] is yf_quote
+        assert out["MSFT"].source == "fmp"
+        assert out["MSFT"].price == pytest.approx(300.5)
+        assert cp._cache.get("AAPL") is yf_quote
+        assert cp._cache.get("MSFT").price == pytest.approx(300.5)
+
+
 class TestYFinanceQuoteTimestampIsTheBarTime:
     """O1: a yfinance quote's ``timestamp`` is the real time of yfinance's
     newest 1-minute bar, never the fetch time; ``None`` with a reason when no

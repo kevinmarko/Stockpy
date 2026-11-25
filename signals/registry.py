@@ -4,8 +4,10 @@ InvestYo Quant Platform - Signal Registry
 Manages the registration and execution of pluggable SignalModules.
 """
 
+import copy
+import dataclasses
 import logging
-from typing import Dict
+from typing import Any, Dict, Optional
 import pandas as pd
 
 from signals.base import SignalModule, SignalContext, SignalOutput
@@ -33,6 +35,35 @@ def _operator_disabled_modules() -> frozenset:
         return frozenset()
 
 
+def _snapshot_context(context: Any) -> Optional[Dict[str, Any]]:
+    """Shallow copy of every field of a dataclass ``SignalContext`` (each
+    dict field copied, so an in-place write to it is undone by restoring).
+    ``None`` for a non-dataclass context (e.g. ``None`` in unit tests): then
+    there is nothing to roll back.
+    """
+    if context is None or not dataclasses.is_dataclass(context):
+        return None
+    snap = {}
+    for f in dataclasses.fields(context):
+        value = getattr(context, f.name, None)
+        snap[f.name] = copy.copy(value) if isinstance(value, (dict, list, set)) else value
+    return snap
+
+
+def _restore_context(context: Any, snap: Optional[Dict[str, Any]]) -> None:
+    """Put ``context`` back to ``snap`` (see ``_snapshot_context``). Never raises."""
+    if snap is None:
+        return
+    for name, value in snap.items():
+        try:
+            setattr(context, name, value)
+        except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
+            logger.warning(
+                "SignalRegistry.run_pre_compute: could not restore context field %r (%s).",
+                name, exc,
+            )
+
+
 class SignalRegistry:
     """Registry that maintains and executes pluggable signal modules."""
 
@@ -41,7 +72,13 @@ class SignalRegistry:
         # Names whose pre_compute the last run_pre_compute() skipped (operator
         # disabled). Their vectorized "introspection" outputs are neutral
         # placeholders, so the signal score panel must not record them.
+        # It also holds every name in last_pre_compute_failed below.
         self.last_pre_compute_skipped: frozenset = frozenset()
+        # Names whose pre_compute RAISED in the last run_pre_compute(). Their
+        # context fields were rolled back to empty and compute_all /
+        # compute_all_vectorized leave them out until the next
+        # run_pre_compute() (an honest gap, never a placeholder 0.0).
+        self.last_pre_compute_failed: frozenset = frozenset()
 
     def register(self, module: SignalModule) -> None:
         """Registers a signal module instance.
@@ -113,9 +150,18 @@ class SignalRegistry:
         context : SignalContext
             Shared context whose ``xsec_percentile_ranks`` dict is populated
             in-place by any cross-sectional module's ``pre_compute``.
+
+        Per-module isolation (CONSTRAINT #6, backlog B1): a module whose
+        ``pre_compute`` raises is logged at WARNING with its name and the
+        exception, the context is rolled back to its state before that module
+        ran (so a half-written field stays absent, never partial or 0.0 --
+        CONSTRAINT #4), the name goes into ``last_pre_compute_failed`` (and
+        ``last_pre_compute_skipped``), and the next module runs. Before this,
+        one raise aborted every later module and the StrategyEval step.
         """
         disabled = _operator_disabled_modules()
         skipped = []
+        failed = []
         for name, module in self._modules.items():
             if name in disabled:
                 # The aggregator drops a disabled module's output anyway
@@ -127,8 +173,20 @@ class SignalRegistry:
                 # NaN/"" (honest: the module did not run).
                 skipped.append(name)
                 continue
-            module.pre_compute(universe_df, context)
-        self.last_pre_compute_skipped = frozenset(skipped)
+            snap = _snapshot_context(context)
+            try:
+                module.pre_compute(universe_df, context)
+            except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
+                _restore_context(context, snap)
+                failed.append(name)
+                logger.warning(
+                    "SignalRegistry.run_pre_compute: module '%s' pre_compute raised "
+                    "%s: %s -- its context fields are left empty and it is left out "
+                    "of this cycle's scores; the other modules continue.",
+                    name, type(exc).__name__, exc,
+                )
+        self.last_pre_compute_failed = frozenset(failed)
+        self.last_pre_compute_skipped = frozenset(skipped) | self.last_pre_compute_failed
         if skipped:
             logger.debug(
                 "SignalRegistry.run_pre_compute: skipped disabled module(s) %s "
@@ -157,7 +215,12 @@ class SignalRegistry:
             Dict mapping signal names to SignalOutputs.
         """
         outputs = {}
+        failed_pre = self.last_pre_compute_failed
         for name, module in self._modules.items():
+            if name in failed_pre:
+                # pre_compute raised this cycle (logged once there): its
+                # context fields are empty, so any output would be a placeholder.
+                continue
             missing = [f for f in module.required_features if f not in row]
             if missing:
                 logger.warning(
@@ -165,11 +228,19 @@ class SignalRegistry:
                     name, missing,
                 )
                 continue
-            outputs[name] = module.compute(row, context)
+            try:
+                outputs[name] = module.compute(row, context)
+            except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
+                # Same graduated degrade as the missing-feature skip above:
+                # absent from the dict (never a 0.0), the others still run.
+                logger.warning(
+                    "Signal '%s' left out: compute raised %s: %s.",
+                    name, type(exc).__name__, exc,
+                )
         return outputs
 
     def compute_all_vectorized(self, df: pd.DataFrame, context: SignalContext) -> Dict[str, pd.DataFrame]:
-        """Same per-cycle skip as compute_all() above, keyed on DataFrame columns.
+        """Same per-cycle skip and per-module isolation as compute_all() above, keyed on DataFrame columns.
 
         Args:
             df: pandas DataFrame representing indicator features for all tickers.
@@ -179,7 +250,10 @@ class SignalRegistry:
             Dict mapping signal names to output DataFrames (with columns score, confidence, explanation, meta_label_proba).
         """
         outputs = {}
+        failed_pre = self.last_pre_compute_failed
         for name, module in self._modules.items():
+            if name in failed_pre:
+                continue  # pre_compute raised this cycle (see compute_all)
             missing = [f for f in module.required_features if f not in df.columns]
             if missing:
                 logger.warning(
@@ -187,7 +261,16 @@ class SignalRegistry:
                     name, missing,
                 )
                 continue
-            outputs[name] = module.compute_vectorized(df, context)
+            try:
+                outputs[name] = module.compute_vectorized(df, context)
+            except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
+                # Before: one module raising failed the whole batch and the
+                # caller fell back to the per-ticker path for every module.
+                logger.warning(
+                    "Signal '%s' left out of the vectorized batch: compute_vectorized "
+                    "raised %s: %s.",
+                    name, type(exc).__name__, exc,
+                )
         return outputs
 
 

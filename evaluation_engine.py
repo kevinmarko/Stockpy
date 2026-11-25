@@ -1027,10 +1027,21 @@ class EvaluationEngine:
         transactions_store: Optional["TransactionsStore"] = None,
         account_equity: Optional[float] = None,
         unmeasured_held_symbols: Optional[List[str]] = None,
+        assess_portfolio_heat: bool = True,
     ) -> pd.DataFrame:
         """
         Main execution method mapping MAE, MFE, Portfolio Heat, and Brinson-Fachler
         metrics identically to internal DTO keys requested by config.py.
+
+        ``assess_portfolio_heat``: False for a caller whose frame is not a book
+        (``pilots/retrospective_composer.py`` evaluates ONE closed trade's
+        excursion). Heat and the heat-limit halt are then skipped entirely:
+        ``Portfolio_Heat`` is NaN (not measured, never 0.0), no signal is
+        rewritten and no cycle-level heat warning is logged. Before 2026-11-25
+        every composed trade logged "Portfolio heat unmeasured (NaN; account
+        equity unknown)", which flooded the daemon log
+        (``docs/known_issues/paper_heat_account_equity_unknown_2026_11.md``).
+        The pipeline's call keeps the default (True).
 
         ``account_equity``: the equity of the account whose holdings
         ``position_size`` describes -- the Portfolio Heat denominator (see
@@ -1279,14 +1290,18 @@ class EvaluationEngine:
             else:
                 df['stop_loss_pct'] = np.nan
 
-        portfolio_heat = self.calculate_portfolio_heat(df, account_equity=account_equity)
-        # NaN (-> JSON null) when heat cannot be computed; never a fabricated 0.0.
-        df['Portfolio_Heat'] = portfolio_heat
+        if not assess_portfolio_heat:
+            # Not a book (see the docstring): heat is not measured here.
+            df['Portfolio_Heat'] = np.nan
+        else:
+            portfolio_heat = self.calculate_portfolio_heat(df, account_equity=account_equity)
+            # NaN (-> JSON null) when heat cannot be computed; never a fabricated 0.0.
+            df['Portfolio_Heat'] = portfolio_heat
 
         # SYSTEMIC HALT LOGIC -- fails closed on a partly measured book; see
         # _heat_limit_breached for the exact rules (the reported heat stays
         # NaN whenever any held position is unmeasured).
-        if self._heat_limit_breached(
+        if assess_portfolio_heat and self._heat_limit_breached(
             df, portfolio_heat, account_equity,
             unmeasured_held_symbols=unmeasured_held_symbols,
         ):
