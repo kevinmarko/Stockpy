@@ -204,7 +204,23 @@ def read_study_legs(store: Any, studies: Any, *, strict: bool = True) -> Any:
     non_empty = [f for f in frames if len(f)]
     if not non_empty:
         return frames[0]
-    df = non_empty[0] if len(non_empty) == 1 else pd.concat(non_empty, ignore_index=True)
+    if len(non_empty) == 1:
+        df = non_empty[0]
+    else:
+        import warnings
+
+        # A column that is all None in one frame (e.g. net_ret while every leg
+        # is open) is object dtype there; pandas deprecates ignoring all-NA
+        # entries in concat, so restore the numeric dtype explicitly.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FutureWarning)
+            df = pd.concat(non_empty, ignore_index=True)
+        for col in df.columns:
+            if df[col].dtype != object:
+                continue
+            kinds = {f[col].dtype.kind for f in non_empty if col in f.columns and f[col].notna().any()}
+            if kinds and kinds <= {"i", "u", "f"}:
+                df[col] = pd.to_numeric(df[col], errors="coerce")
     if "id" in df.columns:
         df = df.sort_values("id", kind="stable").reset_index(drop=True)
     return df
@@ -225,7 +241,11 @@ def count_legs_before_start(store: Any, study: Any) -> Optional[int]:
         from data.rule_shadow_store import RuleShadowLeg
 
         engine = store.engine
-        if not sa_inspect(engine).has_table(RuleShadowLeg.__tablename__):
+        # The store's own (cached) existence check when it has one.
+        has_table = getattr(store, "_has_table", None)
+        exists = (has_table(RuleShadowLeg.__tablename__) if callable(has_table)
+                  else sa_inspect(engine).has_table(RuleShadowLeg.__tablename__))
+        if not exists:
             return 0
         cut = rebased.astimezone(timezone.utc).replace(tzinfo=None)  # the column is naive UTC
         stmt = (select(func.count()).select_from(RuleShadowLeg)

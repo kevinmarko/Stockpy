@@ -653,3 +653,19 @@ def test_frozen_read_entry_profiles_compared_through_freeze_identity(monkeypatch
     body.pop("entry_profiles")  # predates the key: not judged on it
     _frozen_with_path.write_text(json.dumps(body))
     assert _one(tmp_path)["read_state"] == "frozen"
+
+
+def test_read_study_legs_keeps_numeric_dtype_across_an_all_none_frame(monkeypatch):
+    import warnings
+
+    a, b = replace(SMALL, study_id="a"), replace(SMALL, study_id="b")
+    cut = datetime(2026, 11, 25, 20, 45, tzinfo=timezone.utc)
+    monkeypatch.setattr(prs, "study_start", lambda s: (cut, cut) if s.study_id == "b" else (None, cut))
+    store = _PushdownStore({
+        ("a",): pd.DataFrame({"id": [1], "study_id": ["a"], "net_ret": [0.02]}),
+        ("b",): pd.DataFrame({"id": [2], "study_id": ["b"], "net_ret": pd.Series([None], dtype=object)}),
+    })
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        df = prs.read_study_legs(store, [a, b])
+    assert df["net_ret"].dtype.kind == "f" and df["net_ret"].isna().tolist() == [False, True]

@@ -216,11 +216,10 @@ def _entries(study: Any, frozen: bool) -> Dict[str, Any]:
     legs entered before the study's start instant (a re-base): those ran the
     earlier arm definitions and never show under the current arm letters.
     ``excluded_before_start`` counts the dropped LEGS (shadow-ledger rows)."""
-    from pilots.rule_studies import (  # noqa: PLC0415
-        _read_frame_pushdown_supported, count_legs_before_start, read_study_legs)
-
     try:
         from data.rule_shadow_store import RuleShadowStore  # noqa: PLC0415
+        from pilots.rule_studies import (  # noqa: PLC0415
+            _read_frame_pushdown_supported, count_legs_before_start, read_study_legs)
 
         store = RuleShadowStore(readonly=True)
         pushdown = _read_frame_pushdown_supported(store)

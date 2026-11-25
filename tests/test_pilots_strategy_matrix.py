@@ -692,10 +692,11 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # zoneinfo: the 00:00 ET start fallback before execution.rule_studies.study_starts_at exists.
         # inspect/pandas/sqlalchemy (lazy, read_study_legs / count_legs_before_start):
         # the read_frame pushdown signature probe, concatenating the per-study
-        # frames, and one COUNT on rule_shadow_legs -- the same libraries
+        # frames (warnings: quiet pandas' all-NA concat deprecation), and one COUNT
+        # on rule_shadow_legs -- the same libraries
         # data.rule_shadow_store already loads.
         allowed = allowed | {"copy", "data", "datetime", "execution", "threading", "time", "zoneinfo",
-                             "inspect", "pandas", "sqlalchemy"}
+                             "inspect", "pandas", "sqlalchemy", "warnings"}
     if module_name == "rule_study_lab":
         # GET /strategy/rule-studies/{id}/detail + /promotions: every project
         # import is lazy, inside a function -- execution.rule_studies (registry),
