@@ -208,7 +208,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 439,
+  "files_scanned": 440,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MACRO_SCORE_PENALTY",
@@ -590,9 +590,9 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 998,
+    "attr": 999,
     "factory_param": 4,
-    "getattr_const": 421,
+    "getattr_const": 422,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {

@@ -13737,6 +13737,23 @@ export const mockApi = {
   async getPaperBrokerPositions() {
     return paperPositions;
   },
+  async getPaperPortfolio() {
+    return delay(MOCK_PAPER_PORTFOLIO);
+  },
+  async getPaperPositionDetail(symbol: string) {
+    const sym = symbol.toUpperCase();
+    if (sym === MOCK_PAPER_POSITION_DETAIL.symbol) return delay(MOCK_PAPER_POSITION_DETAIL);
+    const legs = MOCK_PAPER_PORTFOLIO.positions.filter((p) => p.symbol === sym);
+    if (legs.length === 0) return delay(mockPaperPositionNotHeld(sym));
+    return delay({
+      ...mockPaperPositionNotHeld(sym),
+      legs: legs.map((l) => ({ ...l, stop: null, stop_reason: l.owner_kind === "main_pipeline" ? "entry ATR unavailable" : "not main_pipeline" })),
+      net_qty: legs.reduce((a, l) => a + l.qty, 0),
+      net_value: legs.some((l) => l.market_value == null) ? null : legs.reduce((a, l) => a + (l.market_value as number), 0),
+      orders: paperOrders.filter((o) => o.symbol === sym),
+      closed_trades: paperClosedTrades.filter((t) => t.symbol === sym),
+    });
+  },
   async getPaperBrokerOrders(_limit?: number) {
     return paperOrders;
   },
@@ -14629,6 +14646,805 @@ function ensureMockPaperAccountSeeded(): void {
     paperAccountInitialized = true;
   }
 }
+/**
+ * Paper portfolio workbench fixtures (GET /pilots/paper-broker/portfolio,
+ * /pilots/paper-broker/positions/{symbol}/detail). A 20-position slice of the live
+ * paper book on 2026-11-25, with honest branches: one module position is unpriced
+ * (null mark, excluded from P&L sums and counted in unpriced_positions), ABR has no
+ * entry time, and the macd-trend SPY leg is a SHORT (negative market value).
+ */
+export const MOCK_PAPER_PORTFOLIO: import("./types").PaperPortfolioResponse = {
+ "generated_at": "2026-11-25T15:00:00+00:00",
+ "error": null,
+ "account": {
+  "equity": 94624.19,
+  "cash": 68337.96,
+  "long_value": 9974.57,
+  "short_value": -1992.32,
+  "gross_exposure": 11966.89,
+  "net_exposure": 7982.25,
+  "gross_pct": 0.12647,
+  "net_pct": 0.08436
+ },
+ "unrealized_pl": -391.8,
+ "unpriced_positions": 1,
+ "positions": [
+  {
+   "symbol": "MFIN",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "owner_label": "main_pipeline",
+   "counts_toward_track_record": true,
+   "side": "long",
+   "qty": 24.950032,
+   "avg_cost": 9.705,
+   "current_price": 9.69,
+   "market_value": 241.77,
+   "unrealized_pl": -0.37,
+   "unrealized_pl_pct": -0.00155,
+   "pct_of_equity": 0.00256,
+   "entry_ts": "2026-11-17T15:00:00+00:00",
+   "holding_days": 8.3
+  },
+  {
+   "symbol": "WTM",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "owner_label": "main_pipeline",
+   "counts_toward_track_record": true,
+   "side": "long",
+   "qty": 0.108726,
+   "avg_cost": 2213.084,
+   "current_price": 2210.6,
+   "market_value": 240.35,
+   "unrealized_pl": -0.27,
+   "unrealized_pl_pct": -0.00112,
+   "pct_of_equity": 0.00254,
+   "entry_ts": "2026-11-18T15:01:00+00:00",
+   "holding_days": 7.3
+  },
+  {
+   "symbol": "AM",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "owner_label": "main_pipeline",
+   "counts_toward_track_record": true,
+   "side": "long",
+   "qty": 24.82492,
+   "avg_cost": 19.77,
+   "current_price": 20.1,
+   "market_value": 498.98,
+   "unrealized_pl": 8.19,
+   "unrealized_pl_pct": 0.01669,
+   "pct_of_equity": 0.00527,
+   "entry_ts": "2026-11-19T15:02:00+00:00",
+   "holding_days": 6.3
+  },
+  {
+   "symbol": "CRAI",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "owner_label": "main_pipeline",
+   "counts_toward_track_record": true,
+   "side": "long",
+   "qty": 1.737655,
+   "avg_cost": 228.9399,
+   "current_price": 224.42,
+   "market_value": 389.96,
+   "unrealized_pl": -7.85,
+   "unrealized_pl_pct": -0.01974,
+   "pct_of_equity": 0.00412,
+   "entry_ts": "2026-11-20T15:03:00+00:00",
+   "holding_days": 5.3
+  },
+  {
+   "symbol": "NXST",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "owner_label": "main_pipeline",
+   "counts_toward_track_record": true,
+   "side": "long",
+   "qty": 1.916984,
+   "avg_cost": 205.8178,
+   "current_price": 205.13,
+   "market_value": 393.23,
+   "unrealized_pl": -1.32,
+   "unrealized_pl_pct": -0.00334,
+   "pct_of_equity": 0.00416,
+   "entry_ts": "2026-11-21T15:04:00+00:00",
+   "holding_days": 4.3
+  },
+  {
+   "symbol": "STX",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "owner_label": "main_pipeline",
+   "counts_toward_track_record": true,
+   "side": "long",
+   "qty": 0.740182,
+   "avg_cost": 482.0,
+   "current_price": 482.48,
+   "market_value": 357.12,
+   "unrealized_pl": 0.36,
+   "unrealized_pl_pct": 0.001,
+   "pct_of_equity": 0.00377,
+   "entry_ts": "2026-11-22T15:05:00+00:00",
+   "holding_days": 3.3
+  },
+  {
+   "symbol": "FIX",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "owner_label": "main_pipeline",
+   "counts_toward_track_record": true,
+   "side": "long",
+   "qty": 0.332291,
+   "avg_cost": 1106.61,
+   "current_price": 1096.56,
+   "market_value": 364.38,
+   "unrealized_pl": -3.34,
+   "unrealized_pl_pct": -0.00908,
+   "pct_of_equity": 0.00385,
+   "entry_ts": "2026-11-23T15:06:00+00:00",
+   "holding_days": 2.3
+  },
+  {
+   "symbol": "PBF",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "owner_label": "main_pipeline",
+   "counts_toward_track_record": true,
+   "side": "long",
+   "qty": 6.479865,
+   "avg_cost": 58.13,
+   "current_price": 57.81,
+   "market_value": 374.6,
+   "unrealized_pl": -2.07,
+   "unrealized_pl_pct": -0.0055,
+   "pct_of_equity": 0.00396,
+   "entry_ts": "2026-11-17T15:07:00+00:00",
+   "holding_days": 8.3
+  },
+  {
+   "symbol": "PK",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "owner_label": "main_pipeline",
+   "counts_toward_track_record": true,
+   "side": "long",
+   "qty": 24.143543,
+   "avg_cost": 15.94,
+   "current_price": 16.02,
+   "market_value": 386.78,
+   "unrealized_pl": 1.93,
+   "unrealized_pl_pct": 0.00502,
+   "pct_of_equity": 0.00409,
+   "entry_ts": "2026-11-18T15:08:00+00:00",
+   "holding_days": 7.3
+  },
+  {
+   "symbol": "WMT",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "owner_label": "main_pipeline",
+   "counts_toward_track_record": true,
+   "side": "long",
+   "qty": 2.971523,
+   "avg_cost": 132.37,
+   "current_price": 132.31,
+   "market_value": 393.16,
+   "unrealized_pl": -0.18,
+   "unrealized_pl_pct": -0.00045,
+   "pct_of_equity": 0.00415,
+   "entry_ts": "2026-11-19T15:09:00+00:00",
+   "holding_days": 6.3
+  },
+  {
+   "symbol": "ABR",
+   "strategy_id": "Manual Trade",
+   "owner_kind": "manual",
+   "owner_label": "Manual Trade",
+   "counts_toward_track_record": false,
+   "side": "long",
+   "qty": 95.2381,
+   "avg_cost": 5.25,
+   "current_price": 1.1,
+   "market_value": 104.76,
+   "unrealized_pl": -395.24,
+   "unrealized_pl_pct": -0.79048,
+   "pct_of_equity": 0.00111,
+   "entry_ts": null,
+   "holding_days": null
+  },
+  {
+   "symbol": "GOOG",
+   "strategy_id": "Manual Trade",
+   "owner_kind": "manual",
+   "owner_label": "Manual Trade",
+   "counts_toward_track_record": false,
+   "side": "long",
+   "qty": 12.0,
+   "avg_cost": 276.58,
+   "current_price": 276.58,
+   "market_value": 3318.96,
+   "unrealized_pl": 0.0,
+   "unrealized_pl_pct": 0.0,
+   "pct_of_equity": 0.03508,
+   "entry_ts": "2026-11-21T15:01:00+00:00",
+   "holding_days": 4.3
+  },
+  {
+   "symbol": "SPY",
+   "strategy_id": "macd-trend/MACD_LongShort",
+   "owner_kind": "pilot",
+   "owner_label": "macd-trend/MACD_LongShort",
+   "counts_toward_track_record": false,
+   "side": "short",
+   "qty": -2.77181,
+   "avg_cost": 721.55,
+   "current_price": 718.78,
+   "market_value": -1992.32,
+   "unrealized_pl": 7.68,
+   "unrealized_pl_pct": -0.00384,
+   "pct_of_equity": 0.02106,
+   "entry_ts": "2026-11-22T15:02:00+00:00",
+   "holding_days": 3.3
+  },
+  {
+   "symbol": "SPY",
+   "strategy_id": "rsi-reversal/RSI14_OversoldLong",
+   "owner_kind": "pilot",
+   "owner_label": "rsi-reversal/RSI14_OversoldLong",
+   "counts_toward_track_record": false,
+   "side": "long",
+   "qty": 2.77181,
+   "avg_cost": 721.55,
+   "current_price": 718.78,
+   "market_value": 1992.32,
+   "unrealized_pl": -7.68,
+   "unrealized_pl_pct": -0.00384,
+   "pct_of_equity": 0.02106,
+   "entry_ts": "2026-11-23T15:03:00+00:00",
+   "holding_days": 2.3
+  },
+  {
+   "symbol": "AGNC",
+   "strategy_id": "module/control_random",
+   "owner_kind": "module",
+   "owner_label": "control_random",
+   "counts_toward_track_record": false,
+   "side": "long",
+   "qty": 37.593984,
+   "avg_cost": 7.98,
+   "current_price": null,
+   "market_value": null,
+   "unrealized_pl": null,
+   "unrealized_pl_pct": null,
+   "pct_of_equity": null,
+   "entry_ts": "2026-11-17T15:04:00+00:00",
+   "holding_days": 8.3
+  },
+  {
+   "symbol": "STX",
+   "strategy_id": "module/cross_sectional_momentum",
+   "owner_kind": "module",
+   "owner_label": "cross_sectional_momentum",
+   "counts_toward_track_record": false,
+   "side": "long",
+   "qty": 0.624167,
+   "avg_cost": 480.12,
+   "current_price": 482.48,
+   "market_value": 301.15,
+   "unrealized_pl": 1.47,
+   "unrealized_pl_pct": 0.00492,
+   "pct_of_equity": 0.00318,
+   "entry_ts": "2026-11-18T15:05:00+00:00",
+   "holding_days": 7.3
+  },
+  {
+   "symbol": "DIV",
+   "strategy_id": "module/multifactor",
+   "owner_kind": "module",
+   "owner_label": "multifactor",
+   "counts_toward_track_record": false,
+   "side": "long",
+   "qty": 16.255757,
+   "avg_cost": 18.455,
+   "current_price": 18.5,
+   "market_value": 300.73,
+   "unrealized_pl": 0.73,
+   "unrealized_pl_pct": 0.00244,
+   "pct_of_equity": 0.00318,
+   "entry_ts": "2026-11-19T15:06:00+00:00",
+   "holding_days": 6.3
+  },
+  {
+   "symbol": "IDXX",
+   "strategy_id": "module/news_catalyst",
+   "owner_kind": "module",
+   "owner_label": "news_catalyst",
+   "counts_toward_track_record": false,
+   "side": "long",
+   "qty": 0.430018,
+   "avg_cost": 697.6447,
+   "current_price": 712.08,
+   "market_value": 306.21,
+   "unrealized_pl": 6.21,
+   "unrealized_pl_pct": 0.02069,
+   "pct_of_equity": 0.00324,
+   "entry_ts": "2026-11-20T15:07:00+00:00",
+   "holding_days": 5.3
+  },
+  {
+   "symbol": "CBOE",
+   "strategy_id": "rulearm/s3_entry_rules/C",
+   "owner_kind": "rulearm",
+   "owner_label": "s3_entry_rules/C",
+   "counts_toward_track_record": false,
+   "side": "long",
+   "qty": 0.013912,
+   "avg_cost": 365.62,
+   "current_price": 362.52,
+   "market_value": 5.04,
+   "unrealized_pl": -0.04,
+   "unrealized_pl_pct": -0.00848,
+   "pct_of_equity": 5e-05,
+   "entry_ts": "2026-11-21T15:08:00+00:00",
+   "holding_days": 4.3
+  },
+  {
+   "symbol": "RNR",
+   "strategy_id": "rulearm/s3_entry_rules/C",
+   "owner_kind": "rulearm",
+   "owner_label": "s3_entry_rules/C",
+   "counts_toward_track_record": false,
+   "side": "long",
+   "qty": 0.014796,
+   "avg_cost": 343.76,
+   "current_price": 342.98,
+   "market_value": 5.07,
+   "unrealized_pl": -0.01,
+   "unrealized_pl_pct": -0.00227,
+   "pct_of_equity": 5e-05,
+   "entry_ts": "2026-11-22T15:09:00+00:00",
+   "holding_days": 3.3
+  }
+ ],
+ "owners": [
+  {
+   "owner_kind": "main_pipeline",
+   "label": "Main pipeline",
+   "counts_toward_track_record": true,
+   "positions": 10,
+   "strategies": 1,
+   "long_value": 3640.33,
+   "short_value": 0,
+   "net_value": 3640.33,
+   "pct_of_equity": 0.03847,
+   "unrealized_pl": -4.92,
+   "unpriced_positions": 0
+  },
+  {
+   "owner_kind": "pilot",
+   "label": "Pilot sleeves",
+   "counts_toward_track_record": false,
+   "positions": 2,
+   "strategies": 2,
+   "long_value": 1992.32,
+   "short_value": -1992.32,
+   "net_value": 0.0,
+   "pct_of_equity": 0.04211,
+   "unrealized_pl": 0.0,
+   "unpriced_positions": 0
+  },
+  {
+   "owner_kind": "module",
+   "label": "Module sleeves",
+   "counts_toward_track_record": false,
+   "positions": 4,
+   "strategies": 4,
+   "long_value": 908.09,
+   "short_value": 0,
+   "net_value": 908.09,
+   "pct_of_equity": 0.0096,
+   "unrealized_pl": 8.41,
+   "unpriced_positions": 1
+  },
+  {
+   "owner_kind": "rulearm",
+   "label": "Rule-arm sleeves",
+   "counts_toward_track_record": false,
+   "positions": 2,
+   "strategies": 1,
+   "long_value": 10.11,
+   "short_value": 0,
+   "net_value": 10.11,
+   "pct_of_equity": 0.00011,
+   "unrealized_pl": -0.05,
+   "unpriced_positions": 0
+  },
+  {
+   "owner_kind": "manual",
+   "label": "Manual trades",
+   "counts_toward_track_record": false,
+   "positions": 2,
+   "strategies": 1,
+   "long_value": 3423.72,
+   "short_value": 0,
+   "net_value": 3423.72,
+   "pct_of_equity": 0.03618,
+   "unrealized_pl": -395.24,
+   "unpriced_positions": 0
+  }
+ ],
+ "contributors": [
+  {
+   "symbol": "AM",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "unrealized_pl": 8.19,
+   "unrealized_pl_pct": 0.01669
+  },
+  {
+   "symbol": "SPY",
+   "strategy_id": "macd-trend/MACD_LongShort",
+   "owner_kind": "pilot",
+   "unrealized_pl": 7.68,
+   "unrealized_pl_pct": -0.00384
+  },
+  {
+   "symbol": "IDXX",
+   "strategy_id": "module/news_catalyst",
+   "owner_kind": "module",
+   "unrealized_pl": 6.21,
+   "unrealized_pl_pct": 0.02069
+  },
+  {
+   "symbol": "PK",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "unrealized_pl": 1.93,
+   "unrealized_pl_pct": 0.00502
+  },
+  {
+   "symbol": "STX",
+   "strategy_id": "module/cross_sectional_momentum",
+   "owner_kind": "module",
+   "unrealized_pl": 1.47,
+   "unrealized_pl_pct": 0.00492
+  }
+ ],
+ "detractors": [
+  {
+   "symbol": "ABR",
+   "strategy_id": "Manual Trade",
+   "owner_kind": "manual",
+   "unrealized_pl": -395.24,
+   "unrealized_pl_pct": -0.79048
+  },
+  {
+   "symbol": "CRAI",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "unrealized_pl": -7.85,
+   "unrealized_pl_pct": -0.01974
+  },
+  {
+   "symbol": "SPY",
+   "strategy_id": "rsi-reversal/RSI14_OversoldLong",
+   "owner_kind": "pilot",
+   "unrealized_pl": -7.68,
+   "unrealized_pl_pct": -0.00384
+  },
+  {
+   "symbol": "FIX",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "unrealized_pl": -3.34,
+   "unrealized_pl_pct": -0.00908
+  },
+  {
+   "symbol": "PBF",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "unrealized_pl": -2.07,
+   "unrealized_pl_pct": -0.0055
+  }
+ ],
+ "concentration": {
+  "largest": {
+   "symbol": "GOOG",
+   "strategy_id": "Manual Trade",
+   "market_value": 3318.96,
+   "pct_of_equity": 0.03508
+  },
+  "top5_pct": 0.08661,
+  "multi_owner_symbols": [
+   {
+    "symbol": "STX",
+    "strategy_ids": [
+     "main_pipeline",
+     "module/cross_sectional_momentum"
+    ],
+    "net_value": 658.27
+   },
+   {
+    "symbol": "SPY",
+    "strategy_ids": [
+     "macd-trend/MACD_LongShort",
+     "rsi-reversal/RSI14_OversoldLong"
+    ],
+    "net_value": 0.0
+   }
+  ]
+ },
+ "realized": {
+  "trades": 33,
+  "realized_pnl": -5308.19,
+  "wins": 10,
+  "losses": 23,
+  "win_rate": 0.303,
+  "by_close_reason": [
+   {
+    "close_reason": "signal_risk_reduce",
+    "trades": 26,
+    "realized_pnl": -2909.21
+   },
+   {
+    "close_reason": "stop_atr",
+    "trades": 4,
+    "realized_pnl": -2397.69
+   },
+   {
+    "close_reason": "flatten",
+    "trades": 3,
+    "realized_pnl": -1.3
+   }
+  ],
+  "main_pipeline": {
+   "trades": 32,
+   "realized_pnl": -5307.19,
+   "win_rate": 0.3125
+  }
+ },
+ "track_record": {
+  "closed": 31,
+  "target": 50,
+  "reason": null
+ }
+};
+
+export const MOCK_PAPER_POSITION_DETAIL: import("./types").PaperPositionDetailResponse = {
+ "generated_at": "2026-11-25T15:00:00+00:00",
+ "symbol": "MFIN",
+ "error": null,
+ "legs": [
+  {
+   "symbol": "MFIN",
+   "strategy_id": "main_pipeline",
+   "owner_kind": "main_pipeline",
+   "owner_label": "main_pipeline",
+   "counts_toward_track_record": true,
+   "side": "long",
+   "qty": 24.950032,
+   "avg_cost": 9.705,
+   "current_price": 9.69,
+   "market_value": 241.77,
+   "unrealized_pl": -0.37,
+   "unrealized_pl_pct": -0.00155,
+   "pct_of_equity": 0.00256,
+   "entry_ts": "2026-11-17T15:00:00+00:00",
+   "holding_days": 8.3,
+   "stop": {
+    "level": 8.9772,
+    "distance_pct": 0.0794,
+    "multiple": 2.5,
+    "atr": 0.2911,
+    "atr_source": "entry_snapshot"
+   },
+   "stop_reason": null
+  }
+ ],
+ "net_qty": 24.950032,
+ "net_value": 241.77,
+ "sector": "Technology",
+ "sector_reason": null,
+ "price_history": {
+  "points": [
+   {
+    "date": "2026-10-20",
+    "close": 9.67
+   },
+   {
+    "date": "2026-10-21",
+    "close": 9.72
+   },
+   {
+    "date": "2026-10-22",
+    "close": 9.69
+   },
+   {
+    "date": "2026-10-23",
+    "close": 9.74
+   },
+   {
+    "date": "2026-10-26",
+    "close": 9.74
+   },
+   {
+    "date": "2026-10-27",
+    "close": 9.71
+   },
+   {
+    "date": "2026-10-28",
+    "close": 9.67
+   },
+   {
+    "date": "2026-10-29",
+    "close": 9.73
+   },
+   {
+    "date": "2026-10-30",
+    "close": 9.7
+   },
+   {
+    "date": "2026-11-02",
+    "close": 9.69
+   },
+   {
+    "date": "2026-11-03",
+    "close": 9.74
+   },
+   {
+    "date": "2026-11-04",
+    "close": 9.71
+   },
+   {
+    "date": "2026-11-05",
+    "close": 9.68
+   },
+   {
+    "date": "2026-11-06",
+    "close": 9.74
+   },
+   {
+    "date": "2026-11-09",
+    "close": 9.73
+   },
+   {
+    "date": "2026-11-10",
+    "close": 9.7
+   },
+   {
+    "date": "2026-11-11",
+    "close": 9.67
+   },
+   {
+    "date": "2026-11-12",
+    "close": 9.72
+   },
+   {
+    "date": "2026-11-13",
+    "close": 9.69
+   },
+   {
+    "date": "2026-11-16",
+    "close": 9.68
+   },
+   {
+    "date": "2026-11-17",
+    "close": 9.74
+   },
+   {
+    "date": "2026-11-18",
+    "close": 9.71
+   },
+   {
+    "date": "2026-11-19",
+    "close": 9.67
+   },
+   {
+    "date": "2026-11-20",
+    "close": 9.73
+   },
+   {
+    "date": "2026-11-23",
+    "close": 9.72
+   },
+   {
+    "date": "2026-11-24",
+    "close": 9.69
+   }
+  ],
+  "source": "historical_store"
+ },
+ "price_history_reason": null,
+ "orders": [
+  {
+   "order_id": "fef8058be560668a51c6157c294b927821909aa266ed3d61",
+   "symbol": "MFIN",
+   "side": "BUY",
+   "qty": 24.950032,
+   "price": 9.705,
+   "status": "filled",
+   "filled_qty": 24.950032,
+   "filled_avg_price": 9.705,
+   "created_at": "2026-11-23T19:58:27.348342+00:00",
+   "strategy_id": "main_pipeline",
+   "pilot_id": null,
+   "experiment_arm": null
+  },
+  {
+   "order_id": "c57c92ae9142d517a152bf264ecd8607c876a8743a5f5f78",
+   "symbol": "MFIN",
+   "side": "SELL",
+   "qty": 687.055367,
+   "price": 10.0936,
+   "status": "filled",
+   "filled_qty": 687.055367,
+   "filled_avg_price": 10.0936,
+   "created_at": "2026-11-06T14:57:37.585392+00:00",
+   "strategy_id": "main_pipeline",
+   "pilot_id": null,
+   "experiment_arm": null
+  }
+ ],
+ "closed_trades": [
+  {
+   "trade_id": 20,
+   "strategy_id": "main_pipeline",
+   "pilot_id": null,
+   "experiment_arm": null,
+   "symbol": "MFIN",
+   "side": "BUY",
+   "qty": 687.055367,
+   "entry_ts": "2026-11-02T14:43:51.166124+00:00",
+   "entry_price": 9.86,
+   "exit_ts": "2026-11-06T14:57:37.580160+00:00",
+   "exit_price": 10.0936,
+   "commission": 10.709133434504166,
+   "realized_pnl": 149.78700029669648,
+   "realized_pnl_pct": 0.02369168356997981,
+   "holding_period_days": 4.009564977268518,
+   "close_reason": "signal_risk_reduce",
+   "leg_group_id": null
+  }
+ ]
+};
+
+/** A symbol not held now: no legs, and an honest reason for the missing history and sector. */
+export function mockPaperPositionNotHeld(symbol: string): import("./types").PaperPositionDetailResponse {
+  return {
+    generated_at: MOCK_PAPER_PORTFOLIO.generated_at,
+    symbol,
+    error: null,
+    legs: [],
+    net_qty: 0,
+    net_value: null,
+    sector: null,
+    sector_reason: "no dashboard row for this symbol",
+    price_history: null,
+    price_history_reason: "no stored bars for this symbol",
+    orders: [],
+    closed_trades: [],
+  };
+}
+
+export const MOCK_PAPER_PORTFOLIO_ERROR: import("./types").PaperPortfolioResponse = {
+  generated_at: MOCK_PAPER_PORTFOLIO.generated_at,
+  error: "paper account unreadable: OperationalError: database is locked",
+  account: null,
+  unrealized_pl: null,
+  unpriced_positions: 0,
+  positions: [],
+  owners: [],
+  contributors: [],
+  detractors: [],
+  concentration: { largest: null, top5_pct: null, multi_owner_symbols: [] },
+  realized: { trades: 0, realized_pnl: null, wins: 0, losses: 0, win_rate: null, by_close_reason: [], main_pipeline: { trades: 0, realized_pnl: null, win_rate: null } },
+  track_record: { closed: null, target: null, reason: "paper account unreadable" },
+};
+
 let paperPositions: PaperBrokerPosition[] = [];
 // Honesty fixture: a REJECTED order (insufficient buying power) has no fill,
 // so data/paper_account_store.py::get_full_orders returns price null and

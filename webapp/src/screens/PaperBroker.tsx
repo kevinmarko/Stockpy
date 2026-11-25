@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { Link, useSearchParams } from "react-router";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Link, useLocation, useSearchParams } from "react-router";
 import { api } from "../api/client";
 import { useApi } from "../hooks/useApi";
 import { useMutation } from "../hooks/useMutation";
@@ -10,7 +10,9 @@ import { SymbolInput } from "../components/SymbolInput";
 import { theme } from "../theme";
 import { EquityOrderTicket } from "../components/EquityOrderTicket";
 import { TradeQualityControlsPanel } from "../components/TradeQualityControlsPanel";
-import type { Quote } from "../api/types";
+import type { PaperOwnerKind, PaperPortfolioResponse, Quote } from "../api/types";
+import { PortfolioAnalytics } from "../components/paper/PortfolioAnalytics";
+import { PositionWorkbench } from "../components/paper/PositionWorkbench";
 import { fmtUsd } from "../format";
 
 // Loading/error placeholder for the screen's core (always-on) data sections.
@@ -30,9 +32,18 @@ function CoreSectionError({ label, error }: { label: string; error: string }) {
   );
 }
 
+type PaperView = "portfolio" | "trade" | "orders" | "closed" | "controls";
+const PAPER_VIEWS: { id: PaperView; label: string }[] = [
+  { id: "portfolio", label: "Portfolio" },
+  { id: "trade", label: "Trade" },
+  { id: "orders", label: "Orders" },
+  { id: "closed", label: "Closed trades" },
+  { id: "controls", label: "Trade quality controls" },
+];
+
 export function PaperBroker() {
   const account = useApi(() => api.getPaperBrokerAccount());
-  const positions = useApi(() => api.getPaperBrokerPositions());
+  const portfolio = useApi<PaperPortfolioResponse>(() => api.getPaperPortfolio());
   const orders = useApi(() => api.getPaperBrokerOrders(100));
   const closedTrades = useApi(() => api.getPaperBrokerClosedTrades(100));
 
@@ -46,7 +57,7 @@ export function PaperBroker() {
   // lets the operator paper-trade a ticker outside the pipeline's
   // watchlist/universe, which the backend has always allowed
   // (execution/fmp_paper_broker.py has no watchlist/universe gate).
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [quickTradeSymbol, setQuickTradeSymbol] = useState<string | null>(null);
   const [quickTradeQuote, setQuickTradeQuote] = useState<Quote | null>(null);
   const [quickTradeError, setQuickTradeError] = useState<string | null>(null);
@@ -59,9 +70,42 @@ export function PaperBroker() {
     if (!resetMutation.error) {
       setShowResetModal(false);
       account.reload();
-      positions.reload();
+      portfolio.reload();
       orders.reload();
     }
+  };
+
+  // Which section is open. `?view=` keeps it linkable; the old
+  // `#trade-quality-controls` anchor (RuleStudiesPanel's CONTROLS_LINK) opens Controls.
+  const location = useLocation();
+  const viewParam = searchParams.get("view");
+  const view: PaperView =
+    PAPER_VIEWS.find((v) => v.id === viewParam)?.id ??
+    (location.hash === "#trade-quality-controls"
+      ? "controls"
+      : searchParams.get("quickTradeSymbol")
+        ? "trade"
+        : "portfolio");
+  const setView = (v: PaperView) => {
+    const next = new URLSearchParams(searchParams);
+    next.set("view", v);
+    setSearchParams(next, { replace: true });
+  };
+
+  // Workbench selection and owner filter live here so the analytics band can drive them.
+  const [ownerFilter, setOwnerFilter] = useState<PaperOwnerKind | null>(null);
+  const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
+  const defaultSymbol = useMemo(() => {
+    const rows = portfolio.data?.positions ?? [];
+    const priced = rows.filter((r) => r.market_value != null);
+    const main = priced.filter((r) => r.owner_kind === "main_pipeline");
+    const pool = main.length ? main : priced.length ? priced : rows;
+    return [...pool].sort((a, b) => Math.abs(b.market_value ?? 0) - Math.abs(a.market_value ?? 0))[0]?.symbol ?? null;
+  }, [portfolio.data]);
+  const activeSymbol = selectedSymbol ?? defaultSymbol;
+  const tradeFromWorkbench = (symbol: string) => {
+    setView("trade");
+    void handleQuickTradeSubmit(symbol);
   };
 
   // Last-request-wins: SymbolInput's Enter (and its exact-match auto-submit)
@@ -155,16 +199,62 @@ export function PaperBroker() {
       <div style={{ flex: 1, overflowY: "auto", padding: 24, display: "flex", flexDirection: "column", gap: 24 }}>
         <TabGuide tabKey="paper-broker" />
 
-        {/* Opt-in main_pipeline entry/exit rules (#1224/#1227/#1236): status at a
-            glance plus a typed-confirmation on/off at the runbook's proposed
-            starting value. */}
-        <TradeQualityControlsPanel />
+        {account.loading && !account.data && (
+          <CoreSectionLoading label="Loading account summary..." />
+        )}
+        {account.error && !account.data && (
+          <CoreSectionError label="Failed to load account summary" error={account.error} />
+        )}
+        {account.data && (
+          <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }} data-testid="paper-account-strip">
+            <div style={{ flex: "1 1 160px", padding: 16, background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}` }}>
+              <div style={{ color: theme.textSecondary, fontSize: 13, marginBottom: 4 }}>Equity</div>
+              <div style={{ fontSize: 24, fontWeight: 600 }}>${account.data.equity.toLocaleString("en-US", { minimumFractionDigits: 2 })}</div>
+            </div>
+            <div style={{ flex: "1 1 160px", padding: 16, background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}` }}>
+              <div style={{ color: theme.textSecondary, fontSize: 13, marginBottom: 4 }}>Cash</div>
+              <div style={{ fontSize: 24, fontWeight: 600 }}>${account.data.cash.toLocaleString("en-US", { minimumFractionDigits: 2 })}</div>
+            </div>
+            <div style={{ flex: "1 1 160px", padding: 16, background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}` }}>
+              <div style={{ color: theme.textSecondary, fontSize: 13, marginBottom: 4 }}>Buying Power</div>
+              <div style={{ fontSize: 24, fontWeight: 600 }}>${account.data.buying_power.toLocaleString("en-US", { minimumFractionDigits: 2 })}</div>
+            </div>
+          </div>
+        )}
 
+        <div role="tablist" aria-label="Paper Broker sections" style={{ display: "flex", gap: 4, flexWrap: "wrap", borderBottom: `1px solid ${theme.border}` }}>
+          {PAPER_VIEWS.map((v) => (
+            <button
+              key={v.id}
+              type="button"
+              role="tab"
+              aria-selected={view === v.id}
+              data-testid={`paper-view-${v.id}`}
+              onClick={() => setView(v.id)}
+              style={{
+                border: "none",
+                background: "none",
+                padding: "8px 14px",
+                cursor: "pointer",
+                fontSize: 14,
+                color: view === v.id ? theme.textPrimary : theme.textSecondary,
+                fontWeight: view === v.id ? 600 : 400,
+                borderBottom: `2px solid ${view === v.id ? theme.accent : "transparent"}`,
+                marginBottom: -1,
+              }}
+            >
+              {v.label}
+            </button>
+          ))}
+        </div>
+
+        {view === "trade" && (
+          <div role="tabpanel">
         {/* Quick Trade -- paper-trade ANY FMP-quotable symbol, not just what's
             already tracked in your watchlist/pipeline universe. Everything
             else on this screen (positions, orders)
             only ever surfaces symbols the platform already knows about. */}
-        <div style={{
+        <div data-testid="paper-quick-trade" style={{
           padding: 20,
           background: theme.surface,
           borderRadius: 8,
@@ -224,7 +314,7 @@ export function PaperBroker() {
                   setQuickTradeSymbol(null);
                   setQuickTradeQuote(null);
                   account.reload();
-                  positions.reload();
+                  portfolio.reload();
                   orders.reload();
                 }}
               />
@@ -232,117 +322,45 @@ export function PaperBroker() {
           )}
         </div>
 
-        {account.loading && !account.data && (
-          <CoreSectionLoading label="Loading account summary..." />
-        )}
-        {account.error && !account.data && (
-          <CoreSectionError label="Failed to load account summary" error={account.error} />
-        )}
-        {account.data && (
-          <div style={{ display: "flex", gap: 16 }}>
-            <div style={{ flex: 1, padding: 16, background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}` }}>
-              <div style={{ color: theme.textSecondary, fontSize: 13, marginBottom: 4 }}>Equity</div>
-              <div style={{ fontSize: 24, fontWeight: 600 }}>${account.data.equity.toLocaleString("en-US", { minimumFractionDigits: 2 })}</div>
-            </div>
-            <div style={{ flex: 1, padding: 16, background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}` }}>
-              <div style={{ color: theme.textSecondary, fontSize: 13, marginBottom: 4 }}>Cash</div>
-              <div style={{ fontSize: 24, fontWeight: 600 }}>${account.data.cash.toLocaleString("en-US", { minimumFractionDigits: 2 })}</div>
-            </div>
-            <div style={{ flex: 1, padding: 16, background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}` }}>
-              <div style={{ color: theme.textSecondary, fontSize: 13, marginBottom: 4 }}>Buying Power</div>
-              <div style={{ fontSize: 24, fontWeight: 600 }}>${account.data.buying_power.toLocaleString("en-US", { minimumFractionDigits: 2 })}</div>
-            </div>
           </div>
         )}
 
-        <div>
-          <h2 style={{ fontSize: 18, fontWeight: 600, marginBottom: 12 }}>Positions</h2>
-          <div style={{ background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}`, overflow: "hidden" }}>
-            <table style={{ width: "100%", borderCollapse: "collapse", textAlign: "left" }}>
-              <thead>
-                <tr style={{ borderBottom: `1px solid ${theme.border}` }}>
-                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Symbol</th>
-                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Strategy</th>
-                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600, textAlign: "right" }}>Qty</th>
-                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600, textAlign: "right" }}>Avg Cost</th>
-                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600, textAlign: "right" }}>Current Price</th>
-                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600, textAlign: "right" }}>Market Value</th>
-                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600, textAlign: "right" }}>Unrealized P&L</th>
-                </tr>
-              </thead>
-              <tbody>
-                {positions.loading && !positions.data && (
-                  <tr>
-                    <td colSpan={7} style={{ padding: 24, textAlign: "center", color: theme.textSecondary }}>Loading positions...</td>
-                  </tr>
+        {view === "portfolio" && (
+          <div role="tabpanel" style={{ display: "flex", flexDirection: "column", gap: 24, minWidth: 0 }}>
+            {portfolio.loading && !portfolio.data && <CoreSectionLoading label="Loading portfolio..." />}
+            {portfolio.error && <CoreSectionError label="Failed to load portfolio" error={portfolio.error} />}
+            {!portfolio.error && portfolio.data && (
+              <>
+                <PortfolioAnalytics
+                  data={portfolio.data}
+                  activeOwner={ownerFilter}
+                  onOwnerSelect={setOwnerFilter}
+                  onSymbolSelect={(sym) => setSelectedSymbol(sym)}
+                />
+                {!portfolio.data.error && (
+                  <PositionWorkbench
+                    portfolio={portfolio.data}
+                    ownerFilter={ownerFilter}
+                    onOwnerFilter={setOwnerFilter}
+                    selectedSymbol={activeSymbol}
+                    onSelect={setSelectedSymbol}
+                    onTrade={(sym) => tradeFromWorkbench(sym)}
+                  />
                 )}
-                {positions.error && !positions.data && (
-                  <tr>
-                    <td colSpan={7} style={{ padding: 24, textAlign: "center", color: theme.decline }}>Failed to load positions: {positions.error}</td>
-                  </tr>
-                )}
-                {positions.data?.length === 0 && (
-                  <tr>
-                    <td colSpan={7} style={{ padding: 24, textAlign: "center", color: theme.textSecondary }}>No open positions</td>
-                  </tr>
-                )}
-                {positions.data?.map(p => {
-                  const isOption = p.symbol.includes(" ") && p.symbol.includes("$");
-                  const isShort = p.qty < 0;
-                  return (
-                    <tr key={p.symbol} style={{ borderBottom: `1px solid ${theme.border}` }}>
-                      <td style={{ padding: "12px 16px", fontWeight: 500 }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                          <span>{p.symbol}</span>
-                          {isOption && (
-                            <span style={{
-                              fontSize: 10,
-                              fontWeight: 600,
-                              padding: "2px 6px",
-                              borderRadius: 4,
-                              background: "rgba(99, 102, 241, 0.15)",
-                              color: "#818cf8",
-                              letterSpacing: 0.5
-                            }}>
-                              OPTION
-                            </span>
-                          )}
-                          {isShort && (
-                            <span style={{
-                              fontSize: 10,
-                              fontWeight: 600,
-                              padding: "2px 6px",
-                              borderRadius: 4,
-                              background: "rgba(239, 68, 68, 0.15)",
-                              color: theme.decline,
-                              letterSpacing: 0.5
-                            }}>
-                              SHORT
-                            </span>
-                          )}
-                        </div>
-                      </td>
-                      <td style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 13 }}>
-                        {p.strategy_id ?? "—"}
-                      </td>
-                      <td style={{ padding: "12px 16px", textAlign: "right", fontWeight: isShort ? 600 : 400, color: isShort ? theme.decline : theme.textPrimary }}>
-                        {p.qty}
-                      </td>
-                      <td style={{ padding: "12px 16px", textAlign: "right" }}>${p.avg_cost.toFixed(2)}</td>
-                      <td style={{ padding: "12px 16px", textAlign: "right" }}>{p.current_price != null ? `$${p.current_price.toFixed(2)}` : "—"}</td>
-                      <td style={{ padding: "12px 16px", textAlign: "right" }}>{p.market_value != null ? `$${p.market_value.toFixed(2)}` : "—"}</td>
-                      <td style={{ padding: "12px 16px", textAlign: "right", color: (p.unrealized_pl ?? 0) >= 0 ? theme.growth : theme.decline }}>
-                        {p.unrealized_pl != null ? `$${p.unrealized_pl.toFixed(2)}` : "—"}
-                        {p.unrealized_pl_pct != null && ` (${(p.unrealized_pl_pct * 100).toFixed(2)}%)`}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+              </>
+            )}
           </div>
-        </div>
+        )}
 
+        {view === "controls" && (
+          <div role="tabpanel" id="trade-quality-controls">
+            {/* main_pipeline entry/exit rules (#1224/#1227/#1236): status plus a
+                typed-confirmation on/off. */}
+            <TradeQualityControlsPanel />
+          </div>
+        )}
+
+        {view === "orders" && (
         <div>
 
           <h2 style={{ fontSize: 18, fontWeight: 600, marginBottom: 12 }}>Orders (Last 100)</h2>
@@ -396,6 +414,9 @@ export function PaperBroker() {
           </div>
         </div>
 
+        )}
+
+        {view === "closed" && (
         <div>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
             <h2 style={{ fontSize: 18, fontWeight: 600, margin: 0 }}>Closed Trades</h2>
@@ -479,6 +500,7 @@ export function PaperBroker() {
             </table>
           </div>
         </div>
+        )}
       </div>
 
 

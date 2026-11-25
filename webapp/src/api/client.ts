@@ -1240,6 +1240,11 @@ const liveApi = {
     
   // ---- Paper Broker ----
   getPaperBrokerAccount: () => http<PaperBrokerAccount>("/pilots/paper-broker/account"),
+  getPaperPortfolio: () => http<import("./types").PaperPortfolioResponse>("/pilots/paper-broker/portfolio"),
+  getPaperPositionDetail: (symbol: string) =>
+    http<import("./types").PaperPositionDetailResponse>(
+      `/pilots/paper-broker/positions/${encodeURIComponent(symbol)}/detail`
+    ),
   getPaperBrokerPositions: () => http<PaperBrokerPosition[]>("/pilots/paper-broker/positions"),
   getPaperBrokerOrders: (limit = 100) => http<PaperBrokerOrder[]>(`/pilots/paper-broker/orders?limit=${limit}`),
   getPaperBrokerClosedTrades: (limit = 100, symbol?: string) =>
