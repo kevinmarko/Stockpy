@@ -3244,6 +3244,7 @@ def reset_provider_serve_counts() -> None:
 # ---------------------------------------------------------------------------
 
 _default_provider: Optional[CompositeProvider] = None
+_default_provider_lock = threading.Lock()
 
 
 def get_provider() -> CompositeProvider:
@@ -3252,17 +3253,27 @@ def get_provider() -> CompositeProvider:
     Selects FMP or yfinance from ``MARKET_DATA_PROVIDER``.
     Constructing on first call so import-time side effects are avoided
     (tests can set env vars before calling this).
+
+    Double-checked under a lock: data_engine's fetch pool and the API
+    threads call this concurrently on a cold process, and each unlocked
+    caller would build (and keep) its own provider with its own caches.
     """
     global _default_provider
-    if _default_provider is None:
-        _default_provider = CompositeProvider()
-    return _default_provider
+    provider = _default_provider
+    if provider is None:
+        with _default_provider_lock:
+            provider = _default_provider
+            if provider is None:
+                provider = CompositeProvider()
+                _default_provider = provider
+    return provider
 
 
 def reset_provider() -> None:
     """Force-reset the singleton (useful in tests to re-evaluate env vars)."""
     global _default_provider
-    _default_provider = None
+    with _default_provider_lock:
+        _default_provider = None
 
 
 # ---------------------------------------------------------------------------

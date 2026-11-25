@@ -835,6 +835,37 @@ class TestSingleton:
             p2 = get_provider()
         assert p1 is p2
 
+    def test_concurrent_cold_start_builds_one_provider(self):
+        """Regression (bug_sweep_data_layer_2026_11): the lazy singleton was
+        unlocked, so threads racing a cold process each built a provider."""
+        import threading as _threading
+        import data.market_data as md
+
+        md.reset_provider()
+        built = []
+        barrier = _threading.Barrier(6)
+
+        class _SlowProvider:
+            def __init__(self):
+                built.append(self)
+                time.sleep(0.05)  # widen the check-then-set window
+
+        results = []
+
+        def _worker():
+            barrier.wait()
+            results.append(md.get_provider())
+
+        with patch.object(md, "CompositeProvider", _SlowProvider):
+            threads = [_threading.Thread(target=_worker) for _ in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+        md.reset_provider()
+        assert len(built) == 1
+        assert all(r is results[0] for r in results)
+
     def test_reset_forces_new_instance(self):
         from data.market_data import get_provider, reset_provider
         reset_provider()
