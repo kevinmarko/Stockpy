@@ -52,7 +52,8 @@ from typing import Any, Dict, Mapping, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["compute_rule_studies", "clear_cache", "study_start", "CACHE_TTL_SECONDS", "READ_STATES"]
+__all__ = ["compute_rule_studies", "clear_cache", "study_start", "read_study_legs",
+           "count_legs_before_start", "CACHE_TTL_SECONDS", "READ_STATES"]
 
 CACHE_TTL_SECONDS = 30.0
 
@@ -156,6 +157,85 @@ def study_start(study: Any) -> Tuple[Optional[datetime], datetime]:
     if not isinstance(rebased, datetime):
         rebased = None
     return rebased, starts
+
+
+def _read_frame_pushdown_supported(store: Any) -> bool:
+    """Whether ``store.read_frame`` takes ``since=`` / ``study_ids=`` (the
+    S3 amendment-8 store). An older store is read whole, as before."""
+    try:
+        import inspect
+
+        params = inspect.signature(store.read_frame).parameters
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return "since" in params and "study_ids" in params
+
+
+def read_study_legs(store: Any, studies: Any, *, strict: bool = True) -> Any:
+    """The shadow legs of ``studies`` (registry ``RuleStudy`` objects), with
+    each re-based study's pre-re-base legs filtered in SQL.
+
+    One ``read_frame(study_ids=[...])`` for the studies that were never
+    re-based, plus one ``read_frame(study_ids=[id], since=starts_at)`` per
+    re-based study. The SQL ``since`` keeps a leg whose ``opened_at`` OR
+    ``source_entry_ts`` is at or after the cutoff, so it is a superset of
+    what ``legs_from_start`` keeps; callers still apply ``legs_from_start``.
+    On a store without the pushdown this is ``read_frame(strict=strict)``.
+    Ordered by leg id. Raises (when ``strict``) like ``read_frame``."""
+    if not _read_frame_pushdown_supported(store):
+        return store.read_frame(strict=strict)
+    import pandas as pd
+
+    plain: list = []
+    frames: list = []
+    for study in studies:
+        sid = getattr(study, "study_id", None)
+        if sid is None:
+            continue
+        rebased, starts = study_start(study)
+        if rebased is None:
+            plain.append(str(sid))
+        else:
+            frames.append(store.read_frame(strict=strict, study_ids=[str(sid)], since=starts))
+    frames.insert(0, store.read_frame(strict=strict, study_ids=plain))
+    frames = [f for f in frames if f is not None]
+    if len(frames) == 1:
+        return frames[0]
+    non_empty = [f for f in frames if len(f)]
+    if not non_empty:
+        return frames[0]
+    df = non_empty[0] if len(non_empty) == 1 else pd.concat(non_empty, ignore_index=True)
+    if "id" in df.columns:
+        df = df.sort_values("id", kind="stable").reset_index(drop=True)
+    return df
+
+
+def count_legs_before_start(store: Any, study: Any) -> Optional[int]:
+    """How many of a re-based study's legs were entered before its re-base
+    instant (``source_entry_ts`` < cutoff): one SQL ``COUNT``, so the legs
+    themselves never load. 0 for a never-re-based study (nothing is
+    excluded); None when the count cannot be read (shown as unavailable,
+    never as 0)."""
+    rebased, _starts = study_start(study)
+    if rebased is None:
+        return 0
+    try:
+        from sqlalchemy import func, inspect as sa_inspect, select
+
+        from data.rule_shadow_store import RuleShadowLeg
+
+        engine = store.engine
+        if not sa_inspect(engine).has_table(RuleShadowLeg.__tablename__):
+            return 0
+        cut = rebased.astimezone(timezone.utc).replace(tzinfo=None)  # the column is naive UTC
+        stmt = (select(func.count()).select_from(RuleShadowLeg)
+                .where(RuleShadowLeg.study_id == str(study.study_id))
+                .where(RuleShadowLeg.source_entry_ts < cut))
+        with engine.connect() as conn:
+            return int(conn.execute(stmt).scalar_one())
+    except Exception:  # noqa: BLE001 -- unavailable, never a fabricated 0
+        logger.warning("rule studies: pre-re-base leg count failed", exc_info=True)
+        return None
 
 
 def _start_fields(study: Any) -> Dict[str, Optional[str]]:
@@ -415,6 +495,31 @@ def _check_frozen_matches_study(frozen: Dict[str, Any], study: Any) -> None:
         if not _arms_equal(frozen.get("arms"), study.arms):
             raise ValueError(f"frozen under arms {frozen.get('arms')!r}, study arms are "
                              f"{dict(study.arms)!r}: it read the earlier arm definitions")
+    # The registry's own freeze identity (S3 amendment 8) when this checkout
+    # has it, with its rules: a file without ``rebased_at`` counts as
+    # ``rebased_at=None``; one without ``entry_profiles`` is not judged on them.
+    want_rebased = rebased.isoformat() if rebased is not None else None
+    want_profiles = None
+    try:
+        from execution import rule_study_read as rsr
+
+        ident_fn = getattr(rsr, "freeze_identity", None)
+        if callable(ident_fn):
+            ident = ident_fn(study)
+            want_rebased = ident.get("rebased_at")
+            want_profiles = ident.get("entry_profiles")
+    except Exception:  # noqa: BLE001 -- the rebased_at check below still runs
+        logger.warning("rule studies: freeze_identity unavailable", exc_info=True)
+    if frozen.get("rebased_at") != want_rebased:
+        raise ValueError(f"frozen under rebased_at {frozen.get('rebased_at')!r}, study re-based at "
+                         f"{want_rebased!r}: it read the earlier arm definitions")
+    if want_profiles is not None and "entry_profiles" in frozen:
+        try:
+            same = json.loads(json.dumps(frozen.get("entry_profiles"))) == json.loads(json.dumps(want_profiles))
+        except (TypeError, ValueError):
+            same = False
+        if not same:
+            raise ValueError("frozen under different entry profiles: it read the earlier arm definitions")
 
 
 def _compute(today: Optional[date], output_dir: Optional[str]) -> Dict[str, Any]:
@@ -433,7 +538,7 @@ def _compute(today: Optional[date], output_dir: Optional[str]) -> Dict[str, Any]
         from data.rule_shadow_store import RuleShadowStore
 
         store = RuleShadowStore(readonly=True)
-        legs = store.read_frame(strict=True)
+        legs = read_study_legs(store, rs.RULE_STUDIES, strict=True)
     except Exception as exc:  # noqa: BLE001 -- reported; never shown as an empty ledger
         legs_error = f"shadow legs unreadable: {type(exc).__name__}: {exc}"
     real = rsr._load_real_closes()  # None when unreadable

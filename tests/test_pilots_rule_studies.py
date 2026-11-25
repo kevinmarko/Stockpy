@@ -511,3 +511,145 @@ def test_frozen_read_mtime_is_irrelevant(monkeypatch, tmp_path):
                              "results": {"B": {"verdict": "ADOPT"}}}))
     os.utime(p, (1, 1))  # epoch-old
     assert _one(tmp_path)["read_state"] == "frozen"
+
+
+# -- read_frame pushdown (S3 amendment 8) -------------------------------------------
+
+class _PushdownStore:
+    """A store whose read_frame takes since= / study_ids= (records each call)."""
+
+    def __init__(self, frames):
+        self.frames, self.calls = frames, []
+
+    def read_frame(self, study_id=None, status=None, *, strict=False, since=None, study_ids=None):
+        self.calls.append({"strict": strict, "since": since,
+                           "study_ids": None if study_ids is None else list(study_ids)})
+        key = tuple(study_ids) if study_ids is not None else None
+        return self.frames.get(key, pd.DataFrame(columns=["id", "study_id"]))
+
+
+def test_read_study_legs_pushes_down_only_the_rebased_study(monkeypatch):
+    plain, rebased_study = replace(SMALL, study_id="plain"), replace(SMALL, study_id="rebased")
+    cut = datetime(2026, 11, 25, 20, 45, tzinfo=timezone.utc)
+    real_start = prs.study_start
+    monkeypatch.setattr(prs, "study_start",
+                        lambda s: (cut, cut) if s.study_id == "rebased" else real_start(s))
+    store = _PushdownStore({
+        ("plain",): pd.DataFrame({"id": [1, 4], "study_id": ["plain", "plain"]}),
+        ("rebased",): pd.DataFrame({"id": [3], "study_id": ["rebased"]}),
+    })
+    df = prs.read_study_legs(store, [plain, rebased_study], strict=True)
+    assert store.calls == [
+        {"strict": True, "since": cut, "study_ids": ["rebased"]},
+        {"strict": True, "since": None, "study_ids": ["plain"]},
+    ]
+    assert df["id"].tolist() == [1, 3, 4]  # ordered by leg id, like read_frame
+
+
+def test_read_study_legs_reads_whole_on_an_older_store():
+    class _Old:
+        def __init__(self):
+            self.kw = None
+
+        def read_frame(self, study_id=None, status=None, *, strict=False):
+            self.kw = {"study_id": study_id, "strict": strict}
+            return pd.DataFrame({"id": [7]})
+
+    old = _Old()
+    assert prs.read_study_legs(old, [SMALL], strict=True)["id"].tolist() == [7]
+    assert old.kw == {"study_id": None, "strict": True}
+
+
+def test_read_study_legs_strict_errors_propagate():
+    class _Broken(_PushdownStore):
+        def read_frame(self, *a, **k):
+            raise RuntimeError("database is locked")
+
+    with pytest.raises(RuntimeError):
+        prs.read_study_legs(_Broken({}), [SMALL], strict=True)
+
+
+def test_count_legs_before_start_counts_in_sql(monkeypatch, tmp_path):
+    store = rss.RuleShadowStore(db_url=f"sqlite:///{tmp_path / 'legs.db'}")
+    cut = datetime(2026, 11, 25, 20, 45, tzinfo=timezone.utc)
+    early, late = datetime(2026, 11, 25, 15, 0, tzinfo=timezone.utc), datetime(2026, 11, 25, 21, 0, tzinfo=timezone.utc)
+    legs = [{"study_id": SMALL.study_id, "arm": arm, "symbol": sym, "source_entry_ts": ts,
+             "source_entry_price": 10.0, "atr_multiple": 2.5}
+            for sym, ts in (("AAA", early), ("BBB", early), ("CCC", late)) for arm in ("A", "B")]
+    assert store.open_legs(legs, opened_at=late) == 6
+    assert prs.count_legs_before_start(store, SMALL) == 0  # never re-based: nothing excluded
+    monkeypatch.setattr(prs, "study_start", lambda s: (cut, cut))
+    assert prs.count_legs_before_start(store, SMALL) == 4
+    assert prs.count_legs_before_start(store, replace(SMALL, study_id="other")) == 0
+
+
+def test_count_legs_before_start_is_none_when_unreadable(monkeypatch):
+    cut = datetime(2026, 11, 25, 20, 45, tzinfo=timezone.utc)
+    monkeypatch.setattr(prs, "study_start", lambda s: (cut, cut))
+
+    class _NoEngine:
+        @property
+        def engine(self):
+            raise RuntimeError("no engine")
+
+    assert prs.count_legs_before_start(_NoEngine(), SMALL) is None  # unavailable, never 0
+
+
+def test_count_legs_before_start_missing_table_is_zero(monkeypatch, tmp_path):
+    from sqlalchemy import create_engine
+
+    cut = datetime(2026, 11, 25, 20, 45, tzinfo=timezone.utc)
+    monkeypatch.setattr(prs, "study_start", lambda s: (cut, cut))
+
+    class _Empty:
+        engine = create_engine(f"sqlite:///{tmp_path / 'empty.db'}")
+
+    assert prs.count_legs_before_start(_Empty(), SMALL) == 0
+
+
+# -- frozen identity: rebased_at and entry_profiles ---------------------------------
+
+def test_frozen_read_with_a_different_rebased_at_is_unreadable(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 24)
+    _feed(monkeypatch, legs, _real(legs))
+    cut = datetime(2026, 11, 25, 20, 45, tzinfo=timezone.utc)
+    monkeypatch.setattr(rs, "study_rebased_at", lambda study: cut, raising=False)
+    monkeypatch.setattr(rs, "study_starts_at", lambda study: cut, raising=False)
+    _frozen_with(tmp_path, rebased_at=None)  # frozen before the re-base
+    s = _one(tmp_path)
+    assert s["read_state"] == "frozen_unreadable" and "rebased_at" in s["read_state_detail"]
+    prs.clear_cache()
+    _frozen_with_path = tmp_path / "rule_studies" / f"{SMALL.study_id}_read.json"
+    body = json.loads(_frozen_with_path.read_text())
+    body["rebased_at"] = cut.isoformat()
+    _frozen_with_path.write_text(json.dumps(body))
+    assert _one(tmp_path)["read_state"] == "frozen"
+
+
+def test_frozen_read_with_rebased_at_on_a_never_rebased_study_is_unreadable(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 24)
+    _feed(monkeypatch, legs, _real(legs))
+    _frozen_with(tmp_path, rebased_at="2026-11-25T20:45:00+00:00")
+    assert _one(tmp_path)["read_state"] == "frozen_unreadable"
+
+
+def test_frozen_read_entry_profiles_compared_through_freeze_identity(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 24)
+    _feed(monkeypatch, legs, _real(legs))
+    want = {"A": {"earnings_blackout_days": 0}, "H": {"earnings_blackout_days": 5}}
+    monkeypatch.setattr(rsr, "freeze_identity",
+                        lambda study: {"rebased_at": None, "entry_profiles": want}, raising=False)
+    _frozen_with(tmp_path, entry_profiles={"A": {"earnings_blackout_days": 0},
+                                           "H": {"earnings_blackout_days": 3}})
+    s = _one(tmp_path)
+    assert s["read_state"] == "frozen_unreadable" and "entry profiles" in s["read_state_detail"]
+    prs.clear_cache()
+    _frozen_with_path = tmp_path / "rule_studies" / f"{SMALL.study_id}_read.json"
+    body = json.loads(_frozen_with_path.read_text())
+    body["entry_profiles"] = want
+    _frozen_with_path.write_text(json.dumps(body))
+    assert _one(tmp_path)["read_state"] == "frozen"
+    prs.clear_cache()
+    body.pop("entry_profiles")  # predates the key: not judged on it
+    _frozen_with_path.write_text(json.dumps(body))
+    assert _one(tmp_path)["read_state"] == "frozen"

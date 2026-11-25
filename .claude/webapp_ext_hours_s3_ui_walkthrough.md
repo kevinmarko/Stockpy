@@ -41,8 +41,11 @@ The Pilots PWA now shows the 2026-11-25 paper-trading changes. It only reads dat
   - The control description comes from the arm definitions, never from per-arm outcomes.
   - Close reasons such as `voided_rebase` and `voided_pre_fix_seed` show as words.
   - The detail drops pre-re-base legs before grouping and before `per_arm`.
-  - A frozen read whose `start_date` or `arms` differ from the registry is unreadable. This is a content check, not a
-    file mtime check.
+  - A frozen read whose `start_date`, `arms` or `rebased_at` differ from the registry is unreadable, and so is one whose
+    `entry_profiles` differ (through the registry's `freeze_identity`; a file without `entry_profiles` predates the
+    key and is not judged on it). This is a content check, not a file mtime check.
+  - Shadow legs are read with `RuleShadowStore.read_frame(since=, study_ids=)`: a re-based study's pre-re-base legs
+    are filtered in SQL, and the banner's excluded count is one SQL `COUNT`. An older store is read whole, as before.
 - **Entry decisions:** `ext_*` skip reasons show as readable labels, with the raw code on hover.
 - **Help:** the extended-hours settings, starting cash and sleeve budgets come from live `/thresholds`. The help
   covers the ship-off defaults for the caps, the earnings blackout and the cooldown.

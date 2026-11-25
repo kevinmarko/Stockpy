@@ -216,17 +216,29 @@ def _entries(study: Any, frozen: bool) -> Dict[str, Any]:
     legs entered before the study's start instant (a re-base): those ran the
     earlier arm definitions and never show under the current arm letters.
     ``excluded_before_start`` counts the dropped LEGS (shadow-ledger rows)."""
+    from pilots.rule_studies import (  # noqa: PLC0415
+        _read_frame_pushdown_supported, count_legs_before_start, read_study_legs)
+
     try:
         from data.rule_shadow_store import RuleShadowStore  # noqa: PLC0415
 
-        df = RuleShadowStore(readonly=True).read_frame(study_id=study.study_id, strict=True)
+        store = RuleShadowStore(readonly=True)
+        pushdown = _read_frame_pushdown_supported(store)
+        # With the pushdown the pre-re-base legs are filtered in SQL (only
+        # this study's legs, from its start instant); without it, the whole
+        # study is read and filtered below, as before.
+        df = (read_study_legs(store, [study], strict=True) if pushdown
+              else store.read_frame(study_id=study.study_id, strict=True))
     except Exception as exc:  # noqa: BLE001 -- reported, never an empty ledger
         return {"entries": None, "entries_error": f"shadow legs unreadable: {type(exc).__name__}: {exc}",
                 "excluded_before_start": None}
     excluded: Optional[int]
     try:
         kept = _legs_from_start(df, study)
-        excluded = int(len(df) - len(kept))
+        # The SQL filter dropped most pre-re-base legs before they loaded, so
+        # count them in SQL too (None = unavailable, never 0).
+        excluded = (count_legs_before_start(store, study) if pushdown
+                    else int(len(df) - len(kept)))
         df = kept
     except Exception as exc:  # noqa: BLE001 -- never show unfiltered legs under new arm letters
         logger.warning("rule_study_lab: start filter failed", exc_info=True)

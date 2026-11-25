@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 
+import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
@@ -413,3 +414,35 @@ def test_arm_rows_earnings_blackout_arm_h():
     zero = SimpleNamespace(control_arm="A", arms={"A": 2.5, "B": 2.5},
                            entry_profiles={"A": prof(), "B": prof(blackout=0)})
     assert {r["arm"]: r for r in _arm_rows(zero)}["B"]["differs_by"] is None
+
+
+def test_detail_pushdown_filters_in_sql_and_counts_excluded_in_sql(monkeypatch):
+    """With a pushdown-capable store, the detail reads only this study's legs
+    from its start instant, and counts the pre-re-base legs with one SQL COUNT."""
+    _seed_s2_entry()  # 3 legs entered 2026-11-24 15:00 UTC
+    later = datetime(2026, 11, 24, 17, 0, tzinfo=timezone.utc)
+    store = rss.RuleShadowStore()
+    assert store.open_legs([{"study_id": "s2_atr_stop", "arm": "A", "symbol": "MSFT",
+                             "source_entry_ts": later, "source_entry_price": 50.0,
+                             "atr_multiple": 2.5}], opened_at=later) == 1
+    cutoff = datetime(2026, 11, 24, 16, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(rs, "study_starts_at", lambda study: cutoff, raising=False)
+    monkeypatch.setattr(rs, "study_rebased_at", lambda study: cutoff, raising=False)
+    orig = rss.RuleShadowStore.read_frame
+    calls = []
+
+    def pushdown(self, study_id=None, status=None, *, strict=False, since=None, study_ids=None):
+        calls.append({"since": since, "study_ids": None if study_ids is None else list(study_ids)})
+        df = orig(self, study_id, status, strict=strict)
+        if study_ids is not None:
+            df = df[df["study_id"].isin(list(study_ids))]
+        if since is not None:
+            t = pd.Timestamp(since)
+            df = df[(df["opened_at"] >= t) | (df["source_entry_ts"] >= t)]
+        return df.reset_index(drop=True)
+
+    monkeypatch.setattr(rss.RuleShadowStore, "read_frame", pushdown)
+    out = lab.compute_study_detail("s2_atr_stop")
+    assert {"since": cutoff, "study_ids": ["s2_atr_stop"]} in calls
+    assert [e["symbol"] for e in out["entries"]] == ["MSFT"]
+    assert out["excluded_before_start"] == 3  # counted in SQL, not from the loaded frame
