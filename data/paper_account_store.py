@@ -1255,20 +1255,12 @@ class PaperAccountStore:
             out[str(sid)] = {
                 "n": int(n or 0),
                 "realized_pnl": float(pnl or 0.0),
-                "trade_realized_pnl": float(pnl or 0.0),
-                "income_pnl": 0.0,
                 "wins": int(wins or 0),
                 "last_exit_ts": last.isoformat() if last is not None else None,
             }
-        # Dividend income (paper corporate actions) is the strategy's own
-        # realized money, so it is folded into ``realized_pnl``, which every
-        # sleeve's equity and the forward-test read use. It is not a trade:
-        # ``n``/``wins`` and ``trade_realized_pnl`` count closed trades only.
-        for sid, income in self.corporate_action_income_by_strategy(ids).items():
-            row = out.setdefault(sid, {"n": 0, "realized_pnl": 0.0, "trade_realized_pnl": 0.0,
-                                       "income_pnl": 0.0, "wins": 0, "last_exit_ts": None})
-            row["income_pnl"] = income
-            row["realized_pnl"] = row["trade_realized_pnl"] + income
+        # Dividend income is NOT folded in here: this stays closed trades
+        # only. Sleeve equity adds ``corporate_action_income_by_strategy``
+        # separately, under its own ``income_pnl`` label.
         return out
 
     def open_position_entry_indicators(self, strategy_id: str) -> Dict[str, Optional[Dict[str, Any]]]:
