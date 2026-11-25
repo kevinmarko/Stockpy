@@ -3244,6 +3244,12 @@ def reset_provider_serve_counts() -> None:
 # ---------------------------------------------------------------------------
 
 _default_provider: Optional[CompositeProvider] = None
+# Guards the first build of the module singletons below. get_bars_bulk calls
+# get_provider() from up to DATA_FETCH_MAX_CONCURRENCY worker threads; without
+# the lock a cold process built one CompositeProvider per racing thread and
+# kept only the last, discarding the others' quote/bars/fundamentals caches
+# (bug sweep 2026-11: docs/known_issues/market_data_provider_singleton_race_2026_11.md).
+_SINGLETON_INIT_LOCK = threading.Lock()
 
 
 def get_provider() -> CompositeProvider:
@@ -3254,9 +3260,14 @@ def get_provider() -> CompositeProvider:
     (tests can set env vars before calling this).
     """
     global _default_provider
-    if _default_provider is None:
-        _default_provider = CompositeProvider()
-    return _default_provider
+    provider = _default_provider
+    if provider is None:
+        with _SINGLETON_INIT_LOCK:
+            provider = _default_provider
+            if provider is None:
+                provider = CompositeProvider()
+                _default_provider = provider
+    return provider
 
 
 def reset_provider() -> None:
@@ -3310,9 +3321,14 @@ _default_options_provider: Optional[CompositeOptionsProvider] = None
 def get_options_provider() -> CompositeOptionsProvider:
     """Return the module-level CompositeOptionsProvider singleton."""
     global _default_options_provider
-    if _default_options_provider is None:
-        _default_options_provider = CompositeOptionsProvider()
-    return _default_options_provider
+    provider = _default_options_provider
+    if provider is None:
+        with _SINGLETON_INIT_LOCK:
+            provider = _default_options_provider
+            if provider is None:
+                provider = CompositeOptionsProvider()
+                _default_options_provider = provider
+    return provider
 
 def reset_options_provider() -> None:
     """Force-reset the options provider singleton."""
