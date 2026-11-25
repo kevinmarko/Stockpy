@@ -164,6 +164,18 @@ describe("SettingsReference", () => {
     expect(editLink).toHaveAttribute("href", "/settings/feature-flags");
   });
 
+  it("the intro counts the domains the backend actually returned, not a hard-coded 13", async () => {
+    render(
+      <MemoryRouter>
+        <SettingsReference />
+      </MemoryRouter>
+    );
+    expect(
+      await screen.findByText(/all 5 configuration fields across 3 functional domains\./)
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/13 functional domains/)).not.toBeInTheDocument();
+  });
+
   it("renders dict- and list-valued settings as readable JSON, never [object Object] (regression: the live backend sends them raw; the mock never did)", async () => {
     const base = mockResponse.fields[0];
     vi.spyOn(api, "getSettingsReference").mockResolvedValue({
