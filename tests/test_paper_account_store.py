@@ -1526,3 +1526,45 @@ def test_open_position_entry_info_by_strategy_missing_table(tmp_path):
     sqlite3.connect(db_file).close()
     ro = PaperAccountStore(db_url=f"sqlite:///{db_file}", readonly=True)
     assert ro.open_position_entry_info_by_strategy(["main_pipeline"]) == {}
+
+
+# ---------------------------------------------------------------------------
+# get_account_and_positions: one DB read, one live mark
+# ---------------------------------------------------------------------------
+
+def test_get_account_and_positions_matches_the_two_calls_with_one_mark(store):
+    calls = []
+
+    def fake_prices(symbols):
+        calls.append(list(symbols))
+        return {"AAPL": 160.0}  # MSFT has no quote: valued at cost and flagged
+
+    with patch("data.paper_account_store._fetch_stock_prices", side_effect=fake_prices):
+        store.apply_fill("both_1", "AAPL", "buy", 10.0, 150.0, 0.0)
+        store.apply_fill("both_2", "MSFT", "buy", 2.0, 300.0, 0.0)
+        account = store.get_account()
+        positions = store.get_open_positions()
+        calls.clear()
+
+        both_account, both_positions = store.get_account_and_positions()
+
+    assert len(calls) == 1  # priced once, not once per call
+    assert both_account == account
+    assert both_positions == positions
+    assert both_account.equity == account.cash + 1600.0 + 600.0
+    assert {p.symbol: p.mark_is_estimated for p in both_positions} == {"AAPL": False, "MSFT": True}
+    assert store.last_unpriced_symbols == ["MSFT"]
+
+
+def test_get_account_and_positions_with_no_positions_does_not_mark(store):
+    with patch("data.paper_account_store._fetch_stock_prices") as fetch:
+        account, positions = store.get_account_and_positions()
+    fetch.assert_not_called()
+    assert positions == []
+    assert account.equity == account.cash == account.buying_power == 100000.0
+
+
+def test_get_account_and_positions_readonly_missing_tables_keeps_the_old_shapes(readonly_store):
+    account, positions = readonly_store.get_account_and_positions()
+    assert (account.equity, account.cash, account.buying_power) == (0.0, 0.0, 0.0)
+    assert positions == []

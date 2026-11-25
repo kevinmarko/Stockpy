@@ -1114,7 +1114,12 @@ def _forecast_coverage_stats_by_symbol(
     from datetime import datetime, timedelta as _timedelta, timezone
 
     from db_config import sqlite_readonly_uri
-    from forecasting.forecast_tracker import MC_INTERVAL_ALPHA, compute_coverage_and_interval_score
+    from forecasting.forecast_tracker import (
+        MC_INTERVAL_ALPHA,
+        band_actual_sql,
+        compute_coverage_and_interval_score,
+        ledger_columns,
+    )
 
     def _insufficient_reason(n: int) -> str:
         return f"insufficient_history (n={n} < min_obs={_MC_COVERAGE_MIN_OBS})"
@@ -1130,8 +1135,11 @@ def _forecast_coverage_stats_by_symbol(
     since_iso = (datetime.now(timezone.utc) - _timedelta(days=window_days)).isoformat()
     conn = sqlite3.connect(sqlite_readonly_uri(db_path), uri=True)
     try:
+        # The band forecasts the PRICE: its outcome is the price score
+        # (forecast_tracker.band_actual_sql), not the total-return actual.
+        outcome = band_actual_sql(ledger_columns(conn))
         rows = conn.execute(
-            f"""SELECT symbol, actual_price, forecast_lower, forecast_upper
+            f"""SELECT symbol, {outcome}, forecast_lower, forecast_upper
                 FROM forecast_errors
                 WHERE horizon_days    = ?
                   AND model_name      = ?

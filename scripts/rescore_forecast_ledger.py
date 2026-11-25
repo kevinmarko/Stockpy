@@ -30,6 +30,11 @@ This script recomputes each scored row the way
 bar series and applied to the row's origin price, so no later re-adjustment
 can change it.
 
+It also fills the **price score** ``actual_price_raw`` (the plain share price
+on the due date: the naive row recorded that day, else the stored due-date
+close) on scored rows that lack it. The Monte Carlo band's calibration and
+coverage read that column; without it they fall back to ``actual_price``.
+
 Rules
 -----
 * **No network.** Bars come from ``HistoricalStore.read_stored_bars`` (stored
@@ -114,6 +119,8 @@ def run(
         "write_shortfalls": 0,
         "reason": None,
     }
+    # report["totals"] keys: checked, would_change, unresolved, raw_would_fill
+    # (+ changed, raw_filled with --write).
     try:
         sym_h = _ledger_symbol_horizons(report["db_path"])
     except Exception as exc:  # noqa: BLE001
@@ -142,10 +149,12 @@ def run(
                 continue
             plan = tracker.plan_rescore(sym, bars=bars)
             changes = plan["changes"]
+            raw = plan.get("rescore_raw") or {}
             row = {
                 "checked": int(plan["checked"]),
                 "would_change": len(changes),
                 "unresolved": len(plan["unresolved"]),
+                "raw_would_fill": len(raw),
             }
             for model, h, old, new in changes.values():
                 key = f"{model}|{h}"
@@ -162,9 +171,18 @@ def run(
                         f"re-scored {written} of {len(plan['rescore'])} planned rows "
                         "-- rerunning is safe"
                     )
+            if write and raw:
+                filled = tracker.apply_raw_rescore(raw)
+                row["raw_filled"] = int(filled)
+                if filled < len(raw):
+                    report["write_shortfalls"] += 1
+                    report["errors"][sym] = (
+                        f"wrote the price score on {filled} of {len(raw)} planned rows "
+                        "-- rerunning is safe"
+                    )
             for k, v in row.items():
                 totals[k] += v
-            if row["would_change"] or row["unresolved"]:
+            if row["would_change"] or row["unresolved"] or row["raw_would_fill"]:
                 report["by_symbol"][sym] = row
         except Exception as exc:  # noqa: BLE001 -- per-symbol isolation
             report["errors"][sym] = str(exc)
@@ -200,9 +218,11 @@ def render_text(report: Dict[str, Any]) -> str:
         f"  would change:        {t.get('would_change', 0)}"
         f"  (|new/old - 1| > {report['rel_tolerance']})",
         f"  unresolved (kept):   {t.get('unresolved', 0)}",
+        f"  price score to fill: {t.get('raw_would_fill', 0)}",
     ]
     if report["mode"] == "write":
         lines.append(f"  changed:             {t.get('changed', 0)}")
+        lines.append(f"  price score filled:  {t.get('raw_filled', 0)}")
     if report["by_model_horizon"]:
         lines.append("")
         lines.append(f"  {'model':<14} {'h':>3} {'rows':>8} {'median |dln|':>13} {'max |dln|':>10}")
