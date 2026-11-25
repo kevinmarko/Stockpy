@@ -42,3 +42,14 @@ sha256 on `origin/main` (clean worktree) and the branch:
   numbers (regenerated). Both pass now (102 passed).
 - `local_ci.py --profile quick` on de57e28: lint, webapp-typecheck, webapp-test, webapp-build,
   bandit PASS; ml-audit / ml-lookahead SKIPPED (no watched path changed).
+
+## Review follow-ups (parent review on #1460), added as new commits
+1. `_score_humanity`: a non-finite cadence is unmeasured (0.7, like `None`), not humanity 0.0 /
+   `is_bot=True`. Reachable only from an all-NaT batch (pandas' max/min skip a single NaT; I first
+   claimed one NaT was enough, and the test showed otherwise).
+2. Duplicate `Symbol`: keep the row with the most measured inputs (`Market Cap` + raw factor
+   columns), earliest on a tie; kept rows stay in original order.
+3. The unknown-cap explanation is a `DETAIL:` line (like microcap), not `WARNING:`;
+   `is_missing_input` still flags it.
+7 new tests; 5 fail on the pre-review head 16e31310 (2 are invariant guards). Fixture sha256
+unchanged.

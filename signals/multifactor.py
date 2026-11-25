@@ -28,7 +28,7 @@ Two-phase hook pattern, same convention as CrossSectionalMomentumSignal:
       Excludes microcaps (Market Cap < settings.MULTIFACTOR_MICROCAP_THRESHOLD)
       and names with no market cap reported (their own "unknown" bucket, not
       microcap) from the cross-sectional z-scoring population. A duplicate
-      Symbol keeps its first row (logged). Z-scores each input,
+      Symbol keeps its most complete row, earliest on a tie (logged). Z-scores each input,
       winsorizes at +/-3, averages into per-factor Z's and a composite, and
       stores everything in context.multifactor_scores keyed by ticker.
 
@@ -130,7 +130,7 @@ def _zscore_winsorize(series: pd.Series, limit: float = WINSOR_LIMIT) -> pd.Seri
 _UNAVAILABLE_PREFIX = "WARNING: Multifactor scores unavailable for "
 _MICROCAP_SUFFIX = " excluded from multifactor scoring (microcap)."
 _NAN_COMPOSITE_PREFIX = "WARNING: Multifactor composite is NaN for "
-_UNKNOWN_CAP_PREFIX = "WARNING: Market cap not reported for "
+_UNKNOWN_CAP_PREFIX = "DETAIL: Market cap not reported for "
 
 
 class MultifactorSignal(SignalModule):
@@ -181,17 +181,36 @@ class MultifactorSignal(SignalModule):
 
         # A duplicate Symbol made is_microcap.loc[ticker] a Series and bool()
         # raised, which (before #1431) aborted every module's pre_compute.
-        # Keep the first occurrence, deterministically, and say which symbols
-        # were dropped; everyone else is scored as usual.
-        dup_mask = universe_df[SYMBOL_COL].duplicated(keep="first")
-        if dup_mask.any():
-            dropped = sorted({str(s) for s in universe_df.loc[dup_mask, SYMBOL_COL]})
+        # Keep one row per symbol, deterministically: the one with the most
+        # measured inputs (Market Cap + RAW_INPUT_COLS), the earliest on a tie,
+        # so a NaN-filled duplicate never displaces a complete row. The kept
+        # rows stay in their original order; the dropped symbols are logged.
+        if universe_df[SYMBOL_COL].duplicated().any():
+            measured_cols = [c for c in [MARKET_CAP_COL, *RAW_INPUT_COLS] if c in universe_df.columns]
+            n_measured = (
+                universe_df[measured_cols]
+                .apply(pd.to_numeric, errors="coerce")
+                .notna()
+                .sum(axis=1)
+                .to_numpy()
+            )
+            order = pd.DataFrame({
+                "sym": universe_df[SYMBOL_COL].to_numpy(),
+                "n": -n_measured,
+                "pos": np.arange(len(universe_df)),
+            }).sort_values(["n", "pos"], kind="mergesort")
+            keep_pos = np.sort(order.drop_duplicates("sym", keep="first")["pos"].to_numpy())
+            dropped = sorted({
+                str(s) for s in universe_df[SYMBOL_COL].to_numpy()[
+                    np.setdiff1d(np.arange(len(universe_df)), keep_pos)
+                ]
+            })
             logger.warning(
                 "MultifactorSignal.pre_compute: %d duplicate Symbol row(s) dropped "
-                "(first occurrence kept): %s",
-                int(dup_mask.sum()), ", ".join(dropped),
+                "(kept the row with the most measured inputs, earliest on a tie): %s",
+                len(universe_df) - len(keep_pos), ", ".join(dropped),
             )
-            universe_df = universe_df.loc[~dup_mask]
+            universe_df = universe_df.iloc[keep_pos]
 
         df = universe_df.set_index(SYMBOL_COL)
         market_cap = pd.to_numeric(

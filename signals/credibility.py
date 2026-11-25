@@ -123,8 +123,14 @@ def _score_humanity(posts_per_minute: Optional[float]) -> float:
 
     ``None`` (cadence not computable -- single-post author, or source with
     no author concept) resolves to a neutral-leaning 0.7, not a penalty.
+    A non-finite cadence is unmeasured too and gets the same 0.7: it used to
+    fall through to ``max(0.0, 1.0 - nan)`` = 0.0, i.e. "bot". It is
+    reachable: a batch whose every ``as_of`` is NaT has a NaN span
+    (``NaT.total_seconds()``), and ``max(nan, 1.0)`` in
+    ``_batch_posts_per_minute`` keeps the NaN. (A single NaT among real
+    timestamps does not: pandas' max/min skip it.)
     """
-    if posts_per_minute is None:
+    if posts_per_minute is None or not math.isfinite(posts_per_minute):
         return 0.7
     if posts_per_minute <= 0:
         return 1.0

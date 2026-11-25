@@ -242,3 +242,73 @@ def test_p6_both_paths_agree_on_raising_gate(_no_disabled):
     vec = agg.aggregate_vectorized(_frame(), _ctx())
     for t, row in _frame().iterrows():
         assert agg.aggregate(row, _ctx())[0] == vec[t][0]
+
+
+# ---------------------------------------------------------------------------
+# Review follow-ups (PR #1460)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("cadence", [float("nan"), float("inf")])
+def test_review_nonfinite_cadence_is_unmeasured_not_bot(cadence):
+    # Before: max(0.0, 1.0 - nan) = 0.0 -> humanity 0.0 -> is_bot=True.
+    assert credibility._score_humanity(cadence) == credibility._score_humanity(None) == 0.7
+    score = credibility.score_document(_doc(followers=300), posts_per_minute=cadence)
+    assert score.is_bot is False
+    assert score.s_humanity == 0.7
+
+
+def _nat_doc(text: str) -> SentimentDocument:
+    return SentimentDocument(
+        as_of=pd.NaT, symbol="AAA", source_name="reddit", text_content=text,
+        raw_sentiment_score=0.1, author_handle="h", author_followers=300, account_age_days=10,
+    )
+
+
+def test_review_all_nat_batch_does_not_flag_bots():
+    # Reachability: a batch whose every as_of is NaT has a NaN span and
+    # max(nan, 1.0) keeps it, so every author's cadence came out NaN -> "bot".
+    docs = [_nat_doc("x"), _nat_doc("y")]
+    cadences = credibility._batch_posts_per_minute(docs)
+    assert all(c is not None and math.isnan(c) for c in cadences)
+    assert not any(credibility.score_document(d, posts_per_minute=c).is_bot
+                   for d, c in zip(docs, cadences))
+
+
+def test_review_duplicate_symbol_keeps_most_complete_row():
+    uni = _mf_universe()
+    incomplete = uni.iloc[[1]].copy()
+    for col in ("Market Cap", "book_to_market", "earnings_yield", "log_market_cap"):
+        incomplete[col] = np.nan
+    # The NaN-filled duplicate comes FIRST; the complete row must still win.
+    with_dup = pd.concat([incomplete, uni], ignore_index=True)
+    a, b = _ctx(), _ctx()
+    MultifactorSignal().pre_compute(uni, a)
+    MultifactorSignal().pre_compute(with_dup, b)
+    assert b.multifactor_scores == a.multifactor_scores
+    assert b.multifactor_scores["S1"]["excluded_unknown_market_cap"] is False
+
+
+def test_review_duplicate_tie_keeps_earliest_row():
+    uni = _mf_universe()
+    later = uni.iloc[[1]].copy()
+    later["book_to_market"] = 99.0  # equally complete -> earliest wins
+    a, b = _ctx(), _ctx()
+    MultifactorSignal().pre_compute(uni, a)
+    MultifactorSignal().pre_compute(pd.concat([uni, later], ignore_index=True), b)
+    assert b.multifactor_scores == a.multifactor_scores
+
+
+def test_review_unknown_cap_line_is_detail_not_warning():
+    uni = _mf_universe()
+    uni.loc[2, ["Market Cap", "log_market_cap"]] = np.nan
+    ctx = _ctx()
+    sig = MultifactorSignal()
+    sig.pre_compute(uni, ctx)
+    out = sig.compute(uni.iloc[2], ctx)
+    assert out.explanation.startswith("DETAIL: ")
+    assert sig.is_missing_input("S2", out) is True
+
+
+def test_review_single_nat_among_real_timestamps_stays_finite():
+    # pandas' max/min skip NaT, so one NaT does not poison the span.
+    cadences = credibility._batch_posts_per_minute([_doc(followers=300), _nat_doc("y")])
+    assert all(c is not None and math.isfinite(c) for c in cadences)
