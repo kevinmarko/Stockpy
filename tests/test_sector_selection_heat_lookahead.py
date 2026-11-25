@@ -41,16 +41,25 @@ class TestNoLookahead:
         SHF computed 'as of' an earlier date."""
         db = str(tmp_path / "shf.db")
         store = HistoricalStore(db_path=db)
+        # A second sector with different volume gives min-max normalisation
+        # a real range, so the SHF compared below is a finite number.
         store.save_sentiment_documents([
             _doc(as_of=datetime(2026, 7, 21, 14, 0, tzinfo=timezone.utc), final_weighted_score=0.3),
+        ] + [
+            _doc(as_of=datetime(2026, 7, 21, 14, 0, tzinfo=timezone.utc), symbol="JNJ",
+                 text_content=f"jnj {i}", final_weighted_score=0.1)
+            for i in range(3)
         ])
         as_of = datetime(2026, 7, 21, 15, 0, tzinfo=timezone.utc)  # before close
+        sectors = ["Technology", "Healthcare"]
+        sector_map = {"AAPL": "Technology", "JNJ": "Healthcare"}
 
         with patch("settings.settings.SECTOR_SELECTION_ENABLED", True):
             baseline = compute_spec_sector_heat(
-                ["Technology"], ticker_sector_map={"AAPL": "Technology"},
+                sectors, ticker_sector_map=sector_map,
                 as_of=as_of, historical_store=store,
             )
+        assert math.isfinite(baseline["Technology"]["shf"])
 
         # Now inject a huge future-dated spike (e.g. a bogus/misdated row).
         store.save_sentiment_documents([
@@ -60,7 +69,7 @@ class TestNoLookahead:
 
         with patch("settings.settings.SECTOR_SELECTION_ENABLED", True):
             after_spike = compute_spec_sector_heat(
-                ["Technology"], ticker_sector_map={"AAPL": "Technology"},
+                sectors, ticker_sector_map=sector_map,
                 as_of=as_of, historical_store=store,
             )
 

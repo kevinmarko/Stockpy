@@ -53,10 +53,19 @@ the review question) gets ``news_volume=NaN``, ``review_volume=NaN``,
 excluded from the cross-sector min-max normalization entirely (an unknown
 quantity cannot be compared against known ones) rather than silently
 folded in as a zero.
+
+When min-max normalisation itself is undefined -- fewer than two sectors
+with observed volume, or every observed sector tied -- no sector can be
+placed on the scale: ``shf=NaN`` with ``degraded_reason=
+"no_cross_sector_range"`` (the observed volumes are kept), never a
+placeholder ``x=0.5`` midpoint. A failed store read gives every sector
+``degraded_reason="read_failed"`` (logged at WARNING), distinct from
+``"no_volume_observed"``.
 """
 
 from __future__ import annotations
 
+import logging
 import math
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
@@ -67,6 +76,14 @@ from data.sentiment_source_class import classify_source
 
 _UNRANKABLE_REASON_NO_VOLUME = "no_volume_observed"
 _UNRANKABLE_REASON_REVIEW_UNAVAILABLE = "review_unavailable"
+# Min-max normalisation is undefined when fewer than two sectors have
+# observed volume, or every observed sector ties (hi == lo): no sector can be
+# placed on the [0, 1] scale, so SHF is NaN rather than a placeholder 0.5.
+_UNRANKABLE_REASON_NO_RANGE = "no_cross_sector_range"
+# The store read itself failed -- distinct from "no volume observed".
+_UNRANKABLE_REASON_READ_FAILED = "read_failed"
+
+logger = logging.getLogger(__name__)
 
 
 def compute_spec_sector_heat(
@@ -175,9 +192,13 @@ def compute_spec_sector_heat(
         return _finalize(
             distinct_sectors, news_volume, review_volume, review_ever_observed, settings,
         )
-    except Exception:
+    except Exception as exc:
+        logger.warning(
+            "compute_spec_sector_heat: sentiment read failed (%s); every sector "
+            "is unrankable this cycle.", exc,
+        )
         return {
-            sector: _unrankable_entry(_UNRANKABLE_REASON_NO_VOLUME)
+            sector: _unrankable_entry(_UNRANKABLE_REASON_READ_FAILED)
             for sector in distinct_sectors
         }
 
@@ -210,7 +231,17 @@ def _finalize(
         if sector not in combined:
             result[sector] = _unrankable_entry(_UNRANKABLE_REASON_NO_VOLUME)
             continue
-        x = 0.5 if hi == lo else (combined[sector] - lo) / (hi - lo)
+        if not (math.isfinite(lo) and math.isfinite(hi)) or (hi - lo) < 1e-12:
+            # One observed sector, or all tied: normalisation is undefined.
+            # Volumes are real and kept; SHF is unavailable (CONSTRAINT #4).
+            result[sector] = {
+                "news_volume": news_volume[sector],
+                "review_volume": review_volume[sector],
+                "shf": float("nan"),
+                "degraded_reason": _UNRANKABLE_REASON_NO_RANGE,
+            }
+            continue
+        x = (combined[sector] - lo) / (hi - lo)
         shf = a * math.exp(-((x - b) ** 2) / (2 * c * c))
         degraded_reason = None if review_ever_observed else _UNRANKABLE_REASON_REVIEW_UNAVAILABLE
         result[sector] = {
