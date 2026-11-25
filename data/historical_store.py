@@ -1964,6 +1964,20 @@ class HistoricalStore:
             return {}
 
         # ── Step 3: upsert into DB (same write path get_fundamentals() uses) ──
+        # Same cache-poisoning guard as get_fundamentals(): an empty provider
+        # response is "no data", not data. Upserting it wrote today's row with
+        # all-NULL columns and raw_json '{}', which then shadowed the older
+        # real row and was served as a fresh hit ({} here, all-NaN from
+        # get_fundamentals) for max_age_days without ever retrying
+        # (docs/known_issues/fundamentals_raw_empty_response_cache_poisoning_2026_11.md).
+        if not raw:
+            logger.warning(
+                "HistoricalStore.get_fundamentals_raw(%s): provider returned an "
+                "empty response; skipping DB upsert so the next call retries "
+                "instead of reading back a stale empty cache hit.", symbol,
+            )
+            return {}
+
         if self._readonly:
             # Read-only engine (API processes): the write-back could only fail
             # with "attempt to write a readonly database". Serve, don't cache.
