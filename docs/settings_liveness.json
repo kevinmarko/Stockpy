@@ -2721,9 +2721,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "signals/aggregator.py:375",
+        "site": "signals/aggregator.py:398",
         "via": [
-          544
+          567
         ]
       },
       {
@@ -2732,7 +2732,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "signals/aggregator.py:544",
+        "site": "signals/aggregator.py:567",
         "via": []
       }
     ],
@@ -2811,9 +2811,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "signals/aggregator.py:373",
+        "site": "signals/aggregator.py:396",
         "via": [
-          544
+          567
         ]
       },
       {
@@ -2822,7 +2822,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "signals/aggregator.py:529",
+        "site": "signals/aggregator.py:552",
         "via": []
       }
     ],
