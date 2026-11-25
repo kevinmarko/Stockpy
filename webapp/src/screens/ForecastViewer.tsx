@@ -17,7 +17,7 @@
  * `?symbol=` selects the symbol panel (links in from Symbol Detail and the
  * Model Health panel); without it the first universe row is shown.
  */
-import { useState } from "react";
+import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { api } from "../api/client";
 import type {
@@ -30,6 +30,7 @@ import type {
   ForecastSummaryHorizon,
 } from "../api/types";
 import { useApi } from "../hooks/useApi";
+import { usePersistedState } from "../hooks/usePersistedState";
 import { EmptyState, ErrorState, Loading, Notice, StaleDataNotice, Table } from "../components/ui";
 import { ForecastCandleChart } from "../components/charts";
 import { SymbolInput } from "../components/SymbolInput";
@@ -104,6 +105,145 @@ function GateLine({ gate }: { gate: ForecastGateSettings }) {
   );
 }
 
+export interface GateHorizonCounts {
+  horizon: number;
+  /** Naive gate admitted a real model (gated_naive === false). */
+  model: number;
+  /** Gate fell back to naive (gated_naive === true). */
+  naive: number;
+  /** Cell missing or gated_naive null/undefined: neither outcome is claimed. */
+  unknown: number;
+  /** Cells flagged is_fallback === true (the engine's models-did-not-converge flag, naive-gated cells included). */
+  fallback: number;
+}
+
+/** Per-horizon counts of the naive gate's outcome over the loaded /forecasts rows. Unknown is its own bucket. */
+export function summarizeGateOutcomes(rows: ForecastRow[], horizons: readonly number[] = HORIZONS): GateHorizonCounts[] {
+  return horizons.map((h) => {
+    const c: GateHorizonCounts = { horizon: h, model: 0, naive: 0, unknown: 0, fallback: 0 };
+    for (const r of rows) {
+      const cell = r.horizons[String(h)];
+      if (!cell || cell.gated_naive == null) c.unknown += 1;
+      else if (cell.gated_naive === true) c.naive += 1;
+      else c.model += 1;
+      if (cell?.is_fallback === true) c.fallback += 1;
+    }
+    return c;
+  });
+}
+
+function fmtGateCounts(c: GateHorizonCounts, total: number): string {
+  const known = total - c.unknown;
+  if (known <= 0) return `${c.horizon}d: gate outcomes unavailable for ${c.horizon}d`;
+  const parts = [`a model beat naive for ${c.model} of ${known} recorded`, `naive published for ${c.naive}`];
+  if (c.unknown > 0) parts.push(`${c.unknown} unknown`);
+  if (c.fallback > 0) parts.push(`${c.fallback} fallback`);
+  return `${c.horizon}d: ${parts.join(" \u00b7 ")}`;
+}
+
+function fmtGateOther(c: GateHorizonCounts, total: number): string {
+  if (c.unknown >= total) return `${c.horizon}d: gate outcomes unavailable for ${c.horizon}d`;
+  return `${c.horizon}d: ${c.model} model / ${c.naive} naive / ${c.unknown} unknown${c.fallback > 0 ? ` / ${c.fallback} fallback` : ""}`;
+}
+
+function GateSummary({ rows, gate }: { rows: ForecastRow[]; gate: ForecastGateSettings }) {
+  const counts = useMemo(() => summarizeGateOutcomes(rows), [rows]);
+  if (rows.length === 0) return null;
+  const main = counts.find((c) => c.horizon === 30) ?? counts[0];
+  const others = counts.filter((c) => c !== main);
+  // The backend writes Forecast_{h}_Gated_Naive only when the gate is enabled (null otherwise), so in
+  // shadow mode no outcome is recorded: say so instead of printing zeros.
+  if (!gate.enabled) {
+    return (
+      <div style={captionStyle} data-testid="forecast-gate-summary">
+        <strong style={{ color: theme.textSecondary }}>Is forecasting working?</strong>{" "}
+        <span data-testid="forecast-gate-summary-main">
+          Gate in shadow: per-symbol gate outcomes are not recorded in the snapshot (run forecast_skill_report --gate).
+        </span>
+        <span data-testid="forecast-gate-summary-shadow"> The plain blend is what is published.</span>
+      </div>
+    );
+  }
+  return (
+    <div style={captionStyle} data-testid="forecast-gate-summary">
+      <strong style={{ color: theme.textSecondary }}>Is forecasting working?</strong>{" "}
+      <span data-testid="forecast-gate-summary-main">{fmtGateCounts(main, rows.length)}</span>
+      <div data-testid="forecast-gate-summary-others">
+        {others.map((c) => fmtGateOther(c, rows.length)).join(" \u00b7 ")}
+      </div>
+    </div>
+  );
+}
+
+const UniverseRow = memo(function UniverseRow({
+  r,
+  isSelected,
+  onSelect,
+}: {
+  r: ForecastRow;
+  isSelected: boolean;
+  onSelect: (sym: string) => void;
+}) {
+  return (
+    <tr
+      key={r.symbol}
+      onClick={() => onSelect(r.symbol)}
+      style={{ cursor: "pointer", background: isSelected ? "var(--surface-2)" : undefined }}
+      aria-selected={isSelected}
+    >
+      <td>
+        <button
+          type="button"
+          style={{ background: "none", border: "none", padding: 0, color: "var(--accent)", cursor: "pointer", fontWeight: 600 }}
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelect(r.symbol);
+          }}
+        >
+          {r.symbol}
+        </button>
+        {r.held && <span style={{ ...captionStyle, marginLeft: 6 }}>held</span>}
+      </td>
+      <td className="num">{fmtUsd(r.price)}</td>
+      {HORIZONS.map((h) => {
+        const cell = r.horizons[String(h)];
+        if (!cell || cell.forecast == null) {
+          return (
+            <td key={h} className="num" title="not recorded on this snapshot">
+              {DASH}
+            </td>
+          );
+        }
+        const pct = pctVsPrice(cell.forecast, r.price);
+        return (
+          <td key={h} className="num" title={`band ${bandText(cell)}`}>
+            <div>{fmtNum(cell.forecast, 2)}</div>
+            <div style={captionStyle}>
+              {pct == null ? DASH : fmtPct(pct, 1, { signed: true })} <HorizonBadges cell={cell} />
+            </div>
+          </td>
+        );
+      })}
+      <td className="num">
+        {r.impact.alignment_points == null ? (
+          <span title="not recorded on this snapshot">{DASH}</span>
+        ) : (
+          fmtNum(r.impact.alignment_points, 1)
+        )}
+      </td>
+      <td>
+        {r.impact.action_tier ?? DASH}
+        {r.impact.action_tier_without_forecast != null && (
+          <span style={{ ...captionStyle, marginLeft: 4 }}>
+            ({r.impact.action_tier_without_forecast}
+            {r.impact.tier_changed_by_forecast ? ", changed" : ""})
+          </span>
+        )}
+      </td>
+    </tr>
+  );
+});
+
 function UniverseTable({
   view,
   selected,
@@ -136,62 +276,7 @@ function UniverseTable({
         </thead>
         <tbody>
           {view.rows.map((r) => (
-            <tr
-              key={r.symbol}
-              onClick={() => onSelect(r.symbol)}
-              style={{ cursor: "pointer", background: r.symbol === selected ? "var(--surface-2)" : undefined }}
-              aria-selected={r.symbol === selected}
-            >
-              <td>
-                <button
-                  type="button"
-                  style={{ background: "none", border: "none", padding: 0, color: "var(--accent)", cursor: "pointer", fontWeight: 600 }}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onSelect(r.symbol);
-                  }}
-                >
-                  {r.symbol}
-                </button>
-                {r.held && <span style={{ ...captionStyle, marginLeft: 6 }}>held</span>}
-              </td>
-              <td className="num">{fmtUsd(r.price)}</td>
-              {HORIZONS.map((h) => {
-                const cell = r.horizons[String(h)];
-                if (!cell || cell.forecast == null) {
-                  return (
-                    <td key={h} className="num" title="not recorded on this snapshot">
-                      {DASH}
-                    </td>
-                  );
-                }
-                const pct = pctVsPrice(cell.forecast, r.price);
-                return (
-                  <td key={h} className="num" title={`band ${bandText(cell)}`}>
-                    <div>{fmtNum(cell.forecast, 2)}</div>
-                    <div style={captionStyle}>
-                      {pct == null ? DASH : fmtPct(pct, 1, { signed: true })} <HorizonBadges cell={cell} />
-                    </div>
-                  </td>
-                );
-              })}
-              <td className="num">
-                {r.impact.alignment_points == null ? (
-                  <span title="not recorded on this snapshot">{DASH}</span>
-                ) : (
-                  fmtNum(r.impact.alignment_points, 1)
-                )}
-              </td>
-              <td>
-                {r.impact.action_tier ?? DASH}
-                {r.impact.action_tier_without_forecast != null && (
-                  <span style={{ ...captionStyle, marginLeft: 4 }}>
-                    ({r.impact.action_tier_without_forecast}
-                    {r.impact.tier_changed_by_forecast ? ", changed" : ""})
-                  </span>
-                )}
-              </td>
-            </tr>
+            <UniverseRow key={r.symbol} r={r} isSelected={r.symbol === selected} onSelect={onSelect} />
           ))}
         </tbody>
       </Table>
@@ -530,13 +615,26 @@ export function ForecastViewer({ embedded = false }: { embedded?: boolean } = {}
   const back = () => (window.history.length > 1 ? nav(-1) : nav("/"));
 
   const requested = searchParams.get("symbol")?.trim().toUpperCase() || null;
-  const symbol = requested ?? view.data?.rows[0]?.symbol ?? null;
+  // The last viewed symbol seeds the panel so its bars and ledger fetches start in parallel with /forecasts.
+  const [remembered, setRemembered] = usePersistedState<string | null>("forecasts:last-symbol", null);
+  const symbol = requested ?? remembered ?? view.data?.rows[0]?.symbol ?? null;
   const row = symbol ? view.data?.rows.find((r) => r.symbol === symbol) ?? null : null;
-  const select = (sym: string) => setSearchParams({ symbol: sym.trim().toUpperCase() }, { replace: true });
+  // Setter identities can change between renders; keep them in a ref so `select` (and the memoised
+  // UniverseRow it feeds) stays referentially stable.
+  const settersRef = useRef({ setRemembered, setSearchParams });
+  settersRef.current = { setRemembered, setSearchParams };
+  const select = useCallback((sym: string) => {
+    const next = sym.trim().toUpperCase();
+    settersRef.current.setRemembered(next || null);
+    settersRef.current.setSearchParams({ symbol: next }, { replace: true });
+  }, []);
 
-  const zReason =
-    view.data?.rows.flatMap((r) => HORIZONS.map((h) => r.horizons[String(h)]?.z_reason)).find((x) => x != null) ??
-    null;
+  const zReason = useMemo(
+    () =>
+      view.data?.rows.flatMap((r) => HORIZONS.map((h) => r.horizons[String(h)]?.z_reason)).find((x) => x != null) ??
+      null,
+    [view.data]
+  );
 
   return (
     <div className="screen">
@@ -571,6 +669,7 @@ export function ForecastViewer({ embedded = false }: { embedded?: boolean } = {}
         </div>
         <div style={{ margin: "var(--s-2) 0 var(--s-3)", display: "flex", flexDirection: "column", gap: "var(--s-1)" }}>
           {view.data && <GateLine gate={view.data.gate} />}
+          {view.data && !view.error && <GateSummary rows={view.data.rows} gate={view.data.gate} />}
           {view.data && view.data.z == null && (
             <div style={captionStyle}>
               <strong style={{ color: theme.textSecondary }}>Forecast z:</strong> unavailable —{" "}

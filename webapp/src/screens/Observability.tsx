@@ -294,6 +294,15 @@ function MacroGateControl({
           <span>{putMutation.error}</span>
         </Notice>
       )}
+      {putMutation.result && putMutation.result.ok === false && (
+        // The .env write happened, but a stored runtime-flags override of the
+        // key could not be updated, so the stored value is still in force --
+        // never shown as a plain success.
+        <Notice variant="warn" style={{ marginTop: "var(--s-2)" }}>
+          <span>⚠️</span>
+          <span>{putMutation.result.note}</span>
+        </Notice>
+      )}
 
       {confirmKind && (
         <Modal

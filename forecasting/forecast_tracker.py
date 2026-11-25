@@ -1036,6 +1036,24 @@ def _reference_close(closes, forecast_ts, day) -> Optional[float]:
     return _prior_close(closes, day)
 
 
+def _raw_due_price(due, by_day: "Mapping[str, float]", plain_close) -> Optional[float]:
+    """The plain share price on a row's due date: the ``naive`` row recorded
+    that US/Eastern day (the live price the pipeline saw, never rescaled
+    for a later dividend), else the stored due-date close ``plain_close``.
+
+    The stored close is the price itself when it is read soon after the due
+    date, as the live scorer does. Read after a later ex-date (a backlog, a
+    re-score) it is lower by the dividends paid since, which is why the
+    naive row comes first. ``None`` when neither is a positive number.
+    """
+    try:
+        key = pd.Timestamp(due).strftime("%Y-%m-%d")
+    except (TypeError, ValueError):
+        key = None
+    p = _positive_or_none(by_day.get(key)) if key else None
+    return p if p is not None else _positive_or_none(plain_close)
+
+
 def _consistent_due_price(due_close: float, origin: Optional[float], source: Optional[str],
                           ref_close: Optional[float]) -> float:
     """Due-date price expressed in the forecast day's price scale.
@@ -1090,6 +1108,28 @@ def ledger_columns(conn: sqlite3.Connection) -> "set[str]":
         return {r[1] for r in conn.execute("PRAGMA table_info(forecast_errors)").fetchall()}
     except Exception:  # noqa: BLE001
         return set()
+
+
+def band_actual_sql(columns: "Iterable[str]", alias: str = "") -> str:
+    """SQL expression for the realized outcome a PREDICTION BAND is checked
+    against: the plain share price ``actual_price_raw`` when the ledger has
+    it, else ``actual_price``.
+
+    ``actual_price`` is the total-return outcome (price plus dividends,
+    :func:`_consistent_due_price`), which every point-forecast skill measure,
+    the blend weights and the naive gate use. The Monte Carlo band forecasts
+    the PRICE (its drift has the dividend yield taken out,
+    ``forecasting_engine.MC_DIVIDEND_DRIFT_ENABLED``), so checking it against
+    total return would count every dividend as a miss and widen the
+    calibrated band for no reason. Rows scored before the price column
+    existed fall back to ``actual_price``, which the scoring rule of that
+    time recorded as the plain due-date close. Only fixed column names are
+    interpolated -- never caller data.
+    """
+    pre = f"{alias}." if alias else ""
+    if "actual_price_raw" in set(columns or ()):
+        return f"COALESCE({pre}actual_price_raw, {pre}actual_price)"
+    return f"{pre}actual_price"
 
 
 def scorable_rows_sql(columns: "Iterable[str]", alias: str = "") -> str:
@@ -1242,7 +1282,8 @@ class ForecastTracker:
         blend_models   TEXT,
         origin_price   REAL,
         unscorable_reason TEXT,
-        band_scale     REAL
+        band_scale     REAL,
+        actual_price_raw REAL
     )
     """
 
@@ -1591,6 +1632,14 @@ class ForecastTracker:
         # row written before the column existed carries).
         if "band_scale" not in cols:
             conn.execute("ALTER TABLE forecast_errors ADD COLUMN band_scale REAL")
+        # Price score (2026-11-25): the plain SHARE PRICE on the due date, beside
+        # the total-return ``actual_price`` (see :func:`_raw_due_price`). The
+        # Monte Carlo band forecasts the price (MC_DIVIDEND_DRIFT_ENABLED), so
+        # its calibration and coverage read this (:func:`band_actual_sql`).
+        # NULL on rows scored before the column existed;
+        # ``scripts/rescore_forecast_ledger.py`` fills it.
+        if "actual_price_raw" not in cols:
+            conn.execute("ALTER TABLE forecast_errors ADD COLUMN actual_price_raw REAL")
 
     # -------------------------------------------------------------------------
     # Public API
@@ -1889,7 +1938,12 @@ class ForecastTracker:
             if not score and not unscorable and not unsc_actuals:
                 return out
             origins = plan["origin_writeback"]
+            raw = plan.get("raw") or {}
             with self._write_txn() as conn:
+                # A ledger opened before the price column existed is migrated
+                # on open, so this is normally set; checked for safety.
+                raw_set = (",\n                               actual_price_raw = ?"
+                           if "actual_price_raw" in ledger_columns(conn) else "")
                 counts = {}
                 before = conn.total_changes
                 if unscorable:
@@ -1906,23 +1960,25 @@ class ForecastTracker:
                     # The realized close is a real observation; the row still
                     # gets no error (squared_error stays NULL).
                     conn.executemany(
-                        """UPDATE forecast_errors
+                        f"""UPDATE forecast_errors
                            SET actual_price  = ?,
                                squared_error = NULL,
-                               origin_price  = COALESCE(origin_price, ?)
-                           WHERE id = ? AND actual_price IS NULL""",
-                        [(price, origins.get(row_id), row_id) for row_id, price in unsc_actuals.items()],
+                               origin_price  = COALESCE(origin_price, ?){raw_set}
+                           WHERE id = ? AND actual_price IS NULL""",  # nosec B608 -- fixed SQL text only
+                        [(price, origins.get(row_id), *((raw.get(row_id),) if raw_set else ()), row_id)
+                         for row_id, price in unsc_actuals.items()],
                     )
                 counts["unscorable_actuals"] = conn.total_changes - before
                 before = conn.total_changes
                 if score:
                     conn.executemany(
-                        """UPDATE forecast_errors
+                        f"""UPDATE forecast_errors
                            SET actual_price  = ?,
                                squared_error = (? - forecast_price) * (? - forecast_price),
-                               origin_price  = COALESCE(origin_price, ?)
-                           WHERE id = ? AND actual_price IS NULL""",
-                        [(price, price, price, origins.get(row_id), row_id)
+                               origin_price  = COALESCE(origin_price, ?){raw_set}
+                           WHERE id = ? AND actual_price IS NULL""",  # nosec B608 -- fixed SQL text only
+                        [(price, price, price, origins.get(row_id),
+                          *((raw.get(row_id),) if raw_set else ()), row_id)
                          for row_id, price in score.items()],
                     )
                 counts["scored"] = conn.total_changes - before
@@ -1968,13 +2024,16 @@ class ForecastTracker:
         ``unscorable`` ``{row_id: (origin, source)}`` lists the rows to mark
         newly (it overlaps ``unscorable_actuals``/``waiting``/``not_due``).
         Also returns ``origin_writeback``, ``models`` ``{row_id: (model_name,
-        horizon_days)}`` and ``bars_loaded``. Raises only on a DB error
-        (``update_actuals`` catches it).
+        horizon_days)}``, ``raw`` ``{row_id: price}`` (the plain share price
+        on the due date for every row in ``score``/``unscorable_actuals``,
+        :func:`_raw_due_price`; written to ``actual_price_raw``) and
+        ``bars_loaded``. Raises only on a DB error (``update_actuals``
+        catches it).
         """
         empty: Dict[str, object] = {
             "score": {}, "unscorable": {}, "unscorable_actuals": {}, "origin_writeback": {},
             "waiting": [], "not_due": 0, "scale_mismatch": [], "origin_unknown": [],
-            "models": {}, "bars_loaded": False,
+            "models": {}, "raw": {}, "bars_loaded": False,
         }
         if isinstance(horizon_days, Iterable):
             horizons = sorted({int(h) for h in horizon_days})
@@ -2010,12 +2069,14 @@ class ForecastTracker:
                       AND actual_price IS NULL""",  # nosec B608
                 [symbol.upper(), *horizons, as_of_ts.isoformat()],
             ).fetchall()
-            need_naive = any(_positive_or_none(r[5]) is None for r in candidates)
+            # Always read: the naive row of a row's DUE day is its plain-price
+            # outcome (_raw_due_price), as well as the origin of a row with
+            # no origin_price.
             naive_rows = conn.execute(
                 f"""SELECT forecast_ts, {day_expr}, forecast_price FROM forecast_errors
                    WHERE symbol = ? AND model_name = ? ORDER BY forecast_ts, id""",  # nosec B608
                 (symbol.upper(), MODEL_NAIVE),
-            ).fetchall() if (candidates and need_naive) else []
+            ).fetchall() if candidates else []
 
         if not candidates:
             return empty
@@ -2078,14 +2139,19 @@ class ForecastTracker:
             else:
                 due_scorable.append((row_id, due))
 
+        raw: Dict[int, float] = {}
         if lookup:
             prices = (
                 self._resolve_due_date_prices(symbol, due_scorable + due_unscorable, closes=closes)
                 if closes is not None else {}
             )
+            due_of = dict(due_scorable + due_unscorable)
             # Same-series realized move (dividend / split re-adjustment safe):
-            # see _consistent_due_price.
+            # see _consistent_due_price. The plain price goes beside it.
             for rid in list(prices):
+                r = _raw_due_price(due_of.get(rid), by_day, prices[rid])
+                if r is not None:
+                    raw[rid] = r
                 origin, source, forecast_ts, day = resolved.get(rid, (None, None, None, None))
                 ref = _reference_close(closes, forecast_ts, day)
                 prices[rid] = _consistent_due_price(prices[rid], origin, source, ref)
@@ -2095,6 +2161,7 @@ class ForecastTracker:
                 {rid: fallback for rid, _ in due_scorable + due_unscorable}
                 if fallback is not None else {}
             )
+            raw = dict(prices)
         score = {rid: prices[rid] for rid, _ in due_scorable if rid in prices}
         unsc_actuals = {rid: prices[rid] for rid, _ in due_unscorable if rid in prices}
         waiting = [rid for rid, _ in due_scorable if rid not in prices]
@@ -2110,6 +2177,7 @@ class ForecastTracker:
             "scale_mismatch": scale_mismatch,
             "origin_unknown": origin_unknown,
             "models": models,
+            "raw": {rid: p for rid, p in raw.items() if rid in score or rid in unsc_actuals},
             "bars_loaded": closes is not None,
         }
 
@@ -2348,8 +2416,12 @@ class ForecastTracker:
         the forecast day's price scale.
 
         Returns ``{"rescore": {row_id: new_price}, "changes": {row_id:
-        (model_name, horizon_days, old_price, new_price)}, "unresolved":
-        [row_id], "checked": int, "bars_loaded": bool}``. A row whose due date
+        (model_name, horizon_days, old_price, new_price)}, "rescore_raw":
+        {row_id: price}, "unresolved": [row_id], "checked": int,
+        "bars_loaded": bool}``. ``rescore_raw`` holds the plain due-date
+        share price (:func:`_raw_due_price`) of each resolved row whose stored
+        ``actual_price_raw`` is missing or off by more than ``rel_tol``;
+        :meth:`apply_raw_rescore` writes it. A row whose due date
         has no stored bar is ``unresolved`` and never touched -- an old actual
         is never replaced by
         a guess (CONSTRAINT #4). A row counts as changed only when
@@ -2357,17 +2429,20 @@ class ForecastTracker:
         Raises only on a DB error.
         """
         out: Dict[str, object] = {
-            "rescore": {}, "changes": {}, "unresolved": [], "checked": 0, "bars_loaded": False,
+            "rescore": {}, "changes": {}, "rescore_raw": {}, "unresolved": [], "checked": 0,
+            "bars_loaded": False,
         }
         with self._lock:
             conn = self._get_conn()
             cols = ledger_columns(conn)
             origin_expr = "origin_price" if "origin_price" in cols else "NULL"
             day_expr = "forecast_day" if "forecast_day" in cols else "NULL"
+            raw_expr = "actual_price_raw" if "actual_price_raw" in cols else "NULL"
+            has_raw = "actual_price_raw" in cols
             reason_clause = " AND unscorable_reason IS NULL" if "unscorable_reason" in cols else ""
             rows = conn.execute(
                 f"""SELECT id, model_name, horizon_days, forecast_ts, {day_expr}, {origin_expr},
-                           actual_price
+                           actual_price, {raw_expr}
                     FROM forecast_errors
                     WHERE symbol = ? AND actual_price IS NOT NULL{reason_clause}""",  # nosec B608
                 (symbol.upper(),),
@@ -2382,7 +2457,9 @@ class ForecastTracker:
         by_ts, by_day = _naive_origin_maps(naive_rows)
         planned = []
         oldest = None
-        for row_id, model, h, forecast_ts, forecast_day, origin_col, old in rows:
+        old_raw: Dict[int, Optional[float]] = {}
+        for row_id, model, h, forecast_ts, forecast_day, origin_col, old, stored_raw in rows:
+            old_raw[row_id] = _positive_or_none(stored_raw)
             day = forecast_day or _et_day_of_ts_str(str(forecast_ts))
             due = _due_of_ts_str(str(forecast_ts), int(h))
             if day is None or due is None:
@@ -2404,6 +2481,11 @@ class ForecastTracker:
             if row_id not in prices:
                 out["unresolved"].append(row_id)
                 continue
+            if has_raw:
+                new_raw = _raw_due_price(due, by_day, prices[row_id])
+                was = old_raw.get(row_id)
+                if new_raw is not None and (was is None or abs(new_raw / was - 1.0) > float(rel_tol)):
+                    out["rescore_raw"][row_id] = new_raw
             origin, source = _resolve_origin(origin_col, forecast_ts, day, by_ts, by_day, closes)
             ref = _reference_close(closes, forecast_ts, day)
             new = _consistent_due_price(prices[row_id], origin, source, ref)
@@ -2439,6 +2521,35 @@ class ForecastTracker:
         except Exception as exc:
             self._safe_rollback()
             logger.warning("ForecastTracker.apply_rescore failed: %s", exc)
+            return 0
+
+    def apply_raw_rescore(self, raw: Mapping[int, float]) -> int:
+        """Write :meth:`plan_rescore`'s ``rescore_raw`` map into
+        ``actual_price_raw`` (the plain due-date share price) of each
+        ALREADY-SCORED, scorable row. ``actual_price``, ``squared_error`` and
+        every other column are kept; pending and unscorable rows are never
+        touched. Returns the number of rows changed; 0 when the ledger has no
+        price column or on any DB error (never raises)."""
+        items = [(float(p), int(rid)) for rid, p in raw.items() if _positive_or_none(p) is not None]
+        if not items:
+            return 0
+        try:
+            with self._write_txn() as conn:
+                cols = ledger_columns(conn)
+                if "actual_price_raw" not in cols:
+                    return 0
+                reason_clause = " AND unscorable_reason IS NULL" if "unscorable_reason" in cols else ""
+                before = conn.total_changes
+                conn.executemany(
+                    f"""UPDATE forecast_errors
+                       SET actual_price_raw = ?
+                       WHERE id = ? AND actual_price IS NOT NULL{reason_clause}""",  # nosec B608
+                    items,
+                )
+                return int(conn.total_changes - before)
+        except Exception as exc:
+            self._safe_rollback()
+            logger.warning("ForecastTracker.apply_raw_rescore failed: %s", exc)
             return 0
 
     def get_skill_weights(
@@ -2863,8 +2974,9 @@ class ForecastTracker:
     ) -> Dict[str, object]:
         """Empirical coverage of a model's published prediction interval.
 
-        Compares the fraction of realized prices ``actual_price`` falling
-        within ``[forecast_lower, forecast_upper]`` against ``nominal_coverage``
+        Compares the fraction of realized prices (the plain share price
+        ``actual_price_raw``, else ``actual_price``: :func:`band_actual_sql`)
+        falling within ``[forecast_lower, forecast_upper]`` against ``nominal_coverage``
         (0.90 for ``monte_carlo`` -- run_monte_carlo's own 5th/95th simulated
         -path percentile contract). Only rows that carry BOTH bounds are
         counted -- every model besides ``monte_carlo`` is a point forecast
@@ -2919,9 +3031,10 @@ class ForecastTracker:
             since_iso = (datetime.now(timezone.utc) - timedelta(days=window_days)).isoformat()
             with self._lock:
                 conn = self._get_conn()
-                scorable = scorable_rows_sql(ledger_columns(conn))
+                cols = ledger_columns(conn)
+                scorable = scorable_rows_sql(cols)
                 rows = conn.execute(
-                    f"""SELECT actual_price, forecast_lower, forecast_upper
+                    f"""SELECT {band_actual_sql(cols)}, forecast_lower, forecast_upper
                        FROM forecast_errors
                        WHERE symbol        = ?
                          AND horizon_days  = ?
@@ -3012,8 +3125,11 @@ class ForecastTracker:
                 # A read-only reader on an older ledger has no band_scale
                 # column: every row there is a raw band (NULL -> 1.0).
                 scale_col = "band_scale" if "band_scale" in cols else "NULL"
+                # The band forecasts the PRICE: check it against the price
+                # score, not the total-return actual (band_actual_sql).
+                outcome = band_actual_sql(cols)
                 rows = conn.execute(
-                    f"""SELECT horizon_days, forecast_day, actual_price,
+                    f"""SELECT horizon_days, forecast_day, {outcome},
                                forecast_lower, forecast_upper, {scale_col}
                         FROM forecast_errors
                         WHERE symbol         = ?
@@ -3114,9 +3230,10 @@ class ForecastTracker:
             since_iso = (datetime.now(timezone.utc) - timedelta(days=window_days)).isoformat()
             with self._lock:
                 conn = self._get_conn()
-                scorable = scorable_rows_sql(ledger_columns(conn))
+                cols = ledger_columns(conn)
+                scorable = scorable_rows_sql(cols)
                 rows = conn.execute(
-                    f"""SELECT actual_price, forecast_lower, forecast_upper
+                    f"""SELECT {band_actual_sql(cols)}, forecast_lower, forecast_upper
                        FROM forecast_errors
                        WHERE symbol        = ?
                          AND horizon_days  = ?

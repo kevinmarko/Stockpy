@@ -87,6 +87,10 @@ The dividend fix balances the misses; the calibration closes the coverage gap.
 * New ledger column `band_scale` (additive migration; NULL = raw band) so the
   next calibration measures errors against the RAW band (`z_raw = k * z_published`)
   instead of the already widened one, which would oscillate.
+* Since the total-return scoring fix (#1376) and its follow-up, the band's outcome is the
+  ledger's **price score** `actual_price_raw` (`band_actual_sql`), not the total-return
+  `actual_price`, for calibration and coverage alike. See
+  `forecast_scoring_dividend_readjustment_2026_11.md`.
 
 ## Not done / open
 

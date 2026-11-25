@@ -1,4 +1,4 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../api/client";
 import type { PaperSessionStatus } from "../../api/types";
@@ -18,6 +18,16 @@ const BASE: PaperSessionStatus = {
   ext_skips_error: null,
 };
 
+// Details are collapsed by default; open them once the first payload has rendered.
+async function expand() {
+  const btn = await screen.findByTestId("paper-session-toggle");
+  if (btn.getAttribute("aria-expanded") !== "true") fireEvent.click(btn);
+}
+function expandNow() {
+  const btn = screen.getByTestId("paper-session-toggle");
+  if (btn.getAttribute("aria-expanded") !== "true") fireEvent.click(btn);
+}
+
 describe("PaperSessionIndicator", () => {
   beforeEach(() => {
     vi.mocked(api.getPaperBrokerSession).mockReset();
@@ -27,7 +37,8 @@ describe("PaperSessionIndicator", () => {
   it("shows state, settings and readable skip reasons with counts", async () => {
     vi.mocked(api.getPaperBrokerSession).mockResolvedValue(BASE);
     render(<PaperSessionIndicator />);
-    expect(await screen.findByTestId("paper-session-state")).toHaveTextContent("After-hours");
+    await expand();
+    expect(screen.getByTestId("paper-session-state")).toHaveTextContent("After-hours");
     expect(screen.getByTestId("paper-session-settings")).toHaveTextContent("50 bps");
     expect(screen.getByTestId("paper-session-settings")).toHaveTextContent("10 bps");
     expect(screen.getByTestId("paper-session-settings")).toHaveTextContent("30 s");
@@ -45,7 +56,7 @@ describe("PaperSessionIndicator", () => {
       ...BASE, settings: { max_spread_bps: null, limit_buffer_bps: null, max_quote_age_seconds: null, exit_limit_buffer_bps: null }, ext_skips_today: [],
     });
     render(<PaperSessionIndicator />);
-    await screen.findByTestId("paper-session-state");
+    await expand();
     const settings = screen.getByTestId("paper-session-settings");
     expect(settings.textContent?.match(/—/g)?.length).toBe(4);
     expect(screen.getByTestId("paper-session-skips")).toHaveTextContent("none");
@@ -57,7 +68,8 @@ describe("PaperSessionIndicator", () => {
       ext_skips_today: null, ext_skips_error: "orders db unreadable",
     });
     render(<PaperSessionIndicator />);
-    expect(await screen.findByTestId("paper-session-state")).toHaveTextContent("Unknown");
+    await expand();
+    expect(screen.getByTestId("paper-session-state")).toHaveTextContent("Unknown");
     expect(screen.getByTestId("paper-session-state")).not.toHaveTextContent("Regular");
     expect(screen.getByTestId("paper-session-window-end")).toHaveTextContent("Window unknown");
     expect(screen.getByTestId("paper-session-reason")).toHaveTextContent("Session clock unavailable");
@@ -69,14 +81,16 @@ describe("PaperSessionIndicator", () => {
       ...BASE, state: "closed", session: null, window_start: null, window_end: null,
     });
     render(<PaperSessionIndicator />);
-    expect(await screen.findByTestId("paper-session-state")).toHaveTextContent("Closed");
+    await expand();
+    expect(screen.getByTestId("paper-session-state")).toHaveTextContent("Closed");
     expect(screen.queryByTestId("paper-session-window-end")).toBeNull();
   });
 
   it("regular state shows no window text", async () => {
     vi.mocked(api.getPaperBrokerSession).mockResolvedValue({ ...BASE, state: "regular", session: "regular", window_start: null, window_end: null });
     render(<PaperSessionIndicator />);
-    expect(await screen.findByTestId("paper-session-state")).toHaveTextContent("Regular");
+    await expand();
+    expect(screen.getByTestId("paper-session-state")).toHaveTextContent("Regular");
     expect(screen.queryByTestId("paper-session-window-end")).toBeNull();
     expect(screen.getByTestId("paper-session-indicator")).not.toHaveTextContent("Window ends");
   });
@@ -84,7 +98,8 @@ describe("PaperSessionIndicator", () => {
   it("renders clock_source and an as-of time", async () => {
     vi.mocked(api.getPaperBrokerSession).mockResolvedValue(BASE);
     render(<PaperSessionIndicator />);
-    expect(await screen.findByTestId("paper-session-clock-source")).toHaveTextContent("clock: offline calendar");
+    await expand();
+    expect(screen.getByTestId("paper-session-clock-source")).toHaveTextContent("clock: offline calendar");
     expect(screen.getByTestId("paper-session-as-of")).toHaveTextContent("as of");
   });
 
@@ -100,6 +115,7 @@ describe("PaperSessionIndicator", () => {
     vi.mocked(api.getPaperBrokerSession).mockResolvedValueOnce(BASE);
     const { unmount } = render(<PaperSessionIndicator />);
     await act(async () => { await Promise.resolve(); });
+    expandNow();
     expect(screen.getByTestId("paper-session-state")).toHaveTextContent("After-hours");
     const fail = failNextPoll("boom");
     await act(async () => { vi.advanceTimersByTime(SESSION_POLL_MS); await Promise.resolve(); });
@@ -116,6 +132,7 @@ describe("PaperSessionIndicator", () => {
     vi.mocked(api.getPaperBrokerSession).mockResolvedValueOnce({ ...BASE, state: "regular", session: "regular", window_end: null });
     const { unmount } = render(<PaperSessionIndicator />);
     await act(async () => { await Promise.resolve(); });
+    expandNow();
     const fail = failNextPoll("down");
     await act(async () => { vi.advanceTimersByTime(6 * 60_000); await Promise.resolve(); });
     await act(async () => { fail(); await Promise.resolve(); });
@@ -146,14 +163,16 @@ describe("PaperSessionIndicator", () => {
   it("a payload older than 5 minutes is shown as Unknown with a note even with no error", async () => {
     vi.mocked(api.getPaperBrokerSession).mockResolvedValue({ ...BASE, generated_at: new Date(Date.now() - 10 * 60_000).toISOString() });
     render(<PaperSessionIndicator />);
-    expect(await screen.findByTestId("paper-session-state")).toHaveTextContent("Unknown");
+    await expand();
+    expect(screen.getByTestId("paper-session-state")).toHaveTextContent("Unknown");
     expect(screen.getByTestId("paper-session-age-note")).toHaveTextContent("Status is older than 5 minutes");
   });
 
   it("an unparseable generated_at is shown as Unknown with the age note", async () => {
     vi.mocked(api.getPaperBrokerSession).mockResolvedValue({ ...BASE, generated_at: "not-a-date" });
     render(<PaperSessionIndicator />);
-    expect(await screen.findByTestId("paper-session-state")).toHaveTextContent("Unknown");
+    await expand();
+    expect(screen.getByTestId("paper-session-state")).toHaveTextContent("Unknown");
     expect(screen.getByTestId("paper-session-age-note")).toBeInTheDocument();
   });
 
@@ -164,6 +183,7 @@ describe("PaperSessionIndicator", () => {
     render(<PaperSessionIndicator />);
     await act(async () => { await Promise.resolve(); });
     expect(screen.queryByTestId("paper-session-age-note")).toBeNull();
+    expandNow();
     expect(screen.getByTestId("paper-session-state")).toHaveTextContent("After-hours");
     // Hidden for hours: no poll ran. On return the stale state must not show as live.
     vi.setSystemTime(Date.now() + 3 * 3600_000);
@@ -179,7 +199,8 @@ describe("PaperSessionIndicator", () => {
   it("renders the scope note when present", async () => {
     vi.mocked(api.getPaperBrokerSession).mockResolvedValue({ ...BASE, ext_skips_scope: "main_pipeline entries only" });
     render(<PaperSessionIndicator />);
-    expect(await screen.findByTestId("paper-session-skips-scope")).toHaveTextContent("main_pipeline entries only");
+    await expand();
+    expect(screen.getByTestId("paper-session-skips-scope")).toHaveTextContent("main_pipeline entries only");
   });
 
   it("shows an error when the request fails", async () => {
@@ -197,5 +218,30 @@ describe("PaperSessionIndicator", () => {
     expect(api.getPaperBrokerSession).toHaveBeenCalledTimes(1);
     await act(async () => { vi.advanceTimersByTime(SESSION_POLL_MS); await Promise.resolve(); });
     expect(api.getPaperBrokerSession).toHaveBeenCalledTimes(2);
+  });
+
+  it("collapsed by default: one-line chip with state, tag and skip count, details hidden", async () => {
+    vi.mocked(api.getPaperBrokerSession).mockResolvedValue(BASE);
+    render(<PaperSessionIndicator />);
+    const toggle = await screen.findByTestId("paper-session-toggle");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByTestId("paper-session-chip-state")).toHaveTextContent("After-hours");
+    expect(screen.getByTestId("paper-session-chip-skips")).toHaveTextContent("121 ext skips today");
+    expect(screen.queryByTestId("paper-session-settings")).toBeNull();
+    expect(screen.queryByTestId("paper-session-skips")).toBeNull();
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByTestId("paper-session-settings")).toBeInTheDocument();
+    fireEvent.click(toggle);
+    expect(screen.queryByTestId("paper-session-settings")).toBeNull();
+  });
+
+  it("chip shows unavailable skips and a stale warning for an old payload", async () => {
+    vi.mocked(api.getPaperBrokerSession).mockResolvedValue({
+      ...BASE, generated_at: new Date(Date.now() - 10 * 60_000).toISOString(), ext_skips_today: null, ext_skips_error: "x",
+    });
+    render(<PaperSessionIndicator />);
+    expect(await screen.findByTestId("paper-session-chip-skips")).toHaveTextContent("ext skips unavailable");
+    expect(screen.getByTestId("paper-session-chip-warning")).toBeInTheDocument();
   });
 });

@@ -2249,11 +2249,18 @@ export interface MacroGateUpdate {
   reason: string;
 }
 
-/** PUT /observability/macro-gate result. `enabled` echoes the request body. */
+/** PUT /observability/macro-gate result. `enabled` echoes the request body.
+ * The runtime-flags store beats .env, so a stored override of the key is
+ * rewritten too: `store_override_synced` says whether one was. When one
+ * exists but could not be rewritten, `ok` is false and `store_conflict`
+ * says why -- the stored value is still the one in force. */
 export interface MacroGateUpdateResult {
   written: string[];
   enabled: boolean;
   applies: "next_daemon_restart";
+  ok: boolean;
+  store_override_synced: boolean;
+  store_conflict: string | null;
   note: string;
 }
 
@@ -4465,10 +4472,19 @@ export interface PaperSessionStatus {
   ext_skips_scope: string;
 }
 
+/**
+ * GET /pilots/paper-broker/account (pilots/paper_broker.py::get_account).
+ * When the account table or its row is missing, or any read fails, the three
+ * numbers are null and `error` says why (never a fabricated 0). Otherwise
+ * `unpriced_symbols` lists positions with no live mark; while it is non-empty,
+ * `equity` values those positions at cost basis.
+ */
 export interface PaperBrokerAccount {
-  equity: number;
-  cash: number;
-  buying_power: number;
+  equity: number | null;
+  cash: number | null;
+  buying_power: number | null;
+  unpriced_symbols?: string[] | null;
+  error?: string | null;
 }
 
 export interface PaperBrokerPosition {
