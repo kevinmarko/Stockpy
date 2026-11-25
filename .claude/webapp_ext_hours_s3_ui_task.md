@@ -14,4 +14,4 @@
 - [x] Adopt `RuleShadowStore.read_frame(since=, study_ids=)` (guarded) and the frozen-report `rebased_at` / `entry_profiles` keys
 - [x] Rebase onto origin/main after S3 (#1387) and PR-2 (#1384); add PAPER_EXT_EXIT_LIMIT_BUFFER_BPS to the editor group
 - [ ] Banner browser check on the rebased tree, `make local-ci`, PR, squash-merge, sync main
-- [ ] After this PR merges, trim #1374 (operator: "Yes, trim #1374"). Re-check that `claude/project-thread-7rlc4h` has no commits after 6e86a8a57 (16:16Z, checked 2026-11-25), rebase it onto main, drop `classify_paper_session` + tests, `SessionBadge` and the session-label columns, drop its S3 control text, keep `entry_rules_check` end to end (arm A from the post-S3 registry), update its `.claude` files and PR body, run local-ci (only after S3's suite is done), squash-merge, sync main
+- [x] Trim #1374 (it merged first, so the trim is in this PR's merge of main): session labels + control text removed, `entry_rules_check` kept

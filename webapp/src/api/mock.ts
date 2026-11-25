@@ -9597,6 +9597,16 @@ export function s3Study(over: Partial<RuleStudy>): RuleStudy {
       bootstrap_seed: 20261124,
     },
     live_control_value: 2.5,
+    // Live paper entry rules vs arm A (settings only). The sector cap is off
+    // live (0), matching arm A's "no caps" control.
+    entry_rules_check: [
+      { rule: "max_new_entries_per_day", label: "Daily entry cap", setting: "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", live: null, live_readable: true, control: null, matches: true },
+      { rule: "max_positions_per_sector", label: "Sector cap", setting: "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", live: null, live_readable: true, control: null, matches: true },
+      { rule: "max_runup_20d", label: "20-day run-up cap", setting: "PAPER_PIPELINE_MAX_RUNUP_20D", live: null, live_readable: true, control: null, matches: true },
+      { rule: "regime_size_floor", label: "Regime size floor", setting: "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER", live: 0.25, live_readable: true, control: 0.25, matches: true },
+      { rule: "earnings_blackout_days", label: "Earnings blackout", setting: "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", live: null, live_readable: true, control: null, matches: true },
+      { rule: "regime_veto", label: "Regime veto", setting: "PAPER_PIPELINE_REGIME_VETO_ENABLED", live: false, live_readable: true, control: false, matches: true },
+    ],
     paused: false,
     pause_reason: null,
     read_state: "collecting",
@@ -9741,6 +9751,23 @@ export const MOCK_RULE_STUDIES = {
   collecting: ruleStudiesPayload([s2Study({})]),
   /** The Rule Tests screen's default: S2 (exit) beside S3 (entry). */
   lab: ruleStudiesPayload([s2Study({}), s3Study({})]),
+  /** S3 paused: the live sector cap is 2 while arm A (the no-caps control) has it off. */
+  lab_sector_cap_differs: ruleStudiesPayload([
+    s2Study({}),
+    s3Study({
+      paused: true,
+      pause_reason: "entry_control_changed:PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR=2 != arm A off",
+      entry_rules_check: [
+        { rule: "max_new_entries_per_day", label: "Daily entry cap", setting: "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", live: null, live_readable: true, control: null, matches: true },
+        { rule: "max_positions_per_sector", label: "Sector cap", setting: "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", live: 2, live_readable: true, control: null, matches: false },
+        { rule: "max_runup_20d", label: "20-day run-up cap", setting: "PAPER_PIPELINE_MAX_RUNUP_20D", live: null, live_readable: false, control: null, matches: null },
+        { rule: "regime_size_floor", label: "Regime size floor", setting: "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER", live: 0.25, live_readable: true, control: 0.25, matches: true },
+        { rule: "earnings_blackout_days", label: "Earnings blackout", setting: "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", live: null, live_readable: true, control: null, matches: true },
+      { rule: "earnings_blackout_days", label: "Earnings blackout", setting: "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", live: null, live_readable: true, control: null, matches: true },
+        { rule: "regime_veto", label: "Regime veto", setting: "PAPER_PIPELINE_REGIME_VETO_ENABLED", live: false, live_readable: true, control: false, matches: true },
+      ],
+    }),
+  ]),
   /** Live setting 3.0 != arm A 2.5: no new legs open. */
   paused: ruleStudiesPayload([
     s2Study({

@@ -330,7 +330,7 @@ function ForwardTestPanel({ outcomes }: { outcomes: PaperOutcomesSnapshot | null
         <h2 style={{ fontSize: "var(--t-title)", margin: 0, color: theme.textPrimary }}>Paper sleeves</h2>
         <InfoTip
           triggerClassName="chip"
-          content="Each variant of the SPY timing strategies trades as its own sleeve in the paper account, from the same position logic its backtest uses (the target is set at the last completed daily close). Sleeve trades never count toward the feature freeze and never feed the main pipeline's Kelly sizing or Edge Ratio."
+          content="Each variant of the SPY timing strategies trades as its own sleeve in the paper account, from the same position logic its backtest uses (the target is set at the last completed daily close). Sleeve trades never count toward the paper track record and never feed the main pipeline's Kelly sizing or Edge Ratio."
         >
           ?
         </InfoTip>

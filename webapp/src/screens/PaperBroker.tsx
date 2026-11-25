@@ -531,7 +531,7 @@ export function PaperBroker() {
         <div>
 
           <h2 style={{ fontSize: 18, fontWeight: 600, marginBottom: 12 }}>Orders (Last 100)</h2>
-          <div style={{ background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}`, overflow: "hidden" }}>
+          <div style={{ background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}`, overflowX: "auto" }}>
             <table style={{ width: "100%", borderCollapse: "collapse", textAlign: "left" }}>
               <thead>
                 <tr style={{ borderBottom: `1px solid ${theme.border}` }}>
@@ -591,7 +591,7 @@ export function PaperBroker() {
               View Retrospective Journal &rarr;
             </Link>
           </div>
-          <div style={{ background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}`, overflow: "hidden" }}>
+          <div style={{ background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}`, overflowX: "auto" }}>
             <table style={{ width: "100%", borderCollapse: "collapse", textAlign: "left" }}>
               <thead>
                 <tr style={{ borderBottom: `1px solid ${theme.border}` }}>

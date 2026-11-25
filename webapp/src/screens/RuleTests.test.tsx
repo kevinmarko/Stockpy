@@ -132,6 +132,42 @@ describe("RuleTests", () => {
     expect(screen.getByTestId("rule-tests-live-s3_entry_rules")).not.toHaveTextContent("undefined");
   });
 
+  it("S3 arms: the control is the no-caps control and each arm is described by the rule it changes", async () => {
+    renderAt("/strategies/rule-tests?study=s3_entry_rules");
+    const armA = await screen.findByTestId("rule-tests-arm-s3_entry_rules-A");
+    await waitFor(() => expect(armA).toHaveTextContent("no-caps control"));
+    expect(screen.getByTestId("rule-tests-arm-s3_entry_rules-B")).toHaveTextContent("sector cap 2 (control off)");
+    expect(screen.getByTestId("rule-tests-arm-s3_entry_rules-G")).toHaveTextContent("daily cap 3 (control off)");
+    // No peeking: every treatment arm's result is still locked.
+    for (const arm of "BCDEFG") {
+      expect(screen.getByTestId(`rule-tests-locked-s3_entry_rules-${arm}`)).toHaveTextContent("at read point");
+    }
+    expect(screen.getByTestId("rule-tests-arms-s3_entry_rules")).not.toHaveTextContent(/ADOPT|KEEP|UNDERPOWERED|%\s*return/i);
+  });
+
+  it("control room: S3's live entry rules next to arm A, with the sector cap off on both", async () => {
+    renderAt();
+    const sector = await screen.findByTestId("rule-tests-entry-rule-s3_entry_rules-max_positions_per_sector");
+    expect(within(sector).getByTestId("live")).toHaveTextContent("off");
+    expect(within(sector).getByTestId("control")).toHaveTextContent("off");
+    expect(within(sector).getByTestId("match")).toHaveTextContent("matches");
+    expect(sector).toHaveAttribute("title", "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR");
+    expect(screen.getByTestId("rule-tests-entry-rule-s3_entry_rules-regime_size_floor")).toHaveTextContent("0.25");
+  });
+
+  it("control room: a live sector cap that differs from arm A shows the study paused; an unreadable rule is unavailable", async () => {
+    vi.spyOn(api, "getRuleStudies").mockResolvedValue(MOCK_RULE_STUDIES.lab_sector_cap_differs);
+    renderAt();
+    const sector = await screen.findByTestId("rule-tests-entry-rule-s3_entry_rules-max_positions_per_sector");
+    expect(within(sector).getByTestId("live")).toHaveTextContent("2");
+    expect(within(sector).getByTestId("control")).toHaveTextContent("off");
+    expect(within(sector).getByTestId("match")).toHaveTextContent("differs: study paused");
+    const runup = screen.getByTestId("rule-tests-entry-rule-s3_entry_rules-max_runup_20d");
+    expect(within(runup).getByTestId("live")).toHaveTextContent("unavailable");
+    expect(within(runup).getByTestId("match")).toHaveTextContent("(unavailable)");
+    expect(screen.getByTestId("rule-tests-live-s3_entry_rules")).toHaveTextContent("paused");
+  });
+
   it("control room: an unreadable audit shows its error and unavailable counts, never 0", async () => {
     vi.spyOn(api, "getRuleStudyPromotions").mockResolvedValue(MOCK_RULE_STUDY_PROMOTIONS.error);
     renderAt();

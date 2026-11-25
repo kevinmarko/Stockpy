@@ -5552,6 +5552,12 @@ export interface RuleStudy {
   preregistered: RuleStudyPreregistered | null;
   /** Live value of `preregistered.control_setting`; null when unreadable (never 0). */
   live_control_value: number | null;
+  /**
+   * Entry studies only (null otherwise): each entry rule's live paper value
+   * next to the control arm's registered value, as the pause check compares
+   * them. Settings only, never an outcome, so it is safe before a frozen read.
+   */
+  entry_rules_check?: RuleStudyEntryRuleCheck[] | null;
   paused: boolean | null;
   /** e.g. "control_setting_unavailable" or "control_setting_changed"; null when not paused. */
   pause_reason: string | null;
@@ -5559,6 +5565,26 @@ export interface RuleStudy {
   read_state_detail: string | null;
   progress: RuleStudyProgress | null;
   frozen_read: RuleStudyFrozenRead | null;
+}
+
+/** One row of `RuleStudy.entry_rules_check`. For the caps and the floor a null
+ *  `live` / `control` means the rule is off; for `regime_veto` they are booleans. */
+export interface RuleStudyEntryRuleCheck {
+  rule:
+    | "max_new_entries_per_day"
+    | "max_positions_per_sector"
+    | "max_runup_20d"
+    | "regime_size_floor"
+    | "earnings_blackout_days"
+    | "regime_veto";
+  label: string;
+  setting: string;
+  live: number | boolean | null;
+  /** false when the live setting could not be read: `live` is then not a value. */
+  live_readable: boolean;
+  control: number | boolean | null;
+  /** null when the live value is unreadable. */
+  matches: boolean | null;
 }
 
 /** One arm's definition (`GET /strategy/rule-studies/{id}/detail`, from the registry). */

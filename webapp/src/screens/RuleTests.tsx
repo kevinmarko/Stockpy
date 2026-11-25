@@ -34,6 +34,7 @@ import {
   type ReadableStudy,
 } from "../components/RuleStudiesPanel";
 import { Button, ErrorState, InfoTip, Input, Loading, Notice, Table } from "../components/ui";
+import { fmtRuleValue } from "../ruleStudyRules";
 
 /**
  * Rule Tests -- the pre-registered paper rule studies (docs/experiments/), one screen.
@@ -693,7 +694,11 @@ function ArmsTab({ study: s, detail }: { study: ReadableStudy; detail: RuleStudy
               ) : (
                 <td className="num">{a.atr_stop_multiple == null ? "unavailable" : `${a.atr_stop_multiple}×`}</td>
               )}
-              <td style={{ color: theme.textSecondary }}>{a.is_control ? "control: the live rule" : a.differs_by ?? "unavailable"}</td>
+              <td style={{ color: theme.textSecondary }}>{a.is_control
+                  ? isEntry
+                    ? `control: ${controlRuleLabel(a.entry_rules)}`
+                    : "control: the live rule"
+                  : a.differs_by ?? "unavailable"}</td>
             </tr>
           ))}
         </tbody>
@@ -1032,7 +1037,7 @@ function LiveSettingsCard({ studies }: { studies: RuleStudy[] }) {
               <li key={s.study_id} data-testid={`rule-tests-live-${s.study_id}`}>
                 <div style={{ fontWeight: 600 }}>
                   {shortName(s)}{" "}
-                  <span style={{ color: s.paused ? theme.caution : theme.growth, fontWeight: 400 }}>
+                  <span style={{ color: s.paused ? theme.caution : theme.growth, fontWeight: 400, overflowWrap: "anywhere" }}>
                     {s.paused == null ? "pause state unavailable" : s.paused ? `paused (${s.pause_reason ?? "reason unavailable"})` : "running"}
                   </span>
                 </div>
@@ -1041,11 +1046,8 @@ function LiveSettingsCard({ studies }: { studies: RuleStudy[] }) {
                     <span style={MONO}>{p.control_setting}</span> = {numOrUnavailable(s.live_control_value)} · arm{" "}
                     {p.control_arm} = {numOrUnavailable(armA)}
                   </div>
-                ) : p ? (
-                  <div style={{ color: theme.textSecondary }}>
-                    Live entry rules must match arm {p.control_arm}&apos;s (see the Arms tab).
-                  </div>
                 ) : null}
+                {p && s.kind === "entry" ? <EntryRulesCheck study={s} /> : null}
               </li>
             );
           })}
@@ -1055,6 +1057,50 @@ function LiveSettingsCard({ studies }: { studies: RuleStudy[] }) {
         <Link to={CONTROLS_LINK}>Open the trade quality controls</Link>
       </div>
     </Section>
+  );
+}
+
+/** Each live paper entry rule next to the entry study's control arm (settings only: safe before a read). */
+function EntryRulesCheck({ study: s }: { study: RuleStudy }) {
+  const arm = s.preregistered?.control_arm ?? "A";
+  const rows = s.entry_rules_check;
+  if (!rows || rows.length === 0) {
+    return (
+      <div style={{ color: theme.textSecondary }}>
+        Live entry rules must match arm {arm}&apos;s (see the Arms tab). The per-rule comparison is unavailable.
+      </div>
+    );
+  }
+  // A compact list, not a table: this card sits in a narrow column.
+  return (
+    <ul
+      data-testid={`rule-tests-entry-rules-${s.study_id}`}
+      style={{ listStyle: "none", margin: "var(--s-1) 0 0", padding: 0, display: "flex", flexDirection: "column", gap: 2 }}
+    >
+      {rows.map((r) => (
+        <li
+          key={r.rule}
+          data-testid={`rule-tests-entry-rule-${s.study_id}-${r.rule}`}
+          title={r.setting}
+          style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: "0 var(--s-2)" }}
+        >
+          <span style={{ color: theme.textSecondary }}>{r.label}</span>
+          <span>
+            live{" "}
+            <strong data-testid="live" style={{ fontStyle: r.live_readable ? "normal" : "italic" }}>
+              {fmtRuleValue(r, "live")}
+            </strong>{" "}
+            · arm {arm} <strong data-testid="control">{fmtRuleValue(r, "control")}</strong>{" "}
+            <span
+              data-testid="match"
+              style={{ color: r.matches == null ? theme.textMuted : r.matches ? theme.growth : theme.caution }}
+            >
+              {r.matches == null ? "(unavailable)" : r.matches ? "✓ matches" : "✗ differs: study paused"}
+            </span>
+          </span>
+        </li>
+      ))}
+    </ul>
   );
 }
 
