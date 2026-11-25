@@ -1119,7 +1119,11 @@ class GDELTSource(SentimentSource):
                 if as_of is None:
                     continue
                 tone = article.get("tone")
-                score = self._tone_to_score(tone) if tone is not None else self._score(title)
+                score = self._tone_to_score(tone) if tone is not None else None
+                if score is None:
+                    # Missing, non-finite or unparseable tone: score the headline
+                    # instead of inventing a value (CONSTRAINT #4).
+                    score = self._score(title)
                 docs.append(SentimentDocument(
                     as_of=as_of, symbol=symbol.upper(), source_name=self.name,
                     text_content=title, raw_sentiment_score=score,
@@ -1148,12 +1152,20 @@ class GDELTSource(SentimentSource):
             return None
 
     @staticmethod
-    def _tone_to_score(tone: Any) -> float:
-        # GDELT tone is roughly [-100, 100]; scale to [-1, 1] and clamp.
+    def _tone_to_score(tone: Any) -> Optional[float]:
+        """Scale a GDELT tone (roughly [-100, 100]) to [-1, 1], or ``None``.
+
+        ``None`` means "no usable tone" (unparseable or non-finite), and the
+        caller falls back to headline scoring. Finiteness is checked before
+        the clamp because ``max(-1, min(1, nan))`` is ``1.0``.
+        """
         try:
-            return max(-1.0, min(1.0, float(tone) / 10.0))
+            value = float(tone)
         except (TypeError, ValueError):
-            return 0.0
+            return None
+        if not math.isfinite(value):
+            return None
+        return max(-1.0, min(1.0, value / 10.0))
 
     @staticmethod
     def _score(text: str) -> float:
@@ -1770,7 +1782,13 @@ class EdgarSource(SentimentSource):
                     continue
                 if as_of < since:
                     continue
-                text = desc or f"{symbol} 8-K filing"
+                # A blank description carries no text to score: skip the filing
+                # rather than archive a made-up "<SYM> 8-K filing" string whose
+                # lexicon score would count with institutional weight
+                # (CONSTRAINT #4).
+                text = desc.strip() if isinstance(desc, str) else ""
+                if not text:
+                    continue
                 docs.append(SentimentDocument(
                     as_of=as_of, symbol=symbol.upper(), source_name=self.name,
                     text_content=text, raw_sentiment_score=self._score(text),
@@ -2583,18 +2601,26 @@ class CompositeSentimentSource:
 # ---------------------------------------------------------------------------
 
 _default_source: Optional[CompositeSentimentSource] = None
+_SINGLETON_INIT_LOCK = threading.Lock()
 
 
 def get_sentiment_source() -> CompositeSentimentSource:
     """Return the module-level ``CompositeSentimentSource`` singleton.
 
     Constructing on first call so import-time side effects are avoided
-    (tests can set env vars / settings before calling this).
+    (tests can set env vars / settings before calling this). Double-checked
+    under ``_SINGLETON_INIT_LOCK`` so concurrent first callers share one
+    instance (and its caches) instead of each building their own.
     """
     global _default_source
-    if _default_source is None:
-        _default_source = CompositeSentimentSource()
-    return _default_source
+    source = _default_source
+    if source is None:
+        with _SINGLETON_INIT_LOCK:
+            source = _default_source
+            if source is None:
+                source = CompositeSentimentSource()
+                _default_source = source
+    return source
 
 
 def reset_sentiment_source() -> None:
