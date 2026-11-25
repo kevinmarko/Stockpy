@@ -1733,6 +1733,33 @@ class EdgarSource(SentimentSource):
 
     def __init__(self) -> None:
         self._ticker_to_cik: Optional[Dict[str, str]] = None
+        # One shared instance serves NewsCatalyst's fetch threads; the lock
+        # keeps them from each downloading company_tickers.json on first use.
+        self._cik_map_lock = threading.Lock()
+
+    @staticmethod
+    def _sec_get(url: str, headers: Dict[str, str], timeout: float) -> Any:
+        """GET an SEC URL through ``data/edgar_fundamentals.py``'s shared
+        throttle and cooldown breaker, the same budget every other EDGAR
+        caller in this process uses (SEC's ~10 req/s limit is per IP).
+        Raises on an open cooldown or an HTTP error; ``fetch`` catches."""
+        from data import edgar_fundamentals as _ef
+        from settings import settings as _settings
+
+        if _ef._edgar_in_cooldown():
+            raise _ef.EdgarUnavailable("EDGAR cooldown is open; request skipped.")
+        _ef._throttle()
+        resp = requests.get(url, headers=headers, timeout=timeout)
+        status = getattr(resp, "status_code", None)
+        if isinstance(status, int) and (status == 429 or 500 <= status < 600):
+            _ef._edgar_note_failure(
+                int(getattr(_settings, "EDGAR_COOLDOWN_THRESHOLD", 3)),
+                float(getattr(_settings, "EDGAR_COOLDOWN_SECONDS", 300.0)),
+            )
+        else:
+            _ef._edgar_note_answered()
+        resp.raise_for_status()
+        return resp
 
     def fetch(self, symbol: str, since: datetime) -> List[SentimentDocument]:
         try:
@@ -1743,10 +1770,9 @@ class EdgarSource(SentimentSource):
             cik = self._lookup_cik(symbol, headers)
             if cik is None:
                 return []
-            resp = requests.get(
-                self._SUBMISSIONS_URL.format(cik=cik), headers=headers, timeout=10,
+            resp = self._sec_get(
+                self._SUBMISSIONS_URL.format(cik=cik), headers, timeout=10,
             )
-            resp.raise_for_status()
             payload = resp.json()
             recent = payload.get("filings", {}).get("recent", {})
             forms = recent.get("form", [])
@@ -1787,17 +1813,18 @@ class EdgarSource(SentimentSource):
 
     def _lookup_cik(self, symbol: str, headers: Dict[str, str]) -> Optional[str]:
         if self._ticker_to_cik is None:
-            try:
-                resp = requests.get(self._TICKERS_URL, headers=headers, timeout=10)
-                resp.raise_for_status()
-                payload = resp.json()
-                self._ticker_to_cik = {
-                    entry["ticker"].upper(): str(entry["cik_str"])
-                    for entry in payload.values()
-                }
-            except Exception as exc:
-                logger.warning("EdgarSource: Failed to fetch CIK mapping: %s", exc)
-                return None
+            with self._cik_map_lock:
+                if self._ticker_to_cik is None:
+                    try:
+                        resp = self._sec_get(self._TICKERS_URL, headers, timeout=10)
+                        payload = resp.json()
+                        self._ticker_to_cik = {
+                            entry["ticker"].upper(): str(entry["cik_str"])
+                            for entry in payload.values()
+                        }
+                    except Exception as exc:
+                        logger.warning("EdgarSource: Failed to fetch CIK mapping: %s", exc)
+                        return None
         return self._ticker_to_cik.get(symbol.upper())
 
     @staticmethod

@@ -527,6 +527,47 @@ class TestEdgarSource:
                 docs = src.fetch("ZZZZ", datetime.now(timezone.utc) - timedelta(days=1))
         assert docs == []
 
+    def test_submissions_and_cik_map_use_shared_edgar_throttle(self):
+        """Regression (bug_sweep_data_layer_2026_11): the per-symbol
+        submissions GET and the company_tickers.json GET bypassed
+        data/edgar_fundamentals.py's shared throttle and cooldown breaker."""
+        src = EdgarSource()
+        tickers = MagicMock(status_code=200)
+        tickers.json.return_value = {"0": {"ticker": "AAPL", "cik_str": 320193}}
+        subs = MagicMock(status_code=200)
+        subs.json.return_value = {"filings": {"recent": {
+            "form": [], "filingDate": [], "primaryDocDescription": []}}}
+        throttle_calls = []
+        with patch("settings.settings.EDGAR_USER_AGENT", "Test test@example.com"), \
+                patch("settings.settings.EDGAR_FULLTEXT_ENABLED", False), \
+                patch("data.edgar_fundamentals._throttle",
+                      side_effect=lambda: throttle_calls.append(1)), \
+                patch("data.sentiment_sources.requests.get",
+                      side_effect=[tickers, subs]) as get:
+            src.fetch("AAPL", datetime(2026, 7, 1, tzinfo=timezone.utc))
+        assert get.call_count == 2
+        assert len(throttle_calls) == 2
+
+    def test_open_edgar_cooldown_skips_request(self):
+        src = EdgarSource()
+        with patch("settings.settings.EDGAR_USER_AGENT", "Test test@example.com"), \
+                patch("data.edgar_fundamentals._edgar_in_cooldown", return_value=True), \
+                patch("data.sentiment_sources.requests.get") as get:
+            docs = src.fetch("AAPL", datetime(2026, 7, 1, tzinfo=timezone.utc))
+        assert docs == []
+        get.assert_not_called()
+
+    def test_sec_429_feeds_edgar_breaker(self):
+        src = EdgarSource()
+        resp = MagicMock(status_code=429)
+        resp.raise_for_status.side_effect = RuntimeError("429")
+        with patch("settings.settings.EDGAR_USER_AGENT", "Test test@example.com"), \
+                patch("data.edgar_fundamentals._throttle"), \
+                patch("data.edgar_fundamentals._edgar_note_failure") as note, \
+                patch("data.sentiment_sources.requests.get", return_value=resp):
+            src.fetch("AAPL", datetime(2026, 7, 1, tzinfo=timezone.utc))
+        note.assert_called_once()
+
     def test_error_returns_empty(self):
         src = EdgarSource()
         with patch("settings.settings.EDGAR_USER_AGENT", "Test test@example.com"):
