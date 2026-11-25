@@ -3389,6 +3389,36 @@ class Settings(BaseSettings):
             "daemon or cancels the wedged cycle."
         ),
     )
+    DAEMON_MEMORY_GUARD_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Enable OrchestratorDaemon.maybe_warn_on_memory() (shared/memory_guard.py): "
+            "logs the daemon's resident memory (RSS) and the host's free memory after every "
+            "cycle and on each timer wake, and fires a WARNING alert (dedup_key="
+            "'daemon_memory') when the daemon's RSS exceeds DAEMON_MEMORY_WARN_RSS_GB or the "
+            "host's available memory falls below DAEMON_MEMORY_WARN_AVAILABLE_GB (or macOS "
+            "reports critical memory pressure). Read-only: never restarts the daemon or "
+            "cancels a cycle. Added 2026-11-25 after the Mac mini ran out of RAM "
+            "(docs/known_issues/mac_mini_ram_exhaustion_2026_11.md)."
+        ),
+    )
+    DAEMON_MEMORY_WARN_RSS_GB: float = Field(
+        default=4.0,
+        gt=0,
+        description=(
+            "Daemon resident memory (GiB) above which maybe_warn_on_memory() alerts. A freshly "
+            "started daemon measured ~0.6 GiB on the 16 GB Mac (2026-11-25); steady growth "
+            "past this points at a leak or an unbounded cache, not normal warm engines."
+        ),
+    )
+    DAEMON_MEMORY_WARN_AVAILABLE_GB: float = Field(
+        default=1.0,
+        ge=0,
+        description=(
+            "Host available memory (GiB) below which maybe_warn_on_memory() alerts, whatever "
+            "uses it. 0 turns the host check off (the RSS check stays)."
+        ),
+    )
     PIPELINE_STALL_ALERT_SECONDS: int = Field(
         default=3600,
         description=(

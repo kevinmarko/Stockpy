@@ -64,6 +64,22 @@ memory (``PER_WORKER_GIB`` per worker, measured 0.35-1.0 GB RSS) and cores (one 
 capped at ``MAX_AUTO_WORKERS``. ``-n auto`` used one worker per core whatever the memory,
 which is why sessions pinned ``PYTEST_XDIST_AUTO_NUM_WORKERS=3``; with the lock guaranteeing
 one suite at a time, a quiet machine can use more. ``--workers N`` pins it.
+Auto keeps ``RESERVE_GIB`` free for everything else on the machine (the daemon, the Claude app,
+editors) and ``--max-workers N`` caps it (the nightly timer passes a cap).
+
+Memory guard (2026-11-25, after the Mac mini's Claude app crashed out of RAM)
+------------------------------------------------------------------------------
+* ``--abort-below-gib F`` (default ``DEFAULT_ABORT_BELOW_GIB``; 0 turns it off): while any step
+  runs, free memory is sampled every few seconds; if it stays below F GiB, or macOS reports
+  *critical* memory pressure, for several samples in a row, the step's whole process group is
+  killed and reported ERROR ("aborted to protect the machine"), and no later step starts. A red
+  CI run is cheap; a Mac that starts killing apps (or the trading daemon) is not.
+* ``--precheck-gib F`` (off by default; the nightly timer uses it): before anything runs, require
+  F GiB available, normal memory pressure and no other heavy job (a pytest suite, vitest or a
+  webapp build outside this run, see ``shared/memory_guard.py``). ``--precheck-wait S`` retries
+  every minute for up to S seconds; if the machine never frees up, nothing runs and the exit
+  code is ``EX_DEFERRED`` (75). The suite lock only sees other ``local_ci.py`` runs; this check
+  also sees an agent's bare ``pytest -n 3``.
 
 Thread cap for parallel steps
 -----------------------------
@@ -84,7 +100,7 @@ The summary names the commit, tree and interpreter that were tested, so a pasted
 matched to the code it covers.
 
 Exit codes: 0 every selected step passed or was legitimately skipped; 1 at least one
-step failed, errored or timed out; 2 bad usage.
+step failed, errored or timed out; 2 bad usage; 75 deferred by ``--precheck-gib`` (nothing ran).
 
 Examples::
 
@@ -93,6 +109,7 @@ Examples::
     python scripts/local_ci.py --only lint,ml-audit      # just those steps
     python scripts/local_ci.py --no-coverage --fail-fast # the full set, without coverage
     python scripts/local_ci.py --workers 4 --no-wait     # pin workers; don't queue behind another run
+    python scripts/local_ci.py --profile nightly --max-workers 2 --precheck-gib 5 --precheck-wait 3600
     make local-ci ARGS="--profile quick"
 """
 
@@ -163,8 +180,24 @@ XDIST_ENV = (
 # Placeholder for the xdist worker count, filled in at run time once the suite lock is held.
 WORKERS_TOKEN = "{workers}"
 # Measured 2026-11-23 on the 16 GB Mac: xdist workers sit at 0.35-1.0 GB RSS during the suites.
+# Re-measured 2026-11-25 in a cloud container (the whole "not network" suite, docs/known_issues/
+# mac_mini_ram_exhaustion_2026_11.md): see that file for the per-worker-count table.
 PER_WORKER_GIB = 1.25
 MAX_AUTO_WORKERS = 8
+# Left free for everything that is not this suite (daemon, Claude app and sessions, editor) when
+# sizing --workers auto. Without it auto handed every free byte to xdist.
+RESERVE_GIB = 3.0
+# --abort-below-gib default: kill the running step if free memory stays under this.
+DEFAULT_ABORT_BELOW_GIB = 1.0
+# How the mid-run guard samples: every MEMORY_POLL_SECONDS, abort after MEMORY_STRIKES bad
+# samples in a row (a brief dip while a worker forks is not an emergency).
+MEMORY_POLL_SECONDS = 5.0
+MEMORY_STRIKES = 3
+# --precheck-wait: how often to look again.
+PRECHECK_POLL_SECONDS = 60.0
+# Exit code when --precheck-gib deferred the run (EX_TEMPFAIL: "try again later").
+EX_DEFERRED = 75
+GIB = 2**30
 
 WEBAPP_NODE_MODULES = "webapp/node_modules"
 
@@ -287,10 +320,12 @@ def select_steps(steps: Sequence[Step], *, profile: str, only: Sequence[str],
 # --------------------------------------------------------------------------- workers
 
 
-def auto_workers(*, cpus: int, available_bytes: float) -> int:
-    """xdist workers for the free memory and cores: >= 1, one core left free, capped."""
-    by_memory = int(available_bytes // (PER_WORKER_GIB * 2**30))
-    return max(1, min(cpus - 1, by_memory, MAX_AUTO_WORKERS))
+def auto_workers(*, cpus: int, available_bytes: float, cap: int = MAX_AUTO_WORKERS) -> int:
+    """xdist workers for the free memory and cores: >= 1, one core left free, ``RESERVE_GIB``
+    left for the rest of the machine, capped."""
+    usable = max(0.0, available_bytes - RESERVE_GIB * GIB)
+    by_memory = int(usable // (PER_WORKER_GIB * GIB))
+    return max(1, min(cpus - 1, by_memory, cap))
 
 
 def measure_workers() -> tuple[str, str]:
@@ -302,8 +337,18 @@ def measure_workers() -> tuple[str, str]:
     cpus = psutil.cpu_count(logical=True) or os.cpu_count() or 2
     available = psutil.virtual_memory().available
     n = auto_workers(cpus=cpus, available_bytes=available)
-    return str(n), (f"auto: {available / 2**30:.1f} GiB free / {PER_WORKER_GIB} GiB per worker, "
-                    f"{cpus} cpus, cap {MAX_AUTO_WORKERS}")
+    return str(n), (f"auto: {available / 2**30:.1f} GiB free - {RESERVE_GIB} GiB reserve / "
+                    f"{PER_WORKER_GIB} GiB per worker, {cpus} cpus, cap {MAX_AUTO_WORKERS}")
+
+
+def cap_workers(measured: tuple[str, str], max_workers: Optional[int]) -> tuple[str, str]:
+    """Apply ``--max-workers`` to an auto measurement (xdist's own ``auto`` becomes the cap)."""
+    count, how = measured
+    if max_workers is None:
+        return measured
+    if count == "auto" or int(count) > max_workers:
+        return str(max_workers), f"{how}; capped by --max-workers {max_workers}"
+    return measured
 
 
 def venv_problem(prefix: str, base_prefix: str) -> str:
@@ -327,6 +372,104 @@ def _parse_workers(value: str) -> str:
     if n < 1:
         raise argparse.ArgumentTypeError("--workers takes 'auto' or a positive integer")
     return str(n)
+
+
+def _parse_gib(value: str) -> float:
+    try:
+        gib = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("takes a number of GiB (0 = off)") from None
+    if not (gib >= 0 and gib < 1e6):  # also rejects NaN
+        raise argparse.ArgumentTypeError("takes a number of GiB (0 = off)")
+    return gib
+
+
+def _parse_positive_int(value: str) -> int:
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("takes a positive integer") from None
+    if n < 1:
+        raise argparse.ArgumentTypeError("takes a positive integer")
+    return n
+
+
+# --------------------------------------------------------------------------- memory guard
+
+
+class MemoryAbort(Exception):
+    """The mid-run guard killed a step because the machine was running out of memory."""
+
+
+def memory_emergency(snapshot, floor_gib: float) -> Optional[str]:
+    """Why the machine is in a memory emergency right now, or None. ``None`` snapshot (cannot
+    measure) is never an emergency: the guard must not kill a healthy run on a probe failure."""
+    if snapshot is None:
+        return None
+    if snapshot.pressure_level is not None and snapshot.pressure_level >= 4:
+        return f"macOS memory pressure is critical ({snapshot.describe()})"
+    if snapshot.available_gib < floor_gib:
+        return f"free memory fell below {floor_gib:g} GiB ({snapshot.describe()})"
+    return None
+
+
+def _read_snapshot():
+    from shared.memory_guard import read_snapshot
+    return read_snapshot()
+
+
+def guarded_runner(*, floor_gib: float, sample: Callable[[], object] = _read_snapshot,
+                   poll_seconds: float = MEMORY_POLL_SECONDS,
+                   strikes: int = MEMORY_STRIKES) -> Runner:
+    """``default_runner`` plus a memory watchdog: raises ``MemoryAbort`` (after killing the
+    step's process group) when ``memory_emergency`` holds for ``strikes`` samples in a row."""
+    def run(cmd: Sequence[str], timeout: int, cwd: Path) -> int:
+        proc = subprocess.Popen(list(cmd), cwd=str(cwd), start_new_session=True)
+        deadline = time.monotonic() + timeout
+        bad = 0
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(list(cmd), timeout)
+                try:
+                    return proc.wait(timeout=min(poll_seconds, remaining))
+                except subprocess.TimeoutExpired:
+                    pass
+                why = memory_emergency(sample(), floor_gib)
+                bad = bad + 1 if why else 0
+                if why and bad >= strikes:
+                    raise MemoryAbort(why)
+        except BaseException:  # TimeoutExpired, MemoryAbort, KeyboardInterrupt
+            _kill_group(proc)
+            raise
+    return run
+
+
+def default_headroom_check(min_gib: float) -> Callable[[], Optional[str]]:
+    def check() -> Optional[str]:
+        from shared.memory_guard import find_heavy_jobs, headroom_problem, read_snapshot
+        return headroom_problem(read_snapshot(), min_available_gib=min_gib,
+                                heavy_jobs=find_heavy_jobs())
+    return check
+
+
+def wait_for_headroom(check: Callable[[], Optional[str]], *, wait_seconds: float, out: TextIO,
+                      poll_seconds: float = PRECHECK_POLL_SECONDS,
+                      sleep: Callable[[float], None] = time.sleep,
+                      clock: Callable[[], float] = time.monotonic) -> Optional[str]:
+    """None once ``check`` passes; its last reason if it never did within ``wait_seconds``."""
+    deadline = clock() + wait_seconds
+    while True:
+        why = check()
+        if why is None:
+            return None
+        left = deadline - clock()
+        if left <= 0:
+            return why
+        print(f"   memory precheck: not yet ({why}); next look in {min(poll_seconds, left):.0f}s, "
+              f"{left:.0f}s left", file=out, flush=True)
+        sleep(min(poll_seconds, left))
 
 
 # --------------------------------------------------------------------------- suite lock
@@ -581,6 +724,11 @@ def run_steps(steps: Sequence[Step], *, runner: Runner, changed: ChangedFiles, b
             started = time.monotonic()
             try:
                 code = runner(argv, step.timeout, root)
+            except MemoryAbort as exc:
+                record(Result(step.id, ERROR, time.monotonic() - started,
+                              f"aborted to protect the machine: {exc}"))
+                stop = True  # every later step would need memory too
+                continue
             except subprocess.TimeoutExpired:
                 record(Result(step.id, TIMEOUT, time.monotonic() - started, f"exceeded {step.timeout}s"))
             except OSError as exc:
@@ -636,6 +784,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--workers", type=_parse_workers, default="auto",
                    help="xdist workers for the pytest suites: auto (default; sized from free memory "
                         "and cores once the suite lock is held) or a number")
+    p.add_argument("--max-workers", type=_parse_positive_int, default=None,
+                   help="upper bound for --workers auto (the nightly timer passes one)")
+    p.add_argument("--abort-below-gib", type=_parse_gib, default=DEFAULT_ABORT_BELOW_GIB,
+                   help="kill the running step if free memory stays below this many GiB, or "
+                        f"macOS memory pressure is critical (default {DEFAULT_ABORT_BELOW_GIB:g}; "
+                        "0 = off)")
+    p.add_argument("--precheck-gib", type=_parse_gib, default=0.0,
+                   help="before running anything, require this many GiB available, normal memory "
+                        "pressure and no other heavy job; otherwise exit 75 (default 0 = off)")
+    p.add_argument("--precheck-wait", type=float, default=0.0,
+                   help="with --precheck-gib: keep looking (every minute) for up to this many "
+                        "seconds before giving up")
     p.add_argument("--no-wait", action="store_true",
                    help="if another local-ci suite holds the machine-wide lock, report ERROR "
                         "instead of waiting for it")
@@ -647,7 +807,9 @@ def main(argv: Optional[Sequence[str]] = None, *, runner: Runner = default_runne
          lock_path: Optional[Path] = None,
          measure: Callable[[], tuple[str, str]] = measure_workers,
          describe: Callable[[], str] = describe_checkout,
-         root: Optional[Path] = None) -> int:
+         root: Optional[Path] = None,
+         headroom: Optional[Callable[[], Optional[str]]] = None,
+         sleep: Callable[[float], None] = time.sleep) -> int:
     """``lock_path=None`` runs without the suite lock (tests); ``_entrypoint`` passes the real one."""
     out = out or sys.stdout
     root = root or REPO_ROOT
@@ -677,8 +839,21 @@ def main(argv: Optional[Sequence[str]] = None, *, runner: Runner = default_runne
               "and cores when the suite lock is taken", file=out)
         return 0
 
+    if args.precheck_gib > 0:
+        check = headroom or default_headroom_check(args.precheck_gib)
+        why = wait_for_headroom(check, wait_seconds=max(0.0, args.precheck_wait), out=out,
+                                sleep=sleep)
+        if why is not None:
+            print(f"== deferred, nothing ran: {why}", file=out, flush=True)
+            return EX_DEFERRED
+        print(f"   memory precheck: ok (>= {args.precheck_gib:g} GiB, no other heavy job)",
+              file=out, flush=True)
+
     tested = describe()
-    workers = (lambda: (args.workers, "--workers")) if args.workers != "auto" else measure
+    workers = ((lambda: (args.workers, "--workers")) if args.workers != "auto"
+               else (lambda: cap_workers(measure(), args.max_workers)))
+    if runner is default_runner and args.abort_below_gib > 0:
+        runner = guarded_runner(floor_gib=args.abort_below_gib)
     lock = (SuiteLock(lock_path, wait=not args.no_wait, out=out, describe=tested)
             if lock_path is not None else None)
     try:

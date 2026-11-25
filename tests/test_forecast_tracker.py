@@ -2324,3 +2324,122 @@ class TestOriginProxyAndScaleCheck:
         assert d["scored"] == d["planned_scored"] == 2 and d["error"] is None
         again = t.update_actuals_detail("OK", 10, None, self.AS_OF, bars=bars, check_scale=True)
         assert again["planned_scored"] == 0 and again["scored"] == 0
+
+
+class TestPendingRowIndex:
+    """Perf 2026-11-25 (.claude/perf_daemon_cycle_2026_11_notes.md): the
+    partial pending-row index changes how plan_actuals finds a symbol's
+    pending rows, never what it returns -- same plan, same dict/list order,
+    and the same ledger after update_actuals -- while visiting far fewer rows."""
+
+    AS_OF = datetime(2026, 11, 25, 20, 0, tzinfo=timezone.utc)
+    MODELS = (MODEL_NAIVE, MODEL_HOLT_WINTERS, MODEL_ARIMA, MODEL_MONTE_CARLO, MODEL_BLEND)
+    HORIZONS = (90, 10, 60, 30)
+
+    def _build(self, db):
+        """A ledger whose insert (id) order differs from the general index
+        order: rows go in day-major with models and horizons scrambled, plus
+        completed history and a second symbol, so (horizon, id) order and
+        (model, horizon, ts, id) order disagree."""
+        import random
+        rng = random.Random(7)
+        rows = []
+        start = datetime(2026, 6, 1, 15, 0, tzinfo=timezone.utc)
+        for d in range(120):
+            ts = start + timedelta(days=d)
+            for sym in ("AAPL", "MSFT"):
+                for m in rng.sample(self.MODELS, len(self.MODELS)):
+                    for h in rng.sample(self.HORIZONS, len(self.HORIZONS)):
+                        price = 100.0 + rng.random() * 10
+                        done = rng.random() < 0.6
+                        origin = None if rng.random() < 0.3 else 100.0 + d * 0.1
+                        rows.append((sym, m, h, ts.isoformat(), price,
+                                     price + 1.0 if done else None,
+                                     1.0 if done else None, ts.isoformat(),
+                                     ts.date().isoformat(), origin))
+        with _closing(_sqlite3.connect(db)) as conn, conn:
+            conn.executemany(
+                """INSERT INTO forecast_errors (symbol, model_name, horizon_days, forecast_ts,
+                       forecast_price, actual_price, squared_error, recorded_at, forecast_day,
+                       origin_price) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                rows,
+            )
+
+    @staticmethod
+    def _bars():
+        idx = pd.bdate_range("2026-05-01", "2026-11-24")
+        return pd.DataFrame({"Close": [100.0 + 0.1 * i for i in range(len(idx))]}, index=idx)
+
+    @staticmethod
+    def _drop_index(db):
+        with _closing(_sqlite3.connect(db)) as conn, conn:
+            conn.execute("DROP INDEX IF EXISTS idx_fe_pending_symbol_horizon")
+
+    def _two_ledgers(self, tmp_path):
+        import shutil
+        with_idx = os.path.join(str(tmp_path), "with_idx.db")
+        ForecastTracker(db_path=with_idx)  # creates the table + every index
+        self._build(with_idx)
+        without_idx = os.path.join(str(tmp_path), "without_idx.db")
+        shutil.copyfile(with_idx, without_idx)
+        self._drop_index(without_idx)
+        return with_idx, without_idx
+
+    def test_index_is_created_and_used(self, tmp_path):
+        with_idx, without_idx = self._two_ledgers(tmp_path)
+        sql = ("EXPLAIN QUERY PLAN SELECT id FROM forecast_errors WHERE symbol = ? "
+               "AND horizon_days IN (10, 30, 60, 90) AND forecast_ts <= ? AND actual_price IS NULL")
+        with _closing(_sqlite3.connect(with_idx)) as conn:
+            plan = " ".join(str(r) for r in conn.execute(sql, ("AAPL", self.AS_OF.isoformat())))
+        assert "idx_fe_pending_symbol_horizon" in plan
+        with _closing(_sqlite3.connect(without_idx)) as conn:
+            plan = " ".join(str(r) for r in conn.execute(sql, ("AAPL", self.AS_OF.isoformat())))
+        assert "idx_fe_pending_symbol_horizon" not in plan
+
+    def test_plan_actuals_identical_including_order(self, tmp_path):
+        with_idx, without_idx = self._two_ledgers(tmp_path)
+        bars = self._bars()
+        for sym in ("AAPL", "MSFT"):
+            for check_scale in (False, True):
+                a = ForecastTracker(db_path=with_idx, readonly=True).plan_actuals(
+                    sym, list(self.HORIZONS), self.AS_OF, bars=bars, check_scale=check_scale)
+                b = ForecastTracker(db_path=without_idx, readonly=True).plan_actuals(
+                    sym, list(self.HORIZONS), self.AS_OF, bars=bars, check_scale=check_scale)
+                assert a == b
+                for key in a:
+                    if isinstance(a[key], dict):
+                        assert list(a[key]) == list(b[key]), key
+                assert a["score"], "fixture must exercise scoring"
+
+    def test_update_actuals_leaves_identical_ledger(self, tmp_path):
+        with_idx, without_idx = self._two_ledgers(tmp_path)
+        bars = self._bars()
+        dumps = []
+        for db in (with_idx, without_idx):
+            t = ForecastTracker(db_path=db)
+            n = sum(t.update_actuals(s, list(self.HORIZONS), None, self.AS_OF, bars=bars)
+                    for s in ("AAPL", "MSFT"))
+            assert n > 0
+            with _closing(_sqlite3.connect(db)) as conn:
+                dumps.append((n, conn.execute(
+                    "SELECT * FROM forecast_errors ORDER BY id").fetchall()))
+        assert dumps[0] == dumps[1]
+
+    def test_pending_query_does_less_work(self, tmp_path):
+        """Offline micro-benchmark as a call counter: SQLite VM instructions
+        for the plan_actuals candidate query, with vs without the index."""
+        with_idx, without_idx = self._two_ledgers(tmp_path)
+        sql = ("SELECT id FROM forecast_errors WHERE symbol = ? AND horizon_days IN "
+               "(10, 30, 60, 90) AND forecast_ts <= ? AND actual_price IS NULL")
+
+        def steps(db):
+            n = [0]
+            with _closing(_sqlite3.connect(db)) as conn:
+                conn.set_progress_handler(lambda: n.__setitem__(0, n[0] + 1) or 0, 100)
+                rows = conn.execute(sql, ("AAPL", self.AS_OF.isoformat())).fetchall()
+            return n[0], sorted(rows)
+
+        fast, rows_fast = steps(with_idx)
+        slow, rows_slow = steps(without_idx)
+        assert rows_fast == rows_slow
+        assert fast * 2 < slow, (fast, slow)
