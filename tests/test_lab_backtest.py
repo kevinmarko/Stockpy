@@ -221,6 +221,134 @@ def test_run_l1_needs_spy():
         bt.run_l1(data, pd.Series(dtype=float), set(), None, object())
 
 
+# ---------------------------------------------------------------------------
+# Study L3
+# ---------------------------------------------------------------------------
+
+def _groups(sector_of):
+    by = {}
+    for t, s in sector_of.items():
+        if s:
+            by.setdefault(s, []).append(t)
+    return {s: m for s, m in by.items() if len(m) >= 5}
+
+
+class FakeFacts:
+    """Quarterly EDGAR ratio rows for any symbol; records the calls."""
+
+    def __init__(self, cal):
+        self.calls = []
+        self.cal = cal
+
+    def __call__(self, sym):
+        self.calls.append(sym)
+        filed = pd.date_range(self.cal[0], self.cal[-1], freq="QE") + pd.Timedelta(days=40)
+        rng = np.random.default_rng(sum(map(ord, sym)))
+        return pd.DataFrame({"accrual_ratio": rng.normal(0, 0.05, len(filed)),
+                             "gross_profitability": rng.normal(0.3, 0.1, len(filed))}, index=filed)
+
+
+def _add_fundamentals(db: Path, symbols, cal):
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE fundamentals_history (symbol TEXT, as_of TEXT, pe_ratio REAL, pb_ratio REAL, "
+                 "roe REAL, dividend_yield REAL, market_cap REAL, eps REAL, operating_margin REAL, "
+                 "debt_to_equity REAL, raw_json TEXT, report_date TEXT, source TEXT, fetched_at TEXT, "
+                 "PRIMARY KEY (symbol, as_of))")
+    rows = []
+    for i, s in enumerate(symbols):
+        for j, q in enumerate(pd.date_range(cal[0], cal[-1], freq="QE")):
+            rep = (q + pd.Timedelta(days=35)).strftime("%Y-%m-%d")
+            rows.append((s, rep + "T12:00:00", 1.0 + 0.1 * ((i + j) % 4), 0.5 + 0.05 * i, 1e9 * (i + 1), rep))
+        rows.append((s, "2016-01-05T00:00:00", 9.9, 9.9, 9.9, None))  # no report date: never used
+    conn.executemany("INSERT INTO fundamentals_history (symbol, as_of, eps, debt_to_equity, market_cap, "
+                     "report_date, source, fetched_at) VALUES (?, ?, ?, ?, ?, ?, 'edgar', 't')", rows)
+    conn.commit()
+    conn.close()
+
+
+@pytest.fixture()
+def env3(env):
+    names = [f"S{i:02d}" for i in range(N_NAMES)]
+    _add_fundamentals(env["db"], names, env["fetch"].cal)
+    env["facts"] = FakeFacts(env["fetch"].cal)
+    env["sectors"] = {n: f"sec{i % 3}" for i, n in enumerate(names)}
+    return env
+
+
+def _argv3(env, *extra):
+    return ["--study", "l3", "--end", "2018-06-30", "--db", str(env["db"]),
+            "--exclude-file", str(env["exclude"]), "--output-dir", str(env["out"]), "--n-draws", "300", *extra]
+
+
+def _main3(env, argv, **kw):
+    kw.setdefault("fetch", env["fetch"])
+    kw.setdefault("facts_fetch", env["facts"])
+    return bt.main(argv, sector_of=env["sectors"], peer_groups_fn=_groups, **kw)
+
+
+def test_l3_coverage_only_prints_coverage_and_no_returns(env3, capsys):
+    before = _sha(env3["db"])
+    code = _main3(env3, _argv3(env3, "--coverage-only"), harness_cls=FakeHarness)
+    out = capsys.readouterr().out
+    assert "input coverage by year (no returns computed)" in out
+    assert "Primary" not in out and "Gate" not in out
+    assert not FakeHarness.instances
+    assert code == 2  # 30 names is short of 500
+    assert _sha(env3["db"]) == before
+    assert set(env3["facts"].calls) <= {f"S{i:02d}" for i in range(N_NAMES)}  # members only, never SPY
+    assert env3["fetch"].calls[0][0] and all(c[0] for c in env3["fetch"].calls)
+
+
+def test_l3_read_and_gate(env3, capsys):
+    code = _main3(env3, _argv3(env3, "--json"), harness_cls=FakeHarness)
+    rep = json.loads(capsys.readouterr().out)
+    assert code == 2
+    assert rep["study"] == "l3_quality" and rep["labels"] == {"treatment": "quality", "control": "multifactor"}
+    assert rep["data"]["start"] == "2009-01-01"
+    assert rep["primary_read"]["d_t"]["n"] > 0
+    assert set(rep["gate"]) == {"quality", "multifactor", "control"}
+    assert rep["l3_inputs"]["fundamentals_symbols"] == N_NAMES
+    cov = rep["coverage_by_year"]
+    assert cov and all(0.0 <= r["leverage"] <= 1.0 for r in cov)
+    assert cov[-1]["earnings_vol"] > 0
+    assert rep["primary_read"]["d_t"]["start"] >= "2010-01-01"
+
+
+def test_l3_text_read_names_its_arms(env3, capsys):
+    _main3(env3, _argv3(env3, "--no-gate"))
+    out = capsys.readouterr().out
+    assert "Primary d_t (quality - multifactor)" in out
+    assert "Sharpe multifactor" in out
+
+
+def test_l3_facts_cache_is_reused(env3):
+    cache = env3["tmp"] / "facts.pkl"
+    _main3(env3, _argv3(env3, "--no-gate", "--coverage-only", "--facts-cache", str(cache)))
+    assert cache.exists() and env3["facts"].calls
+
+    def refuse(sym):
+        raise AssertionError("should have used the facts cache")
+
+    assert _main3(env3, _argv3(env3, "--no-gate", "--coverage-only", "--facts-cache", str(cache)),
+                  facts_fetch=refuse) == 2
+
+
+def test_coverage_only_rules(env3, capsys):
+    assert _main3(env3, _argv(env3, "--coverage-only")) == 1
+    assert _main3(env3, _argv3(env3, "--coverage-only", "--freeze")) == 1
+
+
+def test_read_fundamentals_is_point_in_time_ready(env3):
+    conn = sqlite3.connect(f"file:{env3['db']}?mode=ro", uri=True)
+    got = bt.read_fundamentals(conn, ["S00", "S01", "NOPE"])
+    assert set(got) == {"S00", "S01"}
+    f = got["S00"]
+    assert list(f.columns) == ["report_date", "as_of_day", "eps", "debt_to_equity", "market_cap"]
+    assert f["report_date"].notna().all() and 9.9 not in set(f["eps"])
+    conn.close()
+    assert bt.read_fundamentals(sqlite3.connect(":memory:"), ["S00"]) == {}
+
+
 # --- code review fixes ------------------------------------------------------
 
 def _l1_data_with_spy(env, raw_spy, adj_spy):
@@ -312,3 +440,41 @@ def test_bars_cache_for_an_explicit_end_is_not_reused_without_end(env):
 
     later = bt.load_bars(syms, "2015-01-01", "2026-11-26", fetch, cache, match_end=False)
     assert calls and later["end"] == "2026-11-26"
+
+
+def test_edgar_facts_cache_older_than_the_bars_is_refetched(tmp_path):
+    cache = tmp_path / "facts.pkl"
+    good = pd.DataFrame({"accrual_ratio": [0.1], "gross_profitability": [0.3]},
+                        index=pd.to_datetime(["2012-02-01"]))
+    calls = []
+
+    def fetch(sym):
+        calls.append(sym)
+        return good
+
+    bt.load_edgar_facts(["A"], fetch, cache, as_of="2026-06-30")
+    calls.clear()
+    bt.load_edgar_facts(["A"], fetch, cache, as_of="2026-06-30")
+    assert calls == []  # same day: the cache is used
+    bt.load_edgar_facts(["A"], fetch, cache, as_of="2026-01-02")
+    assert calls == []  # an earlier read: a later cache is safe, rows are used from their filed date
+    bt.load_edgar_facts(["A"], fetch, cache, as_of="2026-11-25")
+    assert calls == ["A"]  # a later read: filings made since the cache are fetched
+
+
+def test_empty_edgar_results_are_retried_not_cached(tmp_path):
+    cache = tmp_path / "facts.pkl"
+    good = pd.DataFrame({"accrual_ratio": [0.1], "gross_profitability": [0.3]},
+                        index=pd.to_datetime(["2012-02-01"]))
+    calls = []
+
+    def flaky(sym):
+        calls.append(sym)
+        return good if sym == "A" else pd.DataFrame()  # B: a rate limit looks like no facts
+
+    first = bt.load_edgar_facts(["A", "B"], flaky, cache)
+    assert first["B"].empty and not first["A"].empty
+    calls.clear()
+    second = bt.load_edgar_facts(["A", "B"], flaky, cache)
+    assert calls == ["B"]  # A came from the cache; B is asked again
+    pd.testing.assert_frame_equal(second["A"], good)
