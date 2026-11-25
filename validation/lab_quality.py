@@ -73,9 +73,10 @@ written before any later split the factor is 1.
 
 Code review fixes (dated note of 2026-11-25 in ``l3_quality.md``)
 -----------------------------------------------------------------
-* A name's composite is the mean of its z-scores divided by the spread of
-  that mean among names with the same number of inputs on that day, so a
-  name with fewer inputs is not more likely to land in the tails.
+* A quality name's composite is the mean of its z-scores divided by the
+  spread a mean over its own set of inputs has, from the inputs' measured
+  correlations that day, so a name with fewer inputs is not more likely to
+  land in the tails. The control keeps the production plain mean.
 * An input whose source row is older than ``max_input_age_days`` on the
   signal day is missing, not carried.
 """
@@ -131,6 +132,9 @@ class L3Params:
     #: An EDGAR filing or fundamentals report older than this on the signal
     #: day is too old to rank on (a 10-K cycle plus its filing lag).
     max_input_age_days: int = 400
+    #: Names that must hold both of two inputs before their correlation is
+    #: measured for :func:`count_balanced_mean`.
+    min_pair_values: int = 30
     #: A day whose as-traded move differs from its adjusted move by more
     #: than this factor (either way) is a split, not a dividend.
     split_threshold: float = 1.25
@@ -167,32 +171,56 @@ def _mean_of_available(frame: pd.DataFrame) -> pd.Series:
 
 
 def count_balanced_mean(z: pd.DataFrame, params: L3Params = L3Params()) -> pd.Series:
-    """Mean of each row's finite z-scores, divided by the cross-sectional
-    standard deviation of that mean among the rows with the same number of
-    finite inputs.
+    """Each row's mean z-score, divided by the standard deviation that a
+    mean over that row's own set of inputs has across the cross-section.
 
     The mean of k z-scores has a smaller spread than one z-score when
-    k > 1, so a plain mean puts names with fewer inputs in the tails more
-    often, and selection would follow which data is missing. Dividing by
-    each count's own spread on the day gives every count the same spread
-    whatever the inputs' correlation. A count held by fewer than
-    ``params.min_group_values`` names, or with a degenerate spread, has no
-    spread to measure, so its names get no score (never a guessed one).
+    k > 1 (by how much depends on how correlated the inputs are), so a
+    plain mean puts names with fewer inputs in the tails more often, and
+    selection would follow which data is missing. For a name with input
+    set S the spread of its mean is ``sqrt(sum_{i,j in S} rho_ij) / |S|``,
+    with each correlation ``rho_ij`` measured on that day's names that have
+    both inputs, so the scale is estimated on the whole cross-section, not
+    on the few names that share an input set. Nothing is re-centred: the
+    z-scores are already centred input by input.
+
+    A pair of inputs held together by fewer than
+    ``params.min_pair_values`` names has no measured correlation, so a name
+    needing it gets no score (never a guessed one).
     """
     if z.empty:
         return pd.Series(dtype=float)
-    mean = _mean_of_available(z)
-    count = z.notna().sum(axis=1)
-    out = pd.Series(np.nan, index=z.index, dtype=float)
-    for k in sorted(set(int(c) for c in count if c > 0)):
-        idx = count.index[(count == k) & mean.notna()]
-        if len(idx) < params.min_group_values:
+    vals = z.to_numpy(dtype=float)
+    have = np.isfinite(vals)
+    cols = z.shape[1]
+    rho = np.full((cols, cols), np.nan)
+    for i in range(cols):
+        rho[i, i] = 1.0
+        for j in range(i + 1, cols):
+            both = have[:, i] & have[:, j]
+            if int(both.sum()) < params.min_pair_values:
+                continue
+            a, b = vals[both, i], vals[both, j]
+            if a.std() < params.min_std or b.std() < params.min_std:
+                continue
+            rho[i, j] = rho[j, i] = float(np.corrcoef(a, b)[0, 1])
+    mean = _mean_of_available(z).to_numpy(dtype=float)
+    out = np.full(len(z), np.nan)
+    cache: Dict[Tuple[bool, ...], float] = {}
+    for r in range(len(z)):
+        key = tuple(bool(x) for x in have[r])
+        k = sum(key)
+        if k == 0 or not math.isfinite(mean[r]):
             continue
-        sd = float(mean.loc[idx].std(ddof=1))
-        if not math.isfinite(sd) or sd < params.min_std:
-            continue
-        out.loc[idx] = mean.loc[idx] / sd
-    return out.dropna()
+        if key not in cache:
+            idx = [c for c in range(cols) if key[c]]
+            block = rho[np.ix_(idx, idx)]
+            total = float(block.sum()) if np.isfinite(block).all() else float("nan")
+            cache[key] = math.sqrt(total) / k if math.isfinite(total) and total > 0 else float("nan")
+        sd = cache[key]
+        if math.isfinite(sd) and sd >= params.min_std:
+            out[r] = mean[r] / sd
+    return pd.Series(out, index=z.index, dtype=float).dropna()
 
 
 def sector_neutral_composite(inputs: pd.DataFrame, groups: Mapping[str, Sequence[str]],
@@ -224,13 +252,18 @@ def sector_neutral_composite(inputs: pd.DataFrame, groups: Mapping[str, Sequence
 
 
 def multifactor_composite(inputs: pd.DataFrame, params: L3Params = L3Params()) -> pd.Series:
-    """The Multifactor composite: each input z-scored across all names
-    (``scripts/refresh_validations.py::_xsec_zscore``), then averaged over
-    the inputs a name has, with each input count given the same spread
-    (:func:`count_balanced_mean`); a name with neither is left out."""
+    """The Multifactor composite exactly as the production adapter builds
+    it: each input z-scored across all names
+    (``scripts/refresh_validations.py::_xsec_zscore``), then a plain mean
+    over the inputs a name has; a name with neither is left out.
+
+    The control is the current rule, so it keeps the plain mean even though
+    a one-input name's score has a wider spread (the study's dated note of
+    2026-11-25, code review). The quality arm, which is the new design, gets
+    the balanced mean."""
     z = pd.DataFrame({c: zscore(inputs[c], winsor=params.winsor, min_std=params.min_std)
                       for c in inputs.columns}, index=inputs.index)
-    return count_balanced_mean(z, params)
+    return _mean_of_available(z).dropna()
 
 
 # ---------------------------------------------------------------------------
@@ -344,7 +377,9 @@ def earnings_yield_volatility(reports: pd.DataFrame, raw_close: Optional[pd.Seri
             return np.where(np.isfinite(v) & (v > 0), v, 1.0)
 
         written = np.where(np.isnat(wd), rd, wd)
-        price = price * at(written) / at(rd)
+        # The factor at the session the price came from, which can be a few
+        # days before the report date.
+        price = price * at(written) / at(px_days[i])
     sd = float(np.std(np.diff(eps / price), ddof=1))
     return sd if math.isfinite(sd) else float("nan")
 
@@ -432,6 +467,7 @@ def build_l3_books(
     exec_lag: int = 1,
     peer_groups_fn: Optional[Callable[[Mapping[str, Any]], Dict[str, List[str]]]] = None,
     min_start: Optional[pd.Timestamp] = None,
+    coverage_only: bool = False,
 ) -> Dict[str, Any]:
     """Build L3's two arms and the shared random control.
 
@@ -445,7 +481,9 @@ def build_l3_books(
 
     The comparison starts at the first fill where both arms hold names, and
     not before ``min_start`` (the study's 2010 start). Returns the books, the
-    comparison start, and a per-rebalance coverage log.
+    comparison start, and a per-rebalance coverage log. With
+    ``coverage_only`` no book is simulated, so no return exists yet: the
+    result holds the coverage log and ``books`` is empty.
     """
     peer_groups_fn = peer_groups_fn or _default_peer_groups
     cal = pd.DatetimeIndex(closes.index)
@@ -501,6 +539,8 @@ def build_l3_books(
             row[c] = int(m_inputs[c].notna().sum())
         coverage.append(row)
 
+    if coverage_only:
+        return {"books": {}, "comparison_start": None, "coverage": coverage, "params": params}
     books = {
         "quality": simulate_book("quality", closes, q_sched, cost_model, sleeve_cash, raw_close),
         "multifactor": simulate_book("multifactor", closes, m_sched, cost_model, sleeve_cash, raw_close),

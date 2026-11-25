@@ -432,6 +432,9 @@ class BookResult:
     turnover: pd.Series
     holdings: Dict[pd.Timestamp, Tuple[str, ...]] = field(default_factory=dict)
     unfillable: int = 0
+    #: Trades priced at the adjusted close because no as-traded close was
+    #: available within ``COST_PRICE_FFILL_SESSIONS`` sessions.
+    cost_price_fallbacks: int = 0
 
     @property
     def start(self) -> Optional[pd.Timestamp]:
@@ -451,7 +454,12 @@ class BookResult:
             start = pd.Timestamp(start)
             r = r.loc[start:]
             turnover = turnover.loc[start:]
-            holdings = {d: v for d, v in holdings.items() if pd.Timestamp(d) >= start}
+            # The book held on the window's first day is the last fill on or
+            # before it, so that fill counts toward the names held.
+            before = [d for d in holdings if pd.Timestamp(d) <= start]
+            first = max(before) if before else None
+            holdings = {d: v for d, v in holdings.items()
+                        if pd.Timestamp(d) >= start or (first is not None and d == first)}
         years = len(r) / TRADING_DAYS_PER_YEAR if len(r) else 0.0
         growth = float((1.0 + r).prod()) if len(r) else float("nan")
         cagr = growth ** (1.0 / years) - 1.0 if years > 0 and growth > 0 else None
@@ -472,7 +480,14 @@ class BookResult:
             "mean_names_held": float(np.mean(names)) if names else None,
             "mean_exposure": float(self.exposure.loc[r.index].mean()) if len(r) else None,
             "unfillable": int(self.unfillable),
+            "cost_price_fallbacks": int(self.cost_price_fallbacks),
         }
+
+
+#: Sessions an as-traded close may be carried forward to price a trade
+#: before the adjusted close is used instead (a missing bar or two, not a
+#: stale price from months back).
+COST_PRICE_FFILL_SESSIONS: int = 5
 
 
 def _trade_bps(cost_model: Any, side: str, notional: float, price: float) -> float:
@@ -509,8 +524,11 @@ def simulate_book(
     docstring for the accounting.
 
     ``trade_prices`` are as-traded closes (same layout) used only to price
-    each trade for the cost model; where one is missing the adjusted close
-    is used. Without them, every trade is priced at the adjusted close.
+    each trade for the cost model. A missing one is carried forward up to
+    ``COST_PRICE_FFILL_SESSIONS`` sessions; past that the adjusted close is
+    used and the trade is counted in ``cost_price_fallbacks``. Without
+    ``trade_prices``, every trade is priced at the adjusted close (and not
+    counted, since nothing was asked for).
     """
     if not schedule:
         empty = pd.Series(dtype=float)
@@ -520,9 +538,13 @@ def simulate_book(
     col_pos = {c: i for i, c in enumerate(cols)}
     prices = closes.to_numpy(dtype=float)
     if trade_prices is not None:
-        tp = trade_prices.reindex(index=cal, columns=cols).to_numpy(dtype=float)
-        cost_prices = np.where(np.isfinite(tp) & (tp > 0), tp, prices)
+        tp_frame = trade_prices.reindex(index=cal, columns=cols)
+        tp_frame = tp_frame.where(tp_frame > 0).ffill(limit=COST_PRICE_FFILL_SESSIONS)
+        tp = tp_frame.to_numpy(dtype=float)
+        traded_ok = np.isfinite(tp) & (tp > 0)
+        cost_prices = np.where(traded_ok, tp, prices)
     else:
+        traded_ok = None
         cost_prices = prices
     held_prices = pd.DataFrame(prices, index=cal).ffill().to_numpy(dtype=float)
     with np.errstate(invalid="ignore", divide="ignore"):
@@ -546,6 +568,7 @@ def simulate_book(
     w = np.zeros(len(cols))
     started = False
     unfillable = 0
+    fallbacks = 0
     for t in range(n):
         day = cal[t]
         g = 0.0
@@ -577,6 +600,8 @@ def simulate_book(
             dw = target - w
             for j in np.nonzero(np.abs(dw) > 1e-12)[0]:
                 side = "buy" if dw[j] > 0 else "sell"
+                if traded_ok is not None and not traded_ok[t, j]:
+                    fallbacks += 1
                 c += abs(dw[j]) * _trade_bps(cost_model, side, abs(dw[j]) * sleeve_cash, cost_prices[t, j]) / 10_000.0
             turnover[day] = float(np.abs(dw).sum())
             holdings[day] = tuple(sorted(kept))
@@ -597,6 +622,7 @@ def simulate_book(
         turnover=pd.Series(turnover, dtype=float, name=name).sort_index(),
         holdings=holdings,
         unfillable=unfillable,
+        cost_price_fallbacks=fallbacks,
     )
 
 

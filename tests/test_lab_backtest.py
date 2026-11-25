@@ -103,7 +103,9 @@ def test_dry_run_prints_the_read_writes_nothing_and_leaves_the_db_alone(env, cap
     code = bt.main(_argv(env), fetch=env["fetch"], harness_cls=FakeHarness)
     out = capsys.readouterr().out
     assert "Primary d_t (managed - raw)" in out
-    assert "Gate managed: PASS" in out
+    assert "Gate managed: PASS on DSR, Sharpe and max drawdown" in out
+    assert "PBO not measurable with one configuration" in out
+    assert "Bars: " in out  # the read says which days its bars cover
     assert code == 2  # 30 names is short of the 500-name universe
     assert _sha(env["db"]) == before
     assert not (env["out"] / "lab_studies" / "l1_momentum_backtest.json").exists()
@@ -407,12 +409,13 @@ def test_gate_reports_pbo_as_not_measurable(env):
     # for the record but never reported as a pass.
     assert report["pbo"] is None and report["harness_pbo"] == 0.2 and report["n_trials"] == 1
     assert "not measurable" in report["pbo_note"]
+    assert report["gate_basis"] == "DSR, Sharpe and max drawdown; PBO not measurable"
 
 
 def test_bars_cache_without_end_is_reused_on_a_later_day(env):
     cache = env["tmp"] / "bars.pkl"
     syms = ["S00", "S01", "SPY"]
-    first = bt.load_bars(syms, "2015-01-01", "2026-11-25", env["fetch"], cache)
+    first = bt.load_bars(syms, "2015-01-01", "2026-11-25", env["fetch"], cache, match_end=False)
     assert first["end"] == "2026-11-25"
 
     def refuse(*a, **k):
@@ -423,6 +426,40 @@ def test_bars_cache_without_end_is_reused_on_a_later_day(env):
     pd.testing.assert_frame_equal(again["adj_close"], first["adj_close"])
     with pytest.raises(AssertionError, match="cache"):
         bt.load_bars(syms, "2015-01-01", "2026-11-26", refuse, cache)  # an explicit --end must match
+
+
+def test_bars_cache_for_an_explicit_end_is_not_reused_without_end(env):
+    cache = env["tmp"] / "bars.pkl"
+    syms = ["S00", "S01", "SPY"]
+    bt.load_bars(syms, "2015-01-01", "2020-06-30", env["fetch"], cache)  # an old window, asked for on purpose
+    calls = []
+
+    def fetch(*a, **k):
+        calls.append(a)
+        return env["fetch"](*a, **k)
+
+    later = bt.load_bars(syms, "2015-01-01", "2026-11-26", fetch, cache, match_end=False)
+    assert calls and later["end"] == "2026-11-26"
+
+
+def test_edgar_facts_cache_older_than_the_bars_is_refetched(tmp_path):
+    cache = tmp_path / "facts.pkl"
+    good = pd.DataFrame({"accrual_ratio": [0.1], "gross_profitability": [0.3]},
+                        index=pd.to_datetime(["2012-02-01"]))
+    calls = []
+
+    def fetch(sym):
+        calls.append(sym)
+        return good
+
+    bt.load_edgar_facts(["A"], fetch, cache, as_of="2026-06-30")
+    calls.clear()
+    bt.load_edgar_facts(["A"], fetch, cache, as_of="2026-06-30")
+    assert calls == []  # same day: the cache is used
+    bt.load_edgar_facts(["A"], fetch, cache, as_of="2026-01-02")
+    assert calls == []  # an earlier read: a later cache is safe, rows are used from their filed date
+    bt.load_edgar_facts(["A"], fetch, cache, as_of="2026-11-25")
+    assert calls == ["A"]  # a later read: filings made since the cache are fetched
 
 
 def test_empty_edgar_results_are_retried_not_cached(tmp_path):

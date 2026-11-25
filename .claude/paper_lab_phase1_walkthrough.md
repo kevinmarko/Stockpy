@@ -49,3 +49,14 @@ these in the L1 code; each has a test that fails without the fix.
 - Speed: `simulate_book` builds its session set once, not per fill.
 
 Dated notes: `lab_README.md` and `l1_momentum.md`.
+
+## Second review pass (2026-11-25)
+
+A second review, of the fixes themselves, found five smaller gaps:
+
+- Gate line says it is read on DSR, Sharpe and max drawdown (`gate_basis`).
+- `--bars-cache` without `--end` reuses only a cache also made without `--end`.
+- The terminal read prints the bars' date range.
+- Cost prices: as-traded close carried up to 5 sessions, then the adjusted
+  close, counted in `cost_price_fallbacks`.
+- Window summaries count the book held on the window's first day.

@@ -197,12 +197,10 @@ on one bar series, with a re-score tool) once that lands.
   4. Inference (rule 7): blocks never wrap around the end of the sample;
      p = (1 + count) / (1 + draws); seed 20261125.
 
-<<<<<<< HEAD
 - 2026-11-25 (phase 1, L3, before any backtest data was read): L3's runner
   is `scripts/lab_backtest.py --study l3` with `validation/lab_quality.py`.
   The four choices above hold for it too; its own choices are in
   [l3_quality.md](l3_quality.md)'s dated notes.
-=======
 - 2026-11-25 (phase 1 code review, still before any backtest data was
   read): four corrections to the runner, none of which changes what a study
   asks.
@@ -224,4 +222,18 @@ on one bar series, with a re-score tool) once that lands.
   4. Bars cache: with `--bars-cache` and no `--end`, a cache made on an
      earlier day for the same symbols and start is reused, so a study's
      coverage run and its read use the same bars.
->>>>>>> paper-lab-phase1-backtests
+- 2026-11-25 (second code review pass, still before any backtest data was
+  read): five smaller corrections to the runner.
+  1. Gate line: a lab gate's PASS or FAIL now says it is read on DSR,
+     Sharpe and max drawdown, and the frozen read carries the same words as
+     `gate_basis`, so nobody reads the harness's PBO of 0 as a fourth pass.
+  2. Bars cache: a run with no `--end` reuses only a cache that was itself
+     made with no `--end`. A cache made for an explicit end date (an old
+     window run on purpose) is kept for runs that ask for that date.
+  3. The terminal read prints the bars' date range, so a read made from a
+     cache says which days it saw.
+  4. Trade prices for costs: a missing as-traded close is carried forward
+     up to 5 sessions; past that the adjusted close is used and the trade is
+     counted in each arm's `cost_price_fallbacks`.
+  5. Arm summaries: the names held over a window include the book held on
+     its first day (the last fill on or before it).

@@ -11,6 +11,10 @@ from execution.cost_model import TieredCostModel
 from validation import lab_quality as lq
 
 
+#: Small test universes: measure input correlations on as few as 3 shared names.
+SMALL = lq.L3Params(min_pair_values=3)
+
+
 def _groups(sector_of):
     """Same rule as signals.sector_quality_rank.sector_peer_groups (sectors
     of 5 or more, plus a pool of thin sectors), without its heavy imports."""
@@ -42,10 +46,11 @@ def test_composite_is_sector_neutral():
     names = [f"N{i}" for i in range(20)]
     sector_of = {n: ("A" if i < 10 else "B") for i, n in enumerate(names)}
     inputs = pd.DataFrame(rng.normal(size=(20, 4)), index=names, columns=lq.QUALITY_INPUTS)
-    base = lq.sector_neutral_composite(inputs, _groups(sector_of))
+    base = lq.sector_neutral_composite(inputs, _groups(sector_of), SMALL)
+    assert len(base) == 20  # every name scored, so the comparison below means something
     shifted = inputs.copy()
     shifted.loc[names[10:]] += 50.0  # sector B is "better" on every raw input
-    after = lq.sector_neutral_composite(shifted, _groups(sector_of))
+    after = lq.sector_neutral_composite(shifted, _groups(sector_of), SMALL)
     pd.testing.assert_series_equal(base.sort_index(), after.sort_index())
 
 
@@ -59,7 +64,7 @@ def test_composite_uses_the_inputs_a_group_has_and_never_fills():
     }, index=names)
     inputs.loc["B5", "accrual_ratio"] = np.nan  # B5 has nothing at all
     sector_of = {n: "Banks" for n in names[:6]}  # LONE has no sector
-    score = lq.sector_neutral_composite(inputs, _groups(sector_of))
+    score = lq.sector_neutral_composite(inputs, _groups(sector_of), SMALL)
     assert "LONE" not in score.index and "B5" not in score.index
     assert score.idxmax() == "B4" and score.idxmin() == "B0"
 
@@ -68,8 +73,9 @@ def test_input_with_too_few_values_in_a_group_is_skipped():
     names = [f"S{i}" for i in range(6)]
     inputs = pd.DataFrame({c: np.arange(6, dtype=float) for c in lq.QUALITY_INPUTS}, index=names)
     inputs["leverage"] = [100.0, np.nan, np.nan, np.nan, np.nan, -100.0]  # only 2 values
-    score = lq.sector_neutral_composite(inputs, _groups({n: "X" for n in names}))
-    plain = lq.sector_neutral_composite(inputs.drop(columns="leverage"), _groups({n: "X" for n in names}))
+    score = lq.sector_neutral_composite(inputs, _groups({n: "X" for n in names}), SMALL)
+    plain = lq.sector_neutral_composite(inputs.drop(columns="leverage"), _groups({n: "X" for n in names}), SMALL)
+    assert len(score) == 6
     pd.testing.assert_series_equal(score, plain)
 
 
@@ -275,19 +281,43 @@ def test_count_balanced_mean_gives_every_input_count_the_same_spread():
     one, four = plain.iloc[: n // 2], plain.iloc[n // 2:]
     assert one.std() > 1.6 * four.std()  # the bias: one-input names fill the tails
     balanced = lq.count_balanced_mean(z)
-    assert balanced.iloc[: n // 2].std() == pytest.approx(1.0)
-    assert balanced.iloc[n // 2:].std() == pytest.approx(1.0)
+    assert balanced.iloc[: n // 2].std() == pytest.approx(1.0, abs=0.12)
+    assert balanced.iloc[n // 2:].std() == pytest.approx(1.0, abs=0.12)
     top = balanced.sort_values(ascending=False).index[: n // 5]
     share_one = np.mean([int(t[1:]) < n // 2 for t in top])
     assert 0.35 < share_one < 0.65  # roughly half, not most
 
 
-def test_count_balanced_mean_leaves_out_a_count_too_rare_to_measure():
-    z = pd.DataFrame({"a": [1.0, -1.0, 0.5, -0.5, 0.2, 2.0], "b": [0.3, -0.2, 0.1, 0.4, -0.3, np.nan]},
-                     index=list("pqrstu"))
+def test_count_balanced_mean_uses_the_inputs_correlation():
+    rng = np.random.default_rng(4)
+    n = 300
+    base = rng.normal(size=n)
+    z = pd.DataFrame({"a": base, "b": base + rng.normal(scale=1e-3, size=n)}, index=[f"N{i}" for i in range(n)])
     out = lq.count_balanced_mean(z)
-    assert "u" not in out.index  # the only one-input name: no spread to scale by, so no score
-    assert len(out) == 5
+    # Two nearly identical inputs: their mean already has a spread of 1, so it is barely rescaled.
+    pd.testing.assert_series_equal(out, lq._mean_of_available(z), rtol=1e-2, check_names=False)
+
+
+def test_count_balanced_mean_does_not_blow_up_a_small_tight_group():
+    rng = np.random.default_rng(5)
+    n = 200
+    z = pd.DataFrame(rng.normal(size=(n, 4)), index=[f"N{i}" for i in range(n)])
+    z.iloc[:5, 3] = np.nan
+    z.iloc[:5, :3] = [[0.40, 0.41, 0.42], [0.42, 0.40, 0.41], [0.41, 0.42, 0.40], [0.43, 0.39, 0.41],
+                      [0.39, 0.43, 0.42]]
+    out = lq.count_balanced_mean(z)
+    # The scale comes from the measured correlations, not from these five
+    # names' tiny spread, so their scores stay moderate.
+    assert out.iloc[:5].abs().max() < 1.5
+
+
+def test_count_balanced_mean_needs_a_measured_correlation():
+    names = [f"N{i}" for i in range(40)]
+    rng = np.random.default_rng(6)
+    z = pd.DataFrame({"a": rng.normal(size=40), "b": np.nan}, index=names)
+    z.iloc[:10, 1] = rng.normal(size=10)  # only 10 names hold both: too few to measure their correlation
+    out = lq.count_balanced_mean(z)
+    assert set(out.index) == set(names[10:])  # one-input names scored; two-input names need rho, so left out
 
 
 def test_split_index_sees_splits_not_dividends():

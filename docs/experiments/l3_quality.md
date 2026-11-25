@@ -162,3 +162,25 @@ rule.
   The cost model now prices each trade at the as-traded close, and every
   arm's summary covers the comparison window (see the lab_README.md note of
   the same date).
+- 2026-11-25 (second code review pass, still before any backtest or
+  coverage data was read): four corrections, one of which replaces item 1
+  of the note above.
+  1. Composite spread (replaces item 1 above): dividing by the spread among
+     names with the same input count was measured on too few names when a
+     count was rare, and a small, tight group was blown up into the tails.
+     The quality composite now divides each name's mean by the spread a
+     mean over its own set of inputs S has, `sqrt(sum of rho_ij over S) / |S|`,
+     with each correlation `rho_ij` measured that day on all names holding
+     both inputs. A pair held together by fewer than 30 names has no
+     measured correlation, and a name that needs it is not ranked.
+  2. The control is not rescaled. It is the production Multifactor rule, so
+     it keeps production's plain mean of the inputs a name has; only the
+     treatment's composite is new.
+  3. `--coverage-only` builds the rankings and their coverage and stops
+     there: no arm is simulated and no return is computed.
+  4. Splits: the split factor for an EPS row is read on the session whose
+     close prices it (up to 7 days before the report date when bars are
+     missing), not on the report date, so the price and the factor are in
+     the same share units. The EDGAR facts cache
+     records the last bar day it was fetched for, and a read whose bars end
+     later fetches every symbol again, so filings made since are not missed.

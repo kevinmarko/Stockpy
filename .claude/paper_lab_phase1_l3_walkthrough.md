@@ -24,8 +24,8 @@ read the output before freezing.
 
 ## Code review fixes (2026-11-25, before any data was read)
 
-- Composite: `count_balanced_mean` gives each input count the same spread;
-  a count with fewer than 5 names that day is not ranked.
+- Composite: `count_balanced_mean` gives each input count the same spread
+  (redone in the second pass, below).
 - `max_input_age_days = 400` for EDGAR filings and fundamentals reports.
 - `split_index` finds splits from as-traded vs adjusted moves; each EPS is
   priced in its write day's share units.
@@ -35,3 +35,17 @@ read the output before freezing.
   name, not a pandas slice per report); about 30% faster on the tests.
 
 Dated note: `l3_quality.md`.
+
+
+## Second review pass (2026-11-25)
+
+- Composite: each name's mean is divided by `sqrt(sum rho_ij over its
+  inputs) / k`, with correlations measured on all names holding both
+  inputs (at least `min_pair_values = 30`), not on the few names that share
+  an input count.
+- Control keeps production's plain mean (it is the current rule).
+- `--coverage-only` stops after the rankings: no books, no returns.
+- Split factor read on the pricing session; EDGAR facts cache refetched
+  when the bars end after the day it was fetched for.
+- A small-universe test was passing on an empty score (nothing ranked); the
+  tests now check that names were scored before comparing them.
