@@ -60,9 +60,11 @@ Severity uses the SOP §2 tiers: S1 Critical, S2 High, S3 Medium, S4 Low.
 
 ## Confirmed and fixed
 
-| # | Where | Finding | Sev | Evidence | Commit / write-up |
-|---|-------|---------|-----|----------|-------------------|
-| F1 | `validation/walk_forward.py:229` `_rebalance_cross_sectional_matrix` | The degenerate-std guard is an exact `vol.replace(0.0, 1e-4)`. A flat-return asset has a std of float residue (about 2.8e-17), not 0.0, so the floor never applies. Then `score = mom / vol` and `inv_vol = 1 / vol` explode, and the flat asset takes about 100% of the inverse-vol weight. | S4 | Sonnet repro, re-run in the regression test: 3 assets (one at a constant 0.1 per bar), top_k=2. Before: the flat asset's weight is about 1.0 (portfolio return about 0.0987 ≈ its 0.1 bar). After: the `1e-12` guard applies the existing 1e-4 floor, so the weights match those for an exactly-zero std. **No production caller** (the module docstring says so, and a grep agrees), so live scores are unchanged. | see git log · `docs/known_issues/walk_forward_degenerate_vol_guard_2026_11.md` |
+None. The one fix candidate (F1 below) was measured and was not worth changing.
+
+| # | Where | Finding | Sev | Measured outcome |
+|---|-------|---------|-----|------------------|
+| F1 → P11 | `validation/walk_forward.py:229` `_rebalance_cross_sectional_matrix` | The degenerate-std guard is an exact `vol.replace(0.0, 1e-4)`, not `< 1e-12` (Sonnet reviewer's candidate). | S4 | **Not changed.** Re-measured: in this environment pandas returns an exact `0.0` std for a constant-0.1 series, so the residue case did not reproduce. Even when it does, the existing 1e-4 floor already gives an exactly flat asset about 99% of the inverse-vol weight. Probe, 3 assets, top_k=2: last portfolio returns were `[0.0994, 0.0995, 0.0996]` for flat 0.1 and `[0.1243, 0.1242, 0.1240]` for flat 0.125, i.e. about 99% in the flat asset either way. A `1e-12` guard would move that from about 100% to about 99%. **No production caller** (the module docstring says so). The real issue is the 1e-4 vol floor itself, a design choice for a research-only helper. |
 
 ## Confirmed, not fixed: operator items
 
@@ -87,6 +89,12 @@ Severity uses the SOP §2 tiers: S1 Critical, S2 High, S3 Medium, S4 Low.
 
 ## Before/after for valid inputs
 
-F1 changes only the degenerate branch: a std below 1e-12 now takes the same 1e-4 floor as an exact zero.
-Every asset with a std of at least 1e-12 is bit-identical (asserted in the regression test). No forecast,
-indicator or live score changed in this sweep.
+No code changed in this sweep, so no forecast, indicator or score moved.
+
+## Verification run this session
+
+The existing lookahead perturbation suites back the "causal" claims above. All passed:
+
+- `tests/test_indicators_lookahead.py`, `test_forecasting_lookahead.py`, `test_hmm_no_lookahead.py`,
+  `test_attention_pit_lookahead.py` and `test_pairs_lookahead.py`: **59 passed**.
+- `tests/test_processing_engine_lookahead.py` and `test_purged_cv_vectorization.py`: **16 passed**.
