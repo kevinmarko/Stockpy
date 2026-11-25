@@ -664,19 +664,19 @@ def scan_test_source_rows(conn: sqlite3.Connection) -> Dict[str, Any]:
         if "source" in lower:
             src = _qi(lower["source"])
             marks = ",".join("?" for _ in _TEST_SOURCES)
-            n = conn.execute(f"SELECT COUNT(*) FROM {_qi(t)} WHERE lower({src}) IN ({marks})",
-                             _TEST_SOURCES).fetchone()[0]
+            count_sql = f"SELECT COUNT(*) FROM {_qi(t)} WHERE lower({src}) IN ({marks})"  # nosec B608 -- identifiers from sqlite_master/PRAGMA, _qi-quoted; values bound
+            n = conn.execute(count_sql, _TEST_SOURCES).fetchone()[0]
             dcol = next((lower[c] for c in _DATE_COLUMNS if c in lower), None)
             rng = None
             if n and dcol:
                 lo, hi = conn.execute(
                     f"SELECT MIN({_qi(dcol)}), MAX({_qi(dcol)}) FROM {_qi(t)} "
-                    f"WHERE lower({src}) IN ({marks})", _TEST_SOURCES).fetchone()
+                    f"WHERE lower({src}) IN ({marks})", _TEST_SOURCES).fetchone()  # nosec B608 -- identifiers from sqlite_master/PRAGMA, _qi-quoted; values bound
                 rng = [lo, hi]
                 if hi:
                     latest_dates.append(str(hi)[:10])
             sources = conn.execute(
-                f"SELECT {src}, COUNT(*) FROM {_qi(t)} GROUP BY {src} ORDER BY 2 DESC LIMIT 10").fetchall()
+                f"SELECT {src}, COUNT(*) FROM {_qi(t)} GROUP BY {src} ORDER BY 2 DESC LIMIT 10").fetchall()  # nosec B608 -- identifiers from sqlite_master/PRAGMA, _qi-quoted; values bound
             by_table[t] = {"source_column": lower["source"], "rows_source_test": n,
                            "date_column": dcol, "test_date_range": rng,
                            "sources_top": {str(k): v for k, v in sources}}
@@ -685,7 +685,7 @@ def scan_test_source_rows(conn: sqlite3.Connection) -> Dict[str, Any]:
             c = _qi(tcol)
             hit, tot = conn.execute(
                 f"SELECT SUM(CASE WHEN length({c}) >= 19 AND substr({c},12,8) IN "
-                f"('00:00:00','12:00:00') THEN 1 ELSE 0 END), COUNT(*) FROM {_qi(t)}").fetchone()
+                f"('00:00:00','12:00:00') THEN 1 ELSE 0 END), COUNT(*) FROM {_qi(t)}").fetchone()  # nosec B608 -- identifiers from sqlite_master/PRAGMA, _qi-quoted; values bound
             if hit:
                 midnight_noon[t] = {"column": tcol, "rows": int(hit), "of": int(tot)}
     total_test = sum(v["rows_source_test"] for v in by_table.values())
