@@ -1,0 +1,90 @@
+# Daemon cycle speed wave — measurements and findings (2026-11-25)
+
+Branch `perf-daemon-cycle`. Read-only sources: `~/.stockpy_local/logs/investyo.log`
+(`pipeline.runner — Pipeline step '<name>' finished in <s>` lines and the
+`QuantTelemetry — Forecasting phases` line). The ledger was profiled on a **copy**
+of `forecast_errors` made from a `mode=ro` connection into the session scratchpad;
+nothing under `~/.stockpy_local` was written.
+
+## 1. Per-step wall time, last real cycles (seconds)
+
+`exec1` = the first `execution` step (AdvisoryOverlayStep), `exec2` = BrokerExecutionStep.
+`run_pipeline` is the sum of its inner steps (macro → processing → forecasting → strategy).
+Cycles from 15:13 on are back-to-back manual runs (warm caches, `data` ≈ 1 s).
+
+| cycle start (ET) | data | macro×2 | processing | forecasting | strategy | run_pipeline | exec1 | agentic_queue | exec2 | module_sleeves | rule_arm_sleeves | snapshot |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 11-25 10:17 | 39.6 | 16.0+3.1 | 59.8 | 60.1 | 107.7 | 246.8 | 17.9 | 15.7 | 7.8 | 126.0 | 63.8 | 4.9 |
+| 11-25 11:17 | 37.9 | 1.2+5.4 | 56.9 | 105.0 | 114.5 | 282.9 | 15.2 | 4.3 | 0.5 | 0.5 | 1.4 | 1.2 |
+| 11-25 12:18 | 99.0 | 29.5+14.0 | 10.7 | 103.3 | 117.8 | 275.5 | 28.1 | 4.2 | 0.3 | 0.4 | 0.3 | 2.7 |
+| 11-25 13:18 | 76.4 | 1.0+4.2 | 2.1 | 34.3 | 82.8 | 124.4 | 16.2 | 1.9 | 0.1 | 0.4 | 0.9 | 0.7 |
+| 11-25 13:27 | 28.9 | 18.5+5.8 | 6.0 | 56.8 | 142.7 | 229.9 | 23.5 | 0.4 | 0.3 | 0.3 | 0.1 | 1.2 |
+| 11-25 13:47 | 33.5 | 2.2+16.2 | 22.0 | 196.7 | 251.7 | 488.9 | 23.9 | 0.2 | 74.2 | 0.3 | 62.0 | 1.6 |
+| 11-25 14:30 | 40.9 | 14.3+4.6 | 4.6 | 58.1 | 144.0 | 225.5 | 22.7 | 7.3 | 0.3 | 0.3 | 0.4 | 1.1 |
+| 11-25 15:08 | 30.6 | 1.9+7.1 | 38.2 | 62.8 | 158.2 | 268.3 | 23.4 | 0.7 | 0.5 | 0.2 | 0.3 | 1.6 |
+| 11-25 15:13 | 1.4 | 1.4+6.0 | 3.5 | 55.7 | 90.0 | 156.6 | 4.7 | 0.0 | 0.1 | 0.3 | 0.5 | 0.8 |
+| 11-25 15:18 | 1.2 | 1.3+5.0 | 2.5 | 46.8 | 69.2 | 124.7 | 4.6 | 0.0 | 0.1 | 0.2 | 0.5 | 0.8 |
+| 11-25 15:20 | 1.4 | 0.9+5.2 | 3.4 | 42.2 | 81.4 | 133.0 | 30.3 | 0.0 | 0.1 | 0.3 | 0.5 | 0.8 |
+| 11-25 15:23 | 2.9 | 1.0+4.8 | 2.8 | 39.4 | 115.1 | 163.2 | 33.4 | 0.0 | 0.1 | 0.2 | 0.5 | 1.9 |
+
+(14:07 cycle omitted: it ended inside forecasting, 212 s.) rule_shadow and forward_test
+are ≤ 1.5 s in every cycle.
+
+**Ranking:** `strategy` (69–252 s) > `forecasting` (34–212 s) > `data` (29–99 s on a
+cold hourly cycle) > `exec1`/AdvisoryOverlay (5–33 s). Sleeves are ~0.3 s except the
+first cycle of an ET session, when picks are made (module_sleeves 126 s, rule_arm 64 s
+at 10:17).
+
+## 2. Inside `forecasting`: the forecast-ledger lock is the critical path
+
+`Forecasting phases` (82 symbols, 8 workers; seconds summed over workers):
+
+| step wall | total | cnn_lstm | fits | prophet | tracker_read | tracker_write | tracker_lock_wait (contended) |
+|---|---|---|---|---|---|---|---|
+| 212.0 | 1688 | 360 | 25 | 41 | 748 | 501 | 1026 (886) |
+| 58.1 | 443 | 225 | 16 | 7 | 110 | 81 | 148 (857) |
+| 62.8 | 499 | 156 | 15 | 12 | 187 | 123 | 245 (851) |
+| 55.7 | 442 | 90 | 19 | 11 | 194 | 123 | 253 (811) |
+| 54.0 | 430 | 50 | 14 | 10 | 213 | 138 | 286 (816) |
+| 46.8 | 371 | 44 | 13 | 10 | 178 | 121 | 241 (884) |
+| 42.1 | 334 | 53 | 14 | 10 | 151 | 101 | 201 (858) |
+| 39.4 | 312 | 54 | 11 | 8 | 144 | 91 | 187 (810) |
+
+Ledger reads + writes are 70–80 % of forecasting worker time, and most of that is
+waiting for `ForecastTracker._lock` (one shared sqlite connection, every statement
+serialized). Lock wait ≈ 4–5 workers blocked at any moment: the ledger SQL under the
+lock *is* the step's critical path, not the model fits.
+
+### Per-symbol ledger reads (single thread, copy of the live ledger: 2,507,910 rows, 86 symbols, warm page cache)
+
+| call (per symbol) | ms/symbol | note |
+|---|---|---|
+| `plan_actuals` (read half of `update_actuals`) | 46.4 | pending-row query scans the whole symbol history (~30k rows) to find ~2.1k pending rows |
+| `naive_gate_stats` | 36.4 | |
+| `get_skill_weights` ×4 horizons | 34.1 | |
+| `mc_band_calibration` | 0.9 | |
+
+Cause: the only general index is `(symbol, model_name, horizon_days, forecast_ts)`;
+none of these queries filters on `model_name`, so SQLite can use only `symbol=?`
+(`EXPLAIN QUERY PLAN`: `SEARCH ... USING INDEX idx_fe_symbol_model_horizon (symbol=?)`)
+and visits every row of the symbol. 182,732 ledger rows are pending (`actual_price IS NULL`).
+
+Candidate indexes tried on the copy (outputs of all 602 per-symbol calls compared exactly):
+
+| index | build | DB size | plan_actuals | naive_gate | skill_weights ×4 | verdict |
+|---|---|---|---|---|---|---|
+| none (today) | — | 453 MB | 46.4 | 36.4 | 34.1 | |
+| `(symbol, horizon_days, forecast_ts)` full | 1.85 s | +~150 MB | — | 32.4 | 27.6 | rejected: +33 % DB size for ~15 % on two reads |
+| `(symbol, horizon_days, forecast_ts) WHERE actual_price IS NULL` | 0.89 s | small (182k rows) | 22.5 | — | — | **taken** (see §3) |
+
+With the indexes the content of every result was identical; only `plan_actuals`'
+row order changed (it relied on the implicit index order), so the fix sorts the
+candidates back into that exact order.
+
+## 3. Changes made
+
+(filled in per commit below)
+
+## 4. Operator items / not done
+
+(filled in at the end)
