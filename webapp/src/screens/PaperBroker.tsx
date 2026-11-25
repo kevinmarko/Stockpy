@@ -361,15 +361,15 @@ export function PaperBroker() {
           <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }} data-testid="paper-account-strip">
             <div style={{ flex: "1 1 160px", padding: 16, background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}` }}>
               <div style={{ color: theme.textSecondary, fontSize: 13, marginBottom: 4 }}>Equity</div>
-              <div style={{ fontSize: 24, fontWeight: 600 }}>${account.data.equity.toLocaleString("en-US", { minimumFractionDigits: 2 })}</div>
+              <div style={{ fontSize: 24, fontWeight: 600 }}>${account.data.equity.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
             </div>
             <div style={{ flex: "1 1 160px", padding: 16, background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}` }}>
               <div style={{ color: theme.textSecondary, fontSize: 13, marginBottom: 4 }}>Cash</div>
-              <div style={{ fontSize: 24, fontWeight: 600 }}>${account.data.cash.toLocaleString("en-US", { minimumFractionDigits: 2 })}</div>
+              <div style={{ fontSize: 24, fontWeight: 600 }}>${account.data.cash.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
             </div>
             <div style={{ flex: "1 1 160px", padding: 16, background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}` }}>
               <div style={{ color: theme.textSecondary, fontSize: 13, marginBottom: 4 }}>Buying Power</div>
-              <div style={{ fontSize: 24, fontWeight: 600 }}>${account.data.buying_power.toLocaleString("en-US", { minimumFractionDigits: 2 })}</div>
+              <div style={{ fontSize: 24, fontWeight: 600 }}>${account.data.buying_power.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
             </div>
           </div>
         )}
