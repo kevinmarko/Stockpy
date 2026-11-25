@@ -330,7 +330,7 @@ def _engine_of(store: Any) -> Any:
     if store is None:
         from data.paper_account_store import PaperAccountStore  # noqa: PLC0415
 
-        store = PaperAccountStore(readonly=True)
+        store = PaperAccountStore(readonly=True, shared_engine=True)
     return store.engine
 
 
@@ -515,14 +515,7 @@ def _cached_ext_skips(trading_date: str) -> Tuple[Optional[List[Dict[str, Any]]]
         if hit is not None and t - hit[0] < SKIPS_CACHE_TTL_SECONDS:
             return copy.deepcopy(hit[1])
     try:
-        engine = _engine_of(None)
-        try:
-            value = _ext_skips(engine, trading_date)
-        finally:
-            try:
-                engine.dispose()  # a skips-cache miss builds its own engine: never leak the pool
-            except Exception:  # noqa: BLE001
-                pass
+        value = _ext_skips(_engine_of(None), trading_date)  # the shared read-only engine
     except Exception as exc:  # noqa: BLE001 -- reported, never an empty list
         logger.warning("paper sessions: entry decisions unreadable: %s", exc)
         value = (None, f"entry decisions unreadable: {_err(exc)}")
