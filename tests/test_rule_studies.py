@@ -69,7 +69,7 @@ def test_registry_rejects_a_rebase_outside_the_start_session():
     with pytest.raises(ValueError, match="rebased_at"):
         rs.validate_registry((replace(s3, rebased_at=datetime(2026, 11, 26, 15, 0, tzinfo=timezone.utc)),))
     with pytest.raises(ValueError, match="rebased_at"):
-        rs.validate_registry((replace(s3, rebased_at=datetime(2026, 11, 25, 19, 0)),))  # naive
+        rs.validate_registry((replace(s3, rebased_at=s3.rebased_at.replace(tzinfo=None)),))  # naive
 
 
 def test_active_studies_within_cap():

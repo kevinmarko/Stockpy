@@ -928,8 +928,9 @@ Dated and append-only.
     stop-out; the ATR stop exit stays shared. No arm
     tests two things at once, so no arm was split; the 7 arms stay.
   - **The start.** S3 restarts at the re-base instant inside ET session
-    2026-11-25 (`RuleStudy.rebased_at` = `S3_REBASE_CUTOFF_UTC`, set to the
-    deploy time). The read point is 60 observed sessions from then and the hard
+    2026-11-25 (`RuleStudy.rebased_at` = `S3_REBASE_CUTOFF_UTC`, set at deploy
+    to 2026-11-25 20:45 UTC, 15:45 ET: inside the regular session, before
+    after-hours). The read point is 60 observed sessions from then and the hard
     stop 26 weeks after 2026-11-25, 2027-05-26. A session counts as observed
     only through a study run at or after the instant.
   - **Old legs and positions.** Everything from 2026-11-24 up to the instant

@@ -41,7 +41,7 @@ from tests.test_rule_arm_sleeves import (  # noqa: F401 -- fixtures
 
 REAL_S3 = rs.get_study("s3_entry_rules")
 #: A fixed re-base instant (13:00 ET on the start date), independent of the
-#: placeholder ``S3_REBASE_CUTOFF_UTC``.
+#: registered ``S3_REBASE_CUTOFF_UTC``.
 RUN_CUT = datetime(2026, 11, 25, 18, 0, tzinfo=timezone.utc)
 RUN_S3 = replace(REAL_S3, rebased_at=RUN_CUT)
 NOW = RUN_CUT + timedelta(minutes=30)          # 13:30 ET, regular hours

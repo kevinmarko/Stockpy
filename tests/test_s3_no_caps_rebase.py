@@ -227,7 +227,7 @@ from tests.test_rule_arm_sleeves import (  # noqa: E402,F401
 
 
 #: A fixed re-base instant for the runner tests (13:00 ET), so they do not move
-#: when S3_REBASE_CUTOFF_UTC is set to the real deploy time.
+#: with S3_REBASE_CUTOFF_UTC (registered: 2026-11-25 20:45 UTC).
 RUN_CUT = datetime(2026, 11, 25, 18, 0, tzinfo=timezone.utc)
 RUN_S3 = replace(REAL_S3, rebased_at=RUN_CUT)
 
