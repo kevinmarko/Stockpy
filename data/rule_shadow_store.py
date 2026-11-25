@@ -46,7 +46,8 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set
 
 import pandas as pd
-from sqlalchemy import Column, DateTime, Float, Integer, String, UniqueConstraint, and_, inspect, or_, text, update
+from sqlalchemy import (Column, DateTime, Float, Integer, String, UniqueConstraint, and_, case, func, inspect, or_,
+                        text, update)
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import declarative_base, sessionmaker
 
@@ -81,10 +82,24 @@ FRAME_COLUMNS = [
     "status", "exit_ts", "exit_price", "close_reason", "exit_cycle_id", "gross_ret", "net_ret",
     "holding_days", "last_price", "last_seen_at", "rows_missing_sessions",
     "last_missing_session", "lost_at", "weight",
+    "guard_blocked_cycles", "guard_min_price_ratio", "guard_first_blocked_at",
 ]
-#: Nullable REAL columns added after the table first shipped; migrated on write.
-_ADDED_REAL_COLUMNS = ("weight",)
-_TS_COLUMNS = ("source_entry_ts", "opened_at", "exit_ts", "last_seen_at", "lost_at")
+#: Nullable columns added after the table first shipped, with their SQL type;
+#: migrated on write (``_migrate_added_columns``).
+_ADDED_COLUMNS: Dict[str, str] = {
+    "weight": "REAL",
+    # Backlog F3 / execution sweep P7: cycles in which the ATR stop's bad-price
+    # guard (paper_entry_rules.STOP_MIN_PRICE_RATIO) blocked a stop that would
+    # otherwise have fired, the lowest price/entry ratio seen while blocked,
+    # and when it first happened. The leg stays open (as the live rule holds
+    # the position); this is a disclosure the read counts, never an exit.
+    "guard_blocked_cycles": "INTEGER",
+    "guard_min_price_ratio": "REAL",
+    "guard_first_blocked_at": "TIMESTAMP",
+}
+#: Kept for callers/tests that name the REAL-typed subset.
+_ADDED_REAL_COLUMNS = tuple(c for c, t in _ADDED_COLUMNS.items() if t == "REAL")
+_TS_COLUMNS = ("source_entry_ts", "opened_at", "exit_ts", "last_seen_at", "lost_at", "guard_first_blocked_at")
 #: Unique keys (the tables' UniqueConstraints) used by insert-or-ignore.
 _LEG_KEY = ("study_id", "arm", "symbol", "source_entry_ts")
 _RUN_KEY = ("study_id", "session_date", "cycle_id")
@@ -123,6 +138,9 @@ class RuleShadowLeg(Base):
     last_missing_session = Column(String(10), nullable=True)  # ET date of the last bump
     lost_at = Column(DateTime, nullable=True)
     weight = Column(Float, nullable=True)  # entry-study sizing weight; NULL for exit studies
+    guard_blocked_cycles = Column(Integer, nullable=True)  # NULL = the stop guard never blocked
+    guard_min_price_ratio = Column(Float, nullable=True)
+    guard_first_blocked_at = Column(DateTime, nullable=True)  # naive UTC
 
 
 class RuleStudyRun(Base):
@@ -217,19 +235,19 @@ class RuleShadowStore:
         return {c["name"] for c in insp.get_columns(TABLE_NAME)}
 
     def _migrate_added_columns(self) -> None:
-        """Idempotent ``ALTER TABLE ADD COLUMN`` for each ``_ADDED_REAL_COLUMNS``
+        """Idempotent ``ALTER TABLE ADD COLUMN`` for each ``_ADDED_COLUMNS``
         entry an existing table lacks (``create_all`` never adds columns)."""
         have = self._table_columns()
         if have is None:
             return
-        missing = [c for c in _ADDED_REAL_COLUMNS if c not in have]
+        missing = [c for c in _ADDED_COLUMNS if c not in have]
         if not missing:
             return
         added = []
         for col in missing:
             try:
                 with self.engine.begin() as conn:
-                    conn.execute(text(f"ALTER TABLE {TABLE_NAME} ADD COLUMN {col} REAL"))
+                    conn.execute(text(f"ALTER TABLE {TABLE_NAME} ADD COLUMN {col} {_ADDED_COLUMNS[col]}"))
                 added.append(col)
             except OperationalError as exc:
                 # Check-then-ALTER race: another process (worktree, daemon)
@@ -488,6 +506,34 @@ class RuleShadowStore:
                 update(RuleShadowLeg)
                 .where(RuleShadowLeg.id == int(leg_id), RuleShadowLeg.status == STATUS_OPEN)
                 .values(status=STATUS_ROW_LOST, lost_at=naive_utc(now))
+            )
+            return bool(res.rowcount)
+
+    def mark_guard_blocked(self, leg_id: int, *, price_ratio: Any, at: datetime) -> bool:
+        """Record one cycle in which the ATR stop's bad-price guard blocked a
+        stop that would otherwise have fired on this OPEN leg: bump
+        ``guard_blocked_cycles``, keep the lowest ``guard_min_price_ratio``
+        and the first ``guard_first_blocked_at``. The leg's status, exit and
+        returns are untouched. False when the leg is not open or the ratio is
+        not a finite positive number (never a guessed value)."""
+        ratio = _finite(price_ratio)
+        if ratio is None or not ratio > 0:
+            return False
+        self._ensure_table()
+        col = RuleShadowLeg
+        with session_scope(self.Session) as session:
+            res = session.execute(
+                update(col)
+                .where(col.id == int(leg_id), col.status == STATUS_OPEN)
+                .values(
+                    guard_blocked_cycles=func.coalesce(col.guard_blocked_cycles, 0) + 1,
+                    guard_min_price_ratio=case(
+                        (col.guard_min_price_ratio.is_(None), ratio),
+                        (col.guard_min_price_ratio > ratio, ratio),
+                        else_=col.guard_min_price_ratio,
+                    ),
+                    guard_first_blocked_at=func.coalesce(col.guard_first_blocked_at, naive_utc(at)),
+                )
             )
             return bool(res.rowcount)
 

@@ -22,11 +22,13 @@ import { useNavigate, useSearchParams } from "react-router";
 import { api } from "../api/client";
 import type {
   Bar,
+  ForecastCoverageCell,
   ForecastGateSettings,
   ForecastHorizonCell,
   ForecastRow,
   ForecastsView,
   ForecastSummary,
+  ForecastSkillRow,
   ForecastSummaryHorizon,
 } from "../api/types";
 import { useApi } from "../hooks/useApi";
@@ -35,6 +37,7 @@ import { EmptyState, ErrorState, Loading, Notice, StaleDataNotice, Table } from 
 import { ForecastCandleChart } from "../components/charts";
 import { SymbolInput } from "../components/SymbolInput";
 import { TabGuide } from "../components/TabGuide";
+import { FORECAST_CONVENTION_NOTE } from "../help/helpContent";
 import { fmtNum, fmtPct, fmtUsd, timeAgo } from "../format";
 import { theme } from "../theme";
 
@@ -386,13 +389,25 @@ function ImpactCard({ row }: { row: ForecastRow }) {
   );
 }
 
-function SkillTable({ cell }: { cell: ForecastSummaryHorizon }) {
-  if (cell.skill.length === 0) {
-    return <p style={captionStyle}>No skill rows: {cell.skill_reason ?? "unavailable"}.</p>;
+/** Labels for the two scoring conventions (operator, 2026-11-25: show both). */
+const PRICE_RETURN_LABEL = "Price return";
+const TOTAL_RETURN_LABEL = "Total return (incl. dividends)";
+
+function SkillTable({
+  rows,
+  reason,
+  ariaLabel,
+}: {
+  rows: ForecastSkillRow[];
+  reason: string | null;
+  ariaLabel: string;
+}) {
+  if (rows.length === 0) {
+    return <p style={captionStyle}>No skill rows: {reason ?? "unavailable"}.</p>;
   }
   return (
     <div style={{ overflowX: "auto" }}>
-      <Table aria-label="Skill vs naive">
+      <Table aria-label={ariaLabel}>
         <thead>
           <tr>
             <th>Model</th>
@@ -409,7 +424,7 @@ function SkillTable({ cell }: { cell: ForecastSummaryHorizon }) {
           </tr>
         </thead>
         <tbody>
-          {cell.skill.map((s) => (
+          {rows.map((s) => (
             <tr key={s.model}>
               <td>{s.model}</td>
               <td className="num">{s.n == null ? DASH : s.n}</td>
@@ -424,6 +439,16 @@ function SkillTable({ cell }: { cell: ForecastSummaryHorizon }) {
       </Table>
     </div>
   );
+}
+
+/** "86% inside the band (nominal 90%, n = 80)" or "unavailable (reason)" —
+ *  a missing figure is never shown as 0%. */
+function coverageText(c: ForecastCoverageCell | undefined): string {
+  if (c == null) return "unavailable";
+  if (c.empirical == null) return `unavailable${c.reason ? ` (${c.reason})` : ""}`;
+  return `${fmtPct(c.empirical, 0, { fromFraction: true })} inside the band (nominal ${fmtPct(c.nominal, 0, {
+    fromFraction: true,
+  })}, n = ${c.n})`;
 }
 
 function GateBlock({ cell }: { cell: ForecastSummaryHorizon }) {
@@ -504,7 +529,24 @@ function LedgerCard({ symbol }: { symbol: string }) {
                 <GateBlock cell={cell} />
                 <div>
                   <div style={{ fontWeight: 600, fontSize: "var(--t-callout)", marginBottom: "var(--s-1)" }}>Skill vs naive</div>
-                  <SkillTable cell={cell} />
+                  <p style={{ ...captionStyle, margin: "0 0 var(--s-2)" }} data-testid="forecast-convention-note">
+                    {FORECAST_CONVENTION_NOTE}
+                  </p>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--s-3)" }}>
+                    <div style={{ flex: "1 1 320px", minWidth: 0 }} data-testid="forecast-skill-total-return">
+                      <div style={{ fontWeight: 600, fontSize: "var(--t-footnote)", marginBottom: "var(--s-1)" }}>{TOTAL_RETURN_LABEL}</div>
+                      {/* The existing (total-return) table keeps its accessible name. */}
+                      <SkillTable rows={cell.skill} reason={cell.skill_reason} ariaLabel="Skill vs naive" />
+                    </div>
+                    <div style={{ flex: "1 1 320px", minWidth: 0 }} data-testid="forecast-skill-price-return">
+                      <div style={{ fontWeight: 600, fontSize: "var(--t-footnote)", marginBottom: "var(--s-1)" }}>{PRICE_RETURN_LABEL}</div>
+                      <SkillTable
+                        rows={cell.skill_price_return ?? []}
+                        reason={cell.skill_price_return_reason ?? "unavailable"}
+                        ariaLabel={`Skill vs naive, ${PRICE_RETURN_LABEL.toLowerCase()}`}
+                      />
+                    </div>
+                  </div>
                 </div>
                 <div data-testid="forecast-mc-coverage">
                   <div style={{ fontWeight: 600, fontSize: "var(--t-callout)" }}>Monte-Carlo band coverage</div>
@@ -517,6 +559,17 @@ function LedgerCard({ symbol }: { symbol: string }) {
                           { fromFraction: true }
                         )}, n = ${cell.mc_coverage.n})`}
                   </p>
+                  <ul
+                    style={{ margin: "var(--s-1) 0 0", paddingLeft: "var(--s-4)", fontSize: "var(--t-callout)" }}
+                    aria-label="Monte-Carlo band coverage by convention"
+                  >
+                    <li data-testid="forecast-mc-coverage-price-return">
+                      {PRICE_RETURN_LABEL}: {coverageText(cell.mc_coverage_by_convention?.price_return)}
+                    </li>
+                    <li data-testid="forecast-mc-coverage-total-return">
+                      {TOTAL_RETURN_LABEL}: {coverageText(cell.mc_coverage_by_convention?.total_return)}
+                    </li>
+                  </ul>
                 </div>
               </div>
             )}

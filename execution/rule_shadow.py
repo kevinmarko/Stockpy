@@ -87,6 +87,10 @@ SIGNAL_CLOSE_REASONS: Dict[str, str] = {
     "AVOID": "signal_avoid",
 }
 STOP_ATR_CLOSE_REASON = "stop_atr"
+#: Must equal execution.paper_entry_rules.STOP_SKIP_IMPLAUSIBLE_PRICE_RATIO
+#: (pinned by a test): evaluate_atr_stop's reason when its bad-price guard
+#: skipped the stop.
+STOP_SKIP_IMPLAUSIBLE_PRICE_RATIO = "implausible_price_ratio"
 PIPELINE_STRATEGY_ID = "main_pipeline"
 
 ATR_SOURCE_ENTRY_SNAPSHOT = "entry_snapshot"
@@ -207,6 +211,42 @@ def evaluate_leg_exit(leg: Mapping[str, Any], row: Mapping[str, Any]) -> Tuple[O
         f"stop_level={decision.stop_level:.6g} atr={decision.atr:.6g} x{decision.multiple:g} "
         f"atr_source={decision.atr_source}",
     ), "triggered"
+
+
+def guard_blocked_stop(leg: Mapping[str, Any], row: Mapping[str, Any]) -> Optional[float]:
+    """The price / entry ratio when the ATR stop's bad-price guard
+    (``paper_entry_rules.STOP_MIN_PRICE_RATIO``) blocked a stop that the arm's
+    multiple would otherwise have fired on this row; else None.
+
+    Backlog F3 (execution sweep P7). The guard itself is unchanged: the leg
+    stays open, exactly as the live rule holds the position, and this only
+    lets the ledger record the case so the S2 read can count it honestly
+    (neither a stop hit nor silently dropped). None also when the stop could
+    not have fired anyway (no ATR, no multiple, a signal exit, the price above
+    the stop level, or the guard's upper band: a long above 2x entry is never
+    stopped). Mirrors :func:`evaluate_leg_exit`'s ATR choice. Never raises.
+    """
+    from execution.paper_entry_rules import STOP_MIN_PRICE_RATIO
+
+    try:
+        if signal_exit_reason(row) is not None:
+            return None
+        entry = _positive_finite(leg.get("source_entry_price"))
+        px = _positive_finite(row.get("Price"))
+        mult = _positive_finite(leg.get("atr_multiple"))
+        if entry is None or px is None or mult is None:
+            return None
+        ratio = px / entry
+        if not ratio < STOP_MIN_PRICE_RATIO:
+            return None
+        atr = _positive_finite(leg.get("entry_atr"))
+        if atr is None:
+            atr = _positive_finite(row.get("ATR"))
+        if atr is None:
+            return None
+        return ratio if px <= entry - mult * atr else None
+    except Exception:  # noqa: BLE001 -- a disclosure, never a reason to fail the cycle
+        return None
 
 
 def leg_returns(
@@ -834,6 +874,9 @@ def run_rule_shadow(
         "legs_evaluated": 0,
         "closed": 0,
         "closed_by_reason": {},
+        # Legs whose ATR stop the bad-price guard blocked this cycle (recorded
+        # on the leg, which stays open; backlog F3).
+        "guard_blocked": 0,
         "seen": 0,
         "missing_bumped": 0,
         "row_lost": 0,
@@ -920,6 +963,16 @@ def run_rule_shadow(
                 continue
             ex, _why = evaluate_leg_exit(leg, row)
             if ex is None:
+                if _why == STOP_SKIP_IMPLAUSIBLE_PRICE_RATIO:
+                    ratio = guard_blocked_stop(leg, row)
+                    if ratio is not None:
+                        _gate()
+                        try:
+                            if store.mark_guard_blocked(int(leg["id"]), price_ratio=ratio, at=now_utc):
+                                summary["guard_blocked"] += 1
+                        except Exception as exc:  # noqa: BLE001 -- a disclosure write never stops exits
+                            logger.warning("Rule shadow: could not record the guard-blocked stop of leg %s "
+                                           "(%s).", leg.get("id"), exc)
                 seen.setdefault(sym, []).append(int(leg["id"]))
                 continue
             gross, net = leg_returns(

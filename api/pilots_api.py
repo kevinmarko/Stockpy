@@ -6646,7 +6646,7 @@ def get_paper_broker_bridge_metrics() -> dict[str, Any]:
     # on a partially-migrated DB) that don't belong behind this endpoint, and
     # it makes get_bridge_completeness_metrics()'s own readonly cold-start
     # honesty branch reachable here.
-    store = PaperAccountStore(readonly=True)
+    store = PaperAccountStore(readonly=True, shared_engine=True)
     return store.get_bridge_completeness_metrics()
 
 
