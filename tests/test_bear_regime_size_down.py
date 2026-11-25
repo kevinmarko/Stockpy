@@ -290,13 +290,20 @@ class TestAdvisory:
         bear = self._advise(0.0145)
         assert normal.action == "BUY" and bear.action == "BUY"
         assert normal.suggested_position_pct > 0
-        assert bear.suggested_position_pct == pytest.approx(normal.suggested_position_pct * 0.25, rel=1e-4)
+        # Since 2026-11-25 the live queue composes the size with the same regime
+        # multiplier as the paper pipeline (size_position): normal x0.9, bear
+        # x0.25 (the floor), applied ONCE -- not 0.25 on top of the multiplier.
+        assert normal.suggested_position_pct == pytest.approx(0.03 * 0.9, rel=1e-4)
+        assert bear.suggested_position_pct == pytest.approx(0.03 * 0.25, rel=1e-4)
         assert "sized down" in bear.rationale
 
-    def test_block_mode_bear_buy_not_resized(self, block):
+    def test_block_mode_bear_buy_sized_by_raw_probability(self, block):
+        # Block mode has no floor: the multiplier is the raw HMM probability, as
+        # on the paper path (the hmm_regime gate blocks such BUYs downstream).
         normal = self._advise(0.9)
         bear = self._advise(0.0145)
-        assert bear.suggested_position_pct == pytest.approx(normal.suggested_position_pct)
+        assert normal.suggested_position_pct == pytest.approx(0.03 * 0.9, rel=1e-4)
+        assert bear.suggested_position_pct == pytest.approx(0.03 * 0.0145, rel=1e-4)
 
     def test_soft_gate_rationale_uses_live_penalty(self, size_down):
         rec = self._advise(0.9, vix=35.0)

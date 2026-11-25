@@ -170,8 +170,10 @@ def detect_raw_cap_binding(
         # The cold-start / post-cutover fallbacks cap at KELLY_CAP since
         # 2026-11-23 and say so in their tag (sizing/vol_target.py::
         # KELLY_CAP_TAG_SUFFIX). Read the tag rather than compare against
-        # ``kelly_cap``: advisory's own vol-target path is not KELLY_CAP-capped
-        # and passes kelly_cap=0.0.
+        # ``kelly_cap``: the tag is set by the function that applied the cap,
+        # whichever cap it was (advisory's own vol-target path, through the same
+        # cold_start_vol_target_weight since 2026-11-25, caps at its
+        # CONFIG["kelly_cap"], not settings.KELLY_CAP).
         from sizing.vol_target import KELLY_CAP_TAG_SUFFIX
         if KELLY_CAP_TAG_SUFFIX in path_tag:
             return COLD_START_KELLY_CAP
