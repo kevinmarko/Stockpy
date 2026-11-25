@@ -15,7 +15,7 @@ forecasting_engine.py:
   2. Prophet -> ensemble.  At the h=30 horizon iteration Prophet's 30-day yhat is
      injected into ``model_forecasts``, and ``_blend_with_skill``'s STATIC branch
      folds it in as ``base = base*(1-w) + prophet*w`` with
-     ``w = settings.FORECAST_PROPHET_WEIGHT`` (default 0.25).  When Prophet is
+     ``w = settings.FORECAST_PROPHET_WEIGHT`` (default 0.0 since 2026-11-25; was 0.25).  When Prophet is
      absent the static blend is byte-identical to the pre-improvement behavior.
 
 Style mirrors tests/test_forecasting_engine.py: autouse fixtures force
@@ -174,12 +174,19 @@ class TestGarchSigma:
 
 class TestProphetEnsemble:
     def test_overlay_math_default_weight(self):
-        """With Prophet present the static blend base is overlaid with the
-        Prophet yhat at the default weight 0.25:
-        base = 110*0.4 + 100*0.2 + 105*0.4 = 106.0
-        result = 106.0*0.75 + 120.0*0.25 = 109.5"""
+        """Default weight is 0.0 since 2026-11-25 (Prophet was 1.41x naive's
+        30-day error on the live ledger): Prophet present leaves the static
+        blend base unchanged, base = 110*0.4 + 100*0.2 + 105*0.4 = 106.0."""
         forecasts = {"cnn_lstm": 110.0, "arima": 100.0, "monte_carlo": 105.0, "prophet": 120.0}
         result = ForecastingEngine._blend_with_skill(forecasts, {}, "MC", current_price=100.0)
+        assert math.isclose(result, 106.0, rel_tol=1e-9)
+
+    def test_overlay_math_quarter_weight(self):
+        """An operator-set weight of 0.25 (the pre-2026-11-25 default):
+        result = 106.0*0.75 + 120.0*0.25 = 109.5"""
+        forecasts = {"cnn_lstm": 110.0, "arima": 100.0, "monte_carlo": 105.0, "prophet": 120.0}
+        with mock.patch.object(settings_module.settings, "FORECAST_PROPHET_WEIGHT", 0.25):
+            result = ForecastingEngine._blend_with_skill(forecasts, {}, "MC", current_price=100.0)
         expected = 106.0 * 0.75 + 120.0 * 0.25
         assert math.isclose(result, expected, rel_tol=1e-9)
         assert math.isclose(result, 109.5, rel_tol=1e-9)
