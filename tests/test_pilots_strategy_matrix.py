@@ -695,8 +695,9 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # frames (warnings: quiet pandas' all-NA concat deprecation), and one COUNT
         # on rule_shadow_legs -- the same libraries
         # data.rule_shadow_store already loads.
+        # shared (lazy, sample_eta): shared.study_sample_eta, stdlib-only ETA math.
         allowed = allowed | {"copy", "data", "datetime", "execution", "threading", "time", "zoneinfo",
-                             "inspect", "pandas", "sqlalchemy", "warnings"}
+                             "inspect", "pandas", "sqlalchemy", "warnings", "shared"}
     if module_name == "rule_study_lab":
         # GET /strategy/rule-studies/{id}/detail + /promotions: every project
         # import is lazy, inside a function -- execution.rule_studies (registry),

@@ -20,6 +20,7 @@ import { Modal } from "../components/Modal";
 import { Toggle } from "../components/Toggle";
 import { TabGuide } from "../components/TabGuide";
 import { EntryDecisionPanel } from "../components/EntryDecisionPanel";
+import { SampleEtaTable, type SampleEtaLine } from "../components/SampleEtaTable";
 import {
   CONTROLS_LINK,
   FrozenResults,
@@ -349,7 +350,31 @@ function S1Pane({ entryLog }: { entryLog: ReturnType<typeof useApi<EntryDecision
         S1 is a log study: it compares the BUY candidates the run-up cap would skip with the ones it would take, using
         stored forward returns. It costs no capital and has no arms. Its comparison stays withheld until its gate is met.
       </p>
+      <S1SampleEta eta={entryLog.currentData?.study?.sample_eta ?? null} />
       <EntryDecisionPanel prefetched={entryLog} />
+    </div>
+  );
+}
+
+function S1SampleEta({ eta }: { eta: NonNullable<EntryDecisionsResponse["study"]>["sample_eta"] | null }) {
+  if (eta == null) return null;
+  const g = eta.groups;
+  const lines: SampleEtaLine[] = [
+    { key: "skipped", label: "Skipped by the cap", row: g.skipped, dates: { n: g.skipped.dates_n, planned: g.skipped.dates_planned } },
+    { key: "taken", label: "Taken (control)", row: g.taken, dates: { n: g.taken.dates_n, planned: g.taken.dates_planned } },
+  ];
+  return (
+    <div style={{ marginBottom: "var(--s-3)" }}>
+      <SampleEtaTable
+        lines={lines}
+        unit={eta.unit}
+        plannedField={eta.planned_n_field}
+        windowDays={eta.window_days}
+        minEntries={eta.min_entries}
+        note={eta.note}
+        extraNote={`Both floors must be met (rows and distinct dates); ${eta.lag_note}`}
+        testId="rule-tests-eta-s1"
+      />
     </div>
   );
 }
@@ -511,8 +536,39 @@ function OverviewTab({ study: s, detail }: { study: ReadableStudy; detail: RuleS
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--s-3)" }}>
       {s.paused && <PauseBanner study={s} />}
       <ReadPointChecklist study={s} />
+      <StudySampleEta study={s} />
       <ArmTable study={s} detail={detail} />
     </div>
+  );
+}
+
+/** Per-arm n, planned n and projected date from the backend's `sample_eta` (counts only). */
+function StudySampleEta({ study: s }: { study: ReadableStudy }) {
+  const eta = s.sample_eta;
+  if (eta == null || eta.study == null) return null;
+  const studyLabel = s.kind === "entry" ? "Study (observed sessions)" : "Study";
+  const lines: SampleEtaLine[] = [
+    { key: "study", label: studyLabel, row: eta.study },
+    ...Object.keys(eta.arms)
+      .sort()
+      .map((arm) => ({
+        key: arm,
+        // An entry study's arm row counts legs entered, not the study's sessions.
+        label: `${arm}${arm === s.preregistered.control_arm ? " (control)" : ""}${s.kind === "entry" ? ", legs entered" : ""}`,
+        row: eta.arms[arm],
+      })),
+  ];
+  return (
+    <SampleEtaTable
+      lines={lines}
+      unit={eta.unit}
+      plannedField={eta.planned_n_field}
+      windowDays={eta.window_days}
+      minEntries={eta.min_entries}
+      note={eta.note}
+      extraNote={s.kind === "entry" ? "An arm's legs are shown, but every arm reads at the study's planned sessions" : undefined}
+      testId={`rule-tests-eta-${s.study_id}`}
+    />
   );
 }
 
@@ -649,7 +705,7 @@ function ReadPointChecklist({ study: s }: { study: ReadableStudy }) {
         text={`${pr.weeks_elapsed} of ${p.hard_stop_weeks} (hard stop)`}
         reason={reason}
       />
-      {!pr.read_point && (
+      {!pr.read_point && s.sample_eta?.study == null && (
         <div style={{ fontSize: "var(--t-caption)", color: theme.textSecondary }} data-testid={`rule-tests-pace-${s.study_id}`}>
           {paceText(estimatePace(s))}
         </div>
