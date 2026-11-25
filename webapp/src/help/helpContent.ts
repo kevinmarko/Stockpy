@@ -299,7 +299,7 @@ export const TAB_HELP: Record<string, TabHelp> = {
   dashboard: {
     title: "Today",
     description:
-      "Your morning check. Needs attention lists what is waiting on you, each with a link to fix it. System health says \"Systems healthy\" only when every part of the machinery was read live and is fine — anything unreadable shows as unknown, never green. Today's decisions counts what you recorded today (UTC). Feature-freeze progress (the freeze ended 2026-11-24; the tile keeps its old name) shows the paper track record: closed pipeline paper trades toward the target of 50 (scripts/feature_freeze_status.py stays canonical). Advisory only: nothing here places an order. Any saved Data App can replace this screen via \"Set as home\"; Today stays at /today.",
+      "Your morning check. Needs attention lists what is waiting on you, each with a link to fix it. System health says \"Systems healthy\" only when every part of the machinery was read live and is fine — anything unreadable shows as unknown, never green. Today's decisions counts what you recorded today (UTC). Paper track record counts closed pipeline paper trades toward the target of 50 (the feature freeze it used to track ended 2026-11-24) (scripts/feature_freeze_status.py stays canonical). Advisory only: nothing here places an order. Any saved Data App can replace this screen via \"Set as home\"; Today stays at /today.",
     keyConcepts: ["advisory only", "kill switch", "win rate", "realized p&l"],
   },
   pilots: {
