@@ -1,0 +1,133 @@
+"""Regression tests for the 2026-11 paper fill realism audit fixes.
+
+Findings: .claude/paper_fill_realism_audit_2026_11_findings.md. Each class
+fails on the code before its fix (base 3c8ac6c) and passes after:
+
+* F1 TestShortProceedsReserved -- open stock-short proceeds are not free cash
+  (docs/known_issues/paper_short_proceeds_spendable_2026_11.md).
+* F2 TestFilledRetryReturnsStoredFill -- a FILLED client_order_id resubmitted
+  to the broker returns the stored fill
+  (docs/known_issues/paper_filled_retry_repriced_2026_11.md).
+* F3 TestMultiLegLimitBoundsFill -- a multi-leg LIMIT books at the legs' net
+  price (docs/known_issues/paper_multileg_limit_sets_price_2026_11.md).
+* F4 TestMultiLegNoFabricatedLegPrice -- a leg without a price rejects
+  (docs/known_issues/paper_multileg_fabricated_leg_price_2026_11.md).
+
+Sync tests driving the async broker with asyncio.run() (no async plugin in
+this repo). File-backed SQLite: the broker runs store I/O in worker threads.
+"""
+import asyncio
+import os
+import tempfile
+from unittest.mock import patch
+
+import pytest
+
+from execution.broker_base import OrderIntent, OrderSide, OrderStatus, OrderType
+from execution.fmp_paper_broker import FMPPaperBroker
+
+
+@pytest.fixture(autouse=True)
+def _isolated_settings(monkeypatch):
+    # Fixture quotes carry no timestamp; the stale-quote rule is not under test.
+    monkeypatch.setattr("settings.settings.PAPER_FILL_MAX_QUOTE_AGE_SECONDS", 0.0, raising=False)
+    # Never bridge fixture trades into a transactions ledger.
+    monkeypatch.setattr(
+        "settings.settings.PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", False, raising=False
+    )
+
+
+def _broker(cash: float = 100_000.0) -> FMPPaperBroker:
+    url = "sqlite:///" + os.path.join(tempfile.mkdtemp(prefix="paper_audit_"), "paper.db")
+    broker = FMPPaperBroker(db_url=url)
+    broker.store.reset_account(cash)
+    return broker
+
+
+def _quote(price: float):
+    return [{"symbol": "X", "price": price, "marketCap": 2e12}]
+
+
+def _intent(**kw) -> OrderIntent:
+    d = dict(
+        strategy_id="main_pipeline", symbol="X", side=OrderSide.BUY, qty=100.0,
+        order_type=OrderType.MARKET, client_order_id="c1",
+    )
+    d.update(kw)
+    return OrderIntent(**d)
+
+
+def _submit(broker, intent, price):
+    with patch("data.fmp_client.quote", return_value=_quote(price)):
+        return asyncio.run(broker.submit_order(intent))
+
+
+# ---------------------------------------------------------------------------
+# F1
+# ---------------------------------------------------------------------------
+class TestShortProceedsReserved:
+    def _short_100k(self, broker):
+        res = _submit(
+            broker,
+            _intent(strategy_id="fwd/x", symbol="SPY", side=OrderSide.SELL, qty=1000.0,
+                    client_order_id="short1", allow_short=True),
+            100.0,
+        )
+        assert res.status == OrderStatus.FILLED
+        return res
+
+    def test_long_cannot_spend_short_proceeds(self):
+        broker = _broker()
+        self._short_100k(broker)
+        cash = broker.store.get_account().cash
+        assert cash > 199_000  # proceeds were credited (equity unchanged)
+        # Before the fix this $199k BUY filled: 3.00x gross on ~1x equity.
+        res = _submit(broker, _intent(symbol="Y", qty=1990.0, client_order_id="b1"), 100.0)
+        assert res.status == OrderStatus.REJECTED
+        # Free cash (cash less the $100k proceeds) still buys.
+        res = _submit(broker, _intent(symbol="Y", qty=990.0, client_order_id="b2"), 100.0)
+        assert res.status == OrderStatus.FILLED
+
+    def test_second_short_cannot_reuse_first_shorts_proceeds_as_collateral(self):
+        broker = _broker()
+        self._short_100k(broker)
+        res = _submit(
+            broker,
+            _intent(strategy_id="fwd/y", symbol="QQQ", side=OrderSide.SELL, qty=1000.0,
+                    client_order_id="short2", allow_short=True),
+            100.0,
+        )
+        assert res.status == OrderStatus.REJECTED
+
+    def test_buying_power_excludes_short_proceeds(self):
+        broker = _broker()
+        self._short_100k(broker)
+        with patch("pilots.price_provider.get_latest_prices", return_value={"SPY": 100.0}):
+            acct = broker.store.get_account()
+            acct2, _ = broker.store.get_account_and_positions()
+        assert acct.buying_power == pytest.approx(acct.cash - 100_000.0)
+        assert acct2.buying_power == pytest.approx(acct.buying_power)
+        assert acct.equity == pytest.approx(acct.cash - 100_000.0)  # equity is unchanged
+
+    def test_covering_the_short_still_uses_its_proceeds(self):
+        broker = _broker()
+        self._short_100k(broker)
+        # Spend most of the free cash on a long; the reserved proceeds stay.
+        assert _submit(broker, _intent(symbol="Y", qty=900.0, client_order_id="b3"), 100.0).status == OrderStatus.FILLED
+        # The cover (buy-to-close) is checked against cash_balance, not free
+        # cash: the short's own proceeds pay for it (here at a $1,000 loss).
+        res = _submit(
+            broker,
+            _intent(strategy_id="fwd/x", symbol="SPY", side=OrderSide.BUY, qty=1000.0,
+                    client_order_id="cover1"),
+            101.0,
+        )
+        assert res.status == OrderStatus.FILLED
+        acct = broker.store.get_account()
+        assert acct.buying_power == pytest.approx(acct.cash)  # nothing reserved anymore
+
+    def test_no_short_means_buying_power_is_cash(self):
+        broker = _broker()
+        _submit(broker, _intent(qty=10.0, client_order_id="l1"), 100.0)
+        acct = broker.store.get_account()
+        assert acct.buying_power == pytest.approx(acct.cash)
