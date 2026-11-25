@@ -670,8 +670,14 @@ stop) as the shadow legs.
   about 50 the true-edge veto falls to 0.7% (7.8% with a delisting), Fable
   review wave 2. The veto is a backstop against a sleeve clearly going the other
   way, not a second test.
-- **Stage 3 vetoes on `sleeve_contradicts` True only**, read from the frozen
-  sleeve file. None is not a veto.
+- **Stage 3 vetoes on `sleeve_contradicts` True**, read from the frozen
+  sleeve file. **Amended 2026-11-25 (backlog F2, operator-directed via the
+  improvement wave):** None ("the sleeve could not decide") no longer lets
+  auto-adoption go ahead. It is `refused: sleeve_undecided` and the operator
+  decides by hand. A sizing-only arm (D, E, confirmed against the registry)
+  still has no sleeve check. The sleeve read, the arms, the metric and the
+  planned n are unchanged; only what the automated writer does with a None
+  changed (`docs/known_issues/rule_study_adoption_sleeve_undecided_2026_11.md`).
 - **Other disclosed differences.** Sleeve fills carry real slippage and costs; a
   sleeve holds on a missing row (reported `row_lost` after 3 sessions, never
   sold on it).

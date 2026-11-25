@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "c8beea4cfadfec0afcfe1c6d176f8d4efce1e584",
+    "git_commit": "0e5b02ab7a6c9d30bface1958c851e105fa061c0",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3830,7 +3830,7 @@
         },
         {
           "file": "execution/rule_shadow.py",
-          "line": 351,
+          "line": 391,
           "expr": "getattr(live, name, None)"
         },
         {
