@@ -738,6 +738,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "PAPER_PIPELINE_SKIP_REGIME_GATES",  # bool — main_pipeline paper orders skip the HMM/macro regime vetoes (2026-11-23)
     "ENTRY_DECISION_LOG_ENABLED",  # bool — record every main_pipeline paper BUY candidate (taken/skipped) to entry_decisions (2026-11-23)
     "RISK_GATE_VALIDATION_OWNER_ENABLED",  # bool — withhold main_pipeline paper BUYs unless the live config's validation passes (2026-11-21); DANGEROUS_KEYS member
+    "PAPER_CORPORATE_ACTIONS_ENABLED",  # bool — paper splits/dividends ledger, once per ET session (2026-11-25)
     "PAPER_FILL_MAX_QUOTE_AGE_SECONDS",
     "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED",  # bool — opt-in yfinance fallback for a stale FMP paper-fill quote (2026-11-16)
     "PAPER_EXT_MAX_SPREAD_BPS",  # float — extended-hours paper fills skip quotes wider than this (bps over the mid)

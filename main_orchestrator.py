@@ -3781,6 +3781,7 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
         AdvisoryOverlayStep,
         AgenticQueueStep,
         BrokerExecutionStep,
+        PaperCorporateActionsStep,
         RuleShadowStep,
         RuleArmSleeveStep,
         StrategyForwardTestStep,
@@ -3811,8 +3812,11 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
         # AdvisoryOverlayStep and AgenticQueueStep are sync, so the runner
         # bounds them with PIPELINE_STEP_TIMEOUT_SECONDS; AgenticQueueStep is
         # a no-op unless DAEMON_AGENTIC_QUEUE_MODE is shadow/primary (step 5.2).
+        # PaperCorporateActionsStep runs before anything marks or trades the
+        # paper account (splits/dividends, once per ET session).
         steps = [
             AsyncDataFetchStep(),
+            PaperCorporateActionsStep(),
             RunPipelineStep(),
             AdvisoryOverlayStep(),
             AgenticQueueStep(),

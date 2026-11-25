@@ -5224,6 +5224,48 @@ class AgenticQueueStep(PipelineStep):
         return queue_path
 
 
+class PaperCorporateActionsStep(PipelineStep):
+    """Applies stock splits (and, from part 2, cash dividends) to the paper
+    ledger (``execution/paper_corporate_actions.py``), right after
+    ``AsyncDataFetchStep``: the first point the cycle knows whether its data is
+    synthetic, and before any step marks or trades the paper account.
+
+    Paper ledger only (never the Robinhood account), so ``ADVISORY_ONLY`` does
+    not gate it; ``PAPER_CORPORATE_ACTIONS_ENABLED`` does. Writes nothing on a
+    synthetic, abandoned or forced-account (dry-run) cycle, and checks
+    ``should_persist(ctx)`` again before every write. Each symbol is fetched
+    from FMP once per ET session; FMP unavailable = nothing applied, retried
+    next cycle. Never raises.
+    """
+    name = "paper_corporate_actions"
+
+    async def run(self, ctx: RunContext) -> None:
+        if not getattr(settings, "PAPER_CORPORATE_ACTIONS_ENABLED", True):
+            return
+        if not should_persist(ctx) or ctx.force_account:
+            telemetry.info("Paper corporate actions skipped: synthetic, abandoned or dry-run cycle.")
+            return
+        try:
+            from data.paper_account_store import PaperAccountStore
+            from execution.paper_corporate_actions import run_paper_corporate_actions
+
+            def _run() -> Any:
+                return run_paper_corporate_actions(
+                    PaperAccountStore(), may_persist=lambda: should_persist(ctx))
+
+            report = await asyncio.to_thread(_run)
+        except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6: never crash the cycle
+            telemetry.error(f"Paper corporate actions failed (nothing applied this cycle): {exc}")
+            return
+        ctx.context_extras["paper_corporate_actions"] = report.to_dict()
+        applied = [s for s in report.splits if s.get("status") == "applied"]
+        if applied or report.fetch_failed:
+            telemetry.info(
+                "Paper corporate actions (%s): %d split(s) applied, %d fetch failure(s).",
+                report.session_date, len(applied), len(report.fetch_failed),
+            )
+
+
 class BrokerExecutionStep(PipelineStep):
     """Executes gated paper orders on the local FMP paper ledger
     (``main_orchestrator._execute_broker_orders``) from the strategy Kelly
