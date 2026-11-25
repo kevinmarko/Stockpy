@@ -1967,6 +1967,65 @@ def test_an_open_position_with_no_close_after_entry_is_left_out(shadow_mean):
     assert b["sleeve_contradicts"] is base["sleeve_contradicts"] is (shadow_mean < 0)
 
 
+def _open_b_like(arm, sym, day, qty=10.0):
+    return ({_sid(arm): [{"symbol": sym, "qty": qty, "avg_entry_price": 100.0}]},
+            {(_sid(arm), sym): _utc(day, "10:00")}, {(_sid(arm), sym): 0.0})
+
+
+def test_a_halted_position_keeps_its_loss_up_to_the_last_close():
+    """Amendment 7 leaves out only the unknown part after the bars stop: a
+    loss the book already saw (HAL down 40% before its halt) stays in D."""
+    opens, ets, fees = _open_b_like("B", "HAL", DAYS[10])
+    shadow = _frozen_shadow({"B": 0.002})
+    base = _sleeve_read(_sleeve_legs(_winning_b()), shadow)["arms"]["B"]
+    flat = {"HAL": pd.Series(100.0, index=pd.to_datetime(DAYS[10:-5]))}
+    fell = {"HAL": pd.Series(60.0, index=pd.to_datetime(DAYS[10:-5]))}
+    legs = _sleeve_legs(_winning_b(), opens=opens, entry_ts=ets, fees=fees)
+    b_flat = _sleeve_read(legs, shadow, leg_closes=flat)["arms"]["B"]
+    b_fell = _sleeve_read(legs, shadow, leg_closes=fell)["arms"]["B"]
+    assert b_flat["sleeve_d"] == pytest.approx(base["sleeve_d"])
+    assert b_fell["sleeve_d"] == pytest.approx(base["sleeve_d"] - 0.4 * 0.2)  # w = 0.2
+    assert b_fell["unpriced_open_legs"] == 1 and b_fell["unpriced_open_stale_close"] == 1
+
+
+def test_one_large_unpriced_position_withholds_the_verdict():
+    """Amendment 7: one unpriced open leg is below SLEEVE_MIN_LOST_LEGS, but
+    when it holds more than SLEEVE_MAX_LOST_EVIDENCE_SHARE of the divergent
+    notional it still turns an agreeing read into None (never a veto), so one
+    big unknown loss is never silently ignored. A contradiction stays True."""
+    opens, ets, fees = _open_b_like("B", "BIG", DAYS[3], qty=200.0)
+    legs = _sleeve_legs(_winning_b(), opens=opens, entry_ts=ets, fees=fees)
+    pos = _sleeve_read(legs, _frozen_shadow({"B": 0.002}))["arms"]["B"]
+    assert pos["unpriced_open_legs"] == 1 and pos["legs_lost_unaccounted"] == 1
+    assert pos["unpriced_weight_share"] > rpt.SLEEVE_MAX_LOST_EVIDENCE_SHARE
+    assert pos["sleeve_contradicts"] is None and "no usable close" in pos["contradicts_reason"]
+    neg = _sleeve_read(legs, _frozen_shadow({"B": -0.002}))["arms"]["B"]
+    assert neg["sleeve_contradicts"] is True
+
+
+def test_an_unpriced_control_side_position_is_left_out():
+    """Amendment 7 on arm A's side: A's open NBR with no close adds nothing
+    (no +w worst case) and is one unaccounted lost leg of the pair."""
+    opens, ets, fees = _open_b_like("A", "NBR", DAYS[3])
+    shadow = _frozen_shadow({"B": 0.002})
+    base = _sleeve_read(_sleeve_legs(_winning_b()), shadow)["arms"]["B"]
+    b = _sleeve_read(_sleeve_legs(_winning_b(), opens=opens, entry_ts=ets, fees=fees), shadow)["arms"]["B"]
+    assert b["unpriced_open_legs"] == 1 and b["legs_lost_unaccounted"] == 1
+    assert b["sleeve_d"] == pytest.approx(base["sleeve_d"]) and b["dropped_raw_pnl"] is None
+    assert b["sleeve_contradicts"] is base["sleeve_contradicts"] is False
+
+
+def test_a_shared_key_with_an_unpriced_side_adds_nothing():
+    """A key both sides hold, open with no close on both: the add-back cannot
+    value it, so both legs are unaccounted shared-key legs (not unpriced
+    divergent legs) and nothing is added."""
+    oa, ea, fa = _open_b_like("A", "SHR", DAYS[3])
+    ob, eb, fb = _open_b_like("B", "SHR", DAYS[3])
+    legs = _sleeve_legs(_winning_b(), opens={**oa, **ob}, entry_ts={**ea, **eb}, fees={**fa, **fb})
+    b = _sleeve_read(legs, _frozen_shadow({"B": 0.002}))["arms"]["B"]
+    assert b["dropped_raw_pnl"] is None and b["unpriced_open_legs"] == 0
+
+
 def test_two_unpriced_open_positions_over_the_limit_withhold_the_verdict():
     """Amendment 7: unpriced open legs are unaccounted lost evidence. Two of
     them (SLEEVE_MIN_LOST_LEGS) above SLEEVE_MAX_LOST_EVIDENCE_SHARE of the

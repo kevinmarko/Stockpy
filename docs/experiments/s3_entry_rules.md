@@ -535,9 +535,9 @@ stop) as the shadow legs.
   the leg's book beta (a closed leg that lost leg-days to missing bars adds
   what the book did not keep; an open leg that lost its bars is marked at its
   last stored close; a halted or delisted name the broker cannot sell, with no
-  close after entry or none in the last 3 sessions before the pin, has no
-  known value and is left out of both sides as unaccounted lost evidence,
-  amendment 7), is added back
+  close after entry or none in the last 3 sessions before the pin, keeps the
+  leg-days the book saw up to its last close and adds nothing after them: it
+  is unaccounted lost evidence, amendment 7), is added back
   to give `sleeve_d_with_dropped`. A key both sides hold is added back only
   when both sides are realized. `sleeve_contradicts` is True when either the
   book or the book with the dropped legs contradicts (`contradicts_fired`);
@@ -790,9 +790,13 @@ Dated and append-only.
   pin: a halted or delisted name the broker cannot sell) was booked at its
   worst case, a total loss of its weight toward contradiction. One such name
   then vetoed about 99% of adoptions of a true edge, so a single stuck stock
-  decided the study. It is now left out of both sides and counts as
-  unaccounted lost evidence: with at least 2 such legs above 10% of the
-  pooled divergent legs (count or notional), the sleeve check is None
-  ("re-read later"), never a veto. Positions with a recent close are still
+  decided the study. Now its unknown value after the last stored close is
+  left out: the loss or gain the book already saw up to that close still
+  counts, nothing is assumed past it, and the leg counts as unaccounted lost
+  evidence. The sleeve check is None ("re-read later"), never a veto, when
+  at least 2 lost legs exceed 10% of the pooled divergent legs (count or
+  notional), or when unpriced open legs alone exceed 10% of the divergent
+  notional (or it is unknown), so one large unknown position, most often a
+  loser, is never silently ignored. Positions with a recent close are still
   marked at it, and realized losses are still added back. Measured rates are
   under "Paper sleeves (Stage 2)".

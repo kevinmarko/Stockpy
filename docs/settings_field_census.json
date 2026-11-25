@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "3ae3455db80cd45ef6e6035bb1656d3b7c4f40ea",
+    "git_commit": "b11533a506117a9d0fbca8d1a7d45b693c195345",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
