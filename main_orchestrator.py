@@ -2236,22 +2236,44 @@ async def _execute_broker_orders(
             from execution import extended_quotes as _eq
             _nb = _eq.session_not_before(now, ext_session)
             _held_syms = sorted(open_symbols)
+            # BUY candidates that can still be sized this cycle: none while a
+            # rule withholds every BUY, and only rows with Kelly > 0 or a
+            # probe (the loop's own condition). Names a cap / run-up /
+            # cooldown rule will skip stay in: the S3 entry arms vary those
+            # rules, and an arm-only entry needs the ask as its decision price.
             _buy_syms: List[str] = []
-            for _r in records:
-                _s = str(_r.get("Symbol", "")).upper()
-                if (_s and _s not in open_symbols and _s not in _buy_syms
-                        and "BUY" in str(_r.get("Action Signal", "")).upper()):
-                    _buy_syms.append(_s)
+            if buys_blocked_reason is None:
+                for _r in records:
+                    _s = str(_r.get("Symbol", "")).upper()
+                    _k = _finite_or_none(_r.get("Kelly Target"))
+                    if (_s and _s not in open_symbols and _s not in _buy_syms
+                            and "BUY" in str(_r.get("Action Signal", "")).upper()
+                            and ((_k is not None and _k > 0) or probe_weight > 0)):
+                        _buy_syms.append(_s)
+            # Other paper strategies' held equities (the sleeves' exits),
+            # fetched last so they never delay main_pipeline's own names.
+            _sleeve_held = sorted({
+                str(p.symbol).upper() for p in open_pos
+                if p.strategy_id != PIPELINE_STRATEGY_ID and is_paper_sleeve_strategy(p.strategy_id)
+                and str(p.symbol).upper() not in open_symbols
+                and str(p.symbol).replace(".", "").replace("-", "").isalpha()
+            })
+            _may_continue = (lambda: bool(may_persist())) if may_persist is not None else None
 
-            def _ext_lookup(held=_held_syms, buys=_buy_syms, nb=_nb):
+            def _ext_lookup(held=_held_syms, buys=_buy_syms, sleeve=_sleeve_held, nb=_nb):
+                # ONE bounded prefetch, most important first: main_pipeline's
+                # held names (exits, stops), its BUY candidates, then the
+                # sleeves' held names. After it only the memo is read (peek):
+                # no FMP call outlives the deadline.
                 quote_book.prefetch(
-                    list(held) + list(buys),
+                    list(held) + list(buys) + list(sleeve),
                     deadline_seconds=_eq.prefetch_deadline_seconds(), not_before=nb,
+                    may_continue=_may_continue,
                 )
                 rows_out, held_reasons = _eq.ext_price_rows(
-                    rows_by_symbol, quote_book, held, not_before=nb,
+                    rows_by_symbol, quote_book, held, not_before=nb, peek=True,
                 )
-                asks = {s: quote_book.get(s, not_before=nb) for s in buys}
+                asks = {s: quote_book.peek(s, not_before=nb) for s in buys}
                 return rows_out, held_reasons, asks
 
             try:
@@ -2278,9 +2300,11 @@ async def _execute_broker_orders(
                     prices[_s] = float("nan")
                     ext_buy_reason[_s] = _why or _eq.EXT_NO_QUOTE
             telemetry.info(
-                "Extended-hours (%s) quotes: %d/%d held bids, %d/%d BUY-candidate asks usable.",
+                "Extended-hours (%s) quotes: %d/%d held bids, %d/%d BUY-candidate asks usable "
+                "(%d sleeve-held names prefetched; book %s).",
                 ext_session, len(ext_bid), len(_held_syms),
                 sum(1 for v in ext_buy_reason.values() if v is None), len(_buy_syms),
+                len(_sleeve_held), quote_book.stats(),
             )
 
         if _entry_rules is not None and atr_multiple > 0 and own_pos:

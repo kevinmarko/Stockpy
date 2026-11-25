@@ -1240,10 +1240,17 @@ async def run_rule_arm_sleeves(
             held_syms = sorted({str(p.symbol).upper() for sl_ in sleeves.values()
                                 for p in sl_.positions})
 
+            cand_syms = [str((c or {}).get("symbol") or "").strip().upper()
+                         for c in ((entry_candidates or {}).get("candidates") or ())
+                         if isinstance(c, Mapping)] if isinstance(entry_candidates, Mapping) else []
+
             def _bids():
-                quote_book.prefetch(held_syms, deadline_seconds=eq.prefetch_deadline_seconds(),
-                                    not_before=nb)
-                return eq.ext_price_rows(rows, quote_book, held_syms, not_before=nb)
+                # One bounded prefetch: held names (exits, stops) first, then
+                # this cycle's BUY candidates (entries); memo reads after it.
+                quote_book.prefetch(held_syms + cand_syms,
+                                    deadline_seconds=eq.prefetch_deadline_seconds(),
+                                    not_before=nb, may_continue=_may_persist)
+                return eq.ext_price_rows(rows, quote_book, held_syms, not_before=nb, peek=True)
 
             try:
                 exit_rows, ext_bid_reason = await asyncio.to_thread(_bids)
@@ -1538,7 +1545,8 @@ async def run_rule_arm_sleeves(
             if sym not in quotes and ext is not None:
                 # Extended session: the shared book's ask (the BUY fill price).
                 try:
-                    q, why = await asyncio.to_thread(quote_book.get, sym, not_before=nb)
+                    # Memo only (prefetched with the held names): no FMP call here.
+                    q, why = quote_book.peek(sym, not_before=nb)
                 except Exception as exc:  # noqa: BLE001 -- no quote, no buy
                     q, why = None, eq.EXT_FETCH_FAILED
                     logger.debug("rule-arm sleeves: extended quote for %s failed (%s)", sym, exc)

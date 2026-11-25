@@ -186,7 +186,7 @@ def test_buy_without_usable_ask_is_skipped_with_the_book_reason(monkeypatch):
         {"Symbol": "AAPL", "Action Signal": "BUY", "Kelly Target": 0.1, "Price": 150.0},
         {"Symbol": "THIN", "Action Signal": "BUY", "Kelly Target": 0.1, "Price": 10.0},
         {"Symbol": "GONE", "Action Signal": "BUY", "Kelly Target": 0.1, "Price": 10.0},
-    ]), session="pre", book=book, may_persist=lambda: False, entry_candidates_out=out)
+    ]), session="pre", book=book, may_persist=lambda: True, entry_candidates_out=out)
 
     assert [i.symbol for i in broker.submitted] == ["AAPL"]
     (rec,) = recorders
@@ -271,3 +271,89 @@ def test_gate_reason_maps_ext_rejects():
     # Cycle-level ext failures keep the generic broker reject (cycle-wide for S3).
     assert main_orchestrator._gate_reason_from_result(res("ext_wrong_session")) == "rejected:rejected"
     assert main_orchestrator._gate_reason_from_result(res("ext_insufficient_funds")) == "rejected:rejected"
+
+
+# -- Bounded prefetch (bottleneck review) --------------------------------------
+
+def _timed_book(quotes, now, *, per_fetch_s):
+    t = {"v": 0.0}
+    calls: list = []
+
+    def fetch(sym):
+        calls.append(sym)
+        t["v"] += per_fetch_s
+        return quotes.get(sym) or []
+
+    book = ExtendedQuoteBook(max_age_seconds=300, max_spread_bps=75, fetch=fetch,
+                             clock=lambda: now, monotonic=lambda: t["v"])
+    book.calls = calls  # type: ignore[attr-defined]
+    return book
+
+
+def test_no_fmp_call_after_the_prefetch_deadline(monkeypatch):
+    import execution.extended_quotes as eq
+
+    broker = MockBroker(positions=[_tagged_pos("MSFT", 5.0, PID)], equity=100_000.0)
+    _install(monkeypatch, broker=broker, now=PRE_NOW)
+    monkeypatch.setattr(eq, "prefetch_deadline_seconds", lambda: 1.0)
+    q = {s: _payload(99.9, 100.0, PRE_NOW) for s in ("MSFT", "AAPL", "IBM", "ORCL")}
+    book = _timed_book(q, PRE_NOW, per_fetch_s=0.6)
+    _run(_df([
+        {"Symbol": "MSFT", "Action Signal": "HOLD", "Kelly Target": 0.0, "Price": 100.0},
+        {"Symbol": "AAPL", "Action Signal": "BUY", "Kelly Target": 0.1, "Price": 100.0},
+        {"Symbol": "IBM", "Action Signal": "BUY", "Kelly Target": 0.1, "Price": 100.0},
+        {"Symbol": "ORCL", "Action Signal": "BUY", "Kelly Target": 0.1, "Price": 100.0},
+    ]), session="pre", book=book)
+    # 0.6 s per call against a 1.0 s budget: MSFT and AAPL only, nothing after.
+    assert book.calls == ["MSFT", "AAPL"]
+    assert [i.symbol for i in broker.submitted] == ["AAPL"]
+
+
+def test_prefetch_order_main_held_then_buys_then_sleeve_held(monkeypatch):
+    broker = MockBroker(positions=[
+        _tagged_pos("ZZZ", 3.0, "module/graham_value"),
+        _tagged_pos("MSFT", 5.0, PID),
+        _tagged_pos("AAA", 1.0, "rulearm/s3_entry_rules/B"),
+        _tagged_pos("MANU", 1.0, "Manual Trade"),
+    ], equity=100_000.0)
+    _install(monkeypatch, broker=broker, now=PRE_NOW)
+    book = _book({}, PRE_NOW)
+    _run(_df([
+        {"Symbol": "AAPL", "Action Signal": "BUY", "Kelly Target": 0.1, "Price": 100.0},
+        {"Symbol": "MSFT", "Action Signal": "HOLD", "Kelly Target": 0.0, "Price": 100.0},
+    ]), session="pre", book=book)
+    assert book.calls == ["MSFT", "AAPL", "AAA", "ZZZ"], "manual positions are not prefetched"
+
+
+def test_blocked_or_unsizable_buys_are_not_fetched(monkeypatch):
+    broker = MockBroker(positions=[_tagged_pos("MSFT", 5.0, PID)], equity=100_000.0)
+    _install(monkeypatch, broker=broker, now=PRE_NOW)
+    df = _df([
+        {"Symbol": "AAPL", "Action Signal": "BUY", "Kelly Target": 0.1, "Price": 100.0},
+        {"Symbol": "ZERO", "Action Signal": "BUY", "Kelly Target": 0.0, "Price": 100.0},
+        {"Symbol": "MSFT", "Action Signal": "HOLD", "Kelly Target": 0.0, "Price": 100.0},
+    ])
+    book = _book({}, PRE_NOW)
+    _run(df, session="pre", book=book)
+    assert book.calls == ["MSFT", "AAPL"], "a Kelly-0 BUY with no probe is never priced"
+
+    # A rule failure withholds every BUY: no BUY candidate is fetched at all.
+    import data.historical_store as hs
+
+    def _boom(*a, **k):
+        raise RuntimeError("earnings table unreadable")
+
+    monkeypatch.setattr(main_orchestrator.settings, "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", 3, raising=False)
+    monkeypatch.setattr(hs, "HistoricalStore", _boom)
+    book2 = _book({}, PRE_NOW)
+    _run(df, session="pre", book=book2)
+    assert book2.calls == ["MSFT"]
+
+
+def test_abandoned_cycle_stops_fetching(monkeypatch):
+    broker = MockBroker(positions=[_tagged_pos("MSFT", 5.0, PID)], equity=100_000.0)
+    _install(monkeypatch, broker=broker, now=PRE_NOW)
+    book = _book({}, PRE_NOW)
+    _run(_df([{"Symbol": "AAPL", "Action Signal": "BUY", "Kelly Target": 0.1, "Price": 100.0}]),
+         session="pre", book=book, may_persist=lambda: False)
+    assert book.calls == []

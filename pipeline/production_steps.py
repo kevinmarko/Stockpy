@@ -232,51 +232,19 @@ def _clock_kwargs(ctx: "RunContext", fn: Any) -> dict:
     return out
 
 
-async def _prefetch_held_paper_symbols(ctx: "RunContext") -> None:
-    """Extended sessions only: prefetch the shared book for every symbol held
-    by ANY paper strategy (main_pipeline and every sleeve: their exits and
-    stops are priced at the bid), bounded by
-    ``extended_quotes.prefetch_deadline_seconds``. Never raises."""
-    book = _cycle_quote_book(ctx)
-    clock = _cycle_clock(ctx)
-    if book is None or clock is None or not should_persist(ctx):
-        return
+def _log_ext_book_stats(ctx: "RunContext", step: str) -> None:
+    """Log the shared book's running ``stats()`` (fetches, age-out
+    refetches, symbols, reasons) after a paper step used it, and keep the
+    latest under ``context_extras["ext_quote_stats"]``. Never raises."""
     try:
-        from execution.extended_quotes import prefetch_deadline_seconds, session_not_before
-
-        def _held() -> List[str]:
-            import re
-
-            from sqlalchemy import inspect as _sa_inspect
-
-            from data.paper_account_store import PaperAccountStore, PaperPosition
-            from db_config import session_scope
-
-            store = PaperAccountStore(readonly=True)
-            if not _sa_inspect(store.engine).has_table("paper_positions"):
-                return []
-            with session_scope(store.Session) as session:
-                rows = (session.query(PaperPosition.symbol)
-                        .filter(PaperPosition.qty != 0).distinct().all())
-            # Equities only (an OCC option symbol has no extended-hours quote).
-            ok = re.compile(r"^[A-Z][A-Z.\-]{0,6}$")
-            return sorted({str(sym).strip().upper() for (sym,) in rows
-                           if ok.match(str(sym or "").strip().upper())})
-
-        symbols = await asyncio.to_thread(_held)
-        if not symbols:
+        book = _cycle_quote_book(ctx)
+        if book is None:
             return
-        nb = session_not_before(clock["at"], clock.get("session"))
-        res = await asyncio.to_thread(
-            book.prefetch, symbols, deadline_seconds=prefetch_deadline_seconds(), not_before=nb,
-        )
-        usable = sum(1 for v in res.values() if v is None)
-        telemetry.info(
-            "Extended-hours (%s) quotes: %d/%d held paper symbols usable.",
-            clock.get("session"), usable, len(res),
-        )
-    except Exception as exc:  # noqa: BLE001 -- each consumer fetches what it needs
-        telemetry.warning(f"Extended-hours held-symbol prefetch failed ({exc}).")
+        st = book.stats()
+        ctx.context_extras["ext_quote_stats"] = {"after": step, **st}
+        telemetry.info(f"Extended-hours quote book after {step}: {st}")
+    except Exception:  # noqa: BLE001 -- logging only
+        pass
 
 
 def _observe_set(ctx: "RunContext") -> set:
@@ -5168,9 +5136,11 @@ class BrokerExecutionStep(PipelineStep):
             # symbols prefetched first: every strategy's exits and stops).
             if clock is not None and _accepts_kwarg(main_orchestrator._execute_broker_orders, "paper_session"):
                 broker_kwargs["paper_session"] = clock.get("session") or "closed"
+            # The broker orders prefetch it once, inside their own gates
+            # (main_pipeline's held names first, then its BUY candidates,
+            # then the sleeves' held names).
             book = _cycle_quote_book(ctx)
             if book is not None and _accepts_kwarg(main_orchestrator._execute_broker_orders, "quote_book"):
-                await _prefetch_held_paper_symbols(ctx)
                 broker_kwargs["quote_book"] = book
             # The cycle's BUY-candidate decisions, copied back in memory for
             # RuleShadowStep's entry-rule arms (S3).
@@ -5190,6 +5160,7 @@ class BrokerExecutionStep(PipelineStep):
             # (no recorder, log write failed) leaves the key unset.
             if isinstance(candidates_out.get("candidates"), list):
                 ctx.context_extras[_ENTRY_CANDIDATES_KEY] = candidates_out
+            _log_ext_book_stats(ctx, "execution")
 
 
 class StrategyForwardTestStep(PipelineStep):
@@ -5229,6 +5200,7 @@ class StrategyForwardTestStep(PipelineStep):
                 "ran": report.ran, "reason": report.reason,
                 "orders": sum(len(s.get("orders") or []) for s in report.sleeves),
             }
+            _log_ext_book_stats(ctx, "forward_test")
             if report.ran and should_persist(ctx):
                 await asyncio.to_thread(write_targets_file, report, Path(settings.OUTPUT_DIR))
         except Exception as exc:  # noqa: BLE001 - never crash the cycle
@@ -5279,6 +5251,7 @@ class ModuleSleeveStep(PipelineStep):
                               if o.get("status") not in ("skipped", "deferred")),
                 "deferred": report.deferred,
             }
+            _log_ext_book_stats(ctx, "module_sleeves")
             if report.ran and should_persist(ctx):
                 await asyncio.to_thread(write_targets_file, report, output_dir)
         except Exception as exc:  # noqa: BLE001 - never crash the cycle
@@ -5380,6 +5353,7 @@ class RuleShadowStep(PipelineStep):
                 stop.set()
                 raise
             ctx.context_extras["rule_shadow"] = summary
+            _log_ext_book_stats(ctx, "rule_shadow")
         except Exception as exc:  # noqa: BLE001 - never crash the cycle
             telemetry.error(f"Rule-study shadow ledger failed: {exc}")
 
@@ -5476,6 +5450,7 @@ class RuleArmSleeveStep(PipelineStep):
             )
             summary = report.to_dict() if hasattr(report, "to_dict") else report
             ctx.context_extras["rule_arm_sleeves"] = summary
+            _log_ext_book_stats(ctx, "rule_arm_sleeves")
         except asyncio.TimeoutError:
             stop.set()
             ctx.context_extras["rule_arm_sleeves"] = {"ran": False, "reason": "timed_out"}

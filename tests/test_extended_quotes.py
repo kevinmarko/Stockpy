@@ -120,7 +120,7 @@ def test_fetch_failure_retried_then_reported():
     assert b.get("x") == (None, eq.EXT_FETCH_FAILED)  # retry (attempt 2)
     assert b.get("X") == (None, eq.EXT_FETCH_FAILED)  # budget spent: no third call
     assert len(calls) == 2
-    assert b.stats() == {"fetches": 2, "reasons": {eq.EXT_FETCH_FAILED: 2}}
+    assert b.stats() == {"fetches": 2, "refetches": 0, "symbols": 0, "reasons": {eq.EXT_FETCH_FAILED: 2}}
     assert b.get("") == (None, eq.EXT_NO_QUOTE)
 
 
@@ -637,3 +637,47 @@ def test_fmp_skip_during_refetch_spends_no_refetch_budget():
     assert b.get("A") == (None, eq.EXT_FMP_UNAVAILABLE)
     assert b.get("A")[1] is None  # the refetch budget was still there
     assert len(calls) == 3
+
+
+# -- PR-2: may_continue and prefetch_then_peek ----------------------------------
+
+def test_prefetch_may_continue_false_stops_fetching():
+    from datetime import datetime, timezone
+
+    now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+    calls = []
+    b = eq.ExtendedQuoteBook(max_age_seconds=300, max_spread_bps=75,
+                             fetch=lambda s: calls.append(s) or [], clock=lambda: now)
+    left = iter([True, False])
+    out = b.prefetch(["A", "B", "C"], deadline_seconds=60, may_continue=lambda: next(left, False))
+    assert calls == ["A"]
+    assert out == {"A": eq.EXT_NO_QUOTE, "B": eq.EXT_PREFETCH_DEADLINE, "C": eq.EXT_PREFETCH_DEADLINE}
+
+    def _raise():
+        raise RuntimeError("gate unreadable")
+
+    calls.clear()
+    b2 = eq.ExtendedQuoteBook(max_age_seconds=300, max_spread_bps=75,
+                              fetch=lambda s: calls.append(s) or [], clock=lambda: now)
+    b2.prefetch(["A"], deadline_seconds=60, may_continue=_raise)
+    assert calls == [], "an unreadable gate stops fetching (fail closed)"
+
+
+def test_prefetch_then_peek_reads_only_the_memo_after_the_deadline(monkeypatch):
+    from datetime import datetime, timezone
+
+    now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+    t = {"v": 0.0}
+    calls = []
+
+    def fetch(s):
+        calls.append(s)
+        t["v"] += 2.0
+        return []
+
+    monkeypatch.setattr(eq, "prefetch_deadline_seconds", lambda: 1.0)
+    b = eq.ExtendedQuoteBook(max_age_seconds=300, max_spread_bps=75, fetch=fetch,
+                             clock=lambda: now, monotonic=lambda: t["v"])
+    got = eq.prefetch_then_peek(b, ["a", "B", "a"], not_before=None)
+    assert calls == ["A"]
+    assert got == {"A": (None, eq.EXT_NO_QUOTE), "B": (None, eq.EXT_PREFETCH_DEADLINE)}

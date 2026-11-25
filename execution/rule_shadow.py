@@ -818,9 +818,10 @@ def run_rule_shadow(
             nb = eq.session_not_before(now_utc, paper_session)
             leg_syms = sorted({str(x).upper() for x in open_df.get("symbol", pd.Series(dtype=str))
                                .dropna().tolist()}) if not open_df.empty else []
-            book.prefetch(leg_syms, deadline_seconds=eq.prefetch_deadline_seconds(), not_before=nb)
-            rows, reasons = eq.ext_price_rows(rows, book, leg_syms, not_before=nb)
-            exit_rows, _ = eq.ext_price_rows(exit_rows, book, leg_syms, not_before=nb)
+            book.prefetch(leg_syms, deadline_seconds=eq.prefetch_deadline_seconds(), not_before=nb,
+                          may_continue=may_persist)
+            rows, reasons = eq.ext_price_rows(rows, book, leg_syms, not_before=nb, peek=True)
+            exit_rows, _ = eq.ext_price_rows(exit_rows, book, leg_syms, not_before=nb, peek=True)
             unpriced = {s_ for s_, r_ in reasons.items() if r_ is not None}
             summary["ext_unpriced"] = sorted(unpriced)
         # Entry arms count open legs as the live budget counts positions: at

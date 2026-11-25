@@ -530,12 +530,19 @@ class ExtendedQuoteBook:
         *,
         deadline_seconds: float,
         not_before: Optional[datetime] = None,
+        may_continue: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Optional[str]]:
         """Fetch ``symbols`` serially until ``deadline_seconds`` (monotonic)
         have passed. Returns ``{SYMBOL: reason}`` (None = usable now), each
         evaluated against ``not_before``. A symbol not reached in time, or whose
         lock (another caller's in-flight fetch) is not free before the
-        deadline, is ``ext_prefetch_deadline`` (not memoized).
+        deadline, is ``ext_prefetch_deadline`` (not memoized). Symbols are
+        fetched in the given order (callers put the most important first).
+
+        ``may_continue`` (e.g. the cycle's ``should_persist``) is checked
+        before each symbol; once it returns False (or raises) no further FMP
+        call is made and the rest are ``ext_prefetch_deadline`` (an abandoned
+        cycle stops fetching).
 
         Synchronous and blocking: PR-2's async caller runs it via
         ``asyncio.to_thread``. The deadline is checked before each fetch and
@@ -547,11 +554,17 @@ class ExtendedQuoteBook:
             raise ValueError(f"deadline_seconds must be a finite number >= 0 (got {deadline_seconds!r})")
         start = self._monotonic()
         out: Dict[str, Optional[str]] = {}
+        stopped = False
         for raw in symbols:
             key = self._key(raw)
             if not key or key in out:
                 continue
-            remaining = budget - (self._monotonic() - start)
+            if not stopped and may_continue is not None:
+                try:
+                    stopped = not bool(may_continue())
+                except Exception:  # noqa: BLE001 - unknown: stop fetching (fail closed)
+                    stopped = True
+            remaining = 0.0 if stopped else budget - (self._monotonic() - start)
             result = _LOCK_TIMEOUT
             if remaining > 0:
                 result = self._get(key, not_before, lock_timeout=remaining)
@@ -602,10 +615,12 @@ class ExtendedQuoteBook:
         return out if math.isfinite(out) else None
 
     def stats(self) -> Dict[str, Any]:
-        """``fetches`` = fetch calls made; ``reasons`` = their non-usable
-        outcomes at fetch time (fetch failures included)."""
+        """``fetches`` = fetch calls made; ``refetches`` = age-out refreshes
+        among them (attempted); ``reasons`` = their non-usable outcomes at
+        fetch time (fetch failures included); ``symbols`` = symbols memoized."""
         with self._lock:
-            return {"fetches": self._fetches, "reasons": dict(self._reasons)}
+            return {"fetches": self._fetches, "refetches": sum(self._refetches.values()),
+                    "symbols": len(self._memo), "reasons": dict(self._reasons)}
 
 
 # ---------------------------------------------------------------------------
@@ -681,6 +696,25 @@ def prefetch_deadline_seconds() -> float:
     return max(1.0, min(120.0, 0.25 * step))
 
 
+def prefetch_then_peek(
+    book: Any, symbols: Iterable[str], *, not_before: Optional[datetime],
+    may_continue: Optional[Callable[[], bool]] = None,
+) -> Dict[str, Tuple[Optional[ExtQuote], Optional[str]]]:
+    """One bounded :meth:`ExtendedQuoteBook.prefetch` of ``symbols`` (in
+    order, ``prefetch_deadline_seconds``), then each symbol's memo-only
+    verdict (``peek``): no FMP call after the deadline. Synchronous (run it
+    off the event loop)."""
+    order: list = []
+    for raw in symbols:
+        k = str(raw or "").strip().upper()
+        if k and k not in order:
+            order.append(k)
+    if order:
+        book.prefetch(order, deadline_seconds=prefetch_deadline_seconds(),
+                      not_before=not_before, may_continue=may_continue)
+    return {k: book.peek(k, not_before=not_before) for k in order}
+
+
 def ext_reject_reason(result: Any) -> Optional[str]:
     """The per-symbol extended-hours reason of a broker result
     (``OrderResult.quote_context["reject_reason"]`` in
@@ -705,6 +739,7 @@ def quote_summary(quote: Optional[ExtQuote]) -> Optional[Dict[str, Any]]:
 
 def ext_price_rows(
     rows: Any, book: Any, symbols: Iterable[str], *, not_before: Optional[datetime],
+    peek: bool = True,
 ) -> Tuple[Dict[str, Any], Dict[str, Optional[str]]]:
     """``(rows', reasons)``: a copy of ``{SYMBOL: row}`` where each of
     ``symbols`` (held names: exits and stops) has ``Price`` replaced by the
@@ -712,8 +747,10 @@ def ext_price_rows(
     dashboard price kept as ``Price_Regular_Close``. A symbol with no usable
     bid gets ``Price`` NaN, so a stop on it is not evaluated and a signal exit
     has no price (never the stale close; CONSTRAINT #4). ``reasons`` maps each
-    symbol to its book reason (None = usable). Uses ``book.get`` (may fetch:
-    synchronous, run it off the event loop)."""
+    symbol to its book reason (None = usable). ``peek`` (the default) reads
+    the memo only, so it runs after the caller's bounded ``prefetch`` and
+    never makes an FMP call of its own; ``peek=False`` uses ``book.get``
+    (may fetch: synchronous, run it off the event loop)."""
     out: Dict[str, Any] = {str(k).strip().upper(): v for k, v in dict(rows or {}).items()}
     reasons: Dict[str, Optional[str]] = {}
     for raw in symbols:
@@ -721,7 +758,7 @@ def ext_price_rows(
         if not sym or sym in reasons:
             continue
         try:
-            quote, why = book.get(sym, not_before=not_before)
+            quote, why = (book.peek if peek else book.get)(sym, not_before=not_before)
         except Exception as exc:  # noqa: BLE001 - fail closed for this symbol
             logger.warning("extended quote for %s failed: %s", sym, type(exc).__name__)
             quote, why = None, EXT_FETCH_FAILED

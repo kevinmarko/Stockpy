@@ -24,6 +24,45 @@ quote, machine-readable `reject_reason` codes, `prefetch(not_before=)` with a ha
 `FMPRequestSkipped` → `ext_fmp_unavailable` (no attempt spent), post-fetch quote age and session-end
 check, richer `quote_context`, an atomic market-open cache, negative sizes rejected.
 
-## Not yet done (PR-2)
-Wiring main_pipeline, the sleeves and the shadow ledger to one shared book per cycle; persisting
-`quote_context`; S2/S3 amendment 8; CLAUDE.md daemon-step line.
+## PR-2 (wiring: turns it on for paper)
+- **One clock, one book per cycle** `pipeline/production_steps.py::_record_broker_market_clock`:
+  `{"at", "open", "session"}`; in pre/post it creates the cycle's `ExtendedQuoteBook` in
+  `ctx.context_extras[CTX_BOOK_KEY]`. `BrokerExecutionStep` prefetches every held paper symbol
+  (all strategies) and passes `paper_session` + `quote_book` to `_execute_broker_orders`;
+  `_clock_kwargs` hands the same `now` / `market_open` / book to the forward-test and module
+  sleeves, the rule-arm step passes the book, `RuleShadowStep` passes `paper_session` + book.
+- **main_pipeline** (`main_orchestrator._execute_broker_orders`): opens in regular/pre/post. In
+  pre/post: prefetch held + BUY candidates (deadline `prefetch_deadline_seconds`), BUY sized off
+  the ask as a LIMIT ask x (1 + buffer) with `session`, stop rows get Price = bid (NaN without
+  one), exits/stops LIMIT bid x (1 - buffer), `RiskContext.paper_session`, shared book into
+  `FMPPaperBroker(quote_book=)`. No usable ask -> skipped with the book reason (after the entry
+  rules, before the probe); no usable bid -> exit not sent, retried. `_gate_reason_from_result`
+  maps per-symbol broker ext rejects to their `ext_*` reason.
+- **Decision log** `data/entry_decision_store.py`: `session` column (`_ADDED_STRING_COLUMNS`);
+  pre/post `decision_price` = ask, `price_source` `ext_ask` (the S3 arm-only entry price).
+- **Persistence** `FMPPaperBroker._with_ext_session`: the fill's session and quote go into the
+  entry snapshot (`key_indicators_json["session"/"ext_quote"]`, entry contexts only) and the
+  closed trade (`exit_context_json["exit_session"/"ext_quote"]`). Lead's addition: a regular
+  fill whose caller knew the session (`intent.session == "regular"`, set by main_pipeline and
+  every paper sleeve) is tagged `"regular"` the same way; `session=None` (manual, MCP, legacy)
+  gets no key, so the UI can tell a new regular trade from an old untagged one
+  (`test_regular_fill_with_known_session_is_tagged_regular`).
+- **Sleeves** forward-test / module / rule-arm: `extended_quotes.resolve_paper_session(now,
+  market_open)`, LIMIT intents at the book's ask/bid with `session`, `RiskContext.paper_session`,
+  names without a usable quote skipped with the book reason; reports carry `paper_session`.
+  Once-per-session state stays keyed by ET date (first tradable cycle may be 04:00 pre-market).
+  Rule arms: exits/stops on bid rows; the wall-clock re-check requires the cycle's own session.
+- **Shadow** `run_rule_shadow(paper_session=, quote_book=)`: runs in pre/post, open legs priced
+  at the bid, unpriced legs held (`ext_unpriced`), so after-hours main entries get legs.
+- **S3 outage rule** `entry_rule_arms.cycle_block_reason`: >= 2 symbols with
+  `ext_fetch_failed`/`ext_fmp_unavailable` -> `live:ext_quote_outage`; other ext reasons per symbol.
+- **Docs**: CLAUDE.md/AGENTS.md daemon-step line, `docs/architecture/execution.md`, S2 and S3
+  amendments ("extended-hours sessions"), `docs/RUNBOOK.md` §3.22, settings census regenerated.
+- **Tests**: `tests/test_execute_broker_orders_extended.py`,
+  `tests/test_paper_extended_sessions_sleeves.py`, additions to
+  `tests/test_fmp_paper_broker_extended.py`; `tests/test_execute_broker_orders.py` now pins the
+  session clock too (no wall-clock dependence).
+
+## Disclosed limits (unchanged from the plan)
+Marks still use `/quote` outside RTH; forward returns stay close-to-close; aftermarket size
+units unverified (no size cap).

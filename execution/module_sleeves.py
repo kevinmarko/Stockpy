@@ -625,9 +625,10 @@ async def run_module_sleeves(
             nb = eq.session_not_before(now, ext)
 
             def _ext_quotes():
-                quote_book.prefetch(list(want) + held_syms,
-                                    deadline_seconds=eq.prefetch_deadline_seconds(), not_before=nb)
-                return {sym: quote_book.get(sym, not_before=nb) for sym in set(want) | set(held_syms)}
+                # One bounded prefetch of the union (held first: exits), then
+                # memo reads only: no FMP call after the deadline.
+                return eq.prefetch_then_peek(quote_book, held_syms + list(want), not_before=nb,
+                                             may_continue=_may_persist)
 
             try:
                 got = await asyncio.to_thread(_ext_quotes)

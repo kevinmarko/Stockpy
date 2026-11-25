@@ -586,8 +586,10 @@ async def run_forward_tests(
         if ext is not None:
             # Extended session: the shared book's bid/ask, never /quote.
             try:
-                q, why = await asyncio.to_thread(
-                    quote_book.get, SLEEVE_SYMBOL, not_before=eq.session_not_before(now, ext))
+                got = await asyncio.to_thread(
+                    eq.prefetch_then_peek, quote_book, [SLEEVE_SYMBOL],
+                    not_before=eq.session_not_before(now, ext), may_continue=may_persist)
+                q, why = got[SLEEVE_SYMBOL]
             except Exception as exc:  # noqa: BLE001 - no quote -> skip
                 q, why = None, eq.EXT_FETCH_FAILED
                 logger.warning("forward test: extended SPY quote failed (%s)", exc)
