@@ -1,5 +1,6 @@
 """SEC EDGAR fundamentals fetcher. Resolves a ticker to its CIK via the SEC company-tickers file and pulls XBRL company facts from data.sec.gov, with polite request throttling (~10 req/s) and a compliant User-Agent, to supply point-in-time historical fundamentals for backfill."""
 
+import http.client
 import json
 import logging
 import threading
@@ -49,6 +50,11 @@ _REQUEST_DELAY = 0.15  # 10 req/sec limit, so 150ms delay is safe
 # company_tickers.json at once.
 _throttle_lock = threading.Lock()
 _cik_lock = threading.Lock()
+# time.monotonic() until which a failed company_tickers.json download is
+# remembered (guarded by _cik_lock): get_cik returns None without asking SEC
+# again, so a serial pre-warm while sec.gov is unreachable pays one timeout,
+# not one per symbol. 0.0 = no failure remembered.
+_cik_fetch_failed_until = 0.0
 
 # Cross-process state-file path, monkeypatchable so tests never touch the real
 # machine-shared LOCAL_DATA_ROOT (see tests/test_edgar_fundamentals.py's
@@ -118,10 +124,13 @@ def reset_edgar_rate_limiter() -> None:
     throttle's _last_request_time -- that has its own established reset
     convention via _throttle_lock, and no existing test needed it reset."""
     global _edgar_consecutive_failures, _edgar_cooldown_until, _edgar_cooldown_logged
+    global _cik_fetch_failed_until
     with _throttle_lock:
         _edgar_consecutive_failures = 0
         _edgar_cooldown_until = 0.0
         _edgar_cooldown_logged = False
+    with _cik_lock:
+        _cik_fetch_failed_until = 0.0
 
 
 def _edgar_in_cooldown() -> bool:
@@ -138,7 +147,7 @@ def _edgar_in_cooldown() -> bool:
         if not _edgar_cooldown_logged:
             logger.warning(
                 "EDGAR cooldown active for another %.0fs after %d consecutive "
-                "failed requests (429/5xx); skipping EDGAR calls until it "
+                "failed requests (429/5xx/transport error); skipping EDGAR calls until it "
                 "expires (every other data source is unaffected).",
                 remaining, _edgar_consecutive_failures,
             )
@@ -147,7 +156,8 @@ def _edgar_in_cooldown() -> bool:
 
 
 def _edgar_note_failure(threshold: int, cooldown_seconds: float) -> None:
-    """Record one failed request -- a 429 or a 5xx. Opens the cooldown once
+    """Record one failed request -- a 429, a 5xx or a transport error
+    (connection refused/reset, DNS failure, timeout). Opens the cooldown once
     ``threshold`` CONSECUTIVE ones have been seen. Mirrors
     data/fmp_client.py::_fmp_note_failure."""
     global _edgar_consecutive_failures, _edgar_cooldown_until, _edgar_cooldown_logged
@@ -198,6 +208,15 @@ def _http_get(url: str) -> bytes:
             # allowed"/"that doesn't exist" is not evidence the HOST is down.
             _edgar_note_answered()
         raise
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+        # A transport error (refused/reset connection, DNS failure, socket
+        # timeout, truncated response) counts toward the breaker like a
+        # 429/5xx, mirroring data/fmp_client.py::_fmp_get: "the host is not
+        # answering" costs the same as "the host is refusing us" (a full
+        # timeout per request), and has the same remedy.
+        logger.warning("EDGAR transport error for %s: %s: %s", url, type(exc).__name__, exc)
+        _edgar_note_failure(threshold, cooldown_seconds)
+        raise
 
 _CIK_OVERRIDES = {
     "XOM": "0000034088",  # Exxon Mobil Corp parent (not recent 2024 merger entity 0002115436)
@@ -208,6 +227,7 @@ def get_cik(symbol: str) -> Optional[str]:
     symbol = symbol.upper()
     if symbol in _CIK_OVERRIDES:
         return _CIK_OVERRIDES[symbol]
+    global _cik_fetch_failed_until
     if not _cik_cache:
         # Double-checked lock: only the first thread to find an empty cache
         # fetches company_tickers.json; the rest block, then read the populated
@@ -215,6 +235,10 @@ def get_cik(symbol: str) -> Optional[str]:
         # file. The re-check inside the lock handles the thread that lost the race.
         with _cik_lock:
             if not _cik_cache:
+                if time.monotonic() < _cik_fetch_failed_until:
+                    # A download failed moments ago: don't pay another
+                    # timeout per symbol (see _cik_fetch_failed_until).
+                    return None
                 try:
                     data = json.loads(_http_get(SEC_TICKERS_URL).decode("utf-8"))
                     for entry in data.values():
@@ -227,7 +251,13 @@ def get_cik(symbol: str) -> Optional[str]:
                         # ticker on an unverified ordering assumption.
                         _cik_cache[entry["ticker"].upper()] = str(entry["cik_str"]).zfill(10)
                 except Exception as exc:
-                    logger.warning("Failed to fetch SEC tickers: %s", exc)
+                    _cik_cache.clear()  # never keep a half-built map
+                    from settings import settings as _settings
+                    window = max(0.0, float(getattr(_settings, "EDGAR_COOLDOWN_SECONDS", 300.0)))
+                    _cik_fetch_failed_until = time.monotonic() + window
+                    logger.warning(
+                        "Failed to fetch SEC tickers: %s (not retried for %.0fs)", exc, window,
+                    )
                     return None
 
     return _cik_cache.get(symbol)

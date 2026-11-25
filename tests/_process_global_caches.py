@@ -166,6 +166,7 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
         "data.fmp_client:_fmp_not_found_paths",
         "data.edgar_fundamentals:_edgar_consecutive_failures", "data.edgar_fundamentals:_edgar_cooldown_logged",
         "data.edgar_fundamentals:_edgar_cooldown_until", "data.edgar_fundamentals:_last_request_time",
+        "data.edgar_fundamentals:_cik_fetch_failed_until",  # cleared by reset_edgar_rate_limiter()
         "data.attention_sources:_wiki_consecutive_429s", "data.attention_sources:_wiki_cooldown_logged",
         "data.attention_sources:_wiki_cooldown_until", "data.attention_sources:_wiki_last_request_time",
         "data.attention_sources:_wiki_series_cache", "data.attention_sources:_wiki_missing_titles",
