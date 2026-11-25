@@ -301,19 +301,14 @@ class TestReadCycleStateDegrades:
         out = ras._read_cycle_state(st, [sid("A")], [], self.DAY0, self.DAY1, None, tmp_path / "nr.json")
         assert out["main_open_ts"] is None and out["sleeve_open_ts"] is None
 
-    def test_realized_pnl_is_limited_to_trades_entered_since_the_study_start(self, paper_env, tmp_path):
+    def test_realized_pnl_is_limited_to_trades_entered_since_the_study_start(self, paper_env, tmp_path,
+                                                                              monkeypatch):
         broker = _FakeBroker(PRICES)
         st = broker.store
         # Two closed trades on one sleeve: one entered before the start, one after.
         for i, (qty_px, when) in enumerate([(10.0, datetime(2026, 11, 20, 15)),
                                             (12.0, datetime(2026, 11, 25, 16))]):
             import data.paper_account_store as pas
-            from tests.test_rule_arm_sleeves import _freeze_store_clock
-
-            class _Mp:  # minimal monkeypatch-free freeze: patch module attr directly
-                pass
-
-            orig = pas.datetime
 
             class _Frozen(datetime):
                 @classmethod
@@ -324,14 +319,13 @@ class TestReadCycleStateDegrades:
                 def utcnow(cls, _w=when):
                     return _w
 
-            pas.datetime = _Frozen
-            try:
+            # freeze the store's clock for these two fills only
+            with monkeypatch.context() as m:
+                m.setattr(pas, "datetime", _Frozen)
                 st.apply_fill(client_order_id=f"b{i}", symbol=f"S{i}", side="buy", qty=1.0,
                               fill_price=5.0, strategy_id=sid("A"))
                 st.apply_fill(client_order_id=f"s{i}", symbol=f"S{i}", side="sell", qty=1.0,
                               fill_price=qty_px, strategy_id=sid("A"))
-            finally:
-                pas.datetime = orig
         since = datetime(2026, 11, 25, 5, tzinfo=timezone.utc)
         got = ras._realized_since(st, [sid("A")], since)
         assert got[sid("A")]["realized_pnl"] == pytest.approx(7.0, abs=1e-9)
