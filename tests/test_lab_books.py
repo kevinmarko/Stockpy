@@ -340,12 +340,29 @@ def test_costs_are_priced_at_the_as_traded_close_when_given():
     seen_adj = ShareCountCost()
     lb.simulate_book("t", adjusted, sched, seen_adj)
     assert seen_adj.prices == [1.0]  # without trade prices: the adjusted close, as before
-    # a missing as-traded close falls back to the adjusted one, never to nothing
+    # a missing as-traded close is carried from the day before
     gap = traded.copy()
     gap.loc[cal[1], "A"] = np.nan
     seen_gap = ShareCountCost()
-    lb.simulate_book("t", adjusted, sched, seen_gap, trade_prices=gap)
-    assert seen_gap.prices == [1.0]
+    book = lb.simulate_book("t", adjusted, sched, seen_gap, trade_prices=gap)
+    assert seen_gap.prices == [100.0] and book.cost_price_fallbacks == 0
+    # with none to carry, it falls back to the adjusted one, never to nothing, and is counted
+    gap.loc[cal[0], "A"] = np.nan
+    seen_none = ShareCountCost()
+    book = lb.simulate_book("t", adjusted, sched, seen_none, trade_prices=gap)
+    assert seen_none.prices == [1.0] and book.cost_price_fallbacks == 1
+    assert book.summary()["cost_price_fallbacks"] == 1
+
+
+def test_an_as_traded_close_is_carried_at_most_five_sessions():
+    cal = pd.bdate_range("2020-01-01", periods=10)
+    adjusted = pd.DataFrame({"A": 1.0}, index=cal)
+    traded = pd.DataFrame({"A": np.nan}, index=cal)
+    traded.iloc[0, 0] = 100.0
+    for k, want in ((5, 100.0), (6, 1.0)):
+        seen = ShareCountCost()
+        lb.simulate_book("t", adjusted, {cal[k]: {"A": 1.0}}, seen, trade_prices=traded)
+        assert seen.prices == [want]
 
 
 def test_tiered_cost_model_counts_real_shares_with_trade_prices():
@@ -370,6 +387,10 @@ def test_summary_covers_only_the_window_it_is_given():
     assert whole["fills"] == 2 and tail["fills"] == 0
     assert tail["days"] == 80
     assert tail["total_cost"] == 0.0 and whole["total_cost"] > 0
+    # the book held on the window's first day (the cal[100] fill) counts toward names held
+    assert tail["mean_names_held"] == 1.0
+    early = book.summary(cal[50])
+    assert early["mean_names_held"] == 1.0 and early["fills"] == 1
 
 
 def test_realized_vol_treats_a_near_constant_book_as_degenerate():

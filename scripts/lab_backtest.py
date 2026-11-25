@@ -198,7 +198,9 @@ def load_bars(
     ``match_end=False`` (the operator gave no ``--end``) reuses a cache made
     for the same symbols, start and variants whatever day it ended on, so a
     coverage run and the read made on a later day use the same bars; the
-    returned ``"end"`` is the cached one.
+    returned ``"end"`` is the cached one. Only a cache that was itself made
+    without ``--end`` is reused this way: one made for an explicit end date
+    (an old window, say) is kept for runs that ask for that date.
     """
     key = {"symbols": symbols, "start": start, "end": end,
            "variants": [RETURNS_VARIANT, UNIVERSE_VARIANT]}
@@ -206,7 +208,7 @@ def load_bars(
         payload = pd.read_pickle(cache)  # nosec B301 - the operator's own cache file, written by this script
         cached_key = payload.get("key") if isinstance(payload, dict) else None
         same = cached_key == key
-        if not same and not match_end and isinstance(cached_key, dict):
+        if not same and not match_end and isinstance(cached_key, dict) and payload.get("end_defaulted"):
             same = {k: v for k, v in cached_key.items() if k != "end"} == {k: v for k, v in key.items() if k != "end"}
         if same:
             logger.info("using cached bars from %s (ending %s)", cache, cached_key.get("end"))
@@ -227,7 +229,7 @@ def load_bars(
     }
     if cache is not None:
         Path(cache).parent.mkdir(parents=True, exist_ok=True)
-        pd.to_pickle({"key": key, "data": data}, cache)
+        pd.to_pickle({"key": key, "data": data, "end_defaulted": not match_end}, cache)
     return data
 
 
@@ -315,6 +317,7 @@ def gate_book(book: lab_books.BookResult, start: Optional[pd.Timestamp], study: 
         out["pbo_note"] = "not measurable: one configuration per arm, so the harness's PBO is 0 by construction"
         out["harness_pbo"] = summary.get("pbo")
         out["n_trials"] = 1
+        out["gate_basis"] = "DSR, Sharpe and max drawdown; PBO not measurable"
         return out
     except Exception as exc:  # noqa: BLE001 -- a gate failure is a result, not a crash
         logger.error("gate failed for %s: %s", name, exc, exc_info=True)
@@ -415,16 +418,25 @@ def summary_lines(report: Dict[str, Any]) -> List[str]:
     )
     u = report["universe"]
     lines.append(f"Universe: {u['rebalances']} rebalances, {u['short_rebalances']} short of {u['rule']['size']} (smallest {u['min_size']})")
+    lines.extend(_data_lines(report))
     for arm, g in (report.get("gate") or {}).items():
         if "error" in g:
             lines.append(f"Gate {arm}: did not run ({g['error']})")
         else:
             lines.append(
-                f"Gate {arm}: {'PASS' if g.get('deployable') else 'FAIL'} "
-                f"(Sharpe {_fmt(g.get('sharpe'), digits=2)}, PBO not measurable with one configuration, "
-                f"DSR {_fmt(g.get('dsr'))}, max DD {_fmt(g.get('max_drawdown'), pct=True)})"
+                f"Gate {arm}: {'PASS' if g.get('deployable') else 'FAIL'} on DSR, Sharpe and max drawdown "
+                f"(Sharpe {_fmt(g.get('sharpe'), digits=2)}, DSR {_fmt(g.get('dsr'))}, "
+                f"max DD {_fmt(g.get('max_drawdown'), pct=True)}; PBO not measurable with one configuration)"
             )
     return lines
+
+
+def _data_lines(report: Dict[str, Any]) -> List[str]:
+    """The bars' date range, so a read made from a cache says which days it saw."""
+    d = report.get("data") or {}
+    if not d.get("end"):
+        return []
+    return [f"Bars: {d.get('start')} to {d.get('end')}"]
 
 
 def _jsonable(obj: Any) -> Any:
