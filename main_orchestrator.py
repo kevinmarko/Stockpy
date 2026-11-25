@@ -1905,6 +1905,7 @@ async def _execute_broker_orders(
                 # A known regular session: the fill is tagged "regular" in its
                 # entry snapshot / exit context (the broker path is unchanged).
                 intent.session = "regular"
+            _pending_sent_bid: Optional[float] = None
             if ext_session is not None and intent.side == OrderSide.SELL:
                 # Extended exit / stop: a FRESH bid right before submission
                 # (the prefetched one may be minutes old) and the wider exit
@@ -1913,18 +1914,34 @@ async def _execute_broker_orders(
                 _lim, _bid, _why_x = await asyncio.to_thread(
                     _eqx.fresh_exit_limit, quote_book, _sym,
                     not_before=_eqx.session_not_before(datetime.now(timezone.utc), ext_session),
+                    # A stop judged on its stop-check bid: one forced refresh,
+                    # so the vendor's current print is read at submission.
+                    force_refresh=_sym in stop_check_hit,
                 )
+                _lvl = stop_check_levels.get(_sym)
+                if _lim is not None and _lvl is not None and _bid is not None and _bid > _lvl:
+                    # The stop triggered on an older stop-check bid, but the
+                    # fresh bid is back above the stop level: not a stop now.
+                    _lim, _why_x = None, "stop_not_confirmed"
+                    telemetry.info(
+                        "ATR stop %s (judged on a stop-check bid) not confirmed: the fresh bid "
+                        "%.4f is above the stop %.4f; held, re-checked next cycle.", _sym, _bid, _lvl,
+                    )
                 if _lim is None:
                     _why_x = _why_x or "ext_no_quote"
                     ext_skips[_why_x] = ext_skips.get(_why_x, 0) + 1
                     ext_exit_not_sent[_sym] = _why_x
-                    # Counted in the cycle's aggregated ext_skips line.
-                    telemetry.debug(
+                    # Counted in the cycle's aggregated ext_skips line; a stop
+                    # judged on its stop-check bid (no prefetched fill bid) is
+                    # surfaced at INFO: it triggered but could not be sent.
+                    (telemetry.info if _sym in stop_check_hit else telemetry.debug)(
                         "Exit %s not sent this %s-market cycle: no usable bid at submission (%s); "
                         "retried next cycle.", _sym, ext_session, _why_x,
                     )
                     return
                 intent.limit_price = _lim
+                if _sym not in ext_bid and _bid is not None:
+                    _pending_sent_bid = float(_bid)
             try:
                 result = await om.submit_order_with_idempotency(
                     intent, timestamp=now, risk_context=risk_ctx
@@ -1953,6 +1970,12 @@ async def _execute_broker_orders(
                     _rec(_sym, "skipped", _gate_reason_from_result(result),
                          sizing_source=_src, effective_weight=_w,
                          detail=(str(result.error_message)[:256] if result.error_message else None))
+            if _pending_sent_bid is not None and str(
+                getattr(result.status, "value", result.status)
+            ) in ("pending", "accepted", "partially_filled", "filled"):
+                # Only an exit the broker took: the shadow's arm A then prices
+                # the name at the bid main_pipeline actually sent on.
+                ext_exit_sent_bid[_sym] = _pending_sent_bid
             if ext_session is not None and intent.side == OrderSide.SELL:
                 try:
                     from execution.extended_quotes import EXT_NOT_MARKETABLE, ext_reject_reason
@@ -2388,6 +2411,19 @@ async def _execute_broker_orders(
         # Exits / stops not sent or not filled this cycle, by symbol (for the
         # shadow's arm A, via ``ext_quotes_out``).
         ext_exit_not_sent: Dict[str, str] = {}
+        # Held names whose exit / stop WAS sent with a fresh bid taken at
+        # submission although the cycle's prefetched bid was unusable (a stop
+        # judged on its stop-check bid): the shadow's arm A prices them off
+        # that submission bid, as main_pipeline did.
+        ext_exit_sent_bid: Dict[str, float] = {}
+        # Stops that triggered on a stop-check bid (no fill-usable bid at the
+        # prefetch): their not-sent line is INFO, every other exit's DEBUG.
+        stop_check_hit: set = set()
+        # Their stop levels: a fresh bid above it at submission means the stop
+        # is not confirmed (not sent).
+        stop_check_levels: Dict[str, float] = {}
+        # Held names judged on their stop-check bid -> that quote (summary).
+        stop_check_used: Dict[str, Any] = {}
         stop_rows: Dict[str, Any] = rows_by_symbol
         if ext_session is not None:
             from execution import extended_quotes as _eq
@@ -2451,8 +2487,11 @@ async def _execute_broker_orders(
                             _retry, deadline_seconds=_left, not_before=nb,
                             may_continue=_may_continue,
                         )
+                # Held names are priced for SELLs (exit spread cap); each also
+                # gets its stop-check bid (Price_Stop_Check, detection only).
                 rows_out, held_reasons = _eq.ext_price_rows(
                     rows_by_symbol, quote_book, held, not_before=nb, peek=True,
+                    exit=True, stop_check=True,
                 )
                 asks = {s: quote_book.peek(s, not_before=nb) for s in buys}
                 return rows_out, held_reasons, asks, _retried
@@ -2489,6 +2528,7 @@ async def _execute_broker_orders(
                     "bids": dict(ext_bid),
                     "reasons": {s: ext_bid_reason.get(s) for s in _held_syms},
                     "not_sent": ext_exit_not_sent,
+                    "sent_bids": ext_exit_sent_bid,
                 })
             telemetry.info(
                 "Extended-hours (%s) quotes: %d/%d held bids, %d/%d BUY-candidate asks usable "
@@ -2514,11 +2554,27 @@ async def _execute_broker_orders(
                     str(r.get("Symbol", "")).upper() for r in records
                     if str(r.get("Action Signal", "")).upper() in EXIT_SIGNALS
                 )
+                # Extended session: Price is the fill-usable bid. A held name
+                # without one is judged on its stop-check bid (an older or
+                # wider quote, still from this session): detection only. The
+                # stop is SENT only with a fresh fill-usable bid at submission
+                # (fresh_exit_limit), else logged not-sent and re-checked.
+                stop_eval_rows: Dict[str, Any] = stop_rows
+                if ext_session is not None:
+                    stop_eval_rows = {}
+                    for _s, _r in stop_rows.items():
+                        _fill_px = _finite_or_none((_r or {}).get("Price"))
+                        _chk_px = _finite_or_none((_r or {}).get("Price_Stop_Check"))
+                        if _fill_px is None and _chk_px is not None and _chk_px > 0:
+                            stop_eval_rows[_s] = {**_r, "Price": _chk_px}
+                            stop_check_used[_s] = (_r or {}).get("Stop_Check_Quote")
+                        else:
+                            stop_eval_rows[_s] = _r
                 atr_stops, stop_skips = _entry_rules.evaluate_atr_stops(
                     positions=own_pos,
-                    # Extended session: Price is the bid (NaN without one, so
-                    # that stop is not evaluated this cycle).
-                    rows_by_symbol=stop_rows,
+                    # NaN Price (no fill-usable or stop-check bid): that stop is
+                    # not evaluated this cycle.
+                    rows_by_symbol=stop_eval_rows,
                     entry_indicators_by_symbol=entry_indicators,
                     multiple=atr_multiple,
                     signal_exit_symbols=signal_exit_symbols,
@@ -2526,6 +2582,19 @@ async def _execute_broker_orders(
                 for _sym, _why in sorted(stop_skips.items()):
                     if _why != _entry_rules.STOP_SKIP_NOT_TRIGGERED:
                         telemetry.warning("ATR stop not evaluated for %s: %s", _sym, _why)
+                if stop_check_used:
+                    _hit = sorted(s_ for s_ in stop_check_used if s_ in atr_stops)
+                    stop_check_hit.update(_hit)
+                    for _h in _hit:
+                        _lv = _finite_or_none(getattr(atr_stops[_h], "stop_level", None))
+                        if _lv is not None:
+                            stop_check_levels[_h] = _lv
+                    telemetry.info(
+                        "Extended-hours (%s) ATR stops judged on a stop-check bid (no fill-usable "
+                        "bid): %d names, %d triggered %s; a triggered one is sent only with a fresh "
+                        "fill-usable bid at submission.",
+                        ext_session, len(stop_check_used), len(_hit), _hit,
+                    )
             except Exception as exc:  # noqa: BLE001 -- no stops this cycle, exits still run
                 telemetry.warning("ATR stop could not be evaluated (%s). No stops this cycle.", exc)
                 atr_stops = dict()
@@ -2859,6 +2928,8 @@ async def _execute_broker_orders(
                         stop_level=stop.stop_level,
                         price_at_decision=stop.price_at_decision,
                         macro_dto=macro_dto,
+                        # Audit: a stop judged on a stop-check bid says so.
+                        stop_check_quote=stop_check_used.get(symbol),
                     )
                     telemetry.info(
                         "ATR stop: %s price %.4f <= stop %.4f (entry %.4f - %.2f x ATR %.4f [%s]), closing.",
@@ -3414,7 +3485,11 @@ def _write_state_snapshot(
                     # so parity between the two writers is structural, not
                     # incidental (see tests/test_state_snapshot_parity.py).
                     "symbol_rating_consecutive_bad_cycles": _rating_consecutive_cycles(sym),
-                    "symbol_rating_excluded": _rating_is_excluded(sym, is_held=shares > 0),
+                    # NaN shares = the Robinhood snapshot was unknown this cycle:
+                    # pass is_held=None (unknown), never a fabricated "not held".
+                    "symbol_rating_excluded": _rating_is_excluded(
+                        sym, is_held=None if math.isnan(shares) else shares > 0,
+                    ),
                 })
                 if recs_by_symbol is not None:
                     _rec = recs_by_symbol.get(sym)

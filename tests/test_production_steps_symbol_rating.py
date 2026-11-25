@@ -139,11 +139,12 @@ class TestApplySymbolRatingColumns:
         assert df["Symbol_Rating_Consecutive_Bad_Cycles"].tolist() == [0.0]
         assert df["Symbol_Rating_Excluded"].tolist() == ["No"]
 
-    def test_nan_robinhood_shares_treated_as_not_held(self, rating_db):
-        """Reproduces the exact NaN edge case the vectorized rewrite had to
-        preserve: the original row-wise `float(x) or 0.0` guard makes
-        `float(NaN) > 0` False (NaN comparisons are always False in Python),
-        so a NaN share count must NOT be treated as "held"."""
+    def test_nan_robinhood_shares_is_unknown_holding_never_excluded(self, rating_db):
+        """NaN shares = the Robinhood snapshot was unknown this cycle. The
+        holding is unknown, so the diagnostic column must not claim the
+        symbol would be dropped (B5,
+        docs/known_issues/symbol_rating_unknown_holding_recorded_not_held_2026_11.md).
+        This test used to pin "Yes" (NaN read as "not held")."""
         for _ in range(5):
             rating_db.record_ratings([_event("AAPL", tier="BAD")])
 
@@ -152,7 +153,8 @@ class TestApplySymbolRatingColumns:
             df = _df([{"Symbol": "AAPL", "Robinhood Shares": float("nan")}])
             _apply_symbol_rating_columns(df)
 
-        assert df["Symbol_Rating_Excluded"].tolist() == ["Yes"]
+        assert df["Symbol_Rating_Consecutive_Bad_Cycles"].tolist() == [5.0]
+        assert df["Symbol_Rating_Excluded"].tolist() == ["No"]
 
     def test_missing_robinhood_shares_column_treated_as_not_held(self, rating_db):
         for _ in range(5):
