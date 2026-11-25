@@ -114,6 +114,7 @@ this module are more likely to be correct.
 | One model blows up (e.g. ARIMA on a sub-$1 symbol) | Since F2 the engine drops any model whose implied log-return exceeds 4·σ_GARCH·√h, or whose starting price is > 5% off the last close, before the blend; the others renormalize. See `docs/architecture/signal-engines.md` (forecasting_engine entry). |
 | `forecast_price` slightly above current price (0–1.5% upside) | +5 pts, not +10. The 1.5% threshold filters out noise in the ensemble blend. |
 | Very long-dated mean reversion in CNN-LSTM | CNN-LSTM sees 30-day horizon but its training data may include strong trend periods. If the LSTM learns "prices always go up" from a bull market training window, it will consistently predict positive drift. The `ForecastTracker` RMSE will penalise this systematic bias over time. |
+| Current price not reported (2026-11-25) | No usable price (NaN or 0; the vectorized path also excludes a negative one, as before) → 0 pts, now disclosed as `NO_USABLE_PRICE_EXPLANATION` ("0pts: Forecast not compared (current price not reported)") on both scoring paths. An absent `current_price`/`forecast_price` column now defaults to NaN in `compute_vectorized` (was a fabricated 0.0; score-identical, the row is excluded either way). `is_missing_input` reads it (and `NO_USABLE_FORECAST_EXPLANATION`) so the 0.0 never enters the IC panel or the module sleeves ([`ic_panel_placeholder_scores_2026_11.md`](../known_issues/ic_panel_placeholder_scores_2026_11.md)). |
 
 ---
 

@@ -401,3 +401,59 @@ def test_points_module_absent_columns_are_placeholders(name):
     outs = _vec(name, df)
     assert all(o.score == 0.0 for o in outs.values())
     assert all(m.is_missing_input(t, o) for t, o in outs.items())
+
+
+# ---------------------------------------------------------------------------
+# graham_value / forecast_alignment with no usable current price (follow-up)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("name,missing,real", [
+    # positive Graham number, NaN price: neither comparison can fire
+    ("graham_value", {"current_price": _NAN, "graham_number": 50.0},
+     {"current_price": 40.0, "graham_number": 50.0}),
+    ("forecast_alignment", {"current_price": _NAN, "forecast_price": 12.0},
+     {"current_price": 10.0, "forecast_price": 12.0}),
+    ("forecast_alignment", {"current_price": 0.0, "forecast_price": 12.0}, None),
+])
+def test_no_usable_price_is_placeholder_both_paths(name, missing, real):
+    m = _mod(name)
+    rows = {"MISS": missing}
+    if real is not None:
+        rows["REAL"] = real
+    df = pd.DataFrame.from_dict(rows, orient="index")
+    vec = _vec(name, df)
+    for ticker, cols in rows.items():
+        scalar = m.compute(pd.Series(cols), _ctx(fundamentals=SimpleNamespace(
+            graham_number=cols.get("graham_number"))))
+        assert scalar.score == vec[ticker].score, (name, ticker)
+        if ticker == "MISS":
+            # The placeholder text is the same on both paths. (A REAL row's
+            # text may differ in number formatting, e.g. graham's "$50.0" vs
+            # "$50.00": pre-existing, not what this test checks.)
+            assert scalar.explanation == vec[ticker].explanation, (name, ticker)
+        assert m.is_missing_input(ticker, vec[ticker]) is (ticker == "MISS"), (name, ticker)
+        assert m.is_missing_input(ticker, scalar) is (ticker == "MISS"), (name, ticker)
+    assert vec["MISS"].score == 0.0
+
+
+def test_forecast_alignment_absent_price_columns_are_placeholders():
+    """Both columns absent: every row is a placeholder (the vectorized path
+    used to read them as a fabricated 0.0, which was silently excluded)."""
+    m = _mod("forecast_alignment")
+    outs = _vec("forecast_alignment", pd.DataFrame({"x": [1, 2]}, index=["A", "B"]))
+    assert all(o.score == 0.0 for o in outs.values())
+    assert all(m.is_missing_input(t, o) for t, o in outs.items())
+
+
+def test_graham_nan_price_with_no_or_nonpositive_graham_keeps_existing_marker():
+    """Price missing doesn't hide the existing branches: no Graham number stays
+    UNAVAILABLE (placeholder), a measured non-positive one stays -5 (real)."""
+    from signals.graham_value import UNAVAILABLE_EXPLANATION
+
+    m = _mod("graham_value")
+    df = pd.DataFrame({"current_price": [_NAN, _NAN], "graham_number": [_NAN, 0.0]},
+                      index=["NOGR", "ZERO"])
+    outs = _vec("graham_value", df)
+    assert outs["NOGR"].explanation == UNAVAILABLE_EXPLANATION
+    assert m.is_missing_input("NOGR", outs["NOGR"]) is True
+    assert outs["ZERO"].score == pytest.approx(-5.0 / 15.0)
+    assert m.is_missing_input("ZERO", outs["ZERO"]) is False
