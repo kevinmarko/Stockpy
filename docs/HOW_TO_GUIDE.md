@@ -1747,6 +1747,9 @@ Set `ROBINHOOD_EXECUTION_MODE` in `.env`. Roll out strictly `off → review → 
 
 `ROBINHOOD_MAX_NOTIONAL_PER_ORDER` is a hard per-order dollar ceiling; `live`
 requires it `> 0` or `preflight_check.py` fails.
+`ROBINHOOD_MIN_NOTIONAL_PER_ORDER` (default `0` = off) is an optional floor: a BUY the risk
+sizing put below it is rounded up to it, but never above the cap and never for a BUY sized at
+`0`. A rounded-up intent says so (`min_notional_applied`, with the original `sized_notional`).
 
 ### Running it
 

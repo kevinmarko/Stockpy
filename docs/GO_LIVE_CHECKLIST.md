@@ -39,6 +39,7 @@
 
 - [ ] Staged rollout followed in order — `off → review → live` — not jumped straight to `live`. See `docs/RUNBOOK.md`'s **Robinhood Execution Bridge (Tier 8) — paper-first rollout** section for the full staged-rollout walkthrough.
 - [ ] `ROBINHOOD_MAX_NOTIONAL_PER_ORDER` set to a positive per-order dollar ceiling (see the Security bullet above; `check_robinhood_execution_mode` in `scripts/preflight_check.py` enforces this).
+- [ ] Optional: `ROBINHOOD_MIN_NOTIONAL_PER_ORDER` (default `0` = off) — rounds a sized BUY up to this many dollars, never above the cap. Operator's intended go-live values (2026-11-25, ~$35K account): cap `500`, min `100`, so real buys land in $100–$500. Keep the cap at `50` and the floor off until the tests and studies are finished.
 - [ ] Dedicated, separately-funded Robinhood **Agentic** account opened and confirmed — the `robinhood-execution` skill refuses to operate against the main account.
 - [ ] Kill switch (`python -m execution.kill_switch --status`) verified clear before the first live run.
 - [ ] *(manual)* Operator has walked the full day-to-day procedure at least once in `review` mode: `docs/RUNBOOK.md`'s **Robinhood Live Execution Procedure** section.
