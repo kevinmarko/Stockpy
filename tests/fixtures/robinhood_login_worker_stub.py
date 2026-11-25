@@ -31,6 +31,9 @@ full parent environment):
                           sleep STUB_DELAY_SECONDS (default 1.0), then a
                           successful 'result'. Used by the single-flight
                           tests to join a still-running job.
+  exit_silently         -- exit 1 at once without reading --creds-fd or
+                          writing a single event: a worker that died at
+                          startup (import error, killed).
   echo_creds            -- read the one JSON credentials line off
                           --creds-fd and write it VERBATIM to the file at
                           the STUB_ECHO_PATH environment variable (a
@@ -71,6 +74,9 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     behavior = os.environ.get("STUB_LOGIN_BEHAVIOR", "success")
+
+    if behavior == "exit_silently":
+        return 1
 
     if behavior == "hang_no_started":
         # Deliberately never touches --events-fd -- the parent's
