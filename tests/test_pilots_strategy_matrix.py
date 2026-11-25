@@ -11,8 +11,8 @@ the real ``signals.aggregator`` originals (tests are NOT AST-guarded, so importi
 ``signals`` here is fine); per-module ``version_hash``/``last_modified`` (backlog
 item #13a's inline sha256+mtime fingerprint, deliberately independent of
 ``shared.strategy_registry``); and a dependency-light ALLOWLIST guard over
-``pilots/strategy_matrix.py``, ``pilots/options.py``, and
-``pilots/strategy_health.py`` (each promises a narrow, specific import surface —
+every ``pilots/*.py`` module except ``_DEPENDENCY_LIGHT_EXEMPT`` (each promises a
+narrow, specific import surface —
 see the guard test's own docstring for why ``import signals`` on the API import
 path is the trap the guard exists for).
 """
@@ -431,8 +431,8 @@ _ALL_PILOTS_MODULES = sorted(
 
 @pytest.mark.parametrize("module_name", _ALL_PILOTS_MODULES)
 def test_pilots_read_helpers_stay_dependency_light(module_name):
-    """api/pilots_api.py imports pilots.strategy_matrix, pilots.options, and
-    pilots.strategy_health. The AST guard on pilots_api.py walks THAT file
+    """api/pilots_api.py imports pilots read helpers (``pilots.portfolio``,
+    ``pilots.paper_broker``, ``pilots.settings_meta``, ...). The AST guard on pilots_api.py walks THAT file
     only, first-segment-only and NON-transitively — so ``import signals`` here
     would pass the guard while pulling ~700 modules and every signal module's
     own future imports onto the API import path (the trap the guard's
