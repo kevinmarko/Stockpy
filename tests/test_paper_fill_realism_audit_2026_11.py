@@ -131,3 +131,43 @@ class TestShortProceedsReserved:
         _submit(broker, _intent(qty=10.0, client_order_id="l1"), 100.0)
         acct = broker.store.get_account()
         assert acct.buying_power == pytest.approx(acct.cash)
+
+
+# ---------------------------------------------------------------------------
+# F2
+# ---------------------------------------------------------------------------
+class TestFilledRetryReturnsStoredFill:
+    def test_retry_after_the_quote_moved_returns_the_original_fill(self):
+        broker = _broker()
+        first = _submit(broker, _intent(client_order_id="dup1"), 100.0)
+        assert first.status == OrderStatus.FILLED and first.filled_avg_price == 100.0
+        cash_after_first = broker.store.get_account().cash
+        # Before the fix: FILLED @ 105.0 (a price the ledger never had).
+        retry = _submit(broker, _intent(client_order_id="dup1"), 105.0)
+        assert retry.status == OrderStatus.FILLED
+        assert retry.filled_avg_price == 100.0
+        assert retry.filled_qty == 100.0
+        assert broker.store.get_account().cash == pytest.approx(cash_after_first)
+
+    def test_retry_emits_no_second_fill_event(self):
+        broker = _broker()
+        _submit(broker, _intent(client_order_id="dup2"), 100.0)
+        _submit(broker, _intent(client_order_id="dup2"), 105.0)
+        assert broker.stream_queue.qsize() == 1  # was 2
+
+    def test_retry_with_a_stale_quote_is_not_reported_rejected(self, monkeypatch):
+        broker = _broker()
+        _submit(broker, _intent(client_order_id="dup3"), 100.0)
+        monkeypatch.setattr("settings.settings.PAPER_FILL_MAX_QUOTE_AGE_SECONDS", 900.0, raising=False)
+        stale = [{"symbol": "X", "price": 106.0, "marketCap": 2e12, "timestamp": 1}]
+        with patch("data.fmp_client.quote", return_value=stale) as q:
+            retry = asyncio.run(broker.submit_order(_intent(client_order_id="dup3")))
+        # Before the fix: REJECTED "Stale quote" for an order that is FILLED.
+        assert retry.status == OrderStatus.FILLED and retry.filled_avg_price == 100.0
+        q.assert_not_called()
+
+    def test_a_rejected_id_is_still_retried(self):
+        broker = _broker(cash=1_000.0)
+        assert _submit(broker, _intent(client_order_id="r1"), 100.0).status == OrderStatus.REJECTED
+        broker.store.reset_account(100_000.0)
+        assert _submit(broker, _intent(client_order_id="r1"), 100.0).status == OrderStatus.FILLED

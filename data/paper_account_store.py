@@ -2816,6 +2816,37 @@ class PaperAccountStore:
                 ))
         return results
 
+    def get_filled_order(self, client_order_id: str) -> Optional[OrderResult]:
+        """The stored FILLED ``OrderResult`` for ``client_order_id``, or None.
+
+        None when the id is empty, unknown, not FILLED, or the table does not
+        exist yet. ``FMPPaperBroker.submit_order`` uses it so a resubmitted
+        FILLED id returns the fill the ledger booked (price, qty, time) instead
+        of a fresh quote (docs/known_issues/paper_filled_retry_repriced_2026_11.md).
+        """
+        if not client_order_id:
+            return None
+        if self._readonly:
+            try:
+                if not inspect(self.engine).has_table("paper_orders"):
+                    return None
+            except Exception:
+                return None
+        with session_scope(self.Session) as session:
+            po = session.query(PaperOrder).filter_by(client_order_id=client_order_id).first()
+            if po is None or str(getattr(po.status, "value", po.status)) != OrderStatus.FILLED.value:
+                return None
+            ts = po.timestamp.replace(tzinfo=timezone.utc) if po.timestamp is not None else None
+            return OrderResult(
+                client_order_id=po.client_order_id,
+                broker_order_id=po.broker_order_id,
+                status=OrderStatus.FILLED,
+                filled_qty=po.filled_qty,
+                filled_avg_price=po.filled_avg_price,
+                submitted_at=ts,
+                filled_at=ts,
+            )
+
     def get_full_orders(self, status: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
         if self._readonly:
             try:

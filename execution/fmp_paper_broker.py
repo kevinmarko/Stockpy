@@ -178,6 +178,27 @@ class FMPPaperBroker(BrokerBase):
                 submitted_at=datetime.now(timezone.utc),
             )
 
+        # 1b. Idempotency: a client_order_id the ledger already FILLED returns
+        # that stored fill -- its own price, qty and time -- with no quote
+        # fetch, no cost calculation and no second stream event. The store's
+        # apply_fill is a no-op for it anyway; before this the broker priced
+        # the retry off a NEW quote (or rejected it on a stale one) and
+        # reported that as the fill
+        # (docs/known_issues/paper_filled_retry_repriced_2026_11.md). Only for
+        # a real id: the "unknown" placeholder is shared by id-less intents.
+        if intent.client_order_id:
+            try:
+                stored = await asyncio.to_thread(self.store.get_filled_order, client_order_id)
+            except Exception as exc:  # noqa: BLE001 - fall through; apply_fill still dedups
+                logger.warning(f"FMPPaperBroker: filled-order lookup for {client_order_id} failed: {exc}")
+                stored = None
+            if stored is not None:
+                logger.info(
+                    "FMPPaperBroker: %s already FILLED (%s x %s @ %s); returning the stored fill.",
+                    client_order_id, intent.symbol, stored.filled_qty, stored.filled_avg_price,
+                )
+                return stored
+
         # 2. Check quantity. `not (finite and > 0)`: a NaN qty is False for
         # `qty <= 0` too, and used to slip through to the fill.
         try:
