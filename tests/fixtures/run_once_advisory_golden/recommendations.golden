@@ -3,6 +3,8 @@
     "action": "HOLD",
     "conviction": 0.55,
     "key_indicators": {
+      "advisory_size_pre_regime": NaN,
+      "advisory_sizing_unmeasured": 0.0,
       "aroon_osc": 60.0,
       "atr": 2.423877,
       "covar_proxy": 0.103,
@@ -47,6 +49,8 @@
     "action": "SELL",
     "conviction": 0.65,
     "key_indicators": {
+      "advisory_size_pre_regime": NaN,
+      "advisory_sizing_unmeasured": 0.0,
       "aroon_osc": -48.0,
       "atr": 0.230968,
       "covar_proxy": 0.103,
@@ -91,6 +95,8 @@
     "action": "HOLD",
     "conviction": 0.55,
     "key_indicators": {
+      "advisory_size_pre_regime": NaN,
+      "advisory_sizing_unmeasured": 0.0,
       "aroon_osc": -40.0,
       "atr": 2.131718,
       "covar_proxy": 0.103,
@@ -135,6 +141,8 @@
     "action": "SELL",
     "conviction": 0.8,
     "key_indicators": {
+      "advisory_size_pre_regime": NaN,
+      "advisory_sizing_unmeasured": 0.0,
       "aroon_osc": -72.0,
       "atr": 0.689733,
       "covar_proxy": 0.103,
@@ -179,6 +187,8 @@
     "action": "BUY",
     "conviction": 0.7,
     "key_indicators": {
+      "advisory_size_pre_regime": 0.006667,
+      "advisory_sizing_unmeasured": 0.0,
       "aroon_osc": 60.0,
       "atr": 5.273216,
       "covar_proxy": 0.103,
@@ -216,13 +226,15 @@
     },
     "rationale": "MSFT: Accumulate a new position. The multi-signal composite score is 58/100 (moderately bullish; regime: RISK ON); the 30-day blended forecast implies 0.0% upside (target $321.53 vs current $321.53); existing position shows a 7.0% unrealised gain on a dividend-adjusted cost basis ($40 cumulative dividends received). (Raw strategy signal: BUY.)",
     "suggested_exit_pct": 0.0,
-    "suggested_position_pct": 0.05,
+    "suggested_position_pct": 0.0048,
     "symbol": "MSFT"
   },
   {
     "action": "BUY",
     "conviction": 0.85,
     "key_indicators": {
+      "advisory_size_pre_regime": 0.006667,
+      "advisory_sizing_unmeasured": 0.0,
       "aroon_osc": -48.0,
       "atr": 7.807681,
       "covar_proxy": 0.103,
@@ -260,13 +272,15 @@
     },
     "rationale": "NVDA: Accumulate a new position. The multi-signal composite score is 75/100 (strongly bullish; regime: RISK ON); the 30-day blended forecast implies 8.0% upside (target $360.28 vs current $333.59); Aroon oscillator (-48) indicates a choppy/neutral trend. (Raw strategy signal: BUY.)",
     "suggested_exit_pct": 0.0,
-    "suggested_position_pct": 0.05,
+    "suggested_position_pct": 0.0048,
     "symbol": "NVDA"
   },
   {
     "action": "BUY",
     "conviction": 0.85,
     "key_indicators": {
+      "advisory_size_pre_regime": 0.006667,
+      "advisory_sizing_unmeasured": 0.0,
       "aroon_osc": 100.0,
       "atr": 3.449878,
       "covar_proxy": 0.103,
@@ -304,7 +318,7 @@
     },
     "rationale": "XOM: Accumulate a new position. The multi-signal composite score is 100/100 (strongly bullish; regime: RISK ON); the 30-day blended forecast implies 5.0% upside (target $212.46 vs current $202.34); Aroon oscillator (100) indicates a strong uptrend. (Raw strategy signal: STRONG BUY.)",
     "suggested_exit_pct": 0.0,
-    "suggested_position_pct": 0.05,
+    "suggested_position_pct": 0.0048,
     "symbol": "XOM"
   }
 ]

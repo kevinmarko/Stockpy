@@ -518,8 +518,9 @@ below comes from a defect found on 2026-11-22.
 - **Position sizing** has one source of truth: `StrategyEngine._calculate_kelly_sizing` →
   `sizing/kelly.py`/`sizing/vol_target.py`, composed with the regime multiplier and meta-label
   composite by `sizing/position_sizer.py::size_position()`, then clamped by `MAX_POSITION_WEIGHT` and
-  the cycle-wide `MAX_PORTFOLIO_GROSS` cap. The advisory path (`engine/advisory.py`) keeps its own,
-  tighter per-position cap. Production Kelly (StrategyEngine's aggregate path and the advisory
+  the cycle-wide `MAX_PORTFOLIO_GROSS` cap. The advisory path (`engine/advisory.py`, which sizes the real-money
+  Robinhood queue) composes its pre-regime weight through the same `size_position()` with StrategyEngine's
+  regime multiplier and meta-label composite (unmeasured → 0) and keeps its own, tighter 5% per-position cap. Production Kelly (StrategyEngine's aggregate path and the advisory
   path, both via `sizing/kelly.py::aggregate_kelly_lower_bound`) reads only allowlisted model
   trades (`execution/model_trade_policy.py`) entered on or after `KELLY_SAMPLE_START_DATE` from the
   `transactions_store` `trades` ledger and sizes from a bootstrap lower bound; manual and broker
