@@ -22,6 +22,7 @@ from pandera.typing import Series, DateTime
 
 # Core project imports
 from data_engine import (
+    FRED_MAX_OBSERVATION_AGE_DAYS,
     DataEngine,
     _observation_date,
     fred_latest_observation,
@@ -339,6 +340,66 @@ def drop_partial_session_row(
     return features.iloc[:-1], True
 
 
+def _last_valid_date(series: Optional[pd.Series]) -> Optional[str]:
+    """ISO date of a series' last non-NaN value, or None (log detail only)."""
+    try:
+        if series is None:
+            return None
+        idx = series.last_valid_index()
+        return None if idx is None else pd.Timestamp(idx).date().isoformat()
+    except Exception:  # noqa: BLE001 -- log detail only
+        return None
+
+
+def hmm_macro_history_staleness(
+    features: pd.DataFrame,
+    macro_series_ids: List[str],
+    now_utc: datetime.datetime,
+) -> Tuple[bool, Dict[str, Any]]:
+    """Is the HMM's latest feature row too old to be read as today's regime?
+
+    ``build_feature_matrix`` joins SPY with the FRED macro series and drops
+    any row missing a feature, so when the macro history stops (a FRED
+    outage, a stale ``HistoricalStore``) the "latest" row is just the last
+    date that has every feature, and the fit reads out a regime for that old
+    date as if it were current (``docs/known_issues/hmm_regime_stale_macro_history_2026_11.md``).
+
+    The bound is the snapshot path's own: the largest
+    ``data_engine.FRED_MAX_OBSERVATION_AGE_DAYS`` entry among
+    ``macro_series_ids`` (series without an entry, e.g. T10YIE/BAA10Y, add
+    no bound). The age is calendar days from the last row's date to today's
+    ET session date (``shared.market_hours.et_session_date``), compared the
+    way ``data_engine.fred_observation_is_stale`` compares (``age > bound``),
+    so a weekend or a holiday after a current session never trips it.
+    Fail closed: an empty frame or an undatable last row counts as stale.
+
+    Returns ``(stale, detail)``; ``detail`` holds ``features_as_of``,
+    ``features_age_days``, ``max_age_days``, ``today_et`` and
+    ``bound_series`` for the log and the calibration sidecar.
+    """
+    bounded = [s for s in macro_series_ids if s in FRED_MAX_OBSERVATION_AGE_DAYS]
+    max_age = max((int(FRED_MAX_OBSERVATION_AGE_DAYS[s]) for s in bounded), default=None)
+    detail: Dict[str, Any] = {
+        "features_as_of": None, "features_age_days": None,
+        "max_age_days": max_age, "today_et": None, "bound_series": bounded,
+    }
+    if max_age is None:
+        return False, detail
+    try:
+        from shared.market_hours import et_session_date
+
+        today_et = et_session_date(now_utc)
+        detail["today_et"] = today_et.isoformat()
+        last_day = pd.Timestamp(features.index[-1]).date()
+        detail["features_as_of"] = last_day.isoformat()
+        age = (today_et - last_day).days
+        detail["features_age_days"] = int(age)
+    except Exception as exc:  # noqa: BLE001 -- undatable: cannot show it is current
+        logger.warning("HMM regime: could not date the last feature row (%s); treating it as stale.", exc)
+        return True, detail
+    return age > max_age, detail
+
+
 def _json_safe(value: Any) -> Any:
     """NaN/inf -> None, numpy scalars -> Python, recursively (sidecar JSON)."""
     if isinstance(value, dict):
@@ -406,7 +467,11 @@ class MacroEngine:
         - spy_price_df is unavailable/empty,
         - DataEngine.fetch_macro_history() returns no usable VIX/yield-curve
           history (e.g. FRED unavailable),
-        - the aligned feature matrix has fewer than HMM_MIN_FIT_ROWS rows, or
+        - the aligned feature matrix has fewer than HMM_MIN_FIT_ROWS rows,
+        - the matrix's last row (the last date with every feature) is older
+          than the FRED snapshot bound for the macro series it uses
+          (``hmm_macro_history_staleness``, reason ``macro_history_stale``:
+          a stopped macro history is never read out as today's regime), or
         - the HMM fit/predict raises (logged, not propagated -- a statistical
           second opinion failing must never crash the primary rules-based
           pipeline).
@@ -547,6 +612,32 @@ class MacroEngine:
                     "(< %d required); skipping.", len(fit_features), self.HMM_MIN_FIT_ROWS,
                 )
                 return _unavailable("insufficient_feature_rows_after_partial_drop")
+
+        # Age bound on the macro inputs (both paths). The last row of the
+        # frame the fit reads is the last date with EVERY feature, so a macro
+        # history that stopped weeks ago would otherwise be read out as
+        # today's regime. Checked on ``fit_features`` (after the calibrated
+        # path's partial-row drop) because that is the frame the fit, the raw
+        # read-out and every ensemble member's reading end on.
+        _hmm_macro_ids = ["VIXCLS", "T10Y2Y"]
+        if "credit_spread" in fit_features.columns:
+            _hmm_macro_ids.append(_s.HMM_CREDIT_SPREAD_SERIES)
+        if "inflation_expectation" in fit_features.columns:
+            _hmm_macro_ids.append("T10YIE")
+        stale, stale_detail = hmm_macro_history_staleness(fit_features, _hmm_macro_ids, _utc_now())
+        if stale:
+            logger.warning(
+                "HMM regime: latest aligned feature row is %s, %s calendar days before the ET "
+                "session %s (bound %s days, the FRED snapshot bound for %s); the macro history "
+                "has stopped, so hmm_risk_on_probability=None (macro_history_stale). "
+                "SPY last bar %s, VIXCLS last %s, T10Y2Y last %s.",
+                stale_detail["features_as_of"], stale_detail["features_age_days"],
+                stale_detail["today_et"], stale_detail["max_age_days"], stale_detail["bound_series"],
+                _last_valid_date(spy_price_df.get("Close")),
+                _last_valid_date(macro_history.get("VIXCLS")),
+                _last_valid_date(macro_history.get("T10Y2Y")),
+            )
+            return _unavailable("macro_history_stale", detail=stale_detail)
 
         try:
             # Synthetic cycle: fit a throwaway copy. The copy starts from the
@@ -705,21 +796,27 @@ class MacroEngine:
                         if m.get("excluded_reason")}))
         return combined
 
-    def _calibration_unavailable(self, reason: str, *, persist: bool) -> None:
+    def _calibration_unavailable(
+        self, reason: str, *, persist: bool, detail: Optional[Dict[str, Any]] = None,
+    ) -> None:
         """Early-return helper for compute_hmm_risk_on_probability: returns None
         and, only when HMM_REGIME_CALIBRATION_ENABLED and ``persist``, writes an
-        "unavailable" sidecar record so the file is never silently stale."""
+        "unavailable" sidecar record so the file is never silently stale.
+        ``detail`` (e.g. the stale-macro as-of date and age) is added to it."""
         from settings import settings as _s
 
         if _s.HMM_REGIME_CALIBRATION_ENABLED and persist:
-            self._write_calibration_sidecar({
+            record: Dict[str, Any] = {
                 "status": "unavailable",
                 "reason": reason,
                 "raw_risk_on_probability": None,
                 "risk_on_probability": None,
                 "regime_state_label": None,
                 "calibration": None,
-            })
+            }
+            if detail:
+                record["detail"] = dict(detail)
+            self._write_calibration_sidecar(record)
         return None
 
     @staticmethod
