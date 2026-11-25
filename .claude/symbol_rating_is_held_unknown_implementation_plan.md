@@ -25,6 +25,12 @@ NaN `Robinhood Shares` (snapshot unknown) → `_record_symbol_ratings` stores `i
 (auto-drop default was stale: says False, is True; add the unknown-holding rule); `docs/architecture/testing.md`;
 findings P6 and backlog B5 marked done. CLAUDE.md: no rule changed.
 
+4. (Added mid-session at the operator's request, same PR) `main_orchestrator.py` state-snapshot
+   `symbol_rating_excluded`: `reporting/state_snapshot.py::_rating_is_excluded` takes `is_held=None` = unknown → False;
+   the writer passes None for NaN shares. Regression test in `tests/test_state_snapshot_parity.py`.
+5. (Found by the quick gate, unrelated) `webapp/src/screens/RuleTests.test.tsx`: two S3 re-base tests asserted
+   detail-derived text synchronously after `findBy` and raced the detail re-render under load. Test-only `waitFor`
+   fix in its own commit.
+
 ## Out of scope
-`main_orchestrator.py` state-snapshot `symbol_rating_excluded` (same NaN reading; parity-tested diagnostic field) →
-follow-up. No setting/default change; no order path.
+No setting/default change; no order path.

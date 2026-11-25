@@ -28,14 +28,18 @@ def _rating_consecutive_cycles(symbol: str) -> Optional[int]:
         return None
 
 
-def _rating_is_excluded(symbol: str, *, is_held: bool) -> bool:
+def _rating_is_excluded(symbol: str, *, is_held: Optional[bool]) -> bool:
     """Diagnostic-only: would this symbol currently be dropped by
     ``settings.SYMBOL_RATING_AUTO_DROP_ENABLED`` (regardless of whether that
     flag is actually on)? A held symbol is never excluded (see
     ``rating/symbol_rating.py::should_exclude``'s non-negotiable invariant).
+    ``is_held=None`` means the holding is UNKNOWN (the Robinhood snapshot
+    failed this cycle): never excluded either, the same fail-open rule as
+    ``SymbolRatingStore.get_excluded_symbols``
+    (docs/known_issues/symbol_rating_unknown_holding_recorded_not_held_2026_11.md).
     Degrades to ``False`` when rating history is unavailable/unknown --
     never fabricates an exclusion."""
-    if is_held:
+    if is_held is None or is_held:
         return False
     cycles = _rating_consecutive_cycles(symbol)
     if cycles is None:

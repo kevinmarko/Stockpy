@@ -3414,7 +3414,11 @@ def _write_state_snapshot(
                     # so parity between the two writers is structural, not
                     # incidental (see tests/test_state_snapshot_parity.py).
                     "symbol_rating_consecutive_bad_cycles": _rating_consecutive_cycles(sym),
-                    "symbol_rating_excluded": _rating_is_excluded(sym, is_held=shares > 0),
+                    # NaN shares = the Robinhood snapshot was unknown this cycle:
+                    # pass is_held=None (unknown), never a fabricated "not held".
+                    "symbol_rating_excluded": _rating_is_excluded(
+                        sym, is_held=None if math.isnan(shares) else shares > 0,
+                    ),
                 })
                 if recs_by_symbol is not None:
                     _rec = recs_by_symbol.get(sym)

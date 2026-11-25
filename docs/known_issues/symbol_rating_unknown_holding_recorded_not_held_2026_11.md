@@ -66,8 +66,15 @@ operator chose an additive column, following the repo's existing migration patte
 (previously `test_nan_robinhood_shares_treated_as_not_held`) used to pin "Yes" for NaN shares. That test was written
 to keep a vectorizing refactor bit-identical, not to endorse the semantics. It now expects "No".
 
-## Related, not fixed
+## State snapshot (fixed in the same PR)
 
-`main_orchestrator.py` builds the state snapshot's `symbol_rating_excluded` with
-`_rating_is_excluded(sym, is_held=shares > 0)`, where NaN shares also read as "not held". That field is diagnostic
-only, and it has writer-parity tests (`tests/test_state_snapshot_parity.py`), so it is left for a separate change.
+`main_orchestrator.py` built the state snapshot's `symbol_rating_excluded` with
+`_rating_is_excluded(sym, is_held=shares > 0)`, so NaN shares also read as "not held" and the field could report
+`true`. `reporting/state_snapshot.py::_rating_is_excluded` now accepts `is_held=None` (unknown), which returns
+`False`, and the writer passes `None` for NaN shares. `holdings` was already correct: `NaN > 0` is False, so an
+unknown holding is not listed as held, which would be a fabrication in the other direction.
+
+Regression test: `tests/test_state_snapshot_parity.py::TestRatingExcludedUnknownHolding` drives the real writer
+(`main_orchestrator._write_state_snapshot`) against a seeded rating DB. Before the fix it fails with
+`assert True is False`; after, the unknown symbol reports `false` and a measured not-held symbol with the same
+streak still reports `true`.
