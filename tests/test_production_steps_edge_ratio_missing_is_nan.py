@@ -37,12 +37,6 @@ import pipeline.production_steps as ps
 from dto_models import MacroEconomicDTO
 from pipeline.context import RunContext
 
-from tests._offline_network_guard import block_external_network  # noqa: F401  (fixture)
-
-# Hermetic: this module reaches SEC EDGAR / Yahoo / Wikipedia only by accident (see
-# tests/_offline_network_guard.py); fail those calls like a blocked network does.
-pytestmark = pytest.mark.usefixtures("block_external_network")
-
 _DECISION_COLS = [
     "Action Signal", "Advice", "Actionable Advice Signal", "Kelly Target", "Score",
     "Sizing_Was_Capped", "Sizing_Binding_Constraint", "Meta_Label_Composite",

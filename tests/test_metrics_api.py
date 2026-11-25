@@ -23,12 +23,6 @@ from settings import settings
 import api.metrics_api as metrics_api
 from data.market_data import MarketDataError
 
-from tests._offline_network_guard import block_external_network  # noqa: F401  (fixture)
-
-# Hermetic: these tests reach Yahoo quotes/bars by accident (see
-# tests/_offline_network_guard.py); fail those calls like a blocked network does.
-pytestmark = pytest.mark.usefixtures("block_external_network")
-
 # Starlette's TestClient defaults request.client.host to the literal
 # string "testclient" -- NOT loopback -- which would trip
 # api.auth.require_read_token's new fail-closed-when-non-loopback branch

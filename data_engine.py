@@ -16,7 +16,6 @@ import socket
 import threading
 import pandas as pd
 import numpy as np
-import yfinance as yf
 from fredapi import Fred
 from datetime import datetime, timedelta, timezone
 import logging
@@ -1038,6 +1037,7 @@ class DataEngine(IDataProvider):
         """
         Fetches yfinance option chain or expirations list.
         """
+        import yfinance as yf  # lazy: ~150 ms, and this is the only direct yfinance use here
         try:
             t = yf.Ticker(ticker)
             if expiration is None:

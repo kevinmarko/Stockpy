@@ -30,12 +30,6 @@ import pytest
 from validation.harness import ValidationReport
 from validation.thresholds import MIN_UNIVERSE_COVERAGE_PCT
 
-from tests._offline_network_guard import block_external_network  # noqa: F401  (fixture)
-
-# Hermetic: the validation harness fetches the SPY benchmark from Yahoo by accident
-# (see tests/_offline_network_guard.py); fail that like a blocked network does.
-pytestmark = pytest.mark.usefixtures("block_external_network")
-
 
 def _dummy_report(**overrides) -> ValidationReport:
     """Construct a ValidationReport with the minimum required positional args,

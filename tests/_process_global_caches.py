@@ -146,6 +146,12 @@ _CONFTEST = (
     "`_reset_network_source_caches_in_tests`, `_isolate_daemon_control_api_in_tests` and the per-store `_isolate_*` fixtures)"
 )
 _HANDLE = "stateless handle, counter or job registry: no later test reads a value derived from test input"
+_KEYED_BY_PATCHABLE_SOURCE = (
+    "keyed by the identity of the function it calls (`scripts.refresh_validations._roster_source_key` is "
+    "`universe_engine.get_sp500_constituents` itself), so a test that patches the scrape gets its own entry and "
+    "neither reads nor leaves the real roster's; the real entry survives the patch and later tests reuse it "
+    "instead of re-scraping (`tests/test_refresh_validations.py::TestLazyUniverse`)"
+)
 _MEASURED = (
     "ended every test of the 2026-11-23 offline run (16,955 tests, probe at teardown) "
     "in its never-populated state, so no test leaves it filled today"
@@ -217,6 +223,7 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
         "pipeline.agentic_queue:_clean_push_day", "pipeline.agentic_queue:_owner_counter",
         "pipeline.agentic_queue:_owner_current",
     ),
+    _KEYED_BY_PATCHABLE_SOURCE: ("scripts.refresh_validations:_resolve_xsec_roster",),
     _MEASURED: (
         "api.ws_api:_MAIN_LOOP", "engine.advisory:_MACRO_FALLBACK_CACHE", "cache.cache_store:_default_cache", "data.market_data:_SUBSTITUTION_REPORTS",
         "execution.forward_test_sleeves:_TOPUP_CACHE", "ml.forecast_backfill_job:_jobs",

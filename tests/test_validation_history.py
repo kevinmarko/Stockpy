@@ -32,12 +32,6 @@ from validation.harness import (
     read_validation_history,
 )
 
-from tests._offline_network_guard import block_external_network  # noqa: F401  (fixture)
-
-# Hermetic: the validation harness fetches the SPY benchmark from Yahoo by accident
-# (see tests/_offline_network_guard.py); fail that like a blocked network does.
-pytestmark = pytest.mark.usefixtures("block_external_network")
-
 
 def _make_report(name: str = "TestStrategy", *, sharpe: float = 0.8, dsr: float = 0.97, pbo: float = 0.3, max_dd: float = 0.15) -> ValidationReport:
     """Construct a minimal ValidationReport for history-persistence tests."""

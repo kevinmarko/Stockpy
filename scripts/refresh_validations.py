@@ -128,6 +128,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import functools
 import hashlib
 import json
 import logging
@@ -160,12 +161,17 @@ logger = logging.getLogger(__name__)
 # =============================================================================
 # Cross-sectional universe tiers (2026-08 widening)
 # =============================================================================
-# Defined up top, before any adapter, because ``SNEQR_UNIVERSE`` (near the
-# ``_build_sector_quality_rank_adapter`` section below) assigns directly from
-# ``_XSEC_UNIVERSE_CAPPED`` at module-parse time and needs it to already
-# exist -- unlike the old ``_XSEC_UNIVERSE_30`` (referenced only inside
-# ``STRATEGY_REGISTRY`` entries much further down), this reuse forces these
-# constants to live above every one of their consumers.
+# LAZY (2026-11): the real roster is a Wikipedia scrape
+# (``universe_engine.get_sp500_constituents``), ~2 s per process, and ~22 test
+# modules import this script only for registry keys. So nothing here touches
+# the network at import: ``_xsec_universe_wide()`` / ``_xsec_universe_capped()``
+# resolve the roster on first use and cache it, ``STRATEGY_REGISTRY`` carries
+# the named zero-arg universe callables below (the registry tuple's third
+# element is ``Union[List[str], Callable[[], List[str]]]``, resolved in one
+# place by ``_resolve_registry_universe``), and the old public constants
+# (``_XSEC_UNIVERSE_WIDE`` etc.) stay importable through the module
+# ``__getattr__`` at the bottom of this block. INTERNAL reads must call the
+# getters: a bare module-global lookup does not go through ``__getattr__``.
 
 # LEGACY FALLBACK ONLY (2026-08 widening -- see _load_wide_universe below):
 # this used to be the primary cross-sectional universe for every multi-name
@@ -214,16 +220,16 @@ def _load_wide_universe(cap: Optional[int] = None) -> List[str]:
         return legacy[:cap] if cap else legacy
 
 
-# Real ~500-name S&P 500 roster, alphabetically sorted for determinism, minus
-# SPY. Used by the CHEAP-tier adapters below -- cross_sectional_momentum /
-# relative_strength_xsec / macro_regime_pit / multifactor_lowvol_size all
-# collapse per-ticker computation into date-indexed columns BEFORE the CPCV
-# harness ever sees the data, so CPCV cost is O(dates) regardless of universe
-# width and there is no reason to keep them artificially narrow.
-_XSEC_UNIVERSE_WIDE: List[str] = _load_wide_universe()
-
-# A deterministic, alphabetically-sorted 100-name SLICE of the same real
-# roster above (NOT a market-cap or liquidity ranking -- kept simple and
+# WIDE tier: the real ~500-name S&P 500 roster, alphabetically sorted for
+# determinism, minus SPY (``_load_wide_universe()``). Used by the CHEAP-tier
+# adapters below -- cross_sectional_momentum / relative_strength_xsec /
+# macro_regime_pit / multifactor_lowvol_size all collapse per-ticker
+# computation into date-indexed columns BEFORE the CPCV harness ever sees the
+# data, so CPCV cost is O(dates) regardless of universe width and there is no
+# reason to keep them artificially narrow.
+#
+# CAPPED tier: a deterministic, alphabetically-sorted 100-name SLICE of the
+# same real roster (NOT a market-cap or liquidity ranking -- kept simple and
 # reproducible run-to-run). Used by the EXPENSIVE-tier adapters below --
 # sector_quality_rank (genuine (Date, Ticker) MultiIndex, CPCV row count =
 # trading_days * n_tickers), signal_replay_balanced_blend (raw unvectorized
@@ -235,7 +241,98 @@ _XSEC_UNIVERSE_WIDE: List[str] = _load_wide_universe()
 # clearing MIN_SECTOR_SIZE=5, not just the 2 the old 12-ticker universe
 # happened to cover) without letting any one adapter's per-fold cost blow up
 # to the full ~500-name roster.
-_XSEC_UNIVERSE_CAPPED: List[str] = _load_wide_universe(cap=100)
+_XSEC_CAP = 100
+
+
+def _roster_source_key() -> Any:
+    """Cache key for the roster getters: the live
+    ``universe_engine.get_sp500_constituents`` callable itself (``None`` when
+    ``universe_engine`` cannot even be imported -- ``_load_wide_universe`` then
+    takes its fallback). A caller that replaces the scrape (a test patching
+    it) therefore gets its own cache entry instead of reading, or leaving
+    behind, the real roster's; the real entry survives the patch."""
+    try:
+        import universe_engine
+
+        return universe_engine.get_sp500_constituents
+    except Exception:  # noqa: BLE001 -- _load_wide_universe reports the real failure
+        return None
+
+
+@functools.lru_cache(maxsize=32)
+def _resolve_xsec_roster(_source_key: Any) -> Tuple[List[str], bool]:
+    """``(wide roster, fell_back)``. ``fell_back`` is True exactly when
+    ``_load_wide_universe`` substituted the legacy 30-name list: its uncapped
+    fallback returns ``_XSEC_UNIVERSE_30_LEGACY`` ITSELF (identity, pinned in
+    ``TestLazyUniverse``), a real roster is always a fresh list, so identity is
+    an exact test, not a heuristic. ``_source_key`` only keys the cache (see
+    ``_roster_source_key``). The capped tier is the first ``_XSEC_CAP`` names
+    of this same roster (identical to ``_load_wide_universe(cap=100)``, in the
+    real and the fallback case, without scraping twice)."""
+    wide = _load_wide_universe()
+    return wide, wide is _XSEC_UNIVERSE_30_LEGACY
+
+
+def _xsec_universe_wide() -> List[str]:
+    """WIDE tier (see above). Lazy, cached per roster source. Do not mutate."""
+    return _resolve_xsec_roster(_roster_source_key())[0]
+
+
+def _xsec_universe_capped() -> List[str]:
+    """CAPPED tier (see above): the first ``_XSEC_CAP`` names of the WIDE
+    roster. Lazy, cached per roster source. Do not mutate."""
+    return _resolve_xsec_roster(_roster_source_key())[0][:_XSEC_CAP]
+
+
+def _xsec_universe_is_fallback() -> bool:
+    """True when the xsec tiers are the legacy 30-name list because the real
+    S&P 500 roster could not be produced (CONSTRAINT #4: reported by
+    ``_describe_universe_coverage``, not only logged)."""
+    return _resolve_xsec_roster(_roster_source_key())[1]
+
+
+# Named universe callables for STRATEGY_REGISTRY. One function object per
+# distinct universe, REUSED across every registry entry that shares it, so
+# ``registry[a][2] == registry[b][2]`` keeps holding for entries on the same
+# universe (tests/test_paper_rules_replay.py, test_signal_replay_weighting_
+# family.py). Each returns a fresh list.
+def _spy_plus_wide_universe() -> List[str]:
+    """``["SPY", *WIDE]`` -- the cheap-tier adapters (SPY is the benchmark)."""
+    return ["SPY", *_xsec_universe_wide()]
+
+
+def _spy_plus_capped_universe() -> List[str]:
+    """``["SPY", *CAPPED]`` -- signal_replay_balanced_blend, the paper-rules
+    variants and the dynamic-weighting trials."""
+    return ["SPY", *_xsec_universe_capped()]
+
+
+def _capped_universe() -> List[str]:
+    """``CAPPED`` alone -- lgbm_ranker and sector_quality_rank (no SPY input)."""
+    return list(_xsec_universe_capped())
+
+
+# Registry entries whose universe is an xsec tier (and so can be the legacy
+# fallback); see ``_registry_universe_is_fallback``.
+_XSEC_BACKED_UNIVERSES = (_spy_plus_wide_universe, _spy_plus_capped_universe, _capped_universe)
+
+# Public names that used to be import-time constants, kept importable and
+# resolved lazily on attribute access (``from scripts.refresh_validations
+# import SNEQR_UNIVERSE`` works; ``dir()`` does not list them, so nothing that
+# merely inspects the module triggers the scrape).
+_LAZY_UNIVERSE_CONSTANTS: Dict[str, Callable[[], List[str]]] = {
+    "_XSEC_UNIVERSE_WIDE": _xsec_universe_wide,
+    "_XSEC_UNIVERSE_CAPPED": _xsec_universe_capped,
+    "SNEQR_UNIVERSE": _xsec_universe_capped,
+    "PAPER_RULES_UNIVERSE": _spy_plus_capped_universe,
+}
+
+
+def __getattr__(name: str) -> Any:
+    getter = _LAZY_UNIVERSE_CONSTANTS.get(name)
+    if getter is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return getter()
 
 
 # Cross-sectional adapters whose universe is downloaded for price history but
@@ -3122,7 +3219,8 @@ def _build_weighting_adapter(which: str) -> Callable:
 # lgbm_ranker); the measured mean daily turnover is in each run's
 # <strategy>_paper_rules_diagnostics.json side report.
 
-PAPER_RULES_UNIVERSE: List[str] = ["SPY", *_XSEC_UNIVERSE_CAPPED]
+# PAPER_RULES_UNIVERSE (``["SPY", *CAPPED]``) is lazy: the registry entries use
+# ``_spy_plus_capped_universe`` and the public name resolves via ``__getattr__``.
 PAPER_RULES_REGISTRY_TURNOVER = 0.02  # documentary only (shape-2 adapter)
 
 
@@ -3415,11 +3513,11 @@ def _paper_rules_registry_entries() -> Dict[str, Tuple[Callable, float, List[str
     from validation import paper_rules_replay as prr
 
     entries = {
-        spec.strategy_id: (_build_paper_rules_adapter(key), PAPER_RULES_REGISTRY_TURNOVER, PAPER_RULES_UNIVERSE)
+        spec.strategy_id: (_build_paper_rules_adapter(key), PAPER_RULES_REGISTRY_TURNOVER, _spy_plus_capped_universe)
         for key, spec in prr.VARIANTS.items()
     }
     entries[prr.FAMILY_STRATEGY_ID] = (
-        _build_paper_rules_adapter(None), PAPER_RULES_REGISTRY_TURNOVER, PAPER_RULES_UNIVERSE,
+        _build_paper_rules_adapter(None), PAPER_RULES_REGISTRY_TURNOVER, _spy_plus_capped_universe,
     )
     return entries
 
@@ -3481,7 +3579,8 @@ def _paper_rules_registry_entries() -> Dict[str, Tuple[Callable, float, List[str
 # stays capped rather than following the WIDE (~500-name) tier the four
 # cheap adapters use -- see ``_STRATEGIES_NEEDING_SHARES``'s neighboring
 # comment for the parallel reasoning on the shares-outstanding download.
-SNEQR_UNIVERSE: List[str] = _XSEC_UNIVERSE_CAPPED
+# SNEQR_UNIVERSE is lazy too (``_capped_universe`` in the registry, the public
+# name via ``__getattr__``); the adapter below reads ``_capped_universe()``.
 
 # accrual_ratio/gross_profitability only refresh on a NEW 10-Q/10-K filing --
 # a quarterly cadence -- so a rebalance-horizon t1 shorter than roughly one
@@ -3617,11 +3716,12 @@ def _build_sector_quality_rank_adapter(
     """
     from signals.sector_quality_rank import sector_peer_groups as sneqr_peer_groups
 
-    universe = [t for t in SNEQR_UNIVERSE if t in closes.columns]
-    if len(universe) < len(SNEQR_UNIVERSE):
+    sneqr_universe = _capped_universe()
+    universe = [t for t in sneqr_universe if t in closes.columns]
+    if len(universe) < len(sneqr_universe):
         logger.warning(
             "_build_sector_quality_rank_adapter: missing price data for %s",
-            sorted(set(SNEQR_UNIVERSE) - set(universe)),
+            sorted(set(sneqr_universe) - set(universe)),
         )
     if not universe:
         return pd.DataFrame(), pd.Series(dtype=float), (lambda *a, **k: [], pd.Series(dtype="datetime64[ns]"))
@@ -3897,12 +3997,13 @@ def _build_lgbm_ranker_adapter(
     from ml.training_data import build_training_panel
     from scripts.train_lgbm import _long_short_returns
 
-    universe = [t for t in _XSEC_UNIVERSE_CAPPED if t in closes.columns]
+    capped_universe = _xsec_universe_capped()
+    universe = [t for t in capped_universe if t in closes.columns]
     if len(universe) < 5:
         logger.warning(
             "_build_lgbm_ranker_adapter: only %d/%d universe names present in "
             "`closes` — insufficient for a cross-sectional ranker.", len(universe),
-            len(_XSEC_UNIVERSE_CAPPED),
+            len(capped_universe),
         )
         return pd.DataFrame(), pd.Series(dtype=float), {}
 
@@ -4303,18 +4404,18 @@ STRATEGY_REGISTRY: Dict[str, Tuple[Callable, float, Union[List[str], Callable[[]
         # (Faber SMA-200) de-risking overlay -- see
         # _build_lowvol_size_adapter's docstring. SPY is excluded from the
         # tradeable Low-Vol/Size cross-section and from y.
-        ["SPY", *_XSEC_UNIVERSE_WIDE],
+        _spy_plus_wide_universe,
     ),
     "garch_vol_target": (_build_garch_voltarget_adapter, 0.02, ["SPY"]),
     "cross_sectional_momentum": (
         _build_xsec_momentum_adapter,
         0.03,
-        ["SPY", *_XSEC_UNIVERSE_WIDE],
+        _spy_plus_wide_universe,
     ),
     "relative_strength_xsec": (
         _build_relative_strength_adapter,
         0.03,
-        ["SPY", *_XSEC_UNIVERSE_WIDE],
+        _spy_plus_wide_universe,
     ),
     # Turnover corrected 2026-08 (empirical measurement): Wilder RSI(14) 30/70
     # oversold dips in uptrends occur ~4-8 times/year. Mean daily turnover is ~0.005-0.01/day.
@@ -4379,7 +4480,7 @@ STRATEGY_REGISTRY: Dict[str, Tuple[Callable, float, Union[List[str], Callable[[]
     # _build_macro_regime_adapter's docstring for the full honesty contract:
     # real MacroEconomicDTO reuse, HMM-downgrade-excluded v1 scope, and the
     # documented "Consumer Staples" vs "Consumer Defensive" fidelity note).
-    "macro_regime_pit": (_build_macro_regime_adapter, 0.02, ["SPY", *_XSEC_UNIVERSE_WIDE]),
+    "macro_regime_pit": (_build_macro_regime_adapter, 0.02, _spy_plus_wide_universe),
     # Narrower ARIMA+Holt-Winters forecast-direction proxy (see
     # _build_forecast_direction_adapter's docstring for the full honesty
     # contract: bounded 5yr window, weekly cadence, real ForecastAlignmentSignal
@@ -4406,7 +4507,7 @@ STRATEGY_REGISTRY: Dict[str, Tuple[Callable, float, Union[List[str], Callable[[]
     "signal_replay_balanced_blend": (
         _build_signal_replay_adapter,
         0.06,
-        ["SPY", *_XSEC_UNIVERSE_CAPPED],
+        _spy_plus_capped_universe,
     ),
     # Real point-in-time, sector-neutral earnings-quality backtest -- native
     # MultiIndex CPCV (see _build_sector_quality_rank_adapter's own docstring
@@ -4418,7 +4519,7 @@ STRATEGY_REGISTRY: Dict[str, Tuple[Callable, float, Union[List[str], Callable[[]
     "sector_quality_rank": (
         _build_sector_quality_rank_adapter,
         SNEQR_TURNOVER,
-        SNEQR_UNIVERSE,
+        _capped_universe,
     ),
     # Genuine per-fold retraining (see _build_lgbm_ranker_adapter's docstring
     # for the two-layer CPCV design and why this is the one adapter here that
@@ -4427,7 +4528,7 @@ STRATEGY_REGISTRY: Dict[str, Tuple[Callable, float, Union[List[str], Callable[[]
     # cross_sectional_momentum/relative_strength_xsec's daily-rebalance
     # estimate) — the 0.03 here is unused by run_validations' dispatch for a
     # callable adapter but kept non-zero/documented rather than a misleading 0.
-    "lgbm_ranker": (_build_lgbm_ranker_adapter, 0.03, _XSEC_UNIVERSE_CAPPED),
+    "lgbm_ranker": (_build_lgbm_ranker_adapter, 0.03, _capped_universe),
     "pairs_trading": (_build_pairs_trading_adapter, 0.04, ["SPY", "XOM", "CVX"]),
     "aroon_trend": (_build_aroon_trend_adapter, 0.02, ["SPY"]),
     # main_pipeline paper-rules replay (PR C): ten variants plus their
@@ -4444,16 +4545,16 @@ STRATEGY_REGISTRY: Dict[str, Tuple[Callable, float, Union[List[str], Callable[[]
     # the single-trial entries give each trial its own gate. Same universe and
     # registered turnover as signal_replay_balanced_blend.
     WEIGHTING_FAMILY_ID: (_build_weighting_adapter("family"), WEIGHTING_REGISTRY_TURNOVER,
-                          ["SPY", *_XSEC_UNIVERSE_CAPPED]),
+                          _spy_plus_capped_universe),
     WEIGHTING_STATIC_ID: (_build_weighting_adapter("static"), WEIGHTING_REGISTRY_TURNOVER,
-                          ["SPY", *_XSEC_UNIVERSE_CAPPED]),
+                          _spy_plus_capped_universe),
     WEIGHTING_DYNAMIC_ID: (_build_weighting_adapter("dynamic_ic"), WEIGHTING_REGISTRY_TURNOVER,
-                           ["SPY", *_XSEC_UNIVERSE_CAPPED]),
+                           _spy_plus_capped_universe),
     # Module-ablation trials (score_rewards_extension_2026_11.md): static with
     # cross_sectional_momentum (and relative_strength) removed or halved; the
     # paired CI vs static is in weighting_diagnostics["ablation"].
     **{spec["registry_id"]: (_build_weighting_adapter(key), WEIGHTING_REGISTRY_TURNOVER,
-                             ["SPY", *_XSEC_UNIVERSE_CAPPED])
+                             _spy_plus_capped_universe)
        for key, spec in WEIGHTING_ABLATION_TRIALS.items()},
 
     # news_catalyst / regime_multiplier / forecast_alignment were briefly added
@@ -4479,15 +4580,28 @@ STRATEGY_REGISTRY: Dict[str, Tuple[Callable, float, Union[List[str], Callable[[]
 
 def _resolve_registry_universe(name: str) -> List[str]:
     """Resolve ``STRATEGY_REGISTRY[name]``'s universe element to a concrete
-    ``list[str]`` -- it may be a static list, or (``forecast_direction_arima_hw``
-    only, today) a zero-arg callable evaluated lazily at call time so it can
-    reflect the operator's live tracked universe. The single choke point for
+    ``list[str]`` -- it may be a static list, or a zero-arg callable evaluated
+    lazily at call time: ``forecast_direction_arima_hw`` (so it can reflect the
+    operator's live tracked universe) and every cross-sectional entry (so the
+    S&P 500 roster scrape happens on first use, not at import). The single choke point for
     this resolution so every call site (``_validate_single_strategy``,
     ``run_validations``'s ``ticker_union``/``share_tickers`` computation, and
     any future one) stays in sync rather than re-deriving the
     ``callable(...)`` check ad hoc."""
     universe = STRATEGY_REGISTRY[name][2]
     return universe() if callable(universe) else universe
+
+
+def _registry_universe_is_fallback(name: str) -> bool:
+    """True when ``STRATEGY_REGISTRY[name]``'s universe is a cross-sectional tier
+    that fell back to the legacy 30-name list because the real S&P 500 roster
+    could not be produced. False for every fixed-ticker universe, and for an
+    unknown name or an unresolvable roster (this only labels, never raises)."""
+    try:
+        entry = STRATEGY_REGISTRY[name][2]
+        return entry in _XSEC_BACKED_UNIVERSES and _xsec_universe_is_fallback()
+    except Exception:  # noqa: BLE001 -- diagnostic label only
+        return False
 
 
 # =============================================================================
@@ -4604,7 +4718,16 @@ def _load_ticker_sectors() -> Dict[str, str]:
 # Validation runner
 # =============================================================================
 
-def _describe_universe_coverage(universe: List[str], closes_df: pd.DataFrame) -> str:
+_FALLBACK_UNIVERSE_NOTE = (
+    "NOTE: the legacy 30-name fallback universe was substituted for the real "
+    "S&P 500 roster (the roster could not be produced, e.g. no local "
+    "universe cache and no network), so this universe is NOT the intended one"
+)
+
+
+def _describe_universe_coverage(
+    universe: List[str], closes_df: pd.DataFrame, *, fallback: bool = False
+) -> str:
     """Human-readable per-ticker row-count/date-range summary for ``universe``
     against the shared ``closes_df`` — used ONLY to make the "empty
     feature/return frame" ``RuntimeError`` below self-diagnosing.
@@ -4618,8 +4741,13 @@ def _describe_universe_coverage(universe: List[str], closes_df: pd.DataFrame) ->
     hand from the same investigation this docstring is standing in for. Never
     raises: a lookup failure for one ticker degrades to an honest "error
     reading coverage" fragment rather than aborting the diagnostic itself.
+
+    ``fallback=True`` (``_registry_universe_is_fallback``) prepends
+    ``_FALLBACK_UNIVERSE_NOTE``: a run whose cross-sectional universe is the
+    legacy 30 names instead of the S&P 500 roster must say so in the report
+    (CONSTRAINT #4), not only in a log line.
     """
-    bits = []
+    bits = [_FALLBACK_UNIVERSE_NOTE] if fallback else []
     for t in universe:
         try:
             if t not in closes_df.columns:
@@ -4719,7 +4847,7 @@ def _validate_single_strategy(
                 "Adapter returned an empty feature/return frame — "
                 "insufficient history for this start/end range. "
                 f"Downloaded coverage for {name}'s required universe: "
-                f"{_describe_universe_coverage(universe, closes_df)}."
+                f"{_describe_universe_coverage(universe, closes_df, fallback=_registry_universe_is_fallback(name))}."
             )
 
         # Structural (not name-based) adapter-shape dispatch — see the

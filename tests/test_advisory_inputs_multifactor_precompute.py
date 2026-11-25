@@ -26,17 +26,10 @@ from typing import Any, Dict, Optional, Set
 
 import numpy as np
 import pandas as pd
-import pytest
 
 import pipeline.advisory_inputs as ai
 from dto_models import FundamentalDataDTO, MacroEconomicDTO
 from processing_engine import ProcessingEngine
-
-from tests._offline_network_guard import block_external_network  # noqa: F401  (fixture)
-
-# Hermetic: this module reaches SEC EDGAR / Yahoo only by accident (see
-# tests/_offline_network_guard.py); fail those calls like a blocked network does.
-pytestmark = pytest.mark.usefixtures("block_external_network")
 
 
 # ---------------------------------------------------------------------------
