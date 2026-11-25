@@ -424,7 +424,17 @@ below comes from a defect found on 2026-11-22.
   module/class/session fixtures first, so a store a wider-scoped fixture writes to also needs a session-scoped
   baseline redirect (`_session_baseline_store_isolation`).
   Network-touching defaults get the same treatment (`_force_mock_data_engine_in_tests`,
-  `_stub_paper_marking_network_in_tests`).
+  `_stub_paper_marking_network_in_tests`). **Offline network guard:** one root guard covers every test.
+  `conftest.py::pytest_configure` installs `tests/_offline_network_guard.py` once per process (xdist
+  controller and each worker, so collection-time imports and module-/session-scoped fixtures are covered), and
+  the `tryfirst` `pytest_runtest_setup` / `pytest_runtest_teardown` hooks switch it per test through a global
+  flag. While it is on, every non-loopback `urllib` / `requests` / `curl_cffi` call fails the way a refused
+  connection does, and `data.edgar_fundamentals._http_get` is refused before its throttle (a test that mocks
+  `urlopen` drives the real function). A test that really needs the live network is
+  `@pytest.mark.network` (function, class, module or parametrize level); nothing else opts in or out, so never
+  add a per-module `usefixtures("block_external_network")`. Raw `socket.connect` is not blocked.
+  `tests/test_offline_network_guard_pinned.py` pins it, including that a module making a real `yf.download` /
+  `requests` / `urlopen` call is `network`-marked (`docs/known_issues/offline_suite_hidden_network_2026_11.md`).
   `OUTPUT_DIR` and `LOCAL_DATA_ROOT` are redirected differently: the root `conftest.py` sets each as an
   environment variable to a temp dir before any import, so import-time path constants are covered too
   (`docs/known_issues/output_dir_test_contamination_2026_10.md`); `LOCAL_DATA_ROOT` is overridden even
