@@ -593,13 +593,13 @@
   "read_forms": {
     "attr": 1001,
     "factory_param": 4,
-    "getattr_const": 423,
+    "getattr_const": 424,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 283,
     "factory_param": 4,
-    "getattr_const": 230,
+    "getattr_const": 231,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -776,7 +776,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:396",
+        "site": "data/paper_account_store.py:424",
         "via": []
       },
       {
@@ -976,7 +976,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:407",
+        "site": "data/paper_account_store.py:435",
         "via": []
       },
       {
@@ -985,7 +985,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:409",
+        "site": "data/paper_account_store.py:437",
         "via": []
       },
       {
@@ -1284,7 +1284,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:407",
+        "site": "data/paper_account_store.py:435",
         "via": []
       },
       {
@@ -1293,7 +1293,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:409",
+        "site": "data/paper_account_store.py:437",
         "via": []
       },
       {
@@ -1617,9 +1617,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/paper_account_store.py:532",
+        "site": "data/paper_account_store.py:560",
         "via": [
-          431
+          459
         ]
       }
     ],
@@ -2246,7 +2246,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:407",
+        "site": "data/paper_account_store.py:435",
         "via": []
       },
       {
@@ -2489,7 +2489,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "data/rag_index.py:61",
+        "site": "data/rag_index.py:62",
         "via": []
       },
       {
@@ -2675,7 +2675,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/paper_account_store.py:432",
+        "site": "data/paper_account_store.py:460",
         "via": []
       }
     ],
