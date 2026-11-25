@@ -3482,6 +3482,62 @@ class ForecastTracker:
             result["reason"] = "error"
             return result
 
+    def completed_rows_frame(
+        self,
+        horizon_days: int,
+        window_days: int,
+        symbol: Optional[str] = None,
+    ) -> Dict[str, object]:
+        """Read-only: the COMPLETED, scorable ``forecast_errors`` rows of one
+        horizon in the window, collapsed to one row per (symbol, model,
+        horizon, US/Eastern day) by :func:`_latest_row_per_day` -- the same
+        frame :meth:`skill_vs_naive` / :meth:`matched_skill_vs_naive` score.
+        For the honest-N report (``forecasting/forecast_skill_honest_n.py``).
+
+        Returns ``{"frame": DataFrame | None, "raw_rows": int,
+        "collapsed_rows": int, "reason": str | None}``. ``raw_rows`` counts
+        the rows before the per-day collapse, so the report can say how many
+        duplicates were dropped. ``gate_fallback`` is a column of the frame
+        when the ledger has it (NULL-filled otherwise). Never raises
+        (CONSTRAINT #6).
+        """
+        result: Dict[str, object] = {"frame": None, "raw_rows": 0, "collapsed_rows": 0, "reason": None}
+        try:
+            since_iso = (datetime.now(timezone.utc) - timedelta(days=window_days)).isoformat()
+            with self._lock:
+                conn = self._get_conn()
+                cols = ledger_columns(conn)
+                gate_col = "gate_fallback" if "gate_fallback" in cols else "NULL AS gate_fallback"
+                query = f"""SELECT id, symbol, model_name, forecast_ts, forecast_day,
+                                   forecast_price, actual_price, {gate_col}
+                            FROM forecast_errors
+                            WHERE horizon_days = ?
+                              AND actual_price IS NOT NULL
+                              AND forecast_ts  >= ?"""  # nosec B608 -- fixed column names only
+                params: list = [int(horizon_days), since_iso]
+                if symbol is not None:
+                    query += " AND symbol = ?"
+                    params.append(symbol.upper())
+                query += scorable_rows_sql(cols)
+                rows = conn.execute(query, params).fetchall()
+            result["raw_rows"] = len(rows)
+            if not rows:
+                result["reason"] = "no completed forecasts in window"
+                return result
+            df = _latest_row_per_day(pd.DataFrame(
+                rows,
+                columns=["id", "symbol", "model_name", "forecast_ts", "forecast_day",
+                         "forecast_price", "actual_price", "gate_fallback"],
+            ))
+            result["frame"] = df
+            result["collapsed_rows"] = int(len(df))
+            return result
+        except Exception as exc:
+            logger.warning("ForecastTracker.completed_rows_frame(h=%s) failed: %s", horizon_days, exc)
+            result["frame"] = None
+            result["reason"] = "error"
+            return result
+
     def naive_gate_stats(
         self,
         symbol: str,

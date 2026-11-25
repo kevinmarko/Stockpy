@@ -32,6 +32,24 @@ model's days (listed as excluded, with the reason). Rows whose price at
 forecast origin was below $1 are unscorable and never counted
 (``MIN_SCORABLE_ORIGIN_PRICE``).
 
+**Honest N** (2026-11-25, ``forecasting/forecast_skill_honest_n.py``): each
+horizon also prints an HONEST-N table for the matched models. Daily pairs of
+an h-day forecast overlap and symbols on one day share the market move, so
+the raw ``n`` and sign test overstate the evidence. Per model it shows raw
+``n`` beside distinct origin dates and independent windows (~dates / h);
+the win share and sign test on pairs THINNED to origins >= h business days
+apart per symbol; a block-by-date sign test / t-stat (mean log-error
+difference model - naive per origin date, plus a Newey-West t and a
+non-overlapping-dates test); the error ratio (model median / naive median
+|log err|, < 1 beats naive); and the direction hit rate beside the
+"always up" / "always down" hit rates on the same pairs (never 50%). It also
+prints how often ``gated_blend`` fell back to naive. Statistics below 10
+dates / 10 thinned pairs are NaN (``n/a``, ``null`` in JSON) with a reason.
+Duplicate ledger rows are collapsed to the last one per (symbol, model,
+horizon, ET day) before any of this, as every skill reader already does.
+``--non-overlapping`` also prints the standard model table on the thinned
+matched pairs; ``--no-honest`` drops the honest block.
+
 ``--gate`` (forecasting rebuild F3) prints the shadow-period side-by-side
 instead: ``blend`` (the live blend) vs ``gated_blend`` (the naive-gated blend
 recorded in shadow) vs ``naive``, scored on the same matured days, plus how
@@ -45,11 +63,13 @@ Usage::
     python scripts/forecast_skill_report.py --json
     python scripts/forecast_skill_report.py --models arima,monte_carlo,monte_carlo_median,blend
     python scripts/forecast_skill_report.py --gate               # F3 side-by-side
+    python scripts/forecast_skill_report.py --horizon 10 --non-overlapping
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
@@ -67,11 +87,15 @@ def build_report(
     min_price: float = 1.0,
     db_path: Optional[str] = None,
     models: Optional[Sequence[str]] = None,
+    honest: bool = True,
 ) -> Dict[str, Any]:
     """Return ``{"window_days", "min_price", "db_path", "horizons": [...]}``,
     one ``ForecastTracker.skill_vs_naive`` result per horizon, each carrying
     a ``"matched"`` key: ``ForecastTracker.matched_skill_vs_naive`` for the
-    same horizon/window (``models`` = the compared set, default automatic).
+    same horizon/window (``models`` = the compared set, default automatic),
+    and, when ``honest``, an ``"honest"`` key
+    (``forecast_skill_honest_n.honest_n_report`` on the same rows) plus
+    ``"dedup"`` (ledger rows read vs rows left after the per-day collapse).
 
     ``window_days`` defaults to ``settings.FORECAST_SKILL_WINDOW_DAYS`` -- the
     same window the live skill-weighted blend uses.
@@ -87,6 +111,8 @@ def build_report(
         res["matched"] = tracker.matched_skill_vs_naive(
             int(h), window, models=models, min_price=min_price,
         )
+        if honest:
+            res.update(_honest_for_horizon(tracker, int(h), window, res["matched"], min_price))
         results.append(res)
     return {
         "window_days": window,
@@ -94,6 +120,28 @@ def build_report(
         "db_path": tracker._db_path,  # noqa: SLF001 -- report which ledger was read
         "horizons": results,
     }
+
+
+def _honest_for_horizon(tracker: Any, h: int, window: int, matched: Dict[str, Any],
+                        min_price: float) -> Dict[str, Any]:
+    """``{"dedup", "honest"}`` for one horizon. Never raises (CONSTRAINT #6)."""
+    from forecasting.forecast_skill_honest_n import honest_n_report
+
+    loaded = tracker.completed_rows_frame(h, window)
+    out: Dict[str, Any] = {
+        "dedup": {"rows_read": loaded["raw_rows"], "rows_after_collapse": loaded["collapsed_rows"]},
+    }
+    try:
+        out["honest"] = honest_n_report(
+            loaded["frame"], h,
+            matched_models=matched.get("models_compared") or None,
+            min_price=min_price,
+        )
+    except Exception as exc:  # a report section never kills the report
+        out["honest"] = {"reason": f"error: {type(exc).__name__}", "own": {}, "matched": {}}
+    if loaded.get("reason") and not out["honest"].get("reason"):
+        out["honest"]["reason"] = loaded["reason"]
+    return out
 
 
 def build_gate_report(
@@ -190,7 +238,135 @@ def _fmt(value: Any, spec: str) -> str:
     return format(value, spec)
 
 
-def render_text(report: Dict[str, Any]) -> str:
+def _num(value: Any, spec: str) -> str:
+    """Format a possibly NaN/None number; NaN/None print as ``n/a`` at the
+    same width."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        v = math.nan
+    if not math.isfinite(v):
+        width = "".join(ch for ch in spec.split(".")[0] if ch.isdigit())
+        return format("n/a", f">{width}" if width else "")
+    return format(v, spec)
+
+
+def _pct(value: Any, width: int = 0, signed: bool = False) -> str:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        v = math.nan
+    txt = "n/a" if not math.isfinite(v) else (f"{v * 100.0:+.1f}%" if signed else f"{v * 100.0:.1f}%")
+    return format(txt, f">{width}") if width else txt
+
+
+def _ratio_key(stats: Dict[str, Any]) -> float:
+    try:
+        f = float(stats.get("error_ratio"))
+    except (TypeError, ValueError):
+        return math.inf
+    return f if math.isfinite(f) else math.inf
+
+
+def _honest_lines(res: Dict[str, Any], show_thinned_table: bool = False) -> List[str]:
+    """The honest-N block for one horizon (matched models, else own pairs)."""
+    honest = res.get("honest")
+    if not isinstance(honest, dict):
+        return []
+    h = res.get("horizon_days")
+    lines: List[str] = []
+    dedup = res.get("dedup") or {}
+    if dedup:
+        dropped = int(dedup.get("rows_read", 0)) - int(dedup.get("rows_after_collapse", 0))
+        lines.append(
+            f"  dedup: {dedup.get('rows_read', 0)} completed rows read, {dropped} duplicate "
+            f"(symbol, model, ET day) rows collapsed to the latest"
+        )
+    block = honest.get("matched") or {}
+    which = "MATCHED pairs"
+    if not block:
+        block = honest.get("own") or {}
+        which = "each model's OWN pairs (no matched set)"
+    if not block:
+        lines.append(f"  HONEST N: (nothing to score: {honest.get('reason')})")
+        return lines
+    lines.append(
+        f"  HONEST N on {which}, h={h} (daily origins overlap; symbols share a day; "
+        f"n/a below {honest.get('min_dates')} dates / {honest.get('min_thinned_pairs')} thinned pairs):"
+    )
+    lines.append(
+        "  indep ~ dates / h; thin = per-symbol origins >= h business days apart (win share counts "
+        "ties as not winning); date p / NW t / nonov p test the per-date mean of |lnE model| - "
+        "|lnE naive| over dates (t > 0: model worse); err ratio = model / naive median |lnE| (< 1 beats naive)"
+    )
+    lines.append(
+        f"  {'model':<20}{'raw n':>7}{'dates':>7}{'indep':>7}{'thin n':>8}{'thin win':>9}"
+        f"{'thin p':>8}{'date p':>8}{'NW t':>7}{'nonov p':>8}{'err ratio':>10}"
+    )
+    for name in sorted(block, key=lambda m: (_ratio_key(block[m]), m)):
+        s = block[name]
+        th = s.get("thinned") or {}
+        bd = s.get("by_date") or {}
+        bn = s.get("by_date_non_overlapping") or {}
+        lines.append(
+            f"  {name:<20}{s['n']:>7}{s['n_dates']:>7}{_num(s.get('independent_windows_approx'), '>7.1f')}"
+            f"{th.get('n', 0):>8}{_pct(th.get('win_share'), 9)}"
+            f"{_num(th.get('sign_test_p'), '>8.2g')}{_num(bd.get('sign_test_p'), '>8.2g')}"
+            f"{_num(bd.get('t_stat_newey_west'), '>7.2f')}{_num(bn.get('sign_test_p'), '>8.2g')}"
+            f"{_num(s.get('error_ratio'), '>10.3f')}"
+        )
+    lines.append("  direction vs constant predictors on the same pairs "
+                 "(edge = hit - max(always up, always down); never vs 50%):")
+    lines.append(
+        f"  {'model':<20}{'dir n':>7}{'real up':>9}{'hit':>8}{'always up':>11}{'always dn':>11}{'edge':>8}"
+    )
+    for name in sorted(block):
+        d = block[name].get("direction") or {}
+        lines.append(
+            f"  {name:<20}{d.get('n', 0):>7}{_pct(d.get('realized_up_fraction'), 9)}"
+            f"{_pct(d.get('hit_rate'), 8)}{_pct(d.get('always_up_hit_rate'), 11)}"
+            f"{_pct(d.get('always_down_hit_rate'), 11)}{_pct(d.get('edge_vs_best_constant'), 8, signed=True)}"
+        )
+    reasons: List[str] = []
+    for name in sorted(block):
+        s = block[name]
+        for part in ("thinned", "by_date", "by_date_non_overlapping", "direction"):
+            r = (s.get(part) or {}).get("reason")
+            if r:
+                reasons.append(f"{name} {part}: {r}")
+    for r in reasons[:12]:
+        lines.append(f"  n/a: {r}")
+    if len(reasons) > 12:
+        lines.append(f"  n/a: ... {len(reasons) - 12} more (see --json)")
+    gb = honest.get("gated_blend_fallback") or {}
+    if gb.get("n"):
+        lines.append(
+            f"  gated_blend fallback to naive: gate_fallback=1 on {_pct(gb.get('fallback_flag_share'))} of "
+            f"{gb.get('flag_n', 0)} matured rows with the flag; published price == naive on "
+            f"{_pct(gb.get('equal_to_naive_share'))} of {gb.get('equal_naive_n', 0)}"
+        )
+    if show_thinned_table:
+        tt = honest.get("thinned_table") or {}
+        lines.append("  NON-OVERLAPPING matched pairs (per symbol, origins >= h business days apart):")
+        if tt:
+            lines.extend(_model_table(tt))
+        else:
+            lines.append("  (no thinned matched pairs)")
+    return lines
+
+
+def _json_safe(obj: Any) -> Any:
+    """NaN/inf -> None so ``--json`` emits strict JSON."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    return obj
+
+
+def render_text(report: Dict[str, Any], show_thinned_table: bool = False) -> str:
     lines: List[str] = [
         f"Forecast skill vs naive (log error)  window={report['window_days']}d  "
         f"min_price=${report['min_price']:.2f}",
@@ -208,6 +384,7 @@ def render_text(report: Dict[str, Any]) -> str:
         matched = res.get("matched")
         if isinstance(matched, dict):
             lines.extend(_matched_lines(matched))
+        lines.extend(_honest_lines(res, show_thinned_table=show_thinned_table))
     return "\n".join(lines)
 
 
@@ -260,6 +437,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         help="F3: blend vs gated_blend vs naive side-by-side, plus gate activity.")
     parser.add_argument("--models", default=None,
                         help="Comma-separated models for the matched table (default: automatic).")
+    parser.add_argument("--no-honest", action="store_true",
+                        help="Skip the honest-N block (thinned pairs, by-date tests, direction baseline).")
+    parser.add_argument("--non-overlapping", action="store_true",
+                        help="Also print the model table on matched pairs thinned to origins >= h days apart.")
     args = parser.parse_args(argv)
     models = [m.strip() for m in args.models.split(",") if m.strip()] if args.models else None
 
@@ -279,11 +460,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         min_price=args.min_price,
         db_path=args.db,
         models=models,
+        honest=not args.no_honest,
     )
     if args.json:
-        print(json.dumps(report, indent=2, default=str))
+        print(json.dumps(_json_safe(report), indent=2, default=str))
     else:
-        print(render_text(report))
+        print(render_text(report, show_thinned_table=args.non_overlapping))
     return 0
 
 
