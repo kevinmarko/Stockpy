@@ -23,7 +23,6 @@ from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 import pytest
-from tests._offline_network_guard import block_external_network  # noqa: F401  (fixture)
 import pandas as pd
 from fastapi.testclient import TestClient
 
@@ -1477,9 +1476,6 @@ class _RollingBetaStore:
         return self._bars_by_symbol.get(symbol.upper(), pd.DataFrame())
 
 
-# Hermetic: test_read_token_* build the rolling-beta endpoint's default provider and
-# so fetch AAPL/SPY bars from Yahoo by accident (tests/_offline_network_guard.py).
-@pytest.mark.usefixtures("block_external_network")
 class TestRollingBeta:
     @pytest.fixture(autouse=True)
     def _reset_state_api_token(self, monkeypatch):

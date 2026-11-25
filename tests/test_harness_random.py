@@ -4,12 +4,6 @@ from execution.cost_model import TieredCostModel
 import validation.harness as harness_module
 from validation.harness import StrategyValidationHarness
 
-import pytest
-from tests._offline_network_guard import block_external_network  # noqa: F401  (fixture)
-
-# Hermetic: the validation harness fetches the SPY benchmark from Yahoo by accident
-# (see tests/_offline_network_guard.py); fail that like a blocked network does.
-pytestmark = pytest.mark.usefixtures("block_external_network")
 
 def test_validation_harness_random_strategy(tmp_path, monkeypatch):
     """

@@ -1723,6 +1723,52 @@ def _stub_paper_marking_network_in_tests(request: pytest.FixtureRequest, monkeyp
     monkeypatch.setattr(_pas, "_fetch_option_chain", lambda underlying, expiration: None)
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    """Install the offline network guard once per process (controller and every
+    xdist worker), before collection, so a collection-time import and a module-
+    or session-scoped fixture are covered as well as a test body. The patches are
+    permanent and switched by a flag; ``pytest_runtest_setup`` /
+    ``pytest_runtest_teardown`` below set it per test. See
+    ``tests/_offline_network_guard.py``."""
+    from tests import _offline_network_guard
+
+    _offline_network_guard.install()
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    """Switch the offline network guard for this test BEFORE any of its fixtures
+    are built: ON (non-loopback urllib / requests / curl_cffi / EDGAR calls fail
+    as a refused connection does) unless the test's closest ``network`` marker
+    exists (class-, module- and parametrize-level marks included:
+    ``tests/_offline_network_guard.py::_network_allowed``). A test that needs the
+    live network is ``@pytest.mark.network``; a normal test never opts in to the
+    guard (``tests/test_offline_network_guard_pinned.py``).
+
+    A hook, not an autouse fixture, on purpose: a module- or class-scoped fixture
+    of a ``network`` test (a Yahoo download built once for the file) is set up
+    before any function-scoped autouse fixture runs, so a fixture could not exempt
+    it, and requesting ``monkeypatch`` there would also change the autouse
+    teardown order (see ``_block_real_faiss_in_pytest_process``).
+    """
+    from tests import _offline_network_guard as guard
+
+    guard.set_active(not guard._network_allowed(item))
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_teardown(item: pytest.Item, nextitem: Optional[pytest.Item]) -> Iterator[None]:
+    """Turn the offline network guard back ON after the test and its teardown
+    (module-scoped finalizers run inside this hook, still under the test's own
+    setting), so collection and the next test's setup start guarded."""
+    try:
+        yield
+    finally:
+        from tests import _offline_network_guard as guard
+
+        guard.set_active(True)
+
+
 @pytest.fixture(autouse=True)
 def _allow_synthetic_outputs_when_marked(request: pytest.FixtureRequest) -> Iterator[None]:
     """Opt a single test back into Mock-cycle outputs (``synthetic_outputs_allowed``).

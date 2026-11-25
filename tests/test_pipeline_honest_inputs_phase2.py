@@ -36,12 +36,6 @@ from signals.aggregator import (
 )
 from tests.test_signal_module_contracts import _realistic_row, _signal_context
 
-from tests._offline_network_guard import block_external_network  # noqa: F401  (fixture)
-
-# Hermetic: this module reaches SEC EDGAR / Yahoo / Wikipedia only by accident (see
-# tests/_offline_network_guard.py); fail those calls like a blocked network does.
-pytestmark = pytest.mark.usefixtures("block_external_network")
-
 # The inputs reason A used to fill with 0.0 (and Aroon Up, the aroon_trend
 # fallback), plus the timeseries_momentum inputs -- all four core groups.
 _CORE_KEYS = ("aroon_osc", "trend_strength", "macd_line", "macd_signal",

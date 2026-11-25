@@ -23,8 +23,6 @@ from __future__ import annotations
 
 from unittest import mock
 
-import pytest
-
 from data_engine import MockDataEngine
 from main_orchestrator import EngineContext, run_pipeline
 from macro_engine import MacroEngine
@@ -33,12 +31,6 @@ from processing_engine import ProcessingEngine
 from forecasting_engine import ForecastingEngine
 from strategy_engine import StrategyEngine
 from evaluation_engine import EvaluationEngine
-
-from tests._offline_network_guard import block_external_network  # noqa: F401  (fixture)
-
-# Hermetic: this module reaches SEC EDGAR / Yahoo only by accident (see
-# tests/_offline_network_guard.py); fail those calls like a blocked network does.
-pytestmark = pytest.mark.usefixtures("block_external_network")
 
 
 def _fixture_data():

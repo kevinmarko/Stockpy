@@ -78,12 +78,6 @@ from data_engine import MockDataEngine
 from dto_models import MacroEconomicDTO
 from macro_engine import MacroEngine
 
-from tests._offline_network_guard import block_external_network  # noqa: F401  (fixture)
-
-# Hermetic: this module reaches SEC EDGAR / Yahoo only by accident (see
-# tests/_offline_network_guard.py); fail those calls like a blocked network does.
-pytestmark = pytest.mark.usefixtures("block_external_network")
-
 
 # ---------------------------------------------------------------------------
 # Shared offline fixture data (mirrors tests/test_engine_context.py pattern)
