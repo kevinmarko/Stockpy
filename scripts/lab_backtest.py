@@ -195,7 +195,7 @@ def load_bars(
     key = {"symbols": symbols, "start": start, "end": end,
            "variants": [RETURNS_VARIANT, UNIVERSE_VARIANT]}
     if cache is not None and Path(cache).exists():
-        payload = pd.read_pickle(cache)  # the operator's own cache file
+        payload = pd.read_pickle(cache)  # nosec B301 - the operator's own cache file, written by this script
         if payload.get("key") == key:
             logger.info("using cached bars from %s", cache)
             return payload["data"]
