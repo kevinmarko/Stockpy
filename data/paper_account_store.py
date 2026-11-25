@@ -1192,7 +1192,6 @@ class PaperAccountStore:
             except Exception:
                 return []
 
-        results = []
         self.last_unpriced_symbols = []
         with session_scope(self.Session) as session:
             positions = self._detach_positions(
@@ -1202,8 +1201,14 @@ class PaperAccountStore:
             return []
 
         prices = self._resolve_position_prices(positions)
-        unpriced = set(self.last_unpriced_symbols)
+        return self._position_snapshots(positions, prices)
 
+    def _position_snapshots(self, positions: List[Any], prices: Dict[str, float]) -> List[PositionSnapshot]:
+        """``PositionSnapshot``s for detached ``positions`` marked at ``prices``
+        (from ``_resolve_position_prices``, whose ``last_unpriced_symbols``
+        flags the cost-basis fallbacks)."""
+        unpriced = set(self.last_unpriced_symbols)
+        results: List[PositionSnapshot] = []
         for p in positions:
             current_price = prices.get(p.symbol.upper(), p.avg_entry_price)
             market_value = float(p.qty) * float(current_price)
@@ -1212,7 +1217,7 @@ class PaperAccountStore:
             else:
                 # Short position: gain when current price is lower than entry price
                 unrealized_pl = (float(p.avg_entry_price) - float(current_price)) * abs(float(p.qty))
-            
+
             results.append(PositionSnapshot(
                 symbol=p.symbol,
                 qty=float(p.qty),
@@ -1225,6 +1230,38 @@ class PaperAccountStore:
                 mark_is_estimated=p.symbol.upper().strip() in unpriced,
             ))
         return results
+
+    def get_account_and_positions(self) -> Tuple[AccountSnapshot, List[PositionSnapshot]]:
+        """``(get_account(), get_open_positions())`` from ONE database read and
+        ONE live mark, so the two agree (a fill landing between two separate
+        reads can't split them) and the positions are priced once, not twice.
+
+        Same values as the two calls made back to back. A read-only store
+        missing either table falls back to those two calls, which keep their
+        own missing-table behavior.
+        """
+        if self._readonly:
+            try:
+                insp = inspect(self.engine)
+                both = insp.has_table("paper_account") and insp.has_table("paper_positions")
+            except Exception:
+                both = False
+            if not both:
+                return self.get_account(), self.get_open_positions()
+
+        with session_scope(self.Session) as session:
+            acc = session.query(PaperAccount).filter_by(id=1).first()
+            cash = float(acc.cash_balance) if acc else 0.0
+            positions = self._detach_positions(
+                session.query(PaperPosition).filter(PaperPosition.qty != 0).all()
+            )
+
+        self.last_unpriced_symbols = []
+        if not positions:
+            return AccountSnapshot(equity=cash, cash=cash, buying_power=cash), []
+        snapshots = self._position_snapshots(positions, self._resolve_position_prices(positions))
+        equity = cash + sum(float(ps.market_value) for ps in snapshots)
+        return AccountSnapshot(equity=equity, cash=cash, buying_power=cash), snapshots
 
     def reset_account(self, starting_cash: Optional[float] = None) -> None:
         """

@@ -258,3 +258,91 @@ class TestGetLatestPricesDropsFrozenQuotes:
             "AAPL": self._q("AAPL", 220.5, datetime(2026, 11, 18, 20, 59, tzinfo=timezone.utc)),
         }
         assert get_latest_prices(["AAPL"]) == {}
+
+
+# ---------------------------------------------------------------------------
+# Concurrent calls for the same symbols share one fetch
+# ---------------------------------------------------------------------------
+
+def test_concurrent_calls_for_the_same_symbols_share_one_fetch(monkeypatch):
+    import threading
+
+    import pilots.price_provider as pp_mod
+
+    started, release = threading.Event(), threading.Event()
+    fetches = []
+
+    def slow_fetch(symbols):
+        fetches.append(list(symbols))
+        started.set()
+        release.wait(5)
+        return {"AAPL": 101.0, "MSFT": 202.0}
+
+    monkeypatch.setattr(pp_mod, "_fetch_latest_prices", slow_fetch)
+    results = {}
+    leader = threading.Thread(target=lambda: results.__setitem__("a", get_latest_prices(["aapl", "MSFT"])))
+    leader.start()
+    assert started.wait(5)
+    joined = threading.Event()
+
+    class _SignallingEvent(threading.Event):
+        def wait(self, timeout=None):
+            joined.set()  # the joiner is now waiting on the leader's call
+            return super().wait(timeout)
+
+    call = pp_mod._IN_FLIGHT._calls[("AAPL", "MSFT")]
+    call.done = _SignallingEvent()
+    joiner = threading.Thread(target=lambda: results.__setitem__("b", get_latest_prices(["MSFT", "AAPL"])))
+    joiner.start()
+    assert joined.wait(5)
+    release.set()
+    leader.join(5)
+    joiner.join(5)
+
+    assert len(fetches) == 1
+    assert results["a"] == results["b"] == {"AAPL": 101.0, "MSFT": 202.0}
+    assert results["a"] is not results["b"]  # each caller gets its own dict
+    assert pp_mod._IN_FLIGHT._calls == {}
+
+
+def test_nothing_is_kept_after_a_fetch_finishes(monkeypatch):
+    import pilots.price_provider as pp_mod
+
+    prices = iter([{"AAPL": 1.0}, {"AAPL": 2.0}])
+    monkeypatch.setattr(pp_mod, "_fetch_latest_prices", lambda symbols: next(prices))
+    assert get_latest_prices(["AAPL"]) == {"AAPL": 1.0}
+    assert get_latest_prices(["AAPL"]) == {"AAPL": 2.0}
+
+
+def test_a_joiner_fetches_on_its_own_when_the_shared_fetch_fails(monkeypatch):
+    import pilots.price_provider as pp_mod
+
+    call = pp_mod._InFlightCall()
+    call.done.set()  # finished with no result: the leader's fetch raised
+    monkeypatch.setitem(pp_mod._IN_FLIGHT._calls, ("AAPL",), call)
+    monkeypatch.setattr(pp_mod, "_fetch_latest_prices", lambda symbols: {"AAPL": 3.0})
+    assert get_latest_prices(["AAPL"]) == {"AAPL": 3.0}
+
+
+def test_a_failed_leader_fetch_raises_and_clears_its_entry(monkeypatch):
+    import pilots.price_provider as pp_mod
+
+    def boom(symbols):
+        raise RuntimeError("cutoff unreadable")
+
+    monkeypatch.setattr(pp_mod, "_fetch_latest_prices", boom)
+    with pytest.raises(RuntimeError):
+        get_latest_prices(["AAPL"])
+    assert pp_mod._IN_FLIGHT._calls == {}
+
+
+def test_a_joiner_fetches_on_its_own_when_the_shared_fetch_priced_nothing(monkeypatch):
+    """A provider failure comes back as {}: joiners retry rather than share it."""
+    import pilots.price_provider as pp_mod
+
+    call = pp_mod._InFlightCall()
+    call.result = {}
+    call.done.set()
+    monkeypatch.setitem(pp_mod._IN_FLIGHT._calls, ("AAPL",), call)
+    monkeypatch.setattr(pp_mod, "_fetch_latest_prices", lambda symbols: {"AAPL": 4.0})
+    assert get_latest_prices(["AAPL"]) == {"AAPL": 4.0}
