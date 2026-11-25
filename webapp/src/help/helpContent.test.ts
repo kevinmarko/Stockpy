@@ -136,6 +136,7 @@ describe("Extended-hours paper help (live thresholds, never literals)", () => {
     ...LIVE,
     paper_ext_max_spread_bps: 35,
     paper_ext_limit_buffer_bps: 12,
+    paper_ext_exit_limit_buffer_bps: 25,
     paper_ext_max_quote_age_seconds: 90,
     fmp_paper_starting_cash: 1_000_000,
     forward_test_sleeve_cash: 50_000,
@@ -147,13 +148,22 @@ describe("Extended-hours paper help (live thresholds, never literals)", () => {
     expect(def).toContain("35.0 bps");
     expect(def).toContain("12.0 bps");
     expect(def).toContain("90 seconds");
+    expect(def).toContain("separate limit buffer of 25.0 bps");
     expect(def).toContain("Kelly");
   });
   it("degrades to '—' when thresholds are null", () => {
     const def = glossaryDef("extended-hours fills", null) ?? "";
     expect(def).toContain("— bps");
     expect(def).toContain("— seconds");
-    expect(def).not.toMatch(/\b(35|12|90)\b/);
+    expect(def).toContain("separate limit buffer of — bps");
+    expect(def).not.toMatch(/\b(35|12|90|25)\b/);
+  });
+  it("the paper-broker tab help says which trade-quality caps ship off, not 'all on by default'", () => {
+    const d = TAB_HELP["paper-broker"].description;
+    expect(d).not.toContain("all on by default");
+    expect(d).toContain("2026-11-25");
+    expect(d).toMatch(/entry cap, the sector cap and the run-up filter ship off/);
+    expect(d).toMatch(/ATR stop, the earnings blackout and the calibrated regime stay on/);
   });
   it("paper account size reads starting cash and sleeve budgets from thresholds", () => {
     const def = glossaryDef("paper account size", T) ?? "";

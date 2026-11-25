@@ -391,10 +391,13 @@ def enrich_orders(orders: List[Dict[str, Any]], store: Any = None) -> List[Dict[
     return orders
 
 
-def enrich_positions(rows: List[Dict[str, Any]], store: Any = None) -> List[Dict[str, Any]]:
+def enrich_positions(rows: List[Dict[str, Any]], store: Any = None, *,
+                     snapshot_ids: Optional[Dict[Tuple[str, str], Optional[str]]] = None) -> List[Dict[str, Any]]:
     """Add ``entry_session`` / ``entry_session_source`` / ``entry_ext_quote`` /
     ``session_error`` to each open-position dict (keys ``strategy_id`` +
-    ``symbol``), in place."""
+    ``symbol``), in place. ``snapshot_ids`` (``{(strategy_id, SYMBOL):
+    entry_snapshot_id}``) is the caller's already-read map: when given, no
+    ``paper_positions`` query is made here; None reads it."""
     for r in rows:
         _null(r, _ENTRY_FIELDS + (_ERROR_FIELD,))
     if not rows:
@@ -402,7 +405,7 @@ def enrich_positions(rows: List[Dict[str, Any]], store: Any = None) -> List[Dict
     try:
         engine = _engine_of(store)
         insp = _inspector(engine)
-        snap_ids = _open_position_snapshot_ids(engine, insp)
+        snap_ids = snapshot_ids if snapshot_ids is not None else _open_position_snapshot_ids(engine, insp)
         keyed = [snap_ids.get((str(r.get("strategy_id")), str(r.get("symbol") or "").upper())) for r in rows]
         resolved = _resolve_entries(engine, keyed, insp)
         for r, sid in zip(rows, keyed):

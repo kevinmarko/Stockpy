@@ -14,6 +14,7 @@ import type { PaperBrokerClosedTrade, PaperBrokerOrder, PaperOwnerKind, PaperPor
 import { PortfolioAnalytics } from "../components/paper/PortfolioAnalytics";
 import { PositionWorkbench } from "../components/paper/PositionWorkbench";
 import { fmtUsd } from "../format";
+import { closeReasonLabel } from "../lib/closeReasons";
 import { ExtQuoteDetail } from "../components/paper/ExtQuoteDetail";
 import { PaperSessionIndicator } from "../components/paper/PaperSessionIndicator";
 import { SessionTag } from "../components/paper/SessionTag";
@@ -134,7 +135,7 @@ const ClosedTradeRow = memo(function ClosedTradeRow({
         <td style={{ padding: "12px 16px", textAlign: "right", color: (t.realized_pnl_pct ?? 0) >= 0 ? theme.growth : theme.decline }}>
           {t.realized_pnl_pct != null ? `${(t.realized_pnl_pct * 100).toFixed(2)}%` : "—"}
         </td>
-        <td style={{ padding: "12px 16px", color: theme.textSecondary }}>{t.close_reason}</td>
+        <td style={{ padding: "12px 16px", color: theme.textSecondary }} title={t.close_reason}>{closeReasonLabel(t.close_reason)}</td>
         <td style={{ padding: "12px 16px", textAlign: "center" }}>
           <button
             type="button"
@@ -173,16 +174,28 @@ export function PaperBroker() {
   // when the setting is unavailable. `resetCashInput` holds only what the operator typed.
   // Deliberately a fresh GET /thresholds, not help/thresholds.ts's session-cached loader: a reset
   // must show the starting cash as it is now, and the cached copy can be stale after a settings change.
-  const thresholds = useApi(() => api.getThresholds());
+  // It is fetched when the modal opens, not at mount, so the prefill is current.
+  const [thresholdsData, setThresholdsData] = useState<Awaited<ReturnType<typeof api.getThresholds>> | null>(null);
+  const [thresholdsLoading, setThresholdsLoading] = useState(false);
+  const thresholdsSeq = useRef(0);
+  const loadThresholds = useCallback(() => {
+    const seq = ++thresholdsSeq.current;
+    setThresholdsData(null);
+    setThresholdsLoading(true);
+    api.getThresholds().then(
+      (d) => { if (seq === thresholdsSeq.current) { setThresholdsData(d); setThresholdsLoading(false); } },
+      () => { if (seq === thresholdsSeq.current) { setThresholdsData(null); setThresholdsLoading(false); } },
+    );
+  }, []);
   const [resetCashInput, setResetCashInput] = useState<string | null>(null);
-  const liveStartingCash = thresholds.data?.fmp_paper_starting_cash ?? null;
+  const liveStartingCash = thresholdsData?.fmp_paper_starting_cash ?? null;
   const resetCashText = resetCashInput ?? (liveStartingCash != null ? String(liveStartingCash) : "");
   const resetCash = resetCashText.trim() === "" ? null : Number(resetCashText);
   const resetCashValid = resetCash != null && Number.isFinite(resetCash) && resetCash > 0;
-  const resetCashLoading = thresholds.loading && !thresholds.data;
+  const resetCashLoading = thresholdsLoading;
   // Opening starts from the live setting and closing discards what was typed, so a stale value never persists.
-  const openResetModal = () => { setResetCashInput(null); setShowResetModal(true); };
-  const closeResetModal = () => { setResetCashInput(null); setShowResetModal(false); };
+  const openResetModal = () => { setResetCashInput(null); setShowResetModal(true); loadThresholds(); };
+  const closeResetModal = () => { thresholdsSeq.current++; setThresholdsLoading(false); setResetCashInput(null); setShowResetModal(false); };
   // Which order / closed-trade rows have their extended-hours quote detail open.
   const [openOrders, setOpenOrders] = useState<ReadonlySet<string>>(() => new Set());
   const [openTrades, setOpenTrades] = useState<ReadonlySet<number>>(() => new Set());
@@ -216,8 +229,10 @@ export function PaperBroker() {
 
   const handleReset = async () => {
     if (!resetCashValid || resetCash == null) return;
-    await resetMutation.run(resetCash);
-    if (!resetMutation.error) {
+    // run() resolves undefined when the request failed (the error is on the hook); a stale
+    // `resetMutation.error` read after the await would still be the previous render's value.
+    const result = await resetMutation.run(resetCash);
+    if (result !== undefined) {
       closeResetModal();
       account.reload();
       portfolio.reload();

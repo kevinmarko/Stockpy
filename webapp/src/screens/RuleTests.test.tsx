@@ -197,7 +197,7 @@ describe("RuleTests", () => {
       expect(banner).toHaveTextContent("Re-based");
       expect(banner).toHaveTextContent("Arm A is now the no-caps control");
       expect(banner).toHaveTextContent("excluded from the read");
-      expect(screen.getByTestId("rule-tests-rebase-excluded-s3_entry_rules")).toHaveTextContent("7 excluded (pre-re-base)");
+      expect(screen.getByTestId("rule-tests-rebase-excluded-s3_entry_rules")).toHaveTextContent("7 legs excluded (pre-re-base)");
     });
 
     it("says the excluded count is unavailable when it is null, never 0", async () => {
@@ -238,6 +238,23 @@ describe("RuleTests", () => {
       expect(banner).toHaveTextContent("The study was re-based");
       expect(banner).toHaveTextContent("excluded from the read");
       expect(banner).not.toHaveTextContent("no-caps control");
+    });
+
+    it("the control row label comes from the control arm's entry rules, not from rebased_at", async () => {
+      const mk = (rules: { max_new_entries_per_day: number | null; max_positions_per_sector: number | null; max_runup_20d: number | null }) => ({
+        ...base,
+        arms: base.arms.map((a) => ({ ...a, differs_by: null, entry_rules: a.is_control ? { ...(a.entry_rules ?? {}), ...rules } : a.entry_rules })),
+      }) as RuleStudyDetailResponse;
+      const spy = vi.spyOn(api, "getRuleStudyDetail");
+      spy.mockResolvedValue(mk({ max_new_entries_per_day: null, max_positions_per_sector: null, max_runup_20d: null }));
+      const { unmount } = renderAt("/strategies/rule-tests?study=s3_entry_rules");
+      const row = await screen.findByTestId("rule-tests-arm-s3_entry_rules-A");
+      await waitFor(() => expect(row).toHaveTextContent("no-caps control"));
+      unmount();
+      spy.mockResolvedValue(mk({ max_new_entries_per_day: 3, max_positions_per_sector: null, max_runup_20d: null }));
+      renderAt("/strategies/rule-tests?study=s3_entry_rules");
+      const row2 = await screen.findByTestId("rule-tests-arm-s3_entry_rules-A");
+      await waitFor(() => expect(row2).toHaveTextContent("live entry rules"));
     });
 
     it("labels voided_rebase and voided_pre_fix_seed close reasons, raw code on hover", async () => {

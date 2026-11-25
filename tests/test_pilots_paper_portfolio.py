@@ -408,7 +408,7 @@ def test_detail_closed_trades_carry_exit_session_and_drop_the_context(store, mar
 def test_session_enrichment_failure_never_breaks_the_portfolio(store, marks, monkeypatch):
     from pilots import paper_sessions
 
-    def _boom(rows, store=None):
+    def _boom(rows, store=None, **kw):
         raise RuntimeError("sessions broke")
 
     monkeypatch.setattr(paper_sessions, "enrich_positions", _boom)
@@ -418,3 +418,63 @@ def test_session_enrichment_failure_never_breaks_the_portfolio(store, marks, mon
     assert out["error"] is None and len(out["positions"]) == 1
     row = out["positions"][0]
     assert row["entry_session"] is None and "sessions broke" in row["session_error"]
+
+
+class _InfoStore(pas.PaperAccountStore):
+    """A store whose entry read also returns ``entry_snapshot_id`` (one query)."""
+
+    def open_position_entry_info_by_strategy(self, strategy_ids):
+        ids = [str(i) for i in strategy_ids]
+        with pas.session_scope(self.Session) as session:
+            rows = session.query(pas.PaperPosition.strategy_id, pas.PaperPosition.symbol,
+                                 pas.PaperPosition.entry_ts, pas.PaperPosition.entry_snapshot_id).filter(
+                pas.PaperPosition.qty != 0, pas.PaperPosition.strategy_id.in_(ids)).all()
+        return {(str(a), str(b).upper()): (c, d) for a, b, c, d in rows}
+
+
+def test_detail_enriches_only_the_requested_symbols_legs(store, marks, monkeypatch):
+    from pilots import paper_sessions
+
+    seen = []
+    real = paper_sessions.enrich_positions
+
+    def _spy(rows, store=None, **kw):
+        seen.append([r["symbol"] for r in rows])
+        return real(rows, store, **kw)
+
+    monkeypatch.setattr(paper_sessions, "enrich_positions", _spy)
+    marks.update({"AAPL": 110.0, "MSFT": 200.0, "NVDA": 300.0})
+    _add_position(store, "AAPL", "main_pipeline", 2.0, 100.0, entry=NOW)
+    _add_position(store, "AAPL", "module/x", 1.0, 100.0, entry=NOW)
+    _add_position(store, "MSFT", "main_pipeline", 1.0, 190.0, entry=NOW)
+    _add_position(store, "NVDA", "main_pipeline", 1.0, 290.0, entry=NOW)
+    out = pp.compute_position_detail("AAPL", now=NOW)
+    assert seen == [["AAPL", "AAPL"]]
+    assert len(out["legs"]) == 2 and all("entry_session" in leg for leg in out["legs"])
+    seen.clear()
+    pp.compute_position_detail("ZZZZ", now=NOW)  # not held: nothing to enrich
+    assert all(rows == [] for rows in seen)
+    seen.clear()
+    assert len(pp.compute_portfolio(now=NOW)["positions"]) == 4
+    assert len(seen) == 1 and sorted(seen[0]) == ["AAPL", "AAPL", "MSFT", "NVDA"]
+
+
+def test_portfolio_reuses_snapshot_ids_without_a_second_positions_read(marks, monkeypatch):
+    from pilots import paper_sessions
+
+    s = _InfoStore()
+    with pas.session_scope(s.Session) as session:
+        if session.query(pas.PaperAccount).filter_by(id=1).first() is None:
+            session.add(pas.PaperAccount(id=1, cash_balance=10_000.0))
+    marks["AAPL"] = 110.0
+    _add_position(s, "AAPL", "main_pipeline", 2.0, 100.0, entry=NOW,
+                  snapshot_indicators={"rsi": 50.0})
+
+    def _no_requery(*a, **k):
+        raise AssertionError("_open_position_snapshot_ids must not run when snapshot_ids are passed")
+
+    monkeypatch.setattr(paper_sessions, "_open_position_snapshot_ids", _no_requery)
+    for out in (pp.compute_portfolio(store=s, now=NOW), pp.compute_position_detail("AAPL", store=s, now=NOW)):
+        row = (out.get("positions") or out["legs"])[0]
+        assert row.get("session_error") is None
+        assert row["entry_session"] is not None or row["entry_session_source"] is None

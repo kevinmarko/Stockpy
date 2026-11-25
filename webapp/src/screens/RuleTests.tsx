@@ -15,6 +15,7 @@ import { useAutoPoll } from "../hooks/useAutoPoll";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { fmtDate, fmtDateTime } from "../format";
 import { theme } from "../theme";
+import { closeReasonLabel } from "../lib/closeReasons";
 import { Modal } from "../components/Modal";
 import { Toggle } from "../components/Toggle";
 import { TabGuide } from "../components/TabGuide";
@@ -332,15 +333,6 @@ function S1Pane() {
 // Study pane (S2, S3)
 // ---------------------------------------------------------------------------
 
-/** Close-reason codes shown as words; an unknown code is shown as-is, never guessed. */
-const CLOSE_REASON_LABELS: Record<string, string> = {
-  voided_rebase: "Voided (pre-re-base arm)",
-  voided_pre_fix_seed: "Voided (pre-fix seed)",
-};
-export function closeReasonLabel(code: string): string {
-  return CLOSE_REASON_LABELS[code] ?? code;
-}
-
 /**
  * What the re-base did to the control, derived from the arm definitions only (never per-arm outcomes).
  * Null when the defs are not loaded or the study is not an entry study.
@@ -373,7 +365,7 @@ function RebaseBanner({ study: s, detail, loading }: { study: RuleStudy; detail:
       <span data-testid={`rule-tests-rebase-excluded-${s.study_id}`}>
         {detail == null
           ? loading ? "loading…" : "excluded count unavailable"
-          : excluded == null ? "excluded count unavailable" : `${excluded} excluded (pre-re-base)`}
+          : excluded == null ? "excluded count unavailable" : `${excluded} ${excluded === 1 ? "leg" : "legs"} excluded (pre-re-base)`}
       </span>
     </Notice>
   );
@@ -567,6 +559,13 @@ function ReadPointChecklist({ study: s }: { study: ReadableStudy }) {
   );
 }
 
+/** Control-arm label from its own entry rules (all three caps null = no caps); unknown rules are not guessed. */
+function controlRuleLabel(r: RuleStudyDetailResponse["arms"][number]["entry_rules"] | undefined): string {
+  if (r == null) return "see Arms tab";
+  const noCaps = r.max_new_entries_per_day == null && r.max_positions_per_sector == null && r.max_runup_20d == null;
+  return noCaps ? "no-caps control" : "live entry rules";
+}
+
 function ArmTable({ study: s, detail }: { study: ReadableStudy; detail: RuleStudyDetailResponse | null }) {
   const p = s.preregistered;
   const pr = s.progress;
@@ -612,7 +611,7 @@ function ArmTable({ study: s, detail }: { study: ReadableStudy; detail: RuleStud
                 </td>
                 <td style={{ color: theme.textSecondary }}>
                   {isEntry
-                    ? (def?.differs_by ?? (isControl ? (p.rebased_at ? "no-caps control" : "live entry rules") : "see Arms tab"))
+                    ? (def?.differs_by ?? (isControl ? controlRuleLabel(def?.entry_rules) : "see Arms tab"))
                     : `${p.arms[arm]}× ATR stop`}
                 </td>
                 <td className="num">{cell(legs?.open)}</td>

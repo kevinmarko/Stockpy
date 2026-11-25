@@ -21,6 +21,7 @@ const DASH = "—";
 
 /** Last good data older than this is shown as "Unknown", never as an old state. */
 export const SESSION_MAX_AGE_MS = 5 * 60_000;
+const AGE_RECHECK_MS = 30_000;
 
 function useTabVisible(): boolean {
   const [visible, setVisible] = useState(() => typeof document === "undefined" || document.visibilityState !== "hidden");
@@ -133,6 +134,20 @@ function PaperSessionIndicatorImpl() {
   const { data, error, loading, reload, stale, cachedAt } = useApi<PaperSessionStatus>(() => api.getPaperBrokerSession());
   const visible = useTabVisible();
   usePoll(reload, SESSION_POLL_MS, visible);
+  // The poll does not fire on re-enable, so refetch the moment the tab becomes visible again
+  // (after hours hidden the held payload is old; the age check below covers the gap until it lands).
+  const wasVisible = useRef(visible);
+  useEffect(() => {
+    if (visible && !wasVisible.current) reload();
+    wasVisible.current = visible;
+  }, [visible, reload]);
+  // Re-render periodically so the age check runs on every render path even with no new data.
+  const [, setNowTick] = useState(0);
+  useEffect(() => {
+    if (!visible) return;
+    const id = setInterval(() => setNowTick((n) => n + 1), AGE_RECHECK_MS);
+    return () => clearInterval(id);
+  }, [visible]);
 
   // useApi nulls `data` on a hard error: hold the last live payload ourselves.
   const lastGood = useRef<{ data: PaperSessionStatus; at: number } | null>(null);
@@ -147,7 +162,10 @@ function PaperSessionIndicatorImpl() {
   const refMs = stale ? (cachedAt ? Date.parse(cachedAt) : Number.NaN) : (lastGood.current?.at ?? Number.NaN);
   const degraded = Boolean(error) || stale;
   const tooOld = degraded && !(Date.now() - refMs <= SESSION_MAX_AGE_MS);
-  const body: PaperSessionStatus | null = shown && tooOld
+  // Applies to every render, not only a degraded one: a payload older than the limit (or with an
+  // unreadable generated_at) can no longer say what the session clock is now.
+  const payloadOld = shown != null && !(Date.now() - Date.parse(shown.generated_at) <= SESSION_MAX_AGE_MS);
+  const body: PaperSessionStatus | null = shown && (tooOld || payloadOld)
     ? { ...shown, state: "unknown", session: null, window_start: null, window_end: null, reason: null }
     : shown;
 
@@ -159,6 +177,11 @@ function PaperSessionIndicatorImpl() {
       {body ? (
         <>
           <IndicatorBody status={body} />
+          {payloadOld && (
+            <div data-testid="paper-session-age-note" style={{ marginTop: 8, fontSize: 12, color: theme.caution }}>
+              Status is older than 5 minutes
+            </div>
+          )}
           {degraded && (
             <div data-testid="paper-session-stale-note" style={{ marginTop: 8, fontSize: 12, color: theme.caution }}>
               {error

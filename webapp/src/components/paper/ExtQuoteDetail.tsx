@@ -11,8 +11,8 @@ import { theme } from "../../theme";
 export const NO_EXT_QUOTE_TEXT = "No extended-hours quote recorded (regular-session fill or not recorded)";
 export const REGULAR_FILL_NO_QUOTE_TEXT = "Regular-session fill: no bid/ask quote is recorded";
 export const NO_EXT_QUOTE_UNRECORDED_TEXT = "No extended-hours quote recorded (session not recorded)";
-export const EXT_ROW_NO_QUOTE_TEXT = "No extended-hours quote recorded for this fill";
-export const EXT_SELL_QUOTE_TEXT = "exit quote: see the closed trade";
+export const EXT_ROW_NO_QUOTE_TEXT =
+  "No extended-hours quote recorded on this order (a closing fill's quote is on its closed trade)";
 
 const DASH = "—";
 
@@ -28,16 +28,10 @@ function usd(v: number | null | undefined): string {
 
 export interface ExtQuoteDetailProps {
   quote: PaperExtQuote | null | undefined;
-  /** Order rows: an extended SELL has no quote on the order row. */
+  /** Order side; unused for the text (an order row cannot tell whether it closes a position). */
   side?: "BUY" | "SELL" | null;
   /** True when the row is an extended-hours one (pre/post). Used for the SELL pointer only. */
   extended?: boolean;
-  /**
-   * True when the order closes a position (it has no entry snapshot, so its quote is on the
-   * closed trade). Defaults to side === "SELL". A BUY that covers a short is closing too, but an
-   * order row does not say whether a short existed, so the caller passes it only when it knows.
-   */
-  isClosing?: boolean;
   title?: string;
   /** Set when the quote lookup failed: shown instead of any "no quote" text. */
   error?: string | null;
@@ -45,19 +39,16 @@ export interface ExtQuoteDetailProps {
   session?: PaperSession | null;
 }
 
-function ExtQuoteDetailImpl({ quote, side, extended, isClosing, title, error, session }: ExtQuoteDetailProps) {
+function ExtQuoteDetailImpl({ quote, extended, title, error, session }: ExtQuoteDetailProps) {
   if (!quote) {
-    const sellPointer = !!extended && (isClosing ?? side === "SELL");
     return (
       <div data-testid="ext-quote-empty" style={{ color: theme.textSecondary, fontSize: 13 }}>
         {title && <strong style={{ color: theme.textPrimary, marginRight: 6 }}>{title}</strong>}
         {error
           ? `Quote lookup failed: ${error}`
-          : sellPointer
-            ? EXT_SELL_QUOTE_TEXT
-            : extended
-              ? EXT_ROW_NO_QUOTE_TEXT
-              : session === "regular"
+          : extended
+            ? EXT_ROW_NO_QUOTE_TEXT
+            : session === "regular"
               ? REGULAR_FILL_NO_QUOTE_TEXT
               : session === null
                 ? NO_EXT_QUOTE_UNRECORDED_TEXT

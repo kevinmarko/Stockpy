@@ -470,3 +470,20 @@ def test_settings_block_has_exit_limit_buffer(monkeypatch):
                         types.SimpleNamespace(PAPER_EXT_EXIT_LIMIT_BUFFER_BPS=float("nan")))
     assert ps._settings_block()["exit_limit_buffer_bps"] is None
     assert ps.session_status_fallback(RuntimeError("x"))["settings"]["exit_limit_buffer_bps"] is None
+
+
+def test_given_snapshot_ids_skip_the_positions_requery(store, monkeypatch):
+    _add(store, PaperPosition(symbol="AAPL", strategy_id="main_pipeline", qty=2.0, avg_entry_price=100.0,
+                              entry_ts=PRE_TS, entry_snapshot_id="s1"),
+         _snap("s1", "o1", {"session": "pre", "ext_quote": FULL_QUOTE}))
+
+    def _boom(*a, **k):
+        raise AssertionError("must not re-read paper_positions")
+
+    monkeypatch.setattr(ps, "_open_position_snapshot_ids", _boom)
+    out = ps.enrich_positions([{"symbol": "AAPL", "strategy_id": "main_pipeline"}], store,
+                              snapshot_ids={("main_pipeline", "AAPL"): "s1"})
+    assert out[0]["entry_session"] == "pre" and out[0]["session_error"] is None
+    # an empty map is "given": positions without a snapshot stay null, still no re-read
+    out = ps.enrich_positions([{"symbol": "AAPL", "strategy_id": "main_pipeline"}], store, snapshot_ids={})
+    assert out[0]["entry_session"] is None and out[0]["session_error"] is None

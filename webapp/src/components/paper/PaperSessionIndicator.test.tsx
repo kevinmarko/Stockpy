@@ -10,7 +10,7 @@ vi.mock("../../api/client", async (importOriginal) => {
 });
 
 const BASE: PaperSessionStatus = {
-  generated_at: "2026-11-25T21:00:00Z", state: "post", session: "post", clock_source: "offline_calendar",
+  generated_at: new Date().toISOString(), state: "post", session: "post", clock_source: "offline_calendar",
   ext_skips_scope: "main_pipeline entries only", window_start: "2026-11-25T21:00:00Z",
   window_end: "2026-11-26T01:00:00Z", reason: null,
   settings: { max_spread_bps: 50, limit_buffer_bps: 10, max_quote_age_seconds: 30, exit_limit_buffer_bps: 50 },
@@ -136,8 +136,43 @@ describe("PaperSessionIndicator", () => {
     expect(api.getPaperBrokerSession).toHaveBeenCalledTimes(1);
     vis.mockReturnValue("visible");
     await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
-    await act(async () => { vi.advanceTimersByTime(SESSION_POLL_MS); await Promise.resolve(); });
+    // Refetches immediately on becoming visible, without waiting for the next poll.
     expect(api.getPaperBrokerSession).toHaveBeenCalledTimes(2);
+    await act(async () => { vi.advanceTimersByTime(SESSION_POLL_MS); await Promise.resolve(); });
+    expect(api.getPaperBrokerSession).toHaveBeenCalledTimes(3);
+    vis.mockRestore();
+  });
+
+  it("a payload older than 5 minutes is shown as Unknown with a note even with no error", async () => {
+    vi.mocked(api.getPaperBrokerSession).mockResolvedValue({ ...BASE, generated_at: new Date(Date.now() - 10 * 60_000).toISOString() });
+    render(<PaperSessionIndicator />);
+    expect(await screen.findByTestId("paper-session-state")).toHaveTextContent("Unknown");
+    expect(screen.getByTestId("paper-session-age-note")).toHaveTextContent("Status is older than 5 minutes");
+  });
+
+  it("an unparseable generated_at is shown as Unknown with the age note", async () => {
+    vi.mocked(api.getPaperBrokerSession).mockResolvedValue({ ...BASE, generated_at: "not-a-date" });
+    render(<PaperSessionIndicator />);
+    expect(await screen.findByTestId("paper-session-state")).toHaveTextContent("Unknown");
+    expect(screen.getByTestId("paper-session-age-note")).toBeInTheDocument();
+  });
+
+  it("a fresh payload has no age note, and a held payload ages out on a re-render without new data", async () => {
+    vi.useFakeTimers();
+    vi.mocked(api.getPaperBrokerSession).mockResolvedValue(BASE);
+    const vis = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    render(<PaperSessionIndicator />);
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.queryByTestId("paper-session-age-note")).toBeNull();
+    expect(screen.getByTestId("paper-session-state")).toHaveTextContent("After-hours");
+    // Hidden for hours: no poll ran. On return the stale state must not show as live.
+    vi.setSystemTime(Date.now() + 3 * 3600_000);
+    vi.mocked(api.getPaperBrokerSession).mockImplementation(() => new Promise<PaperSessionStatus>(() => {}));
+    vis.mockReturnValue("visible");
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    expect(api.getPaperBrokerSession).toHaveBeenCalledTimes(2);
+    expect(screen.getByTestId("paper-session-state")).toHaveTextContent("Unknown");
+    expect(screen.getByTestId("paper-session-age-note")).toBeInTheDocument();
     vis.mockRestore();
   });
 

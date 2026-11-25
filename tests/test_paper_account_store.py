@@ -1403,3 +1403,32 @@ def test_entry_snapshot_client_order_id_index_exists_after_write_init(tmp_path):
     s2 = PaperAccountStore(db_url=f"sqlite:///{tmp_path / 'idx.db'}")
     names = {i["name"] for i in inspect(s2.engine).get_indexes("paper_entry_snapshots")}
     assert "ix_paper_entry_snapshots_client_order_id" in names
+
+
+def test_open_position_entry_info_by_strategy_one_read(store):
+    """(entry_ts, entry_snapshot_id) per open position, in one read; unknown
+    values stay None (pilots/paper_portfolio.py uses it for the session tags)."""
+    from datetime import datetime
+
+    with session_scope(store.Session) as s:
+        s.add(PaperPosition(symbol="AAPL", strategy_id="main_pipeline", qty=2.0, avg_entry_price=100.0,
+                            entry_ts=datetime(2026, 11, 25, 15, 0), entry_snapshot_id="snap_a"))
+        s.add(PaperPosition(symbol="msft", strategy_id="main_pipeline", qty=1.0, avg_entry_price=50.0))
+        s.add(PaperPosition(symbol="GONE", strategy_id="main_pipeline", qty=0.0, avg_entry_price=10.0,
+                            entry_snapshot_id="snap_closed"))
+        s.add(PaperPosition(symbol="AAPL", strategy_id="module/x", qty=1.0, avg_entry_price=100.0,
+                            entry_snapshot_id="snap_other"))
+    info = store.open_position_entry_info_by_strategy(["main_pipeline"])
+    assert info == {
+        ("main_pipeline", "AAPL"): (datetime(2026, 11, 25, 15, 0), "snap_a"),
+        ("main_pipeline", "MSFT"): (None, None),
+    }
+    assert store.open_position_entry_info_by_strategy([]) == {}
+
+
+def test_open_position_entry_info_by_strategy_missing_table(tmp_path):
+    """A fresh database with no paper_positions table yet means no positions."""
+    db_file = tmp_path / "empty.db"
+    sqlite3.connect(db_file).close()
+    ro = PaperAccountStore(db_url=f"sqlite:///{db_file}", readonly=True)
+    assert ro.open_position_entry_info_by_strategy(["main_pipeline"]) == {}

@@ -303,6 +303,42 @@ describe("PaperBroker", () => {
     });
   });
 
+  it("a failed reset keeps the modal open and shows the error", async () => {
+    vi.mocked(api.getThresholds).mockResolvedValue({ fmp_paper_starting_cash: 1000000 } as never);
+    vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({ equity: 105000, cash: 50000, buying_power: 100000 });
+    vi.mocked(api.getPaperBrokerOrders).mockResolvedValue([]);
+    vi.mocked(api.resetPaperBroker).mockRejectedValue(new Error("reset blew up"));
+    render(
+      <MemoryRouter>
+        <PaperBroker />
+      </MemoryRouter>
+    );
+    expect(await screen.findByText("$105,000.00")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Reset Paper Account"));
+    await waitFor(() => expect(screen.getByLabelText("Starting cash")).toHaveValue(1000000));
+    fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+    expect(await screen.findByText("reset blew up")).toBeInTheDocument();
+    expect(screen.getByText("Reset Paper Broker", { selector: "h2" })).toBeInTheDocument();
+  });
+
+  it("the reset prefill is fetched when the modal opens, not at mount", async () => {
+    vi.mocked(api.getThresholds).mockReset();
+    vi.mocked(api.getThresholds).mockResolvedValueOnce({ fmp_paper_starting_cash: 2000000 } as never);
+    vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({ equity: 105000, cash: 50000, buying_power: 100000 });
+    vi.mocked(api.getPaperBrokerOrders).mockResolvedValue([]);
+    render(
+      <MemoryRouter>
+        <PaperBroker />
+      </MemoryRouter>
+    );
+    expect(await screen.findByText("$105,000.00")).toBeInTheDocument();
+    const before = vi.mocked(api.getThresholds).mock.calls.length;
+    fireEvent.click(screen.getByText("Reset Paper Account"));
+    expect(screen.getByLabelText("Starting cash")).toBeDisabled();
+    await waitFor(() => expect(screen.getByLabelText("Starting cash")).toHaveValue(2000000));
+    expect(vi.mocked(api.getThresholds).mock.calls.length).toBe(before + 1);
+  });
+
   it("reset cash is empty (not a guessed number) when the live setting is unavailable", async () => {
     vi.mocked(api.getThresholds).mockResolvedValue({ fmp_paper_starting_cash: null } as never);
     vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({ equity: 105000, cash: 50000, buying_power: 100000 });
@@ -335,7 +371,8 @@ describe("PaperBroker", () => {
     expect(screen.getByLabelText("Starting cash")).toHaveValue(123);
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     fireEvent.click(screen.getByText("Reset Paper Account"));
-    expect(screen.getByLabelText("Starting cash")).toHaveValue(1000000);
+    // Reopening refetches the live setting; the typed value is gone.
+    await waitFor(() => expect(screen.getByLabelText("Starting cash")).toHaveValue(1000000));
   });
 
   it("an order's session_error reaches its quote detail only, not its session tag; the fill is not blamed on a missing quote", async () => {

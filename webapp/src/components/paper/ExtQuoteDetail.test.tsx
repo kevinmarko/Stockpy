@@ -45,17 +45,13 @@ describe("ExtQuoteDetail", () => {
     );
   });
 
-  it("an extended BUY with no quote is not called a regular-session fill; isClosing shows the pointer", () => {
+  it("an extended-hours row with no quote says the quote is not on this order and points closing fills at the closed trade", () => {
+    const expected = "No extended-hours quote recorded on this order (a closing fill's quote is on its closed trade)";
     const { rerender } = render(<ExtQuoteDetail quote={null} side="BUY" extended session="post" />);
-    expect(screen.getByTestId("ext-quote-empty")).toHaveTextContent("No extended-hours quote recorded for this fill");
+    expect(screen.getByTestId("ext-quote-empty")).toHaveTextContent(expected);
     expect(screen.getByTestId("ext-quote-empty")).not.toHaveTextContent("regular-session");
-    rerender(<ExtQuoteDetail quote={null} side="BUY" extended isClosing session="post" />);
-    expect(screen.getByTestId("ext-quote-empty")).toHaveTextContent("exit quote: see the closed trade");
-  });
-
-  it("an extended SELL order points at the closed trade", () => {
-    render(<ExtQuoteDetail quote={null} side="SELL" extended />);
-    expect(screen.getByTestId("ext-quote-empty")).toHaveTextContent("exit quote: see the closed trade");
+    rerender(<ExtQuoteDetail quote={null} side="SELL" extended session="pre" />);
+    expect(screen.getByTestId("ext-quote-empty")).toHaveTextContent(expected);
   });
 
   it("a regular SELL order gets the plain no-quote text", () => {
