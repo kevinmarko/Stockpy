@@ -504,23 +504,54 @@ class TestDividendExactlyOnceAndAttribution:
         _open(store, qty=40.0, sid="module/momentum")
         store.accrue_dividend("X", EX, 0.5, None)
         store.pay_due_dividends(EX)
-        stats = store.closed_trade_stats_by_strategy(["main_pipeline", "module/momentum", "other"])
-        assert stats["main_pipeline"]["income_pnl"] == pytest.approx(50.0)
-        assert stats["module/momentum"]["income_pnl"] == pytest.approx(20.0)
-        assert stats["module/momentum"]["realized_pnl"] == pytest.approx(20.0)
-        assert stats["module/momentum"]["n"] == 0 and stats["module/momentum"]["wins"] == 0
-        assert "other" not in stats
+        income = store.corporate_action_income_by_strategy(["main_pipeline", "module/momentum", "other"])
+        assert income == {"main_pipeline": pytest.approx(50.0), "module/momentum": pytest.approx(20.0)}
+        # The closed-trade stats contract is unchanged: no row for an income-only id.
+        assert store.closed_trade_stats_by_strategy(["main_pipeline", "module/momentum"]) == {}
 
-    def test_income_added_to_trade_realized(self):
+    def test_realized_pnl_stays_trades_only(self):
         store = _store()
         _open(store, qty=100.0, sid="a")
         store.accrue_dividend("X", EX, 1.0, None)
         assert store.apply_fill("c", "X", "sell", 100.0, 101.0, 0.0, strategy_id="a")
         st = store.closed_trade_stats_by_strategy(["a"])["a"]
-        assert st["trade_realized_pnl"] == pytest.approx(100.0)
-        assert st["income_pnl"] == pytest.approx(100.0)
-        assert st["realized_pnl"] == pytest.approx(200.0)
-        assert st["n"] == 1
+        assert st == {"n": 1, "realized_pnl": pytest.approx(100.0), "wins": 1,
+                      "last_exit_ts": st["last_exit_ts"]}
+        assert store.corporate_action_income_by_strategy(["a"]) == {"a": pytest.approx(100.0)}
+
+    def test_sleeve_equity_includes_labelled_income(self):
+        from execution.forward_test_sleeves import SleeveState, SleeveTarget, plan_sleeve
+
+        target = SleeveTarget(strategy_id="spy/x", strategy="spy", variant="x", exposure=1.0,
+                              as_of="2026-03-02", reason=None)
+        no_income = plan_sleeve(target, SleeveState(), price=100.0, sleeve_cash=10_000.0, band=0.0)
+        with_income = plan_sleeve(target, SleeveState(income_pnl=100.0), price=100.0,
+                                  sleeve_cash=10_000.0, band=0.0)
+        assert with_income.sleeve_equity - no_income.sleeve_equity == pytest.approx(100.0)
+
+    def test_module_sleeve_equity_includes_income(self):
+        from datetime import date as _date
+
+        from execution.module_sleeves import ModuleSelection, plan_module_sleeve
+
+        sel = ModuleSelection("module/m", "m", targets=[])
+        kw = dict(quotes={}, sleeve_cash=5_000.0, k=5, session_date=_date(2026, 3, 2))
+        base = plan_module_sleeve(sel, {}, realized_pnl=10.0, **kw)
+        plus = plan_module_sleeve(sel, {}, realized_pnl=10.0, income_pnl=25.0, **kw)
+        assert plus.sleeve_equity - base.sleeve_equity == pytest.approx(25.0)
+
+    def test_forward_tests_read_reports_income_apart(self, tmp_path):
+        from execution.forward_test_ids import all_sleeves
+        from pilots.forward_tests import forward_test_rows
+
+        sid = all_sleeves()[0][0]
+        store = _store()
+        _open(store, symbol="SPY", qty=10.0, sid=sid)
+        store.accrue_dividend("SPY", EX, 1.5, None)
+        out = forward_test_rows(store=store, output_dir=tmp_path)
+        row = next(r for r in out["sleeves"] if r["strategy_id"] == sid)
+        assert row["income_pnl"] == pytest.approx(15.0)
+        assert row["realized_pnl"] == 0.0 and row["closed_trades"] == 0
 
     def test_dividend_is_not_a_trade(self):
         from transactions_store import TransactionsStore

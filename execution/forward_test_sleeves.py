@@ -277,6 +277,9 @@ class SleeveState:
     market_value: float = 0.0
     unrealized_pl: float = 0.0
     realized_pnl: float = 0.0
+    #: Paper dividend income (corporate actions) booked for this sleeve:
+    #: part of its equity, never a trade (kept apart from realized_pnl).
+    income_pnl: float = 0.0
     mark_is_estimated: bool = False
 
 
@@ -309,9 +312,26 @@ def _qty(x: float) -> float:
     return math.trunc(x * 1e6) / 1e6
 
 
+def sleeve_income_by_strategy(store: Any, ids: Any) -> Dict[str, float]:
+    """``{strategy_id: dividend income}`` from the paper corporate-actions
+    ledger (``PaperAccountStore.corporate_action_income_by_strategy``), {} when
+    the store has no such read. A failed read logs and returns {}: the sleeve
+    then sizes on trades only, as before the ledger existed (never a made-up
+    number). Shared by the forward-test, module and rule-arm sleeves."""
+    fn = getattr(store, "corporate_action_income_by_strategy", None)
+    if not callable(fn):
+        return {}
+    try:
+        return {str(k): float(v) for k, v in (fn(list(ids)) or {}).items()}
+    except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
+        logger.warning("sleeves: dividend income unreadable (%s); equity uses trades only", exc)
+        return {}
+
+
 def sleeve_equity(sleeve_cash: float, realized_pnl: float, unrealized_pl: float) -> float:
     """A sleeve's equity: its starting notional plus its own realized P&L (net
-    of costs) and the unrealized P&L of what it holds now. Shared by the SPY
+    of costs; callers add the sleeve's paper dividend income, reported apart
+    as ``income_pnl``) and the unrealized P&L of what it holds now. Shared by the SPY
     forward-test sleeves and the signal-module sleeves. NaN in -> NaN out
     (callers skip a sleeve whose equity is not finite and positive)."""
     return float(sleeve_cash) + float(realized_pnl) + float(unrealized_pl)
@@ -334,7 +354,7 @@ def plan_sleeve(
         return SleevePlan(sid, nan, nan, skip="no usable SPY price")
     if state.held_qty and state.mark_is_estimated:
         return SleevePlan(sid, nan, nan, skip="position mark is estimated (no live quote)")
-    equity = sleeve_equity(sleeve_cash, state.realized_pnl,
+    equity = sleeve_equity(sleeve_cash, state.realized_pnl + state.income_pnl,
                            state.unrealized_pl if state.held_qty else 0.0)
     if not (math.isfinite(equity) and equity > 0):
         return SleevePlan(sid, equity, nan, skip="sleeve equity is not positive")
@@ -644,6 +664,9 @@ async def run_forward_tests(
             )
         for sid, st in stats.items():
             states.setdefault(sid, SleeveState()).realized_pnl = float(st["realized_pnl"])
+        income = await asyncio.to_thread(sleeve_income_by_strategy, store, ids)
+        for sid, amt in income.items():
+            states.setdefault(sid, SleeveState()).income_pnl = amt
 
         sleeve_cash = float(settings.FORWARD_TEST_SLEEVE_CASH)
         band = float(settings.FORWARD_TEST_REBALANCE_BAND)
@@ -876,6 +899,7 @@ async def run_forward_tests(
                 "exposure": _json_num(t.exposure), "as_of": t.as_of,
                 "target_reason": t.reason, "held_qty": _json_num(st.held_qty),
                 "sleeve_equity": _json_num(p.sleeve_equity),
+                "income_pnl": _json_num(st.income_pnl),
                 "target_qty": _json_num(p.target_qty), "skip": p.skip,
                 "orders": results.get(t.strategy_id, []),
             })

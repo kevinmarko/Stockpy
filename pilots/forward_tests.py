@@ -5,7 +5,7 @@ variant of the SPY timing strategies, paper-traded by
 ``execution/forward_test_sleeves.py``). Two sources, each reported as it is:
 
 * the paper ledger (``PaperAccountStore``, read-only, no quote fetch): open
-  position qty and entry price, closed trades, wins, realized P&L net of costs;
+  position qty and entry price, closed trades, wins, realized P&L net of costs (closed trades only), paper dividend income (``income_pnl``, apart);
 * the latest cycle's targets file (``OUTPUT_DIR/forward_tests/
   forward_test_targets.json``): target exposure and its as-of bar, the
   sleeve's marked equity, the skip reason and the orders that cycle placed.
@@ -78,6 +78,15 @@ def forward_test_rows(*, output_dir: Optional[Path] = None, store: Any = None) -
     except Exception as exc:  # noqa: BLE001
         ledger_error = f"paper ledger unavailable: {type(exc).__name__}"
         logger.error("forward tests: %s", exc)
+    # Paper dividend income per sleeve (corporate-actions ledger), shown apart
+    # from realized trade P&L. None = unreadable (never a made-up 0).
+    income: Optional[Dict[str, float]] = None
+    if not ledger_error:
+        try:
+            fn = getattr(store, "corporate_action_income_by_strategy", None)
+            income = dict(fn(ids) or {}) if callable(fn) else {}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("forward tests: dividend income unreadable (%s)", exc)
 
     pilot_labels = set()
     try:
@@ -105,6 +114,7 @@ def forward_test_rows(*, output_dir: Optional[Path] = None, store: Any = None) -
             "closed_trades": None if ledger_error else int((st or {}).get("n", 0)),
             "wins": None if ledger_error else int((st or {}).get("wins", 0)),
             "realized_pnl": None if ledger_error else _num((st or {}).get("realized_pnl", 0.0)),
+            "income_pnl": None if income is None else _num(income.get(sid, 0.0)),
             "last_exit_ts": (st or {}).get("last_exit_ts"),
             "target_exposure": _num(t.get("exposure")),
             "target_as_of": t.get("as_of"),

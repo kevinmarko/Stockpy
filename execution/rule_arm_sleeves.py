@@ -568,6 +568,8 @@ class _Sleeve:
     positions: List[Any] = field(default_factory=list)
     entries_allowed: bool = False
     realized: float = 0.0
+    #: Paper dividend income (corporate actions): in equity, reported apart.
+    income: float = 0.0
     unrealized: float = 0.0
     fees: float = 0.0
     equity: float = float("nan")
@@ -704,17 +706,32 @@ def _realized_since(store: Any, sids: Sequence[str], since: datetime) -> Dict[st
                         or_(PaperClosedTrade.entry_ts.is_(None), PaperClosedTrade.entry_ts >= naive))
                 .group_by(PaperClosedTrade.strategy_id)
                 .all())
-    out = {str(sid): {"realized_pnl": float(pnl or 0.0)} for sid, pnl in rows if sid}
-    # Paper dividend income (corporate actions) with an ex-date on/after the
-    # start counts toward the re-based arm's equity, like its trades.
-    income_fn = getattr(store, "corporate_action_income_by_strategy", None)
-    if callable(income_fn):
-        from zoneinfo import ZoneInfo
+    return {str(sid): {"realized_pnl": float(pnl or 0.0)} for sid, pnl in rows if sid}
 
-        since_et = since.astimezone(ZoneInfo("America/New_York")).date().isoformat()
-        for sid, income in (income_fn(ids, since_ex_date=since_et) or {}).items():
-            out.setdefault(str(sid), {"realized_pnl": 0.0})["realized_pnl"] += float(income)
-    return out
+
+def _income_by_sid(store: Any, ids: Sequence[str],
+                   since_by_sid: Mapping[str, Optional[datetime]]) -> Dict[str, float]:
+    """Paper dividend income per sleeve (corporate-actions ledger), kept apart
+    from realized trade P&L. A re-based sleeve counts only ex-dates on/after
+    its start (ET date). {} when the store has no such read."""
+    fn = getattr(store, "corporate_action_income_by_strategy", None)
+    if not callable(fn):
+        return {}
+    from zoneinfo import ZoneInfo
+
+    out: Dict[str, float] = {}
+    plain = [x for x in ids if since_by_sid.get(x) is None]
+    if plain:
+        out.update(fn(plain) or {})
+    groups: Dict[str, List[str]] = {}
+    for x in ids:
+        since = since_by_sid.get(x)
+        if since is not None:
+            groups.setdefault(since.astimezone(ZoneInfo("America/New_York")).date().isoformat(),
+                              []).append(x)
+    for since_et, members in groups.items():
+        out.update(fn(members, since_ex_date=since_et) or {})
+    return {str(k): float(v) for k, v in out.items()}
 
 
 def _read_cycle_state(store: Any, sids: Sequence[str], held_sids: Sequence[str],
@@ -750,6 +767,11 @@ def _read_cycle_state(store: Any, sids: Sequence[str], held_sids: Sequence[str],
         out["stats"] = stats
     except Exception as exc:  # noqa: BLE001 -- realized P&L unknown: no new entries
         logger.warning("rule-arm sleeves: closed-trade stats unreadable (%s)", exc)
+    try:
+        out["income"] = _income_by_sid(store, ids, dict(since_by_sid or {}))
+    except Exception as exc:  # noqa: BLE001 -- income unknown: equity on trades only, as before the ledger
+        logger.warning("rule-arm sleeves: dividend income unreadable (%s); equity uses trades only", exc)
+        out["income"] = {}
     try:
         # Filled BUYs this ET session, the sleeves' and main_pipeline's
         # (count_filled_buys_between's filter, with symbols and times).
@@ -1508,6 +1530,7 @@ async def run_rule_arm_sleeves(
             sl.unrealized, sl.gross, sl.study_gross = unreal, gross, own_gross
             sl.realized = (_float_or_nan((stats.get(sid) or {}).get("realized_pnl") or 0.0)
                            if stats is not None else nan)
+            sl.income = float((state.get("income") or {}).get(sid, 0.0))
             if fees is None:
                 sl.fees = nan
             elif not sl.pre_start:
@@ -1517,7 +1540,7 @@ async def run_rule_arm_sleeves(
             else:
                 sl.fees = sum(_float_or_nan(f) for (s_, sym_), f in fees_by_pos.items()
                               if s_ == sid and sym_ not in sl.pre_start)
-            sl.equity = sleeve_equity(sleeve_cash, sl.realized, sl.unrealized) - sl.fees
+            sl.equity = sleeve_equity(sleeve_cash, sl.realized + sl.income, sl.unrealized) - sl.fees
             total_gross += gross
         report.gross = _json_num(total_gross)
 
@@ -2231,6 +2254,7 @@ def _fill_report(report: RuleArmSleeveReport, sleeves: Mapping[str, _Sleeve],
             "entries_allowed": sl.entries_allowed,
             "sleeve_equity": None if est else _json_num(sl.equity),
             "realized_pnl": _json_num(sl.realized),
+            "income_pnl": _json_num(sl.income),
             "unrealized_pnl": None if est else _json_num(sl.unrealized),
             "open_entry_fees": _json_num(sl.fees), "gross": _json_num(sl.gross),
             "held": sorted(str(p.symbol).upper() for p in sl.held_longs()),
