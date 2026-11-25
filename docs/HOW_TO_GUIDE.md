@@ -697,6 +697,30 @@ session it happened in. A session shown as "unknown" was not recorded; it is nev
 - The paper account starts at a larger balance, with the sleeve budgets scaled to match; the help panel
   shows the live starting cash and per-sleeve budgets.
 
+### How big paper orders fill (volume-aware fills)
+
+Paper fills now behave more like a real market for orders that are large compared with how much a
+stock trades:
+
+- **Participation cap.** In regular hours an order can fill at most a set share (default 5%) of the
+  stock's average daily volume (ADV, from its recent daily bars, else the FMP company profile). Above
+  that it **partially fills**: the order shows status `partially_filled`, the Orders list shows both
+  the ordered and the filled quantity, and the rest is cancelled. Strategies that re-balance each cycle
+  simply order the remainder next time, the way a trader would work a large order over days. Before and
+  after the regular session the cap is the displayed size at the bid or ask (and at most 0.5% of ADV).
+  Both shares are live settings (`PAPER_FILL_MAX_ADV_PARTICIPATION`, `PAPER_EXT_MAX_ADV_PARTICIPATION`;
+  0 turns the ADV part off).
+- **Market impact cost.** A bigger order also costs more per share: the fill's cost adds
+  volatility × √(order shares ÷ ADV) of the trade value (the "square-root law" from the market-impact
+  literature, with its constant set to 1.0, the conservative end). A 100-share order in a mega-cap adds
+  about 0.2 bp; an order of 5% of a thin small cap's daily volume adds about 90 bp per side.
+- **When the volume or volatility is unknown,** there is no cap and no impact charge, and the order's
+  details say why; nothing is guessed.
+- **Unknown company size.** When FMP has no market cap for the stock, even in its company profile, the
+  fill is priced as a mid-size company, not as a mega-cap (the cheaper assumption it used before).
+- `PAPER_FILL_MARKET_IMPACT_ENABLED=false` turns off the impact cost and the mid-size assumption.
+  Backtests are not affected by any of this.
+
 On the Rule Tests screen, a study that was re-based shows a banner with the re-base instant: arm A is the
 no-caps control, each other arm changes one rule, and legs entered before that instant are excluded from
 the read (their close reason reads "Voided (pre-re-base arm)").

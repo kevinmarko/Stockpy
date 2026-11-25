@@ -19,6 +19,13 @@ submits equity market orders exclusively):
     injected ExtendedQuoteBook, only while the wall clock is in that
     session (always on for paper; no switch). The quote used is returned in
     OrderResult.quote_context.
+  - Volume awareness (equity fills, 2026-11-25): an order above the
+    participation cap (PAPER_FILL_MAX_ADV_PARTICIPATION x ADV in regular
+    hours; the displayed touch size and PAPER_EXT_MAX_ADV_PARTICIPATION x ADV
+    in extended hours) fills up to the cap as PARTIALLY_FILLED, the rest
+    cancelled; regular-hours costs add a square-root market-impact term and
+    price an unknown market cap (after the FMP profile) at the mid tier. The
+    details are in OrderResult.fill_context (see _volume_plan).
   - Multi-leg options orders (OrderIntent.legs non-empty): priced per leg
     from the caller-supplied leg prices and filled atomically via
     PaperAccountStore.apply_multi_leg_fill. The options import is lazy so
@@ -51,15 +58,30 @@ from settings import settings
 
 logger = logging.getLogger("FMPPaperBroker")
 
-def _short_kwargs(intent: OrderIntent, fill_price: float) -> dict:
+def _short_kwargs(intent: OrderIntent, fill_price: float, qty: Optional[float] = None) -> dict:
     """``apply_fill`` kwargs for an intent allowed to open a short.
 
     ``{}`` (today's call) unless ``intent.allow_short`` is set on a SELL. Then
-    the short is opened only with full cash collateral (``qty * fill_price``),
-    the same check ``apply_fill`` applies to option shorts."""
+    the short is opened only with full cash collateral (``qty * fill_price``;
+    ``qty`` = the quantity actually filled, default the intent's), the same
+    check ``apply_fill`` applies to option shorts."""
     if not getattr(intent, "allow_short", False) or intent.side != OrderSide.SELL:
         return {}
-    return {"allow_short": True, "collateral_required": float(intent.qty) * float(fill_price)}
+    q = float(intent.qty) if qty is None else float(qty)
+    return {"allow_short": True, "collateral_required": q * float(fill_price)}
+
+
+# The tier an unknown market cap is priced at on a paper fill (after the quote
+# and the FMP profile both had none): the middle tier, not the cheapest
+# (docs/known_issues/paper_unknown_market_cap_tier_2026_11.md).
+PAPER_UNKNOWN_CAP_TIER = "mid_cap"
+
+
+def _floor_qty(cap: float, ordered: float) -> float:
+    """``cap`` rounded down: whole shares for a whole-share order, else to 1e-6."""
+    if abs(ordered - round(ordered)) < 1e-9:
+        return float(math.floor(cap + 1e-9))
+    return math.floor(cap * 1e6 + 1e-6) / 1e6
 
 
 def _finite_or_none(value) -> Optional[float]:
@@ -501,15 +523,38 @@ class FMPPaperBroker(BrokerBase):
                         OrderStatus.REJECTED,
                     )
 
-        # 5. Calculate execution costs
+        # 4b. Volume awareness (paper only): ADV / volatility / profile market
+        # cap, the participation cap (partial fill above it) and the inputs of
+        # the square-root impact term. Never raises; unknowns are reasons.
+        plan = await self._volume_plan(intent, ext_session, quote_context, market_cap)
+        if isinstance(plan, OrderResult):
+            return plan
+        fill_qty, market_cap, cost_kwargs, fill_context = plan
+        partial = fill_qty < float(intent.qty) - 1e-12
+
+        # 5. Calculate execution costs (on the quantity that fills)
         costs = self.cost_model.calculate_cost(
             side=intent.side.value,
-            shares=intent.qty,
+            shares=fill_qty,
             price=raw_price,
             order_type=intent.order_type.value,
             market_cap=market_cap,
             **({"spread_paid": True} if spread_paid else {}),
+            **cost_kwargs,
         )
+        if fill_context is not None and "impact_note" in costs:
+            fill_context.update({
+                "impact_dollars": costs.get("impact"),
+                "impact_bps": costs.get("impact_bps"),
+                "participation": costs.get("participation"),
+                "impact_note": costs.get("impact_note"),
+                "liquidity_tier": costs.get("liquidity_tier"),
+            })
+            if costs.get("impact_note"):
+                logger.info(
+                    "FMPPaperBroker: %s market impact not charged: %s",
+                    intent.symbol, costs.get("impact_note"),
+                )
         
         # TieredCostModel.calculate_cost's total_dollars already bundles
         # commission, SEC/TAF fees, spread, and slippage into one figure. V1
@@ -560,16 +605,17 @@ class FMPPaperBroker(BrokerBase):
             client_order_id=client_order_id,
             symbol=intent.symbol,
             side=intent.side.value,
-            qty=intent.qty,
+            qty=fill_qty,
             fill_price=fill_price,
             commission_and_fees=commission_and_fees,
             target_qty=getattr(intent, "target_qty", None),
-            status=OrderStatus.FILLED.value,
+            status=(OrderStatus.PARTIALLY_FILLED if partial else OrderStatus.FILLED).value,
             strategy_id=getattr(intent, "strategy_id", "untagged"),
             **arm_kwargs,
             **kind_kwargs,
             **context_kwargs,
-            **_short_kwargs(intent, fill_price),
+            **_short_kwargs(intent, fill_price, fill_qty),
+            **({"ordered_qty": float(intent.qty)} if partial else {}),
         )
         
         if not success:
@@ -588,21 +634,27 @@ class FMPPaperBroker(BrokerBase):
         result = OrderResult(
             client_order_id=client_order_id,
             broker_order_id=broker_order_id,
-            status=OrderStatus.FILLED,
-            filled_qty=intent.qty,
+            status=OrderStatus.PARTIALLY_FILLED if partial else OrderStatus.FILLED,
+            filled_qty=fill_qty,
             filled_avg_price=fill_price,
             submitted_at=now,
             filled_at=now,
+            error_message=(
+                f"partially filled {fill_qty:g} of {float(intent.qty):g}: "
+                f"{fill_context.get('cap_basis')} cap; remainder cancelled"
+                if partial and fill_context is not None else None
+            ),
             quote_context=quote_context,
+            fill_context=fill_context,
         )
         
         event = TradeUpdateEvent(
-            event_type="fill",
+            event_type="partial_fill" if partial else "fill",
             broker_order_id=broker_order_id,
             client_order_id=client_order_id,
             symbol=intent.symbol,
             side=intent.side,
-            filled_qty=intent.qty,
+            filled_qty=fill_qty,
             filled_avg_price=fill_price,
             timestamp=now
         )
@@ -614,6 +666,122 @@ class FMPPaperBroker(BrokerBase):
             logger.error(f"FMPPaperBroker: Failed to enqueue stream event: {e}")
             
         return result
+
+    async def _volume_plan(self, intent: OrderIntent, ext_session, quote_context, market_cap):
+        """``(fill_qty, market_cap, cost_kwargs, fill_context)`` for one equity
+        fill, or the REJECTED :class:`OrderResult` when the participation cap
+        rounds to zero shares.
+
+        * ADV and daily volatility come from ``execution/paper_liquidity.py``
+          (daily bars, FMP profile); an unknown one is a reason in
+          ``fill_context["notes"]``, never a number.
+        * Cap: regular hours ``PAPER_FILL_MAX_ADV_PARTICIPATION`` x ADV;
+          extended hours the displayed touch size (ask size BUY / bid size
+          SELL) and ``PAPER_EXT_MAX_ADV_PARTICIPATION`` x ADV, the tighter of
+          the limits that are known. No known limit = no cap (logged). Above
+          the cap the order fills up to it (partial; remainder cancelled).
+        * Costs (regular hours, ``PAPER_FILL_MARKET_IMPACT_ENABLED``): the
+          square-root impact inputs, and an unknown market cap is taken from
+          the FMP profile, else priced at ``PAPER_UNKNOWN_CAP_TIER``.
+        """
+        ordered = float(intent.qty)
+        notes: list = []
+        impact_on = bool(getattr(settings, "PAPER_FILL_MARKET_IMPACT_ENABLED", True))
+        need_cap = market_cap is None and not ext_session and impact_on
+        try:
+            from execution import paper_liquidity
+
+            liq = await asyncio.to_thread(
+                paper_liquidity.get_liquidity, intent.symbol, need_market_cap=need_cap,
+            )
+        except Exception as exc:  # noqa: BLE001 - unknown liquidity, never blocks the fill
+            logger.warning(f"FMPPaperBroker: liquidity lookup for {intent.symbol} failed: {exc}")
+            liq = None
+            notes.append(f"liquidity lookup failed: {exc}")
+        adv = getattr(liq, "adv_shares", None)
+        notes.extend(getattr(liq, "notes", []) or [])
+
+        mcap_source = "quote" if market_cap is not None else None
+        if need_cap:
+            if getattr(liq, "market_cap", None) is not None:
+                market_cap, mcap_source = float(liq.market_cap), "fmp_profile"
+            else:
+                mcap_source = f"unknown: priced at the {PAPER_UNKNOWN_CAP_TIER} tier"
+                logger.warning(
+                    "FMPPaperBroker: %s market cap unknown (quote and FMP profile); "
+                    "pricing at the %s tier", intent.symbol, PAPER_UNKNOWN_CAP_TIER,
+                )
+
+        limits: list = []
+        if ext_session:
+            qc = quote_context or {}
+            touch = qc.get("ask_size") if intent.side == OrderSide.BUY else qc.get("bid_size")
+            touch = _finite_or_none(touch)
+            if touch is not None and touch > 0:
+                limits.append((touch, "touch_size"))
+            else:
+                notes.append("touch size unknown")
+            pct = float(getattr(settings, "PAPER_EXT_MAX_ADV_PARTICIPATION", 0.005) or 0.0)
+            basis = "ext_adv_participation"
+        else:
+            pct = float(getattr(settings, "PAPER_FILL_MAX_ADV_PARTICIPATION", 0.05) or 0.0)
+            basis = "adv_participation"
+        if pct > 0 and adv is not None:
+            limits.append((pct * float(adv), basis))
+        cap_qty, cap_basis = (min(limits) if limits else (None, None))
+        if cap_qty is None:
+            notes.append("no participation cap applied (no known limit)")
+            logger.info(
+                "FMPPaperBroker: %s no participation cap (%s)", intent.symbol,
+                "; ".join(notes) or "no known limit",
+            )
+
+        fill_qty = ordered
+        if cap_qty is not None and ordered > cap_qty:
+            fill_qty = _floor_qty(cap_qty, ordered)
+        fill_context = {
+            "ordered_qty": ordered,
+            "filled_qty": fill_qty,
+            "cap_qty": cap_qty,
+            "cap_basis": cap_basis,
+            "cap_fraction": pct if pct > 0 else None,
+            "adv_shares": adv,
+            "adv_source": getattr(liq, "adv_source", None),
+            "daily_vol": getattr(liq, "daily_vol", None),
+            "market_cap_source": mcap_source,
+            "notes": notes,
+        }
+        if not (fill_qty > 0):
+            msg = (
+                f"participation cap ({cap_basis} = {cap_qty:g} shares) rounds the "
+                f"{ordered:g}-share order to zero"
+            )
+            logger.warning(f"FMPPaperBroker: rejecting {intent.symbol}: {msg}")
+            res = self._error_result(
+                intent.client_order_id or "unknown", msg, OrderStatus.REJECTED,
+                quote_context=(
+                    {**quote_context, "reject_reason": "participation_cap"}
+                    if quote_context is not None else None
+                ),
+            )
+            res.fill_context = fill_context
+            return res
+        if fill_qty < ordered:
+            logger.info(
+                "FMPPaperBroker: %s %s capped at %s of %s shares (%s)",
+                intent.side.value, intent.symbol, fill_qty, ordered, cap_basis,
+            )
+
+        cost_kwargs: dict = {}
+        if impact_on:
+            cost_kwargs = {"market_impact": True}
+            if not ext_session:
+                cost_kwargs.update({
+                    "adv_shares": adv,
+                    "daily_vol": getattr(liq, "daily_vol", None),
+                    "unknown_cap_tier": PAPER_UNKNOWN_CAP_TIER,
+                })
+        return fill_qty, market_cap, cost_kwargs, fill_context
 
     async def _extended_fill_price(self, intent: OrderIntent, session: str, client_order_id: str):
         """``(fill_price, quote_context)`` for a marketable extended-hours
