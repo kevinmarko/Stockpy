@@ -857,7 +857,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "forecasting/forecast_tracker.py:1114",
+        "site": "forecasting/forecast_tracker.py:1193",
         "via": []
       },
       {
@@ -2046,7 +2046,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "forecasting/forecast_tracker.py:1118",
+        "site": "forecasting/forecast_tracker.py:1197",
         "via": []
       },
       {

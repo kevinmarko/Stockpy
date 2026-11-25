@@ -245,4 +245,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    from scripts._bootstrap import bootstrap
+
+    bootstrap()
     raise SystemExit(main())
