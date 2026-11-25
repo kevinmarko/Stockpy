@@ -38,6 +38,7 @@ Three layers, in increasing order of what they'd catch:
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -454,6 +455,20 @@ class TestRealTreeRegressions:
             assert not site["file"].startswith("tests/")
 
 
+# Generated artifact: refreshed on main once a night by
+# scripts/regenerate_settings_artifacts.py, so PRs no longer regenerate it
+# (every PR that did conflicted with every other open PR: see
+# docs/known_issues/generated_settings_artifacts_pr_conflicts_2026_11.md).
+# That job sets STOCKPY_CHECK_GENERATED_ARTIFACTS=1 and runs this class as its
+# self-check before it pushes; set it yourself to check a tree by hand.
+_NIGHTLY_ARTIFACT_CHECK = pytest.mark.skipif(
+    os.environ.get("STOCKPY_CHECK_GENERATED_ARTIFACTS") != "1",
+    reason="generated artifact, refreshed on main nightly "
+           "(set STOCKPY_CHECK_GENERATED_ARTIFACTS=1 to check here)",
+)
+
+
+@_NIGHTLY_ARTIFACT_CHECK
 class TestCommittedArtifactIsFresh:
     def test_committed_json_matches_a_fresh_run(self, real_report):
         assert ARTIFACT.exists(), (

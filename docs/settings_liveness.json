@@ -215,7 +215,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 461,
+  "files_scanned": 464,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MACRO_SCORE_PENALTY",
@@ -789,7 +789,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:506",
+        "site": "data/paper_account_store.py:529",
         "via": []
       },
       {
@@ -989,7 +989,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:520",
+        "site": "data/paper_account_store.py:543",
         "via": []
       },
       {
@@ -998,7 +998,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:522",
+        "site": "data/paper_account_store.py:545",
         "via": []
       },
       {
@@ -1297,7 +1297,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:520",
+        "site": "data/paper_account_store.py:543",
         "via": []
       },
       {
@@ -1306,7 +1306,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:522",
+        "site": "data/paper_account_store.py:545",
         "via": []
       },
       {
@@ -1630,9 +1630,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/paper_account_store.py:668",
+        "site": "data/paper_account_store.py:704",
         "via": [
-          545
+          568
         ]
       }
     ],
@@ -2177,7 +2177,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "processing_engine.py:109",
+        "site": "processing_engine.py:166",
         "via": []
       }
     ],
@@ -2261,7 +2261,7 @@
         ],
         "site": "data/paper_account_store.py:473",
         "via": [
-          517
+          540
         ]
       },
       {
@@ -2270,7 +2270,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:520",
+        "site": "data/paper_account_store.py:543",
         "via": []
       },
       {
@@ -2699,7 +2699,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/paper_account_store.py:546",
+        "site": "data/paper_account_store.py:570",
         "via": []
       }
     ],
@@ -2721,9 +2721,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "signals/aggregator.py:398",
+        "site": "signals/aggregator.py:375",
         "via": [
-          567
+          544
         ]
       },
       {
@@ -2732,7 +2732,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "signals/aggregator.py:567",
+        "site": "signals/aggregator.py:544",
         "via": []
       }
     ],
@@ -2743,7 +2743,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "processing_engine.py:110",
+        "site": "processing_engine.py:167",
         "via": []
       }
     ],
@@ -2754,7 +2754,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "processing_engine.py:108",
+        "site": "processing_engine.py:165",
         "via": []
       }
     ],
@@ -2811,9 +2811,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "signals/aggregator.py:396",
+        "site": "signals/aggregator.py:373",
         "via": [
-          567
+          544
         ]
       },
       {
@@ -2822,7 +2822,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "signals/aggregator.py:552",
+        "site": "signals/aggregator.py:529",
         "via": []
       }
     ],

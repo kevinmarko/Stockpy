@@ -9639,6 +9639,13 @@ function s2Study(over: Partial<RuleStudy>): RuleStudy {
         C: { open: 6, closed: 1, row_lost: 0, total: 7 },
       },
       divergent_pairs_in_cohort: { B: 1, C: 0 },
+      // Honest F3 disclosure: one C leg's 3.5x stop was held by the >50% bad-price guard (a gap down);
+      // A and B show a real 0, not a missing value.
+      guard_blocked_per_arm: {
+        A: { legs: 0, cohort: 0 },
+        B: { legs: 0, cohort: 0, cohort_pairs: 0 },
+        C: { legs: 1, cohort: 1, cohort_pairs: 1 },
+      },
       weeks_elapsed: 0.4,
       row_lost_share: { A: 0, B: 0, C: 0 },
       shadow_agreement: {
@@ -9668,6 +9675,11 @@ const RS_READ_POINT_PROGRESS: RuleStudy["progress"] = {
     C: { open: 4, closed: 96, row_lost: 0, total: 100 },
   },
   divergent_pairs_in_cohort: { B: 31, C: 27 },
+  guard_blocked_per_arm: {
+    A: { legs: 1, cohort: 1 },
+    B: { legs: 1, cohort: 1, cohort_pairs: 1 },
+    C: { legs: 2, cohort: 2, cohort_pairs: 2 },
+  },
   weeks_elapsed: 14.3,
   row_lost_share: { A: 0, B: 0.01, C: 0 },
   shadow_agreement: {
