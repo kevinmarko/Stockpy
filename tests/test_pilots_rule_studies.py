@@ -777,3 +777,23 @@ def test_entry_rules_check_zero_control_reads_off(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", 0)
     row = _rules(_one(tmp_path, today=date(2026, 11, 27)))["max_positions_per_sector"]
     assert row["control"] is None and row["matches"] is True
+
+
+def test_progress_passes_the_guard_blocked_disclosure_through(monkeypatch, tmp_path):
+    # F3: an exit study's progress block carries guard_blocked_per_arm.
+    from tests.test_rule_study_report import _with_guard_blocks
+
+    legs = _with_guard_blocks(_cohort(SMALL, 5), [("B", 2)])
+    _feed(monkeypatch, legs, _real(legs))
+    p = _one(tmp_path)["progress"]
+    assert p["guard_blocked_per_arm"]["B"] == {"legs": 1, "cohort": 1, "cohort_pairs": 1}
+    assert p["guard_blocked_per_arm"]["A"]["legs"] == 0
+
+
+def test_unreadable_legs_null_the_guard_blocked_disclosure(monkeypatch, tmp_path):
+    def boom(self, *a, **k):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(rss.RuleShadowStore, "read_frame", boom)
+    monkeypatch.setattr(rsr, "_load_real_closes", lambda: [])
+    assert _one(tmp_path)["progress"]["guard_blocked_per_arm"] is None
