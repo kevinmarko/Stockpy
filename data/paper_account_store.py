@@ -41,6 +41,33 @@ def _is_option_symbol(sym: str) -> bool:
     return " " in sym and "$" in sym
 
 
+def _reserved_short_proceeds(positions: Iterable[Any]) -> float:
+    """Cash held against open STOCK short positions: ``sum(|qty| x avg_entry_price)``
+    over rows with ``qty < 0`` whose symbol is not an option contract.
+
+    A short sale's proceeds land in ``cash_balance`` but are not free cash: a
+    real broker holds them against the short (Reg T), and a cash-collateralised
+    paper short (the forward-test sleeves) promised exactly that. Without this
+    reserve a $100k account could short $100k and then spend the proceeds on
+    $199k of longs (3.00x gross;
+    docs/known_issues/paper_short_proceeds_spendable_2026_11.md). The reserve
+    uses the proceeds actually received (entry price), never a live mark, so
+    no network read happens under the account lock. Option shorts keep their
+    own collateral rules (``apply_multi_leg_fill``) and are not counted.
+    """
+    total = 0.0
+    for p in positions:
+        try:
+            qty = float(p.qty)
+            px = float(p.avg_entry_price)
+        except (TypeError, ValueError):
+            continue
+        if qty < -_QTY_EPSILON and not _is_option_symbol(str(p.symbol).upper().strip()):
+            if math.isfinite(qty) and math.isfinite(px):
+                total += abs(qty) * px
+    return total
+
+
 def _fetch_stock_prices(symbols: List[str]) -> Dict[str, float]:
     """Live spot prices for ``symbols`` -- the single stock-quote seam for
     paper-position marking.
@@ -185,9 +212,13 @@ def resolve_option_price_per_share(
     is_call = str(opt_type).lower().startswith("c")
 
     if exp_date < now.date():
-        if spot is None:
+        # No usable (finite, > 0) spot means no price, never a made-up one:
+        # `max(0.0, nan - strike)` is 0.0 (an option marked worthless on a NaN
+        # quote) and +inf gave inf. Same rule as settle_expired_options.
+        spot_val = _positive_finite(spot)
+        if spot_val is None:
             return None
-        return max(0.0, spot - strike) if is_call else max(0.0, strike - spot)
+        return max(0.0, spot_val - strike) if is_call else max(0.0, strike - spot_val)
 
     row = _option_chain_row(underlying, exp_str, strike, opt_type)
     if row is None:
@@ -887,7 +918,8 @@ class PaperAccountStore:
         ]
 
     def get_account(self) -> AccountSnapshot:
-        """Returns account equity, cash, buying_power (same as cash here)."""
+        """Returns account equity, cash and buying_power (cash less open
+        stock-short proceeds, see ``_reserved_short_proceeds``)."""
         if self._readonly:
             try:
                 insp = inspect(self.engine)
@@ -911,7 +943,12 @@ class PaperAccountStore:
                 price = prices.get(p.symbol.upper(), p.avg_entry_price)
                 equity += (float(p.qty) * float(price))
 
-        return AccountSnapshot(equity=equity, cash=cash, buying_power=cash)
+        return AccountSnapshot(equity=equity, cash=cash, buying_power=self._buying_power(cash, positions))
+
+    @staticmethod
+    def _buying_power(cash: float, positions: List[Any]) -> float:
+        """Free cash: ``cash`` less open stock-short proceeds (never below 0)."""
+        return max(0.0, float(cash) - _reserved_short_proceeds(positions))
 
     def has_any_open_position(self) -> bool:
         """Cheap existence check -- does NOT resolve current prices for any
@@ -1261,7 +1298,9 @@ class PaperAccountStore:
             return AccountSnapshot(equity=cash, cash=cash, buying_power=cash), []
         snapshots = self._position_snapshots(positions, self._resolve_position_prices(positions))
         equity = cash + sum(float(ps.market_value) for ps in snapshots)
-        return AccountSnapshot(equity=equity, cash=cash, buying_power=cash), snapshots
+        return AccountSnapshot(
+            equity=equity, cash=cash, buying_power=self._buying_power(cash, positions),
+        ), snapshots
 
     def reset_account(self, starting_cash: Optional[float] = None) -> None:
         """
@@ -1636,10 +1675,12 @@ class PaperAccountStore:
                     else:
                         pos.qty = new_qty
                 else:
-                    # Buying to open long
+                    # Buying to open long. Only FREE cash pays for it: open stock
+                    # shorts' proceeds stay reserved (_reserved_short_proceeds).
                     total_cost = cost_basis_impact + commission_and_fees
-                    if not (acc.cash_balance >= total_cost):  # NaN-safe
-                        logger.warning(f"Insufficient funds for paper buy of {qty} {symbol}: cash={acc.cash_balance}, cost={total_cost}")
+                    free_cash = acc.cash_balance - self._reserved_short_proceeds_in(session)
+                    if not (free_cash >= total_cost):  # NaN-safe
+                        logger.warning(f"Insufficient funds for paper buy of {qty} {symbol}: cash={acc.cash_balance}, free cash={free_cash}, cost={total_cost}")
                         self._insert_order(session, client_order_id, symbol, side, qty, 0.0, None, OrderStatus.REJECTED, target_qty, strategy_id, pilot_id, experiment_arm, leg_group_id, order_kind)
                         return False
 
@@ -1724,8 +1765,11 @@ class PaperAccountStore:
                         self._insert_order(session, client_order_id, symbol, side, qty, 0.0, None, OrderStatus.REJECTED, target_qty, strategy_id, pilot_id, experiment_arm, leg_group_id, order_kind)
                         return False
 
-                    if collateral_required and collateral_required > 0 and acc.cash_balance < collateral_required:
-                        logger.warning(f"Insufficient collateral for paper short sell of {qty} {symbol}: required={collateral_required}, cash={acc.cash_balance}")
+                    # Collateral comes from FREE cash: another open stock short's
+                    # proceeds cannot collateralise this one too.
+                    free_cash = acc.cash_balance - self._reserved_short_proceeds_in(session)
+                    if collateral_required and collateral_required > 0 and not (free_cash >= collateral_required):
+                        logger.warning(f"Insufficient collateral for paper short sell of {qty} {symbol}: required={collateral_required}, cash={acc.cash_balance}, free cash={free_cash}")
                         self._insert_order(session, client_order_id, symbol, side, qty, 0.0, None, OrderStatus.REJECTED, target_qty, strategy_id, pilot_id, experiment_arm, leg_group_id, order_kind)
                         return False
 
@@ -2382,6 +2426,13 @@ class PaperAccountStore:
             return True
 
     @staticmethod
+    def _reserved_short_proceeds_in(session) -> float:
+        """:func:`_reserved_short_proceeds` over the open positions visible to
+        ``session`` (called under the account lock in ``apply_fill``)."""
+        rows = session.query(PaperPosition).filter(PaperPosition.qty < -_QTY_EPSILON).all()
+        return _reserved_short_proceeds(rows)
+
+    @staticmethod
     def _already_filled(session, client_order_id) -> bool:
         """True when ``client_order_id`` already has a FILLED paper_orders row."""
         if not client_order_id:
@@ -2768,6 +2819,37 @@ class PaperAccountStore:
                     error_message=None
                 ))
         return results
+
+    def get_filled_order(self, client_order_id: str) -> Optional[OrderResult]:
+        """The stored FILLED ``OrderResult`` for ``client_order_id``, or None.
+
+        None when the id is empty, unknown, not FILLED, or the table does not
+        exist yet. ``FMPPaperBroker.submit_order`` uses it so a resubmitted
+        FILLED id returns the fill the ledger booked (price, qty, time) instead
+        of a fresh quote (docs/known_issues/paper_filled_retry_repriced_2026_11.md).
+        """
+        if not client_order_id:
+            return None
+        if self._readonly:
+            try:
+                if not inspect(self.engine).has_table("paper_orders"):
+                    return None
+            except Exception:
+                return None
+        with session_scope(self.Session) as session:
+            po = session.query(PaperOrder).filter_by(client_order_id=client_order_id).first()
+            if po is None or str(getattr(po.status, "value", po.status)) != OrderStatus.FILLED.value:
+                return None
+            ts = po.timestamp.replace(tzinfo=timezone.utc) if po.timestamp is not None else None
+            return OrderResult(
+                client_order_id=po.client_order_id,
+                broker_order_id=po.broker_order_id,
+                status=OrderStatus.FILLED,
+                filled_qty=po.filled_qty,
+                filled_avg_price=po.filled_avg_price,
+                submitted_at=ts,
+                filled_at=ts,
+            )
 
     def get_full_orders(self, status: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
         if self._readonly:

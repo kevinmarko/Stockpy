@@ -21,6 +21,17 @@ the single quote raises `MarketDataError` (the chain falls back, nothing is cach
 Before: 15 failed (`DID NOT RAISE MarketDataError`; `assert 'AAPL' not in {'AAPL': Quote(... price=0.0 ...)}`;
 the composite returned the FMP `price=0.0` quote instead of the yfinance one). After: 15 passed.
 
+**B7 follow-up (2026-11-25, test-only).** Backlog item B7 (`.claude/improvement_backlog_2026_11.md`) asked
+for this same fix; it re-checked the current code and found nothing left to change in `data/market_data.py`.
+`tests/test_market_data.py::TestFMPQuoteValidityB7` (24 cases) pins the cases the tests above did not:
+non-numeric prices (`"abc"`, `""`, `"N/A"`, `None`, `True`, `[]`, `{}`); valid and numeric-string prices
+(`"187.25"`) passing through unchanged as a `float`; the composite cache holding the yfinance quote, never the
+bad FMP one, with yfinance called exactly once; with `FMP_FALLBACK_ENABLED=False`, a bad quote raising and
+caching nothing, so the next call asks FMP again; and the composite **batch** path sending a bad `/batch-quote`
+row through the fallback chain to yfinance while the good rows stay FMP. Against the pre-#1410
+`data/market_data.py`: 12 failed and 12 passed. The 12 that passed were the valid-price cases and the
+non-numeric strings and containers, which `float()` already rejected. `True` failed, because it was read as a $1.00 price. Against current main: 24 passed.
+
 ## O1: yfinance quotes were stamped with the fetch time
 
 **Symptom.** `YFinanceProvider.get_latest_quote` set `timestamp=datetime.now(timezone.utc)` on every quote,

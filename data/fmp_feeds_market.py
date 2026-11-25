@@ -181,7 +181,9 @@ def _pct_to_fraction(value: Any) -> float:
     return raw / 100.0
 
 
-def fetch_insider_stats(symbol: str) -> List[Dict[str, Any]]:
+def fetch_insider_stats(
+    symbol: str, *, strict: bool = False,
+) -> Optional[List[Dict[str, Any]]]:
     """Fetch FMP's quarterly insider-transaction aggregates for one symbol.
 
     Source: ``fmp_client.insider_trade_statistics(symbol)``
@@ -213,10 +215,22 @@ def fetch_insider_stats(symbol: str) -> List[Dict[str, Any]]:
 
     ``[]`` on ANY failure — a rejected key, a malformed response, a symbol
     with zero rows, or an unexpected exception. Never raises (CONSTRAINT #6).
+
+    ``strict=True`` returns ``None`` instead of ``[]`` on a failure, so a
+    caller can tell "the fetch failed" from "FMP lists no insider quarters"
+    (an empty ``[]``/``{}`` from a successful call). The pipeline's insider
+    feed needs that: it stamps a "checked" sentinel for the second case only,
+    never for a failed fetch, so an outage does not suppress retries for
+    ``FMP_INSIDER_REFRESH_DAYS``. Same contract as
+    ``data/fmp_feeds_company.py::fetch_earnings_rows``. In strict mode a
+    payload of the wrong shape, or one whose items are all unusable (no
+    ``year``/``quarter``), is a failure too. Default ``False`` keeps the
+    ``[]`` contract.
     """
+    failed: Optional[List[Dict[str, Any]]] = None if strict else []
     sym = (symbol or "").strip().upper()
     if not sym:
-        return []
+        return failed
     try:
         from data.fmp_client import FMPUnavailable, insider_trade_statistics
 
@@ -224,10 +238,18 @@ def fetch_insider_stats(symbol: str) -> List[Dict[str, Any]]:
             raw = insider_trade_statistics(sym)
         except FMPUnavailable as exc:
             _warn_feed_failure("FMP insider stats unavailable for %s: %s", sym, exc=exc)
-            return []
+            return failed
 
+        if not isinstance(raw, (list, dict)):
+            logger.warning(
+                "FMP insider stats for %s: unexpected payload type %s",
+                sym, type(raw).__name__,
+            )
+            return failed
+
+        rows_in = _as_row_list(raw)
         rows_out: List[Dict[str, Any]] = []
-        for row in _as_row_list(raw):
+        for row in rows_in:
             year = _safe_int(row.get("year"))
             quarter = _safe_int(row.get("quarter"))
             if year is None or quarter is None:
@@ -261,10 +283,19 @@ def fetch_insider_stats(symbol: str) -> List[Dict[str, Any]]:
                 "total_sales": _safe_int(row.get("totalSales")),
                 "source": "fmp",
             })
+        if raw and not rows_out:
+            # FMP answered with items, but none was usable: a schema change,
+            # not "no insider quarters". In strict mode that is a failure, so
+            # the feed never stamps "checked" from a payload it could not read.
+            logger.warning(
+                "FMP insider stats for %s: payload returned, no usable row "
+                "(no year/quarter?)", sym,
+            )
+            return failed
         return rows_out
     except Exception as exc:
         logger.warning("fetch_insider_stats(%s) failed: %s", sym, exc)
-        return []
+        return failed
 
 
 def fetch_sector_snapshot(

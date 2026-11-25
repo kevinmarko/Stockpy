@@ -137,3 +137,46 @@ class TestResilience:
         with patch("settings.settings.SECTOR_SELECTION_ENABLED", True), \
              patch("sector_selection_engine._build_correlation_store", side_effect=RuntimeError("db down")):
             _apply_sector_selection(_df(["AAPL"]))  # must not raise
+
+
+class TestWriteTimePersistGate:
+    """Pipeline sweep P7 (docs/known_issues/sector_selection_write_ignores_abandon_2026_11.md):
+    record_correlations is a durable write, so it honours the same write-time
+    should_persist(ctx) check as every other write in StrategyEvalStep."""
+
+    def test_blocked_at_entry_computes_and_writes_nothing(self):
+        store = _store({})
+        with patch("settings.settings.SECTOR_SELECTION_ENABLED", True), \
+             patch("sector_selection_engine._build_correlation_store", return_value=store), \
+             patch("sector_selection_engine.run_sector_selection") as mock_run:
+            _apply_sector_selection(_df(["AAPL"]), may_persist=lambda: False)
+        mock_run.assert_not_called()
+        store.record_correlations.assert_not_called()
+
+    def test_cycle_abandoned_mid_run_stops_later_writes(self):
+        """Allowed when the step starts, abandoned after the first target's
+        write: the second target's ranking must not be persisted."""
+        store = _store({})
+        answers = iter([True, True, False])  # entry check, AAA write, BBB write
+        row = {"sector": "Tech", "rank": 1}
+        with patch("settings.settings.SECTOR_SELECTION_ENABLED", True), \
+             patch("sector_selection_engine._build_correlation_store", return_value=store), \
+             patch("data.sector_selection_heat.compute_spec_sector_heat", return_value={}), \
+             patch("data.sector_embeddings.load_sector_descriptions", return_value={"Tech": "t"}), \
+             patch("engine.portfolio_exposure._load_sector_map", return_value={}), \
+             patch("sector_selection_engine._rank_one_target", return_value=[row]):
+            _apply_sector_selection(_df(["AAA", "BBB"]), may_persist=lambda: next(answers))
+        targets = [c.kwargs["target_symbol"] for c in store.record_correlations.call_args_list]
+        assert targets == ["AAA"]
+
+    def test_gate_that_raises_fails_closed_and_never_raises(self):
+        store = _store({})
+
+        def _boom():
+            raise RuntimeError("ctx gone")
+
+        with patch("settings.settings.SECTOR_SELECTION_ENABLED", True), \
+             patch("sector_selection_engine._build_correlation_store", return_value=store), \
+             patch("sector_selection_engine.run_sector_selection") as mock_run:
+            _apply_sector_selection(_df(["AAPL"]), may_persist=_boom)  # must not raise
+        mock_run.assert_not_called()

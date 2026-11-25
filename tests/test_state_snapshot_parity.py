@@ -925,6 +925,9 @@ ORCHESTRATOR_ONLY_TOP_LEVEL_FIELDS: set[str] = {
     # Signal modules with live weight that are not deployable / unknown / never
     # validated -- shared/live_weight_deployability.py (observability only).
     "live_weight_deployability",
+    # Open main_pipeline paper positions whose SELL was rejected for a stale
+    # quote this ET session -- execution/stale_quote_rejects.py (telemetry only).
+    "paper_stuck_exits",
     # The weights the cycle's scores were aggregated with, and the dynamic
     # signal-weight decision block -- StrategyEvalStep via
     # signals/dynamic_weights.py (plan .claude/dynamic_signal_weights_implementation_plan.md).

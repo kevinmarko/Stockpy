@@ -288,7 +288,8 @@ SAFETY_CRITICAL_KEY_REASONS: dict[str, str] = {
     ),
     "ROBINHOOD_MIN_NOTIONAL_PER_ORDER": (
         "Dollar floor for a real-money Robinhood BUY: the queue rounds a sized "
-        "BUY below it UP to it (never above ROBINHOOD_MAX_NOTIONAL_PER_ORDER, "
+        "BUY below it UP to it when it fits under ROBINHOOD_MAX_NOTIONAL_PER_ORDER, "
+        "the advisory 5% single-name cap and buying power (else drops the BUY; "
         "never for a BUY sized at 0). Unlike the cap, which can only shrink an "
         "order, this can enlarge one past what the risk sizing chose, so a "
         "silent raise is a real-money change and needs typed confirmation."

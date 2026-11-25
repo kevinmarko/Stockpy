@@ -1378,12 +1378,17 @@ python scripts/rule_study_promotion.py --rollback <id>   # undo one applied chan
   sessions old (from its `today_et`) and was never applied, whether it was waiting, deferred or
   refused. It is never applied automatically; decide by hand. `refused: read_date_unavailable`
   means the read has no usable date (missing, unparseable or in the future).
+- **`refused: sleeve_undecided`** (since 2026-11-25, backlog F2): the frozen paper-sleeve read could
+  not decide for the arm (`sleeve_contradicts` is null: e.g. too few divergent sleeve weeks,
+  capacity-bound, runner coverage), or it claims a sizing-only arm the registry does not confirm.
+  Auto-adoption fails closed; the frozen read never changes, so decide by hand (or let it expire).
+  Before this it applied with a "sleeve: not checked" note.
 - **`failed: audit_store_unreadable`**: the `rule_study_promotions` table could not be read, so
   nothing was written and no row or alert was made. Check the DB (§3.11); the next run retries.
 - **Alerts** repeat for a study still waiting or deferred every 5 runs or 7 days, with the elapsed
   time. The applied alert says when the daemon applies it (next wake with
-  `RUNTIME_FLAGS_REFRESH_ENABLED`, otherwise next restart), the sleeve state ("sleeve: agreed",
-  "not checked — <why>", or "no sleeve" for a sizing-only arm), any other live promotion it is
+  `RUNTIME_FLAGS_REFRESH_ENABLED`, otherwise next restart), the sleeve state ("sleeve: agreed"
+  or "no sleeve" for a sizing-only arm), any other live promotion it is
   combined with, and the rollback command. After an applied or rolled-back change, add a row to
   the adoption ledger in `docs/experiments/README.md`.
 - The CLI exits 2 when any study is `refused`, `failed` or `expired` on that run.
@@ -1889,7 +1894,7 @@ python -c "from shared import daemon_client as d; print(d.trigger_run())"   # da
 #   .env:
 ROBINHOOD_EXECUTION_MODE=live
 ROBINHOOD_MAX_NOTIONAL_PER_ORDER=500     # REQUIRED > 0 for live; preflight fails otherwise
-ROBINHOOD_MIN_NOTIONAL_PER_ORDER=100     # optional (default 0 = off): round a sized BUY up to $100, never above the cap
+ROBINHOOD_MIN_NOTIONAL_PER_ORDER=100     # optional (default 0 = off): round a sized BUY up to $100 only if $100 fits under the cap, 5% of equity and buying power; else the BUY is dropped (queue: min_notional_dropped). Keep it <= the cap
 python scripts/preflight_check.py        # check_robinhood_execution_mode warns (live) / fails (no cap)
 python -c "from shared import daemon_client as d; print(d.trigger_run())"   # queue now carries allow_place=true where gated-OK
 # In Claude Code:  /rh-execute  → previews, then for each allow_place=true intent asks for an

@@ -434,6 +434,8 @@ def _progress(rep: Optional[Mapping[str, Any]], legs_readable: bool, weeks: Opti
         }
         if entry:
             out.update({k: None for k in _ENTRY_PROGRESS_KEYS})
+        else:
+            out["guard_blocked_per_arm"] = None
         return out
     if entry:
         out = {
@@ -452,6 +454,9 @@ def _progress(rep: Optional[Mapping[str, Any]], legs_readable: bool, weeks: Opti
         "entries": rep.get("entries"),
         "legs_per_arm": rep.get("legs_per_arm"),
         "divergent_pairs_in_cohort": rep.get("divergent_pairs_in_cohort"),
+        # Disclosure only (backlog F3): legs whose stop the >50% bad-price
+        # guard blocked; they stay in d with their real outcome.
+        "guard_blocked_per_arm": rep.get("guard_blocked_per_arm"),
         "weeks_elapsed": rep.get("weeks_elapsed"),
         "row_lost_share": rep.get("row_lost_share"),
         "shadow_agreement": _agreement(rep.get("shadow_agreement"), real_readable),

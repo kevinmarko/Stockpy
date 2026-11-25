@@ -227,6 +227,25 @@ class SignalModule(ABC):
             } for r in results
         ], index=df.index)
 
+    def is_missing_input(self, ticker: str, output: "SignalOutput") -> bool:
+        """True when ``output`` is this module's neutral placeholder for a
+        ticker whose input was missing this cycle, not a measured score.
+
+        Several modules return a finite ``score=0.0`` when their input is
+        missing (the aggregator then adds nothing, which is the intended
+        scoring behaviour). That 0.0 is not a score, so the per-module score
+        panel (``signal_module_scores_daily``, ranked by the dynamic-weights
+        IC) and the module paper sleeves must not record it:
+        ``pipeline/production_steps.py::_module_score_rows`` asks this hook
+        and drops the row. Scoring never calls it, so final scores do not
+        depend on it.
+
+        Each module answers from the marker its own missing-input branch
+        already sets (a confidence that only that branch emits, or its
+        reason string). Default ``False``: no known marker, keep the row.
+        """
+        return False
+
     def compute_batch_xsec(self, ranks_wide: pd.DataFrame) -> Optional[pd.DataFrame]:
         """Optional vectorized fast path used ONLY by the historical-backfill
         replay (ml/forecast_backfill.py's ``_run_cross_sectional_module``).
