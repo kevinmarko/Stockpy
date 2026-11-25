@@ -13,6 +13,7 @@ Coverage:
   - EvaluationEngine.calculate_brinson_fachler   (Series path + DataFrame compat path)
   - EvaluationEngine.calculate_portfolio_heat    (direct)
   - EvaluationEngine.evaluate_portfolio          (portfolio-heat breach → "AVOID (HEAT LIMIT)")
+  - _price_at_or_before                          (ascending fast path + descending/shuffled fallback)
 
 No-fabricated-metrics contract (CONSTRAINT #4): insufficient/invalid inputs must
 yield NaN (never a fabricated 0.0) for the excursion/edge surfaces — asserted below.
@@ -22,14 +23,16 @@ Coverage extension (2026-11-25, 43% -> 85%), the classes at the end of this file
   - calculate_equity_curve_metrics               (independent Sharpe/MaxDD/CAGR/Calmar math)
   - _maybe_fetch_intraday_hold_period            (opt-in hourly bars, degrade-to-None paths)
   - evaluate_portfolio                           (batched provider, BF, CoVaR, broker fallback)
-  - edge branches only of calibration_curve / recommendation_tracking_report /
-    _price_at_or_before (read failures, open trades, prewarm fallback) -- their
-    main behavior stays in the files below. One strict xfail pins a real bug in
-    _price_at_or_before's unsorted-index fallback (see its reason).
+  - edge branches only of calibration_curve / recommendation_tracking_report
+    (read failures, open trades, prewarm fallback) -- their main behavior stays
+    in the files below. The _price_at_or_before row-order bug this work found
+    was fixed in #1372; its tests are TestPriceAtOrBefore below.
 
 Existing files checked to avoid duplication (their surfaces are NOT re-tested here):
   - tests/test_calibration.py                    (calibration_curve + helpers)
-  - tests/test_recommendation_tracking.py        (recommendation_tracking_report, _price_at_or_before)
+  - tests/test_recommendation_tracking.py        (recommendation_tracking_report; two basic
+                                                  _price_at_or_before smoke tests — the row-order
+                                                  cases live in TestPriceAtOrBefore here)
   - tests/test_no_fabricated_metrics.py          (evaluate_portfolio default injection / CoVaR default)
   - tests/test_evaluate_portfolio_zero_positions.py (zero-position BF fallback)
 
@@ -1053,6 +1056,76 @@ class TestEvaluatePortfolioWithHistory:
 
 
 # ===========================================================================
+# TestPriceAtOrBefore — evaluation_engine._price_at_or_before
+# ===========================================================================
+
+
+class TestPriceAtOrBefore:
+    """The Close at or before a target date, whatever the index's row order.
+
+    It feeds ``recommendation_tracking_report``'s model entry/exit prices. The
+    fast path (ascending index) uses ``searchsorted``; any other order takes the
+    fallback, which until 2026-11-25 returned ``subset["Close"].iloc[-1]`` — the
+    last row in ROW order. On a descending index that is the OLDEST bar at/before
+    the target, so the "entry price" silently became the first bar of the
+    history. A shuffled index got the right answer only by luck.
+    """
+
+    # Business days Mon 2026-01-05 .. Fri 2026-01-16, closing 100..109.
+    _DATES = pd.date_range("2026-01-05", "2026-01-16", freq="B")
+    _CLOSES = [float(100 + i) for i in range(10)]
+
+    def _ascending(self) -> pd.DataFrame:
+        return pd.DataFrame({"Close": self._CLOSES}, index=self._DATES)
+
+    def test_ascending_fast_path_returns_latest_close(self):
+        from evaluation_engine import _price_at_or_before
+        # Sat 2026-01-10 -> Fri 2026-01-09's close.
+        assert _price_at_or_before(self._ascending(), datetime(2026, 1, 10)) == 104.0
+
+    def test_unsorted_descending_path_returns_latest_close(self):
+        from evaluation_engine import _price_at_or_before
+        bars = self._ascending().iloc[::-1]
+        assert not bars.index.is_monotonic_increasing  # really the fallback
+        # The bug returned 100.0 (the oldest bar) here.
+        assert _price_at_or_before(bars, datetime(2026, 1, 10)) == 104.0
+
+    @pytest.mark.parametrize("seed", [0, 1, 2, 3, 4])
+    def test_shuffled_index_matches_ascending_for_every_target(self, seed):
+        from evaluation_engine import _price_at_or_before
+        asc = self._ascending()
+        shuffled = asc.sample(frac=1.0, random_state=seed)
+        if shuffled.index.is_monotonic_increasing:  # pragma: no cover
+            pytest.skip("permutation happened to be sorted")
+        for target in pd.date_range("2026-01-05", "2026-01-20", freq="D"):
+            expected = _price_at_or_before(asc, target.to_pydatetime())
+            got = _price_at_or_before(shuffled, target.to_pydatetime())
+            assert got == expected, f"seed={seed} target={target.date()}"
+
+    def test_intraday_target_on_a_bar_date_includes_that_bar(self):
+        from evaluation_engine import _price_at_or_before
+        # The target is normalized to midnight, so 15:30 on Wed 01-07 still
+        # includes 01-07's bar on both paths.
+        target = datetime(2026, 1, 7, 15, 30)
+        assert _price_at_or_before(self._ascending(), target) == 102.0
+        assert _price_at_or_before(self._ascending().iloc[::-1], target) == 102.0
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_target_before_first_bar_is_nan_not_zero(self, reverse):
+        from evaluation_engine import _price_at_or_before
+        bars = self._ascending()
+        if reverse:
+            bars = bars.iloc[::-1]
+        # CONSTRAINT #4: no bar at/before the target is NaN, never 0.0.
+        assert math.isnan(_price_at_or_before(bars, datetime(2026, 1, 2)))
+
+    @pytest.mark.parametrize("bars", [None, pd.DataFrame()])
+    def test_empty_or_missing_bars_is_nan(self, bars):
+        from evaluation_engine import _price_at_or_before
+        assert math.isnan(_price_at_or_before(bars, datetime(2026, 1, 10)))
+
+
+# ===========================================================================
 # Coverage extension (2026-11-25, cloud credit buildout T2): module-level
 # surfaces and evaluate_portfolio branches the classes above never reached.
 # Every expected value is computed independently in the test (plain pandas /
@@ -1063,7 +1136,6 @@ from datetime import date
 
 from evaluation_engine import (
     MIN_SNAPSHOTS_FOR_STATS,
-    _price_at_or_before,
     _shrink_edge_ratio,
     calculate_equity_curve_metrics,
     calibration_curve,
@@ -1480,33 +1552,6 @@ class TestEquityCurveMetrics:
     def test_non_numeric_equity_degrades_with_row_count(self):
         df = _equity_frame(["abc"] * 25)
         self._assert_all_nan(calculate_equity_curve_metrics(df), 25)
-
-
-class TestPriceAtOrBefore:
-    def test_empty_and_none_are_nan(self):
-        assert math.isnan(_price_at_or_before(pd.DataFrame(), datetime(2026, 1, 5)))
-        assert math.isnan(_price_at_or_before(None, datetime(2026, 1, 5)))
-
-    def test_sorted_path_returns_latest_close_at_or_before(self):
-        bars = _daily_bars(n=10, start="2026-01-05")
-        target = datetime(2026, 1, 10, 15, 0)  # Saturday -> Friday 01-09 close
-        assert _price_at_or_before(bars, target) == float(bars.loc["2026-01-09", "Close"])
-
-    @pytest.mark.xfail(strict=True, reason=(
-        "BUG (found 2026-11-25, T2): _price_at_or_before's unsorted-index fallback "
-        "takes subset['Close'].iloc[-1], the last row in ROW order, not the latest "
-        "bar in time; on a descending index it returns the OLDEST close at/before "
-        "the target (100.0 instead of 104.0). Fix: subset.sort_index() first."))
-    def test_unsorted_descending_path_returns_latest_close(self):
-        bars = _daily_bars(n=10, start="2026-01-05")
-        target = datetime(2026, 1, 10, 15, 0)
-        assert _price_at_or_before(bars.iloc[::-1], target) == float(
-            bars.loc["2026-01-09", "Close"])
-
-    def test_before_first_bar_is_nan_on_both_paths(self):
-        bars = _daily_bars(n=5, start="2026-01-05")
-        assert math.isnan(_price_at_or_before(bars, datetime(2025, 12, 1)))
-        assert math.isnan(_price_at_or_before(bars.iloc[::-1], datetime(2025, 12, 1)))
 
 
 class _FakeHistoricalStore:
