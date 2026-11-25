@@ -83,7 +83,9 @@ def get_account() -> Dict[str, Any]:
         buying_power = _finite_or_none(snapshot.buying_power)
         if equity is None or cash is None or buying_power is None:
             return _account_unavailable("paper account unavailable: an account total is not a number")
-        unpriced = [str(s) for s in (getattr(store, "last_unpriced_symbols", None) or [])]
+        # One entry per symbol: two strategies holding the same unpriced name
+        # are two positions but one symbol to name.
+        unpriced = list(dict.fromkeys(str(s) for s in (getattr(store, "last_unpriced_symbols", None) or [])))
         return {"equity": equity, "cash": cash, "buying_power": buying_power,
                 "unpriced_symbols": unpriced, "error": None}
     except Exception as exc:  # noqa: BLE001 -- honest unavailable shape
