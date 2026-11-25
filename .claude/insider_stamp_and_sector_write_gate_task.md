@@ -6,5 +6,5 @@
 - [x] Regression tests; run against origin/main sources (fail) and the fix (pass)
 - [x] Known-issue write-ups + README rows; FMP_INTEGRATION, findings, backlog, #1406 doc cross-links
 - [x] Targeted tests green
-- [ ] Quick gate (`scripts/local_ci.py --profile quick`) — result in the walkthrough and PR
+- [x] Quick gate (`scripts/local_ci.py --profile quick`): all selected steps passed
 - [ ] Draft PR (coordinating session reviews and merges)
