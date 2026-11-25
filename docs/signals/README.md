@@ -143,6 +143,50 @@ vector is kept for up to 3 trading days (`stale`), then every multiplier goes to
   days on 2026-11-21), so every module's IC stays `immature` (n_eff ≤ 3.4) for several more weeks,
   and the decision is the gate prior alone until then.
 
+### Sleeve vs IC cross-check (`signals/sleeve_ic_crosscheck.py`, read-only, 2026-11-25)
+
+Two independent measurements say how good each module is, and the dynamic weights read both:
+
+- **Sleeve return.** `ModuleSleeveStep` paper-trades each module's top-`MODULE_SLEEVE_TOP_K` names
+  as sleeve `module/<name>`. The cross-check takes the mean `realized_pnl_pct` (expectancy) of
+  the sleeve's trades that CLOSED in the window, and its excess over `module/control_random`.
+- **Panel IC.** `module_ic_stats` above, on `signal_module_scores_daily` rows dated in the same
+  window against `price_bars` closes, with the weights' own horizon
+  (`DYNAMIC_SIGNAL_WEIGHTS_IC_HORIZON_DAYS`, 10) and cut-overs. Only days whose horizon has
+  matured by the window end count.
+
+Run it weekly:
+
+```bash
+python scripts/sleeve_ic_crosscheck.py            # last 4 weeks; --weeks N, --end DATE, --json
+python scripts/paper_outcome_report.py --crosscheck   # the same table under the paper-outcome report
+```
+
+**How to read it.**
+- `rank correlation` — Spearman of mean IC vs sleeve expectancy across the modules that have both.
+  Near +1: the panel and the paper sleeves rank modules the same way, so the IC input to the
+  weights is backed by paper results. Near 0 or negative: they disagree; neither input should be
+  trusted blindly until you know why. It needs at least 4 comparable modules, else it says why.
+- Per module: `sl_n` (measurable closes in the window), `sl_expect`, `excess` (vs the control),
+  `ic_days` (defined daily ICs in the window) and `mean_ic`. A sleeve with fewer than 5 closes
+  (the paper-outcomes minimum) or an IC with fewer than 5 defined days is `-` with a reason, and
+  never enters the correlation or a flag.
+- `flags`:
+  - `ic_positive_sleeve_losing` — mean IC ≥ +0.03 but the sleeve's expectancy is negative. The
+    module ranks names well, yet trading its top names loses. Look for contamination of the sleeve
+    (fills, marks, a stale price, a sleeve that holds names it should not; the A2 class of bug) or
+    a top-K that differs from the cross-section (the IC can come from the bottom of the ranking).
+  - `ic_negative_sleeve_winning` — mean IC ≤ −0.03 but the sleeve wins. Often luck in a small
+    sleeve, or a panel that no longer matches the score the sleeve trades (definition change, a
+    write bug in the panel).
+  - `rank_gap` — the module's percentile rank by IC and by sleeve differ by ≥ 0.5 (only with ≥ 4
+    comparable modules).
+- A flag is a prompt to investigate, not a verdict. With a 4-week window and a 10-day horizon the
+  IC has n_eff ≈ 1–2 and a sleeve has a handful of trades, so noise alone can flag a module. A flag
+  that persists for several weeks is the signal. The sleeve holds only the top K names while the IC
+  ranks the whole universe, so the two can disagree for honest reasons.
+- Nothing here changes weights, sizing or sleeve trading.
+
 ### Backtest Validation (`signal_replay_weighting_family`, 2026-11-21 runs 1 and 2: no measurable effect)
 
 The point-in-time replay compares two books on one recombined per-module score panel (the blend's
@@ -213,6 +257,12 @@ point in time (the replay feeds a neutral gate, factor 1.0). The replay excludes
 replayed nor re-weighted, and the universe is the blend's capped, survivorship-biased 100 names.
 
 Code and contract: `docs/architecture/validation-and-signals.md` ("Dynamic signal weights").
+
+---
+
+## Weight versus influence (`scripts/signal_influence_report.py`)
+
+A module's weight in `SIGNAL_WEIGHTS` is only a multiplier. What a module does to the composite depends on how much its raw score *varies across symbols within a session* (its ranking influence: `|weight| x sd`) and on its *average level* (a constant shift, `weight x mean`, which moves how many names clear a buy threshold without re-ranking any of them). A module with a large weight but a near-constant or always-0 score therefore has almost no ranking influence; a never-positive module is a pure penalty on every name. Run `python scripts/signal_influence_report.py --by-session` (read-only, from `signal_module_scores_daily`) to see nominal weight share, influence share, share of composite variance, % zero / missing / positive and the level shift side by side. Caveats: flat `SIGNAL_WEIGHTS` are used (regime and dynamic weights are not stored in the panel) and the composite is `sum(weight x raw)` without the aggregator'"'"'s 50 base, clamp, gates or coverage floor. Two spreads are shown: `sd` (within-session sd where the module is present) and `sd0` (the same with a missing score counted as 0, which is what the composite sees). `sd0` drives influence (`|weight| x sd0`), and the variance share is always the covariance decomposition `cov(w x raw_filled, C) / var(C)` on that same zero-filled contribution, so shares sum to 100%. A module that is constant where present but missing elsewhere therefore gets its real share (the present/missing split itself ranks names; note `constant where present: influence comes from missingness`). Only a module whose zero-filled series has no within-session variance (`sd0 < 1e-12`) reports share 0 and reason `constant`; one that cannot be measured is NaN.
 
 ---
 

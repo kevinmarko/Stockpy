@@ -88,6 +88,10 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     # GET /pilots/paper-broker/session TTL cache (15 s payload, 30 s ext skips):
     # keyed by ET date, not by the DB or settings a test redirects.
     ProcessCache("pilots.paper_sessions", "_cache", "container", None),
+    # Shared read-only engines for the Pilots API's paper reads, keyed by DB URL
+    # (each test resolves its own temp DB, so tests never share one); the root
+    # conftest's _reset_network_source_caches_in_tests also disposes them.
+    ProcessCache("data.paper_account_store", "_SHARED_READONLY_ENGINES", "container", None),
 )
 
 RESETTABLE_NAMES = frozenset(c.name for c in RESETTABLE)
@@ -208,6 +212,9 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
     _PURE_MEMO: (
         "data.edgar_fundamentals:_cik_cache",  # public SEC ticker map; tests that mock the fetch reset it
         "data.historical_store:_market_holidays", "dto_models:market_regime",
+        # key = normalized (start, end) dates; a hit is served only while
+        # _market_holidays still returns the holiday index it was built from.
+        "data.historical_store:_SESSIONS_CACHE",
         "forecasting.forecast_tracker:_due_of_ts_str", "forecasting.forecast_tracker:_et_day_of_ts_str",
         "pilots.scan_config_store:_CONFIG_CACHE",  # key = file path, value stamped with (mtime, size)
         "pilots.settings_meta:_cache", "scripts.clean_forecast_ledger:_et_day_for_hour",

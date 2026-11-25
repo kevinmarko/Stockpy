@@ -11,6 +11,8 @@ Read-only. :func:`_load_sessions` reads STORED SPY bars only (no network).
 """
 from __future__ import annotations
 
+import math
+
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
@@ -146,6 +148,52 @@ def _study_status(d: pd.DataFrame, name: str, sessions: Any, past: pd.Series) ->
             "gate_failures": failures}
 
 
+def _s1_sample_eta(d: pd.DataFrame, st: Dict[str, Any], today_ts: pd.Timestamp) -> Dict[str, Any]:
+    """Per group (skipped / taken): thinned resolved rows toward the registered
+    ``min_rows`` floor, with a projected date at the trailing-window rate
+    (``shared.study_sample_eta.project_eta``), and the ``min_dates`` floor's
+    progress. Counts and decision dates only, never an outcome: safe before
+    the gate (docs/experiments/README.md, Rules).
+
+    A row counts only once its forward return resolves (``horizon`` sessions
+    plus the fill job), so the rate window ends ``lag_days`` before today,
+    about the horizon in calendar days plus one (a weekday approximation of
+    the session calendar, disclosed in the payload)."""
+    from shared.study_sample_eta import DEFAULT_WINDOW_DAYS, MIN_ENTRIES_FOR_RATE, project_eta
+
+    cfg = st["cfg"]
+    h = int(st["horizon"])
+    lag_days = math.ceil(h * 7 / 5) + 1
+    kept = d.loc[st["cmp"]["kept_index"]]
+    tmask = st["treated"].loc[kept.index].astype(bool)
+    first = pd.to_datetime(d["trading_date"], errors="coerce").min()
+    start = first.date() if pd.notna(first) else None
+    today = pd.Timestamp(today_ts).date()
+    groups: Dict[str, Any] = {}
+    for name, mask in (("skipped", tmask), ("taken", ~tmask)):
+        dates = list(pd.to_datetime(kept.loc[mask.values, "trading_date"], errors="coerce").dt.date)
+        row = project_eta(dates, n=st[name]["thinned_rows"], planned_n=cfg["min_rows"], today=today,
+                          unit="thinned rows", start=start, lag_days=lag_days)
+        dn = st[name]["thinned_dates"]
+        row["dates_n"] = dn
+        row["dates_planned"] = cfg["min_dates"]
+        row["dates_progress"] = (dn / cfg["min_dates"]) if cfg["min_dates"] else None
+        row["is_control"] = name == "taken"
+        groups[name] = row
+    return {
+        "unit": "thinned rows",
+        "planned_n_field": "min_rows",
+        "window_days": DEFAULT_WINDOW_DAYS,
+        "min_entries": MIN_ENTRIES_FOR_RATE,
+        "lag_days": lag_days,
+        "lag_note": (f"rows count once their {h}-session return resolves, so the rate window ends "
+                     f"{lag_days} days before today (calendar-day approximation)"),
+        "note": ("Counts and arrival rate only. No difference, SE or p-value is shown before the "
+                 "planned n (docs/experiments/README.md, Rules)."),
+        "groups": groups,
+    }
+
+
 def _public_cmp(cmp: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in cmp.items() if k != "kept_index"}
 
@@ -208,6 +256,7 @@ def build_report(df: pd.DataFrame, *, study: Optional[str] = None, all_reasons: 
                       "max_no_bars_share": cfg["max_no_bars_share"]},
             "skipped": st["skipped"], "taken": st["taken"],
         }
+        s["sample_eta"] = _s1_sample_eta(d, st, today_ts)
         if st["gate_met"]:
             s["pooled"] = _public_cmp(st["cmp"])
             s["kelly_strata"] = _kelly_strata(d, st["cmp"], st["treated"], st["control"], st["horizon"], sessions)

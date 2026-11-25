@@ -48,7 +48,8 @@ agent owns it. Branch naming is lowercase-kebab (e.g. `fix-hmm-lookahead`) for e
    `task.md`, `tracker.md`, or any other generic name — must never be created anywhere in the repo
    (`.claude/`, `.agents/`, docs, scratch dirs), even transient ones you intend to delete: a
    concurrent agent can read, edit or collide with it first. Always prefix with the
-   task/feature/branch slug.
+   task/feature/branch slug. Older artifacts get moved into `.claude/archive/` (see its
+   README); `tests/test_claude_artifact_naming.py` rejects generic top-level names in `.claude/`.
 7. **After merging any PR**, sync the local main checkout immediately so the next session starts
    from the merged state:
    `git -C <main-checkout-path> fetch origin && git -C <main-checkout-path> merge --ff-only origin/main`.
@@ -464,6 +465,9 @@ below comes from a defect found on 2026-11-22.
   `stockpy_test_output_*` dirs (xdist workers share the controller's; a parent that ran `load_dotenv()`
   passes the live one on: `docs/known_issues/output_dir_inherited_from_dotenv_parent_2026_11.md`), and
   the per-store fixtures stay as a second layer.
+  Never validate on `Settings.model_construct()` in a test: it skips the environment, so it sees the real
+  `LOCAL_DATA_ROOT` and creates it; use `settings.model_copy()` (AST-guarded; a run that creates the
+  real root where it did not exist fails: `docs/known_issues/settings_model_construct_real_data_root_2026_11.md`).
   In-memory settings get the same treatment: `_restore_live_settings_fields_after_each_test` puts every
   field of the `settings` singleton back after each test, because `runtime_flags.apply_overrides` (daemon
   refresh, `/settings/*`) writes it without monkeypatch. Tests still change settings via
@@ -541,7 +545,8 @@ below comes from a defect found on 2026-11-22.
   regime multiplier and meta-label composite (unmeasured → 0) and keeps its own, tighter 5% per-position cap. Production Kelly (StrategyEngine's aggregate path and the advisory
   path, both via `sizing/kelly.py::aggregate_kelly_lower_bound`) reads only allowlisted model
   trades (`execution/model_trade_policy.py`) entered on or after `KELLY_SAMPLE_START_DATE` from the
-  `transactions_store` `trades` ledger and sizes from a bootstrap lower bound; manual and broker
+  `transactions_store` `trades` ledger and sizes from a bootstrap lower bound (the per-strategy path,
+  `kelly_sizing_for_strategy`, which no production caller uses, samples the same way); manual and broker
   trades still must never be written there
   (`data/broker_fills_store.py` stays structurally separate).
 - Snapshot parity: fields added to `output/state_snapshot.json` must be written by both writers or

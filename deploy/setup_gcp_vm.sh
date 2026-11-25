@@ -70,6 +70,18 @@ mkdir -p "${INSTALL_DIR}/logs" "${INSTALL_DIR}/backups"
 
 chown -R "${SERVICE_USER}:${SERVICE_USER}" "${INSTALL_DIR}"
 
+# LOCAL_DATA_ROOT (settings.py default ~/.stockpy_local: the DB, OUTPUT_DIR,
+# models, logs) for the service user. The systemd units list it in
+# ReadWritePaths (ProtectSystem=strict makes the rest of /home read-only) and
+# deploy/crontab.txt's backup reads the DB from it, so it must exist before
+# the units start.
+SERVICE_HOME="$(getent passwd "${SERVICE_USER}" | cut -d: -f6)"
+sudo -u "${SERVICE_USER}" mkdir -p "${SERVICE_HOME}/.stockpy_local"
+if [ "${SERVICE_HOME}" != "/home/${SERVICE_USER}" ]; then
+    echo "WARNING: ${SERVICE_USER}'s home is ${SERVICE_HOME}, not /home/${SERVICE_USER}:"
+    echo "         edit ReadWritePaths in deploy/investyo-*.service to match."
+fi
+
 # ─── 4. Python Virtual Environment & Webapp Build ────────────────────────────
 # Uses uv (https://astral.sh/uv) instead of stdlib venv + pip — same .venv
 # layout, but installs run in seconds instead of minutes. Installed system-wide
@@ -180,6 +192,9 @@ echo ""
 echo " IMPORTANT: Copy your .env file to the VM:"
 echo "   gcloud compute scp .env investyo-vm:${INSTALL_DIR}/.env --zone=us-east4-c"
 echo "   ssh investyo-vm 'chmod 600 ${INSTALL_DIR}/.env && chown ${SERVICE_USER} ${INSTALL_DIR}/.env'"
+echo "   Then restart both services: they read ${INSTALL_DIR}/.env (EnvironmentFile=),"
+echo "   so they cannot start until it exists:"
+echo "   systemctl restart investyo-mcp investyo-daemon"
 echo ""
 echo " To check logs:"
 echo "   journalctl -u investyo-mcp -f"

@@ -6,6 +6,7 @@ raising, and that a request never computes a result nor writes the frozen read.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import replace
 from datetime import date, datetime, timezone
 
@@ -779,6 +780,100 @@ def test_entry_rules_check_zero_control_reads_off(monkeypatch, tmp_path):
     assert row["control"] is None and row["matches"] is True
 
 
+# -- sample size and ETA (backlog F1) ------------------------------------------------
+
+from shared.study_sample_eta import ETA_FIELDS  # noqa: E402
+
+# Words that would mean an outcome leaked into the progress block.
+_EFFECT_WORDS = ("mean_d", "verdict", "lower_bound", "p_value", "pvalue", "net_ret", "recommended",
+                 "difference", "results", "effect")
+
+
+def _no_effect(block):
+    blob = json.dumps(block).lower()
+    for w in _EFFECT_WORDS:
+        assert w not in blob.replace("no effect estimate", ""), w
+
+
+def test_sample_eta_exit_study_shape_and_projection(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 10)  # two entries a week from 2026-11-24
+    _feed(monkeypatch, legs, _real(legs))
+    s = _one(tmp_path)
+    eta = s["sample_eta"]
+    assert eta["unit"] == "entries" and eta["planned_n_field"] == "planned_entries"
+    assert eta["window_days"] == 28 and eta["min_entries"] == 5
+    st = eta["study"]
+    assert set(ETA_FIELDS) <= set(st)
+    # planned n comes from the registration, never re-typed.
+    assert st["planned_n"] == SMALL.planned_entries == s["preregistered"]["planned_entries"]
+    assert st["n"] == s["progress"]["entries"] == 10
+    assert st["progress"] == pytest.approx(10 / SMALL.planned_entries)
+    assert st["window_entries"] == 6  # 12-08/09/15/16/22/23 in (12-02, 12-30]
+    want = TODAY.toordinal() + math.ceil((SMALL.planned_entries - 10) / (6 / 28))
+    assert st["eta_date"] == date.fromordinal(want).isoformat()
+    assert st["hard_stop_date"] == date.fromordinal(SMALL.start_date.toordinal() + 7 * SMALL.hard_stop_weeks).isoformat()
+    assert set(eta["arms"]) == set(SMALL.arm_ids)
+    for arm, row in eta["arms"].items():
+        assert row["is_control"] == (arm == SMALL.control_arm)
+        assert row["n"] == 10 and row["planned_n"] == SMALL.planned_entries and row["eta_date"] == st["eta_date"]
+    _no_effect(eta)
+
+
+def test_sample_eta_few_entries_is_unavailable_not_a_date(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 3)
+    _feed(monkeypatch, legs, _real(legs))
+    st = _one(tmp_path, today=date(2026, 12, 2))["sample_eta"]["study"]
+    assert st["n"] == 3 and st["eta_date"] is None
+    assert "fewer than 5" in st["eta_unavailable_reason"]
+
+
+def test_sample_eta_stalled_exit_study(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 10)  # last entry 2026-12-23
+    _feed(monkeypatch, legs, _real(legs))
+    st = _one(tmp_path, today=date(2027, 2, 15))["sample_eta"]["study"]
+    assert st["eta_date"] is None and st["eta_unavailable_reason"].startswith("stalled")
+
+
+def test_sample_eta_is_null_counts_when_legs_unreadable(monkeypatch, tmp_path):
+    def boom(self, *a, **k):
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(rss.RuleShadowStore, "read_frame", boom)
+    monkeypatch.setattr(rsr, "_load_real_closes", lambda: [])
+    s = _one(tmp_path)
+    st = s["sample_eta"]["study"]
+    assert st["n"] is None and st["progress"] is None and st["eta_date"] is None
+    assert st["planned_n"] == SMALL.planned_entries
+
+
+def test_sample_eta_entry_study_projects_sessions(monkeypatch, tmp_path):
+    sessions = {f"2026-12-{d:02d}" for d in (1, 2, 3, 4, 7, 8, 9, 10, 11)}
+    _s3_only(monkeypatch, lambda self, study_id, *, strict=False, since=None: sessions)
+    s = _one(tmp_path, today=date(2026, 12, 14))
+    eta = s["sample_eta"]
+    assert eta["unit"] == "sessions" and eta["planned_n_field"] == "planned_days"
+    st = eta["study"]
+    assert st["n"] == s["progress"]["sessions"] == 9 and st["planned_n"] == _S3.planned_days == 60
+    assert st["eta_date"] is not None and st["window_entries"] == 9
+    for arm, row in eta["arms"].items():
+        assert row["planned_n"] is None and row["eta_date"] is None
+        assert "every arm reads at the study's 60 planned observed sessions" in row["eta_unavailable_reason"]
+    _no_effect(eta)
+
+
+def test_no_effect_estimate_before_planned_n_even_at_the_read_point(monkeypatch, tmp_path):
+    """README rule: progress only before the planned n. The ETA block counts
+    units; it never carries a difference, bound, p-value or verdict, and the
+    unfrozen card carries none anywhere."""
+    for n in (5, 24):  # collecting, then read point reached but unfrozen
+        prs.clear_cache()
+        legs = _cohort(SMALL, n)
+        _feed(monkeypatch, legs, _real(legs))
+        s = _one(tmp_path)
+        assert s["frozen_read"] is None
+        _no_effect(s["sample_eta"])
+        blob = json.dumps(s)
+        assert "mean_d" not in blob and "verdict" not in blob and "lower_bound" not in blob
 def test_progress_passes_the_guard_blocked_disclosure_through(monkeypatch, tmp_path):
     # F3: an exit study's progress block carries guard_blocked_per_arm.
     from tests.test_rule_study_report import _with_guard_blocks

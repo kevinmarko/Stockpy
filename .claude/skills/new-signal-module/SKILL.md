@@ -13,26 +13,28 @@ description: >-
 
 # Adding a signal module to `signals/`
 
-This repo has 17 registered `SignalModule` implementations, all following the
-same shape. `docs/signals/README.md`'s own "Adding a New Signal Module"
+This repo has 18 registered `SignalModule` implementations (the list in
+`signals/__init__.py::_register_all`), all following the same shape. A wholly new
+module is a new capability, not an enhancement of an existing one: per CLAUDE.md's
+"Development focus" section, ask the operator before building one. `docs/signals/README.md`'s own "Adding a New Signal Module"
 section is the checklist; this skill fills in the *why* and the concrete
 file:line references so each step is done right the first time instead of
 half-copied from the nearest existing module.
 
 ## 1. Pick the base-class contract you actually need
 
-Every module implements `signals.base.SignalModule` (`signals/base.py:106`).
+Every module implements `signals.base.SignalModule` (`signals/base.py:118`).
 Two methods matter:
 
 - **`compute(self, row: pd.Series, context: SignalContext) -> SignalOutput`**
-  (`signals/base.py:200`, `@abstractmethod`) — called once per ticker per
-  cycle. `SignalOutput` (`signals/base.py:70`) is `score` (`[-1.0, +1.0]`),
+  (`signals/base.py:259`, `@abstractmethod`) — called once per ticker per
+  cycle. `SignalOutput` (`signals/base.py:83`) is `score` (`[-1.0, +1.0]`),
   `confidence` (`[0.0, 1.0]`), `explanation` (a rationale string;
   `WARNING:`/`DETAIL:`-prefixed lines are collected separately by the
   aggregator), and `meta_label_proba` (Stage 4 placeholder — leave at the
   default `1.0` unless you're wiring a real meta-label model).
 - **`compute_vectorized(self, df: pd.DataFrame, context: SignalContext) -> pd.DataFrame`**
-  (`signals/base.py:168`) — the base implementation just calls `compute()`
+  (`signals/base.py:199`) — the base implementation just calls `compute()`
   row-by-row via `df.apply`, which is O(n) Python-loop-equivalent. Per
   CLAUDE.md's "Technical/fundamental math is vectorized" convention and the "Signal Engine Vectorization" note (relocated to `docs/FEATURE_TIER_HISTORY.md`'s "2026-09 CLAUDE.md slimming — relocated entries" section; Phase 4 — the whole `SignalAggregator`
   path is natively vectorized), **override `compute_vectorized` directly with
@@ -47,9 +49,9 @@ Two methods matter:
 Two optional overrides:
 
 - **`is_active_in_regime(self, macro: MacroEconomicDTO) -> bool`**
-  (`signals/base.py:124`, default always `True`). Override to return `False`
+  (`signals/base.py:155`, default always `True`). Override to return `False`
   during regimes where your signal's edge is known to invert or degrade —
-  `signals/rsi2_mean_reversion.py:53` returns `False` in `RECESSION`/
+  `signals/rsi2_mean_reversion.py:60` returns `False` in `RECESSION`/
   `CREDIT EVENT` or when `macro.vix > 30`. When `False`, `SignalAggregator`
   skips both the score contribution *and* the explanation line for that
   module this cycle — `compute()` still runs and its raw output stays in the
@@ -59,9 +61,11 @@ Two optional overrides:
   CLAUDE.md's "Conventions enforced in this codebase").
 - **`required_features: List[str]`** class attribute (default `[]`) — column
   names `SignalRegistry.compute_all`/`compute_all_vectorized`
-  (`signals/registry.py:75`, `:98`) will hard-`ValueError` on if missing from
-  the row/DataFrame. Only list columns your module genuinely can't degrade
-  gracefully without — `signals/rsi2_mean_reversion.py:48` requires
+  (`signals/registry.py:139`, `:171`) check for. A module whose features are
+  missing from the row/DataFrame is skipped that cycle with a WARNING (it stays
+  registered and contributes again when the column returns), not raised on —
+  but a skipped module silently drops out of the blend, so only list columns
+  your module genuinely can't degrade gracefully without — `signals/rsi2_mean_reversion.py:48` requires
   `["Close", "RSI_2", "SMA_5", "SMA_200"]`; most modules leave this `[]` and
   handle a missing/NaN input via `row.get(...)` + `pd.isna()` instead (see
   `rsi_extremes.py:42`), which is more forgiving of a partial-data ticker.
@@ -71,9 +75,9 @@ Two optional overrides:
 Most modules (RSI, MACD, Graham, dividend quality, ...) are **purely
 row-wise** — one ticker's score depends only on that ticker's own current
 features. These need nothing beyond `compute()`/`compute_vectorized()`; the
-inherited `pre_compute(universe_df, context)` no-op (`signals/base.py:147`)
+inherited `pre_compute(universe_df, context)` no-op (`signals/base.py:178`)
 is correct as-is and `SignalRegistry.run_pre_compute()`
-(`signals/registry.py:35`) will call it and return immediately.
+(`signals/registry.py:94`) will call it and return immediately.
 
 **Cross-sectional** modules — where a ticker's score depends on its rank or
 relationship *relative to the rest of the current cycle's universe*
@@ -81,29 +85,29 @@ relationship *relative to the rest of the current cycle's universe*
 Study `signals/cross_sectional_momentum.py` end to end as the reference
 implementation:
 
-- **`pre_compute(universe_df, context)`** (`cross_sectional_momentum.py:77`)
+- **`pre_compute(universe_df, context)`** (`cross_sectional_momentum.py:84`)
   runs **once per cycle**, before the per-ticker loop, via
   `global_registry.run_pre_compute(universe_df, context)`
-  (`signals/registry.py:35`). It reads a column already computed
+  (`signals/registry.py:94`). It reads a column already computed
   vectorized-and-lookahead-free upstream by the orchestrator (here,
   `XSec_12_1M` — see `main_orchestrator.py`'s
   `compute_xsec_momentum_ranks()`, which uses `shift(22)`/`shift(252)`, no
   `iterrows`), computes a universe-wide statistic in one vectorized call
   (`Series.rank(pct=True)`), and stores the result keyed by ticker on
   `context.xsec_percentile_ranks` (or, for your module, a new field you add
-  to `SignalContext` — see `signals/base.py:24` for the existing per-module
+  to `SignalContext` — see `signals/base.py:25` for the existing per-module
   fields like `multifactor_scores`, `lgbm_scores`, `news_sentiment_scores`;
   follow that pattern, don't overload an existing field for a different
   signal's data).
-- **`compute(row, context)`** (`cross_sectional_momentum.py:133`) then does
+- **`compute(row, context)`** (`cross_sectional_momentum.py:149`) then does
   cheap per-ticker work only: look up this ticker's pre-computed value from
   the context dict, map it to `[-1, +1]`, return a `SignalOutput`. Never
   recompute the universe-wide statistic here — that's exactly the redundant
   per-ticker cost the two-phase pattern exists to avoid (see
-  `signals/base.py:113`'s docstring).
+  the `SignalModule` class docstring (`signals/base.py:118`)).
 - A missing/never-populated context entry must degrade to a neutral
   `score=0.0, confidence=0.0` with a `WARNING:`-prefixed explanation
-  (`cross_sectional_momentum.py:151`), never a `KeyError` or a fabricated
+  (`cross_sectional_momentum.py:172`), never a `KeyError` or a fabricated
   guess.
 
 If in doubt which camp you're in: does your signal's score for ticker X
@@ -115,19 +119,19 @@ X's own data fixed? If yes, two-phase. If no, plain `compute()`.
 Three registration points, all required:
 
 1. **`global_registry.register(<YourClass>())` at module bottom** — see
-   `signals/rsi_extremes.py:63` / `cross_sectional_momentum.py:201`. This is
+   `signals/rsi_extremes.py:63` / `cross_sectional_momentum.py:253`. This is
    what makes `import signals.<name>` (next step) actually wire the module
-   into the live `SignalRegistry` singleton (`signals/registry.py:107`).
-2. **`import signals.<name>` in `signals/__init__.py`** — without this the
+   into the live `SignalRegistry` singleton (`signals/registry.py:195`); `register()` raises `ValueError` on a name collision, so the `name` must be unique.
+2. **`import signals.<name>` inside `signals/__init__.py::_register_all()`** — without this the
    registration call in step 1 never executes; nothing imports `signals/`
    submodules automatically.
-3. **A weight entry in `settings.SIGNAL_WEIGHTS`** (`settings.py:1904`,
+3. **A weight entry in `settings.SIGNAL_WEIGHTS`** (`settings.py:3437`,
    a `Field(default_factory=lambda: {...})` dict literal) — add
    `"<name>": <default_weight>` matching your class's `name` attribute
    exactly. Look at the existing entries' comments for two conventions worth
    following: a genuinely alpha-free module documents why its weight is
    pinned to `0.0` (see the `regime_multiplier` comment,
-   `settings.py:1920`), and a module still building a track record starts at
+   `settings.py:3453`), and a module still building a track record starts at
    a modest weight like `0.10` (`lgbm_ranker`) rather than a full-size one.
    Cross-check `docs/signals/README.md`'s module index table — your new row
    goes there too (its own step, see §7 below), and the "Score Contribution
@@ -137,7 +141,7 @@ Three registration points, all required:
 
 If your module writes new output columns to the dashboard DataFrame (not just
 an internal score), add `{"header": ..., "key": ..., "format": ...}` entries
-to `config.COLUMN_SCHEMA` (`config.py:27`) — this is the single source of
+to `config.COLUMN_SCHEMA` (`config.py:28`) — this is the single source of
 truth Pandera validation and every downstream sink (Sheets, state snapshot,
 HTML report) derives from; see `multifactor`'s `Value_Z`/`Quality_Z`/
 `LowVol_Z`/`Size_Z`/`Multifactor_Composite` columns for a worked example of a
@@ -250,8 +254,8 @@ never a heavy engine, since this is imported on the API read path), and
 **no invented names** — every key of `Pilot.weights` must be a real
 `settings.SIGNAL_WEIGHTS` key, enforced by `tests/test_pilots_catalog.py`.
 
-Add a `Pilot(...)` entry (`pilots/catalog.py:94` for the dataclass fields) to
-the `PILOTS` list (`pilots/catalog.py:149`):
+Add a `Pilot(...)` entry (`pilots/catalog.py:112` for the dataclass fields; `category` also accepts `"Options"`, a leftover from the archived options desk) to
+the `PILOTS` list (`pilots/catalog.py:166`):
 
 ```python
 Pilot(
@@ -290,7 +294,7 @@ own automated AI-review pass, not just pytest.
    `is_active_in_regime` only if regime-fragile).
 2. `global_registry.register(<YourClass>())` at module bottom.
 3. `import signals.<name>` in `signals/__init__.py`.
-4. `"<name>": <weight>` in `settings.SIGNAL_WEIGHTS` (`settings.py:1904`).
+4. `"<name>": <weight>` in `settings.SIGNAL_WEIGHTS` (`settings.py:3437`).
 5. New output columns (if any) added to `config.COLUMN_SCHEMA`.
 6. `docs/signals/<name>.md` written (all sections except Backtest Validation,
    which comes later).
@@ -301,3 +305,18 @@ own automated AI-review pass, not just pytest.
 9. `pilots/catalog.py` `Pilot(...)` entry, `validation_strategy_id=None`
    until a backtest exists.
 10. A new `step_NN_<name>_audit` in `Gravity AI Review Suite.py`.
+
+## Gotchas
+
+- **Unknown is not negative.** A missing fundamental or macro input must yield a
+  neutral `score=0.0, confidence=0.0`, never a negative score or a fabricated
+  default; Phase 2 of the scoring-parity work fixed `graham_value`,
+  `dividend_quality`, `macro_regime` and `edge_garch` for exactly this
+  (`docs/known_issues/scoring_path_divergence_live_queue_2026_11.md`).
+- **Both scoring paths must agree.** The paper pipeline and the live queue score
+  through the same modules; `tests/test_strategy_eval_scoring_path_parity.py`
+  pins that, so a module that reads a new input must have it supplied on both
+  paths.
+- **Row-wise fallback is gated.** A registered module that does not override
+  `compute_vectorized` must be named in `ALLOWED_ROW_WISE_SIGNAL_MODULES` with a
+  reason, or `tests/test_no_iterrows_in_core_engines.py::test_registered_signal_module_overrides_compute_vectorized` fails.

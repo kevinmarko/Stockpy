@@ -13,11 +13,12 @@ description: >-
 
 # Building an MCP widget (Apps SDK)
 
-**Note on staleness**: widget templates are actively being built out in this
-repo (multiple `mcp_widgets/templates/*.html` files exist that are not yet
-wired to any tool — see §5). This skill documents the *procedure*, verified
-against the real `mcp_widget_resources.py`/`build_bundle.mjs`/an existing
-wired template (`pilot-detail.html`'s pattern, `_common.js`) as of this
+**Note on staleness**: the widget set changes (the follow-result and
+pilot-portfolio widgets were retired with Follow-a-Pilot; today all 17 templates
+in `mcp_widgets/templates/` are listed in `_WIDGET_RESOURCES` and wired to a
+tool). This skill documents the *procedure*, verified against the real
+`mcp_widget_resources.py`/`build_bundle.mjs`/an existing wired template
+(`pilot-detail.html`'s pattern, `_common.js`) as of this
 writing — not a frozen list of "the" widgets. Re-verify file contents before
 relying on exact line numbers if this has since been refactored.
 
@@ -56,7 +57,7 @@ Two separate build stages, easy to conflate — know which one you need:
 ## Procedure: adding a new widget
 
 1. **Read an existing, real (non-stub) template first** — e.g.
-   `mcp_widgets/templates/equity-curve.html`, a small ~80-line example that
+   `mcp_widgets/templates/equity-curve.html`, a small ~140-line example that
    shows the required shape: a bare `<!doctype html>` (no `<html>`/`<head>`
    wrapper), a `<style>` block containing the `/*__WIDGET_COMMON_CSS__*/`
    placeholder plus any widget-specific CSS, a `<body>` with your markup,
@@ -73,12 +74,13 @@ Two separate build stages, easy to conflate — know which one you need:
    this writing it exports `extractJsonPayload(text)` (pulls the fenced
    ```` ```json ... ``` ```` block a tool's text output embeds — every widget
    parses its payload this way, since MCP tool results are markdown+JSON,
-   not structured JSON alone), `formatCurrency`, `fmtMetric`, `fmtPct`,
+   not structured JSON alone), `formatCurrency`, `fmtMetric`,
    `deployableBadge` (renders the `✅ Deployable`/`❌ Not Deployable`/`—
    Unrated` badge every strategy-metric widget uses), `categoryChip`,
    `applyHostTheme`, plus larger composite renderers
-   (`renderDetailPanel`, `renderComparePanel`, `renderFollowResultCard`,
-   `renderPortfolioByPilotPanel`) built for specific existing widgets — check
+   (`renderDetailPanel`, `renderComparePanel`, `renderEquityOverlaySvg`,
+   `renderDevToolsInspector`, `renderBacktestTearSheet`, `renderStrategyTuner`, ...)
+   built for specific existing widgets — check
    whether your widget's shape already has a composite renderer here before
    writing DOM-construction code from scratch.
 3. **Create the template** at `mcp_widgets/templates/<name>.html`.
@@ -88,9 +90,8 @@ Two separate build stages, easy to conflate — know which one you need:
    rendered HTML as a FastMCP resource at server startup — a template that
    exists on disk but isn't in this list is never served.
 5. **Wire it to a tool** in `investyo_mcp_server.py`. The pattern (see the
-   existing `_PILOT_PICKER_UI`/`_PILOT_DETAIL_UI`/`_FOLLOW_RESULT_UI`/
-   `_PILOT_COMPARE_UI`/`_PILOT_PORTFOLIO_UI` module-level constants near the
-   top of the file):
+   existing `_PILOT_PICKER_UI`/`_PILOT_DETAIL_UI`/`_PILOT_COMPARE_UI`/
+   `_EQUITY_CURVE_UI`/... module-level constants near the top of the file):
    ```python
    _WIDGETS_AVAILABLE = mcp_widget_resources.register_widget_resources(mcp)
    _MY_WIDGET_UI = (
@@ -161,8 +162,8 @@ non-widget client would see, and extracts the JSON via
 This means: **every tool that wants a widget must end its returned string
 with a fenced ` ```json ` block containing the exact payload the widget
 expects** — check the existing tool's return-string construction (e.g. the
-`get_pilot_detail`/`compare_pilots`/`get_portfolio_by_pilot` tools near the
-`_PILOT_DETAIL_UI`/`_PILOT_COMPARE_UI`/`_PILOT_PORTFOLIO_UI` wiring) for the
+`get_pilot_detail`/`compare_pilots` tools, wired via
+`_PILOT_DETAIL_UI`/`_PILOT_COMPARE_UI`) for the
 exact shape before writing new widget-side rendering code against it.
 
 ## 4. Graceful degradation (never break the non-widget path)
@@ -186,9 +187,9 @@ cosmetic, additive functionality, never load-bearing for the platform (see
    (`\s*$`), so trailing prose after the closing ` ``` ` breaks the match
    silently (returns `null`, and `ontoolresult` bails on a falsy payload).
 2. Confirm `npm run build` was actually run from `mcp_widgets/build/` after
-   the LAST dependency change — `ext-apps-bundle.js` is gitignored/vendored
-   output, not checked in verbatim on every commit; a stale bundle can be
-   missing exports a newer `_common.js` helper expects.
+   the LAST dependency change — `mcp_widgets/vendor/ext-apps-bundle.js` is
+   committed build output (only `build/node_modules/` is gitignored), so a stale
+   bundle can be missing exports a newer `_common.js` helper expects.
 
 **`ui://widgets/<name>.html` resource not found / 404 from the MCP host.**
 You added the template file but forgot to add its tuple to

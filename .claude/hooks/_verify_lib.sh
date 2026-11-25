@@ -70,16 +70,55 @@ vl_hash() {
   esac
 }
 
-# GNU coreutils' `timeout` isn't on stock macOS (only `gtimeout` via coreutils); degrade to running
-# without a wrapper rather than hard-failing the hook.
+# GNU coreutils' `timeout` isn't on stock macOS (only `gtimeout` via Homebrew coreutils). Stock macOS
+# does have perl, so vl_perl_timeout stands in for it (same `[-k secs] secs cmd...` calling form and
+# exit 124 on a timeout, which vl_is_timeout reads). Without any of them the run is unbounded, and an
+# unbounded pytest under the Stop hook outlives the hook's own 120 s timeout: Claude Code then drops
+# the hook and the turn ends UNBLOCKED, i.e. the gate silently fails open. Running without a wrapper
+# is kept only as the last resort (no timeout, no gtimeout, no perl).
 vl_resolve_timeout() {
   if command -v timeout >/dev/null 2>&1; then
     timeout_bin="timeout"
   elif command -v gtimeout >/dev/null 2>&1; then
     timeout_bin="gtimeout"
+  elif command -v perl >/dev/null 2>&1; then
+    timeout_bin="vl_perl_timeout"
   else
     timeout_bin=""
   fi
+}
+
+# vl_perl_timeout [-k <grace secs>] <secs> <cmd...> -- GNU `timeout` semantics for what these hooks use:
+# runs cmd in its own process group, on expiry sends SIGTERM to the group, then SIGKILL after the grace,
+# and exits 124; otherwise exits with cmd's status (128+N when a signal N killed it). Whole seconds only
+# (alarm); a fractional value rounds up so it never means "no limit".
+vl_perl_timeout() {
+  perl -e '
+    use POSIX ();
+    my $grace = 0;
+    if (@ARGV && $ARGV[0] eq "-k") { shift @ARGV; $grace = shift @ARGV; }
+    my $secs = shift @ARGV;
+    $secs = POSIX::ceil($secs); $secs = 1 if $secs < 1;
+    $grace = POSIX::ceil($grace);
+    my $pid = fork();
+    exit 125 unless defined $pid;
+    if ($pid == 0) { setpgrp(0, 0); exec { $ARGV[0] } @ARGV; exit 127; }
+    $SIG{ALRM} = sub {
+      kill "TERM", -$pid;
+      for (my $i = 0; $i < $grace * 10; $i++) {
+        last if waitpid($pid, POSIX::WNOHANG()) > 0;
+        select(undef, undef, undef, 0.1);
+      }
+      kill "KILL", -$pid;
+      waitpid($pid, 0);
+      exit 124;
+    };
+    alarm $secs;
+    waitpid($pid, 0);
+    my $st = $?;
+    alarm 0;
+    exit(($st & 127) ? 128 + ($st & 127) : ($st >> 8));
+  ' -- "$@"
 }
 
 # Per-worktree cache dir (content-addressed entries, so sharing it between sessions is safe).

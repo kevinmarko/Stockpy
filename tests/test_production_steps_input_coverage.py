@@ -319,11 +319,36 @@ def test_compute_input_coverage_counts_exactly():
     assert m["graham_number"] == 3 and m["dividend_yield"] == 3 and m["sector"] == 3
 
 
+class _TelemetryRecorder:
+    """Stands in for ``pipeline.production_steps.telemetry``.
+
+    Patched on the module itself, not on ``main_orchestrator.telemetry``: the
+    module's ``TelemetryProxy`` looks ``main_orchestrator`` up again on every
+    call, and in two full ``make local-ci`` runs (2026-11-25) a patch on
+    ``main_orchestrator.telemetry`` missed every log line of this step (the
+    real logger emitted them) although the test passes alone. The polluting
+    test was not pinned down; patching the global the step reads removes the
+    dependence on which ``main_orchestrator`` object is current.
+    """
+
+    def __init__(self):
+        self.calls = {"info": [], "warning": []}
+
+    def _record(self, level):
+        def _log(msg, *a, **_k):
+            self.calls[level].append(msg % a if a else msg)
+        return _log
+
+    def __getattr__(self, name):
+        if name in ("info", "warning"):
+            return self._record(name)
+        return lambda *a, **k: None
+
+
 def test_step_exposes_input_coverage_and_vectorized_path(monkeypatch):
-    seen = []
-    import main_orchestrator
-    monkeypatch.setattr(main_orchestrator.telemetry, "info",
-                        lambda msg, *a, **k: seen.append(msg % a if a else msg))
+    rec = _TelemetryRecorder()
+    monkeypatch.setattr(ps, "telemetry", rec)
+    seen = rec.calls["info"]
     fixed, _vec, ctx = _run(monkeypatch, NAN, vectorized=True, sizing="kelly")
     cov = ctx.context_extras["input_coverage"]
     assert ctx.context_extras["scoring_path"] == ps.SCORING_PATH_VECTORIZED
@@ -351,10 +376,9 @@ def test_step_exposes_input_coverage_and_vectorized_path(monkeypatch):
 
 
 def test_fallback_path_is_flagged_with_error_class_and_warning(monkeypatch):
-    warnings = []
-    import main_orchestrator
-    monkeypatch.setattr(main_orchestrator.telemetry, "warning",
-                        lambda msg, *a, **k: warnings.append(msg % a if a else msg))
+    rec = _TelemetryRecorder()
+    monkeypatch.setattr(ps, "telemetry", rec)
+    warnings = rec.calls["warning"]
     _fixed, _vec, ctx = _run(monkeypatch, NAN, vectorized=False, sizing="kelly")
     cov = ctx.context_extras["input_coverage"]
     assert ctx.context_extras["scoring_path"] == ps.SCORING_PATH_PER_TICKER_FALLBACK
