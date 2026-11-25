@@ -6,5 +6,5 @@
 - [x] Isolation in run_pre_compute / compute_all / compute_all_vectorized
 - [x] Tests pass on new code
 - [x] Known-issue write-up + README row, architecture doc touch
-- [ ] Targeted tests + quick gate
-- [ ] Walkthrough, commit, push, draft PR
+- [x] Targeted tests + quick gate
+- [x] Walkthrough, commit, push, draft PR

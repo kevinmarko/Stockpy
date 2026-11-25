@@ -37,7 +37,11 @@ check bit for bit.
 - New tests in `tests/test_signal_registry.py` (10): old registry → 10 failed / 10 passed; new
   registry → 20 passed. (The old file was put back in place with `git show origin/main:...`, not
   by stashing.)
-- Targeted and quick-gate results: see the PR body.
+- Targeted: `tests/test_signal_registry.py` + `tests/test_aggregator_nan_guard.py` (`-n 3`): 45 passed.
+  (No `tests/test_signal_aggregator*.py` file exists.) Every test file importing the registry or
+  aggregator (36 files, `-n 3`, not network): 1293 passed.
+- `scripts/local_ci.py --profile quick` at 967affc: lint, webapp typecheck/test/build and bandit
+  PASS; ml-audit and ml-lookahead SKIPPED (no watched path changed).
 
 ## Not done / follow-ups
 - Signals sweep P2 (`signals/multifactor.py` raises on a duplicate `Symbol`) is the known trigger
