@@ -176,7 +176,7 @@ def _record_broker_market_clock(ctx: "RunContext") -> Optional[dict]:
     shadow legs act on ONE reading). ``{"at", "open", "session"}``: ``open``
     is the regular-hours reading, ``session`` the paper session
     (``shared.market_hours.paper_session``: "regular" / "pre" / "post" /
-    None = closed). In "pre"/"post" the cycle's one shared
+    None = closed). In "regular"/"pre"/"post" the cycle's one shared
     ``ExtendedQuoteBook`` is created here and stored under
     ``execution.extended_quotes.CTX_BOOK_KEY`` (main_pipeline, every sleeve
     and the shadow ledger price off it), with the cycle-wide quote budget
@@ -201,7 +201,12 @@ def _record_broker_market_clock(ctx: "RunContext") -> Optional[dict]:
             )
         clock = {"at": at, "open": is_open, "session": session}
         ctx.context_extras[_BROKER_MARKET_CLOCK_KEY] = clock
-        if session in ("pre", "post"):
+        # The regular session gets the shared book too: the paper broker
+        # prices a stale-FMP-quote order off its fresh bid/ask
+        # (FMPPaperBroker._bid_ask_fallback). Every other book consumer is
+        # gated on the extended session, and a regular cycle fetches only the
+        # stale-quote symbols (never a prefetch).
+        if session in ("pre", "post", "regular"):
             from execution.extended_quotes import CTX_BOOK_KEY, ExtendedQuoteBook
 
             if ctx.context_extras.get(CTX_BOOK_KEY) is None:

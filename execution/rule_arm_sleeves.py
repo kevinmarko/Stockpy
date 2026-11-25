@@ -1409,7 +1409,7 @@ async def run_rule_arm_sleeves(
         if broker is None:
             from execution.fmp_paper_broker import FMPPaperBroker
 
-            broker = FMPPaperBroker(quote_book=quote_book) if ext is not None else FMPPaperBroker()
+            broker = FMPPaperBroker(quote_book=quote_book)
         store = getattr(broker, "store", None)
         # The one read nothing can run without: unknown positions -> failed.
         open_pos = await broker.get_open_positions()
