@@ -43,9 +43,9 @@ export default defineConfig(({ mode }) => {
           // not a warning, so this isn't cosmetic. Raised with real headroom
           // (not just past today's size) since this is a growing single-page
           // app and the next screen added would trip the same wall again at
-          // the old default. Actual code-splitting (dynamic import() per
-          // route) is the real long-term fix for the underlying bundle-size
-          // growth -- this raises the ceiling, it doesn't lower the bundle.
+          // the old default. Route-level code splitting (2026-11, lazyScreen.tsx)
+          // has since brought the largest chunk under 500 kB; the ceiling is
+          // kept as headroom.
           maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
           runtimeCaching: buildApiRuntimeCaching(baseUrls),
         },

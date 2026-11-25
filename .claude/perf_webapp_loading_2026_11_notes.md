@@ -81,4 +81,46 @@ here — that needs a timing pass against the live DB (read-only), not done in t
 
 ## 4. Changes and after-numbers
 
-See the "After" section appended below as each commit lands.
+"Initial-route JS" = the entry chunk plus every chunk it statically imports (transitively), from
+rolldown's chunk graph; gzip in this column is `gzip -9` of the emitted files (vite's reporter
+gzip differs by ~1%). Baseline row is vite's reporter sum, because before splitting every chunk
+was initial.
+
+| Step (commit) | Initial-route JS raw | gzip | Entry chunk raw |
+|---|---:|---:|---:|
+| Baseline | ~2,712 kB | ~751 kB | 1,997.75 kB |
+| Route-level code splitting + lazy shell overlays + lazy CustomView in Home | 1,341 kB | 396 kB | 277 kB |
+| `mock.ts` loaded only in mock mode | 1,036 kB | 309 kB | 276 kB |
+| Dashboard charts lazy + rolldown `codeSplitting` groups (React out of vendor-charts) | **537 kB** | **172 kB** | 261 kB |
+
+Final `npm run build` (largest chunks): `vendor-charts` 464.69 kB / 127.86 kB gz (no longer
+initial), `mock` 310.85 / 90.93 (mock mode only, fetched on the first API call), `index` (entry)
+260.74 / 83.04, `vendor-react` 225.81 / 72.26, `AIChatInterface` 178.64 / 53.65 (after first
+paint), `TabbedScreens` 174.60 / 42.23. The ">500 kB chunk" warning is gone. PWA precache: 116
+entries, 2,755.34 KiB (was 16 / 2,705.70: same bytes, more files, so total download for a full
+precache is unchanged; what changed is what blocks first paint).
+
+Verification each step: `npm run --prefix webapp typecheck` clean; `vitest run` 185 files /
+2,421 tests passed; `npm run build` clean. No backend file changed, so no pytest was needed.
+Browser check (console + visual) is left to the operator's session as instructed.
+
+Mock mode cost: in mock mode the first API call now waits for the 91 kB-gz `mock` chunk (one
+extra request); live builds never fetch it.
+
+## 5. Looked at, not changed
+
+- **Duplicate fetches:** none to remove: `client.ts::http` already shares identical in-flight GETs.
+- **Backend read helpers:** none obviously slow. Re-timed with a scratch copy of the live
+  384 kB `state_snapshot.json` (+ `execution_queue.json`): warm medians `/portfolio` 8.4 ms,
+  `/portfolio/equity-curve` 18.8 ms, `/alerts` 5.2 ms, `/observability/summary` 5.0 ms,
+  `/automation/status` 16.6 ms (first call 325 ms), all others ≤ 4.1 ms. `pilots/scoring.py::load_snapshot`
+  is already cached on `(mtime_ns, size, inode)` and the observability summary on a snapshot key.
+  cProfile: `/automation/status` time is `shared/daemon_client.get_status`/`get_latest_run`
+  round trips to the Control API (live status, must stay fresh; this timing run's socket guard
+  allowed loopback, so those read-only GETs reached the running daemon); equity-curve is a
+  0.4 ms `account_snapshot_history` DB read plus FastAPI overhead.
+- **`Modal` (vaul + radix, ~130 kB rendered, est. ~35 kB gz) in the entry chunk:** used by
+  `BottomNavigation` (More sheet) and `TopStatusBar`, including the kill-switch confirmation
+  modal. Deferring it would put a lazy chunk load in front of a safety control's UI; left for the
+  operator to decide.
+- `help/helpContent.ts` (65 kB) stays in the entry: the Dashboard's `TabGuide` needs it.
