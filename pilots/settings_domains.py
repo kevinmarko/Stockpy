@@ -133,6 +133,9 @@ _OVERRIDE_DOMAINS: Dict[str, str] = {
     # Alerting / Observability
     "PIPELINE_STALL_ALERT_ENABLED": "Alerting/Observability",
     "PIPELINE_STALL_ALERT_SECONDS": "Alerting/Observability",
+    "DAEMON_MEMORY_GUARD_ENABLED": "Alerting/Observability",
+    "DAEMON_MEMORY_WARN_RSS_GB": "Alerting/Observability",
+    "DAEMON_MEMORY_WARN_AVAILABLE_GB": "Alerting/Observability",
     "BROWSER_DIAGNOSTICS_ENABLED": "Alerting/Observability",
     "BROWSER_DIAGNOSTICS_TIMEOUT_SECONDS": "Alerting/Observability",
     "SNAPSHOT_HISTORY_DAYS": "Alerting/Observability",

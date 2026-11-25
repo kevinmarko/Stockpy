@@ -132,7 +132,7 @@ const ClosedTradeRow = memo(function ClosedTradeRow({
         <td style={{ padding: "12px 16px", textAlign: "right", color: t.realized_pnl >= 0 ? theme.growth : theme.decline }}>
           ${t.realized_pnl.toFixed(2)}
         </td>
-        <td style={{ padding: "12px 16px", textAlign: "right", color: (t.realized_pnl_pct ?? 0) >= 0 ? theme.growth : theme.decline }}>
+        <td style={{ padding: "12px 16px", textAlign: "right", color: t.realized_pnl_pct == null ? theme.textMuted : t.realized_pnl_pct >= 0 ? theme.growth : theme.decline }}>
           {t.realized_pnl_pct != null ? `${(t.realized_pnl_pct * 100).toFixed(2)}%` : "—"}
         </td>
         <td style={{ padding: "12px 16px", color: theme.textSecondary }} title={t.close_reason}>{closeReasonLabel(t.close_reason)}</td>

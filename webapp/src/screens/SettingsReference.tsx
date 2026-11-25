@@ -198,7 +198,10 @@ export function SettingsReference() {
         </div>
         <h2 style={{ margin: "0 0 var(--s-1)", fontSize: "var(--t-title)" }}>Settings Reference</h2>
         <p style={{ color: theme.textSecondary, margin: 0, fontSize: "var(--t-body)" }}>
-          Platform-wide explainer and reference for all {data?.total ?? 0} configuration fields across 13 functional domains.
+          {/* Both counts come from the response: a hard-coded domain count went stale
+              whenever the backend added or merged a domain. */}
+          Platform-wide explainer and reference for all {data?.total ?? "—"} configuration fields across{" "}
+          {domains.length} functional domain{domains.length === 1 ? "" : "s"}.
         </p>
       </div>
 

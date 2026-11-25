@@ -36,10 +36,18 @@ made `tests/test_scoring_parity_diff.py::test_run_writes_nothing` flaky under xd
   (`tests/test_lazy_heavy_imports.py`).
 
 ## Still open / not covered
-* Raw `socket.connect` is deliberately NOT blocked (it would turn a `ProxyError` into a
-  `ConnectionRefusedError` wherever `HTTPS_PROXY` is set). httpx, aiohttp, `smtplib` and
-  subprocess `curl` are therefore unguarded; none was an observed offender.
+* Closed in the second follow-up: the guard now also refuses external `socket.socket.connect` /
+  `connect_ex` (smtplib, asyncio, aiohttp, anything built on `socket`) and wraps httpx's two
+  transports (the anthropic / openai / google-genai SDKs), patched lazily on first import. The
+  `ProxyError` concern did not apply: urllib / requests are refused a layer higher, before any
+  socket opens. The real trap was the opposite one: this sandbox's egress proxy listens on
+  `127.0.0.1`, so a loopback address on a configured proxy's port counts as external. A full
+  offline sweep with every new-layer refusal logged caught no hidden call. Still unguarded: native
+  C clients (libcurl outside the curl_cffi `Session` wrapper, grpc C-core), uvloop, sockets made
+  from `_socket.socket` directly, DNS lookups and subprocess `curl`.
 * The `slow` suite was not part of the sweep: a slow-only module that reaches a vendor without a
   `network` mark would now be blocked.
-* Prophet / statsmodels / pandas_ta lazy imports were evaluated and deferred (tests patch
-  `PROPHET_AVAILABLE` at ~20 sites; the saving is small once `arch` pulls statsmodels in).
+* Prophet is now imported lazily (second follow-up, ~0.4 s per importer; see
+  `docs/architecture/signal-engines.md`). statsmodels and pandas_ta stay eager: measured in a full
+  collection, statsmodels saves ~0 (`macro_engine.py` and `pairs/cointegration.py` import it at top
+  level) and pandas_ta 0.09 s.
