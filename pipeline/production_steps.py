@@ -856,6 +856,14 @@ def _paper_account_equity() -> Optional[float]:
         telemetry.warning("Paper account equity unreadable for portfolio heat (%s); heat unmeasured.", exc)
         return None
     if not (math.isfinite(equity) and equity > 0):
+        # Truly unknown denominator: stays None (CONSTRAINT #4). Logged with the
+        # value so the daemon log can tell this branch from the unreadable one
+        # above (it was silent until 2026-11-25:
+        # docs/known_issues/paper_heat_account_equity_unknown_2026_11.md).
+        telemetry.warning(
+            "Paper account equity is %r (not finite and positive) for portfolio heat; "
+            "heat unmeasured.", equity,
+        )
         return None
     return equity
 

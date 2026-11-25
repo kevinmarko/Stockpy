@@ -443,7 +443,10 @@ class RetrospectiveComposer:
                     resolved_data_provider = {symbol: bars_df}
 
             eval_df = self.evaluation_engine.evaluate_portfolio(
-                test_df, data_provider=resolved_data_provider, transactions_store=iso_store
+                test_df, data_provider=resolved_data_provider, transactions_store=iso_store,
+                # One closed trade is not a book: no heat, no halt, no
+                # cycle-level "account equity unknown" warning per trade.
+                assess_portfolio_heat=False,
             )
 
             if eval_df is not None and not eval_df.empty:
