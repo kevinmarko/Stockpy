@@ -94,3 +94,43 @@ rule.
 ## Dated notes
 
 - 2026-11-25: registered.
+- 2026-11-25 (phase 1, before any backtest data was read): the backtest is
+  `scripts/lab_backtest.py --study l3`, with the arm rules in
+  `validation/lab_quality.py`. Choices the text above leaves open, fixed now:
+  1. Control arm. "The one thing that differs is the selection signal", so
+     the multifactor arm keeps the adapter's selection signal (the
+     cross-sectional z-score, winsorized at ±3, of minus 60-session realized
+     volatility, averaged with that of minus log market cap) and takes
+     everything else from this study: quarterly, the same 20%/40% buy/hold
+     band, equal weight, fully invested. It drops the adapter's daily
+     top-half book and its SPY 200-day trend overlay, which would make the
+     breadth, the trading frequency and the market timing differ too.
+  2. Market cap for the size input comes from the latest point-in-time
+     `fundamentals_history` row, not the adapter's current share count
+     times old prices, which looks ahead.
+  3. Earnings volatility. `fundamentals_history.eps` is trailing-twelve-month
+     diluted EPS, one row per filing, so a value repeated on the next row is
+     the same report carried again and is dropped. Each of the last 8
+     distinct values is divided by the as-traded (non-split-adjusted) close
+     on its report date (at most 7 days stale), and the input is minus the
+     standard deviation of the 7 changes in that earnings yield. Earnings
+     yield instead of EPS because EPS is in dollars per share: raw changes
+     would punish high-priced stocks and jump at every split. Fewer than 8
+     priced values: the input is missing.
+  4. Peer groups are `signals/sector_quality_rank.py::sector_peer_groups`
+     (sectors with at least 5 names, plus one pool of thin sectors). An input
+     is z-scored within a group only when at least 5 names in it have the
+     input. A name with no sector label in `ticker_sectors.csv` gets no
+     quality score; the multifactor arm can still rank it. Sector labels are
+     today's snapshot applied to all of history, the approximation the SNEQR
+     adapter already documents.
+  5. Point in time: EDGAR ratios from the row with the latest SEC filed date
+     on or before the signal day; fundamentals rows with `report_date` and
+     the day the row was written both on or before it.
+  6. Timing: signal at the last session of March, June, September and
+     December; trade at the next session's close; data from 2009 so the
+     universe and volatility windows are warm; the comparison starts at the
+     first fill on or after 2010-01-01 where both arms hold names.
+  7. Coverage first: `--coverage-only` prints each input's coverage by year
+     without computing any return. That table goes here as a dated note
+     before the backtest read is run.

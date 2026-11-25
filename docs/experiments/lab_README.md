@@ -197,3 +197,7 @@ on one bar series, with a re-score tool) once that lands.
   4. Inference (rule 7): blocks never wrap around the end of the sample;
      p = (1 + count) / (1 + draws); seed 20261125.
 
+- 2026-11-25 (phase 1, L3, before any backtest data was read): L3's runner
+  is `scripts/lab_backtest.py --study l3` with `validation/lab_quality.py`.
+  The four choices above hold for it too; its own choices are in
+  [l3_quality.md](l3_quality.md)'s dated notes.

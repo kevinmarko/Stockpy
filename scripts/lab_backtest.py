@@ -2,8 +2,10 @@
 scripts/lab_backtest.py
 =======================
 Runs a paper lab study's pre-registered backtest (phase 1 of the paper lab)
-and prints its read. Study L1 (risk-managed vs raw momentum) is built; L3
-comes in its own PR.
+and prints its read. Two studies are built: L1 (risk-managed vs raw
+momentum, monthly) and L3 (a sector-neutral quality composite vs the
+Multifactor rule, quarterly). Steps 1 to 7 below are L1's; L3's differences
+are listed after them.
 
 What it does, in order
 ----------------------
@@ -48,6 +50,26 @@ file only with ``--freeze``, which saves the read as
 already exists: a study's first read is frozen (lab_README.md, "Each read is
 frozen when first run"). Without ``--freeze`` it is a dry run that prints.
 
+Study L3 (``--study l3``)
+-------------------------
+Same candidates, bars, universe rule, costs, read and gate, with these
+differences (``docs/experiments/l3_quality.md``; the quality math is in
+``validation/lab_quality.py``):
+
+* Quarterly: signal at the last session of March, June, September and
+  December, fill at the next session. Data from 2009 (``--start``), so the
+  comparison can start in 2010 when the EDGAR facts do.
+* Inputs: SEC EDGAR XBRL company facts for every name that is ever in the
+  universe (``data/sneqr_quality_facts.py``, throttled to SEC's rate limit;
+  ``--facts-cache`` saves them), the point-in-time ``fundamentals_history``
+  rows (read-only), and the sector snapshot
+  ``forecasting/data/ticker_sectors.csv``.
+* Primary metric d_t = quality minus multifactor; the shared random control
+  is exploratory.
+* ``--coverage-only`` prints each input's coverage by year and stops,
+  before any return is computed. The study file asks for that table as a
+  dated note before the backtest result is read, so run this first.
+
 It prints no "adopt" or "drop" verdict. The study's decision rule needs the
 12-month paper read too; this prints the backtest half (gate and d_t) and
 the study file gets a dated note.
@@ -59,6 +81,12 @@ Usage
 
     # Freeze the read once you are happy the run is clean.
     python -m scripts.lab_backtest --study l1 --bars-cache ~/lab_l1_bars.pkl --freeze
+
+    # L3: coverage first (no returns), then the read.
+    python -m scripts.lab_backtest --study l3 --bars-cache ~/lab_l3_bars.pkl \
+        --facts-cache ~/lab_l3_facts.pkl --coverage-only
+    python -m scripts.lab_backtest --study l3 --bars-cache ~/lab_l3_bars.pkl \
+        --facts-cache ~/lab_l3_facts.pkl
 
 Exit codes: 0 done, 1 error, 2 a gate or data-coverage problem worth a look
 (an arm failed the gate, or a rebalance had a universe short of 500).
@@ -89,13 +117,18 @@ from scripts.build_lab_universe import (  # noqa: E402
     default_db_path,
     read_exclusions,
 )
-from validation import lab_books, lab_stats  # noqa: E402
+from validation import lab_books, lab_quality, lab_stats  # noqa: E402
 
 logger = logging.getLogger("lab_backtest")
 
-STUDIES = ("l1",)
-STUDY_FILES = {"l1": "l1_momentum"}
-DEFAULT_START = "2005-01-01"
+STUDIES = ("l1", "l3")
+STUDY_FILES = {"l1": "l1_momentum", "l3": "l3_quality"}
+#: Where each study's data starts (the first year is warm-up).
+DEFAULT_STARTS = {"l1": "2005-01-01", "l3": "2009-01-01"}
+DEFAULT_START = DEFAULT_STARTS["l1"]
+#: L3's comparison starts no earlier than this: EDGAR XBRL facts are
+#: unreliable before it (``data/sneqr_quality_facts.py::SNEQR_BACKTEST_START``).
+L3_STUDY_START = "2010-01-01"
 #: The survivorship check's sub-period (lab_README.md rule 1).
 SUBPERIOD_START = "2015-01-01"
 CALENDAR_SYMBOL = "SPY"
@@ -104,6 +137,8 @@ UNIVERSE_VARIANT = "non-split-adjusted"
 SLEEVE_CASH = 5_000.0
 #: Bars a fetcher returns: one OHLCV frame per symbol.
 BarsFetcher = Callable[[List[str], str, str, str], Dict[str, pd.DataFrame]]
+#: EDGAR ratio rows for one symbol, indexed by SEC filed date.
+FactsFetcher = Callable[[str], pd.DataFrame]
 
 
 # ---------------------------------------------------------------------------
@@ -142,6 +177,76 @@ def read_vix(conn: sqlite3.Connection) -> pd.Series:
     idx = pd.to_datetime([str(r[0])[:10] for r in rows])
     vals = pd.to_numeric(pd.Series([r[1] for r in rows]), errors="coerce").to_numpy()
     return pd.Series(vals, index=idx, name="VIXCLS").dropna()
+
+
+def read_fundamentals(conn: sqlite3.Connection, symbols: Iterable[str]) -> Dict[str, pd.DataFrame]:
+    """Point-in-time ``fundamentals_history`` rows per symbol (read-only):
+    ``report_date``, ``as_of_day`` (the day the row was written), ``eps``,
+    ``debt_to_equity``, ``market_cap``. Rows with no ``report_date`` are
+    left out, the same as ``HistoricalStore.get_fundamentals_asof``."""
+    wanted = {str(s).upper() for s in symbols}
+    try:
+        rows = conn.execute(
+            "SELECT symbol, report_date, substr(as_of, 1, 10), eps, debt_to_equity, market_cap "
+            "FROM fundamentals_history WHERE report_date IS NOT NULL"
+        ).fetchall()
+    except sqlite3.Error as exc:
+        logger.warning("fundamentals_history unavailable: %s", exc)
+        return {}
+    frame = pd.DataFrame(rows, columns=["symbol", *lab_quality.FUNDAMENTALS_COLUMNS])
+    frame["symbol"] = frame["symbol"].astype(str).str.upper()
+    frame = frame[frame["symbol"].isin(wanted)]
+    if frame.empty:
+        return {}
+    frame["report_date"] = pd.to_datetime(frame["report_date"].astype(str).str[:10], errors="coerce")
+    frame["as_of_day"] = pd.to_datetime(frame["as_of_day"], errors="coerce")
+    for c in ("eps", "debt_to_equity", "market_cap"):
+        frame[c] = pd.to_numeric(frame[c], errors="coerce")
+    frame = frame.dropna(subset=["report_date", "as_of_day"])
+    return {s: g.drop(columns="symbol").reset_index(drop=True) for s, g in frame.groupby("symbol")}
+
+
+def edgar_fetch_facts(symbol: str) -> pd.DataFrame:
+    """One symbol's EDGAR ratio history (``fetch_sneqr_quality_facts``,
+    which never raises and returns an empty frame on any failure)."""
+    from data.sneqr_quality_facts import fetch_sneqr_quality_facts
+
+    return fetch_sneqr_quality_facts(symbol)
+
+
+def load_edgar_facts(symbols: Sequence[str], fetch: FactsFetcher,
+                     cache: Optional[Path]) -> Dict[str, pd.DataFrame]:
+    """EDGAR ratio rows for ``symbols``, from ``cache`` when it holds them.
+
+    The cache is keyed by symbol and only grows: a symbol already in it is
+    not refetched. Fetches are one at a time, because the EDGAR client
+    throttles to SEC's published rate limit.
+    """
+    held: Dict[str, pd.DataFrame] = {}
+    if cache is not None and Path(cache).exists():
+        payload = pd.read_pickle(cache)  # nosec B301 - the operator's own cache file, written by this script
+        if isinstance(payload, dict) and payload.get("kind") == "edgar_sneqr_facts":
+            held = dict(payload["facts"])
+    missing = [s for s in symbols if s not in held]
+    for i, sym in enumerate(missing, 1):
+        try:
+            frame = fetch(sym)
+        except Exception as exc:  # noqa: BLE001 -- per-symbol dead-letter
+            logger.warning("no EDGAR facts for %s: %s", sym, exc)
+            frame = None
+        held[sym] = frame if frame is not None else pd.DataFrame(columns=["accrual_ratio", "gross_profitability"])
+        if i % 50 == 0:
+            logger.info("EDGAR facts: %d of %d fetched", i, len(missing))
+    if cache is not None and missing:
+        Path(cache).parent.mkdir(parents=True, exist_ok=True)
+        pd.to_pickle({"kind": "edgar_sneqr_facts", "facts": held}, cache)
+    return {s: held[s] for s in symbols}
+
+
+def default_sector_map() -> Dict[str, str]:
+    from data.sneqr_quality_facts import load_ticker_sectors
+
+    return load_ticker_sectors()
 
 
 def fmp_fetch_bars(tickers: List[str], start: str, end: str, variant: str) -> Dict[str, pd.DataFrame]:
@@ -322,6 +427,7 @@ def run_l1(data: Dict[str, Any], vix: pd.Series, exclusions: Iterable[str], excl
 
     report: Dict[str, Any] = {
         "study": "l1_momentum",
+        "labels": {"treatment": "managed", "control": "raw"},
         "primary": "d_t = managed - raw, net daily return",
         "comparison_start": str(t0.date()) if t0 is not None else None,
         "primary_read": compare(books["managed"].returns, books["raw"].returns, t0, seed, n_draws),
@@ -350,6 +456,93 @@ def run_l1(data: Dict[str, Any], vix: pd.Series, exclusions: Iterable[str], excl
     return report
 
 
+def l3_universe(data: Dict[str, Any], exclusions: Iterable[str], exclusions_sha: Optional[str],
+                rule: UniverseRule = UniverseRule()) -> Dict[str, Any]:
+    """L3's calendar, quarterly signal days and point-in-time universe.
+
+    Separate from :func:`run_l3` because the EDGAR facts are fetched only for
+    the names that are ever in the universe, which needs the universe first.
+    """
+    adj = data["adj_close"]
+    if CALENDAR_SYMBOL not in adj.columns or adj[CALENDAR_SYMBOL].dropna().empty:
+        raise RuntimeError("SPY bars are missing; they are the trading calendar")
+    calendar = pd.DatetimeIndex(adj[CALENDAR_SYMBOL].dropna().index)
+    first_ok = calendar[min(len(calendar) - 1, max(rule.window, lab_quality.L3Params().low_vol_window + 1))]
+    signals = lab_books.month_end_signal_days(calendar, months=lab_quality.REBALANCE_MONTHS, start=first_ok)
+    universe, diag = lab_books.pit_universe(
+        data["raw_close"], data["raw_volume"], calendar, signals,
+        rule=rule, exclusions=exclusions, exclusions_sha256=exclusions_sha,
+    )
+    members = sorted({m for v in universe.values() for m in v})
+    return {"calendar": calendar, "signals": signals, "universe": universe, "diagnostics": diag,
+            "members": members, "rule": rule, "exclusions_sha256": exclusions_sha}
+
+
+def _universe_block(u: Dict[str, Any]) -> Dict[str, Any]:
+    diag = u["diagnostics"]
+    return {
+        "rule": asdict(u["rule"]),
+        "exclusions_sha256": u["exclusions_sha256"],
+        "rebalances": len(diag),
+        "short_rebalances": int(sum(1 for d in diag if d["short_by"] > 0)),
+        "min_size": int(min((d["size"] for d in diag), default=0)),
+        "names_ever_in": len(u["members"]),
+        "by_rebalance": diag,
+    }
+
+
+def _sector_coverage(members: Sequence[str], sector_of: Dict[str, str]) -> Dict[str, Any]:
+    labelled = [m for m in members if sector_of.get(m)]
+    counts: Dict[str, int] = {}
+    for m in labelled:
+        counts[str(sector_of[m])] = counts.get(str(sector_of[m]), 0) + 1
+    return {"names": len(members), "with_sector": len(labelled), "by_sector": dict(sorted(counts.items()))}
+
+
+def run_l3(data: Dict[str, Any], u: Dict[str, Any], edgar_facts: Dict[str, pd.DataFrame],
+           fundamentals: Dict[str, pd.DataFrame], sector_of: Dict[str, str], cost_model: Any, *,
+           seed: int = lab_stats.DEFAULT_SEED, n_draws: int = lab_stats.DEFAULT_N_DRAWS,
+           gate: Optional[Callable[..., Dict[str, Any]]] = None, coverage_only: bool = False,
+           peer_groups_fn: Optional[Callable[..., Any]] = None) -> Dict[str, Any]:
+    """Build L3's books and compute its read. With ``coverage_only`` the
+    report holds the input coverage and the universe, and no returns."""
+    closes = data["adj_close"].reindex(u["calendar"])
+    raw_close = data["raw_close"].reindex(u["calendar"])
+    built = lab_quality.build_l3_books(
+        closes, raw_close, u["universe"], edgar_facts, fundamentals, sector_of, cost_model,
+        sleeve_cash=SLEEVE_CASH, peer_groups_fn=peer_groups_fn, min_start=pd.Timestamp(L3_STUDY_START),
+    )
+    report: Dict[str, Any] = {
+        "study": "l3_quality",
+        "labels": {"treatment": "quality", "control": "multifactor"},
+        "primary": "d_t = quality - multifactor, net daily return",
+        "coverage_by_year": lab_quality.coverage_by_year(built["coverage"]),
+        "sectors": _sector_coverage(u["members"], sector_of),
+        "params": asdict(built["params"]),
+        "universe": _universe_block(u),
+    }
+    if coverage_only:
+        report["coverage_only"] = True
+        return report
+    books: Dict[str, lab_books.BookResult] = built["books"]
+    t0 = built["comparison_start"]
+    sub0 = max(pd.Timestamp(SUBPERIOD_START), t0) if t0 is not None else None
+    report.update({
+        "comparison_start": str(t0.date()) if t0 is not None else None,
+        "primary_read": compare(books["quality"].returns, books["multifactor"].returns, t0, seed, n_draws),
+        "subperiod_2015": compare(books["quality"].returns, books["multifactor"].returns, sub0, seed, n_draws),
+        "exploratory": {
+            "quality_vs_control": compare(books["quality"].returns, books["control"].returns, t0, seed, n_draws),
+            "multifactor_vs_control": compare(books["multifactor"].returns, books["control"].returns, t0, seed, n_draws),
+        },
+        "arms": {k: b.summary() for k, b in books.items()},
+        "coverage_by_rebalance": built["coverage"],
+    })
+    if gate is not None:
+        report["gate"] = {arm: gate(books[arm], t0) for arm in ("quality", "multifactor", "control")}
+    return report
+
+
 # ---------------------------------------------------------------------------
 # Output
 # ---------------------------------------------------------------------------
@@ -364,18 +557,21 @@ def _fmt(value: Any, pct: bool = False, digits: int = 3) -> str:
 
 def summary_lines(report: Dict[str, Any]) -> List[str]:
     """A short plain-text read for the terminal."""
+    if report.get("coverage_only"):
+        return coverage_lines(report)
+    trt, ctl = report["labels"]["treatment"], report["labels"]["control"]
     p = report["primary_read"]
     d = p["d_t"]
     lines = [
         f"Study {report['study']}: backtest read (dry run unless frozen)",
         f"Comparison window: {d.get('start')} to {d.get('end')} ({_fmt(p['years'], digits=1)} years, n={d.get('n')})",
-        f"Primary d_t (managed - raw): {_fmt(d.get('mean_annualized'), pct=True)} a year, "
+        f"Primary d_t ({trt} - {ctl}): {_fmt(d.get('mean_annualized'), pct=True)} a year, "
         f"one-sided p = {_fmt(d.get('p_better'), digits=4)} "
         f"(90% interval {_fmt(d.get('ci90_low_annualized'), pct=True)} to {_fmt(d.get('ci90_high_annualized'), pct=True)})",
         f"Arms' correlation rho = {_fmt(p['rho'])}; this backtest detects a Sharpe gain of about "
         f"{_fmt(p['detectable_sharpe_gain'], digits=2)} with 80% power",
-        f"Sharpe raw {_fmt(p['sharpe_control'], digits=2)}, managed {_fmt(p['sharpe_treatment'], digits=2)}; "
-        f"max drawdown raw {_fmt(p['max_drawdown_control'], pct=True)}, managed {_fmt(p['max_drawdown_treatment'], pct=True)}",
+        f"Sharpe {ctl} {_fmt(p['sharpe_control'], digits=2)}, {trt} {_fmt(p['sharpe_treatment'], digits=2)}; "
+        f"max drawdown {ctl} {_fmt(p['max_drawdown_control'], pct=True)}, {trt} {_fmt(p['max_drawdown_treatment'], pct=True)}",
     ]
     s = report["subperiod_2015"]["d_t"]
     lines.append(
@@ -392,6 +588,24 @@ def summary_lines(report: Dict[str, Any]) -> List[str]:
                 f"(Sharpe {_fmt(g.get('sharpe'), digits=2)}, PBO {_fmt(g.get('pbo'))}, "
                 f"DSR {_fmt(g.get('dsr'))}, max DD {_fmt(g.get('max_drawdown'), pct=True)})"
             )
+    return lines
+
+
+def coverage_lines(report: Dict[str, Any]) -> List[str]:
+    """L3's input coverage by year: the share of universe members that had
+    each input, averaged over the year's rebalances. No returns."""
+    cols = ("in_sector_group",) + lab_quality.QUALITY_INPUTS + lab_quality.MULTIFACTOR_INPUTS + ("quality_ranked",)
+    heads = ("sector", "gross prof", "accruals", "leverage", "eps vol", "low vol", "size", "ranked")
+    lines = [
+        f"Study {report['study']}: input coverage by year (no returns computed)",
+        "year  " + "  ".join(f"{h:>10}" for h in heads),
+    ]
+    for row in report["coverage_by_year"]:
+        lines.append(f"{row['year']}  " + "  ".join(f"{_fmt(row[c], pct=True):>10}" for c in cols))
+    s = report["sectors"]
+    lines.append(f"Names ever in the universe: {s['names']}, with a sector label: {s['with_sector']}")
+    u = report["universe"]
+    lines.append(f"Universe: {u['rebalances']} rebalances, {u['short_rebalances']} short of {u['rule']['size']} (smallest {u['min_size']})")
     return lines
 
 
@@ -447,7 +661,8 @@ def build_parser() -> argparse.ArgumentParser:
         description="Run a paper lab study's pre-registered backtest and print its read (dry run unless --freeze).",
     )
     p.add_argument("--study", choices=STUDIES, required=True)
-    p.add_argument("--start", type=_parse_date, default=DEFAULT_START)
+    p.add_argument("--start", type=_parse_date, default=None,
+                   help="first day of data (default: 2005-01-01 for l1, 2009-01-01 for l3)")
     p.add_argument("--end", type=_parse_date, default=date.today().isoformat())
     p.add_argument("--db", type=Path, default=None, help="local database (opened read-only)")
     p.add_argument("--candidates-file", type=Path, default=None, help="symbols to consider, instead of price_bars")
@@ -457,13 +672,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-gate", action="store_true", help="skip the harness gate (faster look at d_t)")
     p.add_argument("--freeze", action="store_true", help="save the read; refuses if one was saved already")
     p.add_argument("--json", action="store_true", help="print the whole read as JSON")
+    p.add_argument("--facts-cache", type=Path, default=None, help="l3: pickle to reuse EDGAR facts across runs")
+    p.add_argument("--coverage-only", action="store_true",
+                   help="l3: print each input's coverage by year and stop, before any return is computed")
     p.add_argument("--n-draws", type=int, default=lab_stats.DEFAULT_N_DRAWS, help=argparse.SUPPRESS)
     return p
 
 
 def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] = None,
-         harness_cls: Any = None, cost_model: Any = None) -> int:
+         harness_cls: Any = None, cost_model: Any = None, facts_fetch: Optional[FactsFetcher] = None,
+         sector_of: Optional[Dict[str, str]] = None, peer_groups_fn: Optional[Callable[..., Any]] = None) -> int:
     args = build_parser().parse_args(argv)
+    args.start = args.start or DEFAULT_STARTS[args.study]
+    if args.coverage_only and args.study != "l3":
+        print("--coverage-only is for --study l3", file=sys.stderr)
+        return 1
+    if args.coverage_only and args.freeze:
+        print("--coverage-only prints coverage; it has no read to freeze", file=sys.stderr)
+        return 1
     if args.start >= args.end:
         print("--start must be before --end", file=sys.stderr)
         return 1
@@ -482,10 +708,11 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
         try:
             candidates = read_candidates_file(args.candidates_file) if args.candidates_file else read_candidates(conn)
             vix = read_vix(conn)
+            exclusions, ex_sha = read_exclusions(args.exclude_file)
+            symbols = sorted((set(candidates) - exclusions) | {CALENDAR_SYMBOL})
+            fundamentals = read_fundamentals(conn, symbols) if args.study == "l3" else {}
         finally:
             conn.close()
-        exclusions, ex_sha = read_exclusions(args.exclude_file)
-        symbols = sorted((set(candidates) - exclusions) | {CALENDAR_SYMBOL})
         data = load_bars(symbols, args.start, args.end, fetch or fmp_fetch_bars, args.bars_cache)
         if cost_model is None:
             from execution.cost_model import TieredCostModel
@@ -497,8 +724,20 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
 
             def gate(book, start):  # noqa: E306
                 return gate_book(book, start, args.study, reports_dir, harness_cls=harness_cls)
-        report = run_l1(data, vix, exclusions, ex_sha, cost_model,
-                        n_draws=args.n_draws, gate=gate)
+        if args.study == "l1":
+            report = run_l1(data, vix, exclusions, ex_sha, cost_model,
+                            n_draws=args.n_draws, gate=gate)
+        else:
+            u = l3_universe(data, exclusions, ex_sha)
+            facts = load_edgar_facts(u["members"], facts_fetch or edgar_fetch_facts, args.facts_cache)
+            report = run_l3(data, u, facts, fundamentals,
+                            sector_of if sector_of is not None else default_sector_map(), cost_model,
+                            n_draws=args.n_draws, gate=None if args.coverage_only else gate,
+                            coverage_only=args.coverage_only, peer_groups_fn=peer_groups_fn)
+            report["l3_inputs"] = {
+                "edgar_symbols_with_rows": int(sum(1 for f in facts.values() if f is not None and not f.empty)),
+                "fundamentals_symbols": int(len(fundamentals)),
+            }
         report["data"] = {
             "start": args.start,
             "end": args.end,
@@ -521,6 +760,8 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
         print(json.dumps(_jsonable(report), indent=2, sort_keys=True))
     else:
         print("\n".join(summary_lines(report)))
+    if report.get("coverage_only"):
+        return 2 if report["universe"]["short_rebalances"] > 0 else 0
     if args.freeze:
         print(f"Frozen read saved to {freeze(report, frozen_path)}")
     gate_problem = any(not g.get("deployable") for g in (report.get("gate") or {}).values()
