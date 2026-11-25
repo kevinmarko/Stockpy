@@ -167,8 +167,8 @@ and false positives (a bare package-level import that doesn't actually exercise 
 | Module | Lines | Current coverage | Risk if broken | Proposed tests |
 |--------|-------|------------------|----------------|----------------|
 | `simulation_engine.py` | 258 | **81%** via `test_simulation_engine.py` (Phase 3, confirmed still in place). | High — CLAUDE.md mandates every new strategy be *proven here* before wiring into `strategy_engine.py`. | Done. |
-| `main_orchestrator.py` | 1,519 | **51%** via `test_main_orchestrator.py` (Phase 3, confirmed still in place). | High — the async master pipeline. | Done; live-broker/reconciliation branches remain the residual gap (unchanged from original audit). |
-| `evaluation_engine.py` | 1,013 | **43%** via `test_evaluation_engine.py` (Phase 3, confirmed still in place). | High — feeds sizing and reporting. | Done; residual gap unchanged from original audit. 2026-11-25: the bug found while raising coverage is fixed — `_price_at_or_before` returned the OLDEST close at/before the target on a descending (or shuffled) index, skewing `recommendation_tracking_report`'s model entry/exit prices; now pinned by `TestPriceAtOrBefore` (descending, shuffled, NaN cases). |
+| `main_orchestrator.py` | 3,518 lines / 1,310 statements (2026-11-25) | **67%** via `test_main_orchestrator.py` alone (re-measured at 24% before the T3 tests); **98%** across every test file that imports it (was 89%). See Phase 7. | High — the async master pipeline. | Done (T3, 2026-11-25). The old "live-broker/reconciliation" residual no longer exists: Alpaca's removal (2026-09-30) took both out of this module. Left: the `__main__` re-exec and CLI blocks, the import-time TensorFlow guard, and three defensive `except` arms (Phase 7). |
+| `evaluation_engine.py` | 2,189 (871 stmts) | **85%** via `test_evaluation_engine.py` (2026-11-25, cloud-credit buildout T2; was 43%, 482 → 121 missed statements, branch coverage on). New classes cover `scoring_edge_ratios` (every skip rule, shrinkage, lookback, symbol keys, intraday/tz bars, and a perturbation test proving bars after the last exit never move the value), `calculate_equity_curve_metrics` (independent Sharpe/MaxDD/duration/CAGR/Calmar math, NaN-not-zero degrade paths), `recommendation_tracking_report` / `_price_at_or_before` / `calibration_curve` edge branches, `_maybe_fetch_intraday_hold_period`, and `evaluate_portfolio`'s batched-provider, Brinson-Fachler, CoVaR and broker-fallback branches. **One real bug found and now fixed (#1372):** `_price_at_or_before` returned the OLDEST close at/before the target on a descending (or shuffled) index, skewing `recommendation_tracking_report`'s model entry/exit prices; pinned by `TestPriceAtOrBefore` (descending, shuffled, NaN cases). | High — feeds sizing and reporting. | Done. Residual 15%: `calculate_edge_ratio`'s intraday/degenerate branches, the QuantFAA import fallback, `_heat_limit_breached`'s unmeasured-symbol rules, `_calculate_brinson_fachler_compat` error paths, and the `__main__` demo block. |
 | `strategy_engine.py` | 668 | **76%** via `test_strategy_engine.py` (Phase 3, confirmed still in place). | High — core signal-generation + tactical-range + sizing surface. | Done. |
 | `research_engine.py` | 498 | **89%** via `test_research_engine.py` (2026-11-25: was 54%; added behavior tests for `compute_correlation_clusters`, `fetch_returns_for_clustering` and the `__main__` self-check). | Medium — analytics feeding risk/attribution. | Done; remaining misses are defensive guards in the metric methods (L117-395). |
 | `diagnostics_and_visuals.py` | 1,115 | **Partial**, unchanged since the original audit — HTML-report path covered (`test_html_report.py`, `test_diagnostics_extra.py`); broader Plotly/chart-generation helpers are not. | Medium — active report path. | Still open: figure objects build from fixtures, empty/degraded inputs render placeholders not crashes. |
@@ -208,7 +208,7 @@ Closed the highest risk × gap items:
 1. `test_simulation_engine.py` — restores the "prove strategies here" gate (258 lines → 81%).
 2. ~~`test_reporting_engine.py`~~ — moot; `reporting_engine.py` was deleted upstream as dead code
    before this landed.
-3. `test_evaluation_engine.py` (43%), `test_main_orchestrator.py` (51%), `test_strategy_engine.py`
+3. `test_evaluation_engine.py` (43%; 85% as of 2026-11-25), `test_main_orchestrator.py` (51% then; 67% after Phase 7), `test_strategy_engine.py`
    (76%) — pin the large orchestration/evaluation/signal surfaces directly rather than incidentally.
 4. `test_research_engine.py` (89%) — covers sector/dividend/leverage/momentum-slope/slippage/
    options-vol-edge/CoVaR known-answer cases.
@@ -493,3 +493,56 @@ cannot retire.
     panels measured).
 12. **Add the manual Robinhood device-approval verification checklist** to `docs/RUNBOOK.md` — the one
     login-path risk this codebase's own known-issues doc already flags as unverifiable by pytest alone.
+
+### Phase 7 — `main_orchestrator.py` residual branches (T3, 2026-11-25)
+
+**Measurement.** The 51% figure above was stale in both directions. The module has grown to 3,518
+lines / 1,310 statements, and "coverage via the owning file" and "coverage by the suite" are now very
+different numbers, because more than 100 test files import `main_orchestrator` (the broker path alone
+has `tests/test_execute_broker_orders.py`, `tests/test_paper_entry_rules.py` and
+`tests/test_entry_decision_orchestrator_hooks.py`). Both were measured on the same tree:
+
+| Scope | Command | Before | After |
+|-------|---------|--------|-------|
+| Owning file only | `.venv/bin/python -m pytest tests/test_main_orchestrator.py --cov=main_orchestrator --cov-report=term-missing -q` | 24% (961 of 1,310 statements missed) | **67%** (400 missed) |
+| Every test file that imports the module | the same, over `grep -l main_orchestrator tests/test_*.py`, `-m "not network and not slow" -n 4 --dist loadgroup` | 89% (151 missed) | **98%** (24 missed) |
+
+The second number is the honest one: it is what nothing in the suite runs. The new tests (section 10 of
+`tests/test_main_orchestrator.py`) were written against that list, not against the owning-file list,
+so they don't duplicate what other files already pin. They cover the data-freshness gate
+(`_mark_data_refreshed` / `_data_is_fresh`, including a future-dated marker), `run_pipeline`'s
+inner-context wiring (observe-only symbols, fabricated macro keys), `_kelly_ledger_has_model_history`,
+the error arms of the pure order helpers (`_fill_cash_delta`, `_tag_regime_gates_skipped`,
+`_paper_regime_floor_rows`, `_regime_veto_verdict`, `_would_be_weight`, the entry-decision
+recorder/publisher), the snapshot helpers and the rotation failure, `_validate_dashboard`'s
+non-`SchemaErrors` path, every degrade arm of `_build_daily_summary`, `_main_body_impl`'s freshness
+skip and its summary and synthetic-progress failures, `main()`'s dry-run merge and heartbeat
+cancellation, and nine `_execute_broker_orders` branches (an unreadable account, the kill switch on an
+exit, a failing exit, a row with no symbol, an entry rule that raises, the earnings blackout with no BUY
+candidates, a risk-on BUY under the paper regime veto, and a failing order in the priority-queue
+drain, with the entry log off and on). All run offline: the broker tests use the in-memory `MockBroker`
+stack of `tests/test_execute_broker_orders.py`, stores are hand-written fakes, and fakes with
+properties are hand-written classes, not bare `MagicMock`.
+
+**No bug found.** One test first failed on a timezone-aware `exit_ts` fixture in
+`_build_daily_summary` (a naive `Timestamp` compared against an aware column matches nothing). That is
+not a production bug: `TransactionsStore.close_trade` always stores `exit_ts` as naive UTC, so the
+fixture was corrected to match the store.
+
+**Not testable offline** (of the 24 statements still missed suite-wide):
+
+- **Lines 17–23, the `__main__` venv re-exec.** It runs only when the file is the process's main
+  module, and it starts a second interpreter (`subprocess.call` + `sys.exit`). Testing it means
+  launching a child process, and this repo collects no coverage from child processes.
+- **Lines 3487–3511, the CLI block** (`argparse`, `asyncio.run(main(...))`, the
+  `PipelineFatalError` → exit 1 conversion). Same reason: `__main__` only. What it calls is covered:
+  `main()` (section 10) and `_validate_dashboard`'s strict raise (`tests/test_dashboard_validation.py`).
+- **Lines 49–50 and 52–55, the import-time TensorFlow guard.** It runs once, when the module is first
+  imported, before any test body. Reaching the other arms (an unreadable setting, isolation off) means
+  re-importing the module with a different setting, and a reload rebinds module globals
+  (`settings`, `telemetry`, the `PipelineFatalError` class) that 100+ test modules hold references to.
+  TensorFlow is also an optional dependency that the test environment doesn't install.
+
+**Defensive arm left uncovered:** lines 2622–2623, `_json_safe`'s `except` around `import numpy`.
+NumPy is a hard dependency, so the import cannot fail in a real run, and forcing it would mean
+breaking `sys.modules` for the whole worker.

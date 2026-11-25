@@ -97,7 +97,7 @@
       "symbol": "MSFT",
       "action": "BUY",
       "conviction": 0.7,
-      "suggested_position_pct": 0.05,
+      "suggested_position_pct": 0.0048,
       "strategy": "multi-signal composite [RISK ON]",
       "rationale": "MSFT: Accumulate a new position. The multi-signal composite score is 58/100 (moderately bullish; regime: RISK ON); the 30-day blended forecast implies 0.0% upside (target $321.53 vs current $321.53); existing position shows a 7.0% unrealised gain on a dividend-adjusted cost basis ($40 cumulative dividends received). (Raw strategy signal: BUY.)",
       "suggested_exit_pct": 0.0,
@@ -132,7 +132,7 @@
         "sell_range": "Sell Zone: $329.44 - $337.35 | Stop @ $312.97",
         "suggested_exit_pct": null,
         "sector": "Technology",
-        "sizing_binding_constraint": "advisory_max_position_pct",
+        "sizing_binding_constraint": "cold_start_kelly_cap",
         "regime": null,
         "news_sentiment": null
       }
@@ -141,7 +141,7 @@
       "symbol": "NVDA",
       "action": "BUY",
       "conviction": 0.85,
-      "suggested_position_pct": 0.05,
+      "suggested_position_pct": 0.0048,
       "strategy": "high-conviction multi-signal composite [RISK ON]",
       "rationale": "NVDA: Accumulate a new position. The multi-signal composite score is 75/100 (strongly bullish; regime: RISK ON); the 30-day blended forecast implies 8.0% upside (target $360.28 vs current $333.59); Aroon oscillator (-48) indicates a choppy/neutral trend. (Raw strategy signal: BUY.)",
       "suggested_exit_pct": 0.0,
@@ -178,7 +178,7 @@
         "sell_range": "Sell Zone: $345.31 - $360.28 | Stop @ $333.59",
         "suggested_exit_pct": null,
         "sector": "Technology",
-        "sizing_binding_constraint": "advisory_max_position_pct",
+        "sizing_binding_constraint": "cold_start_kelly_cap",
         "regime": null,
         "news_sentiment": null
       }
@@ -187,7 +187,7 @@
       "symbol": "XOM",
       "action": "BUY",
       "conviction": 0.85,
-      "suggested_position_pct": 0.05,
+      "suggested_position_pct": 0.0048,
       "strategy": "high-conviction multi-signal composite [RISK ON]",
       "rationale": "XOM: Accumulate a new position. The multi-signal composite score is 100/100 (strongly bullish; regime: RISK ON); the 30-day blended forecast implies 5.0% upside (target $212.46 vs current $202.34); Aroon oscillator (100) indicates a strong uptrend. (Raw strategy signal: STRONG BUY.)",
       "suggested_exit_pct": 0.0,
@@ -222,7 +222,7 @@
         "sell_range": "Sell Zone: $207.52 - $212.69 | Stop @ $193.21",
         "suggested_exit_pct": null,
         "sector": "Energy",
-        "sizing_binding_constraint": "advisory_max_position_pct",
+        "sizing_binding_constraint": "cold_start_kelly_cap",
         "regime": null,
         "news_sentiment": null
       }

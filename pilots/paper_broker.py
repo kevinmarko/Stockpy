@@ -13,6 +13,9 @@ def get_account() -> Dict[str, Any]:
     }
 
 def get_positions() -> List[Dict[str, Any]]:
+    """Open positions, each with its entry session (pilots.paper_sessions)."""
+    from pilots.paper_sessions import enrich_positions
+
     store = PaperAccountStore(readonly=True)
     snapshots = store.get_open_positions()
     results = []
@@ -36,16 +39,22 @@ def get_positions() -> List[Dict[str, Any]]:
             "pilot_id": p.pilot_id,
             "experiment_arm": p.experiment_arm,
         })
-    return results
+    return enrich_positions(results, store)
 
 def get_orders(status: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
+    """Recent paper orders, each with its session and fill quote (pilots.paper_sessions)."""
+    from pilots.paper_sessions import enrich_orders
+
     store = PaperAccountStore(readonly=True)
-    return store.get_full_orders(status=status, limit=limit)
+    return enrich_orders(store.get_full_orders(status=status, limit=limit), store)
 
 def get_closed_trades(symbol: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
-    """Realized-PnL history for flattened/expired/rolled paper positions."""
+    """Realized-PnL history for flattened/expired/rolled paper positions, each
+    with its entry and exit session (pilots.paper_sessions)."""
+    from pilots.paper_sessions import enrich_closed_trades
+
     store = PaperAccountStore(readonly=True)
-    return store.get_full_closed_trades(symbol=symbol, limit=limit)
+    return enrich_closed_trades(store.get_full_closed_trades(symbol=symbol, limit=limit), store)
 
 def execute_equity_order(
     symbol: str,

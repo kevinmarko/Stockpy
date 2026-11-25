@@ -16,7 +16,7 @@ from datetime import datetime, timezone, date
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 
-from sqlalchemy import Column, Integer, String, Float, DateTime, case, inspect, text, Text, func
+from sqlalchemy import Column, Integer, String, Float, DateTime, case, inspect, literal, text, Text, func
 from sqlalchemy.orm import declarative_base, defer, deferred, sessionmaker
 
 from db_config import resolve_database_url, create_db_engine, session_scope
@@ -342,7 +342,7 @@ class PaperEntrySnapshot(Base):
     entry_price = Column(Float, nullable=False)
     side = Column(String(10), nullable=False)
     qty = Column(Float, nullable=False)
-    client_order_id = Column(String(100), nullable=True)
+    client_order_id = Column(String(100), nullable=True, index=True)
     provenance = Column(String(20), nullable=False, default="unknown")
     provenance_tag = Column(String(100), nullable=True)
     conviction = Column(Float, nullable=True)
@@ -436,6 +436,7 @@ class PaperAccountStore:
         else:
             self.engine = create_db_engine(db_url)
             Base.metadata.create_all(self.engine)
+            self._ensure_entry_snapshot_order_index()
         self.Session = sessionmaker(bind=self.engine)
 
         # transactions_store bridge (PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED,
@@ -459,6 +460,18 @@ class PaperAccountStore:
             self._ensure_account_exists()
             if getattr(settings, "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", False):
                 self._init_transactions_bridge(db_url)
+
+    def _ensure_entry_snapshot_order_index(self) -> None:
+        """Index ``paper_entry_snapshots.client_order_id`` on a pre-existing
+        table (``create_all`` only indexes tables it creates). Write mode only;
+        best-effort, a failure just leaves lookups unindexed."""
+        try:
+            with self.engine.begin() as conn:
+                conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_paper_entry_snapshots_client_order_id "
+                    "ON paper_entry_snapshots (client_order_id)"))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("paper_entry_snapshots client_order_id index not created: %s", exc)
 
     def _init_transactions_bridge(self, db_url: str) -> None:
         """Construct the companion TransactionsStore used by
@@ -1047,6 +1060,35 @@ class PaperAccountStore:
                 .all()
             )
         return {(str(sid), str(sym).upper()): ts for sid, sym, ts in rows if sid and sym}
+
+    def open_position_entry_info_by_strategy(
+        self, strategy_ids: Iterable[str]
+    ) -> Dict[Tuple[str, str], Tuple[Optional[datetime], Optional[str]]]:
+        """``{(strategy_id, SYMBOL): (entry_ts, entry_snapshot_id)}`` for open
+        positions of the given ids, in one query (the Paper Broker portfolio
+        read needs both; pilots/paper_portfolio.py). Either value is None when
+        unknown (never fabricated); on a database that predates the
+        ``entry_snapshot_id`` column every snapshot id is None. Database only;
+        raises on a database error (a fresh read-only DB with no
+        ``paper_positions`` table means none)."""
+        ids = [str(s) for s in strategy_ids]
+        if not ids:
+            return {}
+        insp = inspect(self.engine)
+        if not insp.has_table("paper_positions"):
+            return {}
+        has_snap = any(c["name"] == "entry_snapshot_id" for c in insp.get_columns("paper_positions"))
+        snap_col = PaperPosition.entry_snapshot_id if has_snap else literal(None)
+        with session_scope(self.Session) as session:
+            rows = (
+                session.query(PaperPosition.strategy_id, PaperPosition.symbol, PaperPosition.entry_ts, snap_col)
+                .filter(PaperPosition.qty != 0, PaperPosition.strategy_id.in_(ids))
+                .all()
+            )
+        return {
+            (str(sid), str(sym).upper()): (ts, str(snap) if snap else None)
+            for sid, sym, ts, snap in rows if sid and sym
+        }
 
     def closed_trade_stats_by_strategy(self, strategy_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
         """``{strategy_id: {"n": closed trades, "realized_pnl": sum (net of

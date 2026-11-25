@@ -16,6 +16,7 @@ from execution.fmp_paper_broker import FMPPaperBroker
 from execution.broker_base import OrderIntent, OrderSide, OrderType, OrderStatus
 from execution.order_manager import OrderManager
 from execution.kill_switch import GlobalKillSwitch
+from settings import settings
 
 
 def _db_url() -> str:
@@ -303,7 +304,7 @@ def test_get_account_and_positions_reflect_a_real_fill(tmp_path):
     assert len(positions) == 1
     assert positions[0].symbol == "AAPL"
     assert positions[0].qty == 10.0
-    assert account.cash < 100000.0  # starting cash minus the fill cost
+    assert account.cash < settings.FMP_PAPER_STARTING_CASH  # starting cash minus the fill cost
 
 
 def test_get_orders_returns_recorded_fill(tmp_path):

@@ -72,6 +72,54 @@ def _finite_or_none(value) -> Optional[float]:
     return f if math.isfinite(f) else None
 
 
+def _merge_json(raw: Optional[str], extra: dict) -> str:
+    """``raw`` (a JSON object string or None) with ``extra``'s keys added.
+    A non-object ``raw`` is kept under ``"original"``."""
+    import json
+
+    base: dict = {}
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            parsed = raw
+        base = parsed if isinstance(parsed, dict) else {"original": parsed}
+    base.update(extra)
+    return json.dumps(base, default=str)
+
+
+def _with_ext_session(context_kwargs: dict, quote_context: dict, decision_context) -> dict:
+    """``context_kwargs`` plus the extended-hours session tag (see the caller).
+    Never raises: on any failure the kwargs are returned unchanged."""
+    try:
+        out = dict(context_kwargs)
+        session = quote_context.get("session")
+        quote = {k: v for k, v in quote_context.items() if k != "session"}
+        extra = {"ext_quote": quote} if quote else {}  # a regular fill has no ext quote
+        kind = decision_context.get("kind") if isinstance(decision_context, dict) else None
+        if kind == "entry":
+            out["key_indicators_json"] = _merge_json(
+                out.get("key_indicators_json"), {"session": session, **extra},
+            )
+        # Merge into a closing fill's exit context when one was built. NULL
+        # still means "context unavailable": a decision context that carries
+        # the key with None (build_exit_context failed) stays NULL. An exit
+        # context whose caller never builds an exit_context_json at all (the
+        # forward-test / module sleeves' {"kind": "exit", "close_reason"})
+        # gets a fresh one with just the session, so their closes are tagged
+        # too. An opening BUY (entry or no context) never gets one.
+        if out.get("exit_context_json") is not None:
+            out["exit_context_json"] = _merge_json(
+                out.get("exit_context_json"), {"exit_session": session, **extra},
+            )
+        elif kind == "exit" and "exit_context_json" not in decision_context:
+            out["exit_context_json"] = _merge_json(None, {"exit_session": session, **extra})
+        return out
+    except Exception as exc:  # noqa: BLE001 - telemetry only, never blocks the fill
+        logger.warning("FMPPaperBroker: extended session tag not recorded: %s", exc)
+        return context_kwargs
+
+
 def _wall_clock_utc() -> datetime:
     """The real current UTC time (tests patch this)."""
     return datetime.now(timezone.utc)
@@ -440,6 +488,23 @@ class FMPPaperBroker(BrokerBase):
         except Exception as ctx_err:  # noqa: BLE001
             logger.warning(f"FMPPaperBroker: decision context ignored for {intent.symbol}: {ctx_err}")
             context_kwargs = {}
+        # Extended-hours fills carry their session and the quote they used
+        # into the entry snapshot (key_indicators_json["session"/"ext_quote"],
+        # only when the intent has an entry context) and the closed trade
+        # (exit_context_json["exit_session"/"ext_quote"]; the store reads it
+        # only on a closing fill). A regular fill whose caller KNEW the session
+        # (intent.session == "regular": main_pipeline and every paper sleeve)
+        # gets session "regular" / exit_session "regular" the same way, so a
+        # new regular-hours trade is told apart from a legacy untagged one;
+        # an intent with session None (manual, MCP, older callers) is untouched.
+        if quote_context is not None:
+            context_kwargs = _with_ext_session(
+                context_kwargs, quote_context, getattr(intent, "decision_context", None),
+            )
+        elif getattr(intent, "session", None) == "regular":
+            context_kwargs = _with_ext_session(
+                context_kwargs, {"session": "regular"}, getattr(intent, "decision_context", None),
+            )
         # A/B/C rule-testing arm tag: forwarded only when set, so an untagged
         # intent makes exactly the apply_fill call it always made.
         _arm = getattr(intent, "experiment_arm", None)
@@ -555,7 +620,10 @@ class FMPPaperBroker(BrokerBase):
             return reject(f"extended-hours '{session}' session window unknown", eq.EXT_WINDOW_UNKNOWN)
         try:
             ext_quote, ext_reason = await asyncio.to_thread(
-                lambda: self._quote_book.get(intent.symbol, not_before=window[0])
+                lambda: self._quote_book.get(
+                    intent.symbol, not_before=window[0],
+                    wait_seconds=eq.FILL_QUOTE_WAIT_SECONDS,
+                )
             )
         except Exception as exc:  # noqa: BLE001 - fail closed
             return reject(f"Extended-hours quote unavailable: {exc}", eq.EXT_FETCH_FAILED)

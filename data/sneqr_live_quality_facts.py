@@ -4,8 +4,8 @@
 on two raw inputs. Until 2026-11 they were computed only for the offline
 Forecast Backfill (``ml/forecast_backfill.py``) and the validation harness, so
 the live module was inert. This module computes them for the LIVE cycle
-universe, opt-in behind ``settings.SNEQR_LIVE_QUALITY_FACTS_ENABLED`` (default
-False), and is called once per cycle by
+universe, behind ``settings.SNEQR_LIVE_QUALITY_FACTS_ENABLED`` (default
+True since 2026-11-21), and is called once per cycle by
 ``processing_engine.ProcessingEngine.calculate_fundamental_metrics()``.
 
 What it does

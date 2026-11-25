@@ -39,8 +39,11 @@ import execution.rule_arm_sleeves as ras
 from execution.forward_test_sleeves import _qty
 from execution.rule_studies import get_study, pause_reason
 from settings import settings
+from tests._s3_pre_rebase_fixture import PRE_REBASE_S3, pin_pre_rebase_s3
 
-S3 = get_study("s3_entry_rules")
+# S3's pre-amendment-8 arms, pinned (tests/_s3_pre_rebase_fixture.py): these
+# runner tests exercise the seeding, caps and voids with arm A = sector cap 2.
+S3 = PRE_REBASE_S3
 STUDY = S3.study_id
 # Wed 2026-11-25 10:00 ET (the study's start date): regular hours.
 NOW = datetime(2026, 11, 25, 15, 0, tzinfo=timezone.utc)
@@ -171,11 +174,20 @@ def wall(monkeypatch):
     return w
 
 
+@pytest.fixture(autouse=True)
+def _pre_rebase_registry(monkeypatch):
+    pin_pre_rebase_s3(monkeypatch)
+
+
 @pytest.fixture
 def paper_env(monkeypatch, wall, tmp_path):
+    pin_pre_rebase_s3(monkeypatch)  # also for the sibling files that reuse this fixture
     for name, value in {
         "RULE_ARM_SLEEVES_ENABLED": True, "ADVISORY_ONLY": False, "PAPER_TRADING": True,
         "RULE_ARM_SLEEVE_CASH": CASH, "RULE_ARM_MAX_ACCOUNT_FRACTION": 0.30,
+        # The fake account's calibration: a $100k paper account (the field
+        # default became $1M on 2026-11-25).
+        "FMP_PAPER_STARTING_CASH": 100000.0,
         "RULE_ARM_SLEEVE_WEIGHT_SCALE": SCALE, "OUTPUT_DIR": tmp_path,
         "FORWARD_TEST_SKIP_REGIME_GATES": True, "MAX_ORDER_RATE_PER_MIN": 1000,
         "RISK_GATE_ENFORCE_MARKET_HOURS": True, "MAX_POSITION_WEIGHT": 1.0,

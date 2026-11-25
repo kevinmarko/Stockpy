@@ -6,8 +6,8 @@ When its single frozen read recommends an arm with verdict ADOPT, it changes tha
 setting in the runtime-flags store. The daemon picks it up on its next wake.
 
 - **Which change:** derived from the registry, the arm's one difference from the control. S2: the
-  ATR multiple. S3: B sector cap 0, C run-up 0.10, D/E the paper regime floor 0.50/1.00, F
-  the paper regime veto on, G daily cap 3.
+  ATR multiple. S3 (amendment 8 arms, control uncapped): B sector cap 2, C run-up 0.10, D/E the
+  paper regime floor 0.50/1.00, F the paper regime veto on, G daily cap 3.
 - **Only six keys** can ever be written, all paper-only. Never real money, Robinhood, queue mode or
   credentials.
 - **Waits or refuses** when the S3 sleeve read is not frozen (waits), the sleeve contradicts the

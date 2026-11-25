@@ -299,12 +299,23 @@ class TestAdvisoryTailoringRules:
         current_price: float = 100.0,
         fundamentals: Optional[Dict] = None,
         garch_vol: float = 0.20,
+        model_trades: int = 0,
     ):
-        """Helper: patch engines, call evaluate(), return Recommendation."""
+        """Helper: patch engines, call evaluate(), return Recommendation.
+
+        ``model_trades`` closed main_pipeline trades are seeded into the ledger
+        (break-even mix, < 30 so Kelly declines and the cold-start ramp applies).
+        """
         from engine.advisory import evaluate
         from transactions_store import TransactionsStore
 
         ts = TransactionsStore(db_url="sqlite:///:memory:")
+        _now = pd.Timestamp.now("UTC")
+        for i in range(model_trades):
+            tid = ts.record_trade(symbol="SEED", side="long", entry_ts=_now, entry_price=100.0,
+                                  shares=1.0, strategy="main_pipeline")
+            ts.close_trade(tid, exit_ts=_now + pd.Timedelta(days=i),
+                           exit_price=101.0 if i % 2 else 98.0)
         market = _make_market_provider(
             price=current_price,
             bars=_make_bars(252, current_price),
@@ -337,6 +348,10 @@ class TestAdvisoryTailoringRules:
             "Action Signal": strategy_signal,
             "Score": strategy_score,
             "Kelly Target": 0.04,
+            # Neutral regime / no MetaLabeler, as the real engine reports; the
+            # advisory BUY size composes with both (size_position, 2026-11-25).
+            "Regime_Multiplier": 1.0,
+            "Meta_Label_Composite": 1.0,
             "buyRange": "Buy Zone: $98 - $100",
             "sellRange": "Sell Zone: $103 - $107 | Stop @ $95.00",
         }
@@ -426,8 +441,9 @@ class TestAdvisoryTailoringRules:
         strategy signal with a positive GARCH vol → BUY with a position size
         that is strictly positive and bounded by CONFIG["max_single_position_pct"].
 
-        GARCH vol = 0.20 → vol-target fallback = 0.10/0.20 = 0.50,
-        clamped to max_single_position_pct = 0.05.
+        GARCH vol = 0.20 → vol-target fallback = 0.10/0.20 = 0.50, capped at
+        kelly_cap 0.20 and ramped 15/30 (the paper cold-start rule since
+        2026-11-25) = 0.10, clamped to max_single_position_pct = 0.05.
         Expected: action == "BUY" and 0 < suggested_position_pct ≤ 0.05.
         """
         rec = self._run(
@@ -438,6 +454,7 @@ class TestAdvisoryTailoringRules:
             forecast_30=108.0,   # (108−100)/100 = +8% — strongly bullish
             current_price=100.0,
             garch_vol=0.20,
+            model_trades=15,
         )
         from engine.advisory import CONFIG
 
@@ -464,6 +481,17 @@ def _repo_py_files() -> list[Path]:
     (module-scoped) instead of once per test that needs the full file list."""
     repo_root = Path(__file__).parent.parent
     return sorted(repo_root.rglob("*.py"))
+
+    def test_non_held_bullish_buy_on_an_empty_ledger_sizes_zero(self) -> None:
+        """No model trades at all: the cold-start ramp is 0/30, so the BUY is
+        recommended but not sized (the paper pipeline's rule, live queue since
+        2026-11-25; the queue drops a 0-notional BUY)."""
+        rec = self._run(
+            symbol="TEST", position=None, strategy_signal="BUY", strategy_score=75,
+            forecast_30=108.0, current_price=100.0, garch_vol=0.20, model_trades=0,
+        )
+        assert rec.action == "BUY"
+        assert rec.suggested_position_pct == 0.0
 
 
 class TestNoOrderFunctions:
@@ -516,6 +544,7 @@ class TestNoOrderFunctions:
     })
 
     @classmethod
+
     def _is_excluded(cls, path: Path, repo_root: Path) -> bool:
         # Check the subpath RELATIVE to repo_root, not the absolute path —
         # the repo itself may be checked out under an ancestor directory

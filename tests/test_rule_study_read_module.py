@@ -36,6 +36,9 @@ RULE_STUDY_MOVED = (
     "_own_book", "_sizing_only_floor", "recommend_arm", "_bars_lookback", "_load_leg_closes",
     "_entry_decision_db_absent", "BETA_LOOKBACK_SESSIONS", "BETA_MIN_SESSIONS", "BETA_VASICEK_MIN_LEGS", "vasicek_betas",
     "CLOSE_PENDING_GRACE_SESSIONS", "_BARS_PRE_START_DAYS",
+    # S3 amendment 8 (2026-11-25): legs before a re-based start are left out
+    "legs_from_start", "freeze_identity", "_frozen_is_stale", "_sleeve_frozen_is_stale", "_parse_instant",
+    "_snapshot_sleeve_cash", "_sleeve_snapshot_fields",
     # Stage 2 (2026-11-24): the market-adjusted paper-sleeve read (separate freeze)
     "_build_entry_core", "_sign", "SLEEVE_BLOCK_NOTE", "SLEEVE_CONTRADICT_SE", "SLEEVE_NOT_RUN_SIZING_ONLY",
     "SLEEVE_STATUS_PROGRESS", "SLEEVE_STATUS_PENDING", "SLEEVE_STATUS_FROZEN", "SLEEVE_ENTRY_FEES_KEY",
