@@ -102,14 +102,23 @@ and `atr` pass `_positive_finite`, and `px` is positive finite. A decision is re
 `multiple > 0`, and NaN fails that check too. The sleeves and the shadow ledger pass the arm's
 registered multiple (study constants). So the guard is defence in depth.
 
-**Fix.** `main_orchestrator._execute_broker_orders`: an extended SELL for a symbol in
-`stop_check_hit` with no finite level in `stop_check_levels` becomes `stop_not_confirmed` (logged
-at INFO, not sent, re-checked next cycle). `execution/rule_arm_sleeves.py`: a `stop_check` sell
-whose `stop_level` is not positive finite becomes `stop_not_confirmed` too.
+**Fix.** After merging main, this builds on #1472, which re-checks EVERY extended-session ATR
+stop's level against the submission bid (fresh or standing quote), not only stop-check ones.
+* `main_orchestrator._execute_broker_orders` records every extended-session triggered stop in
+  `ext_stop_syms`. A SELL for one of them whose level did not reach `stop_check_levels` (not
+  finite) becomes `stop_not_confirmed`: logged at INFO, not sent, re-checked next cycle.
+* `execution/rule_arm_sleeves.py`: an extended ATR-stop sell (`close_reason == stop_atr`) whose
+  `stop_level` is not positive finite becomes `stop_not_confirmed` too.
 
-**Tests** (`tests/test_ext_hours_thin_name_stops_pipeline.py`, section G): the forced-refresh
-scenario that normally SENDS (a fresh bid of 94.5 under the stop) is held when the level is NaN.
-This is checked on both the pipeline and the rule-arm sleeve.
+**Tests** (`tests/test_ext_hours_thin_name_stops_pipeline.py`, section G):
+* The forced-refresh scenario that normally SENDS (fresh bid 94.5 under the stop) is held when the
+  level is NaN, on both the pipeline and the rule-arm sleeve.
+* A stop triggered on a fill-usable bid with a NaN level is held too (pipeline).
+
+**Merge with main (#1472).** `rule_arm_sleeves.py` conflicted: #1472 keyed `exit_bid_failed` by
+`(symbol, old_ok)` and widened the level re-check from `stop_check` sells to every `stop_atr`
+sell. The resolution keeps both: #1472's key and scope, plus the finite-level guard on that wider
+scope. The test file kept #1472's new tests and this PR's section G.
 
 ## Verification
 

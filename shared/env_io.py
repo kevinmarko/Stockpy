@@ -747,6 +747,10 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "PAPER_EXT_EXIT_LIMIT_BUFFER_BPS",  # float — wider extended-hours paper buffer below the bid for exits (bps)
     "PAPER_EXT_EXIT_MAX_SPREAD_BPS",  # float — widest spread (bps) an extended-hours paper EXIT may fill against
     "PAPER_EXT_STOP_CHECK_MAX_AGE_SECONDS",  # float — max age of the aftermarket bid that decides an extended-hours ATR stop triggered
+    "PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED",  # bool — a triggered extended-hours paper stop may fill on the session's standing (older) quote
+    "PAPER_FILL_MAX_ADV_PARTICIPATION",  # float — paper fill cap: one symbol's daily fills as a share of its average daily volume (#1461)
+    "PAPER_EXT_MAX_ADV_PARTICIPATION",  # float — the same cap in the extended sessions (#1461)
+    "PAPER_FILL_MARKET_IMPACT_ENABLED",  # bool — paper fills pay square-root market impact (#1461)
     "PAPER_EXT_STOP_CHECK_MAX_SPREAD_BPS",  # float — widest spread whose bid may decide an extended-hours ATR stop triggered
     "PAPER_EXT_MAX_QUOTE_AGE_SECONDS",  # float — max age of an extended-hours paper-fill quote; cannot be disabled
     "PAPER_EXT_CYCLE_QUOTE_BUDGET_SECONDS",  # float — one wall-clock budget (s) for all of a cycle's extended-hours quote prefetches

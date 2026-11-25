@@ -350,3 +350,16 @@ Shown in the webapp: Strategy Report Card → Rule testing (read-only).
   would have crossed holds until a usable bid exists (disclosed asymmetry:
   live can fetch one fresh quote at submission, a shadow leg cannot). Arms,
   the primary metric, the planned n and the read point are unchanged.
+- **2026-11-25, old-quote stop exits (operator: "Allow old-quote exits").**
+  Live's triggered extended-hours ATR stop now fills against the session's
+  standing quote when no fresher one exists (at most 2 h old, at most
+  300 bps wide, at its bid), so live sells thin names after hours where it
+  used to hold. The shadow follows: a leg on a name live sold this way is
+  priced at live's bid (`sent_bids`) for every arm alike. A leg with no
+  fill-usable bid on a name live did not hold or did not try to sell is
+  judged on the same standing quote (`ExtendedQuoteBook.peek_stop_exit`): its
+  ATR stop may close it at that bid, so a tighter or looser arm exits on the
+  quote live would have used (signal exits still need a fill-usable bid; a
+  name live held with its exit not sent stays held for every arm). The read
+  can split closes by `exit_session`. Arms, the primary metric, the planned
+  n and the read point are unchanged.

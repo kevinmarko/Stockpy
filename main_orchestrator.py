@@ -1921,26 +1921,30 @@ async def _execute_broker_orders(
                     # A stop judged on its stop-check bid: one forced refresh,
                     # so the vendor's current print is read at submission.
                     force_refresh=_sym in stop_check_hit,
+                    # A triggered ATR stop may fall back to the session's
+                    # standing (older) quote: operator 2026-11-25.
+                    old_quote_ok=bool(getattr(intent, "ext_old_quote_exit", False))
+                    and bool(getattr(settings, "PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED", False)),
                 )
                 _lvl = stop_check_levels.get(_sym)
-                if _lim is not None and _sym in stop_check_hit and _lvl is None:
-                    # A stop judged on a stop-check bid with no finite stop
-                    # level cannot be confirmed against the fresh bid: held,
+                if _lim is not None and _sym in ext_stop_syms and _lvl is None:
+                    # An extended-session ATR stop with no finite stop level
+                    # cannot be re-checked against the submission bid: held,
                     # re-checked next cycle (fail closed). evaluate_atr_stop
                     # never triggers with a non-finite level today; this
                     # guards the re-check against a future change.
                     _lim, _why_x = None, "stop_not_confirmed"
                     telemetry.info(
-                        "ATR stop %s (judged on a stop-check bid) not confirmed: no finite stop "
-                        "level to re-check the fresh bid against; held, re-checked next cycle.", _sym,
+                        "ATR stop %s not confirmed: no finite stop level to re-check the "
+                        "submission bid against; held, re-checked next cycle.", _sym,
                     )
                 if _lim is not None and _lvl is not None and _bid is not None and _bid > _lvl:
-                    # The stop triggered on an older stop-check bid, but the
-                    # fresh bid is back above the stop level: not a stop now.
+                    # The stop triggered on an older bid, but the submission
+                    # bid (fresh or standing) is back above the stop: not a stop now.
                     _lim, _why_x = None, "stop_not_confirmed"
                     telemetry.info(
-                        "ATR stop %s (judged on a stop-check bid) not confirmed: the fresh bid "
-                        "%.4f is above the stop %.4f; held, re-checked next cycle.", _sym, _bid, _lvl,
+                        "ATR stop %s not confirmed: the submission bid %.4f is above the stop "
+                        "%.4f; held, re-checked next cycle.", _sym, _bid, _lvl,
                     )
                 if _lim is None:
                     _why_x = _why_x or "ext_no_quote"
@@ -2434,9 +2438,13 @@ async def _execute_broker_orders(
         # Stops that triggered on a stop-check bid (no fill-usable bid at the
         # prefetch): their not-sent line is INFO, every other exit's DEBUG.
         stop_check_hit: set = set()
-        # Their stop levels: a fresh bid above it at submission means the stop
-        # is not confirmed (not sent).
+        # Every extended-session ATR stop's level: a submission bid (fresh or
+        # the standing old-quote fallback) above it means the stop is not
+        # confirmed (not sent).
         stop_check_levels: Dict[str, float] = {}
+        # Every ATR stop triggered in an extended session (finite level or not):
+        # a member without a level in stop_check_levels fails closed at submission.
+        ext_stop_syms: set = set()
         # Held names judged on their stop-check bid -> that quote (summary).
         stop_check_used: Dict[str, Any] = {}
         stop_rows: Dict[str, Any] = rows_by_symbol
@@ -2597,17 +2605,21 @@ async def _execute_broker_orders(
                 for _sym, _why in sorted(stop_skips.items()):
                     if _why != _entry_rules.STOP_SKIP_NOT_TRIGGERED:
                         telemetry.warning("ATR stop not evaluated for %s: %s", _sym, _why)
+                for _h, _d in (atr_stops.items() if ext_session is not None else ()):
+                    # Every extended-session stop: the submission bid (fresh
+                    # or standing) must still be at or below its level.
+                    ext_stop_syms.add(_h)
+                    _lv = _finite_or_none(getattr(_d, "stop_level", None))
+                    if _lv is not None:
+                        stop_check_levels[_h] = _lv
                 if stop_check_used:
                     _hit = sorted(s_ for s_ in stop_check_used if s_ in atr_stops)
                     stop_check_hit.update(_hit)
-                    for _h in _hit:
-                        _lv = _finite_or_none(getattr(atr_stops[_h], "stop_level", None))
-                        if _lv is not None:
-                            stop_check_levels[_h] = _lv
                     telemetry.info(
                         "Extended-hours (%s) ATR stops judged on a stop-check bid (no fill-usable "
-                        "bid): %d names, %d triggered %s; a triggered one is sent only with a fresh "
-                        "fill-usable bid at submission.",
+                        "bid): %d names, %d triggered %s; a triggered one is sent on a fresh fill-usable "
+                        "bid, or on the session's standing quote (old-quote stop exits), at "
+                        "submission.",
                         ext_session, len(stop_check_used), len(_hit), _hit,
                     )
             except Exception as exc:  # noqa: BLE001 -- no stops this cycle, exits still run
@@ -2929,6 +2941,10 @@ async def _execute_broker_orders(
                         target_qty=sell_qty,
                     )
                     if ext_session is not None:
+                        # A triggered stop may fill on the session's standing
+                        # quote when it is too old for a normal fill (broker:
+                        # FMPPaperBroker, PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED).
+                        intent.ext_old_quote_exit = True
                         # The stop fired on the bid; a LIMIT a buffer below it.
                         _apply_ext_limit(intent, ext_session, ext_bid.get(symbol, stop.price_at_decision),
                                          exit=True)

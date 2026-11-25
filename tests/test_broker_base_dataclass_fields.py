@@ -37,6 +37,7 @@ def test_order_intent_field_order_is_unchanged():
         "strategy_id", "symbol", "side", "qty", "order_type", "limit_price",
         "time_in_force", "target_qty", "client_order_id", "legs", "dry_run",
         "priority", "decision_context", "allow_short", "experiment_arm", "session",
+        "ext_old_quote_exit",
     ]
 
 

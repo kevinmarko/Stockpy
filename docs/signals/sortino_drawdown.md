@@ -74,6 +74,7 @@ deep current drawdown tells you about present capital damage.
 | Max Drawdown NaN | 0 pts. Conservative: no drawdown penalty when drawdown is unknown. |
 | Sortino > 2.0 during a regime where the stock happened to avoid a market crash | This can produce a spuriously high Sortino in look-back windows that don't include stress periods. The strategy harness (`validation/stress_scenarios.py`) stress-tests this explicitly for options strategies. |
 | Drawdown threshold at −25%: is it too generous? | For blue-chip large-caps, −25% in a non-recession environment is significant. For growth stocks (30–40% normal drawdown range), the threshold may fire too frequently. Consider adjusting via `REGIME_SIGNAL_WEIGHTS` to reduce this module's weight for growth stocks if the universe includes high-beta names. |
+| Neither input reported (2026-11-25) | Explanation `SORTINO_DD_NOT_REPORTED_EXPLANATION`, score 0.0 as before on both scoring paths; one input measured is a real partial reading and stays silent. An absent `sortino_ratio`/`max_drawdown` column now defaults to NaN in `compute_vectorized` (was a fabricated 0.0; score-identical, since 0.0 fails both thresholds). `is_missing_input` reads the line so the placeholder never enters the IC panel or the module sleeves ([`ic_panel_placeholder_scores_2026_11.md`](../known_issues/ic_panel_placeholder_scores_2026_11.md)). |
 
 ---
 

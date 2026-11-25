@@ -1487,11 +1487,16 @@ bid at submission; otherwise `Exit SYM not sent this post-market cycle: no usabl
 submission (...)` and it is re-checked every cycle (at the latest the 04:00 pre-market or the
 open). `ATR stop not evaluated for SYM: price_unavailable` now means the name had no quote at all
 from this session (or one wider than 500 bps). All five are paper-only settings.
-A name whose quote just stands unchanged (thin after-hours names often do for 20-50 min)
-stays not-sent: the one forced re-read at submission returns the same old print, so expect
-the stop to fill at the next fresh print, the 04:00 pre-market or the open. A stop whose fresh
-bid is back above the stop level is held (`stop_not_confirmed`). Wide-but-fresh quotes (up to
-300 bps) do fill.
+A name whose quote just stands unchanged (thin after-hours names often do for 20-50 min): the
+one forced re-read at submission returns the same old print, and since 2026-11-25 (operator,
+"Allow old-quote exits"; `PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED`, on) a TRIGGERED ATR stop then
+fills against that standing quote at its bid (up to 2 h old, at most 300 bps wide, printed this
+session; the broker's `quote_context` shows `old_quote_exit: true`, `quote_age_s` and
+`qty_over_touch_size`, which is often far above 1 on thin names). Signal exits, `RISK REDUCE`,
+sleeve closes and entries keep the 300 s age limit. Turn the setting off to make old-quote stops
+wait for a fresh print or the open again. Any extended-session stop whose submission bid (fresh
+or standing) is back above the stop level is held (`stop_not_confirmed`). The shadow ledger's
+legs use the same standing quote for their ATR stops. Wide-but-fresh quotes (up to 300 bps) fill for every exit.
 The daily-loss limit's start-of-day equity is now taken at the day's first tradable cycle
 (usually 04:00 ET pre-market), so it includes the overnight gap.
 Expect, from the 2026-11-25 sample, about half the names to be unquotable pre-market.

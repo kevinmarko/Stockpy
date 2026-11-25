@@ -9,18 +9,28 @@ from signals.base import SignalModule, SignalContext, SignalOutput
 from signals.registry import global_registry
 
 
+# Disclosed when RSI was not reported: the 0.0 is an exclusion, not a
+# measured neutral RSI (read by is_missing_input).
+RSI_NOT_REPORTED_EXPLANATION = "0pts: RSI not reported"
+
+
 class RSIExtremesSignal(SignalModule):
     name = "rsi_extremes"
     required_features = []
 
+    def is_missing_input(self, ticker: str, output: SignalOutput) -> bool:
+        """RSI not reported: the 0.0 is a placeholder, not a score (``SignalModule.is_missing_input``)."""
+        return str(getattr(output, "explanation", "")) == RSI_NOT_REPORTED_EXPLANATION
+
     def compute_vectorized(self, df: pd.DataFrame, context: SignalContext) -> pd.DataFrame:
         points = pd.Series(0.0, index=df.index)
-        exps = pd.Series("", index=df.index)
-        
+        exps = pd.Series(RSI_NOT_REPORTED_EXPLANATION, index=df.index)
+
         if "rsi" in df.columns:
             rsi_val = df["rsi"]
             valid = rsi_val.notna()
-            
+            exps[valid] = ""
+
             cond_low = valid & (rsi_val < 30)
             cond_high = valid & (rsi_val > 70)
             
@@ -43,7 +53,9 @@ class RSIExtremesSignal(SignalModule):
         points = 0.0
         exps = []
 
-        if rsi is not None and not pd.isna(rsi):
+        if rsi is None or pd.isna(rsi):
+            exps.append(RSI_NOT_REPORTED_EXPLANATION)
+        else:
             if rsi < 30:
                 exps.append("+20pts: RSI < 30 (Mean Reversion)")
                 points += 20.0

@@ -1244,11 +1244,13 @@ def _exit_for(pos: Any, row: Mapping[str, Any], multiple: Optional[float],
     detail = (f"price {decision.price_at_decision:.6g} <= stop {decision.stop_level:.6g} "
               f"(entry {decision.entry_price:.6g} - {decision.multiple:g} x ATR "
               f"{decision.atr:.6g} [{decision.atr_source}])")
-    out = {"close_reason": STOP_ATR_CLOSE_REASON, "detail": detail, "decision_context": ctx}
+    # The stop level: in an extended session the submission bid must still
+    # be at or below it (a fresh or standing quote), else stop_not_confirmed.
+    out = {"close_reason": STOP_ATR_CLOSE_REASON, "detail": detail, "decision_context": ctx,
+           "stop_level": decision.stop_level}
     if stop_check:
         # Judged on a stop-check bid: sent only if a fresh bid confirms it.
         out["stop_check"] = True
-        out["stop_level"] = decision.stop_level
     return out, "triggered"
 
 
@@ -1731,7 +1733,7 @@ async def run_rule_arm_sleeves(
                 report.deferred += 1
 
         async def _send(sl: _Sleeve, sym: str, side: str, qty: float, px: float,
-                        ctx: Optional[Dict[str, Any]]) -> Any:
+                        ctx: Optional[Dict[str, Any]], old_quote_ok: bool = False) -> Any:
             intent = OrderIntent(
                 strategy_id=sl.strategy_id, symbol=sym,
                 side=OrderSide.BUY if side == "buy" else OrderSide.SELL,
@@ -1747,6 +1749,9 @@ async def run_rule_arm_sleeves(
                 # bid re-read right before submission).
                 intent.order_type = OrderType.LIMIT
                 intent.limit_price = eq.ext_limit_price(side.upper(), px, exit=(side == "sell"))
+                # A triggered ATR stop may fill on the session's standing
+                # (older) quote, as main_pipeline's (operator 2026-11-25).
+                intent.ext_old_quote_exit = bool(old_quote_ok and side == "sell")
             # The known session (the fill is tagged with it).
             intent.session = ext or "regular"
             start_eq = await _sod()
@@ -1780,7 +1785,12 @@ async def run_rule_arm_sleeves(
         # A symbol whose fresh exit bid could not be had this cycle (timeout,
         # failure, unusable quote) is not asked again for the next sleeve
         # holding it: one hung FMP read must not cost every sleeve its wait.
-        exit_bid_failed: Dict[str, Optional[str]] = {}
+        exit_bid_failed: Dict[Tuple[str, bool], Optional[str]] = {}
+
+        def _old_ok(o: Mapping[str, Any]) -> bool:
+            # A triggered ATR stop may fill on the session's standing quote.
+            return (o.get("close_reason") == STOP_ATR_CLOSE_REASON
+                    and bool(getattr(settings, "PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED", False)))
         for sid in order:
             sl = sleeves[sid]
             for o in sells.get(sid, []):
@@ -1792,6 +1802,7 @@ async def run_rule_arm_sleeves(
                           _DEFERRED_MSG if why == SKIP_DEFERRED else why)
                     continue
                 px = o["price"] if o["price"] is not None else nan
+                old_ok = ext is not None and _old_ok(o)
                 if ext is not None:
                     # A fresh bid right before submission (the prefetched one
                     # may be minutes old, or unusable for a stop judged on its
@@ -1800,30 +1811,33 @@ async def run_rule_arm_sleeves(
                         # No prefetched bid and not a stop-check stop: not
                         # sent, exactly as main_pipeline skips such an exit.
                         _lim, _bid, _why = None, None, ext_bid_reason.get(o["symbol"]) or eq.EXT_NOT_FETCHED
-                    elif o["symbol"] in exit_bid_failed:
-                        _lim, _bid, _why = None, None, exit_bid_failed[o["symbol"]]
+                    elif (o["symbol"], old_ok) in exit_bid_failed:
+                        _lim, _bid, _why = None, None, exit_bid_failed[(o["symbol"], old_ok)]
                     else:
                         _lim, _bid, _why = await asyncio.to_thread(
                             eq.fresh_exit_limit, quote_book, o["symbol"], not_before=nb,
-                            force_refresh=bool(o.get("stop_check")))
+                            force_refresh=bool(o.get("stop_check")),
+                            old_quote_ok=old_ok)
                         if _lim is None:
-                            exit_bid_failed[o["symbol"]] = _why
-                    _lvl = _positive_finite(o.get("stop_level")) if o.get("stop_check") else None
-                    if _lim is not None and o.get("stop_check") and _lvl is None:
-                        # Judged on a stop-check bid but no finite stop level
-                        # to confirm it against: held, re-checked next cycle
-                        # (fail closed, as main_pipeline).
+                            exit_bid_failed[(o["symbol"], old_ok)] = _why
+                    _is_stop = o.get("close_reason") == STOP_ATR_CLOSE_REASON
+                    _lvl = _positive_finite(o.get("stop_level")) if _is_stop else None
+                    if _lim is not None and _is_stop and _lvl is None:
+                        # An extended-session ATR stop with no finite stop level
+                        # cannot be re-checked against the submission bid: held,
+                        # re-checked next cycle (fail closed, as main_pipeline).
                         _lim, _why = None, "stop_not_confirmed"
                     if _lim is not None and _lvl is not None and _bid is not None and _bid > _lvl:
-                        # Triggered on an older stop-check bid; the fresh bid is
-                        # back above the stop: held (as main_pipeline).
+                        # Triggered on an older bid; the submission bid (fresh or
+                        # standing) is back above the stop: held (as main_pipeline).
                         _lim, _why = None, "stop_not_confirmed"
                     if _lim is None:
                         _note(sl, base, "skipped", _why)
                         continue
                     px = _bid
                 try:
-                    res = await _send(sl, o["symbol"], "sell", o["qty"], px, o["decision_context"])
+                    res = await _send(sl, o["symbol"], "sell", o["qty"], px, o["decision_context"],
+                                      old_quote_ok=old_ok)
                     _note(sl, base, res.status.value, res.error_message)
                     filled, fpx, status = _fill(res, px)
                     if status in ("filled", "partially_filled") and math.isfinite(filled) \

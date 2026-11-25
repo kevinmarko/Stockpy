@@ -207,7 +207,7 @@ What and why: pipeline sweep P7 (`_apply_sector_selection` → `record_correlati
 durable write in `StrategyEvalStep` with no synthetic/abandon gate.
 Payoff: low–medium. Effort: S. Risk: none. Money: no. Kind: Enhancement.
 
-**B7. FMP quotes accept `price <= 0` / NaN and stop the fallback chain.**
+**B7. FMP quotes accept `price <= 0` / NaN and stop the fallback chain.** — *Done: fixed by #1410, pinned by #1427; yfinance follow-up 2026-11-25 (branch `fmp-quote-reject-bad-price`, `docs/known_issues/yfinance_quote_nan_price_cached_2026_11.md`).*
 What and why: data sweep P3 (`data/market_data.py:1100-1112, 1196-1213`). `get_latest_trade` already
 rejects these. Reject them in quotes too, so yfinance gets a turn and the composite never caches a
 bad price.
