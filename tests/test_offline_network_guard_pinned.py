@@ -1,7 +1,9 @@
 """The offline suite's network guard is on for every test, and stays that way.
 
 ``tests/_offline_network_guard.py`` fails every non-loopback urllib / requests /
-curl_cffi / EDGAR call the way a refused connection does. It used to be a
+curl_cffi / httpx / EDGAR call, and every external ``socket.socket`` connect
+(``smtplib``, asyncio, raw sockets; a loopback proxy's port counts as
+external), the way a refused connection does. It used to be a
 per-module opt-in (``pytestmark = usefixtures("block_external_network")`` in 29
 files), so the next file that reached a vendor by accident, and every module- or
 session-scoped fixture and collection-time import, ran against the live network
@@ -17,19 +19,28 @@ Four layers pin that:
 * a repo scan: the root conftest keeps the autouse guard and the install hook,
   no test module re-adds the per-module opt-in, and a module that makes a real
   Yahoo / requests / urlopen call is ``network``-marked;
-* behavior checks against the live guard: a non-loopback call fails fast, a
-  loopback server still works (also from a thread), the EDGAR layer refuses
-  before its throttle and falls through when ``urlopen`` is mocked;
+* behavior checks against the live guard: a non-loopback call fails fast
+  (urllib, requests, curl_cffi, httpx sync and async, raw socket ``connect`` /
+  ``connect_ex``, ``asyncio.open_connection``, ``smtplib``), also from a thread;
+  a loopback server still works through each client and ``AF_UNIX`` sockets pass;
+  a loopback listener configured as ``HTTPS_PROXY`` is refused; httpx is patched
+  lazily on first import; the EDGAR layer refuses before its throttle and falls
+  through when ``urlopen`` is mocked;
 * an end-to-end run of a throwaway test file under the real root conftest that
   proves the ``network`` exemption holds for module-, class- and
-  parametrize-level marks, and that the guard is back on afterwards.
+  parametrize-level marks (a ``network`` test can even reach a loopback proxy
+  endpoint), and that the guard is back on afterwards.
 """
 from __future__ import annotations
 
 import ast
+import asyncio
+import errno
 import functools
 import http.server
 import os
+import smtplib
+import socket
 import subprocess
 import sys
 import textwrap
@@ -63,6 +74,11 @@ _LIVE_VENDOR_CALLS = frozenset({
     "yfinance.download", "yfinance.Ticker", "yfinance.Tickers",
     "requests.get", "requests.post", "requests.put", "requests.request",
     "urllib.request.urlopen", "urlopen",
+    # httpx's module-level helpers send at once; ``httpx.Client(...)`` alone does
+    # not (tests build it with a MockTransport), so constructors are not listed.
+    "httpx.get", "httpx.post", "httpx.put", "httpx.request", "httpx.stream",
+    # smtplib.SMTP(host, ...) connects in its constructor.
+    "smtplib.SMTP", "smtplib.SMTP_SSL",
 })
 _OPT_IN_FIXTURE = "block_external_network"
 
@@ -203,6 +219,14 @@ def test_detector_flags_live_vendor_calls_and_network_markers():
         "    requests.get.return_value = 1\n"
     )
     assert find_live_vendor_calls(src) == [(3, "yf.download"), (4, "requests.get"), (4, "yf.Ticker")]
+    more = (
+        "import httpx, smtplib\n"
+        "httpx.get('http://x')\n"
+        "smtplib.SMTP('mail.example.com', 25)\n"
+        "httpx.Client(transport=httpx.MockTransport(lambda r: None))\n"
+        "patch('smtplib.SMTP')\n"
+    )
+    assert find_live_vendor_calls(more) == [(2, "httpx.get"), (3, "smtplib.SMTP")]
     assert not has_network_marker(src)
     assert has_network_marker("import pytest\npytestmark = pytest.mark.network\n")
     assert has_network_marker("import pytest\n@pytest.mark.network\ndef test_a():\n    pass\n")
@@ -418,6 +442,25 @@ def test_loopback_server_still_works_through_urllib_and_requests(loopback_url):
         assert session.get(loopback_url, timeout=5).content == b"ok"
 
 
+def test_loopback_server_still_works_through_a_raw_socket_and_httpx(loopback_url):
+    httpx = pytest.importorskip("httpx")
+    port = int(loopback_url.rsplit(":", 1)[1].rstrip("/"))
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(b"GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+        reply = b""
+        while chunk := sock.recv(4096):
+            reply += chunk
+    assert reply.startswith(b"HTTP/1.") and reply.endswith(b"ok")
+    with httpx.Client(trust_env=False, timeout=5) as client:
+        assert client.get(loopback_url).content == b"ok"
+
+    async def _get():
+        async with httpx.AsyncClient(trust_env=False, timeout=5) as client:
+            return (await client.get(loopback_url)).content
+
+    assert asyncio.run(_get()) == b"ok"
+
+
 class _Reached(Exception):
     pass
 
@@ -444,6 +487,235 @@ def test_flag_switches_the_wrappers_without_unpatching():
             assert guard.is_active() is True
         assert guard.is_active() is False
     assert guard.is_active() is True
+
+
+# --- socket layer -----------------------------------------------------------
+_TEST_NET = ("192.0.2.1", 80)  # RFC 5737 TEST-NET-1: never routable
+
+
+def _refused_by_the_guard(exc: BaseException) -> bool:
+    """A sandbox that rejects egress refuses a real connect just as fast, so the
+    pins check the guard's own message, not only the exception type."""
+    return guard._REFUSED in str(exc)
+
+
+def test_raw_socket_connect_to_an_external_address_fails_fast():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(5)
+    start = time.monotonic()
+    try:
+        with pytest.raises(ConnectionRefusedError) as excinfo:
+            sock.connect(_TEST_NET)
+    finally:
+        sock.close()
+    assert excinfo.value.errno == errno.ECONNREFUSED
+    assert excinfo.value.strerror == guard._REFUSED
+    assert time.monotonic() - start < 1.0
+
+
+def test_raw_socket_connect_ex_returns_econnrefused():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(5)
+        start = time.monotonic()
+        assert sock.connect_ex(_TEST_NET) == errno.ECONNREFUSED
+        assert time.monotonic() - start < 1.0
+    # Non-blocking, a real connect_ex to an external address returns EINPROGRESS
+    # (or an unreachable error), never ECONNREFUSED synchronously: only the guard
+    # answers ECONNREFUSED here.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setblocking(False)
+        assert sock.connect_ex(_TEST_NET) == errno.ECONNREFUSED
+
+
+def test_raw_socket_connect_from_a_spawned_thread_is_blocked_too():
+    outcome: list = []
+
+    def _worker():
+        with socket.socket() as sock:
+            sock.settimeout(5)
+            try:
+                sock.connect(_TEST_NET)
+                outcome.append("reached the network")
+            except OSError as exc:
+                outcome.append(f"{type(exc).__name__}:{_refused_by_the_guard(exc)}")
+
+    thread = threading.Thread(target=_worker)
+    thread.start()
+    thread.join(timeout=10)
+    assert outcome == ["ConnectionRefusedError:True"]
+
+
+def test_asyncio_open_connection_to_an_external_address_is_refused():
+    async def _open():
+        await asyncio.wait_for(asyncio.open_connection(*_TEST_NET), timeout=5)
+
+    start = time.monotonic()
+    with pytest.raises(ConnectionRefusedError) as excinfo:
+        asyncio.run(_open())
+    assert _refused_by_the_guard(excinfo.value)
+    assert time.monotonic() - start < 2.0
+
+
+def test_smtplib_to_an_external_host_is_refused_fast():
+    start = time.monotonic()
+    with pytest.raises(ConnectionRefusedError) as excinfo:
+        smtplib.SMTP(_TEST_NET[0], 25, timeout=1)
+    assert _refused_by_the_guard(excinfo.value)
+    assert time.monotonic() - start < 1.0
+
+
+def test_af_unix_sockets_pass_through():
+    left, right = socket.socketpair()
+    with left, right:
+        left.sendall(b"ping")
+        assert right.recv(4) == b"ping"
+    if not hasattr(socket, "AF_UNIX"):
+        return
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "s")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            server.bind(path)
+            server.listen(1)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.connect(path)
+                conn, _ = server.accept()
+                with conn:
+                    client.sendall(b"ok")
+                    assert conn.recv(2) == b"ok"
+
+
+@pytest.fixture
+def loopback_listener():
+    """A bare TCP listener on 127.0.0.1 (stands in for a local egress proxy)."""
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.bind(("127.0.0.1", 0))
+    server.listen(4)
+    try:
+        yield server.getsockname()[1]
+    finally:
+        server.close()
+
+
+_PROXY_VARS = ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY",
+               "https_proxy", "http_proxy", "all_proxy")
+
+
+def test_a_loopback_proxy_endpoint_is_refused_at_the_socket(monkeypatch, loopback_listener):
+    for name in _PROXY_VARS:
+        monkeypatch.delenv(name, raising=False)
+    port = loopback_listener
+    # Not a proxy: the loopback listener is reachable.
+    with socket.create_connection(("127.0.0.1", port), timeout=5):
+        pass
+    # Configured as the proxy (with credentials): every spelling is refused, and
+    # the error never carries the proxy URL.
+    monkeypatch.setenv("HTTPS_PROXY", f"http://user:s3cret-pw@127.0.0.1:{port}")
+    for host in ("127.0.0.1", "localhost"):
+        with pytest.raises(ConnectionRefusedError) as excinfo:
+            socket.create_connection((host, port), timeout=5)
+        assert "s3cret" not in str(excinfo.value)
+    with socket.socket() as sock:
+        assert sock.connect_ex(("127.0.0.1", port)) == errno.ECONNREFUSED
+    monkeypatch.delenv("HTTPS_PROXY")
+    monkeypatch.setenv("all_proxy", f"socks5://localhost:{port}")
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection(("127.0.0.1", port), timeout=5)
+
+
+def test_proxy_endpoints_parse_every_variable_and_default_ports(monkeypatch):
+    for name in _PROXY_VARS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://u:p@127.0.0.1:43641")
+    monkeypatch.setenv("http_proxy", "proxy.internal")
+    monkeypatch.setenv("ALL_PROXY", "socks5h://[::1]")
+    monkeypatch.setenv("all_proxy", "http://bad:port:x")
+    assert guard._proxy_endpoints() == {("127.0.0.1", 43641), ("proxy.internal", 80), ("::1", 1080)}
+
+
+@pytest.mark.parametrize(
+    "host, loopback",
+    [("127.0.0.1", True), ("127.8.9.10", True), ("::1", True), ("::ffff:127.0.0.1", True),
+     ("localhost", True), ("LOCALHOST", True), ("testserver", True), ("0.0.0.0", True),
+     (b"127.0.0.1", True), ("192.0.2.1", False), ("10.0.0.1", False), ("::ffff:192.0.2.1", False),
+     ("127.evil.example", False), ("example.com", False), ("", False), (None, False)],
+)
+def test_loopback_host_rule(host, loopback):
+    assert guard._is_loopback_host(host) is loopback
+
+
+def test_is_external_address_handles_both_inet_tuple_shapes(monkeypatch):
+    for name in _PROXY_VARS:
+        monkeypatch.delenv(name, raising=False)
+    assert guard._is_external_address(("192.0.2.1", 80)) is True
+    assert guard._is_external_address(("2001:db8::1", 80, 0, 0)) is True
+    assert guard._is_external_address(("::1", 80, 0, 0)) is False
+    assert guard._is_external_address(("127.0.0.1", 80)) is False
+    monkeypatch.setenv("https_proxy", "http://localhost:8080")
+    assert guard._is_external_address(("::1", 8080, 0, 0)) is True
+    assert guard._is_external_address(("127.0.0.1", 8081)) is False
+
+
+# --- httpx layer ------------------------------------------------------------
+def test_httpx_sync_to_a_non_loopback_host_is_refused():
+    httpx = pytest.importorskip("httpx")
+    start = time.monotonic()
+    with pytest.raises(httpx.ConnectError) as excinfo:
+        httpx.Client(timeout=5).get("https://example.com/")
+    # Exactly the transport wrapper's message: a refusal that fell through to the
+    # socket layer would read "[Errno 111] ..." instead.
+    assert str(excinfo.value) == guard._REFUSED
+    assert time.monotonic() - start < 2.0
+
+
+def test_httpx_async_to_a_non_loopback_host_is_refused():
+    httpx = pytest.importorskip("httpx")
+
+    async def _get():
+        async with httpx.AsyncClient(timeout=5) as client:
+            await client.get("https://example.com/")
+
+    with pytest.raises(httpx.ConnectError) as excinfo:
+        asyncio.run(_get())
+    assert str(excinfo.value) == guard._REFUSED
+
+
+def test_httpx_is_patched_lazily_on_first_import(tmp_path):
+    """A fresh interpreter: ``install()`` must not import httpx, and the first
+    ``import httpx`` afterwards must come back patched."""
+    pytest.importorskip("httpx")
+    child = textwrap.dedent(
+        """
+        import json, sys
+        sys.path.insert(0, sys.argv[1])
+        from tests import _offline_network_guard as guard
+        guard.install()
+        out = {"loaded_after_install": "httpx" in sys.modules,
+               "finder_queued": any(isinstance(f, guard._PatchHttpxOnImport) for f in sys.meta_path)}
+        import httpx
+        out["patched"] = guard._HTTPX_PATCHED
+        out["finder_left"] = any(isinstance(f, guard._PatchHttpxOnImport) for f in sys.meta_path)
+        try:
+            httpx.get("https://example.com/", timeout=5)
+            out["error"] = None
+        except httpx.ConnectError as exc:
+            out["error"] = str(exc)
+        print("RESULT" + json.dumps(out))
+        """
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", child, str(_REPO_ROOT)],
+        capture_output=True, text=True, timeout=120, cwd=str(tmp_path),
+    )
+    line = next((ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT")), None)
+    assert line is not None, proc.stderr[-2000:]
+    import json
+
+    assert json.loads(line[len("RESULT"):]) == {
+        "loaded_after_install": False, "finder_queued": True, "patched": True,
+        "finder_left": False, "error": guard._REFUSED,
+    }
 
 
 def test_edgar_is_refused_before_its_throttle(monkeypatch):
@@ -522,6 +794,29 @@ def built_state():
 @pytest.mark.network
 def test_module_fixture_of_a_network_test_is_built_unguarded(built_state):
     assert built_state is False
+
+# The socket layer: a loopback listener configured as HTTPS_PROXY is refused in
+# an ordinary test and reachable in a network-marked one (the guard is off).
+@pytest.fixture
+def proxy_port(monkeypatch):
+    import socket
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(2)
+    port = server.getsockname()[1]
+    monkeypatch.setenv("HTTPS_PROXY", f"http://127.0.0.1:{port}")
+    yield port
+    server.close()
+
+def test_unmarked_cannot_reach_a_loopback_proxy(proxy_port):
+    import socket
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection(("127.0.0.1", proxy_port), timeout=5)
+
+@pytest.mark.network
+def test_network_marked_can_reach_a_loopback_proxy(proxy_port):
+    import socket
+    socket.create_connection(("127.0.0.1", proxy_port), timeout=5).close()
 '''
 
 
@@ -545,4 +840,4 @@ def test_network_exemption_holds_for_function_class_and_param_marks_end_to_end(t
         cwd=str(tmp_path), env=env, capture_output=True, text=True, timeout=180,
     )
     assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-2000:]
-    assert "9 passed" in result.stdout, result.stdout[-2000:]
+    assert "11 passed" in result.stdout, result.stdout[-2000:]

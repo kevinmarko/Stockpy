@@ -36,26 +36,57 @@ How it is wired (root ``conftest.py``):
   order, see the note on ``_block_real_faiss_in_pytest_process`` in the root
   conftest).
 
-What it blocks: every non-loopback HTTP request made through the three client
-libraries the vendors use fails *immediately, the way a blocked network fails*
--- ``urllib`` raises ``URLError(ConnectionRefusedError)``, ``requests`` raises
-``requests.exceptions.ConnectionError`` and ``curl_cffi`` (what ``yfinance``
-runs on, and which bypasses ``socket``) raises
-``curl_cffi.requests.exceptions.ConnectionError``. Those are the exact errors
-those libraries raise against a refused connection, so the code under test
-takes the same degrade-to-NaN/empty path it takes offline: the test's output is
-identical to the offline run, minus the wait. EDGAR is refused one layer
-higher, in ``data.edgar_fundamentals._http_get`` before its throttle, so a
-blocked call also spends none of the 0.15 s-per-attempt spacing sleep or the
-cross-worker ``edgar.state`` lock. Loopback hosts (``127.*``, ``localhost``,
-``::1``, ``testserver``) pass through, so tests that talk to an in-process or
-local server are unaffected. A test that installs its own mock
-(``monkeypatch.setattr(..._http_get, ...)``, a fake provider, a mocked
-``urllib.request.urlopen``) still wins, because its patch replaces ours.
+What it blocks, in two layers, all failing *immediately, the way a blocked
+network fails*, so the code under test takes the same degrade-to-NaN/empty
+path it takes offline: the test's output is identical to the offline run,
+minus the wait.
 
-Raw ``socket.connect`` is deliberately NOT blocked (phase 2): it would turn a
-``ProxyError`` into a ``ConnectionRefusedError`` wherever ``HTTPS_PROXY`` is
-set, and none of the observed offenders needs it.
+1. Client libraries, by request URL. ``urllib`` raises
+   ``URLError(ConnectionRefusedError)``, ``requests`` raises
+   ``requests.exceptions.ConnectionError``, ``curl_cffi`` (what ``yfinance``
+   runs on, and which bypasses ``socket``) raises
+   ``curl_cffi.requests.exceptions.ConnectionError`` and ``httpx`` (the
+   anthropic / openai / google-genai SDKs, ``api/data_api.py``,
+   ``api/ws_api.py``) raises ``httpx.ConnectError`` from
+   ``HTTPTransport.handle_request`` / ``AsyncHTTPTransport.handle_async_request``.
+   httpx is not imported at pytest startup (it costs ~0.1 s per process), so
+   :class:`_PatchHttpxOnImport`, a ``sys.meta_path`` finder, patches it the
+   moment anything first imports it, whenever that is (or at install, when it
+   is already loaded). EDGAR is refused one layer higher, in
+   ``data.edgar_fundamentals._http_get`` before its throttle, so a blocked call
+   also spends none of the 0.15 s-per-attempt spacing sleep or the
+   cross-worker ``edgar.state`` lock.
+2. Sockets. ``socket.socket.connect`` raises ``ConnectionRefusedError`` and
+   ``connect_ex`` returns ``ECONNREFUSED`` for an ``AF_INET`` / ``AF_INET6``
+   socket whose destination is external. ``socket.socket`` is a Python
+   subclass of ``_socket.socket``, so this one class attribute catches every
+   client built on it: ``socket.create_connection``, ``http.client``, urllib3,
+   ``ssl.SSLSocket`` (its ``_real_connect`` calls ``super().connect``),
+   ``smtplib`` (``alerting_mcp/notifier.py``, ``observability/alerts.py``),
+   asyncio's selector loop (``sock_connect`` -> ``sock.connect``) and so
+   ``asyncio.open_connection`` / anyio / httpx's async path. ``AF_UNIX`` and
+   other families always pass through.
+
+"Loopback" (allowed) is a ``127.0.0.0/8``, ``::1``, IPv4-mapped
+``::ffff:127.x`` or unspecified (``0.0.0.0`` / ``::``) address, or one of the
+names in ``_LOOPBACK_HOSTS`` (``localhost``, ``testserver``), so tests that
+talk to an in-process or local server are unaffected. One exception at the
+socket layer: a loopback address whose port is that of a proxy configured in
+``HTTPS_PROXY`` / ``HTTP_PROXY`` / ``ALL_PROXY`` (either case, read at call
+time) is external, because every proxied request -- to any host -- connects
+there (a sandbox egress proxy listens on ``127.0.0.1``). Nothing about a
+proxy URL, credentials included, is ever logged or put in an error.
+A test that installs its own mock (``monkeypatch.setattr(..._http_get, ...)``,
+a fake provider, a mocked ``urllib.request.urlopen``, its own
+``socket.socket.connect``) still wins, because its patch replaces ours.
+
+Still NOT covered: a socket created from ``_socket.socket`` directly (not
+through ``socket.socket``); native clients that open their own sockets in C
+(libcurl outside the ``curl_cffi`` ``Session.request`` wrapper, grpc C-core);
+uvloop (its loop connects in C); a Windows proactor loop (``ConnectEx``);
+datagram ``sendto`` without ``connect``; DNS lookups (``getaddrinfo`` runs
+before ``connect``); and subprocesses, which do not inherit the patches
+(a child pytest under the root conftest installs its own).
 
 Ad-hoc use (no pytest fixture machinery): ``with blocked_external_network():``
 forces the guard on for a block, ``with allowed_external_network():`` forces it
@@ -66,11 +97,17 @@ should opt in or out.
 from __future__ import annotations
 
 import contextlib
+import errno
 import functools
+import importlib.abc
+import ipaddress
+import os
+import socket
+import sys
 import threading
 import urllib.error
 import urllib.request
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 import pytest
 
@@ -95,9 +132,74 @@ def _host_of(url) -> str:
         return ""
 
 
+def _is_loopback_host(host) -> bool:
+    """True for a loopback / unspecified IP literal (IPv4-mapped included) or a
+    name in ``_LOOPBACK_HOSTS``. Never resolves a name (that would be DNS)."""
+    if isinstance(host, (bytes, bytearray)):
+        host = bytes(host).decode("ascii", "replace")
+    if not isinstance(host, str):
+        return False
+    host = host.strip("[]").lower()
+    if host in _LOOPBACK_HOSTS:
+        return True
+    try:
+        ip = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    return ip.is_loopback or ip.is_unspecified
+
+
 def _is_loopback(url) -> bool:
-    host = _host_of(url)
-    return host in _LOOPBACK_HOSTS or host.startswith("127.")
+    return _is_loopback_host(_host_of(url))
+
+
+_PROXY_ENV_VARS = ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY")
+_PROXY_DEFAULT_PORTS = {"http": 80, "https": 443, "socks": 1080, "socks4": 1080,
+                        "socks4a": 1080, "socks5": 1080, "socks5h": 1080}
+
+
+def _proxy_endpoints() -> set:
+    """``{(host, port)}`` of every proxy configured in the environment, read
+    now (so ``monkeypatch.setenv`` counts). A value without a scheme is taken as
+    ``http://``; a missing port is the scheme's default. Unparseable values are
+    skipped. Credentials in the URL are discarded, never returned or logged."""
+    endpoints = set()
+    for name in _PROXY_ENV_VARS:
+        for key in (name, name.lower()):
+            value = (os.environ.get(key) or "").strip()
+            if not value:
+                continue
+            if "://" not in value:
+                value = "http://" + value
+            try:
+                parts = urlsplit(value)
+                host = (parts.hostname or "").lower()
+                port = parts.port or _PROXY_DEFAULT_PORTS.get(parts.scheme.lower())
+            except ValueError:
+                continue
+            if host and port:
+                endpoints.add((host, int(port)))
+    return endpoints
+
+
+def _is_external_address(address) -> bool:
+    """For an ``AF_INET`` / ``AF_INET6`` ``connect`` address ``(host, port)`` or
+    ``(host, port, flowinfo, scope_id)``: True unless it is loopback and not a
+    configured proxy's endpoint. A loopback destination on a loopback proxy's
+    port counts as that proxy whatever spelling either side uses
+    (``localhost`` vs ``127.0.0.1`` vs ``::1``)."""
+    if not isinstance(address, tuple) or len(address) < 2:
+        return False  # not an INET address: let the real connect reject it
+    host, port = address[0], address[1]
+    if not _is_loopback_host(host):
+        return True
+    for proxy_host, proxy_port in _proxy_endpoints():
+        if proxy_port == port and _is_loopback_host(proxy_host):
+            return True
+    return False
 
 
 def _network_allowed(node) -> bool:
@@ -155,9 +257,9 @@ def block_external_network():
 
 
 def install() -> None:
-    """Patch urllib / requests / curl_cffi / the EDGAR fetch once per process.
-    Idempotent and thread-safe. The wrappers consult ``_ACTIVE``; nothing is
-    ever unpatched."""
+    """Patch urllib / requests / curl_cffi / httpx / the EDGAR fetch / socket
+    connects once per process. Idempotent and thread-safe. The wrappers consult
+    ``_ACTIVE``; nothing is ever unpatched."""
     global _INSTALLED, _REAL_URLOPEN
     if _INSTALLED:
         return
@@ -169,6 +271,8 @@ def install() -> None:
         _install_edgar()
         _install_requests()
         _install_curl_cffi()
+        _install_httpx()
+        _install_socket()
         _INSTALLED = True
 
 
@@ -249,3 +353,97 @@ def _install_curl_cffi() -> None:
         raise _cr_exc.ConnectionError(f"Failed to connect: {_REFUSED}")
 
     _cr.Session.request = _request  # type: ignore[method-assign]
+
+
+def _install_socket() -> None:
+    # Every INET client built on ``socket.socket`` (create_connection, urllib3,
+    # SSLSocket, smtplib, asyncio's selector sock_connect, anyio, httpx).
+    real_connect = socket.socket.connect
+    real_connect_ex = socket.socket.connect_ex
+    inet = (socket.AF_INET, socket.AF_INET6)
+
+    def connect(self, address):
+        if _ACTIVE and self.family in inet and _is_external_address(address):
+            raise ConnectionRefusedError(errno.ECONNREFUSED, _REFUSED)
+        return real_connect(self, address)
+
+    def connect_ex(self, address):
+        if _ACTIVE and self.family in inet and _is_external_address(address):
+            return errno.ECONNREFUSED
+        return real_connect_ex(self, address)
+
+    connect.__doc__ = real_connect.__doc__
+    connect_ex.__doc__ = real_connect_ex.__doc__
+    socket.socket.connect = connect  # type: ignore[method-assign]
+    socket.socket.connect_ex = connect_ex  # type: ignore[method-assign]
+
+
+_HTTPX_PATCHED = False
+
+
+def _patch_httpx(httpx) -> None:
+    """Wrap httpx's two real transports (idempotent). The request URL is the
+    real destination even through a proxy, so the plain loopback rule applies."""
+    global _HTTPX_PATCHED
+    if _HTTPX_PATCHED:
+        return
+    real_handle = httpx.HTTPTransport.handle_request
+    real_handle_async = httpx.AsyncHTTPTransport.handle_async_request
+
+    def handle_request(self, request):
+        if _ACTIVE and not _is_loopback_host(request.url.host):
+            raise httpx.ConnectError(_REFUSED, request=request)
+        return real_handle(self, request)
+
+    async def handle_async_request(self, request):
+        if _ACTIVE and not _is_loopback_host(request.url.host):
+            raise httpx.ConnectError(_REFUSED, request=request)
+        return await real_handle_async(self, request)
+
+    httpx.HTTPTransport.handle_request = handle_request  # type: ignore[method-assign]
+    httpx.AsyncHTTPTransport.handle_async_request = handle_async_request  # type: ignore[method-assign]
+    _HTTPX_PATCHED = True
+
+
+class _PatchHttpxOnImport(importlib.abc.MetaPathFinder):
+    """Patches httpx right after its first import, so the guard costs nothing
+    in a process that never imports it. ``find_spec`` asks the finders behind
+    it for the real spec and wraps that spec's (per-import) loader so that
+    ``exec_module`` patches the freshly executed package; it then takes itself
+    off ``sys.meta_path``. Every other name returns None at once."""
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname != "httpx" or _HTTPX_PATCHED:
+            return None
+        spec = None
+        for finder in list(sys.meta_path):
+            if finder is self or not hasattr(finder, "find_spec"):
+                continue
+            spec = finder.find_spec(fullname, path, target)
+            if spec is not None:
+                break
+        if spec is None or spec.loader is None or not hasattr(spec.loader, "exec_module"):
+            return spec
+        real_exec = spec.loader.exec_module
+
+        def exec_module(module):
+            real_exec(module)
+            try:
+                _patch_httpx(module)
+            finally:
+                _remove_httpx_finder()
+
+        spec.loader.exec_module = exec_module
+        return spec
+
+
+def _remove_httpx_finder() -> None:
+    sys.meta_path[:] = [f for f in sys.meta_path if not isinstance(f, _PatchHttpxOnImport)]
+
+
+def _install_httpx() -> None:
+    if "httpx" in sys.modules:
+        _patch_httpx(sys.modules["httpx"])
+        return
+    if not any(isinstance(f, _PatchHttpxOnImport) for f in sys.meta_path):
+        sys.meta_path.insert(0, _PatchHttpxOnImport())
