@@ -354,6 +354,49 @@ def _min_notional() -> float:
         return 0.0
 
 
+def _single_name_cap_pct() -> Optional[float]:
+    """The advisory's single-name ceiling (``engine.advisory.CONFIG["max_single_position_pct"]``).
+
+    Read only while the BUY floor is on (the import is heavy and the default
+    queue must not change). ``None`` when unreadable, non-finite or not
+    positive: the floor bound then fails CLOSED (the BUY is dropped).
+    """
+    try:
+        from engine.advisory import CONFIG as _ADVISORY_CONFIG
+        value = float(_ADVISORY_CONFIG["max_single_position_pct"])
+    except Exception:
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def _floor_binding_limit(snapshot: Any, *, floor: float, max_notional: float) -> Optional[str]:
+    """Name the limit that stops ``floor`` from being affordable, or ``None`` if it fits.
+
+    The floor may round a BUY up only when ``floor <= min(limits)`` (O1 on PR
+    #1390, operator 2026-11-25), the limits being the per-order cap (when set),
+    the advisory single-name cap x ``total_equity`` (the equity the BUY is sized
+    from) and the snapshot's ``buying_power``. A limit we cannot read fails
+    CLOSED: ``"buying_power_unknown"`` / ``"max_single_position_pct_unknown"``.
+    Otherwise the tightest limit below the floor is named.
+    """
+    raw_bp = getattr(snapshot, "buying_power", None)
+    try:
+        buying_power = float(raw_bp) if raw_bp is not None else math.nan
+    except (TypeError, ValueError):
+        buying_power = math.nan
+    if not math.isfinite(buying_power):
+        return "buying_power_unknown"
+    pct_cap = _f(_single_name_cap_pct(), math.nan)
+    if not math.isfinite(pct_cap) or pct_cap <= 0:
+        return "max_single_position_pct_unknown"
+    limits = [("max_single_position_pct", pct_cap * _f(getattr(snapshot, "total_equity", 0.0))),
+              ("buying_power", buying_power)]
+    if max_notional > 0:
+        limits.insert(0, ("max_notional_per_order", max_notional))
+    name, value = min(limits, key=lambda kv: kv[1])
+    return name if floor > value else None
+
+
 def _limit_buffer_bps() -> int:
     """Return the configured limit-order buffer in basis points (>=0).
 
@@ -473,6 +516,7 @@ def _intent_dict(
     limit_buffer_bps: int = 0,
     agentic_positions: Optional[Dict[str, Any]] = None,
     min_notional: float = 0.0,
+    min_notional_dropped: Optional[List[Dict[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Translate one Recommendation into a gated queue-intent dict, or ``None``.
 
@@ -497,6 +541,11 @@ def _intent_dict(
            hold it); such an intent carries ``"holding_source": "agentic"``.
            BUY sizing, ``total_equity`` and the risk context stay main-account only.
     Every intent carries ``context`` (:func:`build_decision_context`).
+
+    A BUY sized below ``min_notional`` is rounded up to it only when the floor
+    fits under every limit (:func:`_floor_binding_limit`); otherwise it returns
+    ``None`` and, when ``min_notional_dropped`` is a list, appends
+    ``{symbol, sized_notional, floor, binding}`` to it.
     """
     action = str(getattr(rec, "action", "")).upper()
     symbol = str(getattr(rec, "symbol", "")).upper()
@@ -527,14 +576,33 @@ def _intent_dict(
         notional = equity * pct
         # Order matters (operator, 2026-11-25): an unsized BUY (0 from fail-closed
         # sizing) drops out FIRST, so the floor never turns "do not size" into a
-        # trade; then the floor rounds a small sized BUY up; the hard per-order
-        # cap is applied LAST and always wins. With min_notional == 0 this is
-        # the previous cap-then-drop logic exactly (a cap on a positive notional
-        # stays positive).
+        # trade; then the floor rounds a small sized BUY up -- but only when the
+        # floor fits under the cap, the advisory single-name cap x equity and
+        # buying power (O1 on PR #1390); a BUY it cannot afford is DROPPED, not
+        # rounded, so the floor never undoes the regime / meta-label shrink past
+        # those limits. The hard per-order cap is applied LAST and always wins.
+        # With min_notional == 0 this is the previous cap-then-drop logic
+        # exactly (a cap on a positive notional stays positive).
         if notional <= 0:
             return None
         sized_notional = notional
         if min_notional > 0 and notional < min_notional:
+            binding = _floor_binding_limit(snapshot, floor=min_notional,
+                                           max_notional=max_notional)
+            if binding is not None:
+                logger.info(
+                    "queue_builder: BUY %s dropped -- sized $%.2f is below the $%.2f "
+                    "min-notional floor, and the floor exceeds %s",
+                    symbol, notional, min_notional, binding,
+                )
+                if min_notional_dropped is not None:
+                    min_notional_dropped.append({
+                        "symbol": symbol,
+                        "sized_notional": round(notional, 2),
+                        "floor": min_notional,
+                        "binding": binding,
+                    })
+                return None
             notional = min_notional
             min_notional_applied = True
         if max_notional > 0:
@@ -805,6 +873,8 @@ def build_execution_queue(
     context = _build_risk_context(snapshot, now, macro_dto=resolved_macro)
 
     intents: List[Dict[str, Any]] = []
+    # Below-floor BUYs the floor could not afford (O1); written only while the floor is on.
+    min_notional_dropped: List[Dict[str, Any]] = []
     for rec in recommendations:
         try:
             d = _intent_dict(
@@ -820,6 +890,7 @@ def build_execution_queue(
                 strategy_id=str(cfg["strategy_id"]),
                 limit_buffer_bps=limit_buffer_bps,
                 agentic_positions=agentic_positions,
+                min_notional_dropped=min_notional_dropped,
             )
             if d is not None:
                 intents.append(d)
@@ -833,7 +904,8 @@ def build_execution_queue(
         "kill_switch_active": kill_switch_active,
         "max_notional_per_order": max_notional,
         # Written only when the BUY floor is on, so the default queue is byte-identical.
-        **({"min_notional_per_order": min_notional} if min_notional > 0 else {}),
+        **({"min_notional_per_order": min_notional,
+            "min_notional_dropped": min_notional_dropped} if min_notional > 0 else {}),
         "limit_buffer_bps": limit_buffer_bps,
         "deferred_account_checks": sorted(QUEUE_DEFERRED_CHECKS),
         "account_checks_owner": ACCOUNT_CHECKS_OWNER,

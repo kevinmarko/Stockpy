@@ -456,7 +456,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     # (step 5.2). Non-secret; a DANGEROUS_KEYS member (settings_keysets.py).
     "DAEMON_AGENTIC_QUEUE_MODE",
     "ROBINHOOD_MAX_NOTIONAL_PER_ORDER",
-    "ROBINHOOD_MIN_NOTIONAL_PER_ORDER",   # float — BUY round-up floor (never above the cap); DANGEROUS_KEYS member (settings_keysets.py)
+    "ROBINHOOD_MIN_NOTIONAL_PER_ORDER",   # float — BUY round-up floor (only within cap, 5% name cap, buying power); DANGEROUS_KEYS member (settings_keysets.py)
     "ROBINHOOD_LIMIT_BUFFER_BPS",
     "AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED",  # bool — agentic preflight HMM/regime BUY veto; DANGEROUS_KEYS member (settings_keysets.py)
     "ROBINHOOD_AUTO_REFRESH_ENABLED",
