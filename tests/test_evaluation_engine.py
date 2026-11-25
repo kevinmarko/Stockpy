@@ -13,13 +13,16 @@ Coverage:
   - EvaluationEngine.calculate_brinson_fachler   (Series path + DataFrame compat path)
   - EvaluationEngine.calculate_portfolio_heat    (direct)
   - EvaluationEngine.evaluate_portfolio          (portfolio-heat breach → "AVOID (HEAT LIMIT)")
+  - _price_at_or_before                          (ascending fast path + descending/shuffled fallback)
 
 No-fabricated-metrics contract (CONSTRAINT #4): insufficient/invalid inputs must
 yield NaN (never a fabricated 0.0) for the excursion/edge surfaces — asserted below.
 
 Existing files checked to avoid duplication (their surfaces are NOT re-tested here):
   - tests/test_calibration.py                    (calibration_curve + helpers)
-  - tests/test_recommendation_tracking.py        (recommendation_tracking_report, _price_at_or_before)
+  - tests/test_recommendation_tracking.py        (recommendation_tracking_report; two basic
+                                                  _price_at_or_before smoke tests — the row-order
+                                                  cases live in TestPriceAtOrBefore here)
   - tests/test_no_fabricated_metrics.py          (evaluate_portfolio default injection / CoVaR default)
   - tests/test_evaluate_portfolio_zero_positions.py (zero-position BF fallback)
 
@@ -1040,3 +1043,73 @@ class TestEvaluatePortfolioWithHistory:
         # Entry 14:30 on 06-20; that day's bar has the only Low below entry.
         row = self._run("long", [101.0, 103.0, 102.0], [92.0, 99.0, 98.0])
         assert math.isclose(row["MAE"], 0.08, abs_tol=1e-9)
+
+
+# ===========================================================================
+# TestPriceAtOrBefore — evaluation_engine._price_at_or_before
+# ===========================================================================
+
+
+class TestPriceAtOrBefore:
+    """The Close at or before a target date, whatever the index's row order.
+
+    It feeds ``recommendation_tracking_report``'s model entry/exit prices. The
+    fast path (ascending index) uses ``searchsorted``; any other order takes the
+    fallback, which until 2026-11-25 returned ``subset["Close"].iloc[-1]`` — the
+    last row in ROW order. On a descending index that is the OLDEST bar at/before
+    the target, so the "entry price" silently became the first bar of the
+    history. A shuffled index got the right answer only by luck.
+    """
+
+    # Business days Mon 2026-01-05 .. Fri 2026-01-16, closing 100..109.
+    _DATES = pd.date_range("2026-01-05", "2026-01-16", freq="B")
+    _CLOSES = [float(100 + i) for i in range(10)]
+
+    def _ascending(self) -> pd.DataFrame:
+        return pd.DataFrame({"Close": self._CLOSES}, index=self._DATES)
+
+    def test_ascending_fast_path_returns_latest_close(self):
+        from evaluation_engine import _price_at_or_before
+        # Sat 2026-01-10 -> Fri 2026-01-09's close.
+        assert _price_at_or_before(self._ascending(), datetime(2026, 1, 10)) == 104.0
+
+    def test_unsorted_descending_path_returns_latest_close(self):
+        from evaluation_engine import _price_at_or_before
+        bars = self._ascending().iloc[::-1]
+        assert not bars.index.is_monotonic_increasing  # really the fallback
+        # The bug returned 100.0 (the oldest bar) here.
+        assert _price_at_or_before(bars, datetime(2026, 1, 10)) == 104.0
+
+    @pytest.mark.parametrize("seed", [0, 1, 2, 3, 4])
+    def test_shuffled_index_matches_ascending_for_every_target(self, seed):
+        from evaluation_engine import _price_at_or_before
+        asc = self._ascending()
+        shuffled = asc.sample(frac=1.0, random_state=seed)
+        if shuffled.index.is_monotonic_increasing:  # pragma: no cover
+            pytest.skip("permutation happened to be sorted")
+        for target in pd.date_range("2026-01-05", "2026-01-20", freq="D"):
+            expected = _price_at_or_before(asc, target.to_pydatetime())
+            got = _price_at_or_before(shuffled, target.to_pydatetime())
+            assert got == expected, f"seed={seed} target={target.date()}"
+
+    def test_intraday_target_on_a_bar_date_includes_that_bar(self):
+        from evaluation_engine import _price_at_or_before
+        # The target is normalized to midnight, so 15:30 on Wed 01-07 still
+        # includes 01-07's bar on both paths.
+        target = datetime(2026, 1, 7, 15, 30)
+        assert _price_at_or_before(self._ascending(), target) == 102.0
+        assert _price_at_or_before(self._ascending().iloc[::-1], target) == 102.0
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_target_before_first_bar_is_nan_not_zero(self, reverse):
+        from evaluation_engine import _price_at_or_before
+        bars = self._ascending()
+        if reverse:
+            bars = bars.iloc[::-1]
+        # CONSTRAINT #4: no bar at/before the target is NaN, never 0.0.
+        assert math.isnan(_price_at_or_before(bars, datetime(2026, 1, 2)))
+
+    @pytest.mark.parametrize("bars", [None, pd.DataFrame()])
+    def test_empty_or_missing_bars_is_nan(self, bars):
+        from evaluation_engine import _price_at_or_before
+        assert math.isnan(_price_at_or_before(bars, datetime(2026, 1, 10)))
