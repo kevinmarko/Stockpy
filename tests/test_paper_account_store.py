@@ -1389,3 +1389,17 @@ def test_bridge_records_net_of_cost_exit_price(monkeypatch):
     assert row["exit_price"] == pytest.approx(99.8871, abs=1e-9)
     assert (row["exit_price"] - row["entry_price"]) * row["shares"] == pytest.approx(-11.29, abs=1e-9)
     assert "fill 100" in row["notes"]
+
+
+def test_entry_snapshot_client_order_id_index_exists_after_write_init(tmp_path):
+    from sqlalchemy import inspect
+
+    s = PaperAccountStore(db_url=f"sqlite:///{tmp_path / 'idx.db'}")
+    names = {i["name"] for i in inspect(s.engine).get_indexes("paper_entry_snapshots")}
+    assert "ix_paper_entry_snapshots_client_order_id" in names
+    # Also added to a table that predates the index.
+    with s.engine.begin() as conn:
+        conn.exec_driver_sql("DROP INDEX ix_paper_entry_snapshots_client_order_id")
+    s2 = PaperAccountStore(db_url=f"sqlite:///{tmp_path / 'idx.db'}")
+    names = {i["name"] for i in inspect(s2.engine).get_indexes("paper_entry_snapshots")}
+    assert "ix_paper_entry_snapshots_client_order_id" in names

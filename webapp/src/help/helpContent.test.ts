@@ -130,3 +130,42 @@ describe("Data auto-refresh glossary entries", () => {
     }
   });
 });
+
+describe("Extended-hours paper help (live thresholds, never literals)", () => {
+  const T = {
+    ...LIVE,
+    paper_ext_max_spread_bps: 35,
+    paper_ext_limit_buffer_bps: 12,
+    paper_ext_max_quote_age_seconds: 90,
+    fmp_paper_starting_cash: 1_000_000,
+    forward_test_sleeve_cash: 50_000,
+    module_sleeve_cash: 40_000,
+    rule_arm_sleeve_cash: 30_000,
+  };
+  it("extended-hours fills quote the live spread, buffer and quote age", () => {
+    const def = glossaryDef("extended-hours fills", T) ?? "";
+    expect(def).toContain("35.0 bps");
+    expect(def).toContain("12.0 bps");
+    expect(def).toContain("90 seconds");
+    expect(def).toContain("Kelly");
+  });
+  it("degrades to '—' when thresholds are null", () => {
+    const def = glossaryDef("extended-hours fills", null) ?? "";
+    expect(def).toContain("— bps");
+    expect(def).toContain("— seconds");
+    expect(def).not.toMatch(/\b(35|12|90)\b/);
+  });
+  it("paper account size reads starting cash and sleeve budgets from thresholds", () => {
+    const def = glossaryDef("paper account size", T) ?? "";
+    expect(def).toContain("$1,000,000.00");
+    expect(def).toContain("$50,000.00");
+    expect(def).toContain("$40,000.00");
+    expect(def).toContain("$30,000.00");
+    expect(glossaryDef("paper account size", null)).not.toMatch(/\$/);
+  });
+  it("paper sessions and the S3 re-base are static prose with no S3 cutoff time", () => {
+    expect(glossaryDef("paper sessions")).toContain("regular-hours only");
+    expect(glossaryDef("s3 re-base")).toContain("Voided (pre-re-base arm)");
+    expect(TAB_HELP["rule-tests"]).toBeDefined();
+  });
+});

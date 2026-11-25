@@ -180,4 +180,89 @@ describe("RuleTests", () => {
     renderAt();
     expect(await screen.findByText(/boom/)).toBeInTheDocument();
   });
+
+  describe("S3 re-base", () => {
+    const base = MOCK_RULE_STUDY_DETAIL.s3_entry_rules;
+    const REBASED = "2026-11-25T15:30:00+00:00";
+
+    it("shows the banner with the excluded count when the payload carries rebased_at", async () => {
+      vi.spyOn(api, "getRuleStudyDetail").mockResolvedValue({
+        ...base,
+        rebased_at: REBASED,
+        starts_at: REBASED,
+        excluded_before_start: 7,
+      });
+      renderAt("/strategies/rule-tests?study=s3_entry_rules");
+      const banner = await screen.findByTestId("rule-tests-rebase-s3_entry_rules");
+      expect(banner).toHaveTextContent("Re-based");
+      expect(banner).toHaveTextContent("Arm A is now the no-caps control");
+      expect(banner).toHaveTextContent("excluded from the read");
+      expect(screen.getByTestId("rule-tests-rebase-excluded-s3_entry_rules")).toHaveTextContent("7 excluded (pre-re-base)");
+    });
+
+    it("says the excluded count is unavailable when it is null, never 0", async () => {
+      vi.spyOn(api, "getRuleStudyDetail").mockResolvedValue({
+        ...base,
+        rebased_at: REBASED,
+        starts_at: REBASED,
+        excluded_before_start: null,
+      });
+      renderAt("/strategies/rule-tests?study=s3_entry_rules");
+      const el = await screen.findByTestId("rule-tests-rebase-excluded-s3_entry_rules");
+      expect(el).toHaveTextContent("excluded count unavailable");
+      expect(el).not.toHaveTextContent(/\b0 excluded/);
+    });
+
+    it("has no banner without rebased_at", async () => {
+      vi.spyOn(api, "getRuleStudyDetail").mockResolvedValue({ ...base, rebased_at: null, starts_at: null });
+      renderAt("/strategies/rule-tests?study=s3_entry_rules");
+      await screen.findByTestId("rule-tests-pane-s3_entry_rules");
+      await waitFor(() => expect(screen.queryByTestId("rule-tests-rebase-s3_entry_rules")).not.toBeInTheDocument());
+    });
+
+    it("reads loading, not unavailable, while the detail is in flight (list already carries rebased_at)", async () => {
+      vi.spyOn(api, "getRuleStudyDetail").mockReturnValue(new Promise<RuleStudyDetailResponse>(() => {}));
+      renderAt("/strategies/rule-tests?study=s3_entry_rules");
+      const el = await screen.findByTestId("rule-tests-rebase-excluded-s3_entry_rules");
+      expect(el).toHaveTextContent("loading…");
+      expect(el).not.toHaveTextContent("unavailable");
+      // Fallback banner from the list copy, with generic wording (the control is not known yet).
+      expect(screen.getByTestId("rule-tests-rebase-s3_entry_rules")).toHaveTextContent("The study was re-based");
+    });
+
+    it("a non-entry study gets the generic re-base copy, not the S3 control wording", async () => {
+      const s2 = MOCK_RULE_STUDY_DETAIL.s2_atr_stop;
+      vi.spyOn(api, "getRuleStudyDetail").mockResolvedValue({ ...s2, rebased_at: REBASED, starts_at: REBASED, excluded_before_start: 3 });
+      renderAt("/strategies/rule-tests?study=s2_atr_stop");
+      const banner = await screen.findByTestId("rule-tests-rebase-s2_atr_stop");
+      expect(banner).toHaveTextContent("The study was re-based");
+      expect(banner).toHaveTextContent("excluded from the read");
+      expect(banner).not.toHaveTextContent("no-caps control");
+    });
+
+    it("labels voided_rebase and voided_pre_fix_seed close reasons, raw code on hover", async () => {
+      vi.spyOn(api, "getRuleStudyDetail").mockResolvedValue({
+        ...base,
+        read_state: "frozen",
+        per_arm_outcomes_visible: true,
+        withheld_reason: null,
+        arms: base.arms.length ? base.arms : [],
+        entries: [
+          {
+            symbol: "ZZZ",
+            entry_ts: "2026-11-24T15:07:00+00:00",
+            arms_with_leg: ["A", "B"],
+            counts: { open: 0, closed: 2, row_lost: 0 },
+            per_arm: {
+              A: { status: "closed", close_reason: "voided_rebase" },
+              B: { status: "closed", close_reason: "voided_pre_fix_seed" },
+            },
+          },
+        ],
+      });
+      renderAt("/strategies/rule-tests?study=s3_entry_rules&tab=entries");
+      expect(await screen.findByText("(Voided (pre-re-base arm))")).toHaveAttribute("title", "voided_rebase");
+      expect(screen.getByText("(Voided (pre-fix seed))")).toBeInTheDocument();
+    });
+  });
 });

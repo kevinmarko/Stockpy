@@ -189,7 +189,31 @@ def _position_rows(store: Any, now: datetime) -> Tuple[List[Dict[str, Any]], Opt
             "holding_days": hold,
         })
     rows.sort(key=lambda r: (OWNER_ORDER.index(r["owner_kind"]), -abs(r["market_value"] or 0.0), r["symbol"]))
+    _enrich(rows, store, "enrich_positions")
     return rows, equity, cash
+
+
+_SESSION_FIELDS = {
+    "enrich_positions": ("entry_session", "entry_session_source", "entry_ext_quote"),
+    "enrich_orders": ("session", "session_source", "ext_quote"),
+    "enrich_closed_trades": ("entry_session", "entry_session_source", "entry_ext_quote",
+                             "exit_session", "exit_session_source", "exit_ext_quote"),
+}
+
+
+def _enrich(rows: List[Dict[str, Any]], store: Any, fn_name: str) -> None:
+    """Add the extended-hours session fields (pilots.paper_sessions) in place.
+    Never raises: on failure the fields are None and ``session_error`` says why."""
+    try:
+        from pilots import paper_sessions
+
+        getattr(paper_sessions, fn_name)(rows, store)
+    except Exception as exc:  # noqa: BLE001 -- session unknown, never guessed
+        logger.warning("paper portfolio: %s failed: %s", fn_name, exc)
+        for r in rows:
+            for f in _SESSION_FIELDS[fn_name]:
+                r[f] = None
+            r["session_error"] = f"session lookup failed: {_err(exc)}"
 
 
 def _exposure(rows: List[Dict[str, Any]]) -> Tuple[float, float]:
@@ -587,11 +611,13 @@ def compute_position_detail(symbol: str, *, store: Any = None, now: Optional[dat
         try:
             orders = [o for o in store.get_full_orders(limit=_ORDERS_SCAN_LIMIT)
                       if str(o.get("symbol", "")).upper() == sym][:DETAIL_ORDERS_LIMIT]
+            _enrich(orders, store, "enrich_orders")
         except Exception as exc:  # noqa: BLE001
             orders = []
             errors.append(f"orders unreadable: {_err(exc)}")
         try:
             closed = store.get_full_closed_trades(symbol=sym, limit=DETAIL_CLOSED_LIMIT)
+            _enrich(closed, store, "enrich_closed_trades")  # reads exit_context_json before it is dropped
             closed = [{k: v for k, v in t.items() if k != "exit_context_json"} for t in closed]
         except Exception as exc:  # noqa: BLE001
             closed = []

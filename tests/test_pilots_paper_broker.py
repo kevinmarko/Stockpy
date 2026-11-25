@@ -33,11 +33,15 @@ def test_get_positions(mock_store):
     # Regression: strategy_id/pilot_id/experiment_arm were previously dropped
     # even though PositionSnapshot already carries them (see docs bullet on
     # this fix in CLAUDE.md).
-    assert result == [{
+    base = {
         "symbol": "AAPL", "qty": 10, "avg_cost": 100.0, "current_price": 150.0,
         "market_value": 1500.0, "unrealized_pl": 500.0, "unrealized_pl_pct": 0.5,
         "strategy_id": "strategy_A", "pilot_id": "pilot-1", "experiment_arm": "control",
-    }]
+    }
+    assert len(result) == 1 and {k: result[0][k] for k in base} == base
+    # A MagicMock store's engine has no snapshot rows: the session is unknown.
+    assert result[0]["entry_session"] is None and result[0]["entry_ext_quote"] is None
+    assert "session_error" in result[0]
 
 @patch("pilots.paper_broker.PaperAccountStore")
 def test_get_orders(mock_store):
@@ -48,7 +52,10 @@ def test_get_orders(mock_store):
 
     mock_store.assert_called_with(readonly=True)
     mock_instance.get_full_orders.assert_called_with(status="FILLED", limit=10)
-    assert result == [{"order_id": "123"}]
+    assert len(result) == 1 and result[0]["order_id"] == "123"
+    # No order_kind and no timestamp: the session is unknown, never "regular".
+    assert result[0]["session"] is None and result[0]["session_source"] is None
+    assert result[0]["ext_quote"] is None and "session_error" in result[0]
 
 @patch("pilots.paper_broker.PaperAccountStore")
 def test_get_closed_trades(mock_store):
@@ -59,7 +66,8 @@ def test_get_closed_trades(mock_store):
 
     mock_store.assert_called_with(readonly=True)
     mock_instance.get_full_closed_trades.assert_called_with(symbol="AAPL", limit=10)
-    assert result == [{"trade_id": 1, "symbol": "AAPL"}]
+    assert len(result) == 1 and result[0]["trade_id"] == 1 and result[0]["symbol"] == "AAPL"
+    assert result[0]["exit_session"] is None and result[0]["entry_session"] is None
 
 
 # ---------------------------------------------------------------------------

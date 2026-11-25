@@ -170,14 +170,56 @@ def _read_state(study_id: str) -> Optional[str]:
     return None
 
 
+def _legs_from_start(df: Any, study: Any) -> Any:
+    """The study's legs without those entered before its start instant: the
+    registry's ``rule_study_read.legs_from_start`` when this checkout has it,
+    else the same predicate (an unparseable entry time is kept)."""
+    try:
+        from execution import rule_study_read as _rsr  # noqa: PLC0415
+
+        fn = getattr(_rsr, "legs_from_start", None)
+    except Exception:  # noqa: BLE001 -- the fallback below is the same predicate
+        fn = None
+    if callable(fn):
+        return fn(df, study)
+    from pilots.rule_studies import study_start  # noqa: PLC0415
+
+    # Same predicate as the registry's legs_from_start: filter ONLY a re-based
+    # study, cutting at the re-base instant (never 00:00 ET of start_date).
+    rebased, _starts = study_start(study)
+    if rebased is None or df is None or len(df) == 0 or "source_entry_ts" not in df.columns:
+        return df
+    import pandas as pd  # noqa: PLC0415
+
+    ts = pd.to_datetime(df["source_entry_ts"], utc=True, errors="coerce")
+    before = ts.notna() & (ts < pd.Timestamp(rebased))  # unparseable timestamps are kept
+    if "study_id" in df.columns:
+        before = before & (df["study_id"] == study.study_id)
+    return df[~before] if bool(before.any()) else df
+
+
 def _entries(study: Any, frozen: bool) -> Dict[str, Any]:
-    """Group the study's legs by (symbol, source_entry_ts)."""
+    """Group the study's legs by (symbol, source_entry_ts), after dropping the
+    legs entered before the study's start instant (a re-base): those ran the
+    earlier arm definitions and never show under the current arm letters.
+    ``excluded_before_start`` counts the dropped LEGS (shadow-ledger rows)."""
     try:
         from data.rule_shadow_store import RuleShadowStore  # noqa: PLC0415
 
         df = RuleShadowStore(readonly=True).read_frame(study_id=study.study_id, strict=True)
     except Exception as exc:  # noqa: BLE001 -- reported, never an empty ledger
-        return {"entries": None, "entries_error": f"shadow legs unreadable: {type(exc).__name__}: {exc}"}
+        return {"entries": None, "entries_error": f"shadow legs unreadable: {type(exc).__name__}: {exc}",
+                "excluded_before_start": None}
+    excluded: Optional[int]
+    try:
+        kept = _legs_from_start(df, study)
+        excluded = int(len(df) - len(kept))
+        df = kept
+    except Exception as exc:  # noqa: BLE001 -- never show unfiltered legs under new arm letters
+        logger.warning("rule_study_lab: start filter failed", exc_info=True)
+        return {"entries": None,
+                "entries_error": f"study start filter failed: {type(exc).__name__}: {exc}",
+                "excluded_before_start": None}
     arms = sorted(dict(study.arms))
     groups: Dict[tuple, Dict[str, Any]] = {}
     for rec in df.to_dict("records") if len(df) else []:
@@ -200,7 +242,7 @@ def _entries(study: Any, frozen: bool) -> Dict[str, Any]:
     rows = sorted(groups.values(), key=lambda g: (g["entry_ts"] or "", g["symbol"]))
     for g in rows:
         g["arms_with_leg"] = [a for a in arms if a in g["arms_with_leg"]]
-    return {"entries": rows, "entries_error": None}
+    return {"entries": rows, "entries_error": None, "excluded_before_start": excluded}
 
 
 def compute_study_detail(study_id: str) -> Dict[str, Any]:
@@ -219,6 +261,9 @@ def compute_study_detail(study_id: str) -> Dict[str, Any]:
         "amendments": None,
         "amendments_error": None,
         "doc_path": None,
+        "rebased_at": None,
+        "starts_at": None,
+        "excluded_before_start": None,
     }
     try:
         from execution import rule_studies as _registry  # noqa: PLC0415
@@ -231,6 +276,12 @@ def compute_study_detail(study_id: str) -> Dict[str, Any]:
         payload["error"] = UNKNOWN_STUDY
         return payload
     payload["doc_path"] = study.doc_path
+    try:
+        from pilots.rule_studies import _start_fields  # noqa: PLC0415
+
+        payload.update(_start_fields(study))
+    except Exception:  # noqa: BLE001 -- null = unknown, never a guessed instant
+        logger.warning("rule_study_lab: study start unavailable", exc_info=True)
     try:
         payload["arms"] = _arm_rows(study)
     except Exception as exc:  # noqa: BLE001

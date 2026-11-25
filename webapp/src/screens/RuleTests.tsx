@@ -17,6 +17,7 @@ import { fmtDate, fmtDateTime } from "../format";
 import { theme } from "../theme";
 import { Modal } from "../components/Modal";
 import { Toggle } from "../components/Toggle";
+import { TabGuide } from "../components/TabGuide";
 import { EntryDecisionPanel } from "../components/EntryDecisionPanel";
 import {
   CONTROLS_LINK,
@@ -160,6 +161,8 @@ export function RuleTests() {
           never which arm is ahead: the studies were registered that way so nobody acts on noise.
         </p>
       </header>
+
+      <TabGuide tabKey="rule-tests" />
 
       {studies.loading && !studies.data && <Loading lines={4} />}
       {!studies.loading && studies.error && (
@@ -329,6 +332,53 @@ function S1Pane() {
 // Study pane (S2, S3)
 // ---------------------------------------------------------------------------
 
+/** Close-reason codes shown as words; an unknown code is shown as-is, never guessed. */
+const CLOSE_REASON_LABELS: Record<string, string> = {
+  voided_rebase: "Voided (pre-re-base arm)",
+  voided_pre_fix_seed: "Voided (pre-fix seed)",
+};
+export function closeReasonLabel(code: string): string {
+  return CLOSE_REASON_LABELS[code] ?? code;
+}
+
+/**
+ * What the re-base did to the control, derived from the arm definitions only (never per-arm outcomes).
+ * Null when the defs are not loaded or the study is not an entry study.
+ */
+function controlDescription(study: RuleStudy, detail: RuleStudyDetailResponse | null): string | null {
+  if (study.kind !== "entry" || detail == null) return null;
+  const control = detail.arms.find((a) => a.is_control);
+  if (!control) return null;
+  const r = control.entry_rules;
+  const noCaps = r != null && r.max_new_entries_per_day == null && r.max_positions_per_sector == null && r.max_runup_20d == null;
+  if (noCaps) return `Arm ${control.arm} is now the no-caps control; each other arm changes one rule (see the arm table).`;
+  return `Arm ${control.arm} is the control; each other arm changes one rule (see the arm table).`;
+}
+
+/**
+ * Banner for a re-based study (S3 amendment 8). Once the detail payload has loaded it is
+ * authoritative (an explicit null `rebased_at` = not re-based); the list's `preregistered`
+ * copy is only a fallback while the detail is still loading.
+ */
+function RebaseBanner({ study: s, detail, loading }: { study: RuleStudy; detail: RuleStudyDetailResponse | null; loading: boolean }) {
+  const rebasedAt = detail ? (detail.rebased_at ?? null) : (s.preregistered?.rebased_at ?? null);
+  if (!rebasedAt) return null;
+  const startsAt = detail ? (detail.starts_at ?? rebasedAt) : (s.preregistered?.starts_at ?? rebasedAt);
+  const excluded = detail?.excluded_before_start;
+  const control = controlDescription(s, detail);
+  return (
+    <Notice variant="info" data-testid={`rule-tests-rebase-${s.study_id}`}>
+      Re-based {fmtDateTime(rebasedAt)}.{" "}
+      {control ?? "The study was re-based."} Legs entered before {fmtDateTime(startsAt)} ran under the old definitions and are excluded from the read.{" "}
+      <span data-testid={`rule-tests-rebase-excluded-${s.study_id}`}>
+        {detail == null
+          ? loading ? "loading…" : "excluded count unavailable"
+          : excluded == null ? "excluded count unavailable" : `${excluded} excluded (pre-re-base)`}
+      </span>
+    </Notice>
+  );
+}
+
 function StudyPane({ study: s, tab, onTab }: { study: RuleStudy; tab: TabId; onTab: (t: TabId) => void }) {
   const detail = useApi<RuleStudyDetailResponse>(() => api.getRuleStudyDetail(s.study_id), [s.study_id]);
   const d = detail.currentData;
@@ -347,6 +397,8 @@ function StudyPane({ study: s, tab, onTab }: { study: RuleStudy; tab: TabId; onT
         {" · "}
         <span style={MONO}>{s.doc_path}</span>
       </div>
+
+      <RebaseBanner study={s} detail={d ?? null} loading={detail.loading} />
 
       <div role="tablist" aria-label={`${shortName(s)} views`} style={{ display: "flex", gap: 4, flexWrap: "wrap", borderBottom: `1px solid ${theme.border}` }}>
         {TABS.map((t) => (
@@ -560,7 +612,7 @@ function ArmTable({ study: s, detail }: { study: ReadableStudy; detail: RuleStud
                 </td>
                 <td style={{ color: theme.textSecondary }}>
                   {isEntry
-                    ? (isControl ? "live entry rules" : def?.differs_by ?? "see Arms tab")
+                    ? (def?.differs_by ?? (isControl ? (p.rebased_at ? "no-caps control" : "live entry rules") : "see Arms tab"))
                     : `${p.arms[arm]}× ATR stop`}
                 </td>
                 <td className="num">{cell(legs?.open)}</td>
@@ -700,7 +752,7 @@ function EntriesTab({ detail }: { detail: RuleStudyDetailResponse }) {
                     return (
                       <td key={a}>
                         {leg == null ? "—" : leg.status}
-                        {leg?.close_reason ? <span style={{ color: theme.textMuted }}> ({leg.close_reason})</span> : null}
+                        {leg?.close_reason ? <span style={{ color: theme.textMuted }} title={leg.close_reason}> ({closeReasonLabel(leg.close_reason)})</span> : null}
                       </td>
                     );
                   })

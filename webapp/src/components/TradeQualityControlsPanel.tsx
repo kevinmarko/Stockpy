@@ -21,15 +21,20 @@ import { theme } from "../theme";
  * back on at its shipped default, through the same typed confirmation and the
  * same `PUT /settings/feature-flags` the Feature Flags screen uses.
  *
- * The "Turn on" values are the shipped Settings defaults (settings.py); a
- * test pins that they match. Any other value is set in Feature Flags.
+ * The three entry caps (daily, sector, run-up) ship OFF since 2026-11-25
+ * (operator: "no caps"; S3 amendment 8). Their "Turn on" value is the value
+ * S3's arm measures for that cap (G daily 3, B sector 2, C run-up 0.10), not a
+ * shipped default. Every other "Turn on" value is the shipped Settings default
+ * (settings.py). tests/test_pilots_api_feature_flags_kinds.py pins both. Any
+ * other value is set in Feature Flags.
  */
 
 interface ControlDef {
   key: string;
   label: string;
   summary: string;
-  /** Value offered by "Turn on" (the shipped default). `null` = none. */
+  /** Value offered by "Turn on": the shipped default, or for the three entry
+   *  caps (shipped off) the value S3's arm measures. `null` = none. */
   proposed: number | boolean | null;
   format: (v: number) => string;
   /** Read only while another control is on (the stop's re-entry cooldown). */
@@ -242,8 +247,9 @@ export function TradeQualityControlsPanel() {
           )}
         </div>
         <div style={{ color: theme.textMuted, fontSize: 12, marginTop: 4 }}>
-          All six ship on by default. &quot;Turn on&quot; restores the shipped default; set any
-          other value in Feature Flags.
+          The daily, sector and run-up caps ship off (no caps); &quot;Turn on&quot; offers the
+          value the S3 rule study measures for that cap. The others ship on, and &quot;Turn on&quot;
+          restores the shipped default. Set any other value in Feature Flags.
         </div>
       </div>
 

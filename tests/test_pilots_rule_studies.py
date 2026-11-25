@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime, timezone
 
 import pandas as pd
 import pytest
@@ -45,6 +45,12 @@ def _one(tmp_path, today=TODAY):
     assert out["error"] is None and len(out["studies"]) == 1
     json.dumps(out, allow_nan=False)  # strict JSON: no NaN/inf anywhere
     return out["studies"][0]
+
+
+def _ident(study=None):
+    """The identity fields a CLI-frozen report embeds (start_date, arms)."""
+    study = study or SMALL
+    return {"start_date": study.start_date.isoformat(), "arms": dict(study.arms)}
 
 
 def _write_frozen(tmp_path, text):
@@ -106,7 +112,7 @@ def test_frozen_read_is_returned_verbatim_with_nan_nulled(monkeypatch, tmp_path)
     legs = _cohort(SMALL, 24)
     _feed(monkeypatch, legs, _real(legs))
     _write_frozen(tmp_path, json.dumps({
-        "study_id": SMALL.study_id, "today_et": "2026-12-20", "recommended_arm": "B",
+        **_ident(), "study_id": SMALL.study_id, "today_et": "2026-12-20", "recommended_arm": "B",
         "results": {"B": {"verdict": "ADOPT", "mean_d": 0.01, "lower_bound": float("nan")}},
     }))
     s = _one(tmp_path)
@@ -119,7 +125,7 @@ def test_frozen_read_is_returned_verbatim_with_nan_nulled(monkeypatch, tmp_path)
 
 def test_frozen_wins_even_when_data_is_unavailable(monkeypatch, tmp_path):
     _feed(monkeypatch, pd.DataFrame(), None)
-    _write_frozen(tmp_path, json.dumps({"study_id": SMALL.study_id, "today_et": "2026-12-20",
+    _write_frozen(tmp_path, json.dumps({**_ident(), "study_id": SMALL.study_id, "today_et": "2026-12-20",
                                         "results": {"B": {"verdict": "KEEP"}}}))
     assert _one(tmp_path)["read_state"] == "frozen"
 
@@ -134,7 +140,7 @@ def test_a_frozen_file_that_is_not_this_studys_read_is_unreadable(monkeypatch, t
     legs = _cohort(SMALL, 24)
     _feed(monkeypatch, legs, _real(legs))
     if body.get("study_id") == "__SELF__":
-        body = dict(body, study_id=SMALL.study_id)
+        body = dict(body, study_id=SMALL.study_id, **_ident())
     _write_frozen(tmp_path, json.dumps(body))
     s = _one(tmp_path)
     assert s["read_state"] == "frozen_unreadable" and s["frozen_read"] is None
@@ -383,7 +389,7 @@ def test_frozen_entry_study_skips_the_decision_log_read(monkeypatch, tmp_path):
     monkeypatch.setattr(rsr, "_load_entry_decisions", no_read)
     p = tmp_path / "rule_studies" / f"{_S3.study_id}_read.json"
     p.parent.mkdir(parents=True)
-    p.write_text(json.dumps({"study_id": _S3.study_id, "today_et": "2026-11-27",
+    p.write_text(json.dumps({**_ident(_S3), "study_id": _S3.study_id, "today_et": "2026-11-27",
                              "results": {"B": {"verdict": "KEEP"}}}))
     s = _one(tmp_path, today=date(2026, 11, 27))
     assert s["read_state"] == "frozen"
@@ -412,3 +418,96 @@ def test_concurrent_misses_compute_once(monkeypatch, tmp_path):
     for t in threads:
         t.join(5)
     assert len(calls) == 1
+
+
+# -- re-base (S3 amendment 8) -------------------------------------------------------
+
+def test_preregistered_carries_start_fields_without_rebase(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 5)
+    _feed(monkeypatch, legs, _real(legs))
+    pre = _one(tmp_path)["preregistered"]
+    rebased, starts = prs.study_start(SMALL)
+    assert pre["starts_at"] == starts.isoformat()
+    assert pre["rebased_at"] == (rebased.isoformat() if rebased else None)
+    # 00:00 ET of start_date when the study was never re-based.
+    if rebased is None:
+        from zoneinfo import ZoneInfo
+        assert starts.astimezone(ZoneInfo("America/New_York")).date() == SMALL.start_date
+        assert starts.astimezone(ZoneInfo("America/New_York")).hour == 0
+
+
+def test_preregistered_uses_the_registry_start_helpers(monkeypatch, tmp_path):
+    cut = datetime(2026, 11, 25, 19, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(rs, "study_starts_at", lambda study: cut, raising=False)
+    monkeypatch.setattr(rs, "study_rebased_at", lambda study: cut, raising=False)
+    legs = _cohort(SMALL, 5)
+    _feed(monkeypatch, legs, _real(legs))
+    pre = _one(tmp_path)["preregistered"]
+    assert pre["rebased_at"] == pre["starts_at"] == cut.isoformat()
+
+
+def _frozen_with(tmp_path, **override):
+    body = {**_ident(), "study_id": SMALL.study_id, "today_et": "2026-12-20",
+            "results": {"B": {"verdict": "ADOPT"}}}
+    body.update(override)
+    return _write_frozen(tmp_path, json.dumps(body))
+
+
+def test_frozen_read_with_matching_content_is_accepted(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 24)
+    _feed(monkeypatch, legs, _real(legs))
+    # JSON round-trip floats vs registry values compare numerically
+    _frozen_with(tmp_path, arms={k: float(v) for k, v in SMALL.arms.items()})
+    assert _one(tmp_path)["read_state"] == "frozen"
+
+
+def test_frozen_read_with_a_different_start_date_is_unreadable(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 24)
+    _feed(monkeypatch, legs, _real(legs))
+    _frozen_with(tmp_path, start_date="2020-01-01")
+    s = _one(tmp_path)
+    assert s["read_state"] == "frozen_unreadable" and s["frozen_read"] is None
+    assert "start_date" in s["read_state_detail"]
+
+
+def test_frozen_read_with_different_arms_is_unreadable(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 24)
+    _feed(monkeypatch, legs, _real(legs))
+    _frozen_with(tmp_path, arms={"A": 2.5, "B": 2.0, "C": 9.9})
+    s = _one(tmp_path)
+    assert s["read_state"] == "frozen_unreadable" and s["frozen_read"] is None
+    assert "arms" in s["read_state_detail"]
+
+
+def test_frozen_read_missing_identity_fields_rule(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 24)
+    _feed(monkeypatch, legs, _real(legs))
+    _write_frozen(tmp_path, json.dumps({"study_id": SMALL.study_id, "today_et": "2026-12-20",
+                                        "results": {"B": {"verdict": "ADOPT"}}}))
+    # never re-based: arms cannot have changed, a legacy file without the keys reads
+    assert _one(tmp_path)["read_state"] == "frozen"
+    # re-based: a file that cannot prove its definitions fails closed
+    prs.clear_cache()
+    cut = datetime(2026, 11, 25, 19, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(rs, "study_rebased_at", lambda study: cut, raising=False)
+    monkeypatch.setattr(rs, "study_starts_at", lambda study: cut, raising=False)
+    assert _one(tmp_path)["read_state"] == "frozen_unreadable"
+
+
+def test_frozen_read_mtime_is_irrelevant(monkeypatch, tmp_path):
+    """An old-arm read stays unreadable however fresh its mtime (copy/restore/touch),
+    and a matching read stays frozen however old its mtime."""
+    import os
+    import time
+
+    legs = _cohort(SMALL, 24)
+    _feed(monkeypatch, legs, _real(legs))
+    p = _frozen_with(tmp_path, arms={"A": 1.0, "B": 2.0, "C": 3.0})
+    now = time.time()
+    os.utime(p, (now + 86400, now + 86400))  # touched into the future
+    assert _one(tmp_path)["read_state"] == "frozen_unreadable"
+    prs.clear_cache()
+    p.write_text(json.dumps({**_ident(), "study_id": SMALL.study_id, "today_et": "2026-12-20",
+                             "results": {"B": {"verdict": "ADOPT"}}}))
+    os.utime(p, (1, 1))  # epoch-old
+    assert _one(tmp_path)["read_state"] == "frozen"

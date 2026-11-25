@@ -22,19 +22,27 @@ export const EXT_REASON_LABELS: Record<string, string> = {
   ext_clock_failed: "Session clock unavailable",
   ext_multi_leg: "Multi-leg orders are not allowed in extended hours",
   ext_insufficient_funds: "Insufficient paper cash",
+  ext_session_ended: "Extended session ended before the order",
+  ext_unpriced: "No extended-hours price for the shadow leg",
+  ext_quote_outage: "Live extended-hours quote outage (S3)",
 };
+
+/** Strips a "reason=" group prefix and a "live:" (S3 live-loop) prefix. */
+function bareCode(code: string): string {
+  let bare = code.startsWith("reason=") ? code.slice("reason=".length) : code;
+  if (bare.startsWith("live:")) bare = bare.slice("live:".length);
+  return bare;
+}
 
 /** "ext_spread_too_wide" -> "Bid/ask spread too wide"; also accepts "reason=ext_..." group names. */
 export function describeExtReason(code: string | null | undefined): string {
   if (!code) return "—";
-  const bare = code.startsWith("reason=") ? code.slice("reason=".length) : code;
-  return EXT_REASON_LABELS[bare] ?? code;
+  return EXT_REASON_LABELS[bareCode(code)] ?? code;
 }
 
 export function isExtReason(code: string | null | undefined): boolean {
   if (!code) return false;
-  const bare = code.startsWith("reason=") ? code.slice("reason=".length) : code;
-  return bare.startsWith("ext_");
+  return bareCode(code).startsWith("ext_");
 }
 
 /** Display label for a paper session. null = not recorded: "unknown", never "Regular". */

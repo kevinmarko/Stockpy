@@ -281,3 +281,107 @@ def test_rollback_unexpected_failure_is_failed_not_500(monkeypatch):
     monkeypatch.setattr(promo, "rollback", boom)
     r = _post({"dry_run": False})
     assert r.status_code == 200 and r.json()["status"] == "failed" and r.json()["applies"] is None
+
+
+# -- re-base (S3 amendment 8): legs before the study's start instant -------------------
+
+def test_detail_drops_legs_before_start_even_after_frozen(monkeypatch):
+    """Legs entered before ``starts_at`` ran the earlier arm definitions: they
+    never show under the current arm letters, not even per-arm after the read."""
+    _seed_s2_entry()  # entered 2026-11-24 15:00 UTC, arm B closed by stop_atr
+    later = datetime(2026, 11, 24, 17, 0, tzinfo=timezone.utc)
+    store = rss.RuleShadowStore()
+    assert store.open_legs([{"study_id": "s2_atr_stop", "arm": "A", "symbol": "MSFT",
+                             "source_entry_ts": later, "source_entry_price": 50.0,
+                             "atr_multiple": 2.5}], opened_at=later) == 1
+    cutoff = datetime(2026, 11, 24, 16, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(rs, "study_starts_at", lambda study: cutoff, raising=False)
+    monkeypatch.setattr(rs, "study_rebased_at", lambda study: cutoff, raising=False)
+    monkeypatch.setattr(lab, "_read_state", lambda sid: "frozen")
+    out = lab.compute_study_detail("s2_atr_stop")
+    assert out["starts_at"] == cutoff.isoformat() and out["rebased_at"] == cutoff.isoformat()
+    assert [e["symbol"] for e in out["entries"]] == ["MSFT"]
+    assert out["excluded_before_start"] == 3  # legs (shadow rows), not entries
+    assert "stop_atr" not in json.dumps(out, default=str)
+
+
+def test_detail_start_fields_without_rebase():
+    _seed_s2_entry()  # entered after the S2 start: nothing excluded
+    out = lab.compute_study_detail("s2_atr_stop")
+    study = next(s for s in rs.RULE_STUDIES if s.study_id == "s2_atr_stop")
+    from pilots.rule_studies import study_start
+
+    rebased, starts = study_start(study)
+    assert out["starts_at"] == starts.isoformat()
+    assert out["rebased_at"] == (rebased.isoformat() if rebased else None)
+    assert out["excluded_before_start"] == 0
+
+
+def test_detail_start_filter_failure_hides_entries(monkeypatch):
+    _seed_s2_entry()
+
+    def _boom(df, study):
+        raise RuntimeError("filter broke")
+
+    monkeypatch.setattr(lab, "_legs_from_start", _boom)
+    out = lab.compute_study_detail("s2_atr_stop")
+    assert out["entries"] is None and "filter broke" in out["entries_error"]
+    assert out["excluded_before_start"] is None
+
+
+# -- _legs_from_start fallback is the registry's predicate ------------------------------
+
+def _frame(*, with_study_id=True):
+    import pandas as pd
+
+    rows = [
+        {"study_id": "s2_atr_stop", "arm": "A", "source_entry_ts": "2026-11-24T10:00:00+00:00"},
+        {"study_id": "s2_atr_stop", "arm": "B", "source_entry_ts": "2026-11-24T18:00:00+00:00"},
+        {"study_id": "s2_atr_stop", "arm": "C", "source_entry_ts": "not-a-timestamp"},
+        {"study_id": "other_study", "arm": "A", "source_entry_ts": "2026-11-24T10:00:00+00:00"},
+    ]
+    df = pd.DataFrame(rows)
+    return df if with_study_id else df.drop(columns=["study_id"])
+
+
+def _s2():
+    return next(s for s in rs.RULE_STUDIES if s.study_id == "s2_atr_stop")
+
+
+def test_legs_from_start_fallback_non_rebased_study_loses_nothing(monkeypatch):
+    from execution import rule_study_read as rsr
+
+    monkeypatch.setattr(rsr, "legs_from_start", None, raising=False)  # force the fallback
+    monkeypatch.setattr(rs, "study_rebased_at", lambda study: None, raising=False)
+    # a late starts_at must NOT cut a study that was never re-based
+    monkeypatch.setattr(rs, "study_starts_at",
+                        lambda study: datetime(2030, 1, 1, tzinfo=timezone.utc), raising=False)
+    df = _frame()
+    assert len(lab._legs_from_start(df, _s2())) == len(df)
+
+
+def test_legs_from_start_fallback_rebased_drops_only_pre_cutoff_own_legs(monkeypatch):
+    from execution import rule_study_read as rsr
+
+    monkeypatch.setattr(rsr, "legs_from_start", None, raising=False)
+    cut = datetime(2026, 11, 24, 16, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(rs, "study_rebased_at", lambda study: cut, raising=False)
+    monkeypatch.setattr(rs, "study_starts_at", lambda study: cut, raising=False)
+    kept = lab._legs_from_start(_frame(), _s2())
+    # dropped: only s2's pre-cutoff leg; kept: post-cutoff, unparseable, other study's
+    assert sorted(zip(kept["study_id"], kept["arm"])) == [
+        ("other_study", "A"), ("s2_atr_stop", "B"), ("s2_atr_stop", "C")]
+    # without a study_id column the cut applies to every row
+    assert len(lab._legs_from_start(_frame(with_study_id=False), _s2())) == 2
+
+
+def test_detail_excluded_before_start_zero_when_not_rebased(monkeypatch):
+    from execution import rule_study_read as rsr
+
+    monkeypatch.setattr(rsr, "legs_from_start", None, raising=False)
+    monkeypatch.setattr(rs, "study_rebased_at", lambda study: None, raising=False)
+    monkeypatch.setattr(rs, "study_starts_at",
+                        lambda study: datetime(2030, 1, 1, tzinfo=timezone.utc), raising=False)
+    _seed_s2_entry()
+    out = lab.compute_study_detail("s2_atr_stop")
+    assert out["excluded_before_start"] == 0 and len(out["entries"]) == 1

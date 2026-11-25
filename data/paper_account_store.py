@@ -342,7 +342,7 @@ class PaperEntrySnapshot(Base):
     entry_price = Column(Float, nullable=False)
     side = Column(String(10), nullable=False)
     qty = Column(Float, nullable=False)
-    client_order_id = Column(String(100), nullable=True)
+    client_order_id = Column(String(100), nullable=True, index=True)
     provenance = Column(String(20), nullable=False, default="unknown")
     provenance_tag = Column(String(100), nullable=True)
     conviction = Column(Float, nullable=True)
@@ -408,6 +408,7 @@ class PaperAccountStore:
         else:
             self.engine = create_db_engine(db_url)
             Base.metadata.create_all(self.engine)
+            self._ensure_entry_snapshot_order_index()
         self.Session = sessionmaker(bind=self.engine)
 
         # transactions_store bridge (PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED,
@@ -431,6 +432,18 @@ class PaperAccountStore:
             self._ensure_account_exists()
             if getattr(settings, "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", False):
                 self._init_transactions_bridge(db_url)
+
+    def _ensure_entry_snapshot_order_index(self) -> None:
+        """Index ``paper_entry_snapshots.client_order_id`` on a pre-existing
+        table (``create_all`` only indexes tables it creates). Write mode only;
+        best-effort, a failure just leaves lookups unindexed."""
+        try:
+            with self.engine.begin() as conn:
+                conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_paper_entry_snapshots_client_order_id "
+                    "ON paper_entry_snapshots (client_order_id)"))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("paper_entry_snapshots client_order_id index not created: %s", exc)
 
     def _init_transactions_bridge(self, db_url: str) -> None:
         """Construct the companion TransactionsStore used by

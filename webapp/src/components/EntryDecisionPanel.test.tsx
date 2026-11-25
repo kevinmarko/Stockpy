@@ -129,4 +129,16 @@ describe("EntryDecisionPanel", () => {
       "Registered studies are still read on the full log"
     );
   });
+
+  it("shows ext_* skip reasons as readable labels with the raw code in the tooltip", async () => {
+    renderPanel({
+      ...MOCK_ENTRY_DECISIONS.withheld,
+      reason_counts: { ...MOCK_ENTRY_DECISIONS.withheld.reason_counts, ext_spread_too_wide: 4, some_unknown_code: 1 },
+    });
+    const row = await screen.findByTestId("entry-decision-reason-ext_spread_too_wide");
+    expect(row).toHaveTextContent("Bid/ask spread too wide");
+    expect(within(row).getByText("Bid/ask spread too wide")).toHaveAttribute("title", "ext_spread_too_wide");
+    // An unknown code is shown as-is, never guessed.
+    expect(screen.getByTestId("entry-decision-reason-some_unknown_code")).toHaveTextContent("some_unknown_code");
+  });
 });

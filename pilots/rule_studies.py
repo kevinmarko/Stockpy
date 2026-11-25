@@ -52,7 +52,7 @@ from typing import Any, Dict, Mapping, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["compute_rule_studies", "clear_cache", "CACHE_TTL_SECONDS", "READ_STATES"]
+__all__ = ["compute_rule_studies", "clear_cache", "study_start", "CACHE_TTL_SECONDS", "READ_STATES"]
 
 CACHE_TTL_SECONDS = 30.0
 
@@ -130,7 +130,45 @@ def _live_value(settings_obj: Any, name: str) -> Optional[float]:
         return None
 
 
+def study_start(study: Any) -> Tuple[Optional[datetime], datetime]:
+    """``(rebased_at, starts_at)`` (aware UTC) of a study, through the
+    registry's own ``execution.rule_studies.study_rebased_at`` /
+    ``study_starts_at`` (S3 amendment 8) when this checkout has them; before
+    that merge, never re-based and 00:00 ET of ``start_date``."""
+    rebased: Optional[datetime] = None
+    starts: Optional[datetime] = None
+    try:
+        from execution import rule_studies as rs
+
+        fn_rebased = getattr(rs, "study_rebased_at", None)
+        fn_starts = getattr(rs, "study_starts_at", None)
+        if callable(fn_rebased):
+            rebased = fn_rebased(study)
+        if callable(fn_starts):
+            starts = fn_starts(study)
+    except Exception:  # noqa: BLE001 -- the fallback below is the pre-merge definition
+        logger.warning("rule studies: study start helpers unavailable", exc_info=True)
+    if not isinstance(starts, datetime):
+        from zoneinfo import ZoneInfo
+
+        starts = datetime.combine(study.start_date, datetime.min.time(),
+                                  tzinfo=ZoneInfo("America/New_York")).astimezone(timezone.utc)
+    if not isinstance(rebased, datetime):
+        rebased = None
+    return rebased, starts
+
+
+def _start_fields(study: Any) -> Dict[str, Optional[str]]:
+    rebased, starts = study_start(study)
+    return {"rebased_at": rebased.isoformat() if rebased is not None else None,
+            "starts_at": starts.isoformat()}
+
+
 def _preregistered(study: Any) -> Dict[str, Any]:
+    return {**_preregistered_core(study), **_start_fields(study)}
+
+
+def _preregistered_core(study: Any) -> Dict[str, Any]:
     if _is_entry(study):
         return {
             "start_date": study.start_date.isoformat(),
@@ -297,6 +335,11 @@ def _study_card(study: Any, legs: Any, legs_error: Optional[str], real: Any,
                 raise ValueError(f"study_id {frozen.get('study_id')!r} != {study.study_id!r}")
             if not isinstance(frozen.get("results"), dict) or not frozen["results"]:
                 raise ValueError("no per-arm results in the frozen read")
+            # A read frozen under earlier arm definitions (a re-base) is never shown
+            # as this study's read. File mtime proves nothing (a copy, restore or
+            # touch rewrites it), so the check is on the frozen CONTENT: the report
+            # embeds the start_date and the arms it was computed under.
+            _check_frozen_matches_study(frozen, study)
         except Exception as exc:  # noqa: BLE001
             card["read_state"] = READ_FROZEN_UNREADABLE
             card["read_state_detail"] = f"frozen read unreadable ({path}: {type(exc).__name__}: {exc}); no results shown"
@@ -329,6 +372,49 @@ def _study_card(study: Any, legs: Any, legs_error: Optional[str], real: Any,
 
     card["read_state"] = READ_COLLECTING
     return card
+
+
+
+def _arms_equal(frozen_arms: Any, study_arms: Any) -> bool:
+    """Arm maps equal by key and numerically by value (JSON floats vs registry)."""
+    if not isinstance(frozen_arms, dict) or not isinstance(study_arms, Mapping):
+        return False
+    if {str(k) for k in frozen_arms} != {str(k) for k in study_arms}:
+        return False
+    for k, want in study_arms.items():
+        got = frozen_arms.get(k, frozen_arms.get(str(k)))
+        try:
+            if isinstance(want, bool) or isinstance(got, bool):
+                if got != want:
+                    return False
+            elif not math.isclose(float(got), float(want), rel_tol=1e-9, abs_tol=1e-12):
+                return False
+        except (TypeError, ValueError):
+            if got != want:
+                return False
+    return True
+
+
+def _check_frozen_matches_study(frozen: Dict[str, Any], study: Any) -> None:
+    """Raise ValueError unless the frozen report was computed under this study's
+    current start_date and arms.
+
+    A PRESENT value that differs always rejects. An ABSENT key rejects only a
+    re-based study (``study_start`` rebased is not None): the CLI's report has
+    embedded both keys since it was written, so a genuine file always has them,
+    but a never-re-based study's arms cannot have changed, so a legacy file
+    without them is still that study's read. A re-based study fails closed."""
+    rebased, _starts = study_start(study)
+    missing_ok = rebased is None
+    want_start = study.start_date.isoformat()
+    if "start_date" in frozen or not missing_ok:
+        if frozen.get("start_date") != want_start:
+            raise ValueError(f"frozen under start_date {frozen.get('start_date')!r}, study starts "
+                             f"{want_start!r}: it read the earlier arm definitions")
+    if "arms" in frozen or not missing_ok:
+        if not _arms_equal(frozen.get("arms"), study.arms):
+            raise ValueError(f"frozen under arms {frozen.get('arms')!r}, study arms are "
+                             f"{dict(study.arms)!r}: it read the earlier arm definitions")
 
 
 def _compute(today: Optional[date], output_dir: Optional[str]) -> Dict[str, Any]:

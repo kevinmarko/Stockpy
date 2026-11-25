@@ -603,6 +603,8 @@ export interface Thresholds {
   paper_ext_max_spread_bps?: number | null;
   paper_ext_limit_buffer_bps?: number | null;
   paper_ext_max_quote_age_seconds?: number | null;
+  /** Extended-hours exit limit buffer (PAPER_EXT_EXIT_LIMIT_BUFFER_BPS); null on a backend that predates it. */
+  paper_ext_exit_limit_buffer_bps?: number | null;
   /** Live paper-account seed and sleeve budgets (settings.*_CASH). */
   fmp_paper_starting_cash?: number | null;
   forward_test_sleeve_cash?: number | null;
@@ -4412,10 +4414,12 @@ export interface ForecastBackfillJob {
 // "Regular"). Quote fields are null when not recorded or non-finite (render "—").
 // ---------------------------------------------------------------------------
 export type PaperSession = "regular" | "pre" | "post";
-/** Where a session reading came from: the order's order_kind, the entry
- *  snapshot's key_indicators_json["session"], the entry order found via the
- *  snapshot's client_order_id, or the closed trade's exit_context_json["exit_session"]. */
-export type PaperSessionSource = "order_kind" | "entry_snapshot" | "entry_order" | "exit_context";
+/** Where a session reading came from: the order's order_kind (ext_pre/ext_post),
+ *  the order's timestamp inside the regular session by the offline NYSE clock
+ *  (order_time: a NULL order_kind is "regular" only then), the entry snapshot's
+ *  key_indicators_json["session"], the entry order found via the snapshot's
+ *  client_order_id, or the closed trade's exit_context_json["exit_session"]. */
+export type PaperSessionSource = "order_kind" | "order_time" | "entry_snapshot" | "entry_order" | "exit_context";
 
 /** The bid/ask an extended-hours paper fill used (OrderResult.quote_context minus session). */
 export interface PaperExtQuote {
@@ -4437,6 +4441,8 @@ export interface PaperSessionStatus {
   /** "closed" = clock known and no paper session now; "unknown" = the clock/calendar could not be read. */
   state: "pre" | "regular" | "post" | "closed" | "unknown";
   session: PaperSession | null;
+  /** The clock is the offline NYSE calendar (no FMP market-open call). */
+  clock_source: "offline_calendar";
   /** UTC ISO bounds of the current pre/post window (null in regular/closed/unknown). */
   window_start: string | null;
   window_end: string | null;
@@ -4445,10 +4451,15 @@ export interface PaperSessionStatus {
     max_spread_bps: number | null;
     limit_buffer_bps: number | null;
     max_quote_age_seconds: number | null;
+    /** Buffer applied to extended-hours exit limits; null when the setting does not exist yet. */
+    exit_limit_buffer_bps: number | null;
   };
   /** Today's (ET) entry-decision skips with an ext_* reason; null + ext_skips_error when unreadable. */
-  ext_skips_today: { reason: string; count: number }[] | null;
+  /** count = decision rows (one per cycle and symbol); symbols = distinct names. */
+  ext_skips_today: { reason: string; count: number; symbols: number }[] | null;
   ext_skips_error: string | null;
+  /** What ext_skips_today covers (main_pipeline entry decisions only). */
+  ext_skips_scope: string;
 }
 
 export interface PaperBrokerAccount {
@@ -4471,6 +4482,8 @@ export interface PaperBrokerPosition {
   entry_session: PaperSession | null;
   entry_session_source: PaperSessionSource | null;
   entry_ext_quote: PaperExtQuote | null;
+  /** Set when the session lookup itself failed (null fields then mean "unreadable", not "not recorded"). */
+  session_error?: string | null;
 }
 
 export interface PaperBrokerOrder {
@@ -4489,11 +4502,14 @@ export interface PaperBrokerOrder {
   experiment_arm: string | null;
   /** Raw paper_orders.order_kind ("ext_pre" / "ext_post"; null = regular). */
   order_kind?: string | null;
-  /** From order_kind: ext_pre -> pre, ext_post -> post, anything else -> regular. */
+  /** ext_pre -> pre, ext_post -> post (order_kind); a NULL order_kind -> regular only when the
+   *  order time is inside the regular session by the offline clock (order_time); else null. */
   session: PaperSession | null;
   session_source: PaperSessionSource | null;
   /** The fill quote from the entry snapshot with this client_order_id (extended fills only). */
   ext_quote: PaperExtQuote | null;
+  /** Set when the fill-quote lookup failed. */
+  session_error?: string | null;
 }
 
 // Realized-PnL history for a flattened/expired/rolled paper position --
@@ -4538,6 +4554,8 @@ export interface PaperPortfolioPosition {
   entry_session: PaperSession | null;
   entry_session_source: PaperSessionSource | null;
   entry_ext_quote: PaperExtQuote | null;
+  /** Set when the session lookup failed. */
+  session_error?: string | null;
 }
 
 export interface PaperPortfolioOwner {
@@ -4665,6 +4683,8 @@ export interface PaperBrokerClosedTrade {
   exit_session: PaperSession | null;
   exit_session_source: PaperSessionSource | null;
   exit_ext_quote: PaperExtQuote | null;
+  /** Set when the entry-session lookup failed (the exit side is read from the row itself). */
+  session_error?: string | null;
 }
 
 export interface PaperBrokerResetResult {
@@ -5592,7 +5612,8 @@ export interface RuleStudyDetailResponse {
   doc_path: string | null;
   rebased_at?: string | null;
   starts_at?: string | null;
-  /** Entries dropped from this view because they were entered before `starts_at`; null when not countable. */
+  /** Shadow LEGS (ledger rows, not entry groups) dropped from `entries` because they were entered
+   *  before `starts_at` (they ran the earlier arm definitions); null when not countable. */
   excluded_before_start?: number | null;
 }
 

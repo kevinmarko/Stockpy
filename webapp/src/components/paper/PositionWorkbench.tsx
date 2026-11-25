@@ -13,7 +13,7 @@
  * "unpriced" and sorts last in the numeric sorts. A merged row's value / P&L is
  * null when any of its legs is unpriced -- a partial sum would look real.
  */
-import { useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { Fragment, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { CartesianGrid, Line, LineChart, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { api } from "../../api/client";
 import type {
@@ -27,6 +27,8 @@ import { fmtDate, fmtDateTime, fmtPct, fmtSignedUsd, fmtUsd } from "../../format
 import { useApi } from "../../hooks/useApi";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { alpha, theme } from "../../theme";
+import { ExtQuoteDetail } from "./ExtQuoteDetail";
+import { SessionTag } from "./SessionTag";
 import { Button, Chip, ErrorState, InfoTip, Loading, Notice, Select, Table } from "../ui";
 
 const UNAVAILABLE = "unavailable";
@@ -50,6 +52,14 @@ export interface PositionWorkbenchProps {
 }
 
 // ---- formatting helpers (null -> "unavailable", never a dash or 0) ----------
+
+// The legs table's columns; the expanded quote row spans exactly this many.
+const LEG_HEADERS: { label: string; num?: boolean }[] = [
+  { label: "Owner" }, { label: "Side" }, { label: "Qty", num: true }, { label: "Avg cost", num: true },
+  { label: "Price", num: true }, { label: "Value", num: true }, { label: "Weight", num: true },
+  { label: "Unrealized", num: true }, { label: "Entry" }, { label: "Session" },
+  { label: "Held", num: true }, { label: "Stop" },
+];
 
 function usdOr(v: number | null | undefined): string {
   return v == null || !Number.isFinite(v) ? UNAVAILABLE : fmtUsd(v);
@@ -366,6 +376,7 @@ function PositionRow({ row, selected, onSelect }: { row: ListRow; selected: bool
         ) : (
           <OwnerChip leg={row.legs[0]} />
         )}
+        {!multi && <SessionTag prefix="opened in" session={row.legs[0].entry_session} source={row.legs[0].entry_session_source} error={row.legs[0].session_error} />}
         {!multi && row.legs[0].side === "short" && <Chip label="SHORT" tone="decline" />}
         {multi && shorts > 0 && <Chip label={`${shorts} short`} tone="decline" />}
       </span>
@@ -445,6 +456,13 @@ function PriceChart({ detail }: { detail: PaperPositionDetailResponse }) {
 
 function PositionDetail({ symbol, onTrade }: { symbol: string; onTrade?: (symbol: string, side: "buy" | "sell") => void }) {
   const { currentData: detail, error, status, reload } = useApi(() => api.getPaperPositionDetail(symbol), [symbol]);
+  const [openLegs, setOpenLegs] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleLeg = (k: string) =>
+    setOpenLegs((prev) => {
+      const next = new Set(prev);
+      if (!next.delete(k)) next.add(k);
+      return next;
+    });
 
   if (error) return <ErrorState message={error} status={status} onRetry={reload} notFound={`No paper detail for ${symbol}.`} />;
   if (!detail) return <Loading lines={3} />;
@@ -485,22 +503,18 @@ function PositionDetail({ symbol, onTrade }: { symbol: string; onTrade?: (symbol
             <Table style={{ minWidth: 900, fontSize: "var(--t-caption)" }}>
               <thead>
                 <tr>
-                  <th>Owner</th>
-                  <th>Side</th>
-                  <th className="num">Qty</th>
-                  <th className="num">Avg cost</th>
-                  <th className="num">Price</th>
-                  <th className="num">Value</th>
-                  <th className="num">Weight</th>
-                  <th className="num">Unrealized</th>
-                  <th>Entry</th>
-                  <th className="num">Held</th>
-                  <th>Stop</th>
+                  {LEG_HEADERS.map((h) => (
+                    <th key={h.label} className={h.num ? "num" : undefined}>{h.label}</th>
+                  ))}
                 </tr>
               </thead>
               <tbody>
-                {detail.legs.map((l) => (
-                  <tr key={legKey(l)}>
+                {detail.legs.map((l) => {
+                  const k = legKey(l);
+                  const open = openLegs.has(k);
+                  return (
+                  <Fragment key={k}>
+                  <tr>
                     <td><OwnerChip leg={l} /></td>
                     <td>{l.side === "short" ? <Chip label="SHORT" tone="decline" /> : "long"}</td>
                     <td className="num">{qtyOr(l.qty)}</td>
@@ -512,10 +526,31 @@ function PositionDetail({ symbol, onTrade }: { symbol: string; onTrade?: (symbol
                       {signedUsdOr(l.unrealized_pl)} ({pctOr(l.unrealized_pl_pct, true)})
                     </td>
                     <td>{l.entry_ts ? fmtDate(l.entry_ts) : UNAVAILABLE}</td>
+                    <td style={{ whiteSpace: "nowrap" }}>
+                      <SessionTag prefix="opened in" session={l.entry_session} source={l.entry_session_source} error={l.session_error} />
+                      <button
+                        type="button"
+                        aria-expanded={open}
+                        aria-label={`${open ? "Hide" : "Show"} entry quote for ${l.strategy_id ?? "untagged"} leg`}
+                        onClick={() => toggleLeg(k)}
+                        style={{ marginLeft: 6, background: "none", border: "none", color: theme.accent, cursor: "pointer", fontSize: 12 }}
+                      >
+                        {open ? "Hide quote" : "Quote"}
+                      </button>
+                    </td>
                     <td className="num">{daysOr(l.holding_days)}</td>
                     <td><StopCell leg={l} /></td>
                   </tr>
-                ))}
+                  {open && (
+                    <tr data-testid="leg-quote-row">
+                      <td colSpan={LEG_HEADERS.length}>
+                        <ExtQuoteDetail title="Entry quote" quote={l.entry_ext_quote} session={l.entry_session} error={l.session_error} />
+                      </td>
+                    </tr>
+                  )}
+                  </Fragment>
+                  );
+                })}
               </tbody>
             </Table>
           </Scroll>

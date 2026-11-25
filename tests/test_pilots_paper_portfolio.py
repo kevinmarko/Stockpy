@@ -365,3 +365,56 @@ def test_endpoints_never_500_when_helper_raises(monkeypatch, client):
     d = client.get("/pilots/paper-broker/positions/AAA/detail")
     assert p.status_code == 200 and set(p.json()) == _PORTFOLIO_KEYS and "helper exploded" in p.json()["error"]
     assert d.status_code == 200 and set(d.json()) == _DETAIL_KEYS and "helper exploded" in d.json()["error"]
+
+
+# ---------------------------------------------------------------------------
+# extended-hours session fields (pilots.paper_sessions)
+# ---------------------------------------------------------------------------
+
+def test_portfolio_positions_carry_entry_session(store, marks):
+    marks.update({"AAPL": 110.0, "MSFT": 210.0})
+    _add_position(store, "AAPL", "main_pipeline", 2.0, 100.0, entry=NOW,
+                  snapshot_indicators={"session": "pre", "ext_quote": {"bid": 99.9, "ask": 100.1,
+                                                                        "fill_side": "ask"}})
+    _add_position(store, "MSFT", "main_pipeline", 1.0, 200.0, entry=NOW)  # legacy: no snapshot
+    rows = {r["symbol"]: r for r in pp.compute_portfolio(now=NOW)["positions"]}
+    assert rows["AAPL"]["entry_session"] == "pre"
+    assert rows["AAPL"]["entry_session_source"] == "entry_snapshot"
+    assert rows["AAPL"]["entry_ext_quote"]["ask"] == 100.1
+    assert rows["AAPL"]["entry_ext_quote"]["bid_size"] is None
+    assert rows["MSFT"]["entry_session"] is None and rows["MSFT"]["entry_session_source"] is None
+    assert rows["MSFT"]["session_error"] is None
+
+
+def test_detail_closed_trades_carry_exit_session_and_drop_the_context(store, marks):
+    with pas.session_scope(store.Session) as session:
+        session.add(pas.PaperClosedTrade(
+            strategy_id="main_pipeline", symbol="AAPL", side="SELL", qty=1.0,
+            entry_ts=_naive(NOW - timedelta(days=3)), entry_price=100.0,
+            exit_ts=_naive(NOW - timedelta(days=1)), exit_price=101.0, commission=0.0,
+            realized_pnl=1.0, close_reason="signal_sell",
+            exit_context_json=json.dumps({"exit_session": "post", "ext_quote": {"bid": 101.0}}),
+        ))
+    _add_closed(store, "AAPL", "main_pipeline", 2.0)  # legacy context: exit unknown
+    out = pp.compute_position_detail("AAPL", now=NOW)
+    sessions = sorted((t["exit_session"] or "") for t in out["closed_trades"])
+    assert sessions == ["", "post"]
+    assert all("exit_context_json" not in t for t in out["closed_trades"])
+    post = next(t for t in out["closed_trades"] if t["exit_session"] == "post")
+    assert post["exit_session_source"] == "exit_context" and post["exit_ext_quote"]["bid"] == 101.0
+    assert post["entry_session"] is None  # no entry snapshot recorded
+
+
+def test_session_enrichment_failure_never_breaks_the_portfolio(store, marks, monkeypatch):
+    from pilots import paper_sessions
+
+    def _boom(rows, store=None):
+        raise RuntimeError("sessions broke")
+
+    monkeypatch.setattr(paper_sessions, "enrich_positions", _boom)
+    marks["AAPL"] = 110.0
+    _add_position(store, "AAPL", "main_pipeline", 2.0, 100.0, entry=NOW)
+    out = pp.compute_portfolio(now=NOW)
+    assert out["error"] is None and len(out["positions"]) == 1
+    row = out["positions"][0]
+    assert row["entry_session"] is None and "sessions broke" in row["session_error"]
