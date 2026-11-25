@@ -535,8 +535,9 @@ stop) as the shadow legs.
   the leg's book beta (a closed leg that lost leg-days to missing bars adds
   what the book did not keep; an open leg that lost its bars is marked at its
   last stored close; a halted or delisted name the broker cannot sell, with no
-  close after entry or none in the last 3 sessions before the pin, takes its
-  worst case toward contradiction, −w for the arm), is added back
+  close after entry or none in the last 3 sessions before the pin, has no
+  known value and is left out of both sides as unaccounted lost evidence,
+  amendment 7), is added back
   to give `sleeve_d_with_dropped`. A key both sides hold is added back only
   when both sides are realized. `sleeve_contradicts` is True when either the
   book or the book with the dropped legs contradicts (`contradicts_fired`);
@@ -547,7 +548,8 @@ stop) as the shadow legs.
   short, the sleeve diverged in fewer than 4 weeks, the SE is degenerate,
   more than 10% of both sides' pooled divergent legs (by count or by entry
   notional, and at least 2 legs) were lost with no realized P&L the add-back
-  could use (open legs, legs without data), or the arm did not run (D, E).
+  could use (open legs with no usable close, legs without data), or the arm
+  did not run (D, E).
   Entries voided by a registered rule (`execution/rule_arm_voids.py`) are not
   sleeve-read legs at all.
 - **It is frozen on its own**, in `OUTPUT_DIR/rule_studies/s3_entry_rules_sleeve_read.json`,
@@ -572,9 +574,11 @@ stop) as the shadow legs.
     too, so the arm really did worse than its edge gained; keeping the
     control is the intended outcome.
   - One halted arm-only position the broker cannot sell (no close in the last
-    3 sessions): it takes its worst case, a total loss of its weight, and
-    vetoes about 99% of true-edge trials. Its value is unknown, and a veto
-    only keeps the control; halts are rare.
+    3 sessions): left out of both sides (amendment 7), it changes the read
+    about as much as no halt at all: vetoed in 0% of true-edge trials, 2.0%
+    at zero edge, 40% with a 4%-overstating shadow (no halt: 0%, 1.3%, 38%).
+    Under the earlier worst-case rule (a total loss of its weight) it vetoed
+    about 99% of true-edge trials.
   The rates depend on the number of divergent sleeve legs, not on the
   session count: in a 60-session simulation at the real weights (0.001–0.01)
   with about 10 divergent legs they match the 20-session figures, and with
@@ -779,3 +783,16 @@ Dated and append-only.
     cost model (#1357), not left unmeasured.
   - **Threshold** `SLEEVE_CONTRADICT_SE` 1.0 → 0.5, on the measured rates
     above, before any sleeve return was read.
+- **2026-11-25, amendment 7: unpriced open sleeve legs are left out, not a
+  total loss (operator; Stage 2 only, before any sleeve read).** The shadow
+  study and its read are unchanged. An open sleeve position with no usable
+  close (none after entry, or the last one more than 3 sessions before the
+  pin: a halted or delisted name the broker cannot sell) was booked at its
+  worst case, a total loss of its weight toward contradiction. One such name
+  then vetoed about 99% of adoptions of a true edge, so a single stuck stock
+  decided the study. It is now left out of both sides and counts as
+  unaccounted lost evidence: with at least 2 such legs above 10% of the
+  pooled divergent legs (count or notional), the sleeve check is None
+  ("re-read later"), never a veto. Positions with a recent close are still
+  marked at it, and realized losses are still added back. Measured rates are
+  under "Paper sleeves (Stage 2)".
