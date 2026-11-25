@@ -127,6 +127,18 @@ three (window, min_obs) settings, and 30 % fewer SQLite VM instructions (29.5 M 
 over three runs, noise from the live daemon sharing the machine). The cost is
 materializing ~671k rows (≈7.8k per symbol), not the index walk. Not committed.
 
+### 3.3 Phase timer for `ProcessingStep` (measurement only)
+
+`pipeline/production_steps.py::_PhaseClock`: `ProcessingStep.run` now logs one INFO line per
+cycle, `Processing phases (N tech frames, M fundamentals DTOs, step wall=…s): macro_regime=…
+technical=… fund_dtos=… fundamental=… compile_dashboard=… trend_vol_columns=…`. It closes the
+§4 gap (the 38–60 s processing cycles could not be attributed offline). It only reads the clock:
+`tests/test_processing_step_phase_timings.py` pins that `dashboard_df` is exact-equal to the
+untimed call sequence, that a failing log call never breaks the step, and that a phase's own
+exception still propagates. Next cycle's log line tells whether the slow part is the SNEQR
+EDGAR fetch (inside `fundamental`, bounded by `PROCESSING_FUNDAMENTALS_MAX_SECONDS_PER_CYCLE`,
+default 60 s) or something else.
+
 ## 4. Other findings (measured from logs, not changed)
 
 * **`strategy` is dominated by `NewsCatalystSignal.pre_compute`**: in the 15:36 cycle
@@ -148,4 +160,23 @@ materializing ~671k rows (≈7.8k per symbol), not the index walk. Not committed
 
 ## 5. Operator items / not done
 
-(filled in at the end)
+Nothing below was changed: each one either alters behavior, raises concurrency, or touches the
+Robinhood queue path, which this wave was told to leave alone.
+
+1. **Forecast-ledger lock (the real forecasting bottleneck).** Every ledger read and write goes
+   through one shared sqlite connection behind `ForecastTracker._lock`; 4–5 of the 8 workers are
+   waiting on it at any moment. Giving read-only queries their own per-thread connection (WAL
+   readers) would let reads run in parallel. That is a concurrency change, so it needs the
+   operator's OK and its own plan. It is output-identical in principle (each worker reads only
+   its own symbol), but the proof needs care around `batch()`'s uncommitted writes.
+2. **Pending backlog hygiene.** 1.13 M of the 1.33 M pending ledger rows belong to ~900 symbols
+   that left the universe in 2026-08. They are never scored again. Archiving them would shrink
+   the DB and every symbol-scan, but it deletes data: operator decision.
+3. **Session-open sleeve pacing (module_sleeves 126 s, rule_arm_sleeves 64 s at 10:17).** That
+   is `MAX_ORDER_RATE_PER_MIN` doing its job (9 orders, ~58 s pause, repeat). Raising it is a
+   rate-limit change; left alone by rule.
+4. **`strategy` step / NewsCatalyst.** Dominated by per-host-throttled headline fetches and the
+   serialized FinBERT. A FinBERT score cache is not bit-identical (batch padding moves logits by
+   ~1e-7), so it would be a behavior change.
+5. **AdvisoryOverlayStep (5–33 s).** It sizes the real-money Robinhood queue, so it was not
+   touched.

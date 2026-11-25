@@ -1652,6 +1652,61 @@ class TrendVolatilityStep(PipelineStep):
         ctx.context_extras["garch_term_structures"] = garch_term_structures
 
 
+class _PhaseClock:
+    """Wall-clock seconds per named phase of one ProcessingStep run.
+
+    Measurement only: it never touches the step's data, and its log call
+    swallows its own failures (CONSTRAINT #6), so the step's output is
+    identical with or without it (``tests/test_processing_step_phase_timings.py``).
+    """
+
+    PHASES = ("macro_regime", "technical", "fund_dtos", "fundamental",
+              "compile_dashboard", "trend_vol_columns")
+
+    def __init__(self) -> None:
+        self.seconds: Dict[str, float] = {}
+        self._t0: Dict[str, float] = {}
+
+    def start(self, name: str) -> None:
+        self._t0[name] = time.perf_counter()
+
+    def stop(self, name: str) -> None:
+        t0 = self._t0.pop(name, None)
+        if t0 is not None:
+            self.seconds[name] = self.seconds.get(name, 0.0) + (time.perf_counter() - t0)
+
+    def __call__(self, name: str) -> "_PhaseSpan":
+        return _PhaseSpan(self, name)
+
+    def log(self, wall_s: float, n_tech: int, n_fund: int) -> None:
+        try:
+            telemetry.info(
+                "Processing phases (%d tech frames, %d fundamentals DTOs, step wall=%.2fs): %s",
+                int(n_tech), int(n_fund), float(wall_s),
+                " ".join(f"{k}={self.seconds.get(k, 0.0):.2f}s" for k in self.PHASES),
+            )
+        except Exception as exc:  # noqa: BLE001 - logging only
+            telemetry.debug("Processing phase timing log failed: %s", exc)
+
+
+class _PhaseSpan:
+    """``with clock("name"):`` -- records the time even when the phase
+    raises, and never swallows the phase's own exception."""
+
+    __slots__ = ("_clock", "_name")
+
+    def __init__(self, clock: _PhaseClock, name: str) -> None:
+        self._clock = clock
+        self._name = name
+
+    def __enter__(self) -> None:
+        self._clock.start(self._name)
+
+    def __exit__(self, *exc) -> bool:
+        self._clock.stop(self._name)
+        return False
+
+
 class ProcessingStep(PipelineStep):
     """Processes indicators and creates dashboard_df."""
     name = "processing"
@@ -1668,10 +1723,19 @@ class ProcessingStep(PipelineStep):
         pe = (engines.processing_engine if engines is not None and engines.processing_engine is not None
               else ProcessingEngine())
         
-        regime_metrics = pe.process_macro_regime(ctx.macro_dto)
-        tech_metrics = pe.calculate_technical_metrics(ctx.tech_raw, transactions_df=None)
+        # Phase timer (measurement only, 2026-11-25 speed wave): one INFO
+        # line per cycle saying where this step's time went, so a slow
+        # cycle can be attributed from the log. Never changes a result.
+        phases = _PhaseClock()
+        step_t0 = time.perf_counter()
+
+        with phases("macro_regime"):
+            regime_metrics = pe.process_macro_regime(ctx.macro_dto)
+        with phases("technical"):
+            tech_metrics = pe.calculate_technical_metrics(ctx.tech_raw, transactions_df=None)
         
         fund_dtos = {}
+        phases.start("fund_dtos")
         for ticker, data in ctx.fund_raw.items():
             try:
                 if data and 'info' in data:
@@ -1682,15 +1746,18 @@ class ProcessingStep(PipelineStep):
                     f"Skipping fundamentals for this ticker this cycle."
                 )
 
+        phases.stop("fund_dtos")
         ctx.context_extras["fund_dtos"] = fund_dtos
 
         realized_vol_60d_map = {
             ticker: metrics.get('Realized_Vol_60D', float('nan'))
             for ticker, metrics in tech_metrics.items()
         }
-        fund_metrics = pe.calculate_fundamental_metrics(fund_dtos, realized_vol_60d_map=realized_vol_60d_map)
+        with phases("fundamental"):
+            fund_metrics = pe.calculate_fundamental_metrics(fund_dtos, realized_vol_60d_map=realized_vol_60d_map)
         
-        ctx.dashboard_df = pe.compile_dashboard(tech_metrics, fund_metrics, regime_metrics)
+        with phases("compile_dashboard"):
+            ctx.dashboard_df = pe.compile_dashboard(tech_metrics, fund_metrics, regime_metrics)
         # tech_raw carries the benchmark (SPY) for RS/beta/HMM, and
         # compile_dashboard() turns every tech_raw key into a row -- drop it
         # unless it is genuinely in the cycle universe.
@@ -1712,7 +1779,9 @@ class ProcessingStep(PipelineStep):
             )
 
         trend_vol_indicators = ctx.context_extras.get("trend_vol_indicators", {})
-        _apply_trend_vol_columns(ctx.dashboard_df, trend_vol_indicators)
+        with phases("trend_vol_columns"):
+            _apply_trend_vol_columns(ctx.dashboard_df, trend_vol_indicators)
+        phases.log(time.perf_counter() - step_t0, len(ctx.tech_raw or {}), len(fund_dtos))
 
 
 def _pop_forecast_phase_timings(fe):
