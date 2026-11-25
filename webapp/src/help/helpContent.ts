@@ -278,7 +278,7 @@ export const TAB_HELP: Record<string, TabHelp> = {
   "paper-broker": {
     title: "Paper Broker",
     description:
-      "A local simulated brokerage for end-to-end execution testing. Orders are executed against real-time market data with simulated slippage. The Trade-quality controls panel shows which pipeline trade-quality rules (entry cap, sector cap, ATR stop, earnings blackout, run-up filter, calibrated regime; all on by default) are on and switches one off, or back on at its shipped default, with typed confirmation.",
+      "A local simulated brokerage for end-to-end execution testing. Orders are executed against real-time market data with simulated slippage. The Trade-quality controls panel shows which pipeline trade-quality rules (entry cap, sector cap, ATR stop, earnings blackout, run-up filter, calibrated regime) are on and switches one off, or back on at its shipped default, with typed confirmation; under an entry rule the S3 study pins it notes the study's control value and whether live matches. Each order and closed trade shows the session it was stamped in (Pre-market, Regular, After-hours or Market closed, from the NYSE calendar); \"unavailable\" means it can't be told.",
     keyConcepts: ["paper broker", "tiered cost model", "slippage"],
   },
 
@@ -299,7 +299,7 @@ export const TAB_HELP: Record<string, TabHelp> = {
   dashboard: {
     title: "Today",
     description:
-      "Your morning check. Needs attention lists what is waiting on you, each with a link to fix it. System health says \"Systems healthy\" only when every part of the machinery was read live and is fine — anything unreadable shows as unknown, never green. Today's decisions counts what you recorded today (UTC). Feature-freeze progress (the freeze ended 2026-11-24; the tile keeps its old name) shows the paper track record: closed pipeline paper trades toward the target of 50 (scripts/feature_freeze_status.py stays canonical). Advisory only: nothing here places an order. Any saved Data App can replace this screen via \"Set as home\"; Today stays at /today.",
+      "Your morning check. Needs attention lists what is waiting on you, each with a link to fix it. System health says \"Systems healthy\" only when every part of the machinery was read live and is fine — anything unreadable shows as unknown, never green. Today's decisions counts what you recorded today (UTC). Paper track record counts closed pipeline paper trades toward the target of 50 (the feature freeze it used to track ended 2026-11-24) (scripts/feature_freeze_status.py stays canonical). Advisory only: nothing here places an order. Any saved Data App can replace this screen via \"Set as home\"; Today stays at /today.",
     keyConcepts: ["advisory only", "kill switch", "win rate", "realized p&l"],
   },
   pilots: {

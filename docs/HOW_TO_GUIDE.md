@@ -283,7 +283,7 @@ grouped as General, Data, Trading and Models & AI. Its main screens:
   - **Needs attention** lists each open item with a link to fix it: phone approvals waiting, a stale queue, the daemon down, the kill switch on, alerts and burn-in safety failures.
   - **System health** says "Systems healthy" only when every input was read live and is fine. Anything it could not read shows as *unknown*, never green. It covers the machinery only; open work is in Needs attention.
   - **Today's decisions** shows what you recorded today (UTC day): acted, modified or passed.
-  - **Feature-freeze progress** (the tile keeps its old name; the freeze ended 2026-11-24) shows the paper track record: N closed pipeline paper trades against the old minimum of 30 (target 50), with excluded trades and their reasons, the burn-in days and the 90-day track-record gate. It shows "unavailable — reason" rather than a guess when the paper database can't be read. `python scripts/feature_freeze_status.py` stays the canonical count.
+  - **Paper track record** (it was "Feature-freeze progress" until the freeze ended on 2026-11-24) shows N of the target 50 closed pipeline paper trades, with excluded trades and their reasons, the burn-in days and the 90-day track-record gate. It shows "unavailable — reason" rather than a guess when the paper database can't be read. `python scripts/feature_freeze_status.py` stays the canonical count.
 
   Any saved Data App can replace Today as home with its **Set as home** button, and Today stays reachable at `/today`.
 - **Pipeline** (`/pipeline`) — daemon status, run triggers ("Run full advisory pipeline"
@@ -1747,6 +1747,9 @@ Set `ROBINHOOD_EXECUTION_MODE` in `.env`. Roll out strictly `off → review → 
 
 `ROBINHOOD_MAX_NOTIONAL_PER_ORDER` is a hard per-order dollar ceiling; `live`
 requires it `> 0` or `preflight_check.py` fails.
+`ROBINHOOD_MIN_NOTIONAL_PER_ORDER` (default `0` = off) is an optional floor: a BUY the risk
+sizing put below it is rounded up to it, but never above the cap and never for a BUY sized at
+`0`. A rounded-up intent says so (`min_notional_applied`, with the original `sized_notional`).
 
 ### Running it
 
