@@ -38,17 +38,17 @@ operator. They picked an **additive `held_known` column**, which follows the rep
 
 Sweeps: 930 passed (rating, production_steps, portfolio_sync, state_snapshot, sleeves, advisory_inputs, data_api);
 269 passed (main_orchestrator, state_snapshot, symbol_rating, archive smoke).
-RuleTests.test.tsx full file: 3/3 green after the fix.
+RuleTests.test.tsx full file: 3/3 green after the fix, and 3/3 again after the rebase (50 tests, main added 4). After the rebase: 739 passed, including main's new `tests/test_claude_artifact_naming.py`.
 
-Quick gate, 2nd run (clean worktree, HEAD a4a46f3):
+Quick gate, final run after rebasing onto origin/main (9 new commits, no conflicts; clean worktree, HEAD 9a92379). The pre-rebase 2nd run (a4a46f3) gave the same result:
 
 | step | result | time |
 |---|---|---|
 | lint | PASS | 0.1s |
-| webapp-typecheck | PASS | 22.0s |
-| webapp-test | PASS | 146.5s |
-| webapp-build | PASS | 24.5s |
-| bandit | PASS | 16.9s |
+| webapp-typecheck | PASS | 21.4s |
+| webapp-test | PASS | 145.0s |
+| webapp-build | PASS | 23.8s |
+| bandit | PASS | 17.2s |
 | ml-audit | SKIPPED (no watched path changed) | 0.0s |
 | ml-lookahead | SKIPPED (no watched path changed) | 0.0s |
 
