@@ -2374,6 +2374,19 @@ class HistoricalStore:
                 )
 
         # ── Step 3: top-up via DataEngine if stale ───────────────────────────
+        # A read-only store (API processes) can never persist a top-up, and the
+        # re-read below would return the same cache, so a fetch here is pure
+        # waste: every configured FRED series, full history, per request -- and
+        # on EVERY request for a series with no rows (any unknown ?series=).
+        # Same guard as get_bars()/get_fundamentals(); the daemon's write-mode
+        # store keeps macro_history fresh
+        # (docs/known_issues/get_macro_readonly_futile_fred_refetch_2026_11.md).
+        if needs_topup and self._readonly:
+            logger.debug(
+                "HistoricalStore.get_macro(%s): read-only store; serving the cache "
+                "without a FRED top-up.", series_id,
+            )
+            needs_topup = False
         if needs_topup:
             try:
                 _de = self._resolve_data_engine(data_engine)
