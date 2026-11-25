@@ -21,7 +21,7 @@ from datetime import date, datetime
 from typing import Dict, Optional
 
 from dto_models import FundamentalDataDTO, MacroEconomicDTO
-from research_engine import AdvancedResearchEngine
+from research_engine import AdvancedResearchEngine, rs_series_by_date
 
 # --- CONFIGURATION IMPORT ---
 from config import COLUMN_SCHEMA, get_internal_keys
@@ -46,7 +46,36 @@ def _naive_datetime_index(index) -> Optional[pd.DatetimeIndex]:
     return naive.normalize()
 
 
-def benchmark_return_over_window(stock_index, benchmark_close: Optional[pd.Series]) -> float:
+class PreparedBenchmark:
+    """A benchmark close series already put in the form
+    ``benchmark_return_over_window`` needs: NaNs dropped, tz-naive
+    date-normalized index, sorted, one row per date (last kept). ``series`` is
+    None when the input was empty, undated or unpreparable; every window then
+    measures NaN, exactly as the unprepared call would.
+
+    Built once per cycle by ``calculate_technical_metrics`` so the per-symbol
+    loop stops re-normalizing the same SPY frame for every stock (efficiency
+    review 2026-11, E3). Read-only after construction.
+    """
+
+    __slots__ = ("series",)
+
+    def __init__(self, benchmark_close: Optional[pd.Series]) -> None:
+        self.series: Optional[pd.Series] = None
+        try:
+            if benchmark_close is None or len(benchmark_close) == 0:
+                return
+            b = benchmark_close.dropna()
+            b_idx = _naive_datetime_index(b.index)
+            if b_idx is None or len(b) == 0:
+                return
+            b = pd.Series(b.to_numpy(dtype=float), index=b_idx).sort_index()
+            self.series = b[~b.index.duplicated(keep="last")]
+        except Exception:
+            self.series = None
+
+
+def benchmark_return_over_window(stock_index, benchmark_close) -> float:
     """The benchmark's simple return over the STOCK's own date window.
 
     Start = the benchmark close on or before the stock's first date; end =
@@ -55,21 +84,28 @@ def benchmark_return_over_window(stock_index, benchmark_close: Optional[pd.Serie
     stock measured against two years of SPY compares a quarter with two
     years.
 
+    ``benchmark_close`` is a close ``pd.Series`` (or None), or a
+    ``PreparedBenchmark`` built from one: the result is the same either way,
+    the prepared form just skips re-normalizing the benchmark per call.
+
     NaN (CONSTRAINT #4) when either index is not a DatetimeIndex, the
     benchmark has no close on or before the stock's first date, the two
     share no dates inside the stock's window, or the start close is not a
     positive finite number. Never raises.
     """
     try:
-        if benchmark_close is None or len(benchmark_close) == 0 or len(stock_index) == 0:
+        if len(stock_index) == 0:
+            return float("nan")
+        prepared = (
+            benchmark_close if isinstance(benchmark_close, PreparedBenchmark)
+            else PreparedBenchmark(benchmark_close)
+        )
+        b = prepared.series
+        if b is None:
             return float("nan")
         s_idx = _naive_datetime_index(pd.Index(stock_index))
-        b = benchmark_close.dropna()
-        b_idx = _naive_datetime_index(b.index)
-        if s_idx is None or b_idx is None or len(b) == 0:
+        if s_idx is None:
             return float("nan")
-        b = pd.Series(b.to_numpy(dtype=float), index=b_idx).sort_index()
-        b = b[~b.index.duplicated(keep="last")]
         first, last = s_idx.min(), s_idx.max()
         # Must share at least one date inside the stock's window.
         if not s_idx.isin(b.index).any():
@@ -96,6 +132,21 @@ def downside_deviation(returns: pd.Series) -> float:
     """
     from validation.metrics import downside_deviation as _shared_downside_deviation
     return _shared_downside_deviation(returns)
+
+
+def _log_phase_timing(phase: str, seconds: float, *, n_in: int, n_out: int, detail: str = "") -> None:
+    """One log line per ProcessingEngine phase (efficiency review 2026-11, E4).
+
+    The daemon's ``processing`` step was 38-60 s on some cycles with nothing in
+    the log to say where. INFO for a batch (2+ symbols, the pipeline's call);
+    DEBUG for a single symbol (``engine/advisory.py`` calls once per symbol and
+    would otherwise flood the log). Measurement only: changes no result.
+    """
+    level = logging.INFO if n_in >= 2 else logging.DEBUG
+    logging.getLogger(__name__).log(
+        level, "ProcessingEngine phase %s: %.2f s for %d symbols (%d produced)%s",
+        phase, seconds, n_in, n_out, f"; {detail}" if detail else "",
+    )
 
 
 class ProcessingEngine:
@@ -217,10 +268,23 @@ class ProcessingEngine:
         # benchmark_return_over_window); measuring it over SPY's whole frame
         # compared a short-history stock's quarter with two years of SPY.
         # No SPY history -> RS is NaN (never a fabricated 0.0).
+        _t0 = time.perf_counter()
         spy_df = raw_tech_data.get('SPY')
         spy_close = None
         if spy_df is not None and not spy_df.empty and 'Close' in spy_df.columns:
             spy_close = spy_df.sort_index()['Close']
+        # SPY is the same for every ticker below: normalize it ONCE per call,
+        # not once per ticker (efficiency review 2026-11, E3). Each helper
+        # returns exactly what it would have computed from the raw series.
+        spy_benchmark = PreparedBenchmark(spy_close)
+        spy_rs_by_date = None
+        if spy_df is not None and not spy_df.empty:
+            try:
+                _spy_series = pd.Series(spy_df['Close'], dtype=float)
+                if isinstance(_spy_series.index, pd.DatetimeIndex):
+                    spy_rs_by_date = rs_series_by_date(_spy_series)
+            except Exception:
+                spy_rs_by_date = None  # the per-ticker call then builds (or fails) on its own
 
         # Calculate realized slippage (Topic 28)
         # EXPLANATION: The research engine returns a float directly for the slippage metric now.
@@ -356,13 +420,15 @@ class ProcessingEngine:
                 rs_vs_spy = float('nan')
                 if len(df) >= 2:
                     stock_return = (df['Close'].iloc[-1] - df['Close'].iloc[0]) / df['Close'].iloc[0]
-                    spy_return = benchmark_return_over_window(df.index, spy_close)
+                    spy_return = benchmark_return_over_window(df.index, spy_benchmark)
                     rs_vs_spy = float(stock_return - spy_return)
 
                 # --- E. RS MOMENTUM SLOPE & OPTIONS IV EDGE (NEW) ---
                 spy_df = raw_tech_data.get('SPY')
                 if spy_df is not None and not spy_df.empty:
-                    rs_slope = self.research_engine.calculate_relative_strength_momentum_slope(df['Close'], spy_df['Close'])
+                    rs_slope = self.research_engine.calculate_relative_strength_momentum_slope(
+                        df['Close'], spy_df['Close'], spy_by_date=spy_rs_by_date,
+                    )
                 else:
                     rs_slope = float('nan')  # no SPY: unmeasured, never a flat 0.0
 
@@ -442,7 +508,11 @@ class ProcessingEngine:
             except Exception as e:
                 logging.warning(f"Technical Calc Failed for {ticker}: {e}")
                 continue
-                
+
+        _log_phase_timing(
+            "technical indicators", time.perf_counter() - _t0,
+            n_in=len(raw_tech_data), n_out=len(results),
+        )
         return results
 
     def calculate_technicals_vectorized(self, raw_tech_data, transactions_df=None):
@@ -512,6 +582,9 @@ class ProcessingEngine:
         pre-Phase-3 behavior.
         """
         realized_vol_60d_map = realized_vol_60d_map or {}
+        _t0 = time.perf_counter()
+        _refresh_seconds = 0.0  # time inside HistoricalStore.get_fundamentals (DB read or live refetch)
+        _refresh_calls = 0
 
         # ── Phase 3: HistoricalStore fundamentals routing ────────────────────
         # When enabled, persist each ticker's raw fundamentals dict and serve
@@ -563,11 +636,16 @@ class ProcessingEngine:
                             # inner fallback in get_fundamentals can reach the network.
                             from data.market_data import get_provider as _get_provider
                             _provider = _get_provider()
-                            _typed = _hist_store.get_fundamentals(
-                                ticker,
-                                max_age_days=settings.FUNDAMENTALS_REFRESH_DAYS,
-                                provider=_provider,
-                            )
+                            _tr = time.perf_counter()
+                            try:
+                                _typed = _hist_store.get_fundamentals(
+                                    ticker,
+                                    max_age_days=settings.FUNDAMENTALS_REFRESH_DAYS,
+                                    provider=_provider,
+                                )
+                            finally:
+                                _refresh_seconds += time.perf_counter() - _tr
+                                _refresh_calls += 1
                             # Overlay typed values onto the raw info dict so that
                             # downstream processing_engine code (which reads from `info`
                             # and `dto.*`) still works unchanged.
@@ -785,8 +863,19 @@ class ProcessingEngine:
 
         # Opt-in (default off): SNEQR's raw inputs from SEC EDGAR. With the
         # flag off no key is added, so the output is byte-identical to before.
+        _sneqr_seconds = 0.0
         if settings.SNEQR_LIVE_QUALITY_FACTS_ENABLED and results:
+            _ts = time.perf_counter()
             self._attach_live_sneqr_quality_inputs(results, as_of)
+            _sneqr_seconds = time.perf_counter() - _ts
+        _log_phase_timing(
+            "fundamentals", time.perf_counter() - _t0,
+            n_in=len(fund_dtos), n_out=len(results),
+            detail=(
+                f"HistoricalStore refresh {_refresh_seconds:.2f} s over {_refresh_calls} calls, "
+                f"SNEQR live inputs {_sneqr_seconds:.2f} s"
+            ),
+        )
         return results
 
     @staticmethod
