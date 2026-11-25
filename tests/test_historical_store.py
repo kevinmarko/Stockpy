@@ -1269,6 +1269,67 @@ class TestMacroHistory:
         assert len(vix) == 30
         assert vix.iloc[-1] == pytest.approx(macro_df["VIXCLS"].iloc[-1])
 
+    def test_macro_write_mode_empty_series_topup_is_bounded(self, tmp_path, monkeypatch):
+        """A write-mode store asked for a series FRED never returns (unknown
+        id, or an optional series FRED keeps failing) used to re-run
+        fetch_macro_history() -- every FRED series -- on EVERY call, because
+        "no rows" always meant "needs top-up". After one top-up that leaves the
+        series empty, later calls skip the top-up until MACRO_REFRESH_HOURS has
+        passed; a failed top-up (FRED down) is remembered the same way."""
+        from settings import settings as _s
+
+        monkeypatch.setattr(_s, "MACRO_REFRESH_HOURS", 12)
+        db = str(tmp_path / "macro.db")
+        store = HistoricalStore(db_path=db)
+        de = _make_mock_data_engine(_make_macro_df(30))
+        for _ in range(4):
+            assert store.get_macro("NOTASERIES", data_engine=de).empty
+        assert de.fetch_macro_history.call_count == 1
+
+        failing = MagicMock()
+        failing.fetch_macro_history.side_effect = RuntimeError("FRED down")
+        for _ in range(3):
+            assert store.get_macro("BAA10Y", data_engine=failing).empty
+        assert failing.fetch_macro_history.call_count == 1
+
+    def test_macro_empty_series_memory_expires_and_spares_real_series(
+        self, tmp_path, monkeypatch,
+    ):
+        """The "fetched, nothing for this id" memory lapses after
+        MACRO_REFRESH_HOURS, and never suppresses the normal stale-refresh of a
+        series that DOES have rows."""
+        import sqlite3 as _sqlite3
+        from settings import settings as _s
+
+        monkeypatch.setattr(_s, "MACRO_REFRESH_HOURS", 12)
+        db = str(tmp_path / "macro.db")
+        store = HistoricalStore(db_path=db)
+        de = _make_mock_data_engine(_make_macro_df(30))
+        assert store.get_macro("NOTASERIES", data_engine=de).empty
+        assert de.fetch_macro_history.call_count == 1
+
+        # VIXCLS has rows (written by the top-up above); age them past the
+        # window -> the normal stale-refresh still runs.
+        stale = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+        with _sqlite3.connect(db) as conn:
+            conn.execute("UPDATE macro_history SET fetched_at=?", (stale,))
+            conn.commit()
+        assert len(store.get_macro("VIXCLS", data_engine=de)) == 30
+        assert de.fetch_macro_history.call_count == 2
+
+        # Expire the memory: the empty series is tried again.
+        import time as _time
+        later = _time.monotonic() + 13 * 3600.0
+        monkeypatch.setattr(hs, "_monotonic_now", lambda: later)
+        assert store.get_macro("NOTASERIES", data_engine=de).empty
+        assert de.fetch_macro_history.call_count == 3
+
+        # MACRO_REFRESH_HOURS=0 means "always refetch": no suppression at all.
+        monkeypatch.setattr(_s, "MACRO_REFRESH_HOURS", 0)
+        assert store.get_macro("NOTASERIES", data_engine=de).empty
+        assert store.get_macro("NOTASERIES", data_engine=de).empty
+        assert de.fetch_macro_history.call_count == 5
+
     def test_macro_total_failure_empty_series(self, tmp_path):
         """DB error + DataEngine error → empty Series, no raise (CONSTRAINT #6)."""
         db = str(tmp_path / "macro.db")

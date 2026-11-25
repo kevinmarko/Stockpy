@@ -367,6 +367,36 @@ class TestGetSentimentDailyBySourceClass:
         import math
         assert math.isnan(day["comment_mean_score"])
 
+    def test_universe_above_sqlite_variable_limit_is_chunked(self, tmp_path, monkeypatch):
+        """The symbol filter used to be one unchunked ``IN (?, ...)``: above
+        SQLite's bound-variable limit the query raised, was caught, and the
+        method returned ``{}`` -- indistinguishable from "no coverage". The
+        connection's limit is lowered to 999 (the old SQLite default) so the
+        test is deterministic whatever the local SQLite build allows."""
+        import db_config
+
+        db = str(tmp_path / "sentiment.db")
+        store = HistoricalStore(db_path=db)
+        store.save_sentiment_documents([
+            self._doc(symbol="AAPL", source_name="reddit", final_weighted_score=0.5),
+            self._doc(symbol="ZZZZ", source_name="gdelt", final_weighted_score=0.3),
+        ])
+        real_get = db_config.get_dbapi_connection
+
+        def _limited(raw):
+            conn = real_get(raw)
+            conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+            return conn
+
+        monkeypatch.setattr(db_config, "get_dbapi_connection", _limited)
+        symbols = ["AAPL"] + [f"S{i:05d}" for i in range(1500)] + ["ZZZZ"]
+        result = store.get_sentiment_daily_by_source_class(
+            symbols, "2026-07-21", "2026-07-21"
+        )
+        assert set(result) == {"AAPL", "ZZZZ"}
+        assert result["AAPL"]["2026-07-21"]["comment_count"] == pytest.approx(1.0)
+        assert result["ZZZZ"]["2026-07-21"]["news_count"] == pytest.approx(1.0)
+
     def test_comment_only_day_yields_zero_news_count(self, tmp_path):
         db = str(tmp_path / "sentiment.db")
         store = HistoricalStore(db_path=db)
