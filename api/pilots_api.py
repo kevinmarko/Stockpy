@@ -6229,6 +6229,26 @@ def get_prompt(prompt_id: str, version: Optional[str] = Query(default=None)) -> 
     return prompt_registry_reader.get_prompt_body(prompt_id, version=version)
 
 
+def _current_prompt_pins() -> Dict[str, str]:
+    """Merge base for ``PUT /prompts/pin``: the pins already in ``.env``.
+
+    The endpoint writes ``.env`` only and never patches ``settings``, so the
+    in-process ``settings.PROMPT_REGISTRY_PINS`` is stale after the first pin;
+    merging onto it made a second pin (before a restart) silently drop the
+    first (docs/known_issues/prompt_pin_second_write_drops_first_2026_11.md).
+    Falls back to ``settings`` when ``.env`` has no value or an unparseable /
+    non-dict one."""
+    try:
+        raw = env_io.get_value("PROMPT_REGISTRY_PINS", "")
+        if raw and raw.strip():
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return {str(k): str(v) for k, v in parsed.items()}
+    except Exception as exc:  # noqa: BLE001 - fall back to the live view
+        logger.warning("prompts pin: could not read .env pins (%s); using settings.", type(exc).__name__)
+    return dict(settings.PROMPT_REGISTRY_PINS or {})
+
+
 @app.put(
     "/prompts/pin",
     dependencies=[
@@ -6267,7 +6287,7 @@ def put_prompts_pin(body: PromptPinRequest) -> Dict[str, Any]:
             detail={"error": "invalid_prompt_id", "message": "prompt_id must not be empty."},
         )
 
-    pins: Dict[str, str] = dict(settings.PROMPT_REGISTRY_PINS or {})
+    pins: Dict[str, str] = _current_prompt_pins()
 
     if body.version is None:
         pins.pop(prompt_id, None)
@@ -6292,6 +6312,20 @@ def put_prompts_pin(body: PromptPinRequest) -> Dict[str, Any]:
         )
 
     env_io.write_setting("PROMPT_REGISTRY_PINS", pins)
+    # Keep a stored runtime-flags override in step (it would beat .env).
+    try:
+        import runtime_flags_writer  # noqa: PLC0415 - lazy
+
+        synced = runtime_flags_writer.sync_override_after_env_write(
+            "PROMPT_REGISTRY_PINS", pins, actor="pilots_api:prompts_pin",
+        )
+        if synced is not None and not synced.ok:
+            logger.warning(
+                "prompts pin: written to .env, but the stored runtime-flags "
+                "override could not be updated (%s).", synced.reason,
+            )
+    except Exception as exc:  # noqa: BLE001 - store sync failure is non-fatal
+        logger.warning("prompts pin: store-override sync failed (%s).", type(exc).__name__)
 
     return {
         "prompt_id": prompt_id,
