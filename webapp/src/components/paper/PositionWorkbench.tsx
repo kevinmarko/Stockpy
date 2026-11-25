@@ -679,7 +679,18 @@ export function PositionWorkbench({
           onSelect={selectAndReveal}
         />
       </div>
-      <div ref={detailRef} style={{ ...pane, scrollMarginTop: 16 }} aria-label="Position detail" role="region">
+      <div
+        ref={detailRef}
+        // Wide: the detail sits beside the list and stays in view while the list scrolls.
+        style={{
+          ...pane,
+          scrollMarginTop: 16,
+          ...(wide ? { position: "sticky", top: 0, maxHeight: "calc(100vh - 32px)", overflowY: "auto" } : null),
+        }}
+        data-testid="position-detail-pane"
+        aria-label="Position detail"
+        role="region"
+      >
         {selectedSymbol ? (
           <PositionDetail key={selectedSymbol} symbol={selectedSymbol} onTrade={onTrade} />
         ) : (

@@ -2692,12 +2692,26 @@ def _apply_fmp_analyst(dashboard_df: pd.DataFrame, deadline: Optional[float] = N
                         source=fetched.get("source", "fmp"),
                     )
                 else:
-                    # Persist a no-data sentinel so fresh_enough evaluates
-                    # True on subsequent cycles — prevents endlessly
-                    # re-fetching symbols with no analyst coverage.
-                    store.upsert_analyst_snapshot(
-                        sym, today_str, source="fmp-no-data",
-                    )
+                    # ``{}`` means "no coverage" OR "the fetch failed"
+                    # (outage, 429, rejected key): fetch_analyst_snapshot
+                    # cannot tell them apart. A sentinel is the newest row,
+                    # so it would shadow the last real consensus and stop the
+                    # retry for a day (CONSTRAINT #4). Write it only when the
+                    # symbol has no real observation archived: that still
+                    # stops endless re-fetching for uncovered symbols, while a
+                    # covered symbol keeps serving its archived consensus and
+                    # is retried next cycle.
+                    prev = store.get_analyst_snapshot(sym)
+                    if prev and prev.get("source") != "fmp-no-data":
+                        logger.info(
+                            "FMP analyst feed: empty fetch for %s (outage or lost coverage); "
+                            "no sentinel written, archived consensus kept (retried next cycle).",
+                            sym,
+                        )
+                    else:
+                        store.upsert_analyst_snapshot(
+                            sym, today_str, source="fmp-no-data",
+                        )
 
             snapshot = store.get_analyst_snapshot(sym)
             if not snapshot:

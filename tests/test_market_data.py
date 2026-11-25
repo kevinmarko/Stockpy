@@ -2552,3 +2552,128 @@ class TestFMPBarsFrozenPrimary:
                 CompositeProvider().get_intraday_bars("ET", lookback_days=60)  # new cache key
         subs = [r for r in caplog.records if "serving the WHOLE" in r.getMessage()]
         assert [r.levelno for r in subs] == [logging.WARNING, logging.INFO]
+
+
+# ---------------------------------------------------------------------------
+# Data-layer sweep 2026-11 (docs/known_issues/data_sweep_quotes_and_fmp_feeds_2026_11.md)
+# ---------------------------------------------------------------------------
+
+_BAD_FMP_PRICES = [0, 0.0, -1.5, float("nan"), float("inf"), float("-inf"), "nan"]
+
+
+class TestFMPQuoteRejectsUnusablePrice:
+    """P3: a 0 / negative / non-finite FMP price is treated exactly like a
+    missing price -- never a Quote, so the composite falls back and caches
+    nothing (CONSTRAINT #4)."""
+
+    @pytest.mark.parametrize("bad", _BAD_FMP_PRICES)
+    def test_single_quote_with_unusable_price_raises(self, monkeypatch, bad):
+        from data.market_data import FMPProvider, MarketDataError
+
+        monkeypatch.setattr(
+            "data.fmp_client.quote",
+            lambda symbol: [{"symbol": "AAPL", "price": bad, "timestamp": 1700000000}],
+        )
+        with pytest.raises(MarketDataError):
+            FMPProvider(api_key="test-key-abc123").get_latest_quote("AAPL")
+
+    @pytest.mark.parametrize("bad", _BAD_FMP_PRICES)
+    def test_batch_row_with_unusable_price_is_absent(self, monkeypatch, bad):
+        from data.market_data import FMPProvider
+
+        monkeypatch.setattr(
+            "data.fmp_client.batch_quote",
+            lambda symbols: [
+                {"symbol": "AAPL", "price": bad, "timestamp": 1700000000},
+                {"symbol": "MSFT", "price": 300.5, "timestamp": 1700000000},
+            ],
+        )
+        out = FMPProvider(api_key="test-key-abc123").get_quotes_batch(["AAPL", "MSFT"])
+        assert "AAPL" not in out
+        assert out["MSFT"].price == pytest.approx(300.5)
+        assert math.isnan(out["MSFT"].bid) and math.isnan(out["MSFT"].ask)
+
+    def test_composite_falls_back_to_yfinance_and_does_not_cache_zero_price(self, monkeypatch):
+        from data.market_data import CompositeProvider, YFinanceProvider
+
+        monkeypatch.setattr(
+            "data.fmp_client.quote",
+            lambda symbol: [{"symbol": "AAPL", "price": 0, "timestamp": 1700000000}],
+        )
+        with patch.multiple(
+            "settings.settings",
+            MARKET_DATA_PROVIDER="fmp", FMP_API_KEY="test-key", FMP_FALLBACK_ENABLED=True,
+            FMP_QUOTES_ENABLED=True, FMP_BARS_ENABLED=True, FUNDAMENTALS_SOURCE="yahoo",
+        ):
+            cp = CompositeProvider()
+            yf_quote = _make_fake_quote("AAPL", "yfinance")
+            with patch.object(YFinanceProvider, "get_latest_quote", return_value=yf_quote):
+                out = cp.get_latest_quote("AAPL")
+        assert out is yf_quote
+        assert out.price == pytest.approx(100.0)
+
+
+class TestYFinanceQuoteTimestampIsTheBarTime:
+    """O1: a yfinance quote's ``timestamp`` is the real time of yfinance's
+    newest 1-minute bar, never the fetch time; ``None`` with a reason when no
+    bar time is available."""
+
+    @staticmethod
+    def _bars(ts_utc: str, close: float) -> pd.DataFrame:
+        idx = pd.DatetimeIndex([pd.Timestamp(ts_utc)]).tz_convert("America/New_York")
+        return pd.DataFrame({"Close": [close]}, index=idx)
+
+    def _quote(self, fast_info, history):
+        from data.market_data import YFinanceProvider
+
+        mock_ticker = MagicMock()
+        mock_ticker.fast_info = fast_info
+        if isinstance(history, Exception):
+            mock_ticker.history.side_effect = history
+        else:
+            mock_ticker.history.return_value = history
+        with patch("yfinance.Ticker", return_value=mock_ticker):
+            return YFinanceProvider().get_latest_quote("AAPL"), mock_ticker
+
+    def test_last_price_quote_carries_the_newest_bar_time(self):
+        q, ticker = self._quote(
+            _FakeFastInfo(last_price=150.0), self._bars("2026-11-20 20:59:00+00:00", 150.0)
+        )
+        assert q.price == 150.0
+        assert q.timestamp == datetime(2026, 11, 20, 20, 59, tzinfo=timezone.utc)
+        assert q.timestamp.utcoffset().total_seconds() == 0
+        assert q.timestamp_unavailable_reason is None
+        assert q.is_stale is True
+        assert ticker.history.call_count == 1  # at most one extra call
+
+    def test_no_bars_gives_none_timestamp_with_reason(self):
+        q, _ = self._quote(_FakeFastInfo(last_price=150.0), pd.DataFrame())
+        assert q.price == 150.0
+        assert q.timestamp is None
+        assert q.timestamp_unavailable_reason
+
+    def test_bar_fetch_failure_gives_none_timestamp_not_now(self):
+        q, _ = self._quote(_FakeFastInfo(last_price=150.0), RuntimeError("rate limit"))
+        assert q.price == 150.0
+        assert q.timestamp is None
+        assert q.timestamp_unavailable_reason
+
+    def test_previous_close_fallback_with_a_newer_bar_is_not_stamped_with_it(self):
+        """previous_close is yesterday's close; today's bar (a different
+        price) does not date it -- age unknown, never "now"."""
+        q, _ = self._quote(
+            _FakeFastInfo(last_price=None, previous_close=142.0),
+            self._bars("2026-11-20 15:00:00+00:00", 145.0),
+        )
+        assert q.price == 142.0
+        assert q.timestamp is None
+        assert "previous_close" in (q.timestamp_unavailable_reason or "")
+
+    def test_previous_close_fallback_matching_the_newest_bar_uses_its_time(self):
+        q, _ = self._quote(
+            _FakeFastInfo(last_price=None, previous_close=142.0),
+            self._bars("2026-11-19 20:59:00+00:00", 142.0),
+        )
+        assert q.price == 142.0
+        assert q.timestamp == datetime(2026, 11, 19, 20, 59, tzinfo=timezone.utc)
+        assert q.timestamp_unavailable_reason is None

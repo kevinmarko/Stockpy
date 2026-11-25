@@ -95,14 +95,74 @@ def get_latest_prices(symbols: List[str]) -> Dict[str, float]:
     ``FMPPaperBroker`` fills with (that bar's own time within
     ``PAPER_FILL_MAX_QUOTE_AGE_SECONDS``); otherwise, or when that trade is
     not fresh, the symbol is left out (price unknown) and logged.
+
+    Concurrent calls for the same symbol set share one fetch
+    (:class:`_InFlightPrices`); nothing is kept once it finishes.
     """
-    import math
-
-    from data.market_data import get_provider
-
     clean_symbols = [str(s).strip().upper() for s in symbols if str(s).strip()]
     if not clean_symbols:
         return {}
+    key = tuple(sorted(set(clean_symbols)))
+    return _IN_FLIGHT.run(key, lambda: _fetch_latest_prices(clean_symbols))
+
+
+class _InFlightCall:
+    __slots__ = ("done", "result")
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.result: Optional[Dict[str, float]] = None
+
+
+class _InFlightPrices:
+    """Concurrent ``get_latest_prices`` calls for the same symbol set share one
+    fetch (the Paper Broker screen asks ``/account`` and ``/portfolio`` at
+    once, and both mark the same positions; each would miss the quote cache
+    and send its own ``/batch-quote``).
+
+    An entry lives only while its fetch runs and no result is kept after it,
+    so freshness is exactly the quote cache's. A caller that joins waits at
+    most ``_IN_FLIGHT_WAIT_SECONDS``; if the first fetch is slower than that,
+    raised, or priced nothing (``_fetch_latest_prices`` turns a provider
+    failure into ``{}``), the caller fetches on its own, as it did before
+    calls were shared.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._calls: Dict[Tuple[str, ...], _InFlightCall] = {}
+
+    def run(self, key: Tuple[str, ...], fetch: Any) -> Dict[str, float]:
+        with self._lock:
+            call = self._calls.get(key)
+            leader = call is None
+            if leader:
+                call = _InFlightCall()
+                self._calls[key] = call
+        if not leader:
+            if call.done.wait(_IN_FLIGHT_WAIT_SECONDS) and call.result:
+                return dict(call.result)
+            return fetch()
+        try:
+            call.result = fetch()
+            return dict(call.result)
+        finally:
+            with self._lock:
+                self._calls.pop(key, None)
+            call.done.set()
+
+
+# The wait is a bound, not a guess at fetch time: past it the joiner just pays
+# for its own fetch, as it did before calls were shared.
+_IN_FLIGHT_WAIT_SECONDS = 30.0
+_IN_FLIGHT = _InFlightPrices()
+
+
+def _fetch_latest_prices(clean_symbols: List[str]) -> Dict[str, float]:
+    """``get_latest_prices`` without the call sharing."""
+    import math
+
+    from data.market_data import get_provider
 
     try:
         quotes = get_provider().get_quotes_batch(clean_symbols)

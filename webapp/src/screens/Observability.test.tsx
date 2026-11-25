@@ -613,6 +613,9 @@ describe("Observability (Mission Control) screen — macro regime gate toggle", 
         written: ["MACRO_REGIME_GATE_ENABLED"],
         enabled: false,
         applies: "next_daemon_restart",
+        ok: true,
+        store_override_synced: false,
+        store_conflict: null,
         note: "Written to .env.",
       });
     renderScreen();
@@ -647,6 +650,9 @@ describe("Observability (Mission Control) screen — macro regime gate toggle", 
         written: ["MACRO_REGIME_GATE_ENABLED"],
         enabled: true,
         applies: "next_daemon_restart",
+        ok: true,
+        store_override_synced: false,
+        store_conflict: null,
         note: "Written to .env.",
       });
     renderScreen();
@@ -661,6 +667,30 @@ describe("Observability (Mission Control) screen — macro regime gate toggle", 
     await waitFor(() =>
       expect(putSpy).toHaveBeenCalledWith(true, "re-enabling before going live")
     );
+  });
+
+  it("warns when a stored override could not be updated (ok=false)", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, "getObservabilitySummary").mockResolvedValue({
+      ...WRITABLE_ON,
+      regime: { ...WRITABLE_ON.regime, macro_regime_gate_enabled: false },
+    });
+    vi.spyOn(api, "putMacroGate").mockResolvedValueOnce({
+      written: ["MACRO_REGIME_GATE_ENABLED"],
+      enabled: true,
+      applies: "next_daemon_restart",
+      ok: false,
+      store_override_synced: false,
+      store_conflict: "store is read-only",
+      note: "Written to .env, but a stored runtime-flags override of this key could not be updated (store is read-only). The stored value still wins until it is cleared (Settings → Feature Flags).",
+    });
+    renderScreen();
+
+    await user.click(await screen.findByRole("switch", { name: /Macro regime gate: OFF/ }));
+    await user.type(screen.getByLabelText("Reason"), "re-enabling");
+    await user.click(screen.getByRole("button", { name: "Enable" }));
+
+    expect(await screen.findByText(/The stored value still wins/)).toBeInTheDocument();
   });
 
   it("shows a caution note when the gate is off", async () => {

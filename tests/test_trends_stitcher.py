@@ -3,7 +3,6 @@
 Unit tests for data/trends_stitcher.py:
 - GoogleTrendsStitcher (overlapping window stitching & scaling factor alignment)
 - ASVICalculator (Abnormal Search Volume Index calculation & no-lookahead verification)
-- FMPDataLoader (OHLCV ingestion & technical indicators EMA/MACD/RSI-14)
 """
 
 from datetime import date
@@ -17,7 +16,6 @@ import pytest
 from data.trends_stitcher import (
     GoogleTrendsStitcher,
     ASVICalculator,
-    FMPDataLoader,
 )
 
 
@@ -486,39 +484,4 @@ class TestASVICalculator:
             rtol=1e-12,
             atol=1e-12,
             err_msg="Lookahead bias detected! Modifying future SVI changed historical ASVI.",
-        )
-
-
-class TestFMPDataLoader:
-    """Tests for FMP data loader and technical indicators calculation."""
-
-    def test_fetch_historical_ohlcv(self):
-        loader = FMPDataLoader()
-        df = loader.fetch_historical_ohlcv("AAPL", start_date="2026-01-01", end_date="2026-03-31")
-
-        assert not df.empty
-        assert list(df.columns) == ["open", "high", "low", "close", "volume"]
-        assert (df["high"] >= df["low"]).all()
-        assert (df["close"] > 0).all()
-        assert (df["volume"] > 0).all()
-
-    def test_compute_technical_indicators(self):
-        loader = FMPDataLoader()
-        df_raw = loader.fetch_historical_ohlcv("NVDA", start_date="2026-01-01", end_date="2026-06-30")
-        df_tech = loader.compute_technical_indicators(df_raw)
-
-        expected_cols = ["ema_12", "ema_26", "macd", "macd_signal", "macd_hist", "rsi_14"]
-        for col in expected_cols:
-            assert col in df_tech.columns, f"Missing indicator column: {col}"
-            assert not df_tech[col].isna().any(), f"NaN values found in {col}"
-
-        # RSI must be strictly bounded in [0, 100]
-        assert (df_tech["rsi_14"] >= 0.0).all()
-        assert (df_tech["rsi_14"] <= 100.0).all()
-
-        # MACD math definition: macd = ema_12 - ema_26
-        np.testing.assert_allclose(
-            df_tech["macd"].values,
-            (df_tech["ema_12"] - df_tech["ema_26"]).values,
-            rtol=1e-6,
         )

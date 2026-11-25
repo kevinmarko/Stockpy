@@ -5428,8 +5428,15 @@ class TestPromptsPinWrite:
 
     def setup_method(self):
         _reset_prompt_registry_singleton()
+        # The pin merge base is the .env value (api/pilots_api.py
+        # _current_prompt_pins); never read the operator's real .env here.
+        self._env_read = mock.patch.object(
+            pilots_api.env_io, "get_value", return_value=""
+        )
+        self._env_read.start()
 
     def teardown_method(self):
+        self._env_read.stop()
         _reset_prompt_registry_singleton()
 
     def test_fails_closed_when_prompt_registry_writes_disabled(self):

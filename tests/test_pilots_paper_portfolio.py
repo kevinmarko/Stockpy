@@ -486,3 +486,20 @@ def test_portfolio_reuses_snapshot_ids_without_a_second_positions_read(marks, mo
         row = (out.get("positions") or out["legs"])[0]
         assert row.get("session_error") is None
         assert row["entry_session"] is not None or row["entry_session_source"] is None
+
+
+def test_compute_portfolio_marks_the_positions_once(store, marks, monkeypatch):
+    """One DB read and one live mark per /portfolio (was two: get_open_positions
+    then get_account each priced every position)."""
+    _add_position(store, "AAPL", "main_pipeline", 10.0, 100.0)
+    marks["AAPL"] = 110.0
+    calls = []
+    real = pas._fetch_stock_prices
+    monkeypatch.setattr(pas, "_fetch_stock_prices", lambda symbols: calls.append(list(symbols)) or real(symbols))
+
+    out = pp.compute_portfolio(now=NOW)
+
+    assert calls == [["AAPL"]]
+    assert out["error"] is None
+    assert out["account"]["equity"] == pytest.approx(10_000.0 + 1_100.0)
+    assert out["positions"][0]["market_value"] == pytest.approx(1_100.0)

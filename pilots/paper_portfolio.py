@@ -150,8 +150,12 @@ def _position_rows(store: Any, now: datetime) -> Tuple[
     does it): the detail view needs them for one symbol only. ``snapshot_ids``
     is ``{(strategy_id, SYMBOL): entry_snapshot_id}`` when the entry-time read
     also returned it (one ``paper_positions`` query), else None."""
-    snapshots = store.get_open_positions()
-    account = store.get_account()
+    both_fn = getattr(store, "get_account_and_positions", None)
+    if both_fn is not None:  # one DB read and one live mark for both
+        account, snapshots = both_fn()
+    else:
+        snapshots = store.get_open_positions()
+        account = store.get_account()
     equity = _finite(getattr(account, "equity", None))
     cash = _finite(getattr(account, "cash", None))
 

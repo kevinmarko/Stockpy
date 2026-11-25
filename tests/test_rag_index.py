@@ -624,3 +624,192 @@ def test_no_test_module_imports_faiss_outside_the_subprocess_classes():
         f"{offenders}. Put real-faiss tests in those classes so they run in "
         "the isolated child (see _REAL_FAISS_CHILD_ONLY)."
     )
+
+
+# ---------------------------------------------------------------------------
+# Bug sweep 2026-11 (data layer, P7): DB "indexed" markers vs the on-disk index.
+# A fake in-memory ``faiss`` module (installed into sys.modules for one test
+# only) stands in for faiss-cpu, which is not installed / not loadable here.
+# docs/known_issues/data_sweep_paper_rag_jules_2026_11.md
+# ---------------------------------------------------------------------------
+
+
+class _FakeIDMapIndex:
+    def __init__(self, d):
+        self.d = d
+        self._vecs: dict = {}
+
+    @property
+    def ntotal(self):
+        return len(self._vecs)
+
+    def add_with_ids(self, x, ids):
+        for row, iid in zip(x, ids):
+            self._vecs[int(iid)] = [float(v) for v in row]
+
+    def remove_ids(self, ids):
+        n = 0
+        for iid in ids:
+            n += self._vecs.pop(int(iid), None) is not None
+        return n
+
+    def search(self, x, k):
+        q = [float(v) for v in x[0]]
+        scored = sorted(
+            ((sum(a * b for a, b in zip(q, v)), iid) for iid, v in self._vecs.items()),
+            reverse=True,
+        )[:k]
+        return [[s for s, _ in scored]], [[iid for _, iid in scored]]
+
+
+def _make_fake_faiss(write_hook=None):
+    import json
+    import types
+
+    mod = types.ModuleType("faiss")
+    mod.writes = []
+
+    def IndexFlatIP(d):
+        return d
+
+    def IndexIDMap(base):
+        return _FakeIDMapIndex(base)
+
+    def write_index(index, path):
+        mod.writes.append(path)
+        payload = json.dumps({"d": index.d, "vecs": {str(k): v for k, v in index._vecs.items()}})
+        if write_hook is not None:
+            write_hook(path, payload)
+            return
+        with open(path, "w") as fh:
+            fh.write(payload)
+
+    def read_index(path):
+        with open(path) as fh:
+            data = json.loads(fh.read())  # raises on a corrupt file
+        idx = _FakeIDMapIndex(int(data["d"]))
+        idx._vecs = {int(k): v for k, v in data["vecs"].items()}
+        return idx
+
+    mod.IndexFlatIP = IndexFlatIP
+    mod.IndexIDMap = IndexIDMap
+    mod.write_index = write_index
+    mod.read_index = read_index
+    mod.omp_set_num_threads = lambda n: None
+    return mod
+
+
+@pytest.fixture
+def fake_faiss(monkeypatch):
+    mod = _make_fake_faiss()
+    monkeypatch.setitem(sys.modules, "faiss", mod)
+    return mod
+
+
+
+def _since():
+    from datetime import datetime, timezone
+    return datetime(2020, 1, 1, tzinfo=timezone.utc)
+
+
+_VECS = {"doc-a": [1.0, 0.0, 0.0], "doc-b": [0.0, 1.0, 0.0]}
+
+
+class TestIndexMarkersMatchTheOnDiskIndex:
+    def test_failed_index_write_records_no_indexed_rows(self, monkeypatch, tmp_path):
+        """A failed index write used to leave every document of the batch
+        marked indexed in the DB while missing from the index file."""
+        def boom(path, payload):
+            raise OSError("disk full")
+
+        monkeypatch.setitem(sys.modules, "faiss", _make_fake_faiss(write_hook=boom))
+        store = FakeRagStore([_doc(1, "doc-a"), _doc(2, "doc-b")])
+        vs = DocumentVectorStore(
+            index_path=str(tmp_path / "index.faiss"), store=store,
+            embedding_provider=FakeEmbeddingProvider(_VECS),
+        )
+        assert vs.index_new_documents(since=_since()) == 0
+        assert store.get_rag_indexed_doc_count() == 0
+
+        # Once the write works, the same documents are indexed and searchable.
+        monkeypatch.setitem(sys.modules, "faiss", _make_fake_faiss())
+        vs2 = DocumentVectorStore(
+            index_path=str(tmp_path / "index.faiss"), store=store,
+            embedding_provider=FakeEmbeddingProvider(_VECS),
+        )
+        assert vs2.index_new_documents(since=_since()) == 2
+        assert store.get_rag_indexed_doc_count() == 2
+        fresh = DocumentVectorStore(index_path=str(tmp_path / "index.faiss"), store=store)
+        assert [d.ingest_id for d in fresh.search([1.0, 0.0, 0.0], k=1)] == [1]
+
+    def test_index_write_is_atomic(self, monkeypatch, tmp_path):
+        """The index is written to a temp file in the same directory and
+        os.replace'd in, so a write that dies half-way never truncates the
+        existing good index."""
+        index_path = tmp_path / "index.faiss"
+        mod = _make_fake_faiss()
+        monkeypatch.setitem(sys.modules, "faiss", mod)
+        store = FakeRagStore([_doc(1, "doc-a")])
+        vs = DocumentVectorStore(
+            index_path=str(index_path), store=store,
+            embedding_provider=FakeEmbeddingProvider(_VECS),
+        )
+        assert vs.index_new_documents(since=_since()) == 1
+        assert mod.writes and all(w != str(index_path) for w in mod.writes)
+        assert all(os.path.dirname(w) == str(tmp_path) for w in mod.writes)
+        good = index_path.read_text()
+
+        def half_write(path, payload):
+            with open(path, "w") as fh:
+                fh.write(payload[:5])
+            raise OSError("killed mid-write")
+
+        monkeypatch.setitem(sys.modules, "faiss", _make_fake_faiss(write_hook=half_write))
+        store._pending[2] = _doc(2, "doc-b")
+        vs2 = DocumentVectorStore(
+            index_path=str(index_path), store=store,
+            embedding_provider=FakeEmbeddingProvider(_VECS),
+        )
+        assert vs2.index_new_documents(since=_since()) == 0
+        assert index_path.read_text() == good
+        assert sorted(store._indexed) == [1]
+        assert [p.name for p in tmp_path.iterdir()] == ["index.faiss"]  # no temp left
+
+    def test_unreadable_index_clears_markers_so_documents_are_reindexed(self, fake_faiss, tmp_path):
+        """A corrupt index file used to make the next load start an empty
+        index while every DB row stayed "indexed", so those documents were
+        never searchable again."""
+        index_path = tmp_path / "index.faiss"
+        store = FakeRagStore([_doc(1, "doc-a"), _doc(2, "doc-b")])
+        vs = DocumentVectorStore(
+            index_path=str(index_path), store=store,
+            embedding_provider=FakeEmbeddingProvider(_VECS),
+        )
+        assert vs.index_new_documents(since=_since()) == 2
+        index_path.write_text("not an index")  # corrupted on disk
+
+        vs2 = DocumentVectorStore(
+            index_path=str(index_path), store=store,
+            embedding_provider=FakeEmbeddingProvider(_VECS),
+        )
+        assert vs2.index_new_documents(since=_since()) == 2
+        assert store.get_rag_indexed_doc_count() == 2
+        fresh = DocumentVectorStore(index_path=str(index_path), store=store)
+        assert [d.ingest_id for d in fresh.search([0.0, 1.0, 0.0], k=1)] == [2]
+
+    def test_missing_index_file_with_marked_rows_reindexes(self, fake_faiss, tmp_path):
+        index_path = tmp_path / "index.faiss"
+        store = FakeRagStore([_doc(1, "doc-a")])
+        vs = DocumentVectorStore(
+            index_path=str(index_path), store=store,
+            embedding_provider=FakeEmbeddingProvider(_VECS),
+        )
+        assert vs.index_new_documents(since=_since()) == 1
+        index_path.unlink()
+
+        vs2 = DocumentVectorStore(
+            index_path=str(index_path), store=store,
+            embedding_provider=FakeEmbeddingProvider(_VECS),
+        )
+        assert vs2.index_new_documents(since=_since()) == 1
+        assert index_path.exists()

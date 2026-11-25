@@ -113,7 +113,7 @@ from typing import Any, Dict, List, Literal, Optional, Union
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from api._redact import install_redacting_exception_handler, redact_line
 from numeric_utils import safe_float as _safe_float
 
@@ -708,6 +708,8 @@ class PilotSimulationRequest(BaseModel):
     real current portfolio — must be positive (a zero/negative allocation
     isn't a "what-if", it's a no-op or a withdrawal, neither of which this
     endpoint models)."""
+    # NaN/Infinity rejected with a 422 (docs/known_issues/pilots_api_nonfinite_request_bodies_2026_11.md).
+    model_config = ConfigDict(allow_inf_nan=False)
 
     allocation_amount: float = Field(..., gt=0.0)
 
@@ -767,6 +769,8 @@ class DecisionCreateRequest(BaseModel):
     journal (``gui/decision_log.py``). ``action_taken`` is validated against the
     ``{acted, passed, modified}`` set (422 with a stable ``invalid_action`` tag
     otherwise — the frontend branches on the tag, not the message)."""
+    # NaN/Infinity rejected with a 422 (docs/known_issues/pilots_api_nonfinite_request_bodies_2026_11.md).
+    model_config = ConfigDict(allow_inf_nan=False)
 
     symbol: str = Field(..., min_length=1)
     action_taken: str = Field(..., min_length=1)
@@ -1977,18 +1981,83 @@ def put_macro_gate(body: MacroGateUpdateRequest) -> Dict[str, Any]:
     ``"next_daemon_restart"`` and the echoed ``enabled`` reflects the REQUEST
     BODY, not ``settings`` (which would return the stale pre-write value and
     read as a failed write). ``reason`` is required non-empty (fat-finger
-    guard, not a security control) but is not persisted anywhere today."""
+    guard, not a security control) but is not persisted anywhere today.
+
+    The runtime-flags store beats ``.env``, so a stored override of this key
+    (e.g. from the Feature Flags editor) is rewritten too; otherwise turning
+    the veto back ON here returned success while the stored ``false`` kept it
+    bypassed (docs/known_issues/macro_gate_toggle_ignores_runtime_flags_override_2026_11.md).
+    ``store_override_synced`` says whether a stored override was rewritten;
+    when one exists but could not be, ``ok`` is ``False`` and
+    ``store_conflict`` says why -- never a success that is not in force.
+
+    Deliberately NO DANGEROUS_KEYS key-name echo (``confirm``) on this
+    toggle (operator decision, 2026-11-25: keep it easy to turn off and on):
+    the command token, ``MACRO_GATE_WRITES_ENABLED`` and the reason box are
+    its gates."""
     env_io.write_setting("MACRO_REGIME_GATE_ENABLED", body.enabled)
+    sync = _sync_macro_gate_store_override(body.enabled)
+    if sync["store_conflict"]:
+        note = (
+            "Written to .env, but a stored runtime-flags override of this key "
+            f"could not be updated ({sync['store_conflict']}). The stored value "
+            "still wins until it is cleared (Settings → Feature Flags)."
+        )
+    elif sync["store_override_synced"]:
+        note = (
+            "Written to .env and to the runtime-flags store override (which beats "
+            ".env); the daemon applies it at its next flags refresh."
+        )
+    else:
+        note = (
+            "Written to .env. settings is not patched in-process — this API "
+            "and any already-launched pipeline still use the previous value "
+            "until restarted."
+        )
     return {
         "written": ["MACRO_REGIME_GATE_ENABLED"],
         "enabled": body.enabled,
         "applies": "next_daemon_restart",
-        "note": (
-            "Written to .env. settings is not patched in-process — this API "
-            "and any already-launched pipeline still use the previous value "
-            "until restarted."
-        ),
+        "ok": sync["store_conflict"] is None,
+        "store_override_synced": sync["store_override_synced"],
+        "store_conflict": sync["store_conflict"],
+        "note": note,
     }
+
+
+def _sync_macro_gate_store_override(enabled: bool) -> Dict[str, Any]:
+    """Rewrite a stored runtime-flags override of ``MACRO_REGIME_GATE_ENABLED``
+    after the ``.env`` write. Never raises (CONSTRAINT #6).
+
+    ``{"store_override_synced": bool, "store_conflict": Optional[str]}``: no
+    stored override -> ``(False, None)`` (the ``.env`` write is in force); a
+    rewritten one -> ``(True, None)``; one that could not be rewritten, or a
+    sync that failed outright (so whether one exists is unknown) -> a
+    conflict reason, reported rather than assumed away."""
+    try:
+        import runtime_flags_writer  # noqa: PLC0415 - lazy, like _apply_live_overrides
+
+        result = runtime_flags_writer.sync_override_after_env_write(
+            "MACRO_REGIME_GATE_ENABLED", enabled, actor="pilots_api:macro_gate",
+        )
+    except Exception as exc:  # noqa: BLE001 - reported as a conflict, never raised
+        logger.warning("macro gate: runtime-flags store sync failed (%s).", type(exc).__name__)
+        return {
+            "store_override_synced": False,
+            "store_conflict": f"runtime-flags store sync failed ({type(exc).__name__}); only .env was written",
+        }
+    if result is None:
+        return {"store_override_synced": False, "store_conflict": None}
+    if not getattr(result, "ok", False):
+        reason = str(getattr(result, "reason", None) or "runtime-flags store write refused")
+        logger.warning("macro gate: stored override could not be updated (%s).", reason)
+        return {"store_override_synced": False, "store_conflict": reason}
+    if getattr(result, "applied_value", enabled) != enabled:
+        return {
+            "store_override_synced": True,
+            "store_conflict": "a shell environment variable pins this key to a different value",
+        }
+    return {"store_override_synced": True, "store_conflict": None}
 
 
 @app.get("/observability/logs", dependencies=[Depends(require_read_token)])
@@ -2164,11 +2233,22 @@ def get_execution_queue(
     raw snapshot totals. Never 500s."""
     snapshot = execution_panel.read_execution_queue()
     if snapshot is None:
+        # No queue file: report the live kill switch and the configured mode /
+        # cap rather than a hard-coded "inactive / off / $0" (CONSTRAINT #4) --
+        # the switch can be on with no queue written (e.g. after
+        # /automation/pause). An unreadable switch reads as active (fail closed,
+        # as queue_builder does). docs/known_issues/
+        # execution_queue_empty_branch_fabricated_state_2026_11.md
+        try:
+            ks_active = bool(GlobalKillSwitch().is_active())
+        except Exception as exc:  # noqa: BLE001 - display only; fail closed
+            logger.warning("execution-queue: kill-switch read failed (%s); reporting active.", type(exc).__name__)
+            ks_active = True
         return {
             "generated_at": None,
-            "mode": "off",
-            "kill_switch_active": False,
-            "max_notional_per_order": 0.0,
+            "mode": str(settings.ROBINHOOD_EXECUTION_MODE),
+            "kill_switch_active": ks_active,
+            "max_notional_per_order": float(settings.ROBINHOOD_MAX_NOTIONAL_PER_ORDER),
             "n_intents": 0,
             "n_placeable": 0,
             "stale": False,
@@ -3572,6 +3652,28 @@ def set_llm_setting(body: LlmSettingUpdateRequest) -> Dict[str, Any]:
         applied_value = getattr(settings, body.key)
 
     env_io.write_setting(body.key, body.value)
+    # A stored runtime-flags override of this key beats .env (and is re-applied
+    # on every daemon refresh/restart), so it is rewritten too or the old value
+    # silently comes back. Several of these keys are also live-applied into the
+    # store by PUT /settings/sentiment and /settings/reference. Best-effort:
+    # the .env write above stands (docs/known_issues/
+    # llm_setting_write_ignores_runtime_flags_override_2026_11.md).
+    try:
+        import runtime_flags_writer  # noqa: PLC0415 - lazy, like _apply_live_overrides
+
+        synced = runtime_flags_writer.sync_override_after_env_write(
+            body.key, applied_value, actor="pilots_api:llm_setting",
+        )
+        if synced is not None and not synced.ok:
+            logger.warning(
+                "llm setting: %s written to .env, but the stored runtime-flags "
+                "override could not be updated (%s).", body.key, synced.reason,
+            )
+    except Exception as exc:  # noqa: BLE001 - store sync failure is non-fatal
+        logger.warning(
+            "llm setting: store-override sync for %s failed (%s).",
+            body.key, type(exc).__name__,
+        )
     return {
         "written": [body.key],
         "value": applied_value,
@@ -6192,6 +6294,26 @@ def get_prompt(prompt_id: str, version: Optional[str] = Query(default=None)) -> 
     return prompt_registry_reader.get_prompt_body(prompt_id, version=version)
 
 
+def _current_prompt_pins() -> Dict[str, str]:
+    """Merge base for ``PUT /prompts/pin``: the pins already in ``.env``.
+
+    The endpoint writes ``.env`` only and never patches ``settings``, so the
+    in-process ``settings.PROMPT_REGISTRY_PINS`` is stale after the first pin;
+    merging onto it made a second pin (before a restart) silently drop the
+    first (docs/known_issues/prompt_pin_second_write_drops_first_2026_11.md).
+    Falls back to ``settings`` when ``.env`` has no value or an unparseable /
+    non-dict one."""
+    try:
+        raw = env_io.get_value("PROMPT_REGISTRY_PINS", "")
+        if raw and raw.strip():
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return {str(k): str(v) for k, v in parsed.items()}
+    except Exception as exc:  # noqa: BLE001 - fall back to the live view
+        logger.warning("prompts pin: could not read .env pins (%s); using settings.", type(exc).__name__)
+    return dict(settings.PROMPT_REGISTRY_PINS or {})
+
+
 @app.put(
     "/prompts/pin",
     dependencies=[
@@ -6230,7 +6352,7 @@ def put_prompts_pin(body: PromptPinRequest) -> Dict[str, Any]:
             detail={"error": "invalid_prompt_id", "message": "prompt_id must not be empty."},
         )
 
-    pins: Dict[str, str] = dict(settings.PROMPT_REGISTRY_PINS or {})
+    pins: Dict[str, str] = _current_prompt_pins()
 
     if body.version is None:
         pins.pop(prompt_id, None)
@@ -6255,6 +6377,20 @@ def put_prompts_pin(body: PromptPinRequest) -> Dict[str, Any]:
         )
 
     env_io.write_setting("PROMPT_REGISTRY_PINS", pins)
+    # Keep a stored runtime-flags override in step (it would beat .env).
+    try:
+        import runtime_flags_writer  # noqa: PLC0415 - lazy
+
+        synced = runtime_flags_writer.sync_override_after_env_write(
+            "PROMPT_REGISTRY_PINS", pins, actor="pilots_api:prompts_pin",
+        )
+        if synced is not None and not synced.ok:
+            logger.warning(
+                "prompts pin: written to .env, but the stored runtime-flags "
+                "override could not be updated (%s).", synced.reason,
+            )
+    except Exception as exc:  # noqa: BLE001 - store sync failure is non-fatal
+        logger.warning("prompts pin: store-override sync failed (%s).", type(exc).__name__)
 
     return {
         "prompt_id": prompt_id,
@@ -6315,10 +6451,16 @@ def post_rag_query(body: RagQueryRequest) -> Dict[str, Any]:
 
 
 class PaperBrokerResetRequest(BaseModel):
+    # NaN/Infinity rejected with a 422 (docs/known_issues/pilots_api_nonfinite_request_bodies_2026_11.md).
+    model_config = ConfigDict(allow_inf_nan=False)
+
     cash: Optional[float] = Field(default=None, gt=0)
 
 
 class EquityOrderRequestModel(BaseModel):
+    # NaN/Infinity rejected with a 422 (docs/known_issues/pilots_api_nonfinite_request_bodies_2026_11.md).
+    model_config = ConfigDict(allow_inf_nan=False)
+
     symbol: str
     side: Optional[str] = "buy"
     quantity: Optional[float] = None
@@ -6343,30 +6485,59 @@ class RollOrderRequest(BaseModel):
 
 @app.get("/pilots/paper-broker/account", dependencies=[Depends(require_read_token)])
 def get_paper_broker_account() -> Dict[str, Any]:
-    from pilots.paper_broker import get_account
-    return get_account()
+    """Paper account totals (pilots/paper_broker.py::get_account). Never 500s: a
+    failure is all-None numbers with ``error`` set, never a fabricated 0."""
+    try:
+        from pilots.paper_broker import get_account
+        return get_account()
+    except Exception as exc:  # noqa: BLE001 -- honest unavailable shape, never a 500
+        logger.warning("GET /pilots/paper-broker/account failed: %s", exc)
+        return {"equity": None, "cash": None, "buying_power": None, "unpriced_symbols": None,
+                "error": f"paper account unavailable: {type(exc).__name__}: {exc}"}
 
 @app.get("/pilots/paper-broker/positions", dependencies=[Depends(require_read_token)])
 def get_paper_broker_positions() -> List[Dict[str, Any]]:
-    from pilots.paper_broker import get_positions
-    return get_positions()
+    """Open paper positions. A read failure is a 503, never an empty list (which
+    would claim "no positions")."""
+    try:
+        from pilots.paper_broker import get_positions
+        return get_positions()
+    except Exception as exc:  # noqa: BLE001 -- 503, never a fabricated empty list
+        logger.warning("GET /pilots/paper-broker/positions failed: %s", exc)
+        raise HTTPException(
+            status_code=503, detail=f"paper positions unavailable: {type(exc).__name__}: {exc}",
+        ) from exc
 
 @app.get("/pilots/paper-broker/orders", dependencies=[Depends(require_read_token)])
 def get_paper_broker_orders(
     status: Optional[str] = None, limit: int = Query(100, ge=1, le=1000),
 ) -> List[Dict[str, Any]]:
-    """Recent paper orders with their session (order_kind / order time) and fill quote."""
-    from pilots.paper_broker import get_orders
-    return get_orders(status=status, limit=limit)
+    """Recent paper orders with their session (order_kind / order time) and fill quote.
+    A read failure is a 503, never an empty list (which would claim "no orders")."""
+    try:
+        from pilots.paper_broker import get_orders
+        return get_orders(status=status, limit=limit)
+    except Exception as exc:  # noqa: BLE001 -- 503, never a fabricated empty list
+        logger.warning("GET /pilots/paper-broker/orders failed: %s", exc)
+        raise HTTPException(
+            status_code=503, detail=f"paper orders unavailable: {type(exc).__name__}: {exc}",
+        ) from exc
 
 @app.get("/pilots/paper-broker/closed-trades", dependencies=[Depends(require_read_token)])
 def get_paper_broker_closed_trades(
     symbol: Optional[str] = None, limit: int = Query(100, ge=1, le=1000),
 ) -> List[Dict[str, Any]]:
     """Realized-PnL history for flattened/expired/rolled paper positions, with
-    each trade's entry and exit session."""
-    from pilots.paper_broker import get_closed_trades
-    return get_closed_trades(symbol=symbol, limit=limit)
+    each trade's entry and exit session. A read failure is a 503, never an empty
+    list (which would claim "no closed trades")."""
+    try:
+        from pilots.paper_broker import get_closed_trades
+        return get_closed_trades(symbol=symbol, limit=limit)
+    except Exception as exc:  # noqa: BLE001 -- 503, never a fabricated empty list
+        logger.warning("GET /pilots/paper-broker/closed-trades failed: %s", exc)
+        raise HTTPException(
+            status_code=503, detail=f"paper closed trades unavailable: {type(exc).__name__}: {exc}",
+        ) from exc
 
 @app.get("/pilots/paper-broker/session", dependencies=[Depends(require_read_token)])
 def get_paper_broker_session() -> Dict[str, Any]:
