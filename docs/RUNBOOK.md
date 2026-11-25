@@ -1562,6 +1562,30 @@ Like every `local_ci.py` run, its pytest suite takes the machine-wide suite lock
 (`<LOCAL_DATA_ROOT>/locks/local_ci_suite.lock`), so if a PR gate is still running at 22:30 the
 nightly run waits for it instead of running a second suite beside it.
 
+**Memory guard (2026-11-25).** The Mac mini has 16 GB, and on 2026-11-25 the Claude app crashed
+out of RAM while test suites, webapp builds, the daemon and several agent sessions ran at once
+(`docs/known_issues/mac_mini_ram_exhaustion_2026_11.md`). So the nightly run:
+
+- runs at most **2 xdist workers** (`NIGHTLY_CI_MAX_WORKERS`), and `--workers auto` everywhere now
+  keeps 3 GiB free for the rest of the machine before sizing workers;
+- **starts only when the Mac has room** (`--precheck-gib`): at least 5 GiB available
+  (`NIGHTLY_CI_MIN_FREE_GIB`), macOS memory pressure "normal", and no other test suite, vitest or
+  webapp build running (an agent's bare `pytest -n 3` counts, even though it skips the suite lock).
+  It looks again every minute for up to an hour (`NIGHTLY_CI_PRECHECK_WAIT_SECONDS`). If the Mac
+  never frees up, nothing runs and `last_status` reads `exit=deferred`; that is not a red run, but
+  a few deferred nights in a row mean the full suite is not being checked, so free the Mac up;
+- **stops itself** if free memory stays under 1 GiB or pressure turns "critical" mid-run (every
+  `local_ci.py` run does this, `--abort-below-gib`): the suite is killed and reported ERROR
+  "aborted to protect the machine". A red CI run is cheap; a Mac that starts killing apps is not.
+
+To change a threshold, add it to the installed plist's `EnvironmentVariables` (e.g.
+`NIGHTLY_CI_MAX_WORKERS`) and `launchctl unload` / `load` it again.
+
+Check the Mac's memory by hand (cheap, read-only): `memory_pressure | tail -1` (free percentage),
+`sysctl kern.memorystatus_vm_pressure_level` (1 normal, 2 warn, 4 critical) and
+`sysctl vm.swapusage`. The daemon logs its own RSS after every cycle (`Daemon memory (after run …)`)
+and alerts above `DAEMON_MEMORY_WARN_RSS_GB`.
+
 `install_schedule.command` does **not** install it. Install it by hand, from the repo root:
 
 ```bash

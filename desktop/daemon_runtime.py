@@ -715,6 +715,7 @@ class OrchestratorDaemon:
         # periodic chance to check) still detects a stall the moment anyone
         # triggers or polls a run.
         self._start_background_stall_check()
+        self._start_background_memory_check()
         with self._lock:
             if self._current_run_id is not None:
                 return TriggerResult(
@@ -794,6 +795,18 @@ class OrchestratorDaemon:
         self._start_single_flight(
             "_stall_check_thread", self.maybe_alert_on_pipeline_stall,
             "OrchestratorDaemon-stall-check", enabled,
+        )
+
+    def _start_background_memory_check(self) -> None:
+        """Run ``maybe_warn_on_memory`` on a single-flight daemon thread (its
+        alert is network I/O, and psutil's process walk is not free). Never raises."""
+        try:
+            enabled = bool(settings.DAEMON_MEMORY_GUARD_ENABLED)
+        except Exception:  # noqa: BLE001 - CONSTRAINT #6
+            return
+        self._start_single_flight(
+            "_memory_check_thread", self.maybe_warn_on_memory,
+            "OrchestratorDaemon-memory-check", enabled,
         )
 
     def _start_background_google_trends_refresh(self) -> None:
@@ -1050,6 +1063,10 @@ class OrchestratorDaemon:
         finally:
             with self._lock:
                 self._pending_history_writes -= 1
+
+        # One memory line per cycle (and an alert if it is high). After the run
+        # slot is freed, so it never delays the next POST /run. Never raises.
+        self.maybe_warn_on_memory(context=f"after run {run_id}")
 
     def _get_run_history_store(self) -> Any:
         """The daemon's one write-mode ``RunHistoryStore``, built on first
@@ -1474,6 +1491,59 @@ class OrchestratorDaemon:
         except Exception:  # noqa: BLE001 - CONSTRAINT #6, this check must never break the caller
             logger.warning("maybe_alert_on_pipeline_stall: unexpected failure", exc_info=True)
 
+
+    def maybe_warn_on_memory(self, context: str = "timer wake") -> Optional[str]:
+        """Read-only memory watch for the daemon process and its host.
+
+        Added 2026-11-25 after the 16 GB Mac mini ran out of RAM
+        (docs/known_issues/mac_mini_ram_exhaustion_2026_11.md). Logs one INFO
+        line with this process's RSS and the host's available memory, and
+        fires a WARNING alert (``dedup_key='daemon_memory'``, so a lasting
+        problem re-fires as a periodic reminder, not every wake) when RSS is
+        above ``DAEMON_MEMORY_WARN_RSS_GB``, available memory is below
+        ``DAEMON_MEMORY_WARN_AVAILABLE_GB`` or macOS reports critical memory
+        pressure. Like the stall watchdog it never restarts the daemon or
+        cancels a cycle: this process also serves the APIs the webapp needs,
+        and killing it would turn a warning into an outage.
+
+        Returns the warning text when one fired (tests), else None. Never
+        raises (CONSTRAINT #6). A value it cannot read is reported as
+        unavailable, never as 0 (CONSTRAINT #4).
+        """
+        try:
+            if not settings.DAEMON_MEMORY_GUARD_ENABLED:
+                return None
+            from shared.memory_guard import GIB, process_rss_bytes, read_snapshot
+            rss = process_rss_bytes()
+            snap = read_snapshot()
+            rss_text = "unavailable" if rss is None else f"{rss / GIB:.2f} GiB"
+            host_text = "host memory unavailable" if snap is None else snap.describe()
+            logger.info("Daemon memory (%s): RSS %s; %s", context, rss_text, host_text)
+
+            problems = []
+            rss_limit = float(settings.DAEMON_MEMORY_WARN_RSS_GB)
+            if rss is not None and rss / GIB > rss_limit:
+                problems.append(f"daemon RSS {rss / GIB:.2f} GiB is above "
+                                f"DAEMON_MEMORY_WARN_RSS_GB={rss_limit:g}")
+            floor = float(settings.DAEMON_MEMORY_WARN_AVAILABLE_GB)
+            if snap is not None and floor > 0 and snap.available_gib < floor:
+                problems.append(f"host has only {snap.available_gib:.2f} GiB available "
+                                f"(DAEMON_MEMORY_WARN_AVAILABLE_GB={floor:g})")
+            if snap is not None and snap.pressure_level is not None and snap.pressure_level >= 4:
+                problems.append("macOS memory pressure is critical")
+            if not problems:
+                return None
+            message = (f"Memory warning ({context}): " + "; ".join(problems)
+                       + f". Host: {host_text}. Close heavy jobs (test suites, builds, extra "
+                       "agent sessions) or restart the daemon if its RSS keeps growing. See "
+                       "docs/known_issues/mac_mini_ram_exhaustion_2026_11.md.")
+            logger.warning(message)
+            from observability.alerts import send_alert
+            send_alert("WARNING", message, dedup_key="daemon_memory")
+            return message
+        except Exception:  # noqa: BLE001 - CONSTRAINT #6, this check must never break the caller
+            logger.warning("maybe_warn_on_memory: unexpected failure", exc_info=True)
+            return None
 
     def maybe_refresh_google_trends(self) -> None:
         """Download, store and stitch Google Trends data for the terms that are due.
@@ -2308,6 +2378,7 @@ class OrchestratorDaemon:
             self._start_background_google_trends_refresh()
             self._start_background_weekly_digest()
             self._start_background_stall_check()
+            self._start_background_memory_check()
             self.maybe_run_scheduled_robinhood_login()
             with self._lock:
                 interval = self._interval_seconds
@@ -2389,6 +2460,7 @@ class OrchestratorDaemon:
             # check (and the trends refresh) running while we wait, or the
             # stall alert could never fire from an interval-only daemon.
             self._start_background_stall_check()
+            self._start_background_memory_check()
             self._start_background_google_trends_refresh()
             self.maybe_run_scheduled_robinhood_login()
         return not self._stop_event.is_set()

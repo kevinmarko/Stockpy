@@ -421,6 +421,59 @@ class TestYahooFundamentalsProvider:
         fake.Ticker = ticker_factory
         monkeypatch.setitem(sys.modules, "yfinance", fake)
 
+    def test_failed_spy_fetch_is_not_repeated_per_symbol(self, monkeypatch):
+        """Regression (bug_sweep_data_layer_2026_11): a failed SPY fetch left
+        no timestamp, so every following symbol re-downloaded SPY."""
+        from data.market_data import YahooFundamentalsProvider
+        calls = []
+
+        class _T:
+            def history(self, **kw):
+                calls.append(kw)
+                raise RuntimeError("yahoo down")
+
+        self._install_yf(monkeypatch, lambda symbol: _T())
+        provider = YahooFundamentalsProvider()
+        for _ in range(5):
+            assert provider._spy_returns() is None
+        assert len(calls) == 1
+        provider.clear_spy_cache()
+        provider._spy_returns()
+        assert len(calls) == 2
+
+    def test_concurrent_cold_spy_fetch_happens_once(self, monkeypatch):
+        import threading as _threading
+        import numpy as np
+        from data.market_data import YahooFundamentalsProvider
+        calls = []
+        idx = pd.date_range("2024-01-01", periods=30, freq="B")
+
+        class _T:
+            def history(self, **kw):
+                calls.append(kw)
+                time.sleep(0.05)
+                return pd.DataFrame({"Close": np.linspace(400, 430, len(idx))}, index=idx)
+
+        self._install_yf(monkeypatch, lambda symbol: _T())
+        provider = YahooFundamentalsProvider()
+        barrier = _threading.Barrier(5)
+
+        results = []
+
+        def _w():
+            barrier.wait()
+            results.append(provider._spy_returns())
+
+        threads = [_threading.Thread(target=_w) for _ in range(5)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        assert len(calls) == 1
+        # Every waiter reads the one fetched series, not None.
+        assert len(results) == 5
+        assert all(r is not None and len(r) == len(idx) - 1 for r in results)
+
     def test_source_constant(self):
         from data.market_data import YahooFundamentalsProvider
         assert YahooFundamentalsProvider.SOURCE == "yahoo_computed"

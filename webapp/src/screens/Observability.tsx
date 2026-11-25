@@ -958,7 +958,10 @@ function StrategyPnlSection({ pnl }: { pnl: ObservabilitySummary["strategy_pnl"]
             <span style={{ color: theme.textMuted, fontSize: "var(--t-caption)" }}>{r.trade_count} trade(s)</span>
             <span
               className="num"
-              style={{ fontWeight: 700, color: (r.realized_pnl ?? 0) >= 0 ? theme.growth : theme.decline }}
+              style={{
+                fontWeight: 700,
+                color: r.realized_pnl == null ? theme.textMuted : r.realized_pnl >= 0 ? theme.growth : theme.decline,
+              }}
             >
               {r.realized_pnl == null ? "—" : `$${fmtNum(r.realized_pnl, 2)}`}
             </span>

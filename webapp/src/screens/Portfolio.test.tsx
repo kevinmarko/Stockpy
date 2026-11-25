@@ -92,6 +92,35 @@ describe("Portfolio screen (real mock API)", () => {
     expect(screen.queryByText(/-100/)).not.toBeInTheDocument();
     expect(screen.getByText(/10 sh @ \$50\.00/)).toBeInTheDocument();
     expect(screen.queryByText(/\(now/)).not.toBeInTheDocument();
+    // The card itself must not wear the green "gain" tint for an unknown P&L.
+    const card = screen.getByTestId("portfolio-position-card-ZZZQ");
+    expect(card.style.backgroundColor).toBe("");
+    expect(card.style.borderColor).toBe("");
+  });
+
+  it("a realized trade with an unknown P&L and an unknown average return are neutral, not green", async () => {
+    vi.spyOn(api, "getRealized").mockResolvedValueOnce({
+      summary: {
+        n_trades: 1, total_realized_pnl: 0, win_rate: null, avg_win: null, avg_loss: null,
+        profit_factor: null, avg_return_pct: null, avg_holding_days: null,
+        best_trade_pnl: null, worst_trade_pnl: null, gross_profit: 0, gross_loss: 0,
+      },
+      trades: [
+        {
+          symbol: "QQQX", quantity: 2, entry_ts: null, exit_ts: null, entry_price: null, exit_price: null,
+          realized_pnl: null, return_pct: null, holding_days: 3,
+        },
+      ],
+      n_fills: 2,
+      available: true,
+    });
+    renderPortfolio();
+    const link = (await screen.findByText("QQQX")).closest("a") as HTMLElement;
+    const pnl = within(link).getAllByText("—")[0];
+    expect(pnl.style.color).toBe("var(--text-muted)");
+    const avgValue = screen.getByText("Avg return").closest(".tile")?.querySelector(".tile-value");
+    expect(avgValue).not.toBeNull();
+    expect(avgValue!.className).not.toMatch(/\bpos\b|\bneg\b/);
   });
 
   it("an unknown account total (null equity/buying power/dividends, null avg cost) renders '—', never $0", async () => {
