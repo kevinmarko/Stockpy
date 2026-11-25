@@ -66,7 +66,11 @@ def _add_closed(store, symbol, strategy_id, pnl, reason="signal_sell", trade_id=
 
 
 @pytest.fixture
-def marks(monkeypatch):
+def marks(monkeypatch, tmp_path):
+    # A per-test OUTPUT_DIR: the state-snapshot sector test writes
+    # state_snapshot.json there, and the session OUTPUT_DIR is shared by every
+    # xdist worker, so another worker's detail test could read its "Energy".
+    monkeypatch.setattr(settings, "OUTPUT_DIR", tmp_path / "output")
     prices: dict = {}
     monkeypatch.setattr(pas, "_fetch_stock_prices", lambda symbols: {s: prices[s] for s in symbols if s in prices})
     return prices
