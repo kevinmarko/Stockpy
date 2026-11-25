@@ -49,3 +49,18 @@ The 9 failures were pre-existing and unrelated to this work (not investigated he
 3. `execution/kill_switch.py` — only 40 missed but 57%, the lowest of any safety gate; tests only, no behaviour change.
 
 Skipped on purpose: `agentic_*` / `queue_builder.py` (real-money path; tests would be fine, but the hard limit puts any bug they find out of reach, and the kill switch is the higher-value safety gap).
+
+
+## Outcome (2026-11-25, finished by the coordinating session)
+
+The headless run was stopped mid-task to free Mac RAM and left WIP snapshots. The coordinating session
+finished it, without changing any test's intent:
+- removed the committed `coverage_wave2_baseline.txt` (a scratch file that should never have been committed);
+- re-measured each pick (numbers in `docs/test_coverage_analysis.md`):
+  - `pipeline/production_steps.py`: 48% → 88% over its owning test files;
+  - `execution/rule_arm_sleeves.py`: 83% → 90%;
+  - `execution/kill_switch.py`: 54% → 98%;
+- ran the new files twice: 327 passed both times;
+- fixed the one real bug the tests found (`_utc(pd.NaT)`, see
+  `docs/known_issues/rule_arm_sleeves_nat_decision_time_2026_11.md`) and turned its two strict xfails into
+  normal tests.

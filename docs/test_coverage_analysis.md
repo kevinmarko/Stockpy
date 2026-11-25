@@ -565,6 +565,8 @@ first): `pipeline/production_steps.py` (2,296 stmts, 280 missed, 87%, the most m
 | Module | Re-measure command (owning files only) | Before | After |
 |--------|----------------------------------------|--------|-------|
 | `execution/kill_switch.py` | `pytest tests/test_kill_switch.py [tests/test_kill_switch_cli.py] --cov=execution.kill_switch` | 54% (43 missed) | **98%** (1 missed: the `__main__` guard) |
+| `pipeline/production_steps.py` | `coverage run --source=pipeline -m pytest tests/test_production_steps*.py` (owning files; `[...coverage_wave2.py]` added) | 48% | **88%** (2,334 stmts, 247 missed) |
+| `execution/rule_arm_sleeves.py` | `coverage run --source=execution -m pytest tests/test_rule_arm_sleeve*.py [tests/test_rule_arm_sleeves_coverage_wave2.py]` | 83% (188 missed) | **90%** (108 missed) |
 
 `tests/test_kill_switch_cli.py` covers the `python -m execution.kill_switch` CLI (every command, the
 `--status` output with both switches on, off, and with empty hand-touched sentinels, and the argparse
