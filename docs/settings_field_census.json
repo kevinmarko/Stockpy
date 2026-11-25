@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "a17c9e99f2b68b75ddc4802b32a0bd54f8dfcb81",
+    "git_commit": "0800160e60971aa3859dc96876790e88b6cecc7e",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3230,7 +3230,7 @@
     ],
     "distinct_settings_alias_count": 27,
     "form_a_attribute": {
-      "total_reads": 901,
+      "total_reads": 902,
       "distinct_fields": 283,
       "counts": {
         "OUTPUT_DIR": 135,
@@ -3253,6 +3253,7 @@
         "FUNDAMENTALS_CACHE_TTL_SECONDS": 6,
         "FUNDAMENTALS_NEG_CACHE_TTL_SECONDS": 6,
         "HMM_CALIBRATION_TRANSITION_FLOOR": 6,
+        "HMM_CREDIT_SPREAD_SERIES": 6,
         "HMM_N_ITER": 6,
         "HMM_RETRAIN_FREQ_DAYS": 6,
         "KELLY_FRACTION": 6,
@@ -3265,7 +3266,6 @@
         "HMM_CALIBRATION_SMOOTHING_SESSIONS": 5,
         "HMM_CALIBRATION_TEMPERATURE": 5,
         "HMM_CREDIT_SPREAD_FEATURE_ENABLED": 5,
-        "HMM_CREDIT_SPREAD_SERIES": 5,
         "HMM_SIDEWAYS_RISK_WEIGHT": 5,
         "HMM_TOL": 5,
         "MAX_PORTFOLIO_HEAT": 5,
