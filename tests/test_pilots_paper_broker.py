@@ -48,7 +48,8 @@ def test_get_orders(mock_store):
 
     mock_store.assert_called_with(readonly=True)
     mock_instance.get_full_orders.assert_called_with(status="FILLED", limit=10)
-    assert result == [{"order_id": "123"}]
+    # No created_at: the session label is honestly unknown (None), never "regular".
+    assert result == [{"order_id": "123", "session": None}]
 
 @patch("pilots.paper_broker.PaperAccountStore")
 def test_get_closed_trades(mock_store):
@@ -59,7 +60,46 @@ def test_get_closed_trades(mock_store):
 
     mock_store.assert_called_with(readonly=True)
     mock_instance.get_full_closed_trades.assert_called_with(symbol="AAPL", limit=10)
-    assert result == [{"trade_id": 1, "symbol": "AAPL"}]
+    assert result == [{"trade_id": 1, "symbol": "AAPL", "entry_session": None, "exit_session": None}]
+
+
+@patch("pilots.paper_broker.PaperAccountStore")
+def test_get_orders_labels_each_order_with_its_session(mock_store):
+    """created_at -> pre / regular / post / closed, from the NYSE calendar (2026-11-30
+    is a normal Monday); an unparseable stamp is None."""
+    mock_store.return_value.get_full_orders.return_value = [
+        {"order_id": "pre", "created_at": "2026-11-30T13:12:00+00:00"},   # 08:12 ET
+        {"order_id": "rth", "created_at": "2026-11-30T15:00:00+00:00"},   # 10:00 ET
+        {"order_id": "post", "created_at": "2026-11-30T21:40:00+00:00"},  # 16:40 ET
+        {"order_id": "night", "created_at": "2026-12-01T03:00:00+00:00"},  # 22:00 ET
+        {"order_id": "bad", "created_at": "garbage"},
+    ]
+    got = {o["order_id"]: o["session"] for o in get_orders()}
+    assert got == {"pre": "pre", "rth": "regular", "post": "post", "night": "closed", "bad": None}
+
+
+@patch("pilots.paper_broker.PaperAccountStore")
+def test_get_closed_trades_labels_entry_and_exit_sessions(mock_store):
+    mock_store.return_value.get_full_closed_trades.return_value = [
+        {"trade_id": 7, "entry_ts": "2026-11-30T13:12:00+00:00", "exit_ts": "2026-11-30T21:40:00+00:00"},
+        {"trade_id": 8, "entry_ts": None, "exit_ts": "2026-11-30T15:00:00+00:00"},
+    ]
+    rows = {t["trade_id"]: t for t in get_closed_trades()}
+    assert (rows[7]["entry_session"], rows[7]["exit_session"]) == ("pre", "post")
+    # A missing entry time is an unknown session, not a guessed one.
+    assert (rows[8]["entry_session"], rows[8]["exit_session"]) == (None, "regular")
+
+
+@patch("pilots.paper_broker.PaperAccountStore")
+def test_session_label_failure_never_breaks_the_read(mock_store, monkeypatch):
+    import shared.market_hours as mh
+
+    def explode(_ts):
+        raise RuntimeError("calendar exploded")
+
+    monkeypatch.setattr(mh, "classify_paper_session", explode)
+    mock_store.return_value.get_full_orders.return_value = [{"order_id": "x", "created_at": "2026-11-30T15:00:00+00:00"}]
+    assert get_orders() == [{"order_id": "x", "created_at": "2026-11-30T15:00:00+00:00", "session": None}]
 
 
 # ---------------------------------------------------------------------------

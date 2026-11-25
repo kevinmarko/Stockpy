@@ -4416,6 +4416,16 @@ export interface PaperBrokerPosition {
   experiment_arm: string | null;
 }
 
+/**
+ * Which trading session a paper order or trade was stamped in
+ * (`shared/market_hours.py::classify_paper_session`, from the row's own
+ * timestamp): "pre" = 04:00-09:30 ET, "regular", "post" = the 4 h after the
+ * close (13:00 on an NYSE half day), "closed" = no session (overnight, a
+ * weekend or holiday). null = it cannot be told (no timestamp, or the NYSE
+ * calendar is unavailable); render "unavailable", never assume regular.
+ */
+export type TradingSession = "pre" | "regular" | "post" | "closed";
+
 export interface PaperBrokerOrder {
   order_id: string;
   symbol: string;
@@ -4430,6 +4440,8 @@ export interface PaperBrokerOrder {
   strategy_id: string | null;
   pilot_id: string | null;
   experiment_arm: string | null;
+  /** Session `created_at` fell in; null when it cannot be told. */
+  session: TradingSession | null;
 }
 
 // Realized-PnL history for a flattened/expired/rolled paper position --
@@ -4591,6 +4603,9 @@ export interface PaperBrokerClosedTrade {
   // trade_context.py). null when never captured -- not reconstructed.
   exit_context_json?: string | null;
   leg_group_id: string | null;
+  /** Sessions `entry_ts` / `exit_ts` fell in; null when they cannot be told. */
+  entry_session: TradingSession | null;
+  exit_session: TradingSession | null;
 }
 
 export interface PaperBrokerResetResult {
@@ -5454,6 +5469,12 @@ export interface RuleStudy {
   preregistered: RuleStudyPreregistered | null;
   /** Live value of `preregistered.control_setting`; null when unreadable (never 0). */
   live_control_value: number | null;
+  /**
+   * Entry studies only (null otherwise): each entry rule's live paper value
+   * next to the control arm's registered value, as the pause check compares
+   * them. Settings only, never an outcome, so it is safe before a frozen read.
+   */
+  entry_rules_check?: RuleStudyEntryRuleCheck[] | null;
   paused: boolean | null;
   /** e.g. "control_setting_unavailable" or "control_setting_changed"; null when not paused. */
   pause_reason: string | null;
@@ -5461,6 +5482,20 @@ export interface RuleStudy {
   read_state_detail: string | null;
   progress: RuleStudyProgress | null;
   frozen_read: RuleStudyFrozenRead | null;
+}
+
+/** One row of `RuleStudy.entry_rules_check`. For the caps and the floor a null
+ *  `live` / `control` means the rule is off; for `regime_veto` they are booleans. */
+export interface RuleStudyEntryRuleCheck {
+  rule: "max_new_entries_per_day" | "max_positions_per_sector" | "max_runup_20d" | "regime_size_floor" | "regime_veto";
+  label: string;
+  setting: string;
+  live: number | boolean | null;
+  /** false when the live setting could not be read: `live` is then not a value. */
+  live_readable: boolean;
+  control: number | boolean | null;
+  /** null when the live value is unreadable. */
+  matches: boolean | null;
 }
 
 /** One arm's definition (`GET /strategy/rule-studies/{id}/detail`, from the registry). */
