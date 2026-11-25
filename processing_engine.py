@@ -134,19 +134,25 @@ def downside_deviation(returns: pd.Series) -> float:
     return _shared_downside_deviation(returns)
 
 
-def _log_phase_timing(phase: str, seconds: float, *, n_in: int, n_out: int, detail: str = "") -> None:
-    """One log line per ProcessingEngine phase (efficiency review 2026-11, E4).
+def _log_fundamentals_breakdown(seconds: float, *, n_in: int, n_out: int,
+                                refresh_s: float, refresh_calls: int, sneqr_s: float) -> None:
+    """Split of ``calculate_fundamental_metrics`` (efficiency review 2026-11, E4).
 
-    The daemon's ``processing`` step was 38-60 s on some cycles with nothing in
-    the log to say where. INFO for a batch (2+ symbols, the pipeline's call);
-    DEBUG for a single symbol (``engine/advisory.py`` calls once per symbol and
-    would otherwise flood the log). Measurement only: changes no result.
+    ``ProcessingStep``'s ``Processing phases`` line (``pipeline/production_steps.py``)
+    times the whole ``fundamental`` phase; this line says where inside it the
+    time went: the per-ticker ``HistoricalStore.get_fundamentals`` calls (DB
+    read or live refetch) versus the SNEQR live inputs. INFO for a batch (the
+    pipeline's call), DEBUG for one symbol. Measurement only; never raises.
     """
-    level = logging.INFO if n_in >= 2 else logging.DEBUG
-    logging.getLogger(__name__).log(
-        level, "ProcessingEngine phase %s: %.2f s for %d symbols (%d produced)%s",
-        phase, seconds, n_in, n_out, f"; {detail}" if detail else "",
-    )
+    try:
+        logging.getLogger(__name__).log(
+            logging.INFO if n_in >= 2 else logging.DEBUG,
+            "Processing fundamentals breakdown (%d DTOs, %d produced): total=%.2fs "
+            "historical_store_refresh=%.2fs over %d calls, sneqr_live_inputs=%.2fs",
+            n_in, n_out, seconds, refresh_s, refresh_calls, sneqr_s,
+        )
+    except Exception:  # noqa: BLE001 - logging only
+        pass
 
 
 class ProcessingEngine:
@@ -268,7 +274,6 @@ class ProcessingEngine:
         # benchmark_return_over_window); measuring it over SPY's whole frame
         # compared a short-history stock's quarter with two years of SPY.
         # No SPY history -> RS is NaN (never a fabricated 0.0).
-        _t0 = time.perf_counter()
         spy_df = raw_tech_data.get('SPY')
         spy_close = None
         if spy_df is not None and not spy_df.empty and 'Close' in spy_df.columns:
@@ -509,10 +514,6 @@ class ProcessingEngine:
                 logging.warning(f"Technical Calc Failed for {ticker}: {e}")
                 continue
 
-        _log_phase_timing(
-            "technical indicators", time.perf_counter() - _t0,
-            n_in=len(raw_tech_data), n_out=len(results),
-        )
         return results
 
     def calculate_technicals_vectorized(self, raw_tech_data, transactions_df=None):
@@ -868,13 +869,9 @@ class ProcessingEngine:
             _ts = time.perf_counter()
             self._attach_live_sneqr_quality_inputs(results, as_of)
             _sneqr_seconds = time.perf_counter() - _ts
-        _log_phase_timing(
-            "fundamentals", time.perf_counter() - _t0,
-            n_in=len(fund_dtos), n_out=len(results),
-            detail=(
-                f"HistoricalStore refresh {_refresh_seconds:.2f} s over {_refresh_calls} calls, "
-                f"SNEQR live inputs {_sneqr_seconds:.2f} s"
-            ),
+        _log_fundamentals_breakdown(
+            time.perf_counter() - _t0, n_in=len(fund_dtos), n_out=len(results),
+            refresh_s=_refresh_seconds, refresh_calls=_refresh_calls, sneqr_s=_sneqr_seconds,
         )
         return results
 

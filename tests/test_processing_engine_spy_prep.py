@@ -131,12 +131,17 @@ def test_cycle_results_equal_the_per_ticker_raw_path():
         assert math.isfinite(res[t]["RS vs SPY"])
 
 
-def test_phase_timing_logged_at_info_for_a_batch_and_debug_for_one(caplog):
-    raw = {"SPY": _frame(300, seed=1), "A": _frame(300, seed=2)}
+def test_fundamentals_breakdown_logged_at_info_for_a_batch_and_debug_for_one(caplog):
+    """One breakdown line per call; the technical phase is timed by
+    ProcessingStep's step timer only (no second, competing line here)."""
     pe = ProcessingEngine()
     with caplog.at_level(logging.DEBUG, logger="processing_engine"):
-        pe.calculate_technical_metrics({k: v.copy() for k, v in raw.items()})
-        pe.calculate_technical_metrics({"A": raw["A"].copy()})
-    lines = [r for r in caplog.records if "ProcessingEngine phase technical indicators" in r.getMessage()]
+        pe.calculate_technical_metrics({"SPY": _frame(300, seed=1), "A": _frame(300, seed=2)})
+        pe.calculate_fundamental_metrics({"A": None, "B": None})
+        pe.calculate_fundamental_metrics({"A": None})
+    msgs = [r for r in caplog.records if r.name == "processing_engine"]
+    lines = [r for r in msgs if "Processing fundamentals breakdown" in r.getMessage()]
     assert [r.levelno for r in lines] == [logging.INFO, logging.DEBUG]
-    assert "for 2 symbols (2 produced)" in lines[0].getMessage()
+    assert "(2 DTOs, 0 produced)" in lines[0].getMessage()
+    assert "historical_store_refresh=0.00s over 0 calls" in lines[0].getMessage()
+    assert not [r for r in msgs if "technical" in r.getMessage().lower()]

@@ -9,8 +9,8 @@ Plan, task list and measurements: `.claude/efficiency_review_2026_11_findings.md
    mode, after `_ensure_account_exists` so a legacy `paper_orders` already has
    `strategy_id`). `has_any_open_position` selects `PaperPosition.symbol`.
 2. `processing_engine.py`: `PreparedBenchmark`, `benchmark_return_over_window` accepts
-   it; `calculate_technical_metrics` builds SPY once; `_log_phase_timing` for the
-   technical and fundamentals phases. `research_engine.py`: `rs_series_by_date` lifted to
+   it; `calculate_technical_metrics` builds SPY once; `_log_fundamentals_breakdown`
+   splits #1420's step-timer `fundamental` phase (no second technical timer). `research_engine.py`: `rs_series_by_date` lifted to
    module level, `calculate_relative_strength_momentum_slope(..., spy_by_date=None)`.
 3. `data/historical_store.py`: `_SESSIONS_CACHE` memo inside `_nyse_sessions`
    (`reset_nyse_sessions_cache()` for tests), registered in
@@ -19,7 +19,7 @@ Plan, task list and measurements: `.claude/efficiency_review_2026_11_findings.md
 ## Defaults changed
 
 None. No setting added; no paper or live trading behavior changed. The only visible
-difference is two new INFO log lines per processing step.
+difference is one new INFO log line per processing step.
 
 ## Verification
 
