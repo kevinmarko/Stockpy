@@ -14,8 +14,8 @@
   "counts": {
     "live_safe": 380,
     "no_op": 2,
-    "restart_required": 79,
-    "total": 461
+    "restart_required": 82,
+    "total": 464
   },
   "dynamic_sites": [
     {
@@ -105,7 +105,7 @@
     {
       "expr": "getattr(settings, key, default)",
       "file": "execution/extended_quotes.py",
-      "line": 831,
+      "line": 972,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -607,13 +607,13 @@
   "read_forms": {
     "attr": 1014,
     "factory_param": 4,
-    "getattr_const": 435,
+    "getattr_const": 438,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 286,
     "factory_param": 4,
-    "getattr_const": 237,
+    "getattr_const": 240,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -889,7 +889,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "rating/symbol_rating_store.py:111",
+        "site": "rating/symbol_rating_store.py:120",
         "via": []
       },
       {
@@ -1152,7 +1152,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "rating/symbol_rating_store.py:116",
+        "site": "rating/symbol_rating_store.py:125",
         "via": []
       },
       {
@@ -1161,7 +1161,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "rating/symbol_rating_store.py:118",
+        "site": "rating/symbol_rating_store.py:127",
         "via": []
       },
       {
@@ -1460,7 +1460,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "rating/symbol_rating_store.py:116",
+        "site": "rating/symbol_rating_store.py:125",
         "via": []
       },
       {
@@ -1469,7 +1469,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "rating/symbol_rating_store.py:118",
+        "site": "rating/symbol_rating_store.py:127",
         "via": []
       },
       {
@@ -2343,7 +2343,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "rating/symbol_rating_store.py:116",
+        "site": "rating/symbol_rating_store.py:125",
         "via": []
       },
       {
@@ -2671,6 +2671,17 @@
         "via": []
       }
     ],
+    "PAPER_EXT_EXIT_MAX_SPREAD_BPS": [
+      {
+        "discarded": false,
+        "form": "getattr_const",
+        "rules": [
+          "init_body"
+        ],
+        "site": "execution/extended_quotes.py:383",
+        "via": []
+      }
+    ],
     "PAPER_EXT_MAX_QUOTE_AGE_SECONDS": [
       {
         "discarded": false,
@@ -2678,7 +2689,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "execution/extended_quotes.py:346",
+        "site": "execution/extended_quotes.py:379",
         "via": []
       }
     ],
@@ -2689,7 +2700,29 @@
         "rules": [
           "init_body"
         ],
-        "site": "execution/extended_quotes.py:348",
+        "site": "execution/extended_quotes.py:381",
+        "via": []
+      }
+    ],
+    "PAPER_EXT_STOP_CHECK_MAX_AGE_SECONDS": [
+      {
+        "discarded": false,
+        "form": "getattr_const",
+        "rules": [
+          "init_body"
+        ],
+        "site": "execution/extended_quotes.py:385",
+        "via": []
+      }
+    ],
+    "PAPER_EXT_STOP_CHECK_MAX_SPREAD_BPS": [
+      {
+        "discarded": false,
+        "form": "getattr_const",
+        "rules": [
+          "init_body"
+        ],
+        "site": "execution/extended_quotes.py:387",
         "via": []
       }
     ],
@@ -2901,7 +2934,7 @@
     "cross_module_init_helper": 108,
     "dynamic_name_literal_unattributable": 7,
     "indirect_init_helper_d1": 8,
-    "init_body": 10,
+    "init_body": 13,
     "init_self_assign": 41,
     "method_self_assign": 7,
     "module_level": 50,
