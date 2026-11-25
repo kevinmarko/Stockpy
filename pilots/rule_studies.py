@@ -48,7 +48,7 @@ import threading
 import time
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +128,87 @@ def _live_value(settings_obj: Any, name: str) -> Optional[float]:
         return f if math.isfinite(f) else None
     except Exception:  # noqa: BLE001
         return None
+
+
+# Display labels for the entry rules an entry study's control arm pins, in the
+# order execution.rule_studies.ENTRY_CONTROL_SETTINGS lists them.
+_ENTRY_RULE_LABELS = {
+    "max_new_entries_per_day": "Daily entry cap",
+    "max_positions_per_sector": "Sector cap",
+    "max_runup_20d": "20-day run-up cap",
+    "regime_size_floor": "Regime size floor",
+    # S3 arm H (amendment 8, #1387); same wording as the webapp's
+    # TradeQualityControlsPanel row for PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS.
+    "earnings_blackout_days": "Earnings blackout",
+}
+
+
+def _live_rule_number(raw: Any) -> Tuple[bool, Optional[float]]:
+    """(readable, value) for a live entry-rule setting; 0 and None mean off
+    (value None). A bool, a non-number or a non-finite value is unreadable."""
+    if raw is None:
+        return True, None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return False, None
+    f = float(raw)
+    if not math.isfinite(f):
+        return False, None
+    return True, (None if abs(f) <= 1e-12 else f)
+
+
+def _entry_rules_check(study: Any, settings_obj: Any) -> Optional[List[Dict[str, Any]]]:
+    """For an entry study: each rule's live paper value next to the control
+    arm's registered value (``None`` = off), and whether they match. The same
+    comparison :func:`execution.rule_studies.pause_reason` makes, laid out per
+    rule for the UI. Settings only, never an outcome. None for an exit study
+    or when the control arm has no entry profile."""
+    if not _is_entry(study):
+        return None
+    from execution import rule_studies as rs
+
+    prof = dict(getattr(study, "entry_profiles", {}) or {}).get(study.control_arm)
+    if prof is None:
+        return None
+    rows: List[Dict[str, Any]] = []
+    for setting, attr in rs.ENTRY_CONTROL_SETTINGS:
+        want = getattr(prof, attr)
+        control = None if want is None else float(want)
+        if setting == rs.PAPER_REGIME_FLOOR_KEY:
+            floor = rs.paper_regime_floor(settings_obj)
+            readable, live = (floor is not None), floor
+        else:
+            readable, live = _live_rule_number(getattr(settings_obj, setting, None)) \
+                if hasattr(settings_obj, setting) else (False, None)
+        matches: Optional[bool] = None
+        if readable:
+            matches = (live is None and control is None) or (
+                live is not None and control is not None and abs(live - control) <= 1e-9)
+        rows.append({
+            "rule": attr,
+            "label": _ENTRY_RULE_LABELS.get(attr, attr),
+            "setting": setting,
+            "live": live,
+            "live_readable": readable,
+            "control": control,
+            "matches": matches,
+        })
+    # The regime veto: applied on paper by the paper-only switch, or by the
+    # regime gates not being skipped in block mode (pause_reason's rule).
+    skip = getattr(settings_obj, "PAPER_PIPELINE_SKIP_REGIME_GATES", None)
+    veto = getattr(settings_obj, rs.PAPER_REGIME_VETO_KEY, False)
+    mode = getattr(settings_obj, "HMM_REGIME_GATE_MODE", None)
+    readable = isinstance(skip, bool) and isinstance(veto, bool)
+    live_veto: Optional[bool] = (veto or (not skip and mode == "block")) if readable else None
+    rows.append({
+        "rule": "regime_veto",
+        "label": "Regime veto",
+        "setting": rs.PAPER_REGIME_VETO_KEY,
+        "live": live_veto,
+        "live_readable": readable,
+        "control": bool(prof.regime_veto),
+        "matches": None if live_veto is None else live_veto == bool(prof.regime_veto),
+    })
+    return rows
 
 
 def _preregistered(study: Any) -> Dict[str, Any]:
@@ -250,6 +331,7 @@ def _study_card(study: Any, legs: Any, legs_error: Optional[str], real: Any,
         "kind": str(getattr(study, "kind", None) or "exit"),
         "preregistered": _preregistered(study),
         "live_control_value": _live_value(settings, study.control_setting),
+        "entry_rules_check": None,
         "paused": None,
         "pause_reason": None,
         "read_state": None,
@@ -257,6 +339,10 @@ def _study_card(study: Any, legs: Any, legs_error: Optional[str], real: Any,
         "progress": None,
         "frozen_read": None,
     }
+    try:
+        card["entry_rules_check"] = _entry_rules_check(study, settings)
+    except Exception:  # noqa: BLE001 -- a display aid; the pause state below still fails closed
+        logger.warning("rule study %s: entry rules check failed", study.study_id, exc_info=True)
     reason = rs.pause_reason(study)  # fails closed (paused) on any read error
     card["paused"] = reason is not None
     card["pause_reason"] = reason
@@ -364,6 +450,7 @@ def _compute(today: Optional[date], output_dir: Optional[str]) -> Dict[str, Any]
                 "status": getattr(study, "status", None),
                 "kind": str(getattr(study, "kind", None) or "exit"),
                 "preregistered": None, "live_control_value": None,
+                "entry_rules_check": None,
                 "paused": None, "pause_reason": None,
                 "read_state": READ_DATA_UNAVAILABLE,
                 "read_state_detail": f"study read failed: {type(exc).__name__}: {exc}",

@@ -28,6 +28,7 @@ import { useApi } from "../../hooks/useApi";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { alpha, theme } from "../../theme";
 import { Button, Chip, ErrorState, InfoTip, Loading, Notice, Select, Table } from "../ui";
+import { SessionBadge } from "../SessionBadge";
 
 const UNAVAILABLE = "unavailable";
 
@@ -537,6 +538,7 @@ function PositionDetail({ symbol, onTrade }: { symbol: string; onTrade?: (symbol
               <thead>
                 <tr>
                   <th>When</th>
+                  <th>Session</th>
                   <th>Owner</th>
                   <th>Side</th>
                   <th className="num">Qty</th>
@@ -548,6 +550,7 @@ function PositionDetail({ symbol, onTrade }: { symbol: string; onTrade?: (symbol
                 {detail.orders.map((o) => (
                   <tr key={o.order_id}>
                     <td>{fmtDateTime(o.created_at)}</td>
+                    <td><SessionBadge session={o.session} /></td>
                     <td>{o.strategy_id ?? "untagged"}</td>
                     <td>{o.side}</td>
                     <td className="num">{qtyOr(o.qty)}</td>
@@ -571,6 +574,7 @@ function PositionDetail({ symbol, onTrade }: { symbol: string; onTrade?: (symbol
                 <tr>
                   <th>Owner</th>
                   <th>Entry → exit</th>
+                  <th>Session</th>
                   <th className="num">Held</th>
                   <th className="num">Realized</th>
                   <th>Why</th>
@@ -582,6 +586,9 @@ function PositionDetail({ symbol, onTrade }: { symbol: string; onTrade?: (symbol
                     <td>{t.strategy_id ?? "untagged"}</td>
                     <td>
                       {t.entry_ts ? fmtDate(t.entry_ts) : UNAVAILABLE} → {fmtDate(t.exit_ts)}
+                    </td>
+                    <td style={{ whiteSpace: "nowrap" }}>
+                      <SessionBadge session={t.entry_session} /> → <SessionBadge session={t.exit_session} />
                     </td>
                     <td className="num">{daysOr(t.holding_period_days)}</td>
                     <td className="num" style={{ color: signColor(t.realized_pnl) }}>

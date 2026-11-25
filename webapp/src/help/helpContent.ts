@@ -278,7 +278,7 @@ export const TAB_HELP: Record<string, TabHelp> = {
   "paper-broker": {
     title: "Paper Broker",
     description:
-      "A local simulated brokerage for end-to-end execution testing. Orders are executed against real-time market data with simulated slippage. The Trade-quality controls panel shows which pipeline trade-quality rules (entry cap, sector cap, ATR stop, earnings blackout, run-up filter, calibrated regime; all on by default) are on and switches one off, or back on at its shipped default, with typed confirmation.",
+      "A local simulated brokerage for end-to-end execution testing. Orders are executed against real-time market data with simulated slippage. The Trade-quality controls panel shows which pipeline trade-quality rules (entry cap, sector cap, ATR stop, earnings blackout, run-up filter, calibrated regime) are on and switches one off, or back on at its shipped default, with typed confirmation; under an entry rule the S3 study pins it notes the study's control value and whether live matches. Each order and closed trade shows the session it was stamped in (Pre-market, Regular, After-hours or Market closed, from the NYSE calendar); \"unavailable\" means it can't be told.",
     keyConcepts: ["paper broker", "tiered cost model", "slippage"],
   },
 
