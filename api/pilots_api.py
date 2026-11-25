@@ -1981,18 +1981,83 @@ def put_macro_gate(body: MacroGateUpdateRequest) -> Dict[str, Any]:
     ``"next_daemon_restart"`` and the echoed ``enabled`` reflects the REQUEST
     BODY, not ``settings`` (which would return the stale pre-write value and
     read as a failed write). ``reason`` is required non-empty (fat-finger
-    guard, not a security control) but is not persisted anywhere today."""
+    guard, not a security control) but is not persisted anywhere today.
+
+    The runtime-flags store beats ``.env``, so a stored override of this key
+    (e.g. from the Feature Flags editor) is rewritten too; otherwise turning
+    the veto back ON here returned success while the stored ``false`` kept it
+    bypassed (docs/known_issues/macro_gate_toggle_ignores_runtime_flags_override_2026_11.md).
+    ``store_override_synced`` says whether a stored override was rewritten;
+    when one exists but could not be, ``ok`` is ``False`` and
+    ``store_conflict`` says why -- never a success that is not in force.
+
+    Deliberately NO DANGEROUS_KEYS key-name echo (``confirm``) on this
+    toggle (operator decision, 2026-11-25: keep it easy to turn off and on):
+    the command token, ``MACRO_GATE_WRITES_ENABLED`` and the reason box are
+    its gates."""
     env_io.write_setting("MACRO_REGIME_GATE_ENABLED", body.enabled)
+    sync = _sync_macro_gate_store_override(body.enabled)
+    if sync["store_conflict"]:
+        note = (
+            "Written to .env, but a stored runtime-flags override of this key "
+            f"could not be updated ({sync['store_conflict']}). The stored value "
+            "still wins until it is cleared (Settings → Feature Flags)."
+        )
+    elif sync["store_override_synced"]:
+        note = (
+            "Written to .env and to the runtime-flags store override (which beats "
+            ".env); the daemon applies it at its next flags refresh."
+        )
+    else:
+        note = (
+            "Written to .env. settings is not patched in-process — this API "
+            "and any already-launched pipeline still use the previous value "
+            "until restarted."
+        )
     return {
         "written": ["MACRO_REGIME_GATE_ENABLED"],
         "enabled": body.enabled,
         "applies": "next_daemon_restart",
-        "note": (
-            "Written to .env. settings is not patched in-process — this API "
-            "and any already-launched pipeline still use the previous value "
-            "until restarted."
-        ),
+        "ok": sync["store_conflict"] is None,
+        "store_override_synced": sync["store_override_synced"],
+        "store_conflict": sync["store_conflict"],
+        "note": note,
     }
+
+
+def _sync_macro_gate_store_override(enabled: bool) -> Dict[str, Any]:
+    """Rewrite a stored runtime-flags override of ``MACRO_REGIME_GATE_ENABLED``
+    after the ``.env`` write. Never raises (CONSTRAINT #6).
+
+    ``{"store_override_synced": bool, "store_conflict": Optional[str]}``: no
+    stored override -> ``(False, None)`` (the ``.env`` write is in force); a
+    rewritten one -> ``(True, None)``; one that could not be rewritten, or a
+    sync that failed outright (so whether one exists is unknown) -> a
+    conflict reason, reported rather than assumed away."""
+    try:
+        import runtime_flags_writer  # noqa: PLC0415 - lazy, like _apply_live_overrides
+
+        result = runtime_flags_writer.sync_override_after_env_write(
+            "MACRO_REGIME_GATE_ENABLED", enabled, actor="pilots_api:macro_gate",
+        )
+    except Exception as exc:  # noqa: BLE001 - reported as a conflict, never raised
+        logger.warning("macro gate: runtime-flags store sync failed (%s).", type(exc).__name__)
+        return {
+            "store_override_synced": False,
+            "store_conflict": f"runtime-flags store sync failed ({type(exc).__name__}); only .env was written",
+        }
+    if result is None:
+        return {"store_override_synced": False, "store_conflict": None}
+    if not getattr(result, "ok", False):
+        reason = str(getattr(result, "reason", None) or "runtime-flags store write refused")
+        logger.warning("macro gate: stored override could not be updated (%s).", reason)
+        return {"store_override_synced": False, "store_conflict": reason}
+    if getattr(result, "applied_value", enabled) != enabled:
+        return {
+            "store_override_synced": True,
+            "store_conflict": "a shell environment variable pins this key to a different value",
+        }
+    return {"store_override_synced": True, "store_conflict": None}
 
 
 @app.get("/observability/logs", dependencies=[Depends(require_read_token)])

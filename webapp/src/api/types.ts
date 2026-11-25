@@ -2249,11 +2249,18 @@ export interface MacroGateUpdate {
   reason: string;
 }
 
-/** PUT /observability/macro-gate result. `enabled` echoes the request body. */
+/** PUT /observability/macro-gate result. `enabled` echoes the request body.
+ * The runtime-flags store beats .env, so a stored override of the key is
+ * rewritten too: `store_override_synced` says whether one was. When one
+ * exists but could not be rewritten, `ok` is false and `store_conflict`
+ * says why -- the stored value is still the one in force. */
 export interface MacroGateUpdateResult {
   written: string[];
   enabled: boolean;
   applies: "next_daemon_restart";
+  ok: boolean;
+  store_override_synced: boolean;
+  store_conflict: string | null;
   note: string;
 }
 

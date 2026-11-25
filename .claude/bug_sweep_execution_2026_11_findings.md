@@ -94,3 +94,11 @@ Severity: SOP §2 tiers, S1 Critical … S4 Low.
 
 - `execution/agentic_*.py` (≈9k lines): grep pass only, no line-by-line review.
 - `rule_study_read.py` beyond the stats helpers and its file writes.
+
+## Resolution of O1 / O2 (2026-11-25)
+
+Fixed on branch `real-money-nan-fail-closed` (operator-approved plan, `.claude/real_money_nan_fail_closed_implementation_plan.md`):
+O1 as proposed (non-finite equity, price, quantity, notional or limit fail closed for a risk-increasing order; a non-finite
+`unrealized_pl` fails `portfolio_heat` closed). O2 by **operator decision**: a NaN HMM probability is treated like a
+missing one (pass) with an honest "unmeasured" reason, not a new block. Write-up:
+`docs/known_issues/risk_gate_nonfinite_inputs_pass_2026_11.md`.

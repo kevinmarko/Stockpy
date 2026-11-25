@@ -12009,6 +12009,9 @@ export const mockApi = {
         written: ["MACRO_REGIME_GATE_ENABLED"],
         enabled,
         applies: "next_daemon_restart",
+        ok: true,
+        store_override_synced: false,
+        store_conflict: null,
         note:
           "Written to .env. settings is not patched in-process — this API " +
           "and any already-launched pipeline still use the previous value " +
