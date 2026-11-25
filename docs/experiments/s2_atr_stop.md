@@ -336,3 +336,17 @@ Shown in the webapp: Strategy Report Card → Rule testing (read-only).
   discloses the count (`guard_blocked_per_arm`). Exits, arms, the primary
   metric, the planned n and the read point are unchanged. See "Guard-blocked
   stops" and `docs/known_issues/s2_stop_guard_unrecorded_2026_11.md`.
+- **2026-11-25, thin-name stops in extended hours (operator: "fix the
+  after-hours stop gap for thin names").** Live (main_pipeline) now judges
+  an extended-hours ATR stop on a held name without a fill-usable bid on a
+  detection-only stop-check bid (same session, at most 2 h old, at most
+  500 bps wide) and sends it only with a fresh fill-usable bid taken at
+  submission; exits may fill against a spread up to 300 bps (was 75), at the
+  bid. In the shadow ledger every arm's open leg is priced with that same
+  300 bps exit cap, and a leg on a name live sold this way is priced at live's
+  submission bid (`sent_bids`), for every arm alike. The shadow does NOT use
+  the stop-check bid itself: a virtual exit still needs a fill-usable price,
+  so on a name live did not sell, a tighter arm whose stop the stop-check bid
+  would have crossed holds until a usable bid exists (disclosed asymmetry:
+  live can fetch one fresh quote at submission, a shadow leg cannot). Arms,
+  the primary metric, the planned n and the read point are unchanged.

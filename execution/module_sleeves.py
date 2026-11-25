@@ -625,23 +625,30 @@ async def run_module_sleeves(
 
             def _ext_quotes():
                 # One bounded prefetch of the union (held first: exits), then
-                # memo reads only: no FMP call after the deadline.
-                return eq.prefetch_then_peek(quote_book, held_syms + list(want), not_before=nb,
+                # memo reads only: no FMP call after the deadline. Held names
+                # are re-read for SELLs with the exit spread cap (memo only).
+                got_ = eq.prefetch_then_peek(quote_book, held_syms + list(want), not_before=nb,
                                              may_continue=_may_persist)
+                held_ = {s_: eq.call_with_exit(quote_book.peek, s_, not_before=nb)
+                         for s_ in held_syms}
+                return got_, held_
 
             try:
-                got = await asyncio.to_thread(_ext_quotes)
+                got, held_got = await asyncio.to_thread(_ext_quotes)
             except Exception as exc:  # noqa: BLE001 -- no quotes: nothing is priced
                 logger.warning("module sleeves: extended quotes failed (%s)", exc)
                 got = {sym: (None, eq.EXT_FETCH_FAILED) for sym in set(want) | set(held_syms)}
+                held_got = {sym: (None, eq.EXT_FETCH_FAILED) for sym in held_syms}
             for sym, (q, why) in got.items():
                 ext_reasons[sym] = why
-                if q is None:
-                    continue
-                if sym in want:
+                if q is not None and sym in want:
                     quotes[sym] = float(q.ask)
-                if sym in held_syms:
-                    bids[sym] = float(q.bid)
+            for sym, (q, why) in held_got.items():
+                if q is None:
+                    if sym not in want:
+                        ext_reasons[sym] = why
+                    continue
+                bids[sym] = float(q.bid)
         else:
             quote_fn = getattr(broker, "get_live_quote_price", None)
             for sym in want:

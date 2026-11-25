@@ -777,25 +777,35 @@ class _MainDecisionQuotes:
         reasons = main.get("reasons") if isinstance(main.get("reasons"), Mapping) else {}
         bids = main.get("bids") if isinstance(main.get("bids"), Mapping) else {}
         not_sent = main.get("not_sent") if isinstance(main.get("not_sent"), Mapping) else {}
+        # Exits / stops main_pipeline SENT with a bid taken at submission (its
+        # prefetched bid was unusable): that bid, as main_pipeline acted on it.
+        sent = main.get("sent_bids") if isinstance(main.get("sent_bids"), Mapping) else {}
         self.held = {str(k).strip().upper() for k in reasons} | {str(k).strip().upper() for k in bids}
         self.held.discard("")
         self._reasons = {str(k).strip().upper(): v for k, v in reasons.items()}
         self._bids = {str(k).strip().upper(): _positive_finite(v) for k, v in bids.items()}
         self._not_sent = {str(k).strip().upper(): v for k, v in not_sent.items()}
+        self._sent = {str(k).strip().upper(): _positive_finite(v) for k, v in sent.items()}
 
-    def peek(self, symbol: str, *, not_before: Optional[datetime] = None) -> Tuple[Any, Optional[str]]:
+    def peek(self, symbol: str, *, not_before: Optional[datetime] = None,
+             exit: bool = False) -> Tuple[Any, Optional[str]]:
         sym = str(symbol or "").strip().upper()
         if sym not in self.held:
-            return self._book.peek(sym, not_before=not_before)
+            return self._eq.call_with_exit(self._book.peek, sym, not_before=not_before) \
+                if exit else self._book.peek(sym, not_before=not_before)
         if sym in self._not_sent:
             return None, str(self._not_sent[sym] or self._eq.EXT_NO_QUOTE)
+        sent = self._sent.get(sym)
+        if sent is not None:
+            return _BidOnly(sent), None
         bid = self._bids.get(sym)
         if self._reasons.get(sym) is None and bid is not None:
             return _BidOnly(bid), None
         return None, self._reasons.get(sym) or self._eq.EXT_NO_QUOTE
 
-    def get(self, symbol: str, *, not_before: Optional[datetime] = None) -> Tuple[Any, Optional[str]]:
-        return self.peek(symbol, not_before=not_before)
+    def get(self, symbol: str, *, not_before: Optional[datetime] = None,
+            exit: bool = False) -> Tuple[Any, Optional[str]]:
+        return self.peek(symbol, not_before=not_before, exit=exit)
 
 
 def run_rule_shadow(
@@ -941,8 +951,11 @@ def run_rule_shadow(
             if fetch_syms:
                 book.prefetch(fetch_syms, deadline_seconds=eq.prefetch_deadline_seconds(book),
                               not_before=nb, may_continue=may_persist)
-            rows, reasons = eq.ext_price_rows(rows, source, leg_syms, not_before=nb, peek=True)
-            exit_rows, _ = eq.ext_price_rows(exit_rows, source, leg_syms, not_before=nb, peek=True)
+            # Open legs are priced for their exits: the exit spread cap, as
+            # main_pipeline and the sleeves use for a SELL.
+            rows, reasons = eq.ext_price_rows(rows, source, leg_syms, not_before=nb, peek=True, exit=True)
+            exit_rows, _ = eq.ext_price_rows(exit_rows, source, leg_syms, not_before=nb, peek=True,
+                                             exit=True)
             unpriced = {s_ for s_, r_ in reasons.items() if r_ is not None}
             summary["ext_unpriced"] = sorted(unpriced)
         # Entry arms count open legs as the live budget counts positions: at

@@ -2287,12 +2287,19 @@ def _record_symbol_ratings(dashboard_df: Optional[pd.DataFrame], cycle_id: str) 
         if _raw_action is None or (isinstance(_raw_action, float) and pd.isna(_raw_action)):
             continue
         _score = float(_raw_score)
+        # NaN "Robinhood Shares" = the account snapshot was unknown this cycle
+        # (StrategyEvalStep writes 0.0 for a measured "not held"). Record the
+        # holding as unknown (None), never as a fabricated "not held"
+        # (CONSTRAINT #4): auto-drop reads the newest row's holding
+        # (docs/known_issues/symbol_rating_unknown_holding_recorded_not_held_2026_11.md).
+        _shares = pd.to_numeric(row.get("Robinhood Shares", 0.0), errors="coerce")
+        _is_held = None if pd.isna(_shares) else bool(float(_shares) > 0)
         events.append({
             "symbol": row["Symbol"],
             "score": _score,
             "action_signal": str(_raw_action) or None,
             "tier": classify_tier(_score, settings.SYMBOL_RATING_BAD_SCORE_THRESHOLD),
-            "is_held": float(row.get("Robinhood Shares", 0.0) or 0.0) > 0,
+            "is_held": _is_held,
             "cycle_id": cycle_id,
         })
     SymbolRatingStore().record_ratings(events, cycle_id=cycle_id)
@@ -2349,20 +2356,22 @@ def _apply_symbol_rating_columns(dashboard_df: pd.DataFrame) -> None:
         symbols_upper.map(cycles_by_symbol).astype(float).fillna(0.0)
     )
 
-    # Vectorized (was dashboard_df.apply(_excluded, axis=1)). NaN-safe by
-    # construction: pandas' `NaN > 0` and `NaN.notna()`-guarded comparisons
-    # both evaluate False the same way the original per-row `float(x) or 0.0`
-    # / `pd.notna(cycles)` guards did -- no behavior change, see the PR
-    # description for the full equivalence argument.
+    # Vectorized (was dashboard_df.apply(_excluded, axis=1)). NaN shares are
+    # handled explicitly below (unknown holding), not by `NaN > 0` being False.
     shares_col = (
         dashboard_df["Robinhood Shares"]
         if "Robinhood Shares" in dashboard_df.columns
         else pd.Series(0.0, index=dashboard_df.index)
     )
-    is_held = pd.to_numeric(shares_col, errors="coerce").fillna(0.0) > 0
+    shares_num = pd.to_numeric(shares_col, errors="coerce")
+    # NaN shares = the Robinhood snapshot was unknown: the holding is unknown,
+    # so the symbol never shows as excluded -- the same fail-open rule as
+    # SymbolRatingStore.get_excluded_symbols (B5). A missing column keeps the
+    # old "not held" reading (only test frames lack it).
+    held_or_unknown = shares_num.isna() | (shares_num > 0)
     cycles = dashboard_df['Symbol_Rating_Consecutive_Bad_Cycles']
     dashboard_df['Symbol_Rating_Excluded'] = np.where(
-        is_held, "No", np.where(cycles >= threshold, "Yes", "No")
+        held_or_unknown, "No", np.where(cycles >= threshold, "Yes", "No")
     )
 
 

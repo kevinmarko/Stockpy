@@ -1182,10 +1182,21 @@ def _exit_for(pos: Any, row: Mapping[str, Any], multiple: Optional[float],
         return {"close_reason": reason, "detail": f"signal {sig}", "decision_context": ctx}, "signal"
     if multiple is None:
         return None, HOLD_STOP_UNKNOWN_STUDY
+    # Extended session: Price is the fill-usable bid; without one the stop is
+    # judged on the stop-check bid (detection only: the exit is sent only with
+    # a fresh fill-usable bid at submission), exactly as main_pipeline.
+    stop_px = row.get("Price")
+    try:
+        fill_px_ok = math.isfinite(float(stop_px))
+    except (TypeError, ValueError):
+        fill_px_ok = False
+    stop_check = not fill_px_ok and "Price_Stop_Check" in row
+    if stop_check:
+        stop_px = row.get("Price_Stop_Check")
     decision, why = evaluate_atr_stop(
         symbol=sym,
         entry_price=getattr(pos, "avg_entry_price", None),
-        price=row.get("Price"),
+        price=stop_px,
         entry_atr=entry_atr_from_indicators(indicators),
         current_atr=row.get("ATR"),
         multiple=multiple,
@@ -1196,11 +1207,17 @@ def _exit_for(pos: Any, row: Mapping[str, Any], multiple: Optional[float],
         row, held_qty=qty, entry_price=decision.entry_price, atr=decision.atr,
         atr_source=decision.atr_source, multiple=decision.multiple,
         stop_level=decision.stop_level, price_at_decision=decision.price_at_decision,
+        stop_check_quote=row.get("Stop_Check_Quote") if stop_check else None,
     )
     detail = (f"price {decision.price_at_decision:.6g} <= stop {decision.stop_level:.6g} "
               f"(entry {decision.entry_price:.6g} - {decision.multiple:g} x ATR "
               f"{decision.atr:.6g} [{decision.atr_source}])")
-    return {"close_reason": STOP_ATR_CLOSE_REASON, "detail": detail, "decision_context": ctx}, "triggered"
+    out = {"close_reason": STOP_ATR_CLOSE_REASON, "detail": detail, "decision_context": ctx}
+    if stop_check:
+        # Judged on a stop-check bid: sent only if a fresh bid confirms it.
+        out["stop_check"] = True
+        out["stop_level"] = decision.stop_level
+    return out, "triggered"
 
 
 def _entry_context(row: Mapping[str, Any], sleeve: _Sleeve, leg: Mapping[str, Any],
@@ -1443,7 +1460,10 @@ async def run_rule_arm_sleeves(
                 quote_book.prefetch(held_syms + cand_syms,
                                     deadline_seconds=eq.prefetch_deadline_seconds(quote_book),
                                     not_before=nb, may_continue=_may_persist)
-                return eq.ext_price_rows(rows, quote_book, held_syms, not_before=nb, peek=True)
+                # Priced for SELLs (exit spread cap), each with its stop-check
+                # bid (detection only), exactly as main_pipeline.
+                return eq.ext_price_rows(rows, quote_book, held_syms, not_before=nb, peek=True,
+                                         exit=True, stop_check=True)
 
             try:
                 exit_rows, ext_bid_reason = await asyncio.to_thread(_bids)
@@ -1580,6 +1600,8 @@ async def run_rule_arm_sleeves(
                     "price": _positive_finite(row.get("Price")),
                     "mark": abs(mv) / qty if qty else nan,
                     "pre_start": sym in sl.pre_start,
+                    "stop_check": bool(ex.get("stop_check")),
+                    "stop_level": ex.get("stop_level"),
                     "decision_context": ex["decision_context"]})
 
         # The no-row state depends only on the exit decisions above: written
@@ -1722,6 +1744,10 @@ async def run_rule_arm_sleeves(
             return filled, fpx, status
 
         # -- Exits first ------------------------------------------------------
+        # A symbol whose fresh exit bid could not be had this cycle (timeout,
+        # failure, unusable quote) is not asked again for the next sleeve
+        # holding it: one hung FMP read must not cost every sleeve its wait.
+        exit_bid_failed: Dict[str, Optional[str]] = {}
         for sid in order:
             sl = sleeves[sid]
             for o in sells.get(sid, []):
@@ -1735,10 +1761,25 @@ async def run_rule_arm_sleeves(
                 px = o["price"] if o["price"] is not None else nan
                 if ext is not None:
                     # A fresh bid right before submission (the prefetched one
-                    # may be minutes old); none usable: not sent, retried.
-                    _lim, _bid, _why = (None, None, ext_bid_reason.get(o["symbol"]) or eq.EXT_NOT_FETCHED) \
-                        if not math.isfinite(px) else await asyncio.to_thread(
-                            eq.fresh_exit_limit, quote_book, o["symbol"], not_before=nb)
+                    # may be minutes old, or unusable for a stop judged on its
+                    # stop-check bid); none usable: not sent, retried.
+                    if not math.isfinite(px) and not o.get("stop_check"):
+                        # No prefetched bid and not a stop-check stop: not
+                        # sent, exactly as main_pipeline skips such an exit.
+                        _lim, _bid, _why = None, None, ext_bid_reason.get(o["symbol"]) or eq.EXT_NOT_FETCHED
+                    elif o["symbol"] in exit_bid_failed:
+                        _lim, _bid, _why = None, None, exit_bid_failed[o["symbol"]]
+                    else:
+                        _lim, _bid, _why = await asyncio.to_thread(
+                            eq.fresh_exit_limit, quote_book, o["symbol"], not_before=nb,
+                            force_refresh=bool(o.get("stop_check")))
+                        if _lim is None:
+                            exit_bid_failed[o["symbol"]] = _why
+                    _lvl = o.get("stop_level") if o.get("stop_check") else None
+                    if _lim is not None and _lvl is not None and _bid is not None and _bid > _lvl:
+                        # Triggered on an older stop-check bid; the fresh bid is
+                        # back above the stop: held (as main_pipeline).
+                        _lim, _why = None, "stop_not_confirmed"
                     if _lim is None:
                         _note(sl, base, "skipped", _why)
                         continue
