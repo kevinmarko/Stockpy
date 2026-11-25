@@ -494,8 +494,17 @@ class FMPPaperBroker(BrokerBase):
                 # fallback ("large_cap", 1.0 bps), a ~20x cost misclassification
                 # (CONSTRAINT #4: missing data must surface as None, never a
                 # fabricated default that looks like a real measurement).
+                # A non-finite cap (NaN, +/-inf, the JSON string "NaN") is just
+                # as unmeasured: NaN is truthy, so it used to pass straight
+                # through to the cost model (execution sweep P2).
                 raw_market_cap = quote_data.get("marketCap")
                 market_cap = float(raw_market_cap) if raw_market_cap else None
+                if market_cap is not None and not math.isfinite(market_cap):
+                    logger.warning(
+                        "FMPPaperBroker: non-finite marketCap %r for %s; treating it as unknown.",
+                        raw_market_cap, intent.symbol,
+                    )
+                    market_cap = None
 
             except Exception as e:
                 logger.error(f"FMPPaperBroker: Failed to fetch quote for {intent.symbol}: {e}")

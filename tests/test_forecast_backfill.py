@@ -172,57 +172,55 @@ def test_sneqr_quality_facts_disabled_by_default_adds_no_columns(monkeypatch):
     assert called == [], "SEC EDGAR must never be reached when the flag is off"
 
 
-@pytest.mark.network
-def test_sneqr_quality_facts_enabled_unblocks_sector_quality_rank_end_to_end():
-    """Real, live SEC EDGAR verification: a 6-name Technology-sector universe
-    (all real tickers, all with real EDGAR filing history) genuinely trains
-    sector_quality_rank across every horizon once the flag is on -- this
-    signal was permanently stuck at 0 trainable rows before WP3 regardless
-    of universe size or history length, since accrual_ratio/gross_profitability
-    were never computed anywhere in this pipeline."""
-    import importlib
-    from settings import settings
-    import ml.forecast_backfill as fb_mod
+def test_sneqr_quality_facts_enabled_unblocks_sector_quality_rank_end_to_end(monkeypatch):
+    """With the flag on, step_2 merges point-in-time accrual_ratio /
+    gross_profitability and the sector into every row, and sector_quality_rank
+    then trains across every horizon -- this signal was permanently stuck at 0
+    trainable rows before WP3, since those two facts were never computed in this
+    pipeline.
 
-    original = settings.FORECAST_BACKFILL_SNEQR_QUALITY_FACTS_ENABLED
-    settings.FORECAST_BACKFILL_SNEQR_QUALITY_FACTS_ENABLED = True
-    try:
-        # 6 real, well-known Technology-sector tickers -- forecasting/data/
-        # ticker_sectors.csv carries 84 Technology names, so MIN_SECTOR_SIZE=5
-        # clears easily for this subset.
-        tickers = ["AAPL", "MSFT", "AMD", "ADBE", "ADI", "AVGO"]
-        engine = fb_mod.AgenticForecastBackfiller(
-            tickers=tickers,
-            start_date="2018-01-01",
-            end_date="2022-01-01",
-            horizons=[10, 30, 60, 90],
-            n_estimators=10,
-            max_depth=3,
-            use_fmp=False,
-        )
-        engine.step_1_fetch_data()
-        engine.step_2_calculate_technical_features()
-        assert "accrual_ratio" in engine.data.columns
-        assert "gross_profitability" in engine.data.columns
-        assert "sector" in engine.data.columns
-        assert engine.data["accrual_ratio"].notna().any(), (
-            "expected at least one real, non-fabricated accrual_ratio value from live EDGAR"
-        )
+    Offline (2026-11-25; was @network): synthetic prices via _synthetic_engine
+    and synthetic quarterly facts in place of live SEC EDGAR
+    (data.sneqr_quality_facts.fetch_sneqr_quality_facts, imported inside step_2
+    at call time). The tickers are real Technology names so the repo's own
+    forecasting/data/ticker_sectors.csv supplies the sector (MIN_SECTOR_SIZE=5).
+    The EDGAR parsing itself is covered by the data.sneqr_quality_facts tests."""
+    import data.sneqr_quality_facts as sneqr
 
-        engine.step_3_generate_primary_signals()
-        assert "sector_quality_rank" in engine.active_strategies
-        sig = engine.data["sector_quality_rank_Signal"]
-        assert sig.notna().any(), "expected a genuinely two-sided (not all-NaN) Signal column"
-        assert set(sig.dropna().unique()).issubset({-1.0, 1.0})
+    tickers = ["AAPL", "MSFT", "AMD", "ADBE", "ADI", "AVGO"]
+    rng = np.random.default_rng(11)
+    filed = pd.date_range("2017-02-15", periods=24, freq="QS-FEB")
 
-        engine.step_4_create_meta_targets()
-        metrics = engine.step_5_backtrain_meta_labelers()
-        trained_keys = [k for k in metrics if k.startswith("sector_quality_rank_")]
-        assert trained_keys, "sector_quality_rank must train at least one horizon given real EDGAR data"
-        assert engine.eligibility["sector_quality_rank"]["trained"] is True
-        assert engine.eligibility["sector_quality_rank"]["reason"] is None
-    finally:
-        settings.FORECAST_BACKFILL_SNEQR_QUALITY_FACTS_ENABLED = original
+    def _facts(ticker):
+        base = tickers.index(ticker) / 10.0
+        return pd.DataFrame({"accrual_ratio": base + rng.normal(0, 0.02, len(filed)),
+                             "gross_profitability": 0.3 + base + rng.normal(0, 0.02, len(filed))},
+                            index=filed)
+
+    monkeypatch.setattr(sneqr, "fetch_sneqr_quality_facts", lambda t, *a, **k: _facts(t))
+    monkeypatch.setattr(settings, "FORECAST_BACKFILL_SNEQR_QUALITY_FACTS_ENABLED", True)
+    engine = _synthetic_engine(tickers, n_days=1000, horizons=(10, 30, 60, 90),
+                               n_estimators=10, max_depth=3)
+
+    engine.step_2_calculate_technical_features()
+    assert "accrual_ratio" in engine.data.columns
+    assert "gross_profitability" in engine.data.columns
+    assert "sector" in engine.data.columns
+    assert engine.data["accrual_ratio"].notna().any()
+    assert set(engine.data["sector"].unique()) == {"Technology"}
+
+    engine.step_3_generate_primary_signals()
+    assert "sector_quality_rank" in engine.active_strategies
+    sig = engine.data["sector_quality_rank_Signal"]
+    assert sig.notna().any(), "expected a genuinely two-sided (not all-NaN) Signal column"
+    assert set(sig.dropna().unique()).issubset({-1.0, 1.0})
+
+    engine.step_4_create_meta_targets()
+    metrics = engine.step_5_backtrain_meta_labelers()
+    trained_keys = [k for k in metrics if k.startswith("sector_quality_rank_")]
+    assert trained_keys, "sector_quality_rank must train at least one horizon"
+    assert engine.eligibility["sector_quality_rank"]["trained"] is True
+    assert engine.eligibility["sector_quality_rank"]["reason"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -250,16 +248,13 @@ def test_vrp_proxy_removed(monkeypatch):
     assert "vrp_premium_selling_proxy" not in engine.eligibility
 
 
-@pytest.mark.network
 def test_forecast_backfill_end_to_end_pipeline(tmp_path):
-    """Test full 6-step forecast backfill pipeline using synthetic data.
+    """Full 6-step forecast backfill pipeline on synthetic data.
 
-    Marked network (2026-08): despite `use_fmp=False`, step_1_fetch_data()
-    still falls back to CompositeProvider -- a REAL yfinance call, not a
-    synthetic-data path (this engine has no synthetic-data generator at
-    all). Left unmarked, this test was exposed to real Yahoo Finance rate
-    limiting ("Too Many Requests") whenever run alongside the rest of the
-    suite, deselected from the "not network" fast/offline gate.
+    Offline (2026-11-25; was @network): step_1_fetch_data() goes through
+    _StubCompositeProvider (synthetic bars) instead of a real yfinance download,
+    which failed wherever Yahoo is unreachable. Step 1's own fetch/drop logic
+    is covered by the dropped-ticker tests below.
 
     Strategy identifiers are read dynamically from `signals.registry.
     global_registry` / `engine.active_strategies` rather than hardcoded
@@ -274,20 +269,9 @@ def test_forecast_backfill_end_to_end_pipeline(tmp_path):
     tickers = ["AAPL", "MSFT", "AMZN", "NVDA"]
     horizons = [10, 30, 60, 90]
 
-    engine = AgenticForecastBackfiller(
-        tickers=tickers,
-        start_date="2018-01-01",
-        end_date="2022-01-01",
-        horizons=horizons,
-        n_estimators=10,
-        max_depth=3,
-        use_fmp=False,  # force synthetic/fallback
-    )
-
-    # Step 1: Data fetching
-    prices = engine.step_1_fetch_data()
-    assert not prices.empty
-    assert set(tickers).issubset(set(prices.columns))
+    engine = _synthetic_engine(tickers, n_days=1000, horizons=horizons,
+                               n_estimators=10, max_depth=3)
+    assert set(tickers).issubset(set(engine.prices.columns))
 
     # Step 2: Technical features
     features = engine.step_2_calculate_technical_features()
@@ -314,14 +298,13 @@ def test_forecast_backfill_end_to_end_pipeline(tmp_path):
     # meta_label_features actually train (see step_5's own skip-with-warning
     # for a strategy that declares none). A declared-trainable strategy can
     # still legitimately end up with zero rows surviving step 5's dropna
-    # (insufficient real market-data history for some registered-but-
-    # untested module), so `metrics.keys()` is asserted as a SUBSET of what
+    # (insufficient history for some registered-but-untested module), so `metrics.keys()` is asserted as a SUBSET of what
     # could train, not an exact match -- but timeseries_momentum (a plain
     # per-row signal) AND cross_sectional_momentum (the two-phase,
     # per-date-pre_compute signal _run_cross_sectional_module exists for --
     # see step_3_generate_primary_signals) are both asserted to train
     # successfully across every horizon unconditionally, since both are
-    # known-reliable given this test's real tickers/date range.
+    # known-reliable given this test's ~4 years of synthetic history.
     trainable = [
         name for name in engine.active_strategies
         if getattr(global_registry.get(name), "meta_label_features", [])
@@ -355,24 +338,14 @@ def test_forecast_backfill_end_to_end_pipeline(tmp_path):
     assert set(summary["metrics"].keys()) == set(metrics.keys())
 
 
-@pytest.mark.network
 def test_step_6_no_model_produces_nan_not_fabricated_confidence():
     """A horizon/model that never trained (e.g. insufficient samples) must
     leave its Meta_Prob column as NaN, never a fabricated placeholder like
     1.0 (CONSTRAINT #4) -- a fake 100%-confidence value would otherwise be
     indistinguishable from a genuine, trained prediction downstream.
 
-    Marked network (2026-08): calls step_1_fetch_data(), a real yfinance
-    call via CompositeProvider -- see test_forecast_backfill_end_to_end_
-    pipeline's marker comment for the full rationale."""
-    engine = AgenticForecastBackfiller(
-        tickers=["AAPL", "MSFT"],
-        start_date="2018-01-01",
-        end_date="2022-01-01",
-        horizons=[10],
-        use_fmp=False,
-    )
-    engine.step_1_fetch_data()
+    Offline (2026-11-25; was @network): synthetic prices via _synthetic_engine."""
+    engine = _synthetic_engine(["AAPL", "MSFT"], n_days=1000, horizons=(10,))
     engine.step_2_calculate_technical_features()
     engine.step_3_generate_primary_signals()
     engine.step_4_create_meta_targets()
@@ -389,16 +362,15 @@ def test_step_6_no_model_produces_nan_not_fabricated_confidence():
     assert not (engine.data[prob_col] == 1.0).any()
 
 
-@pytest.mark.network
-def test_dropped_fallback_is_flagged_and_removed(tmp_path):
+def test_dropped_fallback_is_flagged_and_removed(tmp_path, stub_provider):
     """When neither FMP nor CompositeProvider returns data for a ticker, it must
     be dropped from the run and surfaced in the exported summary -- a provider
     outage must never look like a genuine backtest (CONSTRAINT #4).
 
-    Marked network (2026-08): AAPL is expected to succeed as the control
-    ticker while ZZZZ_NOT_REAL is expected to fail -- both go through a
-    real yfinance call via CompositeProvider. See
-    test_forecast_backfill_end_to_end_pipeline's marker comment."""
+    Offline (2026-11-25; was @network): the real step_1_fetch_data() runs
+    against _StubCompositeProvider, where AAPL (the control) gets synthetic bars
+    and ZZZZ_NOT_REAL raises MarketDataError, as a real provider does for an
+    unknown symbol."""
     engine = AgenticForecastBackfiller(
         tickers=["AAPL", "ZZZZ_NOT_REAL"],
         start_date="2020-01-01",
@@ -409,6 +381,7 @@ def test_dropped_fallback_is_flagged_and_removed(tmp_path):
     engine.step_1_fetch_data()
     assert "ZZZZ_NOT_REAL" in engine.dropped_tickers
     assert "ZZZZ_NOT_REAL" not in engine.tickers
+    assert list(engine.prices.columns) == ["AAPL"]
 
     # One miss is a single strike, not yet a permanent removal (see the
     # 3-consecutive-runs test below for the removal path).
@@ -424,16 +397,14 @@ def test_dropped_fallback_is_flagged_and_removed(tmp_path):
     assert summary["dropped_tickers"] == ["ZZZZ_NOT_REAL"]
 
 
-@pytest.mark.network
-def test_three_consecutive_dropped_runs_permanently_removes_from_watchlist(tmp_path):
+def test_three_consecutive_dropped_runs_permanently_removes_from_watchlist(tmp_path, stub_provider):
     """The 3-strike rule: a ticker missing real data across 3 SEPARATE
     step_1_fetch_data runs (e.g. 3 backfill cycles days apart) is permanently
     removed from watchlist.txt, not just dropped from each individual run.
 
-    Marked network (2026-08): three real step_1_fetch_data() calls, each a
-    real yfinance call via CompositeProvider, with AAPL expected to succeed
-    as the control ticker. See test_forecast_backfill_end_to_end_pipeline's
-    marker comment."""
+    Offline (2026-11-25; was @network): three real step_1_fetch_data() calls
+    against _StubCompositeProvider (AAPL succeeds as the control,
+    ZZZZ_NOT_REAL raises MarketDataError)."""
     watchlist_path = tmp_path / "watchlist.txt"
     watchlist_path.write_text("AAPL\nZZZZ_NOT_REAL\n", encoding="utf-8")
 
@@ -454,7 +425,6 @@ def test_three_consecutive_dropped_runs_permanently_removes_from_watchlist(tmp_p
     assert json.loads((tmp_path / "watchlist_failures.json").read_text(encoding="utf-8")) == {}
 
 
-@pytest.mark.network
 def test_train_test_split_embargoes_overlapping_forward_window(monkeypatch):
     """step_5's per-horizon CombinatorialPurgedCV must be configured so that
     training rows within `h` days of a test block boundary are purged/
@@ -472,9 +442,8 @@ def test_train_test_split_embargoes_overlapping_forward_window(monkeypatch):
     re-deriving the old split-and-embargo-by-hand logic that no longer
     exists in the implementation it would be asserting against.
 
-    Marked network (2026-08): calls step_1_fetch_data(), a real yfinance
-    call via CompositeProvider. See test_forecast_backfill_end_to_end_
-    pipeline's marker comment."""
+    Offline (2026-11-25; was @network): synthetic prices via _synthetic_engine;
+    the purge/embargo wiring is independent of where the prices came from."""
     import validation.purged_cv as purged_cv_module
     from validation.purged_cv import CombinatorialPurgedCV
 
@@ -491,14 +460,7 @@ def test_train_test_split_embargoes_overlapping_forward_window(monkeypatch):
             return super().split(X, y=y, t1=t1)
 
     horizon = 30
-    engine = AgenticForecastBackfiller(
-        tickers=["AAPL", "MSFT", "AMZN"],
-        start_date="2018-01-01",
-        end_date="2022-01-01",
-        horizons=[horizon],
-        use_fmp=False,
-    )
-    engine.step_1_fetch_data()
+    engine = _synthetic_engine(["AAPL", "MSFT", "AMZN"], n_days=1000, horizons=(horizon,))
     engine.step_2_calculate_technical_features()
     engine.step_3_generate_primary_signals()
     engine.step_4_create_meta_targets()
@@ -539,7 +501,7 @@ def test_train_test_split_embargoes_overlapping_forward_window(monkeypatch):
     assert implied_days.min() > horizon
 
 
-def _synthetic_engine(tickers, n_days=400, seed=42):
+def _synthetic_engine(tickers, n_days=400, seed=42, horizons=(10,), **engine_kwargs):
     """A fully offline AgenticForecastBackfiller -- synthetic price/volume
     data assigned directly to engine.prices/engine.volumes, bypassing
     step_1_fetch_data() (and its real network call) entirely. step_2 onward
@@ -555,10 +517,42 @@ def _synthetic_engine(tickers, n_days=400, seed=42):
         index=dates,
     )
     volumes = pd.DataFrame({t: 1_000_000.0 for t in tickers}, index=dates)
-    engine = AgenticForecastBackfiller(tickers=list(tickers), horizons=[10], use_fmp=False)
+    engine = AgenticForecastBackfiller(tickers=list(tickers), horizons=list(horizons), use_fmp=False,
+                                       **engine_kwargs)
     engine.prices = prices
     engine.volumes = volumes
     return engine
+
+
+def _synthetic_bars(n_days=520, seed=0, drift=0.0003):
+    """Offline daily OHLCV bars shaped like CompositeProvider.get_intraday_bars(..., "1d")."""
+    rng = np.random.default_rng(seed)
+    dates = pd.bdate_range("2020-01-01", periods=n_days)
+    close = 100.0 * np.cumprod(1.0 + rng.normal(drift, 0.01, n_days))
+    return pd.DataFrame({"Open": close, "High": close * 1.01, "Low": close * 0.99,
+                         "Close": close, "Volume": 1_000_000.0}, index=dates)
+
+
+class _StubCompositeProvider:
+    """Offline stand-in for data.market_data.CompositeProvider in step_1_fetch_data:
+    known tickers get synthetic bars, anything else raises MarketDataError -- the
+    same failure a real provider reports for a symbol with no data."""
+
+    KNOWN = {"AAPL": 1, "MSFT": 2, "AMZN": 3, "NVDA": 4}
+
+    def get_intraday_bars(self, ticker, lookback_days=3000, interval="1d"):
+        from data.market_data import MarketDataError
+
+        if ticker not in self.KNOWN:
+            raise MarketDataError(f"no data for {ticker}")
+        return _synthetic_bars(seed=self.KNOWN[ticker])
+
+
+@pytest.fixture
+def stub_provider(monkeypatch):
+    import data.market_data as market_data
+
+    monkeypatch.setattr(market_data, "CompositeProvider", _StubCompositeProvider)
 
 
 # ---------------------------------------------------------------------------

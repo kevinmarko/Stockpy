@@ -503,6 +503,29 @@ def reset_shared_readonly_engines() -> None:
             logger.debug("paper store: shared engine dispose failed: %s", exc)
 
 
+# Secondary indexes for the per-cycle and Paper Broker reads (efficiency review
+# 2026-11, E1: .claude/efficiency_review_2026_11_findings.md). Without them every
+# per-strategy read the sleeves run each cycle (closed_trade_stats_by_strategy,
+# strategies_with_orders_between, count_filled_buys_between, count_closed_trades)
+# and every "newest N" list read (get_full_orders / get_full_closed_trades) scans
+# the whole table, which grows with every sleeve order. Created in write mode
+# (_ensure_read_indexes), IF NOT EXISTS, so an existing database gets them at the
+# next write-mode construction. They change no result, only the query plan.
+_READ_INDEX_DDL = (
+    ("paper_orders (strategy_id, timestamp)",
+     "CREATE INDEX IF NOT EXISTS ix_paper_orders_strategy_ts "
+     "ON paper_orders (strategy_id, timestamp)"),
+    ("paper_orders (timestamp)",
+     "CREATE INDEX IF NOT EXISTS ix_paper_orders_ts ON paper_orders (timestamp)"),
+    ("paper_closed_trades (strategy_id)",
+     "CREATE INDEX IF NOT EXISTS ix_paper_closed_trades_strategy "
+     "ON paper_closed_trades (strategy_id)"),
+    ("paper_closed_trades (symbol, exit_ts)",
+     "CREATE INDEX IF NOT EXISTS ix_paper_closed_trades_symbol_exit "
+     "ON paper_closed_trades (symbol, exit_ts)"),
+)
+
+
 class PaperAccountStore:
 
     def __init__(self, db_url: Optional[str] = None, *, readonly: bool = False,
@@ -552,6 +575,7 @@ class PaperAccountStore:
 
         if not readonly:
             self._ensure_account_exists()
+            self._ensure_read_indexes()
             if getattr(settings, "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", False):
                 self._init_transactions_bridge(db_url)
 
@@ -576,6 +600,18 @@ class PaperAccountStore:
                     "ON paper_entry_snapshots (client_order_id)"))
         except Exception as exc:  # noqa: BLE001
             logger.warning("paper_entry_snapshots client_order_id index not created: %s", exc)
+
+    def _ensure_read_indexes(self) -> None:
+        """Create ``_READ_INDEX_DDL``. Runs after ``_ensure_account_exists``,
+        whose migrations add ``paper_orders.strategy_id`` to a legacy table.
+        Write mode only; best-effort and one statement per index, so a failure
+        leaves only that index missing (the reads stay correct, just slower)."""
+        for name, ddl in _READ_INDEX_DDL:
+            try:
+                with self.engine.begin() as conn:
+                    conn.execute(text(ddl))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("%s index not created: %s", name, exc)
 
     def _init_transactions_bridge(self, db_url: str) -> None:
         """Construct the companion TransactionsStore used by
@@ -1039,7 +1075,9 @@ class PaperAccountStore:
             except Exception:
                 return False
         with session_scope(self.Session) as session:
-            return session.query(PaperPosition.id).filter(PaperPosition.qty != 0).first() is not None
+            # PaperPosition has no ``id`` column (PK is (symbol, strategy_id));
+            # selecting it raised AttributeError on every call.
+            return session.query(PaperPosition.symbol).filter(PaperPosition.qty != 0).first() is not None
 
     def open_position_symbols(self, strategy_id: str) -> set:
         """Symbols with a non-zero open position tagged ``strategy_id``.

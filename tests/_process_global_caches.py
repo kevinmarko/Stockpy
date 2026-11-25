@@ -215,6 +215,9 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
     _PURE_MEMO: (
         "data.edgar_fundamentals:_cik_cache",  # public SEC ticker map; tests that mock the fetch reset it
         "data.historical_store:_market_holidays", "dto_models:market_regime",
+        # key = normalized (start, end) dates; a hit is served only while
+        # _market_holidays still returns the holiday index it was built from.
+        "data.historical_store:_SESSIONS_CACHE",
         "forecasting.forecast_tracker:_due_of_ts_str", "forecasting.forecast_tracker:_et_day_of_ts_str",
         "pilots.scan_config_store:_CONFIG_CACHE",  # key = file path, value stamped with (mtime, size)
         "pilots.settings_meta:_cache", "scripts.clean_forecast_ledger:_et_day_for_hour",
