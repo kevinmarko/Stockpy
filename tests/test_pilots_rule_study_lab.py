@@ -104,11 +104,14 @@ def test_s2_arm_rows():
 def test_s3_arm_rows_have_entry_rules():
     out = lab.compute_study_detail("s3_entry_rules")
     arms = {a["arm"]: a for a in out["arms"]}
-    assert sorted(arms) == list("ABCDEFG")
+    assert sorted(arms) == list("ABCDEFGH")
     assert all(a["entry_rules"] is not None for a in arms.values())
     assert "sector cap" in arms["B"]["differs_by"]
-    assert arms["B"]["entry_rules"]["max_positions_per_sector"] is None
-    assert arms["A"]["entry_rules"]["max_positions_per_sector"] == 2
+    assert arms["B"]["entry_rules"]["max_positions_per_sector"] == 2  # amendment 8: B puts the cap back
+    assert arms["A"]["entry_rules"]["max_positions_per_sector"] is None  # the control has no caps
+    assert arms["H"]["entry_rules"]["earnings_blackout_days"] == 5
+    assert arms["A"]["entry_rules"]["earnings_blackout_days"] is None
+    assert "earnings blackout days" in arms["H"]["differs_by"]
 
 
 def test_detail_reads_amendments_from_doc():

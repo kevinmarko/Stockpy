@@ -249,6 +249,23 @@ _MIN_MSE = 0.0001
 MC_NOMINAL_COVERAGE = 0.90
 MC_INTERVAL_ALPHA = 1.0 - MC_NOMINAL_COVERAGE
 
+# --- Monte Carlo band calibration (2026-11-25) --------------------------------
+# run_monte_carlo's band is a Gaussian GBM interval. On the live ledger it held
+# 79% (h=10) and 68% (h=30) of outcomes instead of 90%, and 72%/62% on
+# high-dividend names, whose errors spread ~1.7-2.1x wider than the band
+# implied (docs/known_issues/forecast_mc_band_undercoverage_2026_11.md).
+# mc_band_calibration() turns that measured miss rate into a per-symbol,
+# per-horizon widening factor ("split-conformal" calibration): the
+# ``MC_NOMINAL_COVERAGE`` quantile of the symbol's past standardized errors,
+# divided by the Gaussian z for that coverage. Only outcomes that matured
+# before the forecast are read (no lookahead). The factor never narrows the
+# model's own band (floor 1.0) and is capped, so one crash cannot blow every
+# band up without limit.
+MC_BAND_CALIBRATION_WINDOW_DAYS = 180
+MC_BAND_CALIBRATION_MIN_ROWS = 40
+MC_BAND_CALIBRATION_MIN_INDEPENDENT = 3
+MC_BAND_CALIBRATION_MAX_SCALE = 3.0
+
 # --- Effective (independent) observation counting (2026-11-19 review,
 # finding 12) -----------------------------------------------------------------
 # The ledger holds one row per model per US/Eastern trading day, but an
@@ -438,6 +455,70 @@ def compute_coverage_and_interval_score(
 
     n = len(rows)
     return covered / n, float(sum(scores) / n)
+
+
+def compute_band_scale(
+    rows: "Iterable[Tuple[float, float, float, Optional[float]]]",
+    nominal_coverage: float = MC_NOMINAL_COVERAGE,
+    max_scale: float = MC_BAND_CALIBRATION_MAX_SCALE,
+) -> Tuple[Optional[float], int]:
+    """Pure function: ``(scale, n_used)`` -- how much a symmetric log-space
+    prediction band must widen for ``nominal_coverage`` of past outcomes to
+    have landed inside it.
+
+    ``rows`` are matured ``(actual_price, forecast_lower, forecast_upper,
+    band_scale)`` tuples. Each row's band is read as a Gaussian interval in
+    log price: centre ``c = (ln lower + ln upper) / 2`` (the simulated
+    median) and half-width ``w = (ln upper - ln lower) / 2 = z * sigma_h``,
+    where ``z`` is the standard-normal quantile for ``nominal_coverage``
+    (1.645 for 90%). The standardized error is then
+    ``e = band_scale * z * (ln actual - c) / w``. Multiplying by the row's
+    own recorded ``band_scale`` (``None`` -> 1.0: a row written before
+    calibration existed) undoes any widening already applied, so ``e`` is
+    always measured against the RAW model band. Without that, a calibrated
+    band would look well calibrated, the next factor would fall back to 1.0
+    and the bands would oscillate.
+
+    ``scale = quantile(|e|, nominal_coverage) / z``, clipped to
+    ``[1.0, max_scale]`` (never narrower than the model's own band). With
+    Gaussian errors of the right size ``scale`` is ~1.0.
+
+    Rows with a non-finite or non-positive price/bound, or a degenerate band
+    (``w < 1e-12``), are skipped. Returns ``(None, 0)`` when nothing usable
+    is left -- never a made-up factor (CONSTRAINT #4). Never raises on
+    well-formed input.
+    """
+    try:
+        z = statistics.NormalDist().inv_cdf(0.5 + float(nominal_coverage) / 2.0)
+    except (ValueError, statistics.StatisticsError):
+        return None, 0
+    errs = []
+    for row in rows or ():
+        try:
+            actual, lo, hi, scale = row
+            actual, lo, hi = float(actual), float(lo), float(hi)
+            k_row = 1.0 if scale is None else float(scale)
+        except (TypeError, ValueError):
+            continue
+        if not all(math.isfinite(v) and v > 0 for v in (actual, lo, hi, k_row)):
+            continue
+        if hi <= lo:
+            continue
+        w = (math.log(hi) - math.log(lo)) / 2.0
+        if w < 1e-12:
+            continue
+        c = (math.log(hi) + math.log(lo)) / 2.0
+        errs.append(abs(k_row * z * (math.log(actual) - c) / w))
+    if not errs:
+        return None, 0
+    errs.sort()
+    # Linear-interpolated quantile (numpy's default "linear" method).
+    pos = (len(errs) - 1) * float(nominal_coverage)
+    i = int(math.floor(pos))
+    j = min(i + 1, len(errs) - 1)
+    q = errs[i] + (errs[j] - errs[i]) * (pos - i)
+    scale_out = min(float(max_scale), max(1.0, q / z))
+    return scale_out, len(errs)
 
 
 def eastern_trading_day(ts) -> Optional[str]:
@@ -1160,7 +1241,8 @@ class ForecastTracker:
         gate_admitted  TEXT,
         blend_models   TEXT,
         origin_price   REAL,
-        unscorable_reason TEXT
+        unscorable_reason TEXT,
+        band_scale     REAL
     )
     """
 
@@ -1503,6 +1585,12 @@ class ForecastTracker:
             conn.execute("ALTER TABLE forecast_errors ADD COLUMN origin_price REAL")
         if "unscorable_reason" not in cols:
             conn.execute("ALTER TABLE forecast_errors ADD COLUMN unscorable_reason TEXT")
+        # Monte Carlo band calibration (2026-11-25): the widening factor that
+        # was applied to this row's published band (monte_carlo rows only;
+        # NULL = no calibration, i.e. the raw model band, which is what every
+        # row written before the column existed carries).
+        if "band_scale" not in cols:
+            conn.execute("ALTER TABLE forecast_errors ADD COLUMN band_scale REAL")
 
     # -------------------------------------------------------------------------
     # Public API
@@ -1517,6 +1605,7 @@ class ForecastTracker:
         gate_meta: Optional[Dict[str, Tuple[bool, Sequence[str]]]] = None,
         blend_meta: Optional[Dict[str, Sequence[str]]] = None,
         origin_price: Optional[float] = None,
+        model_band_scales: Optional[Dict[str, float]] = None,
     ) -> None:
         """Record per-model forecast prices for future validation.
 
@@ -1576,8 +1665,16 @@ class ForecastTracker:
             positive number. When it is below ``MIN_SCORABLE_ORIGIN_PRICE``
             every row of the call is marked ``unscorable_reason`` at write
             time: still recorded (coverage), never scored.
+        model_band_scales : dict[str, float], optional
+            Model name -> the calibration factor applied to that model's
+            published band (``mc_band_calibration``), written to
+            ``band_scale``. Only stored for a model whose bounds are stored
+            too; a missing, non-finite or non-positive factor stores
+            ``NULL`` (no calibration). Lets ``compute_band_scale`` measure
+            later errors against the raw model band.
         """
         model_bounds = model_bounds or {}
+        model_band_scales = model_band_scales or {}
         gate_meta = gate_meta or {}
         blend_meta = blend_meta or {}
         try:
@@ -1618,12 +1715,20 @@ class ForecastTracker:
                 composition = blend_meta.get(name)
                 if composition is not None:
                     b_models = ",".join(sorted({str(m) for m in composition}))
+                b_scale: Optional[float] = None
+                if lower is not None and upper is not None and name in model_band_scales:
+                    try:
+                        k = float(model_band_scales[name])
+                        if math.isfinite(k) and k > 0:
+                            b_scale = k
+                    except (TypeError, ValueError):
+                        b_scale = None
                 rows.append((symbol.upper(), name, horizon_days, ts_iso, price, lower, upper,
-                             now_iso, g_fallback, g_admitted, b_models))
+                             now_iso, g_fallback, g_admitted, b_models, b_scale))
             if not rows:
                 return
             with self._write_txn() as conn:
-                for sym, name, h, ts, price, lower, upper, rec, g_fb, g_adm, b_mod in rows:
+                for sym, name, h, ts, price, lower, upper, rec, g_fb, g_adm, b_mod, b_sc in rows:
                     updated = 0
                     if day is not None:
                         cur = conn.execute(
@@ -1637,14 +1742,15 @@ class ForecastTracker:
                                    gate_admitted  = ?,
                                    blend_models   = ?,
                                    origin_price   = ?,
-                                   unscorable_reason = ?
+                                   unscorable_reason = ?,
+                                   band_scale     = ?
                                WHERE symbol       = ?
                                  AND model_name   = ?
                                  AND horizon_days = ?
                                  AND forecast_day = ?
                                  AND actual_price IS NULL""",
                             (price, lower, upper, ts, rec, g_fb, g_adm, b_mod, origin, reason,
-                             sym, name, h, day),
+                             b_sc, sym, name, h, day),
                         )
                         updated = cur.rowcount or 0
                     if updated == 0:
@@ -1653,10 +1759,10 @@ class ForecastTracker:
                                (symbol, model_name, horizon_days, forecast_ts,
                                 forecast_price, forecast_lower, forecast_upper,
                                 recorded_at, forecast_day, gate_fallback, gate_admitted,
-                                blend_models, origin_price, unscorable_reason)
-                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                blend_models, origin_price, unscorable_reason, band_scale)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                             (sym, name, h, ts, price, lower, upper, rec, day, g_fb, g_adm, b_mod,
-                             origin, reason),
+                             origin, reason, b_sc),
                         )
         except Exception as exc:
             self._safe_rollback()
@@ -2844,6 +2950,115 @@ class ForecastTracker:
             logger.warning(
                 "ForecastTracker.coverage_report(%s, h=%d) failed: %s", symbol, horizon_days, exc
             )
+            result["reason"] = "error"
+            return result
+
+    def mc_band_calibration(
+        self,
+        symbol: str,
+        horizons: Sequence[int],
+        as_of: datetime,
+        window_days: int = MC_BAND_CALIBRATION_WINDOW_DAYS,
+        min_rows: int = MC_BAND_CALIBRATION_MIN_ROWS,
+        min_independent: int = MC_BAND_CALIBRATION_MIN_INDEPENDENT,
+        max_scale: float = MC_BAND_CALIBRATION_MAX_SCALE,
+        nominal_coverage: float = MC_NOMINAL_COVERAGE,
+    ) -> Dict[str, object]:
+        """Per-horizon widening factor for ONE symbol's Monte Carlo band,
+        from how its past bands actually did (see :func:`compute_band_scale`
+        and the ``MC_BAND_CALIBRATION_*`` constants).
+
+        Reads matured ``monte_carlo`` rows that carry both bounds and an
+        F1 ``forecast_day`` (pre-F1 rows are hourly duplicates and are left
+        out), are scorable (:func:`scorable_rows_sql`) and were made in
+        ``[as_of - window_days, as_of]``. **No lookahead**, the same cutoff
+        as :meth:`naive_gate_stats`: a row counts only if its due date
+        ``forecast_day + BDay(h)`` is strictly before ``as_of``'s US/Eastern
+        trading day, so an outcome that was not final when the forecast was
+        made can never move it.
+
+        A horizon gets a factor only with at least ``min_rows`` such rows
+        AND at least ``min_independent`` non-overlapping outcomes among them
+        (:func:`count_non_overlapping_outcomes`: daily rows of an h-day
+        forecast share h-1 days, so 40 rows of h=30 are barely 2 market
+        moves). Otherwise its ``scale`` is ``1.0`` -- the model's own band,
+        unchanged -- with ``reason`` saying why.
+
+        Returns ``{"by_horizon": {h: {"scale", "n", "n_eff", "reason"}},
+        "reason": None | str}``. On any failure every horizon is ``1.0`` and
+        ``reason == "error"``. Never raises (CONSTRAINT #6).
+        """
+        horizons = [int(h) for h in horizons]
+        def _blank(reason: Optional[str]) -> Dict[str, object]:
+            return {"scale": 1.0, "n": 0, "n_eff": 0, "reason": reason}
+        result: Dict[str, object] = {
+            "by_horizon": {h: _blank("no rows") for h in horizons},
+            "reason": None,
+        }
+        try:
+            as_of_ts = pd.Timestamp(as_of)
+            if as_of_ts.tzinfo is None:
+                as_of_ts = as_of_ts.tz_localize("UTC")
+            as_of_day = eastern_trading_day(as_of_ts)
+            if as_of_day is None or not horizons:
+                result["reason"] = "no as_of day"
+                return result
+            since_iso = (as_of_ts - pd.Timedelta(days=int(window_days))).isoformat()
+            placeholders = ",".join("?" for _ in horizons)
+            with self._lock:
+                conn = self._get_conn()
+                cols = ledger_columns(conn)
+                scorable = scorable_rows_sql(cols)
+                # A read-only reader on an older ledger has no band_scale
+                # column: every row there is a raw band (NULL -> 1.0).
+                scale_col = "band_scale" if "band_scale" in cols else "NULL"
+                rows = conn.execute(
+                    f"""SELECT horizon_days, forecast_day, actual_price,
+                               forecast_lower, forecast_upper, {scale_col}
+                        FROM forecast_errors
+                        WHERE symbol         = ?
+                          AND model_name     = ?
+                          AND actual_price   IS NOT NULL
+                          AND forecast_lower IS NOT NULL
+                          AND forecast_upper IS NOT NULL
+                          AND forecast_day   IS NOT NULL
+                          AND forecast_ts    >= ?
+                          AND forecast_ts    <= ?
+                          AND horizon_days IN ({placeholders}){scorable}""",  # nosec B608 -- fixed SQL text and "?" only
+                    [symbol.upper(), MODEL_MONTE_CARLO, since_iso, as_of_ts.isoformat(), *horizons],
+                ).fetchall()
+            cutoff = pd.Timestamp(as_of_day)
+            by_h = result["by_horizon"]
+            for h in horizons:
+                matured = []
+                days = []
+                for hz, day, actual, lo, hi, scale in rows:
+                    if int(hz) != h:
+                        continue
+                    try:
+                        due = pd.Timestamp(day) + pd.offsets.BDay(h)
+                    except (TypeError, ValueError):
+                        continue
+                    if not due < cutoff:
+                        continue
+                    matured.append((actual, lo, hi, scale))
+                    days.append(day)
+                n = len(matured)
+                n_eff = count_non_overlapping_outcomes(days, h) if days else 0
+                if n < int(min_rows) or n_eff < int(min_independent):
+                    by_h[h] = {"scale": 1.0, "n": n, "n_eff": n_eff,
+                               "reason": f"insufficient_history (n={n}, n_eff={n_eff})"}
+                    continue
+                scale, used = compute_band_scale(matured, nominal_coverage, max_scale)
+                if scale is None or used < int(min_rows):
+                    by_h[h] = {"scale": 1.0, "n": used, "n_eff": n_eff,
+                               "reason": f"insufficient_usable_rows (n={used})"}
+                    continue
+                by_h[h] = {"scale": float(scale), "n": used, "n_eff": n_eff, "reason": None}
+            return result
+        except Exception as exc:
+            logger.warning("ForecastTracker.mc_band_calibration(%s) failed: %s", symbol, exc)
+            result["by_horizon"] = {h: _blank("error") for h in horizons}
             result["reason"] = "error"
             return result
 

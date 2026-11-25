@@ -1436,6 +1436,19 @@ class PaperAccountStore:
             if not (math.isfinite(fees_val) and fees_val >= 0.0):
                 raise ValueError("Commission and fees must be finite and non-negative")
         except (ValueError, TypeError):
+            # Idempotency first: a retry of an already-FILLED client_order_id
+            # is a no-op that returns the original result, whatever its inputs.
+            # This reject branch used to run before that check and overwrite
+            # the FILLED row with REJECTED, so the next valid retry filled (and
+            # debited cash) a second time
+            # (docs/known_issues/paper_apply_fill_filled_order_overwrite_2026_11.md).
+            with session_scope(self.Session) as session:
+                if self._already_filled(session, client_order_id):
+                    logger.info(
+                        "Paper fill %s already applied; ignoring a duplicate with "
+                        "invalid inputs.", client_order_id,
+                    )
+                    return True
             logger.warning(
                 f"Rejecting single-leg order {client_order_id}: invalid fill_price "
                 f"{fill_price}, qty {qty} or commission_and_fees {commission_and_fees}"
@@ -2256,6 +2269,18 @@ class PaperAccountStore:
             )
             session.add(po)
         else:
+            # A FILLED row is terminal: cash and the position already moved for
+            # it, so no later write (every reject branch lands here) may turn it
+            # back into something _already_filled() would not recognise.
+            if (
+                str(getattr(po.status, "value", po.status)) == OrderStatus.FILLED.value
+                and str(getattr(status, "value", status)) != OrderStatus.FILLED.value
+            ):
+                logger.warning(
+                    "Paper order %s is already FILLED; refusing to overwrite it "
+                    "with %s.", client_order_id, getattr(status, "value", status),
+                )
+                return
             po.status = status
             po.filled_qty = filled_qty
             po.filled_avg_price = fill_price

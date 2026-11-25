@@ -283,7 +283,7 @@ grouped as General, Data, Trading and Models & AI. Its main screens:
   - **Needs attention** lists each open item with a link to fix it: phone approvals waiting, a stale queue, the daemon down, the kill switch on, alerts and burn-in safety failures.
   - **System health** says "Systems healthy" only when every input was read live and is fine. Anything it could not read shows as *unknown*, never green. It covers the machinery only; open work is in Needs attention.
   - **Today's decisions** shows what you recorded today (UTC day): acted, modified or passed.
-  - **Feature-freeze progress** shows N of 30 closed pipeline paper trades, with excluded trades and their reasons, the burn-in days and the 90-day track-record gate. It shows "unavailable — reason" rather than a guess when the paper database can't be read. `python scripts/feature_freeze_status.py` stays the canonical count.
+  - **Feature-freeze progress** (the tile keeps its old name; the freeze ended 2026-11-24) shows the paper track record: N closed pipeline paper trades against the old minimum of 30 (target 50), with excluded trades and their reasons, the burn-in days and the 90-day track-record gate. It shows "unavailable — reason" rather than a guess when the paper database can't be read. `python scripts/feature_freeze_status.py` stays the canonical count.
 
   Any saved Data App can replace Today as home with its **Set as home** button, and Today stays reachable at `/today`.
 - **Pipeline** (`/pipeline`) — daemon status, run triggers ("Run full advisory pipeline"
@@ -763,7 +763,7 @@ kill-switch state at entry, so outcomes can be split by regime. The **advisory r
 and the Robinhood queue are unchanged**: they keep both vetoes. Set
 `PAPER_PIPELINE_SKIP_REGIME_GATES=false` to give the paper pipeline the vetoes back.
 
-Sleeve trades never count toward the feature freeze, never feed the main pipeline's Kelly
+Sleeve trades never count toward the paper track record (closed `main_pipeline` trades), never feed the main pipeline's Kelly
 sizing or scoring Edge Ratio, and stay out of the main pipeline's risk checks. See them on
 **Strategies → Report Card**: the *Paper sleeves* panel shows each sleeve's target, holding,
 closed trades and realized P&L, and each Pilot's *Actual* column includes its sleeves' trades.
@@ -2417,7 +2417,7 @@ other.
 ### Rule studies (S2, the ATR stop)
 
 A rule study paper-trades the live rule against alternatives on the same entries, as shadow legs
-(virtual positions: no orders, no capital, never counted toward the feature freeze). Each study
+(virtual positions: no orders, no capital, never counted toward the paper track record). Each study
 card shows its progress and one **read state**:
 
 | read_state | What it means |

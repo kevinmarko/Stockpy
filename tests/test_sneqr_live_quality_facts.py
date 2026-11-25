@@ -1,5 +1,5 @@
 """Live per-cycle SNEQR inputs (``data/sneqr_live_quality_facts.py``) behind
-``settings.SNEQR_LIVE_QUALITY_FACTS_ENABLED`` (default False).
+``settings.SNEQR_LIVE_QUALITY_FACTS_ENABLED`` (default True since 2026-11-21).
 
 Pins: flag off changes nothing; flag on fills ``accrual_ratio`` /
 ``gross_profitability`` from (mocked) SEC EDGAR facts with NaN where facts are

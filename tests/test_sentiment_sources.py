@@ -534,6 +534,82 @@ class TestEdgarSource:
                 docs = src.fetch("AAPL", datetime.now(timezone.utc) - timedelta(days=1))
         assert docs == []
 
+    @staticmethod
+    def _sec_responses(url, *args, **kwargs):
+        resp = MagicMock()
+        resp.raise_for_status = MagicMock()
+        if url == EdgarSource._TICKERS_URL:
+            resp.json.return_value = {
+                str(i): {"ticker": t, "cik_str": 1000 + i}
+                for i, t in enumerate(["AAPL", "MSFT", "NVDA", "AMZN", "META", "TSLA"])
+            }
+        else:
+            resp.json.return_value = {"filings": {"recent": {
+                "form": [], "filingDate": [], "primaryDocDescription": [],
+            }}}
+        return resp
+
+    def test_every_sec_request_goes_through_the_shared_edgar_throttle(self):
+        """Regression (bug sweep 2026-11, data layer, F5): the always-on 8-K
+        path sent its company_tickers.json and data.sec.gov submissions
+        requests with no throttle at all (only the opt-in EFTS and filing-text
+        paths called edgar_fundamentals._throttle), despite the class docstring
+        and CLAUDE.md's one-limiter-per-host rule. SEC's ~10 req/s budget is
+        per IP across every EDGAR endpoint, so each request must take a turn."""
+        events = []
+
+        def _get(url, *args, **kwargs):
+            events.append(("get", url))
+            return self._sec_responses(url)
+
+        src = EdgarSource()
+        with patch("settings.settings.EDGAR_USER_AGENT", "Test test@example.com"), \
+                patch("settings.settings.EDGAR_FULLTEXT_ENABLED", False), \
+                patch("data.edgar_fundamentals._throttle", side_effect=lambda: events.append(("throttle",))), \
+                patch("data.sentiment_sources.requests.get", side_effect=_get):
+            src.fetch("AAPL", datetime.now(timezone.utc) - timedelta(days=1))
+            src.fetch("MSFT", datetime.now(timezone.utc) - timedelta(days=1))
+
+        gets = [i for i, e in enumerate(events) if e[0] == "get"]
+        assert len(gets) == 3  # tickers once (cached), then one submissions per symbol
+        for i in gets:
+            assert i > 0 and events[i - 1] == ("throttle",), events
+
+    def test_concurrent_first_fetches_download_the_ticker_map_once(self):
+        """Same sweep: the lazy ticker->CIK map had no lock, and NewsCatalyst
+        fans fetch_and_archive out over a thread pool, so W workers each
+        downloaded the multi-MB company_tickers.json on a cold source."""
+        import threading
+        import time as _time
+
+        ticker_downloads = []
+
+        def _get(url, *args, **kwargs):
+            if url == EdgarSource._TICKERS_URL:
+                ticker_downloads.append(url)
+                _time.sleep(0.05)
+            return self._sec_responses(url)
+
+        src = EdgarSource()
+        symbols = ["AAPL", "MSFT", "NVDA", "AMZN", "META", "TSLA"]
+        barrier = threading.Barrier(len(symbols))
+
+        def _worker(sym):
+            barrier.wait()
+            src.fetch(sym, datetime.now(timezone.utc) - timedelta(days=1))
+
+        with patch("settings.settings.EDGAR_USER_AGENT", "Test test@example.com"), \
+                patch("settings.settings.EDGAR_FULLTEXT_ENABLED", False), \
+                patch("data.edgar_fundamentals._throttle"), \
+                patch("data.sentiment_sources.requests.get", side_effect=_get):
+            threads = [threading.Thread(target=_worker, args=(s,)) for s in symbols]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+
+        assert len(ticker_downloads) == 1
+
 
 class TestEdgarFullTextSearch:
     """EDGAR full-text search (EFTS) + 10-K/10-Q body-text ingestion --

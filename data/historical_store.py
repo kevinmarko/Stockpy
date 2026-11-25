@@ -1964,6 +1964,20 @@ class HistoricalStore:
             return {}
 
         # ── Step 3: upsert into DB (same write path get_fundamentals() uses) ──
+        # Same cache-poisoning guard as get_fundamentals(): an empty provider
+        # response is "no data", not data. Upserting it wrote today's row with
+        # all-NULL columns and raw_json '{}', which then shadowed the older
+        # real row and was served as a fresh hit ({} here, all-NaN from
+        # get_fundamentals) for max_age_days without ever retrying
+        # (docs/known_issues/fundamentals_raw_empty_response_cache_poisoning_2026_11.md).
+        if not raw:
+            logger.warning(
+                "HistoricalStore.get_fundamentals_raw(%s): provider returned an "
+                "empty response; skipping DB upsert so the next call retries "
+                "instead of reading back a stale empty cache hit.", symbol,
+            )
+            return {}
+
         if self._readonly:
             # Read-only engine (API processes): the write-back could only fail
             # with "attempt to write a readonly database". Serve, don't cache.
@@ -2360,6 +2374,19 @@ class HistoricalStore:
                 )
 
         # ── Step 3: top-up via DataEngine if stale ───────────────────────────
+        # A read-only store (API processes) can never persist a top-up, and the
+        # re-read below would return the same cache, so a fetch here is pure
+        # waste: every configured FRED series, full history, per request -- and
+        # on EVERY request for a series with no rows (any unknown ?series=).
+        # Same guard as get_bars()/get_fundamentals(); the daemon's write-mode
+        # store keeps macro_history fresh
+        # (docs/known_issues/get_macro_readonly_futile_fred_refetch_2026_11.md).
+        if needs_topup and self._readonly:
+            logger.debug(
+                "HistoricalStore.get_macro(%s): read-only store; serving the cache "
+                "without a FRED top-up.", series_id,
+            )
+            needs_topup = False
         if needs_topup:
             try:
                 _de = self._resolve_data_engine(data_engine)

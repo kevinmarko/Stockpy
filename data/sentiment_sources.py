@@ -1733,9 +1733,13 @@ class EdgarSource(SentimentSource):
 
     def __init__(self) -> None:
         self._ticker_to_cik: Optional[Dict[str, str]] = None
+        # NewsCatalyst fans fetch_and_archive out over a thread pool; the lazy
+        # ticker->CIK map is built once under this lock, not once per worker.
+        self._ticker_to_cik_lock = threading.Lock()
 
     def fetch(self, symbol: str, since: datetime) -> List[SentimentDocument]:
         try:
+            from data.edgar_fundamentals import _throttle
             from settings import settings as _settings
             if not _settings.EDGAR_USER_AGENT:
                 return []
@@ -1743,6 +1747,10 @@ class EdgarSource(SentimentSource):
             cik = self._lookup_cik(symbol, headers)
             if cik is None:
                 return []
+            # Every SEC request takes a turn on the one process-wide (and
+            # cross-process) EDGAR throttle; this always-on path used to skip it
+            # (docs/known_issues/edgar_sentiment_source_unthrottled_requests_2026_11.md).
+            _throttle()
             resp = requests.get(
                 self._SUBMISSIONS_URL.format(cik=cik), headers=headers, timeout=10,
             )
@@ -1786,19 +1794,28 @@ class EdgarSource(SentimentSource):
             return []
 
     def _lookup_cik(self, symbol: str, headers: Dict[str, str]) -> Optional[str]:
-        if self._ticker_to_cik is None:
-            try:
-                resp = requests.get(self._TICKERS_URL, headers=headers, timeout=10)
-                resp.raise_for_status()
-                payload = resp.json()
-                self._ticker_to_cik = {
-                    entry["ticker"].upper(): str(entry["cik_str"])
-                    for entry in payload.values()
-                }
-            except Exception as exc:
-                logger.warning("EdgarSource: Failed to fetch CIK mapping: %s", exc)
-                return None
-        return self._ticker_to_cik.get(symbol.upper())
+        mapping = self._ticker_to_cik
+        if mapping is None:
+            # Double-checked: the first thread downloads the multi-MB file; the
+            # others wait and read the result instead of each downloading it.
+            with self._ticker_to_cik_lock:
+                mapping = self._ticker_to_cik
+                if mapping is None:
+                    from data.edgar_fundamentals import _throttle
+                    try:
+                        _throttle()
+                        resp = requests.get(self._TICKERS_URL, headers=headers, timeout=10)
+                        resp.raise_for_status()
+                        payload = resp.json()
+                        mapping = {
+                            entry["ticker"].upper(): str(entry["cik_str"])
+                            for entry in payload.values()
+                        }
+                    except Exception as exc:
+                        logger.warning("EdgarSource: Failed to fetch CIK mapping: %s", exc)
+                        return None
+                    self._ticker_to_cik = mapping
+        return mapping.get(symbol.upper())
 
     @staticmethod
     def _score(text: str) -> float:

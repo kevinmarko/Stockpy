@@ -476,3 +476,288 @@ class TestRealizedSlippageBatchResilience:
         )
         result = engine.calculate_realized_slippage(df)
         assert result == 0.0  # graceful degradation, no exception
+
+
+# =============================================================================
+# compute_correlation_clusters — behavior on the clustering branch
+# (research_engine.py L441-524). Offline, seeded, no network.
+# =============================================================================
+def _returns_frame(n=60, seed=7):
+    """A, B ~ same factor (high |rho|); C independent; D anti-correlated to A."""
+    rng = np.random.default_rng(seed)
+    f = rng.normal(0, 0.01, n)
+    idx = pd.date_range("2024-01-02", periods=n, freq="B")
+    return pd.DataFrame(
+        {
+            "A": f + rng.normal(0, 0.0005, n),
+            "B": f + rng.normal(0, 0.0005, n),
+            "C": rng.normal(0, 0.01, n),
+            "D": -f + rng.normal(0, 0.0005, n),
+        },
+        index=idx,
+    )
+
+
+class TestCorrelationClustersBehavior:
+    def test_none_and_empty_input_return_empty_schema(self):
+        from research_engine import compute_correlation_clusters
+
+        for bad in (None, pd.DataFrame()):
+            labels, summary = compute_correlation_clusters(bad)
+            assert labels == {}
+            assert list(summary.columns) == [
+                "cluster_id", "symbols", "n_symbols", "avg_intra_corr",
+            ]
+            assert summary.empty
+
+    def test_correlated_pair_shares_cluster_and_independent_does_not(self):
+        from research_engine import compute_correlation_clusters
+
+        labels, summary = compute_correlation_clusters(_returns_frame())
+        assert labels["A"] == labels["B"]
+        assert labels["C"] != labels["A"]
+        # Every symbol is accounted for exactly once across the summary.
+        members = sorted(s for row in summary["symbols"] for s in row)
+        assert members == ["A", "B", "C", "D"]
+        assert int(summary["n_symbols"].sum()) == 4
+
+    def test_avg_intra_corr_uses_absolute_rho_and_nan_for_singletons(self):
+        from research_engine import compute_correlation_clusters
+
+        df = _returns_frame()
+        labels, summary = compute_correlation_clusters(df)
+        ab = summary[summary["symbols"].apply(lambda s: "A" in s)].iloc[0]
+        # Cluster containing A is multi-member -> finite value in [0, 1].
+        assert ab["n_symbols"] >= 2
+        assert 0.0 <= ab["avg_intra_corr"] <= 1.0
+        singles = summary[summary["n_symbols"] == 1]
+        assert len(singles) >= 1
+        assert singles["avg_intra_corr"].isna().all()  # NaN, never a fabricated 0.0
+
+    def test_short_history_symbol_is_cluster_zero_and_excluded(self):
+        from research_engine import compute_correlation_clusters
+
+        df = _returns_frame()
+        df.loc[df.index[10:], "C"] = np.nan  # only 10 valid obs < min_obs=20
+        labels, summary = compute_correlation_clusters(df)
+        assert labels["C"] == 0
+        assert all("C" not in row for row in summary["symbols"])
+
+    def test_single_valid_symbol_is_one_singleton_cluster(self):
+        from research_engine import compute_correlation_clusters
+
+        df = _returns_frame()[["A", "C"]]
+        df.loc[df.index[10:], "C"] = np.nan
+        labels, summary = compute_correlation_clusters(df)
+        assert labels == {"C": 0, "A": 1}
+        assert len(summary) == 1 and summary.iloc[0]["n_symbols"] == 1
+        assert math.isnan(summary.iloc[0]["avg_intra_corr"])
+
+    def test_no_valid_symbols_returns_all_zero_and_empty_summary(self):
+        from research_engine import compute_correlation_clusters
+
+        df = _returns_frame().iloc[:5]  # fewer than min_obs for everything
+        labels, summary = compute_correlation_clusters(df)
+        assert set(labels.values()) == {0}
+        assert summary.empty
+
+    def test_threshold_controls_granularity(self):
+        from research_engine import compute_correlation_clusters
+
+        df = _returns_frame()
+        tight, _ = compute_correlation_clusters(df, distance_threshold=0.01)
+        loose, _ = compute_correlation_clusters(df, distance_threshold=10.0)
+        assert len(set(tight.values())) == 4  # all singletons
+        assert len(set(loose.values())) == 1  # everything merged
+
+    def test_clustering_failure_degrades_to_cluster_zero(self, monkeypatch):
+        import scipy.cluster.hierarchy as sch
+
+        from research_engine import compute_correlation_clusters
+
+        def boom(*a, **k):
+            raise ValueError("linkage failed")
+
+        monkeypatch.setattr(sch, "linkage", boom)
+        labels, summary = compute_correlation_clusters(_returns_frame())
+        assert labels == {"A": 0, "B": 0, "C": 0, "D": 0}
+        assert summary.empty  # fail closed, never raises (CONSTRAINT #6)
+
+    def test_missing_scipy_returns_zero_labels(self, monkeypatch):
+        import builtins
+
+        from research_engine import compute_correlation_clusters
+
+        real_import = builtins.__import__
+
+        def fake_import(name, *a, **k):
+            if name.startswith("scipy"):
+                raise ImportError("no scipy")
+            return real_import(name, *a, **k)
+
+        monkeypatch.setattr(builtins, "__import__", fake_import)
+        labels, summary = compute_correlation_clusters(_returns_frame())
+        assert labels == {"A": 0, "B": 0, "C": 0, "D": 0}
+        assert summary.empty
+
+    def test_future_rows_do_not_change_past_labels_of_prefix_window(self):
+        # Perturbation guard: clustering a prefix window must be bit-identical
+        # whether or not later rows exist in the caller's frame.
+        from research_engine import compute_correlation_clusters
+
+        df = _returns_frame(n=80)
+        prefix = df.iloc[:60]
+        base_labels, base_summary = compute_correlation_clusters(prefix)
+        mutated = df.copy()
+        mutated.iloc[60:] = 9.99  # mutate the future
+        labels, summary = compute_correlation_clusters(mutated.iloc[:60])
+        assert labels == base_labels
+        pd.testing.assert_frame_equal(summary, base_summary)
+
+
+# =============================================================================
+# fetch_returns_for_clustering — provider-backed, per-symbol dead-lettering
+# (research_engine.py L558-593). A fake provider replaces get_provider().
+# =============================================================================
+class _FakeProvider:
+    def __init__(self, bars):
+        self._bars = bars
+        self.calls = []
+
+    def get_intraday_bars(self, symbol, lookback_days):
+        self.calls.append((symbol, lookback_days))
+        out = self._bars[symbol]
+        if isinstance(out, Exception):
+            raise out
+        return out
+
+
+def _bars(closes, start="2024-01-02"):
+    idx = pd.date_range(start, periods=len(closes), freq="B")
+    return pd.DataFrame({"Close": closes}, index=idx)
+
+
+class TestFetchReturnsForClusteringBehavior:
+    def _patch(self, monkeypatch, provider):
+        import data.market_data as md
+
+        monkeypatch.setattr(md, "get_provider", lambda: provider)
+
+    def test_empty_symbols_short_circuits_without_provider(self, monkeypatch):
+        from research_engine import fetch_returns_for_clustering
+
+        def explode():
+            raise AssertionError("provider must not be built")
+
+        import data.market_data as md
+
+        monkeypatch.setattr(md, "get_provider", explode)
+        assert fetch_returns_for_clustering([]).empty
+
+    def test_known_answer_pct_change(self, monkeypatch):
+        from research_engine import fetch_returns_for_clustering
+
+        prov = _FakeProvider({"X": _bars([100.0, 110.0, 99.0])})
+        self._patch(monkeypatch, prov)
+        out = fetch_returns_for_clustering(["X"])
+        assert list(out.columns) == ["X"]
+        assert out["X"].tolist() == pytest.approx([0.10, -0.10])
+
+    @pytest.mark.parametrize(
+        "lookback,expected", [(60, 63), (90, 63), (91, 126), (180, 126), (181, 252)]
+    )
+    def test_lookback_maps_to_trading_day_window(self, monkeypatch, lookback, expected):
+        from research_engine import fetch_returns_for_clustering
+
+        prov = _FakeProvider({"X": _bars([1.0, 2.0])})
+        self._patch(monkeypatch, prov)
+        fetch_returns_for_clustering(["X"], lookback_days=lookback)
+        assert prov.calls == [("X", expected)]
+
+    def test_bad_symbols_are_left_out_not_zero_filled(self, monkeypatch):
+        from research_engine import fetch_returns_for_clustering
+
+        prov = _FakeProvider(
+            {
+                "OK": _bars([10.0, 11.0, 12.1]),
+                "ERR": RuntimeError("vendor down"),
+                "NONE": None,
+                "EMPTY": pd.DataFrame(),
+                "NOCLOSE": pd.DataFrame({"Open": [1.0, 2.0]}),
+            }
+        )
+        self._patch(monkeypatch, prov)
+        out = fetch_returns_for_clustering(list(prov._bars))
+        assert list(out.columns) == ["OK"]  # no fabricated 0.0 columns
+
+    def test_all_symbols_failing_returns_empty(self, monkeypatch):
+        from research_engine import fetch_returns_for_clustering
+
+        prov = _FakeProvider({"A": RuntimeError("x"), "B": None})
+        self._patch(monkeypatch, prov)
+        assert fetch_returns_for_clustering(["A", "B"]).empty
+
+    def test_all_nan_close_column_is_dropped_and_can_empty_result(self, monkeypatch):
+        from research_engine import fetch_returns_for_clustering
+
+        prov = _FakeProvider({"N": _bars([np.nan, np.nan, np.nan])})
+        self._patch(monkeypatch, prov)
+        assert fetch_returns_for_clustering(["N"]).empty
+
+    def test_misaligned_dates_stay_nan_rather_than_filled(self, monkeypatch):
+        from research_engine import fetch_returns_for_clustering
+
+        prov = _FakeProvider(
+            {
+                "A": _bars([100.0, 101.0, 102.0, 103.0]),
+                "B": _bars([50.0, 51.0, 52.0], start="2024-01-03"),
+            }
+        )
+        self._patch(monkeypatch, prov)
+        out = fetch_returns_for_clustering(["A", "B"])
+        assert out["B"].isna().any()  # B has no bar on the first date
+
+    def test_provider_construction_failure_returns_empty(self, monkeypatch):
+        import data.market_data as md
+
+        from research_engine import fetch_returns_for_clustering
+
+        def boom():
+            raise RuntimeError("init failed")
+
+        monkeypatch.setattr(md, "get_provider", boom)
+        assert fetch_returns_for_clustering(["A"]).empty
+
+    def test_future_bar_does_not_change_past_returns(self, monkeypatch):
+        # Lookahead perturbation: mutate the last close; earlier returns are bit-identical.
+        from research_engine import fetch_returns_for_clustering
+
+        base = [100.0, 102.0, 101.0, 105.0, 107.0]
+        mutated = base[:-1] + [999.0]
+        self._patch(monkeypatch, _FakeProvider({"X": _bars(base)}))
+        r0 = fetch_returns_for_clustering(["X"])["X"]
+        self._patch(monkeypatch, _FakeProvider({"X": _bars(mutated)}))
+        r1 = fetch_returns_for_clustering(["X"])["X"]
+        assert r0.iloc[:-1].tolist() == r1.iloc[:-1].tolist()  # bit-identical past
+        assert r0.iloc[-1] != r1.iloc[-1]
+
+
+# =============================================================================
+# __main__ self-check block (research_engine.py L599-625)
+# =============================================================================
+class TestModuleSelfCheck:
+    def test_main_block_runs_offline_and_reports_each_metric(self, capsys):
+        import runpy
+
+        import research_engine
+
+        runpy.run_path(research_engine.__file__, run_name="__main__")
+        out = capsys.readouterr().out
+        for marker in (
+            "Adjusted REIT Intrinsic Value",
+            "Missing Data Graham Recovery",
+            "Real Yield Dragged Valuation",
+            "Compounded Capital Recovery Horizon",
+            "Leverage Neutral Override",
+        ):
+            assert marker in out
