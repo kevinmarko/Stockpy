@@ -33,20 +33,27 @@ first) and the gap classes:
   position whose backtest twin exited counts as later);
 * ``entry_price_gap`` -- |live entry / backtest entry - 1| > ``--entry-gap``;
 * ``stop_not_applied`` -- not closed by ``stop_atr`` although the stop the rules
-  set at entry (``entry - m x ATR14``) was breached: the exit price is at or
-  below it, or a daily close inside the holding window was (checked with the
-  live rule, ``execution.paper_entry_rules.evaluate_atr_stop``, including its
-  0.5-2.0 price-ratio guard). ATR14 is the replay's own indicator
-  (``paper_rules_replay.compute_atr``) on stored ``price_bars`` dated STRICTLY
-  BEFORE the ET entry date, so no bar after entry can move the stop level.
-  ``stop_rule_live`` says whether the breach came on/after the first live
-  ``stop_atr`` exit (before it, the stop was not running yet).
+  set at entry (``entry - m x ATR``) was breached by a daily close inside the
+  holding window (checked with the live rule,
+  ``execution.paper_entry_rules.evaluate_atr_stop``, incl. its 0.5-2.0
+  price-ratio guard). The ATR is the RECORDED entry ATR when
+  ``paper_entry_snapshots`` has one (the live rule's preference), else the
+  replay's own ATR14 (``paper_rules_replay.compute_atr``) on stored
+  ``price_bars`` dated STRICTLY BEFORE the ET entry date; both are shown. A
+  trade closed by a signal exit (any reason but ``stop_atr``) is not charged
+  for a breach visible only in the exit session or exit price, because
+  ``evaluate_atr_stops`` skips symbols already closing on a signal. Shorts get
+  no stop (the live stop is long-only; reason given). ``stop_rule_live`` is
+  true when the breach came on/after the first live ``stop_atr`` exit; earlier
+  it is null = "unknown whether the stop was active" (a missing exit proves
+  nothing; only code/settings history could).
 
 Summary: win rate, average win, average loss, payoff ratio and the break-even
 win rate ``1 / (1 + payoff)`` for live and backtest (gross and net bases);
 counts per gap class; the first exit date of every ``close_reason`` over the
-whole main_pipeline history; and the max adverse excursion before exit (lowest
-low from the entry date through the exit date vs entry) for live losers, NaN
+whole main_pipeline history; and the max adverse excursion before exit (post-fill: entry-session close,
+then later sessions' lows -- highs for shorts; a whole-day-low version that includes
+the pre-fill entry-day low is a second field) for live losers, NaN
 (``null``) when bars are missing.
 
 Disclosed limits: stored bars are dividend-adjusted while live fills are raw
@@ -201,54 +208,95 @@ def window_bars(bars: Optional[pd.DataFrame], start: date, end: date) -> pd.Data
 
 
 def stop_breach(bars: Optional[pd.DataFrame], entry_day: date, last_day: date, entry_price: Any,
-                exit_price: Any, atr: Optional[float], multiple: float) -> Dict[str, Any]:
+                exit_price: Any, atr: Optional[float], multiple: float, *,
+                atr_recorded: Optional[float] = None, close_reason: Optional[str] = None,
+                side: str = "LONG") -> Dict[str, Any]:
     """Was the rules' stop (``entry - multiple x atr``) breached before exit?
 
-    Checks every daily close from the entry date through ``last_day`` and the
-    exit price itself with ``evaluate_atr_stop`` (the live rule, incl. its
-    price-ratio guard). ``atr`` must come from pre-entry bars only."""
+    The ATR is the RECORDED entry ATR when present (the live rule,
+    ``evaluate_atr_stop``, prefers it) else ``atr`` (pre-entry bars only);
+    both are returned (``atr_recorded`` / ``atr_bars``) with the one used
+    (``atr_used`` / ``atr_source``). Checks every daily close from the entry date
+    through ``last_day`` and the exit price with ``evaluate_atr_stop`` (incl. its
+    price-ratio guard).
+
+    Signal-exit precedence: ``evaluate_atr_stops`` skips a symbol that is already
+    closing on a signal exit, so for a closed trade whose reason is neither
+    ``stop_atr`` nor unknown the stop could only have fired on a close BEFORE the
+    exit session; the exit-session close and the exit price are not counted
+    (``exit_only_breach_ignored`` says when one would have been).
+    The live stop is long-only: a short has no evaluated stop (reason given)."""
     entry = _finite(entry_price)
+    rec = _finite(atr_recorded)
+    rec = rec if rec is not None and rec > 0 else None
+    bar_atr = _finite(atr)
+    used, source = (rec, "recorded") if rec is not None else (bar_atr, "bars" if bar_atr is not None else None)
     out: Dict[str, Any] = {"stop_level": None, "breached": None, "first_breach_date": None,
-                           "breach_source": None, "reason": None}
+                           "breach_source": None, "reason": None, "atr_used": used, "atr_source": source,
+                           "atr_recorded": rec, "atr_bars": bar_atr, "exit_only_breach_ignored": False}
     if not (multiple > 0):
         out["reason"] = "stop_multiple_off"
         return out
-    if entry is None or atr is None:
+    if side == "SHORT":
+        out["reason"] = "short_position_not_evaluated (the live ATR stop is long-only)"
+        return out
+    if entry is None or used is None:
         out["reason"] = "entry_price_unavailable" if entry is None else "atr_unavailable"
         return out
-    out["stop_level"] = entry - float(multiple) * atr
-    for d, c in window_bars(bars, entry_day, last_day)["Close"].items():
-        dec, _ = evaluate_atr_stop(symbol="X", entry_price=entry, price=c, entry_atr=atr,
+    out["stop_level"] = entry - float(multiple) * used
+    exited = exit_price is not None
+    reason = str(close_reason or "").strip().lower()
+    signal_exit = exited and reason not in ("", STOP_ATR_REASON, "unavailable")
+    window_end = (last_day - timedelta(days=1)) if signal_exit else last_day
+    for d, c in window_bars(bars, entry_day, window_end)["Close"].items():
+        dec, _ = evaluate_atr_stop(symbol="X", entry_price=entry, price=c, entry_atr=used,
                                    current_atr=None, multiple=multiple)
         if dec is not None:
             out.update(breached=True, first_breach_date=pd.Timestamp(d).date().isoformat(),
                        breach_source="daily_close")
             return out
-    if exit_price is not None:
-        dec, _ = evaluate_atr_stop(symbol="X", entry_price=entry, price=exit_price, entry_atr=atr,
+    if exited:
+        dec, _ = evaluate_atr_stop(symbol="X", entry_price=entry, price=exit_price, entry_atr=used,
                                    current_atr=None, multiple=multiple)
         if dec is not None:
-            out.update(breached=True, first_breach_date=last_day.isoformat(), breach_source="exit_price")
-            return out
+            if signal_exit:
+                out["exit_only_breach_ignored"] = True
+            else:
+                out.update(breached=True, first_breach_date=last_day.isoformat(), breach_source="exit_price")
+                return out
     out["breached"] = False
     return out
 
 
 def max_adverse_excursion(bars: Optional[pd.DataFrame], entry_day: date, exit_day: date,
-                          entry_price: Any) -> float:
-    """Lowest low (close where the low is missing) from entry through exit, vs
-    entry, as a return (<= 0 when the price ever traded below entry). NaN when
-    no bar covers the window or the entry price is unusable."""
+                          entry_price: Any, *, whole_day: bool = False, side: str = "LONG") -> float:
+    """Worst price vs entry from the entry date through the exit date, as a
+    return (<= 0 when the price ever moved against the position). NaN when no
+    bar covers the window or the entry price is unusable.
+
+    Default (post-fill): the entry session contributes only its CLOSE (the fill
+    came during the session, so its low may predate it); later sessions
+    contribute their lows (highs for a short; close where missing).
+    ``whole_day=True`` uses the entry session's full low/high too (biased
+    adverse by pre-fill movement)."""
     entry = _finite(entry_price)
     w = window_bars(bars, entry_day, exit_day)
     if entry is None or entry < 1e-12 or w.empty:
         return float("nan")
-    lows = pd.to_numeric(w["Low"], errors="coerce") if "Low" in w else pd.Series(dtype=float)
+    short = side == "SHORT"
+    col = "High" if short else "Low"
+    ext = pd.to_numeric(w[col], errors="coerce") if col in w else pd.Series(np.nan, index=w.index)
     closes = pd.to_numeric(w["Close"], errors="coerce")
-    px = lows.where(np.isfinite(lows), closes) if len(lows) else closes
+    px = ext.where(np.isfinite(ext), closes)
+    if not whole_day:
+        first = pd.Timestamp(entry_day)
+        on_entry = w.index.normalize() == first
+        px = px.where(~on_entry, closes)
     px = px[np.isfinite(px) & (px > 0)]
     if px.empty:
         return float("nan")
+    if short:
+        return float(min(-(px.max() / entry - 1.0), 0.0))
     return float(min(px.min() / entry - 1.0, 0.0))
 
 
@@ -305,7 +353,8 @@ def match_trades(live: List[Dict[str, Any]], bt: List[Dict[str, Any]], *,
 
 def return_stats(returns: Sequence[Optional[float]]) -> Dict[str, Any]:
     """Win rate, average win/loss, payoff = avg win / |avg loss| and the
-    break-even win rate 1 / (1 + payoff). None (never 0) when unmeasurable."""
+    break-even win rate (1 - p0) / (1 + payoff), p0 the share of exactly-zero
+    returns (a flat trade neither wins nor loses). None (never 0) when unmeasurable."""
     r = [x for x in (_finite(v) for v in returns) if x is not None]
     wins = [x for x in r if x > 0]
     losses = [x for x in r if x < 0]
@@ -313,11 +362,12 @@ def return_stats(returns: Sequence[Optional[float]]) -> Dict[str, Any]:
     avg_loss = float(np.mean(losses)) if losses else None
     payoff = (avg_win / abs(avg_loss)) if (avg_win is not None and avg_loss is not None
                                            and abs(avg_loss) >= 1e-12) else None
-    be = 1.0 / (1.0 + payoff) if payoff is not None else None
+    p0 = (len(r) - len(wins) - len(losses)) / len(r) if r else None
+    be = (1.0 - p0) / (1.0 + payoff) if (payoff is not None and p0 is not None) else None
     win_rate = len(wins) / len(r) if r else None
     return {"n": len(r), "wins": len(wins), "losses": len(losses), "win_rate": win_rate,
             "avg_win": avg_win, "avg_loss": avg_loss, "payoff_ratio": payoff,
-            "breakeven_win_rate": be,
+            "breakeven_win_rate": be, "zero_return_share": p0,
             "win_rate_minus_breakeven": (win_rate - be) if (win_rate is not None and be is not None) else None,
             "mean_return": float(np.mean(r)) if r else None}
 
@@ -406,16 +456,23 @@ def build_report(*, closed: List[Dict[str, Any]], open_rows: List[Dict[str, Any]
         bars = bars_by_symbol.get(r["symbol"])
         last_day = r["exit_day"] or end
         atr = entry_atr_from_bars(bars, r["entry_day"])
-        stop = stop_breach(bars, r["entry_day"], last_day, r["entry_price"], r["exit_price"], atr, atr_multiple)
+        stop = stop_breach(bars, r["entry_day"], last_day, r["entry_price"], r["exit_price"], atr, atr_multiple,
+                           atr_recorded=r["entry_atr_recorded"], close_reason=r["close_reason"],
+                           side=r["side"])
         gaps: List[str] = []
         if stop["breached"] and r["close_reason"] != STOP_ATR_REASON:
             gaps.append("stop_not_applied")
-        # None: no breach, or the stop never fired live (its go-live date is unknown).
-        stop["stop_rule_live"] = (None if not stop["breached"] or stop_live_since is None else
-                                  stop["first_breach_date"] >= stop_live_since)
+        # True: breach on/after the first live stop_atr exit (the rule demonstrably ran). None: no
+        # breach, or the breach predates the first stop_atr exit -> unknown whether the stop was
+        # active (no exit proves nothing either way; only code/settings history could).
+        stop["stop_rule_live"] = (True if stop["breached"] and stop_live_since is not None
+                                  and stop["first_breach_date"] >= stop_live_since else None)
         hold = (session_distance(r["entry_day"], r["exit_day"], calendar) if r["exit_day"] else None)
-        mae = (max_adverse_excursion(bars, r["entry_day"], r["exit_day"], r["entry_price"])
-               if r["exit_day"] and r["return_gross"] is not None and r["return_gross"] < 0 else None)
+        is_loser = bool(r["exit_day"] and r["return_gross"] is not None and r["return_gross"] < 0)
+        mae = (max_adverse_excursion(bars, r["entry_day"], r["exit_day"], r["entry_price"], side=r["side"])
+               if is_loser else None)
+        mae_whole = (max_adverse_excursion(bars, r["entry_day"], r["exit_day"], r["entry_price"],
+                                           whole_day=True, side=r["side"]) if is_loser else None)
         match = None
         if bt is not None:
             j = matches.get(i)
@@ -453,6 +510,8 @@ def build_report(*, closed: List[Dict[str, Any]], open_rows: List[Dict[str, Any]
             "entry_atr_bars": atr, "entry_atr_recorded": r["entry_atr_recorded"], "stop": stop,
             "mae_before_exit": _nan_to_none(mae) if mae is not None else None,
             "mae_measured": (None if mae is None else bool(math.isfinite(mae))),
+            "mae_whole_day_low": _nan_to_none(mae_whole) if mae_whole is not None else None,
+            "side": r["side"],
             "backtest_match": match, "gaps": gaps,
         })
 
@@ -467,6 +526,7 @@ def build_report(*, closed: List[Dict[str, Any]], open_rows: List[Dict[str, Any]
     closed_rows = [x for x in rows if x["status"] == "closed"]
     losers = [x for x in closed_rows if x["return_gross"] is not None and x["return_gross"] < 0]
     maes = [x["mae_before_exit"] for x in losers if x["mae_before_exit"] is not None]
+    maes_whole = [x["mae_whole_day_low"] for x in losers if x["mae_whole_day_low"] is not None]
     return {
         "window": {"start": start.isoformat(), "end": end.isoformat()},
         "params": {"match_sessions": match_sessions, "entry_gap": entry_gap, "atr_multiple": atr_multiple,
@@ -492,7 +552,10 @@ def build_report(*, closed: List[Dict[str, Any]], open_rows: List[Dict[str, Any]
             "live_losers_mae": {"losers": len(losers), "measured": len(maes),
                                 "unmeasured": len(losers) - len(maes),
                                 "mean": float(np.mean(maes)) if maes else None,
-                                "worst": float(min(maes)) if maes else None},
+                                "worst": float(min(maes)) if maes else None,
+                                "basis": "post-fill: entry-session close, then later sessions' lows (highs for shorts)",
+                                "whole_day_low_mean": float(np.mean(maes_whole)) if maes_whole else None,
+                                "whole_day_low_worst": float(min(maes_whole)) if maes_whole else None},
         },
         "caveats": list(CAVEATS),
     }
@@ -609,7 +672,7 @@ def _gap_label(gap: str, t: Dict[str, Any]) -> str:
     if gap != "stop_not_applied":
         return gap
     st = t["stop"]
-    live = {True: "stop live", False: "before stop went live", None: "stop never fired live"}
+    live = {True: "stop demonstrably live", None: "unknown whether stop was active"}
     return f"stop_not_applied ({st['first_breach_date']}, {live[st['stop_rule_live']]})"
 
 
@@ -655,8 +718,10 @@ def format_text(rep: Dict[str, Any]) -> str:
     for reason, h in s["exit_rule_history"].items():
         lines.append(f"    {reason:<14} first {h['first_exit']}  last {h['last_exit']}  n={h['count']}")
     m = s["live_losers_mae"]
-    lines.append(f"  live losers' max adverse excursion before exit: {m['measured']}/{m['losers']} measured, "
-                 f"mean {_pct(m['mean'])}, worst {_pct(m['worst'])}")
+    lines.append(f"  live losers' max adverse excursion before exit (post-fill: entry-session close, later lows): "
+                 f"{m['measured']}/{m['losers']} measured, mean {_pct(m['mean'])}, worst {_pct(m['worst'])}")
+    lines.append(f"    whole-day-low version (includes pre-fill entry-day low): mean {_pct(m['whole_day_low_mean'])}, "
+                 f"worst {_pct(m['whole_day_low_worst'])}")
     lines += ["", "Caveats:"] + [f"  - {c}" for c in rep["caveats"]]
     return "\n".join(lines)
 

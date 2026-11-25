@@ -44,6 +44,7 @@ def test_constant_module_zero_ranking_share_nonzero_level_shift():
     assert r["const_pos"]["reason"] == "constant"
     assert r["const_pos"]["influence_share"] == 0.0
     assert r["const_pos"]["var_share"] == 0.0
+    assert r["const_pos"]["sd_filled"] == 0.0
     assert math.isclose(r["const_pos"]["level_shift"], 12.0)
     assert r["zero"]["level_shift"] == 0.0 and r["zero"]["zero_pct"] == 1.0
     assert r["zero"]["note"] == "always exactly 0: inert"
@@ -72,6 +73,40 @@ def test_missing_rows_and_single_symbol_sessions_are_honest():
     assert math.isclose(r2["wide"]["missing_pct"], 0.5)
     assert math.isclose(r2["narrow"]["missing_pct"], 0.0)
     assert influence_table(pd.DataFrame(columns=sir_cols()), W) == []
+
+
+def test_constant_where_present_but_missing_elsewhere_gets_real_share():
+    """Reviewer case: +10 on half the names, missing elsewhere, vs an N(0,1) module.
+
+    The filled contribution (10 or 0) dominates the composite; the old code
+    used the present-only sd (0) and forced var_share=0 / reason=constant.
+    """
+    rng = np.random.default_rng(7)
+    rows = []
+    for d in range(3):
+        date = pd.Timestamp("2026-10-01") + pd.Timedelta(days=d)
+        for i in range(200):
+            s = f"S{i}"
+            rows.append((date, s, "noise", float(rng.normal(0, 1))))
+            if i % 2 == 0:
+                rows.append((date, s, "half_ten", 10.0))
+    p = pd.DataFrame(rows, columns=sir_cols())
+    out = influence_table(p, {"noise": 1.0, "half_ten": 1.0})
+    r = _by(out)
+    h = r["half_ten"]
+    assert h["reason"] is None
+    assert h["sd"] == 0.0
+    assert math.isclose(h["sd_filled"], 5.0, rel_tol=0.02)
+    assert "missingness" in h["note"]
+    # Population value: var(10*Bernoulli(0.5)) / (that + var(N(0,1))) = 25/26 ~ 0.96
+    # (the review quoted ~0.98; the exact share is 25/26 for this setup).
+    assert math.isclose(h["var_share"], 25 / 26, abs_tol=0.02)
+    assert math.isclose(sum(x["var_share"] for x in out), 1.0, abs_tol=1e-9)
+    assert math.isclose(sum(x["influence_share"] for x in out), 1.0, abs_tol=1e-9)
+    assert h["influence_share"] > 0.8
+    assert r["noise"]["var_share"] < 0.07
+    txt = sir.render_text(sir.build_report(p, {"noise": 1.0, "half_ten": 1.0}))
+    assert "sd0" in txt and "missingness" in txt
 
 
 def sir_cols():

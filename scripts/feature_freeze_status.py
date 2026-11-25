@@ -16,7 +16,8 @@ score>=90 split, entry clustering and exit mix; see
 docs/known_issues/paper_pipeline_losses_regime_flip_entries_2026_11.md, and
 ``independence``: trades per ET entry session, the mean trade return and the
 bootstrap Kelly 5th percentile with trade-resampled vs session-resampled 95%
-intervals, the design effect and the effective n -- see
+intervals, the analytic design effect and effective n with 95% intervals (None
+below 10 sessions; effective n never above n and an upper bound) -- see
 ``validation/cluster_bootstrap.py``) is reported alongside but never affects the gate or exit code.
 Open positions are marked from stored ``price_bars`` closes (no network);
 ``--live-quotes`` opts in to live quotes. Unmeasurable values are None.
@@ -434,7 +435,6 @@ def format_independence(ind: Optional[Dict[str, Any]]) -> List[str]:
         return ["  Independent bets: unavailable" + (f" ({ind['error']})" if ind else "")]
     r = ind["reasons"]
     per = ", ".join(f"{k}={v}" for k, v in ind["trades_per_cluster"].items()) or "none"
-    deff = ind["design_effect"]
     lines = [
         "",
         f"Independent bets ({ind['n_trades']} closed trades with a return; "
@@ -447,8 +447,7 @@ def format_independence(ind: Optional[Dict[str, Any]]) -> List[str]:
         f"{_fmt_ci(ind['mean_ci_iid'])}" + (f" [{r['iid']}]" if 'iid' in r else "")
         + f"; resampling sessions {_fmt_ci(ind['mean_ci_cluster'])}"
         + (f" [{r['cluster']}]" if 'cluster' in r else ""),
-        f"  Design effect {_fmt(deff, '.2f')} -> effective n {_fmt(ind['effective_n'], '.1f')} "
-        f"of {ind['n_trades']}" + (f" [{r['design_effect']}]" if deff is None and 'design_effect' in r else ""),
+        _design_effect_line(ind),
     ]
     k = ind["kelly"]
     if k.get("reason") and k.get("iid") is None:
@@ -462,7 +461,26 @@ def format_independence(ind: Optional[Dict[str, Any]]) -> List[str]:
             + f"; point {_fmt(k['point'], '.4f')}")
     for note in [*ind["notes"], *k.get("notes", [])]:
         lines.append(f"  Note: {note}")
+    if ind.get("effective_n_caveat"):
+        lines.append(f"  Note: {ind['effective_n_caveat']}")
     return lines
+
+
+def _design_effect_line(ind: Dict[str, Any]) -> str:
+    """Design effect + effective n with their 95% intervals, or the reason they are None."""
+    r = ind.get("reasons") or {}
+    deff, n = ind.get("design_effect"), ind["n_trades"]
+    if deff is None:
+        return f"  Design effect / effective n: n/a [{r.get('design_effect', 'unavailable')}]"
+    dci, nci = ind.get("design_effect_ci"), ind.get("effective_n_ci")
+    icc = ind.get("icc")
+    line = (f"  Design effect {deff:.2f} (95% CI {_fmt_ci(dci, '.2f')}"
+            + (f"; ICC {icc:.2f}" if icc is not None else "") + ")"
+            f" -> effective n {_fmt(ind.get('effective_n'), '.1f')} "
+            f"(95% CI {_fmt_ci(nci, '.1f')}) of {n}, an upper bound")
+    if r.get("design_effect"):
+        line += f" [{r['design_effect']}]"
+    return line
 
 
 # --------------------------------------------------------------------------
@@ -553,7 +571,8 @@ def _trade_result_closed(t: Dict[str, Any]) -> Optional[float]:
     entry, exit_ = _finite(t.get("entry_price")), _finite(t.get("exit_price"))
     if entry is None or exit_ is None or entry <= 0:
         return None
-    sign = -1.0 if str(t.get("side") or "").upper() == "SHORT" else 1.0
+    # transactions_store closed rows carry the position side: "buy" long, "sell" short.
+    sign = -1.0 if str(t.get("side") or "").upper() in ("SHORT", "SELL") else 1.0
     return sign * (exit_ - entry) / entry
 
 

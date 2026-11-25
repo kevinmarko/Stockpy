@@ -103,8 +103,9 @@ def test_stop_that_should_have_fired_is_stop_not_applied(ledger):
     assert aaa["stop"]["stop_level"] == pytest.approx(95.0, rel=1e-6)
     assert aaa["stop"]["breached"] is True
     assert aaa["stop"]["first_breach_date"] < "2026-10-20"
-    # The stop first fired live on 2026-11-23, after this breach: not running yet.
-    assert aaa["stop"]["stop_rule_live"] is False
+    # The stop first fired live on 2026-11-23, after this breach: unknown whether it was active
+    # (never claimed "not running").
+    assert aaa["stop"]["stop_rule_live"] is None
     assert "stop_not_applied" in aaa["gaps"]
     assert "stop_not_applied" not in _by_symbol(rep)["BBB"]["gaps"]
     assert rep["summary"]["gap_counts"]["stop_not_applied"] == 1
@@ -240,3 +241,117 @@ def test_cli_json_and_text(ledger, tmp_path, monkeypatch, capsys):
     txt = capsys.readouterr().out
     assert "stop_not_applied" in txt and "break-even win rate" in txt and "NOTE:" in txt
     assert pbr.main(["--backtest-trades", str(tmp_path / "missing.json")]) == 2
+
+
+# ---- statistics-review fixes (findings 5, 6 and the Low items) ----------------
+
+def _mae_bars():
+    idx = pd.bdate_range("2026-10-01", "2026-10-08")
+    return pd.DataFrame({"Open": 100.0, "High": 101.0, "Low": [90.0, 97.0, 96.0, 99.0, 99.0, 99.0],
+                         "Close": 100.0}, index=idx)
+
+
+def test_mae_post_fill_ignores_entry_day_low_and_whole_day_keeps_it():
+    bars = _mae_bars()
+    post = pbr.max_adverse_excursion(bars, date(2026, 10, 1), date(2026, 10, 5), 100.0)
+    whole = pbr.max_adverse_excursion(bars, date(2026, 10, 1), date(2026, 10, 5), 100.0, whole_day=True)
+    assert post == pytest.approx(-0.04)
+    assert whole == pytest.approx(-0.10)   # includes the pre-fill 90 low
+    assert post > whole
+
+
+def test_mae_report_headline_is_post_fill_with_whole_day_field():
+    bars = _mae_bars()
+    row = {"trade_id": 1, "symbol": "AAA", "side": "buy", "entry_ts": "2026-10-01T14:00:00+00:00",
+           "entry_price": 100.0, "exit_ts": "2026-10-05T15:00:00+00:00", "exit_price": 97.0,
+           "close_reason": "risk_reduce", "realized_pnl_pct": -0.03}
+    rep = pbr.build_report(closed=[row], open_rows=[], all_pipeline_closed=[row], bars_by_symbol={"AAA": bars},
+                           backtest=None, start=date(2026, 9, 1), end=date(2026, 10, 31))
+    t = rep["trades"][0]
+    assert t["mae_before_exit"] == pytest.approx(-0.04) and t["mae_whole_day_low"] == pytest.approx(-0.10)
+    m = rep["summary"]["live_losers_mae"]
+    assert m["mean"] == pytest.approx(-0.04) and m["whole_day_low_mean"] == pytest.approx(-0.10)
+    assert "whole-day-low version" in pbr.format_text(rep)
+
+
+def test_short_mae_uses_highs_and_short_stop_is_skipped_with_reason():
+    idx = pd.bdate_range("2026-10-01", "2026-10-08")
+    bars = pd.DataFrame({"Open": 100.0, "High": [110.0, 103.0, 106.0, 101.0, 101.0, 101.0],
+                         "Low": 99.0, "Close": 100.0}, index=idx)
+    assert pbr.max_adverse_excursion(bars, date(2026, 10, 1), date(2026, 10, 5), 100.0,
+                                     side="SHORT") == pytest.approx(-0.06)
+    assert pbr.max_adverse_excursion(bars, date(2026, 10, 1), date(2026, 10, 5), 100.0, whole_day=True,
+                                     side="SHORT") == pytest.approx(-0.10)
+    out = pbr.stop_breach(bars, date(2026, 10, 1), date(2026, 10, 5), 100.0, 120.0, 2.0, 2.5, side="SHORT")
+    assert out["breached"] is None and out["stop_level"] is None and "short" in out["reason"]
+    # The store records the POSITION side: "sell" closed row = short.
+    row = {"trade_id": 1, "symbol": "AAA", "side": "sell", "entry_ts": "2026-10-01T14:00:00+00:00",
+           "entry_price": 100.0, "exit_ts": "2026-10-05T15:00:00+00:00", "exit_price": 106.0,
+           "close_reason": "risk_reduce", "realized_pnl_pct": -0.06}
+    rep = pbr.build_report(closed=[row], open_rows=[], all_pipeline_closed=[row], bars_by_symbol={"AAA": bars},
+                           backtest=None, start=date(2026, 9, 1), end=date(2026, 10, 31))
+    t = rep["trades"][0]
+    assert t["side"] == "SHORT" and t["return_gross"] == pytest.approx(-0.06)
+    assert t["mae_before_exit"] == pytest.approx(-0.06) and t["gaps"] == []
+
+
+def _stop_bars():
+    """Flat 100 with ATR ~2 (bars ATR stop 95); closes stay above 96 until the last session."""
+    idx = pd.bdate_range("2026-07-01", "2026-10-20")
+    df = pd.DataFrame({"Open": 100.0, "High": 101.0, "Low": 99.0, "Close": 100.0}, index=idx)
+    return df
+
+
+def test_stop_prefers_recorded_atr_and_shows_both():
+    bars = _stop_bars()
+    bars_atr = pbr.entry_atr_from_bars(bars, date(2026, 10, 1))
+    bars.loc[pd.Timestamp("2026-10-08"), "Close"] = 92.0
+    rec = pbr.stop_breach(bars, date(2026, 10, 1), date(2026, 10, 20), 100.0, 100.0, bars_atr, 2.5,
+                          atr_recorded=4.0, close_reason="risk_reduce")
+    assert rec["atr_source"] == "recorded" and rec["atr_used"] == 4.0
+    assert rec["atr_bars"] == pytest.approx(bars_atr) and rec["atr_recorded"] == 4.0
+    assert rec["stop_level"] == pytest.approx(90.0) and rec["breached"] is False   # 92 > 90
+    bar = pbr.stop_breach(bars, date(2026, 10, 1), date(2026, 10, 20), 100.0, 100.0, bars_atr, 2.5,
+                          close_reason="risk_reduce")
+    assert bar["atr_source"] == "bars" and bar["breached"] is True and bar["first_breach_date"] == "2026-10-08"
+
+
+def test_exit_only_breach_is_not_counted_for_signal_exit():
+    bars = _stop_bars()
+    bars.loc[pd.Timestamp("2026-10-12"), "Close"] = 88.0   # the exit session's own close
+    sig = pbr.stop_breach(bars, date(2026, 10, 1), date(2026, 10, 12), 100.0, 88.0, 2.0, 2.5,
+                          close_reason="risk_reduce")
+    assert sig["breached"] is False and sig["exit_only_breach_ignored"] is True
+    # Unknown reason: precedence cannot be assumed, the breach still counts.
+    unk = pbr.stop_breach(bars, date(2026, 10, 1), date(2026, 10, 12), 100.0, 88.0, 2.0, 2.5,
+                          close_reason="unavailable")
+    assert unk["breached"] is True
+    # An earlier close breach still counts for a signal exit (the stop would have fired first).
+    bars.loc[pd.Timestamp("2026-10-08"), "Close"] = 90.0
+    early = pbr.stop_breach(bars, date(2026, 10, 1), date(2026, 10, 12), 100.0, 88.0, 2.0, 2.5,
+                            close_reason="risk_reduce")
+    assert early["breached"] is True and early["first_breach_date"] == "2026-10-08"
+
+
+def test_pre_first_stop_exit_miss_is_unknown_not_not_running():
+    bars = _stop_bars()
+    bars.loc[pd.Timestamp("2026-10-08"):, "Close"] = 90.0
+    row = {"trade_id": 1, "symbol": "AAA", "side": "buy", "entry_ts": "2026-10-01T14:00:00+00:00",
+           "entry_price": 100.0, "exit_ts": "2026-10-20T15:00:00+00:00", "exit_price": 90.0,
+           "close_reason": "risk_reduce", "realized_pnl_pct": -0.1}
+    later = {**row, "trade_id": 2, "exit_ts": "2026-11-23T15:00:00+00:00", "close_reason": "stop_atr"}
+    rep = pbr.build_report(closed=[row], open_rows=[], all_pipeline_closed=[row, later],
+                           bars_by_symbol={"AAA": bars}, backtest=None,
+                           start=date(2026, 9, 1), end=date(2026, 10, 31))
+    t = rep["trades"][0]
+    assert "stop_not_applied" in t["gaps"] and t["stop"]["stop_rule_live"] is None
+    txt = pbr.format_text(rep)
+    assert "unknown whether stop was active" in txt and "not running" not in txt
+
+
+def test_breakeven_accounts_for_zero_return_trades():
+    s = pbr.return_stats([0.02, 0.04, -0.06, 0.0])
+    assert s["zero_return_share"] == pytest.approx(0.25)
+    assert s["payoff_ratio"] == pytest.approx(0.5)
+    assert s["breakeven_win_rate"] == pytest.approx(0.75 / 1.5)
+    assert pbr.return_stats([0.01, -0.01])["zero_return_share"] == 0.0

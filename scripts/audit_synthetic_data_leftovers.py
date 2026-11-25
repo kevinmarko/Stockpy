@@ -87,6 +87,7 @@ machine-readable output.
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import logging
 import re
@@ -571,6 +572,30 @@ def _collect_snapshot_days(history_files: List[Path]) -> Dict[str, Any]:
             "unreadable": unreadable, "unknown_total": unknown_total}
 
 
+# series_id -> (frequency, publication lag in days). A value dated D is only *known* from
+# D + lag: daily FRED series publish the next business day; SAHMREALTIME is a monthly
+# series dated the 1st and released about the first Friday of the next month.
+SERIES_RELEASE = {"VIXCLS": ("daily", 1), "T10Y2Y": ("daily", 1),
+                  "BAMLH0A0HYM2": ("daily", 1), "SAHMREALTIME": ("monthly", 35)}
+_MONTHLY_MIN_SPAN_DAYS = 31  # a monthly series needs a run to span >= one release cycle
+
+
+def _as_known_values(fred: List[Any], days: List[str], lag_days: int) -> List[float]:
+    """FRED value as known on each snapshot date: the latest observation dated
+    <= (date - lag). Dates with nothing yet published are skipped (never filled)."""
+    obs_dates = [d for d, _ in fred]
+    out: List[float] = []
+    for day in days:
+        try:
+            cutoff = (date.fromisoformat(day) - timedelta(days=lag_days)).isoformat()
+        except ValueError:
+            continue
+        i = bisect.bisect_right(obs_dates, cutoff)
+        if i:
+            out.append(fred[i - 1][1])
+    return out
+
+
 def _frozen_runs(per_day: Dict[str, List[float]], min_run: int) -> List[Dict[str, Any]]:
     """Runs of >= ``min_run`` consecutive snapshot dates with one identical value.
     A date whose own snapshots disagree breaks the run."""
@@ -607,32 +632,45 @@ def scan_snapshot_history(history_files: List[Path], conn: Optional[sqlite3.Conn
         "series": {},
     }
     flagged_last: List[str] = []
+    all_dates = sorted({d for per in col["days"].values() for d in per})
     for key, series_id in SNAPSHOT_MACRO_SERIES.items():
-        runs = _frozen_runs(col["days"].get(key, {}), min_run)
-        frozen, fred_flat, unverifiable = [], [], []
+        per_day = col["days"].get(key, {})
+        runs = _frozen_runs(per_day, min_run)
+        freq, lag = SERIES_RELEASE.get(series_id, ("daily", 1))
+        fred: List[Any] = []
+        if have_macro and runs:
+            fred = [(str(r[0])[:10], float(r[1])) for r in conn.execute(
+                "SELECT date, value FROM macro_history WHERE series_id = ? AND value IS NOT NULL "
+                "ORDER BY substr(date,1,10), fetched_at", (series_id,))]
+        frozen, fred_flat, unverifiable, short = [], [], [], []
         for run in runs:
             rec = dict(run)
-            rows: List[float] = []
-            if have_macro:
-                rows = [float(r[0]) for r in conn.execute(
-                    "SELECT value FROM macro_history WHERE series_id = ? AND value IS NOT NULL "
-                    "AND substr(date,1,10) BETWEEN ? AND ?",
-                    (series_id, run["first"], run["last"]))]
+            rec["frequency"], rec["publication_lag_days"] = freq, lag
+            span = (date.fromisoformat(run["last"]) - date.fromisoformat(run["first"])).days
+            if freq == "monthly" and span < _MONTHLY_MIN_SPAN_DAYS:
+                rec["span_days"] = span
+                short.append(rec)  # flat inside one release cycle: expected, not a defect
+                continue
+            run_days = [d for d in per_day if run["first"] <= d <= run["last"]]
+            rows = _as_known_values(fred, run_days, lag) if have_macro else []
             if len(rows) < 2:
                 rec["fred_points"] = len(rows)
                 unverifiable.append(rec)
                 continue
-            rec.update(fred_points=len(rows), fred_min=min(rows), fred_max=max(rows))
+            rec.update(fred_points=len(rows), fred_min=min(rows), fred_max=max(rows),
+                       fred_basis="as known on each snapshot date (publication lag applied)")
             (frozen if max(rows) - min(rows) > _VALUE_TOL else fred_flat).append(rec)
         if frozen:
             flagged_last.append(max(r["last"] for r in frozen))
         out["series"][series_id] = {
             "snapshot_key": key,
-            "dates_with_value": len(col["days"].get(key, {})),
+            "frequency": freq, "publication_lag_days": lag,
+            "dates_with_value": len(per_day),
             "frozen_runs": frozen,
             "runs_where_fred_also_flat": fred_flat,
             "runs_fred_unverifiable": unverifiable,
-            "confidence": "high (snapshot flat while FRED moved)",
+            "runs_shorter_than_release_cycle": short,
+            "confidence": "high (snapshot flat while the FRED value known on those dates changed)",
         }
     unk_dates = sorted(col["unknown"])
     out["market_regime_unknown"] = {
@@ -643,7 +681,18 @@ def scan_snapshot_history(history_files: List[Path], conn: Optional[sqlite3.Conn
     }
     if unk_dates:
         flagged_last.append(unk_dates[-1])
-    out["earliest_clean_date"] = _day_after(max(flagged_last)) if flagged_last else None
+    last_flag = max(flagged_last) if flagged_last else None
+    # A run needs min_run snapshot dates, so the last min_run-1 dates cannot be judged yet:
+    # "no flag after" is the absence of a flag, not proof those dates are clean.
+    tail = all_dates[-(min_run - 1):] if min_run > 1 else []
+    out["no_flag_after_date"] = _day_after(last_flag)
+    out["earliest_clean_date"] = out["no_flag_after_date"]  # legacy key, same value
+    out["latest_snapshot_date"] = all_dates[-1] if all_dates else None
+    out["unjudgeable_tail_dates"] = len(tail)
+    out["unjudgeable_from"] = tail[0] if tail else None
+    out["clean_date_note"] = (
+        f"no flag from this date on; the last {len(tail)} snapshot date(s)"
+        f"{' (from ' + tail[0] + ')' if tail else ''} are too recent to judge (a run needs {min_run})")
     return out
 
 
@@ -724,6 +773,20 @@ def _hist_median(hist: Counter) -> float:
     return (_kth(n // 2) + _kth(n // 2 + 1)) / 2.0 if n % 2 == 0 else float(_kth(n // 2 + 1))
 
 
+def _hist_quantile(hist: Counter, q: float) -> float:
+    """Nearest-rank quantile of a value->count histogram."""
+    n = sum(hist.values())
+    if n == 0:
+        return float("nan")
+    rank = max(1, int(-(-q * n // 1)))  # ceil(q*n)
+    acc = 0
+    for v in sorted(hist):
+        acc += hist[v]
+        if acc >= rank:
+            return float(v)
+    return float(max(hist))
+
+
 def scan_forecast_duplicates(conn: sqlite3.Connection, threshold: float = 2.0) -> Dict[str, Any]:
     if "forecast_errors" not in _tables(conn):
         return {"available": False, "reason": "no forecast_errors table"}
@@ -753,18 +816,27 @@ def scan_forecast_duplicates(conn: sqlite3.Connection, threshold: float = 2.0) -
         med = _hist_median(h)
         keys_n = sum(h.values())
         months[mon] = {"rows": by_month_rows[mon], "keys": keys_n, "median_rows_per_key": med,
+                       "p95_rows_per_key": _hist_quantile(h, 0.95),
                        "max_rows_per_key": max(h), "excess_rows": by_month_rows[mon] - keys_n,
                        "flagged": med > threshold}
         if med > threshold:
             flagged.append(mon)
+    all_hist: Counter = Counter()
+    for h in by_month_hist.values():
+        all_hist.update(h)
     return {
         "available": True,
+        "overall_p95_rows_per_key": _hist_quantile(all_hist, 0.95) if all_hist else None,
+        "overall_max_rows_per_key": max(all_hist) if all_hist else None,
         "rule": (f"rows per (symbol, model_name, horizon_days, ET date of forecast_ts); "
                  f"month flagged when median > {threshold:g}"),
         "confidence": "high (a daily forecaster writes about 1 row per key; density is a duplicate-write defect)",
         "rows": rows_n, "rows_skipped_bad_ts": skipped, "threshold": threshold,
         "months": months, "flagged_months": flagged,
-        "earliest_clean_month": _next_month(max(flagged)) if flagged else None,
+        "no_flag_after_month": _next_month(max(flagged)) if flagged else None,
+        "earliest_clean_month": _next_month(max(flagged)) if flagged else None,  # legacy key
+        "clean_month_note": ("no month flagged from this one on (median rule); a minority of keys "
+                             "can still be duplicated, see p95/max rows per key"),
     }
 
 
@@ -850,12 +922,14 @@ def _fmt_live_record_file_sections(r: Dict[str, Any]) -> List[str]:
             for run_ in v["frozen_runs"]:
                 L.append(f"   FROZEN {sid} ({v['snapshot_key']}) = {run_['value']} {run_['first']}..{run_['last']} "
                          f"({run_['days']} dates; FRED {run_['fred_min']}..{run_['fred_max']})")
-            if v["runs_where_fred_also_flat"] or v["runs_fred_unverifiable"]:
-                L.append(f"   {sid}: not flagged: {len(v['runs_where_fred_also_flat'])} run(s) where FRED was also flat, "
-                         f"{len(v['runs_fred_unverifiable'])} with too little FRED data to compare")
+            if (v["runs_where_fred_also_flat"] or v["runs_fred_unverifiable"]
+                    or v["runs_shorter_than_release_cycle"]):
+                L.append(f"   {sid}: not flagged: {len(v['runs_where_fred_also_flat'])} run(s) where the FRED value known "
+                         f"then was also flat, {len(v['runs_fred_unverifiable'])} with too little FRED data to compare, "
+                         f"{len(v['runs_shorter_than_release_cycle'])} within one {v['frequency']} release cycle")
         u2 = h["market_regime_unknown"]
         L.append(f"   market_regime UNKNOWN: {u2['snapshots']} snapshots on {u2['dates']} dates {u2['date_range'] or '-'}")
-        L.append(f"   earliest clean date {h['earliest_clean_date'] or 'n/a'}")
+        L.append(f"   no flag after {h['no_flag_after_date'] or 'n/a'} ({h['clean_date_note']})")
     L.append("")
     return L
 
@@ -878,11 +952,13 @@ def _fmt_live_record_db_sections(r: Dict[str, Any]) -> List[str]:
     if (u := _unavailable(d)):
         L.append(f"   {u}")
     else:
+        dens = (f"rows per key p95 {d['overall_p95_rows_per_key']:g}, max {d['overall_max_rows_per_key']}"
+                if d["overall_max_rows_per_key"] is not None else "rows per key n/a")
         L.append(f"   {d['rows']} rows ({d['rows_skipped_bad_ts']} with bad ts); flagged months (median > {d['threshold']:g}): "
-                 f"{d['flagged_months'] or 'none'}; earliest clean month {d['earliest_clean_month'] or 'n/a'}")
+                 f"{d['flagged_months'] or 'none'}; no flag after {d['no_flag_after_month'] or 'n/a'}; {dens}")
         for mon, v in d["months"].items():
             flag = "  <-- flagged" if v["flagged"] else ""
-            L.append(f"   {mon}: median {v['median_rows_per_key']:g}, max {v['max_rows_per_key']}, excess rows {v['excess_rows']}{flag}")
+            L.append(f"   {mon}: median {v['median_rows_per_key']:g}, p95 {v['p95_rows_per_key']:g}, max {v['max_rows_per_key']}, excess rows {v['excess_rows']}{flag}")
     L.append("")
     return L
 

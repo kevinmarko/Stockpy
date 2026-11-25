@@ -37,14 +37,17 @@ horizon also prints an HONEST-N table for the matched models. Daily pairs of
 an h-day forecast overlap and symbols on one day share the market move, so
 the raw ``n`` and sign test overstate the evidence. Per model it shows raw
 ``n`` beside distinct origin dates and independent windows (~dates / h);
-the win share and sign test on pairs THINNED to origins >= h business days
-apart per symbol; a block-by-date sign test / t-stat (mean log-error
-difference model - naive per origin date, plus a Newey-West t and a
-non-overlapping-dates test); the error ratio (model median / naive median
-|log err|, < 1 beats naive); and the direction hit rate beside the
-"always up" / "always down" hit rates on the same pairs (never 50%). It also
-prints how often ``gated_blend`` fell back to naive. Statistics below 10
-dates / 10 thinned pairs are NaN (``n/a``, ``null`` in JSON) with a reason.
+the win share (wins / (wins + losses), ties shown separately) and sign test
+on pairs THINNED to origins >= h business days apart per symbol; an
+overlap-robust HAR t-test over the per-date mean log-error difference
+model - naive (EWC long-run variance, t with B = dates // 2h dof; n/a below
+max(10, 4h) dates) and a sign test on non-overlapping dates (the
+conservative headline); the error ratio (model median / naive median
+|log err|, < 1 beats naive; n/a below 10 dates, sorted last); and the
+direction hit rate beside the "always up" / "always down" hit rates on the
+same pairs (never 50%; edge n/a below 10 non-overlapping dates). It also
+prints how often ``gated_blend`` fell back to naive. Values below a minimum
+are NaN (``n/a``, ``null`` in JSON) with a reason.
 Duplicate ledger rows are collapsed to the last one per (symbol, model,
 horizon, ET day) before any of this, as every skill reader already does.
 ``--non-overlapping`` also prints the standard model table on the thinned
@@ -292,16 +295,19 @@ def _honest_lines(res: Dict[str, Any], show_thinned_table: bool = False) -> List
         return lines
     lines.append(
         f"  HONEST N on {which}, h={h} (daily origins overlap; symbols share a day; "
-        f"n/a below {honest.get('min_dates')} dates / {honest.get('min_thinned_pairs')} thinned pairs):"
+        f"n/a below {honest.get('min_dates')} dates / {honest.get('min_thinned_pairs')} thinned pairs; "
+        f"HAR test n/a below {honest.get('hac_min_dates')} dates):"
     )
     lines.append(
-        "  indep ~ dates / h; thin = per-symbol origins >= h business days apart (win share counts "
-        "ties as not winning); date p / NW t / nonov p test the per-date mean of |lnE model| - "
-        "|lnE naive| over dates (t > 0: model worse); err ratio = model / naive median |lnE| (< 1 beats naive)"
+        "  indep ~ dates / h; thin = per-symbol origins >= h business days apart (thin win = wins / "
+        "(wins + losses), ties = model error == naive error, excluded); HAR t / HAR p = overlap-robust "
+        "test over ALL dates of the per-date mean |lnE model| - |lnE naive| (EWC variance, t_B; t > 0: "
+        "model worse); nonov p = sign test on non-overlapping dates; err ratio = model / naive median "
+        "|lnE| (< 1 beats naive; rows sorted by it, n/a last)"
     )
     lines.append(
-        f"  {'model':<20}{'raw n':>7}{'dates':>7}{'indep':>7}{'thin n':>8}{'thin win':>9}"
-        f"{'thin p':>8}{'date p':>8}{'NW t':>7}{'nonov p':>8}{'err ratio':>10}"
+        f"  {'model':<20}{'raw n':>7}{'dates':>7}{'indep':>7}{'thin n':>8}{'thin win':>9}{'ties':>6}"
+        f"{'thin p':>8}{'HAR t':>7}{'HAR p':>8}{'nonov p':>8}{'err ratio':>10}"
     )
     for name in sorted(block, key=lambda m: (_ratio_key(block[m]), m)):
         s = block[name]
@@ -310,13 +316,14 @@ def _honest_lines(res: Dict[str, Any], show_thinned_table: bool = False) -> List
         bn = s.get("by_date_non_overlapping") or {}
         lines.append(
             f"  {name:<20}{s['n']:>7}{s['n_dates']:>7}{_num(s.get('independent_windows_approx'), '>7.1f')}"
-            f"{th.get('n', 0):>8}{_pct(th.get('win_share'), 9)}"
-            f"{_num(th.get('sign_test_p'), '>8.2g')}{_num(bd.get('sign_test_p'), '>8.2g')}"
-            f"{_num(bd.get('t_stat_newey_west'), '>7.2f')}{_num(bn.get('sign_test_p'), '>8.2g')}"
+            f"{th.get('n', 0):>8}{_pct(th.get('win_share'), 9)}{th.get('ties', 0):>6}"
+            f"{_num(th.get('sign_test_p'), '>8.2g')}{_num(bd.get('hac_t'), '>7.2f')}"
+            f"{_num(bd.get('hac_p'), '>8.2g')}{_num(bn.get('sign_test_p'), '>8.2g')}"
             f"{_num(s.get('error_ratio'), '>10.3f')}"
         )
     lines.append("  direction vs constant predictors on the same pairs "
-                 "(edge = hit - max(always up, always down); never vs 50%):")
+                 "(edge = hit - max(always up, always down); never vs 50%; "
+                 f"n/a below {honest.get('min_dates')} non-overlapping dates):")
     lines.append(
         f"  {'model':<20}{'dir n':>7}{'real up':>9}{'hit':>8}{'always up':>11}{'always dn':>11}{'edge':>8}"
     )
@@ -330,10 +337,15 @@ def _honest_lines(res: Dict[str, Any], show_thinned_table: bool = False) -> List
     reasons: List[str] = []
     for name in sorted(block):
         s = block[name]
+        if s.get("error_ratio_reason"):
+            reasons.append(f"{name} err ratio: {s['error_ratio_reason']}")
         for part in ("thinned", "by_date", "by_date_non_overlapping", "direction"):
             r = (s.get(part) or {}).get("reason")
             if r:
                 reasons.append(f"{name} {part}: {r}")
+        hr = (s.get("by_date") or {}).get("hac_reason")
+        if hr and not (s.get("by_date") or {}).get("reason"):
+            reasons.append(f"{name} HAR test: {hr}")
     for r in reasons[:12]:
         lines.append(f"  n/a: {r}")
     if len(reasons) > 12:

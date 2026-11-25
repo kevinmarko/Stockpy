@@ -8,9 +8,10 @@ Production Kelly stays ``sizing/kelly.py::aggregate_kelly_lower_bound``.
 Why it exists: trades entered in the same session share one market day, one
 regime read and one scoring pass, so their outcomes move together. Treating 33
 such trades as 33 independent draws overstates what the sample knows. The
-cluster bootstrap resamples whole entry sessions instead of single trades; the
-ratio of the two bootstrap variances of the mean is the *design effect*, and
-``n / design_effect`` is the effective number of independent trades.
+cluster bootstrap resamples whole entry sessions instead of single trades and
+reports the mean's interval both ways. The *design effect* (how much clustering
+inflates the variance of the mean) and the effective number of independent
+trades ``n / design_effect`` are reported separately, see below.
 
 Statistics (all deterministic for a given ``seed``):
 
@@ -24,9 +25,30 @@ Statistics (all deterministic for a given ``seed``):
   ``sizing.kelly.fractional_kelly``. With one trade per cluster, the same seed
   and B, the iid Kelly percentiles equal ``bootstrap_kelly_confidence``'s.
 
+* the design effect, analytic: ``1 + (m~ - 1) * ICC`` with ``m~ = sum(m_g^2) / n``
+  (exact for the variance of the pooled mean under equal within-session
+  correlation, unequal session sizes included) and ``ICC`` the one-way ANOVA
+  estimator ``(MSB - MSW) / (MSB + (n0 - 1) * MSW)``, ``n0 = (n - sum(m_g^2)/n) / (G - 1)``.
+  Its 95% interval comes from the F distribution of ``MSB / MSW`` with
+  ``(G - 1, n - G)`` degrees of freedom (Searle's interval for the ICC, mapped
+  through the same formula). It assumes roughly normal returns; in a simulation
+  with normal returns (n=33, G=10..20, ICC 0 and 0.3) it covered the true design
+  effect 94-97% of the time, while a percentile cluster bootstrap of the same
+  estimator covered only 82-88%. The earlier point estimate (ratio of the two
+  bootstrap variances) was dropped: for iid returns with n=33 its 5th-95th
+  percentile spanned roughly 0.4-1.7 at G=10 (review simulation: effective n
+  above n in 57-65% of runs at G=6..15), too noisy to report as a number.
+* ``effective_n = n / max(design_effect, 1)``: never above n (a design effect
+  below 1 means no detectable clustering, not more information than n trades).
+
 Honesty rules (CONSTRAINT #4): fewer than 2 clusters gives no cluster interval
 (``None`` + reason), fewer than ``SMALL_G`` clusters adds a note that the cluster
-bootstrap is itself unreliable, and an undefined statistic is ``None``, never 0.0.
+bootstrap is itself unreliable and gives **no** design effect or effective n
+(``None`` + reason "too few sessions to estimate": with a handful of sessions the
+estimate is noise), and an undefined statistic is ``None``, never 0.0. Every
+result also carries ``effective_n_caveat``: clustering is by entry session only,
+so trades whose multi-day holds overlap other sessions' holds share later market
+moves this ignores, and the effective n is an upper bound.
 """
 from __future__ import annotations
 
@@ -36,15 +58,26 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
-__all__ = ["cluster_bootstrap_stats", "DEFAULT_BOOTSTRAPS", "DEFAULT_SEED", "SMALL_G"]
+__all__ = ["cluster_bootstrap_stats", "design_effect_anova", "DEFAULT_BOOTSTRAPS", "DEFAULT_SEED",
+           "SMALL_G", "EFFECTIVE_N_CAVEAT", "DESIGN_EFFECT_METHOD"]
 
 DEFAULT_BOOTSTRAPS: int = 10_000
 #: Same seed as sizing.kelly.bootstrap_kelly_confidence, so the iid Kelly
 #: percentiles are comparable with the production estimator.
 DEFAULT_SEED: int = 42
 #: Fewer clusters than this: the cluster bootstrap's own variance estimate is
-#: noisy and biased low (few-cluster problem), so the result carries a note.
+#: noisy and biased low (few-cluster problem), so the result carries a note, and
+#: the design effect / effective n are not estimated at all (None + reason).
 SMALL_G: int = 10
+#: Always reported: what the session clustering leaves out.
+EFFECTIVE_N_CAVEAT: str = (
+    "clustering is by entry session only: trades held over several days overlap other "
+    "sessions' holds and share their later market moves, which this ignores, so the "
+    "effective n is an upper bound")
+DESIGN_EFFECT_METHOD: str = (
+    "1 + (m~ - 1) * ICC, m~ = sum(trades per session^2) / n, ICC one-way ANOVA estimator; "
+    "95% interval from the F(G-1, n-G) distribution of MSB/MSW (assumes roughly normal returns); "
+    "effective n = n / max(design effect, 1), never above n")
 _CHUNK: int = 1_000
 _DEGENERATE: float = 1e-12
 
@@ -98,6 +131,72 @@ def _interval(x: np.ndarray, lo: float = 2.5, hi: float = 97.5) -> Dict[str, flo
     return {"low": float(np.percentile(x, lo)), "high": float(np.percentile(x, hi))}
 
 
+def design_effect_anova(x: np.ndarray, labels: Sequence[Any], *, level: float = 0.95) -> Dict[str, Any]:
+    """Analytic design effect of the pooled mean, its F-based interval and the effective n.
+
+    ``x`` are the trade returns, ``labels`` their cluster labels (same length,
+    already cleaned). Never raises; an undefined value is ``None`` with
+    ``reason`` set. Does **not** apply the ``SMALL_G`` gate (the caller does).
+    """
+    out: Dict[str, Any] = {"icc": None, "icc_ci": None, "design_effect": None,
+                           "design_effect_ci": None, "effective_n": None,
+                           "effective_n_ci": None, "mean_cluster_size_weighted": None,
+                           "reason": None}
+    x = np.asarray(x, dtype=float)
+    n = len(x)
+    if n < 2 or len(labels) != n:
+        out["reason"] = f"n={n} < 2 trades"
+        return out
+    codes: Dict[Any, int] = {}
+    inv = np.array([codes.setdefault(lab, len(codes)) for lab in labels], dtype=int)
+    m = np.bincount(inv).astype(float)
+    g = len(m)
+    if g < 2:
+        out["reason"] = f"{g} cluster(s): needs at least 2"
+        return out
+    s1 = np.bincount(inv, weights=x)
+    s2 = np.bincount(inv, weights=x * x)
+    m_tilde = float((m * m).sum() / n)
+    out["mean_cluster_size_weighted"] = m_tilde
+
+    def _eff_n(deff: float) -> float:
+        return float(n / max(deff, 1.0))
+
+    if g == n:  # every cluster a single trade: m~ = 1, so the design effect is exactly 1
+        out.update(design_effect=1.0, design_effect_ci={"low": 1.0, "high": 1.0},
+                   effective_n=float(n), effective_n_ci={"low": float(n), "high": float(n)})
+        out["reason"] = "every session has one trade: design effect is 1 by construction (ICC not identifiable)"
+        return out
+    ssw = float((s2 - s1 * s1 / m).sum())
+    ssb = float((s1 * s1 / m).sum() - s1.sum() ** 2 / n)
+    msb = max(ssb, 0.0) / (g - 1)
+    msw = max(ssw, 0.0) / (n - g)
+    if not (msw >= _DEGENERATE):
+        out["reason"] = "within-session variance degenerate (trades in each session have equal returns)"
+        return out
+    n0 = (n - m_tilde) / (g - 1)
+    icc = (msb - msw) / (msb + (n0 - 1.0) * msw)
+    deff = 1.0 + (m_tilde - 1.0) * icc
+    out.update(icc=float(icc), design_effect=float(deff), effective_n=_eff_n(deff))
+    try:
+        from scipy import stats
+
+        f_obs = msb / msw
+        alpha = 1.0 - level
+        f_lo = f_obs / float(stats.f.ppf(1.0 - alpha / 2.0, g - 1, n - g))
+        f_hi = f_obs / float(stats.f.ppf(alpha / 2.0, g - 1, n - g))
+        icc_lo = (f_lo - 1.0) / (f_lo + n0 - 1.0)
+        icc_hi = (f_hi - 1.0) / (f_hi + n0 - 1.0)
+        d_lo, d_hi = 1.0 + (m_tilde - 1.0) * icc_lo, 1.0 + (m_tilde - 1.0) * icc_hi
+        if all(math.isfinite(v) for v in (icc_lo, icc_hi, d_lo, d_hi)):
+            out["icc_ci"] = {"low": float(icc_lo), "high": float(icc_hi)}
+            out["design_effect_ci"] = {"low": float(d_lo), "high": float(d_hi)}
+            out["effective_n_ci"] = {"low": _eff_n(d_hi), "high": _eff_n(d_lo)}
+    except Exception as exc:  # noqa: BLE001 -- interval is optional; point stays
+        out["reason"] = f"design-effect interval unavailable ({type(exc).__name__}: {exc})"
+    return out
+
+
 def cluster_bootstrap_stats(
     returns: Sequence[float],
     clusters: Sequence[Any],
@@ -148,7 +247,14 @@ def cluster_bootstrap_stats(
         "var_iid": None,
         "var_cluster": None,
         "design_effect": None,
+        "design_effect_ci": None,
+        "icc": None,
+        "icc_ci": None,
+        "mean_cluster_size_weighted": None,
         "effective_n": None,
+        "effective_n_ci": None,
+        "design_effect_method": DESIGN_EFFECT_METHOD,
+        "effective_n_caveat": EFFECTIVE_N_CAVEAT,
         "reasons": {},
         "notes": notes,
     }
@@ -189,17 +295,24 @@ def cluster_bootstrap_stats(
         m = sums_cl[:, 5] / sums_cl[:, 0]
         out["mean_ci_cluster"] = _interval(m)
         out["var_cluster"] = float(np.var(m, ddof=1))
-    if out["var_iid"] is not None and out["var_cluster"] is not None:
-        if out["var_iid"] >= _DEGENERATE:
-            deff = out["var_cluster"] / out["var_iid"]
-            out["design_effect"] = deff
-            out["effective_n"] = (n / deff) if deff >= _DEGENERATE else None
-            if out["effective_n"] is None:
-                reasons["design_effect"] = "cluster variance degenerate"
-        else:
-            reasons["design_effect"] = "iid bootstrap variance degenerate (constant returns)"
-    elif "design_effect" not in reasons:
+    if n < 2 or g < 2:
         reasons["design_effect"] = reasons.get("cluster") or reasons.get("iid") or "unavailable"
+    elif g < SMALL_G:
+        reasons["design_effect"] = (
+            f"too few sessions to estimate ({g} < {SMALL_G}): with this few clusters the "
+            "design effect and effective n are noise; the session-resampled interval of the "
+            "mean still applies")
+    else:
+        de = design_effect_anova(x, labels)
+        for key in ("icc", "icc_ci", "design_effect", "design_effect_ci",
+                    "effective_n", "effective_n_ci", "mean_cluster_size_weighted"):
+            out[key] = de[key]
+        if de["reason"]:
+            reasons["design_effect"] = de["reason"]
+        if out["design_effect"] is not None and out["design_effect"] < 1.0:
+            notes.append(
+                f"design effect {out['design_effect']:.2f} < 1: no detectable session clustering; "
+                "effective n is capped at n")
 
     out["kelly"] = _kelly_block(x, sums_iid, sums_cl, fraction, cap, reasons)
     return out

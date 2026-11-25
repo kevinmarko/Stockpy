@@ -462,14 +462,55 @@ class TestSnapshotHistory:
         run = vix["frozen_runs"][0]
         assert (run["first"], run["last"], run["days"], run["value"]) == (
             "2026-10-01", "2026-10-07", 7, 20.26)
-        assert run["fred_min"] == 14.0 and run["fred_max"] == 20.0
+        # FRED as known on each date lags one day: 10-01 has nothing published yet
+        assert run["fred_points"] == 6 and run["fred_min"] == 14.0 and run["fred_max"] == 19.0
         t10 = r["series"]["T10Y2Y"]
         assert t10["frozen_runs"] == [] and len(t10["runs_where_fred_also_flat"]) == 1
-        # SAHM / OAS have no FRED rows: unverifiable, never flagged
+        # OAS has no FRED rows: unverifiable, never flagged; monthly SAHM flat for 6 days is
+        # inside one release cycle
+        assert r["series"]["BAMLH0A0HYM2"]["frozen_runs"] == []
+        assert len(r["series"]["BAMLH0A0HYM2"]["runs_fred_unverifiable"]) == 1
         assert r["series"]["SAHMREALTIME"]["frozen_runs"] == []
-        assert len(r["series"]["SAHMREALTIME"]["runs_fred_unverifiable"]) == 1
+        assert len(r["series"]["SAHMREALTIME"]["runs_shorter_than_release_cycle"]) == 1
         assert r["market_regime_unknown"]["snapshots"] == 7
-        assert r["earliest_clean_date"] == "2026-10-08"
+        assert r["earliest_clean_date"] == "2026-10-08" == r["no_flag_after_date"]
+        # the last min_run-1 = 4 snapshot dates cannot be judged
+        assert r["unjudgeable_tail_dates"] == 4 and r["unjudgeable_from"] == "2026-10-04"
+        assert "too recent to judge" in r["clean_date_note"]
+
+    def test_publication_lag_is_applied_not_same_day_value(self, tmp_path: Path) -> None:
+        days = [f"2026-10-{d:02d}" for d in range(1, 8)]
+        for d in days:
+            _snap(tmp_path, d)
+        # FRED only moves on the last snapshot date; with a 1-day lag that move is not yet known
+        rows = [("VIXCLS", d, 15.0) for d in days[:-1]] + [("VIXCLS", days[-1], 25.0)]
+        c = self._db(tmp_path, rows)
+        r = audit.scan_snapshot_history(audit._find_snapshots([tmp_path]), c, min_run=5)
+        assert r["series"]["VIXCLS"]["frozen_runs"] == []
+        assert len(r["series"]["VIXCLS"]["runs_where_fred_also_flat"]) == 1
+
+    def test_monthly_series_flat_until_next_release_is_not_flagged(self, tmp_path: Path) -> None:
+        days = [f"2026-10-{d:02d}" for d in range(1, 21)]
+        for d in days:
+            _snap(tmp_path, d, sahm_rule=0.2)
+        # Sahm 0.2 for Sep, a new value dated 10-01 that is only released ~11-05
+        c = self._db(tmp_path, [("SAHMREALTIME", "2026-09-01", 0.2), ("SAHMREALTIME", "2026-10-01", 0.4)])
+        r = audit.scan_snapshot_history(audit._find_snapshots([tmp_path]), c, min_run=5)
+        sahm = r["series"]["SAHMREALTIME"]
+        assert sahm["frozen_runs"] == [] and sahm["frequency"] == "monthly"
+        assert len(sahm["runs_shorter_than_release_cycle"]) == 1  # 19-day span < one cycle
+
+    def test_monthly_series_frozen_across_a_release_is_flagged(self, tmp_path: Path) -> None:
+        import datetime as dt
+        start = dt.date(2026, 9, 1)
+        days = [(start + dt.timedelta(days=i)).isoformat() for i in range(70)]
+        for d in days:
+            _snap(tmp_path, d, sahm_rule=0.2)
+        c = self._db(tmp_path, [("SAHMREALTIME", "2026-08-01", 0.2), ("SAHMREALTIME", "2026-09-01", 0.3),
+                                ("SAHMREALTIME", "2026-10-01", 0.5)])
+        r = audit.scan_snapshot_history(audit._find_snapshots([tmp_path]), c, min_run=5)
+        runs = r["series"]["SAHMREALTIME"]["frozen_runs"]
+        assert len(runs) == 1 and runs[0]["fred_min"] == 0.2 and runs[0]["fred_max"] == 0.5
 
     def test_value_change_breaks_the_run_and_short_runs_are_ignored(self, tmp_path: Path) -> None:
         for i in range(1, 9):
@@ -525,7 +566,31 @@ class TestForecastDuplicates:
         assert r["months"]["2026-07"]["median_rows_per_key"] == 4
         assert r["months"]["2026-07"]["excess_rows"] == 9
         assert r["months"]["2026-09"]["flagged"] is False
-        assert r["earliest_clean_month"] == "2026-08"
+        assert r["earliest_clean_month"] == "2026-08" == r["no_flag_after_month"]
+        # July: 3 keys x 4 rows; September: 3 keys x 1 row
+        assert r["months"]["2026-07"]["p95_rows_per_key"] == 4
+        assert r["months"]["2026-09"]["p95_rows_per_key"] == 1
+        assert r["overall_max_rows_per_key"] == 4 and r["overall_p95_rows_per_key"] == 4
+
+    def test_p95_shows_heavy_duplication_on_a_minority_of_keys(self, db: Path) -> None:
+        with _connect(db) as c:
+            c.execute("DELETE FROM forecast_errors")
+            rows = [(f"S{i}", "m", 10, "2026-07-01T14:00:00+00:00") for i in range(18)]  # 18 keys x1
+            rows += [("HOT", "m", 10, "2026-07-01T14:00:00+00:00")] * 30                 # 1 key x30
+            rows += [("HOT2", "m", 10, "2026-07-01T14:00:00+00:00")] * 30                # 1 key x30
+            c.executemany("INSERT INTO forecast_errors (symbol, model_name, horizon_days, "
+                          "forecast_ts, forecast_price, recorded_at) VALUES (?,?,?,?,1.0,'x')", rows)
+            r = audit.scan_forecast_duplicates(c)
+        m = r["months"]["2026-07"]
+        assert m["median_rows_per_key"] == 1 and m["flagged"] is False  # median hides it
+        assert m["p95_rows_per_key"] == 30 and m["max_rows_per_key"] == 30
+        text = "\n".join(audit._fmt_live_record_db_sections({"forecast_duplicates": r}))
+        assert "p95 30" in text
+
+    def test_hist_quantile_nearest_rank(self) -> None:
+        from collections import Counter
+        assert audit._hist_quantile(Counter({1: 19, 10: 1}), 0.95) == 1.0
+        assert audit._hist_quantile(Counter({1: 18, 10: 2}), 0.95) == 10.0
 
     def test_et_date_groups_late_utc_with_same_et_day(self, db: Path) -> None:
         with _connect(db) as c:

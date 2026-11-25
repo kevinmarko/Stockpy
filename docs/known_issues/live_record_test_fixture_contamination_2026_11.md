@@ -25,19 +25,19 @@ Nothing was deleted or repaired; cleanup is a separate, explicit step.
 | 5 | `ts` before `--lifetime-start` (2026-06-01) or in the future | high |
 | 5 | reason ends `of $1,000 equity)` (the unit-test equity fixture) | medium |
 | 5 | unparseable `ts` | low |
-| 6 snapshots | one macro value identical across >= 5 consecutive snapshot dates while `macro_history` moved for the mapped series (`vix`/VIXCLS, `yield_curve`/T10Y2Y, `sahm_rule`/SAHMREALTIME, `high_yield_oas`/BAMLH0A0HYM2) | high |
+| 6 snapshots | one macro value identical across >= 5 consecutive snapshot dates while the `macro_history` value *known on each of those dates* (publication lag applied: 1 day for the daily series, 35 days for monthly SAHMREALTIME) changed; a monthly series must also be flat across >= 31 days (one release cycle), shorter runs are reported as `runs_shorter_than_release_cycle`, not flagged. Mapped series (`vix`/VIXCLS, `yield_curve`/T10Y2Y, `sahm_rule`/SAHMREALTIME, `high_yield_oas`/BAMLH0A0HYM2) | high |
 | 6 | `market_regime == 'UNKNOWN'` | medium |
 | 7 DB | `lower(source) = 'test'` in any table with a `source` column | high |
-| 8 forecasts | median rows per (symbol, model, horizon, ET day of `forecast_ts`) > 2 in a month | high |
+| 8 forecasts | median rows per (symbol, model, horizon, ET day of `forecast_ts`) > 2 in a month; p95 and max rows per key are printed per month and overall, because a median can hide heavy duplication on a minority of keys | high |
 
 A line that matches several section-5 rules counts once in `suspect_lines`. These are informational
 only and never counted as suspect: on-the-hour risk-gate timestamps (real hourly cycles produce them),
 exact 00:00:00/12:00:00 timestamps in other tables, a frozen run where FRED was also flat, and a
 frozen run with under two FRED points (unverifiable).
 
-Each section reports an **earliest clean date**: the day after the latest suspect timestamp that is
+Each section reports a **no-flag-after date** (JSON keys `no_flag_after_date` / `no_flag_after_month`; the old `earliest_clean_*` keys carry the same value): the day after the latest suspect timestamp that is
 inside the platform's lifetime. A fixture line stamped 2024 says nothing about when it was written,
-so it cannot move that date; the report also gives the latest suspect line's position in the file.
+so it cannot move that date; the report also gives the latest suspect line's position in the file. It means "nothing flagged from here on", not "proven clean": for section 6 a run needs `--frozen-min-run` snapshot dates, so the last min_run-1 dates cannot be judged (`unjudgeable_from`, `unjudgeable_tail_dates`), and section 8's median rule can miss a minority of heavily duplicated keys (see p95/max).
 
 ## How to use
 

@@ -3,7 +3,12 @@ import numpy as np
 import pytest
 
 from sizing.kelly import bootstrap_kelly_confidence
-from validation.cluster_bootstrap import SMALL_G, cluster_bootstrap_stats
+from validation.cluster_bootstrap import (
+    EFFECTIVE_N_CAVEAT,
+    SMALL_G,
+    cluster_bootstrap_stats,
+    design_effect_anova,
+)
 
 B = 2_000
 
@@ -29,8 +34,9 @@ def _unclustered(n_sessions=8, per=6, seed=0):
 
 
 def test_clustered_trades_have_design_effect_well_above_one():
-    s = cluster_bootstrap_stats(*_clustered(), n_bootstraps=B)
+    s = cluster_bootstrap_stats(*_clustered(n_sessions=12), n_bootstraps=B)
     assert s["design_effect"] > 3.0
+    assert s["design_effect_ci"]["low"] <= s["design_effect"] <= s["design_effect_ci"]["high"]
     assert s["effective_n"] < s["n_trades"] / 3.0
     ci_iid, ci_cl = s["mean_ci_iid"], s["mean_ci_cluster"]
     assert (ci_cl["high"] - ci_cl["low"]) > (ci_iid["high"] - ci_iid["low"])
@@ -126,3 +132,81 @@ def test_session_shares():
     assert s["max_cluster_share"] == pytest.approx(0.5)
     assert s["top3_cluster_share"] == pytest.approx(0.9)
     assert s["trades_per_cluster"] == {"a": 5, "b": 2, "c": 2, "d": 1}
+
+
+# ---------------------------------------------------------------------------
+# Design effect / effective n (analytic ANOVA estimator, review finding 3)
+# ---------------------------------------------------------------------------
+
+def test_fewer_than_small_g_sessions_gives_no_design_effect_but_keeps_the_cluster_ci():
+    s = cluster_bootstrap_stats(*_clustered(n_sessions=SMALL_G - 1), n_bootstraps=B)
+    for key in ("design_effect", "design_effect_ci", "effective_n", "effective_n_ci", "icc", "icc_ci"):
+        assert s[key] is None, key
+    assert "too few sessions to estimate" in s["reasons"]["design_effect"]
+    assert s["mean_ci_cluster"] is not None  # the session-resampled interval stays
+    assert s["effective_n_caveat"] == EFFECTIVE_N_CAVEAT
+
+
+def test_caveat_is_always_reported():
+    for rets, labs in (_clustered(n_sessions=1), _clustered(n_sessions=5), _unclustered(n_sessions=20)):
+        s = cluster_bootstrap_stats(rets, labs, n_bootstraps=200)
+        assert "upper bound" in s["effective_n_caveat"]
+        assert "entry session" in s["effective_n_caveat"]
+    assert cluster_bootstrap_stats([], [], n_bootstraps=200)["effective_n_caveat"] == EFFECTIVE_N_CAVEAT
+
+
+def test_effective_n_never_exceeds_n_and_is_none_under_small_g_seeded():
+    """iid returns randomly split into sessions: the old bootstrap-variance ratio
+    put n/deff above n in most such runs. Now it is capped, and None below SMALL_G."""
+    rng = np.random.default_rng(20261125)
+    seen_capped = 0
+    for _ in range(200):
+        n = int(rng.integers(20, 60))
+        g = int(rng.integers(2, 25))
+        labs = np.sort(rng.integers(0, g, n))
+        rets = rng.normal(0.0, 0.05, n)
+        de = design_effect_anova(rets, list(labs))
+        n_clusters = len(np.unique(labs))
+        if de["effective_n"] is not None:
+            assert de["effective_n"] <= n + 1e-9
+            assert de["effective_n_ci"]["low"] <= de["effective_n_ci"]["high"] <= n + 1e-9
+            seen_capped += de["design_effect"] < 1.0
+        if n_clusters < SMALL_G:
+            s = cluster_bootstrap_stats(rets, list(labs), n_bootstraps=50)
+            assert s["effective_n"] is None and s["design_effect"] is None
+    assert seen_capped > 0  # the cap was actually exercised
+
+
+def test_design_effect_interval_covers_the_truth_near_nominal():
+    """Normal returns with a known ICC: the F-based 95% interval covers the true
+    design effect 1 + (m~ - 1) * rho close to 95% of the time (seeded)."""
+    rng = np.random.default_rng(7)
+    hits, reps = 0, 300
+    for i in range(reps):
+        rho = 0.0 if i % 2 else 0.3
+        g = 15
+        labs = np.sort(np.concatenate([np.arange(g), rng.integers(0, g, 18)]))
+        x = rng.normal(0, np.sqrt(rho), g)[labs] + rng.normal(0, np.sqrt(1 - rho), len(labs))
+        de = design_effect_anova(x, list(labs))
+        true = 1 + (de["mean_cluster_size_weighted"] - 1) * rho
+        hits += de["design_effect_ci"]["low"] <= true <= de["design_effect_ci"]["high"]
+    assert 0.88 <= hits / reps <= 0.99
+
+
+def test_design_effect_below_one_caps_effective_n_with_a_note():
+    # Sessions with identical means but spread inside: ICC < 0 -> deff < 1.
+    labs = [g for g in range(12) for _ in range(3)]
+    rets = [v for _ in range(12) for v in (-0.05, 0.0, 0.05)]
+    s = cluster_bootstrap_stats(rets, labs, n_bootstraps=200)
+    assert s["design_effect"] < 1.0
+    assert s["effective_n"] == pytest.approx(36.0)
+    assert s["effective_n_ci"]["high"] == pytest.approx(36.0)
+    assert any("capped at n" in n for n in s["notes"])
+
+
+def test_degenerate_within_session_variance_is_none_with_reason():
+    labs = [g for g in range(12) for _ in range(2)]
+    rets = [0.01 * g for g in range(12) for _ in range(2)]
+    s = cluster_bootstrap_stats(rets, labs, n_bootstraps=200)
+    assert s["design_effect"] is None and s["effective_n"] is None
+    assert "degenerate" in s["reasons"]["design_effect"]

@@ -570,9 +570,17 @@ def test_independence_clustered_sessions_shrink_effective_n():
     assert ind["n_trades"] == 33 and ind["n_clusters"] == 5
     assert ind["trades_per_cluster"]["2026-10-09"] == 15
     assert ind["top3_cluster_share"] == pytest.approx(31 / 33)
-    assert ind["design_effect"] > 1.5
-    assert ind["effective_n"] < 33 / 1.5
+    # 5 < 10 sessions: no design effect / effective n (noise), but the
+    # session-resampled interval stays and is wider than the trade-resampled one.
+    assert ind["design_effect"] is None and ind["effective_n"] is None
+    assert ind["design_effect_ci"] is None and ind["effective_n_ci"] is None
+    assert "too few sessions to estimate" in ind["reasons"]["design_effect"]
+    ci_iid, ci_cl = ind["mean_ci_iid"], ind["mean_ci_cluster"]
+    assert (ci_cl["high"] - ci_cl["low"]) > (ci_iid["high"] - ci_iid["low"])
     assert any("unreliable" in n for n in ind["notes"])  # 5 < 10 sessions
+    text = "\n".join(ffs.format_independence(ind))
+    assert "Design effect / effective n: n/a [too few sessions to estimate" in text
+    assert "upper bound" in text  # the overlap caveat is always printed
     assert ind["kelly"]["iid"] is not None and ind["kelly"]["cluster"] is not None
     assert ind["cluster_unit"].startswith("entry session")
 
@@ -582,7 +590,12 @@ def test_independence_unclustered_design_effect_near_one():
     ind = ffs.independence_stats(_session_trades(sessions, shock_sd=0.0, noise_sd=0.05),
                                  n_bootstraps=2000)
     assert 0.4 < ind["design_effect"] < 1.8
+    assert ind["effective_n"] <= 60
+    assert ind["design_effect_ci"]["low"] <= ind["design_effect"] <= ind["design_effect_ci"]["high"]
     assert not any("unreliable" in n for n in ind["notes"])
+    text = "\n".join(ffs.format_independence(ind))
+    assert "95% CI" in text and "of 60, an upper bound" in text
+    assert "overlap other sessions' holds" in text
 
 
 def test_independence_one_session_is_none_with_reason():

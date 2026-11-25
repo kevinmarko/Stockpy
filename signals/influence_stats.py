@@ -19,19 +19,30 @@ replay of any stored score.
 
 Statistics (pooled across sessions unless called on one session):
 
-* ``sd``: pooled within-session cross-sectional sd of ``raw`` (sessions where
-  the module has >= 2 symbols; ``sqrt(sum SS / sum df)``).
-* ``influence = |weight| * sd``; ``influence_share`` its share of the total.
-* ``var_share``: ``sum_s cov_s(w*raw, C) / sum_s var_s(C)`` with session-wise
-  demeaning, so the shares sum to 1 (up to float noise) over all modules.
+* ``sd``: pooled within-session cross-sectional sd of ``raw`` over the rows
+  where the module is *present* (sessions where it has >= 2 symbols;
+  ``sqrt(sum SS / sum df)``). Descriptive only.
+* ``sd_filled``: the same pooled sd of ``raw`` with missing filled as 0, over
+  every (session, symbol) pair of the panel -- the series that actually
+  enters the composite. A module that is constant where present but missing
+  elsewhere has ``sd == 0`` and ``sd_filled > 0``: the present/missing split
+  itself ranks names. **``sd_filled`` drives influence.**
+* ``influence = |weight| * sd_filled``; ``influence_share`` its share of the
+  total.
+* ``var_share``: always ``sum_s cov_s(w*raw_filled, C) / sum_s var_s(C)``
+  with session-wise demeaning, on the same zero-filled contribution that
+  builds ``C``, so the shares sum to 1 (up to float noise) over all modules.
 * ``level_shift = weight * mean(raw)`` with missing as 0: a constant shift
   moves how many names clear a buy threshold while ranking nothing.
 * ``missing_pct``: share of (session, symbol) pairs in the panel with no row
   for the module (the store keeps only finite scores, so NaN scores are
   indistinguishable from "not computed" and both show up here).
 
-Honesty: a module with zero within-session variance gets share 0 and reason
-``constant``; no session with >= 2 symbols (or no composite variance) gives
+Honesty: reason ``constant`` only when the zero-filled series has ~0
+within-session variance (``sd_filled < 1e-12``; its shares are then exactly
+0); a module constant where present but varying through missingness gets its
+real share and the note ``constant where present: influence comes from
+missingness``. No session with >= 2 pairs (or no composite variance) gives
 NaN and reason ``unmeasurable``. Never a fabricated 0.0.
 """
 from __future__ import annotations
@@ -103,8 +114,10 @@ def influence_table(panel: pd.DataFrame, weights: Mapping[str, float]) -> List[D
     var_measurable = bool(ok.any()) and denom > DEGENERATE_STD
 
     sd_by_mod = {m: _pooled_sd(wide[m]) for m in modules}
-    infl = {m: (abs(w[m]) * sd_by_mod[m]
-                if not (math.isnan(w[m]) or math.isnan(sd_by_mod[m])) else _nan())
+    # The composite sees the zero-filled series, so that is what ranks names.
+    sdf_by_mod = {m: _pooled_sd(filled[m]) for m in modules}
+    infl = {m: (abs(w[m]) * sdf_by_mod[m]
+                if not (math.isnan(w[m]) or math.isnan(sdf_by_mod[m])) else _nan())
             for m in modules}
     infl_total = sum(v for v in infl.values() if not math.isnan(v))
 
@@ -114,25 +127,32 @@ def influence_table(panel: pd.DataFrame, weights: Mapping[str, float]) -> List[D
         n_rows = int(len(vals))
         wm = w[m]
         sd = sd_by_mod[m]
+        sdf = sdf_by_mod[m]
         reason: Optional[str] = "no weight" if math.isnan(wm) else None
-        if math.isnan(sd):
+        if math.isnan(sdf):
             reason = "unmeasurable"
-        elif sd < DEGENERATE_STD:
+        elif sdf < DEGENERATE_STD:
             reason = "constant"
-        if math.isnan(sd):
+        if math.isnan(sdf):
             infl_share = var_share = _nan()
-        elif sd < DEGENERATE_STD:
+        elif sdf < DEGENERATE_STD:
+            # The filled contribution is constant within every session, so its
+            # covariance with C is exactly 0: not a placeholder.
             infl_share = 0.0
             var_share = 0.0 if var_measurable else _nan()
         else:
             infl_share = (infl[m] / infl_total) if infl_total > DEGENERATE_STD else _nan()
             var_share = (float((contrib_dm[m] * c_dm).sum()) / denom) if var_measurable else _nan()
         wnum = 0.0 if math.isnan(wm) else wm
-        note = None
+        notes: List[str] = []
         if n_rows and (vals <= 0).all() and (vals < 0).any():
-            note = "never positive: pure penalty"
+            notes.append("never positive: pure penalty")
         elif n_rows and (vals == 0).all():
-            note = "always exactly 0: inert"
+            notes.append("always exactly 0: inert")
+        if (not math.isnan(sdf) and sdf >= DEGENERATE_STD
+                and (math.isnan(sd) or sd < DEGENERATE_STD)):
+            notes.append("constant where present: influence comes from missingness")
+        note = "; ".join(notes) or None
         rows.append({
             "module": m,
             "weight": None if math.isnan(wm) else wm,
@@ -140,6 +160,7 @@ def influence_table(panel: pd.DataFrame, weights: Mapping[str, float]) -> List[D
             "n_rows": n_rows,
             "n_sessions": int(vals.index.get_level_values(0).nunique()) if n_rows else 0,
             "sd": sd,
+            "sd_filled": sdf,
             "influence": infl[m],
             "influence_share": infl_share,
             "var_share": var_share,

@@ -30,18 +30,23 @@ Per model, on the matched pairs (each model's own pairs if there is no matched s
 
 | column | meaning |
 |---|---|
-| raw n / dates / indep | pairs, distinct origin dates, dates / h (JSON also has the greedy count) |
-| thin n / thin win / thin p | pairs thinned per symbol to origins >= h business days apart; win share (ties count as not winning, as in the existing table); sign test |
-| date p / NW t | sign test and Newey-West t (Bartlett, lag h-1) over per-date means of `|lnE model| - |lnE naive|`; t > 0 means the model is worse |
-| nonov p | the same sign test on dates thinned to h business days apart: the conservative headline |
-| err ratio | model median / naive median |log err| on the same pairs (< 1 beats naive) |
-| direction | realized up fraction, hit rate, always-up and always-down hit rates on the same pairs, `edge = hit - max(up, down)` |
+| raw n / dates / indep | pairs, distinct origin dates, dates / h (JSON also has the greedy count, which is always >= dates / h) |
+| thin n / thin win / ties / thin p | pairs thinned per symbol to origins >= h business days apart; win share = wins / (wins + losses); ties (model error == naive error, e.g. a gated_blend fallback) shown and excluded; sign test |
+| HAR t / HAR p | overlap-robust t-test over ALL per-date means of `|lnE model| - |lnE naive|` (EWC long-run variance, B = dates // 2h, Student t_B); t > 0 means the model is worse; n/a below max(10, 4h) dates |
+| nonov p | sign test on dates thinned to h business days apart: the conservative headline |
+| err ratio | model median / naive median |log err| on the same pairs (< 1 beats naive); n/a below 10 distinct dates; the table sorts on it with n/a rows last |
+| direction | realized up fraction, hit rate, always-up and always-down hit rates on the same pairs, `edge = hit - max(up, down)`, n/a below 10 greedy non-overlapping dates |
+
+The all-dates sign test and iid t are not independent-sample tests (consecutive dates share h-1 days
+of outcome). They stay in JSON only as `by_date.sign_test_p_overlapping` / `t_stat_iid_overlapping`
+and are no longer printed.
 
 It also prints the `gated_blend` fallback share (the `gate_fallback = 1` share and the share whose
 published price equals naive's).
 
-Minimums: `MIN_DATES = 10` for any by-date statistic and for the direction edge,
-`MIN_THINNED_PAIRS = 10` for the thinned win share. Below them the value is NaN with a reason.
+Minimums: `MIN_DATES = 10` for any by-date statistic and the error ratio; `max(10, 4h)` dates for
+the HAR test; 10 greedy non-overlapping dates for the direction edge; `MIN_THINNED_PAIRS = 10` for
+the thinned win share. Below them the value is NaN with a reason.
 
 ## Dedup (item 4)
 
@@ -52,7 +57,29 @@ keeps F1-era rows unique. The ~15 duplicates per day from Jul-Aug 2026 are legac
 they were already counted once. I left this as it was. The report now prints how many rows were read
 and how many were collapsed.
 
-## Example (synthetic tmp DB: 15 symbols x 40 dates, h=10)
+## Statistics review fixes (2026-11-25, same day)
+
+A review found the first version's Newey-West t (Bartlett, lag h-1, normal critical value) badly
+over-rejected on overlapping outcomes. Null simulation (overlapping h-sums of iid noise, reject rate
+at nominal 5%, 2,000-3,000 draws per cell):
+
+| test | h=10, 40 dates | h=10, 120 | h=21, 84 | h=21, 120 |
+|---|---|---|---|---|
+| Bartlett lag h-1, z (old) | 28% | 16% | 27% | 21% |
+| Hansen-Hodrick lag h-1, z | 26% | 12% | 27% | 19% |
+| Bartlett lag 2(h-1), z | 32% | 16% | 33% | 24% |
+| EWC, B = dates // 2h, t_B (new) | 7% | 5% | 6% | 6% |
+
+Neither suggested kernel fix gets near 5% at these sample sizes, so the report now uses the
+equal-weighted cosine estimator (Mueller 2007; Lazarus, Lewis, Stock & Watson 2018), which only
+uses frequencies below the overlap and has a known t_B reference distribution. It needs 4h dates.
+At h=10 the live ledger's ~32 origin dates are below that, so the HAR test prints n/a there: the
+honest answer with about 3 independent windows. Other fixes: the thinned win share excludes ties;
+the direction edge is gated on non-overlapping dates; the error ratio needs 10 dates and n/a rows
+sort last; the "greedy is smaller when dates are clumped" docstring was backwards (greedy >= dates / h).
+`tests/test_forecast_skill_honest_n.py::TestHarTest` pins the null size (seeded, 600 draws).
+
+## Example (synthetic tmp DB: 15 symbols x 40 dates, h=10; first version, before the review fixes)
 
 ```
   HONEST N on MATCHED pairs, h=10 ...
@@ -76,11 +103,10 @@ ledger has about 3 independent 10-day windows.
   so Prophet still moves the live 30-day blend. Settings were not touched; this is noted in
   `docs/architecture/signal-engines.md`.
 - Business days approximate NYSE sessions, so thinning around holidays is about one day too
-  permissive. The Newey-West lag counts date-index steps, so it under-corrects when dates have gaps.
-  The non-overlapping-dates test does not depend on that lag.
+  permissive. The HAR test orders dates by index, so gaps only shorten the dependence (conservative).
 
 ## Verification
 
-`tests/test_forecast_skill_honest_n.py` (new, 20 tests), plus `test_forecast_rebuild_f1.py`,
+`tests/test_forecast_skill_honest_n.py` (new; 30 tests after the review fixes), plus `test_forecast_rebuild_f1.py`,
 `test_forecast_rebuild_f3.py`, `test_forecast_skill_uplift.py`, `test_pilots_forecast_skill.py` and
 `test_forecast_tracker.py`: all pass.

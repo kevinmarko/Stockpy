@@ -26,17 +26,55 @@ So this module reports, beside the raw ``n``:
   same convention as ``count_non_overlapping_outcomes`` and the tracker's
   due date). Removes (1) but NOT (2): thinned pairs of different symbols on
   the same day stay correlated. Win share and the sign test are recomputed
-  on the thinned set.
+  on the thinned set: ``win_share = wins / (wins + losses)`` with ties
+  (model error == naive error, e.g. ``gated_blend`` falling back to naive)
+  reported separately and left out of both the share and the sign test.
 * **by-date blocks**: per origin date, the mean over symbols of
-  ``d = |ln(model/actual)| - |ln(naive/actual)|`` (negative = model better).
-  The sign test and t-statistics run over DATES, which removes (2). Over all
-  dates (1) is still present, so the iid t-stat is overstated; a Newey-West
-  t-stat (Bartlett kernel, lag ``h - 1`` in date-index order) and a
-  non-overlapping-dates version (dates thinned to ``h`` business days apart)
-  are given too. The non-overlapping-dates test is the conservative headline.
+  ``d = |ln(model/actual)| - |ln(naive/actual)|`` (negative = model better),
+  which removes (2). Over ALL dates (1) is still present: consecutive dates
+  share h-1 days of outcome, so a plain sign test or iid t over all dates is
+  NOT an independent-sample test. Those two are kept in JSON only under
+  explicit names (``sign_test_p_overlapping``, ``t_stat_iid_overlapping``)
+  and are never shown as a p-value column. The all-dates inference is the
+  **HAR t-test** (``hac_t`` / ``hac_p``, see below). The non-overlapping-dates
+  version (dates thinned to ``h`` business days apart, a plain sign test on
+  genuinely non-overlapping outcomes) is the conservative headline.
 * **independent windows** ~= distinct origin dates / h (``approx``) and the
-  greedy count of non-overlapping date windows (``greedy``; smaller when
-  dates are clumped).
+  greedy count of non-overlapping date windows (``greedy``). The greedy
+  count is always >= dates / h (each kept h-day window covers at most h
+  distinct dates and the kept windows cover every date) and larger when the
+  dates are spread out, so ``approx`` is the conservative of the two.
+
+HAR t-test over all dates (overlap-robust)
+------------------------------------------
+Under the null the per-date series is (at least) MA(h-1). A seeded null
+simulation (overlapping h-sums of iid noise; reject rate at nominal 5%)
+showed that the usual kernel estimators over-reject badly at the sample
+sizes this report sees:
+
+====================  ========  ========  =========  ==========
+estimator              h=10,40   h=10,120  h=21,84    h=21,120
+====================  ========  ========  =========  ==========
+Bartlett lag h-1, z      27%       17%       28%        22%
+Hansen-Hodrick h-1, z    26%       12%       27%        19%
+Bartlett lag 2(h-1), z   32%       16%       33%        24%
+EWC, B = n // (2h), t_B   7%        5%        6%         6%
+====================  ========  ========  =========  ==========
+
+(2,000-3,000 draws per cell, 2026-11-25; the EWC row is this module's
+``har_t_test``, slightly liberal at the 4h minimum and near nominal above.)
+
+So the long-run variance uses the equal-weighted cosine (EWC) estimator
+(Mueller 2007; Lazarus, Lewis, Stock & Watson 2018):
+``Omega = (1/B) sum_{j=1..B} (sqrt(2/n) sum_t cos(pi j (t - 1/2) / n) e_t)^2``
+with ``B = n_dates // (2h)`` cosine terms, and the t-stat is referred to a
+Student t with ``B`` degrees of freedom (exact under fixed-B asymptotics).
+Only frequencies well below 1/h enter, so the MA(h-1) overlap is absorbed.
+It needs ``n_dates >= 4h`` (so ``B >= 2``) and ``>= MIN_DATES``; below that
+``hac_t``/``hac_p`` are NaN with a reason. The price is power: with B = 2
+the 5% critical value is 4.30, which is the honest cost of ~4 independent
+windows. Gaps in the date index shorten the dependence in index steps, so
+gaps make the test conservative, not liberal.
 
 Direction baseline
 ------------------
@@ -48,23 +86,26 @@ When 65% of windows went down, always-down hits 65% and a model must beat
 that, not 50%. ``direction_edge = hit_rate - max(always_up, always_down)``.
 The realized up-fraction is also given over all scored pairs with a non-zero
 move. Direction hits are correlated across symbols on a day too, so the edge
-is NaN (with a reason) below ``MIN_DATES`` distinct dates.
+is NaN (with a reason) unless the direction pairs span at least
+``MIN_DATES`` greedy NON-OVERLAPPING origin dates (independent windows), not
+merely ``MIN_DATES`` distinct (overlapping) dates.
 
 Error ratio
 -----------
 ``error_ratio = median |ln(model/actual)| / median |ln(naive/actual)|`` on the
-same pairs (< 1 beats naive). NaN when naive's median is below 1e-12
-(degenerate-std guard).
+same pairs (< 1 beats naive). NaN with a reason when naive's median is
+below 1e-12 (degenerate-std guard) or the pairs span fewer than
+``MIN_DATES`` distinct origin dates (a point estimate with no interval on a
+handful of dates must not top a table sorted by it).
 
 Assumptions (documented, conservative)
 --------------------------------------
 * Business days (``pd.offsets.BDay``) approximate NYSE sessions; holidays
   make a ``BDay(h)`` window slightly shorter than h sessions, so thinning
   is, if anything, slightly too permissive by a day around holidays.
-* The Newey-West lag counts DATE-INDEX steps, not calendar sessions: dates
-  with no forecasts are skipped, so the effective lag in sessions is >= h-1.
-  Under gaps this under-corrects; the non-overlapping-dates test does not
-  depend on it.
+* The HAR test orders dates by DATE INDEX, not calendar sessions: dates
+  with no forecasts are skipped, which only shortens the dependence per
+  index step (conservative).
 * Duplicates: the input frame must already be one row per (symbol, model,
   horizon, US/Eastern day) -- ``ForecastTracker.completed_rows_frame``
   collapses with ``_latest_row_per_day`` (last row by ``forecast_ts`` wins),
@@ -75,9 +116,11 @@ Assumptions (documented, conservative)
 Minimums
 --------
 ``MIN_DATES = 10`` distinct dates for any by-date statistic (sign test with
-< 10 observations cannot reach p < 0.002 and its t-stat is unstable);
-``MIN_THINNED_PAIRS = 10`` for the thinned win share / sign test. Below a
-minimum the value is NaN and ``*_reason`` says why (CONSTRAINT #4).
+< 10 observations cannot reach p < 0.002 and its t-stat is unstable) and for
+the error ratio; additionally ``n_dates >= HAC_MIN_DATES_PER_H * h`` (4h) for
+the HAR t-test; ``MIN_DATES`` greedy non-overlapping dates for the direction
+edge; ``MIN_THINNED_PAIRS = 10`` for the thinned win share / sign test. Below
+a minimum the value is NaN and ``*_reason`` says why (CONSTRAINT #4).
 """
 from __future__ import annotations
 
@@ -99,6 +142,10 @@ from forecasting.forecast_tracker import (
 
 MIN_DATES = 10
 MIN_THINNED_PAIRS = 10
+# HAR t-test needs n_dates >= 4h so the EWC estimator has B = n // (2h) >= 2
+# cosine terms (t with 2 dof); below that it has too few low frequencies
+# that are free of the MA(h-1) overlap. See the module docstring table.
+HAC_MIN_DATES_PER_H = 4
 _DEGENERATE = 1e-12
 _NAN = float("nan")
 # Relative tolerance for "gated_blend published exactly the naive price".
@@ -178,7 +225,11 @@ def _t_iid(x: Sequence[float]) -> float:
 
 def _t_newey_west(x: Sequence[float], lag: int) -> float:
     """t-stat of the mean with a Bartlett-kernel Newey-West variance,
-    ``lag`` steps in the given order. NaN when degenerate."""
+    ``lag`` steps in the given order. NaN when degenerate.
+
+    Kept for reference only: it over-rejects badly on overlapping h-day
+    outcomes at these sample sizes (module docstring table) and is NOT used
+    for any reported p-value. Use :func:`har_t_test`."""
     n = len(x)
     if n < 2:
         return _NAN
@@ -192,6 +243,44 @@ def _t_newey_west(x: Sequence[float], lag: int) -> float:
     if not math.isfinite(var) or var < _DEGENERATE:
         return _NAN
     return mu / math.sqrt(var / n)
+
+
+def har_t_test(x: Sequence[float], horizon_days: int) -> Dict[str, object]:
+    """Overlap-robust t-test of ``mean(x) == 0`` for a series whose
+    consecutive values share ``h - 1`` days of outcome (MA(h-1) under the
+    null): equal-weighted cosine (EWC) long-run variance with
+    ``B = n // (2h)`` terms, t referred to Student t with ``B`` dof.
+
+    Returns ``{"t", "p", "dof", "method", "reason"}``; ``t``/``p`` are NaN
+    with a reason when ``n < max(MIN_DATES, 4h)`` or the variance is
+    degenerate. Never raises."""
+    h = max(1, int(horizon_days))
+    vals = np.asarray([float(v) for v in x], dtype=float)
+    n = int(vals.size)
+    out: Dict[str, object] = {"t": _NAN, "p": _NAN, "dof": None,
+                              "method": "EWC (equal-weighted cosine), t_B", "reason": None}
+    need = max(MIN_DATES, HAC_MIN_DATES_PER_H * h)
+    if n < need or not np.isfinite(vals).all():
+        out["reason"] = (f"only {n} dates (< {need} = max({MIN_DATES}, {HAC_MIN_DATES_PER_H}h)); "
+                         "too few for an overlap-robust test")
+        return out
+    b = n // (2 * h)
+    e = vals - vals.mean()
+    t_idx = np.arange(1, n + 1, dtype=float)
+    j = np.arange(1, b + 1, dtype=float)[:, None]
+    proj = math.sqrt(2.0 / n) * (np.cos(np.pi * j * (t_idx[None, :] - 0.5) / n) @ e)
+    omega = float(np.mean(proj ** 2))
+    if not math.isfinite(omega) or omega < _DEGENERATE:
+        out["reason"] = "degenerate long-run variance (~0)"
+        return out
+    t = float(vals.mean() / math.sqrt(omega / n))
+    out["t"], out["dof"] = t, int(b)
+    try:
+        from scipy.stats import t as student_t
+        out["p"] = float(2.0 * student_t.sf(abs(t), b))
+    except Exception as exc:  # pragma: no cover - scipy is a hard dependency
+        out["reason"] = f"p-value unavailable: {type(exc).__name__}"
+    return out
 
 
 def _date_block(series: pd.Series, horizon_days: int, label: str) -> Dict[str, object]:
@@ -232,8 +321,14 @@ def honest_model_stats(pm: pd.DataFrame, horizon_days: int) -> Dict[str, object]
     med_n = float(pm["en"].median())
     out["median_abs_log_error"] = med_m
     out["naive_median_abs_log_error"] = med_n
-    out["error_ratio"] = med_m / med_n if med_n >= _DEGENERATE else _NAN
-    out["error_ratio_reason"] = None if med_n >= _DEGENERATE else "naive median error ~0"
+    out["error_ratio"] = _NAN
+    if len(dates) < MIN_DATES:
+        out["error_ratio_reason"] = f"only {len(dates)} distinct dates (< {MIN_DATES})"
+    elif not med_n >= _DEGENERATE:
+        out["error_ratio_reason"] = "naive median error ~0"
+    else:
+        out["error_ratio"] = med_m / med_n
+        out["error_ratio_reason"] = None
 
     # --- thinned (non-overlapping per symbol) -----------------------------
     th = _thin_pairs(pm, h)
@@ -247,8 +342,12 @@ def honest_model_stats(pm: pd.DataFrame, horizon_days: int) -> Dict[str, object]
     }
     if nt < MIN_THINNED_PAIRS:
         thin["reason"] = f"only {nt} non-overlapping pairs (< {MIN_THINNED_PAIRS})"
+    elif wins + losses == 0:
+        thin["reason"] = f"all {nt} non-overlapping pairs are ties (model error == naive error)"
     else:
-        thin["win_share"] = wins / nt
+        # Ties (model == naive, e.g. gated_blend fallback) are neither a win
+        # nor a loss: excluded here and from the sign test, shown as "ties".
+        thin["win_share"] = wins / (wins + losses)
         p = _binomial_two_sided_p(wins, wins + losses)
         thin["sign_test_p"] = p if p is not None else _NAN
     out["thinned"] = thin
@@ -256,10 +355,17 @@ def honest_model_stats(pm: pd.DataFrame, horizon_days: int) -> Dict[str, object]
     # --- by-date blocks -------------------------------------------------
     per_date = pm.groupby("day", sort=True)["d"].mean()
     all_dates = _date_block(per_date, h, "all dates")
-    all_dates["t_stat_newey_west"] = _NAN
-    all_dates["newey_west_lag"] = h - 1
-    if all_dates["reason"] is None:
-        all_dates["t_stat_newey_west"] = _t_newey_west(list(per_date.to_numpy()), h - 1)
+    # Over ALL dates consecutive values overlap (h-1 shared days), so the
+    # plain sign test / iid t are not independent-sample tests: renamed so
+    # nothing reads them as one. The HAR test is the all-dates inference.
+    all_dates["sign_test_p_overlapping"] = all_dates.pop("sign_test_p")
+    all_dates["t_stat_iid_overlapping"] = all_dates.pop("t_stat")
+    har = har_t_test(list(per_date.to_numpy()), h)
+    all_dates["hac_t"] = har["t"]
+    all_dates["hac_p"] = har["p"]
+    all_dates["hac_dof"] = har["dof"]
+    all_dates["hac_method"] = har["method"]
+    all_dates["hac_reason"] = har["reason"]
     out["by_date"] = all_dates
     kept = {d.strftime("%Y-%m-%d") for d in greedy_non_overlapping_days(per_date.index, h)}
     out["by_date_non_overlapping"] = _date_block(
@@ -278,18 +384,26 @@ def honest_model_stats(pm: pd.DataFrame, horizon_days: int) -> Dict[str, object]
     dn = int(dmask.sum())
     direction["n"] = dn
     direction["n_dates"] = int(pm.loc[dmask, "day"].nunique()) if dn else 0
+    direction["n_dates_non_overlapping"] = (
+        count_non_overlapping_outcomes(sorted(set(pm.loc[dmask, "day"])), h) if dn else 0
+    )
     if dn:
         hit = float((sf[dmask] == sa[dmask]).mean())
         up = float((sa[dmask] > 0).mean())
         direction.update({
             "hit_rate": hit, "always_up_hit_rate": up, "always_down_hit_rate": 1.0 - up,
         })
-        if direction["n_dates"] >= MIN_DATES:
+        # Gate on independent windows: overlapping daily origins of an h-day
+        # forecast are near-copies of one direction outcome.
+        if direction["n_dates_non_overlapping"] >= MIN_DATES:
             direction["edge_vs_best_constant"] = hit - max(up, 1.0 - up)
             direction["reason"] = None
         else:
             direction["edge_vs_best_constant"] = _NAN
-            direction["reason"] = f"only {direction['n_dates']} distinct dates (< {MIN_DATES})"
+            direction["reason"] = (
+                f"only {direction['n_dates_non_overlapping']} non-overlapping dates "
+                f"({direction['n_dates']} distinct) (< {MIN_DATES})"
+            )
     else:
         direction.update({
             "hit_rate": _NAN, "always_up_hit_rate": _NAN, "always_down_hit_rate": _NAN,
@@ -352,6 +466,7 @@ def honest_n_report(
     h = int(horizon_days)
     res: Dict[str, object] = {
         "horizon_days": h, "min_dates": MIN_DATES, "min_thinned_pairs": MIN_THINNED_PAIRS,
+        "hac_min_dates": max(MIN_DATES, HAC_MIN_DATES_PER_H * h),
         "own": {}, "matched": {}, "thinned_table": {},
         "gated_blend_fallback": gated_fallback_stats(df), "reason": None,
     }

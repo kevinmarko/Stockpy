@@ -18,7 +18,10 @@ from datetime import datetime, timedelta, timezone
 import pandas as pd
 import pytest
 
+import numpy as np
+
 from forecasting.forecast_skill_honest_n import (
+    HAC_MIN_DATES_PER_H,
     MIN_DATES,
     MIN_THINNED_PAIRS,
     _t_iid,
@@ -26,6 +29,7 @@ from forecasting.forecast_skill_honest_n import (
     build_pairs_frame,
     gated_fallback_stats,
     greedy_non_overlapping_days,
+    har_t_test,
     honest_model_stats,
     honest_n_report,
 )
@@ -93,6 +97,28 @@ class TestThinning:
         assert th["sign_test_p"] < 0.001  # 24 wins of 24 -- still correlated by date (see by_date)
 
 
+    def test_win_share_excludes_ties_and_reports_them(self):
+        rows = []
+        days = _bdays(1)
+        syms = [f"S{i:02d}" for i in range(16)]
+        for i, sym in enumerate(syms):
+            # 4 wins, 4 losses, 8 ties (model == naive, like gated_blend fallback)
+            price = 101.0 if i < 4 else (98.0 if i < 8 else 100.0)
+            rows += _pair_rows(sym, days[0], price, 102.0)
+        th = honest_model_stats(build_pairs_frame(_frame(rows)), 10)["thinned"]
+        assert (th["wins"], th["losses"], th["ties"]) == (4, 4, 8)
+        assert th["win_share"] == pytest.approx(0.5)  # not 4/16 = 25%
+        assert th["sign_test_p"] == pytest.approx(1.0)
+
+    def test_all_ties_is_nan_with_reason(self):
+        rows = []
+        for i in range(MIN_THINNED_PAIRS + 2):
+            rows += _pair_rows(f"S{i:02d}", "2026-06-01", 100.0, 102.0)
+        th = honest_model_stats(build_pairs_frame(_frame(rows)), 10)["thinned"]
+        assert th["ties"] == MIN_THINNED_PAIRS + 2
+        assert math.isnan(th["win_share"]) and "ties" in th["reason"]
+
+
 # ---------------------------------------------------------------------------
 # Block-by-date
 # ---------------------------------------------------------------------------
@@ -117,8 +143,13 @@ class TestByDate:
         bd = stats["by_date"]
         assert bd["n_dates"] == 15
         assert (bd["model_better_dates"], bd["model_worse_dates"]) == (9, 6)
-        # 9 of 15 dates is nowhere near significant ...
-        assert bd["sign_test_p"] > 0.5
+        # 9 of 15 dates is nowhere near significant even before the overlap
+        # correction (and the all-dates sign test is only exposed under an
+        # explicit "overlapping" name: consecutive dates share h-1 days) ...
+        assert "sign_test_p" not in bd
+        assert bd["sign_test_p_overlapping"] > 0.5
+        # 15 dates < 4h = 40: no overlap-robust test, an honest reason instead
+        assert math.isnan(bd["hac_t"]) and math.isnan(bd["hac_p"]) and "40" in bd["hac_reason"]
         # ... while the per-pair count (180 of 300) would look decisive.
         from forecasting.forecast_tracker import _binomial_two_sided_p
         assert _binomial_two_sided_p(180, 300) < 0.001
@@ -132,9 +163,9 @@ class TestByDate:
         for day in _bdays(MIN_DATES - 1):
             rows += _pair_rows("AAPL", day, 101.0, 102.0)
         bd = honest_model_stats(build_pairs_frame(_frame(rows)), 1)["by_date"]
-        assert math.isnan(bd["t_stat"]) and math.isnan(bd["sign_test_p"])
-        assert math.isnan(bd["t_stat_newey_west"])
-        assert bd["reason"]
+        assert math.isnan(bd["t_stat_iid_overlapping"]) and math.isnan(bd["sign_test_p_overlapping"])
+        assert math.isnan(bd["hac_t"]) and math.isnan(bd["hac_p"])
+        assert bd["reason"] and bd["hac_reason"]
 
     def test_newey_west_shrinks_t_on_autocorrelated_series(self):
         # smooth, persistent series with a positive mean
@@ -147,6 +178,76 @@ class TestByDate:
     def test_degenerate_series_is_nan(self):
         assert math.isnan(_t_iid([0.1] * 20))
         assert math.isnan(_t_newey_west([0.1] * 20, 3))
+        r = har_t_test([0.1] * 40, 5)
+        assert math.isnan(r["t"]) and math.isnan(r["p"]) and r["reason"]
+
+
+class TestHarTest:
+    def test_needs_4h_dates(self):
+        h = 5
+        x = list(np.random.default_rng(0).standard_normal(HAC_MIN_DATES_PER_H * h - 1))
+        r = har_t_test(x, h)
+        assert math.isnan(r["t"]) and math.isnan(r["p"]) and str(HAC_MIN_DATES_PER_H * h) in r["reason"]
+        r = har_t_test(x + [0.3], h)
+        assert r["reason"] is None and r["dof"] == 2
+        assert math.isfinite(r["t"]) and 0.0 <= r["p"] <= 1.0
+
+    def test_min_dates_floor_applies_for_short_horizons(self):
+        r = har_t_test([0.1, -0.2, 0.3, 0.05, -0.1], 1)  # 5 < MIN_DATES even though >= 4h
+        assert math.isnan(r["p"]) and str(MIN_DATES) in r["reason"]
+
+    def test_detects_a_large_mean(self):
+        rng = np.random.default_rng(3)
+        h, n = 5, 60
+        e = rng.standard_normal(n + h - 1)
+        x = np.convolve(e, np.ones(h), "valid")[:n] / h + 2.0
+        r = har_t_test(list(x), h)
+        assert r["t"] > 0 and r["p"] < 0.01
+
+    def test_null_size_near_nominal_on_overlapping_outcomes(self):
+        # Overlapping h-sums of iid noise (MA(h-1)), the structure daily
+        # origins of an h-day forecast have under "no skill". Seeded.
+        rng = np.random.default_rng(20261125)
+        reps = 600
+        for h, n in ((5, 20), (10, 40)):
+            har_rej = nw_rej = 0
+            for _ in range(reps):
+                e = rng.standard_normal(n + h - 1)
+                x = list(np.convolve(e, np.ones(h), "valid")[:n])
+                har_rej += har_t_test(x, h)["p"] < 0.05
+                nw_rej += abs(_t_newey_west(x, h - 1)) > 1.96
+            har_rate, nw_rate = har_rej / reps, nw_rej / reps
+            # 600 draws: binomial sd at 5% is ~0.9pp; band allows small-sample slack
+            assert 0.02 <= har_rate <= 0.09, (h, n, har_rate)
+            # the estimator it replaced over-rejects several-fold
+            assert nw_rate > 0.15, (h, n, nw_rate)
+
+    def test_by_date_block_reports_har_when_enough_dates(self):
+        rows = []
+        rng = np.random.default_rng(7)
+        for day in _bdays(45):
+            rows += _pair_rows("AAPL", day, float(100.0 + rng.normal(0, 2)), 102.0)
+        bd = honest_model_stats(build_pairs_frame(_frame(rows)), 10)["by_date"]
+        assert bd["hac_reason"] is None and bd["hac_dof"] == 2
+        assert math.isfinite(bd["hac_t"]) and 0.0 <= bd["hac_p"] <= 1.0
+        assert bd["hac_method"].startswith("EWC")
+
+
+class TestReportTableOrder:
+    def test_tiny_n_rows_do_not_top_the_sort(self):
+        from scripts import forecast_skill_report as fsr
+
+        rows = []
+        for day in _bdays(MIN_DATES + 2):
+            rows += _pair_rows("AAPL", day, 101.0, 102.0, model="big")
+        for day in _bdays(2):
+            rows += _pair_rows("AAPL", day, 101.99, 102.0, model="tiny")
+        rep = honest_n_report(_frame(rows), 1)
+        assert math.isnan(rep["own"]["tiny"]["error_ratio"])
+        text = "\n".join(fsr._honest_lines({"horizon_days": 1, "honest": rep}))
+        table = [ln.split()[0] for ln in text.splitlines() if ln.strip().startswith(("big", "tiny"))]
+        assert table[0] == "big" and table[1] == "tiny"
+        assert "HAR p" in text and "ties" in text and "date p" not in text
 
 
 # ---------------------------------------------------------------------------
@@ -167,6 +268,21 @@ class TestDirectionBaseline:
         assert d["always_up_hit_rate"] == pytest.approx(0.35)
         assert d["always_down_hit_rate"] > 0.5
         assert d["edge_vs_best_constant"] == pytest.approx(-0.30)
+
+    def test_edge_gated_on_non_overlapping_dates_not_raw_dates(self):
+        # 15 consecutive daily origins of a 10-day forecast: 15 distinct dates
+        # (>= MIN_DATES) but only 2 independent windows -> no edge.
+        rows = []
+        for day in _bdays(15):
+            rows += _pair_rows("AAPL", day, 103.0, 95.0)
+        d = honest_model_stats(build_pairs_frame(_frame(rows)), 10)["direction"]
+        assert d["n_dates"] == 15 >= MIN_DATES
+        assert d["n_dates_non_overlapping"] == 2
+        assert math.isnan(d["edge_vs_best_constant"]) and "non-overlapping" in d["reason"]
+        # Same pairs at h=1: 15 independent windows -> edge reported.
+        d1 = honest_model_stats(build_pairs_frame(_frame(rows)), 1)["direction"]
+        assert d1["n_dates_non_overlapping"] == 15
+        assert d1["edge_vs_best_constant"] == pytest.approx(-1.0)
 
     def test_edge_is_nan_below_min_dates(self):
         rows = []
@@ -190,7 +306,7 @@ class TestDirectionBaseline:
 class TestErrorRatioAndFallback:
     def test_error_ratio(self):
         rows = []
-        for day in _bdays(5):
+        for day in _bdays(MIN_DATES + 2):
             # naive error ln(102/100); model error ln(102/101)
             rows += _pair_rows("AAPL", day, 101.0, 102.0)
         s = honest_model_stats(build_pairs_frame(_frame(rows)), 1)
@@ -198,9 +314,22 @@ class TestErrorRatioAndFallback:
         assert s["error_ratio"] < 1
 
     def test_error_ratio_nan_when_naive_is_perfect(self):
-        rows = _pair_rows("AAPL", "2026-06-01", 101.0, 100.0)
+        rows = []
+        for day in _bdays(MIN_DATES + 2):
+            rows += _pair_rows("AAPL", day, 101.0, 100.0)
         s = honest_model_stats(build_pairs_frame(_frame(rows)), 1)
-        assert math.isnan(s["error_ratio"]) and s["error_ratio_reason"]
+        assert math.isnan(s["error_ratio"]) and "naive" in s["error_ratio_reason"]
+
+    def test_error_ratio_nan_below_min_dates(self):
+        # A great-looking ratio on a handful of dates is not reported
+        # (it would otherwise top the table, which sorts on it).
+        rows = []
+        for sym in ("AAA", "BBB", "CCC"):
+            for day in _bdays(3):
+                rows += _pair_rows(sym, day, 101.9, 102.0)
+        s = honest_model_stats(build_pairs_frame(_frame(rows)), 1)
+        assert s["median_abs_log_error"] < s["naive_median_abs_log_error"]
+        assert math.isnan(s["error_ratio"]) and str(MIN_DATES) in s["error_ratio_reason"]
 
     def test_sub_dollar_pairs_excluded(self):
         rows = _pair_rows("PENY", "2026-06-01", 0.6, 0.4, naive_price=0.5)

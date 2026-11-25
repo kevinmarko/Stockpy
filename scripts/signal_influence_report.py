@@ -78,14 +78,15 @@ def _f(v: Any, spec: str) -> str:
 
 
 def _table(rows: List[Dict[str, Any]]) -> List[str]:
-    hdr = (f"{'module':<26}{'weight':>7}{'w%':>6}{'sd':>7}{'infl%':>7}{'var%':>7}"
+    hdr = (f"{'module':<26}{'weight':>7}{'w%':>6}{'sd':>7}{'sd0':>7}{'infl%':>7}{'var%':>7}"
            f"{'zero%':>7}{'miss%':>7}{'pos%':>6}{'mean':>8}{'w*mean':>8}  note")
     out = [hdr, "-" * len(hdr)]
     for r in rows:
         note = "; ".join(x for x in (r.get("reason"), r.get("note")) if x)
         out.append(
             f"{r['module']:<26}{_f(r['weight'], '.1f'):>7}{_f(_pct(r['weight_share']), '.1f'):>6}"
-            f"{_f(r['sd'], '.3f'):>7}{_f(_pct(r['influence_share']), '.1f'):>7}"
+            f"{_f(r['sd'], '.3f'):>7}{_f(r['sd_filled'], '.3f'):>7}"
+            f"{_f(_pct(r['influence_share']), '.1f'):>7}"
             f"{_f(_pct(r['var_share']), '.1f'):>7}{_f(_pct(r['zero_pct']), '.1f'):>7}"
             f"{_f(_pct(r['missing_pct']), '.1f'):>7}{_f(_pct(r['pos_pct']), '.1f'):>6}"
             f"{_f(r['mean'], '.3f'):>8}{_f(r['level_shift'], '.2f'):>8}  {note}"
@@ -100,8 +101,10 @@ def render_text(report: Dict[str, Any]) -> str:
         f"rows={report['n_rows']}  sessions={len(s)} ({s[0] if s else '-'} .. {s[-1] if s else '-'})",
         f"weights: {report['weights_source']}",
         f"composite: {report['composite']}",
-        "w% = nominal weight share; infl% = |w|*sd share; var% = share of composite variance "
-        "(cov decomposition, sums to 100); w*mean = level shift.",
+        "w% = nominal weight share; sd = within-session sd where present; sd0 = same with "
+        "missing as 0 (what the composite sees);",
+        "infl% = |w|*sd0 share; var% = share of composite variance (cov decomposition on the "
+        "zero-filled contribution, sums to 100); w*mean = level shift.",
         "",
     ]
     if not report["modules"]:

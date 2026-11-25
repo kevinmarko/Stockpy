@@ -44,3 +44,15 @@ per-trade diagnostics were built. The engine was not re-implemented.
 break-even math, the lookahead perturbation of the stop level, the gap classes, null-not-zero
 output, the main_pipeline scope and the CLI.
 `docs/settings_field_census.{json,md}` were regenerated because the census counts scanned files.
+
+## Statistics-review follow-up (2026-11-25)
+- MAE headline is post-fill (entry-session close, then later lows; highs for shorts); the whole-day-low
+  version stays as `mae_whole_day_low` / `whole_day_low_*`.
+- Stop uses the recorded entry ATR when present (as `evaluate_atr_stop` prefers), shows both ATRs.
+  A signal-exit trade is not charged for a breach visible only in its exit session or price
+  (`evaluate_atr_stops` skips symbols already closing on a signal). `stop_rule_live` is true on/after the
+  first `stop_atr` exit, else null = "unknown whether stop was active" (no longer "not running").
+- Break-even win rate is `(1 - p0) / (1 + payoff)`; `zero_return_share` is reported.
+- Side: closed rows store the position side (`buy` long / `sell` short), which `_live_row` already read;
+  shorts now use highs for MAE and get no stop (live stop is long-only), with an explicit reason.
+- Tests: 7 new in `tests/test_paper_backtest_reconcile.py` (19 total, passing).

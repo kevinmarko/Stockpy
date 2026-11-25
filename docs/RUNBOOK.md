@@ -1045,19 +1045,27 @@ round trips while the pipeline's conviction positions stay open and never count:
 - **Independent bets** (JSON: `quality.independence`): trades per entry session (the US/Eastern
   date of `entry_ts`), the largest and top-3 session shares, the mean trade return with two 95%
   bootstrap intervals (resampling single trades, and resampling whole entry sessions), the design
-  effect and the effective n, and the bootstrap Kelly 5th percentile under both schemes
-  (`--bootstraps N`, default 10,000, fixed seed 42; `validation/cluster_bootstrap.py`).
+  effect and the effective n with 95% intervals (only from 10 sessions up), and the bootstrap Kelly
+  5th percentile under both schemes (`--bootstraps N`, default 10,000, fixed seed 42;
+  `validation/cluster_bootstrap.py`; about 0.05 s at B=10,000, so `GET /readiness` stays cheap).
 
   *Why count sessions, not trades.* Trades entered in the same session share one market day, one
   regime read and one scoring pass, so when that day goes wrong they go wrong together. Fifteen
   entries on one day are closer to one bet in fifteen pieces than to fifteen bets. Resampling
-  whole sessions keeps that dependence; resampling trades pretends it isn't there. The ratio of the
-  two variances of the mean is the design effect, and `n / design effect` is how many independent
-  trades the sample is worth. Example: 33 closes from 5 sessions with a design effect of ~1.9 are
-  worth about 17 independent trades, so the trade-resampled interval is too narrow and "n ≥ 30"
-  overstates what the record shows. With fewer than 10 sessions the session bootstrap is itself
-  unreliable (its interval tends to be too narrow) and the report says so; with one session there
-  is no session interval (`None` + reason). The Kelly figures here are a diagnostic: production
+  whole sessions keeps that dependence; resampling trades pretends it isn't there, so when the
+  session interval is clearly wider than the trade interval, "n ≥ 30" overstates what the record
+  shows. The design effect (how much clustering inflates the variance of the mean) is
+  `1 + (m̃ − 1) · ICC`, with `m̃ = Σ(trades per session²) / n` and the one-way ANOVA ICC; its 95%
+  interval comes from the F distribution (assumes roughly normal returns), and the effective n is
+  `n / max(design effect, 1)`, never above n. With fewer than 10 sessions the design effect and
+  effective n are `None` ("too few sessions to estimate"): with 5 sessions any number is noise (an
+  earlier version printed a ratio of the two bootstrap variances, which for iid trades put the
+  effective n above n in most simulated runs). The live record, 33 closes from 5 sessions, is in
+  that case; read the two mean intervals instead. With fewer than 10 sessions the session bootstrap
+  is itself unreliable (its interval tends to be too narrow) and the report says so; with one
+  session there is no session interval (`None` + reason). The report always adds that clustering is
+  by entry session only: multi-day holds overlap other sessions' holds and share their later market
+  moves, which this ignores, so the effective n is an upper bound. The Kelly figures here are a diagnostic: production
   sizing is still `sizing/kelly.py::aggregate_kelly_lower_bound` on the transactions ledger, which
   this report never changes.
 
@@ -1085,15 +1093,14 @@ python scripts/paper_backtest_reconcile.py --backtest-trades v3x_trades.json --j
 ```
 
 Per trade it prints entry/exit, gross return, SPY over the same span, sessions held, exit reason, the
-ATR stop level the rules would have set (2.5 x ATR14 from stored bars dated **before** the ET entry
-date, so nothing after entry moves it; `--atr-multiple` overrides) and the gap classes
+ATR stop level the rules would have set (2.5 x the recorded entry ATR when there is one, else ATR14 from stored bars dated **before** the ET entry
+date, so nothing after entry moves it; both ATRs are shown; `--atr-multiple` overrides) and the gap classes
 `stop_not_applied` (not closed by `stop_atr` although a daily close or the exit price breached that
-level; the label says whether the stop was already live then), `missing_in_backtest`,
+level; a signal-exit trade is not charged for a breach visible only in its exit session/price; shorts get no stop; the label says the stop was demonstrably live (on/after the first `stop_atr` exit) or "unknown whether stop was active"), `missing_in_backtest`,
 `missing_in_live`, `exit_timing_later` / `_earlier` and `entry_price_gap` (`--match-sessions`,
 default 3; `--entry-gap`, default 1%). The summary gives win rate, average win/loss, payoff and the
-break-even win rate `1 / (1 + payoff)` for live and backtest, the first exit date of every
-`close_reason` (when each exit rule actually fired live), and live losers' max adverse excursion from
-stored daily lows (`n/a` when bars are missing, never 0). The replay itself cannot run offline (its
+break-even win rate `(1 - p0) / (1 + payoff)` (p0 = zero-return share) for live and backtest, the first exit date of every
+`close_reason` (when each exit rule actually fired live), and live losers' max adverse excursion, post-fill (entry-session close, then later daily lows; highs for shorts) with the whole-day-low version as a second line (`n/a` when bars are missing, never 0). The replay itself cannot run offline (its
 score panel downloads OHLCV) and `refresh_validations` does not persist per-trade lists, so the
 backtest side comes from `--backtest-trades`: a JSON list in `SimResult.trades` shape (e.g.
 `_paper_rules_family(closes)["sims"]["V3X"].trades`). Without it the backtest fields are null and
