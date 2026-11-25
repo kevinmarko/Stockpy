@@ -1810,11 +1810,11 @@ async def _execute_broker_orders(
         # main_pipeline's correlation / heat / position checks. Manual
         # positions stay in, as before; the daily-loss check below still uses
         # the whole account's equity.
-        from execution.module_sleeve_ids import is_paper_sleeve_strategy
+        from execution.module_sleeve_ids import main_pipeline_risk_positions
 
         risk_ctx = RiskContext(
             macro=macro_dto,
-            open_positions=[p for p in open_pos if not is_paper_sleeve_strategy(p.strategy_id)],
+            open_positions=main_pipeline_risk_positions(open_pos),
             account=account,
             current_prices=prices,
             start_of_day_equity=start_of_day_equity,
