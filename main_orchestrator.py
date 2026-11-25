@@ -1864,6 +1864,10 @@ async def _execute_broker_orders(
                     return
             if inline_pacer is not None:
                 await inline_pacer.wait_for_slot()
+            if ext_session is None and getattr(intent, "session", None) is None:
+                # A known regular session: the fill is tagged "regular" in its
+                # entry snapshot / exit context (the broker path is unchanged).
+                intent.session = "regular"
             try:
                 result = await om.submit_order_with_idempotency(
                     intent, timestamp=now, risk_context=risk_ctx

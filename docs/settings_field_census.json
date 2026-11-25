@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "91a3f0212c54ea701a5efaf11a8011854236477e",
+    "git_commit": "66213b631789cd7b62686e0e28b9514543dbe794",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3497,8 +3497,8 @@
       }
     },
     "form_b_getattr_literal": {
-      "total_reads": 423,
-      "distinct_fields": 230,
+      "total_reads": 425,
+      "distinct_fields": 231,
       "counts": {
         "FMP_API_KEY": 15,
         "ADVISORY_ONLY": 9,
@@ -3507,8 +3507,8 @@
         "FMP_NEWS_ENABLED": 7,
         "LLM_COMMENTARY_TIMEOUT_SECONDS": 7,
         "OPENAI_API_KEY": 7,
+        "PIPELINE_STEP_TIMEOUT_SECONDS": 7,
         "FMP_BARS_ADJUSTMENT": 6,
-        "PIPELINE_STEP_TIMEOUT_SECONDS": 6,
         "FMP_MAX_SECONDS_PER_CYCLE": 5,
         "FORECAST_NAIVE_GATE_ENABLED": 5,
         "HMM_BEAR_MIN_SIZE_MULTIPLIER": 5,
@@ -3702,6 +3702,7 @@
         "OPAL_RESEARCH_MODEL": 1,
         "OPAL_RESEARCH_TIMEOUT_SECONDS": 1,
         "ORCHESTRATOR_API_PORT": 1,
+        "PAPER_EXT_LIMIT_BUFFER_BPS": 1,
         "PAPER_OPTION_MARK_CACHE_SECONDS": 1,
         "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY": 1,
         "PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES": 1,
@@ -3883,7 +3884,7 @@
         "os.environ.get()": 2
       }
     },
-    "fields_reached_by_any_form": 444,
+    "fields_reached_by_any_form": 445,
     "fields_only_via_b_or_d": [
       "ADVISORY_MACRO_SCORE_PENALTY",
       "ADVISORY_MAX_CONCURRENCY",
@@ -4015,6 +4016,7 @@
       "OPAL_RESEARCH_PROVIDER",
       "OPAL_RESEARCH_TIMEOUT_SECONDS",
       "OPTIONS_RISK_FREE_RATE",
+      "PAPER_EXT_LIMIT_BUFFER_BPS",
       "PAPER_FILL_MAX_QUOTE_AGE_SECONDS",
       "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED",
       "PAPER_OPTION_MARK_CACHE_SECONDS",
@@ -4050,7 +4052,7 @@
       "VALIDATION_DSR_SINGLE_TRIAL_CORRECTION_ENABLED",
       "VALIDATION_HARNESS_OOS_GATE_ENABLED"
     ],
-    "fields_only_via_b_or_d_count": 164,
+    "fields_only_via_b_or_d_count": 165,
     "fields_only_via_b": [
       "ADVISORY_MACRO_SCORE_PENALTY",
       "ADVISORY_MAX_CONCURRENCY",
@@ -4180,6 +4182,7 @@
       "OPAL_RESEARCH_PROVIDER",
       "OPAL_RESEARCH_TIMEOUT_SECONDS",
       "OPTIONS_RISK_FREE_RATE",
+      "PAPER_EXT_LIMIT_BUFFER_BPS",
       "PAPER_FILL_MAX_QUOTE_AGE_SECONDS",
       "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED",
       "PAPER_OPTION_MARK_CACHE_SECONDS",
@@ -4225,13 +4228,12 @@
       "EDGAR_FULLTEXT_CHUNK_TOKENS",
       "EDGAR_FULLTEXT_FORMS",
       "FMP_ECON_INDICATORS",
-      "PAPER_EXT_LIMIT_BUFFER_BPS",
       "PROMPT_MAX_CHARS",
       "PROMPT_REGISTRY_REFRESH_SECONDS",
       "SENTIMENT_PIT_MIN_MONTHS",
       "UNIVERSE_SYNC_ENABLED"
     ],
-    "fields_no_static_read_count": 10,
+    "fields_no_static_read_count": 9,
     "fields_no_static_read_detail": [
       {
         "field": "BROKER_BACKEND",
@@ -4273,12 +4275,6 @@
         ],
         "name_literal_site_count": 1,
         "likely_dynamic_read": true
-      },
-      {
-        "field": "PAPER_EXT_LIMIT_BUFFER_BPS",
-        "name_literal_sites": [],
-        "name_literal_site_count": 0,
-        "likely_dynamic_read": false
       },
       {
         "field": "PROMPT_MAX_CHARS",

@@ -95,13 +95,14 @@ def _with_ext_session(context_kwargs: dict, quote_context: dict, decision_contex
         out = dict(context_kwargs)
         session = quote_context.get("session")
         quote = {k: v for k, v in quote_context.items() if k != "session"}
+        extra = {"ext_quote": quote} if quote else {}  # a regular fill has no ext quote
         kind = decision_context.get("kind") if isinstance(decision_context, dict) else None
         if kind == "entry":
             out["key_indicators_json"] = _merge_json(
-                out.get("key_indicators_json"), {"session": session, "ext_quote": quote},
+                out.get("key_indicators_json"), {"session": session, **extra},
             )
         out["exit_context_json"] = _merge_json(
-            out.get("exit_context_json"), {"exit_session": session, "ext_quote": quote},
+            out.get("exit_context_json"), {"exit_session": session, **extra},
         )
         return out
     except Exception as exc:  # noqa: BLE001 - telemetry only, never blocks the fill
@@ -481,10 +482,18 @@ class FMPPaperBroker(BrokerBase):
         # into the entry snapshot (key_indicators_json["session"/"ext_quote"],
         # only when the intent has an entry context) and the closed trade
         # (exit_context_json["exit_session"/"ext_quote"]; the store reads it
-        # only on a closing fill). Regular fills are untouched.
+        # only on a closing fill). A regular fill whose caller KNEW the session
+        # (intent.session == "regular": main_pipeline and every paper sleeve)
+        # gets session "regular" / exit_session "regular" the same way, so a
+        # new regular-hours trade is told apart from a legacy untagged one;
+        # an intent with session None (manual, MCP, older callers) is untouched.
         if quote_context is not None:
             context_kwargs = _with_ext_session(
                 context_kwargs, quote_context, getattr(intent, "decision_context", None),
+            )
+        elif getattr(intent, "session", None) == "regular":
+            context_kwargs = _with_ext_session(
+                context_kwargs, {"session": "regular"}, getattr(intent, "decision_context", None),
             )
         # A/B/C rule-testing arm tag: forwarded only when set, so an untagged
         # intent makes exactly the apply_fill call it always made.

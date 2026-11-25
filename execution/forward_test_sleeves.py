@@ -411,6 +411,10 @@ class ForwardTestReport:
     #: Risk-gate checks the sleeve orders skipped (sorted names).
     skipped_risk_checks: List[str] = field(default_factory=list)
     sleeves: List[Dict[str, Any]] = field(default_factory=list)
+    #: Paper session the orders were for: "regular" / "pre" / "post".
+    paper_session: Optional[str] = None
+    #: Extended sessions: the quote book's reason when SPY had no usable quote.
+    ext_quote_reason: Optional[str] = None
 
 
 def _session_bounds_utc(session_date) -> Tuple[datetime, datetime]:
@@ -508,8 +512,19 @@ async def run_forward_tests(
     fetch_history: Optional[Callable[[], Optional[pd.DataFrame]]] = _default_fetch,
     market_open: Optional[Callable[[datetime], bool]] = None,
     may_persist: Optional[Callable[[], bool]] = None,
+    quote_book: Any = None,
 ) -> ForwardTestReport:
     """Compute every sleeve's target and place the paper orders. Never raises.
+
+    Sessions: the paper session clock (``shared.market_hours.paper_session``
+    with ``market_open(now)`` as the regular reading when given) opens the
+    regular session and the pre/post extended sessions. In pre/post the SPY
+    price is the shared ``quote_book``'s bid/ask (execution/extended_quotes.py;
+    the broker step's book, or one made here): plans are sized off the mid,
+    each order is a LIMIT with ``session`` set (BUY at the ask, SELL at the
+    bid); no usable quote -> every sleeve skips ("no live SPY quote"). The
+    once-per-session rule stays keyed by the ET date, so the day's first
+    tradable cycle (often 04:00 ET pre-market) may use a sleeve's one trade.
 
     ``may_persist`` (the step passes ``should_persist(ctx)``) is re-checked in
     the worker thread right before the start-of-day equity write, so a thread
@@ -528,11 +543,19 @@ async def run_forward_tests(
         if resolve_broker_backend() is None:
             report.reason = "going live: the automated paper path places no orders"
             return report
-        from shared.market_hours import et_session_date, is_us_market_open_now
+        from execution import extended_quotes as eq
+        from shared.market_hours import et_session_date
 
-        if not (market_open or is_us_market_open_now)(now):
+        try:
+            paper_sess = eq.resolve_paper_session(now, market_open)
+        except Exception as exc:  # noqa: BLE001 - unknown session: closed (fail closed)
+            logger.warning("forward test: paper session clock unavailable (%s)", exc)
+            paper_sess = None
+        if paper_sess is None:
             report.reason = "US market closed"
             return report
+        ext = paper_sess if eq.is_extended(paper_sess) else None
+        report.paper_session = paper_sess
         session = et_session_date(now)
         report.session_date = session.isoformat()
 
@@ -552,19 +575,38 @@ async def run_forward_tests(
         from execution.risk_gate import PreTradeRiskGate, RiskContext
         from execution import start_of_day_equity as sod
 
+        if ext is not None and quote_book is None:
+            quote_book = eq.ExtendedQuoteBook()
         if broker is None:
             from execution.fmp_paper_broker import FMPPaperBroker
 
-            broker = FMPPaperBroker()
-        quote_fn = getattr(broker, "get_live_quote_price", None)
+            broker = FMPPaperBroker(quote_book=quote_book) if ext is not None else FMPPaperBroker()
         price = float("nan")
-        if quote_fn is not None:
+        buy_px = sell_px = float("nan")
+        if ext is not None:
+            # Extended session: the shared book's bid/ask, never /quote.
             try:
-                price = float(await quote_fn(SLEEVE_SYMBOL))
-            except Exception as exc:  # noqa: BLE001 - no quote -> skip, never the stale close
-                logger.warning("forward test: live SPY quote failed (%s)", exc)
+                q, why = await asyncio.to_thread(
+                    quote_book.get, SLEEVE_SYMBOL, not_before=eq.session_not_before(now, ext))
+            except Exception as exc:  # noqa: BLE001 - no quote -> skip
+                q, why = None, eq.EXT_FETCH_FAILED
+                logger.warning("forward test: extended SPY quote failed (%s)", exc)
+            if q is not None:
+                price, buy_px, sell_px = q.mid, q.ask, q.bid
+            else:
+                report.ext_quote_reason = why
+                logger.info("forward test: no usable %s-market SPY quote (%s)", ext, why)
+        else:
+            quote_fn = getattr(broker, "get_live_quote_price", None)
+            if quote_fn is not None:
+                try:
+                    price = float(await quote_fn(SLEEVE_SYMBOL))
+                except Exception as exc:  # noqa: BLE001 - no quote -> skip, never the stale close
+                    logger.warning("forward test: live SPY quote failed (%s)", exc)
         if not (math.isfinite(price) and price > 0):
             price = float("nan")
+        if ext is None:
+            buy_px = sell_px = price
         report.price = _json_num(price)
         ids = all_sleeve_ids()
         open_pos = await broker.get_open_positions()
@@ -644,6 +686,7 @@ async def run_forward_tests(
             start_of_day_equity=start_of_day_equity,
             timestamp=now,
             is_premium_sell_strategy=False,
+            paper_session=ext,
         )
         risk_skip = sleeve_risk_skip()
         report.skipped_risk_checks = sorted(risk_skip)
@@ -685,6 +728,14 @@ async def run_forward_tests(
                         target_qty=abs(o.target_qty),
                         allow_short=o.allow_short,
                     )
+                    if ext is not None:
+                        # LIMIT a buffer through the touch; filled at the ask
+                        # (BUY) / bid (SELL) while marketable.
+                        intent.order_type = OrderType.LIMIT
+                        intent.limit_price = eq.ext_limit_price(
+                            o.side.upper(), buy_px if o.side == "buy" else sell_px)
+                    # The known session (the fill is tagged with it).
+                    intent.session = ext or "regular"
                     intent.decision_context = (
                         {"kind": "exit", "close_reason": "rebalance"} if o.closing else
                         {"kind": "entry", "provenance": "signal_driven",
@@ -705,7 +756,7 @@ async def run_forward_tests(
                             if not (p.strategy_id == o.strategy_id
                                     and p.symbol.upper() == SLEEVE_SYMBOL)])
                     if o.side == "buy" and not o.closing:
-                        need = o.qty * price * (1.0 + SHORT_COLLATERAL_CUSHION)
+                        need = o.qty * buy_px * (1.0 + SHORT_COLLATERAL_CUSHION)
                         free = cash_now - sum(reserves.values())
                         if not (math.isfinite(need) and math.isfinite(free) and need <= free):
                             results.setdefault(o.strategy_id, []).append(
@@ -736,7 +787,7 @@ async def run_forward_tests(
                     if o.side == "buy" and (ok or has_fill):
                         # An accepted/pending BUY can still fill: charge the
                         # larger of its filled value and its intended cost.
-                        spent = max(o.qty * price, (filled if has_fill else 0.0) * fpx)
+                        spent = max(o.qty * buy_px, (filled if has_fill else 0.0) * fpx)
                         cash_now -= spent if math.isfinite(spent) else float("inf")
                     elif o.side == "sell" and has_fill:
                         cash_now += filled * fpx

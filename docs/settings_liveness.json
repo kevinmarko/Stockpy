@@ -12,8 +12,8 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 372,
-    "no_op": 3,
+    "live_safe": 373,
+    "no_op": 2,
     "restart_required": 79,
     "total": 454
   },
@@ -454,6 +454,7 @@
     "ORCHESTRATOR_EXTENDED_HOURS_ONLY",
     "OVERNIGHT_LIQUIDITY_DEPTH_HEURISTIC",
     "PAPER_BROKER_WRITES_ENABLED",
+    "PAPER_EXT_LIMIT_BUFFER_BPS",
     "PAPER_FILL_MAX_QUOTE_AGE_SECONDS",
     "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED",
     "PAPER_OPTION_MARK_CACHE_SECONDS",
@@ -585,7 +586,6 @@
     "WIKIPEDIA_ATTENTION_LOOKBACK_DAYS"
   ],
   "no_op": [
-    "PAPER_EXT_LIMIT_BUFFER_BPS",
     "PROMPT_MAX_CHARS",
     "SENTIMENT_PIT_MIN_MONTHS"
   ],
@@ -593,13 +593,13 @@
   "read_forms": {
     "attr": 1001,
     "factory_param": 4,
-    "getattr_const": 423,
+    "getattr_const": 425,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 283,
     "factory_param": 4,
-    "getattr_const": 230,
+    "getattr_const": 231,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -758,7 +758,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/entry_decision_store.py:251",
+        "site": "data/entry_decision_store.py:259",
         "via": []
       },
       {
@@ -958,7 +958,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/entry_decision_store.py:256",
+        "site": "data/entry_decision_store.py:264",
         "via": []
       },
       {
@@ -967,7 +967,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/entry_decision_store.py:258",
+        "site": "data/entry_decision_store.py:266",
         "via": []
       },
       {
@@ -1266,7 +1266,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/entry_decision_store.py:256",
+        "site": "data/entry_decision_store.py:264",
         "via": []
       },
       {
@@ -1275,7 +1275,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/entry_decision_store.py:258",
+        "site": "data/entry_decision_store.py:266",
         "via": []
       },
       {
@@ -2237,7 +2237,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/entry_decision_store.py:256",
+        "site": "data/entry_decision_store.py:264",
         "via": []
       },
       {

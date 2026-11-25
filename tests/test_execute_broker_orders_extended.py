@@ -233,7 +233,7 @@ def test_regular_session_orders_stay_market_without_session(monkeypatch):
     _run(_df([{"Symbol": "AAPL", "Action Signal": "BUY", "Kelly Target": 0.1, "Price": 100.0}]),
          session="regular", book=None)
     (buy,) = broker.submitted
-    assert buy.order_type is OrderType.MARKET and buy.session is None and buy.limit_price is None
+    assert buy.order_type is OrderType.MARKET and buy.session == "regular" and buy.limit_price is None
     assert buy.qty == pytest.approx(100.0)
     assert ctor.call_args.kwargs == {}, "the regular broker call is unchanged"
 

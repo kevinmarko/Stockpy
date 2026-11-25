@@ -384,6 +384,8 @@ class ModuleSleeveReport:
     #: "n_scored", "n_positive"}}`` -- the session's frozen selection.
     selections: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     sleeves: List[Dict[str, Any]] = field(default_factory=list)
+    #: Paper session the orders were for: "regular" / "pre" / "post".
+    paper_session: Optional[str] = None
 
 
 def targets_path(output_dir: Path) -> Path:
@@ -504,9 +506,20 @@ async def run_module_sleeves(
     clock: Callable[[], float] = _time.monotonic,
     deadline_s: Optional[float] = None,
     modules: Optional[Iterable[str]] = None,
+    quote_book: Any = None,
 ) -> ModuleSleeveReport:
     """Select (or reuse the session's frozen selection) and place the paper
     orders. Never raises.
+
+    Sessions: the paper session clock (``shared.market_hours.paper_session``
+    with ``market_open(now)`` as the regular reading when given) opens the
+    regular and the pre/post extended sessions. In pre/post every price is the
+    shared ``quote_book``'s (execution/extended_quotes.py; the broker step's
+    book, or one made here): BUYs sized and limited off the ask, SELLs
+    limited off the bid, each a LIMIT with ``session`` set; a name with no
+    usable quote is skipped with the book's reason. The selection stays
+    frozen per ET date, so the day's first tradable cycle (often 04:00 ET
+    pre-market) picks the session's names.
 
     ``may_persist`` (the step passes ``should_persist(ctx)``) is re-checked
     right before every write (the frozen selection, start-of-day equity, each
@@ -531,11 +544,19 @@ async def run_module_sleeves(
         if resolve_broker_backend() is None:
             report.reason = "going live: the automated paper path places no orders"
             return report
-        from shared.market_hours import et_session_date, is_us_market_open_now
+        from execution import extended_quotes as eq
+        from shared.market_hours import et_session_date
 
-        if not (market_open or is_us_market_open_now)(now):
+        try:
+            paper_sess = eq.resolve_paper_session(now, market_open)
+        except Exception as exc:  # noqa: BLE001 - unknown session: closed (fail closed)
+            logger.warning("module sleeves: paper session clock unavailable (%s)", exc)
+            paper_sess = None
+        if paper_sess is None:
             report.reason = "US market closed"
             return report
+        ext = paper_sess if eq.is_extended(paper_sess) else None
+        report.paper_session = paper_sess
         session = et_session_date(now)
         report.session_date = session.isoformat()
         k = max(1, int(getattr(settings, "MODULE_SLEEVE_TOP_K", 5)))
@@ -543,10 +564,12 @@ async def run_module_sleeves(
         sleeve_cash = float(getattr(settings, "MODULE_SLEEVE_CASH", 1500.0))
         cap_frac = float(getattr(settings, "MODULE_SLEEVE_MAX_ACCOUNT_FRACTION", 0.40))
 
+        if ext is not None and quote_book is None:
+            quote_book = eq.ExtendedQuoteBook()
         if broker is None:
             from execution.fmp_paper_broker import FMPPaperBroker
 
-            broker = FMPPaperBroker()
+            broker = FMPPaperBroker(quote_book=quote_book) if ext is not None else FMPPaperBroker()
         store = broker.store
         open_pos = await broker.get_open_positions()
         mod_pos = [p for p in open_pos if is_module_sleeve_strategy(p.strategy_id)]
@@ -593,17 +616,44 @@ async def run_module_sleeves(
         want = sorted({t["symbol"] for sid, sel in selections.items() for t in sel.targets
                        if t["symbol"] not in states.get(sid, {})})
         quotes: Dict[str, float] = {}
-        quote_fn = getattr(broker, "get_live_quote_price", None)
-        for sym in want:
-            if quote_fn is None:
-                break
+        # Extended sessions: the bid of every held name (the price a sell
+        # gets) and each name's book reason when it has no usable quote.
+        bids: Dict[str, float] = {}
+        ext_reasons: Dict[str, Optional[str]] = {}
+        if ext is not None:
+            held_syms = sorted({sym for st_ in states.values() for sym in st_})
+            nb = eq.session_not_before(now, ext)
+
+            def _ext_quotes():
+                quote_book.prefetch(list(want) + held_syms,
+                                    deadline_seconds=eq.prefetch_deadline_seconds(), not_before=nb)
+                return {sym: quote_book.get(sym, not_before=nb) for sym in set(want) | set(held_syms)}
+
             try:
-                px = float(await quote_fn(sym))
-            except Exception as exc:  # noqa: BLE001 -- no quote -> no buy
-                logger.debug("module sleeves: quote for %s failed (%s)", sym, exc)
-                continue
-            if math.isfinite(px) and px > 0:
-                quotes[sym] = px
+                got = await asyncio.to_thread(_ext_quotes)
+            except Exception as exc:  # noqa: BLE001 -- no quotes: nothing is priced
+                logger.warning("module sleeves: extended quotes failed (%s)", exc)
+                got = {sym: (None, eq.EXT_FETCH_FAILED) for sym in set(want) | set(held_syms)}
+            for sym, (q, why) in got.items():
+                ext_reasons[sym] = why
+                if q is None:
+                    continue
+                if sym in want:
+                    quotes[sym] = float(q.ask)
+                if sym in held_syms:
+                    bids[sym] = float(q.bid)
+        else:
+            quote_fn = getattr(broker, "get_live_quote_price", None)
+            for sym in want:
+                if quote_fn is None:
+                    break
+                try:
+                    px = float(await quote_fn(sym))
+                except Exception as exc:  # noqa: BLE001 -- no quote -> no buy
+                    logger.debug("module sleeves: quote for %s failed (%s)", sym, exc)
+                    continue
+                if math.isfinite(px) and px > 0:
+                    quotes[sym] = px
 
         plans: List[ModuleSleevePlan] = []
         for sid in all_ids:
@@ -612,6 +662,14 @@ async def run_module_sleeves(
             plans.append(plan_module_sleeve(sel, states.get(sid, {}), realized_pnl=realized,
                                             quotes=quotes, sleeve_cash=sleeve_cash, k=k,
                                             session_date=session))
+        if ext is not None:
+            # A pick with no usable extended-hours quote names the book's reason.
+            for p in plans:
+                p.notes = [
+                    (f"{n} ({ext_reasons.get(n.split(':', 1)[0]) or eq.EXT_NOT_FETCHED})"
+                     if n.endswith(": no live quote") else n)
+                    for n in p.notes
+                ]
 
         account = await broker.get_account()
         equity = float(getattr(account, "equity", float("nan")))
@@ -705,6 +763,14 @@ async def run_module_sleeves(
                 _note(o, "deferred", "step deadline: retried next cycle")
                 continue
             px = quotes.get(o.symbol, float("nan"))
+            if ext is not None and o.closing:
+                px = bids.get(o.symbol, float("nan"))
+                if not math.isfinite(px):
+                    _note(o, "skipped", ext_reasons.get(o.symbol) or eq.EXT_NOT_FETCHED)
+                    continue
+            if ext is not None and not o.closing and not math.isfinite(px):
+                _note(o, "skipped", ext_reasons.get(o.symbol) or eq.EXT_NOT_FETCHED)
+                continue
             if not o.closing:
                 need = o.qty * px * (1.0 + SHORT_COLLATERAL_CUSHION)
                 free = cash_now - ft_reserve
@@ -718,6 +784,12 @@ async def run_module_sleeves(
                     qty=o.qty, order_type=OrderType.MARKET, priority=OrderPriority.NORMAL,
                     target_qty=abs(o.target_qty), allow_short=False,
                 )
+                if ext is not None:
+                    # LIMIT a buffer through the touch (ask BUY / bid SELL).
+                    intent.order_type = OrderType.LIMIT
+                    intent.limit_price = eq.ext_limit_price(o.side.upper(), px)
+                # The known session (the fill is tagged with it).
+                intent.session = ext or "regular"
                 module = module_of(o.strategy_id) or ""
                 if o.closing:
                     intent.decision_context = {
@@ -748,6 +820,7 @@ async def run_module_sleeves(
                     start_of_day_equity=start_of_day_equity,
                     timestamp=ts,
                     is_premium_sell_strategy=False,
+                    paper_session=ext,
                 )
                 res = await om.submit_order_with_idempotency(intent, timestamp=now,
                                                              risk_context=risk_ctx)

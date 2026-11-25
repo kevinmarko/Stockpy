@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `91a3f0212c54ea701a5efaf11a8011854236477e`
+- Measured at commit: `66213b631789cd7b62686e0e28b9514543dbe794`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -246,13 +246,13 @@ _S.settings, _dsr_settings, _gravity_settings, _guard_settings, _mt_settings, _o
 | Form | Total reads | Distinct fields reached |
 |---|---|---|
 | (a) `settings.KEY` | 893 | 280 |
-| (b) `getattr(settings, "KEY", default)` | 423 | 230 |
+| (b) `getattr(settings, "KEY", default)` | 425 | 231 |
 | (c) `getattr(settings, <var>)` (dynamic) | 27 sites | n/a — key not statically known |
 | (d) `os.environ` / `os.getenv("KEY")` | 2 | 2 |
 
-Fields reached by at least one form: **444** of 454.
+Fields reached by at least one form: **445** of 454.
 
-### Fields with NO statically-attributable read — **10**
+### Fields with NO statically-attributable read — **9**
 
 **These are not necessarily dead.** A field whose name is passed as a *string literal* to a
 factory that then does a dynamic `getattr` is read at runtime while being invisible to every
@@ -266,13 +266,12 @@ referenced by name somewhere and is probably read dynamically.
 | `EDGAR_FULLTEXT_CHUNK_TOKENS` | `api/pilots_api.py:5288` | likely read dynamically |
 | `EDGAR_FULLTEXT_FORMS` | `api/pilots_api.py:5287` | likely read dynamically |
 | `FMP_ECON_INDICATORS` | `api/pilots_api.py:5408` | likely read dynamically |
-| `PAPER_EXT_LIMIT_BUFFER_BPS` | _none_ | no read and no name reference found |
 | `PROMPT_MAX_CHARS` | _none_ | no read and no name reference found |
 | `PROMPT_REGISTRY_REFRESH_SECONDS` | `Gravity AI Review Suite.py:10541` | likely read dynamically |
 | `SENTIMENT_PIT_MIN_MONTHS` | _none_ | no read and no name reference found |
 | `UNIVERSE_SYNC_ENABLED` | `api/data_api.py:1648`, `pilots/feature_flags.py:49` | likely read dynamically |
 
-### Fields reachable ONLY via form (b) or (d), never via (a) — **164**
+### Fields reachable ONLY via form (b) or (d), never via (a) — **165**
 
 These are exactly the keys an attribute-only static analysis would miss entirely.
 
@@ -408,6 +407,7 @@ These are exactly the keys an attribute-only static analysis would miss entirely
 | `OPAL_RESEARCH_PROVIDER` | b | 2 | 0 |
 | `OPAL_RESEARCH_TIMEOUT_SECONDS` | b | 1 | 0 |
 | `OPTIONS_RISK_FREE_RATE` | b | 2 | 0 |
+| `PAPER_EXT_LIMIT_BUFFER_BPS` | b | 1 | 0 |
 | `PAPER_FILL_MAX_QUOTE_AGE_SECONDS` | b | 4 | 0 |
 | `PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED` | b | 2 | 0 |
 | `PAPER_OPTION_MARK_CACHE_SECONDS` | b | 1 | 0 |

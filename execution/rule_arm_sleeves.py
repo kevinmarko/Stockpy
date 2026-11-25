@@ -167,9 +167,14 @@ Gates and clocks
     ``RULE_ARM_SLEEVES_ENABLED`` off -> exits only (``reason``
     ``disabled_exits_only``; nothing opens, no cycle_ran row). ``ADVISORY_ONLY`` off,
     ``resolve_broker_backend()`` (None when going live: nothing is placed),
-    regular US hours by the caller's clock AND by the real wall clock
-    (``shared.market_hours.is_us_market_open_now``) at the start and before
-    every order (closed -> the rest are skipped as ``market_closed``). ``now``
+    a paper session (regular, or the pre/post extended sessions:
+    ``shared.market_hours.paper_session``) by the caller's clock AND the SAME
+    session by the real wall clock at the start and before every order
+    (closed or a different session -> the rest are skipped as
+    ``market_closed``). In pre/post every order is a LIMIT with ``session``
+    set, priced off the shared ``quote_book`` (BUYs sized at the ask, exits
+    and ATR stops evaluated and priced at the bid; a name with no usable
+    quote is held / dropped with the book's reason). ``now``
     only sets the session date and the candidate-freshness gate; the risk
     gate's timestamp is the real time. Per order: OrderManager + kill switch
     + PreTradeRiskGate, skipping the regime vetoes exactly as main_pipeline's
@@ -311,6 +316,14 @@ def _market_open_now(at: datetime) -> bool:
     return bool(is_us_market_open_now(at))
 
 
+def _paper_session_now(at: datetime) -> Optional[str]:
+    """The paper session ("regular" / "pre" / "post" / None) at ``at``, with
+    :func:`_market_open_now` as the regular-hours reading."""
+    from shared.market_hours import paper_session
+
+    return paper_session(at, regular_open=_market_open_now(at))
+
+
 # ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
@@ -384,6 +397,8 @@ class RuleArmSleeveReport:
     account_equity: Optional[float] = None
     studies: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     sleeves: List[Dict[str, Any]] = field(default_factory=list)
+    #: Paper session the orders were for: "regular" / "pre" / "post".
+    paper_session: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return _json_safe(asdict(self))
@@ -1081,6 +1096,7 @@ async def run_rule_arm_sleeves(
     macro_dto: Any = None,
     output_dir: Optional[Path] = None,
     shadow_store: Any = None,
+    quote_book: Any = None,
 ) -> RuleArmSleeveReport:
     """Exit, then enter, every rule-arm sleeve for one cycle. Never raises.
 
@@ -1113,13 +1129,20 @@ async def run_rule_arm_sleeves(
             logger.warning("rule-arm sleeves: may_persist raised (%s); placing nothing more", exc)
             return False
 
-    async def _wall_open() -> bool:
+    async def _wall_session() -> Optional[str]:
         # is_us_market_open_now may call FMP (cached 60 s): off the event loop.
         try:
-            return bool(await asyncio.to_thread(_market_open_now, _wall_now()))
+            return await asyncio.to_thread(_paper_session_now, _wall_now())
         except Exception as exc:  # noqa: BLE001 -- unknown: closed (fail closed)
             logger.warning("rule-arm sleeves: market-hours check failed (%s); treated as closed", exc)
-            return False
+            return None
+
+    cycle_session: Dict[str, Optional[str]] = {"v": None}
+
+    async def _wall_open() -> bool:
+        """The wall clock is in the cycle's own paper session."""
+        sess = await _wall_session()
+        return sess is not None and sess == cycle_session["v"]
 
     try:
         # Off -> exits only: held rule-arm positions still get their signal
@@ -1134,14 +1157,29 @@ async def run_rule_arm_sleeves(
         if resolve_broker_backend() is None:
             report.reason = "going live: the automated paper path places no orders"
             return report
+        from execution import extended_quotes as eq
         from shared.market_hours import et_session_date
 
-        if market_open is not None and not market_open(now):
-            report.reason = "US market closed"
-            return report
+        if market_open is not None:
+            try:
+                cycle_session["v"] = eq.resolve_paper_session(now, market_open)
+            except Exception as exc:  # noqa: BLE001 -- unknown: closed (fail closed)
+                logger.warning("rule-arm sleeves: paper session clock unavailable (%s)", exc)
+                cycle_session["v"] = None
+            if cycle_session["v"] is None:
+                report.reason = "US market closed"
+                return report
+        else:
+            cycle_session["v"] = await _wall_session()
         if not await _wall_open():
             report.reason = "US market closed (wall clock)"
             return report
+        paper_sess = cycle_session["v"]
+        ext = paper_sess if eq.is_extended(paper_sess) else None
+        report.paper_session = paper_sess
+        nb = eq.session_not_before(now, ext) if ext is not None else None
+        if ext is not None and quote_book is None:
+            quote_book = eq.ExtendedQuoteBook()
         session = et_session_date(now)
         report.session_date = session.isoformat()
 
@@ -1161,7 +1199,7 @@ async def run_rule_arm_sleeves(
         if broker is None:
             from execution.fmp_paper_broker import FMPPaperBroker
 
-            broker = FMPPaperBroker()
+            broker = FMPPaperBroker(quote_book=quote_book) if ext is not None else FMPPaperBroker()
         store = getattr(broker, "store", None)
         # The one read nothing can run without: unknown positions -> failed.
         open_pos = await broker.get_open_positions()
@@ -1193,6 +1231,26 @@ async def run_rule_arm_sleeves(
             return report
 
         rows = _upper_rows(rows_by_symbol)
+        # Extended session: the held names' exits and ATR stops are evaluated
+        # and priced at the BID (Price NaN without a usable one: the stop is
+        # not evaluated, a signal exit is not sent; never the stale close).
+        exit_rows: Dict[str, Any] = rows
+        ext_bid_reason: Dict[str, Optional[str]] = {}
+        if ext is not None:
+            held_syms = sorted({str(p.symbol).upper() for sl_ in sleeves.values()
+                                for p in sl_.positions})
+
+            def _bids():
+                quote_book.prefetch(held_syms, deadline_seconds=eq.prefetch_deadline_seconds(),
+                                    not_before=nb)
+                return eq.ext_price_rows(rows, quote_book, held_syms, not_before=nb)
+
+            try:
+                exit_rows, ext_bid_reason = await asyncio.to_thread(_bids)
+            except Exception as exc:  # noqa: BLE001 -- no bids: no exits priced this cycle
+                logger.warning("rule-arm sleeves: extended bids failed (%s)", exc)
+                exit_rows = {k: {**dict(v), "Price": nan} for k, v in rows.items()}
+                ext_bid_reason = {s_: eq.EXT_FETCH_FAILED for s_ in held_syms}
         sids = sorted(sleeves)
         order = rotated(sids, session)
         report.processing_order = order
@@ -1248,7 +1306,7 @@ async def run_rule_arm_sleeves(
             inds = state["indicators"].get(sid) or {}
             for p in sl.held_longs():
                 sym = str(p.symbol).upper()
-                row = rows.get(sym)
+                row = exit_rows.get(sym)
                 # Unknown (unreadable) entry time -> not voided this cycle.
                 open_ts = (sleeve_open_ts or {}).get((sid, sym))
                 if row is None:
@@ -1399,6 +1457,12 @@ async def run_rule_arm_sleeves(
             )
             intent.experiment_arm = sl.experiment_arm
             intent.decision_context = ctx
+            if ext is not None:
+                # LIMIT a buffer through the touch (``px``: ask BUY / bid SELL).
+                intent.order_type = OrderType.LIMIT
+                intent.limit_price = eq.ext_limit_price(side.upper(), px)
+            # The known session (the fill is tagged with it).
+            intent.session = ext or "regular"
             start_eq = await _sod()
             # The rate-limit wait is bounded by what is left of the deadline:
             # past it the order is deferred (not sent), never sent late.
@@ -1416,6 +1480,7 @@ async def run_rule_arm_sleeves(
                 macro=macro_dto, open_positions=list(sl.positions), account=account,
                 current_prices={sym: px} if math.isfinite(px) else {},
                 start_of_day_equity=start_eq, timestamp=at, is_premium_sell_strategy=False,
+                paper_session=ext,
             )
             return await om.submit_order_with_idempotency(intent, timestamp=at, risk_context=risk_ctx)
 
@@ -1437,6 +1502,11 @@ async def run_rule_arm_sleeves(
                           _DEFERRED_MSG if why == SKIP_DEFERRED else why)
                     continue
                 px = o["price"] if o["price"] is not None else nan
+                if ext is not None and not math.isfinite(px):
+                    # No usable bid this extended-hours cycle: not sent, retried.
+                    _note(sl, base, "skipped",
+                          ext_bid_reason.get(o["symbol"]) or eq.EXT_NOT_FETCHED)
+                    continue
                 try:
                     res = await _send(sl, o["symbol"], "sell", o["qty"], px, o["decision_context"])
                     _note(sl, base, res.status.value, res.error_message)
@@ -1462,7 +1532,18 @@ async def run_rule_arm_sleeves(
         quotes: Dict[str, float] = {}
         quote_fn = getattr(broker, "get_live_quote_price", None)
 
+        quote_reasons: Dict[str, Optional[str]] = {}
+
         async def _quote(sym: str) -> float:
+            if sym not in quotes and ext is not None:
+                # Extended session: the shared book's ask (the BUY fill price).
+                try:
+                    q, why = await asyncio.to_thread(quote_book.get, sym, not_before=nb)
+                except Exception as exc:  # noqa: BLE001 -- no quote, no buy
+                    q, why = None, eq.EXT_FETCH_FAILED
+                    logger.debug("rule-arm sleeves: extended quote for %s failed (%s)", sym, exc)
+                quotes[sym] = float(q.ask) if q is not None else nan
+                quote_reasons[sym] = why
             if sym not in quotes:
                 px = nan
                 if quote_fn is not None:
@@ -1736,7 +1817,9 @@ async def run_rule_arm_sleeves(
                             continue
                         quote = await _quote(sym)
                         if not math.isfinite(quote):
-                            dropped[sym] = SKIP_QUOTE_UNMEASURED
+                            # Extended session: the book's own reason
+                            # (e.g. ext_spread_too_wide), else unmeasured.
+                            dropped[sym] = quote_reasons.get(sym) or SKIP_QUOTE_UNMEASURED
                             continue
                         # A FIXED base (not the sleeve's drifting equity): the same
                         # decision is the same size in every sleeve, so the arms stay

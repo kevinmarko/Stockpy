@@ -708,8 +708,20 @@ def run_rule_shadow(
     cycle_id: Optional[str] = None,
     cost_model: Any = None,
     entry_candidates: Optional[Mapping[str, Any]] = None,
+    paper_session: Any = "unset",
+    quote_book: Any = None,
 ) -> Dict[str, Any]:
     """Advance every active study's shadow ledger by one cycle. Never raises.
+
+    Paper sessions: with ``paper_session`` given (the broker step's reading:
+    "regular" / "pre" / "post" / None = closed) it decides, not
+    ``market_open``; the ledger is evaluated in the regular AND the extended
+    sessions, so main_pipeline's pre/post entries get their legs in their own
+    session (no ``late_open``). In "pre"/"post" every open leg's row is priced
+    at the shared ``quote_book``'s BID (its signal exit and ATR stop close
+    there; no usable bid -> Price NaN, so that leg is not closed this cycle,
+    never at the stale close); S3 arm entries open at the candidates' recorded
+    ``decision_price``, which is the ask in those sessions.
 
     ``store`` is a write-mode ``RuleShadowStore``; ``paper_store`` a
     ``PaperAccountStore`` (read only: ``open_positions_by_strategy``,
@@ -740,9 +752,13 @@ def run_rule_shadow(
     as a WARNING once per cycle).
     """
     now_utc = _utc(now) or datetime.now(timezone.utc)
+    session_given = paper_session != "unset"
+    if session_given:
+        market_open = paper_session in ("regular", "pre", "post")
     summary: Dict[str, Any] = {
         "ran": False,
         "market_open": bool(market_open),
+        "paper_session": paper_session if session_given else ("regular" if market_open else None),
         "cycle_id": cycle_id or now_utc.isoformat(),
         "legs_evaluated": 0,
         "closed": 0,
@@ -792,6 +808,21 @@ def run_rule_shadow(
         open_df = store.open_legs_frame(strict=True)
         if not open_df.empty:
             open_df = open_df[open_df["study_id"].isin(by_id.keys())]
+        unpriced: Set[str] = set()
+        if session_given and paper_session in ("pre", "post"):
+            # Extended session: every open leg is priced at the shared book's
+            # bid (the same quote the paper orders used).
+            from execution import extended_quotes as eq
+
+            book = quote_book if quote_book is not None else eq.ExtendedQuoteBook()
+            nb = eq.session_not_before(now_utc, paper_session)
+            leg_syms = sorted({str(x).upper() for x in open_df.get("symbol", pd.Series(dtype=str))
+                               .dropna().tolist()}) if not open_df.empty else []
+            book.prefetch(leg_syms, deadline_seconds=eq.prefetch_deadline_seconds(), not_before=nb)
+            rows, reasons = eq.ext_price_rows(rows, book, leg_syms, not_before=nb)
+            exit_rows, _ = eq.ext_price_rows(exit_rows, book, leg_syms, not_before=nb)
+            unpriced = {s_ for s_, r_ in reasons.items() if r_ is not None}
+            summary["ext_unpriced"] = sorted(unpriced)
         # Entry arms count open legs as the live budget counts positions: at
         # cycle start, before this cycle's exits.
         open_before = open_df.copy()
@@ -803,6 +834,10 @@ def run_rule_shadow(
             row = exit_rows.get(sym) or rows.get(sym)
             if row is None:
                 missing.append(int(leg["id"]))
+                continue
+            if sym in unpriced:
+                # Extended session, no usable bid: held this cycle, as the
+                # live exit is (no close at an unmeasured or stale price).
                 continue
             ex, _why = evaluate_leg_exit(leg, row)
             if ex is None:

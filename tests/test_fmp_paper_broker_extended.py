@@ -528,3 +528,48 @@ def test_regular_fill_kwargs_unchanged_by_ext_tagging():
     assert kw == {"close_reason": "x"}, "input not mutated"
     assert "key_indicators_json" not in out, "no entry snapshot is created without an entry context"
     assert "exit_session" in out["exit_context_json"]
+
+
+def test_regular_fill_with_known_session_is_tagged_regular(tmp_path, monkeypatch):
+    """A regular-hours fill whose caller set session="regular" gets
+    key_indicators_json["session"] = "regular" on its entry snapshot and
+    exit_context_json["exit_session"] = "regular" on its close; a fill with
+    session None (manual / legacy callers) gets neither key."""
+    import json
+    import time as _time
+
+    import data.fmp_client as fmp_client
+
+    monkeypatch.setattr(fmp_client, "quote", lambda sym: [
+        {"symbol": sym, "price": 100.0, "marketCap": 3e12, "timestamp": int(_time.time())}])
+    b = FMPPaperBroker(db_url=_db_url(tmp_path, "reg"))
+
+    def _order(coid, side, session, ctx):
+        it = OrderIntent(strategy_id="main_pipeline", symbol="AAPL", side=side, qty=1.0,
+                         order_type=OrderType.MARKET, client_order_id=coid, session=session)
+        it.decision_context = ctx
+        return _run(b, it)
+
+    entry_ctx = {"kind": "entry", "provenance": "signal_driven",
+                 "key_indicators_json": json.dumps({"ATR": 2.0})}
+    exit_ctx = {"kind": "exit", "close_reason": "signal_sell"}
+    r1 = _order("r_b1", OrderSide.BUY, "regular", dict(entry_ctx))
+    assert r1.status == OrderStatus.FILLED and r1.quote_context is None
+    r2 = _order("r_s1", OrderSide.SELL, "regular", dict(exit_ctx))
+    assert r2.status == OrderStatus.FILLED
+    # Legacy-style fills (session None): no session keys at all.
+    assert _order("l_b1", OrderSide.BUY, None, dict(entry_ctx)).status == OrderStatus.FILLED
+    assert _order("l_s1", OrderSide.SELL, None, dict(exit_ctx)).status == OrderStatus.FILLED
+
+    con = sqlite3.connect(str(b.store.engine.url.database))
+    try:
+        snaps = [json.loads(r[0]) for r in con.execute(
+            "SELECT key_indicators_json FROM paper_entry_snapshots ORDER BY rowid")]
+        exits = [json.loads(r[0]) if r[0] else None for r in con.execute(
+            "SELECT exit_context_json FROM paper_closed_trades ORDER BY rowid")]
+    finally:
+        con.close()
+    assert snaps[0] == {"ATR": 2.0, "session": "regular"}
+    assert exits[0] == {"exit_session": "regular"}
+    assert "session" not in snaps[1]
+    assert exits[1] is None or "exit_session" not in exits[1]
