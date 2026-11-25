@@ -66,16 +66,28 @@ Applies to whichever agent does the work — Claude Code or Antigravity — with
   `tests/test_<module>.py` (or the fuller `make ci` gate) must show zero failures. GitHub Actions is
   no longer used (2026-10-29) and `.github/workflows/` was deleted (2026-10-30; the last copy of
   each file is in the parent of the commit that deleted it: `git show "$(git log --diff-filter=D -1
-  --format=%H -- .github/workflows/ci.yml)^:.github/workflows/ci.yml"`): there is no remote CI, so
-  `make local-ci` (it runs what the old workflows ran) is the pre-merge gate and its result goes in
-  the PR. `webapp/src/`
+  --format=%H -- .github/workflows/ci.yml)^:.github/workflows/ci.yml"`): there is no remote CI.
+  **The pre-merge gate is tiered (operator, 2026-11-25)**, and its result goes in the PR:
+  - *Docs, `.claude/` config, comments and test-only changes:* the changed or mapped
+    `tests/test_<module>.py` files (plus `tests/test_agent_docs_sync.py` for a CLAUDE.md/AGENTS.md
+    edit) must pass.
+  - *Runtime code (anything else):* those targeted tests plus `make local-ci ARGS="--profile quick"`
+    (lint, webapp typecheck/test/build, bandit, ML-leakage steps).
+  - *The full suite* (`--profile nightly`: offline + slow + network, coverage, pip-audit) runs once
+    a night on main via `scripts/com.investyo.nightly-local-ci.plist` (`docs/RUNBOOK.md` §5.1b).
+    A red nightly run is fixed first, before more runtime PRs merge. Run the full `make local-ci`
+    before merging only when a PR touches shared test infrastructure (`conftest.py`,
+    `tests/_*.py`), dependencies (`requirements*.txt`, `webapp/package*.json`), or **real-money /
+    live-execution behavior** (Robinhood queue sizing or gating, `DANGEROUS_KEYS`).
+  `webapp/src/`
   changes: `npm run --prefix webapp typecheck` clean AND, for anything UI-visible, an actual
   `npm run dev` + browser check (console errors + visual confirmation) — a clean typecheck proves
   the code compiles, not that a screen renders or behaves as intended.
 - **Standing policy: no GitHub Actions, ever (operator, 2026-11-02).** CI is this repo's own local
   system (`make local-ci`), not GitHub. Never add, restore or stub a workflow — not even one that
   only reports a check name to satisfy a branch rule — and never wait on, re-run or cite remote CI
-  as evidence. Paste the `make local-ci` table into the PR as its verification. A GitHub branch rule
+  as evidence. Paste the tiered gate's results (the `local_ci.py` table when it ran) into the PR
+  as its verification. A GitHub branch rule
   that still requires CodeQL or the old workflow checks cannot be met by any push; only the operator
   can remove it (repo Settings → Rules), so say so once and don't retry the merge until they have.
 - **Claude Code enforces the Python half automatically.** `.claude/hooks/verify_targeted_tests.sh`
