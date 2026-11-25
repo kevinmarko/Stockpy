@@ -131,6 +131,7 @@ from execution.rule_study_read import (  # noqa: E402,F401
     _DEGENERATE_STD,
     _divergence,
     divergent_count,
+    guard_blocked_counts,
     DRAWDOWN_MULTIPLE,
     entry_agreement,
     entry_day_legs,
@@ -487,6 +488,13 @@ def format_report(rep: Dict[str, Any]) -> str:
         )
     for arm, n in sorted(rep["divergent_pairs_in_cohort"].items()):
         lines.append(f"  divergent pairs {arm} vs {rep['control_arm']}: {n} / {rep['min_divergent']} needed")
+    gb = rep.get("guard_blocked_per_arm")  # absent in a read frozen before 2026-11-25
+    if gb and any(c.get("legs") for c in gb.values()):
+        parts = [f"{arm} {c['legs']} legs ({c['cohort']} in cohort"
+                 + (f", {c['cohort_pairs']} pairs vs {rep['control_arm']}" if "cohort_pairs" in c else "") + ")"
+                 for arm, c in sorted(gb.items())]
+        lines.append("  stop blocked by the >50% bad-price guard (held, not a stop; kept in d): "
+                     + "; ".join(parts))
     ag = rep["shadow_agreement"]
     if ag["rate"] is None:
         lines.append(f"Shadow agreement: unavailable ({ag['reason']}).")

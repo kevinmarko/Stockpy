@@ -16,6 +16,13 @@
 # It tests the checkout exactly as it is: no fetch, no pull, no checkout. A red
 # run can be upstream flake (the nightly suite hits live APIs); read the log.
 #
+# Before the suite it refreshes the generated settings artifacts on main
+# (scripts/regenerate_settings_artifacts.py --push: a throwaway worktree of
+# origin/main, a commit touching only docs/settings_field_census.{json,md} and
+# docs/settings_liveness.json, never forced, never this checkout). Its result
+# is <LOCAL_DATA_ROOT>/logs/nightly_ci/settings_artifacts_status and does not
+# change the exit code. NIGHTLY_REGEN_SETTINGS_ARTIFACTS=0 turns it off.
+#
 # LOGS go under settings.LOCAL_DATA_ROOT (default ~/.stockpy_local), shared by
 # every worktree, never inside the repo:
 #     <LOCAL_DATA_ROOT>/logs/nightly_ci/nightly_ci_<YYYYmmdd_HHMMSS>.log   one per run
@@ -78,6 +85,30 @@ EX_DEFERRED=75
     echo "command: make local-ci ARGS=\"$CI_ARGS\""
     echo ""
 } >"$LOG" 2>&1
+
+# ── Settings artifacts: refresh them on main (before the suite, independent of it) ──
+# scripts/regenerate_settings_artifacts.py regenerates docs/settings_field_census.{json,md}
+# and docs/settings_liveness.json in a throwaway worktree of origin/main and pushes a commit
+# touching only those three files (never forced). It never reads or writes this checkout.
+# PRs no longer regenerate them (docs/known_issues/generated_settings_artifacts_pr_conflicts_2026_11.md).
+# NIGHTLY_REGEN_SETTINGS_ARTIFACTS=0 turns it off. Its outcome goes to
+# $LOG_DIR/settings_artifacts_status and never changes this job's exit code.
+REGEN="${NIGHTLY_REGEN_SETTINGS_ARTIFACTS:-1}"
+REGEN_STATUS="$LOG_DIR/settings_artifacts_status"
+if [ "$REGEN" != "1" ]; then
+    echo "settings artifacts: skipped (NIGHTLY_REGEN_SETTINGS_ARTIFACTS=$REGEN)" >>"$LOG"
+    echo "$STAMP skipped (disabled) log=$LOG" >"$REGEN_STATUS"
+elif [ ! -x "$PYTHON" ]; then
+    echo "settings artifacts: skipped (no $PYTHON)" >>"$LOG"
+    echo "$STAMP skipped (no .venv) log=$LOG" >"$REGEN_STATUS"
+else
+    echo "settings artifacts: start $(date '+%H:%M:%S')" >>"$LOG"
+    "$PYTHON" "$REPO_ROOT/scripts/regenerate_settings_artifacts.py" --push >>"$LOG" 2>&1
+    REGEN_RC=$?
+    echo "settings artifacts: exit=$REGEN_RC" >>"$LOG"
+    echo "$STAMP exit=$REGEN_RC log=$LOG" >"$REGEN_STATUS"
+fi
+echo "" >>"$LOG"
 
 make local-ci ARGS="$CI_ARGS" >>"$LOG" 2>&1
 RC=$?

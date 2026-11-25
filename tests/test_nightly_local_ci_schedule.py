@@ -101,11 +101,26 @@ def test_wrapper_is_executable_and_valid_bash():
     subprocess.run(["bash", "-n", str(WRAPPER)], check=True, timeout=30)
 
 
-def _run_wrapper(tmp_path: Path, make_exit: int) -> tuple[subprocess.CompletedProcess, Path]:
+def _run_wrapper(tmp_path: Path, make_exit: int, *, venv_python_exit: int | None = None,
+                 extra_env: dict | None = None) -> tuple[subprocess.CompletedProcess, Path]:
     checkout = tmp_path / "checkout"
     (checkout / "scripts").mkdir(parents=True)
     script = checkout / "scripts" / "nightly_local_ci.sh"
     shutil.copy2(WRAPPER, script)
+    if venv_python_exit is not None:
+        # A stub .venv interpreter: the settings probe (`-c ...`) fails so the
+        # wrapper falls back to LOCAL_DATA_ROOT; any other call is recorded.
+        venv_bin = checkout / ".venv" / "bin"
+        venv_bin.mkdir(parents=True)
+        stub = venv_bin / "python3"
+        stub.write_text(
+            "#!/bin/bash\n"
+            'if [ "$1" = "-c" ]; then exit 1; fi\n'
+            f'echo "venv python called with: $*" >> "{tmp_path}/python_calls"\n'
+            'echo "fake regen output"\n'
+            f"exit {venv_python_exit}\n"
+        )
+        stub.chmod(0o755)
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -123,6 +138,7 @@ def _run_wrapper(tmp_path: Path, make_exit: int) -> tuple[subprocess.CompletedPr
         "PATH": f"{bin_dir}:/usr/bin:/bin",
         "HOME": str(tmp_path / "home"),
         "LOCAL_DATA_ROOT": str(data_root),
+        **(extra_env or {}),
     }
     proc = subprocess.run(["/bin/bash", str(script)], env=env, capture_output=True,
                           text=True, timeout=60)
@@ -196,3 +212,42 @@ def test_a_deferred_run_exits_zero_and_says_deferred(tmp_path):
 def test_wrapper_deferred_code_matches_local_ci():
     from scripts import local_ci
     assert f"EX_DEFERRED={local_ci.EX_DEFERRED}" in WRAPPER.read_text()
+
+
+# ── Settings artifacts step (scripts/regenerate_settings_artifacts.py) ──────────
+
+@pytest.mark.skipif(not Path("/bin/bash").exists(), reason="needs /bin/bash")
+def test_wrapper_regenerates_settings_artifacts_with_push_before_the_suite(tmp_path):
+    proc, log_dir = _run_wrapper(tmp_path, 0, venv_python_exit=0)
+    assert proc.returncode == 0, proc.stderr
+    calls = (tmp_path / "python_calls").read_text()
+    assert f"{tmp_path / 'checkout'}/scripts/regenerate_settings_artifacts.py --push" in calls
+    text = (log_dir / "latest.log").read_text()
+    assert text.index("settings artifacts: exit=0") < text.index("fake make called with")
+    status = (log_dir / "settings_artifacts_status").read_text()
+    assert "exit=0" in status
+
+
+@pytest.mark.skipif(not Path("/bin/bash").exists(), reason="needs /bin/bash")
+@pytest.mark.parametrize("make_exit", [0, 3])
+def test_a_failed_regeneration_never_changes_the_ci_exit_code(tmp_path, make_exit):
+    proc, log_dir = _run_wrapper(tmp_path, make_exit, venv_python_exit=4)
+    assert proc.returncode == make_exit, proc.stderr
+    assert "exit=4" in (log_dir / "settings_artifacts_status").read_text()
+    assert f"exit={make_exit}" in (log_dir / "last_status").read_text()
+
+
+@pytest.mark.skipif(not Path("/bin/bash").exists(), reason="needs /bin/bash")
+def test_regeneration_can_be_turned_off(tmp_path):
+    proc, log_dir = _run_wrapper(tmp_path, 0, venv_python_exit=0,
+                                 extra_env={"NIGHTLY_REGEN_SETTINGS_ARTIFACTS": "0"})
+    assert proc.returncode == 0, proc.stderr
+    assert not (tmp_path / "python_calls").exists()
+    assert "skipped (disabled)" in (log_dir / "settings_artifacts_status").read_text()
+
+
+@pytest.mark.skipif(not Path("/bin/bash").exists(), reason="needs /bin/bash")
+def test_regeneration_is_skipped_without_a_venv(tmp_path):
+    proc, log_dir = _run_wrapper(tmp_path, 0)
+    assert proc.returncode == 0, proc.stderr
+    assert "skipped (no .venv)" in (log_dir / "settings_artifacts_status").read_text()

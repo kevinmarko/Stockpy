@@ -169,6 +169,11 @@ README.md ledger.
 | L4 | ETF trend following vs 60/40 | lab sleeves + backtest | proposed 2026-11-25; new Pilot, needs operator OK | [l4_etf_trend.md](l4_etf_trend.md) |
 | F1 | HAR, GJR-GARCH or a blend vs EWMA volatility | replay + shadow | registered 2026-11-25 | [f1_volatility.md](f1_volatility.md) |
 | F2 | Adaptive conformal bands vs today's Monte Carlo bands | replay + shadow | registered 2026-11-25; waits on the Monte Carlo band fix | [f2_bands.md](f2_bands.md) |
+| L5 | Last week's biggest losers vs the equal-weight universe | lab sleeves + backtest | registered 2026-11-25 (added later the same day, see dated notes) | [l5_short_term_reversal.md](l5_short_term_reversal.md) |
+| L6 | Lowest-volatility fifth vs the equal-weight universe | lab sleeves + backtest | registered 2026-11-25 (added later) | [l6_low_volatility.md](l6_low_volatility.md) |
+| L7 | Top positive earnings surprises vs all recent reporters | lab sleeves + backtest | registered 2026-11-25 (added later); window set by a coverage pass | [l7_earnings_drift.md](l7_earnings_drift.md) |
+| L8 | Sector-neutral earnings yield vs the equal-weight universe | lab sleeves + backtest | registered 2026-11-25 (added later) | [l8_value.md](l8_value.md) |
+| L9 | 20 seeded random strategies: the luck benchmark, never adopted | backtest only | registered 2026-11-25 (added later) | [l9_random_lottery.md](l9_random_lottery.md) |
 
 F3 (does the forecast-alignment signal earn its weight) is not a lab study:
 it is answered by the forecast scoring work in PR #1376 (forecast scoring
@@ -237,3 +242,109 @@ on one bar series, with a re-score tool) once that lands.
      counted in each arm's `cost_price_fallbacks`.
   5. Arm summaries: the names held over a window include the book held on
      its first day (the last fill on or before it).
+- 2026-11-25 (L5 to L9 added, before any of their data was read; nothing
+  above is changed by this note). Recorded here, append-only.
+
+  **Operator decisions of 2026-11-25.**
+  1. Five new strategy groups: L5 short-term reversal, L6 low volatility,
+     L7 post-earnings drift, L8 sector-neutral value, L9 the random-strategy
+     lottery (a benchmark only, never adopted). Files in the index above.
+  2. Lab cash comes from a **separate $50,000 lab paper ledger**, not a share
+     of the main $1M paper account. This settles rule 2's open call.
+  3. The new groups follow the lab schedule: backtest first in phase 1,
+     paper trading from 2027-01-04 only for arms that pass the gate (rule 4).
+     A group whose backtest read is not written into its file by then starts
+     on the first trading day of the month after its read, and its fidelity
+     and edge reads move by the same amount.
+
+  **A new shared control, `lab/control/equal_weight`.** Every name in the lab
+  universe at equal weight, fully invested, rebalanced monthly, with
+  `TieredCostModel` costs. It is the primary control for L5, L6 and L8 (one
+  arm instead of three, which saves $10,000) and the benchmark for L9's
+  e_t. Unlike `lab/control/random` (rule 5, a sanity floor only), it *is* a
+  primary comparison for those three groups. L7 has its own control (all
+  recent reporters), explained in its file. Holding 500 names on $5,000 is
+  about $10 a name, so the paper broker must support fractional shares for
+  this arm; phase 2 checks that before it trades.
+
+  **Multiple testing: PROPOSAL, awaiting the operator's sign-off, not in
+  force.** Until signed off, each group's decision rule stays exactly as
+  written in its file.
+
+  With k groups that each test at a one-sided α = 0.05 and that all have no
+  real edge, the chance that at least one passes by luck is 1 − 0.95^k
+  (exact if the tests are independent; the shared controls make them
+  somewhat dependent, which lowers it a little):
+
+  | k | 1 − 0.95^k |
+  |---|---|
+  | 4 (L1 to L4, the bound in the ledger above) | 18.5% |
+  | 5 | 22.6% |
+  | 8 (L1 to L8, the groups that can adopt) | 33.7% |
+  | 9 | 37.0% |
+  | 20 | 64.2% |
+
+  L9 is not counted in k because it can never be adopted, so the honest
+  count for the lab is 8 (7 while L4 is only proposed). The 19% in the
+  "Adoption ledger" paragraph above was written for 4 groups; with 8 it is
+  about 34%.
+
+  Proposed guard, two parts, both required for adoption on top of each
+  group's own rule:
+  - **(A) Holm across the groups' backtest p-values.** Sort the m backtest
+    one-sided p-values (one per group whose backtest read was run) from
+    smallest to largest, p(1) ≤ ... ≤ p(m). Group (i) passes only if
+    p(j) ≤ 0.05 / (m − j + 1) for every j ≤ i. With m = 8 the thresholds are
+    0.00625, 0.00714, 0.00833, 0.0100, 0.0125, 0.0167, 0.0250 and 0.0500.
+    Holm keeps the chance of any false adoption at or below 5% whatever the
+    dependence between groups, which matters here because L5, L6 and L8
+    share a control and L3 and L6 overlap.
+    Cost, shown plainly: the smallest p must clear z = 2.498 instead of
+    1.645, so z + z₀.₈₀ rises from 2.487 to 3.339 and every detectable
+    Sharpe gain in the study files grows by a factor of 1.34 for the first
+    group tested (L1's backtest: from about 0.25 to about 0.34). Holm's
+    later steps are easier, down to the plain 0.05 for the last.
+  - **(B) Beat the lottery.** The group's treatment arm must have a higher
+    annualized mean e_t (its net return minus `lab/control/equal_weight`'s)
+    than the 90th percentile of L9's 20 random strategies over the same
+    window ([l9_random_lottery.md](l9_random_lottery.md)). This is an
+    empirical bar, not a test: "better than about 18 of 20 random rules".
+
+  Timing of the sign-off matters. If the guard is signed off before the
+  first lab backtest read is run, it binds every group. If any backtest
+  read already exists when it is signed, it binds only the groups not yet
+  read, and for the others it is reported but cannot change their decision,
+  because choosing a stricter rule after seeing a result is the kind of
+  choice pre-registration exists to stop. Either way, both guards are
+  computed and printed beside each backtest read from now on, as
+  exploratory numbers.
+
+  **Cash check: the $50,000 ledger does NOT fit every arm.** Counting every
+  arm that could get paper cash if it passes the gate, at $5,000 each:
+
+  | Group | Paper arms | Cash |
+  |---|---|---|
+  | L1 | raw, managed | $10,000 |
+  | L2 | blend, gbm | $10,000 |
+  | L3 | multifactor, quality | $10,000 |
+  | L4 (proposed) | sixty_forty, trend | $10,000 |
+  | `lab/control/random` | 1 | $5,000 |
+  | L5, L6, L8 | losers, low_vol, cheap | $15,000 |
+  | `lab/control/equal_weight` | 1 | $5,000 |
+  | L7 | all_reporters, top_surprise | $10,000 |
+  | L9 | none on paper by default | $0 |
+  | **Total** | **15 arms** | **$75,000** (or $65,000 without L4) |
+
+  That is $25,000 over the ledger ($15,000 without L4). Only arms that pass
+  the gate get cash, so the real need may well be lower, but the lab must
+  not discover the shortfall on 2027-01-04. **Not decided here; for the
+  operator to choose**, for example:
+  1. A larger lab ledger: $75,000 covers every arm; about $80,000 leaves a
+     cushion for cost drift and fractional-share rounding.
+  2. Fewer paper arms: keep $50,000 and a fixed priority order, set now,
+     for which passing arms get cash (for example L1, L3, L2, L4 as already
+     registered, then L5 to L8 by index order), with the rest backtest-only.
+  3. Less cash per arm in the new groups only (for example $3,000 for L5 to
+     L8 and the equal-weight control: $18,000, total $63,000, still over),
+     which also changes their cost profile; cutting every arm to $3,333
+     would change L1 to L4's registered rule 2 and needs its own dated note.

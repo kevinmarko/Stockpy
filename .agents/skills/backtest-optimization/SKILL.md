@@ -25,8 +25,8 @@ description: >-
 **Deliberate design choice: this skill points at `strategy-validation`
 (`.agents/skills/strategy-validation/SKILL.md`) rather than re-deriving its
 own copy of the diagnosis playbook.** That sibling skill already documents,
-in 260 lines with exact line-number citations, the gate logic
-(`validation/harness.py:262`), the CLI, the failure-mode → fix-lever mapping
+with exact line-number citations, the gate logic
+(`validation/harness.py:431`), the CLI, the failure-mode → fix-lever mapping
 distilled from the real 2026-07 fix series (`docs/VALIDATION_STRATEGY_FIX_LOG.md`),
 and the mandatory two-place documentation step. Forking that into a second,
 independently-drifting copy here would violate this repo's own DRY
@@ -49,7 +49,8 @@ elsewhere, and never loosen them to force a pass (see
 | Max Drawdown | `< 30%` |
 
 `ValidationReport.deployable` is `True` iff all four pass (plus the stress
-gate below, when applicable) — see `strategy-validation` §1 for the exact
+gate below, when applicable, and a universe-coverage guard: >= 90% of a
+cross-sectional strategy's declared universe must have been fetched) — see `strategy-validation` §1 for the exact
 boolean composition and NaN fail-closed behavior.
 
 **Options-selling addendum**: any premium-selling strategy (Put Credit
@@ -63,7 +64,9 @@ windows in `validation/stress_scenarios.py` (`OCT_2008`, `FEB_2018`,
 `MAR_2020`, `AUG_2024`). Deployable requires max drawdown `< 50%` during
 stress AND account survival in **every** window — fails closed (never
 deployable) if `stress_returns_fn` is omitted for an options-selling
-strategy. See `strategy-validation` §1 for the exact gate wiring.
+strategy. (No entry in today's `STRATEGY_REGISTRY` uses it: the options-selling
+adapters were archived with the options desk.) See `strategy-validation` §1 for
+the exact gate wiring.
 
 ## Exact commands
 
@@ -125,7 +128,7 @@ prevent.
 | What | Where |
 |---|---|
 | Gate thresholds | `validation/thresholds.py` |
-| `deployable` property | `validation/harness.py:262` |
+| `deployable` property | `validation/harness.py:431` |
 | Options-selling stress gate | `validation/stress_scenarios.py` |
-| `STRATEGY_REGISTRY` | `scripts/refresh_validations.py:2207` |
+| `STRATEGY_REGISTRY` | `scripts/refresh_validations.py:4384` |
 | Full diagnosis playbook + doc template | `.agents/skills/strategy-validation/SKILL.md` |

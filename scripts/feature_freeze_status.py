@@ -13,7 +13,12 @@ A "quality" block (hold times, close reasons, entry clumping, open P&L, sector
 concentration, and ``entry_runup``: entry score, 20d/60d pre-entry run-up from
 ``price_bars`` closes strictly before the entry date, result, correlations,
 score>=90 split, entry clustering and exit mix; see
-docs/known_issues/paper_pipeline_losses_regime_flip_entries_2026_11.md) is reported alongside but never affects the gate or exit code.
+docs/known_issues/paper_pipeline_losses_regime_flip_entries_2026_11.md, and
+``independence``: trades per ET entry session, the mean trade return and the
+bootstrap Kelly 5th percentile with trade-resampled vs session-resampled 95%
+intervals, the analytic design effect and effective n with 95% intervals (None
+below 10 sessions; effective n never above n and an upper bound) -- see
+``validation/cluster_bootstrap.py``) is reported alongside but never affects the gate or exit code.
 Open positions are marked from stored ``price_bars`` closes (no network);
 ``--live-quotes`` opts in to live quotes. Unmeasurable values are None.
 
@@ -23,6 +28,13 @@ charging entry commission + fees into realized P&L then, and no record of the
 older entry costs exists (``paper_orders`` has no commission column), so they
 are disclosed (``entry_costs_unrecorded``, ``entry_costs_unrecorded_open``,
 ``pnl_basis``), never estimated into the total.
+
+``kelly_pace`` (``sizing/kelly_pace.py``, backlog F5) reports how fast the
+production Kelly sample is filling: qualifying closes per week over a trailing
+window, ``sizing.kelly.MIN_TRADES_REQUIRED``, the trades still needed and a
+straight-line projected date, or ``unavailable`` with a reason (pace 0, too
+few weeks of data). It reads the transactions ``trades`` ledger Kelly reads,
+not the paper ledger this gate counts, and never changes the gate.
 
 Exit codes: 0 = the minimum (``--min``, default 30) is reached; 2 = still
 frozen. It never writes anything.
@@ -80,6 +92,7 @@ _ET = ZoneInfo("America/New_York")
 _STALE_MARK_DAYS = 4  # shown, never hidden: an older mark is flagged in the text output
 _LOW_SAMPLE_N = 10
 _UNAVAILABLE = "unavailable"
+DEFAULT_INDEPENDENCE_BOOTSTRAPS = 10_000  # resamples for the "independence" block (--bootstraps)
 
 logger = logging.getLogger(__name__)
 
@@ -352,6 +365,7 @@ def build_quality(own_closed: List[Dict[str, Any]], open_rows: List[Dict[str, An
                   *, now: datetime, is_option: Callable[[str], bool], source: str,
                   scores: Optional[Dict[str, Optional[float]]] = None,
                   runup_fn: Optional[Callable[[str, Optional[str]], Dict[int, Optional[float]]]] = None,
+                  n_bootstraps: int = DEFAULT_INDEPENDENCE_BOOTSTRAPS,
                   ) -> Dict[str, Any]:
     marked = mark_open_positions(open_rows, marks, now=now, is_option=is_option,
                                  sectors=sectors, source=source)
@@ -359,6 +373,7 @@ def build_quality(own_closed: List[Dict[str, Any]], open_rows: List[Dict[str, An
         runup_fn = lambda _s, _d: {n: None for n in RUNUP_WINDOWS}  # noqa: E731
     return {
         "entry_runup": build_entry_runup(own_closed, open_rows, marked, scores or {}, runup_fn),
+        "independence": independence_stats(own_closed, n_bootstraps=n_bootstraps),
         "holding_period": holding_period_stats(own_closed),
         "close_reasons": close_reason_counts(own_closed),
         "entries": entry_date_stats(own_closed, open_rows),
@@ -369,6 +384,110 @@ def build_quality(own_closed: List[Dict[str, Any]], open_rows: List[Dict[str, An
                            "open_pipeline_positions": len(open_rows)},
         "mark_source": source,
     }
+
+
+# --------------------------------------------------------------------------
+# Independent bets: session-clustered statistics (observability only)
+#
+# Trades entered in the same ET session share one market day and one scoring
+# pass, so their outcomes are correlated. Resampling whole sessions instead of
+# single trades shows how much the sample really knows (design effect,
+# effective n). REPORTING ONLY: production Kelly is unchanged
+# (sizing/kelly.py::aggregate_kelly_lower_bound).
+# --------------------------------------------------------------------------
+
+
+def _kelly_fraction_cap() -> tuple:
+    """Production KELLY_FRACTION / KELLY_CAP, so the diagnostic Kelly uses the same knobs."""
+    try:
+        from settings import settings as _s
+
+        return float(_s.KELLY_FRACTION), float(_s.KELLY_CAP), "settings"
+    except Exception as exc:  # noqa: BLE001 -- disclosed, never silent
+        logger.debug("kelly settings unreadable: %s", exc)
+        return 0.5, 0.20, "field defaults (settings unreadable)"
+
+
+def independence_stats(own_closed: List[Dict[str, Any]], *,
+                       n_bootstraps: int = DEFAULT_INDEPENDENCE_BOOTSTRAPS) -> Dict[str, Any]:
+    """Session-clustered view of the counted closed trades (never raises)."""
+    try:
+        from validation.cluster_bootstrap import DEFAULT_SEED, cluster_bootstrap_stats
+
+        fraction, cap, knob_source = _kelly_fraction_cap()
+        rets = [_trade_result_closed(t) for t in own_closed]
+        sessions = [_entry_et_date(t.get("entry_ts")) for t in own_closed]
+        out = cluster_bootstrap_stats(
+            [float("nan") if r is None else r for r in rets], sessions,
+            n_bootstraps=n_bootstraps, seed=DEFAULT_SEED, fraction=fraction, cap=cap)
+    except Exception as exc:  # noqa: BLE001 -- informational block; the gate never depends on it
+        logger.warning("feature_freeze_status: independence stats failed: %s", exc)
+        return {"error": f"{type(exc).__name__}: {exc}"}
+    out["cluster_unit"] = "entry session (US/Eastern date of entry_ts)"
+    out["return_basis"] = "side-aware price return (exit - entry) / entry, per closed trade"
+    out["n_without_return_or_session"] = out.pop("n_dropped")
+    out["kelly"]["knob_source"] = knob_source
+    out["kelly"]["basis"] = (
+        "diagnostic only: these counted paper_closed_trades rows, all of them; production Kelly "
+        "reads the transactions ledger since KELLY_SAMPLE_START_DATE (last 100 trades)")
+    return out
+
+
+def _fmt_ci(ci: Optional[Dict[str, float]], spec: str = "+.1%") -> str:
+    return "n/a" if ci is None else f"({ci['low']:{spec}}, {ci['high']:{spec}})"
+
+
+def format_independence(ind: Optional[Dict[str, Any]]) -> List[str]:
+    if not ind or "error" in ind:
+        return ["  Independent bets: unavailable" + (f" ({ind['error']})" if ind else "")]
+    r = ind["reasons"]
+    per = ", ".join(f"{k}={v}" for k, v in ind["trades_per_cluster"].items()) or "none"
+    lines = [
+        "",
+        f"Independent bets ({ind['n_trades']} closed trades with a return; "
+        f"{ind['n_without_return_or_session']} without a return or entry time; "
+        f"B={ind['n_bootstraps']}, seed {ind['seed']})",
+        f"  Entry sessions: {ind['n_clusters']} distinct; trades per session: {per}",
+        f"  Largest session {_fmt(ind['max_cluster_share'], '.0%')} of trades; "
+        f"top 3 sessions {_fmt(ind['top3_cluster_share'], '.0%')}",
+        f"  Mean trade return {_fmt(ind['mean_return'], '+.2%')}; 95% CI resampling trades "
+        f"{_fmt_ci(ind['mean_ci_iid'])}" + (f" [{r['iid']}]" if 'iid' in r else "")
+        + f"; resampling sessions {_fmt_ci(ind['mean_ci_cluster'])}"
+        + (f" [{r['cluster']}]" if 'cluster' in r else ""),
+        _design_effect_line(ind),
+    ]
+    k = ind["kelly"]
+    if k.get("reason") and k.get("iid") is None:
+        lines.append(f"  Bootstrap Kelly (diagnostic): unavailable ({k['reason']})")
+    else:
+        iid, cl = k.get("iid"), k.get("cluster")
+        lines.append(
+            f"  Bootstrap Kelly 5th pct (diagnostic, fraction {k['fraction']:g}, cap {k['cap']:g}): "
+            f"resampling trades {_fmt(iid and iid['k5'], '.4f')}, resampling sessions "
+            f"{_fmt(cl and cl['k5'], '.4f')}" + (f" [{k['reason']}]" if k.get("reason") else "")
+            + f"; point {_fmt(k['point'], '.4f')}")
+    for note in [*ind["notes"], *k.get("notes", [])]:
+        lines.append(f"  Note: {note}")
+    if ind.get("effective_n_caveat"):
+        lines.append(f"  Note: {ind['effective_n_caveat']}")
+    return lines
+
+
+def _design_effect_line(ind: Dict[str, Any]) -> str:
+    """Design effect + effective n with their 95% intervals, or the reason they are None."""
+    r = ind.get("reasons") or {}
+    deff, n = ind.get("design_effect"), ind["n_trades"]
+    if deff is None:
+        return f"  Design effect / effective n: n/a [{r.get('design_effect', 'unavailable')}]"
+    dci, nci = ind.get("design_effect_ci"), ind.get("effective_n_ci")
+    icc = ind.get("icc")
+    line = (f"  Design effect {deff:.2f} (95% CI {_fmt_ci(dci, '.2f')}"
+            + (f"; ICC {icc:.2f}" if icc is not None else "") + ")"
+            f" -> effective n {_fmt(ind.get('effective_n'), '.1f')} "
+            f"(95% CI {_fmt_ci(nci, '.1f')}) of {n}, an upper bound")
+    if r.get("design_effect"):
+        line += f" [{r['design_effect']}]"
+    return line
 
 
 # --------------------------------------------------------------------------
@@ -459,7 +578,8 @@ def _trade_result_closed(t: Dict[str, Any]) -> Optional[float]:
     entry, exit_ = _finite(t.get("entry_price")), _finite(t.get("exit_price"))
     if entry is None or exit_ is None or entry <= 0:
         return None
-    sign = -1.0 if str(t.get("side") or "").upper() == "SHORT" else 1.0
+    # transactions_store closed rows carry the position side: "buy" long, "sell" short.
+    sign = -1.0 if str(t.get("side") or "").upper() in ("SHORT", "SELL") else 1.0
     return sign * (exit_ - entry) / entry
 
 
@@ -638,7 +758,8 @@ def _live_marks(symbols: List[str]) -> Dict[str, Dict[str, Any]]:
 
 
 def collect_quality(store: Any, own_closed: List[Dict[str, Any]], *, live_quotes: bool = False,
-                    now: Optional[datetime] = None) -> Dict[str, Any]:
+                    now: Optional[datetime] = None,
+                    n_bootstraps: int = DEFAULT_INDEPENDENCE_BOOTSTRAPS) -> Dict[str, Any]:
     from data.paper_account_store import _is_option_symbol
     now = now or datetime.now(timezone.utc)
     open_rows = _read_open_pipeline_rows(store)
@@ -654,7 +775,8 @@ def collect_quality(store: Any, own_closed: List[Dict[str, Any]], *, live_quotes
         store.engine, [r.get("entry_snapshot_id") for r in [*own_closed, *open_rows]])
     return build_quality(own_closed, open_rows, marks, sectors, now=now,
                          is_option=_is_option_symbol, source=source, scores=scores,
-                         runup_fn=lambda sym, d: _read_pre_entry_runups(store.engine, sym, d))
+                         runup_fn=lambda sym, d: _read_pre_entry_runups(store.engine, sym, d),
+                         n_bootstraps=n_bootstraps)
 
 
 def _fmt(v: Optional[float], spec: str, na: str = "n/a") -> str:
@@ -703,12 +825,14 @@ def format_quality(q: Dict[str, Any]) -> List[str]:
             + (f"; {sc['n_unknown_sector']} unknown" if sc["n_unknown_sector"] else ""))
     else:
         lines.append("  Sector concentration: unavailable")
+    lines.extend(format_independence(q.get("independence")))
     lines.extend(format_entry_runup(q.get("entry_runup")))
     return lines
 
 
 def collect_status(min_trades: int = FREEZE_MIN_TRADES, *, live_quotes: bool = False,
-                   store: Any = None) -> Dict[str, Any]:
+                   store: Any = None, kelly_closed_df: Any = None,
+                   n_bootstraps: int = DEFAULT_INDEPENDENCE_BOOTSTRAPS) -> Dict[str, Any]:
     """The full freeze status dict: ``summarize(...)`` plus a ``quality`` block.
 
     The one shared entry point for the CLI (``main``) and the Pilots API's
@@ -717,7 +841,9 @@ def collect_status(min_trades: int = FREEZE_MIN_TRADES, *, live_quotes: bool = F
     raise (callers decide how to degrade). The quality block is informational
     only: its own failure becomes ``{"error": ...}`` and never changes the
     gate fields. It reads the database only (no network) unless
-    ``live_quotes`` is set.
+    ``live_quotes`` is set. ``kelly_pace`` (``sizing/kelly_pace.py``) is the
+    Kelly sample's pace and projected fill date, read from the transactions
+    ledger Kelly reads (``kelly_closed_df`` overrides that read, for tests).
     """
     if store is None:
         from data.paper_account_store import PaperAccountStore
@@ -748,10 +874,34 @@ def collect_status(min_trades: int = FREEZE_MIN_TRADES, *, live_quotes: bool = F
     # gate result or the exit code, both of which are fixed by ``s`` above.
     try:
         own_closed, _excluded = pipeline_owned(closed)
-        s["quality"] = collect_quality(store, own_closed, live_quotes=live_quotes)
+        s["quality"] = collect_quality(store, own_closed, live_quotes=live_quotes,
+                                       n_bootstraps=n_bootstraps)
     except Exception as exc:  # noqa: BLE001
         s["quality"] = {"error": f"{type(exc).__name__}: {exc}"}
+    # Kelly sample pace / ETA (backlog F5): informational, never changes the
+    # gate. Reads the transactions ``trades`` ledger Kelly reads (not the paper
+    # ledger counted above) and never raises.
+    from sizing.kelly_pace import collect_kelly_pace
+
+    s["kelly_pace"] = collect_kelly_pace(kelly_closed_df)
     return s
+
+
+def format_kelly_pace(k: Optional[Dict[str, Any]]) -> str:
+    """One line: Kelly sample size, pace and projected fill date (or why not)."""
+    if not k:
+        return "Kelly sample pace: unavailable"
+    if k.get("n_sample") is None:
+        return f"Kelly sample pace: unavailable ({k.get('reason')})"
+    pace = k.get("trades_per_week")
+    pace_txt = "n/a" if pace is None else f"{pace:.2f}/week over {k.get('observed_weeks', 0):.1f} weeks"
+    head = (f"Kelly sample: {k['n_sample']} of {k['kelly_min_trades']} model trades since "
+            f"{k.get('kelly_sample_start_date') or 'the start'} ({k['trades_needed']} needed); pace {pace_txt}")
+    if k.get("status") == "projected":
+        return f"{head}; projected full around {k['projected_date']} (straight line)"
+    if k.get("status") == "reached":
+        return f"{head}; sample full"
+    return f"{head}; projected date unavailable ({k.get('reason')})"
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -760,9 +910,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--live-quotes", action="store_true",
                         help="mark open positions from live quotes (network) instead of stored closes")
+    parser.add_argument("--bootstraps", type=int, default=DEFAULT_INDEPENDENCE_BOOTSTRAPS,
+                        help="bootstrap resamples for the independent-bets block (default 10000)")
     args = parser.parse_args(argv)
 
-    s = collect_status(args.min, live_quotes=args.live_quotes)
+    s = collect_status(args.min, live_quotes=args.live_quotes, n_bootstraps=args.bootstraps)
 
     if args.json:
         print(json.dumps(s, indent=2))
@@ -791,6 +943,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                   "their eventual realized P&L will be gross of entry costs too.")
         for ex in s["excluded_pipeline_trades"]:
             print(f"Excluded from the count: trade {ex['trade_id']} {ex['symbol']} -- {ex['reason']}")
+        print(format_kelly_pace(s.get("kelly_pace")))
         for line in format_quality(s["quality"]):
             print(line)
     return 0 if s["freeze_can_end"] else 2

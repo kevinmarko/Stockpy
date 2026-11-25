@@ -6,7 +6,7 @@ description: Run, launch, and drive this repo's own MCP server, investyo_mcp_ser
 # Run InvestYo MCP Server
 
 `investyo_mcp_server.py` (repo root) is this repo's own MCP server: a `FastMCP`
-app (from the `mcp` SDK's `mcp.server.fastmcp`) exposing ~76 read/analytics
+app (from the `mcp` SDK's `mcp.server.fastmcp`) exposing ~77 read/analytics
 tools over the InvestYo Quant Platform (portfolio, signals, backtests, pilots,
 options, prompt registry, etc.) to an MCP client such as Claude Desktop or
 Claude Code. It is advisory-only -- no live order-submission tool exists.
@@ -28,9 +28,9 @@ calls one read-only tool, and prints the actual result.
 - The `mcp` Python SDK, pinned `mcp<2.0.0` in `requirements.txt` (2.0.0 was a
   breaking rewrite that removed `FastMCP`; this server has not been migrated).
   In this environment it was **already installed** in the repo's `.venv`
-  (Python 3.12) at version 1.28.1 -- confirmed via:
+  (Python 3.12) at version 1.28.1 when first written (1.30.0 when re-checked 2026-11-25) -- confirmed via:
   ```
-  /Users/kevinlee/Stockpy-live/.venv/bin/python -m pip show mcp
+  .venv/bin/python -m pip show mcp
   ```
   No `pip install` was actually needed in this session. If your environment's
   `.venv` doesn't have it, install with `.venv/bin/pip install "mcp<2.0.0"`.
@@ -39,8 +39,10 @@ calls one read-only tool, and prints the actual result.
   defaults are enough for a fresh clone. It falls back to `AAPL, MSFT, JNJ,
   AGNC` as the active universe when `DEFAULT_TICKERS` is unset, and to the
   local SQLite DB at `settings.LOCAL_DATA_ROOT` (default `~/.stockpy_local`)
-  for its DB metrics, creating it read-only-safe with all-zero counts if it
-  doesn't exist yet.
+  for its DB metrics. The DB is opened read-only: if the file doesn't exist at
+  all, the `Database Metrics` section reports `Error querying DB stats: ... not
+  found` (honest, not fabricated zeros); zero counts appear only when the DB
+  exists with empty tables.
 - **A `.venv` for THIS specific worktree may not exist** (git worktrees don't
   each get their own `.venv` automatically). If `ls .venv` in your worktree
   comes up empty, point the driver at another checkout's `.venv/bin/python`
@@ -50,15 +52,16 @@ calls one read-only tool, and prints the actual result.
 
 ## Run (agent path)
 
-From the repo root (adjust the interpreter path if your own worktree has its
-own `.venv`):
+From the repo root. `<live checkout, e.g. ~/Stockpy-live>` is the operator's main
+checkout (the one with a real `.venv`); the name is not fixed, so substitute your
+own path, or use `.venv/bin/python` if your worktree has its own `.venv`:
 
 ```
-/Users/kevinlee/Stockpy-live/.venv/bin/python .claude/skills/run-investyo-mcp/driver.py
+<live checkout, e.g. ~/Stockpy-live>/.venv/bin/python .claude/skills/run-investyo-mcp/driver.py
 ```
 
 This calls `get_universe_status` (no arguments) by default -- a read-only
-tool with the fewest external dependencies of the 76 registered tools: it
+tool with the fewest external dependencies of the 77 registered tools: it
 reads `settings.DEFAULT_TICKERS`, an optional local `watch_rules.yaml`, and
 three `SELECT COUNT(*)` queries against the local SQLite DB, each wrapped in
 its own `try/except` so a missing table or file degrades to a message instead
@@ -72,9 +75,9 @@ as CLI arguments, e.g. `driver.py get_regime_status`.
 pipeline has actually run):
 
 ```
-Connected. Server: InvestyoPlatform v1.28.1 (protocol 2025-11-25)
+Connected. Server: InvestyoPlatform v1.30.0 (protocol 2025-11-25)
 
-Discovered 76 tools:
+Discovered 77 tools:
   - list_registry_prompts
   - get_doc
   ...
@@ -102,16 +105,19 @@ Symbol | Alert Trigger | Threshold | Priority | Label
 ```
 
 A `0`-row `Database Metrics` section is expected and correct on a fresh
-clone/sandbox with no pipeline runs yet -- it is not a failure.
+clone/sandbox whose DB exists but has no pipeline runs yet -- it is not a failure.
+If `~/.stockpy_local/quant_platform.db` doesn't exist at all (verified on a
+fresh container, 2026-11-25) the section instead shows `Error querying DB stats:
+<path> not found`; the tool call itself still succeeds with `isError=False`.
 
 ## Gotchas / Troubleshooting
 
 - **This worktree has no `.venv` of its own.** `ls .venv` in the
   `skill-generator-gemini-mcp-15dff6` worktree returns nothing (only the main
-  checkout at `/Users/kevinlee/Stockpy-live/.venv` has one, Python 3.12 with
+  checkout (`<live checkout, e.g. ~/Stockpy-live>/.venv`) has one, Python 3.12 with
   `mcp==1.28.1` already installed). The fix used in this session was simply
   to invoke the driver with the main checkout's interpreter directly
-  (`/Users/kevinlee/Stockpy-live/.venv/bin/python .../driver.py`) rather than
+  (`<live checkout>/.venv/bin/python .../driver.py`) rather than
   assuming a local `.venv/bin/python` exists -- the server code and its
   dependencies aren't worktree-specific, so any `.venv` built from this
   repo's `requirements.txt` works. If you hit `ModuleNotFoundError: No module
@@ -133,7 +139,7 @@ clone/sandbox with no pipeline runs yet -- it is not a failure.
   imported cleanly with zero env vars set (`import investyo_mcp_server` at a
   Python prompt returns immediately, no `MCP_OAUTH_ENABLED` or DB setup
   needed for the default bearer-token-less stdio path), `list_tools()`
-  returned all 76 tools, and `get_universe_status` returned real (if empty)
+  returned all 77 tools, and `get_universe_status` returned real (if empty)
   data on the first call -- no missing-credential or network-egress errors
   were hit for this particular tool. A tool that touches a broker
   (`get_robinhood_account_snapshot`), a paid data API (`get_quote`,

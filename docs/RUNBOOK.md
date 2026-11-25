@@ -1042,6 +1042,32 @@ round trips while the pipeline's conviction positions stay open and never count:
   symbols are not marked.
 - **Sector concentration**: share of open cost basis by sector, from the latest stored fundamentals
   snapshot (not point in time); unknown sectors are counted separately.
+- **Independent bets** (JSON: `quality.independence`): trades per entry session (the US/Eastern
+  date of `entry_ts`), the largest and top-3 session shares, the mean trade return with two 95%
+  bootstrap intervals (resampling single trades, and resampling whole entry sessions), the design
+  effect and the effective n with 95% intervals (only from 10 sessions up), and the bootstrap Kelly
+  5th percentile under both schemes (`--bootstraps N`, default 10,000, fixed seed 42;
+  `validation/cluster_bootstrap.py`; about 0.05 s at B=10,000, so `GET /readiness` stays cheap).
+
+  *Why count sessions, not trades.* Trades entered in the same session share one market day, one
+  regime read and one scoring pass, so when that day goes wrong they go wrong together. Fifteen
+  entries on one day are closer to one bet in fifteen pieces than to fifteen bets. Resampling
+  whole sessions keeps that dependence; resampling trades pretends it isn't there, so when the
+  session interval is clearly wider than the trade interval, "n ≥ 30" overstates what the record
+  shows. The design effect (how much clustering inflates the variance of the mean) is
+  `1 + (m̃ − 1) · ICC`, with `m̃ = Σ(trades per session²) / n` and the one-way ANOVA ICC; its 95%
+  interval comes from the F distribution (assumes roughly normal returns), and the effective n is
+  `n / max(design effect, 1)`, never above n. With fewer than 10 sessions the design effect and
+  effective n are `None` ("too few sessions to estimate"): with 5 sessions any number is noise (an
+  earlier version printed a ratio of the two bootstrap variances, which for iid trades put the
+  effective n above n in most simulated runs). The live record, 33 closes from 5 sessions, is in
+  that case; read the two mean intervals instead. With fewer than 10 sessions the session bootstrap
+  is itself unreliable (its interval tends to be too narrow) and the report says so; with one
+  session there is no session interval (`None` + reason). The report always adds that clustering is
+  by entry session only: multi-day holds overlap other sessions' holds and share their later market
+  moves, which this ignores, so the effective n is an upper bound. The Kelly figures here are a diagnostic: production
+  sizing is still `sizing/kelly.py::aggregate_kelly_lower_bound` on the transactions ledger, which
+  this report never changes.
 
 If the quality block fails it prints `Quality report unavailable: <reason>` (JSON:
 `quality.error`) and the gate result and exit code are unaffected.
@@ -1057,6 +1083,29 @@ python -m observability.trade_postmortem --last 5 --json
 
 Anything that was never persisted (no entry snapshot before 2026-10-09, no `post_trade_evaluation`
 log record for MFE/MAE, no history snapshot near the event) prints as `unavailable (<reason>)`.
+
+To line the live trades up against what the validated paper-rules backtest did (read-only, `mode=ro`,
+no network, `main_pipeline` only, no S1/S2/S3 arm data):
+
+```bash
+python scripts/paper_backtest_reconcile.py --start 2026-09-28 --end 2026-11-25            # live-only diagnostics
+python scripts/paper_backtest_reconcile.py --backtest-trades v3x_trades.json --json       # + gap classes vs the replay
+```
+
+Per trade it prints entry/exit, gross return, SPY over the same span, sessions held, exit reason, the
+ATR stop level the rules would have set (2.5 x the recorded entry ATR when there is one, else ATR14 from stored bars dated **before** the ET entry
+date, so nothing after entry moves it; both ATRs are shown; `--atr-multiple` overrides) and the gap classes
+`stop_not_applied` (not closed by `stop_atr` although a daily close or the exit price breached that
+level; a signal-exit trade is not charged for a breach visible only in its exit session/price; shorts get no stop; the label says the stop was demonstrably live (on/after the first `stop_atr` exit) or "unknown whether stop was active"), `missing_in_backtest`,
+`missing_in_live`, `exit_timing_later` / `_earlier` and `entry_price_gap` (`--match-sessions`,
+default 3; `--entry-gap`, default 1%). The summary gives win rate, average win/loss, payoff and the
+break-even win rate `(1 - p0) / (1 + payoff)` (p0 = zero-return share) for live and backtest, the first exit date of every
+`close_reason` (when each exit rule actually fired live), and live losers' max adverse excursion, post-fill (entry-session close, then later daily lows; highs for shorts) with the whole-day-low version as a second line (`n/a` when bars are missing, never 0). The replay itself cannot run offline (its
+score panel downloads OHLCV) and `refresh_validations` does not persist per-trade lists, so the
+backtest side comes from `--backtest-trades`: a JSON list in `SimResult.trades` shape (e.g.
+`_paper_rules_family(closes)["sims"]["V3X"].trades`). Without it the backtest fields are null and
+the report says so. Bars are dividend-adjusted vs raw live fills, and an intraday-only stop breach
+is invisible on daily bars.
 
 **Cutover 2026-11-17 — scoring parity and honest inputs (Phases 1–2 of
 `.claude/scoring_parity_and_input_defaults_implementation_plan.md`).** From the first daemon cycle
@@ -1126,21 +1175,7 @@ the HMM-agreement levels are settings (`KILLSWITCH_VIX_THRESHOLD_AGREED`,
 `dto_models.MacroEconomicDTO.killSwitch`.
 
 
-### 3.19 A step timed out and left threads running
 
-**Symptom:** the daemon log shows `Cycle abandoned (step '...' timed out ...)` and, about
-`DAEMON_CYCLE_THREAD_JOIN_SECONDS` (default 30) later, `worker thread(s) still running after
-...; freeing the run slot anyway`.
-
-**What it means:** the run is recorded FAILED and the run slot is free, so the next cycle can
-start. The leftover threads write nothing durable, because the cycle is closed
-(`pipeline/cycle_abandon.py`), but they still use CPU and may hold the FMP rate limiter.
-`OrchestratorDaemon.status()["abandoned_threads_alive"]` counts them.
-
-**What to do:** if the count stays above 0 across cycles, a step is wedged on a blocking call.
-Find it from the stall alert's stage name and the log. Restart the stack (`launchctl kickstart -k
-gui/$(id -u)/com.investyo.stack`) to clear the threads. Background:
-`docs/known_issues/daemon_step_timeout_leftover_threads_2026_11.md`.
 ### 3.19 Paper entry discipline and the ATR stop (main_pipeline only)
 
 Three paper-ledger settings (2026-11-20, `execution/paper_entry_rules.py`, detail in
@@ -1378,12 +1413,17 @@ python scripts/rule_study_promotion.py --rollback <id>   # undo one applied chan
   sessions old (from its `today_et`) and was never applied, whether it was waiting, deferred or
   refused. It is never applied automatically; decide by hand. `refused: read_date_unavailable`
   means the read has no usable date (missing, unparseable or in the future).
+- **`refused: sleeve_undecided`** (since 2026-11-25, backlog F2): the frozen paper-sleeve read could
+  not decide for the arm (`sleeve_contradicts` is null: e.g. too few divergent sleeve weeks,
+  capacity-bound, runner coverage), or it claims a sizing-only arm the registry does not confirm.
+  Auto-adoption fails closed; the frozen read never changes, so decide by hand (or let it expire).
+  Before this it applied with a "sleeve: not checked" note.
 - **`failed: audit_store_unreadable`**: the `rule_study_promotions` table could not be read, so
   nothing was written and no row or alert was made. Check the DB (§3.11); the next run retries.
 - **Alerts** repeat for a study still waiting or deferred every 5 runs or 7 days, with the elapsed
   time. The applied alert says when the daemon applies it (next wake with
-  `RUNTIME_FLAGS_REFRESH_ENABLED`, otherwise next restart), the sleeve state ("sleeve: agreed",
-  "not checked — <why>", or "no sleeve" for a sizing-only arm), any other live promotion it is
+  `RUNTIME_FLAGS_REFRESH_ENABLED`, otherwise next restart), the sleeve state ("sleeve: agreed"
+  or "no sleeve" for a sizing-only arm), any other live promotion it is
   combined with, and the rollback command. After an applied or rolled-back change, add a row to
   the adoption ledger in `docs/experiments/README.md`.
 - The CLI exits 2 when any study is `refused`, `failed` or `expired` on that run.
@@ -1442,6 +1482,22 @@ every cycle in a fast gap, raise the exit buffer (paper only) or wait for the op
 The daily-loss limit's start-of-day equity is now taken at the day's first tradable cycle
 (usually 04:00 ET pre-market), so it includes the overnight gap.
 Expect, from the 2026-11-25 sample, about half the names to be unquotable pre-market.
+
+### 3.23 A step timed out and left threads running
+
+**Symptom:** the daemon log shows `Cycle abandoned (step '...' timed out ...)` and, about
+`DAEMON_CYCLE_THREAD_JOIN_SECONDS` (default 30) later, `worker thread(s) still running after
+...; freeing the run slot anyway`.
+
+**What it means:** the run is recorded FAILED and the run slot is free, so the next cycle can
+start. The leftover threads write nothing durable, because the cycle is closed
+(`pipeline/cycle_abandon.py`), but they still use CPU and may hold the FMP rate limiter.
+`OrchestratorDaemon.status()["abandoned_threads_alive"]` counts them.
+
+**What to do:** if the count stays above 0 across cycles, a step is wedged on a blocking call.
+Find it from the stall alert's stage name and the log. Restart the stack (`launchctl kickstart -k
+gui/$(id -u)/com.investyo.stack`) to clear the threads. Background:
+`docs/known_issues/daemon_step_timeout_leftover_threads_2026_11.md`.
 
 ---
 
@@ -1604,6 +1660,22 @@ the repo: `<LOCAL_DATA_ROOT>/logs/nightly_ci/latest.log` (newest run, the `local
 table is at the end), one `nightly_ci_<stamp>.log` per run (kept 30 days) and `last_status`
 (`<stamp> exit=<rc> log=<path>`; `exit=0` means every step passed). The nightly suite hits live
 upstreams, so a red run can be upstream flake: read the failing test before acting on it.
+
+**Settings artifacts.** Before the suite, the job refreshes the three generated settings
+artifacts on main (`docs/settings_field_census.json`/`.md`, `docs/settings_liveness.json`) with
+`scripts/regenerate_settings_artifacts.py --push`. Pull requests no longer regenerate them
+(`docs/known_issues/generated_settings_artifacts_pr_conflicts_2026_11.md`). It works in a throwaway
+`git worktree` of a fresh `origin/main`, never in your checkout, and does nothing when the
+freshness tests already pass (a changed `meta.git_commit` alone is not stale). Otherwise it
+regenerates, refuses to commit if any other file changed, re-runs the freshness tests, commits
+only those three files and pushes to `main` without forcing; a push that lost a race is retried
+once from a fresh fetch. Its result is `<LOCAL_DATA_ROOT>/logs/nightly_ci/settings_artifacts_status`
+(`exit=0` fresh or pushed, `1` a step failed, `3` another file changed, `4` the push was rejected,
+for example by a branch rule), and it never changes the suite's exit code. Turn it off with
+`NIGHTLY_REGEN_SETTINGS_ARTIFACTS=0` in the plist's `EnvironmentVariables`. Try it by hand as a
+dry run (no push): `.venv/bin/python scripts/regenerate_settings_artifacts.py`. To check a tree's
+artifacts yourself: `STOCKPY_CHECK_GENERATED_ARTIFACTS=1 pytest tests/test_measure_settings_census.py
+tests/test_settings_liveness.py`.
 
 **Uninstall:**
 

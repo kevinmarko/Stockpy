@@ -55,7 +55,8 @@ agent's prompt below so no agent re-resolves it.
   waits for the next cycle.
 - **`rehearsal: true`** in `begin`'s output = a **burn-in rehearsal**: the mode
   is `review` and the daemon's `hmm_regime` risk-gate check blocked every
-  intent (nothing else did). The code decided it and wrote it into
+  intent (nothing else did; this only happens with `HMM_REGIME_GATE_MODE=block`,
+  since the default `size_down` mode no longer blocks on risk-off). The code decided it and wrote it into
   `$RUN_DIR/cycle.json`; the preflight reads it from there, so never pass any
   rehearsal flag yourself. Run every step exactly as below: the preflight
   waives only that regime block, "the passed list" is the rehearsal-selected

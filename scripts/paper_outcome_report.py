@@ -10,6 +10,7 @@ Usage::
     python scripts/paper_outcome_report.py            # tables
     python scripts/paper_outcome_report.py --json     # machine output
     python scripts/paper_outcome_report.py --since 2026-11-01
+    python scripts/paper_outcome_report.py --crosscheck   # + sleeve vs IC cross-check
 
 Percentages are shown as percent; "-" means unmeasurable (below its minimum n or
 missing) -- the reason is printed under each table, never a fabricated 0.
@@ -93,6 +94,12 @@ def render(out: Dict[str, Any]) -> str:
     if notes:
         parts.append("\nREASONS (why a cell is '-')")
         parts.extend(notes)
+    kp = out.get("kelly_pace")
+    if kp is not None:
+        from scripts.feature_freeze_status import format_kelly_pace
+
+        parts.append("\nKELLY SAMPLE PACE  (transactions ledger; ignores --since)")
+        parts.append("  " + format_kelly_pace(kp))
     return "\n".join(parts)
 
 
@@ -100,9 +107,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Realized paper outcome report (read-only).")
     ap.add_argument("--json", action="store_true", help="machine-readable JSON")
     ap.add_argument("--since", default=None, help="ISO date/datetime; only trades closed/opened on or after it")
+    ap.add_argument("--crosscheck", action="store_true",
+                    help="add the module sleeve vs panel IC cross-check (signals/sleeve_ic_crosscheck.py)")
+    ap.add_argument("--crosscheck-weeks", type=int, default=4, help="cross-check window in weeks")
     args = ap.parse_args(argv)
     out = compute_paper_outcomes(since=args.since)
-    print(json.dumps(out, indent=2, allow_nan=False) if args.json else render(out))
+    if args.crosscheck:
+        from signals.sleeve_ic_crosscheck import collect_crosscheck
+
+        out["sleeve_ic_crosscheck"] = collect_crosscheck(weeks=args.crosscheck_weeks)
+    if args.json:
+        print(json.dumps(out, indent=2, allow_nan=False, default=str))
+    else:
+        text = render(out)
+        if args.crosscheck:
+            from signals.sleeve_ic_crosscheck import render as render_crosscheck
+
+            text += "\n\n" + "\n".join(render_crosscheck(out["sleeve_ic_crosscheck"]))
+        print(text)
     return 1 if out.get("error") else 0
 
 

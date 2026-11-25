@@ -816,6 +816,52 @@ The *Paper outcomes* panel above it shows what each strategy and each signal mod
 
 The preflight check requires **90 days** of continuous paper trading before going live. This is enforced via `PAPER_TRADING_START_DATE` in your `.env`.
 
+### Check paper costs against your real fills
+
+Paper results only predict real-money results if paper charges what real trades cost. The paper
+broker fills at FMP's last trade price and then deducts `TieredCostModel`'s charge (half the bid-ask
+spread for the stock's size tier, plus 5 bps for a market order, plus sell-side fees). This report
+compares that charge with what your real Robinhood fills actually cost.
+
+Run it on the Mac, where your real fills live (it reads them with a read-only database connection
+and writes nothing except the report):
+
+```bash
+cd ~/path/to/stockpy
+.venv/bin/python -m scripts.paper_cost_calibration --fetch --interval 1min \
+    --out ~/Desktop/paper_cost_calibration.md
+```
+
+- `--fetch` downloads intraday bars and today's market caps from FMP (read-only). If your FMP plan
+  refuses 1-minute bars, the fills come back as unmeasured with the reason. Try `--interval 5min`.
+  Hourly bars are too coarse: most fills will be more than the 5-minute limit from a bar, so they
+  stay unmeasured unless you raise `--max-reference-age-seconds`, which makes the numbers noisier.
+- `--since 2026-10-01`, `--symbol AAPL` narrow the fills. `--order-type limit` prices the model
+  without the market-order slippage (Robinhood does not record which type a fill was).
+- `--market-caps caps.csv` (`symbol,market_cap`) replaces today's caps with your own, for example
+  caps as of the fill dates.
+- `--quotes-csv quotes.csv` (`symbol,timestamp,bid,ask`, UTC) uses the bid/ask midpoint as the
+  reference when you have one. The platform does not store bid/ask history itself.
+
+**How to read it.** *Realized* is how far each fill was from the reference price, in basis points,
+with **positive meaning it cost you** (you bought above it or sold below it). *Model* is what paper
+would have charged for the same order. Each bucket (size tier, buy/sell, regular/extended session,
+order size) gets a verdict:
+
+| Verdict | Meaning | What it implies for paper |
+|---|---|---|
+| model too cheap | real fills cost more than paper charges, and the gap is bigger than the noise | paper results are **optimistic** |
+| model too expensive | real fills cost less | paper results are **pessimistic** |
+| within noise | no difference the data can detect | nothing to change yet |
+| too few fills (n=…) | fewer than 10 fills to compare | wait for more trades |
+| no model figure | extended-hours fills with no stored bid/ask, or overnight fills | paper prices these at the live bid/ask, so there is nothing stored to compare with |
+
+Read the per-tier and per-size rows, not only the "all fills" row. Errors in opposite directions
+(too cheap for large caps, too expensive for small caps) can cancel out in the pooled row. Fills with
+no usable reference price are listed at the end and left out. A reference price is never guessed.
+The exact definitions are in `docs/architecture/execution.md` ("Paper cost calibration vs real
+fills").
+
 ---
 
 ## 12. The Observability Dashboard

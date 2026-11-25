@@ -1,0 +1,134 @@
+# L5: short-term reversal
+
+Status: registered 2026-11-25 (operator decision of 2026-11-25, recorded in
+[lab_README.md](lab_README.md)). Backtest in phase 1; paper trading starts
+2027-01-04 only if the treatment arm passes the gate. Shared lab rules:
+[lab_README.md](lab_README.md). Template: [README.md](README.md).
+
+## Question
+
+Does buying last week's biggest losers in the lab universe, held for one
+week, earn more after `TieredCostModel` costs than simply holding the whole
+universe at equal weight?
+
+## Evidence source
+
+(d) Lab sleeve `lab/l5_short_term_reversal/losers`, $5,000, plus its 2005 to
+2026 backtest. Its control is the shared equal-weight universe arm
+`lab/control/equal_weight` (defined below and in the lab_README.md note of
+2026-11-25). Universe: the lab universe (lab_README.md rule 1), rebuilt point
+in time at every monthly universe date; between universe dates the weekly
+ranking uses the latest universe.
+
+## Arms
+
+| Arm | Rule | Role |
+|-----|------|------|
+| equal_weight (shared, `lab/control/equal_weight`) | Every name in the lab universe, equal weight, fully invested, rebalanced on the first regular-hours cycle of each month | control |
+| losers | Each week, rank the universe by its 5-session total return to the last close of the week; hold the bottom 10% (50 names), equal weight, fully invested; replace the whole book at the next weekly rebalance | treatment |
+
+The one thing that differs is the reversal tilt: the treatment holds a
+weekly-chosen tenth of the same universe the control holds in full.
+
+**Why this control and not "the same rule without the tilt".** A weekly
+equal-weight book of the whole universe trades only the drift back to equal
+weight, so it differs from the monthly equal-weight book by a few basis
+points of cost a year. Sharing one equal-weight arm across L5, L6 and L8
+saves $10,000 of lab cash (see the cash note in lab_README.md), and keeps
+the costs of weekly trading inside the treatment, which is the honest
+question: a reversal edge that its own turnover eats is not an edge. The
+random control (`lab/control/random`) is reported as a secondary floor, as
+for every stock group.
+
+Nothing is tuned. The 5-session window, the bottom 10% and the one-week hold
+are the textbook choice (Jegadeesh 1990; Lehmann 1990) and are fixed now.
+
+## Timing
+
+Signal at the last session's close of each calendar week; trade at the next
+session's close (lab_README.md phase-1 choice 2, applied weekly); returns
+from the session after. The one-session wait gives up part of the reversal,
+which is concentrated in the first days; that loss is real for a sleeve that
+trades at the close, so it is kept.
+
+## Primary metric
+
+d_t = losers' net daily return − equal_weight's net daily return
+(lab_README.md rule 6).
+
+Exploratory, cannot change the decision: gross d_t (to show how much the
+costs take), turnover, the losers arm against `lab/control/random`, the
+2015 to 2026 sub-period on its own, and the result with names that reported
+earnings in the ranking week left out (reversal after news is known to be
+weaker, Chan 2003).
+
+## Unit of analysis and inference
+
+One trading day, paired; moving-block bootstrap, 20-day blocks, one-sided
+(lab_README.md rule 7).
+
+## Minimum n, with the power math
+
+A tenth of the universe against all of it: ρ ≈ 0.8 is assumed, to be
+measured. At ρ = 0.8 the difference's Sharpe is ΔSR / √0.4.
+
+- Backtest, about 21 years (2005 to 2026, after a one-week warm-up):
+  detects ΔSR ≈ 2.487 × √0.4 / √21 ≈ 0.34 with 80% power.
+- Paper, 12 months: detects only ΔSR ≈ 1.57; fidelity check only.
+
+The literature's gross reversal profit is large, but it lives mostly in
+small, illiquid names and is roughly the size of a round-trip cost in large
+caps (Avramov, Chordia and Goyal 2006; De Groot, Huij and Zhou 2012). The
+lab universe is the 500 most liquid names, so a net result near zero or
+negative is the likely outcome, and that is a useful answer.
+
+**Planned n: the full 2005 to 2026 backtest, and 12 months of paper days.**
+
+## One fixed-horizon read
+
+- Backtest read: when its phase-1 run finishes, written here as a dated note.
+- Fidelity read: 2027-04-01. Edge read: 2028-01-03. Both move to three and
+  twelve months after the actual start if paper trading starts later.
+
+## Decision rule
+
+Adopt losers only if, per lab_README.md: its backtest passes the harness
+gate (DSR > 0.95, net Sharpe > 0.5, max drawdown < 30%; PBO is not
+measurable for a single-configuration arm, lab_README.md note of
+2026-11-25) and beats equal_weight on d_t with one-sided p < 0.05, its
+12-month paper d_t is not significantly negative (one-sided p > 0.10 for
+"worse"), and its fidelity read passed. Drop if paper d_t is significantly
+negative or fidelity fails twice.
+
+If the multiple-testing guard proposed in lab_README.md (note of 2026-11-25)
+is signed off by the operator before this group's backtest read, the
+backtest p-value must also pass it.
+
+## What counts as inconclusive
+
+Anything else. Run 12 more months with no change, read again by the same
+rule.
+
+## Data sources and point-in-time handling
+
+- Prices: the FMP bars the lab backtest already uses (adjusted closes for
+  returns, as-traded closes for the universe rule and the cost model,
+  lab_README.md phase-1 notes). Only closes on or before the signal day
+  enter the ranking.
+- Earnings dates (exploratory cut only): FMP `/earnings` rows, read as in
+  [l7_earnings_drift.md](l7_earnings_drift.md); never an input to the primary
+  rule.
+
+## Honest data gaps
+
+- Before 2015 the universe candidates are names that still exist
+  (lab_README.md rule 1, survivorship caveat). Losers that later went
+  bankrupt are missing, which flatters a buy-the-losers rule more than most:
+  the 2015 to 2026 sub-period is reported on its own for this reason.
+- The cost model's spread tier is the large-cap tier. Weekly turnover near
+  200% a month makes the result sensitive to that assumption; the fidelity
+  read's "realized cost within 50% of the model" check is the guard.
+
+## Dated notes
+
+- 2026-11-25: registered, with the shared `lab/control/equal_weight` control.

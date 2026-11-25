@@ -6,6 +6,7 @@ import type {
   RuleStudiesResponse,
   RuleStudy,
   RuleStudyDetailResponse,
+  RuleStudyGuardBlocked,
   RuleStudyPromotionRow,
   RuleStudyPromotionsResponse,
   RuleStudyRollbackResult,
@@ -20,6 +21,7 @@ import { Modal } from "../components/Modal";
 import { Toggle } from "../components/Toggle";
 import { TabGuide } from "../components/TabGuide";
 import { EntryDecisionPanel } from "../components/EntryDecisionPanel";
+import { SampleEtaTable, type SampleEtaLine } from "../components/SampleEtaTable";
 import {
   CONTROLS_LINK,
   FrozenResults,
@@ -349,7 +351,31 @@ function S1Pane({ entryLog }: { entryLog: ReturnType<typeof useApi<EntryDecision
         S1 is a log study: it compares the BUY candidates the run-up cap would skip with the ones it would take, using
         stored forward returns. It costs no capital and has no arms. Its comparison stays withheld until its gate is met.
       </p>
+      <S1SampleEta eta={entryLog.currentData?.study?.sample_eta ?? null} />
       <EntryDecisionPanel prefetched={entryLog} />
+    </div>
+  );
+}
+
+function S1SampleEta({ eta }: { eta: NonNullable<EntryDecisionsResponse["study"]>["sample_eta"] | null }) {
+  if (eta == null) return null;
+  const g = eta.groups;
+  const lines: SampleEtaLine[] = [
+    { key: "skipped", label: "Skipped by the cap", row: g.skipped, dates: { n: g.skipped.dates_n, planned: g.skipped.dates_planned } },
+    { key: "taken", label: "Taken (control)", row: g.taken, dates: { n: g.taken.dates_n, planned: g.taken.dates_planned } },
+  ];
+  return (
+    <div style={{ marginBottom: "var(--s-3)" }}>
+      <SampleEtaTable
+        lines={lines}
+        unit={eta.unit}
+        plannedField={eta.planned_n_field}
+        windowDays={eta.window_days}
+        minEntries={eta.min_entries}
+        note={eta.note}
+        extraNote={`Both floors must be met (rows and distinct dates); ${eta.lag_note}`}
+        testId="rule-tests-eta-s1"
+      />
     </div>
   );
 }
@@ -511,8 +537,39 @@ function OverviewTab({ study: s, detail }: { study: ReadableStudy; detail: RuleS
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--s-3)" }}>
       {s.paused && <PauseBanner study={s} />}
       <ReadPointChecklist study={s} />
+      <StudySampleEta study={s} />
       <ArmTable study={s} detail={detail} />
     </div>
+  );
+}
+
+/** Per-arm n, planned n and projected date from the backend's `sample_eta` (counts only). */
+function StudySampleEta({ study: s }: { study: ReadableStudy }) {
+  const eta = s.sample_eta;
+  if (eta == null || eta.study == null) return null;
+  const studyLabel = s.kind === "entry" ? "Study (observed sessions)" : "Study";
+  const lines: SampleEtaLine[] = [
+    { key: "study", label: studyLabel, row: eta.study },
+    ...Object.keys(eta.arms)
+      .sort()
+      .map((arm) => ({
+        key: arm,
+        // An entry study's arm row counts legs entered, not the study's sessions.
+        label: `${arm}${arm === s.preregistered.control_arm ? " (control)" : ""}${s.kind === "entry" ? ", legs entered" : ""}`,
+        row: eta.arms[arm],
+      })),
+  ];
+  return (
+    <SampleEtaTable
+      lines={lines}
+      unit={eta.unit}
+      plannedField={eta.planned_n_field}
+      windowDays={eta.window_days}
+      minEntries={eta.min_entries}
+      note={eta.note}
+      extraNote={s.kind === "entry" ? "An arm's legs are shown, but every arm reads at the study's planned sessions" : undefined}
+      testId={`rule-tests-eta-${s.study_id}`}
+    />
   );
 }
 
@@ -649,7 +706,7 @@ function ReadPointChecklist({ study: s }: { study: ReadableStudy }) {
         text={`${pr.weeks_elapsed} of ${p.hard_stop_weeks} (hard stop)`}
         reason={reason}
       />
-      {!pr.read_point && (
+      {!pr.read_point && s.sample_eta?.study == null && (
         <div style={{ fontSize: "var(--t-caption)", color: theme.textSecondary }} data-testid={`rule-tests-pace-${s.study_id}`}>
           {paceText(estimatePace(s))}
         </div>
@@ -678,6 +735,8 @@ function ArmTable({ study: s, detail }: { study: ReadableStudy; detail: RuleStud
   const frozen = s.read_state === "frozen";
   const results = s.frozen_read?.results ?? null;
   const isEntry = s.kind === "entry";
+  // F3 disclosure: an exit study's progress carries the key (null when the legs are unreadable).
+  const showGuard = !isEntry && pr.guard_blocked_per_arm !== undefined;
   const reason = s.read_state === "data_unavailable" && s.read_state_detail ? s.read_state_detail : "progress unreadable";
   const cell = (v: number | null | undefined) => (v == null ? unavailable(pr.legs_per_arm == null ? reason : null) : String(v));
   return (
@@ -692,6 +751,11 @@ function ArmTable({ study: s, detail }: { study: ReadableStudy; detail: RuleStud
             <th className="num">Lost</th>
             <th className="num">{isEntry ? "Divergent weeks" : "Divergent pairs"}</th>
             <th className="num">Lost share</th>
+            {showGuard && (
+              <th className="num" title={GUARD_TITLE}>
+                Guard-blocked
+              </th>
+            )}
             <th style={{ textAlign: "left" }}>Result</th>
           </tr>
         </thead>
@@ -725,6 +789,11 @@ function ArmTable({ study: s, detail }: { study: ReadableStudy; detail: RuleStud
                 <td className="num" title={share == null ? "no legs yet, so unmeasured" : undefined}>
                   {share == null ? "unavailable" : pctOrUnavailable(share, 1)}
                 </td>
+                {showGuard && (
+                  <td className="num" data-testid={`rule-tests-guard-${s.study_id}-${arm}`}>
+                    {guardCell(pr.guard_blocked_per_arm, arm, isControl, reason)}
+                  </td>
+                )}
                 <td>
                   {isControl ? (
                     <span style={{ color: theme.textMuted }}>baseline</span>
@@ -741,8 +810,31 @@ function ArmTable({ study: s, detail }: { study: ReadableStudy; detail: RuleStud
           })}
         </tbody>
       </Table>
+      {showGuard && (
+        <div style={{ fontSize: "var(--t-caption)", color: theme.textMuted, marginTop: "var(--s-1)" }}>
+          Guard-blocked: legs whose ATR stop the bad-price guard held because the price was below half the entry
+          price. They are not stop hits and are not dropped: they stay in the comparison with their real later
+          outcome, as the live position does. Shown as legs (cohort pairs touched) for each treatment arm.
+        </div>
+      )}
     </div>
   );
+}
+
+const GUARD_TITLE =
+  "Legs whose ATR stop the >50% bad-price guard blocked at least once. Disclosure only: they stay in the read with their real outcome.";
+
+/** "legs" for the control, "legs (cohort pairs)" for a treatment arm; unavailable (never 0) when unreadable. */
+function guardCell(
+  g: Record<string, RuleStudyGuardBlocked> | null | undefined,
+  arm: string,
+  isControl: boolean,
+  reason: string,
+): string {
+  if (g == null) return unavailable(reason);
+  const row = g[arm];
+  if (row == null) return unavailable("not reported for this arm");
+  return isControl || row.cohort_pairs == null ? String(row.legs) : `${row.legs} (${row.cohort_pairs})`;
 }
 
 // ---- Arms -------------------------------------------------------------------

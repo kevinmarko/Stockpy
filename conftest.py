@@ -637,7 +637,9 @@ def _reset_network_source_caches_in_tests():
     (``pilots.price_provider``), the frozen-quote detector's state, which is
     loaded once from the report under the ``OUTPUT_DIR`` of the test that
     first used it (``data.frozen_quote_detector``), and the alert dedup table
-    (``observability.alerts``). Each of the last four was shown to change a
+    (``observability.alerts``), plus the shared read-only paper engines
+    (``data.paper_account_store``, disposed so no test reuses another's). Each
+    of the four before that was shown to change a
     later test's result
     (docs/known_issues/module_global_cache_test_leaks_2026_11.md). Only
     modules already imported are touched, so this adds no import cost to
@@ -658,6 +660,7 @@ def _reset_network_source_caches_in_tests():
             ("pilots.price_provider", "_reset_stale_quote_fallback_cache"),
             ("data.frozen_quote_detector", "reset_for_tests"),
             ("observability.alerts", "reset_dedup_state"),
+            ("data.paper_account_store", "reset_shared_readonly_engines"),
         ):
             fn = getattr(sys.modules.get(mod_name), fn_name, None)
             if callable(fn):
@@ -1733,6 +1736,57 @@ def pytest_configure(config: pytest.Config) -> None:
     from tests import _offline_network_guard
 
     _offline_network_guard.install()
+
+
+# Backstop for the LOCAL_DATA_ROOT redirect above: the real default root (the
+# same literal as settings.LOCAL_DATA_ROOT's field default). Anything that
+# reaches it skipped the redirect -- e.g. Settings.model_construct(), which
+# ignores the environment (tests/test_no_bare_settings_model_construct_in_tests.py).
+# A machine that already has the root (the operator's Mac) cannot tell a new
+# entry from a live one, so this only fires where the root did not exist when the
+# run started (a fresh checkout, a cloud session): there the run must not create it.
+_REAL_LOCAL_DATA_ROOT = os.path.join(os.path.expanduser("~"), ".stockpy_local")
+_real_local_data_root_existed_at_start: Optional[bool] = None
+
+
+def pytest_sessionstart(session: pytest.Session) -> None:
+    """Record whether the real ``~/.stockpy_local`` exists as the run starts
+    (controller only: xdist workers start later and end earlier)."""
+    global _real_local_data_root_existed_at_start
+    if hasattr(session.config, "workerinput"):
+        return
+    _real_local_data_root_existed_at_start = os.path.exists(_REAL_LOCAL_DATA_ROOT)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    """Fail the run when it created the real ``~/.stockpy_local``: some test
+    escaped the conftest redirect and could as well have written the live DB."""
+    if hasattr(session.config, "workerinput"):
+        return
+    if _real_local_data_root_existed_at_start is not False:
+        return
+    if not os.path.exists(_REAL_LOCAL_DATA_ROOT):
+        return
+    created = sorted(
+        os.path.relpath(os.path.join(dirpath, name), _REAL_LOCAL_DATA_ROOT)
+        for dirpath, dirnames, filenames in os.walk(_REAL_LOCAL_DATA_ROOT)
+        for name in dirnames + filenames
+    )
+    message = (
+        f"This test run created the real data root {_REAL_LOCAL_DATA_ROOT} "
+        f"(entries: {created or 'none'}). A test skipped the conftest LOCAL_DATA_ROOT "
+        "redirect; find it (e.g. a bare Settings.model_construct()) and redirect it. "
+        "If another process on this machine created the folder during the run, "
+        "remove it and run again."
+    )
+    reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is not None:
+        reporter.write_sep("=", "real ~/.stockpy_local created", red=True)
+        reporter.write_line(message)
+    else:
+        sys.stderr.write(message + "\n")
+    session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 @pytest.hookimpl(tryfirst=True)

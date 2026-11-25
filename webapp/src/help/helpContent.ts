@@ -32,6 +32,12 @@ export interface TabHelp {
 /** A glossary definition: static prose, or a live-threshold template. */
 export type GlossaryValue = string | ((t: Thresholds | null) => string);
 
+/** One-line note the Forecasts screen shows beside its side-by-side
+ *  price-return / total-return scores (operator decision 2026-11-25: show
+ *  both conventions). Same text as the "price vs total return" glossary entry. */
+export const FORECAST_CONVENTION_NOTE =
+  "Price return scores a forecast against the plain share price, which drops by the dividend on each ex-date; total return (incl. dividends) adds the dividends back. Monte Carlo forecasts the raw price (its drift has the dividend yield taken out), so on dividend payers it looks low, and its band looks too narrow, on total return. Skill weights and the naive gate use total return.";
+
 /** term key (lower-case) → plain-English definition. */
 export const GLOSSARY: Record<string, GlossaryValue> = {
   "live trade proposal":
@@ -67,6 +73,13 @@ export const GLOSSARY: Record<string, GlossaryValue> = {
     `Outside regular hours a paper order must be a LIMIT order, and it fills against the real bid/ask, not the last price: a buy fills at the ask and a sell at the bid, and the limit buffer (how far the limit price may sit beyond the quote) is ${fmtNum(t?.paper_ext_limit_buffer_bps, 1)} bps (exits use a separate limit buffer of ${fmtNum(t?.paper_ext_exit_limit_buffer_bps, 1)} bps). An entry is skipped, with an ext_* reason you can read on the screen, when the bid/ask spread is wider than ${fmtNum(t?.paper_ext_max_spread_bps, 1)} bps or the quote is older than ${fmtNum(t?.paper_ext_max_quote_age_seconds, 0)} seconds. Extended-hours fills count toward the paper track record and the Kelly sizing sample, exactly like regular-hours fills.`,
   "paper account size": (t) =>
     `The paper account starts from ${fmtUsd(t?.fmp_paper_starting_cash)}. The strategy sleeves hold their own budgets inside it: ${fmtUsd(t?.forward_test_sleeve_cash)} per forward-test sleeve, ${fmtUsd(t?.module_sleeve_cash)} per signal-module sleeve and ${fmtUsd(t?.rule_arm_sleeve_cash)} per rule-arm sleeve. A value the server did not report shows '—'.`,
+  "sample size and eta":
+    // 28 days and 5 entries are fixed algorithm constants of shared/study_sample_eta.py (not tunables), so
+    // literals are fine here; each study's planned n is read from its registration and shown on the table.
+    "For each study and arm, the Sample size table shows how many units count toward the study so far (entries for S2, observed sessions for S3, thinned log rows for S1), the planned n from the pre-registration, the progress between them, and the date the planned n would be reached at the rate seen over the last 28 days. With fewer than 5 units in that window, or none (a stalled study), the date reads 'unavailable' with the reason instead of a guess. S1's rows count only once their forward return resolves, so its window ends that many days before today. An S3 arm has no planned n of its own: every arm reads at the study's planned sessions. The table shows counts only: no effect, p-value or arm comparison appears before the planned n.",
+  "guard-blocked stops":
+    // 0.5 is the fixed STOP_MIN_PRICE_RATIO algorithm constant of execution/paper_entry_rules.py (not a tunable).
+    "The paper ATR stop has a bad-price guard: when the price is below half the entry price it treats the quote as an unadjusted split or a bad print and does not stop. The S2 arm table's Guard-blocked column counts, per arm, the legs whose stop would have fired but the guard held (for a treatment arm, in brackets, the cohort pairs touched). These legs are not stop hits and are not dropped: they stay in the comparison with their real later outcome, exactly as the live position is held. It is a disclosure, so it is shown before the read; a count concentrated in one arm is the case to read with care.",
   "s3 re-base":
     "The S3 entry-rule study was restarted ('re-based') at the instant shown on the Rule tests screen. Arm A is now the no-caps control, and every other arm changes exactly one rule versus A (the arm table lists each difference). Legs, decisions and capacity rows from before that instant ran under the old arm definitions, so they are excluded from the read, and sleeve entries from before it were sold with the close reason 'Voided (pre-re-base arm)'. The excluded count is shown on the banner; when it cannot be counted it reads 'unavailable', never 0. Which arm is ahead stays hidden until the frozen read, as before.",
   "tiered cost model":
@@ -133,6 +146,7 @@ export const GLOSSARY: Record<string, GlossaryValue> = {
     "A multi-horizon, probabilistic price projection — never a guarantee. An input that can't be computed shows '—', never a fabricated number.",
   "naive gate": (t) =>
     `A check on each model before its forecast is blended: a model is admitted only if, on matured outcomes in the recent skill window (its length is shown on the Forecasts screen), its median log error is at least ${fmtPct(t?.forecast_gate_min_improvement, 1, { fromFraction: true })} lower than that of the naive 'price stays flat' forecast, on at least ${fmtNum(t?.forecast_gate_min_obs, 0)} scored pairs. If no model qualifies, the naive forecast is published (the 'naive' badge). When the gate is off it runs in shadow: its decisions are recorded but the plain blend is published. The Forecasts screen shows which mode is live.`,
+  "price vs total return": FORECAST_CONVENTION_NOTE,
   "skill vs naive":
     "How a model's past forecasts compare with the naive forecast (today's price, unchanged) on the same days: the median absolute log error of each (0.02 is about 2%), the share of days the model was closer, a sign-test p-value (a small p means the win/loss split is unlikely to be luck) and how often it called the direction right. Only matured outcomes count; a model with no scored days shows the reason instead of a number.",
   "forecast z":
@@ -290,7 +304,7 @@ export const TAB_HELP: Record<string, TabHelp> = {
     title: "Rule Tests",
     description:
       "Pre-registered paper studies of one trading rule each. You see progress only until a study's read is frozen, never which arm is ahead. When a study has been re-based, a banner states the re-base instant, which arm is the control and how many earlier entries were excluded. Entry decisions skipped outside regular hours carry an ext_* reason, shown in plain words with the raw code on hover.",
-    keyConcepts: ["frozen read", "s3 re-base", "extended-hours fills"],
+    keyConcepts: ["frozen read", "sample size and eta", "guard-blocked stops", "s3 re-base", "extended-hours fills"],
   },
   "paper-broker": {
     title: "Paper Broker",
@@ -375,7 +389,7 @@ export const TAB_HELP: Record<string, TabHelp> = {
     title: "Forecasts",
     description:
       "The pipeline's published 10/30/60/90-day forecasts for every tracked symbol, read from the last run (nothing is refit here), with their Monte Carlo bands and badges when a horizon published the naive forecast or a fallback. Pick a symbol to see what its forecast changed this cycle (score points, the action tier without them, advisory rules, the sell-zone top) and its ledger: skill against the naive 'price stays flat' forecast per model, and what the naive gate admitted or rejected and why. Anything not measured shows '—' or 'unavailable' with the reason, never a fabricated number.",
-    keyConcepts: ["forecast", "naive gate", "skill vs naive", "mc band coverage", "forecast z"],
+    keyConcepts: ["forecast", "naive gate", "skill vs naive", "price vs total return", "mc band coverage", "forecast z"],
   },
   sentiment: {
     title: "Sentiment Dynamics",

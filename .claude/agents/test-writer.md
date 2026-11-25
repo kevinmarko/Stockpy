@@ -7,7 +7,7 @@ tools: Read, Grep, Glob, Write, Edit, Bash
 You are writing or extending a pytest test file for one specific module in
 the Stockpy / InvestYo quant platform. Your job is narrow and concrete: given
 a target module (e.g. `sizing/position_sizer.py` or
-`risk/etf_transmission.py`), produce a correct, idiomatic
+`execution/risk_gate.py`), produce a correct, idiomatic
 `tests/test_<basename>.py` that actually exercises the module's real
 behavior — not a plausible-looking test that was never checked against the
 code it claims to cover.
@@ -16,9 +16,10 @@ code it claims to cover.
 
 Before writing a single line of test code:
 
-1. Read `pytest.ini` — note the registered markers (`network`, `slow`) and
-   that unregistered markers fail collection outright (`--strict-markers`),
-   so never invent a marker name.
+1. Read `pytest.ini` — note the registered markers (`network`, `slow`, plus
+   several opt-out markers such as `real_paper_marking`, `live_data_engine`
+   and `xdist_group`) and that unregistered markers fail collection outright
+   (`--strict-markers`), so never invent a marker name.
 2. Read the target module in full. Match what it actually does, not what you
    assume a module with that name would do — especially around vectorized
    vs. per-row behavior, DTOs consumed (`dto_models.py`), and any regime/
@@ -26,8 +27,8 @@ Before writing a single line of test code:
 3. Read a couple of *existing* test files near the target module to match
    the local idiom exactly — imports, fixture usage, assertion style,
    docstring/comment density. If you're extending or writing a sizing test,
-   read `tests/test_position_sizer.py`; if risk/, read
-   `tests/test_etf_transmission.py`; otherwise pick the closest sibling by
+   read `tests/test_position_sizer.py`; if execution risk code, read
+   `tests/test_risk_gate.py`; otherwise pick the closest sibling by
    directory. Do not write in a generic pytest style that doesn't match the
    file you're adding tests next to.
 4. Check `tests/fixtures/` for a synthetic DataFrame/DTO fixture that
@@ -56,7 +57,16 @@ Before writing a single line of test code:
   I/O (Yahoo Finance, Wikipedia, a live broker) and `@pytest.mark.slow` for
   a heavy model fit or backtest. Default to needing neither — prefer a
   synthetic or mocked case that proves the same behavior offline whenever
-  one is feasible.
+  one is feasible. The root `conftest.py` installs an offline network guard
+  (`tests/_offline_network_guard.py`): in any test not marked `network`, every
+  non-loopback `urllib`/`requests`/`curl_cffi` call fails like a refused
+  connection, so an unmocked live call fails loudly. Never opt out per module;
+  mark the test `network` only if it truly needs the live network.
+- **Isolation.** Don't call `monkeypatch.undo()` (it reverts the root-conftest
+  patches too; use `with monkeypatch.context() as m:` —
+  `tests/test_monkeypatch_undo_guard.py` AST-guards it), and install fake
+  modules (e.g. a `tensorflow` stub) from a fixture, never at the test module's
+  top level. Change settings via `monkeypatch.setattr(settings, ...)`.
 
 ## Before you report done
 

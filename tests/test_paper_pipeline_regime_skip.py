@@ -403,9 +403,13 @@ def test_queue_builder_output_identical_with_skip_on_and_off(monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_entry_rule_off_values_are_valid_settings():
-    from settings import Settings
+    from settings import Settings, settings
 
-    s = Settings.model_construct()
+    # A copy of the conftest-redirected singleton, never
+    # Settings.model_construct(): that skips the environment, so its
+    # LOCAL_DATA_ROOT is the real ~/.stockpy_local, and validate_assignment's
+    # model validator then creates it (and its output/) on the real machine.
+    s = settings.model_copy()
     for key, value in (("PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", 0),
                        ("PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", 0),
                        ("PAPER_PIPELINE_MAX_RUNUP_20D", 0.0)):

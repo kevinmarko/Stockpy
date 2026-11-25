@@ -67,7 +67,7 @@ Call that `<OUTPUT_DIR>`. Then:
   resolves against the working directory of the running daemon: the root of the
   checkout it was launched from (`scripts/install_stack_service.command` rewrites
   `com.investyo.stack`'s `WorkingDirectory` to the repo's real location,
-  `/Users/kevinlee/Stockpy-live` on the operator's machine). Call that `<WATCHLIST_DIR>`.
+  the main (live) checkout, e.g. `~/Stockpy-live`, on the operator's machine; that name is not fixed, so use the installed plist's `WorkingDirectory`). Call that `<WATCHLIST_DIR>`.
 
 The pipeline logs a WARNING when `scan_candidates.json` is more than 7 days old
 or has no parseable `generated_at`, so always write `generated_at`.
@@ -234,3 +234,8 @@ or has no parseable `generated_at`, so always write `generated_at`.
   discovering and scoring a candidate is not the same as watching it. Step 7
   only acts on symbols the operator explicitly named in this conversation.
 - **Respect `AGENTIC_MAX_CANDIDATES`.** Don't write an unbounded candidate list.
+- **Don't confuse this skill with `skills/discovery_skill.py`.** That Python
+  module (its `run_scan` is not the Robinhood scanner) only re-ranks symbols
+  already in `state_snapshot.json` and writes `<OUTPUT_DIR>/advisory_scan_results.json`;
+  it must never write `scan_candidates.json`, which only this skill writes
+  (`docs/known_issues/discovery_skill_clobbers_scan_candidates.md`).
