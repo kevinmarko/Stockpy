@@ -2972,3 +2972,55 @@ def test_simulation_with_an_open_halted_loser(kw, lo, hi):
     assert n >= 80
     assert lo <= rate <= hi, rate
     assert none <= 0.05, none
+
+
+# -- F3 (execution sweep P7): guard-blocked stops are counted, not dropped -----------
+
+def _with_guard_blocks(legs, blocked):
+    """Mark the (arm, entry index) legs in ``blocked`` as guard-blocked once."""
+    legs = legs.copy()
+    legs["guard_blocked_cycles"] = None
+    legs["guard_min_price_ratio"] = None
+    for arm, i in blocked:
+        m = (legs["arm"] == arm) & (legs["symbol"] == f"S{i}")
+        legs.loc[m, "guard_blocked_cycles"] = 2
+        legs.loc[m, "guard_min_price_ratio"] = 0.42
+    return legs
+
+
+def test_guard_blocked_legs_are_disclosed_in_progress():
+    legs = _with_guard_blocks(_cohort(SMALL, 10), [("A", 1), ("C", 1), ("C", 4)])
+    rep = rpt.build_report(SMALL, legs, _real(legs), TODAY)
+    gb = rep["guard_blocked_per_arm"]
+    assert gb == {"A": {"legs": 1, "cohort": 1},
+                  "B": {"legs": 0, "cohort": 0, "cohort_pairs": 1},
+                  "C": {"legs": 2, "cohort": 2, "cohort_pairs": 2}}
+    text = rpt.format_report(rep)
+    assert "bad-price guard" in text and "C 2 legs (2 in cohort, 2 pairs vs A)" in text
+
+
+def test_no_guard_block_prints_nothing_and_old_legs_count_zero():
+    legs = _cohort(SMALL, 10)  # legs from before the columns existed: no key at all
+    rep = rpt.build_report(SMALL, legs, _real(legs), TODAY)
+    assert all(c["legs"] == 0 for c in rep["guard_blocked_per_arm"].values())
+    assert "bad-price guard" not in rpt.format_report(rep)
+
+
+def test_guard_blocked_legs_do_not_change_d_or_the_verdict():
+    plain = _cohort(SMALL, 24)
+    blocked = _with_guard_blocks(plain, [("B", i) for i in range(0, 24, 3)] + [("A", 5)])
+    r0 = rpt.build_report(SMALL, plain, _real(plain), TODAY)
+    r1 = rpt.build_report(SMALL, blocked, _real(blocked), TODAY)
+    assert r1["read_point"] and r1["guard_blocked_per_arm"]["B"]["cohort_pairs"] == 9
+    for arm in ("B", "C"):
+        for k in ("mean_d", "lower_bound", "verdict", "n_pairs"):
+            if k in r0["results"][arm]:
+                assert r1["results"][arm][k] == r0["results"][arm][k], (arm, k)
+    assert r1["recommended_arm"] == r0["recommended_arm"]
+
+
+def test_a_frozen_read_without_the_key_still_formats():
+    legs = _cohort(SMALL, 10)
+    rep = rpt.build_report(SMALL, legs, _real(legs), TODAY)
+    rep.pop("guard_blocked_per_arm")
+    assert "bad-price guard" not in rpt.format_report(rep)

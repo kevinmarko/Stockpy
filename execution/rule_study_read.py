@@ -157,6 +157,40 @@ def entry_table(legs: pd.DataFrame, study: RuleStudy) -> List[Dict[str, Any]]:
     return sorted(entries.values(), key=lambda e: (e["source_entry_ts"], e["symbol"]))
 
 
+def guard_blocked_counts(entries: Iterable[Mapping[str, Any]], cohort: Iterable[Mapping[str, Any]],
+                         study: RuleStudy) -> Dict[str, Dict[str, int]]:
+    """Per arm, a DISCLOSURE of the legs whose ATR stop the bad-price guard
+    (``paper_entry_rules.STOP_MIN_PRICE_RATIO``: a long down more than 50%)
+    blocked at least once: ``legs`` (all the study's entries), ``cohort`` (the
+    read's cohort entries) and, for a treatment arm, ``cohort_pairs`` (cohort
+    entries where the arm's or the control's leg was blocked).
+
+    Such a leg is NOT a stop hit and is NOT dropped: it stays in its pair with
+    its real later outcome (signal exit, or marked to market at its last
+    price), exactly as the live rule holds the position. d, the bootstrap,
+    the tail check and the verdict are unchanged; this count lets the reader
+    see how many pairs the guard touched (``docs/experiments/s2_atr_stop.md``,
+    "Guard-blocked stops")."""
+    def _guard_blocked(leg: Optional[Mapping[str, Any]]) -> bool:
+        # rule_shadow_legs.guard_blocked_cycles > 0 (NULL / missing: never blocked)
+        n = None if leg is None else _finite(leg.get("guard_blocked_cycles"))
+        return n is not None and n > 0
+
+    entries, cohort = list(entries), list(cohort)
+    out: Dict[str, Dict[str, int]] = {}
+    for arm in study.arm_ids:
+        c = {
+            "legs": sum(1 for e in entries if _guard_blocked(e["arms"].get(arm))),
+            "cohort": sum(1 for e in cohort if _guard_blocked(e["arms"].get(arm))),
+        }
+        if arm != study.control_arm:
+            c["cohort_pairs"] = sum(
+                1 for e in cohort
+                if _guard_blocked(e["arms"].get(arm)) or _guard_blocked(e["arms"].get(study.control_arm)))
+        out[arm] = c
+    return out
+
+
 def _same_exit(a: Mapping[str, Any], x: Mapping[str, Any]) -> bool:
     if a.get("status") != x.get("status"):
         return False
@@ -2530,6 +2564,7 @@ def build_report(
         "min_divergent": study.min_divergent,
         "legs_per_arm": leg_counts,
         "divergent_pairs_in_cohort": divergent,
+        "guard_blocked_per_arm": guard_blocked_counts(entries, cohort, study),
         "weeks_elapsed": round(weeks, 2),
         "hard_stop_weeks": study.hard_stop_weeks,
         "row_lost_share": row_lost_share,

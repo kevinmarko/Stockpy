@@ -637,7 +637,9 @@ def _reset_network_source_caches_in_tests():
     (``pilots.price_provider``), the frozen-quote detector's state, which is
     loaded once from the report under the ``OUTPUT_DIR`` of the test that
     first used it (``data.frozen_quote_detector``), and the alert dedup table
-    (``observability.alerts``). Each of the last four was shown to change a
+    (``observability.alerts``), plus the shared read-only paper engines
+    (``data.paper_account_store``, disposed so no test reuses another's). Each
+    of the four before that was shown to change a
     later test's result
     (docs/known_issues/module_global_cache_test_leaks_2026_11.md). Only
     modules already imported are touched, so this adds no import cost to
@@ -658,6 +660,7 @@ def _reset_network_source_caches_in_tests():
             ("pilots.price_provider", "_reset_stale_quote_fallback_cache"),
             ("data.frozen_quote_detector", "reset_for_tests"),
             ("observability.alerts", "reset_dedup_state"),
+            ("data.paper_account_store", "reset_shared_readonly_engines"),
         ):
             fn = getattr(sys.modules.get(mod_name), fn_name, None)
             if callable(fn):
