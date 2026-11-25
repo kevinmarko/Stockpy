@@ -1,5 +1,6 @@
 import React, { useMemo } from "react";
 import {
+  FlaskConical,
   Zap,
   Bell,
   ArrowLeftRight,
@@ -308,6 +309,15 @@ export const NAV_ITEMS: NavItem[] = [
     match: (p) => p.startsWith(strategiesTab("calibration")),
     section: "strategies",
     description: "Did the calls work? Stated conviction against the realized win rate.",
+  },
+  {
+    to: strategiesTab("rule-tests"),
+    label: "Rule Tests",
+    tabLabel: "Rule Tests",
+    ico: FlaskConical,
+    match: (p) => p.startsWith(strategiesTab("rule-tests")),
+    section: "strategies",
+    description: "The pre-registered paper rule studies: progress toward each read, arms, entries and adoption controls.",
   },
   // Research
   {

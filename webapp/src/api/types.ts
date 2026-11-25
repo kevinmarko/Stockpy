@@ -5205,14 +5205,26 @@ export interface RuleStudyPreregistered {
   start_date: string;
   arms: Record<string, number>;
   control_arm: string;
-  /** The settings key whose live value is the control arm (e.g. PAPER_PIPELINE_ATR_STOP_MULTIPLE). */
-  control_setting: string;
-  planned_entries: number;
-  min_divergent: number;
+  /** The settings key whose live value is the control arm (e.g. PAPER_PIPELINE_ATR_STOP_MULTIPLE).
+   *  Absent on an entry study (S3), whose control is a set of settings (`baseline_settings`). */
+  control_setting?: string;
+  /** Exit studies (S2). Absent on an entry study (S3), which plans in days instead. */
+  planned_entries?: number;
+  /** Exit studies (S2). */
+  min_divergent?: number;
   hard_stop_weeks: number;
   min_shadow_agreement: number;
-  min_comparable_closes: number;
+  /** Exit studies (S2). */
+  min_comparable_closes?: number;
   one_sided_alpha: number;
+  /** Entry studies (S3): planned ET sessions before the read. */
+  planned_days?: number;
+  /** Entry studies (S3): divergent weeks each treatment arm needs. */
+  min_divergent_weeks?: number;
+  /** Entry studies (S3): live taken entries the A-shadow agreement needs. */
+  min_agreement_entries?: number;
+  max_row_lost_share?: number;
+  benchmark_symbol?: string;
   bootstrap_draws: number;
   bootstrap_seed?: number;
 }
@@ -5231,9 +5243,15 @@ export interface RuleStudyShadowAgreement {
   matches: number | null;
   comparable: number | null;
   excluded_non_rule_close: number | null;
-  pending_today: number | null;
+  pending_today?: number | null;
   threshold: number;
-  min_comparable: number;
+  /** Exit studies: comparable closes needed. */
+  min_comparable?: number;
+  /** Entry studies: live taken entries needed, and what the rate measures. */
+  min_entries?: number;
+  live_taken?: number | null;
+  shadow_entries?: number | null;
+  definition?: string;
   reason: string | null;
 }
 
@@ -5247,6 +5265,13 @@ export interface RuleStudyProgress {
   shadow_agreement: RuleStudyShadowAgreement | null;
   read_point: boolean | null;
   read_point_reason: string | null;
+  /** Entry studies (S3) only. */
+  sessions?: number | null;
+  planned_days?: number | null;
+  unobserved_sessions?: number | null;
+  divergent_weeks_per_arm?: Record<string, number> | null;
+  min_divergent_weeks?: number | null;
+  hard_stop?: boolean | null;
 }
 
 export type RuleStudyVerdict = "ADOPT" | "KEEP" | "UNDERPOWERED" | "SHADOW_INVALID";
@@ -5306,6 +5331,102 @@ export interface RuleStudy {
   read_state_detail: string | null;
   progress: RuleStudyProgress | null;
   frozen_read: RuleStudyFrozenRead | null;
+}
+
+/** One arm's definition (`GET /strategy/rule-studies/{id}/detail`, from the registry). */
+export interface RuleStudyArmDef {
+  arm: string;
+  is_control: boolean;
+  atr_stop_multiple: number | null;
+  /** Entry studies only; a null cap means that rule is off for the arm. */
+  entry_rules: {
+    max_new_entries_per_day: number | null;
+    max_positions_per_sector: number | null;
+    max_runup_20d: number | null;
+    regime_size_floor: number | null;
+    regime_veto: boolean;
+  } | null;
+  /** What the arm changes versus the control; null for the control. */
+  differs_by: string | null;
+}
+
+export type RuleStudyLegStatus = "open" | "closed" | "row_lost";
+
+/** One entry (symbol + entry time) and its legs. */
+export interface RuleStudyEntryRow {
+  symbol: string;
+  entry_ts: string | null;
+  arms_with_leg: string[];
+  /** Legs across the arms by status. Before the frozen read this is all there is. */
+  counts: Record<RuleStudyLegStatus, number>;
+  /** Per-arm status, ONLY once the read is frozen (null before: no peeking). */
+  per_arm: Record<string, { status: string; close_reason: string | null }> | null;
+}
+
+export interface RuleStudyAmendment {
+  title: string;
+  date: string | null;
+}
+
+export interface RuleStudyDetailResponse {
+  generated_at: string;
+  study_id: string;
+  error: string | null;
+  read_state: RuleStudyReadState | null;
+  per_arm_outcomes_visible: boolean;
+  withheld_reason: string | null;
+  arms: RuleStudyArmDef[];
+  /** null (with `entries_error`) when the shadow ledger is unreadable; never an empty list for that. */
+  entries: RuleStudyEntryRow[] | null;
+  entries_error: string | null;
+  amendments: RuleStudyAmendment[] | null;
+  amendments_error: string | null;
+  doc_path: string | null;
+}
+
+/** One `rule_study_promotions` audit row (Stage 3 auto-adoption). */
+export interface RuleStudyPromotionRow {
+  id: number;
+  study_id: string;
+  arm: string | null;
+  key: string | null;
+  value_before: unknown;
+  value_after: unknown;
+  status: string;
+  reason: string | null;
+  actor: string | null;
+  status_since: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface RuleStudyPromotionsResponse {
+  generated_at: string;
+  error: string | null;
+  auto_adopt_enabled: boolean | null;
+  /** GENERAL_SETTINGS_WRITES_ENABLED: the rollback button's write gate. */
+  rollback_writes_enabled: boolean | null;
+  rows: RuleStudyPromotionRow[];
+  adoptions: number | null;
+  /** 1 − Π(1 − α) over every adoption; null (with `bound_note`) when an alpha is unknown. */
+  cumulative_false_adoption_bound: number | null;
+  bound_note: string | null;
+}
+
+/** `POST /strategy/rule-studies/promotions/{id}/rollback` (a `PromotionResult`). */
+export interface RuleStudyRollbackResult {
+  study_id: string;
+  /** "would_rollback" (preview) | "rolled_back" | "refused" | "failed". */
+  status: string;
+  reason: string;
+  arm?: string | null;
+  key?: string | null;
+  value_before?: unknown;
+  value_after?: unknown;
+  promotion_id: number;
+  wrote?: boolean;
+  dry_run: boolean;
+  applies: "next_daemon_cycle" | null;
 }
 
 export interface RuleStudiesResponse {
