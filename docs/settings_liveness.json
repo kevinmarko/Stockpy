@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 379,
+    "live_safe": 380,
     "no_op": 2,
     "restart_required": 79,
-    "total": 460
+    "total": 461
   },
   "dynamic_sites": [
     {
@@ -215,7 +215,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 450,
+  "files_scanned": 451,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MACRO_SCORE_PENALTY",
@@ -464,6 +464,7 @@
     "ORCHESTRATOR_EXTENDED_HOURS_ONLY",
     "OVERNIGHT_LIQUIDITY_DEPTH_HEURISTIC",
     "PAPER_BROKER_WRITES_ENABLED",
+    "PAPER_CORPORATE_ACTIONS_ENABLED",
     "PAPER_EXT_CYCLE_QUOTE_BUDGET_SECONDS",
     "PAPER_EXT_EXIT_LIMIT_BUFFER_BPS",
     "PAPER_EXT_LIMIT_BUFFER_BPS",
@@ -606,13 +607,13 @@
   "read_forms": {
     "attr": 1010,
     "factory_param": 4,
-    "getattr_const": 432,
+    "getattr_const": 433,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 286,
     "factory_param": 4,
-    "getattr_const": 236,
+    "getattr_const": 237,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -789,7 +790,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:455",
+        "site": "data/paper_account_store.py:548",
         "via": []
       },
       {
@@ -989,7 +990,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:466",
+        "site": "data/paper_account_store.py:559",
         "via": []
       },
       {
@@ -998,7 +999,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:468",
+        "site": "data/paper_account_store.py:561",
         "via": []
       },
       {
@@ -1297,7 +1298,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:466",
+        "site": "data/paper_account_store.py:559",
         "via": []
       },
       {
@@ -1306,7 +1307,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:468",
+        "site": "data/paper_account_store.py:561",
         "via": []
       },
       {
@@ -1630,9 +1631,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/paper_account_store.py:604",
+        "site": "data/paper_account_store.py:697",
         "via": [
-          491
+          584
         ]
       }
     ],
@@ -2259,7 +2260,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:466",
+        "site": "data/paper_account_store.py:559",
         "via": []
       },
       {
@@ -2688,7 +2689,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/paper_account_store.py:492",
+        "site": "data/paper_account_store.py:585",
         "via": []
       }
     ],
