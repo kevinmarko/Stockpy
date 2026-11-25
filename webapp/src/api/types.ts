@@ -5573,6 +5573,8 @@ export interface RuleStudyArmDef {
     max_runup_20d: number | null;
     regime_size_floor: number | null;
     regime_veto: boolean;
+    /** S3 arm H: days of earnings blackout; null = off. Optional: absent on payloads from before arm H. */
+    earnings_blackout_days?: number | null;
   } | null;
   /** What the arm changes versus the control; null for the control. */
   differs_by: string | null;

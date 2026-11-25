@@ -9582,7 +9582,7 @@ export function s3Study(over: Partial<RuleStudy>): RuleStudy {
       start_date: "2026-11-25",
       rebased_at: S3_MOCK_REBASED_AT,
       starts_at: S3_MOCK_REBASED_AT,
-      arms: { A: 2.5, B: 2.5, C: 2.5, D: 2.5, E: 2.5, F: 2.5, G: 2.5 },
+      arms: { A: 2.5, B: 2.5, C: 2.5, D: 2.5, E: 2.5, F: 2.5, G: 2.5, H: 2.5 },
       control_arm: "A",
       // Like the live payload: an entry study has no single control_setting.
       planned_days: 60,
@@ -9691,6 +9691,7 @@ export const MOCK_RULE_STUDY_DETAIL: Record<string, RuleStudyDetailResponse> = {
       { arm: "E", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: null, max_runup_20d: null, regime_size_floor: 1, regime_veto: false }, differs_by: "regime floor 1.0 (control 0.25)" },
       { arm: "F", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: null, max_runup_20d: null, regime_size_floor: 0.25, regime_veto: true }, differs_by: "regime veto on (control off)" },
       { arm: "G", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: 3, max_positions_per_sector: null, max_runup_20d: null, regime_size_floor: 0.25, regime_veto: false }, differs_by: "daily cap 3 (control off)" },
+      { arm: "H", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: null, max_runup_20d: null, regime_size_floor: 0.25, regime_veto: false, earnings_blackout_days: 5 }, differs_by: "earnings blackout days 5 (control off)" },
     ],
     // Honest degraded branch: the shadow ledger could not be read.
     entries: null,

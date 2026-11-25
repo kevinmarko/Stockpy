@@ -103,6 +103,17 @@ def parse_amendments(text: str) -> List[Dict[str, Optional[str]]]:
     return out
 
 
+def _blackout_days(value: Any) -> Optional[int]:
+    """An arm's earnings blackout in days; None = off (missing, 0 or unreadable)."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        days = int(value)
+    except (TypeError, ValueError):
+        return None
+    return days if days > 0 else None
+
+
 def _arm_rows(study: Any) -> List[Dict[str, Any]]:
     """One row per arm: its value(s) and what it changes versus the control."""
     control = getattr(study, "control_arm", "A")
@@ -124,7 +135,9 @@ def _arm_rows(study: Any) -> List[Dict[str, Any]]:
                 "max_runup_20d": _finite(prof.max_runup_20d),
                 "regime_size_floor": _finite(prof.regime_size_floor),
                 "regime_veto": bool(prof.regime_veto),
-                "earnings_blackout_days": getattr(prof, "earnings_blackout_days", None),
+                # S3 arm H (2026-11-25): the earnings blackout back on. getattr so a
+                # registry without the field (before that merge) reads as off.
+                "earnings_blackout_days": _blackout_days(getattr(prof, "earnings_blackout_days", None)),
             }
         rows.append(row)
     by_arm = {r["arm"]: r for r in rows}

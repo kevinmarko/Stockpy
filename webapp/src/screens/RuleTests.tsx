@@ -663,6 +663,7 @@ function ArmsTab({ study: s, detail }: { study: ReadableStudy; detail: RuleStudy
                 <th className="num">Run-up cap</th>
                 <th className="num">Regime floor</th>
                 <th style={{ textAlign: "left" }}>Regime veto</th>
+                <th className="num">Earnings blackout</th>
               </>
             ) : (
               <th className="num">ATR stop</th>
@@ -681,6 +682,13 @@ function ArmsTab({ study: s, detail }: { study: ReadableStudy; detail: RuleStudy
                   <td className="num">{fmtCap(a.entry_rules?.max_runup_20d)}</td>
                   <td className="num">{numOrUnavailable(a.entry_rules?.regime_size_floor ?? null)}</td>
                   <td>{a.entry_rules == null ? "unavailable" : a.entry_rules.regime_veto ? "yes" : "no"}</td>
+                  <td className="num">
+                    {a.entry_rules == null
+                      ? "unavailable"
+                      : a.entry_rules.earnings_blackout_days
+                        ? `${a.entry_rules.earnings_blackout_days} days`
+                        : "off"}
+                  </td>
                 </>
               ) : (
                 <td className="num">{a.atr_stop_multiple == null ? "unavailable" : `${a.atr_stop_multiple}×`}</td>

@@ -385,3 +385,31 @@ def test_detail_excluded_before_start_zero_when_not_rebased(monkeypatch):
     _seed_s2_entry()
     out = lab.compute_study_detail("s2_atr_stop")
     assert out["excluded_before_start"] == 0 and len(out["entries"]) == 1
+
+
+def test_arm_rows_earnings_blackout_arm_h():
+    """S3 arm H (earnings blackout back on) shows its blackout days and a
+    differs_by line; a profile without the field reads as off, never a value."""
+    from types import SimpleNamespace
+
+    from pilots.rule_study_lab import _arm_rows
+
+    def prof(blackout=None, **kw):
+        base = dict(max_new_entries_per_day=None, max_positions_per_sector=None, max_runup_20d=None,
+                    regime_size_floor=0.25, regime_veto=False)
+        base.update(kw)
+        p = SimpleNamespace(**base)
+        if blackout is not None:
+            p.earnings_blackout_days = blackout
+        return p
+
+    study = SimpleNamespace(control_arm="A", arms={"A": 2.5, "G": 2.5, "H": 2.5},
+                            entry_profiles={"A": prof(), "G": prof(max_new_entries_per_day=3), "H": prof(blackout=5)})
+    rows = {r["arm"]: r for r in _arm_rows(study)}
+    assert rows["A"]["entry_rules"]["earnings_blackout_days"] is None
+    assert rows["H"]["entry_rules"]["earnings_blackout_days"] == 5
+    assert rows["H"]["differs_by"] == "earnings blackout days 5 (control off)"
+    assert "earnings" not in rows["G"]["differs_by"]
+    zero = SimpleNamespace(control_arm="A", arms={"A": 2.5, "B": 2.5},
+                           entry_profiles={"A": prof(), "B": prof(blackout=0)})
+    assert {r["arm"]: r for r in _arm_rows(zero)}["B"]["differs_by"] is None

@@ -52,6 +52,18 @@ describe("RuleTests", () => {
     expect(armC).not.toHaveTextContent("0.0%");
   });
 
+  it("S3 arms tab: arm H shows its earnings blackout and its one difference; other arms read off", async () => {
+    renderAt("/strategies/rule-tests?study=s3_entry_rules&tab=arms");
+    const table = await screen.findByTestId("rule-tests-armdefs-s3_entry_rules");
+    const head = within(table).getAllByRole("columnheader").map((h) => h.textContent);
+    expect(head).toContain("Earnings blackout");
+    const rowH = within(table).getByText("H").closest("tr")!;
+    expect(rowH).toHaveTextContent("5 days");
+    expect(rowH).toHaveTextContent("earnings blackout days 5 (control off)");
+    const rowG = within(table).getByText("G").closest("tr")!;
+    expect(rowG).not.toHaveTextContent("5 days");
+  });
+
   it("entries tab before the read: counts per entry and the withheld notice, never per-arm status", async () => {
     renderAt("/strategies/rule-tests?study=s2_atr_stop&tab=entries");
     const table = await screen.findByTestId("rule-tests-entries");
