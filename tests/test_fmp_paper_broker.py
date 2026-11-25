@@ -491,3 +491,26 @@ def test_experiment_arm_does_not_change_client_order_id(tmp_path):
     assert ids[0] == ids[1]
     src = open(os.path.join(os.path.dirname(__file__), "..", "execution", "order_manager.py")).read()
     assert "experiment_arm" not in src
+
+
+@pytest.mark.parametrize("bad_cap", [float("nan"), float("inf"), float("-inf"), "NaN"])
+def test_submit_order_nonfinite_market_cap_uses_none(bad_cap):
+    """A non-finite marketCap (NaN, +/-inf, or the JSON string "NaN") is an
+    unmeasured cap: the broker must hand TieredCostModel a real None, not a
+    value that looks like a measurement. NaN is truthy, so the old
+    `float(raw) if raw else None` let it through (execution sweep P2)."""
+    broker = FMPPaperBroker(db_url=_db_url())
+    captured = {}
+    real_calc = broker.cost_model.calculate_cost
+
+    def spy_calc(*args, **kwargs):
+        captured["market_cap"] = kwargs.get("market_cap")
+        return real_calc(*args, **kwargs)
+
+    quote = [{"symbol": "AAPL", "price": 150.0, "marketCap": bad_cap}]
+    with patch("data.fmp_client.quote", return_value=quote), \
+         patch.object(broker.cost_model, "calculate_cost", side_effect=spy_calc):
+        result = asyncio.run(broker.submit_order(_intent(client_order_id=f"bad_mcap_{bad_cap}")))
+
+    assert result.status == OrderStatus.FILLED
+    assert captured["market_cap"] is None

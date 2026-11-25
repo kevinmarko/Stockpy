@@ -390,7 +390,7 @@ class TestLivenessCrossReference:
         # caveat list is explicit that it analyses read SITES — is that the
         # value's CONSUMPTION is a one-shot irreversible side effect: uvicorn
         # binds the socket once and never re-reads. Meanwhile
-        # gui/daemon_client._base_url() genuinely does re-read the port on
+        # shared/daemon_client._base_url() genuinely does re-read the port on
         # every call, and api/pilots_api.py drives that client. So a live
         # override does not merely fail to take effect; it desynchronises the
         # server, the client, and output/daemon.json inside one process.

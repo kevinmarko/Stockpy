@@ -135,4 +135,7 @@ one adoption was a false positive, and an adopted effect is biased upward
 Paper lab studies (strategy sleeves and forecast shadows, outside
 main_pipeline and outside `MAX_ACTIVE_STUDIES`) have their own rules and
 index in [lab_README.md](lab_README.md): L1 momentum, L2 ML ranker, L3
-quality, L4 ETF trend (proposed), F1 volatility and F2 bands.
+quality, L4 ETF trend (proposed), F1 volatility and F2 bands. L5 short-term
+reversal, L6 low volatility, L7 earnings drift, L8 value and L9 the
+random-strategy lottery (a luck benchmark, never adopted) were added on
+2026-11-25.

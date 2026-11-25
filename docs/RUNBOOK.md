@@ -1661,6 +1661,22 @@ table is at the end), one `nightly_ci_<stamp>.log` per run (kept 30 days) and `l
 (`<stamp> exit=<rc> log=<path>`; `exit=0` means every step passed). The nightly suite hits live
 upstreams, so a red run can be upstream flake: read the failing test before acting on it.
 
+**Settings artifacts.** Before the suite, the job refreshes the three generated settings
+artifacts on main (`docs/settings_field_census.json`/`.md`, `docs/settings_liveness.json`) with
+`scripts/regenerate_settings_artifacts.py --push`. Pull requests no longer regenerate them
+(`docs/known_issues/generated_settings_artifacts_pr_conflicts_2026_11.md`). It works in a throwaway
+`git worktree` of a fresh `origin/main`, never in your checkout, and does nothing when the
+freshness tests already pass (a changed `meta.git_commit` alone is not stale). Otherwise it
+regenerates, refuses to commit if any other file changed, re-runs the freshness tests, commits
+only those three files and pushes to `main` without forcing; a push that lost a race is retried
+once from a fresh fetch. Its result is `<LOCAL_DATA_ROOT>/logs/nightly_ci/settings_artifacts_status`
+(`exit=0` fresh or pushed, `1` a step failed, `3` another file changed, `4` the push was rejected,
+for example by a branch rule), and it never changes the suite's exit code. Turn it off with
+`NIGHTLY_REGEN_SETTINGS_ARTIFACTS=0` in the plist's `EnvironmentVariables`. Try it by hand as a
+dry run (no push): `.venv/bin/python scripts/regenerate_settings_artifacts.py`. To check a tree's
+artifacts yourself: `STOCKPY_CHECK_GENERATED_ARTIFACTS=1 pytest tests/test_measure_settings_census.py
+tests/test_settings_liveness.py`.
+
 **Uninstall:**
 
 ```bash

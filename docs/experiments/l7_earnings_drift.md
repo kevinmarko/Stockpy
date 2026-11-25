@@ -1,0 +1,196 @@
+# L7: post-earnings-announcement drift
+
+Status: registered 2026-11-25 (operator decision of 2026-11-25, recorded in
+[lab_README.md](lab_README.md)). **The backtest window is not fixed yet:
+it is set by a coverage-only pass, by the rule below, before any return is
+computed.** Backtest in phase 1; paper trading starts 2027-01-04 only if both
+arms pass the gate. Shared lab rules: [lab_README.md](lab_README.md).
+Template: [README.md](README.md).
+
+## Question
+
+After a large positive earnings surprise, does a stock in the lab universe
+keep outperforming other recent reporters over the next quarter, net of
+costs?
+
+## Evidence source
+
+(d) Lab sleeves `lab/l7_earnings_drift/all_reporters` and
+`lab/l7_earnings_drift/top_surprise`, $5,000 each, plus their backtests.
+Universe: the lab universe, using the latest monthly point-in-time rebuild on
+or before each announcement.
+
+## Arms
+
+An **event** is an FMP `/earnings` row for a universe name with an
+`event_date`, a non-null `eps_actual` and a usable `eps_estimated` (see
+"Point in time" below for which rows are usable). Its surprise is
+
+  s = (eps_actual − eps_estimated) ÷ adjusted close on the last session
+  before `event_date`.
+
+| Arm | Rule | Role |
+|-----|------|------|
+| all_reporters | Buy every event's stock at the close of the first session after `event_date`; hold 60 sessions, then sell | control |
+| top_surprise | The same, but only events with s > 0 and s in the top 20% of all usable surprises with `event_date` in the 63 sessions up to and including this one | treatment |
+
+Both arms weight their open positions equally and trade only on days the set
+of open positions changes (a name entering or leaving). A name with a new
+event while still held restarts its 60-session clock in the arm whose rule
+it meets; it is not held twice. With no open position an arm is in cash at
+0%.
+
+The one thing that differs is selection by surprise. **Why this control.**
+Stocks earn a premium around earnings announcements whatever the news
+(Frazzini and Lamont 2007; Barber et al. 2013). Comparing the treatment to
+all reporters, with the same entry day, hold and weighting, holds that
+premium and the event timing constant, so d_t measures the drift that
+follows the *size of the surprise* only. The equal-weight universe and the
+random control are reported as secondary.
+
+The quintile threshold uses only surprises already announced (a trailing
+63-session window), never the full quarter's distribution, which would look
+ahead. The 60-session hold, the top 20% and the 63-session window are fixed
+now and not tuned (Bernard and Thomas 1989 report most of the drift within
+60 trading days).
+
+## Timing
+
+Entry at the close of the **first session after `event_date`**. FMP's rows
+carry no before-open or after-close flag in the repo's feed
+(`data/fmp_feeds_company.py::fetch_earnings_rows`), so a report after the
+close of `event_date` is first tradable the next day. Entering at that next
+close is safe for both cases and gives up the first-day reaction, which is
+not part of the drift.
+
+## Primary metric
+
+d_t = top_surprise's net daily return − all_reporters' net daily return
+(lab_README.md rule 6).
+
+Exploratory: the number of events per year in each arm, holdings count,
+turnover, each arm against `lab/control/equal_weight` and
+`lab/control/random`, a revenue-surprise version, and the result with
+surprises scaled by the standard deviation of the name's last 8 surprises
+instead of price.
+
+## Unit of analysis and inference
+
+One trading day, paired; moving-block bootstrap, 20-day blocks, one-sided
+(lab_README.md rule 7). Earnings seasons cluster the events; 20-day blocks
+keep a season's days together.
+
+## Minimum n, with the power math
+
+The treatment is a fifth of the control's events, entered on the same days:
+ρ ≈ 0.7 is assumed, to be measured.
+
+- Backtest: the window is set by the coverage rule below. For 16 years
+  (2010 to 2026) it detects ΔSR ≈ 2.487 × √0.6 / √16 ≈ 0.48; for 21 years,
+  about 0.42.
+- Paper, 12 months: detects only ΔSR ≈ 1.93; fidelity check only.
+
+Published PEAD has weakened a great deal since the 1990s, and is weakest in
+large, liquid stocks (Chordia, Subrahmanyam and Tong 2014; Martineau 2022
+argues it has largely gone in large caps). A null result here is the most
+likely outcome and is a real answer.
+
+**Planned n: every usable event in the coverage-set window, and 12 months of
+paper days.**
+
+## One fixed-horizon read
+
+- Coverage pass, then backtest read: when the phase-1 run finishes, each as
+  a dated note here, coverage first.
+- Fidelity read: 2027-04-01. Edge read: 2028-01-03. Both move to three and
+  twelve months after the actual start if paper trading starts later.
+
+## Decision rule
+
+Adopt top_surprise only if, per lab_README.md: its backtest passes the
+harness gate (DSR > 0.95, net Sharpe > 0.5, max drawdown < 30%; PBO not
+measurable for a single-configuration arm) and beats all_reporters on d_t
+with one-sided p < 0.05, its 12-month paper d_t is not significantly negative
+(one-sided p > 0.10 for "worse"), and its fidelity read passed. Drop if paper
+d_t is significantly negative or fidelity fails twice. If the operator signs
+off the multiple-testing guard proposed in lab_README.md before this group's
+backtest read, the backtest p-value must also pass it.
+
+## What counts as inconclusive
+
+Anything else, including a coverage pass that leaves fewer than 8 years of
+usable window (then the backtest is still run and reported, but the group
+does not paper trade, because the gate's DSR would rest on too little).
+
+## Data sources and point-in-time handling
+
+Source: FMP `/earnings` (`data/fmp_client.py::earnings`), the same rows the
+`earnings_events` table stores. No other vendor. Prices: the lab backtest's
+FMP bars.
+
+The repo's own `earnings_events` notes (`data/historical_store.py`) already
+say this table **is not point-in-time safe**. On 2026-11-25, before
+registration, one symbol's full `/earnings` history (KO, through the FMP
+connector) was read to see what the rows look like; no price or return was
+read. What it shows:
+
+1. **Depth.** KO's rows go back to 1985, with estimates from 1993. That is
+   one mega-cap; the universe's depth is unknown until the coverage pass.
+2. **No revision history.** Every row before 2025 has the same
+   `lastUpdated` (2025-04-25), so the whole history was rewritten in one go.
+   Whether `eps_estimated` is the consensus *as it stood before the report*
+   cannot be checked. This is the main point-in-time gap, and it cannot be
+   closed with FMP or Yahoo data.
+3. **Filled-in estimates.** Many rows have `eps_estimated` exactly equal to
+   `eps_actual` *and* `revenue_estimated` exactly equal to
+   `revenue_actual` (for KO: 2014-10-21, 2020-01-30, and others). Two exact
+   matches at once look like a missing estimate filled with the actual, not
+   a real in-line report.
+4. **Dates.** From 1993 the dates look like announcement dates; before that
+   they are quarter-end dates (1992-12-31, 1992-06-30, ...), not
+   announcements.
+5. **Bad values.** At least one revenue row is clearly wrong (KO
+   2020-07-21, revenue 15.75 billion against an estimate of 6.8 billion).
+   EPS on that row looks normal, and L7 reads EPS only.
+6. **Units.** EPS looks split-adjusted (KO's 2012 split leaves no jump), so
+   the surprise is scaled by the *adjusted* close.
+
+Rules fixed now, from those findings:
+
+- **Usable row:** `eps_actual` and `eps_estimated` both non-null, and *not*
+  (eps_actual = eps_estimated and revenue_actual = revenue_estimated). The
+  same rows are dropped from both arms, so a real in-line report that is
+  dropped does not bias d_t; the share dropped per year is reported.
+- **Only rows with `event_date` ≥ 1993-01-01** (point 4), and no row dated
+  on a calendar quarter-end (31 March, 30 June, 30 September, 31 December),
+  which is a period date, not an announcement. A real report on one of those
+  days is lost; the count dropped per year is reported.
+- **Event filters:** `event_date <= signal day` and `eps_actual IS NOT NULL`
+  both, as `historical_store.py`'s read rules require.
+- **Coverage rule for the window.** A `--coverage-only` pass counts, per
+  calendar year, the share of universe names with at least one usable event.
+  The backtest starts on 1 January of the first year from which every later
+  year has at least 80% coverage, and not before 2005. That table and the
+  chosen start go here as a dated note before any return is computed.
+- **Split check.** The coverage pass also lists, for names with a split in
+  the window, the ratio of the EPS on the last pre-split and first post-split
+  event; a ratio near the split factor means the series is *not* split-
+  adjusted for that name, and its events before the split are dropped.
+
+## Honest data gaps
+
+- **Look-ahead in the estimate (point 2) cannot be ruled out.** If FMP's
+  historical `eps_estimated` was revised toward the actual after the fact,
+  surprises shrink toward zero and the test is biased *against* finding
+  drift; if it holds a stale early estimate, surprises are noisier. Neither
+  is checkable. Paper trading uses the live estimate known before each
+  report (read from `earnings_events` the day before `event_date`), so the
+  paper leg is point-in-time even though the backtest is not.
+- Actuals may be the vendor's "adjusted" EPS, not GAAP; the convention may
+  differ across names and years.
+- No before-open or after-close flag, handled by the one-session delay above.
+- Survivorship before 2015 (lab_README.md rule 1).
+
+## Dated notes
+
+- 2026-11-25: registered. Window to be set by the coverage pass.

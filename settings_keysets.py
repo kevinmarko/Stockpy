@@ -42,17 +42,17 @@ Relationship to the OTHER key sets already in this repo
 These constants ADD to, and do not replace or override, the existing
 classifications. Nothing here changes any current runtime behavior.
 
-``gui/env_io.py::SECRET_KEYS``
+``shared/env_io.py::SECRET_KEYS``
     Credentials. Masked on read, ``SecretWriteError`` on write, never
     GUI-writable at all. A strictly stricter mechanism than anything here.
 
-``gui/env_io.py::ALLOWED_KEYS``
+``shared/env_io.py::ALLOWED_KEYS``
     The ``.env``-writer allowlist. Membership means "a GUI/API editor may
     persist this to ``.env``", which is a DIFFERENT mechanism from the runtime
     store: a ``.env`` write is durable and takes effect at next launch, and is
     unaffected by ``BOOTSTRAP_KEYS``.
 
-``gui/env_io.py::EXCLUDED_FROM_GUI``
+``shared/env_io.py::EXCLUDED_FROM_GUI``
     The third bucket: 8 filesystem paths. Used to also hold 12 fail-closed
     write/execution gates, hand-set in ``.env`` only; those were reclassified
     into ``ALLOWED_KEYS`` on 2026-08-08 by explicit operator decision (see
@@ -93,12 +93,12 @@ from __future__ import annotations
 #     initializes" is a real bootstrap category in general, but it has ZERO
 #     qualifying fields in THIS tree. Every module-scope
 #     ``logging.basicConfig()`` call in production code hardcodes
-#     ``logging.INFO``; the only one that consumes ``settings.LOG_LEVEL`` is
-#     ``gui/app.py:83``, and ``gui/`` is decommissioned (AGENTS.md §2). The one
-#     other reader, ``alerting.py:118``, goes through
-#     ``os.environ.get("LOG_LEVEL", …)``, which no mutation of the settings
-#     singleton can ever reach — that makes it unreachable-by-the-store, not
-#     unsafe-to-store. Storing ``LOG_LEVEL`` is harmless; applying it to an
+#     ``logging.INFO``. The one reader of ``settings.LOG_LEVEL`` is
+#     ``alerting.setup_logging()``, which reads it once, when it first
+#     configures the root logger, and returns early on every later call (the
+#     old ``gui/app.py`` reader was deleted with ``gui/``). A stored override
+#     therefore takes effect at the next process start, never mid-run — late,
+#     not unsafe. Storing ``LOG_LEVEL`` is harmless; applying it to an
 #     already-configured root logger needs a restart, which is the ordinary
 #     ``restart_required`` outcome. Corroborating evidence: it is already
 #     exposed by the shipped ``_TUNABLE_INDEX`` editor, and that editor is not
@@ -185,7 +185,7 @@ BOOTSTRAP_KEY_REASONS: dict[str, str] = {
         "desktop/orchestrator_daemon.py passes it to uvicorn.Config at "
         "daemon startup (lines 254, 340, 421) and the socket stays on that "
         "port for the life of the process; it is also stamped into "
-        "output/daemon.json at startup. But gui/daemon_client._base_url() "
+        "output/daemon.json at startup. But shared/daemon_client._base_url() "
         "re-reads it on EVERY call (its docstring says so explicitly), and "
         "api/pilots_api.py imports that client for get_status / trigger_run "
         "/ set_interval, plus reports the port in its own status payload "
@@ -235,7 +235,8 @@ BOOTSTRAP_KEYS: frozenset[str] = frozenset(BOOTSTRAP_KEY_REASONS)
 # execution gates (12 counting CACHE_LONG_SHORT_WRITES_ENABLED, added and
 # already contradicting this set in the introducing PR — see the drift note
 # below) that were EXCLUDED_FROM_GUI. Per explicit operator decision (PR #630
-# audit) all 12 were reclassified into gui/env_io.py's ALLOWED_KEYS: "not
+# audit) all 12 were reclassified into ALLOWED_KEYS (then in gui/env_io.py, now
+# shared/env_io.py): "not
 # secret information" is now the sole bar for GUI-writability, replacing the
 # older "a GUI bug must never flip this on" theory this set encoded. Rather
 # than simply deleting the safety signal those markers carried, all 12 were
@@ -392,7 +393,8 @@ SAFETY_CRITICAL_KEY_REASONS: dict[str, str] = {
     ),
     # -- 2026-08-08: moved here from HAND_SET_ONLY_KEYS (PR #630 audit) ------
     # These 12 are the fail-closed write/execution master switches that used
-    # to be gui/env_io.py's EXCLUDED_FROM_GUI + this module's source (a). Per
+    # to be EXCLUDED_FROM_GUI (then in gui/env_io.py, now shared/env_io.py) +
+    # this module's source (a). Per
     # explicit operator decision, "not secret" is now sufficient for
     # GUI-writability on its own, so none of them is hand-set-only anymore —
     # but each still gates a real side effect a silent flip would be bad for,
