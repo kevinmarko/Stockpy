@@ -1385,6 +1385,61 @@ python scripts/rule_study_promotion.py --rollback <id>   # undo one applied chan
   the adoption ledger in `docs/experiments/README.md`.
 - The CLI exits 2 when any study is `refused`, `failed` or `expired` on that run.
 
+### 3.22 Extended-hours paper trading (pre-market and after-hours)
+
+Paper only, always on since 2026-11-25 (no switch: turning it off means reverting the PR).
+main_pipeline, every paper sleeve and the rule-study shadow ledger trade/evaluate in the
+pre-market (04:00–09:30 ET) and after-hours (16:00–20:00 ET; 13:00–17:00 on NYSE half days)
+sessions on NYSE trading days. Overnight, weekends and holidays stay closed. The Robinhood
+queue, the agentic agents and every real-money path are unchanged (regular hours only).
+
+**How it shows up**
+
+- Daemon log, each extended cycle: `fmp_paper: pre-market paper session: LIMIT orders at the
+  real bid/ask.`, `Extended-hours (pre) quotes: a/b held bids, c/d BUY-candidate asks usable (n
+  held names retried after a failed fetch; book ...)` and, after each paper step,
+  `Extended-hours quote book after <step>: {fetches, refetches, symbols, reasons}`. All the
+  cycle's prefetches share one budget, `PAPER_EXT_CYCLE_QUOTE_BUDGET_SECONDS` (240 s).
+- Orders: `paper_orders.order_kind` is `ext_pre` / `ext_post`; every extended order is a LIMIT
+  (BUY limit = ask × (1 + `PAPER_EXT_LIMIT_BUFFER_BPS`), SELL limit = bid × (1 − buffer)) and
+  fills at the live ask/bid, never at the stale `/quote` close. Costs keep commission/SEC/TAF
+  but no modelled spread or slippage (the bid/ask already paid it).
+- Positions: the entry snapshot's `key_indicators_json` has `session` (`pre`/`post`/`regular`)
+  and, for extended fills, `ext_quote` (bid, ask, sizes, quote time, age, spread, limit, fill
+  side); a closed trade's `exit_context_json` has `exit_session` and `ext_quote`. Rows without a
+  session key are from before 2026-11-25 (or a manual / MCP fill).
+- Entry-decision log (`entry_decisions`): new `session` column; in pre/post `decision_price` is
+  the ask (`price_source` `ext_ask`), set only for a name whose ask the book served; a BUY that
+  was never priced (all BUYs withheld, no usable ask) has no decision price.
+- These fills count toward the 50-trade track record and Kelly like regular fills.
+- Position marks (equity, heat, daily loss) still use `/quote` outside regular hours, i.e. the
+  prior close: a pre-market gap shows in the marks only at the open. Stops and exits use the bid.
+
+**Reading the ext reasons** (`execution/extended_quotes.py`; entry-decision `reason`, sleeve
+order `error`, rule-arm `skips`, shadow `ext_unpriced`)
+
+| Reason | Meaning | Action |
+|---|---|---|
+| `ext_spread_too_wide` | spread > `PAPER_EXT_MAX_SPREAD_BPS` (75) | normal for thin names |
+| `ext_stale_quote` | quote older than `PAPER_EXT_MAX_QUOTE_AGE_SECONDS` (300 s) or printed before the session opened | normal for quiet names |
+| `ext_no_quote` | no quote, or a zero bid/ask size | normal pre-market |
+| `ext_bad_quote` | crossed / non-positive / malformed quote | check one by hand if it repeats |
+| `ext_not_marketable` | the touch moved past the order's limit between quote and fill | retried next cycle |
+| `ext_fetch_failed` / `ext_fmp_unavailable` | FMP did not serve the quote (error, timeout, no key, cooldown) | vendor outage if many: two or more in one cycle block the S3 arm-only entries (`live:ext_quote_outage`) |
+| `ext_prefetch_deadline` / `ext_not_fetched` | the cycle's prefetch budget ran out before this symbol | many of these: FMP is slow; check the FMP throttle |
+| `ext_get_timeout` | a single quote read waited past its cap (fill read 30 s, fresh exit price 20 s); the fetch still finishes in the background | retried next cycle; many of these: FMP is slow |
+| `ext_session_ended` | the session changed between the decision and the order (e.g. a sleeve still running at 16:00 / 20:00) | none: the order is not sent; blocks that cycle's S3 arm-only entries |
+
+A BUY with one of these is skipped (logged); an exit or stop with no usable bid is not sent
+and is retried next cycle (`Extended-hours (post) exits not sent this cycle (no usable bid)`).
+Exits are re-priced off a fresh bid right before submission with the wider
+`PAPER_EXT_EXIT_LIMIT_BUFFER_BPS` (50 bps); an exit the bid still fell through is logged as
+`Extended-hours (pre) exits rejected as not marketable this cycle: SYM=n` — if one name repeats
+every cycle in a fast gap, raise the exit buffer (paper only) or wait for the open.
+The daily-loss limit's start-of-day equity is now taken at the day's first tradable cycle
+(usually 04:00 ET pre-market), so it includes the overnight gap.
+Expect, from the 2026-11-25 sample, about half the names to be unquotable pre-market.
+
 ---
 
 ## 4. Contacts

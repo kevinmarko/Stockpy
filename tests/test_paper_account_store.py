@@ -1277,6 +1277,49 @@ def test_apply_fill_refuses_non_finite_inputs(store, qty, price, fees):
     assert store.get_open_positions() == []
 
 
+@pytest.mark.parametrize("bad_kwargs", [
+    {"commission_and_fees": float("nan")},
+    {"fill_price": float("nan")},
+    {"commission_and_fees": -1.0},
+])
+def test_retry_of_filled_order_with_invalid_input_stays_a_no_op(store, bad_kwargs):
+    """Regression (bug sweep 2026-11, data layer, F4): apply_fill validated its
+    inputs BEFORE the already-FILLED idempotency check, and the reject branch's
+    _insert_order overwrote the existing row's status. So a retry of a FILLED
+    client_order_id with a NaN/invalid price or fee turned the row into
+    REJECTED (cash and position untouched), and the next valid retry passed
+    _already_filled and debited cash a second time. A FILLED id must stay a
+    no-op that returns the original result (docs/BUG_HUNTING_PROCESS.md §4.B)."""
+    fill = {"fill_price": 100.0, "commission_and_fees": 1.0}
+    assert store.apply_fill("dup-1", "AAA", "buy", 10.0, **fill) is True
+    cash_after_first = store.get_account().cash
+
+    retry = {**fill, **bad_kwargs}
+    assert store.apply_fill("dup-1", "AAA", "buy", 10.0, **retry) is True
+    [order] = [o for o in store.get_orders(limit=10) if o.client_order_id == "dup-1"]
+    assert str(getattr(order.status, "value", order.status)) == "filled"
+
+    # A later valid retry must not fill again.
+    assert store.apply_fill("dup-1", "AAA", "buy", 10.0, **fill) is True
+    assert store.get_account().cash == pytest.approx(cash_after_first)
+    [pos] = store.get_open_positions()
+    assert pos.qty == pytest.approx(10.0)
+
+
+def test_insert_order_never_downgrades_a_filled_row(store):
+    """Store-level backstop for the same bug: no reject path may rewrite a
+    FILLED paper_orders row (every reject branch goes through _insert_order)."""
+    from db_config import session_scope
+    from execution.broker_base import OrderStatus
+
+    assert store.apply_fill("dup-2", "BBB", "buy", 5.0, 50.0) is True
+    with session_scope(store.Session) as session:
+        store._insert_order(session, "dup-2", "BBB", "buy", 5.0, 0.0, None, OrderStatus.REJECTED)
+    [order] = [o for o in store.get_orders(limit=10) if o.client_order_id == "dup-2"]
+    assert str(getattr(order.status, "value", order.status)) == "filled"
+    assert order.filled_qty == pytest.approx(5.0)
+
+
 def test_entry_fees_column_added_to_existing_db_with_zero_default(tmp_path):
     # A DB created before the column existed: the ALTER adds it, and the
     # existing row's entry fees -- genuinely unknown -- default to 0.0.

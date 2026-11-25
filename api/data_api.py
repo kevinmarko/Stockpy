@@ -545,10 +545,10 @@ def get_macro_history(
     from ``HistoricalStore``'s ``macro_history`` cache — distinct from
     ``GET /data/macro`` above, which is a current-snapshot SCALAR dict only.
 
-    Reads the local cache; ``get_macro()``'s own top-up logic still applies
-    (refreshes from FRED if stale and a key is configured) but never raises
-    on a missing key or an unwritable read-only connection — both degrade to
-    whatever's already cached (CONSTRAINT #6). A gap day (FRED didn't
+    Reads the local cache only: on this read-only store ``get_macro()`` skips
+    its FRED top-up (it could never persist it), so freshness comes from the
+    daemon's write-mode store. An unknown series is an empty list, never an
+    error (CONSTRAINT #6). A gap day (FRED didn't
     publish, e.g. a market holiday) is a real ``null``, never a fabricated
     carry-forward value.
     """
