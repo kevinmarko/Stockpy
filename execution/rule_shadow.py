@@ -933,6 +933,13 @@ def run_rule_shadow(
         if not open_df.empty:
             open_df = open_df[open_df["study_id"].isin(by_id.keys())]
         unpriced: Set[str] = set()
+        # Old-quote stop exits (operator 2026-11-25), as live: an unpriced
+        # leg's ATR stop may be judged and closed on the session's standing
+        # quote (ExtendedQuoteBook.peek_stop_exit); signal exits never are.
+        old_quote_book: Any = None
+        old_quote_nb: Any = None
+        old_quote_held: Set[str] = set()
+        old_quote_bids: Dict[str, Optional[float]] = {}
         if session_given and paper_session in ("pre", "post"):
             # Extended session: every open leg is priced at the shared book's
             # bid (the same quote the paper orders used).
@@ -958,6 +965,13 @@ def run_rule_shadow(
                                              exit=True)
             unpriced = {s_ for s_, r_ in reasons.items() if r_ is not None}
             summary["ext_unpriced"] = sorted(unpriced)
+            if (unpriced and hasattr(book, "peek_stop_exit")
+                    and bool(_setting(settings_obj, "PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED"))):
+                old_quote_book, old_quote_nb = book, nb
+                # A name main_pipeline held whose exit or stop it did not send:
+                # the legs hold with it (no repricing away from main's decision).
+                if source is not book:
+                    old_quote_held = {s_ for s_ in source.held if s_ in source._not_sent}
         # Entry arms count open legs as the live budget counts positions: at
         # cycle start, before this cycle's exits.
         open_before = open_df.copy()
@@ -972,9 +986,26 @@ def run_rule_shadow(
                 continue
             if sym in unpriced:
                 # Extended session, no usable bid: held this cycle, as the
-                # live exit is (no close at an unmeasured or stale price).
-                continue
-            ex, _why = evaluate_leg_exit(leg, row)
+                # live exit is (no close at an unmeasured or stale price),
+                # unless the leg's ATR stop fires on the standing quote.
+                bid = None
+                if old_quote_book is not None and sym not in old_quote_held:
+                    if sym not in old_quote_bids:
+                        try:
+                            q_, _w = old_quote_book.peek_stop_exit(sym, not_before=old_quote_nb)
+                            old_quote_bids[sym] = _positive_finite(getattr(q_, "bid", None)) \
+                                if q_ is not None else None
+                        except Exception:  # noqa: BLE001 - no standing quote: held
+                            old_quote_bids[sym] = None
+                    bid = old_quote_bids[sym]
+                if bid is None:
+                    continue
+                ex, _why = evaluate_leg_exit(leg, {**dict(row), "Price": bid})
+                if ex is None or ex.close_reason != STOP_ATR_CLOSE_REASON:
+                    continue
+                summary.setdefault("ext_old_quote_stops", []).append(int(leg["id"]))
+            else:
+                ex, _why = evaluate_leg_exit(leg, row)
             if ex is None:
                 if _why == STOP_SKIP_IMPLAUSIBLE_PRICE_RATIO:
                     ratio = guard_blocked_stop(leg, row)

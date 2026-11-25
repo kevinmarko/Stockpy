@@ -120,30 +120,55 @@ def _stop_check_lines(telemetry_mock) -> list:
 # A. Detected on the stop-check bid, not sent without a fill-usable bid
 # ---------------------------------------------------------------------------
 
-def test_stale_quote_below_the_stop_is_detected_but_not_sent(monkeypatch):
-    """A 30-min-old print (stale for fills, inside the 7200 s stop-check age)
-    with bid 95 <= stop 96: the stop triggers, but no fill-usable bid exists
-    at submission, so nothing is sent and the shadow hand-off names it."""
+def test_stale_quote_below_the_stop_fills_on_the_standing_quote(monkeypatch):
+    """Operator 2026-11-25 ("Allow old-quote exits"): a 30-min-old print with
+    bid 95 <= stop 96 triggers the stop; the forced refresh returns the same
+    print, so the stop is sent on that standing quote (LIMIT below the bid,
+    flagged for the broker's old-quote fill)."""
     broker, telemetry_mock = _stop_env(monkeypatch)
+    monkeypatch.setattr(settings, "PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED", True, raising=False)
     book = _book({"SPY": _quote(95.0, 95.05, POST_NOW - timedelta(minutes=30))}, lambda: POST_NOW)
     out: dict = {}
     _run(_hold_df(), session="post", book=book, ext_quotes_out=out)
 
-    assert broker.submitted == [], "never a stop priced off a stale bid"
-    assert _not_evaluated(telemetry_mock) == [], "the stop was evaluated (no price_unavailable)"
+    (intent,) = [i for i in broker.submitted if i.symbol == "SPY"]
+    assert intent.side == OrderSide.SELL and intent.order_type == OrderType.LIMIT
+    assert intent.limit_price == pytest.approx(95.0 * (1 - EXIT_BUF / 1e4))
+    assert intent.ext_old_quote_exit is True
+    assert _not_evaluated(telemetry_mock) == []
     (line,) = _stop_check_lines(telemetry_mock)
     assert "1 names, 1 triggered ['SPY']" in line
+    assert out["sent_bids"] == {"SPY": 95.0} and out["not_sent"] == {}
+    assert book.calls == ["SPY", "SPY"]  # the prefetch, then the one forced refresh
+
+
+def test_stale_quote_stop_is_not_sent_with_old_quote_exits_off(monkeypatch):
+    """PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED off: the stop is detected and
+    logged, but nothing is sent without a fill-usable bid."""
+    broker, telemetry_mock = _stop_env(monkeypatch)
+    monkeypatch.setattr(settings, "PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED", False, raising=False)
+    book = _book({"SPY": _quote(95.0, 95.05, POST_NOW - timedelta(minutes=30))}, lambda: POST_NOW)
+    out: dict = {}
+    _run(_hold_df(), session="post", book=book, ext_quotes_out=out)
+
+    assert broker.submitted == []
     infos = _lines(telemetry_mock.info)
-    assert any(s.startswith("ATR stop: SPY price 95.0000 <= stop 96.0000") for s in infos)
-    # Surfaced at INFO (no prefetched fill bid), not buried at DEBUG.
     assert any(s.startswith("Exit SPY not sent this post-market cycle") and "ext_stale_quote" in s
                for s in infos)
     assert out["not_sent"] == {"SPY": eq.EXT_STALE_QUOTE}
-    assert out["bids"] == {} and out["reasons"] == {"SPY": eq.EXT_STALE_QUOTE}
     assert out["sent_bids"] == {}
-    # The stop-check stop gets ONE forced refresh at submission (the vendor's
-    # current print); it returned the same stale print, so nothing is sent.
-    assert book.calls == ["SPY", "SPY"]
+
+
+def test_signal_exit_never_uses_the_standing_quote(monkeypatch):
+    """Only a triggered ATR stop may fill on an old quote: a SELL signal on a
+    stale name is still not sent."""
+    broker, telemetry_mock = _stop_env(monkeypatch)
+    monkeypatch.setattr(settings, "PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED", True, raising=False)
+    book = _book({"SPY": _quote(98.0, 98.05, POST_NOW - timedelta(minutes=30))}, lambda: POST_NOW)
+    df = _df([{"Symbol": "SPY", "Action Signal": "SELL", "Kelly Target": 0.0, "Price": 99.0,
+               "ATR": 2.0}])
+    _run(df, session="post", book=book, ext_quotes_out={})
+    assert [i for i in broker.submitted if i.symbol == "SPY"] == []
 
 
 def test_forced_refresh_at_submission_sends_a_stop_judged_on_a_stale_bid(monkeypatch):
@@ -437,14 +462,29 @@ def _ras_run(tr, broker, rows, book):
                    market_open=lambda _n: False, quote_book=book)
 
 
-def test_rule_arm_stale_quote_stop_is_detected_but_not_sent(monkeypatch, tmp_path, ext_gate_clock):
+def test_rule_arm_stale_quote_stop_fills_on_the_standing_quote(monkeypatch, tmp_path, ext_gate_clock):
     tr, broker, rows = _ras_held_eee(monkeypatch, tmp_path, ext_gate_clock)
+    monkeypatch.setattr(settings, "PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED", True, raising=False)
     book = _book({"EEE": _quote(7.0, 7.01, RA_POST - timedelta(minutes=30))}, lambda: RA_POST)
     report = _ras_run(tr, broker, rows, book)
 
     assert report.ran, report.reason
     b = tr._sleeve(report, "B")
     assert {e["symbol"]: e["close_reason"] for e in b["exits"]}.get("EEE") == "stop_atr"
+    (intent,) = [i for i in broker.submitted if i.symbol == "EEE"]
+    assert intent.side == OrderSide.SELL and intent.ext_old_quote_exit is True
+    assert intent.limit_price == pytest.approx(7.0 * (1 - EXIT_BUF / 1e4))
+
+
+def test_rule_arm_stale_quote_stop_is_not_sent_with_old_quote_exits_off(
+        monkeypatch, tmp_path, ext_gate_clock):
+    tr, broker, rows = _ras_held_eee(monkeypatch, tmp_path, ext_gate_clock)
+    monkeypatch.setattr(settings, "PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED", False, raising=False)
+    book = _book({"EEE": _quote(7.0, 7.01, RA_POST - timedelta(minutes=30))}, lambda: RA_POST)
+    report = _ras_run(tr, broker, rows, book)
+
+    assert report.ran, report.reason
+    b = tr._sleeve(report, "B")
     eee = [o for o in b["orders"] if o["symbol"] == "EEE"]
     assert eee and eee[0]["status"] == "skipped" and eee[0]["error"] == eq.EXT_STALE_QUOTE
     assert not [i for i in broker.submitted if i.symbol == "EEE"]
@@ -505,3 +545,33 @@ def test_rule_arm_stop_on_stop_check_bid_is_sent_off_a_fresh_submission_bid(
     assert sell.order_type is OrderType.LIMIT and sell.session == "post"
     assert sell.limit_price == pytest.approx(
         7.1 * (1 - float(settings.PAPER_EXT_EXIT_LIMIT_BUFFER_BPS) / 1e4), abs=1e-9)
+
+
+# ------------------------------------------- review A: stop level re-checked for every extended stop
+def test_stop_on_a_fill_usable_bid_is_held_when_the_submission_bid_recovered(monkeypatch):
+    """A stop triggered on a fill-usable prefetch bid (95 <= stop 96) whose
+    submission bid (fresh or the standing old-quote fallback) is back above
+    the stop is not sent (stop_not_confirmed), as a stop-check stop is."""
+    broker, telemetry_mock = _stop_env(monkeypatch)
+    book = _book({"SPY": _quote(95.0, 95.05, POST_NOW - timedelta(seconds=20))}, lambda: POST_NOW)
+    monkeypatch.setattr(eq, "fresh_exit_limit", lambda *a, **k: (96.9, 97.0, None))
+    out: dict = {}
+    _run(_hold_df(), session="post", book=book, ext_quotes_out=out)
+
+    assert broker.submitted == []
+    assert out["not_sent"] == {"SPY": "stop_not_confirmed"}
+    assert any("ATR stop SPY not confirmed" in s for s in _lines(telemetry_mock.info))
+
+
+def test_rule_arm_stop_on_a_fill_usable_bid_is_held_when_the_submission_bid_recovered(
+        monkeypatch, tmp_path, ext_gate_clock):
+    tr, broker, rows = _ras_held_eee(monkeypatch, tmp_path, ext_gate_clock)
+    book = _book({"EEE": _quote(7.0, 7.01, RA_POST - timedelta(seconds=20))}, lambda: RA_POST)
+    monkeypatch.setattr(eq, "fresh_exit_limit", lambda *a, **k: (7.9, 8.0, None))  # stop 7.5
+    report = _ras_run(tr, broker, rows, book)
+
+    assert report.ran, report.reason
+    b = tr._sleeve(report, "B")
+    eee = [o for o in b["orders"] if o["symbol"] == "EEE"]
+    assert eee and eee[0]["status"] == "skipped" and eee[0]["error"] == "stop_not_confirmed"
+    assert not [i for i in broker.submitted if i.symbol == "EEE"]

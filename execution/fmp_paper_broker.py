@@ -962,13 +962,32 @@ class FMPPaperBroker(BrokerBase):
                 intent.symbol, not_before=window[0],
                 wait_seconds=eq.FILL_QUOTE_WAIT_SECONDS,
             )
-            if q is None and why == eq.EXT_SPREAD_TOO_WIDE and self._reduces_existing_position(intent):
+            reduces: list = []  # one ledger read per order, only when needed
+
+            def _reduces() -> bool:
+                if not reduces:
+                    reduces.append(self._reduces_existing_position(intent))
+                return reduces[0]
+            if q is None and why == eq.EXT_SPREAD_TOO_WIDE and _reduces():
                 # An order that reduces a held position may cross a wider
                 # spread (PAPER_EXT_EXIT_MAX_SPREAD_BPS): memo only, same
                 # quote and age rules; the fill stays at the real bid/ask.
                 q, why = eq.call_with_exit(self._quote_book.peek, intent.symbol, not_before=window[0])
                 if q is not None:
                     ctx["exit_spread_cap"] = True
+            if (q is None and getattr(intent, "ext_old_quote_exit", False)
+                    and bool(getattr(settings, "PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED", False))
+                    and hasattr(self._quote_book, "peek_stop_exit")
+                    and _reduces()):
+                # A triggered ATR stop (operator 2026-11-25, "Allow old-quote
+                # exits"): the session's standing quote, older than the normal
+                # fill age, exit spread cap; still at the bid, bounded by the
+                # limit. Entries and other exits never reach here. Any get
+                # failure (stale, too wide, a failed refetch) falls back to the
+                # memo alone, as fresh_exit_limit does.
+                q, why = self._quote_book.peek_stop_exit(intent.symbol, not_before=window[0])
+                if q is not None:
+                    ctx["old_quote_exit"] = True
             return q, why
 
         try:

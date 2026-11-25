@@ -764,6 +764,20 @@ class Settings(BaseSettings):
             "after-hours quotes often stand unchanged for 20-50 min (measured 2026-11-25)."
         ),
     )
+    PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Extended-hours paper ATR stops only (operator 2026-11-25: \"Allow old-quote exits\"): "
+            "a TRIGGERED stop with no fill-usable quote at submission (a stop judged on its stop-check "
+            "bid first gets one forced refresh) may fill "
+            "against the current session's standing quote up to PAPER_EXT_STOP_CHECK_MAX_AGE_SECONDS "
+            "old (spread still within PAPER_EXT_EXIT_MAX_SPREAD_BPS, printed this session, the bid "
+            "still at or below the stop), at that bid. Thin after-hours names' quotes stand "
+            "unchanged for 20-50 min; without this their stops wait for a fresh print or the open. "
+            "The fill may exceed the displayed bid size (recorded as qty_over_touch_size). Paper "
+            "only; entries and signal exits keep the 300 s age limit."
+        ),
+    )
     PAPER_EXT_STOP_CHECK_MAX_SPREAD_BPS: float = Field(
         default=500.0,
         gt=0.0,
