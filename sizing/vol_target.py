@@ -57,7 +57,11 @@ def volatility_target_weight(
         max_leverage = float(max_leverage)
     except (TypeError, ValueError):
         return float("nan")
-    if not (math.isfinite(realized_vol) and math.isfinite(target_vol) and math.isfinite(max_leverage)):
+    # max_leverage=+inf keeps its old meaning, "no leverage cap"; a NaN or
+    # negative one is unusable.
+    if not (math.isfinite(realized_vol) and math.isfinite(target_vol)):
+        return float("nan")
+    if math.isnan(max_leverage) or max_leverage < 0.0:
         return float("nan")
 
     if realized_vol <= 0:

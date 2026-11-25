@@ -90,6 +90,23 @@ def _is_measured(value: object) -> bool:
         return False
 
 
+def _is_usable_ceiling(value: object) -> bool:
+    """True for a ceiling that can bound a weight: a non-NaN number >= 0.
+
+    ``+inf`` is usable and means "no cap" (``min(v, inf)`` is ``v``), as it
+    always has. NaN, a negative number (incl. ``-inf``), None or a non-number
+    is unusable: ``min(v, nan)`` is ``v``, so a NaN ceiling would silently
+    disable the clamp, and a negative one would flip signs.
+    """
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return False
+    return not math.isnan(f) and f >= 0.0
+
+
 @dataclass(frozen=True)
 class CapEventSummary:
     """Recent cap-history for one (symbol, strategy_id) pair, read by the
@@ -214,11 +231,12 @@ def clamp_with_binding(
     """
     if value is None or (isinstance(value, float) and math.isnan(value)):
         return float("nan"), None
-    # A non-finite ceiling (e.g. MAX_POSITION_WEIGHT=nan from a settings
+    # A NaN or negative ceiling (e.g. MAX_POSITION_WEIGHT=nan from a settings
     # write) would disable the clamp: min(value, nan) is `value`. An unusable
     # ceiling fails closed to 0.0 and is reported as the binding constraint.
-    if not _is_measured(ceiling):
-        logger.warning("clamp_with_binding: %s ceiling %r is not finite; weight 0.0.",
+    # +inf still means "no cap".
+    if not _is_usable_ceiling(ceiling):
+        logger.warning("clamp_with_binding: %s ceiling %r is unusable; weight 0.0.",
                        constraint_name, ceiling)
         return 0.0, constraint_name
     clamped = max(0.0, min(value, ceiling))
@@ -524,11 +542,12 @@ def apply_portfolio_gross_cap(
             len(nonfinite_symbols), sorted(nonfinite_symbols),
         )
 
-    if not _is_measured(max_gross) or float(max_gross) < 0.0:
+    if not _is_usable_ceiling(max_gross):
         # An unusable ceiling (NaN, -inf, negative -- e.g. a bad
         # MAX_PORTFOLIO_GROSS settings write) used to disable the cap
         # (min(1.0, nan / gross) is 1.0) or flip every weight negative. A
-        # risk ceiling fails closed: every finite name goes to 0.0.
+        # risk ceiling fails closed: every finite name goes to 0.0. +inf is
+        # usable and means "no cap", as it always has.
         logger.warning(
             "apply_portfolio_gross_cap: max_gross=%r is unusable; every finite weight -> 0.0.",
             max_gross,

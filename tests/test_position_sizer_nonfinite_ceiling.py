@@ -17,18 +17,18 @@ from sizing.position_sizer import (
     size_position,
 )
 
-BAD = [float("nan"), float("inf"), float("-inf")]
+BAD = [float("nan"), float("-inf"), -0.5]
 
 
 @pytest.mark.parametrize("ceiling", BAD)
-def test_clamp_with_nonfinite_ceiling_is_zero(ceiling):
+def test_clamp_with_unusable_ceiling_is_zero(ceiling):
     value, bound = clamp_with_binding(0.5, ceiling, MAX_POSITION_WEIGHT_CONSTRAINT)
     assert value == 0.0
     assert bound == MAX_POSITION_WEIGHT_CONSTRAINT
 
 
 @pytest.mark.parametrize("ceiling", BAD)
-def test_size_position_nonfinite_max_position_weight_sizes_zero(ceiling):
+def test_size_position_unusable_max_position_weight_sizes_zero(ceiling):
     d = size_position(
         0.5, regime_multiplier=1.0, meta_label_composite=1.0, max_position_weight=ceiling,
     )
@@ -68,3 +68,22 @@ def test_gross_cap_finite_max_gross_unchanged():
     assert r.scale_factor == pytest.approx(2.0 / 3.0)
     r = apply_portfolio_gross_cap({"A": 0.5, "B": 0.5}, max_gross=2.0)
     assert r.scaled_weights == {"A": 0.5, "B": 0.5} and not r.was_capped
+
+
+# +inf has always meant "no cap" (min(v, inf) is v); the fail-closed guard must
+# not turn it into "size everything to zero".
+def test_clamp_with_inf_ceiling_is_no_cap():
+    value, bound = clamp_with_binding(0.5, float("inf"), MAX_POSITION_WEIGHT_CONSTRAINT)
+    assert value == 0.5 and bound is None
+
+
+def test_size_position_inf_max_position_weight_is_no_cap():
+    d = size_position(0.5, regime_multiplier=1.0, meta_label_composite=1.0,
+                      max_position_weight=float("inf"))
+    assert d.final_weight == pytest.approx(0.5)
+
+
+def test_gross_cap_inf_max_gross_is_no_cap():
+    r = apply_portfolio_gross_cap({"A": 1.5, "B": 1.5}, max_gross=float("inf"))
+    assert r.scaled_weights == {"A": 1.5, "B": 1.5}
+    assert not r.was_capped

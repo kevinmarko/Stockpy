@@ -44,3 +44,9 @@ def test_finite_inputs_unchanged():
     assert volatility_target_weight(0.0, target_vol=0.1, max_leverage=2.0) == 2.0
     assert math.isnan(volatility_target_weight(None))
     assert math.isnan(volatility_target_weight(float("nan")))
+
+
+def test_inf_max_leverage_is_still_no_cap():
+    # +inf has always meant "no leverage cap"; only NaN / negative is unusable.
+    assert volatility_target_weight(0.01, target_vol=0.1, max_leverage=float("inf")) == pytest.approx(10.0)
+    assert math.isnan(volatility_target_weight(0.2, target_vol=0.1, max_leverage=-1.0))

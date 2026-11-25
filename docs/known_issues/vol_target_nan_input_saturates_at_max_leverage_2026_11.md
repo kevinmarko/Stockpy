@@ -25,7 +25,8 @@ is False. `VOL_TARGET` is GUI-writable (`shared/env_io.ALLOWED_KEYS`) and the se
 ## Fix
 
 `volatility_target_weight` converts `realized_vol`, `target_vol` and `max_leverage` to `float` and
-returns NaN if any is non-finite (or not a number). `cold_start_vol_target_weight` already maps a NaN
+returns NaN if `realized_vol` or `target_vol` is non-finite, `max_leverage` is NaN or negative, or any
+is not a number. `max_leverage=+inf` keeps its old meaning, "no leverage cap". `cold_start_vol_target_weight` already maps a NaN
 base weight to `(0.0, "cold_start_no_vol")`, so the fallback now sizes 0. Finite inputs, including the
 documented zero-vol saturation, are unchanged. The advisory path passes literal `target_vol=0.10` /
 `max_leverage=2.0`, so the Robinhood queue is unaffected.

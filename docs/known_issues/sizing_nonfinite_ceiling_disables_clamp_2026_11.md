@@ -5,8 +5,9 @@
 
 ## Symptom
 
-With `MAX_POSITION_WEIGHT` or `MAX_PORTFOLIO_GROSS` set to `nan` (or `inf`), the ceiling stopped
-bounding anything:
+With `MAX_POSITION_WEIGHT` or `MAX_PORTFOLIO_GROSS` set to `nan`, the ceiling stopped bounding
+anything (and a negative `MAX_PORTFOLIO_GROSS` flipped every weight negative). `+inf` is not part of
+the bug: it has always meant "no cap" and still does.
 
 - `sizing.position_sizer.clamp_with_binding(0.5, nan, …)` returned `(0.5, None)`, so
   `size_position(..., max_position_weight=nan)` passed the weight through uncapped.
@@ -25,7 +26,8 @@ uses) accepts `"nan"` and `"inf"` for them, so a typo in a settings editor reach
 
 ## Fix
 
-- `clamp_with_binding`: a non-finite ceiling returns `(0.0, constraint_name)` with a warning. This also
+- `clamp_with_binding`: a NaN or negative ceiling (incl. `-inf`) returns `(0.0, constraint_name)` with a
+  warning; `+inf` still means "no cap". This also
   covers StrategyEngine's path, because `size_position()` re-clamps through it.
 - `apply_portfolio_gross_cap`: a NaN, -inf or negative `max_gross` sets every finite weight to 0.0,
   `was_capped=True`, `binding_constraint="portfolio_gross"`, `method="unusable_max_gross"`. Non-finite
