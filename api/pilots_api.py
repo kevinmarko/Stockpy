@@ -113,7 +113,7 @@ from typing import Any, Dict, List, Literal, Optional, Union
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from api._redact import install_redacting_exception_handler, redact_line
 from numeric_utils import safe_float as _safe_float
 
@@ -708,6 +708,8 @@ class PilotSimulationRequest(BaseModel):
     real current portfolio — must be positive (a zero/negative allocation
     isn't a "what-if", it's a no-op or a withdrawal, neither of which this
     endpoint models)."""
+    # NaN/Infinity rejected with a 422 (docs/known_issues/pilots_api_nonfinite_request_bodies_2026_11.md).
+    model_config = ConfigDict(allow_inf_nan=False)
 
     allocation_amount: float = Field(..., gt=0.0)
 
@@ -767,6 +769,8 @@ class DecisionCreateRequest(BaseModel):
     journal (``gui/decision_log.py``). ``action_taken`` is validated against the
     ``{acted, passed, modified}`` set (422 with a stable ``invalid_action`` tag
     otherwise — the frontend branches on the tag, not the message)."""
+    # NaN/Infinity rejected with a 422 (docs/known_issues/pilots_api_nonfinite_request_bodies_2026_11.md).
+    model_config = ConfigDict(allow_inf_nan=False)
 
     symbol: str = Field(..., min_length=1)
     action_taken: str = Field(..., min_length=1)
@@ -6337,10 +6341,16 @@ def post_rag_query(body: RagQueryRequest) -> Dict[str, Any]:
 
 
 class PaperBrokerResetRequest(BaseModel):
+    # NaN/Infinity rejected with a 422 (docs/known_issues/pilots_api_nonfinite_request_bodies_2026_11.md).
+    model_config = ConfigDict(allow_inf_nan=False)
+
     cash: Optional[float] = Field(default=None, gt=0)
 
 
 class EquityOrderRequestModel(BaseModel):
+    # NaN/Infinity rejected with a 422 (docs/known_issues/pilots_api_nonfinite_request_bodies_2026_11.md).
+    model_config = ConfigDict(allow_inf_nan=False)
+
     symbol: str
     side: Optional[str] = "buy"
     quantity: Optional[float] = None
