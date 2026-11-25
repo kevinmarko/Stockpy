@@ -57,7 +57,7 @@ Severity: SOP §2 tiers, S1 Critical … S4 Low.
 
 | # | Where | Finding | Sev | Evidence | Commit / write-up |
 |---|-------|---------|-----|----------|-------------------|
-| F1 | `execution/forward_test_sleeves.py` `run_forward_tests` order loop | No `may_persist` re-check per order (CLAUDE.md synthetic/abandon gate: check at write time). `may_persist` was read only before the start-of-day equity write; once the cycle is abandoned (step timeout) a worker still inside the loop kept placing paper orders. `module_sleeves` and `rule_arm_sleeves` already re-check per order. | S3 | Regression test: `may_persist` True for the SOD check, False after → orders were still submitted before the fix, none after. | `fix-forward-test-sleeves-abandon-gate` (commit on `bug-sweep-execution`) · `docs/known_issues/forward_test_sleeves_abandoned_cycle_orders_2026_11.md` |
+| F1 | `execution/forward_test_sleeves.py` `run_forward_tests` order loop | No `may_persist` re-check per order (CLAUDE.md synthetic/abandon gate: check at write time). `may_persist` was read only before the start-of-day equity write; once the cycle is abandoned (step timeout) a worker still inside the loop kept placing paper orders. `module_sleeves` and `rule_arm_sleeves` already re-check per order. | S3 | Regression test: `may_persist` True for the SOD check, False after → orders were still submitted before the fix, none after. | commit 3ab92e0e3 on `bug-sweep-execution` · `docs/known_issues/forward_test_sleeves_abandoned_cycle_orders_2026_11.md` |
 
 ## Plausible / not fixed
 
