@@ -65,6 +65,14 @@ class RSI2MeanReversionSignal(SignalModule):
             return False
         return True
 
+    def is_missing_input(self, ticker: str, output: SignalOutput) -> bool:
+        """confidence 0.0 is emitted only for NaN inputs (every measured row has
+        confidence 1.0): a placeholder (``SignalModule.is_missing_input``)."""
+        try:
+            return float(output.confidence) == 0.0
+        except (TypeError, ValueError):
+            return False
+
     def compute_vectorized(self, df: pd.DataFrame, context: SignalContext) -> pd.DataFrame:
         close = df["Close"]
         rsi_2 = df["RSI_2"]

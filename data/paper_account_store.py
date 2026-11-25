@@ -185,9 +185,13 @@ def resolve_option_price_per_share(
     is_call = str(opt_type).lower().startswith("c")
 
     if exp_date < now.date():
-        if spot is None:
+        # No usable (finite, > 0) spot means no price, never a made-up one:
+        # `max(0.0, nan - strike)` is 0.0 (an option marked worthless on a NaN
+        # quote) and +inf gave inf. Same rule as settle_expired_options.
+        spot_val = _positive_finite(spot)
+        if spot_val is None:
             return None
-        return max(0.0, spot - strike) if is_call else max(0.0, strike - spot)
+        return max(0.0, spot_val - strike) if is_call else max(0.0, strike - spot_val)
 
     row = _option_chain_row(underlying, exp_str, strike, opt_type)
     if row is None:
