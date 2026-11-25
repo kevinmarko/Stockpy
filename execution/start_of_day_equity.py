@@ -25,8 +25,12 @@ a caller that does know its cycle is synthetic passes ``synthetic=True`` and
 nothing is written.
 
 "Start of day" is the first equity observed by a writer during the session
-(the paper pipeline records it on its first in-hours cycle), not a snapshot
-taken at the 09:30 open. Two processes racing on the first write of a
+(the paper pipeline records it on its first tradable cycle), not a snapshot
+taken at the 09:30 open. Since extended-hours paper trading (2026-11-25) that
+first tradable cycle is usually the 04:00 ET pre-market one, so the value is
+the prior-close marks of that cycle and the daily loss limit includes the
+overnight / pre-market gap (a changed default, disclosed in
+``.claude/paper_extended_hours_walkthrough.md``). Two processes racing on the first write of a
 session can each store their own reading; the later ``os.replace`` wins and
 both readings are first-of-session observations of the same ledger.
 """
