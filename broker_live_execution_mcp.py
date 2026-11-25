@@ -226,7 +226,13 @@ async def confirm_live_trade(confirmation_token: str) -> str:
             quote = get_provider().get_latest_quote(intent.symbol)
             current_prices[intent.symbol.upper()] = float(quote.price)
         except Exception:
-            pass  # no live price available -- position-size check skips conservatively
+            # No usable live price (a quote with no usable price now raises,
+            # like a provider outage). Record it as NaN, never leave it out:
+            # PreTradeRiskGate's position-size check FAILS CLOSED for a
+            # risk-increasing BUY on a NaN price but PASSES ("no market price
+            # -- skipping") on a missing one
+            # (docs/known_issues/yfinance_quote_nan_price_cached_2026_11.md).
+            current_prices[intent.symbol.upper()] = float("nan")
 
         # Start-of-day equity of the same paper ledger the pipeline trades
         # (execution/start_of_day_equity.py). The daily loss limit fails
