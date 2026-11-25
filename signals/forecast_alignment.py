@@ -34,9 +34,18 @@ def _is_true_flag(value) -> bool:
         return False
 
 
+# compute()'s missing/fallback-forecast reason (read by is_missing_input).
+NO_USABLE_FORECAST_EXPLANATION = "0pts: No usable forecast (missing or fallback); neutral"
+
+
 class ForecastAlignmentSignal(SignalModule):
     name = "forecast_alignment"
     required_features = ["current_price", "forecast_price"]
+
+    def is_missing_input(self, ticker: str, output: SignalOutput) -> bool:
+        """The no-usable-forecast branch (``SignalModule.is_missing_input``):
+        a missing or fallback forecast is a 0.0 placeholder, not a score."""
+        return str(getattr(output, "explanation", "")) == NO_USABLE_FORECAST_EXPLANATION
 
     def compute_vectorized(self, df: pd.DataFrame, context: SignalContext) -> pd.DataFrame:
         current_price = df.get("current_price", pd.Series(0.0, index=df.index))
@@ -75,7 +84,7 @@ class ForecastAlignmentSignal(SignalModule):
         exps[down] = "-10pts: Forecast suggests structural price erosion"
 
         neutral = ~valid & current_price.notna() & (current_price > 0)
-        exps[neutral] = "0pts: No usable forecast (missing or fallback); neutral"
+        exps[neutral] = NO_USABLE_FORECAST_EXPLANATION
 
         score /= 10.0
 
@@ -97,7 +106,7 @@ class ForecastAlignmentSignal(SignalModule):
             pass
         elif pd.isna(forecast_price) or forecast_price <= 0 or is_fallback:
             # F2: missing or fallback forecast -> neutral, not bearish.
-            exps.append("0pts: No usable forecast (missing or fallback); neutral")
+            exps.append(NO_USABLE_FORECAST_EXPLANATION)
         elif forecast_price > current_price:
             expected_gain = ((forecast_price - current_price) / current_price) * 100
             if expected_gain >= 1.5:

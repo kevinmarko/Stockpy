@@ -23,6 +23,7 @@ has been trained yet, it returns 0.0 for every ticker and logs a warning.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field
 from typing import Any, Dict
 
@@ -57,10 +58,31 @@ def _registry_deployable() -> bool:
         return False
 
 
+def _finite_rank(value: Any) -> bool:
+    """A predicted rank counts as measured only when it is a finite number."""
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError):
+        return False
+
+
 class LGBMRankerSignal(SignalModule):
     """Cross-sectional LightGBM ranker signal module (weight from settings.SIGNAL_WEIGHTS)."""
 
     name = _NAME
+
+    # Tickers a deployable model actually predicted (a finite rank) in the
+    # last pre_compute. Every other ticker's compute() is the neutral 0.5
+    # fallback (0.0 score), a placeholder: is_missing_input reads this.
+    # Reset at the top of every pre_compute, so a stale cycle never leaks.
+    _measured_tickers: frozenset = frozenset()
+
+    def is_missing_input(self, ticker: str, output: SignalOutput) -> bool:
+        """True unless a real model predicted ``ticker`` this cycle
+        (``SignalModule.is_missing_input``): not deployable, no model, a
+        failed feature build or predict, a missing ticker and a NaN rank all
+        fall back to rank 0.5, which is not a score."""
+        return str(ticker) not in self._measured_tickers
 
     def pre_compute(self, universe_df: pd.DataFrame, context: SignalContext) -> None:
         """Score the full cross-section using the latest persisted LGBMRanker.
@@ -71,6 +93,7 @@ class LGBMRankerSignal(SignalModule):
         global _NON_DEPLOYABLE_LOGGED
 
         context.lgbm_scores = {}
+        self._measured_tickers = frozenset()
 
         if universe_df.empty:
             return
@@ -136,6 +159,9 @@ class LGBMRankerSignal(SignalModule):
         try:
             scores = ranker.predict_score(feat_df)
             context.lgbm_scores = scores.to_dict()
+            self._measured_tickers = frozenset(
+                str(t) for t, v in context.lgbm_scores.items() if _finite_rank(v)
+            )
         except Exception as exc:
             logger.warning("LGBMRankerSignal.pre_compute: predict_score failed: %s. Neutral.", exc)
             context.lgbm_scores = {t: 0.5 for t in feat_df.index}
