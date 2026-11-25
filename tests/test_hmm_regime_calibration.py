@@ -832,8 +832,10 @@ class TestSettings:
         assert fields["HMM_REGIME_CALIBRATION_ENABLED"].default is True
         # 1.0 -> 64.0 and the 0.03 transition floor (2026-11-23): the
         # untempered, unfloored filter saturated on 90% of days
-        # (docs/regime_model_tuning_guide.md).
-        assert fields["HMM_CALIBRATION_TEMPERATURE"].default == 64.0
+        # (docs/regime_model_tuning_guide.md). 64 -> 20 (2026-11-25): the
+        # cell paper_rules_family's calibration test selected and V3X was
+        # validated at; 64 was never a tested cell.
+        assert fields["HMM_CALIBRATION_TEMPERATURE"].default == 20.0
         assert fields["HMM_CALIBRATION_TRANSITION_FLOOR"].default == 0.03
         assert fields["HMM_CALIBRATION_SMOOTHING_SESSIONS"].default == 1
         assert fields["HMM_SIDEWAYS_RISK_WEIGHT"].default == 0.5
