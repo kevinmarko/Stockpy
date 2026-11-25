@@ -2271,16 +2271,16 @@ class Settings(BaseSettings):
         ),
     )
     HMM_CALIBRATION_TEMPERATURE: float = Field(
-        default=64.0,
+        default=20.0,
         description=(
             "Temperature T (>= 1.0) for the calibrated HMM measure: each row's emission "
             "log-likelihood is divided by T before the forward pass. The HMM scores every "
             "day as independent evidence, but four of its five features are persistent "
             "levels (lag-1 autocorrelation 0.90-0.996: VIX, credit spread, 20d vol, yield "
             "curve), so one day counts as roughly (1+rho)/(1-rho) = 20-450 independent "
-            "draws and the posteriors saturate (P(bull) 1.6e-87 on 2026-11-23). 64 (since "
-            "2026-11-23) undoes that inflation; with HMM_CALIBRATION_TRANSITION_FLOOR it cut "
-            "saturated days from 90% to about 1% in a 2024-11..2026-11 walk-forward "
+            "draws and the posteriors saturate (P(bull) 1.6e-87 on 2026-11-23). 20 (since "
+            "2026-11-25; 64 on 11-23..11-25) is the cell paper_rules_family validated V3X at "
+            "(its calibration test passed at T=20,k=1 with the 0.03 floor; 64 was never tested) "
             "(docs/regime_model_tuning_guide.md). 1.0 = no tempering. Used only when "
             "HMM_REGIME_CALIBRATION_ENABLED is True."
         ),
