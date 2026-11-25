@@ -7899,7 +7899,7 @@ const MOCK_COMMAND_MANIFEST: CommandManifest = {
  * of its own) to exercise the "field genuinely absent" rendering path too.
  */
 // Honest fixtures for GET /readiness (pilots/readiness.py). The default is the
-// REALISTIC current state: still frozen (7 of 30 closed main_pipeline trades),
+// REALISTIC state: 7 of the target 50 closed main_pipeline trades (below the old 30 minimum),
 // one operator-excluded trade, a low-sample win rate, one open position with
 // no stored mark (unmeasured, never 0), and the track-record block UNAVAILABLE
 // (PAPER_TRADING_START_DATE unset) so the degraded path always renders.

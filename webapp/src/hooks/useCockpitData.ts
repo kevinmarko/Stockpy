@@ -50,7 +50,7 @@ export const COCKPIT_SOURCE_LABELS: Record<CockpitSource, string> = {
   automation: "daemon status (/automation/status)",
   agentic: "queue status (/agentic/status)",
   approvals: "phone approvals (/agentic/approvals)",
-  readiness: "freeze progress (/readiness)",
+  readiness: "paper track record (/readiness)",
   observability: "Mission Control summary (/observability/summary)",
   decisions: "decision journal (/decisions)",
 };

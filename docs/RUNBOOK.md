@@ -1021,7 +1021,7 @@ python scripts/feature_freeze_status.py --live-quotes   # opt in: mark open posi
 The step-7 feature freeze is over (ended 2026-11-24 at 31 closed trades; minimum 30). The script keeps its
 name and now reports the paper track record: closed `main_pipeline` paper trades toward the target of 50.
 
-The same numbers are on the webapp's **Today** screen (`/`, Freeze progress tile), served by the read-only `GET /readiness`, which calls this script's `collect_status()`. The CLI stays canonical; the tile shows "unavailable — <reason>" rather than a count when the paper DB cannot be read.
+The same numbers are on the webapp's **Today** screen (`/`, Paper track record tile), served by the read-only `GET /readiness`, which calls this script's `collect_status()`. The CLI stays canonical; the tile shows "unavailable — <reason>" rather than a count when the paper DB cannot be read.
 
 **Exit codes:** 0 once `closed_pipeline_trades >= --min` (default 30, the freeze's old minimum), 2 below
 it. With the freeze over the code is informational; nothing gates on it. Only `paper_closed_trades` rows with `strategy_id == "main_pipeline"` count.

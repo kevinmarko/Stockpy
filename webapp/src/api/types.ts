@@ -3417,7 +3417,7 @@ export interface AgenticStatus {
 }
 
 // ---------------------------------------------------------------------------
-// GET /readiness (pilots/readiness.py) — feature-freeze progress + the 90-day
+// GET /readiness (pilots/readiness.py) — the paper track record (closed-trade count) + the 90-day
 // track-record gate. Each block is EITHER `{available:false, reason}` (and
 // nothing else) OR the full measured shape. A missing paper_closed_trades
 // table is "unavailable", never a 0 count (CONSTRAINT #4).
