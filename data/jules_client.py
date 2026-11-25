@@ -150,6 +150,8 @@ import calendar
 import hashlib
 import json
 import os
+import logging
+import math
 import secrets
 import time
 from contextlib import contextmanager
@@ -157,6 +159,8 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
 import requests
+
+logger = logging.getLogger(__name__)
 
 JULES_BASE_URL = "https://jules.googleapis.com/v1alpha"
 
@@ -255,6 +259,138 @@ def _approvals_path() -> Path:
 _LOCK_FILENAME = "jules_dispatched.jsonl.lock"
 _LOCK_ACQUIRE_TIMEOUT_SECONDS = 10.0
 _LOCK_POLL_INTERVAL_SECONDS = 0.05
+# A lock older than this is treated as stale even if its pid is alive (pid
+# reuse, or a holder hung far past any request timeout). The critical
+# section holds at most one Jules HTTP request (timeout
+# JULES_REQUEST_TIMEOUT_SECONDS, applied per connect/read, so a slow body
+# can take a few multiples of it), so the bound is several multiples plus a
+# margin, and never under _LOCK_STALE_MIN_SECONDS.
+_LOCK_STALE_MIN_SECONDS = 300.0
+_LOCK_STALE_TIMEOUT_MULTIPLE = 4.0
+_LOCK_STALE_MARGIN_SECONDS = 60.0
+# The break lock is held only for a stat + unlink; a leftover one older than
+# this came from a breaker that was killed mid-break.
+_BREAK_LOCK_STALE_SECONDS = 30.0
+
+
+def _lock_stale_after_seconds() -> float:
+    """Age (seconds) past which a dispatch lock file counts as stale."""
+    from settings import settings
+
+    try:
+        timeout = float(settings.JULES_REQUEST_TIMEOUT_SECONDS)
+    except (TypeError, ValueError):
+        timeout = 30.0
+    if not (math.isfinite(timeout) and timeout > 0.0):
+        timeout = 30.0
+    return max(
+        _LOCK_STALE_MIN_SECONDS,
+        _LOCK_STALE_TIMEOUT_MULTIPLE * timeout + _LOCK_STALE_MARGIN_SECONDS,
+    )
+
+
+def _break_lock_path(lock_path: Path) -> Path:
+    return lock_path.with_name(lock_path.name + ".break")
+
+
+def _write_lock_owner(fd: int) -> None:
+    """Record ``"<pid> <unix time>"`` in a just-acquired lock file so a later
+    process can tell whether its holder is still alive. Best-effort."""
+    try:
+        os.write(fd, f"{os.getpid()} {time.time():.3f}\n".encode("ascii"))
+    except OSError:
+        pass
+
+
+def _pid_alive(pid: int) -> bool:
+    """False only when ``pid`` certainly does not exist."""
+    if pid <= 0:
+        return True  # unparseable/invalid owner: don't claim it is dead
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # exists, owned by another user
+    except OSError:
+        return True
+    return True
+
+
+def _lock_is_stale(lock_path: Path) -> Optional[os.stat_result]:
+    """Return the lock file's stat when it is stale, else None.
+
+    Stale means its recorded pid no longer exists, or the file is older than
+    :func:`_lock_stale_after_seconds`. An empty or unparseable file (a holder
+    between ``os.open`` and writing its pid) is judged by age alone.
+    """
+    try:
+        st = os.stat(lock_path)
+        with open(lock_path, "r", encoding="ascii", errors="replace") as fh:
+            content = fh.read(128)
+    except OSError:
+        return None
+    age = time.time() - st.st_mtime
+    if age > _lock_stale_after_seconds():
+        return st
+    parts = content.split()
+    if parts:
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            pid = 0
+        if pid > 0 and not _pid_alive(pid):
+            return st
+    return None
+
+
+def _try_break_stale_lock(lock_path: Path) -> bool:
+    """Remove ``lock_path`` if it is stale. Returns True when it was removed.
+
+    Race-safe: removal happens only while holding a separate ``.break`` lock
+    (O_CREAT|O_EXCL), and staleness is re-checked under it, with the inode
+    compared just before the unlink. So two processes that both saw the same
+    stale lock cannot both break it -- the second one finds either no lock or
+    the first one's fresh, live lock, and leaves it alone.
+    """
+    break_path = _break_lock_path(lock_path)
+    try:
+        bfd = os.open(str(break_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        try:
+            if time.time() - os.stat(break_path).st_mtime > _BREAK_LOCK_STALE_SECONDS:
+                os.unlink(break_path)  # a breaker died mid-break; retry next poll
+        except OSError:
+            pass
+        return False
+    except OSError:
+        return False
+    try:
+        _write_lock_owner(bfd)
+        st = _lock_is_stale(lock_path)
+        if st is None:
+            return False
+        try:
+            now_st = os.stat(lock_path)
+        except OSError:
+            return False
+        if (now_st.st_ino, now_st.st_dev) != (st.st_ino, st.st_dev):
+            return False
+        try:
+            os.unlink(lock_path)
+        except OSError:
+            return False
+        logger.warning("jules_client: removed stale dispatch lock %s", lock_path)
+        return True
+    finally:
+        try:
+            os.close(bfd)
+        except OSError:
+            pass
+        try:
+            os.unlink(break_path)
+        except OSError:
+            pass
 
 
 @contextmanager
@@ -294,6 +430,13 @@ def _dispatch_lock() -> Iterator[None]:
     ``_LOCK_ACQUIRE_TIMEOUT_SECONDS`` — a stuck lock must never silently wait
     forever, but its failure mode is "ask the human to retry", not "silently
     double-dispatch."
+
+    Stale-lock recovery: the holder writes ``"<pid> <unix time>"`` into the
+    lock file. A lock whose pid no longer exists, or that is older than
+    :func:`_lock_stale_after_seconds`, is removed (at most once per
+    acquisition, serialized by a separate ``.break`` lock and re-checked
+    under it -- see :func:`_try_break_stale_lock`) and acquisition retried,
+    so a process killed mid-dispatch no longer wedges every later dispatch.
     """
     ledger_path = _ledger_path()
     lock_path = ledger_path.with_name(ledger_path.name + ".lock")
@@ -304,13 +447,22 @@ def _dispatch_lock() -> Iterator[None]:
 
     fd: Optional[int] = None
     held = False
+    broke_once = False
     deadline = time.monotonic() + _LOCK_ACQUIRE_TIMEOUT_SECONDS
     while True:
         try:
             fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             held = True
+            _write_lock_owner(fd)
             break
         except FileExistsError:
+            # Stale-lock recovery (bug sweep 2026-11, P8): a holder killed
+            # mid-dispatch used to wedge every later dispatch until the file
+            # was deleted by hand. Break a stale lock at most once per call,
+            # then retry the normal O_EXCL acquisition.
+            if not broke_once and _try_break_stale_lock(lock_path):
+                broke_once = True
+                continue
             if time.monotonic() >= deadline:
                 raise JulesUnavailable(
                     f"Timed out waiting for the Jules dispatch ledger lock "

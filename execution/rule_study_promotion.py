@@ -92,6 +92,12 @@ ALLOWED_KEYS = frozenset({
     PAPER_REGIME_VETO_KEY,
 })
 
+#: Keys an arm may vary whose adoption is the operator's manual call: this
+#: module never writes them, and an ADOPT on such an arm is reported, not
+#: applied (S3 arm H, the earnings blackout, amendment 8).
+MANUAL_ADOPTION_KEYS = frozenset({"PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS"})
+MANUAL_ADOPTION_REASON = "manual_adoption_only"
+
 #: Read (never written) by an entry study's control check.
 SKIP_REGIME_GATES_KEY = "PAPER_PIPELINE_SKIP_REGIME_GATES"
 REGIME_GATE_MODE_KEY = "HMM_REGIME_GATE_MODE"
@@ -101,6 +107,7 @@ _BOOL_KEYS = frozenset({PAPER_REGIME_VETO_KEY})
 _INT_CAP_KEYS = frozenset({
     "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY",
     "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR",
+    "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS",  # read only (arm H is report-only)
 })
 _OFF_IS_ZERO_KEYS = _INT_CAP_KEYS | {"PAPER_PIPELINE_MAX_RUNUP_20D"}
 
@@ -137,6 +144,7 @@ S_FAILED = "failed"
 S_SKIPPED = "skipped"  # nothing to act on (no frozen read, not ADOPT, already settled)
 S_DISABLED = "disabled"  # RULE_STUDY_AUTO_ADOPT_ENABLED off: decided, nothing written
 S_WOULD_APPLY = "would_apply"  # dry run
+S_MANUAL = "manual_adoption"  # an ADOPT on a report-only arm: nothing written, adopt by hand
 S_WOULD_RECOVER = "would_recover"  # dry run, an interrupted apply to recover
 S_WOULD_EXPIRE = "would_expire"  # dry run, a stale read to settle as expired
 S_WOULD_ROLLBACK = "would_rollback"  # dry run
@@ -303,6 +311,11 @@ def derive_change(study: RuleStudy, arm: str) -> Tuple[Optional[Change], Optiona
     if len(changes) != 1:
         keys = ",".join(c.key for c in changes) or "none"
         return None, f"registry_arm_not_single_change: {len(changes)} differing keys ({keys})"
+    if changes[0].key in MANUAL_ADOPTION_KEYS:
+        ch = changes[0]
+        return None, (f"{MANUAL_ADOPTION_REASON}: arm {arm} changes {ch.key} "
+                      f"({ch.control_value!r} -> {ch.value!r}), which auto-adoption never writes; "
+                      "the verdict is report-only and adopting it is the operator's call")
     if changes[0].key not in ALLOWED_KEYS:
         return None, f"registry_arm_not_single_change: key {changes[0].key} is not allowlisted"
     return changes[0], None
@@ -343,6 +356,13 @@ def _frozen_shadow_read(study: RuleStudy, path: Path) -> Tuple[Optional[Dict[str
         return None, sha, "read_unparseable (not an object)"
     if rd.get("study_id") != study.study_id:
         return None, sha, f"read_study_mismatch ({rd.get('study_id')!r})"
+    from execution import rule_study_read as _read  # noqa: PLC0415
+
+    stale = _read._frozen_is_stale(study, rd)
+    if stale is not None:
+        # Frozen for an older definition of the study (e.g. before a re-base):
+        # never adopt on it; the next report retires it and freezes anew.
+        return None, sha, f"read_stale ({stale} changed)"
     for bad in ("read_pending", "frozen_read_error", "data_unavailable"):
         if rd.get(bad):
             return None, sha, f"read_not_frozen ({bad})"
@@ -366,6 +386,11 @@ def _sleeve_state(study: RuleStudy, path: Path, arm: str) -> Tuple[str, Optional
         return "waiting", sha, f"sleeve read {err}"
     if not isinstance(sl, dict) or sl.get("study_id") != study.study_id:
         return "waiting", sha, "sleeve read does not match the study"
+    from execution import rule_study_read as _read  # noqa: PLC0415
+
+    stale = _read._sleeve_frozen_is_stale(study, sl)
+    if stale is not None:
+        return "waiting", sha, f"sleeve read is stale ({stale} changed)"
     if sl.get("status") != SLEEVE_STATUS_FROZEN:
         return "waiting", sha, f"sleeve read status is {sl.get('status')!r}, not frozen"
     arms = sl.get("arms")
@@ -763,6 +788,9 @@ def _decide_inner(study: RuleStudy, store: Any, settings_obj: Any, *, nested: bo
     if verdict != VERDICT_ADOPT:
         return _Decision("skip", f"recommended_arm_not_adopt (verdict {verdict!r})", arm=arm, **base)
     change, why = derive_change(study, arm)
+    if change is None and (why or "").startswith(MANUAL_ADOPTION_REASON):
+        # Report-only arm: nothing is recorded or written, every run says so.
+        return _Decision("skip", why, status=S_MANUAL, arm=arm, **base)
     # A stale ADOPT is never applied, whatever it was waiting on until now.
     age, age_detail = _read_age_sessions(rd)
     if age is None:
@@ -848,7 +876,7 @@ def _run_study_inner(study: RuleStudy, *, dry_run: bool, flags_path: Optional[An
     if not enabled:
         return result(S_DISABLED, f"RULE_STUDY_AUTO_ADOPT_ENABLED is off; decision: {d.action} ({d.reason})")
     if d.action in ("skip", "busy"):
-        return result(S_SKIPPED, d.reason)
+        return result(S_MANUAL if d.status == S_MANUAL else S_SKIPPED, d.reason)
     if d.action == "unreadable":
         # Not alerted and nothing recorded: the table we would record in is
         # the one we cannot read. Exit code 2 surfaces it.

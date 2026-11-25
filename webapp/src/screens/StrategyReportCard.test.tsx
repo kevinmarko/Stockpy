@@ -102,7 +102,7 @@ describe("StrategyReportCard", () => {
   it("lists the paper sleeves, honestly, beside the report card", async () => {
     renderScreen();
     const panel = await screen.findByTestId("forward-test-panel");
-    expect(await within(panel).findByText("Each sleeve starts with $2,000.00.", { exact: false })).toBeInTheDocument();
+    expect(await within(panel).findByText("Each sleeve starts with $20,000.00.", { exact: false })).toBeInTheDocument();
     // The regime vetoes the sleeves skip are stated, not hidden.
     expect(within(panel).getByText("Regime gates skipped for sleeves: HMM regime, macro kill switch.", { exact: false })).toBeInTheDocument();
 

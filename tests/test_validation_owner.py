@@ -416,36 +416,81 @@ def _shipped_defaults():
     return out
 
 
-class TestShippedDefaultsHaveAnOwner:
-    """V3X (2026-11-21) is the variant that replays what #1249 ships; before
-    it existed the shipped defaults matched no variant (always unvalidated)."""
+def _v3x_live():
+    """Live settings that replay as V3X, set explicitly: the shipped field
+    defaults (calibration cell, ensemble) with V3X's own rules from
+    ``VARIANTS["V3X"]`` and the 5-day earnings blackout that shipped with it.
+    Since S3 amendment 8 (2026-11-25) the shipped defaults are the uncapped
+    S3 control and no longer match V3X, so the V3X tests pin these values
+    instead of reading the defaults."""
+    spec = VARIANTS["V3X"]
+    s = _shipped_defaults()
+    s.HMM_REGIME_CALIBRATION_ENABLED = spec.regime == "calibrated"
+    s.PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY = spec.entry_cap
+    s.PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR = spec.sector_cap
+    s.PAPER_PIPELINE_ATR_STOP_MULTIPLE = spec.atr_stop_multiple
+    s.PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS = spec.cooldown_days
+    s.PAPER_PIPELINE_MAX_RUNUP_20D = spec.max_runup_20d
+    s.PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS = 5
+    return s
 
-    def test_shipped_defaults_resolve_to_v3x(self):
+
+class TestShippedNoCapsDefaultsAreUnvalidated:
+    """S3 amendment 8 ships the no-caps control (entry/sector/run-up caps 0,
+    stop cooldown 0, earnings blackout 0, ATR stop 2.5). No pre-registered
+    replay variant models that config yet, so the owner must say so and fail
+    closed, never borrow a neighbouring variant's verdict."""
+
+    def test_shipped_defaults_are_the_no_caps_config(self):
         cfg = vo.live_paper_rules_config(_shipped_defaults())
+        assert cfg == {"regime": "calibrated", "entry_cap": 0, "sector_cap": 0,
+                       "atr_stop_multiple": 2.5, "cooldown_days": 0, "max_runup_20d": 0.0}
+        assert vo.match_variant(cfg) is None
+
+    def test_shipped_defaults_fail_closed_as_unmatched_even_with_a_passing_report(self, tmp_path):
+        _write(tmp_path)  # a family report where every variant, V3X included, passes
+        v = _resolve(tmp_path, _shipped_defaults())
+        assert v.deployable is False
+        assert v.matched_variant is None
+        assert "matches no pre-registered variant" in v.reason and "(unvalidated)" in v.reason
+
+    def test_shipped_defaults_fail_closed_with_no_report_at_all(self, tmp_path):
+        v = _resolve(tmp_path, _shipped_defaults())
+        assert v.deployable is False and v.matched_variant is None
+        assert "matches no pre-registered variant" in v.reason
+
+
+class TestV3XHasAnOwner:
+    """V3X (2026-11-21) replays the caps+stop+run-up config #1249 shipped. It is
+    no longer the shipped default (S3 amendment 8), so these tests set V3X's
+    settings explicitly (``_v3x_live``)."""
+
+    def test_v3x_settings_resolve_to_v3x(self):
+        cfg = vo.live_paper_rules_config(_v3x_live())
         assert cfg == {"regime": "calibrated", "entry_cap": 3, "sector_cap": 2,
                        "atr_stop_multiple": 2.5, "cooldown_days": 5, "max_runup_20d": 0.10}
         assert vo.match_variant(cfg) == "V3X"
 
     def test_report_without_v3x_fails_closed_naming_the_variant(self, tmp_path):
         _write(tmp_path, drop=lambda d: d["paper_rules_diagnostics"]["variants"].pop("V3X"))
-        v = _resolve(tmp_path, _shipped_defaults())
+        v = _resolve(tmp_path, _v3x_live())
         assert v.deployable is False and v.matched_variant == "V3X"
         assert "no diagnostics for variant V3X" in v.reason
 
     def test_passing_v3x_at_the_shipped_cell_is_deployable_with_blackout_disclosed(self, tmp_path):
         _write(tmp_path)
-        v = _resolve(tmp_path, _shipped_defaults())
+        v = _resolve(tmp_path, _v3x_live())
         assert v.deployable is True and v.matched_variant == "V3X"
         assert any("EARNINGS_BLACKOUT" in d for d in v.disclosures)
 
     def test_failing_v3x_is_not_rescued_by_the_family(self, tmp_path):
         _write(tmp_path, overrides={"V3X": {"dsr": 0.5}})
-        v = _resolve(tmp_path, _shipped_defaults())
+        v = _resolve(tmp_path, _v3x_live())
         assert v.deployable is False and v.matched_variant == "V3X"
 
     def test_v3x_validated_at_another_calibration_cell_is_unvalidated(self, tmp_path):
         _write(tmp_path)
-        s = _shipped_defaults()
+        s = _v3x_live()
         s.HMM_CALIBRATION_TEMPERATURE = 2.0
         v = _resolve(tmp_path, s)
         assert v.deployable is False and "live calibration differs" in v.reason
@@ -489,12 +534,12 @@ class TestDiagnosticsSideReport:
         v = _resolve(tmp_path)
         assert v.deployable is False and "unreadable" not in v.reason
 
-    def test_shipped_defaults_pass_on_the_real_layout(self, tmp_path):
+    def test_v3x_settings_pass_on_the_real_layout(self, tmp_path):
         # The case #1254 could never reach on real reports.
         _write(tmp_path)
         assert not json.loads((tmp_path / "paper_rules_family_validation_summary.json")
                               .read_text()).get("paper_rules_diagnostics")
-        v = _resolve(tmp_path, _shipped_defaults())
+        v = _resolve(tmp_path, _v3x_live())
         assert v.deployable is True and v.matched_variant == "V3X"
 
 
@@ -520,8 +565,8 @@ def _active(variant, span):
     return drop
 
 
-#: variant -> the live settings that resolve to it (V3X = what #1249 ships).
-_LIVE = {"V0": _settings, "V3X": _shipped_defaults}
+#: variant -> the live settings that resolve to it (V3X = what #1249 shipped).
+_LIVE = {"V0": _settings, "V3X": _v3x_live}
 _ACTIVE_KEYS = ("active_days", "total_days", "first_active_date", "active_span_sharpe")
 
 
@@ -646,7 +691,7 @@ class TestActiveSpanDisclosure:
 
     def test_report_without_the_key_is_an_older_report_with_no_clause(self, tmp_path):
         _write(tmp_path)
-        v = _resolve(tmp_path, _shipped_defaults())
+        v = _resolve(tmp_path, _v3x_live())
         assert v.deployable is True
         assert "replay active" not in v.reason and "never traded" not in v.reason
 
@@ -663,7 +708,7 @@ class TestActiveSpanDisclosure:
 
     def test_metrics_lack_the_active_span_keys_when_absent(self, tmp_path):
         _write(tmp_path)
-        v = _resolve(tmp_path, _shipped_defaults())
+        v = _resolve(tmp_path, _v3x_live())
         assert not any(k in v.metrics for k in _ACTIVE_KEYS)
         assert {"sharpe", "max_drawdown", "dsr_family_trials", "effective_trials",
                 "family_pbo", "family_dsr", "report_date"} <= set(v.metrics)
@@ -677,7 +722,7 @@ class TestActiveSpanDisclosure:
         def nan_sharpe(d):
             d["paper_rules_diagnostics"]["variants"]["V3X"]["headline"]["full"]["sharpe"] = float("nan")
         _write(tmp_path, drop=lambda d: (nan_sharpe(d), _active("V3X", _span())(d)))
-        v = _resolve(tmp_path, _shipped_defaults())
+        v = _resolve(tmp_path, _v3x_live())
         assert v.deployable is False and "sharpe" in v.reason and "missing or non-finite" in v.reason
         assert v.metrics["sharpe"] is None  # the full-sample NaN is not replaced by the active-span number
 
@@ -697,13 +742,13 @@ class TestActiveSpanDisclosure:
         flat = prr.active_span_metrics(pd.Series(0.0, index=idx))
 
         _write(tmp_path, drop=_active("V3X", traded))
-        v = _resolve(tmp_path, _shipped_defaults())
+        v = _resolve(tmp_path, _v3x_live())
         assert v.deployable is True
         assert (f"; replay active span 250 of 400 days since {idx[150].date()}, "
                 f"active-span Sharpe {traded['sharpe']:.3f}") in v.reason
 
         _write(tmp_path, drop=_active("V3X", flat))
-        v = _resolve(tmp_path, _shipped_defaults())
+        v = _resolve(tmp_path, _v3x_live())
         assert v.deployable is True and "; the replay never traded in its 400 days" in v.reason
 
 

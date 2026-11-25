@@ -6,9 +6,9 @@
 **Regime gate:** Always active (no `is_active_in_regime` override — accrual quality and
 gross profitability are not regime-conditional the way e.g. `rsi2_mean_reversion`'s
 short-term mean reversion edge is)
-**Live inputs:** opt-in, default **off** — `settings.SNEQR_LIVE_QUALITY_FACTS_ENABLED`
-(see "Live Inputs" below). With the flag off (the default) the module is dormant and
-scores a neutral 0.
+**Live inputs:** default **on** since 2026-11-21 (on in the live deployment since
+2026-11-20) — `settings.SNEQR_LIVE_QUALITY_FACTS_ENABLED` (see "Live Inputs" below). With
+the flag turned off the module is dormant and scores a neutral 0.
 **Pilot:** — (no Pilot yet; dormant while the live-input flag is off, matching
 `lgbm_ranker`'s "dormant, no Pilot yet" convention)
 
@@ -136,7 +136,7 @@ Two-phase hook pattern (`pre_compute` / `compute`), mirroring
 
 ## Live Inputs (opt-in, default off — 2026-11)
 
-`settings.SNEQR_LIVE_QUALITY_FACTS_ENABLED` (bool, default `False`, GUI-writable like
+`settings.SNEQR_LIVE_QUALITY_FACTS_ENABLED` (bool, default `True` since 2026-11-21, GUI-writable like
 `SIGNAL_WEIGHTS`, not a `DANGEROUS_KEYS` member) wires both raw inputs into the live
 cycle universe:
 
@@ -255,7 +255,7 @@ minutes) that was out of scope for this pass. See
   quality dimension — SNEQR can validate or contradict a Graham "cheap" signal by
   showing whether the cheapness is backed by genuine earnings quality or is a value
   trap (low accrual quality / weak gross profitability).
-- While `SNEQR_LIVE_QUALITY_FACTS_ENABLED` is off (the default), this module
+- If `SNEQR_LIVE_QUALITY_FACTS_ENABLED` is turned off (it defaults on), this module
   contributes `0.0` to every cycle, so no live interaction with any other module
   occurs — this section describes the interaction once the flag is on.
 
@@ -515,7 +515,8 @@ accrual-only ranking, not the two-factor quality signal.
 live path uses). The live path's 548-day fact-age cap
 (`data/sneqr_live_quality_facts.py::LIVE_MAX_FACT_AGE_DAYS`) is not applied in the
 backtest, so a company that stopped filing keeps its last ratios here but gets NaN live.
-Turning on `SNEQR_LIVE_QUALITY_FACTS_ENABLED` stays the operator's call.
+Turning on `SNEQR_LIVE_QUALITY_FACTS_ENABLED` stayed the operator's call at the time; the operator
+turned it on live on 2026-11-20 and the default became on on 2026-11-21.
 
 ### 2026-11-20 (later): gross-profit fallback reads ASC 606 revenue — still `deployable=True`
 

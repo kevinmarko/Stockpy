@@ -185,7 +185,7 @@ class SymbolStatus:
     symbol: str
     coverage: CoverageStatus
     held: bool
-    quantity: float                          # 0.0 when not held
+    quantity: float                          # 0.0 when not held; NaN when held with an unknown share count
     avg_cost: float                          # NaN when not held
     current_price: float                     # NaN when no quote
     cost_basis_delta_per_share: float        # current_price - avg_cost (signed)
@@ -268,7 +268,8 @@ class SyncReport:
                 continue
             if _isfinite(s.market_value):
                 total += s.market_value
-            elif _isfinite(s.avg_cost):
+            elif _isfinite(s.avg_cost) and _isfinite(s.quantity):
+                # An unknown share count (NaN) has no cost basis either.
                 total += s.quantity * s.avg_cost
         return total
 
@@ -711,6 +712,15 @@ def build_sync_report(
         pos = positions_map.get(sym)
         held = pos is not None
         qty = float(getattr(pos, "quantity", 0.0) or 0.0) if held else 0.0
+        # A held position with no positive share count has an UNKNOWN count:
+        # the live fetch and HistoricalStore both read a missing/NULL quantity
+        # as 0 shares (PortfolioPosition's "not held" sentinel), and a real
+        # Robinhood holding is never 0 shares. Carry it as NaN so its market
+        # value is unavailable, never 0 * price = a fabricated $0.00
+        # (CONSTRAINT #4); held_total_equity() then skips it.
+        qty_known = (not held) or (_isfinite(qty) and qty > 0)
+        if not qty_known:
+            qty = float("nan")
         # average_cost is None when unknown (data/robinhood_portfolio.py);
         # NaN is this module's "no average cost" (see held_total_equity), and
         # float(None) would raise inside the per-symbol loop.
@@ -741,10 +751,11 @@ def build_sync_report(
         else:
             delta = float("nan")
 
-        if held and _isfinite(price):
+        if held and qty_known and _isfinite(price):
             mkt_val = qty * price
         elif held:
-            # No live quote: surface the Robinhood-reported market_value only
+            # No live quote (or no share count to multiply it by): surface
+            # the Robinhood-reported market_value only
             # when it is strictly positive (a 0.0 reading on a held position
             # almost always means RH didn't refresh the field — treat it as
             # unknown so held_total_equity() falls back to cost basis instead
@@ -1136,6 +1147,31 @@ def resolve_universe(
 # ---------------------------------------------------------------------------
 
 
+def _sync_default_tickers_store_override(tickers: List[str]) -> None:
+    """After the ``.env`` write of ``DEFAULT_TICKERS``, rewrite a stored
+    runtime-flags override of the same key (if there is one), or the stored
+    list silently wins over the one just written (precedence: shell env >
+    store > ``.env``; CLAUDE.md "Runtime flags store"). Logged, never raised."""
+    try:
+        from runtime_flags_writer import sync_override_after_env_write
+
+        result = sync_override_after_env_write(
+            "DEFAULT_TICKERS", tickers, actor="portfolio_sync:sync_now",
+        )
+    except Exception as exc:  # noqa: BLE001 - store sync failure is non-fatal
+        logger.warning(
+            "sync_now: DEFAULT_TICKERS runtime-flags override sync failed: %s",
+            type(exc).__name__,
+        )
+        return
+    if result is not None and not result.ok:
+        logger.warning(
+            "sync_now: .env DEFAULT_TICKERS written, but the stored runtime-flags "
+            "override could not be updated (%s); the stored list still wins.",
+            result.reason,
+        )
+
+
 def _persist_sync_report(report: SyncReport, persist_default_tickers: bool) -> None:
     """Write the sync cache and, when asked, ``DEFAULT_TICKERS`` (see
     :func:`async_sync_now`). Each write's failure is logged, never raised."""
@@ -1165,6 +1201,7 @@ def _persist_sync_report(report: SyncReport, persist_default_tickers: bool) -> N
                     "sync_now: wrote %d tickers to DEFAULT_TICKERS in .env.",
                     len(tickers),
                 )
+                _sync_default_tickers_store_override(tickers)
         except Exception as exc:  # noqa: BLE001 - env write errors are non-fatal
             logger.warning("sync_now DEFAULT_TICKERS persist failed: %s", exc)
 

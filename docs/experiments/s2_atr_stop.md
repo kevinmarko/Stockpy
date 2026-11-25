@@ -252,7 +252,7 @@ automatically (plan `.claude/rule_study_promotion_implementation_plan.md`):
   study, pre-registered in its own document, starts from the adopted value.
 - **What an automatic change means.** No typed confirmation; it takes effect
   at the daemon's next wake and applies to every later main_pipeline paper
-  trade; those trades feed the production Kelly ledger and the freeze count.
+  trade; those trades feed the production Kelly ledger and the paper track-record count.
   Positions opened or closed under it stay after a rollback, and a rollback
   does not re-arm the study. Live may still differ from the shadow where the
   shadow had no constraint (cash, the probe and portfolio gross caps, the risk
@@ -272,3 +272,18 @@ automatically (plan `.claude/rule_study_promotion_implementation_plan.md`):
   neither.
 
 Shown in the webapp: Strategy Report Card → Rule testing (read-only).
+
+## Amendments
+
+- **2026-11-25, extended-hours sessions (operator; from the deploy of
+  extended-hours paper trading PR-2).** main_pipeline now also trades the
+  pre-market (04:00–09:30 ET) and after-hours (16:00–20:00 ET; 13:00–17:00 on
+  NYSE half days) paper sessions, and the shadow ledger is evaluated in those
+  sessions too, so an after-hours main entry gets its legs in its own session
+  instead of being lost as `late_open`. In an extended session every arm's
+  open leg is evaluated (signal exit, then its ATR stop) and closed at the
+  BID of the same shared quote book the live orders use
+  (`execution/extended_quotes.py`); a leg whose symbol has no usable bid is
+  held that cycle, as the live exit is. No read point, arm, metric or
+  threshold changes; the exit session is recorded with each live close
+  (`exit_context_json["exit_session"]`).

@@ -767,9 +767,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.json:
         print(json.dumps(s, indent=2))
     else:
-        state = "may end" if s["freeze_can_end"] else "still on"
-        print(f"Feature freeze {state}: {s['closed_pipeline_trades']} closed pipeline paper "
-              f"trades (min {s['min_trades']}, target {s['target_trades']}).")
+        # The step-7 feature freeze ended 2026-11-24; the count is now the paper
+        # track record. The exit code still compares against --min (informational).
+        print(f"Paper track record: {s['closed_pipeline_trades']} closed pipeline paper "
+              f"trades (target {s['target_trades']}).")
         wr = "n/a" if s["win_rate"] is None else f"{s['win_rate']:.0%}"
         pnl = "n/a" if s["total_realized_pnl"] is None else f"${s['total_realized_pnl']:,.2f}"
         if s["open_pipeline_positions"] is None:

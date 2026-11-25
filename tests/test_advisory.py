@@ -372,46 +372,46 @@ class TestConfigCompleteness:
         )
 
     def test_vol_target_fallback_matches_settings_defaults(self):
-        """``_compute_kelly_sizing_detailed``'s OTHER branch -- the
-        volatility-target fallback used when trade history is insufficient
-        for the fractional-Kelly path -- hardcodes ``max_leverage=2.0`` /
-        ``target_vol=0.10`` as bare literals rather than importing
-        ``settings.MAX_LEVERAGE`` / ``settings.VOL_TARGET``. Unlike
-        ``kelly_fraction``/``kelly_cap`` above, this pair has no drift test:
-        it happens to match today's live defaults, but if either settings
-        value is ever tuned without updating this hardcoded fallback, the
-        advisory path would silently diverge from the orchestrator's
-        ``sizing.position_sizer.size_position()`` path with nothing to catch
-        it. This exercises the fallback branch directly (an empty
-        transactions store forces ``estimate_win_rate_and_payoff`` to return
-        NaN/NaN) and compares its output against calling
-        ``sizing.vol_target.volatility_target_weight`` with the current
-        settings values -- mirroring
-        ``test_kelly_config_matches_settings_defaults``'s pattern for the
-        aggregate-Kelly branch.
+        """``_compute_kelly_sizing_detailed``'s cold-start branch hardcodes
+        ``target_vol=0.10`` / ``max_leverage=2.0`` as literals rather than
+        reading ``settings.VOL_TARGET`` / ``settings.MAX_LEVERAGE``. Since
+        2026-11-25 it goes through the paper pipeline's own
+        ``sizing.vol_target.cold_start_vol_target_weight`` (cap, then n/30
+        ramp), so this compares against that function called with the current
+        settings values. 15 model trades give a 0.5 ramp. garch_vol=1.0 keeps
+        the 0.1 vol-target weight under the 0.20 cap, so a target_vol drift
+        would show, and a very high ceiling isolates it from the advisory clamp.
         """
-        from engine.advisory import _compute_kelly_sizing_detailed
-        from sizing.vol_target import volatility_target_weight
+        import pandas as pd
+        from engine.advisory import CONFIG, _compute_kelly_sizing_detailed
+        from sizing.kelly import MIN_TRADES_REQUIRED
+        from sizing.vol_target import cold_start_vol_target_weight
         from transactions_store import TransactionsStore
         from settings import settings
 
-        ts = TransactionsStore(db_url="sqlite:///:memory:")  # no closed trades -> forces the fallback
-        garch_vol = 0.20
+        ts = TransactionsStore(db_url="sqlite:///:memory:")
+        now = pd.Timestamp.now("UTC")
+        for i in range(15):  # < 30 model trades: Kelly declines, cold start
+            tid = ts.record_trade(symbol="AAPL", side="long", entry_ts=now, entry_price=100.0,
+                                  shares=1.0, strategy="main_pipeline")
+            ts.close_trade(tid, exit_ts=now + pd.Timedelta(days=i),
+                           exit_price=101.0 if i % 2 else 98.0)
+        garch_vol = 1.0
 
-        # A very high ceiling isolates the fallback's own literals from the
-        # advisory-layer clamp (CONFIG["max_single_position_pct"]), which is
-        # a separate, already-covered concern.
         final_pct, _was_capped, _binding = _compute_kelly_sizing_detailed(
             garch_vol, ts, max_pct=1e6,
         )
 
-        expected_raw = volatility_target_weight(
-            garch_vol, target_vol=settings.VOL_TARGET, max_leverage=settings.MAX_LEVERAGE,
+        expected, _tag = cold_start_vol_target_weight(
+            garch_vol, 15, min_trades=MIN_TRADES_REQUIRED,
+            target_vol=settings.VOL_TARGET, max_leverage=settings.MAX_LEVERAGE,
+            kelly_cap=CONFIG["kelly_cap"],
         )
-        assert final_pct == pytest.approx(expected_raw), (
-            "engine.advisory._compute_kelly_sizing_detailed's vol-target "
-            "fallback hardcodes max_leverage=2.0/target_vol=0.10 -- these "
-            "have drifted from settings.MAX_LEVERAGE/settings.VOL_TARGET. "
+        assert expected > 0.0  # non-vacuous
+        assert final_pct == pytest.approx(expected), (
+            "engine.advisory._compute_kelly_sizing_detailed's cold-start "
+            "fallback hardcodes target_vol=0.10/max_leverage=2.0 -- these "
+            "have drifted from settings.VOL_TARGET/settings.MAX_LEVERAGE. "
             "Update the literals in _compute_kelly_sizing_detailed "
             "(engine/advisory.py) to match, or this decision was made "
             "deliberately and this test's expectation should change."
@@ -694,6 +694,9 @@ class TestAcceptanceCriteria:
                 "Action Signal": "STRONG BUY",
                 "Score": 80,
                 "Kelly Target": 0.05,
+                # Neutral regime / no MetaLabeler, as the real engine reports.
+                "Regime_Multiplier": 1.0,
+                "Meta_Label_Composite": 1.0,
             }
             MockSE.return_value = se_instance
 
@@ -2029,7 +2032,10 @@ class TestUnknownCostBasis:
             toe.estimate_gjr_garch_volatility_term_structure.return_value = {h: 0.18 for h in (1, 10, 30, 60, 90)}
             MockTOE.return_value = toe
             se = MagicMock()
-            se.evaluate_security.return_value = {"Action Signal": signal, "Score": 65, "Kelly Target": 0.02}
+            se.evaluate_security.return_value = {
+                "Action Signal": signal, "Score": 65, "Kelly Target": 0.02,
+                "Regime_Multiplier": 1.0, "Meta_Label_Composite": 1.0,
+            }
             MockSE.return_value = se
             return evaluate(symbol="TEST", position=position, market=market,
                             snapshot=_make_account_snapshot(), transactions_store=ts)

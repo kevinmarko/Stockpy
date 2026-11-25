@@ -12,6 +12,19 @@ from settings import settings
 # We will use an in-memory SQLite DB for tests
 TEST_DB_URL = "sqlite:///:memory:"
 
+@pytest.fixture(autouse=True)
+def _starting_cash_100k(monkeypatch):
+    """These tests are calibrated on a $100k paper account; the field default
+    became $1M on 2026-11-25 (pinned by test_starting_cash_default_is_1m)."""
+    monkeypatch.setattr(settings, "FMP_PAPER_STARTING_CASH", 100000.0)
+
+
+def test_starting_cash_default_is_1m():
+    from settings import Settings
+
+    assert Settings.model_fields["FMP_PAPER_STARTING_CASH"].default == 1_000_000.0
+
+
 @pytest.fixture
 def store():
     # Use write mode to create tables in memory
@@ -27,7 +40,7 @@ def readonly_store(tmp_path):
 
 def test_paper_account_creation(store):
     account = store.get_account()
-    # settings.FMP_PAPER_STARTING_CASH default (see settings.py)
+    # settings.FMP_PAPER_STARTING_CASH (pinned to $100k by the autouse fixture)
     assert account.cash == 100000.0
     assert account.equity == account.cash
 
@@ -1376,3 +1389,140 @@ def test_bridge_records_net_of_cost_exit_price(monkeypatch):
     assert row["exit_price"] == pytest.approx(99.8871, abs=1e-9)
     assert (row["exit_price"] - row["entry_price"]) * row["shares"] == pytest.approx(-11.29, abs=1e-9)
     assert "fill 100" in row["notes"]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Bug sweep 2026-11 (data layer, P4): NaN inputs to the multi-leg / roll fills
+# and a NaN spot in settle_expired_options.
+# docs/known_issues/data_sweep_paper_rag_jules_2026_11.md
+# ─────────────────────────────────────────────────────────────────────────────
+
+_NAN = float("nan")
+_INF = float("inf")
+
+
+def _good_spread_legs():
+    return [
+        {"symbol": "AAPL 2026-09-18 $150.00 CALL", "side": "buy", "qty": 1.0, "fill_price": 500.0},
+        {"symbol": "AAPL 2026-09-18 $155.00 CALL", "side": "sell", "qty": 1.0, "fill_price": 300.0},
+    ]
+
+
+@pytest.mark.parametrize("leg_override,kwargs_override", [
+    ({"fill_price": _NAN}, {}),
+    ({"fill_price": _INF}, {}),
+    ({"qty": _NAN}, {}),
+    ({"qty": 0.0}, {}),
+    ({}, {"net_cash_impact": _NAN}),
+    ({}, {"commission_and_fees": _NAN}),
+    ({}, {"commission_and_fees": -1.0}),
+    ({}, {"collateral_required": _NAN}),
+])
+def test_apply_multi_leg_fill_rejects_non_finite_inputs(store, leg_override, kwargs_override):
+    """`price <= 0.0` is False for NaN, so a NaN leg price used to fill, and a
+    NaN net_cash_impact made `acc.cash_balance += net_cash_impact` turn the
+    paper cash balance NaN for good. The whole order must be REJECTED with
+    cash and positions untouched."""
+    legs = _good_spread_legs()
+    legs[1] = {**legs[1], **leg_override}
+    kwargs = dict(
+        client_order_id="multi_nan", symbol="AAPL", strategy_name="Bull Call Spread",
+        contracts=1, legs=legs, net_cash_impact=-201.30, commission_and_fees=1.30,
+    )
+    kwargs.update(kwargs_override)
+    cash_before = store.get_account().cash
+    assert store.apply_multi_leg_fill(**kwargs) is False
+    assert store.get_account().cash == pytest.approx(cash_before)
+    assert store.get_open_positions() == []
+    [order] = store.get_orders()
+    assert order.status == OrderStatus.REJECTED
+
+
+@pytest.mark.parametrize("close_leg_override,kwargs_override", [
+    ({"fill_price": _NAN}, {}),
+    ({"fill_price": None, "raw_price": _NAN}, {}),
+    ({"qty": _NAN}, {}),
+    ({}, {"net_cash_impact": _NAN}),
+    ({}, {"commission_and_fees": _NAN}),
+    ({}, {"collateral_required": _NAN}),
+])
+def test_apply_roll_fill_rejects_non_finite_inputs(store, close_leg_override, kwargs_override):
+    """Same NaN hole as the multi-leg fill: a NaN leg price (or the
+    net_cash_impact derived from it) must reject the roll, never NaN the cash."""
+    close_legs = [{"symbol": "AAPL 2026-09-18 $150.00 CALL", "side": "sell", "qty": 1.0,
+                   "fill_price": 550.0, **close_leg_override}]
+    open_legs = [{"symbol": "AAPL 2026-10-16 $150.00 CALL", "side": "buy", "qty": 1.0, "fill_price": 600.0}]
+    cash_before = store.get_account().cash
+    assert store.apply_roll_fill(
+        client_order_id="roll_nan", symbol="AAPL", close_legs=close_legs,
+        open_legs=open_legs, contracts=1, **kwargs_override,
+    ) is False
+    assert store.get_account().cash == pytest.approx(cash_before)
+    assert store.get_open_positions() == []
+    [order] = store.get_orders()
+    assert order.status == OrderStatus.REJECTED
+
+
+@pytest.mark.parametrize("bad_spot", [_NAN, _INF, -5.0, 0.0])
+def test_settle_expired_options_unknown_spot_skips_never_settles_worthless(store, bad_spot):
+    """A NaN spot is truthy, and `max(0.0, nan - strike)` is 0.0, so an
+    in-the-money option used to settle EXPIRED worthless. A non-finite or
+    non-positive spot is "spot unknown": leave the position open this run."""
+    from datetime import date
+
+    assert store.apply_fill("itm_call", "AAPL 2023-01-20 $150.00 CALL", "buy", 2.0, 5.0, status="FILLED")
+    cash_before = store.get_account().cash
+
+    class BadQuote:
+        price = bad_spot
+
+    class Provider:
+        def get_quotes_batch(self, symbols):
+            return {s.upper(): BadQuote() for s in symbols}
+
+    settled = store.settle_expired_options(market_provider=Provider(), current_date=date(2024, 1, 1))
+    assert settled == []
+    assert store.get_account().cash == pytest.approx(cash_before)
+    [pos] = store.get_open_positions()
+    assert pos.qty == pytest.approx(2.0)
+def test_entry_snapshot_client_order_id_index_exists_after_write_init(tmp_path):
+    from sqlalchemy import inspect
+
+    s = PaperAccountStore(db_url=f"sqlite:///{tmp_path / 'idx.db'}")
+    names = {i["name"] for i in inspect(s.engine).get_indexes("paper_entry_snapshots")}
+    assert "ix_paper_entry_snapshots_client_order_id" in names
+    # Also added to a table that predates the index.
+    with s.engine.begin() as conn:
+        conn.exec_driver_sql("DROP INDEX ix_paper_entry_snapshots_client_order_id")
+    s2 = PaperAccountStore(db_url=f"sqlite:///{tmp_path / 'idx.db'}")
+    names = {i["name"] for i in inspect(s2.engine).get_indexes("paper_entry_snapshots")}
+    assert "ix_paper_entry_snapshots_client_order_id" in names
+
+
+def test_open_position_entry_info_by_strategy_one_read(store):
+    """(entry_ts, entry_snapshot_id) per open position, in one read; unknown
+    values stay None (pilots/paper_portfolio.py uses it for the session tags)."""
+    from datetime import datetime
+
+    with session_scope(store.Session) as s:
+        s.add(PaperPosition(symbol="AAPL", strategy_id="main_pipeline", qty=2.0, avg_entry_price=100.0,
+                            entry_ts=datetime(2026, 11, 25, 15, 0), entry_snapshot_id="snap_a"))
+        s.add(PaperPosition(symbol="msft", strategy_id="main_pipeline", qty=1.0, avg_entry_price=50.0))
+        s.add(PaperPosition(symbol="GONE", strategy_id="main_pipeline", qty=0.0, avg_entry_price=10.0,
+                            entry_snapshot_id="snap_closed"))
+        s.add(PaperPosition(symbol="AAPL", strategy_id="module/x", qty=1.0, avg_entry_price=100.0,
+                            entry_snapshot_id="snap_other"))
+    info = store.open_position_entry_info_by_strategy(["main_pipeline"])
+    assert info == {
+        ("main_pipeline", "AAPL"): (datetime(2026, 11, 25, 15, 0), "snap_a"),
+        ("main_pipeline", "MSFT"): (None, None),
+    }
+    assert store.open_position_entry_info_by_strategy([]) == {}
+
+
+def test_open_position_entry_info_by_strategy_missing_table(tmp_path):
+    """A fresh database with no paper_positions table yet means no positions."""
+    db_file = tmp_path / "empty.db"
+    sqlite3.connect(db_file).close()
+    ro = PaperAccountStore(db_url=f"sqlite:///{db_file}", readonly=True)
+    assert ro.open_position_entry_info_by_strategy(["main_pipeline"]) == {}

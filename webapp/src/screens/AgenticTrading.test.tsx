@@ -82,9 +82,9 @@ describe("Agentic Trading screen (real mock API)", () => {
   it("renders the agent status header with mode and kill switch, and no follows summary", async () => {
     renderScreen();
     expect(await screen.findByRole("heading", { name: "Agentic Trading" })).toBeInTheDocument();
-    // The Robinhood queue mode badge is labelled "Robinhood: <mode>" so it is
-    // not confused with the in-app "Broker: <mode>" chip.
     expect((await screen.findAllByText(/Robinhood: review/)).length).toBeGreaterThan(0);
+    // The duplicate "Broker: <mode>" chip was dropped (the banner owns the mode).
+    expect(screen.queryByText(/^Broker:/)).not.toBeInTheDocument();
     expect(screen.queryByText(/active follow/)).not.toBeInTheDocument();
     expect(screen.queryByText("Pilot follows")).not.toBeInTheDocument();
   });
@@ -353,7 +353,7 @@ describe("Agentic Trading screen (real mock API)", () => {
     renderScreen();
 
     // Initial mount loads each section once.
-    await screen.findByRole("button", { name: "Refresh all" });
+    await screen.findByRole("button", { name: /Re-login & refresh all/ });
     await waitFor(() => {
       expect(statusSpy).toHaveBeenCalled();
       expect(discoverySpy).toHaveBeenCalled();
@@ -365,7 +365,7 @@ describe("Agentic Trading screen (real mock API)", () => {
       decisions: decisionsSpy.mock.calls.length,
     };
 
-    await user.click(screen.getByRole("button", { name: "Refresh all" }));
+    await user.click(screen.getByRole("button", { name: /Re-login & refresh all/ }));
 
     // Status already auto-polls, but Discovery and the Decision journal do
     // not -- the button must re-fetch all three, not just status.
@@ -403,7 +403,7 @@ describe("Agentic Trading screen (real mock API)", () => {
     vi.spyOn(api, "refreshBrokerage").mockRejectedValue(new ApiError("backend down", 503));
     renderScreen();
 
-    const refresh = await screen.findByRole("button", { name: /Refresh Data/ });
+    const refresh = await screen.findByRole("button", { name: "Re-login to Robinhood (phone push)" });
     await waitFor(() => expect(approvalsSpy).toHaveBeenCalled());
     const before = approvalsSpy.mock.calls.length;
 
@@ -430,8 +430,9 @@ describe("Agentic Trading screen (real mock API)", () => {
     const user = userEvent.setup();
     const ladderSpy = vi.spyOn(api, "getOrderBookLadder");
     renderScreen();
+    await user.click(await screen.findByTestId("advanced-visuals-toggle"));
 
-    // Initial mount fetches the default symbol exactly once.
+    // Opening the disclosure fetches the default symbol exactly once.
     await waitFor(() => expect(ladderSpy).toHaveBeenCalledWith("SPY"));
     const callsAfterMount = ladderSpy.mock.calls.length;
 
@@ -449,6 +450,58 @@ describe("Agentic Trading screen (real mock API)", () => {
     expect(ladderSpy.mock.calls.filter((c) => c[0] === "AAPL")).toHaveLength(1);
 
     localStorage.removeItem("agentic-trading:ladder-symbol");
+  });
+
+  it("does not mount the ladder (no REST/WS calls) until the advanced disclosure is opened", async () => {
+    const user = userEvent.setup();
+    const ladderSpy = vi.spyOn(api, "getOrderBookLadder");
+    renderScreen();
+    const toggle = await screen.findByTestId("advanced-visuals-toggle");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByTestId("ladder-ticker-input")).not.toBeInTheDocument();
+    expect(ladderSpy).not.toHaveBeenCalled();
+    await user.click(toggle);
+    expect(await screen.findByTestId("ladder-ticker-input")).toBeInTheDocument();
+    await waitFor(() => expect(ladderSpy).toHaveBeenCalled());
+  });
+
+  it("an auto-poll style reload keeps the status card mounted (no skeleton once data exists)", async () => {
+    const user = userEvent.setup();
+    const statusSpy = vi.spyOn(api, "getAgenticStatus");
+    renderScreen();
+    await screen.findByText("Agent status");
+    const before = statusSpy.mock.calls.length;
+    let release: (v: AgenticStatus) => void = () => {};
+    statusSpy.mockImplementationOnce(() => new Promise<AgenticStatus>((r) => { release = r; }));
+    await user.click(screen.getByRole("button", { name: "Reload" }));
+    await waitFor(() => expect(statusSpy.mock.calls.length).toBeGreaterThan(before));
+    // Reload in flight: the card must still be there.
+    expect(screen.getByText("Agent status")).toBeInTheDocument();
+    await act(async () => { release(BASE_STATUS); });
+    expect(screen.getByText("Agent status")).toBeInTheDocument();
+  });
+
+  it("Reload also refetches the execution queue", async () => {
+    const user = userEvent.setup();
+    const queueSpy = vi.spyOn(api, "getExecutionQueue");
+    renderScreen();
+    await waitFor(() => expect(queueSpy).toHaveBeenCalled());
+    const before = queueSpy.mock.calls.length;
+    await user.click(await screen.findByRole("button", { name: "Reload" }));
+    await waitFor(() => expect(queueSpy.mock.calls.length).toBeGreaterThan(before));
+  });
+
+  it("a failed Disconnect Robinhood shows the error instead of swallowing it", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, "getBrokerageStatus").mockResolvedValue({
+      connected: true,
+      has_account_snapshot: true,
+      auto_refresh_enabled: false,
+    });
+    vi.spyOn(api, "disconnectBrokerage").mockRejectedValue(new Error("disconnect refused"));
+    renderScreen();
+    await user.click(await screen.findByRole("button", { name: /Disconnect Robinhood/ }));
+    expect(await screen.findByText(/Failed to disconnect Robinhood: disconnect refused/)).toBeInTheDocument();
   });
 
   it("Watch on a candidate calls watchCandidate and confirms it's now tracked", async () => {
@@ -634,7 +687,7 @@ describe("Agentic Trading screen (real mock API)", () => {
       });
       renderScreen();
 
-      const loginBtn = await screen.findByRole("button", { name: /Login to Robinhood/i });
+      const loginBtn = await screen.findByRole("button", { name: /^Login to Robinhood/i });
       
       // Wait for the button to become enabled (brokerageStatus loading finishes)
       await waitFor(() => expect(loginBtn).not.toBeDisabled());

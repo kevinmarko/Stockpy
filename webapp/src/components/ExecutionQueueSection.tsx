@@ -24,7 +24,7 @@ import { ExplainTickerButton } from "./ExplainTickerButton";
  * Shared between the Commands screen and the Agentic Trading screen — lifted
  * out of Commands.tsx so the queue view isn't duplicated across both.
  */
-export function ExecutionQueueSection() {
+export function ExecutionQueueSection({ refreshToken = 0 }: { refreshToken?: number } = {}) {
   const [isQueueMinimized, setIsQueueMinimized] = useState(false);
   const [filterAction, setFilterAction] = useState("ALL");
   const [filterFollowType, setFilterFollowType] = useState("ALL");
@@ -40,7 +40,7 @@ export function ExecutionQueueSection() {
           status_filter: filterStatus,
           min_conviction: minConviction > 0 ? minConviction / 100 : 0,
         }),
-      [filterAction, filterFollowType, filterStatus, minConviction]
+      [filterAction, filterFollowType, filterStatus, minConviction, refreshToken]
     );
   const filtersActive =
     filterAction !== "ALL" || filterFollowType !== "ALL" || filterStatus !== "ALL" || minConviction > 0;
@@ -185,9 +185,9 @@ export function ExecutionQueueSection() {
       {!isQueueMinimized && (
         <>
           {stale && <StaleDataNotice cachedAt={cachedAt} onRetry={reload} />}
-          {loading && <Loading lines={2} />}
-          {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-          {!loading && !error && data && (
+          {loading && !data && <Loading lines={2} />}
+          {error && !data && <ErrorState message={error} status={status} onRetry={reload} />}
+          {!error && data && (
             data.intents.length === 0 ? (
               <EmptyState
                 title="No queued orders"

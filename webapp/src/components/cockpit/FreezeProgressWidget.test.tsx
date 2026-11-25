@@ -16,12 +16,13 @@ function renderWith(data: CockpitData) {
 }
 
 describe("FreezeProgressWidget", () => {
-  it("frozen (MOCK_READINESS): N / min with target, low-sample labels, excluded trade with its reason, unmarked note, burn-in days", () => {
+  it("in progress (MOCK_READINESS): N / target, low-sample labels, excluded trade with its reason, unmarked note, burn-in days", () => {
     renderWith(makeCockpitData());
-    expect(screen.getByTestId("freeze-count")).toHaveTextContent("7 / 30");
-    expect(screen.getByText(/target 50/)).toBeInTheDocument();
+    expect(screen.getByTestId("freeze-count")).toHaveTextContent("7 / 50");
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuemax", "50");
     expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "7");
-    expect(screen.getByTestId("freeze-verdict")).toHaveTextContent("Still frozen — 23 more to the minimum");
+    expect(screen.getByTestId("freeze-verdict")).toHaveTextContent("43 more to the target of 50");
+    expect(screen.queryByText(/frozen|feature freeze/i)).not.toBeInTheDocument();
     expect(screen.getByText("Win rate · low sample (n=7)")).toBeInTheDocument();
     expect(screen.getByText("Realized P&L · low sample (n=7)")).toBeInTheDocument();
     expect(screen.getByText("57.1%")).toBeInTheDocument();
@@ -37,31 +38,31 @@ describe("FreezeProgressWidget", () => {
     expect(screen.getByText(/feature_freeze_status\.py/)).toBeInTheDocument();
   });
 
-  it("unavailable (MOCK_READINESS_UNAVAILABLE): 'Freeze progress unavailable — <reason>', never 0/30", () => {
+  it("unavailable (MOCK_READINESS_UNAVAILABLE): 'Track record unavailable — <reason>', never 0/50", () => {
     renderWith(makeCockpitData({ readiness: ok(MOCK_READINESS_UNAVAILABLE) }));
     expect(screen.getByTestId("freeze-unavailable")).toHaveTextContent(
-      "Freeze progress unavailable — the paper_closed_trades table does not exist"
+      "Track record unavailable — the paper_closed_trades table does not exist"
     );
     expect(screen.queryByTestId("freeze-count")).not.toBeInTheDocument();
-    expect(screen.queryByText(/0 \/ 30/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/0 \/ 50/)).not.toBeInTheDocument();
     expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
     expect(screen.getByTestId("freeze-track-record")).toHaveTextContent("unavailable —");
   });
 
   it("a failed /readiness read is unavailable with the error; burn-in still renders from its own source", () => {
     renderWith(makeCockpitData({ readiness: failed("HTTP 502") }));
-    expect(screen.getByTestId("freeze-unavailable")).toHaveTextContent("Freeze progress unavailable — HTTP 502");
+    expect(screen.getByTestId("freeze-unavailable")).toHaveTextContent("Track record unavailable — HTTP 502");
     expect(screen.getByTestId("freeze-track-record")).toHaveTextContent("unknown — HTTP 502");
     expect(screen.getByTestId("freeze-burnin")).toHaveTextContent("3 / 10 days");
   });
 
-  it("minimum reached with a full sample: no low-sample label, can-end wording, track-record days", () => {
+  it("target reached with a full sample: no low-sample label, target-reached wording, track-record days", () => {
     const freeze = MOCK_READINESS.freeze as FreezeStatusAvailable;
     const r: ReadinessResponse = {
       ...MOCK_READINESS,
       freeze: {
         ...freeze,
-        closed_pipeline_trades: 31,
+        closed_pipeline_trades: 51,
         freeze_can_end: true,
         excluded_pipeline_trades: [],
         quality: { error: "sector lookup failed" },
@@ -72,8 +73,8 @@ describe("FreezeProgressWidget", () => {
       },
     };
     renderWith(makeCockpitData({ readiness: ok(r) }));
-    expect(screen.getByTestId("freeze-count")).toHaveTextContent("31 / 30");
-    expect(screen.getByTestId("freeze-verdict")).toHaveTextContent("Minimum reached — ending the freeze is the operator's call");
+    expect(screen.getByTestId("freeze-count")).toHaveTextContent("51 / 50");
+    expect(screen.getByTestId("freeze-verdict")).toHaveTextContent("Target of 50 reached");
     expect(screen.getByText("Win rate")).toBeInTheDocument();
     expect(screen.queryByText(/low sample/)).not.toBeInTheDocument();
     expect(screen.queryByTestId("freeze-excluded")).not.toBeInTheDocument();
