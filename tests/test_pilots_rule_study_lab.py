@@ -114,6 +114,30 @@ def test_s3_arm_rows_have_entry_rules():
     assert "earnings blackout days" in arms["H"]["differs_by"]
 
 
+def test_arm_rows_say_which_rule_an_arm_puts_back_on_a_no_caps_control():
+    """Re-based S3 shape (amendment 8): the control has every cap off and each
+    arm restores one. Built from a synthetic study so it does not pin the
+    registry's current values."""
+    from dataclasses import replace
+
+    from execution import rule_studies as rs
+
+    s3 = next(st for st in rs.RULE_STUDIES if st.study_id == "s3_entry_rules")
+    P = rs.EntryArmProfile
+    study = replace(s3, arms={a: 2.5 for a in "ABCD"}, entry_profiles={
+        "A": P(None, None, None, 0.25, False),
+        "B": P(None, 2, None, 0.25, False),
+        "C": P(None, None, 0.10, 0.25, False),
+        "D": P(None, None, None, 0.50, False),
+    })
+    arms = {r["arm"]: r for r in lab._arm_rows(study)}
+    assert arms["A"]["differs_by"] is None
+    assert arms["B"]["differs_by"] == "sector cap 2 back on (control off)"
+    assert arms["C"]["differs_by"] == "run-up cap 0.1 back on (control off)"
+    # A changed value (not a restored rule) keeps the plain "(control x)" form.
+    assert arms["D"]["differs_by"] == "regime floor 0.5 (control 0.25)"
+
+
 def test_detail_reads_amendments_from_doc():
     out = lab.compute_study_detail("s3_entry_rules")
     assert out["amendments_error"] is None and isinstance(out["amendments"], list)
