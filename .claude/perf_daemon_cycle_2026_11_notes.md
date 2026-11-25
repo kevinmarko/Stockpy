@@ -118,6 +118,34 @@ repeat runs (noisy, page-cache dependent). Expected effect on the daemon: ~0.8 s
 lock-held time per cycle single-threaded, more under the step's GIL contention. Not
 measured on the live daemon in this run.
 
-## 4. Operator items / not done
+### 3.2 Tried and reverted: one skill-weights read for all horizons
+
+A `get_skill_weights_by_horizon` (one `horizon_days IN (...)` query per symbol,
+split per horizon in Python) gave identical weights for all 344 symbol-horizons under
+three (window, min_obs) settings, and 30 % fewer SQLite VM instructions (29.5 M →
+20.7 M). But wall time did not improve (SQL-only, 86 symbols: 2.1–3.0 s vs 1.9–3.8 s
+over three runs, noise from the live daemon sharing the machine). The cost is
+materializing ~671k rows (≈7.8k per symbol), not the index walk. Not committed.
+
+## 4. Other findings (measured from logs, not changed)
+
+* **`strategy` is dominated by `NewsCatalystSignal.pre_compute`**: in the 15:36 cycle
+  ~90 s of the 102 s step (multi-source ingestion ~1 symbol/s, GDELT in cooldown, then
+  ~46 s FMP headlines + FinBERT before "scored 82 symbols"); 15:24 cycle ~65 s of 115 s.
+  Both phases are already parallel and paced by the per-host shared throttles, and
+  FinBERT inference is serialized by `_FINBERT_LOCK`. A FinBERT score cache would not be
+  bit-identical (batch padding changes logits by ~1e-7), so not attempted.
+  `HistoricalStore()` per call is already cached (0.0 ms after the first).
+* **`processing` 38–60 s on some hourly cycles**: the 56 s are silent in the log right
+  after the `sneqr_live_quality_facts` lines (10:18:08 → 10:19:04). The EDGAR
+  companyfacts are already cached 24 h. The step has no sub-phase timing, so I could not
+  attribute it offline. Next step: a phase timer like the forecasting one.
+* **Session-open sleeve cycles (10:17: module_sleeves 126 s, rule_arm_sleeves 64 s)** are
+  waiting on the risk gate's order rate: 9 orders at 10:22:38–40, then a ~58 s gap, 9 more,
+  another ~59 s gap, 3 more. That is `PreTradeRiskGate.max_order_rate_check`
+  (`MAX_ORDER_RATE_PER_MIN`) via the sleeves' rate pacer. Working as designed; see
+  operator items.
+
+## 5. Operator items / not done
 
 (filled in at the end)
