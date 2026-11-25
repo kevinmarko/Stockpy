@@ -970,3 +970,47 @@ class TestInputCoverageTopLevelField:
     def test_documented_as_orchestrator_only(self, tmp_path, monkeypatch):
         snap, _ = self._write(tmp_path, monkeypatch, input_coverage={"rows": 0})
         assert ORCHESTRATOR_ONLY_TOP_LEVEL_FIELDS <= set(snap)
+
+
+class TestRatingExcludedUnknownHolding:
+    """B5 follow-up (docs/known_issues/symbol_rating_unknown_holding_recorded_not_held_2026_11.md):
+    NaN ``Robinhood Shares`` (the account snapshot was unknown this cycle) must
+    not report ``symbol_rating_excluded: true`` -- an unknown holding is never
+    claimed to be drop-eligible -- and must not be listed under ``holdings``."""
+
+    def test_nan_shares_is_never_reported_excluded(self, tmp_path, monkeypatch):
+        import functools
+
+        import rating.symbol_rating_store as rating_store_mod
+        from rating.symbol_rating_store import SymbolRatingStore
+
+        monkeypatch.setattr(settings, "OUTPUT_DIR", tmp_path)
+        monkeypatch.setattr(settings, "SYMBOL_RATING_DROP_THRESHOLD_CYCLES", 5)
+        db_url = f"sqlite:///{tmp_path / 'rating_unknown_holding.db'}"
+        store = SymbolRatingStore(db_url=db_url)
+        for _ in range(5):
+            store.record_ratings([
+                {"symbol": s, "score": 20.0, "action_signal": "RISK REDUCE",
+                 "tier": "BAD", "is_held": False}
+                for s in ("UNK", "FLAT")
+            ])
+        monkeypatch.setattr(
+            rating_store_mod, "SymbolRatingStore",
+            functools.partial(SymbolRatingStore, db_url=db_url),
+        )
+
+        final_df = pd.DataFrame([
+            {"Symbol": "UNK", "Action Signal": "HOLD", "Price": 10.0,
+             "Robinhood Shares": float("nan")},
+            {"Symbol": "FLAT", "Action Signal": "HOLD", "Price": 10.0,
+             "Robinhood Shares": 0.0},
+        ])
+        mo._write_state_snapshot({"market_regime": "RISK ON"}, final_df, ["UNK", "FLAT"])
+        snap = json.loads((tmp_path / "state_snapshot.json").read_text(encoding="utf-8"))
+
+        unk = _by_symbol(snap["signals"], "UNK")
+        flat = _by_symbol(snap["signals"], "FLAT")
+        assert unk["symbol_rating_consecutive_bad_cycles"] == 5
+        assert unk["symbol_rating_excluded"] is False  # the bug: True
+        assert flat["symbol_rating_excluded"] is True   # measured not held: still drop-eligible
+        assert "UNK" not in snap["holdings"]            # unknown is not "held" either
