@@ -29,7 +29,7 @@ Severity uses the SOP §2 tiers: S1 Critical, S2 High, S3 Medium, S4 Low.
 
 | # | Where | Finding | Sev | Evidence | Status |
 |---|-------|---------|-----|----------|--------|
-| F1 | `pipeline/production_steps.py` `_apply_fmp_analyst` (no-data sentinel branch) | A failed FMP analyst fetch (outage, 429, rejected key: `fetch_analyst_snapshot` returns `{}` for every failure, same as "no coverage") writes an all-NULL `source="fmp-no-data"` row dated today. `get_analyst_snapshot` returns the newest row, so the sentinel **shadows the last real consensus** (`Analyst_Target_Consensus` / `_Upside` / `Analyst_Grade_Score` go NaN) and the cadence gate treats the symbol as fresh for `FMP_ANALYST_REFRESH_HOURS`, so nothing retries. The forward-only `analyst_history` archive keeps a fabricated "no coverage" observation for a covered symbol (CONSTRAINT #4). The earnings feed already got this fix (`strict=True`, no sentinel on failure). `FMP_ANALYST_ENABLED` defaults on. | S3 | Regression test on a temp store: real row dated yesterday, fetch returns `{}` → before: newest row is the sentinel, consensus column NaN. | see table below once fixed |
+| F1 | `pipeline/production_steps.py` `_apply_fmp_analyst` (no-data sentinel branch) | A failed FMP analyst fetch (outage, 429, rejected key: `fetch_analyst_snapshot` returns `{}` for every failure, same as "no coverage") writes an all-NULL `source="fmp-no-data"` row dated today. `get_analyst_snapshot` returns the newest row, so the sentinel **shadows the last real consensus** (`Analyst_Target_Consensus` / `_Upside` / `Analyst_Grade_Score` go NaN) and the cadence gate treats the symbol as fresh for `FMP_ANALYST_REFRESH_HOURS`, so nothing retries. The forward-only `analyst_history` archive keeps a fabricated "no coverage" observation for a covered symbol (CONSTRAINT #4). The earnings feed already got this fix (`strict=True`, no sentinel on failure). `FMP_ANALYST_ENABLED` defaults on. | S3 | Regression test on a temp store: real row dated yesterday, fetch returns `{}` → before: newest row is the sentinel, consensus column NaN. | Fixed (see fix log) |
 
 ## Plausible: recorded, not fixed
 
@@ -65,4 +65,4 @@ Severity uses the SOP §2 tiers: S1 Critical, S2 High, S3 Medium, S4 Low.
 
 | # | Commit | Regression test | Write-up |
 |---|--------|-----------------|----------|
-| F1 | (pending) | | |
+| F1 | `fix: analyst failure sentinel` (this branch, commit after the findings commit) | `tests/test_production_steps_analyst_failure_sentinel.py` (2 of 4 failed before, all pass after; `tests/test_production_steps*.py` 150 passed) | `docs/known_issues/fmp_analyst_failure_sentinel_shadows_consensus_2026_11.md` |
