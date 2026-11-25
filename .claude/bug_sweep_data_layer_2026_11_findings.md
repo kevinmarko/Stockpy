@@ -81,9 +81,46 @@ Severity uses the SOP §2 tiers: S1 Critical, S2 High, S3 Medium, S4 Low.
   SNEQR live facts and paper marking all dead-letter one symbol without aborting the batch, and return NaN/None
   rather than 0.
 
-## Fix PRs
+## Outcome (2026-11-25): every item fixed and merged
 
-Each fix has its own draft PR with a regression test that fails before and passes after, a
-`docs/known_issues/*_2026_11.md` write-up and an index row, and the `make local-ci` table. The PR links are
-listed in the session summary. No default or setting changed in any of them; none touches Robinhood or
-live-execution code.
+The operator then asked for **all** items to be fixed, including the plausible ones and both
+operator-decision items. O1 was fixed with the operator's chosen option, "real bar time". O2 is Robinhood
+read-side code, approved by the operator. Every change has a regression test that failed before the fix and
+passes after, a `docs/known_issues/*_2026_11.md` write-up and an index row, and a `make local-ci` table in its
+PR. Each branch was re-tested on its merge with the then-current `main` before merging. No setting default
+changed in any of them, and none touches Robinhood login, order placement, the queue or live execution.
+
+| Items | PR | Write-up |
+|-------|----|----------|
+| F1 | #1369 | `market_data_provider_singleton_race_2026_11.md` |
+| F2 | #1375 | `fundamentals_raw_empty_response_cache_poisoning_2026_11.md` |
+| F3 | #1377 | `get_macro_readonly_futile_fred_refetch_2026_11.md` |
+| F4 | #1378 | `paper_apply_fill_filled_order_overwrite_2026_11.md` |
+| F5 | #1385 | `edgar_sentiment_source_unthrottled_requests_2026_11.md` |
+| F6 | #1380 | `econ_calendar_fabricated_impact_country_2026_11.md` |
+| O2 | #1388 | `rh_fills_stale_cache_fake_freshness_2026_11.md` |
+| P2, P12, P14, P16 (cross-process throttle), P17 | #1397 | `data_sweep_store_and_sync_2026_11.md` |
+| P1, P5, P6, P9, P10, P11, P18 | #1403 | `data_sweep_sentiment_and_edgar_2026_11.md` |
+| P4, P7, P8, P15c (SHF midpoint), P16 (SNEQR assets) | #1407 | `data_sweep_paper_rag_jules_2026_11.md` |
+| O1, P3, P13, P15a, P15b, P16 (beta variance) | #1410 | `data_sweep_quotes_and_fmp_feeds_2026_11.md` |
+
+How some items were resolved, where the fix differs from the first suggestion:
+
+- **P5**: a blank 8-K description is skipped. A non-blank description with no lexicon hit still scores 0.0,
+  the same as every other headline source. That is an open question, not a fix.
+- **P12**: the 0-share "not held" sentinel in the store is kept, because other readers rely on it. The sync
+  report now shows an unknown share count as unknown, never $0.
+- **P18**: deleted, not archived, because it generated fake data.
+
+Follow-ups found while fixing, not yet done:
+
+- `fmp_client`, GDELT and EDGAR in-process throttles have the same NaN/inf interval weakness as P16 (#1397).
+- EdgarSource (sentiment) still calls `requests` directly, so it bypasses the EDGAR cooldown breaker
+  (#1385, #1403).
+- The webapp Sector Selection screen shows the new `no_cross_sector_range` / `read_failed` reasons as raw
+  strings (#1407).
+- Real faiss `remove_ids` is untested here, because faiss isn't installed (#1407).
+- A tiny residual race remains in the Jules lock-breaking path (#1407).
+
+Reviewed and kept as designed: a yfinance quote with no price at all still returns `price=NaN`, the honest
+"unavailable" marker pinned by `test_get_latest_quote_price_is_nan_when_unavailable` (#1410).
