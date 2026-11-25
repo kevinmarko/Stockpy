@@ -514,21 +514,30 @@ class RuleShadowStore:
             return False  # a concurrent writer recorded the same cycle (legacy-table path)
 
     # -- reads ----------------------------------------------------------------
-    def observed_sessions(self, study_id: str, *, strict: bool = False) -> Set[str]:
+    def observed_sessions(self, study_id: str, *, strict: bool = False,
+                          since: Optional[datetime] = None) -> Set[str]:
         """ET session dates (``YYYY-MM-DD``) with at least one ``"ok"``
         ``rule_study_runs`` row for ``study_id``. Empty when the table does
         not exist yet; on a DB error empty too unless ``strict`` (then it
         raises), like :meth:`read_frame`: a caller that must tell "none
-        observed" from "unavailable" passes ``strict=True``."""
+        observed" from "unavailable" passes ``strict=True``. ``since`` (an
+        instant; naive = UTC): only runs with ``ran_at`` at or after it count
+        (a re-based study's cutoff)."""
         try:
             if not self._has_table(RUNS_TABLE_NAME):
                 return set()
             session = self.Session()
             try:
+                filters = [RuleStudyRun.study_id == str(study_id),
+                           RuleStudyRun.status == RUN_STATUS_OK]
+                if since is not None:
+                    t = naive_utc(since)
+                    if t is None:
+                        raise ValueError("observed_sessions: unusable since")
+                    filters.append(RuleStudyRun.ran_at >= t)
                 rows = (
                     session.query(RuleStudyRun.session_date)
-                    .filter(RuleStudyRun.study_id == str(study_id),
-                            RuleStudyRun.status == RUN_STATUS_OK)
+                    .filter(*filters)
                     .distinct()
                     .all()
                 )

@@ -30,11 +30,12 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, time, timezone
 from types import MappingProxyType
 from typing import Any, Mapping, Optional, Tuple
 
 from execution.rule_arm_ids import rule_arm_id
+from execution.rule_arm_voids import S3_REBASE_CUTOFF_UTC
 
 #: Hard ceiling on concurrently active studies (checked at import and by a test).
 MAX_ACTIVE_STUDIES = 2
@@ -176,6 +177,15 @@ class RuleStudy:
     #: was measured. S3: the HMM veto threshold and the macro gate (arm F's
     #: veto) and the position cap (D/E's clamp).
     baseline_settings: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    #: A re-based study (S3 amendment 8): the instant (aware UTC) inside the
+    #: ``start_date`` session at which it starts under its current arms.
+    #: Entries, shadow legs, run markers, capacity rows and live decisions
+    #: stamped before it belong to the earlier arm definitions: never in either
+    #: read, never an arm's state, and the sleeves' entries before it are voided
+    #: (``rule_arm_voids.is_rebase_voided``). None = starts at 00:00 ET of
+    #: ``start_date``. Ignored (midnight ET) when not inside that session, so a
+    #: fixture that moves ``start_date`` keeps the old behaviour.
+    rebased_at: Optional[datetime] = None
 
     def __post_init__(self) -> None:
         # Freeze the mappings so the frozen dataclass is genuinely immutable.
@@ -214,25 +224,28 @@ RULE_STUDIES: Tuple[RuleStudy, ...] = (
         study_id="s3_entry_rules",
         title="S3: entry caps and regime levels (one change per arm vs live)",
         doc_path="docs/experiments/s3_entry_rules.md",
-        # Amendment 4 (2026-11-24, before any leg opened): moved forward from
-        # 2026-11-25 so the study starts in today's session (operator).
-        start_date=date(2026, 11, 24),
+        # Amendment 8 (2026-11-25, operator: "no caps"): re-based. The study
+        # starts at execution.rule_arm_voids.S3_REBASE_CUTOFF_UTC inside this
+        # session (study_starts_at); everything before it ran under the old
+        # arm definitions and is voided / left out of both reads.
+        start_date=date(2026, 11, 25),
+        rebased_at=S3_REBASE_CUTOFF_UTC,
         kind=KIND_ENTRY,
         # One shared exit rule (the live 2.5x ATR stop + signal exits).
         arms={a: 2.5 for a in "ABCDEFG"},
-        # Arm A = the live paper control as deployed on 2026-11-24 (runtime
-        # flags: daily cap 0 = off, sector cap 2, run-up cap 0 = off, regime
-        # floor 0.25, regime vetoes skipped on paper). Each other arm changes
-        # ONE rule: loosen the one cap still on, re-apply each cap the
-        # operator turned off on 2026-11-23, or change the regime handling.
+        # Arm A = the live paper control with NO entry caps (daily, sector and
+        # run-up caps all off; regime floor 0.25; regime vetoes skipped on
+        # paper). Each other arm puts back ONE rule, and that rule is the only
+        # thing (besides the shared exits, the kill switch and the account's
+        # own risk-gate checks) that may stop one of its buys.
         entry_profiles={
-            "A": EntryArmProfile(None, 2, None, 0.25, False),     # live control
-            "B": EntryArmProfile(None, None, None, 0.25, False),  # sector cap off
-            "C": EntryArmProfile(None, 2, 0.10, 0.25, False),     # run-up cap 0.10 back on
-            "D": EntryArmProfile(None, 2, None, 0.50, False),     # regime floor 0.50
-            "E": EntryArmProfile(None, 2, None, 1.00, False),     # no regime sizing
-            "F": EntryArmProfile(None, 2, None, 0.25, True),      # regime veto applied
-            "G": EntryArmProfile(3, 2, None, 0.25, False),        # daily cap 3 back on
+            "A": EntryArmProfile(None, None, None, 0.25, False),  # control: live, no caps
+            "B": EntryArmProfile(None, 2, None, 0.25, False),     # sector cap 2 back on
+            "C": EntryArmProfile(None, None, 0.10, 0.25, False),  # run-up cap 0.10 back on
+            "D": EntryArmProfile(None, None, None, 0.50, False),  # regime floor 0.50
+            "E": EntryArmProfile(None, None, None, 1.00, False),  # no regime sizing
+            "F": EntryArmProfile(None, None, None, 0.25, True),   # regime veto applied
+            "G": EntryArmProfile(3, None, None, 0.25, False),     # daily cap 3 back on
         },
         control_arm="A",
         control_setting="PAPER_PIPELINE_ATR_STOP_MULTIPLE",
@@ -268,6 +281,49 @@ ENTRY_ONLY_FIELDS: Tuple[str, ...] = (
 )
 
 
+def study_starts_at(study: Any) -> datetime:
+    """The instant (aware UTC) the study starts: its re-base instant
+    (``RuleStudy.rebased_at``, :func:`study_rebased_at`) when it has one inside
+    its ``start_date`` session, else 00:00 ET of ``start_date``.
+
+    Everything stamped before it (entries, shadow legs, run markers,
+    capacity rows, live decisions) belongs to the study's earlier arm
+    definitions, or to no study at all."""
+    cut = study_rebased_at(study)
+    if cut is not None:
+        return cut
+    from zoneinfo import ZoneInfo  # noqa: PLC0415
+
+    return datetime.combine(study.start_date, time(0, 0),
+                            tzinfo=ZoneInfo("America/New_York")).astimezone(timezone.utc)
+
+
+def study_rebased_at(study: Any) -> Optional[datetime]:
+    """The study's re-base instant (aware UTC) when it has one inside its
+    ``start_date`` ET session (``RuleStudy.rebased_at``), else None."""
+    cut = getattr(study, "rebased_at", None)
+    if not isinstance(cut, datetime) or cut.tzinfo is None:
+        return None
+    from zoneinfo import ZoneInfo  # noqa: PLC0415
+
+    if cut.astimezone(ZoneInfo("America/New_York")).date() != study.start_date:
+        return None
+    return cut.astimezone(timezone.utc)
+
+
+def is_on_or_after_start(study: Any, ts: Any) -> Optional[bool]:
+    """Whether the instant ``ts`` (aware, or naive = UTC) is at or after
+    :func:`study_starts_at`; None when ``ts`` is not a datetime."""
+    if ts is None:
+        return None
+    if hasattr(ts, "to_pydatetime"):
+        ts = ts.to_pydatetime()
+    if not isinstance(ts, datetime):
+        return None
+    t = ts.replace(tzinfo=timezone.utc) if ts.tzinfo is None else ts.astimezone(timezone.utc)
+    return t >= study_starts_at(study)
+
+
 def validate_registry(studies: Tuple[RuleStudy, ...] = RULE_STUDIES) -> None:
     """Raise ``ValueError`` on a malformed registry (developer error)."""
     seen = set()
@@ -291,6 +347,9 @@ def validate_registry(studies: Tuple[RuleStudy, ...] = RULE_STUDIES) -> None:
             raise ValueError(f"{st.study_id}: min_shadow_agreement must be in (0, 1]")
         if st.kind not in (KIND_EXIT, KIND_ENTRY):
             raise ValueError(f"{st.study_id}: unknown kind {st.kind!r}")
+        if st.rebased_at is not None and study_rebased_at(st) is None:
+            raise ValueError(f"{st.study_id}: rebased_at must be timezone-aware and inside "
+                             f"the start_date ET session")
         if st.kind == KIND_ENTRY:
             _validate_entry_study(st)
         else:
@@ -303,6 +362,7 @@ def validate_registry(studies: Tuple[RuleStudy, ...] = RULE_STUDIES) -> None:
                     raise ValueError(f"{st.study_id}: {name} only applies to kind='entry'")
         if st.status == STATUS_ACTIVE:
             n_active += 1
+
     if n_active > MAX_ACTIVE_STUDIES:
         raise ValueError(f"{n_active} active rule studies > MAX_ACTIVE_STUDIES={MAX_ACTIVE_STUDIES}")
 

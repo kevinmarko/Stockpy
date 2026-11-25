@@ -744,8 +744,9 @@ def test_new_settings_default_on_and_need_typed_confirmation():
     from settings_keysets import DANGEROUS_KEYS
     from shared.env_io import ALLOWED_KEYS
     fields = Settings.model_fields
-    assert fields["PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY"].default == 3
-    assert fields["PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR"].default == 2
+    # Entry caps ship off since 2026-11-25 (operator: no caps; S3 amendment 8).
+    assert fields["PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY"].default == 0
+    assert fields["PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR"].default == 0
     assert fields["PAPER_PIPELINE_ATR_STOP_MULTIPLE"].default == 2.5
     for key in ("PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR",
                 "PAPER_PIPELINE_ATR_STOP_MULTIPLE"):
@@ -1077,7 +1078,7 @@ def test_filter_settings_default_on_bounded_and_need_typed_confirmation():
     from shared.env_io import ALLOWED_KEYS
     fields = Settings.model_fields
     assert fields["PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS"].default == 5
-    assert fields["PAPER_PIPELINE_MAX_RUNUP_20D"].default == 0.10
+    assert fields["PAPER_PIPELINE_MAX_RUNUP_20D"].default == 0.0  # off since 2026-11-25 (S3 amendment 8)
     for key in ("PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", "PAPER_PIPELINE_MAX_RUNUP_20D"):
         assert key in DANGEROUS_KEYS
         assert SAFETY_CRITICAL_KEY_REASONS[key]

@@ -12,6 +12,19 @@ from settings import settings
 # We will use an in-memory SQLite DB for tests
 TEST_DB_URL = "sqlite:///:memory:"
 
+@pytest.fixture(autouse=True)
+def _starting_cash_100k(monkeypatch):
+    """These tests are calibrated on a $100k paper account; the field default
+    became $1M on 2026-11-25 (pinned by test_starting_cash_default_is_1m)."""
+    monkeypatch.setattr(settings, "FMP_PAPER_STARTING_CASH", 100000.0)
+
+
+def test_starting_cash_default_is_1m():
+    from settings import Settings
+
+    assert Settings.model_fields["FMP_PAPER_STARTING_CASH"].default == 1_000_000.0
+
+
 @pytest.fixture
 def store():
     # Use write mode to create tables in memory
@@ -27,7 +40,7 @@ def readonly_store(tmp_path):
 
 def test_paper_account_creation(store):
     account = store.get_account()
-    # settings.FMP_PAPER_STARTING_CASH default (see settings.py)
+    # settings.FMP_PAPER_STARTING_CASH (pinned to $100k by the autouse fixture)
     assert account.cash == 100000.0
     assert account.equity == account.cash
 

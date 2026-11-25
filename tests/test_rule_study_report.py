@@ -356,10 +356,12 @@ def test_main_exits_nonzero_and_freezes_nothing_when_legs_unreadable(monkeypatch
 # =============================================================================
 
 # The synthetic entry books and the sleeve simulations below were calibrated on
-# the 2026-11-25 calendar; amendment 4 moved the registered start to 11-24.
-# Pin the fixtures' calendar so they stay the same books (the registered
-# date itself is pinned in tests/test_rule_studies.py).
-S3 = replace(get_study("s3_entry_rules"), start_date=date(2026, 11, 25))
+# the 2026-11-25 calendar from midnight ET. Pin the fixtures' calendar so they
+# stay the same books: amendment 8 re-based the registered S3 to start at an
+# instant inside 2026-11-25 (rebased_at), which the fixture leaves out (the
+# registered date and instant are pinned in tests/test_rule_studies.py; the
+# re-base's own filtering is tested below with the real instant).
+S3 = replace(get_study("s3_entry_rules"), start_date=date(2026, 11, 25), rebased_at=None)
 # Small read point so the synthetic book stays readable; same rules/arms as S3.
 ENT_TODAY = date(2027, 1, 29)
 DAYS = rpt.session_days(S3.start_date, ENT_TODAY)  # 43 sessions over 10 ISO weeks
@@ -469,7 +471,8 @@ def test_holm_thresholds_follow_the_step_down_rank():
 
 
 def test_profile_difference_names_the_one_change():
-    assert rpt.profile_difference(S3, "B") == "sector cap 2 -> off"
+    # Amendment 8: the control has no caps; B, C and G each put one back.
+    assert rpt.profile_difference(S3, "B") == "sector cap off -> 2"
     assert rpt.profile_difference(S3, "C") == "20d run-up cap off -> 0.1"
     assert rpt.profile_difference(S3, "D") == "regime size floor 0.25 -> 0.5"
     assert rpt.profile_difference(S3, "E") == "regime size floor 0.25 -> 1"
@@ -1332,7 +1335,7 @@ def test_main_passes_observed_sessions_and_stored_spy(monkeypatch):
     rss.RuleShadowStore()._ensure_table()
     seen = {}
     monkeypatch.setattr(rss.RuleShadowStore, "observed_sessions",
-                        lambda self, study_id, *, strict=False: seen.setdefault("id", study_id) and {"2026-11-25"}, raising=False)
+                        lambda self, study_id, *, strict=False, since=None: seen.setdefault("id", study_id) and {"2026-11-25"}, raising=False)
     monkeypatch.setattr(rpt, "_load_benchmark_closes", lambda symbol, since, today: seen.setdefault("sym", symbol))
     real_build = rpt.build_report
 
@@ -1357,7 +1360,7 @@ def test_observed_sessions_are_read_strictly_so_a_db_error_is_unavailable():
     calls = []
 
     class _Store:
-        def observed_sessions(self, study_id, *, strict=False):
+        def observed_sessions(self, study_id, *, strict=False, since=None):
             calls.append(strict)
             if strict:
                 raise RuntimeError("db locked")

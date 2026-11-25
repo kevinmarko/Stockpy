@@ -134,6 +134,7 @@ from execution.rule_study_read import (  # noqa: E402,F401
     DRAWDOWN_MULTIPLE,
     entry_agreement,
     entry_day_legs,
+    legs_from_start,
     entry_sign_flip_test,
     entry_table,
     _ET,

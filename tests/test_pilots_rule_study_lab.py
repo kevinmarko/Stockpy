@@ -107,8 +107,8 @@ def test_s3_arm_rows_have_entry_rules():
     assert sorted(arms) == list("ABCDEFG")
     assert all(a["entry_rules"] is not None for a in arms.values())
     assert "sector cap" in arms["B"]["differs_by"]
-    assert arms["B"]["entry_rules"]["max_positions_per_sector"] is None
-    assert arms["A"]["entry_rules"]["max_positions_per_sector"] == 2
+    assert arms["B"]["entry_rules"]["max_positions_per_sector"] == 2  # amendment 8: B puts the cap back
+    assert arms["A"]["entry_rules"]["max_positions_per_sector"] is None  # the control has no caps
 
 
 def test_detail_reads_amendments_from_doc():

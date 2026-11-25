@@ -30,7 +30,9 @@ Exits (first, every cycle, also while the study is paused or
        before the registry's cutoff, so a later re-buy never matches) sells
        the whole position whatever its P&L, close reason
        :data:`execution.rule_arm_voids.VOIDED_CLOSE_REASON`
-       (``voided_pre_fix_seed``). An unreadable entry time voids nothing that
+       (``voided_pre_fix_seed``); every entry of a re-based study made before
+       its ``rebased_at`` (:func:`execution.rule_arm_voids.is_rebase_voided`) is sold the same
+       way, close reason ``voided_rebase`` (S3 amendment 8). An unreadable entry time voids nothing that
        cycle; a voided position with no row is held (WARNING) until a row
        exists; a failed void check falls through to 1. and 2.;
     1. an ``Action Signal`` in :data:`execution.rule_shadow.EXIT_SIGNALS` sells
@@ -832,6 +834,9 @@ def _shadow_control_open_at(shadow_store: Any, study: Any, cycle_start: datetime
     study's ``source_entry_ts`` is the ``decided_at`` of the cycle that opened
     the leg. Reads only those legs (``RuleShadowStore.legs_open_at``); raises
     when the ledger cannot be read (the caller fails closed)."""
+    from execution.rule_studies import study_rebased_at
+
+    cut = study_rebased_at(study)
     df = shadow_store.legs_open_at(str(study.study_id), str(study.control_arm), cycle_start,
                                    strict=True)
     out: Dict[str, Set[datetime]] = {}
@@ -841,8 +846,12 @@ def _shadow_control_open_at(shadow_store: Any, study: Any, cycle_start: datetime
         s = str(sym or "").strip().upper()
         if not s:
             continue
-        out.setdefault(s, set())
         t = _utc(ts)
+        if cut is not None and t is not None and t < cut:
+            # A control leg of the arms before a re-base represents nothing
+            # in the re-based study.
+            continue
+        out.setdefault(s, set())
         if t is not None:
             # A plain datetime (the frame's cells are pandas Timestamps).
             out[s].add(t.to_pydatetime() if hasattr(t, "to_pydatetime") else t)
@@ -903,6 +912,7 @@ def _main_post_start(study: Any, entry_candidates: Mapping[str, Any], main_open:
     pre-study: never in the result, so never subtracted from a non-control
     arm's seed. Read only; never raises (a failed lookup is unresolved)."""
     from execution.rule_shadow import _closed_entry_ts_this_session, _et_date
+    from execution.rule_studies import is_on_or_after_start
 
     if not main_open:
         return set()
@@ -927,7 +937,7 @@ def _main_post_start(study: Any, entry_candidates: Mapping[str, Any], main_open:
             except Exception as exc:  # noqa: BLE001 -- unresolved: pre-study (stricter)
                 logger.warning("rule-arm sleeves: entry time of %s unresolved (%s)", sym, exc)
                 ts = None
-        if ts is not None and _et_date(ts) >= study.start_date:
+        if ts is not None and is_on_or_after_start(study, ts):
             out.add(sym)
     return out
 
@@ -949,14 +959,31 @@ def _voided_session(sl: "_Sleeve", sym: str, entry_ts: Any) -> Optional[Any]:
     """The ET entry session of a registered voided entry (study, arm, symbol,
     session, and entered before the registry's cutoff), else None (also when
     the entry time is unknown)."""
-    from execution.rule_arm_voids import is_voided_entry
     from execution.rule_shadow import _et_date
 
     ts = _utc(entry_ts)
     if ts is None:
         return None
     session = _et_date(ts)
-    return session if is_voided_entry(sl.study_id, sl.arm, sym, session, entry_ts=ts) else None
+    return session if _void_reason(sl, sym, session, ts) is not None else None
+
+
+def _void_reason(sl: "_Sleeve", sym: str, session: Any, ts: Any) -> Optional[str]:
+    """The close reason a voided entry is sold with, or None: a listed void
+    (``rule_arm_voids.VOIDED_SLEEVE_ENTRIES``) first, else an entry made before
+    its registered study's re-base (``RuleStudy.rebased_at``, S3 amendment 8:
+    any arm, any symbol)."""
+    from execution.rule_arm_voids import (
+        VOIDED_CLOSE_REASON, VOIDED_REBASE_CLOSE_REASON, is_rebase_voided, is_voided_entry,
+    )
+    from execution.rule_studies import get_study, study_rebased_at
+
+    if is_voided_entry(sl.study_id, sl.arm, sym, session, entry_ts=ts):
+        return VOIDED_CLOSE_REASON
+    study = get_study(sl.study_id)
+    if study is not None and ts is not None and is_rebase_voided(study_rebased_at(study), session, entry_ts=ts):
+        return VOIDED_REBASE_CLOSE_REASON
+    return None
 
 
 def _void_exit_for(sl: "_Sleeve", pos: Any, row: Mapping[str, Any],
@@ -964,20 +991,25 @@ def _void_exit_for(sl: "_Sleeve", pos: Any, row: Mapping[str, Any],
     """The full sell of a registered voided entry
     (``execution.rule_arm_voids.VOIDED_SLEEVE_ENTRIES``), whatever its P&L;
     None when the position is not voided or its entry time is unknown."""
-    from execution.rule_arm_voids import VOIDED_CLOSE_REASON
+    from execution.rule_arm_voids import VOIDED_REBASE_CLOSE_REASON
     from execution.trade_context import CONTEXT_SCHEMA_VERSION
 
     session = _voided_session(sl, str(pos.symbol).upper(), entry_ts)
     if session is None:
         return None
+    reason = _void_reason(sl, str(pos.symbol).upper(), session, _utc(entry_ts))
+    if reason is None:
+        return None
+    registry = ("execution.rule_studies.RuleStudy.rebased_at" if reason == VOIDED_REBASE_CLOSE_REASON
+                else "execution.rule_arm_voids.VOIDED_SLEEVE_ENTRIES")
     payload = {"exit_trigger": "voided_entry", "entry_session": session.isoformat(),
                "held_qty": _json_num(_float_or_nan(getattr(pos, "qty", None))),
                "price_at_decision": _positive_finite(row.get("Price")),
-               "registry": "execution.rule_arm_voids.VOIDED_SLEEVE_ENTRIES"}
+               "registry": registry}
     ctx = {"kind": "exit", "context_schema_version": CONTEXT_SCHEMA_VERSION,
-           "close_reason": VOIDED_CLOSE_REASON,
+           "close_reason": reason,
            "exit_context_json": json.dumps(payload, allow_nan=False, default=str)}
-    return {"close_reason": VOIDED_CLOSE_REASON,
+    return {"close_reason": reason,
             "detail": f"voided entry of ET session {session.isoformat()} (registered, outcome-blind)",
             "decision_context": ctx}
 
@@ -1067,8 +1099,12 @@ def _candidate_gate(study: Any, entry_candidates: Any, now: datetime
     decided = _utc(entry_candidates.get("decided_at"))
     if not isinstance(cands, (list, tuple)) or decided is None:
         return ENTRY_CANDIDATES_MALFORMED, None, []
+    from execution.rule_studies import is_on_or_after_start
+
     day = et_session_date(decided)
-    if day < study.start_date:
+    if not is_on_or_after_start(study, decided):
+        # Before the study's start instant (a re-base cutoff inside the start
+        # session included).
         return ENTRY_BEFORE_START, decided, list(cands)
     if day != et_session_date(now):
         return ENTRY_STALE, decided, list(cands)
@@ -1186,7 +1222,7 @@ async def run_rule_arm_sleeves(
         from execution.rule_studies import get_study, pause_reason
 
         active = entry_studies(studies)
-        sleeve_cash = float(getattr(settings, "RULE_ARM_SLEEVE_CASH", 5000.0))
+        sleeve_cash = float(getattr(settings, "RULE_ARM_SLEEVE_CASH", 50000.0))
         # Read at call time; no fallback value: a missing or unusable scale
         # opens nothing (weight_scale_unmeasured), never a guessed size.
         scale = _positive_finite(getattr(settings, "RULE_ARM_SLEEVE_WEIGHT_SCALE", None))

@@ -441,6 +441,24 @@ def sector_lookup(rows_by_symbol: Optional[Mapping[str, Mapping[str, Any]]]) -> 
     return out
 
 
+def _cap_order(cands: Sequence[Any], decided: datetime) -> List[Any]:
+    """``cands`` in the order live tries BUY candidates while a cap is on:
+    ``Kelly Target`` (the recorded ``kelly_target``) descending, non-finite
+    last, then the neutral daily hash of the decision's ET date, then the
+    symbol (``paper_entry_rules.order_rows_for_entry_caps``). Malformed
+    entries keep their place at the end."""
+    from execution.paper_entry_rules import _kelly_sort_value, neutral_tiebreak
+
+    good = [c for c in cands if isinstance(c, Mapping) and str(c.get("symbol") or "").strip()]
+    bad = [c for c in cands if not (isinstance(c, Mapping) and str(c.get("symbol") or "").strip())]
+
+    def _key(c: Mapping[str, Any]) -> Tuple[float, str, str]:
+        sym = str(c.get("symbol")).strip().upper()
+        return (-_kelly_sort_value({"Kelly Target": c.get("kelly_target")}), neutral_tiebreak(sym, decided), sym)
+
+    return sorted(good, key=_key) + bad
+
+
 def arm_states_from_legs(
     study: Any,
     open_legs: Any,
@@ -466,6 +484,14 @@ def arm_states_from_legs(
 
     excl = _utc(exclude_source_ts)
     excl_ts = pd.Timestamp(excl) if excl is not None else None
+    # A re-based study (RuleStudy.rebased_at, S3 amendment 8): legs of the
+    # arms before the re-base are no arm's state.
+    start_ts = None
+    if getattr(study, "start_date", None) is not None:
+        from execution.rule_studies import study_rebased_at
+
+        cut = study_rebased_at(study)
+        start_ts = pd.Timestamp(cut) if cut is not None else None
 
     def _study_rows(df: Any) -> Any:
         if df is None or len(df) == 0:
@@ -473,6 +499,10 @@ def arm_states_from_legs(
         d = df[df["study_id"].astype(str) == str(study.study_id)]
         ts = pd.to_datetime(d["source_entry_ts"], utc=True, errors="coerce")
         d = d.assign(_ts=ts)
+        if start_ts is not None:
+            # Legs entered before the study's start instant (the arms before a
+            # re-base) are no arm's state: not its holdings, count or cooldown.
+            d = d[~(d["_ts"].notna() & (d["_ts"] < start_ts))]
         if excl_ts is not None:
             d = d[d["_ts"] != excl_ts]
         return d
@@ -657,6 +687,15 @@ def plan_entry_arm_legs(
         count_unavailable = any_entry_count_unavailable(cands)
         plan.cycle_block = block
         plan.entry_count_unavailable = count_unavailable
+        ctl_prof = profiles.get(study.control_arm)
+        # Live orders BUY candidates by Kelly Target only while one of its
+        # caps is on (``paper_entry_rules.order_rows_for_entry_caps``). With
+        # the control uncapped (S3 amendment 8) the recorded order is live's
+        # dashboard order, so an arm that puts a cap back walks the candidates
+        # in the order live WOULD use under that cap.
+        live_uncapped = ctl_prof is not None and (
+            ctl_prof.max_new_entries_per_day is None and ctl_prof.max_positions_per_sector is None)
+        cap_ordered = _cap_order(cands, src_ts) if live_uncapped else cands
 
         for arm in arm_ids:
             skipped = plan.skipped[arm]
@@ -697,7 +736,8 @@ def plan_entry_arm_legs(
                     sector_counts=counts,
                 )
             seen: Set[str] = set()
-            for cand in cands:
+            walk = cap_ordered if budget is not None else cands
+            for cand in walk:
                 sym = ""
                 try:
                     if not isinstance(cand, Mapping):
@@ -711,6 +751,12 @@ def plan_entry_arm_legs(
                         skipped[SKIP_DUPLICATE] = skipped.get(SKIP_DUPLICATE, 0) + 1
                         continue
                     seen.add(sym)
+                    if budget is not None and not str(cand.get("sector") or "").strip():
+                        # Live records a candidate's sector only while an entry
+                        # rule is on; the dashboard row's sector (live's own
+                        # ``row_sector``) is the same bucket, so a capped arm
+                        # never counts a known sector as UNKNOWN.
+                        cand = dict(cand, sector=sectors.get(sym))
                     why, weight, sector = _decide_one(
                         cand, sym, profile, budget, open_now,
                         live_floor=live_floor, max_position_weight=max_w,

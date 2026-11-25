@@ -37,7 +37,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 
-from execution.rule_arm_voids import VOIDED_CLOSE_REASON, is_voided_entry
+from execution.rule_arm_voids import VOIDED_CLOSE_REASONS, is_rebase_voided, is_voided_entry
 from execution.rule_shadow import STOP_ATR_CLOSE_REASON, leg_returns
 from execution.rule_studies import KIND_ENTRY, RuleStudy
 
@@ -560,6 +560,23 @@ def _weight(leg: Mapping[str, Any]) -> Optional[float]:
     return w if (w is not None and w >= 0.0) else None
 
 
+def legs_from_start(legs: Optional[pd.DataFrame], study: RuleStudy) -> Optional[pd.DataFrame]:
+    """The study's legs without those entered before its start instant
+    (``rule_studies.study_starts_at``: a re-base cutoff inside the start
+    session, S3 amendment 8). Such legs were opened under the arms' earlier
+    definitions; they are never part of this study's read, its progress
+    counts or its agreement. A leg whose entry time cannot be parsed is kept
+    (its entry day decides, as before)."""
+    from execution.rule_studies import study_rebased_at
+
+    cut = study_rebased_at(study)
+    if cut is None or legs is None or legs.empty or "source_entry_ts" not in legs.columns:
+        return legs
+    ts = pd.to_datetime(legs["source_entry_ts"], utc=True, errors="coerce")
+    before = ts.notna() & (ts < pd.Timestamp(cut)) & (legs["study_id"] == study.study_id)
+    return legs[~before] if bool(before.any()) else legs
+
+
 def entry_day_legs(legs: pd.DataFrame, study: RuleStudy) -> Dict[str, Dict[date, List[Mapping[str, Any]]]]:
     """``{arm: {ET entry day: [leg, ...]}}`` for the study's legs."""
     out: Dict[str, Dict[date, List[Mapping[str, Any]]]] = {a: {} for a in study.arm_ids}
@@ -1042,6 +1059,15 @@ def entry_agreement(
         df = decisions
         if "strategy_id" in df.columns:
             df = df[df["strategy_id"] == "main_pipeline"]
+        if "decided_at" in df.columns:
+            # A live decision before the study's start instant (a re-base
+            # cutoff inside the start session) has no arm-A leg by design.
+            from execution.rule_studies import study_rebased_at
+
+            cut = study_rebased_at(study)
+            if cut is not None:
+                dts = pd.to_datetime(df["decided_at"], utc=True, errors="coerce")
+                df = df[~(dts.notna() & (dts < pd.Timestamp(cut)))]
         df = df[df["outcome"] == "taken"]
         for sym, td in zip(df["symbol"], df["trading_date"]):
             if sym is None or td is None or pd.isna(td) or str(td)[:10] not in obs:
@@ -1095,6 +1121,7 @@ def _build_entry_core(
     weeks_elapsed_fn: Callable[[RuleStudy, date], float] = weeks_elapsed,
     lower_bound_fn: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
+    legs = legs_from_start(legs, study)
     by_arm_day = entry_day_legs(legs, study)
     leg_counts = _leg_counts(legs, study)
     weeks = weeks_elapsed_fn(study, today)
@@ -1764,11 +1791,23 @@ def _capacity_by_arm(study: RuleStudy, capacity: Iterable[Mapping[str, Any]],
     covered: Dict[str, set] = {a: set() for a in by_sid.values()}
     attempted: Dict[str, int] = {a: 0 for a in by_sid.values()}
     skip_rows: Dict[str, List[Tuple[str, str, int]]] = {a: [] for a in by_sid.values()}
+    from execution.rule_studies import study_rebased_at, study_starts_at
+
+    starts = study_starts_at(study)
+    start_day = starts.astimezone(_ET).date().isoformat()
+    rebased = study_rebased_at(study) is not None
     for rec in capacity:
         arm = by_sid.get(str(rec.get("strategy_id") or ""))
         day = str(rec.get("session_date") or "")[:10]
         if arm is None or day not in days:
             continue
+        if rebased and day == start_day:
+            # On the start session, only rows written at or after the start
+            # instant (a re-base cutoff): earlier cycles ran the old arms. An
+            # unreadable time there is not the study's (it cannot be placed).
+            at = pd.to_datetime(rec.get("recorded_at"), utc=True, errors="coerce")
+            if at is None or pd.isna(at) or at < pd.Timestamp(starts):
+                continue
         reason = str(rec.get("reason") or "unknown")
         if reason == CYCLE_RAN_REASON:
             n = _int_count(rec.get("attempted"))
@@ -2025,9 +2064,15 @@ def build_sleeve_read(
     voided = (None if voided_entries is None else
               {(str(v[0]), str(v[1]), str(v[2]).upper(), str(v[3])[:10]) for v in voided_entries})
 
+    from execution.rule_studies import study_rebased_at
+
+    rebased_at = study_rebased_at(study)
+
     def _is_voided(arm: str, leg: Mapping[str, Any], sym: str, day: Optional[date]) -> bool:
-        if str(leg.get("close_reason") or "") == VOIDED_CLOSE_REASON:
+        if str(leg.get("close_reason") or "") in VOIDED_CLOSE_REASONS:
             return True  # the voided entry's sell: its closed trade
+        if is_rebase_voided(rebased_at, day, entry_ts=leg.get("source_entry_ts")):
+            return True  # entered under the arms before the study's re-base
         if voided is None:
             # The entry time, so a later same-session re-buy is never voided.
             return is_voided_entry(study.study_id, arm, sym, day, entry_ts=leg.get("source_entry_ts"))
@@ -2756,10 +2801,16 @@ def _load_observed_sessions(store: Any, study: RuleStudy) -> Tuple[Optional[set]
     fn = getattr(store, "observed_sessions", None) if store is not None else None
     if not callable(fn):
         return None, "RuleShadowStore.observed_sessions is not available", False
+    from execution.rule_studies import study_rebased_at, study_starts_at
+
+    rebased = study_rebased_at(study) is not None
     try:
         # strict=True: a DB error must raise (DATA UNAVAILABLE), never come
-        # back as an empty set that reads as "no sessions observed".
-        got = fn(study.study_id, strict=True)
+        # back as an empty set that reads as "no sessions observed". A
+        # re-based study counts only runs at or after its cutoff: a session
+        # observed only by the old arms' cycles is not observed.
+        got = (fn(study.study_id, strict=True, since=study_starts_at(study)) if rebased
+               else fn(study.study_id, strict=True))
     except Exception as exc:  # noqa: BLE001 -- reported; never frozen
         return None, f"observed sessions unreadable: {type(exc).__name__}: {exc}", True
     if got is None:

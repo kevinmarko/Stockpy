@@ -320,6 +320,8 @@ def paper_env(monkeypatch):
     monkeypatch.setattr(settings, "PAPER_TRADING", True, raising=False)
     monkeypatch.setattr(settings, "MODULE_SLEEVE_TOP_K", 2, raising=False)
     monkeypatch.setattr(settings, "MODULE_SLEEVE_CASH", 1000.0, raising=False)
+    # The fake account is calibrated on a $100k paper account (default $1M since 2026-11-25).
+    monkeypatch.setattr(settings, "FMP_PAPER_STARTING_CASH", 100000.0, raising=False)
     monkeypatch.setattr(settings, "MODULE_SLEEVE_MAX_HOLD_DAYS", 10, raising=False)
     monkeypatch.setattr(settings, "MODULE_SLEEVE_MAX_ACCOUNT_FRACTION", 0.40, raising=False)
     monkeypatch.setattr(settings, "FORWARD_TEST_SKIP_REGIME_GATES", True, raising=False)

@@ -26,13 +26,49 @@ def test_s2_is_registered_as_pre_registered():
     assert s2.treatment_arms == ("B", "C")
 
 
-def test_s3_starts_2026_11_24_per_amendment_4():
-    """Amendment 4 (docs/experiments/s3_entry_rules.md) moved S3's start one
-    session earlier, before any leg opened; its 60-session read point and
-    26-week hard stop (2027-05-25) count from here."""
+def test_s3_restarts_at_the_amendment_8_rebase():
+    """Amendment 8 (docs/experiments/s3_entry_rules.md, the no-caps re-base)
+    restarts S3 inside ET session 2026-11-25 at the re-base cutoff; its
+    60-session read point and 26-week hard stop (2026-11-25 + 26 weeks =
+    2027-05-26) count from here."""
+    from datetime import datetime, timedelta, timezone
+
+    from execution.rule_arm_voids import S3_REBASE_CUTOFF_UTC
+
     s3 = rs.get_study("s3_entry_rules")
-    assert s3.start_date == date(2026, 11, 24)
+    assert s3.start_date == date(2026, 11, 25)
+    assert s3.rebased_at == S3_REBASE_CUTOFF_UTC and S3_REBASE_CUTOFF_UTC.tzinfo is not None
+    assert rs.study_starts_at(s3) == S3_REBASE_CUTOFF_UTC
     assert (s3.planned_days, s3.hard_stop_weeks) == (60, 26)
+    assert s3.start_date + timedelta(weeks=26) == date(2027, 5, 26)
+    assert rs.is_on_or_after_start(s3, S3_REBASE_CUTOFF_UTC) is True
+    assert rs.is_on_or_after_start(s3, S3_REBASE_CUTOFF_UTC - timedelta(seconds=1)) is False
+    assert rs.is_on_or_after_start(s3, (S3_REBASE_CUTOFF_UTC - timedelta(seconds=1)).replace(tzinfo=None)) is False
+    assert rs.is_on_or_after_start(s3, None) is None
+    # S2 has no re-base: it starts at midnight ET of its start date.
+    s2 = rs.get_study("s2_atr_stop")
+    assert s2.rebased_at is None
+    assert rs.study_starts_at(s2) == datetime(2026, 11, 24, 5, 0, tzinfo=timezone.utc)
+
+
+def test_a_moved_start_date_ignores_the_rebase_instant():
+    """A fixture that moves S3's start_date keeps the midnight-ET start (the
+    re-base instant is not inside the new session)."""
+    from datetime import datetime, timezone
+
+    moved = replace(rs.get_study("s3_entry_rules"), start_date=date(2026, 11, 2))
+    assert rs.study_rebased_at(moved) is None
+    assert rs.study_starts_at(moved) == datetime(2026, 11, 2, 5, 0, tzinfo=timezone.utc)
+
+
+def test_registry_rejects_a_rebase_outside_the_start_session():
+    from datetime import datetime, timezone
+
+    s3 = rs.get_study("s3_entry_rules")
+    with pytest.raises(ValueError, match="rebased_at"):
+        rs.validate_registry((replace(s3, rebased_at=datetime(2026, 11, 26, 15, 0, tzinfo=timezone.utc)),))
+    with pytest.raises(ValueError, match="rebased_at"):
+        rs.validate_registry((replace(s3, rebased_at=datetime(2026, 11, 25, 19, 0)),))  # naive
 
 
 def test_active_studies_within_cap():
@@ -99,7 +135,7 @@ def _live(**over):
     base = dict(
         PAPER_PIPELINE_ATR_STOP_MULTIPLE=2.5,
         PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=0,  # deployed live control: daily cap off
-        PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR=2,
+        PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR=0,  # sector cap off (amendment 8)
         PAPER_PIPELINE_MAX_RUNUP_20D=0.0,  # run-up cap off
         HMM_BEAR_MIN_SIZE_MULTIPLIER=0.25,
         PAPER_PIPELINE_SKIP_REGIME_GATES=True,
@@ -122,23 +158,30 @@ def test_s3_registered_values():
     assert (s3.min_agreement_entries, s3.max_row_lost_share, s3.benchmark_symbol) == (30, 0.10, "SPY")
     assert not hasattr(s3, "min_divergent_days")
     P = rs.EntryArmProfile
+    # Amendment 8: arm A has no entry caps; each other arm puts back ONE rule.
     assert dict(s3.entry_profiles) == {
-        "A": P(None, 2, None, 0.25, False), "B": P(None, None, None, 0.25, False),
-        "C": P(None, 2, 0.10, 0.25, False), "D": P(None, 2, None, 0.50, False),
-        "E": P(None, 2, None, 1.00, False), "F": P(None, 2, None, 0.25, True),
-        "G": P(3, 2, None, 0.25, False),
+        "A": P(None, None, None, 0.25, False), "B": P(None, 2, None, 0.25, False),
+        "C": P(None, None, 0.10, 0.25, False), "D": P(None, None, None, 0.50, False),
+        "E": P(None, None, None, 1.00, False), "F": P(None, None, None, 0.25, True),
+        "G": P(3, None, None, 0.25, False),
     }
+    a = s3.entry_profiles["A"]
+    for arm in s3.treatment_arms:
+        p = s3.entry_profiles[arm]
+        diffs = [f for f in ("max_new_entries_per_day", "max_positions_per_sector", "max_runup_20d",
+                             "regime_size_floor", "regime_veto") if getattr(p, f) != getattr(a, f)]
+        assert len(diffs) == 1, (arm, diffs)  # one rule per arm: no arm tests two things
 
 
 def test_s3_not_paused_when_live_equals_arm_a():
     assert rs.pause_reason(_s3(), _live()) is None
 
 
-def test_s3_shipped_defaults_pause_the_study():
-    # Arm A is the DEPLOYED live control (runtime flags turned the daily and
-    # run-up caps off on 2026-11-23), not the shipped field defaults (3 / 0.10):
-    # a checkout without those runtime flags pauses S3 instead of pairing legs
-    # against a different control.
+def test_s3_shipped_defaults_match_arm_a_except_the_macro_gate():
+    # Amendment 8: the shipped entry-cap defaults are arm A's (all off), so a
+    # fresh deployment's entry rules equal the control. Only the macro gate's
+    # shipped default (on) differs from the registered baseline (off, as
+    # deployed), so a checkout without that .env setting still pauses S3.
     live = SimpleNamespace(**{
         f: Settings.model_fields[f].default
         for f in (
@@ -150,18 +193,19 @@ def test_s3_shipped_defaults_pause_the_study():
         )
     })
     assert live.ENTRY_DECISION_LOG_ENABLED is True  # ships on
+    assert (live.PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY, live.PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR,
+            live.PAPER_PIPELINE_MAX_RUNUP_20D) == (0, 0, 0.0)  # no caps (operator, 2026-11-25)
     reason = rs.pause_reason(_s3(), live)
     assert reason is not None and reason.startswith(rs.PAUSE_ENTRY_CONTROL_MISMATCH)
-    # The macro gate's shipped default (on) is not the deployed one (off) either.
-    assert rs.pause_reason(_s3(), SimpleNamespace(**{
-        **vars(live), "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY": 0, "PAPER_PIPELINE_MAX_RUNUP_20D": 0.0,
-        "MACRO_REGIME_GATE_ENABLED": False})) is None
+    assert "MACRO_REGIME_GATE_ENABLED" in reason
+    assert rs.pause_reason(_s3(), SimpleNamespace(**{**vars(live), "MACRO_REGIME_GATE_ENABLED": False})) is None
 
 
 @pytest.mark.parametrize("field,value", [
     ("PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", 4),
     ("PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", 3),  # live 3 != arm A's off
     ("PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", 3),
+    ("PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", 2),  # live 2 != arm A's off (that is arm B)
     ("PAPER_PIPELINE_MAX_RUNUP_20D", 0.20),
     ("PAPER_PIPELINE_MAX_RUNUP_20D", 0.10),
     ("HMM_BEAR_MIN_SIZE_MULTIPLIER", 0.5),
@@ -201,7 +245,7 @@ def test_s3_none_in_profile_matches_live_zero_or_none():
 def test_s3_regime_veto_control_needs_gates_not_skipped():
     base = _s3()
     prof = dict(base.entry_profiles)
-    prof["A"] = rs.EntryArmProfile(None, 2, None, 0.25, True)
+    prof["A"] = rs.EntryArmProfile(None, None, None, 0.25, True)
     st = replace(base, entry_profiles=prof)
     # The full veto: the paper-only switch, or the gates not skipped in block mode.
     assert rs.pause_reason(st, _live(PAPER_PIPELINE_REGIME_VETO_ENABLED=True)) is None
@@ -288,7 +332,7 @@ def test_s3_pauses_when_the_entry_decision_log_is_off():
 
     s3 = next(st for st in rs.RULE_STUDIES if st.study_id == "s3_entry_rules")
     live = dict(
-        PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=0, PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR=2,
+        PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=0, PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR=0,
         PAPER_PIPELINE_MAX_RUNUP_20D=0, HMM_BEAR_MIN_SIZE_MULTIPLIER=0.25,
         PAPER_PIPELINE_SKIP_REGIME_GATES=True, HMM_REGIME_GATE_MODE="size_down",
         PAPER_PIPELINE_ATR_STOP_MULTIPLE=2.5, HMM_RISK_OFF_BLOCK_THRESHOLD=0.8, MACRO_REGIME_GATE_ENABLED=False, MAX_POSITION_WEIGHT=1.0,

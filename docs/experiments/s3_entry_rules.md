@@ -1,23 +1,33 @@
 # S3: entry caps and regime levels
 
-Status: registered 2026-11-24, amended four times on 2026-11-24 before the start and once on its first
-session before any leg opened
-(see Amendments). The study starts on ET session 2026-11-24 (amendment 4).
+Status: registered 2026-11-24, amended on 2026-11-24 and 2026-11-25 (see Amendments). **Re-based
+on 2026-11-25 (amendment 8, operator: no caps):** the study restarts inside ET session 2026-11-25 at
+the re-base instant (`RuleStudy.rebased_at`, `execution/rule_arm_voids.py::S3_REBASE_CUTOFF_UTC`)
+with the arms below. Legs, sleeve entries, run markers, capacity rows and live decisions from before
+that instant belong to the earlier arms and are not part of either read.
 Template and rules: [README.md](README.md). Implementation plan:
 `.claude/s3_entry_rule_arms_implementation_plan.md`.
 
 ## Question
 
 Are main_pipeline's entry rules, as deployed, the right ones? Since
-2026-11-23 the live paper control runs with the daily-entry cap and the
-20-day run-up cap off (runtime flags), the per-sector cap at 2, the regime
-size-down floor at 0.25, and the regime vetoes skipped on paper. In
-particular:
+2026-11-25 (amendment 8) the live paper control runs with **no entry caps**:
+the daily-entry cap, the per-sector cap and the 20-day run-up cap are all off,
+the regime size-down floor is 0.25, and the regime vetoes are skipped on
+paper. In particular:
 
-- Would it do better with the one cap still on (the sector cap) removed, or
-  with either cap the operator turned off put back?
+- Would it do better with any one of those caps put back (sector cap 2,
+  run-up cap 0.10, daily cap 3)?
 - What regime handling works best: the 0.25 size-down floor, 0.5, no regime
   sizing, or the block-mode regime vetoes?
+
+**The rule (operator, 2026-11-25).** In every arm, shadow and sleeve, the only
+thing that may stop a buy is the one rule that arm tests. The shared exits
+(signal exits, the 2.5×ATR stop), the global kill switch, the risk-gate
+checks that protect the account itself, and a buy that cannot be priced (a
+stale or unusable quote, including the extended-hours `ext_*` quote reasons
+and the vendor-outage block) apply to every arm alike; no other cap stops an
+entry.
 
 ## Evidence source
 
@@ -43,20 +53,25 @@ registry and 0 in the live setting.
 
 | Arm | Daily cap | Sector cap | Run-up cap | Regime floor | Regime veto | The one difference |
 |-----|-----------|------------|------------|--------------|-------------|--------------------|
-| A | off | 2 | off | 0.25 | no | control, the deployed live rules |
-| B | off | off | off | 0.25 | no | sector cap off |
-| C | off | 2 | 0.10 | 0.25 | no | run-up cap 0.10 back on |
-| D | off | 2 | off | 0.50 | no | regime floor 0.50 |
-| E | off | 2 | off | 1.00 | no | no regime sizing (multiplier 1.0) |
-| F | off | 2 | off | 0.25 | yes | block-mode regime vetoes applied |
-| G | 3 | 2 | off | 0.25 | no | daily cap 3 back on |
+| A | off | off | off | 0.25 | no | control: the live rules, no caps |
+| B | off | 2 | off | 0.25 | no | sector cap 2 back on |
+| C | off | off | 0.10 | 0.25 | no | run-up cap 0.10 back on |
+| D | off | off | off | 0.50 | no | regime floor 0.50 |
+| E | off | off | off | 1.00 | no | no regime sizing (multiplier 1.0) |
+| F | off | off | off | 0.25 | yes | block-mode regime vetoes applied |
+| G | 3 | off | off | 0.25 | no | daily cap 3 back on |
+
+(Arms as of amendment 8. The arms before it, 2026-11-24 to the re-base, had
+arm A = sector cap 2 and every other arm built on that; see Amendments.)
+No arm tests two things at once: each treatment arm differs from A in exactly
+one column (`tests/test_rule_studies.py::test_s3_registered_values`).
 
 Live setting each column maps to (arm A's value, which the live setting must
 equal or the study pauses):
 
-- Daily cap: `PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY` (0 = off; field default 3).
-- Sector cap: `PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR` (2).
-- Run-up cap: `PAPER_PIPELINE_MAX_RUNUP_20D` (0 = off; field default 0.10).
+- Daily cap: `PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY` (0 = off; the field default since 2026-11-25).
+- Sector cap: `PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR` (0 = off; the field default since 2026-11-25).
+- Run-up cap: `PAPER_PIPELINE_MAX_RUNUP_20D` (0 = off; the field default since 2026-11-25).
 - Regime floor: `HMM_BEAR_MIN_SIZE_MULTIPLIER` (0.25), with
   `HMM_REGIME_GATE_MODE` = `size_down`. The arm's multiplier is
   `max(floor, HMM risk-on p)`; arm E uses 1.0.
@@ -68,8 +83,10 @@ equal or the study pauses):
   missing or the regime is RECESSION or CREDIT EVENT), or when the HMM
   risk-off probability is above `HMM_RISK_OFF_BLOCK_THRESHOLD`.
 
-The shipped field defaults (daily cap 3, run-up cap 0.10) are not arm A, so a
-deployment without the 2026-11-23 runtime flags pauses the study.
+The shipped entry-cap defaults are arm A's (all three off, since amendment 8).
+The shipped `MACRO_REGIME_GATE_ENABLED` default (on) is not the registered
+baseline (off, as deployed), so a deployment without that setting pauses the
+study.
 
 **Arms D and E are scalar multiples of arm A.** The caps count entries, not
 weights, so D and E take exactly A's names on every session; only the size
@@ -116,6 +133,14 @@ live rule would not be comparable.
 6. The ledger records each ET session on which the entry study actually ran
    unpaused (`RuleShadowStore.observed_sessions`). Only those sessions are
    **observed**.
+7. **Capped arms against the uncapped control (amendment 8).** Live orders its
+   BUY candidates by Kelly Target only while one of its caps is on, and records
+   a candidate's sector only while an entry rule is on. With the control
+   uncapped, an arm that puts a daily or sector cap back walks the recorded
+   candidates in the order live would use under that cap (Kelly Target
+   descending, then the neutral daily hash, then the symbol), and a candidate
+   with no recorded sector takes its dashboard row's sector (live's own
+   `row_sector`), never UNKNOWN for a known sector.
 
 ## Primary metric
 
@@ -230,7 +255,8 @@ read on the same designs.
 
 ## Minimum n and power
 
-**Read point: 60 observed ET sessions from 2026-11-24, or the hard stop.**
+**Read point: 60 observed ET sessions from the re-base on 2026-11-25
+(amendment 8), or the hard stop.**
 Sessions the study did not observe (paused, daemon down, shadow step failed)
 are reported separately; no leg is entered on them, so they are not in the
 read point and add no legs to the book. The read uses the legs of the first
@@ -273,16 +299,20 @@ What this can and cannot detect:
   consistent edge is detectable. A small edge comes back KEEP, which means
   "not shown", not "no effect". An arm that diverges in bursts or rarely
   (C, and G while the daily cap seldom binds) will likely be NOT_MEASURED.
+  Since amendment 8, B diverges only on sessions where a sector already holds
+  two names, so it is in the same position as C and G.
 - A pre-read replay of the log on stored data may estimate the variance before
   the read. It is never the verdict.
 
 ## One fixed-horizon read
 
 - **Read point:** the first report run after 60 observed ET sessions from
-  2026-11-24. The read then uses the legs of exactly those 60 sessions.
-- **Hard stop:** 26 weeks after the start date, 2027-05-25. If that comes
-  first, read what exists; each arm is still judged against its own
-  divergent-week and smallest-p requirements.
+  the re-base (2026-11-25, amendment 8). The read then uses the legs of exactly
+  those 60 sessions. 2026-11-25 counts as an observed session only if a study
+  run completed after the re-base instant.
+- **Hard stop:** 26 weeks after the start date, 2027-05-26 (amendment 8; was
+  2027-05-25). If that comes first, read what exists; each arm is still judged
+  against its own divergent-week and smallest-p requirements.
 - **Before the read point**, `scripts/rule_study_report.py` prints progress
   only: observed and unobserved sessions, divergent sessions and weeks per
   arm, legs per arm, open/closed/`row_lost` counts, weeks elapsed and arm A's
@@ -470,9 +500,9 @@ registers only the trigger.
 - **Survivorship.** Legs follow live decisions, so entries are not
   survivorship-biased, but names that leave the universe become `row_lost` and
   are counted and shown.
-- **Pre-study holdings.** Holdings that existed before 2026-11-24 seed every
-  arm's sector counts, which can make early sessions look more constrained
-  than a steady state would.
+- **Pre-study holdings.** Holdings that existed before the re-base (2026-11-25)
+  seed the sector counts of the one arm with a sector cap (B), which can make
+  its early sessions look more constrained than a steady state would.
 - **Regime mix.** One regime may dominate the 60 sessions, so a regime level
   that wins here may not win in another regime. D's and E's results are
   conditional on how often p was low.
@@ -483,7 +513,8 @@ This is **not** a change to the pre-registered test. The arms, the metric, the
 sample, the decision rule and the verdicts above are unchanged. Stage 2 adds a
 second view of the same arms with real paper fills, read separately.
 
-The arms that change an entry rule (A, B, C, F, G) also trade as paper sleeves
+The arms that change an entry rule (A, B, C, F, G; amendment 8: B sector cap 2, C run-up cap,
+F regime veto, G daily cap) also trade as paper sleeves
 in the FMP paper account (`rulearm/s3_entry_rules/<arm>`, `experiment_arm`
 `s3_entry_rules:<arm>`; `execution/rule_arm_sleeves.py`). They use the same
 entry candidates, the same planner and the same exits (signal exits, 2.5×ATR
@@ -503,7 +534,7 @@ stop) as the shadow legs.
   entry the study represents is never counted again in another arm: that arm
   holds its own copy or refused it under its own rule. Unknown inputs (the
   shadow ledger or sleeve A unreadable) open nothing in a capped arm.
-- **Sizing.** qty = 0.25 × arm weight × $5,000 / live quote, the same base in
+- **Sizing.** qty = 0.25 × arm weight × `RULE_ARM_SLEEVE_CASH` ($50,000 since amendment 8; $5,000 before) / live quote, the same base in
   every sleeve; a sleeve's own equity caps its gross. Buys keep 10% of account
   cash for main_pipeline, and all sleeves stay within 30% of equity.
 - **Capacity and coverage.** Every cycle that evaluated a sleeve's entries logs
@@ -516,7 +547,7 @@ stop) as the shadow legs.
 - **The sleeve read** (`execution/rule_study_read.py::build_sleeve_read`) uses
   the shadow's method on the sleeve's real fills: the same read sessions, the
   same calendar-time beta-adjusted book (book weight = entry notional /
-  $5,000; open positions pay their entry fees and the model's exit cost at the
+  `RULE_ARM_SLEEVE_CASH`; open positions pay their entry fees and the model's exit cost at the
   entry's market cap, and one whose entry fees are unknown gets the model's
   entry + exit estimate, counted as `legs_entry_fees_estimated`; the beta prior is the shadow legs', so shared legs get
   the shadow's beta). Once the shadow read is frozen the sleeve book is pinned
@@ -550,8 +581,9 @@ stop) as the shadow legs.
   notional, and at least 2 legs) were lost with no realized P&L the add-back
   could use (open legs with no usable close, legs without data), or the arm
   did not run (D, E).
-  Entries voided by a registered rule (`execution/rule_arm_voids.py`) are not
-  sleeve-read legs at all.
+  Entries voided by a registered rule (`execution/rule_arm_voids.py`: the
+  listed amendment-6 entries, and every entry before the amendment-8 re-base)
+  are not sleeve-read legs at all.
 - **It is frozen on its own**, in `OUTPUT_DIR/rule_studies/s3_entry_rules_sleeve_read.json`,
   once the shadow read is frozen and nothing is pending, write-once (a
   concurrent run loads the first file). It never changes a shadow verdict and
@@ -641,6 +673,10 @@ automatically (plan `.claude/rule_study_promotion_implementation_plan.md`).
   (above). It waits until that read is frozen, and it is refused only when the
   arm's `sleeve_contradicts` is True. None (D, E, capacity-bound, too little
   evidence) is not a veto.
+- **What each arm writes (amendment 8).** B writes
+  `PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR=2`, C `PAPER_PIPELINE_MAX_RUNUP_20D=0.10`,
+  G `PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=3`: each puts one cap back on
+  main_pipeline's paper entries.
 - **Regime arms are paper-only.** D and E write
   `PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER` (0.50 / 1.00), which re-sizes only
   main_pipeline's paper BUYs by the same rescale the arms used (then scaled
@@ -816,3 +852,56 @@ Dated and append-only.
   sleeves trade the same sessions. No read point, arm, metric or threshold
   changes; the session of each entry is recorded (`entry_decisions.session`,
   the entry snapshot), so the read can split pre/post/regular.
+- **2026-11-25, amendment 8: the no-caps re-base (operator).** The operator's
+  decision: "No caps on anything for these things. The caps are stupid. It's
+  giving us less information and data." Live paper turns the sector cap off
+  (the daily and run-up caps were already off), and S3 is re-based so that
+  arm A, the control, is the live rules with **no entry caps**, and every other
+  arm tests putting ONE thing back (the table under Arms):
+  - **The rule.** In every arm, shadow and sleeve, the only thing that may stop
+    a buy is the one rule that arm tests, plus the shared exits, the kill
+    switch and the risk-gate checks that protect the account itself. No arm
+    tests two things at once, so no arm was split; the 7 arms stay.
+  - **The start.** S3 restarts at the re-base instant inside ET session
+    2026-11-25 (`RuleStudy.rebased_at` = `S3_REBASE_CUTOFF_UTC`, set to the
+    deploy time). The read point is 60 observed sessions from then and the hard
+    stop 26 weeks after 2026-11-25, 2027-05-26. A session counts as observed
+    only through a study run at or after the instant.
+  - **Old legs and positions.** Everything from 2026-11-24 up to the instant
+    ran under the old arm definitions (arm A had a sector cap of 2). Every S3
+    paper-sleeve entry made before the instant, in any arm, is voided by an
+    outcome-blind rule written before any of those outcomes was read: it is
+    sold in full at the next cycle whatever its P&L (close reason
+    `voided_rebase`) and is never a sleeve-read leg. The old shadow legs keep
+    running to their exits but are no arm's state (holdings, daily count,
+    cooldown) and never enter the shadow read; live entry decisions, run
+    markers and capacity rows from before the instant are left out the same
+    way. main_pipeline positions entered before the instant are pre-study
+    holdings (they seed arm B's sector counts).
+  - **Defaults.** The shipped defaults of the three caps are now 0 (off), so a
+    fresh deployment's entry rules equal arm A.
+  - **Sleeve size.** The paper account was topped up to about $1M, so
+    `RULE_ARM_SLEEVE_CASH` goes from $5,000 to $50,000 (10×, like the other
+    sleeves). No sleeve skipped a buy for capacity on 2026-11-24/25 (capacity
+    log: zero skips), and the sleeves' share of the account is unchanged. The
+    sleeve read restarts with the re-base, so it never mixes the two sizes.
+  - **Capped arms against the uncapped control.** With live uncapped, the
+    recorded candidates are in live's dashboard order, not the Kelly order live
+    uses under a cap, so a capped arm (B, G) now walks them in live's capped
+    order (Mechanism, item 7). A candidate recorded with no sector (live records
+    it only while some entry rule is on; with the ATR stop on, as deployed, it
+    does) takes its dashboard row's sector, so B never counts a known sector as
+    UNKNOWN.
+  - **Extended-hours sessions.** The extended-hours amendment above applies
+    unchanged to the re-based arms: every arm is evaluated in pre, regular and
+    post sessions with live's quotes. The re-base instant is an instant, not a
+    session boundary: whichever paper session it falls in, entries, legs, run
+    markers and decisions before it are the old arms', after it the new
+    arms'. An ET date counts as an observed session once any study run (pre,
+    regular or post) completes at or after the instant. A voided entry is sold
+    in whatever session the next cycle runs: in pre/post as a LIMIT at a fresh
+    bid (the extended-hours exit rule; no usable bid holds it and retries), in
+    regular hours at the regular exit price.
+  - The S3 shadow read and the sleeve read restart from the instant. The metric,
+    the decision rule, the thresholds and Stage 3 are unchanged; B, C and G
+    adopt by writing their cap value (2, 0.10, 3).
