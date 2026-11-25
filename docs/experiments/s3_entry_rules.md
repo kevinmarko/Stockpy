@@ -577,16 +577,19 @@ stop) as the shadow legs.
   entry the study represents is never counted again in another arm: that arm
   holds its own copy or refused it under its own rule. Unknown inputs (the
   shadow ledger or sleeve A unreadable) open nothing in a capped arm.
-- **Sizing.** qty = 0.25 × arm weight × `RULE_ARM_SLEEVE_CASH` ($50,000 since amendment 8; $5,000 before) / live quote, the same base in
+- **Sizing.** qty = 0.25 × arm weight × `RULE_ARM_SLEEVE_CASH` ($45,000 since amendment 8; $5,000 before; $50,000 for part of 2026-11-25) / live quote, the same base in
   every sleeve; a sleeve's own equity caps its gross. Buys keep 10% of account
   cash for main_pipeline, and all sleeves stay within 30% of equity.
-  With H there are six sleeves: 6 × $50,000 = $300,000, exactly
-  `RULE_ARM_MAX_ACCOUNT_FRACTION` (0.30) of a $1,000,000 account. The backstop
-  therefore binds once the sleeves are near full while account equity is below
-  $1M (about $994.6k at cost on 2026-11-25), or the sleeves are up in
-  aggregate; buys it stops are counted `gross_cap` capacity skips (never
-  hidden, and part of the sleeve read's capacity check). The fraction was not
-  raised.
+  With H there are six sleeves: 6 × $45,000 = $270,000, about 10% under
+  `RULE_ARM_MAX_ACCOUNT_FRACTION` (0.30) of the account (about $298.4k at the
+  ~$994.6k book of 2026-11-25). At $50,000 the six sleeves ($300k) had no
+  headroom, so `gross_cap` skips would have hit the arms unevenly; the default
+  was lowered (`RULE_ARM_SLEEVE_CASH` 50,000 → 45,000, a default change). The
+  backstop still binds if the sleeves gain about 10% in aggregate; buys it
+  stops are counted `gross_cap` capacity skips (never hidden, and part of the
+  sleeve read's capacity check). The fraction was not raised. Each sleeve buy
+  records the cash it was sized on, so the read weights legs entered at $50,000
+  or $45,000 by their own base.
 - **Capacity and coverage.** Every cycle that evaluated a sleeve's entries logs
   a `cycle_ran` row (with the entries the planner wanted) and any entries
   skipped for cash, the reserve or the gross cap

@@ -403,7 +403,7 @@ class Settings(BaseSettings):
         ),
     )
     RULE_ARM_SLEEVE_CASH: float = Field(
-        default=50000.0,
+        default=45000.0,
         gt=0.0,
         description=(
             "Notional each rule-arm sleeve starts with. Sleeve equity is this plus its "
@@ -411,9 +411,12 @@ class Settings(BaseSettings):
             "sleeve's gross (each sleeve is its own budget). An entry buys "
             "RULE_ARM_SLEEVE_WEIGHT_SCALE x the arm's sizing weight x this fixed "
             "notional at the live quote, so the same decision is the same size in "
-            "every sleeve. Default $50,000 since 2026-11-25 (10x, with the paper "
-            "account at about $1M; S3 amendment 8 restarted the sleeve read, so no "
-            "read mixes the two sizes)."
+            "every sleeve. Default $45,000 (was $5,000, then $50,000 for a day on "
+            "2026-11-25): six S3 run sleeves (A, B, C, F, G, H) x $45k = $270k fit "
+            "under the RULE_ARM_MAX_ACCOUNT_FRACTION cap (0.30 x about $994.6k = "
+            "$298.4k) with about 10% headroom, so gross_cap skips cannot hit the "
+            "arms unevenly. Each buy records the cash it was sized on, so the read "
+            "weights past legs by their own base."
         ),
     )
     RULE_ARM_SLEEVE_WEIGHT_SCALE: float = Field(
@@ -437,8 +440,8 @@ class Settings(BaseSettings):
         description=(
             "Backstop ceiling on all rule-arm sleeves' combined gross position value as "
             "a fraction of paper account equity (each sleeve is already limited to its "
-            "own equity, so with five run sleeves of RULE_ARM_SLEEVE_CASH, $250k of a "
-            "$1M account, it binds only after the sleeves gain about 20%). An entry "
+            "own equity, so with six run sleeves of RULE_ARM_SLEEVE_CASH, $270k of a "
+            "~$1M account, it binds only after the sleeves gain about 10%). An entry "
             "that would pass it is skipped and counted as a capacity "
             "skip. main_pipeline trades earlier in each cycle, so it gets the "
             "account's cash first, and sleeve buys never take account cash below a "

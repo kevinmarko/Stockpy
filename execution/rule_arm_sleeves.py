@@ -1374,7 +1374,7 @@ async def run_rule_arm_sleeves(
         from execution.rule_studies import get_study, pause_reason
 
         active = entry_studies(studies)
-        sleeve_cash = float(getattr(settings, "RULE_ARM_SLEEVE_CASH", 50000.0))
+        sleeve_cash = float(getattr(settings, "RULE_ARM_SLEEVE_CASH", 45000.0))
         # Read at call time; no fallback value: a missing or unusable scale
         # opens nothing (weight_scale_unmeasured), never a guessed size.
         scale = _positive_finite(getattr(settings, "RULE_ARM_SLEEVE_WEIGHT_SCALE", None))

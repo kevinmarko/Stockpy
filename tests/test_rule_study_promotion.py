@@ -1250,6 +1250,20 @@ class TestCli:
         assert by[S2]["status"] == "would_apply" and by[S3]["reason"] == "no_recommended_arm"  # freeze_s2 froze S3 as KEEP
         assert store_flags() == {} and rows() == []
 
+    def test_manual_adoption_is_reported_not_an_error_or_adoption(self, capsys, alerts):
+        # Arm H's ADOPT is report-only: the CLI prints it, exits 0 (never a
+        # BAD status), and writes no setting, audit row or alert.
+        assert rsp.S_MANUAL not in rsp.BAD_STATUSES
+        freeze(S3, "H")
+        freeze_sleeve(S3, "H", False)
+        assert self._main(["--json"]) == 0
+        out = json.loads(capsys.readouterr().out)
+        by = {r["study_id"]: r for r in out["results"]}
+        assert out["ok"] is True and by[S3]["status"] == rsp.S_MANUAL and by[S3]["arm"] == "H"
+        assert store_flags() == {} and rows() == [] and alerts == []
+        assert self._main([]) == 0
+        assert "manual_adoption" in capsys.readouterr().out
+
     def test_default_run_status_and_rollback(self, capsys):
         freeze_s2("B")
         assert self._main([]) == 0

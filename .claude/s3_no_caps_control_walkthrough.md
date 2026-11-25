@@ -99,7 +99,7 @@ one that matters.
 | `FMP_PAPER_STARTING_CASH` | 100,000 | 1,000,000 |
 | `FORWARD_TEST_SLEEVE_CASH` | 2,000 | 20,000 |
 | `MODULE_SLEEVE_CASH` | 1,500 | 15,000 |
-| `RULE_ARM_SLEEVE_CASH` | 5,000 | 50,000 |
+| `RULE_ARM_SLEEVE_CASH` | 5,000 | 45,000 (first 50,000; lowered with arm H, see Sleeve and capital) |
 | `RULE_ARM_MAX_ACCOUNT_FRACTION` | 0.30 | 0.30 (unchanged) |
 
 0 means off for all three caps (`paper_entry_rules`: `max_new_entries_per_day > 0`,
@@ -151,15 +151,16 @@ with amendment 8, before the re-base instant.
   run-up cap), so shadow and sleeve are the same code; an unusable verdict is H's own
   `earnings_verdict_unavailable`. Live orders are unchanged (tested).
 - **Sleeve and capital (step 3).** H gets a sleeve (`sizing_only_arms` excludes only floor-only arms):
-  six sleeves × $50,000 = $300,000 = `RULE_ARM_MAX_ACCOUNT_FRACTION` 0.30 × $1,000,000, exactly. It does
-  **not** fit cleanly: the 2026-11-25 book read above (cash $968,710 + about $25.9k of positions at
-  cost) is about $994.6k, so the cap is about $298.4k, about $1.6k short of six fully deployed sleeves.
-  Sleeves are far from full today (rule-arm gross $35), so nothing binds now; but if all six fill, or
-  the account is below $1M, or the sleeves gain in aggregate, the backstop binds and buys are counted
-  as `gross_cap` capacity skips (visible in `capacity_skips.jsonl` and the sleeve read's capacity
-  check). Not raised: that is the operator's call (lower `RULE_ARM_SLEEVE_CASH` to about $49k, or
-  raise the fraction). Account-wide worst case by sleeve cash:
-  forward $300k + module $285k + rule-arm $300k = $885k, leaving about $115k (11.5%) against the 10%
+  six sleeves × $50,000 = $300,000 would equal `RULE_ARM_MAX_ACCOUNT_FRACTION` 0.30 × $1,000,000 with
+  no headroom, and the 2026-11-25 book read above (cash $968,710 + about $25.9k of positions at cost)
+  is about $994.6k, so the cap is about $298.4k: six fully deployed sleeves would hit `gross_cap`
+  skips unevenly. **Default change: `RULE_ARM_SLEEVE_CASH` 50,000 → 45,000** so six sleeves fit
+  under the 0.30 cap with headroom (6 × $45k = $270k, ~10% under). Mid-study safe: each sleeve buy
+  records `key_indicators_json["sleeve_cash"]` and `execution/rule_study_read.py` weights each leg
+  by its own recorded base (the current setting only for a leg without one), so already-entered
+  $50k-based legs are not rescaled. The fraction was not raised.
+  Account-wide worst case by sleeve cash:
+  forward $300k + module $285k + rule-arm $270k = $855k, leaving about $145k (14.5%) against the 10%
   main_pipeline cash reserve (was $165k with five rule-arm sleeves).
 - **Adoption (step 4).** `PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS` is not one of the six auto-adoption
   keys and was not added. `derive_change(S3, "H")` returns `manual_adoption_only: ...`; the decision
