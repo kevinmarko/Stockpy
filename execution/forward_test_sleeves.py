@@ -613,7 +613,7 @@ async def run_forward_tests(
         if broker is None:
             from execution.fmp_paper_broker import FMPPaperBroker
 
-            broker = FMPPaperBroker(quote_book=quote_book) if ext is not None else FMPPaperBroker()
+            broker = FMPPaperBroker(quote_book=quote_book)
         price = float("nan")
         buy_px = sell_px = float("nan")
         if ext is not None:

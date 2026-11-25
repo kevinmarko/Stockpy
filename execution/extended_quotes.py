@@ -49,7 +49,19 @@ Book reasons:
 * ``ext_bad_quote``: non-finite / non-positive / crossed prices, a negative or
   non-finite displayed size, a malformed payload, or a timestamp more than
   60 s in the future.
-* ``ext_spread_too_wide``: spread over the mid above ``PAPER_EXT_MAX_SPREAD_BPS``.
+* ``ext_spread_too_wide``: spread over the mid above ``PAPER_EXT_MAX_SPREAD_BPS``
+  (an exit, ``exit=True`` on :meth:`~ExtendedQuoteBook.get` /
+  :meth:`~ExtendedQuoteBook.peek`: above ``PAPER_EXT_EXIT_MAX_SPREAD_BPS``,
+  never below the entry cap). An exit still fills at the real bid; only the
+  widest spread it may cross differs. The age limit is the same for both.
+
+Stop check (detection only): :meth:`~ExtendedQuoteBook.peek_stop_check` reads
+the memo under looser rules (``PAPER_EXT_STOP_CHECK_MAX_AGE_SECONDS``,
+``PAPER_EXT_STOP_CHECK_MAX_SPREAD_BPS``; never tighter than the fill rules,
+and still floored at the session start) so an ATR stop on a thin name whose
+quote stands unchanged for half an hour can be judged as triggered. Its bid
+never prices a fill: a triggered stop is sent only with a fill-usable bid
+from :func:`fresh_exit_limit`, else it is not sent and re-checked next cycle.
 * ``ext_prefetch_deadline``: :meth:`~ExtendedQuoteBook.prefetch` ran out of
   time before reaching the symbol, or timed out waiting for another caller's
   in-flight fetch of it (not memoized; a later ``get`` fetches it).
@@ -308,6 +320,23 @@ class _Entry:
 _LOCK_TIMEOUT = object()  # sentinel: prefetch gave up waiting for a symbol lock
 
 
+def _setting_or(value: Any) -> Optional[float]:
+    """A setting's value as a float, None when absent or unreadable."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _at_least(value: Any, floor: float) -> float:
+    """``max(value, floor)`` for a finite positive ``value``; else ``floor``
+    (an unreadable looser cap degrades to the tighter one: fail closed)."""
+    v = _finite(value)
+    if v is None or v <= 0:
+        return float(floor)
+    return max(v, float(floor))
+
+
 def _is_fmp_skip(exc: BaseException) -> bool:
     """True for ``data.fmp_client.FMPRequestSkipped`` (zero-network skip)."""
     try:
@@ -338,16 +367,31 @@ class ExtendedQuoteBook:
         max_refetches: int = 1,
         monotonic: Optional[Callable[[], float]] = None,
         cycle_budget_seconds: Optional[float] = None,
+        max_exit_spread_bps: Optional[float] = None,
+        stop_check_max_age_seconds: Optional[float] = None,
+        stop_check_max_spread_bps: Optional[float] = None,
     ) -> None:
-        if max_age_seconds is None or max_spread_bps is None:
+        if None in (max_age_seconds, max_spread_bps, max_exit_spread_bps,
+                    stop_check_max_age_seconds, stop_check_max_spread_bps):
             from settings import settings
 
             if max_age_seconds is None:
                 max_age_seconds = float(settings.PAPER_EXT_MAX_QUOTE_AGE_SECONDS)
             if max_spread_bps is None:
                 max_spread_bps = float(settings.PAPER_EXT_MAX_SPREAD_BPS)
+            if max_exit_spread_bps is None:
+                max_exit_spread_bps = _setting_or(getattr(settings, "PAPER_EXT_EXIT_MAX_SPREAD_BPS", None))
+            if stop_check_max_age_seconds is None:
+                stop_check_max_age_seconds = _setting_or(getattr(settings, "PAPER_EXT_STOP_CHECK_MAX_AGE_SECONDS", None))
+            if stop_check_max_spread_bps is None:
+                stop_check_max_spread_bps = _setting_or(getattr(settings, "PAPER_EXT_STOP_CHECK_MAX_SPREAD_BPS", None))
         self._max_age = _positive_finite("max_age_seconds", max_age_seconds)
         self._max_spread = float(max_spread_bps)
+        # Looser caps are never tighter than the entry/fill caps; an unreadable
+        # one (None / NaN / <= 0) falls back to the tighter cap (fail closed).
+        self._max_exit_spread = _at_least(max_exit_spread_bps, self._max_spread)
+        self._stop_check_age = _at_least(stop_check_max_age_seconds, self._max_age)
+        self._stop_check_spread = _at_least(stop_check_max_spread_bps, self._max_exit_spread)
         if isinstance(max_fetch_attempts, bool) or not isinstance(max_fetch_attempts, int) or max_fetch_attempts < 1:
             raise ValueError(f"max_fetch_attempts must be an int >= 1 (got {max_fetch_attempts!r})")
         if isinstance(max_refetches, bool) or not isinstance(max_refetches, int) or max_refetches < 0:
@@ -374,6 +418,7 @@ class ExtendedQuoteBook:
         self._last_try_at: Dict[str, datetime] = {}  # book clock, any fetch outcome
         self._last_failure: Dict[str, str] = {}  # un-memoized symbols: why the last fetch failed
         self._deadline_skipped: set = set()
+        self._forced: set = set()  # symbols given their one forced refresh
         self._symbol_locks: Dict[str, threading.Lock] = {}
         self._fetches = 0
         self._reasons: Dict[str, int] = {}
@@ -402,6 +447,7 @@ class ExtendedQuoteBook:
         not_before: Optional[datetime],
         now_utc: Optional[datetime] = None,
         check_age: bool = True,
+        max_spread_bps: Optional[float] = None,
     ) -> Tuple[Optional[ExtQuote], Optional[str]]:
         if entry.quote is None:
             return None, entry.reason
@@ -409,7 +455,7 @@ class ExtendedQuoteBook:
             entry.quote,
             now_utc=self._clock() if now_utc is None else now_utc,
             max_age_seconds=self._max_age,
-            max_spread_bps=self._max_spread,
+            max_spread_bps=self._max_spread if max_spread_bps is None else max_spread_bps,
             not_before=not_before,
             check_age=check_age,
         )
@@ -424,7 +470,10 @@ class ExtendedQuoteBook:
         verdict = self._evaluate(entry, not_before, now)
         if verdict[0] is not None or verdict[1] != EXT_STALE_QUOTE or not entry.usable_at_fetch:
             return verdict, False
-        return verdict, self._evaluate(entry, not_before, now, check_age=False)[0] is not None
+        # The exit cap: a quote an exit may use is refreshed when it ages out
+        # too (an entry then re-judges the refreshed quote with its own cap).
+        return verdict, self._evaluate(entry, not_before, now, check_age=False,
+                                       max_spread_bps=self._max_exit_spread)[0] is not None
 
     def _record(self, reason: Optional[str]) -> None:
         # caller holds self._lock
@@ -455,8 +504,14 @@ class ExtendedQuoteBook:
         age_at_fetch = None
         if quote is not None:
             age_at_fetch = (_as_utc(now) - quote.ts).total_seconds()
-        entry = _Entry(quote, reason, usable_at_fetch=verdict[0] is not None,
-                       age_at_fetch=age_at_fetch)
+        # "Usable at fetch" (may it be refreshed once it ages out?) is judged
+        # with the exit cap: a quote only an exit may use ages out too.
+        usable = verdict[0] is not None or (
+            verdict[1] == EXT_SPREAD_TOO_WIDE
+            and self._evaluate(_Entry(quote, reason), not_before, now,
+                               max_spread_bps=self._max_exit_spread)[0] is not None
+        )
+        entry = _Entry(quote, reason, usable_at_fetch=usable, age_at_fetch=age_at_fetch)
         with self._lock:
             self._memo[key] = entry
             self._deadline_skipped.discard(key)
@@ -490,17 +545,30 @@ class ExtendedQuoteBook:
             return False
         return True
 
+    def _take_force(self, key: str) -> bool:
+        """Claim ``key``'s one forced refresh in this book (False if used)."""
+        with self._lock:
+            if key in self._forced:
+                return False
+            self._forced.add(key)
+            return True
+
     def _get_locked(
         self, key: str, not_before: Optional[datetime], bounded: bool = False,
+        force: bool = False,
     ) -> Tuple[Optional[ExtQuote], Optional[str]]:
-        """The fetch / refetch path. Caller holds the symbol lock."""
+        """The fetch / refetch path. Caller holds the symbol lock. ``force``:
+        an unusable memoized quote gets ONE refresh per symbol per book even
+        where the refetch rules would refuse it (a stop judged on its
+        stop-check bid: the vendor's current print, read right now)."""
         with self._lock:
             entry = self._memo.get(key)
             attempts = self._attempts.get(key, 0)
         if entry is not None:
             # Another caller may have fetched or refreshed it meanwhile.
             verdict, aged_out = self._evaluate_for_refetch(entry, not_before)
-            if not aged_out or not self._refetch_ok(key, entry, bounded):
+            forced = force and verdict[0] is None and self._take_force(key)
+            if not forced and (not aged_out or not self._refetch_ok(key, entry, bounded)):
                 return verdict
             payload, failure = self._call_fetch(key)
             # Counted once the refetch is done (the symbol lock is held
@@ -510,7 +578,7 @@ class ExtendedQuoteBook:
             if failure != EXT_FMP_UNAVAILABLE:
                 with self._lock:
                     self._refetches[key] = self._refetches.get(key, 0) + 1
-                    if not bounded:
+                    if not bounded and not forced:
                         self._cap_refetches[key] = self._cap_refetches.get(key, 0) + 1
                     self._last_try_at[key] = self._clock()
             if failure is not None:
@@ -535,14 +603,18 @@ class ExtendedQuoteBook:
 
     def _quick_verdict(
         self, key: str, not_before: Optional[datetime], bounded: bool,
+        force: bool = False,
     ) -> Optional[Tuple[Optional[ExtQuote], Optional[str]]]:
         """The verdict when no network call is needed (a memoized quote that
         is fresh, or aged out with no refetch allowed), else None."""
         with self._lock:
             entry = self._memo.get(key)
+            force_left = force and key not in self._forced
         if entry is None:
             return None
         verdict, aged_out = self._evaluate_for_refetch(entry, not_before)
+        if force_left and verdict[0] is None and entry.quote is not None:
+            return None
         if not aged_out or not self._refetch_ok(key, entry, bounded):
             return verdict
         return None
@@ -553,12 +625,13 @@ class ExtendedQuoteBook:
         not_before: Optional[datetime],
         lock_timeout: Optional[float] = None,
         bounded: bool = False,
+        force: bool = False,
     ) -> Any:
         """:meth:`get` for a normalized ``key``; with ``lock_timeout`` it waits
         at most that long for the symbol lock and returns ``_LOCK_TIMEOUT``
         when it could not get it. ``bounded`` marks a deadline-bounded prefetch
         (its refetches do not count against ``max_refetches``)."""
-        quick = self._quick_verdict(key, not_before, bounded)
+        quick = self._quick_verdict(key, not_before, bounded, force)
         if quick is not None:
             return quick
         lock = self._symbol_lock(key)
@@ -567,13 +640,72 @@ class ExtendedQuoteBook:
         elif not lock.acquire(timeout=max(0.0, float(lock_timeout))):
             return _LOCK_TIMEOUT
         try:
-            return self._get_locked(key, not_before, bounded)
+            return self._get_locked(key, not_before, bounded, force)
         finally:
             lock.release()
 
+    def _exit_widen(
+        self, key: str, verdict: Tuple[Optional[ExtQuote], Optional[str]],
+        not_before: Optional[datetime],
+    ) -> Tuple[Optional[ExtQuote], Optional[str]]:
+        """An exit's verdict: the entry verdict, except that a quote rejected
+        ONLY for its spread is re-judged (memo only, same clock rules) against
+        the wider exit cap."""
+        if verdict[0] is not None or verdict[1] != EXT_SPREAD_TOO_WIDE:
+            return verdict
+        if self._max_exit_spread <= self._max_spread:
+            return verdict
+        with self._lock:
+            entry = self._memo.get(key)
+        if entry is None or entry.quote is None:
+            return verdict
+        return _verdict(
+            entry.quote, now_utc=self._clock(), max_age_seconds=self._max_age,
+            max_spread_bps=self._max_exit_spread, not_before=not_before,
+        )
+
+    def peek_stop_check(
+        self, symbol: str, *, not_before: Optional[datetime] = None
+    ) -> Tuple[Optional[ExtQuote], Optional[str]]:
+        """Memo only, DETECTION only: the memoized quote judged under the
+        stop-check caps (``PAPER_EXT_STOP_CHECK_MAX_AGE_SECONDS`` /
+        ``PAPER_EXT_STOP_CHECK_MAX_SPREAD_BPS``, never tighter than the fill
+        caps; ``not_before`` still applies). Its bid may decide that an ATR
+        stop has triggered; it never prices a fill. Never fetches."""
+        key = self._key(symbol)
+        if not key:
+            return None, EXT_NO_QUOTE
+        with self._lock:
+            entry = self._memo.get(key)
+        if entry is None:
+            return self.peek(key, not_before=not_before)
+        if entry.quote is None:
+            return None, entry.reason
+        return _verdict(
+            entry.quote, now_utc=self._clock(), max_age_seconds=self._stop_check_age,
+            max_spread_bps=self._stop_check_spread, not_before=not_before,
+        )
+
     def get(
         self, symbol: str, *, not_before: Optional[datetime] = None,
-        wait_seconds: Optional[float] = None,
+        wait_seconds: Optional[float] = None, exit: bool = False,
+        force_refresh: bool = False,
+    ) -> Tuple[Optional[ExtQuote], Optional[str]]:
+        """See :meth:`_get_entry`; ``exit=True`` (an order that reduces a
+        held position) re-judges a quote rejected only for its spread against
+        ``PAPER_EXT_EXIT_MAX_SPREAD_BPS`` (memo only, no extra fetch).
+        ``force_refresh=True``: a memoized quote that is unusable gets one
+        refresh per symbol per book even where the refetch rules refuse it
+        (for a stop judged on its stop-check bid)."""
+        verdict = self._get_entry(symbol, not_before=not_before, wait_seconds=wait_seconds,
+                                  force=force_refresh)
+        if not exit:
+            return verdict
+        return self._exit_widen(self._key(symbol), verdict, not_before)
+
+    def _get_entry(
+        self, symbol: str, *, not_before: Optional[datetime] = None,
+        wait_seconds: Optional[float] = None, force: bool = False,
     ) -> Tuple[Optional[ExtQuote], Optional[str]]:
         """``(quote, None)`` when usable now, else ``(None, reason)``. Fetches
         a symbol not yet memoized (at most ``max_fetch_attempts`` failed tries;
@@ -589,17 +721,17 @@ class ExtendedQuoteBook:
         if not key:
             return None, EXT_NO_QUOTE
         if wait_seconds is None:
-            return self._get(key, not_before)
+            return self._get(key, not_before, force=force)
         wait = _finite(wait_seconds)
         wait = 0.0 if wait is None or wait < 0 else wait
-        quick = self._quick_verdict(key, not_before, False)
+        quick = self._quick_verdict(key, not_before, False, force)
         if quick is not None:
             return quick
         box: Dict[str, Any] = {}
 
         def _run() -> None:
             try:
-                box["result"] = self._get(key, not_before)
+                box["result"] = self._get(key, not_before, force=force)
             except BaseException as exc:  # noqa: BLE001 - re-raised to the caller
                 box["error"] = exc
 
@@ -614,6 +746,15 @@ class ExtendedQuoteBook:
         return box["result"]
 
     def peek(
+        self, symbol: str, *, not_before: Optional[datetime] = None, exit: bool = False,
+    ) -> Tuple[Optional[ExtQuote], Optional[str]]:
+        """Memo-only :meth:`get` (``exit`` as there)."""
+        verdict = self._peek_entry(symbol, not_before=not_before)
+        if not exit:
+            return verdict
+        return self._exit_widen(self._key(symbol), verdict, not_before)
+
+    def _peek_entry(
         self, symbol: str, *, not_before: Optional[datetime] = None
     ) -> Tuple[Optional[ExtQuote], Optional[str]]:
         """Like :meth:`get` but memo-only: never fetches or refetches. A symbol
@@ -837,9 +978,29 @@ FRESH_EXIT_WAIT_SECONDS = 20.0
 FILL_QUOTE_WAIT_SECONDS = 30.0
 
 
+def call_with_exit(fn: Callable[..., Any], symbol: str, **kwargs: Any) -> Any:
+    """``fn(symbol, exit=True, **kwargs)``, or without ``exit`` for a quote
+    source that does not take it (a test double, the shadow's main-quote view):
+    such a source keeps its own single verdict."""
+    if _takes_exit(fn):
+        return fn(symbol, exit=True, **kwargs)
+    return fn(symbol, **kwargs)
+
+
+def _takes_exit(fn: Callable[..., Any], name: str = "exit") -> bool:
+    """Whether ``fn`` accepts the keyword ``name`` (or ``**kwargs``)."""
+    import inspect
+
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == name or p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+
+
 def fresh_exit_limit(
     book: Any, symbol: str, *, not_before: Optional[datetime], side: str = "SELL",
-    wait_seconds: Optional[float] = FRESH_EXIT_WAIT_SECONDS,
+    wait_seconds: Optional[float] = FRESH_EXIT_WAIT_SECONDS, force_refresh: bool = False,
 ) -> Tuple[Optional[float], Optional[float], Optional[str]]:
     """``(limit, touch, reason)`` for a risk-reducing extended-hours order,
     from a FRESH ``book.get`` taken right before submission (refetches a
@@ -849,11 +1010,19 @@ def fresh_exit_limit(
     the exit falls back to the book's memoized quote when that is still within
     the age limit (``book.peek``), else returns the book's reason: no usable
     quote -> ``(None, None, reason)``, the exit is not sent this cycle (never a
-    guessed price). Synchronous (one symbol; run it off the event loop)."""
+    guessed price). ``force_refresh=True`` (a stop judged on its stop-check
+    bid): when the memoized quote is unusable, the book refreshes it once
+    (``ExtendedQuoteBook.get(force_refresh=True)``), so the vendor's current
+    print is read even where the normal refetch rules would refuse.
+    Synchronous (one symbol; run it off the event loop)."""
     try:
-        quote, why = book.get(symbol, not_before=not_before, wait_seconds=wait_seconds)
+        quote, why = call_with_exit(book.get, symbol, not_before=not_before, wait_seconds=wait_seconds)
+        if (force_refresh and quote is None and why != EXT_GET_TIMEOUT
+                and _takes_exit(book.get, "force_refresh")):
+            quote, why = call_with_exit(book.get, symbol, not_before=not_before,
+                                        wait_seconds=wait_seconds, force_refresh=True)
         if quote is None and why == EXT_GET_TIMEOUT:
-            peeked, peek_why = book.peek(symbol, not_before=not_before)
+            peeked, peek_why = call_with_exit(book.peek, symbol, not_before=not_before)
             if peeked is not None:
                 quote, why = peeked, None
             else:
@@ -930,7 +1099,7 @@ def quote_summary(quote: Optional[ExtQuote]) -> Optional[Dict[str, Any]]:
 
 def ext_price_rows(
     rows: Any, book: Any, symbols: Iterable[str], *, not_before: Optional[datetime],
-    peek: bool = True,
+    peek: bool = True, exit: bool = False, stop_check: bool = False,
 ) -> Tuple[Dict[str, Any], Dict[str, Optional[str]]]:
     """``(rows', reasons)``: a copy of ``{SYMBOL: row}`` where each of
     ``symbols`` (held names: exits and stops) has ``Price`` replaced by the
@@ -941,15 +1110,26 @@ def ext_price_rows(
     symbol to its book reason (None = usable). ``peek`` (the default) reads
     the memo only, so it runs after the caller's bounded ``prefetch`` and
     never makes an FMP call of its own; ``peek=False`` uses ``book.get``
-    (may fetch: synchronous, run it off the event loop)."""
+    (may fetch: synchronous, run it off the event loop).
+
+    ``exit=True`` (the held names are priced for SELLs) judges the bid with
+    the exit spread cap (:meth:`ExtendedQuoteBook.get`). ``stop_check=True``
+    also sets ``Price_Stop_Check``: the bid that may decide an ATR stop
+    (``Price`` when usable, else the memo's stop-check bid from
+    :meth:`ExtendedQuoteBook.peek_stop_check`, else NaN). Detection only:
+    ``Price`` stays the only price an order may use."""
     out: Dict[str, Any] = {str(k).strip().upper(): v for k, v in dict(rows or {}).items()}
     reasons: Dict[str, Optional[str]] = {}
     for raw in symbols:
         sym = str(raw or "").strip().upper()
         if not sym or sym in reasons:
             continue
+        fn = book.peek if peek else book.get
         try:
-            quote, why = (book.peek if peek else book.get)(sym, not_before=not_before)
+            if exit:
+                quote, why = call_with_exit(fn, sym, not_before=not_before)
+            else:
+                quote, why = fn(sym, not_before=not_before)
         except Exception as exc:  # noqa: BLE001 - fail closed for this symbol
             logger.warning("extended quote for %s failed: %s", sym, type(exc).__name__)
             quote, why = None, EXT_FETCH_FAILED
@@ -960,5 +1140,17 @@ def ext_price_rows(
         new = dict(row)
         new["Price_Regular_Close"] = row.get("Price")
         new["Price"] = quote.bid if quote is not None else float("nan")
+        if stop_check:
+            new["Price_Stop_Check"] = new["Price"]
+            new["Stop_Check_Quote"] = None
+            if quote is None and hasattr(book, "peek_stop_check"):
+                try:
+                    sq, _swhy = book.peek_stop_check(sym, not_before=not_before)
+                except Exception as exc:  # noqa: BLE001 - detection is best effort
+                    logger.warning("stop-check quote for %s failed: %s", sym, type(exc).__name__)
+                    sq = None
+                if sq is not None:
+                    new["Price_Stop_Check"] = sq.bid
+                    new["Stop_Check_Quote"] = quote_summary(sq)
         out[sym] = new
     return out, reasons

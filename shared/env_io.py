@@ -741,9 +741,13 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "PAPER_CORPORATE_ACTIONS_ENABLED",  # bool — paper splits/dividends ledger, once per ET session (2026-11-25)
     "PAPER_FILL_MAX_QUOTE_AGE_SECONDS",
     "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED",  # bool — opt-in yfinance fallback for a stale FMP paper-fill quote (2026-11-16)
+    "PAPER_FILL_STALE_QUOTE_BOOK_FALLBACK_ENABLED",  # bool — price a stale-quote paper order at the cycle quote book's fresh bid/ask (2026-11-25)
     "PAPER_EXT_MAX_SPREAD_BPS",  # float — extended-hours paper fills skip quotes wider than this (bps over the mid)
     "PAPER_EXT_LIMIT_BUFFER_BPS",  # float — extended-hours paper LIMIT price buffer beyond the ask/bid (bps)
     "PAPER_EXT_EXIT_LIMIT_BUFFER_BPS",  # float — wider extended-hours paper buffer below the bid for exits (bps)
+    "PAPER_EXT_EXIT_MAX_SPREAD_BPS",  # float — widest spread (bps) an extended-hours paper EXIT may fill against
+    "PAPER_EXT_STOP_CHECK_MAX_AGE_SECONDS",  # float — max age of the aftermarket bid that decides an extended-hours ATR stop triggered
+    "PAPER_EXT_STOP_CHECK_MAX_SPREAD_BPS",  # float — widest spread whose bid may decide an extended-hours ATR stop triggered
     "PAPER_EXT_MAX_QUOTE_AGE_SECONDS",  # float — max age of an extended-hours paper-fill quote; cannot be disabled
     "PAPER_EXT_CYCLE_QUOTE_BUDGET_SECONDS",  # float — one wall-clock budget (s) for all of a cycle's extended-hours quote prefetches
     "PAPER_OPTION_MARK_CACHE_SECONDS",

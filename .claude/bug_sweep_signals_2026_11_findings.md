@@ -85,3 +85,12 @@ Nothing from the candidate list is left unchecked. Read only by the probes, not 
 `sortino_drawdown`, `forecast_alignment`, `dividend_quality`, `relative_strength`, `rsi_extremes`, `aroon_trend`,
 `macd_momentum` (vectorized/per-row parity and all-NaN behavior checked; no crash and no mismatch found), and
 `dynamic_weights.py` lines 950-1344 (daily refresh and state persistence; skimmed for I/O and atomic writes only).
+
+## Follow-ups (2026-11-25)
+
+- **P1** — fixed by #1431 (registry per-module isolation).
+- **P2, P3, P4, P6** — fixed on branch `signals-sweep-leftovers` (each reproduced by a failing
+  regression test, `tests/test_signals_sweep_leftovers.py`); write-up
+  `docs/known_issues/signals_sweep_leftovers_2026_11.md`. P6 was also present in
+  `aggregate_vectorized` (`is_active_in_regime` unguarded there too) and is fixed on both paths.
+  Scores on valid inputs bit-identical (fixture sha256 before = after).
