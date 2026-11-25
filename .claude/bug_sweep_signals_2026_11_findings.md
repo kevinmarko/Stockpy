@@ -65,6 +65,7 @@ Severity uses the SOP §2 tiers: S1 Critical, S2 High, S3 Medium, S4 Low.
 | P5 | `signals/aggregator.py:1019` vs `:691` | The vectorized hard gate fires on any active module's `meta_label_proba < META_LABEL_MIN_CONFIDENCE`, including the `SignalOutput` placeholder of a module with no registered labeler; `aggregate()` only hard-gates registered labelers. | S4 | No module sets a placeholder other than 1.0 today, so the paths agree on every reachable input. |
 | P6 | `signals/aggregator.py:647` | `aggregate()` calls `module.is_active_in_regime()` unguarded; `_core_groups_applicable` guards the same call. A raising gate aborts that ticker's per-ticker scoring. | S4 | No module's gate raises on a `MacroEconomicDTO`; per-ticker callers catch per ticker. |
 | P7 | `signals/lgbm_ranker.py:79-123` | A non-deployable/missing model writes `0.5` (→ score 0.0) for every ticker rather than leaving the dict empty. | S4 | Same O1 contract; the cross-section is constant, so `_rank_ic_rows` already marks those days undefined (no IC bias). |
+| P8 | `signals/sentiment_index.py:113-118` `_score_day` | Graduated-degrade rule: with the review term missing it returns `w1 * news`, which is numerically the `w1*news + w2*0` the docstring says it never returns (a missing review is scored as a neutral review); renormalising would be `news` (`w1*news / w1`). | S4 | No production consumer (only its own tests) and `SENTIMENT_INDEX_ENABLED` defaults off. The source methodology uses raw, unnormalised weights (0.4 / 0.1), so renormalising changes the index's scale: an operator choice. At minimum the docstring is wrong. |
 
 ## Fix log
 
@@ -77,3 +78,10 @@ Severity uses the SOP §2 tiers: S1 Critical, S2 High, S3 Medium, S4 Low.
   before bar 62 go 43 → 0, positions before bar 62 stay 0, everything from bar 62 on is bit-identical and the
   total return is unchanged (0.0211); a pair that used to open inside the first 62 bars loses that trade. Tests:
   `tests/test_pairs*.py`, `tests/test_validation_pairs*.py`, `tests/test_no_fabricated_metrics.py` green (94).
+
+## Not finished
+
+Nothing from the candidate list is left unchecked. Read only by the probes, not line by line: `edge_garch`,
+`sortino_drawdown`, `forecast_alignment`, `dividend_quality`, `relative_strength`, `rsi_extremes`, `aroon_trend`,
+`macd_momentum` (vectorized/per-row parity and all-NaN behavior checked; no crash and no mismatch found), and
+`dynamic_weights.py` lines 950-1344 (daily refresh and state persistence; skimmed for I/O and atomic writes only).
