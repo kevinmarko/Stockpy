@@ -122,7 +122,8 @@ def test_post_market_signal_exit_is_a_limit_at_the_bid(monkeypatch):
     (sell,) = broker.submitted
     assert sell.side is OrderSide.SELL and sell.qty == pytest.approx(5.0)
     assert sell.order_type is OrderType.LIMIT and sell.session == "post"
-    assert sell.limit_price == pytest.approx(300.0 * (1 - 10 / 1e4))
+    # Exits use the wider exit buffer off a fresh bid (PAPER_EXT_EXIT_LIMIT_BUFFER_BPS).
+    assert sell.limit_price == pytest.approx(300.0 * (1 - 50 / 1e4))
 
 
 def test_exit_with_no_usable_bid_is_not_sent(monkeypatch):
@@ -149,7 +150,7 @@ def test_atr_stop_is_evaluated_at_the_bid(monkeypatch):
     (sell,) = broker.submitted
     assert sell.side is OrderSide.SELL and sell.order_type is OrderType.LIMIT
     assert sell.session == "pre"
-    assert sell.limit_price == pytest.approx(95.0 * (1 - 10 / 1e4))
+    assert sell.limit_price == pytest.approx(95.0 * (1 - 50 / 1e4))
     assert sell.decision_context.get("close_reason") == "stop_atr"
 
 
@@ -269,7 +270,12 @@ def test_gate_reason_maps_ext_rejects():
     assert main_orchestrator._gate_reason_from_result(res("ext_not_marketable")) == "ext_not_marketable"
     assert main_orchestrator._gate_reason_from_result(res("ext_fetch_failed")) == "ext_fetch_failed"
     # Cycle-level ext failures keep the generic broker reject (cycle-wide for S3).
-    assert main_orchestrator._gate_reason_from_result(res("ext_wrong_session")) == "rejected:rejected"
+    # The session ended mid-cycle: its own reason (cycle-wide for S3).
+    assert main_orchestrator._gate_reason_from_result(res("ext_wrong_session")) == "ext_session_ended"
+    from execution.entry_rule_arms import cycle_block_reason
+
+    assert cycle_block_reason([{"symbol": "A", "outcome": "skipped", "reason": "ext_session_ended"}],
+                              False) == "live:ext_session_ended"
     assert main_orchestrator._gate_reason_from_result(res("ext_insufficient_funds")) == "rejected:rejected"
 
 
@@ -357,3 +363,67 @@ def test_abandoned_cycle_stops_fetching(monkeypatch):
     _run(_df([{"Symbol": "AAPL", "Action Signal": "BUY", "Kelly Target": 0.1, "Price": 100.0}]),
          session="pre", book=book, may_persist=lambda: False)
     assert book.calls == []
+
+
+# -- Correctness review --------------------------------------------------------
+
+def test_gap_down_exit_is_repriced_off_a_fresh_bid_with_the_exit_buffer(monkeypatch):
+    """bid0 = 100 at the prefetch; by submission the quote aged out and the
+    refetched bid1 = 99.7 is below bid0 x (1 - 10 bps) = 99.9 (the old limit
+    would be rejected not marketable every cycle) but above bid0 x (1 - 50 bps)
+    = 99.5: the exit goes out with limit bid1 x (1 - 50 bps), marketable at bid1."""
+    import execution.extended_quotes as eq
+
+    broker = MockBroker(positions=[_tagged_pos("MSFT", 5.0, PID)], equity=100_000.0)
+    _install(monkeypatch, broker=broker, now=PRE_NOW)
+    monkeypatch.setattr(main_orchestrator.settings, "PAPER_EXT_EXIT_LIMIT_BUFFER_BPS", 50.0, raising=False)
+    state = {"now": PRE_NOW, "n": 0}
+
+    def fetch(sym):
+        state["n"] += 1
+        bid = 100.0 if state["n"] == 1 else 99.7
+        return _payload(bid, bid + 0.05, state["now"])
+
+    book = ExtendedQuoteBook(max_age_seconds=300, max_spread_bps=75, fetch=fetch,
+                             clock=lambda: state["now"])
+    orig = eq.fresh_exit_limit
+
+    def _later(*a, **k):
+        state["now"] = PRE_NOW + timedelta(seconds=400)  # the prefetched quote aged out
+        return orig(*a, **k)
+
+    monkeypatch.setattr(eq, "fresh_exit_limit", _later)
+    _run(_df([{"Symbol": "MSFT", "Action Signal": "SELL", "Kelly Target": 0.0, "Price": 101.0}]),
+         session="pre", book=book)
+    (sell,) = broker.submitted
+    assert state["n"] == 2, "one refetch at submission"
+    assert sell.limit_price == pytest.approx(99.7 * (1 - 50 / 1e4))
+    assert sell.limit_price <= 99.7 and 99.7 >= 100.0 * (1 - 50 / 1e4)
+    assert 99.7 < 100.0 * (1 - 10 / 1e4), "the old entry-buffer limit would not have filled"
+
+
+def test_clock_failure_falls_back_to_the_regular_reading(monkeypatch):
+    import shared.market_hours as mh
+
+    broker = MockBroker(equity=100_000.0)
+    _install(monkeypatch, broker=broker, now=datetime(2026, 10, 5, 15, 0, tzinfo=timezone.utc))
+
+    def _boom(now, regular_open=None):
+        raise RuntimeError("calendar unavailable")
+
+    monkeypatch.setattr(mh, "paper_session", _boom)
+    monkeypatch.setattr(mh, "is_us_market_open_now", lambda now: True)
+    asyncio.run(main_orchestrator._execute_broker_orders(
+        _df([{"Symbol": "AAPL", "Action Signal": "BUY", "Kelly Target": 0.1, "Price": 100.0}]),
+        dry_run=False))
+    (buy,) = broker.submitted
+    assert buy.order_type is OrderType.MARKET and buy.session == "regular"
+
+    broker2 = MockBroker(equity=100_000.0)
+    _install(monkeypatch, broker=broker2, now=PRE_NOW)
+    monkeypatch.setattr(mh, "paper_session", _boom)
+    monkeypatch.setattr(mh, "is_us_market_open_now", lambda now: False)
+    asyncio.run(main_orchestrator._execute_broker_orders(
+        _df([{"Symbol": "AAPL", "Action Signal": "BUY", "Kelly Target": 0.1, "Price": 100.0}]),
+        dry_run=False))
+    assert broker2.submitted == [], "no extended session on an unknown clock"

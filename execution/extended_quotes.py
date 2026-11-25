@@ -676,15 +676,39 @@ def session_not_before(now_utc: datetime, session: Any) -> Optional[datetime]:
     return window[0] if window else None
 
 
-def ext_limit_price(side: str, touch: Optional[float]) -> Optional[float]:
+def ext_limit_price(side: str, touch: Optional[float], *, exit: bool = False) -> Optional[float]:
     """The LIMIT an extended-hours paper order carries: ask x (1 + buffer)
-    for a BUY, bid x (1 - buffer) for a SELL (``PAPER_EXT_LIMIT_BUFFER_BPS``).
-    The broker still fills at the touch; the limit only bounds it."""
+    for a BUY, bid x (1 - buffer) for a SELL (``PAPER_EXT_LIMIT_BUFFER_BPS``;
+    a risk-reducing exit, ``exit=True``, uses the wider
+    ``PAPER_EXT_EXIT_LIMIT_BUFFER_BPS`` so a falling bid between quote and
+    fill still fills). The broker still fills at the touch; the limit only
+    bounds it."""
     from settings import settings
 
-    return ExtendedQuoteBook.limit_price(
-        side, touch, float(getattr(settings, "PAPER_EXT_LIMIT_BUFFER_BPS", 10.0)),
-    )
+    key = "PAPER_EXT_EXIT_LIMIT_BUFFER_BPS" if exit else "PAPER_EXT_LIMIT_BUFFER_BPS"
+    default = 50.0 if exit else 10.0
+    return ExtendedQuoteBook.limit_price(side, touch, float(getattr(settings, key, default)))
+
+
+def fresh_exit_limit(
+    book: Any, symbol: str, *, not_before: Optional[datetime], side: str = "SELL",
+) -> Tuple[Optional[float], Optional[float], Optional[str]]:
+    """``(limit, touch, reason)`` for a risk-reducing extended-hours order,
+    from a FRESH ``book.get`` taken right before submission (refetches a
+    quote that aged out since the prefetch, at most once per symbol per
+    cycle): limit = bid x (1 - PAPER_EXT_EXIT_LIMIT_BUFFER_BPS) for a SELL
+    (ask x (1 + it) for a BUY that covers a short). No usable quote ->
+    ``(None, None, reason)``: the exit is not sent this cycle. Synchronous
+    (one symbol; run it off the event loop)."""
+    try:
+        quote, why = book.get(symbol, not_before=not_before)
+    except Exception as exc:  # noqa: BLE001 - fail closed for this order
+        logger.warning("extended exit quote for %s failed: %s", symbol, type(exc).__name__)
+        return None, None, EXT_FETCH_FAILED
+    if quote is None:
+        return None, None, why or EXT_NO_QUOTE
+    touch = quote.bid if str(side).strip().upper() == "SELL" else quote.ask
+    return ext_limit_price(side, touch, exit=True), touch, None
 
 
 def prefetch_deadline_seconds() -> float:

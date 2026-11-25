@@ -786,9 +786,20 @@ async def run_module_sleeves(
                     target_qty=abs(o.target_qty), allow_short=False,
                 )
                 if ext is not None:
-                    # LIMIT a buffer through the touch (ask BUY / bid SELL).
+                    # LIMIT a buffer through the touch (ask BUY / bid SELL). An
+                    # exit re-reads the bid right before submission and uses
+                    # the wider exit buffer.
                     intent.order_type = OrderType.LIMIT
-                    intent.limit_price = eq.ext_limit_price(o.side.upper(), px)
+                    if o.closing:
+                        lim, bid, why = await asyncio.to_thread(
+                            eq.fresh_exit_limit, quote_book, o.symbol, not_before=nb)
+                        if lim is None:
+                            _note(o, "skipped", why)
+                            continue
+                        px = bid
+                        intent.limit_price = lim
+                    else:
+                        intent.limit_price = eq.ext_limit_price(o.side.upper(), px)
                 # The known session (the fill is tagged with it).
                 intent.session = ext or "regular"
                 module = module_of(o.strategy_id) or ""

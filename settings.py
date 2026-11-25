@@ -732,6 +732,17 @@ class Settings(BaseSettings):
             "limit = bid x (1 - buffer). The fill is at the bid/ask, bounded by the limit."
         ),
     )
+    PAPER_EXT_EXIT_LIMIT_BUFFER_BPS: float = Field(
+        default=50.0,
+        ge=0.0,
+        description=(
+            "Extended-hours paper exits (risk-reducing SELLs: signal exits, RISK REDUCE, ATR "
+            "stops, sleeve closes) use a wider buffer: limit = bid x (1 - buffer), taken from a "
+            "fresh bid right before submission, so a falling pre-market gap still fills at the "
+            "bid instead of being rejected as not marketable every cycle. Paper only; the fill "
+            "stays at the bid, bounded by the limit."
+        ),
+    )
     # 2026-11-16: FMP's /quote for ET (Energy Transfer) froze at 2026-10-16
     # while yfinance kept trading it, so every hourly RISK REDUCE close of
     # the open ET paper position was rejected as a ~31-day-old quote.

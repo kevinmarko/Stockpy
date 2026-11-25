@@ -242,7 +242,9 @@ def test_rule_arm_exit_without_bid_is_held_not_sold_at_the_close(monkeypatch, tm
                      market_open=lambda _n: False, quote_book=book2)
     (sell,) = [i for i in broker.submitted if i.symbol == "EEE"]
     assert sell.side is OrderSide.SELL and sell.order_type is OrderType.LIMIT
-    assert sell.session == "post" and sell.limit_price == pytest.approx(_limit("SELL", 9.95))
+    # Exits: the wider exit buffer off a fresh bid.
+    assert sell.session == "post" and sell.limit_price == pytest.approx(
+        9.95 * (1 - float(settings.PAPER_EXT_EXIT_LIMIT_BUFFER_BPS) / 1e4))
 
 
 # ---------------------------------------------------------------------------
@@ -389,6 +391,48 @@ def test_broker_clock_records_session_and_shares_one_book(monkeypatch, regular, 
             return None
 
         kw = ps._clock_kwargs(ctx, runner)
-        assert kw["quote_book"] is book and kw["now"] == ctx.context_extras[
-            ps._BROKER_MARKET_CLOCK_KEY]["at"]
-        assert kw["market_open"](None) is regular
+        # The shared book only: never the broker step's earlier clock (a
+        # sleeve started after 16:00 must read the clock itself).
+        assert kw == {"quote_book": book}
+
+
+def test_clock_failure_falls_back_to_the_regular_reading(monkeypatch):
+    import pipeline.production_steps as ps
+    import shared.market_hours as mh
+
+    def _boom(now, regular_open=None):
+        raise RuntimeError("calendar unavailable")
+
+    monkeypatch.setattr(mh, "paper_session", _boom)
+    for is_open, want in ((True, "regular"), (False, None)):
+        monkeypatch.setattr(mh, "is_us_market_open_now", lambda now, v=is_open: v)
+        ctx = _ctx()
+        assert ps._record_broker_market_clock(ctx)["session"] == want
+
+
+def test_forward_test_started_after_the_close_sends_no_regular_order(monkeypatch, ext_gate_clock):
+    """The broker step read "regular" at 15:59; the forward-test step starts
+    at 16:05. It reads the clock itself (the step no longer hands it the
+    earlier reading), so it is in the post session: LIMIT ext orders only,
+    never a regular MARKET order after the close."""
+    from tests import test_strategy_forward_test as tf
+    import execution.forward_test_sleeves as fwd
+    import pipeline.production_steps as ps
+
+    after = datetime(2026, 11, 23, 21, 5, tzinfo=timezone.utc)  # Mon 16:05 ET
+    gen = tf.paper_env.__wrapped__(monkeypatch)
+    next(gen)
+    ext_gate_clock["at"] = after
+    ctx = _ctx()
+    ctx.context_extras[ps._BROKER_MARKET_CLOCK_KEY] = {
+        "at": datetime(2026, 11, 23, 20, 59, tzinfo=timezone.utc), "open": True, "session": "regular"}
+    kw = ps._clock_kwargs(ctx, fwd.run_forward_tests)
+    assert "now" not in kw and "market_open" not in kw
+    broker = tf._FakeBroker()
+    book = _book({"SPY": _payload(499.0, 499.2, after)}, after)
+    report = asyncio.run(fwd.run_forward_tests(
+        bars_by_symbol={"SPY": pd.DataFrame({"Close": tf._spy(end="2026-11-20")})},
+        macro_dto=tf._macro(), now=after, broker=broker, fetch_history=None, quote_book=book, **kw))
+    assert report.paper_session == "post"
+    assert broker.submitted and all(
+        i.order_type is OrderType.LIMIT and i.session == "post" for i in broker.submitted)

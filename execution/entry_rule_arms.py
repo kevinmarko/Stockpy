@@ -156,7 +156,11 @@ CYCLE_ABORT_REASONS = frozenset({"kill_switch", "cycle_error"})
 #: a broker reject (``rejected:<status>``; a risk-gate block is
 #: ``risk_gate:<check>`` instead). In a broker or quote outage every live BUY
 #: fails this way, so an arm-only entry would have failed too: cycle-wide.
-BROKER_FAILURE_REASONS = frozenset({"submit_error", "order_error", "sleeve_short_cash"})
+#: ``ext_session_ended``: the extended paper session ended between the
+#: cycle's clock and the fill (main_orchestrator._gate_reason_from_result),
+#: so every later BUY of the cycle would fail the same way.
+BROKER_FAILURE_REASONS = frozenset({"submit_error", "order_error", "sleeve_short_cash",
+                                    "ext_session_ended"})
 REJECTED_PREFIX = "rejected:"
 #: The live broker's per-symbol stale-quote reject (main_orchestrator
 #: ``_gate_reason_from_result``). Per symbol, unless this many distinct

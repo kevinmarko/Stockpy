@@ -183,9 +183,14 @@ def _record_broker_market_clock(ctx: "RunContext") -> Optional[dict]:
         is_open = bool(is_us_market_open_now(at))
         try:
             session = paper_session(at, regular_open=is_open)
-        except Exception as exc:  # noqa: BLE001 -- unknown session: closed (fail closed)
-            telemetry.warning(f"Paper session clock unavailable ({exc}); treated as closed.")
-            session = None
+        except Exception as exc:  # noqa: BLE001 -- the regular reading decides
+            # The extended clock failed: regular hours still trade on the
+            # regular reading; pre/post stay closed (fail closed).
+            session = "regular" if is_open else None
+            telemetry.warning(
+                f"Paper session clock unavailable ({exc}); using the regular-hours reading "
+                f"({session or 'closed'})."
+            )
         clock = {"at": at, "open": is_open, "session": session}
         ctx.context_extras[_BROKER_MARKET_CLOCK_KEY] = clock
         if session in ("pre", "post"):
@@ -215,17 +220,17 @@ def _cycle_quote_book(ctx: "RunContext") -> Any:
 
 
 def _clock_kwargs(ctx: "RunContext", fn: Any) -> dict:
-    """``now`` / ``market_open`` / ``quote_book`` for a paper runner that names
-    them: the broker step's one clock reading and the cycle's shared book, so
-    every paper step acts on the same session with the same quotes."""
+    """``quote_book`` for a sleeve runner that names it: the cycle's shared
+    book, so every paper step prices off the same quotes.
+
+    Deliberately NOT the broker step's ``now`` / ``market_open``: the forward-
+    test and module sleeves run after main_pipeline's (possibly long, paced)
+    order loop, and an earlier "15:59 regular" reading would let them send
+    regular-hours orders after the close. They read a FRESH clock themselves
+    (``extended_quotes.resolve_paper_session``); in pre/post the broker also
+    re-checks the wall-clock session before every fill. A fresh pre/post
+    reading with no shared book makes the runner its own."""
     out: dict = {}
-    clock = _cycle_clock(ctx)
-    if clock is not None:
-        _open = bool(clock.get("open"))
-        if _accepts_kwarg(fn, "now"):
-            out["now"] = clock["at"]
-        if _accepts_kwarg(fn, "market_open"):
-            out["market_open"] = lambda _now: _open  # noqa: E731
     book = _cycle_quote_book(ctx)
     if book is not None and _accepts_kwarg(fn, "quote_book"):
         out["quote_book"] = book

@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 373,
+    "live_safe": 372,
     "no_op": 2,
-    "restart_required": 79,
-    "total": 454
+    "restart_required": 81,
+    "total": 455
   },
   "dynamic_sites": [
     {
@@ -99,6 +99,13 @@
       "expr": "getattr(settings, name)",
       "file": "execution/agentic_preflight.py",
       "line": 1194,
+      "resolved_by_factory": null,
+      "rules": []
+    },
+    {
+      "expr": "getattr(settings, key, default)",
+      "file": "execution/extended_quotes.py",
+      "line": 690,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -454,7 +461,6 @@
     "ORCHESTRATOR_EXTENDED_HOURS_ONLY",
     "OVERNIGHT_LIQUIDITY_DEPTH_HEURISTIC",
     "PAPER_BROKER_WRITES_ENABLED",
-    "PAPER_EXT_LIMIT_BUFFER_BPS",
     "PAPER_FILL_MAX_QUOTE_AGE_SECONDS",
     "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED",
     "PAPER_OPTION_MARK_CACHE_SECONDS",
@@ -593,13 +599,13 @@
   "read_forms": {
     "attr": 1001,
     "factory_param": 4,
-    "getattr_const": 425,
+    "getattr_const": 424,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 283,
     "factory_param": 4,
-    "getattr_const": 231,
+    "getattr_const": 230,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -2646,6 +2652,28 @@
         "via": []
       }
     ],
+    "PAPER_EXT_EXIT_LIMIT_BUFFER_BPS": [
+      {
+        "discarded": false,
+        "form": "name_literal",
+        "rules": [
+          "dynamic_name_literal_unattributable"
+        ],
+        "site": "execution/extended_quotes.py:688",
+        "via": []
+      }
+    ],
+    "PAPER_EXT_LIMIT_BUFFER_BPS": [
+      {
+        "discarded": false,
+        "form": "name_literal",
+        "rules": [
+          "dynamic_name_literal_unattributable"
+        ],
+        "site": "execution/extended_quotes.py:688",
+        "via": []
+      }
+    ],
     "PAPER_EXT_MAX_QUOTE_AGE_SECONDS": [
       {
         "discarded": false,
@@ -2874,7 +2902,7 @@
   ],
   "restart_required_reason_counts": {
     "cross_module_init_helper": 108,
-    "dynamic_name_literal_unattributable": 7,
+    "dynamic_name_literal_unattributable": 9,
     "indirect_init_helper_d1": 7,
     "init_body": 10,
     "init_self_assign": 41,
@@ -2888,6 +2916,8 @@
     "EDGAR_FULLTEXT_CHUNK_TOKENS",
     "EDGAR_FULLTEXT_FORMS",
     "FMP_ECON_INDICATORS",
+    "PAPER_EXT_EXIT_LIMIT_BUFFER_BPS",
+    "PAPER_EXT_LIMIT_BUFFER_BPS",
     "PROMPT_REGISTRY_REFRESH_SECONDS"
   ],
   "status": "ok"

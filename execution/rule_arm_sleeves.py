@@ -1465,9 +1465,11 @@ async def run_rule_arm_sleeves(
             intent.experiment_arm = sl.experiment_arm
             intent.decision_context = ctx
             if ext is not None:
-                # LIMIT a buffer through the touch (``px``: ask BUY / bid SELL).
+                # LIMIT a buffer through the touch (``px``: ask BUY / bid SELL;
+                # a SELL here is always an exit: the wider exit buffer, off a
+                # bid re-read right before submission).
                 intent.order_type = OrderType.LIMIT
-                intent.limit_price = eq.ext_limit_price(side.upper(), px)
+                intent.limit_price = eq.ext_limit_price(side.upper(), px, exit=(side == "sell"))
             # The known session (the fill is tagged with it).
             intent.session = ext or "regular"
             start_eq = await _sod()
@@ -1509,11 +1511,16 @@ async def run_rule_arm_sleeves(
                           _DEFERRED_MSG if why == SKIP_DEFERRED else why)
                     continue
                 px = o["price"] if o["price"] is not None else nan
-                if ext is not None and not math.isfinite(px):
-                    # No usable bid this extended-hours cycle: not sent, retried.
-                    _note(sl, base, "skipped",
-                          ext_bid_reason.get(o["symbol"]) or eq.EXT_NOT_FETCHED)
-                    continue
+                if ext is not None:
+                    # A fresh bid right before submission (the prefetched one
+                    # may be minutes old); none usable: not sent, retried.
+                    _lim, _bid, _why = (None, None, ext_bid_reason.get(o["symbol"]) or eq.EXT_NOT_FETCHED) \
+                        if not math.isfinite(px) else await asyncio.to_thread(
+                            eq.fresh_exit_limit, quote_book, o["symbol"], not_before=nb)
+                    if _lim is None:
+                        _note(sl, base, "skipped", _why)
+                        continue
+                    px = _bid
                 try:
                     res = await _send(sl, o["symbol"], "sell", o["qty"], px, o["decision_context"])
                     _note(sl, base, res.status.value, res.error_message)

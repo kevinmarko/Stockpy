@@ -1427,6 +1427,12 @@ order `error`, rule-arm `skips`, shadow `ext_unpriced`)
 
 A BUY with one of these is skipped (logged); an exit or stop with no usable bid is not sent
 and is retried next cycle (`Extended-hours (post) exits not sent this cycle (no usable bid)`).
+Exits are re-priced off a fresh bid right before submission with the wider
+`PAPER_EXT_EXIT_LIMIT_BUFFER_BPS` (50 bps); an exit the bid still fell through is logged as
+`Extended-hours (pre) exits rejected as not marketable this cycle: SYM=n` — if one name repeats
+every cycle in a fast gap, raise the exit buffer (paper only) or wait for the open.
+The daily-loss limit's start-of-day equity is now taken at the day's first tradable cycle
+(usually 04:00 ET pre-market), so it includes the overnight gap.
 Expect, from the 2026-11-25 sample, about half the names to be unquotable pre-market.
 
 ---

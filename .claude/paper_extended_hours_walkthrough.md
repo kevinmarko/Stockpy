@@ -48,7 +48,7 @@ check, richer `quote_context`, an atomic market-open cache, negative sizes rejec
   gets no key, so the UI can tell a new regular trade from an old untagged one
   (`test_regular_fill_with_known_session_is_tagged_regular`).
 - **Sleeves** forward-test / module / rule-arm: `extended_quotes.resolve_paper_session(now,
-  market_open)`, LIMIT intents at the book's ask/bid with `session`, `RiskContext.paper_session`,
+  market_open)` (forward-test and module read a fresh clock: see Review fixes), LIMIT intents at the book's ask/bid with `session`, `RiskContext.paper_session`,
   names without a usable quote skipped with the book reason; reports carry `paper_session`.
   Once-per-session state stays keyed by ET date (first tradable cycle may be 04:00 pre-market).
   Rule arms: exits/stops on bid rows; the wall-clock re-check requires the cycle's own session.
@@ -62,6 +62,41 @@ check, richer `quote_context`, an atomic market-open cache, negative sizes rejec
   `tests/test_paper_extended_sessions_sleeves.py`, additions to
   `tests/test_fmp_paper_broker_extended.py`; `tests/test_execute_broker_orders.py` now pins the
   session clock too (no wall-clock dependence).
+
+## Review fixes (bottleneck + correctness reviews of 66213b631)
+- **Bounded prefetch**: one prefetch per consumer, in priority order (main_pipeline held, its
+  sizable BUY candidates, then sleeve-held), then memo-only reads (`peek`,
+  `extended_quotes.prefetch_then_peek`); no BUY prefetch while a rule withholds every BUY or for
+  a Kelly-0 / no-probe row (names a cap/run-up/cooldown will skip stay: the S3 arms need their
+  ask); `prefetch(may_continue=)` stops an abandoned cycle's FMP calls; the step-level held
+  prefetch is gone (it ran before the broker gates and opened a store per cycle); book stats
+  (fetches, refetches, symbols, reasons) logged after every paper step. Not done: one absolute
+  deadline shared by every caller, because main_pipeline's paced order loop can take minutes and
+  would starve the sleeves; each consumer has its own `prefetch_deadline_seconds` instead, and
+  fresh memo hits are free.
+- **Exits on a gap**: every extended exit / stop is re-priced from a FRESH `book.get` right
+  before submission (`fresh_exit_limit`) with the wider `PAPER_EXT_EXIT_LIMIT_BUFFER_BPS` (50,
+  new setting, paper only, `ALLOWED_KEYS`); the fill stays at the bid, bounded by the limit;
+  `ext_not_marketable` on exits is counted and logged separately.
+- **Fresh clock for sleeves**: `_clock_kwargs` hands only the shared book; the forward-test and
+  module sleeves read the clock themselves, so a sleeve started after 16:00 never sends a
+  regular order on the broker step's "15:59" reading. Rule-arm sleeves keep the broker clock for
+  the candidates' session but re-check the wall-clock session (must be the same) at start and
+  before every order. The shadow places no orders and keeps the broker clock (same session as the
+  orders it mirrors).
+- **Clock failure**: `paper_session` raising falls back to the regular reading ("regular" when
+  open, else closed), in the broker step and in `_execute_broker_orders`.
+- **Decision-log reasons**: broker `ext_wrong_session` -> `ext_session_ended` (cycle-wide for the
+  S3 arms); the probe runs before the extended-hours skip, so a BUY the probe refuses keeps the
+  probe's reason (a probe weight given to a BUY then skipped for its quote is returned).
+
+## Changed defaults (say so in the PR)
+- Paper trades in pre/post sessions (always on): main_pipeline, every sleeve, the shadow.
+- `PAPER_EXT_EXIT_LIMIT_BUFFER_BPS` = 50 (new).
+- Start-of-day equity: the paper day now starts at the first tradable cycle, usually 04:00 ET
+  pre-market, so the daily-loss limit is measured from that cycle's prior-close marks and
+  includes the overnight / pre-market gap.
+- Regular fills by main_pipeline and the sleeves are tagged `session`/`exit_session` "regular".
 
 ## Disclosed limits (unchanged from the plan)
 Marks still use `/quote` outside RTH; forward returns stay close-to-close; aftermarket size

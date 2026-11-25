@@ -732,10 +732,23 @@ async def run_forward_tests(
                     )
                     if ext is not None:
                         # LIMIT a buffer through the touch; filled at the ask
-                        # (BUY) / bid (SELL) while marketable.
+                        # (BUY) / bid (SELL) while marketable. A closing
+                        # order re-reads the quote right before submission
+                        # and uses the wider exit buffer.
                         intent.order_type = OrderType.LIMIT
-                        intent.limit_price = eq.ext_limit_price(
-                            o.side.upper(), buy_px if o.side == "buy" else sell_px)
+                        if o.closing:
+                            lim, _touch, why = await asyncio.to_thread(
+                                eq.fresh_exit_limit, quote_book, SLEEVE_SYMBOL,
+                                not_before=eq.session_not_before(now, ext), side=o.side.upper())
+                            if lim is None:
+                                results.setdefault(o.strategy_id, []).append(
+                                    {"side": o.side, "qty": o.qty, "status": "skipped",
+                                     "error": why})
+                                break
+                            intent.limit_price = lim
+                        else:
+                            intent.limit_price = eq.ext_limit_price(
+                                o.side.upper(), buy_px if o.side == "buy" else sell_px)
                     # The known session (the fill is tagged with it).
                     intent.session = ext or "regular"
                     intent.decision_context = (
