@@ -7,8 +7,8 @@ description: >-
   rule-arm or sleeve bug mid-study, or change when an arm skips/blocks an
   entry. Covers the append-only dated amendment entry, the "what is
   unchanged" statement the pre-registration rules require, the registry test
-  pins, the settings census/liveness regeneration that any rules_studies.py
-  edit triggers, and the PR evidence (`Defaults changed`, `make local-ci`).
+  pins, why a PR no longer regenerates the settings census/liveness files,
+  and the PR evidence (`Defaults changed`, `make local-ci`).
 ---
 
 <!--
@@ -91,18 +91,18 @@ edited the sleeve sections near lines ~500-580). Update the Index row in
   `docs/architecture/execution.md` (and `docs/architecture/testing.md` for new
   test classes).
 
-## 4. Regenerate the committed artifacts
+## 4. Leave the generated settings artifacts alone
 
 Any edit to `execution/rule_studies.py` shifts the line numbers recorded in the
-settings census and liveness files (#1355 and #1362 both changed them):
-
-```
-.venv/bin/python3 scripts/measure_settings_census.py --write
-.venv/bin/python3 scripts/settings_liveness.py --write
-```
-
-Drift tests: `tests/test_measure_settings_census.py`,
-`tests/test_settings_liveness.py`.
+settings census and liveness files (#1355 and #1362 both changed them). Since
+2026-11-25 a PR does **not** regenerate them: every PR that did conflicted with
+every other open PR. The nightly job (`scripts/regenerate_settings_artifacts.py`,
+RUNBOOK §5.1b) refreshes them on main, and their freshness tests
+(`TestCommittedArtifactIsFresh` in `tests/test_measure_settings_census.py` and
+`tests/test_settings_liveness.py`) skip unless
+`STOCKPY_CHECK_GENERATED_ARTIFACTS=1`. Don't commit
+`docs/settings_field_census.{json,md}` or `docs/settings_liveness.json` in the
+amendment PR.
 
 ## 5. Verify and write the PR
 
