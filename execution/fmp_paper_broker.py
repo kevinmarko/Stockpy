@@ -670,13 +670,22 @@ class FMPPaperBroker(BrokerBase):
             )
         if window is None:
             return reject(f"extended-hours '{session}' session window unknown", eq.EXT_WINDOW_UNKNOWN)
-        try:
-            ext_quote, ext_reason = await asyncio.to_thread(
-                lambda: self._quote_book.get(
-                    intent.symbol, not_before=window[0],
-                    wait_seconds=eq.FILL_QUOTE_WAIT_SECONDS,
-                )
+        def _quote():
+            q, why = self._quote_book.get(
+                intent.symbol, not_before=window[0],
+                wait_seconds=eq.FILL_QUOTE_WAIT_SECONDS,
             )
+            if q is None and why == eq.EXT_SPREAD_TOO_WIDE and self._reduces_existing_position(intent):
+                # An order that reduces a held position may cross a wider
+                # spread (PAPER_EXT_EXIT_MAX_SPREAD_BPS): memo only, same
+                # quote and age rules; the fill stays at the real bid/ask.
+                q, why = eq.call_with_exit(self._quote_book.peek, intent.symbol, not_before=window[0])
+                if q is not None:
+                    ctx["exit_spread_cap"] = True
+            return q, why
+
+        try:
+            ext_quote, ext_reason = await asyncio.to_thread(_quote)
         except Exception as exc:  # noqa: BLE001 - fail closed
             return reject(f"Extended-hours quote unavailable: {exc}", eq.EXT_FETCH_FAILED)
         # The fetch can take seconds (FMP timeout + retries): age the quote and
