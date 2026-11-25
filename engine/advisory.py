@@ -1252,7 +1252,12 @@ def evaluate(
             # getter / _build_forecasting_engine(). ForecastTracker self-provisions
             # its forecast_errors table in quant_platform.db (its own default path).
             fe = forecasting_engine if forecasting_engine is not None else _get_forecasting_engine()
-            fc_row = pd.Series({"sector": fund_dto.sector, "Symbol": symbol})
+            # "Div Yield" (same key and units as the daemon's dashboard row)
+            # lets Monte Carlo forecast the PRICE rather than the
+            # dividend-adjusted total return (forecasting_engine.py,
+            # MC_DIVIDEND_DRIFT_ENABLED), so both paths agree.
+            fc_row = pd.Series({"sector": fund_dto.sector, "Symbol": symbol,
+                                "Div Yield": fund_dto.dividend_yield})
             fc_results = fe.generate_forecast(
                 row=fc_row,
                 current_price=current_price,
