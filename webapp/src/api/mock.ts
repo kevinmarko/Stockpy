@@ -4667,6 +4667,15 @@ const FEATURE_FLAGS_TUNABLE_DEFS: MockTunableDef[] = [
   },
   {
     group: "Write & Execution Gates",
+    key: "PAPER_EXTENDED_HOURS_ENABLED",
+    type: "boolean",
+    value: true,
+    default: true,
+    description:
+      "Paper ledger only: main_pipeline and every paper sleeve may trade in the pre-market (04:00-09:30 ET) and after-hours (16:00-20:00 ET; 13:00-17:00 on NYSE half days) as LIMIT orders filled at FMP's aftermarket bid/ask. False = regular hours only. Never applies to the Robinhood queue or any real-money path.",
+  },
+  {
+    group: "Write & Execution Gates",
     key: "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY",
     type: "number",
     value: 0,
