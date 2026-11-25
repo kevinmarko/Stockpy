@@ -17,10 +17,10 @@ def test_get_account(mock_store, _row_ok):
 
     result = get_account()
 
-    mock_store.assert_called_with(readonly=True)
+    mock_store.assert_called_with(readonly=True, shared_engine=True)
     assert result == {"equity": 1000.0, "cash": 500.0, "buying_power": 500.0,
                       "unpriced_symbols": [], "error": None}
-    mock_instance.engine.dispose.assert_called_once()
+    mock_instance.engine.dispose.assert_not_called()  # the shared engine stays open
 
 @patch("pilots.paper_broker.PaperAccountStore")
 def test_get_positions(mock_store):
@@ -33,7 +33,7 @@ def test_get_positions(mock_store):
 
     result = get_positions()
 
-    mock_store.assert_called_with(readonly=True)
+    mock_store.assert_called_with(readonly=True, shared_engine=True)
     # Regression: strategy_id/pilot_id/experiment_arm were previously dropped
     # even though PositionSnapshot already carries them (see docs bullet on
     # this fix in CLAUDE.md).
@@ -54,7 +54,7 @@ def test_get_orders(mock_store):
 
     result = get_orders(status="FILLED", limit=10)
 
-    mock_store.assert_called_with(readonly=True)
+    mock_store.assert_called_with(readonly=True, shared_engine=True)
     mock_instance.get_full_orders.assert_called_with(status="FILLED", limit=10)
     assert len(result) == 1 and result[0]["order_id"] == "123"
     # No order_kind and no timestamp: the session is unknown, never "regular".
@@ -68,7 +68,7 @@ def test_get_closed_trades(mock_store):
 
     result = get_closed_trades(symbol="AAPL", limit=10)
 
-    mock_store.assert_called_with(readonly=True)
+    mock_store.assert_called_with(readonly=True, shared_engine=True)
     mock_instance.get_full_closed_trades.assert_called_with(symbol="AAPL", limit=10)
     assert len(result) == 1 and result[0]["trade_id"] == 1 and result[0]["symbol"] == "AAPL"
     assert result[0]["exit_session"] is None and result[0]["entry_session"] is None
@@ -326,48 +326,79 @@ class TestGetAccountHonesty:
         assert _unavailable(result) and "no engine" in result["error"]
 
 
-class TestReadHelpersDisposeEngine:
+class TestReadHelpersShareOneEngine:
+    """The paper read helpers bind to the process's shared read-only engine
+    (one per database) and never dispose it."""
+
     @pytest.mark.parametrize("call", [
+        lambda: pb.get_account(),
         lambda: pb.get_positions(),
         lambda: pb.get_orders(limit=5),
         lambda: pb.get_closed_trades(limit=5),
     ])
-    def test_engine_disposed_after_call(self, call):
-        with patch("pilots.paper_broker.PaperAccountStore") as mock_store:
-            inst = mock_store.return_value
-            inst.get_open_positions.return_value = []
-            inst.get_full_orders.return_value = []
-            inst.get_full_closed_trades.return_value = []
-            call()
-        inst.engine.dispose.assert_called_once()
+    def test_reads_reuse_the_shared_engine_and_leave_it_open(self, call, paper_db):
+        pas.PaperAccountStore(db_url=paper_db).release()  # create the tables
+        pas.reset_shared_readonly_engines()
+        call()
+        engines = list(pas._SHARED_READONLY_ENGINES.values())
+        assert len(engines) == 1
+        call()
+        assert list(pas._SHARED_READONLY_ENGINES.values()) == engines  # reused, not rebuilt
+        with engines[0].connect() as conn:  # still usable: nobody disposed it
+            conn.exec_driver_sql("SELECT 1")
 
-    @pytest.mark.parametrize("method, call", [
-        ("get_open_positions", lambda: pb.get_positions()),
-        ("get_full_orders", lambda: pb.get_orders(limit=5)),
-        ("get_full_closed_trades", lambda: pb.get_closed_trades(limit=5)),
-    ])
-    def test_engine_disposed_when_read_raises(self, method, call):
-        with patch("pilots.paper_broker.PaperAccountStore") as mock_store:
-            inst = mock_store.return_value
-            getattr(inst, method).side_effect = RuntimeError("boom")
-            with pytest.raises(RuntimeError):
-                call()
-        inst.engine.dispose.assert_called_once()
+    def test_one_engine_serves_every_helper(self, paper_db):
+        pas.PaperAccountStore(db_url=paper_db).release()
+        pas.reset_shared_readonly_engines()
+        pb.get_account()
+        pb.get_positions()
+        pb.get_orders(limit=5)
+        pb.get_closed_trades(limit=5)
+        assert len(pas._SHARED_READONLY_ENGINES) == 1
 
-    def test_account_engine_disposed_on_unavailable_path(self, paper_db, tmp_path):
-        sqlite3.connect(tmp_path / "paper.db").close()
+    def test_reset_disposes_and_forgets(self, paper_db):
+        pas.PaperAccountStore(db_url=paper_db).release()
+        pb.get_account()
+        engine = next(iter(pas._SHARED_READONLY_ENGINES.values()))
         disposed = []
-        real = pas.PaperAccountStore
-
-        class Spy(real):
-            def __init__(self, *a, **k):
-                super().__init__(*a, **k)
-                orig = self.engine.dispose
-                self.engine.dispose = lambda: (disposed.append(1), orig())[1]
-
-        with patch("pilots.paper_broker.PaperAccountStore", Spy):
-            assert get_account()["error"]
+        orig = engine.dispose
+        engine.dispose = lambda: (disposed.append(1), orig())[1]
+        pas.reset_shared_readonly_engines()
         assert disposed == [1]
+        assert pas._SHARED_READONLY_ENGINES == {}
+
+    def test_a_different_database_gets_its_own_engine(self, paper_db, tmp_path):
+        other = tmp_path / "other.db"
+        pas.PaperAccountStore(db_url=f"sqlite:///{other}").release()
+        a = pas.shared_readonly_engine(paper_db)
+        b = pas.shared_readonly_engine(f"sqlite:///{other}")
+        assert a is not b
+        assert pas.shared_readonly_engine(paper_db) is a
+
+    def test_a_failed_build_is_not_cached(self, monkeypatch):
+        import db_config
+
+        pas.reset_shared_readonly_engines()
+        monkeypatch.setattr(db_config, "create_readonly_db_engine",
+                            lambda url: (_ for _ in ()).throw(RuntimeError("no db")))
+        with pytest.raises(RuntimeError):
+            pas.shared_readonly_engine("sqlite:////nonexistent/x.db")
+        assert pas._SHARED_READONLY_ENGINES == {}
+
+    def test_shared_engine_requires_readonly(self, paper_db):
+        with pytest.raises(ValueError):
+            pas.PaperAccountStore(db_url=paper_db, shared_engine=True)
+
+    def test_release_disposes_a_private_engine_only(self, paper_db):
+        pas.PaperAccountStore(db_url=paper_db).release()
+        private = pas.PaperAccountStore(db_url=paper_db, readonly=True)
+        shared = pas.PaperAccountStore(db_url=paper_db, readonly=True, shared_engine=True)
+        calls = []
+        private.engine.dispose = lambda: calls.append("private")
+        shared.engine.dispose = lambda: calls.append("shared")
+        private.release()
+        shared.release()
+        assert calls == ["private"]
 
 
 class TestPaperBrokerReadRoutesNeverFabricate:

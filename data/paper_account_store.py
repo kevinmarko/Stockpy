@@ -11,6 +11,7 @@ import math
 import re
 import shutil
 import sqlite3
+import threading
 import uuid
 from datetime import datetime, timezone, date
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -449,11 +450,62 @@ def _invalid_option_order_inputs(
             return "collateral_required not finite"
     return None
 
+# Read-only engines shared by the Pilots API's paper reads, keyed by database
+# URL (plus the Postgres read-only DSN, so a change to it builds a new engine).
+# One engine per database instead of one per request: on Postgres that is one
+# connection pool rather than a new pool per request; on SQLite (NullPool, a
+# fresh connection per checkout) it saves building the engine each time.
+# Tests: every test resolves its own temp DB URL, so tests never share an
+# engine; ``reset_shared_readonly_engines`` disposes them after each test
+# (root conftest's ``_reset_network_source_caches_in_tests``) and the dict is
+# in ``tests/_process_global_caches.py`` RESETTABLE.
+_SHARED_READONLY_ENGINES: Dict[Tuple[str, str], Any] = {}
+_SHARED_READONLY_LOCK = threading.Lock()
+
+
+def shared_readonly_engine(db_url: Optional[str] = None) -> Any:
+    """The process's read-only engine for ``db_url`` (default: the resolved
+    database), built on first use with ``db_config.create_readonly_db_engine``.
+
+    Never dispose it: other requests are using it. Build failures are not
+    cached (the next call tries again)."""
+    url = db_url or resolve_database_url()
+    key = (url, str(getattr(settings, "MCP_DATABASE_URL_RO", None) or ""))
+    with _SHARED_READONLY_LOCK:
+        engine = _SHARED_READONLY_ENGINES.get(key)
+        if engine is None:
+            from db_config import create_readonly_db_engine
+
+            engine = create_readonly_db_engine(url)
+            _SHARED_READONLY_ENGINES[key] = engine
+        return engine
+
+
+def reset_shared_readonly_engines() -> None:
+    """Dispose and forget every shared read-only engine (tests, and anything
+    that must drop pooled connections, e.g. after the database moved)."""
+    with _SHARED_READONLY_LOCK:
+        engines = list(_SHARED_READONLY_ENGINES.values())
+        _SHARED_READONLY_ENGINES.clear()
+    for engine in engines:
+        try:
+            engine.dispose()
+        except Exception as exc:  # noqa: BLE001 -- cleanup never raises
+            logger.debug("paper store: shared engine dispose failed: %s", exc)
+
+
 class PaperAccountStore:
 
-    def __init__(self, db_url: Optional[str] = None, *, readonly: bool = False):
+    def __init__(self, db_url: Optional[str] = None, *, readonly: bool = False,
+                 shared_engine: bool = False):
+        """``shared_engine=True`` (read-only only) binds to
+        :func:`shared_readonly_engine` instead of building a private engine;
+        :meth:`release` then leaves it open for the other readers."""
+        if shared_engine and not readonly:
+            raise ValueError("shared_engine requires readonly=True")
         db_url = db_url or resolve_database_url()
         self._readonly = readonly
+        self._shared_engine = shared_engine
         # Saved so any store this instance lazily constructs against the SAME
         # database (e.g. the decision-snapshot store below) binds to the
         # exact db_url THIS instance was built with, rather than
@@ -461,7 +513,9 @@ class PaperAccountStore:
         # database -- the same bug class _init_transactions_bridge's own
         # docstring documents and fixes for the transactions_store bridge.
         self._db_url = db_url
-        if readonly:
+        if readonly and shared_engine:
+            self.engine = shared_readonly_engine(db_url)
+        elif readonly:
             from db_config import create_readonly_db_engine
             self.engine = create_readonly_db_engine(db_url)
         else:
@@ -491,6 +545,16 @@ class PaperAccountStore:
             self._ensure_account_exists()
             if getattr(settings, "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", False):
                 self._init_transactions_bridge(db_url)
+
+    def release(self) -> None:
+        """Release this store's connection pool when it owns one; a shared
+        read-only engine stays open for the other readers. Never raises."""
+        if self._shared_engine:
+            return
+        try:
+            self.engine.dispose()
+        except Exception as exc:  # noqa: BLE001 -- cleanup must not mask a result
+            logger.debug("paper store: engine dispose failed: %s", exc)
 
     def _ensure_entry_snapshot_order_index(self) -> None:
         """Index ``paper_entry_snapshots.client_order_id`` on a pre-existing
