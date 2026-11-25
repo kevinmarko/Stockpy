@@ -276,3 +276,40 @@ def test_predict_score_single_ticker_is_neutral_not_plus_one():
     assert ranks.isna().all()
     out = LGBMRankerSignal().compute(pd.Series({"Symbol": "ONLY"}), _ctx_with_scores(ranks.to_dict()))
     assert out.score == 0.0
+
+
+def test_pre_compute_keys_scores_by_symbol_on_a_range_indexed_universe(monkeypatch):
+    """Production universes are RangeIndex frames with a ``Symbol`` column
+    (``compile_dashboard`` builds dashboard_df from a row list;
+    ``advisory_inputs`` builds ``pd.DataFrame(rows)``). ``compute()`` looks a
+    ticker up by its Symbol, so the scores must be keyed by Symbol, not by the
+    integer row label -- otherwise every lookup misses and the module scores
+    the neutral 0.5 rank for every ticker (docs/known_issues/
+    lgbm_ranker_signal_range_index_keys_2026_11.md)."""
+    import ml.feature_engineering as fe
+    import ml.lgbm_ranker as ml_lgbm
+
+    seen = {}
+
+    class _Model:
+        def predict_score(self, feat_df):
+            seen["index"] = list(feat_df.index)
+            return pd.Series([0.9, 0.1], index=feat_df.index)
+
+    monkeypatch.setattr("signals.lgbm_ranker._registry_deployable", lambda: True)
+    monkeypatch.setattr(
+        ml_lgbm.LGBMCrossSectionalRanker, "load_latest", staticmethod(lambda *a, **k: _Model())
+    )
+    monkeypatch.setattr(
+        fe, "build_pit_feature_matrix", lambda universe_df, **k: pd.DataFrame(index=universe_df.index)
+    )
+    universe = pd.DataFrame({"Symbol": ["AAPL", "MSFT"], "Close": [1.0, 2.0]})  # RangeIndex
+    ctx = SignalContext.__new__(SignalContext)
+    ctx.macro = None
+    sig = LGBMRankerSignal()
+    sig.pre_compute(universe, ctx)
+
+    assert seen["index"] == ["AAPL", "MSFT"]
+    assert ctx.lgbm_scores == {"AAPL": 0.9, "MSFT": 0.1}
+    out = sig.compute(universe.iloc[0], ctx)
+    assert out.score == pytest.approx(0.8)
