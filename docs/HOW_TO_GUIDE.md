@@ -660,6 +660,25 @@ The harness also runs walk-forward analysis (rolling train/test splits) and repo
 
 Paper trading = running with real market data and real logic, but simulated money (no real orders). This is mandatory before going live.
 
+### The Paper Broker screen
+
+**Where:** Trade → Paper Broker. The strip at the top shows equity, cash and buying power. Below it:
+
+- **Portfolio** (default): the summary first (net and gross exposure, unrealized and realized P&L,
+  win rate, and the main_pipeline track record "N of 50"), then allocation by owner. One paper
+  account holds several owners: the main pipeline, pilot sleeves, module sleeves, rule-arm sleeves
+  and manual trades. Only **main pipeline** trades count toward the track record and position sizing,
+  so it is marked "counts". Click an owner to filter the position list; click a symbol in the movers
+  or concentration lists to open it. The position list on the left searches, filters by owner,
+  merges the same symbol across owners and sorts; the right pane shows the selected symbol's legs,
+  entry date, holding days, the main pipeline's ATR stop and distance to it, a price chart since
+  entry, and its orders and closed trades. **Buy** / **Sell** open the Trade tab with it quoted.
+- **Trade**: Quick Trade for any FMP-quotable symbol (manual, paper only).
+- **Orders**, **Closed trades** (with the Autopsy link) and **Trade quality controls**.
+
+Values that can't be measured (no quote, no entry ATR, no stored prices) say "unavailable" with the
+reason rather than showing 0.
+
 ### Start paper trading
 
 1. No broker credentials are needed: the automated pipeline trades on the local FMP paper ledger (Alpaca was removed 2026-09-30).

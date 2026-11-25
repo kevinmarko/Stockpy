@@ -3,6 +3,29 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 import { MemoryRouter } from "react-router";
 import { PaperBroker } from "./PaperBroker";
 import { api } from "../api/client";
+import { MOCK_PAPER_PORTFOLIO, MOCK_PAPER_PORTFOLIO_ERROR, mockPaperPositionNotHeld } from "../api/mock";
+import type { PaperPortfolioResponse } from "../api/types";
+
+/** An empty, healthy portfolio (no positions) for tests that are about something else. */
+const EMPTY_PORTFOLIO: PaperPortfolioResponse = { ...MOCK_PAPER_PORTFOLIO_ERROR, error: null, track_record: { closed: 0, target: 50, reason: null } };
+
+/** One AAPL main_pipeline position, shaped like the live portfolio payload. */
+const AAPL_PORTFOLIO: PaperPortfolioResponse = {
+  ...MOCK_PAPER_PORTFOLIO,
+  positions: [
+    {
+      symbol: "AAPL", strategy_id: "main_pipeline", owner_kind: "main_pipeline", owner_label: "main_pipeline",
+      counts_toward_track_record: true, side: "long", qty: 100, avg_cost: 150, current_price: 155,
+      market_value: 15500, unrealized_pl: 500, unrealized_pl_pct: 0.0333, pct_of_equity: 0.1476,
+      entry_ts: "2026-08-10T15:00:00+00:00", holding_days: 2,
+    },
+  ],
+  owners: [
+    { owner_kind: "main_pipeline", label: "Main pipeline", counts_toward_track_record: true, positions: 1, strategies: 1,
+      long_value: 15500, short_value: 0, net_value: 15500, pct_of_equity: 0.1476, unrealized_pl: 500, unpriced_positions: 0 },
+  ],
+  unpriced_positions: 0,
+} as PaperPortfolioResponse;
 
 vi.mock("../api/client", async (importOriginal) => {
   // Real `ApiError` re-export preserved (rather than a fully synthetic mock)
@@ -14,6 +37,9 @@ vi.mock("../api/client", async (importOriginal) => {
     api: {
       getPaperBrokerAccount: vi.fn(),
       getPaperBrokerPositions: vi.fn(),
+      // Portfolio tab (analytics band + position workbench).
+      getPaperPortfolio: vi.fn(),
+      getPaperPositionDetail: vi.fn(),
       getPaperBrokerOrders: vi.fn(),
       getPaperBrokerClosedTrades: vi.fn(),
       resetPaperBroker: vi.fn(),
@@ -40,6 +66,8 @@ describe("PaperBroker", () => {
     // Default: no closed trades. Individual tests override this to assert
     // populated/loading/error states for the Closed Trades section.
     vi.mocked(api.getPaperBrokerClosedTrades).mockResolvedValue([]);
+    vi.mocked(api.getPaperPortfolio).mockResolvedValue(EMPTY_PORTFOLIO);
+    vi.mocked(api.getPaperPositionDetail).mockImplementation(async (sym: string) => mockPaperPositionNotHeld(sym));
     // SymbolInput's shared universe fetch -- give it a default resolved value
     // so its lazy `loadUniverse()` effect never hits an unmocked call.
     vi.mocked(api.getUniverse).mockResolvedValue({ symbols: [] });
@@ -105,25 +133,31 @@ describe("PaperBroker", () => {
       },
     ]);
 
+    vi.mocked(api.getPaperPortfolio).mockResolvedValue(AAPL_PORTFOLIO);
+
     render(
       <MemoryRouter>
         <PaperBroker />
       </MemoryRouter>
     );
 
-    // Summary cards
+    // Account strip
     expect(await screen.findByText("$105,000.00")).toBeInTheDocument();
     expect(screen.getByText("$50,000.00")).toBeInTheDocument();
 
-    // Positions
-    expect(screen.getAllByText("AAPL")).toHaveLength(2); // Position and order
-    expect(screen.getByText("$155.00")).toBeInTheDocument(); // current price
-    expect(screen.getAllByText("strategy_A")).toHaveLength(2); // Position and order attribution
+    // Portfolio tab (default): the position is in the workbench list, under its owner.
+    const rows = await screen.findAllByTestId("position-row");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toHaveTextContent("AAPL");
+    expect(api.getPaperPositionDetail).toHaveBeenCalledWith("AAPL"); // auto-selected
 
-    // Orders
-    expect(screen.getAllByText("BUY")).toHaveLength(2); // Order and closed trade
+    // Orders tab
+    fireEvent.click(screen.getByTestId("paper-view-orders"));
+    expect(await screen.findByText("strategy_A")).toBeInTheDocument();
+    expect(screen.getByText("BUY")).toBeInTheDocument();
 
-    // Closed Trades
+    // Closed trades tab
+    fireEvent.click(screen.getByTestId("paper-view-closed"));
     expect(await screen.findByText("TSLA")).toBeInTheDocument();
     expect(screen.getByText("untagged")).toBeInTheDocument();
     expect(screen.getByText("$100.00")).toBeInTheDocument(); // realized P&L
@@ -166,7 +200,7 @@ describe("PaperBroker", () => {
     ]);
 
     render(
-      <MemoryRouter>
+      <MemoryRouter initialEntries={["/paper-broker?view=orders"]}>
         <PaperBroker />
       </MemoryRouter>
     );
@@ -174,6 +208,39 @@ describe("PaperBroker", () => {
     expect(await screen.findByTestId("paper-order-price-rej_1")).toHaveTextContent("—");
     expect(screen.getByTestId("paper-order-price-fill_1")).toHaveTextContent("$227.50");
     expect(screen.queryByText("$0.00")).not.toBeInTheDocument();
+  });
+
+  it("the old #trade-quality-controls link opens the Controls tab", async () => {
+    vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({ equity: 100000, cash: 100000, buying_power: 100000 });
+    vi.mocked(api.getPaperBrokerOrders).mockResolvedValue([]);
+    render(
+      <MemoryRouter initialEntries={["/paper-broker#trade-quality-controls"]}>
+        <PaperBroker />
+      </MemoryRouter>
+    );
+    expect(await screen.findByTestId("paper-view-controls")).toHaveAttribute("aria-selected", "true");
+    expect(document.getElementById("trade-quality-controls")).not.toBeNull();
+  });
+
+  it("Buy in the position workbench hands the symbol to Quick Trade", async () => {
+    vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({ equity: 105000, cash: 50000, buying_power: 100000 });
+    vi.mocked(api.getPaperBrokerOrders).mockResolvedValue([]);
+    vi.mocked(api.getPaperPortfolio).mockResolvedValue(AAPL_PORTFOLIO);
+    vi.mocked(api.getPaperPositionDetail).mockResolvedValue({
+      ...mockPaperPositionNotHeld("AAPL"),
+      legs: AAPL_PORTFOLIO.positions.map((p) => ({ ...p, stop: null, stop_reason: "entry ATR unavailable" })),
+      net_qty: 100,
+      net_value: 15500,
+    });
+    vi.mocked(api.getDataQuotes).mockResolvedValue({ AAPL: { symbol: "AAPL", price: 155, is_stale: false } } as never);
+    render(
+      <MemoryRouter>
+        <PaperBroker />
+      </MemoryRouter>
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /^Buy$/ }));
+    await waitFor(() => expect(api.getDataQuotes).toHaveBeenCalledWith(["AAPL"]));
+    expect(await screen.findByText("Buy AAPL Stock")).toBeInTheDocument();
   });
 
   it("opens reset modal and calls reset", async () => {
@@ -247,7 +314,7 @@ describe("PaperBroker", () => {
     vi.mocked(api.getPaperBrokerOrders).mockResolvedValue([]);
 
     render(
-      <MemoryRouter>
+      <MemoryRouter initialEntries={["/paper-broker?view=trade"]}>
         <PaperBroker />
       </MemoryRouter>
     );
@@ -282,7 +349,7 @@ describe("PaperBroker", () => {
     );
 
     render(
-      <MemoryRouter>
+      <MemoryRouter initialEntries={["/paper-broker?view=trade"]}>
         <PaperBroker />
       </MemoryRouter>
     );
@@ -329,7 +396,7 @@ describe("PaperBroker", () => {
     );
 
     render(
-      <MemoryRouter>
+      <MemoryRouter initialEntries={["/paper-broker?view=trade"]}>
         <PaperBroker />
       </MemoryRouter>
     );
@@ -360,7 +427,7 @@ describe("PaperBroker", () => {
     // results) applies, matching a genuinely unrecognized/garbled ticker.
 
     render(
-      <MemoryRouter>
+      <MemoryRouter initialEntries={["/paper-broker?view=trade"]}>
         <PaperBroker />
       </MemoryRouter>
     );
@@ -470,7 +537,7 @@ describe("PaperBroker", () => {
     vi.mocked(api.getDataQuotes).mockResolvedValue({});
 
     render(
-      <MemoryRouter>
+      <MemoryRouter initialEntries={["/paper-broker?view=trade"]}>
         <PaperBroker />
       </MemoryRouter>
     );
@@ -498,13 +565,13 @@ describe("PaperBroker", () => {
       return new Promise<T>(() => {});
     }
 
-    it("shows a loading placeholder for positions while the fetch is pending", async () => {
+    it("shows a loading placeholder for the portfolio while the fetch is pending", async () => {
       vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({
         equity: 100000,
         cash: 100000,
         buying_power: 100000,
       });
-      vi.mocked(api.getPaperBrokerPositions).mockReturnValue(pending());
+      vi.mocked(api.getPaperPortfolio).mockReturnValue(pending());
       vi.mocked(api.getPaperBrokerOrders).mockResolvedValue([]);
 
       render(
@@ -513,16 +580,16 @@ describe("PaperBroker", () => {
         </MemoryRouter>
       );
 
-      expect(await screen.findByText("Loading positions...")).toBeInTheDocument();
+      expect(await screen.findByText("Loading portfolio...")).toBeInTheDocument();
     });
 
-    it("shows an inline error message for positions when the fetch rejects", async () => {
+    it("shows an inline error message for the portfolio when the fetch rejects", async () => {
       vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({
         equity: 100000,
         cash: 100000,
         buying_power: 100000,
       });
-      vi.mocked(api.getPaperBrokerPositions).mockRejectedValue(new Error("positions boom"));
+      vi.mocked(api.getPaperPortfolio).mockRejectedValue(new Error("portfolio boom"));
       vi.mocked(api.getPaperBrokerOrders).mockResolvedValue([]);
 
       render(
@@ -531,7 +598,7 @@ describe("PaperBroker", () => {
         </MemoryRouter>
       );
 
-      expect(await screen.findByText(/Failed to load positions: positions boom/i)).toBeInTheDocument();
+      expect(await screen.findByText(/Failed to load portfolio: portfolio boom/i)).toBeInTheDocument();
     });
 
     it("shows a loading placeholder for closed trades while the fetch is pending", async () => {
@@ -545,7 +612,7 @@ describe("PaperBroker", () => {
       vi.mocked(api.getPaperBrokerClosedTrades).mockReturnValue(pending());
 
       render(
-        <MemoryRouter>
+        <MemoryRouter initialEntries={["/paper-broker?view=closed"]}>
           <PaperBroker />
         </MemoryRouter>
       );
@@ -564,7 +631,7 @@ describe("PaperBroker", () => {
       vi.mocked(api.getPaperBrokerClosedTrades).mockRejectedValue(new Error("closed trades boom"));
 
       render(
-        <MemoryRouter>
+        <MemoryRouter initialEntries={["/paper-broker?view=closed"]}>
           <PaperBroker />
         </MemoryRouter>
       );

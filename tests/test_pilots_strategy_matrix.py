@@ -579,6 +579,16 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # below. `pilots` is allowed here for that one narrow composition,
         # matching pilots.discovery's identical precedent above.
         allowed = allowed | {"data", "pilots", "datetime", "execution"}
+    if module_name == "paper_portfolio":
+        # pilots.paper_portfolio (the Paper Broker portfolio workbench) reads,
+        # all in lazy function-local imports: data.paper_account_store
+        # (readonly) and data.historical_store (readonly, stored bars only);
+        # execution.paper_entry_rules for the ATR-stop constants and the
+        # sector normalizer (stdlib + execution.agentic_preflight, no engine);
+        # scripts.feature_freeze_status for the track-record count and the
+        # stored-fundamentals sector read (the same tool GET /readiness
+        # uses). datetime is stdlib.
+        allowed = allowed | {"data", "execution", "scripts", "datetime"}
     if module_name == "paper_equity_order":
         # pilots.paper_equity_order (the equity-only Quick Trade order path,
         # split off the options desk in 2026-09) imports exactly the three

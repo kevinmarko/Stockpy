@@ -6332,6 +6332,51 @@ def get_paper_broker_closed_trades(symbol: Optional[str] = None, limit: int = 10
     from pilots.paper_broker import get_closed_trades
     return get_closed_trades(symbol=symbol, limit=limit)
 
+@app.get("/pilots/paper-broker/portfolio", dependencies=[Depends(require_read_token)])
+def get_paper_broker_portfolio() -> Dict[str, Any]:
+    """Paper portfolio workbench: exposure, owners, movers, concentration,
+    realized and the main_pipeline track record (pilots/paper_portfolio.py).
+    Never 500s: a failure is the empty shape with ``error`` set."""
+    try:
+        from pilots.paper_portfolio import compute_portfolio
+        return compute_portfolio()
+    except Exception as exc:  # noqa: BLE001 -- honest empty shape, never a 500
+        logger.warning("GET /pilots/paper-broker/portfolio failed: %s", exc)
+        try:
+            from pilots.paper_portfolio import portfolio_fallback
+            return portfolio_fallback(exc)
+        except Exception:  # noqa: BLE001 -- the helper itself failed to import
+            return {"generated_at": datetime.now(timezone.utc).isoformat(),
+                    "error": f"paper portfolio unavailable: {type(exc).__name__}: {exc}",
+                    "account": None, "unrealized_pl": None, "unpriced_positions": 0,
+                    "positions": [], "owners": [], "contributors": [], "detractors": [],
+                    "concentration": {"largest": None, "top5_pct": None, "multi_owner_symbols": []},
+                    "realized": {"trades": 0, "realized_pnl": None, "wins": 0, "losses": 0,
+                                 "win_rate": None, "by_close_reason": [],
+                                 "main_pipeline": {"trades": 0, "realized_pnl": None, "win_rate": None}},
+                    "track_record": {"closed": None, "target": None, "reason": "unavailable"}}
+
+@app.get("/pilots/paper-broker/positions/{symbol}/detail", dependencies=[Depends(require_read_token)])
+def get_paper_broker_position_detail(symbol: str) -> Dict[str, Any]:
+    """Every open leg of ``symbol`` across owners, its ATR stop (main_pipeline
+    longs), sector, stored price history, orders and closed trades. A symbol
+    not held now is 200 with ``legs: []``. Never 500s."""
+    try:
+        from pilots.paper_portfolio import compute_position_detail
+        return compute_position_detail(symbol)
+    except Exception as exc:  # noqa: BLE001 -- honest empty shape, never a 500
+        logger.warning("GET /pilots/paper-broker/positions/%s/detail failed: %s", symbol, exc)
+        try:
+            from pilots.paper_portfolio import detail_fallback
+            return detail_fallback(symbol, exc)
+        except Exception:  # noqa: BLE001
+            reason = f"position detail unavailable: {type(exc).__name__}: {exc}"
+            return {"generated_at": datetime.now(timezone.utc).isoformat(),
+                    "symbol": str(symbol or "").upper(), "error": reason, "legs": [],
+                    "net_qty": 0.0, "net_value": None, "sector": None, "sector_reason": reason,
+                    "price_history": None, "price_history_reason": reason,
+                    "orders": [], "closed_trades": []}
+
 @app.get("/pilots/paper-broker/trades/{trade_id}/retrospective", dependencies=[Depends(require_read_token)])
 def get_paper_broker_trade_retrospective(trade_id: int) -> dict[str, Any]:
     """Single composed trade retrospective record with entry context, excursion metrics, and calibration."""

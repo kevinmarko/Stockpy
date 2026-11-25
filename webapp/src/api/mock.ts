@@ -15240,7 +15240,7 @@ export const MOCK_PAPER_POSITION_DETAIL: import("./types").PaperPositionDetailRe
     "distance_pct": 0.0794,
     "multiple": 2.5,
     "atr": 0.2911,
-    "atr_source": "entry"
+    "atr_source": "entry_snapshot"
    },
    "stop_reason": null
   }
