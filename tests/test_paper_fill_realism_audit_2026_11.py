@@ -171,3 +171,53 @@ class TestFilledRetryReturnsStoredFill:
         assert _submit(broker, _intent(client_order_id="r1"), 100.0).status == OrderStatus.REJECTED
         broker.store.reset_account(100_000.0)
         assert _submit(broker, _intent(client_order_id="r1"), 100.0).status == OrderStatus.FILLED
+
+
+# ---------------------------------------------------------------------------
+# F3 / F4 (multi-leg options branch)
+# ---------------------------------------------------------------------------
+_LONG = "XYZ 2026-12-18 $100 CALL"
+_SHORT = "XYZ 2026-12-18 $105 CALL"
+_COMMISSION_2_LEGS = 0.65 * 2  # per contract per leg, 1 contract
+
+
+def _multi_leg(broker, legs, limit, coid="m1"):
+    intent = OrderIntent(
+        strategy_id="opt", symbol="XYZ", side=OrderSide.BUY, qty=1.0,
+        order_type=OrderType.LIMIT, limit_price=limit, client_order_id=coid, legs=legs,
+    )
+    with patch("pilots.price_provider.get_latest_prices", return_value={}):
+        cash0 = broker.store.get_account().cash
+        res = asyncio.run(broker.submit_order(intent))
+        cash1 = broker.store.get_account().cash
+    return res, cash1 - cash0
+
+
+class TestMultiLegLimitBoundsFill:
+    def test_debit_books_at_the_net_not_the_limit(self):
+        broker = _broker()
+        legs = [{"symbol": _LONG, "side": "buy", "price": 3.0},
+                {"symbol": _SHORT, "side": "sell", "price": 1.0}]
+        res, cash_delta = _multi_leg(broker, legs, limit=2.50)
+        assert res.status == OrderStatus.FILLED
+        # Before the fix: 2.50 and -251.30.
+        assert res.filled_avg_price == pytest.approx(2.00)
+        assert cash_delta == pytest.approx(-(200.0 + _COMMISSION_2_LEGS))
+
+    def test_credit_books_at_the_net_not_the_limit(self):
+        broker = _broker()
+        legs = [{"symbol": _LONG, "side": "sell", "price": 2.5},
+                {"symbol": _SHORT, "side": "buy", "price": 1.0}]
+        res, cash_delta = _multi_leg(broker, legs, limit=1.20)
+        assert res.status == OrderStatus.FILLED
+        # Before the fix: 1.20 and +118.70.
+        assert res.filled_avg_price == pytest.approx(1.50)
+        assert cash_delta == pytest.approx(150.0 - _COMMISSION_2_LEGS)
+
+    def test_unmarketable_limit_still_rejects(self):
+        broker = _broker()
+        legs = [{"symbol": _LONG, "side": "buy", "price": 3.0},
+                {"symbol": _SHORT, "side": "sell", "price": 1.0}]
+        res, cash_delta = _multi_leg(broker, legs, limit=1.90)
+        assert res.status == OrderStatus.REJECTED
+        assert cash_delta == 0.0

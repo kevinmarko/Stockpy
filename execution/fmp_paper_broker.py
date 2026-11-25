@@ -294,9 +294,11 @@ class FMPPaperBroker(BrokerBase):
                             f"Limit price {intent.limit_price} not marketable at current net credit {abs(net_price)}",
                             OrderStatus.REJECTED,
                         )
-                    exec_net_price = intent.limit_price if is_debit else -intent.limit_price
-                else:
-                    exec_net_price = net_price
+                # The limit only BOUNDS the fill (checked above); the order books
+                # at the legs' own net price. It used to book AT the limit,
+                # overpaying a debit / under-receiving a credit by the gap
+                # (docs/known_issues/paper_multileg_limit_sets_price_2026_11.md).
+                exec_net_price = net_price
 
                 strike_width = None
                 if len(strikes) >= 2:
