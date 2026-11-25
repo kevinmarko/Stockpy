@@ -18,11 +18,8 @@ from typing import Optional, Tuple, List
 logger = logging.getLogger("Simulation_Engine")
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
-try:
-    import vectorbt as vbt
-except ImportError:
-    logger.warning("vectorbt not installed. Run: pip install vectorbt")
-
+# vectorbt is imported lazily inside ``optimize_strategy_vectorbt`` (its only user): the
+# import costs ~2 s (numba/IPython/plotly) and most importers of this module never run it.
 try:
     import backtrader as bt
 except ImportError:
@@ -115,6 +112,14 @@ def optimize_strategy_vectorbt(price_series: pd.Series, market_cap: Optional[flo
     """
     print_survivorship_warning_for_backtest(price_series.index)
     print("\n--- Running VectorBT Matrix Optimization ---")
+
+    # Resolve the import here, before any broad ``except`` can swallow it: a missing
+    # vectorbt must surface as an error (the caller decides), never as a result.
+    try:
+        import vectorbt as vbt
+    except ImportError:
+        logger.warning("vectorbt not installed. Run: pip install vectorbt")
+        raise
 
     # Define a range of Fast and Slow moving averages to test
     fast_windows = np.arange(10, 30, step=5)

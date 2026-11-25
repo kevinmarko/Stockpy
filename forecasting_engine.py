@@ -76,8 +76,10 @@ import numpy as np
 import pandas as pd
 from statsmodels.tsa.arima.model import ARIMA
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
-from sklearn.preprocessing import MinMaxScaler
-from typing import Dict, Any, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Dict, Any, Iterator, List, Mapping, Optional, Sequence, Tuple, Union, TYPE_CHECKING
+
+if TYPE_CHECKING:  # annotation only; the runtime imports are function-local (keeps sklearn off the import path)
+    from sklearn.preprocessing import MinMaxScaler
 
 # No module-level warnings.filterwarnings("ignore") / logging.basicConfig():
 # importing this module used to silence EVERY warning process-wide and
@@ -1080,7 +1082,7 @@ class ForecastingEngine:
         df_features: pd.DataFrame,
         feature_cols: list,
         n_reserve: int,
-    ) -> Tuple[MinMaxScaler, MinMaxScaler, pd.DataFrame]:
+    ) -> "Tuple[MinMaxScaler, MinMaxScaler, pd.DataFrame]":
         """Fit MinMax scalers on the TRAINING span only (everything except the
         last ``n_reserve`` rows = lookback + max_horizon).
 
@@ -1105,6 +1107,7 @@ class ForecastingEngine:
                 f"Not enough history ({len(df_features)} rows) to reserve "
                 f"{n_reserve} inference rows and still fit a scaler on train."
             )
+        from sklearn.preprocessing import MinMaxScaler  # lazy: keeps sklearn off the import path
         train_df = df_features.iloc[:-n_reserve]
         scaler_X = MinMaxScaler(feature_range=(0, 1)).fit(train_df[feature_cols].values)
         scaler_y = MinMaxScaler(feature_range=(0, 1)).fit(train_df[['Close']].values)
@@ -1561,6 +1564,7 @@ class ForecastingEngine:
             # last available close). All of it is past data relative to the
             # origin, so this is lookahead-free for the emitted forecast, and
             # the range covers the inference window's own (latest) values.
+            from sklearn.preprocessing import MinMaxScaler  # lazy: keeps sklearn off the import path
             scaler_X = MinMaxScaler(feature_range=(0, 1)).fit(df_features[feature_cols].values)
             scaler_y = MinMaxScaler(feature_range=(0, 1)).fit(df_features[['Close']].values)
             scaled_X_all = scaler_X.transform(df_features[feature_cols].values)
