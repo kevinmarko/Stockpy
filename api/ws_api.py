@@ -319,14 +319,16 @@ async def ws_live_chat_endpoint(
     auth_header = websocket.headers.get("authorization")
     client_host = websocket.client.host if websocket.client else None
     if not _check_ws_token(token, auth_header, client_host):
-        await websocket.close(code=4003)
+        # Accept-then-close so the browser sees 4003, not a 1006 retry loop
+        # (docs/known_issues/ws_live_chat_close_before_accept_2026_11.md).
+        await _reject_ws(websocket)
         logger.warning("ws_live_chat_endpoint: rejected unauthenticated connection")
         return
 
     if not getattr(settings, "AI_GENERATION_API_ENABLED", True) or not getattr(
         settings, "GEMINI_LIVE_CHAT_ENABLED", True
     ):
-        await websocket.close(code=4003)
+        await _reject_ws(websocket)
         logger.warning("ws_live_chat_endpoint: rejected because AI generation or Live Chat is disabled")
         return
 
