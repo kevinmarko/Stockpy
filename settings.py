@@ -704,6 +704,34 @@ class Settings(BaseSettings):
             "stale last price. 0 disables the check. Paper ledger only."
         ),
     )
+    # Extended-hours paper trading (2026-11-25, .claude/paper_extended_hours_implementation_plan.md).
+    PAPER_EXT_MAX_SPREAD_BPS: float = Field(
+        default=75.0,
+        gt=0.0,
+        description=(
+            "Extended-hours paper fills: a symbol whose aftermarket bid/ask spread (over the mid) "
+            "is wider than this many basis points is skipped (ext_spread_too_wide), never filled. "
+            "Measured 2026-11-25 08:47 ET: median 88 bps; 31 of 68 held/watchlist names within 75."
+        ),
+    )
+    PAPER_EXT_MAX_QUOTE_AGE_SECONDS: float = Field(
+        default=300.0,
+        gt=0.0,
+        description=(
+            "Extended-hours paper fills only: an aftermarket bid/ask older than this many seconds "
+            "(re-checked at every use, not only at fetch) is skipped (ext_stale_quote), never "
+            "filled. Cannot be disabled. Phase 0 (2026-11-25) median quote age: 94 s. The regular "
+            "session keeps PAPER_FILL_MAX_QUOTE_AGE_SECONDS."
+        ),
+    )
+    PAPER_EXT_LIMIT_BUFFER_BPS: float = Field(
+        default=10.0,
+        ge=0.0,
+        description=(
+            "Extended-hours paper orders are LIMIT orders: BUY limit = ask x (1 + buffer), SELL "
+            "limit = bid x (1 - buffer). The fill is at the bid/ask, bounded by the limit."
+        ),
+    )
     # 2026-11-16: FMP's /quote for ET (Energy Transfer) froze at 2026-10-16
     # while yfinance kept trading it, so every hourly RISK REDUCE close of
     # the open ET paper position was rejected as a ~31-day-old quote.

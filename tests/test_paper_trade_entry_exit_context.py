@@ -229,8 +229,8 @@ def test_order_intent_field_is_last_and_optional():
     names = [f.name for f in fields(OrderIntent)]
     # decision_context follows every trading field; only the (equally
     # optional, default-False) forward-test allow_short and the A/B/C
-    # experiment_arm tag come after it.
-    assert names[-3:] == ["decision_context", "allow_short", "experiment_arm"]
+    # experiment_arm tag and the paper session (extended hours) come after it.
+    assert names[-4:] == ["decision_context", "allow_short", "experiment_arm", "session"]
     assert len(names) == len(set(names))
     intent = OrderIntent(strategy_id="s", symbol="AAPL", side=OrderSide.BUY, qty=1.0)
     assert intent.decision_context is None

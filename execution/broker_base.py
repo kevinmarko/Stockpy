@@ -110,6 +110,12 @@ class OrderIntent:
     # FMPPaperBroker forwards it to ``apply_fill`` so the paper order,
     # position, entry snapshot and closed trade carry it. ``None`` = untagged.
     experiment_arm: Optional[str] = None
+    # Paper session the order is for: ``None`` (or "regular") = regular hours,
+    # exactly today's behavior; ``"pre"`` / ``"post"`` = an extended-hours paper
+    # order, which FMPPaperBroker fills only as a LIMIT against the real
+    # bid/ask (execution/extended_quotes.py). Only paper callers set it; the
+    # Robinhood queue never does. Not part of ``make_client_order_id``.
+    session: Optional[str] = None
 
 
 @dataclass
@@ -123,6 +129,14 @@ class OrderResult:
     submitted_at: Optional[datetime] = None
     filled_at: Optional[datetime] = None
     error_message: Optional[str] = None
+    # Extended-hours paper results only (FMPPaperBroker). On a fill, the
+    # bid/ask the fill used -- {"session", "bid", "ask", "bid_size",
+    # "ask_size", "quote_ts" (ISO UTC), "quote_age_s", "spread_bps",
+    # "limit_price", "fill_side" ("ask" BUY / "bid" SELL),
+    # "qty_over_touch_size"}. On a rejection, {"session", "reject_reason"
+    # (a code from execution/extended_quotes.py), <the quote fields known>}.
+    # None on every other result.
+    quote_context: Optional[dict] = None
 
 
 @dataclass

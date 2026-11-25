@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import pytest
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 from unittest.mock import MagicMock
 
 import pandas as pd
@@ -29,6 +30,8 @@ from execution.broker_base import (
 )
 from execution.risk_gate import ACCOUNT_LEVEL_CHECKS, HaltState, PreTradeRiskGate, RiskContext
 from settings import settings
+
+_ET = ZoneInfo("America/New_York")
 
 
 @pytest.fixture(autouse=True)
@@ -854,6 +857,166 @@ class TestMarketHoursCheck:
         ctx = RiskContext(timestamp=after_close)
         result = gate.market_hours_check(_buy(), ctx)
         assert not result.passed
+
+
+class TestMarketHoursPaperExtendedSession:
+    """RiskContext.paper_session: paper extended hours only; default unchanged.
+
+    The extended pass needs context.paper_session == intent.session in
+    {"pre","post"}, PAPER_TRADING and the WALL
+    clock (execution.risk_gate._wall_clock_utc, patched here) in that session;
+    anything else is the unchanged RTH rule."""
+
+    _PRE = datetime(2024, 1, 17, 12, 0, 0, tzinfo=timezone.utc)  # Wed 07:00 ET
+    _POST = datetime(2024, 1, 17, 22, 0, 0, tzinfo=timezone.utc)  # Wed 17:00 ET
+
+    @pytest.fixture(autouse=True)
+    def _enabled(self, monkeypatch):
+        monkeypatch.setattr(settings, "PAPER_TRADING", True)
+        # Default: the wall clock is the context time; tests override.
+        self._wall = None
+        monkeypatch.setattr("execution.risk_gate._wall_clock_utc", lambda: self._wall)
+
+    def _gate(self):
+        return PreTradeRiskGate(enforce_market_hours=True)
+
+    @staticmethod
+    def _ext_buy(session):
+        i = _buy()
+        i.session = session
+        return i
+
+    def _check(self, session, ctx_session, ts, wall=None):
+        self._wall = wall or ts
+        return self._gate().market_hours_check(
+            self._ext_buy(session), RiskContext(timestamp=ts, paper_session=ctx_session))
+
+    def test_pre_session_passes_when_clock_agrees(self, monkeypatch):
+        monkeypatch.setattr("shared.market_hours.paper_session", lambda now, **kw: "pre")
+        r = self._check("pre", "pre", self._PRE)
+        assert r.passed
+        assert r.reason == "paper extended session pre: 07:00 ET"
+
+    def test_post_session_passes_when_clock_agrees(self, monkeypatch):
+        monkeypatch.setattr("shared.market_hours.paper_session", lambda now, **kw: "post")
+        assert self._check("post", "post", self._POST).passed
+
+    def test_mismatch_blocks_and_digest_parser_still_matches(self, monkeypatch):
+        from execution.gate_digest import _p_market_hours
+
+        monkeypatch.setattr("shared.market_hours.paper_session", lambda now, **kw: "post")
+        r = self._check("pre", "pre", self._PRE)
+        assert not r.passed
+        assert r.reason.startswith("market closed:")
+        class _Out:
+            pass
+        assert _p_market_hours(r.reason, _Out()) is True
+
+    def test_closed_clock_blocks(self, monkeypatch):
+        monkeypatch.setattr("shared.market_hours.paper_session", lambda now, **kw: None)
+        assert not self._check("pre", "pre", self._PRE).passed
+
+    def test_clock_failure_fails_closed(self, monkeypatch):
+        def boom(now, **kw):
+            raise RuntimeError("calendar")
+
+        monkeypatch.setattr("shared.market_hours.paper_session", boom)
+        r = self._check("pre", "pre", self._PRE)
+        assert not r.passed and r.reason.startswith("market closed:")
+
+    def test_intent_session_mismatch_uses_rth_rule(self, monkeypatch):
+        seen = []
+        monkeypatch.setattr("shared.market_hours.paper_session",
+                            lambda now, **kw: seen.append(now) or "pre")
+        for intent_session in (None, "post", "regular"):
+            r = self._check(intent_session, "pre", self._PRE)
+            assert not r.passed
+            assert "outside RTH (09:30" in r.reason
+        assert seen == []  # the session clock is never consulted
+
+    def test_not_paper_trading_blocks(self, monkeypatch):
+        monkeypatch.setattr(settings, "PAPER_TRADING", False)
+        monkeypatch.setattr("shared.market_hours.paper_session", lambda now, **kw: "pre")
+        r = self._check("pre", "pre", self._PRE)
+        assert not r.passed and "outside RTH (09:30" in r.reason
+
+    def test_uses_wall_clock_not_context_timestamp(self, monkeypatch):
+        # Real session clock, regular session closed (no network).
+        monkeypatch.setattr("shared.market_hours.is_us_market_open_now", lambda now: False)
+        seen = []
+        import shared.market_hours as mh
+        real = mh.paper_session
+        monkeypatch.setattr(mh, "paper_session", lambda now, **kw: seen.append(now) or real(now, **kw))
+        ctx_ts = datetime(2026, 11, 30, 19, 55, tzinfo=_ET).astimezone(timezone.utc)
+        wall = datetime(2026, 11, 30, 20, 10, tzinfo=_ET).astimezone(timezone.utc)
+        r = self._check("post", "post", ctx_ts, wall=wall)
+        assert not r.passed
+        assert r.reason.startswith("market closed:")
+        assert seen == [wall]
+        ok = self._check("post", "post", ctx_ts, wall=ctx_ts)
+        assert ok.passed and ok.reason == "paper extended session post: 19:55 ET"
+
+    def test_default_context_blocks_premarket_like_before(self):
+        # The Robinhood queue never sets paper_session: 07:00 ET stays blocked.
+        r = self._gate().market_hours_check(_buy(), RiskContext(timestamp=self._PRE))
+        assert not r.passed
+        assert "outside RTH (09:30" in r.reason
+
+    def test_regular_label_does_not_relax_rth(self, monkeypatch):
+        monkeypatch.setattr("shared.market_hours.paper_session", lambda now, **kw: "pre")
+        assert not self._check("regular", "regular", self._PRE).passed
+
+    def test_rth_unchanged_with_paper_session_none(self):
+        assert self._gate().market_hours_check(_buy(), RiskContext(timestamp=_rth_timestamp())).passed
+
+    def test_extended_pass_never_reads_network_market_hours(self, monkeypatch):
+        # The gate runs inside OrderManager's async submit: it must use the
+        # offline regular-session reading, never is_us_market_open_now (FMP).
+        calls = []
+
+        def network(now):
+            calls.append(now)
+            raise AssertionError("risk gate must not call is_us_market_open_now")
+
+        monkeypatch.setattr("shared.market_hours.is_us_market_open_now", network)
+        pre = datetime(2026, 11, 30, 7, 0, tzinfo=_ET).astimezone(timezone.utc)
+        r = self._check("pre", "pre", pre)
+        assert r.passed and r.reason == "paper extended session pre: 07:00 ET"
+        post = datetime(2026, 11, 30, 17, 0, tzinfo=_ET).astimezone(timezone.utc)
+        assert self._check("post", "post", post).passed
+        # Inside RTH the offline reading says open -> "regular": a pre intent blocks.
+        rth = datetime(2026, 11, 30, 11, 0, tzinfo=_ET).astimezone(timezone.utc)
+        self._wall = rth
+        assert self._gate().market_hours_check(
+            self._ext_buy("pre"), RiskContext(timestamp=self._PRE, paper_session="pre")).passed is False
+        assert calls == []
+
+    def test_offline_reading_is_passed_to_session_clock(self, monkeypatch):
+        seen = []
+        monkeypatch.setattr("shared.market_hours.offline_us_market_open", lambda now: "OFFLINE")
+        monkeypatch.setattr("shared.market_hours.paper_session",
+                            lambda now, **kw: seen.append(kw) or "pre")
+        assert self._check("pre", "pre", self._PRE).passed
+        assert seen == [{"regular_open": "OFFLINE"}]
+
+    def test_not_paper_trading_blocks_with_real_session_clock(self, monkeypatch):
+        monkeypatch.setattr(settings, "PAPER_TRADING", False)
+        pre = datetime(2026, 11, 30, 7, 0, tzinfo=_ET).astimezone(timezone.utc)
+        r = self._check("pre", "pre", pre)
+        assert not r.passed and "outside RTH (09:30" in r.reason
+
+    def test_intent_without_session_blocked_under_pre_context_real_clock(self):
+        pre = datetime(2026, 11, 30, 7, 0, tzinfo=_ET).astimezone(timezone.utc)
+        r = self._check(None, "pre", pre)
+        assert not r.passed and "outside RTH (09:30" in r.reason
+
+    def test_queue_builder_never_sets_paper_session(self):
+        import pathlib
+
+        src = pathlib.Path(__file__).resolve().parents[1] / "execution" / "queue_builder.py"
+        text = src.read_text()
+        assert "paper_session" not in text
+        assert "session=" not in text
 
 
 # ---------------------------------------------------------------------------

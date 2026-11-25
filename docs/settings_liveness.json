@@ -13,9 +13,9 @@
   ],
   "counts": {
     "live_safe": 372,
-    "no_op": 2,
-    "restart_required": 77,
-    "total": 451
+    "no_op": 3,
+    "restart_required": 79,
+    "total": 454
   },
   "dynamic_sites": [
     {
@@ -208,7 +208,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 440,
+  "files_scanned": 441,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MACRO_SCORE_PENALTY",
@@ -585,18 +585,19 @@
     "WIKIPEDIA_ATTENTION_LOOKBACK_DAYS"
   ],
   "no_op": [
+    "PAPER_EXT_LIMIT_BUFFER_BPS",
     "PROMPT_MAX_CHARS",
     "SENTIMENT_PIT_MIN_MONTHS"
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 999,
+    "attr": 1001,
     "factory_param": 4,
-    "getattr_const": 422,
+    "getattr_const": 423,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
-    "attr": 281,
+    "attr": 283,
     "factory_param": 4,
     "getattr_const": 230,
     "os_environ": 2
@@ -728,7 +729,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:252",
+        "site": "execution/risk_gate.py:265",
         "via": []
       }
     ],
@@ -1978,7 +1979,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:262",
+        "site": "execution/risk_gate.py:275",
         "via": []
       }
     ],
@@ -2174,7 +2175,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:247",
+        "site": "execution/risk_gate.py:260",
         "via": []
       }
     ],
@@ -2185,7 +2186,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:257",
+        "site": "execution/risk_gate.py:270",
         "via": []
       }
     ],
@@ -2196,7 +2197,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:244",
+        "site": "execution/risk_gate.py:257",
         "via": []
       }
     ],
@@ -2207,7 +2208,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:241",
+        "site": "execution/risk_gate.py:254",
         "via": []
       }
     ],
@@ -2645,6 +2646,28 @@
         "via": []
       }
     ],
+    "PAPER_EXT_MAX_QUOTE_AGE_SECONDS": [
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "init_body"
+        ],
+        "site": "execution/extended_quotes.py:328",
+        "via": []
+      }
+    ],
+    "PAPER_EXT_MAX_SPREAD_BPS": [
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "init_body"
+        ],
+        "site": "execution/extended_quotes.py:330",
+        "via": []
+      }
+    ],
     "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED": [
       {
         "discarded": false,
@@ -2718,7 +2741,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:267",
+        "site": "execution/risk_gate.py:280",
         "via": []
       }
     ],
@@ -2853,7 +2876,7 @@
     "cross_module_init_helper": 108,
     "dynamic_name_literal_unattributable": 7,
     "indirect_init_helper_d1": 7,
-    "init_body": 8,
+    "init_body": 10,
     "init_self_assign": 41,
     "method_self_assign": 7,
     "module_level": 50,
