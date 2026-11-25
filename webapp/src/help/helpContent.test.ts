@@ -163,7 +163,8 @@ describe("Extended-hours paper help (live thresholds, never literals)", () => {
     expect(d).not.toContain("all on by default");
     expect(d).toContain("2026-11-25");
     expect(d).toMatch(/entry cap, the sector cap and the run-up filter ship off/);
-    expect(d).toMatch(/ATR stop, the earnings blackout and the calibrated regime stay on/);
+    expect(d).toMatch(/earnings blackout and the re-entry cooldown after a stop ship off too/);
+    expect(d).toMatch(/the ATR stop and the calibrated regime stay on/);
   });
   it("paper account size reads starting cash and sleeve budgets from thresholds", () => {
     const def = glossaryDef("paper account size", T) ?? "";

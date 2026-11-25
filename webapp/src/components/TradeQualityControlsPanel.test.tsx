@@ -83,7 +83,7 @@ describe("TradeQualityControlsPanel", () => {
     expect(screen.queryByTestId("trade-quality-action-PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS")).toBeNull();
   });
 
-  it("offers the shipped default (blackout) or the S3-measured cap (run-up) when off", async () => {
+  it("offers the former 5-day blackout or the S3-measured run-up cap when off", async () => {
     vi.mocked(api.getFeatureFlags).mockResolvedValue(flags({ PAPER_PIPELINE_MAX_RUNUP_20D: 0 }));
     renderPanel();
     await screen.findByTestId("trade-quality-on-count");

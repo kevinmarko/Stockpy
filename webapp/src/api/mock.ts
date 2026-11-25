@@ -4709,8 +4709,9 @@ const FEATURE_FLAGS_TUNABLE_DEFS: MockTunableDef[] = [
     group: "Write & Execution Gates",
     key: "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS",
     type: "number",
-    value: 5,
-    default: 5,
+    // Off by default since 2026-11-25 (operator: entry filters removed).
+    value: 0,
+    default: 0,
     min: 0,
     max: 30,
     step: 1,
