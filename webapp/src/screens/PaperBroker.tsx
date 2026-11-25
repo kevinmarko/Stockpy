@@ -14,6 +14,7 @@ import type { PaperOwnerKind, PaperPortfolioResponse, Quote } from "../api/types
 import { PortfolioAnalytics } from "../components/paper/PortfolioAnalytics";
 import { PositionWorkbench } from "../components/paper/PositionWorkbench";
 import { fmtUsd } from "../format";
+import { SessionBadge } from "../components/SessionBadge";
 
 // Loading/error placeholder for the screen's core (always-on) data sections.
 function CoreSectionLoading({ label }: { label: string }) {
@@ -363,12 +364,17 @@ export function PaperBroker() {
         {view === "orders" && (
         <div>
 
-          <h2 style={{ fontSize: 18, fontWeight: 600, marginBottom: 12 }}>Orders (Last 100)</h2>
-          <div style={{ background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}`, overflow: "hidden" }}>
+          <h2 style={{ fontSize: 18, fontWeight: 600, marginBottom: 4 }}>Orders (Last 100)</h2>
+          <p style={{ fontSize: 12, color: theme.textMuted, margin: "0 0 12px" }} data-testid="paper-session-note">
+            Session is read from each order&apos;s own time with the NYSE calendar: pre-market 04:00-09:30 ET,
+            after-hours the 4 hours after the close. &quot;unavailable&quot; means it can&apos;t be told.
+          </p>
+          <div style={{ background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}`, overflowX: "auto" }}>
             <table style={{ width: "100%", borderCollapse: "collapse", textAlign: "left" }}>
               <thead>
                 <tr style={{ borderBottom: `1px solid ${theme.border}` }}>
                   <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Date</th>
+                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Session</th>
                   <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Symbol</th>
                   <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Strategy</th>
                   <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Side</th>
@@ -381,22 +387,25 @@ export function PaperBroker() {
               <tbody>
                 {orders.loading && !orders.data && (
                   <tr>
-                    <td colSpan={8} style={{ padding: 24, textAlign: "center", color: theme.textSecondary }}>Loading orders...</td>
+                    <td colSpan={9} style={{ padding: 24, textAlign: "center", color: theme.textSecondary }}>Loading orders...</td>
                   </tr>
                 )}
                 {orders.error && !orders.data && (
                   <tr>
-                    <td colSpan={8} style={{ padding: 24, textAlign: "center", color: theme.decline }}>Failed to load orders: {orders.error}</td>
+                    <td colSpan={9} style={{ padding: 24, textAlign: "center", color: theme.decline }}>Failed to load orders: {orders.error}</td>
                   </tr>
                 )}
                 {orders.data?.length === 0 && (
                   <tr>
-                    <td colSpan={8} style={{ padding: 24, textAlign: "center", color: theme.textSecondary }}>No recent orders</td>
+                    <td colSpan={9} style={{ padding: 24, textAlign: "center", color: theme.textSecondary }}>No recent orders</td>
                   </tr>
                 )}
                 {orders.data?.map(o => (
                   <tr key={o.order_id} style={{ borderBottom: `1px solid ${theme.border}` }}>
                     <td style={{ padding: "12px 16px", whiteSpace: "nowrap" }}>{new Date(o.created_at).toLocaleString()}</td>
+                    <td style={{ padding: "12px 16px" }}>
+                      <SessionBadge session={o.session} testId={`paper-order-session-${o.order_id}`} />
+                    </td>
                     <td style={{ padding: "12px 16px", fontWeight: 500 }}>{o.symbol}</td>
                     <td style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 13 }}>{o.strategy_id ?? "—"}</td>
                     <td style={{ padding: "12px 16px", color: o.side === "BUY" ? theme.growth : theme.decline }}>{o.side}</td>
@@ -435,11 +444,12 @@ export function PaperBroker() {
               View Retrospective Journal &rarr;
             </Link>
           </div>
-          <div style={{ background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}`, overflow: "hidden" }}>
+          <div style={{ background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}`, overflowX: "auto" }}>
             <table style={{ width: "100%", borderCollapse: "collapse", textAlign: "left" }}>
               <thead>
                 <tr style={{ borderBottom: `1px solid ${theme.border}` }}>
                   <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Exit Time</th>
+                  <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Session (entry → exit)</th>
                   <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Symbol</th>
                   <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Strategy</th>
                   <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Side</th>
@@ -455,22 +465,26 @@ export function PaperBroker() {
               <tbody>
                 {closedTrades.loading && !closedTrades.data && (
                   <tr>
-                    <td colSpan={11} style={{ padding: 24, textAlign: "center", color: theme.textSecondary }}>Loading closed trades...</td>
+                    <td colSpan={12} style={{ padding: 24, textAlign: "center", color: theme.textSecondary }}>Loading closed trades...</td>
                   </tr>
                 )}
                 {closedTrades.error && !closedTrades.data && (
                   <tr>
-                    <td colSpan={11} style={{ padding: 24, textAlign: "center", color: theme.decline }}>Failed to load closed trades: {closedTrades.error}</td>
+                    <td colSpan={12} style={{ padding: 24, textAlign: "center", color: theme.decline }}>Failed to load closed trades: {closedTrades.error}</td>
                   </tr>
                 )}
                 {closedTrades.data?.length === 0 && (
                   <tr>
-                    <td colSpan={11} style={{ padding: 24, textAlign: "center", color: theme.textSecondary }}>No closed trades</td>
+                    <td colSpan={12} style={{ padding: 24, textAlign: "center", color: theme.textSecondary }}>No closed trades</td>
                   </tr>
                 )}
                 {closedTrades.data?.map(t => (
                   <tr key={t.trade_id} style={{ borderBottom: `1px solid ${theme.border}` }}>
                     <td style={{ padding: "12px 16px", whiteSpace: "nowrap" }}>{new Date(t.exit_ts).toLocaleString()}</td>
+                    <td style={{ padding: "12px 16px", whiteSpace: "nowrap" }} data-testid={`paper-trade-sessions-${t.trade_id}`}>
+                      <SessionBadge session={t.entry_session} /> <span style={{ color: theme.textMuted }}>→</span>{" "}
+                      <SessionBadge session={t.exit_session} />
+                    </td>
                     <td style={{ padding: "12px 16px", fontWeight: 500 }}>{t.symbol}</td>
                     <td style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 13 }}>{t.strategy_id ?? "—"}</td>
                     <td style={{ padding: "12px 16px", color: t.side === "BUY" ? theme.growth : theme.decline }}>{t.side}</td>

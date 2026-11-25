@@ -409,6 +409,8 @@ describe("Milestone 4 Adversarial UI State Testing (WP-H)", () => {
           holding_period_days: null,
           close_reason: "unknown",
           leg_group_id: null,
+          entry_session: null,
+          exit_session: "regular",
         },
       ];
 

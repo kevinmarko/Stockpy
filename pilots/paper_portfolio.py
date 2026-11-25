@@ -597,6 +597,10 @@ def compute_position_detail(symbol: str, *, store: Any = None, now: Optional[dat
             closed = []
             errors.append(f"closed trades unreadable: {_err(exc)}")
 
+        from pilots.paper_broker import annotate_order_sessions, annotate_trade_sessions  # noqa: PLC0415
+
+        annotate_order_sessions(orders)
+        annotate_trade_sessions(closed)
         return {
             "generated_at": _iso(now),
             "symbol": sym,

@@ -8,6 +8,7 @@ import { Button, Notice } from "./ui";
 import { DangerousConfirmDialog } from "./GenericSettingsEditor";
 import { buildConfirmMap, isFieldEditable, saveOutcomeMessage } from "../settingsLiveness";
 import { theme } from "../theme";
+import { entryStudyRuleFor, fmtRuleValue } from "../ruleStudyRules";
 
 /**
  * Trade-quality controls for the main_pipeline paper path, in one place.
@@ -48,7 +49,7 @@ export function studyNote(
   const study = studies.find(
     (s) => s.status === "active" && s.preregistered?.control_setting === key,
   );
-  if (!study || !study.preregistered) return null;
+  if (!study || !study.preregistered) return entryStudyNote(key, studies);
   const { control_arm, arms } = study.preregistered;
   const armValue = arms[control_arm];
   if (study.paused) {
@@ -64,6 +65,27 @@ export function studyNote(
   return {
     kind: "running",
     text: `Study ${study.study_id} is running with arm ${control_arm} = ${armValue}. Changing this pauses the study: no new legs open, existing legs run to exit.`,
+  };
+}
+
+/** The note an active ENTRY study (S3) puts under an entry rule its control arm pins
+ *  (daily cap, sector cap, run-up cap): the control arm's value and the live match. */
+function entryStudyNote(key: string, studies: RuleStudy[]): { kind: "running" | "paused"; text: string } | null {
+  const hit = entryStudyRuleFor(key, studies);
+  if (!hit) return null;
+  const { study, row } = hit;
+  const arm = study.preregistered?.control_arm ?? "A";
+  const want = fmtRuleValue(row, "control");
+  if (row.matches === false || row.matches == null) {
+    const live = row.matches == null ? "The live value cannot be read" : `The live value is ${fmtRuleValue(row, "live")}`;
+    return {
+      kind: "paused",
+      text: `Study ${study.study_id} needs this at arm ${arm}'s value (${want}). ${live}, so the study is paused: no new legs open, existing legs run to exit.`,
+    };
+  }
+  return {
+    kind: study.paused ? "paused" : "running",
+    text: `Study ${study.study_id}'s control, arm ${arm}, has this ${want === "off" ? "off" : `at ${want}`}, matching live. Changing it pauses the study: no new legs open, existing legs run to exit.${study.paused ? " (The study is paused for another reason.)" : ""}`,
   };
 }
 

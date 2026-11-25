@@ -215,6 +215,7 @@ import type { EntryDecisionComparison, EntryDecisionGroup, EntryDecisionsRespons
   PaperBrokerPosition,
   PaperBrokerOrder,
   PaperBrokerClosedTrade,
+  TradingSession,
   LiveTradeProposal,
   EquityOrderRequest,
   EquityOrderResult,
@@ -9559,7 +9560,7 @@ function ruleStudiesPayload(studies: RuleStudy[], error: string | null = null): 
   return { generated_at: RS_GENERATED_AT, today_et: "2026-11-24", error, studies };
 }
 
-/** S3 (entry study): plans in sessions, not entries; one arm (B, sector cap off) has legs. */
+/** S3 (entry study, re-based: arm A has no caps): plans in sessions, not entries; one arm (B, sector cap 2 back on) has legs. */
 export function s3Study(over: Partial<RuleStudy>): RuleStudy {
   return {
     study_id: "s3_entry_rules",
@@ -9584,6 +9585,15 @@ export function s3Study(over: Partial<RuleStudy>): RuleStudy {
       bootstrap_seed: 20261124,
     },
     live_control_value: 2.5,
+    // Live paper entry rules vs arm A (settings only). The sector cap is off
+    // live (0), matching arm A's "no caps" control.
+    entry_rules_check: [
+      { rule: "max_new_entries_per_day", label: "Daily entry cap", setting: "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", live: null, live_readable: true, control: null, matches: true },
+      { rule: "max_positions_per_sector", label: "Sector cap", setting: "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", live: null, live_readable: true, control: null, matches: true },
+      { rule: "max_runup_20d", label: "20-day run-up cap", setting: "PAPER_PIPELINE_MAX_RUNUP_20D", live: null, live_readable: true, control: null, matches: true },
+      { rule: "regime_size_floor", label: "Regime size floor", setting: "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER", live: 0.25, live_readable: true, control: 0.25, matches: true },
+      { rule: "regime_veto", label: "Regime veto", setting: "PAPER_PIPELINE_REGIME_VETO_ENABLED", live: false, live_readable: true, control: false, matches: true },
+    ],
     paused: false,
     pause_reason: null,
     read_state: "collecting",
@@ -9668,13 +9678,15 @@ export const MOCK_RULE_STUDY_DETAIL: Record<string, RuleStudyDetailResponse> = {
     per_arm_outcomes_visible: false,
     withheld_reason: RS_DETAIL_WITHHELD,
     arms: [
-      { arm: "A", is_control: true, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: 2, max_runup_20d: null, regime_size_floor: 0.25, regime_veto: false }, differs_by: null },
-      { arm: "B", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: null, max_runup_20d: null, regime_size_floor: 0.25, regime_veto: false }, differs_by: "sector cap off (control 2)" },
-      { arm: "C", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: 2, max_runup_20d: 0.1, regime_size_floor: 0.25, regime_veto: false }, differs_by: "run-up cap 0.1 (control off)" },
-      { arm: "D", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: 2, max_runup_20d: null, regime_size_floor: 0.5, regime_veto: false }, differs_by: "regime floor 0.5 (control 0.25)" },
-      { arm: "E", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: 2, max_runup_20d: null, regime_size_floor: 1, regime_veto: false }, differs_by: "regime floor 1.0 (control 0.25)" },
-      { arm: "F", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: 2, max_runup_20d: null, regime_size_floor: 0.25, regime_veto: true }, differs_by: "regime veto on (control off)" },
-      { arm: "G", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: 3, max_positions_per_sector: 2, max_runup_20d: null, regime_size_floor: 0.25, regime_veto: false }, differs_by: "daily cap 3 (control off)" },
+      // Re-based (amendment 8, 2026-11-25, operator: "no caps"): arm A is the
+      // live control with no entry caps; each other arm puts back ONE rule.
+      { arm: "A", is_control: true, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: null, max_runup_20d: null, regime_size_floor: 0.25, regime_veto: false }, differs_by: null },
+      { arm: "B", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: 2, max_runup_20d: null, regime_size_floor: 0.25, regime_veto: false }, differs_by: "sector cap 2 back on (control off)" },
+      { arm: "C", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: null, max_runup_20d: 0.1, regime_size_floor: 0.25, regime_veto: false }, differs_by: "run-up cap 0.1 back on (control off)" },
+      { arm: "D", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: null, max_runup_20d: null, regime_size_floor: 0.5, regime_veto: false }, differs_by: "regime floor 0.5 (control 0.25)" },
+      { arm: "E", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: null, max_runup_20d: null, regime_size_floor: 1, regime_veto: false }, differs_by: "regime floor 1.0 (control 0.25)" },
+      { arm: "F", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: null, max_positions_per_sector: null, max_runup_20d: null, regime_size_floor: 0.25, regime_veto: true }, differs_by: "regime veto on (control off)" },
+      { arm: "G", is_control: false, atr_stop_multiple: 2.5, entry_rules: { max_new_entries_per_day: 3, max_positions_per_sector: null, max_runup_20d: null, regime_size_floor: 0.25, regime_veto: false }, differs_by: "daily cap 3 back on (control off)" },
     ],
     // Honest degraded branch: the shadow ledger could not be read.
     entries: null,
@@ -9720,6 +9732,21 @@ export const MOCK_RULE_STUDIES = {
   collecting: ruleStudiesPayload([s2Study({})]),
   /** The Rule Tests screen's default: S2 (exit) beside S3 (entry). */
   lab: ruleStudiesPayload([s2Study({}), s3Study({})]),
+  /** S3 paused: the live sector cap is 2 while arm A (the no-caps control) has it off. */
+  lab_sector_cap_differs: ruleStudiesPayload([
+    s2Study({}),
+    s3Study({
+      paused: true,
+      pause_reason: "entry_control_changed:PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR=2 != arm A off",
+      entry_rules_check: [
+        { rule: "max_new_entries_per_day", label: "Daily entry cap", setting: "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", live: null, live_readable: true, control: null, matches: true },
+        { rule: "max_positions_per_sector", label: "Sector cap", setting: "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", live: 2, live_readable: true, control: null, matches: false },
+        { rule: "max_runup_20d", label: "20-day run-up cap", setting: "PAPER_PIPELINE_MAX_RUNUP_20D", live: null, live_readable: false, control: null, matches: null },
+        { rule: "regime_size_floor", label: "Regime size floor", setting: "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER", live: 0.25, live_readable: true, control: 0.25, matches: true },
+        { rule: "regime_veto", label: "Regime veto", setting: "PAPER_PIPELINE_REGIME_VETO_ENABLED", live: false, live_readable: true, control: false, matches: true },
+      ],
+    }),
+  ]),
   /** Live setting 3.0 != arm A 2.5: no new legs open. */
   paused: ruleStudiesPayload([
     s2Study({
@@ -15372,7 +15399,8 @@ export const MOCK_PAPER_POSITION_DETAIL: import("./types").PaperPositionDetailRe
    "created_at": "2026-11-23T19:58:27.348342+00:00",
    "strategy_id": "main_pipeline",
    "pilot_id": null,
-   "experiment_arm": null
+   "experiment_arm": null,
+   "session": "regular"
   },
   {
    "order_id": "c57c92ae9142d517a152bf264ecd8607c876a8743a5f5f78",
@@ -15386,7 +15414,8 @@ export const MOCK_PAPER_POSITION_DETAIL: import("./types").PaperPositionDetailRe
    "created_at": "2026-11-06T14:57:37.585392+00:00",
    "strategy_id": "main_pipeline",
    "pilot_id": null,
-   "experiment_arm": null
+   "experiment_arm": null,
+   "session": "regular"
   }
  ],
  "closed_trades": [
@@ -15407,7 +15436,9 @@ export const MOCK_PAPER_POSITION_DETAIL: import("./types").PaperPositionDetailRe
    "realized_pnl_pct": 0.02369168356997981,
    "holding_period_days": 4.009564977268518,
    "close_reason": "signal_risk_reduce",
-   "leg_group_id": null
+   "leg_group_id": null,
+   "entry_session": "regular",
+   "exit_session": "regular"
   }
  ]
 };
@@ -15445,6 +15476,28 @@ export const MOCK_PAPER_PORTFOLIO_ERROR: import("./types").PaperPortfolioRespons
   track_record: { closed: null, target: null, reason: "paper account unreadable" },
 };
 
+/**
+ * Mock-only stand-in for shared/market_hours.py::classify_paper_session, for
+ * rows the mock creates at run time. Weekday ET windows only: it does NOT
+ * model NYSE holidays or half days (the live backend does), so it is never a
+ * source of truth, only enough to give run-time mock rows a plausible label.
+ */
+export function mockTradingSession(ts: string | null | undefined): TradingSession | null {
+  if (!ts) return null;
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return null;
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York", weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).formatToParts(d);
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+  if (get("weekday") === "Sat" || get("weekday") === "Sun") return "closed";
+  const m = Number(get("hour")) * 60 + Number(get("minute"));
+  if (m >= 4 * 60 && m < 9 * 60 + 30) return "pre";
+  if (m >= 9 * 60 + 30 && m < 16 * 60) return "regular";
+  if (m >= 16 * 60 && m < 20 * 60) return "post";
+  return "closed";
+}
+
 let paperPositions: PaperBrokerPosition[] = [];
 // Honesty fixture: a REJECTED order (insufficient buying power) has no fill,
 // so data/paper_account_store.py::get_full_orders returns price null and
@@ -15463,6 +15516,57 @@ let paperOrders: PaperBrokerOrder[] = [
     strategy_id: "main_pipeline",
     pilot_id: null,
     experiment_arm: null,
+    session: "regular",
+  },
+  // Shape fixtures for the session label (extended-hours paper trading is
+  // wired in its PR-2; until then a live order is regular, or "closed" for a
+  // manual trade outside hours). 08:12 ET and 16:40 ET on NYSE trading days.
+  {
+    order_id: "mock_pre_market_aapl_1",
+    symbol: "AAPL",
+    side: "BUY",
+    qty: 5,
+    price: 228.41,
+    status: "filled",
+    filled_qty: 5,
+    filled_avg_price: 228.41,
+    created_at: "2026-11-24T13:12:00Z",
+    strategy_id: "main_pipeline",
+    pilot_id: null,
+    experiment_arm: null,
+    session: "pre",
+  },
+  {
+    order_id: "mock_after_hours_msft_1",
+    symbol: "MSFT",
+    side: "SELL",
+    qty: 3,
+    price: 417.9,
+    status: "filled",
+    filled_qty: 3,
+    filled_avg_price: 417.9,
+    created_at: "2026-11-23T21:40:00Z",
+    strategy_id: "main_pipeline",
+    pilot_id: null,
+    experiment_arm: null,
+    session: "post",
+  },
+  // Honesty fixture: a row whose session cannot be told (the NYSE calendar
+  // was unavailable to the backend): rendered "unavailable", never "Regular".
+  {
+    order_id: "mock_unknown_session_nvda_1",
+    symbol: "NVDA",
+    side: "BUY",
+    qty: 2,
+    price: 181.02,
+    status: "filled",
+    filled_qty: 2,
+    filled_avg_price: 181.02,
+    created_at: "2026-11-20T15:30:00Z",
+    strategy_id: "main_pipeline",
+    pilot_id: null,
+    experiment_arm: null,
+    session: null,
   },
 ];
 let paperClosedTrades: PaperBrokerClosedTrade[] = MOCK_RETROSPECTIVE_TRADES.map(t => ({
@@ -15484,6 +15588,8 @@ let paperClosedTrades: PaperBrokerClosedTrade[] = MOCK_RETROSPECTIVE_TRADES.map(
   close_reason: t.close_reason,
   exit_context_json: t.exit_context ? JSON.stringify(t.exit_context) : null,
   leg_group_id: null,
+  entry_session: mockTradingSession(t.entry_ts),
+  exit_session: mockTradingSession(t.exit_ts),
 }));
 let paperClosedTradeIdSeq = 105;
 
@@ -15533,6 +15639,8 @@ function pushMockClosedTrade(params: {
     close_reason: closeReason,
     exit_context_json: null, // manual Quick Trade close: no exit context (live parity)
     leg_group_id: null,
+    entry_session: mockTradingSession(now),
+    exit_session: mockTradingSession(now),
   });
 }
 
@@ -15686,6 +15794,7 @@ function applyMockStockFill(params: {
     strategy_id: null,
     pilot_id: null,
     experiment_arm: null,
+    session: mockTradingSession(new Date().toISOString()),
   });
 
   return {

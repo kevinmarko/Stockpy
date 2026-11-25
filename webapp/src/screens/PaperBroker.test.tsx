@@ -109,6 +109,7 @@ describe("PaperBroker", () => {
         strategy_id: "strategy_A",
         pilot_id: null,
         experiment_arm: null,
+        session: "closed",
       },
     ]);
     vi.mocked(api.getPaperBrokerClosedTrades).mockResolvedValue([
@@ -130,6 +131,8 @@ describe("PaperBroker", () => {
         holding_period_days: 1,
         close_reason: "flatten",
         leg_group_id: null,
+        entry_session: "closed",
+        exit_session: "closed",
       },
     ]);
 
@@ -164,6 +167,41 @@ describe("PaperBroker", () => {
     expect(screen.getByText("10.00%")).toBeInTheDocument(); // realized P&L %
   });
 
+  it("labels each order's session and each closed trade's entry → exit sessions; unknown is 'unavailable'", async () => {
+    vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({ equity: 100000, cash: 100000, buying_power: 100000 });
+    vi.mocked(api.getPaperBrokerPositions).mockResolvedValue([]);
+    vi.mocked(api.getPaperPortfolio).mockResolvedValue(AAPL_PORTFOLIO);
+    const base = {
+      side: "BUY" as const, qty: 1, price: 10, status: "filled" as const, filled_qty: 1, filled_avg_price: 10,
+      strategy_id: "main_pipeline", pilot_id: null, experiment_arm: null,
+    };
+    vi.mocked(api.getPaperBrokerOrders).mockResolvedValue([
+      { ...base, order_id: "o_pre", symbol: "AAPL", created_at: "2026-11-24T13:12:00Z", session: "pre" },
+      { ...base, order_id: "o_post", symbol: "MSFT", created_at: "2026-11-23T21:40:00Z", session: "post" },
+      { ...base, order_id: "o_unknown", symbol: "NVDA", created_at: "2026-11-20T15:30:00Z", session: null },
+    ]);
+    vi.mocked(api.getPaperBrokerClosedTrades).mockResolvedValue([
+      {
+        trade_id: 9, strategy_id: "main_pipeline", pilot_id: null, experiment_arm: null, symbol: "AMD", side: "BUY", qty: 1,
+        entry_ts: "2026-11-24T13:12:00Z", entry_price: 10, exit_ts: "2026-11-24T15:00:00Z", exit_price: 11, commission: 0,
+        realized_pnl: 1, realized_pnl_pct: 0.1, holding_period_days: 0.1, close_reason: "signal_sell", leg_group_id: null,
+        entry_session: "pre", exit_session: "regular",
+      },
+    ]);
+    render(
+      <MemoryRouter>
+        <PaperBroker />
+      </MemoryRouter>
+    );
+    fireEvent.click(await screen.findByTestId("paper-view-orders"));
+    expect(await screen.findByTestId("paper-order-session-o_pre")).toHaveTextContent("Pre-market");
+    expect(screen.getByTestId("paper-order-session-o_post")).toHaveTextContent("After-hours");
+    expect(screen.getByTestId("paper-order-session-o_unknown")).toHaveTextContent("unavailable");
+    expect(screen.getByTestId("paper-session-note")).toHaveTextContent("own time");
+    fireEvent.click(screen.getByTestId("paper-view-closed"));
+    expect(await screen.findByTestId("paper-trade-sessions-9")).toHaveTextContent("Pre-market → Regular");
+  });
+
   it("a rejected order with a null price renders '—', never '$0.00'", async () => {
     vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({ equity: 100000, cash: 100000, buying_power: 100000 });
     vi.mocked(api.getPaperBrokerPositions).mockResolvedValue([]);
@@ -182,6 +220,7 @@ describe("PaperBroker", () => {
         strategy_id: "main_pipeline",
         pilot_id: null,
         experiment_arm: null,
+        session: "regular",
       },
       {
         order_id: "fill_1",
@@ -196,6 +235,7 @@ describe("PaperBroker", () => {
         strategy_id: "main_pipeline",
         pilot_id: null,
         experiment_arm: null,
+        session: "regular",
       },
     ]);
 

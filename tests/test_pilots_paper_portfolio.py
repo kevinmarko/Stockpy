@@ -263,6 +263,10 @@ def test_detail_no_bars_and_orders_closed_shape(store, marks):
     assert len(out["closed_trades"]) == 1
     assert "exit_context_json" not in out["closed_trades"][0]
     assert out["closed_trades"][0]["realized_pnl"] == pytest.approx(2.0)
+    # Each closed trade carries its entry/exit session label (a known value or None).
+    labels = {None, "pre", "regular", "post", "closed"}
+    assert out["closed_trades"][0]["entry_session"] in labels
+    assert out["closed_trades"][0]["exit_session"] in labels
     assert out["orders"] == []
 
 

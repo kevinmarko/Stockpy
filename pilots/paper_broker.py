@@ -38,14 +38,44 @@ def get_positions() -> List[Dict[str, Any]]:
         })
     return results
 
+def _session_of(ts: Any) -> Optional[str]:
+    """Display label for when a row was stamped: "pre" | "regular" | "post" |
+    "closed", or None when it cannot be told (never guessed as regular)."""
+    try:
+        from shared.market_hours import classify_paper_session  # noqa: PLC0415
+
+        return classify_paper_session(ts)
+    except Exception:  # noqa: BLE001 -- a label never breaks the read
+        return None
+
+
+def annotate_order_sessions(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Add ``session`` (from ``created_at``) to each order row, in place."""
+    for row in rows:
+        row["session"] = _session_of(row.get("created_at"))
+    return rows
+
+
+def annotate_trade_sessions(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Add ``entry_session`` / ``exit_session`` to each closed-trade row, in place."""
+    for row in rows:
+        row["entry_session"] = _session_of(row.get("entry_ts"))
+        row["exit_session"] = _session_of(row.get("exit_ts"))
+    return rows
+
+
 def get_orders(status: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
+    """Paper orders, newest first. Each row gains ``session``: the trading
+    session its ``created_at`` fell in (see ``_session_of``)."""
     store = PaperAccountStore(readonly=True)
-    return store.get_full_orders(status=status, limit=limit)
+    return annotate_order_sessions(store.get_full_orders(status=status, limit=limit))
 
 def get_closed_trades(symbol: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
-    """Realized-PnL history for flattened/expired/rolled paper positions."""
+    """Realized-PnL history for flattened/expired/rolled paper positions.
+    Each row gains ``entry_session`` / ``exit_session`` from its timestamps
+    (None when the timestamp is missing or the calendar is unknown)."""
     store = PaperAccountStore(readonly=True)
-    return store.get_full_closed_trades(symbol=symbol, limit=limit)
+    return annotate_trade_sessions(store.get_full_closed_trades(symbol=symbol, limit=limit))
 
 def execute_equity_order(
     symbol: str,
