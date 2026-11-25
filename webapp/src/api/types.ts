@@ -407,15 +407,18 @@ export type CoverageStatus = "full" | "stale" | "quotes_only" | "equity_only" | 
 /**
  * One entry of `GET /data/sync-report`'s `symbols` map — mirrors
  * `data.portfolio_sync.SymbolStatus.to_dict()` exactly. `quantity` is a real
- * `0.0` for a genuinely un-held symbol (not a null-worthy "unknown"); every
- * other numeric leaf is `null` when the live probe didn't resolve it (e.g. no
- * quote for an EQUITY_ONLY symbol) — never a fabricated 0.0 (CONSTRAINT #4).
+ * `0.0` for a genuinely un-held symbol (not a null-worthy "unknown"), and
+ * `null` for a HELD symbol whose share count is unknown (Robinhood / the stored
+ * snapshot gave none; its `market_value` is then `null` too unless Robinhood
+ * reported one); every other numeric leaf is `null` when the live probe didn't
+ * resolve it (e.g. no quote for an EQUITY_ONLY symbol) — never a fabricated
+ * 0.0 (CONSTRAINT #4).
  */
 export interface SyncReportSymbol {
   symbol: string;
   coverage: CoverageStatus;
   held: boolean;
-  quantity: number;
+  quantity: number | null;
   avg_cost: number | null;
   current_price: number | null;
   cost_basis_delta_per_share: number | null;

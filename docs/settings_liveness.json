@@ -182,14 +182,14 @@
     {
       "expr": "getattr(settings_module.settings, key, None)",
       "file": "runtime_flags_writer.py",
-      "line": 968,
+      "line": 969,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings_module.settings, key, None)",
       "file": "runtime_flags_writer.py",
-      "line": 977,
+      "line": 978,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -599,7 +599,7 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 1001,
+    "attr": 1003,
     "factory_param": 4,
     "getattr_const": 426,
     "os_environ": 2
@@ -775,7 +775,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:944",
+        "site": "data/historical_store.py:950",
         "via": []
       },
       {
