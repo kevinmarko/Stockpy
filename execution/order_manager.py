@@ -385,14 +385,31 @@ class OrderManager:
                     result.broker_order_id,
                 )
             else:
-                logger.error(
-                    "Order not accepted (%s): %s %s x %.4f | coid=%s | %s",
+                # A repeated stale-quote reject (FMPPaperBroker, same symbol
+                # and side, same ET session) logs at INFO with its running
+                # count; the first one, and every other non-accept, at ERROR.
+                # Logging only: the result returned is the same either way.
+                level, suffix = logging.ERROR, ""
+                if str(result.error_message or "").startswith("Stale quote"):
+                    try:
+                        from execution import stale_quote_rejects
+
+                        n = stale_quote_rejects.count(intent.symbol, intent.side)
+                    except Exception:  # noqa: BLE001 - logging only
+                        n = 0
+                    if n > 1:
+                        level = logging.INFO
+                        suffix = f" | stale-quote reject #{n} this session"
+                logger.log(
+                    level,
+                    "Order not accepted (%s): %s %s x %.4f | coid=%s | %s%s",
                     getattr(result.status, "value", result.status),
                     intent.side.value,
                     intent.symbol,
                     intent.qty,
                     coid,
                     result.error_message,
+                    suffix,
                 )
 
             return result
