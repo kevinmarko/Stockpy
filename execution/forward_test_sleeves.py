@@ -632,6 +632,14 @@ async def run_forward_tests(
         start, end = _session_bounds_utc(session)
         traded_today = await asyncio.to_thread(
             store.strategies_with_orders_between, ids, start, end)
+        # Sleeves with an order the paper participation cap cut short this
+        # session (status partially_filled): they may finish it this session.
+        try:
+            capped_today = await asyncio.to_thread(
+                store.strategies_with_partial_orders_between, ids, start, end)
+        except Exception as exc:  # noqa: BLE001 - unknown: keep once-per-session
+            logger.warning("forward-test sleeves: partial-order lookup failed: %s", exc)
+            capped_today = set()
 
         states: Dict[str, SleeveState] = {}
         for p in sleeve_pos:
@@ -661,6 +669,12 @@ async def run_forward_tests(
                     # rejected): it may retry this session.
                     if plan.orders and off_target_side(plan.target_qty, st.held_qty):
                         plan.skip = "retry: off target after an earlier order this session"
+                    elif plan.orders and t.strategy_id in capped_today:
+                        # The remainder of a capped (partially filled) order:
+                        # planned from the CURRENT position, so it re-sends only
+                        # what is still missing. The broker's per-day cap bounds
+                        # how much more can fill today.
+                        plan.skip = "retry: remainder of a capped order this session"
                     else:
                         plan = SleevePlan(t.strategy_id, float("nan"), float("nan"),
                                           skip="already traded this session")

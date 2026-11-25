@@ -702,12 +702,15 @@ session it happened in. A session shown as "unknown" was not recorded; it is nev
 Paper fills now behave more like a real market for orders that are large compared with how much a
 stock trades:
 
-- **Participation cap.** In regular hours an order can fill at most a set share (default 5%) of the
-  stock's average daily volume (ADV, from its recent daily bars, else the FMP company profile). Above
+- **Participation cap.** In regular hours the paper account can fill at most a set share (default 5%)
+  of a stock's average daily volume (ADV, from its recent daily bars, else the FMP company profile)
+  per day, counting every strategy's fills in that stock that day. Above
   that it **partially fills**: the order shows status `partially_filled`, the Orders list shows both
   the ordered and the filled quantity, and the rest is cancelled. Strategies that re-balance each cycle
   simply order the remainder next time, the way a trader would work a large order over days. Before and
-  after the regular session the cap is the displayed size at the bid or ask (and at most 0.5% of ADV).
+  after the regular session the cap is 0.5% of ADV. The size showing at the bid or ask is reported
+  on the order (how many times the order exceeds it) but does not limit the fill, because FMP does
+  not say whether those sizes are shares or 100-share lots.
   Both shares are live settings (`PAPER_FILL_MAX_ADV_PARTICIPATION`, `PAPER_EXT_MAX_ADV_PARTICIPATION`;
   0 turns the ADV part off).
 - **Market impact cost.** A bigger order also costs more per share: the fill's cost adds
@@ -716,6 +719,9 @@ stock trades:
   about 0.2 bp; an order of 5% of a thin small cap's daily volume adds about 90 bp per side.
 - **When the volume or volatility is unknown,** there is no cap and no impact charge, and the order's
   details say why; nothing is guessed.
+- **A partly closed position** (an exit that hit the cap) stays open with the rest of the shares; the
+  strategy sells the remainder on its next cycle while its exit reason still holds. The state
+  snapshot's `paper_partial_exits` lists the pipeline's partly closed positions for the day.
 - **Unknown company size.** When FMP has no market cap for the stock, even in its company profile, the
   fill is priced as a mid-size company, not as a mega-cap (the cheaper assumption it used before).
 - `PAPER_FILL_MARKET_IMPACT_ENABLED=false` turns off the impact cost and the mid-size assumption.

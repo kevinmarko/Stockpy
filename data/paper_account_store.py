@@ -1138,6 +1138,86 @@ class PaperAccountStore:
                 .count()
             )
 
+    def partially_filled_orders_between(
+        self, strategy_id: str, start_utc: datetime, end_utc: datetime, side: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """``partially_filled`` orders tagged ``strategy_id`` with
+        ``start_utc <= timestamp < end_utc`` (naive UTC), newest first, as
+        ``{client_order_id, symbol, side, qty, filled_qty, timestamp}``
+        (``qty`` = ordered). Only the paper participation cap writes this
+        status. Database only; raises on a database error. A read-only store
+        with no table yet means none."""
+        if self._readonly and not inspect(self.engine).has_table("paper_orders"):
+            return []
+        with session_scope(self.Session) as session:
+            q = session.query(PaperOrder).filter(
+                PaperOrder.strategy_id == strategy_id,
+                func.lower(PaperOrder.status) == OrderStatus.PARTIALLY_FILLED.value,
+                PaperOrder.timestamp >= start_utc,
+                PaperOrder.timestamp < end_utc,
+            )
+            if side:
+                q = q.filter(func.lower(PaperOrder.side) == str(side).lower())
+            return [
+                {
+                    "client_order_id": po.client_order_id,
+                    "symbol": po.symbol,
+                    "side": str(po.side).lower(),
+                    "qty": po.qty,
+                    "filled_qty": po.filled_qty,
+                    "timestamp": po.timestamp.replace(tzinfo=timezone.utc).isoformat()
+                    if po.timestamp is not None else None,
+                }
+                for po in q.order_by(PaperOrder.timestamp.desc()).all()
+            ]
+
+    def filled_qty_between(self, symbol: str, start_utc: datetime, end_utc: datetime) -> float:
+        """Total shares filled (both sides, every strategy; statuses filled and
+        partially_filled) in ``symbol`` with ``start_utc <= timestamp < end_utc``
+        (naive UTC). The paper participation cap subtracts it so the cap is a
+        share of the day's volume, not of each order. Database only; raises on
+        a database error. A read-only store with no table yet means 0."""
+        if self._readonly and not inspect(self.engine).has_table("paper_orders"):
+            return 0.0
+        with session_scope(self.Session) as session:
+            total = (
+                session.query(func.coalesce(func.sum(PaperOrder.filled_qty), 0.0))
+                .filter(
+                    PaperOrder.symbol == str(symbol).upper(),
+                    func.lower(PaperOrder.status).in_(tuple(_TERMINAL_FILL_STATUSES)),
+                    PaperOrder.timestamp >= start_utc,
+                    PaperOrder.timestamp < end_utc,
+                )
+                .scalar()
+            )
+        return float(total or 0.0)
+
+    def strategies_with_partial_orders_between(
+        self, strategy_ids: Iterable[str], start_utc: datetime, end_utc: datetime
+    ) -> set:
+        """The ``strategy_ids`` with a ``partially_filled`` order (either side)
+        with ``start_utc <= timestamp < end_utc`` (naive UTC): an order the
+        paper participation cap cut short. Database only; raises on a database
+        error. A read-only store with no table yet means none."""
+        ids = [str(s) for s in strategy_ids]
+        if not ids:
+            return set()
+        if self._readonly and not inspect(self.engine).has_table("paper_orders"):
+            return set()
+        with session_scope(self.Session) as session:
+            rows = (
+                session.query(PaperOrder.strategy_id)
+                .filter(
+                    PaperOrder.strategy_id.in_(ids),
+                    func.lower(PaperOrder.status) == OrderStatus.PARTIALLY_FILLED.value,
+                    PaperOrder.timestamp >= start_utc,
+                    PaperOrder.timestamp < end_utc,
+                )
+                .distinct()
+                .all()
+            )
+        return {r[0] for r in rows}
+
     def strategies_with_orders_between(
         self, strategy_ids: Iterable[str], start_utc: datetime, end_utc: datetime
     ) -> set:

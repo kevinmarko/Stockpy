@@ -18,9 +18,19 @@ Sources, in order, all already used by the platform (no new vendor):
 
 A value that cannot be measured is ``None`` with a reason in ``notes``; nothing
 is guessed (CONSTRAINT #4). Every fetch failure degrades to "unknown"
-(CONSTRAINT #6). Results are cached per (symbol, ET date); a result that is
-missing something is cached for only ``_UNKNOWN_TTL_SECONDS`` so a transient
-outage is retried, not frozen for the day.
+(CONSTRAINT #6).
+
+Caching (per symbol, per ET date, bars and profile cached separately):
+
+* an answer from the source -- including an answer that the data is missing
+  (empty bars, too few sessions, a profile without ``averageVolume`` or
+  ``marketCap``) -- is kept for the whole ET day (negative cache: no refetch
+  per fill);
+* a *failed* fetch (an exception, or ``company_profile`` returning None, which
+  covers both an outage and "no key / disabled") is retried after
+  ``_RETRY_FAILED_SECONDS``;
+* a cold lookup is single-flight per (kind, symbol): concurrent fills of the
+  same symbol wait for one fetch instead of each fetching.
 """
 
 from __future__ import annotations
@@ -38,10 +48,13 @@ logger = logging.getLogger(__name__)
 ADV_SESSIONS = 20
 MIN_SESSIONS = 10
 _BARS_LOOKBACK_CALENDAR_DAYS = 45
-_UNKNOWN_TTL_SECONDS = 600.0
+_RETRY_FAILED_SECONDS = 600.0
 
-_CACHE: Dict[Tuple[str, str], Tuple[float, "LiquidityInfo"]] = {}
+# (kind, symbol, et_day) -> (stored_monotonic, failed, value)
+_CACHE: Dict[Tuple[str, str, str], Tuple[float, bool, Any]] = {}
 _CACHE_LOCK = threading.Lock()
+# Per-(kind, symbol, day) locks for single-flight cold lookups.
+_KEY_LOCKS: Dict[Tuple[str, str, str], threading.Lock] = {}
 
 
 @dataclass(frozen=True)
@@ -145,48 +158,97 @@ def _from_bars(bars: Any) -> Tuple[Optional[float], Optional[int], Optional[floa
         return None, None, None, [f"daily bars unreadable: {exc}"]
 
 
-def _lookup(symbol: str, need_market_cap: bool) -> LiquidityInfo:
-    notes: List[str] = []
-    adv = sessions = dvol = None
-    adv_src = vol_src = None
+def _cached(kind: str, sym: str, day: str, fetch):
+    """``(failed, value)`` for one (kind, symbol, day): from the cache when it
+    holds a source answer for today or a failure younger than
+    ``_RETRY_FAILED_SECONDS``, else from ``fetch()`` (single-flight).
+    ``fetch`` returns ``(failed, value)`` and never raises."""
+    key = (kind, sym, day)
+
+    def _hit():
+        with _CACHE_LOCK:
+            got = _CACHE.get(key)
+        if got is None:
+            return None
+        stored_at, failed, value = got
+        if failed and (time.monotonic() - stored_at) >= _RETRY_FAILED_SECONDS:
+            return None
+        return failed, value
+
+    got = _hit()
+    if got is not None:
+        return got
+    with _CACHE_LOCK:
+        lock = _KEY_LOCKS.setdefault(key, threading.Lock())
+    with lock:
+        got = _hit()  # another thread may have fetched while we waited
+        if got is not None:
+            return got
+        failed, value = fetch()
+        with _CACHE_LOCK:
+            # Keep one ET day's entries only.
+            for k in [k for k in _CACHE if k[2] != day]:
+                _CACHE.pop(k, None)
+            for k in [k for k in _KEY_LOCKS if k[2] != day and k != key]:
+                _KEY_LOCKS.pop(k, None)
+            _CACHE[key] = (time.monotonic(), failed, value)
+        return failed, value
+
+
+def _bars_answer(sym: str):
     try:
-        bars = _fetch_daily_bars(symbol)
-        adv, sessions, dvol, bar_notes = _from_bars(bars)
-        notes.extend(bar_notes)
-        adv_src = "daily_bars" if adv is not None else None
-        vol_src = "daily_bars" if dvol is not None else None
+        bars = _fetch_daily_bars(sym)
+    except Exception as exc:  # noqa: BLE001 - a failed fetch: retried later
+        return True, (None, None, None, [f"daily bars unavailable: {type(exc).__name__}: {exc}"])
+    return False, _from_bars(bars)
+
+
+def _profile_answer(sym: str):
+    try:
+        prof = _fetch_profile(sym)
     except Exception as exc:  # noqa: BLE001
-        notes.append(f"daily bars unavailable: {type(exc).__name__}: {exc}")
+        return True, (None, None, [f"FMP profile failed: {type(exc).__name__}: {exc}"])
+    if not isinstance(prof, dict):
+        # company_profile returns None for an outage AND for no key/disabled;
+        # it can't be told apart, so it is treated as a failure (retried).
+        return True, (None, None, ["FMP profile unavailable"])
+    notes: List[str] = []
+    p_adv = _pos(prof.get("averageVolume"))
+    p_cap = _pos(prof.get("marketCap"))
+    if p_adv is None:
+        notes.append("FMP profile has no averageVolume")
+    if p_cap is None:
+        notes.append("FMP profile has no marketCap")
+    return False, (p_adv, p_cap, notes)
+
+
+def _lookup(sym: str, need_market_cap: bool, day: str) -> LiquidityInfo:
+    notes: List[str] = []
+    _failed, (adv, sessions, dvol, bar_notes) = _cached("bars", sym, day, lambda: _bars_answer(sym))
+    notes.extend(bar_notes)
+    adv_src = "daily_bars" if adv is not None else None
+    vol_src = "daily_bars" if dvol is not None else None
 
     mcap = mcap_src = None
     profile_checked = False
     if adv is None or need_market_cap:
         profile_checked = True
-        try:
-            prof = _fetch_profile(symbol)
-        except Exception as exc:  # noqa: BLE001
-            prof = None
-            notes.append(f"FMP profile failed: {type(exc).__name__}: {exc}")
-        if isinstance(prof, dict):
-            if adv is None:
-                p_adv = _pos(prof.get("averageVolume"))
-                if p_adv is not None:
-                    adv, adv_src = p_adv, "fmp_profile"
-                else:
-                    notes.append("FMP profile has no averageVolume")
-            p_cap = _pos(prof.get("marketCap"))
-            if p_cap is not None:
-                mcap, mcap_src = p_cap, "fmp_profile"
-            elif need_market_cap:
-                notes.append("FMP profile has no marketCap")
-        elif prof is None:
-            notes.append("FMP profile unavailable")
+        _pf, (p_adv, p_cap, p_notes) = _cached("profile", sym, day, lambda: _profile_answer(sym))
+        if adv is None and p_adv is not None:
+            adv, adv_src = p_adv, "fmp_profile"
+        if p_cap is not None:
+            mcap, mcap_src = p_cap, "fmp_profile"
+        notes.extend(
+            n for n in p_notes
+            if (n != "FMP profile has no marketCap" or need_market_cap)
+            and (n != "FMP profile has no averageVolume" or adv is None)
+        )
     if adv is None:
         notes.append("ADV unknown")
     if dvol is None:
         notes.append("daily volatility unknown")
     return LiquidityInfo(
-        symbol=symbol, adv_shares=adv, adv_source=adv_src, adv_sessions=sessions,
+        symbol=sym, adv_shares=adv, adv_source=adv_src, adv_sessions=sessions,
         daily_vol=dvol, vol_source=vol_src, market_cap=mcap, market_cap_source=mcap_src,
         profile_checked=profile_checked, notes=notes,
     )
@@ -202,33 +264,16 @@ def get_liquidity(symbol: str, *, need_market_cap: bool = False) -> LiquidityInf
         day = _et_today().date().isoformat()
     except Exception:  # noqa: BLE001
         day = datetime.now(timezone.utc).date().isoformat()
-    key = (sym, day)
-    now = time.monotonic()
-    with _CACHE_LOCK:
-        hit = _CACHE.get(key)
-    if hit is not None:
-        stored_at, info = hit
-        recent = (now - stored_at) < _UNKNOWN_TTL_SECONDS
-        liquidity_ok = info.complete or recent
-        cap_ok = (not need_market_cap) or (
-            info.profile_checked and (info.market_cap is not None or recent)
-        )
-        if liquidity_ok and cap_ok:
-            return info
     try:
-        info = _lookup(sym, need_market_cap)
+        info = _lookup(sym, need_market_cap, day)
     except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
         info = LiquidityInfo(symbol=sym, notes=[f"liquidity lookup failed: {exc}"])
-    with _CACHE_LOCK:
-        # Drop other days' entries so the cache stays one day's universe.
-        for k in [k for k in _CACHE if k[1] != day]:
-            _CACHE.pop(k, None)
-        _CACHE[key] = (now, info)
     if not info.complete:
-        logger.info("paper liquidity %s: %s", sym, "; ".join(info.notes) or "incomplete")
+        logger.debug("paper liquidity %s: %s", sym, "; ".join(info.notes) or "incomplete")
     return info
 
 
 def reset_cache() -> None:
     with _CACHE_LOCK:
         _CACHE.clear()
+        _KEY_LOCKS.clear()

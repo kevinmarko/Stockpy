@@ -3090,6 +3090,41 @@ def _paper_stuck_exits_for_snapshot() -> Optional[list]:
         return None
 
 
+def _paper_partial_exits_for_snapshot() -> Optional[list]:
+    """Open ``main_pipeline`` paper positions partly closed this ET session:
+    a SELL the paper participation cap filled only in part
+    (``partially_filled``, remainder cancelled) whose symbol is still held
+    long. Each row: symbol, ordered and filled quantity of the last such SELL,
+    the quantity still held, the number of partial SELLs today and the last
+    one's time. The closer sends the remainder on a later cycle while its exit
+    condition holds. ``[]`` = none; ``None`` (never a fabricated "none") when
+    the ledger could not be read. Telemetry only; never raises."""
+    try:
+        from data.paper_account_store import PaperAccountStore
+        from execution.paper_entry_rules import et_day_bounds_utc
+
+        store = PaperAccountStore(readonly=True)
+        held = {
+            str(r["symbol"]).upper(): float(r.get("qty") or 0.0)
+            for r in store.open_positions_by_strategy([PIPELINE_STRATEGY_ID]).get(PIPELINE_STRATEGY_ID, [])
+        }
+        start, end = et_day_bounds_utc(datetime.now(timezone.utc))
+        out: Dict[str, dict] = {}
+        for o in store.partially_filled_orders_between(PIPELINE_STRATEGY_ID, start, end, side="sell"):
+            sym = str(o["symbol"]).upper()
+            if held.get(sym, 0.0) <= 0:
+                continue
+            row = out.setdefault(sym, {
+                "symbol": sym, "ordered_qty": o["qty"], "filled_qty": o["filled_qty"],
+                "held_qty": held[sym], "partial_sells_today": 0, "last_partial_at": o["timestamp"],
+            })
+            row["partial_sells_today"] += 1
+        return sorted(out.values(), key=lambda r: r["symbol"])
+    except Exception as exc:  # CONSTRAINT #6
+        logger.debug("paper_partial_exits snapshot field skipped: %s", exc)
+        return None
+
+
 def _write_state_snapshot(
     macro_raw: dict,
     final_df: "pd.DataFrame",
@@ -3501,6 +3536,9 @@ def _write_state_snapshot(
             # (telemetry only; see _paper_stuck_exits_for_snapshot). null when
             # it could not be read, [] when nothing is stuck.
             "paper_stuck_exits": _paper_stuck_exits_for_snapshot(),
+            # main_pipeline positions partly closed this ET session by the
+            # paper participation cap (see _paper_partial_exits_for_snapshot).
+            "paper_partial_exits": _paper_partial_exits_for_snapshot(),
             # The regime-resolved signal weights this cycle's scores were
             # ACTUALLY aggregated with (dynamic multipliers folded in only in
             # DYNAMIC_SIGNAL_WEIGHTS_MODE=on). pilots/scoring.py backs raw

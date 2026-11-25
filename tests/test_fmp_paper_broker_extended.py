@@ -306,8 +306,7 @@ def test_order_kind_stored_for_fills(tmp_path, _clock):
 
 
 def test_insufficient_funds_reject_row_carries_order_kind(tmp_path):
-    # Unknown touch size: no cap, so the funds check rejects (see above).
-    b = _broker(tmp_path, FakeBook({"AAPL": _q(99.9, 100.1, ask_size=None)}))
+    b = _broker(tmp_path, FakeBook({"AAPL": _q(99.9, 100.1)}))
     r = _run(b, _intent(client_order_id="big", qty=1e9, limit_price=100.2))
     assert r.status == OrderStatus.REJECTED
     assert _kinds(b)["big"] == "ext_pre"
@@ -470,11 +469,7 @@ def test_sell_fill_side_is_bid(tmp_path):
 
 
 def test_insufficient_funds_reject_carries_code(tmp_path):
-    # Unknown touch size (and, under the root conftest stub, unknown ADV): no
-    # participation cap, so the oversized order reaches the funds check. With a
-    # known touch size it would partially fill instead
-    # (tests/test_paper_volume_aware_fills.py).
-    b = _broker(tmp_path, FakeBook({"AAPL": _q(99.9, 100.1, ask_size=None)}))
+    b = _broker(tmp_path, FakeBook({"AAPL": _q(99.9, 100.1)}))
     r = _run(b, _intent(client_order_id="big", qty=1e9, limit_price=100.2))
     assert _code(r) == eq.EXT_INSUFFICIENT_FUNDS
     assert r.quote_context["ask"] == 100.1

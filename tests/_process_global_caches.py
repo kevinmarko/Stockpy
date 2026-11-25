@@ -95,6 +95,7 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     # Paper-fill liquidity (ADV / volatility / profile market cap) keyed by
     # (symbol, ET date), not by the stubbed seams a test installs.
     ProcessCache("execution.paper_liquidity", "_CACHE", "container", None),
+    ProcessCache("execution.paper_liquidity", "_KEY_LOCKS", "container", None),
 )
 
 RESETTABLE_NAMES = frozenset(c.name for c in RESETTABLE)

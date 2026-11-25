@@ -141,26 +141,73 @@ def test_cache_complete_result_is_reused(monkeypatch):
     assert calls == ["AAA"]
 
 
-def test_cache_incomplete_result_is_retried_after_ttl(monkeypatch):
-    calls = []
-    monkeypatch.setattr(pl, "_fetch_daily_bars", lambda s: calls.append(s) or None)
-    pl.get_liquidity("BBB")
-    pl.get_liquidity("BBB")
-    assert len(calls) == 1
+def _age_cache(seconds):
     with pl._CACHE_LOCK:
-        for k, (t, info) in list(pl._CACHE.items()):
-            pl._CACHE[k] = (t - pl._UNKNOWN_TTL_SECONDS - 1, info)
+        for k, (t, failed, v) in list(pl._CACHE.items()):
+            pl._CACHE[k] = (t - seconds, failed, v)
+
+
+def test_answered_missing_data_is_negative_cached_for_the_day(monkeypatch):
+    calls = []
+    monkeypatch.setattr(pl, "_fetch_daily_bars", lambda s: calls.append(s) or _bars(n=3))
+    monkeypatch.setattr(pl, "_fetch_profile", lambda s: calls.append("p") or {"marketCap": 1e9})
+    for _ in range(3):
+        info = pl.get_liquidity("BBB")
+        assert info.adv_shares is None
+    _age_cache(pl._RETRY_FAILED_SECONDS + 1)
     pl.get_liquidity("BBB")
+    assert calls == ["BBB", "p"]  # one bars fetch, one profile fetch, all day
+
+
+def test_failed_fetch_is_retried_after_the_retry_window(monkeypatch):
+    calls = []
+
+    def boom(s):
+        calls.append(s)
+        raise RuntimeError("outage")
+
+    monkeypatch.setattr(pl, "_fetch_daily_bars", boom)
+    pl.get_liquidity("CCC")
+    pl.get_liquidity("CCC")
+    assert len(calls) == 1
+    _age_cache(pl._RETRY_FAILED_SECONDS + 1)
+    pl.get_liquidity("CCC")
     assert len(calls) == 2
 
 
-def test_cache_refetches_profile_when_cap_newly_needed(monkeypatch):
-    prof = []
-    monkeypatch.setattr(pl, "_fetch_daily_bars", lambda s: _bars())
+def test_profile_cached_separately_and_fetched_only_when_needed(monkeypatch):
+    bars, prof = [], []
+    monkeypatch.setattr(pl, "_fetch_daily_bars", lambda s: bars.append(s) or _bars())
     monkeypatch.setattr(pl, "_fetch_profile", lambda s: prof.append(s) or {"marketCap": 1e9})
-    assert pl.get_liquidity("CCC").market_cap is None and prof == []
-    assert pl.get_liquidity("CCC", need_market_cap=True).market_cap == 1e9
-    assert prof == ["CCC"]
+    assert pl.get_liquidity("DDD").market_cap is None and prof == []
+    assert pl.get_liquidity("DDD", need_market_cap=True).market_cap == 1e9
+    assert pl.get_liquidity("DDD", need_market_cap=True).market_cap == 1e9
+    assert bars == ["DDD"] and prof == ["DDD"]
+
+
+def test_cold_lookup_is_single_flight(monkeypatch):
+    import threading
+    import time as _t
+
+    calls = []
+    gate = threading.Event()
+
+    def slow(s):
+        calls.append(s)
+        gate.wait(2.0)
+        return _bars()
+
+    monkeypatch.setattr(pl, "_fetch_daily_bars", slow)
+    out = []
+    ts = [threading.Thread(target=lambda: out.append(pl.get_liquidity("EEE"))) for _ in range(5)]
+    for t in ts:
+        t.start()
+    _t.sleep(0.2)
+    gate.set()
+    for t in ts:
+        t.join(5.0)
+    assert calls == ["EEE"]
+    assert len(out) == 5 and all(i.adv_shares == pytest.approx(1_000_000.0) for i in out)
 
 
 # ---------------------------------------------------------------------------
@@ -271,7 +318,7 @@ def test_cap_rounding_to_zero_rejects_with_reason(tmp_path):
     b, r = _submit(tmp_path, _intent(qty=5.0, symbol="DUST"), price=1.0, market_cap=1e7,
                    liq=_liq(adv=10.0, vol=0.05))
     assert r.status == OrderStatus.REJECTED
-    assert "rounds" in r.error_message and r.fill_context["cap_qty"] == pytest.approx(0.5)
+    assert "leaves nothing" in r.error_message and r.fill_context["cap_qty"] == pytest.approx(0.5)
     assert b.store.get_open_positions() == []
 
 
@@ -326,9 +373,19 @@ def test_cap_disabled_by_zero(tmp_path, monkeypatch):
     assert r.fill_context["impact_bps"] == pytest.approx(0.04 * math.sqrt(15_000 / 200_000) * 1e4)
 
 
+def _backdate_orders(b, days=2):
+    con = sqlite3.connect(str(b.store.engine.url.database))
+    try:
+        con.execute("UPDATE paper_orders SET timestamp = datetime(timestamp, ?)", (f"-{days} days",))
+        con.commit()
+    finally:
+        con.close()
+
+
 def test_sell_of_held_position_is_capped_too(tmp_path):
     b, _ = _submit(tmp_path, _intent(qty=8_000.0, symbol="THIN", client_order_id="b1"),
                    price=10.0, market_cap=5e8, liq=_liq(adv=200_000.0, vol=0.04))
+    _backdate_orders(b)  # the entry was on an earlier day: today's cap is untouched
     _, r = _submit(tmp_path, _intent(qty=8_000.0, symbol="THIN", side=OrderSide.SELL,
                                      client_order_id="s1"),
                    price=10.0, market_cap=5e8, liq=_liq(adv=100_000.0, vol=0.04), broker=b)
@@ -372,22 +429,114 @@ def _ext(tmp_path, qty, ask_size, liq):
         return b, asyncio.run(b.submit_order(it))
 
 
-def test_extended_order_above_touch_size_partially_fills_at_the_touch(tmp_path, _pre_clock):
+def test_extended_touch_size_is_disclosed_not_enforced(tmp_path, _pre_clock):
+    # FMP does not document the aftermarket size unit (shares vs round lots),
+    # so the touch size is reported, never a binding cap.
     b, r = _ext(tmp_path, 500.0, 200.0, _liq(adv=1e6, vol=0.02))
-    assert r.status == OrderStatus.PARTIALLY_FILLED and r.filled_qty == 200.0
+    assert r.status == OrderStatus.FILLED and r.filled_qty == 500.0
     assert r.filled_avg_price == 100.1
-    assert r.fill_context["cap_basis"] == "touch_size"
-    assert r.fill_context["impact_bps"] is None and "touch" in r.fill_context["impact_note"]
+    fc = r.fill_context
+    assert fc["cap_basis"] == "ext_adv_participation" and fc["cap_qty"] == pytest.approx(5000.0)
+    assert fc["touch_size"] == 200.0 and fc["qty_over_touch_size"] == pytest.approx(2.5)
+    assert any("exceeds the displayed touch size" in n for n in fc["notes"])
+    assert fc["impact_bps"] is None and "touch" in fc["impact_note"]
+
+
+def test_extended_adv_cap_partially_fills(tmp_path, _pre_clock):
+    b, r = _ext(tmp_path, 500.0, 10_000.0, _liq(adv=40_000.0, vol=0.02))
+    assert r.status == OrderStatus.PARTIALLY_FILLED
+    assert r.fill_context["cap_basis"] == "ext_adv_participation"
+    assert r.filled_qty == pytest.approx(0.005 * 40_000.0)
     assert _order_row(b, "c1") == (500.0, 200.0, "partially_filled")
 
 
-def test_extended_adv_cap_wins_when_tighter_than_the_touch(tmp_path, _pre_clock):
-    _, r = _ext(tmp_path, 500.0, 10_000.0, _liq(adv=40_000.0, vol=0.02))
-    assert r.fill_context["cap_basis"] == "ext_adv_participation"
-    assert r.filled_qty == pytest.approx(0.005 * 40_000.0)
-
-
-def test_extended_unknown_touch_and_adv_has_no_cap(tmp_path, _pre_clock):
+def test_extended_unknown_adv_has_no_cap(tmp_path, _pre_clock):
     _, r = _ext(tmp_path, 500.0, None, _liq())
     assert r.status == OrderStatus.FILLED and r.filled_qty == 500.0
     assert "touch size unknown" in r.fill_context["notes"]
+    assert any("no participation cap" in n for n in r.fill_context["notes"])
+
+
+# ---------------------------------------------------------------------------
+# Telemetry: partly closed main_pipeline positions in the state snapshot
+# ---------------------------------------------------------------------------
+
+def test_snapshot_lists_partially_closed_pipeline_positions():
+    import main_orchestrator as mo
+    from data.paper_account_store import PaperAccountStore
+
+    store = PaperAccountStore()  # the root conftest redirects it to a temp DB
+    sid = mo.PIPELINE_STRATEGY_ID
+    assert store.apply_fill("b1", "THIN", "buy", 100.0, 10.0, strategy_id=sid)
+    assert store.apply_fill("s1", "THIN", "sell", 40.0, 10.0, strategy_id=sid,
+                            status="partially_filled", ordered_qty=100.0)
+    # A fully closed symbol with a partial earlier today is not listed.
+    assert store.apply_fill("b2", "GONE", "buy", 10.0, 10.0, strategy_id=sid)
+    assert store.apply_fill("s2", "GONE", "sell", 5.0, 10.0, strategy_id=sid,
+                            status="partially_filled", ordered_qty=10.0)
+    assert store.apply_fill("s3", "GONE", "sell", 5.0, 10.0, strategy_id=sid)
+    # Another strategy's partial is not the pipeline's.
+    assert store.apply_fill("b3", "OTHER", "buy", 10.0, 10.0, strategy_id="module/x")
+    assert store.apply_fill("s4", "OTHER", "sell", 5.0, 10.0, strategy_id="module/x",
+                            status="partially_filled", ordered_qty=10.0)
+    rows = mo._paper_partial_exits_for_snapshot()
+    assert rows == [{
+        "symbol": "THIN", "ordered_qty": 100.0, "filled_qty": 40.0, "held_qty": 60.0,
+        "partial_sells_today": 1, "last_partial_at": rows[0]["last_partial_at"],
+    }]
+
+
+def test_snapshot_partial_exits_is_none_when_unreadable(monkeypatch):
+    import main_orchestrator as mo
+
+    monkeypatch.setattr(
+        "data.paper_account_store.PaperAccountStore.partially_filled_orders_between",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("db down")),
+    )
+    assert mo._paper_partial_exits_for_snapshot() is None
+
+
+# ---------------------------------------------------------------------------
+# The cap is per symbol per ET day across the paper account, not per order
+# ---------------------------------------------------------------------------
+
+def test_cap_is_cumulative_per_symbol_per_day(tmp_path):
+    liq = _liq(adv=200_000.0, vol=0.04)  # cap 10,000 shares a day
+    b, r1 = _submit(tmp_path, _intent(qty=6_000.0, symbol="THIN", client_order_id="a"),
+                    price=10.0, market_cap=5e8, liq=liq)
+    assert r1.status == OrderStatus.FILLED and r1.fill_context["filled_today_before"] == 0.0
+    # Another strategy, same symbol, same day: only 4,000 left.
+    _, r2 = _submit(tmp_path, _intent(qty=6_000.0, symbol="THIN", client_order_id="b",
+                                      strategy_id="other"),
+                    price=10.0, market_cap=5e8, liq=liq, broker=b)
+    assert r2.status == OrderStatus.PARTIALLY_FILLED and r2.filled_qty == 4_000.0
+    assert r2.fill_context["filled_today_before"] == 6_000.0
+    # Cap used up: a third order is rejected with the reason.
+    _, r3 = _submit(tmp_path, _intent(qty=100.0, symbol="THIN", client_order_id="c"),
+                    price=10.0, market_cap=5e8, liq=liq, broker=b)
+    assert r3.status == OrderStatus.REJECTED
+    assert "0 shares left today" in r3.error_message and "10000 already filled" in r3.error_message
+    # Another symbol is unaffected.
+    _, r4 = _submit(tmp_path, _intent(qty=100.0, symbol="ELSE", client_order_id="d"),
+                    price=10.0, market_cap=5e8, liq=liq, broker=b)
+    assert r4.status == OrderStatus.FILLED
+
+
+def test_yesterdays_fills_do_not_count(tmp_path):
+    liq = _liq(adv=200_000.0, vol=0.04)
+    b, _ = _submit(tmp_path, _intent(qty=10_000.0, symbol="THIN", client_order_id="a"),
+                   price=10.0, market_cap=5e8, liq=liq)
+    _backdate_orders(b, days=1)
+    _, r = _submit(tmp_path, _intent(qty=10_000.0, symbol="THIN", client_order_id="b",
+                                     side=OrderSide.SELL),
+                   price=10.0, market_cap=5e8, liq=liq, broker=b)
+    assert r.status == OrderStatus.FILLED and r.filled_qty == 10_000.0
+
+
+def test_unreadable_ledger_fails_closed_to_no_capacity(tmp_path, monkeypatch):
+    b = FMPPaperBroker(db_url=_db(tmp_path))
+    monkeypatch.setattr(b, "_filled_today", lambda symbol: None)
+    _, r = _submit(tmp_path, _intent(qty=100.0), price=10.0, market_cap=3e12,
+                   liq=_liq(adv=5e7, vol=0.01), broker=b)
+    assert r.status == OrderStatus.REJECTED
+    assert any("unreadable" in n for n in r.fill_context["notes"])

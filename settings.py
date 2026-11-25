@@ -794,10 +794,11 @@ class Settings(BaseSettings):
         ge=0.0,
         le=1.0,
         description=(
-            "Regular-hours paper fills: an order larger than this fraction of the symbol's "
-            "average daily volume (ADV, shares; from daily bars, else the FMP profile) is "
-            "partially filled up to it (status partially_filled, remainder cancelled) and the "
-            "cap rounding to zero shares rejects it. ADV unknown = no cap (logged reason in the "
+            "Regular-hours paper fills: the paper account fills at most this fraction of the "
+            "symbol's average daily volume (ADV, shares; from daily bars, else the FMP profile) "
+            "per ET day, counting every strategy's fills in the symbol that day. An order above "
+            "what is left is partially filled up to it (status partially_filled, remainder "
+            "cancelled); nothing left rejects it. ADV unknown = no cap (logged reason in the "
             "order's fill_context). 0 disables the cap. Paper ledger only."
         ),
     )
@@ -806,11 +807,12 @@ class Settings(BaseSettings):
         ge=0.0,
         le=1.0,
         description=(
-            "Extended-hours (pre/post) paper fills: at most this fraction of ADV, and never "
-            "more than the displayed touch size (ask size for a BUY, bid size for a SELL; FMP "
-            "aftermarket sizes, read as shares). The tighter of the two known limits applies; "
-            "the excess is cancelled (partial fill). 0 disables the ADV part (the touch-size "
-            "cap still applies). Paper ledger only."
+            "Extended-hours (pre/post) paper fills: at most this fraction of ADV per ET day "
+            "(minus the symbol's fills already today); the excess "
+            "is cancelled (partial fill). The displayed touch size is reported in the order's "
+            "fill_context (qty_over_touch_size) but not enforced, because FMP does not document "
+            "whether aftermarket sizes are shares or round lots. 0 disables the cap. "
+            "Paper ledger only."
         ),
     )
     PAPER_FILL_MARKET_IMPACT_ENABLED: bool = Field(

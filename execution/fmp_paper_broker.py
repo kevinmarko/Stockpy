@@ -21,8 +21,8 @@ submits equity market orders exclusively):
     OrderResult.quote_context.
   - Volume awareness (equity fills, 2026-11-25): an order above the
     participation cap (PAPER_FILL_MAX_ADV_PARTICIPATION x ADV in regular
-    hours; the displayed touch size and PAPER_EXT_MAX_ADV_PARTICIPATION x ADV
-    in extended hours) fills up to the cap as PARTIALLY_FILLED, the rest
+    hours, PAPER_EXT_MAX_ADV_PARTICIPATION x ADV in extended hours; the
+    displayed touch size is disclosed, not enforced) fills up to the cap as PARTIALLY_FILLED, the rest
     cancelled; regular-hours costs add a square-root market-impact term and
     price an unknown market cap (after the FMP profile) at the mid tier. The
     details are in OrderResult.fill_context (see _volume_plan).
@@ -685,10 +685,12 @@ class FMPPaperBroker(BrokerBase):
           (daily bars, FMP profile); an unknown one is a reason in
           ``fill_context["notes"]``, never a number.
         * Cap: regular hours ``PAPER_FILL_MAX_ADV_PARTICIPATION`` x ADV;
-          extended hours the displayed touch size (ask size BUY / bid size
-          SELL) and ``PAPER_EXT_MAX_ADV_PARTICIPATION`` x ADV, the tighter of
-          the limits that are known. No known limit = no cap (logged). Above
-          the cap the order fills up to it (partial; remainder cancelled).
+          extended hours ``PAPER_EXT_MAX_ADV_PARTICIPATION`` x ADV; either
+          minus the shares already filled in the symbol this ET day (every
+          strategy), so the cap is per day, not per order. The
+          displayed touch size is reported, not enforced (its unit is
+          undocumented). ADV unknown = no cap (logged). Above the cap the
+          order fills up to it (partial; remainder cancelled).
         * Costs (regular hours, ``PAPER_FILL_MARKET_IMPACT_ENABLED``): the
           square-root impact inputs, and an unknown market cap is taken from
           the FMP profile, else priced at ``PAPER_UNKNOWN_CAP_TIER``.
@@ -722,21 +724,44 @@ class FMPPaperBroker(BrokerBase):
                 )
 
         limits: list = []
+        touch = None
         if ext_session:
+            # The displayed touch size is a DISCLOSURE, not a binding cap: FMP
+            # does not document whether aftermarket bidSize/askSize are shares
+            # or round lots (live AAPL rows seen 2026-11-25: 71/15 and 100/2),
+            # and reading lots as shares would make the cap 100x too tight.
+            # It is reported (fill_context["touch_size"], "qty_over_touch_size";
+            # quote_context["qty_over_touch_size"] as before); the binding
+            # extended-hours cap is ADV-only.
             qc = quote_context or {}
             touch = qc.get("ask_size") if intent.side == OrderSide.BUY else qc.get("bid_size")
             touch = _finite_or_none(touch)
-            if touch is not None and touch > 0:
-                limits.append((touch, "touch_size"))
-            else:
+            if touch is None or not touch > 0:
+                touch = None
                 notes.append("touch size unknown")
+            elif ordered > touch:
+                notes.append(
+                    f"order {ordered:g} exceeds the displayed touch size {touch:g} "
+                    "(unit undocumented by FMP; disclosed, not enforced)"
+                )
             pct = float(getattr(settings, "PAPER_EXT_MAX_ADV_PARTICIPATION", 0.005) or 0.0)
             basis = "ext_adv_participation"
         else:
             pct = float(getattr(settings, "PAPER_FILL_MAX_ADV_PARTICIPATION", 0.05) or 0.0)
             basis = "adv_participation"
+        used_today = None
         if pct > 0 and adv is not None:
-            limits.append((pct * float(adv), basis))
+            # The cap is a share of the DAY's volume across the paper account
+            # (every strategy trades the same market): shares already filled
+            # in this symbol this ET day are subtracted, so a closer re-sending
+            # a capped remainder every cycle cannot add up to many times the
+            # cap. An unreadable ledger fails closed to "nothing left".
+            used_today = await asyncio.to_thread(self._filled_today, intent.symbol)
+            if used_today is None:
+                notes.append("today's filled shares unreadable: treated as the whole cap used")
+                limits.append((0.0, basis))
+            else:
+                limits.append((max(0.0, pct * float(adv) - used_today), basis))
         cap_qty, cap_basis = (min(limits) if limits else (None, None))
         if cap_qty is None:
             notes.append("no participation cap applied (no known limit)")
@@ -754,16 +779,20 @@ class FMPPaperBroker(BrokerBase):
             "cap_qty": cap_qty,
             "cap_basis": cap_basis,
             "cap_fraction": pct if pct > 0 else None,
+            "filled_today_before": used_today,
             "adv_shares": adv,
             "adv_source": getattr(liq, "adv_source", None),
             "daily_vol": getattr(liq, "daily_vol", None),
             "market_cap_source": mcap_source,
+            "touch_size": touch,
+            "qty_over_touch_size": (ordered / touch) if touch else None,
             "notes": notes,
         }
         if not (fill_qty > 0):
             msg = (
-                f"participation cap ({cap_basis} = {cap_qty:g} shares) rounds the "
-                f"{ordered:g}-share order to zero"
+                f"participation cap ({cap_basis}: {cap_qty:g} shares left today"
+                + (f", {used_today:g} already filled" if used_today else "")
+                + f") leaves nothing of the {ordered:g}-share order"
             )
             logger.warning(f"FMPPaperBroker: rejecting {intent.symbol}: {msg}")
             res = self._error_result(
@@ -791,6 +820,18 @@ class FMPPaperBroker(BrokerBase):
                     "unknown_cap_tier": PAPER_UNKNOWN_CAP_TIER,
                 })
         return fill_qty, market_cap, cost_kwargs, fill_context
+
+    def _filled_today(self, symbol: str) -> Optional[float]:
+        """Shares filled in ``symbol`` this ET day (all strategies), or None
+        when the ledger can't be read. Blocking: call via asyncio.to_thread."""
+        try:
+            from execution.paper_entry_rules import et_day_bounds_utc
+
+            start, end = et_day_bounds_utc(_wall_clock_utc())
+            return float(self.store.filled_qty_between(symbol, start, end))
+        except Exception as exc:  # noqa: BLE001 - caller fails closed
+            logger.warning(f"FMPPaperBroker: today's filled shares for {symbol} unreadable: {exc}")
+            return None
 
     async def _extended_fill_price(self, intent: OrderIntent, session: str, client_order_id: str):
         """``(fill_price, quote_context)`` for a marketable extended-hours
