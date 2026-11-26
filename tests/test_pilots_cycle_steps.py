@@ -152,6 +152,19 @@ class TestReader:
         assert len(data["steps"]) == 1
         assert data["steps"][0]["duration_seconds"] is None
 
+    def test_cancelled_status_and_outcome_are_accepted(self, out_dir):
+        _write(out_dir / "cycle_steps.json", {
+            "cycle_started_at": "2026-11-26T19:01:00+00:00", "outcome": "cancelled",
+            "data_is_synthetic": False, "total_seconds": 3.0,
+            "steps": [{"index": 0, "name": "a", "step_class": "A", "status": "ran",
+                       "duration_seconds": 1.0, "error": None},
+                      {"index": 1, "name": "b", "step_class": "B", "status": "cancelled",
+                       "duration_seconds": 2.0, "error": "CancelledError: "}],
+        })
+        data = cycle_steps.last_cycle()
+        assert data["outcome"] == "cancelled"
+        assert [s["status"] for s in data["steps"]] == ["ran", "cancelled"]
+
     def test_explicit_output_dir(self, tmp_path):
         _write(tmp_path / "cycle_steps.json", _RECORD)
         assert cycle_steps.last_cycle(tmp_path)["available"] is True

@@ -140,7 +140,7 @@ def test_corporate_actions_applied_and_attention(db, out_dir):
     assert att["XYZ"]["ts"] is None and att["XYZ"]["standing"] is True
     assert att["XYZ"]["detail"] == "split_type_blank — left unapplied"
     assert att["XYZ"]["title"] == "XYZ split flagged for review"
-    assert att["OLD"]["ts"] == OLD.isoformat() and att["OLD"]["standing"] is False
+    assert att["OLD"]["ts"] == OLD.isoformat() and att["OLD"]["standing"] is True  # current state, not news
     assert out["needs_attention_count"] == 2
 
 
@@ -188,6 +188,8 @@ def test_stuck_exits_from_snapshot(db, out_dir):
     out = tc.get_today_changes(now=NOW)
     assert out["sources"]["stuck_exits"] == {"ok": True, "reason": None, "count": 2}
     ev = {e["symbol"]: e for e in out["events"] if e["kind"] == "stuck_exit"}
+    assert ev["TSLA"]["standing"] is True and "as of the last snapshot" in ev["TSLA"]["detail"]
+    assert "this session" not in ev["TSLA"]["detail"]
     assert ev["TSLA"]["severity"] == "attention" and ev["TSLA"]["ts"] == "2026-11-26T19:30:00+00:00"
     assert ev["TSLA"]["strategy_id"] == "main_pipeline" and "412.5s" in ev["TSLA"]["detail"]
     assert ev["AMD"]["ts"] is None and ev["AMD"]["standing"] is True
@@ -307,10 +309,29 @@ def test_sorting_newest_first_null_ts_last_and_limit(db, out_dir):
     assert non_null == sorted(non_null, reverse=True)
     first_null = ts.index(None)
     assert all(t is None for t in ts[first_null:]) and all(t is not None for t in ts[:first_null])
-    assert [e["standing"] for e in out["events"]] == [t is None for t in ts]
+    # every attention row is current state; every info row is news
+    assert all(e["standing"] is (e["severity"] == "attention") for e in out["events"])
+    assert out["truncated_info"] == 0
+
+
+def test_limit_never_truncates_attention_events(db, out_dir):
+    _seed_ca(db)
+    for i in range(5):
+        _order(db, f"o{i}", "partially_filled", RECENT - timedelta(minutes=i))
+    _snapshot(out_dir, {"paper_stuck_exits": [dict(_STUCK, last_rejected_at=(NOW - timedelta(days=1)).isoformat())]})
+    full = tc.get_today_changes(now=NOW, limit=200)
+    n_att = full["needs_attention_count"]
+    n_info = sum(1 for e in full["events"] if e["severity"] == "info")
+    assert n_att >= 3 and n_info >= 6 and full["truncated_info"] == 0
     limited = tc.get_today_changes(now=NOW, limit=2)
-    assert len(limited["events"]) == 2 and limited["events"] == out["events"][:2]
-    assert limited["needs_attention_count"] == out["needs_attention_count"]  # counts all, not the page
+    att = [e for e in limited["events"] if e["severity"] == "attention"]
+    info = [e for e in limited["events"] if e["severity"] == "info"]
+    assert len(att) == n_att and len(info) == 2
+    assert limited["truncated_info"] == n_info - 2
+    assert limited["needs_attention_count"] == n_att
+    # the kept info events are the newest ones, and overall order is preserved
+    assert info == [e for e in full["events"] if e["severity"] == "info"][:2]
+    assert limited["events"] == [e for e in full["events"] if e in att or e in info]
 
 
 def test_event_fields_exact(db, out_dir):
@@ -322,8 +343,8 @@ def test_event_fields_exact(db, out_dir):
 
 def test_payload_top_level_keys(db, out_dir):
     out = tc.get_today_changes(now=NOW)
-    assert set(out) == {"generated_at", "since", "needs_attention_count", "attention_complete", "events",
-                       "sources", "notes"}
+    assert set(out) == {"generated_at", "since", "needs_attention_count", "attention_complete", "truncated_info",
+                       "events", "sources", "notes"}
     assert set(out["sources"]) == {"corporate_actions", "partial_fills", "stuck_exits",
                                    "rule_adoptions", "agentic"}
 

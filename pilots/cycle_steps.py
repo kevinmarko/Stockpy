@@ -32,8 +32,8 @@ logger = logging.getLogger(__name__)
 CYCLE_STEPS_FILENAME = "cycle_steps.json"
 UNAVAILABLE_REASON = "No per-step record yet: it is written from the next full cycle on."
 
-_STATUSES = frozenset({"ran", "skipped", "failed", "timed_out", "not_reached"})
-_OUTCOMES = frozenset({"succeeded", "failed", "timed_out"})
+_STATUSES = frozenset({"ran", "skipped", "failed", "timed_out", "not_reached", "cancelled"})
+_OUTCOMES = frozenset({"succeeded", "failed", "timed_out", "cancelled"})
 _SNAPSHOT_KEYS = ("paper_corporate_actions", "paper_stuck_exits", "paper_partial_exits")
 
 

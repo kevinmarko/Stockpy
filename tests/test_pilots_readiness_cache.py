@@ -149,3 +149,38 @@ def test_cache_is_registered_as_resettable():
     from tests._process_global_caches import RESETTABLE
 
     assert any(c.module == "pilots.readiness" and c.attr == "_cache" for c in RESETTABLE)
+
+
+def test_readiness_cold_cache_is_single_flight_across_threads(monkeypatch):
+    import threading
+    import time as _t
+
+    from pilots import readiness
+
+    readiness.clear_cache()
+    calls = []
+    gate = threading.Event()
+
+    def slow(now=None):
+        calls.append(1)
+        gate.wait(5)
+        return {"generated_at": "t1",
+                "freeze": {"available": True, "reason": None},
+                "track_record": {"available": True, "reason": None}}
+
+    monkeypatch.setattr(readiness, "readiness", slow)
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(readiness.cached_readiness())) for _ in range(8)]
+    for t in threads:
+        t.start()
+    deadline = _t.monotonic() + 5
+    while not calls and _t.monotonic() < deadline:
+        _t.sleep(0.01)
+    _t.sleep(0.1)  # let the other threads reach the compute lock
+    gate.set()
+    for t in threads:
+        t.join(10)
+    readiness.clear_cache()
+    assert len(calls) == 1 and len(results) == 8
+    results[0]["freeze"]["x"] = 1  # private copies
+    assert "x" not in results[1]["freeze"]

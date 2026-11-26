@@ -99,6 +99,10 @@ class TestPayload:
         (["ran", "timed_out", "not_reached"], False, "timed_out"),
         (["ran", "failed", "timed_out"], False, "timed_out"),
         (["ran", "not_reached"], True, "failed"),
+        (["ran", "cancelled", "not_reached"], True, "cancelled"),
+        (["ran", "cancelled"], False, "cancelled"),
+        (["failed", "cancelled"], True, "failed"),
+        (["timed_out", "cancelled"], True, "timed_out"),
         ([], True, "failed"),
         ([], False, "succeeded"),
     ])
@@ -321,3 +325,14 @@ class TestOrchestratorWriter:
         assert not (tmp_path / "cycle_steps.json").exists()
         assert not any(p.name.startswith("cycle_steps.json.tmp") for p in tmp_path.iterdir())
         assert os.path.isdir(tmp_path)
+
+
+def test_cancelled_status_survives_normalize_and_payload():
+    ctx = SimpleNamespace(step_records=[
+        {"index": 0, "name": "a", "step_class": "A", "status": "ran", "duration_seconds": 1.0, "error": None},
+        {"index": 1, "name": "b", "step_class": "B", "status": "cancelled", "duration_seconds": 2.0,
+         "error": "CancelledError: "}])
+    payload = build_cycle_steps_payload(ctx, cycle_started_at=_START, cycle_finished_at=_END,
+                                        total_seconds=3.0, raised=True)
+    assert payload["outcome"] == "cancelled"
+    assert [s["status"] for s in payload["steps"]] == ["ran", "cancelled"]

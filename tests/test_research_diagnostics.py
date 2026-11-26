@@ -851,3 +851,34 @@ def test_how_to_produce_uses_real_quoted_output_dir(tmp_path, monkeypatch):
         cmd = rd.get_diagnostic(diag_id)["how_to_produce"]
         assert "<OUTPUT_DIR>" not in cmd
         assert f"'{spaced / 'diagnostics'}" in cmd  # shlex-quoted, copy-pasteable
+
+
+def test_computed_card_is_single_flight_per_id(monkeypatch):
+    import threading
+    import time as _t
+
+    rd.clear_cache()
+    calls = []
+    gate = threading.Event()
+
+    def builder(**_kw):
+        calls.append(1)
+        gate.wait(5)
+        return {**rd._unavailable(rd._META["sleeve_ic"], "x"), "available": True}
+
+    monkeypatch.setitem(rd._BUILDERS, "sleeve_ic", builder)
+    out = []
+    threads = [threading.Thread(target=lambda: out.append(rd.get_diagnostic("sleeve_ic"))) for _ in range(6)]
+    for t in threads:
+        t.start()
+    deadline = _t.monotonic() + 5
+    while not calls and _t.monotonic() < deadline:
+        _t.sleep(0.01)
+    _t.sleep(0.1)
+    gate.set()
+    for t in threads:
+        t.join(10)
+    rd.clear_cache()
+    assert len(calls) == 1 and len(out) == 6
+    assert sorted(o["cached"] for o in out) == [False] + [True] * 5
+    assert rd._compute_lock_for("sleeve_ic") is not rd._compute_lock_for("signal_influence")

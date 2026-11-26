@@ -14,6 +14,7 @@ it (see legacy/pipeline/steps.py, the original run_once() steps).
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from typing import TYPE_CHECKING, Any, List, Optional
@@ -44,7 +45,7 @@ def _record_step_elapsed(ctx: "RunContext", name: str, started: float) -> None:
 # name-keyed ctx.step_elapsed_seconds cannot serve. Recording never raises and
 # never changes control flow: a raising step still propagates exactly as before.
 
-STEP_STATUSES = ("ran", "skipped", "failed", "timed_out", "not_reached")
+STEP_STATUSES = ("ran", "skipped", "failed", "timed_out", "not_reached", "cancelled")
 
 #: Slack for "the runner's own wait_for expired" (elapsed >= the timeout): the
 #: event loop may fire a timer up to its clock resolution early.
@@ -98,12 +99,15 @@ def _append_not_reached(ctx: "RunContext", steps: List[Any], start: int) -> None
 def _failure_status(
     exc: BaseException, *, bounded_by_runner: bool, elapsed: float, timeout: Any
 ) -> str:
-    """``timed_out`` only when the runner's own ``wait_for`` expired: a
+    """``cancelled`` for an ``asyncio.CancelledError`` (a cancel, not a fault);
+    ``timed_out`` only when the runner's own ``wait_for`` expired: a
     ``TimeoutError`` from the bounded (sync) dispatch with elapsed >= the
     timeout. Any other exception -- a ``TimeoutError`` raised inside the step
     quickly (a socket timeout), or from an async step the runner does not
     bound -- is ``failed``. Never raises."""
     try:
+        if isinstance(exc, asyncio.CancelledError):
+            return "cancelled"
         if (
             bounded_by_runner
             and isinstance(exc, TimeoutError)

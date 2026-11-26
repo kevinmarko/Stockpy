@@ -38,8 +38,8 @@ logger = logging.getLogger(__name__)
 
 CYCLE_STEPS_FILENAME = "cycle_steps.json"
 
-OUTCOMES = ("succeeded", "failed", "timed_out")
-_STATUSES = frozenset({"ran", "skipped", "failed", "timed_out", "not_reached"})
+OUTCOMES = ("succeeded", "failed", "timed_out", "cancelled")
+_STATUSES = frozenset({"ran", "skipped", "failed", "timed_out", "not_reached", "cancelled"})
 
 
 def _finite_or_none(value: Any) -> Optional[float]:
@@ -94,12 +94,17 @@ def normalize_step_records(records: Any) -> List[Dict[str, Any]]:
 
 
 def derive_outcome(steps: Iterable[Dict[str, Any]], *, raised: bool = False) -> str:
-    """``timed_out`` if any step timed out, else ``failed`` if any step failed
+    """``timed_out`` if any step timed out, else ``cancelled`` if the abort was
+    a cancel (a step ended ``cancelled`` and none failed), else ``failed`` if any step failed
     (or the runner raised without a failed row), else ``succeeded``."""
     statuses = {s.get("status") for s in steps if isinstance(s, dict)}
     if "timed_out" in statuses:
         return "timed_out"
-    if "failed" in statuses or raised:
+    if "failed" in statuses:
+        return "failed"
+    if "cancelled" in statuses:
+        return "cancelled"
+    if raised:
         return "failed"
     return "succeeded"
 

@@ -4064,7 +4064,10 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
         # a step timed out is the point (pipeline/cycle_steps_record.py).
         # A synchronous call on purpose: one small atomic file replace per
         # cycle, and an `await` inside this finally could let a second
-        # cancellation replace the exception already propagating. Never raises.
+        # cancellation replace the exception already propagating. Blocking the
+        # loop here is acceptable: each cycle runs on its own event loop/thread
+        # (desktop/daemon_runtime._run_cycle_coroutine), so nothing else is
+        # starved by the write. Never raises.
         if mode == "full":
             try:
                 from pipeline.cycle_steps_record import write_cycle_steps

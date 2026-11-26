@@ -166,3 +166,53 @@ def test_route_401_on_wrong_read_token():
         resp = client.get("/pilots/paper-broker/corporate-actions",
                           headers={"Authorization": "Bearer wrong"})
     assert resp.status_code == 401
+
+
+def test_enrich_uses_one_query_per_table_not_per_action(db):
+    from sqlalchemy import event
+
+    _seed(db)
+    with session_scope(db.Session) as s:
+        for i in range(6):
+            s.add(PaperCorporateAction(
+                symbol=f"T{i}", ex_date="2026-11-08", action_type="dividend", amount_per_share=0.1,
+                applied_at=APPLIED, positions_applied=1, positions_skipped=0, shadow_legs_adjusted=0,
+                detail_json=json.dumps({"i": i})))
+            s.add(PaperCorporateActionEffect(
+                symbol=f"T{i}", ex_date="2026-11-08", action_type="dividend", strategy_id="main_pipeline",
+                pilot_id=f"p{i}", status="accrued", amount=1.0, created_at=APPLIED))
+    stmts = []
+    store = PaperAccountStore(db_url=str(db.engine.url), readonly=True)
+    event.listen(store.engine, "before_cursor_execute",
+                 lambda conn, cur, stmt, params, ctx, many: stmts.append(stmt))
+    actions = store.get_corporate_actions(100)
+    actions = [dict(a, effects=[dict(e) for e in a.get("effects", [])]) for a in actions]
+    stmts.clear()
+    view._enrich(store, actions)
+    selects = [s for s in stmts if "paper_corporate_action" in s.lower()]
+    assert len(actions) == 7 and len(selects) == 2, selects
+    by_sym = {a["symbol"]: a for a in actions}
+    assert by_sym["T3"]["detail_json"] == {"i": 3}
+    assert by_sym["T3"]["effects"][0]["pilot_id"] == "p3"
+    assert by_sym["AAPL"]["detail_json"] == {"note": "x"}
+    assert by_sym["AAPL"]["effects"][0]["pilot_id"] == "p1"
+
+
+def test_enrich_key_matching_is_exact_not_cross_product(db):
+    """A key sharing a symbol or ex_date with another key must not borrow its row."""
+    with session_scope(db.Session) as s:
+        s.add(PaperCorporateAction(
+            symbol="AAA", ex_date="2026-11-01", action_type="dividend", amount_per_share=0.1,
+            applied_at=APPLIED, positions_applied=1, positions_skipped=0, shadow_legs_adjusted=0,
+            detail_json=json.dumps({"k": "AAA-dividend"})))
+        s.add(PaperCorporateAction(
+            symbol="BBB", ex_date="2026-11-02", action_type="split", numerator=2.0, denominator=1.0,
+            ratio=2.0, applied_at=APPLIED, positions_applied=1, positions_skipped=0,
+            shadow_legs_adjusted=0, detail_json=json.dumps({"k": "BBB-split"})))
+    actions = [
+        {"symbol": "AAA", "ex_date": "2026-11-01", "action_type": "dividend", "effects": []},
+        {"symbol": "BBB", "ex_date": "2026-11-02", "action_type": "split", "effects": []},
+        {"symbol": "AAA", "ex_date": "2026-11-02", "action_type": "split", "effects": []},  # no such row
+    ]
+    view._enrich(db, actions)
+    assert [a["detail_json"] for a in actions] == [{"k": "AAA-dividend"}, {"k": "BBB-split"}, None]

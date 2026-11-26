@@ -20,8 +20,11 @@ Graduated degrade (CONSTRAINT #6): every source runs in its own try/except and
 is reported in ``sources{name: {ok, reason, count}}``; one failing source never
 blanks the others. A missing value is ``null`` (CONSTRAINT #4), never a default.
 
-``ts: null`` rows (attention rows carry no timestamp) sort last and are flagged
-``standing: true``: they are current state, not news since ``since``.
+``ts: null`` rows sort last. Every current-state row (corporate_action_attention,
+stuck_exit, the agentic burn-in review) is ``standing: true`` whether or not it has
+a ts: it is current state, not news since ``since``.
+``limit`` applies to info events only; every attention event is kept and
+``truncated_info`` counts the info events the limit dropped.
 ``needs_attention_count`` counts every attention event, standing or not.
 ``since`` defaults to now-24h and is clamped to ``>= now-7d``; an unparseable
 value falls back to the default and says so in ``notes``.
@@ -87,8 +90,10 @@ def _fmt(value: Any) -> str:
 
 def _event(ts: Optional[datetime], kind: str, severity: str, title: str, *, detail: Optional[str] = None,
            symbol: Optional[str] = None, strategy_id: Optional[str] = None,
-           link: Optional[str] = None) -> Event:
-    return {"ts": _iso(ts), "kind": kind, "severity": severity, "standing": ts is None,
+           link: Optional[str] = None, standing: Optional[bool] = None) -> Event:
+    # ``standing`` marks current state (not news since ``since``); default: no timestamp.
+    return {"ts": _iso(ts), "kind": kind, "severity": severity,
+            "standing": (ts is None) if standing is None else bool(standing),
             "title": title, "detail": detail, "symbol": symbol, "strategy_id": strategy_id,
             "link": link}
 
@@ -131,11 +136,14 @@ def _src_corporate_actions(since: datetime) -> Tuple[List[Event], Optional[str]]
         events.append(_event(ts, "corporate_action_attention", "attention",
                              f"{r.get('symbol')} {r.get('action_type')} flagged for review",
                              detail=f"{r.get('reason')} — {left}", symbol=r.get("symbol"),
-                             strategy_id=r.get("strategy_id"), link=_LINK_CORPORATE_ACTIONS))
+                             strategy_id=r.get("strategy_id"), link=_LINK_CORPORATE_ACTIONS,
+                             standing=True))
     return events, None
 
 
 def _src_partial_fills(since: datetime) -> Tuple[List[Event], Optional[str]]:
+    """Partially filled paper orders since ``since``. Reads the MAIN paper
+    ledger only: sleeve, lab and shadow ledgers are not included."""
     from sqlalchemy import func, inspect
 
     from data.paper_account_store import PaperOrder, session_scope
@@ -188,14 +196,14 @@ def _src_stuck_exits(since: datetime) -> Tuple[List[Event], Optional[str]]:
         if not isinstance(s, dict):
             continue
         age = _num(s.get("quote_age_seconds"))
-        bits = [f"{_fmt(s.get('reject_count'))} stale-quote reject(s) this session"]
+        bits = [f"{_fmt(s.get('reject_count'))} stale-quote reject(s) as of the last snapshot"]
         bits.append(f"last quote {age:g}s old" if age is not None else "quote age unknown")
         if s.get("reason"):
             bits.append(str(s.get("reason")))
         events.append(_event(_parse_ts(s.get("last_rejected_at")), "stuck_exit", "attention",
                              f"{s.get('symbol')} exit stuck", detail="; ".join(bits),
                              symbol=s.get("symbol"), strategy_id="main_pipeline",
-                             link=_LINK_PAPER_BROKER))
+                             link=_LINK_PAPER_BROKER, standing=True))
     return events, None
 
 
@@ -248,7 +256,8 @@ def _src_agentic(since: datetime) -> Tuple[List[Event], Optional[str]]:
         if burn.get("unmet"):
             parts.append("unmet: " + ", ".join(map(str, burn["unmet"])))
         events.append(_event(None, "agentic_review", "attention", "Agentic burn-in review not clear",
-                             detail="; ".join(parts), link="/agentic"))
+                             detail="; ".join(parts), link="/agentic",
+                             standing=True))
     reason = None if (isinstance(cyc, dict) or isinstance(burn, dict)) else "no agentic cycle or review recorded"
     return events, reason
 
@@ -316,12 +325,17 @@ def get_today_changes(since: Any = None, limit: int = 50, now: Optional[datetime
             sources[name] = {"ok": False, "reason": f"{type(exc).__name__}: {exc}", "count": None}
     events.sort(key=_sort_key)
     attention_complete = all(sources.get(n, {}).get("ok") is True for n in _ATTENTION_SOURCES)
+    attention = [e for e in events if e["severity"] == "attention"]
+    info = [e for e in events if e["severity"] != "attention"]
+    kept_info = info[:limit]
+    kept = set(map(id, attention)) | set(map(id, kept_info))
     return {
         "generated_at": now.isoformat(),
         "since": since_dt.isoformat(),
-        "needs_attention_count": sum(1 for e in events if e["severity"] == "attention"),
+        "needs_attention_count": len(attention),
         "attention_complete": attention_complete,
-        "events": events[:limit],
+        "truncated_info": len(info) - len(kept_info),
+        "events": [e for e in events if id(e) in kept],
         "sources": sources,
         "notes": notes,
     }

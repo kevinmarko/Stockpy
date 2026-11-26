@@ -79,6 +79,7 @@ _MAX_SLEEVE_ID_LEN = 100
 BASIS_NOTE = ("Sleeve counts are closed paper_closed_trades rows; a partial exit counts as its own "
               "row (round trips are not merged here yet). The main_pipeline count is the "
               "track-record (freeze) count.")
+CURVE_MAX_POINTS = 1000
 CURVE_BASIS = "Cumulative realized P&L of closed trades only (open positions excluded)."
 LAB_NOT_RUNNING = "Lab sleeves are not running yet (phase 2)."
 NO_LAB_REGISTRY = "no machine-readable lab registry yet"
@@ -865,16 +866,29 @@ def _is_excluded(row: Mapping[str, Any]) -> bool:
 
 
 def _curve(rows: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int]:
-    """(curve, rows skipped for a null realized_pnl)."""
+    """(curve, rows skipped for a null realized_pnl or a null exit ts)."""
     out, cum, skipped = [], 0.0, 0
     for r in rows:
         pnl = _fin(r.get("realized_pnl"))
-        if pnl is None:
+        ts = _iso_ts(r.get("exit_ts"))
+        if pnl is None or ts is None:
             skipped += 1
             continue
         cum += pnl
-        out.append({"ts": _iso_ts(r.get("exit_ts")), "cum_realized_pnl": cum})
+        out.append({"ts": ts, "cum_realized_pnl": cum})
     return out, skipped
+
+
+def _downsample(curve: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Optional[int]]:
+    """``(curve, original_count_or_None)``: a curve above CURVE_MAX_POINTS keeps its
+    first and last point and evenly spaced points between; shorter curves pass
+    through untouched (``None``)."""
+    n = len(curve)
+    if n <= CURVE_MAX_POINTS:
+        return curve, None
+    last = CURVE_MAX_POINTS - 1
+    idx = sorted({round(i * (n - 1) / last) for i in range(CURVE_MAX_POINTS)})
+    return [curve[i] for i in idx], n
 
 
 def _rule_arm_withheld(sid: str) -> Optional[str]:
@@ -913,7 +927,7 @@ def _detail_shell(sleeve_id: Any, ledger: Optional[str], reason: Optional[str], 
         "family": None, "control_sleeve_id": None,
         "trades": [], "equity_curve": [], "control_curve": [],
         "control_curve_reason": "no control sleeve for this family",
-        "curve_basis": CURVE_BASIS, "curve_skipped": 0,
+        "curve_basis": CURVE_BASIS, "curve_skipped": 0, "curve_downsampled": None,
         "partial_fills": {"orders": None, "partial": None, "reason": reason},
         "impact": {"bps": None, "reason": IMPACT_REASON},
         "independence": {"effective_n": None, "n": None, "reason": "independence is measured for main_pipeline only"},
@@ -1056,11 +1070,13 @@ def _detail(sleeve_id: Any, db_url: Optional[str]) -> Dict[str, Any]:
             except Exception:  # noqa: BLE001 -- fail open is disclosed, never silent
                 exclusions_unreadable = True
         out["trades"] = [_trade_view(r) for r in reversed(rows[-TRADES_LIMIT:])]
-        out["equity_curve"], skipped = _curve(rows)
+        curve, skipped = _curve(rows)
+        out["equity_curve"], down = _downsample(curve)
         out["curve_skipped"] = skipped
+        out["curve_downsampled"] = down
         if skipped:
             out["curve_basis"] = (f"{CURVE_BASIS} {skipped} closed trade(s) with no realized P&L "
-                                  "are left out of the curve.")
+                                  "or exit time are left out of the curve.")
         notes = []
         if exclusions_unreadable:
             notes.append(EXCLUSIONS_UNREADABLE)
@@ -1076,7 +1092,10 @@ def _detail(sleeve_id: Any, db_url: Optional[str]) -> Dict[str, Any]:
         out["control_sleeve_id"] = control
         if control is not None:
             c_rows, _ = _closed_rows(engine, control)
-            out["control_curve"], _ = _curve(c_rows)
+            c_curve, _ = _curve(c_rows)
+            out["control_curve"], c_down = _downsample(c_curve)
+            if c_down is not None:
+                out["curve_downsampled"] = max(c_down, out["curve_downsampled"] or 0)
             out["control_curve_reason"] = None if c_rows else f"{control} has no closed trades yet"
         out["partial_fills"] = _partial_fills(engine, sid)
         if family == "main_pipeline":

@@ -23,7 +23,7 @@ from __future__ import annotations
 import json
 import logging
 import math
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -78,14 +78,36 @@ def _enrich(store: Any, actions: List[Dict[str, Any]]) -> None:
             session_scope,
         )
 
+        def _k(sym: Any, ex: Any, typ: Any) -> Tuple[Any, Any, Any]:
+            return (sym, ex, typ)
+
+        keys = {_k(a["symbol"], a["ex_date"], a["action_type"]) for a in actions}
+        symbols = sorted({k[0] for k in keys}, key=str)
+        ex_dates = sorted({k[1] for k in keys}, key=str)
+        types = sorted({k[2] for k in keys}, key=str)
         with session_scope(store.Session) as session:
+            # One IN-style query per table (bound parameters); the exact
+            # (symbol, ex_date, action_type) match is applied in Python.
+            action_rows: Dict[Tuple[Any, Any, Any], Any] = {}
+            for row in (session.query(PaperCorporateAction)
+                        .filter(PaperCorporateAction.symbol.in_(symbols),
+                                PaperCorporateAction.ex_date.in_(ex_dates),
+                                PaperCorporateAction.action_type.in_(types))
+                        .all()):
+                action_rows.setdefault(_k(row.symbol, row.ex_date, row.action_type), row)
+            effect_rows: Dict[Tuple[Any, Any, Any], List[Any]] = {}
+            for r in (session.query(PaperCorporateActionEffect)
+                      .filter(PaperCorporateActionEffect.symbol.in_(symbols),
+                              PaperCorporateActionEffect.ex_date.in_(ex_dates),
+                              PaperCorporateActionEffect.action_type.in_(types))
+                      .order_by(PaperCorporateActionEffect.id).all()):
+                effect_rows.setdefault(_k(r.symbol, r.ex_date, r.action_type), []).append(r)
             for a in actions:
-                key = {"symbol": a["symbol"], "ex_date": a["ex_date"], "action_type": a["action_type"]}
-                row = session.query(PaperCorporateAction).filter_by(**key).first()
+                key = _k(a["symbol"], a["ex_date"], a["action_type"])
+                row = action_rows.get(key)
                 if row is not None:
                     a["detail_json"] = _parse_detail(row.detail_json)
-                rows = (session.query(PaperCorporateActionEffect).filter_by(**key)
-                        .order_by(PaperCorporateActionEffect.id).all())
+                rows = effect_rows.get(key, [])
                 effects = a.get("effects", [])
                 # Same filter and order as the store method: match by position,
                 # and only when the rows line up one to one.

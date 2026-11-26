@@ -228,6 +228,7 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
         # _market_holidays still returns the holiday index it was built from.
         "data.historical_store:_SESSIONS_CACHE",
         "forecasting.forecast_tracker:_due_of_ts_str", "forecasting.forecast_tracker:_et_day_of_ts_str",
+        "shared.research_diagnostics:_compute_locks",  # per-card-id lock registry: holds locks, never data
         "pilots.scan_config_store:_CONFIG_CACHE",  # key = file path, value stamped with (mtime, size)
         "pilots.settings_meta:_cache", "scripts.clean_forecast_ledger:_et_day_for_hour",
         "shared.observability_telemetry:_cached_process", "sizing.kelly:_BOOTSTRAP_MEMO",  # key = returns bytes + parameters

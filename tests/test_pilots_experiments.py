@@ -595,8 +595,9 @@ def test_detail_notes_when_operator_exclusions_unreadable(monkeypatch):
 
 
 def test_curve_reports_rows_skipped_for_null_pnl(monkeypatch):
-    rows = [{"realized_pnl": 5.0, "exit_ts": None}, {"realized_pnl": None, "exit_ts": None},
-            {"realized_pnl": float("nan"), "exit_ts": None}, {"realized_pnl": 1.0, "exit_ts": None}]
+    ts = "2026-11-01T00:00:00+00:00"
+    rows = [{"realized_pnl": 5.0, "exit_ts": ts}, {"realized_pnl": None, "exit_ts": ts},
+            {"realized_pnl": float("nan"), "exit_ts": ts}, {"realized_pnl": 1.0, "exit_ts": ts}]
     curve, skipped = ex._curve(rows)
     assert skipped == 2 and [c["cum_realized_pnl"] for c in curve] == [5.0, 6.0]
     store = _main_store()
@@ -653,3 +654,42 @@ def test_compute_experiments_end_to_end_on_temp_db(monkeypatch):
     assert lab_row["n_closed"] == 6 and lab_row["win_rate"] is None and lab_row["expectancy_pct"] is None
     assert out["ledgers"]["lab"]["reason"] == ex.LAB_NOT_RUNNING  # PAPER_LAB_START_DATE is in the future
     assert any(r["family"] == "forward_test" and r["n_closed"] == 0 for r in out["rows"])
+
+
+def test_curve_excludes_null_ts_points_and_counts_them_skipped():
+    ts = "2026-11-01T00:00:00+00:00"
+    rows = [{"realized_pnl": 5.0, "exit_ts": ts}, {"realized_pnl": 9.0, "exit_ts": None},
+            {"realized_pnl": 1.0, "exit_ts": ts}]
+    curve, skipped = ex._curve(rows)
+    assert skipped == 1 and [c["cum_realized_pnl"] for c in curve] == [5.0, 6.0]
+    assert all(c["ts"] is not None for c in curve)
+
+
+def test_downsample_keeps_first_last_and_even_spacing():
+    curve = [{"ts": str(i), "cum_realized_pnl": float(i)} for i in range(5001)]
+    out, orig = ex._downsample(curve)
+    assert orig == 5001 and len(out) <= ex.CURVE_MAX_POINTS
+    assert out[0] == curve[0] and out[-1] == curve[-1]
+    vals = [c["cum_realized_pnl"] for c in out]
+    assert vals == sorted(vals)
+    gaps = {int(b - a) for a, b in zip(vals, vals[1:])}
+    assert max(gaps) - min(gaps) <= 1  # evenly spaced
+    small = curve[:ex.CURVE_MAX_POINTS]
+    same, none = ex._downsample(small)
+    assert same == small and none is None
+
+
+def test_detail_reports_curve_downsampled(monkeypatch):
+    store = _main_store()
+    _insert_closed(store.engine, "module/momentum", 1)
+    store.release()
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    big = [{"trade_id": i, "symbol": "S", "entry_ts": base, "exit_ts": base + timedelta(hours=i),
+            "realized_pnl": 1.0, "realized_pnl_pct": 0.01, "close_reason": "x"} for i in range(1500)]
+    monkeypatch.setattr(ex, "_closed_rows", lambda engine, sid: (big if sid == "module/momentum" else [], True))
+    d = ex.compute_experiment_detail("module/momentum")
+    assert d["curve_downsampled"] == 1500 and len(d["equity_curve"]) <= ex.CURVE_MAX_POINTS
+    assert d["equity_curve"][-1]["cum_realized_pnl"] == 1500.0
+    # a short curve reports null
+    monkeypatch.setattr(ex, "_closed_rows", lambda engine, sid: (big[:10] if sid == "module/momentum" else [], True))
+    assert ex.compute_experiment_detail("module/momentum")["curve_downsampled"] is None

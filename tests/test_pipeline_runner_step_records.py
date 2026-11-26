@@ -23,7 +23,7 @@ import pytest
 
 from pipeline.base import PipelineStep
 from pipeline.context import RunContext
-from pipeline.runner import AsyncPipelineRunner, step_error_text
+from pipeline.runner import STEP_STATUSES, AsyncPipelineRunner, step_error_text
 from settings import settings
 
 
@@ -182,6 +182,22 @@ class TestRecordsOnAbort:
             assert rec["duration_seconds"] is None and rec["error"] is None
         # A step that raised still gets its elapsed time, as before.
         assert "b" in ctx.step_elapsed_seconds
+
+    def test_cancelled_error_is_cancelled_and_propagates_unchanged(self):
+        ctx = _ctx()
+        exc = asyncio.CancelledError()
+        with pytest.raises(asyncio.CancelledError) as ei:
+            _run(ctx, [_Sync("a"), _AsyncRaises("b", exc), _Sync("c")])
+        assert ei.value is exc
+        assert _statuses(ctx) == [(0, "a", "ran"), (1, "b", "cancelled"), (2, "c", "not_reached")]
+        assert "cancelled" in STEP_STATUSES
+
+    def test_failure_status_classification(self):
+        from pipeline.runner import _failure_status
+
+        kw = dict(bounded_by_runner=True, elapsed=0.0, timeout=60)
+        assert _failure_status(asyncio.CancelledError(), **kw) == "cancelled"
+        assert _failure_status(ValueError("x"), **kw) == "failed"
 
     def test_async_raise_is_failed(self):
         ctx = _ctx()

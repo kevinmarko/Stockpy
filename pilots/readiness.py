@@ -150,6 +150,9 @@ def readiness(now: Optional[datetime] = None) -> Dict[str, Any]:
 CACHE_TTL_SECONDS = 60.0
 
 _cache_lock = threading.Lock()
+# Single-flight: one cold-cache compute at a time (the bootstrap is ~10,000 draws).
+# Never held while serving a cached copy.
+_compute_lock = threading.Lock()
 _cache: Dict[str, Any] = {}  # {"expires": monotonic seconds, "payload": dict}
 
 
@@ -172,10 +175,7 @@ def _is_successful(payload: Any) -> bool:
         return False
 
 
-def cached_readiness() -> Dict[str, Any]:
-    """:func:`readiness` through the 60 s TTL cache. Same shape, never raises
-    beyond what ``readiness()`` itself raises (it contains its own blocks).
-    Returns a private deep copy, so a caller may edit it freely."""
+def _cache_get() -> Any:
     now = time.monotonic()
     with _cache_lock:
         hit = _cache.get("entry")
@@ -183,9 +183,23 @@ def cached_readiness() -> Dict[str, Any]:
             if hit["expires"] > now:
                 return copy.deepcopy(hit["payload"])
             _cache.pop("entry", None)
-    payload = readiness()
-    if _is_successful(payload):
-        with _cache_lock:
-            _cache["entry"] = {"expires": time.monotonic() + CACHE_TTL_SECONDS,
-                               "payload": copy.deepcopy(payload)}
-    return payload
+    return None
+
+
+def cached_readiness() -> Dict[str, Any]:
+    """:func:`readiness` through the 60 s TTL cache. Same shape, never raises
+    beyond what ``readiness()`` itself raises (it contains its own blocks).
+    Returns a private deep copy, so a caller may edit it freely."""
+    cached = _cache_get()
+    if cached is not None:
+        return cached
+    with _compute_lock:
+        cached = _cache_get()  # double-check: another caller may have filled it
+        if cached is not None:
+            return cached
+        payload = readiness()
+        if _is_successful(payload):
+            with _cache_lock:
+                _cache["entry"] = {"expires": time.monotonic() + CACHE_TTL_SECONDS,
+                                   "payload": copy.deepcopy(payload)}
+        return payload

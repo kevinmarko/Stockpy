@@ -131,6 +131,18 @@ _CACHED_SOURCES = frozenset({"computed", "readiness"})
 
 _cache_lock = threading.Lock()
 _cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+# Single-flight: one compute per card id at a time on a cold cache. Never held
+# while returning a cached copy.
+_compute_locks: Dict[str, threading.Lock] = {}
+_compute_locks_guard = threading.Lock()
+
+
+def _compute_lock_for(diag_id: str) -> threading.Lock:
+    with _compute_locks_guard:
+        lock = _compute_locks.get(diag_id)
+        if lock is None:
+            lock = _compute_locks[diag_id] = threading.Lock()
+        return lock
 
 
 def clear_cache() -> None:
@@ -857,14 +869,31 @@ def get_diagnostic(diag_id: str, **overrides: Any) -> Optional[Dict[str, Any]]:
     if meta is None:
         return None
     use_cache = not overrides and meta.source in _CACHED_SOURCES
-    if use_cache:
-        now = time.monotonic()
-        with _cache_lock:
-            hit = _cache.get(diag_id)
-            if hit is not None and hit[0] > now:
-                payload = copy.deepcopy(hit[1])
-                payload["cached"] = True
-                return payload
+    if not use_cache:
+        return _build_card(meta, diag_id, overrides, False)
+    hit = _cache_hit(diag_id)
+    if hit is not None:
+        return hit
+    with _compute_lock_for(diag_id):
+        hit = _cache_hit(diag_id)  # double-check after acquiring the compute lock
+        if hit is not None:
+            return hit
+        return _build_card(meta, diag_id, overrides, True)
+
+
+def _cache_hit(diag_id: str) -> Optional[Dict[str, Any]]:
+    now = time.monotonic()
+    with _cache_lock:
+        hit = _cache.get(diag_id)
+        if hit is not None and hit[0] > now:
+            payload = copy.deepcopy(hit[1])
+            payload["cached"] = True
+            return payload
+    return None
+
+
+def _build_card(meta: DiagnosticMeta, diag_id: str, overrides: Dict[str, Any],
+                use_cache: bool) -> Dict[str, Any]:
     try:
         payload = _BUILDERS[diag_id](**overrides)
     except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6: never raise to the route
