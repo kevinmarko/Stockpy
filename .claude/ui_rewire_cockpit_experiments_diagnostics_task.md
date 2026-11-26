@@ -26,7 +26,7 @@ Plan: `.claude/ui_rewire_cockpit_experiments_diagnostics_implementation_plan.md`
 ## Integration & verification
 - [x] Merge agent worktrees; resolve append conflicts
 - [x] Targeted pytest files green
-- [ ] Full `make local-ci` green (required: the PR touches shared test infrastructure, `tests/_process_global_caches.py`)
+- [x] Full `make local-ci` green (required: the PR touches shared test infrastructure, `tests/_process_global_caches.py`)
 - [x] webapp typecheck / test / build green
 - [x] Browser check at 1280px and 390px (mock mode), no console errors
 - [x] Reviews: api-parity-reviewer, honesty-auditor, Fable final pass — findings addressed
