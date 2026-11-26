@@ -4046,8 +4046,25 @@ replay span 2007-01-04..2026-11-25).
   0.326). The HMM ensemble and other inputs changed since, so the 2026-11-21 FAIL does not
   reproduce here. The tool does not compute PBO and is not the harness, so the 2026-11-21 harness
   verdict above stays the record.
-- **Open:** a fresh `python -m scripts.refresh_validations --strategies paper_rules_family` run on the
-  Mac is the authoritative re-check.
+- **Closed 2026-11-26 (authoritative re-check):** `python -m scripts.refresh_validations --strategies
+  paper_rules_family --workers 4 --json` on the Mac (operator-approved; log
+  `~/.stockpy_local/reports/validation_rerun/paper_rules_family_20261126.log`, recorded
+  2026-11-26 15:18 UTC): **PASS**. `paper_rules_family` (n_trials 10, 15 effective with the 5 unused
+  calibration cells) Sharpe 0.881, PBO 0.378, DSR 0.9997, MaxDD 8.7%, coverage 101/101,
+  `deployable=True`; harness-selected variant V3R. V3X's own figures from the side report
+  (`reports/paper_rules_family_paper_rules_diagnostics.json`, `selection_and_dsr.per_variant`):
+  full-sample Sharpe **0.765**, DSR over the family's 15 trials **0.998**. That agrees with the
+  tool run above (0.765) and with the 2026-11-24 harness run (family 0.881 / PBO 0.400), so the
+  2026-11-21 FAIL is superseded by the current inputs. PBO rose from 0.111 at nine trials to 0.378
+  at ten: still under 0.5, with less margin.
+  **Caveat: the live paper configuration is not V3X.** Preflight's `validation_reports` check
+  (2026-11-26) reports main_pipeline's live config `{regime: calibrated, entry_cap: 0,
+  sector_cap: 0, atr_stop_multiple: 2.5, cooldown_days: 0, max_runup_20d: 0.0}` as matching no
+  pre-registered variant. Those are deliberate runtime-flag overrides: the 2026-11-23
+  post-merge-train plan, and S3 amendment 8's "no-caps control" re-base (2026-11-25). So
+  main_pipeline currently runs as the S3 study's uncapped control, and preflight correctly calls
+  it unvalidated. This PASS validates the V3X/V3R family, not the control config. The probe
+  weight (`PAPER_PIPELINE_PROBE_WEIGHT=0.01`) is not modelled by the replay either.
 
 Details, the four predictions checked, and the toggle table:
 `docs/experiments/v3x_left_tail_attribution_2026_11.md` §6.
