@@ -3061,9 +3061,10 @@ class PaperAccountStore:
         post-ex close's recorded entry price. The split is applied there
         (``qty x ratio``, ``C`` unchanged) and the fills replayed forward,
         giving each post-ex close its new-basis entry price. Returns
-        ``{"final": (qty, avg) | None, "reductions": [(qty, new_entry)]}``
-        (``final`` None when that holding was closed out after the ex-date),
-        or None when it cannot be rebuilt exactly."""
+        ``{"final": (qty, avg) | None, "reductions": [{qty, entry, booked}],
+        "ended": bool}`` (``final`` None and ``ended`` True when that holding
+        was closed out after the ex-date), or None when it cannot be rebuilt
+        exactly."""
         events = self._ca_events_after(session, sym, sid, ex_start, need_price=True)
         if events is None:
             return None
@@ -3102,7 +3103,12 @@ class PaperAccountStore:
             if c_prev is None or not math.isfinite(c_prev):
                 return None
         q, c = q_prev * ratio, c_prev
-        reductions: List[Tuple[float, float]] = []
+        # One entry per post-ex reduction: ``qty`` really closed, its
+        # new-basis ``entry`` (average cost at that point) and the ``booked``
+        # qty the ledger sold/covered. ``booked > qty`` only when the ledger
+        # closed more shares than really existed (a missed reverse split:
+        # it sold the 100 it thought it had of a 1-for-10).
+        reductions: List[Dict[str, float]] = []
         ended = False
         for _ts, _o, kind, a, px in events:
             if kind == "split":
@@ -3116,14 +3122,14 @@ class PaperAccountStore:
             if not (math.isfinite(avg_now) and avg_now > 0):
                 return None
             closed = min(abs(a), abs(q))
-            reductions.append((closed, avg_now))
-            if abs(a) >= abs(q) - _QTY_EPSILON:   # flat or flipped: this holding ended
+            reductions.append({"qty": closed, "entry": avg_now, "booked": abs(a)})
+            if abs(a) >= abs(q) - _QTY_EPSILON:   # flat or oversold: this holding ended
                 ended = True
                 break
             c *= (q + a) / q
             q += a
         if ended:
-            return {"final": None, "reductions": reductions}
+            return {"final": None, "reductions": reductions, "ended": True}
         # Still held after replaying every fill. With ``pos`` None the ledger
         # closed it on the old share count (e.g. it sold the 100 shares it
         # thought it had of a 4-for-1): the other split shares are still owned.
@@ -3132,58 +3138,116 @@ class PaperAccountStore:
             return None
         if pos is not None and (q > 0) != (float(pos.qty) > 0):
             return None
-        return {"final": (q, avg), "reductions": reductions}
+        return {"final": (q, avg), "reductions": reductions, "ended": False}
+
+    def _post_ex_closes(self, session, sym: str, sid: str, ex_start: datetime) -> List["PaperClosedTrade"]:
+        """Every close of this strategy's ``sym`` exited at/after the ex-date
+        start, oldest exit first: the old-basis closes AND the closes of a
+        holding re-opened after the ex-date, which the replay sees as one
+        continuous holding (batch review #4, item 1)."""
+        return (
+            session.query(PaperClosedTrade)
+            .filter(PaperClosedTrade.symbol == sym, PaperClosedTrade.strategy_id == sid,
+                    PaperClosedTrade.exit_ts >= ex_start)
+            .order_by(PaperClosedTrade.exit_ts, PaperClosedTrade.trade_id)
+            .all()
+        )
 
     def _correct_old_basis_closes(self, session, sym: str, sid: str, ex_start: datetime,
-                                  reductions: List[Tuple[float, float]]) -> Optional[List[Dict[str, Any]]]:
-        """Re-book each post-ex close of this holding at its new-basis entry
-        price: ``entry_price``, ``realized_pnl`` (shifted by the entry-price
-        difference x qty, costs unchanged) and ``realized_pnl_pct``. The
-        closes are matched to the replay's reductions in time order; a count
-        or quantity mismatch corrects nothing (None).
+                                  reductions: List[Dict[str, float]],
+                                  ended: bool = False) -> Optional[List[Dict[str, Any]]]:
+        """Re-book each post-ex close of this holding as the replay saw it.
+        The closes (``_post_ex_closes``) are matched to the replay's
+        reductions in time order; a count or booked-quantity mismatch corrects
+        nothing (None). Closes after the last reduction (a new holding opened
+        after this one ended) are left alone.
+
+        Per close: ``entry_price`` = the new-basis average cost, ``qty`` = the
+        qty really closed, ``realized_pnl`` re-derived with the booked costs
+        unchanged, ``realized_pnl_pct``. When the ledger closed more shares
+        than really existed (a missed reverse split), the excess proceeds are
+        taken back out of cash (a sale) or refunded (a short cover), and the
+        effect notes it (``oversold_shares_removed``). Each close is tagged
+        ``partial_close`` unless it is the one that ended the holding, and
+        carries the holding's original ``entry_ts``, so the holding counts as
+        ONE round trip (freeze count, probe gate, Kelly; item 3).
 
         A close already bridged into ``transactions_store`` (the Kelly
-        sample) has that row's ``entry_price`` corrected too, in the same
-        transaction (operator decision 2026-11-26): ``kelly_row_corrected`` =
-        its trade id. If that correction is refused or fails, the paper
-        correction stands and the row is reported as
-        ``kelly_row_correction_failed`` (flagged for review, never silent)."""
-        closes = self._old_basis_closes(session, sym, sid, ex_start)[:len(reductions)]
+        sample) has that row corrected too, in the same transaction (operator
+        decision 2026-11-26): ``kelly_row_corrected`` = its trade id. If that
+        correction is refused or fails, the paper correction stands and the
+        row is reported as ``kelly_row_correction_failed`` (flagged for
+        review, never silent)."""
+        closes = self._post_ex_closes(session, sym, sid, ex_start)[:len(reductions)]
         if len(closes) != len(reductions):
             return None
-        for t, (rq, _e) in zip(closes, reductions):
-            if abs(float(t.qty) - rq) > max(1e-6, 1e-6 * rq):
+        for t, r in zip(closes, reductions):
+            if abs(float(t.qty) - r["booked"]) > max(1e-6, 1e-6 * r["booked"]):
                 return None
+        orig_entry_ts = closes[0].entry_ts if closes else None
+        has_partial = self._has_partial_close_column(session)
+        acc = None
         out: List[Dict[str, Any]] = []
-        for t, (_rq, new_entry) in zip(closes, reductions):
-            old_entry, old_pnl, qty = float(t.entry_price), float(t.realized_pnl), float(t.qty)
+        for i, (t, r) in enumerate(zip(closes, reductions)):
+            old_entry, old_pnl = float(t.entry_price), float(t.realized_pnl)
+            booked, qty, new_entry = float(t.qty), float(r["qty"]), float(r["entry"])
+            exit_px = float(t.exit_price)
             is_long = str(t.side or "").lower() == "buy"
-            delta = (old_entry - new_entry) * qty if is_long else (new_entry - old_entry) * qty
+            # Costs as booked: realized = gross - costs (gross side-aware).
+            gross_old = (exit_px - old_entry) * booked if is_long else (old_entry - exit_px) * booked
+            costs = gross_old - old_pnl
+            gross_new = (exit_px - new_entry) * qty if is_long else (new_entry - exit_px) * qty
+            new_pnl = gross_new - costs
+            excess = booked - qty
+            cash_adj = 0.0
+            if excess > _QTY_EPSILON:
+                if acc is None:
+                    acc = session.query(PaperAccount).filter_by(id=1).with_for_update().first()
+                cash_adj = (-excess if is_long else excess) * exit_px
+                if acc is not None:
+                    acc.cash_balance = float(acc.cash_balance) + cash_adj
+                t.qty = qty
+                logger.error(
+                    "Paper split %s: close %s sold %.6g shares where only %.6g existed (missed "
+                    "reverse split); re-booked at %.6g, cash %+.2f.", sym, t.trade_id, booked, qty, qty,
+                    cash_adj)
             t.entry_price = new_entry
-            t.realized_pnl = old_pnl + delta
+            t.realized_pnl = new_pnl
             notional = abs(new_entry) * qty
             t.realized_pnl_pct = t.realized_pnl / notional if notional >= 1e-12 else None
+            partial = not (ended and i == len(reductions) - 1)
+            if has_partial:
+                t.partial_close = partial
+            new_entry_ts = None
+            if orig_entry_ts is not None and t.entry_ts is not None and t.entry_ts != orig_entry_ts:
+                new_entry_ts = orig_entry_ts
+                t.entry_ts = orig_entry_ts
             kelly_ok, kelly_failed, kelly_error = None, None, None
             if t.bridge_status == "bridged" and t.bridged_trade_id is not None:
+                net_exit = (new_entry + new_pnl / qty) if is_long else (new_entry - new_pnl / qty)
                 kelly_ok, kelly_error = self._correct_bridged_kelly_row(
-                    session, t, sym, ex_start, old_entry, new_entry, qty)
+                    session, t, sym, ex_start, old_entry, new_entry, booked,
+                    new_shares=qty, new_exit=net_exit, new_entry_ts=new_entry_ts, partial=partial)
                 if kelly_ok is None:
                     kelly_failed = t.bridged_trade_id
             out.append({"trade_id": t.trade_id, "strategy_id": sid, "old_entry": old_entry,
                         "new_entry": new_entry, "old_realized_pnl": old_pnl,
-                        "new_realized_pnl": t.realized_pnl,
+                        "new_realized_pnl": t.realized_pnl, "old_qty": booked, "new_qty": qty,
+                        "cash_adjustment": cash_adj, "partial_close": partial,
                         "kelly_row_corrected": kelly_ok,
                         "kelly_row_correction_failed": kelly_failed,
                         "kelly_row_correction_error": kelly_error})
         return out
 
     def _correct_bridged_kelly_row(self, session, t: "PaperClosedTrade", sym: str, ex_start: datetime,
-                                   old_entry: float, new_entry: float,
-                                   qty: float) -> Tuple[Optional[int], Optional[str]]:
+                                   old_entry: float, new_entry: float, qty: float,
+                                   **changes: Any) -> Tuple[Optional[int], Optional[str]]:
         """Correct the ``transactions_store`` row a re-booked paper close was
         bridged into (``(trade_id, None)``), inside a SAVEPOINT so a refusal
         or DB error undoes only this write and leaves the paper correction
-        and the outer transaction intact (``(None, error)``, logged)."""
+        and the outer transaction intact (``(None, error)``, logged).
+        ``changes``: ``new_shares`` / ``new_exit`` / ``new_entry_ts`` /
+        ``partial`` (``TransactionsStore.correct_split_rebooked_entry``)."""
         tid = int(t.bridged_trade_id)
         if self._transactions_store is None:
             err = "transactions_store bridge unavailable"
@@ -3195,7 +3259,7 @@ class PaperAccountStore:
                         new_entry=new_entry,
                         reason=(f"late stock split {sym} ex {ex_start.date().isoformat()}: paper close "
                                 f"{t.trade_id} re-booked on the new share basis"),
-                        session=session)
+                        session=session, **changes)
                 return tid, None
             except Exception as exc:  # noqa: BLE001 -- flagged below, never silent
                 err = f"{type(exc).__name__}: {exc}"[:200]
@@ -3204,6 +3268,83 @@ class PaperAccountStore:
             "(transactions_store) was NOT corrected: %s. Operator review "
             "(docs/known_issues/paper_corporate_actions_2026_11.md).", sym, t.trade_id, tid, err)
         return None, err
+
+    def _rebase_dividends_for_split(self, session, sym: str, ex: str, sid: str,
+                                    pos: Optional["PaperPosition"], now: datetime) -> List[Dict[str, Any]]:
+        """Re-derive this strategy's entitlement to every dividend of ``sym``
+        with an ex-date AFTER this split's, now that the split is applied
+        (batch review #4, item 2). A dividend booked while the split was still
+        unlisted used the pre-split share count (100 sh x a post-split $0.25
+        = $25 where the holder was owed 400 x $0.25 = $100), or found nothing
+        held at all after a stop sold the ledger's shares.
+
+        The held qty is walked back again from the corrected position
+        (``_held_at_prior_close``). An accrued effect gets the new qty and
+        amount; a paid one also moves the difference in cash; a missing one
+        is added as accrued (paid by ``pay_due_dividends``). Each change is
+        recorded in the effect's reason (``rebased_for_split_<ex>``). A
+        dividend on the split's own ex-date is ambiguous (which share basis
+        FMP's per-share amount uses) and left as booked."""
+        events = (
+            session.query(PaperCorporateAction)
+            .filter(PaperCorporateAction.symbol == sym,
+                    PaperCorporateAction.action_type == CORPORATE_ACTION_DIVIDEND,
+                    PaperCorporateAction.ex_date > ex)
+            .order_by(PaperCorporateAction.ex_date)
+            .all()
+        )
+        changed: List[Dict[str, Any]] = []
+        acc = None
+        live = pos if (pos is not None and abs(float(pos.qty or 0.0)) >= _QTY_EPSILON) else None
+        for ev in events:
+            dps = _positive_finite(ev.amount_per_share)
+            if dps is None:
+                continue
+            held, _how = self._held_at_prior_close(session, sym, sid, live,
+                                                    self.ex_date_start_utc(ev.ex_date))
+            new_q = float(held or 0.0)
+            eff = (
+                session.query(PaperCorporateActionEffect)
+                .filter(PaperCorporateActionEffect.symbol == sym,
+                        PaperCorporateActionEffect.ex_date == ev.ex_date,
+                        PaperCorporateActionEffect.action_type == CORPORATE_ACTION_DIVIDEND,
+                        PaperCorporateActionEffect.strategy_id == sid)
+                .with_for_update()
+                .first()
+            )
+            if eff is not None and eff.status not in (CA_EFFECT_ACCRUED, CA_EFFECT_PAID):
+                continue  # skipped (operator review) stays as it is
+            old_q = float(eff.eligible_qty or 0.0) if eff is not None else 0.0
+            if abs(new_q - old_q) < max(_QTY_EPSILON, 1e-9 * abs(new_q)):
+                continue
+            new_amt = new_q * dps
+            tag = f"rebased_for_split_{ex}:{old_q:.6g}->{new_q:.6g}"
+            cash_adj = 0.0
+            if eff is None:
+                session.add(PaperCorporateActionEffect(
+                    symbol=sym, ex_date=ev.ex_date, action_type=CORPORATE_ACTION_DIVIDEND, strategy_id=sid,
+                    pilot_id=getattr(pos, "pilot_id", None), experiment_arm=getattr(pos, "experiment_arm", None),
+                    status=CA_EFFECT_ACCRUED, eligible_qty=new_q, amount=new_amt, pay_date=ev.pay_date,
+                    qty_before=float(pos.qty) if pos is not None else 0.0,
+                    avg_before=float(pos.avg_entry_price) if pos is not None else None,
+                    reason=tag[:200], created_at=now))
+            else:
+                old_amt = float(eff.amount or 0.0)
+                if eff.status == CA_EFFECT_PAID:
+                    if acc is None:
+                        acc = session.query(PaperAccount).filter_by(id=1).with_for_update().first()
+                    cash_adj = new_amt - old_amt
+                    if acc is not None:
+                        acc.cash_balance = float(acc.cash_balance) + cash_adj
+                    tag += f";cash_adjusted={cash_adj:+.2f}"
+                eff.eligible_qty, eff.amount = new_q, new_amt
+                eff.reason = ((eff.reason + ";") if eff.reason else "") + tag
+                eff.reason = eff.reason[-200:]
+            changed.append({"ex_date": ev.ex_date, "old_qty": old_q, "new_qty": new_q,
+                            "amount": new_amt, "cash_adjustment": cash_adj})
+            logger.warning("Paper split %s %s: dividend ex %s of %s rebased %.6g -> %.6g sh (cash %+.2f).",
+                           sym, ex, ev.ex_date, sid, old_q, new_q, cash_adj)
+        return changed
 
     @staticmethod
     def _adjust_entry_snapshot_for_split(session, snapshot_id: Optional[str], ratio: float,
@@ -3321,7 +3462,8 @@ class PaperAccountStore:
                 return
             notes.append("rebased_through_post_ex_fills")
             if replay["reductions"]:
-                fixed = self._correct_old_basis_closes(session, sym, sid, ex_start, replay["reductions"])
+                fixed = self._correct_old_basis_closes(session, sym, sid, ex_start, replay["reductions"],
+                                                       ended=bool(replay.get("ended")))
                 if fixed is None:
                     notes.append(f"closed_trades_unmatched={len(replay['reductions'])}")
                     logger.error(
@@ -3342,6 +3484,9 @@ class PaperAccountStore:
                             "trade_corrections).", sym, ex, len(kelly_ok), sid, kelly_ok)
                     if kelly_bad:
                         notes.append(f"kelly_ledger_rows_correction_failed={len(kelly_bad)}")
+                    oversold = [c for c in fixed if c["new_qty"] < c["old_qty"] - _QTY_EPSILON]
+                    if oversold:
+                        notes.append(f"oversold_shares_removed={sum(c['old_qty'] - c['new_qty'] for c in oversold):.6g}")
             final_open = replay["final"] is not None
             if final_open and pos is None:
                 # Reinstate the split shares the old share count closed out of
@@ -3365,9 +3510,21 @@ class PaperAccountStore:
             # Re-opened after the ex-date: its entry snapshot was taken at a
             # post-split price already; dividing it again would corrupt it.
             notes.append("entry_snapshot_post_ex_unchanged")
+            # The split shows one continuous holding: it keeps the original
+            # entry time, like its re-booked closes, so its round trip counts
+            # once (batch review #4, item 3).
+            if corrected:
+                first = (self._old_basis_closes(session, sym, sid, ex_start) or [None])[0]
+                if first is not None and first.entry_ts is not None:
+                    pos.entry_ts = first.entry_ts
         elif final_open and not self._adjust_entry_snapshot_for_split(
                 session, pos.entry_snapshot_id, ratio, sym, ex):
             notes.append("no_entry_snapshot")
+        session.flush()
+        rebased = self._rebase_dividends_for_split(session, sym, ex, sid, pos, now)
+        if rebased:
+            notes.append(f"dividends_rebased={len(rebased)}")
+            out.setdefault("dividends_rebased", []).extend({"strategy_id": sid, **r} for r in rebased)
         out["closed_trades_corrected"].extend(corrected)
         session.add(PaperCorporateActionEffect(
             status=CA_EFFECT_APPLIED,

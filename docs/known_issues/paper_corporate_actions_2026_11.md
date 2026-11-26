@@ -191,3 +191,57 @@ the `trades` row is corrected as well, not only flagged.
   / exit $25 (a -75% Kelly sample return). After the split: the paper close is $0, the `trades`
   row is entry $25 / exit $25, and Kelly's sample reads 0%.
 
+
+## Follow-up 2026-11-26 (3): batch review #4, four replay defects
+
+Branch `paper-ca-replay-review4`. An independent review on main `705d2b47` found four defects in
+the late-split / dividend replay. Each was reproduced first by a test that fails on main
+(`tests/test_paper_corporate_actions.py::TestReplayReview4`, 10 tests, all failing there).
+
+1. **A re-opened holding that sold anything** left the old close uncorrected but still wrote the
+   rebuilt qty. The replay emits one reduction per post-ex sell, including the re-opened holding's,
+   while only closes with `entry_ts` before the ex-date were matched (`closed_trades_unmatched=2`).
+   **Fix:** reductions are matched against **every** post-ex close of that (symbol, strategy), in
+   time order (`_post_ex_closes`). The split shows one continuous holding, so the re-opened closes
+   re-book at the holding's average cost.
+   Example: 100 @ $100; stop sells 100 @ $24; re-buy 50 @ $25; trim 20 @ $26; then the 4:1
+   arrives. The stop close re-books at −$100, the trim at +$20, and the position becomes
+   330 @ $25. The Kelly row is corrected too.
+2. **A dividend booked while a split was still unlisted was never re-based** (silent). Example:
+   100 sh held, a 4:1 with ex-date 03-02 not yet listed, a $0.25 dividend (per post-split share)
+   with ex-date 03-04: $25 was booked where $100 was owed. Shorts were under-charged the same way.
+   **Fix:** once a split is applied, every dividend of that symbol with a **later** ex-date is
+   re-derived from the corrected history (`_rebase_dividends_for_split`):
+   * an accrued effect gets the new qty and amount;
+   * a paid one also moves the difference in cash;
+   * a dividend the ledger missed is booked (a stop sold the ledger's 100 between the two
+     ex-dates, and the split reinstates 300 shares that were held).
+   Each change is recorded in the effect's reason (`rebased_for_split_<ex>:<old>-><new>`, plus
+   `cash_adjusted=` when it was paid), and the split's effect notes `dividends_rebased=N`. A
+   dividend on the split's **own** ex-date is left as booked: which share basis FMP's per-share
+   amount uses is ambiguous there.
+3. **Reinstated split shares counted as two trades** (the stale full close plus the later close of
+   the reinstated shares). **Fix:** every re-booked close of a holding that continues is tagged
+   `partial_close`, except the close that ended it. Its bridged `trades.notes` gets the
+   `PARTIAL_CLOSE_NOTE` marker. A re-opened position and its closes take the holding's original
+   `entry_ts`. The freeze count, the probe gate and Kelly then each read **one** trade
+   (tested: 100 @ $100, stop 100 @ $24, late 4:1 reinstates 300 @ $25, exit 300 @ $30).
+4. **A missed reverse split left phantom cash and a fabricated gain.** Example: 100 @ $10, a 1:10
+   missed, and the ledger sold "100" @ $100 when only 10 existed: +$9,000 booked, cash $109,000.
+   **Fix:** the replay records each reduction's true and booked qty. A close that sold more than
+   really existed is re-booked at the true qty: qty 10, entry $100, P&L re-derived with the booked
+   costs unchanged. The excess proceeds (90 × $100) are taken back out of cash; a short over-cover
+   is refunded the same way. The bridged Kelly row's `shares`, `entry_price` and net exit are
+   corrected. The effect notes `oversold_shares_removed=N`. Fees charged on the phantom shares stay
+   charged (conservative). If such a close cannot be matched to the replay, nothing is corrected
+   and it stays flagged `closed_trades_unmatched` in attention for the operator: it is not added
+   to `EXCLUDED_TRADES` automatically.
+
+**Kelly ledger corrections** (`TransactionsStore.correct_split_rebooked_entry`) now also take
+`new_shares`, `new_exit`, `new_entry_ts` and `partial`. Every changed field gets its own
+`trade_corrections` row; `entry_ts` and `notes` changes carry their values in `reason`.
+
+**Known gap for phase 2: the lab ledger.** `PaperCorporateActionsStep` covers the main paper
+account only, not the separate paper-lab ledger (`LOCAL_DATA_ROOT/paper_lab.db`,
+`execution/paper_lab_ledger.py`). The lab sleeves start trading 2027-01-04, so there is nothing to
+adjust today; splits and dividends there need the same step before then. No code in this change.

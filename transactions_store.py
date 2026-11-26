@@ -210,18 +210,34 @@ class TransactionsStore:
         expected_old_entry: float,
         new_entry: float,
         reason: str,
+        new_shares: Optional[float] = None,
+        new_exit: Optional[float] = None,
+        new_entry_ts: Optional[datetime] = None,
+        partial: Optional[bool] = None,
         session=None,
     ) -> None:
-        """Rewrite ``entry_price`` of one CLOSED ``trades`` row whose paper
-        close was re-booked on the new share basis after a late stock split,
-        and record old and new value in ``trade_corrections``.
+        """Correct one CLOSED ``trades`` row whose paper close was re-booked
+        after a late stock split, recording every changed field in
+        ``trade_corrections`` (old and new value, reason).
 
-        The only field written is ``entry_price``. The bridge stored a
-        net-of-cost exit, ``entry + realized_pnl/qty`` (minus for a short),
-        and the re-booking moves ``entry`` and ``realized_pnl/qty`` by the
-        same amount, so ``exit_price`` is already right and stays as is; the
-        per-trade return Kelly derives from the row becomes the corrected
-        one.
+        Usually only ``entry_price`` changes: the bridge stored a net-of-cost
+        exit, ``entry + realized_pnl/qty`` (minus for a short), and a re-booking
+        moves ``entry`` and ``realized_pnl/qty`` by the same amount, so
+        ``exit_price`` is already right. The optional fields cover the rest of
+        the re-booking (batch review #4, 2026-11-26):
+
+        * ``new_shares`` / ``new_exit``: a close that sold more shares than
+          really existed (a missed reverse split) re-booked at the true
+          quantity, with its net-of-cost exit recomputed;
+        * ``new_entry_ts``: a close of a holding re-opened after the ex-date
+          that the split shows was one continuous holding (one round trip);
+        * ``partial``: the close is (True) or is not (False) a partial close
+          of that holding; the bridge's ``notes`` marker
+          (``execution.model_trade_policy.PARTIAL_CLOSE_NOTE``) is set to
+          match, so the round-trip merge counts the holding once.
+
+        ``entry_ts`` and ``notes`` are not numbers: their audit rows carry the
+        old and new value in ``reason``.
 
         Refuses (``ValueError``, nothing written) unless the row exists, is
         closed, and matches ``symbol``, ``shares`` and ``expected_old_entry``
@@ -232,12 +248,30 @@ class TransactionsStore:
             raise RuntimeError("Cannot correct a trade in readonly mode.")
         new_entry = _require_positive_finite_price(new_entry, "new_entry")
         expected_old_entry = _require_positive_finite_price(expected_old_entry, "expected_old_entry")
+        if new_shares is not None:
+            new_shares = _require_positive_finite_price(new_shares, "new_shares")
+        if new_exit is not None:
+            new_exit = _require_positive_finite_price(new_exit, "new_exit")
         reason = str(reason or "").strip()[:255]
         if not reason:
             raise ValueError("a correction needs a reason")
 
         def _close(a: float, b: float) -> bool:
             return abs(a - b) <= 1e-9 * max(abs(a), abs(b), 1.0)
+
+        def _notes_for(notes: Optional[str], want_partial: bool) -> Optional[str]:
+            from execution.model_trade_policy import PARTIAL_CLOSE_NOTE
+
+            full_prefix, part_prefix = "Paper bridge, ", PARTIAL_CLOSE_NOTE + ", "
+            text_ = notes or ""
+            is_part = text_.startswith(PARTIAL_CLOSE_NOTE)
+            if want_partial == is_part:
+                return notes
+            if want_partial:
+                body = text_[len(full_prefix):] if text_.startswith(full_prefix) else text_
+                return (part_prefix + body)[:255]
+            body = text_[len(part_prefix):] if text_.startswith(part_prefix) else text_[len(PARTIAL_CLOSE_NOTE):]
+            return (full_prefix + body.lstrip(", "))[:255]
 
         def _apply(s):
             trade = s.query(Trade).filter(Trade.trade_id == int(trade_id)).first()
@@ -252,10 +286,27 @@ class TransactionsStore:
             if not _close(float(trade.entry_price), expected_old_entry):
                 raise ValueError(f"Trade ID {trade_id} entry_price is {trade.entry_price}, "
                                  f"not {expected_old_entry} (already corrected or not this close).")
-            s.add(TradeCorrection(trade_id=int(trade_id), field="entry_price",
-                                  old_value=float(trade.entry_price), new_value=new_entry,
-                                  reason=reason))
-            trade.entry_price = new_entry
+            for field, new in (("entry_price", new_entry), ("shares", new_shares), ("exit_price", new_exit)):
+                old = getattr(trade, field)
+                if new is None or (old is not None and _close(float(old), float(new))):
+                    continue
+                s.add(TradeCorrection(trade_id=int(trade_id), field=field,
+                                      old_value=None if old is None else float(old),
+                                      new_value=float(new), reason=reason))
+                setattr(trade, field, float(new))
+            if new_entry_ts is not None:
+                ts = new_entry_ts.replace(tzinfo=None)
+                if trade.entry_ts != ts:
+                    s.add(TradeCorrection(trade_id=int(trade_id), field="entry_ts",
+                                          reason=f"{reason} [entry_ts {trade.entry_ts} -> {ts}]"[:255]))
+                    trade.entry_ts = ts
+            if partial is not None:
+                notes = _notes_for(trade.notes, bool(partial))
+                if notes != trade.notes:
+                    s.add(TradeCorrection(trade_id=int(trade_id), field="notes",
+                                          reason=f"{reason} [partial close marker "
+                                                 f"{'added' if partial else 'removed'}]"[:255]))
+                    trade.notes = notes
             s.flush()
 
         if session is not None:

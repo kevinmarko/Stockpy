@@ -341,3 +341,29 @@ class TestCorrectSplitRebookedEntry:
                                             new_entry=25.0, reason="r")
         with pytest.raises(RuntimeError):
             _OfflineTransactionsStore().correct_split_rebooked_entry(tid)
+
+    def test_oversell_rebooking_rewrites_shares_and_exit_and_audits_each(self):
+        store, tid = self._store()
+        store.correct_split_rebooked_entry(tid, symbol="X", shares=40.0, expected_old_entry=100.0,
+                                           new_entry=25.0, new_shares=4.0, new_exit=30.0, reason="r")
+        row = store.closed_trades_df().set_index("trade_id").loc[tid]
+        assert (row["entry_price"], row["shares"], row["exit_price"]) == (25.0, 4.0, 30.0)
+        assert sorted(a["field"] for a in self._audit(store)) == ["entry_price", "exit_price", "shares"]
+
+    def test_entry_ts_and_partial_marker_are_audited(self):
+        from execution.model_trade_policy import PARTIAL_CLOSE_NOTE, is_partial_close
+        from sqlalchemy import text
+
+        store, tid = self._store()
+        with store.engine.begin() as c:
+            c.execute(text("UPDATE trades SET notes = 'Paper bridge, reason: stop' WHERE trade_id = :t"),
+                      {"t": tid})
+        store.correct_split_rebooked_entry(tid, symbol="X", shares=40.0, expected_old_entry=100.0,
+                                           new_entry=25.0, new_entry_ts=datetime(2026, 1, 1, 15),
+                                           partial=True, reason="r")
+        row = store.closed_trades_df().set_index("trade_id").loc[tid]
+        assert row["notes"] == f"{PARTIAL_CLOSE_NOTE}, reason: stop" and is_partial_close(dict(row))
+        assert pd.Timestamp(row["entry_ts"]) == pd.Timestamp("2026-01-01 15:00")
+        fields = sorted(a["field"] for a in self._audit(store))
+        assert fields == ["entry_price", "entry_ts", "notes"]
+        assert "added" in next(a["reason"] for a in self._audit(store) if a["field"] == "notes")
