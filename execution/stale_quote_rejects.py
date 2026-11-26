@@ -1,5 +1,7 @@
 """
-Per-ET-session tally of the paper broker's stale-quote rejects.
+Per-ET-session tally of the paper broker's stale-quote rejects (and, kind
+``participation_cap``, of position-reducing orders the paper participation cap
+rejected or cut short).
 
 Logging and telemetry only: nothing here decides whether an order fills.
 ``FMPPaperBroker`` calls :func:`record` each time it rejects an order because
@@ -87,11 +89,15 @@ def record(
     reason: str,
     strategy_id: Optional[str] = None,
     now_utc: Optional[datetime] = None,
+    kind: str = "stale_quote",
 ) -> int:
     """Count one stale-quote reject; return the session's running count for
     (symbol, side), 1 for the first. ``quote_age_seconds`` is None when the
     age is unknown (no or unparseable timestamp) -- never a made-up age.
-    Returns 0 when it could not record (never raises)."""
+    ``kind`` is ``"stale_quote"`` (default) or ``"participation_cap"``: a
+    position-reducing order the paper participation cap rejected or cut short
+    (``FMPPaperBroker._record_capped_exit``; its quote age is not the reason,
+    so it is None). Returns 0 when it could not record (never raises)."""
     try:
         now = now_utc or _now_utc()
         session = _session_for(now)
@@ -112,6 +118,7 @@ def record(
                 "last_rejected_at": now.isoformat(),
                 "quote_age_seconds": _finite(quote_age_seconds),
                 "reason": str(reason)[:256],
+                "kind": str(kind or "stale_quote")[:32],
                 "strategies": tuple(strategies),
             }
             return n
@@ -150,6 +157,7 @@ def session_rejects(*, now_utc: Optional[datetime] = None) -> List[Dict[str, Any
                 "reject_count": int(e["count"]),
                 "quote_age_seconds": e.get("quote_age_seconds"),
                 "reason": e.get("reason"),
+                "kind": e.get("kind") or "stale_quote",
                 "first_rejected_at": e.get("first_rejected_at"),
                 "last_rejected_at": e.get("last_rejected_at"),
                 "strategies": list(e.get("strategies") or []),
@@ -171,7 +179,7 @@ def stuck_exits(
     held = {str(s).strip().upper() for s in open_symbols}
     return [
         {k: r[k] for k in (
-            "symbol", "reject_count", "quote_age_seconds", "reason",
+            "symbol", "reject_count", "quote_age_seconds", "reason", "kind",
             "first_rejected_at", "last_rejected_at",
         )}
         for r in session_rejects(now_utc=now_utc)

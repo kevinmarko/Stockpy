@@ -535,7 +535,7 @@ def test_yesterdays_fills_do_not_count(tmp_path):
 
 def test_unreadable_ledger_fails_closed_to_no_capacity(tmp_path, monkeypatch):
     b = FMPPaperBroker(db_url=_db(tmp_path))
-    monkeypatch.setattr(b, "_filled_today", lambda symbol: None)
+    monkeypatch.setattr(b, "_filled_in_window", lambda symbol, ext_session, reduces: (None, "today's"))
     _, r = _submit(tmp_path, _intent(qty=100.0), price=10.0, market_cap=3e12,
                    liq=_liq(adv=5e7, vol=0.01), broker=b)
     assert r.status == OrderStatus.REJECTED

@@ -23,14 +23,18 @@ is guessed (CONSTRAINT #4). Every fetch failure degrades to "unknown"
 Caching (per symbol, per ET date, bars and profile cached separately):
 
 * an answer from the source -- including an answer that the data is missing
-  (empty bars, too few sessions, a profile without ``averageVolume`` or
-  ``marketCap``) -- is kept for the whole ET day (negative cache: no refetch
-  per fill);
-* a *failed* fetch (an exception, or ``company_profile`` returning None, which
-  covers both an outage and "no key / disabled") is retried after
-  ``_RETRY_FAILED_SECONDS``;
+  (too few sessions, a profile without ``averageVolume`` or ``marketCap``) --
+  is kept for the whole ET day (negative cache: no refetch per fill);
+* a *failed* fetch (an exception, EMPTY or None daily bars -- the provider
+  returns an empty frame for an outage as well as for "no data", so it cannot
+  be read as a real answer without turning the cap off all day -- or
+  ``company_profile`` returning None, which covers both an outage and "no key
+  / disabled") is retried after ``_RETRY_FAILED_SECONDS``;
 * a cold lookup is single-flight per (kind, symbol): concurrent fills of the
-  same symbol wait for one fetch instead of each fetching.
+  same symbol wait for one fetch instead of each fetching, at most
+  ``_LOCK_WAIT_SECONDS`` (like ``ExtendedQuoteBook.get(wait_seconds)``); past
+  that the waiter gets "unknown" (uncached) rather than hanging on a slow
+  fetch.
 """
 
 from __future__ import annotations
@@ -49,6 +53,9 @@ ADV_SESSIONS = 20
 MIN_SESSIONS = 10
 _BARS_LOOKBACK_CALENDAR_DAYS = 45
 _RETRY_FAILED_SECONDS = 600.0
+# Longest a fill waits for another thread's in-flight cold lookup of the same
+# (kind, symbol) before going on with "unknown".
+_LOCK_WAIT_SECONDS = 10.0
 
 # (kind, symbol, et_day) -> (stored_monotonic, failed, value)
 _CACHE: Dict[Tuple[str, str, str], Tuple[float, bool, Any]] = {}
@@ -158,11 +165,13 @@ def _from_bars(bars: Any) -> Tuple[Optional[float], Optional[int], Optional[floa
         return None, None, None, [f"daily bars unreadable: {exc}"]
 
 
-def _cached(kind: str, sym: str, day: str, fetch):
+def _cached(kind: str, sym: str, day: str, fetch, on_timeout=None):
     """``(failed, value)`` for one (kind, symbol, day): from the cache when it
     holds a source answer for today or a failure younger than
     ``_RETRY_FAILED_SECONDS``, else from ``fetch()`` (single-flight).
-    ``fetch`` returns ``(failed, value)`` and never raises."""
+    ``fetch`` returns ``(failed, value)`` and never raises. A caller that
+    waits more than ``_LOCK_WAIT_SECONDS`` for another thread's in-flight
+    fetch gets ``on_timeout()`` (``(True, <unknown value>)``), not cached."""
     key = (kind, sym, day)
 
     def _hit():
@@ -180,7 +189,15 @@ def _cached(kind: str, sym: str, day: str, fetch):
         return got
     with _CACHE_LOCK:
         lock = _KEY_LOCKS.setdefault(key, threading.Lock())
-    with lock:
+    if not lock.acquire(timeout=_LOCK_WAIT_SECONDS):
+        logger.info(
+            "paper liquidity %s %s: lookup still in flight after %.0fs; going on with unknown",
+            kind, sym, _LOCK_WAIT_SECONDS,
+        )
+        if on_timeout is not None:
+            return on_timeout()
+        return True, None
+    try:
         got = _hit()  # another thread may have fetched while we waited
         if got is not None:
             return got
@@ -193,6 +210,8 @@ def _cached(kind: str, sym: str, day: str, fetch):
                 _KEY_LOCKS.pop(k, None)
             _CACHE[key] = (time.monotonic(), failed, value)
         return failed, value
+    finally:
+        lock.release()
 
 
 def _bars_answer(sym: str):
@@ -200,6 +219,18 @@ def _bars_answer(sym: str):
         bars = _fetch_daily_bars(sym)
     except Exception as exc:  # noqa: BLE001 - a failed fetch: retried later
         return True, (None, None, None, [f"daily bars unavailable: {type(exc).__name__}: {exc}"])
+    try:
+        empty = bars is None or len(bars) == 0
+    except Exception:  # noqa: BLE001 - unreadable: _from_bars reports it
+        empty = False
+    if empty:
+        # The provider gives no explicit "this symbol has no data" signal: an
+        # empty frame is also what an outage returns. Caching it for the ET
+        # day would leave the participation cap off all day (fail-open), so it
+        # is a failure, retried after _RETRY_FAILED_SECONDS.
+        return True, (None, None, None, [
+            f"daily bars empty (retried after {_RETRY_FAILED_SECONDS:.0f}s)"
+        ])
     return False, _from_bars(bars)
 
 
@@ -224,7 +255,10 @@ def _profile_answer(sym: str):
 
 def _lookup(sym: str, need_market_cap: bool, day: str) -> LiquidityInfo:
     notes: List[str] = []
-    _failed, (adv, sessions, dvol, bar_notes) = _cached("bars", sym, day, lambda: _bars_answer(sym))
+    _failed, (adv, sessions, dvol, bar_notes) = _cached(
+        "bars", sym, day, lambda: _bars_answer(sym),
+        on_timeout=lambda: (True, (None, None, None, ["daily bars lookup in progress (wait timed out)"])),
+    )
     notes.extend(bar_notes)
     adv_src = "daily_bars" if adv is not None else None
     vol_src = "daily_bars" if dvol is not None else None
@@ -233,7 +267,10 @@ def _lookup(sym: str, need_market_cap: bool, day: str) -> LiquidityInfo:
     profile_checked = False
     if adv is None or need_market_cap:
         profile_checked = True
-        _pf, (p_adv, p_cap, p_notes) = _cached("profile", sym, day, lambda: _profile_answer(sym))
+        _pf, (p_adv, p_cap, p_notes) = _cached(
+            "profile", sym, day, lambda: _profile_answer(sym),
+            on_timeout=lambda: (True, (None, None, ["FMP profile lookup in progress (wait timed out)"])),
+        )
         if adv is None and p_adv is not None:
             adv, adv_src = p_adv, "fmp_profile"
         if p_cap is not None:
