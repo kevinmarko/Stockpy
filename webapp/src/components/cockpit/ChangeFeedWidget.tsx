@@ -67,6 +67,17 @@ export function isNewEvent(e: TodayChangeEvent, lastSeenIso: string): boolean {
   return Number.isFinite(t) && Number.isFinite(seen) && t > seen;
 }
 
+/** Never a bare "0 need you" when the count may be incomplete: say what was found and what could
+ * not be read. A null count (route fell back) is "—". */
+export function attentionText(count: number | null, complete: boolean | undefined, failed: string[]): string {
+  if (count == null) return "— need you (attention count unavailable)";
+  if (complete === false) {
+    const n = failed.length;
+    return `${count} found · ${n === 0 ? "a source" : `${n} source${n === 1 ? "" : "s"}`} unreadable${n ? ` (${failed.join(", ")})` : ""}`;
+  }
+  return `${count} need${count === 1 ? "s" : ""} you`;
+}
+
 export function ChangeFeedWidget() {
   const [lastSeen, setLastSeen] = useState<string>(() => readLastSeen());
   // The window is fixed at mount: marking everything seen must not refetch and blank the list.
@@ -84,6 +95,7 @@ export function ChangeFeedWidget() {
     filter === "needs" ? e.severity === "attention" : filter === "trades" ? TRADE_KINDS.has(e.kind) : true
   );
   const failedSources = Object.entries(data.sources).filter(([, s]) => !s.ok);
+  const failedSourceNames = failedSources.map(([n]) => n);
 
   return (
     <div data-testid="change-feed-widget">
@@ -92,7 +104,7 @@ export function ChangeFeedWidget() {
           {newCount} new
         </span>
         <span data-testid="change-feed-attention-count" style={{ color: theme.textMuted, fontSize: "var(--t-caption)" }}>
-          {data.needs_attention_count} need{data.needs_attention_count === 1 ? "s" : ""} you
+          {attentionText(data.needs_attention_count, data.attention_complete, failedSourceNames)}
         </span>
         <button
           type="button"

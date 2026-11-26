@@ -6,6 +6,7 @@ import { api } from "../../api/client";
 import {
   MOCK_LAST_CYCLE_FAILED,
   MOCK_LAST_CYCLE_OK,
+  MOCK_LAST_CYCLE_STALE,
   MOCK_LAST_CYCLE_TIMED_OUT,
   MOCK_LAST_CYCLE_UNAVAILABLE,
 } from "../../api/mock";
@@ -36,6 +37,15 @@ describe("CycleStepsWidget", () => {
     expect(within(screen.getByTestId("cycle-step-6")).getByText("—")).toBeInTheDocument();
     expect(screen.getByTestId("cycle-summary")).toHaveTextContent("stopped by a step timeout");
     expect(screen.queryByText(/healthy/i)).not.toBeInTheDocument();
+  });
+
+  it("shows the cycle age prominently; a record older than 6 h adds the 'may not be the latest' caution", async () => {
+    const { unmount } = renderWidget(MOCK_LAST_CYCLE_OK);
+    expect(await screen.findByTestId("cycle-age")).toHaveTextContent("Cycle finished");
+    expect(screen.queryByTestId("cycle-stale")).not.toBeInTheDocument();
+    unmount();
+    renderWidget(MOCK_LAST_CYCLE_STALE);
+    expect(await screen.findByTestId("cycle-stale")).toHaveTextContent("This may not be the latest cycle");
   });
 
   it("failed step shows its error text", async () => {

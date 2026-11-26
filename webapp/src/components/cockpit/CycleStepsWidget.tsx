@@ -22,6 +22,9 @@ import { Caption } from "./shared";
  *   older than a failed cycle, so they sit under their own "as of the last snapshot" label.
  */
 
+// The expected cycle cadence is not known here, so this is a fixed display threshold, not a gate.
+const STALE_RECORD_SECONDS = 6 * 3600;
+
 const STATUS: Record<CycleStepStatus, { glyph: string; label: string; color: string }> = {
   ran: { glyph: "●", label: "ran", color: theme.growth },
   failed: { glyph: "▲", label: "failed", color: theme.decline },
@@ -64,6 +67,14 @@ function CycleBody({ c }: { c: LastCycleAvailable }) {
   const ex = c.extras;
   return (
     <div>
+      <div style={{ fontWeight: 700, marginBottom: "var(--s-1)" }} data-testid="cycle-age">
+        {c.cycle_finished_at ? `Cycle finished ${timeAgo(c.cycle_finished_at)}` : `Cycle started ${timeAgo(c.cycle_started_at)}, no finish time recorded`}
+      </div>
+      {c.file_age_seconds != null && c.file_age_seconds > STALE_RECORD_SECONDS && (
+        <div data-testid="cycle-stale" style={{ color: theme.caution, fontSize: "var(--t-caption)", marginBottom: "var(--s-2)" }}>
+          This may not be the latest cycle: synthetic or failed-to-record cycles leave no new record.
+        </div>
+      )}
       <div style={{ fontSize: "var(--t-caption)", marginBottom: "var(--s-2)" }} data-testid="cycle-summary">
         Started {timeAgo(c.cycle_started_at)} · {OUTCOME_TEXT[c.outcome]}
         {c.total_seconds != null && ` · ${fmtNum(c.total_seconds, 1)} s in total`}

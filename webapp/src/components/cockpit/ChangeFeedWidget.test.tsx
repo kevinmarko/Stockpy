@@ -1,6 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mockTodayChangesFallback, mockTodayChangesIncomplete } from "../../api/mock";
 import { ChangeFeedWidget, LAST_SEEN_KEY } from "./ChangeFeedWidget";
 import { api } from "../../api/client";
 import type { TodayChanges, TodayChangeEvent } from "../../api/types";
@@ -110,6 +111,24 @@ describe("ChangeFeedWidget", () => {
     expect(await screen.findByTestId("change-feed-failed-sources")).toHaveTextContent("rule_studies (database is locked)");
     expect(screen.getByTestId("change-feed-empty")).toHaveTextContent("Nothing to show from the sources that could be read");
     expect(screen.queryByText("Nothing new since you last looked")).not.toBeInTheDocument();
+  });
+
+  it("incomplete attention: '1 found · N sources unreadable', never a bare count", async () => {
+    renderFeed(mockTodayChangesIncomplete());
+    const t = await screen.findByTestId("change-feed-attention-count");
+    expect(t).toHaveTextContent("1 found · 2 sources unreadable (stuck_exits, rule_adoptions)");
+    expect(t).not.toHaveTextContent("needs you");
+  });
+
+  it("a null attention count renders '—'", async () => {
+    renderFeed(mockTodayChangesFallback());
+    expect(await screen.findByTestId("change-feed-attention-count")).toHaveTextContent("— need you");
+    expect(screen.getByTestId("change-feed-attention-count")).not.toHaveTextContent(/\b0\b/);
+  });
+
+  it("complete attention keeps the plain count", async () => {
+    renderFeed(feed([ev({ severity: "attention" })]));
+    expect(await screen.findByTestId("change-feed-attention-count")).toHaveTextContent("1 needs you");
   });
 
   it("server notes (e.g. a clamped since) are shown", async () => {

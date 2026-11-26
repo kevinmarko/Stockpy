@@ -14224,6 +14224,7 @@ export const MOCK_LAST_CYCLE_TIMED_OUT: LastCycleAvailable = {
   reason: null,
   cycle_started_at: fe1Ago(2400),
   cycle_finished_at: fe1Ago(1500),
+  file_age_seconds: 1500,
   outcome: "timed_out",
   data_is_synthetic: false,
   total_seconds: 900,
@@ -14381,6 +14382,7 @@ function fe1TodayChanges(): TodayChanges {
     generated_at: new Date().toISOString(),
     since: fe1Ago(86400),
     needs_attention_count: 2,
+    attention_complete: true,
     notes: ["since was older than the 7-day limit and was clamped"],
     events: [
       {
@@ -14451,8 +14453,33 @@ function fe1TodayChanges(): TodayChanges {
   };
 }
 
+/** A source that feeds attention failed: the count is what was found, not the truth. */
+export function mockTodayChangesIncomplete(): TodayChanges {
+  const b = fe1TodayChanges();
+  return {
+    ...b,
+    needs_attention_count: 1,
+    attention_complete: false,
+    events: b.events.filter((e) => e.kind !== "stuck_exit"),
+    sources: { ...b.sources, stuck_exits: { ok: false, reason: "OperationalError: database is locked", count: null } },
+  };
+}
+
+/** The whole route fell back: no count at all. */
+export function mockTodayChangesFallback(): TodayChanges {
+  return { ...fe1TodayChanges(), needs_attention_count: null, attention_complete: false, events: [], sources: {} };
+}
+
+/** An old cycle record (stale file) for the "may not be the latest cycle" caution. */
+export const MOCK_LAST_CYCLE_STALE: LastCycleAvailable = { ...MOCK_LAST_CYCLE_OK, file_age_seconds: 8 * 3600 };
+
+let mockTodayChangesOverride: TodayChanges | null = null;
+export function __setMockTodayChanges(c: TodayChanges | null) {
+  mockTodayChangesOverride = c;
+}
+
 function fe1FilterChanges(since: string | undefined, limit: number): TodayChanges {
-  const base = fe1TodayChanges();
+  const base = mockTodayChangesOverride ?? fe1TodayChanges();
   const sinceMs = since ? new Date(since).getTime() : Date.now() - 86400_000;
   const events = base.events
     .filter((e) => e.ts == null || (Number.isFinite(sinceMs) ? new Date(e.ts).getTime() >= sinceMs : true))

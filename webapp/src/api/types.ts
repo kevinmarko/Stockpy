@@ -6049,6 +6049,8 @@ export interface LastCycleAvailable {
   reason: null;
   cycle_started_at: string;
   cycle_finished_at: string | null;
+  /** Age of the cycle_steps.json file in seconds; null when unknown. */
+  file_age_seconds?: number | null;
   outcome: CycleOutcome;
   data_is_synthetic: boolean;
   total_seconds: number | null;
@@ -6158,7 +6160,10 @@ export interface TodayChangesSource {
 export interface TodayChanges {
   generated_at: string;
   since: string;
-  needs_attention_count: number;
+  /** Attention events actually found; null when the whole route fell back (render "—"). */
+  needs_attention_count: number | null;
+  /** false when corporate_actions, stuck_exits or agentic failed: the count may be incomplete. */
+  attention_complete?: boolean;
   /** Server notes, e.g. a bad or future `since` that was clamped. */
   notes?: string[];
   events: TodayChangeEvent[];
