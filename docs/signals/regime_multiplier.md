@@ -397,6 +397,15 @@ readings from 2024-04-17 (credit/inflation/vol-term features on), so V3X was fla
 4.3%); it is not comparable with the features-off runs above, and V3X trails the no-regime baseline
 even over 2025+ (Sharpe 0.183 vs 0.488). Log: `docs/VALIDATION_STRATEGY_FIX_LOG.md`.
 
+**Authoritative re-run (2026-11-26).** `python -m scripts.refresh_validations --strategies
+paper_rules_family` on the Mac: **PASS**. `paper_rules_family` (10 trials, 15 effective) Sharpe 0.881,
+PBO 0.378, DSR 0.9997, MaxDD 8.7%, coverage 101/101, `deployable=True`, harness-selected V3R. V3X's
+own full-sample Sharpe is 0.765 with DSR(15) 0.998 (side report `selection_and_dsr`). This
+supersedes the 2026-11-21 FAIL for the current inputs. **The live paper config is not V3X:** since
+the 2026-11-23 plan and S3 amendment 8, main_pipeline runs with entry cap, sector cap, run-up
+filter and re-entry cooldown all 0 (the S3 no-caps control), which preflight reports as matching no
+pre-registered variant (unvalidated). Log: `docs/VALIDATION_STRATEGY_FIX_LOG.md`.
+
 **Re-run at the new HMM defaults (2026-11-23, after #1313: T = 64, transition floor 0.03).**
 `python -m scripts.refresh_validations --strategies paper_rules_family` from the main checkout.
 The calibration test still fails (`no_monotone_cell`), so V1/V2/V3/V3X ran at the shipped cell, now
