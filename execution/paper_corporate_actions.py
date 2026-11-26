@@ -55,6 +55,9 @@ class SplitEvent:
     ex_date: str  # YYYY-MM-DD
     numerator: float
     denominator: float
+    #: FMP ``splitType`` ("stock-split", "stock-dividend", "bonus-issue",
+    #: "adr-change", "spin-off", or None when FMP leaves it blank).
+    split_type: Optional[str] = None
 
     @property
     def ratio(self) -> float:
@@ -137,7 +140,8 @@ def parse_splits(symbol: str, payload: Any) -> Tuple[Optional[List[SplitEvent]],
         if ex is None or num is None or den is None:
             logger.warning("Paper corporate actions: dropping unusable %s split row %r", sym, row)
             continue
-        out[ex] = SplitEvent(sym, ex, num, den)
+        st = row.get("splitType")
+        out[ex] = SplitEvent(sym, ex, num, den, str(st).strip().lower() if st else None)
     return [out[k] for k in sorted(out)], None
 
 
@@ -201,7 +205,8 @@ def _apply_splits_for_symbol(store: Any, sym: str, anchor: datetime, today: str,
             continue
         if not may_persist():
             return False
-        res = store.apply_split(sym, ev.ex_date, ev.numerator, ev.denominator, source="fmp")
+        res = store.apply_split(sym, ev.ex_date, ev.numerator, ev.denominator, source="fmp",
+                                split_type=ev.split_type)
         report.splits.append(res)
     return True
 
@@ -260,7 +265,8 @@ def run_paper_corporate_actions(
 
     checked_splits = store.corporate_action_checked_symbols(today, "split")
     checked_divs = store.corporate_action_checked_symbols(today, "dividend")
-    held = store.open_stock_position_symbols()  # dividends: real positions only, not shadow legs
+    # Dividends: open positions and recently closed holdings (never shadow legs).
+    held = store.corporate_action_ledger_symbols()
     fetched: Dict[str, List[str]] = {"split": [], "dividend": []}
     stopped = False
     for sym in sorted(anchors):
@@ -350,9 +356,13 @@ def _finish_report(store: Any, report: CorporateActionsReport, may_persist: Call
         for sk in res.get("skipped") or []:
             new_items.append(f"{res.get('symbol')} {res.get('ex_date')} {sk.get('strategy_id')}: "
                              f"{sk.get('reason')}")
-        for dc in res.get("distorted_closes") or []:
-            new_items.append(f"{res.get('symbol')} {res.get('ex_date')} {dc.get('strategy_id')}: "
-                             f"{dc.get('count')} close(s) on the pre-split basis")
+        for ap in res.get("applied") or []:
+            note = str(ap.get("note") or "")
+            for flag in ("closed_trades_unmatched", "kelly_ledger_rows_not_corrected", "split_type_blank"):
+                if flag in note:
+                    new_items.append(f"{res.get('symbol')} {res.get('ex_date')} "
+                                     f"{ap.get('strategy_id')}: {note}")
+                    break
     report.new_attention = new_items
     if new_items and may_persist():
         try:

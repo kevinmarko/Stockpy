@@ -155,7 +155,10 @@ class TestSplitPnLContinuity:
         store = _store()
         _open(store, qty=10.0, price=100.0, sid="a")
         assert store.apply_fill("c-a", "X", "sell", 10.0, 101.0, 0.0, strategy_id="a")
+        closed_at = datetime(2026, 2, 2, 15)      # closed BEFORE the ex-date
         with session_scope(store.Session) as s:
+            s.query(PaperOrder).filter_by(client_order_id="c-a").update({"timestamp": closed_at})
+            s.query(PaperClosedTrade).update({"exit_ts": closed_at})
             pnl_before = s.query(PaperClosedTrade).one().realized_pnl
         _open(store, qty=10.0, price=100.0, sid="b")
         store.apply_split("X", EX, 2, 1)
@@ -196,25 +199,82 @@ class TestSplitEligibility:
         assert qty == pytest.approx(410.0) and avg == pytest.approx(10_250.0 / 410.0)
         assert _equity_at(store, monkeypatch, 25.0) == pytest.approx(100_000.0)   # no fake loss
 
-    def test_late_split_with_close_after_ex_date_flagged_and_alerted(self, monkeypatch):
+    def test_late_split_close_after_ex_date_is_corrected(self, monkeypatch):
+        """A sale of 40 post-split shares at $25 before the split was applied
+        was booked against the $100 basis (-$3,000). The split re-books it at
+        the new $25 basis ($0) and the position becomes 360 @ $25."""
         sent = []
         monkeypatch.setattr("alerting.notify", lambda t, m, p="default": sent.append((t, m, p)) or True)
         store = _store()
         _open(store, qty=100.0, price=100.0)
-        # A sale of 40 post-split shares at $25 before the split was applied:
-        # booked on the $100 basis (the closed trade keeps that, flagged).
         assert store.apply_fill("cut", "X", "sell", 40.0, 25.0, 0.0, strategy_id="main_pipeline")
+        with session_scope(store.Session) as s:
+            assert s.query(PaperClosedTrade).one().realized_pnl == pytest.approx(-3_000.0)
         r = run_paper_corporate_actions(store, now=NOW_EX, fetch_splits=lambda s: _splits_payload())
         qty, avg = _pos(store)
         assert qty == pytest.approx(360.0) and avg == pytest.approx(25.0)
-        assert r.splits[0]["distorted_closes"] == [{"strategy_id": "main_pipeline", "count": 1}]
-        assert r.attention and "closed_trades_after_ex_on_old_basis=1" in r.attention[0]["reason"]
-        assert len(sent) == 1 and "pre-split basis" in sent[0][1] and sent[0][2] == "high"
+        fixed = r.splits[0]["closed_trades_corrected"]
+        assert len(fixed) == 1 and fixed[0]["old_realized_pnl"] == pytest.approx(-3_000.0)
         with session_scope(store.Session) as s:
-            assert s.query(PaperClosedTrade).one().realized_pnl == pytest.approx(-3_000.0)  # not rewritten
-        # Visible every later cycle too, but alerted only once.
-        r2 = run_paper_corporate_actions(store, now=NOW_EX)
-        assert r2.attention == r.attention and len(sent) == 1
+            t = s.query(PaperClosedTrade).one()
+            assert t.realized_pnl == pytest.approx(0.0) and t.entry_price == pytest.approx(25.0)
+            assert t.realized_pnl_pct == pytest.approx(0.0)
+        assert r.attention == [] and sent == []          # fixed, nothing left to review
+
+    def test_late_split_after_stop_out_reinstates_the_split_shares(self):
+        """The likely real case: FMP down on the ex-date, the -75% mark trips a
+        stop that sells the 100 shares the ledger believes it holds, at $24.
+        A real account would still hold 300 of its 400 split shares. The
+        split re-books the close (100 x ($24 - $25) = -$100 instead of
+        -$7,600) and reinstates 300 sh @ $25."""
+        store = _store()
+        _open(store, qty=100.0, price=100.0)
+        assert store.apply_fill("stop", "X", "sell", 100.0, 24.0, 0.0, strategy_id="main_pipeline")
+        with session_scope(store.Session) as s:
+            assert s.query(PaperClosedTrade).one().realized_pnl == pytest.approx(-7_600.0)
+        assert _pos(store) is None
+        r = run_paper_corporate_actions(store, now=datetime(2026, 3, 3, 14, tzinfo=timezone.utc),
+                                        fetch_splits=lambda s: _splits_payload())
+        assert "split_shares_reinstated" in r.splits[0]["applied"][0]["note"]
+        assert _pos(store) == (pytest.approx(300.0), pytest.approx(25.0))
+        with session_scope(store.Session) as s:
+            t = s.query(PaperClosedTrade).one()
+            assert t.entry_price == pytest.approx(25.0) and t.realized_pnl == pytest.approx(-100.0)
+            assert s.query(PaperPosition).one().entry_ts == ENTRY
+
+    def test_late_split_after_short_cover_reinstates_the_short(self):
+        """Short 100 @ $100; the -75% drop looks like a +$7,400 win and the
+        ledger covers 100 at $26. Really short 400: 300 still owed."""
+        store = _store()
+        _open(store, qty=100.0, price=100.0, sid="fwd/x", short=True)
+        assert store.apply_fill("cover", "X", "buy", 100.0, 26.0, 0.0, strategy_id="fwd/x")
+        assert _pos(store, sid="fwd/x") is None
+        store.apply_split("X", EX, 4, 1)
+        assert _pos(store, sid="fwd/x") == (pytest.approx(-300.0), pytest.approx(25.0))
+        with session_scope(store.Session) as s:
+            assert s.query(PaperClosedTrade).one().realized_pnl == pytest.approx(-100.0)
+
+    def test_store_api_reinstates_and_corrects_without_the_runner(self):
+        store = _store()
+        _open(store, qty=100.0, price=100.0)
+        assert store.apply_fill("c1", "X", "sell", 100.0, 24.0, 0.0, strategy_id="main_pipeline")
+        # The paper later learns of the split and the sleeve sold the rest by hand.
+        res = store.apply_split("X", EX, 4, 1)
+        assert _pos(store) == (pytest.approx(300.0), pytest.approx(25.0))
+        assert res["closed_trades_corrected"][0]["new_realized_pnl"] == pytest.approx(-100.0)
+
+    def test_corrected_close_already_in_kelly_ledger_is_flagged(self, monkeypatch):
+        sent = []
+        monkeypatch.setattr("alerting.notify", lambda t, m, p="default": sent.append((t, m, p)) or True)
+        store = _store()
+        _open(store, qty=100.0, price=100.0)
+        assert store.apply_fill("cut", "X", "sell", 40.0, 25.0, 0.0, strategy_id="main_pipeline")
+        with session_scope(store.Session) as s:
+            s.query(PaperClosedTrade).update({"bridge_status": "bridged", "bridged_trade_id": 77})
+        r = run_paper_corporate_actions(store, now=NOW_EX, fetch_splits=lambda s: _splits_payload())
+        assert r.splits[0]["closed_trades_corrected"][0]["kelly_row_not_corrected"] == 77
+        assert r.attention and "kelly_ledger_rows_not_corrected=1" in r.attention[0]["reason"]
+        assert len(sent) == 1 and sent[0][2] == "high"
 
     def test_late_split_unreconstructable_fill_is_skipped_loudly(self):
         store = _store()
@@ -228,12 +288,33 @@ class TestSplitEligibility:
         assert _pos(store)[0] == 110.0
         assert store.corporate_action_attention()[0]["status"] == "skipped"
 
-    def test_unknown_entry_ts_skipped(self):
+    def test_unknown_entry_ts_read_from_the_order_history(self):
+        """No entry_ts, but its orders show it was held before the ex-date."""
         store = _store()
         _open(store, when=None)
         res = store.apply_split("X", EX, 4, 1)
+        assert res["skipped"] == []
+        assert res["applied"][0]["note"].startswith("held_per_order_history")
+        assert _pos(store) == (pytest.approx(400.0), pytest.approx(25.0))
+
+    def test_unknown_entry_ts_with_no_orders_is_still_skipped(self):
+        store = _store()
+        _open(store, when=None)
+        with session_scope(store.Session) as s:
+            s.query(PaperOrder).delete()
+        res = store.apply_split("X", EX, 4, 1)
         assert res["skipped"][0]["reason"] == "entry_ts_unknown"
         assert _pos(store) == (100.0, 100.0)
+        assert store.corporate_action_watchlist()[1] == [("X", "main_pipeline")]
+
+    def test_watchlist_anchors_unknown_entry_at_first_order_and_recent_closes(self):
+        store = _store()
+        _open(store, symbol="AAA", coid="a", when=None)
+        _open(store, symbol="BBB", coid="b")
+        assert store.apply_fill("cb", "BBB", "sell", 100.0, 100.0, 0.0, strategy_id="main_pipeline")
+        anchors, unknown = store.corporate_action_watchlist()
+        assert anchors == {"AAA": ENTRY, "BBB": ENTRY} and unknown == []
+        assert store.corporate_action_ledger_symbols() == {"AAA", "BBB"}
 
 
 class TestSplitExactlyOnce:
@@ -663,9 +744,26 @@ class TestDividendExactlyOnceAndAttribution:
         store.accrue_dividend("X", EX, 1.0, "2026-03-20")
         assert store.apply_fill("c", "X", "sell", 100.0, 99.0, 0.0, strategy_id="main_pipeline")
         cash = store.get_account().cash
-        r = run_paper_corporate_actions(store, now=datetime(2026, 3, 20, 14, tzinfo=timezone.utc))
-        assert r.reason == "no_open_stock_positions"
+        run_paper_corporate_actions(store, now=datetime(2026, 3, 20, 14, tzinfo=timezone.utc))
         assert store.get_account().cash == pytest.approx(cash + 100.0)
+
+    def test_holding_closed_after_ex_date_still_earns_the_dividend(self):
+        """Held 100 at the prior close, sold the day after the ex-date, the
+        dividend booked only later (FMP was down): it is still owed."""
+        store = _store()
+        _open(store)
+        assert store.apply_fill("c", "X", "sell", 100.0, 99.0, 0.0, strategy_id="main_pipeline")
+        with session_scope(store.Session) as s:
+            s.query(PaperOrder).filter_by(client_order_id="c").update({"timestamp": datetime(2026, 3, 3, 15)})
+        r = store.accrue_dividend("X", EX, 1.0, None)
+        assert r["accrued"] == [{"strategy_id": "main_pipeline", "eligible_qty": pytest.approx(100.0),
+                                 "amount": pytest.approx(100.0)}]
+
+    def test_unknown_entry_ts_dividend_read_from_orders(self):
+        store = _store()
+        _open(store, when=None)
+        r = store.accrue_dividend("X", EX, 0.5, None)
+        assert r["accrued"][0]["eligible_qty"] == pytest.approx(100.0) and r["skipped"] == []
 
 
 class TestPipelineStep:
@@ -750,7 +848,9 @@ class TestSnapshotVisibility:
 
         store = _store()
         _open(store, symbol="AAA", coid="a")
-        _open(store, symbol="BBB", coid="b", when=None)    # unknown entry_ts
+        _open(store, symbol="BBB", coid="b", when=None)    # unknown entry_ts and no orders
+        with session_scope(store.Session) as s:
+            s.query(PaperOrder).filter_by(client_order_id="b").delete()
 
         def splits(sym):
             if sym == "AAA":
@@ -827,3 +927,51 @@ class TestReplaysCountPartialFills:
                 {"timestamp": datetime(2026, 3, 3, 15)})
         r = store.accrue_dividend("X", EX, 1.0, "2026-03-20")
         assert r["accrued"][0]["eligible_qty"] == pytest.approx(100.0)
+
+
+class TestSplitTypes:
+    """FMP's splits feed also lists stock dividends, bonus issues, ADR ratio
+    changes and spin-offs (live calendar, 2026-11-26). Only share-count
+    changes are applied; a spin-off's ratio is an adjustment factor, not a
+    share count, and applying it would invent shares."""
+
+    def _run(self, store, split_type, num, den):
+        payload = [{"symbol": "X", "date": EX, "numerator": num, "denominator": den,
+                    "splitType": split_type}]
+        return run_paper_corporate_actions(store, now=NOW_EX, fetch_splits=lambda s: payload)
+
+    def test_spin_off_is_never_applied_and_is_flagged(self, monkeypatch):
+        sent = []
+        monkeypatch.setattr("alerting.notify", lambda t, m, p="default": sent.append(m) or True)
+        store = _store()
+        _open(store, qty=100.0, price=100.0)
+        r = self._run(store, "spin-off", 1333, 200)          # CTVA 2026-10-01 in the live feed
+        assert _pos(store) == (100.0, 100.0)
+        assert r.splits[0]["skipped"] == [{"strategy_id": "main_pipeline", "reason": "not_a_split:spin-off"}]
+        assert r.attention and r.attention[0]["reason"] == "not_a_split:spin-off"
+        assert len(sent) == 1
+        assert self._run(store, "spin-off", 1333, 200).splits == []   # recorded once
+
+    @pytest.mark.parametrize("split_type,num,den", [("stock-dividend", 27, 25), ("bonus-issue", 11, 10),
+                                                    ("adr-change", 4, 1)])
+    def test_share_count_changes_are_applied(self, split_type, num, den):
+        store = _store()
+        _open(store, qty=100.0, price=100.0)
+        r = self._run(store, split_type, num, den)
+        assert r.splits[0]["skipped"] == [] and r.attention == []
+        qty, avg = _pos(store)
+        assert qty == pytest.approx(100.0 * num / den) and qty * avg == pytest.approx(10_000.0)
+
+    def test_blank_type_is_applied_and_flagged(self):
+        store = _store()
+        _open(store, qty=100.0, price=10.0)
+        r = self._run(store, None, 1, 8)                       # e.g. RETO 1:8 with no splitType
+        assert _pos(store) == (pytest.approx(12.5), pytest.approx(80.0))
+        assert r.attention and "split_type_blank" in r.attention[0]["reason"]
+
+    def test_unrecognised_type_is_not_applied(self):
+        store = _store()
+        _open(store)
+        r = self._run(store, "merger", 3, 2)
+        assert _pos(store) == (100.0, 100.0)
+        assert r.splits[0]["skipped"][0]["reason"] == "split_type_unrecognised:merger"
