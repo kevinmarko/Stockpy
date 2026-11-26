@@ -729,7 +729,9 @@ def _sim_row(sim: prr.SimResult, *, n_trials: int, sr_variance: Optional[float])
             "active_share": act["active_share"],
             "worst_closed_trade_pct_start_equity": (float(min(pnl)) / eq0 if pnl and _fin(eq0) else None),
             "stop_exits": sim.counters.get("exits_stop_atr"),
-            "stop_skipped_price_ratio_days": sim.counters.get("stop_skipped_price_ratio")}
+            "stop_skipped_price_ratio_days": sim.counters.get("stop_skipped_price_ratio"),
+            # The guard skips where the stop would have fired (disclosure; positions held).
+            "stop_guard_blocked_positions": sim.counters.get("stop_guard_blocked_positions")}
 
 
 def rule_sensitivity(market: prr.ReplayMarket, regimes: Mapping[str, prr.RegimeInputs],
