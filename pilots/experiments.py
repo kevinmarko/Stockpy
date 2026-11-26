@@ -289,7 +289,8 @@ def _load_lab(now: Optional[datetime] = None) -> Dict[str, Any]:
         out["store_open"] = True
         ids = [s for s in _distinct_strategy_ids(store.engine) if s.lower().startswith(LAB_PREFIX)]
         if ids:
-            out["stats"] = store.closed_trade_stats_by_strategy(ids)
+            # Round trips (the basis note's unit), not close rows.
+            out["stats"] = store.closed_round_trip_stats_by_strategy(ids)
             out["open"] = {sid: len(v or []) for sid, v in store.open_positions_by_strategy(ids).items()}
         out["ids"] = ids
         return out
@@ -373,7 +374,7 @@ def _main_row(po: Optional[Mapping[str, Any]], po_err: Optional[str],
         _apply_metrics(row, st)
         row["metrics_reason"] = _join(
             row["metrics_reason"],
-            "rate metrics from paper_outcomes close rows (metrics_n); n_closed is the freeze count")
+            "rate metrics from paper_outcomes round trips (metrics_n); n_closed is the freeze count")
     elif po is not None and not po_err:
         row["metrics_reason"] = "no main_pipeline closed trades in paper_outcomes"
     else:

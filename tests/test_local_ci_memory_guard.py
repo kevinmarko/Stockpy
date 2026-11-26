@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import io
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -193,3 +194,17 @@ def test_reserve_is_applied_in_the_sizing_note():
     count, how = local_ci.measure_workers()
     assert count == "auto" or int(count) >= 1
     assert count == "auto" or "reserve" in how
+
+
+def test_memory_abort_skips_the_sigint_grace(tmp_path, monkeypatch):
+    # Batch review #5 (2026-11-26): the SIGINT-first kill (#1500) gave a step up
+    # to INTERRUPT_GRACE_SECONDS more during a memory emergency. A memory abort
+    # now goes straight to SIGTERM/SIGKILL.
+    monkeypatch.setattr(local_ci, "INTERRUPT_GRACE_SECONDS", 30.0)
+    run = local_ci.guarded_runner(floor_gib=1.0, sample=lambda: _snap(0.3),
+                                  poll_seconds=0.05, strikes=2)
+    script = "import signal, time\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\ntime.sleep(60)\n"
+    start = time.monotonic()
+    with pytest.raises(local_ci.MemoryAbort):
+        run([sys.executable, "-c", script], 60, tmp_path)
+    assert time.monotonic() - start < 10

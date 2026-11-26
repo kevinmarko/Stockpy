@@ -444,8 +444,9 @@ def guarded_runner(*, floor_gib: float, sample: Callable[[], object] = _read_sna
                 bad = bad + 1 if why else 0
                 if why and bad >= strikes:
                     raise MemoryAbort(why)
-        except BaseException:  # TimeoutExpired, MemoryAbort, KeyboardInterrupt
-            _kill_group(proc)
+        except BaseException as exc:  # TimeoutExpired, MemoryAbort, KeyboardInterrupt
+            # A memory emergency gets no SIGINT grace: free the memory now.
+            _kill_group(proc, interrupt_grace_seconds=0 if isinstance(exc, MemoryAbort) else None)
             raise
     return run
 
@@ -623,9 +624,24 @@ def _kill_group(proc: subprocess.Popen, grace_seconds: float = 10.0,
                 interrupt_grace_seconds: Optional[float] = None) -> None:
     """SIGINT the step's whole process group (pytest then prints its failure
     summary), then SIGTERM, then SIGKILL whatever is left. ``interrupt_grace_seconds``
-    defaults to :data:`INTERRUPT_GRACE_SECONDS`, read at call time."""
+    defaults to :data:`INTERRUPT_GRACE_SECONDS`, read at call time; 0 skips the SIGINT.
+
+    A second Ctrl-C while waiting SIGKILLs the group at once and re-raises: the
+    step must never outlive ``local_ci`` (which then releases the suite lock)."""
     if interrupt_grace_seconds is None:
         interrupt_grace_seconds = INTERRUPT_GRACE_SECONDS
+    try:
+        _signal_group_then_wait(proc, grace_seconds, interrupt_grace_seconds)
+    except KeyboardInterrupt:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        raise
+
+
+def _signal_group_then_wait(proc: subprocess.Popen, grace_seconds: float,
+                            interrupt_grace_seconds: float) -> None:
     if interrupt_grace_seconds > 0 and proc.poll() is None:
         try:
             os.killpg(proc.pid, signal.SIGINT)
