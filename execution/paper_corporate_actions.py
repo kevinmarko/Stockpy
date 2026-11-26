@@ -358,7 +358,7 @@ def _finish_report(store: Any, report: CorporateActionsReport, may_persist: Call
                              f"{sk.get('reason')}")
         for ap in res.get("applied") or []:
             note = str(ap.get("note") or "")
-            for flag in ("closed_trades_unmatched", "kelly_ledger_rows_not_corrected", "split_type_blank"):
+            for flag in ("closed_trades_unmatched", "kelly_ledger_rows_correction_failed", "split_type_blank"):
                 if flag in note:
                     new_items.append(f"{res.get('symbol')} {res.get('ex_date')} "
                                      f"{ap.get('strategy_id')}: {note}")

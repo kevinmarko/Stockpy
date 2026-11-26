@@ -64,9 +64,11 @@ cash +$100.00 on the pay date; short **$0.00** (was +$100.00), cash −$100.00 o
   shows when it was opened). Listed in `unknown_entry_ts` every cycle. With orders, it is now
   handled (follow-up 2026-11-26).
 * A corrected close that was **already copied into `transactions_store`** (a bridged
-  main_pipeline trade, part of the Kelly sample) is corrected in the paper ledger only. The
-  Kelly ledger has no correction path and its rows are not rewritten without the operator's
-  decision; the trade ids are in `attention` (`kelly_ledger_rows_not_corrected=N`).
+  main_pipeline trade, part of the Kelly sample) is now corrected there too (operator decision
+  2026-11-26, below). Only a correction that fails is left for review:
+  `kelly_ledger_rows_correction_failed=N` in `attention`. A row flagged
+  `kelly_ledger_rows_not_corrected=N` by the earlier code stays listed and is not corrected
+  retroactively.
 * A **spin-off** (FMP `splitType` `spin-off`) is never applied: the parent shares stay as they
   are and the new company's shares are not modelled (the feed gives no child symbol). Flagged in
   `attention` as `not_a_split:spin-off`. An unrecognised `splitType` is treated the same way.
@@ -162,4 +164,30 @@ Branch `paper-ca-reopened-holdings` (gap found in review of the follow-up above)
   -$7,600), re-bought 50 @ $25. When the split arrives: the close re-books at -$100 and the
   position becomes 300 reinstated + 50 bought = 350 @ $25. The dividend case books the full 100
   prior-close shares.
+
+## Operator decision 2026-11-26: correct the Kelly ledger row too
+
+Decision (relayed by the coordinating session): **"Corrected, of course."** When a late split
+re-books a paper close that was already bridged into `transactions_store` (the Kelly sample),
+the `trades` row is corrected as well, not only flagged.
+
+* **What is rewritten.** Only `trades.entry_price` of the bridged row (`bridged_trade_id`). The
+  ledger stores prices only (Kelly derives each return from them), and the bridge stored a
+  net-of-cost exit `entry + realized_pnl/qty` (minus for a short). The re-booking moves `entry`
+  and `realized_pnl/qty` by the same amount, so `exit_price` is already right and is not
+  touched. No other field or row is written.
+* **Where.** `transactions_store.TransactionsStore.correct_split_rebooked_entry`, called from
+  `data/paper_account_store.py::_correct_old_basis_closes` in the split's own transaction,
+  inside a SAVEPOINT. It refuses (nothing written) unless the row exists, is closed, and matches
+  the close's symbol, share count and old entry price (relative 1e-9): an already-corrected or
+  otherwise changed row is never rewritten.
+* **Audit.** A new `trade_corrections` table (same database) holds one row per correction:
+  `trade_id`, `field` (`entry_price`), `old_value`, `new_value`, `reason`, `corrected_at`.
+* **Failure.** A refused or failed correction (or no companion store) keeps the paper
+  correction, logs an ERROR, and flags the effect `kelly_ledger_rows_correction_failed=N`, which
+  is listed in `paper_corporate_actions.attention` and sent as a high-priority alert. Success is
+  noted as `kelly_ledger_rows_corrected=N`.
+* Example (tested): 100 sh @ $100, 40 sold at $25 before a late 4:1 split, bridged as entry $100
+  / exit $25 (a -75% Kelly sample return). After the split: the paper close is $0, the `trades`
+  row is entry $25 / exit $25, and Kelly's sample reads 0%.
 

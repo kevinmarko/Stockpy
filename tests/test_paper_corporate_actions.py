@@ -263,7 +263,10 @@ class TestSplitEligibility:
         assert _pos(store) == (pytest.approx(300.0), pytest.approx(25.0))
         assert res["closed_trades_corrected"][0]["new_realized_pnl"] == pytest.approx(-100.0)
 
-    def test_corrected_close_already_in_kelly_ledger_is_flagged(self, monkeypatch):
+    def test_kelly_row_correction_failure_keeps_paper_fix_and_is_flagged(self, monkeypatch):
+        """The bridged Kelly row cannot be corrected (here: no companion
+        transactions_store, the bridge is off). The paper close is still re-booked; the row is flagged in
+        attention and alerted, never silent."""
         sent = []
         monkeypatch.setattr("alerting.notify", lambda t, m, p="default": sent.append((t, m, p)) or True)
         store = _store()
@@ -272,8 +275,13 @@ class TestSplitEligibility:
         with session_scope(store.Session) as s:
             s.query(PaperClosedTrade).update({"bridge_status": "bridged", "bridged_trade_id": 77})
         r = run_paper_corporate_actions(store, now=NOW_EX, fetch_splits=lambda s: _splits_payload())
-        assert r.splits[0]["closed_trades_corrected"][0]["kelly_row_not_corrected"] == 77
-        assert r.attention and "kelly_ledger_rows_not_corrected=1" in r.attention[0]["reason"]
+        fixed = r.splits[0]["closed_trades_corrected"][0]
+        assert fixed["kelly_row_corrected"] is None and fixed["kelly_row_correction_failed"] == 77
+        assert fixed["kelly_row_correction_error"] == "transactions_store bridge unavailable"
+        with session_scope(store.Session) as s:
+            assert s.query(PaperClosedTrade).one().realized_pnl == pytest.approx(0.0)
+        assert _pos(store) == (pytest.approx(360.0), pytest.approx(25.0))
+        assert r.attention and "kelly_ledger_rows_correction_failed=1" in r.attention[0]["reason"]
         assert len(sent) == 1 and sent[0][2] == "high"
 
     def test_late_split_unreconstructable_fill_is_skipped_loudly(self):
@@ -1031,3 +1039,99 @@ class TestReopenedAfterExDate:
         assert store.apply_split("X", EX, 4, 1)["applied"] == []
         assert store.accrue_dividend("X", EX, 1.0, None)["accrued"] == []
         assert _pos(store) == (50.0, 25.0)
+
+
+class TestKellyLedgerCorrection:
+    """Operator decision 2026-11-26: a re-booked paper close that was already
+    bridged into transactions_store (the Kelly sample) is corrected there too,
+    narrowly (entry_price only) and audited (trade_corrections)."""
+
+    @pytest.fixture(autouse=True)
+    def _bridge_on(self, monkeypatch):
+        monkeypatch.setattr("settings.settings.PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", True,
+                            raising=False)
+        monkeypatch.setattr("settings.settings.KELLY_SAMPLE_START_DATE", "", raising=False)
+
+    @staticmethod
+    def _trades(store):
+        with store.engine.connect() as c:
+            return [dict(r._mapping) for r in c.execute(text("SELECT * FROM trades ORDER BY trade_id"))]
+
+    @staticmethod
+    def _kelly_returns(store):
+        from sizing.kelly import _clean_trade_returns, _per_strategy_model_sample
+        sample = _per_strategy_model_sample(store._transactions_store.closed_trades_df(), "main_pipeline")
+        return list(_clean_trade_returns(sample)[1])
+
+    def _bridged_late_split_close(self, store, monkeypatch):
+        sent = []
+        monkeypatch.setattr("alerting.notify", lambda t, m, p="default": sent.append((t, m, p)) or True)
+        # An unrelated closed model trade that must stay byte-identical.
+        _open(store, symbol="Y", qty=10.0, price=50.0, coid="open-y")
+        assert store.apply_fill("close-y", "Y", "sell", 10.0, 55.0, 0.0, strategy_id="main_pipeline")
+        _open(store, qty=100.0, price=100.0)
+        assert store.apply_fill("cut", "X", "sell", 40.0, 25.0, 0.0, strategy_id="main_pipeline")
+        with session_scope(store.Session) as s:
+            t = s.query(PaperClosedTrade).filter_by(symbol="X").one()
+            assert t.bridge_status == "bridged", t.bridge_error
+            tid = t.bridged_trade_id
+        return tid, sent
+
+    def test_bridged_close_rebooked_and_kelly_reads_the_new_return(self, monkeypatch):
+        store = _store()
+        tid, sent = self._bridged_late_split_close(store, monkeypatch)
+        before = self._trades(store)
+        x_before = next(r for r in before if r["trade_id"] == tid)
+        assert x_before["entry_price"] == pytest.approx(100.0) and x_before["exit_price"] == pytest.approx(25.0)
+        assert sorted(self._kelly_returns(store)) == [pytest.approx(-0.75), pytest.approx(0.10)]
+
+        r = run_paper_corporate_actions(store, now=NOW_EX, fetch_splits=lambda s: _splits_payload())
+
+        fixed = r.splits[0]["closed_trades_corrected"][0]
+        assert fixed["kelly_row_corrected"] == tid and fixed["kelly_row_correction_failed"] is None
+        assert "kelly_ledger_rows_corrected=1" in r.splits[0]["applied"][0]["note"]
+        assert r.attention == [] and sent == []
+        after = self._trades(store)
+        # Only entry_price of the bridged row changed; every other field and row is identical.
+        x_after = next(r for r in after if r["trade_id"] == tid)
+        assert x_after["entry_price"] == pytest.approx(25.0)
+        assert {k: v for k, v in x_after.items() if k != "entry_price"} == \
+            {k: v for k, v in x_before.items() if k != "entry_price"}
+        assert [r for r in after if r["trade_id"] != tid] == [r for r in before if r["trade_id"] != tid]
+        # Kelly's sample reads the corrected return (0%, not -75%).
+        assert sorted(self._kelly_returns(store)) == [pytest.approx(0.0), pytest.approx(0.10)]
+        with store.engine.connect() as c:
+            audit = [dict(a._mapping) for a in c.execute(text("SELECT * FROM trade_corrections"))]
+        assert len(audit) == 1 and audit[0]["trade_id"] == tid and audit[0]["field"] == "entry_price"
+        assert audit[0]["old_value"] == pytest.approx(100.0) and audit[0]["new_value"] == pytest.approx(25.0)
+        assert "late stock split X" in audit[0]["reason"]
+
+    def test_mismatched_row_is_refused_and_flagged(self, monkeypatch):
+        """The bridged row no longer matches what the paper close bridged
+        (here its entry_price was changed): nothing in trades is written."""
+        store = _store()
+        tid, sent = self._bridged_late_split_close(store, monkeypatch)
+        with store.engine.begin() as c:
+            c.execute(text("UPDATE trades SET entry_price = 99.0 WHERE trade_id = :t"), {"t": tid})
+        before = self._trades(store)
+        r = run_paper_corporate_actions(store, now=NOW_EX, fetch_splits=lambda s: _splits_payload())
+        fixed = r.splits[0]["closed_trades_corrected"][0]
+        assert fixed["kelly_row_correction_failed"] == tid and "entry_price is 99" in fixed["kelly_row_correction_error"]
+        assert self._trades(store) == before
+        with store.engine.connect() as c:
+            assert c.execute(text("SELECT COUNT(*) FROM trade_corrections")).scalar() == 0
+        with session_scope(store.Session) as s:   # the paper correction stands
+            assert s.query(PaperClosedTrade).filter_by(symbol="X").one().realized_pnl == pytest.approx(0.0)
+        assert r.attention and "kelly_ledger_rows_correction_failed=1" in r.attention[0]["reason"]
+        assert len(sent) == 1
+
+    def test_correction_runs_once(self, monkeypatch):
+        store = _store()
+        tid, _sent = self._bridged_late_split_close(store, monkeypatch)
+        run_paper_corporate_actions(store, now=NOW_EX, fetch_splits=lambda s: _splits_payload())
+        snap = self._trades(store)
+        store.apply_split("X", EX, 4, 1)   # already applied: a no-op
+        assert self._trades(store) == snap
+        with store.engine.connect() as c:
+            assert c.execute(text("SELECT COUNT(*) FROM trade_corrections")).scalar() == 1
+

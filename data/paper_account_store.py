@@ -3136,9 +3136,14 @@ class PaperAccountStore:
         price: ``entry_price``, ``realized_pnl`` (shifted by the entry-price
         difference x qty, costs unchanged) and ``realized_pnl_pct``. The
         closes are matched to the replay's reductions in time order; a count
-        or quantity mismatch corrects nothing (None). A close already copied
-        into ``transactions_store`` (the Kelly sample) is corrected here
-        only and reported as ``kelly_row_not_corrected``."""
+        or quantity mismatch corrects nothing (None).
+
+        A close already bridged into ``transactions_store`` (the Kelly
+        sample) has that row's ``entry_price`` corrected too, in the same
+        transaction (operator decision 2026-11-26): ``kelly_row_corrected`` =
+        its trade id. If that correction is refused or fails, the paper
+        correction stands and the row is reported as
+        ``kelly_row_correction_failed`` (flagged for review, never silent)."""
         closes = self._old_basis_closes(session, sym, sid, ex_start)[:len(reductions)]
         if len(closes) != len(reductions):
             return None
@@ -3154,12 +3159,47 @@ class PaperAccountStore:
             t.realized_pnl = old_pnl + delta
             notional = abs(new_entry) * qty
             t.realized_pnl_pct = t.realized_pnl / notional if notional >= 1e-12 else None
+            kelly_ok, kelly_failed, kelly_error = None, None, None
+            if t.bridge_status == "bridged" and t.bridged_trade_id is not None:
+                kelly_ok, kelly_error = self._correct_bridged_kelly_row(
+                    session, t, sym, ex_start, old_entry, new_entry, qty)
+                if kelly_ok is None:
+                    kelly_failed = t.bridged_trade_id
             out.append({"trade_id": t.trade_id, "strategy_id": sid, "old_entry": old_entry,
                         "new_entry": new_entry, "old_realized_pnl": old_pnl,
                         "new_realized_pnl": t.realized_pnl,
-                        "kelly_row_not_corrected": (t.bridged_trade_id
-                                                    if t.bridge_status == "bridged" else None)})
+                        "kelly_row_corrected": kelly_ok,
+                        "kelly_row_correction_failed": kelly_failed,
+                        "kelly_row_correction_error": kelly_error})
         return out
+
+    def _correct_bridged_kelly_row(self, session, t: "PaperClosedTrade", sym: str, ex_start: datetime,
+                                   old_entry: float, new_entry: float,
+                                   qty: float) -> Tuple[Optional[int], Optional[str]]:
+        """Correct the ``transactions_store`` row a re-booked paper close was
+        bridged into (``(trade_id, None)``), inside a SAVEPOINT so a refusal
+        or DB error undoes only this write and leaves the paper correction
+        and the outer transaction intact (``(None, error)``, logged)."""
+        tid = int(t.bridged_trade_id)
+        if self._transactions_store is None:
+            err = "transactions_store bridge unavailable"
+        else:
+            try:
+                with session.begin_nested():
+                    self._transactions_store.correct_split_rebooked_entry(
+                        tid, symbol=sym, shares=qty, expected_old_entry=old_entry,
+                        new_entry=new_entry,
+                        reason=(f"late stock split {sym} ex {ex_start.date().isoformat()}: paper close "
+                                f"{t.trade_id} re-booked on the new share basis"),
+                        session=session)
+                return tid, None
+            except Exception as exc:  # noqa: BLE001 -- flagged below, never silent
+                err = f"{type(exc).__name__}: {exc}"[:200]
+        logger.error(
+            "Paper split %s: paper close %s was re-booked but its Kelly ledger row %s "
+            "(transactions_store) was NOT corrected: %s. Operator review "
+            "(docs/known_issues/paper_corporate_actions_2026_11.md).", sym, t.trade_id, tid, err)
+        return None, err
 
     @staticmethod
     def _adjust_entry_snapshot_for_split(session, snapshot_id: Optional[str], ratio: float,
@@ -3287,13 +3327,17 @@ class PaperAccountStore:
                 else:
                     corrected = fixed
                     notes.append(f"closed_trades_corrected={len(fixed)}")
-                    kelly = [c["kelly_row_not_corrected"] for c in fixed if c["kelly_row_not_corrected"]]
-                    if kelly:
-                        notes.append(f"kelly_ledger_rows_not_corrected={len(kelly)}")
-                        logger.error(
-                            "Paper split %s %s: %d corrected close(s) of %s were already in "
-                            "transactions_store (Kelly sample rows %s) and are NOT corrected there "
-                            "(operator decision).", sym, ex, len(kelly), sid, kelly)
+                    kelly_ok = [c["kelly_row_corrected"] for c in fixed if c["kelly_row_corrected"]]
+                    kelly_bad = [c["kelly_row_correction_failed"] for c in fixed
+                                 if c["kelly_row_correction_failed"]]
+                    if kelly_ok:
+                        notes.append(f"kelly_ledger_rows_corrected={len(kelly_ok)}")
+                        logger.warning(
+                            "Paper split %s %s: %d Kelly ledger row(s) of %s corrected with the "
+                            "re-booked closes (transactions_store trades %s; audit in "
+                            "trade_corrections).", sym, ex, len(kelly_ok), sid, kelly_ok)
+                    if kelly_bad:
+                        notes.append(f"kelly_ledger_rows_correction_failed={len(kelly_bad)}")
             final_open = replay["final"] is not None
             if final_open and pos is None:
                 # Reinstate the split shares the old share count closed out of
@@ -3657,6 +3701,7 @@ class PaperAccountStore:
                 .filter((PaperCorporateActionEffect.status == CA_EFFECT_SKIPPED)
                         | PaperCorporateActionEffect.reason.like("%closed_trades_unmatched%")
                         | PaperCorporateActionEffect.reason.like("%kelly_ledger_rows_not_corrected%")
+                        | PaperCorporateActionEffect.reason.like("%kelly_ledger_rows_correction_failed%")
                         | PaperCorporateActionEffect.reason.like("%split_type_blank%"))
                 .order_by(PaperCorporateActionEffect.ex_date.desc(), PaperCorporateActionEffect.id.desc())
                 .limit(int(limit))
