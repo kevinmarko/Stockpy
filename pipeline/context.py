@@ -85,3 +85,12 @@ class RunContext:
     # no entry; a step that raised still gets its elapsed time). Nothing reads
     # this to make a decision.
     step_elapsed_seconds: Dict[str, float] = field(default_factory=dict)
+
+    # ── Per-step records (observability only) ────────────────────────────────
+    # One dict per step, appended BY INDEX by AsyncPipelineRunner
+    # (pipeline/runner.py): {index, name, step_class, status, duration_seconds,
+    # error}, status in ran | skipped | failed | timed_out | not_reached.
+    # Index-keyed because two steps can share a name (step_elapsed_seconds is
+    # name-keyed). main_orchestrator writes it to OUTPUT_DIR/cycle_steps.json
+    # (pipeline/cycle_steps_record.py). Nothing reads it to make a decision.
+    step_records: List[dict] = field(default_factory=list)

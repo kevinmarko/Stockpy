@@ -4101,6 +4101,47 @@ def get_automation_schedule() -> Dict[str, Any]:
     }
 
 
+# ── BE-1: last-cycle step record ──
+@app.get("/pipeline/last-cycle", dependencies=[Depends(require_read_token)])
+def get_pipeline_last_cycle() -> Dict[str, Any]:
+    """The last full cycle, step by step (``pilots/cycle_steps.py``): each
+    step's status (``ran`` | ``skipped`` | ``failed`` | ``timed_out`` |
+    ``not_reached``), duration and error, keyed by ``index``, from
+    ``OUTPUT_DIR/cycle_steps.json`` -- written by the cycle owner even when a
+    step raised or timed out. ``extras`` come from the last state snapshot
+    (which can be older than a failed cycle) and ``dead_letter.json``; each is
+    null with a reason when its file is absent (CONSTRAINT #4). Fail-open read
+    tier; the helper is imported lazily and any failure degrades to
+    ``available: false`` -- never a 500 (CONSTRAINT #6)."""
+    try:
+        from pilots import cycle_steps as _cycle_steps
+
+        return _cycle_steps.last_cycle()
+    except Exception as exc:  # noqa: BLE001 -- ImportError included; fail open
+        logger.warning("last-cycle step record unavailable: %s", exc)
+        reason = f"last-cycle step record unavailable: {type(exc).__name__}"
+        return {
+            "available": False,
+            "reason": reason,
+            "cycle_started_at": None,
+            "cycle_finished_at": None,
+            "outcome": None,
+            "data_is_synthetic": None,
+            "total_seconds": None,
+            "steps": [],
+            "extras": {
+                "paper_corporate_actions": None,
+                "paper_stuck_exits": None,
+                "paper_partial_exits": None,
+                "snapshot_timestamp": None,
+                "snapshot_reason": reason,
+                "dead_letter_count": None,
+                "dead_letter_reason": reason,
+            },
+        }
+# ── end BE-1 ──
+
+
 @app.get("/system/cron-status", dependencies=[Depends(require_read_token)])
 def get_system_cron_status() -> Dict[str, Any]:
     """Parse deploy/crontab.txt and return the schedule.
