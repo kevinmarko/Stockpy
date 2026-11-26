@@ -232,10 +232,9 @@ the late-split / dividend replay. Each was reproduced first by a test that fails
    really existed is re-booked at the true qty: qty 10, entry $100, P&L re-derived with the booked
    costs unchanged. The excess proceeds (90 × $100) are taken back out of cash; a short over-cover
    is refunded the same way. The bridged Kelly row's `shares`, `entry_price` and net exit are
-   corrected. The effect notes `oversold_shares_removed=N`. Fees charged on the phantom shares stay
-   charged (conservative). If such a close cannot be matched to the replay, nothing is corrected
-   and it stays flagged `closed_trades_unmatched` in attention for the operator: it is not added
-   to `EXCLUDED_TRADES` automatically.
+   corrected. The effect notes `oversold_shares_removed=N`. (Superseded 2026-11-26, below: the
+   exit fee on the phantom shares is now refunded pro rata, and a close the replay cannot match
+   is excluded from the track record and Kelly until resolved.)
 
 **Kelly ledger corrections** (`TransactionsStore.correct_split_rebooked_entry`) now also take
 `new_shares`, `new_exit`, `new_entry_ts` and `partial`. Every changed field gets its own
@@ -250,3 +249,69 @@ either ledger never skips the other. Lab closes are never bridged to the Kelly l
 row is ever corrected for them. Nothing is held there until the lab sleeves trade from
 2027-01-04, so today it makes no FMP calls. Tests:
 `tests/test_paper_corporate_actions.py::TestLabLedgerCorporateActions`.
+
+
+## Operator decisions 2026-11-26 (2): phantom-share fees, unmatched closes
+
+Branch `paper-split-fee-refund-oversell-exclusion`. Both decided by the operator in the
+coordinating session; plan `.claude/paper_split_fee_refund_oversell_exclusion_implementation_plan.md`.
+
+1. **Fees on phantom shares are refunded, prorated.** When the replay re-books a close that sold
+   (or covered) more shares than really existed, the exit fee charged on the phantom shares is
+   refunded: `refund = commission x phantom_qty / booked_qty`, where `commission` is the close
+   row's recorded exit fee (`apply_fill` prorates the order's fee by the closed qty; the order
+   rows record no fee). The close's `commission` drops by the refund, cash rises by it (a sale
+   and a short cover alike), and `realized_pnl` / `realized_pnl_pct` and the bridged Kelly row's
+   net exit follow. Entry fees in the close's P&L were paid on real shares and stay charged.
+   Example (tested): 100 @ $10 with a $3 entry fee, a 1:10 missed, the ledger sold "100" @ $100
+   with a $5 exit fee. Before: cash $99,992.00 ($100,000 - $3 - $5), P&L -$8.00. Now: cash
+   $99,996.50 ($100,000 - $3 - $0.50), commission $0.50, P&L -$3.50, Kelly row 10 sh, entry
+   $100, net exit $99.65. A fee that was not recorded (non-finite or negative) is never guessed: no refund,
+   WARNING, effect note `oversold_fee_unrecorded`. Audit: the per-close entry in the split
+   event's `detail_json` (`old_commission`, `new_commission`, `fee_refund`, next to the clawback's
+   `cash_adjustment`), effect note `oversold_fees_refunded=X.XX`, and the Kelly row's
+   `trade_corrections` rows. Exactly once: the split event's primary key, and a re-booked close's
+   `qty` is the true qty, so a re-run sees no excess (tested: two runner cycles and a direct
+   re-apply).
+2. **An unmatched close is excluded until resolved.** When the replay cannot match a holding's
+   post-ex closes to the order history (`closed_trades_unmatched`), every post-ex close of that
+   holding gets a row in the new `paper_trade_exclusions` table (`PaperTradeExclusion`, written in
+   the split's transaction; effect note `unverified_closes_excluded=N`). Its reason says whether
+   the replay showed an oversell. The marker covers every unmatched replay, not only oversells:
+   an unmatched close also stays on the pre-split share basis (a forward split's fake -75%
+   loss), which is unverified either way. While unresolved, the round trip is left out of:
+   * the freeze count (`scripts/feature_freeze_status.py`, listed in `excluded_pipeline_trades`
+     with the reason), the post-mortem, the Experiments detail and paper outcomes;
+   * the probe gate (`main_orchestrator._model_paper_closed_count`);
+   * Kelly and every other `filter_model_trades` reader of the `trades` ledger
+     (`TransactionsStore.closed_trades_df` attaches `unverified_reason` from the marker via
+     `paper_closed_trades.bridged_trade_id`; same database).
+   One reader, `execution/model_trade_policy.py::read_unverified_closes`; the producers attach
+   `unverified_reason` to the rows and `filter_model_trades` / `excluded_round_trip_flags` /
+   the freeze count's `_exclusion_reason` honour it like an `EXCLUDED_TRADES` match (whole round
+   trip). The hard-coded `EXCLUDED_TRADES` table is not edited. The randomized agreement test
+   (`tests/test_round_trip_count_readers.py`) now also checks Kelly.
+   **Resolving:** after checking or fixing the close, the operator runs
+   `python -c "from data.paper_account_store import PaperAccountStore as S; print(S().resolve_unverified_close(<trade_id>, '<how it was verified>'))"`.
+   The marker row is kept (`resolved_at`, `resolution`) and the trade counts again on the next
+   read. `PaperAccountStore().unverified_closes()` lists the open markers. Nothing re-matches a
+   close automatically: an applied split is never replayed again.
+   **Unreadable markers** (the table exists but cannot be read; a missing table means no marker
+   was ever written): sizing and gates fail closed, reports disclose. The probe gate raises (no
+   probe that cycle); `closed_trades_df` puts `UNVERIFIED_MARKERS_UNREADABLE` on every row, so
+   Kelly has no evidence that read (ERROR log). The freeze count, paper outcomes, the post-mortem
+   and the Experiments detail count the rows and say so (`exclusions_unreadable`, the existing
+   `EXCLUSIONS_UNREADABLE` pattern). Tested.
+
+**Live state.** No unmatched close can be seen from this session (no access to the operator's
+database). The 2026-11-26 check above found 0 applied split rows on the live ledger, and
+`closed_trades_unmatched` is only ever written by an applied split, so there was none then. To
+check (read-only):
+`SELECT symbol, ex_date, strategy_id, reason FROM paper_corporate_action_effects WHERE reason LIKE '%closed_trades_unmatched%';`
+and, after this change, `SELECT * FROM paper_trade_exclusions WHERE resolved_at IS NULL;`.
+An unmatched close flagged before this change is not marked retroactively (its split will not
+replay); if the first query returns rows, mark them by hand or add them to `EXCLUDED_TRADES`.
+
+**Not covered.** A split skipped as `fills_after_ex_date_unreconstructable` leaves its closes on
+the old basis too, without a marker (flagged in attention, as before). The ML `paper_*` features
+(`ml/training_data.py`) read their own paper frames and do not see the marker.

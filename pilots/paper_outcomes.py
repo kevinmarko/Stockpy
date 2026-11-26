@@ -136,9 +136,9 @@ def _is_excluded(row: Dict[str, Any]) -> bool:
     truth is ``execution.model_trade_policy.EXCLUDED_TRADES`` (lazy import; the list is
     never duplicated here). Fails open to "not excluded" only if the policy is unimportable."""
     try:
-        from execution.model_trade_policy import excluded_trade_reason
+        from execution.model_trade_policy import row_exclusion_reason
 
-        return excluded_trade_reason(row.get("symbol"), row.get("entry_ts"), row.get("trade_id")) is not None
+        return row_exclusion_reason(row) is not None
     except Exception:  # noqa: BLE001
         return False
 
@@ -323,6 +323,7 @@ def _read_all(db_url: Optional[str], since_naive: Optional[str]):
     engine = create_readonly_db_engine(db_url)
     try:
         insp = inspect(engine)
+        exclusions_unreadable = False
         closed: List[Dict[str, Any]] = []
         opened: List[Dict[str, Any]] = []
         snaps: Dict[str, Any] = {}
@@ -344,6 +345,19 @@ def _read_all(db_url: Optional[str], since_naive: Optional[str]):
                 # would see only part of it. ``_build`` applies ``since`` to
                 # the merged round trips' final exit instead (batch review #5).
                 closed = [dict(r._mapping) for r in conn.execute(text(sql))]
+                # Unresolved unverified closes (model_trade_policy): excluded
+                # like EXCLUDED_TRADES. Unreadable -> counted and disclosed
+                # (``exclusions_unreadable``), the EXCLUSIONS_UNREADABLE pattern.
+                from execution.model_trade_policy import UnverifiedMarkersUnreadable, read_unverified_closes
+
+                try:
+                    unverified = read_unverified_closes(conn, key="paper") if closed else {}
+                except UnverifiedMarkersUnreadable as exc:
+                    logger.warning("paper_outcomes: unverified-close markers unreadable (%s)", exc)
+                    unverified, exclusions_unreadable = {}, True
+                for r in closed:
+                    if r.get("trade_id") in unverified:
+                        r["unverified_reason"] = unverified[r["trade_id"]]
             if insp.has_table("paper_positions"):
                 # Only positions still held: a flat (qty 0) row is a closed position
                 # and must not count toward n_open / trades_per_day / first_trade.
@@ -374,7 +388,7 @@ def _read_all(db_url: Optional[str], since_naive: Optional[str]):
                     "  GROUP BY strategy_id) m "
                     "ON v.strategy_id = m.strategy_id AND v.recorded_at = m.mx "
                     "ORDER BY v.recorded_at DESC"))]
-        return closed, opened, snaps, valid
+        return closed, opened, snaps, valid, exclusions_unreadable
     finally:
         engine.dispose()
 
@@ -425,8 +439,10 @@ def compute_paper_outcomes(since: Optional[str] = None, db_url: Optional[str] = 
             if dt is None:
                 return _empty(since, f"invalid since {since!r} (expected an ISO date or datetime)")
             since_naive = dt.replace(tzinfo=None).isoformat(sep=" ")
-        closed, opened, snaps, valid = _read_all(db_url, since_naive)
+        closed, opened, snaps, valid, exclusions_unreadable = _read_all(db_url, since_naive)
         out = _build(since, closed, opened, snaps, valid)
+        if exclusions_unreadable:
+            out["exclusions_unreadable"] = True
     except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
         logger.warning("compute_paper_outcomes failed: %s", exc)
         out = _empty(since, f"{type(exc).__name__}: {exc}"[:300])

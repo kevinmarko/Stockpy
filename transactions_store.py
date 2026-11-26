@@ -337,17 +337,55 @@ class TransactionsStore:
 
     def closed_trades_df(self) -> pd.DataFrame:
         """Returns all closed trades as a pandas DataFrame. See open_trades_df's
-        docstring for the dead-letter/readonly-mode degrade contract."""
+        docstring for the dead-letter/readonly-mode degrade contract.
+
+        Unverified closes (operator decision 2026-11-26): a row bridged from a
+        paper close with an unresolved ``paper_trade_exclusions`` marker (same
+        database) gets that reason in an ``unverified_reason`` column, which
+        ``execution.model_trade_policy.filter_model_trades`` excludes (Kelly).
+        The column is added only when some row has one, so a ledger with no
+        marker reads exactly as before. When the marker table exists but
+        cannot be read, EVERY row gets
+        ``model_trade_policy.UNVERIFIED_MARKERS_UNREADABLE``: Kelly then has
+        no evidence that read (fail closed, logged at ERROR) rather than
+        counting a trade that may be unverified."""
         session = self.Session()
         try:
             query = session.query(Trade).filter(Trade.exit_ts != None)
             df = pd.read_sql(query.statement, self.engine)
-            return df
         except Exception as exc:
             logger.debug("closed_trades_df: %s", exc)
             return pd.DataFrame()
         finally:
             session.close()
+        return self._with_unverified_reasons(df)
+
+    def _with_unverified_reasons(self, df: pd.DataFrame) -> pd.DataFrame:
+        """``df`` with ``unverified_reason`` attached (see ``closed_trades_df``)."""
+        if df is None or df.empty or "trade_id" not in df.columns:
+            return df
+        from execution.model_trade_policy import (
+            UNVERIFIED_MARKERS_UNREADABLE,
+            UnverifiedMarkersUnreadable,
+            read_unverified_closes,
+        )
+
+        try:
+            markers = read_unverified_closes(self.engine, key="bridged")
+        except UnverifiedMarkersUnreadable as exc:
+            logger.error("closed_trades_df: unverified-close markers unreadable (%s); no trade in "
+                         "this read counts as Kelly evidence (fail closed)", exc)
+            df = df.copy()
+            df["unverified_reason"] = UNVERIFIED_MARKERS_UNREADABLE
+            return df
+        if not markers:
+            return df
+        reasons = [markers.get(int(t)) if pd.notna(t) else None for t in df["trade_id"]]
+        if not any(reasons):
+            return df
+        df = df.copy()
+        df["unverified_reason"] = reasons
+        return df
 
     def get_trade_history(self, symbol: str) -> pd.DataFrame:
         """Returns trade history (both open and closed) for a symbol as a pandas

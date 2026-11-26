@@ -98,13 +98,26 @@ logger = logging.getLogger(__name__)
 
 
 def _exclusion_reason(trade: Dict[str, Any]) -> Optional[str]:
+    """The row's ``EXCLUDED_TRADES`` reason, else its unresolved
+    unverified-close reason (``unverified_reason``, attached by
+    ``PaperAccountStore.get_full_closed_trades`` from
+    ``paper_trade_exclusions``: a late split the replay could not match),
+    else None."""
     symbol = str(trade.get("symbol") or "").upper()
     entry = _parse_ts(trade.get("entry_ts"))
     for (trade_id, ex_symbol, ex_entry), reason in EXCLUDED_TRADES.items():
         if (trade.get("trade_id") == trade_id and symbol == ex_symbol
                 and entry is not None and entry == _parse_ts(ex_entry)):
             return reason
-    return None
+    from execution.model_trade_policy import unverified_reason
+
+    return unverified_reason(trade)
+
+
+#: Printed when the unverified-close markers could not be read: the count is
+#: disclosed as possibly including unverified closes, never silently.
+EXCLUSIONS_UNREADABLE_NOTE = ("Unverified-close markers (paper_trade_exclusions) could not be "
+                              "read: the count may include closes that should be excluded.")
 
 
 def _pipeline_closed_rows(closed: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -206,6 +219,9 @@ def summarize(closed: List[Dict[str, Any]], open_positions: List[Any],
              "reason": _round_trip_exclusion_reason(t, excluded)}
             for t in excluded
         ],
+        # True when the unverified-close markers could not be read (the rows
+        # say so): the count is disclosed, not silently trusted.
+        "exclusions_unreadable": any(t.get("unverified_markers_unreadable") for t in closed),
         "min_trades": min_trades,
         "target_trades": target_trades,
         "freeze_can_end": n >= min_trades,
@@ -1023,6 +1039,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                   "their eventual realized P&L will be gross of entry costs too.")
         for ex in s["excluded_pipeline_trades"]:
             print(f"Excluded from the count: trade {ex['trade_id']} {ex['symbol']} -- {ex['reason']}")
+        if s.get("exclusions_unreadable"):
+            print(f"WARNING: {EXCLUSIONS_UNREADABLE_NOTE}")
         print(format_kelly_pace(s.get("kelly_pace")))
         for line in format_quality(s["quality"]):
             print(line)

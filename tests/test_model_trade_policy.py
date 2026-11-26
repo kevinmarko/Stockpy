@@ -91,6 +91,59 @@ def test_freeze_status_uses_the_shared_table():
     assert ffs.EXCLUDED_TRADES is mtp.EXCLUDED_TRADES
 
 
+class TestUnverifiedCloses:
+    """2026-11-26: unresolved unverified-close markers exclude a trade like
+    EXCLUDED_TRADES (.claude/paper_split_fee_refund_oversell_exclusion_*)."""
+
+    def test_filter_drops_rows_with_an_unverified_reason_and_their_round_trip(self):
+        df = pd.DataFrame([
+            {"symbol": "A", "strategy": "main_pipeline", "side": "long", "entry_ts": "2026-11-18T15:00:00",
+             "notes": "Paper bridge (partial close), x", "unverified_reason": None},
+            {"symbol": "A", "strategy": "main_pipeline", "side": "long", "entry_ts": "2026-11-18T15:00:00",
+             "notes": "Paper bridge, x", "unverified_reason": "unverified close: test"},
+            {"symbol": "B", "strategy": "main_pipeline", "side": "long", "entry_ts": "2026-11-18T15:00:00",
+             "notes": "Paper bridge, x", "unverified_reason": float("nan")},
+            {"symbol": "C", "strategy": "main_pipeline", "side": "long", "entry_ts": "2026-11-18T15:00:00",
+             "notes": "Paper bridge, x", "unverified_reason": "  "},
+        ])
+        assert list(mtp.filter_model_trades(df)["symbol"]) == ["B", "C"]
+
+    def test_round_trip_flags_and_row_reason(self):
+        rows = [
+            {"trade_id": 1, "symbol": "A", "strategy_id": "main_pipeline", "side": "buy",
+             "entry_ts": "2026-11-18T15:00:00", "partial_close": True},
+            {"trade_id": 2, "symbol": "A", "strategy_id": "main_pipeline", "side": "buy",
+             "entry_ts": "2026-11-18T15:00:00", "partial_close": False, "unverified_reason": "u"},
+            {"trade_id": 3, "symbol": "B", "strategy_id": "main_pipeline", "side": "buy",
+             "entry_ts": "2026-11-18T15:00:00"},
+        ]
+        assert mtp.excluded_round_trip_flags(rows) == [True, True, False]
+        assert mtp.row_exclusion_reason(rows[1]) == "u"
+        assert mtp.row_exclusion_reason(rows[2]) is None
+
+    def test_read_markers_missing_table_bad_table_and_bridged_key(self, tmp_path):
+        from sqlalchemy import create_engine, text
+
+        engine = create_engine(f"sqlite:///{tmp_path / 'm.db'}")
+        assert mtp.read_unverified_closes(engine) == {}
+        with engine.begin() as c:
+            c.execute(text("CREATE TABLE paper_trade_exclusions (x INTEGER)"))
+        with pytest.raises(mtp.UnverifiedMarkersUnreadable):
+            mtp.read_unverified_closes(engine)
+        with engine.begin() as c:
+            c.execute(text("DROP TABLE paper_trade_exclusions"))
+            c.execute(text("CREATE TABLE paper_trade_exclusions (trade_id INTEGER, reason TEXT, "
+                           "resolved_at TEXT)"))
+            c.execute(text("CREATE TABLE paper_closed_trades (trade_id INTEGER, bridged_trade_id INTEGER)"))
+            c.execute(text("INSERT INTO paper_trade_exclusions VALUES (7, 'open', NULL), (8, 'done', '2026')"))
+            c.execute(text("INSERT INTO paper_closed_trades VALUES (7, 70), (8, 80)"))
+        assert mtp.read_unverified_closes(engine) == {7: "open"}
+        assert mtp.read_unverified_closes(engine, key="bridged") == {70: "open"}
+        with pytest.raises(ValueError):
+            mtp.read_unverified_closes(engine, key="nope")
+        engine.dispose()
+
+
 class TestKellySampleStartDateValidator:
     """2026-11-23 review: an unparseable date used to empty the Kelly sample
     silently; it is now refused at load/assignment."""

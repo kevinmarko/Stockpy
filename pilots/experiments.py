@@ -807,7 +807,23 @@ def _closed_rows(engine: Any, sid: str) -> Tuple[List[Dict[str, Any]], bool]:
            f"{ctx}{extra} FROM paper_closed_trades WHERE strategy_id = :sid "  # nosec B608 -- fixed column names
            "ORDER BY exit_ts ASC, trade_id ASC")
     with engine.connect() as conn:
-        return [dict(r._mapping) for r in conn.execute(text(sql), {"sid": sid})], True
+        rows = [dict(r._mapping) for r in conn.execute(text(sql), {"sid": sid})]
+        if rows:
+            # Unresolved unverified closes (execution/model_trade_policy.py):
+            # the detail's exclusion drops them. Unreadable markers are put on
+            # every row; the caller discloses EXCLUSIONS_UNREADABLE.
+            from execution.model_trade_policy import UnverifiedMarkersUnreadable, read_unverified_closes
+
+            try:
+                unverified = read_unverified_closes(conn, key="paper")
+            except UnverifiedMarkersUnreadable:
+                for r in rows:
+                    r["unverified_markers_unreadable"] = True
+                unverified = {}
+            for r in rows:
+                if r.get("trade_id") in unverified:
+                    r["unverified_reason"] = unverified[r["trade_id"]]
+        return rows, True
 
 
 def _has_any_rows(engine: Any, sid: str) -> bool:
@@ -1055,7 +1071,8 @@ def _detail(sleeve_id: Any, db_url: Optional[str]) -> Dict[str, Any]:
             return out
         rows, has_table = _closed_rows(engine, sid)
         excluded = 0
-        exclusions_unreadable = False
+        exclusions_unreadable = sid == PIPELINE_ID and any(
+            r.get("unverified_markers_unreadable") for r in rows)
         if sid == PIPELINE_ID:
             try:
                 # Per position round trip (the freeze count's and Kelly's rule):
@@ -1082,7 +1099,7 @@ def _detail(sleeve_id: Any, db_url: Optional[str]) -> Dict[str, Any]:
         if not has_table:
             notes.append("no paper_closed_trades table in this ledger yet")
         if excluded:
-            notes.append(f"{excluded} operator-excluded close(s) left out (EXCLUDED_TRADES, per position round trip)")
+            notes.append(f"{excluded} operator-excluded close(s) left out (EXCLUDED_TRADES and unverified closes, per position round trip)")
         if len(rows) > TRADES_LIMIT:
             notes.append(f"newest {TRADES_LIMIT} of {len(rows)} closed trades listed; the curve uses all")
         out["reason"] = _join(*notes)

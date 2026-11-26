@@ -802,10 +802,12 @@ _ENTRY_OK_STATUSES = frozenset({"accepted", "filled", "partially_filled", "pendi
 def _model_paper_closed_count() -> int:
     """Closed ``main_pipeline`` paper trades that count as model evidence --
     the same rule Kelly uses (``execution.model_trade_policy``): the raw count
-    minus the operator's ``EXCLUDED_TRADES`` round trips (every close of a
-    position one of whose closes is excluded), with the partial closes of
-    one position counted once (as the freeze count does). Raises on a database error
-    so the caller fails closed."""
+    minus the operator's ``EXCLUDED_TRADES`` round trips and the unresolved
+    unverified closes (``paper_trade_exclusions``; every close of a position
+    one of whose closes is excluded), with the partial closes of one position
+    counted once (as the freeze count does). Raises on a database error,
+    including unreadable unverified-close markers, so the caller fails closed
+    (no probe that cycle)."""
     from data.paper_account_store import PaperAccountStore
 
     # The process-wide read-only engine (no private engine per cycle), released
@@ -822,7 +824,7 @@ def _model_paper_closed_count() -> int:
 
 def _model_paper_closed_count_from(store: Any) -> int:
     """:func:`_model_paper_closed_count` on an open read-only store."""
-    from execution.model_trade_policy import EXCLUDED_TRADES, filter_model_trades
+    from execution.model_trade_policy import EXCLUDED_TRADES, filter_model_trades, read_unverified_closes
 
     n = int(store.count_closed_trades(PIPELINE_STRATEGY_ID))
     if n <= 0:
@@ -850,7 +852,28 @@ def _model_paper_closed_count_from(store: Any) -> int:
             "SELECT symbol FROM paper_closed_trades WHERE strategy_id = :sid "
             "AND symbol LIKE '% %' AND symbol LIKE '%$%'"), {"sid": PIPELINE_STRATEGY_ID}).fetchall()
     n -= sum(1 for (sym,) in maybe_options if _is_option_symbol(sym))
-    symbols = sorted({sym for (_id, sym, _entry) in EXCLUDED_TRADES})
+    # Unresolved unverified closes (a late split the replay could not match):
+    # excluded like EXCLUDED_TRADES, per round trip. An unreadable marker
+    # table raises (UnverifiedMarkersUnreadable): the caller runs no probe.
+    with store.engine.connect() as conn:
+        unverified = read_unverified_closes(conn, key="paper")
+    unverified_syms: set = set()
+    if unverified:
+        ids = sorted(unverified)
+        with store.engine.connect() as conn:
+            for i in range(0, len(ids), 500):
+                unverified_syms |= {
+                    sym for (sym,) in conn.execute(text(
+                        "SELECT DISTINCT symbol FROM paper_closed_trades WHERE strategy_id = :sid "
+                        "AND trade_id IN :ids").bindparams(bindparam("ids", expanding=True)),
+                        {"sid": PIPELINE_STRATEGY_ID, "ids": ids[i:i + 500]})}
+
+    def _with_unverified(frame: "pd.DataFrame") -> "pd.DataFrame":
+        if unverified and not frame.empty:
+            frame["unverified_reason"] = [unverified.get(int(t)) for t in frame["trade_id"]]
+        return frame
+
+    symbols = sorted({sym for (_id, sym, _entry) in EXCLUDED_TRADES} | unverified_syms)
     if symbols:
         # side + partial_close: an exclusion covers the whole round trip of a
         # merged position (execution/model_trade_policy.py::filter_model_trades).
@@ -869,6 +892,7 @@ def _model_paper_closed_count_from(store: Any) -> int:
             frame["partial_close"] = [
                 None if pd.isna(v) else bool(v) for v in frame["partial_close"]
             ]
+        frame = _with_unverified(frame)
         n -= len(frame) - len(filter_model_trades(frame, strategy_col="strategy_id", ledger="paper"))
     if has_partial:
         # One position round trip counts once (the freeze count's rule,
@@ -884,7 +908,7 @@ def _model_paper_closed_count_from(store: Any) -> int:
         with store.engine.connect() as conn:
             frame = pd.read_sql_query(query, conn, params={"sid": PIPELINE_STRATEGY_ID, "yes": True})
         if not frame.empty:
-            kept = filter_model_trades(frame, strategy_col="strategy_id", ledger="paper")
+            kept = filter_model_trades(_with_unverified(frame), strategy_col="strategy_id", ledger="paper")
             rows = kept.to_dict("records")
             for r in rows:
                 r["partial_close"] = None if pd.isna(r.get("partial_close")) else bool(r["partial_close"])
