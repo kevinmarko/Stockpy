@@ -33,6 +33,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, Optional
 
+import numpy as np
 import pandas as pd
 
 logger = logging.getLogger(__name__)
@@ -149,6 +150,11 @@ def filter_model_trades(
       age is not evidence about the current model).
     * ``ledger``: ``"transactions"`` matches :data:`EXCLUDED_TRADES` on
       ``(symbol, entry_ts)``; ``"paper"`` also requires the paper ``trade_id``.
+      Either way an exclusion covers the whole position round trip: when the
+      excluded row's position merges (:func:`merge_round_trips`), every row
+      sharing its ``(strategy, symbol, side, entry_ts)`` is dropped too (a
+      partial close and the final close of one position are one trade, kept
+      or excluded together).
     * ``extra_strategies``: ids allowed for this call only (tests).
 
     Returns an empty frame (same columns when known) on a missing column or
@@ -180,11 +186,48 @@ def filter_model_trades(
                 ) is not None
                 for r in df[["symbol", "entry_ts"] + (["trade_id"] if match_id else [])].to_dict("records")
             ]
-            keep &= ~pd.Series(excl, index=df.index, dtype=bool)
+            excl_s = pd.Series(excl, index=df.index, dtype=bool)
+            if excl_s.any():
+                excl_s = _spread_to_round_trips(df, excl_s, strategy_col)
+            keep &= ~excl_s
         return df[keep]
     except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6: degrade to "no evidence"
         logger.warning("filter_model_trades: unusable frame (%s); treating as no trades", exc)
         return df.iloc[0:0]
+
+
+def _spread_to_round_trips(df: pd.DataFrame, excl: pd.Series, strategy_col: str) -> pd.Series:
+    """``excl`` widened to whole position round trips: when one close of a
+    position (same strategy, symbol, side, entry_ts -- :func:`_round_trip_key`)
+    is operator-excluded, every close of that position is. Exclusion is a
+    property of the round trip, never of one fill, so no reader keeps a
+    partial close's P&L as if it were the round trip (CONSTRAINT #4) while
+    another drops it (the paper ledger matches ``EXCLUDED_TRADES`` per
+    ``trade_id``, the transactions ledger per ``(symbol, entry_ts)``). Only
+    a position :func:`merge_round_trips` merges is one round trip (more than
+    one row, at least one tagged partial): untagged legacy rows sharing a key
+    and a row with no parseable ``entry_ts`` keep their own flag."""
+    cols = [c for c in (strategy_col, "symbol", "side", "entry_ts", "partial_close", "notes")
+            if c in df.columns]
+    records = df[cols].to_dict("records")
+    keys = [_round_trip_key(r, strategy_col) for r in records]
+    # Only a position merge_round_trips merges (>1 row, one tagged partial)
+    # is one round trip; untagged rows sharing a key stay separate trades.
+    sizes: Dict[tuple, int] = {}
+    tagged: set = set()
+    for k, r in zip(keys, records):
+        if k is not None:
+            sizes[k] = sizes.get(k, 0) + 1
+            if is_partial_close(r):
+                tagged.add(k)
+    hit = {k for k, e in zip(keys, excl.tolist())
+           if e and k is not None and k in tagged and sizes[k] > 1}
+    if not hit:
+        return excl
+    return pd.Series(
+        [bool(e) or (k is not None and k in hit) for k, e in zip(keys, excl.tolist())],
+        index=df.index, dtype=bool,
+    )
 
 
 def _finite_float(value: Any) -> Optional[float]:
@@ -206,6 +249,8 @@ def is_partial_close(row: Dict[str, Any]) -> bool:
     bridged ``trades`` row's notes start with :data:`PARTIAL_CLOSE_NOTE`.
     Rows written before the tag existed are False -- never inferred."""
     flag = row.get("partial_close")
+    if isinstance(flag, np.generic):  # a pandas/SQL read hands back numpy scalars
+        flag = flag.item()
     if flag is True or (isinstance(flag, (int, float)) and not isinstance(flag, bool) and flag == 1):
         return True
     notes = row.get("notes")

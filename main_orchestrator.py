@@ -802,7 +802,8 @@ _ENTRY_OK_STATUSES = frozenset({"accepted", "filled", "partially_filled", "pendi
 def _model_paper_closed_count() -> int:
     """Closed ``main_pipeline`` paper trades that count as model evidence --
     the same rule Kelly uses (``execution.model_trade_policy``): the raw count
-    minus the operator's ``EXCLUDED_TRADES`` rows, with the partial closes of
+    minus the operator's ``EXCLUDED_TRADES`` round trips (every close of a
+    position one of whose closes is excluded), with the partial closes of
     one position counted once (as the freeze count does). Raises on a database error
     so the caller fails closed."""
     from data.paper_account_store import PaperAccountStore
@@ -818,21 +819,28 @@ def _model_paper_closed_count() -> int:
     try:
         insp = _sa_inspect(store.engine)
         has_table = insp.has_table("paper_closed_trades")
-        has_partial = has_table and "partial_close" in {
-            c["name"] for c in insp.get_columns("paper_closed_trades")
-        }
+        pct_cols = {c["name"] for c in insp.get_columns("paper_closed_trades")} if has_table else set()
+        has_partial = "partial_close" in pct_cols
     except Exception:  # noqa: BLE001 -- same read-only semantics as count_closed_trades
         has_table = has_partial = False
+        pct_cols = set()
     if not has_table:
         return n
     symbols = sorted({sym for (_id, sym, _entry) in EXCLUDED_TRADES})
     if symbols:
+        # side + partial_close: an exclusion covers the whole round trip of a
+        # merged position (execution/model_trade_policy.py::filter_model_trades).
         query = text(
-            "SELECT trade_id, symbol, strategy_id, entry_ts FROM paper_closed_trades "
-            "WHERE strategy_id = :sid AND symbol IN :syms"
+            "SELECT trade_id, symbol, strategy_id, entry_ts"
+            + "".join(f", {c}" for c in ("side", "partial_close") if c in pct_cols)
+            + " FROM paper_closed_trades WHERE strategy_id = :sid AND symbol IN :syms"
         ).bindparams(bindparam("syms", expanding=True))
         with store.engine.connect() as conn:
             frame = pd.read_sql_query(query, conn, params={"sid": PIPELINE_STRATEGY_ID, "syms": symbols})
+        if "partial_close" in frame.columns:
+            frame["partial_close"] = [
+                None if pd.isna(v) else bool(v) for v in frame["partial_close"]
+            ]
         n -= len(frame) - len(filter_model_trades(frame, strategy_col="strategy_id", ledger="paper"))
     if has_partial:
         # One position round trip counts once (the freeze count's rule,
