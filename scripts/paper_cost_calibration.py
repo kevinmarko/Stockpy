@@ -148,20 +148,34 @@ def fetch_bars_fmp(fills: Sequence[Any], interval: str) -> Dict[str, pd.DataFram
     One request per symbol per ET date (FMP caps the rows per intraday call).
     A failed fetch leaves that day without bars, so its fills are listed as
     unmeasured with the reason; nothing is retried or invented.
+
+    A symbol-day holding any fill outside the regular session (pre-market,
+    after-hours, overnight) is requested with ``extended=true`` so FMP returns
+    the extended-hours bars those fills are priced against; a regular-only day
+    is requested exactly as before. A day FMP still has no extended bars for
+    leaves its fills unmeasured with the usual reason.
     """
     from data import fmp_client
 
     days: Dict[str, set] = {}
+    ext_days: Dict[str, set] = {}
     for f in fills:
         d = pcc._as_utc(f.timestamp).astimezone(_ET).date()
-        days.setdefault(str(f.symbol).upper(), set()).add(d)
+        sym = str(f.symbol).upper()
+        days.setdefault(sym, set()).add(d)
+        if pcc.classify_session(f.timestamp) != "regular":
+            ext_days.setdefault(sym, set()).add(d)
     out: Dict[str, pd.DataFrame] = {}
     for sym, ds in sorted(days.items()):
         frames = []
         for d in sorted(ds):
             try:
+                kwargs: Dict[str, Any] = {}
+                if d in ext_days.get(sym, ()):
+                    kwargs["extended"] = True
                 payload = fmp_client.intraday(
-                    sym, interval=interval, from_date=d.isoformat(), to_date=d.isoformat()
+                    sym, interval=interval, from_date=d.isoformat(), to_date=d.isoformat(),
+                    **kwargs,
                 )
                 df = _bars_frame(payload if isinstance(payload, list) else [])
                 if df is not None and len(df):
