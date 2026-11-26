@@ -4,5 +4,5 @@
 - [x] Fixes
 - [x] Fixture sha256 == main
 - [x] Docs (known issue + README row, multifactor.md)
-- [ ] Targeted tests + local_ci quick
-- [ ] Walkthrough, draft PR, report
+- [x] Targeted tests (932 passed) + local_ci quick (PASS on 8f7c82b5)
+- [x] Walkthrough, draft PR #1485, report (send_message refused: trusted device)
