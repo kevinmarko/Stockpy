@@ -28,6 +28,9 @@ from signals.base import SignalModule, SignalContext, SignalOutput
 from signals.registry import global_registry
 
 UNAVAILABLE_EXPLANATION = "0pts: Graham value unavailable (EPS or book value not reported)"
+# A positive Graham number with no current price to compare it to: the 0.0 is
+# an exclusion, not a measured valuation (read by is_missing_input).
+PRICE_UNAVAILABLE_EXPLANATION = "0pts: Graham value not compared (current price not reported)"
 
 
 from numeric_utils import finite_or_nan as _graham_or_nan  # shared finite-number helper (one implementation; 2026-11-19)
@@ -38,9 +41,12 @@ class GrahamValueSignal(SignalModule):
     required_features = ["current_price"]
 
     def is_missing_input(self, ticker: str, output: SignalOutput) -> bool:
-        """The not-reported branch (``SignalModule.is_missing_input``): its
-        0.0 is an exclusion, not a measured Graham value."""
-        return str(getattr(output, "explanation", "")) == UNAVAILABLE_EXPLANATION
+        """The not-reported branches (``SignalModule.is_missing_input``): no
+        Graham number, or no current price to compare a positive one to. The
+        0.0 is an exclusion, not a measured valuation."""
+        return str(getattr(output, "explanation", "")) in (
+            UNAVAILABLE_EXPLANATION, PRICE_UNAVAILABLE_EXPLANATION,
+        )
 
     def compute_vectorized(self, df: pd.DataFrame, context: SignalContext) -> pd.DataFrame:
         current_price = df["current_price"]
@@ -74,6 +80,9 @@ class GrahamValueSignal(SignalModule):
 
         # Not reported: excluded (score 0), disclosed.
         exps[~measured] = UNAVAILABLE_EXPLANATION
+        # A positive Graham number but no price: neither comparison fired
+        # (NaN compares False), so score 0 -- disclosed, not silent.
+        exps[valid_graham & current_price.isna()] = PRICE_UNAVAILABLE_EXPLANATION
         
         return pd.DataFrame({
             "score": score,
@@ -94,7 +103,7 @@ class GrahamValueSignal(SignalModule):
             exps.append(UNAVAILABLE_EXPLANATION)
         elif graham_val > 0:
             if pd.isna(current_price):
-                pass
+                exps.append(PRICE_UNAVAILABLE_EXPLANATION)
             elif graham_val > current_price:
                 exps.append(f"+15pts: Undervalued vs Graham (${graham_val:.2f})")
                 exps.append("DETAIL: Value Anchor Met")

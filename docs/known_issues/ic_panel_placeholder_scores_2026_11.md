@@ -99,14 +99,20 @@ line (a module constant) on both scoring paths, emitted only when **no** input w
 - `sortino_drawdown`'s vectorized path read an **absent** column as `0.0` (a fabricated value,
   CONSTRAINT #4). It now reads NaN. Score-identical, because 0.0 fails both of its thresholds,
   the same argument `edge_garch` used in 2026-11.
-- Still not marked: `graham_value` and `forecast_alignment` when the current price is NaN. A NaN
-  price almost always also trips the aggregator's core-coverage floor, so those rows are rare.
+- `graham_value` (positive Graham number, no price) and `forecast_alignment` (no usable price, NaN or
+  0) are marked too, the same way: `PRICE_UNAVAILABLE_EXPLANATION` / `NO_USABLE_PRICE_EXPLANATION`.
+  `forecast_alignment`'s vectorized path also read absent price columns as a fabricated 0.0; now NaN
+  (score-identical). A scores-only fingerprint over NaN-price, zero-price and absent-column frames was
+  `c4e0068c…` before and after.
+- Every module whose missing input used to score a silent 0.0 is now marked.
 
 ## Tests
 
 `tests/test_ic_panel_placeholder_scores.py`. First PR: 15 tests, all 15 failed on untouched `main`
 and passed with the fix. Follow-up: 16 more (31 in all); on the follow-up's base `main` the 13 that
 check a points-module placeholder fail and the 3 "partial input is kept" guards pass (the default
-hook keeps every row); with the follow-up all 31 pass. For each module, the test checks that the placeholder is flagged and that a real 0.0 is
+hook keeps every row); with the follow-up all 31 pass. Price follow-up: 5 more (36 in all); on the
+previous commit the 4 price-placeholder tests fail and the guard for Graham's existing branches passes;
+with the change all 36 pass. For each module, the test checks that the placeholder is flagged and that a real 0.0 is
 not. It also checks that the panel write keeps a real median-rank 0.0 and drops the placeholders,
 that a raising hook drops only its row, and the bit-identity property above.

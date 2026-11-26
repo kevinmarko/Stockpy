@@ -16,6 +16,7 @@ rule only.
 
 import math
 
+import numpy as np
 import pandas as pd
 from signals.base import SignalModule, SignalContext, SignalOutput
 from signals.registry import global_registry
@@ -36,6 +37,9 @@ def _is_true_flag(value) -> bool:
 
 # compute()'s missing/fallback-forecast reason (read by is_missing_input).
 NO_USABLE_FORECAST_EXPLANATION = "0pts: No usable forecast (missing or fallback); neutral"
+# No usable current price (missing, or not > 0) to compare the forecast to:
+# the 0.0 is an exclusion, not a measured alignment (read by is_missing_input).
+NO_USABLE_PRICE_EXPLANATION = "0pts: Forecast not compared (current price not reported)"
 
 
 class ForecastAlignmentSignal(SignalModule):
@@ -44,12 +48,18 @@ class ForecastAlignmentSignal(SignalModule):
 
     def is_missing_input(self, ticker: str, output: SignalOutput) -> bool:
         """The no-usable-forecast branch (``SignalModule.is_missing_input``):
-        a missing or fallback forecast is a 0.0 placeholder, not a score."""
-        return str(getattr(output, "explanation", "")) == NO_USABLE_FORECAST_EXPLANATION
+        a missing or fallback forecast, or no usable current price, is a 0.0
+        placeholder, not a score."""
+        return str(getattr(output, "explanation", "")) in (
+            NO_USABLE_FORECAST_EXPLANATION, NO_USABLE_PRICE_EXPLANATION,
+        )
 
     def compute_vectorized(self, df: pd.DataFrame, context: SignalContext) -> pd.DataFrame:
-        current_price = df.get("current_price", pd.Series(0.0, index=df.index))
-        forecast_price = df.get("forecast_price", pd.Series(0.0, index=df.index))
+        # An absent column is "not reported" (NaN), never a fabricated 0.0
+        # (CONSTRAINT #4). Score-identical to the old 0.0 default: 0.0 fails
+        # "> 0" exactly as NaN fails notna(), so the row is excluded either way.
+        current_price = df.get("current_price", pd.Series(np.nan, index=df.index, dtype=float))
+        forecast_price = df.get("forecast_price", pd.Series(np.nan, index=df.index, dtype=float))
         if "forecast_is_fallback" in df:
             is_fallback = df["forecast_is_fallback"].map(_is_true_flag).astype(bool)
         else:
@@ -83,8 +93,10 @@ class ForecastAlignmentSignal(SignalModule):
         score[down] = -10.0
         exps[down] = "-10pts: Forecast suggests structural price erosion"
 
-        neutral = ~valid & current_price.notna() & (current_price > 0)
+        price_ok = current_price.notna() & (current_price > 0)
+        neutral = ~valid & price_ok
         exps[neutral] = NO_USABLE_FORECAST_EXPLANATION
+        exps[~price_ok] = NO_USABLE_PRICE_EXPLANATION
 
         score /= 10.0
 
@@ -103,7 +115,7 @@ class ForecastAlignmentSignal(SignalModule):
         exps = []
 
         if pd.isna(current_price) or current_price == 0:
-            pass
+            exps.append(NO_USABLE_PRICE_EXPLANATION)
         elif pd.isna(forecast_price) or forecast_price <= 0 or is_fallback:
             # F2: missing or fallback forecast -> neutral, not bearish.
             exps.append(NO_USABLE_FORECAST_EXPLANATION)

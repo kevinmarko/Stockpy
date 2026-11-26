@@ -33,3 +33,14 @@ hook can only read the output, so there was nothing to match.
 An affected ticker's score log gains one `0pts: … not reported` line per module. Scores, actions and
 Score_Components don't move. From the next daemon restart, the panel and the module sleeves stop
 recording these placeholders.
+
+## Second commit: graham_value / forecast_alignment with no usable price
+Also asked for by the operator. `graham_value` with a positive Graham number but a NaN price, and
+`forecast_alignment` with a NaN or 0 price, scored a silent 0.0. They now disclose it
+(`PRICE_UNAVAILABLE_EXPLANATION`, `NO_USABLE_PRICE_EXPLANATION`) on both paths, and `is_missing_input`
+matches either line. `forecast_alignment`'s vectorized path read absent price columns as 0.0; now NaN.
+- Scores-only fingerprint over NaN-price, zero-price and absent-column frames: `c4e0068c…` before and after.
+- 5 new tests (36 in the file). On the previous commit, the 4 price-placeholder tests fail and the guard
+  for Graham's existing branches passes; with the change all 36 pass.
+- Not changed: the existing divergence on a **negative** price (the vectorized path excludes it, the scalar
+  path compares it), and graham's `$50.0` vs `$50.00` text formatting between paths.
