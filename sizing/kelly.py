@@ -561,7 +561,7 @@ def aggregate_kelly_lower_bound(
     """
     nan = float("nan")
     try:
-        from execution.model_trade_policy import filter_model_trades
+        from execution.model_trade_policy import filter_model_trades, group_round_trips_df
 
         since = _kelly_sample_since()
 
@@ -575,9 +575,16 @@ def aggregate_kelly_lower_bound(
             )
             return nan, 0, 0, "aggregate_kelly_insufficient(n=0,n_all=0)"
 
-        model_all = filter_model_trades(closed_df, strategy_col="strategy")
+        # One position round trip is ONE Kelly sample: the partial closes a
+        # participation-capped exit spreads over several cycles (one bridged
+        # row each, same entry_ts) are merged, qty-weighted, after the model
+        # filter (execution/model_trade_policy.py::group_round_trips_df). A
+        # ledger of single-row closes comes back unchanged.
+        model_all = group_round_trips_df(filter_model_trades(closed_df, strategy_col="strategy"))
         n_model_all = len(_recent_clean_returns(model_all, len(model_all))) if not model_all.empty else 0
-        sample = filter_model_trades(closed_df, strategy_col="strategy", since=since)
+        sample = group_round_trips_df(
+            filter_model_trades(closed_df, strategy_col="strategy", since=since)
+        )
         returns = (
             _recent_clean_returns(sample, lookback_trades) if not sample.empty
             else pd.Series(dtype=float)

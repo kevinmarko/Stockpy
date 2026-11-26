@@ -1294,6 +1294,30 @@ class PaperAccountStore:
             )
         return float(total or 0.0)
 
+    def reduced_qty_between(self, symbol: str, start_utc: datetime, end_utc: datetime) -> float:
+        """Total shares of POSITION-REDUCING fills (every strategy, both
+        sides) in ``symbol`` with ``start_utc <= exit_ts < end_utc`` (naive
+        UTC): the sum of ``paper_closed_trades.qty``, since every reducing
+        fill writes exactly one closed-trade row for the qty it reduced (the
+        part of a flip-through-zero order that opens the new position is not
+        in it). The paper participation cap gives exits their own budget off
+        this, so the day's entries can never use up the room a stop-loss
+        needs. Database only; raises on a database error. A read-only store
+        with no table yet means 0."""
+        if self._readonly and not inspect(self.engine).has_table("paper_closed_trades"):
+            return 0.0
+        with session_scope(self.Session) as session:
+            total = (
+                session.query(func.coalesce(func.sum(PaperClosedTrade.qty), 0.0))
+                .filter(
+                    PaperClosedTrade.symbol == str(symbol).upper(),
+                    PaperClosedTrade.exit_ts >= start_utc,
+                    PaperClosedTrade.exit_ts < end_utc,
+                )
+                .scalar()
+            )
+        return float(total or 0.0)
+
     def strategies_with_partial_orders_between(
         self, strategy_ids: Iterable[str], start_utc: datetime, end_utc: datetime
     ) -> set:
