@@ -63,6 +63,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import logging
 import math
 import sys
 from dataclasses import replace
@@ -913,7 +914,10 @@ def fmp_bundle(start: str, end: Optional[str]) -> Dict[str, Any]:
 
     end = end or pd.Timestamp.today().strftime("%Y-%m-%d")
     closes = rv._download_closes(rv._spy_plus_capped_universe(), start, end)
-    bundle = rv._compute_paper_rules_family(closes, cache=True)
+    # lag_sensitivity=False: the FRED-lag check is two more full HMM ensemble
+    # walk-forwards whose result this tool never reads (it uses market, regimes
+    # and sim_kwargs only). Variants and regimes are identical either way.
+    bundle = rv._compute_paper_rules_family(closes, cache=True, lag_sensitivity=False)
     if bundle is None:
         raise RuntimeError("the window is too short for the score panel (needs > 504 rows)")
     for k in ("market", "regimes", "sim_kwargs"):
@@ -1068,6 +1072,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     if args.source == "fmp":
+        # Progress: the PIT HMM ensemble logs one line per member at INFO (each is a
+        # minutes-long walk-forward). basicConfig is a no-op if logging is already set up.
+        logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+        logging.getLogger("validation.pit_hmm_regime").setLevel(logging.INFO)
         try:
             from scripts._bootstrap import bootstrap
             bootstrap()

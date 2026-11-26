@@ -3239,13 +3239,21 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
-def _compute_paper_rules_family(closes: pd.DataFrame, *, cache: bool = True) -> Optional[Dict[str, Any]]:
+def _compute_paper_rules_family(
+    closes: pd.DataFrame, *, cache: bool = True, lag_sensitivity: bool = True,
+) -> Optional[Dict[str, Any]]:
     """Replay all ten variants on one panel. Returns None when the window
     is too short for the score panel. When no grid cell passes the calibration
     test, V1/V2/V3 use the flag's shipped defaults and ``calibration_test``
     records the failure (never a hand-picked cell). A variant that raises gets
     an entry in ``errors``. ``cache=False`` keeps the PIT HMM
-    series out of the on-disk cache (a synthetic-data replay must pass it)."""
+    series out of the on-disk cache (a synthetic-data replay must pass it).
+    ``lag_sensitivity=False`` skips the FRED-lag sensitivity (two more full PIT
+    HMM ensemble walk-forwards that feed only
+    ``family_diagnostics.macro_lag_sensitivity``); the variants, regimes and
+    selection are unchanged. Only the read-only F4 tail-attribution tool
+    (``validation/paper_rules_tail_attribution.py::fmp_bundle``) passes it; the
+    harness path keeps the default."""
     from dataclasses import replace as _dc_replace
 
     from settings import settings
@@ -3356,7 +3364,9 @@ def _compute_paper_rules_family(closes: pd.DataFrame, *, cache: bool = True) -> 
     # sessions (the raw HMM needs no calibrated cells, so these PIT series are
     # cheap: fit + predict_proba only).
     sensitivity: Dict[str, Any] = {"base_lag_sessions": config.macro_lag_sessions}
-    for lag in (0, 2):
+    if not lag_sensitivity:
+        sensitivity["skipped"] = "not run: lag_sensitivity=False (the caller does not read it)"
+    for lag in ((0, 2) if lag_sensitivity else ()):
         if lag == config.macro_lag_sessions:
             continue
         row: Dict[str, Any] = {}
