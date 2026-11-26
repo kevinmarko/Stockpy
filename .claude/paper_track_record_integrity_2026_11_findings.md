@@ -79,3 +79,13 @@ per-strategy sample drops from 7 to 5.
 2. **Freeze count and option contracts.** `feature_freeze_status.pipeline_owned` does not drop
    option-contract symbols, though Kelly's policy does. main_pipeline trades no options today, so
    nothing differs; it only matters if the pipeline ever books an option under `main_pipeline`.
+
+## Follow-up (2026-11-26, branch `track-record-followups`), re-checked against main b2406cd
+
+1. **Partial-close counting: resolved on main.** #1481 and #1483 count one position round trip
+   once (`model_trade_policy.merge_round_trips`, `partial_close` tag), with exclusion per round trip.
+   Nothing left to do.
+2. **Option contracts: fixed (latent).** The freeze count and `_model_paper_closed_count` now drop
+   option symbols, as Kelly does. See `docs/known_issues/track_record_count_kept_option_contracts_2026_11.md`
+   and `test_main_pipeline_option_contract_counts_nowhere` (fails before: 6 vs 5).
+3. **`tests/test_forecast_backfill.py`'s 6 failures: resolved on main.** 55 passed on b2406cd.

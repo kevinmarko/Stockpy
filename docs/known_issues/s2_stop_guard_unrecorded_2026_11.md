@@ -42,11 +42,19 @@ verdict. Counting them as stop hits would measure a rule with no guard, which is
 question, so no operator item was needed. Detail: `docs/experiments/s2_atr_stop.md`, "Guard-blocked
 stops".
 
-## Not changed
+## Follow-ups (both done)
 
-`validation/paper_rules_replay.py` (the V3X replay) applies the same guard in its own loop and does not
-record blocked stops. It is a backtest, not the S2 evidence source, so it is out of scope here. The
-webapp's Rule Tests screen does not show the new key yet (it is in the API response).
+- **Rule Tests screen** (#1452): the S2 per-arm table shows `guard_blocked_per_arm`.
+- **Replay** (branch `rule-study-guard-followups`): `validation/paper_rules_replay.py` applies the same
+  guard in its own loop. It already counted every skip (`stop_skipped_price_ratio`, both bands, whether
+  or not the stop would have fired). It now also counts the subset that matters, the same way the
+  shadow ledger does: `stop_guard_blocked_days` (position-days where the low side blocked a stop the
+  variant's multiple would have fired, same ATR choice as the replay's stop; no ATR is not counted) and
+  `stop_guard_blocked_positions` (distinct positions). Each trade and open-at-end row carries
+  `guard_blocked_days` (0 = never) and `guard_min_price_ratio` (None = never). The position is still
+  held, so the simulation is unchanged: on 120 random-market runs (12 markets x 10 variants) the
+  returns, trade P&L and every pre-existing counter equal `origin/main`'s exactly. The V3X tail
+  attribution's rule-sensitivity rows carry `stop_guard_blocked_positions` (`validation/paper_rules_tail_attribution.py`).
 
 ## Tests
 

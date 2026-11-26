@@ -267,8 +267,8 @@ priority now is **improving what the platform already has**, not adding new thin
   focus; say so and ask before building. If it's unclear whether something is an enhancement or a
   new capability, ask.
 - **The paper track record still counts.** `python scripts/feature_freeze_status.py` (`--json`)
-  still reports closed `main_pipeline` paper trades (target 50; manual, hedge, untagged and
-  operator-excluded trades in `EXCLUDED_TRADES` never count). Sleeves, shadow legs and rule arms
+  still reports closed `main_pipeline` paper trades (target 50; manual, hedge, untagged,
+  option-contract and operator-excluded trades in `EXCLUDED_TRADES` never count). Sleeves, shadow legs and rule arms
   must keep staying out of that count and out of Kelly.
 
 ## Frontend strategy: web app only

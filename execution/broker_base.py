@@ -159,6 +159,11 @@ class AccountSnapshot:
     cash: float
     buying_power: float
     currency: str = "USD"
+    # True when ``equity`` includes at least one position valued at cost
+    # basis because no real live mark was available (the account-level twin
+    # of PositionSnapshot.mark_is_estimated). Set by the paper store; every
+    # other source leaves the default False.
+    mark_is_estimated: bool = False
 
 
 @dataclass
