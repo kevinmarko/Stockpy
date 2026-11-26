@@ -98,6 +98,7 @@ Finnhub is no longer a fundamentals source. The DTO normalises any residual stri
 | Fundamentals stale (> 1 day, per `FUNDAMENTALS_REFRESH_DAYS`) | `HistoricalStore` returns cached values. Signal may lag 1 quarter on earnings releases. |
 | Highly negative EPS (severe loss) | −5 pts regardless of book value — consistent with Graham's requirement for positive earnings. |
 | Graham Number applies poorly to banks / financials | Book value is meaningful for banks but EPS can be distorted by loan-loss provisions. The `macro_regime` sector veto partially mitigates this during adverse credit conditions. |
+| Current price not reported, positive Graham number (2026-11-25) | No comparison is possible: 0 pts as before, now disclosed as `PRICE_UNAVAILABLE_EXPLANATION` ("0pts: Graham value not compared (current price not reported)") on both scoring paths. `is_missing_input` reads it (and `UNAVAILABLE_EXPLANATION`) so the 0.0 never enters the IC panel or the module sleeves ([`ic_panel_placeholder_scores_2026_11.md`](../known_issues/ic_panel_placeholder_scores_2026_11.md)). |
 
 ---
 

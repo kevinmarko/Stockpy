@@ -211,6 +211,7 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
         "data.market_data:_fmp_bars_adjustment_warned", "data.rag_index:_faiss_threads_capped",
         "data.robinhood_login:_warned_no_xlock", "data.sentiment_sources:_UNKNOWN_SOURCES_WARNED",
         "forecasting_engine:_LATE_TF_WARNING_LOGGED", "signals.aggregator:_signal_weight_config_validated",
+        "signals.aggregator:_gate_failure_logged",  # log-once per module per cycle (macro identity)
         "signals.lgbm_ranker:_NON_DEPLOYABLE_LOGGED", "sizing.kelly:_CYCLE_WARNED",
     ),
     _PURE_MEMO: (
