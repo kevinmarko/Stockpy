@@ -112,14 +112,6 @@ def build_report(
                          db_path=db_path, models=models, honest=honest)
 
 
-def _honest_for_horizon(tracker: Any, h: int, window: int, matched: Dict[str, Any],
-                        min_price: float) -> Dict[str, Any]:
-    """``{"dedup", "honest"}`` for one horizon (``forecasting.forecast_skill_report``)."""
-    from forecasting.forecast_skill_report import honest_for_horizon
-
-    return honest_for_horizon(tracker, h, window, matched, min_price)
-
-
 def build_gate_report(
     horizons: Sequence[int],
     window_days: Optional[int] = None,

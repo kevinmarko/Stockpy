@@ -464,8 +464,7 @@ class TestEndToEnd:
 
 class TestHonestForHorizonPatchTarget:
     """``build_report`` lives in ``forecasting.forecast_skill_report`` and calls that
-    module's own ``honest_for_horizon``: patching the script's ``_honest_for_horizon``
-    wrapper is silently bypassed. A test must patch the library function."""
+    module's own ``honest_for_horizon``: a test must patch the library function."""
 
     def _db(self, tmp_path):
         db = str(tmp_path / "patch.db")
@@ -487,11 +486,3 @@ class TestHonestForHorizonPatchTarget:
         assert seen == [10, 30]
         assert all(h["honest"] == {"reason": "patched"} and h["dedup"]["rows_read"] == 7
                    for h in report["horizons"])
-
-    def test_patching_the_script_copy_is_bypassed(self, tmp_path, monkeypatch):
-        from scripts import forecast_skill_report as fsr
-
-        monkeypatch.setattr(fsr, "_honest_for_horizon",
-                            lambda *a, **k: pytest.fail("the script wrapper is not on the build_report path"))
-        report = fsr.build_report([10], window_days=365, db_path=self._db(tmp_path))
-        assert report["horizons"][0]["honest"]["reason"] != "patched"
