@@ -1780,6 +1780,87 @@ button:focus-visible {
   }
 }
 
+/* ---- FE-1: Today cycle story — native <progress> bars, cycle strip, change feed ----
+   Progress bars are native <progress max value> elements with an accessible label. Custom
+   styling needs `appearance: none` plus the track on the element itself; the fill is styled
+   with the -webkit- and -moz- pseudo-elements, each in its OWN rule (a browser drops a whole
+   rule when it does not recognise one selector in it, so grouping them would style neither).
+   An unknown value renders no <progress> at all (the UI shows "—"), never an indeterminate bar. */
+.fe-progress {
+  appearance: none;
+  -webkit-appearance: none;
+  display: block;
+  width: 100%;
+  height: 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  overflow: hidden;
+  accent-color: var(--accent);
+}
+
+.fe-progress::-webkit-progress-bar {
+  background: var(--surface-2);
+}
+
+.fe-progress::-webkit-progress-value {
+  background: var(--accent);
+  border-radius: 999px;
+}
+
+.fe-progress::-moz-progress-bar {
+  background: var(--accent);
+  border-radius: 999px;
+}
+
+.fe-progress--done::-webkit-progress-value {
+  background: var(--growth);
+}
+
+.fe-progress--done::-moz-progress-bar {
+  background: var(--growth);
+}
+
+.cycle-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: var(--s-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cycle-tile {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: var(--s-2);
+  background: var(--surface-2);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.change-feed-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 360px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.today-story-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--s-4);
+  align-items: start;
+}
+
+@media (min-width: 900px) {
+  .today-story-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 /* ---- Split layouts (rail + content, or two equal columns) ----
    These were inline styles (`display: flex` with a fixed 250px sidebar, or
    `gridTemplateColumns: "1fr 1fr"`), and an inline style cannot carry a media

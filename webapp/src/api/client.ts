@@ -154,6 +154,8 @@ import type { EntryDecisionsResponse, RuleStudiesResponse, RuleStudyDetailRespon
   DigestPayload,
 } from "./types";
 
+// FE-1: Today cycle story types (see the block headed "FE-1" in liveApi).
+import type { LastCycle, CorporateActionsResponse, TodayChanges } from "./types";
 import { getEffectiveToken } from "../auth/apiToken";
 import { config } from "../config/env";
 
@@ -1306,6 +1308,14 @@ const liveApi = {
     http<ExperimentDetail>(`/strategy/experiments/detail?sleeve_id=${encodeURIComponent(sleeveId)}`),
   getDiagnosticsIndex: () => http<DiagnosticsIndex>("/diagnostics"),
   getDiagnostic: (id: string) => http<DiagnosticCard>(`/diagnostics/${encodeURIComponent(id)}`),
+  // ── FE-1: Today cycle story ──────────────────────────────────────────────
+  getLastCycle: () => http<LastCycle>("/pipeline/last-cycle"),
+  getCorporateActions: (limit = 100) =>
+    http<CorporateActionsResponse>(`/pilots/paper-broker/corporate-actions?limit=${limit}`),
+  getTodayChanges: (since?: string, limit = 50) =>
+    http<TodayChanges>(
+      `/today/changes?limit=${limit}${since ? `&since=${encodeURIComponent(since)}` : ""}`
+    ),
 };
 
 // mock.ts (~420 kB of offline fixtures) is fetched only in mock mode, on the

@@ -3,6 +3,7 @@ import { Link, useLocation, useSearchParams } from "react-router";
 import { api } from "../api/client";
 import { useApi } from "../hooks/useApi";
 import { useMutation } from "../hooks/useMutation";
+import { CorporateActionsPanel } from "../components/CorporateActionsPanel";
 import { TabGuide } from "../components/TabGuide";
 import { Modal } from "../components/Modal";
 import { RetrospectiveDetailModal } from "../components/RetrospectiveDetailModal";
@@ -37,7 +38,7 @@ function CoreSectionError({ label, error }: { label: string; error: string }) {
   );
 }
 
-type PaperView = "portfolio" | "trade" | "orders" | "closed" | "controls" | "lab";
+type PaperView = "portfolio" | "trade" | "orders" | "closed" | "controls" | "lab" | "corporate-actions";
 const PAPER_VIEWS: { id: PaperView; label: string }[] = [
   { id: "portfolio", label: "Portfolio" },
   { id: "trade", label: "Trade" },
@@ -46,6 +47,8 @@ const PAPER_VIEWS: { id: PaperView; label: string }[] = [
   { id: "controls", label: "Trade quality controls" },
   // The separate paper-lab ledger (execution/paper_lab_ledger.py): its own cash and rows.
   { id: "lab", label: "Lab ledger" },
+  // Splits and cash dividends the main paper ledger applied (GET /pilots/paper-broker/corporate-actions).
+  { id: "corporate-actions", label: "Corporate actions" },
 ];
 
 // One module-level formatter: building a Date + toLocaleString per row re-created an
@@ -706,6 +709,12 @@ export function PaperBroker() {
         {/* Orders / Closed trades load the first time their tab opens and then stay mounted
             (hidden); each refetches in the background when its tab is shown again (rows stay on
             screen) and never while hidden. */}
+        {view === "corporate-actions" && (
+          <div role="tabpanel" data-testid="paper-corporate-actions">
+            <CorporateActionsPanel />
+          </div>
+        )}
+
         {view === "lab" && (
           <div role="tabpanel">
             <LabLedgerPanel />

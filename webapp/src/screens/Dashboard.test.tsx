@@ -71,7 +71,7 @@ describe("Dashboard screen (R1)", () => {
   });
 
   // T1.1: Mount and render checking
-  it("renders the Today title, the four cockpit widgets on top, and the standard widgets below", async () => {
+  it("renders the Today title, the cycle story (strip, feed, track record), the cockpit widgets, and the standard widgets below", async () => {
     renderDashboard();
     const title = await screen.findByTestId("dashboard-title");
     expect(title).toHaveTextContent("Today");
@@ -80,10 +80,14 @@ describe("Dashboard screen (R1)", () => {
       "widget-needs-attention",
       "widget-system-health",
       "widget-today-decisions",
-      "widget-freeze-progress",
     ]) {
       expect(within(grid).getByTestId(id)).toBeInTheDocument();
     }
+    const story = screen.getByTestId("today-story-row");
+    expect(within(story).getByTestId("widget-change-feed")).toBeInTheDocument();
+    expect(within(story).getByTestId("widget-freeze-progress")).toBeInTheDocument();
+    expect(screen.getByTestId("widget-cycle-steps")).toBeInTheDocument();
+    expect(screen.getByTestId("today-header")).toHaveTextContent("Last cycle:");
     expect(screen.getByTestId("widget-portfolio-summary")).toBeInTheDocument();
     expect(screen.getByTestId("widget-performance-curve")).toBeInTheDocument();
     expect(screen.getByTestId("widget-activity-feed")).toBeInTheDocument();

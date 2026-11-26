@@ -3531,6 +3531,25 @@ export interface FreezeQuality {
   };
   closed_vs_open: { closed_pipeline_trades: number; open_pipeline_positions: number };
   mark_source: string;
+  /** Session-clustered independence of the counted trades
+   * (`scripts/feature_freeze_status.py::independence_stats`); `{error}` when it failed.
+   * Optional: an older backend does not send it. */
+  independence?: IndependenceStats | { error: string };
+}
+
+/** `validation/cluster_bootstrap.py::cluster_bootstrap_stats` as the freeze report forwards
+ * it. Only the fields the UI renders are typed. `effective_n` is null (with a `reasons`
+ * entry) when the sample is too small or degenerate — never a fabricated number. */
+export interface IndependenceStats {
+  n_trades: number;
+  n_clusters: number;
+  design_effect: number | null;
+  effective_n: number | null;
+  effective_n_ci: { low: number; high: number } | null;
+  effective_n_caveat: string;
+  reasons: Record<string, string>;
+  notes: string[];
+  cluster_unit?: string;
 }
 
 export interface FreezeStatusAvailable {
@@ -3551,6 +3570,11 @@ export interface FreezeStatusAvailable {
   /** Informational only — never affects `freeze_can_end`. `{error}` when the
    * quality report itself failed. */
   quality: FreezeQuality | { error: string };
+  /** How fast the Kelly sample fills (`sizing/kelly_pace.py`). Top level under `freeze`;
+   * null/absent when the read failed or the backend predates it. */
+  kelly_pace?: KellyPace | null;
+  /** Open pipeline positions whose entry cost is unrecorded; null = could not be read. */
+  entry_costs_unrecorded_open?: number | null;
 }
 
 export interface TrackRecordAvailable {
@@ -6172,4 +6196,166 @@ export interface DiagnosticCard {
   how_to_produce: string | null;
   /** Library payload, passed through unchanged (shape differs per id). */
   detail: Record<string, unknown> | null;
+}
+
+// ── FE-1: Today cycle story ──────────────────────────────────────────────────
+// Contracts C-1 (GET /pipeline/last-cycle), C-2 (GET /pilots/paper-broker/corporate-actions),
+// C-3 (GET /today/changes) of .claude/ui_rewire_cockpit_experiments_diagnostics_implementation_plan.md.
+// `?`/null in the plan = nullable here. Unmeasured is null + a reason, never 0.
+
+export type CycleStepStatus = "ran" | "skipped" | "failed" | "timed_out" | "not_reached";
+export type CycleOutcome = "succeeded" | "failed" | "timed_out";
+
+export interface CycleStepRecord {
+  /** Position in the pipeline; the UI keys rows by it (two steps share the name "execution"). */
+  index: number;
+  name: string;
+  step_class: string;
+  status: CycleStepStatus;
+  /** null for skipped / not_reached steps. */
+  duration_seconds: number | null;
+  /** `ExcType: message` for failed steps, else null. A step that raised before its own record is
+   * `failed` with a null duration. */
+  error: string | null;
+}
+
+/** Facts from the last state *snapshot* and dead_letter.json; each is null + a reason when its
+ * file is absent. They can be older than a failed cycle, so the UI labels them. */
+export interface CycleExtras {
+  /** The snapshot's `paper_corporate_actions` block, passed through. */
+  paper_corporate_actions: Record<string, unknown> | null;
+  paper_stuck_exits: Array<Record<string, unknown>> | null;
+  paper_partial_exits: Array<Record<string, unknown>> | null;
+  dead_letter_count: number | null;
+  dead_letter_reason: string | null;
+  snapshot_timestamp: string | null;
+  /** null when the snapshot was read; else why it was not (e.g. "state_snapshot.json not found"). */
+  snapshot_reason?: string | null;
+}
+
+export interface LastCycleAvailable {
+  available: true;
+  reason: null;
+  cycle_started_at: string;
+  cycle_finished_at: string | null;
+  /** Age of the cycle_steps.json file in seconds; null when unknown. */
+  file_age_seconds?: number | null;
+  outcome: CycleOutcome;
+  data_is_synthetic: boolean;
+  total_seconds: number | null;
+  steps: CycleStepRecord[];
+  extras: CycleExtras;
+}
+
+export interface LastCycleUnavailable {
+  available: false;
+  reason: string;
+}
+
+export type LastCycle = LastCycleAvailable | LastCycleUnavailable;
+
+export interface CorporateActionEffect {
+  strategy_id: string | null;
+  pilot_id?: string | null;
+  experiment_arm?: string | null;
+  status: string;
+  reason: string | null;
+  qty_before: number | null;
+  qty_after: number | null;
+  avg_before?: number | null;
+  avg_after?: number | null;
+  eligible_qty?: number | null;
+  amount: number | null;
+  pay_date?: string | null;
+  paid_at?: string | null;
+  created_at?: string | null;
+}
+
+export interface CorporateActionRow {
+  symbol: string;
+  ex_date: string;
+  /** "split" | "dividend" (open string: the store passes it through). */
+  action_type: string;
+  ratio: number | null;
+  numerator: number | null;
+  denominator: number | null;
+  amount_per_share: number | null;
+  pay_date: string | null;
+  pay_date_source?: string | null;
+  source?: string | null;
+  applied_at: string | null;
+  positions_applied: number | null;
+  positions_skipped: number | null;
+  shadow_legs_adjusted?: number | null;
+  detail_json?: Record<string, unknown> | null;
+  effects: CorporateActionEffect[];
+}
+
+export interface CorporateActionAttention {
+  symbol: string;
+  ex_date: string;
+  action_type: string;
+  strategy_id: string | null;
+  status: string;
+  reason: string | null;
+}
+
+export interface CorporateActionsAvailable {
+  available: true;
+  reason: null;
+  actions: CorporateActionRow[];
+  attention: CorporateActionAttention[];
+}
+
+export interface CorporateActionsUnavailable {
+  available: false;
+  reason: string;
+  actions?: CorporateActionRow[];
+  attention?: CorporateActionAttention[];
+}
+
+export type CorporateActionsResponse = CorporateActionsAvailable | CorporateActionsUnavailable;
+
+export type TodayChangeKind =
+  | "corporate_action"
+  | "corporate_action_attention"
+  | "partial_fill"
+  | "stuck_exit"
+  | "rule_adoption"
+  | "rule_rollback"
+  | "agentic_cycle"
+  | "agentic_review";
+
+export interface TodayChangeEvent {
+  /** null for a standing attention row: it is current state, not an event in time. */
+  ts: string | null;
+  kind: TodayChangeKind;
+  severity: "info" | "attention";
+  /** true when `ts` is null: shown, but never counted as new. */
+  standing?: boolean;
+  title: string;
+  detail?: string | null;
+  symbol?: string | null;
+  strategy_id?: string | null;
+  link?: string | null;
+}
+
+export interface TodayChangesSource {
+  ok: boolean;
+  reason: string | null;
+  count?: number | null;
+}
+
+export interface TodayChanges {
+  generated_at: string;
+  since: string;
+  /** Attention events actually found; null when the whole route fell back (render "—"). */
+  needs_attention_count: number | null;
+  /** false when corporate_actions, stuck_exits or agentic failed: the count may be incomplete. */
+  attention_complete?: boolean;
+  /** Server notes, e.g. a bad or future `since` that was clamped. */
+  notes?: string[];
+  events: TodayChangeEvent[];
+  /** Per-source health: one failed source never blanks the others. */
+  sources: Record<string, TodayChangesSource>;
 }
