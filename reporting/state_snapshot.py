@@ -61,3 +61,41 @@ def _rating_is_excluded(symbol: str, *, is_held: Optional[bool], store=None) -> 
     if cycles is None:
         return False
     return cycles >= settings.SYMBOL_RATING_DROP_THRESHOLD_CYCLES
+
+
+def _rating_bulk(symbols, *, store=None):
+    """``(cycles_by_symbol, excluded)`` for a whole snapshot write, from TWO
+    store reads (``get_consecutive_bad_cycles_bulk`` and
+    ``get_excluded_symbols(known_symbols=...)``) instead of two per symbol.
+
+    ``cycles_by_symbol`` maps each rated symbol to its streak (a symbol with
+    no history is absent: the caller reads it as 0, the per-symbol helper's
+    floor). ``excluded`` is the store's OWN auto-drop set (the newest row's
+    measured holding plus the BAD streak), the same rule ``api/data_api.py``
+    badges. ``(None, set())`` when no store is available or a read raises:
+    the streak is then unknown (``None``, never a fabricated 0) and nobody is
+    reported excluded (CONSTRAINT #6)."""
+    try:
+        if store is None:
+            from rating.symbol_rating_store import SymbolRatingStore
+
+            store = SymbolRatingStore(readonly=True)
+        wanted = [str(s).upper() for s in symbols if str(s or "").strip()]
+        cycles = store.get_consecutive_bad_cycles_bulk(wanted)
+        excluded = store.get_excluded_symbols(
+            threshold_cycles=settings.SYMBOL_RATING_DROP_THRESHOLD_CYCLES,
+            known_symbols=wanted,
+        )
+        return dict(cycles or {}), {str(s).upper() for s in (excluded or ())}
+    except Exception:
+        return None, set()
+
+
+def _rating_excluded_from_bulk(symbol: str, excluded, *, is_held: Optional[bool]) -> bool:
+    """``symbol_rating_excluded`` from ``_rating_bulk``'s set: membership in
+    the store's auto-drop set, and never when THIS cycle's holding reads as
+    held or unknown (``is_held`` True/None). The extra guard only narrows the
+    store's answer, so the snapshot never badges a symbol the store keeps."""
+    if is_held is None or is_held:
+        return False
+    return str(symbol).upper() in excluded

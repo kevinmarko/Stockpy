@@ -1820,7 +1820,13 @@ async def run_rule_arm_sleeves(
                             old_quote_ok=old_ok)
                         if _lim is None:
                             exit_bid_failed[(o["symbol"], old_ok)] = _why
-                    _lvl = o.get("stop_level") if o.get("close_reason") == STOP_ATR_CLOSE_REASON else None
+                    _is_stop = o.get("close_reason") == STOP_ATR_CLOSE_REASON
+                    _lvl = _positive_finite(o.get("stop_level")) if _is_stop else None
+                    if _lim is not None and _is_stop and _lvl is None:
+                        # An extended-session ATR stop with no finite stop level
+                        # cannot be re-checked against the submission bid: held,
+                        # re-checked next cycle (fail closed, as main_pipeline).
+                        _lim, _why = None, "stop_not_confirmed"
                     if _lim is not None and _lvl is not None and _bid is not None and _bid > _lvl:
                         # Triggered on an older bid; the submission bid (fresh or
                         # standing) is back above the stop: held (as main_pipeline).
