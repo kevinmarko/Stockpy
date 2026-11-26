@@ -1560,6 +1560,50 @@ class PaperAccountStore:
             for sid, sym, ts, snap in rows if sid and sym
         }
 
+    def closed_round_trip_stats_by_strategy(self, strategy_ids: Iterable[str]) -> Dict[str, Dict[str, int]]:
+        """``{strategy_id: {"n": position round trips, "wins": round trips whose
+        summed realized_pnl > 0}}`` -- :meth:`closed_trade_stats_by_strategy`'s
+        counts, but one trade per round trip: the partial closes of one position
+        (a capped exit, a sleeve's trim) merge into one
+        (``execution.model_trade_policy.merge_round_trips``, the freeze count's
+        rule). A round trip with an unknown P&L part is not a win. An id with
+        no closed trade is absent. Raises on a database error, like
+        :meth:`closed_trade_stats_by_strategy`."""
+        from execution.model_trade_policy import merge_round_trips
+
+        ids = [str(s) for s in strategy_ids]
+        if not ids:
+            return {}
+        if self._readonly and not inspect(self.engine).has_table("paper_closed_trades"):
+            return {}
+        with session_scope(self.Session) as session:
+            rows = [
+                {"trade_id": tid, "strategy_id": sid, "symbol": sym, "side": side, "entry_ts": ets,
+                 "exit_ts": xts, "qty": qty, "realized_pnl": pnl}
+                for tid, sid, sym, side, ets, xts, qty, pnl in (
+                    session.query(PaperClosedTrade.trade_id, PaperClosedTrade.strategy_id,
+                                  PaperClosedTrade.symbol, PaperClosedTrade.side,
+                                  PaperClosedTrade.entry_ts, PaperClosedTrade.exit_ts,
+                                  PaperClosedTrade.qty, PaperClosedTrade.realized_pnl)
+                    .filter(PaperClosedTrade.strategy_id.in_(ids))
+                    .all()
+                )
+            ]
+            flags = self._partial_close_flags(session, [r["trade_id"] for r in rows])
+        for r in rows:
+            r["partial_close"] = flags.get(r["trade_id"])
+        out: Dict[str, Dict[str, int]] = {}
+        for t in merge_round_trips(rows, strategy_key="strategy_id", qty_key="qty"):
+            sid = t.get("strategy_id")
+            if not sid:
+                continue
+            st = out.setdefault(str(sid), {"n": 0, "wins": 0})
+            st["n"] += 1
+            pnl = t.get("realized_pnl")
+            if pnl is not None and pnl == pnl and pnl > 0:
+                st["wins"] += 1
+        return out
+
     def closed_trade_stats_by_strategy(self, strategy_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
         """``{strategy_id: {"n": closed trades, "realized_pnl": sum (net of
         costs), "wins": count with realized_pnl > 0, "last_exit_ts": iso|None}}``

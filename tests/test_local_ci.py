@@ -707,3 +707,27 @@ class TestTimeoutInterruptsFirst:
         # 22:30 start + up to 1 h precheck wait + the budget must end by 04:00.
         assert by["nightly"].timeout == 14400
         assert 22.5 + 1 + by["nightly"].timeout / 3600 <= 24 + 4
+
+
+def test_second_ctrl_c_during_the_sigint_grace_still_kills_the_group(monkeypatch):
+    # Batch review #5: a KeyboardInterrupt while _kill_group waited out the
+    # SIGINT grace escaped before SIGTERM/SIGKILL, leaving the step running
+    # after local_ci exited (and released the suite lock).
+    import signal
+    import threading
+
+    monkeypatch.setattr(local_ci, "INTERRUPT_GRACE_SECONDS", 30.0)
+    child = "import signal, time\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\ntime.sleep(60)\n"
+    proc = subprocess.Popen([sys.executable, "-c", child], start_new_session=True)
+    time.sleep(0.3)
+    timer = threading.Timer(0.5, lambda: os.kill(os.getpid(), signal.SIGINT))
+    timer.start()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            local_ci._kill_group(proc)
+        assert proc.wait(timeout=5) is not None  # the group was killed, not left running
+    finally:
+        timer.cancel()
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()

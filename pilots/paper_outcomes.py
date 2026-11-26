@@ -338,17 +338,18 @@ def _read_all(db_url: Optional[str], since_naive: Optional[str]):
                 sql = ("SELECT trade_id, strategy_id, symbol, entry_ts, exit_ts, realized_pnl, realized_pnl_pct, "
                        f"holding_period_days, close_reason, entry_snapshot_id{extra} "  # nosec B608 -- fixed names
                        "FROM paper_closed_trades")
-                params: Dict[str, Any] = {}
-                if since_naive:
-                    sql += " WHERE exit_ts >= :since"
-                    params["since"] = since_naive
-                closed = [dict(r._mapping) for r in conn.execute(text(sql), params)]
+                # No SQL ``since`` cut here: a window would split a position's
+                # round trip (its early partial closes before ``since``, the
+                # final close after), so the merge and the exclusion spread
+                # would see only part of it. ``_build`` applies ``since`` to
+                # the merged round trips' final exit instead (batch review #5).
+                closed = [dict(r._mapping) for r in conn.execute(text(sql))]
             if insp.has_table("paper_positions"):
                 # Only positions still held: a flat (qty 0) row is a closed position
                 # and must not count toward n_open / trades_per_day / first_trade.
                 pos_cols = {c["name"] for c in insp.get_columns("paper_positions")}
                 where: List[str] = ["ABS(qty) > 1e-9"] if "qty" in pos_cols else []
-                params = {}
+                params: Dict[str, Any] = {}
                 if since_naive:
                     where.append("entry_ts >= :since")
                     params["since"] = since_naive
@@ -489,16 +490,27 @@ def _build(since, closed, opened, snaps, valid) -> Dict[str, Any]:
         raw.setdefault(str(r.get("strategy_id") or "untagged"), []).append(r)
     # main_pipeline counts what the track record (freeze) counts: no option
     # contracts, operator exclusions per round trip, one row per round trip.
+    # ``since`` keeps the round trips whose FINAL close is at or after it,
+    # applied after the merge so a window never splits a round trip (an
+    # excluded trade's later closes would otherwise be counted). A close with
+    # no parseable exit time is outside every window, as the SQL cut was.
+    cut = _parse_ts(since) if since else None
+
+    def _in_window(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        if cut is None:
+            return rows
+        return [r for r in rows if (t := _parse_ts(r.get("exit_ts"))) is not None and t >= cut]
+
     excluded = options_dropped = 0
     pipe = raw.get(PIPELINE_STRATEGY_ID)
     if pipe:
-        options_dropped = sum(1 for r in pipe if _is_option_row(r))
+        options_dropped = len(_in_window([r for r in pipe if _is_option_row(r)]))
         pipe = [r for r in pipe if not _is_option_row(r)]
         flags = _pipeline_excluded_flags(pipe)
-        excluded = len(_round_trips([r for r, f in zip(pipe, flags) if f]))
+        excluded = len(_in_window(_round_trips([r for r, f in zip(pipe, flags) if f])))
         raw[PIPELINE_STRATEGY_ID] = [r for r, f in zip(pipe, flags) if not f]
     by_closed: Dict[str, List[Dict[str, Any]]] = {
-        sid: merged for sid, rows in raw.items() if (merged := _round_trips(rows))
+        sid: kept for sid, rows in raw.items() if (kept := _in_window(_round_trips(rows)))
     }
     open_counts: Dict[str, int] = {}
     open_entries: Dict[str, List[datetime]] = {}
