@@ -91,6 +91,7 @@ __all__ = [
     "bucket_stats",
     "build_report",
     "render_markdown",
+    "report_to_dict",
 ]
 
 #: Buckets with fewer compared fills than this get "too few fills", no verdict.
@@ -760,3 +761,51 @@ def render_markdown(report: CalibrationReport, *, generated_at: Optional[datetim
             )
     lines.append("")
     return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- #
+# JSON form (``scripts/paper_cost_calibration.py --json-out``; read back by the
+# Pilots API diagnostics bench, ``shared/research_diagnostics.py``)
+# --------------------------------------------------------------------------- #
+
+def _jsonable(value: Any) -> Any:
+    """``dataclasses.asdict`` output -> strict JSON values: datetimes as ISO-8601
+    UTC, tuples as lists, NaN/inf as None (an unmeasured value stays a gap)."""
+    if isinstance(value, datetime):
+        return _as_utc(value).isoformat()
+    if isinstance(value, dict):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    if isinstance(value, (float, np.floating)):
+        f = float(value)
+        return f if math.isfinite(f) else None
+    return value
+
+
+def report_to_dict(report: CalibrationReport, *, generated_at: Optional[datetime] = None) -> Dict[str, Any]:
+    """The :class:`CalibrationReport` as a strict-JSON dict (NaN -> None).
+
+    ``{generated_at, n_measured, n_unmeasured, params, buckets, measured,
+    unmeasured}``; each measured fill also carries ``gap_bps`` (its property).
+    A bucket's ``realized_ci`` / ``gap_ci`` is ``[low, high]`` or None."""
+    from dataclasses import asdict
+
+    measured = []
+    for f in report.measured:
+        row = asdict(f)
+        row["gap_bps"] = f.gap_bps
+        measured.append(row)
+    return _jsonable({
+        "generated_at": _as_utc(generated_at or datetime.now(timezone.utc)),
+        "n_measured": len(report.measured),
+        "n_unmeasured": len(report.unmeasured),
+        "params": dict(report.params),
+        "buckets": [asdict(b) for b in report.buckets],
+        "measured": measured,
+        "unmeasured": [asdict(u) for u in report.unmeasured],
+    })

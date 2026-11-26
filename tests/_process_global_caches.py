@@ -86,6 +86,9 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     # GET /strategy/rule-studies/{study_id}/detail TTL cache (30 s): keyed by
     # study_id, not by the DB or OUTPUT_DIR a test redirects.
     ProcessCache("pilots.rule_study_lab", "_cache", "container", None),
+    # GET /diagnostics/{id} TTL cache (300 s): keyed by diagnostic id only, not by
+    # the DB, OUTPUT_DIR or settings a test redirects.
+    ProcessCache("shared.research_diagnostics", "_cache", "container", None),
     # In-memory copy of each sector-embedding cache file, keyed by path: a test
     # that patches _EMBEDDING_CACHE_PATH to a tmp file fills it with fake vectors.
     ProcessCache("data.sector_embeddings", "_EMBEDDING_CACHE", "container", None),

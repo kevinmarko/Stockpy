@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
@@ -38,35 +37,13 @@ if str(_REPO_ROOT) not in sys.path:
 _WEIGHTS_SOURCE = "settings.SIGNAL_WEIGHTS (flat; regime/dynamic weights are not recorded in the panel)"
 
 
-def _clean(obj: Any) -> Any:
-    """NaN -> None so --json is valid JSON."""
-    if isinstance(obj, float) and not math.isfinite(obj):
-        return None
-    if isinstance(obj, dict):
-        return {k: _clean(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_clean(v) for v in obj]
-    return obj
-
-
 def build_report(panel, weights: Mapping[str, float], *, by_session: bool = False,
                  weights_source: str = _WEIGHTS_SOURCE) -> Dict[str, Any]:
-    from signals.influence_stats import influence_table
+    """The report dict. The builder lives in ``signals.influence_stats.build_report``
+    (imported lazily, as before, so importing this script stays light)."""
+    from signals.influence_stats import build_report as _build_report
 
-    report: Dict[str, Any] = {
-        "weights_source": weights_source,
-        "composite": "sum(weight*raw), missing module = 0; no 50-base/clamp/gates/coverage floor",
-        "n_rows": int(len(panel)),
-        "sessions": [],
-        "modules": influence_table(panel, weights),
-    }
-    if len(panel):
-        days = panel["trading_date"].astype(str).str[:10]
-        report["sessions"] = sorted(set(days))
-        if by_session:
-            report["by_session"] = {d: influence_table(panel[days == d], weights)
-                                    for d in report["sessions"]}
-    return _clean(report)
+    return _build_report(panel, weights, by_session=by_session, weights_source=weights_source)
 
 
 def _pct(v: Any) -> Optional[float]:
