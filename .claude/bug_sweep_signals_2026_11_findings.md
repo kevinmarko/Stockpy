@@ -94,3 +94,6 @@ Nothing from the candidate list is left unchecked. Read only by the probes, not 
   `docs/known_issues/signals_sweep_leftovers_2026_11.md`. P6 was also present in
   `aggregate_vectorized` (`is_active_in_regime` unguarded there too) and is fixed on both paths.
   Scores on valid inputs bit-identical (fixture sha256 before = after).
+- **P7** — fixed on branch `lgbm-ranker-empty-when-undeployable` (2026-11-26): `lgbm_scores` stays
+  empty when nothing was measured and keeps only finite predicted ranks; per-ticker output unchanged.
+  Write-up `docs/known_issues/lgbm_ranker_placeholder_scores_2026_11.md`.

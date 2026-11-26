@@ -143,8 +143,8 @@ def deployable(monkeypatch):
 
 
 def test_pre_compute_neutral_when_no_model(monkeypatch, deployable):
-    """With no trained model (the documented default), pre_compute must fill
-    neutral 0.5 ranks for the whole universe and never raise."""
+    """With no trained model (the documented default), pre_compute must leave
+    lgbm_scores empty (no placeholder ranks: sweep P7) and never raise."""
     import ml.lgbm_ranker as ml_lgbm
 
     def _boom(*a, **k):
@@ -157,7 +157,7 @@ def test_pre_compute_neutral_when_no_model(monkeypatch, deployable):
     ctx.macro = None
     LGBMRankerSignal().pre_compute(universe, ctx)
 
-    assert ctx.lgbm_scores == {"AAPL": 0.5, "MSFT": 0.5}
+    assert ctx.lgbm_scores == {}
     # And the per-ticker compute therefore contributes exactly 0.0.
     out = LGBMRankerSignal().compute(pd.Series({"Symbol": "AAPL"}), ctx)
     assert out.score == 0.0
@@ -192,7 +192,7 @@ def test_pre_compute_neutral_and_never_predicts_when_not_deployable(monkeypatch)
     LGBMRankerSignal().pre_compute(universe, ctx)
 
     assert calls == []
-    assert ctx.lgbm_scores == {"AAPL": 0.5, "MSFT": 0.5}
+    assert ctx.lgbm_scores == {}
     assert LGBMRankerSignal().compute(pd.Series({"Symbol": "AAPL"}), ctx).score == 0.0
 
 

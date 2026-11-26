@@ -574,13 +574,11 @@ class AgenticForecastBackfiller:
             # written against. This matters beyond style:
             # CrossSectionalMomentumSignal.pre_compute() re-derives its own
             # index from the "Symbol" column (`.set_index(SYMBOL_COL)`), so
-            # it would tolerate a default RangeIndex fine -- but
-            # LGBMRankerSignal.pre_compute()'s neutral-fallback branch keys
-            # `context.lgbm_scores` off `universe_df.index` directly, with
-            # no "Symbol" involved. A plain RangeIndex there would produce
-            # integer-keyed scores that compute()'s ticker-string lookup can
-            # never match, silently degrading every row to the neutral 0.5
-            # rank for the life of the run.
+            # it would tolerate a default RangeIndex fine. (LGBMRankerSignal
+            # re-keys by "Symbol" itself since 2026-11 and leaves
+            # `context.lgbm_scores` empty when it measured nothing, so its
+            # old RangeIndex trap no longer applies; the explicit index is
+            # kept for every other pre_compute written against it.)
             universe_df = pd.DataFrame(
                 {
                     "Symbol": day_returns.index,
