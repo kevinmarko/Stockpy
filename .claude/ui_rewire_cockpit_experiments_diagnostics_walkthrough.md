@@ -77,3 +77,9 @@ Two worktrees were created on a ~130-PR-old base; both moved to the right base b
 - `paper_vs_backtest` card (needs a library move and a persisted V3X trades dump).
 - Lift `RunPipelineStep`'s inner sub-steps into the strip.
 - C1 navigation regroup.
+- Test tooling: `tests/test_risk_gate_missing_price_invariant.py::test_no_unreviewed_builder` (and any
+  other repo-walking AST test) scans `.claude/worktrees/*` copies and fails while agent worktrees exist —
+  seen in this PR's first full `make local-ci` run (1 failure out of 22,004; it passed with the merged
+  worktrees removed). Exclude `.claude/worktrees` the way the bandit step already does.
+- Cosmetic: "1 splits applied" pluralisation in the cycle-strip extras; a long error constant in a narrow
+  step tile still wraps mid-token.
