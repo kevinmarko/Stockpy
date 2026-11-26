@@ -240,10 +240,15 @@ the late-split / dividend replay. Each was reproduced first by a test that fails
 `new_shares`, `new_exit`, `new_entry_ts` and `partial`. Every changed field gets its own
 `trade_corrections` row; `entry_ts` and `notes` changes carry their values in `reason`.
 
-**Known gap for phase 2: the lab ledger.** `PaperCorporateActionsStep` covers the main paper
+**The lab ledger (closed 2026-11-26).** `PaperCorporateActionsStep` used to cover the main paper
 account only, not the separate paper-lab ledger (`LOCAL_DATA_ROOT/paper_lab.db`,
-`execution/paper_lab_ledger.py`). The lab sleeves start trading 2027-01-04, so there is nothing to
-adjust today; splits and dividends there need the same step before then. No code in this change.
+`execution/paper_lab_ledger.py`). It now also runs `run_paper_corporate_actions` on the lab store
+once the lab database exists (never creating it), with its own once-per-session FMP check markers.
+The lab report goes to `context_extras["paper_corporate_actions_lab"]` and the log; a failure on
+either ledger never skips the other. Lab closes are never bridged to the Kelly ledger, so no Kelly
+row is ever corrected for them. Nothing is held there until the lab sleeves trade from
+2027-01-04, so today it makes no FMP calls. Tests:
+`tests/test_paper_corporate_actions.py::TestLabLedgerCorporateActions`.
 
 
 ## Operator decisions 2026-11-26 (2): phantom-share fees, unmatched closes

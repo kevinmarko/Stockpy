@@ -136,13 +136,16 @@ def test_p3_unreported_market_cap_is_unknown_not_microcap():
     entry = ctx.multifactor_scores["S2"]
     assert entry["excluded_microcap"] is False
     assert entry["excluded_unknown_market_cap"] is True
-    assert math.isnan(entry["Multifactor_Composite"])
+    # Operator decision 2026-11-26: scored on the other factors, Size left out.
+    assert math.isnan(entry["Size_Z"])
+    assert math.isfinite(entry["Multifactor_Composite"])
 
     out = sig.compute(uni.iloc[2], ctx)
-    assert out.score == 0.0 and out.confidence == 0.0
+    assert out.score != 0.0
     assert "microcap" not in out.explanation
+    assert "size factor unavailable" in out.explanation.lower()
     assert "market cap not reported" in out.explanation.lower()
-    assert sig.is_missing_input("S2", out) is True
+    assert sig.is_missing_input("S2", out) is False
 
 
 def test_p3_unknown_cap_adds_no_size_tilt_and_leaves_peers_unchanged():
@@ -346,8 +349,11 @@ def test_review_unknown_cap_line_is_detail_not_warning():
     sig = MultifactorSignal()
     sig.pre_compute(uni, ctx)
     out = sig.compute(uni.iloc[2], ctx)
-    assert out.explanation.startswith("DETAIL: ")
-    assert sig.is_missing_input("S2", out) is True
+    # Now scored (operator decision 2026-11-26): no WARNING/DETAIL line, a normal
+    # score line whose tail says the size factor was unavailable.
+    assert not out.explanation.startswith("WARNING:")
+    assert "size factor unavailable" in out.explanation
+    assert sig.is_missing_input("S2", out) is False
 
 
 def test_review_single_nat_among_real_timestamps_stays_finite():

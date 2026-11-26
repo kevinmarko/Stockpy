@@ -33,10 +33,13 @@ count-based degradation, which DOES need the "channel ever observed"
 distinction; a mean does not).
 
 - Both terms available: ``S_t = w1*news + w2*review``, ``degraded_reason=None``.
-- Only news available: ``S_t = w1*news`` alone — NEVER ``w1*news + w2*0``,
-  which would assert a neutral investor sentiment never actually observed.
-  ``degraded_reason="review_unavailable"``.
-- Only review available (rare): symmetric, ``degraded_reason="news_unavailable"``.
+- Only news available: ``S_t = w1*news`` (the raw weight, NOT renormalised
+  to ``news``). Numerically this equals ``w1*news + w2*0``: a missing review
+  is scored as a neutral (0.0) review, keeping the source methodology's raw,
+  unnormalised weights (0.4 / 0.1), so a news-only day sits on a smaller
+  scale than a two-term day. ``degraded_reason="review_unavailable"`` marks it.
+- Only review available (rare): symmetric, ``S_t = w2*review`` (a missing news
+  term scored as a neutral news term), ``degraded_reason="news_unavailable"``.
 - Neither available: ``S_t = NaN``, ``degraded_reason="no_data"`` (should not
   occur given Phase 0's own contract that a present day has at least one
   real class, but handled defensively rather than crashing).

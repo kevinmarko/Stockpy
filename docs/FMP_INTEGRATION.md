@@ -580,3 +580,7 @@ each `(kind, source)` (it is not exposed over an API).
 non-`scripts/` code outside an allowlist with a reason per entry
 (`data/market_data.py`, `DataEngine.fetch_options_chain`). Behavior tests:
 `tests/test_fmp_first_feature_paths.py`.
+
+### Intraday chart `extended` parameter (2026-11-26)
+
+`data/fmp_client.py::intraday(..., extended=False)` adds `extended=true` to `/historical-chart/{interval}` when asked, so the response also includes pre-market and after-hours bars. Default callers send no such parameter and are unchanged. Only `scripts/paper_cost_calibration.py --fetch` passes it, for symbol-days holding a fill outside 09:30-16:00 ET. The parameter is documented by FMP but was not live-probed on the Starter plan; if FMP ignores it, those fills stay listed as unmeasured with a reason.

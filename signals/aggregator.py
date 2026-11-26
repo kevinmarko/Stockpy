@@ -882,6 +882,7 @@ class SignalAggregator:
         # hard-gate/geometric-mean composite collapse to two matrix ops
         # instead of a per-ticker running accumulator.
         clamped_mlp_columns: Dict[str, pd.Series] = {}
+        registered_mlp_names: set = set()
         unavailable_map: Dict[str, List[str]] = {}
         # Tickers for which a REGISTERED meta-labeler gave no usable
         # probability: their composite is NaN (unmeasured), as in aggregate().
@@ -947,6 +948,7 @@ class SignalAggregator:
                 # Vectorize Meta Label Proba
                 registered = meta_registry.has(name)
                 if registered:
+                    registered_mlp_names.add(name)
                     try:
                         feat_df = universe_df.copy()
                         feat_df["primary_score"] = df_out['score']
@@ -1074,8 +1076,9 @@ class SignalAggregator:
 
         # Vectorized meta-label composite (replaces the old per-ticker
         # meta_log_sum/meta_active_count/meta_hard_gate running accumulator):
-        #   - hard gate: True for a ticker if ANY active module's clamped mlp
-        #     fell below the confidence threshold -- `.any(axis=1)`.
+        #   - hard gate: True for a ticker if ANY active module WITH A REGISTERED
+        #     labeler has a clamped mlp below the confidence threshold --
+        #     `.any(axis=1)` (matches aggregate()).
         #   - geometric mean: exp(mean(log(mlp))) across active modules --
         #     `.sum(axis=1)` divided by the (cycle-wide-constant) active count.
         # A hard-gated ticker's log-sum is computed the same as everyone
@@ -1085,7 +1088,15 @@ class SignalAggregator:
         n_active = len(clamped_mlp_columns)
         if n_active > 0:
             mlp_df = pd.DataFrame(clamped_mlp_columns, index=universe_df.index)
-            hard_gate = (mlp_df < settings.META_LABEL_MIN_CONFIDENCE).any(axis=1)
+            # Only a module with a REGISTERED labeler is hard-gated, as in
+            # aggregate(): an unregistered module's SignalOutput placeholder
+            # proba is not a labeler's confidence (it still enters the
+            # geometric mean below, clamped, as in aggregate()).
+            gate_cols = [c for c in mlp_df.columns if c in registered_mlp_names]
+            if gate_cols:
+                hard_gate = (mlp_df[gate_cols] < settings.META_LABEL_MIN_CONFIDENCE).any(axis=1)
+            else:
+                hard_gate = pd.Series(False, index=universe_df.index)
             log_sum = np.log(mlp_df).sum(axis=1)
             meta_composite = pd.Series(
                 np.where(
