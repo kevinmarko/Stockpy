@@ -103,7 +103,7 @@ def test_new_settings_ship_on_and_validate():
     for key in ("PAPER_EXT_EXIT_MAX_SPREAD_BPS", "PAPER_EXT_STOP_CHECK_MAX_AGE_SECONDS",
                 "PAPER_EXT_STOP_CHECK_MAX_SPREAD_BPS"):
         with pytest.raises(Exception):
-            Settings.__pydantic_validator__.validate_assignment(Settings.model_construct(), key, 0.0)
+            Settings.__pydantic_validator__.validate_assignment(settings.model_copy(), key, 0.0)
     from shared.env_io import ALLOWED_KEYS
 
     assert {"PAPER_EXT_EXIT_MAX_SPREAD_BPS", "PAPER_EXT_STOP_CHECK_MAX_AGE_SECONDS",
