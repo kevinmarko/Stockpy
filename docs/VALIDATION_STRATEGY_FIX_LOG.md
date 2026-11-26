@@ -4032,3 +4032,22 @@ replay's worst trades and days to rules:
   `live_2026_11_25` row approximates the current one.
 
 Report, method and S2/S3 hypotheses: `docs/experiments/v3x_left_tail_attribution_2026_11.md`.
+
+## 2026-11-25 — V3X left-tail attribution (F4): Mac run, in-sample, not a gate change
+
+**No threshold, window, variant, trial count, flag or live rule changed, and no recorded verdict
+moved.** The F4 tool ran on real FMP data on the Mac (main `026b01a4`, 2005-01-01..2026-11-25,
+replay span 2007-01-04..2026-11-25).
+
+- **V3X in this run:** Sharpe 0.765, DSR 0.998 (tool, 15 trials), MaxDD 19.0%, active share 77.6%,
+  skew −0.79, excess kurtosis 5.7 (active days −0.73 / 3.8). The harness-selected variant is V3R
+  (Sharpe 0.886, MaxDD 13.1%).
+- **This is not the 2026-11-21 configuration.** That run's V3X traded on 7.7% of days (Sharpe
+  0.326). The HMM ensemble and other inputs changed since, so the 2026-11-21 FAIL does not
+  reproduce here. The tool does not compute PBO and is not the harness, so the 2026-11-21 harness
+  verdict above stays the record.
+- **Open:** a fresh `python -m scripts.refresh_validations --strategies paper_rules_family` run on the
+  Mac is the authoritative re-check.
+
+Details, the four predictions checked, and the toggle table:
+`docs/experiments/v3x_left_tail_attribution_2026_11.md` §6.
