@@ -221,7 +221,9 @@ export function DiagnosticsBench() {
       ) : q.error || !q.data ? (
         <ErrorState message={q.error ?? "No response"} status={q.status} onRetry={q.reload} />
       ) : items.length === 0 ? (
-        <div className="empty" data-testid="diagnostics-empty">No diagnostics are registered.</div>
+        <div className="empty" data-testid="diagnostics-empty">
+          {q.data.reason ? `The diagnostics index could not be built: ${q.data.reason}` : "No diagnostics are registered."}
+        </div>
       ) : (
         GROUPS.map((g) => {
           const inGroup = items.filter((i) => i.group === g.id);

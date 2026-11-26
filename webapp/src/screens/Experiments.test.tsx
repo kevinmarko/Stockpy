@@ -16,6 +16,7 @@ import {
   MOCK_DIAGNOSTICS,
   MOCK_EXPERIMENTS,
   MOCK_EXPERIMENTS_EMPTY,
+  MOCK_EXPERIMENTS_LEDGER_STATES,
   MOCK_EXPERIMENT_DETAILS,
 } from "../api/mock";
 import type { ExperimentDetail, ExperimentsSnapshot } from "../api/types";
@@ -160,7 +161,7 @@ describe("Experiments leaderboard", () => {
     expect(screen.getByTestId("tile-track-record")).toHaveTextContent("38 / 50");
     expect(screen.getByTestId("tile-track-record")).toHaveTextContent("Kelly sample projected");
     expect(screen.getByTestId("tile-live-sleeves")).toHaveTextContent("module");
-    expect(screen.getByTestId("tile-decided")).toHaveTextContent("3"); // adopted, rolled back, decided
+    expect(screen.getByTestId("tile-decided")).toHaveTextContent("2"); // distinct studies: s3_entry_cap and s1_exit_timing
     expect(screen.getByTestId("tile-beating")).toHaveTextContent("1 of 2"); // momentum beats; quality does not; value unmeasured
     expect(screen.getByTestId("tile-adoptions")).toHaveTextContent("1");
     expect(screen.getByTestId("tile-adoptions")).toHaveTextContent("1 rolled back");
@@ -223,13 +224,15 @@ describe("Sleeve detail drawer", () => {
     expect(document.activeElement).toBe(trigger);
   });
 
-  it("syncs state when the dialog fires cancel (Escape) and restores focus", async () => {
+  it("syncs state on the dialog's close event (after Escape) and restores focus; cancel alone does not unmount it", async () => {
     stubApi();
     renderScreen();
     const trigger = await screen.findByTestId("open-module/value");
     fireEvent.click(trigger);
     const dlg = await screen.findByTestId("sleeve-drawer");
     fireEvent(dlg, new Event("cancel"));
+    expect(screen.getByTestId("sleeve-drawer")).toBeInTheDocument();
+    fireEvent(dlg, new Event("close"));
     await waitFor(() => expect(screen.queryByTestId("sleeve-drawer")).toBeNull());
     expect(document.activeElement).toBe(trigger);
   });
@@ -404,5 +407,88 @@ describe("buildEdgeChecks", () => {
     const ind = buildEdgeChecks(main, detail, noIc).find((c) => c.key === "independence")!;
     expect(ind.glyph).toBe("—");
     expect(ind.text).toContain("clustering needs");
+  });
+});
+
+describe("Experiments: whole-route fallback, ledger states and tile counting", () => {
+  it("renders the whole-route error as a warn notice", async () => {
+    stubApi(MOCK_EXPERIMENTS_EMPTY);
+    renderScreen();
+    const n = await screen.findByTestId("experiments-error-notice");
+    expect(n).toHaveTextContent("database is locked");
+    expect(n).toHaveTextContent("nothing below is complete");
+  });
+
+  it("names the main and shadow ledger reasons when they are unavailable, and no lab notice for an unavailable lab", async () => {
+    stubApi(MOCK_EXPERIMENTS_EMPTY);
+    renderScreen();
+    expect(await screen.findByTestId("ledger-unavailable-main")).toHaveTextContent("paper ledger unreadable");
+    expect(screen.getByTestId("ledger-unavailable-shadow")).toHaveTextContent("shadow ledger unreadable");
+    expect(screen.queryByTestId("lab-ledger-notice")).toBeNull();
+    expect(screen.queryByTestId("lab-ledger-note")).toBeNull();
+  });
+
+  it("an unknown lab start (started: null) is not reported as 'not started'", async () => {
+    stubApi(MOCK_EXPERIMENTS_LEDGER_STATES);
+    renderScreen();
+    const notice = await screen.findByTestId("lab-ledger-notice");
+    expect(notice).toHaveTextContent("unknown");
+    expect(notice).not.toHaveTextContent("has not started");
+    expect(screen.queryByTestId("experiments-error-notice")).toBeNull();
+  });
+
+  it("the healthy snapshot shows no error or unavailable-ledger notice", async () => {
+    stubApi();
+    renderScreen();
+    await screen.findByTestId("experiments-tiles");
+    expect(screen.queryByTestId("experiments-error-notice")).toBeNull();
+    expect(screen.queryByTestId("ledger-unavailable-main")).toBeNull();
+  });
+
+  it("counts one adoption/rollback per (group, arm) although the rulearm/ and shadow/ rows both carry it", async () => {
+    stubApi();
+    renderScreen();
+    await screen.findByTestId("experiments-tiles");
+    // The fixture holds rulearm/ + shadow/ rows for arm_c (adopted) and arm_d (rolled back).
+    expect(MOCK_EXPERIMENTS.rows.filter((r) => r.status === "adopted")).toHaveLength(2);
+    expect(MOCK_EXPERIMENTS.rows.filter((r) => r.status === "rolled_back")).toHaveLength(2);
+    const t = screen.getByTestId("tile-adoptions");
+    expect(t).toHaveTextContent("Adoptions");
+    expect(t.querySelector(".tile-value")).toHaveTextContent(/^1$/);
+    expect(t).toHaveTextContent("1 rolled back");
+  });
+
+  it("'Reads decided' counts distinct studies, with the frozen-read caption", async () => {
+    stubApi();
+    renderScreen();
+    const t = await screen.findByTestId("tile-decided");
+    // s3_entry_cap (4 rows) and s1_exit_timing (1 row) are two studies.
+    expect(t.querySelector(".tile-value")).toHaveTextContent(/^2$/);
+    expect(t).toHaveTextContent("Studies with a frozen pre-registered read");
+  });
+
+  it("paper-sleeve tile excludes controls and shadow rows", async () => {
+    stubApi();
+    renderScreen();
+    const t = await screen.findByTestId("tile-live-sleeves");
+    expect(t).toHaveTextContent("Paper sleeves (ex. controls)");
+    const expected = MOCK_EXPERIMENTS.rows.filter(
+      (r) =>
+        r.family !== "main_pipeline" &&
+        r.family !== "shadow_arm" &&
+        r.status !== "control" &&
+        r.status !== "not_started" &&
+        r.status !== "unavailable"
+    ).length;
+    expect(t.querySelector(".tile-value")).toHaveTextContent(new RegExp(`^${expected}$`));
+    expect(t).not.toHaveTextContent("shadow");
+  });
+
+  it("the mock sources use the backend's keys", () => {
+    for (const k of ["paper_outcomes", "readiness", "forward_tests", "rule_studies", "promotions", "lab"]) {
+      expect(MOCK_EXPERIMENTS.sources[k]).toBeDefined();
+    }
+    expect(MOCK_EXPERIMENTS.sources.lab_ledger).toBeUndefined();
+    expect(MOCK_EXPERIMENTS.sources["rows:shadow_arm"]?.ok).toBe(false);
   });
 });

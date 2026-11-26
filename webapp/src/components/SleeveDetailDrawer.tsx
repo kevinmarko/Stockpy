@@ -22,8 +22,10 @@ import { Loading, Notice } from "./ui";
  * `role="dialog"` / `aria-modal` here. Its accessible name comes from `aria-labelledby` on the
  * heading. `closedby="any"` (light dismiss: Escape, backdrop click) is a progressive
  * enhancement set through an attribute because TypeScript's JSX types don't know it yet; a
- * backdrop-click handler covers browsers that ignore it. `close`/`cancel` events are synced to
- * the parent's state, and the parent restores focus to the row button that opened it.
+ * backdrop-click handler covers browsers that ignore it. Only the `close` event is synced to
+ * the parent's state (it fires after the dialog has closed and the platform restored focus; a
+ * `cancel` listener would unmount the dialog first and leave focus on <body>), and the parent
+ * restores focus to the row button that opened it.
  *
  * Rendered only while a sleeve is selected (mount → `showModal()`), so it never holds stale
  * detail for a previous sleeve.
@@ -132,12 +134,15 @@ export function buildEdgeChecks(
     const m = Array.isArray(modules) ? modules.find((x) => x.module === name) : undefined;
     if (!m) {
       out.push({ key: "ic", label: "Panel IC agreement", glyph: "—", text: "This module is not in the cross-check window." });
-    } else if (typeof m.ic_mean !== "number") {
+    } else if (m.comparable !== true || typeof m.ic_mean !== "number") {
+      // Nothing was compared (no IC, or no sleeve expectancy to put beside it): never "met".
       out.push({
         key: "ic",
         label: "Panel IC agreement",
         glyph: "—",
-        text: String(m.ic_reason ?? m.sleeve_reason ?? "IC not measurable for this module."),
+        text:
+          [m.sleeve_reason, m.ic_reason].filter((r): r is string => typeof r === "string" && r !== "").join(" ") ||
+          "Not comparable: the sleeve and the panel IC were not both measured.",
       });
     } else {
       const flags = Array.isArray(m.flags) ? (m.flags as string[]) : [];
@@ -187,15 +192,27 @@ export function buildEdgeChecks(
   return out;
 }
 
-function mergeCurves(equity: ExperimentCurvePoint[], control: ExperimentCurvePoint[]) {
-  const byTs = new Map<string, { ts: string; equity: number | null; control: number | null }>();
-  for (const p of equity) byTs.set(p.ts, { ts: p.ts, equity: p.cum_realized_pnl, control: null });
-  for (const p of control) {
-    const cur = byTs.get(p.ts);
-    if (cur) cur.control = p.cum_realized_pnl;
-    else byTs.set(p.ts, { ts: p.ts, equity: null, control: p.cum_realized_pnl });
-  }
-  return [...byTs.values()].sort((a, b) => a.ts.localeCompare(b.ts));
+interface CurveRow {
+  ts: string;
+  equity: number | null;
+  control: number | null;
+}
+
+/** Line the two curves up by sequence, not by timestamp: two closes can share a timestamp and
+ * must stay two points. Points without a timestamp are dropped (the backend counts them in
+ * `curve_skipped`). Rows are ordered by time (stable, so equal timestamps keep their order). */
+export function mergeCurves(equity: ExperimentCurvePoint[], control: ExperimentCurvePoint[]): CurveRow[] {
+  const eq = equity.filter((p): p is ExperimentCurvePoint & { ts: string } => p.ts != null);
+  const ct = control.filter((p): p is ExperimentCurvePoint & { ts: string } => p.ts != null);
+  // Each point becomes its own row so a shared timestamp never collapses two closes.
+  const rows: CurveRow[] = [
+    ...eq.map((p) => ({ ts: p.ts, equity: p.cum_realized_pnl, control: null as number | null })),
+    ...ct.map((p) => ({ ts: p.ts, equity: null as number | null, control: p.cum_realized_pnl })),
+  ];
+  return rows
+    .map((r, i) => ({ r, i, t: Date.parse(r.ts) }))
+    .sort((a, b) => (Number.isNaN(a.t) || Number.isNaN(b.t) ? a.i - b.i : a.t - b.t || a.i - b.i))
+    .map((x) => x.r);
 }
 
 function Section({ title, children, testId }: { title: string; children: ReactNode; testId?: string }) {
@@ -218,9 +235,17 @@ export function SleeveDetailDrawer({ row, onClose }: { row: ExperimentRow; onClo
   );
 
   const onCloseRef = useRef(onClose);
+  const closedRef = useRef(false);
   useEffect(() => {
     onCloseRef.current = onClose;
   });
+
+  // The parent hears about a close once, whichever of the button / backdrop / `close` event gets there first.
+  const fireClose = () => {
+    if (closedRef.current) return;
+    closedRef.current = true;
+    onCloseRef.current();
+  };
 
   // Open as a native modal on mount; light dismiss + event sync.
   useEffect(() => {
@@ -228,19 +253,17 @@ export function SleeveDetailDrawer({ row, onClose }: { row: ExperimentRow; onClo
     if (!dlg) return;
     dlg.setAttribute("closedby", "any");
     if (!dlg.open && typeof dlg.showModal === "function") dlg.showModal();
-    const sync = () => onCloseRef.current();
+    const sync = () => fireClose();
     dlg.addEventListener("close", sync);
-    dlg.addEventListener("cancel", sync);
     return () => {
       dlg.removeEventListener("close", sync);
-      dlg.removeEventListener("cancel", sync);
     };
   }, []);
 
   const requestClose = () => {
     const dlg = dialogRef.current;
     if (dlg?.open) dlg.close();
-    onClose();
+    fireClose();
   };
 
   const detail = detailQ.currentData;
@@ -371,9 +394,9 @@ export function SleeveDetailDrawer({ row, onClose }: { row: ExperimentRow; onClo
                     labelFormatter={(v: unknown) => fmtDateTime(String(v))}
                   />
                   <Legend />
-                  <Line type="monotone" dataKey="equity" name={row.sleeve_id} stroke={theme.accent} strokeWidth={2} dot={false} connectNulls />
+                  <Line type="stepAfter" dataKey="equity" name={row.sleeve_id} stroke={theme.accent} strokeWidth={2} dot={false} connectNulls />
                   {hasControlCurve && (
-                    <Line type="monotone" dataKey="control" name="Control" stroke={theme.textMuted} strokeWidth={2} strokeDasharray="4 4" dot={false} connectNulls />
+                    <Line type="stepAfter" dataKey="control" name="Control" stroke={theme.textMuted} strokeWidth={2} strokeDasharray="4 4" dot={false} connectNulls />
                   )}
                 </LineChart>
               </ResponsiveContainer>
@@ -387,6 +410,11 @@ export function SleeveDetailDrawer({ row, onClose }: { row: ExperimentRow; onClo
           {detail && (detail.curve_skipped ?? 0) > 0 && (
             <p className="muted" style={{ fontSize: "var(--t-footnote)", margin: "var(--s-1-5) 0 0" }} data-testid="sleeve-curve-skipped">
               {detail.curve_skipped} closed trade{detail.curve_skipped === 1 ? "" : "s"} left out of the curve (P&amp;L not recorded).
+            </p>
+          )}
+          {detail?.curve_downsampled != null && (
+            <p className="muted" style={{ fontSize: "var(--t-footnote)", margin: "var(--s-1-5) 0 0" }} data-testid="sleeve-curve-downsampled">
+              Showing {detail.equity_curve.length} of {detail.curve_downsampled} points.
             </p>
           )}
           {detail?.curve_basis && (
@@ -460,8 +488,8 @@ export function SleeveDetailDrawer({ row, onClose }: { row: ExperimentRow; onClo
                 </thead>
                 <tbody>
                   {detail.trades.slice(0, 25).map((t, i) => (
-                    <tr key={`${t.symbol}-${t.exit_ts}-${i}`}>
-                      <th scope="row" style={{ textAlign: "left" }}>{t.symbol}</th>
+                    <tr key={`${t.symbol ?? "—"}-${t.exit_ts}-${i}`}>
+                      <th scope="row" style={{ textAlign: "left" }}>{t.symbol ?? "—"}</th>
                       <td>{fmtDate(t.exit_ts)}</td>
                       <td className="num">{fmtPct(t.realized_pnl_pct, 2, { fromFraction: true, signed: true })}</td>
                       <td className="num">{fmtUsd(t.realized_pnl)}</td>

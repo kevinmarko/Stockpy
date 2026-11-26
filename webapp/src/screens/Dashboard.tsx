@@ -71,13 +71,22 @@ function CockpitCard({
   );
 }
 
+/** What the two `/automation/status` flags mean for orders. With both off the automated pipeline
+ * places NO orders (`resolve_broker_backend()` returns None): real orders go only through the
+ * Robinhood queue, so a bare "live" would overstate what the pipeline does. */
+export function executionModeLabel(a: { advisory_only: boolean; paper_trading: boolean }): string {
+  if (a.advisory_only) return "Advisory only (no orders)";
+  if (a.paper_trading) return "Paper trading";
+  return "Live settings: the pipeline places no orders (real orders go through the Robinhood queue)";
+}
+
 /** Header line: when the last cycle finished and the execution mode, both from the cockpit's
  * own `/automation/status` read. Unknown is "—" with no guess. */
 function CycleHeader() {
   const ctx = useCockpitContext();
   const a = ctx && isSourceLive(ctx.automation) ? ctx.automation.data : null;
   const finished = a?.last_run?.finished_at ?? null;
-  const mode = a == null ? null : a.advisory_only ? "advisory only" : a.paper_trading ? "paper" : "live";
+  const mode = a == null ? null : executionModeLabel(a);
   return (
     <div style={{ color: theme.textSecondary, fontSize: "var(--t-caption)", marginBottom: "var(--s-3)" }} data-testid="today-header">
       Last cycle: {finished ? timeAgo(finished) : "—"} · Mode: {mode ?? "—"}

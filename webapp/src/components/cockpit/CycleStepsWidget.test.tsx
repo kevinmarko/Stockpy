@@ -1,10 +1,13 @@
 import { render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CycleStepsWidget } from "./CycleStepsWidget";
 import { api } from "../../api/client";
 import {
+  MOCK_LAST_CYCLE_CA_ZERO,
+  MOCK_LAST_CYCLE_CANCELLED,
   MOCK_LAST_CYCLE_FAILED,
+  MOCK_LAST_CYCLE_NULLS,
   MOCK_LAST_CYCLE_OK,
   MOCK_LAST_CYCLE_STALE,
   MOCK_LAST_CYCLE_TIMED_OUT,
@@ -22,7 +25,11 @@ function renderWidget(c: LastCycle) {
 }
 
 describe("CycleStepsWidget", () => {
-  afterEach(() => vi.restoreAllMocks());
+  beforeEach(() => vi.useRealTimers());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
 
   it("timed-out cycle: glyph + words per status, 'may still be running', not_reached and skipped have no duration", async () => {
     renderWidget(MOCK_LAST_CYCLE_TIMED_OUT);
@@ -39,13 +46,32 @@ describe("CycleStepsWidget", () => {
     expect(screen.queryByText(/healthy/i)).not.toBeInTheDocument();
   });
 
-  it("shows the cycle age prominently; a record older than 6 h adds the 'may not be the latest' caution", async () => {
+  it("shows the cycle age prominently; a record older than 6 h inside the run window adds the caution", async () => {
+    // Monday 15:00 ET: inside the daemon's weekday 04:00-20:00 ET window.
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-11-26T20:00:00Z").getTime() - 3 * 86400_000 });
     const { unmount } = renderWidget(MOCK_LAST_CYCLE_OK);
     expect(await screen.findByTestId("cycle-age")).toHaveTextContent("Cycle finished");
+    expect(screen.getByTestId("cycle-file-age")).toHaveTextContent("Record age:");
     expect(screen.queryByTestId("cycle-stale")).not.toBeInTheDocument();
     unmount();
     renderWidget(MOCK_LAST_CYCLE_STALE);
     expect(await screen.findByTestId("cycle-stale")).toHaveTextContent("This may not be the latest cycle");
+    expect(screen.getByTestId("cycle-file-age")).toHaveTextContent("Record age:");
+  });
+
+  it("does not warn about a stale record outside the daemon's window (weekend, night) but still shows the age", async () => {
+    // Saturday 10:00 ET.
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-11-28T15:00:00Z").getTime() });
+    const { unmount } = renderWidget(MOCK_LAST_CYCLE_STALE);
+    expect(await screen.findByTestId("cycle-age")).toBeInTheDocument();
+    expect(screen.queryByTestId("cycle-stale")).not.toBeInTheDocument();
+    expect(screen.getByTestId("cycle-file-age")).toHaveTextContent("Record age:");
+    unmount();
+    // Thursday 23:00 ET (04:00 UTC Friday).
+    vi.setSystemTime(new Date("2026-11-27T04:00:00Z"));
+    renderWidget(MOCK_LAST_CYCLE_STALE);
+    expect(await screen.findByTestId("cycle-age")).toBeInTheDocument();
+    expect(screen.queryByTestId("cycle-stale")).not.toBeInTheDocument();
   });
 
   it("failed step shows its error text", async () => {
@@ -120,5 +146,78 @@ describe("CycleStepsWidget", () => {
     );
     expect(await screen.findByText(/HTTP 502/)).toBeInTheDocument();
     expect(screen.queryByTestId("cycle-steps-widget")).not.toBeInTheDocument();
+  });
+});
+
+describe("CycleStepsWidget: nulls, cancelled and the corporate-actions extras", () => {
+  beforeEach(() => vi.useRealTimers());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("null outcome, started time and file age render as honest unknowns", async () => {
+    renderWidget(MOCK_LAST_CYCLE_NULLS);
+    expect(await screen.findByTestId("cycle-summary")).toHaveTextContent("outcome not recorded");
+    expect(screen.getByTestId("cycle-summary")).toHaveTextContent("Started — (not recorded)");
+    expect(screen.getByTestId("cycle-age")).toHaveTextContent("Cycle times not recorded");
+    expect(screen.getByTestId("cycle-file-age")).toHaveTextContent("— (unknown)");
+    expect(screen.queryByTestId("cycle-stale")).not.toBeInTheDocument();
+    expect(screen.getByTestId("cycle-synthetic")).toBeInTheDocument();
+    expect(screen.getByTestId("cycle-extras-reason")).toHaveTextContent("state_snapshot.json not found");
+  });
+
+  it("a tile title falls back from name to step_class to 'step N'", async () => {
+    renderWidget(MOCK_LAST_CYCLE_NULLS);
+    await screen.findByTestId("cycle-steps-widget");
+    expect(screen.getByTestId("cycle-step-1-name")).toHaveTextContent("RunPipelineStep");
+    expect(screen.getByTestId("cycle-step-2-name")).toHaveTextContent("step 2");
+  });
+
+  it("shows underscores as spaces in the label but keeps the raw name in the title", async () => {
+    renderWidget(MOCK_LAST_CYCLE_NULLS);
+    await screen.findByTestId("cycle-steps-widget");
+    const name = screen.getByTestId("cycle-step-3-name");
+    expect(name).toHaveTextContent("strategy forward test paper sleeves pre post session");
+    expect(name).not.toHaveTextContent("_");
+    expect(name).toHaveAttribute("title", "strategy_forward_test_paper_sleeves_pre_post_session");
+  });
+
+  it("a cancelled step and a cancelled outcome say 'cancelled' in words", async () => {
+    renderWidget(MOCK_LAST_CYCLE_NULLS);
+    expect(await screen.findByTestId("cycle-step-3-status")).toHaveTextContent("– cancelled");
+    expect(screen.getByTestId("cycle-step-3")).toHaveAttribute("data-status", "cancelled");
+  });
+
+  it("a cancelled cycle outcome reads 'cancelled'", async () => {
+    renderWidget(MOCK_LAST_CYCLE_CANCELLED);
+    expect(await screen.findByTestId("cycle-summary")).toHaveTextContent("cancelled");
+    expect(screen.getByTestId("cycle-step-1-status")).toHaveTextContent("– cancelled");
+  });
+
+  it("corporate-actions extras show the three counts and link only when one is > 0", async () => {
+    const { unmount } = renderWidget(MOCK_LAST_CYCLE_OK);
+    const li = await screen.findByTestId("cycle-extra-ca");
+    expect(li).toHaveTextContent("1 splits applied");
+    expect(li).toHaveTextContent("2 dividends booked");
+    expect(li).toHaveTextContent("1 split positions skipped");
+    expect(within(li).getByRole("link")).toHaveAttribute("href", "/paper-broker?view=corporate-actions");
+    unmount();
+    renderWidget(MOCK_LAST_CYCLE_CA_ZERO);
+    const zero = await screen.findByTestId("cycle-extra-ca");
+    expect(zero).toHaveTextContent("0 splits applied");
+    expect(zero).not.toHaveTextContent("recorded");
+    expect(within(zero).queryByRole("link")).toBeNull();
+  });
+
+  it("a missing count in the block is '—', not 0", async () => {
+    renderWidget({
+      ...MOCK_LAST_CYCLE_OK,
+      extras: { ...MOCK_LAST_CYCLE_OK.extras, paper_corporate_actions: { splits_applied: 1 } },
+    });
+    const li = await screen.findByTestId("cycle-extra-ca");
+    expect(li).toHaveTextContent("1 splits applied");
+    expect(li).toHaveTextContent("— dividends booked");
+    expect(li).toHaveTextContent("— split positions skipped");
   });
 });

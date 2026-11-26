@@ -96,16 +96,28 @@ const muted = { color: theme.textMuted } as const;
 function Tiles({ data }: { data: ExperimentsSnapshot }) {
   const rows = data.rows;
   const tr = data.track_record;
-  const live = rows.filter((r) => r.family !== "main_pipeline" && r.status !== "not_started" && r.status !== "unavailable");
+  // Paper sleeves only: controls are baselines and shadow legs are virtual (no capital).
+  const live = rows.filter(
+    (r) =>
+      r.family !== "main_pipeline" &&
+      r.family !== "shadow_arm" &&
+      r.status !== "control" &&
+      r.status !== "not_started" &&
+      r.status !== "unavailable"
+  );
   const liveByFamily = FAMILY_ORDER.filter((f) => f !== "main_pipeline")
     .map((f) => [f, live.filter((r) => r.family === f).length] as const)
     .filter(([, n]) => n > 0);
   const decided = rows.filter((r) => r.status === "decided" || r.status === "adopted" || r.status === "rolled_back");
+  // One study is one read: count distinct groups, not the arms that share it.
+  const decidedStudies = new Set(decided.map((r) => r.group ?? r.sleeve_id));
   const modules = rows.filter((r) => r.family === "module_sleeve" && r.status !== "control");
   const measurable = modules.filter((r) => r.control?.excess_pct != null);
   const beating = measurable.filter((r) => (r.control?.excess_pct ?? 0) > 0);
-  const adopted = rows.filter((r) => r.status === "adopted");
-  const rolledBack = rows.filter((r) => r.status === "rolled_back");
+  // One promotion is applied to both the rulearm/ and the shadow/ row of an arm: count (group, arm) once.
+  const armKey = (r: ExperimentRow) => `${r.group ?? ""}|${r.sleeve_id.split("/").pop() ?? r.sleeve_id}`;
+  const adopted = new Set(rows.filter((r) => r.status === "adopted").map(armKey));
+  const rolledBack = new Set(rows.filter((r) => r.status === "rolled_back").map(armKey));
   const pace = tr.kelly_pace;
 
   return (
@@ -124,7 +136,7 @@ function Tiles({ data }: { data: ExperimentsSnapshot }) {
         </div>
       </div>
       <div className="tile" data-testid="tile-live-sleeves">
-        <div className="tile-label">Live sleeves</div>
+        <div className="tile-label">Paper sleeves (ex. controls)</div>
         <div className="tile-value num">{live.length}</div>
         <div style={{ ...muted, fontSize: "var(--t-footnote)", marginTop: 4 }}>
           {liveByFamily.length ? liveByFamily.map(([f, n]) => `${n} ${FAMILY_SHORT[f]}`).join(" · ") : "None running."}
@@ -132,8 +144,8 @@ function Tiles({ data }: { data: ExperimentsSnapshot }) {
       </div>
       <div className="tile" data-testid="tile-decided">
         <div className="tile-label">Reads decided</div>
-        <div className="tile-value num">{decided.length}</div>
-        <div style={{ ...muted, fontSize: "var(--t-footnote)", marginTop: 4 }}>Studies with a pre-registered read.</div>
+        <div className="tile-value num">{decidedStudies.size}</div>
+        <div style={{ ...muted, fontSize: "var(--t-footnote)", marginTop: 4 }}>Studies with a frozen pre-registered read.</div>
       </div>
       <div className="tile" data-testid="tile-beating">
         <div className="tile-label">Beating control</div>
@@ -146,9 +158,9 @@ function Tiles({ data }: { data: ExperimentsSnapshot }) {
       </div>
       <div className="tile" data-testid="tile-adoptions">
         <div className="tile-label">Adoptions</div>
-        <div className="tile-value num">{adopted.length}</div>
+        <div className="tile-value num">{adopted.size}</div>
         <div style={{ ...muted, fontSize: "var(--t-footnote)", marginTop: 4 }}>
-          {rolledBack.length ? `${rolledBack.length} rolled back` : "None rolled back."}
+          {rolledBack.size ? `${rolledBack.size} rolled back` : "None rolled back."}
         </div>
       </div>
     </div>
@@ -241,16 +253,31 @@ export function Experiments() {
         <>
           <Tiles data={data} />
 
-          {!data.ledgers.lab.started && (
+          {data.error && (
+            <Notice variant="warn" style={{ marginBottom: "var(--s-3)" }} data-testid="experiments-error-notice">
+              <span>Experiments could not be read, so nothing below is complete: {data.error}</span>
+            </Notice>
+          )}
+          {(["main", "shadow"] as const).map((k) =>
+            data.ledgers[k].available === false ? (
+              <Notice key={k} variant="warn" style={{ marginBottom: "var(--s-3)" }} data-testid={`ledger-unavailable-${k}`}>
+                <span>
+                  The {k} ledger is unavailable: {data.ledgers[k].reason ?? "no reason given"}
+                </span>
+              </Notice>
+            ) : null
+          )}
+          {data.ledgers.lab.available && data.ledgers.lab.started !== true && (
             <Notice variant="info" style={{ marginBottom: "var(--s-3)" }} data-testid="lab-ledger-notice">
               <span>
                 Lab arms are a separate paper ledger with their own cash, not the main account.{" "}
-                {data.ledgers.lab.reason ?? "The lab ledger has not started."}
+                {data.ledgers.lab.reason ??
+                  (data.ledgers.lab.started === false ? "The lab ledger has not started." : "Whether the lab ledger has started is unknown.")}
                 {data.ledgers.lab.start_date ? ` Planned start ${fmtDate(data.ledgers.lab.start_date)}.` : ""}
               </span>
             </Notice>
           )}
-          {data.ledgers.lab.started && (
+          {data.ledgers.lab.available && data.ledgers.lab.started === true && (
             <p className="muted" style={{ fontSize: "var(--t-footnote)", margin: "0 0 var(--s-3)" }} data-testid="lab-ledger-note">
               Lab arms trade a separate paper ledger ({fmtUsd(data.ledgers.lab.arm_cash)} per arm), not the main account.
             </p>

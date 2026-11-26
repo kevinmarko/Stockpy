@@ -6035,18 +6035,6 @@ export type ExperimentStatus =
 /** What `n_needed` counts. Progress is only computed when it counts the same thing as `n_closed` (trades). */
 export type ExperimentUnit = "trades" | "entries" | "days" | "legs";
 
-/** sizing/kelly_pace.py's pace block (via paper_outcomes). Every field may be absent or null. */
-export interface ExperimentKellyPace {
-  status?: string | null;
-  reason?: string | null;
-  projected_date?: string | null;
-  trades_per_week?: number | null;
-  n_sample?: number | null;
-  trades_needed?: number | null;
-  kelly_min_trades?: number | null;
-  basis?: string | null;
-}
-
 export interface ExperimentControlRef {
   sleeve_id: string | null;
   /** Fraction. Excess expectancy over the control; null when unmeasured. */
@@ -6092,19 +6080,21 @@ export interface ExperimentSourceStatus {
 export interface ExperimentLedgerStatus {
   available: boolean;
   reason: string | null;
-  /** Lab ledger only. */
-  started?: boolean;
+  /** Lab ledger only. null = unknown (not the same as "not started"). */
+  started?: boolean | null;
   start_date?: string | null;
   arm_cash?: number | null;
 }
 
 export interface ExperimentsSnapshot {
+  /** Set when the whole route fell back to an empty snapshot: why (render a warn notice). */
+  error?: string | null;
   generated_at: string;
   basis_note: string | null;
   track_record: {
     closed: number | null;
     target: number | null;
-    kelly_pace: ExperimentKellyPace | null;
+    kelly_pace: KellyPace | null;
     reason: string | null;
   };
   ledgers: {
@@ -6117,7 +6107,7 @@ export interface ExperimentsSnapshot {
 }
 
 export interface ExperimentTrade {
-  symbol: string;
+  symbol: string | null;
   entry_ts: string | null;
   exit_ts: string | null;
   /** Fraction. */
@@ -6129,7 +6119,8 @@ export interface ExperimentTrade {
 }
 
 export interface ExperimentCurvePoint {
-  ts: string;
+  /** null points are dropped by the UI (the backend counts them in `curve_skipped`). */
+  ts: string | null;
   cum_realized_pnl: number | null;
 }
 
@@ -6147,6 +6138,8 @@ export interface ExperimentDetail {
   control_sleeve_id: string | null;
   /** Closed trades left out of the curve because their P&L is null. */
   curve_skipped: number | null;
+  /** Total points before downsampling; set only when the curve was downsampled. */
+  curve_downsampled?: number | null;
   curve_basis: string | null;
   partial_fills: { orders: number | null; partial: number | null; reason: string | null };
   impact: { bps: number | null; reason: string | null };
@@ -6170,6 +6163,8 @@ export interface DiagnosticIndexItem {
 
 export interface DiagnosticsIndex {
   items: DiagnosticIndexItem[];
+  /** Why the index could not be built (items is then empty). */
+  reason?: string | null;
 }
 
 export interface DiagnosticHeadlineItem {
@@ -6203,14 +6198,14 @@ export interface DiagnosticCard {
 // C-3 (GET /today/changes) of .claude/ui_rewire_cockpit_experiments_diagnostics_implementation_plan.md.
 // `?`/null in the plan = nullable here. Unmeasured is null + a reason, never 0.
 
-export type CycleStepStatus = "ran" | "skipped" | "failed" | "timed_out" | "not_reached";
-export type CycleOutcome = "succeeded" | "failed" | "timed_out";
+export type CycleStepStatus = "ran" | "skipped" | "failed" | "timed_out" | "not_reached" | "cancelled";
+export type CycleOutcome = "succeeded" | "failed" | "timed_out" | "cancelled";
 
 export interface CycleStepRecord {
   /** Position in the pipeline; the UI keys rows by it (two steps share the name "execution"). */
   index: number;
-  name: string;
-  step_class: string;
+  name: string | null;
+  step_class: string | null;
   status: CycleStepStatus;
   /** null for skipped / not_reached steps. */
   duration_seconds: number | null;
@@ -6236,12 +6231,12 @@ export interface CycleExtras {
 export interface LastCycleAvailable {
   available: true;
   reason: null;
-  cycle_started_at: string;
+  cycle_started_at: string | null;
   cycle_finished_at: string | null;
   /** Age of the cycle_steps.json file in seconds; null when unknown. */
   file_age_seconds?: number | null;
-  outcome: CycleOutcome;
-  data_is_synthetic: boolean;
+  outcome: CycleOutcome | null;
+  data_is_synthetic: boolean | null;
   total_seconds: number | null;
   steps: CycleStepRecord[];
   extras: CycleExtras;
@@ -6287,7 +6282,7 @@ export interface CorporateActionRow {
   positions_applied: number | null;
   positions_skipped: number | null;
   shadow_legs_adjusted?: number | null;
-  detail_json?: Record<string, unknown> | null;
+  detail_json?: Record<string, unknown> | string | null;
   effects: CorporateActionEffect[];
 }
 
@@ -6348,7 +6343,9 @@ export interface TodayChangesSource {
 
 export interface TodayChanges {
   generated_at: string;
-  since: string;
+  since: string | null;
+  /** Count of older info events cut from `events`. */
+  truncated_info?: number;
   /** Attention events actually found; null when the whole route fell back (render "—"). */
   needs_attention_count: number | null;
   /** false when corporate_actions, stuck_exits or agentic failed: the count may be incomplete. */

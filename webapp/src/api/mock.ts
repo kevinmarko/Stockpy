@@ -10423,8 +10423,8 @@ export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
     closed: 38,
     target: 50,
     kelly_pace: {
-      status: "ok",
-      reason: null,
+      status: "projected",
+      reason: "12 more trades at 4.20/week (straight line from the last 4.0 weeks)",
       projected_date: "2026-12-18",
       trades_per_week: 4.2,
       n_sample: 38,
@@ -10463,6 +10463,15 @@ export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
       metrics_n: 31, metrics_reason: null,
       control: { sleeve_id: "module/control_random", excess_pct: 0.004, reason: null },
       status: "ready", budget: 5000,
+    }),
+    fe2Row({
+      sleeve_id: "module/lowvol", family: "module_sleeve", group: "modules", ledger: "main",
+      n_closed: 3, n_open: 1, n_needed: 10, n_unit: "trades", n_needed_basis: "min_n.sharpe",
+      progress: 0.3, eta_date: null, eta_reason: null,
+      win_rate: null, expectancy_pct: null, sharpe_proxy: null, total_realized_pnl: 12.0,
+      metrics_n: 3, metrics_reason: "3 closed trades; rate metrics need at least 10.",
+      control: { sleeve_id: "module/control_random", excess_pct: null, reason: "Too few closed trades to compare with the control." },
+      status: "collecting", budget: 5000,
     }),
     fe2Row({
       sleeve_id: "module/value", family: "module_sleeve", group: "modules", ledger: "main",
@@ -10544,6 +10553,27 @@ export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
       status: "rolled_back", verdict: "arm_better", verdict_reason: "Adopted after the read, then rolled back by the operator.",
       doc_path: "docs/experiments/s3_entry_rules.md", budget: 5000,
     }),
+    // The same promotion is applied to the shadow/ row of the arm as well: counted once in the tiles.
+    fe2Row({
+      sleeve_id: "shadow/s3_entry_cap/arm_c", family: "shadow_arm", group: "s3_entry_cap", ledger: "shadow",
+      n_closed: 34, n_open: 0, n_needed: 30, n_unit: "legs", n_needed_basis: "sample_eta.planned_n_field",
+      progress: null, eta_date: null, eta_reason: "reached",
+      win_rate: 0.6, expectancy_pct: 0.011, sharpe_proxy: 1.5, total_realized_pnl: null,
+      metrics_n: 34, metrics_reason: null,
+      control: { sleeve_id: "shadow/s3_entry_cap/control", excess_pct: 0.006, reason: null },
+      status: "adopted", verdict: "arm_better", verdict_reason: "Pre-registered read: arm beat the control at the read point.",
+      doc_path: "docs/experiments/s3_entry_rules.md", budget: null,
+    }),
+    fe2Row({
+      sleeve_id: "shadow/s3_entry_cap/arm_d", family: "shadow_arm", group: "s3_entry_cap", ledger: "shadow",
+      n_closed: 31, n_open: 0, n_needed: 30, n_unit: "legs", n_needed_basis: "sample_eta.planned_n_field",
+      progress: null, eta_date: null, eta_reason: "reached",
+      win_rate: 0.45, expectancy_pct: -0.004, sharpe_proxy: -0.2, total_realized_pnl: null,
+      metrics_n: 31, metrics_reason: null,
+      control: { sleeve_id: "shadow/s3_entry_cap/control", excess_pct: -0.009, reason: null },
+      status: "rolled_back", verdict: "arm_better", verdict_reason: "Adopted after the read, then rolled back by the operator.",
+      doc_path: "docs/experiments/s3_entry_rules.md", budget: null,
+    }),
     fe2Row({
       sleeve_id: "shadow/s1_exit_timing/arm_a", family: "shadow_arm", group: "s1_exit_timing", ledger: "shadow",
       n_closed: 40, n_open: 0, n_needed: 40, n_unit: "legs", n_needed_basis: "sample_eta.planned_n_field",
@@ -10567,7 +10597,11 @@ export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
     paper_outcomes: { ok: true, reason: null },
     forward_tests: { ok: true, reason: null },
     rule_studies: { ok: false, reason: "rule studies unavailable: ImportError: No module named 'pilots.rule_studies'" },
-    lab_ledger: { ok: true, reason: null },
+    readiness: { ok: true, reason: null },
+    promotions: { ok: true, reason: null },
+    lab: { ok: true, reason: null },
+    // A family whose row builder raised: its rows are missing, the others are intact.
+    "rows:shadow_arm": { ok: false, reason: "RuntimeError: shadow ledger read failed" },
   },
 };
 
@@ -10578,11 +10612,24 @@ export const MOCK_EXPERIMENTS_EMPTY: ExperimentsSnapshot = {
   track_record: { closed: null, target: null, kelly_pace: null, reason: "Readiness is unavailable." },
   ledgers: {
     main: { available: false, reason: "paper ledger unreadable" },
-    lab: { available: false, reason: "lab ledger unreadable", started: false },
+    lab: { available: false, reason: "lab ledger unreadable", started: null },
     shadow: { available: false, reason: "shadow ledger unreadable" },
   },
   rows: [],
   sources: { paper_outcomes: { ok: false, reason: "paper outcomes unavailable: OperationalError: no such table" } },
+  // pilots/experiments.py::_empty: the whole route fell back; `error` carries the reason.
+  error: "experiments could not be computed: OperationalError: database is locked",
+};
+
+/** Lab ledger availability unknown (`started: null`) with a readable lab, and an unavailable shadow ledger. */
+export const MOCK_EXPERIMENTS_LEDGER_STATES: ExperimentsSnapshot = {
+  ...MOCK_EXPERIMENTS_EMPTY,
+  error: null,
+  ledgers: {
+    main: { available: false, reason: "paper ledger unreadable" },
+    lab: { available: true, reason: null, started: null, start_date: null, arm_cash: null },
+    shadow: { available: false, reason: "shadow ledger unreadable" },
+  },
 };
 
 function fe2Trades(n: number): ExperimentTrade[] {
@@ -10633,6 +10680,21 @@ export const MOCK_EXPERIMENT_DETAILS: Record<string, ExperimentDetail> = {
     equity_curve: fe2Curve([41.3, 60.1, 55.0, 92.4, 150.2, 212.4]),
     control_curve: fe2Curve([12.0, 20.5, 31.0, 28.0, 44.0, 55.1]),
     partial_fills: { orders: 62, partial: 1, reason: null },
+  }),
+  // Curve edge cases: two closes at the same timestamp, a null-ts point, a downsampled curve, a null symbol.
+  "module/lowvol": fe2Detail({
+    sleeve_id: "module/lowvol",
+    family: "module_sleeve",
+    curve_skipped: 1,
+    curve_downsampled: 480,
+    trades: [{ ...fe2Trades(1)[0], symbol: null }],
+    equity_curve: [
+      { ts: "2026-11-04T20:00:00+00:00", cum_realized_pnl: 10 },
+      { ts: "2026-11-04T20:00:00+00:00", cum_realized_pnl: 25 },
+      { ts: null, cum_realized_pnl: 30 },
+      { ts: "2026-11-09T20:00:00+00:00", cum_realized_pnl: 18 },
+    ],
+    control_curve: fe2Curve([5, 9]),
   }),
   main_pipeline: fe2Detail({
     sleeve_id: "main_pipeline",
@@ -10711,10 +10773,34 @@ export const MOCK_DIAGNOSTICS_INDEX: DiagnosticsIndex = {
     { id: "signal_influence", group: "signals", title: "Signal influence", question: "How much does each module move the combined score?", source: "computed" },
     { id: "sleeve_ic", group: "signals", title: "Sleeve vs panel IC", question: "Does each module's paper sleeve agree with its cross-sectional IC?", source: "computed" },
     { id: "ic_coverage", group: "signals", title: "IC coverage", question: "Which modules have enough IC history for dynamic weights?", source: "snapshot" },
+    { id: "forecast_honest_n", group: "signals", title: "Forecast honest N", question: "How many independent outcomes back each horizon's forecast-vs-naive numbers?", source: "computed" },
     { id: "paper_cost_calibration", group: "costs", title: "Paper cost calibration", question: "Do the paper fills' modeled costs match the observed spreads?", source: "artifact" },
     { id: "v3x_tail_attribution", group: "costs", title: "V3X tail attribution", question: "Which days drive the V3X rule's tail losses?", source: "artifact" },
     { id: "fill_realism", group: "costs", title: "Fill realism", question: "How often do paper orders fill only partly?", source: "store" },
   ],
+};
+
+/** The index itself could not be built: no items, and why. */
+export const MOCK_DIAGNOSTICS_INDEX_FAILED: DiagnosticsIndex = {
+  items: [],
+  reason: "diagnostics registry unreadable: ImportError: No module named 'shared.research_diagnostics'",
+};
+
+/** The card envelope when the backend module failed to import: group/title/question/source are null. */
+export const MOCK_DIAGNOSTIC_IMPORT_FAILED: DiagnosticCard = {
+  id: "import_failed_demo",
+  group: null,
+  title: null,
+  question: null,
+  source: null,
+  available: false,
+  reason: "diagnostic module import failed: ImportError: cannot import name 'build_demo'",
+  cached: false,
+  computed_at: null,
+  sample: null,
+  headline: [],
+  how_to_produce: null,
+  detail: null,
 };
 
 function fe2Card(
@@ -10792,11 +10878,23 @@ export const MOCK_DIAGNOSTICS: Record<string, DiagnosticCard> = {
       rank_correlation_reason: null,
       control: { sleeve_expectancy_pct: 0.005, reason: null },
       modules: [
-        { module: "momentum", sleeve_n_measured: 31, sleeve_expectancy_pct: 0.009, sleeve_excess_vs_control_pct: 0.004, ic_n_days: 18, ic_mean: 0.04, flags: [], sleeve_reason: null, ic_reason: null },
-        { module: "quality", sleeve_n_measured: 22, sleeve_expectancy_pct: -0.003, sleeve_excess_vs_control_pct: -0.002, ic_n_days: 18, ic_mean: 0.06, flags: ["ic_positive_sleeve_losing"], sleeve_reason: null, ic_reason: null },
-        { module: "value", sleeve_n_measured: null, sleeve_expectancy_pct: null, sleeve_excess_vs_control_pct: null, ic_n_days: 6, ic_mean: null, flags: [], sleeve_reason: "4 closes in the window; at least 10 are needed.", ic_reason: "6 IC days; at least 10 are needed." },
+        { module: "momentum", sleeve_n_measured: 31, sleeve_expectancy_pct: 0.009, sleeve_excess_vs_control_pct: 0.004, ic_n_days: 18, ic_mean: 0.04, flags: [], comparable: true, sleeve_reason: null, ic_reason: null },
+        { module: "quality", sleeve_n_measured: 22, sleeve_expectancy_pct: -0.003, sleeve_excess_vs_control_pct: -0.002, ic_n_days: 18, ic_mean: 0.06, flags: ["ic_positive_sleeve_losing"], comparable: true, sleeve_reason: null, ic_reason: null },
+        { module: "value", sleeve_n_measured: null, sleeve_expectancy_pct: null, sleeve_excess_vs_control_pct: null, ic_n_days: 6, ic_mean: null, flags: [], comparable: false, sleeve_reason: "4 closes in the window; at least 10 are needed.", ic_reason: "6 IC days; at least 10 are needed." },
+        // A numeric IC but no sleeve expectancy: nothing was compared, so it is "not measurable", never "met".
+        { module: "lowvol", sleeve_n_measured: 3, sleeve_expectancy_pct: null, sleeve_excess_vs_control_pct: null, ic_n_days: 18, ic_mean: 0.05, flags: [], comparable: false, sleeve_reason: "3 sleeve closes in the window; at least 10 are needed.", ic_reason: null },
       ],
     },
+  }),
+  // computed: independent outcomes per horizon, not the raw pair count.
+  forecast_honest_n: fe2Card("forecast_honest_n", {
+    sample: { n: 1260, n_effective: 21, note: "h=5d, matched pairs: 1260 raw (symbol, day) pairs over 105 origin dates ~ 21 independent 5-day windows (dates / h)." },
+    headline: [
+      { label: "Raw pairs (h=5d)", value: 1260, unit: null, tone: null },
+      { label: "Distinct origin dates (h=5d)", value: 105, unit: "dates", tone: null },
+      { label: "Independent windows (h=5d)", value: 21, unit: null, tone: null },
+    ],
+    detail: { window_days: 120, min_price: 5, horizons: [{ horizon_days: 5, basis: "matched", raw_pairs: 1260, distinct_dates: 105, independent_windows: 21, reason: null }] },
   }),
   // snapshot with several null headline values.
   ic_coverage: fe2Card("ic_coverage", {
@@ -14711,7 +14809,7 @@ function fe1Steps(
 }
 
 const FE1_EXTRAS: LastCycleAvailable["extras"] = {
-  paper_corporate_actions: { applied: 2, skipped: 1, session: "2026-11-26" },
+  paper_corporate_actions: { splits_applied: 1, dividends_booked: 2, split_positions_skipped: 1, session: "2026-11-26" },
   paper_stuck_exits: [{ symbol: "XYZ", strategy_id: "main_pipeline", last_rejected_at: fe1Ago(3600) }],
   paper_partial_exits: [],
   // Honest "unknown": the file is absent, so no count (never entry_count 0).
@@ -14771,6 +14869,54 @@ export const MOCK_LAST_CYCLE_OK: LastCycleAvailable = {
     ["ran", 1.9, null],
     ["ran", 0.6, null],
     ["ran", 0.8, null],
+  ]),
+};
+
+/** An all-zero corporate-actions block: nothing was applied, so no link to the tab. */
+export const MOCK_LAST_CYCLE_CA_ZERO: LastCycleAvailable = {
+  ...MOCK_LAST_CYCLE_OK,
+  extras: {
+    ...MOCK_LAST_CYCLE_OK.extras,
+    paper_corporate_actions: { splits_applied: 0, dividends_booked: 0, split_positions_skipped: 0, session: "2026-11-26" },
+  },
+};
+
+/** Every nullable field null/odd at once: outcome and ages unknown, snapshot unread, a synthetic
+ * cycle, a nameless step, a long underscore name and a cancelled step. */
+export const MOCK_LAST_CYCLE_NULLS: LastCycleAvailable = {
+  available: true,
+  reason: null,
+  cycle_started_at: null,
+  cycle_finished_at: null,
+  file_age_seconds: null,
+  outcome: null,
+  data_is_synthetic: true,
+  total_seconds: null,
+  steps: [
+    { index: 0, name: "data", step_class: "AsyncDataFetchStep", status: "ran", duration_seconds: 12.3, error: null },
+    { index: 1, name: null, step_class: "RunPipelineStep", status: "ran", duration_seconds: 80.1, error: null },
+    { index: 2, name: null, step_class: null, status: "ran", duration_seconds: 1.5, error: null },
+    { index: 3, name: "strategy_forward_test_paper_sleeves_pre_post_session", step_class: "StrategyForwardTestStep", status: "cancelled", duration_seconds: null, error: null },
+    { index: 4, name: "state_snapshot", step_class: "StateSnapshotStep", status: "not_reached", duration_seconds: null, error: null },
+  ],
+  extras: {
+    paper_corporate_actions: null,
+    paper_stuck_exits: null,
+    paper_partial_exits: null,
+    dead_letter_count: null,
+    dead_letter_reason: "dead_letter.json not found",
+    snapshot_timestamp: null,
+    snapshot_reason: "state_snapshot.json not found",
+  },
+};
+
+/** The cycle was cancelled (shutdown or a newer run): outcome and a step say so. */
+export const MOCK_LAST_CYCLE_CANCELLED: LastCycleAvailable = {
+  ...MOCK_LAST_CYCLE_TIMED_OUT,
+  outcome: "cancelled",
+  steps: fe1Steps([
+    ["ran", 108.2, null],
+    ["cancelled", null, null],
   ]),
 };
 
@@ -14884,6 +15030,7 @@ function fe1TodayChanges(): TodayChanges {
   return {
     generated_at: new Date().toISOString(),
     since: fe1Ago(86400),
+    truncated_info: 3,
     needs_attention_count: 2,
     attention_complete: true,
     notes: ["since was older than the 7-day limit and was clamped"],
@@ -14933,6 +15080,18 @@ function fe1TodayChanges(): TodayChanges {
         link: "/agentic",
       },
       {
+        // Standing WITH a timestamp (last evaluated 30 min ago): still current state, never "new".
+        ts: fe1Ago(1800),
+        kind: "stuck_exit",
+        severity: "attention",
+        standing: true,
+        title: "ABC exit has been stuck since yesterday",
+        detail: "standing state, re-evaluated each cycle",
+        symbol: "ABC",
+        strategy_id: "main_pipeline",
+        link: null,
+      },
+      {
         // Standing: an attention row with no timestamp is current state, never "new".
         ts: null,
         kind: "corporate_action_attention",
@@ -14970,7 +15129,7 @@ export function mockTodayChangesIncomplete(): TodayChanges {
 
 /** The whole route fell back: no count at all. */
 export function mockTodayChangesFallback(): TodayChanges {
-  return { ...fe1TodayChanges(), needs_attention_count: null, attention_complete: false, events: [], sources: {} };
+  return { ...fe1TodayChanges(), since: null, truncated_info: 0, needs_attention_count: null, attention_complete: false, events: [], sources: {} };
 }
 
 /** An old cycle record (stale file) for the "may not be the latest cycle" caution. */
@@ -14987,7 +15146,7 @@ function fe1FilterChanges(since: string | undefined, limit: number): TodayChange
   const events = base.events
     .filter((e) => e.ts == null || (Number.isFinite(sinceMs) ? new Date(e.ts).getTime() >= sinceMs : true))
     .slice(0, Math.max(1, limit));
-  return { ...base, since: since ?? base.since, events };
+  return { ...base, since: since ?? base.since ?? null, events };
 }
 
 // Readiness honesty variants for the expanded track-record card (the default MOCK_READINESS
