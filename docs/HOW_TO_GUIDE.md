@@ -675,9 +675,27 @@ Paper trading = running with real market data and real logic, but simulated mone
   entry, and its orders and closed trades. **Buy** / **Sell** open the Trade tab with it quoted.
 - **Trade**: Quick Trade for any FMP-quotable symbol (manual, paper only).
 - **Orders**, **Closed trades** (with the Autopsy link) and **Trade quality controls**.
+- **Lab ledger**: the paper lab's own, separate paper account (see below).
 
 Values that can't be measured (no quote, no entry ATR, no stored prices) say "unavailable" with the
 reason rather than showing 0.
+
+### The paper-lab ledger
+
+The paper lab (`docs/experiments/lab_README.md`) tests whole strategies in their own sleeves. Those
+sleeves trade a **separate paper account**, not the main one: its own cash, which the main pipeline
+and the other sleeves can never spend, and which the lab can never take from them. Lab trades never
+count toward the paper track record or position sizing.
+
+- **Size:** `PAPER_LAB_ARM_CASH` ($5,000 per arm) inside a ledger that starts with
+  `PAPER_LAB_STARTING_CASH` ($100,000: 15 possible arms need $75,000, plus a cushion). Changing the setting later never re-seeds an existing ledger; to resize
+  the lab before it has traded, run `python scripts/paper_lab_ledger.py --set-starting-cash N
+  --reason "..."` (refused once the lab has traded; every change is logged).
+- **When:** the daemon creates the ledger when it starts; the lab sleeves trade from
+  `PAPER_LAB_START_DATE` (2027-01-04).
+- **Where it lives:** `~/.stockpy_local/paper_lab.db`, next to the main database. Back up both.
+- **Where to see it:** Paper Broker → **Lab ledger**. It is read-only: no manual trade and no reset.
+  The settings are under Settings → Paper Broker → Paper-lab ledger.
 
 ### Paper trading sessions
 

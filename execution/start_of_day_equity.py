@@ -48,13 +48,28 @@ logger = logging.getLogger(__name__)
 
 FILENAME = "start_of_day_equity.json"
 
+#: One file per paper ledger (2026-11-25): the paper-lab ledger
+#: (execution/paper_lab_ledger.py) has its own equity, so its daily loss
+#: limit must not read the main account's start-of-day value, or the reverse.
+#: "main" keeps the original file name.
+LEDGER_FILENAMES = {
+    "main": FILENAME,
+    "lab": "start_of_day_equity_lab.json",
+}
 
-def _path(output_dir: Optional[Any] = None) -> Path:
+
+def _check_ledger(ledger: str) -> None:
+    if ledger not in LEDGER_FILENAMES:
+        raise ValueError(f"unknown paper ledger {ledger!r}; expected one of {sorted(LEDGER_FILENAMES)}")
+
+
+def _path(output_dir: Optional[Any] = None, ledger: str = "main") -> Path:
+    _check_ledger(ledger)
     if output_dir is None:
         from settings import settings
 
         output_dir = settings.OUTPUT_DIR
-    return Path(output_dir) / FILENAME
+    return Path(output_dir) / LEDGER_FILENAMES[ledger]
 
 
 def _now(now: Optional[datetime]) -> datetime:
@@ -75,10 +90,14 @@ def _positive_finite(value: Any) -> Optional[float]:
     return f if math.isfinite(f) and f > 0 else None
 
 
-def get(now: Optional[datetime] = None, *, output_dir: Optional[Any] = None) -> Optional[float]:
-    """The saved start-of-day equity for ``now``'s ET session, else None. Never raises."""
+def get(now: Optional[datetime] = None, *, output_dir: Optional[Any] = None,
+        ledger: str = "main") -> Optional[float]:
+    """The saved start-of-day equity for ``now``'s ET session on ``ledger``
+    ("main" or "lab"), else None. Never raises, except ValueError for an
+    unknown ledger (a programming error, not a data gap)."""
+    _check_ledger(ledger)
     try:
-        path = _path(output_dir)
+        path = _path(output_dir, ledger)
         if not path.exists():
             return None
         doc = json.loads(path.read_text(encoding="utf-8"))
@@ -96,6 +115,7 @@ def record_if_new_session(
     *,
     synthetic: bool = False,
     output_dir: Optional[Any] = None,
+    ledger: str = "main",
 ) -> Optional[float]:
     """Save ``equity`` as this ET session's start-of-day equity if none is saved yet.
 
@@ -104,7 +124,8 @@ def record_if_new_session(
     not finite/positive, a synthetic cycle, or a failed write). Never raises.
     """
     now = _now(now)
-    existing = get(now, output_dir=output_dir)
+    _check_ledger(ledger)  # ValueError for an unknown ledger, before any write
+    existing = get(now, output_dir=output_dir, ledger=ledger)
     if existing is not None:
         return existing
     if synthetic:
@@ -119,7 +140,7 @@ def record_if_new_session(
     try:
         from reporting.atomic_write import atomic_write_json
 
-        atomic_write_json(_path(output_dir), {
+        atomic_write_json(_path(output_dir, ledger), {
             "session_date": _session_key(now),
             "equity": value,
             "recorded_at": now.astimezone(timezone.utc).isoformat() if now.tzinfo else now.isoformat(),
@@ -127,5 +148,6 @@ def record_if_new_session(
     except Exception as exc:  # noqa: BLE001 -- a failed write leaves the value missing (gate fails closed)
         logger.warning("start_of_day_equity: could not save the start-of-day equity (%s).", exc)
         return None
-    logger.info("start_of_day_equity: recorded %.2f for ET session %s.", value, _session_key(now))
+    logger.info("start_of_day_equity: recorded %.2f for ET session %s (%s ledger).",
+                value, _session_key(now), ledger)
     return value

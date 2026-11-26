@@ -678,6 +678,12 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "LIVE_TRADE_APPROVAL_ENABLED",
     "PAPER_BROKER_WRITES_ENABLED",
     "FMP_PAPER_STARTING_CASH",
+    # Paper-lab ledger (execution/paper_lab_ledger.py, 2026-11-25) — paper only.
+    # PAPER_LAB_DATABASE_URL is NOT here: a DSN, in SECRET_KEYS below.
+    "PAPER_LAB_LEDGER_ENABLED",
+    "PAPER_LAB_STARTING_CASH",
+    "PAPER_LAB_ARM_CASH",
+    "PAPER_LAB_START_DATE",
     # Fields flagged by scripts/auditor/stockpy_codebase_auditor.py's
     # undeclared_env_var check (2026-08) — non-secret tunables.
     "WATCHLIST",                # comma-separated ticker list; see main._load_watchlist()
@@ -790,6 +796,9 @@ SECRET_KEYS: tuple[str, ...] = (
     # grants) for db_config.create_readonly_db_engine(). Same treatment as
     # DATABASE_URL — may embed credentials, never logged, never GUI-writable.
     "MCP_DATABASE_URL_RO",
+    # The paper-lab ledger's own database (execution/paper_lab_ledger.py). Same
+    # treatment as DATABASE_URL — may embed credentials, never GUI-writable.
+    "PAPER_LAB_DATABASE_URL",
     "ALERT_WEBHOOK_URL",
     # Bearer token for the read-only State API (api/state_api.py). Treated like a
     # webhook/token secret — masked, never GUI-writable (CONSTRAINT #3).

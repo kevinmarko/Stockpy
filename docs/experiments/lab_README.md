@@ -408,3 +408,36 @@ on one bar series, with a re-score tool) once that lands.
   **3. The guard: both parts stay in force**, (A) Holm with m fixed at 8 and
   (B) beat the L9 lottery's 90th percentile, exactly as in the note above.
   A draft that recorded only (A) (PR #1465) was closed unmerged.
+
+- 2026-11-26 (ledger build, PR #1463; mechanics only, no rule changes):
+  the lab's paper cash lives in a separate paper ledger, its own database
+  file `LOCAL_DATA_ROOT/paper_lab.db` (`execution/paper_lab_ledger.py`), so
+  its cash and the main paper account's can never cross in either
+  direction. The main store refuses `lab/` sleeve ids and the lab store
+  accepts nothing else; lab trades never reach Kelly or the paper track
+  record. The daemon creates the ledger at start with
+  `PAPER_LAB_STARTING_CASH`; each arm's cash is `PAPER_LAB_ARM_CASH` (rule 2's
+  $5,000). The ledger's cash can be changed only before the lab has traded,
+  by `scripts/paper_lab_ledger.py --set-starting-cash N --reason ...`, and
+  each change is logged in the lab database. The lab broker fills fractional
+  shares (0.025 shares of a $400 stock for $10, as the 500-name equal-weight
+  control needs; `tests/test_paper_lab_ledger.py`). The cost model has no
+  $0.01 per-trade minimum on the SEC/TAF sell fees that real brokers charge
+  (about 10 bps on a $10 sale); disclosed, not changed. No backtest data was
+  read.
+- 2026-11-26, final cash decision (operator, confirmed directly to the
+  orchestrating session after the conflicting figures were put to them side
+  by side; this note supersedes the cash figures in both 2026-11-25 notes
+  above and changes nothing else; still before any lab backtest read
+  existed).
+
+  **1. Per-arm cash: $5,000** (`PAPER_LAB_ARM_CASH`), rule 2 as originally
+  registered. The $500-per-arm switch in the "last note of the day" is
+  withdrawn, so its phase-2 fractional-share check applies at $5,000 instead
+  (`lab/control/equal_weight` holds about $10 a name; the ledger note above
+  confirms the broker fills that).
+  **2. Lab ledger: $100,000** (`PAPER_LAB_STARTING_CASH`), as in the first
+  2026-11-25 note, replacing the $500,000 figure. The 15 possible paper arms
+  commit $75,000; the rest is cushion.
+  **3. The guard is unchanged:** (A) Holm with m fixed at 8 and (B) beat the
+  L9 lottery's 90th percentile, both required.

@@ -38,8 +38,10 @@ the backend NAME only, never the full URL.
 from __future__ import annotations
 
 import logging
+import os
 import urllib.parse
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Iterator
 
 from sqlalchemy import create_engine, event
@@ -62,6 +64,63 @@ def resolve_database_url() -> str:
     if configured and str(configured).strip():
         return str(configured).strip()
     return DEFAULT_DATABASE_URL
+
+
+PAPER_LAB_DB_FILENAME = "paper_lab.db"
+
+
+def same_database(url_a: str, url_b: str) -> bool:
+    """Whether two SQLAlchemy URLs name the same database. SQLite files are
+    compared by resolved path (so a relative and an absolute path to one file
+    match); anything else by its normalized URL. An unparsable URL counts as
+    the SAME (fail closed: callers use this to refuse sharing a database)."""
+    try:
+        a, b = make_url(str(url_a)), make_url(str(url_b))
+        if a.get_backend_name() == "sqlite" and b.get_backend_name() == "sqlite":
+            pa, pb = sqlite_file_path(str(url_a)), sqlite_file_path(str(url_b))
+            if pa is None or pb is None:
+                return str(url_a) == str(url_b)
+            return os.path.realpath(pa) == os.path.realpath(pb)
+        return a.render_as_string(hide_password=False) == b.render_as_string(hide_password=False)
+    except Exception:  # noqa: BLE001 -- fail closed
+        return True
+
+
+def resolve_paper_lab_database_url(main_url: str | None = None) -> tuple[str | None, str | None]:
+    """``(url, None)`` for the paper-lab ledger's own database, or
+    ``(None, reason)`` when there is no safe one (fail closed, CONSTRAINT #6).
+
+    1. ``settings.PAPER_LAB_DATABASE_URL`` when set;
+    2. else, when the main database is a SQLite file, the sibling file
+       ``LOCAL_DATA_ROOT/paper_lab.db``;
+    3. else (main database is Postgres or another backend, no override): none.
+
+    It never returns the main database: the lab ledger must not share the main
+    paper account's ``paper_account`` row (``execution/paper_lab_ledger.py``).
+    ``main_url`` defaults to :func:`resolve_database_url`. The reason strings
+    never contain a URL (a DSN may embed credentials).
+    """
+    main = main_url or resolve_database_url()
+    configured = getattr(settings, "PAPER_LAB_DATABASE_URL", None)
+    if configured and str(configured).strip():
+        url = str(configured).strip()
+    else:
+        try:
+            main_backend = make_url(main).get_backend_name()
+        except Exception:  # noqa: BLE001
+            return None, "lab ledger unavailable: the main database URL could not be parsed"
+        if main_backend != "sqlite" or sqlite_file_path(main) is None:
+            return None, (
+                "lab ledger unavailable: the main database is not a SQLite file; set "
+                "PAPER_LAB_DATABASE_URL to a separate database for the lab"
+            )
+        url = f"sqlite:///{Path(settings.LOCAL_DATA_ROOT) / PAPER_LAB_DB_FILENAME}"
+    if same_database(url, main):
+        return None, (
+            "lab ledger unavailable: PAPER_LAB_DATABASE_URL names the main database; "
+            "the lab must use its own"
+        )
+    return url, None
 
 
 def create_db_engine(db_url: str | None = None) -> Engine:
