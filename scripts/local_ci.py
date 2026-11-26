@@ -296,8 +296,8 @@ def build_steps(*, python: str, coverage: bool, site_packages: str) -> list[Step
              (python, "-m", "pytest", "-q", "--tb=short", "-n", WORKERS_TOKEN,
               "--dist", "loadgroup", "--timeout=600", "--timeout-method=thread"),
              # 4 h: the full suite on the nightly timer's 2 workers reached 99% at
-             # 3 h (2026-11-25). 22:30 start + up to 1 h precheck wait + 4 h still
-             # ends before the daemon's 04:00 ET window.
+             # 3 h (2026-11-25). 20:30 start + up to 1 h precheck wait + 4 h ends by
+             # 01:30: before the Sunday 02:00 weekly-edgar job and the 04:00 ET window.
              14400, "nightly.yml (hits live upstreams; a red run can be upstream flake)",
              ("nightly",), env=XDIST_ENV, heavy=True),
     ]

@@ -704,9 +704,10 @@ class TestTimeoutInterruptsFirst:
 
     def test_nightly_budget_fits_before_the_daemon_window(self):
         by = {s.id: s for s in _steps()}
-        # 22:30 start + up to 1 h precheck wait + the budget must end by 04:00.
+        # 20:30 start (the plist) + up to 1 h precheck wait + the budget must end
+        # before the Sunday 02:00 weekly-edgar job (and so before 04:00).
         assert by["nightly"].timeout == 14400
-        assert 22.5 + 1 + by["nightly"].timeout / 3600 <= 24 + 4
+        assert 20.5 + 1 + by["nightly"].timeout / 3600 <= 24 + 2
 
 
 def test_second_ctrl_c_during_the_sigint_grace_still_kills_the_group(monkeypatch):
