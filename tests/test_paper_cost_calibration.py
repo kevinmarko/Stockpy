@@ -451,3 +451,84 @@ class TestCli:
             for forbidden in ("record_fills(", "record_instrument_symbols(", "apply_fill(",
                               "transactions_store", "paper_account_store"):
                 assert forbidden not in src, (path, forbidden)
+
+
+# --------------------------------------------------------------------------- #
+# FMP fetch: extended-hours bars for extended-hours fills
+# --------------------------------------------------------------------------- #
+
+def _fmp_rows(df: pd.DataFrame) -> list:
+    """An FMP ``/historical-chart`` payload (newest first) for ``df``."""
+    return [
+        {"date": ts.strftime("%Y-%m-%d %H:%M:%S"), "open": r.Open, "high": r.High,
+         "low": r.Low, "close": r.Close, "volume": r.Volume}
+        for ts, r in df.iloc[::-1].iterrows()
+    ]
+
+
+class _FakeFmpIntraday:
+    """FMP double: regular-hours bars unless ``extended`` is passed, as live."""
+
+    def __init__(self, extended_available: bool = True):
+        self.calls: list = []
+        self.extended_available = extended_available
+
+    def __call__(self, symbol, interval, from_date=None, to_date=None, **kwargs):
+        self.calls.append({"symbol": symbol, "interval": interval, **kwargs})
+        if kwargs.get("extended") and self.extended_available:
+            return _fmp_rows(_bars())
+        return _fmp_rows(_bars(start=(9, 30), end=(16, 0)))
+
+
+class TestFetchExtendedHours:
+    def test_extended_fill_is_measured_and_request_carries_extended(self, monkeypatch):
+        from data import fmp_client
+
+        fake = _FakeFmpIntraday()
+        monkeypatch.setattr(fmp_client, "intraday", fake)
+        fill = _fill("BIG", "buy", 12.0, _et(8, 0, 30), oid="pre1")  # pre-market
+        bars = cli.fetch_bars_fmp([fill], "1min")
+        assert fake.calls and fake.calls[0]["extended"] is True
+        rep = pcc.build_report([fill], bars=bars, market_caps=CAPS, n_draws=200)
+        assert len(rep.measured) == 1 and not rep.unmeasured
+        m = rep.measured[0]
+        assert m.session == "extended"
+        assert m.realized_bps == pytest.approx(12.0)
+
+    def test_extended_fill_with_no_extended_bars_stays_unmeasured(self, monkeypatch):
+        from data import fmp_client
+
+        monkeypatch.setattr(fmp_client, "intraday", _FakeFmpIntraday(extended_available=False))
+        fill = _fill("BIG", "buy", 12.0, _et(8, 0, 30), oid="pre2")
+        bars = cli.fetch_bars_fmp([fill], "1min")
+        rep = pcc.build_report([fill], bars=bars, market_caps=CAPS, n_draws=200)
+        assert not rep.measured and len(rep.unmeasured) == 1
+        assert "no intraday bar ended at or before the fill" in rep.unmeasured[0].reason
+
+    def test_regular_only_day_is_requested_and_priced_exactly_as_before(self, monkeypatch):
+        from data import fmp_client
+
+        fake = _FakeFmpIntraday()
+        monkeypatch.setattr(fmp_client, "intraday", fake)
+        fills = _planted_fills()
+        fetched = cli.fetch_bars_fmp(fills, "1min")
+        assert fake.calls and all("extended" not in c for c in fake.calls)
+        local = {s: _bars(start=(9, 30), end=(16, 0)) for s in ("BIG", "MID", "SML")}
+        a = pcc.build_report(fills, bars=fetched, market_caps=CAPS, n_draws=200)
+        b = pcc.build_report(fills, bars=local, market_caps=CAPS, n_draws=200)
+        key = lambda r: [(m.order_id, m.reference.price, m.realized_bps) for m in r.measured]  # noqa: E731
+        assert key(a) == key(b) and len(a.measured) == 45
+
+    def test_mixed_day_requests_extended_and_regular_fill_unchanged(self, monkeypatch):
+        from data import fmp_client
+
+        fake = _FakeFmpIntraday()
+        monkeypatch.setattr(fmp_client, "intraday", fake)
+        reg = _fill("BIG", "buy", 5.0, _et(10, 0, 30), oid="reg")
+        pre = _fill("BIG", "sell", 7.0, _et(7, 30, 30), oid="pre")
+        bars = cli.fetch_bars_fmp([reg, pre], "1min")
+        assert len(fake.calls) == 1 and fake.calls[0]["extended"] is True
+        rep = pcc.build_report([reg, pre], bars=bars, market_caps=CAPS, n_draws=200)
+        by = {m.order_id: m for m in rep.measured}
+        assert set(by) == {"reg", "pre"}
+        assert by["reg"].reference.price == REF and by["reg"].realized_bps == pytest.approx(5.0)

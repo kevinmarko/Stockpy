@@ -1167,8 +1167,13 @@ def intraday(
     interval: str,
     from_date: Optional[str] = None,
     to_date: Optional[str] = None,
+    extended: bool = False,
 ) -> Any:
     """Intraday OHLCV bars (``/historical-chart/{interval}``).
+
+    ``extended=True`` sends ``extended=true`` so the response also carries the
+    pre-market and after-hours sessions; the default sends no such parameter
+    (regular-session bars, unchanged for every existing caller).
 
     Only ``1hour`` was probed live against the Starter account; the other
     documented intervals are accepted here and will surface as a 403/404
@@ -1184,6 +1189,8 @@ def intraday(
         params["from"] = from_date
     if to_date:
         params["to"] = to_date
+    if extended:
+        params["extended"] = "true"
     return _fmp_get(f"historical-chart/{interval}", params)
 
 
