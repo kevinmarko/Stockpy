@@ -678,6 +678,12 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "LIVE_TRADE_APPROVAL_ENABLED",
     "PAPER_BROKER_WRITES_ENABLED",
     "FMP_PAPER_STARTING_CASH",
+    # Paper-lab ledger (execution/paper_lab_ledger.py, 2026-11-25) — paper only.
+    # PAPER_LAB_DATABASE_URL is NOT here: a DSN, in SECRET_KEYS below.
+    "PAPER_LAB_LEDGER_ENABLED",
+    "PAPER_LAB_STARTING_CASH",
+    "PAPER_LAB_ARM_CASH",
+    "PAPER_LAB_START_DATE",
     # Fields flagged by scripts/auditor/stockpy_codebase_auditor.py's
     # undeclared_env_var check (2026-08) — non-secret tunables.
     "WATCHLIST",                # comma-separated ticker list; see main._load_watchlist()
@@ -738,11 +744,20 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "PAPER_PIPELINE_SKIP_REGIME_GATES",  # bool — main_pipeline paper orders skip the HMM/macro regime vetoes (2026-11-23)
     "ENTRY_DECISION_LOG_ENABLED",  # bool — record every main_pipeline paper BUY candidate (taken/skipped) to entry_decisions (2026-11-23)
     "RISK_GATE_VALIDATION_OWNER_ENABLED",  # bool — withhold main_pipeline paper BUYs unless the live config's validation passes (2026-11-21); DANGEROUS_KEYS member
+    "PAPER_CORPORATE_ACTIONS_ENABLED",  # bool — paper splits/dividends ledger, once per ET session (2026-11-25)
     "PAPER_FILL_MAX_QUOTE_AGE_SECONDS",
     "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED",  # bool — opt-in yfinance fallback for a stale FMP paper-fill quote (2026-11-16)
+    "PAPER_FILL_STALE_QUOTE_BOOK_FALLBACK_ENABLED",  # bool — price a stale-quote paper order at the cycle quote book's fresh bid/ask (2026-11-25)
     "PAPER_EXT_MAX_SPREAD_BPS",  # float — extended-hours paper fills skip quotes wider than this (bps over the mid)
     "PAPER_EXT_LIMIT_BUFFER_BPS",  # float — extended-hours paper LIMIT price buffer beyond the ask/bid (bps)
     "PAPER_EXT_EXIT_LIMIT_BUFFER_BPS",  # float — wider extended-hours paper buffer below the bid for exits (bps)
+    "PAPER_EXT_EXIT_MAX_SPREAD_BPS",  # float — widest spread (bps) an extended-hours paper EXIT may fill against
+    "PAPER_EXT_STOP_CHECK_MAX_AGE_SECONDS",  # float — max age of the aftermarket bid that decides an extended-hours ATR stop triggered
+    "PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED",  # bool — a triggered extended-hours paper stop may fill on the session's standing (older) quote
+    "PAPER_FILL_MAX_ADV_PARTICIPATION",  # float — paper fill cap: one symbol's daily fills as a share of its average daily volume (#1461)
+    "PAPER_EXT_MAX_ADV_PARTICIPATION",  # float — the same cap in the extended sessions (#1461)
+    "PAPER_FILL_MARKET_IMPACT_ENABLED",  # bool — paper fills pay square-root market impact (#1461)
+    "PAPER_EXT_STOP_CHECK_MAX_SPREAD_BPS",  # float — widest spread whose bid may decide an extended-hours ATR stop triggered
     "PAPER_EXT_MAX_QUOTE_AGE_SECONDS",  # float — max age of an extended-hours paper-fill quote; cannot be disabled
     "PAPER_EXT_CYCLE_QUOTE_BUDGET_SECONDS",  # float — one wall-clock budget (s) for all of a cycle's extended-hours quote prefetches
     "PAPER_OPTION_MARK_CACHE_SECONDS",
@@ -781,6 +796,9 @@ SECRET_KEYS: tuple[str, ...] = (
     # grants) for db_config.create_readonly_db_engine(). Same treatment as
     # DATABASE_URL — may embed credentials, never logged, never GUI-writable.
     "MCP_DATABASE_URL_RO",
+    # The paper-lab ledger's own database (execution/paper_lab_ledger.py). Same
+    # treatment as DATABASE_URL — may embed credentials, never GUI-writable.
+    "PAPER_LAB_DATABASE_URL",
     "ALERT_WEBHOOK_URL",
     # Bearer token for the read-only State API (api/state_api.py). Treated like a
     # webhook/token secret — masked, never GUI-writable (CONSTRAINT #3).

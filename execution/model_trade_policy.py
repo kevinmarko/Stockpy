@@ -17,6 +17,13 @@ it is named here):
 * it is not in :data:`EXCLUDED_TRADES` (operator-ruled-out trades, each with
   a dated reason; the feature-freeze count uses the same table).
 
+One position round trip is ONE outcome (:func:`merge_round_trips` /
+:func:`group_round_trips_df`): an exit the paper participation cap spread over
+several cycles writes one closed-trade row (and one bridged ``trades`` row) per
+partial reduction, all with the position's ``entry_ts``. The feature-freeze
+count and the production Kelly sample merge them, after the filter above, into
+one trade (review of #1461). The ledgers themselves are never rewritten.
+
 Stdlib + pandas only; never raises from the filter helpers (a bad frame
 degrades to an empty one, CONSTRAINT #6).
 """
@@ -26,6 +33,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, Optional
 
+import numpy as np
 import pandas as pd
 
 logger = logging.getLogger(__name__)
@@ -36,6 +44,10 @@ __all__ = [
     "is_model_strategy",
     "excluded_trade_reason",
     "filter_model_trades",
+    "merge_round_trips",
+    "group_round_trips_df",
+    "is_partial_close",
+    "PARTIAL_CLOSE_NOTE",
 ]
 
 #: Pipeline-tagged trades the operator ruled out, keyed by
@@ -138,6 +150,11 @@ def filter_model_trades(
       age is not evidence about the current model).
     * ``ledger``: ``"transactions"`` matches :data:`EXCLUDED_TRADES` on
       ``(symbol, entry_ts)``; ``"paper"`` also requires the paper ``trade_id``.
+      Either way an exclusion covers the whole position round trip: when the
+      excluded row's position merges (:func:`merge_round_trips`), every row
+      sharing its ``(strategy, symbol, side, entry_ts)`` is dropped too (a
+      partial close and the final close of one position are one trade, kept
+      or excluded together).
     * ``extra_strategies``: ids allowed for this call only (tests).
 
     Returns an empty frame (same columns when known) on a missing column or
@@ -169,8 +186,212 @@ def filter_model_trades(
                 ) is not None
                 for r in df[["symbol", "entry_ts"] + (["trade_id"] if match_id else [])].to_dict("records")
             ]
-            keep &= ~pd.Series(excl, index=df.index, dtype=bool)
+            excl_s = pd.Series(excl, index=df.index, dtype=bool)
+            if excl_s.any():
+                excl_s = _spread_to_round_trips(df, excl_s, strategy_col)
+            keep &= ~excl_s
         return df[keep]
     except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6: degrade to "no evidence"
         logger.warning("filter_model_trades: unusable frame (%s); treating as no trades", exc)
         return df.iloc[0:0]
+
+
+def _spread_to_round_trips(df: pd.DataFrame, excl: pd.Series, strategy_col: str) -> pd.Series:
+    """``excl`` widened to whole position round trips: when one close of a
+    position (same strategy, symbol, side, entry_ts -- :func:`_round_trip_key`)
+    is operator-excluded, every close of that position is. Exclusion is a
+    property of the round trip, never of one fill, so no reader keeps a
+    partial close's P&L as if it were the round trip (CONSTRAINT #4) while
+    another drops it (the paper ledger matches ``EXCLUDED_TRADES`` per
+    ``trade_id``, the transactions ledger per ``(symbol, entry_ts)``). Only
+    a position :func:`merge_round_trips` merges is one round trip (more than
+    one row, at least one tagged partial): untagged legacy rows sharing a key
+    and a row with no parseable ``entry_ts`` keep their own flag."""
+    cols = [c for c in (strategy_col, "symbol", "side", "entry_ts", "partial_close", "notes")
+            if c in df.columns]
+    records = df[cols].to_dict("records")
+    keys = [_round_trip_key(r, strategy_col) for r in records]
+    # Only a position merge_round_trips merges (>1 row, one tagged partial)
+    # is one round trip; untagged rows sharing a key stay separate trades.
+    sizes: Dict[tuple, int] = {}
+    tagged: set = set()
+    for k, r in zip(keys, records):
+        if k is not None:
+            sizes[k] = sizes.get(k, 0) + 1
+            if is_partial_close(r):
+                tagged.add(k)
+    hit = {k for k, e in zip(keys, excl.tolist())
+           if e and k is not None and k in tagged and sizes[k] > 1}
+    if not hit:
+        return excl
+    return pd.Series(
+        [bool(e) or (k is not None and k in hit) for k, e in zip(keys, excl.tolist())],
+        index=df.index, dtype=bool,
+    )
+
+
+def _finite_float(value: Any) -> Optional[float]:
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if f == f and f not in (float("inf"), float("-inf")) else None
+
+
+#: Marker the paper -> ``trades`` bridge puts at the start of a partial
+#: close's ``notes`` (``data/paper_account_store.py::_record_closed_trade``).
+PARTIAL_CLOSE_NOTE = "Paper bridge (partial close)"
+
+
+def is_partial_close(row: Dict[str, Any]) -> bool:
+    """True for a closed-trade row written as a PARTIAL close (it left part of
+    the position open): ``paper_closed_trades.partial_close`` is true, or the
+    bridged ``trades`` row's notes start with :data:`PARTIAL_CLOSE_NOTE`.
+    Rows written before the tag existed are False -- never inferred."""
+    flag = row.get("partial_close")
+    if isinstance(flag, np.generic):  # a pandas/SQL read hands back numpy scalars
+        flag = flag.item()
+    if flag is True or (isinstance(flag, (int, float)) and not isinstance(flag, bool) and flag == 1):
+        return True
+    notes = row.get("notes")
+    return isinstance(notes, str) and notes.startswith(PARTIAL_CLOSE_NOTE)
+
+
+def _round_trip_key(row: Dict[str, Any], strategy_key: str) -> Optional[tuple]:
+    entry = _parse_ts(row.get("entry_ts"))
+    if entry is None:
+        return None  # legacy row of unknown entry time: never merged
+    return (
+        str(row.get(strategy_key) or "").strip().lower(),
+        str(row.get("symbol") or "").strip().upper(),
+        str(row.get("side") or "").strip().lower(),
+        entry,
+    )
+
+
+def _merge_group(rows: list, qty_key: str) -> Optional[Dict[str, Any]]:
+    """One trade from the closed-trade rows of one position, or None when a
+    row's qty is unusable (the group is then left unmerged)."""
+    qtys = [_finite_float(r.get(qty_key)) for r in rows]
+    if any(q is None or q <= 0 for q in qtys):
+        return None
+    total_q = sum(qtys)
+
+    def _exit_key(i: int):
+        ts = _parse_ts(rows[i].get("exit_ts"))
+        return (ts is None, ts or datetime.min.replace(tzinfo=timezone.utc), i)
+
+    order = sorted(range(len(rows)), key=_exit_key)
+    merged = dict(rows[order[-1]])  # the last close: exit_ts, close_reason, hold
+    merged[qty_key] = total_q
+
+    def _weighted(col: str) -> Optional[float]:
+        vals = [_finite_float(r.get(col)) for r in rows]
+        if any(v is None for v in vals):
+            return None
+        return sum(v * q for v, q in zip(vals, qtys)) / total_q
+
+    for col in ("entry_price", "exit_price"):
+        if col in merged:
+            w = _weighted(col)
+            merged[col] = w if w is not None else float("nan")
+    if "realized_pnl" in merged:
+        pnls = [_finite_float(r.get("realized_pnl")) for r in rows]
+        merged["realized_pnl"] = None if any(p is None for p in pnls) else sum(pnls)
+    if "commission" in merged:
+        comms = [_finite_float(r.get("commission")) for r in rows]
+        merged["commission"] = None if any(c is None for c in comms) else sum(comms)
+    if "realized_pnl_pct" in merged:
+        entries = [_finite_float(r.get("entry_price")) for r in rows]
+        pnl = merged.get("realized_pnl")
+        denom = (
+            sum(abs(e) * q for e, q in zip(entries, qtys))
+            if all(e is not None for e in entries) else None
+        )
+        merged["realized_pnl_pct"] = (
+            pnl / denom if pnl is not None and denom is not None and denom >= 1e-12 else None
+        )
+    first = rows[order[0]]
+    if "trade_id" in first:
+        merged["trade_id"] = first.get("trade_id")
+        merged["round_trip_trade_ids"] = [rows[i].get("trade_id") for i in order]
+    merged["round_trip_rows"] = len(rows)
+    return merged
+
+
+def merge_round_trips(
+    rows: Iterable[Dict[str, Any]], *, strategy_key: str = "strategy_id", qty_key: str = "qty",
+) -> list:
+    """Closed-trade rows with each multi-fill position round trip merged into
+    ONE trade.
+
+    Rows sharing ``(strategy, symbol, side, entry_ts)`` are the closes of one
+    position; when at least one of them is tagged as a partial close
+    (:func:`is_partial_close`: written since 2026-11-26 by a close that left
+    part of the position open -- a participation-capped exit, or a trim) they
+    become one row: ``qty_key`` summed, ``entry_price`` / ``exit_price``
+    qty-weighted (so the price return is the round trip's), ``realized_pnl``
+    and ``commission`` summed (None when any part is unknown, never a partial
+    sum), ``realized_pnl_pct`` = total P&L over the total entry notional, and
+    the last close's ``exit_ts`` / ``close_reason`` / holding period;
+    ``trade_id`` is the first close's, with ``round_trip_trade_ids`` and
+    ``round_trip_rows`` for the audit.
+
+    Every other row is returned as the same object, in its place: a position
+    closed in one fill, rows written before the tag existed (never inferred,
+    so no already-closed trade is regrouped), a row with no parseable
+    ``entry_ts``, and a group with an unusable qty. The strategy is part of
+    the key, so rows of different strategies (the pipeline vs a sleeve) never
+    merge -- filter first (:func:`filter_model_trades` / the freeze's
+    main_pipeline rule), then merge. A merged trade sits where its first row
+    was. Never raises: on error the rows come back as given.
+    """
+    rows = list(rows or [])
+    try:
+        keys = [
+            _round_trip_key(r, strategy_key) if isinstance(r, dict) else None for r in rows
+        ]
+        groups: Dict[tuple, list] = {}
+        for k, r in zip(keys, rows):
+            if k is not None:
+                groups.setdefault(k, []).append(r)
+        merged: Dict[tuple, Optional[Dict[str, Any]]] = {}
+        for k, members in groups.items():
+            if len(members) > 1 and any(is_partial_close(m) for m in members):
+                merged[k] = _merge_group(members, qty_key)
+        out: list = []
+        emitted: set = set()
+        for k, r in zip(keys, rows):
+            if k is None or merged.get(k) is None:
+                out.append(r)
+            elif k not in emitted:
+                emitted.add(k)
+                out.append(merged[k])
+        return out
+    except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
+        logger.warning("merge_round_trips: rows left unmerged (%s)", exc)
+        return rows
+
+
+def group_round_trips_df(
+    df: Optional[pd.DataFrame], *, strategy_col: str = "strategy", qty_col: str = "shares",
+) -> Optional[pd.DataFrame]:
+    """:func:`merge_round_trips` for a closed-trades frame (the transactions
+    ``trades`` ledger by default). The frame comes back as the SAME object
+    when no position has more than one closed row, so every ledger of full
+    closes is byte-for-byte what it was. Never raises."""
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        return df
+    try:
+        need = {strategy_col, "symbol", "side", "entry_ts", qty_col}
+        if need - set(df.columns):
+            return df
+        records = df.to_dict("records")
+        merged = merge_round_trips(records, strategy_key=strategy_col, qty_key=qty_col)
+        if len(merged) == len(records):
+            return df
+        out = pd.DataFrame(merged)
+        return out[[c for c in out.columns if c not in ("round_trip_trade_ids",)]]
+    except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
+        logger.warning("group_round_trips_df: frame left ungrouped (%s)", exc)
+        return df

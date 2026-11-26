@@ -14,12 +14,48 @@ from data.paper_account_store import PaperAccountStore
 logger = logging.getLogger(__name__)
 
 
-def _dispose(store: Any) -> None:
-    """Release the store's connection pool; never raises."""
-    try:
-        store.engine.dispose()
-    except Exception as exc:  # noqa: BLE001 -- cleanup must not mask the result
-        logger.debug("paper_broker: engine dispose failed: %s", exc)
+#: The paper ledgers a read can ask for (``?ledger=`` on the API routes).
+#: "main" is the main FMP paper account (the default, unchanged); "lab" is the
+#: separate paper-lab ledger (execution/paper_lab_ledger.py).
+LEDGERS = ("main", "lab")
+
+
+class LabLedgerUnavailable(RuntimeError):
+    """The lab ledger cannot be read (disabled, no safe database, or not
+    created yet). The message is the honest reason; it never holds a URL."""
+
+
+def _check_ledger(ledger: str) -> None:
+    if ledger not in LEDGERS:
+        raise ValueError(f"unknown paper ledger {ledger!r}; expected one of {list(LEDGERS)}")
+
+
+def _read_store(ledger: str = "main") -> Any:
+    """A read-only store on the process's shared read-only engine
+    (``data.paper_account_store.shared_readonly_engine``): one engine per
+    database, not one built and disposed per request. ``ledger="lab"`` opens
+    the paper-lab ledger's own database, or raises :class:`LabLedgerUnavailable`."""
+    _check_ledger(ledger)
+    if ledger == "main":
+        return PaperAccountStore(readonly=True, shared_engine=True)
+    from execution import paper_lab_ledger
+
+    url, reason = paper_lab_ledger.lab_ledger_url()
+    if url is None:
+        raise LabLedgerUnavailable(reason or "lab ledger unavailable")
+    store = paper_lab_ledger.open_lab_store(readonly=True, shared_engine=True)
+    if store is None:
+        raise LabLedgerUnavailable("lab ledger not created yet")
+    return store
+
+
+def _lab_fields() -> Dict[str, Any]:
+    """The lab ledger's configuration, added to a lab account response."""
+    from execution import paper_lab_ledger
+
+    status = paper_lab_ledger.lab_status()
+    return {k: status[k] for k in ("ledger", "start_date", "started",
+                                   "configured_starting_cash", "arm_cash")}
 
 
 def _account_unavailable(reason: str) -> Dict[str, Any]:
@@ -56,8 +92,13 @@ def _account_row_problem(store: Any) -> Optional[str]:
     return None
 
 
-def get_account() -> Dict[str, Any]:
-    """Paper account totals.
+def get_account(ledger: str = "main") -> Dict[str, Any]:
+    """Paper account totals for ``ledger`` ("main", the default, or "lab").
+
+    For ``"lab"`` the response also carries ``ledger``, ``start_date``,
+    ``started``, ``configured_starting_cash`` and ``arm_cash``; the
+    configured starting cash is configuration, never shown as equity. The
+    main response is unchanged.
 
     Contract: ``{"equity": float|None, "cash": float|None, "buying_power":
     float|None, "unpriced_symbols": list[str]|None, "error": str|None}``.
@@ -68,8 +109,23 @@ def get_account() -> Dict[str, Any]:
     positions with no live mark; while it is non-empty, ``equity`` values those
     positions at cost basis (partly at cost, not a market value).
     """
+    _check_ledger(ledger)
+    result = _account_totals(ledger)
+    if ledger == "lab":
+        try:
+            result.update(_lab_fields())
+        except Exception as exc:  # noqa: BLE001 -- the totals still stand
+            logger.warning("paper_broker.get_account: lab status unavailable: %s", exc)
+            result["ledger"] = "lab"
+    return result
+
+
+def _account_totals(ledger: str) -> Dict[str, Any]:
+    """``get_account``'s totals for one ledger (see its contract)."""
     try:
-        store = PaperAccountStore(readonly=True)
+        store = _read_store(ledger)
+    except LabLedgerUnavailable as exc:
+        return _account_unavailable(str(exc))
     except Exception as exc:  # noqa: BLE001 -- honest unavailable shape
         logger.warning("paper_broker.get_account: store unavailable: %s", exc)
         return _account_unavailable(f"paper account unavailable: {type(exc).__name__}: {exc}")
@@ -91,64 +147,58 @@ def get_account() -> Dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 -- honest unavailable shape
         logger.warning("paper_broker.get_account failed: %s", exc)
         return _account_unavailable(f"paper account unavailable: {type(exc).__name__}: {exc}")
-    finally:
-        _dispose(store)
 
 
-def get_positions() -> List[Dict[str, Any]]:
-    """Open positions, each with its entry session (pilots.paper_sessions)."""
+def get_positions(ledger: str = "main") -> List[Dict[str, Any]]:
+    """Open positions on ``ledger``, each with its entry session
+    (pilots.paper_sessions). Raises LabLedgerUnavailable for an unreadable lab
+    ledger (the API turns it into a 503, never an empty list)."""
     from pilots.paper_sessions import enrich_positions
 
-    store = PaperAccountStore(readonly=True)
-    try:
-        snapshots = store.get_open_positions()
-        results = []
-        for p in snapshots:
-            current_price = None
-            unrealized_pl_pct = None
-            if p.market_value is not None and p.qty != 0:
-                current_price = p.market_value / p.qty
-            if p.avg_entry_price and p.avg_entry_price > 0 and current_price:
-                unrealized_pl_pct = (current_price / p.avg_entry_price) - 1.0
+    store = _read_store(ledger)
+    snapshots = store.get_open_positions()
+    results = []
+    for p in snapshots:
+        current_price = None
+        unrealized_pl_pct = None
+        if p.market_value is not None and p.qty != 0:
+            current_price = p.market_value / p.qty
+        if p.avg_entry_price and p.avg_entry_price > 0 and current_price:
+            unrealized_pl_pct = (current_price / p.avg_entry_price) - 1.0
 
-            results.append({
-                "symbol": p.symbol,
-                "qty": p.qty,
-                "avg_cost": p.avg_entry_price,
-                "current_price": current_price,
-                "market_value": p.market_value,
-                "unrealized_pl": p.unrealized_pl,
-                "unrealized_pl_pct": unrealized_pl_pct,
-                "strategy_id": p.strategy_id,
-                "pilot_id": p.pilot_id,
-                "experiment_arm": p.experiment_arm,
-            })
-        return enrich_positions(results, store)
-    finally:
-        _dispose(store)
+        results.append({
+            "symbol": p.symbol,
+            "qty": p.qty,
+            "avg_cost": p.avg_entry_price,
+            "current_price": current_price,
+            "market_value": p.market_value,
+            "unrealized_pl": p.unrealized_pl,
+            "unrealized_pl_pct": unrealized_pl_pct,
+            "strategy_id": p.strategy_id,
+            "pilot_id": p.pilot_id,
+            "experiment_arm": p.experiment_arm,
+        })
+    return enrich_positions(results, store)
 
 
-def get_orders(status: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
-    """Recent paper orders, each with its session and fill quote (pilots.paper_sessions)."""
+def get_orders(status: Optional[str] = None, limit: int = 100,
+               ledger: str = "main") -> List[Dict[str, Any]]:
+    """Recent paper orders on ``ledger``, each with its session and fill quote
+    (pilots.paper_sessions)."""
     from pilots.paper_sessions import enrich_orders
 
-    store = PaperAccountStore(readonly=True)
-    try:
-        return enrich_orders(store.get_full_orders(status=status, limit=limit), store)
-    finally:
-        _dispose(store)
+    store = _read_store(ledger)
+    return enrich_orders(store.get_full_orders(status=status, limit=limit), store)
 
 
-def get_closed_trades(symbol: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
-    """Realized-PnL history for flattened/expired/rolled paper positions, each
-    with its entry and exit session (pilots.paper_sessions)."""
+def get_closed_trades(symbol: Optional[str] = None, limit: int = 100,
+                      ledger: str = "main") -> List[Dict[str, Any]]:
+    """Realized-PnL history for flattened/expired/rolled paper positions on
+    ``ledger``, each with its entry and exit session (pilots.paper_sessions)."""
     from pilots.paper_sessions import enrich_closed_trades
 
-    store = PaperAccountStore(readonly=True)
-    try:
-        return enrich_closed_trades(store.get_full_closed_trades(symbol=symbol, limit=limit), store)
-    finally:
-        _dispose(store)
+    store = _read_store(ledger)
+    return enrich_closed_trades(store.get_full_closed_trades(symbol=symbol, limit=limit), store)
 
 
 def execute_equity_order(

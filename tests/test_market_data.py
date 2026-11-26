@@ -249,14 +249,18 @@ class TestYFinanceProvider:
             q = provider.get_latest_quote("AAPL")
         assert q.price == 142.0
 
-    def test_get_latest_quote_price_is_nan_when_unavailable(self):
-        from data.market_data import YFinanceProvider
+    def test_get_latest_quote_raises_when_no_usable_price(self):
+        """No usable price is a MarketDataError, never a Quote with
+        price=NaN (which the composite cached and served for its TTL).
+        This test used to pin the NaN-price Quote; see
+        docs/known_issues/yfinance_quote_nan_price_cached_2026_11.md."""
+        from data.market_data import MarketDataError, YFinanceProvider
         provider = YFinanceProvider()
         mock_ticker = MagicMock()
         mock_ticker.fast_info = _FakeFastInfo(last_price=None, previous_close=None)
         with patch("yfinance.Ticker", return_value=mock_ticker):
-            q = provider.get_latest_quote("AAPL")
-        assert q.price != q.price  # NaN
+            with pytest.raises(MarketDataError, match="no usable price"):
+                provider.get_latest_quote("AAPL")
 
     def test_quote_raises_market_data_error_on_exception(self):
         from data.market_data import YFinanceProvider, MarketDataError

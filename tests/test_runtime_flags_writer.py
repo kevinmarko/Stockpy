@@ -342,13 +342,17 @@ class TestBootstrapRefusal:
         )
         assert not store.exists()
 
-    def test_the_overlap_is_exactly_the_two_database_dsns(self):
-        """Guards the parametrization above: if a third key joins both sets,
+    def test_the_overlap_is_exactly_the_database_dsns(self):
+        """Guards the parametrization above: if another key joins both sets,
         this fails and someone has to decide deliberately which gate should
-        own it."""
+        own it. The third, PAPER_LAB_DATABASE_URL (2026-11-25, the separate
+        paper-lab ledger's database), was decided the same way as the other
+        two DSNs: it may embed credentials, so it refuses as a secret first
+        (the parametrized test above covers it)."""
         assert sorted(k for k in ks.BOOTSTRAP_KEYS if k in env_io.SECRET_KEYS) == [
             "DATABASE_URL",
             "MCP_DATABASE_URL_RO",
+            "PAPER_LAB_DATABASE_URL",
         ]
 
     def test_a_bootstrap_refusal_does_not_disturb_an_existing_store(

@@ -1115,8 +1115,10 @@ def build_scoring_edge_ratio_map(
     Model trades only: the ledger is passed through
     ``execution.model_trade_policy.filter_model_trades(closed,
     strategy_col="strategy")`` (allowlisted ``settings.MODEL_TRADE_STRATEGIES``,
-    no option contracts, operator-excluded trades dropped; no date cut), so a
-    manual MCP trade or a non-model strategy never moves a symbol's score.
+    no option contracts, operator-excluded trades dropped; no date cut), then
+    ``group_round_trips_df`` (the partial closes of one position are one
+    trade), so a manual MCP trade or a non-model strategy never moves a
+    symbol's score.
     Math, lookahead rule, unmeasurable-trade skips, shrinkage and NaN cases:
     ``evaluation_engine.scoring_edge_ratios``; thresholds:
     ``settings.EDGE_RATIO_SCORING_MIN_TRADES`` /
@@ -1128,11 +1130,15 @@ def build_scoring_edge_ratio_map(
         return {}
     try:
         from evaluation_engine import scoring_edge_ratios
-        from execution.model_trade_policy import filter_model_trades
+        from execution.model_trade_policy import filter_model_trades, group_round_trips_df
         from settings import settings as _settings
         from sizing.kelly import cached_closed_trades
 
-        closed = filter_model_trades(cached_closed_trades(store), strategy_col="strategy")
+        # One position round trip is one trade toward the per-symbol minimum
+        # and lookback (a capped exit spread over k cycles is not k trades).
+        closed = group_round_trips_df(
+            filter_model_trades(cached_closed_trades(store), strategy_col="strategy")
+        )
         return scoring_edge_ratios(
             closed,
             bars_dict,
@@ -1331,6 +1337,16 @@ def build_context_extras(
             # (engine.advisory.technical_metrics_vs_benchmark).
             if "Close" in _bench.columns:
                 extras["benchmark_close"] = _bench.sort_index()["Close"]
+                # ...and normalized once (NaNs dropped, tz-naive dates, sorted,
+                # de-duplicated) so each symbol's window return is a lookup, not a
+                # re-normalization of the whole SPY series. Same value as the raw
+                # series gives (tests/test_advisory_prepared_benchmark_parity.py).
+                try:
+                    from processing_engine import PreparedBenchmark
+
+                    extras["benchmark_prepared"] = PreparedBenchmark(extras["benchmark_close"])
+                except Exception as exc:  # noqa: BLE001 -- evaluate() falls back to the raw series
+                    logger.debug("advisory inputs: prepared benchmark unavailable — %s", exc)
 
         # news_catalyst.pre_compute() (run inside run_pre_compute above) wrote
         # per-symbol FinBERT scores onto shared_ctx.news_sentiment_scores. Empty /

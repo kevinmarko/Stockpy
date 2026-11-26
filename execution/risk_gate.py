@@ -418,6 +418,17 @@ class PreTradeRiskGate:
         Fails closed for a BUY while any open position is marked at cost
         (``mark_is_estimated``): the equity it is sized against is then an
         estimate.
+
+        **Missing vs NaN price (deliberate asymmetry).** A symbol with no entry
+        in ``context.current_prices`` PASSES ("no market price -- skipping"); a
+        NaN entry FAILS CLOSED for a risk-increasing BUY. A builder whose price
+        lookup failed must therefore record NaN, never leave the symbol out. The
+        one builder that leaves BUYs unpriced on purpose is the Robinhood queue
+        (``execution/queue_builder.py``): those intents are notional-sized and
+        capped, and the share count comes later from a live quote. The operator
+        decided on 2026-11-25 to keep this check unchanged. Every builder is
+        pinned by ``tests/test_risk_gate_missing_price_invariant.py``
+        (docs/known_issues/risk_gate_missing_price_asymmetry_2026_11.md).
         """
         name = "max_position_size"
         if not _increases_risk(intent, context):

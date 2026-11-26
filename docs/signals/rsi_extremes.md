@@ -53,6 +53,7 @@ stocks) that a linear scaling would add noise without improving signal quality.
 | RSI in the 30–70 neutral band | 0 pts — this is the majority of observations. Do not over-interpret silence from this module. |
 | RSI divergence (price makes new low, RSI makes higher low) | Signal fires the *next* RSI reading below 30 — divergence itself is not tracked here. Use `forecast_alignment` for directional bias. |
 | Persistent RSI < 30 in a downtrend | The module continues to score +20 pts; macro_regime and aroon_trend should suppress this via their own negative contributions to the aggregate score. |
+| RSI not reported (2026-11-25) | Explanation `RSI_NOT_REPORTED_EXPLANATION` ("0pts: RSI not reported"), score 0.0 as before on both scoring paths. A measured RSI between 30 and 70 stays a silent, real 0.0. `is_missing_input` reads the line so the placeholder never enters the IC panel or the module sleeves ([`ic_panel_placeholder_scores_2026_11.md`](../known_issues/ic_panel_placeholder_scores_2026_11.md)). |
 
 ---
 

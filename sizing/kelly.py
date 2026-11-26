@@ -11,7 +11,11 @@ Per-strategy bootstrap path (Stage 1.7)
 ``kelly_sizing_for_strategy(transactions_store, strategy_id, realized_vol)``
 is the high-level entry point for per-strategy, bootstrap-conservative sizing:
   1. Filters closed trades to ``strategy_id`` via
-     ``estimate_win_rate_and_payoff_per_strategy()``.
+     ``estimate_win_rate_and_payoff_per_strategy()``, keeping only model
+     evidence by the aggregate path's rule (``execution/model_trade_policy.py``
+     allowlist, no option contracts, no ``EXCLUDED_TRADES``, entered on or
+     after ``settings.KELLY_SAMPLE_START_DATE``; since 2026-11-25). A strategy
+     id outside ``MODEL_TRADE_STRATEGIES`` therefore always has 0 trades.
   2. If fewer than ``min_trades`` (default 30) exist for that strategy
      (cold start), falls back to ``volatility_target_weight(realized_vol)``
      -- no Kelly multiplier, ramped in and capped at ``KELLY_CAP``
@@ -350,6 +354,44 @@ def cached_closed_trades(transactions_store) -> pd.DataFrame:
     return df
 
 
+def _kelly_sample_since() -> Optional[str]:
+    """``settings.KELLY_SAMPLE_START_DATE`` stripped, or None (empty = no cut,
+    or settings unreadable). One reader for the aggregate and per-strategy paths."""
+    try:
+        from settings import settings as _settings
+
+        return str(getattr(_settings, "KELLY_SAMPLE_START_DATE", "") or "").strip() or None
+    except Exception as exc:  # noqa: BLE001 - a settings read never blocks sizing
+        logger.debug("Kelly sample start date: settings unavailable (%s)", exc)
+        return None
+
+
+def _per_strategy_model_sample(closed_trades_df: pd.DataFrame, strategy_id: str) -> pd.DataFrame:
+    """The rows of ``strategy_id`` that are Kelly evidence.
+
+    The same rule as :func:`aggregate_kelly_lower_bound`'s sample
+    (``execution.model_trade_policy.filter_model_trades``): the id must be in
+    the ``MODEL_TRADE_STRATEGIES`` allowlist, option contracts and
+    ``EXCLUDED_TRADES`` never count, and only trades entered on or after
+    ``KELLY_SAMPLE_START_DATE`` do. Before 2026-11-25 this path kept every row
+    tagged ``strategy_id``
+    (docs/known_issues/per_strategy_kelly_sample_bypassed_model_policy_2026_11.md).
+    The partial closes of one position are one trade (``group_round_trips_df``).
+    Rows missing a price or side are dropped. Never raises: an unusable frame
+    is an empty sample (CONSTRAINT #6).
+    """
+    from execution.model_trade_policy import filter_model_trades, group_round_trips_df
+
+    if closed_trades_df is None or closed_trades_df.empty or "strategy" not in closed_trades_df.columns:
+        return pd.DataFrame()
+    own = closed_trades_df[closed_trades_df["strategy"] == strategy_id]
+    # One position round trip = one sample, as in aggregate_kelly_lower_bound.
+    sample = group_round_trips_df(
+        filter_model_trades(own, strategy_col="strategy", since=_kelly_sample_since())
+    )
+    return sample.dropna(subset=["entry_price", "exit_price", "side"]).copy()
+
+
 def estimate_win_rate_and_payoff_per_strategy(
     transactions_store,
     strategy_id: str,
@@ -369,8 +411,8 @@ def estimate_win_rate_and_payoff_per_strategy(
         logger.warning("estimate_win_rate_and_payoff_per_strategy: 'strategy' column not in trades table.")
         return float("nan"), float("nan"), 0
 
-    strategy_trades = closed_trades_df[closed_trades_df["strategy"] == strategy_id].copy()
-    strategy_trades = strategy_trades.dropna(subset=["entry_price", "exit_price", "side"])
+    # Model evidence only, since the Kelly cut-over (same rule as the aggregate path).
+    strategy_trades = _per_strategy_model_sample(closed_trades_df, strategy_id)
     # Clean BEFORE counting: a row with a bad entry price or a non-finite
     # return is not a trade the MIN_TRADES gate may count.
     strategy_trades, ret = _clean_trade_returns(strategy_trades)
@@ -523,15 +565,9 @@ def aggregate_kelly_lower_bound(
     """
     nan = float("nan")
     try:
-        from execution.model_trade_policy import filter_model_trades
+        from execution.model_trade_policy import filter_model_trades, group_round_trips_df
 
-        try:
-            from settings import settings as _settings
-
-            since = str(getattr(_settings, "KELLY_SAMPLE_START_DATE", "") or "").strip() or None
-        except Exception as exc:  # noqa: BLE001 - a settings read never blocks sizing
-            logger.debug("aggregate_kelly_lower_bound: settings unavailable (%s)", exc)
-            since = None
+        since = _kelly_sample_since()
 
         if closed_df is None or not isinstance(closed_df, pd.DataFrame) or closed_df.empty:
             return nan, 0, 0, "aggregate_kelly_insufficient(n=0,n_all=0)"
@@ -543,9 +579,16 @@ def aggregate_kelly_lower_bound(
             )
             return nan, 0, 0, "aggregate_kelly_insufficient(n=0,n_all=0)"
 
-        model_all = filter_model_trades(closed_df, strategy_col="strategy")
+        # One position round trip is ONE Kelly sample: the partial closes a
+        # participation-capped exit spreads over several cycles (one bridged
+        # row each, same entry_ts) are merged, qty-weighted, after the model
+        # filter (execution/model_trade_policy.py::group_round_trips_df). A
+        # ledger of single-row closes comes back unchanged.
+        model_all = group_round_trips_df(filter_model_trades(closed_df, strategy_col="strategy"))
         n_model_all = len(_recent_clean_returns(model_all, len(model_all))) if not model_all.empty else 0
-        sample = filter_model_trades(closed_df, strategy_col="strategy", since=since)
+        sample = group_round_trips_df(
+            filter_model_trades(closed_df, strategy_col="strategy", since=since)
+        )
         returns = (
             _recent_clean_returns(sample, lookback_trades) if not sample.empty
             else pd.Series(dtype=float)
@@ -664,8 +707,8 @@ def _get_per_strategy_returns(
         )
         return None
 
-    mask = closed_trades_df["strategy"] == strategy_id
-    df = closed_trades_df[mask].dropna(subset=["entry_price", "exit_price", "side"]).copy()
+    # The same model-evidence sample as estimate_win_rate_and_payoff_per_strategy.
+    df = _per_strategy_model_sample(closed_trades_df, strategy_id)
     if df.empty:
         return None
 

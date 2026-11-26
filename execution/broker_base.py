@@ -116,6 +116,12 @@ class OrderIntent:
     # bid/ask (execution/extended_quotes.py). Only paper callers set it; the
     # Robinhood queue never does. Not part of ``make_client_order_id``.
     session: Optional[str] = None
+    # Extended-hours paper ATR stop only: when its quote is too old for a
+    # normal fill, FMPPaperBroker may fill it against the session's standing
+    # quote (``ExtendedQuoteBook.peek_stop_exit``; PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED),
+    # and only if the order reduces a held position. Not part of
+    # ``make_client_order_id``; the Robinhood queue never sets it.
+    ext_old_quote_exit: bool = False
 
 
 @dataclass
@@ -137,6 +143,13 @@ class OrderResult:
     # (a code from execution/extended_quotes.py), <the quote fields known>}.
     # None on every other result.
     quote_context: Optional[dict] = None
+    # FMPPaperBroker equity fills only (paper volume-aware fills, 2026-11-25):
+    # {"ordered_qty", "filled_qty", "cap_qty", "cap_basis", "adv_shares",
+    # "adv_source", "daily_vol", "participation", "impact_bps", "impact_note",
+    # "liquidity_tier", "market_cap_source", "notes": [...]} -- how the
+    # participation cap and the market-impact cost were (or, with a reason,
+    # were not) applied. None on every other result.
+    fill_context: Optional[dict] = None
 
 
 @dataclass

@@ -159,6 +159,43 @@ The scoring rule above was applied independently, from a read-only extract:
   (splits) still stay pending, though the same-series rule would score them correctly. That
   is a separate decision.
 
+## Both conventions shown side by side (operator decision, 2026-11-25)
+
+The operator's call on #1366 (Monte Carlo forecasts the price) vs #1376 (the ledger scores
+total return) was "just show both". Every scored row now carries both scores, for every
+forecaster:
+
+| Convention | Outcome column | Error column | Shown as |
+|---|---|---|---|
+| Total return | `actual_price` | `squared_error` | "Total return (incl. dividends)" |
+| Price return | `actual_price_raw` (#1412) | `squared_error_raw` (new) | "Price return" |
+
+* `squared_error_raw` is written by the scorer with the price, by `apply_raw_rescore` (the
+  re-score tool's `--write`) with the price, and NULLed with `squared_error` on unscorable
+  rows. The additive migration backfills it once from rows that already carry
+  `actual_price_raw` (pure arithmetic). It is NULL whenever the price is unknown, never the
+  total-return error.
+* Readers: `ForecastTracker.skill_vs_naive(convention=)` and
+  `coverage_report(convention=)` score one outcome strictly (rows without it are left out);
+  the default `coverage_report` (no convention) is unchanged and still falls back to
+  `actual_price` on old rows. `get_error_by_model` adds `n_price_return`,
+  `rmse_price_return`, `mae_price_return`.
+* API: `GET /symbols/{t}/forecast-summary` adds `skill_price_return`,
+  `skill_price_return_reason`, `mc_coverage_by_convention` and `scoring_conventions`;
+  `GET /symbols/{t}/forecast` adds the price-return fields to `error_by_model`. No existing
+  field was removed or renamed.
+* Webapp: the Forecasts ledger card shows both skill tables side by side and both band
+  coverages, with the note `FORECAST_CONVENTION_NOTE` (`webapp/src/help/helpContent.ts`).
+
+**Band calibration is unchanged.** `mc_band_calibration` reads `band_actual_sql`
+(`COALESCE(actual_price_raw, actual_price)`): the price, so a row scored since #1412 adds no
+dividend miss. A row with no price score falls back to `actual_price`. On a row the #1376
+rule scored before #1412 (or one re-scored with `--write` before the price column was
+filled) that is total return, and the dividend counts as a band miss. Proposed (operator
+item): run `scripts/rescore_forecast_ledger.py --write` to fill the price score, then make
+calibration read `actual_price_raw` strictly.
+
 ## Tests
 
-`tests/test_forecast_scoring_dividend_consistency.py`, `tests/test_forecast_price_score.py`.
+`tests/test_forecast_scoring_dividend_consistency.py`, `tests/test_forecast_price_score.py`,
+`tests/test_forecast_scores_both_conventions.py`.

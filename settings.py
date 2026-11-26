@@ -237,6 +237,71 @@ class Settings(BaseSettings):
         "from about $100k to about $1M; changing it never re-seeds an existing "
         "account).",
     )
+    # --- Paper-lab ledger (execution/paper_lab_ledger.py, 2026-11-25) ---
+    # The paper lab's sleeves (docs/experiments/lab_README.md, lab/<group>/<arm>)
+    # trade a SEPARATE paper ledger: its own database file and its own cash,
+    # never the main FMP paper account above. Paper only; no real money.
+    PAPER_LAB_LEDGER_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Open the separate paper-lab ledger (execution/paper_lab_ledger.py): a second "
+            "paper account in its own database file (default LOCAL_DATA_ROOT/paper_lab.db) "
+            "for the lab sleeves lab/<group>/<arm>. Its cash can never be spent by "
+            "main_pipeline or the other sleeves, and the lab can never spend the main "
+            "account's cash. Paper only: no real-money or Robinhood effect. False = no lab "
+            "ledger is opened and the API reports it as disabled."
+        ),
+    )
+    PAPER_LAB_STARTING_CASH: float = Field(
+        default=100000.0,
+        gt=0.0,
+        description=(
+            "Cash the paper-lab ledger starts with, seeded the first time the ledger is "
+            "created. Like FMP_PAPER_STARTING_CASH, changing it never re-seeds an existing "
+            "ledger (scripts/paper_lab_ledger.py --set-starting-cash changes it, audited, "
+            "only before the lab has traded). Default $100,000 (operator, 2026-11-26): "
+            "lab_README's cash check needs $75,000 if all 15 possible paper arms pass the "
+            "gate at $5,000 each, plus a cushion."
+        ),
+    )
+    PAPER_LAB_ARM_CASH: float = Field(
+        default=5000.0,
+        gt=0.0,
+        description=(
+            "Notional each lab arm starts with inside the paper-lab ledger "
+            "(docs/experiments/lab_README.md rule 2: $5,000 per arm, operator 2026-11-26). "
+            "Read by the lab sleeves (phase 2), not by the ledger."
+        ),
+    )
+    PAPER_LAB_START_DATE: str = Field(
+        default="2027-01-04",
+        description=(
+            "ISO date (YYYY-MM-DD) of the first session the lab sleeves may trade. Shown by "
+            "the Paper Broker screen and read by the lab sleeves (phase 2); the ledger "
+            "itself trades whenever a lab order reaches it."
+        ),
+    )
+    PAPER_LAB_DATABASE_URL: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional SQLAlchemy URL for the paper-lab ledger's own database. None = "
+            "sqlite file LOCAL_DATA_ROOT/paper_lab.db when the main database is SQLite; "
+            "required when DATABASE_URL is Postgres (otherwise the lab ledger is "
+            "unavailable). Never the main database: that URL is refused. May embed "
+            "credentials; never logged."
+        ),
+    )
+
+    @field_validator("PAPER_LAB_START_DATE")
+    @classmethod
+    def _validate_paper_lab_start_date(cls, v: str) -> str:
+        from datetime import date as _date
+
+        try:
+            return _date.fromisoformat(str(v).strip()).isoformat()
+        except ValueError as exc:
+            raise ValueError(f"PAPER_LAB_START_DATE must be an ISO date (YYYY-MM-DD), got {v!r}") from exc
+
     BROKER_BACKEND: Literal["fmp_paper"] = Field(
         default="fmp_paper",
         description="The automated pipeline's broker backend. 'fmp_paper' "
@@ -709,6 +774,18 @@ class Settings(BaseSettings):
             "live defaults since #1249 match no replayed variant, so on it would withhold every BUY."
         ),
     )
+    PAPER_CORPORATE_ACTIONS_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Paper ledger only: once per ET session, before any paper mark or order, apply FMP "
+            "stock splits (qty x ratio, avg / ratio) and cash dividends (long credited, short "
+            "debited, paid on FMP's pay date) to open paper positions held across the ex-date, "
+            "exactly once per symbol/ex-date (paper_corporate_actions). FMP unavailable = nothing "
+            "applied, retried next cycle. Never touches the Robinhood account. Off = raw marks only "
+            "(a split reads as a loss, dividends are never credited). "
+            "docs/known_issues/paper_corporate_actions_2026_11.md"
+        ),
+    )
     PAPER_FILL_MAX_QUOTE_AGE_SECONDS: float = Field(
         default=900.0,
         ge=0.0,
@@ -726,6 +803,53 @@ class Settings(BaseSettings):
             "Extended-hours paper fills: a symbol whose aftermarket bid/ask spread (over the mid) "
             "is wider than this many basis points is skipped (ext_spread_too_wide), never filled. "
             "Measured 2026-11-25 08:47 ET: median 88 bps; 31 of 68 held/watchlist names within 75."
+        ),
+    )
+    PAPER_EXT_EXIT_MAX_SPREAD_BPS: float = Field(
+        default=300.0,
+        gt=0.0,
+        description=(
+            "Extended-hours paper exits only (an order that reduces a held position: signal "
+            "exits, RISK REDUCE, ATR stops, sleeve closes): the widest bid/ask spread (bps over "
+            "the mid) an exit may still fill against. Entries keep PAPER_EXT_MAX_SPREAD_BPS; an "
+            "effective exit cap is never below it. The fill stays at the real bid (the spread is "
+            "paid, not hidden), and the quote-age limit is unchanged. Measured 2026-11-25 17:31 "
+            "ET: held names FIX 87, VLO 108, DINO 227, SHEL 278 bps were fresh but blocked at 75."
+        ),
+    )
+    PAPER_EXT_STOP_CHECK_MAX_AGE_SECONDS: float = Field(
+        default=7200.0,
+        gt=0.0,
+        description=(
+            "Extended-hours ATR stops only: whether a stop has TRIGGERED may be judged on an "
+            "aftermarket bid up to this old (it must still be printed in the current session). "
+            "Detection only: the stop is sent only with a fill-usable bid taken right before "
+            "submission (PAPER_EXT_MAX_QUOTE_AGE_SECONDS, PAPER_EXT_EXIT_MAX_SPREAD_BPS); "
+            "otherwise it is logged as triggered-not-sent and re-checked next cycle. Thin names' "
+            "after-hours quotes often stand unchanged for 20-50 min (measured 2026-11-25)."
+        ),
+    )
+    PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Extended-hours paper ATR stops only (operator 2026-11-25: \"Allow old-quote exits\"): "
+            "a TRIGGERED stop with no fill-usable quote at submission (a stop judged on its stop-check "
+            "bid first gets one forced refresh) may fill "
+            "against the current session's standing quote up to PAPER_EXT_STOP_CHECK_MAX_AGE_SECONDS "
+            "old (spread still within PAPER_EXT_EXIT_MAX_SPREAD_BPS, printed this session, the bid "
+            "still at or below the stop), at that bid. Thin after-hours names' quotes stand "
+            "unchanged for 20-50 min; without this their stops wait for a fresh print or the open. "
+            "The fill may exceed the displayed bid size (recorded as qty_over_touch_size). Paper "
+            "only; entries and signal exits keep the 300 s age limit."
+        ),
+    )
+    PAPER_EXT_STOP_CHECK_MAX_SPREAD_BPS: float = Field(
+        default=500.0,
+        gt=0.0,
+        description=(
+            "Extended-hours ATR stops only: the widest bid/ask spread (bps over the mid) whose "
+            "bid may decide that a stop has triggered (a wider quote's bid is a stub, not a "
+            "price). Detection only, like PAPER_EXT_STOP_CHECK_MAX_AGE_SECONDS."
         ),
     )
     PAPER_EXT_MAX_QUOTE_AGE_SECONDS: float = Field(
@@ -785,6 +909,63 @@ class Settings(BaseSettings):
             "covering a held short for the same strategy); entries and adds, which were "
             "sized on the stale price, keep the rejection. Default False = always reject a "
             "stale FMP quote. Paper ledger only."
+        ),
+    )
+    # Volume-aware paper fills (2026-11-25, .claude/paper_volume_aware_fills_implementation_plan.md;
+    # audit P3/P4). Paper ledger only: the Robinhood queue never reads these.
+    PAPER_FILL_MAX_ADV_PARTICIPATION: float = Field(
+        default=0.05,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Regular-hours paper fills: the paper account fills at most this fraction of the "
+            "symbol's average daily volume (ADV, shares; from daily bars, else the FMP profile) "
+            "per ET day, counting every strategy's fills in the symbol that day. An order above "
+            "what is left is partially filled up to it (status partially_filled, remainder "
+            "cancelled); nothing left rejects it. ADV unknown = no cap (logged reason in the "
+            "order's fill_context). 0 disables the cap. Paper ledger only."
+        ),
+    )
+    PAPER_EXT_MAX_ADV_PARTICIPATION: float = Field(
+        default=0.005,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Extended-hours (pre/post) paper fills: at most this fraction of ADV per ET day "
+            "(minus the symbol's fills already today); the excess "
+            "is cancelled (partial fill). The displayed touch size is reported in the order's "
+            "fill_context (qty_over_touch_size) but not enforced, because FMP does not document "
+            "whether aftermarket sizes are shares or round lots. 0 disables the cap. "
+            "Paper ledger only."
+        ),
+    )
+    PAPER_FILL_MARKET_IMPACT_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Regular-hours paper fills add a square-root market-impact cost, "
+            "1.0 x daily volatility x sqrt(order shares / ADV) of the trade value "
+            "(execution/cost_model.py::TieredCostModel.IMPACT_Y, literature value). Unknown "
+            "ADV or volatility = no impact term, with the reason logged. Also: an unknown "
+            "market cap is looked up in the FMP profile and, if still unknown, priced at the "
+            "mid_cap tier instead of large_cap. False = the pre-2026-11-25 paper cost (backtest "
+            "callers of TieredCostModel are unaffected either way). Paper ledger only."
+        ),
+    )
+    # 2026-11-25 (branch paper-stale-exit-bid-ask): a thin name's FMP /quote can
+    # stay frozen for hours while its bid/ask keeps updating (sell CRAC rejected
+    # 8 times on quotes 3.7-5.2 h old, 2026-11-21..25). Paper behavior, so it
+    # ships on (default-value policy); this is the kill switch.
+    PAPER_FILL_STALE_QUOTE_BOOK_FALLBACK_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "When FMPPaperBroker's FMP quote is stale in regular hours (older than "
+            "PAPER_FILL_MAX_QUOTE_AGE_SECONDS or of unknown age), fill the order at the real bid "
+            "(SELL) / ask (BUY) of the cycle's shared quote book (FMP /aftermarket-quote), held to "
+            "that book's rules (PAPER_EXT_MAX_QUOTE_AGE_SECONDS, PAPER_EXT_MAX_SPREAD_BPS), to "
+            "PAPER_FILL_MAX_QUOTE_AGE_SECONDS, and printed since today's 09:30 ET open (a holiday "
+            "or unknown calendar: no fill). Exits always qualify; an entry only within 100 bps of "
+            "the stale price it was sized on. Tried before the yfinance fallback; otherwise the "
+            "order is rejected as before. False = never. Paper ledger only."
         ),
     )
     PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES: list[str] = Field(

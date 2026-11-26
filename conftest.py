@@ -637,7 +637,9 @@ def _reset_network_source_caches_in_tests():
     (``pilots.price_provider``), the frozen-quote detector's state, which is
     loaded once from the report under the ``OUTPUT_DIR`` of the test that
     first used it (``data.frozen_quote_detector``), and the alert dedup table
-    (``observability.alerts``). Each of the last four was shown to change a
+    (``observability.alerts``), plus the shared read-only paper engines
+    (``data.paper_account_store``, disposed so no test reuses another's). Each
+    of the four before that was shown to change a
     later test's result
     (docs/known_issues/module_global_cache_test_leaks_2026_11.md). Only
     modules already imported are touched, so this adds no import cost to
@@ -658,6 +660,7 @@ def _reset_network_source_caches_in_tests():
             ("pilots.price_provider", "_reset_stale_quote_fallback_cache"),
             ("data.frozen_quote_detector", "reset_for_tests"),
             ("observability.alerts", "reset_dedup_state"),
+            ("data.paper_account_store", "reset_shared_readonly_engines"),
         ):
             fn = getattr(sys.modules.get(mod_name), fn_name, None)
             if callable(fn):
@@ -1310,6 +1313,10 @@ def _session_baseline_store_isolation(tmp_path_factory) -> Any:
     mp.setattr(_rsp, "resolve_database_url", _redirect_default_db_url(
         _rsp, f"sqlite:///{base / 'session_rule_study_promotion.db'}"))
     mp.setenv(_rf.PATH_OVERRIDE_ENV_VAR, str(base / _rf.STORE_FILENAME))
+    # The separate paper-lab ledger (OrchestratorDaemon.start() seeds it).
+    import execution.paper_lab_ledger as _pll
+    _session_lab_url = f"sqlite:///{base / 'session_paper_lab.db'}"
+    mp.setattr(_pll, "resolve_paper_lab_database_url", lambda: (_session_lab_url, None))
     try:
         yield
     finally:
@@ -1565,6 +1572,21 @@ def _isolate_paper_and_transactions_db_in_tests(monkeypatch: pytest.MonkeyPatch,
 
 
 @pytest.fixture(autouse=True)
+def _isolate_paper_lab_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Point the paper-lab ledger (execution/paper_lab_ledger.py) at a private
+    per-test temp file, so no test can create or write the operator's real
+    ``LOCAL_DATA_ROOT/paper_lab.db`` (the PR 872 contamination class, see
+    ``_isolate_paper_and_transactions_db_in_tests`` above). The file differs
+    from that fixture's main paper DB, so the two ledgers stay two databases
+    in every test, as in production. Tests of the resolver itself call
+    ``db_config.resolve_paper_lab_database_url`` directly."""
+    import execution.paper_lab_ledger as _pll
+
+    lab_url = f"sqlite:///{tmp_path / 'pytest_isolated_paper_lab.db'}"
+    monkeypatch.setattr(_pll, "resolve_paper_lab_database_url", lambda: (lab_url, None))
+
+
+@pytest.fixture(autouse=True)
 def _isolate_historical_store_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     """Redirect every bare ``HistoricalStore()`` (no explicit ``db_path``)
     to a private per-test temp file instead of the operator's real
@@ -1723,6 +1745,30 @@ def _stub_paper_marking_network_in_tests(request: pytest.FixtureRequest, monkeyp
     monkeypatch.setattr(_pas, "_fetch_option_chain", lambda underlying, expiration: None)
 
 
+@pytest.fixture(autouse=True)
+def _stub_paper_liquidity_network_in_tests(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep ``FMPPaperBroker``'s liquidity lookup network-free in tests.
+
+    Every equity paper fill asks ``execution/paper_liquidity.py`` for ADV,
+    daily volatility and (when the quote has none) the market cap, through two
+    live seams -- ``_fetch_daily_bars`` (CompositeProvider daily bars) and
+    ``_fetch_profile`` (FMP ``/profile``). Default stub: no data, so ADV,
+    volatility and the profile cap are unknown (no participation cap from ADV,
+    no impact term, an unknown cap priced at the mid tier) -- a test that needs
+    liquidity patches the seams itself. Tests of the real seams opt out with
+    ``@pytest.mark.real_paper_liquidity``. The cache is cleared either way.
+    """
+    try:
+        import execution.paper_liquidity as _pl
+    except Exception:
+        return
+    _pl.reset_cache()
+    if request.node.get_closest_marker("real_paper_liquidity") is not None:
+        return
+    monkeypatch.setattr(_pl, "_fetch_daily_bars", lambda symbol: None)
+    monkeypatch.setattr(_pl, "_fetch_profile", lambda symbol: None)
+
+
 def pytest_configure(config: pytest.Config) -> None:
     """Install the offline network guard once per process (controller and every
     xdist worker), before collection, so a collection-time import and a module-
@@ -1733,6 +1779,57 @@ def pytest_configure(config: pytest.Config) -> None:
     from tests import _offline_network_guard
 
     _offline_network_guard.install()
+
+
+# Backstop for the LOCAL_DATA_ROOT redirect above: the real default root (the
+# same literal as settings.LOCAL_DATA_ROOT's field default). Anything that
+# reaches it skipped the redirect -- e.g. Settings.model_construct(), which
+# ignores the environment (tests/test_no_bare_settings_model_construct_in_tests.py).
+# A machine that already has the root (the operator's Mac) cannot tell a new
+# entry from a live one, so this only fires where the root did not exist when the
+# run started (a fresh checkout, a cloud session): there the run must not create it.
+_REAL_LOCAL_DATA_ROOT = os.path.join(os.path.expanduser("~"), ".stockpy_local")
+_real_local_data_root_existed_at_start: Optional[bool] = None
+
+
+def pytest_sessionstart(session: pytest.Session) -> None:
+    """Record whether the real ``~/.stockpy_local`` exists as the run starts
+    (controller only: xdist workers start later and end earlier)."""
+    global _real_local_data_root_existed_at_start
+    if hasattr(session.config, "workerinput"):
+        return
+    _real_local_data_root_existed_at_start = os.path.exists(_REAL_LOCAL_DATA_ROOT)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    """Fail the run when it created the real ``~/.stockpy_local``: some test
+    escaped the conftest redirect and could as well have written the live DB."""
+    if hasattr(session.config, "workerinput"):
+        return
+    if _real_local_data_root_existed_at_start is not False:
+        return
+    if not os.path.exists(_REAL_LOCAL_DATA_ROOT):
+        return
+    created = sorted(
+        os.path.relpath(os.path.join(dirpath, name), _REAL_LOCAL_DATA_ROOT)
+        for dirpath, dirnames, filenames in os.walk(_REAL_LOCAL_DATA_ROOT)
+        for name in dirnames + filenames
+    )
+    message = (
+        f"This test run created the real data root {_REAL_LOCAL_DATA_ROOT} "
+        f"(entries: {created or 'none'}). A test skipped the conftest LOCAL_DATA_ROOT "
+        "redirect; find it (e.g. a bare Settings.model_construct()) and redirect it. "
+        "If another process on this machine created the folder during the run, "
+        "remove it and run again."
+    )
+    reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is not None:
+        reporter.write_sep("=", "real ~/.stockpy_local created", red=True)
+        reporter.write_line(message)
+    else:
+        sys.stderr.write(message + "\n")
+    session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 @pytest.hookimpl(tryfirst=True)

@@ -215,7 +215,7 @@ provider).
 
 ### Symbol rating and automatic exclusion
 
-Every tracked symbol gets a GOOD/BAD rating from the platform's scoring engine each cycle, persisted to a durable history (`rating/symbol_rating_store.py`). When `SYMBOL_RATING_AUTO_DROP_ENABLED` is turned on (it's `False` by default), a symbol with enough consecutive BAD-rated cycles in a row (`SYMBOL_RATING_DROP_THRESHOLD_CYCLES`, 5 by default) can be automatically excluded from tracking and buying — but a symbol you currently hold is **never** auto-excluded, regardless of its rating streak. The Pilots PWA's Tracked Universe screen (`GET /data/sync-report`) shows each symbol's consecutive-BAD-cycle count and an "Excluded" badge for anything currently dropped; a "Re-include" button (`POST /universe/{symbol}/reinclude`) lets you manually undo an exclusion at any time without waiting for a GOOD-rated cycle.
+Every tracked symbol gets a GOOD/BAD rating from the platform's scoring engine each cycle, persisted to a durable history (`rating/symbol_rating_store.py`). When `SYMBOL_RATING_AUTO_DROP_ENABLED` is on (the default since 2026-11-21), a symbol with enough consecutive BAD-rated cycles in a row (`SYMBOL_RATING_DROP_THRESHOLD_CYCLES`, 5 by default) can be automatically excluded from tracking and buying — but a symbol you currently hold is **never** auto-excluded, regardless of its rating streak. If the Robinhood account could not be read when a symbol was last rated, its holding is recorded as unknown and it is not auto-excluded either: "don't know" means keep tracking. The Pilots PWA's Tracked Universe screen (`GET /data/sync-report`) shows each symbol's consecutive-BAD-cycle count and an "Excluded" badge for anything currently dropped; a "Re-include" button (`POST /universe/{symbol}/reinclude`) lets you manually undo an exclusion at any time without waiting for a GOOD-rated cycle.
 
 ---
 
@@ -675,9 +675,27 @@ Paper trading = running with real market data and real logic, but simulated mone
   entry, and its orders and closed trades. **Buy** / **Sell** open the Trade tab with it quoted.
 - **Trade**: Quick Trade for any FMP-quotable symbol (manual, paper only).
 - **Orders**, **Closed trades** (with the Autopsy link) and **Trade quality controls**.
+- **Lab ledger**: the paper lab's own, separate paper account (see below).
 
 Values that can't be measured (no quote, no entry ATR, no stored prices) say "unavailable" with the
 reason rather than showing 0.
+
+### The paper-lab ledger
+
+The paper lab (`docs/experiments/lab_README.md`) tests whole strategies in their own sleeves. Those
+sleeves trade a **separate paper account**, not the main one: its own cash, which the main pipeline
+and the other sleeves can never spend, and which the lab can never take from them. Lab trades never
+count toward the paper track record or position sizing.
+
+- **Size:** `PAPER_LAB_ARM_CASH` ($5,000 per arm) inside a ledger that starts with
+  `PAPER_LAB_STARTING_CASH` ($100,000: 15 possible arms need $75,000, plus a cushion). Changing the setting later never re-seeds an existing ledger; to resize
+  the lab before it has traded, run `python scripts/paper_lab_ledger.py --set-starting-cash N
+  --reason "..."` (refused once the lab has traded; every change is logged).
+- **When:** the daemon creates the ledger when it starts; the lab sleeves trade from
+  `PAPER_LAB_START_DATE` (2027-01-04).
+- **Where it lives:** `~/.stockpy_local/paper_lab.db`, next to the main database. Back up both.
+- **Where to see it:** Paper Broker → **Lab ledger**. It is read-only: no manual trade and no reset.
+  The settings are under Settings → Paper Broker → Paper-lab ledger.
 
 ### Paper trading sessions
 
@@ -696,6 +714,64 @@ session it happened in. A session shown as "unknown" was not recorded; it is nev
 - Real money and Robinhood stay regular-hours only. Extended-hours trading is paper only.
 - The paper account starts at a larger balance, with the sleeve budgets scaled to match; the help panel
   shows the live starting cash and per-sleeve budgets.
+
+### How big paper orders fill (volume-aware fills)
+
+Paper fills now behave more like a real market for orders that are large compared with how much a
+stock trades:
+
+- **Participation cap.** In regular hours the paper account can fill at most a set share (default 5%)
+  of a stock's average daily volume (ADV, from its recent daily bars, else the FMP company profile)
+  per day, counting every strategy's fills in that stock that day. Above
+  that it **partially fills**: the order shows status `partially_filled`, the Orders list shows both
+  the ordered and the filled quantity, and the rest is cancelled. Strategies that re-balance each cycle
+  simply order the remainder next time, the way a trader would work a large order over days. Before and
+  after the regular session the cap is 0.5% of ADV. The size showing at the bid or ask is reported
+  on the order (how many times the order exceeds it) but does not limit the fill, because FMP does
+  not say whether those sizes are shares or 100-share lots.
+  Both shares are live settings (`PAPER_FILL_MAX_ADV_PARTICIPATION`, `PAPER_EXT_MAX_ADV_PARTICIPATION`;
+  0 turns the ADV part off).
+- **Market impact cost.** A bigger order also costs more per share: the fill's cost adds
+  volatility × √(order shares ÷ ADV) of the trade value (the "square-root law" from the market-impact
+  literature, with its constant set to 1.0, the conservative end). A 100-share order in a mega-cap adds
+  about 0.2 bp; an order of 5% of a thin small cap's daily volume adds about 90 bp per side.
+- **When the volume or volatility is unknown,** there is no cap and no impact charge, and the order's
+  details say why; nothing is guessed.
+- **A partly closed position** (an exit that hit the cap) stays open with the rest of the shares; the
+  strategy sells the remainder on its next cycle while its exit reason still holds. The state
+  snapshot's `paper_partial_exits` lists the pipeline's partly closed positions for the day.
+- **Unknown company size.** When FMP has no market cap for the stock, even in its company profile, the
+  fill is priced as a mid-size company, not as a mega-cap (the cheaper assumption it used before).
+- `PAPER_FILL_MARKET_IMPACT_ENABLED=false` turns off the impact cost and the mid-size assumption.
+  Backtests are not affected by any of this.
+
+### Splits and dividends on paper positions
+
+Once per ET session, before the cycle marks or trades the paper account, the daemon checks FMP for
+stock splits and cash dividends on every symbol the paper account holds (every owner: main pipeline,
+pilot, module and rule-arm sleeves) and applies the ones whose ex-date has come.
+
+- **Splits:** a position held across the ex-date gets qty × ratio and its average price ÷ ratio (a
+  4-for-1 turns 100 shares at $100 into 400 at $25), so its value and P&L don't jump. Shorts adjust the
+  same way. Its entry ATR and any rule-study shadow legs move to the new share basis too.
+- **Dividends:** a long held at the close before the ex-date earns shares × dividend; a short owes it.
+  The amount shows as accrued in equity from the ex-date and moves into cash on FMP's pay date (the
+  ex-date when FMP has none). It counts as that owner's income, not as a trade: no order, no closed
+  trade, nothing toward the track record or Kelly sizing.
+- Each action is applied once, however many cycles or restarts happen. When FMP can't be reached
+  nothing is applied and the next cycle retries. A position bought on or after the ex-date is left alone.
+- Who held the shares at the close before the ex-date is read from the order history, so a
+  position closed since then still gets its dividend, and a late split also fixes it.
+- If a split arrives late, after the position already traded, its trades since the ex-date are
+  re-booked on the new share basis. If a stop sold only the pre-split share count, the remaining
+  split shares come back as an open position.
+- FMP lists spin-offs in the same feed as splits. A spin-off is never applied (the new company's
+  shares aren't modelled); it is flagged for you instead.
+- Left for you, flagged in the state snapshot and pushed once: a position with no recorded open
+  time and no orders; a corrected trade that was already copied into the Kelly sizing ledger
+  (corrected in the paper ledger only); a spin-off. Options are never adjusted.
+- `PAPER_CORPORATE_ACTIONS_ENABLED` (default on) turns it off. Details:
+  `docs/known_issues/paper_corporate_actions_2026_11.md`.
 
 On the Rule Tests screen, a study that was re-based shows a banner with the re-base instant: arm A is the
 no-caps control, each other arm changes one rule, and legs entered before that instant are excluded from
@@ -794,6 +870,52 @@ The *Paper outcomes* panel above it shows what each strategy and each signal mod
 ### Minimum paper trading period
 
 The preflight check requires **90 days** of continuous paper trading before going live. This is enforced via `PAPER_TRADING_START_DATE` in your `.env`.
+
+### Check paper costs against your real fills
+
+Paper results only predict real-money results if paper charges what real trades cost. The paper
+broker fills at FMP's last trade price and then deducts `TieredCostModel`'s charge (half the bid-ask
+spread for the stock's size tier, plus 5 bps for a market order, plus sell-side fees). This report
+compares that charge with what your real Robinhood fills actually cost.
+
+Run it on the Mac, where your real fills live (it reads them with a read-only database connection
+and writes nothing except the report):
+
+```bash
+cd ~/path/to/stockpy
+.venv/bin/python -m scripts.paper_cost_calibration --fetch --interval 1min \
+    --out ~/Desktop/paper_cost_calibration.md
+```
+
+- `--fetch` downloads intraday bars and today's market caps from FMP (read-only). If your FMP plan
+  refuses 1-minute bars, the fills come back as unmeasured with the reason. Try `--interval 5min`.
+  Hourly bars are too coarse: most fills will be more than the 5-minute limit from a bar, so they
+  stay unmeasured unless you raise `--max-reference-age-seconds`, which makes the numbers noisier.
+- `--since 2026-10-01`, `--symbol AAPL` narrow the fills. `--order-type limit` prices the model
+  without the market-order slippage (Robinhood does not record which type a fill was).
+- `--market-caps caps.csv` (`symbol,market_cap`) replaces today's caps with your own, for example
+  caps as of the fill dates.
+- `--quotes-csv quotes.csv` (`symbol,timestamp,bid,ask`, UTC) uses the bid/ask midpoint as the
+  reference when you have one. The platform does not store bid/ask history itself.
+
+**How to read it.** *Realized* is how far each fill was from the reference price, in basis points,
+with **positive meaning it cost you** (you bought above it or sold below it). *Model* is what paper
+would have charged for the same order. Each bucket (size tier, buy/sell, regular/extended session,
+order size) gets a verdict:
+
+| Verdict | Meaning | What it implies for paper |
+|---|---|---|
+| model too cheap | real fills cost more than paper charges, and the gap is bigger than the noise | paper results are **optimistic** |
+| model too expensive | real fills cost less | paper results are **pessimistic** |
+| within noise | no difference the data can detect | nothing to change yet |
+| too few fills (n=…) | fewer than 10 fills to compare | wait for more trades |
+| no model figure | extended-hours fills with no stored bid/ask, or overnight fills | paper prices these at the live bid/ask, so there is nothing stored to compare with |
+
+Read the per-tier and per-size rows, not only the "all fills" row. Errors in opposite directions
+(too cheap for large caps, too expensive for small caps) can cancel out in the pooled row. Fills with
+no usable reference price are listed at the end and left out. A reference price is never guessed.
+The exact definitions are in `docs/architecture/execution.md` ("Paper cost calibration vs real
+fills").
 
 ---
 

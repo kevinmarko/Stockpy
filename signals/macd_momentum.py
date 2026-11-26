@@ -9,9 +9,23 @@ from signals.base import SignalModule, SignalContext, SignalOutput
 from signals.registry import global_registry
 
 
+# Disclosed when MACD is not scored for lack of input (read by
+# is_missing_input): it is only scored with an Aroon Oscillator present, and
+# needs both MACD lines. The 0.0 is then an exclusion, not a measured reading.
+AROON_NOT_REPORTED_EXPLANATION = "0pts: MACD not scored (Aroon Oscillator not reported)"
+MACD_NOT_REPORTED_EXPLANATION = "0pts: MACD not scored (MACD line or signal not reported)"
+
+
 class MACDMomentumSignal(SignalModule):
     name = "macd_momentum"
     required_features = ["macd_line", "macd_signal"]
+
+    def is_missing_input(self, ticker: str, output: SignalOutput) -> bool:
+        """MACD not scored for lack of input (no Aroon Oscillator, or a missing MACD
+        line): the 0.0 is a placeholder (``SignalModule.is_missing_input``)."""
+        return str(getattr(output, "explanation", "")) in (
+            AROON_NOT_REPORTED_EXPLANATION, MACD_NOT_REPORTED_EXPLANATION,
+        )
 
     def compute_vectorized(self, df: pd.DataFrame, context: SignalContext) -> pd.DataFrame:
         if "aroon_osc" in df.columns:
@@ -35,6 +49,8 @@ class MACDMomentumSignal(SignalModule):
         points[has_aroon & valid & ~is_bullish] = -15.0
 
         exps = pd.Series("", index=df.index)
+        exps[has_aroon & ~valid] = MACD_NOT_REPORTED_EXPLANATION
+        exps[~has_aroon] = AROON_NOT_REPORTED_EXPLANATION
         exps[has_aroon & is_bullish] = "+10pts: MACD Bullish"
         exps[has_aroon & valid & ~is_bullish] = "-15pts: MACD Bearish Crossover"
         
@@ -58,13 +74,15 @@ class MACDMomentumSignal(SignalModule):
             macd_signal = row["macd_signal"]
             
             if pd.isna(macd_line) or pd.isna(macd_signal):
-                pass
+                exps.append(MACD_NOT_REPORTED_EXPLANATION)
             elif macd_line > macd_signal:
                 exps.append("+10pts: MACD Bullish")
                 points += 10.0
             else:
                 exps.append("-15pts: MACD Bearish Crossover")
                 points -= 15.0
+        else:
+            exps.append(AROON_NOT_REPORTED_EXPLANATION)
 
         # Normalization (Max absolute adjustment is 15.0)
         weight = 15.0

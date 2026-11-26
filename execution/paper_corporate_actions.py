@@ -1,0 +1,400 @@
+"""
+Paper corporate actions: stock splits and cash dividends on the paper ledger.
+
+Why
+    Paper positions are marked at raw (unadjusted) FMP quotes. Without this,
+    a 4-for-1 split shows a -75% loss on a position whose real value did not
+    change, and a dividend drops the mark on the ex-date with no cash credit
+    (``.claude/paper_fill_realism_audit_2026_11_findings.md`` §5,
+    ``docs/known_issues/paper_corporate_actions_2026_11.md``).
+
+When
+    ``pipeline/production_steps.py::PaperCorporateActionsStep``, right after
+    the data fetch, i.e. before any paper mark or order of the cycle. Each
+    symbol is fetched once per ET session: a successful fetch writes a
+    ``paper_corporate_action_checks`` marker; a failed one writes nothing, so
+    the next cycle retries. Applying is exactly-once per (symbol, ex-date,
+    action type) whatever the number of cycles, restarts or retries
+    (``PaperAccountStore.apply_split``).
+
+Source
+    FMP only, through the shared client and throttle (``data/fmp_client.py``:
+    ``splits`` and ``dividends``). There is no yfinance fallback for splits in
+    ``data/market_data.py``'s ``CompositeProvider``, and its dividend chain is
+    split-adjusted with no pay dates, so it is not used. A split is never
+    inferred from a price move. FMP unavailable -> nothing applied, a WARNING,
+    retried next cycle (CONSTRAINT #4/#6).
+
+Which symbols
+    Open non-option paper positions (every strategy_id: main_pipeline and all
+    sleeves share the account) and open rule-shadow legs. An action whose
+    ex-date begins at or before the earliest entry booked for the symbol
+    cannot have touched it and is ignored, so old history is never written to
+    the ledger. Options are out of scope.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from dataclasses import asdict, dataclass, field
+from datetime import date, datetime, timezone
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
+
+logger = logging.getLogger(__name__)
+
+_ET = ZoneInfo("America/New_York")
+
+Fetcher = Callable[[str], Any]
+
+
+@dataclass(frozen=True)
+class SplitEvent:
+    symbol: str
+    ex_date: str  # YYYY-MM-DD
+    numerator: float
+    denominator: float
+    #: FMP ``splitType`` ("stock-split", "stock-dividend", "bonus-issue",
+    #: "adr-change", "spin-off", or None when FMP leaves it blank).
+    split_type: Optional[str] = None
+
+    @property
+    def ratio(self) -> float:
+        return self.numerator / self.denominator
+
+
+@dataclass(frozen=True)
+class DividendEvent:
+    symbol: str
+    ex_date: str                 # YYYY-MM-DD
+    amount_per_share: float      # raw declared amount (FMP ``dividend``), not split-adjusted
+    pay_date: Optional[str]      # FMP ``paymentDate``; None -> paid on the ex-date
+
+
+@dataclass
+class CorporateActionsReport:
+    ran: bool = False
+    reason: Optional[str] = None
+    session_date: Optional[str] = None
+    symbols_watched: int = 0
+    symbols_fetched: Dict[str, List[str]] = field(default_factory=dict)  # action -> symbols
+    fetch_failed: Dict[str, str] = field(default_factory=dict)           # "action:SYM" -> reason
+    unknown_entry_ts: List[str] = field(default_factory=list)            # "strategy_id/SYM"
+    splits: List[Dict[str, Any]] = field(default_factory=list)
+    dividends: List[Dict[str, Any]] = field(default_factory=list)
+    payments: List[Dict[str, Any]] = field(default_factory=list)
+    #: Outstanding operator items from the ledger (None = unreadable).
+    attention: Optional[List[Dict[str, Any]]] = field(default_factory=list)
+    #: Items this cycle newly found (alerted once).
+    new_attention: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+def et_session_date(now: Optional[datetime] = None) -> str:
+    """The ET calendar date of ``now`` (default: the current instant)."""
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return now.astimezone(_ET).date().isoformat()
+
+
+def _pos_finite(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if (math.isfinite(f) and f > 0.0) else None
+
+
+def _iso_date(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    try:
+        return date.fromisoformat(str(value).strip()[:10]).isoformat()
+    except ValueError:
+        return None
+
+
+def parse_splits(symbol: str, payload: Any) -> Tuple[Optional[List[SplitEvent]], Optional[str]]:
+    """``(events oldest first, None)`` from FMP's ``/splits`` payload, or
+    ``(None, reason)`` when the payload is not a list (a malformed answer is
+    not "no splits"). Rows without a parseable date or a positive finite
+    numerator/denominator are dropped one by one, never guessed."""
+    if not isinstance(payload, list):
+        return None, f"malformed_payload:{type(payload).__name__}"
+    sym = str(symbol).upper().strip()
+    out: Dict[str, SplitEvent] = {}
+    for row in payload:
+        if not isinstance(row, dict):
+            continue
+        row_sym = str(row.get("symbol") or sym).upper().strip()
+        if row_sym != sym:
+            continue
+        ex = _iso_date(row.get("date"))
+        num, den = _pos_finite(row.get("numerator")), _pos_finite(row.get("denominator"))
+        if ex is None or num is None or den is None:
+            logger.warning("Paper corporate actions: dropping unusable %s split row %r", sym, row)
+            continue
+        st = row.get("splitType")
+        out[ex] = SplitEvent(sym, ex, num, den, str(st).strip().lower() if st else None)
+    return [out[k] for k in sorted(out)], None
+
+
+def parse_dividends(symbol: str, payload: Any) -> Tuple[Optional[List[DividendEvent]], Optional[str]]:
+    """``(events oldest first, None)`` from FMP's ``/dividends`` payload, or
+    ``(None, reason)`` when it is not a list. The amount is the raw declared
+    ``dividend`` (per share as of that ex-date: verified live 2026-11-18 on
+    NVDA, ``dividend=0.04, adjDividend=0.004`` across the 10:1 split), since
+    the eligible qty is reconstructed in that date's share basis. A row
+    without a parseable ex-date or a positive finite ``dividend`` is dropped,
+    never guessed (no fallback to ``adjDividend``: wrong basis)."""
+    if not isinstance(payload, list):
+        return None, f"malformed_payload:{type(payload).__name__}"
+    sym = str(symbol).upper().strip()
+    out: Dict[str, DividendEvent] = {}
+    for row in payload:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("symbol") or sym).upper().strip() != sym:
+            continue
+        ex = _iso_date(row.get("date"))
+        dps = _pos_finite(row.get("dividend"))
+        if ex is None or dps is None:
+            logger.warning("Paper corporate actions: dropping unusable %s dividend row %r", sym, row)
+            continue
+        out[ex] = DividendEvent(sym, ex, dps, _iso_date(row.get("paymentDate")))
+    return [out[k] for k in sorted(out)], None
+
+
+def _default_fetch_dividends(symbol: str) -> Any:
+    from data import fmp_client
+
+    return fmp_client.dividends(symbol)
+
+
+def _default_fetch_splits(symbol: str) -> Any:
+    from data import fmp_client
+
+    return fmp_client.splits(symbol)
+
+
+def _fetch(fetcher: Fetcher, symbol: str) -> Tuple[Any, Optional[str]]:
+    """``(payload, None)`` or ``(None, reason)``; never raises."""
+    try:
+        return fetcher(symbol), None
+    except Exception as exc:  # noqa: BLE001 -- FMPUnavailable and anything else: retry next cycle
+        return None, f"{type(exc).__name__}: {exc}"[:200]
+
+
+def _apply_splits_for_symbol(store: Any, sym: str, anchor: datetime, today: str,
+                             events: List[SplitEvent], may_persist: Callable[[], bool],
+                             report: CorporateActionsReport) -> bool:
+    """Apply the symbol's due, unapplied splits oldest first. False when the
+    cycle stopped persisting mid-way (the caller stops)."""
+    for ev in events:
+        if ev.ex_date > today:
+            continue  # announced, not effective yet
+        if store.ex_date_start_utc(ev.ex_date) <= anchor:
+            continue  # before anything was booked for the symbol
+        if store.corporate_action_applied(sym, ev.ex_date, "split"):
+            continue
+        if not may_persist():
+            return False
+        res = store.apply_split(sym, ev.ex_date, ev.numerator, ev.denominator, source="fmp",
+                                split_type=ev.split_type)
+        report.splits.append(res)
+    return True
+
+
+def _accrue_dividends_for_symbol(store: Any, sym: str, anchor: datetime, today: str,
+                                 events: List[DividendEvent], may_persist: Callable[[], bool],
+                                 report: CorporateActionsReport) -> bool:
+    for ev in events:
+        if ev.ex_date > today:
+            continue
+        if store.ex_date_start_utc(ev.ex_date) <= anchor:
+            continue
+        if store.corporate_action_applied(sym, ev.ex_date, "dividend"):
+            continue
+        if not may_persist():
+            return False
+        report.dividends.append(
+            store.accrue_dividend(sym, ev.ex_date, ev.amount_per_share, ev.pay_date, source="fmp"))
+    return True
+
+
+def run_paper_corporate_actions(
+    store: Any,
+    *,
+    now: Optional[datetime] = None,
+    may_persist: Callable[[], bool] = lambda: True,
+    fetch_splits: Optional[Fetcher] = None,
+    fetch_dividends: Optional[Fetcher] = None,
+) -> CorporateActionsReport:
+    """Fetch and apply due corporate actions for every symbol the paper
+    ledger holds. ``may_persist`` is checked before every write (the cycle's
+    ``should_persist``). Never raises for a per-symbol problem; a database
+    error reading the watchlist propagates to the step, which logs it."""
+    fetch_splits = fetch_splits or _default_fetch_splits
+    fetch_dividends = fetch_dividends or _default_fetch_dividends
+    report = CorporateActionsReport(session_date=et_session_date(now))
+    today = report.session_date
+    anchors, unknown = store.corporate_action_watchlist()
+    report.symbols_watched = len(anchors)
+    report.unknown_entry_ts = sorted(f"{sid}/{sym}" for sym, sid in unknown)
+    if unknown:
+        logger.warning(
+            "Paper corporate actions: %d open position(s) have no entry_ts, so whether they were "
+            "held across a split/ex-date cannot be told; they are never adjusted: %s",
+            len(unknown), ", ".join(report.unknown_entry_ts[:20]),
+        )
+    report.ran = True
+    if not anchors:
+        report.reason = "no_open_stock_positions"
+        # Dividends booked while a position was open are still paid on their
+        # pay date after it closes.
+        if may_persist():
+            report.payments = store.pay_due_dividends(today)
+        _finish_report(store, report, may_persist)
+        return report
+
+    checked_splits = store.corporate_action_checked_symbols(today, "split")
+    checked_divs = store.corporate_action_checked_symbols(today, "dividend")
+    # Dividends: open positions and recently closed holdings (never shadow legs).
+    held = store.corporate_action_ledger_symbols()
+    fetched: Dict[str, List[str]] = {"split": [], "dividend": []}
+    stopped = False
+    for sym in sorted(anchors):
+        # One symbol's failure (a "database is locked", a bad row) never skips
+        # the rest (CONSTRAINT #6): it is recorded and retried next cycle,
+        # since its check marker is only written after its work succeeded.
+        try:
+            stopped = not _process_symbol(
+                store, sym, anchors[sym], today, sym in held, sym in checked_splits,
+                sym in checked_divs, fetch_splits, fetch_dividends, may_persist, report, fetched)
+        except Exception as exc:  # noqa: BLE001
+            report.fetch_failed[f"error:{sym}"] = f"{type(exc).__name__}: {exc}"[:200]
+            logger.error("Paper corporate actions: %s failed (%s); retried next cycle.", sym, exc)
+        if stopped:
+            break
+    report.symbols_fetched = fetched
+    # 3. Pay every booked dividend whose pay date has come (no FMP call).
+    if not stopped and may_persist():
+        try:
+            report.payments = store.pay_due_dividends(today)
+        except Exception as exc:  # noqa: BLE001
+            report.fetch_failed["error:pay_due_dividends"] = f"{type(exc).__name__}: {exc}"[:200]
+            logger.error("Paper corporate actions: dividend payments failed (%s); retried next cycle.", exc)
+    if stopped:
+        report.reason = "stopped_persisting"
+    if report.fetch_failed:
+        logger.warning(
+            "Paper corporate actions: %d symbol step(s) failed; nothing applied for them, "
+            "retried next cycle: %s", len(report.fetch_failed),
+            "; ".join(f"{k} ({v})" for k, v in list(report.fetch_failed.items())[:10]),
+        )
+    _finish_report(store, report, may_persist)
+    return report
+
+
+def _process_symbol(store: Any, sym: str, anchor: datetime, today: str, is_held: bool,
+                    splits_checked: bool, divs_checked: bool, fetch_splits: Fetcher,
+                    fetch_dividends: Fetcher, may_persist: Callable[[], bool],
+                    report: CorporateActionsReport, fetched: Dict[str, List[str]]) -> bool:
+    """Splits then dividends for one symbol. False = the cycle stopped
+    persisting (the caller stops)."""
+    # 1. Splits first: a dividend's eligible qty is walked back through them.
+    if not splits_checked:
+        payload, err = _fetch(fetch_splits, sym)
+        events: Optional[List[SplitEvent]] = None
+        if err is None:
+            events, err = parse_splits(sym, payload)
+        if err is not None or events is None:
+            report.fetch_failed[f"split:{sym}"] = err or "unknown"
+            return True  # no dividends either until the split history is known
+        if not _apply_splits_for_symbol(store, sym, anchor, today, events, may_persist, report):
+            return False
+        if not may_persist():
+            return False
+        store.mark_corporate_action_checked([sym], today, "split")
+        fetched["split"].append(sym)
+    # 2. Dividends.
+    if is_held and not divs_checked:
+        payload, err = _fetch(fetch_dividends, sym)
+        divs: Optional[List[DividendEvent]] = None
+        if err is None:
+            divs, err = parse_dividends(sym, payload)
+        if err is not None or divs is None:
+            report.fetch_failed[f"dividend:{sym}"] = err or "unknown"
+            return True
+        if not _accrue_dividends_for_symbol(store, sym, anchor, today, divs, may_persist, report):
+            return False
+        if not may_persist():
+            return False
+        store.mark_corporate_action_checked([sym], today, "dividend")
+        fetched["dividend"].append(sym)
+    return True
+
+
+def _finish_report(store: Any, report: CorporateActionsReport, may_persist: Callable[[], bool]) -> None:
+    """Attach the ledger's outstanding operator items and push one alert for
+    what THIS cycle newly skipped or applied on a broken basis (each action
+    is applied once, so each problem alerts once; the snapshot keeps showing
+    it every cycle until it is fixed)."""
+    try:
+        report.attention = store.corporate_action_attention()
+    except Exception as exc:  # noqa: BLE001
+        report.attention = None
+        logger.warning("Paper corporate actions: attention list unreadable (%s)", exc)
+    new_items: List[str] = []
+    for res in list(report.splits) + list(report.dividends):
+        for sk in res.get("skipped") or []:
+            new_items.append(f"{res.get('symbol')} {res.get('ex_date')} {sk.get('strategy_id')}: "
+                             f"{sk.get('reason')}")
+        for ap in res.get("applied") or []:
+            note = str(ap.get("note") or "")
+            for flag in ("closed_trades_unmatched", "kelly_ledger_rows_not_corrected", "split_type_blank"):
+                if flag in note:
+                    new_items.append(f"{res.get('symbol')} {res.get('ex_date')} "
+                                     f"{ap.get('strategy_id')}: {note}")
+                    break
+    report.new_attention = new_items
+    if new_items and may_persist():
+        try:
+            from alerting import notify
+
+            notify("Paper corporate actions need review",
+                   "; ".join(new_items[:5]) + (f" (+{len(new_items) - 5} more)" if len(new_items) > 5 else ""),
+                   "high")
+        except Exception as exc:  # noqa: BLE001 -- fire-and-forget
+            logger.warning("Paper corporate actions: alert not sent (%s)", exc)
+
+
+def snapshot_summary(report: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The ``paper_corporate_actions`` state-snapshot block from a report
+    dict (``CorporateActionsReport.to_dict``). None when the step did not run
+    this cycle (never a fabricated "all clear")."""
+    if not isinstance(report, dict) or not report.get("ran"):
+        return None
+    splits = report.get("splits") or []
+    divs = report.get("dividends") or []
+    return {
+        "session_date": report.get("session_date"),
+        "reason": report.get("reason"),
+        "symbols_watched": report.get("symbols_watched"),
+        "splits_applied": sum(1 for x in splits if x.get("status") == "applied"),
+        "split_positions_skipped": sum(len(x.get("skipped") or []) for x in splits),
+        "dividends_booked": sum(1 for x in divs if x.get("status") == "applied"),
+        "dividend_positions_skipped": sum(len(x.get("skipped") or []) for x in divs),
+        "payments": len(report.get("payments") or []),
+        "fetch_failed": dict(report.get("fetch_failed") or {}),
+        "unknown_entry_ts": list(report.get("unknown_entry_ts") or []),
+        "new_attention": list(report.get("new_attention") or []),
+        # None = the ledger could not be read (not "nothing outstanding").
+        "attention": report.get("attention"),
+    }

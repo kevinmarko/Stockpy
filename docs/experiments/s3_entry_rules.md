@@ -670,8 +670,14 @@ stop) as the shadow legs.
   about 50 the true-edge veto falls to 0.7% (7.8% with a delisting), Fable
   review wave 2. The veto is a backstop against a sleeve clearly going the other
   way, not a second test.
-- **Stage 3 vetoes on `sleeve_contradicts` True only**, read from the frozen
-  sleeve file. None is not a veto.
+- **Stage 3 vetoes on `sleeve_contradicts` True**, read from the frozen
+  sleeve file. **Amended 2026-11-25 (backlog F2, operator-directed via the
+  improvement wave):** None ("the sleeve could not decide") no longer lets
+  auto-adoption go ahead. It is `refused: sleeve_undecided` and the operator
+  decides by hand. A sizing-only arm (D, E, confirmed against the registry)
+  still has no sleeve check. The sleeve read, the arms, the metric and the
+  planned n are unchanged; only what the automated writer does with a None
+  changed (`docs/known_issues/rule_study_adoption_sleeve_undecided_2026_11.md`).
 - **Other disclosed differences.** Sleeve fills carry real slippage and costs; a
   sleeve holds on a missing row (reported `row_lost` after 3 sessions, never
   sold on it).
@@ -986,3 +992,23 @@ Dated and append-only.
     and the hard stop (2027-05-26) are unchanged. H's verdict is report-only:
     auto-adoption never writes the blackout. The study now pauses if live turns
     its blackout on (`ENTRY_CONTROL_SETTINGS`).
+- **2026-11-25, thin-name stops in extended hours (operator: "fix the
+  after-hours stop gap for thin names").** In the pre-market and after-hours
+  sessions an exit (a stop, a signal exit, a close) may now fill against a
+  spread up to `PAPER_EXT_EXIT_MAX_SPREAD_BPS` (300 bps, at the real bid;
+  entries keep 75), and an ATR stop on a held name without a fill-usable bid
+  is judged on a detection-only stop-check bid (same session, at most 2 h old,
+  at most 500 bps wide) and sent only with a fresh fill-usable bid. This is an
+  exit change: it applies identically to every arm's sleeve (A–H) and to live,
+  so the arms still differ in exactly one entry rule. Entries, the arms, the
+  metrics, the read point (60 observed sessions) and the hard stop are
+  unchanged.
+- **2026-11-25, old-quote stop exits (operator: "Allow old-quote exits").**
+  In the extended sessions a triggered ATR stop with no fill-usable quote at
+  submission (after one forced refresh for a stop judged on its stop-check
+  bid; a failed refresh falls back the same way, so every arm and live get
+  one answer per cycle) now fills against the session's standing quote
+  (at most 2 h old, at most 300 bps wide, at its bid). Like the thin-name
+  amendment above, this is an exit change applied identically to every arm's
+  sleeve (A–H), to live and to the shadow's legs; entries, the arms, the metrics, the read point and
+  the hard stop are unchanged.

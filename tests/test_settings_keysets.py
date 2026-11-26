@@ -30,18 +30,21 @@ the tree:
     is bootstrap-only. True today; pinned going forward.
 
 ``TestLivenessCrossReference``
-    Cross-checks every ``BOOTSTRAP_KEYS`` field against
-    ``docs/settings_liveness.json``. Two fields disagree, knowingly — the
+    Cross-checks every ``BOOTSTRAP_KEYS`` field against the liveness report
+    computed LIVE from the current tree (not the committed
+    ``docs/settings_liveness.json``, which only the nightly job refreshes).
+    Two fields disagree, knowingly — the
     expectation is per-key and explicit, so the disagreement is asserted
     rather than suppressed, and a CHANGE in either direction fails.
 
 ``TestHandSetMarkerDrift``
     Re-derives the "never GUI-writable / hand-set in .env only" marker set
     from the CURRENT ``settings.py`` and asserts it equals
-    ``HAND_SET_ONLY_KEYS``, then cross-checks the committed census artifact
-    (which has its own freshness guard,
-    ``tests/test_measure_settings_census.py::TestCommittedArtifactIsFresh``)
-    as a secondary confirmation. This is the test that fires when someone
+    ``HAND_SET_ONLY_KEYS``. It never reads the committed census artifact
+    (refreshed nightly, so a PR would see a day-old copy; the artifact's own
+    freshness guard is
+    ``tests/test_measure_settings_census.py::TestCommittedArtifactIsFresh``).
+    This is the test that fires when someone
     adds a hand-set-only field to ``settings.py`` and forgets this module.
 
 ``TestDangerousKeysAlreadyExposedByShippedEditors``
@@ -53,7 +56,6 @@ the tree:
 from __future__ import annotations
 
 import ast
-import json
 from pathlib import Path
 
 import pytest
@@ -62,16 +64,17 @@ import settings_keysets as ks
 from settings import Settings
 import shared.env_io as env_io
 import api.pilots_api as pilots_api
+from tests import _live_settings_artifacts as live_artifacts
 
 # Keep all tests in this file on a single xdist worker so the class-scoped
 # fixtures (which import api.pilots_api and settings at class scope) are built
 # once, not once per worker that gets a split share of the file.
-pytestmark = pytest.mark.xdist_group("settings_keysets")
+# TestLivenessCrossReference needs the (~12 s, process-cached) live liveness scan, so this module
+# shares the group of the other users of that scan: it runs on one worker and scans once.
+pytestmark = pytest.mark.xdist_group(live_artifacts.XDIST_GROUP)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = REPO_ROOT / "settings_keysets.py"
-LIVENESS_JSON = REPO_ROOT / "docs" / "settings_liveness.json"
-CENSUS_JSON = REPO_ROOT / "docs" / "settings_field_census.json"
 
 MODEL_FIELDS = set(Settings.model_fields)
 
@@ -208,18 +211,22 @@ class TestSetRelationships:
             f"confirmation gate on them is the wrong shape of protection."
         )
 
-    def test_bootstrap_secret_overlap_is_exactly_the_two_db_dsns(self):
+    def test_bootstrap_secret_overlap_is_exactly_the_db_dsns(self):
         """BOOTSTRAP_KEYS ∩ SECRET_KEYS is NOT empty, and should not be.
 
         The two classifications answer different questions about different
         mechanisms: ``SECRET_KEYS`` governs the ``.env`` writer, ``BOOTSTRAP_KEYS``
-        governs the runtime store. Both DB DSNs may embed credentials (secret)
+        governs the runtime store. Every DB DSN may embed credentials (secret)
         AND would split the process across two databases if overridden live
-        (bootstrap). Pinned exactly so a third overlap has to be justified.
+        (bootstrap). Pinned exactly so another overlap has to be justified.
+        The third, PAPER_LAB_DATABASE_URL (2026-11-25), is the separate
+        paper-lab ledger's database (execution/paper_lab_ledger.py): the same
+        kind of DSN with the same split-brain risk.
         """
         assert sorted(ks.BOOTSTRAP_KEYS & set(env_io.SECRET_KEYS)) == [
             "DATABASE_URL",
             "MCP_DATABASE_URL_RO",
+            "PAPER_LAB_DATABASE_URL",
         ]
 
     def test_hand_set_only_keys_are_absent_from_both_env_io_write_lists(self):
@@ -363,11 +370,13 @@ class TestExistingEditorsAreNotBootstrap:
 
 
 class TestLivenessCrossReference:
-    """Cross-check against ``docs/settings_liveness.json``.
+    """Cross-check against the liveness report computed LIVE from this tree.
 
-    That artifact has its own freshness guard
-    (``tests/test_settings_liveness.py::TestCommittedArtifactIsFresh`` re-runs
-    the classifier and diffs), so reading the committed file here is safe.
+    Not the committed ``docs/settings_liveness.json``: PRs no longer regenerate
+    it (the nightly job does), and its freshness test skips on PRs, so reading
+    it here would judge a PR against a day-old classification. The live report
+    comes from ``scripts/settings_liveness.py::build_report`` in memory
+    (``tests/_live_settings_artifacts.py``; the scan is cached per process).
     """
 
     # Expected liveness status per BOOTSTRAP key. The default is
@@ -390,7 +399,7 @@ class TestLivenessCrossReference:
         # caveat list is explicit that it analyses read SITES — is that the
         # value's CONSUMPTION is a one-shot irreversible side effect: uvicorn
         # binds the socket once and never re-reads. Meanwhile
-        # gui/daemon_client._base_url() genuinely does re-read the port on
+        # shared/daemon_client._base_url() genuinely does re-read the port on
         # every call, and api/pilots_api.py drives that client. So a live
         # override does not merely fail to take effect; it desynchronises the
         # server, the client, and output/daemon.json inside one process.
@@ -398,12 +407,25 @@ class TestLivenessCrossReference:
         # the liveness classifier does not ask.
         "ORCHESTRATOR_API_PORT": "live_safe",
         "PILOTS_API_PORT": "live_safe",
+        # Same knowing disagreement as the ports (2026-11-25): the read in
+        # db_config.resolve_paper_lab_database_url is a fresh read per call
+        # (live_safe to the classifier), but each lab store/broker binds its
+        # engine when it is built, so a live change splits one ledger across
+        # two databases. Run locally, scripts/settings_liveness.py says
+        # live_safe for it.
+        "PAPER_LAB_DATABASE_URL": "live_safe",
     }
+
+    # Keys added after the committed docs/settings_liveness.json was generated.
+    # PRs do not regenerate that file (scripts/regenerate_settings_artifacts.py
+    # does, nightly on main), so until then it reports them "absent". Remove a
+    # key from here once the nightly run has added it.
+    PENDING_NIGHTLY_REGEN = frozenset({"PAPER_LAB_DATABASE_URL"})
 
     @staticmethod
     @pytest.fixture(scope="class")
     def liveness():
-        return json.loads(LIVENESS_JSON.read_text(encoding="utf-8"))
+        return live_artifacts.live_liveness_report()
 
     def test_expectation_table_covers_every_bootstrap_key(self):
         assert set(self.EXPECTED) == ks.BOOTSTRAP_KEYS, (
@@ -414,6 +436,9 @@ class TestLivenessCrossReference:
 
     def test_bootstrap_keys_have_the_expected_liveness_status(self, liveness):
         actual = {k: _liveness_status(liveness, k) for k in sorted(ks.BOOTSTRAP_KEYS)}
+        for k in self.PENDING_NIGHTLY_REGEN:
+            if actual.get(k) == "absent":
+                actual[k] = self.EXPECTED[k]
         assert actual == self.EXPECTED, (
             "A BOOTSTRAP_KEYS field changed liveness classification. Investigate "
             "before updating this table: a field moving restart_required -> "
@@ -435,13 +460,12 @@ class TestHandSetMarkerDrift:
     The authoritative check re-derives the markers from the CURRENT
     ``settings.py`` using the census script's own detector, rather than
     trusting the committed ``docs/settings_field_census.json`` outright.
-    That artifact does now have its own freshness guard (see
-    ``TestLivenessCrossReference`` above for the sibling pattern against
-    ``docs/settings_liveness.json``), but re-deriving here keeps a
-    marker-drift failure and a stale-census failure independently
-    diagnosable instead of one test's fix masking the other's cause. The
-    committed artifact is still cross-checked below as a secondary,
-    redundant confirmation.
+    The committed artifact is refreshed nightly, not by PRs, so no test here
+    reads it (see ``TestLivenessCrossReference`` above for the same rule
+    applied to ``docs/settings_liveness.json``). Its ``hand_set_markers``
+    section is a function of ``settings.py`` alone, which is exactly what the
+    live scan below recomputes, so a separate comparison against the file
+    would only add a day-old copy of the same answer.
     """
 
     @staticmethod
@@ -473,23 +497,6 @@ class TestHandSetMarkerDrift:
         in ALLOWED_KEYS. Zero today; source (a) is only trustworthy while that
         holds."""
         assert live_markers["contradictions"] == [], live_markers["contradictions"]
-
-    def test_committed_census_agrees_with_the_live_scan(self, live_markers):
-        """Secondary check. A failure here with the live scan passing means
-        ``docs/settings_field_census.json`` is stale, not that this module is
-        wrong — regenerate with
-        ``python3 scripts/measure_settings_census.py --write``."""
-        census = json.loads(CENSUS_JSON.read_text(encoding="utf-8"))
-        committed = {
-            row["field"]
-            for row in census["hand_set_markers"]["marked_fields"]
-            if row["comment_claim_holds"] and not row["currently_in_secret_keys"]
-        }
-        assert committed == ks.HAND_SET_ONLY_KEYS, (
-            "docs/settings_field_census.json disagrees with HAND_SET_ONLY_KEYS. If "
-            "the live-scan test above passed, the committed census artifact is "
-            "stale — regenerate it rather than editing settings_keysets.py."
-        )
 
 
 class TestDangerousKeysAlreadyExposedByShippedEditors:

@@ -90,6 +90,10 @@ Each study file must state:
   planned n is reached. They print no verdict and no group difference, and
   that includes exploratory flags and replay tools. A replay over stored
   dashboards is a separate pre-read and never stands in for a study's read.
+- The Rule Tests screen's sample-size table (n, the registered planned n, progress and a
+  projected date at the trailing 28-day entry rate, "unavailable" with a reason under 5 entries
+  or a stalled rate) is progress only: counts and dates, no outcome
+  (`shared/study_sample_eta.py`).
 - One primary metric per study. Secondary metrics are exploratory and cannot
   change the decision.
 - A study file is append-only after registration. Corrections are added as
@@ -131,4 +135,7 @@ one adoption was a false positive, and an adopted effect is biased upward
 Paper lab studies (strategy sleeves and forecast shadows, outside
 main_pipeline and outside `MAX_ACTIVE_STUDIES`) have their own rules and
 index in [lab_README.md](lab_README.md): L1 momentum, L2 ML ranker, L3
-quality, L4 ETF trend (proposed), F1 volatility and F2 bands.
+quality, L4 ETF trend (proposed), F1 volatility and F2 bands. L5 short-term
+reversal, L6 low volatility, L7 earnings drift, L8 value and L9 the
+random-strategy lottery (a luck benchmark, never adopted) were added on
+2026-11-25.

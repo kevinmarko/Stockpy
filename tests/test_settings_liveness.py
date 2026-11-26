@@ -38,18 +38,20 @@ Three layers, in increasing order of what they'd catch:
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
 
 from scripts import settings_liveness as sl
+from tests import _live_settings_artifacts as live_artifacts
 
 # xdist_group pins every test in this module to the same worker under
 # `--dist loadgroup` (CI/Makefile) -- without it, the default `--dist load`
 # distribution can split these tests across workers, silently rebuilding the
 # module-scoped `model_fields`/`real_analysis`/`real_report` fixtures (each a
 # full-repo AST scan) per worker and eating the whole consolidation win below.
-pytestmark = pytest.mark.xdist_group("settings_liveness")
+pytestmark = pytest.mark.xdist_group(live_artifacts.XDIST_GROUP)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = REPO_ROOT / "tests" / "fixtures" / "settings_liveness"
@@ -336,7 +338,8 @@ class TestEveryCaptureRuleIsExercised:
 # ===========================================================================
 @pytest.fixture(scope="module")
 def real_analysis(model_fields):
-    return sl.analyze(str(REPO_ROOT), model_fields)
+    # Shared, process-cached scan: the keysets/reference guardrails use the same one.
+    return live_artifacts.live_liveness_analysis()
 
 
 @pytest.fixture(scope="module")
@@ -454,6 +457,20 @@ class TestRealTreeRegressions:
             assert not site["file"].startswith("tests/")
 
 
+# Generated artifact: refreshed on main once a night by
+# scripts/regenerate_settings_artifacts.py, so PRs no longer regenerate it
+# (every PR that did conflicted with every other open PR: see
+# docs/known_issues/generated_settings_artifacts_pr_conflicts_2026_11.md).
+# That job sets STOCKPY_CHECK_GENERATED_ARTIFACTS=1 and runs this class as its
+# self-check before it pushes; set it yourself to check a tree by hand.
+_NIGHTLY_ARTIFACT_CHECK = pytest.mark.skipif(
+    os.environ.get("STOCKPY_CHECK_GENERATED_ARTIFACTS") != "1",
+    reason="generated artifact, refreshed on main nightly "
+           "(set STOCKPY_CHECK_GENERATED_ARTIFACTS=1 to check here)",
+)
+
+
+@_NIGHTLY_ARTIFACT_CHECK
 class TestCommittedArtifactIsFresh:
     def test_committed_json_matches_a_fresh_run(self, real_report):
         assert ARTIFACT.exists(), (

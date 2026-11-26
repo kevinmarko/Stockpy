@@ -26,7 +26,7 @@ RULE_STUDY_MOVED = (
     "_DEGENERATE_STD", "_ET", "_MATCH_TOLERANCE_S", "ROW_LOST_WARN_SHARE", "TAIL_PCT",
     "VERDICT_ADOPT", "VERDICT_KEEP", "VERDICT_SHADOW_INVALID", "VERDICT_UNDERPOWERED",
     "_et_date", "_finite", "_leg_counts", "_leg_net", "_load_real_closes", "_pct", "_same_exit",
-    "_today_et", "_ts", "arm_pairs", "close_family", "divergent_count", "entry_table",
+    "_today_et", "_ts", "arm_pairs", "close_family", "divergent_count", "guard_blocked_counts", "entry_table",
     "freeze_or_load_read", "frozen_read_path", "read_pending_reason", "shadow_agreement",
     "sign_flip_lower_bound", "weeks_elapsed",
     # S3 entry-study read (2026-11-24)

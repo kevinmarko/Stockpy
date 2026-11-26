@@ -109,8 +109,9 @@ from diagnostics_and_visuals import (
 from reporting.progress import ProgressReporter
 from reporting.state_snapshot import (
     _safe_float_or_none,
-    _rating_consecutive_cycles,
-    _rating_is_excluded,
+    _build_rating_store,
+    _rating_bulk,
+    _rating_excluded_from_bulk,
 )
 
 # Setup logging
@@ -801,33 +802,66 @@ _ENTRY_OK_STATUSES = frozenset({"accepted", "filled", "partially_filled", "pendi
 def _model_paper_closed_count() -> int:
     """Closed ``main_pipeline`` paper trades that count as model evidence --
     the same rule Kelly uses (``execution.model_trade_policy``): the raw count
-    minus the operator's ``EXCLUDED_TRADES`` rows. Raises on a database error
+    minus the operator's ``EXCLUDED_TRADES`` round trips (every close of a
+    position one of whose closes is excluded), with the partial closes of
+    one position counted once (as the freeze count does). Raises on a database error
     so the caller fails closed."""
     from data.paper_account_store import PaperAccountStore
     from execution.model_trade_policy import EXCLUDED_TRADES, filter_model_trades
 
     store = PaperAccountStore(readonly=True)
     n = int(store.count_closed_trades(PIPELINE_STRATEGY_ID))
-    symbols = sorted({sym for (_id, sym, _entry) in EXCLUDED_TRADES})
-    if n <= 0 or not symbols:
+    if n <= 0:
         return max(0, n)
     import pandas as pd
     from sqlalchemy import bindparam, inspect as _sa_inspect, text
 
     try:
-        has_table = _sa_inspect(store.engine).has_table("paper_closed_trades")
+        insp = _sa_inspect(store.engine)
+        has_table = insp.has_table("paper_closed_trades")
+        pct_cols = {c["name"] for c in insp.get_columns("paper_closed_trades")} if has_table else set()
+        has_partial = "partial_close" in pct_cols
     except Exception:  # noqa: BLE001 -- same read-only semantics as count_closed_trades
-        has_table = False
+        has_table = has_partial = False
+        pct_cols = set()
     if not has_table:
         return n
-    query = text(
-        "SELECT trade_id, symbol, strategy_id, entry_ts FROM paper_closed_trades "
-        "WHERE strategy_id = :sid AND symbol IN :syms"
-    ).bindparams(bindparam("syms", expanding=True))
-    with store.engine.connect() as conn:
-        frame = pd.read_sql_query(query, conn, params={"sid": PIPELINE_STRATEGY_ID, "syms": symbols})
-    excluded = len(frame) - len(filter_model_trades(frame, strategy_col="strategy_id", ledger="paper"))
-    return max(0, n - int(excluded))
+    symbols = sorted({sym for (_id, sym, _entry) in EXCLUDED_TRADES})
+    if symbols:
+        # side + partial_close: an exclusion covers the whole round trip of a
+        # merged position (execution/model_trade_policy.py::filter_model_trades).
+        query = text(
+            "SELECT trade_id, symbol, strategy_id, entry_ts"
+            + "".join(f", {c}" for c in ("side", "partial_close") if c in pct_cols)
+            + " FROM paper_closed_trades WHERE strategy_id = :sid AND symbol IN :syms"
+        ).bindparams(bindparam("syms", expanding=True))
+        with store.engine.connect() as conn:
+            frame = pd.read_sql_query(query, conn, params={"sid": PIPELINE_STRATEGY_ID, "syms": symbols})
+        if "partial_close" in frame.columns:
+            frame["partial_close"] = [
+                None if pd.isna(v) else bool(v) for v in frame["partial_close"]
+            ]
+        n -= len(frame) - len(filter_model_trades(frame, strategy_col="strategy_id", ledger="paper"))
+    if has_partial:
+        # One position round trip counts once (the freeze count's rule,
+        # execution/model_trade_policy.py::merge_round_trips): only positions
+        # with a close tagged partial_close can merge, so read just those.
+        from execution.model_trade_policy import merge_round_trips
+
+        query = text(
+            "SELECT trade_id, symbol, strategy_id, side, qty, entry_ts, exit_ts, partial_close "
+            "FROM paper_closed_trades WHERE strategy_id = :sid AND symbol IN ("
+            "SELECT symbol FROM paper_closed_trades WHERE strategy_id = :sid AND partial_close = :yes)"
+        )
+        with store.engine.connect() as conn:
+            frame = pd.read_sql_query(query, conn, params={"sid": PIPELINE_STRATEGY_ID, "yes": True})
+        if not frame.empty:
+            kept = filter_model_trades(frame, strategy_col="strategy_id", ledger="paper")
+            rows = kept.to_dict("records")
+            for r in rows:
+                r["partial_close"] = None if pd.isna(r.get("partial_close")) else bool(r["partial_close"])
+            n -= len(rows) - len(merge_round_trips(rows, strategy_key="strategy_id", qty_key="qty"))
+    return max(0, int(n))
 
 
 def _kelly_ledger_has_model_history() -> bool:
@@ -1728,7 +1762,10 @@ async def _execute_broker_orders(
                 "fmp_paper: %s-market paper session: LIMIT orders at the real bid/ask.", ext_session,
             )
         else:
-            broker = FMPPaperBroker()
+            # Regular session: the cycle's shared book (when the caller has
+            # one) prices only a stale-FMP-quote order off its fresh bid/ask
+            # (FMPPaperBroker._bid_ask_fallback); None keeps the rejection.
+            broker = FMPPaperBroker(quote_book=quote_book)
         risk_gate = PreTradeRiskGate()
         # PAPER_PIPELINE_SKIP_REGIME_GATES (default on): main_pipeline's paper
         # orders skip the regime vetoes (hmm_regime, and macro_kill_switch
@@ -1810,11 +1847,11 @@ async def _execute_broker_orders(
         # main_pipeline's correlation / heat / position checks. Manual
         # positions stay in, as before; the daily-loss check below still uses
         # the whole account's equity.
-        from execution.module_sleeve_ids import is_paper_sleeve_strategy
+        from execution.module_sleeve_ids import main_pipeline_risk_positions
 
         risk_ctx = RiskContext(
             macro=macro_dto,
-            open_positions=[p for p in open_pos if not is_paper_sleeve_strategy(p.strategy_id)],
+            open_positions=main_pipeline_risk_positions(open_pos),
             account=account,
             current_prices=prices,
             start_of_day_equity=start_of_day_equity,
@@ -1905,6 +1942,7 @@ async def _execute_broker_orders(
                 # A known regular session: the fill is tagged "regular" in its
                 # entry snapshot / exit context (the broker path is unchanged).
                 intent.session = "regular"
+            _pending_sent_bid: Optional[float] = None
             if ext_session is not None and intent.side == OrderSide.SELL:
                 # Extended exit / stop: a FRESH bid right before submission
                 # (the prefetched one may be minutes old) and the wider exit
@@ -1913,18 +1951,49 @@ async def _execute_broker_orders(
                 _lim, _bid, _why_x = await asyncio.to_thread(
                     _eqx.fresh_exit_limit, quote_book, _sym,
                     not_before=_eqx.session_not_before(datetime.now(timezone.utc), ext_session),
+                    # A stop judged on its stop-check bid: one forced refresh,
+                    # so the vendor's current print is read at submission.
+                    force_refresh=_sym in stop_check_hit,
+                    # A triggered ATR stop may fall back to the session's
+                    # standing (older) quote: operator 2026-11-25.
+                    old_quote_ok=bool(getattr(intent, "ext_old_quote_exit", False))
+                    and bool(getattr(settings, "PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED", False)),
                 )
+                _lvl = stop_check_levels.get(_sym)
+                if _lim is not None and _sym in ext_stop_syms and _lvl is None:
+                    # An extended-session ATR stop with no finite stop level
+                    # cannot be re-checked against the submission bid: held,
+                    # re-checked next cycle (fail closed). evaluate_atr_stop
+                    # never triggers with a non-finite level today; this
+                    # guards the re-check against a future change.
+                    _lim, _why_x = None, "stop_not_confirmed"
+                    telemetry.info(
+                        "ATR stop %s not confirmed: no finite stop level to re-check the "
+                        "submission bid against; held, re-checked next cycle.", _sym,
+                    )
+                if _lim is not None and _lvl is not None and _bid is not None and _bid > _lvl:
+                    # The stop triggered on an older bid, but the submission
+                    # bid (fresh or standing) is back above the stop: not a stop now.
+                    _lim, _why_x = None, "stop_not_confirmed"
+                    telemetry.info(
+                        "ATR stop %s not confirmed: the submission bid %.4f is above the stop "
+                        "%.4f; held, re-checked next cycle.", _sym, _bid, _lvl,
+                    )
                 if _lim is None:
                     _why_x = _why_x or "ext_no_quote"
                     ext_skips[_why_x] = ext_skips.get(_why_x, 0) + 1
                     ext_exit_not_sent[_sym] = _why_x
-                    # Counted in the cycle's aggregated ext_skips line.
-                    telemetry.debug(
+                    # Counted in the cycle's aggregated ext_skips line; a stop
+                    # judged on its stop-check bid (no prefetched fill bid) is
+                    # surfaced at INFO: it triggered but could not be sent.
+                    (telemetry.info if _sym in stop_check_hit else telemetry.debug)(
                         "Exit %s not sent this %s-market cycle: no usable bid at submission (%s); "
                         "retried next cycle.", _sym, ext_session, _why_x,
                     )
                     return
                 intent.limit_price = _lim
+                if _sym not in ext_bid and _bid is not None:
+                    _pending_sent_bid = float(_bid)
             try:
                 result = await om.submit_order_with_idempotency(
                     intent, timestamp=now, risk_context=risk_ctx
@@ -1953,6 +2022,12 @@ async def _execute_broker_orders(
                     _rec(_sym, "skipped", _gate_reason_from_result(result),
                          sizing_source=_src, effective_weight=_w,
                          detail=(str(result.error_message)[:256] if result.error_message else None))
+            if _pending_sent_bid is not None and str(
+                getattr(result.status, "value", result.status)
+            ) in ("pending", "accepted", "partially_filled", "filled"):
+                # Only an exit the broker took: the shadow's arm A then prices
+                # the name at the bid main_pipeline actually sent on.
+                ext_exit_sent_bid[_sym] = _pending_sent_bid
             if ext_session is not None and intent.side == OrderSide.SELL:
                 try:
                     from execution.extended_quotes import EXT_NOT_MARKETABLE, ext_reject_reason
@@ -2388,6 +2463,23 @@ async def _execute_broker_orders(
         # Exits / stops not sent or not filled this cycle, by symbol (for the
         # shadow's arm A, via ``ext_quotes_out``).
         ext_exit_not_sent: Dict[str, str] = {}
+        # Held names whose exit / stop WAS sent with a fresh bid taken at
+        # submission although the cycle's prefetched bid was unusable (a stop
+        # judged on its stop-check bid): the shadow's arm A prices them off
+        # that submission bid, as main_pipeline did.
+        ext_exit_sent_bid: Dict[str, float] = {}
+        # Stops that triggered on a stop-check bid (no fill-usable bid at the
+        # prefetch): their not-sent line is INFO, every other exit's DEBUG.
+        stop_check_hit: set = set()
+        # Every extended-session ATR stop's level: a submission bid (fresh or
+        # the standing old-quote fallback) above it means the stop is not
+        # confirmed (not sent).
+        stop_check_levels: Dict[str, float] = {}
+        # Every ATR stop triggered in an extended session (finite level or not):
+        # a member without a level in stop_check_levels fails closed at submission.
+        ext_stop_syms: set = set()
+        # Held names judged on their stop-check bid -> that quote (summary).
+        stop_check_used: Dict[str, Any] = {}
         stop_rows: Dict[str, Any] = rows_by_symbol
         if ext_session is not None:
             from execution import extended_quotes as _eq
@@ -2451,8 +2543,11 @@ async def _execute_broker_orders(
                             _retry, deadline_seconds=_left, not_before=nb,
                             may_continue=_may_continue,
                         )
+                # Held names are priced for SELLs (exit spread cap); each also
+                # gets its stop-check bid (Price_Stop_Check, detection only).
                 rows_out, held_reasons = _eq.ext_price_rows(
                     rows_by_symbol, quote_book, held, not_before=nb, peek=True,
+                    exit=True, stop_check=True,
                 )
                 asks = {s: quote_book.peek(s, not_before=nb) for s in buys}
                 return rows_out, held_reasons, asks, _retried
@@ -2489,6 +2584,7 @@ async def _execute_broker_orders(
                     "bids": dict(ext_bid),
                     "reasons": {s: ext_bid_reason.get(s) for s in _held_syms},
                     "not_sent": ext_exit_not_sent,
+                    "sent_bids": ext_exit_sent_bid,
                 })
             telemetry.info(
                 "Extended-hours (%s) quotes: %d/%d held bids, %d/%d BUY-candidate asks usable "
@@ -2514,11 +2610,27 @@ async def _execute_broker_orders(
                     str(r.get("Symbol", "")).upper() for r in records
                     if str(r.get("Action Signal", "")).upper() in EXIT_SIGNALS
                 )
+                # Extended session: Price is the fill-usable bid. A held name
+                # without one is judged on its stop-check bid (an older or
+                # wider quote, still from this session): detection only. The
+                # stop is SENT only with a fresh fill-usable bid at submission
+                # (fresh_exit_limit), else logged not-sent and re-checked.
+                stop_eval_rows: Dict[str, Any] = stop_rows
+                if ext_session is not None:
+                    stop_eval_rows = {}
+                    for _s, _r in stop_rows.items():
+                        _fill_px = _finite_or_none((_r or {}).get("Price"))
+                        _chk_px = _finite_or_none((_r or {}).get("Price_Stop_Check"))
+                        if _fill_px is None and _chk_px is not None and _chk_px > 0:
+                            stop_eval_rows[_s] = {**_r, "Price": _chk_px}
+                            stop_check_used[_s] = (_r or {}).get("Stop_Check_Quote")
+                        else:
+                            stop_eval_rows[_s] = _r
                 atr_stops, stop_skips = _entry_rules.evaluate_atr_stops(
                     positions=own_pos,
-                    # Extended session: Price is the bid (NaN without one, so
-                    # that stop is not evaluated this cycle).
-                    rows_by_symbol=stop_rows,
+                    # NaN Price (no fill-usable or stop-check bid): that stop is
+                    # not evaluated this cycle.
+                    rows_by_symbol=stop_eval_rows,
                     entry_indicators_by_symbol=entry_indicators,
                     multiple=atr_multiple,
                     signal_exit_symbols=signal_exit_symbols,
@@ -2526,6 +2638,23 @@ async def _execute_broker_orders(
                 for _sym, _why in sorted(stop_skips.items()):
                     if _why != _entry_rules.STOP_SKIP_NOT_TRIGGERED:
                         telemetry.warning("ATR stop not evaluated for %s: %s", _sym, _why)
+                for _h, _d in (atr_stops.items() if ext_session is not None else ()):
+                    # Every extended-session stop: the submission bid (fresh
+                    # or standing) must still be at or below its level.
+                    ext_stop_syms.add(_h)
+                    _lv = _finite_or_none(getattr(_d, "stop_level", None))
+                    if _lv is not None:
+                        stop_check_levels[_h] = _lv
+                if stop_check_used:
+                    _hit = sorted(s_ for s_ in stop_check_used if s_ in atr_stops)
+                    stop_check_hit.update(_hit)
+                    telemetry.info(
+                        "Extended-hours (%s) ATR stops judged on a stop-check bid (no fill-usable "
+                        "bid): %d names, %d triggered %s; a triggered one is sent on a fresh fill-usable "
+                        "bid, or on the session's standing quote (old-quote stop exits), at "
+                        "submission.",
+                        ext_session, len(stop_check_used), len(_hit), _hit,
+                    )
             except Exception as exc:  # noqa: BLE001 -- no stops this cycle, exits still run
                 telemetry.warning("ATR stop could not be evaluated (%s). No stops this cycle.", exc)
                 atr_stops = dict()
@@ -2845,6 +2974,10 @@ async def _execute_broker_orders(
                         target_qty=sell_qty,
                     )
                     if ext_session is not None:
+                        # A triggered stop may fill on the session's standing
+                        # quote when it is too old for a normal fill (broker:
+                        # FMPPaperBroker, PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED).
+                        intent.ext_old_quote_exit = True
                         # The stop fired on the bid; a LIMIT a buffer below it.
                         _apply_ext_limit(intent, ext_session, ext_bid.get(symbol, stop.price_at_decision),
                                          exit=True)
@@ -2859,6 +2992,8 @@ async def _execute_broker_orders(
                         stop_level=stop.stop_level,
                         price_at_decision=stop.price_at_decision,
                         macro_dto=macro_dto,
+                        # Audit: a stop judged on a stop-check bid says so.
+                        stop_check_quote=stop_check_used.get(symbol),
                     )
                     telemetry.info(
                         "ATR stop: %s price %.4f <= stop %.4f (entry %.4f - %.2f x ATR %.4f [%s]), closing.",
@@ -3090,6 +3225,41 @@ def _paper_stuck_exits_for_snapshot() -> Optional[list]:
         return None
 
 
+def _paper_partial_exits_for_snapshot() -> Optional[list]:
+    """Open ``main_pipeline`` paper positions partly closed this ET session:
+    a SELL the paper participation cap filled only in part
+    (``partially_filled``, remainder cancelled) whose symbol is still held
+    long. Each row: symbol, ordered and filled quantity of the last such SELL,
+    the quantity still held, the number of partial SELLs today and the last
+    one's time. The closer sends the remainder on a later cycle while its exit
+    condition holds. ``[]`` = none; ``None`` (never a fabricated "none") when
+    the ledger could not be read. Telemetry only; never raises."""
+    try:
+        from data.paper_account_store import PaperAccountStore
+        from execution.paper_entry_rules import et_day_bounds_utc
+
+        store = PaperAccountStore(readonly=True)
+        held = {
+            str(r["symbol"]).upper(): float(r.get("qty") or 0.0)
+            for r in store.open_positions_by_strategy([PIPELINE_STRATEGY_ID]).get(PIPELINE_STRATEGY_ID, [])
+        }
+        start, end = et_day_bounds_utc(datetime.now(timezone.utc))
+        out: Dict[str, dict] = {}
+        for o in store.partially_filled_orders_between(PIPELINE_STRATEGY_ID, start, end, side="sell"):
+            sym = str(o["symbol"]).upper()
+            if held.get(sym, 0.0) <= 0:
+                continue
+            row = out.setdefault(sym, {
+                "symbol": sym, "ordered_qty": o["qty"], "filled_qty": o["filled_qty"],
+                "held_qty": held[sym], "partial_sells_today": 0, "last_partial_at": o["timestamp"],
+            })
+            row["partial_sells_today"] += 1
+        return sorted(out.values(), key=lambda r: r["symbol"])
+    except Exception as exc:  # CONSTRAINT #6
+        logger.debug("paper_partial_exits snapshot field skipped: %s", exc)
+        return None
+
+
 def _write_state_snapshot(
     macro_raw: dict,
     final_df: "pd.DataFrame",
@@ -3109,6 +3279,7 @@ def _write_state_snapshot(
     hmm_data_as_of: Optional[str] = None,
     signal_weights_used: Optional[dict] = None,
     dynamic_signal_weights: Optional[dict] = None,
+    paper_corporate_actions: Optional[dict] = None,
 ) -> None:
     """Persist a JSON state snapshot to OUTPUT_DIR/state_snapshot.json.
 
@@ -3210,6 +3381,15 @@ def _write_state_snapshot(
             return _macro_raw_reading(macro_raw, key, macro_fabricated_keys)
 
         signals = []
+        _rating_store = _build_rating_store()  # one read-only store per snapshot write
+        # Two batched rating reads for the whole write (not two per symbol).
+        # A missing store -> streak None (unknown), nobody excluded.
+        _rating_cycles, _rating_excluded = (None, set())
+        if _rating_store is not None and not final_df.empty:
+            _rating_cycles, _rating_excluded = _rating_bulk(
+                final_df.get("Symbol", pd.Series(dtype=object)).astype(str).str.upper().str.strip().tolist(),
+                store=_rating_store,
+            )
         held_symbols = set()
         if not final_df.empty:
             for row in final_df.to_dict("records"):
@@ -3413,8 +3593,17 @@ def _write_state_snapshot(
                     # writer uses, sourced identically from the DB-backed store,
                     # so parity between the two writers is structural, not
                     # incidental (see tests/test_state_snapshot_parity.py).
-                    "symbol_rating_consecutive_bad_cycles": _rating_consecutive_cycles(sym),
-                    "symbol_rating_excluded": _rating_is_excluded(sym, is_held=shares > 0),
+                    # Excluded = membership in the store's own auto-drop set
+                    # (the rule api/data_api.py badges), never re-derived here.
+                    "symbol_rating_consecutive_bad_cycles": (
+                        None if _rating_cycles is None else int(_rating_cycles.get(sym, 0))
+                    ),
+                    # NaN shares = the Robinhood snapshot was unknown this cycle:
+                    # pass is_held=None (unknown), never a fabricated "not held".
+                    "symbol_rating_excluded": _rating_excluded_from_bulk(
+                        sym, _rating_excluded,
+                        is_held=None if math.isnan(shares) else shares > 0,
+                    ),
                 })
                 if recs_by_symbol is not None:
                     _rec = recs_by_symbol.get(sym)
@@ -3501,6 +3690,9 @@ def _write_state_snapshot(
             # (telemetry only; see _paper_stuck_exits_for_snapshot). null when
             # it could not be read, [] when nothing is stuck.
             "paper_stuck_exits": _paper_stuck_exits_for_snapshot(),
+            # main_pipeline positions partly closed this ET session by the
+            # paper participation cap (see _paper_partial_exits_for_snapshot).
+            "paper_partial_exits": _paper_partial_exits_for_snapshot(),
             # The regime-resolved signal weights this cycle's scores were
             # ACTUALLY aggregated with (dynamic multipliers folded in only in
             # DYNAMIC_SIGNAL_WEIGHTS_MODE=on). pilots/scoring.py backs raw
@@ -3514,6 +3706,14 @@ def _write_state_snapshot(
             # null in mode off or when the step did not run.
             "dynamic_signal_weights": (
                 dynamic_signal_weights if isinstance(dynamic_signal_weights, dict) else None
+            ),
+            # This cycle's paper splits/dividends step (execution/
+            # paper_corporate_actions.py::snapshot_summary): counts, FMP/symbol
+            # failures (retried next cycle), positions with no entry_ts, and the
+            # ledger's outstanding operator items. null when the step did not
+            # run this cycle (never a fabricated "all clear").
+            "paper_corporate_actions": (
+                paper_corporate_actions if isinstance(paper_corporate_actions, dict) else None
             ),
             "signals": signals,
         }
@@ -3781,6 +3981,7 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
         AdvisoryOverlayStep,
         AgenticQueueStep,
         BrokerExecutionStep,
+        PaperCorporateActionsStep,
         RuleShadowStep,
         RuleArmSleeveStep,
         StrategyForwardTestStep,
@@ -3811,8 +4012,11 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
         # AdvisoryOverlayStep and AgenticQueueStep are sync, so the runner
         # bounds them with PIPELINE_STEP_TIMEOUT_SECONDS; AgenticQueueStep is
         # a no-op unless DAEMON_AGENTIC_QUEUE_MODE is shadow/primary (step 5.2).
+        # PaperCorporateActionsStep runs before anything marks or trades the
+        # paper account (splits/dividends, once per ET session).
         steps = [
             AsyncDataFetchStep(),
+            PaperCorporateActionsStep(),
             RunPipelineStep(),
             AdvisoryOverlayStep(),
             AgenticQueueStep(),

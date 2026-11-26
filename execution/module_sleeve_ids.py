@@ -16,7 +16,7 @@ freeze, and never enter main_pipeline's risk context.
 from __future__ import annotations
 
 import re
-from typing import Optional
+from typing import Any, Iterable, List, Optional
 
 from execution.forward_test_ids import is_forward_test_strategy
 from execution.rule_arm_ids import is_rule_arm_strategy
@@ -66,3 +66,13 @@ def is_paper_sleeve_strategy(strategy_id: Optional[str]) -> bool:
         or is_module_sleeve_strategy(strategy_id)
         or is_rule_arm_strategy(strategy_id)
     )
+
+
+def main_pipeline_risk_positions(positions: Iterable[Any]) -> List[Any]:
+    """The positions main_pipeline's ``RiskContext.open_positions`` sees: every
+    open paper position except the paper sleeves' (forward-test, signal-module
+    and rule-arm; :func:`is_paper_sleeve_strategy`). Manual, hedge and untagged
+    positions stay in, as before. The one filter ``main_orchestrator`` uses,
+    pinned by ``tests/test_paper_track_record_integrity_e2e.py``. Never raises
+    on a position without a ``strategy_id`` (it is kept)."""
+    return [p for p in positions if not is_paper_sleeve_strategy(getattr(p, "strategy_id", None))]

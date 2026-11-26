@@ -1,0 +1,316 @@
+"""Liquidity inputs for paper fills: ADV, daily volatility, market cap.
+
+Used by ``execution/fmp_paper_broker.py`` for the participation cap and the
+square-root market-impact term in ``execution/cost_model.py::TieredCostModel``
+(.claude/paper_volume_aware_fills_implementation_plan.md).
+
+Sources, in order, all already used by the platform (no new vendor):
+
+* **Daily bars** via ``data/market_data.py::get_provider().get_daily_bars_between``
+  (FMP-first, yfinance fallback): ADV = mean ``Volume`` of the last
+  ``ADV_SESSIONS`` complete sessions (window ends *yesterday*, so today's
+  partial bar never shrinks it), daily volatility = std of the close-to-close
+  log returns over the same sessions. At least ``MIN_SESSIONS`` usable sessions
+  are required, otherwise that value is unknown.
+* **FMP profile** (``fmp_client.company_profile``): ``averageVolume`` when the
+  bars gave no ADV, and ``marketCap`` when the caller has none (FMP's stable
+  ``/quote`` carries ``marketCap`` but no average volume).
+
+A value that cannot be measured is ``None`` with a reason in ``notes``; nothing
+is guessed (CONSTRAINT #4). Every fetch failure degrades to "unknown"
+(CONSTRAINT #6).
+
+Caching (per symbol, per ET date, bars and profile cached separately):
+
+* an answer from the source -- including an answer that the data is missing
+  (too few sessions, a profile without ``averageVolume`` or ``marketCap``) --
+  is kept for the whole ET day (negative cache: no refetch per fill);
+* a *failed* fetch (an exception, EMPTY or None daily bars -- the provider
+  returns an empty frame for an outage as well as for "no data", so it cannot
+  be read as a real answer without turning the cap off all day -- or
+  ``company_profile`` returning None, which covers both an outage and "no key
+  / disabled") is retried after ``_RETRY_FAILED_SECONDS``;
+* a cold lookup is single-flight per (kind, symbol): concurrent fills of the
+  same symbol wait for one fetch instead of each fetching, at most
+  ``_LOCK_WAIT_SECONDS`` (like ``ExtendedQuoteBook.get(wait_seconds)``); past
+  that the waiter gets "unknown" (uncached) rather than hanging on a slow
+  fetch.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import threading
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
+
+ADV_SESSIONS = 20
+MIN_SESSIONS = 10
+_BARS_LOOKBACK_CALENDAR_DAYS = 45
+_RETRY_FAILED_SECONDS = 600.0
+# Longest a fill waits for another thread's in-flight cold lookup of the same
+# (kind, symbol) before going on with "unknown".
+_LOCK_WAIT_SECONDS = 10.0
+
+# (kind, symbol, et_day) -> (stored_monotonic, failed, value)
+_CACHE: Dict[Tuple[str, str, str], Tuple[float, bool, Any]] = {}
+_CACHE_LOCK = threading.Lock()
+# Per-(kind, symbol, day) locks for single-flight cold lookups.
+_KEY_LOCKS: Dict[Tuple[str, str, str], threading.Lock] = {}
+
+
+@dataclass(frozen=True)
+class LiquidityInfo:
+    symbol: str
+    adv_shares: Optional[float] = None
+    adv_source: Optional[str] = None  # "daily_bars" | "fmp_profile"
+    adv_sessions: Optional[int] = None
+    daily_vol: Optional[float] = None
+    vol_source: Optional[str] = None  # "daily_bars"
+    market_cap: Optional[float] = None
+    market_cap_source: Optional[str] = None  # "fmp_profile"
+    profile_checked: bool = False
+    notes: List[str] = field(default_factory=list)
+
+    @property
+    def complete(self) -> bool:
+        return self.adv_shares is not None and self.daily_vol is not None
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {
+            "adv_shares": self.adv_shares,
+            "adv_source": self.adv_source,
+            "adv_sessions": self.adv_sessions,
+            "daily_vol": self.daily_vol,
+            "vol_source": self.vol_source,
+            "profile_market_cap": self.market_cap,
+            "notes": list(self.notes),
+        }
+
+
+def _pos(x: Any) -> Optional[float]:
+    if x is None or isinstance(x, bool):
+        return None
+    try:
+        f = float(x)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) and f > 0 else None
+
+
+def _et_today() -> datetime:
+    from zoneinfo import ZoneInfo
+
+    return datetime.now(timezone.utc).astimezone(ZoneInfo("America/New_York"))
+
+
+def _fetch_daily_bars(symbol: str):
+    """Daily OHLCV ending yesterday (ET). Seam: the root conftest stubs it."""
+    from data.market_data import get_provider
+
+    today = _et_today().date()
+    end = today - timedelta(days=1)
+    start = end - timedelta(days=_BARS_LOOKBACK_CALENDAR_DAYS)
+    return get_provider().get_daily_bars_between(symbol, start, end)
+
+
+def _fetch_profile(symbol: str) -> Optional[Dict[str, Any]]:
+    """FMP company profile dict or None. Seam: the root conftest stubs it."""
+    from data import fmp_client
+
+    return fmp_client.company_profile(symbol)
+
+
+def _from_bars(bars: Any) -> Tuple[Optional[float], Optional[int], Optional[float], List[str]]:
+    """``(adv, sessions, daily_vol, notes)`` from a daily OHLCV frame."""
+    notes: List[str] = []
+    try:
+        import numpy as np
+        import pandas as pd
+
+        if bars is None or len(bars) == 0:
+            return None, None, None, ["daily bars empty"]
+        df = bars.tail(ADV_SESSIONS + 1)
+        vol_col = pd.to_numeric(df.get("Volume"), errors="coerce") if "Volume" in df else None
+        close = pd.to_numeric(df.get("Close"), errors="coerce") if "Close" in df else None
+        adv = sessions = dvol = None
+        if vol_col is not None:
+            v = vol_col.tail(ADV_SESSIONS)
+            v = v[np.isfinite(v) & (v > 0)]
+            if len(v) >= MIN_SESSIONS:
+                adv, sessions = float(v.mean()), int(len(v))
+            else:
+                notes.append(f"daily bars: {len(v)} sessions with volume (< {MIN_SESSIONS})")
+        else:
+            notes.append("daily bars have no Volume column")
+        if close is not None:
+            c = close[np.isfinite(close) & (close > 0)]
+            r = np.log(c).diff().dropna()
+            if len(r) >= MIN_SESSIONS:
+                s = float(r.std(ddof=1))
+                dvol = s if math.isfinite(s) and s >= 1e-12 else None
+                if dvol is None:
+                    notes.append("daily bars: degenerate return volatility")
+            else:
+                notes.append(f"daily bars: {len(r)} returns (< {MIN_SESSIONS})")
+        else:
+            notes.append("daily bars have no Close column")
+        return adv, sessions, dvol, notes
+    except Exception as exc:  # noqa: BLE001 - unknown, never raise
+        return None, None, None, [f"daily bars unreadable: {exc}"]
+
+
+def _cached(kind: str, sym: str, day: str, fetch, on_timeout=None):
+    """``(failed, value)`` for one (kind, symbol, day): from the cache when it
+    holds a source answer for today or a failure younger than
+    ``_RETRY_FAILED_SECONDS``, else from ``fetch()`` (single-flight).
+    ``fetch`` returns ``(failed, value)`` and never raises. A caller that
+    waits more than ``_LOCK_WAIT_SECONDS`` for another thread's in-flight
+    fetch gets ``on_timeout()`` (``(True, <unknown value>)``), not cached."""
+    key = (kind, sym, day)
+
+    def _hit():
+        with _CACHE_LOCK:
+            got = _CACHE.get(key)
+        if got is None:
+            return None
+        stored_at, failed, value = got
+        if failed and (time.monotonic() - stored_at) >= _RETRY_FAILED_SECONDS:
+            return None
+        return failed, value
+
+    got = _hit()
+    if got is not None:
+        return got
+    with _CACHE_LOCK:
+        lock = _KEY_LOCKS.setdefault(key, threading.Lock())
+    if not lock.acquire(timeout=_LOCK_WAIT_SECONDS):
+        logger.info(
+            "paper liquidity %s %s: lookup still in flight after %.0fs; going on with unknown",
+            kind, sym, _LOCK_WAIT_SECONDS,
+        )
+        if on_timeout is not None:
+            return on_timeout()
+        return True, None
+    try:
+        got = _hit()  # another thread may have fetched while we waited
+        if got is not None:
+            return got
+        failed, value = fetch()
+        with _CACHE_LOCK:
+            # Keep one ET day's entries only.
+            for k in [k for k in _CACHE if k[2] != day]:
+                _CACHE.pop(k, None)
+            for k in [k for k in _KEY_LOCKS if k[2] != day and k != key]:
+                _KEY_LOCKS.pop(k, None)
+            _CACHE[key] = (time.monotonic(), failed, value)
+        return failed, value
+    finally:
+        lock.release()
+
+
+def _bars_answer(sym: str):
+    try:
+        bars = _fetch_daily_bars(sym)
+    except Exception as exc:  # noqa: BLE001 - a failed fetch: retried later
+        return True, (None, None, None, [f"daily bars unavailable: {type(exc).__name__}: {exc}"])
+    try:
+        empty = bars is None or len(bars) == 0
+    except Exception:  # noqa: BLE001 - unreadable: _from_bars reports it
+        empty = False
+    if empty:
+        # The provider gives no explicit "this symbol has no data" signal: an
+        # empty frame is also what an outage returns. Caching it for the ET
+        # day would leave the participation cap off all day (fail-open), so it
+        # is a failure, retried after _RETRY_FAILED_SECONDS.
+        return True, (None, None, None, [
+            f"daily bars empty (retried after {_RETRY_FAILED_SECONDS:.0f}s)"
+        ])
+    return False, _from_bars(bars)
+
+
+def _profile_answer(sym: str):
+    try:
+        prof = _fetch_profile(sym)
+    except Exception as exc:  # noqa: BLE001
+        return True, (None, None, [f"FMP profile failed: {type(exc).__name__}: {exc}"])
+    if not isinstance(prof, dict):
+        # company_profile returns None for an outage AND for no key/disabled;
+        # it can't be told apart, so it is treated as a failure (retried).
+        return True, (None, None, ["FMP profile unavailable"])
+    notes: List[str] = []
+    p_adv = _pos(prof.get("averageVolume"))
+    p_cap = _pos(prof.get("marketCap"))
+    if p_adv is None:
+        notes.append("FMP profile has no averageVolume")
+    if p_cap is None:
+        notes.append("FMP profile has no marketCap")
+    return False, (p_adv, p_cap, notes)
+
+
+def _lookup(sym: str, need_market_cap: bool, day: str) -> LiquidityInfo:
+    notes: List[str] = []
+    _failed, (adv, sessions, dvol, bar_notes) = _cached(
+        "bars", sym, day, lambda: _bars_answer(sym),
+        on_timeout=lambda: (True, (None, None, None, ["daily bars lookup in progress (wait timed out)"])),
+    )
+    notes.extend(bar_notes)
+    adv_src = "daily_bars" if adv is not None else None
+    vol_src = "daily_bars" if dvol is not None else None
+
+    mcap = mcap_src = None
+    profile_checked = False
+    if adv is None or need_market_cap:
+        profile_checked = True
+        _pf, (p_adv, p_cap, p_notes) = _cached(
+            "profile", sym, day, lambda: _profile_answer(sym),
+            on_timeout=lambda: (True, (None, None, ["FMP profile lookup in progress (wait timed out)"])),
+        )
+        if adv is None and p_adv is not None:
+            adv, adv_src = p_adv, "fmp_profile"
+        if p_cap is not None:
+            mcap, mcap_src = p_cap, "fmp_profile"
+        notes.extend(
+            n for n in p_notes
+            if (n != "FMP profile has no marketCap" or need_market_cap)
+            and (n != "FMP profile has no averageVolume" or adv is None)
+        )
+    if adv is None:
+        notes.append("ADV unknown")
+    if dvol is None:
+        notes.append("daily volatility unknown")
+    return LiquidityInfo(
+        symbol=sym, adv_shares=adv, adv_source=adv_src, adv_sessions=sessions,
+        daily_vol=dvol, vol_source=vol_src, market_cap=mcap, market_cap_source=mcap_src,
+        profile_checked=profile_checked, notes=notes,
+    )
+
+
+def get_liquidity(symbol: str, *, need_market_cap: bool = False) -> LiquidityInfo:
+    """Liquidity inputs for ``symbol`` (blocking I/O on a cache miss; call it
+    through ``asyncio.to_thread`` from async code). Never raises."""
+    sym = str(symbol or "").strip().upper()
+    if not sym:
+        return LiquidityInfo(symbol=sym, notes=["empty symbol"])
+    try:
+        day = _et_today().date().isoformat()
+    except Exception:  # noqa: BLE001
+        day = datetime.now(timezone.utc).date().isoformat()
+    try:
+        info = _lookup(sym, need_market_cap, day)
+    except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
+        info = LiquidityInfo(symbol=sym, notes=[f"liquidity lookup failed: {exc}"])
+    if not info.complete:
+        logger.debug("paper liquidity %s: %s", sym, "; ".join(info.notes) or "incomplete")
+    return info
+
+
+def reset_cache() -> None:
+    with _CACHE_LOCK:
+        _CACHE.clear()
+        _KEY_LOCKS.clear()

@@ -210,6 +210,49 @@ of this one.
   never changes the decision rule.
 - **Survivorship.** None in the entries: they are live decisions. Delisted
   names would become row_lost, and the report shows them.
+- **Guard-blocked stops (disclosed since 2026-11-25).** The live stop has a
+  bad-price guard: when price / entry is below 0.5 (or above 2.0) it treats
+  the quote as an unadjusted split or a bad print and does not stop
+  (`paper_entry_rules.STOP_MIN_PRICE_RATIO`). The shadow uses the same rule,
+  so a long that gaps down more than 50% is held by every arm, as the live
+  position is. See "Guard-blocked stops" below for how the read counts these.
+
+## Guard-blocked stops
+
+Added 2026-11-25 (backlog F3, execution sweep P7). This changes no arm,
+metric, threshold, planned n or read point.
+
+**What is recorded.** Each cycle, when a leg's stop is skipped by the low side
+of the guard *and* the arm's stop level is crossed (so the stop would have
+fired without the guard, with the same ATR choice as the live rule), the
+ledger records it on the leg: `guard_blocked_cycles` (how many cycles),
+`guard_min_price_ratio` (the lowest price / entry seen while blocked) and
+`guard_first_blocked_at`. Nothing else changes: the leg stays open and is
+marked or closed later exactly as before. A leg whose stop could not have
+fired anyway (no ATR, price above the stop level) is not recorded. The high
+side of the guard (above 2x entry) can never block a long's stop and is not
+recorded.
+
+**How the read counts them.** A guard-blocked leg is neither a stop hit nor
+dropped. It stays in its pair with its real later outcome: a signal exit, or
+a mark to market at its last price, as the primary metric already defines.
+That is what the live rule does with the position, so d keeps measuring "the
+live rule at multiple X". The report adds `guard_blocked_per_arm`, a
+disclosure next to the leg counts: per arm, `legs` (all entries), `cohort`
+(the read's cohort) and, for B and C, `cohort_pairs` (cohort entries where
+the arm's or A's leg was blocked). It is in the frozen read, the CLI text and
+the Pilot progress block. It never enters d, the bootstrap, the tail check or
+the verdict.
+
+**Why not count them as stop hits.** Closing them at the blocked price would
+measure a different rule (a stop with no guard), which is not what the
+pre-registered metric or the live setting is. If the count is large, the
+right response is a separate, pre-registered question about the guard, not a
+change to this read. The bias the count exposes: the guard holds all arms
+alike on the same row, so it mostly hits entries where every arm's stop is
+crossed at once (a gap). An arm whose stop would have fired earlier on the
+way down is not blocked. A count concentrated in one arm's pairs is the case
+to read with care.
 
 ## Adoption (Stage 3)
 
@@ -287,3 +330,36 @@ Shown in the webapp: Strategy Report Card → Rule testing (read-only).
   held that cycle, as the live exit is. No read point, arm, metric or
   threshold changes; the exit session is recorded with each live close
   (`exit_context_json["exit_session"]`).
+- **2026-11-25, guard-blocked stops recorded (backlog F3).** The shadow
+  ledger now records, on the leg, the cycles in which the bad-price guard
+  blocked an ATR stop that would otherwise have fired, and the report
+  discloses the count (`guard_blocked_per_arm`). Exits, arms, the primary
+  metric, the planned n and the read point are unchanged. See "Guard-blocked
+  stops" and `docs/known_issues/s2_stop_guard_unrecorded_2026_11.md`.
+- **2026-11-25, thin-name stops in extended hours (operator: "fix the
+  after-hours stop gap for thin names").** Live (main_pipeline) now judges
+  an extended-hours ATR stop on a held name without a fill-usable bid on a
+  detection-only stop-check bid (same session, at most 2 h old, at most
+  500 bps wide) and sends it only with a fresh fill-usable bid taken at
+  submission; exits may fill against a spread up to 300 bps (was 75), at the
+  bid. In the shadow ledger every arm's open leg is priced with that same
+  300 bps exit cap, and a leg on a name live sold this way is priced at live's
+  submission bid (`sent_bids`), for every arm alike. The shadow does NOT use
+  the stop-check bid itself: a virtual exit still needs a fill-usable price,
+  so on a name live did not sell, a tighter arm whose stop the stop-check bid
+  would have crossed holds until a usable bid exists (disclosed asymmetry:
+  live can fetch one fresh quote at submission, a shadow leg cannot). Arms,
+  the primary metric, the planned n and the read point are unchanged.
+- **2026-11-25, old-quote stop exits (operator: "Allow old-quote exits").**
+  Live's triggered extended-hours ATR stop now fills against the session's
+  standing quote when no fresher one exists (at most 2 h old, at most
+  300 bps wide, at its bid), so live sells thin names after hours where it
+  used to hold. The shadow follows: a leg on a name live sold this way is
+  priced at live's bid (`sent_bids`) for every arm alike. A leg with no
+  fill-usable bid on a name live did not hold or did not try to sell is
+  judged on the same standing quote (`ExtendedQuoteBook.peek_stop_exit`): its
+  ATR stop may close it at that bid, so a tighter or looser arm exits on the
+  quote live would have used (signal exits still need a fill-usable bid; a
+  name live held with its exit not sent stays held for every arm). The read
+  can split closes by `exit_session`. Arms, the primary metric, the planned
+  n and the read point are unchanged.

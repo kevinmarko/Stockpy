@@ -53,7 +53,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 logger = logging.getLogger(__name__)
 
 __all__ = ["compute_rule_studies", "clear_cache", "study_start", "read_study_legs",
-           "count_legs_before_start", "CACHE_TTL_SECONDS", "READ_STATES"]
+           "count_legs_before_start", "sample_eta", "CACHE_TTL_SECONDS", "READ_STATES"]
 
 CACHE_TTL_SECONDS = 30.0
 
@@ -434,6 +434,8 @@ def _progress(rep: Optional[Mapping[str, Any]], legs_readable: bool, weeks: Opti
         }
         if entry:
             out.update({k: None for k in _ENTRY_PROGRESS_KEYS})
+        else:
+            out["guard_blocked_per_arm"] = None
         return out
     if entry:
         out = {
@@ -452,12 +454,83 @@ def _progress(rep: Optional[Mapping[str, Any]], legs_readable: bool, weeks: Opti
         "entries": rep.get("entries"),
         "legs_per_arm": rep.get("legs_per_arm"),
         "divergent_pairs_in_cohort": rep.get("divergent_pairs_in_cohort"),
+        # Disclosure only (backlog F3): legs whose stop the >50% bad-price
+        # guard blocked; they stay in d with their real outcome.
+        "guard_blocked_per_arm": rep.get("guard_blocked_per_arm"),
         "weeks_elapsed": rep.get("weeks_elapsed"),
         "row_lost_share": rep.get("row_lost_share"),
         "shadow_agreement": _agreement(rep.get("shadow_agreement"), real_readable),
         "read_point": rep.get("read_point"),
         "read_point_reason": rep.get("read_point_reason"),
     }
+
+
+_ETA_NOTE = ("Counts and arrival rate only. No effect estimate, p-value or arm comparison is shown "
+             "before the planned n (docs/experiments/README.md, Rules).")
+
+
+def sample_eta(study: Any, rep: Optional[Mapping[str, Any]], legs: Any,
+               observed_sessions: Any, today: date) -> Dict[str, Any]:
+    """The card's ``sample_eta`` block: n, the registered planned n, progress
+    and a projected date at the trailing-window rate
+    (:func:`shared.study_sample_eta.project_eta`), for the study and per arm.
+
+    Exit studies (S2) count entries toward ``planned_entries``; every arm opens
+    one leg per entry, so each arm's n is its legs. Entry studies (S3) read on
+    ``planned_days`` OBSERVED sessions shared by every arm: the study row
+    projects sessions, and an arm row has its legs entered but no planned n of
+    its own. ``rep`` None (legs unreadable) gives null counts with a reason.
+    Never touches an outcome: counts and dates only."""
+    from datetime import timedelta
+
+    from execution import rule_study_read as rsr
+    from shared.study_sample_eta import DEFAULT_WINDOW_DAYS, MIN_ENTRIES_FOR_RATE, project_eta
+
+    _rebased, starts = study_start(study)
+    start_day = rsr._et_date(starts) or study.start_date
+    hard_stop = study.start_date + timedelta(weeks=int(study.hard_stop_weeks))
+    common = dict(today=today, start=start_day, hard_stop=hard_stop)
+    block: Dict[str, Any] = {
+        "window_days": DEFAULT_WINDOW_DAYS,
+        "min_entries": MIN_ENTRIES_FOR_RATE,
+        "note": _ETA_NOTE,
+        "study": None,
+        "arms": {},
+    }
+    entries = None
+    if rep is not None and legs is not None:
+        entries = rsr.entry_table(rsr.legs_from_start(legs, study), study)
+    if _is_entry(study):
+        block["unit"] = "sessions"
+        block["planned_n_field"] = "planned_days"
+        days = None
+        if rep is not None and observed_sessions is not None:
+            days = rsr._parse_observed(observed_sessions, study, today)
+        block["study"] = project_eta(days, n=(rep or {}).get("sessions"), planned_n=study.planned_days,
+                                     unit="sessions", **common)
+        per_arm = (rep or {}).get("legs_per_arm") or {}
+        for arm in study.arm_ids:
+            counts = per_arm.get(arm) if isinstance(per_arm, Mapping) else None
+            row = project_eta(None, n=(counts or {}).get("total"), planned_n=None, unit="legs", **common)
+            row["eta_unavailable_reason"] = ("no per-arm planned n: every arm reads at the study's "
+                                             f"{study.planned_days} planned observed sessions")
+            row["is_control"] = arm == study.control_arm
+            block["arms"][arm] = row
+        return block
+
+    block["unit"] = "entries"
+    block["planned_n_field"] = "planned_entries"
+    dates = [rsr._et_date(e["source_entry_ts"]) for e in entries] if entries is not None else None
+    block["study"] = project_eta(dates, n=(rep or {}).get("entries"), planned_n=study.planned_entries,
+                                 unit="entries", **common)
+    for arm in study.arm_ids:
+        arm_dates = ([rsr._et_date(e["source_entry_ts"]) for e in entries if arm in e["arms"]]
+                     if entries is not None else None)
+        row = project_eta(arm_dates, n=len(arm_dates) if arm_dates is not None else None,
+                          planned_n=study.planned_entries, unit="entries", **common)
+        row["is_control"] = arm == study.control_arm
+        block["arms"][arm] = row
+    return block
 
 
 def _study_card(study: Any, legs: Any, legs_error: Optional[str], real: Any,
@@ -482,6 +555,7 @@ def _study_card(study: Any, legs: Any, legs_error: Optional[str], real: Any,
         "read_state": None,
         "read_state_detail": None,
         "progress": None,
+        "sample_eta": None,
         "frozen_read": None,
     }
     try:
@@ -516,6 +590,11 @@ def _study_card(study: Any, legs: Any, legs_error: Optional[str], real: Any,
         rep = rsr.build_report(study, legs, real, today, compute_results=False, **entry_inputs)
     card["progress"] = _progress(rep, legs_readable, weeks,
                                  real_readable=entry or real is not None, entry=entry)
+    try:
+        card["sample_eta"] = sample_eta(study, rep, legs if legs_readable else None,
+                                        entry_inputs.get("observed_sessions"), today)
+    except Exception:  # noqa: BLE001 -- a display aid: null, never a guessed date
+        logger.warning("rule study %s: sample ETA failed", study.study_id, exc_info=True)
 
     if path.exists():  # read only; this module never writes it
         try:
@@ -672,7 +751,7 @@ def _compute(today: Optional[date], output_dir: Optional[str]) -> Dict[str, Any]
                 "paused": None, "pause_reason": None,
                 "read_state": READ_DATA_UNAVAILABLE,
                 "read_state_detail": f"study read failed: {type(exc).__name__}: {exc}",
-                "progress": None, "frozen_read": None,
+                "progress": None, "sample_eta": None, "frozen_read": None,
             })
     return payload
 

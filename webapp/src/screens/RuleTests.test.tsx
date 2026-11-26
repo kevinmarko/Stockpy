@@ -257,6 +257,10 @@ describe("RuleTests", () => {
       });
       renderAt("/strategies/rule-tests?study=s3_entry_rules");
       const banner = await screen.findByTestId("rule-tests-rebase-s3_entry_rules");
+      // The banner first renders from the list's preregistered copy ("loading…",
+      // generic control text) until the detail resolves: wait for detail-derived
+      // text before the synchronous assertions, or they race the re-render.
+      await waitFor(() => expect(banner).toHaveTextContent("Arm A is now the no-caps control"));
       expect(banner).toHaveTextContent("Re-based");
       expect(banner).toHaveTextContent("Arm A is now the no-caps control");
       expect(banner).toHaveTextContent("excluded from the read");
@@ -272,7 +276,10 @@ describe("RuleTests", () => {
       });
       renderAt("/strategies/rule-tests?study=s3_entry_rules");
       const el = await screen.findByTestId("rule-tests-rebase-excluded-s3_entry_rules");
-      expect(el).toHaveTextContent("excluded count unavailable");
+      // The element first renders "loading…" (the list already carries
+      // rebased_at) until the detail resolves: wait for the text, not just
+      // the element, or the assertion races the re-render under load.
+      await waitFor(() => expect(el).toHaveTextContent("excluded count unavailable"));
       expect(el).not.toHaveTextContent(/\b0 excluded/);
     });
 
@@ -435,11 +442,106 @@ describe("RuleTests polling, S1 prefetch, unknown id, entries paging", () => {
     expect(rows[0]!.k).toBe("none");
   });
 
-  it("overview shows a pace estimate from the payload", async () => {
+  it("overview falls back to the client pace estimate on a backend without sample_eta", async () => {
+    const lab = MOCK_RULE_STUDIES.lab;
+    vi.spyOn(api, "getRuleStudies").mockResolvedValue({ ...lab, studies: lab.studies.map((st) => ({ ...st, sample_eta: undefined })) });
     renderAt();
     expect(await screen.findByTestId("rule-tests-pace-s2_atr_stop")).toHaveTextContent(
       /About \d+ weeks? to the read point at the current pace .*hard stop at 26 weeks/
     );
+    expect(screen.queryByTestId("rule-tests-eta-s2_atr_stop")).not.toBeInTheDocument();
+  });
+
+  it("sample ETA: S2 shows n, the registered planned n and a projected date per arm", async () => {
+    renderAt();
+    const table = await screen.findByTestId("rule-tests-eta-s2_atr_stop");
+    // The old client pace line is replaced, not shown twice.
+    expect(screen.queryByTestId("rule-tests-pace-s2_atr_stop")).not.toBeInTheDocument();
+    const studyRow = within(table).getByTestId("rule-tests-eta-s2_atr_stop-study");
+    expect(studyRow).toHaveTextContent("7");
+    expect(studyRow).toHaveTextContent("100");
+    expect(within(table).getByTestId("rule-tests-eta-s2_atr_stop-study-eta")).toHaveTextContent(/2027/);
+    for (const arm of ["A", "B", "C"]) {
+      expect(within(table).getByTestId(`rule-tests-eta-s2_atr_stop-${arm}`)).toBeInTheDocument();
+    }
+    expect(within(table).getByTestId("rule-tests-eta-s2_atr_stop-A")).toHaveTextContent("A (control)");
+    expect(table).toHaveTextContent("planned_entries");
+  });
+
+  it("sample ETA: S3 with too few sessions shows unavailable with the reason, never a date", async () => {
+    renderAt("/strategies/rule-tests?study=s3_entry_rules");
+    const table = await screen.findByTestId("rule-tests-eta-s3_entry_rules");
+    const eta = within(table).getByTestId("rule-tests-eta-s3_entry_rules-study-eta");
+    expect(eta).toHaveTextContent(/^unavailable: too few sessions to project a date: 1 in the last 1 day, fewer than 5/);
+    expect(eta).not.toHaveTextContent(/20\d\d/);
+    expect(within(table).getByTestId("rule-tests-eta-s3_entry_rules-B-eta")).toHaveTextContent(
+      "unavailable: no per-arm planned n"
+    );
+    // Arm H has no legs row: its n is unavailable, not 0.
+    expect(within(table).getByTestId("rule-tests-eta-s3_entry_rules-H")).toHaveTextContent("unavailable");
+  });
+
+  it("sample ETA: S1 shows the skipped group unavailable (too few rows) and the taken group's date", async () => {
+    renderAt("/strategies/rule-tests?study=s1");
+    const table = await screen.findByTestId("rule-tests-eta-s1");
+    expect(within(table).getByTestId("rule-tests-eta-s1-skipped-eta")).toHaveTextContent(/^unavailable: too few thinned rows/);
+    expect(within(table).getByTestId("rule-tests-eta-s1-taken-eta")).toHaveTextContent(/2026/);
+    expect(within(table).getByTestId("rule-tests-eta-s1-skipped")).toHaveTextContent("6 of 40");
+  });
+
+  it("sample ETA never renders an effect estimate before the planned n", async () => {
+    renderAt();
+    const table = await screen.findByTestId("rule-tests-eta-s2_atr_stop");
+    const text = table.textContent ?? "";
+    // Only the disclaimer may name these; no number is labelled as one.
+    const stripped = text.replace(/No effect estimate, p-value or arm comparison is shown before the planned n/, "");
+    expect(stripped).not.toMatch(/effect|p-value|verdict|lower bound|mean|difference|ADOPT|KEEP/i);
+  });
+});
+
+describe("RuleTests guard-blocked disclosure (backlog F3)", () => {
+  it("S2 shows guard-blocked legs per arm: control as legs, treatment as legs (cohort pairs)", async () => {
+    renderAt();
+    expect(await screen.findByTestId("rule-tests-guard-s2_atr_stop-A")).toHaveTextContent(/^0$/);
+    expect(screen.getByTestId("rule-tests-guard-s2_atr_stop-B")).toHaveTextContent(/^0 \(0\)$/);
+    expect(screen.getByTestId("rule-tests-guard-s2_atr_stop-C")).toHaveTextContent(/^1 \(1\)$/);
+    expect(screen.getByTestId("rule-tests-arms-s2_atr_stop")).toHaveTextContent("Guard-blocked");
+  });
+
+  it("an entry study (S3) has no guard-blocked column", async () => {
+    renderAt("/strategies/rule-tests?study=s3_entry_rules");
+    const table = await screen.findByTestId("rule-tests-arms-s3_entry_rules");
+    expect(table).not.toHaveTextContent("Guard-blocked");
+    expect(screen.queryByTestId("rule-tests-guard-s3_entry_rules-A")).not.toBeInTheDocument();
+  });
+
+  it("unreadable legs show unavailable, never 0", async () => {
+    const lab = MOCK_RULE_STUDIES.lab;
+    vi.spyOn(api, "getRuleStudies").mockResolvedValue({
+      ...lab,
+      studies: lab.studies.map((st) =>
+        st.study_id === "s2_atr_stop" && st.progress ? { ...st, progress: { ...st.progress, guard_blocked_per_arm: null } } : st
+      ),
+    });
+    renderAt();
+    const cell = await screen.findByTestId("rule-tests-guard-s2_atr_stop-C");
+    expect(cell).toHaveTextContent(/unavailable/);
+    expect(cell).not.toHaveTextContent(/^0/);
+  });
+
+  it("an older backend without the field shows no column", async () => {
+    const lab = MOCK_RULE_STUDIES.lab;
+    vi.spyOn(api, "getRuleStudies").mockResolvedValue({
+      ...lab,
+      studies: lab.studies.map((st) => {
+        if (!st.progress) return st;
+        const { guard_blocked_per_arm: _drop, ...rest } = st.progress;
+        return { ...st, progress: rest };
+      }),
+    });
+    renderAt();
+    const table = await screen.findByTestId("rule-tests-arms-s2_atr_stop");
+    expect(table).not.toHaveTextContent("Guard-blocked");
   });
 });
 

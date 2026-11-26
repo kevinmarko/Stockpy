@@ -87,6 +87,10 @@ SIGNAL_CLOSE_REASONS: Dict[str, str] = {
     "AVOID": "signal_avoid",
 }
 STOP_ATR_CLOSE_REASON = "stop_atr"
+#: Must equal execution.paper_entry_rules.STOP_SKIP_IMPLAUSIBLE_PRICE_RATIO
+#: (pinned by a test): evaluate_atr_stop's reason when its bad-price guard
+#: skipped the stop.
+STOP_SKIP_IMPLAUSIBLE_PRICE_RATIO = "implausible_price_ratio"
 PIPELINE_STRATEGY_ID = "main_pipeline"
 
 ATR_SOURCE_ENTRY_SNAPSHOT = "entry_snapshot"
@@ -207,6 +211,42 @@ def evaluate_leg_exit(leg: Mapping[str, Any], row: Mapping[str, Any]) -> Tuple[O
         f"stop_level={decision.stop_level:.6g} atr={decision.atr:.6g} x{decision.multiple:g} "
         f"atr_source={decision.atr_source}",
     ), "triggered"
+
+
+def guard_blocked_stop(leg: Mapping[str, Any], row: Mapping[str, Any]) -> Optional[float]:
+    """The price / entry ratio when the ATR stop's bad-price guard
+    (``paper_entry_rules.STOP_MIN_PRICE_RATIO``) blocked a stop that the arm's
+    multiple would otherwise have fired on this row; else None.
+
+    Backlog F3 (execution sweep P7). The guard itself is unchanged: the leg
+    stays open, exactly as the live rule holds the position, and this only
+    lets the ledger record the case so the S2 read can count it honestly
+    (neither a stop hit nor silently dropped). None also when the stop could
+    not have fired anyway (no ATR, no multiple, a signal exit, the price above
+    the stop level, or the guard's upper band: a long above 2x entry is never
+    stopped). Mirrors :func:`evaluate_leg_exit`'s ATR choice. Never raises.
+    """
+    from execution.paper_entry_rules import STOP_MIN_PRICE_RATIO
+
+    try:
+        if signal_exit_reason(row) is not None:
+            return None
+        entry = _positive_finite(leg.get("source_entry_price"))
+        px = _positive_finite(row.get("Price"))
+        mult = _positive_finite(leg.get("atr_multiple"))
+        if entry is None or px is None or mult is None:
+            return None
+        ratio = px / entry
+        if not ratio < STOP_MIN_PRICE_RATIO:
+            return None
+        atr = _positive_finite(leg.get("entry_atr"))
+        if atr is None:
+            atr = _positive_finite(row.get("ATR"))
+        if atr is None:
+            return None
+        return ratio if px <= entry - mult * atr else None
+    except Exception:  # noqa: BLE001 -- a disclosure, never a reason to fail the cycle
+        return None
 
 
 def leg_returns(
@@ -737,25 +777,35 @@ class _MainDecisionQuotes:
         reasons = main.get("reasons") if isinstance(main.get("reasons"), Mapping) else {}
         bids = main.get("bids") if isinstance(main.get("bids"), Mapping) else {}
         not_sent = main.get("not_sent") if isinstance(main.get("not_sent"), Mapping) else {}
+        # Exits / stops main_pipeline SENT with a bid taken at submission (its
+        # prefetched bid was unusable): that bid, as main_pipeline acted on it.
+        sent = main.get("sent_bids") if isinstance(main.get("sent_bids"), Mapping) else {}
         self.held = {str(k).strip().upper() for k in reasons} | {str(k).strip().upper() for k in bids}
         self.held.discard("")
         self._reasons = {str(k).strip().upper(): v for k, v in reasons.items()}
         self._bids = {str(k).strip().upper(): _positive_finite(v) for k, v in bids.items()}
         self._not_sent = {str(k).strip().upper(): v for k, v in not_sent.items()}
+        self._sent = {str(k).strip().upper(): _positive_finite(v) for k, v in sent.items()}
 
-    def peek(self, symbol: str, *, not_before: Optional[datetime] = None) -> Tuple[Any, Optional[str]]:
+    def peek(self, symbol: str, *, not_before: Optional[datetime] = None,
+             exit: bool = False) -> Tuple[Any, Optional[str]]:
         sym = str(symbol or "").strip().upper()
         if sym not in self.held:
-            return self._book.peek(sym, not_before=not_before)
+            return self._eq.call_with_exit(self._book.peek, sym, not_before=not_before) \
+                if exit else self._book.peek(sym, not_before=not_before)
         if sym in self._not_sent:
             return None, str(self._not_sent[sym] or self._eq.EXT_NO_QUOTE)
+        sent = self._sent.get(sym)
+        if sent is not None:
+            return _BidOnly(sent), None
         bid = self._bids.get(sym)
         if self._reasons.get(sym) is None and bid is not None:
             return _BidOnly(bid), None
         return None, self._reasons.get(sym) or self._eq.EXT_NO_QUOTE
 
-    def get(self, symbol: str, *, not_before: Optional[datetime] = None) -> Tuple[Any, Optional[str]]:
-        return self.peek(symbol, not_before=not_before)
+    def get(self, symbol: str, *, not_before: Optional[datetime] = None,
+            exit: bool = False) -> Tuple[Any, Optional[str]]:
+        return self.peek(symbol, not_before=not_before, exit=exit)
 
 
 def run_rule_shadow(
@@ -834,6 +884,9 @@ def run_rule_shadow(
         "legs_evaluated": 0,
         "closed": 0,
         "closed_by_reason": {},
+        # Legs whose ATR stop the bad-price guard blocked this cycle (recorded
+        # on the leg, which stays open; backlog F3).
+        "guard_blocked": 0,
         "seen": 0,
         "missing_bumped": 0,
         "row_lost": 0,
@@ -880,6 +933,13 @@ def run_rule_shadow(
         if not open_df.empty:
             open_df = open_df[open_df["study_id"].isin(by_id.keys())]
         unpriced: Set[str] = set()
+        # Old-quote stop exits (operator 2026-11-25), as live: an unpriced
+        # leg's ATR stop may be judged and closed on the session's standing
+        # quote (ExtendedQuoteBook.peek_stop_exit); signal exits never are.
+        old_quote_book: Any = None
+        old_quote_nb: Any = None
+        old_quote_held: Set[str] = set()
+        old_quote_bids: Dict[str, Optional[float]] = {}
         if session_given and paper_session in ("pre", "post"):
             # Extended session: every open leg is priced at the shared book's
             # bid (the same quote the paper orders used).
@@ -898,10 +958,20 @@ def run_rule_shadow(
             if fetch_syms:
                 book.prefetch(fetch_syms, deadline_seconds=eq.prefetch_deadline_seconds(book),
                               not_before=nb, may_continue=may_persist)
-            rows, reasons = eq.ext_price_rows(rows, source, leg_syms, not_before=nb, peek=True)
-            exit_rows, _ = eq.ext_price_rows(exit_rows, source, leg_syms, not_before=nb, peek=True)
+            # Open legs are priced for their exits: the exit spread cap, as
+            # main_pipeline and the sleeves use for a SELL.
+            rows, reasons = eq.ext_price_rows(rows, source, leg_syms, not_before=nb, peek=True, exit=True)
+            exit_rows, _ = eq.ext_price_rows(exit_rows, source, leg_syms, not_before=nb, peek=True,
+                                             exit=True)
             unpriced = {s_ for s_, r_ in reasons.items() if r_ is not None}
             summary["ext_unpriced"] = sorted(unpriced)
+            if (unpriced and hasattr(book, "peek_stop_exit")
+                    and bool(_setting(settings_obj, "PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED"))):
+                old_quote_book, old_quote_nb = book, nb
+                # A name main_pipeline held whose exit or stop it did not send:
+                # the legs hold with it (no repricing away from main's decision).
+                if source is not book:
+                    old_quote_held = {s_ for s_ in source.held if s_ in source._not_sent}
         # Entry arms count open legs as the live budget counts positions: at
         # cycle start, before this cycle's exits.
         open_before = open_df.copy()
@@ -916,10 +986,37 @@ def run_rule_shadow(
                 continue
             if sym in unpriced:
                 # Extended session, no usable bid: held this cycle, as the
-                # live exit is (no close at an unmeasured or stale price).
-                continue
-            ex, _why = evaluate_leg_exit(leg, row)
+                # live exit is (no close at an unmeasured or stale price),
+                # unless the leg's ATR stop fires on the standing quote.
+                bid = None
+                if old_quote_book is not None and sym not in old_quote_held:
+                    if sym not in old_quote_bids:
+                        try:
+                            q_, _w = old_quote_book.peek_stop_exit(sym, not_before=old_quote_nb)
+                            old_quote_bids[sym] = _positive_finite(getattr(q_, "bid", None)) \
+                                if q_ is not None else None
+                        except Exception:  # noqa: BLE001 - no standing quote: held
+                            old_quote_bids[sym] = None
+                    bid = old_quote_bids[sym]
+                if bid is None:
+                    continue
+                ex, _why = evaluate_leg_exit(leg, {**dict(row), "Price": bid})
+                if ex is None or ex.close_reason != STOP_ATR_CLOSE_REASON:
+                    continue
+                summary.setdefault("ext_old_quote_stops", []).append(int(leg["id"]))
+            else:
+                ex, _why = evaluate_leg_exit(leg, row)
             if ex is None:
+                if _why == STOP_SKIP_IMPLAUSIBLE_PRICE_RATIO:
+                    ratio = guard_blocked_stop(leg, row)
+                    if ratio is not None:
+                        _gate()
+                        try:
+                            if store.mark_guard_blocked(int(leg["id"]), price_ratio=ratio, at=now_utc):
+                                summary["guard_blocked"] += 1
+                        except Exception as exc:  # noqa: BLE001 -- a disclosure write never stops exits
+                            logger.warning("Rule shadow: could not record the guard-blocked stop of leg %s "
+                                           "(%s).", leg.get("id"), exc)
                 seen.setdefault(sym, []).append(int(leg["id"]))
                 continue
             gross, net = leg_returns(
