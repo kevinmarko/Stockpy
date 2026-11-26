@@ -975,3 +975,59 @@ class TestSplitTypes:
         r = self._run(store, "merger", 3, 2)
         assert _pos(store) == (100.0, 100.0)
         assert r.splits[0]["skipped"][0]["reason"] == "split_type_unrecognised:merger"
+
+
+class TestReopenedAfterExDate:
+    """Held at the prior close, closed after the ex-date and re-opened before
+    the event was processed (FMP late or down). The open position's entry_ts
+    is after the ex-date, but the order history shows the prior-close
+    holding; the old code read only entry_ts and skipped it silently."""
+
+    def _close_and_reopen(self, store, sell_px, buy_qty, buy_px, indicators=None):
+        assert store.apply_fill("c", "X", "sell", 100.0, sell_px, 0.0, strategy_id="main_pipeline")
+        assert _pos(store) is None
+        kw = {} if indicators is None else dict(provenance="pipeline",
+                                                key_indicators_json=json.dumps(indicators))
+        assert store.apply_fill("re", "X", "buy", buy_qty, buy_px, 0.0, strategy_id="main_pipeline", **kw)
+        with session_scope(store.Session) as s:
+            p = s.query(PaperPosition).one()
+            assert p.entry_ts >= PaperAccountStore.ex_date_start_utc(EX)
+            return p.entry_snapshot_id
+
+    def test_dividend_booked_for_the_prior_close_holding(self):
+        store = _store()
+        _open(store)
+        self._close_and_reopen(store, 99.0, 50.0, 99.0)
+        r = store.accrue_dividend("X", EX, 1.0, None)
+        assert r["skipped"] == []
+        assert r["accrued"] == [{"strategy_id": "main_pipeline", "eligible_qty": pytest.approx(100.0),
+                                 "amount": pytest.approx(100.0)}]
+        assert [e[5] for e in _effects(store)] == ["reopened_after_ex_date"]
+
+    def test_late_split_corrects_the_close_and_reinstates_into_the_new_position(self):
+        """100 @ $100, stopped out at $24 on the unadjusted mark, re-bought 50
+        @ $25. Really held 400 after the 4:1: the close re-books at -$100 and
+        the position is 300 reinstated + 50 bought = 350 @ $25."""
+        store = _store()
+        _open(store, qty=100.0, price=100.0)
+        snap_id = self._close_and_reopen(store, 24.0, 50.0, 25.0,
+                                         indicators={"atr_at_entry": 1.0})
+        res = store.apply_split("X", EX, 4, 1)
+        assert res["skipped"] == [] and len(res["applied"]) == 1
+        note = res["applied"][0]["note"]
+        assert "reopened_after_ex_date" in note and "entry_snapshot_post_ex_unchanged" in note
+        assert _pos(store) == (pytest.approx(350.0), pytest.approx(25.0))
+        with session_scope(store.Session) as s:
+            t = s.query(PaperClosedTrade).one()
+            assert t.entry_price == pytest.approx(25.0) and t.realized_pnl == pytest.approx(-100.0)
+        # The re-opened position's snapshot was taken at a post-split price.
+        snap = store.get_entry_snapshot(snap_id)
+        assert snap["entry_price"] == pytest.approx(25.0)
+        assert json.loads(snap["key_indicators_json"])["atr_at_entry"] == pytest.approx(1.0)
+
+    def test_genuinely_new_position_still_untouched(self):
+        store = _store()
+        assert store.apply_fill("new", "X", "buy", 50.0, 25.0, 0.0, strategy_id="main_pipeline")
+        assert store.apply_split("X", EX, 4, 1)["applied"] == []
+        assert store.accrue_dividend("X", EX, 1.0, None)["accrued"] == []
+        assert _pos(store) == (50.0, 25.0)

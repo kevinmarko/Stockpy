@@ -3001,9 +3001,15 @@ class PaperAccountStore:
         FILLED order and applied split. ``qty`` is None with ``how`` =
         ``opened_after`` / ``not_held`` (nothing to do), or ``entry_ts_unknown``
         (an open position with no ``entry_ts`` and no order at all: nothing
-        shows when it was opened, so it is never guessed)."""
-        if pos is not None and pos.entry_ts is not None and pos.entry_ts >= ex_start:
-            return None, "opened_after"
+        shows when it was opened, so it is never guessed).
+
+        An open position whose ``entry_ts`` is on/after the ex-date is still
+        walked back when it has fills since: the strategy may have held the
+        symbol at the prior close, closed it after the ex-date and re-opened
+        it before this event was processed (``how`` =
+        ``reopened_after_ex_date``). Only today's ``entry_ts`` is new; the
+        order history still shows the prior-close holding."""
+        reopened = pos is not None and pos.entry_ts is not None and pos.entry_ts >= ex_start
         if pos is not None and pos.entry_ts is None:
             any_order = (
                 session.query(PaperOrder.client_order_id)
@@ -3014,11 +3020,15 @@ class PaperAccountStore:
             if any_order is None:
                 return None, "entry_ts_unknown"
         events = self._ca_events_after(session, sym, sid, ex_start, need_price=False) or []
+        if reopened and not any(k == "fill" for _t, _o, k, _a, _p in events):
+            return None, "opened_after"   # no fills to walk back: opened after, nothing else known
         q = float(pos.qty) if pos is not None else 0.0
         for _ts, _o, kind, a, _px in reversed(events):
             q = q / a if kind == "split" else q - a
         if not math.isfinite(q) or abs(q) < _QTY_EPSILON:
-            return None, "not_held"
+            return None, "opened_after" if reopened else "not_held"
+        if reopened:
+            return q, "reopened_after_ex_date"
         how = "held" if (pos is not None and pos.entry_ts is not None) else "held_per_order_history"
         return q, how
 
@@ -3303,7 +3313,11 @@ class PaperAccountStore:
                     "split shares are reinstated as an open position.", sym, ex, sid)
             if final_open:
                 pos.qty, pos.avg_entry_price = replay["final"]
-        if final_open and not self._adjust_entry_snapshot_for_split(
+        if final_open and pos.entry_ts is not None and pos.entry_ts >= ex_start:
+            # Re-opened after the ex-date: its entry snapshot was taken at a
+            # post-split price already; dividing it again would corrupt it.
+            notes.append("entry_snapshot_post_ex_unchanged")
+        elif final_open and not self._adjust_entry_snapshot_for_split(
                 session, pos.entry_snapshot_id, ratio, sym, ex):
             notes.append("no_entry_snapshot")
         out["closed_trades_corrected"].extend(corrected)

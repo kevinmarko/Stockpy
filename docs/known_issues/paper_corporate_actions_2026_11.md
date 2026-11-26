@@ -140,3 +140,26 @@ Branch `paper-corporate-actions-followups`.
   the live ledger for any such row:
   `SELECT symbol, ex_date, ratio, detail_json FROM paper_corporate_actions WHERE action_type =
   'split' ORDER BY ex_date;` and compare each against FMP's `splitType` for that date.
+  **Done 2026-11-26:** the coordinating session ran it on the live ledger: 0 applied split rows,
+  so no spin-off was ever applied as a split.
+
+## Follow-up 2026-11-26 (2): holding closed and re-opened after the ex-date
+
+Branch `paper-ca-reopened-holdings` (gap found in review of the follow-up above).
+
+* **Gap.** A strategy that held the symbol at the prior close, closed it after the ex-date and
+  re-opened it before the split or dividend was processed (FMP late or down) was skipped
+  silently: `_held_at_prior_close` returned `opened_after` from the **new** position's
+  `entry_ts` and never looked at the order history, so the dividend was never booked and a late
+  split neither corrected the close nor reinstated the split shares.
+* **Fix.** An open position with `entry_ts` on/after the ex-date is now walked back through its
+  post-ex fills like any other; it counts as held when the walk-back leaves a prior-close qty
+  (`how` / effect reason `reopened_after_ex_date`). With no post-ex fills, or a walk-back to
+  zero, it is still `opened_after` (a genuinely new position is untouched; tested).
+* **Entry snapshot.** On a split, a re-opened position's entry snapshot was taken at a post-split
+  price, so it is **not** divided by the ratio again (note `entry_snapshot_post_ex_unchanged`).
+* Example (tested): 100 sh @ $100, stopped out at $24 on the unadjusted 4:1 mark (booked
+  -$7,600), re-bought 50 @ $25. When the split arrives: the close re-books at -$100 and the
+  position becomes 300 reinstated + 50 bought = 350 @ $25. The dividend case books the full 100
+  prior-close shares.
+
