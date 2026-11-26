@@ -107,6 +107,18 @@ def _exclusion_reason(trade: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _pipeline_closed_rows(closed: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """main_pipeline's closed rows that can count: never an option contract,
+    the same rule Kelly's sample uses (``execution/model_trade_policy.py``,
+    ``filter_model_trades``). main_pipeline books equities only today, so
+    this drops nothing live; it keeps the two counts from ever disagreeing
+    (2026-11-26, .claude/paper_track_record_integrity_2026_11_findings.md)."""
+    from execution.model_trade_policy import _is_option_symbol
+
+    return [t for t in closed
+            if t.get("strategy_id") == PIPELINE_STRATEGY_ID and not _is_option_symbol(t.get("symbol"))]
+
+
 def pipeline_owned(closed: List[Dict[str, Any]]) -> tuple:
     """Split closed trades into (counted pipeline trades, excluded pipeline trades).
 
@@ -124,7 +136,7 @@ def pipeline_owned(closed: List[Dict[str, Any]]) -> tuple:
     excluded, so a partial close's P&L is never counted as the round trip."""
     from execution.model_trade_policy import merge_round_trips
 
-    own = [t for t in closed if t.get("strategy_id") == PIPELINE_STRATEGY_ID]
+    own = _pipeline_closed_rows(closed)
     flagged = _excluded_round_trip_rows(own)
     excluded = [t for i, t in enumerate(own) if i in flagged]
     counted = [t for i, t in enumerate(own) if i not in flagged]
@@ -171,7 +183,7 @@ def _round_trip_exclusion_reason(trade: Dict[str, Any], own: List[Dict[str, Any]
 
 def counted_close_rows(closed: List[Dict[str, Any]]) -> int:
     """Raw counted ``paper_closed_trades`` rows (before the round-trip merge)."""
-    own = [t for t in closed if t.get("strategy_id") == PIPELINE_STRATEGY_ID]
+    own = _pipeline_closed_rows(closed)
     return len(own) - len(_excluded_round_trip_rows(own))
 
 
