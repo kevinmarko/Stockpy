@@ -1115,3 +1115,49 @@ class TestBalancedBlendByteIdentity:
             rv._signal_replay_panel(closes)
             assert len(calls) == 5
         assert rv._SIGNAL_REPLAY_PANEL_MEMO is None
+
+
+class TestGuardBlockedStopDisclosure:
+    """Follow-up to #1439 (backlog F3): the replay records the stops the 50% bad-price guard
+    blocked when the multiple would have fired, without changing the simulation."""
+
+    def _stop_market(self, closes_after):
+        n = 3 + len(closes_after)
+        closes = [100, 100, 100] + closes_after
+        return _market({"A": [60, 50] + [50] * (n - 2)}, n, closes={"A": closes},
+                       opens={"A": closes}, atr=4.0)
+
+    def test_a_gap_below_half_is_counted_and_held(self):
+        m = self._stop_market([49.0, 40.0, 45.0])  # ratio 0.49, 0.40, 0.45; stop level 90
+        sim = _sim(m, spec=prr.VARIANTS["V3"])
+        assert sim.counters["exits_stop_atr"] == 0  # unchanged: the guard still holds it
+        assert sim.counters["stop_guard_blocked_positions"] == 1
+        assert sim.counters["stop_guard_blocked_days"] == sim.counters["stop_skipped_price_ratio"] > 0
+        rows = sim.trades + sim.open_at_end
+        assert len(rows) == 1
+        assert rows[0]["guard_blocked_days"] == sim.counters["stop_guard_blocked_days"]
+        assert rows[0]["guard_min_price_ratio"] == pytest.approx(0.40)
+
+    def test_ordinary_stop_and_no_atr_are_not_counted(self):
+        sim = _sim(self._stop_market([95, 90.0, 90, 90]), spec=prr.VARIANTS["V3"])
+        assert sim.counters["stop_guard_blocked_days"] == 0
+        assert sim.counters["stop_guard_blocked_positions"] == 0
+        assert sim.trades[0]["guard_blocked_days"] == 0 and sim.trades[0]["guard_min_price_ratio"] is None
+        m = self._stop_market([40.0, 40.0, 40.0])
+        m.atr = m.atr * np.nan
+        sim = _sim(m, spec=prr.VARIANTS["V3"])
+        assert sim.counters["stop_skipped_price_ratio"] > 0 and sim.counters["stop_guard_blocked_days"] == 0
+
+    def test_the_upper_band_is_not_a_blocked_stop(self):
+        sim = _sim(self._stop_market([250.0, 250.0]), spec=prr.VARIANTS["V3"])
+        assert sim.counters["stop_skipped_price_ratio"] > 0 and sim.counters["stop_guard_blocked_days"] == 0
+
+    def test_the_position_still_exits_the_same_way(self):
+        # Blocked while below half, then the price recovers to 95 and falls to 90 (ratio 0.9,
+        # stop level 90): the ordinary stop fires as before and the trade carries the disclosure.
+        m = self._stop_market([49.0, 40.0, 45.0, 95.0, 90.0, 90.0])
+        sim = _sim(m, spec=prr.VARIANTS["V3"])
+        assert sim.counters["exits_stop_atr"] == 1 and sim.trades[0]["reason"] == "stop_atr"
+        assert sim.trades[0]["exit_date"] == m.scores.index[8]
+        assert sim.trades[0]["guard_blocked_days"] == 3
+        assert sim.counters["stop_skipped_price_ratio"] == 3
