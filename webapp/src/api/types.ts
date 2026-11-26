@@ -5984,3 +5984,192 @@ export interface EntryDecisionsResponse {
   fill_freshness: EntryDecisionFillFreshness;
   registered_studies: Record<string, EntryDecisionRegisteredStudy> | null;
 }
+
+// ── FE-2: Experiments + Diagnostics ──────────────────────────────────────────
+// Contracts C-5 (GET /strategy/experiments[/detail]) and C-6 (GET /diagnostics[/{id}])
+// from .claude/ui_rewire_cockpit_experiments_diagnostics_implementation_plan.md.
+// Every *_pct, win_rate and progress is a FRACTION (0.009 = 0.9%): format with fmtPct.
+// A value the backend could not measure is null with a reason (CONSTRAINT #4).
+
+export type ExperimentFamily =
+  | "main_pipeline"
+  | "module_sleeve"
+  | "forward_test"
+  | "rule_arm"
+  | "shadow_arm"
+  | "lab";
+export type ExperimentLedger = "main" | "lab" | "shadow";
+export type ExperimentStatus =
+  | "collecting"
+  | "ready"
+  | "decided"
+  | "adopted"
+  | "rolled_back"
+  | "control"
+  | "not_started"
+  | "unavailable";
+/** What `n_needed` counts. Progress is only computed when it counts the same thing as `n_closed` (trades). */
+export type ExperimentUnit = "trades" | "entries" | "days" | "legs";
+
+/** sizing/kelly_pace.py's pace block (via paper_outcomes). Every field may be absent or null. */
+export interface ExperimentKellyPace {
+  status?: string | null;
+  reason?: string | null;
+  projected_date?: string | null;
+  trades_per_week?: number | null;
+  n_sample?: number | null;
+  trades_needed?: number | null;
+  kelly_min_trades?: number | null;
+  basis?: string | null;
+}
+
+export interface ExperimentControlRef {
+  sleeve_id: string | null;
+  /** Fraction. Excess expectancy over the control; null when unmeasured. */
+  excess_pct: number | null;
+  reason: string | null;
+}
+
+export interface ExperimentRow {
+  sleeve_id: string;
+  family: ExperimentFamily;
+  group: string | null;
+  ledger: ExperimentLedger;
+  n_closed: number | null;
+  n_open: number | null;
+  /** Null when no machine-readable source states a minimum (then `eta_reason` says why). */
+  n_needed: number | null;
+  n_unit: ExperimentUnit | null;
+  n_needed_basis: string | null;
+  /** Fraction 0..1+; null when n_unit does not count trades or n_needed is null. */
+  progress: number | null;
+  eta_date: string | null;
+  eta_reason: string | null;
+  win_rate: number | null;
+  expectancy_pct: number | null;
+  sharpe_proxy: number | null;
+  total_realized_pnl: number | null;
+  metrics_n: number | null;
+  metrics_reason: string | null;
+  control: ExperimentControlRef | null;
+  status: ExperimentStatus;
+  status_reason: string | null;
+  verdict: string | null;
+  verdict_reason: string | null;
+  budget: number | null;
+  doc_path: string | null;
+}
+
+export interface ExperimentSourceStatus {
+  ok: boolean;
+  reason: string | null;
+}
+
+export interface ExperimentLedgerStatus {
+  available: boolean;
+  reason: string | null;
+  /** Lab ledger only. */
+  started?: boolean;
+  start_date?: string | null;
+  arm_cash?: number | null;
+}
+
+export interface ExperimentsSnapshot {
+  generated_at: string;
+  basis_note: string | null;
+  track_record: {
+    closed: number | null;
+    target: number | null;
+    kelly_pace: ExperimentKellyPace | null;
+    reason: string | null;
+  };
+  ledgers: {
+    main: ExperimentLedgerStatus;
+    lab: ExperimentLedgerStatus;
+    shadow: ExperimentLedgerStatus;
+  };
+  rows: ExperimentRow[];
+  sources: Record<string, ExperimentSourceStatus>;
+}
+
+export interface ExperimentTrade {
+  symbol: string;
+  entry_ts: string | null;
+  exit_ts: string | null;
+  /** Fraction. */
+  realized_pnl_pct: number | null;
+  realized_pnl: number | null;
+  close_reason: string | null;
+  partial_close: boolean | null;
+  exit_session: string | null;
+}
+
+export interface ExperimentCurvePoint {
+  ts: string;
+  cum_realized_pnl: number | null;
+}
+
+export interface ExperimentDetail {
+  sleeve_id: string;
+  family: ExperimentFamily | null;
+  ledger: ExperimentLedger | null;
+  available: boolean;
+  reason: string | null;
+  trades: ExperimentTrade[];
+  equity_curve: ExperimentCurvePoint[];
+  /** Null (with `control_curve_reason`) for a rule arm until its study's read is frozen. */
+  control_curve: ExperimentCurvePoint[] | null;
+  control_curve_reason: string | null;
+  control_sleeve_id: string | null;
+  /** Closed trades left out of the curve because their P&L is null. */
+  curve_skipped: number | null;
+  curve_basis: string | null;
+  partial_fills: { orders: number | null; partial: number | null; reason: string | null };
+  impact: { bps: number | null; reason: string | null };
+  /** main_pipeline only; otherwise nulls + reason. */
+  independence: { effective_n: number | null; n: number | null; reason: string | null };
+  /** Forward tests only; otherwise nulls + reason. */
+  backtest: { sharpe: number | null; win_rate: number | null; reason: string | null };
+}
+
+export type DiagnosticGroup = "track_record" | "signals" | "costs";
+export type DiagnosticSource = "computed" | "artifact" | "readiness" | "snapshot" | "store";
+export type DiagnosticTone = "good" | "warn" | "bad" | "neutral";
+
+export interface DiagnosticIndexItem {
+  id: string;
+  group: DiagnosticGroup;
+  title: string;
+  question: string;
+  source: DiagnosticSource;
+}
+
+export interface DiagnosticsIndex {
+  items: DiagnosticIndexItem[];
+}
+
+export interface DiagnosticHeadlineItem {
+  label: string;
+  value: number | string | null;
+  unit: string | null;
+  /** Set only where the library itself states a verdict or flag. */
+  tone: DiagnosticTone | null;
+}
+
+export interface DiagnosticCard {
+  id: string;
+  /** group / title / question / source are null when the backend module failed to import: fall back to the index entry. */
+  group: DiagnosticGroup | null;
+  title: string | null;
+  question: string | null;
+  source: DiagnosticSource | null;
+  available: boolean;
+  reason: string | null;
+  cached: boolean;
+  computed_at: string | null;
+  sample: { n: number | null; n_effective: number | null; note: string | null } | null;
+  headline: DiagnosticHeadlineItem[];
+  how_to_produce: string | null;
+  /** Library payload, passed through unchanged (shape differs per id). */
+  detail: Record<string, unknown> | null;
+}

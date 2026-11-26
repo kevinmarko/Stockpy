@@ -306,6 +306,18 @@ export const TAB_HELP: Record<string, TabHelp> = {
       "Pre-registered paper studies of one trading rule each. You see progress only until a study's read is frozen, never which arm is ahead. When a study has been re-based, a banner states the re-base instant, which arm is the control and how many earlier entries were excluded. Entry decisions skipped outside regular hours carry an ext_* reason, shown in plain words with the raw code on hover.",
     keyConcepts: ["frozen read", "sample size and eta", "guard-blocked stops", "s3 re-base", "extended-hours fills"],
   },
+  experiments: {
+    title: "Experiments",
+    description:
+      "One leaderboard of every paper sleeve, rule-study arm, shadow leg and lab arm, each against its control. Only the main pipeline row is the paper track record; sleeves, shadow legs and lab arms never count toward it or toward Kelly, and the lab arms trade a separate paper ledger. Closed / needed shows how many trades, entries, days or legs a sleeve has against the minimum its registry states; where no minimum is registered the needed count and the runway show a dash and say why. Click a row for its equity curve against the control, the checklist for whether the edge is real, fill realism and recent trades.",
+    keyConcepts: ["excess vs control", "minimum sample (min-n)", "shadow leg", "expectancy"],
+  },
+  diagnostics: {
+    title: "Diagnostics bench",
+    description:
+      "One card per read-only check on whether the numbers can be trusted, in three groups: the track record, the signals and the cost model. Each card states its question, its sample size and its effective sample size, and when it cannot be answered yet it says why and shows the exact command that produces it. A value the check could not measure shows a dash, never a zero. Cards load independently, so one failing check never blanks the rest.",
+    keyConcepts: ["expectancy", "excess vs control"],
+  },
   "paper-broker": {
     title: "Paper Broker",
     description:
