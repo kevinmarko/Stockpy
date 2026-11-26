@@ -3105,3 +3105,67 @@ class TestPaperRulesFamilyActiveSpan:
         assert v1_span["first_active_date"] == str(dates[_FIRST_ACTIVE_OFFSET["V1"]].date())
         # Strict JSON (no NaN tokens): what the side report writer needs.
         json.dumps(family_fn.diagnostics, allow_nan=False)
+
+
+class TestPaperRulesFamilyLagSensitivitySkip:
+    """``lag_sensitivity=False`` (used only by the F4 tail-attribution tool) skips the
+    FRED-lag sensitivity's two extra PIT HMM ensemble walk-forwards and changes
+    nothing else: same variants, same regimes, same simulated returns. Offline, with
+    the same stubs as ``TestPaperRulesFamilyActiveSpan``; the regime stub depends on
+    the macro lag it is handed, so a lag-sensitivity regime leaking into a variant
+    would show up as a difference."""
+
+    def _compute(self, *, lag_sensitivity):
+        import scripts.refresh_validations as rv
+        import validation.pit_hmm_regime as pit_mod
+        from validation import paper_rules_replay as prr
+
+        closes, panel, dates = _family_inputs()
+
+        def _regime_inputs(spec, idx, **kwargs):
+            lag = kwargs["macro_lag_sessions"]
+            return prr.RegimeInputs(
+                multiplier=pd.Series(1.0 - 0.1 * lag, index=dates),
+                block=pd.Series(False, index=dates),
+                kill=pd.Series(False, index=dates),
+            )
+
+        empty_pit = pd.DataFrame({"status": pd.Series(dtype=object)})
+        with patch.object(rv, "_signal_replay_panel", return_value=panel), \
+                patch.object(pit_mod, "load_macro_from_store", return_value={}), \
+                patch.object(pit_mod, "build_pit_hmm_series", return_value=empty_pit) as fits, \
+                patch.object(prr, "select_calibration_cell",
+                             return_value={"selected": None, "reason": "no_monotone_cell"}), \
+                patch.object(prr, "regime_inputs", side_effect=_regime_inputs), \
+                patch.object(prr, "regime_diagnostics", return_value={}), \
+                patch.object(prr, "simulate_paper_rules", side_effect=_fake_simulate(dates)):
+            out = rv._compute_paper_rules_family(closes, cache=False, lag_sensitivity=lag_sensitivity)
+        return out, fits.call_count
+
+    def test_skip_runs_only_the_main_ensemble(self) -> None:
+        from validation.pit_hmm_regime import PitHmmConfig, ensemble_members
+
+        _, with_lag = self._compute(lag_sensitivity=True)
+        out, without = self._compute(lag_sensitivity=False)
+        members = len(ensemble_members(PitHmmConfig.from_settings()))
+        assert without == members  # the main ensemble only
+        assert with_lag == 3 * members  # + lag 0 and lag 2 (the base lag is 1)
+        sens = out["family_diagnostics"]["macro_lag_sensitivity"]
+        assert "skipped" in sens and not any(k.startswith("lag_") for k in sens)
+
+    def test_regimes_and_returns_are_identical_with_and_without_the_skip(self) -> None:
+        a, _ = self._compute(lag_sensitivity=True)
+        b, _ = self._compute(lag_sensitivity=False)
+        assert a["errors"] == b["errors"] == {}
+        assert set(a["regimes"]) == set(b["regimes"]) and set(a["sims"]) == set(b["sims"])
+        for key in a["regimes"]:
+            for field in ("multiplier", "block", "kill"):
+                pd.testing.assert_series_equal(getattr(a["regimes"][key], field),
+                                               getattr(b["regimes"][key], field))
+            pd.testing.assert_series_equal(a["sims"][key].returns, b["sims"][key].returns)
+        assert a["sim_kwargs"] == b["sim_kwargs"]
+        # NaN-aware: NONE never trades, so its Sharpe/DSR are honestly NaN (NaN != NaN).
+        sa, sb = a["family_diagnostics"]["selection_and_dsr"], b["family_diagnostics"]["selection_and_dsr"]
+        assert json.dumps(sa, sort_keys=True, default=str) == json.dumps(sb, sort_keys=True, default=str)
+        # the default (harness) path still measures the lag sensitivity
+        assert {"lag_0", "lag_2"} <= set(a["family_diagnostics"]["macro_lag_sensitivity"])
