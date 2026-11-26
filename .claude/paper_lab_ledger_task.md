@@ -15,4 +15,6 @@ Plan: `.claude/paper_lab_ledger_implementation_plan.md` (Revision 2 at the top).
 - [x] Webapp: types, client, mock (4 states), `LabLedgerPanel` + Lab ledger tab, help, tests; browser check mock + live
 - [x] Docs: execution.md, data-layer.md, lab_README.md dated note, testing.md, webapp-and-gui.md, observability-and-apis.md, RUNBOOK, HOW_TO_GUIDE, CLAUDE.md/AGENTS.md
 - [x] Targeted tests green; isolation tests mutation-checked (guards off -> 10 fail)
+- [x] Audited `--set-starting-cash` script + fractional-fill / cost checks (parent session's asks)
+- [x] Operator re-confirmed $500/arm, $8,000 ledger (over relayed $100k and $500k figures)
 - [ ] Full `make local-ci` (conftest.py changed) table in the PR

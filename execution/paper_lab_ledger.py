@@ -135,6 +135,138 @@ def ensure_lab_ledger() -> bool:
     return True
 
 
+# ---------------------------------------------------------------------------
+# Audited starting-cash change (before the lab has traded)
+# ---------------------------------------------------------------------------
+#
+# The lab's cash is seeded once, when its database is first created, and is
+# never re-seeded from the setting. To change it (for example the operator
+# settles on a different lab size before 2027-01-04) there is exactly one path:
+# set_starting_cash(), which works only while the lab ledger has NO orders,
+# positions or closed trades, and records who, when, the old and the new value,
+# and why, in the lab database's own ``paper_lab_cash_changes`` table. Once the
+# lab has traded it refuses: changing a ledger's cash mid-study would change
+# the evidence. CLI: ``scripts/paper_lab_ledger.py``.
+
+def _audit_table():
+    """The audit table, on its OWN metadata so ``create_all`` on the main
+    paper Base never creates it in the main database."""
+    from sqlalchemy import Column, DateTime, Float, Integer, MetaData, String, Table, Text
+
+    md = MetaData()
+    return Table(
+        "paper_lab_cash_changes", md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("changed_at", DateTime, nullable=False),
+        Column("actor", String(100), nullable=False),
+        Column("old_cash", Float, nullable=True),
+        Column("new_cash", Float, nullable=False),
+        Column("reason", Text, nullable=False),
+    )
+
+
+def _activity_counts(conn) -> Dict[str, int]:
+    from sqlalchemy import text
+
+    return {
+        table: int(conn.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar() or 0)  # nosec B608 -- fixed names
+        for table in ("paper_orders", "paper_positions", "paper_closed_trades")
+    }
+
+
+def set_starting_cash(new_cash: Any, *, actor: str, reason: str,
+                      now: Optional[datetime] = None) -> Dict[str, Any]:
+    """Set the lab ledger's cash to ``new_cash``, only while it has never
+    traded. Returns ``{"ok": bool, "reason": str, "old_cash", "new_cash"}``.
+    Never raises; every refusal says why and changes nothing.
+
+    Refused when: the ledger is disabled or has no safe database; ``new_cash``
+    is not a finite number > 0; ``actor`` or ``reason`` is empty; or the lab
+    ledger has any order, position or closed trade (no re-seeding once trading
+    has started, not even a rejected order: it is part of the record).
+    The setting PAPER_LAB_STARTING_CASH is not changed (it is only the seed for
+    a NEW ledger); the result says so."""
+    import math
+
+    def refuse(msg: str, old: Optional[float] = None) -> Dict[str, Any]:
+        logger.warning("paper lab ledger: starting cash not changed: %s", msg)
+        return {"ok": False, "reason": msg, "old_cash": old, "new_cash": None}
+
+    try:
+        value = float(new_cash)
+    except (TypeError, ValueError):
+        return refuse(f"new cash {new_cash!r} is not a number")
+    if not (math.isfinite(value) and value > 0.0):
+        return refuse(f"new cash must be a finite number > 0, got {new_cash!r}")
+    actor = str(actor or "").strip()
+    reason = str(reason or "").strip()
+    if not actor:
+        return refuse("an actor (who is making the change) is required")
+    if not reason:
+        return refuse("a reason is required")
+
+    store = open_lab_store()
+    if store is None:
+        _, why = lab_ledger_url()
+        return refuse(why or "lab ledger could not be opened")
+    try:
+        from sqlalchemy import text
+
+        audit = _audit_table()
+        audit.metadata.create_all(store.engine)
+        when = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(tzinfo=None)
+        with store.engine.begin() as conn:
+            counts = _activity_counts(conn)
+            row = conn.execute(text("SELECT cash_balance FROM paper_account WHERE id = 1")).first()
+            old = float(row[0]) if row is not None and row[0] is not None else None
+            if any(counts.values()):
+                return refuse(
+                    "the lab ledger has already traded ("
+                    + ", ".join(f"{n} {t}" for t, n in counts.items() if n)
+                    + "); its cash can no longer be changed", old)
+            if row is None:
+                return refuse("the lab ledger has no account row", old)
+            conn.execute(text("UPDATE paper_account SET cash_balance = :v WHERE id = 1"), {"v": value})
+            conn.execute(audit.insert().values(
+                changed_at=when, actor=actor[:100], old_cash=old, new_cash=value, reason=reason))
+        logger.info("paper lab ledger: starting cash changed %s -> %s by %s", old, value, actor)
+        return {"ok": True, "reason": (
+                    "changed; PAPER_LAB_STARTING_CASH itself is unchanged (it only seeds a new ledger)"),
+                "old_cash": old, "new_cash": value}
+    except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
+        return refuse(f"{type(exc).__name__}: {exc}")
+    finally:
+        try:
+            store.release()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("paper lab ledger: store release failed: %s", exc)
+
+
+def cash_changes() -> list:
+    """The audit rows, oldest first (``[]`` when none or the ledger is unreadable)."""
+    store = open_lab_store(readonly=True)
+    if store is None:
+        return []
+    try:
+        from sqlalchemy import inspect, select
+
+        if not inspect(store.engine).has_table("paper_lab_cash_changes"):
+            return []
+        audit = _audit_table()
+        with store.engine.connect() as conn:
+            rows = conn.execute(select(audit).order_by(audit.c.id)).mappings().all()
+        return [{**dict(r), "changed_at": r["changed_at"].isoformat() if r["changed_at"] else None}
+                for r in rows]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("paper lab ledger: could not read cash changes: %s", exc)
+        return []
+    finally:
+        try:
+            store.release()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("paper lab ledger: store release failed: %s", exc)
+
+
 def start_date() -> Optional[date]:
     """``PAPER_LAB_START_DATE`` as a date, or None if unreadable."""
     try:

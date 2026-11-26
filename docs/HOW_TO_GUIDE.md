@@ -689,7 +689,9 @@ count toward the paper track record or position sizing.
 
 - **Size:** sized like real trading of a few hundred dollars: `PAPER_LAB_ARM_CASH` ($500 per arm, the
   most it can be set to) inside a ledger that starts with `PAPER_LAB_STARTING_CASH` ($8,000, enough for
-  15 arms plus a cushion). Changing the starting cash later never re-seeds an existing ledger.
+  15 arms plus a cushion). Changing the setting later never re-seeds an existing ledger; to resize
+  the lab before it has traded, run `python scripts/paper_lab_ledger.py --set-starting-cash N
+  --reason "..."` (refused once the lab has traded; every change is logged).
 - **When:** the daemon creates the ledger when it starts; the lab sleeves trade from
   `PAPER_LAB_START_DATE` (2027-01-04).
 - **Where it lives:** `~/.stockpy_local/paper_lab.db`, next to the main database. Back up both.

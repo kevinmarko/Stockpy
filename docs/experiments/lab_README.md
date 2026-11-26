@@ -367,4 +367,9 @@ on one bar series, with a re-score tool) once that lands.
   within 50% of `TieredCostModel`'s estimate) compares like with like and is
   unchanged. The equal-weight control holds 500 names on $500, about $1 a
   name, so fractional shares are required for it (phase 2 checks that before
-  it trades). No backtest data was read for this decision.
+  it trades); the lab broker fills fractional shares (0.0025 shares of a $400
+  stock for $1, `tests/test_paper_lab_ledger.py`). The ledger's cash can be
+  changed only before the lab has traded, by
+  `scripts/paper_lab_ledger.py --set-starting-cash N --reason ...`, and each
+  change is logged in the lab database. No backtest data was read for this
+  decision.

@@ -67,6 +67,18 @@ fetched, no cash moved) and a 3-hour-old quote is rejected as stale on the lab.
   which was not running. The real `~/.stockpy_local/paper_lab.db` was never created.
 - Full `make local-ci`: see the PR (conftest.py changed, so the full gate applies).
 
+## Added after review (parent session's asks, operator's figures unchanged)
+
+- **Audited cash change.** `scripts/paper_lab_ledger.py --set-starting-cash N --reason ...` (and
+  `execution.paper_lab_ledger.set_starting_cash`): only while the lab ledger has no orders,
+  positions or closed trades; logs who, when, old, new and why in `paper_lab_cash_changes` (lab DB
+  only). `--status` prints the ledger and its log.
+- **Fractional fills checked.** $1 of a $400 stock buys and sells 0.0025 shares on the lab broker.
+  Costs are proportional (same bps at $1 as at $10,000). Known gap, pinned in a test: real brokers
+  round SEC/TAF sell fees up to $0.01 per trade (about 100 bps on $1); the model does not.
+- **Sizing re-confirmed by the operator in this session:** $500 per arm, $8,000 ledger (other
+  sessions had relayed $100k/$5,000 and $500k/$500; the operator chose this one directly).
+
 ## Not in this PR
 
 The lab sleeves themselves (phase 2): picking baskets, the replay twin, `scripts/lab_report.py`,

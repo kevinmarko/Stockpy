@@ -1868,6 +1868,14 @@ cp ~/.stockpy_local/quant_platform.db ~/.stockpy_local/quant_platform_backup_$(d
 cp ~/.stockpy_local/paper_lab.db ~/.stockpy_local/paper_lab_backup_$(date +%Y%m%d_%H%M%S).db
 ```
 
+To change the paper-lab ledger's cash before the lab has traded (refused once it has any order,
+position or closed trade; every change is logged with who, when and why):
+
+```bash
+python scripts/paper_lab_ledger.py --status
+python scripts/paper_lab_ledger.py --set-starting-cash 8000 --reason "why"
+```
+
 ### Incident log
 
 Document every pause in `$LOCAL_DATA_ROOT/output/decision_log.jsonl` (default

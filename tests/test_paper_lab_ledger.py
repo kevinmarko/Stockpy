@@ -486,3 +486,98 @@ def test_start_date_must_be_iso():
     with pytest.raises(ValidationError):
         _validate("PAPER_LAB_START_DATE", "Jan 4")
     _validate("PAPER_LAB_START_DATE", "2027-01-04")
+
+
+# ---------------------------------------------------------------------------
+# audited starting-cash change (only before the lab has traded)
+# ---------------------------------------------------------------------------
+
+class TestSetStartingCash:
+    def test_changes_cash_and_records_who_when_why(self, lab_store):
+        when = datetime(2026, 11, 26, 12, tzinfo=timezone.utc)
+        result = paper_lab_ledger.set_starting_cash(9000, actor="operator", reason="resize", now=when)
+        assert result["ok"] and result["old_cash"] == LAB_CASH and result["new_cash"] == 9000.0
+        assert _cash(paper_lab_ledger.open_lab_store()) == 9000.0
+        [row] = paper_lab_ledger.cash_changes()
+        assert row["actor"] == "operator" and row["reason"] == "resize"
+        assert row["old_cash"] == LAB_CASH and row["new_cash"] == 9000.0
+        assert row["changed_at"].startswith("2026-11-26T12:00")
+
+    def test_refuses_once_the_lab_has_traded(self, lab_store):
+        assert lab_store.apply_fill("t1", "AAPL", "buy", 1.0, 100.0, 0.0, strategy_id=LAB_ID)
+        result = paper_lab_ledger.set_starting_cash(9000, actor="operator", reason="resize")
+        assert not result["ok"] and "already traded" in result["reason"]
+        assert _cash(paper_lab_ledger.open_lab_store()) == pytest.approx(LAB_CASH - 100.0)
+        assert paper_lab_ledger.cash_changes() == []
+
+    @pytest.mark.parametrize("value, actor, reason", [
+        (0, "op", "r"), (-1, "op", "r"), (float("nan"), "op", "r"), ("abc", "op", "r"),
+        (9000, "", "r"), (9000, "op", "  "),
+    ])
+    def test_refuses_bad_input_and_changes_nothing(self, lab_store, value, actor, reason):
+        assert not paper_lab_ledger.set_starting_cash(value, actor=actor, reason=reason)["ok"]
+        assert _cash(lab_store) == LAB_CASH
+
+    def test_never_touches_the_main_account(self, main_store, lab_store):
+        assert paper_lab_ledger.set_starting_cash(9000, actor="op", reason="r")["ok"]
+        assert _cash(main_store) == MAIN_CASH
+        with main_store.engine.connect() as conn:
+            assert not inspect(conn).has_table("paper_lab_cash_changes")
+
+    def test_disabled_ledger_refuses(self, monkeypatch):
+        monkeypatch.setattr(settings, "PAPER_LAB_LEDGER_ENABLED", False)
+        result = paper_lab_ledger.set_starting_cash(9000, actor="op", reason="r")
+        assert not result["ok"] and "disabled" in result["reason"]
+
+    def test_cli(self, lab_store, capsys):
+        import json
+        from scripts import paper_lab_ledger as cli
+
+        assert cli.main(["--set-starting-cash", "9500", "--reason", "cli test", "--actor", "tester"]) == 0
+        assert json.loads(capsys.readouterr().out)["new_cash"] == 9500.0
+        assert cli.main(["--status"]) == 0
+        status = json.loads(capsys.readouterr().out)
+        assert status["cash"] == 9500.0 and status["cash_changes"][0]["actor"] == "tester"
+        assert cli.main(["--set-starting-cash", "0", "--reason", "x"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# fractional shares at about $1 a name (the 500-name equal-weight control on $500)
+# ---------------------------------------------------------------------------
+
+class TestFractionalFills:
+    def test_a_one_dollar_buy_and_sell_fill_fractional_shares(self, main_store):
+        """$1 of a $400 stock is 0.0025 shares: filled as such, never rounded to 0 or 1."""
+        broker = paper_lab_ledger.open_lab_broker()
+        quote = [{"symbol": "MSFT", "price": 400.0, "marketCap": 3e12}]
+        buy = OrderIntent(strategy_id="lab/control/equal_weight", symbol="MSFT", side=OrderSide.BUY,
+                          qty=0.0025, order_type=OrderType.MARKET, client_order_id="frac-buy")
+        with patch("data.fmp_client.quote", return_value=quote):
+            res = asyncio.run(broker.submit_order(buy))
+        assert res.status == OrderStatus.FILLED and res.filled_qty == pytest.approx(0.0025)
+        [pos] = paper_lab_ledger.open_lab_store().open_positions_by_strategy(
+            ["lab/control/equal_weight"])["lab/control/equal_weight"]
+        assert pos["qty"] == pytest.approx(0.0025)
+        spent = LAB_CASH - _cash(broker.store)
+        assert 1.0 < spent < 1.001  # $1.00 plus a fraction of a cent of modelled cost
+
+        sell = OrderIntent(strategy_id="lab/control/equal_weight", symbol="MSFT", side=OrderSide.SELL,
+                           qty=0.0025, order_type=OrderType.MARKET, client_order_id="frac-sell")
+        with patch("data.fmp_client.quote", return_value=quote):
+            res = asyncio.run(broker.submit_order(sell))
+        assert res.status == OrderStatus.FILLED
+        assert broker.store.count_closed_trades("lab/control/equal_weight") == 1
+
+    def test_tiny_fills_cost_the_same_bps_as_large_ones(self):
+        """TieredCostModel is proportional: no per-order minimum distorts a $1 trade.
+        Known gap, pinned so a fix is a deliberate change: real brokers round the
+        SEC and FINRA TAF sell fees UP to at least $0.01 per trade, which on a $1
+        sale is about 100 bps; this model charges a fraction of a cent instead."""
+        from execution.cost_model import TieredCostModel
+
+        cm = TieredCostModel()
+        small = cm.calculate_cost("buy", 0.0025, 400.0, market_cap=3e12)
+        large = cm.calculate_cost("buy", 25.0, 400.0, market_cap=3e12)
+        assert small["total_bps"] == pytest.approx(large["total_bps"])
+        sell_small = cm.calculate_cost("sell", 0.0025, 400.0, market_cap=3e12)
+        assert sell_small["sec_fee"] + sell_small["taf"] < 0.01  # no penny minimum (the gap above)
