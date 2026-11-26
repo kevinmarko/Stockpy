@@ -93,23 +93,91 @@ def test_json_output_is_strict_json_with_per_module_deltas(capsys):
             assert isinstance(e[side]["modules"], dict) and e[side]["modules"]
 
 
+_WRITE_MODE_CHARS = set("wax+")
+_audit_sink: Dict[str, list] = {}  # "opens" -> list while a test records, else absent
+
+
+def _record_write_opens(event: str, args: tuple) -> None:
+    """Audit hook (installed once per process, inert unless a test is
+    recording): every ``open`` this process makes for writing."""
+    sink = _audit_sink.get("opens")
+    if sink is None or event != "open" or len(args) < 2:
+        return
+    path, mode = args[0], args[1]
+    flags = args[2] if len(args) > 2 else 0
+    writes = (isinstance(mode, str) and bool(_WRITE_MODE_CHARS & set(mode))) or (
+        mode is None and isinstance(flags, int) and flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT)
+    )
+    if writes and isinstance(path, (str, bytes, os.PathLike)):
+        sink.append(os.fsdecode(path))
+
+
+_AUDIT_HOOK_INSTALLED = False
+
+
+@contextlib.contextmanager
+def _recording_write_opens():
+    global _AUDIT_HOOK_INSTALLED
+    import sys
+
+    if not _AUDIT_HOOK_INSTALLED:
+        sys.addaudithook(_record_write_opens)  # cannot be removed; inert outside this block
+        _AUDIT_HOOK_INSTALLED = True
+    opens: list = []
+    _audit_sink["opens"] = opens
+    try:
+        yield opens
+    finally:
+        _audit_sink.pop("opens", None)
+
+
 def test_run_writes_nothing(monkeypatch, tmp_path, capsys):
     """No file under OUTPUT_DIR / LOCAL_DATA_ROOT is created or modified, and
     a DATABASE_URL pointing at a not-yet-existing SQLite file is never created
-    (any write-mode store, even DDL alone, would create it)."""
+    (any write-mode store, even DDL alone, would create it).
+
+    OUTPUT_DIR / LOCAL_DATA_ROOT point at this test's own empty dirs, so other
+    xdist workers writing into the shared session dirs cannot make it flaky
+    (it failed that way once in a full ``-n 8`` run, 2026-11-26). A path
+    constant bound at import time still points at the shared dirs, so this
+    process's own write-mode ``open`` calls under either the private or the
+    shared roots are also recorded (an audit hook sees only this process)."""
+    shared_roots = [Path(settings.OUTPUT_DIR), Path(settings.LOCAL_DATA_ROOT)]
+    out_dir, data_root = tmp_path / "output", tmp_path / "local_data"
+    out_dir.mkdir()
+    data_root.mkdir()
+    monkeypatch.setattr(settings, "OUTPUT_DIR", type(settings.OUTPUT_DIR)(out_dir))
+    monkeypatch.setattr(settings, "LOCAL_DATA_ROOT", type(settings.LOCAL_DATA_ROOT)(data_root))
     fresh_db = tmp_path / "must_not_exist.db"
     monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite:///{fresh_db}")
-    roots = [settings.OUTPUT_DIR, settings.LOCAL_DATA_ROOT]
+    roots = [out_dir, data_root]
     before = _tree_state(*roots)
-    assert spd.main(["--fixture", "realistic"]) == 0
-    assert spd.main(["--fixture", "spy_missing_short_history", "--json"]) == 0
+    with _recording_write_opens() as opens:
+        assert spd.main(["--fixture", "realistic"]) == 0
+        assert spd.main(["--fixture", "spy_missing_short_history", "--json"]) == 0
     capsys.readouterr()
     after = _tree_state(*roots)
     assert after == before, {
         "created": sorted(set(after) - set(before)),
         "modified": sorted(k for k in before if k in after and after[k] != before[k]),
     }
+    watched = [r.resolve() for r in roots + shared_roots]
+    hits = sorted({p for p in opens
+                   if any(Path(p).resolve().is_relative_to(r) for r in watched)})
+    assert not hits, {"opened_for_writing": hits}
     assert not fresh_db.exists()
+
+
+def test_write_open_recorder_sees_a_write_under_a_watched_root(tmp_path):
+    """The recorder the test above relies on really sees a write (and not a read)."""
+    target = tmp_path / "probe.txt"
+    target.write_text("x")
+    with _recording_write_opens() as opens:
+        target.read_text()
+        assert str(target) not in opens
+        with open(target, "a") as fh:
+            fh.write("y")
+    assert str(target) in opens
 
 
 def test_read_only_mode_overrides_and_restores_everything():
