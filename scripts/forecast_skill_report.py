@@ -102,49 +102,22 @@ def build_report(
 
     ``window_days`` defaults to ``settings.FORECAST_SKILL_WINDOW_DAYS`` -- the
     same window the live skill-weighted blend uses.
-    """
-    from forecasting.forecast_tracker import ForecastTracker
-    from settings import settings
 
-    window = int(window_days) if window_days is not None else int(settings.FORECAST_SKILL_WINDOW_DAYS)
-    tracker = ForecastTracker(db_path=db_path, readonly=True)
-    results = []
-    for h in horizons:
-        res = tracker.skill_vs_naive(int(h), window, min_price=min_price)
-        res["matched"] = tracker.matched_skill_vs_naive(
-            int(h), window, models=models, min_price=min_price,
-        )
-        if honest:
-            res.update(_honest_for_horizon(tracker, int(h), window, res["matched"], min_price))
-        results.append(res)
-    return {
-        "window_days": window,
-        "min_price": float(min_price),
-        "db_path": tracker._db_path,  # noqa: SLF001 -- report which ledger was read
-        "horizons": results,
-    }
+    The builder lives in ``forecasting.forecast_skill_report.build_report``
+    (moved 2026-11-26, behavior unchanged); this wrapper keeps the CLI's API.
+    """
+    from forecasting.forecast_skill_report import build_report as _build_report
+
+    return _build_report(horizons, window_days=window_days, min_price=min_price,
+                         db_path=db_path, models=models, honest=honest)
 
 
 def _honest_for_horizon(tracker: Any, h: int, window: int, matched: Dict[str, Any],
                         min_price: float) -> Dict[str, Any]:
-    """``{"dedup", "honest"}`` for one horizon. Never raises (CONSTRAINT #6)."""
-    from forecasting.forecast_skill_honest_n import honest_n_report
+    """``{"dedup", "honest"}`` for one horizon (``forecasting.forecast_skill_report``)."""
+    from forecasting.forecast_skill_report import honest_for_horizon
 
-    loaded = tracker.completed_rows_frame(h, window)
-    out: Dict[str, Any] = {
-        "dedup": {"rows_read": loaded["raw_rows"], "rows_after_collapse": loaded["collapsed_rows"]},
-    }
-    try:
-        out["honest"] = honest_n_report(
-            loaded["frame"], h,
-            matched_models=matched.get("models_compared") or None,
-            min_price=min_price,
-        )
-    except Exception as exc:  # a report section never kills the report
-        out["honest"] = {"reason": f"error: {type(exc).__name__}", "own": {}, "matched": {}}
-    if loaded.get("reason") and not out["honest"].get("reason"):
-        out["honest"]["reason"] = loaded["reason"]
-    return out
+    return honest_for_horizon(tracker, h, window, matched, min_price)
 
 
 def build_gate_report(
@@ -368,14 +341,10 @@ def _honest_lines(res: Dict[str, Any], show_thinned_table: bool = False) -> List
 
 
 def _json_safe(obj: Any) -> Any:
-    """NaN/inf -> None so ``--json`` emits strict JSON."""
-    if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
-    if isinstance(obj, dict):
-        return {k: _json_safe(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_json_safe(v) for v in obj]
-    return obj
+    """NaN/inf -> None so ``--json`` emits strict JSON (``forecasting.forecast_skill_report.json_safe``)."""
+    from forecasting.forecast_skill_report import json_safe
+
+    return json_safe(obj)
 
 
 def render_text(report: Dict[str, Any], show_thinned_table: bool = False) -> str:

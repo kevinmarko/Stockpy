@@ -3033,6 +3033,55 @@ def get_risk_var_es(
         }
 
 
+# ── BE-4: diagnostics bench ──
+@app.get("/diagnostics", dependencies=[Depends(require_read_token)])
+def get_diagnostics_index() -> Dict[str, Any]:
+    """The Diagnostics bench's static registry: ``{"items": [{id, group, title,
+    question, source}]}`` (``shared/research_diagnostics.py``). Read-only,
+    fail-open tier. Never 500s: an import failure returns ``items: []`` with a
+    ``reason``."""
+    try:
+        from shared import research_diagnostics
+
+        return research_diagnostics.list_diagnostics()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("GET /diagnostics failed: %s", exc)
+        return {"items": [], "reason": f"Diagnostics unavailable ({type(exc).__name__}: {exc})"}
+
+
+@app.get("/diagnostics/{diag_id}", dependencies=[Depends(require_read_token)])
+def get_diagnostic_card(diag_id: str) -> Dict[str, Any]:
+    """One diagnostic card in the uniform envelope (``id, group, title,
+    question, source, available, reason, cached, computed_at, sample,
+    headline, how_to_produce, detail``) -- ``shared.research_diagnostics``.
+    Computed cards run on read-only stores and are cached 300 s when
+    available; artifact cards read ``OUTPUT_DIR/diagnostics/*.json`` and say
+    how to produce a missing one. Unknown id -> 404 ``{"detail": "unknown
+    diagnostic"}``. Never 500s (CONSTRAINT #6)."""
+    try:
+        from shared import research_diagnostics as rd
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("GET /diagnostics/%s: import failed: %s", diag_id, exc)
+        return {
+            "id": diag_id, "group": None, "title": None, "question": None, "source": None,
+            "available": False, "reason": f"Diagnostics unavailable ({type(exc).__name__}: {exc})",
+            "cached": False, "computed_at": None,
+            "sample": {"n": None, "n_effective": None, "note": None},
+            "headline": [], "how_to_produce": None, "detail": None,
+        }
+    if not rd.is_known(diag_id):
+        raise HTTPException(status_code=404, detail="unknown diagnostic")
+    try:
+        card = rd.get_diagnostic(diag_id)
+    except Exception as exc:  # noqa: BLE001 -- get_diagnostic never raises; belt and braces
+        logger.warning("GET /diagnostics/%s failed: %s", diag_id, exc)
+        card = None
+        reason = f"Diagnostic failed ({type(exc).__name__}: {exc})"
+    else:
+        reason = "Diagnostic returned no payload."
+    return card if card is not None else rd.unavailable_envelope(diag_id, reason)
+
+
 _PIT_SYMBOL_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
 _PIT_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 

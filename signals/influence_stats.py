@@ -173,3 +173,43 @@ def influence_table(panel: pd.DataFrame, weights: Mapping[str, float]) -> List[D
             "note": note,
         })
     return rows
+
+
+# ---------------------------------------------------------------------------
+# Report builder (moved from scripts/signal_influence_report.py, 2026-11-26, so
+# the Pilots API's diagnostics bench can call it without importing a script).
+# Behavior unchanged; the script's build_report delegates here.
+# ---------------------------------------------------------------------------
+WEIGHTS_SOURCE = "settings.SIGNAL_WEIGHTS (flat; regime/dynamic weights are not recorded in the panel)"
+COMPOSITE_NOTE = "sum(weight*raw), missing module = 0; no 50-base/clamp/gates/coverage floor"
+
+
+def clean_nonfinite(obj: Any) -> Any:
+    """NaN/inf -> None, recursively, so the report is strict JSON."""
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return None
+    if isinstance(obj, dict):
+        return {k: clean_nonfinite(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [clean_nonfinite(v) for v in obj]
+    return obj
+
+
+def build_report(panel: pd.DataFrame, weights: Mapping[str, float], *, by_session: bool = False,
+                 weights_source: str = WEIGHTS_SOURCE) -> Dict[str, Any]:
+    """``{weights_source, composite, n_rows, sessions, modules[, by_session]}`` for a
+    raw-score panel (see the module docstring). Non-finite values are ``None``."""
+    report: Dict[str, Any] = {
+        "weights_source": weights_source,
+        "composite": COMPOSITE_NOTE,
+        "n_rows": int(len(panel)),
+        "sessions": [],
+        "modules": influence_table(panel, weights),
+    }
+    if len(panel):
+        days = panel["trading_date"].astype(str).str[:10]
+        report["sessions"] = sorted(set(days))
+        if by_session:
+            report["by_session"] = {d: influence_table(panel[days == d], weights)
+                                    for d in report["sessions"]}
+    return clean_nonfinite(report)

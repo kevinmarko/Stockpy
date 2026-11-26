@@ -133,3 +133,18 @@ def test_main_reads_db_read_only(tmp_path, capsys):
     assert sir.main(["--db", str(db), "--json", "--since", "2026-10-02"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["sessions"] == ["2026-10-02"]
+
+
+def test_build_report_lives_in_the_library_and_the_script_delegates():
+    """Moved 2026-11-26: signals.influence_stats.build_report is the builder (the
+    Diagnostics bench calls it); the script's build_report returns the same dict."""
+    from signals.influence_stats import WEIGHTS_SOURCE, build_report, clean_nonfinite
+
+    p = _panel()
+    lib = build_report(p, W, by_session=True)
+    assert lib == sir.build_report(p, W, by_session=True)
+    assert lib["weights_source"] == WEIGHTS_SOURCE
+    json.dumps(lib, allow_nan=False)  # NaN already None
+    assert clean_nonfinite({"a": [float("nan"), 1.0], "b": float("inf")}) == {"a": [None, 1.0], "b": None}
+    one = build_report(_panel(n_sessions=1, n_sym=1), W)
+    assert all(r["var_share"] is None for r in one["modules"])

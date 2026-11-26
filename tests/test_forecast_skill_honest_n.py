@@ -438,3 +438,25 @@ class TestEndToEnd:
         honest = report["horizons"][0]["honest"]
         assert honest["own"] == {} and honest["reason"]
         assert "nothing to score" in fsr.render_text(report)
+
+    def test_library_builder_takes_an_injected_tracker(self, tmp_path):
+        """Moved 2026-11-26: forecasting.forecast_skill_report.build_report is the
+        builder (the Diagnostics bench injects a tracker); the script delegates."""
+        from forecasting import forecast_skill_report as lib
+        from scripts import forecast_skill_report as fsr
+
+        db = str(tmp_path / "lib.db")
+        ForecastTracker(db_path=db)
+        base = datetime.now(timezone.utc) - timedelta(days=60)
+        for k in range(12):
+            ts = (base + timedelta(days=k)).isoformat()
+            _insert(db, "AAPL", MODEL_ARIMA, 10, ts, 101.0, 102.0)
+            _insert(db, "AAPL", MODEL_NAIVE, 10, ts, 100.0, 102.0)
+        tracker = ForecastTracker(db_path=db, readonly=True)
+        injected = lib.build_report([10], window_days=365, tracker=tracker)
+        via_script = fsr.build_report([10], window_days=365, db_path=db)
+        assert json.dumps(lib.json_safe(injected), sort_keys=True, default=str) == \
+            json.dumps(lib.json_safe(via_script), sort_keys=True, default=str)
+        assert injected["horizons"][0]["honest"]["matched"][MODEL_ARIMA]["n_dates"] == 12
+        assert lib.json_safe({"x": (float("nan"), 2.0)}) == {"x": [None, 2.0]}
+        assert fsr._json_safe([float("inf")]) == [None]
