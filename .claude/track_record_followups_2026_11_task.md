@@ -4,5 +4,5 @@
 - [x] Fix item 2 in both counts + e2e regression test (fails before: 6 vs 5, each half pinned)
 - [x] Known-issue write-up + README row, CLAUDE.md/AGENTS.md bullet, findings follow-up
 - [x] Targeted tests (747 passed)
-- [ ] `local_ci.py --profile quick`
+- [x] `local_ci.py --profile quick` (all selected steps passed; ML steps skipped, no watched path changed)
 - [ ] Draft PR; message the coordinating session
