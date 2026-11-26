@@ -782,3 +782,48 @@ class TestSnapshotVisibility:
         mo._write_state_snapshot({}, df, ["AAPL"])
         snap = _json.loads((tmp_path / "state_snapshot.json").read_text(encoding="utf-8"))
         assert snap["paper_corporate_actions"] is None
+
+
+# ---------------------------------------------------------------------------
+# Partial fills (#1461) in the split / dividend replays (batch review 3)
+# ---------------------------------------------------------------------------
+class TestReplaysCountPartialFills:
+    """#1461 stores capped fills as ``partially_filled``. The split rebuild and
+    the dividend walk-back must count them like FILLED orders, or a late split
+    books phantom shares and a late dividend pays on the wrong quantity."""
+
+    def test_late_split_rebased_through_a_partial_add(self, monkeypatch):
+        store = _store()
+        _open(store, qty=100.0, price=100.0)
+        assert store.apply_fill("late-partial", "X", "buy", 40.0, 25.0, 0.0,
+                                status="partially_filled", strategy_id="main_pipeline")
+        res = store.apply_split("X", EX, 4, 1)
+        assert res["skipped"] == []
+        qty, avg = _pos(store)
+        # 400 split shares + 40 bought after the ex-date at $25; cost 10,000 + 1,000.
+        assert qty == pytest.approx(440.0)
+        assert avg == pytest.approx(11_000.0 / 440.0)
+        assert _equity_at(store, monkeypatch, 25.0) == pytest.approx(100_000.0)  # no phantom gain
+
+    def test_dividend_walks_back_a_partial_sell(self):
+        store = _store()
+        _open(store, qty=100.0, price=100.0)
+        assert store.apply_fill("trim-partial", "X", "sell", 40.0, 99.0, 0.0,
+                                status="partially_filled", strategy_id="main_pipeline")
+        with session_scope(store.Session) as s:
+            s.query(PaperOrder).filter_by(client_order_id="trim-partial").update(
+                {"timestamp": datetime(2026, 3, 3, 15)})
+        r = store.accrue_dividend("X", EX, 1.0, "2026-03-20")
+        assert r["accrued"][0]["eligible_qty"] == pytest.approx(100.0)
+        assert r["accrued"][0]["amount"] == pytest.approx(100.0)
+
+    def test_dividend_walks_back_a_partial_buy(self):
+        store = _store()
+        _open(store, qty=100.0, price=100.0)
+        assert store.apply_fill("add-partial", "X", "buy", 30.0, 99.0, 0.0,
+                                status="partially_filled", strategy_id="main_pipeline")
+        with session_scope(store.Session) as s:
+            s.query(PaperOrder).filter_by(client_order_id="add-partial").update(
+                {"timestamp": datetime(2026, 3, 3, 15)})
+        r = store.accrue_dividend("X", EX, 1.0, "2026-03-20")
+        assert r["accrued"][0]["eligible_qty"] == pytest.approx(100.0)

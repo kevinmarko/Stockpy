@@ -96,3 +96,21 @@ No paper order rests across sessions, so none needs a split adjustment: the stor
 FILLED or REJECTED `paper_orders` rows (every `_insert_order` call), `FMPPaperBroker` fills or
 rejects each order at submission (`cancel_order` returns False: nothing rests), and `ACCEPTED`
 exists only as an in-memory result for dry-run and duplicate submissions, never stored.
+
+## Follow-up 2026-11-25: partial fills in the split / dividend replays
+
+Batch review 3 found that `_filled_after` and `_rebase_split_through_fills` in
+`data/paper_account_store.py` counted only `filled` orders. #1461 (volume-aware
+fills) stores capped fills as `partially_filled`, so:
+
+- **Late split:** 100 sh @ $100 before the ex-date, a *partial* +40 @ $25 after
+  it, then the 4:1 split → the ledger showed 560 sh @ $19.64 instead of
+  440 @ $25.00, a phantom +$3,000 at a $25 mark.
+- **Late dividend:** a partial sell or buy after the ex-date changed the
+  eligible quantity (60 instead of 100 for a partial sell of 40).
+
+Fix: both queries use `_TERMINAL_FILL_STATUSES` (filled + partially_filled),
+like `filled_qty_between`. Pinned by
+`tests/test_paper_corporate_actions.py::TestReplaysCountPartialFills` (3 tests
+that fail on the old code). No ledger row was affected before the fix: no late
+split or catch-up dividend had been booked against a partial fill.
