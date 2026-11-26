@@ -216,6 +216,9 @@ def _no_disabled(monkeypatch):
 
 
 def test_p6_aggregate_treats_raising_gate_as_left_out(_no_disabled, caplog):
+    from signals import aggregator as agg_mod
+
+    agg_mod.reset_gate_failure_log()
     row = _frame().iloc[0]
     with caplog.at_level(logging.WARNING, logger="signals.aggregator"):
         broken = _agg(_BrokenGate()).aggregate(row, _ctx())  # raised RuntimeError before
@@ -242,6 +245,45 @@ def test_p6_both_paths_agree_on_raising_gate(_no_disabled):
     vec = agg.aggregate_vectorized(_frame(), _ctx())
     for t, row in _frame().iterrows():
         assert agg.aggregate(row, _ctx())[0] == vec[t][0]
+
+
+# ---------------------------------------------------------------------------
+# Batch 2 review: a raising gate logs ONE WARNING per module per cycle
+# ---------------------------------------------------------------------------
+def _gate_warnings(caplog):
+    return [r for r in caplog.records
+            if r.levelno == logging.WARNING and "sweep_broken_gate.is_active_in_regime" in r.getMessage()]
+
+
+def test_raising_gate_warns_once_per_cycle_on_the_per_ticker_path(_no_disabled, caplog):
+    from signals import aggregator as agg_mod
+
+    agg_mod.reset_gate_failure_log()
+    macro = MacroEconomicDTO(yield_curve_10y_2y=0.5, high_yield_oas=3.5, inflation_rate=2.0)
+    ctx = SignalContext(bar=None, fundamentals=None, macro=macro)
+    with caplog.at_level(logging.DEBUG, logger="signals.aggregator"):
+        # The per-ticker fallback builds a NEW aggregator per ticker.
+        results = [_agg(_BrokenGate()).aggregate(row, ctx) for _, row in _frame().iterrows()]
+    assert len(_gate_warnings(caplog)) == 1
+    # Fail-closed behavior and the per-ticker warning line are unchanged.
+    for res in results:
+        assert any("sweep_broken_gate" in w and "regime" in w.lower() for w in res[2])
+    assert sum("sweep_broken_gate.is_active_in_regime" in r.getMessage()
+               for r in caplog.records if r.levelno == logging.DEBUG) == 1
+
+
+def test_raising_gate_warns_again_next_cycle(_no_disabled, caplog):
+    from signals import aggregator as agg_mod
+
+    agg_mod.reset_gate_failure_log()
+    row = _frame().iloc[0]
+    with caplog.at_level(logging.WARNING, logger="signals.aggregator"):
+        for _cycle in range(2):  # each cycle has its own macro DTO
+            ctx = SignalContext(bar=None, fundamentals=None,
+                                macro=MacroEconomicDTO(yield_curve_10y_2y=0.5, high_yield_oas=3.5, inflation_rate=2.0))
+            _agg(_BrokenGate()).aggregate(row, ctx)
+            _agg(_BrokenGate()).aggregate_vectorized(_frame(), ctx)
+    assert len(_gate_warnings(caplog)) == 2
 
 
 # ---------------------------------------------------------------------------

@@ -5,6 +5,13 @@ from datetime import datetime, timedelta
 import pandas as pd
 import pytest
 
+# Imported here, before any test patches ASVICalculator: data.trends_view reads
+# compute_asvi's real signature (its lookback_weeks default) ONCE, at import time.
+# _apply_google_trends_asvi imports it lazily, so without this the first import
+# could happen while a test's fake ASVICalculator is patched in, raise KeyError
+# 'lookback_weeks' (swallowed as non-fatal: all NaN), and pass or fail depending
+# on which test ran first in the worker.
+import data.trends_view  # noqa: F401
 from pipeline.production_steps import _apply_google_trends_asvi
 from settings import settings
 
@@ -62,8 +69,9 @@ def test_normal_success_writes_values(monkeypatch):
             return []
             
     class MockASVICalculator:
+        # Same signature as the real ASVICalculator.compute_asvi.
         @staticmethod
-        def compute_asvi(svi_series):
+        def compute_asvi(svi_series, lookback_weeks: int = 12, epsilon: float = 0.1):
             if len(svi_series) == 2:
                 return pd.Series([0.5, 1.5], index=svi_series.index)
             return pd.Series()

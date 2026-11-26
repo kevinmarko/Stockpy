@@ -506,3 +506,111 @@ class TestRejectReasonSuffix:
                       _intent("crac_nosfx", "CRAC", OrderSide.SELL, 10.0),
                       _fmp("CRAC", 5.10, CRAC_FMP_AGE))
         assert "quote book" not in res.error_message
+
+
+class TestExitSpreadCap:
+    """Batch 2 review: an EXIT priced off the quote book may cross the wider
+    exit spread (PAPER_EXT_EXIT_MAX_SPREAD_BPS, 300) that #1466 gave exits in
+    the extended sessions; an ENTRY keeps the strict cap
+    (PAPER_EXT_MAX_SPREAD_BPS, 75). The real case: held CRAC, FMP quote 4 h
+    old, book 5.00 / 5.075 (149 bps) -> was REJECTED "ext_spread_too_wide"."""
+
+    @staticmethod
+    def _book(bid, ask, *, printed=None, now=NOW):
+        from execution.extended_quotes import ExtendedQuoteBook
+
+        printed = printed or (now - timedelta(seconds=20))
+        payload = [{"symbol": "CRAC", "bidPrice": bid, "askPrice": ask, "bidSize": 300,
+                    "askSize": 200, "timestamp": printed.timestamp() * 1000}]
+        return ExtendedQuoteBook(max_age_seconds=300, max_spread_bps=75, max_exit_spread_bps=300,
+                                 fetch=lambda s: payload, clock=lambda: now)
+
+    def test_exit_at_149_bps_fills_at_the_bid(self):
+        broker = _broker(self._book(5.00, 5.075), symbol="CRAC", held=10.0)
+        res = _submit(broker, _intent("crac_wide_exit", "CRAC", OrderSide.SELL, 10.0),
+                      _fmp("CRAC", 5.10, CRAC_FMP_AGE))
+        assert res.status == OrderStatus.FILLED, res.error_message
+        assert res.filled_avg_price == pytest.approx(5.00)
+        assert res.quote_context["price_source"] == BID_ASK_FALLBACK_SOURCE
+        assert res.quote_context["exit_spread_cap"] is True
+        assert res.quote_context["spread_bps"] == pytest.approx(148.88, abs=0.05)
+        assert _qty(broker, "CRAC") == pytest.approx(0.0)
+
+    def test_exit_inside_the_entry_cap_is_not_tagged(self):
+        broker = _broker(self._book(5.00, 5.02), symbol="CRAC", held=10.0)
+        res = _submit(broker, _intent("crac_tight_exit", "CRAC", OrderSide.SELL, 10.0),
+                      _fmp("CRAC", 5.10, CRAC_FMP_AGE))
+        assert res.status == OrderStatus.FILLED
+        assert "exit_spread_cap" not in res.quote_context
+
+    def test_exit_above_the_exit_cap_rejects(self):
+        broker = _broker(self._book(5.00, 5.20), symbol="CRAC", held=10.0)  # ~392 bps
+        res = _submit(broker, _intent("crac_too_wide", "CRAC", OrderSide.SELL, 10.0),
+                      _fmp("CRAC", 5.10, CRAC_FMP_AGE))
+        assert res.status == OrderStatus.REJECTED
+        assert res.error_message.endswith("; quote book: ext_spread_too_wide")
+        assert _qty(broker, "CRAC") == pytest.approx(10.0)
+
+    def test_entry_at_149_bps_still_rejects(self):
+        broker = _broker(self._book(5.00, 5.075))
+        res = _submit(broker, _intent("crac_wide_entry", "CRAC", OrderSide.BUY, 10.0),
+                      _fmp("CRAC", 5.07, CRAC_FMP_AGE))
+        assert res.status == OrderStatus.REJECTED
+        assert res.error_message.endswith("; quote book: ext_spread_too_wide")
+
+    def test_an_add_to_a_held_long_is_an_entry(self):
+        broker = _broker(self._book(5.00, 5.075), symbol="CRAC", held=10.0)
+        res = _submit(broker, _intent("crac_wide_add", "CRAC", OrderSide.BUY, 5.0),
+                      _fmp("CRAC", 5.07, CRAC_FMP_AGE))
+        assert res.status == OrderStatus.REJECTED
+        assert res.error_message.endswith("; quote book: ext_spread_too_wide")
+
+    def test_the_0930_floor_still_applies_to_a_wide_exit(self):
+        """A pre-open print at an exit-usable spread is still stale."""
+        now = datetime(2026, 11, 24, 14, 32, tzinfo=timezone.utc)  # 09:32 ET
+        printed = datetime(2026, 11, 24, 14, 25, tzinfo=timezone.utc)  # 09:25 ET
+        book = self._book(5.00, 5.075, printed=printed, now=now)
+        broker = _broker(book, symbol="CRAC", held=10.0)
+        with patch("execution.fmp_paper_broker._wall_clock_utc", lambda: now):
+            res = _submit(broker, _intent("crac_wide_preopen", "CRAC", OrderSide.SELL, 10.0),
+                          _fmp("CRAC", 5.10, CRAC_FMP_AGE))
+        assert res.status == OrderStatus.REJECTED
+        assert res.error_message.endswith("; quote book: ext_stale_quote")
+
+
+class TestHungBookFetchWaitsOnce:
+    """Batch 2 review: a hung /aftermarket-quote costs ONE fill wait per
+    symbol per cycle, not one per order (main loop, then each sleeve)."""
+
+    def test_second_order_does_not_wait_again(self, monkeypatch):
+        import threading
+
+        from execution import extended_quotes as eq
+        from execution.extended_quotes import ExtendedQuoteBook
+
+        monkeypatch.setattr(eq, "FILL_QUOTE_WAIT_SECONDS", 0.2)
+        release = threading.Event()
+        calls = []
+
+        def _hang(sym):
+            calls.append(sym)
+            release.wait(5.0)
+            return []
+
+        book = ExtendedQuoteBook(max_age_seconds=300, max_spread_bps=75, fetch=_hang,
+                                 clock=lambda: NOW)
+        try:
+            b1 = _broker(book, symbol="CRAC", held=10.0)
+            b2 = _broker(book, symbol="CRAC", held=10.0, strategy_id="main_pipeline")
+            t0 = time.monotonic()
+            r1 = _submit(b1, _intent("hang1", "CRAC", OrderSide.SELL, 10.0), _fmp("CRAC", 5.1, CRAC_FMP_AGE))
+            t1 = time.monotonic()
+            r2 = _submit(b2, _intent("hang2", "CRAC", OrderSide.SELL, 10.0), _fmp("CRAC", 5.1, CRAC_FMP_AGE))
+            t2 = time.monotonic()
+        finally:
+            release.set()
+        assert r1.error_message.endswith("; quote book: ext_get_timeout")
+        assert r2.error_message.endswith("; quote book: ext_get_timeout")
+        assert t1 - t0 >= 0.2
+        assert t2 - t1 < 0.2, "the second order waited on the same hung fetch again"
+        assert calls == ["CRAC"]
