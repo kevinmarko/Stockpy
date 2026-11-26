@@ -23,7 +23,7 @@ describe("CorporateActionsPanel", () => {
     const tables = within(panel).getAllByRole("table");
     expect(tables).toHaveLength(2);
     expect(tables[0]).toHaveAttribute("data-testid", "ca-attention");
-    expect(within(tables[0]).getByText(/Needs attention/).tagName).toBe("CAPTION");
+    expect(within(tables[0]).getByText(/Needs review/).tagName).toBe("CAPTION");
     expect(within(tables[1]).getByText("Recorded corporate actions").tagName).toBe("CAPTION");
     for (const th of within(tables[1]).getAllByRole("columnheader")) expect(th).toHaveAttribute("scope", "col");
     expect(within(tables[0]).getByText("XYZ")).toHaveAttribute("scope", "row");
@@ -78,5 +78,33 @@ describe("CorporateActionsPanel", () => {
     render(<CorporateActionsPanel />);
     expect(await screen.findByText(/HTTP 500/)).toBeInTheDocument();
     expect(screen.queryByTestId("ca-panel")).not.toBeInTheDocument();
+  });
+});
+
+describe("CorporateActionsPanel: needs-review caption and detail_json shape", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("calls the list 'Needs review' (it includes applied rows flagged for review) and keeps status + reason columns", async () => {
+    renderPanel(MOCK_CORPORATE_ACTIONS);
+    const table = await screen.findByTestId("ca-attention");
+    expect(within(table).getByText(/Needs review/)).toHaveTextContent("applied ones flagged for review");
+    expect(within(table).getByText(/Needs review/).textContent).not.toMatch(/Needs attention/);
+    const heads = within(table).getAllByRole("columnheader").map((h) => h.textContent);
+    expect(heads).toContain("Status");
+    expect(heads).toContain("Reason");
+  });
+
+  it("an action whose detail_json is a string (or an object) renders", async () => {
+    if (!MOCK_CORPORATE_ACTIONS.available) throw new Error("fixture must be available");
+    const base = MOCK_CORPORATE_ACTIONS.actions[0];
+    renderPanel({
+      ...MOCK_CORPORATE_ACTIONS,
+      actions: [
+        { ...base, symbol: "STR", detail_json: '{"raw": "string-encoded"}' },
+        { ...base, symbol: "OBJ", detail_json: { note: "object" } },
+      ],
+    });
+    expect(await screen.findByTestId(`ca-row-STR-${base.ex_date}-${base.action_type}`)).toBeInTheDocument();
+    expect(screen.getByTestId(`ca-row-OBJ-${base.ex_date}-${base.action_type}`)).toBeInTheDocument();
   });
 });

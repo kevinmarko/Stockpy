@@ -153,3 +153,49 @@ describe("ChangeFeedWidget", () => {
     expect(screen.queryByTestId("change-feed-widget")).not.toBeInTheDocument();
   });
 });
+
+describe("ChangeFeedWidget: truncation, label and null since", () => {
+  beforeEach(() => localStorage.clear());
+  afterEach(() => {
+    vi.restoreAllMocks();
+    localStorage.clear();
+  });
+
+  it("says how many older info events were cut, and labels the new count as 'of the latest events'", async () => {
+    renderFeed({ ...feed([ev({ ts: ago(3600) })]), truncated_info: 7 });
+    expect(await screen.findByTestId("change-feed-truncated")).toHaveTextContent("7 older info events not shown");
+    expect(screen.getByTestId("change-feed-new-count")).toHaveTextContent("1 new (of the latest events)");
+  });
+
+  it("shows no truncation line when nothing was cut (or the field is absent)", async () => {
+    const { unmount } = renderFeed({ ...feed([ev({})]), truncated_info: 0 });
+    await screen.findByTestId("change-feed-widget");
+    expect(screen.queryByTestId("change-feed-truncated")).not.toBeInTheDocument();
+    unmount();
+    renderFeed(feed([ev({})]));
+    await screen.findByTestId("change-feed-widget");
+    expect(screen.queryByTestId("change-feed-truncated")).not.toBeInTheDocument();
+  });
+
+  it("a standing attention row WITH a ts is shown as standing and never counted as new", async () => {
+    localStorage.setItem(LAST_SEEN_KEY, ago(2 * 3600));
+    renderFeed(
+      feed([
+        ev({ ts: ago(1800), standing: true, severity: "attention", kind: "stuck_exit", title: "stuck since yesterday" }),
+      ])
+    );
+    await screen.findByTestId("change-feed-widget");
+    expect(screen.getByTestId("change-feed-new-count")).toHaveTextContent("0 new");
+    const row = screen.getByTestId("change-feed-row");
+    expect(row).toHaveAttribute("data-standing", "true");
+    expect(row).toHaveTextContent("standing");
+    expect(screen.queryByTestId("change-feed-new-badge")).not.toBeInTheDocument();
+  });
+
+  it("the route fallback (since: null) renders without crashing", async () => {
+    renderFeed(mockTodayChangesFallback());
+    expect(mockTodayChangesFallback().since).toBeNull();
+    expect(await screen.findByTestId("change-feed-widget")).toBeInTheDocument();
+    expect(screen.getByTestId("change-feed-attention-count")).toHaveTextContent("—");
+  });
+});

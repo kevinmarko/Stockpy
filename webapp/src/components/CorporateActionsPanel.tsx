@@ -100,7 +100,7 @@ export function CorporateActionsPanel() {
         <div role="region" tabIndex={0} aria-labelledby={attId} style={{ overflow: "auto" }}>
           <table style={{ width: "100%", borderCollapse: "collapse" }} data-testid="ca-attention">
             <caption id={attId} style={{ textAlign: "left", fontWeight: 600, fontSize: 16, padding: "0 0 8px" }}>
-              Needs attention: actions left unapplied
+              Needs review <span style={{ fontWeight: 400, fontSize: 13, color: theme.textSecondary }}>(unapplied actions, and applied ones flagged for review)</span>
             </caption>
             <thead>
               <tr>

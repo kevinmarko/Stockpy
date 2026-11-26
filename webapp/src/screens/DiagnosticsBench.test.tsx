@@ -8,7 +8,7 @@ import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DiagnosticsBench } from "./DiagnosticsBench";
 import { api } from "../api/client";
-import { MOCK_DIAGNOSTICS, MOCK_DIAGNOSTICS_INDEX } from "../api/mock";
+import { MOCK_DIAGNOSTICS, MOCK_DIAGNOSTICS_INDEX, MOCK_DIAGNOSTICS_INDEX_FAILED } from "../api/mock";
 import { ApiError } from "../api/types";
 
 function renderScreen() {
@@ -177,5 +177,32 @@ describe("Diagnostics bench", () => {
     renderScreen();
     fireEvent.click(await screen.findByTestId("diag-record_integrity-copy"));
     expect(writeText).toHaveBeenCalledWith(expect.stringContaining("audit_synthetic_data_leftovers.py"));
+  });
+});
+
+describe("Diagnostics bench: index failure", () => {
+  it("shows the index's own reason instead of claiming nothing is registered", async () => {
+    vi.spyOn(api, "getDiagnosticsIndex").mockResolvedValue(MOCK_DIAGNOSTICS_INDEX_FAILED);
+    renderScreen();
+    const empty = await screen.findByTestId("diagnostics-empty");
+    expect(empty).toHaveTextContent("The diagnostics index could not be built");
+    expect(empty).toHaveTextContent("shared.research_diagnostics");
+    expect(empty).not.toHaveTextContent("No diagnostics are registered");
+  });
+
+  it("an empty index with no reason keeps the plain empty message", async () => {
+    vi.spyOn(api, "getDiagnosticsIndex").mockResolvedValue({ items: [], reason: null });
+    renderScreen();
+    expect(await screen.findByTestId("diagnostics-empty")).toHaveTextContent("No diagnostics are registered.");
+  });
+
+  it("the mock index lists all nine backend ids, including forecast_honest_n", () => {
+    expect(MOCK_DIAGNOSTICS_INDEX.items.map((i) => i.id).sort()).toEqual(
+      [
+        "fill_realism", "forecast_honest_n", "ic_coverage", "independent_bets", "paper_cost_calibration",
+        "record_integrity", "signal_influence", "sleeve_ic", "v3x_tail_attribution",
+      ]
+    );
+    for (const it of MOCK_DIAGNOSTICS_INDEX.items) expect(MOCK_DIAGNOSTICS[it.id]).toBeDefined();
   });
 });

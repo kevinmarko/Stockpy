@@ -10,8 +10,7 @@
 import { MOCK_MODE } from "./mockMode";
 import { ApiError, ForecastBackfillConflictError, JobConflictError, JobsListResponse } from "./types";
 import { readCacheEntry, writeCacheEntryThrottled } from "./offlineCache";
-import type { DiagnosticCard, DiagnosticsIndex, ExperimentDetail, ExperimentsSnapshot } from "./types"; // FE-2
-import type { EntryDecisionsResponse, RuleStudiesResponse, RuleStudyDetailResponse, RuleStudyPromotionsResponse, RuleStudyRollbackResult, ForwardTestSnapshot, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
+import type { DiagnosticCard, DiagnosticsIndex, ExperimentDetail, ExperimentsSnapshot, LastCycle, CorporateActionsResponse, TodayChanges, EntryDecisionsResponse, RuleStudiesResponse, RuleStudyDetailResponse, RuleStudyPromotionsResponse, RuleStudyRollbackResult, ForwardTestSnapshot, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
   ExplainTickerResponse,
   RetrospectiveTradeRecord,
   BatchRetrospectiveInsightsResponse,
@@ -154,8 +153,6 @@ import type { EntryDecisionsResponse, RuleStudiesResponse, RuleStudyDetailRespon
   DigestPayload,
 } from "./types";
 
-// FE-1: Today cycle story types (see the block headed "FE-1" in liveApi).
-import type { LastCycle, CorporateActionsResponse, TodayChanges } from "./types";
 import { getEffectiveToken } from "../auth/apiToken";
 import { config } from "../config/env";
 

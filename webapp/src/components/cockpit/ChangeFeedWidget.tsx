@@ -101,7 +101,7 @@ export function ChangeFeedWidget() {
     <div data-testid="change-feed-widget">
       <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--s-2)", alignItems: "center", marginBottom: "var(--s-2)" }}>
         <span data-testid="change-feed-new-count" style={{ fontWeight: 700, fontSize: "var(--t-caption)" }}>
-          {newCount} new
+          {newCount} new (of the latest events)
         </span>
         <span data-testid="change-feed-attention-count" style={{ color: theme.textMuted, fontSize: "var(--t-caption)" }}>
           {attentionText(data.needs_attention_count, data.attention_complete, failedSourceNames)}
@@ -143,6 +143,12 @@ export function ChangeFeedWidget() {
         </div>
       )}
 
+      {(data.truncated_info ?? 0) > 0 && (
+        <div data-testid="change-feed-truncated" style={{ color: theme.textMuted, fontSize: "var(--t-caption)", marginBottom: "var(--s-2)" }}>
+          {data.truncated_info} older info event{data.truncated_info === 1 ? "" : "s"} not shown.
+        </div>
+      )}
+
       {failedSources.length > 0 && (
         <div data-testid="change-feed-failed-sources" style={{ color: theme.caution, fontSize: "var(--t-caption)", marginBottom: "var(--s-2)" }}>
           Could not read: {failedSources.map(([name, s]) => `${name} (${s.reason ?? "unknown reason"})`).join("; ")}. Events from
@@ -179,7 +185,7 @@ export function ChangeFeedWidget() {
                       new
                     </span>
                   )}
-                  <span style={{ marginLeft: "auto", color: theme.textMuted }}>{e.ts == null ? "standing" : timeAgo(e.ts)}</span>
+                  <span style={{ marginLeft: "auto", color: theme.textMuted }}>{standing || e.ts == null ? "standing" : timeAgo(e.ts)}</span>
                 </div>
                 <div style={{ fontWeight: 600 }}>
                   {e.link && e.link.startsWith("/") ? <Link to={e.link}>{e.title}</Link> : e.title}
