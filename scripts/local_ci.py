@@ -295,7 +295,10 @@ def build_steps(*, python: str, coverage: bool, site_packages: str) -> list[Step
         Step("nightly", "full suite, no marker filter (network + slow)",
              (python, "-m", "pytest", "-q", "--tb=short", "-n", WORKERS_TOKEN,
               "--dist", "loadgroup", "--timeout=600", "--timeout-method=thread"),
-             10800, "nightly.yml (hits live upstreams; a red run can be upstream flake)",
+             # 4 h: the full suite on the nightly timer's 2 workers reached 99% at
+             # 3 h (2026-11-25). 22:30 start + up to 1 h precheck wait + 4 h still
+             # ends before the daemon's 04:00 ET window.
+             14400, "nightly.yml (hits live upstreams; a red run can be upstream flake)",
              ("nightly",), env=XDIST_ENV, heavy=True),
     ]
 
@@ -609,8 +612,29 @@ def describe_checkout(*, timeout: int = 30) -> str:
             f"python {sys.executable} (prefix {sys.prefix})")
 
 
-def _kill_group(proc: subprocess.Popen, grace_seconds: float = 10.0) -> None:
-    """SIGTERM the step's whole process group, then SIGKILL whatever is left."""
+#: Seconds a step gets after SIGINT to print what it has so far. pytest answers
+#: SIGINT (KeyboardInterrupt) with its "short test summary info", naming every
+#: failure up to that point; SIGTERM/SIGKILL lose it. The 2026-11-25 nightly
+#: timed out at 99% with several failures and no test names in its log.
+INTERRUPT_GRACE_SECONDS = 45.0
+
+
+def _kill_group(proc: subprocess.Popen, grace_seconds: float = 10.0,
+                interrupt_grace_seconds: Optional[float] = None) -> None:
+    """SIGINT the step's whole process group (pytest then prints its failure
+    summary), then SIGTERM, then SIGKILL whatever is left. ``interrupt_grace_seconds``
+    defaults to :data:`INTERRUPT_GRACE_SECONDS`, read at call time."""
+    if interrupt_grace_seconds is None:
+        interrupt_grace_seconds = INTERRUPT_GRACE_SECONDS
+    if interrupt_grace_seconds > 0 and proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGINT)
+        except (ProcessLookupError, PermissionError):
+            return
+        try:
+            proc.wait(timeout=interrupt_grace_seconds)
+        except subprocess.TimeoutExpired:
+            pass
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(proc.pid, sig)

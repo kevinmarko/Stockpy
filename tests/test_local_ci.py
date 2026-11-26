@@ -672,3 +672,38 @@ class TestDotenvExportsDoNotReachSteps:
         assert local_ci._entrypoint() == 0
         assert seen == {"value": None}
         assert "STOCKPY_TEST_DOTENV_ONLY_KEY" not in os.environ
+
+
+class TestTimeoutInterruptsFirst:
+    """2026-11-26: the 2026-11-25 nightly timed out at 99% and its log named no
+    failure -- SIGTERM/SIGKILL stop pytest before its short test summary. A
+    timed-out step now gets SIGINT first (pytest's KeyboardInterrupt path prints
+    the summary), then the old SIGTERM/SIGKILL."""
+
+    def test_step_gets_sigint_and_its_summary_is_written(self, tmp_path):
+        out = tmp_path / "summary.txt"
+        script = (
+            "import signal, sys, time\n"
+            "def on_int(*_):\n"
+            f"    open({str(out)!r}, 'w').write('short test summary info: FAILED x')\n"
+            "    sys.exit(2)\n"
+            "signal.signal(signal.SIGINT, on_int)\n"
+            "time.sleep(60)\n"
+        )
+        with pytest.raises(subprocess.TimeoutExpired):
+            local_ci.default_runner([sys.executable, "-c", script], 1, tmp_path)
+        assert out.read_text() == "short test summary info: FAILED x"
+
+    def test_a_step_ignoring_sigint_is_still_killed(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(local_ci, "INTERRUPT_GRACE_SECONDS", 0.5)
+        script = "import signal, time\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\ntime.sleep(60)\n"
+        start = time.monotonic()
+        with pytest.raises(subprocess.TimeoutExpired):
+            local_ci.default_runner([sys.executable, "-c", script], 1, tmp_path)
+        assert time.monotonic() - start < 20
+
+    def test_nightly_budget_fits_before_the_daemon_window(self):
+        by = {s.id: s for s in _steps()}
+        # 22:30 start + up to 1 h precheck wait + the budget must end by 04:00.
+        assert by["nightly"].timeout == 14400
+        assert 22.5 + 1 + by["nightly"].timeout / 3600 <= 24 + 4

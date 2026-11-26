@@ -1653,7 +1653,7 @@ no marker filter (network and slow tests included), the local replacement for th
 `nightly.yml`. There is no GitHub Actions in this repo, so this timer is the only scheduled CI. It
 tests the checkout it is installed from exactly as it is (no fetch, pull or checkout), so install it
 from the checkout that tracks `main`. 22:30 is after the close and after the daemon's 04:00–20:00 ET
-window, and the run (3 h timeout at most) ends before the Sunday 02:00 `weekly-edgar` job.
+window. The run has a 4 h budget (raised from 3 h on 2026-11-26: on the timer's 2 workers the full suite reached 99% at 3 h and timed out). It normally ends by 02:30, before the daemon's 04:00 window; after the full 1 h memory-precheck wait it can run to 03:30 and overlap the Sunday 02:00 `weekly-edgar` job. A step that times out is sent SIGINT first and given 45 s, so pytest prints the failures it has so far (its short test summary) before the step is killed.
 Since 2026-11-25 this run is part of the pre-merge gate (CLAUDE.md, "Verification is mandatory"):
 PRs merge on targeted tests plus `--profile quick`, and this nightly run is where the full suite
 catches what those miss, so it must be installed on the Mac that tracks `main`, and a red run is
