@@ -30,6 +30,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 from typing import Dict, List, Set, Tuple
+from tests._repo_walk import iter_repo_files
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -58,7 +59,7 @@ ALLOWED: Dict[Tuple[str, str], str] = {
 
 def _iter_feature_modules() -> List[Path]:
     out: List[Path] = []
-    for path in REPO_ROOT.rglob("*.py"):
+    for path in iter_repo_files("*.py"):
         rel_parts = path.relative_to(REPO_ROOT).parts
         if any(part in _EXCLUDED_DIRS for part in rel_parts[:-1]):
             continue

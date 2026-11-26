@@ -487,6 +487,10 @@ below comes from a defect found on 2026-11-22.
   `RESETTABLE` caches are restored after every test by `_restore_process_global_caches_after_each_test`, and every
   other module-global cache needs a `CLASSIFIED_BENIGN` reason there, or `tests/test_process_global_cache_isolation.py`
   fails (`docs/known_issues/module_global_cache_registry_followup_2026_11.md`).
+  A test that scans the whole source tree walks it with `tests/_repo_walk.py::iter_repo_files`, never a bare
+  `REPO_ROOT.rglob`/`os.walk`: agent worktrees under `.claude/`/`.gemini/` are full, sometimes stale copies of
+  the repo, and the walker skips any nested directory with its own `.git` (`tests/test_repo_walk.py` AST-guards it;
+  `docs/known_issues/repo_scans_descend_into_agent_worktrees_2026_11.md`).
   Fake modules (e.g. a `tensorflow` stub) and mocks bound onto a production module are installed from a
   fixture, never at a test module's top level: collection imports every test module first, so a top-level
   write reaches every later test in the worker. For a module-wide fake use a module-scoped fixture with

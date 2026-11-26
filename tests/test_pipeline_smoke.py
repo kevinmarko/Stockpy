@@ -42,6 +42,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pandas as pd
 import pytest
+from tests._repo_walk import iter_repo_files
 
 if TYPE_CHECKING:
     from engine.advisory import Recommendation
@@ -480,7 +481,7 @@ def _repo_py_files() -> list[Path]:
     """Every ``.py`` file under the repo root, walked once per test session
     (module-scoped) instead of once per test that needs the full file list."""
     repo_root = Path(__file__).parent.parent
-    return sorted(repo_root.rglob("*.py"))
+    return iter_repo_files("*.py", repo_root)
 
     def test_non_held_bullish_buy_on_an_empty_ledger_sizes_zero(self) -> None:
         """No model trades at all: the cold-start ramp is 0/30, so the BUY is

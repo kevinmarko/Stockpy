@@ -43,6 +43,7 @@ actively wrong, killing the re-exec'd process rather than letting it run.
 
 import ast
 from pathlib import Path
+from tests._repo_walk import iter_repo_files
 
 REPO_ROOT = Path(__file__).parent.parent
 
@@ -72,7 +73,7 @@ def _resolve_module_aliases(tree: ast.AST) -> dict:
 
 def check_for_missing_timeouts(directory: Path):
     errors = []
-    for filepath in directory.rglob("*.py"):
+    for filepath in iter_repo_files("*.py", directory):
         if "node_modules" in filepath.parts or ".venv" in filepath.parts or "tests" in filepath.parts or "legacy" in filepath.parts or filepath.name.startswith("test_"):
             continue
         # Agent/IDE worktrees live INSIDE the main checkout (``.claude/worktrees/*``,
