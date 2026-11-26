@@ -237,6 +237,71 @@ class Settings(BaseSettings):
         "from about $100k to about $1M; changing it never re-seeds an existing "
         "account).",
     )
+    # --- Paper-lab ledger (execution/paper_lab_ledger.py, 2026-11-25) ---
+    # The paper lab's sleeves (docs/experiments/lab_README.md, lab/<group>/<arm>)
+    # trade a SEPARATE paper ledger: its own database file and its own cash,
+    # never the main FMP paper account above. Paper only; no real money.
+    PAPER_LAB_LEDGER_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Open the separate paper-lab ledger (execution/paper_lab_ledger.py): a second "
+            "paper account in its own database file (default LOCAL_DATA_ROOT/paper_lab.db) "
+            "for the lab sleeves lab/<group>/<arm>. Its cash can never be spent by "
+            "main_pipeline or the other sleeves, and the lab can never spend the main "
+            "account's cash. Paper only: no real-money or Robinhood effect. False = no lab "
+            "ledger is opened and the API reports it as disabled."
+        ),
+    )
+    PAPER_LAB_STARTING_CASH: float = Field(
+        default=100000.0,
+        gt=0.0,
+        description=(
+            "Cash the paper-lab ledger starts with, seeded the first time the ledger is "
+            "created. Like FMP_PAPER_STARTING_CASH, changing it never re-seeds an existing "
+            "ledger (scripts/paper_lab_ledger.py --set-starting-cash changes it, audited, "
+            "only before the lab has traded). Default $100,000 (operator, 2026-11-26): "
+            "lab_README's cash check needs $75,000 if all 15 possible paper arms pass the "
+            "gate at $5,000 each, plus a cushion."
+        ),
+    )
+    PAPER_LAB_ARM_CASH: float = Field(
+        default=5000.0,
+        gt=0.0,
+        description=(
+            "Notional each lab arm starts with inside the paper-lab ledger "
+            "(docs/experiments/lab_README.md rule 2: $5,000 per arm, operator 2026-11-26). "
+            "Read by the lab sleeves (phase 2), not by the ledger."
+        ),
+    )
+    PAPER_LAB_START_DATE: str = Field(
+        default="2027-01-04",
+        description=(
+            "ISO date (YYYY-MM-DD) of the first session the lab sleeves may trade. Shown by "
+            "the Paper Broker screen and read by the lab sleeves (phase 2); the ledger "
+            "itself trades whenever a lab order reaches it."
+        ),
+    )
+    PAPER_LAB_DATABASE_URL: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional SQLAlchemy URL for the paper-lab ledger's own database. None = "
+            "sqlite file LOCAL_DATA_ROOT/paper_lab.db when the main database is SQLite; "
+            "required when DATABASE_URL is Postgres (otherwise the lab ledger is "
+            "unavailable). Never the main database: that URL is refused. May embed "
+            "credentials; never logged."
+        ),
+    )
+
+    @field_validator("PAPER_LAB_START_DATE")
+    @classmethod
+    def _validate_paper_lab_start_date(cls, v: str) -> str:
+        from datetime import date as _date
+
+        try:
+            return _date.fromisoformat(str(v).strip()).isoformat()
+        except ValueError as exc:
+            raise ValueError(f"PAPER_LAB_START_DATE must be an ISO date (YYYY-MM-DD), got {v!r}") from exc
+
     BROKER_BACKEND: Literal["fmp_paper"] = Field(
         default="fmp_paper",
         description="The automated pipeline's broker backend. 'fmp_paper' "

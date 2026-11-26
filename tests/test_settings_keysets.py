@@ -211,18 +211,22 @@ class TestSetRelationships:
             f"confirmation gate on them is the wrong shape of protection."
         )
 
-    def test_bootstrap_secret_overlap_is_exactly_the_two_db_dsns(self):
+    def test_bootstrap_secret_overlap_is_exactly_the_db_dsns(self):
         """BOOTSTRAP_KEYS ∩ SECRET_KEYS is NOT empty, and should not be.
 
         The two classifications answer different questions about different
         mechanisms: ``SECRET_KEYS`` governs the ``.env`` writer, ``BOOTSTRAP_KEYS``
-        governs the runtime store. Both DB DSNs may embed credentials (secret)
+        governs the runtime store. Every DB DSN may embed credentials (secret)
         AND would split the process across two databases if overridden live
-        (bootstrap). Pinned exactly so a third overlap has to be justified.
+        (bootstrap). Pinned exactly so another overlap has to be justified.
+        The third, PAPER_LAB_DATABASE_URL (2026-11-25), is the separate
+        paper-lab ledger's database (execution/paper_lab_ledger.py): the same
+        kind of DSN with the same split-brain risk.
         """
         assert sorted(ks.BOOTSTRAP_KEYS & set(env_io.SECRET_KEYS)) == [
             "DATABASE_URL",
             "MCP_DATABASE_URL_RO",
+            "PAPER_LAB_DATABASE_URL",
         ]
 
     def test_hand_set_only_keys_are_absent_from_both_env_io_write_lists(self):
@@ -403,7 +407,20 @@ class TestLivenessCrossReference:
         # the liveness classifier does not ask.
         "ORCHESTRATOR_API_PORT": "live_safe",
         "PILOTS_API_PORT": "live_safe",
+        # Same knowing disagreement as the ports (2026-11-25): the read in
+        # db_config.resolve_paper_lab_database_url is a fresh read per call
+        # (live_safe to the classifier), but each lab store/broker binds its
+        # engine when it is built, so a live change splits one ledger across
+        # two databases. Run locally, scripts/settings_liveness.py says
+        # live_safe for it.
+        "PAPER_LAB_DATABASE_URL": "live_safe",
     }
+
+    # Keys added after the committed docs/settings_liveness.json was generated.
+    # PRs do not regenerate that file (scripts/regenerate_settings_artifacts.py
+    # does, nightly on main), so until then it reports them "absent". Remove a
+    # key from here once the nightly run has added it.
+    PENDING_NIGHTLY_REGEN = frozenset({"PAPER_LAB_DATABASE_URL"})
 
     @staticmethod
     @pytest.fixture(scope="class")
@@ -419,6 +436,9 @@ class TestLivenessCrossReference:
 
     def test_bootstrap_keys_have_the_expected_liveness_status(self, liveness):
         actual = {k: _liveness_status(liveness, k) for k in sorted(ks.BOOTSTRAP_KEYS)}
+        for k in self.PENDING_NIGHTLY_REGEN:
+            if actual.get(k) == "absent":
+                actual[k] = self.EXPECTED[k]
         assert actual == self.EXPECTED, (
             "A BOOTSTRAP_KEYS field changed liveness classification. Investigate "
             "before updating this table: a field moving restart_required -> "

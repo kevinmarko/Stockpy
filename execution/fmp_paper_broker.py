@@ -203,13 +203,18 @@ def _ext_codes():
 
 
 class FMPPaperBroker(BrokerBase):
-    def __init__(self, db_url: Optional[str] = None, *, readonly: bool = False, quote_book=None):
+    def __init__(self, db_url: Optional[str] = None, *, readonly: bool = False, quote_book=None,
+                 ledger: str = "main", starting_cash: Optional[float] = None):
         # Extended-hours quote source (execution/extended_quotes.py
         # ExtendedQuoteBook), injected by the caller so one book is shared per
         # cycle. None = extended-session intents are rejected; there is no
         # private fallback book.
         self._quote_book = quote_book
-        self.store = PaperAccountStore(db_url, readonly=readonly)
+        # ``ledger`` / ``starting_cash``: see PaperAccountStore.__init__. The
+        # paper-lab ledger is opened through execution/paper_lab_ledger.py,
+        # never by passing ledger="lab" by hand.
+        self.store = PaperAccountStore(db_url, readonly=readonly, ledger=ledger,
+                                       starting_cash=starting_cash)
         self.cost_model = TieredCostModel()
         self.stream_queue: asyncio.Queue[TradeUpdateEvent] = asyncio.Queue()
         self._readonly = readonly
@@ -247,6 +252,16 @@ class FMPPaperBroker(BrokerBase):
                 status=OrderStatus.ACCEPTED,
                 submitted_at=datetime.now(timezone.utc),
             )
+
+        # 1a. Wrong ledger (2026-11-25, execution/paper_lab_ledger.py): a lab/
+        # sleeve on the main ledger, or anything else on the paper-lab ledger,
+        # is rejected here with its real reason and before any quote fetch.
+        # The store refuses it too (writing nothing); without this check the
+        # broker would report that refusal as "Insufficient funds".
+        ledger_refusal = self.store._ledger_refusal(intent.strategy_id)
+        if ledger_refusal is not None:
+            logger.error("FMPPaperBroker: rejecting %s: %s", client_order_id, ledger_refusal)
+            return self._error_result(client_order_id, ledger_refusal, OrderStatus.REJECTED)
 
         # 1b. Idempotency: a client_order_id the ledger already FILLED returns
         # that stored fill -- its own price, qty and time -- with no quote
@@ -727,12 +742,13 @@ class FMPPaperBroker(BrokerBase):
             quote_context=quote_context if quote_context is not None else fallback_context,
             fill_context=fill_context,
         )
-        if fallback_context is not None or (
-            not partial and fill_context is not None and fill_context.get("cap_budget") == "exit"
-        ):
+        if fallback_context is not None or not partial:
             # #1430 telemetry: the stale (or participation-capped) exit is no
             # longer stuck, so drop this session's reject entry for (symbol,
-            # side) and paper_stuck_exits stops listing it. Never raises.
+            # side) and paper_stuck_exits stops listing it. Any full fill
+            # clears it, not only one the exit cap budgeted: a capped exit
+            # later filled with ADV unknown has cap_budget None and would
+            # otherwise stay listed as stuck. Never raises.
             from execution import stale_quote_rejects
 
             stale_quote_rejects.clear(intent.symbol, intent.side)
