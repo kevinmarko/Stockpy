@@ -17,4 +17,4 @@ Plan: `.claude/paper_lab_ledger_implementation_plan.md` (Revisions 2 and 3 at th
 - [x] Targeted tests green; isolation tests mutation-checked (guards off -> 10 fail)
 - [x] Audited `--set-starting-cash` script + fractional-fill / cost checks (parent session's asks)
 - [x] Operator's final sizing (2026-11-26): $100,000 ledger, $5,000 per arm (rule 2 as registered)
-- [ ] Full `make local-ci` (conftest.py changed) table in the PR
+- [x] Full `make local-ci` (conftest.py changed): all steps PASS on HEAD 5b7ed9ae (21,350 offline + 62 slow passed); table in the PR
