@@ -1135,3 +1135,168 @@ class TestKellyLedgerCorrection:
         with store.engine.connect() as c:
             assert c.execute(text("SELECT COUNT(*) FROM trade_corrections")).scalar() == 1
 
+
+
+class TestReplayReview4:
+    """Batch review #4 (2026-11-26): four defects in the late-split /
+    dividend replay. Each test is the reviewer's scenario."""
+
+    @pytest.fixture(autouse=True)
+    def _bridge_on(self, monkeypatch):
+        monkeypatch.setattr("settings.settings.PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", True,
+                            raising=False)
+        monkeypatch.setattr("settings.settings.KELLY_SAMPLE_START_DATE", "", raising=False)
+        monkeypatch.setattr("alerting.notify", lambda *a, **k: True)
+
+    @staticmethod
+    def _closes(store):
+        with session_scope(store.Session) as s:
+            return [(float(t.qty), float(t.entry_price), float(t.realized_pnl), t.bridged_trade_id)
+                    for t in s.query(PaperClosedTrade).order_by(PaperClosedTrade.exit_ts,
+                                                                PaperClosedTrade.trade_id)]
+
+    @staticmethod
+    def _trade_row(store, tid):
+        with store.engine.connect() as c:
+            return dict(c.execute(text("SELECT * FROM trades WHERE trade_id = :t"), {"t": tid}).one()._mapping)
+
+    # -- 1. a re-opened holding that sold anything ---------------------------
+    def test_reopened_holding_with_a_later_sell_corrects_every_close(self):
+        store = _store()
+        _open(store, qty=100.0, price=100.0)
+        assert store.apply_fill("stop", "X", "sell", 100.0, 24.0, 0.0, strategy_id="main_pipeline")
+        assert store.apply_fill("re", "X", "buy", 50.0, 25.0, 0.0, strategy_id="main_pipeline")
+        assert store.apply_fill("trim", "X", "sell", 20.0, 26.0, 0.0, strategy_id="main_pipeline")
+        res = store.apply_split("X", EX, 4, 1)
+        note = res["applied"][0]["note"]
+        assert "closed_trades_unmatched" not in note, note
+        assert _pos(store) == (pytest.approx(330.0), pytest.approx(25.0))
+        (q1, e1, p1, tid1), (q2, e2, p2, _t2) = self._closes(store)
+        assert (q1, e1, p1) == (100.0, pytest.approx(25.0), pytest.approx(-100.0))
+        assert (q2, e2, p2) == (20.0, pytest.approx(25.0), pytest.approx(20.0))
+        assert self._trade_row(store, tid1)["entry_price"] == pytest.approx(25.0)
+
+    def test_reopened_holding_fully_closed_again_corrects_and_reinstates(self):
+        store = _store()
+        _open(store, qty=100.0, price=100.0)
+        assert store.apply_fill("stop", "X", "sell", 100.0, 24.0, 0.0, strategy_id="main_pipeline")
+        assert store.apply_fill("re", "X", "buy", 50.0, 25.0, 0.0, strategy_id="main_pipeline")
+        assert store.apply_fill("out", "X", "sell", 50.0, 26.0, 0.0, strategy_id="main_pipeline")
+        assert _pos(store) is None
+        res = store.apply_split("X", EX, 4, 1)
+        assert "closed_trades_unmatched" not in res["applied"][0]["note"]
+        assert _pos(store) == (pytest.approx(300.0), pytest.approx(25.0))
+        assert [c[:3] for c in self._closes(store)] == [
+            (100.0, pytest.approx(25.0), pytest.approx(-100.0)),
+            (50.0, pytest.approx(25.0), pytest.approx(50.0))]
+
+    # -- 2. a dividend booked while the split was still unlisted -------------
+    @pytest.mark.parametrize("short", [False, True])
+    def test_dividend_booked_before_the_split_is_rebased(self, short):
+        store = _store()
+        _open(store, qty=100.0, price=100.0, sid="fwd/x" if short else "main_pipeline", short=short)
+        sid = "fwd/x" if short else "main_pipeline"
+        store.accrue_dividend("X", "2026-03-04", 0.25, "2026-03-20")
+        store.apply_split("X", EX, 4, 1)
+        eff = [e for e in _effects(store) if e[0] == sid]
+        sign = -1.0 if short else 1.0
+        eff = [e for e in eff if e[1] in ("accrued", "paid")]
+        assert eff == [(sid, "accrued", pytest.approx(sign * 400.0), pytest.approx(sign * 100.0),
+                        "2026-03-20", eff[0][5])]
+        assert eff[0][5] and "rebased_for_split" in eff[0][5]
+
+    def test_paid_dividend_rebased_moves_the_difference_in_cash(self):
+        store = _store()
+        _open(store, qty=100.0, price=100.0)
+        store.accrue_dividend("X", "2026-03-04", 0.25, None)
+        store.pay_due_dividends("2026-03-04")
+        cash = store.get_account().cash
+        store.apply_split("X", EX, 4, 1)
+        assert store.get_account().cash == pytest.approx(cash + 75.0)
+        (_sid, status, qty, amt, _pay, reason), = _effects(store)[:1]
+        assert (status, qty, amt) == ("paid", pytest.approx(400.0), pytest.approx(100.0))
+
+    def test_dividend_missed_after_a_stop_out_is_booked_once_split_shares_are_back(self):
+        """Stop sold the ledger's 100 on 03-03, between the split (03-02)
+        and the dividend (03-04): no effect row was written. The split
+        reinstates 300 shares, which were held at the dividend's prior close."""
+        store = _store()
+        _open(store, qty=100.0, price=100.0)
+        assert store.apply_fill("stop", "X", "sell", 100.0, 24.0, 0.0, strategy_id="main_pipeline")
+        with session_scope(store.Session) as s:
+            s.query(PaperOrder).filter_by(client_order_id="stop").update({"timestamp": datetime(2026, 3, 3, 15)})
+            s.query(PaperClosedTrade).update({"exit_ts": datetime(2026, 3, 3, 15)})
+        assert store.accrue_dividend("X", "2026-03-04", 0.25, None)["accrued"] == []
+        store.apply_split("X", EX, 4, 1)
+        assert _pos(store) == (pytest.approx(300.0), pytest.approx(25.0))
+        divs = [e for e in _effects(store) if e[1] == "accrued"]
+        assert [(e[0], e[2], e[3]) for e in divs] == [("main_pipeline", pytest.approx(300.0),
+                                                       pytest.approx(75.0))]
+
+    # -- 3. reinstated split shares are one round trip -----------------------
+    def test_reinstated_split_shares_count_as_one_trade(self, monkeypatch):
+        import main_orchestrator as mo
+        from scripts.feature_freeze_status import pipeline_owned
+        from sizing.kelly import _per_strategy_model_sample
+
+        store = PaperAccountStore()   # the root conftest redirects it to a temp DB
+        store.reset_account(100_000.0)
+        _open(store, qty=100.0, price=100.0)
+        assert store.apply_fill("stop", "X", "sell", 100.0, 24.0, 0.0, strategy_id="main_pipeline")
+        store.apply_split("X", EX, 4, 1)
+        assert _pos(store) == (pytest.approx(300.0), pytest.approx(25.0))
+        assert store.apply_fill("exit", "X", "sell", 300.0, 30.0, 0.0, strategy_id="main_pipeline")
+        counted, _excluded = pipeline_owned(store.get_full_closed_trades(limit=100))
+        assert len(counted) == 1
+        assert mo._model_paper_closed_count() == 1
+        sample = _per_strategy_model_sample(store._transactions_store.closed_trades_df(), "main_pipeline")
+        assert len(sample) == 1
+
+    # -- 4. a missed reverse split ------------------------------------------
+    def test_missed_reverse_split_oversell_is_rebooked_and_cash_clawed_back(self):
+        """100 @ $10, a 1:10 reverse split missed: the ledger sold "100" @
+        $100 when only 10 existed (+$9,000 booked, cash $109,000). The truth:
+        10 sold @ $100 at a $100 basis, $0, cash $100,000."""
+        store = _store()
+        _open(store, qty=100.0, price=10.0)
+        assert store.apply_fill("sell", "X", "sell", 100.0, 100.0, 0.0, strategy_id="main_pipeline")
+        assert store.get_account().cash == pytest.approx(109_000.0)
+        store.apply_split("X", EX, 1, 10)
+        assert store.get_account().cash == pytest.approx(100_000.0)
+        (q, e, p, tid), = self._closes(store)
+        assert (q, e, p) == (pytest.approx(10.0), pytest.approx(100.0), pytest.approx(0.0))
+        row = self._trade_row(store, tid)
+        assert (row["shares"], row["entry_price"], row["exit_price"]) == \
+            (pytest.approx(10.0), pytest.approx(100.0), pytest.approx(100.0))
+
+    def test_missed_reverse_split_short_overcover_is_refunded(self):
+        """Mirror of the long case: short 100 @ $10, a 1:10 missed, the
+        ledger bought back "100" @ $100 when only 10 were owed."""
+        store = _store()
+        cash0 = store.get_account().cash
+        _open(store, qty=100.0, price=10.0, sid="fwd/x", short=True)
+        assert store.apply_fill("cover", "X", "buy", 100.0, 100.0, 0.0, strategy_id="fwd/x")
+        assert store.get_account().cash == pytest.approx(cash0 - 9_000.0)
+        res = store.apply_split("X", EX, 1, 10)
+        assert "oversold_shares_removed=90" in res["applied"][0]["note"]
+        assert store.get_account().cash == pytest.approx(cash0)
+        (q, e, p, _tid), = self._closes(store)
+        assert (q, e, p) == (pytest.approx(10.0), pytest.approx(100.0), pytest.approx(0.0))
+
+    def test_reopened_holding_is_one_holding_with_the_original_entry_time(self):
+        from scripts.feature_freeze_status import pipeline_owned
+
+        store = _store()
+        _open(store, qty=100.0, price=100.0)
+        assert store.apply_fill("stop", "X", "sell", 100.0, 24.0, 0.0, strategy_id="main_pipeline")
+        assert store.apply_fill("re", "X", "buy", 50.0, 25.0, 0.0, strategy_id="main_pipeline")
+        assert store.apply_fill("trim", "X", "sell", 20.0, 26.0, 0.0, strategy_id="main_pipeline")
+        store.apply_split("X", EX, 4, 1)
+        assert store.apply_fill("exit", "X", "sell", 330.0, 30.0, 0.0, strategy_id="main_pipeline")
+        with session_scope(store.Session) as s:
+            assert {t.entry_ts for t in s.query(PaperClosedTrade)} == {ENTRY}
+        counted, _ = pipeline_owned(store.get_full_closed_trades(limit=100))
+        assert len(counted) == 1
+        sample = __import__("sizing.kelly", fromlist=["x"])._per_strategy_model_sample(
+            store._transactions_store.closed_trades_df(), "main_pipeline")
+        assert len(sample) == 1
