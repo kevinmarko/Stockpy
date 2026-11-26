@@ -10,7 +10,7 @@
 import { MOCK_MODE } from "./mockMode";
 import { ApiError, ForecastBackfillConflictError, JobConflictError, JobsListResponse } from "./types";
 import { readCacheEntry, writeCacheEntryThrottled } from "./offlineCache";
-import type { EntryDecisionsResponse, RuleStudiesResponse, RuleStudyDetailResponse, RuleStudyPromotionsResponse, RuleStudyRollbackResult, ForwardTestSnapshot, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
+import type { DiagnosticCard, DiagnosticsIndex, ExperimentDetail, ExperimentsSnapshot, LastCycle, CorporateActionsResponse, TodayChanges, EntryDecisionsResponse, RuleStudiesResponse, RuleStudyDetailResponse, RuleStudyPromotionsResponse, RuleStudyRollbackResult, ForwardTestSnapshot, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
   ExplainTickerResponse,
   RetrospectiveTradeRecord,
   BatchRetrospectiveInsightsResponse,
@@ -1298,6 +1298,21 @@ const liveApi = {
     http<LiveTradeProposal>(`/pilots/execution/${encodeURIComponent(token)}/approve`, { method: "POST" }),
   rejectLiveTrade: (token: string) =>
     http<LiveTradeProposal>(`/pilots/execution/${encodeURIComponent(token)}/reject`, { method: "POST" }),
+
+  // ── FE-2: Experiments + Diagnostics ──
+  getExperiments: () => http<ExperimentsSnapshot>("/strategy/experiments"),
+  getExperimentDetail: (sleeveId: string) =>
+    http<ExperimentDetail>(`/strategy/experiments/detail?sleeve_id=${encodeURIComponent(sleeveId)}`),
+  getDiagnosticsIndex: () => http<DiagnosticsIndex>("/diagnostics"),
+  getDiagnostic: (id: string) => http<DiagnosticCard>(`/diagnostics/${encodeURIComponent(id)}`),
+  // ── FE-1: Today cycle story ──────────────────────────────────────────────
+  getLastCycle: () => http<LastCycle>("/pipeline/last-cycle"),
+  getCorporateActions: (limit = 100) =>
+    http<CorporateActionsResponse>(`/pilots/paper-broker/corporate-actions?limit=${limit}`),
+  getTodayChanges: (since?: string, limit = 50) =>
+    http<TodayChanges>(
+      `/today/changes?limit=${limit}${since ? `&since=${encodeURIComponent(since)}` : ""}`
+    ),
 };
 
 // mock.ts (~420 kB of offline fixtures) is fetched only in mock mode, on the

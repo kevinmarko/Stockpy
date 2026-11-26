@@ -14,6 +14,7 @@ import { StrategyInsights } from "./StrategyInsights";
 import { StrategyMatrix } from "./StrategyMatrix";
 import { Calibration } from "./Calibration";
 import { RuleTests } from "./RuleTests";
+import { Experiments } from "./Experiments";
 import { Marketplace } from "./Marketplace";
 import { PilotsManager } from "./PilotsManager";
 import { ForecastViewer } from "./ForecastViewer";
@@ -24,7 +25,7 @@ import { ForecastBackfillScreen } from "./ForecastBackfillScreen";
  * EXISTING screen components as tabs (nothing rewritten), with the tab in the
  * URL:
  *
- *   /strategies[/:tab]   Health (default) | Report Card | Insights | Matrix | Calibration | Rule Tests
+ *   /strategies[/:tab]   Health (default) | Report Card | Insights | Matrix | Calibration | Rule Tests | Experiments
  *   /marketplace[/:tab]  Browse (default) | Manage   (Manage = the old Pilots Manager)
  *   /forecast[/:tab]     Forecasts (default) | Backfill (= the old Forecast Backfill)
  *
@@ -44,6 +45,7 @@ const STRATEGY_PANELS: Record<string, () => ReactNode> = {
   matrix: () => <StrategyMatrix embedded />,
   calibration: () => <Calibration embedded />,
   "rule-tests": () => <RuleTests />,
+  experiments: () => <Experiments />,
 };
 
 /** `/strategies` and `/strategies/:tab` — the Strategies section's landing page. */

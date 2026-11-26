@@ -202,6 +202,30 @@ A `NetworkFirst` runtime caching rule is configured for API `GET` requests (excl
 
 **Live client request handling (`webapp/src/api/client.ts`, 2026-11).** Identical plain GETs already in flight share one request (`inflightGets`; the entry is dropped when it settles, so it is never a cache), so widgets that mount together and each call `api.getPortfolio()` send one request. Each successful GET's offline copy (`api/offlineCache.ts`) is rewritten at most once per `CACHE_WRITE_MIN_INTERVAL_MS` (15 s) per path (`writeCacheEntryThrottled`; Console's 1.5 s status poll used to re-serialize every tick); when storage is full the oldest half of the cache's entries is evicted and the write retried once, instead of the cache silently freezing.
 
+### Cockpit, Experiments and Diagnostics screens (2026-11-26)
+
+- **Today as a cycle story** (`screens/Dashboard.tsx`). `components/cockpit/CycleStepsWidget.tsx` is a strip of one tile
+  per pipeline step from `GET /pipeline/last-cycle`: rows are keyed by `index` (two steps share the name "execution"), a
+  status is a glyph plus words (never colour only), "ran" means the step returned (never "healthy"), a timed-out step is
+  flagged as possibly still running in a leftover thread, a missing duration is "—", and the snapshot-derived extras sit
+  under an "as of the last snapshot" label. `ChangeFeedWidget.tsx` reads `GET /today/changes?since=` with a per-viewer
+  last-seen time in this browser's `localStorage` (key `stockpy:today:last-seen`, default now-24h, every access in
+  try/catch because storage can be blocked); events newer than it are marked new. `FreezeProgressWidget.tsx` is the expanded
+  track-record card (closed main_pipeline paper trades toward the target, independence stats, holding-period buckets, Kelly
+  pace; "low sample" under 10 closed trades; each block degrades alone to "—" with its reason).
+- **Strategies, Experiments tab** (`/strategies/experiments`, `screens/Experiments.tsx`). One leaderboard grouped by family
+  with All/Main/Lab/Shadow ledger filters (Sleeve/arm, Ledger, Closed / needed, Read ETA, Expectancy, vs control, Sharpe,
+  Status). A row opens `components/SleeveDetailDrawer.tsx`, a native modal `<dialog>` opened with `showModal()` (the platform
+  supplies the role, focus trap and Escape; focus returns to the row button; rendered only while a sleeve is selected).
+  Sections: key numbers, equity vs control, "Is the edge real?", fill realism, recent trades. Null renders "—"; the lab ledger
+  and degraded sources get their own notices.
+- **Research, Diagnostics bench** (`/research/diagnostics`, `screens/DiagnosticsBench.tsx`). The index drives three groups;
+  each card fetches its own `GET /diagnostics/{id}`, so one failing card never blanks the others. An unavailable card shows its
+  reason and, for artifact cards, the exact command from `how_to_produce` in `components/CopyCommandBlock.tsx`.
+- **Paper Broker, Corporate actions tab** (`view=corporate-actions`, `components/CorporateActionsPanel.tsx`). Attention
+  rows first, then applied splits/dividends; a missing table (`available: false`) reads differently from an empty one; the store's
+  naive `applied_at` is read as UTC.
+
 ### Unavailable values on trading screens (2026-11)
 These endpoints and screens return or show a gap as a gap (CONSTRAINT #4). Each has a mock fixture for the null case and a test.
 - **`GET /data/ladder/{symbol}`** (`api/data_api.py::get_order_book_ladder`): with no usable quote, it returns `current_price: null`, empty `bids`/`asks` and a `reason`. It no longer builds levels around a fixed 450 (SPY) / 150 placeholder. `ActiveTraderLadder` takes the live tick, then the ladder quote, then the caller's `currentPrice`. With a price but no levels it shows the price and "Depth levels unavailable"; with no price at all it shows "Ladder unavailable for X." and the reason. The mock returns the null shape for symbols outside a short known-quote list (SPY, QQQ, AAPL, MSFT, NVDA). Tests: `tests/test_data_api_macro_sentiment.py::TestGetOrderBookLadder`, `ActiveTraderLadder.test.tsx`.

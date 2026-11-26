@@ -1,9 +1,11 @@
+import type { ReactNode } from "react";
 import { Link } from "react-router";
 import { Loading, Tile } from "../ui";
 import { isSourceLive, type CockpitData } from "../../hooks/useCockpitData";
-import type { FreezeStatusAvailable } from "../../api/types";
-import { fmtPct, fmtSignedUsd } from "../../format";
+import type { FreezeQuality, FreezeStatusAvailable, IndependenceStats, KellyPace } from "../../api/types";
+import { fmtNum, fmtPct, fmtSignedUsd } from "../../format";
 import { theme } from "../../theme";
+import { ProgressMeter } from "./ProgressMeter";
 import { Caption, makeCockpitWidget, sourceUnavailableReason } from "./shared";
 
 /**
@@ -23,19 +25,98 @@ import { Caption, makeCockpitWidget, sourceUnavailableReason } from "./shared";
 // target itself always comes from the payload's `target_trades`.
 const LOW_SAMPLE_TRADES = 10;
 
-function ProgressBar({ n, target }: { n: number; target: number }) {
-  const scale = Math.max(target, n, 1);
-  const pct = (v: number) => `${Math.min(100, (v / scale) * 100)}%`;
+const BUCKET_ORDER = ["<1d", "1-3d", "3-7d", ">=7d"] as const;
+
+function DetailRow({ label, children, testId }: { label: string; children: ReactNode; testId: string }) {
   return (
-    <div
-      role="progressbar"
-      aria-valuemin={0}
-      aria-valuemax={target}
-      aria-valuenow={n}
-      aria-label={`${n} of ${target} closed pipeline trades`}
-      style={{ position: "relative", height: 10, borderRadius: 999, background: theme.surface2, border: `1px solid ${theme.border}`, margin: "var(--s-2) 0 var(--s-1)" }}
-    >
-      <div style={{ width: pct(n), height: "100%", borderRadius: 999, background: n >= target ? theme.growth : theme.accent }} />
+    <div style={{ display: "contents" }}>
+      <dt style={{ fontWeight: 600, color: theme.textSecondary }}>{label}</dt>
+      <dd style={{ margin: 0, overflowWrap: "anywhere" }} data-testid={testId}>
+        {children}
+      </dd>
+    </div>
+  );
+}
+
+function independenceText(ind: IndependenceStats | { error: string } | undefined, qualityMissing: boolean): string {
+  if (qualityMissing) return "— (quality report unavailable)";
+  if (ind == null) return "— (not reported by this backend)";
+  if ("error" in ind) return `— unavailable: ${ind.error}`;
+  if (ind.effective_n == null) {
+    const why = Object.values(ind.reasons ?? {}).join("; ");
+    return `— effective N unknown for ${ind.n_trades} trades${why ? ` (${why})` : ""}`;
+  }
+  const ci = ind.effective_n_ci ? `, 95% CI ${fmtNum(ind.effective_n_ci.low, 1)}–${fmtNum(ind.effective_n_ci.high, 1)}` : "";
+  return `effective N ${fmtNum(ind.effective_n, 1)} of n=${ind.n_trades} (${ind.n_clusters} entry sessions${ci})`;
+}
+
+function kellyPaceText(k: KellyPace | null | undefined): string {
+  if (k == null) return "— (not reported)";
+  if (k.status === "reached") return `reached${k.n_sample != null ? ` (${k.n_sample} trades)` : ""}`;
+  if (k.status === "projected" && k.projected_date != null) {
+    const pace = k.trades_per_week != null ? `, ${fmtNum(k.trades_per_week, 2)}/week` : "";
+    return `projected ${k.projected_date}${pace}`;
+  }
+  return `— ${k.reason ?? "cannot be projected"}`;
+}
+
+/** The expanded track-record detail: every value is "—" with a reason when unmeasured. */
+function TrackRecordDetails({
+  f,
+  quality,
+  qualityError,
+}: {
+  f: FreezeStatusAvailable;
+  quality: FreezeQuality | null;
+  qualityError: string | null;
+}) {
+  const qMissing = quality == null;
+  const missing = qualityError ? `— unavailable: ${qualityError}` : "—";
+  const hp = quality?.holding_period;
+  const reasons = quality ? Object.entries(quality.close_reasons) : [];
+  const sector = quality?.sector_concentration;
+  const kelly = f.kelly_pace;
+  const unrec = f.entry_costs_unrecorded_open;
+  return (
+    <div style={{ marginTop: "var(--s-3)", fontSize: "var(--t-caption)" }} data-testid="freeze-details">
+      <dl style={{ display: "grid", gridTemplateColumns: "max-content minmax(0, 1fr)", gap: "var(--s-1) var(--s-3)", margin: 0 }}>
+        <DetailRow label="Independent bets" testId="freeze-independence">
+          {independenceText(quality?.independence, qMissing)}
+        </DetailRow>
+        <DetailRow label="Holding period" testId="freeze-holding">
+          {hp == null
+            ? missing
+            : BUCKET_ORDER.map((b) => `${b}: ${hp.buckets[b] ?? "—"}`).join(" · ")}
+        </DetailRow>
+        <DetailRow label="Close reasons" testId="freeze-close-reasons">
+          {quality == null ? missing : reasons.length === 0 ? "none yet" : reasons.map(([r, c]) => `${r} ${c}`).join(" · ")}
+        </DetailRow>
+        <DetailRow label="Top sector" testId="freeze-top-sector">
+          {sector == null
+            ? missing
+            : sector.top_sector == null
+              ? "— no sector measured"
+              : `${sector.top_sector} ${fmtPct(sector.top_sector_share, 0, { fromFraction: true })} of open cost basis`}
+        </DetailRow>
+        <DetailRow label="Kelly sample" testId="freeze-kelly-pace">
+          {kellyPaceText(kelly)}
+        </DetailRow>
+        <DetailRow label="Entry costs unrecorded" testId="freeze-entry-costs">
+          {unrec == null
+            ? "— (not reported)"
+            : unrec === 0
+              ? "none on open positions"
+              : `${unrec} open position${unrec === 1 ? "" : "s"}: realized P&L will be gross of entry costs`}
+        </DetailRow>
+      </dl>
+      {kelly != null && (
+        <ProgressMeter
+          label="Kelly sample trades"
+          value={kelly.n_sample}
+          max={kelly.kelly_min_trades}
+          testId="freeze-kelly-progress"
+        />
+      )}
     </div>
   );
 }
@@ -62,7 +143,13 @@ function FreezeBlock({ f }: { f: FreezeStatusAvailable }) {
           closed main_pipeline paper trades
         </span>
       </div>
-      <ProgressBar n={n} target={f.target_trades} />
+      <ProgressMeter
+        label="Closed pipeline trades toward the target"
+        value={n}
+        max={f.target_trades}
+        valueText={`${n} of ${f.target_trades}`}
+        testId="freeze-progress"
+      />
       <div style={{ fontSize: "var(--t-caption)", fontWeight: 600, color: reached ? theme.growth : theme.textSecondary }} data-testid="freeze-verdict">
         {reached
           ? `Target of ${f.target_trades} reached`
@@ -106,6 +193,7 @@ function FreezeBlock({ f }: { f: FreezeStatusAvailable }) {
         )}
       </div>
       {qualityError && <Caption>Quality report unavailable — {qualityError}</Caption>}
+      <TrackRecordDetails f={f} quality={quality} qualityError={qualityError} />
 
       {f.excluded_pipeline_trades.length > 0 && (
         <details style={{ marginTop: "var(--s-2)", fontSize: "var(--t-caption)" }} data-testid="freeze-excluded">

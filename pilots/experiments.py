@@ -1,0 +1,1108 @@
+"""pilots/experiments.py -- the Experiments hub (``GET /strategy/experiments`` + ``/detail``).
+==========================================================================================
+
+One cross-family leaderboard of every paper experiment against its control, composed
+from helpers that already exist (contract C-5,
+``.claude/ui_rewire_cockpit_experiments_diagnostics_implementation_plan.md``):
+
+* ``paper_outcomes`` -- :func:`pilots.paper_outcomes.compute_paper_outcomes` (main
+  ledger): per-strategy rate metrics, module sleeves vs ``module/control_random``,
+  forward-test backtest numbers. Called with ``include_kelly_pace=False`` (the freeze
+  block already carries ``kelly_pace``).
+* ``readiness`` -- ``pilots.readiness.cached_readiness()`` when present, else
+  ``pilots.readiness.readiness()``: the track-record (freeze) count.
+* ``forward_tests`` -- :func:`pilots.forward_tests.forward_test_rows`: every registered
+  forward-test sleeve, traded or not.
+* ``rule_studies`` -- :func:`pilots.rule_studies.compute_rule_studies`: study cards
+  (``sample_eta``, ``read_state``, ``frozen_read``, ``progress.legs_per_arm``).
+* ``promotions`` -- :func:`pilots.rule_study_lab.compute_promotions`: adoption rows.
+* ``lab`` -- the separate paper-lab ledger
+  (``execution.paper_lab_ledger.open_lab_store(readonly=True, shared_engine=True)`` +
+  ``closed_trade_stats_by_strategy``) and ``lab_status()``.
+
+Families: ``main_pipeline | module_sleeve | forward_test | rule_arm`` come from
+``paper_outcomes.family_of``; this module adds ``shadow_arm`` (rule-study shadow legs,
+``shadow/<study>/<arm>``, from the study cards) and ``lab`` (``lab/...`` ids).
+
+Isolation (CLAUDE.md): the ``track_record`` block and the ``main_pipeline`` row's
+``n_closed`` / ``n_needed`` / ``progress`` come ONLY from the readiness freeze count
+(``freeze.closed_pipeline_trades`` / ``target_trades``). No sleeve, shadow leg, rule arm
+or lab arm number is ever added to them; ``paper_outcomes`` supplies only the
+main_pipeline row's rate metrics, labelled with their own ``metrics_n``.
+
+No peeking (``docs/experiments/README.md`` Rules): a rule arm's or shadow arm's rate
+metrics and any arm-vs-control difference stay null (with a reason) until the study's
+read is frozen; before that only counts are shown, as on the Rule Tests screen.
+
+Units: every ``*_pct``, ``win_rate`` and ``progress`` is a FRACTION (0.009 = 0.9%), as
+in ``pilots/paper_outcomes.py``. ``progress`` is set only when ``n_unit`` counts the
+same thing as ``n_closed`` (``trades``), capped at 1.0; never trades / days.
+
+Honesty: unmeasured is null with a reason, never 0 (CONSTRAINT #4). Each source
+degrades on its own and reports ``sources[name] = {ok, reason}``; one broken source
+never blanks the others. Nothing here raises (CONSTRAINT #6). Read-only throughout.
+
+Dependency-light at import (stdlib only); every project import is lazy, inside a
+function (``tests/test_pilots_strategy_matrix.py`` allowlist). No module-global cache:
+the expensive parts (readiness, rule studies) carry their own TTL caches.
+"""
+from __future__ import annotations
+
+import logging
+import math
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+
+logger = logging.getLogger(__name__)
+
+__all__ = ["compute_experiments", "compute_experiment_detail", "build_experiments",
+           "FAMILIES", "STATUSES", "LEDGERS", "SHADOW_PREFIX", "TRADES_LIMIT"]
+
+FAMILIES = ("main_pipeline", "module_sleeve", "forward_test", "rule_arm", "shadow_arm", "lab")
+STATUSES = ("collecting", "ready", "decided", "adopted", "rolled_back", "control",
+            "not_started", "unavailable")
+LEDGERS = ("main", "lab", "shadow")
+N_UNITS = ("trades", "entries", "days", "legs")
+
+PIPELINE_ID = "main_pipeline"
+MODULE_PREFIX = "module/"
+CONTROL_MODULE_ID = "module/control_random"
+RULE_ARM_PREFIX = "rulearm/"
+SHADOW_PREFIX = "shadow/"
+LAB_PREFIX = "lab/"
+LAB_CONTROL_GROUP = "control"
+LAB_DOC_PATH = "docs/experiments/lab_README.md"
+TRADES_LIMIT = 200
+_MAX_SLEEVE_ID_LEN = 100
+
+BASIS_NOTE = ("Sleeve counts are closed paper_closed_trades rows; a partial exit counts as its own "
+              "row (round trips are not merged here yet). The main_pipeline count is the "
+              "track-record (freeze) count.")
+CURVE_MAX_POINTS = 1000
+CURVE_BASIS = "Cumulative realized P&L of closed trades only (open positions excluded)."
+LAB_NOT_RUNNING = "Lab sleeves are not running yet (phase 2)."
+NO_LAB_REGISTRY = "no machine-readable lab registry yet"
+NO_PEEK = ("withheld until the study's frozen read (docs/experiments/README.md Rules: no arm "
+           "comparison before the planned n); see Rule Tests")
+LAB_NO_PEEK = ("Lab arm results stay hidden until the group's pre-registered read "
+               "(docs/experiments/lab_README.md, no-peeking rule).")
+IMPACT_REASON = "Impact and ADV participation are not recorded per order yet."
+
+_FAMILY_ORDER = {f: i for i, f in enumerate(FAMILIES)}
+_BUDGET_SETTING = {
+    "forward_test": "FORWARD_TEST_SLEEVE_CASH",
+    "module_sleeve": "MODULE_SLEEVE_CASH",
+    "rule_arm": "RULE_ARM_SLEEVE_CASH",
+    "lab": "PAPER_LAB_ARM_CASH",
+}
+# sample_eta unit -> C-5 n_unit
+_ETA_UNIT = {"entries": "entries", "sessions": "days", "legs": "legs", "trades": "trades"}
+_READY_READ_STATES = ("read_point_reached_unfrozen", "read_pending")
+_UNAVAILABLE_READ_STATES = ("data_unavailable", "frozen_unreadable")
+
+
+# ---------------------------------------------------------------------------
+# small pure helpers
+# ---------------------------------------------------------------------------
+def _fin(v: Any) -> Optional[float]:
+    """A finite float or None (bool and non-numerics rejected)."""
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _count(v: Any) -> Optional[int]:
+    """A non-negative integer count or None (never a guessed 0)."""
+    f = _fin(v)
+    if f is None or f < 0 or f != int(f):
+        return None
+    return int(f)
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Mapping):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return value
+
+
+def _err(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}"[:300]
+
+
+def _parse_ts(v: Any) -> Optional[datetime]:
+    """DB timestamps are naive UTC; an aware UTC datetime or None."""
+    if v is None:
+        return None
+    if isinstance(v, datetime):
+        dt = v
+    else:
+        try:
+            dt = datetime.fromisoformat(str(v).strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def _iso_ts(v: Any) -> Optional[str]:
+    dt = _parse_ts(v)
+    return dt.isoformat() if dt is not None else None
+
+
+def _join(*parts: Optional[str]) -> Optional[str]:
+    kept = [p for p in parts if p]
+    return "; ".join(kept) if kept else None
+
+
+def _budget(family: str) -> Optional[float]:
+    name = _BUDGET_SETTING.get(family)
+    if name is None:
+        return None
+    try:
+        from settings import settings
+
+        return _fin(getattr(settings, name, None))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _doc_exists(rel: Optional[str]) -> Optional[str]:
+    if not rel:
+        return None
+    try:
+        return rel if (Path(__file__).resolve().parent.parent / rel).exists() else None
+    except OSError:
+        return None
+
+
+def _family_of(sid: str) -> str:
+    if sid.startswith(SHADOW_PREFIX):
+        return "shadow_arm"
+    if sid.strip().lower().startswith(LAB_PREFIX):
+        return "lab"
+    try:
+        from pilots.paper_outcomes import family_of
+
+        return family_of(sid)
+    except Exception:  # noqa: BLE001
+        return "other"
+
+
+def _parse_arm_id(sid: str, prefix: str) -> Optional[Tuple[str, str]]:
+    if not sid.startswith(prefix):
+        return None
+    parts = sid[len(prefix):].split("/")
+    if len(parts) != 2 or not all(parts):
+        return None
+    return parts[0], parts[1]
+
+
+def _source(ok: bool, reason: Optional[str] = None) -> Dict[str, Any]:
+    return {"ok": bool(ok), "reason": reason}
+
+
+# ---------------------------------------------------------------------------
+# source loaders (each returns a payload or raises; compute_experiments isolates them)
+# ---------------------------------------------------------------------------
+def _main_db_url(db_url: Optional[str]) -> Optional[str]:
+    """The main paper ledger's URL as the paper store resolves it, so every read here
+    (paper_outcomes' raw engine and the store-based reads) opens the same database."""
+    if db_url:
+        return db_url
+    from data import paper_account_store as _pas
+
+    return _pas.resolve_database_url()
+
+
+def _load_paper_outcomes(db_url: Optional[str]) -> Dict[str, Any]:
+    from pilots.paper_outcomes import compute_paper_outcomes
+
+    return compute_paper_outcomes(db_url=_main_db_url(db_url), include_kelly_pace=False)
+
+
+def _load_readiness() -> Dict[str, Any]:
+    from pilots import readiness as _readiness
+
+    fn = getattr(_readiness, "cached_readiness", None) or _readiness.readiness
+    return fn()
+
+
+def _load_forward_tests(db_url: Optional[str]) -> Dict[str, Any]:
+    from data.paper_account_store import PaperAccountStore
+    from pilots.forward_tests import forward_test_rows
+
+    store = PaperAccountStore(_main_db_url(db_url), readonly=True, shared_engine=True)
+    try:
+        return forward_test_rows(store=store)
+    finally:
+        _release(store)
+
+
+def _load_rule_studies() -> Dict[str, Any]:
+    from pilots.rule_studies import compute_rule_studies
+
+    return compute_rule_studies()
+
+
+def _load_promotions() -> Dict[str, Any]:
+    from pilots.rule_study_lab import compute_promotions
+
+    return compute_promotions()
+
+
+def _distinct_strategy_ids(engine: Any) -> List[str]:
+    from sqlalchemy import inspect, text
+
+    insp = inspect(engine)
+    ids: set = set()
+    with engine.connect() as conn:
+        for table in ("paper_closed_trades", "paper_positions"):
+            if insp.has_table(table):
+                where = " WHERE ABS(qty) > 1e-9" if table == "paper_positions" else ""
+                sql = f"SELECT DISTINCT strategy_id FROM {table}{where}"  # nosec B608 -- fixed names
+                ids.update(str(r[0]) for r in conn.execute(text(sql)) if r[0])
+    return sorted(ids)
+
+
+def _load_lab(now: Optional[datetime] = None) -> Dict[str, Any]:
+    """``{"status": lab_status(), "store_open": bool, "stats": {...}, "open": {...}}``."""
+    from execution import paper_lab_ledger as _pll
+
+    status = _pll.lab_status(now)
+    out: Dict[str, Any] = {"status": status, "store_open": False, "stats": {}, "open": {}}
+    if not status.get("available"):
+        return out
+    store = _pll.open_lab_store(readonly=True, shared_engine=True)
+    if store is None:  # not created yet (read-only cannot create it) or failed to open
+        return out
+    try:
+        out["store_open"] = True
+        ids = [s for s in _distinct_strategy_ids(store.engine) if s.lower().startswith(LAB_PREFIX)]
+        if ids:
+            out["stats"] = store.closed_trade_stats_by_strategy(ids)
+            out["open"] = {sid: len(v or []) for sid, v in store.open_positions_by_strategy(ids).items()}
+        out["ids"] = ids
+        return out
+    finally:
+        _release(store)
+
+
+def _release(store: Any) -> None:
+    try:
+        store.release()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("experiments: store release failed: %s", exc)
+
+
+# ---------------------------------------------------------------------------
+# composition (pure: payloads in, payload out)
+# ---------------------------------------------------------------------------
+def _blank_row(sleeve_id: str, family: str, group: Optional[str], ledger: str) -> Dict[str, Any]:
+    return {
+        "sleeve_id": sleeve_id, "family": family, "group": group, "ledger": ledger,
+        "n_closed": None, "n_open": None,
+        "n_needed": None, "n_unit": None, "n_needed_basis": None, "progress": None,
+        "eta_date": None, "eta_reason": None,
+        "win_rate": None, "expectancy_pct": None, "sharpe_proxy": None, "total_realized_pnl": None,
+        "metrics_n": None, "metrics_reason": None,
+        "control": {"sleeve_id": None, "excess_pct": None, "reason": None},
+        "status": "collecting", "status_reason": None, "verdict": None, "verdict_reason": None,
+        "budget": _budget(family), "doc_path": None,
+    }
+
+
+def _trade_progress(row: Dict[str, Any], n_needed: Optional[int], basis: str) -> None:
+    """Fill n_needed / n_unit=trades / progress / eta for a trades-counted row."""
+    row["n_unit"] = "trades"
+    if n_needed is None or n_needed <= 0:
+        row["n_needed"] = None
+        row["n_needed_basis"] = None
+        row["eta_reason"] = row["eta_reason"] or "no minimum n available"
+        return
+    row["n_needed"] = n_needed
+    row["n_needed_basis"] = basis
+    n = row["n_closed"]
+    if n is None:
+        row["eta_reason"] = "closed-trade count unavailable"
+        return
+    row["progress"] = min(1.0, n / n_needed)
+    row["eta_reason"] = "reached" if n >= n_needed else "no projected date for this family (no pace model)"
+
+
+def _apply_metrics(row: Dict[str, Any], st: Optional[Mapping[str, Any]]) -> None:
+    if st is None:
+        return
+    for k in ("win_rate", "expectancy_pct", "sharpe_proxy", "total_realized_pnl"):
+        row[k] = _fin(st.get(k))
+    row["metrics_n"] = _count(st.get("n_closed"))
+    row["metrics_reason"] = st.get("reason")
+
+
+def _main_row(po: Optional[Mapping[str, Any]], po_err: Optional[str],
+              freeze: Optional[Mapping[str, Any]], freeze_err: Optional[str],
+              by_sid: Mapping[str, Mapping[str, Any]]) -> Dict[str, Any]:
+    row = _blank_row(PIPELINE_ID, "main_pipeline", "main_pipeline", "main")
+    row["control"]["reason"] = "main_pipeline is the live paper strategy; it has no control sleeve"
+    row["n_unit"] = "trades"
+    if freeze is not None and freeze.get("available"):
+        row["n_closed"] = _count(freeze.get("closed_pipeline_trades"))
+        target = _count(freeze.get("target_trades"))
+        opened = freeze.get("open_pipeline_positions")
+        row["n_open"] = len(opened) if isinstance(opened, list) else None
+        _trade_progress(row, target, "freeze.target_trades (paper track-record target)")
+        if row["n_closed"] is None:
+            row["status"], row["status_reason"] = "unavailable", "freeze count unreadable"
+        elif target and row["n_closed"] >= target:
+            row["status"] = "ready"
+    else:
+        row["status"] = "unavailable"
+        row["status_reason"] = (freeze or {}).get("reason") or freeze_err or "readiness unavailable"
+        row["eta_reason"] = "track-record (freeze) count unavailable"
+    st = by_sid.get(PIPELINE_ID)
+    if st is not None:
+        _apply_metrics(row, st)
+        row["metrics_reason"] = _join(
+            row["metrics_reason"],
+            "rate metrics from paper_outcomes close rows (metrics_n); n_closed is the freeze count")
+    elif po is not None and not po_err:
+        row["metrics_reason"] = "no main_pipeline closed trades in paper_outcomes"
+    else:
+        row["metrics_reason"] = f"paper_outcomes unavailable: {po_err}" if po_err else "paper_outcomes unavailable"
+    return row
+
+
+def _sleeve_rows_from_outcomes(po: Mapping[str, Any], family: str) -> List[Dict[str, Any]]:
+    return [s for s in (po.get("strategies") or []) if isinstance(s, Mapping)
+            and s.get("family") == family and s.get("strategy_id")]
+
+
+def _module_rows(po: Optional[Mapping[str, Any]], po_err: Optional[str]) -> List[Dict[str, Any]]:
+    if po is None or po_err:
+        return []
+    min_n = _count((po.get("min_n") or {}).get("sharpe"))
+    excess_by_sid: Dict[str, Mapping[str, Any]] = {}
+    for m in po.get("modules") or []:
+        sl = (m or {}).get("sleeve") if isinstance(m, Mapping) else None
+        if isinstance(sl, Mapping) and sl.get("strategy_id"):
+            excess_by_sid[str(sl["strategy_id"])] = sl
+    rows = []
+    for st in _sleeve_rows_from_outcomes(po, "module_sleeve"):
+        sid = str(st["strategy_id"])
+        row = _blank_row(sid, "module_sleeve", "modules", "main")
+        row["n_closed"] = _count(st.get("n_closed"))
+        row["n_open"] = _count(st.get("n_open"))
+        _apply_metrics(row, st)
+        _trade_progress(row, min_n, "min_n.sharpe (paper_outcomes' minimum n for sharpe_proxy; "
+                                    "not a pre-registered sample size)")
+        if sid == CONTROL_MODULE_ID:
+            row["status"] = "control"
+            row["status_reason"] = "the seeded random-entry control every module sleeve is compared with"
+            row["control"]["reason"] = "this row is the control"
+        else:
+            sl = excess_by_sid.get(sid)
+            row["control"] = {
+                "sleeve_id": CONTROL_MODULE_ID,
+                "excess_pct": _fin((sl or {}).get("excess_vs_control_pct")),
+                "reason": (sl or {}).get("reason") if sl is not None else "no module comparison row in paper_outcomes",
+            }
+            if row["progress"] is not None and row["progress"] >= 1.0:
+                row["status"] = "ready"
+                row["status_reason"] = "min_n.sharpe reached: sharpe_proxy is measurable (not a read point)"
+        rows.append(row)
+    return rows
+
+
+def _forward_rows(po: Optional[Mapping[str, Any]], po_err: Optional[str],
+                  ft: Optional[Mapping[str, Any]], ft_err: Optional[str]) -> List[Dict[str, Any]]:
+    po_ok = po is not None and not po_err
+    stats = {str(s["strategy_id"]): s for s in _sleeve_rows_from_outcomes(po, "forward_test")} if po_ok else {}
+    ft_rows = {str(r.get("strategy_id")): r for r in ((ft or {}).get("sleeves") or [])
+               if isinstance(r, Mapping) and r.get("strategy_id")} if ft is not None and not ft_err else {}
+    min_n = _count(((po or {}).get("min_n") or {}).get("sharpe")) if po_ok else None
+    ledger_error = (ft or {}).get("ledger_error") if ft_rows else None
+    rows = []
+    for sid in sorted(set(stats) | set(ft_rows)):
+        st, fr = stats.get(sid), ft_rows.get(sid)
+        group = (fr or {}).get("strategy") or "forward_tests"
+        row = _blank_row(sid, "forward_test", str(group), "main")
+        if st is not None:
+            row["n_closed"], row["n_open"] = _count(st.get("n_closed")), _count(st.get("n_open"))
+        elif po_ok:  # a real 0 closed: the ledger has no row for this sleeve; open is unknown
+            row["n_closed"] = 0
+            held = _fin(fr.get("held_qty")) if fr is not None and not ledger_error else None
+            row["n_open"] = None if held is None else (1 if abs(held) > 1e-9 else 0)
+        elif fr is not None and not ledger_error:
+            row["n_closed"] = _count(fr.get("closed_trades"))
+            held = _fin(fr.get("held_qty"))
+            row["n_open"] = None if held is None else (1 if abs(held) > 1e-9 else 0)
+        _apply_metrics(row, st)
+        if st is None:
+            row["metrics_reason"] = ("no closed trades yet" if po_ok
+                                     else f"paper_outcomes unavailable: {po_err}")
+        _trade_progress(row, min_n, "min_n.sharpe (paper_outcomes' minimum n for sharpe_proxy; "
+                                    "not a pre-registered sample size)")
+        row["control"]["reason"] = "forward-test sleeves are compared with their backtest, not a control sleeve"
+        if row["progress"] is not None and row["progress"] >= 1.0:
+            row["status"] = "ready"
+            row["status_reason"] = "min_n.sharpe reached: sharpe_proxy is measurable (not a read point)"
+        if row["n_closed"] is None:
+            row["status"], row["status_reason"] = "unavailable", ledger_error or "paper ledger unavailable"
+        rows.append(row)
+    return rows
+
+
+def _study_index(rs: Optional[Mapping[str, Any]]) -> Dict[str, Mapping[str, Any]]:
+    return {str(c.get("study_id")): c for c in ((rs or {}).get("studies") or [])
+            if isinstance(c, Mapping) and c.get("study_id")}
+
+
+def _promotion_index(pr: Optional[Mapping[str, Any]]) -> Dict[Tuple[str, str], Mapping[str, Any]]:
+    """(study, arm) -> the newest applied / rolled_back promotion row (rows are newest first)."""
+    out: Dict[Tuple[str, str], Mapping[str, Any]] = {}
+    for r in (pr or {}).get("rows") or []:
+        if not isinstance(r, Mapping) or r.get("status") not in ("applied", "rolled_back"):
+            continue
+        key = (str(r.get("study_id")), str(r.get("arm")))
+        out.setdefault(key, r)
+    return out
+
+
+def _arm_eta(row: Dict[str, Any], card: Optional[Mapping[str, Any]], arm: str) -> None:
+    """n_needed / n_unit / eta from the study card's ``sample_eta`` (arm row). Progress
+    stays null: an arm's planned n counts entries, legs or sessions, never trades."""
+    eta = (card or {}).get("sample_eta") if card else None
+    if not isinstance(eta, Mapping):
+        row["eta_reason"] = "study sample_eta unavailable"
+        return
+    arm_row = (eta.get("arms") or {}).get(arm) if isinstance(eta.get("arms"), Mapping) else None
+    if not isinstance(arm_row, Mapping):
+        row["eta_reason"] = f"no sample_eta row for arm {arm}"
+        return
+    row["n_unit"] = _ETA_UNIT.get(str(arm_row.get("unit") or eta.get("unit")), None)
+    planned = _count(arm_row.get("planned_n"))
+    if planned is not None and planned > 0:
+        row["n_needed"] = planned
+        row["n_needed_basis"] = f"sample_eta.{eta.get('planned_n_field') or 'planned_n'} (pre-registered)"
+    row["eta_date"] = arm_row.get("eta_date")
+    row["eta_reason"] = "reached" if arm_row.get("reached") else arm_row.get("eta_unavailable_reason")
+
+
+def _apply_study_state(row: Dict[str, Any], card: Optional[Mapping[str, Any]], study_id: str, arm: str,
+                       promos: Mapping[Tuple[str, str], Mapping[str, Any]], now: datetime) -> bool:
+    """Status / verdict / control from the study card and the promotions; returns
+    True when the study's read is frozen (rate metrics may be shown)."""
+    if card is None:
+        row["status"], row["status_reason"] = "unavailable", f"study {study_id!r} not in the rule-study cards"
+        row["control"]["reason"] = "study card unavailable"
+        return False
+    row["doc_path"] = card.get("doc_path")
+    pre = card.get("preregistered") if isinstance(card.get("preregistered"), Mapping) else {}
+    control_arm = pre.get("control_arm")
+    frozen = card.get("read_state") == "frozen" and isinstance(card.get("frozen_read"), Mapping)
+    if frozen:
+        res = ((card["frozen_read"].get("results") or {}).get(arm)
+               if isinstance(card["frozen_read"].get("results"), Mapping) else None)
+        if isinstance(res, Mapping):
+            row["verdict"] = res.get("verdict")
+            row["verdict_reason"] = res.get("verdict_reason")
+    prefix = SHADOW_PREFIX if row["family"] == "shadow_arm" else RULE_ARM_PREFIX
+    if control_arm and arm != control_arm:
+        row["control"] = {"sleeve_id": f"{prefix}{study_id}/{control_arm}", "excess_pct": None,
+                          "reason": ("arm comparison is in the study's frozen read (Rule Tests)" if frozen
+                                     else f"arm comparison {NO_PEEK}")}
+    elif control_arm:
+        row["control"]["reason"] = "this row is the control"
+    else:
+        row["control"]["reason"] = "study has no control arm registered"
+
+    starts = _parse_ts(pre.get("starts_at"))
+    promo = promos.get((study_id, arm))
+    read_state = card.get("read_state")
+    if control_arm and arm == control_arm:
+        row["status"], row["status_reason"] = "control", f"the study's control arm ({arm})"
+    elif promo is not None:
+        row["status"] = "adopted" if promo.get("status") == "applied" else "rolled_back"
+        row["status_reason"] = _join(f"promotion #{promo.get('id')}: {promo.get('key')} "
+                                     f"{promo.get('value_before')} -> {promo.get('value_after')}",
+                                     promo.get("reason"))
+    elif starts is not None and starts > now.astimezone(timezone.utc):
+        row["status"], row["status_reason"] = "not_started", f"study starts {starts.isoformat()}"
+    elif frozen and row["verdict"] is not None:
+        row["status"], row["status_reason"] = "decided", card.get("read_state_detail")
+    elif read_state in _READY_READ_STATES:
+        row["status"], row["status_reason"] = "ready", card.get("read_state_detail")
+    elif read_state in _UNAVAILABLE_READ_STATES:
+        row["status"], row["status_reason"] = "unavailable", card.get("read_state_detail")
+    else:
+        row["status"] = "collecting"
+        row["status_reason"] = card.get("pause_reason") if card.get("paused") else None
+    return frozen
+
+
+def _rule_arm_rows(po: Optional[Mapping[str, Any]], po_err: Optional[str],
+                   cards: Mapping[str, Mapping[str, Any]], rs_err: Optional[str],
+                   promos: Mapping[Tuple[str, str], Mapping[str, Any]], now: datetime) -> List[Dict[str, Any]]:
+    if po is None or po_err:
+        return []
+    rows = []
+    for st in _sleeve_rows_from_outcomes(po, "rule_arm"):
+        sid = str(st["strategy_id"])
+        parsed = _parse_arm_id(sid, RULE_ARM_PREFIX)
+        study_id, arm = parsed if parsed else (None, None)
+        row = _blank_row(sid, "rule_arm", study_id, "main")
+        row["n_closed"], row["n_open"] = _count(st.get("n_closed")), _count(st.get("n_open"))
+        row["metrics_n"] = row["n_closed"]
+        if parsed is None:
+            row["status"], row["status_reason"] = "unavailable", "unparseable rule-arm id"
+            rows.append(row)
+            continue
+        card = cards.get(study_id)
+        _arm_eta(row, card, arm)
+        frozen = _apply_study_state(row, card, study_id, arm, promos, now)
+        if card is None and rs_err:
+            row["status_reason"] = f"rule studies unavailable: {rs_err}"
+        if frozen:
+            _apply_metrics(row, st)
+        else:
+            row["metrics_reason"] = f"rate metrics {NO_PEEK}"
+        rows.append(row)
+    return rows
+
+
+def _shadow_rows(cards: Mapping[str, Mapping[str, Any]],
+                 promos: Mapping[Tuple[str, str], Mapping[str, Any]], now: datetime) -> List[Dict[str, Any]]:
+    rows = []
+    for study_id, card in sorted(cards.items()):
+        pre = card.get("preregistered") if isinstance(card.get("preregistered"), Mapping) else {}
+        arms = list((pre.get("arms") or {}).keys()) if isinstance(pre.get("arms"), Mapping) else []
+        if not arms and isinstance((card.get("sample_eta") or {}).get("arms"), Mapping):
+            arms = list(card["sample_eta"]["arms"].keys())
+        progress = card.get("progress") if isinstance(card.get("progress"), Mapping) else {}
+        per_arm = progress.get("legs_per_arm") if isinstance(progress.get("legs_per_arm"), Mapping) else None
+        for arm in sorted(str(a) for a in arms):
+            row = _blank_row(f"{SHADOW_PREFIX}{study_id}/{arm}", "shadow_arm", study_id, "shadow")
+            counts = per_arm.get(arm) if per_arm is not None else None
+            if isinstance(counts, Mapping):
+                row["n_closed"] = _count(counts.get("closed"))
+                row["n_open"] = _count(counts.get("open"))
+            _arm_eta(row, card, arm)
+            _apply_study_state(row, card, study_id, arm, promos, now)
+            row["metrics_reason"] = ("shadow legs are zero-capital virtual legs: per-arm outcomes are only "
+                                     f"in the study's frozen read; before it they are {NO_PEEK}")
+            if per_arm is None and row["status"] not in ("control", "adopted", "rolled_back"):
+                row["status_reason"] = _join(row["status_reason"], "shadow leg counts unreadable")
+            rows.append(row)
+    return rows
+
+
+def _lab_rows(lab: Optional[Mapping[str, Any]], min_stats: Optional[int]) -> List[Dict[str, Any]]:
+    if not lab or not lab.get("store_open"):
+        return []
+    status = lab.get("status") or {}
+    stats = lab.get("stats") or {}
+    opened = lab.get("open") or {}
+    rows = []
+    for sid in sorted(set(lab.get("ids") or []) | set(stats) | set(opened)):
+        parts = sid[len(LAB_PREFIX):].split("/")
+        group = parts[0] if parts and parts[0] else None
+        row = _blank_row(sid, "lab", group, "lab")
+        row["doc_path"] = _doc_exists(LAB_DOC_PATH)
+        st = stats.get(sid) or {}
+        n = _count(st.get("n")) if st else 0
+        row["n_closed"] = n
+        row["n_open"] = _count(opened.get(sid, 0))
+        row["n_unit"] = "trades"
+        row["eta_reason"] = NO_LAB_REGISTRY
+        # no-peeking rule (lab_README.md): counts only until the group's pre-registered read
+        row["metrics_n"] = None
+        row["metrics_reason"] = LAB_NO_PEEK
+        if group == LAB_CONTROL_GROUP:
+            row["status"], row["status_reason"] = "control", "a lab control arm"
+            row["control"]["reason"] = "this row is the control"
+        else:
+            row["control"]["reason"] = f"lab controls: {NO_LAB_REGISTRY}"
+            if status.get("started") is False:
+                row["status"], row["status_reason"] = "not_started", f"lab starts {status.get('start_date')}"
+        rows.append(row)
+    return rows
+
+
+def _ledgers(po_err: Optional[str], lab: Optional[Mapping[str, Any]], lab_err: Optional[str],
+             rs: Optional[Mapping[str, Any]], rs_err: Optional[str]) -> Dict[str, Any]:
+    main = {"available": po_err is None, "reason": po_err}
+    if lab is None:
+        lab_block: Dict[str, Any] = {"available": False, "reason": lab_err or "lab ledger unavailable",
+                                     "started": None, "start_date": None, "arm_cash": _budget("lab")}
+    else:
+        st = lab.get("status") or {}
+        traded = bool(lab.get("stats") or lab.get("open"))
+        reason = st.get("reason")
+        if st.get("available") and (not lab.get("store_open") or not traded or st.get("started") is False):
+            reason = LAB_NOT_RUNNING
+        lab_block = {"available": bool(st.get("available")), "reason": reason,
+                     "started": st.get("started"), "start_date": st.get("start_date"),
+                     "arm_cash": _fin(st.get("arm_cash"))}
+    shadow_err = rs_err or ((rs or {}).get("error") if rs is not None else "rule studies unavailable")
+    shadow = {"available": shadow_err is None, "reason": shadow_err}
+    return {"main": main, "lab": lab_block, "shadow": shadow}
+
+
+def _track_record(freeze: Optional[Mapping[str, Any]], freeze_err: Optional[str]) -> Dict[str, Any]:
+    """From the readiness freeze block ONLY: no sleeve/shadow/rule-arm/lab number enters it."""
+    if freeze is not None and freeze.get("available"):
+        return {"closed": _count(freeze.get("closed_pipeline_trades")),
+                "target": _count(freeze.get("target_trades")),
+                "kelly_pace": freeze.get("kelly_pace"), "reason": None}
+    return {"closed": None, "target": None, "kelly_pace": None,
+            "reason": (freeze or {}).get("reason") or freeze_err or "readiness unavailable"}
+
+
+def build_experiments(payloads: Mapping[str, Any], errors: Mapping[str, Optional[str]],
+                      now: Optional[datetime] = None) -> Dict[str, Any]:
+    """Compose the C-5 list payload from already-loaded source payloads.
+
+    ``payloads[name]`` is a source's payload (None when it failed) and
+    ``errors[name]`` its failure reason (None when it loaded). Pure: no I/O."""
+    now = now or datetime.now(timezone.utc)
+    po = payloads.get("paper_outcomes")
+    po_err = errors.get("paper_outcomes") or ((po or {}).get("error") if po is not None else "not loaded")
+    rd = payloads.get("readiness")
+    freeze = rd.get("freeze") if isinstance(rd, Mapping) and isinstance(rd.get("freeze"), Mapping) else None
+    freeze_err = errors.get("readiness") or (None if freeze is not None else "readiness has no freeze block")
+    ft = payloads.get("forward_tests")
+    ft_err = errors.get("forward_tests") or (None if ft is not None else "not loaded")
+    rs = payloads.get("rule_studies")
+    rs_err = errors.get("rule_studies") or (None if rs is not None else "not loaded")
+    cards = _study_index(rs) if not rs_err else {}
+    pr = payloads.get("promotions")
+    promos = _promotion_index(pr) if pr is not None and not errors.get("promotions") else {}
+    lab = payloads.get("lab")
+    lab_err = errors.get("lab")
+    min_stats = _count(((po or {}).get("min_n") or {}).get("stats")) if po is not None else None
+    if min_stats is None:
+        try:
+            from pilots.paper_outcomes import MIN_N
+
+            min_stats = int(MIN_N["stats"])
+        except Exception:  # noqa: BLE001
+            min_stats = None
+
+    by_sid = ({str(s["strategy_id"]): s for s in (po.get("strategies") or [])
+               if isinstance(s, Mapping) and s.get("strategy_id")} if po is not None and not po_err else {})
+
+    rows: List[Dict[str, Any]] = []
+    builders: List[Tuple[str, Callable[[], List[Dict[str, Any]]]]] = [
+        ("main_pipeline", lambda: [_main_row(po, po_err, freeze, freeze_err, by_sid)]),
+        ("module_sleeve", lambda: _module_rows(po, po_err)),
+        ("forward_test", lambda: _forward_rows(po, po_err, ft, ft_err)),
+        ("rule_arm", lambda: _rule_arm_rows(po, po_err, cards, rs_err, promos, now)),
+        ("shadow_arm", lambda: _shadow_rows(cards, promos, now)),
+        ("lab", lambda: _lab_rows(lab, min_stats)),
+    ]
+    family_errors: Dict[str, str] = {}
+    for family, build in builders:
+        try:
+            rows.extend(build())
+        except Exception as exc:  # noqa: BLE001 -- one family's failure never blanks the rest
+            logger.warning("experiments: %s rows failed: %s", family, exc)
+            family_errors[family] = _err(exc)
+    rows.sort(key=lambda r: (_FAMILY_ORDER.get(r["family"], 99), r["sleeve_id"]))
+
+    sources = {name: _source(errors.get(name) is None and payloads.get(name) is not None, errors.get(name))
+               for name in ("paper_outcomes", "readiness", "forward_tests", "rule_studies", "promotions", "lab")}
+    # A payload that loaded but reports its own error is not ok either.
+    if po is not None and po.get("error"):
+        sources["paper_outcomes"] = _source(False, str(po["error"]))
+    if freeze is not None and not freeze.get("available"):
+        sources["readiness"] = _source(False, freeze.get("reason"))
+    if ft is not None and ft.get("ledger_error"):
+        sources["forward_tests"] = _source(False, str(ft["ledger_error"]))
+    if rs is not None and rs.get("error"):
+        sources["rule_studies"] = _source(False, str(rs["error"]))
+    if pr is not None and pr.get("error"):
+        sources["promotions"] = _source(False, str(pr["error"]))
+    for family, msg in family_errors.items():
+        sources[f"rows:{family}"] = _source(False, msg)
+
+    return _json_safe({
+        "generated_at": now.astimezone(timezone.utc).isoformat(),
+        "basis_note": BASIS_NOTE,
+        "track_record": _track_record(freeze, freeze_err),
+        "ledgers": _ledgers(po_err, lab, lab_err, rs, rs_err),
+        "rows": rows,
+        "sources": sources,
+    })
+
+
+def _empty(reason: str, now: Optional[datetime] = None) -> Dict[str, Any]:
+    return {
+        "generated_at": (now or datetime.now(timezone.utc)).isoformat(),
+        "basis_note": BASIS_NOTE,
+        "track_record": {"closed": None, "target": None, "kelly_pace": None, "reason": reason},
+        "ledgers": {"main": {"available": False, "reason": reason},
+                    "lab": {"available": False, "reason": reason, "started": None, "start_date": None,
+                            "arm_cash": None},
+                    "shadow": {"available": False, "reason": reason}},
+        "rows": [],
+        "sources": {},
+        "error": reason,
+    }
+
+
+def compute_experiments(*, db_url: Optional[str] = None, now: Optional[datetime] = None) -> Dict[str, Any]:
+    """The ``GET /strategy/experiments`` payload (contract C-5). ``db_url`` (the main
+    paper ledger) and ``now`` are test injection. Never raises, never writes."""
+    try:
+        now = now or datetime.now(timezone.utc)
+        loaders: Dict[str, Callable[[], Any]] = {
+            "paper_outcomes": lambda: _load_paper_outcomes(db_url),
+            "readiness": _load_readiness,
+            "forward_tests": lambda: _load_forward_tests(db_url),
+            "rule_studies": _load_rule_studies,
+            "promotions": _load_promotions,
+            "lab": lambda: _load_lab(now),
+        }
+        payloads: Dict[str, Any] = {}
+        errors: Dict[str, Optional[str]] = {}
+        for name, load in loaders.items():
+            try:
+                payloads[name] = load()
+                errors[name] = None
+            except Exception as exc:  # noqa: BLE001 -- each source degrades alone (CONSTRAINT #6)
+                logger.warning("experiments: source %s failed: %s", name, exc)
+                payloads[name] = None
+                errors[name] = _err(exc)
+        return build_experiments(payloads, errors, now)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("compute_experiments failed: %s", exc)
+        return _empty(f"experiments unavailable: {_err(exc)}", now)
+
+
+# ---------------------------------------------------------------------------
+# detail
+# ---------------------------------------------------------------------------
+def _closed_rows(engine: Any, sid: str) -> Tuple[List[Dict[str, Any]], bool]:
+    """Every closed trade of ``sid`` (oldest first) by a strategy_id-filtered query;
+    ``(rows, table_exists)``."""
+    from sqlalchemy import inspect, text
+
+    insp = inspect(engine)
+    if not insp.has_table("paper_closed_trades"):
+        return [], False
+    cols = {c["name"] for c in insp.get_columns("paper_closed_trades")}
+    extra = ", partial_close" if "partial_close" in cols else ""
+    ctx = ", exit_context_json" if "exit_context_json" in cols else ""
+    sql = ("SELECT trade_id, symbol, entry_ts, exit_ts, realized_pnl, realized_pnl_pct, close_reason"
+           f"{ctx}{extra} FROM paper_closed_trades WHERE strategy_id = :sid "  # nosec B608 -- fixed column names
+           "ORDER BY exit_ts ASC, trade_id ASC")
+    with engine.connect() as conn:
+        return [dict(r._mapping) for r in conn.execute(text(sql), {"sid": sid})], True
+
+
+def _has_any_rows(engine: Any, sid: str) -> bool:
+    from sqlalchemy import inspect, text
+
+    insp = inspect(engine)
+    with engine.connect() as conn:
+        for table in ("paper_closed_trades", "paper_positions", "paper_orders"):
+            if insp.has_table(table):
+                sql = f"SELECT 1 FROM {table} WHERE strategy_id = :sid LIMIT 1"  # nosec B608 -- fixed names
+                if conn.execute(text(sql), {"sid": sid}).first() is not None:
+                    return True
+    return False
+
+
+def _partial_fills(engine: Any, sid: str) -> Dict[str, Any]:
+    from sqlalchemy import inspect, text
+
+    try:
+        if not inspect(engine).has_table("paper_orders"):
+            return {"orders": None, "partial": None, "reason": "no paper_orders table in this ledger yet"}
+        with engine.connect() as conn:
+            row = conn.execute(text(
+                "SELECT COUNT(*), SUM(CASE WHEN LOWER(status) = 'partially_filled' THEN 1 ELSE 0 END) "
+                "FROM paper_orders WHERE strategy_id = :sid"), {"sid": sid}).first()
+        n = int(row[0] or 0) if row is not None else 0
+        return {"orders": n, "partial": int(row[1] or 0) if row is not None else 0, "reason": None}
+    except Exception as exc:  # noqa: BLE001
+        return {"orders": None, "partial": None, "reason": f"paper_orders unreadable: {_err(exc)}"}
+
+
+def _exit_session(raw: Any) -> Optional[str]:
+    import json
+
+    try:
+        ctx = json.loads(raw) if isinstance(raw, str) and raw else None
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(ctx, dict):
+        return None
+    try:
+        from pilots.paper_sessions import normalize_session
+
+        return normalize_session(ctx.get("exit_session"))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+EXCLUSIONS_UNREADABLE = "Operator exclusions could not be read; excluded trades may be listed."
+
+
+def _is_excluded(row: Mapping[str, Any]) -> bool:
+    """Raises when the operator-exclusion list cannot be read: the caller notes it."""
+    from pilots.paper_outcomes import _is_excluded as _po_excluded
+
+    return bool(_po_excluded(dict(row)))
+
+
+def _curve(rows: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int]:
+    """(curve, rows skipped for a null realized_pnl or a null exit ts)."""
+    out, cum, skipped = [], 0.0, 0
+    for r in rows:
+        pnl = _fin(r.get("realized_pnl"))
+        ts = _iso_ts(r.get("exit_ts"))
+        if pnl is None or ts is None:
+            skipped += 1
+            continue
+        cum += pnl
+        out.append({"ts": ts, "cum_realized_pnl": cum})
+    return out, skipped
+
+
+def _downsample(curve: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Optional[int]]:
+    """``(curve, original_count_or_None)``: a curve above CURVE_MAX_POINTS keeps its
+    first and last point and evenly spaced points between; shorter curves pass
+    through untouched (``None``)."""
+    n = len(curve)
+    if n <= CURVE_MAX_POINTS:
+        return curve, None
+    last = CURVE_MAX_POINTS - 1
+    idx = sorted({round(i * (n - 1) / last) for i in range(CURVE_MAX_POINTS)})
+    return [curve[i] for i in idx], n
+
+
+def _rule_arm_withheld(sid: str) -> Optional[str]:
+    """None when the arm's study read is frozen; else the reason its outcomes are withheld
+    (fails closed: an unreadable study is treated as not frozen)."""
+    parsed = _parse_arm_id(sid, RULE_ARM_PREFIX)
+    if parsed is None:
+        return f"rule-arm outcomes {NO_PEEK} (unparseable rule-arm id)"
+    try:
+        rs = _load_rule_studies()
+        card = _study_index(rs).get(parsed[0])
+    except Exception as exc:  # noqa: BLE001
+        return f"rule-arm outcomes {NO_PEEK} (rule studies unavailable: {_err(exc)})"
+    if card is not None and card.get("read_state") == "frozen" and isinstance(card.get("frozen_read"), Mapping):
+        return None
+    return f"rule-arm outcomes {NO_PEEK}"
+
+
+def _trade_view(r: Mapping[str, Any]) -> Dict[str, Any]:
+    pc = r.get("partial_close")
+    return {
+        "symbol": r.get("symbol"),
+        "entry_ts": _iso_ts(r.get("entry_ts")),
+        "exit_ts": _iso_ts(r.get("exit_ts")),
+        "realized_pnl_pct": _fin(r.get("realized_pnl_pct")),
+        "realized_pnl": _fin(r.get("realized_pnl")),
+        "close_reason": r.get("close_reason"),
+        "partial_close": None if pc is None else bool(pc),
+        "exit_session": _exit_session(r.get("exit_context_json")),
+    }
+
+
+def _detail_shell(sleeve_id: Any, ledger: Optional[str], reason: Optional[str], available: bool) -> Dict[str, Any]:
+    return {
+        "sleeve_id": sleeve_id, "ledger": ledger, "available": available, "reason": reason,
+        "family": None, "control_sleeve_id": None,
+        "trades": [], "equity_curve": [], "control_curve": [],
+        "control_curve_reason": "no control sleeve for this family",
+        "curve_basis": CURVE_BASIS, "curve_skipped": 0, "curve_downsampled": None,
+        "partial_fills": {"orders": None, "partial": None, "reason": reason},
+        "impact": {"bps": None, "reason": IMPACT_REASON},
+        "independence": {"effective_n": None, "n": None, "reason": "independence is measured for main_pipeline only"},
+        "backtest": {"sharpe": None, "win_rate": None, "reason": "backtest figures exist for forward-test sleeves only"},
+    }
+
+
+def _independence_reason(reasons: Any) -> Optional[str]:
+    """``independence.reasons`` is a mapping (validation/cluster_bootstrap.py); a list is tolerated."""
+    if isinstance(reasons, Mapping):
+        vals = [str(v) for v in reasons.values() if v]
+    elif isinstance(reasons, (list, tuple)):
+        vals = [str(v) for v in reasons if v]
+    else:
+        return None
+    return _join(*vals)
+
+
+def _independence() -> Dict[str, Any]:
+    try:
+        rd = _load_readiness()
+        freeze = rd.get("freeze") if isinstance(rd, Mapping) else None
+        if not isinstance(freeze, Mapping) or not freeze.get("available"):
+            return {"effective_n": None, "n": None,
+                    "reason": (freeze or {}).get("reason") or "readiness freeze block unavailable"}
+        quality = freeze.get("quality")
+        ind = quality.get("independence") if isinstance(quality, Mapping) else None
+        if not isinstance(quality, Mapping) or quality.get("error"):
+            return {"effective_n": None, "n": None,
+                    "reason": f"freeze quality unavailable: {(quality or {}).get('error')}"}
+        if not isinstance(ind, Mapping) or ind.get("error"):
+            return {"effective_n": None, "n": None,
+                    "reason": f"independence unavailable: {(ind or {}).get('error')}"}
+        return {"effective_n": _fin(ind.get("effective_n")), "n": _count(ind.get("n_trades")),
+                "reason": _independence_reason(ind.get("reasons"))}
+    except Exception as exc:  # noqa: BLE001
+        return {"effective_n": None, "n": None, "reason": f"readiness unavailable: {_err(exc)}"}
+
+
+def _backtest(sid: str, db_url: Optional[str]) -> Dict[str, Any]:
+    try:
+        po = _load_paper_outcomes(db_url)
+        if po.get("error"):
+            return {"sharpe": None, "win_rate": None, "reason": f"paper_outcomes unavailable: {po['error']}"}
+        row = next((f for f in po.get("forward_tests") or [] if f.get("strategy_id") == sid), None)
+        if row is None:
+            return {"sharpe": None, "win_rate": None, "reason": "no closed trades for this sleeve in paper_outcomes yet"}
+        return {"sharpe": _fin(row.get("backtest_sharpe")), "win_rate": _fin(row.get("backtest_win_rate")),
+                "reason": row.get("reason")}
+    except Exception as exc:  # noqa: BLE001
+        return {"sharpe": None, "win_rate": None, "reason": f"paper_outcomes unavailable: {_err(exc)}"}
+
+
+def _shadow_known(study_id: str, arm: str) -> bool:
+    try:
+        from execution import rule_studies as _rs
+
+        return any(s.study_id == study_id and arm in s.arms for s in _rs.RULE_STUDIES)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _control_for(sid: str, family: str) -> Optional[str]:
+    if family == "module_sleeve" and sid != CONTROL_MODULE_ID:
+        return CONTROL_MODULE_ID
+    return None
+
+
+def compute_experiment_detail(sleeve_id: Any, *, db_url: Optional[str] = None) -> Dict[str, Any]:
+    """The ``GET /strategy/experiments/detail`` payload. An unknown or non-experiment
+    ``sleeve_id`` is ``available: false`` (never a 404). Never raises, never writes."""
+    try:
+        return _json_safe(_detail(sleeve_id, db_url))
+    except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
+        logger.warning("experiment detail failed: %s", exc)
+        return _detail_shell(sleeve_id if isinstance(sleeve_id, str) else None, None,
+                             f"experiment detail unavailable: {_err(exc)}", False)
+
+
+def _detail(sleeve_id: Any, db_url: Optional[str]) -> Dict[str, Any]:
+    if not isinstance(sleeve_id, str) or not sleeve_id.strip() or len(sleeve_id) > _MAX_SLEEVE_ID_LEN:
+        return _detail_shell(sleeve_id if isinstance(sleeve_id, str) else None, None,
+                             "unknown sleeve_id", False)
+    sid = sleeve_id.strip()
+    family = _family_of(sid)
+    if family not in FAMILIES:
+        return _detail_shell(sid, None, "unknown sleeve_id (not an experiment sleeve)", False)
+
+    if family == "shadow_arm":
+        parsed = _parse_arm_id(sid, SHADOW_PREFIX)
+        if parsed is None or not _shadow_known(*parsed):
+            return _detail_shell(sid, "shadow", "unknown sleeve_id", False)
+        out = _detail_shell(sid, "shadow", None, True)
+        out["family"] = family
+        out["reason"] = ("Shadow legs are zero-capital virtual legs: they place no orders, and per-leg "
+                         f"outcomes are {NO_PEEK}.")
+        out["partial_fills"] = {"orders": None, "partial": None, "reason": "shadow legs place no orders"}
+        return out
+
+    ledger = "lab" if family == "lab" else "main"
+    store = None
+    try:
+        if ledger == "lab":
+            from execution import paper_lab_ledger as _pll
+
+            store = _pll.open_lab_store(readonly=True, shared_engine=True)
+            if store is None:
+                _url, why = _pll.lab_ledger_url()
+                return _detail_shell(sid, "lab", why or LAB_NOT_RUNNING, False)
+        else:
+            from data.paper_account_store import PaperAccountStore
+
+            store = PaperAccountStore(_main_db_url(db_url), readonly=True, shared_engine=True)
+        engine = store.engine
+
+        known = sid == PIPELINE_ID or _has_any_rows(engine, sid)
+        if not known and family == "forward_test":
+            known = True  # a registered sleeve (family_of checked the registry): a real empty history
+        if not known:
+            return _detail_shell(sid, ledger, "unknown sleeve_id (no paper rows for it in this ledger)", False)
+
+        out = _detail_shell(sid, ledger, None, True)
+        out["family"] = family
+        withheld = LAB_NO_PEEK if family == "lab" else (
+            _rule_arm_withheld(sid) if family == "rule_arm" else None)
+        if withheld is not None:  # no-peeking rule: no trades or curves before the frozen read
+            out["trades"], out["equity_curve"], out["control_curve"] = [], [], None
+            out["control_curve_reason"] = withheld
+            out["reason"] = withheld
+            out["partial_fills"] = _partial_fills(engine, sid)
+            return out
+        rows, has_table = _closed_rows(engine, sid)
+        excluded = 0
+        exclusions_unreadable = False
+        if sid == PIPELINE_ID:
+            try:
+                kept = [r for r in rows if not _is_excluded({**r, "strategy_id": sid})]
+                excluded = len(rows) - len(kept)
+                rows = kept
+            except Exception:  # noqa: BLE001 -- fail open is disclosed, never silent
+                exclusions_unreadable = True
+        out["trades"] = [_trade_view(r) for r in reversed(rows[-TRADES_LIMIT:])]
+        curve, skipped = _curve(rows)
+        out["equity_curve"], down = _downsample(curve)
+        out["curve_skipped"] = skipped
+        out["curve_downsampled"] = down
+        if skipped:
+            out["curve_basis"] = (f"{CURVE_BASIS} {skipped} closed trade(s) with no realized P&L "
+                                  "or exit time are left out of the curve.")
+        notes = []
+        if exclusions_unreadable:
+            notes.append(EXCLUSIONS_UNREADABLE)
+        if not has_table:
+            notes.append("no paper_closed_trades table in this ledger yet")
+        if excluded:
+            notes.append(f"{excluded} operator-excluded trade(s) left out (EXCLUDED_TRADES)")
+        if len(rows) > TRADES_LIMIT:
+            notes.append(f"newest {TRADES_LIMIT} of {len(rows)} closed trades listed; the curve uses all")
+        out["reason"] = _join(*notes)
+
+        control = _control_for(sid, family)
+        out["control_sleeve_id"] = control
+        if control is not None:
+            c_rows, _ = _closed_rows(engine, control)
+            c_curve, _ = _curve(c_rows)
+            out["control_curve"], c_down = _downsample(c_curve)
+            if c_down is not None:
+                out["curve_downsampled"] = max(c_down, out["curve_downsampled"] or 0)
+            out["control_curve_reason"] = None if c_rows else f"{control} has no closed trades yet"
+        out["partial_fills"] = _partial_fills(engine, sid)
+        if family == "main_pipeline":
+            out["independence"] = _independence()
+        if family == "forward_test":
+            out["backtest"] = _backtest(sid, db_url)
+        return out
+    finally:
+        if store is not None:
+            _release(store)

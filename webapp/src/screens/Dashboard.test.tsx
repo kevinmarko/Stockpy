@@ -1,7 +1,7 @@
 import { render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Dashboard } from "./Dashboard";
+import { Dashboard, executionModeLabel } from "./Dashboard";
 import { api } from "../api/client";
 import { ApiError, type ObservabilitySummary } from "../api/types";
 import {
@@ -71,7 +71,7 @@ describe("Dashboard screen (R1)", () => {
   });
 
   // T1.1: Mount and render checking
-  it("renders the Today title, the four cockpit widgets on top, and the standard widgets below", async () => {
+  it("renders the Today title, the cycle story (strip, feed, track record), the cockpit widgets, and the standard widgets below", async () => {
     renderDashboard();
     const title = await screen.findByTestId("dashboard-title");
     expect(title).toHaveTextContent("Today");
@@ -80,10 +80,14 @@ describe("Dashboard screen (R1)", () => {
       "widget-needs-attention",
       "widget-system-health",
       "widget-today-decisions",
-      "widget-freeze-progress",
     ]) {
       expect(within(grid).getByTestId(id)).toBeInTheDocument();
     }
+    const story = screen.getByTestId("today-story-row");
+    expect(within(story).getByTestId("widget-change-feed")).toBeInTheDocument();
+    expect(within(story).getByTestId("widget-freeze-progress")).toBeInTheDocument();
+    expect(screen.getByTestId("widget-cycle-steps")).toBeInTheDocument();
+    expect(screen.getByTestId("today-header")).toHaveTextContent("Last cycle:");
     expect(screen.getByTestId("widget-portfolio-summary")).toBeInTheDocument();
     expect(screen.getByTestId("widget-performance-curve")).toBeInTheDocument();
     expect(screen.getByTestId("widget-activity-feed")).toBeInTheDocument();
@@ -158,5 +162,23 @@ describe("Dashboard screen — Liquidate/Rebalance moved to Portfolio", () => {
     await screen.findByTestId("portfolio-refresh-btn");
     expect(screen.queryByRole("button", { name: "Liquidate" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Rebalance" })).not.toBeInTheDocument();
+  });
+});
+
+describe("Dashboard cycle header: execution mode label", () => {
+  it("advisory-only is 'Advisory only (no orders)'", () => {
+    expect(executionModeLabel({ advisory_only: true, paper_trading: false })).toBe("Advisory only (no orders)");
+    expect(executionModeLabel({ advisory_only: true, paper_trading: true })).toBe("Advisory only (no orders)");
+  });
+
+  it("paper is 'Paper trading'", () => {
+    expect(executionModeLabel({ advisory_only: false, paper_trading: true })).toBe("Paper trading");
+  });
+
+  it("both flags off says the pipeline places no orders, never a bare 'live'", () => {
+    const t = executionModeLabel({ advisory_only: false, paper_trading: false });
+    expect(t).toContain("the pipeline places no orders");
+    expect(t).toContain("Robinhood queue");
+    expect(t).not.toBe("live");
   });
 });

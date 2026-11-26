@@ -74,6 +74,10 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     # (today, output_dir) / (since), not by the DB or settings a test redirects.
     ProcessCache("pilots.rule_studies", "_cache", "container", None),
     ProcessCache("pilots.entry_decisions", "_cache", "container", None),
+    # GET /readiness 60 s TTL cache (pilots.readiness.cached_readiness): the payload is
+    # derived from the test-redirected paper DB, but the key (a single slot) does not
+    # capture it.
+    ProcessCache("pilots.readiness", "_cache", "container", None),
     # Lazy-prophet import failure: once set, every later Prophet forecast on the
     # worker is NaN without retrying the import. A test that blocks the import
     # (``sys.modules["prophet"] = None``) would otherwise leave real-prophet tests
@@ -82,6 +86,9 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     # GET /strategy/rule-studies/{study_id}/detail TTL cache (30 s): keyed by
     # study_id, not by the DB or OUTPUT_DIR a test redirects.
     ProcessCache("pilots.rule_study_lab", "_cache", "container", None),
+    # GET /diagnostics/{id} TTL cache (300 s): keyed by diagnostic id only, not by
+    # the DB, OUTPUT_DIR or settings a test redirects.
+    ProcessCache("shared.research_diagnostics", "_cache", "container", None),
     # In-memory copy of each sector-embedding cache file, keyed by path: a test
     # that patches _EMBEDDING_CACHE_PATH to a tmp file fills it with fake vectors.
     ProcessCache("data.sector_embeddings", "_EMBEDDING_CACHE", "container", None),
@@ -221,6 +228,7 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
         # _market_holidays still returns the holiday index it was built from.
         "data.historical_store:_SESSIONS_CACHE",
         "forecasting.forecast_tracker:_due_of_ts_str", "forecasting.forecast_tracker:_et_day_of_ts_str",
+        "shared.research_diagnostics:_compute_locks",  # per-card-id lock registry: holds locks, never data
         "pilots.scan_config_store:_CONFIG_CACHE",  # key = file path, value stamped with (mtime, size)
         "pilots.settings_meta:_cache", "scripts.clean_forecast_ledger:_et_day_for_hour",
         "shared.observability_telemetry:_cached_process", "sizing.kelly:_BOOTSTRAP_MEMO",  # key = returns bytes + parameters

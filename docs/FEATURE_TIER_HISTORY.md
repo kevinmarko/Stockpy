@@ -2593,3 +2593,18 @@ Defaults changed: `HMM_INFLATION_FEATURE_ENABLED` and `HMM_VOL_TERM_SPREAD_FEATU
 ### 2026-11-23 Scoring Edge Ratio: model trades, measurable holds, minimum 10, shrinkage
 
 Bug fixes from the paper-feedback review (operator-approved). The realized Edge Ratio that `edge_garch` scores (±15 points on both the paper pipeline and the live queue since #1284) now: keeps model trades only (`build_scoring_edge_ratio_map` → `execution/model_trade_policy.py::filter_model_trades`, no date cut); skips a trade whose entry predates the symbol's first bar, a one-session hold on daily bars, and on daily bars an entry price outside the entry session's range widened by the new `EDGE_RATIO_SCALE_TOLERANCE` (0.02; catches splits, not a small dividend re-adjustment); needs `EDGE_RATIO_SCORING_MIN_TRADES` = 10 measurable trades (was 3); and is shrunk toward 1.0 by the new `EDGE_RATIO_SCORING_PRIOR_TRADES` (10) before thresholding. The lookback now counts measurable trades, as its docstring always said. Dynamic weights: `signals/dynamic_weights.py::MODULE_DEFINITION_CUTOVERS = {"edge_garch": "2026-11-24"}` keeps edge_garch's live IC window to post-cut-over panel days (it reads `immature` for a while). Docs: `docs/signals/edge_garch.md`, `docs/architecture/simulation-eval-reporting.md`, `docs/architecture/validation-and-signals.md`. Tests: `tests/test_edge_ratio_scoring_inputs.py`, `tests/test_dynamic_signal_weights_ic.py`.
+
+### 2026-11-26 UI rewire: cycle story on Today, Experiments tab, Diagnostics bench
+
+Enhancement to existing screens plus read-only backend routes; no setting added or changed (no defaults changed). Backend: the
+runner records one row per step in `ctx.step_records` and `main_orchestrator` writes `OUTPUT_DIR/cycle_steps.json` from its
+`finally` (full mode, skipped on synthetic data, written even when a step timed out); new fail-open read routes
+`GET /pipeline/last-cycle`, `/pilots/paper-broker/corporate-actions`, `/today/changes`, `/strategy/experiments` (+ `/detail`) and
+`/diagnostics` (+ `/{id}`); `pilots/readiness.py::cached_readiness` (60 s) and a 300 s diagnostics cache;
+`scripts/paper_cost_calibration.py --json-out`. Webapp: Today shows the last cycle step by step and a "since you last looked"
+change feed (per-viewer last-seen in `localStorage`) beside an expanded track-record card; Strategies gets an Experiments tab with a
+native-`<dialog>` sleeve drawer; Research gets a Diagnostics bench; Paper Broker gets a Corporate actions tab. Honesty rules: rule,
+shadow and lab arms stay count-only until the study's read is frozen (no peeking), no sleeve/arm count enters the track record or
+Kelly, unknown values are `null` with a reason. Docs: `docs/architecture/{observability-and-apis,webapp-and-gui,
+orchestration-entrypoints,testing}.md`, `docs/RUNBOOK.md` section 3.24, `docs/HOW_TO_GUIDE.md`. Plan:
+`.claude/ui_rewire_cockpit_experiments_diagnostics_implementation_plan.md`.

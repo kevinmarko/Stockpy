@@ -29,8 +29,11 @@ outside its ``__main__`` block.
 """
 from __future__ import annotations
 
+import copy
 import logging
 import math
+import threading
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
@@ -131,3 +134,72 @@ def readiness(now: Optional[datetime] = None) -> Dict[str, Any]:
         "freeze": _block(freeze_status),
         "track_record": _block(track_record_gate),
     }
+
+
+# ---------------------------------------------------------------------------
+# Route-level TTL cache (C-4)
+# ---------------------------------------------------------------------------
+# ``readiness()`` runs the 10,000-draw independence bootstrap inside
+# ``collect_status``; the Today cockpit, the Experiments hub and the
+# Diagnostics bench all read it, so the default (argument-free) call is cached
+# for ``CACHE_TTL_SECONDS``. Only a "successful" payload is stored: both blocks
+# available and ``freeze.quality`` not carrying an ``error`` key. An
+# unavailable or degraded payload is recomputed on the next call, so a card
+# never repeats a stale "unavailable" for a minute. Injected ``now`` is a test
+# argument and bypasses the cache (call ``readiness()`` directly).
+CACHE_TTL_SECONDS = 60.0
+
+_cache_lock = threading.Lock()
+# Single-flight: one cold-cache compute at a time (the bootstrap is ~10,000 draws).
+# Never held while serving a cached copy.
+_compute_lock = threading.Lock()
+_cache: Dict[str, Any] = {}  # {"expires": monotonic seconds, "payload": dict}
+
+
+def clear_cache() -> None:
+    """Drop the cached readiness payload (tests; operators never need it)."""
+    with _cache_lock:
+        _cache.clear()
+
+
+def _is_successful(payload: Any) -> bool:
+    """True when ``payload`` is safe to serve for a minute (see module note)."""
+    try:
+        freeze = payload["freeze"]
+        track = payload["track_record"]
+        if not (freeze.get("available") is True and track.get("available") is True):
+            return False
+        quality = freeze.get("quality")
+        return not (isinstance(quality, dict) and "error" in quality)
+    except Exception:  # noqa: BLE001 -- anything odd is "not successful"
+        return False
+
+
+def _cache_get() -> Any:
+    now = time.monotonic()
+    with _cache_lock:
+        hit = _cache.get("entry")
+        if hit is not None:
+            if hit["expires"] > now:
+                return copy.deepcopy(hit["payload"])
+            _cache.pop("entry", None)
+    return None
+
+
+def cached_readiness() -> Dict[str, Any]:
+    """:func:`readiness` through the 60 s TTL cache. Same shape, never raises
+    beyond what ``readiness()`` itself raises (it contains its own blocks).
+    Returns a private deep copy, so a caller may edit it freely."""
+    cached = _cache_get()
+    if cached is not None:
+        return cached
+    with _compute_lock:
+        cached = _cache_get()  # double-check: another caller may have filled it
+        if cached is not None:
+            return cached
+        payload = readiness()
+        if _is_successful(payload):
+            with _cache_lock:
+                _cache["entry"] = {"expires": time.monotonic() + CACHE_TTL_SECONDS,
+                                   "payload": copy.deepcopy(payload)}
+        return payload

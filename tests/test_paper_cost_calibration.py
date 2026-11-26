@@ -395,6 +395,55 @@ class TestCli:
         assert hashlib.sha256(db.read_bytes()).hexdigest() == before
         assert "| all | all fills | 45 |" in capsys.readouterr().out
 
+    def test_json_out_writes_strict_json_of_the_report(self, tmp_path, capsys):
+        fx = _write_fixture(tmp_path, _planted_fills()
+                            + [_fill("NOBARS", "buy", 5.0, _et(10, 0, 30), oid="nob")])
+        jout = tmp_path / "diagnostics" / "paper_cost_calibration.json"
+        rc = cli.main(["--fills-json", str(fx["fills"]), "--bars-dir", str(fx["bars"]),
+                       "--market-caps", str(fx["caps"]), "--draws", "200", "--json-out", str(jout)])
+        assert rc == 0
+        out = capsys.readouterr()
+        assert "| all | all fills | 45 |" in out.out  # the markdown still goes to stdout
+
+        def _reject(c):
+            raise ValueError(f"non-strict JSON constant {c}")
+
+        data = json.loads(jout.read_text(encoding="utf-8"), parse_constant=_reject)
+        assert data["n_measured"] == 45 and data["n_unmeasured"] == 1
+        assert datetime.fromisoformat(data["generated_at"]).tzinfo is not None
+        allb = next(b for b in data["buckets"] if b["dimension"] == "all")
+        assert allb["bucket"] == "all fills" and allb["n"] == 45 and isinstance(allb["verdict"], str)
+        assert isinstance(allb["realized_ci"], list) and len(allb["realized_ci"]) == 2
+        big = next(b for b in data["buckets"] if b["dimension"] == "tier" and b["bucket"] == "large_cap")
+        assert big["verdict"] == pcc.VERDICT_TOO_CHEAP
+        m0 = data["measured"][0]
+        assert {"order_id", "realized_bps", "model_total_bps", "gap_bps", "reference"} <= set(m0)
+        assert datetime.fromisoformat(m0["filled_at"]).tzinfo is not None
+        assert data["unmeasured"][0]["symbol"] == "NOBARS" and data["unmeasured"][0]["reason"]
+        assert data["params"]["interval_label"] == "1min"
+        assert not (jout.parent / (jout.name + ".tmp")).exists()
+
+    def test_json_out_unwritable_exits_2(self, tmp_path, capsys):
+        fx = _write_fixture(tmp_path, _planted_fills())
+        blocker = tmp_path / "file"
+        blocker.write_text("x", encoding="utf-8")
+        rc = cli.main(["--fills-json", str(fx["fills"]), "--bars-dir", str(fx["bars"]), "--draws", "200",
+                       "--json-out", str(blocker / "sub" / "out.json")])
+        assert rc == 2 and "could not write --json-out" in capsys.readouterr().err
+
+    def test_report_to_dict_nan_is_null(self):
+        b = pcc.BucketStats(dimension="all", bucket="all fills", n=1, realized_median=float("nan"),
+                            realized_q25=None, realized_q75=None, realized_mean=np.float64("nan"),
+                            realized_ci=(1.0, float("inf")), model_median=None, n_compared=0,
+                            gap_mean=None, gap_ci=None, verdict=pcc.VERDICT_TOO_FEW)
+        d = pcc.report_to_dict(pcc.CalibrationReport(measured=[], unmeasured=[], buckets=[b], params={"k": 1}),
+                               generated_at=datetime(2026, 11, 26, 12, 0, tzinfo=timezone.utc))
+        json.dumps(d, allow_nan=False)
+        assert d["generated_at"] == "2026-11-26T12:00:00+00:00"
+        assert d["buckets"][0]["realized_median"] is None and d["buckets"][0]["realized_mean"] is None
+        assert d["buckets"][0]["realized_ci"] == [1.0, None]
+        assert (d["n_measured"], d["n_unmeasured"], d["params"]) == (0, 0, {"k": 1})
+
     def test_cli_imports_no_writer(self):
         """The CLI and core module never reference a store write method."""
         for path in ("scripts/paper_cost_calibration.py", "validation/paper_cost_calibration.py"):

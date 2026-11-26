@@ -29,8 +29,12 @@ Examples::
     python -m scripts.paper_cost_calibration --fills-json fills.json \\
         --bars-dir bars/ --market-caps caps.csv
 
+``--json-out PATH`` also writes the report as strict JSON (NaN -> null,
+``validation.paper_cost_calibration.report_to_dict``); the Pilots API
+Diagnostics bench reads ``OUTPUT_DIR/diagnostics/paper_cost_calibration.json``.
+
 Exit codes: 0 = report written (even when every fill is unmeasured);
-2 = bad arguments or an unreadable input file.
+2 = bad arguments, an unreadable input file or an unwritable ``--json-out``.
 """
 from __future__ import annotations
 
@@ -279,6 +283,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help=f"Compared fills a bucket needs for a verdict (default {pcc.MIN_FILLS_FOR_VERDICT}).")
 
     p.add_argument("--out", type=Path, help="Write the markdown here instead of stdout.")
+    p.add_argument("--json-out", type=Path,
+                   help="Also write the report as JSON here (NaN -> null), e.g. "
+                        "$OUTPUT_DIR/diagnostics/paper_cost_calibration.json for the Diagnostics bench.")
     return p
 
 
@@ -352,6 +359,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"wrote {out} ({len(report.measured)} measured, {len(report.unmeasured)} unmeasured)", file=sys.stderr)
     else:
         sys.stdout.write(text)
+    if args.json_out:
+        jout = args.json_out.expanduser()
+        try:
+            jout.parent.mkdir(parents=True, exist_ok=True)
+            tmp = jout.with_name(jout.name + ".tmp")
+            tmp.write_text(json.dumps(pcc.report_to_dict(report), indent=2, allow_nan=False), encoding="utf-8")
+            tmp.replace(jout)
+        except (OSError, ValueError) as exc:
+            print(f"error: could not write --json-out {jout}: {exc}", file=sys.stderr)
+            return 2
+        print(f"wrote {jout}", file=sys.stderr)
     return 0
 
 

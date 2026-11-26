@@ -3,7 +3,7 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 import { MemoryRouter } from "react-router";
 import { PaperBroker } from "./PaperBroker";
 import { api } from "../api/client";
-import { MOCK_PAPER_PORTFOLIO, MOCK_PAPER_PORTFOLIO_ERROR, mockPaperPositionNotHeld } from "../api/mock";
+import { MOCK_CORPORATE_ACTIONS, MOCK_PAPER_PORTFOLIO, MOCK_PAPER_PORTFOLIO_ERROR, mockPaperPositionNotHeld } from "../api/mock";
 import type { PaperBrokerOrder, PaperPortfolioResponse, PaperSessionStatus } from "../api/types";
 
 /** An empty, healthy portfolio (no positions) for tests that are about something else. */
@@ -52,6 +52,7 @@ vi.mock("../api/client", async (importOriginal) => {
       resetPaperBroker: vi.fn(),
       getThresholds: vi.fn(() => Promise.resolve({ VRP: 0, MAX_KELLY: 0, VIX_HIGH: 0, OPTION_MIN_IVR: 0, REGIME_LOOKAHEAD_DAYS: 0, fmp_paper_starting_cash: 1000000 })),
       getPaperBrokerSession: vi.fn(),
+      getCorporateActions: vi.fn(),
       // Quick Trade (any FMP-quotable symbol) + the SymbolInput it uses.
       getDataQuotes: vi.fn(),
       postPaperEquityOrder: vi.fn(),
@@ -310,6 +311,34 @@ describe("PaperBroker", () => {
     );
     expect(await screen.findByTestId("paper-view-controls")).toHaveAttribute("aria-selected", "true");
     expect(document.getElementById("trade-quality-controls")).not.toBeNull();
+  });
+
+  it("the Corporate actions tab is deep-linkable (?view=corporate-actions) and renders attention first", async () => {
+    vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({ equity: 100000, cash: 100000, buying_power: 100000 });
+    vi.mocked(api.getPaperBrokerOrders).mockResolvedValue([]);
+    vi.mocked(api.getCorporateActions).mockResolvedValue(MOCK_CORPORATE_ACTIONS);
+    render(
+      <MemoryRouter initialEntries={["/paper-broker?view=corporate-actions"]}>
+        <PaperBroker />
+      </MemoryRouter>
+    );
+    expect(await screen.findByTestId("paper-view-corporate-actions")).toHaveAttribute("aria-selected", "true");
+    expect(await screen.findByTestId("ca-panel")).toBeInTheDocument();
+    expect(screen.getByTestId("ca-attention")).toHaveTextContent("split_type_blank");
+    expect(api.getCorporateActions).toHaveBeenCalledTimes(1);
+  });
+
+  it("the Corporate actions tab does not fetch until it is opened", async () => {
+    vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({ equity: 100000, cash: 100000, buying_power: 100000 });
+    vi.mocked(api.getPaperBrokerOrders).mockResolvedValue([]);
+    vi.mocked(api.getCorporateActions).mockResolvedValue(MOCK_CORPORATE_ACTIONS);
+    render(
+      <MemoryRouter>
+        <PaperBroker />
+      </MemoryRouter>
+    );
+    fireEvent.click(await screen.findByTestId("paper-view-corporate-actions"));
+    expect(await screen.findByTestId("ca-panel")).toBeInTheDocument();
   });
 
   it("Buy in the position workbench hands the symbol to Quick Trade", async () => {

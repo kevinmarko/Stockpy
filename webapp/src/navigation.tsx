@@ -39,6 +39,8 @@ import {
   AppWindow,
   CircleHelp,
   Settings,
+  Trophy,
+  Stethoscope,
 } from "lucide-react";
 import { useCustomViews } from "./customViews";
 
@@ -319,6 +321,15 @@ export const NAV_ITEMS: NavItem[] = [
     section: "strategies",
     description: "The pre-registered paper rule studies: progress toward each read, arms, entries and adoption controls.",
   },
+  {
+    to: strategiesTab("experiments"),
+    label: "Experiments",
+    tabLabel: "Experiments",
+    ico: Trophy,
+    match: (p) => p.startsWith(strategiesTab("experiments")),
+    section: "strategies",
+    description: "Every paper sleeve and rule-study arm against its control, with a detail drawer per sleeve.",
+  },
   // Research
   {
     to: "/marketplace",
@@ -388,6 +399,14 @@ export const NAV_ITEMS: NavItem[] = [
     match: (p) => p.startsWith("/research/trends"),
     section: "research",
     description: "Google search interest for a ticker, shown step by step so you can check the work.",
+  },
+  {
+    to: "/research/diagnostics",
+    label: "Diagnostics Bench",
+    ico: Stethoscope,
+    match: (p) => p.startsWith("/research/diagnostics"),
+    section: "research",
+    description: "Read-only checks on whether the track record, signals and cost model can be trusted.",
   },
   {
     to: "/data-explorer",

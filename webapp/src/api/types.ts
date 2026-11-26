@@ -3531,6 +3531,25 @@ export interface FreezeQuality {
   };
   closed_vs_open: { closed_pipeline_trades: number; open_pipeline_positions: number };
   mark_source: string;
+  /** Session-clustered independence of the counted trades
+   * (`scripts/feature_freeze_status.py::independence_stats`); `{error}` when it failed.
+   * Optional: an older backend does not send it. */
+  independence?: IndependenceStats | { error: string };
+}
+
+/** `validation/cluster_bootstrap.py::cluster_bootstrap_stats` as the freeze report forwards
+ * it. Only the fields the UI renders are typed. `effective_n` is null (with a `reasons`
+ * entry) when the sample is too small or degenerate — never a fabricated number. */
+export interface IndependenceStats {
+  n_trades: number;
+  n_clusters: number;
+  design_effect: number | null;
+  effective_n: number | null;
+  effective_n_ci: { low: number; high: number } | null;
+  effective_n_caveat: string;
+  reasons: Record<string, string>;
+  notes: string[];
+  cluster_unit?: string;
 }
 
 export interface FreezeStatusAvailable {
@@ -3551,6 +3570,11 @@ export interface FreezeStatusAvailable {
   /** Informational only — never affects `freeze_can_end`. `{error}` when the
    * quality report itself failed. */
   quality: FreezeQuality | { error: string };
+  /** How fast the Kelly sample fills (`sizing/kelly_pace.py`). Top level under `freeze`;
+   * null/absent when the read failed or the backend predates it. */
+  kelly_pace?: KellyPace | null;
+  /** Open pipeline positions whose entry cost is unrecorded; null = could not be read. */
+  entry_costs_unrecorded_open?: number | null;
 }
 
 export interface TrackRecordAvailable {
@@ -5983,4 +6007,352 @@ export interface EntryDecisionsResponse {
   study: EntryDecisionStudyGate | null;
   fill_freshness: EntryDecisionFillFreshness;
   registered_studies: Record<string, EntryDecisionRegisteredStudy> | null;
+}
+
+// ── FE-2: Experiments + Diagnostics ──────────────────────────────────────────
+// Contracts C-5 (GET /strategy/experiments[/detail]) and C-6 (GET /diagnostics[/{id}])
+// from .claude/ui_rewire_cockpit_experiments_diagnostics_implementation_plan.md.
+// Every *_pct, win_rate and progress is a FRACTION (0.009 = 0.9%): format with fmtPct.
+// A value the backend could not measure is null with a reason (CONSTRAINT #4).
+
+export type ExperimentFamily =
+  | "main_pipeline"
+  | "module_sleeve"
+  | "forward_test"
+  | "rule_arm"
+  | "shadow_arm"
+  | "lab";
+export type ExperimentLedger = "main" | "lab" | "shadow";
+export type ExperimentStatus =
+  | "collecting"
+  | "ready"
+  | "decided"
+  | "adopted"
+  | "rolled_back"
+  | "control"
+  | "not_started"
+  | "unavailable";
+/** What `n_needed` counts. Progress is only computed when it counts the same thing as `n_closed` (trades). */
+export type ExperimentUnit = "trades" | "entries" | "days" | "legs";
+
+export interface ExperimentControlRef {
+  sleeve_id: string | null;
+  /** Fraction. Excess expectancy over the control; null when unmeasured. */
+  excess_pct: number | null;
+  reason: string | null;
+}
+
+export interface ExperimentRow {
+  sleeve_id: string;
+  family: ExperimentFamily;
+  group: string | null;
+  ledger: ExperimentLedger;
+  n_closed: number | null;
+  n_open: number | null;
+  /** Null when no machine-readable source states a minimum (then `eta_reason` says why). */
+  n_needed: number | null;
+  n_unit: ExperimentUnit | null;
+  n_needed_basis: string | null;
+  /** Fraction 0..1+; null when n_unit does not count trades or n_needed is null. */
+  progress: number | null;
+  eta_date: string | null;
+  eta_reason: string | null;
+  win_rate: number | null;
+  expectancy_pct: number | null;
+  sharpe_proxy: number | null;
+  total_realized_pnl: number | null;
+  metrics_n: number | null;
+  metrics_reason: string | null;
+  control: ExperimentControlRef | null;
+  status: ExperimentStatus;
+  status_reason: string | null;
+  verdict: string | null;
+  verdict_reason: string | null;
+  budget: number | null;
+  doc_path: string | null;
+}
+
+export interface ExperimentSourceStatus {
+  ok: boolean;
+  reason: string | null;
+}
+
+export interface ExperimentLedgerStatus {
+  available: boolean;
+  reason: string | null;
+  /** Lab ledger only. null = unknown (not the same as "not started"). */
+  started?: boolean | null;
+  start_date?: string | null;
+  arm_cash?: number | null;
+}
+
+export interface ExperimentsSnapshot {
+  /** Set when the whole route fell back to an empty snapshot: why (render a warn notice). */
+  error?: string | null;
+  generated_at: string;
+  basis_note: string | null;
+  track_record: {
+    closed: number | null;
+    target: number | null;
+    kelly_pace: KellyPace | null;
+    reason: string | null;
+  };
+  ledgers: {
+    main: ExperimentLedgerStatus;
+    lab: ExperimentLedgerStatus;
+    shadow: ExperimentLedgerStatus;
+  };
+  rows: ExperimentRow[];
+  sources: Record<string, ExperimentSourceStatus>;
+}
+
+export interface ExperimentTrade {
+  symbol: string | null;
+  entry_ts: string | null;
+  exit_ts: string | null;
+  /** Fraction. */
+  realized_pnl_pct: number | null;
+  realized_pnl: number | null;
+  close_reason: string | null;
+  partial_close: boolean | null;
+  exit_session: string | null;
+}
+
+export interface ExperimentCurvePoint {
+  /** null points are dropped by the UI (the backend counts them in `curve_skipped`). */
+  ts: string | null;
+  cum_realized_pnl: number | null;
+}
+
+export interface ExperimentDetail {
+  sleeve_id: string;
+  family: ExperimentFamily | null;
+  ledger: ExperimentLedger | null;
+  available: boolean;
+  reason: string | null;
+  trades: ExperimentTrade[];
+  equity_curve: ExperimentCurvePoint[];
+  /** Null (with `control_curve_reason`) for a rule arm until its study's read is frozen. */
+  control_curve: ExperimentCurvePoint[] | null;
+  control_curve_reason: string | null;
+  control_sleeve_id: string | null;
+  /** Closed trades left out of the curve because their P&L is null. */
+  curve_skipped: number | null;
+  /** Total points before downsampling; set only when the curve was downsampled. */
+  curve_downsampled?: number | null;
+  curve_basis: string | null;
+  partial_fills: { orders: number | null; partial: number | null; reason: string | null };
+  impact: { bps: number | null; reason: string | null };
+  /** main_pipeline only; otherwise nulls + reason. */
+  independence: { effective_n: number | null; n: number | null; reason: string | null };
+  /** Forward tests only; otherwise nulls + reason. */
+  backtest: { sharpe: number | null; win_rate: number | null; reason: string | null };
+}
+
+export type DiagnosticGroup = "track_record" | "signals" | "costs";
+export type DiagnosticSource = "computed" | "artifact" | "readiness" | "snapshot" | "store";
+export type DiagnosticTone = "good" | "warn" | "bad" | "neutral";
+
+export interface DiagnosticIndexItem {
+  id: string;
+  group: DiagnosticGroup;
+  title: string;
+  question: string;
+  source: DiagnosticSource;
+}
+
+export interface DiagnosticsIndex {
+  items: DiagnosticIndexItem[];
+  /** Why the index could not be built (items is then empty). */
+  reason?: string | null;
+}
+
+export interface DiagnosticHeadlineItem {
+  label: string;
+  value: number | string | null;
+  unit: string | null;
+  /** Set only where the library itself states a verdict or flag. */
+  tone: DiagnosticTone | null;
+}
+
+export interface DiagnosticCard {
+  id: string;
+  /** group / title / question / source are null when the backend module failed to import: fall back to the index entry. */
+  group: DiagnosticGroup | null;
+  title: string | null;
+  question: string | null;
+  source: DiagnosticSource | null;
+  available: boolean;
+  reason: string | null;
+  cached: boolean;
+  computed_at: string | null;
+  sample: { n: number | null; n_effective: number | null; note: string | null } | null;
+  headline: DiagnosticHeadlineItem[];
+  how_to_produce: string | null;
+  /** Library payload, passed through unchanged (shape differs per id). */
+  detail: Record<string, unknown> | null;
+}
+
+// ── FE-1: Today cycle story ──────────────────────────────────────────────────
+// Contracts C-1 (GET /pipeline/last-cycle), C-2 (GET /pilots/paper-broker/corporate-actions),
+// C-3 (GET /today/changes) of .claude/ui_rewire_cockpit_experiments_diagnostics_implementation_plan.md.
+// `?`/null in the plan = nullable here. Unmeasured is null + a reason, never 0.
+
+export type CycleStepStatus = "ran" | "skipped" | "failed" | "timed_out" | "not_reached" | "cancelled";
+export type CycleOutcome = "succeeded" | "failed" | "timed_out" | "cancelled";
+
+export interface CycleStepRecord {
+  /** Position in the pipeline; the UI keys rows by it (two steps share the name "execution"). */
+  index: number;
+  name: string | null;
+  step_class: string | null;
+  status: CycleStepStatus;
+  /** null for skipped / not_reached steps. */
+  duration_seconds: number | null;
+  /** `ExcType: message` for failed steps, else null. A step that raised before its own record is
+   * `failed` with a null duration. */
+  error: string | null;
+}
+
+/** Facts from the last state *snapshot* and dead_letter.json; each is null + a reason when its
+ * file is absent. They can be older than a failed cycle, so the UI labels them. */
+export interface CycleExtras {
+  /** The snapshot's `paper_corporate_actions` block, passed through. */
+  paper_corporate_actions: Record<string, unknown> | null;
+  paper_stuck_exits: Array<Record<string, unknown>> | null;
+  paper_partial_exits: Array<Record<string, unknown>> | null;
+  dead_letter_count: number | null;
+  dead_letter_reason: string | null;
+  snapshot_timestamp: string | null;
+  /** null when the snapshot was read; else why it was not (e.g. "state_snapshot.json not found"). */
+  snapshot_reason?: string | null;
+}
+
+export interface LastCycleAvailable {
+  available: true;
+  reason: null;
+  cycle_started_at: string | null;
+  cycle_finished_at: string | null;
+  /** Age of the cycle_steps.json file in seconds; null when unknown. */
+  file_age_seconds?: number | null;
+  outcome: CycleOutcome | null;
+  data_is_synthetic: boolean | null;
+  total_seconds: number | null;
+  steps: CycleStepRecord[];
+  extras: CycleExtras;
+}
+
+export interface LastCycleUnavailable {
+  available: false;
+  reason: string;
+}
+
+export type LastCycle = LastCycleAvailable | LastCycleUnavailable;
+
+export interface CorporateActionEffect {
+  strategy_id: string | null;
+  pilot_id?: string | null;
+  experiment_arm?: string | null;
+  status: string;
+  reason: string | null;
+  qty_before: number | null;
+  qty_after: number | null;
+  avg_before?: number | null;
+  avg_after?: number | null;
+  eligible_qty?: number | null;
+  amount: number | null;
+  pay_date?: string | null;
+  paid_at?: string | null;
+  created_at?: string | null;
+}
+
+export interface CorporateActionRow {
+  symbol: string;
+  ex_date: string;
+  /** "split" | "dividend" (open string: the store passes it through). */
+  action_type: string;
+  ratio: number | null;
+  numerator: number | null;
+  denominator: number | null;
+  amount_per_share: number | null;
+  pay_date: string | null;
+  pay_date_source?: string | null;
+  source?: string | null;
+  applied_at: string | null;
+  positions_applied: number | null;
+  positions_skipped: number | null;
+  shadow_legs_adjusted?: number | null;
+  detail_json?: Record<string, unknown> | string | null;
+  effects: CorporateActionEffect[];
+}
+
+export interface CorporateActionAttention {
+  symbol: string;
+  ex_date: string;
+  action_type: string;
+  strategy_id: string | null;
+  status: string;
+  reason: string | null;
+}
+
+export interface CorporateActionsAvailable {
+  available: true;
+  reason: null;
+  actions: CorporateActionRow[];
+  attention: CorporateActionAttention[];
+}
+
+export interface CorporateActionsUnavailable {
+  available: false;
+  reason: string;
+  actions?: CorporateActionRow[];
+  attention?: CorporateActionAttention[];
+}
+
+export type CorporateActionsResponse = CorporateActionsAvailable | CorporateActionsUnavailable;
+
+export type TodayChangeKind =
+  | "corporate_action"
+  | "corporate_action_attention"
+  | "partial_fill"
+  | "stuck_exit"
+  | "rule_adoption"
+  | "rule_rollback"
+  | "agentic_cycle"
+  | "agentic_review";
+
+export interface TodayChangeEvent {
+  /** null for a standing attention row: it is current state, not an event in time. */
+  ts: string | null;
+  kind: TodayChangeKind;
+  severity: "info" | "attention";
+  /** true when `ts` is null: shown, but never counted as new. */
+  standing?: boolean;
+  title: string;
+  detail?: string | null;
+  symbol?: string | null;
+  strategy_id?: string | null;
+  link?: string | null;
+}
+
+export interface TodayChangesSource {
+  ok: boolean;
+  reason: string | null;
+  count?: number | null;
+}
+
+export interface TodayChanges {
+  generated_at: string;
+  since: string | null;
+  /** Count of older info events cut from `events`. */
+  truncated_info?: number;
+  /** Attention events actually found; null when the whole route fell back (render "—"). */
+  needs_attention_count: number | null;
+  /** false when corporate_actions, stuck_exits or agentic failed: the count may be incomplete. */
+  attention_complete?: boolean;
+  /** Server notes, e.g. a bad or future `since` that was clamped. */
+  notes?: string[];
+  events: TodayChangeEvent[];
+  /** Per-source health: one failed source never blanks the others. */
+  sources: Record<string, TodayChangesSource>;
 }

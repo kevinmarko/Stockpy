@@ -349,4 +349,4 @@ def test_readiness_module_has_no_top_level_project_imports():
             top |= {a.name.split(".")[0] for a in node.names}
         elif isinstance(node, ast.ImportFrom) and node.module:
             top.add(node.module.split(".")[0])
-    assert top <= {"__future__", "logging", "math", "datetime", "typing"}
+    assert top <= {"__future__", "logging", "math", "datetime", "typing", "copy", "threading", "time"}

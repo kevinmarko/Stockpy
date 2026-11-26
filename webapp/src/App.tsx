@@ -72,6 +72,7 @@ const ReportLibrary = lazyNamed(() => import("./screens/ReportLibrary"), "Report
 const PromptRegistry = lazyNamed(() => import("./screens/PromptRegistry"), "PromptRegistry");
 const AgenticTrading = lazyNamed(() => import("./screens/AgenticTrading"), "AgenticTrading");
 const TrendsAttention = lazyNamed(() => import("./screens/TrendsAttention"), "TrendsAttention");
+const DiagnosticsBench = lazyNamed(() => import("./screens/DiagnosticsBench"), "DiagnosticsBench");
 const SectionHub = lazyNamed(() => import("./screens/SectionHub"), "SectionHub");
 const ForecastsScreen = lazyNamed(() => import("./screens/TabbedScreens"), "ForecastsScreen");
 const PilotsScreen = lazyNamed(() => import("./screens/TabbedScreens"), "PilotsScreen");
@@ -214,6 +215,7 @@ export default function App() {
                     <Route key={from} path={from} element={<LegacyRedirect to={to} />} />
                   ))}
                   <Route path="/research/trends" element={<TrendsAttention />} />
+                  <Route path="/research/diagnostics" element={<DiagnosticsBench />} />
                   <Route path="/universe" element={<UniverseTransparency />} />
                   <Route path="/portfolio" element={<Portfolio />} />
                   <Route path="/paper-broker" element={<PaperBroker />} />

@@ -1,0 +1,409 @@
+import { useCallback, useMemo, useRef, useState } from "react";
+import { api } from "../api/client";
+import type {
+  ExperimentFamily,
+  ExperimentLedger,
+  ExperimentRow,
+  ExperimentStatus,
+  ExperimentsSnapshot,
+} from "../api/types";
+import { useApi } from "../hooks/useApi";
+import { ErrorState, Loading, Notice, StaleDataNotice } from "../components/ui";
+import { SleeveDetailDrawer } from "../components/SleeveDetailDrawer";
+import { TabGuide } from "../components/TabGuide";
+import { fmtDate, fmtNum, fmtPct, fmtUsd, timeAgo } from "../format";
+import { theme } from "../theme";
+
+/**
+ * Experiments — one leaderboard of every paper sleeve, rule-study arm, shadow leg and lab arm
+ * against its control, with a per-sleeve detail drawer (components/SleeveDetailDrawer.tsx).
+ *
+ * Isolation: nothing here feeds the paper track record or Kelly; only the `main_pipeline` row
+ * is the track record, and the lab arms are a separate ledger. A value the backend could not
+ * measure is null with a reason and renders "—" (CONSTRAINT #4), never 0. Units: every *_pct,
+ * win_rate and progress is a fraction → fmtPct with `fromFraction`.
+ */
+
+const FAMILY_ORDER: ExperimentFamily[] = [
+  "main_pipeline",
+  "module_sleeve",
+  "forward_test",
+  "rule_arm",
+  "shadow_arm",
+  "lab",
+];
+
+const FAMILY_LABEL: Record<ExperimentFamily, string> = {
+  main_pipeline: "Main pipeline",
+  module_sleeve: "Module sleeves",
+  forward_test: "Forward tests",
+  rule_arm: "Rule arms",
+  shadow_arm: "Shadow arms",
+  lab: "Lab arms",
+};
+
+const FAMILY_SHORT: Record<ExperimentFamily, string> = {
+  main_pipeline: "main",
+  module_sleeve: "module",
+  forward_test: "forward test",
+  rule_arm: "rule arm",
+  shadow_arm: "shadow",
+  lab: "lab",
+};
+
+type LedgerFilter = "all" | ExperimentLedger;
+const FILTERS: Array<{ id: LedgerFilter; label: string }> = [
+  { id: "all", label: "All" },
+  { id: "main", label: "Main" },
+  { id: "lab", label: "Lab" },
+  { id: "shadow", label: "Shadow" },
+];
+
+const STATUS_VIEW: Record<ExperimentStatus, { glyph: "●" | "▲"; text: string; cls: string }> = {
+  collecting: { glyph: "●", text: "Collecting", cls: "badge-neutral" },
+  ready: { glyph: "●", text: "Ready", cls: "badge-good" },
+  decided: { glyph: "●", text: "Decided", cls: "badge-good" },
+  adopted: { glyph: "●", text: "Adopted", cls: "badge-good" },
+  control: { glyph: "●", text: "Control", cls: "badge-neutral" },
+  rolled_back: { glyph: "▲", text: "Rolled back", cls: "badge-warn" },
+  not_started: { glyph: "▲", text: "Not started", cls: "badge-neutral" },
+  unavailable: { glyph: "▲", text: "Unavailable", cls: "badge-warn" },
+};
+
+export function StatusBadge({ status, reason }: { status: ExperimentStatus; reason?: string | null }) {
+  const v = STATUS_VIEW[status] ?? { glyph: "▲" as const, text: String(status), cls: "badge-neutral" };
+  return (
+    <span className={`badge ${v.cls}`} title={reason ?? undefined} data-testid={`status-${status}`}>
+      <span aria-hidden="true">{v.glyph}</span>
+      {v.text}
+    </span>
+  );
+}
+
+function closedNeeded(r: ExperimentRow): string {
+  const closed = r.n_closed == null ? "—" : String(r.n_closed);
+  const needed = r.n_needed == null ? "—" : String(r.n_needed);
+  return `${closed} / ${needed}${r.n_unit ? ` ${r.n_unit}` : ""}`;
+}
+
+function etaText(r: ExperimentRow): string {
+  if (r.eta_date) return fmtDate(r.eta_date);
+  return r.eta_reason ?? "—";
+}
+
+const muted = { color: theme.textMuted } as const;
+
+function Tiles({ data }: { data: ExperimentsSnapshot }) {
+  const rows = data.rows;
+  const tr = data.track_record;
+  // Paper sleeves only: controls are baselines and shadow legs are virtual (no capital).
+  const live = rows.filter(
+    (r) =>
+      r.family !== "main_pipeline" &&
+      r.family !== "shadow_arm" &&
+      r.status !== "control" &&
+      r.status !== "not_started" &&
+      r.status !== "unavailable"
+  );
+  const liveByFamily = FAMILY_ORDER.filter((f) => f !== "main_pipeline")
+    .map((f) => [f, live.filter((r) => r.family === f).length] as const)
+    .filter(([, n]) => n > 0);
+  const decided = rows.filter((r) => r.status === "decided" || r.status === "adopted" || r.status === "rolled_back");
+  // One study is one read: count distinct groups, not the arms that share it.
+  const decidedStudies = new Set(decided.map((r) => r.group ?? r.sleeve_id));
+  const modules = rows.filter((r) => r.family === "module_sleeve" && r.status !== "control");
+  const measurable = modules.filter((r) => r.control?.excess_pct != null);
+  const beating = measurable.filter((r) => (r.control?.excess_pct ?? 0) > 0);
+  // One promotion is applied to both the rulearm/ and the shadow/ row of an arm: count (group, arm) once.
+  const armKey = (r: ExperimentRow) => `${r.group ?? ""}|${r.sleeve_id.split("/").pop() ?? r.sleeve_id}`;
+  const adopted = new Set(rows.filter((r) => r.status === "adopted").map(armKey));
+  const rolledBack = new Set(rows.filter((r) => r.status === "rolled_back").map(armKey));
+  const pace = tr.kelly_pace;
+
+  return (
+    <div className="tiles" data-testid="experiments-tiles" style={{ marginBottom: "var(--s-4)" }}>
+      <div className="tile" data-testid="tile-track-record">
+        <div className="tile-label">Main track record</div>
+        <div className="tile-value num">
+          {tr.closed == null || tr.target == null ? "—" : `${tr.closed} / ${tr.target}`}
+        </div>
+        <div style={{ ...muted, fontSize: "var(--t-footnote)", marginTop: 4 }}>
+          {tr.closed == null || tr.target == null
+            ? (tr.reason ?? "Track record unavailable.")
+            : pace?.projected_date
+              ? `Kelly sample projected ${fmtDate(pace.projected_date)}`
+              : (pace?.reason ?? "Kelly pace date unavailable.")}
+        </div>
+      </div>
+      <div className="tile" data-testid="tile-live-sleeves">
+        <div className="tile-label">Paper sleeves (ex. controls)</div>
+        <div className="tile-value num">{live.length}</div>
+        <div style={{ ...muted, fontSize: "var(--t-footnote)", marginTop: 4 }}>
+          {liveByFamily.length ? liveByFamily.map(([f, n]) => `${n} ${FAMILY_SHORT[f]}`).join(" · ") : "None running."}
+        </div>
+      </div>
+      <div className="tile" data-testid="tile-decided">
+        <div className="tile-label">Reads decided</div>
+        <div className="tile-value num">{decidedStudies.size}</div>
+        <div style={{ ...muted, fontSize: "var(--t-footnote)", marginTop: 4 }}>Studies with a frozen pre-registered read.</div>
+      </div>
+      <div className="tile" data-testid="tile-beating">
+        <div className="tile-label">Beating control</div>
+        <div className="tile-value num">{measurable.length === 0 ? "—" : `${beating.length} of ${measurable.length}`}</div>
+        <div style={{ ...muted, fontSize: "var(--t-footnote)", marginTop: 4 }}>
+          {measurable.length === 0
+            ? "No module sleeve has a measurable excess yet."
+            : `Module sleeves with a measurable excess; ${modules.length - measurable.length} not yet measurable.`}
+        </div>
+      </div>
+      <div className="tile" data-testid="tile-adoptions">
+        <div className="tile-label">Adoptions</div>
+        <div className="tile-value num">{adopted.size}</div>
+        <div style={{ ...muted, fontSize: "var(--t-footnote)", marginTop: 4 }}>
+          {rolledBack.size ? `${rolledBack.size} rolled back` : "None rolled back."}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Runway({ rows }: { rows: ExperimentRow[] }) {
+  const items = rows.filter((r) => r.status !== "control");
+  if (items.length === 0) return null;
+  return (
+    <section aria-labelledby="runway-heading" data-testid="sample-runway" style={{ marginTop: "var(--s-5)" }}>
+      <h2 id="runway-heading" style={{ fontSize: "var(--t-title)", margin: "0 0 var(--s-1)" }}>
+        Sample runway
+      </h2>
+      <p className="screen-sub" style={{ marginBottom: "var(--s-3)" }}>
+        How far each sleeve is toward its minimum sample. A bar appears only when the minimum counts the same thing as the
+        closed count; otherwise the runway is unknown and shows “—”.
+      </p>
+      <ul style={{ listStyle: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column", gap: "var(--s-2)" }}>
+        {items.map((r, i) => {
+          const labelId = `runway-label-${i}`;
+          return (
+            <li key={r.sleeve_id} data-testid={`runway-${r.sleeve_id}`} style={{ display: "grid", gridTemplateColumns: "minmax(120px, 1.2fr) 2fr minmax(90px, auto)", gap: "var(--s-3)", alignItems: "center" }}>
+              <span id={labelId} style={{ overflowWrap: "anywhere", fontSize: "var(--t-footnote)" }}>{r.sleeve_id}</span>
+              {r.progress != null && Number.isFinite(r.progress) ? (
+                <progress
+                  className="runway-progress"
+                  max={1}
+                  value={Math.min(Math.max(r.progress, 0), 1)}
+                  aria-labelledby={labelId}
+                  data-testid={`runway-bar-${r.sleeve_id}`}
+                />
+              ) : (
+                <span style={{ ...muted, fontSize: "var(--t-footnote)" }} data-testid={`runway-none-${r.sleeve_id}`}>
+                  — {r.eta_reason ?? ""}
+                </span>
+              )}
+              <span className="num" style={{ fontSize: "var(--t-footnote)", textAlign: "right" }}>
+                {r.progress != null && Number.isFinite(r.progress) ? fmtPct(r.progress, 0, { fromFraction: true }) : "—"}
+              </span>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
+export function Experiments() {
+  const q = useApi<ExperimentsSnapshot>(() => api.getExperiments(), []);
+  const [filter, setFilter] = useState<LedgerFilter>("all");
+  const [selected, setSelected] = useState<ExperimentRow | null>(null);
+  const triggerRef = useRef<HTMLElement | null>(null);
+  const captionId = "experiments-leaderboard-caption";
+
+  const data = q.data;
+  const visible = useMemo(
+    () => (data ? data.rows.filter((r) => filter === "all" || r.ledger === filter) : []),
+    [data, filter]
+  );
+  const groups = useMemo(
+    () =>
+      FAMILY_ORDER.map((f) => ({ family: f, rows: visible.filter((r) => r.family === f) })).filter((g) => g.rows.length > 0),
+    [visible]
+  );
+  const failedSources = data ? Object.entries(data.sources).filter(([, s]) => !s.ok) : [];
+
+  const closeDrawer = useCallback(() => {
+    setSelected(null);
+    // Restore focus to the row button that opened the drawer.
+    triggerRef.current?.focus();
+  }, []);
+
+  return (
+    <div className="screen" data-testid="experiments-screen">
+      <h1 className="screen-title">Experiments</h1>
+      <p className="screen-sub" style={{ marginBottom: "var(--s-4)" }}>
+        Every paper sleeve, rule-study arm and lab arm against its control, in one table. Nothing here counts toward the
+        paper track record or Kelly except the main pipeline’s own closed trades.
+      </p>
+
+      <TabGuide tabKey="experiments" />
+
+      {q.stale && <StaleDataNotice cachedAt={q.cachedAt} onRetry={q.reload} />}
+      {q.loading && !data ? (
+        <Loading lines={4} />
+      ) : q.error || !data ? (
+        <ErrorState message={q.error ?? "No response"} status={q.status} onRetry={q.reload} />
+      ) : (
+        <>
+          <Tiles data={data} />
+
+          {data.error && (
+            <Notice variant="warn" style={{ marginBottom: "var(--s-3)" }} data-testid="experiments-error-notice">
+              <span>Experiments could not be read, so nothing below is complete: {data.error}</span>
+            </Notice>
+          )}
+          {(["main", "shadow"] as const).map((k) =>
+            data.ledgers[k].available === false ? (
+              <Notice key={k} variant="warn" style={{ marginBottom: "var(--s-3)" }} data-testid={`ledger-unavailable-${k}`}>
+                <span>
+                  The {k} ledger is unavailable: {data.ledgers[k].reason ?? "no reason given"}
+                </span>
+              </Notice>
+            ) : null
+          )}
+          {data.ledgers.lab.available && data.ledgers.lab.started !== true && (
+            <Notice variant="info" style={{ marginBottom: "var(--s-3)" }} data-testid="lab-ledger-notice">
+              <span>
+                Lab arms are a separate paper ledger with their own cash, not the main account.{" "}
+                {data.ledgers.lab.reason ??
+                  (data.ledgers.lab.started === false ? "The lab ledger has not started." : "Whether the lab ledger has started is unknown.")}
+                {data.ledgers.lab.start_date ? ` Planned start ${fmtDate(data.ledgers.lab.start_date)}.` : ""}
+              </span>
+            </Notice>
+          )}
+          {data.ledgers.lab.available && data.ledgers.lab.started === true && (
+            <p className="muted" style={{ fontSize: "var(--t-footnote)", margin: "0 0 var(--s-3)" }} data-testid="lab-ledger-note">
+              Lab arms trade a separate paper ledger ({fmtUsd(data.ledgers.lab.arm_cash)} per arm), not the main account.
+            </p>
+          )}
+
+          {failedSources.length > 0 && (
+            <Notice variant="warn" style={{ marginBottom: "var(--s-3)" }} data-testid="experiments-source-notice">
+              <span>
+                Some sources could not be read, so their rows may be missing or incomplete:
+                <ul style={{ margin: "var(--s-1) 0 0", paddingLeft: "var(--s-4)" }}>
+                  {failedSources.map(([name, s]) => (
+                    <li key={name} data-testid={`source-failed-${name}`}>
+                      <strong>{name}</strong>: {s.reason ?? "unavailable"}
+                    </li>
+                  ))}
+                </ul>
+              </span>
+            </Notice>
+          )}
+
+          <div style={{ display: "flex", alignItems: "center", gap: "var(--s-3)", flexWrap: "wrap", marginBottom: "var(--s-3)" }}>
+            <div className="segmented" role="group" aria-label="Ledger filter" style={{ width: "auto" }}>
+              {FILTERS.map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  className={filter === f.id ? "on" : ""}
+                  aria-pressed={filter === f.id}
+                  onClick={() => setFilter(f.id)}
+                  data-testid={`ledger-filter-${f.id}`}
+                  style={{ padding: "0 var(--s-3)" }}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+            <span className="muted" style={{ fontSize: "var(--t-footnote)" }}>
+              Updated {timeAgo(data.generated_at)}
+            </span>
+          </div>
+
+          {groups.length === 0 ? (
+            <div className="empty" data-testid="experiments-empty">
+              <div style={{ fontSize: "var(--t-subhead)", fontWeight: 600, color: "var(--text-secondary)" }}>
+                {data.rows.length === 0 ? "No experiments to show" : "No rows in this ledger"}
+              </div>
+              <div style={{ marginTop: "var(--s-1-5)" }}>
+                {data.rows.length === 0
+                  ? "No sleeve or arm could be read yet; see the notices above for the sources that failed."
+                  : "Pick another ledger to see its rows."}
+              </div>
+            </div>
+          ) : (
+            <div
+              role="region"
+              tabIndex={0}
+              aria-labelledby={captionId}
+              className="exp-table-wrap"
+              data-testid="experiments-table-region"
+            >
+              <table className="exp-table" data-testid="experiments-table">
+                <caption id={captionId}>Experiments leaderboard, grouped by family</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Sleeve / arm</th>
+                    <th scope="col">Ledger</th>
+                    <th scope="col" className="num">Closed / needed</th>
+                    <th scope="col">Read ETA</th>
+                    <th scope="col" className="num">Expectancy</th>
+                    <th scope="col" className="num">vs control</th>
+                    <th scope="col" className="num">Sharpe</th>
+                    <th scope="col">Status</th>
+                  </tr>
+                </thead>
+                {groups.map((g) => (
+                  <tbody key={g.family} data-testid={`family-${g.family}`}>
+                    <tr className="exp-group-row">
+                      <th scope="rowgroup" colSpan={8}>{FAMILY_LABEL[g.family]}</th>
+                    </tr>
+                    {g.rows.map((r) => (
+                      <tr key={r.sleeve_id} data-testid={`row-${r.sleeve_id}`}>
+                        <th scope="row">
+                          <button
+                            type="button"
+                            className="exp-row-btn"
+                            data-testid={`open-${r.sleeve_id}`}
+                            onClick={(e) => {
+                              triggerRef.current = e.currentTarget;
+                              setSelected(r);
+                            }}
+                          >
+                            {r.sleeve_id}
+                          </button>
+                        </th>
+                        <td>{r.ledger}</td>
+                        <td className="num" title={r.n_needed == null ? (r.eta_reason ?? undefined) : (r.n_needed_basis ?? undefined)}>
+                          {closedNeeded(r)}
+                        </td>
+                        <td>{etaText(r)}</td>
+                        <td className="num" title={r.metrics_reason ?? undefined}>
+                          {fmtPct(r.expectancy_pct, 2, { fromFraction: true, signed: true })}
+                        </td>
+                        <td className="num" title={r.control?.reason ?? undefined}>
+                          {fmtPct(r.control?.excess_pct, 2, { fromFraction: true, signed: true })}
+                        </td>
+                        <td className="num" title={r.metrics_reason ?? undefined}>{fmtNum(r.sharpe_proxy)}</td>
+                        <td><StatusBadge status={r.status} reason={r.status_reason ?? r.verdict_reason} /></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                ))}
+              </table>
+            </div>
+          )}
+
+          <Runway rows={visible} />
+
+          {data.basis_note && (
+            <p className="muted" style={{ fontSize: "var(--t-footnote)", marginTop: "var(--s-4)" }} data-testid="experiments-basis-note">
+              {data.basis_note}
+            </p>
+          )}
+        </>
+      )}
+
+      {selected && <SleeveDetailDrawer key={selected.sleeve_id} row={selected} onClose={closeDrawer} />}
+    </div>
+  );
+}

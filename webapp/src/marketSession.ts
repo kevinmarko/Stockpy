@@ -26,3 +26,9 @@ export function computeMarketSession(now: Date): "RTH (Open)" | "PRE/POST" | "CL
   if (minutesSinceMidnight >= 4 * 60 && minutesSinceMidnight < 20 * 60) return "PRE/POST";
   return "CLOSED";
 }
+
+/** True inside the daemon's automatic-run window: a weekday, 04:00-20:00 ET (`ORCHESTRATOR_EXTENDED_HOURS_ONLY`).
+ *  Outside it no new cycle is expected, so an old cycle record is normal there. */
+export function isDaemonAutoRunWindow(now: Date): boolean {
+  return computeMarketSession(now) !== "CLOSED";
+}

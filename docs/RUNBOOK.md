@@ -1517,6 +1517,32 @@ Find it from the stall alert's stage name and the log. Restart the stack (`launc
 gui/$(id -u)/com.investyo.stack`) to clear the threads. Background:
 `docs/known_issues/daemon_step_timeout_leftover_threads_2026_11.md`.
 
+### 3.24 The per-step cycle record and the three diagnostics artifacts (2026-11-26)
+
+**`OUTPUT_DIR/cycle_steps.json`.** The daemon's cycle owner (`main_orchestrator._main_body_impl`, `finally` after
+`runner.run`) writes it after every full cycle: one row per pipeline step (`ran`, `skipped`, `failed`, `timed_out`,
+`not_reached`), `outcome`, timestamps and `total_seconds`. Unlike `state_snapshot.json` it is also written when a step
+raised or timed out and the cycle was abandoned, which is exactly when you need it (Today shows it as "Last cycle, step by
+step"; `GET /pipeline/last-cycle`). It is not written for a synthetic-data cycle. Missing file means no full
+cycle has run since this shipped: Today shows an empty state with the reason. Safe to delete; the next cycle rewrites it.
+
+**Diagnostics artifacts.** Three Research, Diagnostics cards read JSON files from `OUTPUT_DIR/diagnostics/` and show the
+command that produces a missing one. Run from the repo root (`OUTPUT_DIR` is `settings.OUTPUT_DIR`; substitute its path):
+
+```bash
+mkdir -p "$OUTPUT_DIR/diagnostics"
+# Record integrity: synthetic cycles or leaked test runs in the live record
+python scripts/audit_synthetic_data_leftovers.py --out "$OUTPUT_DIR/diagnostics/record_integrity.json"
+# Paper cost calibration (Mac: needs the real broker fills and FMP)
+python -m scripts.paper_cost_calibration --fetch --interval 1min --json-out "$OUTPUT_DIR/diagnostics/paper_cost_calibration.json"
+# V3X tail attribution (Mac only: needs FMP and the macro store)
+python -m validation.paper_rules_tail_attribution --source fmp --out-dir "$OUTPUT_DIR/diagnostics"
+```
+
+An artifact older than 7 days is still shown, with its age; re-run its command to refresh. The V3X card refuses a replay
+whose source is not `fmp`. Nothing writes these on a schedule yet.
+
+
 ---
 
 ## 4. Contacts

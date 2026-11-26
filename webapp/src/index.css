@@ -1780,6 +1780,87 @@ button:focus-visible {
   }
 }
 
+/* ---- FE-1: Today cycle story — native <progress> bars, cycle strip, change feed ----
+   Progress bars are native <progress max value> elements with an accessible label. Custom
+   styling needs `appearance: none` plus the track on the element itself; the fill is styled
+   with the -webkit- and -moz- pseudo-elements, each in its OWN rule (a browser drops a whole
+   rule when it does not recognise one selector in it, so grouping them would style neither).
+   An unknown value renders no <progress> at all (the UI shows "—"), never an indeterminate bar. */
+.fe-progress {
+  appearance: none;
+  -webkit-appearance: none;
+  display: block;
+  width: 100%;
+  height: 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  overflow: hidden;
+  accent-color: var(--accent);
+}
+
+.fe-progress::-webkit-progress-bar {
+  background: var(--surface-2);
+}
+
+.fe-progress::-webkit-progress-value {
+  background: var(--accent);
+  border-radius: 999px;
+}
+
+.fe-progress::-moz-progress-bar {
+  background: var(--accent);
+  border-radius: 999px;
+}
+
+.fe-progress--done::-webkit-progress-value {
+  background: var(--growth);
+}
+
+.fe-progress--done::-moz-progress-bar {
+  background: var(--growth);
+}
+
+.cycle-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: var(--s-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cycle-tile {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: var(--s-2);
+  background: var(--surface-2);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.change-feed-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 360px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.today-story-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--s-4);
+  align-items: start;
+}
+
+@media (min-width: 900px) {
+  .today-story-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 /* ---- Split layouts (rail + content, or two equal columns) ----
    These were inline styles (`display: flex` with a fixed 250px sidebar, or
    `gridTemplateColumns: "1fr 1fr"`), and an inline style cannot carry a media
@@ -2129,5 +2210,128 @@ button:focus-visible {
   }
   .var-es-table .var-es-sym {
     font-weight: inherit;
+  }
+}
+
+/* ── FE-2: Experiments + Diagnostics ─────────────────────────────────────────
+   Experiments leaderboard (screens/Experiments.tsx), sample-runway bars and the
+   sleeve detail drawer (components/SleeveDetailDrawer.tsx). */
+.exp-table-wrap {
+  overflow: auto;
+  max-height: 70vh;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+}
+.exp-table-wrap:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.exp-table {
+  width: 100%;
+  min-width: 860px;
+  border-collapse: collapse;
+  font-size: var(--t-footnote);
+}
+.exp-table caption {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+.exp-table th,
+.exp-table td {
+  padding: var(--s-2);
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+.exp-table .num {
+  text-align: right;
+}
+.exp-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+.exp-table tbody th[scope="row"] {
+  font-weight: 500;
+}
+.exp-table .exp-group-row th {
+  background: var(--surface-2);
+  color: var(--text-secondary);
+  font-weight: 700;
+}
+.exp-row-btn {
+  background: none;
+  border: 0;
+  padding: var(--s-1) 0;
+  color: var(--accent);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.exp-row-btn:hover {
+  text-decoration: underline;
+}
+
+.runway-progress {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 100%;
+  height: 8px;
+  border: 0;
+  border-radius: var(--r-pill);
+  overflow: hidden;
+  background: var(--surface-3);
+}
+.runway-progress::-webkit-progress-bar {
+  background: var(--surface-3);
+  border-radius: var(--r-pill);
+}
+.runway-progress::-webkit-progress-value {
+  background: var(--accent);
+  border-radius: var(--r-pill);
+}
+.runway-progress::-moz-progress-bar {
+  background: var(--accent);
+  border-radius: var(--r-pill);
+}
+
+.sleeve-drawer {
+  position: fixed;
+  inset: 0 0 0 auto;
+  margin: 0;
+  width: min(560px, 100%);
+  max-width: 100%;
+  height: 100dvh;
+  max-height: 100dvh;
+  padding: 0;
+  border: 0;
+  border-left: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text-primary);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+.sleeve-drawer::backdrop {
+  background: color-mix(in srgb, var(--base) 65%, transparent);
+  overscroll-behavior: contain;
+}
+.sleeve-drawer-body {
+  height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: var(--s-4);
+}
+@media (max-width: 520px) {
+  .sleeve-drawer {
+    width: 100%;
+    border-left: 0;
   }
 }

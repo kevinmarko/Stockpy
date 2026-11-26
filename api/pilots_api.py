@@ -2477,6 +2477,67 @@ def get_strategy_paper_outcomes(since: Optional[str] = None) -> Dict[str, Any]:
         }
 
 
+# ── BE-3: experiments hub ──
+@app.get("/strategy/experiments", dependencies=[Depends(require_read_token)])
+def get_strategy_experiments() -> Dict[str, Any]:
+    """The Experiments hub leaderboard (``pilots/experiments.py::compute_experiments``,
+    contract C-5): every paper sleeve, rule-study arm (paper and shadow) and lab arm
+    beside its control, plus the track-record count. The track record and the
+    main_pipeline row's counts come from the readiness freeze count only; sleeve,
+    shadow, rule-arm and lab numbers never feed it. ``*_pct``, ``win_rate`` and
+    ``progress`` are fractions. Each source degrades on its own (``sources``).
+    Fail-open read tier; lazy import; any failure is an honest empty payload with
+    ``error`` set, never a 500 (CONSTRAINT #6)."""
+    try:
+        from pilots import experiments as _experiments
+
+        return _experiments.compute_experiments()
+    except Exception as exc:  # noqa: BLE001 -- ImportError included; fail open
+        logger.warning("experiments unavailable: %s", exc)
+        reason = f"experiments unavailable: {type(exc).__name__}: {exc}"
+        return {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "basis_note": None,
+            "track_record": {"closed": None, "target": None, "kelly_pace": None, "reason": reason},
+            "ledgers": {
+                "main": {"available": False, "reason": reason},
+                "lab": {"available": False, "reason": reason, "started": None, "start_date": None,
+                        "arm_cash": None},
+                "shadow": {"available": False, "reason": reason},
+            },
+            "rows": [],
+            "sources": {},
+            "error": reason,
+        }
+
+
+@app.get("/strategy/experiments/detail", dependencies=[Depends(require_read_token)])
+def get_strategy_experiment_detail(sleeve_id: str = "") -> Dict[str, Any]:
+    """One experiment sleeve's detail (``pilots/experiments.py::compute_experiment_detail``):
+    its closed trades (strategy_id-filtered, newest 200), cumulative realized-P&L
+    curves for it and its control, order / partial-fill counts, and independence
+    (main_pipeline) or backtest (forward tests) figures. An unknown ``sleeve_id`` is
+    ``available: false``, not a 404. Fail-open read tier; never a 500."""
+    try:
+        from pilots import experiments as _experiments
+
+        return _experiments.compute_experiment_detail(sleeve_id)
+    except Exception as exc:  # noqa: BLE001 -- ImportError included; fail open
+        logger.warning("experiment detail unavailable: %s", exc)
+        reason = f"experiment detail unavailable: {type(exc).__name__}: {exc}"
+        return {
+            "sleeve_id": sleeve_id, "ledger": None, "available": False, "reason": reason,
+            "family": None, "control_sleeve_id": None,
+            "trades": [], "equity_curve": [], "control_curve": [], "control_curve_reason": None,
+            "curve_basis": None,
+            "partial_fills": {"orders": None, "partial": None, "reason": reason},
+            "impact": {"bps": None, "reason": reason},
+            "independence": {"effective_n": None, "n": None, "reason": reason},
+            "backtest": {"sharpe": None, "win_rate": None, "reason": reason},
+        }
+# ── end BE-3: experiments hub ──
+
+
 @app.get("/strategy/rule-studies", dependencies=[Depends(require_read_token)])
 def get_strategy_rule_studies() -> Dict[str, Any]:
     """The pre-registered rule studies (``pilots/rule_studies.py::compute_rule_studies``):
@@ -2983,7 +3044,7 @@ def get_readiness() -> Dict[str, Any]:
     try:
         from pilots import readiness as readiness_reader
 
-        return readiness_reader.readiness()
+        return readiness_reader.cached_readiness()
     except Exception as exc:  # noqa: BLE001
         logger.warning("GET /readiness failed: %s", exc)
         reason = f"readiness unavailable ({type(exc).__name__}: {exc})"
@@ -3031,6 +3092,55 @@ def get_risk_var_es(
             "positions": [],
             "unavailable": [],
         }
+
+
+# ── BE-4: diagnostics bench ──
+@app.get("/diagnostics", dependencies=[Depends(require_read_token)])
+def get_diagnostics_index() -> Dict[str, Any]:
+    """The Diagnostics bench's static registry: ``{"items": [{id, group, title,
+    question, source}]}`` (``shared/research_diagnostics.py``). Read-only,
+    fail-open tier. Never 500s: an import failure returns ``items: []`` with a
+    ``reason``."""
+    try:
+        from shared import research_diagnostics
+
+        return research_diagnostics.list_diagnostics()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("GET /diagnostics failed: %s", exc)
+        return {"items": [], "reason": f"Diagnostics unavailable ({type(exc).__name__}: {exc})"}
+
+
+@app.get("/diagnostics/{diag_id}", dependencies=[Depends(require_read_token)])
+def get_diagnostic_card(diag_id: str) -> Dict[str, Any]:
+    """One diagnostic card in the uniform envelope (``id, group, title,
+    question, source, available, reason, cached, computed_at, sample,
+    headline, how_to_produce, detail``) -- ``shared.research_diagnostics``.
+    Computed cards run on read-only stores and are cached 300 s when
+    available; artifact cards read ``OUTPUT_DIR/diagnostics/*.json`` and say
+    how to produce a missing one. Unknown id -> 404 ``{"detail": "unknown
+    diagnostic"}``. Never 500s (CONSTRAINT #6)."""
+    try:
+        from shared import research_diagnostics as rd
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("GET /diagnostics/%s: import failed: %s", diag_id, exc)
+        return {
+            "id": diag_id, "group": None, "title": None, "question": None, "source": None,
+            "available": False, "reason": f"Diagnostics unavailable ({type(exc).__name__}: {exc})",
+            "cached": False, "computed_at": None,
+            "sample": {"n": None, "n_effective": None, "note": None},
+            "headline": [], "how_to_produce": None, "detail": None,
+        }
+    if not rd.is_known(diag_id):
+        raise HTTPException(status_code=404, detail="unknown diagnostic")
+    try:
+        card = rd.get_diagnostic(diag_id)
+    except Exception as exc:  # noqa: BLE001 -- get_diagnostic never raises; belt and braces
+        logger.warning("GET /diagnostics/%s failed: %s", diag_id, exc)
+        card = None
+        reason = f"Diagnostic failed ({type(exc).__name__}: {exc})"
+    else:
+        reason = "Diagnostic returned no payload."
+    return card if card is not None else rd.unavailable_envelope(diag_id, reason)
 
 
 _PIT_SYMBOL_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
@@ -4099,6 +4209,48 @@ def get_automation_schedule() -> Dict[str, Any]:
             "entries": run_status.parse_crontab(),
         },
     }
+
+
+# ── BE-1: last-cycle step record ──
+@app.get("/pipeline/last-cycle", dependencies=[Depends(require_read_token)])
+def get_pipeline_last_cycle() -> Dict[str, Any]:
+    """The last full cycle, step by step (``pilots/cycle_steps.py``): each
+    step's status (``ran`` | ``skipped`` | ``failed`` | ``timed_out`` |
+    ``not_reached``), duration and error, keyed by ``index``, from
+    ``OUTPUT_DIR/cycle_steps.json`` -- written by the cycle owner even when a
+    step raised or timed out. ``extras`` come from the last state snapshot
+    (which can be older than a failed cycle) and ``dead_letter.json``; each is
+    null with a reason when its file is absent (CONSTRAINT #4). Fail-open read
+    tier; the helper is imported lazily and any failure degrades to
+    ``available: false`` -- never a 500 (CONSTRAINT #6)."""
+    try:
+        from pilots import cycle_steps as _cycle_steps
+
+        return _cycle_steps.last_cycle()
+    except Exception as exc:  # noqa: BLE001 -- ImportError included; fail open
+        logger.warning("last-cycle step record unavailable: %s", exc)
+        reason = f"last-cycle step record unavailable: {type(exc).__name__}"
+        return {
+            "available": False,
+            "reason": reason,
+            "cycle_started_at": None,
+            "cycle_finished_at": None,
+            "outcome": None,
+            "data_is_synthetic": None,
+            "total_seconds": None,
+            "file_age_seconds": None,
+            "steps": [],
+            "extras": {
+                "paper_corporate_actions": None,
+                "paper_stuck_exits": None,
+                "paper_partial_exits": None,
+                "snapshot_timestamp": None,
+                "snapshot_reason": reason,
+                "dead_letter_count": None,
+                "dead_letter_reason": reason,
+            },
+        }
+# ── end BE-1 ──
 
 
 @app.get("/system/cron-status", dependencies=[Depends(require_read_token)])
@@ -6637,6 +6789,44 @@ def get_paper_broker_portfolio() -> Dict[str, Any]:
                                  "win_rate": None, "by_close_reason": [],
                                  "main_pipeline": {"trades": 0, "realized_pnl": None, "win_rate": None}},
                     "track_record": {"closed": None, "target": None, "reason": "unavailable"}}
+
+# ── BE-2: corporate actions + today changes ──
+@app.get("/pilots/paper-broker/corporate-actions", dependencies=[Depends(require_read_token)])
+def get_paper_broker_corporate_actions(limit: int = Query(100, ge=1, le=500)) -> Dict[str, Any]:
+    """Applied paper corporate actions (splits / cash dividends) with their
+    per-position effects, plus the attention rows (main ledger, read-only;
+    pilots/paper_corporate_actions_view.py). A missing table is
+    ``available: false`` + reason, an empty one ``available: true`` with empty
+    lists. A sync ``def`` (threadpool). Never 500s."""
+    try:
+        from pilots.paper_corporate_actions_view import get_corporate_actions_view
+        return get_corporate_actions_view(limit=limit)
+    except Exception as exc:  # noqa: BLE001 -- honest empty shape, never a 500
+        logger.warning("GET /pilots/paper-broker/corporate-actions failed: %s", exc)
+        return {"available": False, "actions": [], "attention": [],
+                "reason": f"corporate actions unavailable: {type(exc).__name__}: {exc}"}
+
+
+@app.get("/today/changes", dependencies=[Depends(require_read_token)])
+def get_today_changes(since: Optional[str] = Query(None, max_length=64),
+                      limit: int = Query(50, ge=1, le=200)) -> Dict[str, Any]:
+    """"Since you last looked" change feed for the Today cockpit: corporate
+    actions, partial fills, stuck exits, rule adoptions/rollbacks and agentic
+    cycle/review, newest first, ``ts: null`` standing rows last
+    (pilots/today_changes.py). ``since`` defaults to now-24h, clamped to
+    >= now-7d; a bad value falls back and is said in ``notes``. Each source
+    degrades alone (``sources``). A sync ``def``. Never 500s."""
+    try:
+        from pilots.today_changes import get_today_changes as _changes
+        return _changes(since=since, limit=limit)
+    except Exception as exc:  # noqa: BLE001 -- honest empty shape, never a 500
+        logger.warning("GET /today/changes failed: %s", exc)
+        reason = f"today changes unavailable: {type(exc).__name__}: {exc}"
+        now = datetime.now(timezone.utc).isoformat()
+        return {"generated_at": now, "since": None, "needs_attention_count": None,
+                "attention_complete": False, "events": [], "sources": {}, "notes": [reason]}
+# ── end BE-2 ──
+
 
 @app.get("/pilots/paper-broker/positions/{symbol}/detail", dependencies=[Depends(require_read_token)])
 def get_paper_broker_position_detail(symbol: str) -> Dict[str, Any]:
