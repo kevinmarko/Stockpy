@@ -24,20 +24,28 @@ changed.
   `session_rejects` / `stuck_exits` rows gain a `kind` key (default `stale_quote`).
 
 ## 2. One round trip = one trade (SHOULD-FIX)
-Approach: **group at the readers**, never rewrite the ledgers. A partial
-reduction keeps writing its own `paper_closed_trades` row and bridged `trades`
-row (audit trail intact); the freeze count and the Kelly sample merge rows of
-the same position `(strategy, symbol, side, entry_ts)` into one trade:
-qty summed, entry/exit prices qty-weighted, realized P&L summed, exit_ts = last.
-A single-row (full) close maps to itself, unchanged. Rows with no entry_ts
-(legacy) are never merged. Grouping runs AFTER the main_pipeline/model-strategy
-filter and the `EXCLUDED_TRADES` exclusion, and the key includes the strategy,
-so sleeves can never merge into a pipeline trade.
-* `execution/model_trade_policy.py::merge_round_trips` (list of dicts) and
-  `group_round_trips_df` (DataFrame).
-* `sizing/kelly.py::aggregate_kelly_lower_bound` groups `model_all` and `sample`.
-* `scripts/feature_freeze_status.py::pipeline_owned` groups the counted trades;
-  `summarize` also reports `closed_pipeline_rows` (raw) next to the count.
+Approach: **tag at write time, group at the readers**; never rewrite the
+ledgers. A partial reduction keeps writing its own `paper_closed_trades` row and
+bridged `trades` row (audit trail intact). `_record_closed_trade` now tags a
+close that leaves part of the position open: `paper_closed_trades.partial_close`
+(new nullable, *deferred* column, migrated by the writer; NULL on old rows) and
+the bridged row's notes prefix `Paper bridge (partial close)`. Readers merge the
+closes of one position `(strategy, symbol, side, entry_ts)` into one trade
+(qty summed, prices qty-weighted, P&L summed, exit_ts = last) **only when the
+group holds a tagged row**. So every row written before this change, and every
+single-row close, is returned unchanged (no already-closed trade regrouped).
+
+First version merged any rows sharing the key; the targeted suite showed 26
+failures (fixtures reusing one symbol+entry_ts for distinct trades, and a
+read-only store on an unmigrated DB). The tag fixes both and makes "no existing
+trade changes" true by construction rather than by assumption.
+
+Readers: `scripts/feature_freeze_status.py::pipeline_owned` (+
+`closed_pipeline_rows`), `sizing/kelly.py::aggregate_kelly_lower_bound` and
+`_per_strategy_model_sample`, `main_orchestrator._model_paper_closed_count`
+(probe gate; the e2e test pins it equal to the freeze count).
+`tests/test_paper_track_record_integrity_e2e.py` deliberately changes: its DDD
+4-of-10 trim + final close is now one round trip (freeze 6 -> 5, Kelly 6/5 -> 5/4).
 
 ## 3/4. `execution/paper_liquidity.py` (NITs)
 * Cold-lookup key lock acquired with a bounded wait (`_LOCK_WAIT_SECONDS`, 10 s);
