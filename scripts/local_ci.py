@@ -127,6 +127,7 @@ import sysconfig
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
+from collections.abc import MutableMapping
 from typing import Callable, Optional, Sequence, TextIO
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -873,8 +874,34 @@ def _entrypoint() -> int:
     # this module in a test never re-execs.
     from scripts._bootstrap import bootstrap
 
+    shell_env = dict(os.environ)
     bootstrap()
+    drop_dotenv_exports(shell_env)
     return main(lock_path=default_lock_path())
+
+
+def drop_dotenv_exports(shell_env: dict[str, str], environ: Optional[MutableMapping[str, str]] = None) -> list[str]:
+    """Undo what ``bootstrap()``'s ``load_dotenv(.env)`` copied into ``os.environ``.
+
+    Every step is a child process and inherits ``os.environ``. Left in place, the operator's
+    ``.env`` reaches the test suite as *real shell environment*, which outranks everything the
+    root ``conftest.py`` does to keep it out (``tests/_empty_dotenv.py`` blanks the ``.env``
+    *file*, not the environment): on the Mac's live checkout ~70 default- and golden-asserting
+    tests failed (RAG_INDEX_LOOKBACK_DAYS=669, PAPER_PIPELINE_ATR_STOP_MULTIPLE=2.5, ...) while
+    the same commit passed in a checkout with no ``.env``
+    (docs/known_issues/pytest_loads_live_dotenv_2026_11.md). A key the shell already had,
+    even with a different value, is kept as the shell had it; only keys .env added are removed
+    and a changed shell value is restored. Returns the removed names (values are never logged).
+    """
+    env = os.environ if environ is None else environ
+    removed: list[str] = []
+    for key in list(env):
+        if key not in shell_env:
+            removed.append(key)
+            del env[key]
+        elif env[key] != shell_env[key]:
+            env[key] = shell_env[key]
+    return sorted(removed)
 
 
 if __name__ == "__main__":
