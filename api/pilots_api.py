@@ -2983,7 +2983,7 @@ def get_readiness() -> Dict[str, Any]:
     try:
         from pilots import readiness as readiness_reader
 
-        return readiness_reader.readiness()
+        return readiness_reader.cached_readiness()
     except Exception as exc:  # noqa: BLE001
         logger.warning("GET /readiness failed: %s", exc)
         reason = f"readiness unavailable ({type(exc).__name__}: {exc})"
@@ -6637,6 +6637,44 @@ def get_paper_broker_portfolio() -> Dict[str, Any]:
                                  "win_rate": None, "by_close_reason": [],
                                  "main_pipeline": {"trades": 0, "realized_pnl": None, "win_rate": None}},
                     "track_record": {"closed": None, "target": None, "reason": "unavailable"}}
+
+# ── BE-2: corporate actions + today changes ──
+@app.get("/pilots/paper-broker/corporate-actions", dependencies=[Depends(require_read_token)])
+def get_paper_broker_corporate_actions(limit: int = Query(100, ge=1, le=500)) -> Dict[str, Any]:
+    """Applied paper corporate actions (splits / cash dividends) with their
+    per-position effects, plus the attention rows (main ledger, read-only;
+    pilots/paper_corporate_actions_view.py). A missing table is
+    ``available: false`` + reason, an empty one ``available: true`` with empty
+    lists. A sync ``def`` (threadpool). Never 500s."""
+    try:
+        from pilots.paper_corporate_actions_view import get_corporate_actions_view
+        return get_corporate_actions_view(limit=limit)
+    except Exception as exc:  # noqa: BLE001 -- honest empty shape, never a 500
+        logger.warning("GET /pilots/paper-broker/corporate-actions failed: %s", exc)
+        return {"available": False, "actions": [], "attention": [],
+                "reason": f"corporate actions unavailable: {type(exc).__name__}: {exc}"}
+
+
+@app.get("/today/changes", dependencies=[Depends(require_read_token)])
+def get_today_changes(since: Optional[str] = Query(None, max_length=64),
+                      limit: int = Query(50, ge=1, le=200)) -> Dict[str, Any]:
+    """"Since you last looked" change feed for the Today cockpit: corporate
+    actions, partial fills, stuck exits, rule adoptions/rollbacks and agentic
+    cycle/review, newest first, ``ts: null`` standing rows last
+    (pilots/today_changes.py). ``since`` defaults to now-24h, clamped to
+    >= now-7d; a bad value falls back and is said in ``notes``. Each source
+    degrades alone (``sources``). A sync ``def``. Never 500s."""
+    try:
+        from pilots.today_changes import get_today_changes as _changes
+        return _changes(since=since, limit=limit)
+    except Exception as exc:  # noqa: BLE001 -- honest empty shape, never a 500
+        logger.warning("GET /today/changes failed: %s", exc)
+        reason = f"today changes unavailable: {type(exc).__name__}: {exc}"
+        now = datetime.now(timezone.utc).isoformat()
+        return {"generated_at": now, "since": None, "needs_attention_count": 0, "events": [],
+                "sources": {}, "notes": [reason]}
+# ── end BE-2 ──
+
 
 @app.get("/pilots/paper-broker/positions/{symbol}/detail", dependencies=[Depends(require_read_token)])
 def get_paper_broker_position_detail(symbol: str) -> Dict[str, Any]:

@@ -74,6 +74,10 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     # (today, output_dir) / (since), not by the DB or settings a test redirects.
     ProcessCache("pilots.rule_studies", "_cache", "container", None),
     ProcessCache("pilots.entry_decisions", "_cache", "container", None),
+    # GET /readiness 60 s TTL cache (pilots.readiness.cached_readiness): the payload is
+    # derived from the test-redirected paper DB, but the key (a single slot) does not
+    # capture it.
+    ProcessCache("pilots.readiness", "_cache", "container", None),
     # Lazy-prophet import failure: once set, every later Prophet forecast on the
     # worker is NaN without retrying the import. A test that blocks the import
     # (``sys.modules["prophet"] = None``) would otherwise leave real-prophet tests

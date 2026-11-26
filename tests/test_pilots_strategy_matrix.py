@@ -590,6 +590,21 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # uses). datetime is stdlib.
         # `pilots` for pilots.paper_sessions (the extended-hours session tags).
         allowed = allowed | {"data", "execution", "scripts", "datetime", "pilots"}
+    if module_name == "paper_corporate_actions_view":
+        # GET /pilots/paper-broker/corporate-actions: lazy, function-local imports
+        # only -- pilots.paper_broker._read_store (shared read-only store),
+        # sqlalchemy.inspect (the has_table check) and the corporate-action models
+        # + session_scope from data.paper_account_store (read-only engine).
+        allowed = allowed | {"data", "pilots", "sqlalchemy"}
+    if module_name == "today_changes":
+        # GET /today/changes: every project import is lazy, inside a source
+        # function, so one failing source never blanks the others --
+        # pilots.paper_corporate_actions_view / pilots.paper_broker / pilots.rule_study_lab
+        # (read helpers), data.paper_account_store (PaperOrder model + session_scope for
+        # the one read-only partial-fills query), sqlalchemy (func/inspect),
+        # shared.agentic_approvals (the last agentic cycle + burn-in review view).
+        # datetime backs the since window; the snapshot is read with stdlib json/pathlib.
+        allowed = allowed | {"data", "datetime", "pilots", "shared", "sqlalchemy"}
     if module_name == "paper_sessions":
         # pilots.paper_sessions (extended-hours session tags + GET
         # /pilots/paper-broker/session): lazy data.paper_account_store
@@ -676,7 +691,8 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # scripts._bootstrap.bootstrap() outside __main__). Deliberately NOT
         # track_record_status.build_status (evaluation_engine + a writable
         # TransactionsStore).
-        allowed = allowed | {"data", "datetime", "scripts", "sqlalchemy"}
+        # copy/threading/time: the 60 s lock-guarded TTL cache (cached_readiness).
+        allowed = allowed | {"copy", "data", "datetime", "scripts", "sqlalchemy", "threading", "time"}
     if module_name == "var_es":
         # GET /risk/var-es: every project import is lazy, inside a function --
         # data.historical_store.HistoricalStore(readonly=True) (account
