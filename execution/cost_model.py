@@ -22,7 +22,12 @@ class TieredCostModel:
     def __init__(
         self,
         commission_per_share: float = 0.0,
-        sec_fee_rate: float = 0.0000278,  # SEC §31 fee rate as of 2024-2025
+        # SEC §31 fee rate: $20.60 per $1M of covered sales, effective
+        # 2026-04-04 (SEC Release 34-104909, Fee Rate Advisory 2026-2, FY2026;
+        # FINRA Information Notice 3/17/26). It stays in force until 60 days
+        # after the FY2027 appropriation is enacted, so re-check then. History:
+        # $27.80/M through 2025-05-13, $0.00/M 2025-05-14 .. 2026-04-03.
+        sec_fee_rate: float = 0.0000206,
         taf_per_share: float = 0.000166,  # FINRA TAF rate per share
         taf_cap: float = 8.30,            # FINRA TAF cap per transaction
         spread_bps_by_liquidity: Optional[Dict[str, float]] = None,
