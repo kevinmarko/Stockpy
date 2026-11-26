@@ -222,6 +222,8 @@ def test_post_market_entry_counts_only_the_post_session(tmp_path, _post_clock):
     _set_order_ts(b, "e1", REGULAR_TODAY)
     r1 = _post_submit(b, _post_intent(strategy_id="module/y", qty=600.0, client_order_id="e2"), 200_000.0)
     assert r1.status == OrderStatus.FILLED and r1.fill_context["filled_today_before"] == 0.0
+    # The ledger stamps the real wall clock; place that fill inside the faked post session.
+    _set_order_ts(b, "e2", (POST_NOW - timedelta(minutes=10)).replace(tzinfo=None))
     # A second post-market entry sees the first one (same session): 400 left.
     r2 = _post_submit(b, _post_intent(strategy_id="module/z", qty=600.0, client_order_id="e3"), 200_000.0)
     assert r2.status == OrderStatus.PARTIALLY_FILLED and r2.filled_qty == pytest.approx(400.0)
