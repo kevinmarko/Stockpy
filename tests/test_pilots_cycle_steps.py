@@ -71,6 +71,18 @@ class TestReader:
         for key in ("paper_corporate_actions", "paper_stuck_exits", "paper_partial_exits"):
             assert ex[key] is None
 
+    def test_file_age_seconds(self, out_dir):
+        import os
+        import time
+
+        assert cycle_steps.last_cycle()["file_age_seconds"] is None  # no record: unknown
+        path = out_dir / "cycle_steps.json"
+        _write(path, {"outcome": "succeeded", "steps": [], "data_is_synthetic": False})
+        old = time.time() - 7200
+        os.utime(path, (old, old))
+        age = cycle_steps.last_cycle()["file_age_seconds"]
+        assert age is not None and 7190 <= age <= 7300
+
     def test_corrupt_record(self, out_dir):
         (out_dir / "cycle_steps.json").write_text("{not json", encoding="utf-8")
         data = cycle_steps.last_cycle()
@@ -153,7 +165,8 @@ class TestRoute:
         assert resp.status_code == 200
         body = resp.json()
         assert set(body) == {"available", "reason", "cycle_started_at", "cycle_finished_at",
-                             "outcome", "data_is_synthetic", "total_seconds", "steps", "extras"}
+                             "outcome", "data_is_synthetic", "total_seconds", "file_age_seconds",
+                            "steps", "extras"}
         assert body["available"] is True
         assert set(body["steps"][0]) == {"index", "name", "step_class", "status",
                                          "duration_seconds", "error"}

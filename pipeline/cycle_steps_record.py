@@ -117,9 +117,9 @@ def build_cycle_steps_payload(
     try:
         from pipeline.synthetic_gate import is_cycle_synthetic
 
-        synthetic = bool(is_cycle_synthetic(ctx))
+        synthetic: Optional[bool] = bool(is_cycle_synthetic(ctx))
     except Exception:  # noqa: BLE001
-        synthetic = False
+        synthetic = None  # unknown (CONSTRAINT #4): never claim a cycle was real
     return {
         "cycle_started_at": _iso(cycle_started_at),
         "cycle_finished_at": _iso(cycle_finished_at),

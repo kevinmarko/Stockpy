@@ -262,6 +262,10 @@ _SOURCES: Tuple[Tuple[str, Callable[[datetime], Tuple[List[Event], Optional[str]
 )
 
 
+# sources that can emit ``attention`` events: if one failed, the attention count is a lower bound
+_ATTENTION_SOURCES: Tuple[str, ...] = ("corporate_actions", "stuck_exits", "agentic")
+
+
 def _resolve_since(since: Any, now: datetime, notes: List[str]) -> datetime:
     default = now - DEFAULT_WINDOW
     if since is None or since == "":
@@ -309,12 +313,14 @@ def get_today_changes(since: Any = None, limit: int = 50, now: Optional[datetime
             sources[name] = {"ok": True, "reason": reason, "count": len(got)}
         except Exception as exc:  # noqa: BLE001 -- one source never blanks the rest
             logger.warning("today/changes: source %s failed: %s", name, exc)
-            sources[name] = {"ok": False, "reason": f"{type(exc).__name__}: {exc}", "count": 0}
+            sources[name] = {"ok": False, "reason": f"{type(exc).__name__}: {exc}", "count": None}
     events.sort(key=_sort_key)
+    attention_complete = all(sources.get(n, {}).get("ok") is True for n in _ATTENTION_SOURCES)
     return {
         "generated_at": now.isoformat(),
         "since": since_dt.isoformat(),
         "needs_attention_count": sum(1 for e in events if e["severity"] == "attention"),
+        "attention_complete": attention_complete,
         "events": events[:limit],
         "sources": sources,
         "notes": notes,

@@ -149,7 +149,7 @@ def test_corporate_actions_missing_table_is_not_ok_but_others_survive(db, out_di
     _order(db, "o1", "partially_filled", RECENT)
     out = tc.get_today_changes(now=NOW)
     src = out["sources"]["corporate_actions"]
-    assert src["ok"] is False and "not created" in src["reason"] and src["count"] == 0
+    assert src["ok"] is False and "not created" in src["reason"] and src["count"] is None
     assert out["sources"]["partial_fills"]["ok"] is True
     assert [e["kind"] for e in out["events"]] == ["partial_fill"]
 
@@ -214,7 +214,7 @@ def test_stuck_exits_bad_snapshot_degrades_alone(db, out_dir, payload, needle):
     _order(db, "o1", "partially_filled", RECENT)
     out = tc.get_today_changes(now=NOW)
     src = out["sources"]["stuck_exits"]
-    assert src["ok"] is False and needle in src["reason"] and src["count"] == 0
+    assert src["ok"] is False and needle in src["reason"] and src["count"] is None
     assert out["sources"]["partial_fills"]["count"] == 1
 
 
@@ -322,7 +322,8 @@ def test_event_fields_exact(db, out_dir):
 
 def test_payload_top_level_keys(db, out_dir):
     out = tc.get_today_changes(now=NOW)
-    assert set(out) == {"generated_at", "since", "needs_attention_count", "events", "sources", "notes"}
+    assert set(out) == {"generated_at", "since", "needs_attention_count", "attention_complete", "events",
+                       "sources", "notes"}
     assert set(out["sources"]) == {"corporate_actions", "partial_fills", "stuck_exits",
                                    "rule_adoptions", "agentic"}
 
@@ -355,7 +356,8 @@ def test_route_never_500_when_helper_raises(_open_read_tier, monkeypatch):
     resp = client.get("/today/changes")
     assert resp.status_code == 200
     body = resp.json()
-    assert body["events"] == [] and body["needs_attention_count"] == 0
+    assert body["events"] == [] and body["needs_attention_count"] is None
+    assert body["attention_complete"] is False
     assert "module broke" in body["notes"][0]
 
 
@@ -363,3 +365,25 @@ def test_route_401_on_wrong_read_token():
     with mock.patch.object(settings, "STATE_API_TOKEN", "read-tok"):
         resp = client.get("/today/changes", headers={"Authorization": "Bearer wrong"})
     assert resp.status_code == 401
+
+
+# --- audit fixes: failed source is unknown, attention completeness ----------
+
+def test_failed_source_count_is_none_and_attention_incomplete(db, out_dir):
+    PaperCorporateAction.__table__.drop(db.engine)
+    out = tc.get_today_changes(now=NOW)
+    assert out["sources"]["corporate_actions"] == {
+        "ok": False, "reason": out["sources"]["corporate_actions"]["reason"], "count": None}
+    assert out["attention_complete"] is False
+    assert isinstance(out["needs_attention_count"], int)
+
+
+def test_attention_complete_ignores_non_attention_source_failures(db, out_dir, monkeypatch):
+    def boom(since):
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(tc, "_SOURCES", tuple(
+        (n, boom if n == "partial_fills" else (lambda since: ([], None))) for n, _ in tc._SOURCES))
+    out = tc.get_today_changes(now=NOW)
+    assert out["sources"]["partial_fills"]["count"] is None
+    assert out["attention_complete"] is True

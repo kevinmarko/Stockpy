@@ -297,13 +297,13 @@ def test_lab_rows_null_metrics_and_min_n_win_rate():
     out = _build(lab=lab)
     m = _row(out, "lab/l1_momentum/managed")
     assert m["family"] == "lab" and m["ledger"] == "lab" and m["group"] == "l1_momentum"
-    assert m["expectancy_pct"] is None and m["sharpe_proxy"] is None and "not computed" in m["metrics_reason"]
-    assert m["win_rate"] == pytest.approx(4 / 6) and m["total_realized_pnl"] == 41.0
+    assert m["expectancy_pct"] is None and m["sharpe_proxy"] is None and m["metrics_reason"] == ex.LAB_NO_PEEK
+    assert m["win_rate"] is None and m["total_realized_pnl"] is None  # no peeking: counts only
     assert m["n_closed"] == 6 and m["n_open"] == 2
     assert m["n_needed"] is None and m["progress"] is None and m["eta_reason"] == ex.NO_LAB_REGISTRY
     assert m["status"] == "not_started" and m["budget"] is not None
     small = _row(out, "lab/l2_ml_ranker/top")
-    assert small["win_rate"] is None and "n=3 < min 5" in small["metrics_reason"]
+    assert small["win_rate"] is None and small["metrics_reason"] == ex.LAB_NO_PEEK
     assert _row(out, "lab/control/equal_weight")["status"] == "control"
     assert out["ledgers"]["lab"]["reason"] == ex.LAB_NOT_RUNNING  # not started yet
 
@@ -499,17 +499,52 @@ def test_detail_shadow_and_registered_forward_test():
     assert d["partial_fills"]["orders"] == 0
 
 
-def test_detail_rule_arm_withholds_control_curve():
+def _frozen_s3():
+    card = _s3_card()
+    card["read_state"], card["frozen_read"] = "frozen", {"results": {}}
+    return card
+
+
+def _seed_rule_arm_trades():
     store = _main_store()
     _insert_closed(store.engine, "rulearm/s3_entry_rules/B", 2)
     _insert_closed(store.engine, "rulearm/s3_entry_rules/A", 2)
     store.release()
+
+
+def test_detail_rule_arm_not_frozen_withholds_trades_and_curves(monkeypatch):
+    """No-peek: a rule arm's trades / curve / control curve stay hidden before the frozen read."""
+    _seed_rule_arm_trades()
+    monkeypatch.setattr(ex, "_load_rule_studies", lambda: _rule_studies(_s3_card()))
     d = ex.compute_experiment_detail("rulearm/s3_entry_rules/B")
-    assert d["available"] is True and len(d["trades"]) == 2
-    assert d["control_curve"] == [] and "frozen read" in d["control_curve_reason"]
+    assert d["available"] is True and d["family"] == "rule_arm"
+    assert d["trades"] == [] and d["equity_curve"] == [] and d["control_curve"] is None
+    assert "withheld until the study's frozen read" in d["reason"]
+    assert d["control_curve_reason"] == d["reason"]
+    json.dumps(d, allow_nan=False)
 
 
-def test_detail_lab_reads_the_lab_ledger_only():
+def test_detail_rule_arm_unreadable_study_fails_closed(monkeypatch):
+    _seed_rule_arm_trades()
+
+    def boom():
+        raise RuntimeError("studies down")
+
+    monkeypatch.setattr(ex, "_load_rule_studies", boom)
+    d = ex.compute_experiment_detail("rulearm/s3_entry_rules/B")
+    assert d["trades"] == [] and d["equity_curve"] == [] and d["control_curve"] is None
+    assert "studies down" in d["reason"]
+
+
+def test_detail_rule_arm_frozen_shows_trades(monkeypatch):
+    _seed_rule_arm_trades()
+    monkeypatch.setattr(ex, "_load_rule_studies", lambda: _rule_studies(_frozen_s3()))
+    d = ex.compute_experiment_detail("rulearm/s3_entry_rules/B")
+    assert d["available"] is True and len(d["trades"]) == 2 and len(d["equity_curve"]) == 2
+
+
+def test_detail_lab_withholds_trades_and_curves():
+    """No-peek (lab_README.md): lab detail has no trades or curves, with the lab reason."""
     from execution import paper_lab_ledger as pll
 
     lab = pll.open_lab_store()
@@ -518,8 +553,68 @@ def test_detail_lab_reads_the_lab_ledger_only():
     main = _main_store()
     main.release()
     d = ex.compute_experiment_detail("lab/l1_momentum/managed")
-    assert d["available"] is True and d["ledger"] == "lab" and len(d["trades"]) == 2
-    assert d["equity_curve"][-1]["cum_realized_pnl"] == pytest.approx(6.0)
+    assert d["available"] is True and d["ledger"] == "lab"
+    assert d["trades"] == [] and d["equity_curve"] == [] and d["control_curve"] is None
+    assert d["reason"] == ex.LAB_NO_PEEK
+
+
+def test_lab_list_rows_show_counts_only():
+    lab = _lab(stats={"lab/l1_momentum/managed": {"n": 9, "realized_pnl": 41.0, "wins": 7, "last_exit_ts": None}},
+               opened={"lab/l1_momentum/managed": 1})
+    m = _row(_build(lab=lab), "lab/l1_momentum/managed")
+    assert m["n_closed"] == 9 and m["n_open"] == 1 and m["budget"] is not None
+    for k in ("win_rate", "total_realized_pnl", "expectancy_pct", "sharpe_proxy"):
+        assert m[k] is None, k
+    assert m["metrics_reason"] == ex.LAB_NO_PEEK
+
+
+def test_independence_reasons_mapping_is_joined(monkeypatch):
+    rd = _readiness()
+    rd["freeze"]["quality"]["independence"]["reasons"] = {"design_effect": "too few clusters",
+                                                          "other": "second reason"}
+    monkeypatch.setattr(ex, "_load_readiness", lambda: rd)
+    out = ex._independence()
+    assert out["effective_n"] == 24.0 and out["reason"] == "too few clusters; second reason"
+    rd["freeze"]["quality"]["independence"]["reasons"] = {}
+    assert ex._independence()["reason"] is None
+
+
+def test_detail_notes_when_operator_exclusions_unreadable(monkeypatch):
+    store = _main_store()
+    _insert_closed(store.engine, "main_pipeline", 2)
+    store.release()
+    monkeypatch.setattr(ex, "_load_readiness", lambda: _readiness())
+
+    def boom(row):
+        raise RuntimeError("no exclusions")
+
+    monkeypatch.setattr("pilots.paper_outcomes._is_excluded", boom)
+    d = ex.compute_experiment_detail("main_pipeline")
+    assert len(d["trades"]) == 2
+    assert ex.EXCLUSIONS_UNREADABLE in d["reason"]
+
+
+def test_curve_reports_rows_skipped_for_null_pnl(monkeypatch):
+    rows = [{"realized_pnl": 5.0, "exit_ts": None}, {"realized_pnl": None, "exit_ts": None},
+            {"realized_pnl": float("nan"), "exit_ts": None}, {"realized_pnl": 1.0, "exit_ts": None}]
+    curve, skipped = ex._curve(rows)
+    assert skipped == 2 and [c["cum_realized_pnl"] for c in curve] == [5.0, 6.0]
+    store = _main_store()
+    _insert_closed(store.engine, "module/momentum", 1)
+    store.release()
+    monkeypatch.setattr(ex, "_closed_rows", lambda engine, sid: (rows if sid == "module/momentum" else [], True))
+    d = ex.compute_experiment_detail("module/momentum")
+    assert d["curve_skipped"] == 2 and "2 closed trade(s)" in d["curve_basis"]
+
+
+def test_forward_n_open_none_without_outcomes_row_or_held_qty():
+    ft = {"ledger_error": None, "sleeves": [
+        {"strategy_id": "macd-trend/MACD_LongOnly", "strategy": "macd_trend", "closed_trades": 3, "held_qty": 0.0},
+        {"strategy_id": "dip-buyer/RSI2_Gated", "strategy": "rsi2_mean_reversion", "closed_trades": 0}]}
+    dip = _row(_build(forward_tests=ft), "dip-buyer/RSI2_Gated")
+    assert dip["n_closed"] == 0 and dip["n_open"] is None
+    held = _row(_build(), "dip-buyer/RSI2_Gated")  # held_qty 5.0 -> a real open leg
+    assert held["n_open"] == 1
 
 
 def test_detail_lab_ledger_missing():
@@ -555,6 +650,6 @@ def test_compute_experiments_end_to_end_on_temp_db(monkeypatch):
     assert mom["n_closed"] == 12 and mom["win_rate"] == 1.0
     assert mom["control"]["excess_pct"] == pytest.approx(0.02 - 0.01)
     lab_row = _row(out, "lab/l1_momentum/managed")
-    assert lab_row["n_closed"] == 6 and lab_row["win_rate"] == 1.0 and lab_row["expectancy_pct"] is None
+    assert lab_row["n_closed"] == 6 and lab_row["win_rate"] is None and lab_row["expectancy_pct"] is None
     assert out["ledgers"]["lab"]["reason"] == ex.LAB_NOT_RUNNING  # PAPER_LAB_START_DATE is in the future
     assert any(r["family"] == "forward_test" and r["n_closed"] == 0 for r in out["rows"])

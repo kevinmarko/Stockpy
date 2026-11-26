@@ -207,7 +207,7 @@ def test_signal_influence_available():
     assert list(h) == ["Sessions", "Modules", "Constant modules", "Largest variance share",
                        "Largest variance module"]
     assert h["Sessions"]["value"] == 3 and h["Modules"]["value"] == 2
-    assert h["Constant modules"]["value"] == 1 and h["Constant modules"]["tone"] == "warn"
+    assert h["Constant modules"]["value"] == 1 and h["Constant modules"]["tone"] is None
     assert h["Largest variance module"]["value"] == "wide"
     assert h["Largest variance share"]["value"] == pytest.approx(1.0)
     assert env["sample"]["n"] == 180
@@ -488,10 +488,10 @@ def test_record_integrity_served_with_counts_and_tones(tmp_path):
     assert list(h) == ["Mock daemon starts", "Forecast actuals at the synthetic $10 (near-certain)",
                        "Synthetic macro rows", "Likely test cap-audit rows", "Suspect risk-gate lines",
                        "source='test' rows"]
-    assert h["Mock daemon starts"]["value"] == 1 and h["Mock daemon starts"]["tone"] == "bad"
+    assert h["Mock daemon starts"]["value"] == 1 and h["Mock daemon starts"]["tone"] is None
     assert h["Forecast actuals at the synthetic $10 (near-certain)"]["value"] == 0
     assert h["Forecast actuals at the synthetic $10 (near-certain)"]["tone"] is None
-    assert h["Synthetic macro rows"]["value"] == 5 and h["Synthetic macro rows"]["tone"] == "warn"
+    assert h["Synthetic macro rows"]["value"] == 5 and h["Synthetic macro rows"]["tone"] is None
     assert h["Likely test cap-audit rows"]["value"] is None  # section did not run: null, not 0
     assert "Database checks were skipped" in env["reason"]
     assert env["computed_at"] == "2026-11-25T12:00:00+00:00"
@@ -530,7 +530,7 @@ def test_paper_cost_calibration_headline_from_the_json_out_shape(tmp_path):
                        "Model median (all fills)", "Verdict (all fills)"]
     assert h["Measured fills"]["value"] == 45 and h["Realized median (all fills)"]["value"] == 6.2
     assert h["Model median (all fills)"]["value"] is None
-    assert h["Verdict (all fills)"]["value"] == "model too cheap" and h["Verdict (all fills)"]["tone"] == "bad"
+    assert h["Verdict (all fills)"]["value"] == "model too cheap" and h["Verdict (all fills)"]["tone"] is None
     assert env["reason"] is None and env["sample"]["n"] == 45
 
 
@@ -801,3 +801,53 @@ def test_nan_never_reaches_json():
     assert env["headline"][0]["value"] is None and env["headline"][1]["value"] == 3
     assert env["detail"] == {"t": [1.0, None], "d": NOW.isoformat()}
     assert not math.isnan(json.loads(json.dumps(env))["headline"][1]["value"])
+
+
+# ---------------------------------------------------------------------------
+# audit fixes
+# ---------------------------------------------------------------------------
+def test_record_integrity_missing_key_is_none_not_zero(tmp_path):
+    rec = dict(RECORD)
+    rec["daemon_starts"] = {"available": True}                       # no mock_starts key
+    rec["macro_history"] = {"available": True, "series": {"A": {}, "B": {"synthetic_rows": 3}}}
+    _write(tmp_path / "record_integrity.json", rec)
+    h = _head(rd.build_record_integrity(artifacts_dir=tmp_path, now=NOW))
+    assert h["Mock daemon starts"]["value"] is None
+    assert h["Synthetic macro rows"]["value"] == 3                  # only what is present
+    rec["macro_history"] = {"available": True, "series": {"A": {}}}
+    _write(tmp_path / "record_integrity.json", rec)
+    assert _head(rd.build_record_integrity(artifacts_dir=tmp_path, now=NOW))["Synthetic macro rows"]["value"] is None
+
+
+def test_only_library_flag_sets_tone(tmp_path):
+    _write(tmp_path / "record_integrity.json", RECORD)
+    env = rd.build_record_integrity(artifacts_dir=tmp_path, now=NOW)
+    assert all(h["tone"] is None for h in env["headline"])
+
+
+def _fake_honest_report(models, indep=None):
+    block = {m: {"n": n, "n_dates": 20, "independent_windows_approx": indep} for m, n in models.items()}
+    return {"window_days": 365, "min_price": 1.0, "horizons": [{
+        "horizon_days": 10, "matched": {"models_compared": list(models), "n_common_days": 20},
+        "honest": {"matched": block, "own": {}}, "dedup": None}]}
+
+
+def test_forecast_honest_n_none_independent_windows_and_matched_n(monkeypatch):
+    import forecasting.forecast_skill_report as fsr
+
+    monkeypatch.setattr(fsr, "build_report", lambda *a, **k: _fake_honest_report({"arima": 40, "naive": 40}))
+    env = rd.build_forecast_honest_n()
+    assert "~ unknown independent" in env["sample"]["note"] and "None" not in env["sample"]["note"]
+    assert env["sample"]["n"] == 40
+    monkeypatch.setattr(fsr, "build_report", lambda *a, **k: _fake_honest_report({"arima": 55, "naive": 40}, 4.0))
+    env = rd.build_forecast_honest_n()
+    assert env["detail"]["horizons"][0]["raw_pairs"] == 40  # the matched n, not the max over models
+
+
+def test_how_to_produce_uses_real_quoted_output_dir(tmp_path, monkeypatch):
+    spaced = tmp_path / "out dir"
+    monkeypatch.setattr(settings, "OUTPUT_DIR", spaced)
+    for diag_id in ("record_integrity", "paper_cost_calibration", "v3x_tail_attribution"):
+        cmd = rd.get_diagnostic(diag_id)["how_to_produce"]
+        assert "<OUTPUT_DIR>" not in cmd
+        assert f"'{spaced / 'diagnostics'}" in cmd  # shlex-quoted, copy-pasteable

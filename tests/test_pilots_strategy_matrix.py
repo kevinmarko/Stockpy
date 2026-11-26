@@ -475,6 +475,9 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         allowed = allowed | {"hashlib", "datetime"}
     if module_name == "strategy_health":
         allowed = allowed | {"pilots", "validation"}
+    if module_name == "cycle_steps":
+        # file_age_seconds of cycle_steps.json (stdlib ``time`` only).
+        allowed = allowed | {"time"}
     if module_name == "discovery":
         # pilots.discovery composes pilots.scan_config_store.ScanConfigStore
         # (itself independently confirmed dependency-light below) for the

@@ -157,8 +157,20 @@ def _empty(reason: str) -> Dict[str, Any]:
         "outcome": None,
         "data_is_synthetic": None,
         "total_seconds": None,
+        "file_age_seconds": None,
         "steps": [],
     }
+
+
+def _file_age_seconds(path: Path) -> Optional[float]:
+    """Seconds since ``path`` was last written, or None when unknown. Never raises."""
+    try:
+        import time  # lazy: pilots read helpers keep a tight module-scope import allowlist
+
+        age = time.time() - path.stat().st_mtime
+    except Exception:  # noqa: BLE001
+        return None
+    return age if math.isfinite(age) and age >= 0 else None
 
 
 def last_cycle(output_dir: Optional[Path] = None) -> Dict[str, Any]:
@@ -193,6 +205,7 @@ def last_cycle(output_dir: Optional[Path] = None) -> Dict[str, Any]:
                 "outcome": outcome if outcome in _OUTCOMES else None,
                 "data_is_synthetic": synthetic if isinstance(synthetic, bool) else None,
                 "total_seconds": _finite_or_none(data.get("total_seconds")),
+                "file_age_seconds": _file_age_seconds(out_dir / CYCLE_STEPS_FILENAME),
                 "steps": steps,
             }
     except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6

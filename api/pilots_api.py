@@ -4238,6 +4238,7 @@ def get_pipeline_last_cycle() -> Dict[str, Any]:
             "outcome": None,
             "data_is_synthetic": None,
             "total_seconds": None,
+            "file_age_seconds": None,
             "steps": [],
             "extras": {
                 "paper_corporate_actions": None,
@@ -6822,8 +6823,8 @@ def get_today_changes(since: Optional[str] = Query(None, max_length=64),
         logger.warning("GET /today/changes failed: %s", exc)
         reason = f"today changes unavailable: {type(exc).__name__}: {exc}"
         now = datetime.now(timezone.utc).isoformat()
-        return {"generated_at": now, "since": None, "needs_attention_count": 0, "events": [],
-                "sources": {}, "notes": [reason]}
+        return {"generated_at": now, "since": None, "needs_attention_count": None,
+                "attention_complete": False, "events": [], "sources": {}, "notes": [reason]}
 # ── end BE-2 ──
 
 
