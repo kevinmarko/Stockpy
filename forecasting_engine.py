@@ -298,10 +298,14 @@ REALIZED_SIGMA_MIN_RETURNS = 20
 #
 # MC_DIVIDEND_DRIFT_ENABLED: the price history is dividend-ADJUSTED (FMP
 # "dividend-adjusted" bars, a total-return series), so the drift Monte Carlo
-# measures includes the dividend, while the forecast and the ledger's outcome
-# are the PRICE on the due date, which drops by every dividend paid in between.
-# With this on the drift is lowered by the dividend yield (dashboard column
-# ``Div Yield``), turning the total-return forecast into a price forecast.
+# measures includes the dividend. Since #1376/#1412 the ledger keeps two
+# outcomes: the point forecast is scored on TOTAL RETURN (``actual_price``),
+# like every other model and the blend weights, and the 90% band on the PRICE
+# (``actual_price_raw``), which drops by every dividend paid before the due
+# date. So the Monte Carlo mean and median stay on the total-return drift, and
+# with this on only the band is moved down by the dividend yield (dashboard
+# column ``Div Yield``) over the horizon: ``exp(-ln(1+y) * h / 252)``, the
+# exact price band of the same simulated paths (2026-11-25 follow-up).
 MC_DIVIDEND_DRIFT_ENABLED = True
 # MC_BAND_CALIBRATION_ENABLED: widen each symbol's Monte Carlo band by the
 # factor ForecastTracker.mc_band_calibration measures from that symbol's own
@@ -743,7 +747,7 @@ class ForecastingEngine:
             return 0.0
         return math.log1p(y) / 252.0
 
-    def run_monte_carlo(self, start_price: float, mu: float, sigma: float, days_forward: int, simulations: int = 4000, seed: Optional[int] = None, return_median: bool = False, band_scale: float = 1.0):
+    def run_monte_carlo(self, start_price: float, mu: float, sigma: float, days_forward: int, simulations: int = 4000, seed: Optional[int] = None, return_median: bool = False, band_scale: float = 1.0, band_log_shift: float = 0.0):
         """
         Runs Geometric Brownian Motion simulations.
 
@@ -777,6 +781,15 @@ class ForecastingEngine:
         and the blend do not move. It is the calibration factor
         ``ForecastTracker.mc_band_calibration`` measures (2026-11-25); a
         non-finite or non-positive value is ignored (treated as 1.0).
+
+        ``band_log_shift`` (default 0.0 = unchanged) then multiplies p5 and
+        p95 by ``exp(band_log_shift)``, again leaving the mean and the median
+        alone. ``generate_forecast`` passes ``-dividend_daily_log_drift(y) * h``
+        so the band is the PRICE band of the same paths (a dividend payer's
+        price ends lower than its total return by the dividends paid), while
+        the mean stays a total-return forecast. Under GBM this equals running
+        the simulation with the drift lowered by the dividend, draw for draw.
+        A non-finite value is ignored.
         """
         nan_triplet = (float('nan'),) * (4 if return_median else 3)
         try:
@@ -839,6 +852,13 @@ class ForecastingEngine:
             if math.isfinite(k) and k > 0 and k != 1.0 and median > 0 and p5 > 0 and p95 > 0:
                 p5 = median * float(np.exp(k * np.log(p5 / median)))
                 p95 = median * float(np.exp(k * np.log(p95 / median)))
+            try:
+                shift = float(band_log_shift)
+            except (TypeError, ValueError):
+                shift = 0.0
+            if math.isfinite(shift) and shift != 0.0:
+                p5 = p5 * math.exp(shift)
+                p95 = p95 * math.exp(shift)
             stats = (float(np.mean(terminal_prices)), p5, p95)
             if return_median:
                 return stats + (median,)
@@ -2264,18 +2284,20 @@ class ForecastingEngine:
                 sigma = float('nan')
                 close_prices = np.array([])
 
-            # Monte Carlo drift as a PRICE drift (2026-11-25): the history is
-            # dividend-adjusted (total return), so its drift includes the
-            # dividend, but the forecast and its scored outcome are the price,
-            # which drops on every ex-dividend date. Subtract the dividend
-            # yield (dashboard column "Div Yield", FundamentalDataDTO's
-            # fraction). An unknown yield leaves the drift unchanged. mu itself
-            # feeds nothing else, so only Monte Carlo moves.
-            mu_mc = mu
+            # Monte Carlo PRICE band (2026-11-25 follow-up to #1366): the
+            # history is dividend-adjusted (total return), so mu includes the
+            # dividend. The Monte Carlo mean and median stay on mu: they are
+            # point forecasts, scored on total return like every model and
+            # blended with models that also extrapolate the adjusted series.
+            # The band is scored on the plain price (#1412), which drops on
+            # every ex-dividend date, so only the band is moved down by the
+            # dividend yield over the horizon (dashboard column "Div Yield",
+            # FundamentalDataDTO's fraction). An unknown yield leaves it as is.
+            mc_div_drift = 0.0
             if MC_DIVIDEND_DRIFT_ENABLED and math.isfinite(mu):
-                div_drift = self.dividend_daily_log_drift(row.get('Div Yield'))
-                if div_drift is not None:
-                    mu_mc = mu - div_drift
+                _d = self.dividend_daily_log_drift(row.get('Div Yield'))
+                if _d is not None:
+                    mc_div_drift = _d
 
             # 2. Multi-Horizon Forecasts (horizons defined up front so the
             # per-horizon GARCH sigma below can be computed for every horizon
@@ -2477,6 +2499,11 @@ class ForecastingEngine:
                 k = band_scale_by_h.get(int(horizon), 1.0)
                 return {"band_scale": k} if k != 1.0 else {}
 
+            def _mc_price_band_kwargs(horizon: int) -> Dict[str, float]:
+                # Same rule: only when there is a dividend to take out.
+                shift = -mc_div_drift * int(horizon)
+                return {"band_log_shift": shift} if shift != 0.0 else {}
+
             for h in horizons:
                 a_res = 0.0
                 h_res = 0.0
@@ -2490,8 +2517,8 @@ class ForecastingEngine:
 
                 with self._phase("monte_carlo"):
                     _mc = self.run_monte_carlo(
-                        current_price, mu_mc, mc_sigma_by_horizon[h], days_forward=h, return_median=True,
-                        **_mc_band_kwargs(h),
+                        current_price, mu, mc_sigma_by_horizon[h], days_forward=h, return_median=True,
+                        **_mc_band_kwargs(h), **_mc_price_band_kwargs(h),
                     )
                 m_res, mc_lo, mc_hi = _mc[0], _mc[1], _mc[2]
                 # The median (4th element) feeds only the measurement-only
@@ -2756,8 +2783,8 @@ class ForecastingEngine:
                         t_raw["arima"] = t_arima
                 with self._phase("monte_carlo"):
                     t_mc, t_lo, t_hi = self.run_monte_carlo(
-                        current_price, mu_mc, mc_sigma_by_horizon[target_days], days_forward=target_days,
-                        **_mc_band_kwargs(target_days),
+                        current_price, mu, mc_sigma_by_horizon[target_days], days_forward=target_days,
+                        **_mc_band_kwargs(target_days), **_mc_price_band_kwargs(target_days),
                     )
                 if t_mc > 0:
                     t_raw["monte_carlo"] = t_mc
