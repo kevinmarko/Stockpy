@@ -1,6 +1,6 @@
 # Monte Carlo 90% band under-covers, worst on high-dividend names (2026-11)
 
-**Status: fix drafted on branch `fix-mc-band-coverage-dividends` (2026-11-25), not merged.**
+**Status: fixed. #1366 merged 2026-11-25; the band is scored on price since #1412; the Monte Carlo point is back on total return in the follow-up on branch `mc-point-total-return-band-price`.**
 
 ## Symptom
 
@@ -67,14 +67,28 @@ model.
 
 The dividend fix balances the misses; the calibration closes the coverage gap.
 
-## Fix (branch `fix-mc-band-coverage-dividends`)
+## Fix (#1366, then #1412 and the follow-up)
 
-* `ForecastingEngine.dividend_daily_log_drift(y) = ln(1+y)/252`, subtracted
-  from the Monte Carlo drift in `generate_forecast` when the row carries
+* `ForecastingEngine.dividend_daily_log_drift(y) = ln(1+y)/252`, from the row's
   `Div Yield` (the dashboard column from `FundamentalDataDTO.dividend_yield`;
   the advisory path now puts it on its row too). Unknown yield (NaN, missing,
-  negative, `>= 1.0`) leaves the drift unchanged. Module flag
+  negative, `>= 1.0`) changes nothing. Module flag
   `forecasting_engine.MC_DIVIDEND_DRIFT_ENABLED` (default True).
+  * As merged in #1366 it was subtracted from the Monte Carlo drift, which made
+    the whole Monte Carlo forecast (mean, median and band) a price forecast.
+  * Follow-up (branch `mc-point-total-return-band-price`): since #1376 the
+    point forecast is scored on total return (`actual_price`), like every other
+    model, the blend weights and the naive gate, and the Monte Carlo mean is
+    blended with models that also extrapolate the dividend-adjusted series. A
+    price mean read low by the dividend there (about 1.7% at 30 days for a 15%
+    yielder) and pulled the blend down with it. So the drift is the
+    total-return drift again, and only the band moves:
+    `run_monte_carlo(band_log_shift=-ln(1+y)*h/252)` multiplies p5/p95 by
+    `exp(band_log_shift)`. Under GBM that is exactly the band of the same paths
+    with the price drift (tested draw for draw), so the band, scored on the
+    price since #1412, is unchanged from #1366. On the dashboard a dividend
+    payer's `Forecast_{h}` (total-return target) therefore sits a little above
+    the middle of its `Forecast_{h}_Lower/_Upper` price range.
 * `ForecastTracker.mc_band_calibration(symbol, horizons, as_of)` and the pure
   `compute_band_scale(rows)`: the 90% quantile of the symbol's past
   standardized errors divided by 1.645, from matured `monte_carlo` F1 rows only

@@ -649,6 +649,20 @@ class TestEnsemble:
             assert ens.loc[~ok, pit.cal_column(t_, k_, "risk_on")].isna().all()
         pd.testing.assert_series_equal(ens["raw_risk_on"], single["raw_risk_on"])
 
+    def test_logs_one_start_and_one_done_line_per_member(self, caplog):
+        """Progress: each member is a minutes-long walk-forward on real history."""
+        cfg = _config(ensemble_seeds=(42, 7), ensemble_window_days=(200, 150))
+        empty = pd.DataFrame({"status": pd.Series(dtype=object)})
+        with patch.object(pit, "build_pit_hmm_series", return_value=empty), \
+                caplog.at_level(logging.INFO, logger=pit.__name__):
+            pit.build_pit_hmm_ensemble_series(pd.Series(dtype=float), {}, cells=(), config=cfg, cache=False)
+        msgs = [r.getMessage() for r in caplog.records if r.name == pit.__name__]
+        starts = [m for m in msgs if m.endswith(": start.")]
+        dones = [m for m in msgs if " done in " in m]
+        assert len(starts) == len(dones) == 4
+        assert starts[0].startswith("pit_hmm_regime: ensemble member 1/4 (seed 42, 200-day window")
+        assert dones[-1].startswith("pit_hmm_regime: ensemble member 4/4 done in ")
+
     def test_members_have_their_own_cache_entries(self, tmp_path):
         spy, macro = _data()
         cfg = _config(ensemble_seeds=(42, 7), ensemble_window_days=(200,))

@@ -654,8 +654,9 @@ class GravityAIAuditor:
             # Estimate AAPL round-trip cost
             aapl_costs = model.estimate_round_trip_cost("AAPL", 100, 150.0, "market")
             cost_report["aapl_round_trip_dollars"] = aapl_costs["total_dollars"]
-            # Total dollars should be close to 16.93 (spread is 1.50, slippage is 15.00, SEC fee is 0.417, TAF is 0.0166)
-            cost_report["cost_calculation_valid"] = abs(aapl_costs["total_dollars"] - 16.93) < 0.1
+            # Total dollars should be close to 16.83 (spread is 1.50, slippage is 15.00, SEC fee is 0.309 at the
+            # FY2026 rate of $20.60 per $1M, TAF is 0.0166)
+            cost_report["cost_calculation_valid"] = abs(aapl_costs["total_dollars"] - 16.83) < 0.1
             
             # Check TAF Cap
             huge_costs = model.calculate_cost("sell", 100000, 150.0, "market")

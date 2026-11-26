@@ -87,6 +87,7 @@ import logging
 import math
 import os
 import tempfile
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -656,13 +657,20 @@ def build_pit_hmm_ensemble_series(
     cells = tuple((float(t), int(k)) for t, k in cells)
     members = ensemble_members(config)
     frames: List[pd.DataFrame] = []
-    for seed, win in members:
+    for i, (seed, win) in enumerate(members, start=1):
         member_cfg = replace(config, random_state=seed, window_calendar_days=win,
                              ensemble_seeds=(), ensemble_window_days=())
+        # One line per member: a full walk-forward refits weekly over the whole
+        # history and can take minutes, with nothing else logged meanwhile.
+        logger.info("pit_hmm_regime: ensemble member %d/%d (seed %d, %d-day window, macro lag %d): start.",
+                    i, len(members), seed, win, int(config.macro_lag_sessions))
+        t0 = time.monotonic()
         frames.append(build_pit_hmm_series(
             spy_close, macro, cells=cells, sideways_weight=sideways_weight, config=member_cfg,
             start=start, end=end, cache=cache, cache_dir=cache_dir,
         ))
+        logger.info("pit_hmm_regime: ensemble member %d/%d done in %.1f min.",
+                    i, len(members), (time.monotonic() - t0) / 60.0)
     out = frames[0].copy()
     if out.empty or not cells:
         for t_, k_ in cells:

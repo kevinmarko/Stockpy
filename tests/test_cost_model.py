@@ -8,7 +8,7 @@ def test_tiered_cost_model_aapl():
     - Base commission = $0 (zero-commission retail broker default)
     - Bid-ask spread = 1.0 bps round-trip (0.5 bps each side)
     - Market order slippage = 5.0 bps each side = 10.0 bps round-trip
-    - SEC fee = 0.0000278 (only on sells)
+    - SEC fee = 0.0000206 ($20.60 per $1M, FY2026 rate effective 2026-04-04; only on sells)
     - TAF = 0.000166 per share (only on sells, capped at $8.30)
     """
     model = TieredCostModel()
@@ -33,12 +33,12 @@ def test_tiered_cost_model_aapl():
     assert sell_costs["commission"] == 0.0
     assert sell_costs["spread"] == 0.75
     assert sell_costs["slippage"] == 7.50
-    # sec_fee = 15000 * 0.0000278 = $0.417
-    assert abs(sell_costs["sec_fee"] - 0.417) < 0.001
+    # sec_fee = 15000 * 0.0000206 = $0.309
+    assert abs(sell_costs["sec_fee"] - 0.309) < 0.001
     # TAF = 100 * 0.000166 = $0.0166
     assert abs(sell_costs["taf"] - 0.0166) < 0.0001
     
-    expected_sell_total = 0.75 + 7.50 + 0.417 + 0.0166 # ~8.6836
+    expected_sell_total = 0.75 + 7.50 + 0.309 + 0.0166 # ~8.5756
     assert abs(sell_costs["total_dollars"] - expected_sell_total) < 0.01
 
     # 3. Test TAF Cap
@@ -55,7 +55,7 @@ def test_estimate_round_trip_cost_aapl():
     called by any test in the suite -- confirmed by a repo-wide grep during
     the 2026-07-14 test-coverage re-audit's Phase 5 Gravity-step
     investigation (mirrors ``Gravity AI Review Suite.py``'s STEP 11 check,
-    which asserts this exact scenario's total is ~$16.93).
+    which asserts this exact scenario's total is ~$16.83 at the FY2026 SEC rate).
 
     Same 100 shares of AAPL @ $150 scenario as
     ``test_tiered_cost_model_aapl`` above, but verifies the ROUND-TRIP
@@ -79,7 +79,7 @@ def test_estimate_round_trip_cost_aapl():
     assert round_trip["sec_fee"] == pytest.approx(sell_costs["sec_fee"])
     assert round_trip["taf"] == pytest.approx(sell_costs["taf"])
 
-    assert round_trip["total_dollars"] == pytest.approx(16.93, abs=0.01)
+    assert round_trip["total_dollars"] == pytest.approx(16.83, abs=0.01)
     assert round_trip["total_dollars"] == pytest.approx(
         buy_costs["total_dollars"] + sell_costs["total_dollars"]
     )

@@ -30,6 +30,23 @@ class Trade(Base):
     conviction = Column(Float, nullable=True)  # advisory signal conviction [0,1] at entry
 
 
+class TradeCorrection(Base):
+    """Audit trail for the one sanctioned rewrite of an existing ``trades``
+    row: a paper close re-booked after a late stock split
+    (``data/paper_account_store.py::_correct_old_basis_closes``, operator
+    decision 2026-11-26). One row per corrected field, old and new value."""
+    __tablename__ = 'trade_corrections'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    trade_id = Column(Integer, nullable=False, index=True)
+    field = Column(String(30), nullable=False)
+    old_value = Column(Float, nullable=True)
+    new_value = Column(Float, nullable=True)
+    reason = Column(String(255), nullable=False)
+    corrected_at = Column(DateTime, nullable=False,
+                          default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+
 def _normalize_symbol(symbol) -> str:
     """Uppercase/stripped symbol key, or ``""`` for anything that isn't a
     real non-blank string (e.g. a NaN/None cell) -- never raises, so a
@@ -184,6 +201,69 @@ class TransactionsStore:
         with session_scope(self.Session) as session:
             _apply(session)
 
+    def correct_split_rebooked_entry(
+        self,
+        trade_id: int,
+        *,
+        symbol: str,
+        shares: float,
+        expected_old_entry: float,
+        new_entry: float,
+        reason: str,
+        session=None,
+    ) -> None:
+        """Rewrite ``entry_price`` of one CLOSED ``trades`` row whose paper
+        close was re-booked on the new share basis after a late stock split,
+        and record old and new value in ``trade_corrections``.
+
+        The only field written is ``entry_price``. The bridge stored a
+        net-of-cost exit, ``entry + realized_pnl/qty`` (minus for a short),
+        and the re-booking moves ``entry`` and ``realized_pnl/qty`` by the
+        same amount, so ``exit_price`` is already right and stays as is; the
+        per-trade return Kelly derives from the row becomes the corrected
+        one.
+
+        Refuses (``ValueError``, nothing written) unless the row exists, is
+        closed, and matches ``symbol``, ``shares`` and ``expected_old_entry``
+        (relative 1e-9): a row that is not exactly the one the paper close was
+        bridged into is never touched. ``session`` follows ``record_trade``'s
+        externally-managed-session contract (caller commits)."""
+        if self._readonly:
+            raise RuntimeError("Cannot correct a trade in readonly mode.")
+        new_entry = _require_positive_finite_price(new_entry, "new_entry")
+        expected_old_entry = _require_positive_finite_price(expected_old_entry, "expected_old_entry")
+        reason = str(reason or "").strip()[:255]
+        if not reason:
+            raise ValueError("a correction needs a reason")
+
+        def _close(a: float, b: float) -> bool:
+            return abs(a - b) <= 1e-9 * max(abs(a), abs(b), 1.0)
+
+        def _apply(s):
+            trade = s.query(Trade).filter(Trade.trade_id == int(trade_id)).first()
+            if trade is None:
+                raise ValueError(f"Trade ID {trade_id} not found.")
+            if trade.exit_ts is None:
+                raise ValueError(f"Trade ID {trade_id} is still open.")
+            if _normalize_symbol(trade.symbol) != _normalize_symbol(symbol):
+                raise ValueError(f"Trade ID {trade_id} is {trade.symbol}, not {symbol}.")
+            if not _close(float(trade.shares), float(shares)):
+                raise ValueError(f"Trade ID {trade_id} has {trade.shares} shares, not {shares}.")
+            if not _close(float(trade.entry_price), expected_old_entry):
+                raise ValueError(f"Trade ID {trade_id} entry_price is {trade.entry_price}, "
+                                 f"not {expected_old_entry} (already corrected or not this close).")
+            s.add(TradeCorrection(trade_id=int(trade_id), field="entry_price",
+                                  old_value=float(trade.entry_price), new_value=new_entry,
+                                  reason=reason))
+            trade.entry_price = new_entry
+            s.flush()
+
+        if session is not None:
+            _apply(session)
+            return
+        with session_scope(self.Session) as s:
+            _apply(s)
+
     def open_trades_df(self) -> pd.DataFrame:
         """Returns all open trades as a pandas DataFrame.
 
@@ -277,6 +357,9 @@ class _OfflineTransactionsStore:
 
     def close_trade(self, *args, **kwargs) -> None:
         raise RuntimeError("TransactionsStore is unavailable (DB unreachable); cannot close a trade.")
+
+    def correct_split_rebooked_entry(self, *args, **kwargs) -> None:
+        raise RuntimeError("TransactionsStore is unavailable (DB unreachable); cannot correct a trade.")
 
     def open_trades_df(self) -> pd.DataFrame:
         return pd.DataFrame()

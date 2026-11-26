@@ -308,3 +308,21 @@ class TestSensitivityAndWiring:
             assert ta.main(["--source", "fmp", "--out-dir", str(tmp_path)]) == 2
         assert not any(tmp_path.iterdir())
         assert "no FMP_API_KEY" in capsys.readouterr().err
+
+
+class TestFmpBundleSkipsLagSensitivity:
+    def test_fmp_bundle_asks_the_family_to_skip_the_lag_sensitivity(self):
+        """The FRED-lag check is two full HMM ensemble walk-forwards this tool never
+        reads; fmp_bundle must not pay for them (and gets the same regimes either way:
+        tests/test_refresh_validations.py::TestPaperRulesFamilyLagSensitivitySkip)."""
+        import scripts.refresh_validations as rv
+
+        closes = pd.DataFrame({"SPY": [1.0, 2.0]})
+        fake = {"market": object(), "regimes": {}, "sim_kwargs": {}}
+        with patch.object(rv, "_spy_plus_capped_universe", return_value=["SPY"]), \
+                patch.object(rv, "_download_closes", return_value=closes), \
+                patch.object(rv, "_compute_paper_rules_family", return_value=fake) as fam:
+            out = ta.fmp_bundle("2005-01-01", "2026-11-25")
+        assert fam.call_count == 1
+        assert fam.call_args.kwargs == {"cache": True, "lag_sensitivity": False}
+        assert out["universe_coverage"] == {"requested": 1, "downloaded": 1}
