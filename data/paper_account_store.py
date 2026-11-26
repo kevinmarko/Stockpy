@@ -2746,13 +2746,15 @@ class PaperAccountStore:
 
     @staticmethod
     def _filled_after(session, symbol: str, strategy_id: str, since_utc: datetime) -> List[Tuple[datetime, float]]:
-        """``[(timestamp, signed filled qty)]`` of FILLED paper orders for this
+        """``[(timestamp, signed filled qty)]`` of FILLED and PARTIALLY_FILLED paper orders for this
         position at or after ``since_utc`` (buy +, sell -), oldest first."""
         rows = (
             session.query(PaperOrder.timestamp, PaperOrder.side, PaperOrder.filled_qty)
             .filter(PaperOrder.symbol == symbol,
                     PaperOrder.strategy_id == strategy_id,
-                    PaperOrder.status == OrderStatus.FILLED.value,
+                    # A paper PARTIALLY_FILLED moved shares too (#1461's
+                    # participation cap): count it like a FILLED order.
+                    func.lower(PaperOrder.status).in_(tuple(_TERMINAL_FILL_STATUSES)),
                     PaperOrder.timestamp >= since_utc)
             .order_by(PaperOrder.timestamp)
             .all()
@@ -2786,7 +2788,8 @@ class PaperAccountStore:
             session.query(PaperOrder.timestamp, PaperOrder.side, PaperOrder.filled_qty,
                           PaperOrder.filled_avg_price)
             .filter(PaperOrder.symbol == sym, PaperOrder.strategy_id == sid,
-                    PaperOrder.status == OrderStatus.FILLED.value,
+                    # Partial fills moved shares and cost too (see _filled_after).
+                    func.lower(PaperOrder.status).in_(tuple(_TERMINAL_FILL_STATUSES)),
                     PaperOrder.timestamp >= ex_start)
             .all()
         )
