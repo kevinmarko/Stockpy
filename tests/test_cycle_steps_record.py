@@ -129,6 +129,19 @@ class TestPayload:
         assert payload["total_seconds"] is None
 
 
+class TestSyntheticUnknown:
+    def test_gate_failure_is_unknown_not_false(self, monkeypatch):
+        import pipeline.synthetic_gate as sg
+
+        def boom(ctx):
+            raise RuntimeError("gate broke")
+
+        monkeypatch.setattr(sg, "is_cycle_synthetic", boom)
+        payload = build_cycle_steps_payload(_ctx([_row(0, "ran")]), cycle_started_at=_START,
+                                            cycle_finished_at=_END, total_seconds=1.0)
+        assert payload["data_is_synthetic"] is None
+
+
 class TestWrite:
     def test_writes_atomically_and_leaves_no_temp_file(self, tmp_path):
         ctx = _ctx([_row(0, "ran", "data")])

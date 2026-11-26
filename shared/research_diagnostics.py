@@ -340,7 +340,7 @@ def build_signal_influence(*, panel_loader: Optional[Callable[[str], Any]] = Non
         headline=[
             _h("Sessions", len(sessions), "sessions"),
             _h("Modules", len(rows), "modules"),
-            _h("Constant modules", constant, "modules", "warn" if constant else None),
+            _h("Constant modules", constant, "modules", None),
             _h("Largest variance share", top_share, "fraction"),
             _h("Largest variance module", top_mod, None),
         ],
@@ -498,6 +498,15 @@ def _honest_model_row(s: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _pairs_n(ns: List[int], basis: Optional[str]) -> Optional[int]:
+    """The pair count of a horizon. On the matched basis every model scores the same
+    (symbol, day) pairs, so the matched n is that common value (the smallest if the
+    models ever disagree: never the largest); on the own basis, the largest own n."""
+    if not ns:
+        return None
+    return min(ns) if basis == "matched" else max(ns)
+
+
 def build_forecast_honest_n(*, tracker: Any = None,
                             horizons: Tuple[int, ...] = FORECAST_HORIZONS) -> Dict[str, Any]:
     meta = _META["forecast_honest_n"]
@@ -527,7 +536,7 @@ def build_forecast_honest_n(*, tracker: Any = None,
             "basis": basis if models else None,
             "models_compared": matched.get("models_compared") or [],
             "n_common_days": _int(matched.get("n_common_days")),
-            "raw_pairs": max(raw) if raw else None,
+            "raw_pairs": _pairs_n(raw, basis if models else None),
             "distinct_dates": max(dates) if dates else None,
             "independent_windows": max(indep) if indep else None,
             "reason": honest.get("reason") or (None if models else matched.get("reason")),
@@ -542,8 +551,12 @@ def build_forecast_honest_n(*, tracker: Any = None,
         return _unavailable(meta, f"No matured forecast/naive pairs in the window yet"
                             + (f" ({first})." if first else "."), computed_at=now.isoformat(), detail=detail)
     head = scored[0]
-    note = (f"h={head['horizon_days']}d, {head['basis']} pairs: {head['raw_pairs']} raw (symbol, day) pairs "
-            f"over {head['distinct_dates']} origin dates ~ {head['independent_windows']} independent "
+    def _show(v: Any) -> str:
+        return "unknown" if v is None else (f"{v:g}" if isinstance(v, float) else str(v))
+
+    note = (f"h={head['horizon_days']}d, {head['basis']} pairs: {_show(head['raw_pairs'])} raw (symbol, day) "
+            f"pairs over {_show(head['distinct_dates'])} origin dates ~ "
+            f"{_show(head['independent_windows'])} independent "
             f"{head['horizon_days']}-day windows (dates / h). Daily origins overlap and symbols share "
             f"market days, so the raw n overstates the evidence. Window {report.get('window_days')} days.")
     return _envelope(
@@ -627,8 +640,13 @@ def _section_count(report: Mapping[str, Any], key: str, getter: Callable[[Mappin
         return None
 
 
-def _warn_if(value: Any, tone: str = "warn") -> Optional[str]:
-    return tone if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else None
+def _macro_synthetic_rows(sec: Mapping[str, Any]) -> Optional[int]:
+    """Sum of the ``synthetic_rows`` the series actually report; None when none do
+    (a missing key is unmeasured, never 0)."""
+    series = sec["series"]
+    vals = [int(v["synthetic_rows"]) for v in series.values()
+            if isinstance(v, dict) and v.get("synthetic_rows") is not None]
+    return sum(vals) if vals else None
 
 
 def build_record_integrity(*, artifacts_dir: Optional[Path] = None, now: Optional[datetime] = None) -> Dict[str, Any]:
@@ -638,10 +656,9 @@ def build_record_integrity(*, artifacts_dir: Optional[Path] = None, now: Optiona
     payload, produced, reason, _missing = _read_artifact(d / "record_integrity.json", now=now)
     if payload is None:
         return _unavailable(meta, reason or NOT_PRODUCED, how_to_produce=cmd)
-    mock = _section_count(payload, "daemon_starts", lambda s: len(s.get("mock_starts") or []))
+    mock = _section_count(payload, "daemon_starts", lambda s: len(s["mock_starts"]))
     near = _section_count(payload, "forecast_actuals", lambda s: int(s["near_certain"]["rows"]))
-    macro = _section_count(payload, "macro_history",
-                           lambda s: sum(int(v.get("synthetic_rows") or 0) for v in (s.get("series") or {}).values()))
+    macro = _section_count(payload, "macro_history", _macro_synthetic_rows)
     cap = _section_count(payload, "cap_audit", lambda s: int(s["likely_test_rows"]))
     gate = _section_count(payload, "risk_gate_blocks", lambda s: int(s["suspect_lines"]))
     test_rows = _section_count(payload, "test_source_rows", lambda s: int(s["rows_source_test"]))
@@ -653,25 +670,16 @@ def build_record_integrity(*, artifacts_dir: Optional[Path] = None, now: Optiona
         sample=_sample(None, None, "A read-only heuristic audit: each count is a suspect, not proof. A section "
                                    "that did not run is null."),
         headline=[
-            _h("Mock daemon starts", mock, "starts", _warn_if(mock, "bad")),
-            _h("Forecast actuals at the synthetic $10 (near-certain)", near, "rows", _warn_if(near)),
-            _h("Synthetic macro rows", macro, "rows", _warn_if(macro)),
-            _h("Likely test cap-audit rows", cap, "rows", _warn_if(cap)),
-            _h("Suspect risk-gate lines", gate, "lines", _warn_if(gate)),
-            _h("source='test' rows", test_rows, "rows", _warn_if(test_rows)),
+            _h("Mock daemon starts", mock, "starts"),
+            _h("Forecast actuals at the synthetic $10 (near-certain)", near, "rows"),
+            _h("Synthetic macro rows", macro, "rows"),
+            _h("Likely test cap-audit rows", cap, "rows"),
+            _h("Suspect risk-gate lines", gate, "lines"),
+            _h("source='test' rows", test_rows, "rows"),
         ],
         how_to_produce=cmd,
         detail=payload,
     )
-
-
-_VERDICT_TONE = {
-    "within noise": "good",
-    "model too cheap": "bad",
-    "model too expensive": "warn",
-    "too few fills": "neutral",
-    "no model figure": "neutral",
-}
 
 
 def build_paper_cost_calibration(*, artifacts_dir: Optional[Path] = None,
@@ -697,7 +705,7 @@ def build_paper_cost_calibration(*, artifacts_dir: Optional[Path] = None,
             _h("Unmeasured fills", _int(payload.get("n_unmeasured")), "fills"),
             _h("Realized median (all fills)", _num(allb.get("realized_median")), "bps"),
             _h("Model median (all fills)", _num(allb.get("model_median")), "bps"),
-            _h("Verdict (all fills)", verdict, None, _VERDICT_TONE.get(verdict or "")),
+            _h("Verdict (all fills)", verdict, None),
         ],
         how_to_produce=cmd,
         detail=payload,

@@ -84,6 +84,8 @@ LAB_NOT_RUNNING = "Lab sleeves are not running yet (phase 2)."
 NO_LAB_REGISTRY = "no machine-readable lab registry yet"
 NO_PEEK = ("withheld until the study's frozen read (docs/experiments/README.md Rules: no arm "
            "comparison before the planned n); see Rule Tests")
+LAB_NO_PEEK = ("Lab arm results stay hidden until the group's pre-registered read "
+               "(docs/experiments/lab_README.md, no-peeking rule).")
 IMPACT_REASON = "Impact and ADV participation are not recorded per order yet."
 
 _FAMILY_ORDER = {f: i for i, f in enumerate(FAMILIES)}
@@ -434,8 +436,10 @@ def _forward_rows(po: Optional[Mapping[str, Any]], po_err: Optional[str],
         row = _blank_row(sid, "forward_test", str(group), "main")
         if st is not None:
             row["n_closed"], row["n_open"] = _count(st.get("n_closed")), _count(st.get("n_open"))
-        elif po_ok:  # a real 0: the ledger has no row for this sleeve
-            row["n_closed"], row["n_open"] = 0, 0
+        elif po_ok:  # a real 0 closed: the ledger has no row for this sleeve; open is unknown
+            row["n_closed"] = 0
+            held = _fin(fr.get("held_qty")) if fr is not None and not ledger_error else None
+            row["n_open"] = None if held is None else (1 if abs(held) > 1e-9 else 0)
         elif fr is not None and not ledger_error:
             row["n_closed"] = _count(fr.get("closed_trades"))
             held = _fin(fr.get("held_qty"))
@@ -618,16 +622,9 @@ def _lab_rows(lab: Optional[Mapping[str, Any]], min_stats: Optional[int]) -> Lis
         row["n_open"] = _count(opened.get(sid, 0))
         row["n_unit"] = "trades"
         row["eta_reason"] = NO_LAB_REGISTRY
-        row["total_realized_pnl"] = _fin(st.get("realized_pnl")) if st else None
-        row["metrics_n"] = n
-        wins = _count(st.get("wins")) if st else None
-        reasons = ["the lab ledger reports only n / realized P&L / wins per sleeve "
-                   "(closed_trade_stats_by_strategy): expectancy and sharpe_proxy are not computed"]
-        if n and min_stats and n >= min_stats and wins is not None:
-            row["win_rate"] = wins / n
-        else:
-            reasons.append(f"n={n} < min {min_stats} for win rate" if min_stats else "min n unavailable")
-        row["metrics_reason"] = "; ".join(reasons)
+        # no-peeking rule (lab_README.md): counts only until the group's pre-registered read
+        row["metrics_n"] = None
+        row["metrics_reason"] = LAB_NO_PEEK
         if group == LAB_CONTROL_GROUP:
             row["status"], row["status_reason"] = "control", "a lab control arm"
             row["control"]["reason"] = "this row is the control"
@@ -857,24 +854,43 @@ def _exit_session(raw: Any) -> Optional[str]:
         return None
 
 
+EXCLUSIONS_UNREADABLE = "Operator exclusions could not be read; excluded trades may be listed."
+
+
 def _is_excluded(row: Mapping[str, Any]) -> bool:
-    try:
-        from pilots.paper_outcomes import _is_excluded as _po_excluded
+    """Raises when the operator-exclusion list cannot be read: the caller notes it."""
+    from pilots.paper_outcomes import _is_excluded as _po_excluded
 
-        return bool(_po_excluded(dict(row)))
-    except Exception:  # noqa: BLE001
-        return False
+    return bool(_po_excluded(dict(row)))
 
 
-def _curve(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    out, cum = [], 0.0
+def _curve(rows: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int]:
+    """(curve, rows skipped for a null realized_pnl)."""
+    out, cum, skipped = [], 0.0, 0
     for r in rows:
         pnl = _fin(r.get("realized_pnl"))
         if pnl is None:
+            skipped += 1
             continue
         cum += pnl
         out.append({"ts": _iso_ts(r.get("exit_ts")), "cum_realized_pnl": cum})
-    return out
+    return out, skipped
+
+
+def _rule_arm_withheld(sid: str) -> Optional[str]:
+    """None when the arm's study read is frozen; else the reason its outcomes are withheld
+    (fails closed: an unreadable study is treated as not frozen)."""
+    parsed = _parse_arm_id(sid, RULE_ARM_PREFIX)
+    if parsed is None:
+        return f"rule-arm outcomes {NO_PEEK} (unparseable rule-arm id)"
+    try:
+        rs = _load_rule_studies()
+        card = _study_index(rs).get(parsed[0])
+    except Exception as exc:  # noqa: BLE001
+        return f"rule-arm outcomes {NO_PEEK} (rule studies unavailable: {_err(exc)})"
+    if card is not None and card.get("read_state") == "frozen" and isinstance(card.get("frozen_read"), Mapping):
+        return None
+    return f"rule-arm outcomes {NO_PEEK}"
 
 
 def _trade_view(r: Mapping[str, Any]) -> Dict[str, Any]:
@@ -897,12 +913,23 @@ def _detail_shell(sleeve_id: Any, ledger: Optional[str], reason: Optional[str], 
         "family": None, "control_sleeve_id": None,
         "trades": [], "equity_curve": [], "control_curve": [],
         "control_curve_reason": "no control sleeve for this family",
-        "curve_basis": CURVE_BASIS,
+        "curve_basis": CURVE_BASIS, "curve_skipped": 0,
         "partial_fills": {"orders": None, "partial": None, "reason": reason},
         "impact": {"bps": None, "reason": IMPACT_REASON},
         "independence": {"effective_n": None, "n": None, "reason": "independence is measured for main_pipeline only"},
         "backtest": {"sharpe": None, "win_rate": None, "reason": "backtest figures exist for forward-test sleeves only"},
     }
+
+
+def _independence_reason(reasons: Any) -> Optional[str]:
+    """``independence.reasons`` is a mapping (validation/cluster_bootstrap.py); a list is tolerated."""
+    if isinstance(reasons, Mapping):
+        vals = [str(v) for v in reasons.values() if v]
+    elif isinstance(reasons, (list, tuple)):
+        vals = [str(v) for v in reasons if v]
+    else:
+        return None
+    return _join(*vals)
 
 
 def _independence() -> Dict[str, Any]:
@@ -921,7 +948,7 @@ def _independence() -> Dict[str, Any]:
             return {"effective_n": None, "n": None,
                     "reason": f"independence unavailable: {(ind or {}).get('error')}"}
         return {"effective_n": _fin(ind.get("effective_n")), "n": _count(ind.get("n_trades")),
-                "reason": _join(*(ind.get("reasons") or [])) if isinstance(ind.get("reasons"), list) else None}
+                "reason": _independence_reason(ind.get("reasons"))}
     except Exception as exc:  # noqa: BLE001
         return {"effective_n": None, "n": None, "reason": f"readiness unavailable: {_err(exc)}"}
 
@@ -1010,15 +1037,33 @@ def _detail(sleeve_id: Any, db_url: Optional[str]) -> Dict[str, Any]:
 
         out = _detail_shell(sid, ledger, None, True)
         out["family"] = family
+        withheld = LAB_NO_PEEK if family == "lab" else (
+            _rule_arm_withheld(sid) if family == "rule_arm" else None)
+        if withheld is not None:  # no-peeking rule: no trades or curves before the frozen read
+            out["trades"], out["equity_curve"], out["control_curve"] = [], [], None
+            out["control_curve_reason"] = withheld
+            out["reason"] = withheld
+            out["partial_fills"] = _partial_fills(engine, sid)
+            return out
         rows, has_table = _closed_rows(engine, sid)
         excluded = 0
+        exclusions_unreadable = False
         if sid == PIPELINE_ID:
-            kept = [r for r in rows if not _is_excluded({**r, "strategy_id": sid})]
-            excluded = len(rows) - len(kept)
-            rows = kept
+            try:
+                kept = [r for r in rows if not _is_excluded({**r, "strategy_id": sid})]
+                excluded = len(rows) - len(kept)
+                rows = kept
+            except Exception:  # noqa: BLE001 -- fail open is disclosed, never silent
+                exclusions_unreadable = True
         out["trades"] = [_trade_view(r) for r in reversed(rows[-TRADES_LIMIT:])]
-        out["equity_curve"] = _curve(rows)
+        out["equity_curve"], skipped = _curve(rows)
+        out["curve_skipped"] = skipped
+        if skipped:
+            out["curve_basis"] = (f"{CURVE_BASIS} {skipped} closed trade(s) with no realized P&L "
+                                  "are left out of the curve.")
         notes = []
+        if exclusions_unreadable:
+            notes.append(EXCLUSIONS_UNREADABLE)
         if not has_table:
             notes.append("no paper_closed_trades table in this ledger yet")
         if excluded:
@@ -1031,11 +1076,9 @@ def _detail(sleeve_id: Any, db_url: Optional[str]) -> Dict[str, Any]:
         out["control_sleeve_id"] = control
         if control is not None:
             c_rows, _ = _closed_rows(engine, control)
-            out["control_curve"] = _curve(c_rows)
+            out["control_curve"], _ = _curve(c_rows)
             out["control_curve_reason"] = None if c_rows else f"{control} has no closed trades yet"
         out["partial_fills"] = _partial_fills(engine, sid)
-        if family == "rule_arm":
-            out["control_curve_reason"] = f"rule-arm control curve {NO_PEEK}"
         if family == "main_pipeline":
             out["independence"] = _independence()
         if family == "forward_test":
