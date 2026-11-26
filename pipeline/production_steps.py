@@ -5240,7 +5240,9 @@ class AgenticQueueStep(PipelineStep):
 
 class PaperCorporateActionsStep(PipelineStep):
     """Applies stock splits and cash dividends to the paper
-    ledger (``execution/paper_corporate_actions.py``), right after
+    ledger, and to the paper-lab ledger once that exists
+    (``execution/paper_corporate_actions.py``; the lab report goes to
+    ``context_extras["paper_corporate_actions_lab"]``), right after
     ``AsyncDataFetchStep``: the first point the cycle knows whether its data is
     synthetic, and before any step marks or trades the paper account.
 
@@ -5270,22 +5272,60 @@ class PaperCorporateActionsStep(PipelineStep):
             report = await asyncio.to_thread(_run)
         except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6: never crash the cycle
             telemetry.error(f"Paper corporate actions failed (nothing applied this cycle): {exc}")
+            report = None
+        # The paper-lab ledger gets the same splits and dividends (lab_README.md
+        # phase 2 prerequisite, before the lab trades from 2027-01-04). Its own
+        # store, so its own once-per-session FMP check markers; nothing held =
+        # no FMP call. Independent of the main ledger's run: one failing never
+        # skips the other.
+        lab_report = await asyncio.to_thread(self._run_lab, ctx)
+        if lab_report is not None:
+            ctx.context_extras["paper_corporate_actions_lab"] = lab_report.to_dict()
+            self._log(lab_report, "lab ledger")
+        if report is None:
             return
         ctx.context_extras["paper_corporate_actions"] = report.to_dict()
+        self._log(report, "main ledger")
+
+    @staticmethod
+    def _run_lab(ctx: RunContext) -> Any:
+        """The lab ledger's corporate actions, or None when it is disabled, not
+        created yet (never created here), or the run failed (logged)."""
+        try:
+            from execution import paper_lab_ledger as _pll
+            from execution.paper_corporate_actions import run_paper_corporate_actions
+
+            url, _reason = _pll.lab_ledger_url()
+            if url is None or not _pll._lab_database_exists(url):
+                return None
+            store = _pll.open_lab_store()
+            if store is None:
+                return None
+            try:
+                return run_paper_corporate_actions(store, may_persist=lambda: should_persist(ctx))
+            finally:
+                store.release()
+        except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
+            telemetry.error(f"Paper corporate actions (lab ledger) failed (nothing applied): {exc}")
+            return None
+
+    @staticmethod
+    def _log(report: Any, which: str) -> None:
         applied = [s for s in report.splits if s.get("status") == "applied"]
         booked = [d for d in report.dividends if d.get("status") == "applied"]
         if applied or booked or report.payments or report.fetch_failed or report.new_attention:
             telemetry.info(
-                "Paper corporate actions (%s): %d split(s) applied, %d dividend(s) booked, "
+                "Paper corporate actions, %s (%s): %d split(s) applied, %d dividend(s) booked, "
                 "%d dividend payment(s), %d fetch/symbol failure(s) (retried next cycle), "
                 "%d new item(s) needing review.",
-                report.session_date, len(applied), len(booked), len(report.payments),
+                which, report.session_date, len(applied), len(booked), len(report.payments),
                 len(report.fetch_failed), len(report.new_attention),
             )
         if report.attention:
             telemetry.warning(
-                "Paper corporate actions: %d ledger item(s) need operator review (see "
-                "state_snapshot.json paper_corporate_actions.attention).", len(report.attention))
+                "Paper corporate actions, %s: %d ledger item(s) need operator review (see "
+                "context paper_corporate_actions%s.attention).", which, len(report.attention),
+                "_lab" if which == "lab ledger" else "")
 
 
 class BrokerExecutionStep(PipelineStep):

@@ -25,6 +25,9 @@ forecasts in shadow, and never change a main_pipeline paper rule.
 sleeve with id `lab/<group>/<arm>`, for example `lab/l1_momentum/managed`.
 It holds a basket chosen by the same adapter function the backtest uses,
 read at the last completed bar, so live and backtest share one code path.
+Splits and cash dividends are applied to lab positions by the same daily
+step as the main paper account (`PaperCorporateActionsStep`, on the lab
+ledger since 2026-11-26).
 A nightly replay twin (`scripts/lab_replay.py`, phase 2) re-runs each arm's
 adapter over the days since its start and stores what the backtest would
 have held and earned.

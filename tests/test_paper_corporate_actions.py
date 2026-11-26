@@ -11,7 +11,7 @@ import json
 import math
 import os
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import text
@@ -1300,3 +1300,99 @@ class TestReplayReview4:
         sample = __import__("sizing.kelly", fromlist=["x"])._per_strategy_model_sample(
             store._transactions_store.closed_trades_df(), "main_pipeline")
         assert len(sample) == 1
+
+
+class TestLabLedgerCorporateActions:
+    """2026-11-26 (operator): the paper-lab ledger gets the same splits and
+    dividends as the main ledger (lab_README.md phase 2 prerequisite, before
+    the lab trades from 2027-01-04)."""
+
+    def _ctx(self):
+        return TestPipelineStep()._ctx()
+
+    def _record_ledgers(self, monkeypatch, fail_on=None):
+        from execution.paper_corporate_actions import CorporateActionsReport
+
+        seen = []
+
+        def fake(store, *, may_persist):
+            seen.append(store.ledger)
+            if store.ledger == fail_on:
+                raise RuntimeError(f"{fail_on} db locked")
+            return CorporateActionsReport(ran=True, session_date="2026-03-02")
+
+        monkeypatch.setattr("execution.paper_corporate_actions.run_paper_corporate_actions", fake)
+        return seen
+
+    def test_runs_on_the_lab_ledger_once_it_exists(self, monkeypatch):
+        import asyncio
+
+        import execution.paper_lab_ledger as pll
+        from pipeline.production_steps import PaperCorporateActionsStep
+
+        assert pll.ensure_lab_ledger()  # conftest: a private temp lab DB
+        seen = self._record_ledgers(monkeypatch)
+        ctx = self._ctx()
+        asyncio.run(PaperCorporateActionsStep().run(ctx))
+        assert seen == ["main", "lab"]
+        assert ctx.context_extras["paper_corporate_actions_lab"]["ran"] is True
+        assert ctx.context_extras["paper_corporate_actions"]["ran"] is True
+
+    def test_never_creates_the_lab_ledger(self, monkeypatch):
+        import asyncio
+
+        import execution.paper_lab_ledger as pll
+        from db_config import sqlite_file_path
+        from pipeline.production_steps import PaperCorporateActionsStep
+
+        url, _ = pll.lab_ledger_url()
+        path = sqlite_file_path(url)
+        assert path is not None and not os.path.exists(path)
+        seen = self._record_ledgers(monkeypatch)
+        ctx = self._ctx()
+        asyncio.run(PaperCorporateActionsStep().run(ctx))
+        assert seen == ["main"] and not os.path.exists(path)
+        assert "paper_corporate_actions_lab" not in ctx.context_extras
+
+    @pytest.mark.parametrize("fail_on,kept", [("main", "paper_corporate_actions_lab"),
+                                              ("lab", "paper_corporate_actions")])
+    def test_one_ledger_failing_never_skips_the_other(self, monkeypatch, fail_on, kept):
+        import asyncio
+
+        import execution.paper_lab_ledger as pll
+        from pipeline.production_steps import PaperCorporateActionsStep
+
+        assert pll.ensure_lab_ledger()
+        seen = self._record_ledgers(monkeypatch, fail_on=fail_on)
+        ctx = self._ctx()
+        asyncio.run(PaperCorporateActionsStep().run(ctx))  # logged, never raised
+        assert seen == ["main", "lab"]
+        assert ctx.context_extras[kept]["ran"] is True
+
+    def test_lab_split_is_applied_to_a_lab_position(self, monkeypatch):
+        """End to end on the real lab store (the step's own lab open): a lab
+        sleeve holding through a 4-for-1 split has its quantity x4 and its
+        basis /4, exactly as the main ledger's would."""
+        import asyncio
+
+        import execution.paper_lab_ledger as pll
+        from pipeline.production_steps import PaperCorporateActionsStep
+
+        assert pll.ensure_lab_ledger()
+        lab = pll.open_lab_store()
+        _open(lab, symbol="X", sid="lab/control/a")
+        lab.release()
+        monkeypatch.setattr("execution.paper_corporate_actions._default_fetch_splits",
+                            lambda s: _splits_payload())
+        monkeypatch.setattr("execution.paper_corporate_actions._default_fetch_dividends",
+                            lambda s: [])
+        monkeypatch.setattr("execution.paper_corporate_actions.et_session_date",
+                            lambda now=None: EX)
+        ctx = self._ctx()
+        asyncio.run(PaperCorporateActionsStep().run(ctx))
+        rep = ctx.context_extras["paper_corporate_actions_lab"]
+        lab = pll.open_lab_store(readonly=True)
+        try:
+            assert _pos(lab, "X", "lab/control/a") == (pytest.approx(400.0), pytest.approx(25.0)), rep
+        finally:
+            lab.release()

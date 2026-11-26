@@ -1063,6 +1063,15 @@ class TestEndpointWrappers:
             intraday("AAPL", "1hour")
         assert get.call_args.args[0].endswith("/historical-chart/1hour")
 
+    def test_intraday_extended_flag_is_sent_only_when_asked(self, clock, client_settings):
+        with patch("data.fmp_client.requests.get", return_value=_resp()) as get:
+            intraday("AAPL", "1min", from_date="2026-11-18", to_date="2026-11-18")
+        assert "extended" not in get.call_args.kwargs["params"]
+        with patch("data.fmp_client.requests.get", return_value=_resp()) as get:
+            intraday("AAPL", "1min", extended=True)
+        assert get.call_args.kwargs["params"]["extended"] == "true"
+        assert get.call_args.kwargs["timeout"]
+
     def test_sector_snapshot_always_sends_the_date(self, clock, client_settings):
         """The one new FMP feed with a real point-in-time story — an undated
         call would throw that away."""

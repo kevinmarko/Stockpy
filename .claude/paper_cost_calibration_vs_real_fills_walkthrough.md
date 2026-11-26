@@ -70,3 +70,12 @@ realized slippage, and sets it next to what `TieredCostModel` would have charged
   That changes paper behaviour and needs its own plan.
 - FMP intraday timestamp convention (ET, labelled by start) is assumed and was never live-probed.
   Check one fill by hand on the first Mac run. `--bar-label end` flips the assumption.
+
+## Update 2026-11-26: extended-hours fills are now measurable
+
+The first Mac run listed fills made pre-market / after-hours as **unmeasured**: `--fetch` asked FMP's
+`/historical-chart` for intraday bars without `extended=true`, so the response held only 09:30-16:00
+ET and no bar ended before such a fill. `--fetch` now requests `extended=true` for every symbol-day
+with a fill outside the regular session; those fills get a bar reference and a realized figure (still
+"no model figure" without a quote, decision 3). A day FMP has no extended bars for stays unmeasured
+with its reason. Detail: `.claude/paper_cost_calibration_extended_hours_walkthrough.md`.
