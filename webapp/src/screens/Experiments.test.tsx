@@ -182,7 +182,7 @@ describe("Experiments leaderboard", () => {
   it("shows the basis note as a caption", async () => {
     stubApi();
     renderScreen();
-    expect(await screen.findByTestId("experiments-basis-note")).toHaveTextContent("partial exit counts as its own row");
+    expect(await screen.findByTestId("experiments-basis-note")).toHaveTextContent("partial closes of one position count as one trade");
   });
 
   it("renders an honest empty state with dashes when nothing could be read", async () => {

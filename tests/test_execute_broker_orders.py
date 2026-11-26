@@ -861,11 +861,14 @@ def test_cold_start_count_subtracts_operator_excluded_trades(monkeypatch, tmp_pa
     }).to_sql("paper_closed_trades", engine, index=False)
 
     class _Store:
-        def __init__(self, readonly=True):
+        def __init__(self, readonly=True, shared_engine=False):
             self.engine = engine
 
         def count_closed_trades(self, sid):
             return 30
+
+        def release(self):
+            pass
 
     monkeypatch.setattr(pas, "PaperAccountStore", _Store)
     # 30 rows, one of them the operator-excluded SPY benchmark leak -> 29.
@@ -1380,3 +1383,24 @@ def test_spendable_cash_helpers():
     assert d(sell, filled, px) == pytest.approx(1010.0)
     assert d(sell, accepted, px) == 0.0
     assert d(buy, accepted, {}) == float("-inf")
+
+
+def test_probe_closed_trade_count_runs_off_the_event_loop(monkeypatch):
+    # Batch review #4 (2026-11-26): the count's sync DB reads ran on the event
+    # loop inside async _execute_broker_orders (CLAUDE.md: no blocking I/O in
+    # async def). It now runs in a worker thread; a raise still fails closed.
+    import threading
+
+    broker = MockBroker(equity=100_000.0)
+    _install_fmp_paper_stack(monkeypatch, broker=broker, ts_store=_make_ts_store(), market_open=True)
+    _probe_on(monkeypatch, closed=0)
+    seen = []
+
+    def _count():
+        seen.append(threading.current_thread() is threading.main_thread())
+        return 0
+
+    monkeypatch.setattr(main_orchestrator, "_model_paper_closed_count", _count)
+    df = _probe_df([{"Symbol": "AGNC", "Action Signal": "BUY", "Price": 10.0}])
+    asyncio.run(main_orchestrator._execute_broker_orders(df, dry_run=False))
+    assert seen == [False]

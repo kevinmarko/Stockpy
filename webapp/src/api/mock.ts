@@ -10418,7 +10418,7 @@ function fe2Row(over: Partial<ExperimentRow> & Pick<ExperimentRow, "sleeve_id" |
 export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
   generated_at: "2026-11-26T19:05:00+00:00",
   basis_note:
-    "Sleeve counts are closed paper_closed_trades rows; a partial exit counts as its own row (round trips are not merged here yet). The main_pipeline count is the track-record (freeze) count.",
+    "Counts are position round trips: the partial closes of one position count as one trade (paper_outcomes merges them, as the freeze count does). The main_pipeline count is the track-record (freeze) count. Trade lists show each close.",
   track_record: {
     closed: 38,
     target: 50,

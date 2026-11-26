@@ -76,9 +76,9 @@ LAB_DOC_PATH = "docs/experiments/lab_README.md"
 TRADES_LIMIT = 200
 _MAX_SLEEVE_ID_LEN = 100
 
-BASIS_NOTE = ("Sleeve counts are closed paper_closed_trades rows; a partial exit counts as its own "
-              "row (round trips are not merged here yet). The main_pipeline count is the "
-              "track-record (freeze) count.")
+BASIS_NOTE = ("Counts are position round trips: the partial closes of one position count as one "
+              "trade (paper_outcomes merges them, as the freeze count does). The main_pipeline count "
+              "is the track-record (freeze) count. Trade lists show each close.")
 CURVE_MAX_POINTS = 1000
 CURVE_BASIS = "Cumulative realized P&L of closed trades only (open positions excluded)."
 LAB_NOT_RUNNING = "Lab sleeves are not running yet (phase 2)."
@@ -802,7 +802,7 @@ def _closed_rows(engine: Any, sid: str) -> Tuple[List[Dict[str, Any]], bool]:
     cols = {c["name"] for c in insp.get_columns("paper_closed_trades")}
     extra = ", partial_close" if "partial_close" in cols else ""
     ctx = ", exit_context_json" if "exit_context_json" in cols else ""
-    sql = ("SELECT trade_id, symbol, entry_ts, exit_ts, realized_pnl, realized_pnl_pct, close_reason"
+    sql = ("SELECT trade_id, symbol, side, entry_ts, exit_ts, realized_pnl, realized_pnl_pct, close_reason"
            f"{ctx}{extra} FROM paper_closed_trades WHERE strategy_id = :sid "  # nosec B608 -- fixed column names
            "ORDER BY exit_ts ASC, trade_id ASC")
     with engine.connect() as conn:
@@ -856,13 +856,6 @@ def _exit_session(raw: Any) -> Optional[str]:
 
 
 EXCLUSIONS_UNREADABLE = "Operator exclusions could not be read; excluded trades may be listed."
-
-
-def _is_excluded(row: Mapping[str, Any]) -> bool:
-    """Raises when the operator-exclusion list cannot be read: the caller notes it."""
-    from pilots.paper_outcomes import _is_excluded as _po_excluded
-
-    return bool(_po_excluded(dict(row)))
 
 
 def _curve(rows: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int]:
@@ -1064,7 +1057,12 @@ def _detail(sleeve_id: Any, db_url: Optional[str]) -> Dict[str, Any]:
         exclusions_unreadable = False
         if sid == PIPELINE_ID:
             try:
-                kept = [r for r in rows if not _is_excluded({**r, "strategy_id": sid})]
+                # Per position round trip (the freeze count's and Kelly's rule):
+                # every close of a position one of whose closes is excluded.
+                from execution.model_trade_policy import excluded_round_trip_flags
+
+                flags = excluded_round_trip_flags([{**r, "strategy_id": sid} for r in rows])
+                kept = [r for r, f in zip(rows, flags) if not f]
                 excluded = len(rows) - len(kept)
                 rows = kept
             except Exception:  # noqa: BLE001 -- fail open is disclosed, never silent
@@ -1083,7 +1081,7 @@ def _detail(sleeve_id: Any, db_url: Optional[str]) -> Dict[str, Any]:
         if not has_table:
             notes.append("no paper_closed_trades table in this ledger yet")
         if excluded:
-            notes.append(f"{excluded} operator-excluded trade(s) left out (EXCLUDED_TRADES)")
+            notes.append(f"{excluded} operator-excluded close(s) left out (EXCLUDED_TRADES, per position round trip)")
         if len(rows) > TRADES_LIMIT:
             notes.append(f"newest {TRADES_LIMIT} of {len(rows)} closed trades listed; the curve uses all")
         out["reason"] = _join(*notes)

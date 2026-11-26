@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -228,6 +228,38 @@ def _spread_to_round_trips(df: pd.DataFrame, excl: pd.Series, strategy_col: str)
         [bool(e) or (k is not None and k in hit) for k, e in zip(keys, excl.tolist())],
         index=df.index, dtype=bool,
     )
+
+
+def excluded_round_trip_flags(
+    rows: Iterable[Dict[str, Any]], *, strategy_key: str = "strategy_id", match_trade_id: bool = True,
+) -> List[bool]:
+    """Per row of ``rows`` (closed-trade dicts), True when it is
+    operator-excluded: its own :data:`EXCLUDED_TRADES` match, or another close
+    of the same merged position round trip's -- the rule of
+    :func:`filter_model_trades` and the freeze count, for readers that hold
+    dict rows rather than a frame. Only a position :func:`merge_round_trips`
+    merges (more than one row, one tagged partial) spreads its exclusion.
+    ``match_trade_id`` as in :func:`excluded_trade_reason`. Raises on an
+    unusable row, so a caller can disclose unreadable exclusions instead of
+    silently counting an excluded trade."""
+    rows = list(rows or [])
+    direct = [
+        excluded_trade_reason(r.get("symbol"), r.get("entry_ts"), r.get("trade_id"),
+                              match_trade_id=match_trade_id) is not None
+        for r in rows
+    ]
+    if not any(direct):
+        return direct
+    keys = [_round_trip_key(r, strategy_key) for r in rows]
+    sizes: Dict[tuple, int] = {}
+    tagged: set = set()
+    for k, r in zip(keys, rows):
+        if k is not None:
+            sizes[k] = sizes.get(k, 0) + 1
+            if is_partial_close(r):
+                tagged.add(k)
+    hit = {k for k, e in zip(keys, direct) if e and k is not None and k in tagged and sizes[k] > 1}
+    return [bool(e) or (k is not None and k in hit) for k, e in zip(keys, direct)]
 
 
 def _finite_float(value: Any) -> Optional[float]:

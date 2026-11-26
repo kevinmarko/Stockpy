@@ -85,6 +85,7 @@ from scripts.feature_freeze_status import (
     _exclusion_reason,
     _finite,
     _hold_days,
+    _merged_round_trip_keys,
     _parse_ts,
 )
 from shared.trade_side import normalize_trade_side
@@ -466,9 +467,25 @@ def entry_day_counts(scoped_closed: Sequence[Dict[str, Any]],
     made that day, and an excluded trade's own row must count itself (counting
     only non-excluded rows reported an excluded trade's clump without it).
     Exclusion only keeps a trade out of the P&L aggregates.
+
+    One entry is counted once: the partial closes of one position (merged
+    into one round trip, ``execution.model_trade_policy.merge_round_trips``)
+    and the still-open remainder of a partially closed position are the same
+    entry as its closes.
     """
+    from execution.model_trade_policy import is_partial_close, merge_round_trips
+
+    closed = merge_round_trips(list(scoped_closed), strategy_key="strategy_id", qty_key="qty")
+    partial_entries = {
+        (str(r.get("symbol") or "").upper(), _parse_ts(r.get("entry_ts")))
+        for r in scoped_closed if is_partial_close(r) and _parse_ts(r.get("entry_ts")) is not None
+    }
+    still_open = [
+        r for r in open_rows
+        if (str(r.get("symbol") or "").upper(), _parse_ts(r.get("entry_ts"))) not in partial_entries
+    ]
     counts: Dict[str, int] = defaultdict(int)
-    for r in list(scoped_closed) + list(open_rows):
+    for r in list(closed) + still_open:
         d = entry_day_et(r)
         if d:
             counts[d] += 1
@@ -507,12 +524,19 @@ def pnl_pct_on_entry_notional(trade: Dict[str, Any]) -> Optional[float]:
     return pnl / notional
 
 
+_NO_REASON: Any = object()
+
+
 def build_trade(trade: Dict[str, Any], *, entry_snapshot: Optional[Dict[str, Any]],
                 regimes: SnapshotRegimeReader, payloads: Sequence[Dict[str, Any]],
-                log_files: Sequence[str], day_counts: Dict[str, int]) -> Dict[str, Any]:
+                log_files: Sequence[str], day_counts: Dict[str, int],
+                exclusion_reason: Any = _NO_REASON) -> Dict[str, Any]:
+    """One closed-trade row's report. ``exclusion_reason``: the caller's
+    round-trip reason (:func:`exclusion_reasons`); omitted = this row's own
+    ``EXCLUDED_TRADES`` match only."""
     sym = str(trade.get("symbol") or "").upper()
     entry_ts, exit_ts = _parse_ts(trade.get("entry_ts")), _parse_ts(trade.get("exit_ts"))
-    reason = _exclusion_reason(trade)
+    reason = _exclusion_reason(trade) if exclusion_reason is _NO_REASON else exclusion_reason
     day = entry_day_et(trade)
     ent = entry_record(entry_snapshot, trade.get("entry_snapshot_id"))
     ext = exit_record(trade)
@@ -599,9 +623,98 @@ def _hmm_bucket(prob: Any) -> Optional[str]:
     return "risk_on>=0.5" if p >= 0.5 else "risk_on<0.5"
 
 
-def aggregate(trades: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    """Aggregates over non-excluded trades; excluded ones are only listed."""
-    counted = [t for t in trades if not t["excluded"]]
+OPTION_EXCLUSION = ("option contract: never model evidence (the freeze count and Kelly "
+                    "drop it)")
+
+
+def exclusion_reasons(scoped: Sequence[Dict[str, Any]]) -> Dict[int, Optional[str]]:
+    """``id(row) -> reason`` for every row in ``scoped``: a main_pipeline
+    option contract is left out (as the freeze count and Kelly leave it out),
+    and an operator exclusion covers the whole position round trip
+    (``scripts/feature_freeze_status.py::_round_trip_exclusion_reason``'s
+    rule). Other strategies keep their own row's ``EXCLUDED_TRADES`` match."""
+    from execution.model_trade_policy import _is_option_symbol
+
+    out: Dict[int, Optional[str]] = {}
+    own = [t for t in scoped if t.get("strategy_id") == PIPELINE_STRATEGY_ID
+           and not _is_option_symbol(t.get("symbol"))]
+    keys = _merged_round_trip_keys(own)
+    direct = [_exclusion_reason(t) for t in own]
+    by_key: Dict[tuple, str] = {}
+    for k, r in zip(keys, direct):
+        if k is not None and r is not None:
+            by_key.setdefault(k, r)
+    for t, k, r in zip(own, keys, direct):
+        out[id(t)] = r if r is not None else (
+            f"{by_key[k]} (same position round trip)" if k is not None and k in by_key else None)
+    for t in scoped:
+        if id(t) in out:
+            continue
+        if t.get("strategy_id") == PIPELINE_STRATEGY_ID and _is_option_symbol(t.get("symbol")):
+            out[id(t)] = OPTION_EXCLUSION
+        else:
+            out[id(t)] = _exclusion_reason(t)
+    return out
+
+
+def round_trip_groups(scoped: Sequence[Dict[str, Any]]) -> List[Tuple[Tuple[Any, ...], Dict[str, Any]]]:
+    """``(trade_ids in exit order, merged row)`` for each position round trip
+    of more than one closed row (``merge_round_trips``: the freeze count's
+    one-trade-per-round-trip rule)."""
+    from execution.model_trade_policy import merge_round_trips
+
+    merged = merge_round_trips(list(scoped), strategy_key="strategy_id", qty_key="qty")
+    return [(tuple(m["round_trip_trade_ids"]), m) for m in merged
+            if int(m.get("round_trip_rows") or 1) > 1 and m.get("round_trip_trade_ids")]
+
+
+def _collapse_round_trips(trades: Sequence[Dict[str, Any]],
+                          groups: Sequence[Tuple[Tuple[Any, ...], Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    """``trades`` (built rows) with each multi-row round trip as ONE row: the
+    last close's view, with summed P&L, P&L % on the round trip's entry
+    notional and the merged ledger pct."""
+    if not groups:
+        return list(trades)
+    by_id = {t["trade_id"]: t for t in trades}
+    member_of: Dict[Any, Tuple[Tuple[Any, ...], Dict[str, Any]]] = {}
+    for ids, merged in groups:
+        if all(i in by_id for i in ids):
+            for i in ids:
+                member_of[i] = (ids, merged)
+    out: List[Dict[str, Any]] = []
+    done: set = set()
+    for t in trades:
+        g = member_of.get(t["trade_id"])
+        if g is None:
+            out.append(t)
+            continue
+        ids, merged = g
+        if ids in done:
+            continue
+        done.add(ids)
+        members = [by_id[i] for i in ids]
+        row = dict(by_id[ids[-1]])  # the last close: exit, close reason, hold, cost basis
+        row.update({
+            "qty": _finite(merged.get("qty")),
+            "entry_price": _finite(merged.get("entry_price")),
+            "exit_price": _finite(merged.get("exit_price")),
+            "realized_pnl": _finite(merged.get("realized_pnl")),
+            "pnl_pct_on_entry_notional": pnl_pct_on_entry_notional(merged),
+            "stored_realized_pnl_pct": _finite(merged.get("realized_pnl_pct")),
+            "round_trip_trade_ids": list(ids),
+        })
+        if not row["excluded"] and any(m["excluded"] for m in members):
+            first = next(m for m in members if m["excluded"])
+            row["excluded"], row["exclusion_reason"] = True, first["exclusion_reason"]
+        out.append(row)
+    return out
+
+
+def aggregate(trades: Sequence[Dict[str, Any]],
+              round_trips: Sequence[Tuple[Tuple[Any, ...], Dict[str, Any]]] = ()) -> Dict[str, Any]:
+    """Aggregates over non-excluded trades, ONE per position round trip
+    (``round_trips``: :func:`round_trip_groups`); excluded ones are only listed."""
+    counted = [t for t in _collapse_round_trips(trades, round_trips) if not t["excluded"]]
     snap_state = (lambda t: t["regime"]["at_entry_snapshot"].get("hmm_regime_state")
                   if t["regime"]["at_entry_snapshot"].get("status") == "ok" else None)
     ent = (lambda t: t["entry_decision"] if t["entry_decision"].get("status") == "ok" else {})
@@ -619,7 +732,10 @@ def aggregate(trades: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
             {"trade_id": t["trade_id"], "symbol": t["symbol"], "reason": t["exclusion_reason"]}
             for t in trades if t["excluded"]],
         "notes": [
-            "Excluded trades (scripts/feature_freeze_status.py::EXCLUDED_TRADES) are not aggregated.",
+            ("Excluded trades (scripts/feature_freeze_status.py::EXCLUDED_TRADES, per position "
+             "round trip) and main_pipeline option contracts are not aggregated."),
+            ("One trade per position round trip: the partial closes of one position are "
+             "aggregated as one trade (the freeze count's rule); the trade list shows each close."),
             ("P&L basis: total/mean P&L, win rate and mean % are the stored realized_pnl, "
              "net of entry AND exit costs for trades that exited on or after 2026-11-18 (#1194) "
              "and net of the exit commission only before it; mean % = P&L / (entry price x qty). "
@@ -689,6 +805,8 @@ def collect(*, strategy: str = PIPELINE_STRATEGY_ID, trade_id: Optional[int] = N
     if open_note:
         notes["open_rows_unavailable"] = open_note
     day_counts = entry_day_counts(scoped, open_rows)
+    reasons = exclusion_reasons(scoped)
+    groups = round_trip_groups(scoped)
     regimes = SnapshotRegimeReader(list_history_snapshots(Path(output_dir) / "history"))
     payloads, log_files = read_post_trade_evaluations(log_dir)
     snapshot_errors: Dict[str, str] = {}
@@ -704,7 +822,8 @@ def collect(*, strategy: str = PIPELINE_STRATEGY_ID, trade_id: Optional[int] = N
                 err = f"{type(exc).__name__}: {exc}"
                 snapshot_errors[str(t.get("trade_id"))] = err
         built = build_trade(t, entry_snapshot=snap, regimes=regimes, payloads=payloads,
-                            log_files=log_files, day_counts=day_counts)
+                            log_files=log_files, day_counts=day_counts,
+                            exclusion_reason=reasons.get(id(t)))
         if err is not None:
             built["entry_decision"] = _unavailable(f"entry snapshot {sid} read failed ({err})")
             built["regime"]["at_entry_decision"] = built["entry_decision"]
@@ -726,6 +845,9 @@ def collect(*, strategy: str = PIPELINE_STRATEGY_ID, trade_id: Optional[int] = N
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "strategy": strategy,
         "n_closed_trades_in_scope": len(scoped),
+        # Position round trips (partial closes of one position merged), the
+        # unit the aggregate counts.
+        "n_round_trips_in_scope": len(scoped) - sum(len(ids) - 1 for ids, _m in groups),
         "sources": {
             "ledger": "paper_closed_trades (readonly)",
             "history_snapshots": str(Path(output_dir) / "history"),
@@ -734,7 +856,7 @@ def collect(*, strategy: str = PIPELINE_STRATEGY_ID, trade_id: Optional[int] = N
         "selection": {"trade_id": trade_id, "symbol": symbol, "last": last},
         "trades": selected if detailed else all_built,
         "detailed": detailed,
-        "aggregate": aggregate(all_built),
+        "aggregate": aggregate(all_built, groups),
     }
 
 
