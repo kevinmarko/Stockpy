@@ -116,19 +116,63 @@ def pipeline_owned(closed: List[Dict[str, Any]]) -> tuple:
     row per cycle) are merged into one trade with summed P&L and qty-weighted
     prices (``execution/model_trade_policy.py::merge_round_trips``), after the
     main_pipeline filter and the exclusion check. A single-row close is
-    counted exactly as before."""
+    counted exactly as before.
+
+    Exclusion is per round trip, the same rule Kelly and the probe gate use
+    (``execution/model_trade_policy.py::filter_model_trades``): when one close
+    of a position is in ``EXCLUDED_TRADES``, every close of that position is
+    excluded, so a partial close's P&L is never counted as the round trip."""
     from execution.model_trade_policy import merge_round_trips
 
     own = [t for t in closed if t.get("strategy_id") == PIPELINE_STRATEGY_ID]
-    excluded = [t for t in own if _exclusion_reason(t) is not None]
-    counted = [t for t in own if _exclusion_reason(t) is None]
+    flagged = _excluded_round_trip_rows(own)
+    excluded = [t for i, t in enumerate(own) if i in flagged]
+    counted = [t for i, t in enumerate(own) if i not in flagged]
     return merge_round_trips(counted, strategy_key="strategy_id", qty_key="qty"), excluded
+
+
+def _excluded_round_trip_rows(own: List[Dict[str, Any]]) -> set:
+    """Indexes into ``own`` of the rows excluded: their own ``EXCLUDED_TRADES``
+    match, or another close of the same position's."""
+    flagged = {i for i, t in enumerate(own) if _exclusion_reason(t) is not None}
+    if not flagged:
+        return flagged
+    keys = _merged_round_trip_keys(own)
+    hit = {keys[i] for i in flagged if keys[i] is not None}
+    return flagged | {i for i, k in enumerate(keys) if k is not None and k in hit}
+
+
+def _merged_round_trip_keys(own: List[Dict[str, Any]]) -> List[Optional[tuple]]:
+    """Per row, its round-trip key when its position is one merge_round_trips
+    merges (more than one row, one tagged partial), else None: untagged rows
+    sharing a key stay separate trades, excluded one by one."""
+    from execution.model_trade_policy import _round_trip_key, is_partial_close
+
+    keys = [_round_trip_key(t, "strategy_id") for t in own]
+    count = Counter(k for k in keys if k is not None)
+    tagged = {k for k, t in zip(keys, own) if k is not None and is_partial_close(t)}
+    return [k if k is not None and k in tagged and count[k] > 1 else None for k in keys]
+
+
+def _round_trip_exclusion_reason(trade: Dict[str, Any], own: List[Dict[str, Any]]) -> Optional[str]:
+    """The exclusion reason of ``trade``, or of the excluded close of its position."""
+    reason = _exclusion_reason(trade)
+    if reason is not None:
+        return reason
+    keys = _merged_round_trip_keys(own)
+    mine = next((k for k, t in zip(keys, own) if t is trade), None)
+    for k, t in zip(keys, own):
+        if mine is not None and k == mine:
+            r = _exclusion_reason(t)
+            if r is not None:
+                return f"{r} (same position round trip)"
+    return None
 
 
 def counted_close_rows(closed: List[Dict[str, Any]]) -> int:
     """Raw counted ``paper_closed_trades`` rows (before the round-trip merge)."""
-    return sum(1 for t in closed
-               if t.get("strategy_id") == PIPELINE_STRATEGY_ID and _exclusion_reason(t) is None)
+    own = [t for t in closed if t.get("strategy_id") == PIPELINE_STRATEGY_ID]
+    return len(own) - len(_excluded_round_trip_rows(own))
 
 
 def summarize(closed: List[Dict[str, Any]], open_positions: List[Any],
@@ -146,7 +190,8 @@ def summarize(closed: List[Dict[str, Any]], open_positions: List[Any],
         # closed over several fills (merged into one round trip above).
         "closed_pipeline_rows": counted_close_rows(closed),
         "excluded_pipeline_trades": [
-            {"trade_id": t.get("trade_id"), "symbol": t.get("symbol"), "reason": _exclusion_reason(t)}
+            {"trade_id": t.get("trade_id"), "symbol": t.get("symbol"),
+             "reason": _round_trip_exclusion_reason(t, excluded)}
             for t in excluded
         ],
         "min_trades": min_trades,

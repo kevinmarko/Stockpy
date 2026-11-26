@@ -162,7 +162,7 @@ def collect_kelly_pace(
     (pace 0 -> unavailable), never as a projected date.
     """
     try:
-        from execution.model_trade_policy import filter_model_trades
+        from execution.model_trade_policy import filter_model_trades, group_round_trips_df
         from settings import settings
         from sizing.kelly import MIN_TRADES_REQUIRED, _recent_clean_returns
 
@@ -178,8 +178,13 @@ def collect_kelly_pace(
             missing = required - set(closed_df.columns)
             if missing:
                 raise ValueError(f"closed trades missing columns {sorted(missing)}")
-            sample = filter_model_trades(closed_df, strategy_col="strategy", since=since)
-            if not sample.empty:
+            # The same sample Kelly counts (sizing/kelly.py): the model-trade
+            # filter, then the partial closes of one position merged into one
+            # trade, so 12 positions closed over 3 fills each read as 12.
+            sample = group_round_trips_df(
+                filter_model_trades(closed_df, strategy_col="strategy", since=since)
+            )
+            if sample is not None and not sample.empty:
                 # The same cleaning Kelly applies before counting (all rows, then
                 # Kelly's own lookback cap for the count).
                 clean = _recent_clean_returns(sample, len(sample))

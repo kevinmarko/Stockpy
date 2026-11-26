@@ -17,7 +17,7 @@ from datetime import datetime, timezone, date
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 
-from sqlalchemy import Boolean, Column, Integer, String, Float, DateTime, case, inspect, literal, text, Text, func
+from sqlalchemy import Boolean, Column, FetchedValue, Integer, String, Float, DateTime, case, inspect, literal, text, Text, func
 from sqlalchemy.orm import declarative_base, defer, deferred, sessionmaker
 
 from db_config import resolve_database_url, create_db_engine, session_scope
@@ -360,6 +360,10 @@ class PaperOrder(Base):
 
 class PaperClosedTrade(Base):
     __tablename__ = 'paper_closed_trades'
+    # No RETURNING of server-side values after INSERT: partial_close is a
+    # FetchedValue column that may be missing (see below); it is loaded only
+    # when read.
+    __mapper_args__ = {"eager_defaults": False}
     
     trade_id = Column(Integer, primary_key=True, autoincrement=True)
     strategy_id = Column(String(100), nullable=True)
@@ -394,8 +398,10 @@ class PaperClosedTrade(Base):
     # regrouped.
     # Deferred: never in a plain SELECT, so a read-only store on a database
     # the writer has not migrated yet keeps working (get_full_closed_trades
-    # reads it only when the column exists).
-    partial_close = deferred(Column(Boolean, nullable=True))
+    # reads it only when the column exists). FetchedValue (no DDL change):
+    # an INSERT that leaves it unset omits the column instead of sending
+    # NULL, so _record_closed_trade still works if its migration failed.
+    partial_close = deferred(Column(Boolean, nullable=True, server_default=FetchedValue()))
 
     # Retrospective Learning Loop (M1) additive fields
     entry_snapshot_id = Column(String(64), nullable=True)
@@ -887,7 +893,10 @@ class PaperAccountStore:
                         if col_name not in existing:
                             conn.execute(text(f"ALTER TABLE paper_closed_trades ADD COLUMN {col_name} {col_type}"))
             except Exception as exc:
-                logger.debug("Migration of paper_closed_trades columns encountered notice: %s", exc)
+                # WARNING, not debug: a column this failed to add (e.g.
+                # "database is locked") is then absent for this process;
+                # _record_closed_trade only writes partial_close when it exists.
+                logger.warning("Migration of paper_closed_trades columns failed: %s", exc)
 
         # `paper_positions` migration (legacy single-column-PK schema ->
         # composite (symbol, strategy_id) PK schema) is deliberately its OWN
@@ -3809,6 +3818,10 @@ class PaperAccountStore:
         # EXCLUDED_TRADES match uses it).
         exclusion_reason: Optional[str] = None
 
+        # Only set the tag when the column exists: a failed migration (logged
+        # at WARNING above) must not make every close in this process fail
+        # on an INSERT naming a missing column. Untagged = never merged.
+        tag_kwargs = {"partial_close": partial_close} if self._has_partial_close_column(session) else {}
         pct = PaperClosedTrade(
             strategy_id=pos.strategy_id,
             pilot_id=pos.pilot_id,
@@ -3827,7 +3840,7 @@ class PaperAccountStore:
             close_reason=close_reason,
             leg_group_id=None,
             exit_context_json=exit_context_json,
-            partial_close=partial_close,
+            **tag_kwargs,
             entry_snapshot_id=entry_snapshot_id,
             bridge_status="disabled" if not bridge_enabled else "not_attempted",
             bridged_trade_id=None,
@@ -4036,6 +4049,30 @@ class PaperAccountStore:
                     "order_kind": po.order_kind,
                 })
         return results
+
+    def _has_partial_close_column(self, session) -> bool:
+        """Whether ``paper_closed_trades.partial_close`` exists (probed once
+        per store, then cached). Probed on ``session``'s own connection: a
+        second pooled connection (a single shared SQLite connection under
+        StaticPool) would roll back the open fill transaction when returned.
+        False on a probe error: the close is then written untagged rather
+        than failing."""
+        cached = getattr(self, "_partial_close_col_cache", None)
+        if cached is not None:
+            return cached
+        try:
+            cols = {c["name"] for c in inspect(session.connection()).get_columns("paper_closed_trades")}
+            found = "partial_close" in cols
+        except Exception as exc:  # noqa: BLE001 - write untagged, never fail the close
+            logger.warning("paper_closed_trades.partial_close probe failed: %s", exc)
+            return False
+        if not found:
+            logger.warning(
+                "paper_closed_trades.partial_close is missing (migration failed?); "
+                "closes are written untagged until the store is reopened"
+            )
+        self._partial_close_col_cache = found
+        return found
 
     def _partial_close_flags(self, session, trade_ids: List[Any]) -> Dict[Any, Optional[bool]]:
         """``{trade_id: partial_close}`` for ``trade_ids``; empty when the

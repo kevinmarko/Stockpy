@@ -742,12 +742,13 @@ class FMPPaperBroker(BrokerBase):
             quote_context=quote_context if quote_context is not None else fallback_context,
             fill_context=fill_context,
         )
-        if fallback_context is not None or (
-            not partial and fill_context is not None and fill_context.get("cap_budget") == "exit"
-        ):
+        if fallback_context is not None or not partial:
             # #1430 telemetry: the stale (or participation-capped) exit is no
             # longer stuck, so drop this session's reject entry for (symbol,
-            # side) and paper_stuck_exits stops listing it. Never raises.
+            # side) and paper_stuck_exits stops listing it. Any full fill
+            # clears it, not only one the exit cap budgeted: a capped exit
+            # later filled with ADV unknown has cap_budget None and would
+            # otherwise stay listed as stuck. Never raises.
             from execution import stale_quote_rejects
 
             stale_quote_rejects.clear(intent.symbol, intent.side)
