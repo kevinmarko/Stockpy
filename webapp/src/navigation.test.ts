@@ -51,7 +51,7 @@ describe("navigation taxonomy", () => {
 
   it.each([
     ["trade", ["Agent", "Live Trade Approvals", "Paper Broker", "Portfolio", "Trade History", "Retrospective Journal", "Attribution", "Commands"]],
-    ["strategies", ["Strategy Health", "Strategy Report Card", "Strategy Insights", "Strategy Matrix", "Calibration", "Rule Tests"]],
+    ["strategies", ["Strategy Health", "Strategy Report Card", "Strategy Insights", "Strategy Matrix", "Calibration", "Rule Tests", "Experiments"]],
     [
       "research",
       [
@@ -64,6 +64,7 @@ describe("navigation taxonomy", () => {
         "Sentiment Dynamics",
         "Sector Selection",
         "Search Attention",
+        "Diagnostics Bench",
         "Data Explorer",
         "Symbol Screener",
       ],
@@ -192,6 +193,7 @@ describe("tabbed screens (Phase C2 folds)", () => {
       { id: "matrix", label: "Matrix", to: "/strategies/matrix" },
       { id: "calibration", label: "Calibration", to: "/strategies/calibration" },
       { id: "rule-tests", label: "Rule Tests", to: "/strategies/rule-tests" },
+      { id: "experiments", label: "Experiments", to: "/strategies/experiments" },
     ]);
   });
 

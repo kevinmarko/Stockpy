@@ -9,6 +9,9 @@
 
 import { MOCK_MODE } from "./mockMode";
 import { ApiError, ForecastBackfillConflictError, JobConflictError, JobsListResponse } from "./types";
+import type {
+  DiagnosticCard, DiagnosticsIndex, ExperimentCurvePoint, ExperimentDetail, ExperimentRow, ExperimentTrade, ExperimentsSnapshot,
+} from "./types"; // FE-2
 import type { EntryDecisionComparison, EntryDecisionGroup, EntryDecisionsResponse, RuleStudiesResponse, RuleStudy, RuleStudySampleEta, SampleEtaRow, RuleStudyDetailResponse, RuleStudyEntryRow, RuleStudyPromotionsResponse, RuleStudyRollbackResult, ForwardTestSnapshot, KellyPace, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
   RetrospectiveTradeRecord,
   BatchRetrospectiveInsightsResponse,
@@ -10346,6 +10349,505 @@ export const MOCK_ENTRY_DECISIONS = {
   } satisfies EntryDecisionsResponse,
 };
 
+// ── FE-2: Experiments + Diagnostics ──────────────────────────────────────────
+// Fixtures copy the C-5 / C-6 JSON examples in
+// .claude/ui_rewire_cockpit_experiments_diagnostics_implementation_plan.md and add one case per
+// honesty branch: lab ledger not started, n_needed null + days + progress null, a failed source,
+// control rows, adopted / rolled_back, a detail that is unavailable, independence null + reason;
+// diagnostics: computed available, artifact missing (how_to_produce), readiness {error}, null
+// headline values. Exported so tests can assert against the exact rows.
+
+function fe2Row(over: Partial<ExperimentRow> & Pick<ExperimentRow, "sleeve_id" | "family" | "ledger">): ExperimentRow {
+  return {
+    group: null,
+    n_closed: 0,
+    n_open: 0,
+    n_needed: null,
+    n_unit: null,
+    n_needed_basis: null,
+    progress: null,
+    eta_date: null,
+    eta_reason: null,
+    win_rate: null,
+    expectancy_pct: null,
+    sharpe_proxy: null,
+    total_realized_pnl: null,
+    metrics_n: null,
+    metrics_reason: null,
+    control: null,
+    status: "collecting",
+    status_reason: null,
+    verdict: null,
+    verdict_reason: null,
+    budget: null,
+    doc_path: null,
+    ...over,
+  };
+}
+
+export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
+  generated_at: "2026-11-26T19:05:00+00:00",
+  basis_note:
+    "Sleeve counts are closed paper_closed_trades rows; a partial exit counts as its own row (round trips are not merged here yet). The main_pipeline count is the track-record (freeze) count.",
+  track_record: {
+    closed: 38,
+    target: 50,
+    kelly_pace: {
+      status: "ok",
+      reason: null,
+      projected_date: "2026-12-18",
+      trades_per_week: 4.2,
+      n_sample: 38,
+      trades_needed: 12,
+      kelly_min_trades: 30,
+      basis: "Closed main_pipeline trades per week over the last 4 weeks.",
+    },
+    reason: null,
+  },
+  ledgers: {
+    main: { available: true, reason: null },
+    lab: {
+      available: true,
+      reason: "Lab sleeves are not running yet (phase 2).",
+      started: false,
+      start_date: "2027-01-04",
+      arm_cash: 5000,
+    },
+    shadow: { available: true, reason: null },
+  },
+  rows: [
+    fe2Row({
+      sleeve_id: "main_pipeline", family: "main_pipeline", group: "pipeline", ledger: "main",
+      n_closed: 38, n_open: 6, n_needed: 50, n_unit: "trades", n_needed_basis: "freeze.target_trades",
+      progress: 0.76, eta_date: "2026-12-18", eta_reason: null,
+      win_rate: 0.55, expectancy_pct: 0.006, sharpe_proxy: 0.84, total_realized_pnl: 410.2,
+      metrics_n: 36, metrics_reason: null,
+      control: { sleeve_id: null, excess_pct: null, reason: "The main pipeline has no random control." },
+      status: "collecting", budget: null,
+    }),
+    fe2Row({
+      sleeve_id: "module/momentum", family: "module_sleeve", group: "modules", ledger: "main",
+      n_closed: 31, n_open: 2, n_needed: 10, n_unit: "trades", n_needed_basis: "min_n.sharpe",
+      progress: 1.0, eta_date: null, eta_reason: "reached",
+      win_rate: 0.58, expectancy_pct: 0.009, sharpe_proxy: 1.31, total_realized_pnl: 212.4,
+      metrics_n: 31, metrics_reason: null,
+      control: { sleeve_id: "module/control_random", excess_pct: 0.004, reason: null },
+      status: "ready", budget: 5000,
+    }),
+    fe2Row({
+      sleeve_id: "module/value", family: "module_sleeve", group: "modules", ledger: "main",
+      n_closed: 4, n_open: 3, n_needed: 10, n_unit: "trades", n_needed_basis: "min_n.sharpe",
+      progress: 0.4, eta_date: "2027-01-12", eta_reason: null,
+      win_rate: null, expectancy_pct: null, sharpe_proxy: null, total_realized_pnl: -18.5,
+      metrics_n: 4, metrics_reason: "4 closed trades; rate metrics need at least 10.",
+      control: { sleeve_id: "module/control_random", excess_pct: null, reason: "Too few closed trades to compare with the control." },
+      status: "collecting", budget: 5000,
+    }),
+    fe2Row({
+      sleeve_id: "module/quality", family: "module_sleeve", group: "modules", ledger: "main",
+      n_closed: 22, n_open: 1, n_needed: 10, n_unit: "trades", n_needed_basis: "min_n.sharpe",
+      progress: 1.0, eta_date: null, eta_reason: "reached",
+      win_rate: 0.41, expectancy_pct: -0.003, sharpe_proxy: -0.4, total_realized_pnl: -64.0,
+      metrics_n: 22, metrics_reason: null,
+      control: { sleeve_id: "module/control_random", excess_pct: -0.002, reason: null },
+      status: "ready", budget: 5000,
+    }),
+    fe2Row({
+      sleeve_id: "module/control_random", family: "module_sleeve", group: "modules", ledger: "main",
+      n_closed: 29, n_open: 2, n_needed: 10, n_unit: "trades", n_needed_basis: "min_n.sharpe",
+      progress: 1.0, eta_date: null, eta_reason: "reached",
+      win_rate: 0.5, expectancy_pct: 0.005, sharpe_proxy: 0.6, total_realized_pnl: 55.1,
+      metrics_n: 29, metrics_reason: null,
+      control: null, status: "control", status_reason: "The seeded random control the module sleeves are compared with.",
+      budget: 5000,
+    }),
+    fe2Row({
+      sleeve_id: "forward_test/spy_timing/trend_filter", family: "forward_test", group: "forward_tests", ledger: "main",
+      n_closed: 12, n_open: null, n_needed: 10, n_unit: "trades", n_needed_basis: "min_n.sharpe",
+      progress: 1.0, eta_date: null, eta_reason: "reached",
+      win_rate: 0.5, expectancy_pct: 0.002, sharpe_proxy: 0.7, total_realized_pnl: 33.0,
+      metrics_n: 12, metrics_reason: null,
+      control: null, status: "ready", budget: 5000,
+    }),
+    fe2Row({
+      sleeve_id: "forward_test/spy_timing/vol_target", family: "forward_test", group: "forward_tests", ledger: "main",
+      n_closed: null, n_open: null, n_needed: null, n_unit: null,
+      progress: null, eta_reason: "Forward-test sleeve data could not be read.",
+      metrics_reason: "Forward-test sleeve data could not be read.",
+      status: "unavailable", status_reason: "Forward-test sleeve data could not be read.", budget: 5000,
+    }),
+    fe2Row({
+      sleeve_id: "rulearm/s3_entry_cap/arm_b", family: "rule_arm", group: "s3_entry_cap", ledger: "main",
+      n_closed: 9, n_open: 2, n_needed: null, n_unit: "days", n_needed_basis: "sample_eta.unit",
+      progress: null, eta_date: "2027-02-02", eta_reason: "S3 registers no per-arm planned sample; its read is date-based.",
+      win_rate: null, expectancy_pct: null, sharpe_proxy: null, total_realized_pnl: 12.0,
+      metrics_n: null, metrics_reason: "Counts only until the study's read is frozen (pre-registration: no arm comparison before the planned n).",
+      control: { sleeve_id: "rulearm/s3_entry_cap/control", excess_pct: null, reason: "Counts only until the study's read is frozen." },
+      status: "collecting", doc_path: "docs/experiments/s3_entry_rules.md", budget: 5000,
+    }),
+    fe2Row({
+      sleeve_id: "rulearm/s2_exit/trailing", family: "rule_arm", group: "s2_exit", ledger: "main",
+      n_closed: 9, n_open: 1, n_needed: 100, n_unit: "entries", n_needed_basis: "sample_eta.planned_n_field",
+      progress: null, eta_date: null, eta_reason: "Progress is not computed: the planned sample counts entries, the closed count counts trades.",
+      win_rate: null, expectancy_pct: null, sharpe_proxy: null, total_realized_pnl: 4.0,
+      metrics_n: null, metrics_reason: "Counts only until the study's read is frozen (pre-registration: no arm comparison before the planned n).",
+      control: { sleeve_id: "rulearm/s2_exit/control", excess_pct: null, reason: "Counts only until the study's read is frozen." },
+      status: "collecting", doc_path: "docs/experiments/s2_exit_rules.md", budget: 5000,
+    }),
+    fe2Row({
+      sleeve_id: "rulearm/s3_entry_cap/arm_c", family: "rule_arm", group: "s3_entry_cap", ledger: "main",
+      n_closed: 34, n_open: 1, n_needed: 30, n_unit: "entries", n_needed_basis: "sample_eta.planned_n_field",
+      progress: null, eta_date: null, eta_reason: "reached",
+      win_rate: 0.6, expectancy_pct: 0.011, sharpe_proxy: 1.5, total_realized_pnl: 150.0,
+      metrics_n: 34, metrics_reason: null,
+      control: { sleeve_id: "rulearm/s3_entry_cap/control", excess_pct: 0.006, reason: null },
+      status: "adopted", verdict: "arm_better", verdict_reason: "Pre-registered read: arm beat the control at the read point.",
+      doc_path: "docs/experiments/s3_entry_rules.md", budget: 5000,
+    }),
+    fe2Row({
+      sleeve_id: "rulearm/s3_entry_cap/arm_d", family: "rule_arm", group: "s3_entry_cap", ledger: "main",
+      n_closed: 31, n_open: 0, n_needed: 30, n_unit: "entries", n_needed_basis: "sample_eta.planned_n_field",
+      progress: null, eta_date: null, eta_reason: "reached",
+      win_rate: 0.45, expectancy_pct: -0.004, sharpe_proxy: -0.2, total_realized_pnl: -42.0,
+      metrics_n: 31, metrics_reason: null,
+      control: { sleeve_id: "rulearm/s3_entry_cap/control", excess_pct: -0.009, reason: null },
+      status: "rolled_back", verdict: "arm_better", verdict_reason: "Adopted after the read, then rolled back by the operator.",
+      doc_path: "docs/experiments/s3_entry_rules.md", budget: 5000,
+    }),
+    fe2Row({
+      sleeve_id: "shadow/s1_exit_timing/arm_a", family: "shadow_arm", group: "s1_exit_timing", ledger: "shadow",
+      n_closed: 40, n_open: 0, n_needed: 40, n_unit: "legs", n_needed_basis: "sample_eta.planned_n_field",
+      progress: null, eta_date: null, eta_reason: "reached",
+      win_rate: 0.52, expectancy_pct: 0.003, sharpe_proxy: 0.5, total_realized_pnl: null,
+      metrics_n: 40, metrics_reason: null,
+      control: { sleeve_id: "shadow/s1_exit_timing/control", excess_pct: 0.001, reason: null },
+      status: "decided", verdict: "no_difference", verdict_reason: "Pre-registered read: no difference from the control.",
+      doc_path: "docs/experiments/s1_exit_timing.md", budget: null,
+    }),
+    fe2Row({
+      sleeve_id: "lab/g1/arm_a", family: "lab", group: "g1", ledger: "lab",
+      n_closed: 0, n_open: 0, n_needed: null, n_unit: null, n_needed_basis: null,
+      progress: null, eta_reason: "No machine-readable lab registry yet.",
+      metrics_reason: "Lab arm results stay hidden until the group's pre-registered read (docs/experiments/lab_README.md, no-peeking rule).",
+      control: { sleeve_id: null, excess_pct: null, reason: "No machine-readable lab registry yet." },
+      status: "not_started", status_reason: "Lab sleeves are not running yet (phase 2).", budget: 5000,
+    }),
+  ],
+  sources: {
+    paper_outcomes: { ok: true, reason: null },
+    forward_tests: { ok: true, reason: null },
+    rule_studies: { ok: false, reason: "rule studies unavailable: ImportError: No module named 'pilots.rule_studies'" },
+    lab_ledger: { ok: true, reason: null },
+  },
+};
+
+/** Honest cold-start shape: nothing reads, every source failed. */
+export const MOCK_EXPERIMENTS_EMPTY: ExperimentsSnapshot = {
+  generated_at: "2026-11-26T19:05:00+00:00",
+  basis_note: null,
+  track_record: { closed: null, target: null, kelly_pace: null, reason: "Readiness is unavailable." },
+  ledgers: {
+    main: { available: false, reason: "paper ledger unreadable" },
+    lab: { available: false, reason: "lab ledger unreadable", started: false },
+    shadow: { available: false, reason: "shadow ledger unreadable" },
+  },
+  rows: [],
+  sources: { paper_outcomes: { ok: false, reason: "paper outcomes unavailable: OperationalError: no such table" } },
+};
+
+function fe2Trades(n: number): ExperimentTrade[] {
+  const syms = ["NVDA", "AAPL", "MSFT", "AMD", "JPM", "XOM"];
+  return Array.from({ length: n }, (_, i) => ({
+    symbol: syms[i % syms.length],
+    entry_ts: `2026-11-${String(2 + i).padStart(2, "0")}T14:35:00+00:00`,
+    exit_ts: `2026-11-${String(4 + i).padStart(2, "0")}T19:50:00+00:00`,
+    realized_pnl_pct: i % 3 === 2 ? -0.013 : 0.052 - i * 0.004,
+    realized_pnl: i % 3 === 2 ? -9.8 : 41.3 - i * 3,
+    close_reason: i % 2 === 0 ? "rotation" : "stop",
+    partial_close: i === 1 ? true : i === 3 ? null : false,
+    exit_session: i % 2 === 0 ? "regular" : null,
+  }));
+}
+
+function fe2Curve(vals: number[]): ExperimentCurvePoint[] {
+  return vals.map((v, i) => ({ ts: `2026-11-${String(4 + i * 2).padStart(2, "0")}T20:00:00+00:00`, cum_realized_pnl: v }));
+}
+
+function fe2Detail(over: Partial<ExperimentDetail> & Pick<ExperimentDetail, "sleeve_id">): ExperimentDetail {
+  return {
+    ledger: "main",
+    available: true,
+    reason: null,
+    trades: [],
+    equity_curve: [],
+    control_curve: [],
+    control_curve_reason: null,
+    control_sleeve_id: null,
+    curve_skipped: 0,
+    family: null,
+    curve_basis: "Cumulative realized P&L of closed trades only (open positions excluded).",
+    partial_fills: { orders: null, partial: null, reason: "Order counts are not available for this ledger." },
+    impact: { bps: null, reason: "Impact and ADV participation are not recorded per order yet." },
+    independence: { effective_n: null, n: null, reason: "Independence is measured for the main pipeline only." },
+    backtest: { sharpe: null, win_rate: null, reason: "A backtest comparison exists for forward tests only." },
+    ...over,
+  };
+}
+
+export const MOCK_EXPERIMENT_DETAILS: Record<string, ExperimentDetail> = {
+  "module/momentum": fe2Detail({
+    sleeve_id: "module/momentum",
+    family: "module_sleeve",
+    curve_skipped: 2,
+    trades: fe2Trades(6),
+    equity_curve: fe2Curve([41.3, 60.1, 55.0, 92.4, 150.2, 212.4]),
+    control_curve: fe2Curve([12.0, 20.5, 31.0, 28.0, 44.0, 55.1]),
+    partial_fills: { orders: 62, partial: 1, reason: null },
+  }),
+  main_pipeline: fe2Detail({
+    sleeve_id: "main_pipeline",
+    family: "main_pipeline",
+    reason: "Operator-excluded trades are left out of this list and curve.",
+    trades: fe2Trades(4),
+    equity_curve: fe2Curve([10, 25, 18, 60, 110, 410.2]),
+    control_curve: [],
+    partial_fills: { orders: 80, partial: 3, reason: null },
+    independence: { effective_n: 24, n: 38, reason: null },
+  }),
+  "module/quality": fe2Detail({
+    sleeve_id: "module/quality",
+    family: "module_sleeve",
+    trades: fe2Trades(3),
+    equity_curve: fe2Curve([-5, 12, -20, -44, -64]),
+    control_curve: fe2Curve([3, 10, 25, 40, 55.1]),
+    partial_fills: { orders: 40, partial: 0, reason: null },
+  }),
+  "forward_test/spy_timing/trend_filter": fe2Detail({
+    sleeve_id: "forward_test/spy_timing/trend_filter",
+    family: "forward_test",
+    trades: fe2Trades(3),
+    equity_curve: fe2Curve([5, 12, 33]),
+    partial_fills: { orders: 14, partial: 0, reason: null },
+    backtest: { sharpe: 1.1, win_rate: 0.55, reason: null },
+  }),
+  "rulearm/s2_exit/trailing": fe2Detail({
+    sleeve_id: "rulearm/s2_exit/trailing",
+    family: "rule_arm",
+    ledger: "main",
+    reason: "Results stay hidden until this study's pre-registered read (no-peeking rule).",
+    trades: [],
+    equity_curve: [],
+    control_curve: null,
+    control_curve_reason: "Counts only until the study's read is frozen.",
+    control_sleeve_id: "rulearm/s2_exit/control",
+    curve_basis: null,
+  }),
+  // Shadow leg: available, but the ledger holds no trades; the reason says so.
+  "shadow/s1_exit_timing/arm_a": fe2Detail({
+    sleeve_id: "shadow/s1_exit_timing/arm_a",
+    family: "shadow_arm",
+    ledger: "shadow",
+    reason: "Shadow legs are virtual: no closed trades are stored for them.",
+    curve_basis: null,
+  }),
+  // Lab arm: counts only, the no-peek reason instead of a curve.
+  "lab/g1/arm_a": fe2Detail({
+    sleeve_id: "lab/g1/arm_a",
+    family: "lab",
+    ledger: "lab",
+    reason: "Lab arm results stay hidden until the group's pre-registered read (docs/experiments/lab_README.md, no-peeking rule).",
+    control_curve: null,
+    control_curve_reason: "Lab arm results stay hidden until the group's pre-registered read (docs/experiments/lab_README.md, no-peeking rule).",
+    curve_basis: null,
+  }),
+  // A sleeve whose detail the backend could not read: available false, nothing fabricated.
+  "forward_test/spy_timing/vol_target": fe2Detail({
+    sleeve_id: "forward_test/spy_timing/vol_target",
+    available: false,
+    reason: "Unknown sleeve or its closed trades could not be read.",
+    ledger: null,
+    curve_basis: null,
+    partial_fills: { orders: null, partial: null, reason: "Detail unavailable." },
+    impact: { bps: null, reason: "Detail unavailable." },
+    independence: { effective_n: null, n: null, reason: "Detail unavailable." },
+    backtest: { sharpe: null, win_rate: null, reason: "Detail unavailable." },
+  }),
+};
+
+export const MOCK_DIAGNOSTICS_INDEX: DiagnosticsIndex = {
+  items: [
+    { id: "independent_bets", group: "track_record", title: "Independent bets", question: "How many independent bets are in the closed track record, after clustering?", source: "readiness" },
+    { id: "record_integrity", group: "track_record", title: "Record integrity", question: "Does the paper ledger still hold synthetic-data leftovers?", source: "artifact" },
+    { id: "signal_influence", group: "signals", title: "Signal influence", question: "How much does each module move the combined score?", source: "computed" },
+    { id: "sleeve_ic", group: "signals", title: "Sleeve vs panel IC", question: "Does each module's paper sleeve agree with its cross-sectional IC?", source: "computed" },
+    { id: "ic_coverage", group: "signals", title: "IC coverage", question: "Which modules have enough IC history for dynamic weights?", source: "snapshot" },
+    { id: "paper_cost_calibration", group: "costs", title: "Paper cost calibration", question: "Do the paper fills' modeled costs match the observed spreads?", source: "artifact" },
+    { id: "v3x_tail_attribution", group: "costs", title: "V3X tail attribution", question: "Which days drive the V3X rule's tail losses?", source: "artifact" },
+    { id: "fill_realism", group: "costs", title: "Fill realism", question: "How often do paper orders fill only partly?", source: "store" },
+  ],
+};
+
+function fe2Card(
+  id: string,
+  over: Partial<DiagnosticCard>
+): DiagnosticCard {
+  const idx = MOCK_DIAGNOSTICS_INDEX.items.find((i) => i.id === id)!;
+  return {
+    id,
+    group: idx.group,
+    title: idx.title,
+    question: idx.question,
+    source: idx.source,
+    available: true,
+    reason: null,
+    cached: false,
+    computed_at: "2026-11-26T19:00:00+00:00",
+    sample: null,
+    headline: [],
+    how_to_produce: null,
+    detail: null,
+    ...over,
+  };
+}
+
+export const MOCK_DIAGNOSTICS: Record<string, DiagnosticCard> = {
+  // readiness source whose library returned {error}: unavailable, never a number.
+  independent_bets: fe2Card("independent_bets", {
+    available: false,
+    reason: "freeze.quality.independence: ValueError: clustering needs at least 2 trades",
+    computed_at: null,
+    detail: { error: "ValueError: clustering needs at least 2 trades" },
+  }),
+  // artifact missing: reason + the exact command that produces it.
+  record_integrity: fe2Card("record_integrity", {
+    source: "artifact",
+    available: false,
+    reason: "Not produced yet.",
+    computed_at: null,
+    how_to_produce:
+      'python scripts/audit_synthetic_data_leftovers.py --out "$OUTPUT_DIR/diagnostics/record_integrity.json"',
+  }),
+  // computed + available, with one null headline value (unmeasured, not zero).
+  signal_influence: fe2Card("signal_influence", {
+    cached: true,
+    sample: { n: 240, n_effective: null, note: "Rows of the score panel in the window." },
+    headline: [
+      { label: "Sessions", value: 38, unit: null, tone: null },
+      { label: "Modules", value: 11, unit: null, tone: null },
+      { label: "Largest variance share", value: 0.23, unit: null, tone: null },
+      { label: "Largest variance module", value: "wide", unit: null, tone: null },
+      { label: "Constant modules", value: null, unit: null, tone: null },
+    ],
+    detail: {
+      window: { start: "2026-10-01", end: "2026-11-25" },
+      modules: [
+        { module: "momentum", mean_abs_contribution: 0.31, missing_pct: 0.02 },
+        { module: "value", mean_abs_contribution: 0.12, missing_pct: null },
+      ],
+      note: null,
+    },
+  }),
+  sleeve_ic: fe2Card("sleeve_ic", {
+    sample: { n: 11, n_effective: 4.2, note: "Comparable modules over the last 4 weeks." },
+    headline: [
+      { label: "Comparable modules", value: 9, unit: null, tone: null },
+      { label: "Rank correlation", value: 0.31, unit: null, tone: null },
+      { label: "Flagged modules", value: 1, unit: null, tone: "warn" },
+    ],
+    detail: {
+      window_start: "2026-10-29T00:00:00+00:00",
+      window_end: "2026-11-26T00:00:00+00:00",
+      weeks: 4,
+      rank_correlation: 0.31,
+      rank_correlation_reason: null,
+      control: { sleeve_expectancy_pct: 0.005, reason: null },
+      modules: [
+        { module: "momentum", sleeve_n_measured: 31, sleeve_expectancy_pct: 0.009, sleeve_excess_vs_control_pct: 0.004, ic_n_days: 18, ic_mean: 0.04, flags: [], sleeve_reason: null, ic_reason: null },
+        { module: "quality", sleeve_n_measured: 22, sleeve_expectancy_pct: -0.003, sleeve_excess_vs_control_pct: -0.002, ic_n_days: 18, ic_mean: 0.06, flags: ["ic_positive_sleeve_losing"], sleeve_reason: null, ic_reason: null },
+        { module: "value", sleeve_n_measured: null, sleeve_expectancy_pct: null, sleeve_excess_vs_control_pct: null, ic_n_days: 6, ic_mean: null, flags: [], sleeve_reason: "4 closes in the window; at least 10 are needed.", ic_reason: "6 IC days; at least 10 are needed." },
+      ],
+    },
+  }),
+  // snapshot with several null headline values.
+  ic_coverage: fe2Card("ic_coverage", {
+    source: "snapshot",
+    sample: { n: null, n_effective: null, note: null },
+    headline: [
+      { label: "Modules with IC", value: null, unit: null, tone: null },
+      { label: "Median IC days", value: null, unit: "days", tone: null },
+      { label: "Missing score share", value: null, unit: null, tone: null },
+    ],
+    detail: { modules: [] },
+  }),
+  paper_cost_calibration: fe2Card("paper_cost_calibration", {
+    source: "artifact",
+    reason: "Artifact is 9 days old.",
+    computed_at: "2026-11-17T12:00:00+00:00",
+    sample: { n: 140, n_effective: null, note: "Paper fills with a recorded quote." },
+    headline: [
+      { label: "Measured fills", value: 140, unit: null, tone: null },
+      { label: "Unmeasured fills", value: 12, unit: null, tone: null },
+      { label: "Realized median (all fills)", value: 4.5, unit: "bps", tone: null },
+      { label: "Model median (all fills)", value: 3.1, unit: "bps", tone: null },
+      { label: "Verdict (all fills)", value: "within noise", unit: null, tone: null },
+    ],
+    how_to_produce: 'python scripts/paper_cost_calibration.py --json-out "$OUTPUT_DIR/diagnostics/paper_cost_calibration.json"',
+    detail: { by_bucket: [{ bucket: "large_cap", n: 90, modeled_bps: 3.1, observed_bps: 4.5 }] },
+  }),
+  v3x_tail_attribution: fe2Card("v3x_tail_attribution", {
+    source: "artifact",
+    available: false,
+    reason: "Not produced yet.",
+    computed_at: null,
+    how_to_produce:
+      'python -m validation.paper_rules_tail_attribution --source fmp --out-dir "$OUTPUT_DIR/diagnostics"',
+  }),
+  fill_realism: fe2Card("fill_realism", {
+    source: "store",
+    sample: { n: 212, n_effective: null, note: "Paper orders over 30 days, all strategies." },
+    headline: [
+      { label: "Filled orders (30d)", value: 212, unit: null, tone: null },
+      { label: "Partial fills", value: 3, unit: null, tone: null },
+      { label: "Partial-fill share", value: 0.014, unit: null, tone: null },
+      { label: "Impact", value: null, unit: "bps", tone: null },
+    ],
+    reason: "Impact and ADV participation are not recorded per order yet.",
+    detail: { by_strategy: [{ strategy_id: "main_pipeline", orders: 80, partial: 3 }], impact_bps: null },
+  }),
+};
+
+const fe2MockApi = {
+  getExperiments: async (): Promise<ExperimentsSnapshot> => {
+    await delay(300);
+    return MOCK_EXPERIMENTS;
+  },
+  getExperimentDetail: async (sleeveId: string): Promise<ExperimentDetail> => {
+    await delay(300);
+    return (
+      MOCK_EXPERIMENT_DETAILS[sleeveId] ??
+      fe2Detail({
+        sleeve_id: sleeveId,
+        available: false,
+        reason: "Unknown sleeve_id.",
+        ledger: null,
+        curve_basis: null,
+        independence: { effective_n: null, n: null, reason: "Detail unavailable." },
+        backtest: { sharpe: null, win_rate: null, reason: "Detail unavailable." },
+      })
+    );
+  },
+  getDiagnosticsIndex: async (): Promise<DiagnosticsIndex> => {
+    await delay(300);
+    return MOCK_DIAGNOSTICS_INDEX;
+  },
+  getDiagnostic: async (id: string): Promise<DiagnosticCard> => {
+    await delay(300);
+    const card = MOCK_DIAGNOSTICS[id];
+    if (!card) throw new ApiError("unknown diagnostic", 404);
+    return card;
+  },
+};
+
 // ================= public mock API (shape-identical to client.ts) =================
 export const mockApi = {
     getWeeklyDigest: async (): Promise<DigestPayload> => {
@@ -14122,6 +14624,7 @@ export const mockApi = {
     proposal.approved_by = "operator";
     return delay({ ...proposal });
   },
+  ...fe2MockApi, // FE-2: Experiments + Diagnostics
 };
 
 // ---------------------------------------------------------------------------

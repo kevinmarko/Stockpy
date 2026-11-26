@@ -10,6 +10,7 @@
 import { MOCK_MODE } from "./mockMode";
 import { ApiError, ForecastBackfillConflictError, JobConflictError, JobsListResponse } from "./types";
 import { readCacheEntry, writeCacheEntryThrottled } from "./offlineCache";
+import type { DiagnosticCard, DiagnosticsIndex, ExperimentDetail, ExperimentsSnapshot } from "./types"; // FE-2
 import type { EntryDecisionsResponse, RuleStudiesResponse, RuleStudyDetailResponse, RuleStudyPromotionsResponse, RuleStudyRollbackResult, ForwardTestSnapshot, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
   ExplainTickerResponse,
   RetrospectiveTradeRecord,
@@ -1298,6 +1299,13 @@ const liveApi = {
     http<LiveTradeProposal>(`/pilots/execution/${encodeURIComponent(token)}/approve`, { method: "POST" }),
   rejectLiveTrade: (token: string) =>
     http<LiveTradeProposal>(`/pilots/execution/${encodeURIComponent(token)}/reject`, { method: "POST" }),
+
+  // ── FE-2: Experiments + Diagnostics ──
+  getExperiments: () => http<ExperimentsSnapshot>("/strategy/experiments"),
+  getExperimentDetail: (sleeveId: string) =>
+    http<ExperimentDetail>(`/strategy/experiments/detail?sleeve_id=${encodeURIComponent(sleeveId)}`),
+  getDiagnosticsIndex: () => http<DiagnosticsIndex>("/diagnostics"),
+  getDiagnostic: (id: string) => http<DiagnosticCard>(`/diagnostics/${encodeURIComponent(id)}`),
 };
 
 // mock.ts (~420 kB of offline fixtures) is fetched only in mock mode, on the
