@@ -128,6 +128,49 @@ anything they cannot read, never a plausible default. Plan and walkthrough:
   endpoint per process; schema v2 keeps one latch per pid per endpoint so a script cannot overwrite the
   daemon's); see `docs/FMP_INTEGRATION.md` §2.
 
+## Cockpit, Experiments and Diagnostics routes (2026-11-26)
+
+Six read routes in `api/pilots_api.py` (blocks `BE-1` to `BE-4`) back the Today cycle story, the Strategies
+Experiments tab, the Paper Broker Corporate actions tab and the Research Diagnostics bench. All are the
+**fail-open read tier** (`require_read_token`, `STATE_API_TOKEN`), sync `def`s, with the `pilots/*` or `shared/*`
+helper imported lazily inside the handler. Any failure degrades to an honest empty/`available: false` payload with
+a reason, never a 500 (CONSTRAINT #6); the one exception is an unknown diagnostic id, a 404.
+
+| Route | Helper | What it returns |
+|-------|--------|-----------------|
+| `GET /pipeline/last-cycle` | `pilots/cycle_steps.py::last_cycle` | The last full cycle's per-step record from `OUTPUT_DIR/cycle_steps.json` (written by `pipeline/cycle_steps_record.py`, see `orchestration-entrypoints.md`): per step `index`, `name`, `step_class`, `status` (`ran`/`skipped`/`failed`/`timed_out`/`not_reached`), `duration_seconds`, `error`; plus `outcome`, `cycle_started_at`/`cycle_finished_at`, `data_is_synthetic`, `total_seconds`, `file_age_seconds`. `extras` (corporate-action, stuck-exit and partial-exit counts, `snapshot_timestamp`) come from `state_snapshot.json`, which only a cycle that reached `StateSnapshotStep` writes, so it can be older than a failed cycle; `dead_letter_count` comes from `dead_letter.json`. Each is `null` with a reason when its file is absent, never `0`. A missing or corrupt `cycle_steps.json` is `available: false`. |
+| `GET /pilots/paper-broker/corporate-actions?limit=` | `pilots/paper_corporate_actions_view.py::get_corporate_actions_view` | Applied splits/cash dividends with per-position effects plus the `attention` rows (unapplied effects), main ledger, read-only. A missing `paper_corporate_actions` table is `available: false` + reason; an existing empty one is `available: true` with empty lists (the store methods return `[]` for both, so the view checks the table itself). |
+| `GET /today/changes?since=&limit=` | `pilots/today_changes.py::get_today_changes` | "Since you last looked" feed, newest first. Event kinds: `corporate_action`, `corporate_action_attention`, `partial_fill`, `stuck_exit`, `rule_adoption`/`rule_rollback`, `agentic_cycle`, `agentic_review`. `ts: null` rows are `standing: true` (current state, sorted last). Five independent sources, each reported in `sources{name: {ok, reason, count}}`; one failing never blanks the others. `since` defaults to now-24h and is clamped to >= now-7d; a bad value falls back and is said in `notes`. |
+| `GET /strategy/experiments` | `pilots/experiments.py::compute_experiments` | Leaderboard rows (`family`: `main_pipeline`, `module_sleeve`, `forward_test`, `rule_arm`, `shadow_arm`, `lab`) beside each control, `track_record`, `ledgers{main,lab,shadow}` and per-source `sources`. |
+| `GET /strategy/experiments/detail?sleeve_id=` | `compute_experiment_detail` | One sleeve's closed trades (newest 200), realized-P&L curve for it and its control, partial-fill counts, independence (main_pipeline) or backtest (forward tests). An unknown id is `available: false`, not a 404. |
+| `GET /diagnostics`, `GET /diagnostics/{id}` | `shared/research_diagnostics.py` | Registry (`id, group, title, question, source`) and one card in a uniform envelope (`available, reason, cached, computed_at, sample{n, n_effective, note}, headline[{label, value, unit, tone}], how_to_produce, detail`). Nine cards in three groups: track_record (`independent_bets`, `record_integrity`), signals (`signal_influence`, `sleeve_ic`, `ic_coverage`, `forecast_honest_n`), costs (`paper_cost_calibration`, `v3x_tail_attribution`, `fill_realism`). |
+
+**Caches.** `pilots/readiness.py::cached_readiness()` wraps `readiness()` in a 60 s TTL cache (the Today cockpit,
+the Experiments hub and the `independent_bets` card all read it; the cost is the independence bootstrap). Only a
+successful payload is stored (both blocks available and `freeze.quality` without an `error`); an unavailable or
+degraded one is recomputed on the next call. `research_diagnostics.get_diagnostic` caches `computed` and `readiness`
+cards for 300 s in process, only on the default route path (any keyword override bypasses it) and only when
+`available`; `cached` says whether the response came from the cache. Artifact, snapshot and store cards are cheap
+and always read fresh. `pilots/experiments.py` has no cache of its own; `/pipeline/last-cycle`, `/today/changes` and
+the corporate-actions view are uncached file/DB reads.
+
+**Honesty behaviors.**
+- *Isolation:* the experiments `track_record` and the `main_pipeline` row's `n_closed`/`n_needed`/`progress` come only
+  from the readiness freeze count. No sleeve, shadow leg, rule arm or lab arm count is added to them.
+- *No peeking* (`docs/experiments/README.md`): a rule arm's or shadow arm's rate metrics and arm-vs-control
+  difference stay `null` with a reason until the study's read is frozen (`read_state == "frozen"`); lab arms show counts
+  only (no metrics, trades or curves) before the group's pre-registered read.
+- *Units:* every `*_pct`, `win_rate` and `progress` in the experiments payload is a fraction; `progress` is set only
+  when `n_unit` counts trades.
+- *`attention_complete`:* on `/today/changes`, true only when all three attention sources (`corporate_actions`,
+  `stuck_exits`, `agentic`) were read. When false, an empty attention list must not be read as "nothing needs attention".
+  `needs_attention_count` counts every attention event, standing or not.
+- *Null counts:* an unknown count is `null` with a reason, never `0` (`dead_letter_count`, `snapshot_timestamp`,
+  `file_age_seconds`, diagnostic `sample.n`). NaN/inf become `null`. A diagnostic `tone` is set only where the library
+  itself states a verdict.
+- *Artifacts:* a stale artifact (over 7 days) is still served with its age in `reason`; `v3x_tail_attribution` refuses a
+  non-`fmp` (synthetic) replay.
+
 ## Unavailable values in Pilots API and MCP reads (2026-11)
 
 These reads pass a gap through as `None`/null with a reason, never as 0.0 (CONSTRAINT #4):

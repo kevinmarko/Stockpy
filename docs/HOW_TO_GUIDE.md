@@ -919,6 +919,30 @@ fills").
 
 ---
 
+### The Experiments tab (Strategies, Experiments)
+
+**Strategies, Experiments** (`/strategies/experiments`) is one leaderboard of every paper experiment next to its control:
+the main pipeline, the module sleeves (against the seeded random control), the forward-test sleeves, the rule-study arms,
+their shadow legs and the paper-lab arms. The All / Main / Lab / Shadow buttons filter by ledger. Nothing on this tab feeds the
+paper track record or Kelly sizing; only the Main pipeline row is the track record, and the lab arms are a separate ledger.
+
+Columns: **Closed / needed** is closed trades against the number the study needs; **Read ETA** is when the study's
+pre-registered read is expected; **Expectancy** is the average return per closed trade; **vs control** is the difference to the
+experiment's control arm; **Sharpe** is a rough per-trade ratio, not the validation harness's; **Status** is collecting,
+ready, decided, adopted, rolled back, control, not started or unavailable. Click a row to open its detail panel: key numbers,
+cumulative realized P&L against its control (closed trades only), an "Is the edge real?" checklist, partial-fill counts and the
+newest 200 closed trades. Escape or the Close button closes it.
+
+**Why a value is "—".** The platform shows a dash, never a zero, when it could not measure something: too few closed trades,
+a control that has not traded, a source that failed to load (a notice names it), or fill impact that is not recorded per order yet.
+
+**The no-peek rule.** For the rule-study arms and their shadow legs, and for the lab arms, you see only counts (how many entries
+and closed trades) until the study's read is frozen. Expectancy, win rate and vs control stay "—" with a reason, and the detail
+panel shows no trades or curve for them. That is deliberate: reading results early and stopping or changing a study when it
+looks good is how an edge gets invented. Once the read is frozen the numbers appear, and the status becomes decided, adopted or
+rolled back.
+
+
 ## 12. The Observability Dashboard
 
 The platform's observability surface is the web app's **Mission Control** screen
@@ -1014,6 +1038,29 @@ saved and how old the file is. **Stale** means the file has reached the age limi
 uses this file** / **Daemon ignores this file** says whether the daemon still folds these
 positions into the tracked universe. A greyed-out row is one the daemon skips. The reason is in
 the last column, for example "no average_cost". To refresh the file, run an agentic cycle.
+
+### The Diagnostics bench (Research, Diagnostics)
+
+**Research, Diagnostics Bench** (`/research/diagnostics`) answers "can I trust these numbers?" with one card per read-only
+check, in three groups. It changes nothing; it only reads.
+
+- **Track record:** *Independent bets* (how many independent bets the closed trades really are once trades entered on the
+  same session count as one) and *Record integrity* (did synthetic cycles or leaked test runs leave rows in the live record).
+- **Signals:** *Signal influence* (how much each module moves the composite score beyond its weight), *Sleeve vs panel IC* (does
+  each module's paper sleeve agree with its cross-sectional IC), *IC coverage* (which modules have a measured IC and on how
+  many days), *Forecast honest N* (how many independent outcomes back each horizon's numbers).
+- **Costs:** *Paper cost calibration* (does the paper cost model charge what real Robinhood fills cost), *V3X tail attribution*
+  (where the V3X replay's left tail comes from) and *Partial fills* (how often the participation cap cuts a paper order short).
+
+Each card shows a headline (label, value, unit), the sample behind it (n, and the effective n when trades are clustered) and,
+where the check itself states a verdict, a good / warning / bad marker with words next to the colour. A value is "—" when it
+could not be measured; the card says why. Computed cards are cached for five minutes, so a refresh right away shows the same
+numbers (the card says "cached").
+
+Three cards, *Record integrity*, *Paper cost calibration* and *V3X tail attribution*, read a file a script produces. Until you
+run it the card says "Not produced yet" and shows the exact command with a copy button; an artifact older than seven days is still
+shown, with its age. The commands are in `docs/RUNBOOK.md` section 3.24.
+
 
 ### Staleness warning
 
