@@ -246,3 +246,34 @@ class TestMultiLegNoFabricatedLegPrice:
         res, _ = _multi_leg(broker, legs, limit=2.50)
         assert res.status == OrderStatus.FILLED
         assert res.filled_avg_price == pytest.approx(2.00)
+
+
+# ---------------------------------------------------------------------------
+# P5 (follow-up): the account snapshot says when equity holds a cost mark
+# ---------------------------------------------------------------------------
+class TestAccountSnapshotMarkIsEstimated:
+    def _held(self):
+        broker = _broker()
+        assert _submit(broker, _intent(qty=10.0, client_order_id="p5"), 100.0).status == OrderStatus.FILLED
+        return broker
+
+    def test_flag_set_when_a_position_has_no_live_mark(self):
+        broker = self._held()
+        with patch("data.paper_account_store._fetch_stock_prices", return_value={}):
+            acct = broker.store.get_account()
+            acct2, positions = broker.store.get_account_and_positions()
+        assert acct.mark_is_estimated is True
+        assert acct2.mark_is_estimated is True
+        assert all(p.mark_is_estimated for p in positions)
+
+    def test_flag_clear_when_every_position_is_marked(self):
+        broker = self._held()
+        with patch("data.paper_account_store._fetch_stock_prices", return_value={"X": 101.0}):
+            acct = broker.store.get_account()
+            acct2, _ = broker.store.get_account_and_positions()
+        assert acct.mark_is_estimated is False
+        assert acct2.mark_is_estimated is False
+
+    def test_flat_account_is_not_estimated(self):
+        acct = _broker().store.get_account()
+        assert acct.mark_is_estimated is False
