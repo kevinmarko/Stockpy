@@ -44,13 +44,14 @@ from pathlib import Path
 import pytest
 
 from scripts import settings_liveness as sl
+from tests import _live_settings_artifacts as live_artifacts
 
 # xdist_group pins every test in this module to the same worker under
 # `--dist loadgroup` (CI/Makefile) -- without it, the default `--dist load`
 # distribution can split these tests across workers, silently rebuilding the
 # module-scoped `model_fields`/`real_analysis`/`real_report` fixtures (each a
 # full-repo AST scan) per worker and eating the whole consolidation win below.
-pytestmark = pytest.mark.xdist_group("settings_liveness")
+pytestmark = pytest.mark.xdist_group(live_artifacts.XDIST_GROUP)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = REPO_ROOT / "tests" / "fixtures" / "settings_liveness"
@@ -337,7 +338,8 @@ class TestEveryCaptureRuleIsExercised:
 # ===========================================================================
 @pytest.fixture(scope="module")
 def real_analysis(model_fields):
-    return sl.analyze(str(REPO_ROOT), model_fields)
+    # Shared, process-cached scan: the keysets/reference guardrails use the same one.
+    return live_artifacts.live_liveness_analysis()
 
 
 @pytest.fixture(scope="module")
