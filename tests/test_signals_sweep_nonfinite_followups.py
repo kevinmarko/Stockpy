@@ -82,7 +82,11 @@ def test_infinite_market_cap_is_unknown_not_measured(cap):
     assert entry["excluded_unknown_market_cap"] is True
     assert entry["excluded_microcap"] is False
     out = sig.compute(uni.iloc[2], ctx)
-    assert out.score == 0.0 and sig.is_missing_input("S2", out)
+    # Operator decision 2026-11-26: an unknown cap is scored on its other
+    # factors (Size left out), not excluded.
+    assert math.isnan(entry["Size_Z"])
+    assert not sig.is_missing_input("S2", out)
+    assert "size factor unavailable" in out.explanation
 
 
 def _doc(followers) -> SentimentDocument:
