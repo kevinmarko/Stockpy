@@ -807,9 +807,23 @@ def _model_paper_closed_count() -> int:
     one position counted once (as the freeze count does). Raises on a database error
     so the caller fails closed."""
     from data.paper_account_store import PaperAccountStore
+
+    # The process-wide read-only engine (no private engine per cycle), released
+    # on every path -- 2026-11-26 batch review #4.
+    store = PaperAccountStore(readonly=True, shared_engine=True)
+    try:
+        return _model_paper_closed_count_from(store)
+    finally:
+        try:
+            store.release()
+        except Exception as exc:  # noqa: BLE001 -- release is best-effort
+            telemetry.debug("closed-count store release failed: %s", exc)
+
+
+def _model_paper_closed_count_from(store: Any) -> int:
+    """:func:`_model_paper_closed_count` on an open read-only store."""
     from execution.model_trade_policy import EXCLUDED_TRADES, filter_model_trades
 
-    store = PaperAccountStore(readonly=True)
     n = int(store.count_closed_trades(PIPELINE_STRATEGY_ID))
     if n <= 0:
         return max(0, n)
@@ -844,6 +858,10 @@ def _model_paper_closed_count() -> int:
             "SELECT trade_id, symbol, strategy_id, entry_ts"
             + "".join(f", {c}" for c in ("side", "partial_close") if c in pct_cols)
             + " FROM paper_closed_trades WHERE strategy_id = :sid AND symbol IN :syms"
+            # Option contracts were already subtracted above, and
+            # filter_model_trades drops them too: leave them out here or an
+            # excluded option close is subtracted twice (batch review #4).
+            + " AND NOT (symbol LIKE '% %' AND symbol LIKE '%$%')"
         ).bindparams(bindparam("syms", expanding=True))
         with store.engine.connect() as conn:
             frame = pd.read_sql_query(query, conn, params={"sid": PIPELINE_STRATEGY_ID, "syms": symbols})
@@ -2075,7 +2093,9 @@ async def _execute_broker_orders(
         if probe_weight > 0:
             from sizing.kelly import MIN_TRADES_REQUIRED
             try:
-                n_closed = _model_paper_closed_count()
+                # Sync DB reads: off the event loop (CLAUDE.md, no blocking I/O
+                # in async def); a raise still fails closed below.
+                n_closed = await asyncio.to_thread(_model_paper_closed_count)
             except Exception as exc:  # noqa: BLE001 -- unknown count: fail closed (no probe)
                 telemetry.warning("Probe disabled this cycle: closed-trade count unavailable (%s)", exc)
                 n_closed = None

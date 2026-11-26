@@ -6,8 +6,12 @@ platform closes is already in ``paper_closed_trades`` (with the entry decision's
 ``score_components`` in ``paper_entry_snapshots``); this module turns those rows into:
 
 * ``strategies`` -- one row per ``strategy_id`` (the ``main_pipeline`` row also carries an
-  optional ``excluded`` count of operator-excluded trades, left out of every figure): n, win rate, expectancy, hold time,
-  a Sharpe proxy and trades/day, tagged by ``family``;
+  optional ``excluded`` count of operator-excluded round trips and ``option_contracts_dropped``,
+  left out of every figure): n, win rate, expectancy, hold time,
+  a Sharpe proxy and trades/day, tagged by ``family``. A trade is a position ROUND TRIP:
+  the partial closes of one position (a participation-capped exit, a trim) merge into one
+  trade (``execution.model_trade_policy.merge_round_trips``), so ``n_closed`` is the count
+  the freeze, the probe gate and Kelly use, for every strategy;
 * ``modules`` -- for each signal module, (a) its own paper sleeve ``module/<name>``
   vs the random-entry control ``module/control_random`` (excess expectancy), and (b)
   an attribution of ``main_pipeline``'s realized pnl to that module's entry score
@@ -325,8 +329,15 @@ def _read_all(db_url: Optional[str], since_naive: Optional[str]):
         valid: List[Dict[str, Any]] = []
         with engine.connect() as conn:
             if insp.has_table("paper_closed_trades"):
+                # side / qty / entry_price / partial_close: the round-trip merge
+                # (_round_trips) needs them; each only when the column exists
+                # (a read-only DB on an older schema has no partial_close).
+                pct_cols = {c["name"] for c in insp.get_columns("paper_closed_trades")}
+                extra = "".join(f", {c}" for c in ("side", "qty", "entry_price", "exit_price", "partial_close")
+                                if c in pct_cols)
                 sql = ("SELECT trade_id, strategy_id, symbol, entry_ts, exit_ts, realized_pnl, realized_pnl_pct, "
-                       "holding_period_days, close_reason, entry_snapshot_id FROM paper_closed_trades")
+                       f"holding_period_days, close_reason, entry_snapshot_id{extra} "  # nosec B608 -- fixed names
+                       "FROM paper_closed_trades")
                 params: Dict[str, Any] = {}
                 if since_naive:
                     sql += " WHERE exit_ts >= :since"
@@ -438,15 +449,57 @@ def _kelly_pace() -> Dict[str, Any]:
                 "trades_needed": None, "kelly_min_trades": None}
 
 
+def _pipeline_excluded_flags(rows: List[Dict[str, Any]]) -> List[bool]:
+    """Per main_pipeline row, operator-excluded -- per position round trip
+    (``execution.model_trade_policy.excluded_round_trip_flags``, the freeze
+    count's and Kelly's rule). Falls back to the per-row check if the
+    round-trip rule cannot run."""
+    try:
+        from execution.model_trade_policy import excluded_round_trip_flags
+
+        return excluded_round_trip_flags(rows, strategy_key="strategy_id")
+    except Exception as exc:  # noqa: BLE001 -- degrade to the per-row rule, never raise
+        logger.warning("paper_outcomes: round-trip exclusion unavailable (%s); per-row rule used", exc)
+        return [_is_excluded(r) for r in rows]
+
+
+def _round_trips(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """``rows`` with each multi-fill position round trip (the partial closes of
+    one position, e.g. a participation-capped exit spread over cycles) merged
+    into ONE trade, as the freeze count, the probe gate and Kelly count it
+    (``execution.model_trade_policy.merge_round_trips``). Rows come back
+    unchanged when nothing merges or the merge cannot run."""
+    try:
+        from execution.model_trade_policy import merge_round_trips
+
+        return merge_round_trips(rows, strategy_key="strategy_id", qty_key="qty")
+    except Exception as exc:  # noqa: BLE001 -- unmerged rows, never raise
+        logger.warning("paper_outcomes: round-trip merge unavailable (%s)", exc)
+        return rows
+
+
+def _is_option_row(row: Dict[str, Any]) -> bool:
+    sym = str(row.get("symbol") or "")
+    return " " in sym and "$" in sym  # == execution.model_trade_policy._is_option_symbol
+
+
 def _build(since, closed, opened, snaps, valid) -> Dict[str, Any]:
-    by_closed: Dict[str, List[Dict[str, Any]]] = {}
-    excluded = 0
+    raw: Dict[str, List[Dict[str, Any]]] = {}
     for r in closed:
-        sid = str(r.get("strategy_id") or "untagged")
-        if sid == PIPELINE_STRATEGY_ID and _is_excluded(r):
-            excluded += 1
-            continue
-        by_closed.setdefault(sid, []).append(r)
+        raw.setdefault(str(r.get("strategy_id") or "untagged"), []).append(r)
+    # main_pipeline counts what the track record (freeze) counts: no option
+    # contracts, operator exclusions per round trip, one row per round trip.
+    excluded = options_dropped = 0
+    pipe = raw.get(PIPELINE_STRATEGY_ID)
+    if pipe:
+        options_dropped = sum(1 for r in pipe if _is_option_row(r))
+        pipe = [r for r in pipe if not _is_option_row(r)]
+        flags = _pipeline_excluded_flags(pipe)
+        excluded = len(_round_trips([r for r, f in zip(pipe, flags) if f]))
+        raw[PIPELINE_STRATEGY_ID] = [r for r, f in zip(pipe, flags) if not f]
+    by_closed: Dict[str, List[Dict[str, Any]]] = {
+        sid: merged for sid, rows in raw.items() if (merged := _round_trips(rows))
+    }
     open_counts: Dict[str, int] = {}
     open_entries: Dict[str, List[datetime]] = {}
     for r in opened:
@@ -463,16 +516,20 @@ def _build(since, closed, opened, snaps, valid) -> Dict[str, Any]:
         {"strategy_id": sid, "family": family_of(sid), **st}
         for sid, st in sorted(stats.items(), key=lambda kv: (-kv[1]["n_closed"], kv[0]))
     ]
-    if excluded:
+    if excluded or options_dropped:
         # Operator-ruled-out trades (execution/model_trade_policy.py::EXCLUDED_TRADES, the
-        # same table the freeze count and Kelly use): reported, never counted.
+        # same table the freeze count and Kelly use), counted per round trip, and option
+        # contracts (never model evidence): reported, never counted.
         row = next((x for x in strategies if x["strategy_id"] == PIPELINE_STRATEGY_ID), None)
         if row is None:
             row = {"strategy_id": PIPELINE_STRATEGY_ID, "family": "main_pipeline",
                    **_strategy_stats([], open_counts.get(PIPELINE_STRATEGY_ID, 0),
                                      open_entries.get(PIPELINE_STRATEGY_ID, []))}
             strategies.append(row)
-        row["excluded"] = excluded
+        if excluded:
+            row["excluded"] = excluded
+        if options_dropped:
+            row["option_contracts_dropped"] = options_dropped
 
     # ---- module attribution on main_pipeline closed trades -----------------
     per_module: Dict[str, List[Tuple[float, float]]] = {}

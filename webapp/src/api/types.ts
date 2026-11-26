@@ -5440,9 +5440,12 @@ export interface PaperOutcomeStrategy {
   first_trade: string | null;
   last_trade: string | null;
   reason: string | null;
-  /** main_pipeline only, present when > 0: operator-excluded closed trades
-   * (execution/model_trade_policy.py::EXCLUDED_TRADES) left out of every figure above. */
+  /** main_pipeline only, present when > 0: operator-excluded position round trips
+   * (execution/model_trade_policy.py::EXCLUDED_TRADES, per round trip) left out of every figure above. */
   excluded?: number;
+  /** main_pipeline only, present when > 0: option-contract closes left out (never model
+   * evidence; the freeze count and Kelly drop them too). */
+  option_contracts_dropped?: number;
 }
 
 export interface PaperOutcomeModuleSleeve {

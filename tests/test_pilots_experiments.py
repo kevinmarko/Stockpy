@@ -585,10 +585,11 @@ def test_detail_notes_when_operator_exclusions_unreadable(monkeypatch):
     store.release()
     monkeypatch.setattr(ex, "_load_readiness", lambda: _readiness())
 
-    def boom(row):
+    def boom(rows, **_kw):
         raise RuntimeError("no exclusions")
 
-    monkeypatch.setattr("pilots.paper_outcomes._is_excluded", boom)
+    # The detail applies exclusions per position round trip (the freeze rule).
+    monkeypatch.setattr("execution.model_trade_policy.excluded_round_trip_flags", boom)
     d = ex.compute_experiment_detail("main_pipeline")
     assert len(d["trades"]) == 2
     assert ex.EXCLUSIONS_UNREADABLE in d["reason"]
