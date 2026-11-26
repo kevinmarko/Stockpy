@@ -742,9 +742,16 @@ pilot, module and rule-arm sleeves) and applies the ones whose ex-date has come.
   trade, nothing toward the track record or Kelly sizing.
 - Each action is applied once, however many cycles or restarts happen. When FMP can't be reached
   nothing is applied and the next cycle retries. A position bought on or after the ex-date is left alone.
-- Two cases are left for you, logged at ERROR and recorded as skipped: a position with no recorded open
-  time, and a position that traded after a split it missed (its cost can't be split honestly). Options
-  are never adjusted.
+- Who held the shares at the close before the ex-date is read from the order history, so a
+  position closed since then still gets its dividend, and a late split also fixes it.
+- If a split arrives late, after the position already traded, its trades since the ex-date are
+  re-booked on the new share basis. If a stop sold only the pre-split share count, the remaining
+  split shares come back as an open position.
+- FMP lists spin-offs in the same feed as splits. A spin-off is never applied (the new company's
+  shares aren't modelled); it is flagged for you instead.
+- Left for you, flagged in the state snapshot and pushed once: a position with no recorded open
+  time and no orders; a corrected trade that was already copied into the Kelly sizing ledger
+  (corrected in the paper ledger only); a spin-off. Options are never adjusted.
 - `PAPER_CORPORATE_ACTIONS_ENABLED` (default on) turns it off. Details:
   `docs/known_issues/paper_corporate_actions_2026_11.md`.
 

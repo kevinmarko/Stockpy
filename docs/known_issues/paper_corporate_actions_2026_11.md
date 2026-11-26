@@ -60,24 +60,22 @@ cash +$100.00 on the pay date; short **$0.00** (was +$100.00), cash −$100.00 o
 
 ## Not handled (operator items)
 
-* A position with **unknown `entry_ts`** (legacy rows) is never adjusted: whether it was held
-  across the ex-date cannot be told. Logged at WARNING each run, skipped rows at ERROR.
-* A position that **traded after a split it missed** (FMP listed it late, or was down on the
-  ex-date, and the symbol filled before the split was applied) is rebuilt exactly from its fills:
-  average-cost bookkeeping is walked back to the prior close, the split applied there, and the
-  fills replayed. Closes booked after the ex-date keep their (old-basis) realized P&L — the
-  closed-trade ledger is never rewritten — and are flagged
-  (`closed_trades_after_ex_on_old_basis=N`). A fill with no usable price cannot be rebuilt: that
-  position is skipped (`fills_after_ex_date_unreconstructable`). Both stay in the state
-  snapshot's `paper_corporate_actions.attention` every cycle and send one high-priority push.
-* A dividend for a position **closed before the catch-up ran** (opened before the ex-date,
-  fully closed after it, the dividend not yet booked) is not booked: only open positions are
-  scanned.
+* An open position with **no `entry_ts` and no order rows at all** is never adjusted (nothing
+  shows when it was opened). Listed in `unknown_entry_ts` every cycle. With orders, it is now
+  handled (follow-up 2026-11-26).
+* A corrected close that was **already copied into `transactions_store`** (a bridged
+  main_pipeline trade, part of the Kelly sample) is corrected in the paper ledger only. The
+  Kelly ledger has no correction path and its rows are not rewritten without the operator's
+  decision; the trade ids are in `attention` (`kelly_ledger_rows_not_corrected=N`).
+* A **spin-off** (FMP `splitType` `spin-off`) is never applied: the parent shares stay as they
+  are and the new company's shares are not modelled (the feed gives no child symbol). Flagged in
+  `attention` as `not_a_split:spin-off`. An unrecognised `splitType` is treated the same way.
 * Fills placed through the untagged fallback or moved with `retag_position` are attributed to
   their recorded `strategy_id` when walking back qty.
-* Options, special/stock dividends paid in shares, spin-offs, mergers and symbol changes are out
-  of scope. Shadow legs are rebased for splits but earn no dividends (they measure price exits).
-* No borrow fee on paper shorts (audit P2 remainder).
+* **Not modelled:** options; mergers and symbol changes (a renamed symbol stops getting quotes
+  and is marked at cost, flagged unpriced); borrow fees on paper shorts (neither FMP nor Yahoo
+  publishes borrow rates, so any rate would be made up). Shadow legs are rebased for splits but
+  earn no dividends (they measure price exits).
 * Plan coverage: the coordinating session probed the operator's live FMP plan on 2026-11-25:
   `/splits` and `/dividends` both return data (NVDA 10:1 on 2024-06-10; a $0.25 dividend paying
   2026-12-23). An out-of-plan 403 would latch the endpoint and every fetch would fail closed.
@@ -93,7 +91,8 @@ ledger's outstanding skipped/old-basis items). One symbol's failure never skips 
 ## Open orders
 
 No paper order rests across sessions, so none needs a split adjustment: the store writes only
-FILLED or REJECTED `paper_orders` rows (every `_insert_order` call), `FMPPaperBroker` fills or
+terminal `paper_orders` rows (FILLED, REJECTED, and since #1461 PARTIALLY_FILLED, whose remainder
+the participation cap cancels), `FMPPaperBroker` fills or
 rejects each order at submission (`cancel_order` returns False: nothing rests), and `ACCEPTED`
 exists only as an in-memory result for dry-run and duplicate submissions, never stored.
 
@@ -114,3 +113,30 @@ like `filled_qty_between`. Pinned by
 `tests/test_paper_corporate_actions.py::TestReplaysCountPartialFills` (3 tests
 that fail on the old code). No ledger row was affected before the fix: no late
 split or catch-up dividend had been booked against a partial fill.
+
+## Follow-up 2026-11-26: order-history holdings, corrected closes, split types
+
+Branch `paper-corporate-actions-followups`.
+
+* **Who held it at the prior close** now comes from the order history: today's qty (0 when
+  closed) walked back through every later FILLED/PARTIALLY_FILLED order and applied split. So:
+  * a position with no `entry_ts` is handled when it has orders (watchlist anchor = its first
+    order);
+  * a holding **closed since the ex-date** is found: it is still owed its dividend, and a late
+    split re-books its closes. Closed trades from the last 45 days are watched.
+* **Late split, old-basis closes corrected.** Every post-ex close of the holding is re-booked at
+  its new-basis entry price (`entry_price`, `realized_pnl`, `realized_pnl_pct`; costs unchanged),
+  matched to the replayed reductions in time order (a count or qty mismatch corrects nothing and
+  is flagged `closed_trades_unmatched`). Example (tested): 100 sh @ $100, FMP down on a 4:1
+  ex-date, the -75% mark trips a stop that sells the 100 shares the ledger thinks it has at $24
+  (booked -$7,600). When the split arrives: the close is re-booked at $25 (-$100) and the other
+  300 split shares are **reinstated** as an open position at $25 (a real account still holds
+  them). Shorts mirror this (tested).
+* **FMP `splitType`.** The live splits calendar (checked 2026-11-26) carries `stock-split`,
+  `stock-dividend` (e.g. VABK 27:25), `bonus-issue`, `adr-change`, `spin-off` (e.g. CTVA
+  1333:200) and blank. Share-count changes are applied; a blank type is applied and flagged
+  (`split_type_blank`); a spin-off or an unrecognised type is never applied (flagged). **Before
+  this fix a spin-off would have been applied as a split** (CTVA: qty × 6.665). Operator check of
+  the live ledger for any such row:
+  `SELECT symbol, ex_date, ratio, detail_json FROM paper_corporate_actions WHERE action_type =
+  'split' ORDER BY ex_date;` and compare each against FMP's `splitType` for that date.
