@@ -804,6 +804,10 @@ def collect(*, strategy: str = PIPELINE_STRATEGY_ID, trade_id: Optional[int] = N
     open_rows, open_note = _read_open_rows(store, strategy)
     if open_note:
         notes["open_rows_unavailable"] = open_note
+    if any(t.get("unverified_markers_unreadable") for t in scoped):
+        # Unverified-close markers unreadable: disclosed, never a silent count.
+        notes["exclusions_unreadable"] = ("unverified-close markers (paper_trade_exclusions) could "
+                                          "not be read; unverified closes may be included")
     day_counts = entry_day_counts(scoped, open_rows)
     reasons = exclusion_reasons(scoped)
     groups = round_trip_groups(scoped)

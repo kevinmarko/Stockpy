@@ -162,6 +162,62 @@ def test_freeze_probe_and_outcomes_counts_agree(monkeypatch, seed):
     assert (row["n_closed"] if row else 0) == freeze
 
 
+def _mark_unverified(store, trade, resolved=False):
+    """An unverified-close marker (paper_trade_exclusions), as the late-split
+    replay writes one for a close it cannot match; ``resolved`` = the operator
+    resolved it (it counts again)."""
+    with store.engine.begin() as c:
+        c.execute(text(
+            "INSERT INTO paper_trade_exclusions (trade_id, symbol, strategy_id, side, entry_ts, reason, "
+            "source, created_at, resolved_at, resolution) VALUES (:t, :sym, :sid, 'buy', NULL, "
+            ":reason, 'test', '2026-11-26 12:00:00', :res, :resn)"),
+            {"t": trade["trade_id"], "sym": trade["symbol"], "sid": trade["strategy_id"],
+             "reason": f"unverified close {trade['trade_id']}",
+             "res": "2026-11-26 13:00:00" if resolved else None, "resn": "ok" if resolved else None})
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_freeze_probe_outcomes_and_kelly_agree_with_unverified_closes(monkeypatch, seed):
+    """2026-11-26 (.claude/paper_split_fee_refund_oversell_exclusion_*): an
+    unresolved unverified-close marker excludes its round trip from the freeze
+    count, the probe gate, paper_outcomes AND Kelly alike; a resolved one
+    excludes nothing. Randomized with operator exclusions on top."""
+    import main_orchestrator as mo
+    import scripts.feature_freeze_status as ffs
+    from data.paper_account_store import PaperAccountStore
+    from sizing.kelly import _per_strategy_model_sample
+
+    monkeypatch.setattr("settings.settings.PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", True, raising=False)
+    rng = random.Random(1000 + seed)
+    store = PaperAccountStore()
+    for i in range(rng.randint(2, 6)):
+        if rng.random() < 0.5:
+            _three_slice_exit(store, f"P{i}", PIPE)
+        else:
+            _one_close(store, f"P{i}", PIPE, px=rng.choice([9.0, 11.0]))
+    _one_close(store, "SLV", SLEEVE)   # a sleeve close: never counted, marked or not
+    closed = store.get_full_closed_trades(limit=1000)
+    for t in rng.sample(closed, k=rng.randint(1, 3)):
+        _mark_unverified(store, t, resolved=rng.random() < 0.3)
+    pipe = [t for t in closed if t["strategy_id"] == PIPE]
+    for t in rng.sample(pipe, k=rng.randint(0, 1)):
+        monkeypatch.setitem(mtp.EXCLUDED_TRADES, (t["trade_id"], t["symbol"], str(t["entry_ts"])), "x")
+
+    closed = store.get_full_closed_trades(limit=1000)
+    freeze = ffs.summarize(closed, [])["closed_pipeline_trades"]
+    row = _outcomes_row(PIPE, store)
+    kelly = _per_strategy_model_sample(store._transactions_store.closed_trades_df(), PIPE)
+    assert mo._model_paper_closed_count() == freeze
+    assert (row["n_closed"] if row else 0) == freeze
+    assert len(kelly) == freeze
+    # The expected count from first principles: round trips with no excluded close.
+    excluded_ids = {t["trade_id"] for t in closed if mtp.row_exclusion_reason(t) is not None}
+    trips: dict = {}
+    for t in (t for t in closed if t["strategy_id"] == PIPE):
+        trips.setdefault((t["symbol"], t["entry_ts"]), set()).add(t["trade_id"])
+    assert freeze == sum(1 for ids in trips.values() if not ids & excluded_ids)
+
+
 def test_probe_count_subtracts_an_excluded_option_contract_once(monkeypatch):
     import main_orchestrator as mo
     from data.paper_account_store import PaperAccountStore
