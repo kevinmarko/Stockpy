@@ -167,13 +167,17 @@ _REVIEWED_RISK_CONTEXT_BUILDERS = {
         "macro-only probe of the regime checks (RiskContext(macro=...)); never submits an order",
 }
 
-_EXCLUDED_DIRS = {".venv", "legacy", "tests", "node_modules", ".git", "webapp"}
+# .claude / .gemini each nest a worktrees/ directory holding OTHER agents' full
+# checkouts (possibly on other branches): scanning them reports their copies as
+# unreviewed builders of this tree (#1490 hit it). Same list as
+# scripts/measure_settings_census.py's _SKIP_DIRS for these two.
+_EXCLUDED_DIRS = {".venv", "legacy", "tests", "node_modules", ".git", "webapp", ".claude", ".gemini"}
 
 
-def _risk_context_builders() -> set:
+def _risk_context_builders(root: Path = REPO_ROOT) -> set:
     found = set()
-    for path in REPO_ROOT.rglob("*.py"):
-        rel = path.relative_to(REPO_ROOT)
+    for path in root.rglob("*.py"):
+        rel = path.relative_to(root)
         if rel.parts[0] in _EXCLUDED_DIRS or rel.name == "Gravity AI Review Suite.py":
             continue
         try:
@@ -203,3 +207,15 @@ class TestEveryRiskContextBuilderIsReviewed:
     def test_no_stale_allowlist_entry(self):
         stale = set(_REVIEWED_RISK_CONTEXT_BUILDERS) - _risk_context_builders()
         assert not stale, f"{sorted(stale)} no longer build a RiskContext: remove or update the entry"
+
+
+def test_scanner_skips_agent_worktrees(tmp_path):
+    """A RiskContext builder inside .claude/worktrees (another agent's checkout)
+    is not part of this tree and must not be reported; one in the tree is."""
+    src = "from execution.risk_gate import RiskContext\nRiskContext()\n"
+    (tmp_path / "execution").mkdir()
+    (tmp_path / "execution" / "real_builder.py").write_text(src, encoding="utf-8")
+    for nested in (".claude/worktrees/agent-x/execution", ".gemini/worktrees/agent-y/execution"):
+        (tmp_path / nested).mkdir(parents=True)
+        (tmp_path / nested / "copy_builder.py").write_text(src, encoding="utf-8")
+    assert _risk_context_builders(tmp_path) == {"execution/real_builder.py"}
