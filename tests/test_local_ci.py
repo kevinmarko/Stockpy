@@ -629,3 +629,46 @@ class TestChangedFiles:
 
         monkeypatch.setattr(local_ci.subprocess, "run", boom)
         assert local_ci.changed_files("origin/main") is None
+
+
+class TestDotenvExportsDoNotReachSteps:
+    """bootstrap() copies .env into os.environ; local_ci.py must take it back out before any
+    step (a child process) inherits it, or the operator's .env reaches pytest as real shell env
+    (docs/known_issues/pytest_loads_live_dotenv_2026_11.md, the 2026-11-25 Mac nightly)."""
+
+    def test_keys_added_by_dotenv_are_removed_and_shell_values_restored(self):
+        shell = {"PATH": "/usr/bin", "DEFAULT_TICKERS": "SHELL"}
+        env = dict(shell)
+        env["RAG_INDEX_LOOKBACK_DAYS"] = "669"
+        env["PAPER_PIPELINE_ATR_STOP_MULTIPLE"] = "2.5"
+        env["DEFAULT_TICKERS"] = "SHELL"  # override=False: the shell value already won
+        removed = local_ci.drop_dotenv_exports(shell, env)
+        assert removed == ["PAPER_PIPELINE_ATR_STOP_MULTIPLE", "RAG_INDEX_LOOKBACK_DAYS"]
+        assert env == shell
+
+    def test_a_changed_shell_value_is_put_back(self):
+        shell = {"FOO": "shell"}
+        env = {"FOO": "dotenv"}
+        assert local_ci.drop_dotenv_exports(shell, env) == []
+        assert env == {"FOO": "shell"}
+
+    def test_entrypoint_strips_what_bootstrap_loaded_before_main_runs(self, monkeypatch):
+        import scripts._bootstrap as boot
+
+        monkeypatch.delenv("STOCKPY_TEST_DOTENV_ONLY_KEY", raising=False)
+
+        def fake_bootstrap():
+            os.environ["STOCKPY_TEST_DOTENV_ONLY_KEY"] = "from-dotenv"
+
+        seen = {}
+
+        def fake_main(lock_path=None):
+            seen["value"] = os.environ.get("STOCKPY_TEST_DOTENV_ONLY_KEY")
+            return 0
+
+        monkeypatch.setattr(boot, "bootstrap", fake_bootstrap)
+        monkeypatch.setattr(local_ci, "main", fake_main)
+        monkeypatch.setattr(local_ci, "default_lock_path", lambda: None)
+        assert local_ci._entrypoint() == 0
+        assert seen == {"value": None}
+        assert "STOCKPY_TEST_DOTENV_ONLY_KEY" not in os.environ

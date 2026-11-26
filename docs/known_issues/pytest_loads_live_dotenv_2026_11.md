@@ -76,6 +76,17 @@ checkouts that run the guard on themselves, so the walker now skips a top-level 
 nothing under this checkout's production code is excluded. Verified by running the scoped walker against
 `/Users/kevinlee/Stockpy-live` (no errors). The stale worktree itself was left alone.
 
+## 2026-11-26: `make local-ci` re-exported `.env` as shell environment
+The first nightly full run on the Mac (2026-11-25) failed about 70 default- and golden-asserting tests
+(`RAG_INDEX_LOOKBACK_DAYS=669`, `PAPER_PIPELINE_ATR_STOP_MULTIPLE=2.5`, `FMP_PAPER_STARTING_CASH`, the
+signal-weight blend, the volume-aware-fill cash checks, the rule-study promotion suite...) that pass on the same
+commit in the cloud. The shield above blanks the `.env` *file*, but `scripts/local_ci.py`'s `_entrypoint()` calls
+`scripts._bootstrap.bootstrap()`, whose `load_dotenv(.env)` copied the whole file into `os.environ`, and every
+step's pytest child inherited it as real shell environment, which outranks everything in the root conftest
+(`runtime_flags` logged "set in the real environment; the shell value wins"). `_entrypoint()` now snapshots
+`os.environ` before `bootstrap()` and `drop_dotenv_exports()` removes what `.env` added (and restores any shell
+value it changed) before a step starts (`tests/test_local_ci.py::TestDotenvExportsDoNotReachSteps`).
+
 ## Still true
 - Real shell environment variables still reach `settings` (pydantic precedence); the existing
   `_field_default` booleans/secrets reset covers the shell-export case for those types.
