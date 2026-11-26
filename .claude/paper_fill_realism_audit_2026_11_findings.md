@@ -253,7 +253,7 @@ over `data/paper_account_store.py`, the broker and the three sleeve modules find
 | P3 volume-aware impact | Done: #1461 / #1481 (square-root impact, per-day participation cap, unknown cap → mid tier) |
 | P4 extended-hours touch-size cap | Covered by decision: the touch size stays a disclosure because FMP's aftermarket sizes may be round lots; the binding extended-hours cap is ADV-based (#1461, `fmp_paper_broker.py` comment) |
 | P5 `AccountSnapshot.mark_is_estimated` | Done in this follow-up (`docs/known_issues/paper_account_snapshot_estimated_mark_2026_11.md`) |
-| SEC §31 rate constant | Still open, operator item (`cost_model.py:25` still says "as of 2024-2025"); P10's calibration report (#1459) compares the model to real fills |
+| SEC §31 rate constant | Done 2026-11-26: $20.60 per $1M (FY2026, from 2026-04-04), was $27.80 (`docs/known_issues/cost_model_sec_fee_rate_stale_2026_11.md`) |
 
 ## Operator items (out of my scope)
 
