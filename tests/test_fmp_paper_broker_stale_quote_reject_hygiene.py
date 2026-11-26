@@ -176,7 +176,7 @@ def test_stuck_exits_filters_to_held_main_pipeline_sells():
     sqr.record("SLV", "sell", quote_age_seconds=1000.0, reason="r", strategy_id="module/x", now_utc=_DAY1)
     out = sqr.stuck_exits(["crac", "NTDOY", "SLV"], now_utc=_DAY1)
     assert out == [{
-        "symbol": "CRAC", "reject_count": 2, "quote_age_seconds": 18700.0, "reason": "r2",
+        "symbol": "CRAC", "reject_count": 2, "quote_age_seconds": 18700.0, "reason": "r2", "kind": "stale_quote",
         "first_rejected_at": _DAY1.isoformat(), "last_rejected_at": _DAY1.isoformat(),
     }]
 

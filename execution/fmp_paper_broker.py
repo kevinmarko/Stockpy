@@ -727,10 +727,12 @@ class FMPPaperBroker(BrokerBase):
             quote_context=quote_context if quote_context is not None else fallback_context,
             fill_context=fill_context,
         )
-        if fallback_context is not None:
-            # #1430 telemetry: the stale exit (or entry) is no longer stuck, so
-            # drop this session's reject entry for (symbol, side) and
-            # paper_stuck_exits stops listing it. Never raises.
+        if fallback_context is not None or (
+            not partial and fill_context is not None and fill_context.get("cap_budget") == "exit"
+        ):
+            # #1430 telemetry: the stale (or participation-capped) exit is no
+            # longer stuck, so drop this session's reject entry for (symbol,
+            # side) and paper_stuck_exits stops listing it. Never raises.
             from execution import stale_quote_rejects
 
             stale_quote_rejects.clear(intent.symbol, intent.side)
@@ -764,8 +766,15 @@ class FMPPaperBroker(BrokerBase):
           ``fill_context["notes"]``, never a number.
         * Cap: regular hours ``PAPER_FILL_MAX_ADV_PARTICIPATION`` x ADV;
           extended hours ``PAPER_EXT_MAX_ADV_PARTICIPATION`` x ADV; either
-          minus the shares already filled in the symbol this ET day (every
-          strategy), so the cap is per day, not per order. The
+          minus the shares already filled in the symbol in the cap window
+          (every strategy), so the cap is per window, not per order. The
+          window is the ET day in regular hours and the session itself in
+          extended hours. An ENTRY subtracts every fill; an order that REDUCES
+          a held position has its own budget and subtracts only the window's
+          reducing fills (``paper_closed_trades``), so entries never use up an
+          exit's room. A capped or cap-rejected reducing order is recorded in
+          ``execution/stale_quote_rejects.py`` (kind ``participation_cap``) and
+          so shows in ``paper_stuck_exits``. The
           displayed touch size is reported, not enforced (its unit is
           undocumented). ADV unknown = no cap (logged). Above the cap the
           order fills up to it (partial; remainder cancelled).
@@ -828,15 +837,29 @@ class FMPPaperBroker(BrokerBase):
             pct = float(getattr(settings, "PAPER_FILL_MAX_ADV_PARTICIPATION", 0.05) or 0.0)
             basis = "adv_participation"
         used_today = None
+        reduces = False
+        window_label = None
         if pct > 0 and adv is not None:
-            # The cap is a share of the DAY's volume across the paper account
-            # (every strategy trades the same market): shares already filled
-            # in this symbol this ET day are subtracted, so a closer re-sending
-            # a capped remainder every cycle cannot add up to many times the
-            # cap. An unreadable ledger fails closed to "nothing left".
-            used_today = await asyncio.to_thread(self._filled_today, intent.symbol)
+            # The cap is a share of the window's volume across the paper
+            # account (every strategy trades the same market), so a closer
+            # re-sending a capped remainder every cycle cannot add up to many
+            # times the cap. Two budgets (review of #1461):
+            # * an ENTRY (or add) subtracts every fill in the symbol;
+            # * an order that REDUCES a held position subtracts only the
+            #   window's reducing fills, so the day's entries can never use up
+            #   the room a stop-loss / exit needs.
+            # Extended hours count only that session's fills (a regular-hours
+            # entry must not zero the post-market exit budget); regular hours
+            # count the ET day. An unreadable ledger fails closed to "nothing
+            # left"; an unknown position fails closed to the entry budget.
+            reduces = await asyncio.to_thread(self._reduces_existing_position, intent)
+            used_today, window_label = await asyncio.to_thread(
+                self._filled_in_window, intent.symbol, ext_session, reduces,
+            )
             if used_today is None:
-                notes.append("today's filled shares unreadable: treated as the whole cap used")
+                notes.append(
+                    f"{window_label or 'window'} filled shares unreadable: treated as the whole cap used"
+                )
                 limits.append((0.0, basis))
             else:
                 limits.append((max(0.0, pct * float(adv) - used_today), basis))
@@ -858,6 +881,8 @@ class FMPPaperBroker(BrokerBase):
             "cap_basis": cap_basis,
             "cap_fraction": pct if pct > 0 else None,
             "filled_today_before": used_today,
+            "cap_window": window_label,
+            "cap_budget": ("exit" if reduces else "entry") if limits else None,
             "adv_shares": adv,
             "adv_source": getattr(liq, "adv_source", None),
             "daily_vol": getattr(liq, "daily_vol", None),
@@ -881,12 +906,20 @@ class FMPPaperBroker(BrokerBase):
                 ),
             )
             res.fill_context = fill_context
+            if reduces:
+                self._record_capped_exit(intent, msg)
             return res
         if fill_qty < ordered:
             logger.info(
                 "FMPPaperBroker: %s %s capped at %s of %s shares (%s)",
                 intent.side.value, intent.symbol, fill_qty, ordered, cap_basis,
             )
+            if reduces:
+                self._record_capped_exit(
+                    intent,
+                    f"participation cap ({cap_basis}): filled {fill_qty:g} of {ordered:g}; "
+                    f"{ordered - fill_qty:g} still held",
+                )
 
         cost_kwargs: dict = {}
         if impact_on:
@@ -899,17 +932,56 @@ class FMPPaperBroker(BrokerBase):
                 })
         return fill_qty, market_cap, cost_kwargs, fill_context
 
-    def _filled_today(self, symbol: str) -> Optional[float]:
-        """Shares filled in ``symbol`` this ET day (all strategies), or None
-        when the ledger can't be read. Blocking: call via asyncio.to_thread."""
+    def _filled_in_window(self, symbol: str, ext_session, reduces: bool):
+        """``(shares, window_label)`` the participation cap subtracts: fills in
+        ``symbol`` (all strategies) inside the cap window -- the ``ext_session``
+        window in extended hours, else the ET day -- counting only
+        position-reducing fills when ``reduces``. ``shares`` is None when the
+        ledger can't be read (the caller fails closed). An unknown extended
+        session window falls back to the ET day (more fills counted, never
+        fewer). Blocking: call via asyncio.to_thread."""
+        label = "today's"
         try:
             from execution.paper_entry_rules import et_day_bounds_utc
 
-            start, end = et_day_bounds_utc(_wall_clock_utc())
-            return float(self.store.filled_qty_between(symbol, start, end))
+            now = _wall_clock_utc()
+            start, end = et_day_bounds_utc(now)
+            if ext_session:
+                try:
+                    from shared.market_hours import paper_session_window
+
+                    win = paper_session_window(now, ext_session)
+                except Exception:  # noqa: BLE001 - fall back to the ET day
+                    win = None
+                if win is not None:
+                    start, end = (
+                        (w.astimezone(timezone.utc).replace(tzinfo=None) if w.tzinfo else w)
+                        for w in win
+                    )
+                    label = f"this {ext_session}-market session's"
+            if reduces:
+                return float(self.store.reduced_qty_between(symbol, start, end)), f"{label} reducing"
+            return float(self.store.filled_qty_between(symbol, start, end)), label
         except Exception as exc:  # noqa: BLE001 - caller fails closed
-            logger.warning(f"FMPPaperBroker: today's filled shares for {symbol} unreadable: {exc}")
-            return None
+            logger.warning(f"FMPPaperBroker: {label} filled shares for {symbol} unreadable: {exc}")
+            return None, label
+
+    @staticmethod
+    def _record_capped_exit(intent: OrderIntent, reason: str) -> None:
+        """A position-reducing order the participation cap rejected or cut
+        short is a stuck (or still partly open) exit: record it in the
+        per-session reject tally (execution/stale_quote_rejects.py, kind
+        ``participation_cap``) so ``paper_stuck_exits`` lists it. Telemetry
+        only; never raises."""
+        try:
+            from execution import stale_quote_rejects
+
+            stale_quote_rejects.record(
+                intent.symbol, intent.side, quote_age_seconds=None, reason=reason,
+                strategy_id=getattr(intent, "strategy_id", None), kind="participation_cap",
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("capped exit for %s not recorded: %s", intent.symbol, exc)
 
     async def _extended_fill_price(self, intent: OrderIntent, session: str, client_order_id: str):
         """``(fill_price, quote_context)`` for a marketable extended-hours
