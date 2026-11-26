@@ -254,12 +254,23 @@ before any rule changes.
 
 ```bash
 .venv/bin/python -m validation.paper_rules_tail_attribution --source fmp --start 2005-01-01 \
-    --out-dir reports/tail_attribution
+    --end 2026-11-25 --out-dir reports/tail_attribution 2> reports/tail_attribution/fmp_run_stderr.log
 ```
 
 - **What it does:** it downloads the same bars and runs the same family builder as
-  `python -m scripts.refresh_validations --strategies paper_rules_family`. Expect about the
-  family's runtime, roughly 15 minutes on the Mac.
+  `python -m scripts.refresh_validations --strategies paper_rules_family`, minus the FRED-lag
+  sensitivity (`lag_sensitivity=False`): that check is two more full HMM ensemble walk-forwards
+  whose result this tool never reads. The variants, regimes and returns are identical either way
+  (`tests/test_refresh_validations.py::TestPaperRulesFamilyLagSensitivitySkip`).
+- **How long:** the regime model is a 6-fit ensemble (`HMM_ENSEMBLE_SEEDS` × `HMM_ENSEMBLE_WINDOW_DAYS`,
+  3 × 2 since 2026-11-23), and each fit is a weekly-refit walk-forward over 2005 → today, about
+  8 minutes on the Mac. So the first run takes roughly 50 minutes; the log prints one
+  `pit_hmm_regime: ensemble member i/6 ...: start.` / `... done in N min.` line per fit. The first
+  attempt (2026-11-25) was stopped after member 1 of 6 because nothing showed progress; before this
+  fix it would also have run the 12 lag-sensitivity fits (about 2½ hours in total).
+- **Pin `--end`.** Each finished fit is cached under `LOCAL_DATA_ROOT/cache/pit_hmm/`, keyed on the
+  data itself, so a rerun on the same span reuses the finished fits and takes minutes. Without
+  `--end` the span ends "today" and moves every day, so the cache never matches.
 - **What it writes:** `reports/tail_attribution/fmp_V3X_tail_attribution.{json,md}`. The JSON
   records the PIT HMM configuration and the replay span, so the run can be matched to a fix-log
   entry.

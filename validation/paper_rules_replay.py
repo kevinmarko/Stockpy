@@ -693,6 +693,10 @@ def simulate_paper_rules(
                                "missed_open_sell", "skipped_cooldown", "blocked_regime_days",
                                "blocked_kill_days", "blocked_heat_days", "blocked_daily_loss_days",
                                "stop_skipped_price_ratio", "stop_skipped_no_atr",
+                               # Disclosure (backlog F3, after #1439): the subset of the guard's
+                               # skips where the low side blocked a stop the multiple would have
+                               # fired. The position is still held; nothing else changes.
+                               "stop_guard_blocked_days", "stop_guard_blocked_positions",
                                "skipped_runup", "skipped_runup_unavailable",
                                "held_score_missing_position_days", "held_at_end_score_missing")}
     trades: List[Dict[str, Any]] = []
@@ -733,7 +737,10 @@ def simulate_paper_rules(
                                "exit_date": d, "exit_price": o, "reason": reason, "shares": sh,
                                "pnl": sh * (o - p["entry_price"]) - fee - p["entry_fee"],
                                # Disclosure (tail attribution); pnl already nets both.
-                               "entry_fee": p["entry_fee"], "exit_fee": fee})
+                               "entry_fee": p["entry_fee"], "exit_fee": fee,
+                               # Disclosure: days the 50% guard blocked a stop that would have fired.
+                               "guard_blocked_days": p.get("guard_blocked_days", 0),
+                               "guard_min_price_ratio": p.get("guard_min_price_ratio")})
                 if reason == "stop_atr" and spec.cooldown_days > 0:
                     cooldown_until[j] = d + pd.Timedelta(days=int(spec.cooldown_days))
                 del pending_sells[j]
@@ -799,7 +806,9 @@ def simulate_paper_rules(
             open_at_end = [
                 {"symbol": tickers[j], "entry_date": p["entry_date"], "entry_price": p["entry_price"],
                  "entry_atr": p["entry_atr"], "entry_fee": p["entry_fee"], "shares": p["shares"],
-                 "last_close": last_close.get(j, p["entry_price"]), "last_date": d}
+                 "last_close": last_close.get(j, p["entry_price"]), "last_date": d,
+                 "guard_blocked_days": p.get("guard_blocked_days", 0),
+                 "guard_min_price_ratio": p.get("guard_min_price_ratio")}
                 for j, p in pos.items()
             ]
             break
@@ -822,6 +831,16 @@ def simulate_paper_rules(
                 ratio = c / p["entry_price"]
                 if ratio < STOP_MIN_PRICE_RATIO or ratio > STOP_MAX_PRICE_RATIO:
                     counters["stop_skipped_price_ratio"] += 1
+                    if ratio < STOP_MIN_PRICE_RATIO:
+                        g_atr = p["entry_atr"] if _fin(p["entry_atr"]) and p["entry_atr"] > 0 else A[i, j]
+                        if (_fin(g_atr) and g_atr > 0
+                                and c <= p["entry_price"] - spec.atr_stop_multiple * g_atr):
+                            counters["stop_guard_blocked_days"] += 1
+                            if not p.get("guard_blocked_days"):
+                                counters["stop_guard_blocked_positions"] += 1
+                            p["guard_blocked_days"] = p.get("guard_blocked_days", 0) + 1
+                            prev = p.get("guard_min_price_ratio")
+                            p["guard_min_price_ratio"] = ratio if prev is None else min(prev, ratio)
                     continue
                 atr = p["entry_atr"] if _fin(p["entry_atr"]) and p["entry_atr"] > 0 else A[i, j]
                 if not (_fin(atr) and atr > 0):

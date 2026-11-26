@@ -1267,7 +1267,10 @@ class PaperAccountStore:
                 price = prices.get(p.symbol.upper(), p.avg_entry_price)
                 equity += (float(p.qty) * float(price))
 
-        return AccountSnapshot(equity=equity, cash=cash, buying_power=self._buying_power(cash, positions))
+        return AccountSnapshot(
+            equity=equity, cash=cash, buying_power=self._buying_power(cash, positions),
+            mark_is_estimated=bool(self.last_unpriced_symbols),
+        )
 
     @staticmethod
     def _buying_power(cash: float, positions: List[Any]) -> float:
@@ -1734,6 +1737,7 @@ class PaperAccountStore:
         equity = cash + accrued + sum(float(ps.market_value) for ps in snapshots)
         return AccountSnapshot(
             equity=equity, cash=cash, buying_power=self._buying_power(cash, positions),
+            mark_is_estimated=any(ps.mark_is_estimated for ps in snapshots),
         ), snapshots
 
     def reset_account(self, starting_cash: Optional[float] = None) -> None:
