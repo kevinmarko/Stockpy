@@ -8000,7 +8000,37 @@ export const MOCK_READINESS: ReadinessResponse = {
       },
       closed_vs_open: { closed_pipeline_trades: 7, open_pipeline_positions: 3 },
       mark_source: "stored_close",
+      // 7 trades over 6 entry sessions: almost independent, so effective N is just under n.
+      independence: {
+        n_trades: 7,
+        n_clusters: 6,
+        design_effect: 1.15,
+        effective_n: 6.1,
+        effective_n_ci: { low: 4.2, high: 7.0 },
+        effective_n_caveat:
+          "Effective N is a design-effect estimate from one-way ANOVA ICC on entry sessions; with few clusters it is noisy.",
+        reasons: {},
+        notes: [],
+        cluster_unit: "entry session (US/Eastern date of entry_ts)",
+      },
     },
+    // How fast the Kelly sample fills: a real projection (>= 2 weeks of pace).
+    kelly_pace: {
+      status: "projected",
+      reason: "70 more trades at 1.75/week (straight line from the last 4.0 weeks)",
+      kelly_min_trades: 100,
+      kelly_sample_start_date: "2026-10-12",
+      n_sample: 30,
+      trades_needed: 70,
+      window_weeks: 4,
+      observed_weeks: 4,
+      n_closed_in_window: 7,
+      n_exit_unknown: 0,
+      trades_per_week: 1.75,
+      projected_date: "2027-01-06",
+    },
+    // One open position's entry cost was never recorded (its realized P&L will be gross).
+    entry_costs_unrecorded_open: 1,
   },
   track_record: {
     available: false,
@@ -14121,6 +14151,358 @@ export const mockApi = {
     proposal.approved_at = new Date().toISOString();
     proposal.approved_by = "operator";
     return delay({ ...proposal });
+  },
+
+  // ── FE-1: Today cycle story ──────────────────────────────────────────────
+  // (fixtures: the FE-1 block right after this object)
+  async getLastCycle(): Promise<LastCycle> {
+    return delay(mockLastCycle);
+  },
+  async getCorporateActions(_limit = 100): Promise<CorporateActionsResponse> {
+    return delay(mockCorporateActions);
+  },
+  async getTodayChanges(since?: string, limit = 50): Promise<TodayChanges> {
+    return delay(fe1FilterChanges(since, limit));
+  },
+};
+
+// ── FE-1: Today cycle story ──────────────────────────────────────────────────
+// Fixtures for GET /pipeline/last-cycle (C-1), /pilots/paper-broker/corporate-actions (C-2) and
+// /today/changes (C-3). Honest by construction: every honesty branch of the contracts has a row or
+// a variant (failed / timed_out / not_reached steps, an unavailable cycle, a standing ts:null
+// attention row, a failed feed source, a missing table vs an empty one, a readiness whose
+// `quality` errored, an independence block with a null effective_n and its reason).
+import type {
+  CorporateActionsResponse,
+  FreezeQuality,
+  FreezeStatusAvailable,
+  CycleStepRecord,
+  LastCycle,
+  LastCycleAvailable,
+  TodayChanges,
+} from "./types";
+
+const fe1Ago = (seconds: number) => new Date(Date.now() - seconds * 1000).toISOString();
+
+const FE1_STEP_DEFS: Array<[string, string]> = [
+  ["data", "AsyncDataFetchStep"],
+  ["paper_corporate_actions", "PaperCorporateActionsStep"],
+  ["pipeline", "RunPipelineStep"],
+  ["advisory", "AdvisoryOverlayStep"],
+  ["agentic_queue", "AgenticQueueStep"],
+  ["execution", "BrokerExecutionStep"],
+  ["rule_shadow", "RuleShadowStep"],
+  ["forward_test", "StrategyForwardTestStep"],
+  ["module_sleeve", "ModuleSleeveStep"],
+  ["rule_arm_sleeve", "RuleArmSleeveStep"],
+  ["state_snapshot", "StateSnapshotStep"],
+];
+
+function fe1Steps(
+  statuses: Array<[CycleStepRecord["status"], number | null, string | null]>
+): CycleStepRecord[] {
+  return FE1_STEP_DEFS.map(([name, step_class], index) => {
+    const [status, duration_seconds, error] = statuses[index] ?? ["not_reached", null, null];
+    return { index, name, step_class, status, duration_seconds, error };
+  });
+}
+
+const FE1_EXTRAS: LastCycleAvailable["extras"] = {
+  paper_corporate_actions: { applied: 2, skipped: 1, session: "2026-11-26" },
+  paper_stuck_exits: [{ symbol: "XYZ", strategy_id: "main_pipeline", last_rejected_at: fe1Ago(3600) }],
+  paper_partial_exits: [],
+  // Honest "unknown": the file is absent, so no count (never entry_count 0).
+  dead_letter_count: null,
+  dead_letter_reason: "dead_letter.json not found",
+  snapshot_timestamp: fe1Ago(6 * 3600),
+  snapshot_reason: null,
+};
+
+/** The cycle's pipeline hit the step timeout: later steps never ran. */
+export const MOCK_LAST_CYCLE_TIMED_OUT: LastCycleAvailable = {
+  available: true,
+  reason: null,
+  cycle_started_at: fe1Ago(2400),
+  cycle_finished_at: fe1Ago(1500),
+  outcome: "timed_out",
+  data_is_synthetic: false,
+  total_seconds: 900,
+  steps: fe1Steps([
+    ["ran", 108.2, null],
+    ["ran", 3.1, null],
+    ["ran", 140.4, null],
+    ["ran", 22.0, null],
+    ["skipped", null, null],
+    ["timed_out", 600.0, "TimeoutError: step exceeded PIPELINE_STEP_TIMEOUT_SECONDS"],
+  ]),
+  extras: FE1_EXTRAS,
+};
+
+export const MOCK_LAST_CYCLE_FAILED: LastCycleAvailable = {
+  ...MOCK_LAST_CYCLE_TIMED_OUT,
+  outcome: "failed",
+  total_seconds: 300.4,
+  steps: fe1Steps([
+    ["ran", 108.2, null],
+    ["ran", 3.1, null],
+    ["failed", null, "RuntimeError: forecasting engine returned no frame"],
+  ]),
+};
+
+export const MOCK_LAST_CYCLE_OK: LastCycleAvailable = {
+  ...MOCK_LAST_CYCLE_TIMED_OUT,
+  cycle_started_at: fe1Ago(900),
+  cycle_finished_at: fe1Ago(648),
+  outcome: "succeeded",
+  total_seconds: 252.1,
+  steps: fe1Steps([
+    ["ran", 108.2, null],
+    ["ran", 3.1, null],
+    ["ran", 140.4, null],
+    ["ran", 22.0, null],
+    ["ran", 0.4, null],
+    ["ran", 9.8, null],
+    ["ran", 1.2, null],
+    ["ran", 2.2, null],
+    ["ran", 1.9, null],
+    ["ran", 0.6, null],
+    ["ran", 0.8, null],
+  ]),
+};
+
+export const MOCK_LAST_CYCLE_UNAVAILABLE: LastCycle = {
+  available: false,
+  reason: "No per-step record yet: it is written from the next full cycle on.",
+};
+
+let mockLastCycle: LastCycle = MOCK_LAST_CYCLE_TIMED_OUT;
+/** Tests / mock-mode operators: pick which cycle `getLastCycle` returns. */
+export function __setMockLastCycle(c: LastCycle) {
+  mockLastCycle = c;
+}
+
+export const MOCK_CORPORATE_ACTIONS: CorporateActionsResponse = {
+  available: true,
+  reason: null,
+  actions: [
+    {
+      symbol: "AAPL",
+      ex_date: "2026-11-10",
+      action_type: "dividend",
+      ratio: null,
+      numerator: null,
+      denominator: null,
+      amount_per_share: 0.26,
+      pay_date: null,
+      pay_date_source: null,
+      source: "fmp",
+      applied_at: fe1Ago(2 * 86400).slice(0, 19), // naive UTC, as the store writes it
+      positions_applied: 2,
+      positions_skipped: 0,
+      shadow_legs_adjusted: 0,
+      detail_json: null,
+      effects: [
+        { strategy_id: "main_pipeline", status: "accrued", reason: null, qty_before: 10, qty_after: 10, amount: 2.6 },
+        { strategy_id: "module/momentum", status: "accrued", reason: null, qty_before: 4, qty_after: 4, amount: 1.04 },
+      ],
+    },
+    {
+      symbol: "NVDA",
+      ex_date: "2026-11-12",
+      action_type: "split",
+      ratio: 2,
+      numerator: 2,
+      denominator: 1,
+      amount_per_share: null,
+      pay_date: null,
+      pay_date_source: null,
+      source: "fmp",
+      applied_at: fe1Ago(86400).slice(0, 19),
+      positions_applied: 1,
+      positions_skipped: 1,
+      shadow_legs_adjusted: 1,
+      detail_json: { note: "mock" },
+      effects: [
+        { strategy_id: "main_pipeline", status: "applied", reason: null, qty_before: 3, qty_after: 6, avg_before: 141.2, avg_after: 70.6, amount: null },
+        { strategy_id: "rulearm/S3/cap2", status: "skipped", reason: "position closed before ex-date", qty_before: null, qty_after: null, amount: null },
+      ],
+    },
+    {
+      // Honesty: nothing the store could say about the amount or the apply time.
+      symbol: "MSFT",
+      ex_date: "2026-11-19",
+      action_type: "dividend",
+      ratio: null,
+      numerator: null,
+      denominator: null,
+      amount_per_share: null,
+      pay_date: null,
+      applied_at: null,
+      positions_applied: null,
+      positions_skipped: null,
+      effects: [],
+    },
+  ],
+  attention: [
+    {
+      symbol: "XYZ",
+      ex_date: "2026-11-24",
+      action_type: "split",
+      strategy_id: "main_pipeline",
+      status: "skipped",
+      reason: "split_type_blank",
+    },
+  ],
+};
+
+/** The table has never been created: a different message from "no actions yet". */
+export const MOCK_CORPORATE_ACTIONS_MISSING_TABLE: CorporateActionsResponse = {
+  available: false,
+  reason: "No corporate actions recorded yet (table not created).",
+  actions: [],
+  attention: [],
+};
+
+/** The table exists and is empty: a real, honest zero. */
+export const MOCK_CORPORATE_ACTIONS_EMPTY: CorporateActionsResponse = {
+  available: true,
+  reason: null,
+  actions: [],
+  attention: [],
+};
+
+let mockCorporateActions: CorporateActionsResponse = MOCK_CORPORATE_ACTIONS;
+export function __setMockCorporateActions(c: CorporateActionsResponse) {
+  mockCorporateActions = c;
+}
+
+function fe1TodayChanges(): TodayChanges {
+  return {
+    generated_at: new Date().toISOString(),
+    since: fe1Ago(86400),
+    needs_attention_count: 2,
+    notes: ["since was older than the 7-day limit and was clamped"],
+    events: [
+      {
+        ts: fe1Ago(3600),
+        kind: "stuck_exit",
+        severity: "attention",
+        standing: false,
+        title: "XYZ exit keeps being rejected",
+        detail: "last rejected 1h ago — the position is still open",
+        symbol: "XYZ",
+        strategy_id: "main_pipeline",
+        link: "/paper-broker",
+      },
+      {
+        ts: fe1Ago(2 * 3600),
+        kind: "corporate_action",
+        severity: "info",
+        standing: false,
+        title: "NVDA 2-for-1 split applied",
+        detail: "1 position adjusted, 1 skipped",
+        symbol: "NVDA",
+        strategy_id: null,
+        link: "/paper-broker?view=corporate-actions",
+      },
+      {
+        ts: fe1Ago(5 * 3600),
+        kind: "partial_fill",
+        severity: "info",
+        standing: false,
+        title: "MSFT buy filled partially",
+        detail: "module/momentum sleeve: 1 of 2 shares",
+        symbol: "MSFT",
+        strategy_id: "module/momentum",
+        link: null,
+      },
+      {
+        ts: fe1Ago(20 * 3600),
+        kind: "agentic_cycle",
+        severity: "info",
+        standing: false,
+        title: "Agentic cycle completed",
+        detail: null,
+        symbol: null,
+        strategy_id: null,
+        link: "/agentic",
+      },
+      {
+        // Standing: an attention row with no timestamp is current state, never "new".
+        ts: null,
+        kind: "corporate_action_attention",
+        severity: "attention",
+        standing: true,
+        title: "XYZ split flagged for review",
+        detail: "split_type_blank — left unapplied",
+        symbol: "XYZ",
+        strategy_id: "main_pipeline",
+        link: "/paper-broker?view=corporate-actions",
+      },
+    ],
+    sources: {
+      corporate_actions: { ok: true, reason: null, count: 2 },
+      partial_fills: { ok: true, reason: null, count: 1 },
+      stuck_exits: { ok: true, reason: null, count: 1 },
+      // A failed source is reported, and does not blank the others.
+      rule_adoptions: { ok: false, reason: "OperationalError: database is locked", count: null },
+      agentic: { ok: true, reason: "no agentic review recorded", count: 1 },
+    },
+  };
+}
+
+function fe1FilterChanges(since: string | undefined, limit: number): TodayChanges {
+  const base = fe1TodayChanges();
+  const sinceMs = since ? new Date(since).getTime() : Date.now() - 86400_000;
+  const events = base.events
+    .filter((e) => e.ts == null || (Number.isFinite(sinceMs) ? new Date(e.ts).getTime() >= sinceMs : true))
+    .slice(0, Math.max(1, limit));
+  return { ...base, since: since ?? base.since, events };
+}
+
+// Readiness honesty variants for the expanded track-record card (the default MOCK_READINESS
+// carries kelly_pace, entry_costs_unrecorded_open and a measured independence block).
+const FE1_FREEZE = MOCK_READINESS.freeze as FreezeStatusAvailable;
+const FE1_QUALITY = FE1_FREEZE.quality as FreezeQuality;
+
+/** The whole quality report failed: nothing under it may render as a number. */
+export const MOCK_READINESS_QUALITY_ERROR: ReadinessResponse = {
+  ...MOCK_READINESS,
+  freeze: {
+    ...FE1_FREEZE,
+    quality: { error: "RuntimeError: sector lookup failed" },
+    kelly_pace: {
+      status: "unavailable",
+      reason: "pace is 0: no qualifying trade closed in the last 4.0 weeks",
+      kelly_min_trades: 100,
+      kelly_sample_start_date: "2026-10-12",
+      n_sample: 30,
+      trades_needed: 70,
+      trades_per_week: 0,
+      projected_date: null,
+    },
+    entry_costs_unrecorded_open: null,
+  },
+};
+
+/** Too few independent sessions: effective N is null with the library's reason. */
+export const MOCK_READINESS_INDEPENDENCE_UNAVAILABLE: ReadinessResponse = {
+  ...MOCK_READINESS,
+  freeze: {
+    ...FE1_FREEZE,
+    quality: {
+      ...FE1_QUALITY,
+      independence: {
+        n_trades: 3,
+        n_clusters: 1,
+        design_effect: null,
+        effective_n: null,
+        effective_n_ci: null,
+        effective_n_caveat: "Effective N is a design-effect estimate; it needs at least two entry sessions.",
+        reasons: { effective_n: "only 1 entry session: the design effect cannot be estimated" },
+        notes: [],
+      },
+    },
   },
 };
 

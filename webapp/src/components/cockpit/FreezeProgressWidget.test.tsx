@@ -4,7 +4,12 @@ import { describe, expect, it } from "vitest";
 import { FreezeProgressWidget } from "./FreezeProgressWidget";
 import type { CockpitData } from "../../hooks/useCockpitData";
 import type { FreezeStatusAvailable, ReadinessResponse } from "../../api/types";
-import { MOCK_READINESS, MOCK_READINESS_UNAVAILABLE } from "../../api/mock";
+import {
+  MOCK_READINESS,
+  MOCK_READINESS_INDEPENDENCE_UNAVAILABLE,
+  MOCK_READINESS_QUALITY_ERROR,
+  MOCK_READINESS_UNAVAILABLE,
+} from "../../api/mock";
 import { failed, makeCockpitData, ok, quietApprovals } from "./cockpitTestFixtures";
 
 function renderWith(data: CockpitData) {
@@ -19,8 +24,11 @@ describe("FreezeProgressWidget", () => {
   it("in progress (MOCK_READINESS): N / target, low-sample labels, excluded trade with its reason, unmarked note, burn-in days", () => {
     renderWith(makeCockpitData());
     expect(screen.getByTestId("freeze-count")).toHaveTextContent("7 / 50");
-    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuemax", "50");
-    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "7");
+    // Native <progress> with a <label for>, not a div with ARIA attributes.
+    const bar = screen.getByLabelText("Closed pipeline trades toward the target");
+    expect(bar.tagName).toBe("PROGRESS");
+    expect(bar).toHaveAttribute("max", "50");
+    expect(bar).toHaveAttribute("value", "7");
     expect(screen.getByTestId("freeze-verdict")).toHaveTextContent("43 more to the target of 50");
     expect(screen.queryByText(/frozen|feature freeze/i)).not.toBeInTheDocument();
     expect(screen.getByText("Win rate · low sample (n=7)")).toBeInTheDocument();
@@ -46,6 +54,7 @@ describe("FreezeProgressWidget", () => {
     expect(screen.queryByTestId("freeze-count")).not.toBeInTheDocument();
     expect(screen.queryByText(/0 \/ 50/)).not.toBeInTheDocument();
     expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("freeze-details")).not.toBeInTheDocument();
     expect(screen.getByTestId("freeze-track-record")).toHaveTextContent("unavailable —");
   });
 
@@ -124,5 +133,46 @@ describe("FreezeProgressWidget", () => {
     renderWith(makeCockpitData({ readiness: ok(r) }));
     expect(screen.getByText("Win rate · low sample (n=3)")).toBeInTheDocument();
     expect(screen.getByText("Realized P&L · low sample (n=3)")).toBeInTheDocument();
+  });
+
+  it("expanded detail (MOCK_READINESS): independence, holding buckets, close reasons, top sector, Kelly pace, entry costs", () => {
+    renderWith(makeCockpitData());
+    expect(screen.getByTestId("freeze-independence")).toHaveTextContent("effective N 6.1 of n=7 (6 entry sessions, 95% CI 4.2–7.0)");
+    expect(screen.getByTestId("freeze-holding")).toHaveTextContent("<1d: 1 · 1-3d: 2 · 3-7d: 3 · >=7d: 1");
+    expect(screen.getByTestId("freeze-close-reasons")).toHaveTextContent("RISK REDUCE 4 · SELL 3");
+    expect(screen.getByTestId("freeze-top-sector")).toHaveTextContent("Technology 100% of open cost basis");
+    expect(screen.getByTestId("freeze-kelly-pace")).toHaveTextContent("projected 2027-01-06, 1.75/week");
+    expect(screen.getByTestId("freeze-entry-costs")).toHaveTextContent("1 open position: realized P&L will be gross");
+    expect(screen.getByLabelText("Kelly sample trades")).toHaveAttribute("value", "30");
+  });
+
+  it("independence with a null effective N shows '—' and the reason, never a number", () => {
+    renderWith(makeCockpitData({ readiness: ok(MOCK_READINESS_INDEPENDENCE_UNAVAILABLE) }));
+    const t = screen.getByTestId("freeze-independence");
+    expect(t).toHaveTextContent("— effective N unknown for 3 trades");
+    expect(t).toHaveTextContent("only 1 entry session");
+    expect(t).not.toHaveTextContent(/effective N \d/);
+  });
+
+  it("quality {error}: every quality-derived row is '—' with the error; kelly pace falls back to its reason; null entry costs is '—'", () => {
+    renderWith(makeCockpitData({ readiness: ok(MOCK_READINESS_QUALITY_ERROR) }));
+    expect(screen.getByTestId("freeze-independence")).toHaveTextContent("— (quality report unavailable)");
+    expect(screen.getByTestId("freeze-holding")).toHaveTextContent("— unavailable: RuntimeError: sector lookup failed");
+    expect(screen.getByTestId("freeze-close-reasons")).toHaveTextContent("— unavailable:");
+    expect(screen.getByTestId("freeze-top-sector")).toHaveTextContent("— unavailable:");
+    expect(screen.getByTestId("freeze-kelly-pace")).toHaveTextContent("— pace is 0");
+    expect(screen.getByTestId("freeze-kelly-pace")).not.toHaveTextContent("projected");
+    expect(screen.getByTestId("freeze-entry-costs")).toHaveTextContent("— (not reported)");
+  });
+
+  it("an unknown Kelly sample draws no bar", () => {
+    const freeze = MOCK_READINESS.freeze as FreezeStatusAvailable;
+    const r: ReadinessResponse = {
+      ...MOCK_READINESS,
+      freeze: { ...freeze, kelly_pace: { status: "unavailable", reason: "read failed", kelly_min_trades: null, n_sample: null, trades_needed: null, trades_per_week: null, projected_date: null } },
+    };
+    renderWith(makeCockpitData({ readiness: ok(r) }));
+    expect(screen.queryByLabelText("Kelly sample trades")).not.toBeInTheDocument();
+    expect(screen.getByTestId("freeze-kelly-progress-text")).toHaveTextContent("—");
   });
 });

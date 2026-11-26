@@ -1,0 +1,114 @@
+import { render, screen, within } from "@testing-library/react";
+import { MemoryRouter } from "react-router";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { CycleStepsWidget } from "./CycleStepsWidget";
+import { api } from "../../api/client";
+import {
+  MOCK_LAST_CYCLE_FAILED,
+  MOCK_LAST_CYCLE_OK,
+  MOCK_LAST_CYCLE_TIMED_OUT,
+  MOCK_LAST_CYCLE_UNAVAILABLE,
+} from "../../api/mock";
+import type { LastCycle } from "../../api/types";
+
+function renderWidget(c: LastCycle) {
+  vi.spyOn(api, "getLastCycle").mockResolvedValue(c);
+  return render(
+    <MemoryRouter>
+      <CycleStepsWidget />
+    </MemoryRouter>
+  );
+}
+
+describe("CycleStepsWidget", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("timed-out cycle: glyph + words per status, 'may still be running', not_reached and skipped have no duration", async () => {
+    renderWidget(MOCK_LAST_CYCLE_TIMED_OUT);
+    expect(await screen.findByTestId("cycle-steps-widget")).toBeInTheDocument();
+    expect(screen.getByTestId("cycle-step-0-status")).toHaveTextContent("● ran");
+    expect(screen.getByTestId("cycle-step-4-status")).toHaveTextContent("– skipped");
+    expect(screen.getByTestId("cycle-step-5-status")).toHaveTextContent("▲ timed out (may still be running)");
+    expect(screen.getByTestId("cycle-step-6-status")).toHaveTextContent("○ not reached");
+    // Durations: measured -> seconds; skipped / not reached -> "—", never 0.
+    expect(within(screen.getByTestId("cycle-step-0")).getByText("108.2 s")).toBeInTheDocument();
+    expect(within(screen.getByTestId("cycle-step-4")).getByText("—")).toBeInTheDocument();
+    expect(within(screen.getByTestId("cycle-step-6")).getByText("—")).toBeInTheDocument();
+    expect(screen.getByTestId("cycle-summary")).toHaveTextContent("stopped by a step timeout");
+    expect(screen.queryByText(/healthy/i)).not.toBeInTheDocument();
+  });
+
+  it("failed step shows its error text", async () => {
+    renderWidget(MOCK_LAST_CYCLE_FAILED);
+    expect(await screen.findByTestId("cycle-step-2-status")).toHaveTextContent("▲ failed");
+    // Raised before its own record: no duration, shown as "—", never 0 s.
+    expect(within(screen.getByTestId("cycle-step-2")).getByText("—")).toBeInTheDocument();
+    expect(screen.getByTestId("cycle-step-2-error")).toHaveTextContent("RuntimeError: forecasting engine returned no frame");
+    expect(screen.getByTestId("cycle-step-3-status")).toHaveTextContent("○ not reached");
+  });
+
+  it("rows are keyed by index: two steps with the same name both render", async () => {
+    const dup: LastCycle = {
+      ...MOCK_LAST_CYCLE_OK,
+      steps: MOCK_LAST_CYCLE_OK.steps.map((s) => (s.index === 8 ? { ...s, name: "execution" } : s)),
+    };
+    renderWidget(dup);
+    await screen.findByTestId("cycle-steps-widget");
+    expect(screen.getByTestId("cycle-step-5")).toHaveTextContent("execution");
+    expect(screen.getByTestId("cycle-step-8")).toHaveTextContent("execution");
+  });
+
+  it("extras are labelled 'as of the last snapshot'; a missing dead-letter file is '—' with its reason, not 0", async () => {
+    renderWidget(MOCK_LAST_CYCLE_TIMED_OUT);
+    const extras = await screen.findByTestId("cycle-extras");
+    expect(extras).toHaveTextContent("As of the last snapshot");
+    expect(screen.getByTestId("cycle-extra-stuck")).toHaveTextContent("Stuck exits: 1");
+    expect(screen.getByTestId("cycle-extra-partial")).toHaveTextContent("Partial exits: 0");
+    expect(screen.getByTestId("cycle-extra-deadletter")).toHaveTextContent("— (dead_letter.json not found)");
+    expect(screen.getByTestId("cycle-extra-deadletter")).not.toHaveTextContent("Dead-lettered symbols: 0");
+  });
+
+  it("snapshot_reason is shown as the extras' reason", async () => {
+    renderWidget({
+      ...MOCK_LAST_CYCLE_OK,
+      extras: { ...MOCK_LAST_CYCLE_OK.extras, snapshot_reason: "state_snapshot.json not found" },
+    });
+    expect(await screen.findByTestId("cycle-extras-reason")).toHaveTextContent("state_snapshot.json not found");
+  });
+
+  it("null extras render '—'", async () => {
+    renderWidget({
+      ...MOCK_LAST_CYCLE_OK,
+      extras: {
+        paper_corporate_actions: null,
+        paper_stuck_exits: null,
+        paper_partial_exits: null,
+        dead_letter_count: null,
+        dead_letter_reason: null,
+        snapshot_timestamp: null,
+      },
+    });
+    expect(await screen.findByTestId("cycle-extra-stuck")).toHaveTextContent("Stuck exits: —");
+    expect(screen.getByTestId("cycle-extra-ca")).toHaveTextContent("Corporate actions: —");
+    expect(screen.getByTestId("cycle-extras")).toHaveTextContent("no snapshot time");
+  });
+
+  it("available:false shows the backend's reason", async () => {
+    renderWidget(MOCK_LAST_CYCLE_UNAVAILABLE);
+    expect(await screen.findByTestId("cycle-unavailable")).toHaveTextContent(
+      "No per-step record yet: it is written from the next full cycle on."
+    );
+    expect(screen.queryByTestId("cycle-steps-widget")).not.toBeInTheDocument();
+  });
+
+  it("a failed read is an error state, not an empty strip", async () => {
+    vi.spyOn(api, "getLastCycle").mockRejectedValue(new Error("HTTP 502"));
+    render(
+      <MemoryRouter>
+        <CycleStepsWidget />
+      </MemoryRouter>
+    );
+    expect(await screen.findByText(/HTTP 502/)).toBeInTheDocument();
+    expect(screen.queryByTestId("cycle-steps-widget")).not.toBeInTheDocument();
+  });
+});

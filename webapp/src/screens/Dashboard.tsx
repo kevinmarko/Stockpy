@@ -4,7 +4,7 @@ import { api } from "../api/client";
 import type { Portfolio, PerfRange, CurvePoint } from "../api/types";
 import { useApi } from "../hooks/useApi";
 import { useAutoPoll } from "../hooks/useAutoPoll";
-import { CockpitDataProvider } from "../hooks/useCockpitData";
+import { CockpitDataProvider, isSourceLive, useCockpitContext } from "../hooks/useCockpitData";
 import { ErrorState, Loading, Notice, Tile } from "../components/ui";
 import { TabGuide } from "../components/TabGuide";
 import { ActivityFeed } from "../components/ActivityFeed";
@@ -14,8 +14,10 @@ import { SystemHealthWidget } from "../components/cockpit/SystemHealthWidget";
 import { NeedsAttentionWidget } from "../components/cockpit/NeedsAttentionWidget";
 import { TodayDecisionsWidget } from "../components/cockpit/TodayDecisionsWidget";
 import { FreezeProgressWidget } from "../components/cockpit/FreezeProgressWidget";
+import { CycleStepsWidget } from "../components/cockpit/CycleStepsWidget";
+import { ChangeFeedWidget } from "../components/cockpit/ChangeFeedWidget";
 import { theme } from "../theme";
-import { fmtUsd, fmtSignedUsd } from "../format";
+import { fmtUsd, fmtSignedUsd, timeAgo } from "../format";
 import { lazyNamed } from "../lazyScreen";
 
 // The two charts are the only things on the first route that need recharts
@@ -66,6 +68,20 @@ function CockpitCard({
       </div>
       <div style={{ flex: 1, minWidth: 0 }}>{children}</div>
     </section>
+  );
+}
+
+/** Header line: when the last cycle finished and the execution mode, both from the cockpit's
+ * own `/automation/status` read. Unknown is "—" with no guess. */
+function CycleHeader() {
+  const ctx = useCockpitContext();
+  const a = ctx && isSourceLive(ctx.automation) ? ctx.automation.data : null;
+  const finished = a?.last_run?.finished_at ?? null;
+  const mode = a == null ? null : a.advisory_only ? "advisory only" : a.paper_trading ? "paper" : "live";
+  return (
+    <div style={{ color: theme.textSecondary, fontSize: "var(--t-caption)", marginBottom: "var(--s-3)" }} data-testid="today-header">
+      Last cycle: {finished ? timeAgo(finished) : "—"} · Mode: {mode ?? "—"}
+    </div>
   );
 }
 
@@ -135,6 +151,21 @@ function DashboardBody() {
 
       <TabGuide tabKey="dashboard" />
 
+      <CycleHeader />
+
+      <CockpitCard title="Last cycle, step by step" testId="widget-cycle-steps" className="cockpit-wide">
+        <CycleStepsWidget />
+      </CockpitCard>
+
+      <div className="today-story-row" style={{ margin: "var(--s-4) 0" }} data-testid="today-story-row">
+        <CockpitCard title="Since you last looked" testId="widget-change-feed">
+          <ChangeFeedWidget />
+        </CockpitCard>
+        <CockpitCard title="Paper track record" testId="widget-freeze-progress">
+          <FreezeProgressWidget />
+        </CockpitCard>
+      </div>
+
       <div className="cockpit-grid" style={{ marginBottom: "var(--s-4)" }} data-testid="cockpit-grid">
         <CockpitCard title="Needs attention" testId="widget-needs-attention">
           <NeedsAttentionWidget />
@@ -144,9 +175,6 @@ function DashboardBody() {
         </CockpitCard>
         <CockpitCard title="Today's decisions" testId="widget-today-decisions">
           <TodayDecisionsWidget />
-        </CockpitCard>
-        <CockpitCard title="Paper track record" testId="widget-freeze-progress">
-          <FreezeProgressWidget />
         </CockpitCard>
       </div>
 
