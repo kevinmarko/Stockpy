@@ -200,7 +200,7 @@ reads a gated execution queue the pipeline writes.
   that change an entry rule, `rulearm/<study>/<arm>`, after the other sleeves have claimed their
   cash, same gates and isolation: `execution/rule_arm_sleeves.py`) → `StateSnapshotStep`. The paper
   lab's sleeves (`lab/<group>/<arm>`, from 2027-01-04) trade a **separate paper ledger**, not the
-  main account: its own database file (`LOCAL_DATA_ROOT/paper_lab.db`) and cash ($8,000, $500 per
+  main account: its own database file (`LOCAL_DATA_ROOT/paper_lab.db`) and cash ($100,000, $5,000 per
   arm), opened only through `execution/paper_lab_ledger.py`; the main store refuses `lab/` ids and
   the lab store accepts nothing else.
 - **`settings.DAEMON_AGENTIC_QUEUE_MODE`** (`off` | `shadow` | `primary`, default `off`, a

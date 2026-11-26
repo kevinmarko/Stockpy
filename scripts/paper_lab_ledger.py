@@ -2,7 +2,7 @@
 starting cash before the lab has traded (execution/paper_lab_ledger.py).
 
     python scripts/paper_lab_ledger.py --status
-    python scripts/paper_lab_ledger.py --set-starting-cash 8000 --reason "operator sizing, 2026-11-25"
+    python scripts/paper_lab_ledger.py --set-starting-cash 100000 --reason "operator sizing, 2026-11-26"
 
 ``--set-starting-cash`` works only while the lab ledger has no orders,
 positions or closed trades. Every change is recorded (who, when, old, new,

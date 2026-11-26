@@ -37,7 +37,7 @@ from execution.order_manager import OrderManager
 from settings import settings
 
 LAB_ID = "lab/l1_momentum/managed"
-LAB_CASH = 8000.0
+LAB_CASH = 100_000.0
 MAIN_CASH = 1_000_000.0
 
 
@@ -155,7 +155,7 @@ class TestCashNeverCrosses:
 
     def test_lab_cannot_borrow_main_cash(self, main_store, lab_store):
         """A lab buy past the lab's own cash is refused although main has $1M."""
-        assert not lab_store.apply_fill("l2", "AAPL", "buy", 60.0, 150.0, 0.0, strategy_id=LAB_ID)
+        assert not lab_store.apply_fill("l2", "AAPL", "buy", 700.0, 150.0, 0.0, strategy_id=LAB_ID)
         assert _cash(lab_store) == LAB_CASH
         assert _cash(main_store) == MAIN_CASH
         assert _rows(lab_store, PaperPosition) == []
@@ -355,9 +355,9 @@ class TestStartOfDayEquityPerLedger:
     def test_lab_value_never_reaches_main(self, tmp_path):
         now = datetime(2027, 1, 4, 15, tzinfo=timezone.utc)
         assert sod.record_if_new_session(1_000_000.0, now, output_dir=tmp_path) == 1_000_000.0
-        assert sod.record_if_new_session(8000.0, now, output_dir=tmp_path, ledger="lab") == 8000.0
+        assert sod.record_if_new_session(100_000.0, now, output_dir=tmp_path, ledger="lab") == 100_000.0
         assert sod.get(now, output_dir=tmp_path) == 1_000_000.0
-        assert sod.get(now, output_dir=tmp_path, ledger="lab") == 8000.0
+        assert sod.get(now, output_dir=tmp_path, ledger="lab") == 100_000.0
         assert (tmp_path / "start_of_day_equity.json").exists()  # main file name unchanged
 
     def test_unknown_ledger_raises(self, tmp_path):
@@ -456,11 +456,11 @@ def test_settings_defaults():
 
     fields = Settings.model_fields
     assert fields["PAPER_LAB_LEDGER_ENABLED"].default is True
-    assert fields["PAPER_LAB_STARTING_CASH"].default == 8000.0
-    assert fields["PAPER_LAB_ARM_CASH"].default == 500.0
+    assert fields["PAPER_LAB_STARTING_CASH"].default == 100000.0
+    assert fields["PAPER_LAB_ARM_CASH"].default == 5000.0
     assert fields["PAPER_LAB_START_DATE"].default == "2027-01-04"
     assert fields["PAPER_LAB_DATABASE_URL"].default is None
-    # 15 possible paper arms (lab_README cash check) x $500 fit the ledger.
+    # 15 possible paper arms (lab_README cash check) x $5,000 = $75,000 fit the ledger.
     assert 15 * fields["PAPER_LAB_ARM_CASH"].default <= fields["PAPER_LAB_STARTING_CASH"].default
 
 
@@ -471,13 +471,13 @@ def _validate(field, value):
     Settings.__pydantic_validator__.validate_assignment(settings.model_copy(), field, value)
 
 
-@pytest.mark.parametrize("value", [500.01, 0.0, -5.0])
-def test_arm_cash_is_capped_at_500(value):
+@pytest.mark.parametrize("value", [0.0, -5.0])
+def test_arm_cash_must_be_positive(value):
     from pydantic import ValidationError
 
     with pytest.raises(ValidationError):
         _validate("PAPER_LAB_ARM_CASH", value)
-    _validate("PAPER_LAB_ARM_CASH", 500.0)  # the cap itself is allowed
+    _validate("PAPER_LAB_ARM_CASH", 5000.0)
 
 
 def test_start_date_must_be_iso():
@@ -542,42 +542,42 @@ class TestSetStartingCash:
 
 
 # ---------------------------------------------------------------------------
-# fractional shares at about $1 a name (the 500-name equal-weight control on $500)
+# fractional shares at about $10 a name (the 500-name equal-weight control on $5,000)
 # ---------------------------------------------------------------------------
 
 class TestFractionalFills:
-    def test_a_one_dollar_buy_and_sell_fill_fractional_shares(self, main_store):
-        """$1 of a $400 stock is 0.0025 shares: filled as such, never rounded to 0 or 1."""
+    def test_a_ten_dollar_buy_and_sell_fill_fractional_shares(self, main_store):
+        """$10 of a $400 stock is 0.025 shares: filled as such, never rounded to 0 or 1."""
         broker = paper_lab_ledger.open_lab_broker()
         quote = [{"symbol": "MSFT", "price": 400.0, "marketCap": 3e12}]
         buy = OrderIntent(strategy_id="lab/control/equal_weight", symbol="MSFT", side=OrderSide.BUY,
-                          qty=0.0025, order_type=OrderType.MARKET, client_order_id="frac-buy")
+                          qty=0.025, order_type=OrderType.MARKET, client_order_id="frac-buy")
         with patch("data.fmp_client.quote", return_value=quote):
             res = asyncio.run(broker.submit_order(buy))
-        assert res.status == OrderStatus.FILLED and res.filled_qty == pytest.approx(0.0025)
+        assert res.status == OrderStatus.FILLED and res.filled_qty == pytest.approx(0.025)
         [pos] = paper_lab_ledger.open_lab_store().open_positions_by_strategy(
             ["lab/control/equal_weight"])["lab/control/equal_weight"]
-        assert pos["qty"] == pytest.approx(0.0025)
+        assert pos["qty"] == pytest.approx(0.025)
         spent = LAB_CASH - _cash(broker.store)
-        assert 1.0 < spent < 1.001  # $1.00 plus a fraction of a cent of modelled cost
+        assert 10.0 < spent < 10.01  # $10.00 plus a fraction of a cent of modelled cost
 
         sell = OrderIntent(strategy_id="lab/control/equal_weight", symbol="MSFT", side=OrderSide.SELL,
-                           qty=0.0025, order_type=OrderType.MARKET, client_order_id="frac-sell")
+                           qty=0.025, order_type=OrderType.MARKET, client_order_id="frac-sell")
         with patch("data.fmp_client.quote", return_value=quote):
             res = asyncio.run(broker.submit_order(sell))
         assert res.status == OrderStatus.FILLED
         assert broker.store.count_closed_trades("lab/control/equal_weight") == 1
 
     def test_tiny_fills_cost_the_same_bps_as_large_ones(self):
-        """TieredCostModel is proportional: no per-order minimum distorts a $1 trade.
+        """TieredCostModel is proportional: no per-order minimum distorts a $10 trade.
         Known gap, pinned so a fix is a deliberate change: real brokers round the
-        SEC and FINRA TAF sell fees UP to at least $0.01 per trade, which on a $1
-        sale is about 100 bps; this model charges a fraction of a cent instead."""
+        SEC and FINRA TAF sell fees UP to at least $0.01 per trade, which on a $10
+        sale is about 10 bps; this model charges a fraction of a cent instead."""
         from execution.cost_model import TieredCostModel
 
         cm = TieredCostModel()
-        small = cm.calculate_cost("buy", 0.0025, 400.0, market_cap=3e12)
+        small = cm.calculate_cost("buy", 0.025, 400.0, market_cap=3e12)
         large = cm.calculate_cost("buy", 25.0, 400.0, market_cap=3e12)
         assert small["total_bps"] == pytest.approx(large["total_bps"])
-        sell_small = cm.calculate_cost("sell", 0.0025, 400.0, market_cap=3e12)
+        sell_small = cm.calculate_cost("sell", 0.025, 400.0, market_cap=3e12)
         assert sell_small["sec_fee"] + sell_small["taf"] < 0.01  # no penny minimum (the gap above)

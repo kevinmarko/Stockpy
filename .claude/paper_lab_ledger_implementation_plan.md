@@ -1,4 +1,4 @@
-# Implementation Plan: a separate paper-lab ledger ($8,000, $500 per arm)
+# Implementation Plan: a separate paper-lab ledger ($100,000, $5,000 per arm)
 
 Branch: `paper-lab-ledger-plan` (plan first, then the build on the same branch and PR).
 
@@ -25,6 +25,16 @@ counts **15** possible paper arms. The build therefore uses:
 - `PAPER_LAB_DATABASE_URL` is in `SECRET_KEYS` and `BOOTSTRAP_KEYS` like `DATABASE_URL`.
 
 Sections below are the reviewed plan; where they say $50,000 or a switch, Revision 2 wins.
+
+## Revision 3 (2026-11-26): final sizing
+
+After three different figures were relayed between sessions, the operator chose, in this
+session: **$100,000 lab ledger, $5,000 per arm** (lab_README rule 2 as registered; the
+$75,000 all-arms need plus a cushion). This replaces Revision 2's $8,000 / $500: no $500 cap on
+`PAPER_LAB_ARM_CASH`, and the lab_README note describes only the ledger mechanics (the
+orchestrator session records the cash decision there). Added at the orchestrator's request:
+the audited `scripts/paper_lab_ledger.py --set-starting-cash` path and the fractional-fill /
+cost checks.
 Tier: "Everything else" (`execution/`, `data/`), so this plan is reviewed before any code.
 Task tracker: `.claude/paper_lab_ledger_task.md`.
 

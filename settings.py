@@ -253,24 +253,24 @@ class Settings(BaseSettings):
         ),
     )
     PAPER_LAB_STARTING_CASH: float = Field(
-        default=8000.0,
+        default=100000.0,
         gt=0.0,
         description=(
             "Cash the paper-lab ledger starts with, seeded the first time the ledger is "
             "created. Like FMP_PAPER_STARTING_CASH, changing it never re-seeds an existing "
-            "ledger. Default $8,000 (operator, 2026-11-25: lab trades at real scale, "
-            "PAPER_LAB_ARM_CASH of $500 or less per arm): 15 possible paper arms x $500 = "
-            "$7,500, plus a cushion for costs and fractional-share rounding."
+            "ledger (scripts/paper_lab_ledger.py --set-starting-cash changes it, audited, "
+            "only before the lab has traded). Default $100,000 (operator, 2026-11-26): "
+            "lab_README's cash check needs $75,000 if all 15 possible paper arms pass the "
+            "gate at $5,000 each, plus a cushion."
         ),
     )
     PAPER_LAB_ARM_CASH: float = Field(
-        default=500.0,
+        default=5000.0,
         gt=0.0,
-        le=500.0,
         description=(
-            "Notional each lab arm starts with inside the paper-lab ledger (lab_README rule 2, "
-            "amended 2026-11-25). Capped at $500 (operator: lab trades are hundreds of "
-            "dollars, $500 or less). Read by the lab sleeves (phase 2), not by the ledger."
+            "Notional each lab arm starts with inside the paper-lab ledger "
+            "(docs/experiments/lab_README.md rule 2: $5,000 per arm, operator 2026-11-26). "
+            "Read by the lab sleeves (phase 2), not by the ledger."
         ),
     )
     PAPER_LAB_START_DATE: str = Field(

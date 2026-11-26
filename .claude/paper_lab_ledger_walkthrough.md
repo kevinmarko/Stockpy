@@ -8,8 +8,8 @@ Plan: `.claude/paper_lab_ledger_implementation_plan.md` (Revision 2). Tracker:
 The paper lab's sleeves (`lab/<group>/<arm>`) get their own paper account: the same
 `PaperAccountStore` tables in a **second database file**, `LOCAL_DATA_ROOT/paper_lab.db`. A paper
 account's cash is the one `paper_account` row in its database, so two files means two cash
-balances that cannot mix. The ledger starts with $8,000 and each arm gets $500 (operator: lab
-trades at real scale, $500 or less). Nothing here changes real money, Robinhood, the queue,
+balances that cannot mix. The ledger starts with $100,000 and each arm gets $5,000 (operator,
+2026-11-26: rule 2 as registered; 15 possible arms need $75,000). Nothing here changes real money, Robinhood, the queue,
 credentials, or the main $1M paper account.
 
 ## Why a second file (and not a column)
@@ -39,7 +39,7 @@ lab rows. The live database is not migrated at all, so today's numbers cannot ch
 ## How "cash can never cross" is enforced (two layers)
 
 1. **Files.** Main and lab are different databases. Proven by tests that spend $900k on main and
-   check lab is still $8,000, and the reverse.
+   check lab cash is unchanged, and the reverse.
 2. **Ids.** Even if code opened the wrong file, the main store refuses `lab/` ids and the lab store
    refuses everything else, writing nothing. Mutation check: replacing the guard with "allow all"
    fails 10 tests in `tests/test_paper_lab_ledger.py`; the file-separation tests keep passing,
@@ -59,7 +59,8 @@ fetched, no cash moved) and a 3-hour-old quote is rejected as stale on the lab.
 - `tests/test_paper_lab_ledger.py`: 72 passed. Existing store, broker, settings, API, daemon and
   keyset suites: green (one keysets pin extended with the new DSN, with its reason).
 - Webapp: typecheck clean; `LabLedgerPanel.test.tsx` + `PaperBroker.test.tsx` 62 passed.
-- Browser, mock mode: Lab tab renders $8,000 seeded, start date from the API, no console errors;
+- Browser, mock mode (checked with the earlier $8,000 default; the panel reads every figure from
+  the API, so only the number differs): Lab tab renders the seeded cash, start date from the API, no console errors;
   main strip hidden on the tab and back on Portfolio.
 - Browser, live mode (real Pilots API on a throwaway data root): lab cash $7,499.99 after a $500
   MSFT lab fill, the main store refused the same `lab/` order, MSFT flagged "partly at cost"
@@ -73,11 +74,12 @@ fetched, no cash moved) and a 3-hour-old quote is rejected as stale on the lab.
   `execution.paper_lab_ledger.set_starting_cash`): only while the lab ledger has no orders,
   positions or closed trades; logs who, when, old, new and why in `paper_lab_cash_changes` (lab DB
   only). `--status` prints the ledger and its log.
-- **Fractional fills checked.** $1 of a $400 stock buys and sells 0.0025 shares on the lab broker.
-  Costs are proportional (same bps at $1 as at $10,000). Known gap, pinned in a test: real brokers
-  round SEC/TAF sell fees up to $0.01 per trade (about 100 bps on $1); the model does not.
-- **Sizing re-confirmed by the operator in this session:** $500 per arm, $8,000 ledger (other
-  sessions had relayed $100k/$5,000 and $500k/$500; the operator chose this one directly).
+- **Fractional fills checked.** $10 of a $400 stock buys and sells 0.025 shares on the lab broker
+  (the 500-name equal-weight control at $5,000 is about $10 a name). Costs are proportional.
+  Known gap, pinned in a test: real brokers round SEC/TAF sell fees up to $0.01 per trade (about
+  10 bps on $10); the model does not.
+- **Final sizing (operator, 2026-11-26):** $100,000 ledger, $5,000 per arm. Earlier drafts used
+  $8,000 / $500; three different figures were relayed between sessions before this one.
 
 ## Not in this PR
 

@@ -15179,8 +15179,8 @@ export const mockPaperLab: { current: MockPaperLabState } = { current: "seeded" 
 const MOCK_LAB_CONFIG = {
   ledger: "lab" as const,
   start_date: "2027-01-04",
-  configured_starting_cash: 8000,
-  arm_cash: 500,
+  configured_starting_cash: 100000,
+  arm_cash: 5000,
 };
 
 const MOCK_PAPER_LAB_POSITIONS: PaperBrokerPosition[] = [
@@ -15237,11 +15237,11 @@ function mockPaperLabAccount(): PaperBrokerAccount {
     };
   }
   if (state === "seeded") {
-    return { equity: 8000, cash: 8000, buying_power: 8000, unpriced_symbols: [], error: null,
+    return { equity: 100000, cash: 100000, buying_power: 100000, unpriced_symbols: [], error: null,
              ...MOCK_LAB_CONFIG, started: false };
   }
   // running: KO has no live mark, so equity values it at cost and says so.
-  const cash = 8000 - 476.2 * 1.05 - 14.02 - 69.4 * 7.2;
+  const cash = 100000 - 476.2 * 1.05 - 14.02 - 69.4 * 7.2;
   const equity = cash + 505.05 + 69.4 * 7.2;
   return { equity, cash, buying_power: cash, unpriced_symbols: ["KO"], error: null,
            ...MOCK_LAB_CONFIG, started: true };

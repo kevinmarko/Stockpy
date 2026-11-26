@@ -1873,7 +1873,7 @@ position or closed trade; every change is logged with who, when and why):
 
 ```bash
 python scripts/paper_lab_ledger.py --status
-python scripts/paper_lab_ledger.py --set-starting-cash 8000 --reason "why"
+python scripts/paper_lab_ledger.py --set-starting-cash 100000 --reason "why"
 ```
 
 ### Incident log

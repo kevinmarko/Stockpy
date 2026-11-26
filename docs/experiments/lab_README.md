@@ -349,27 +349,19 @@ on one bar series, with a re-score tool) once that lands.
      which also changes their cost profile; cutting every arm to $3,333
      would change L1 to L4's registered rule 2 and needs its own dated note.
 
-- 2026-11-25 (operator decision, before any lab paper trading): **lab cash
-  source and size.** Rule 2's open call is closed. The lab trades a separate
-  paper ledger with its own database file and its own cash, never the main
-  $1M paper account (`execution/paper_lab_ledger.py`; the two ledgers' cash
-  can never cross). The operator's real trades will be hundreds of dollars,
-  so the lab is sized at that scale. **This amends rule 2 for every arm,
-  L1 to L4 included:** each paper arm gets **$500** (`PAPER_LAB_ARM_CASH`,
-  capped at $500), not $5,000. The ledger starts with **$8,000**
-  (`PAPER_LAB_STARTING_CASH`): the 15 arms in the cash check above at $500
-  are $7,500, plus a cushion for costs and fractional-share rounding, so the
-  shortfall that cash check found is gone. Lab paper trading starts
-  2027-01-04 (`PAPER_LAB_START_DATE`). What changes with the smaller size,
-  stated now so it is not read as a result later: fixed and per-share costs
-  are a larger share of a $500 arm, so each arm's paper cost profile differs
-  from a $5,000 one. The fidelity read's cost check (realized cost per trade
-  within 50% of `TieredCostModel`'s estimate) compares like with like and is
-  unchanged. The equal-weight control holds 500 names on $500, about $1 a
-  name, so fractional shares are required for it (phase 2 checks that before
-  it trades); the lab broker fills fractional shares (0.0025 shares of a $400
-  stock for $1, `tests/test_paper_lab_ledger.py`). The ledger's cash can be
-  changed only before the lab has traded, by
-  `scripts/paper_lab_ledger.py --set-starting-cash N --reason ...`, and each
-  change is logged in the lab database. No backtest data was read for this
-  decision.
+- 2026-11-26 (ledger build, PR #1463; mechanics only, no rule changes):
+  the lab's paper cash lives in a separate paper ledger, its own database
+  file `LOCAL_DATA_ROOT/paper_lab.db` (`execution/paper_lab_ledger.py`), so
+  its cash and the main paper account's can never cross in either
+  direction. The main store refuses `lab/` sleeve ids and the lab store
+  accepts nothing else; lab trades never reach Kelly or the paper track
+  record. The daemon creates the ledger at start with
+  `PAPER_LAB_STARTING_CASH`; each arm's cash is `PAPER_LAB_ARM_CASH` (rule 2's
+  $5,000). The ledger's cash can be changed only before the lab has traded,
+  by `scripts/paper_lab_ledger.py --set-starting-cash N --reason ...`, and
+  each change is logged in the lab database. The lab broker fills fractional
+  shares (0.025 shares of a $400 stock for $10, as the 500-name equal-weight
+  control needs; `tests/test_paper_lab_ledger.py`). The cost model has no
+  $0.01 per-trade minimum on the SEC/TAF sell fees that real brokers charge
+  (about 10 bps on a $10 sale); disclosed, not changed. No backtest data was
+  read.

@@ -5455,12 +5455,12 @@ _PAPER_BROKER_GROUPS = [
     ),
     (
         # The separate paper-lab ledger (execution/paper_lab_ledger.py). Bounds
-        # mirror settings.py: starting cash gt=0, arm cash gt=0 and le=500.
+        # mirror settings.py: starting cash gt=0, arm cash gt=0.
         "Paper-lab ledger",
         [
             ("PAPER_LAB_LEDGER_ENABLED", "bool", {}),
             ("PAPER_LAB_STARTING_CASH", "float", {"min": 0.0, "max": 10000000.0, "step": 500.0}),
-            ("PAPER_LAB_ARM_CASH", "float", {"min": 0.0, "max": 500.0, "step": 50.0}),
+            ("PAPER_LAB_ARM_CASH", "float", {"min": 0.0, "max": 100000.0, "step": 500.0}),
             ("PAPER_LAB_START_DATE", "str", {}),
         ],
     ),

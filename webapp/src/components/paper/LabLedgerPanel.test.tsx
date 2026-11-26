@@ -46,9 +46,9 @@ describe("LabLedgerPanel", () => {
     mockPaperLab.current = "seeded";
     wireMock();
     render(<LabLedgerPanel />);
-    expect((await screen.findByTestId("paper-lab-cash")).textContent).toContain("$8,000.00");
+    expect((await screen.findByTestId("paper-lab-cash")).textContent).toContain("$100,000.00");
     expect(screen.getByTestId("paper-lab-config").textContent).toContain("starts 2027-01-04");
-    expect(screen.getByTestId("paper-lab-config").textContent).toContain("$500.00 per arm");
+    expect(screen.getByTestId("paper-lab-config").textContent).toContain("$5,000.00 per arm");
     expect(await screen.findByTestId("paper-lab-positions-empty")).toBeTruthy();
   });
 

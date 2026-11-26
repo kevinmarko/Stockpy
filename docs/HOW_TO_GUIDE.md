@@ -687,9 +687,8 @@ sleeves trade a **separate paper account**, not the main one: its own cash, whic
 and the other sleeves can never spend, and which the lab can never take from them. Lab trades never
 count toward the paper track record or position sizing.
 
-- **Size:** sized like real trading of a few hundred dollars: `PAPER_LAB_ARM_CASH` ($500 per arm, the
-  most it can be set to) inside a ledger that starts with `PAPER_LAB_STARTING_CASH` ($8,000, enough for
-  15 arms plus a cushion). Changing the setting later never re-seeds an existing ledger; to resize
+- **Size:** `PAPER_LAB_ARM_CASH` ($5,000 per arm) inside a ledger that starts with
+  `PAPER_LAB_STARTING_CASH` ($100,000: 15 possible arms need $75,000, plus a cushion). Changing the setting later never re-seeds an existing ledger; to resize
   the lab before it has traded, run `python scripts/paper_lab_ledger.py --set-starting-cash N
   --reason "..."` (refused once the lab has traded; every change is logged).
 - **When:** the daemon creates the ledger when it starts; the lab sleeves trade from
