@@ -623,6 +623,16 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # is not imported at module load, so the API import path stays light.
         allowed = allowed | {"sqlalchemy", "db_config", "execution", "datetime", "statistics", "zoneinfo",
                              "sizing"}
+    if module_name == "experiments":
+        # GET /strategy/experiments (+ /detail), contract C-5: composes existing
+        # read helpers -- pilots.paper_outcomes / readiness (cached_readiness) /
+        # forward_tests / rule_studies / rule_study_lab / paper_sessions -- and
+        # reads both paper ledgers read-only: data.paper_account_store (main,
+        # shared read-only engine), execution.paper_lab_ledger.open_lab_store
+        # (lab), execution.rule_studies (registry, shadow-id check), with
+        # strategy_id-filtered sqlalchemy text() queries. Every project import
+        # is lazy, inside a function; datetime the timestamps.
+        allowed = allowed | {"data", "datetime", "execution", "pilots", "sqlalchemy"}
     if module_name == "prompt_registry":
         allowed = allowed | {"prompt_registry"}
     if module_name == "catalog":

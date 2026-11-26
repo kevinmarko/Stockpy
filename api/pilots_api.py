@@ -2477,6 +2477,67 @@ def get_strategy_paper_outcomes(since: Optional[str] = None) -> Dict[str, Any]:
         }
 
 
+# ── BE-3: experiments hub ──
+@app.get("/strategy/experiments", dependencies=[Depends(require_read_token)])
+def get_strategy_experiments() -> Dict[str, Any]:
+    """The Experiments hub leaderboard (``pilots/experiments.py::compute_experiments``,
+    contract C-5): every paper sleeve, rule-study arm (paper and shadow) and lab arm
+    beside its control, plus the track-record count. The track record and the
+    main_pipeline row's counts come from the readiness freeze count only; sleeve,
+    shadow, rule-arm and lab numbers never feed it. ``*_pct``, ``win_rate`` and
+    ``progress`` are fractions. Each source degrades on its own (``sources``).
+    Fail-open read tier; lazy import; any failure is an honest empty payload with
+    ``error`` set, never a 500 (CONSTRAINT #6)."""
+    try:
+        from pilots import experiments as _experiments
+
+        return _experiments.compute_experiments()
+    except Exception as exc:  # noqa: BLE001 -- ImportError included; fail open
+        logger.warning("experiments unavailable: %s", exc)
+        reason = f"experiments unavailable: {type(exc).__name__}: {exc}"
+        return {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "basis_note": None,
+            "track_record": {"closed": None, "target": None, "kelly_pace": None, "reason": reason},
+            "ledgers": {
+                "main": {"available": False, "reason": reason},
+                "lab": {"available": False, "reason": reason, "started": None, "start_date": None,
+                        "arm_cash": None},
+                "shadow": {"available": False, "reason": reason},
+            },
+            "rows": [],
+            "sources": {},
+            "error": reason,
+        }
+
+
+@app.get("/strategy/experiments/detail", dependencies=[Depends(require_read_token)])
+def get_strategy_experiment_detail(sleeve_id: str = "") -> Dict[str, Any]:
+    """One experiment sleeve's detail (``pilots/experiments.py::compute_experiment_detail``):
+    its closed trades (strategy_id-filtered, newest 200), cumulative realized-P&L
+    curves for it and its control, order / partial-fill counts, and independence
+    (main_pipeline) or backtest (forward tests) figures. An unknown ``sleeve_id`` is
+    ``available: false``, not a 404. Fail-open read tier; never a 500."""
+    try:
+        from pilots import experiments as _experiments
+
+        return _experiments.compute_experiment_detail(sleeve_id)
+    except Exception as exc:  # noqa: BLE001 -- ImportError included; fail open
+        logger.warning("experiment detail unavailable: %s", exc)
+        reason = f"experiment detail unavailable: {type(exc).__name__}: {exc}"
+        return {
+            "sleeve_id": sleeve_id, "ledger": None, "available": False, "reason": reason,
+            "family": None, "control_sleeve_id": None,
+            "trades": [], "equity_curve": [], "control_curve": [], "control_curve_reason": None,
+            "curve_basis": None,
+            "partial_fills": {"orders": None, "partial": None, "reason": reason},
+            "impact": {"bps": None, "reason": reason},
+            "independence": {"effective_n": None, "n": None, "reason": reason},
+            "backtest": {"sharpe": None, "win_rate": None, "reason": reason},
+        }
+# ── end BE-3: experiments hub ──
+
+
 @app.get("/strategy/rule-studies", dependencies=[Depends(require_read_token)])
 def get_strategy_rule_studies() -> Dict[str, Any]:
     """The pre-registered rule studies (``pilots/rule_studies.py::compute_rule_studies``):
