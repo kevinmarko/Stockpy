@@ -4029,8 +4029,13 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
         ]
 
     runner = AsyncPipelineRunner(steps)
+    # Fresh UTC stamps for cycle_steps.json (ctx.started_at is naive local time).
+    _cycle_started_utc = datetime.now(timezone.utc)
+    _cycle_started_perf = time.perf_counter()
+    _runner_raised = True
     try:
         await runner.run(ctx, progress)
+        _runner_raised = False
     finally:
         # Step 5.3 run ownership: a sync step that times out keeps running on
         # its worker thread. Releasing this cycle's agentic-queue token here
@@ -4049,6 +4054,30 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
         from pipeline.cycle_abandon import close_cycle
 
         close_cycle(ctx)
+        # Per-step record of this cycle (OUTPUT_DIR/cycle_steps.json, read by
+        # GET /pipeline/last-cycle), full mode only, written on success AND on
+        # a raise or timeout -- the cycles StateSnapshotStep never reaches.
+        # Skipped on synthetic data. Deliberately NOT gated on
+        # cycle_abandon.should_persist: the cycle is closed (abandoned) by now
+        # on every exit, and this is the cycle owner writing once after the
+        # runner returned/raised, never a leftover step thread; recording that
+        # a step timed out is the point (pipeline/cycle_steps_record.py).
+        # A synchronous call on purpose: one small atomic file replace per
+        # cycle, and an `await` inside this finally could let a second
+        # cancellation replace the exception already propagating. Never raises.
+        if mode == "full":
+            try:
+                from pipeline.cycle_steps_record import write_cycle_steps
+
+                write_cycle_steps(
+                    ctx,
+                    cycle_started_at=_cycle_started_utc,
+                    cycle_finished_at=datetime.now(timezone.utc),
+                    total_seconds=time.perf_counter() - _cycle_started_perf,
+                    raised=_runner_raised,
+                )
+            except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
+                telemetry.warning("cycle_steps.json write skipped (non-fatal): %s", exc)
 
     # Synthetic-data gate (pipeline/synthetic_gate.py): the run is still
     # recorded "succeeded" (the GET /status contract is frozen), so say why it
