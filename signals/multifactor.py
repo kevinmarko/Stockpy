@@ -98,6 +98,14 @@ def _zscore_winsorize(series: pd.Series, limit: float = WINSOR_LIMIT) -> pd.Seri
     cross-section (all values identical, or <2 valid observations) returns
     all-NaN rather than dividing by zero.
     """
+    # ±inf is missing too, like NaN: kept, one inf cell made the mean/std
+    # non-finite and the degenerate-std guard below returned NaN for EVERY
+    # ticker (one gap silencing the whole factor). The inf ticker gets NaN for
+    # this factor; everyone else is z-scored on the finite cross-section. A
+    # finite series is untouched, so its z-scores are bit-identical.
+    numeric = pd.to_numeric(series, errors="coerce").astype(float)
+    if not np.isfinite(numeric.dropna().to_numpy()).all():
+        series = numeric.where(np.isfinite(numeric.to_numpy()))
     valid = series.dropna()
     if len(valid) < 2:
         return pd.Series(float("nan"), index=series.index)
@@ -224,7 +232,8 @@ class MultifactorSignal(SignalModule):
         # on anyone else's z-scores) and gets no exposure: a missing cap is
         # often a tiny name, so scoring it on the other factors alone is an
         # operator decision, not made here.
-        is_unknown_cap = market_cap.isna()
+        # Non-finite (NaN or ±inf) is unknown: an inf cap is not a measurement.
+        is_unknown_cap = pd.Series(~np.isfinite(market_cap.to_numpy(dtype=float)), index=market_cap.index)
         is_microcap = (market_cap < microcap_threshold) & ~is_unknown_cap
         is_excluded = is_microcap | is_unknown_cap
 
