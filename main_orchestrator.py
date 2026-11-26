@@ -826,6 +826,16 @@ def _model_paper_closed_count() -> int:
         pct_cols = set()
     if not has_table:
         return n
+    # Option contracts are never model evidence (filter_model_trades drops
+    # them for Kelly; the freeze count drops them too): subtract any
+    # main_pipeline option close. main_pipeline books equities only today.
+    from execution.model_trade_policy import _is_option_symbol
+
+    with store.engine.connect() as conn:
+        maybe_options = conn.execute(text(
+            "SELECT symbol FROM paper_closed_trades WHERE strategy_id = :sid "
+            "AND symbol LIKE '% %' AND symbol LIKE '%$%'"), {"sid": PIPELINE_STRATEGY_ID}).fetchall()
+    n -= sum(1 for (sym,) in maybe_options if _is_option_symbol(sym))
     symbols = sorted({sym for (_id, sym, _entry) in EXCLUDED_TRADES})
     if symbols:
         # side + partial_close: an exclusion covers the whole round trip of a

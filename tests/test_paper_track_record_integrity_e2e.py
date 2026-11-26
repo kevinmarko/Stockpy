@@ -482,3 +482,31 @@ def test_same_day_reentry_is_a_separate_trade(scenario):
     legs = RuleShadowStore().read_frame()
     bbb_legs = legs[legs["symbol"] == "BBB"]
     assert bbb_legs.groupby("arm").size().to_dict() == {"A": 2, "B": 2, "C": 2}
+
+
+# ---------------------------------------------------------------------------
+# Follow-up (2026-11-26): an option contract under main_pipeline never counts
+# ---------------------------------------------------------------------------
+
+def test_main_pipeline_option_contract_counts_nowhere(scenario):
+    """The track record, the orchestrator's model count and Kelly agree: a
+    paper option contract tagged main_pipeline is not a model trade. Before
+    the follow-up the freeze count and ``_model_paper_closed_count`` counted
+    it (Kelly's ``filter_model_trades`` already dropped it)."""
+    import main_orchestrator
+    from scripts.feature_freeze_status import collect_status
+    from sizing.kelly import aggregate_kelly_lower_bound
+
+    sc = scenario
+    option = "HHH 2026-12-18 $10 C"
+    sc.at(2026, 11, 25, 16, 0)
+    sc.booked(PIPELINE, option, "buy", 1, 50.0, 0.65)
+    sc.at(2026, 11, 25, 17, 0)
+    sc.booked(PIPELINE, option, "sell", 1, 60.0, 0.65)
+    closed = [t for t in _pipeline_closed(sc) if t["symbol"] == option]
+    assert len(closed) == 1 and closed[0]["bridge_status"] == "excluded"
+
+    assert collect_status()["closed_pipeline_trades"] == EXPECTED_FREEZE_COUNT
+    assert main_orchestrator._model_paper_closed_count() == EXPECTED_FREEZE_COUNT
+    _w, n_sample, n_all, _tag = aggregate_kelly_lower_bound(sc.trades_ledger(), fraction=0.5, cap=0.2)
+    assert (n_sample, n_all) == (EXPECTED_KELLY_SAMPLE, EXPECTED_KELLY_ALL)

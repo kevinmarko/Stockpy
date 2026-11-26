@@ -110,6 +110,11 @@ def _score_authority(followers: Optional[int]) -> float:
     """
     if followers is None:
         return 0.5
+    # A non-finite count (``json.loads`` accepts ``Infinity``) is unmeasured:
+    # NaN, so score_document gives the floor weight. It used to be 1.0 for
+    # +inf (``followers >= ceiling``): full authority from a non-number.
+    if not math.isfinite(followers):
+        return float("nan")
     if followers <= _AUTHORITY_FOLLOWER_FLOOR:
         return 0.1
     if followers >= _AUTHORITY_FOLLOWER_CEILING:
