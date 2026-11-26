@@ -45,6 +45,8 @@ __all__ = [
     "filter_model_trades",
     "merge_round_trips",
     "group_round_trips_df",
+    "is_partial_close",
+    "PARTIAL_CLOSE_NOTE",
 ]
 
 #: Pipeline-tagged trades the operator ruled out, keyed by
@@ -193,6 +195,23 @@ def _finite_float(value: Any) -> Optional[float]:
     return f if f == f and f not in (float("inf"), float("-inf")) else None
 
 
+#: Marker the paper -> ``trades`` bridge puts at the start of a partial
+#: close's ``notes`` (``data/paper_account_store.py::_record_closed_trade``).
+PARTIAL_CLOSE_NOTE = "Paper bridge (partial close)"
+
+
+def is_partial_close(row: Dict[str, Any]) -> bool:
+    """True for a closed-trade row written as a PARTIAL close (it left part of
+    the position open): ``paper_closed_trades.partial_close`` is true, or the
+    bridged ``trades`` row's notes start with :data:`PARTIAL_CLOSE_NOTE`.
+    Rows written before the tag existed are False -- never inferred."""
+    flag = row.get("partial_close")
+    if flag is True or (isinstance(flag, (int, float)) and not isinstance(flag, bool) and flag == 1):
+        return True
+    notes = row.get("notes")
+    return isinstance(notes, str) and notes.startswith(PARTIAL_CLOSE_NOTE)
+
+
 def _round_trip_key(row: Dict[str, Any], strategy_key: str) -> Optional[tuple]:
     entry = _parse_ts(row.get("entry_ts"))
     if entry is None:
@@ -258,50 +277,51 @@ def _merge_group(rows: list, qty_key: str) -> Optional[Dict[str, Any]]:
 def merge_round_trips(
     rows: Iterable[Dict[str, Any]], *, strategy_key: str = "strategy_id", qty_key: str = "qty",
 ) -> list:
-    """Closed-trade rows with each position round trip merged into ONE trade.
+    """Closed-trade rows with each multi-fill position round trip merged into
+    ONE trade.
 
-    Rows sharing ``(strategy, symbol, side, entry_ts)`` are the partial closes
-    of one position (a participation-capped exit spread over several cycles,
-    or a trim followed by the final close). They become one row: ``qty_key``
-    summed, ``entry_price`` / ``exit_price`` qty-weighted (so the price return
-    is the round trip's), ``realized_pnl`` and ``commission`` summed (None when
-    any part is unknown, never a partial sum), ``realized_pnl_pct`` = total
-    P&L over the total entry notional, and the last close's ``exit_ts`` /
-    ``close_reason`` / holding period; ``trade_id`` is the first close's, with
-    ``round_trip_trade_ids`` and ``round_trip_rows`` for the audit.
+    Rows sharing ``(strategy, symbol, side, entry_ts)`` are the closes of one
+    position; when at least one of them is tagged as a partial close
+    (:func:`is_partial_close`: written since 2026-11-26 by a close that left
+    part of the position open -- a participation-capped exit, or a trim) they
+    become one row: ``qty_key`` summed, ``entry_price`` / ``exit_price``
+    qty-weighted (so the price return is the round trip's), ``realized_pnl``
+    and ``commission`` summed (None when any part is unknown, never a partial
+    sum), ``realized_pnl_pct`` = total P&L over the total entry notional, and
+    the last close's ``exit_ts`` / ``close_reason`` / holding period;
+    ``trade_id`` is the first close's, with ``round_trip_trade_ids`` and
+    ``round_trip_rows`` for the audit.
 
-    A position closed in one fill maps to its own row object, unchanged. A row
-    with no parseable ``entry_ts`` is never merged; a group with an unusable
-    qty is left unmerged. The strategy is part of the key, so rows of
-    different strategies (the pipeline vs a sleeve) never merge -- filter
-    first (:func:`filter_model_trades` / the freeze's main_pipeline rule),
-    then merge. Output keeps the order of each group's first row. Never
-    raises: on error the rows come back as given.
+    Every other row is returned as the same object, in its place: a position
+    closed in one fill, rows written before the tag existed (never inferred,
+    so no already-closed trade is regrouped), a row with no parseable
+    ``entry_ts``, and a group with an unusable qty. The strategy is part of
+    the key, so rows of different strategies (the pipeline vs a sleeve) never
+    merge -- filter first (:func:`filter_model_trades` / the freeze's
+    main_pipeline rule), then merge. A merged trade sits where its first row
+    was. Never raises: on error the rows come back as given.
     """
     rows = list(rows or [])
     try:
+        keys = [
+            _round_trip_key(r, strategy_key) if isinstance(r, dict) else None for r in rows
+        ]
         groups: Dict[tuple, list] = {}
-        slots: list = []
-        for i, r in enumerate(rows):
-            key = _round_trip_key(r, strategy_key) if isinstance(r, dict) else None
-            if key is None:
-                slots.append(("row", i))
-                continue
-            if key not in groups:
-                groups[key] = []
-                slots.append(("group", key))
-            groups[key].append(r)
+        for k, r in zip(keys, rows):
+            if k is not None:
+                groups.setdefault(k, []).append(r)
+        merged: Dict[tuple, Optional[Dict[str, Any]]] = {}
+        for k, members in groups.items():
+            if len(members) > 1 and any(is_partial_close(m) for m in members):
+                merged[k] = _merge_group(members, qty_key)
         out: list = []
-        for kind, ref in slots:
-            if kind == "row":
-                out.append(rows[ref])
-                continue
-            members = groups[ref]
-            if len(members) == 1:
-                out.append(members[0])
-                continue
-            merged = _merge_group(members, qty_key)
-            out.extend([merged] if merged is not None else members)
+        emitted: set = set()
+        for k, r in zip(keys, rows):
+            if k is None or merged.get(k) is None:
+                out.append(r)
+            elif k not in emitted:
+                emitted.add(k)
+                out.append(merged[k])
         return out
     except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
         logger.warning("merge_round_trips: rows left unmerged (%s)", exc)

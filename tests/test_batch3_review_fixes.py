@@ -244,8 +244,8 @@ def test_post_market_capped_exit_is_a_stuck_exit(tmp_path, _post_clock):
 # ---------------------------------------------------------------------------
 
 def _row(tid, qty, entry, exit_, pnl, *, sid=PIPE, sym="THIN", entry_ts="2026-11-20T15:00:00",
-         exit_ts="2026-11-24T15:00:00", reason="signal"):
-    return {"trade_id": tid, "strategy_id": sid, "symbol": sym, "side": "buy", "qty": qty,
+         exit_ts="2026-11-24T15:00:00", reason="signal", partial=None):
+    return {"partial_close": partial, "trade_id": tid, "strategy_id": sid, "symbol": sym, "side": "buy", "qty": qty,
             "entry_ts": entry_ts, "exit_ts": exit_ts, "entry_price": entry, "exit_price": exit_,
             "realized_pnl": pnl, "realized_pnl_pct": pnl / (entry * qty), "commission": 0.0,
             "close_reason": reason, "holding_period_days": 4.0}
@@ -253,9 +253,9 @@ def _row(tid, qty, entry, exit_, pnl, *, sid=PIPE, sym="THIN", entry_ts="2026-11
 
 def test_merge_three_partial_closes_into_one_trade():
     parts = [
-        _row(1, 100.0, 10.0, 11.0, 100.0, exit_ts="2026-11-24T15:00:00"),
-        _row(2, 100.0, 10.0, 12.0, 200.0, exit_ts="2026-11-25T15:00:00"),
-        _row(3, 200.0, 10.0, 9.0, -200.0, exit_ts="2026-11-26T15:00:00", reason="stop"),
+        _row(1, 100.0, 10.0, 11.0, 100.0, exit_ts="2026-11-24T15:00:00", partial=True),
+        _row(2, 100.0, 10.0, 12.0, 200.0, exit_ts="2026-11-25T15:00:00", partial=True),
+        _row(3, 200.0, 10.0, 9.0, -200.0, exit_ts="2026-11-26T15:00:00", reason="stop", partial=False),
     ]
     (m,) = merge_round_trips(parts)
     assert m["qty"] == 400.0 and m["realized_pnl"] == pytest.approx(100.0)
@@ -270,23 +270,33 @@ def test_full_closes_and_other_strategies_are_never_merged():
     full = _row(9, 50.0, 20.0, 22.0, 100.0, sym="FULL")
     sleeve = _row(10, 100.0, 10.0, 11.0, 100.0, sid="module/x")
     pipe = _row(11, 100.0, 10.0, 11.0, 100.0)
-    legacy = [_row(12, 1.0, 1.0, 2.0, 1.0, sym="OLD", entry_ts=None),
-              _row(13, 1.0, 1.0, 2.0, 1.0, sym="OLD", entry_ts=None)]
-    out = merge_round_trips([full, sleeve, pipe] + legacy)
+    sleeve["partial_close"] = True  # the sleeve's partial never joins the pipeline's close
+    no_entry = [_row(12, 1.0, 1.0, 2.0, 1.0, sym="OLD", entry_ts=None, partial=True),
+                _row(13, 1.0, 1.0, 2.0, 1.0, sym="OLD", entry_ts=None)]
+    out = merge_round_trips([full, sleeve, pipe] + no_entry)
     assert out[0] is full and out[1] is sleeve and out[2] is pipe
-    assert out[3:] == legacy
+    assert out[3] is no_entry[0] and out[4] is no_entry[1]
+
+
+def test_untagged_rows_sharing_a_key_are_never_regrouped():
+    # Rows written before the partial_close tag (NULL) -- e.g. an old trim and
+    # its final close -- keep counting as they always did.
+    legacy = [_row(1, 50.0, 10.0, 11.0, 50.0, exit_ts="2026-11-01T15:00:00"),
+              _row(2, 50.0, 10.0, 12.0, 100.0, exit_ts="2026-11-02T15:00:00")]
+    out = merge_round_trips(legacy)
+    assert len(out) == 2 and out[0] is legacy[0] and out[1] is legacy[1]
 
 
 def test_freeze_count_is_one_per_round_trip_and_main_pipeline_only():
     import scripts.feature_freeze_status as ffs
 
     closed = [
-        _row(1, 100.0, 10.0, 11.0, 100.0, exit_ts="2026-11-24T15:00:00"),
-        _row(2, 100.0, 10.0, 12.0, 200.0, exit_ts="2026-11-25T15:00:00"),
-        _row(3, 100.0, 10.0, 9.0, -100.0, exit_ts="2026-11-26T15:00:00"),
+        _row(1, 100.0, 10.0, 11.0, 100.0, exit_ts="2026-11-24T15:00:00", partial=True),
+        _row(2, 100.0, 10.0, 12.0, 200.0, exit_ts="2026-11-25T15:00:00", partial=True),
+        _row(3, 100.0, 10.0, 9.0, -100.0, exit_ts="2026-11-26T15:00:00", partial=False),
         _row(4, 50.0, 20.0, 19.0, -50.0, sym="FULL"),
         # Same symbol and entry_ts, but a sleeve: never counted, never merged.
-        _row(5, 100.0, 10.0, 20.0, 1000.0, sid="module/x"),
+        _row(5, 100.0, 10.0, 20.0, 1000.0, sid="module/x", partial=True),
     ]
     s = ffs.summarize(closed, [])
     assert s["closed_pipeline_trades"] == 2 and s["closed_pipeline_rows"] == 4
@@ -318,6 +328,7 @@ def test_store_three_cycle_partial_exit_counts_as_one_freeze_trade(tmp_path):
     assert store.apply_fill("s3", "THIN", "sell", 100.0, 9.0, strategy_id=PIPE)
     closed = store.get_full_closed_trades(limit=1000)
     assert len(closed) == 3
+    assert sorted(bool(t["partial_close"]) for t in closed) == [False, True, True]
     s = ffs.summarize(closed, [])
     assert s["closed_pipeline_trades"] == 1 and s["closed_pipeline_rows"] == 3
     assert s["total_realized_pnl"] == pytest.approx(sum(t["realized_pnl"] for t in closed))
@@ -338,7 +349,9 @@ def _kelly_df(n_full, *, partial_group=True, sleeve=True):
             rows.append({"trade_id": 1000 + j, "symbol": "THIN", "side": "long", "strategy": PIPE,
                          "entry_ts": pd.Timestamp("2026-11-20 15:00"),
                          "exit_ts": pd.Timestamp("2026-11-24 15:00") + pd.Timedelta(days=j),
-                         "entry_price": 100.0, "exit_price": px, "shares": q})
+                         "entry_price": 100.0, "exit_price": px, "shares": q,
+                         "notes": ("Paper bridge (partial close), reason: signal" if j < 2
+                                   else "Paper bridge, reason: signal")})
     if sleeve:
         rows.append({"trade_id": 2000, "symbol": "THIN", "side": "long", "strategy": "module/x",
                      "entry_ts": pd.Timestamp("2026-11-20 15:00"),
@@ -416,3 +429,37 @@ def test_cold_lookup_wait_is_bounded(monkeypatch):
     assert first and first[0].adv_shares == pytest.approx(1e6)
     # The timed-out answer was not cached: the next read is the real one.
     assert pl.get_liquidity("SLOW").adv_shares == pytest.approx(1e6)
+
+
+def test_readonly_store_on_an_unmigrated_db_reads_closed_trades_untagged(tmp_path):
+    """The freeze script opens a read-only store; on a database the daemon has
+    not migrated yet (no partial_close column) closed trades still read, and
+    read as untagged (never merged)."""
+    from data.paper_account_store import PaperAccountStore
+
+    url = _db(tmp_path)
+    writer = PaperAccountStore(db_url=url)
+    assert writer.apply_fill("b1", "AAA", "buy", 10.0, 10.0, strategy_id=PIPE)
+    assert writer.apply_fill("s1", "AAA", "sell", 4.0, 11.0, strategy_id=PIPE)
+    con = sqlite3.connect(str(tmp_path / "paper.db"))
+    try:
+        con.execute("ALTER TABLE paper_closed_trades DROP COLUMN partial_close")
+        con.commit()
+    finally:
+        con.close()
+    ro = PaperAccountStore(db_url=url, readonly=True)
+    (row,) = ro.get_full_closed_trades(limit=10)
+    assert row["symbol"] == "AAA" and row["partial_close"] is None
+
+
+def test_orchestrator_probe_count_counts_a_round_trip_once(monkeypatch, tmp_path):
+    import main_orchestrator as mo
+    from data.paper_account_store import PaperAccountStore
+
+    store = PaperAccountStore()  # the root conftest redirects it to a temp DB
+    assert store.apply_fill("b1", "THIN", "buy", 300.0, 10.0, strategy_id=PIPE)
+    for coid, status in (("s1", "partially_filled"), ("s2", "partially_filled"), ("s3", "filled")):
+        assert store.apply_fill(coid, "THIN", "sell", 100.0, 11.0, strategy_id=PIPE, status=status)
+    assert store.apply_fill("b2", "FULL", "buy", 10.0, 10.0, strategy_id=PIPE)
+    assert store.apply_fill("s4", "FULL", "sell", 10.0, 11.0, strategy_id=PIPE)
+    assert mo._model_paper_closed_count() == 2

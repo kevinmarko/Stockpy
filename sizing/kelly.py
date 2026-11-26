@@ -376,15 +376,19 @@ def _per_strategy_model_sample(closed_trades_df: pd.DataFrame, strategy_id: str)
     ``KELLY_SAMPLE_START_DATE`` do. Before 2026-11-25 this path kept every row
     tagged ``strategy_id``
     (docs/known_issues/per_strategy_kelly_sample_bypassed_model_policy_2026_11.md).
+    The partial closes of one position are one trade (``group_round_trips_df``).
     Rows missing a price or side are dropped. Never raises: an unusable frame
     is an empty sample (CONSTRAINT #6).
     """
-    from execution.model_trade_policy import filter_model_trades
+    from execution.model_trade_policy import filter_model_trades, group_round_trips_df
 
     if closed_trades_df is None or closed_trades_df.empty or "strategy" not in closed_trades_df.columns:
         return pd.DataFrame()
     own = closed_trades_df[closed_trades_df["strategy"] == strategy_id]
-    sample = filter_model_trades(own, strategy_col="strategy", since=_kelly_sample_since())
+    # One position round trip = one sample, as in aggregate_kelly_lower_bound.
+    sample = group_round_trips_df(
+        filter_model_trades(own, strategy_col="strategy", since=_kelly_sample_since())
+    )
     return sample.dropna(subset=["entry_price", "exit_price", "side"]).copy()
 
 

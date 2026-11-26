@@ -802,33 +802,58 @@ _ENTRY_OK_STATUSES = frozenset({"accepted", "filled", "partially_filled", "pendi
 def _model_paper_closed_count() -> int:
     """Closed ``main_pipeline`` paper trades that count as model evidence --
     the same rule Kelly uses (``execution.model_trade_policy``): the raw count
-    minus the operator's ``EXCLUDED_TRADES`` rows. Raises on a database error
+    minus the operator's ``EXCLUDED_TRADES`` rows, with the partial closes of
+    one position counted once (as the freeze count does). Raises on a database error
     so the caller fails closed."""
     from data.paper_account_store import PaperAccountStore
     from execution.model_trade_policy import EXCLUDED_TRADES, filter_model_trades
 
     store = PaperAccountStore(readonly=True)
     n = int(store.count_closed_trades(PIPELINE_STRATEGY_ID))
-    symbols = sorted({sym for (_id, sym, _entry) in EXCLUDED_TRADES})
-    if n <= 0 or not symbols:
+    if n <= 0:
         return max(0, n)
     import pandas as pd
     from sqlalchemy import bindparam, inspect as _sa_inspect, text
 
     try:
-        has_table = _sa_inspect(store.engine).has_table("paper_closed_trades")
+        insp = _sa_inspect(store.engine)
+        has_table = insp.has_table("paper_closed_trades")
+        has_partial = has_table and "partial_close" in {
+            c["name"] for c in insp.get_columns("paper_closed_trades")
+        }
     except Exception:  # noqa: BLE001 -- same read-only semantics as count_closed_trades
-        has_table = False
+        has_table = has_partial = False
     if not has_table:
         return n
-    query = text(
-        "SELECT trade_id, symbol, strategy_id, entry_ts FROM paper_closed_trades "
-        "WHERE strategy_id = :sid AND symbol IN :syms"
-    ).bindparams(bindparam("syms", expanding=True))
-    with store.engine.connect() as conn:
-        frame = pd.read_sql_query(query, conn, params={"sid": PIPELINE_STRATEGY_ID, "syms": symbols})
-    excluded = len(frame) - len(filter_model_trades(frame, strategy_col="strategy_id", ledger="paper"))
-    return max(0, n - int(excluded))
+    symbols = sorted({sym for (_id, sym, _entry) in EXCLUDED_TRADES})
+    if symbols:
+        query = text(
+            "SELECT trade_id, symbol, strategy_id, entry_ts FROM paper_closed_trades "
+            "WHERE strategy_id = :sid AND symbol IN :syms"
+        ).bindparams(bindparam("syms", expanding=True))
+        with store.engine.connect() as conn:
+            frame = pd.read_sql_query(query, conn, params={"sid": PIPELINE_STRATEGY_ID, "syms": symbols})
+        n -= len(frame) - len(filter_model_trades(frame, strategy_col="strategy_id", ledger="paper"))
+    if has_partial:
+        # One position round trip counts once (the freeze count's rule,
+        # execution/model_trade_policy.py::merge_round_trips): only positions
+        # with a close tagged partial_close can merge, so read just those.
+        from execution.model_trade_policy import merge_round_trips
+
+        query = text(
+            "SELECT trade_id, symbol, strategy_id, side, qty, entry_ts, exit_ts, partial_close "
+            "FROM paper_closed_trades WHERE strategy_id = :sid AND symbol IN ("
+            "SELECT symbol FROM paper_closed_trades WHERE strategy_id = :sid AND partial_close = :yes)"
+        )
+        with store.engine.connect() as conn:
+            frame = pd.read_sql_query(query, conn, params={"sid": PIPELINE_STRATEGY_ID, "yes": True})
+        if not frame.empty:
+            kept = filter_model_trades(frame, strategy_col="strategy_id", ledger="paper")
+            rows = kept.to_dict("records")
+            for r in rows:
+                r["partial_close"] = None if pd.isna(r.get("partial_close")) else bool(r["partial_close"])
+            n -= len(rows) - len(merge_round_trips(rows, strategy_key="strategy_id", qty_key="qty"))
+    return max(0, int(n))
 
 
 def _kelly_ledger_has_model_history() -> bool:

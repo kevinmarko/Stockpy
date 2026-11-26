@@ -17,7 +17,7 @@ from datetime import datetime, timezone, date
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 
-from sqlalchemy import Column, Integer, String, Float, DateTime, case, inspect, literal, text, Text, func
+from sqlalchemy import Boolean, Column, Integer, String, Float, DateTime, case, inspect, literal, text, Text, func
 from sqlalchemy.orm import declarative_base, defer, deferred, sessionmaker
 
 from db_config import resolve_database_url, create_db_engine, session_scope
@@ -379,6 +379,17 @@ class PaperClosedTrade(Base):
     # the exit Action Signal and the row it came from. None when no context
     # was supplied (manual closes, rolls, expiry, pre-2026-10 rows).
     exit_context_json = Column(Text, nullable=True)
+    # True when this close left part of the position open (a partial fill of
+    # an exit capped by the paper participation cap, or a trim): the next
+    # close(s) of the same position (strategy_id, symbol, side, entry_ts)
+    # complete ONE round trip, which the freeze count and Kelly merge
+    # (execution/model_trade_policy.py::merge_round_trips). NULL on rows
+    # written before 2026-11-26 -- never back-filled, so no existing trade is
+    # regrouped.
+    # Deferred: never in a plain SELECT, so a read-only store on a database
+    # the writer has not migrated yet keeps working (get_full_closed_trades
+    # reads it only when the column exists).
+    partial_close = deferred(Column(Boolean, nullable=True))
 
     # Retrospective Learning Loop (M1) additive fields
     entry_snapshot_id = Column(String(64), nullable=True)
@@ -789,6 +800,7 @@ class PaperAccountStore:
                         ("bridge_error", "TEXT"),
                         ("bridged_at", "DATETIME"),
                         ("exit_context_json", "TEXT"),
+                        ("partial_close", "BOOLEAN"),
                     ]
                     for col_name, col_type in new_cols:
                         if col_name not in existing:
@@ -3688,6 +3700,9 @@ class PaperAccountStore:
         )
 
         entry_snapshot_id = getattr(pos, "entry_snapshot_id", None)
+        # Every caller runs this BEFORE it reduces pos.qty: a close smaller
+        # than the open qty leaves part of the position open.
+        partial_close = closed_qty_abs < open_qty_abs - _QTY_EPSILON
         bridge_enabled = bool(getattr(settings, "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", False))
         # Decided after the flush below, once the paper trade_id exists (the
         # EXCLUDED_TRADES match uses it).
@@ -3711,6 +3726,7 @@ class PaperAccountStore:
             close_reason=close_reason,
             leg_group_id=None,
             exit_context_json=exit_context_json,
+            partial_close=partial_close,
             entry_snapshot_id=entry_snapshot_id,
             bridge_status="disabled" if not bridge_enabled else "not_attempted",
             bridged_trade_id=None,
@@ -3793,7 +3809,8 @@ class PaperAccountStore:
                             shares=closed_qty_abs,
                             strategy=pos.strategy_id,
                             notes=(
-                                f"Paper bridge, reason: {close_reason}; exit_price is net "
+                                ("Paper bridge (partial close), " if partial_close else "Paper bridge, ")
+                                + f"reason: {close_reason}; exit_price is net "
                                 f"of costs (fill {float(exit_price):.6g})"
                             )[:255],
                             conviction=conviction_val,
@@ -3919,6 +3936,30 @@ class PaperAccountStore:
                 })
         return results
 
+    def _partial_close_flags(self, session, trade_ids: List[Any]) -> Dict[Any, Optional[bool]]:
+        """``{trade_id: partial_close}`` for ``trade_ids``; empty when the
+        column does not exist yet (a read-only store on an unmigrated
+        database) or cannot be read -- rows then read as untagged (None),
+        which only ever means "not merged", never a wrong merge."""
+        if not trade_ids:
+            return {}
+        try:
+            cols = {c["name"] for c in inspect(self.engine).get_columns("paper_closed_trades")}
+            if "partial_close" not in cols:
+                return {}
+            out: Dict[Any, Optional[bool]] = {}
+            ids = list(trade_ids)
+            for i in range(0, len(ids), 500):
+                for tid, flag in (
+                    session.query(PaperClosedTrade.trade_id, PaperClosedTrade.partial_close)
+                    .filter(PaperClosedTrade.trade_id.in_(ids[i:i + 500]))
+                ):
+                    out[tid] = None if flag is None else bool(flag)
+            return out
+        except Exception as exc:  # noqa: BLE001 - untagged, never a fabricated tag
+            logger.debug("paper_closed_trades.partial_close unreadable: %s", exc)
+            return {}
+
     def get_full_closed_trades(self, symbol: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
         """Realized-PnL history for flattened/expired/rolled paper positions.
 
@@ -3943,8 +3984,10 @@ class PaperAccountStore:
             if symbol:
                 q = q.filter_by(symbol=symbol.upper())
             q = q.order_by(PaperClosedTrade.exit_ts.desc()).limit(limit)
+            rows = q.all()
+            partial_by_id = self._partial_close_flags(session, [t.trade_id for t in rows])
 
-            for t in q.all():
+            for t in rows:
                 entry_ts = t.entry_ts.replace(tzinfo=timezone.utc).isoformat() if t.entry_ts else None
                 exit_ts = t.exit_ts.replace(tzinfo=timezone.utc).isoformat()
                 results.append({
@@ -3965,6 +4008,7 @@ class PaperAccountStore:
                     "holding_period_days": t.holding_period_days,
                     "close_reason": t.close_reason,
                     "exit_context_json": self.closed_trade_exit_context(t),
+                    "partial_close": partial_by_id.get(t.trade_id),
                     "leg_group_id": t.leg_group_id,
                     "entry_snapshot_id": t.entry_snapshot_id,
                     "bridge_status": t.bridge_status,
