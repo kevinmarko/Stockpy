@@ -296,6 +296,12 @@ def _option_mark_per_share(
 
 Base = declarative_base()
 
+#: The two paper ledgers (``PaperAccountStore(ledger=...)``): the main FMP paper
+#: account and the separate paper-lab ledger (execution/paper_lab_ledger.py).
+LEDGER_MAIN = "main"
+LEDGER_LAB = "lab"
+_LEDGERS = frozenset({LEDGER_MAIN, LEDGER_LAB})
+
 class PaperAccount(Base):
     __tablename__ = 'paper_account'
     
@@ -644,12 +650,48 @@ _READ_INDEX_DDL = (
 class PaperAccountStore:
 
     def __init__(self, db_url: Optional[str] = None, *, readonly: bool = False,
-                 shared_engine: bool = False):
+                 shared_engine: bool = False, ledger: str = "main",
+                 starting_cash: Optional[float] = None):
         """``shared_engine=True`` (read-only only) binds to
         :func:`shared_readonly_engine` instead of building a private engine;
-        :meth:`release` then leaves it open for the other readers."""
+        :meth:`release` then leaves it open for the other readers.
+
+        ``ledger`` (2026-11-25, ``execution/paper_lab_ledger.py``) says which
+        paper ledger this database is. ``"main"`` (default) is the main FMP
+        paper account, unchanged except that it refuses every ``lab/``
+        strategy id. ``"lab"`` is the separate paper-lab ledger: it accepts
+        ONLY ``lab/`` ids, never starts the transactions_store bridge, and may
+        not be built on the main database. Each ledger is its own database
+        file, so its one ``paper_account`` row is its own cash.
+
+        ``starting_cash`` seeds the ``paper_account`` row when it is first
+        created (and is ``reset_account``'s default). None =
+        ``settings.FMP_PAPER_STARTING_CASH``, as before. Must be finite and > 0.
+        """
         if shared_engine and not readonly:
             raise ValueError("shared_engine requires readonly=True")
+        if ledger not in _LEDGERS:
+            raise ValueError(f"unknown paper ledger {ledger!r}; expected one of {sorted(_LEDGERS)}")
+        if starting_cash is not None:
+            try:
+                _sc = float(starting_cash)
+            except (TypeError, ValueError):
+                _sc = float("nan")
+            if not (math.isfinite(_sc) and _sc > 0.0):
+                raise ValueError(f"starting_cash must be a finite number > 0, got {starting_cash!r}")
+            starting_cash = _sc
+        self._ledger = ledger
+        self._starting_cash = starting_cash
+        if ledger == LEDGER_LAB:
+            if not db_url:
+                raise ValueError("the lab ledger needs an explicit db_url (execution/paper_lab_ledger.py)")
+            from db_config import same_database
+
+            if same_database(db_url, resolve_database_url()):
+                raise ValueError(
+                    "the lab ledger may not use the main paper database: its cash would be "
+                    "the main account's cash"
+                )
         db_url = db_url or resolve_database_url()
         self._readonly = readonly
         self._shared_engine = shared_engine
@@ -691,8 +733,47 @@ class PaperAccountStore:
         if not readonly:
             self._ensure_account_exists()
             self._ensure_read_indexes()
-            if getattr(settings, "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", False):
+            # The lab ledger never feeds transactions_store (Kelly), whatever
+            # the bridge setting says: lab trades are not model outcomes.
+            if (self._ledger == LEDGER_MAIN
+                    and getattr(settings, "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", False)):
                 self._init_transactions_bridge(db_url)
+
+    @property
+    def ledger(self) -> str:
+        """``"main"`` or ``"lab"`` (see ``__init__``)."""
+        return self._ledger
+
+    def _seed_cash(self) -> float:
+        """Cash a new ``paper_account`` row starts with."""
+        if self._starting_cash is not None:
+            return float(self._starting_cash)
+        return float(settings.FMP_PAPER_STARTING_CASH)
+
+    def _ledger_refusal(self, strategy_id: Optional[str]) -> Optional[str]:
+        """Why ``strategy_id`` may not trade on this ledger, or None.
+
+        The main ledger refuses every ``lab/`` id; the lab ledger accepts only
+        ``lab/`` ids. Nothing is written for a refused order: a refused id
+        never leaves a row in the other ledger's database."""
+        from execution.lab_sleeve_ids import is_lab_strategy
+
+        is_lab = is_lab_strategy(strategy_id)
+        if self._ledger == LEDGER_MAIN and is_lab:
+            return (f"strategy_id {strategy_id!r} is a lab sleeve; lab sleeves trade only "
+                    "the paper-lab ledger (execution/paper_lab_ledger.py)")
+        if self._ledger == LEDGER_LAB and not is_lab:
+            return (f"strategy_id {strategy_id!r} is not a lab sleeve; the paper-lab "
+                    "ledger accepts only lab/<group>/<arm> ids")
+        return None
+
+    def _refuse_wrong_ledger(self, client_order_id: str, strategy_id: Optional[str]) -> bool:
+        """Log and return True when ``strategy_id`` is refused on this ledger."""
+        reason = self._ledger_refusal(strategy_id)
+        if reason is None:
+            return False
+        logger.error("Paper %s ledger refused order %s: %s", self._ledger, client_order_id, reason)
+        return True
 
     def release(self) -> None:
         """Release this store's connection pool when it owns one; a shared
@@ -829,7 +910,7 @@ class PaperAccountStore:
         with session_scope(self.Session) as session:
             acc = session.query(PaperAccount).filter_by(id=1).first()
             if not acc:
-                acc = PaperAccount(id=1, cash_balance=settings.FMP_PAPER_STARTING_CASH)
+                acc = PaperAccount(id=1, cash_balance=self._seed_cash())
                 session.add(acc)
 
     def _migrate_paper_positions_schema(self) -> None:
@@ -1647,12 +1728,13 @@ class PaperAccountStore:
     def reset_account(self, starting_cash: Optional[float] = None) -> None:
         """
         Deletes all PaperPosition and PaperOrder rows. Resets cash balance to
-        `starting_cash` if provided, otherwise to FMP_PAPER_STARTING_CASH.
+        `starting_cash` if provided, otherwise to this ledger's seed (the
+        constructor's ``starting_cash``, else FMP_PAPER_STARTING_CASH).
         """
         if self._readonly:
             raise RuntimeError("Cannot reset account in readonly mode.")
 
-        cash_value = starting_cash if starting_cash is not None else settings.FMP_PAPER_STARTING_CASH
+        cash_value = starting_cash if starting_cash is not None else self._seed_cash()
 
         with session_scope(self.Session) as session:
             session.query(PaperPosition).delete()
@@ -1791,6 +1873,9 @@ class PaperAccountStore:
         """Records an entry decision snapshot for an opening paper trade."""
         if self._readonly:
             raise RuntimeError("Cannot record entry snapshot in readonly mode.")
+        _refusal = self._ledger_refusal(strategy_id or "untagged")
+        if _refusal is not None:
+            raise ValueError(f"paper {self._ledger} ledger: {_refusal}")
 
         snap_id = snapshot_id or f"snap_{uuid.uuid4().hex[:16]}"
         indicators_json = key_indicators_json or (json.dumps(key_indicators) if key_indicators else None)
@@ -1912,6 +1997,8 @@ class PaperAccountStore:
         """
         if self._readonly:
             raise RuntimeError("Cannot apply fill in readonly mode.")
+        if self._refuse_wrong_ledger(client_order_id, strategy_id):
+            return False
         close_reason_val = self._normalize_close_reason(close_reason, default="flatten")
             
         side = side.lower().strip()
@@ -2208,6 +2295,8 @@ class PaperAccountStore:
         """
         if self._readonly:
             raise RuntimeError("Cannot apply fill in readonly mode.")
+        if self._refuse_wrong_ledger(client_order_id, strategy_id):
+            return False
 
         with session_scope(self.Session) as session:
             acc = session.query(PaperAccount).filter_by(id=1).with_for_update().first()
@@ -2448,6 +2537,8 @@ class PaperAccountStore:
         """
         if self._readonly:
             raise RuntimeError("Cannot apply fill in readonly mode.")
+        if self._refuse_wrong_ledger(client_order_id, strategy_id):
+            return False
 
         # Combine close and open legs
         all_legs = []
@@ -3419,6 +3510,10 @@ class PaperAccountStore:
         """
         if self._readonly:
             raise RuntimeError("Cannot retag position in readonly mode.")
+        for _sid in (from_strategy_id, to_strategy_id):
+            _refusal = self._ledger_refusal(_sid)
+            if _refusal is not None:
+                raise ValueError(f"paper {self._ledger} ledger: {_refusal}")
 
         symbol_u = symbol.upper().strip()
 
@@ -3594,6 +3689,12 @@ class PaperAccountStore:
 
         if is_rule_arm_strategy(sid):
             return "excluded: rule-arm paper trade: isolated from the Kelly ledger"
+        # Paper-lab sleeves (execution/lab_sleeve_ids.py) trade their own ledger,
+        # which never starts the bridge; refused here too, by name.
+        from execution.lab_sleeve_ids import is_lab_strategy
+
+        if is_lab_strategy(sid):
+            return "excluded: paper-lab sleeve: lab trades never reach the Kelly ledger"
         if not is_model_strategy(pos.strategy_id):
             return f"excluded: strategy_id {sid!r} is not in the MODEL_TRADE_STRATEGIES allowlist"
         ruled_out = excluded_trade_reason(

@@ -1313,6 +1313,10 @@ def _session_baseline_store_isolation(tmp_path_factory) -> Any:
     mp.setattr(_rsp, "resolve_database_url", _redirect_default_db_url(
         _rsp, f"sqlite:///{base / 'session_rule_study_promotion.db'}"))
     mp.setenv(_rf.PATH_OVERRIDE_ENV_VAR, str(base / _rf.STORE_FILENAME))
+    # The separate paper-lab ledger (OrchestratorDaemon.start() seeds it).
+    import execution.paper_lab_ledger as _pll
+    _session_lab_url = f"sqlite:///{base / 'session_paper_lab.db'}"
+    mp.setattr(_pll, "resolve_paper_lab_database_url", lambda: (_session_lab_url, None))
     try:
         yield
     finally:
@@ -1565,6 +1569,21 @@ def _isolate_paper_and_transactions_db_in_tests(monkeypatch: pytest.MonkeyPatch,
 
     monkeypatch.setattr(_pas, "resolve_database_url", lambda: isolated_url)
     monkeypatch.setattr(_ts, "resolve_database_url", lambda: isolated_url)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_paper_lab_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Point the paper-lab ledger (execution/paper_lab_ledger.py) at a private
+    per-test temp file, so no test can create or write the operator's real
+    ``LOCAL_DATA_ROOT/paper_lab.db`` (the PR 872 contamination class, see
+    ``_isolate_paper_and_transactions_db_in_tests`` above). The file differs
+    from that fixture's main paper DB, so the two ledgers stay two databases
+    in every test, as in production. Tests of the resolver itself call
+    ``db_config.resolve_paper_lab_database_url`` directly."""
+    import execution.paper_lab_ledger as _pll
+
+    lab_url = f"sqlite:///{tmp_path / 'pytest_isolated_paper_lab.db'}"
+    monkeypatch.setattr(_pll, "resolve_paper_lab_database_url", lambda: (lab_url, None))
 
 
 @pytest.fixture(autouse=True)

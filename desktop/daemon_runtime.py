@@ -556,6 +556,7 @@ class OrchestratorDaemon:
         )
         self._mark_interrupted_runs()
         self._ensure_live_trade_proposals_table()
+        self._ensure_paper_lab_ledger()
         self._start_finbert_preload()
         # Synthetic-data gate (pipeline/synthetic_gate.py): every cycle on this
         # engine computes but writes nothing (no queue, snapshot, dashboards,
@@ -1114,6 +1115,20 @@ class OrchestratorDaemon:
                 "OrchestratorDaemon: could not mark leftover RUNNING runs as "
                 "interrupted (%s); they keep showing 'running' in run history.", exc,
             )
+
+    @staticmethod
+    def _ensure_paper_lab_ledger() -> None:
+        """Create and seed the separate paper-lab ledger if it does not exist
+        yet (execution/paper_lab_ledger.py), so the Paper Broker screen shows
+        it before the lab's first trade. Seeds PAPER_LAB_STARTING_CASH once,
+        never re-seeds, places no orders. Paper only. Best-effort; never raises."""
+        try:
+            from execution.paper_lab_ledger import ensure_lab_ledger
+
+            if not ensure_lab_ledger():
+                logger.info("OrchestratorDaemon: paper-lab ledger not opened (disabled or unavailable).")
+        except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
+            logger.warning("OrchestratorDaemon: could not ensure the paper-lab ledger: %s", exc)
 
     @staticmethod
     def _ensure_live_trade_proposals_table() -> None:

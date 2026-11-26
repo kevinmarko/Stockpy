@@ -4501,12 +4501,26 @@ export interface PaperSessionStatus {
  * `unpriced_symbols` lists positions with no live mark; while it is non-empty,
  * `equity` values those positions at cost basis.
  */
+/** Which paper ledger a Paper Broker read is for (`?ledger=`): the main FMP paper account
+ *  (default) or the separate paper-lab ledger (execution/paper_lab_ledger.py). */
+export type PaperLedger = "main" | "lab";
+
 export interface PaperBrokerAccount {
   equity: number | null;
   cash: number | null;
   buying_power: number | null;
   unpriced_symbols?: string[] | null;
   error?: string | null;
+  // ---- Lab ledger only (`?ledger=lab`); absent on the main account. ----
+  ledger?: PaperLedger;
+  /** PAPER_LAB_START_DATE (YYYY-MM-DD): first session the lab sleeves may trade. */
+  start_date?: string | null;
+  /** Whether today is on or after start_date; null when the date is unreadable. */
+  started?: boolean | null;
+  /** PAPER_LAB_STARTING_CASH: configuration, never shown as equity. */
+  configured_starting_cash?: number | null;
+  /** PAPER_LAB_ARM_CASH: notional each lab arm starts with. */
+  arm_cash?: number | null;
 }
 
 export interface PaperBrokerPosition {
