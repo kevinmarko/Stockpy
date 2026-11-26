@@ -3005,9 +3005,15 @@ class PaperAccountStore:
         FILLED order and applied split. ``qty`` is None with ``how`` =
         ``opened_after`` / ``not_held`` (nothing to do), or ``entry_ts_unknown``
         (an open position with no ``entry_ts`` and no order at all: nothing
-        shows when it was opened, so it is never guessed)."""
-        if pos is not None and pos.entry_ts is not None and pos.entry_ts >= ex_start:
-            return None, "opened_after"
+        shows when it was opened, so it is never guessed).
+
+        An open position whose ``entry_ts`` is on/after the ex-date is still
+        walked back when it has fills since: the strategy may have held the
+        symbol at the prior close, closed it after the ex-date and re-opened
+        it before this event was processed (``how`` =
+        ``reopened_after_ex_date``). Only today's ``entry_ts`` is new; the
+        order history still shows the prior-close holding."""
+        reopened = pos is not None and pos.entry_ts is not None and pos.entry_ts >= ex_start
         if pos is not None and pos.entry_ts is None:
             any_order = (
                 session.query(PaperOrder.client_order_id)
@@ -3018,11 +3024,15 @@ class PaperAccountStore:
             if any_order is None:
                 return None, "entry_ts_unknown"
         events = self._ca_events_after(session, sym, sid, ex_start, need_price=False) or []
+        if reopened and not any(k == "fill" for _t, _o, k, _a, _p in events):
+            return None, "opened_after"   # no fills to walk back: opened after, nothing else known
         q = float(pos.qty) if pos is not None else 0.0
         for _ts, _o, kind, a, _px in reversed(events):
             q = q / a if kind == "split" else q - a
         if not math.isfinite(q) or abs(q) < _QTY_EPSILON:
-            return None, "not_held"
+            return None, "opened_after" if reopened else "not_held"
+        if reopened:
+            return q, "reopened_after_ex_date"
         how = "held" if (pos is not None and pos.entry_ts is not None) else "held_per_order_history"
         return q, how
 
@@ -3130,9 +3140,14 @@ class PaperAccountStore:
         price: ``entry_price``, ``realized_pnl`` (shifted by the entry-price
         difference x qty, costs unchanged) and ``realized_pnl_pct``. The
         closes are matched to the replay's reductions in time order; a count
-        or quantity mismatch corrects nothing (None). A close already copied
-        into ``transactions_store`` (the Kelly sample) is corrected here
-        only and reported as ``kelly_row_not_corrected``."""
+        or quantity mismatch corrects nothing (None).
+
+        A close already bridged into ``transactions_store`` (the Kelly
+        sample) has that row's ``entry_price`` corrected too, in the same
+        transaction (operator decision 2026-11-26): ``kelly_row_corrected`` =
+        its trade id. If that correction is refused or fails, the paper
+        correction stands and the row is reported as
+        ``kelly_row_correction_failed`` (flagged for review, never silent)."""
         closes = self._old_basis_closes(session, sym, sid, ex_start)[:len(reductions)]
         if len(closes) != len(reductions):
             return None
@@ -3148,12 +3163,47 @@ class PaperAccountStore:
             t.realized_pnl = old_pnl + delta
             notional = abs(new_entry) * qty
             t.realized_pnl_pct = t.realized_pnl / notional if notional >= 1e-12 else None
+            kelly_ok, kelly_failed, kelly_error = None, None, None
+            if t.bridge_status == "bridged" and t.bridged_trade_id is not None:
+                kelly_ok, kelly_error = self._correct_bridged_kelly_row(
+                    session, t, sym, ex_start, old_entry, new_entry, qty)
+                if kelly_ok is None:
+                    kelly_failed = t.bridged_trade_id
             out.append({"trade_id": t.trade_id, "strategy_id": sid, "old_entry": old_entry,
                         "new_entry": new_entry, "old_realized_pnl": old_pnl,
                         "new_realized_pnl": t.realized_pnl,
-                        "kelly_row_not_corrected": (t.bridged_trade_id
-                                                    if t.bridge_status == "bridged" else None)})
+                        "kelly_row_corrected": kelly_ok,
+                        "kelly_row_correction_failed": kelly_failed,
+                        "kelly_row_correction_error": kelly_error})
         return out
+
+    def _correct_bridged_kelly_row(self, session, t: "PaperClosedTrade", sym: str, ex_start: datetime,
+                                   old_entry: float, new_entry: float,
+                                   qty: float) -> Tuple[Optional[int], Optional[str]]:
+        """Correct the ``transactions_store`` row a re-booked paper close was
+        bridged into (``(trade_id, None)``), inside a SAVEPOINT so a refusal
+        or DB error undoes only this write and leaves the paper correction
+        and the outer transaction intact (``(None, error)``, logged)."""
+        tid = int(t.bridged_trade_id)
+        if self._transactions_store is None:
+            err = "transactions_store bridge unavailable"
+        else:
+            try:
+                with session.begin_nested():
+                    self._transactions_store.correct_split_rebooked_entry(
+                        tid, symbol=sym, shares=qty, expected_old_entry=old_entry,
+                        new_entry=new_entry,
+                        reason=(f"late stock split {sym} ex {ex_start.date().isoformat()}: paper close "
+                                f"{t.trade_id} re-booked on the new share basis"),
+                        session=session)
+                return tid, None
+            except Exception as exc:  # noqa: BLE001 -- flagged below, never silent
+                err = f"{type(exc).__name__}: {exc}"[:200]
+        logger.error(
+            "Paper split %s: paper close %s was re-booked but its Kelly ledger row %s "
+            "(transactions_store) was NOT corrected: %s. Operator review "
+            "(docs/known_issues/paper_corporate_actions_2026_11.md).", sym, t.trade_id, tid, err)
+        return None, err
 
     @staticmethod
     def _adjust_entry_snapshot_for_split(session, snapshot_id: Optional[str], ratio: float,
@@ -3281,13 +3331,17 @@ class PaperAccountStore:
                 else:
                     corrected = fixed
                     notes.append(f"closed_trades_corrected={len(fixed)}")
-                    kelly = [c["kelly_row_not_corrected"] for c in fixed if c["kelly_row_not_corrected"]]
-                    if kelly:
-                        notes.append(f"kelly_ledger_rows_not_corrected={len(kelly)}")
-                        logger.error(
-                            "Paper split %s %s: %d corrected close(s) of %s were already in "
-                            "transactions_store (Kelly sample rows %s) and are NOT corrected there "
-                            "(operator decision).", sym, ex, len(kelly), sid, kelly)
+                    kelly_ok = [c["kelly_row_corrected"] for c in fixed if c["kelly_row_corrected"]]
+                    kelly_bad = [c["kelly_row_correction_failed"] for c in fixed
+                                 if c["kelly_row_correction_failed"]]
+                    if kelly_ok:
+                        notes.append(f"kelly_ledger_rows_corrected={len(kelly_ok)}")
+                        logger.warning(
+                            "Paper split %s %s: %d Kelly ledger row(s) of %s corrected with the "
+                            "re-booked closes (transactions_store trades %s; audit in "
+                            "trade_corrections).", sym, ex, len(kelly_ok), sid, kelly_ok)
+                    if kelly_bad:
+                        notes.append(f"kelly_ledger_rows_correction_failed={len(kelly_bad)}")
             final_open = replay["final"] is not None
             if final_open and pos is None:
                 # Reinstate the split shares the old share count closed out of
@@ -3307,7 +3361,11 @@ class PaperAccountStore:
                     "split shares are reinstated as an open position.", sym, ex, sid)
             if final_open:
                 pos.qty, pos.avg_entry_price = replay["final"]
-        if final_open and not self._adjust_entry_snapshot_for_split(
+        if final_open and pos.entry_ts is not None and pos.entry_ts >= ex_start:
+            # Re-opened after the ex-date: its entry snapshot was taken at a
+            # post-split price already; dividing it again would corrupt it.
+            notes.append("entry_snapshot_post_ex_unchanged")
+        elif final_open and not self._adjust_entry_snapshot_for_split(
                 session, pos.entry_snapshot_id, ratio, sym, ex):
             notes.append("no_entry_snapshot")
         out["closed_trades_corrected"].extend(corrected)
@@ -3647,6 +3705,7 @@ class PaperAccountStore:
                 .filter((PaperCorporateActionEffect.status == CA_EFFECT_SKIPPED)
                         | PaperCorporateActionEffect.reason.like("%closed_trades_unmatched%")
                         | PaperCorporateActionEffect.reason.like("%kelly_ledger_rows_not_corrected%")
+                        | PaperCorporateActionEffect.reason.like("%kelly_ledger_rows_correction_failed%")
                         | PaperCorporateActionEffect.reason.like("%split_type_blank%"))
                 .order_by(PaperCorporateActionEffect.ex_date.desc(), PaperCorporateActionEffect.id.desc())
                 .limit(int(limit))

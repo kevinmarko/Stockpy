@@ -265,3 +265,79 @@ def test_close_trade_refuses_unusable_exit_price(bad):
     with pytest.raises(ValueError, match="exit_price"):
         store.close_trade(tid, exit_ts=datetime(2026, 6, 21), exit_price=bad)
     assert len(store.open_trades_df()) == 1  # still open, nothing written
+
+
+class TestCorrectSplitRebookedEntry:
+    """The one sanctioned rewrite of a trades row (late stock split re-booking,
+    operator decision 2026-11-26): entry_price only, audited, refused unless
+    the row is exactly the expected one."""
+
+    def _store(self):
+        url = "sqlite:///" + os.path.join(tempfile.mkdtemp(prefix="tx_corr_"), "t.db")
+        store = TransactionsStore(db_url=url)
+        tid = store.record_trade("X", "long", datetime(2026, 1, 5), 100.0, 40.0, strategy="main_pipeline")
+        store.close_trade(tid, datetime(2026, 3, 2), 25.0)
+        other = store.record_trade("Y", "long", datetime(2026, 1, 5), 50.0, 10.0, strategy="main_pipeline")
+        store.close_trade(other, datetime(2026, 2, 2), 55.0)
+        return store, tid
+
+    def _audit(self, store):
+        from sqlalchemy import text
+        with store.engine.connect() as c:
+            return [dict(r._mapping) for r in c.execute(text("SELECT * FROM trade_corrections"))]
+
+    def test_rewrites_entry_price_only_and_audits(self):
+        store, tid = self._store()
+        before = store.closed_trades_df().set_index("trade_id")
+        store.correct_split_rebooked_entry(tid, symbol="x", shares=40.0, expected_old_entry=100.0,
+                                           new_entry=25.0, reason="late split X")
+        after = store.closed_trades_df().set_index("trade_id")
+        assert after.loc[tid, "entry_price"] == 25.0
+        pd.testing.assert_frame_equal(after.drop(columns="entry_price"), before.drop(columns="entry_price"))
+        assert after.drop(index=tid).equals(before.drop(index=tid))
+        audit = self._audit(store)
+        assert [(a["trade_id"], a["field"], a["old_value"], a["new_value"], a["reason"]) for a in audit] == \
+            [(tid, "entry_price", 100.0, 25.0, "late split X")]
+
+    @pytest.mark.parametrize("kw, msg", [
+        (dict(symbol="Z"), "is X, not Z"),
+        (dict(shares=41.0), "shares"),
+        (dict(expected_old_entry=99.0), "already corrected"),
+        (dict(new_entry=0.0), "finite number > 0"),
+        (dict(new_entry=float("nan")), "finite number > 0"),
+        (dict(reason=" "), "reason"),
+    ])
+    def test_refuses_a_row_that_is_not_the_expected_one(self, kw, msg):
+        store, tid = self._store()
+        args = dict(symbol="X", shares=40.0, expected_old_entry=100.0, new_entry=25.0, reason="r")
+        args.update(kw)
+        before = store.closed_trades_df()
+        with pytest.raises(ValueError, match=msg):
+            store.correct_split_rebooked_entry(tid, **args)
+        pd.testing.assert_frame_equal(store.closed_trades_df(), before)
+        assert self._audit(store) == []
+
+    def test_refuses_open_unknown_and_a_second_correction(self):
+        store, tid = self._store()
+        open_id = store.record_trade("X", "long", datetime(2026, 1, 5), 100.0, 40.0)
+        with pytest.raises(ValueError, match="still open"):
+            store.correct_split_rebooked_entry(open_id, symbol="X", shares=40.0, expected_old_entry=100.0,
+                                               new_entry=25.0, reason="r")
+        with pytest.raises(ValueError, match="not found"):
+            store.correct_split_rebooked_entry(9999, symbol="X", shares=40.0, expected_old_entry=100.0,
+                                               new_entry=25.0, reason="r")
+        store.correct_split_rebooked_entry(tid, symbol="X", shares=40.0, expected_old_entry=100.0,
+                                           new_entry=25.0, reason="r")
+        with pytest.raises(ValueError, match="already corrected"):
+            store.correct_split_rebooked_entry(tid, symbol="X", shares=40.0, expected_old_entry=100.0,
+                                               new_entry=6.25, reason="r")
+        assert len(self._audit(store)) == 1
+
+    def test_readonly_and_offline_refuse(self):
+        store, tid = self._store()
+        ro = TransactionsStore(db_url=str(store.engine.url), readonly=True)
+        with pytest.raises(RuntimeError):
+            ro.correct_split_rebooked_entry(tid, symbol="X", shares=40.0, expected_old_entry=100.0,
+                                            new_entry=25.0, reason="r")
+        with pytest.raises(RuntimeError):
+            _OfflineTransactionsStore().correct_split_rebooked_entry(tid)
