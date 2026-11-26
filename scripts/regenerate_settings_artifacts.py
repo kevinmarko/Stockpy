@@ -79,6 +79,18 @@ FRESHNESS_TESTS: tuple[str, ...] = (
     "tests/test_measure_settings_census.py::TestCommittedArtifactIsFresh",
     "tests/test_settings_liveness.py::TestCommittedArtifactIsFresh",
 )
+# Tests that are not freshness guards but whose subject is what the artifacts record. They now
+# compute liveness / census live (tests/_live_settings_artifacts.py), so a new artifact cannot turn
+# them red by itself; they are in the push gate anyway so the nightly job never lands a tree on
+# which a settings guardrail is already failing (it would otherwise surface on an unrelated PR).
+DEPENDENT_TESTS: tuple[str, ...] = (
+    "tests/test_settings_keysets.py::TestLivenessCrossReference",
+    "tests/test_settings_keysets.py::TestHandSetMarkerDrift",
+    "tests/test_settings_reference.py::TestSettingsReferenceEndpoint::test_no_no_op_promoted_to_tunables",
+    "tests/test_settings_reference.py::TestSettingsReferenceEndpoint::test_no_no_op_in_reference_write_index_live",
+    "tests/test_settings_reference.py::TestReferenceWriteIndexDerivation",
+)
+VERIFY_TESTS: tuple[str, ...] = (*FRESHNESS_TESTS, *DEPENDENT_TESTS)
 CHECK_ENV = "STOCKPY_CHECK_GENERATED_ARTIFACTS"
 COMMIT_SUBJECT = "chore: nightly regeneration of settings census/liveness artifacts"
 
@@ -149,7 +161,14 @@ def regenerate(
     called with the attempt number right before each push."""
     python = python or _default_python()
     if verify_cmd is None:
-        verify_cmd = (python, "-m", "pytest", *FRESHNESS_TESTS, "-q", "-p", "no:cacheprovider")
+        # Staleness is decided by the freshness tests alone: a dependent test that fails
+        # for an unrelated reason must not read as "artifacts are stale". The wider set
+        # gates the push below.
+        stale_cmd: Sequence[str] = (python, "-m", "pytest", *FRESHNESS_TESTS, "-q",
+                                    "-p", "no:cacheprovider")
+        verify_cmd = (python, "-m", "pytest", *VERIFY_TESTS, "-q", "-p", "no:cacheprovider")
+    else:
+        stale_cmd = verify_cmd
     allowed = set(artifacts)
     env = {**os.environ, "NO_VENV_REEXEC": "1", CHECK_ENV: "1"}
 
@@ -167,7 +186,7 @@ def regenerate(
             # "Stale" means what the freshness tests say it means, not "a fresh run
             # differs byte for byte": meta.git_commit changes on every commit by
             # design and those tests ignore it, so a byte diff would commit every night.
-            if _run_step(verify_cmd, worktree, env).returncode == 0:
+            if _run_step(stale_cmd, worktree, env).returncode == 0:
                 return Result(EXIT_OK, f"already fresh at {base[:12]}; nothing to commit")
 
             for gen in generators:
@@ -190,7 +209,8 @@ def regenerate(
 
             proc = _run_step(verify_cmd, worktree, env)
             if proc.returncode != 0:
-                return Result(EXIT_FAILED, "freshness check failed after regenerating: "
+                return Result(EXIT_FAILED, "freshness check failed after regenerating (the pre-push gate also runs the "
+                                           "dependent settings tests): "
                                            f"{(proc.stdout or proc.stderr).strip()[-2000:]}",
                               changed=changed)
 

@@ -10,9 +10,19 @@ from signals.base import SignalModule, SignalContext, SignalOutput
 from signals.registry import global_registry
 
 
+# Disclosed when neither the Aroon Oscillator nor the legacy trend strength
+# was reported: the 0.0 is an exclusion, not a measured trend (read by
+# is_missing_input).
+TREND_NOT_REPORTED_EXPLANATION = "0pts: Trend not scored (Aroon Oscillator and trend strength not reported)"
+
+
 class AroonTrendSignal(SignalModule):
     name = "aroon_trend"
     required_features = ["trend_strength"]
+
+    def is_missing_input(self, ticker: str, output: SignalOutput) -> bool:
+        """Neither trend input reported: the 0.0 is a placeholder (``SignalModule.is_missing_input``)."""
+        return str(getattr(output, "explanation", "")) == TREND_NOT_REPORTED_EXPLANATION
 
     def compute_vectorized(self, df: pd.DataFrame, context: SignalContext) -> pd.DataFrame:
         points = pd.Series(0.0, index=df.index)
@@ -62,6 +72,13 @@ class AroonTrendSignal(SignalModule):
             points[cond_bear_fb] = -15.0
             exps[cond_bear_fb] = "-15pts: Bearish pricing structure"
             
+        measured = pd.Series(False, index=df.index)
+        if has_aroon_osc:
+            measured |= valid_osc
+        if "trend_strength" in df.columns:
+            measured |= df["trend_strength"].notna()
+        exps[~measured] = TREND_NOT_REPORTED_EXPLANATION
+
         score = points / 15.0
         return pd.DataFrame({
             "score": score,
@@ -91,7 +108,7 @@ class AroonTrendSignal(SignalModule):
         else:
             # Fallback to legacy Trend Strength
             if pd.isna(trend_strength):
-                pass
+                exps.append(TREND_NOT_REPORTED_EXPLANATION)
             elif trend_strength >= 50.0:
                 exps.append("+10pts: Bullish technical trend (Aroon >= 50)")
                 points += 10.0

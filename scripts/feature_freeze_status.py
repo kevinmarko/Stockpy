@@ -108,10 +108,27 @@ def _exclusion_reason(trade: Dict[str, Any]) -> Optional[str]:
 
 
 def pipeline_owned(closed: List[Dict[str, Any]]) -> tuple:
-    """Split closed trades into (counted pipeline trades, excluded pipeline trades)."""
+    """Split closed trades into (counted pipeline trades, excluded pipeline trades).
+
+    One position round trip counts ONCE: the partial closes of a position
+    (same strategy_id, symbol, side, entry_ts -- e.g. an exit the paper
+    participation cap spread over several cycles, one ``paper_closed_trades``
+    row per cycle) are merged into one trade with summed P&L and qty-weighted
+    prices (``execution/model_trade_policy.py::merge_round_trips``), after the
+    main_pipeline filter and the exclusion check. A single-row close is
+    counted exactly as before."""
+    from execution.model_trade_policy import merge_round_trips
+
     own = [t for t in closed if t.get("strategy_id") == PIPELINE_STRATEGY_ID]
     excluded = [t for t in own if _exclusion_reason(t) is not None]
-    return [t for t in own if _exclusion_reason(t) is None], excluded
+    counted = [t for t in own if _exclusion_reason(t) is None]
+    return merge_round_trips(counted, strategy_key="strategy_id", qty_key="qty"), excluded
+
+
+def counted_close_rows(closed: List[Dict[str, Any]]) -> int:
+    """Raw counted ``paper_closed_trades`` rows (before the round-trip merge)."""
+    return sum(1 for t in closed
+               if t.get("strategy_id") == PIPELINE_STRATEGY_ID and _exclusion_reason(t) is None)
 
 
 def summarize(closed: List[Dict[str, Any]], open_positions: List[Any],
@@ -125,6 +142,9 @@ def summarize(closed: List[Dict[str, Any]], open_positions: List[Any],
     n_unrecorded = entry_costs_unrecorded(own)
     return {
         "closed_pipeline_trades": n,
+        # Raw counted closed-trade rows; above the count only when a position
+        # closed over several fills (merged into one round trip above).
+        "closed_pipeline_rows": counted_close_rows(closed),
         "excluded_pipeline_trades": [
             {"trade_id": t.get("trade_id"), "symbol": t.get("symbol"), "reason": _exclusion_reason(t)}
             for t in excluded
@@ -923,6 +943,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         # track record. The exit code still compares against --min (informational).
         print(f"Paper track record: {s['closed_pipeline_trades']} closed pipeline paper "
               f"trades (target {s['target_trades']}).")
+        if s.get("closed_pipeline_rows", s["closed_pipeline_trades"]) != s["closed_pipeline_trades"]:
+            print(f"  ({s['closed_pipeline_rows']} closed-trade rows: positions closed over "
+                  f"several fills count once per round trip)")
         wr = "n/a" if s["win_rate"] is None else f"{s['win_rate']:.0%}"
         pnl = "n/a" if s["total_realized_pnl"] is None else f"${s['total_realized_pnl']:,.2f}"
         if s["open_pipeline_positions"] is None:

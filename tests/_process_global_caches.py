@@ -92,6 +92,10 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     # (each test resolves its own temp DB, so tests never share one); the root
     # conftest's _reset_network_source_caches_in_tests also disposes them.
     ProcessCache("data.paper_account_store", "_SHARED_READONLY_ENGINES", "container", None),
+    # Paper-fill liquidity (ADV / volatility / profile market cap) keyed by
+    # (symbol, ET date), not by the stubbed seams a test installs.
+    ProcessCache("execution.paper_liquidity", "_CACHE", "container", None),
+    ProcessCache("execution.paper_liquidity", "_KEY_LOCKS", "container", None),
 )
 
 RESETTABLE_NAMES = frozenset(c.name for c in RESETTABLE)
@@ -207,6 +211,7 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
         "data.market_data:_fmp_bars_adjustment_warned", "data.rag_index:_faiss_threads_capped",
         "data.robinhood_login:_warned_no_xlock", "data.sentiment_sources:_UNKNOWN_SOURCES_WARNED",
         "forecasting_engine:_LATE_TF_WARNING_LOGGED", "signals.aggregator:_signal_weight_config_validated",
+        "signals.aggregator:_gate_failure_logged",  # log-once per module per cycle (macro identity)
         "signals.lgbm_ranker:_NON_DEPLOYABLE_LOGGED", "sizing.kelly:_CYCLE_WARNED",
     ),
     _PURE_MEMO: (

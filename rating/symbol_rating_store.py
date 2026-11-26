@@ -57,8 +57,8 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional
 
-from sqlalchemy import Boolean, Column, DateTime, Float, Integer, String, func, or_
-from sqlalchemy.orm import declarative_base, sessionmaker
+from sqlalchemy import Boolean, Column, DateTime, Float, Integer, String, func, inspect, literal, or_, text
+from sqlalchemy.orm import declarative_base, deferred, sessionmaker, undefer
 
 from db_config import create_db_engine, resolve_database_url, session_scope
 
@@ -96,6 +96,15 @@ class SymbolRatingEvent(Base):
     action_signal = Column(String(20), nullable=True)
     tier = Column(String(10), nullable=False)  # "GOOD" | "BAD"
     is_held = Column(Boolean, nullable=False, default=False)
+    # Whether ``is_held`` was MEASURED (2026-11, backlog B5). ``False`` = the
+    # Robinhood snapshot was unknown that cycle, so ``is_held`` (NOT NULL, so
+    # stored False) is not a fact and readers must treat the holding as
+    # unknown. ``True`` = measured. ``NULL`` = a row written before this
+    # column existed (read as measured, the old meaning). Added to existing
+    # tables by ``_ensure_held_known_column`` (additive ``ADD COLUMN``).
+    # ``deferred`` so a full-row SELECT on a not-yet-migrated table (a
+    # readonly store opened before any write-mode store) never names it.
+    held_known = deferred(Column(Boolean, nullable=True))
 
 
 class SymbolRatingStore:
@@ -117,7 +126,12 @@ class SymbolRatingStore:
         else:
             self.engine = create_db_engine(db_url)
             Base.metadata.create_all(self.engine)
+            _ensure_held_known_column(self.engine)
         self.Session = sessionmaker(bind=self.engine)
+        # Whether the table has ``held_known`` (always, once any write-mode
+        # store has run since the upgrade). Readers only name the column when
+        # it exists; without it every row reads as measured (old behaviour).
+        self._has_held_known = _table_has_held_known(self.engine)
 
     def record_ratings(self, events: List[Dict[str, Any]], *, cycle_id: Optional[str] = None) -> None:
         """Persist a whole cycle's rating events in ONE transaction.
@@ -127,8 +141,10 @@ class SymbolRatingStore:
         ``tier`` (required, must be exactly ``"GOOD"`` or ``"BAD"`` --
         raises ``ValueError`` rather than silently coercing an unexpected
         value, since a mis-typed tier would corrupt the consecutive-BAD
-        streak this table exists to answer correctly), ``is_held`` (required
-        bool), ``timestamp`` (defaults to ``datetime.now(timezone.utc)``,
+        streak this table exists to answer correctly), ``is_held`` (required:
+        ``True``/``False``, or ``None`` when the holding is UNKNOWN -- stored as
+        ``is_held=False, held_known=False``, never as a measured "not held"),
+        ``timestamp`` (defaults to ``datetime.now(timezone.utc)``,
         stripped to naive-UTC before storage -- same convention as
         ``CapAuditStore.record_cap_events``).
 
@@ -154,10 +170,11 @@ class SymbolRatingStore:
                 if tier not in _VALID_TIERS:
                     raise ValueError(f"tier must be one of {_VALID_TIERS!r}, got {tier!r}")
                 is_held = ev["is_held"]
+                held_known = is_held is not None
                 ts = ev.get("timestamp") or datetime.now(timezone.utc)
                 if hasattr(ts, "tzinfo") and ts.tzinfo is not None:
                     ts = ts.astimezone(timezone.utc).replace(tzinfo=None)
-                session.add(SymbolRatingEvent(
+                row = SymbolRatingEvent(
                     timestamp=ts,
                     cycle_id=ev.get("cycle_id", cycle_id),
                     symbol=str(symbol).upper(),
@@ -165,7 +182,15 @@ class SymbolRatingStore:
                     action_signal=ev.get("action_signal"),
                     tier=tier,
                     is_held=bool(is_held),
-                ))
+                )
+                if self._has_held_known:
+                    row.held_known = held_known
+                elif not held_known:
+                    logger.warning(
+                        "SymbolRatingStore: held_known column missing; %s recorded "
+                        "with is_held=False although its holding is unknown.", symbol,
+                    )
+                session.add(row)
 
     def has_cycle_since(self, utc_start: datetime) -> bool:
         """True when any rating cycle row has ``timestamp >= utc_start``.
@@ -243,7 +268,10 @@ class SymbolRatingStore:
     ) -> "set[str]":
         """The set of symbols currently eligible for auto-drop: a
         consecutive-BAD streak of at least ``threshold_cycles`` AND a most
-        recent rating event with ``is_held=False``.
+        recent rating event with a MEASURED ``is_held=False``. A most recent
+        row whose holding is unknown (``held_known=False``: the Robinhood
+        snapshot failed that cycle) is never excluded -- "don't know" means
+        keep tracking, the same fail-open rule as a DB error below.
 
         Pass ``known_symbols`` (the caller's already-resolved universe) to
         avoid a full distinct-symbol table scan; when omitted, every
@@ -286,10 +314,15 @@ class SymbolRatingStore:
                     )
                     .label("rn")
                 )
+                held_known_col = (
+                    SymbolRatingEvent.held_known if self._has_held_known
+                    else literal(None)
+                ).label("held_known")
                 ranked_query = session.query(
                     SymbolRatingEvent.symbol,
                     SymbolRatingEvent.tier,
                     SymbolRatingEvent.is_held,
+                    held_known_col,
                     rank,
                 )
                 if symbols_filter is not None:
@@ -299,29 +332,41 @@ class SymbolRatingStore:
                 ranked = ranked_query.subquery()
 
                 capped_rows = (
-                    session.query(ranked.c.symbol, ranked.c.tier, ranked.c.is_held)
+                    session.query(
+                        ranked.c.symbol, ranked.c.tier, ranked.c.is_held, ranked.c.held_known,
+                    )
                     .filter(ranked.c.rn <= _MAX_STREAK_SCAN_ROWS)
                     .order_by(ranked.c.symbol, ranked.c.rn)
                     .all()
                 )
 
                 grouped_rows: dict = defaultdict(list)
-                for symbol, tier, is_held in capped_rows:
-                    grouped_rows[symbol].append((tier, is_held))
+                for symbol, tier, is_held, held_known in capped_rows:
+                    grouped_rows[symbol].append((tier, is_held, held_known))
 
                 excluded: "set[str]" = set()
+                unknown_holding = 0
                 for symbol, rows in grouped_rows.items():
                     if not rows:
                         continue
                     if rows[0][1]:
                         continue  # currently held -- never excluded, see rating.symbol_rating.should_exclude
+                    if rows[0][2] is not None and not rows[0][2]:
+                        unknown_holding += 1
+                        continue  # holding unknown (held_known=False) -- fail open, keep tracking
                     consecutive = 0
-                    for tier, _is_held in rows:
+                    for tier, _is_held, _held_known in rows:
                         if tier != "BAD":
                             break
                         consecutive += 1
                     if consecutive >= threshold_cycles:
                         excluded.add(symbol)
+                if unknown_holding:
+                    # One line per call: a long Robinhood outage silently
+                    # disabling auto-drop must be visible in the logs.
+                    logger.warning(
+                        "auto-drop: %d symbol(s) skipped, holding unknown", unknown_holding,
+                    )
                 return excluded
             finally:
                 session.close()
@@ -450,6 +495,8 @@ class SymbolRatingStore:
             session = self.Session()
             try:
                 query = session.query(SymbolRatingEvent)
+                if self._has_held_known:
+                    query = query.options(undefer(SymbolRatingEvent.held_known))
                 if symbol is not None:
                     query = query.filter(SymbolRatingEvent.symbol == str(symbol).upper())
                 rows = query.order_by(SymbolRatingEvent.id.desc()).limit(limit).all()
@@ -462,6 +509,10 @@ class SymbolRatingStore:
 
 
 def _row_to_dict(row: SymbolRatingEvent) -> Dict[str, Any]:
+    # Read from __dict__: a deferred column not loaded (table not migrated)
+    # must never trigger a lazy SELECT of a missing column.
+    held_known = row.__dict__.get("held_known")
+    unknown = held_known is not None and not held_known
     return {
         "id": row.id,
         "timestamp": row.timestamp.isoformat() if row.timestamp else None,
@@ -470,5 +521,37 @@ def _row_to_dict(row: SymbolRatingEvent) -> Dict[str, Any]:
         "score": row.score,
         "action_signal": row.action_signal,
         "tier": row.tier,
-        "is_held": bool(row.is_held),
+        # None = the holding was unknown when rated (never a fake False).
+        "is_held": None if unknown else bool(row.is_held),
     }
+
+
+def _table_has_held_known(engine: Any) -> bool:
+    """Whether ``symbol_rating_events`` has the ``held_known`` column. Never
+    raises: an unreadable schema reads as "no" (the old behaviour)."""
+    try:
+        cols = {c["name"] for c in inspect(engine).get_columns(SymbolRatingEvent.__tablename__)}
+        return "held_known" in cols
+    except Exception as exc:  # noqa: BLE001 - schema probe degrades to the old behaviour
+        logger.warning("SymbolRatingStore: held_known column probe failed: %s", exc)
+        return False
+
+
+def _ensure_held_known_column(engine: Any) -> None:
+    """Additive migration (2026-11, backlog B5): add the nullable
+    ``held_known`` column to a ``symbol_rating_events`` table that predates
+    it. Existing rows get NULL (read as measured, their old meaning).
+    Idempotent (checked against the live schema first), and never raises: on
+    failure the store keeps working on the old columns and only warns
+    (CONSTRAINT #6). Same pattern as
+    ``forecasting/forecast_tracker.py::_migrate_add_bound_columns``."""
+    if _table_has_held_known(engine):
+        return
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(
+                f"ALTER TABLE {SymbolRatingEvent.__tablename__} ADD COLUMN held_known BOOLEAN"
+            ))
+        logger.info("SymbolRatingStore: added held_known column to %s.", SymbolRatingEvent.__tablename__)
+    except Exception as exc:  # noqa: BLE001 - migration failure must not break the store
+        logger.warning("SymbolRatingStore: could not add held_known column: %s", exc)

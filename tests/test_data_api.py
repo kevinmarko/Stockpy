@@ -909,8 +909,23 @@ class _FakeRatingStore:
     def __init__(self, *args, readonly: bool = False, **kwargs):
         self.readonly = readonly
 
+    _CYCLES = {"AAPL": 0, "XOM": 7, "T": 2}
+    calls = {"bulk": 0, "excluded": 0, "per_symbol": 0}
+
     def get_consecutive_bad_cycles(self, symbol: str) -> int:
-        return {"AAPL": 0, "XOM": 7, "T": 2}.get(symbol.upper(), 0)
+        type(self).calls["per_symbol"] += 1
+        return self._CYCLES.get(symbol.upper(), 0)
+
+    def get_consecutive_bad_cycles_bulk(self, symbols):
+        type(self).calls["bulk"] += 1
+        return {str(s).upper(): self._CYCLES[str(s).upper()]
+                for s in symbols if str(s).upper() in self._CYCLES}
+
+    def get_excluded_symbols(self, *, threshold_cycles, known_symbols=None):
+        # The store's rule: AAPL is held (never excluded); XOM / T measured not held.
+        type(self).calls["excluded"] += 1
+        return {s for s in (str(k).upper() for k in known_symbols)
+                if s != "AAPL" and self._CYCLES.get(s, 0) >= threshold_cycles}
 
 
 def test_sync_report_includes_rating_fields(monkeypatch):
@@ -929,11 +944,14 @@ def test_sync_report_includes_rating_fields(monkeypatch):
     monkeypatch.setattr(
         "rating.symbol_rating_store.SymbolRatingStore", _FakeRatingStore,
     )
+    _FakeRatingStore.calls = {"bulk": 0, "excluded": 0, "per_symbol": 0}
     with mock.patch.object(settings, "STATE_API_TOKEN", None), \
          mock.patch.object(settings, "SYMBOL_RATING_DROP_THRESHOLD_CYCLES", 5):
         resp = client.get("/data/sync-report")
     assert resp.status_code == 200
     body = resp.json()["symbols"]
+    # One batched read each, never one query per symbol.
+    assert _FakeRatingStore.calls == {"bulk": 1, "excluded": 1, "per_symbol": 0}
 
     # Held symbol: never excluded regardless of streak.
     assert body["AAPL"]["rating_consecutive_bad_cycles"] == 0
@@ -1612,6 +1630,8 @@ def test_explain_ticker_rating_excluded_symbol(monkeypatch):
             pass
         def get_consecutive_bad_cycles(self, sym):
             return 7
+        def get_excluded_symbols(self, *, threshold_cycles, known_symbols=None):
+            return {str(s).upper() for s in known_symbols}
 
     monkeypatch.setattr("rating.symbol_rating_store.SymbolRatingStore", _MockRatingStore)
 
@@ -1624,6 +1644,78 @@ def test_explain_ticker_rating_excluded_symbol(monkeypatch):
     assert trk["rating_consecutive_bad_cycles"] == 7
     assert trk["rating_excluded"] is True
     assert any("Excluded by rating filter (7 consecutive bad cycles)" in r for r in trk["reasons"])
+
+
+# -- rating_excluded must follow the store's own auto-drop rule (batch1 review) --
+
+def _rating_db(tmp_path, rows):
+    """Real SymbolRatingStore on a temp DB: ``rows`` = [(symbol, is_held), ...]
+    written as 5 consecutive BAD cycles each, newest row carrying that holding."""
+    import functools
+    from rating.symbol_rating_store import SymbolRatingStore
+
+    url = f"sqlite:///{tmp_path / 'rating_api.db'}"
+    store = SymbolRatingStore(db_url=url)
+    bad = lambda sym, held: {"symbol": sym, "score": 20.0, "action_signal": "RISK REDUCE",
+                             "tier": "BAD", "is_held": held}
+    for _ in range(5):
+        store.record_ratings([bad(sym, False if held is None else held) for sym, held in rows])
+    store.record_ratings([bad(sym, held) for sym, held in rows])  # newest row
+    return functools.partial(SymbolRatingStore, db_url=url)
+
+
+@pytest.mark.parametrize("snapshot", [None, object()])
+def test_sync_report_rating_excluded_follows_store_rule(monkeypatch, tmp_path, snapshot):
+    """Snapshot unavailable -> every symbol reads held=False in the report, but a
+    symbol whose newest rating row has an UNKNOWN holding is kept by auto-drop,
+    so the badge must say excluded=False. Measured not-held + streak -> True;
+    held -> False."""
+    factory = _rating_db(tmp_path, [("UNK", None), ("GONE", False), ("HELD", True)])
+    symbols = {s: {"symbol": s, "held": False, "coverage": "uncovered"} for s in ("UNK", "GONE", "HELD")}
+    if snapshot is not None:
+        symbols["HELD"]["held"] = True
+
+    def _snap(**kw):
+        if snapshot is None:
+            raise RuntimeError("no snapshot")
+        return snapshot
+
+    monkeypatch.setattr(data_api, "fetch_account_snapshot", _snap)
+    monkeypatch.setattr(
+        data_api, "build_sync_report",
+        lambda snap, **kwargs: SimpleNamespace(to_dict=lambda: {"symbols": symbols, "generated_at": "x"}),
+    )
+    monkeypatch.setattr("rating.symbol_rating_store.SymbolRatingStore", factory)
+    with mock.patch.object(settings, "STATE_API_TOKEN", None), \
+         mock.patch.object(settings, "SYMBOL_RATING_DROP_THRESHOLD_CYCLES", 5):
+        body = client.get("/data/sync-report").json()["symbols"]
+    assert body["UNK"]["rating_excluded"] is False      # unknown holding, even with no snapshot
+    assert body["UNK"]["rating_consecutive_bad_cycles"] == 6
+    assert body["GONE"]["rating_excluded"] is True       # measured not held + streak
+    assert body["HELD"]["rating_excluded"] is False      # held
+
+
+@pytest.mark.parametrize("sym,expected", [("UNK", False), ("GONE", True), ("HELD", False)])
+def test_explain_rating_excluded_follows_store_rule_without_snapshot(monkeypatch, tmp_path, sym, expected):
+    factory = _rating_db(tmp_path, [("UNK", None), ("GONE", False), ("HELD", True)])
+    status = SimpleNamespace(
+        symbol=sym, held=False, quantity=0.0, avg_cost=float("nan"),
+        market_value=float("nan"), coverage=SimpleNamespace(value="uncovered"), watchlists=(),
+    )
+
+    def _no_snapshot(**kw):
+        raise RuntimeError("no snapshot")
+
+    monkeypatch.setattr(data_api, "fetch_account_snapshot", _no_snapshot)
+    monkeypatch.setattr(data_api, "company_profile", lambda s: None)
+    monkeypatch.setattr(data_api, "build_sync_report", lambda snap, **kw: SimpleNamespace(symbols={sym: status}))
+    monkeypatch.setattr(data_api, "_load_symbol_signal", lambda s: None)
+    monkeypatch.setattr(data_api, "HistoricalStore", lambda **k: _FakeStore(bars=None))
+    monkeypatch.setattr("rating.symbol_rating_store.SymbolRatingStore", factory)
+    with mock.patch.object(settings, "STATE_API_TOKEN", None), \
+         mock.patch.object(settings, "SYMBOL_RATING_DROP_THRESHOLD_CYCLES", 5):
+        trk = client.get(f"/data/explain/{sym}").json()["tracking"]
+    assert trk["rating_excluded"] is expected
 
 
 def test_explain_ticker_factor_breakdown_reads_real_state_snapshot(monkeypatch):

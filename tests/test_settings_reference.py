@@ -16,7 +16,7 @@ Covers:
   and matches `key in _REFERENCE_WRITE_INDEX` exactly for every field.
 - `_REFERENCE_WRITE_INDEX` is DERIVED (recomputed fresh and compared), not
   hand-listed, and structurally excludes secret/excluded/non-boolean/no_op keys.
-- Guardrail: no field in docs/settings_liveness.json classified as 'no_op' is
+- Guardrail: no field the LIVE liveness scan (not the nightly-refreshed docs/settings_liveness.json) classifies as 'no_op' is
   promoted into _TUNABLE_GROUPS OR _REFERENCE_WRITE_INDEX.
 - The PUT endpoint's dangerous-key confirmation gate (shared with every other
   /settings/* editor via _validate_and_write_payload) is genuinely enforced,
@@ -28,8 +28,6 @@ Covers:
 from __future__ import annotations
 
 import contextlib
-import json
-from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -41,6 +39,11 @@ from shared import env_io
 import api.pilots_api as pilots_api
 import pilots.settings_domains as settings_domains
 import pilots.settings_meta as settings_meta
+from tests import _live_settings_artifacts as live_artifacts
+
+# The live liveness scan (~12 s, cached per process) is shared with test_settings_keysets and
+# test_settings_liveness: one xdist_group puts them on one worker so it runs once per run.
+pytestmark = pytest.mark.xdist_group(live_artifacts.XDIST_GROUP)
 
 client = TestClient(pilots_api.app, client=("127.0.0.1", 54123))
 
@@ -148,20 +151,48 @@ class TestSettingsReferenceEndpoint:
         assert "ETF_TRANSMISSION_ENABLED" not in fields
 
     def test_no_no_op_promoted_to_tunables(self):
-        """Guardrail: prevent accidental promotion of no_op settings to editable tunables."""
-        liveness_file = Path(__file__).parent.parent / "docs" / "settings_liveness.json"
-        assert liveness_file.exists(), f"{liveness_file} not found"
+        """Guardrail: prevent accidental promotion of no_op settings to editable tunables.
 
-        with open(liveness_file, encoding="utf-8") as f:
-            data = json.load(f)
-
-        no_ops = set(data.get("no_op", []))
-        # A real no_op field, so this proves the artifact actually loaded.
+        Judged against the liveness report computed LIVE from this tree, not the
+        committed ``docs/settings_liveness.json``: PRs no longer regenerate that
+        file (the nightly job does), so a PR that promotes a no_op setting must
+        fail here without waiting for an artifact refresh."""
+        no_ops = set(live_artifacts.live_liveness_report()["no_op"])
+        # A real no_op field, so this proves the report actually has content.
         assert "PROMPT_MAX_CHARS" in no_ops
 
-        tunable_keys = set(pilots_api._TUNABLE_INDEX.keys())
-        overlap = tunable_keys & no_ops
+        overlap = set(pilots_api._TUNABLE_INDEX.keys()) & no_ops
         assert not overlap, f"Found no_op settings promoted to _TUNABLE_GROUPS: {overlap}"
+
+    def test_no_no_op_in_reference_write_index_live(self):
+        """Same guardrail for ``_REFERENCE_WRITE_INDEX``, against the live report.
+
+        That index is derived at import from the committed artifact (a day old on
+        a PR), so a boolean the PR newly leaves without a reader would still be
+        writable until the nightly refresh; the live report catches it now."""
+        no_ops = set(live_artifacts.live_liveness_report()["no_op"])
+        overlap = set(pilots_api._REFERENCE_WRITE_INDEX.keys()) & no_ops
+        assert not overlap, f"Found no_op settings writable via /settings/reference: {overlap}"
+
+    def test_the_guardrail_fails_when_a_no_op_is_promoted_without_regenerating(self, monkeypatch):
+        """Proves the two tests above are live: put a real no_op key into the tunable index
+        and the write index (a PR-time promotion) and both fail, with no artifact regenerated
+        and none read."""
+        no_op_key = "PROMPT_MAX_CHARS"
+        assert no_op_key in live_artifacts.live_liveness_report()["no_op"]
+        monkeypatch.setitem(pilots_api._TUNABLE_INDEX, no_op_key, object())
+        monkeypatch.setitem(pilots_api._REFERENCE_WRITE_INDEX, no_op_key, object())
+        with pytest.raises(AssertionError, match=no_op_key):
+            self.test_no_no_op_promoted_to_tunables()
+        with pytest.raises(AssertionError, match=no_op_key):
+            self.test_no_no_op_in_reference_write_index_live()
+
+    def test_the_guardrail_ignores_a_stale_committed_artifact(self, monkeypatch):
+        """A committed artifact that lists a tunable as no_op (stale in the dangerous direction)
+        must not make the guardrail fail: it is judged on the live report only."""
+        stale = {"no_op": frozenset(pilots_api._TUNABLE_INDEX) | {"PROMPT_MAX_CHARS"}}
+        monkeypatch.setattr(settings_meta, "load_liveness", lambda *a, **k: stale)
+        self.test_no_no_op_promoted_to_tunables()
 
     def test_descriptions_present_for_all_fields(self):
         """Guardrail: all 464 settings fields have backfilled Field(description=...)."""

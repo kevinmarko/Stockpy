@@ -266,6 +266,40 @@ describe("PaperBroker", () => {
     expect(screen.queryByText("$0.00")).not.toBeInTheDocument();
   });
 
+  it("a partially filled order shows filled of ordered qty and a 'partially filled' status", async () => {
+    vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({ equity: 100000, cash: 100000, buying_power: 100000 });
+    vi.mocked(api.getPaperBrokerPositions).mockResolvedValue([]);
+    vi.mocked(api.getPaperBrokerClosedTrades).mockResolvedValue([]);
+    vi.mocked(api.getPaperBrokerOrders).mockResolvedValue([
+      {
+        order_id: "part_1",
+        symbol: "THIN",
+        side: "SELL",
+        qty: 8000,
+        price: 10.02,
+        status: "partially_filled",
+        filled_qty: 5000,
+        filled_avg_price: 10.02,
+        created_at: "2026-11-24T15:05:00Z",
+        strategy_id: "main_pipeline",
+        pilot_id: null,
+        experiment_arm: null,
+        session: "regular",
+        session_source: "order_time",
+        ext_quote: null,
+      },
+    ]);
+
+    render(
+      <MemoryRouter initialEntries={["/paper-broker?view=orders"]}>
+        <PaperBroker />
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByTestId("paper-order-filled-part_1")).toHaveTextContent("5000 of 8000 @ $10.02");
+    expect(screen.getByTestId("paper-order-status-part_1")).toHaveTextContent("partially filled");
+  });
+
   it("the old #trade-quality-controls link opens the Controls tab", async () => {
     vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({ equity: 100000, cash: 100000, buying_power: 100000 });
     vi.mocked(api.getPaperBrokerOrders).mockResolvedValue([]);

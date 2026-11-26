@@ -4548,7 +4548,9 @@ export interface PaperBrokerOrder {
   qty: number;
   // The fill price; null for an unfilled/rejected order (never 0.0).
   price: number | null;
-  status: "filled" | "pending" | "cancelled" | "rejected";
+  /** "partially_filled": the paper participation cap filled only filled_qty of qty (the
+   *  ordered size); the remainder was cancelled. Terminal, like "filled". */
+  status: "filled" | "partially_filled" | "pending" | "cancelled" | "rejected";
   filled_qty: number;
   filled_avg_price: number | null;
   created_at: string;

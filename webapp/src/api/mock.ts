@@ -15100,6 +15100,14 @@ const MOCK_EXT_PAPER_ORDERS: PaperBrokerOrder[] = [
     order_kind: "ext_post", session: "post", session_source: "order_kind", ext_quote: MOCK_EXT_QUOTE_PARTIAL,
     session_error: null,
   },
+  {
+    // A participation-capped exit: 5,000 of 8,000 shares filled, remainder cancelled.
+    order_id: "mock_partial_thin_1", symbol: "THIN", side: "SELL", qty: 8000, price: 10.02,
+    status: "partially_filled", filled_qty: 5000, filled_avg_price: 10.02, created_at: "2026-11-24T15:05:00+00:00",
+    strategy_id: "main_pipeline", pilot_id: null, experiment_arm: null,
+    order_kind: null, session: "regular", session_source: "order_time", ext_quote: null,
+    session_error: null,
+  },
 ];
 
 const MOCK_EXT_PAPER_CLOSED_TRADES: PaperBrokerClosedTrade[] = [

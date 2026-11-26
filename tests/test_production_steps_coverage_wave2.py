@@ -1564,14 +1564,16 @@ class TestUniverseFunnelAndBenchmarkRows:
 # Broker market clock helpers and BrokerExecutionStep
 # ---------------------------------------------------------------------------
 class TestBrokerMarketClock:
-    def test_regular_reading_recorded_without_a_quote_book(self):
+    def test_regular_reading_recorded_with_a_shared_quote_book(self):
+        # The regular session shares a book too (paper-stale-exit-bid-ask):
+        # the paper broker prices a stale-FMP-quote order off its bid/ask.
         ctx = _ctx()
         with mock.patch("shared.market_hours.is_us_market_open_now", return_value=True), \
              mock.patch("shared.market_hours.paper_session", return_value="regular"):
             clock = ps._record_broker_market_clock(ctx)
         assert clock["open"] is True and clock["session"] == "regular"
         assert ctx.context_extras[ps._BROKER_MARKET_CLOCK_KEY] is clock
-        assert ps._cycle_quote_book(ctx) is None
+        assert ps._cycle_quote_book(ctx) is not None
         assert ps._cycle_clock(ctx) is clock
 
     def test_extended_session_creates_one_shared_book_with_budget(self, monkeypatch):

@@ -88,9 +88,17 @@ const OrderRow = memo(function OrderRow({ o, open, onToggle }: { o: PaperBrokerO
         <td style={{ padding: "12px 16px", textAlign: "right" }}>{o.qty}</td>
         {/* price is null for an unfilled/rejected order -- "—", never "$0.00" */}
         <td style={{ padding: "12px 16px", textAlign: "right" }} data-testid={`paper-order-price-${o.order_id}`}>{fmtUsd(o.price)}</td>
-        <td style={{ padding: "12px 16px" }}>{o.status}</td>
-        <td style={{ padding: "12px 16px", textAlign: "right" }}>
-          {o.filled_qty} {o.filled_avg_price != null ? ` @ $${o.filled_avg_price.toFixed(2)}` : ""}
+        <td style={{ padding: "12px 16px" }} data-testid={`paper-order-status-${o.order_id}`}>
+          {o.status === "partially_filled" ? (
+            <span title="The paper participation cap filled only part of the order; the remainder was cancelled.">
+              partially filled
+            </span>
+          ) : o.status}
+        </td>
+        <td style={{ padding: "12px 16px", textAlign: "right" }} data-testid={`paper-order-filled-${o.order_id}`}>
+          {/* A partial fill shows filled of ordered, so the cancelled remainder is visible. */}
+          {o.status === "partially_filled" ? `${o.filled_qty} of ${o.qty}` : o.filled_qty}
+          {o.filled_avg_price != null ? ` @ $${o.filled_avg_price.toFixed(2)}` : ""}
         </td>
       </tr>
       {open && (

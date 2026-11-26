@@ -335,3 +335,125 @@ def test_final_scores_never_depend_on_the_hook(monkeypatch):
     monkeypatch.setattr(SignalModule, "is_missing_input", _boom)
     assert _fingerprint(_score_once()) == baseline
     assert all(math.isfinite(float(r[0])) for r in _score_once().values())
+
+
+# ---------------------------------------------------------------------------
+# The six threshold "points" modules (follow-up, 2026-11-25): missing input
+# now carries a disclosure line, measured "no condition met" stays silent
+# ---------------------------------------------------------------------------
+_NAN = float("nan")
+
+# (module, columns of a fully-missing row, columns of a measured row whose
+# value meets no threshold -> a REAL 0.0)
+_POINTS_CASES = [
+    ("rsi_extremes", {"rsi": _NAN}, {"rsi": 50.0}),
+    ("relative_strength", {"relative_strength": _NAN}, None),  # every measured RS scores +-1
+    ("macd_momentum", {"aroon_osc": _NAN, "macd_line": 1.0, "macd_signal": 0.5}, None),
+    ("macd_momentum", {"aroon_osc": 60.0, "macd_line": _NAN, "macd_signal": 0.5}, None),
+    ("aroon_trend", {"aroon_osc": _NAN, "trend_strength": _NAN}, None),  # every measured trend scores
+    ("sortino_drawdown", {"sortino_ratio": _NAN, "max_drawdown": _NAN},
+     {"sortino_ratio": 1.0, "max_drawdown": -0.1}),
+    ("edge_garch", {"edge_ratio": _NAN, "garch_vol": _NAN},
+     {"edge_ratio": 1.0, "garch_vol": 0.2}),
+]
+
+
+@pytest.mark.parametrize("name,missing,real", _POINTS_CASES)
+def test_points_module_missing_input_is_placeholder_both_paths(name, missing, real):
+    m = _mod(name)
+    rows = {"MISS": missing}
+    if real is not None:
+        rows["REAL"] = real
+    df = pd.DataFrame.from_dict(rows, orient="index")
+    vec = _vec(name, df)
+    for ticker, cols in rows.items():
+        scalar = m.compute(pd.Series(cols), _ctx())
+        # Both scoring paths agree on score and explanation.
+        assert scalar.score == vec[ticker].score == 0.0, (name, ticker)
+        assert scalar.explanation == vec[ticker].explanation, (name, ticker)
+        assert m.is_missing_input(ticker, vec[ticker]) is (ticker == "MISS"), (name, ticker)
+        assert m.is_missing_input(ticker, scalar) is (ticker == "MISS"), (name, ticker)
+
+
+@pytest.mark.parametrize("name,cols", [
+    ("sortino_drawdown", {"sortino_ratio": 1.0, "max_drawdown": _NAN}),  # one input measured
+    ("edge_garch", {"edge_ratio": _NAN, "garch_vol": 0.2}),
+    ("macd_momentum", {"aroon_osc": 60.0, "macd_line": 1.0, "macd_signal": 1.0}),  # measured bearish
+])
+def test_points_module_partial_or_measured_input_is_kept(name, cols):
+    m = _mod(name)
+    out = _vec(name, pd.DataFrame([cols], index=["X"]))["X"]
+    assert m.is_missing_input("X", out) is False
+
+
+@pytest.mark.parametrize("name", ["rsi_extremes", "relative_strength", "macd_momentum",
+                                  "aroon_trend", "sortino_drawdown", "edge_garch"])
+def test_points_module_absent_columns_are_placeholders(name):
+    """A universe frame without the module's columns at all: every row is a
+    placeholder (sortino_drawdown used to read an absent column as 0.0)."""
+    m = _mod(name)
+    df = pd.DataFrame({"Close": [1.0, 2.0]}, index=["A", "B"])
+    if name == "aroon_trend":
+        df["trend_strength"] = _NAN  # its required feature, all missing
+    if name == "macd_momentum":
+        df["macd_line"] = 1.0
+        df["macd_signal"] = 0.5
+    outs = _vec(name, df)
+    assert all(o.score == 0.0 for o in outs.values())
+    assert all(m.is_missing_input(t, o) for t, o in outs.items())
+
+
+# ---------------------------------------------------------------------------
+# graham_value / forecast_alignment with no usable current price (follow-up)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("name,missing,real", [
+    # positive Graham number, NaN price: neither comparison can fire
+    ("graham_value", {"current_price": _NAN, "graham_number": 50.0},
+     {"current_price": 40.0, "graham_number": 50.0}),
+    ("forecast_alignment", {"current_price": _NAN, "forecast_price": 12.0},
+     {"current_price": 10.0, "forecast_price": 12.0}),
+    ("forecast_alignment", {"current_price": 0.0, "forecast_price": 12.0}, None),
+])
+def test_no_usable_price_is_placeholder_both_paths(name, missing, real):
+    m = _mod(name)
+    rows = {"MISS": missing}
+    if real is not None:
+        rows["REAL"] = real
+    df = pd.DataFrame.from_dict(rows, orient="index")
+    vec = _vec(name, df)
+    for ticker, cols in rows.items():
+        scalar = m.compute(pd.Series(cols), _ctx(fundamentals=SimpleNamespace(
+            graham_number=cols.get("graham_number"))))
+        assert scalar.score == vec[ticker].score, (name, ticker)
+        if ticker == "MISS":
+            # The placeholder text is the same on both paths. (A REAL row's
+            # text may differ in number formatting, e.g. graham's "$50.0" vs
+            # "$50.00": pre-existing, not what this test checks.)
+            assert scalar.explanation == vec[ticker].explanation, (name, ticker)
+        assert m.is_missing_input(ticker, vec[ticker]) is (ticker == "MISS"), (name, ticker)
+        assert m.is_missing_input(ticker, scalar) is (ticker == "MISS"), (name, ticker)
+    assert vec["MISS"].score == 0.0
+
+
+def test_forecast_alignment_absent_price_columns_are_placeholders():
+    """Both columns absent: every row is a placeholder (the vectorized path
+    used to read them as a fabricated 0.0, which was silently excluded)."""
+    m = _mod("forecast_alignment")
+    outs = _vec("forecast_alignment", pd.DataFrame({"x": [1, 2]}, index=["A", "B"]))
+    assert all(o.score == 0.0 for o in outs.values())
+    assert all(m.is_missing_input(t, o) for t, o in outs.items())
+
+
+def test_graham_nan_price_with_no_or_nonpositive_graham_keeps_existing_marker():
+    """Price missing doesn't hide the existing branches: no Graham number stays
+    UNAVAILABLE (placeholder), a measured non-positive one stays -5 (real)."""
+    from signals.graham_value import UNAVAILABLE_EXPLANATION
+
+    m = _mod("graham_value")
+    df = pd.DataFrame({"current_price": [_NAN, _NAN], "graham_number": [_NAN, 0.0]},
+                      index=["NOGR", "ZERO"])
+    outs = _vec("graham_value", df)
+    assert outs["NOGR"].explanation == UNAVAILABLE_EXPLANATION
+    assert m.is_missing_input("NOGR", outs["NOGR"]) is True
+    assert outs["ZERO"].score == pytest.approx(-5.0 / 15.0)
+    assert m.is_missing_input("ZERO", outs["ZERO"]) is False

@@ -53,11 +53,14 @@ REAL_EXCLUDED_SPY_ENTRY = datetime(2026, 9, 30, 14, 34, 25, 398092, tzinfo=timez
 
 #: Closed main_pipeline rows the scenario produces, in close order.
 PIPELINE_CLOSES = ["AAA", "SPY", "BBB", "DDD", "EEE", "CCC", "DDD", "BBB"]
-#: Of those, the freeze count keeps all but SPY (real exclusion) and EEE (fixture exclusion).
-EXPECTED_FREEZE_COUNT = 6
-#: Kelly: model trades with no date cut (AAA + 5 post-cutover) and the sample (post-cutover only).
-EXPECTED_KELLY_ALL = 6
-EXPECTED_KELLY_SAMPLE = 5
+#: Of those, the freeze count keeps all but SPY (real exclusion) and EEE (fixture exclusion),
+#: and DDD's two slices (a 4-of-10 partial close, then the rest) are ONE round trip
+#: (batch3 review fixes: one position round trip counts once).
+EXPECTED_FREEZE_COUNT = 5
+#: Kelly: model trades with no date cut (AAA + 4 post-cutover round trips) and the sample
+#: (post-cutover only); DDD's two bridged slices are one sample.
+EXPECTED_KELLY_ALL = 5
+EXPECTED_KELLY_SAMPLE = 4
 
 
 class _Clock:

@@ -212,11 +212,13 @@ class MarketDataProvider(ABC):
 # yfinance provider
 # ---------------------------------------------------------------------------
 
-def _usable_fmp_price(raw: Any) -> Optional[float]:
-    """An FMP quote ``price`` as a float, or ``None`` when it is missing,
-    non-numeric, non-finite or ``<= 0``. Every unusable value takes the same
-    path as a missing price, matching ``YFinanceProvider.get_latest_trade``'s
-    ``not isfinite or <= 0`` rule."""
+def _usable_price(raw: Any) -> Optional[float]:
+    """A quote price as a float, or ``None`` when it is missing, non-numeric,
+    non-finite or ``<= 0``. Every unusable value takes the same path as a
+    missing price. Used by both FMP quote paths and
+    ``YFinanceProvider.get_latest_quote``, matching
+    ``YFinanceProvider.get_latest_trade``'s ``not isfinite or <= 0`` rule
+    (docs/known_issues/yfinance_quote_nan_price_cached_2026_11.md)."""
     if raw is None or isinstance(raw, bool):
         return None
     try:
@@ -226,6 +228,10 @@ def _usable_fmp_price(raw: Any) -> Optional[float]:
     if not math.isfinite(price) or price <= 0:
         return None
     return price
+
+
+# The FMP-specific name, kept for existing callers.
+_usable_fmp_price = _usable_price
 
 
 class YFinanceProvider(MarketDataProvider):
@@ -256,13 +262,24 @@ class YFinanceProvider(MarketDataProvider):
             # only as attributes. getattr(..., default) mirrors .get()'s
             # None-on-missing semantics without the camelCase trap, and
             # tolerates keys (bid/ask) FastInfo doesn't expose at all.
-            last_price = getattr(fi, "last_price", None)
-            from_previous_close = not last_price
-            price = float(
-                last_price
-                or getattr(fi, "previous_close", None)
-                or float("nan")
+            # Each candidate goes through the usable-price rule on its own:
+            # `last_price or previous_close` let a NaN last price (truthy)
+            # shadow a valid previous close, and returned a NaN/negative price
+            # as a Quote. No usable price is a MarketDataError, like every
+            # other quote path, so CompositeProvider never caches it
+            # (docs/known_issues/yfinance_quote_nan_price_cached_2026_11.md).
+            last_price = _usable_price(getattr(fi, "last_price", None))
+            from_previous_close = last_price is None
+            price = (
+                last_price if last_price is not None
+                else _usable_price(getattr(fi, "previous_close", None))
             )
+            if price is None:
+                raise MarketDataError(
+                    f"yfinance quote for {symbol} has no usable price "
+                    f"(last_price={getattr(fi, 'last_price', None)!r}, "
+                    f"previous_close={getattr(fi, 'previous_close', None)!r})"
+                )
             bid = float(getattr(fi, "bid", None) or float("nan"))
             ask = float(getattr(fi, "ask", None) or float("nan"))
 
@@ -278,6 +295,8 @@ class YFinanceProvider(MarketDataProvider):
                 source=self.SOURCE,
                 timestamp_unavailable_reason=ts_reason,
             )
+        except MarketDataError:
+            raise
         except Exception as exc:
             logger.error("YFinanceProvider.get_latest_quote(%s) failed: %s", symbol, exc)
             raise MarketDataError(f"yfinance quote fetch failed for {symbol}: {exc}") from exc

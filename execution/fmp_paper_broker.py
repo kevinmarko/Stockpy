@@ -19,6 +19,21 @@ submits equity market orders exclusively):
     injected ExtendedQuoteBook, only while the wall clock is in that
     session (always on for paper; no switch). The quote used is returned in
     OrderResult.quote_context.
+  - Stale FMP quote (regular session): when the FMP /quote is older than
+    PAPER_FILL_MAX_QUOTE_AGE_SECONDS (or of unknown age) and the injected
+    ExtendedQuoteBook holds a FRESH bid/ask (same age rule, printed since
+    today's 09:30 ET open; PAPER_FILL_STALE_QUOTE_BOOK_FALLBACK_ENABLED,
+    default on), a SELL fills at
+    the bid and a BUY at the ask (cost model once, spread_paid), recorded as
+    price_source "bid_ask_fallback" with the quote age; else rejected as
+    before (FMPPaperBroker._bid_ask_fallback).
+  - Volume awareness (equity fills, 2026-11-25): an order above the
+    participation cap (PAPER_FILL_MAX_ADV_PARTICIPATION x ADV in regular
+    hours, PAPER_EXT_MAX_ADV_PARTICIPATION x ADV in extended hours; the
+    displayed touch size is disclosed, not enforced) fills up to the cap as PARTIALLY_FILLED, the rest
+    cancelled; regular-hours costs add a square-root market-impact term and
+    price an unknown market cap (after the FMP profile) at the mid tier. The
+    details are in OrderResult.fill_context (see _volume_plan).
   - Multi-leg options orders (OrderIntent.legs non-empty): priced per leg
     from the caller-supplied leg prices and filled atomically via
     PaperAccountStore.apply_multi_leg_fill. The options import is lazy so
@@ -29,7 +44,7 @@ import asyncio
 import logging
 import math
 import time
-from typing import AsyncIterator, Optional, List
+from typing import AsyncIterator, Dict, Optional, List
 from datetime import datetime, timezone
 
 from execution.broker_base import (
@@ -51,15 +66,30 @@ from settings import settings
 
 logger = logging.getLogger("FMPPaperBroker")
 
-def _short_kwargs(intent: OrderIntent, fill_price: float) -> dict:
+def _short_kwargs(intent: OrderIntent, fill_price: float, qty: Optional[float] = None) -> dict:
     """``apply_fill`` kwargs for an intent allowed to open a short.
 
     ``{}`` (today's call) unless ``intent.allow_short`` is set on a SELL. Then
-    the short is opened only with full cash collateral (``qty * fill_price``),
-    the same check ``apply_fill`` applies to option shorts."""
+    the short is opened only with full cash collateral (``qty * fill_price``;
+    ``qty`` = the quantity actually filled, default the intent's), the same
+    check ``apply_fill`` applies to option shorts."""
     if not getattr(intent, "allow_short", False) or intent.side != OrderSide.SELL:
         return {}
-    return {"allow_short": True, "collateral_required": float(intent.qty) * float(fill_price)}
+    q = float(intent.qty) if qty is None else float(qty)
+    return {"allow_short": True, "collateral_required": q * float(fill_price)}
+
+
+# The tier an unknown market cap is priced at on a paper fill (after the quote
+# and the FMP profile both had none): the middle tier, not the cheapest
+# (docs/known_issues/paper_unknown_market_cap_tier_2026_11.md).
+PAPER_UNKNOWN_CAP_TIER = "mid_cap"
+
+
+def _floor_qty(cap: float, ordered: float) -> float:
+    """``cap`` rounded down: whole shares for a whole-share order, else to 1e-6."""
+    if abs(ordered - round(ordered)) < 1e-9:
+        return float(math.floor(cap + 1e-9))
+    return math.floor(cap * 1e6 + 1e-6) / 1e6
 
 
 def _finite_or_none(value) -> Optional[float]:
@@ -117,6 +147,46 @@ def _with_ext_session(context_kwargs: dict, quote_context: dict, decision_contex
         return out
     except Exception as exc:  # noqa: BLE001 - telemetry only, never blocks the fill
         logger.warning("FMPPaperBroker: extended session tag not recorded: %s", exc)
+        return context_kwargs
+
+
+#: ``OrderResult.quote_context["price_source"]`` (and the ledger's
+#: ``fill_price_source``) of a fill priced off the quote book's bid/ask because
+#: the FMP ``/quote`` was stale.
+BID_ASK_FALLBACK_SOURCE = "bid_ask_fallback"
+
+#: An ENTRY (an order that does not reduce a held position) was sized and
+#: risk-gated on the stale FMP price. Its bid/ask fallback fill is allowed only
+#: when the book price is within this many bps of that price; past it the
+#: order is rejected as stale, as before. Exits are not bounded (they reduce
+#: risk, and a stuck exit is the failure this fallback fixes).
+_BID_ASK_FALLBACK_MAX_ENTRY_DRIFT_BPS = 100.0
+#: The ``"; quote book: <why>"`` reason when that drift bound refused an entry.
+BID_ASK_FALLBACK_ENTRY_DRIFT = "entry_drift"
+
+
+def _with_fill_source(context_kwargs: dict, fallback_context: dict, decision_context) -> dict:
+    """``context_kwargs`` plus the bid/ask-fallback price source: an entry
+    snapshot gets ``key_indicators_json["fill_price_source"/"fallback_quote"]``,
+    a closing fill's exit context ``exit_context_json[...]`` (same placement
+    rules as :func:`_with_ext_session`). Never raises: on any failure the kwargs
+    are returned unchanged (telemetry only, never blocks the fill)."""
+    try:
+        out = dict(context_kwargs)
+        extra = {
+            "fill_price_source": fallback_context.get("price_source"),
+            "fallback_quote": {k: v for k, v in fallback_context.items() if k != "price_source"},
+        }
+        kind = decision_context.get("kind") if isinstance(decision_context, dict) else None
+        if kind == "entry":
+            out["key_indicators_json"] = _merge_json(out.get("key_indicators_json"), extra)
+        if out.get("exit_context_json") is not None:
+            out["exit_context_json"] = _merge_json(out.get("exit_context_json"), extra)
+        elif kind == "exit" and "exit_context_json" not in decision_context:
+            out["exit_context_json"] = _merge_json(None, extra)
+        return out
+    except Exception as exc:  # noqa: BLE001 - telemetry only
+        logger.warning("FMPPaperBroker: bid/ask fallback source not recorded: %s", exc)
         return context_kwargs
 
 
@@ -389,6 +459,10 @@ class FMPPaperBroker(BrokerBase):
         order_kind = None
         spread_paid = False
         quote_context = None
+        # Set only when a stale FMP quote was replaced by a fresh book bid/ask
+        # (_bid_ask_fallback): the fill's price source, recorded on the result
+        # and in the ledger's entry/exit context.
+        fallback_context = None
         if ext_session:
             # Extended hours: LIMIT only, filled at the real bid (SELL) / ask
             # (BUY) of the caller's shared quote book, only when marketable
@@ -437,22 +511,37 @@ class FMPPaperBroker(BrokerBase):
                             reason = "quote has no timestamp"
                         else:
                             reason = f"quote age unknown: {ts_reason}"
+                        # Is this order reducing a held position? (blocking
+                        # SQLite read, off the event loop.)
+                        reduces = await asyncio.to_thread(self._reduces_existing_position, intent)
+                        # First choice: a FRESH real bid/ask from the cycle's
+                        # shared quote book (SELL at the bid, BUY at the ask),
+                        # held to the same age rule. None = nothing fresh.
+                        bid_ask, book_why = await self._bid_ask_fallback(
+                            intent, max_age=max_age, fmp_price=raw_price,
+                            fmp_age=quote_age, fmp_reason=reason, reduces=reduces,
+                        )
+                        if bid_ask is None and book_why:
+                            # Why the book could not rescue it, in the reject
+                            # reason (and so in paper_stuck_exits).
+                            reason = f"{reason}; quote book: {book_why}"
+                        if bid_ask is not None:
+                            raw_price, fallback_context = bid_ask
+                            spread_paid = True
                         # The yfinance fallback only ever prices a POSITION-
                         # REDUCING order (a SELL of a held long, a BUY covering a
                         # held short). An entry was sized and risk-gated on the
                         # frozen FMP price, so filling it at a different live
                         # price would breach the caps it was checked against
                         # with no drift bound; entries keep the rejection.
-                        # Both calls do blocking I/O (SQLite read, yfinance), so
-                        # they run together off the event loop.
-                        def _fallback() -> Optional[float]:
-                            return (
-                                self._fresh_fallback_price(intent.symbol, max_age, reason)
-                                if self._reduces_existing_position(intent)
-                                else None
+                        if bid_ask is not None:
+                            fallback_price = raw_price
+                        elif reduces:
+                            fallback_price = await asyncio.to_thread(
+                                self._fresh_fallback_price, intent.symbol, max_age, reason,
                             )
-
-                        fallback_price = await asyncio.to_thread(_fallback)
+                        else:
+                            fallback_price = None
                         if fallback_price is None:
                             # Telemetry only (execution/stale_quote_rejects.py):
                             # the reject below happens either way. A repeat for
@@ -525,15 +614,38 @@ class FMPPaperBroker(BrokerBase):
                         OrderStatus.REJECTED,
                     )
 
-        # 5. Calculate execution costs
+        # 4b. Volume awareness (paper only): ADV / volatility / profile market
+        # cap, the participation cap (partial fill above it) and the inputs of
+        # the square-root impact term. Never raises; unknowns are reasons.
+        plan = await self._volume_plan(intent, ext_session, quote_context, market_cap)
+        if isinstance(plan, OrderResult):
+            return plan
+        fill_qty, market_cap, cost_kwargs, fill_context = plan
+        partial = fill_qty < float(intent.qty) - 1e-12
+
+        # 5. Calculate execution costs (on the quantity that fills)
         costs = self.cost_model.calculate_cost(
             side=intent.side.value,
-            shares=intent.qty,
+            shares=fill_qty,
             price=raw_price,
             order_type=intent.order_type.value,
             market_cap=market_cap,
             **({"spread_paid": True} if spread_paid else {}),
+            **cost_kwargs,
         )
+        if fill_context is not None and "impact_note" in costs:
+            fill_context.update({
+                "impact_dollars": costs.get("impact"),
+                "impact_bps": costs.get("impact_bps"),
+                "participation": costs.get("participation"),
+                "impact_note": costs.get("impact_note"),
+                "liquidity_tier": costs.get("liquidity_tier"),
+            })
+            if costs.get("impact_note"):
+                logger.info(
+                    "FMPPaperBroker: %s market impact not charged: %s",
+                    intent.symbol, costs.get("impact_note"),
+                )
         
         # TieredCostModel.calculate_cost's total_dollars already bundles
         # commission, SEC/TAF fees, spread, and slippage into one figure. V1
@@ -572,6 +684,10 @@ class FMPPaperBroker(BrokerBase):
             context_kwargs = _with_ext_session(
                 context_kwargs, {"session": "regular"}, getattr(intent, "decision_context", None),
             )
+        if fallback_context is not None:
+            context_kwargs = _with_fill_source(
+                context_kwargs, fallback_context, getattr(intent, "decision_context", None),
+            )
         # A/B/C rule-testing arm tag: forwarded only when set, so an untagged
         # intent makes exactly the apply_fill call it always made.
         _arm = getattr(intent, "experiment_arm", None)
@@ -584,16 +700,17 @@ class FMPPaperBroker(BrokerBase):
             client_order_id=client_order_id,
             symbol=intent.symbol,
             side=intent.side.value,
-            qty=intent.qty,
+            qty=fill_qty,
             fill_price=fill_price,
             commission_and_fees=commission_and_fees,
             target_qty=getattr(intent, "target_qty", None),
-            status=OrderStatus.FILLED.value,
+            status=(OrderStatus.PARTIALLY_FILLED if partial else OrderStatus.FILLED).value,
             strategy_id=getattr(intent, "strategy_id", "untagged"),
             **arm_kwargs,
             **kind_kwargs,
             **context_kwargs,
-            **_short_kwargs(intent, fill_price),
+            **_short_kwargs(intent, fill_price, fill_qty),
+            **({"ordered_qty": float(intent.qty)} if partial else {}),
         )
         
         if not success:
@@ -612,21 +729,36 @@ class FMPPaperBroker(BrokerBase):
         result = OrderResult(
             client_order_id=client_order_id,
             broker_order_id=broker_order_id,
-            status=OrderStatus.FILLED,
-            filled_qty=intent.qty,
+            status=OrderStatus.PARTIALLY_FILLED if partial else OrderStatus.FILLED,
+            filled_qty=fill_qty,
             filled_avg_price=fill_price,
             submitted_at=now,
             filled_at=now,
-            quote_context=quote_context,
+            error_message=(
+                f"partially filled {fill_qty:g} of {float(intent.qty):g}: "
+                f"{fill_context.get('cap_basis')} cap; remainder cancelled"
+                if partial and fill_context is not None else None
+            ),
+            quote_context=quote_context if quote_context is not None else fallback_context,
+            fill_context=fill_context,
         )
-        
+        if fallback_context is not None or (
+            not partial and fill_context is not None and fill_context.get("cap_budget") == "exit"
+        ):
+            # #1430 telemetry: the stale (or participation-capped) exit is no
+            # longer stuck, so drop this session's reject entry for (symbol,
+            # side) and paper_stuck_exits stops listing it. Never raises.
+            from execution import stale_quote_rejects
+
+            stale_quote_rejects.clear(intent.symbol, intent.side)
+
         event = TradeUpdateEvent(
-            event_type="fill",
+            event_type="partial_fill" if partial else "fill",
             broker_order_id=broker_order_id,
             client_order_id=client_order_id,
             symbol=intent.symbol,
             side=intent.side,
-            filled_qty=intent.qty,
+            filled_qty=fill_qty,
             filled_avg_price=fill_price,
             timestamp=now
         )
@@ -638,6 +770,233 @@ class FMPPaperBroker(BrokerBase):
             logger.error(f"FMPPaperBroker: Failed to enqueue stream event: {e}")
             
         return result
+
+    async def _volume_plan(self, intent: OrderIntent, ext_session, quote_context, market_cap):
+        """``(fill_qty, market_cap, cost_kwargs, fill_context)`` for one equity
+        fill, or the REJECTED :class:`OrderResult` when the participation cap
+        rounds to zero shares.
+
+        * ADV and daily volatility come from ``execution/paper_liquidity.py``
+          (daily bars, FMP profile); an unknown one is a reason in
+          ``fill_context["notes"]``, never a number.
+        * Cap: regular hours ``PAPER_FILL_MAX_ADV_PARTICIPATION`` x ADV;
+          extended hours ``PAPER_EXT_MAX_ADV_PARTICIPATION`` x ADV; either
+          minus the shares already filled in the symbol in the cap window
+          (every strategy), so the cap is per window, not per order. The
+          window is the ET day in regular hours and the session itself in
+          extended hours. An ENTRY subtracts every fill; an order that REDUCES
+          a held position has its own budget and subtracts only the window's
+          reducing fills (``paper_closed_trades``), so entries never use up an
+          exit's room. A capped or cap-rejected reducing order is recorded in
+          ``execution/stale_quote_rejects.py`` (kind ``participation_cap``) and
+          so shows in ``paper_stuck_exits``. The
+          displayed touch size is reported, not enforced (its unit is
+          undocumented). ADV unknown = no cap (logged). Above the cap the
+          order fills up to it (partial; remainder cancelled).
+        * Costs (regular hours, ``PAPER_FILL_MARKET_IMPACT_ENABLED``): the
+          square-root impact inputs, and an unknown market cap is taken from
+          the FMP profile, else priced at ``PAPER_UNKNOWN_CAP_TIER``.
+        """
+        ordered = float(intent.qty)
+        notes: list = []
+        impact_on = bool(getattr(settings, "PAPER_FILL_MARKET_IMPACT_ENABLED", True))
+        need_cap = market_cap is None and not ext_session and impact_on
+        try:
+            from execution import paper_liquidity
+
+            liq = await asyncio.to_thread(
+                paper_liquidity.get_liquidity, intent.symbol, need_market_cap=need_cap,
+            )
+        except Exception as exc:  # noqa: BLE001 - unknown liquidity, never blocks the fill
+            logger.warning(f"FMPPaperBroker: liquidity lookup for {intent.symbol} failed: {exc}")
+            liq = None
+            notes.append(f"liquidity lookup failed: {exc}")
+        adv = getattr(liq, "adv_shares", None)
+        notes.extend(getattr(liq, "notes", []) or [])
+
+        mcap_source = "quote" if market_cap is not None else None
+        if need_cap:
+            if getattr(liq, "market_cap", None) is not None:
+                market_cap, mcap_source = float(liq.market_cap), "fmp_profile"
+            else:
+                mcap_source = f"unknown: priced at the {PAPER_UNKNOWN_CAP_TIER} tier"
+                logger.warning(
+                    "FMPPaperBroker: %s market cap unknown (quote and FMP profile); "
+                    "pricing at the %s tier", intent.symbol, PAPER_UNKNOWN_CAP_TIER,
+                )
+
+        limits: list = []
+        touch = None
+        if ext_session:
+            # The displayed touch size is a DISCLOSURE, not a binding cap: FMP
+            # does not document whether aftermarket bidSize/askSize are shares
+            # or round lots (live AAPL rows seen 2026-11-25: 71/15 and 100/2),
+            # and reading lots as shares would make the cap 100x too tight.
+            # It is reported (fill_context["touch_size"], "qty_over_touch_size";
+            # quote_context["qty_over_touch_size"] as before); the binding
+            # extended-hours cap is ADV-only.
+            qc = quote_context or {}
+            touch = qc.get("ask_size") if intent.side == OrderSide.BUY else qc.get("bid_size")
+            touch = _finite_or_none(touch)
+            if touch is None or not touch > 0:
+                touch = None
+                notes.append("touch size unknown")
+            elif ordered > touch:
+                notes.append(
+                    f"order {ordered:g} exceeds the displayed touch size {touch:g} "
+                    "(unit undocumented by FMP; disclosed, not enforced)"
+                )
+            pct = float(getattr(settings, "PAPER_EXT_MAX_ADV_PARTICIPATION", 0.005) or 0.0)
+            basis = "ext_adv_participation"
+        else:
+            pct = float(getattr(settings, "PAPER_FILL_MAX_ADV_PARTICIPATION", 0.05) or 0.0)
+            basis = "adv_participation"
+        used_today = None
+        reduces = False
+        window_label = None
+        if pct > 0 and adv is not None:
+            # The cap is a share of the window's volume across the paper
+            # account (every strategy trades the same market), so a closer
+            # re-sending a capped remainder every cycle cannot add up to many
+            # times the cap. Two budgets (review of #1461):
+            # * an ENTRY (or add) subtracts every fill in the symbol;
+            # * an order that REDUCES a held position subtracts only the
+            #   window's reducing fills, so the day's entries can never use up
+            #   the room a stop-loss / exit needs.
+            # Extended hours count only that session's fills (a regular-hours
+            # entry must not zero the post-market exit budget); regular hours
+            # count the ET day. An unreadable ledger fails closed to "nothing
+            # left"; an unknown position fails closed to the entry budget.
+            reduces = await asyncio.to_thread(self._reduces_existing_position, intent)
+            used_today, window_label = await asyncio.to_thread(
+                self._filled_in_window, intent.symbol, ext_session, reduces,
+            )
+            if used_today is None:
+                notes.append(
+                    f"{window_label or 'window'} filled shares unreadable: treated as the whole cap used"
+                )
+                limits.append((0.0, basis))
+            else:
+                limits.append((max(0.0, pct * float(adv) - used_today), basis))
+        cap_qty, cap_basis = (min(limits) if limits else (None, None))
+        if cap_qty is None:
+            notes.append("no participation cap applied (no known limit)")
+            logger.info(
+                "FMPPaperBroker: %s no participation cap (%s)", intent.symbol,
+                "; ".join(notes) or "no known limit",
+            )
+
+        fill_qty = ordered
+        if cap_qty is not None and ordered > cap_qty:
+            fill_qty = _floor_qty(cap_qty, ordered)
+        fill_context = {
+            "ordered_qty": ordered,
+            "filled_qty": fill_qty,
+            "cap_qty": cap_qty,
+            "cap_basis": cap_basis,
+            "cap_fraction": pct if pct > 0 else None,
+            "filled_today_before": used_today,
+            "cap_window": window_label,
+            "cap_budget": ("exit" if reduces else "entry") if limits else None,
+            "adv_shares": adv,
+            "adv_source": getattr(liq, "adv_source", None),
+            "daily_vol": getattr(liq, "daily_vol", None),
+            "market_cap_source": mcap_source,
+            "touch_size": touch,
+            "qty_over_touch_size": (ordered / touch) if touch else None,
+            "notes": notes,
+        }
+        if not (fill_qty > 0):
+            msg = (
+                f"participation cap ({cap_basis}: {cap_qty:g} shares left today"
+                + (f", {used_today:g} already filled" if used_today else "")
+                + f") leaves nothing of the {ordered:g}-share order"
+            )
+            logger.warning(f"FMPPaperBroker: rejecting {intent.symbol}: {msg}")
+            res = self._error_result(
+                intent.client_order_id or "unknown", msg, OrderStatus.REJECTED,
+                quote_context=(
+                    {**quote_context, "reject_reason": "participation_cap"}
+                    if quote_context is not None else None
+                ),
+            )
+            res.fill_context = fill_context
+            if reduces:
+                self._record_capped_exit(intent, msg)
+            return res
+        if fill_qty < ordered:
+            logger.info(
+                "FMPPaperBroker: %s %s capped at %s of %s shares (%s)",
+                intent.side.value, intent.symbol, fill_qty, ordered, cap_basis,
+            )
+            if reduces:
+                self._record_capped_exit(
+                    intent,
+                    f"participation cap ({cap_basis}): filled {fill_qty:g} of {ordered:g}; "
+                    f"{ordered - fill_qty:g} still held",
+                )
+
+        cost_kwargs: dict = {}
+        if impact_on:
+            cost_kwargs = {"market_impact": True}
+            if not ext_session:
+                cost_kwargs.update({
+                    "adv_shares": adv,
+                    "daily_vol": getattr(liq, "daily_vol", None),
+                    "unknown_cap_tier": PAPER_UNKNOWN_CAP_TIER,
+                })
+        return fill_qty, market_cap, cost_kwargs, fill_context
+
+    def _filled_in_window(self, symbol: str, ext_session, reduces: bool):
+        """``(shares, window_label)`` the participation cap subtracts: fills in
+        ``symbol`` (all strategies) inside the cap window -- the ``ext_session``
+        window in extended hours, else the ET day -- counting only
+        position-reducing fills when ``reduces``. ``shares`` is None when the
+        ledger can't be read (the caller fails closed). An unknown extended
+        session window falls back to the ET day (more fills counted, never
+        fewer). Blocking: call via asyncio.to_thread."""
+        label = "today's"
+        try:
+            from execution.paper_entry_rules import et_day_bounds_utc
+
+            now = _wall_clock_utc()
+            start, end = et_day_bounds_utc(now)
+            if ext_session:
+                try:
+                    from shared.market_hours import paper_session_window
+
+                    win = paper_session_window(now, ext_session)
+                except Exception:  # noqa: BLE001 - fall back to the ET day
+                    win = None
+                if win is not None:
+                    start, end = (
+                        (w.astimezone(timezone.utc).replace(tzinfo=None) if w.tzinfo else w)
+                        for w in win
+                    )
+                    label = f"this {ext_session}-market session's"
+            if reduces:
+                return float(self.store.reduced_qty_between(symbol, start, end)), f"{label} reducing"
+            return float(self.store.filled_qty_between(symbol, start, end)), label
+        except Exception as exc:  # noqa: BLE001 - caller fails closed
+            logger.warning(f"FMPPaperBroker: {label} filled shares for {symbol} unreadable: {exc}")
+            return None, label
+
+    @staticmethod
+    def _record_capped_exit(intent: OrderIntent, reason: str) -> None:
+        """A position-reducing order the participation cap rejected or cut
+        short is a stuck (or still partly open) exit: record it in the
+        per-session reject tally (execution/stale_quote_rejects.py, kind
+        ``participation_cap``) so ``paper_stuck_exits`` lists it. Telemetry
+        only; never raises."""
+        try:
+            from execution import stale_quote_rejects
+
+            stale_quote_rejects.record(
+                intent.symbol, intent.side, quote_age_seconds=None, reason=reason,
+                strategy_id=getattr(intent, "strategy_id", None), kind="participation_cap",
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("capped exit for %s not recorded: %s", intent.symbol, exc)
 
     async def _extended_fill_price(self, intent: OrderIntent, session: str, client_order_id: str):
         """``(fill_price, quote_context)`` for a marketable extended-hours
@@ -685,13 +1044,41 @@ class FMPPaperBroker(BrokerBase):
             )
         if window is None:
             return reject(f"extended-hours '{session}' session window unknown", eq.EXT_WINDOW_UNKNOWN)
-        try:
-            ext_quote, ext_reason = await asyncio.to_thread(
-                lambda: self._quote_book.get(
-                    intent.symbol, not_before=window[0],
-                    wait_seconds=eq.FILL_QUOTE_WAIT_SECONDS,
-                )
+        def _quote():
+            q, why = self._quote_book.get(
+                intent.symbol, not_before=window[0],
+                wait_seconds=eq.FILL_QUOTE_WAIT_SECONDS,
             )
+            reduces: list = []  # one ledger read per order, only when needed
+
+            def _reduces() -> bool:
+                if not reduces:
+                    reduces.append(self._reduces_existing_position(intent))
+                return reduces[0]
+            if q is None and why == eq.EXT_SPREAD_TOO_WIDE and _reduces():
+                # An order that reduces a held position may cross a wider
+                # spread (PAPER_EXT_EXIT_MAX_SPREAD_BPS): memo only, same
+                # quote and age rules; the fill stays at the real bid/ask.
+                q, why = eq.call_with_exit(self._quote_book.peek, intent.symbol, not_before=window[0])
+                if q is not None:
+                    ctx["exit_spread_cap"] = True
+            if (q is None and getattr(intent, "ext_old_quote_exit", False)
+                    and bool(getattr(settings, "PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED", False))
+                    and hasattr(self._quote_book, "peek_stop_exit")
+                    and _reduces()):
+                # A triggered ATR stop (operator 2026-11-25, "Allow old-quote
+                # exits"): the session's standing quote, older than the normal
+                # fill age, exit spread cap; still at the bid, bounded by the
+                # limit. Entries and other exits never reach here. Any get
+                # failure (stale, too wide, a failed refetch) falls back to the
+                # memo alone, as fresh_exit_limit does.
+                q, why = self._quote_book.peek_stop_exit(intent.symbol, not_before=window[0])
+                if q is not None:
+                    ctx["old_quote_exit"] = True
+            return q, why
+
+        try:
+            ext_quote, ext_reason = await asyncio.to_thread(_quote)
         except Exception as exc:  # noqa: BLE001 - fail closed
             return reject(f"Extended-hours quote unavailable: {exc}", eq.EXT_FETCH_FAILED)
         # The fetch can take seconds (FMP timeout + retries): age the quote and
@@ -830,6 +1217,153 @@ class FMPPaperBroker(BrokerBase):
                 f"FMPPaperBroker: could not tell whether {intent.symbol} order reduces a position: {exc}"
             )
             return False
+
+    async def _bid_ask_fallback(
+        self,
+        intent: OrderIntent,
+        *,
+        max_age: float,
+        fmp_price: float,
+        fmp_age: Optional[float],
+        fmp_reason: str,
+        reduces: bool,
+    ):
+        """``((fill_price, fallback_context), None)`` from a FRESH bid/ask in
+        the broker's injected quote book (the cycle's shared
+        ``ExtendedQuoteBook``) when the FMP ``/quote`` is stale, else
+        ``(None, why)`` (the caller then tries the yfinance fallback and
+        rejects exactly as before, with ``"; quote book: <why>"`` appended to
+        the reason). ``why`` is None when no rescue was attempted (no book, or
+        ``PAPER_FILL_STALE_QUOTE_BOOK_FALLBACK_ENABLED`` off), else a reason
+        code (``execution/extended_quotes.py`` vocabulary, or
+        ``entry_drift`` for the entry bound).
+
+        * No book injected, or the setting off -> no attempt (no private book,
+          no new vendor path).
+        * Session floor: only a quote printed at or after today's 09:30 ET
+          regular open counts (``not_before``); a holiday or an unknown
+          calendar has no floor, so no fill (fail closed).
+        * The book's own verdict must be usable (its age limit, spread cap,
+          crossed / non-finite / zero-size rules; an order that REDUCES a
+          held position is re-judged against the wider exit spread cap
+          ``PAPER_EXT_EXIT_MAX_SPREAD_BPS`` when only the spread failed, and
+          its context records ``exit_spread_cap``), AND the quote's own
+          timestamp must be within ``max_age`` (``PAPER_FILL_MAX_QUOTE_AGE_SECONDS``,
+          the rule the FMP quote failed). Unknown age -> None.
+        * SELL at the bid, BUY at the ask. A LIMIT is checked against this
+          price by the caller (the limit bounds the fill, never sets it).
+        * An entry (``reduces`` False) is also rejected when the book price is
+          more than ``_BID_ASK_FALLBACK_MAX_ENTRY_DRIFT_BPS`` from the stale
+          FMP price it was sized on.
+
+        Never raises; never returns a stale or invented price."""
+        book = self._quote_book
+        if book is None or not bool(getattr(settings, "PAPER_FILL_STALE_QUOTE_BOOK_FALLBACK_ENABLED", True)):
+            return None, None
+        eq = _ext_codes()
+        symbol = intent.symbol
+
+        def _floor_and_get():
+            from shared.market_hours import paper_session_window
+
+            pre = paper_session_window(_wall_clock_utc(), "pre")
+            if pre is None:
+                # Not a trading day, or the calendar is unknown: no session
+                # floor, so no fill (fail closed).
+                return None, eq.EXT_WINDOW_UNKNOWN
+            regular_open = pre[1]  # the pre-market window ends at the 09:30 ET open
+            q, w = book.get(symbol, not_before=regular_open, wait_seconds=eq.FILL_QUOTE_WAIT_SECONDS)
+            if q is None and w == eq.EXT_SPREAD_TOO_WIDE and reduces:
+                # An order that reduces a held position may cross the wider
+                # exit spread (PAPER_EXT_EXIT_MAX_SPREAD_BPS), exactly as in
+                # _extended_fill_price: memo only, same quote, age and session
+                # floor; the fill stays at the real bid/ask. Entries keep the
+                # strict cap.
+                q, w = eq.call_with_exit(book.peek, symbol, not_before=regular_open)
+                if q is not None:
+                    exit_cap["used"] = True
+            return q, w
+
+        exit_cap: Dict[str, bool] = {}
+        try:
+            quote, why = await asyncio.to_thread(_floor_and_get)
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            logger.warning(f"FMPPaperBroker: FMP {fmp_reason} for {symbol}; quote book failed: {exc}")
+            return None, eq.EXT_FETCH_FAILED
+        if quote is None:
+            logger.info(
+                f"FMPPaperBroker: FMP {fmp_reason} for {symbol}; no fresh bid/ask in the "
+                f"quote book either ({why})"
+            )
+            return None, why or eq.EXT_NO_QUOTE
+        bid = _finite_or_none(getattr(quote, "bid", None))
+        ask = _finite_or_none(getattr(quote, "ask", None))
+        if bid is None or ask is None or bid <= 0 or ask <= 0 or bid > ask:
+            logger.warning(f"FMPPaperBroker: quote book bid/ask for {symbol} invalid ({bid} / {ask})")
+            return None, eq.EXT_BAD_QUOTE
+        ts = getattr(quote, "ts", None)
+        age = None
+        if isinstance(ts, datetime) and ts.tzinfo is not None:
+            try:
+                age = (_wall_clock_utc() - ts).total_seconds()
+            except Exception:  # noqa: BLE001 - age unknown
+                age = None
+        if age is None or not math.isfinite(age):
+            logger.warning(f"FMPPaperBroker: quote book bid/ask for {symbol} has no usable timestamp")
+            return None, eq.EXT_STALE_QUOTE
+        if age > max_age:
+            logger.info(
+                f"FMPPaperBroker: FMP {fmp_reason} for {symbol}; quote book bid/ask is "
+                f"{age:.0f}s old too (max {max_age:.0f}s)"
+            )
+            return None, eq.EXT_STALE_QUOTE
+        # The book tolerates a few seconds of clock skew into the future;
+        # record such an age as 0, never as a negative age.
+        age = max(0.0, age)
+        if intent.side == OrderSide.BUY:
+            price, side_word, touch = ask, "ask", _finite_or_none(getattr(quote, "ask_size", None))
+        else:
+            price, side_word, touch = bid, "bid", _finite_or_none(getattr(quote, "bid_size", None))
+        drift_bps = None
+        fmp_ok = fmp_price is not None and math.isfinite(fmp_price) and fmp_price > 0
+        if fmp_ok:
+            drift_bps = abs(price / fmp_price - 1.0) * 1e4
+        if not reduces and (drift_bps is None or drift_bps > _BID_ASK_FALLBACK_MAX_ENTRY_DRIFT_BPS):
+            logger.warning(
+                f"FMPPaperBroker: FMP {fmp_reason} for {symbol}; the {side_word} {price} is "
+                f"{'an unknown distance' if drift_bps is None else f'{drift_bps:.0f} bps'} from the "
+                f"price this entry was sized on (max {_BID_ASK_FALLBACK_MAX_ENTRY_DRIFT_BPS:.0f} bps); "
+                "not filling it off the quote book"
+            )
+            return None, BID_ASK_FALLBACK_ENTRY_DRIFT
+        spread_bps = (ask - bid) / ((ask + bid) / 2.0) * 1e4
+        context = {
+            "price_source": BID_ASK_FALLBACK_SOURCE,
+            "bid": bid,
+            "ask": ask,
+            "bid_size": _finite_or_none(getattr(quote, "bid_size", None)),
+            "ask_size": _finite_or_none(getattr(quote, "ask_size", None)),
+            "quote_ts": ts.astimezone(timezone.utc).isoformat(),
+            "quote_age_s": age,
+            "spread_bps": spread_bps if math.isfinite(spread_bps) else None,
+            "fill_side": side_word,
+            "qty_over_touch_size": (
+                float(intent.qty) / touch if touch is not None and touch > 0 else None
+            ),
+            "fmp_price": fmp_price if fmp_ok else None,
+            "fmp_quote_age_s": _finite_or_none(fmp_age),
+            "fmp_stale_reason": fmp_reason,
+            "drift_bps": drift_bps,
+        }
+        if exit_cap.get("used"):
+            # Priced under the exit spread cap, not the entry one.
+            context["exit_spread_cap"] = True
+        logger.warning(
+            f"FMPPaperBroker: FMP {fmp_reason} for {symbol}; pricing the "
+            f"{intent.side.value} at the quote book's {side_word} {price} ({age:.0f}s old) "
+            f"[{BID_ASK_FALLBACK_SOURCE}]"
+        )
+        return (float(price), context), None
 
     @staticmethod
     def _fresh_fallback_price(symbol: str, max_age: float, fmp_reason: str) -> Optional[float]:

@@ -32,7 +32,7 @@ import pytest
 
 from signals.base import SignalModule, SignalContext, SignalOutput
 from signals.registry import global_registry
-from signals.edge_garch import EdgeGarchSignal
+from signals.edge_garch import EDGE_GARCH_NOT_REPORTED_EXPLANATION, EdgeGarchSignal
 from signals.dividend_quality import DividendQualitySignal
 from signals.rsi_extremes import RSIExtremesSignal
 from signals.sortino_drawdown import SortinoDrawdownSignal
@@ -134,7 +134,11 @@ class TestEdgeGarchAbsentColumns:
     """compute_vectorized's absent-column default changed from
     ``pd.Series(0.0)`` to NaN (CONSTRAINT #4: "not measured", not a fabricated
     0.0). Decision-identical: an all-0.0 column and an all-NaN column must
-    give the same scores and explanations as an absent column."""
+    give the same scores as an absent column, and an all-NaN column the same
+    explanations too. Since 2026-11-25 a row with neither input usable carries
+    EDGE_GARCH_NOT_REPORTED_EXPLANATION (the IC panel's placeholder marker), which
+    an explicit measured 0.0 GARCH value rightly does not get
+    (docs/known_issues/ic_panel_placeholder_scores_2026_11.md)."""
 
     def _vec(self, df: pd.DataFrame) -> pd.DataFrame:
         return EdgeGarchSignal().compute_vectorized(df, _make_context())
@@ -155,9 +159,14 @@ class TestEdgeGarchAbsentColumns:
         nan_filled = {c: [float("nan")] * n for c in filled}
         nan = self._vec(pd.DataFrame({**present, **nan_filled}))
         pd.testing.assert_series_equal(absent["score"], old["score"])
-        pd.testing.assert_series_equal(absent["explanation"], old["explanation"])
         pd.testing.assert_series_equal(absent["score"], nan["score"])
         pd.testing.assert_series_equal(absent["explanation"], nan["explanation"])
+        edge = pd.Series(present.get("edge_ratio", [float("nan")] * n), dtype=float)
+        garch = pd.Series(present.get("garch_vol", [float("nan")] * n), dtype=float)
+        neither = (~(edge > 0.0) & garch.isna()).to_numpy()
+        expl = absent["explanation"].to_numpy()
+        assert (expl[neither] == EDGE_GARCH_NOT_REPORTED_EXPLANATION).all()
+        assert not (expl[~neither] == EDGE_GARCH_NOT_REPORTED_EXPLANATION).any()
 
 
 # =============================================================================

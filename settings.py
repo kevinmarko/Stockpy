@@ -774,6 +774,18 @@ class Settings(BaseSettings):
             "live defaults since #1249 match no replayed variant, so on it would withhold every BUY."
         ),
     )
+    PAPER_CORPORATE_ACTIONS_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Paper ledger only: once per ET session, before any paper mark or order, apply FMP "
+            "stock splits (qty x ratio, avg / ratio) and cash dividends (long credited, short "
+            "debited, paid on FMP's pay date) to open paper positions held across the ex-date, "
+            "exactly once per symbol/ex-date (paper_corporate_actions). FMP unavailable = nothing "
+            "applied, retried next cycle. Never touches the Robinhood account. Off = raw marks only "
+            "(a split reads as a loss, dividends are never credited). "
+            "docs/known_issues/paper_corporate_actions_2026_11.md"
+        ),
+    )
     PAPER_FILL_MAX_QUOTE_AGE_SECONDS: float = Field(
         default=900.0,
         ge=0.0,
@@ -791,6 +803,53 @@ class Settings(BaseSettings):
             "Extended-hours paper fills: a symbol whose aftermarket bid/ask spread (over the mid) "
             "is wider than this many basis points is skipped (ext_spread_too_wide), never filled. "
             "Measured 2026-11-25 08:47 ET: median 88 bps; 31 of 68 held/watchlist names within 75."
+        ),
+    )
+    PAPER_EXT_EXIT_MAX_SPREAD_BPS: float = Field(
+        default=300.0,
+        gt=0.0,
+        description=(
+            "Extended-hours paper exits only (an order that reduces a held position: signal "
+            "exits, RISK REDUCE, ATR stops, sleeve closes): the widest bid/ask spread (bps over "
+            "the mid) an exit may still fill against. Entries keep PAPER_EXT_MAX_SPREAD_BPS; an "
+            "effective exit cap is never below it. The fill stays at the real bid (the spread is "
+            "paid, not hidden), and the quote-age limit is unchanged. Measured 2026-11-25 17:31 "
+            "ET: held names FIX 87, VLO 108, DINO 227, SHEL 278 bps were fresh but blocked at 75."
+        ),
+    )
+    PAPER_EXT_STOP_CHECK_MAX_AGE_SECONDS: float = Field(
+        default=7200.0,
+        gt=0.0,
+        description=(
+            "Extended-hours ATR stops only: whether a stop has TRIGGERED may be judged on an "
+            "aftermarket bid up to this old (it must still be printed in the current session). "
+            "Detection only: the stop is sent only with a fill-usable bid taken right before "
+            "submission (PAPER_EXT_MAX_QUOTE_AGE_SECONDS, PAPER_EXT_EXIT_MAX_SPREAD_BPS); "
+            "otherwise it is logged as triggered-not-sent and re-checked next cycle. Thin names' "
+            "after-hours quotes often stand unchanged for 20-50 min (measured 2026-11-25)."
+        ),
+    )
+    PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Extended-hours paper ATR stops only (operator 2026-11-25: \"Allow old-quote exits\"): "
+            "a TRIGGERED stop with no fill-usable quote at submission (a stop judged on its stop-check "
+            "bid first gets one forced refresh) may fill "
+            "against the current session's standing quote up to PAPER_EXT_STOP_CHECK_MAX_AGE_SECONDS "
+            "old (spread still within PAPER_EXT_EXIT_MAX_SPREAD_BPS, printed this session, the bid "
+            "still at or below the stop), at that bid. Thin after-hours names' quotes stand "
+            "unchanged for 20-50 min; without this their stops wait for a fresh print or the open. "
+            "The fill may exceed the displayed bid size (recorded as qty_over_touch_size). Paper "
+            "only; entries and signal exits keep the 300 s age limit."
+        ),
+    )
+    PAPER_EXT_STOP_CHECK_MAX_SPREAD_BPS: float = Field(
+        default=500.0,
+        gt=0.0,
+        description=(
+            "Extended-hours ATR stops only: the widest bid/ask spread (bps over the mid) whose "
+            "bid may decide that a stop has triggered (a wider quote's bid is a stub, not a "
+            "price). Detection only, like PAPER_EXT_STOP_CHECK_MAX_AGE_SECONDS."
         ),
     )
     PAPER_EXT_MAX_QUOTE_AGE_SECONDS: float = Field(
@@ -850,6 +909,63 @@ class Settings(BaseSettings):
             "covering a held short for the same strategy); entries and adds, which were "
             "sized on the stale price, keep the rejection. Default False = always reject a "
             "stale FMP quote. Paper ledger only."
+        ),
+    )
+    # Volume-aware paper fills (2026-11-25, .claude/paper_volume_aware_fills_implementation_plan.md;
+    # audit P3/P4). Paper ledger only: the Robinhood queue never reads these.
+    PAPER_FILL_MAX_ADV_PARTICIPATION: float = Field(
+        default=0.05,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Regular-hours paper fills: the paper account fills at most this fraction of the "
+            "symbol's average daily volume (ADV, shares; from daily bars, else the FMP profile) "
+            "per ET day, counting every strategy's fills in the symbol that day. An order above "
+            "what is left is partially filled up to it (status partially_filled, remainder "
+            "cancelled); nothing left rejects it. ADV unknown = no cap (logged reason in the "
+            "order's fill_context). 0 disables the cap. Paper ledger only."
+        ),
+    )
+    PAPER_EXT_MAX_ADV_PARTICIPATION: float = Field(
+        default=0.005,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Extended-hours (pre/post) paper fills: at most this fraction of ADV per ET day "
+            "(minus the symbol's fills already today); the excess "
+            "is cancelled (partial fill). The displayed touch size is reported in the order's "
+            "fill_context (qty_over_touch_size) but not enforced, because FMP does not document "
+            "whether aftermarket sizes are shares or round lots. 0 disables the cap. "
+            "Paper ledger only."
+        ),
+    )
+    PAPER_FILL_MARKET_IMPACT_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Regular-hours paper fills add a square-root market-impact cost, "
+            "1.0 x daily volatility x sqrt(order shares / ADV) of the trade value "
+            "(execution/cost_model.py::TieredCostModel.IMPACT_Y, literature value). Unknown "
+            "ADV or volatility = no impact term, with the reason logged. Also: an unknown "
+            "market cap is looked up in the FMP profile and, if still unknown, priced at the "
+            "mid_cap tier instead of large_cap. False = the pre-2026-11-25 paper cost (backtest "
+            "callers of TieredCostModel are unaffected either way). Paper ledger only."
+        ),
+    )
+    # 2026-11-25 (branch paper-stale-exit-bid-ask): a thin name's FMP /quote can
+    # stay frozen for hours while its bid/ask keeps updating (sell CRAC rejected
+    # 8 times on quotes 3.7-5.2 h old, 2026-11-21..25). Paper behavior, so it
+    # ships on (default-value policy); this is the kill switch.
+    PAPER_FILL_STALE_QUOTE_BOOK_FALLBACK_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "When FMPPaperBroker's FMP quote is stale in regular hours (older than "
+            "PAPER_FILL_MAX_QUOTE_AGE_SECONDS or of unknown age), fill the order at the real bid "
+            "(SELL) / ask (BUY) of the cycle's shared quote book (FMP /aftermarket-quote), held to "
+            "that book's rules (PAPER_EXT_MAX_QUOTE_AGE_SECONDS, PAPER_EXT_MAX_SPREAD_BPS), to "
+            "PAPER_FILL_MAX_QUOTE_AGE_SECONDS, and printed since today's 09:30 ET open (a holiday "
+            "or unknown calendar: no fill). Exits always qualify; an entry only within 100 bps of "
+            "the stale price it was sized on. Tried before the yfinance fallback; otherwise the "
+            "order is rejected as before. False = never. Paper ledger only."
         ),
     )
     PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES: list[str] = Field(

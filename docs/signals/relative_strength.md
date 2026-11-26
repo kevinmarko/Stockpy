@@ -68,6 +68,7 @@ longer SPY period: a 63-bar stock up 5% against SPY up 35% over two years (3% ov
 | Fewer than 2 bars | RS = NaN (was a fabricated 0.0). |
 | Bull market with market-correlated stock (high beta) | RS may be positive purely from beta exposure. The `multifactor` module's Low-Vol factor provides a counterweight: high-beta stocks score poorly on the low-vol dimension. |
 | Live Robinhood queue (`engine/advisory.py`) | Fixed 2026-11-17 (scoring-parity Phase 1, reason E): the advisory path computed technicals for one symbol without SPY, so `RS vs SPY` was NaN and the module neutral on every live-queue symbol. `pipeline/advisory_inputs.py::build_context_extras` now exports the cycle's SPY bars (`benchmark_bars`) and the advisory technicals are measured against them over the pipeline's bars window. Without SPY bars RS stays NaN (score 0), never 0.0. See [`docs/known_issues/scoring_path_divergence_live_queue_2026_11.md`](../known_issues/scoring_path_divergence_live_queue_2026_11.md). |
+| RS not reported (2026-11-25) | Explanation `RS_NOT_REPORTED_EXPLANATION`, score 0.0 as before on both scoring paths. `is_missing_input` reads it so the placeholder never enters the IC panel or the module sleeves ([`ic_panel_placeholder_scores_2026_11.md`](../known_issues/ic_panel_placeholder_scores_2026_11.md)). |
 
 ---
 

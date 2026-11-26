@@ -437,11 +437,16 @@ def build_stop_exit_context(
     stop_level: Any,
     price_at_decision: Any,
     macro_dto: Any = None,
+    stop_check_quote: Any = None,
 ) -> Dict[str, Any]:
     """Exit context for a pipeline SELL triggered by the ATR stop. Never raises.
 
     ``close_reason`` is always ``stop_atr`` (fits String(20)); the payload
     records the stop arithmetic so the close can be audited later.
+    ``stop_check_quote`` (an extended-hours stop judged on a detection-only
+    stop-check bid, ``extended_quotes.quote_summary``) is recorded with
+    ``price_source`` ``ext_stop_check_bid``, so an audit can tell an older or
+    wider trigger quote from a fill-usable one.
     """
     try:
         core = {
@@ -467,6 +472,11 @@ def build_stop_exit_context(
             "advisory_action": _str_or_none(_get(row, "Advisory_Action"), 50),
             "macro_inputs": macro_inputs_snapshot(macro_dto),
         })
+        if isinstance(stop_check_quote, dict):
+            payload["price_source"] = "ext_stop_check_bid"
+            payload["stop_check_quote"] = {
+                k: stop_check_quote.get(k) for k in ("bid", "ask", "quote_ts", "spread_bps")
+            }
         return {
             "kind": "exit",
             "context_schema_version": CONTEXT_SCHEMA_VERSION,
