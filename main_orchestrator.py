@@ -4040,6 +4040,7 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
         RuleArmSleeveStep,
         StrategyForwardTestStep,
         ModuleSleeveStep,
+        LabSleeveStep,
         StateSnapshotStep
     )
 
@@ -4079,6 +4080,8 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
             StrategyForwardTestStep(),
             ModuleSleeveStep(),
             RuleArmSleeveStep(),
+            # The paper lab's sleeves, on their own ledger (execution/lab_sleeves.py).
+            LabSleeveStep(),
             StateSnapshotStep(),
         ]
 

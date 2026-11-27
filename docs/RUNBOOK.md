@@ -1621,6 +1621,32 @@ tracking-error window restart), and the sleeve trades again at its **next schedu
 (a target signalled on or after the un-pause), never at once. There is no setting to turn the
 stops off.
 
+**Addendum: the lab sleeves trade (C1 PR 3, `LabSleeveStep`, 2026-11-27).** From
+`PAPER_LAB_START_DATE` (2027-01-04) each daemon cycle in **regular hours** trades the eligible lab
+sleeves on the separate lab ledger toward their frozen target books: on a fill day the first
+regular-hours cycle freezes each sleeve's plan (`lab_sleeves/plans/<group>/<arm>/<fill_day>.json`),
+and that cycle and the next ones send only what is left (sells first). The live daemon runs
+hourly (`ORCHESTRATOR_INTERVAL_SECONDS=3600`), so the 2027-01-04 rebalance (about 950 orders if
+every stock arm trades) spreads over the first regular-hours cycles at the lab's own limit of
+`PAPER_LAB_MAX_ORDER_RATE_PER_MIN` (60) orders a minute; the main account's limit (10) is unchanged.
+It never trades pre/post, a paused sleeve, or a sleeve whose stops were not evaluated for the last
+session.
+
+**Before 2027-01-04:** the scheduler timer installed; on Friday 2027-01-01 (after the 02:30 pass)
+`python scripts/lab_sleeve_build.py --status` shows the decided groups and their targets, and
+`python scripts/lab_sleeves.py --preview` shows the orders Monday's first regular-hours cycle would
+send (it writes, orders and pushes nothing).
+
+| You see | Meaning | Do |
+|---|---|---|
+| Push "Lab sleeves: targets missing" | A fill day with no target for that sleeve (the nightly stage failed or the timer is not installed) | Check `scheduled_lab_scheduler.err`; run `python scripts/lab_sleeve_build.py --run`; the sleeve trades late once the target exists (the lag is recorded) |
+| `lab_sleeves_status.json` row `skip: ...` | Why a sleeve did not trade this cycle (paused, stops not current, done, before start) | Usually nothing; `python scripts/lab_sleeves.py --status` |
+| Plan status `cash_skips` / `blocks` | A buy lacked cash, or the risk gate refused it | Read it; C2's fidelity read counts "no rebalance skipped for lack of cash" |
+
+**Turn the lab's trading off:** `LAB_SLEEVES_ENABLED=false` (Paper Broker screen, "Paper-lab ledger"
+group, or `.env`); positions are held, targets, marks and stops keep running. **Roll back:** revert
+the PR; lab positions stay on the lab ledger, never on the main account.
+
 ## 4. Contacts
 
 | Role | Contact | Notes |

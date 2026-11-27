@@ -684,7 +684,9 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "PAPER_LAB_STARTING_CASH",
     "PAPER_LAB_ARM_CASH",
     "PAPER_LAB_START_DATE",
-    "LAB_COVERAGE_COOLING_DAYS",
+    "LAB_COVERAGE_COOLING_DAYS",  # int — lab scheduler's coverage-to-read wait (#1531; was unclassified)
+    "LAB_SLEEVES_ENABLED",  # bool — LabSleeveStep places lab-ledger paper orders (C1 PR 3, 2026-11-27)
+    "PAPER_LAB_MAX_ORDER_RATE_PER_MIN",  # int — the lab ledger's own order-rate limit (2026-11-27)
     # Fields flagged by scripts/auditor/stockpy_codebase_auditor.py's
     # undeclared_env_var check (2026-08) — non-secret tunables.
     "WATCHLIST",                # comma-separated ticker list; see main._load_watchlist()

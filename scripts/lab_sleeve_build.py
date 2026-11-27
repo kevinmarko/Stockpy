@@ -248,21 +248,12 @@ def universe_snapshot(result: Any, *, signal_day: pd.Timestamp, data_end: str,
 # ---------------------------------------------------------------------------
 
 def is_signal_day(d: date, cadence: str, is_trading_day: le.TradingDayFn) -> Optional[bool]:
-    """Whether session ``d`` is a signal day for ``cadence``; None = calendar unavailable."""
-    ok = is_trading_day(d)
-    if ok is None:
-        return None
-    if not ok:
-        return False
-    n = le.next_session(d, is_trading_day)
-    if n is None:
-        return None
-    if cadence == "weekly":
-        return tuple(n.isocalendar())[:2] != tuple(d.isocalendar())[:2]
-    month_end = (n.year, n.month) != (d.year, d.month)
-    if cadence == "quarterly":
-        return month_end and d.month in (3, 6, 9, 12)
-    return month_end
+    """Whether session ``d`` is a signal day for ``cadence``; None = calendar
+    unavailable. One implementation, shared with the trading step
+    (``execution/lab_sleeves.py::is_signal_day``)."""
+    from execution.lab_sleeves import is_signal_day as _is_signal_day
+
+    return _is_signal_day(d, cadence, is_trading_day)
 
 
 def due_signal_days(start: date, pinned_end: date, cadence: str,

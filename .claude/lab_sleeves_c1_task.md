@@ -24,8 +24,14 @@ Plan: `.claude/lab_sleeves_c1_implementation_plan.md` (approved 2026-11-27 with 
 - [x] `scripts/lab_sleeves.py --status / --unpause`
 - [x] Tests (`tests/test_lab_safety_stops.py`), docs (RUNBOOK §3.25 addendum, execution.md, testing.md,
       lab_README note), walkthrough `.claude/lab_sleeves_c1_pr2_walkthrough.md`
-- [ ] PR (not pushed in this session)
+- [x] Committed `15865f10` (the coordinator runs the full gate and merges)
 
-## PR 3: LabSleeveStep (orders on the lab ledger from 2027-01-04)
-- [ ] `execution/lab_sleeves.py`, step + wiring, `LAB_SLEEVES_ENABLED`, `PAPER_LAB_MAX_ORDER_RATE_PER_MIN=60`,
-      `--preview`, CLAUDE.md/AGENTS.md step list (+ `PaperCorporateActionsStep`)
+## PR 3: LabSleeveStep (orders on the lab ledger from 2027-01-04; branch `lab-sleeves-c1-pr3`, stacked on PR 2)
+- [x] `execution/lab_sleeves.py` (gates, frozen per-fill-day plans, target minus held, lab risk gate + pacer)
+- [x] `LabSleeveStep` after `RuleArmSleeveStep`, before `StateSnapshotStep` (`main_orchestrator.py`)
+- [x] Settings `LAB_SLEEVES_ENABLED` (true), `PAPER_LAB_MAX_ORDER_RATE_PER_MIN` (60): settings.py, env_io
+      ALLOWED_KEYS, Paper Broker editor group, webapp mock (whole "Paper-lab ledger" group), census + liveness
+- [x] `scripts/lab_sleeves.py --preview`
+- [x] CLAUDE.md/AGENTS.md step list (PaperCorporateActionsStep was already listed on main)
+- [x] Tests (`tests/test_lab_sleeves.py`; step-list pins updated), docs, walkthrough
+- [ ] PR (not pushed in this session)

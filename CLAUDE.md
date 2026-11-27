@@ -201,11 +201,16 @@ reads a gated execution queue the pipeline writes.
   picked once per ET session from the cycle's scores, same gates and isolation as the forward-test
   sleeves: `execution/module_sleeves.py`) → `RuleArmSleeveStep` (paper sleeves for the S3 arms
   that change an entry rule, `rulearm/<study>/<arm>`, after the other sleeves have claimed their
-  cash, same gates and isolation: `execution/rule_arm_sleeves.py`) → `StateSnapshotStep`. The paper
-  lab's sleeves (`lab/<group>/<arm>`, from 2027-01-04) trade a **separate paper ledger**, not the
+  cash, same gates and isolation: `execution/rule_arm_sleeves.py`) → `LabSleeveStep` (the paper
+  lab's eligible arms, `lab/<group>/<arm>`, from `PAPER_LAB_START_DATE` 2027-01-04, toward the target
+  books the nightly `lab_scheduler` stage froze (eligibility on the gate only), at the first
+  regular-hours cycle of each fill day, held while a lab safety stop pauses a sleeve:
+  `execution/lab_sleeves.py`, `lab_eligibility.py`, `lab_safety_stops.py`) → `StateSnapshotStep`.
+  The paper lab's sleeves trade a **separate paper ledger**, not the
   main account: its own database file (`LOCAL_DATA_ROOT/paper_lab.db`) and cash ($100,000, $5,000 per
   arm), opened only through `execution/paper_lab_ledger.py`; the main store refuses `lab/` ids and
-  the lab store accepts nothing else.
+  the lab store accepts nothing else, so lab trades never reach the paper track record, Kelly or
+  main_pipeline's risk context.
 - **`settings.DAEMON_AGENTIC_QUEUE_MODE`** (`off` | `shadow` | `primary`, default `off`, a
   `DANGEROUS_KEYS` member) controls `AgenticQueueStep`. `shadow` writes the advisory source and
   `execution_queue.json` under `OUTPUT_DIR/shadow/` with no side effects; `primary` makes the daemon

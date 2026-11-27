@@ -1,0 +1,620 @@
+"""The paper lab's sleeves on the separate lab ledger (C1 PR 3: ``LabSleeveStep``).
+
+Plan ``.claude/lab_sleeves_c1_implementation_plan.md`` section 3; operator
+answers of 2026-11-27 (recorded in ``docs/experiments/lab_README.md`` by #1533).
+
+What it trades
+--------------
+Each sleeve ``eligibility`` says trades (``execution/lab_eligibility.py``, the
+gate only), from ``PAPER_LAB_START_DATE``, toward the target book the nightly
+builder froze for that fill day (``OUTPUT_DIR/lab_sleeves/targets/<group>/<arm>/
+<signal_day>.json``, the backtest's own schedule entry). It trades nothing
+else: no signal, no sizing rule of its own.
+
+When
+----
+The first **regular-hours** cycle on or after the fill day (the study files:
+"rebalanced on the first regular-hours cycle"); never pre/post, never before the
+start, never while ``execution/lab_safety_stops.py::trading_status`` says no
+(paused, the stops not current for the last finished session, or, after an
+un-pause, a target signalled before it: it resumes at its next scheduled
+rebalance).
+
+How (frozen per fill day, retry-safe)
+-------------------------------------
+On the first eligible cycle of a fill day the sleeve's plan is frozen once to
+``OUTPUT_DIR/lab_sleeves/plans/<group>/<arm>/<fill_day>.json``: the sleeve's NAV
+(``PAPER_LAB_ARM_CASH`` + realized P&L + dividend income + unrealized P&L), each
+name's live quote, and the target quantity ``weight x NAV / quote``. Every name
+is rebalanced to its target, kept names included, as ``simulate_book`` does on
+a fill day. A target name with no live quote is dropped and its weight is
+spread over the rest (the backtest's rule for a name it cannot buy). Each cycle
+then sends only ``target - held`` for every name, sells first, so a retry can
+never double a fill; ``OrderManager`` gives every order its deterministic
+``client_order_id`` (``make_client_order_id``) and the paper store treats a
+FILLED id as a no-op. When every name is within tolerance the plan is done and
+the book is left to drift until the next fill day (buy and hold, as in the
+backtest). An unfinished plan keeps retrying on later sessions, with its lag,
+until a newer target supersedes it. What could not be done (no cash, a risk-gate
+block, the step deadline) is recorded in the plan's status file for C2's
+fidelity read.
+
+Isolation
+---------
+Only the lab ledger: ``paper_lab_ledger.open_lab_broker()`` (its own database
+and cash; the lab store accepts only ``lab/`` ids and never bridges to
+``transactions_store``, so nothing reaches Kelly, the feature-freeze count or
+main_pipeline's risk context). ``OrderManager`` with the global kill switch and
+a ``PreTradeRiskGate`` whose ``RiskContext`` is the lab account, the sleeve's own
+lab positions and the lab start-of-day equity (``ledger="lab"``), with the
+lab-only order rate ``PAPER_LAB_MAX_ORDER_RATE_PER_MIN`` (the main
+``MAX_ORDER_RATE_PER_MIN`` is untouched) and the sleeves' regime-veto skip.
+Gates: ``LAB_SLEEVES_ENABLED``, ``ADVISORY_ONLY`` off, ``resolve_broker_backend()``
+(None when going live: nothing is placed), and ``may_persist`` re-checked before
+every write and every order (synthetic or abandoned cycle: nothing). Paper only.
+Never raises (CONSTRAINT #6).
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import math
+import time as _time
+from dataclasses import asdict, dataclass, field
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+
+from execution import lab_files
+from settings import settings
+
+logger = logging.getLogger("LabSleeves")
+
+SLEEVES_DIRNAME = "lab_sleeves"
+TARGETS_DIRNAME = "targets"
+PLANS_DIRNAME = "plans"
+STATUS_FILE = "lab_sleeves_status.json"
+
+#: Each C1 arm's rebalance cadence (the study files; ``scripts/lab_sleeve_build.py::ARMS``
+#: carries the same, pinned by a test).
+CADENCE: Dict[str, str] = {
+    "lab/l1_momentum/raw": "monthly",
+    "lab/l1_momentum/managed": "monthly",
+    "lab/l3_quality/multifactor": "quarterly",
+    "lab/l3_quality/quality": "quarterly",
+    "lab/l5_short_term_reversal/losers": "weekly",
+    "lab/l6_low_volatility/low_vol": "monthly",
+    "lab/control/equal_weight": "monthly",
+    "lab/control/random": "monthly",
+}
+
+#: A remaining difference this small is done (shares; and notional dollars).
+QTY_TOL = 1e-6
+NOTIONAL_TOL = 0.01
+#: Share of PIPELINE_STEP_TIMEOUT_SECONDS the order loop may use.
+_DEADLINE_FRACTION = 0.8
+
+TradingDayFn = Callable[[date], Optional[bool]]
+
+
+# ---------------------------------------------------------------------------
+# Calendar (NYSE holiday calendar; no network)
+# ---------------------------------------------------------------------------
+
+def is_signal_day(d: date, cadence: str, is_trading_day: TradingDayFn) -> Optional[bool]:
+    """Whether session ``d`` is a signal day for ``cadence`` (its next session is
+    in another week, month, or quarter-end month); None = calendar unavailable."""
+    from execution import lab_eligibility as le
+
+    ok = is_trading_day(d)
+    if ok is None:
+        return None
+    if not ok:
+        return False
+    n = le.next_session(d, is_trading_day)
+    if n is None:
+        return None
+    if cadence == "weekly":
+        return tuple(n.isocalendar())[:2] != tuple(d.isocalendar())[:2]
+    month_end = (n.year, n.month) != (d.year, d.month)
+    if cadence == "quarterly":
+        return month_end and d.month in (3, 6, 9, 12)
+    return month_end
+
+
+# ---------------------------------------------------------------------------
+# Files
+# ---------------------------------------------------------------------------
+
+def sleeves_dir(output_dir: Path) -> Path:
+    return Path(output_dir) / SLEEVES_DIRNAME
+
+
+def _parts(sleeve_id: str) -> Tuple[str, str]:
+    _, group, arm = sleeve_id.split("/")
+    return group, arm
+
+
+def read_targets(output_dir: Path, sleeve_id: str) -> Dict[date, Dict[str, Any]]:
+    """``{fill_day: target record}`` from the builder's write-once files. An
+    unreadable or malformed file is skipped (never traded)."""
+    group, arm = _parts(sleeve_id)
+    folder = sleeves_dir(output_dir) / TARGETS_DIRNAME / group / arm
+    out: Dict[date, Dict[str, Any]] = {}
+    if not folder.is_dir():
+        return out
+    for p in sorted(folder.glob("*.json")):
+        try:
+            rec = lab_files.read_json(p)
+            w = rec["weights"]
+            if not isinstance(w, dict) or rec.get("sleeve_id", sleeve_id) != sleeve_id:
+                raise ValueError("malformed target")
+            weights = {str(k): float(v) for k, v in w.items()}
+            if any(not math.isfinite(v) or v < 0 for v in weights.values()) or sum(weights.values()) > 1 + 1e-9:
+                raise ValueError("target weights are not a long-only book")
+            rec["weights"] = weights
+            rec["_path"] = str(p)
+            rec["_sha256"] = hashlib.sha256(p.read_bytes()).hexdigest()
+            out[date.fromisoformat(str(rec["fill_day"]))] = rec
+        except Exception as exc:  # noqa: BLE001 -- an unreadable target is never traded
+            logger.warning("lab sleeves: target %s unreadable (%s); not traded", p, exc)
+    return out
+
+
+def plan_path(output_dir: Path, sleeve_id: str, fill_day: date) -> Path:
+    group, arm = _parts(sleeve_id)
+    return sleeves_dir(output_dir) / PLANS_DIRNAME / group / arm / f"{fill_day.isoformat()}.json"
+
+
+def status_path(output_dir: Path, sleeve_id: str, fill_day: date) -> Path:
+    group, arm = _parts(sleeve_id)
+    return sleeves_dir(output_dir) / PLANS_DIRNAME / group / arm / f"{fill_day.isoformat()}.status.json"
+
+
+def read_plan(output_dir: Path, sleeve_id: str, fill_day: date) -> Optional[Dict[str, Any]]:
+    try:
+        rec = lab_files.read_json(plan_path(output_dir, sleeve_id, fill_day))
+        return rec if isinstance(rec, dict) else None
+    except FileNotFoundError:
+        return None
+    except Exception as exc:  # noqa: BLE001 -- an unreadable plan is never traded or replaced
+        logger.warning("lab sleeves: plan for %s %s unreadable (%s)", sleeve_id, fill_day, exc)
+        return {"_unreadable": True}
+
+
+def read_status(output_dir: Path, sleeve_id: str, fill_day: date) -> Dict[str, Any]:
+    try:
+        rec = lab_files.read_json(status_path(output_dir, sleeve_id, fill_day))
+        return rec if isinstance(rec, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+# ---------------------------------------------------------------------------
+# Planning (pure)
+# ---------------------------------------------------------------------------
+
+def _qty(x: float) -> float:
+    return math.trunc(x * 1e6) / 1e6
+
+
+def plan_targets(weights: Mapping[str, float], quotes: Mapping[str, float], nav: float) -> Tuple[Dict[str, float], List[str]]:
+    """Target quantities ``weight x nav / quote``. A name with no usable quote
+    is dropped and its weight spread over the rest (``simulate_book``'s rule).
+    Pure. Returns ``(target_qty, unfillable)``."""
+    usable = {s: float(w) for s, w in weights.items()
+              if w > 0 and s in quotes and math.isfinite(float(quotes[s])) and float(quotes[s]) > 0}
+    unfillable = sorted(s for s, w in weights.items() if w > 0 and s not in usable)
+    want = float(sum(float(w) for w in weights.values() if w > 0))
+    got = float(sum(usable.values()))
+    scale = (want / got) if (got > 0 and want > 0) else 0.0
+    out = {s: _qty(w * scale * nav / float(quotes[s])) for s, w in usable.items()}
+    return {s: q for s, q in out.items() if q > 0}, unfillable
+
+
+def remaining_orders(target_qty: Mapping[str, float], held: Mapping[str, float],
+                     prices: Mapping[str, float]) -> List[Tuple[str, str, float]]:
+    """``[(symbol, side, qty)]`` taking ``held`` to ``target_qty`` (0 for a held
+    name not in the target), sells first then buys, each sorted by symbol. A
+    difference under ``QTY_TOL`` shares or ``NOTIONAL_TOL`` dollars is done."""
+    sells, buys = [], []
+    for s in sorted(set(target_qty) | set(held)):
+        diff = float(target_qty.get(s, 0.0)) - float(held.get(s, 0.0))
+        px = prices.get(s)
+        notional = abs(diff) * float(px) if px is not None and math.isfinite(float(px)) else float("inf")
+        if abs(diff) < QTY_TOL or notional < NOTIONAL_TOL:
+            continue
+        (buys if diff > 0 else sells).append((s, "buy" if diff > 0 else "sell", _qty(abs(diff))))
+    return [o for o in sells + buys if o[2] > 0]
+
+
+# ---------------------------------------------------------------------------
+# Report
+# ---------------------------------------------------------------------------
+
+@dataclass
+class LabSleeveReport:
+    ran: bool
+    reason: Optional[str]
+    generated_at: str
+    session_date: Optional[str] = None
+    preview: bool = False
+    deferred: int = 0
+    sleeves: List[Dict[str, Any]] = field(default_factory=list)
+    #: ``(once-key, title, message)``: each key is pushed once (a write-once marker).
+    pushes: List[Tuple[str, str, str]] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+# ---------------------------------------------------------------------------
+# Running against the lab broker
+# ---------------------------------------------------------------------------
+
+async def run_lab_sleeves(
+    *,
+    output_dir: Path,
+    now: Optional[datetime] = None,
+    market_open: Optional[Callable[[datetime], bool]] = None,
+    may_persist: Optional[Callable[[], bool]] = None,
+    macro_dto: Any = None,
+    broker: Any = None,
+    quote_book: Any = None,
+    pacer: Any = None,
+    clock: Callable[[], float] = _time.monotonic,
+    deadline_s: Optional[float] = None,
+    is_trading_day: Optional[TradingDayFn] = None,
+    preview: bool = False,
+    notify: Optional[Callable[[str, str, str], Any]] = None,
+) -> LabSleeveReport:
+    """Plan (once per fill day) and place the lab sleeves' paper orders on the
+    lab ledger. ``preview`` plans with live quotes and writes, submits and
+    pushes nothing (``scripts/lab_sleeves.py --preview``). Never raises."""
+    now = now or datetime.now(timezone.utc)
+    report = LabSleeveReport(False, None, now.isoformat(), preview=preview)
+    t0 = clock()
+
+    def _may_persist() -> bool:
+        return not preview and (may_persist is None or bool(may_persist()))
+
+    try:
+        if not getattr(settings, "LAB_SLEEVES_ENABLED", True):
+            report.reason = "LAB_SLEEVES_ENABLED is off"
+            return report
+        if getattr(settings, "ADVISORY_ONLY", True) and not preview:
+            report.reason = "ADVISORY_ONLY: paper order submission is quarantined"
+            return report
+        from execution.broker_selection import resolve_broker_backend
+
+        if resolve_broker_backend() is None and not preview:
+            report.reason = "going live: the automated paper path places no orders"
+            return report
+        from execution import lab_eligibility as le
+        from execution import lab_safety_stops as ss
+        from execution import paper_lab_ledger
+        from shared.market_hours import et_session_date
+
+        if is_trading_day is None:
+            from shared.market_hours import is_nyse_trading_day as is_trading_day  # noqa: N813
+        start = paper_lab_ledger.start_date()
+        if start is None:
+            report.reason = "PAPER_LAB_START_DATE unreadable (fail closed)"
+            return report
+        today = et_session_date(now)
+        report.session_date = today.isoformat()
+        if today < start and not preview:
+            report.reason = f"before the lab's start ({start})"
+            return report
+        if not preview:
+            from execution import extended_quotes as eq
+
+            sess = await asyncio.to_thread(eq.paper_session_or_regular, now, market_open, label="lab sleeves")
+            if sess != "regular":
+                report.reason = f"not the regular session ({sess or 'closed'}): the lab trades regular hours only"
+                return report
+        last_session = le.previous_session(today, is_trading_day)
+        if last_session is None:
+            report.reason = "NYSE holiday calendar unavailable (fail closed)"
+            return report
+        trading = {sid: ts for sid, ts in le.trading_sleeves(output_dir).items() if sid in CADENCE}
+        if not trading:
+            report.ran = True
+            report.reason = "no lab sleeve trades (eligibility)"
+            return report
+
+        if broker is None:
+            broker = paper_lab_ledger.open_lab_broker(quote_book=quote_book)
+        if broker is None:
+            report.reason = "the lab ledger is unavailable (nothing placed)"
+            return report
+        store = broker.store
+        if getattr(store, "ledger", None) != paper_lab_ledger.LEDGER:
+            report.reason = "refused: the broker is not on the lab ledger"
+            return report
+        open_pos = await broker.get_open_positions()
+        account = await broker.get_account()
+        pos_by: Dict[str, Dict[str, Any]] = {}
+        for p in open_pos:
+            if p.strategy_id in trading:
+                pos_by.setdefault(p.strategy_id, {})[str(p.symbol).upper()] = p
+        ids = sorted(trading)
+        stats = await asyncio.to_thread(store.closed_trade_stats_by_strategy, ids)
+        from execution.forward_test_sleeves import sleeve_income_by_strategy, sleeve_risk_skip
+
+        income = await asyncio.to_thread(sleeve_income_by_strategy, store, ids)
+        arm_cash = float(settings.PAPER_LAB_ARM_CASH)
+
+        work: List[Tuple[str, date, Dict[str, Any], Dict[str, Any]]] = []
+        for sid in ids:
+            row: Dict[str, Any] = {"strategy_id": sid, "start": trading[sid].start.isoformat()}
+            report.sleeves.append(row)
+            # A preview also shows a target whose fill day is still ahead.
+            targets = {f: r for f, r in read_targets(output_dir, sid).items()
+                       if (preview or f <= today) and f >= trading[sid].start}
+            if not targets:
+                cad = CADENCE[sid]
+                due = (today >= trading[sid].start and
+                       is_signal_day(last_session, cad, is_trading_day) is True)
+                row["skip"] = "no target for a fill day on or before today"
+                if due and not preview:
+                    report.pushes.append((f"targets_missing_{sid.replace('/', '_')}_{today}",
+                                          "Lab sleeves: targets missing",
+                                          f"{sid} has no target for its fill day {today}: nothing traded; "
+                                          "check the lab scheduler's sleeve stage"))
+                continue
+            fill = max(targets)
+            tgt = targets[fill]
+            if not preview:
+                # An older fill day's unfinished plan is superseded by this one (C2's fidelity input).
+                for old in sorted(f for f in targets if f < fill):
+                    st_old = read_status(output_dir, sid, old)
+                    if (read_plan(output_dir, sid, old) is not None and not st_old.get("done")
+                            and not st_old.get("superseded_by") and _may_persist()):
+                        st_old["superseded_by"] = fill.isoformat()
+                        lab_files.replace_atomic(status_path(output_dir, sid, old), lab_files.to_json(st_old) + "\n")
+            row.update({"fill_day": fill.isoformat(), "signal_day": tgt.get("signal_day")})
+            first_fill = min(targets)
+            try:
+                signal = date.fromisoformat(str(tgt.get("signal_day")))
+            except ValueError:
+                row["skip"] = "the target has no signal day (not traded)"
+                continue
+            st = await asyncio.to_thread(ss.trading_status, sid, last_session=last_session,
+                                         first_fill=first_fill, signal_day=signal)
+            if not st.ok:
+                row["skip"] = st.reason
+                continue
+            plan = read_plan(output_dir, sid, fill)
+            if plan and plan.get("_unreadable"):
+                row["skip"] = "its plan file is unreadable (never replaced; not traded)"
+                continue
+            if plan is not None and read_status(output_dir, sid, fill).get("done"):
+                row["skip"] = "rebalance done for this fill day"
+                continue
+            work.append((sid, fill, tgt, plan or {}))
+
+        # Live quotes for every name a plan or an exit may need.
+        need = set()
+        for sid, _f, tgt, plan in work:
+            need |= set(plan.get("target_qty") or tgt["weights"])
+            need |= set(pos_by.get(sid, {}))
+        quotes: Dict[str, float] = {}
+        quote_fn = getattr(broker, "get_live_quote_price", None)
+        for sym in sorted(need):
+            if quote_fn is None:
+                break
+            try:
+                px = await quote_fn(sym)
+                px = float(px) if px is not None else float("nan")
+            except Exception as exc:  # noqa: BLE001 -- no quote -> not planned / not sent
+                logger.debug("lab sleeves: quote for %s failed (%s)", sym, exc)
+                continue
+            if math.isfinite(px) and px > 0:
+                quotes[sym] = px
+
+        from execution.broker_base import OrderIntent, OrderPriority, OrderSide, OrderType
+        from execution.kill_switch import KillSwitchActiveError
+        from execution.order_manager import OrderManager
+        from execution.priority_queue import RateWindowPacer
+        from execution.risk_gate import PreTradeRiskGate, RiskContext
+        from execution import start_of_day_equity as sod
+
+        rate = int(getattr(settings, "PAPER_LAB_MAX_ORDER_RATE_PER_MIN", 60))
+        if preview:
+            start_eq = None
+        elif account is not None and not any(getattr(p, "mark_is_estimated", False) for p in open_pos):
+            def _record_sod(eq_=account.equity):
+                if not _may_persist():
+                    return sod.get(now, ledger="lab")
+                return sod.record_if_new_session(eq_, now, ledger="lab")
+
+            start_eq = await asyncio.to_thread(_record_sod)
+        else:
+            start_eq = await asyncio.to_thread(lambda: sod.get(now, ledger="lab"))
+        om = OrderManager(broker, dry_run=False, risk_gate=PreTradeRiskGate(max_order_rate_per_min=rate),
+                          risk_skip=sleeve_risk_skip())
+        pacer = pacer if pacer is not None else RateWindowPacer(rate)
+        if deadline_s is None:
+            deadline_s = _DEADLINE_FRACTION * float(getattr(settings, "PIPELINE_STEP_TIMEOUT_SECONDS", 1800) or 1800)
+        try:
+            cash_now = float(getattr(account, "cash", float("nan")))
+        except (TypeError, ValueError):
+            cash_now = float("nan")
+        halted = False
+
+        for sid, fill, tgt, plan in work:
+            row = next(r for r in report.sleeves if r["strategy_id"] == sid)
+            held_pos = pos_by.get(sid, {})
+            held = {s: float(p.qty) for s, p in held_pos.items()}
+            mv = {s: float(p.market_value) for s, p in held_pos.items()}
+            unreal = sum(float(p.unrealized_pl) for p in held_pos.values())
+            realized = float((stats.get(sid) or {}).get("realized_pnl") or 0.0)
+            inc = float(income.get(sid, 0.0))
+            equity = arm_cash + realized + inc + unreal
+            if not plan:
+                if any(getattr(p, "mark_is_estimated", False) for p in held_pos.values()):
+                    row["skip"] = "a held mark is estimated (no live quote): no plan this cycle"
+                    continue
+                if not (math.isfinite(equity) and equity > 0):
+                    row["skip"] = "sleeve equity is not positive: no plan"
+                    continue
+                target_qty, unfillable = plan_targets(tgt["weights"], quotes, equity)
+                if tgt["weights"] and not target_qty:
+                    row["skip"] = "no target name has a live quote: no plan this cycle"
+                    continue
+                plan = {
+                    "strategy_id": sid, "fill_day": fill.isoformat(), "signal_day": tgt.get("signal_day"),
+                    "planned_at": now.isoformat(), "planned_session": today.isoformat(),
+                    "lag_sessions": _sessions_between(fill, today, is_trading_day),
+                    "target_file": tgt["_path"], "target_sha256": tgt["_sha256"],
+                    "nav": equity, "invested": float(sum(tgt["weights"].values())),
+                    "prices": {s: quotes[s] for s in sorted(set(target_qty) | set(held)) if s in quotes},
+                    "target_qty": target_qty, "unfillable": unfillable,
+                    "rule": "target = weight x NAV / quote at plan time; every name rebalanced (simulate_book)",
+                }
+                if not preview:
+                    if not _may_persist():
+                        row["skip"] = "cycle abandoned: no plan written"
+                        continue
+                    if not lab_files.write_once_json(plan_path(output_dir, sid, fill), plan):
+                        plan = read_plan(output_dir, sid, fill) or {}
+                        if not plan or plan.get("_unreadable"):
+                            row["skip"] = "a concurrent plan could not be read"
+                            continue
+                row["plan_created"] = True
+            row["nav"] = equity
+            orders = remaining_orders(plan.get("target_qty") or {}, held, {**plan.get("prices", {}), **quotes})
+            status = read_status(output_dir, sid, fill)
+            status.setdefault("attempts", 0)
+            status["attempts"] = int(status["attempts"]) + (0 if preview else 1)
+            status.update({"last_cycle": now.isoformat(), "remaining": len(orders),
+                           "lag_sessions": _sessions_between(fill, today, is_trading_day)})
+            results: List[Dict[str, Any]] = []
+            # Free sleeve cash: equity minus what it holds now (sells add their proceeds).
+            free = equity - sum(mv.values())
+            for sym, side, qty in orders:
+                rec = {"symbol": sym, "side": side, "qty": qty}
+                results.append(rec)
+                if preview:
+                    rec["status"] = "preview"
+                    continue
+                if halted:
+                    rec["status"] = "skipped: kill switch active"
+                    continue
+                if not _may_persist():
+                    rec["status"] = "skipped: cycle abandoned"
+                    continue
+                if clock() - t0 > deadline_s:
+                    report.deferred += 1
+                    rec["status"] = "deferred: step deadline"
+                    continue
+                px = quotes.get(sym, float("nan"))
+                if not (math.isfinite(px) and px > 0):
+                    rec["status"] = "skipped: no live quote"
+                    continue
+                if side == "buy":
+                    need_cash = qty * px
+                    if not (need_cash <= free + 1e-9 and math.isfinite(cash_now) and need_cash <= cash_now):
+                        rec["status"] = "skipped: lack of cash"
+                        status.setdefault("cash_skips", []).append(
+                            {"at": now.isoformat(), "symbol": sym, "need": need_cash, "sleeve_free": free})
+                        continue
+                target_after = float((plan.get("target_qty") or {}).get(sym, 0.0))
+                intent = OrderIntent(
+                    strategy_id=sid, symbol=sym, side=OrderSide.BUY if side == "buy" else OrderSide.SELL,
+                    qty=qty, order_type=OrderType.MARKET, priority=OrderPriority.NORMAL,
+                    target_qty=abs(target_after), allow_short=False)
+                intent.session = "regular"
+                intent.decision_context = {
+                    "kind": "entry" if side == "buy" else "exit",
+                    "provenance": "lab_sleeve", "provenance_tag": f"lab_sleeve:{sid}"[:100],
+                    "close_reason": None if side == "buy" else "lab_rebalance",
+                    "decision_rationale": (f"lab sleeve {sid}: rebalance to its {fill} target "
+                                           f"(signal {plan.get('signal_day')})")[:500],
+                    "key_indicators_json": json.dumps({"target_file": plan.get("target_file"),
+                                                       "target_sha256": plan.get("target_sha256"),
+                                                       "target_qty": target_after}),
+                }
+                try:
+                    await pacer.wait_for_slot()
+                    ts = now + timedelta(seconds=max(0.0, clock() - t0))
+                    risk_ctx = RiskContext(
+                        macro=macro_dto, open_positions=list(held_pos.values()), account=account,
+                        current_prices={sym: px}, start_of_day_equity=start_eq, timestamp=ts,
+                        is_premium_sell_strategy=False, paper_session=None)
+                    res = await om.submit_order_with_idempotency(intent, timestamp=now, risk_context=risk_ctx)
+                    st_ = str(res.status.value).lower()
+                    rec["status"] = st_
+                    rec["error"] = res.error_message
+                    try:
+                        filled = float(res.filled_qty or 0.0)
+                    except (TypeError, ValueError):
+                        filled = 0.0
+                    try:
+                        fpx = float(res.filled_avg_price) if res.filled_avg_price else px
+                    except (TypeError, ValueError):
+                        fpx = px
+                    if side == "buy" and (filled > 0 or st_ in ("accepted", "pending")):
+                        spent = max(qty, filled) * fpx
+                        cash_now -= spent
+                        free -= spent
+                    elif side == "sell" and filled > 0:
+                        cash_now += filled * fpx
+                        free += filled * fpx
+                    if st_ in ("error", "rejected") and res.error_message:
+                        status.setdefault("blocks", []).append(
+                            {"at": now.isoformat(), "symbol": sym, "side": side, "reason": res.error_message})
+                except KillSwitchActiveError as exc:
+                    logger.critical("lab sleeves %s: kill switch active (%s)", sid, exc)
+                    rec["status"] = "kill_switch"
+                    halted = True
+                except Exception as exc:  # noqa: BLE001 - one order never stops the rest
+                    logger.error("lab sleeves %s %s: order failed: %s", sid, sym, exc)
+                    rec["status"] = "error"
+                    rec["error"] = str(exc)
+            row["orders"] = results
+            if not preview:
+                # Done when the next cycle would have nothing to send (re-read positions).
+                if not orders:
+                    status["done"] = True
+                    status["done_at"] = now.isoformat()
+                if _may_persist():
+                    lab_files.replace_atomic(status_path(output_dir, sid, fill), lab_files.to_json(status) + "\n")
+            row["plan"] = {k: plan.get(k) for k in ("fill_day", "signal_day", "nav", "invested", "unfillable")}
+            row["remaining"] = len(orders)
+        report.ran = True
+        if not preview and notify is not None and _may_persist():
+            for key, title, msg in report.pushes:
+                try:
+                    if lab_files.write_once(sleeves_dir(output_dir) / ".pushed" / key, msg + "\n"):
+                        notify(title, msg, "high")
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("lab sleeves: push failed: %s", exc)
+        if not preview and _may_persist():
+            lab_files.replace_atomic(sleeves_dir(output_dir) / STATUS_FILE,
+                                     lab_files.to_json(report.to_dict()) + "\n")
+        return report
+    except Exception as exc:  # noqa: BLE001 - never crash the cycle
+        logger.error("lab sleeves failed: %s", exc, exc_info=True)
+        report.reason = f"failed: {type(exc).__name__}: {exc}"
+        return report
+
+
+def _sessions_between(a: date, b: date, is_trading_day: TradingDayFn) -> Optional[int]:
+    """NYSE sessions after ``a`` up to and including ``b`` (0 on the same day)."""
+    if b <= a:
+        return 0
+    n, d = 0, a
+    for _ in range(400):
+        d = d + timedelta(days=1)
+        ok = is_trading_day(d)
+        if ok is None:
+            return None
+        if ok:
+            n += 1
+        if d >= b:
+            return n
+    return None
