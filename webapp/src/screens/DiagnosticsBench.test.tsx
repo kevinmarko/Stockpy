@@ -6,7 +6,7 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DiagnosticsBench } from "./DiagnosticsBench";
+import { DiagnosticsBench, fmtValue } from "./DiagnosticsBench";
 import { api } from "../api/client";
 import { MOCK_DIAGNOSTICS, MOCK_DIAGNOSTICS_INDEX, MOCK_DIAGNOSTICS_INDEX_FAILED } from "../api/mock";
 import { ApiError } from "../api/types";
@@ -205,5 +205,16 @@ describe("Diagnostics bench: index failure", () => {
       ]
     );
     for (const it of MOCK_DIAGNOSTICS_INDEX.items) expect(MOCK_DIAGNOSTICS[it.id]).toBeDefined();
+  });
+});
+
+
+describe("fmtValue: a tiny fraction never reads as zero (batch review #8)", () => {
+  it("prints <0.1% for a real but tiny share, and a real 0 as 0.0%", () => {
+    const item = (value: number) => ({ key: "k", label: "ADV share", value, unit: "fraction" }) as never;
+    expect(fmtValue(item(0.0000114))).toBe("<0.1%");
+    expect(fmtValue(item(-0.0000114))).toBe(">-0.1%");
+    expect(fmtValue(item(0))).toBe("0.0%");
+    expect(fmtValue(item(0.05))).toBe("5.0%");
   });
 });

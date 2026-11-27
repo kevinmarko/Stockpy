@@ -184,3 +184,10 @@ rule.
      the same share units. The EDGAR facts cache
      records the last bar day it was fetched for, and a read whose bars end
      later fetches every symbol again, so filings made since are not missed.
+- 2026-11-27, relative drawdown leg (operator decision recorded in
+  [lab_README.md](lab_README.md); nothing above is edited by this note). The
+  backtest gate's drawdown leg (rule 4, "max drawdown < 30%") now also
+  passes when the arm's max drawdown is no more than 15 points deeper than
+  SPY's over the same days.
+  The other legs are unchanged, and the decision rule is otherwise as
+  written. Recorded before any return of this group was computed.

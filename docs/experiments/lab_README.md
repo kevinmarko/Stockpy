@@ -472,3 +472,144 @@ on one bar series, with a re-score tool) once that lands.
   commit $75,000; the rest is cushion.
   **3. The guard is unchanged:** (A) Holm with m fixed at 8 and (B) beat the
   L9 lottery's 90th percentile, both required.
+- 2026-11-27 (guard code, lab plan PR 4 part 1; mechanics only, no rule
+  changes; no backtest data was read). Both guards are now computed:
+  `validation/lab_stats.py::holm_step_down` and `::beats_lottery`, with
+  `scripts/lab_guards.py` collecting their inputs from the frozen reads under
+  `OUTPUT_DIR/lab_studies/` (files only; no database, no network, nothing
+  written). `scripts/lab_backtest.py` attaches the result to every L1 to L8
+  read it prints, so a frozen read keeps the Holm run made when it was
+  frozen; `python -m scripts.lab_guards` prints the current standing at any
+  time. How the note above is read, fixed now:
+  1. Holm's family is the eight study files L1 to L8, m = 8 always. A group
+     with no frozen read, an unreadable file or no p counts as p = 1 and
+     cannot pass. A p outside [0, 1] or a group outside the family is an
+     error, never dropped or clamped. Ties sort by study file name; equal
+     p-values always share a verdict. p equal to its threshold passes
+     ("p(j) ≤ 0.05 / (m − j + 1)").
+  2. Guard B is strict: e_t must be higher than the bar, not equal. The bar
+     is L9's frozen 90th percentile for this group's window, and only when
+     that window starts on this group's `comparison_start` and ends on its
+     last d_t day; any mismatch, a missing number or an unreadable file is
+     "unavailable" and does not pass.
+  3. e_t is read only from a read whose control is
+     `lab/control/equal_weight` (its d_t): L5, L6 and, once built, L8. L1,
+     L3 and L7 compare against other controls, so guard B is unavailable for
+     them until their reads also report e_t against the equal-weight arm
+     (lab plan PR 4 part 2). L2 and L4 have no runner yet.
+  4. Order of freezing matters for guard B. L9 computes a group's window only
+     for groups already frozen when L9's own read is frozen, and a frozen
+     read is never re-run. So L9 must be frozen after every group read it
+     benchmarks, or that group's guard B stays unavailable. Not decided
+     here; for the operator to sequence.
+- 2026-11-27 (lab registry; mechanics only, no rule changes):
+  `execution/lab_registry.py` now mirrors this file and each study file
+  (L1 to L9): groups, arms and their sleeve ids, each study's control, the
+  paper condition and any operator-OK reason in the study's own words, the
+  planned start, fidelity and edge read dates, and the planned n. It copies
+  and decides nothing; where two files word a rule differently, each study
+  keeps its own text. The Experiments screen lists every possible paper arm
+  from it (the 15 in the cash table above; L9 has none) before the arm trades.
+  `tests/test_lab_registry.py` fails when the registry and these files drift
+  apart, including a new `l<N>_*.md` study with no registry entry. A
+  pre-registered value still changes only by a dated note here or in the
+  study file, then in the registry.
+- 2026-11-27, later (operator decisions; six places where these files
+  disagreed, settled; nothing above is edited by this note). The phase 1
+  backtest window is 2026-12-07 to 2026-12-23, so no lab backtest read is
+  expected to exist yet; the session that wrote this could not see
+  `OUTPUT_DIR/lab_studies/` on the operator's machine. If a frozen read does
+  exist for a group that item 1 makes stricter, that group keeps its file's
+  wording, as the guard's timing rule above requires.
+
+  **1. The gate for paper trading (rule 4).** A group paper trades only if
+  each of its treatment arms **and its primary control** pass the gate.
+  Rule 4 already says so ("If a control fails ... the group does not paper
+  trade"), and a group's paper d_t cannot be measured without its control on
+  paper.
+  - L1, L2, L3, L4 and L7 are read against an arm of their own, so this is
+    their files' "both arms pass the gate".
+  - L5, L6 and L8 are read against `lab/control/equal_weight`, so their
+    files' "only if the treatment arm passes the gate" is read as **"only
+    if the treatment arm and lab/control/equal_weight both pass the
+    gate"**.
+    Under the old wording a passing treatment could trade with no control on
+    paper, and its edge read could not be run. The equal-weight arm is one
+    sleeve shared by the three groups: its one gate result decides for all
+    three. A note appended to each of their files says the same.
+  - `lab/control/random` is a sanity floor (rule 5), never a primary
+    control. It gets paper cash only if it passes the gate itself, and its
+    failing stops no group.
+
+  **2. The multiple-testing guard binds L5 to L8.** Their files still call
+  it "proposed" and make it conditional on a sign-off before their backtest
+  read. The sign-off came first (the second 2026-11-25 note above), so the
+  condition is met: (A) Holm with m fixed at 8 and (B) beating the L9
+  lottery's 90th percentile are both required for them, as for L1 to L4. A
+  note appended to each of L5, L6, L7 and L8 says so.
+
+  **3. Cash.** Rule 2's "$50,000 ... recommended" and the $50,000 figures in
+  the 2026-11-25 notes are superseded: the lab ledger is $100,000 and each
+  arm gets $5,000 (the 2026-11-26 final cash note). The 15 possible paper
+  arms commit $75,000. L9 still puts no strategy on paper by default. The
+  reason its file gives ("the $50,000 ledger is already short") no longer
+  holds, but the rule stands: putting any L9 strategy on paper needs its own
+  dated note, and they are picked by number, never by result (a note
+  appended to L9 says so).
+
+  **4. Universe (rule 1).** The lab universe is the stock universe for every
+  stock group: L1, L2, L3, L5 to L9 and both shared controls, as each file
+  says. Rule 1's "for L1, L2 and L3" was written before L5 to L9 existed. L4
+  trades its own ten ETFs.
+
+  **5. "control" in the backtest runner's output.** In a
+  `scripts/lab_backtest.py` read, the `books` and `gate` key `control` and
+  the exploratory `*_vs_control` comparisons mean `lab/control/random`.
+  `labels.control` (and `control_sleeve_id` where present) names the study's
+  primary control, the arm d_t is read against; `primary_read` is d_t. Inside
+  any comparison, `sharpe_control` and `max_drawdown_control` describe that
+  comparison's second arm. The keys stay as they are, so every frozen read
+  keeps one format; the runner's docstring now says this. In
+  `execution/lab_registry.py` the study's control is `primary_control`.
+
+  **6. Order of these notes.** The dated notes above are not in date order
+  (the three 2026-11-27 phase 1 notes sit among the 2026-11-25 ones).
+  Nothing is moved, because these files change only by appending: read each
+  note by the date that opens it. New notes go at the end of this list.
+
+  `execution/lab_registry.py` carries item 1's wording for L5, L6 and L8, so
+  the Experiments screen shows the condition that applies.
+- 2026-11-27, relative drawdown leg (operator decision: "just fix that";
+  nothing above is edited by this note). Recorded before any lab return was
+  computed: the coverage passes recorded today computed no return, d_t or
+  gate, and the phase 1 reads run 2026-12-07 to 12-23. The session that wrote
+  this could not see `OUTPUT_DIR/lab_studies/`; a group whose backtest read
+  is already frozen keeps the old drawdown leg, as the guard's timing rule
+  above requires.
+
+  **Why.** Rule 4's drawdown leg is "max drawdown < 30%" over 2005 to 2026.
+  That window holds 2008, when SPY fell about 55%, so nearly any long-only
+  stock book fails it for living through the market rather than for being a
+  bad rule: `lab/control/equal_weight`, `lab/control/random`, raw momentum,
+  low volatility, value. Since item 1 of the "six places" note, a failing
+  equal-weight control would stop L5, L6 and L8 together.
+
+  **The rule, for lab gate runs only.** An arm passes the drawdown leg if
+  either holds:
+  1. the harness's max drawdown is below 30% (unchanged), or
+  2. its max drawdown over its comparison window is **no more than 15
+     points deeper than SPY's** (dividend-adjusted closes) over the same
+     days. Fifteen points is the lab's paper safety stop against a control.
+  The other legs are unchanged: DSR > 0.95, net Sharpe > 0.5, the harness's
+  stress and universe-coverage checks, PBO not measurable. The new leg can
+  only pass an arm the old one failed, never the reverse. Without usable SPY
+  returns it is not measured and only the 30% leg counts. Each read prints
+  both legs and keeps the plain harness verdict as `harness_deployable`
+  (`scripts/lab_backtest.py::lab_gate_verdict`). The main platform's
+  deployability gate (`validation/thresholds.py`) is not changed.
+
+  **Disclosed, not changed: the Sharpe leg.** Net Sharpe > 0.5 over 2005 to
+  2026 is close to what a long-only equal-weight stock book earns (uninvested
+  cash earns 0%), so the equal-weight control may fail on Sharpe alone. This
+  is market history, not lab data. Any change to it needs its own dated note
+  before 2026-12-07.

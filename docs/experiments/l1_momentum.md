@@ -111,3 +111,10 @@ runs 12 more months with no change and is read again by the same rule.
   so it missed months when the price sat just below its level a year
   earlier. The adjusted series stays the trading calendar and the source of
   returns.
+- 2026-11-27, relative drawdown leg (operator decision recorded in
+  [lab_README.md](lab_README.md); nothing above is edited by this note). The
+  backtest gate's drawdown leg (rule 4, "max drawdown < 30%") now also
+  passes when the arm's max drawdown is no more than 15 points deeper than
+  SPY's over the same days.
+  The other legs are unchanged, and the decision rule is otherwise as
+  written. Recorded before any return of this group was computed.

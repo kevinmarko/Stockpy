@@ -130,3 +130,43 @@ universe rule and the cost model use as-traded closes, as in phase 1.
      which an L6 run does not build; the report says it was not computed.
   `--coverage-only` prints membership counts and name turnover and computes
   no return; run it before the read.
+- 2026-11-27 (coverage pass, before any return was computed): `python -m scripts.lab_backtest
+  --study l6 --bars-cache <cache> --coverage-only`, exit 0.
+  Run on the operator's machine at `origin/main` `0608f9369`+, real FMP bars (dividend-adjusted
+  for returns, non-split-adjusted for the universe and costs), 2005-01-01 to 2026-11-27 (the last
+  bar is mid-session on the 11-27 half day), candidates = the 1,359 symbols in `price_bars` minus
+  the reviewed ETF list, bars cache `~/.stockpy_local/lab_caches/lab_2005_bars.pkl` (shared by L5,
+  L6 and L9, so the reads use the same bars). Universe: 260 monthly rebalances, **0 short of 500**
+  (smallest 500). No return, d_t or gate was computed or read.
+
+  | Arm | Fills | Names held (mean / fewest) | Names replaced per fill |
+  |---|---|---|---|
+  | low_vol | 253 monthly (from its first month with names ranked) | 140.5 / 99 | 2.85% |
+  | equal_weight | 260 monthly | 500.0 / 500 | 1.49% |
+
+  Names ranked per signal: 0 to 500. The first 7 signals rank none (the 200-return warm-up from
+  the first 2005 bars) and are not counted as fills (batch review #7). The 20/40 band holds
+  between 20% and 40% of the ranked names, so the mean of 140.5 sits inside 100 to 200. The
+  fewest, 99, is a month with fewer than 500 names ranked (20% of 498 rounds down to 99).
+- 2026-11-27, later (operator decisions recorded in
+  [lab_README.md](lab_README.md), items 1 and 2; nothing above is edited by
+  this note).
+  1. Gate: this group's control is `lab/control/equal_weight`, and rule 4
+     stops a group whose control fails. So L6 paper trades from
+     2027-01-04 only if the treatment arm and lab/control/equal_weight
+     both pass the gate, not on the treatment arm alone: without its
+     control on paper the group's paper d_t could not be measured.
+     `lab/control/random` is a sanity floor only; its gate result never
+     stops this group.
+  2. Guard: the multiple-testing guard the decision rule above calls
+     "proposed" was signed off on 2026-11-25, before any backtest read, so
+     its condition is met. The backtest p-value must also pass (A) Holm with
+     m fixed at 8, and the treatment arm must pass (B) beat the L9 lottery's
+     90th percentile.
+- 2026-11-27, relative drawdown leg (operator decision recorded in
+  [lab_README.md](lab_README.md); nothing above is edited by this note). The
+  backtest gate's drawdown leg (rule 4, "max drawdown < 30%") now also
+  passes when the arm's max drawdown is no more than 15 points deeper than
+  SPY's over the same days.
+  The other legs are unchanged, and the decision rule is otherwise as
+  written. Recorded before any return of this group was computed.

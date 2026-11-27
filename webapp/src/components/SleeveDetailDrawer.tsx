@@ -12,6 +12,7 @@ import { useApi } from "../hooks/useApi";
 import { fmtDate, fmtDateTime, fmtNum, fmtPct, fmtUsd } from "../format";
 import { theme } from "../theme";
 import { chartAxisLine, chartAxisTick, chartCursorProps, chartGridProps, chartTooltipStyle } from "./charts";
+import { fmtAdvShare } from "./paper/FillDetail";
 import { Loading, Notice } from "./ui";
 
 /**
@@ -464,7 +465,7 @@ export function SleeveDetailDrawer({ row, onClose }: { row: ExperimentRow; onClo
               <dt className="muted">ADV participation</dt>
               <dd style={{ margin: 0 }} data-testid="fill-adv-participation">
                 {detail.impact.adv_participation != null
-                  ? `${fmtPct(detail.impact.adv_participation, 2, { fromFraction: true })} of ADV (median order)`
+                  ? `${fmtAdvShare(detail.impact.adv_participation)} of ADV (median order)`
                   : "—"}
               </dd>
             </dl>
@@ -530,6 +531,12 @@ export function SleeveDetailDrawer({ row, onClose }: { row: ExperimentRow; onClo
                 Study notes: {row.doc_path}
               </span>
             )}
+          </p>
+        )}
+        {/* Any other family with a pre-registration doc (lab arms: their study file). */}
+        {row.family !== "rule_arm" && row.family !== "shadow_arm" && row.doc_path && (
+          <p className="muted" style={{ margin: 0, fontSize: "var(--t-footnote)" }} data-testid="sleeve-study-doc">
+            Study notes: {row.doc_path}
           </p>
         )}
       </div>

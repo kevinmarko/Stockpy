@@ -127,6 +127,30 @@ It prints no "adopt" or "drop" verdict. The study's decision rule needs the
 12-month paper read too; this prints the backtest half (gate and d_t) and
 the study file gets a dated note.
 
+Gate (lab_README.md rule 4, with the 2026-11-27 relative drawdown leg)
+---------------------------------------------------------------------
+``lab_gate_verdict`` reads each arm's harness summary: DSR > 0.95, net Sharpe
+> 0.5 and a drawdown leg that passes if the harness's max drawdown is below
+30% OR the arm's max drawdown over its window is no more than 15 points
+deeper than SPY's on the same days (a long-only stock book that only lived
+through 2008 is not failed for it). ``harness_deployable`` keeps the plain
+harness verdict. Without SPY returns only the absolute leg counts.
+
+"control" in a read (lab_README.md, 2026-11-27 "six places" note, item 5)
+--------------------------------------------------------------------------
+The word names two different arms, and the keys stay as they are so every
+frozen read keeps one format:
+
+* ``books["control"]``, ``gate["control"]`` and the exploratory
+  ``*_vs_control`` comparisons are the shared random control,
+  ``lab/control/random`` (a sanity floor, never the primary comparison).
+* ``labels["control"]`` (and ``control_sleeve_id`` where present) is the
+  study's **primary** control, the arm d_t is read against: ``raw`` (L1),
+  ``multifactor`` (L3), ``all_reporters`` (L7), or ``equal_weight``
+  (``lab/control/equal_weight``, for L5, L6 and L8). ``primary_read`` is d_t.
+* Inside any ``compare()`` result, ``sharpe_control`` and
+  ``max_drawdown_control`` describe that comparison's second arm.
+
 Usage
 -----
     # Dry run: fetch, build, print. Needs FMP_API_KEY and the local DB.
@@ -172,6 +196,7 @@ from scripts.build_lab_universe import (  # noqa: E402
 )
 from validation import lab_books, lab_events, lab_price_books, lab_quality, lab_stats, lab_value  # noqa: E402
 from validation import lab_lottery  # noqa: E402
+from scripts import lab_guards  # noqa: E402
 
 logger = logging.getLogger("lab_backtest")
 
@@ -469,11 +494,84 @@ def compare(treatment: pd.Series, control: pd.Series, start: Optional[pd.Timesta
     }
 
 
+#: lab_README.md dated note of 2026-11-27 ("relative drawdown leg"): an arm whose
+#: max drawdown is 30% or more still passes the drawdown leg if it is no more
+#: than this many points (as a fraction) deeper than SPY's over the same days.
+#: The same 15 points as the lab's paper safety stop against a control.
+LAB_RELATIVE_DRAWDOWN_POINTS: float = 0.15
+#: The words a lab gate verdict is read on (frozen reads carry them).
+LAB_GATE_BASIS = lab_stats.LAB_GATE_BASIS
+
+
+def _finite(x: Any) -> Optional[float]:
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def lab_gate_verdict(summary: Dict[str, Any], arm_returns: pd.Series,
+                     benchmark: Optional[pd.Series]) -> Dict[str, Any]:
+    """The lab's gate verdict from a harness summary (lab_README rule 4 with the
+    2026-11-27 relative drawdown leg).
+
+    Passes only if DSR > ``DSR_MIN``, net Sharpe > ``NET_SHARPE_MIN``, the stress
+    and universe-coverage flags are not False, and the drawdown leg passes:
+    the harness's max drawdown below ``MAX_DRAWDOWN_MAX`` (absolute, as before)
+    OR the arm's max drawdown over its window no more than
+    ``LAB_RELATIVE_DRAWDOWN_POINTS`` deeper than ``benchmark``'s (SPY) on the
+    same days. It can pass an arm the plain harness gate fails only through
+    that relative leg. Without a usable benchmark the relative leg is None and
+    only the absolute leg counts (fail closed). Never raises."""
+    from validation.thresholds import DSR_MIN, MAX_DRAWDOWN_MAX, NET_SHARPE_MIN
+
+    dsr, sharpe, dd = (_finite(summary.get(k)) for k in ("dsr", "sharpe", "max_drawdown"))
+    dsr_pass = dsr is not None and dsr > DSR_MIN
+    sharpe_pass = sharpe is not None and sharpe > NET_SHARPE_MIN
+    abs_pass = dd is not None and dd < MAX_DRAWDOWN_MAX
+    arm_dd = bench_dd = None
+    rel_pass: Optional[bool] = None
+    rel_reason = None
+    a = lab_stats._clean(arm_returns) if arm_returns is not None else pd.Series(dtype=float)
+    b = (lab_stats._clean(benchmark).reindex(a.index).dropna()
+         if benchmark is not None and len(a) else pd.Series(dtype=float))
+    if len(b) < lab_stats.MIN_OBS:
+        rel_reason = (f"SPY returns cover {len(b)} of the arm's {len(a)} days (need {lab_stats.MIN_OBS}); "
+                      "only the absolute leg counts")
+    else:
+        common = a.reindex(b.index)
+        arm_dd, bench_dd = lab_stats.max_drawdown(common), lab_stats.max_drawdown(b)
+        if arm_dd is None or bench_dd is None:
+            rel_reason = "drawdown not measurable; only the absolute leg counts"
+        else:
+            rel_pass = bool(arm_dd >= bench_dd - LAB_RELATIVE_DRAWDOWN_POINTS)
+    dd_pass = abs_pass or rel_pass is True
+    deployable = bool(dsr_pass and sharpe_pass and dd_pass
+                      and summary.get("stress_gate_passed") is not False
+                      and summary.get("universe_coverage_ok") is not False)
+    return {
+        "deployable": deployable,
+        "dsr_pass": dsr_pass,
+        "sharpe_pass": sharpe_pass,
+        "drawdown_absolute_pass": abs_pass,
+        "drawdown_relative_pass": rel_pass,
+        "drawdown_relative_reason": rel_reason,
+        # Negative fractions over the same days (lab_stats.max_drawdown).
+        "drawdown_window": arm_dd,
+        "benchmark_drawdown": bench_dd,
+        "benchmark": CALENDAR_SYMBOL,
+        "relative_drawdown_points": LAB_RELATIVE_DRAWDOWN_POINTS,
+    }
+
+
 def gate_book(book: lab_books.BookResult, start: Optional[pd.Timestamp], study: str,
               reports_dir: Path, harness_cls: Any = None, cost_model: Any = None,
-              n_cpcv_splits: int = 6, n_test_splits: int = 2) -> Dict[str, Any]:
-    """Run one arm through the harness gate. Never raises: a failure is
-    returned as ``{"deployable": False, "error": ...}``."""
+              n_cpcv_splits: int = 6, n_test_splits: int = 2,
+              benchmark: Optional[pd.Series] = None) -> Dict[str, Any]:
+    """Run one arm through the harness gate and read it by the lab's rule
+    (``lab_gate_verdict``; ``benchmark`` is SPY's daily return). Never raises:
+    a failure is returned as ``{"deployable": False, "error": ...}``."""
     name = f"lab_{study}_{book.name}"
     try:
         if harness_cls is None:
@@ -521,7 +619,11 @@ def gate_book(book: lab_books.BookResult, start: Optional[pd.Timestamp], study: 
         out["pbo_note"] = "not measurable: one configuration per arm, so the harness's PBO is 0 by construction"
         out["harness_pbo"] = summary.get("pbo")
         out["n_trials"] = 1
-        out["gate_basis"] = "DSR, Sharpe and max drawdown; PBO not measurable"
+        # The harness's own verdict (30% absolute drawdown) is kept for the record;
+        # the lab reads its rule 4 with the relative drawdown leg.
+        out["harness_deployable"] = summary.get("deployable")
+        out.update(lab_gate_verdict(summary, r, benchmark))
+        out["gate_basis"] = LAB_GATE_BASIS
         return out
     except Exception as exc:  # noqa: BLE001 -- a gate failure is a result, not a crash
         logger.error("gate failed for %s: %s", name, exc, exc_info=True)
@@ -1183,11 +1285,22 @@ def summary_lines(report: Dict[str, Any]) -> List[str]:
         if "error" in g:
             lines.append(f"Gate {arm}: did not run ({g['error']})")
         else:
+            rel = g.get("drawdown_relative_pass")
+            rel_txt = (f"window DD {_fmt(g.get('drawdown_window'), pct=True)} vs SPY "
+                       f"{_fmt(g.get('benchmark_drawdown'), pct=True)}: {'within' if rel else 'beyond'} 15 points"
+                       if rel is not None else f"relative leg not measured ({g.get('drawdown_relative_reason')})")
             lines.append(
                 f"Gate {arm}: {'PASS' if g.get('deployable') else 'FAIL'} on DSR, Sharpe and max drawdown "
                 f"(Sharpe {_fmt(g.get('sharpe'), digits=2)}, DSR {_fmt(g.get('dsr'))}, "
-                f"max DD {_fmt(g.get('max_drawdown'), pct=True)}; PBO not measurable with one configuration)"
+                f"max DD {_fmt(g.get('max_drawdown'), pct=True)} [below 30%: "
+                f"{'yes' if g.get('drawdown_absolute_pass') else 'no'}; {rel_txt}]; "
+                f"PBO not measurable with one configuration)"
             )
+    guards = report.get("guards")
+    if isinstance(guards, dict) and "error" in guards:
+        lines.append(f"Multiple-testing guard: did not run ({guards['error']})")
+    elif isinstance(guards, dict):
+        lines.extend(lab_guards.guard_lines(guards, only=report["study"]))
     return lines
 
 
@@ -1368,8 +1481,16 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
         if not args.no_gate:
             reports_dir = output_dir / "lab_studies" / "harness"
 
+            # SPY's daily return (the calendar series every run loads): the
+            # relative drawdown leg's benchmark. Missing SPY -> None -> only the
+            # absolute leg counts (fail closed).
+            adj = data.get("adj_close")
+            spy_ret = (adj[CALENDAR_SYMBOL].dropna().pct_change().dropna()
+                       if isinstance(adj, pd.DataFrame) and CALENDAR_SYMBOL in adj.columns else None)
+
             def gate(book, start):  # noqa: E306
-                return gate_book(book, start, args.study, reports_dir, harness_cls=harness_cls)
+                return gate_book(book, start, args.study, reports_dir, harness_cls=harness_cls,
+                                 benchmark=spy_ret)
         if args.study == "l1":
             report = run_l1(data, vix, exclusions, ex_sha, cost_model,
                             n_draws=args.n_draws, gate=gate)
@@ -1427,6 +1548,13 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
         print(f"lab backtest failed: {exc}", file=sys.stderr)
         return 1
 
+    if not report.get("coverage_only") and report.get("study") in lab_guards.GUARD_GROUP_FILES:
+        # lab_README.md guard (2026-11-25): Holm is re-run whenever a read is
+        # frozen and kept with it; both guards are printed beside every read.
+        try:
+            report["guards"] = lab_guards.guard_report(output_dir, current=(report["study"], report))
+        except Exception as exc:  # noqa: BLE001 -- a guard problem never hides the read
+            report["guards"] = {"error": str(exc)}
     if args.json:
         print(json.dumps(_jsonable(report), indent=2, sort_keys=True))
     else:

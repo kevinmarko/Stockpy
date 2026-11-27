@@ -67,8 +67,8 @@ cash +$100.00 on the pay date; short **$0.00** (was +$100.00), cash −$100.00 o
   main_pipeline trade, part of the Kelly sample) is now corrected there too (operator decision
   2026-11-26, below). Only a correction that fails is left for review:
   `kelly_ledger_rows_correction_failed=N` in `attention`. A row flagged
-  `kelly_ledger_rows_not_corrected=N` by the earlier code stays listed and is not corrected
-  retroactively.
+  `kelly_ledger_rows_not_corrected=N` by the earlier code is corrected by the one-off
+  `scripts/backfill_split_kelly_rows.py` (below).
 * A **spin-off** (FMP `splitType` `spin-off`) is never applied: the parent shares stay as they
   are and the new company's shares are not modelled (the feed gives no child symbol). Flagged in
   `attention` as `not_a_split:spin-off`. An unrecognised `splitType` is treated the same way.
@@ -336,6 +336,17 @@ coordinating session; plan `.claude/paper_split_fee_refund_oversell_exclusion_im
      the operator. Effect note `ledger_holds_shares_after_holding_ended=N`; logged at ERROR.
      Residual risk: when the operator closes that position, its close is not marked
      automatically, so resolve the split before trading it.
+   **Batch review #8 (2026-11-27): dividends after an oversold missed reverse split**
+   (`tests/test_paper_split_dividend_real_qty.py`). `_rebase_dividends_for_split` re-derived the
+   holding at each later dividend by walking back through the booked order rows, and those still
+   carry the phantom shares the ledger sold. With 100 sh bought, a 1-for-10 split missed and a
+   $0.25 dividend ex after the split, it entitled 50 or 100 sh ($12.50 / $25.00) instead of the
+   real 10 ($2.50). Now `_replay_split` keeps the real quantity path (`qty_path`). When the replay
+   saw an oversell, the rebase reads the held qty from that path, and a paid dividend is clawed
+   back to the real shares (`cash_adjusted`). Where the path cannot know the qty (fills booked
+   after the real holding ended), an accrued dividend is set to `skipped`
+   (`dividend_qty_unknown_after_split_<ex>_oversell`, logged at ERROR) and nothing is paid on a
+   guess. Without an oversell the order walk-back is unchanged.
 
 **Live state.** No unmatched close can be seen from this session (no access to the operator's
 database). The 2026-11-26 check above found 0 applied split rows on the live ledger, and
@@ -349,3 +360,27 @@ replay); if the first query returns rows, mark them by hand or add them to `EXCL
 **Not covered.** A split skipped as `fills_after_ex_date_unreconstructable` leaves its closes on
 the old basis too, without a marker (flagged in attention, as before). The ML `paper_*` features
 (`ml/training_data.py`) read their own paper frames and do not see the marker.
+
+## One-off backfill: Kelly rows flagged before #1484 (2026-11-27)
+
+`scripts/backfill_split_kelly_rows.py` (operator-requested) corrects the `trades` rows the code
+before PR #1484 flagged `kelly_ledger_rows_not_corrected=N` instead of correcting.
+
+* **Inputs (nothing inferred).** It reads each split's `detail_json` entry
+  (`closed_trades_corrected[*].kelly_row_not_corrected`, `old_entry`, `new_entry`), the paper close
+  and its `trades` row.
+* **When it corrects.** Only when the paper close is still bridged to that row at the recorded new
+  entry, and the row is closed with the same symbol, share count and the recorded old entry. A row
+  already at the new entry is reported as already corrected. Anything else is reported, left
+  alone, and makes the script exit 1.
+* **What it writes.** `entry_price` (plus the re-derived net exit, normally unchanged) through
+  `TransactionsStore.correct_split_rebooked_entry`, audited in `trade_corrections` with reason
+  `one-off backfill (...)`. A split effect whose rows are all done has its note renamed
+  `kelly_ledger_rows_backfilled=N`, which takes it off `attention`.
+* **Not done.** A holding reinstated before #1484 keeps its closes untagged as partial, so it
+  still counts as more than one trade. The script lists such split effects; re-tagging them is an
+  operator decision.
+* **How to run.** Stop the daemon, then run it dry first (the default, which writes nothing). Then
+  run it with `--apply`; everything is written in one transaction. Tests:
+  `tests/test_backfill_split_kelly_rows.py`.
+

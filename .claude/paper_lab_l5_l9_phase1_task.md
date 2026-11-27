@@ -9,7 +9,12 @@
       window start) as dated notes in the study files
 - [x] PR 3: L9 generator with the pinning test, factors, runs (+ tests, quick local-ci) — 2026-11-27
 - [ ] Operator: run L9 `--coverage-only`, then the read and `--freeze` (once)
-- [ ] PR 4: Holm (m = 8) and beat-the-lottery in lab_stats.py; L7 event
-      books; L8 cheap book with share-class sums
+- [x] PR 4 part 1: Holm (m = 8) and beat-the-lottery in lab_stats.py,
+      scripts/lab_guards.py, attached to every L1–L8 read — 2026-11-27
+- [ ] PR 4 part 2 (after the L7/L8 coverage notes): L7 event books; L8 cheap
+      book with share-class sums; e_t against equal_weight in the L1, L3 and
+      L7 reads so guard B is measurable for them
+- [ ] Operator: freeze L9 only after every group read it benchmarks
+      (lab_README.md note of 2026-11-27, point 4)
 - [ ] Operator: each study's read and `--freeze` (once)
 - [ ] Phase 2: fractional-share check before equal_weight paper trades

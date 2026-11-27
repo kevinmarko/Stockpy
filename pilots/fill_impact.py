@@ -125,7 +125,8 @@ def summarize_fill_impact(rows: Iterable[Sequence[Any]]) -> Dict[str, Any]:
         reason: Optional[str] = "no filled orders"
     elif recorded == 0:
         reason = (f"none of the {orders} filled orders recorded a fill context "
-                  "(orders filled before fill contexts were stored are not recorded)")
+                  "(only paper-broker fills since fill contexts were stored have one; earlier "
+                  "orders and manual Quick Trade orders do not)")
     elif measured == 0:
         top = sorted(notes.items(), key=lambda kv: (-kv[1], kv[0]))[0][0] if notes else "impact not measured"
         reason = f"no recorded order had a measured impact ({recorded} recorded; most common: {top})"

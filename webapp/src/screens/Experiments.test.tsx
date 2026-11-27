@@ -138,7 +138,7 @@ describe("Experiments leaderboard", () => {
     expect(screen.getByTestId("row-rulearm/s3_entry_cap/arm_d")).toHaveTextContent("▲Rolled back");
     expect(screen.getByTestId("row-module/control_random")).toHaveTextContent("●Control");
     expect(screen.getByTestId("row-forward_test/spy_timing/vol_target")).toHaveTextContent("▲Unavailable");
-    expect(screen.getByTestId("row-lab/g1/arm_a")).toHaveTextContent("▲Not started");
+    expect(screen.getByTestId("row-lab/l1_momentum/managed")).toHaveTextContent("▲Not started");
     // unmeasured counts are dashes, not zeros
     expect(screen.getByTestId("row-forward_test/spy_timing/vol_target")).toHaveTextContent("— / —");
   });
@@ -172,11 +172,11 @@ describe("Experiments leaderboard", () => {
     renderScreen();
     await screen.findByTestId("experiments-table");
     fireEvent.click(screen.getByTestId("ledger-filter-lab"));
-    expect(screen.getByTestId("row-lab/g1/arm_a")).toBeInTheDocument();
+    expect(screen.getByTestId("row-lab/l1_momentum/managed")).toBeInTheDocument();
     expect(screen.queryByTestId("row-module/momentum")).toBeNull();
     fireEvent.click(screen.getByTestId("ledger-filter-shadow"));
     expect(screen.getByTestId("row-shadow/s1_exit_timing/arm_a")).toBeInTheDocument();
-    expect(screen.queryByTestId("row-lab/g1/arm_a")).toBeNull();
+    expect(screen.queryByTestId("row-lab/l1_momentum/managed")).toBeNull();
   });
 
   it("shows the basis note as a caption", async () => {
@@ -334,7 +334,7 @@ describe("Sleeve detail drawer", () => {
     fireEvent.click(screen.getByTestId("open-shadow/s1_exit_timing/arm_a"));
     expect(await screen.findByTestId("sleeve-hidden-notice")).toHaveTextContent("Shadow legs are virtual");
     fireEvent.click(screen.getByTestId("sleeve-drawer-close"));
-    fireEvent.click(screen.getByTestId("open-lab/g1/arm_a"));
+    fireEvent.click(screen.getByTestId("open-lab/l1_momentum/managed"));
     expect(await screen.findByTestId("sleeve-hidden-notice")).toHaveTextContent("lab_README.md");
     fireEvent.click(screen.getByTestId("sleeve-drawer-close"));
     fireEvent.click(screen.getByTestId("open-main_pipeline"));
@@ -344,7 +344,7 @@ describe("Sleeve detail drawer", () => {
   it("lab rows show counts only, with the no-peek reason on the metrics", async () => {
     stubApi();
     renderScreen();
-    const row = await screen.findByTestId("row-lab/g1/arm_a");
+    const row = await screen.findByTestId("row-lab/l1_momentum/managed");
     const tds = row.querySelectorAll("td.num");
     expect(tds[1]).toHaveTextContent("—");
     expect(tds[1].getAttribute("title")).toContain("no-peeking rule");
@@ -491,5 +491,78 @@ describe("Experiments: whole-route fallback, ledger states and tile counting", (
     }
     expect(MOCK_EXPERIMENTS.sources.lab_ledger).toBeUndefined();
     expect(MOCK_EXPERIMENTS.sources["rows:shadow_arm"]?.ok).toBe(false);
+  });
+});
+
+describe("Experiments: new strategies, families, groups and ledgers appear without a code change", () => {
+  it("shows every family the API names, including Other strategies, in the API's order", async () => {
+    stubApi();
+    renderScreen();
+    const other = await screen.findByTestId("family-other");
+    expect(within(other).getByText("Other strategies")).toBeInTheDocument();
+    expect(within(other).getByTestId("row-hedge/spy_put")).toBeInTheDocument();
+    // A planned module sleeve and a planned rule arm, before their first fill: listed, with 0 closed.
+    expect(screen.getByTestId("row-module/new_signal")).toBeInTheDocument();
+    expect(screen.getByTestId("row-rulearm/s3_entry_rules/F")).toBeInTheDocument();
+    const order = Array.from(document.querySelectorAll("tbody[data-testid^='family-']")).map((el) =>
+      el.getAttribute("data-testid")
+    );
+    expect(order.indexOf("family-other")).toBe(order.length - 1);
+  });
+
+  it("an unknown family and an unknown ledger still render: own group, own filter chip", async () => {
+    const snapshot: ExperimentsSnapshot = {
+      ...MOCK_EXPERIMENTS,
+      families: [...(MOCK_EXPERIMENTS.families ?? []), { id: "brand_new", label: "Brand-new family", short: "new" }],
+      ledgers: { ...MOCK_EXPERIMENTS.ledgers, sandbox: { available: true, reason: null } },
+      rows: [
+        ...MOCK_EXPERIMENTS.rows,
+        { ...MOCK_EXPERIMENTS.rows[1], sleeve_id: "bn/one", family: "brand_new", group: "bn", ledger: "sandbox" },
+        // A family the API did not even name: shown under its id, never dropped.
+        { ...MOCK_EXPERIMENTS.rows[1], sleeve_id: "zz/two", family: "unnamed_family", group: "zz", ledger: "main" },
+      ],
+    };
+    stubApi(snapshot);
+    renderScreen();
+    const bn = await screen.findByTestId("family-brand_new");
+    expect(within(bn).getByText("Brand-new family")).toBeInTheDocument();
+    expect(within(screen.getByTestId("family-unnamed_family")).getByText("unnamed_family")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("ledger-filter-sandbox"));
+    await waitFor(() => expect(screen.queryByTestId("row-main_pipeline")).toBeNull());
+    expect(screen.getByTestId("row-bn/one")).toBeInTheDocument();
+  });
+
+  it("splits a family into its groups when it has more than one (each lab group, each study)", async () => {
+    stubApi();
+    renderScreen();
+    const lab = await screen.findByTestId("family-lab");
+    expect(within(lab).getByTestId("group-lab-l1_momentum")).toBeInTheDocument();
+    expect(within(lab).getByTestId("group-lab-l5_short_term_reversal")).toBeInTheDocument();
+    // A family with one group gets no sub-header.
+    expect(within(screen.getByTestId("family-main_pipeline")).queryByTestId(/^group-/)).toBeNull();
+  });
+
+  it("falls back to the built-in family order when an older backend sends no families", async () => {
+    const { families: _omit, ...rest } = MOCK_EXPERIMENTS;
+    void _omit;
+    stubApi(rest as ExperimentsSnapshot);
+    renderScreen();
+    expect(await screen.findByTestId("family-main_pipeline")).toBeInTheDocument();
+    expect(within(screen.getByTestId("family-other")).getByText("Other strategies")).toBeInTheDocument();
+  });
+});
+
+describe("Experiments: lab arms from the lab registry", () => {
+  it("lists registered lab arms before they trade, with their study doc, control and operator-OK status", async () => {
+    stubApi();
+    renderScreen();
+    const lab = await screen.findByTestId("family-lab");
+    expect(within(lab).getByTestId("group-lab-l4_etf_trend")).toBeInTheDocument();
+    expect(within(lab).getByTestId("group-lab-control")).toBeInTheDocument();
+    expect(within(lab).getByTestId("row-lab/l4_etf_trend/trend")).toHaveTextContent("▲Not started");
+    fireEvent.click(screen.getByTestId("open-lab/l1_momentum/managed"));
+    const doc = await screen.findByTestId("sleeve-study-doc");
+    expect(doc).toHaveTextContent("docs/experiments/l1_momentum.md");
+    expect(screen.queryByTestId("sleeve-rule-tests-link")).toBeNull();
   });
 });
