@@ -154,6 +154,24 @@ rule.
      was not computed.
   `--coverage-only` prints each arm's membership counts and name turnover and
   computes no return; run it before the read.
+- 2026-11-27 (coverage pass, before any return was computed): `python -m scripts.lab_backtest
+  --study l5 --bars-cache <cache> --coverage-only`, exit 0.
+  Run on the operator's machine at `origin/main` `0608f9369`+, real FMP bars (dividend-adjusted
+  for returns, non-split-adjusted for the universe and costs), 2005-01-01 to 2026-11-27 (the last
+  bar is mid-session on the 11-27 half day), candidates = the 1,359 symbols in `price_bars` minus
+  the reviewed ETF list, bars cache `~/.stockpy_local/lab_caches/lab_2005_bars.pkl` (shared by L5,
+  L6 and L9, so the reads use the same bars). Universe: 260 monthly rebalances, **0 short of 500**
+  (smallest 500). No return, d_t or gate was computed or read.
+
+  | Arm | Fills | Names held (mean / fewest) | Names replaced per fill |
+  |---|---|---|---|
+  | losers | 1,130 weekly | 50.0 / 50 | 84.69% |
+  | equal_weight | 260 monthly | 500.0 / 500 | 1.49% |
+
+  Names ranked per weekly signal: 498 to 500 of 500 (a name needs all 6 closes of its window).
+  The 50-name floor and the 10% rule agree at every signal. Weekly turnover near 85% of names
+  is in line with the study's "near 200% a month" cost warning; the fidelity read's realized-cost
+  check is the guard.
 - 2026-11-27, later (operator decisions recorded in
   [lab_README.md](lab_README.md), items 1 and 2; nothing above is edited by
   this note).

@@ -28,8 +28,16 @@ class TieredCostModel:
         # after the FY2027 appropriation is enacted, so re-check then. History:
         # $27.80/M through 2025-05-13, $0.00/M 2025-05-14 .. 2026-04-03.
         sec_fee_rate: float = 0.0000206,
-        taf_per_share: float = 0.000166,  # FINRA TAF rate per share
-        taf_cap: float = 8.30,            # FINRA TAF cap per transaction
+        # FINRA Trading Activity Fee on covered-equity sells: $0.000195/share,
+        # max $9.79 per trade, the 2026 rate of FINRA's fee adjustment schedule
+        # (SR-FINRA-2024-019; $0.000166 / $8.30 in 2024-2025). Disclosed
+        # approximation: SR-FINRA-2026-021 (immediately effective) pauses the
+        # TAF for trades 2026-10-01 .. 2026-12-31, so this overstates those
+        # trades by at most taf_cap per sell; this model takes no trade date.
+        # The rate resumes 2027-01-01 at the 2026 level (SR-FINRA-2026-020
+        # would hold it there through 2028); re-check at each year end.
+        taf_per_share: float = 0.000195,
+        taf_cap: float = 9.79,
         spread_bps_by_liquidity: Optional[Dict[str, float]] = None,
         slippage_bps_market_order: float = 5.0,
         options_per_contract: float = 0.65

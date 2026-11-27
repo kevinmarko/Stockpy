@@ -228,6 +228,41 @@ signal close.
       same data, so it is not a re-run "with different data".
   `--coverage-only` prints each strategy's membership counts and name
   turnover and computes no return. Run it before the read.
+- 2026-11-27 (coverage pass, before any return was computed): `python -m scripts.lab_backtest
+  --study l9 --bars-cache <cache> --coverage-only`, exit 0.
+  Run on the operator's machine at `origin/main` `0608f9369`+, real FMP bars (dividend-adjusted
+  for returns, non-split-adjusted for the universe and costs), 2005-01-01 to 2026-11-27 (the last
+  bar is mid-session on the 11-27 half day), candidates = the 1,359 symbols in `price_bars` minus
+  the reviewed ETF list, bars cache `~/.stockpy_local/lab_caches/lab_2005_bars.pkl` (shared by L5,
+  L6 and L9, so the reads use the same bars). Universe: 260 monthly rebalances, **0 short of 500**
+  (smallest 500). No return, d_t or gate was computed or read.
+
+  | Id | Rule | Fills | First signal | Names held | Replaced per fill |
+  |---|---|---|---|---|---|
+  | R01 | dollar_volume L=252 + H=5 N=50 | 1,052 | 2006-01-03 | 50.0 | 0.66% |
+  | R02 | volatility L=21 + H=5 N=50 | 1,090 | 2005-03-31 | 50.0 | 21.44% |
+  | R03 | dollar_volume L=126 + H=5 N=25 | 1,077 | 2005-07-05 | 25.0 | 1.32% |
+  | R04 | trend_gap L=126 - H=21 N=50 | 257 | 2005-07-05 | 50.0 | 45.17% |
+  | R05 | dollar_volume L=21 - H=21 N=50 | 260 | 2005-03-31 | 50.0 | 41.59% |
+  | R06 | dollar_volume L=21 + H=21 N=100 | 260 | 2005-03-31 | 100.0 | 9.83% |
+  | R07 | max_daily_return L=5 + H=63 N=25 | 87 | 2005-03-31 | 25.0 | 82.23% |
+  | R08 | trend_gap L=5 - H=21 N=25 | 260 | 2005-03-31 | 25.0 | 90.72% |
+  | R09 | return L=252 + H=5 N=50 | 1,052 | 2006-01-03 | 50.0 | 12.97% |
+  | R10 | dollar_volume L=252 - H=5 N=25 | 1,052 | 2006-01-03 | 25.0 | 7.99% |
+  | R11 | return L=21 - H=63 N=25 | 87 | 2005-03-31 | 25.0 | 89.02% |
+  | R12 | volatility L=21 - H=21 N=100 | 260 | 2005-03-31 | 100.0 | 49.52% |
+  | R13 | volatility L=252 - H=63 N=100 | 84 | 2006-01-03 | 100.0 | 16.02% |
+  | R14 | trend_gap L=126 - H=63 N=50 | 86 | 2005-07-05 | 50.0 | 73.81% |
+  | R15 | return L=21 + H=5 N=100 | 1,090 | 2005-03-31 | 100.0 | 38.24% |
+  | R16 | high_proximity L=126 + H=5 N=100 | 1,077 | 2005-07-05 | 100.0 | 39.17% |
+  | R17 | volatility L=126 - H=5 N=25 | 1,077 | 2005-07-05 | 25.0 | 8.50% |
+  | R18 | high_proximity L=63 - H=63 N=50 | 87 | 2005-04-05 | 50.0 | 77.88% |
+  | R19 | dollar_volume L=126 + H=21 N=25 | 257 | 2005-07-05 | 25.0 | 3.30% |
+  | R20 | trend_gap L=63 - H=21 N=25 | 260 | 2005-04-05 | 25.0 | 65.92% |
+
+  Every strategy holds its full N at every fill (no signal ranked fewer than N names). The
+  latest first signal is 2006-01-03 (the L = 252 strategies), so the full window starts after
+  that. The equal-weight control: 260 fills, 500 names.
 - 2026-11-27, later (operator decision recorded in
   [lab_README.md](lab_README.md), item 3; nothing above is edited by this
   note). The lab ledger is $100,000, not $50,000, with $5,000 per arm; the

@@ -239,6 +239,58 @@ Rules fixed now, from those findings:
      is listed as undetermined and not flagged. A flagged name loses its
      events before its latest flagged split; the count is in the drop table
      (`split_unadjusted`). Every split checked is printed with its ratio.
+- 2026-11-27 (coverage pass, before any return was computed): `python -m scripts.lab_backtest
+  --study l7 --bars-cache <cache> --events-cache <cache> --coverage-only`, exit 0. It ran on the
+  operator's machine at `origin/main` `0608f9369`+. Inputs: real FMP bars from 2004-01-01 to
+  2026-11-27 (the last bar is mid-session on the 11-27 half day), and FMP `/earnings` for the 798
+  names ever in the monthly universe (0 failed). Universe: 272 rebalances, **0 short of 500**.
+  No return was computed.
+
+  **The backtest start is fixed by the 80% rule: 2005-01-01** (21.9 years to the last bar, so
+  paper trading is allowed). Every year from 2004 is at or above 80%:
+
+  | Year | Names | With a usable event | Coverage | Usable events |
+  |---|---|---|---|---|
+  | 2004 | 528 | 431 | 81.63% | 1,142 |
+  | 2005 | 538 | 450 | 83.64% | 1,572 |
+  | 2006 | 545 | 462 | 84.77% | 1,631 |
+  | 2007 | 538 | 464 | 86.25% | 1,655 |
+  | 2008 | 548 | 464 | 84.67% | 1,678 |
+  | 2009 | 552 | 475 | 86.05% | 1,707 |
+  | 2010 | 540 | 471 | 87.22% | 1,717 |
+  | 2011 | 546 | 481 | 88.10% | 1,714 |
+  | 2012 | 531 | 480 | 90.40% | 1,738 |
+  | 2013 | 548 | 493 | 89.96% | 1,791 |
+  | 2014 | 551 | 500 | 90.74% | 1,785 |
+  | 2015 | 544 | 506 | 93.01% | 1,826 |
+  | 2016 | 539 | 502 | 93.14% | 1,816 |
+  | 2017 | 546 | 506 | 92.67% | 1,829 |
+  | 2018 | 546 | 514 | 94.14% | 1,864 |
+  | 2019 | 543 | 513 | 94.48% | 1,865 |
+  | 2020 | 554 | 522 | 94.22% | 1,906 |
+  | 2021 | 559 | 526 | 94.10% | 1,936 |
+  | 2022 | 550 | 529 | 96.18% | 1,956 |
+  | 2023 | 549 | 528 | 96.17% | 1,967 |
+  | 2024 | 554 | 531 | 95.85% | 1,971 |
+  | 2025 | 545 | 525 | 96.33% | 1,983 |
+  | 2026 | 545 | 535 | 98.17% | 1,940 |
+
+  - **FMP's history is complete.** FMP returned rows back to 1985; the registered rule drops
+    everything before 1993. The earliest usable event is 1993-01-06 and the median first usable
+    event is 1999-08-17, so the default `/earnings` depth is not cut short.
+  - **Rows:** 95,182 fetched, 70,634 usable. From 1993 onward the most common drops are
+    quarter-end dates, null estimates and filled estimates; null actuals and duplicate dates are
+    rare. The 737 rows dated 2027 (scheduled reports) and 48 dated after the last bar are dropped
+    as after the as-of date. The full drop table by reason and year is in the run's output
+    (`~/.stockpy_local/logs/lab_coverage_20261127/l7.txt` on the operator's machine).
+  - **Split check:** 580 splits on 361 names. 67 names are flagged, and their events before the
+    flagged split are dropped. 43 splits are undetermined (no usable event on one side), not
+    flagged.
+  - **Observation, not a rule change.** The registered test flags a name when the EPS ratio
+    across the split is nearer the split factor than 1 on a log scale. A large real earnings
+    change can pass that test: for example PDS 2005 (factor 2.0, EPS ratio 14.75) and UGI 2005
+    (factor 2.0, ratio 10.57). Those names lose their pre-split events, which drops data; it
+    never adds a wrong event. The rule stands as registered.
 - 2026-11-27, later (operator decision recorded in
   [lab_README.md](lab_README.md), item 2; nothing above is edited by this
   note). The multiple-testing guard the decision rule above calls
