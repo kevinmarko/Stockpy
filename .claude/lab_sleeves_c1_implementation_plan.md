@@ -1,8 +1,49 @@
 # Lab sleeves, phase C1: implementation plan
 
-Status: **DRAFT for review** (2026-11-27). Branch `lab-sleeves-c1`. No code is written until this
-plan is approved (CLAUDE.md, "Plan before building"). Parent plan:
+Status: **APPROVED** (2026-11-27, operator answers below; recorded on main in
+`docs/experiments/lab_README.md` by #1533). Branch `lab-sleeves-c1`. Parent plan:
 `.claude/study_automation_implementation_plan.md`, section C.
+
+## Operator answers (2026-11-27)
+
+1. **Who trades: the gate only**, per the docs. Holm (guard A) and guard B are checked only at
+   adoption (C2). Section 1 stands as written.
+2. **Universe: the backtest's rule.** Monthly point-in-time rebuild with `select_universe` on FMP
+   as-traded bars, each signal day's universe saved write-once as a dated snapshot; the
+   2026-12-31 one is copied to `docs/experiments/` by an agent docs PR.
+3. **Equal weight: decided once; every frozen read that gates it at that moment must pass.** A
+   later disagreeing read is logged and pushed, never flipped.
+4. **Random control: the monthly reads only (L1, L5, L6), all must pass**; L3's quarterly book is
+   ignored; it trades only while at least one stock group trades.
+5. **Pause: hold positions, stop all orders, keep marking**; only the operator un-pauses; it
+   resumes at its next scheduled rebalance.
+6. **Order rate: a lab-only limit, `PAPER_LAB_MAX_ORDER_RATE_PER_MIN` = 60**; the main
+   `MAX_ORDER_RATE_PER_MIN` stays 10. The live daemon runs `ORCHESTRATOR_INTERVAL_SECONDS=3600`
+   with `ORCHESTRATOR_EXTENDED_HOURS_ONLY` on, so regular-hours cycles happen hourly.
+7. **Builder: a new `lab_scheduler` stage** (plus `scripts/lab_sleeve_build.py` with `--rehearse`).
+8. **"15 points worse": both current drawdowns on the same day.**
+
+Also on main since this plan was drafted (#1532): `lab_scheduler.write_once` is atomic, the
+exclusion list is snapshot once to `lab_studies/lab_exclusions.txt`, and `lab_guards` prefers
+each group's own L9 window file. The builder reuses all three (the candidates and exclusion
+snapshots are its inputs, so its universe is the reads' universe).
+
+### PR 1 build notes (where the build differs from the text below)
+
+- The live builder is `scripts/lab_sleeve_build.py`, not `validation/lab_live.py`: the universe
+  builders it must share with the reads (`price_universe`, `l3_universe`) live in
+  `scripts/lab_backtest.py`. The DB tables are in `execution/lab_sleeve_store.py`; eligibility in
+  `execution/lab_eligibility.py` (no `scripts` import, so PR 3's step can read it).
+- Three behaviour-preserving changes to the backtest code so the live builder uses the very same
+  functions: `lab_books.pit_universe` can also return each day's `UniverseResult` (for the dated
+  snapshot); `build_l1_books` and `build_l3_books` also return their schedules (the fill-day
+  weights they already build); `lab_backtest.py`'s L1 universe moves into `l1_universe()`, and
+  `price_universe` / `l3_universe` / `l1_universe` take `extra_sessions` (calendar dates with no
+  prices, used only by the live builder for the next session). Every frozen read is unchanged
+  (existing read tests plus a new pin).
+- A shared control's trading is derived, not stored: its gate verdict is write-once, and it
+  trades while its gate passed and at least one group it serves trades (groups only ever get
+  added), so the derived set can only grow.
 
 C1 builds the paper lab's trading: `LabSleeveStep`, which paper-trades the eligible lab arms on the
 separate lab ledger, and the lab's three safety stops. It must be live before the lab's first fill,
@@ -441,7 +482,24 @@ Robinhood, the queue or `DANGEROUS_KEYS`.
    timestamp; C1 does not change it, but eligibility cannot tell when a hand-frozen read was made
    (handled in 1.4).
 
+### Resolved by the operator's answers (2026-11-27)
+
+1. Resolved: gate only (answer 1). The parent plan's section C is corrected by #1533's note.
+2. Resolved: the backtest's monthly point-in-time rule on FMP as-traded bars, dated snapshots,
+   the 2026-12-31 one copied to `docs/experiments/` (answer 2).
+3. Resolved: equal weight decided once, AND over every gating read present then (answer 3).
+4. Resolved: random control from the monthly reads only, AND; trades only with a stock group
+   (answer 4).
+5. Resolved: PR 3's doc edit adds `PaperCorporateActionsStep` to CLAUDE.md's list.
+6. Resolved: the lab keeps its registered regular-hours rule (no pre/post lab orders).
+7. Resolved: "written into its file" is read as "frozen" (guard-log date, then the draft note).
+8. Resolved: C1 builds the minimal replay twin (PR 1); `scripts/lab_replay.py`'s report is C2.
+9. Unchanged: hand-frozen reads have no timestamp; section 1.4's fallback applies.
+
 ## 10. Open questions for the operator (each with a recommendation)
+
+All eight were answered on 2026-11-27 (see "Operator answers" at the top); the text below is the
+question as asked.
 
 1. **Trade on the gate alone, or also require p < 0.05, Holm and guard B?** Recommend **the gate
    alone**, as rule 4 and the study files say; the other three stay adoption conditions for C2. It
