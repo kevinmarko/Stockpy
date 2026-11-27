@@ -138,7 +138,7 @@ def test_a_pass_freezes_coverage_then_the_read_then_the_window_and_guards(sched)
     assert sum(1 for c in calls if "--freeze" in c and _flag(c, "--study") == "l5") == 1
     # The guard log has one line per group, and the last sees all four reads.
     lines = [json.loads(x) for x in (out / ls.LOG_FILE).read_text().splitlines()]
-    assert [x["trigger"] for x in lines] == [f"{ls.file_name(s)} frozen" for s in ("l1", "l3", "l5", "l6")]
+    assert [x["trigger"] for x in lines] == [f"{ls.file_name(s)} frozen" for s in ("l1", "l3", "l5", "l6", "l9")]
     g5 = lines[-1]["guards"]["groups"]["l5_short_term_reversal"]
     assert g5["lottery"]["measurable"] and g5["lottery"]["passes"]     # 3% > the 1% bar
     # L9's benchmark read freezes after the four readable groups.
@@ -296,3 +296,53 @@ def test_a_missing_l9_coverage_holds_every_group_read(sched):
     ev = sched["make"]().run_pass()
     assert not list((sched["out"] / "lab_studies").glob("*_backtest.json"))
     assert any(e.study == "l5" and e.kind == "waiting" and "L9" in e.detail for e in ev)
+
+
+# -- batch review #9 ------------------------------------------------------
+
+def test_write_once_leaves_nothing_when_the_write_fails(tmp_path, monkeypatch):
+    target = tmp_path / "d" / "frozen.json"
+    real_fdopen = ls.os.fdopen
+
+    class Boom:
+        def __init__(self, fh):
+            self.fh = fh
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self.fh.close()
+            return False
+
+        def write(self, _):
+            raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(ls.os, "fdopen", lambda fd, *a, **k: Boom(real_fdopen(fd, *a, **k)))
+    with pytest.raises(OSError):
+        ls.write_once(target, "{}")
+    assert not target.exists() and list(target.parent.iterdir()) == []
+
+
+def test_write_once_never_overwrites(tmp_path):
+    target = tmp_path / "f.json"
+    assert ls.write_once(target, "a") and not ls.write_once(target, "b")
+    assert target.read_text() == "a" and [p.name for p in tmp_path.iterdir()] == ["f.json"]
+
+
+def test_the_exclusion_list_is_snapshot_once(sched, tmp_path):
+    src = tmp_path / "exclude.txt"
+    src.write_text("AAA\n", encoding="utf-8")
+    sched["make"](exclude_file=src).run_pass()
+    snap = sched["out"] / "lab_studies" / ls.EXCLUSIONS_FILE
+    assert snap.read_bytes() == b"AAA\n"
+    assert all(_flag(c, "--exclude-file") == str(snap) for c in sched["runner"].calls)
+    src.write_text("AAA\nBBB\n", encoding="utf-8")         # an edit after the freeze
+    sched["make"](exclude_file=src, now_utc=NOW + timedelta(days=1)).run_pass()
+    assert snap.read_bytes() == b"AAA\n"
+
+
+def test_window_runs_and_the_l9_read_get_the_right_flags(sched):
+    sched["make"]().run_pass()
+    window_runs = [c for c in sched["runner"].calls if "--lottery-window-for" in c]
+    assert window_runs and all("--freeze" not in c for c in window_runs)

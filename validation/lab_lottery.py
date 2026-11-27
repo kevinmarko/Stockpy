@@ -466,9 +466,14 @@ def lottery_distribution(
             "median": float(np.median(good)) if good else None,
             "p90": float(np.percentile(good, 90)) if good else None,
         }
+    # The window's real last day, not the one asked for: when the bars stop
+    # before ``end`` the window is shorter, and guard B's end check must see it
+    # (batch review #9). None when no strategy had a day in the window.
+    ends = [row.get("end") for row in rows.values() if row.get("end")]
     out: Dict[str, Any] = {
         "start": str(pd.Timestamp(start).date()) if start is not None else None,
-        "end": str(pd.Timestamp(end).date()) if end is not None else None,
+        "end": max(ends) if ends else None,
+        "requested_end": str(pd.Timestamp(end).date()) if end is not None else None,
         "strategies": rows,
         "statistics": stats,
         # The study's one reported statistic (guard B's bar), for this window.
