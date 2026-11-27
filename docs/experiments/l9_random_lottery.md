@@ -274,3 +274,19 @@ signal close.
   gate-pass count above reads each strategy by the lab's gate, whose
   drawdown leg now also passes a strategy no more than 15 points deeper than
   SPY's over the same days. No return was computed before this note.
+- 2026-11-27, lab scheduler (before any L9 return was computed; nothing above is edited by
+  this note). How item 14 is carried out, so guard B is available for every group whatever
+  order the reads happen in:
+  1. The coverage pass now reports `common_start`, the session after the latest first fill
+     among the 20 strategies and the control, from their schedules alone (a book starts on its
+     first scheduled fill day, so this is the read's `comparison_start`; a test pins the
+     match). It computes no return. `scripts/lab_scheduler.py` freezes L9's coverage before
+     any group read and passes `common_start` to each group read, whose guard input is then
+     measured on L9's window (see each group's note of today).
+  2. After a group's read is frozen, the scheduler runs `--lottery-window-for <group>`: the
+     same 20 strategies, same candidate snapshot, ending on that group's own end date, with
+     only that group's window, and writes it once to `lab_studies/l9_windows/<group>.json`.
+     `scripts/lab_guards.py` uses L9's own frozen read's window for a group when it has one
+     and this file otherwise, with the same checks (same start and end, or unavailable).
+  3. L9's own benchmark read is frozen once every group that can be read (L1, L3, L5, L6
+     today) has been.

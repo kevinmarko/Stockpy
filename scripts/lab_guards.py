@@ -52,6 +52,27 @@ def frozen_path(output_dir: Path, name: str) -> Path:
     return Path(output_dir) / "lab_studies" / f"{name}_backtest.json"
 
 
+def lottery_window_path(output_dir: Path, name: str) -> Path:
+    """L9's window for one group frozen after L9's own read
+    (``scripts/lab_scheduler.py`` writes it once; l9_random_lottery.md item 14)."""
+    return Path(output_dir) / "lab_studies" / "l9_windows" / f"{name}.json"
+
+
+def read_lottery_window(output_dir: Path, name: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """``(window, None)``, ``(None, None)`` when no file exists, or ``(None, reason)``."""
+    path = lottery_window_path(output_dir, name)
+    if not path.exists():
+        return None, None
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+        w = rec.get("window") if isinstance(rec, dict) else None
+        if not isinstance(w, dict) or rec.get("group") != name:
+            raise ValueError("not a window record for this group")
+        return w, None
+    except Exception as exc:  # noqa: BLE001 -- an unreadable file is reported, never skipped silently
+        return None, f"unreadable: {exc}"
+
+
 def read_frozen(output_dir: Path, name: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """``(report, None)``, ``(None, None)`` when nothing is frozen, or
     ``(None, reason)`` when the file exists but cannot be read."""
@@ -79,17 +100,46 @@ def read_p_value(report: Dict[str, Any]) -> Tuple[Optional[float], Optional[str]
         return None, f"p is not a number: {p!r}"
 
 
+def guard_input(report: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """``guard_inputs.e_t_vs_equal_weight`` when the read carries it
+    (``scripts/lab_backtest.py::equal_weight_guard_input``)."""
+    gi = (report.get("guard_inputs") or {}).get("e_t_vs_equal_weight")
+    return gi if isinstance(gi, dict) else None
+
+
+def e_t_window(report: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    """``(start, end)`` of the days the group's e_t is measured on: its guard
+    input's window when it has one, else its primary read's."""
+    gi = guard_input(report)
+    if gi is not None:
+        return gi.get("window_start"), (gi.get("d_t") or {}).get("end")
+    return report.get("comparison_start"), ((report.get("primary_read") or {}).get("d_t") or {}).get("end")
+
+
 def group_e_t(report: Dict[str, Any]) -> Tuple[Optional[float], Optional[str]]:
     """The treatment's annualized mean e_t against ``lab/control/equal_weight``.
 
-    Only a read whose primary control *is* the equal-weight arm (L5, L6, L8)
-    carries it, as its d_t. For any other read it is not computed here, and
-    guard B is unavailable for that group (fails closed) until its read
-    reports e_t."""
+    A read that carries a guard input (every read the scheduler freezes, and
+    L1/L3 whenever they are read) is measured on it: the window L9's lottery
+    uses. Otherwise only a read whose primary control *is* the equal-weight arm
+    (L5, L6) carries e_t, as its d_t; for any other, guard B is unavailable
+    (fails closed)."""
+    gi = guard_input(report)
+    if gi is not None:
+        if gi.get("reason"):
+            return None, str(gi["reason"])
+        start = gi.get("window_start")
+        cs = report.get("comparison_start")
+        if not start or not cs or str(start) < str(cs):
+            return None, f"its e_t window starts {start}, before its comparison ({cs}): not usable"
+        v = (gi.get("d_t") or {}).get("mean_annualized")
+        if v is None:
+            return None, (gi.get("d_t") or {}).get("reason") or "its e_t has no annualized mean"
+        return float(v), None
     ctl = (report.get("labels") or {}).get("control")
     if ctl != EQUAL_WEIGHT_LABEL:
-        return None, (f"its read compares against {ctl!r}, not lab/control/equal_weight; "
-                      "e_t is not computed for it yet")
+        return None, (f"its read compares against {ctl!r}, not lab/control/equal_weight, and "
+                      "carries no e_t against it")
     d = ((report.get("primary_read") or {}).get("d_t") or {})
     v = d.get("mean_annualized")
     if v is None:
@@ -113,11 +163,10 @@ def lottery_bar(lottery: Optional[Dict[str, Any]], lottery_error: Optional[str],
     if not isinstance(w, dict):
         return None, ("L9's frozen read has no window for this group (L9 was frozen before this "
                       "group's read)")
-    start = report.get("comparison_start")
+    start, end = e_t_window(report)
     if not start or w.get("start") != start:
-        return None, (f"L9's window starts {w.get('start')}, this group's comparison starts {start}: "
+        return None, (f"L9's window starts {w.get('start')}, this group's e_t starts {start}: "
                       "not the same window")
-    end = ((report.get("primary_read") or {}).get("d_t") or {}).get("end")
     if w.get("end") is not None and end is not None and w.get("end") != end:
         return None, f"L9's window ends {w.get('end')}, this group's read ends {end}: not the same window"
     bar = w.get("p90_e_t_mean_annualized")
@@ -171,6 +220,15 @@ def guard_report(output_dir: Path,
         else:
             e, e_why = group_e_t(rep)
             bar, bar_why = lottery_bar(lottery, lottery_error, name, rep)
+            if bar is None and not lottery_error and not (
+                    lottery is not None and isinstance((lottery.get("windows") or {}).get(name), dict)):
+                # L9 was frozen before this group (or not at all): its own
+                # write-once window file, same checks (never an approximate bar).
+                w, w_err = read_lottery_window(output_dir, name)
+                if w_err:
+                    bar_why = f"L9's window file for this group is {w_err}"
+                elif w is not None:
+                    bar, bar_why = lottery_bar({"windows": {name: w}}, None, name, rep)
             b = lab_stats.beats_lottery(e, bar)
             if not b["measurable"]:
                 b["reason"] = "unavailable: " + "; ".join(r for r in (e_why, bar_why) if r)

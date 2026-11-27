@@ -73,3 +73,20 @@ Plan: `.claude/dynamic_signal_weights_implementation_plan.md`. Per-module weight
 
 - **Sleeve vs IC cross-check (2026-11-25, backlog F6, read-only)** — `signals/sleeve_ic_crosscheck.py`: `build_crosscheck(sleeve_trades, ic_stats, window_start=, window_end=)` (pure) compares each `module/<name>` sleeve's expectancy (closes in the window, `MIN_SLEEVE_N` = `pilots.paper_outcomes.MIN_N["stats"]`) and excess vs `module/control_random` with `module_ic_stats` on the same window (`MIN_IC_DAYS` 5 defined days), the Spearman rank correlation across comparable modules (`MIN_MODULES_FOR_RANK` 4) and flags `ic_positive_sleeve_losing` / `ic_negative_sleeve_winning` (|IC| ≥ `IC_FLAG` 0.03 against the sleeve's sign) and `rank_gap` (percentile-rank gap ≥ 0.5). `collect_crosscheck(weeks=4, end=None)` reads `paper_closed_trades`, the panel (`_default_panel_loader`) and `price_bars` read-only and never raises (`error` on failure). CLI `scripts/sleeve_ic_crosscheck.py`; also `scripts/paper_outcome_report.py --crosscheck`. Not served by an endpoint: `compute_paper_outcomes` is called every cycle by `_default_paper_loader`, and an IC recompute there would add a panel read per cycle. How to read it: `docs/signals/README.md`. Tests: `tests/test_sleeve_ic_crosscheck.py`.
 - **Realized paper evidence — third input (2026-11-23, `.claude/paper_outcome_attribution_*`)** — `compute_weight_multipliers(..., paper_prior_n=)` reads an optional `evidence[module]["paper"] = {excess_vs_control_pct, n_closed, reason}`, loaded by `_default_paper_loader` from `pilots/paper_outcomes.py::compute_paper_outcomes()` (each `module/<name>` sleeve's expectancy minus `module/control_random`'s; None below 5 closed trades). `paper_factor()`: `shrunk = excess * n / (n + DYNAMIC_WEIGHTS_PAPER_PRIOR_N)` (default 30), `factor = 1 + 0.25 * clip(shrunk / 0.01, -1, 1)` (0.75-1.25; +1% shrunk excess saturates). It is blended with fixed weight 0.4: `m = 0.6 * m_gate_ic + 0.4 * factor`, then the existing rules (clip to `[MIN_MULTIPLIER, 1.25]`; above 1.0 only when at least one measured input (mature IC, paper factor) is positive and none is negative -- a positive paper factor never lifts a module whose live IC is negative, nor the reverse; pins unchanged). A module with no sleeve, a below-min-n sleeve, no control, or a failed read excludes the input and the multiplier is exactly the gate/IC blend (graduated degrade; the replay validation passes no paper evidence, so it is unchanged). The mode is untouched: in `shadow` the paper component is recorded (`modules[].paper = {strategy_id, n_closed, excess_vs_control_pct, prior_n, factor, reason}`) and nothing is applied. Tests: `tests/test_dynamic_signal_weights_paper.py`.
+
+## Paper lab backtests and their automatic reads (2026-11)
+
+The paper lab (`docs/experiments/lab_README.md`) runs its phase-1 backtests through
+`scripts/lab_backtest.py` (one study per run: coverage pass, then one frozen read under
+`OUTPUT_DIR/lab_studies/`), on `validation/lab_books.py`, `lab_price_books.py`, `lab_quality.py`,
+`lab_events.py`, `lab_value.py`, `lab_lottery.py` and `lab_stats.py`. `scripts/lab_guards.py`
+computes the two adoption guards from the frozen files: Holm (m = 8 over L1–L8) and beat-the-lottery
+(guard B: the group's e_t against `lab/control/equal_weight` above L9's 90th percentile on the same
+window). Each group read carries guard B's input, `guard_inputs.e_t_vs_equal_weight`, measured from
+the later of its comparison start and L9's common start; L9's window for a group comes from L9's own
+frozen read or, for a group frozen after it, `lab_studies/l9_windows/<group>.json`.
+
+`scripts/lab_scheduler.py` (timer `com.investyo.lab-scheduler`, RUNBOOK §3.25) runs those reads
+automatically, write-once and in a fixed order: L9's coverage, each group's coverage and read, its L9
+window and the guard log, then L9's read. It adopts nothing. Paper lab adoption is a separate,
+later step (study automation plan, phase C).

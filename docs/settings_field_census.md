@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `88e0ee97bc294e777e3f219756695bad5bd37a03`
+- Measured at commit: `4b20386ca0eb647ef8521d6b11eb829feb040007`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -14,12 +14,12 @@ a key-partition design) can build on measured numbers instead of re-deriving the
 
 ## 1. Field-type breakdown
 
-`len(Settings.model_fields)` = **474**
+`len(Settings.model_fields)` = **475**
 
 | Annotation | Count |
 |---|---|
 | `bool` | 133 |
-| `int` | 119 |
+| `int` | 120 |
 | `float` | 113 |
 | `str` | 46 |
 | `Optional[str]` | 42 |
@@ -80,25 +80,26 @@ Every `Settings.model_fields` name classified into exactly one bucket.
 |---|---|---|
 | `SECRET` | 35 | in `env_io.SECRET_KEYS` |
 | `IN_ALLOWED_KEYS` | 428 | in `env_io.ALLOWED_KEYS` |
-| `UNCLASSIFIED` | 11 | in neither |
+| `UNCLASSIFIED` | 12 | in neither |
 
-Of the 11 `UNCLASSIFIED` fields, **11** are accounted for by the third `EXCLUDED_FROM_GUI` bucket and **0** are accounted for nowhere.
+Of the 12 `UNCLASSIFIED` fields, **11** are accounted for by the third `EXCLUDED_FROM_GUI` bucket and **1** are accounted for nowhere.
 
 ### Every `UNCLASSIFIED` field
 
 | Field | settings.py | In `EXCLUDED_FROM_GUI` | What it is |
 |---|---|---|---|
-| `ALERT_FILE_PATH` | L2584 | yes | Absolute path for JSON-lines alert log file. None = disabled. |
-| `GCLOUD_BIN` | L6273 | yes | Path to the gcloud binary for environment integrations. NOTE: the LIVE read of this value (mcp_remote_adapter.py, a standalone stdio-proxy script) is deliberately a raw os.environ.get('GCLOUD_BIN')... |
-| `GRAVITY_AI_RUNNER_OUTPUT_PATH` | L5495 | yes | Where the runner writes the per-step Claude + Gemini verdicts. Lives under output/ which is gitignored. |
-| `KELLY_SAMPLE_START_DATE` | L992 | yes | Production Kelly (StrategyEngine aggregate path and the advisory/live-queue path) estimates p and b only from model trades ENTERED on or after this date (YYYY-MM-DD, UTC). Default: the 2026-11-17 s... |
-| `LLM_COMMENTARY_CACHE_PATH` | L5296 | yes | JSON cache for LLM commentary results. Day-bucketed; safe to delete manually. Lives under output/ which is gitignored. |
-| `LOCAL_DATA_ROOT` | L2829 | yes | Machine-global root for ALL locally-generated model/data artifacts (trained models, SQLite DBs, caches, logs) -- lives OUTSIDE every git worktree/checkout on purpose. This repo runs many worktrees ... |
-| `MODEL_TRADE_STRATEGIES` | L980 | yes | ALLOWLIST of strategy ids whose closed trades count as model outcomes (execution/model_trade_policy.py): only these are bridged from the paper ledger into the transactions_store 'trades' ledger, an... |
-| `OUTPUT_DIR` | L2846 | yes | Directory for generated reports. Defaults to <LOCAL_DATA_ROOT>/output when unset. |
-| `PROMPT_CACHE_DIR` | L5647 | yes | Directory for the signed-version disk cache. Each prompt ID gets a sub-directory; up to PROMPT_CACHE_KEEP_VERSIONS signed .json files are kept per ID for offline rollback. |
-| `SYNC_WATCHLIST_FILES` | L2872 | yes | Colon-separated paths (shell PATH convention) to additional plain-text watchlist files (one ticker per line, '#' = comment) consumed by data.portfolio_sync.build_sync_report(). Missing files are to... |
-| `WATCH_RULES_FILE` | L5182 | yes | Path to watch_rules.yaml. Defines per-symbol ntfy push-alert rules (action_change, conviction_above, conviction_below). Missing file = no rules active (silent no-op). |
+| `ALERT_FILE_PATH` | L2596 | yes | Absolute path for JSON-lines alert log file. None = disabled. |
+| `GCLOUD_BIN` | L6285 | yes | Path to the gcloud binary for environment integrations. NOTE: the LIVE read of this value (mcp_remote_adapter.py, a standalone stdio-proxy script) is deliberately a raw os.environ.get('GCLOUD_BIN')... |
+| `GRAVITY_AI_RUNNER_OUTPUT_PATH` | L5507 | yes | Where the runner writes the per-step Claude + Gemini verdicts. Lives under output/ which is gitignored. |
+| `KELLY_SAMPLE_START_DATE` | L1004 | yes | Production Kelly (StrategyEngine aggregate path and the advisory/live-queue path) estimates p and b only from model trades ENTERED on or after this date (YYYY-MM-DD, UTC). Default: the 2026-11-17 s... |
+| `LAB_COVERAGE_COOLING_DAYS` | L295 | **no** | Days the lab scheduler (scripts/lab_scheduler.py) waits between freezing a lab study's coverage pass and running its one-time frozen backtest read. Default 0 (operator, 2026-11-27: "run right away"... |
+| `LLM_COMMENTARY_CACHE_PATH` | L5308 | yes | JSON cache for LLM commentary results. Day-bucketed; safe to delete manually. Lives under output/ which is gitignored. |
+| `LOCAL_DATA_ROOT` | L2841 | yes | Machine-global root for ALL locally-generated model/data artifacts (trained models, SQLite DBs, caches, logs) -- lives OUTSIDE every git worktree/checkout on purpose. This repo runs many worktrees ... |
+| `MODEL_TRADE_STRATEGIES` | L992 | yes | ALLOWLIST of strategy ids whose closed trades count as model outcomes (execution/model_trade_policy.py): only these are bridged from the paper ledger into the transactions_store 'trades' ledger, an... |
+| `OUTPUT_DIR` | L2858 | yes | Directory for generated reports. Defaults to <LOCAL_DATA_ROOT>/output when unset. |
+| `PROMPT_CACHE_DIR` | L5659 | yes | Directory for the signed-version disk cache. Each prompt ID gets a sub-directory; up to PROMPT_CACHE_KEEP_VERSIONS signed .json files are kept per ID for offline rollback. |
+| `SYNC_WATCHLIST_FILES` | L2884 | yes | Colon-separated paths (shell PATH convention) to additional plain-text watchlist files (one ticker per line, '#' = comment) consumed by data.portfolio_sync.build_sync_report(). Missing files are to... |
+| `WATCH_RULES_FILE` | L5194 | yes | Path to watch_rules.yaml. Defines per-symbol ntfy push-alert rules (action_change, conviction_above, conviction_below). Missing file = no rules active (silent no-op). |
 
 ## 4. `SECRET_KEYS` sanity check
 
@@ -145,17 +146,17 @@ deliberately never GUI-writable, cross-referenced against **actual** current
 
 | Field | Marker site(s) | In `ALLOWED_KEYS` now | In `SECRET_KEYS` | Claim holds |
 |---|---|---|---|---|
-| `FMP_API_KEY` | `settings.py:1503` | no | yes | yes |
-| `FOLLOW_API_TOKEN` | `settings.py:1070` | no | yes | yes |
-| `JULES_API_KEY` | `settings.py:1227` | no | yes | yes |
-| `MCP_HTTP_BEARER_TOKEN` | `settings.py:1084` | no | yes | yes |
-| `MCP_OAUTH_PASSWORD` | `settings.py:1132` | no | yes | yes |
-| `ORCHESTRATOR_DAEMON_TOKEN` | `settings.py:1051` | no | yes | yes |
-| `PROMPT_REGISTRY_PUBLISH_TOKEN` | `settings.py:5612` | no | yes | yes |
-| `PROMPT_REGISTRY_SIGNING_KEY` | `settings.py:5620` | no | yes | yes |
-| `PROMPT_REGISTRY_TOKEN` | `settings.py:5604` | no | yes | yes |
-| `PROMPT_REGISTRY_URL` | `settings.py:5596` | no | yes | yes |
-| `STATE_API_TOKEN` | `settings.py:1043` | no | yes | yes |
+| `FMP_API_KEY` | `settings.py:1515` | no | yes | yes |
+| `FOLLOW_API_TOKEN` | `settings.py:1082` | no | yes | yes |
+| `JULES_API_KEY` | `settings.py:1239` | no | yes | yes |
+| `MCP_HTTP_BEARER_TOKEN` | `settings.py:1096` | no | yes | yes |
+| `MCP_OAUTH_PASSWORD` | `settings.py:1144` | no | yes | yes |
+| `ORCHESTRATOR_DAEMON_TOKEN` | `settings.py:1063` | no | yes | yes |
+| `PROMPT_REGISTRY_PUBLISH_TOKEN` | `settings.py:5624` | no | yes | yes |
+| `PROMPT_REGISTRY_SIGNING_KEY` | `settings.py:5632` | no | yes | yes |
+| `PROMPT_REGISTRY_TOKEN` | `settings.py:5616` | no | yes | yes |
+| `PROMPT_REGISTRY_URL` | `settings.py:5608` | no | yes | yes |
+| `STATE_API_TOKEN` | `settings.py:1055` | no | yes | yes |
 
 ## 6. Live-write endpoint inventory — `api/pilots_api.py`
 
@@ -182,25 +183,25 @@ module-level helper which itself calls `env_io.write_*` (or builds the response 
 | Route | Method | Handler | Line | `.env` | `setattr` | daemon push | `applies` claims |
 |---|---|---|---|---|---|---|---|
 | `/observability/macro-gate` | PUT | `put_macro_gate` | 1967 | yes | no | no | `next_daemon_restart` |
-| `/llm/setting` | PUT | `set_llm_setting` | 3694 | yes | no | no | `immediately`, `next_daemon_restart` |
-| `/automation/schedule/interval` | PUT | `set_automation_interval` | 4403 | yes | no | yes | `immediately`, `next_daemon_restart` |
-| `/strategy/modules` | PUT | `set_strategy_modules` | 4486 | yes | no | no | `next_daemon_restart` |
-| `/automation/execution-mode` | PUT | `update_execution_mode` | 4573 | yes | no | no | _(none)_ |
-| `/settings/tunables` | PUT | `put_settings_tunables` | 5136 | yes | no | no | _(none)_ |
-| `/settings/tunables` | PATCH | `put_settings_tunables` | 5136 | yes | no | no | _(none)_ |
-| `/settings/sentiment` | PUT | `put_settings_sentiment` | 5745 | yes | no | no | _(none)_ |
-| `/settings/sentiment` | PATCH | `put_settings_sentiment` | 5745 | yes | no | no | _(none)_ |
-| `/settings/sector-selection` | PUT | `put_settings_sector_selection` | 5770 | yes | no | no | _(none)_ |
-| `/settings/sector-selection` | PATCH | `put_settings_sector_selection` | 5770 | yes | no | no | _(none)_ |
-| `/settings/paper-broker` | PUT | `put_settings_paper_broker` | 5793 | yes | no | no | _(none)_ |
-| `/settings/paper-broker` | PATCH | `put_settings_paper_broker` | 5793 | yes | no | no | _(none)_ |
-| `/settings/feature-flags` | PUT | `put_feature_flags_settings` | 5906 | yes | no | no | _(none)_ |
-| `/settings/feature-flags` | PATCH | `put_feature_flags_settings` | 5906 | yes | no | no | _(none)_ |
-| `/settings/fmp` | PUT | `put_settings_fmp` | 5935 | yes | no | no | _(none)_ |
-| `/settings/fmp` | PATCH | `put_settings_fmp` | 5935 | yes | no | no | _(none)_ |
-| `/settings/reference` | PUT | `put_settings_reference` | 6147 | yes | no | no | _(none)_ |
-| `/settings/reference` | PATCH | `put_settings_reference` | 6147 | yes | no | no | _(none)_ |
-| `/prompts/pin` | PUT | `put_prompts_pin` | 6488 | yes | no | no | `next_daemon_restart` |
+| `/llm/setting` | PUT | `set_llm_setting` | 3697 | yes | no | no | `immediately`, `next_daemon_restart` |
+| `/automation/schedule/interval` | PUT | `set_automation_interval` | 4406 | yes | no | yes | `immediately`, `next_daemon_restart` |
+| `/strategy/modules` | PUT | `set_strategy_modules` | 4489 | yes | no | no | `next_daemon_restart` |
+| `/automation/execution-mode` | PUT | `update_execution_mode` | 4576 | yes | no | no | _(none)_ |
+| `/settings/tunables` | PUT | `put_settings_tunables` | 5139 | yes | no | no | _(none)_ |
+| `/settings/tunables` | PATCH | `put_settings_tunables` | 5139 | yes | no | no | _(none)_ |
+| `/settings/sentiment` | PUT | `put_settings_sentiment` | 5748 | yes | no | no | _(none)_ |
+| `/settings/sentiment` | PATCH | `put_settings_sentiment` | 5748 | yes | no | no | _(none)_ |
+| `/settings/sector-selection` | PUT | `put_settings_sector_selection` | 5773 | yes | no | no | _(none)_ |
+| `/settings/sector-selection` | PATCH | `put_settings_sector_selection` | 5773 | yes | no | no | _(none)_ |
+| `/settings/paper-broker` | PUT | `put_settings_paper_broker` | 5796 | yes | no | no | _(none)_ |
+| `/settings/paper-broker` | PATCH | `put_settings_paper_broker` | 5796 | yes | no | no | _(none)_ |
+| `/settings/feature-flags` | PUT | `put_feature_flags_settings` | 5909 | yes | no | no | _(none)_ |
+| `/settings/feature-flags` | PATCH | `put_feature_flags_settings` | 5909 | yes | no | no | _(none)_ |
+| `/settings/fmp` | PUT | `put_settings_fmp` | 5938 | yes | no | no | _(none)_ |
+| `/settings/fmp` | PATCH | `put_settings_fmp` | 5938 | yes | no | no | _(none)_ |
+| `/settings/reference` | PUT | `put_settings_reference` | 6150 | yes | no | no | _(none)_ |
+| `/settings/reference` | PATCH | `put_settings_reference` | 6150 | yes | no | no | _(none)_ |
+| `/prompts/pin` | PUT | `put_prompts_pin` | 6491 | yes | no | no | `next_daemon_restart` |
 
 ### Existing in-process hot-reload beachhead — `shared/ai_control_center.py::LIVE_PATCHABLE_KEYS`
 
@@ -232,7 +233,7 @@ Module-level helpers in this file that write `.env` directly: `_validate_and_wri
 
 ## 7. Read-form census
 
-Scope: **476** production `.py` files (excludes `tests/`, `test_*.py`, `conftest.py`, `.venv/`, `webapp/`, `node_modules/`).
+Scope: **485** production `.py` files (excludes `tests/`, `test_*.py`, `conftest.py`, `.venv/`, `webapp/`, `node_modules/`).
 
 Files that could not be parsed: **0**
 
@@ -245,12 +246,12 @@ _S.settings, _dsr_settings, _gravity_settings, _guard_settings, _mt_settings, _o
 
 | Form | Total reads | Distinct fields reached |
 |---|---|---|
-| (a) `settings.KEY` | 917 | 286 |
-| (b) `getattr(settings, "KEY", default)` | 447 | 247 |
+| (a) `settings.KEY` | 921 | 287 |
+| (b) `getattr(settings, "KEY", default)` | 448 | 247 |
 | (c) `getattr(settings, <var>)` (dynamic) | 29 sites | n/a — key not statically known |
 | (d) `os.environ` / `os.getenv("KEY")` | 2 | 2 |
 
-Fields reached by at least one form: **465** of 474.
+Fields reached by at least one form: **466** of 475.
 
 ### Fields with NO statically-attributable read — **9**
 
@@ -261,11 +262,11 @@ referenced by name somewhere and is probably read dynamically.
 
 | Field | Name-literal sites | Verdict |
 |---|---|---|
-| `BROKER_BACKEND` | `api/pilots_api.py:5603`, `settings_keysets.py:355` | likely read dynamically |
-| `CORRELATION_CLUSTER_LOOKBACK_DAYS` | `api/pilots_api.py:4821` | likely read dynamically |
-| `EDGAR_FULLTEXT_CHUNK_TOKENS` | `api/pilots_api.py:5554` | likely read dynamically |
-| `EDGAR_FULLTEXT_FORMS` | `api/pilots_api.py:5553` | likely read dynamically |
-| `FMP_ECON_INDICATORS` | `api/pilots_api.py:5704` | likely read dynamically |
+| `BROKER_BACKEND` | `api/pilots_api.py:5606`, `settings_keysets.py:355` | likely read dynamically |
+| `CORRELATION_CLUSTER_LOOKBACK_DAYS` | `api/pilots_api.py:4824` | likely read dynamically |
+| `EDGAR_FULLTEXT_CHUNK_TOKENS` | `api/pilots_api.py:5557` | likely read dynamically |
+| `EDGAR_FULLTEXT_FORMS` | `api/pilots_api.py:5556` | likely read dynamically |
+| `FMP_ECON_INDICATORS` | `api/pilots_api.py:5707` | likely read dynamically |
 | `PROMPT_MAX_CHARS` | _none_ | no read and no name reference found |
 | `PROMPT_REGISTRY_REFRESH_SECONDS` | `Gravity AI Review Suite.py:10542` | likely read dynamically |
 | `SENTIMENT_PIT_MIN_MONTHS` | _none_ | no read and no name reference found |
@@ -468,25 +469,25 @@ The key is not a literal, so no static analysis can attribute these to a field n
 | `api/auth.py:165` | `getattr(settings, token_setting_name, None)` |
 | `api/data_api.py:166` | `getattr(settings, flag_name, False)` |
 | `api/pilots_api.py:2132` | `getattr(settings, name, None)` |
-| `api/pilots_api.py:3763` | `getattr(settings, body.key)` |
-| `api/pilots_api.py:5073` | `getattr(settings, key, None)` |
-| `api/pilots_api.py:5178` | `getattr(settings, key, None)` |
-| `api/pilots_api.py:6066` | `getattr(settings, key, None)` |
+| `api/pilots_api.py:3766` | `getattr(settings, body.key)` |
+| `api/pilots_api.py:5076` | `getattr(settings, key, None)` |
+| `api/pilots_api.py:5181` | `getattr(settings, key, None)` |
+| `api/pilots_api.py:6069` | `getattr(settings, key, None)` |
 | `data/brokerage_credentials.py:125` | `getattr(_settings, k, None)` |
 | `data/robinhood_portfolio.py:85` | `getattr(_settings, name, None)` |
 | `execution/agentic_preflight.py:1194` | `getattr(settings, name)` |
 | `execution/extended_quotes.py:1015` | `getattr(settings, key, default)` |
 | `execution/rule_shadow.py:391` | `getattr(live, name, None)` |
-| `execution/rule_studies.py:115` | `getattr(settings_obj, PAPER_REGIME_FLOOR_KEY, None)` |
-| `execution/rule_studies.py:483` | `getattr(settings_obj, study.control_setting, None)` |
-| `execution/rule_studies.py:531` | `getattr(settings_obj, field_name)` |
-| `execution/rule_studies.py:547` | `getattr(settings_obj, name)` |
-| `execution/rule_studies.py:559` | `getattr(settings_obj, PAPER_REGIME_VETO_KEY, False)` |
+| `execution/rule_studies.py:119` | `getattr(settings_obj, PAPER_REGIME_FLOOR_KEY, None)` |
+| `execution/rule_studies.py:508` | `getattr(settings_obj, study.control_setting, None)` |
+| `execution/rule_studies.py:556` | `getattr(settings_obj, field_name)` |
+| `execution/rule_studies.py:572` | `getattr(settings_obj, name)` |
+| `execution/rule_studies.py:584` | `getattr(settings_obj, PAPER_REGIME_VETO_KEY, False)` |
 | `execution/validation_owner.py:243` | `getattr(settings_obj, setting, None)` |
 | `execution/validation_owner.py:268` | `getattr(settings_obj, setting, None)` |
 | `llm/status_store.py:212` | `getattr(settings, attr, None)` |
 | `observability/data_health.py:580` | `getattr(settings, name)` |
-| `pilots/experiments.py:174` | `getattr(settings, name, None)` |
+| `pilots/experiments.py:192` | `getattr(settings, name, None)` |
 | `runtime_flags_writer.py:969` | `getattr(settings_module.settings, key, None)` |
 | `runtime_flags_writer.py:978` | `getattr(settings_module.settings, key, None)` |
 | `scripts/scoring_parity_diff.py:453` | `getattr(settings, key)` |
