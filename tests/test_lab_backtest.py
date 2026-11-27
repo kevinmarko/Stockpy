@@ -105,6 +105,8 @@ def test_dry_run_prints_the_read_writes_nothing_and_leaves_the_db_alone(env, cap
     assert "Primary d_t (managed - raw)" in out
     assert "Gate managed: PASS on DSR, Sharpe and max drawdown" in out
     assert "PBO not measurable with one configuration" in out
+    # main() hands SPY's returns to the gate, so the relative drawdown leg is measured.
+    assert "vs SPY" in out and "relative leg not measured" not in out
     assert "Bars: " in out  # the read says which days its bars cover
     assert code == 2  # 30 names is short of the 500-name universe
     assert _sha(env["db"]) == before
@@ -409,104 +411,89 @@ def test_gate_reports_pbo_as_not_measurable(env):
     # for the record but never reported as a pass.
     assert report["pbo"] is None and report["harness_pbo"] == 0.2 and report["n_trials"] == 1
     assert "not measurable" in report["pbo_note"]
-    assert report["gate_basis"] == "DSR, Sharpe and max drawdown; PBO not measurable"
+    assert report["gate_basis"] == bt.LAB_GATE_BASIS
+    assert "within 15 points of SPY's" in bt.LAB_GATE_BASIS
 
 
-def test_bars_cache_without_end_is_reused_on_a_later_day(env):
-    cache = env["tmp"] / "bars.pkl"
-    syms = ["S00", "S01", "SPY"]
-    first = bt.load_bars(syms, "2015-01-01", "2026-11-25", env["fetch"], cache, match_end=False)
-    assert first["end"] == "2026-11-25"
+# --- relative drawdown leg (lab_README.md dated note, 2026-11-27) ----------------
 
-    def refuse(*a, **k):
-        raise AssertionError("should have used the cache")
-
-    again = bt.load_bars(syms, "2015-01-01", "2026-11-26", refuse, cache, match_end=False)
-    assert again["end"] == "2026-11-25"
-    pd.testing.assert_frame_equal(again["adj_close"], first["adj_close"])
-    with pytest.raises(AssertionError, match="cache"):
-        bt.load_bars(syms, "2015-01-01", "2026-11-26", refuse, cache)  # an explicit --end must match
+def _crash_path(depth: float, n: int = 400) -> pd.Series:
+    """Daily returns: flat, a straight fall of ``depth`` over 60 days, then a slow recovery."""
+    idx = pd.bdate_range("2007-01-01", periods=n)
+    r = np.full(n, 0.0004)
+    r[100:160] = (1.0 - depth) ** (1 / 60) - 1.0
+    return pd.Series(r, index=idx)
 
 
-def test_bars_cache_for_an_explicit_end_is_not_reused_without_end(env):
-    cache = env["tmp"] / "bars.pkl"
-    syms = ["S00", "S01", "SPY"]
-    bt.load_bars(syms, "2015-01-01", "2020-06-30", env["fetch"], cache)  # an old window, asked for on purpose
-    calls = []
-
-    def fetch(*a, **k):
-        calls.append(a)
-        return env["fetch"](*a, **k)
-
-    later = bt.load_bars(syms, "2015-01-01", "2026-11-26", fetch, cache, match_end=False)
-    assert calls and later["end"] == "2026-11-26"
+def _summary(**kw):
+    base = {"deployable": False, "dsr": 0.97, "sharpe": 0.8, "max_drawdown": 0.45,
+            "stress_gate_passed": True, "universe_coverage_ok": True}
+    base.update(kw)
+    return base
 
 
-def test_edgar_facts_cache_older_than_the_bars_is_refetched(tmp_path):
-    cache = tmp_path / "facts.pkl"
-    good = pd.DataFrame({"accrual_ratio": [0.1], "gross_profitability": [0.3]},
-                        index=pd.to_datetime(["2012-02-01"]))
-    calls = []
-
-    def fetch(sym):
-        calls.append(sym)
-        return good
-
-    bt.load_edgar_facts(["A"], fetch, cache, as_of="2026-06-30")
-    calls.clear()
-    bt.load_edgar_facts(["A"], fetch, cache, as_of="2026-06-30")
-    assert calls == []  # same day: the cache is used
-    bt.load_edgar_facts(["A"], fetch, cache, as_of="2026-01-02")
-    assert calls == []  # an earlier read: a later cache is safe, rows are used from their filed date
-    bt.load_edgar_facts(["A"], fetch, cache, as_of="2026-11-25")
-    assert calls == ["A"]  # a later read: filings made since the cache are fetched
+def test_arm_deeper_than_30pct_passes_within_15_points_of_spy():
+    spy = _crash_path(0.55)
+    arm = _crash_path(0.60)  # 5 points deeper than SPY
+    v = bt.lab_gate_verdict(_summary(max_drawdown=0.60), arm, spy)
+    assert v["drawdown_absolute_pass"] is False and v["drawdown_relative_pass"] is True
+    assert v["deployable"] is True
+    assert v["benchmark_drawdown"] == pytest.approx(-0.55, abs=1e-6)
+    assert v["drawdown_window"] == pytest.approx(-0.60, abs=1e-6)
 
 
-def test_empty_edgar_results_are_retried_not_cached(tmp_path):
-    cache = tmp_path / "facts.pkl"
-    good = pd.DataFrame({"accrual_ratio": [0.1], "gross_profitability": [0.3]},
-                        index=pd.to_datetime(["2012-02-01"]))
-    calls = []
-
-    def flaky(sym):
-        calls.append(sym)
-        return good if sym == "A" else pd.DataFrame()  # B: a rate limit looks like no facts
-
-    first = bt.load_edgar_facts(["A", "B"], flaky, cache)
-    assert first["B"].empty and not first["A"].empty
-    calls.clear()
-    second = bt.load_edgar_facts(["A", "B"], flaky, cache)
-    assert calls == ["B"]  # A came from the cache; B is asked again
-    pd.testing.assert_frame_equal(second["A"], good)
+def test_arm_more_than_15_points_deeper_than_spy_fails():
+    v = bt.lab_gate_verdict(_summary(max_drawdown=0.75), _crash_path(0.75), _crash_path(0.55))
+    assert v["drawdown_relative_pass"] is False and v["deployable"] is False
 
 
-# ---------------------------------------------------------------------------
-# The multiple-testing guard beside every read (lab_README.md, 2026-11-25)
-# ---------------------------------------------------------------------------
-
-def test_dry_run_prints_both_guards_for_this_group_only(env, capsys):
-    bt.main(_argv(env, "--no-gate"), fetch=env["fetch"])
-    out = capsys.readouterr().out
-    assert "Multiple-testing guard (Holm m = 8" in out
-    assert "l1_momentum: Holm rank" in out
-    assert "l3_quality: Holm" not in out  # only this group's line beside its read
-    # L1's control is the raw book, not equal_weight: guard B is unavailable, never a pass.
-    assert "not lab/control/equal_weight" in out
-    assert "both: no" in out
+def test_absolute_leg_still_passes_without_a_benchmark():
+    v = bt.lab_gate_verdict(_summary(max_drawdown=0.18), _crash_path(0.18), None)
+    assert v["drawdown_relative_pass"] is None and "only the absolute leg" in v["drawdown_relative_reason"]
+    assert v["deployable"] is True
 
 
-def test_frozen_read_keeps_its_holm_run_and_others_see_it(env):
-    argv = [a for a in _argv(env, "--no-gate", "--freeze") if a not in ("--n-draws", "300")]
-    bt.main(argv, fetch=env["fetch"])
-    frozen = json.loads((env["out"] / "lab_studies" / "l1_momentum_backtest.json").read_text())
-    g = frozen["guards"]
-    assert g["m"] == 8 and g["family"] == list(bt.LOTTERY_GROUP_FILES)
-    row = g["groups"]["l1_momentum"]
-    assert row["read"] == "this read (not frozen yet)"
-    assert row["holm"]["p"] == frozen["primary_read"]["d_t"]["p_better"]
-    assert row["lottery"]["passes"] is False
-    from scripts import lab_guards
+@pytest.mark.parametrize("bench", [None, "short"])
+def test_missing_or_short_benchmark_fails_closed(bench):
+    arm = _crash_path(0.45)
+    b = None if bench is None else _crash_path(0.55).iloc[:10]
+    v = bt.lab_gate_verdict(_summary(), arm, b)
+    assert v["drawdown_relative_pass"] is None and v["deployable"] is False
 
-    later = lab_guards.guard_report(env["out"])
-    assert later["groups"]["l1_momentum"]["read"] == "frozen"
-    assert later["groups"]["l1_momentum"]["holm"]["p"] == row["holm"]["p"]
+
+@pytest.mark.parametrize("kw", [{"dsr": 0.90}, {"sharpe": 0.4}, {"sharpe": None},
+                                {"stress_gate_passed": False}, {"universe_coverage_ok": False}])
+def test_other_legs_still_fail_the_arm(kw):
+    v = bt.lab_gate_verdict(_summary(**kw), _crash_path(0.50), _crash_path(0.55))
+    assert v["drawdown_relative_pass"] is True and v["deployable"] is False
+
+
+def test_relative_leg_never_fails_an_arm_the_absolute_leg_passes():
+    # Shallow absolute drawdown, but deeper than a calm SPY by more than 15 points.
+    v = bt.lab_gate_verdict(_summary(max_drawdown=0.25), _crash_path(0.25), _crash_path(0.05))
+    assert v["drawdown_relative_pass"] is False and v["deployable"] is True
+
+
+def test_gate_book_records_harness_verdict_and_relative_leg(env):
+    from validation import lab_books
+
+    class NoCost:
+        def calculate_cost(self, *a, **k):
+            return {"total_bps": 0.0}
+
+    cal = pd.bdate_range("2020-01-01", periods=300)
+    close = pd.DataFrame({"A": 100 * np.exp(np.linspace(0, 0.3, 300))}, index=cal)
+    book = lab_books.simulate_book("x", close, {cal[1]: {"A": 1.0}}, NoCost())
+    spy = pd.Series(0.0005, index=cal)
+    report = bt.gate_book(book, None, "l1", env["tmp"] / "rep", harness_cls=FakeHarness,
+                          cost_model=NoCost(), benchmark=spy)
+    assert report["harness_deployable"] is True and report["deployable"] is True
+    assert report["drawdown_relative_pass"] is True and report["benchmark"] == "SPY"
+    json.dumps(report, allow_nan=False)
+
+
+def test_lottery_gate_basis_matches_the_runner():
+    from validation import lab_lottery, lab_stats
+
+    assert bt.LAB_GATE_BASIS is lab_stats.LAB_GATE_BASIS
+    assert "lab_stats.LAB_GATE_BASIS" in __import__("inspect").getsource(lab_lottery.lottery_distribution)

@@ -52,7 +52,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
-from validation import lab_books
+from validation import lab_books, lab_stats
 from validation.lab_books import BookResult, _DEGENERATE_STD, _equal_weights, fill_days, rank_members, simulate_book
 from validation.lab_price_books import (
     EQUAL_WEIGHT_SLEEVE_ID,
@@ -483,6 +483,6 @@ def lottery_distribution(
             "failed": int(sum(1 for g in verdicts.values()
                               if isinstance(g, Mapping) and "error" not in g and g.get("deployable") is not True)),
             "did_not_run": int(sum(1 for g in verdicts.values() if not isinstance(g, Mapping) or "error" in g)),
-            "basis": "DSR, Sharpe and max drawdown; PBO not measurable",
+            "basis": lab_stats.LAB_GATE_BASIS,
         }
     return out
