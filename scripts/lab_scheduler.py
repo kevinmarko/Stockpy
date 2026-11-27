@@ -24,15 +24,20 @@ Each pass, for every lab group that has code, in order:
 
 L9's own benchmark read is frozen once every group that can read has.
 
+5. **The paper-lab sleeve stage** (``scripts/lab_sleeve_build.py``, lab plan C1
+   PR 1): eligibility on the gate only, target books on signal nights, dated
+   universe snapshots, the replay twin and the marks. It places no order.
+
 Every run uses one universe and one end date per group: the candidate list is
 snapshot once to ``lab_studies/lab_candidates.txt`` (write-once), and the end
 is the last NYSE session before the pass's ET date (never a forming bar). Bars
 and facts caches are keyed by that end under ``LOCAL_DATA_ROOT/lab_caches/
 scheduler``.
 
-Nothing here is adopted, ordered, sized or written to a database: it runs
-backtests and writes files under ``OUTPUT_DIR/lab_studies`` only. No real
-money, no Robinhood, no queue, no credentials, no ``.env``.
+Nothing here is adopted, ordered or sized: the reads write files under
+``OUTPUT_DIR/lab_studies`` only, and the sleeve stage writes files under
+``OUTPUT_DIR/lab_sleeves`` and its two record tables in the separate paper-lab
+database. No real money, no Robinhood, no queue, no credentials, no ``.env``.
 
 Usage::
 
@@ -172,6 +177,9 @@ class Scheduler:
     exclude_file: Optional[Path] = None
     dry_run: bool = False
     candidates_reader: Optional[Callable[[], List[str]]] = None
+    #: The paper-lab sleeve builder stage (``scripts/lab_sleeve_build.py``,
+    #: lab plan C1 PR 1), run after the reads; None = the real one.
+    sleeve_stage: Optional[Callable[["Scheduler"], List[Any]]] = None
     events: List[Event] = field(default_factory=list)
 
     # -- paths -----------------------------------------------------------
@@ -456,7 +464,26 @@ class Scheduler:
         except Exception as exc:  # noqa: BLE001
             logger.error("l9 failed: %s", exc, exc_info=True)
             self.emit(Event(LOTTERY, "error", f"{type(exc).__name__}: {exc}"))
+        self.run_sleeve_stage()
         return self.events
+
+    def run_sleeve_stage(self) -> None:
+        """The paper-lab sleeves' nightly stage, after the reads: eligibility
+        (gate only), target books on signal nights, dated universe snapshots, the
+        replay twin and the marks (``scripts/lab_sleeve_build.py``). It places no
+        order. A failure is an error event, never a failed pass for the reads."""
+        try:
+            stage = self.sleeve_stage
+            if stage is None:
+                from scripts import lab_sleeve_build
+
+                stage = lab_sleeve_build.scheduler_stage
+            for ev in stage(self) or []:
+                kind = "error" if ev.kind == "error" else f"sleeves_{ev.kind}"
+                self.emit(Event("sleeves", kind, f"{ev.subject}: {ev.detail}", ev.path, push=ev.push))
+        except Exception as exc:  # noqa: BLE001 -- the sleeve stage never stops the reads
+            logger.error("lab sleeve stage failed: %s", exc, exc_info=True)
+            self.emit(Event("sleeves", "error", f"{type(exc).__name__}: {exc}"))
 
 
 # ---------------------------------------------------------------------------

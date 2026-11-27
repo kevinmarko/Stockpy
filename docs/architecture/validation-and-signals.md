@@ -90,3 +90,12 @@ frozen read or, for a group frozen after it, `lab_studies/l9_windows/<group>.jso
 automatically, write-once and in a fixed order: L9's coverage, each group's coverage and read, its L9
 window and the guard log, then L9's read. It adopts nothing. Paper lab adoption is a separate,
 later step (study automation plan, phase C).
+
+**Live sleeves share the read code (phase 2, C1 PR 1, 2026-11-27).** The scheduler's last stage,
+`scripts/lab_sleeve_build.py`, builds the paper sleeves' target books with the same functions the
+reads use: `lab_backtest.py::l1_universe` / `price_universe` / `l3_universe` (now with
+`extra_sessions`, the next NYSE session appended with no prices so the last bar's period is
+complete), `lab_books.pit_universe` (now with `results_out`, each day's `UniverseResult` for the
+dated snapshot), and the `schedules` that `lab_books.build_l1_books` and
+`lab_quality.build_l3_books` now also return (the fill-day weights they already simulated). No
+frozen read changes. Parity and lookahead tests: `tests/test_lab_sleeve_build.py`.

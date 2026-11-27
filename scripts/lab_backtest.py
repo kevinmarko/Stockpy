@@ -675,25 +675,15 @@ def run_l1(data: Dict[str, Any], vix: pd.Series, exclusions: Iterable[str], excl
     """Build L1's books from loaded bars and compute its read. With
     ``ew_universe`` (``price_universe``'s result) it also reports guard B's
     input, ``guard_inputs.e_t_vs_equal_weight``."""
-    adj = data["adj_close"]
-    if CALENDAR_SYMBOL not in adj.columns or adj[CALENDAR_SYMBOL].dropna().empty:
-        raise RuntimeError("SPY bars are missing; they are the calendar and the crash filter's market series")
-    calendar = pd.DatetimeIndex(adj[CALENDAR_SYMBOL].dropna().index)
-    closes = adj.reindex(calendar)
+    u = l1_universe(data, exclusions, exclusions_sha, rule)
+    calendar = u["calendar"]
+    closes = data["adj_close"].reindex(calendar)
     raw = data["raw_close"]
-    if CALENDAR_SYMBOL not in raw.columns or raw[CALENDAR_SYMBOL].dropna().empty:
-        raise RuntimeError("SPY's as-traded closes are missing; the crash filter reads SPY's price level")
     # The crash filter reads SPY's price level, as the study registers it,
     # so it gets the as-traded closes; the adjusted series is the calendar.
     spy_price = raw[CALENDAR_SYMBOL].reindex(calendar)
     trade_prices = raw.reindex(calendar)
-    # The first signal day needs a full universe window and 12-1 momentum.
-    first_ok = calendar[min(len(calendar) - 1, max(rule.window, 252))]
-    signals = lab_books.month_end_signal_days(calendar, start=first_ok)
-    universe, uni_diag = lab_books.pit_universe(
-        data["raw_close"], data["raw_volume"], calendar, signals,
-        rule=rule, exclusions=exclusions, exclusions_sha256=exclusions_sha,
-    )
+    universe, uni_diag = u["universe"], u["diagnostics"]
     built = lab_books.build_l1_books(closes, universe, spy_price, vix, cost_model, sleeve_cash=SLEEVE_CASH,
                                      trade_prices=trade_prices)
     books: Dict[str, lab_books.BookResult] = built["books"]
@@ -736,22 +726,57 @@ def run_l1(data: Dict[str, Any], vix: pd.Series, exclusions: Iterable[str], excl
     return report
 
 
+def lab_calendar(data: Dict[str, Any], extra_sessions: Iterable[Any] = ()) -> pd.DatetimeIndex:
+    """The trading calendar: the sessions SPY's adjusted closes cover, plus
+    ``extra_sessions`` (dates with no prices). Only the live lab sleeves pass
+    ``extra_sessions`` (``scripts/lab_sleeve_build.py``): the next NYSE session
+    after the last bar, so the last bar's month or week is seen as complete and
+    its fill day is known. No price is ever added for those dates. Raises when
+    SPY is missing."""
+    adj = data["adj_close"]
+    if CALENDAR_SYMBOL not in adj.columns or adj[CALENDAR_SYMBOL].dropna().empty:
+        raise RuntimeError("SPY bars are missing; they are the trading calendar")
+    cal = pd.DatetimeIndex(adj[CALENDAR_SYMBOL].dropna().index)
+    extra = pd.DatetimeIndex([pd.Timestamp(d).normalize() for d in extra_sessions])
+    if len(extra):
+        cal = cal.union(extra)
+    return pd.DatetimeIndex(sorted(cal.unique()))
+
+
+def l1_universe(data: Dict[str, Any], exclusions: Iterable[str], exclusions_sha: Optional[str],
+                rule: UniverseRule = UniverseRule(), *, extra_sessions: Iterable[Any] = (),
+                results_out: Optional[Dict[pd.Timestamp, Any]] = None) -> Dict[str, Any]:
+    """L1's calendar, monthly signal days and point-in-time universe. The
+    first signal day needs a full universe window and 12-1 momentum."""
+    raw = data["raw_close"]
+    calendar = lab_calendar(data, extra_sessions)
+    if CALENDAR_SYMBOL not in raw.columns or raw[CALENDAR_SYMBOL].dropna().empty:
+        raise RuntimeError("SPY's as-traded closes are missing; the crash filter reads SPY's price level")
+    first_ok = calendar[min(len(calendar) - 1, max(rule.window, 252))]
+    signals = lab_books.month_end_signal_days(calendar, start=first_ok)
+    universe, diag = lab_books.pit_universe(
+        data["raw_close"], data["raw_volume"], calendar, signals,
+        rule=rule, exclusions=exclusions, exclusions_sha256=exclusions_sha, results_out=results_out,
+    )
+    members = sorted({m for v in universe.values() for m in v})
+    return {"calendar": calendar, "signals": signals, "universe": universe, "diagnostics": diag,
+            "members": members, "rule": rule, "exclusions_sha256": exclusions_sha}
+
+
 def l3_universe(data: Dict[str, Any], exclusions: Iterable[str], exclusions_sha: Optional[str],
-                rule: UniverseRule = UniverseRule()) -> Dict[str, Any]:
+                rule: UniverseRule = UniverseRule(), *, extra_sessions: Iterable[Any] = (),
+                results_out: Optional[Dict[pd.Timestamp, Any]] = None) -> Dict[str, Any]:
     """L3's calendar, quarterly signal days and point-in-time universe.
 
     Separate from :func:`run_l3` because the EDGAR facts are fetched only for
     the names that are ever in the universe, which needs the universe first.
     """
-    adj = data["adj_close"]
-    if CALENDAR_SYMBOL not in adj.columns or adj[CALENDAR_SYMBOL].dropna().empty:
-        raise RuntimeError("SPY bars are missing; they are the trading calendar")
-    calendar = pd.DatetimeIndex(adj[CALENDAR_SYMBOL].dropna().index)
+    calendar = lab_calendar(data, extra_sessions)
     first_ok = calendar[min(len(calendar) - 1, max(rule.window, lab_quality.L3Params().low_vol_window + 1))]
     signals = lab_books.month_end_signal_days(calendar, months=lab_quality.REBALANCE_MONTHS, start=first_ok)
     universe, diag = lab_books.pit_universe(
         data["raw_close"], data["raw_volume"], calendar, signals,
-        rule=rule, exclusions=exclusions, exclusions_sha256=exclusions_sha,
+        rule=rule, exclusions=exclusions, exclusions_sha256=exclusions_sha, results_out=results_out,
     )
     members = sorted({m for v in universe.values() for m in v})
     return {"calendar": calendar, "signals": signals, "universe": universe, "diagnostics": diag,
@@ -832,17 +857,15 @@ def run_l3(data: Dict[str, Any], u: Dict[str, Any], edgar_facts: Dict[str, pd.Da
 
 
 def price_universe(data: Dict[str, Any], exclusions: Iterable[str], exclusions_sha: Optional[str],
-                   rule: UniverseRule = UniverseRule()) -> Dict[str, Any]:
+                   rule: UniverseRule = UniverseRule(), *, extra_sessions: Iterable[Any] = (),
+                   results_out: Optional[Dict[pd.Timestamp, Any]] = None) -> Dict[str, Any]:
     """L5 and L6's calendar and monthly point-in-time universe (as L1's)."""
-    adj = data["adj_close"]
-    if CALENDAR_SYMBOL not in adj.columns or adj[CALENDAR_SYMBOL].dropna().empty:
-        raise RuntimeError("SPY bars are missing; they are the trading calendar")
-    calendar = pd.DatetimeIndex(adj[CALENDAR_SYMBOL].dropna().index)
+    calendar = lab_calendar(data, extra_sessions)
     first_ok = calendar[min(len(calendar) - 1, rule.window)]
     signals = lab_books.month_end_signal_days(calendar, start=first_ok)
     universe, diag = lab_books.pit_universe(
         data["raw_close"], data["raw_volume"], calendar, signals,
-        rule=rule, exclusions=exclusions, exclusions_sha256=exclusions_sha,
+        rule=rule, exclusions=exclusions, exclusions_sha256=exclusions_sha, results_out=results_out,
     )
     members = sorted({m for v in universe.values() for m in v})
     return {"calendar": calendar, "signals": signals, "universe": universe, "diagnostics": diag,

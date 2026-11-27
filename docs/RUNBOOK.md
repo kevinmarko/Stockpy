@@ -1578,6 +1578,29 @@ nothing). **Turn it off:** unload the timer (§5.1). **Run now:**
 for three data families and EDGAR facts for L3 and L8, so it can take hours; later passes
 only check files.
 
+**Addendum: the paper-lab sleeve stage (C1 PR 1, 2026-11-27).** After the reads, each pass runs
+`scripts/lab_sleeve_build.py` (it places **no order**; the trading step is a later PR). It decides
+each group once, on the gate only, into `OUTPUT_DIR/lab_sleeves/eligibility/`; on signal nights it
+writes each trading sleeve's target book once to `lab_sleeves/targets/` and each signal day's
+universe to `lab_sleeves/universe/`; once a sleeve has started it records the replay twin and the
+live NAV in the lab database (`lab_replay_days`, `lab_sleeve_marks`). **The timer must be installed
+before 2026-12-31**: the Friday 2027-01-01 02:30 pass decides the groups that start 2027-01-04 and
+writes their first targets. Pushes arrive as "Lab SLEEVES: ...".
+
+| You see | Meaning | Do |
+|---|---|---|
+| "sleeves decided: <group> paper trades from ..." / "does not paper trade" | The group's write-once eligibility | Nothing; read `lab_sleeves/eligibility/<group>.json` for the gate fields |
+| "sleeves unreadable" / "sleeves read date unknown" | A read file is unreadable, or a hand-frozen read has no freeze date | Fix the file, or add the draft note `lab_studies/<group>_note.md` starting `- YYYY-MM-DD`; retried next pass |
+| "sleeves schedule drift" | A rebuilt target or universe differs from the frozen one (usually revised vendor bars) | The frozen file stands; see `lab_sleeves/targets/drift.jsonl` |
+| "sleeves disagreement" | A read frozen later disagrees with a shared control's gate decision | The decision stands (operator answer 3); note it in lab_README |
+| "error: ... bars end ..., not ..." | FMP had not served the last session yet | Retried next pass |
+
+**Rehearse** before the start: `python scripts/lab_sleeve_build.py --rehearse 2026-11-30 --skip-l3`
+(every arm's target for that signal day, into `~/.stockpy_local/lab_caches/rehearsal/<date>/`; never
+under `lab_sleeves/`). **Status:** `python scripts/lab_sleeve_build.py --status`. After 2026-12-31,
+copy `lab_sleeves/universe/lab_universe_2026-12-31.json` to `docs/experiments/` in a docs PR
+(lab_README rule 1).
+
 ## 4. Contacts
 
 | Role | Contact | Notes |
