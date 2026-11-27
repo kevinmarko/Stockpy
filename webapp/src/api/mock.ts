@@ -10664,7 +10664,10 @@ function fe2Detail(over: Partial<ExperimentDetail> & Pick<ExperimentDetail, "sle
     family: null,
     curve_basis: "Cumulative realized P&L of closed trades only (open positions excluded).",
     partial_fills: { orders: null, partial: null, reason: "Order counts are not available for this ledger." },
-    impact: { bps: null, reason: "Impact and ADV participation are not recorded per order yet." },
+    impact: {
+      bps: null, bps_median: null, adv_participation: null, measured: 0, orders: 12,
+      reason: "none of the 12 filled orders recorded a fill context (orders filled before fill contexts were stored are not recorded)",
+    },
     independence: { effective_n: null, n: null, reason: "Independence is measured for the main pipeline only." },
     backtest: { sharpe: null, win_rate: null, reason: "A backtest comparison exists for forward tests only." },
     ...over,
@@ -10680,6 +10683,8 @@ export const MOCK_EXPERIMENT_DETAILS: Record<string, ExperimentDetail> = {
     equity_curve: fe2Curve([41.3, 60.1, 55.0, 92.4, 150.2, 212.4]),
     control_curve: fe2Curve([12.0, 20.5, 31.0, 28.0, 44.0, 55.1]),
     partial_fills: { orders: 62, partial: 1, reason: null },
+    // Measured on the regular-hours fills only; the rest filled at the touch (no impact charged).
+    impact: { bps: 3.2, bps_median: 2.7, adv_participation: 0.0041, measured: 41, orders: 62, reason: null },
   }),
   // Curve edge cases: two closes at the same timestamp, a null-ts point, a downsampled curve, a null symbol.
   "module/lowvol": fe2Detail({
@@ -10760,7 +10765,7 @@ export const MOCK_EXPERIMENT_DETAILS: Record<string, ExperimentDetail> = {
     ledger: null,
     curve_basis: null,
     partial_fills: { orders: null, partial: null, reason: "Detail unavailable." },
-    impact: { bps: null, reason: "Detail unavailable." },
+    impact: { bps: null, bps_median: null, adv_participation: null, measured: null, orders: null, reason: "Detail unavailable." },
     independence: { effective_n: null, n: null, reason: "Detail unavailable." },
     backtest: { sharpe: null, win_rate: null, reason: "Detail unavailable." },
   }),
@@ -10776,7 +10781,7 @@ export const MOCK_DIAGNOSTICS_INDEX: DiagnosticsIndex = {
     { id: "forecast_honest_n", group: "signals", title: "Forecast honest N", question: "How many independent outcomes back each horizon's forecast-vs-naive numbers?", source: "computed" },
     { id: "paper_cost_calibration", group: "costs", title: "Paper cost calibration", question: "Do the paper fills' modeled costs match the observed spreads?", source: "artifact" },
     { id: "v3x_tail_attribution", group: "costs", title: "V3X tail attribution", question: "Which days drive the V3X rule's tail losses?", source: "artifact" },
-    { id: "fill_realism", group: "costs", title: "Fill realism", question: "How often do paper orders fill only partly?", source: "store" },
+    { id: "fill_realism", group: "costs", title: "Fill realism", question: "How often do paper orders fill only partly, and what market impact do they pay?", source: "store" },
   ],
 };
 
@@ -10937,10 +10942,25 @@ export const MOCK_DIAGNOSTICS: Record<string, DiagnosticCard> = {
       { label: "Filled orders (30d)", value: 212, unit: null, tone: null },
       { label: "Partial fills", value: 3, unit: null, tone: null },
       { label: "Partial-fill share", value: 0.014, unit: null, tone: null },
-      { label: "Impact", value: null, unit: "bps", tone: null },
+      { label: "Impact (notional-weighted)", value: 2.9, unit: "bps", tone: null },
+      { label: "ADV participation (median)", value: 0.0038, unit: "fraction", tone: null },
     ],
-    reason: "Impact and ADV participation are not recorded per order yet.",
-    detail: { by_strategy: [{ strategy_id: "main_pipeline", orders: 80, partial: 3 }], impact_bps: null },
+    reason: null,
+    detail: {
+      by_strategy: [
+        { strategy_id: "main_pipeline", orders: 80, partial_fills: 3, share: 0.0375, impact_bps: 2.9, impact_measured: 52 },
+        { strategy_id: "module/momentum", orders: 62, partial_fills: 1, share: 0.016, impact_bps: 3.2, impact_measured: 41 },
+        // Extended-hours fills at the touch only: recorded, but no impact charged.
+        { strategy_id: "rulearm/s3_entry/limit", orders: 9, partial_fills: 0, share: 0, impact_bps: null, impact_measured: 0 },
+      ],
+      impact_bps: 2.9,
+      impact_bps_median: 2.4,
+      adv_participation: 0.0038,
+      adv_participation_max: 0.05,
+      impact_measured: 93,
+      impact_recorded: 151,
+      impact_reason: null,
+    },
   }),
 };
 

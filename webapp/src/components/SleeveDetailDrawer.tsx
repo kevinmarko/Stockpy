@@ -454,7 +454,18 @@ export function SleeveDetailDrawer({ row, onClose }: { row: ExperimentRow; onClo
               </dd>
               <dt className="muted">Impact</dt>
               <dd style={{ margin: 0 }} data-testid="fill-impact">
-                {detail.impact.bps != null ? `${fmtNum(detail.impact.bps, 1)} bps` : `— ${detail.impact.reason ?? ""}`.trim()}
+                {detail.impact.bps != null
+                  ? `${fmtNum(detail.impact.bps, 1)} bps` +
+                    (detail.impact.measured != null && detail.impact.orders != null
+                      ? ` (notional-weighted, ${detail.impact.measured} of ${detail.impact.orders} orders measured)`
+                      : "")
+                  : `— ${detail.impact.reason ?? ""}`.trim()}
+              </dd>
+              <dt className="muted">ADV participation</dt>
+              <dd style={{ margin: 0 }} data-testid="fill-adv-participation">
+                {detail.impact.adv_participation != null
+                  ? `${fmtPct(detail.impact.adv_participation, 2, { fromFraction: true })} of ADV (median order)`
+                  : "—"}
               </dd>
             </dl>
           ) : (
