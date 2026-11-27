@@ -15,10 +15,16 @@ Plan: `.claude/lab_sleeves_c1_implementation_plan.md` (approved 2026-11-27 with 
 - [x] Tests: eligibility, builder (parity + perturbation), store
 - [x] Docs: lab_README dated note, RUNBOOK §3.25 addendum, execution.md, validation-and-signals.md, testing.md
 - [x] Walkthrough `.claude/lab_sleeves_c1_pr1_walkthrough.md`
-- [ ] Open the PR (not pushed in this session, per the coordinator)
+- [x] Merged as #1534
 
-## PR 2: safety stops (places nothing)
-- [ ] `execution/lab_safety_stops.py`, `lab_sleeve_pauses` table, nightly evaluation, push, `--status/--unpause`
+## PR 2: safety stops (places nothing; branch `lab-sleeves-c1-pr2`)
+- [x] `execution/lab_safety_stops.py` (formulas, pause/evaluation stores, un-pause, `trading_status` flag)
+- [x] `lab_sleeve_pauses` and `lab_stop_evaluations` tables (lab DB, `lab_sleeve_store`'s own metadata)
+- [x] Nightly evaluation in the builder stage (`SleeveBuilder.evaluate_stops`); pause pushed at high priority
+- [x] `scripts/lab_sleeves.py --status / --unpause`
+- [x] Tests (`tests/test_lab_safety_stops.py`), docs (RUNBOOK §3.25 addendum, execution.md, testing.md,
+      lab_README note), walkthrough `.claude/lab_sleeves_c1_pr2_walkthrough.md`
+- [ ] PR (not pushed in this session)
 
 ## PR 3: LabSleeveStep (orders on the lab ledger from 2027-01-04)
 - [ ] `execution/lab_sleeves.py`, step + wiring, `LAB_SLEEVES_ENABLED`, `PAPER_LAB_MAX_ORDER_RATE_PER_MIN=60`,

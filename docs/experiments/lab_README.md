@@ -709,3 +709,29 @@ on one bar series, with a re-score tool) once that lands.
      books, at closes, net of `TieredCostModel` costs; the live NAV is the sleeve's lab positions at
      the session's as-traded close, taken before the next session opens. A missing day stays
      missing. These are the safety stops' inputs (next PR) and the fidelity read's.
+
+- 2026-11-27, later (safety stops in code, C1 PR 2; no lab data was read and no rule above is
+  changed; plan `.claude/lab_sleeves_c1_implementation_plan.md` section 4). How "Safety stops"
+  is read, fixed now, before any arm trades (`execution/lab_safety_stops.py`):
+  1. Inputs are the sleeve's live NAV at each session's official close and its replay twin's net
+     daily return, both recorded nightly. Every measure starts at the sleeve's first fill, or at
+     the day the operator last un-paused it.
+  2. **Drawdown from peak passes 25%:** the latest NAV over the highest NAV since that start,
+     minus 1, below -25%. Exactly -25% does not stop.
+  3. **More than 15 points worse than its control's** (treatment arms only): the arm's current
+     drawdown minus its primary control's, on the same session (operator answer 8), below -15
+     points. Exactly 15 points does not stop.
+  4. **Tracking error passes 5% annualized over any 20 trading days:** the sample standard
+     deviation of (live daily return minus replay daily return) over the latest 20 consecutive
+     sessions after the first fill, times the square root of 252, above 5%; checked every night,
+     so every 20-day window is checked once it closes. A missing day leaves the window
+     unmeasured until 20 clean sessions pass; it is never filled in.
+  5. Too few days is "not measured", which is not a stop. A 1e-12 rounding guard keeps float
+     noise at a threshold from tripping it.
+  6. **A pause** (operator answer 5): the sleeve holds its positions, places no orders and keeps
+     being marked. It is recorded once with its evidence and pushed once. Only the operator
+     un-pauses it, with who and why; the stops then start again from that day and the sleeve
+     resumes at its next scheduled rebalance. A sleeve whose stops could not be checked for the
+     last session (no mark that day) also places no orders until they are. None of this is a
+     verdict or changes a read.
+

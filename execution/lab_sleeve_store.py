@@ -2,7 +2,9 @@
 
 Phase 2 of the paper lab (plan ``.claude/lab_sleeves_c1_implementation_plan.md``
 section 4.2). Two append-only tables, one row per (sleeve, session), written
-once by the nightly builder (``scripts/lab_sleeve_build.py``):
+once by the nightly builder (``scripts/lab_sleeve_build.py``), plus the two
+tables the safety stops (``execution/lab_safety_stops.py``, C1 PR 2) keep here
+(``lab_sleeve_pauses``, ``lab_stop_evaluations``; see that module):
 
 * ``lab_sleeve_marks``: each trading sleeve's live NAV at the session's
   official (as-traded) close, from its lab-ledger positions. The safety stops
@@ -18,7 +20,8 @@ module's OWN SQLAlchemy ``MetaData`` like ``paper_lab_cash_changes``, so
 ``create_all`` on the main paper Base never creates these tables in the main
 database. A row is never updated or deleted: a session already recorded is
 skipped (insert-if-absent), and a missing session stays missing (never
-back-filled with a guess, CONSTRAINT #4).
+back-filled with a guess, CONSTRAINT #4). The one exception is a pause row's
+``unpaused_*`` fields, filled once by the operator's un-pause.
 
 Every function returns an honest count or ``None`` (logged) instead of raising
 (CONSTRAINT #6). Paper only: no order, no real money.
@@ -35,22 +38,30 @@ logger = logging.getLogger("lab_sleeve_store")
 
 MARKS_TABLE = "lab_sleeve_marks"
 REPLAY_TABLE = "lab_replay_days"
+PAUSES_TABLE = "lab_sleeve_pauses"
+EVALUATIONS_TABLE = "lab_stop_evaluations"
 
 _TABLES: Dict[str, Any] = {}
 _TABLES_LOCK = threading.Lock()
 
 
 def _tables():
-    """Both tables on their own metadata (built once; the Table objects are
+    """The marks and replay tables (see :func:`table` for every table)."""
+    return table("marks"), table("replay")
+
+
+def table(key: str) -> Any:
+    """One of ``marks``, ``replay``, ``pauses``, ``evaluations``, all on this
+    module's own metadata (built once, under a lock; the Table objects are
     immutable schema descriptions, so sharing them across threads is safe)."""
     with _TABLES_LOCK:
         if not _TABLES:
-            _TABLES["marks"], _TABLES["replay"] = _build_tables()
-        return _TABLES["marks"], _TABLES["replay"]
+            _TABLES.update(_build_tables())
+        return _TABLES[key]
 
 
-def _build_tables():
-    from sqlalchemy import (Column, DateTime, Float, Integer, MetaData, String, Table,
+def _build_tables() -> Dict[str, Any]:
+    from sqlalchemy import (Boolean, Column, DateTime, Float, Integer, MetaData, String, Table, Text,
                             UniqueConstraint)
 
     md = MetaData()
@@ -82,7 +93,37 @@ def _build_tables():
         Column("recorded_at", DateTime, nullable=False),
         UniqueConstraint("sleeve_id", "session_date", name="uq_lab_replay_days_day"),
     )
-    return marks, replay
+    # One row per pause event; a row is never deleted. Only the unpaused_* fields
+    # are ever filled in afterwards, by the operator's un-pause.
+    pauses = Table(
+        PAUSES_TABLE, md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("sleeve_id", String(50), nullable=False),
+        Column("stop", String(40), nullable=False),
+        Column("session_date", String(10), nullable=False),
+        Column("value", Float, nullable=True),
+        Column("threshold", Float, nullable=False),
+        Column("window_start", String(10), nullable=True),
+        Column("window_end", String(10), nullable=True),
+        Column("evidence", Text, nullable=False),
+        Column("paused_at", DateTime, nullable=False),
+        Column("unpaused_at", DateTime, nullable=True),
+        Column("unpaused_by", String(100), nullable=True),
+        Column("unpause_reason", Text, nullable=True),
+    )
+    # Append-only log of the nightly stop evaluations (what PR 3's step reads
+    # to know the stops were checked for the last finished session).
+    evaluations = Table(
+        EVALUATIONS_TABLE, md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("sleeve_id", String(50), nullable=False),
+        Column("session_date", String(10), nullable=False),
+        Column("current", Boolean, nullable=False),
+        Column("paused", Boolean, nullable=False),
+        Column("results", Text, nullable=False),
+        Column("evaluated_at", DateTime, nullable=False),
+    )
+    return {"marks": marks, "replay": replay, "pauses": pauses, "evaluations": evaluations}
 
 
 def ensure_tables(engine: Any) -> None:

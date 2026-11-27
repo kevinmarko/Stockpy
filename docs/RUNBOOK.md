@@ -1601,6 +1601,26 @@ under `lab_sleeves/`). **Status:** `python scripts/lab_sleeve_build.py --status`
 copy `lab_sleeves/universe/lab_universe_2026-12-31.json` to `docs/experiments/` in a docs PR
 (lab_README rule 1).
 
+**Addendum: the lab's safety stops (C1 PR 2, 2026-11-27).** The same stage then checks, for every
+sleeve that has had a fill, the three stops in lab_README on the last finished session: drawdown
+worse than 25% (exactly 25% passes); a treatment more than 15 points worse than its control on the
+same day (exactly 15 passes); tracking error against the replay twin above 5% annualized over the
+last 20 sessions (exactly 5% passes; not measured until 20 clean sessions after the first fill).
+A tripped stop **pauses** the sleeve: it holds its positions, places no orders and keeps being
+marked. It is never a verdict. One row in `lab_sleeve_pauses` (lab database) and one
+high-priority push "Lab SLEEVES: sleeves paused".
+
+| You see | Meaning | Do |
+|---|---|---|
+| "sleeves paused: lab/... PAUSED on <day>: ..." | A stop tripped | Read `python scripts/lab_sleeves.py --status`. Tracking error usually means a bug (fills, prices, a missed rebalance); drawdown may be the market. When you have looked: `python scripts/lab_sleeves.py --unpause <sleeve> --actor <you> --reason "<why>"` |
+| "sleeves stops not current: no <day> mark for ..." | The pass ran after the next open, or bars or the ledger were unavailable | Those sleeves place no orders until a pass marks them; check `scheduled_lab_scheduler.err` |
+
+**Un-pause is the operator's call only** (an agent never runs it on its own judgment). The pause
+row is kept with who, when and why; the stops re-arm from that day (the drawdown peak and the
+tracking-error window restart), and the sleeve trades again at its **next scheduled rebalance**
+(a target signalled on or after the un-pause), never at once. There is no setting to turn the
+stops off.
+
 ## 4. Contacts
 
 | Role | Contact | Notes |

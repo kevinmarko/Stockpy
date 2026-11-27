@@ -33,6 +33,12 @@ Each pass, in order:
    close give its live NAV. Both are written once per (sleeve, session) to the
    lab database (``execution/lab_sleeve_store.py``). A mark is taken only before
    the next session opens, so the positions are the session's closing book.
+5. **Safety stops** (C1 PR 2, ``execution/lab_safety_stops.py``): for every
+   started sleeve, the three stops on the last finished session, one
+   ``lab_stop_evaluations`` row each, and one ``lab_sleeve_pauses`` row plus one
+   high-priority push when a stop trips (hold positions, stop orders, keep
+   marking; never a verdict). A session with no mark is "not current", so the
+   sleeve does not trade until a pass marks it.
 
 Inputs are the scheduler's write-once snapshots, ``lab_studies/lab_candidates.txt``
 and ``lab_studies/lab_exclusions.txt``, so the sleeves' universe is the reads'.
@@ -469,7 +475,89 @@ class SleeveBuilder:
         except Exception as exc:  # noqa: BLE001
             logger.error("lab sleeves replay/marks failed: %s", exc, exc_info=True)
             self.emit("error", "lab", f"replay/marks: {type(exc).__name__}: {exc}")
+        try:
+            self.evaluate_stops(trading, pinned)
+        except Exception as exc:  # noqa: BLE001 -- the step then sees no current evaluation (fail closed)
+            logger.error("lab sleeves safety stops failed: %s", exc, exc_info=True)
+            self.emit("error", "lab", f"safety stops: {type(exc).__name__}: {exc}")
         return self.events
+
+    # -- safety stops (C1 PR 2) --------------------------------------------
+    def evaluate_stops(self, trading: Mapping[str, le.TradingSleeve], pinned: date) -> None:
+        """The three safety stops for every started sleeve on the last finished
+        session (``execution/lab_safety_stops.py``): one evaluation row each, and
+        one pause row plus one high-priority push when a stop trips on a sleeve
+        that is not already paused. A pause holds the positions and stops the
+        sleeve's orders (PR 3's step reads it); it is never a verdict."""
+        from execution import lab_registry
+        from execution import lab_safety_stops as ss
+        from execution import lab_sleeve_store
+
+        first_fills: Dict[str, str] = {}
+        for sid in sorted(trading):
+            fills = [f for f in read_targets(self.output_dir, sid) if f.date() <= pinned]
+            if fills:
+                first_fills[sid] = min(fills).date().isoformat()
+        if not first_fills:
+            return
+        controls: Dict[str, str] = {}
+        for sid in first_fills:
+            st = lab_registry.study_for_sleeve(sid)
+            arm = sid.rsplit("/", 1)[-1]
+            if st is not None and any(a.arm == arm and a.role == lab_registry.ROLE_TREATMENT for a in st.arms):
+                if st.primary_control:
+                    controls[sid] = st.primary_control
+        ids = sorted(set(first_fills) | set(controls.values()))
+        marks: Dict[str, List[Tuple[str, float]]] = {}
+        for m in lab_sleeve_store.read_marks(ids):
+            marks.setdefault(m["sleeve_id"], []).append((m["session_date"], m["nav"]))
+        replay: Dict[str, List[Tuple[str, float]]] = {}
+        for r in lab_sleeve_store.read_replay_days(list(first_fills)):
+            replay.setdefault(r["sleeve_id"], []).append((r["session_date"], r["net_return"]))
+        pauses = ss.read_pauses(list(first_fills))
+        if pauses is None:
+            self.emit("error", "lab", "the pause table cannot be read: safety stops not evaluated (the "
+                                      "sleeves will not trade until they are)")
+            return
+        on = pinned.isoformat()
+        not_current: List[str] = []
+        for sid, ff in sorted(first_fills.items()):
+            navs = marks.get(sid, [])
+            rearm = ss.rearm_since(pauses, sid)
+            since = max(ff, rearm) if rearm else ff
+            ctrl = controls.get(sid)
+            results = ss.evaluate(navs, replay.get(sid, []), on=on, first_fill=ff, since=since,
+                                  control_navs=marks.get(ctrl, []) if ctrl else None)
+            current = any(d == on for d, _ in navs)
+            already = ss.open_pause(pauses, sid)
+            tripped = sorted((r for r in results if r.triggered), key=lambda r: ss.STOP_ORDER.index(r.stop))
+            paused_now = False
+            if tripped and already is None and not self.dry_run:
+                evidence = {"triggered": [r.stop for r in tripped], "since": since, "first_fill": ff,
+                            "primary_control": ctrl, "results": [r.to_dict() for r in results]}
+                pid = ss.insert_pause(sid, tripped[0], session_date=on, evidence=evidence, now=self.now_utc)
+                if pid:
+                    paused_now = True
+                    self.emit("paused", sid,
+                              f"PAUSED on {on}: " + "; ".join(r.reason for r in tripped)
+                              + ". It holds its positions and places no orders; it keeps being marked. A "
+                                "safety stop is never a verdict. Un-pause: scripts/lab_sleeves.py --unpause "
+                              + sid + " --actor <you> --reason <why>")
+                elif pid is None:
+                    self.emit("error", sid, f"a {tripped[0].stop} stop tripped but its pause row was not "
+                                            "written; retried next pass")
+            if not self.dry_run:
+                if ss.record_evaluation(sid, on, results, current=current,
+                                        paused=paused_now or already is not None, now=self.now_utc) is None:
+                    self.emit("error", sid, "stop evaluation not written (the sleeve will not trade)")
+            if not current:
+                not_current.append(sid)
+        if not_current and not self.dry_run:
+            marker = sleeves_dir(self.output_dir) / "stops" / ".pushed" / f"not_current_{on}"
+            first = lab_files.write_once(marker, ",".join(not_current) + "\n")
+            self.emit("stops_not_current", "lab",
+                      f"no {on} mark for {', '.join(not_current)}: the safety stops are not current, so "
+                      "these sleeves will not trade until a pass marks them", push=first)
 
     def write_family(self, fam: Dict[str, Any], trading: Mapping[str, le.TradingSleeve], nxt: date,
                      candidates_sha: Optional[str]) -> None:

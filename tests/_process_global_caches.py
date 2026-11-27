@@ -223,6 +223,9 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
     ),
     _PURE_MEMO: (
         "data.edgar_fundamentals:_cik_cache",  # public SEC ticker map; tests that mock the fetch reset it
+        # SQLAlchemy Table objects of the paper-lab sleeve tables: a fixed schema,
+        # built once, holding no data and no engine (each call passes its own store).
+        "execution.lab_sleeve_store:_TABLES",
         "data.historical_store:_market_holidays", "dto_models:market_regime",
         # key = normalized (start, end) dates; a hit is served only while
         # _market_holidays still returns the holiday index it was built from.
