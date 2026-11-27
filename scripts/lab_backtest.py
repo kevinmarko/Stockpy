@@ -187,6 +187,7 @@ from scripts.build_lab_universe import (  # noqa: E402
 )
 from validation import lab_books, lab_events, lab_price_books, lab_quality, lab_stats, lab_value  # noqa: E402
 from validation import lab_lottery  # noqa: E402
+from scripts import lab_guards  # noqa: E402
 
 logger = logging.getLogger("lab_backtest")
 
@@ -1203,6 +1204,11 @@ def summary_lines(report: Dict[str, Any]) -> List[str]:
                 f"(Sharpe {_fmt(g.get('sharpe'), digits=2)}, DSR {_fmt(g.get('dsr'))}, "
                 f"max DD {_fmt(g.get('max_drawdown'), pct=True)}; PBO not measurable with one configuration)"
             )
+    guards = report.get("guards")
+    if isinstance(guards, dict) and "error" in guards:
+        lines.append(f"Multiple-testing guard: did not run ({guards['error']})")
+    elif isinstance(guards, dict):
+        lines.extend(lab_guards.guard_lines(guards, only=report["study"]))
     return lines
 
 
@@ -1442,6 +1448,13 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
         print(f"lab backtest failed: {exc}", file=sys.stderr)
         return 1
 
+    if not report.get("coverage_only") and report.get("study") in lab_guards.GUARD_GROUP_FILES:
+        # lab_README.md guard (2026-11-25): Holm is re-run whenever a read is
+        # frozen and kept with it; both guards are printed beside every read.
+        try:
+            report["guards"] = lab_guards.guard_report(output_dir, current=(report["study"], report))
+        except Exception as exc:  # noqa: BLE001 -- a guard problem never hides the read
+            report["guards"] = {"error": str(exc)}
     if args.json:
         print(json.dumps(_jsonable(report), indent=2, sort_keys=True))
     else:

@@ -34,7 +34,7 @@ statistic with a reason, never a made-up p.
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Mapping, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -50,6 +50,10 @@ __all__ = [
     "max_drawdown",
     "return_correlation",
     "detectable_sharpe_gain",
+    "HOLM_ALPHA",
+    "holm_thresholds",
+    "holm_step_down",
+    "beats_lottery",
 ]
 
 #: Fewer finite days than this is not enough to bootstrap honestly.
@@ -198,3 +202,145 @@ def detectable_sharpe_gain(years: float, rho: float) -> Optional[float]:
     if years is None or rho is None or years <= 0 or not (-1.0 <= rho < 1.0):
         return None
     return _Z_SUM * math.sqrt(2.0 * (1.0 - rho)) / math.sqrt(years)
+
+
+# ---------------------------------------------------------------------------
+# The lab's multiple-testing guard (lab_README.md, signed off 2026-11-25)
+# ---------------------------------------------------------------------------
+#
+# Two parts, both required for adoption on top of each group's own rule:
+#
+# (A) Holm across the groups' backtest p-values, with m FIXED at the number
+#     of groups that can adopt (8: L1 to L8). A group without a frozen read
+#     counts as p = 1. Sort the m p-values from smallest to largest,
+#     p(1) <= ... <= p(m); the group at rank i passes only if
+#     p(j) <= alpha / (m - j + 1) for every j <= i (step-down: the first
+#     failure stops every later rank). With m = 8 and alpha = 0.05 the
+#     thresholds are 0.00625, 0.00714, 0.00833, 0.0100, 0.0125, 0.0167,
+#     0.0250 and 0.0500. Holm bounds the chance of any false pass at alpha
+#     whatever the dependence between groups (Holm 1979).
+#
+#     Why p = 1 placeholders are safe: a placeholder sorts last, so it never
+#     takes a rank from a real read, and replacing it later with a real p can
+#     only push other groups to later (looser) ranks or leave them where they
+#     were. An earlier pass is never undone by a later read.
+#
+# (B) Beat the lottery: the group's treatment arm must have a higher
+#     annualized mean e_t (net return minus lab/control/equal_weight's) than
+#     the 90th percentile of L9's 20 random strategies over the same window.
+#     An empirical bar, not a test.
+#
+# Both fail closed: a value that is missing or not finite never passes.
+
+#: The family-wise error rate the guard holds (lab_README.md).
+HOLM_ALPHA: float = 0.05
+
+
+def _finite_number(value: Any) -> bool:
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError):
+        return False
+
+
+def holm_thresholds(m: int, alpha: float = HOLM_ALPHA) -> list:
+    """Holm's per-rank thresholds alpha / (m - i + 1) for ranks i = 1..m."""
+    if int(m) < 1:
+        raise ValueError("m must be at least 1")
+    if not 0.0 < float(alpha) < 1.0:
+        raise ValueError("alpha must be in (0, 1)")
+    m = int(m)
+    return [float(alpha) / (m - i + 1) for i in range(1, m + 1)]
+
+
+def holm_step_down(
+    pvalues: Mapping[str, Optional[float]],
+    groups: Sequence[str],
+    *,
+    alpha: float = HOLM_ALPHA,
+) -> Dict[str, Any]:
+    """Guard (A): Holm's step-down over a FIXED set of ``groups``.
+
+    ``pvalues`` maps a group to its frozen backtest read's one-sided p
+    (``p_better``). A group in ``groups`` with no entry, or with ``None`` or
+    a non-finite value, is unread and counts as p = 1 (it never passes).
+    m is ``len(groups)`` whatever the number of reads. A key that is not in
+    ``groups``, a duplicate group, or a p outside [0, 1] raises
+    ``ValueError``: silently dropping or clamping one would change every
+    other group's threshold.
+
+    Ties sort by group name, so the order is deterministic; equal p-values
+    always get the same verdict (they pass or fail together).
+
+    Returns ``{"m", "alpha", "thresholds", "groups": {group: {"p", "read",
+    "rank", "threshold", "passes"}}, "order"}``.
+    """
+    names = [str(g) for g in groups]
+    if not names:
+        raise ValueError("groups must not be empty")
+    if len(set(names)) != len(names):
+        raise ValueError("groups must not repeat")
+    unknown = sorted(str(k) for k in pvalues if str(k) not in set(names))
+    if unknown:
+        raise ValueError(f"p-values for groups outside the fixed family: {unknown}")
+    m = len(names)
+    thresholds = holm_thresholds(m, alpha)
+    rows: Dict[str, Dict[str, Any]] = {}
+    for g in names:
+        raw = pvalues.get(g)
+        if _finite_number(raw):
+            p = float(raw)
+            if not 0.0 <= p <= 1.0:
+                raise ValueError(f"p-value for {g} is outside [0, 1]: {p}")
+            rows[g] = {"p": p, "read": True}
+        else:
+            rows[g] = {"p": 1.0, "read": False}
+    order = sorted(names, key=lambda g: (rows[g]["p"], g))
+    still_passing = True
+    for i, g in enumerate(order):
+        thr = thresholds[i]
+        row = rows[g]
+        if still_passing and not (row["read"] and row["p"] <= thr):
+            still_passing = False
+        row.update({"rank": i + 1, "threshold": thr, "passes": bool(still_passing)})
+    return {
+        "m": m,
+        "alpha": float(alpha),
+        "thresholds": thresholds,
+        "order": order,
+        "groups": rows,
+    }
+
+
+def beats_lottery(group_e_t_mean_annualized: Optional[float],
+                  lottery_p90: Optional[float]) -> Dict[str, Any]:
+    """Guard (B): the group's annualized mean e_t is strictly higher than the
+    L9 lottery's 90th percentile over the same window.
+
+    Fails closed: if either number is missing or not finite, ``passes`` is
+    ``False`` and ``reason`` says which (never a pass by default)."""
+    e_ok = _finite_number(group_e_t_mean_annualized)
+    b_ok = _finite_number(lottery_p90)
+    if not (e_ok and b_ok):
+        missing = []
+        if not e_ok:
+            missing.append("the group's annualized mean e_t")
+        if not b_ok:
+            missing.append("the lottery's 90th percentile for this window")
+        return {
+            "passes": False,
+            "measurable": False,
+            "e_t_mean_annualized": float(group_e_t_mean_annualized) if e_ok else None,
+            "lottery_p90": float(lottery_p90) if b_ok else None,
+            "reason": "unavailable: " + " and ".join(missing),
+        }
+    e, bar = float(group_e_t_mean_annualized), float(lottery_p90)
+    return {
+        "passes": bool(e > bar),
+        "measurable": True,
+        "e_t_mean_annualized": e,
+        "lottery_p90": bar,
+        "reason": None,
+    }
