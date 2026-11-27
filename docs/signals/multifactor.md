@@ -197,9 +197,11 @@ gating exposure whenever `SPY < SMA(200)`.
   **Re-run 2026-11-27 at `main` `be8d709df` (contains #1506):** `signal_replay_balanced_blend` is
   still `deployable=True`: Sharpe 0.871 (0.8707), PBO 0.000, DSR 0.9999, MaxDD 16.0% (15.96%),
   universe coverage 101/101, horizon 2007-01-04..2026-11-27 (5,007 sessions). Against the
-  2026-11-21 run: Sharpe +0.008, MaxDD +0.05 points; no verdict changed. The paper-rules replay
-  (`paper_rules_family` and its variants), which uses the same panel, was **not** re-run and is
-  still stale for this change. See `docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-27 entry).
+  2026-11-21 run: Sharpe +0.008, MaxDD +0.05 points; no verdict changed. See
+  `docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-27 entry). The paper-rules replay
+  (`paper_rules_family`), which uses the same panel, was re-run the same day: still
+  `deployable=True`, Sharpe 0.912, PBO 0.333, DSR 0.9998, MaxDD 8.6%, V3R selected
+  (`docs/signals/regime_multiplier.md`, 2026-11-27 entry).
 
 See [PR #310](https://github.com/kevinmarko/Stockpy/pull/310) and
 [`docs/VALIDATION_STRATEGY_FIX_LOG.md`](../VALIDATION_STRATEGY_FIX_LOG.md) for the

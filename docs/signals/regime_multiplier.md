@@ -406,6 +406,15 @@ the 2026-11-23 plan and S3 amendment 8, main_pipeline runs with entry cap, secto
 filter and re-entry cooldown all 0 (the S3 no-caps control), which preflight reports as matching no
 pre-registered variant (unvalidated). Log: `docs/VALIDATION_STRATEGY_FIX_LOG.md`.
 
+**Re-run after #1506 (2026-11-27).** No-cap names are now scored on their other factors (the
+replay's multifactor input changed). `python -m scripts.refresh_validations --strategies
+paper_rules_family --start 2005-01-01 --workers 1 --json` on the Mac at `be8d709df`+: **PASS**.
+`paper_rules_family` (10 trials, 15 effective) Sharpe 0.912, PBO 0.333, DSR 0.9998, MaxDD 8.6%,
+coverage 101/101, `deployable=True`, harness-selected V3R again (full-sample Sharpe 0.908; V3X
+0.770). Against the 2026-11-26 run: Sharpe +0.031, PBO −0.045, MaxDD −0.1 points. The live paper
+config still matches no pre-registered variant (caveat above). Log:
+`docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-27 paper-rules entry).
+
 **Re-run at the new HMM defaults (2026-11-23, after #1313: T = 64, transition floor 0.03).**
 `python -m scripts.refresh_validations --strategies paper_rules_family` from the main checkout.
 The calibration test still fails (`no_monotone_cell`), so V1/V2/V3/V3X ran at the shipped cell, now
