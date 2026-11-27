@@ -509,19 +509,21 @@ class TestExecuteBrokerOrders:
         monkeypatch.setattr(mo.settings, "ADVISORY_ONLY", False, raising=False)
         monkeypatch.setattr(mo.settings, "PAPER_TRADING", True, raising=False)
 
-        # Patch the gate _execute_broker_orders actually calls. Patching only the
-        # plain-clock fallback left the FMP / NYSE-holiday layers live, so the
-        # test failed on weekends/holidays when FMP answered, or wherever the
-        # `holidays` package is missing (that layer fails closed).
+        # Pass the session explicitly (market_open=True reads as the regular
+        # session) so no clock is consulted. Patching a market-hours helper is
+        # not enough: since extended-hours paper trading the function asks
+        # execution.extended_quotes.resolve_paper_session first, so the test
+        # failed whenever every paper session was closed (nights, weekends,
+        # holidays, after 17:00 ET on half days).
         with mock.patch(
-            "shared.market_hours.is_us_market_open_now", return_value=True,
-        ), mock.patch(
             "execution.fmp_paper_broker.FMPPaperBroker",
             side_effect=RuntimeError("simulated broker connectivity failure"),
         ) as broker_ctor:
             # Should return None cleanly despite the broker construction blowing up.
             result = asyncio.run(
-                mo._execute_broker_orders(pd.DataFrame(), dry_run=False, macro_dto=None)
+                mo._execute_broker_orders(
+                    pd.DataFrame(), dry_run=False, macro_dto=None, market_open=True,
+                )
             )
         assert result is None
         broker_ctor.assert_called_once()  # the failure really was reached, then contained
