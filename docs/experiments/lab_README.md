@@ -735,3 +735,22 @@ on one bar series, with a re-score tool) once that lands.
      last session (no mark that day) also places no orders until they are. None of this is a
      verdict or changes a read.
 
+- 2026-11-27, later (the lab sleeves trade, C1 PR 3; no lab data was read and no rule above is
+  changed). How phase 2's trading is done in code (`execution/lab_sleeves.py`, `LabSleeveStep`),
+  fixed now, before any arm trades:
+  1. A sleeve trades only its frozen target book for a fill day, at the first regular-hours cycle
+     on or after that day (the study files' "first regular-hours cycle"), never pre- or
+     post-market, never before 2027-01-04, and never while a safety stop holds it.
+  2. On that cycle the target quantities are frozen once: weight times the sleeve's value
+     ($5,000 plus its own profit, loss and dividends) over each name's live price. Every name is
+     brought to its target, kept names included, as the backtest does on a fill day. A name with
+     no live price is left out and its weight goes to the others, as the backtest does for a name
+     it cannot buy. Later cycles send only what is still missing, so nothing is bought twice.
+  3. Between fill days the book is left alone (buy and hold), as in the backtest. A rebalance not
+     finished on its fill day carries on, with its delay recorded, until the next target arrives.
+  4. Orders are paper orders on the separate lab ledger only, with the global kill switch and the
+     risk gate measured on the lab account. The lab's own order limit is 60 a minute (operator
+     answer 6); the main account's is unchanged.
+  5. A skipped buy (no cash) or a risk-gate refusal is recorded for the fidelity read; nothing is
+     filled in after the fact.
+

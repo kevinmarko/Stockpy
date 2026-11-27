@@ -1676,6 +1676,8 @@ class TestMainBodyStepSelection(unittest.TestCase):
                 "StrategyForwardTestStep",
                 "ModuleSleeveStep",
                 "RuleArmSleeveStep",
+                # The paper lab's sleeves, on the separate lab ledger (C1 PR 3).
+                "LabSleeveStep",
                 "StateSnapshotStep",
             ],
         )

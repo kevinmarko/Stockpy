@@ -5617,6 +5617,10 @@ _PAPER_BROKER_GROUPS = [
             ("PAPER_LAB_STARTING_CASH", "float", {"min": 0.0, "max": 10000000.0, "step": 500.0}),
             ("PAPER_LAB_ARM_CASH", "float", {"min": 0.0, "max": 100000.0, "step": 500.0}),
             ("PAPER_LAB_START_DATE", "str", {}),
+            # The lab sleeves (LabSleeveStep): on/off and the lab ledger's own
+            # order rate (settings.py: ge=1, le=600).
+            ("LAB_SLEEVES_ENABLED", "bool", {}),
+            ("PAPER_LAB_MAX_ORDER_RATE_PER_MIN", "int", {"min": 1, "max": 600, "step": 1}),
         ],
     ),
     (

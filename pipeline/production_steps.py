@@ -5735,6 +5735,68 @@ class RuleArmSleeveStep(PipelineStep):
             telemetry.error(f"Rule-arm sleeves failed: {exc}")
 
 
+class LabSleeveStep(PipelineStep):
+    """Paper-trades the paper lab's eligible arms on the SEPARATE paper-lab
+    ledger (``execution/lab_sleeves.py``; ``docs/experiments/lab_README.md``
+    phase 2), toward the target books the nightly lab-scheduler stage froze,
+    at the first regular-hours cycle of each fill day, from
+    ``PAPER_LAB_START_DATE``. Last before the snapshot: its own ledger and cash,
+    so its place only matters for time, and it never delays main_pipeline or
+    the other sleeves.
+
+    Same gates as the other sleeves (checked by the runner): nothing on a
+    synthetic, abandoned or forced-account cycle (``may_persist`` re-checked
+    before every write and order), ``LAB_SLEEVES_ENABLED``, ``ADVISORY_ONLY``,
+    going live, outside regular hours, or while the lab's safety stops hold a
+    sleeve (``execution/lab_safety_stops.py::trading_status``). Lab trades never
+    reach the main account, the feature freeze, Kelly or main_pipeline's risk
+    context. Bounded by ``PIPELINE_STEP_TIMEOUT_SECONDS``; never raises.
+    """
+    name = "lab_sleeves"
+
+    async def run(self, ctx: RunContext) -> None:
+        if not getattr(settings, "LAB_SLEEVES_ENABLED", True):
+            return
+        if not should_persist(ctx) or ctx.force_account:
+            telemetry.info("Lab sleeves skipped: synthetic, abandoned or dry-run cycle.")
+            return
+        timeout = float(getattr(settings, "PIPELINE_STEP_TIMEOUT_SECONDS", 300) or 300)
+        stop = threading.Event()
+        try:
+            import alerting
+            from execution.lab_sleeves import run_lab_sleeves
+
+            kwargs: dict = {}
+            book = _cycle_quote_book(ctx)
+            if book is not None and _accepts_kwarg(run_lab_sleeves, "quote_book"):
+                kwargs["quote_book"] = book
+            report = await asyncio.wait_for(
+                run_lab_sleeves(
+                    output_dir=Path(settings.OUTPUT_DIR),
+                    macro_dto=ctx.macro_dto,
+                    may_persist=lambda: not stop.is_set() and should_persist(ctx),
+                    deadline_s=0.8 * timeout,
+                    notify=alerting.notify,
+                    **kwargs,
+                ),
+                timeout=timeout,
+            )
+            ctx.context_extras["lab_sleeves"] = {
+                "ran": report.ran, "reason": report.reason, "deferred": report.deferred,
+                "orders": sum(1 for s in report.sleeves for o in (s.get("orders") or [])
+                              if not str(o.get("status", "")).startswith(("skipped", "deferred"))),
+            }
+        except asyncio.TimeoutError:
+            stop.set()
+            ctx.context_extras["lab_sleeves"] = {"ran": False, "reason": "timed_out"}
+            telemetry.error(f"Lab sleeves timed out after {timeout:g}s; nothing more is ordered this cycle.")
+        except asyncio.CancelledError:
+            stop.set()
+            raise
+        except Exception as exc:  # noqa: BLE001 - never crash the cycle
+            telemetry.error(f"Lab sleeves failed: {exc}")
+
+
 class StateSnapshotStep(PipelineStep):
     """Saves state snapshots for telemetry and UI, and renders Jinja reports.
 

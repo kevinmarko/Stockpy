@@ -249,7 +249,7 @@ class TestOrchestratorWriter:
         data = json.loads((tmp_path / "cycle_steps.json").read_text(encoding="utf-8"))
         assert data["outcome"] == "succeeded"
         assert data["data_is_synthetic"] is False
-        assert [s["index"] for s in data["steps"]] == list(range(11))
+        assert [s["index"] for s in data["steps"]] == list(range(12))  # LabSleeveStep (C1 PR 3) is the 12th
         started = datetime.fromisoformat(data["cycle_started_at"])
         finished = datetime.fromisoformat(data["cycle_finished_at"])
         assert started.tzinfo is not None and finished >= started

@@ -281,6 +281,29 @@ class Settings(BaseSettings):
             "itself trades whenever a lab order reaches it."
         ),
     )
+    LAB_SLEEVES_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Paper-trade the paper lab's eligible arms (LabSleeveStep, execution/lab_sleeves.py) on "
+            "the separate paper-lab ledger, from PAPER_LAB_START_DATE, toward the target books the "
+            "nightly lab_scheduler sleeve stage froze (the backtest's own rule), at the first "
+            "regular-hours cycle of each fill day. Paper lab ledger only: never the main paper "
+            "account, the feature freeze, Kelly or main_pipeline's risk context; never real money. "
+            "False = no lab order is placed (positions are held; targets, marks and the safety "
+            "stops keep running)."
+        ),
+    )
+    PAPER_LAB_MAX_ORDER_RATE_PER_MIN: int = Field(
+        default=60,
+        ge=1,
+        le=600,
+        description=(
+            "Order-rate limit (orders per rolling minute) for the lab sleeves' own PreTradeRiskGate "
+            "and pacer, on the separate paper-lab ledger only (operator, 2026-11-27). The first fill "
+            "day can need about 950 orders. The main account's MAX_ORDER_RATE_PER_MIN is not "
+            "changed by this."
+        ),
+    )
     PAPER_LAB_DATABASE_URL: Optional[str] = Field(
         default=None,
         description=(

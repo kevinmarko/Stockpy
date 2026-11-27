@@ -17,6 +17,7 @@ Paper lab only: no order is placed, no real money, no Robinhood.
 Usage::
 
     python scripts/lab_sleeves.py --status [--json]
+    python scripts/lab_sleeves.py --preview [--json]   # the orders the next fill day would send
     python scripts/lab_sleeves.py --unpause lab/l5_short_term_reversal/losers --actor kevin \\
         --reason "checked the fills: a vendor gap, not a bug"
 """
@@ -81,6 +82,33 @@ def _lines(st: Dict[str, Any]) -> list:
     return lines
 
 
+def preview(output_dir: Path, **kw: Any) -> Dict[str, Any]:
+    """``execution/lab_sleeves.py::run_lab_sleeves`` with ``preview=True``: each
+    trading sleeve's latest target (a fill day ahead included) planned at live
+    quotes against its lab positions. No plan file, no order, no push."""
+    import asyncio
+
+    from execution.lab_sleeves import run_lab_sleeves
+
+    return asyncio.run(run_lab_sleeves(output_dir=output_dir, preview=True, **kw)).to_dict()
+
+
+def _preview_lines(rep: Dict[str, Any]) -> list:
+    lines = [f"Preview for {rep.get('session_date')} (nothing written, ordered or pushed)"]
+    if rep.get("reason"):
+        lines.append(f"  {rep['reason']}")
+    for s in rep.get("sleeves") or []:
+        orders = s.get("orders") or []
+        head = f"{s['strategy_id']}: " + (s.get("skip") or f"fill {s.get('fill_day')}, NAV {s.get('nav')}, "
+                                          f"{len(orders)} orders")
+        lines.append(head)
+        for o in orders[:10]:
+            lines.append(f"    {o['side']} {o['qty']} {o['symbol']}")
+        if len(orders) > 10:
+            lines.append(f"    ... {len(orders) - 10} more")
+    return lines
+
+
 def default_output_dir() -> Path:
     from settings import settings
 
@@ -92,6 +120,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--status", action="store_true", help="print the sleeves, stops and pauses (default)")
     mode.add_argument("--unpause", metavar="SLEEVE_ID", default=None, help="un-pause one paused sleeve")
+    mode.add_argument("--preview", action="store_true",
+                      help="plan each trading sleeve's latest target at live quotes; writes, orders and "
+                           "pushes nothing")
     p.add_argument("--actor", default=None, help="--unpause: who is un-pausing")
     p.add_argument("--reason", default=None, help="--unpause: why")
     p.add_argument("--output-dir", type=Path, default=None)
@@ -104,6 +135,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         res = ss.unpause(args.unpause.strip().lower(), actor=args.actor, reason=args.reason)
         print(json.dumps(res, indent=2, default=str) if args.json else res["reason"])
         return 0 if res.get("ok") else 1
+    if args.preview:
+        rep = preview(args.output_dir or default_output_dir())
+        print(json.dumps(rep, indent=2, default=str) if args.json else "\n".join(_preview_lines(rep)))
+        return 0 if rep.get("ran") else 1
     st = status(args.output_dir or default_output_dir())
     print(json.dumps(st, indent=2, default=str) if args.json else "\n".join(_lines(st)))
     return 0

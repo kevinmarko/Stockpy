@@ -1,0 +1,437 @@
+"""Tests for execution/lab_sleeves.py and LabSleeveStep (paper lab C1 PR 3).
+
+The lab sleeves trade only the separate paper-lab ledger, toward the frozen
+target books, at the first regular-hours cycle of a fill day, from
+PAPER_LAB_START_DATE, under the safety stops. No network: the broker is a fake
+that fills at fixed quotes; the lab DB and OUTPUT_DIR are the root conftest's
+per-test ones.
+"""
+from __future__ import annotations
+
+import ast
+import asyncio
+import json
+from datetime import date, datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from execution import lab_eligibility as le
+from execution import lab_safety_stops as ss
+from execution import lab_sleeves as ls_mod
+from execution.broker_base import AccountSnapshot, OrderResult, OrderStatus, PositionSnapshot
+from settings import settings
+
+LOSERS = "lab/l5_short_term_reversal/losers"
+EW = "lab/control/equal_weight"
+FILL = date(2027, 1, 4)
+NOW = datetime(2027, 1, 4, 15, 30, tzinfo=timezone.utc)  # 10:30 ET, the first fill day
+REPO = Path(__file__).resolve().parent.parent
+
+
+class FakeLabStore:
+    ledger = "lab"
+
+    def __init__(self, broker):
+        self.broker = broker
+
+    def closed_trade_stats_by_strategy(self, ids):
+        return {sid: {"realized_pnl": v} for sid, v in self.broker.realized.items() if sid in ids}
+
+    def corporate_action_income_by_strategy(self, ids):
+        return {}
+
+
+class FakeLabBroker:
+    """Fills every order at its fixed quote; keeps positions per (sleeve, symbol)."""
+
+    def __init__(self, quotes, cash=100_000.0):
+        self.quotes = dict(quotes)
+        self.cash = cash
+        self.pos = {}       # (sid, sym) -> [qty, avg]
+        self.realized = {}
+        self.orders = []
+        self.store = FakeLabStore(self)
+        self.reject = set()
+
+    async def get_live_quote_price(self, sym):
+        return self.quotes.get(sym)
+
+    async def get_open_positions(self):
+        out = []
+        for (sid, sym), (q, avg) in self.pos.items():
+            if q > 0:
+                px = self.quotes.get(sym, avg)
+                out.append(PositionSnapshot(sym, q, avg, q * px, q * (px - avg), strategy_id=sid))
+        return out
+
+    async def get_account(self):
+        mv = sum(q * self.quotes.get(s, a) for (_sid, s), (q, a) in self.pos.items())
+        return AccountSnapshot(equity=self.cash + mv, cash=self.cash, buying_power=self.cash)
+
+    async def submit_order(self, intent):
+        self.orders.append(intent)
+        if intent.symbol in self.reject:
+            return OrderResult(intent.client_order_id, None, OrderStatus.REJECTED, error_message="stale quote")
+        px = self.quotes[intent.symbol]
+        key = (intent.strategy_id, intent.symbol)
+        q, avg = self.pos.get(key, [0.0, 0.0])
+        if intent.side.value == "buy":
+            nq = q + intent.qty
+            self.pos[key] = [nq, (q * avg + intent.qty * px) / nq]
+            self.cash -= intent.qty * px
+        else:
+            self.pos[key] = [q - intent.qty, avg]
+            self.cash += intent.qty * px
+            self.realized[intent.strategy_id] = self.realized.get(intent.strategy_id, 0.0) + intent.qty * (px - avg)
+        return OrderResult(intent.client_order_id, f"b{len(self.orders)}", OrderStatus.FILLED,
+                           filled_qty=intent.qty, filled_avg_price=px)
+
+
+class NoPacer:
+    async def wait_for_slot(self):
+        return None
+
+
+def _weekdays(d):
+    return d.weekday() < 5 and d != date(2027, 1, 1)
+
+
+@pytest.fixture()
+def lab(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "ADVISORY_ONLY", False, raising=False)
+    monkeypatch.setattr(settings, "PAPER_TRADING", True, raising=False)
+    monkeypatch.setattr(settings, "LAB_SLEEVES_ENABLED", True, raising=False)
+    monkeypatch.setattr(settings, "PAPER_LAB_START_DATE", "2027-01-04", raising=False)
+    monkeypatch.setattr(settings, "PAPER_LAB_ARM_CASH", 5000.0, raising=False)
+    monkeypatch.setattr(settings, "FORWARD_TEST_SKIP_REGIME_GATES", True, raising=False)
+    import execution.extended_quotes as eq
+
+    monkeypatch.setattr(eq, "paper_session_or_regular", lambda now, mo=None, label="": "regular")
+    out = tmp_path / "out"
+    edir = le.eligibility_dir(out)
+    edir.mkdir(parents=True)
+    (edir / "l5_short_term_reversal.json").write_text(json.dumps({
+        "group": "l5_short_term_reversal", "trades": True, "start": "2027-01-04",
+        "sleeves": {"losers": LOSERS}}))
+    (edir / le.EQUAL_WEIGHT_FILE).write_text(json.dumps({"sleeve_id": EW, "gate_passes": True}))
+    write_target(out, LOSERS, "2026-12-31", "2027-01-04", {"AAA": 0.5, "BBB": 0.5})
+    write_target(out, EW, "2026-12-31", "2027-01-04", {"AAA": 0.25, "BBB": 0.25, "CCC": 0.25, "DDD": 0.25})
+    broker = FakeLabBroker({"AAA": 100.0, "BBB": 50.0, "CCC": 20.0, "DDD": 10.0})
+    return {"out": out, "broker": broker}
+
+
+def write_target(out, sid, signal, fill, weights):
+    _, group, arm = sid.split("/")
+    p = out / "lab_sleeves" / "targets" / group / arm / f"{signal}.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"sleeve_id": sid, "signal_day": signal, "fill_day": fill, "weights": weights}))
+
+
+def run(lab, now=NOW, **kw):
+    kw.setdefault("broker", lab["broker"])
+    kw.setdefault("pacer", NoPacer())
+    kw.setdefault("is_trading_day", _weekdays)
+    return asyncio.run(ls_mod.run_lab_sleeves(output_dir=lab["out"], now=now, **kw))
+
+
+def held(broker, sid):
+    return {s: round(q, 6) for (k, s), (q, _a) in broker.pos.items() if k == sid and q > 1e-9}
+
+
+# ---------------------------------------------------------------------------
+# End to end on a fake lab broker
+# ---------------------------------------------------------------------------
+
+def test_first_fill_day_rebalances_each_sleeve_to_its_frozen_target(lab):
+    rep = run(lab)
+    assert rep.ran, rep.reason
+    assert held(lab["broker"], LOSERS) == {"AAA": 25.0, "BBB": 50.0}        # 2500 / 100, 2500 / 50
+    assert held(lab["broker"], EW) == {"AAA": 12.5, "BBB": 25.0, "CCC": 62.5, "DDD": 125.0}
+    assert {o.strategy_id for o in lab["broker"].orders} == {LOSERS, EW}
+    for o in lab["broker"].orders:
+        assert o.client_order_id and len(o.client_order_id) == 48
+        assert o.session == "regular" and o.decision_context["provenance"] == "lab_sleeve"
+    plan = json.loads(ls_mod.plan_path(lab["out"], LOSERS, FILL).read_text())
+    assert plan["nav"] == pytest.approx(5000.0) and plan["target_qty"] == {"AAA": 25.0, "BBB": 50.0}
+
+
+def test_retry_sends_only_the_remaining_difference_and_never_doubles(lab):
+    lab["broker"].reject = {"BBB"}
+    run(lab)
+    assert held(lab["broker"], LOSERS) == {"AAA": 25.0}
+    status = json.loads(ls_mod.status_path(lab["out"], LOSERS, FILL).read_text())
+    assert not status.get("done") and status["blocks"][0]["symbol"] == "BBB"
+    lab["broker"].reject = set()
+    lab["broker"].quotes["AAA"] = 120.0  # prices moved: the frozen plan's quantities stand
+    run(lab, now=datetime(2027, 1, 4, 16, 30, tzinfo=timezone.utc))
+    assert held(lab["broker"], LOSERS) == {"AAA": 25.0, "BBB": 50.0}
+    n_aaa = sum(1 for o in lab["broker"].orders if o.strategy_id == LOSERS and o.symbol == "AAA")
+    assert n_aaa == 1
+    run(lab, now=datetime(2027, 1, 4, 17, 30, tzinfo=timezone.utc))  # nothing left: marked done
+    assert json.loads(ls_mod.status_path(lab["out"], LOSERS, FILL).read_text())["done"]
+    before = len(lab["broker"].orders)
+    run(lab, now=datetime(2027, 1, 4, 18, 30, tzinfo=timezone.utc))  # done: the book drifts until the next fill
+    assert len(lab["broker"].orders) == before
+
+
+def test_next_fill_day_resizes_kept_names_and_sells_dropped_ones(lab, monkeypatch):
+    run(lab)
+    run(lab, now=datetime(2027, 1, 4, 16, 30, tzinfo=timezone.utc))
+    write_target(lab["out"], LOSERS, "2027-01-08", "2027-01-11", {"AAA": 0.8, "CCC": 0.2})
+    monkeypatch.setattr(ss, "trading_status", lambda *a, **k: ss.TradingStatus(True, "test"))
+    lab["broker"].orders.clear()
+    run(lab, now=datetime(2027, 1, 11, 15, 30, tzinfo=timezone.utc))
+    sides = [(o.symbol, o.side.value) for o in lab["broker"].orders if o.strategy_id == LOSERS]
+    assert sides[0] == ("BBB", "sell")                 # sells first
+    assert ("AAA", "buy") in sides and ("CCC", "buy") in sides
+    assert held(lab["broker"], LOSERS) == {"AAA": 40.0, "CCC": 50.0}  # NAV 5000: 4000/100, 1000/20
+
+
+def test_unfillable_name_spreads_its_weight_like_the_backtest(lab):
+    del lab["broker"].quotes["BBB"]
+    run(lab)
+    plan = json.loads(ls_mod.plan_path(lab["out"], LOSERS, FILL).read_text())
+    assert plan["unfillable"] == ["BBB"] and plan["target_qty"] == {"AAA": 50.0}
+
+
+def test_lack_of_cash_is_skipped_and_recorded(lab):
+    lab["broker"].cash = 1000.0
+    run(lab)
+    st = json.loads(ls_mod.status_path(lab["out"], LOSERS, FILL).read_text())
+    assert st["cash_skips"] and not st.get("done")
+
+
+# ---------------------------------------------------------------------------
+# Gates
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("patch, reason", [
+    ({"LAB_SLEEVES_ENABLED": False}, "LAB_SLEEVES_ENABLED is off"),
+    ({"ADVISORY_ONLY": True}, "ADVISORY_ONLY"),
+    ({"PAPER_TRADING": False}, "going live"),
+])
+def test_gates_place_nothing(lab, monkeypatch, patch, reason):
+    for k, v in patch.items():
+        monkeypatch.setattr(settings, k, v, raising=False)
+    rep = run(lab)
+    assert reason in (rep.reason or "") and lab["broker"].orders == []
+
+
+def test_nothing_before_the_start(lab):
+    rep = run(lab, now=datetime(2026, 12, 31, 15, 30, tzinfo=timezone.utc))
+    assert "before the lab's start" in rep.reason and lab["broker"].orders == []
+
+
+@pytest.mark.parametrize("session", ["pre", "post", None])
+def test_regular_hours_only(lab, monkeypatch, session):
+    import execution.extended_quotes as eq
+
+    monkeypatch.setattr(eq, "paper_session_or_regular", lambda *a, **k: session)
+    rep = run(lab)
+    assert "regular hours only" in rep.reason and lab["broker"].orders == []
+
+
+def test_abandoned_cycle_writes_and_orders_nothing(lab):
+    rep = run(lab, may_persist=lambda: False)
+    assert lab["broker"].orders == []
+    assert not ls_mod.plan_path(lab["out"], LOSERS, FILL).exists()
+    assert not (lab["out"] / "lab_sleeves" / ls_mod.STATUS_FILE).exists()
+    assert rep.sleeves
+
+
+def test_cycle_abandoned_mid_run_stops_ordering(lab):
+    calls = {"n": 0}
+
+    def flip():
+        calls["n"] += 1
+        return calls["n"] < 4
+
+    run(lab, may_persist=flip)
+    assert len(lab["broker"].orders) < 6
+
+
+def test_a_paused_sleeve_holds_and_its_control_trades(lab):
+    ss.insert_pause(LOSERS, ss.StopResult("drawdown", True, True, -0.3, -0.25), session_date="2027-01-04",
+                    evidence={})
+    run(lab)
+    assert held(lab["broker"], LOSERS) == {} and held(lab["broker"], EW)
+
+
+def test_stops_not_current_after_the_first_fill_blocks(lab):
+    run(lab)  # Jan 4: nothing to evaluate before the first fill
+    write_target(lab["out"], LOSERS, "2027-01-08", "2027-01-11", {"AAA": 1.0})
+    lab["broker"].orders.clear()
+    rep = run(lab, now=datetime(2027, 1, 11, 15, 30, tzinfo=timezone.utc))
+    row = next(r for r in rep.sleeves if r["strategy_id"] == LOSERS)
+    assert "not evaluated" in row["skip"] and lab["broker"].orders == []
+
+
+def test_after_an_unpause_it_resumes_at_the_next_rebalance(lab, monkeypatch):
+    run(lab)
+    run(lab, now=datetime(2027, 1, 4, 16, 30, tzinfo=timezone.utc))
+    ss.insert_pause(LOSERS, ss.StopResult("drawdown", True, True, -0.3, -0.25), session_date="2027-01-05",
+                    evidence={})
+    ss.unpause(LOSERS, actor="op", reason="ok", now=datetime(2027, 1, 7, 15, tzinfo=timezone.utc))
+    for d in ("2027-01-06", "2027-01-07", "2027-01-08", "2027-01-11"):
+        ss.record_evaluation(LOSERS, d, [], current=True, paused=False)
+    # A target signalled before the un-pause (Jan 6): not traded.
+    write_target(lab["out"], LOSERS, "2027-01-06", "2027-01-07", {"AAA": 1.0})
+    lab["broker"].orders.clear()
+    rep = run(lab, now=datetime(2027, 1, 7, 16, tzinfo=timezone.utc))
+    assert "resumes at its next scheduled rebalance" in next(
+        r for r in rep.sleeves if r["strategy_id"] == LOSERS)["skip"]
+    # The next one (signalled Jan 8): traded.
+    write_target(lab["out"], LOSERS, "2027-01-08", "2027-01-11", {"AAA": 1.0})
+    run(lab, now=datetime(2027, 1, 11, 15, 30, tzinfo=timezone.utc))
+    assert set(held(lab["broker"], LOSERS)) == {"AAA"}
+
+
+def test_missing_target_on_a_fill_day_pushes_once(lab):
+    for p in (lab["out"] / "lab_sleeves" / "targets").rglob("*.json"):
+        p.unlink()
+    pushes = []
+    run(lab, notify=lambda t, m, p: pushes.append((t, p)))
+    run(lab, now=datetime(2027, 1, 4, 16, 30, tzinfo=timezone.utc), notify=lambda t, m, p: pushes.append((t, p)))
+    assert pushes and len(pushes) == 2  # one per sleeve, once
+    assert all(p == "high" for _t, p in pushes)
+
+
+def test_a_malformed_target_is_never_traded(lab):
+    _, group, arm = LOSERS.split("/")
+    p = lab["out"] / "lab_sleeves" / "targets" / group / arm / "2026-12-31.json"
+    p.write_text(json.dumps({"sleeve_id": LOSERS, "signal_day": "2026-12-31", "fill_day": "2027-01-04",
+                             "weights": {"AAA": 0.9, "BBB": 0.9}}))
+    run(lab)
+    assert held(lab["broker"], LOSERS) == {}
+
+
+def test_refuses_a_broker_not_on_the_lab_ledger(lab):
+    lab["broker"].store.ledger = "main"
+    rep = run(lab)
+    assert "not on the lab ledger" in rep.reason and lab["broker"].orders == []
+
+
+def test_the_lab_order_rate_is_its_own(lab, monkeypatch):
+    seen = {}
+    import execution.risk_gate as rg
+
+    real = rg.PreTradeRiskGate
+
+    def spy(**kw):
+        seen.update(kw)
+        return real(**kw)
+
+    monkeypatch.setattr(rg, "PreTradeRiskGate", spy)
+    monkeypatch.setattr(settings, "PAPER_LAB_MAX_ORDER_RATE_PER_MIN", 60, raising=False)
+    run(lab)
+    assert seen["max_order_rate_per_min"] == 60
+    assert settings.MAX_ORDER_RATE_PER_MIN == 10  # the main account's limit is untouched
+
+
+def test_preview_writes_orders_and_pushes_nothing(lab):
+    rep = run(lab, now=datetime(2027, 1, 2, 15, tzinfo=timezone.utc), preview=True)
+    assert rep.ran and lab["broker"].orders == []
+    assert not (lab["out"] / "lab_sleeves" / "plans").exists()
+    row = next(r for r in rep.sleeves if r["strategy_id"] == LOSERS)
+    assert {(o["symbol"], o["side"]) for o in row["orders"]} == {("AAA", "buy"), ("BBB", "buy")}
+
+
+# ---------------------------------------------------------------------------
+# Settings, wiring, isolation
+# ---------------------------------------------------------------------------
+
+def test_settings_ship_on_and_at_60():
+    from settings import Settings
+
+    f = Settings.model_fields
+    assert f["LAB_SLEEVES_ENABLED"].default is True
+    assert f["PAPER_LAB_MAX_ORDER_RATE_PER_MIN"].default == 60
+    assert f["MAX_ORDER_RATE_PER_MIN"].default == 10
+    from shared.env_io import ALLOWED_KEYS
+    from settings_keysets import DANGEROUS_KEYS
+
+    assert {"LAB_SLEEVES_ENABLED", "PAPER_LAB_MAX_ORDER_RATE_PER_MIN"} <= set(ALLOWED_KEYS)
+    assert not {"LAB_SLEEVES_ENABLED", "PAPER_LAB_MAX_ORDER_RATE_PER_MIN"} & set(DANGEROUS_KEYS)
+
+
+def test_the_step_runs_after_the_rule_arm_sleeves_and_before_the_snapshot():
+    src = (REPO / "main_orchestrator.py").read_text()
+    block = src[src.index("RuleArmSleeveStep(),"):src.index("StateSnapshotStep(),")]
+    assert "LabSleeveStep()" in block
+
+
+def test_step_skips_synthetic_and_dry_run_cycles(monkeypatch):
+    from pipeline import production_steps as ps
+
+    called = []
+
+    async def fake(**kw):
+        called.append(kw)
+        return SimpleNamespace(ran=True, reason=None, deferred=0, sleeves=[])
+
+    monkeypatch.setattr(ls_mod, "run_lab_sleeves", fake)
+    ctx = SimpleNamespace(force_account=True, context_extras={}, macro_dto=None)
+    monkeypatch.setattr(ps, "should_persist", lambda c: True)
+    asyncio.run(ps.LabSleeveStep().run(ctx))
+    ctx.force_account = False
+    monkeypatch.setattr(ps, "should_persist", lambda c: False)
+    asyncio.run(ps.LabSleeveStep().run(ctx))
+    assert called == []
+    monkeypatch.setattr(ps, "should_persist", lambda c: True)
+    asyncio.run(ps.LabSleeveStep().run(ctx))
+    assert len(called) == 1 and ctx.context_extras["lab_sleeves"]["ran"] is True
+    assert called[0]["may_persist"]() is True
+
+
+def test_isolation_guard_it_only_reaches_the_lab_ledger():
+    """AST guard: the runner opens no store or broker but the lab ledger's,
+    and imports nothing that writes the main account, transactions_store,
+    Kelly, the feature-freeze count or main_pipeline's risk context."""
+    tree = ast.parse(Path(ls_mod.__file__).read_text())
+    calls = {n.func.attr if isinstance(n.func, ast.Attribute) else getattr(n.func, "id", None)
+             for n in ast.walk(tree) if isinstance(n, ast.Call)}
+    assert not calls & {"PaperAccountStore", "FMPPaperBroker"}
+    assert "open_lab_broker" in calls
+    mods = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module}
+    mods |= {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+    banned = {"transactions_store", "data.paper_account_store", "sizing.kelly", "execution.fmp_paper_broker",
+              "scripts.feature_freeze_status", "main_orchestrator", "execution.model_trade_policy"}
+    assert not mods & banned
+
+
+def test_real_lab_store_refuses_and_main_store_is_untouched(lab):
+    """With the real lab ledger: the lab store's guard means a lab id can never
+    land on the main account, and nothing here writes the main DB."""
+    from data.paper_account_store import PaperAccountStore
+    from execution import paper_lab_ledger
+
+    broker = paper_lab_ledger.open_lab_broker()
+    assert broker is not None and broker.store.ledger == "lab"
+    main = PaperAccountStore()
+    try:
+        before = (main.count_closed_trades("main_pipeline"), main.open_position_symbols(LOSERS))
+        assert main._ledger_refusal(LOSERS)  # the main store refuses every lab/ id
+    finally:
+        main.release()
+    run(lab)  # the fake broker trades; the main DB is not touched
+    main = PaperAccountStore()
+    try:
+        assert (main.count_closed_trades("main_pipeline"), main.open_position_symbols(LOSERS)) == before
+    finally:
+        main.release()
+
+
+def test_cadence_matches_the_builder():
+    from scripts import lab_sleeve_build as sb
+
+    assert ls_mod.CADENCE == {sid: spec.cadence for sid, spec in sb.ARMS.items()}
+
+
+def test_plan_targets_and_remaining_orders_pure():
+    q, unf = ls_mod.plan_targets({"A": 0.5, "B": 0.5}, {"A": 10.0}, 1000.0)
+    assert q == {"A": 100.0} and unf == ["B"]
+    orders = ls_mod.remaining_orders({"A": 10.0, "C": 1.0}, {"A": 4.0, "B": 2.0}, {"A": 1.0, "B": 1.0, "C": 1.0})
+    assert orders == [("B", "sell", 2.0), ("A", "buy", 6.0), ("C", "buy", 1.0)]
+    assert ls_mod.remaining_orders({"A": 10.0000001}, {"A": 10.0}, {"A": 1.0}) == []
