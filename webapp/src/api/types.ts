@@ -4591,6 +4591,28 @@ export interface PaperBrokerOrder {
   ext_quote: PaperExtQuote | null;
   /** Set when the fill-quote lookup failed. */
   session_error?: string | null;
+  /** The broker's stored fill context, summarized; null when none was recorded (an order filled
+   *  before contexts were stored, or a reject). Absent from older backends. */
+  fill?: PaperOrderFill | null;
+}
+
+/** `pilots/fill_impact.py::order_fill_summary` -- one paper order's fill context. */
+export interface PaperOrderFill {
+  /** Square-root market impact charged, bps; null when not measured (see impact_reason). */
+  impact_bps: number | null;
+  /** Why there is no impact number (fill at the touch, ADV unknown, impact not modelled). */
+  impact_reason: string | null;
+  /** filled qty / average daily volume (a fraction); null when ADV is unknown. */
+  adv_participation: number | null;
+  adv_shares: number | null;
+  cap_qty: number | null;
+  cap_basis: string | null;
+  /** "entry" / "exit": which per-window budget the participation cap used. */
+  cap_budget: string | null;
+  /** True when the cap filled less than was ordered; null when unknown. */
+  capped: boolean | null;
+  liquidity_tier: string | null;
+  notes: string[];
 }
 
 // Realized-PnL history for a flattened/expired/rolled paper position --
@@ -6018,14 +6040,25 @@ export interface EntryDecisionsResponse {
 // Every *_pct, win_rate and progress is a FRACTION (0.009 = 0.9%): format with fmtPct.
 // A value the backend could not measure is null with a reason (CONSTRAINT #4).
 
-export type ExperimentFamily =
+/** The families the backend names today; `other` is any paper strategy no family claims. */
+export type KnownExperimentFamily =
   | "main_pipeline"
   | "module_sleeve"
   | "forward_test"
   | "rule_arm"
   | "shadow_arm"
-  | "lab";
-export type ExperimentLedger = "main" | "lab" | "shadow";
+  | "lab"
+  | "other";
+/** Open on purpose: a family the backend adds later still typechecks and renders (under its
+ *  `families` label, or its id), so the UI never needs a new list entry. */
+export type ExperimentFamily = KnownExperimentFamily | (string & {});
+export type ExperimentLedger = "main" | "lab" | "shadow" | (string & {});
+/** `pilots/experiments.py::FAMILY_META` in display order, plus any family a row carries. */
+export interface ExperimentFamilyMeta {
+  id: ExperimentFamily;
+  label: string;
+  short: string;
+}
 export type ExperimentStatus =
   | "collecting"
   | "ready"
@@ -6104,7 +6137,10 @@ export interface ExperimentsSnapshot {
     main: ExperimentLedgerStatus;
     lab: ExperimentLedgerStatus;
     shadow: ExperimentLedgerStatus;
-  };
+  } & Record<string, ExperimentLedgerStatus>;
+  /** Display order and names of the families (absent from older backends: the UI falls back
+   *  to its built-in order). Every row's family is in it. */
+  families?: ExperimentFamilyMeta[];
   rows: ExperimentRow[];
   sources: Record<string, ExperimentSourceStatus>;
 }

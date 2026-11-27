@@ -2,6 +2,7 @@ import type { CSSProperties, ReactNode } from "react";
 import { api } from "../../api/client";
 import type { PaperBrokerAccount, PaperBrokerClosedTrade, PaperBrokerOrder, PaperBrokerPosition } from "../../api/types";
 import { fmtUsd } from "../../format";
+import { fillImpactText } from "./FillDetail";
 import { useApi } from "../../hooks/useApi";
 import { theme } from "../../theme";
 
@@ -52,10 +53,10 @@ export function LabLedgerPanel() {
           <Table
             testId="paper-lab-orders"
             empty="No lab orders yet."
-            head={["Time", "Sleeve", "Symbol", "Side", "Qty", "Fill", "Status"]}
+            head={["Time", "Sleeve", "Symbol", "Side", "Qty", "Fill", "Status", "Impact"]}
             rows={rows.map((o) => [
               fmtTs(o.created_at), o.strategy_id ?? "—", o.symbol, o.side, fmtQty(o.qty),
-              fmtUsd(o.filled_avg_price), o.status,
+              fmtUsd(o.filled_avg_price), o.status, fillImpactText(o.fill),
             ])}
           />
         )}

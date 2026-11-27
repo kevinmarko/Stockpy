@@ -482,7 +482,7 @@ describe("PaperBroker", () => {
     const tag = await screen.findByTestId("paper-order-session-err_1");
     expect(within(tag).getByTestId("session-tag").getAttribute("title") ?? "").not.toContain("snapshot db locked");
     expect(within(tag).getByTestId("session-tag")).toHaveTextContent(/after/i);
-    fireEvent.click(screen.getByRole("button", { name: /Show extended-hours quote for order err_1/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Show quote and fill details for order err_1/ }));
     const detail = await screen.findByTestId("paper-order-quote-err_1");
     expect(detail).toHaveTextContent("snapshot db locked");
     expect(detail).not.toHaveTextContent("No extended-hours quote recorded");
@@ -511,12 +511,63 @@ describe("PaperBroker", () => {
     const unk = screen.getByTestId("paper-order-session-unk_1");
     expect(unk).toHaveTextContent("unknown");
     expect(unk).not.toHaveTextContent("Regular");
-    fireEvent.click(screen.getByRole("button", { name: /Show extended-hours quote for order post_1/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Show quote and fill details for order post_1/ }));
     const detail = within(await screen.findByTestId("paper-order-quote-post_1"));
     expect(detail.getByTestId("ext-quote-ask-size")).toHaveTextContent("—");
     expect(detail.getByTestId("ext-quote-quote-time")).toHaveTextContent("—");
-    fireEvent.click(screen.getByRole("button", { name: /Show extended-hours quote for order unk_1/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Show quote and fill details for order unk_1/ }));
     expect(await screen.findByText(/No extended-hours quote recorded/)).toBeInTheDocument();
+  });
+
+  it("a tiny share of ADV reads <0.01%, never 0.00%", async () => {
+    const { fmtAdvShare } = await import("../components/paper/FillDetail");
+    expect(fmtAdvShare(0.00000027)).toBe("<0.01%");
+    expect(fmtAdvShare(0.05)).toBe("5.00%");
+    expect(fmtAdvShare(0)).toBe("0.00%");
+    expect(fmtAdvShare(null)).toBe("—");
+  });
+
+  it("orders show the stored fill impact: measured bps with % of ADV, else a dash with the reason, never 0", async () => {
+    vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({ equity: 100000, cash: 100000, buying_power: 100000 });
+    const base = {
+      side: "BUY", qty: 10, price: 100, status: "filled", filled_qty: 10, filled_avg_price: 100,
+      strategy_id: "main_pipeline", pilot_id: null, experiment_arm: null, created_at: "2026-11-24T15:00:00Z",
+      session: "regular", session_source: "order_time", ext_quote: null,
+    } as const;
+    const rows: PaperBrokerOrder[] = [
+      { ...base, order_id: "imp_1", symbol: "THIN",
+        fill: { impact_bps: 89.44, impact_reason: null, adv_participation: 0.05, adv_shares: 100000, cap_qty: 5000,
+                cap_basis: "adv_participation", cap_budget: "exit", capped: true, liquidity_tier: "small_cap",
+                notes: ["touch size unknown"] } },
+      { ...base, order_id: "touch_1", symbol: "AAPL",
+        fill: { impact_bps: null, impact_reason: "not charged: fill at the displayed touch (spread_paid)",
+                adv_participation: null, adv_shares: null, cap_qty: null, cap_basis: null, cap_budget: null,
+                capped: null, liquidity_tier: null, notes: [] } },
+      { ...base, order_id: "old_1", symbol: "MSFT", fill: null },
+    ];
+    vi.mocked(api.getPaperBrokerOrders).mockResolvedValue(rows);
+    render(
+      <MemoryRouter initialEntries={["/paper-broker?view=orders"]}>
+        <PaperBroker />
+      </MemoryRouter>
+    );
+    const measured = await screen.findByTestId("paper-order-impact-imp_1");
+    expect(measured).toHaveTextContent("89.4 bps");
+    expect(measured).toHaveTextContent("5.00% ADV");
+    const touch = screen.getByTestId("paper-order-impact-touch_1");
+    expect(touch).toHaveTextContent("—");
+    expect(touch).not.toHaveTextContent(/\b0(\.0)? bps/);
+    expect(touch.getAttribute("title")).toContain("displayed touch");
+    expect(screen.getByTestId("paper-order-impact-old_1").getAttribute("title")).toContain("No fill context recorded");
+
+    fireEvent.click(screen.getByRole("button", { name: /Show quote and fill details for order imp_1/ }));
+    const detail = within(await screen.findByTestId("paper-order-quote-imp_1"));
+    expect(detail.getByTestId("fill-detail")).toHaveTextContent("89.44 bps");
+    expect(detail.getByTestId("fill-detail")).toHaveTextContent("Share of ADV5.00%");
+    expect(detail.getByTestId("fill-detail")).toHaveTextContent("cut this order short");
+    expect(detail.getByTestId("fill-detail-notes")).toHaveTextContent("touch size unknown");
+    fireEvent.click(screen.getByRole("button", { name: /Show quote and fill details for order old_1/ }));
+    expect(within(await screen.findByTestId("paper-order-quote-old_1")).getByTestId("fill-detail-empty")).toBeInTheDocument();
   });
 
   it("shows the paper session indicator, handling an unknown clock", async () => {

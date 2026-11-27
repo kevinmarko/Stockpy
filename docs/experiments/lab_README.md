@@ -502,3 +502,15 @@ on one bar series, with a re-score tool) once that lands.
      read is never re-run. So L9 must be frozen after every group read it
      benchmarks, or that group's guard B stays unavailable. Not decided
      here; for the operator to sequence.
+- 2026-11-27 (lab registry; mechanics only, no rule changes):
+  `execution/lab_registry.py` now mirrors this file and each study file
+  (L1 to L9): groups, arms and their sleeve ids, each study's control, the
+  paper condition and any operator-OK reason in the study's own words, the
+  planned start, fidelity and edge read dates, and the planned n. It copies
+  and decides nothing; where two files word a rule differently, each study
+  keeps its own text. The Experiments screen lists every possible paper arm
+  from it (the 15 in the cash table above; L9 has none) before the arm trades.
+  `tests/test_lab_registry.py` fails when the registry and these files drift
+  apart, including a new `l<N>_*.md` study with no registry entry. A
+  pre-registered value still changes only by a dated note here or in the
+  study file, then in the registry.

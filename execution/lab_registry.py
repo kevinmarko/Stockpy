@@ -1,0 +1,252 @@
+"""Machine-readable registry of the paper-lab studies (stdlib only).
+
+The lab's studies are pre-registered in ``docs/experiments/lab_README.md`` and
+one file per study (``docs/experiments/l<N>_*.md``). This module COPIES the
+facts those files state, so code (the Experiments screen,
+``pilots/experiments.py``) can list every lab group and arm before it trades.
+It decides nothing: every date, condition and planned sample here is the doc's
+own wording, and where two docs word a rule differently (for example "if both
+arms pass the gate" vs "only if the treatment arm passes the gate") each study
+keeps its own text.
+
+The docs are the source of truth. ``tests/test_lab_registry.py`` fails when
+this file and the docs drift apart: a sleeve id, read date, condition or
+planned sample that a doc does not state, a ``lab/<group>/<arm>`` id a doc
+states that is not registered, or a ``docs/experiments/l<N>_*.md`` study with no
+entry here. To add a lab study: write its doc, then add its ``LabStudy`` below.
+
+Like ``execution/lab_sleeve_ids.py`` this is a leaf with no project imports.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from datetime import date
+from typing import List, Optional, Tuple
+
+LAB_PREFIX = "lab/"
+LAB_README = "docs/experiments/lab_README.md"
+
+#: lab_README.md, shared schedule (the dated note that added L5-L9): when a
+#: group's backtest read is late, its start and both reads move together.
+DATES_MOVE_RULE = (
+    "A group whose backtest read is not written into its file by then starts on the first "
+    "trading day of the month after its read, and its fidelity and edge reads move by the same amount."
+)
+
+STATUS_REGISTERED = "registered"
+STATUS_PROPOSED = "proposed"
+STATUS_BACKTEST_ONLY = "backtest_only"
+
+ROLE_TREATMENT = "treatment"
+ROLE_CONTROL = "control"
+
+EQUAL_WEIGHT_SLEEVE_ID = "lab/control/equal_weight"
+RANDOM_CONTROL_SLEEVE_ID = "lab/control/random"
+CONTROL_GROUP = "control"
+
+
+@dataclass(frozen=True)
+class LabArm:
+    arm: str
+    role: str  # ROLE_TREATMENT | ROLE_CONTROL
+
+
+@dataclass(frozen=True)
+class LabStudy:
+    """One pre-registered lab study, as its doc states it."""
+
+    study_id: str                      # "L1"
+    group: str                         # sleeve group slug: lab/<group>/<arm>
+    title: str                         # the doc's H1 after "L<N>: "
+    doc_path: str
+    status: str                        # registered | proposed | backtest_only
+    registered_on: str                 # the doc's status date
+    arms: Tuple[LabArm, ...]           # () for a backtest-only study
+    #: The sleeve d_t is read against: the study's own control arm or a shared control.
+    primary_control: Optional[str]
+    #: The doc's own words for when paper trading starts (None when it gives none).
+    paper_condition: Optional[str]
+    #: The doc's reason paper needs the operator's OK first, verbatim (None when it does not).
+    needs_operator_ok: Optional[str]
+    planned_start: Optional[str]       # ISO date
+    fidelity_read: Optional[str]       # ISO date (planned; moves per DATES_MOVE_RULE)
+    edge_read: Optional[str]           # ISO date
+    planned_n: Optional[str]           # the doc's "Planned n" text, verbatim
+
+    def sleeve_ids(self) -> Tuple[str, ...]:
+        return tuple(f"{LAB_PREFIX}{self.group}/{a.arm}" for a in self.arms)
+
+
+@dataclass(frozen=True)
+class SharedControl:
+    sleeve_id: str
+    description: str
+    #: Studies whose primary d_t reads against it.
+    primary_for: Tuple[str, ...]
+    #: Studies that also report against it (secondary / sanity floor / baseline).
+    secondary_for: Tuple[str, ...]
+
+
+_PAPER_START = "2027-01-04"
+_FIDELITY = "2027-04-01"
+_EDGE = "2028-01-03"
+
+LAB_STUDIES: Tuple[LabStudy, ...] = (
+    LabStudy(
+        "L1", "l1_momentum", "risk-managed momentum", "docs/experiments/l1_momentum.md",
+        STATUS_REGISTERED, "2026-11-25",
+        (LabArm("raw", ROLE_CONTROL), LabArm("managed", ROLE_TREATMENT)),
+        "lab/l1_momentum/raw", "if both arms pass the gate", None,
+        _PAPER_START, _FIDELITY, _EDGE,
+        "the full 2005 to 2026 backtest, and 12 months of paper days",
+    ),
+    LabStudy(
+        "L2", "l2_ml_ranker", "a gradient-boosted ranker on a stacked monthly panel",
+        "docs/experiments/l2_ml_ranker.md", STATUS_REGISTERED, "2026-11-25",
+        (LabArm("blend", ROLE_CONTROL), LabArm("gbm", ROLE_TREATMENT)),
+        "lab/l2_ml_ranker/blend", "Planned start 2027-02-01",
+        "The model is a new ML model entry (`lgbm_ranker_panel`), so phase 4 builds it only after the "
+        "operator's OK.",
+        "2027-02-01", "2027-05-03", "2028-02-01",
+        "120 walk-forward months, and 12 months of paper days",
+    ),
+    LabStudy(
+        "L3", "l3_quality", "a sector-neutral quality tilt", "docs/experiments/l3_quality.md",
+        STATUS_REGISTERED, "2026-11-25",
+        (LabArm("multifactor", ROLE_CONTROL), LabArm("quality", ROLE_TREATMENT)),
+        "lab/l3_quality/multifactor", "if both arms pass the gate", None,
+        _PAPER_START, _FIDELITY, _EDGE,
+        "the 2010 to 2026 backtest, and 12 months of paper days",
+    ),
+    LabStudy(
+        "L4", "l4_etf_trend", "trend following across asset-class ETFs", "docs/experiments/l4_etf_trend.md",
+        STATUS_PROPOSED, "2026-11-25",
+        (LabArm("sixty_forty", ROLE_CONTROL), LabArm("trend", ROLE_TREATMENT)),
+        "lab/l4_etf_trend/sixty_forty", None,
+        "This is a new strategy and Pilot, so per CLAUDE.md it needs the operator's OK before any code "
+        "is built.",
+        _PAPER_START, _FIDELITY, _EDGE,
+        "the backtest from the first full month, and 12 months of paper days",
+    ),
+    LabStudy(
+        "L5", "l5_short_term_reversal", "short-term reversal", "docs/experiments/l5_short_term_reversal.md",
+        STATUS_REGISTERED, "2026-11-25",
+        (LabArm("losers", ROLE_TREATMENT),),
+        EQUAL_WEIGHT_SLEEVE_ID, "only if the treatment arm passes the gate", None,
+        _PAPER_START, _FIDELITY, _EDGE,
+        "the full 2005 to 2026 backtest, and 12 months of paper days",
+    ),
+    LabStudy(
+        "L6", "l6_low_volatility", "low volatility", "docs/experiments/l6_low_volatility.md",
+        STATUS_REGISTERED, "2026-11-25",
+        (LabArm("low_vol", ROLE_TREATMENT),),
+        EQUAL_WEIGHT_SLEEVE_ID, "only if the treatment arm passes the gate", None,
+        _PAPER_START, _FIDELITY, _EDGE,
+        "the backtest from the first fill after warm-up, and 12 months of paper days",
+    ),
+    LabStudy(
+        "L7", "l7_earnings_drift", "post-earnings-announcement drift", "docs/experiments/l7_earnings_drift.md",
+        STATUS_REGISTERED, "2026-11-25",
+        (LabArm("all_reporters", ROLE_CONTROL), LabArm("top_surprise", ROLE_TREATMENT)),
+        "lab/l7_earnings_drift/all_reporters", "only if both arms pass the gate", None,
+        _PAPER_START, _FIDELITY, _EDGE,
+        "every usable event in the coverage-set window, and 12 months of paper days",
+    ),
+    LabStudy(
+        "L8", "l8_value", "sector-neutral value (earnings yield)", "docs/experiments/l8_value.md",
+        STATUS_REGISTERED, "2026-11-25",
+        (LabArm("cheap", ROLE_TREATMENT),),
+        EQUAL_WEIGHT_SLEEVE_ID, "only if the treatment arm passes the gate", None,
+        _PAPER_START, _FIDELITY, _EDGE,
+        "the 2010 to 2026 backtest, and 12 months of paper days",
+    ),
+    LabStudy(
+        "L9", "l9_random_lottery", "the random-strategy lottery (luck benchmark)",
+        "docs/experiments/l9_random_lottery.md", STATUS_BACKTEST_ONLY, "2026-11-25",
+        (), None, None, None, None, None, None, None,
+    ),
+)
+
+SHARED_CONTROLS: Tuple[SharedControl, ...] = (
+    SharedControl(
+        EQUAL_WEIGHT_SLEEVE_ID,
+        "every universe member, equal weight, monthly",
+        primary_for=("L5", "L6", "L8"),
+        secondary_for=("L7", "L9"),
+    ),
+    SharedControl(
+        RANDOM_CONTROL_SLEEVE_ID,
+        "100 random names, monthly: a sanity floor for every stock group, never a primary comparison",
+        primary_for=(),
+        secondary_for=("L1", "L2", "L3", "L5", "L6", "L7", "L8"),
+    ),
+)
+
+
+@dataclass(frozen=True)
+class PlannedSleeve:
+    """One possible paper arm: a study arm, or a shared control."""
+
+    sleeve_id: str
+    group: str
+    arm: str
+    role: str
+    study_id: Optional[str]            # None for a shared control
+    primary_control: Optional[str]     # None when this row is a control
+    status: str
+    paper_condition: Optional[str]
+    needs_operator_ok: Optional[str]
+    planned_start: Optional[str]
+    fidelity_read: Optional[str]
+    edge_read: Optional[str]
+    doc_path: str
+    used_by: Tuple[str, ...] = ()      # shared controls: the studies that read against it
+
+
+def planned_sleeves() -> List[PlannedSleeve]:
+    """Every arm that could get paper cash (lab_README's cash table): each study
+    arm (a backtest-only study has none) and each shared control."""
+    out: List[PlannedSleeve] = []
+    for st in LAB_STUDIES:
+        for a in st.arms:
+            sid = f"{LAB_PREFIX}{st.group}/{a.arm}"
+            out.append(PlannedSleeve(
+                sleeve_id=sid, group=st.group, arm=a.arm, role=a.role, study_id=st.study_id,
+                primary_control=None if sid == st.primary_control else st.primary_control,
+                status=st.status, paper_condition=st.paper_condition,
+                needs_operator_ok=st.needs_operator_ok, planned_start=st.planned_start,
+                fidelity_read=st.fidelity_read, edge_read=st.edge_read, doc_path=st.doc_path,
+            ))
+    for c in SHARED_CONTROLS:
+        out.append(PlannedSleeve(
+            sleeve_id=c.sleeve_id, group=CONTROL_GROUP, arm=c.sleeve_id.rsplit("/", 1)[-1],
+            role=ROLE_CONTROL, study_id=None, primary_control=None, status=STATUS_REGISTERED,
+            paper_condition=None, needs_operator_ok=None, planned_start=_PAPER_START,
+            fidelity_read=None, edge_read=None, doc_path=LAB_README,
+            used_by=tuple(sorted(set(c.primary_for) | set(c.secondary_for))),
+        ))
+    return out
+
+
+def planned_sleeve_dicts() -> List[dict]:
+    """:func:`planned_sleeves` as plain dicts (for read helpers that keep to the
+    pilots dependency-light allowlist)."""
+    return [asdict(p) for p in planned_sleeves()]
+
+
+def study_for_sleeve(sleeve_id: str) -> Optional[LabStudy]:
+    """The study whose arm ``sleeve_id`` is, or None (a shared control or unknown id)."""
+    sid = (sleeve_id or "").strip().lower()
+    for st in LAB_STUDIES:
+        if sid in st.sleeve_ids():
+            return st
+    return None
+
+
+def next_read(planned: PlannedSleeve, today: date) -> Optional[Tuple[str, str]]:
+    """``(iso_date, "fidelity read" | "edge read")`` for the first planned read on
+    or after ``today``, or None (no read planned, or both passed)."""
+    for kind, d in (("fidelity read", planned.fidelity_read), ("edge read", planned.edge_read)):
+        if d and date.fromisoformat(d) >= today:
+            return d, kind
+    return None

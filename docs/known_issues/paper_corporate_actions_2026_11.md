@@ -336,6 +336,17 @@ coordinating session; plan `.claude/paper_split_fee_refund_oversell_exclusion_im
      the operator. Effect note `ledger_holds_shares_after_holding_ended=N`; logged at ERROR.
      Residual risk: when the operator closes that position, its close is not marked
      automatically, so resolve the split before trading it.
+   **Batch review #8 (2026-11-27): dividends after an oversold missed reverse split**
+   (`tests/test_paper_split_dividend_real_qty.py`). `_rebase_dividends_for_split` re-derived the
+   holding at each later dividend by walking back through the booked order rows, and those still
+   carry the phantom shares the ledger sold. With 100 sh bought, a 1-for-10 split missed and a
+   $0.25 dividend ex after the split, it entitled 50 or 100 sh ($12.50 / $25.00) instead of the
+   real 10 ($2.50). Now `_replay_split` keeps the real quantity path (`qty_path`). When the replay
+   saw an oversell, the rebase reads the held qty from that path, and a paid dividend is clawed
+   back to the real shares (`cash_adjusted`). Where the path cannot know the qty (fills booked
+   after the real holding ended), an accrued dividend is set to `skipped`
+   (`dividend_qty_unknown_after_split_<ex>_oversell`, logged at ERROR) and nothing is paid on a
+   guess. Without an oversell the order walk-back is unchanged.
 
 **Live state.** No unmatched close can be seen from this session (no access to the operator's
 database). The 2026-11-26 check above found 0 applied split rows on the live ledger, and

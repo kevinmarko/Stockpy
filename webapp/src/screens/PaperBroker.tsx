@@ -17,6 +17,7 @@ import { PositionWorkbench } from "../components/paper/PositionWorkbench";
 import { fmtUsd } from "../format";
 import { closeReasonLabel } from "../lib/closeReasons";
 import { ExtQuoteDetail } from "../components/paper/ExtQuoteDetail";
+import { FillDetail, fillImpactText, fillImpactTitle, fmtAdvShare } from "../components/paper/FillDetail";
 import { PaperSessionIndicator } from "../components/paper/PaperSessionIndicator";
 import { SessionTag } from "../components/paper/SessionTag";
 import { LabLedgerPanel } from "../components/paper/LabLedgerPanel";
@@ -60,7 +61,7 @@ function fmtRowTs(iso: string | null | undefined): string {
   return Number.isNaN(d.getTime()) ? "—" : ROW_TS_FORMAT.format(d);
 }
 
-const ORDER_COLS = 9;
+const ORDER_COLS = 10;
 const CLOSED_COLS = 12;
 
 // Memoized rows: with stable props (row object from the API, a boolean, a useCallback toggle),
@@ -80,11 +81,11 @@ const OrderRow = memo(function OrderRow({ o, open, onToggle }: { o: PaperBrokerO
           <button
             type="button"
             aria-expanded={open}
-            aria-label={`${open ? "Hide" : "Show"} extended-hours quote for order ${o.order_id}`}
+            aria-label={`${open ? "Hide" : "Show"} quote and fill details for order ${o.order_id}`}
             onClick={() => onToggle(o.order_id)}
             style={{ marginLeft: 6, background: "none", border: "none", color: theme.accent, cursor: "pointer", fontSize: 12 }}
           >
-            {open ? "Hide quote" : "Quote"}
+            {open ? "Hide details" : "Details"}
           </button>
         </td>
         <td style={{ padding: "12px 16px", color: o.side === "BUY" ? theme.growth : theme.decline }}>{o.side}</td>
@@ -103,11 +104,19 @@ const OrderRow = memo(function OrderRow({ o, open, onToggle }: { o: PaperBrokerO
           {o.status === "partially_filled" ? `${o.filled_qty} of ${o.qty}` : o.filled_qty}
           {o.filled_avg_price != null ? ` @ $${o.filled_avg_price.toFixed(2)}` : ""}
         </td>
+        {/* Market impact from the stored fill context: measured bps, else "—" with the reason. */}
+        <td style={{ padding: "12px 16px", textAlign: "right", whiteSpace: "nowrap" }} title={fillImpactTitle(o.fill)} data-testid={`paper-order-impact-${o.order_id}`}>
+          {fillImpactText(o.fill)}
+          {o.fill?.adv_participation != null && (
+            <div style={{ color: theme.textSecondary, fontSize: 12 }}>{`${fmtAdvShare(o.fill.adv_participation)} ADV`}</div>
+          )}
+        </td>
       </tr>
       {open && (
         <tr style={{ borderBottom: `1px solid ${theme.border}` }} data-testid={`paper-order-quote-${o.order_id}`}>
           <td colSpan={ORDER_COLS} style={{ padding: "4px 16px 12px" }}>
             <ExtQuoteDetail quote={o.ext_quote} side={o.side} extended={orderExt} /* SELL-only pointer: an order row cannot tell whether a BUY covers a short */ session={o.session} error={o.session_error} />
+            <FillDetail fill={o.fill} />
           </td>
         </tr>
       )}
@@ -230,6 +239,7 @@ function OrdersSection({ dataVersion, active }: { dataVersion: number; active: b
                     <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600, textAlign: "right" }}>Price</th>
                     <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600 }}>Status</th>
                     <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600, textAlign: "right" }}>Filled</th>
+                    <th style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 12, fontWeight: 600, textAlign: "right" }} title="Square-root market impact the paper broker charged, from each order's stored fill context">Impact</th>
                   </tr>
                 </thead>
                 <tbody>
