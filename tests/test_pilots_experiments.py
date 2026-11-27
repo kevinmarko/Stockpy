@@ -440,7 +440,7 @@ def test_every_registered_lab_arm_is_listed_before_the_lab_starts():
     assert raw["control"]["sleeve_id"] is None and raw["control"]["reason"].startswith("this row is the control")
     losers = lab["lab/l5_short_term_reversal/losers"]
     assert losers["control"]["sleeve_id"] == "lab/control/equal_weight"
-    assert "only if the treatment arm passes the gate" in losers["status_reason"]
+    assert "only if the treatment arm and lab/control/equal_weight both pass the gate" in losers["status_reason"]
     eq = lab["lab/control/equal_weight"]
     assert eq["group"] == "control" and "L5" in eq["control"]["reason"] and eq["eta_date"] is None
     assert lab["lab/l2_ml_ranker/gbm"]["eta_date"] == "2027-05-03"

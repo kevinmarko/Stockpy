@@ -228,3 +228,9 @@ signal close.
       same data, so it is not a re-run "with different data".
   `--coverage-only` prints each strategy's membership counts and name
   turnover and computes no return. Run it before the read.
+- 2026-11-27, later (operator decision recorded in
+  [lab_README.md](lab_README.md), item 3; nothing above is edited by this
+  note). The lab ledger is $100,000, not $50,000, with $5,000 per arm; the
+  15 possible paper arms commit $75,000. "No L9 strategy paper trades by
+  default" is unchanged: putting any on paper still needs its own dated
+  note, and they are chosen by number (R01, R02, ...), never by result.

@@ -239,3 +239,11 @@ Rules fixed now, from those findings:
      is listed as undetermined and not flagged. A flagged name loses its
      events before its latest flagged split; the count is in the drop table
      (`split_unadjusted`). Every split checked is printed with its ratio.
+- 2026-11-27, later (operator decision recorded in
+  [lab_README.md](lab_README.md), item 2; nothing above is edited by this
+  note). The multiple-testing guard the decision rule above calls
+  "proposed" was signed off on 2026-11-25, before any backtest read, so its
+  condition is met. The backtest p-value must also pass (A) Holm with m
+  fixed at 8, and top_surprise must pass (B) beat the L9 lottery's 90th
+  percentile. The gate wording ("only if both arms pass the gate") already
+  matches rule 4 and is unchanged.

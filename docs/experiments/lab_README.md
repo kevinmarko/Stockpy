@@ -484,3 +484,68 @@ on one bar series, with a re-score tool) once that lands.
   apart, including a new `l<N>_*.md` study with no registry entry. A
   pre-registered value still changes only by a dated note here or in the
   study file, then in the registry.
+- 2026-11-27, later (operator decisions; six places where these files
+  disagreed, settled; nothing above is edited by this note). The phase 1
+  backtest window is 2026-12-07 to 2026-12-23, so no lab backtest read is
+  expected to exist yet; the session that wrote this could not see
+  `OUTPUT_DIR/lab_studies/` on the operator's machine. If a frozen read does
+  exist for a group that item 1 makes stricter, that group keeps its file's
+  wording, as the guard's timing rule above requires.
+
+  **1. The gate for paper trading (rule 4).** A group paper trades only if
+  each of its treatment arms **and its primary control** pass the gate.
+  Rule 4 already says so ("If a control fails ... the group does not paper
+  trade"), and a group's paper d_t cannot be measured without its control on
+  paper.
+  - L1, L2, L3, L4 and L7 are read against an arm of their own, so this is
+    their files' "both arms pass the gate".
+  - L5, L6 and L8 are read against `lab/control/equal_weight`, so their
+    files' "only if the treatment arm passes the gate" is read as **"only
+    if the treatment arm and lab/control/equal_weight both pass the
+    gate"**.
+    Under the old wording a passing treatment could trade with no control on
+    paper, and its edge read could not be run. The equal-weight arm is one
+    sleeve shared by the three groups: its one gate result decides for all
+    three. A note appended to each of their files says the same.
+  - `lab/control/random` is a sanity floor (rule 5), never a primary
+    control. It gets paper cash only if it passes the gate itself, and its
+    failing stops no group.
+
+  **2. The multiple-testing guard binds L5 to L8.** Their files still call
+  it "proposed" and make it conditional on a sign-off before their backtest
+  read. The sign-off came first (the second 2026-11-25 note above), so the
+  condition is met: (A) Holm with m fixed at 8 and (B) beating the L9
+  lottery's 90th percentile are both required for them, as for L1 to L4. A
+  note appended to each of L5, L6, L7 and L8 says so.
+
+  **3. Cash.** Rule 2's "$50,000 ... recommended" and the $50,000 figures in
+  the 2026-11-25 notes are superseded: the lab ledger is $100,000 and each
+  arm gets $5,000 (the 2026-11-26 final cash note). The 15 possible paper
+  arms commit $75,000. L9 still puts no strategy on paper by default. The
+  reason its file gives ("the $50,000 ledger is already short") no longer
+  holds, but the rule stands: putting any L9 strategy on paper needs its own
+  dated note, and they are picked by number, never by result (a note
+  appended to L9 says so).
+
+  **4. Universe (rule 1).** The lab universe is the stock universe for every
+  stock group: L1, L2, L3, L5 to L9 and both shared controls, as each file
+  says. Rule 1's "for L1, L2 and L3" was written before L5 to L9 existed. L4
+  trades its own ten ETFs.
+
+  **5. "control" in the backtest runner's output.** In a
+  `scripts/lab_backtest.py` read, the `books` and `gate` key `control` and
+  the exploratory `*_vs_control` comparisons mean `lab/control/random`.
+  `labels.control` (and `control_sleeve_id` where present) names the study's
+  primary control, the arm d_t is read against; `primary_read` is d_t. Inside
+  any comparison, `sharpe_control` and `max_drawdown_control` describe that
+  comparison's second arm. The keys stay as they are, so every frozen read
+  keeps one format; the runner's docstring now says this. In
+  `execution/lab_registry.py` the study's control is `primary_control`.
+
+  **6. Order of these notes.** The dated notes above are not in date order
+  (the three 2026-11-27 phase 1 notes sit among the 2026-11-25 ones).
+  Nothing is moved, because these files change only by appending: read each
+  note by the date that opens it. New notes go at the end of this list.
+
+  `execution/lab_registry.py` carries item 1's wording for L5, L6 and L8, so
+  the Experiments screen shows the condition that applies.
