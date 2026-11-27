@@ -1,0 +1,146 @@
+"""execution/lab_registry.py copies the paper-lab docs; these guards keep it so.
+
+Plan: .claude/paper_lab_registry_implementation_plan.md. The docs
+(docs/experiments/lab_README.md and l<N>_*.md) are the pre-registration; the
+registry may only mirror them. Doc text is compared with whitespace collapsed
+(the docs wrap lines mid-sentence) and markdown emphasis removed.
+"""
+from __future__ import annotations
+
+import re
+from datetime import date
+from pathlib import Path
+
+import pytest
+
+from execution import lab_registry as lr
+from execution.lab_sleeve_ids import lab_sleeve_id
+
+REPO = Path(__file__).resolve().parent.parent
+EXP = REPO / "docs" / "experiments"
+_ID_RE = re.compile(r"lab/[a-z][a-z0-9_]*/[a-z][a-z0-9_]*")
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"\s+", " ", text.replace("**", "")).strip()
+
+
+def _doc(path: str) -> str:
+    return (REPO / path).read_text(encoding="utf-8")
+
+
+def _study_docs():
+    return sorted(EXP.glob("l[0-9]*_*.md"))
+
+
+def test_every_lab_study_doc_has_a_registry_entry():
+    """Adding docs/experiments/l<N>_*.md without registering it fails here: add a
+    LabStudy to execution/lab_registry.py::LAB_STUDIES (Experiments then lists it)."""
+    registered = {Path(s.doc_path).name for s in lr.LAB_STUDIES}
+    docs = {p.name for p in _study_docs()}
+    assert docs, "no lab study docs found"
+    missing = sorted(docs - registered)
+    assert not missing, (
+        f"{missing} have no entry in execution/lab_registry.py::LAB_STUDIES; add one so the "
+        "Experiments screen lists the study before it trades")
+    assert not sorted(registered - docs), "a registry entry points at a doc that does not exist"
+
+
+@pytest.mark.parametrize("study", lr.LAB_STUDIES, ids=lambda s: s.study_id)
+def test_study_header_and_status_match_its_doc(study):
+    text = _doc(study.doc_path)
+    assert text.splitlines()[0] == f"# {study.study_id}: {study.title}"
+    status_line = _norm(text[: 600])
+    if study.status == lr.STATUS_PROPOSED:
+        assert f"proposed {study.registered_on}, not registered" in status_line
+    else:
+        assert f"registered {study.registered_on}" in status_line
+    if study.status == lr.STATUS_BACKTEST_ONLY:
+        assert "Backtest only" in status_line and study.arms == ()
+
+
+@pytest.mark.parametrize("study", lr.LAB_STUDIES, ids=lambda s: s.study_id)
+def test_registered_text_appears_verbatim_in_the_doc(study):
+    """Every string the registry carries for a study is the doc's own wording."""
+    body = _norm(_doc(study.doc_path))
+    for name in ("paper_condition", "needs_operator_ok"):
+        v = getattr(study, name)
+        if v is not None:
+            assert _norm(v) in body, f"{study.study_id}.{name} is not stated in {study.doc_path}: {v!r}"
+    if study.planned_n is not None:
+        assert f"Planned n: {_norm(study.planned_n)}" in body
+    if study.fidelity_read:
+        assert f"Fidelity read: {study.fidelity_read}" in body
+    if study.edge_read:
+        assert f"Edge read: {study.edge_read}" in body
+    if study.planned_start and study.planned_start != "2027-01-04":
+        assert f"Planned start {study.planned_start}" in body
+
+
+@pytest.mark.parametrize("study", [s for s in lr.LAB_STUDIES if s.arms], ids=lambda s: s.study_id)
+def test_sleeve_ids_are_valid_and_stated_by_the_doc(study):
+    text = _doc(study.doc_path)
+    for a in study.arms:
+        sid = lab_sleeve_id(study.group, a.arm)
+        assert sid in text, f"{sid} is not stated in {study.doc_path}"
+    assert study.primary_control in study.sleeve_ids() or study.primary_control in {
+        c.sleeve_id for c in lr.SHARED_CONTROLS}
+    roles = {a.role for a in study.arms}
+    assert lr.ROLE_TREATMENT in roles
+
+
+def test_every_sleeve_id_a_study_doc_states_is_registered():
+    known = {p.sleeve_id for p in lr.planned_sleeves()}
+    for path in _study_docs():
+        for sid in set(_ID_RE.findall(path.read_text(encoding="utf-8"))):
+            assert sid in known, f"{path.name} states {sid}, which execution/lab_registry.py does not register"
+
+
+def test_shared_controls_match_the_code_and_the_docs_that_use_them():
+    from validation import lab_books, lab_price_books
+
+    assert lr.RANDOM_CONTROL_SLEEVE_ID == lab_books.CONTROL_SLEEVE_ID
+    assert lr.EQUAL_WEIGHT_SLEEVE_ID == lab_price_books.EQUAL_WEIGHT_SLEEVE_ID
+    by_id = {s.study_id: s for s in lr.LAB_STUDIES}
+    for c in lr.SHARED_CONTROLS:
+        for sid in c.primary_for:
+            assert by_id[sid].primary_control == c.sleeve_id
+        for sid in set(c.primary_for) | set(c.secondary_for):
+            assert c.sleeve_id in _doc(by_id[sid].doc_path), f"{sid}'s doc does not mention {c.sleeve_id}"
+
+
+def test_planned_sleeves_match_the_lab_readme_cash_table():
+    """lab_README's cash table counts 15 arms that could get paper cash; L9 gets none."""
+    planned = lr.planned_sleeves()
+    assert len(planned) == 15
+    assert "**15 arms**" in _doc(lr.LAB_README)
+    assert not [p for p in planned if p.study_id == "L9"]
+    assert len({p.sleeve_id for p in planned}) == len(planned)
+    eq = next(p for p in planned if p.sleeve_id == lr.EQUAL_WEIGHT_SLEEVE_ID)
+    assert eq.group == "control" and eq.role == lr.ROLE_CONTROL and "L5" in eq.used_by
+
+
+def test_dates_move_rule_is_lab_readme_text():
+    assert _norm(lr.DATES_MOVE_RULE) in _norm(_doc(lr.LAB_README))
+
+
+def test_study_for_sleeve_and_next_read():
+    assert lr.study_for_sleeve("lab/l1_momentum/managed").study_id == "L1"
+    assert lr.study_for_sleeve(lr.EQUAL_WEIGHT_SLEEVE_ID) is None
+    assert lr.study_for_sleeve("lab/nope/x") is None
+    p = next(x for x in lr.planned_sleeves() if x.sleeve_id == "lab/l1_momentum/managed")
+    assert p.primary_control == "lab/l1_momentum/raw"
+    assert lr.next_read(p, date(2026, 12, 1)) == ("2027-04-01", "fidelity read")
+    assert lr.next_read(p, date(2027, 4, 2)) == ("2028-01-03", "edge read")
+    assert lr.next_read(p, date(2028, 2, 1)) is None
+    raw = next(x for x in lr.planned_sleeves() if x.sleeve_id == "lab/l1_momentum/raw")
+    assert raw.primary_control is None  # this row is the control
+
+
+def test_registry_is_a_stdlib_leaf():
+    import ast
+
+    tree = ast.parse((REPO / "execution" / "lab_registry.py").read_text(encoding="utf-8"))
+    roots = {(n.module or "").split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
+    roots |= {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+    assert roots <= {"__future__", "dataclasses", "datetime", "typing"}

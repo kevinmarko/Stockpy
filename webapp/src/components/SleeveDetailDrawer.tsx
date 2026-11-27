@@ -533,6 +533,12 @@ export function SleeveDetailDrawer({ row, onClose }: { row: ExperimentRow; onClo
             )}
           </p>
         )}
+        {/* Any other family with a pre-registration doc (lab arms: their study file). */}
+        {row.family !== "rule_arm" && row.family !== "shadow_arm" && row.doc_path && (
+          <p className="muted" style={{ margin: 0, fontSize: "var(--t-footnote)" }} data-testid="sleeve-study-doc">
+            Study notes: {row.doc_path}
+          </p>
+        )}
       </div>
     </dialog>
   );
