@@ -140,6 +140,13 @@ NON_SQL_STORES: Dict[str, str] = {
         "quant_platform.db this guard protects. See the module's own "
         "docstring ('get_default_cache() -- process-wide singleton Cache')."
     ),
+    "execution/lab_sleeve_store.py": (
+        "No store class and no engine of its own: table helpers that run on the "
+        "paper-lab ledger's store (execution/paper_lab_ledger.py::open_lab_store, "
+        "resolved through db_config.resolve_paper_lab_database_url), a database "
+        "separate from quant_platform.db. The root conftest redirects it "
+        "(_isolate_paper_lab_db_in_tests and the session baseline)."
+    ),
     "execution/receipts_store.py": (
         "Append-only JSONL files (output/execution_receipts.jsonl, "
         "output/execution_placed.jsonl) -- no database of any kind."
