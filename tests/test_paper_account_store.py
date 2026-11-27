@@ -1598,3 +1598,76 @@ def test_expired_option_price_with_real_spot_is_intrinsic():
     assert resolve_option_price_per_share("AAPL", "2026-11-20", 100.0, "put", 120.0, now) == 0.0
     assert resolve_option_price_per_share("AAPL", "2026-11-20", 100.0, "put", 80.0, now) == 20.0
     assert resolve_option_price_per_share("AAPL", "2026-11-20", 100.0, "call", None, now) is None
+
+
+# ---------------------------------------------------------------------------
+# closed_trades_for_strategies (M1's read: execution/module_sleeve_study.py)
+# ---------------------------------------------------------------------------
+
+def test_closed_trades_for_strategies_returns_tagged_rows_oldest_exit_first(store, monkeypatch):
+    monkeypatch.setattr(settings, "PAPER_FILL_MAX_QUOTE_AGE_SECONDS", 0.0, raising=False)
+    sid, other = "module/aroon_trend", "module/control_random"
+    assert store.apply_fill("b1", "AAA", "buy", 90.0, 10.0, strategy_id=sid)
+    assert store.apply_fill("s1", "AAA", "sell", 30.0, 11.0, strategy_id=sid,
+                            status="partially_filled", ordered_qty=90.0)
+    assert store.apply_fill("s2", "AAA", "sell", 60.0, 12.0, strategy_id=sid)
+    assert store.apply_fill("b2", "BBB", "buy", 10.0, 10.0, strategy_id=other)
+    assert store.apply_fill("s3", "BBB", "sell", 10.0, 9.0, strategy_id=other)
+    rows = store.closed_trades_for_strategies([sid])
+    assert [r["strategy_id"] for r in rows] == [sid, sid]
+    assert [r["partial_close"] for r in rows] == [True, False]
+    assert rows[0]["entry_ts"] == rows[1]["entry_ts"] is not None
+    assert [r["trade_id"] for r in rows] == sorted(r["trade_id"] for r in rows)
+    for key in ("qty", "entry_price", "exit_ts", "realized_pnl", "realized_pnl_pct", "side", "symbol"):
+        assert key in rows[0]
+    assert {r["strategy_id"] for r in store.closed_trades_for_strategies([sid, other])} == {sid, other}
+    assert store.closed_trades_for_strategies([]) == []
+    assert store.closed_trades_for_strategies(["module/none"]) == []
+    # The merged round trip is the read's unit: one trip, P&L over the total notional.
+    from execution import module_sleeve_study as m1
+    from execution.model_trade_policy import merge_round_trips
+
+    [trip] = merge_round_trips(rows, strategy_key="strategy_id", qty_key="qty")
+    assert trip["qty"] == pytest.approx(90.0)
+    assert trip["realized_pnl_pct"] == pytest.approx(trip["realized_pnl"] / 900.0)
+    assert m1.study_trips(rows)["dropped"][sid]["before_registration"] + len(
+        m1.study_trips(rows)["trips"][sid]) == 1
+
+
+def test_closed_trades_for_strategies_without_the_table_is_empty(tmp_path):
+    db = tmp_path / "empty.db"
+    sqlite3.connect(db).close()
+    s = PaperAccountStore(db_url=f"sqlite:///{db}", readonly=True)
+    assert s.closed_trades_for_strategies(["module/aroon_trend"]) == []
+
+
+def test_closed_trades_for_strategies_raises_when_the_database_cannot_open(readonly_store):
+    """A missing or unopenable file is an error, never "no trades": M1 would
+    otherwise read zero trips (and at its hard stop freeze an empty read)."""
+    with pytest.raises(Exception):
+        readonly_store.closed_trades_for_strategies(["module/aroon_trend"])
+
+
+def test_closed_trades_for_strategies_refuses_an_untagged_schema(tmp_path):
+    db = tmp_path / "old.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE paper_closed_trades (trade_id INTEGER PRIMARY KEY, strategy_id TEXT, "
+                "symbol TEXT, side TEXT, qty REAL, entry_ts DATETIME, entry_price REAL, exit_ts DATETIME, "
+                "exit_price REAL, commission REAL, realized_pnl REAL, realized_pnl_pct REAL, "
+                "close_reason TEXT)")
+    con.commit()
+    con.close()
+    s = PaperAccountStore(db_url=f"sqlite:///{db}", readonly=True)
+    with pytest.raises(RuntimeError, match="partial_close"):
+        s.closed_trades_for_strategies(["module/aroon_trend"])
+
+
+def test_closed_trades_for_strategies_raises_on_a_database_error(store, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    def boom(*a, **k):
+        raise OperationalError("select", {}, Exception("locked"))
+
+    monkeypatch.setattr(store, "Session", boom)
+    with pytest.raises(Exception):
+        store.closed_trades_for_strategies(["module/aroon_trend"])

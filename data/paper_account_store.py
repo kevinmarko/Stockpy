@@ -1702,6 +1702,54 @@ class PaperAccountStore:
                 st["wins"] += 1
         return out
 
+    def closed_trades_for_strategies(self, strategy_ids: Iterable[str]) -> List[Dict[str, Any]]:
+        """Every ``paper_closed_trades`` row tagged one of ``strategy_ids``, with
+        its ``partial_close`` tag, oldest exit first (ties by ``trade_id``).
+
+        For reads that merge partial closes into round trips
+        (``execution.model_trade_policy.merge_round_trips``) and must not get
+        that merge wrong: ONE filtered query, no row cap, and the tag is read
+        strictly. Raises on a database error, and raises ``RuntimeError`` when
+        the table exists but has no ``partial_close`` column (a database the
+        writer never migrated: its partial closes are untagged, so a merge
+        would be silently wrong). A database without the table returns []
+        (none yet); a database that cannot be opened raises (never "none").
+        Timestamps are naive UTC, as stored. Database only;
+        read-only."""
+        ids = sorted({str(s) for s in strategy_ids})
+        if not ids:
+            return []
+        insp = inspect(self.engine)
+        if not insp.has_table("paper_closed_trades"):
+            return []
+        cols = {c["name"] for c in insp.get_columns("paper_closed_trades")}
+        if "partial_close" not in cols:
+            raise RuntimeError("paper_closed_trades has no partial_close column: partial closes "
+                               "cannot be merged into round trips")
+        out: List[Dict[str, Any]] = []
+        with session_scope(self.Session) as session:
+            q = (
+                session.query(
+                    PaperClosedTrade.trade_id, PaperClosedTrade.strategy_id, PaperClosedTrade.symbol,
+                    PaperClosedTrade.side, PaperClosedTrade.qty, PaperClosedTrade.entry_ts,
+                    PaperClosedTrade.entry_price, PaperClosedTrade.exit_ts, PaperClosedTrade.exit_price,
+                    PaperClosedTrade.commission, PaperClosedTrade.realized_pnl,
+                    PaperClosedTrade.realized_pnl_pct, PaperClosedTrade.close_reason,
+                    PaperClosedTrade.partial_close,
+                )
+                .filter(PaperClosedTrade.strategy_id.in_(ids))
+                .order_by(PaperClosedTrade.exit_ts.asc(), PaperClosedTrade.trade_id.asc())
+            )
+            for (tid, sid, sym, side, qty, ets, eprice, xts, xprice, comm, pnl, pct, reason,
+                 partial) in q.all():
+                out.append({
+                    "trade_id": tid, "strategy_id": sid, "symbol": sym, "side": side, "qty": qty,
+                    "entry_ts": ets, "entry_price": eprice, "exit_ts": xts, "exit_price": xprice,
+                    "commission": comm, "realized_pnl": pnl, "realized_pnl_pct": pct,
+                    "close_reason": reason, "partial_close": None if partial is None else bool(partial),
+                })
+        return out
+
     def closed_trade_stats_by_strategy(self, strategy_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
         """``{strategy_id: {"n": closed trades, "realized_pnl": sum (net of
         costs), "wins": count with realized_pnl > 0, "last_exit_ts": iso|None}}``

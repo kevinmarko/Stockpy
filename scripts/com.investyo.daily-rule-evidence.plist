@@ -4,7 +4,7 @@
   com.investyo.daily-rule-evidence.plist
   ======================================
   macOS launchd job for the A/B/C rule-testing evidence (.claude/abc_rule_testing_task.md).
-  Weekdays at 18:15 local time (the Mac runs on America/New_York) it runs three
+  Weekdays at 18:15 local time (the Mac runs on America/New_York) it runs four
   scripts, one after the other, from the main checkout:
 
     1. scripts/fill_entry_decision_outcomes.py (JSON output)
@@ -23,6 +23,11 @@
        row, a push alert and a one-step rollback (its rollback option, see docs/RUNBOOK.md 3.21). It can never
        write a real-money, Robinhood, queue-mode or credential key; with
        RULE_STUDY_AUTO_ADOPT_ENABLED off it only reports.
+    4. scripts/module_sleeve_read.py (M1, report only)
+       Prints M1's progress (docs/experiments/m1_module_sleeves.md). The first
+       run after its read day freezes the read to
+       OUTPUT_DIR/module_sleeves/m1_read.json, pushes it and drafts a dated
+       note; later runs reprint it. It adopts nothing and writes no setting.
 
   None of them places orders, writes .env or touches the paper account. This is
   an OS timer only; it does not start any agent loop.
@@ -51,7 +56,7 @@
     <array>
         <string>/bin/zsh</string>
         <string>-c</string>
-        <string>echo "== $(date -u +%FT%TZ) fill"; .venv/bin/python3 scripts/fill_entry_decision_outcomes.py --json; echo "== $(date -u +%FT%TZ) rule studies"; .venv/bin/python3 scripts/rule_study_report.py; echo "== $(date -u +%FT%TZ) promotion"; .venv/bin/python3 scripts/rule_study_promotion.py --json</string>
+        <string>echo "== $(date -u +%FT%TZ) fill"; .venv/bin/python3 scripts/fill_entry_decision_outcomes.py --json; echo "== $(date -u +%FT%TZ) rule studies"; .venv/bin/python3 scripts/rule_study_report.py; echo "== $(date -u +%FT%TZ) promotion"; .venv/bin/python3 scripts/rule_study_promotion.py --json; echo "== $(date -u +%FT%TZ) m1"; .venv/bin/python3 scripts/module_sleeve_read.py</string>
     </array>
 
     <!-- Monday..Friday (Weekday 1-5) at 18:15 local time. -->

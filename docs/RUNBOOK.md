@@ -1647,6 +1647,33 @@ send (it writes, orders and pushes nothing).
 group, or `.env`); positions are held, targets, marks and stops keep running. **Roll back:** revert
 the PR; lab positions stay on the lab ledger, never on the main account.
 
+### 3.26 M1's module-sleeve read (`scripts/module_sleeve_read.py`, report only, 2026-11-27)
+
+M1 (`docs/experiments/m1_module_sleeves.md`) asks whether each of the 18 signal modules' paper
+sleeves earns more per round trip than `module/control_random`. The daily rule-evidence timer
+(`com.investyo.daily-rule-evidence`, weekdays 18:15 ET, its last step) runs the read. It is
+**report only**: it never adopts a module, never changes `SIGNAL_WEIGHTS` or any other setting and
+places no order.
+
+- **Before the read point** it prints progress only: closed round trips per sleeve (entered from
+  2026-11-28) toward 120, the trips left out by reason, weeks elapsed and the control's projected
+  read date. No mean, no difference, no verdict.
+- **The read day** is the day of the control's 120th closed trip, or the hard stop 2027-11-26. The
+  first run after that day freezes the read once to `OUTPUT_DIR/module_sleeves/m1_read.json`, pushes
+  "M1 read frozen (report only)" and drafts `OUTPUT_DIR/module_sleeves/m1_note.md`. Later runs print
+  the frozen file.
+
+```bash
+python scripts/module_sleeve_read.py            # progress, or the frozen read
+python scripts/module_sleeve_read.py --dry-run  # compute and print; write and push nothing
+```
+
+| You see | Meaning | Do |
+|---|---|---|
+| `M1: DATA_UNAVAILABLE` (exit 2) | The paper closed trades could not be read (a database error, or a database without the `partial_close` column) | Nothing is frozen; fix the database and the next run tries again |
+| `M1: FROZEN_UNREADABLE` (exit 2) | `m1_read.json` exists but cannot be parsed or is not M1's read | Never delete it to "re-run" (the read is once only). Look at it; restore it from a backup if it was damaged; record what happened as a dated note in the study file |
+| Push "M1 read frozen" | The one read is done | An agent appends `m1_note.md` to the study file in a docs PR. A PASS is a candidate for a `SIGNAL_WEIGHTS` change **you** decide; it is not a deployability verdict |
+
 ## 4. Contacts
 
 | Role | Contact | Notes |
@@ -1677,6 +1704,12 @@ after the start; with no readable `progress.json` it is a full interval after th
 `com.investyo.daily-advisory` job (`.venv/bin/python3 main.py` at 08:45 weekdays) was unloaded at the
 2026-10-12 cutover; since step 5.5 its plist lives in `legacy/scripts/` and `main.py` in `legacy/`
 (restore both by reverting the 5.5 PR, §3.15).
+
+The rule-evidence timer `com.investyo.daily-rule-evidence` (weekdays 18:15 ET, installed by hand per
+its plist header) runs four steps in order: the entry-decision outcome fill, the rule-study report
+(freezes reads), the paper-only promotion (§3.21) and M1's read (§3.26, report only). The installed copy
+does not follow a `git pull`: when the plist changes, copy it into `~/Library/LaunchAgents/` again and
+`launchctl unload` / `launchctl load` it.
 
 `scripts/install_schedule.command` installs the remaining OS timers: `com.investyo.monthly-retrain`
 (1st of the month, 04:00) and `com.investyo.weekly-edgar` (Sundays, 02:00). It no longer
