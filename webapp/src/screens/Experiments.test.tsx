@@ -493,3 +493,61 @@ describe("Experiments: whole-route fallback, ledger states and tile counting", (
     expect(MOCK_EXPERIMENTS.sources["rows:shadow_arm"]?.ok).toBe(false);
   });
 });
+
+describe("Experiments: new strategies, families, groups and ledgers appear without a code change", () => {
+  it("shows every family the API names, including Other strategies, in the API's order", async () => {
+    stubApi();
+    renderScreen();
+    const other = await screen.findByTestId("family-other");
+    expect(within(other).getByText("Other strategies")).toBeInTheDocument();
+    expect(within(other).getByTestId("row-hedge/spy_put")).toBeInTheDocument();
+    // A planned module sleeve and a planned rule arm, before their first fill: listed, with 0 closed.
+    expect(screen.getByTestId("row-module/new_signal")).toBeInTheDocument();
+    expect(screen.getByTestId("row-rulearm/s3_entry_rules/F")).toBeInTheDocument();
+    const order = Array.from(document.querySelectorAll("tbody[data-testid^='family-']")).map((el) =>
+      el.getAttribute("data-testid")
+    );
+    expect(order.indexOf("family-other")).toBe(order.length - 1);
+  });
+
+  it("an unknown family and an unknown ledger still render: own group, own filter chip", async () => {
+    const snapshot: ExperimentsSnapshot = {
+      ...MOCK_EXPERIMENTS,
+      families: [...(MOCK_EXPERIMENTS.families ?? []), { id: "brand_new", label: "Brand-new family", short: "new" }],
+      ledgers: { ...MOCK_EXPERIMENTS.ledgers, sandbox: { available: true, reason: null } },
+      rows: [
+        ...MOCK_EXPERIMENTS.rows,
+        { ...MOCK_EXPERIMENTS.rows[1], sleeve_id: "bn/one", family: "brand_new", group: "bn", ledger: "sandbox" },
+        // A family the API did not even name: shown under its id, never dropped.
+        { ...MOCK_EXPERIMENTS.rows[1], sleeve_id: "zz/two", family: "unnamed_family", group: "zz", ledger: "main" },
+      ],
+    };
+    stubApi(snapshot);
+    renderScreen();
+    const bn = await screen.findByTestId("family-brand_new");
+    expect(within(bn).getByText("Brand-new family")).toBeInTheDocument();
+    expect(within(screen.getByTestId("family-unnamed_family")).getByText("unnamed_family")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("ledger-filter-sandbox"));
+    await waitFor(() => expect(screen.queryByTestId("row-main_pipeline")).toBeNull());
+    expect(screen.getByTestId("row-bn/one")).toBeInTheDocument();
+  });
+
+  it("splits a family into its groups when it has more than one (each lab group, each study)", async () => {
+    stubApi();
+    renderScreen();
+    const lab = await screen.findByTestId("family-lab");
+    expect(within(lab).getByTestId("group-lab-g1")).toBeInTheDocument();
+    expect(within(lab).getByTestId("group-lab-l5_reversal")).toBeInTheDocument();
+    // A family with one group gets no sub-header.
+    expect(within(screen.getByTestId("family-main_pipeline")).queryByTestId(/^group-/)).toBeNull();
+  });
+
+  it("falls back to the built-in family order when an older backend sends no families", async () => {
+    const { families: _omit, ...rest } = MOCK_EXPERIMENTS;
+    void _omit;
+    stubApi(rest as ExperimentsSnapshot);
+    renderScreen();
+    expect(await screen.findByTestId("family-main_pipeline")).toBeInTheDocument();
+    expect(within(screen.getByTestId("family-other")).getByText("Other strategies")).toBeInTheDocument();
+  });
+});

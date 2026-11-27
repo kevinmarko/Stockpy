@@ -51,6 +51,8 @@ the runner is `execution/rule_arm_sleeves.py` (`RuleArmSleeveStep`), which
 trades S3's entry-rule arms. Use it only for entry or sizing rules where the
 shadow ledger cannot answer and an arm's book genuinely differs.
 
+**Showing up in the UI needs no extra step (2026-11-27).** A study registered in `execution/rule_studies.py::RULE_STUDIES` gets its shadow arms and, for an entry study, its rule-arm sleeves listed on the Experiments screen at once (0 closed until they trade); a new signal module's sleeve appears once the module-sleeve step has planned it; any other paper strategy id appears under "Other strategies" as soon as it trades; lab arms appear from the lab ledger, one block per group. `tests/test_pilots_experiments.py` and `webapp/src/screens/Experiments.test.tsx` guard it.
+
 ## Template: fill every field before data is read
 
 Each study file must state:
