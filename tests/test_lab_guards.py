@@ -175,7 +175,9 @@ def test_a_group_frozen_after_l9_uses_its_window_file(tmp_path):
     assert not b["measurable"] and "unreadable" in b["reason"]
 
 
-def test_l9s_own_window_beats_the_window_file(tmp_path):
+def test_the_groups_window_file_beats_l9s_frozen_read(tmp_path):
+    """Batch review #9: the file was computed on the group's own bars and end;
+    L9's frozen read may end earlier (a group frozen on a later night)."""
     _freeze(tmp_path, _read("l6_low_volatility", 0.001, e_t=0.06))
     _lottery(tmp_path, {"l6_low_volatility": {"start": "2010-02-01", "end": "2026-10-30",
                                               "p90_e_t_mean_annualized": 0.08}})
@@ -183,4 +185,10 @@ def test_l9s_own_window_beats_the_window_file(tmp_path):
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps({"group": "l6_low_volatility", "window": {
         "start": "2010-02-01", "end": "2026-10-30", "p90_e_t_mean_annualized": 0.01}}))
-    assert not lg.guard_report(tmp_path)["groups"]["l6_low_volatility"]["lottery"]["passes"]
+    b = lg.guard_report(tmp_path)["groups"]["l6_low_volatility"]["lottery"]
+    assert b["measurable"] and b["passes"]          # 6% beats the file's 1%, not L9 read's 8%
+    # A window file that ends elsewhere is unavailable, never replaced by L9's read.
+    path.write_text(json.dumps({"group": "l6_low_volatility", "window": {
+        "start": "2010-02-01", "end": "2026-09-30", "p90_e_t_mean_annualized": 0.01}}))
+    b = lg.guard_report(tmp_path)["groups"]["l6_low_volatility"]["lottery"]
+    assert not b["measurable"] and "not the same window" in b["reason"]

@@ -95,9 +95,16 @@ def test_lottery_window_for_computes_only_that_groups_window(env, capsys):  # no
         path = env["out"] / "lab_studies" / f"{name}_backtest.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"comparison_start": start, "primary_read": {"d_t": {"end": "2018-06-29"}}}))
-    bt.main(_argv(env, "l9", "--json", "--no-gate", "--lottery-window-for", "l6_low_volatility"),
-            fetch=env["fetch"])
+    FakeHarness.instances = []
+    bt.main(_argv(env, "l9", "--json", "--lottery-window-for", "l6_low_volatility"),
+            fetch=env["fetch"], harness_cls=FakeHarness)
     rep = _json(capsys)
-    assert "l6_low_volatility" in rep["windows"] and "l5_short_term_reversal" not in rep["windows"]
+    assert set(rep["windows"]) == {"l6_low_volatility"}        # no full or 2015+ window
+    assert not FakeHarness.instances and "lottery_gate" not in rep   # guard B needs no gate
+    # Batch review #9: the bars stop before the group's end (2018-06-29), so the
+    # window reports the day it really ends on, and guard B's end check sees it.
+    w = rep["windows"]["l6_low_volatility"]
+    last_bar = str(env["fetch"].cal[-1].date())
+    assert w["requested_end"] == "2018-06-29" and w["end"] == last_bar < "2018-06-29"
     assert not (env["out"] / "lab_studies" / "l9_random_lottery_backtest.json").exists()
     assert lab_lottery.SEED == rep["seed"]

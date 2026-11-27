@@ -1,6 +1,6 @@
 # M1: does each signal module beat a random pick
 
-Status: **PROPOSED 2026-11-27, awaiting operator sign-off; no data has been read.**
+Status: **REGISTERED 2026-11-27 (operator sign-off; no data had been read).**
 Template and rules: [README.md](README.md). This is a **sleeve read**, not a
 rule study: it is outside `MAX_ACTIVE_STUDIES` and never queues.
 
@@ -181,3 +181,4 @@ verdict (`validation/harness.py`'s gate still applies).
   trip as a secondary. Awaiting operator sign-off. On sign-off, add a dated
   note here with the date; round trips entered after that session's date are
   the study's sample.
+- 2026-11-27: **signed off by the operator** ("Sign off all four"), before any M1 data was read. Registered as written above; nothing above is edited by this note. The registration date is 2026-11-27, so only round trips **entered on or after 2026-11-28** (the first ET session after sign-off) count toward the read.

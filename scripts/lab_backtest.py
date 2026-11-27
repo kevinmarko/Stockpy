@@ -1172,7 +1172,8 @@ def lottery_group_windows(output_dir: Path) -> List[Dict[str, Any]]:
 
 def run_lottery_study(data: Dict[str, Any], u: Dict[str, Any], cost_model: Any, *,
                       gate: Optional[Callable[..., Dict[str, Any]]] = None, coverage_only: bool = False,
-                      group_windows: Sequence[Dict[str, Any]] = ()) -> Dict[str, Any]:
+                      group_windows: Sequence[Dict[str, Any]] = (),
+                      only_group_windows: bool = False) -> Dict[str, Any]:
     """L9's 20 registered strategies against ``lab/control/equal_weight``.
 
     With ``coverage_only`` the report holds each strategy's membership counts
@@ -1232,9 +1233,11 @@ def run_lottery_study(data: Dict[str, Any], u: Dict[str, Any], cost_model: Any, 
             dist["gate_verdicts"] = verdicts
         return dist
 
-    windows: Dict[str, Any] = {"full": window("full", t0)}
-    sub0 = max(pd.Timestamp(SUBPERIOD_START), t0) if t0 is not None else pd.Timestamp(SUBPERIOD_START)
-    windows["2015+"] = window("from2015", sub0)
+    windows: Dict[str, Any] = {}
+    if not only_group_windows:  # --lottery-window-for needs only the group's own window
+        windows["full"] = window("full", t0)
+        sub0 = max(pd.Timestamp(SUBPERIOD_START), t0) if t0 is not None else pd.Timestamp(SUBPERIOD_START)
+        windows["2015+"] = window("from2015", sub0)
     skipped: List[Dict[str, Any]] = []
     for w in group_windows:
         if not w.get("start"):
@@ -1251,7 +1254,7 @@ def run_lottery_study(data: Dict[str, Any], u: Dict[str, Any], cost_model: Any, 
         "windows": windows,
         "group_windows_skipped": skipped,
     })
-    if gate is not None:
+    if gate is not None and "full" in windows:
         report["lottery_gate"] = windows["full"]["gate_verdicts"]
     return report
 
@@ -1609,9 +1612,13 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
                     print(f"{args.lottery_window_for} has no frozen read, so it has no window yet",
                           file=sys.stderr)
                     return 1
-            report = run_lottery_study(data, u, cost_model, gate=None if args.coverage_only else gate,
+            # Guard B needs only the window's e_t distribution, never a gate
+            # verdict, so a --lottery-window-for run gates nothing (batch review #9).
+            report = run_lottery_study(data, u, cost_model,
+                                       gate=None if (args.coverage_only or args.lottery_window_for) else gate,
                                        coverage_only=args.coverage_only,
-                                       group_windows=group_windows)
+                                       group_windows=group_windows,
+                                       only_group_windows=args.lottery_window_for is not None)
         elif args.study in PRICE_STUDIES:
             u = price_universe(data, exclusions, ex_sha)
             report = run_price_study(args.study, data, u, cost_model, n_draws=args.n_draws,
