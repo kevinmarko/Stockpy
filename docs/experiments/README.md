@@ -134,10 +134,10 @@ one adoption was a false positive, and an adopted effect is biased upward
 | S1 | 20-day run-up cap (`PAPER_PIPELINE_MAX_RUNUP_20D`) | log | retired 2026-11-27 (cap off since the S3 re-base; S3 arm C tests it) | [s1_runup_cap.md](s1_runup_cap.md) |
 | S2 | ATR stop multiple (`PAPER_PIPELINE_ATR_STOP_MULTIPLE`) | shadow ledger | active (collecting); registered 2026-11-23 | [s2_atr_stop.md](s2_atr_stop.md) |
 | S3 | Entry caps and regime levels (daily, sector and run-up caps; regime floor and veto) | shadow ledger, entry-decision log candidates | active (collecting); registered 2026-11-24 | [s3_entry_rules.md](s3_entry_rules.md) |
-| M1 | Does each signal module beat a random pick (sleeve read, outside `MAX_ACTIVE_STUDIES`) | module sleeves | proposed 2026-11-27, awaiting sign-off | [m1_module_sleeves.md](m1_module_sleeves.md) |
-| S4 | Defer extended-hours BUYs to the next regular open | shadow ledger | proposed 2026-11-27, queued (1st) | [s4_extended_hours_entries.md](s4_extended_hours_entries.md) |
-| S6 | Kelly lower-bound weight against the flat probe weight | shadow ledger | proposed 2026-11-27, queued (2nd) | [s6_sizing.md](s6_sizing.md) |
-| S5 | Trailing stop and time stop against the 2.5×ATR stop | shadow ledger | proposed 2026-11-27, queued (3rd) | [s5_exit_rules.md](s5_exit_rules.md) |
+| M1 | Does each signal module beat a random pick (sleeve read, outside `MAX_ACTIVE_STUDIES`) | module sleeves | registered 2026-11-27 (collecting from 2026-11-28) | [m1_module_sleeves.md](m1_module_sleeves.md) |
+| S4 | Defer extended-hours BUYs to the next regular open | shadow ledger | registered 2026-11-27, queued (1st) | [s4_extended_hours_entries.md](s4_extended_hours_entries.md) |
+| S6 | Kelly lower-bound weight against the flat probe weight | shadow ledger | registered 2026-11-27, queued (2nd) | [s6_sizing.md](s6_sizing.md) |
+| S5 | Trailing stop and time stop against the 2.5×ATR stop | shadow ledger | registered 2026-11-27, queued (3rd) | [s5_exit_rules.md](s5_exit_rules.md) |
 
 Paper lab studies (strategy sleeves and forecast shadows, outside
 main_pipeline and outside `MAX_ACTIVE_STUDIES`) have their own rules and

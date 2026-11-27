@@ -1,6 +1,6 @@
 # S5: trailing stop and time stop
 
-Status: **PROPOSED 2026-11-27, awaiting operator sign-off; no data has been read.**
+Status: **REGISTERED 2026-11-27 (operator sign-off; no data had been read).** Queued 3rd behind S2 and S3.
 **QUEUED** (queue position 3 of 3: S4, then S6, then S5; see "Queue" below).
 Template and rules: [README.md](README.md).
 
@@ -202,3 +202,4 @@ from activation.
 
 - 2026-11-27: proposed and queued. No data read. Operator answer 3 chose both
   arms. Awaiting operator sign-off; on sign-off, add a dated note here.
+- 2026-11-27: **signed off by the operator** ("Sign off all four"), before any S5 data was read. Registered as written above; nothing above is edited by this note. Collection starts when the study activates (a slot under `MAX_ACTIVE_STUDIES` frees); the activation code is a later PR.
