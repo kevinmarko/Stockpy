@@ -668,7 +668,9 @@ def run_price_study(study: str, data: Dict[str, Any], u: Dict[str, Any], cost_mo
         "params": asdict(params),
         "universe": _universe_block(u),
         "membership": {
-            trt: lab_price_books.name_turnover(sch[trt]),
+            # From the first fill that holds names, as the books trade it:
+            # L6's empty warm-up months are not counted (batch review #7).
+            trt: lab_price_books.name_turnover(lab_price_books.from_first_holding(sch[trt])),
             "equal_weight": lab_price_books.name_turnover(
                 lab_price_books.equal_weight_schedule(cal, u["universe"])),
             "by_signal": sch["log"],

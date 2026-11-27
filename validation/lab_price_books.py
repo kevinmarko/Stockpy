@@ -65,6 +65,7 @@ __all__ = [
     "l5_schedules",
     "l6_schedules",
     "name_turnover",
+    "from_first_holding",
     "beta_alpha",
     "build_l5_books",
     "build_l6_books",
@@ -326,7 +327,7 @@ def beta_alpha(treatment: pd.Series, control: pd.Series, start: Optional[pd.Time
 # Books
 # ---------------------------------------------------------------------------
 
-def _from_first_holding(schedule: Schedule) -> Schedule:
+def from_first_holding(schedule: Schedule) -> Schedule:
     """Drop the empty fills before an arm's first non-empty one. An empty
     target is a fill into cash, so without this an arm still in its warm-up
     would "start" holding nothing and pull the comparison window earlier."""
@@ -339,10 +340,17 @@ def _from_first_holding(schedule: Schedule) -> Schedule:
 
 
 def _later_start(*books: BookResult) -> Optional[pd.Timestamp]:
+    """The session after the later of the arms' first fills. On a fill day
+    an arm earns nothing yet and pays its buy-in cost (``simulate_book``), so
+    the read starts once both arms are invested: "returns from the session
+    after" (lab_README.md phase-1 choice 2; batch review #7)."""
     starts = [b.start for b in books]
     if any(s is None for s in starts):
         return None
-    return max(starts)
+    t = max(starts)
+    idx = books[0].returns.index
+    later = idx[idx > t]
+    return pd.Timestamp(later[0]) if len(later) else None
 
 
 def build_l5_books(
@@ -358,13 +366,13 @@ def build_l5_books(
     """L5's arms: ``losers`` (treatment), ``equal_weight`` (the shared
     control) and the shared random ``control`` (secondary), all net of costs.
 
-    The comparison starts on the later of the two arms' first fills, so d_t
-    is never read while one arm is still in cash.
+    The comparison starts the session after the later of the two arms'
+    first fills, so d_t is never read while one arm is still in cash.
     """
     cal = pd.DatetimeIndex(closes.index)
     sch = l5_schedules(closes, universe, params, exec_lag)
     books = {
-        "losers": simulate_book("losers", closes, _from_first_holding(sch["losers"]), cost_model,
+        "losers": simulate_book("losers", closes, from_first_holding(sch["losers"]), cost_model,
                                 sleeve_cash, trade_prices),
         "equal_weight": simulate_book("equal_weight", closes, equal_weight_schedule(cal, universe, exec_lag),
                                       cost_model, sleeve_cash, trade_prices),
@@ -386,12 +394,12 @@ def build_l6_books(
     trade_prices: Optional[pd.DataFrame] = None,
 ) -> Dict[str, Any]:
     """L6's arms: ``low_vol`` (treatment), ``equal_weight`` and the random
-    ``control``. The comparison starts on the later first fill (low_vol's,
-    after its volatility warm-up)."""
+    ``control``. The comparison starts the session after the later first
+    fill (low_vol's, after its volatility warm-up)."""
     cal = pd.DatetimeIndex(closes.index)
     sch = l6_schedules(closes, universe, params, exec_lag)
     books = {
-        "low_vol": simulate_book("low_vol", closes, _from_first_holding(sch["low_vol"]), cost_model,
+        "low_vol": simulate_book("low_vol", closes, from_first_holding(sch["low_vol"]), cost_model,
                                  sleeve_cash, trade_prices),
         "equal_weight": simulate_book("equal_weight", closes, equal_weight_schedule(cal, universe, exec_lag),
                                       cost_model, sleeve_cash, trade_prices),
