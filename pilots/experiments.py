@@ -87,7 +87,6 @@ NO_PEEK = ("withheld until the study's frozen read (docs/experiments/README.md R
            "comparison before the planned n); see Rule Tests")
 LAB_NO_PEEK = ("Lab arm results stay hidden until the group's pre-registered read "
                "(docs/experiments/lab_README.md, no-peeking rule).")
-IMPACT_REASON = "Impact and ADV participation are not recorded per order yet."
 
 _FAMILY_ORDER = {f: i for i, f in enumerate(FAMILIES)}
 _BUDGET_SETTING = {
@@ -855,6 +854,38 @@ def _partial_fills(engine: Any, sid: str) -> Dict[str, Any]:
         return {"orders": None, "partial": None, "reason": f"paper_orders unreadable: {_err(exc)}"}
 
 
+def _impact_shell(reason: Optional[str]) -> Dict[str, Any]:
+    return {"bps": None, "bps_median": None, "adv_participation": None,
+            "measured": None, "orders": None, "reason": reason}
+
+
+def _impact(engine: Any, sid: str) -> Dict[str, Any]:
+    """Impact bps and ADV participation over the sleeve's filled orders, from
+    the stored fill contexts (``paper_orders.fill_context_json``;
+    ``pilots/fill_impact.py``). Gaps are reasons, never 0."""
+    from sqlalchemy import inspect, text
+
+    from pilots.fill_impact import NO_COLUMN_REASON, summarize_fill_impact
+
+    try:
+        insp = inspect(engine)
+        if not insp.has_table("paper_orders"):
+            return _impact_shell("no paper_orders table in this ledger yet")
+        if "fill_context_json" not in {c["name"] for c in insp.get_columns("paper_orders")}:
+            return _impact_shell(NO_COLUMN_REASON)
+        with engine.connect() as conn:
+            rows = [tuple(r) for r in conn.execute(text(
+                "SELECT fill_context_json, filled_qty, filled_avg_price FROM paper_orders "
+                "WHERE strategy_id = :sid AND LOWER(status) IN ('filled', 'partially_filled')"),
+                {"sid": sid})]
+    except Exception as exc:  # noqa: BLE001
+        return _impact_shell(f"paper_orders unreadable: {_err(exc)}")
+    s = summarize_fill_impact(rows)
+    return {"bps": s["impact_bps_weighted"], "bps_median": s["impact_bps_median"],
+            "adv_participation": s["adv_participation_median"],
+            "measured": s["impact_measured"], "orders": s["orders"], "reason": s["reason"]}
+
+
 def _exit_session(raw: Any) -> Optional[str]:
     import json
 
@@ -939,7 +970,7 @@ def _detail_shell(sleeve_id: Any, ledger: Optional[str], reason: Optional[str], 
         "control_curve_reason": "no control sleeve for this family",
         "curve_basis": CURVE_BASIS, "curve_skipped": 0, "curve_downsampled": None,
         "partial_fills": {"orders": None, "partial": None, "reason": reason},
-        "impact": {"bps": None, "reason": IMPACT_REASON},
+        "impact": _impact_shell(reason or "detail unavailable"),
         "independence": {"effective_n": None, "n": None, "reason": "independence is measured for main_pipeline only"},
         "backtest": {"sharpe": None, "win_rate": None, "reason": "backtest figures exist for forward-test sleeves only"},
     }
@@ -1035,6 +1066,7 @@ def _detail(sleeve_id: Any, db_url: Optional[str]) -> Dict[str, Any]:
         out["reason"] = ("Shadow legs are zero-capital virtual legs: they place no orders, and per-leg "
                          f"outcomes are {NO_PEEK}.")
         out["partial_fills"] = {"orders": None, "partial": None, "reason": "shadow legs place no orders"}
+        out["impact"] = _impact_shell("shadow legs place no orders")
         return out
 
     ledger = "lab" if family == "lab" else "main"
@@ -1068,6 +1100,7 @@ def _detail(sleeve_id: Any, db_url: Optional[str]) -> Dict[str, Any]:
             out["control_curve_reason"] = withheld
             out["reason"] = withheld
             out["partial_fills"] = _partial_fills(engine, sid)
+            out["impact"] = _impact(engine, sid)  # execution cost, not an outcome (like partial fills)
             return out
         rows, has_table = _closed_rows(engine, sid)
         excluded = 0
@@ -1114,6 +1147,7 @@ def _detail(sleeve_id: Any, db_url: Optional[str]) -> Dict[str, Any]:
                 out["curve_downsampled"] = max(c_down, out["curve_downsampled"] or 0)
             out["control_curve_reason"] = None if c_rows else f"{control} has no closed trades yet"
         out["partial_fills"] = _partial_fills(engine, sid)
+        out["impact"] = _impact(engine, sid)
         if family == "main_pipeline":
             out["independence"] = _independence()
         if family == "forward_test":

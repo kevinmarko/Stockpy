@@ -279,9 +279,12 @@ def test_order_manager_same_coid_with_or_without_context_and_dedupes(tmp_path):
 # FMPPaperBroker -> apply_fill
 # =============================================================================
 
+# fill_context_json: every equity fill carries the volume plan's fill context
+# (cap, ADV, impact bps) onto its order row
+# (.claude/paper_fill_context_persistence_implementation_plan.md).
 _TODAY_KWARGS = {
     "client_order_id", "symbol", "side", "qty", "fill_price", "commission_and_fees",
-    "target_qty", "status", "strategy_id",
+    "target_qty", "status", "strategy_id", "fill_context_json",
 }
 
 
