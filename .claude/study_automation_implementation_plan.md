@@ -1,6 +1,6 @@
 # Study automation: implementation plan
 
-Status: **PLAN, for operator review** (2026-11-27). It covers orchestration, the paper lab and new
+Status: **APPROVED** (2026-11-27; open questions answered below). It covers orchestration, the paper lab and new
 paper rules, all in the "Everything else" tier, so no code is written until this is approved.
 
 ## Operator decisions (2026-11-27, recorded verbatim from the session)
@@ -58,7 +58,8 @@ Paper lab trading is due to start 2027-01-04 (`PAPER_LAB_START_DATE`).
 
 ### B. Lab read automation (`scripts/lab_scheduler.py` + launchd timer)
 - **Nightly, after `daily-rule-evidence`.** For each L study with code, if no coverage file is frozen, it runs `--coverage-only` and **freezes the coverage** to `OUTPUT_DIR/lab_studies/<study>_coverage.json`. That fixes data choices such as L7's window start before any return exists, which is the purpose of the no-peeking rule.
-- **The read waits** until the coverage has been frozen for at least `LAB_COVERAGE_COOLING_DAYS` (new setting, default 3, working value on). That gives the operator a window to object. The read then runs with `--freeze` once, never re-runs, and passes coverage problems through as a "short universe" exit and note.
+- **The read waits** until the coverage has been frozen for at least `LAB_COVERAGE_COOLING_DAYS` (new setting, default **0** per operator answer 1: the read runs in the same scheduler pass, right after its coverage freezes; a positive value adds an objection window). The read then runs with `--freeze` once, never re-runs, and passes coverage problems through as a "short universe" exit and note.
+- **Order within a pass:** L9 (the lottery) is read and frozen before any group whose guard B needs it, so guard B is never "unavailable" for want of an L9 freeze (from #1518).
 - **Guards after each frozen group read:**
   - **Holm:** `lab_stats.holm_step_down(m = 8)` over every frozen group, with an unread group counting as p = 1.
   - **Guard B:** `beats_lottery` against L9's distribution over that group's own window.
@@ -96,10 +97,12 @@ Paper lab trading is due to start 2027-01-04 (`PAPER_LAB_START_DATE`).
 - CLAUDE.md's daemon step list (adds `LabSleeveStep`).
 
 ## Defaults that will change (said again in each PR)
-- The new settings ship on: `LAB_COVERAGE_COOLING_DAYS` (3) and `LAB_AUTO_ADOPT_ENABLED` (true).
+- The new settings ship on: `LAB_COVERAGE_COOLING_DAYS` (0) and `LAB_AUTO_ADOPT_ENABLED` (true).
 - The launchd timer is shipped but **installed by the operator** (`launchctl load`), like the other timers.
 
-## Open questions for the operator
-1. **The cooling period** between a frozen coverage and its read: 3 days, or 0 (read immediately)?
-2. **M1's metric:** per-round-trip net P&L against the random control (proposed), or daily sleeve return?
-3. **S5:** trailing stop, time stop, or both as two arms?
+## Operator answers (2026-11-27)
+1. **Cooling period: "run right away"** — `LAB_COVERAGE_COOLING_DAYS` defaults to 0.
+2. **M1's metric: "profit per trade"** — net paper P&L per round trip (after costs), each
+   `module/<name>` sleeve against `module/control_random`; only round trips entered after M1's
+   registration date count.
+3. **S5: "both"** — two arms, a trailing stop and a time stop, each against the 2.5× ATR stop.
