@@ -216,3 +216,65 @@ Anything else. Run 12 more months with no change, read again.
   SPY's over the same days.
   The other legs are unchanged, and the decision rule is otherwise as
   written. Recorded before any return of this group was computed.
+- 2026-11-27 (coverage pass, before any return was computed): `python -m scripts.lab_backtest
+  --study l8 --bars-cache <cache> --facts-cache <cache> --coverage-only`, exit 0. It ran on the
+  operator's machine at `origin/main` `393f637f1`. Inputs: real FMP bars from 2009-01-01 to
+  2026-11-27, and EDGAR company facts for the 752 names ever in the quarterly universe (732
+  cached; 20 came back failed or empty, including `WBD` and `VEOEY` with no CIK, and are
+  "no facts" here). Universe: 71 rebalances, **0 short of 500**. No return was computed.
+
+  Share of members by year (each share averaged over that year's rebalances; "ranked" is has E/P
+  and in a sector peer group):
+
+  | Year | Ranked | Has E/P | Sector label | No net income | No shares | Stale shares | IFRS no dei | Negative E/P |
+  |---|---|---|---|---|---|---|---|---|
+  | 2009 | 1.05% | 1.15% | 75.15% | 90.50% | 0.00% | 0.00% | 6.15% | 0.20% |
+  | 2010 | 43.45% | 46.65% | 76.80% | 44.20% | 0.70% | 0.00% | 6.45% | 3.50% |
+  | 2011 | 63.50% | 72.65% | 77.35% | 14.60% | 2.80% | 1.35% | 6.55% | 3.05% |
+  | 2012 | 66.95% | 77.75% | 78.20% | 7.90% | 3.05% | 2.00% | 6.55% | 3.50% |
+  | 2013 | 68.20% | 78.50% | 79.50% | 8.05% | 2.95% | 1.95% | 5.60% | 5.85% |
+  | 2014 | 69.45% | 79.80% | 80.35% | 7.30% | 2.90% | 2.00% | 4.90% | 3.15% |
+  | 2015 | 71.20% | 80.80% | 82.50% | 6.45% | 2.95% | 2.50% | 4.30% | 4.45% |
+  | 2016 | 71.80% | 80.95% | 83.35% | 6.10% | 2.95% | 2.70% | 3.90% | 6.50% |
+  | 2017 | 71.85% | 80.70% | 83.55% | 5.20% | 3.50% | 2.85% | 3.65% | 5.80% |
+  | 2018 | 74.00% | 82.60% | 85.60% | 5.10% | 3.80% | 3.35% | 1.25% | 6.10% |
+  | 2019 | 76.30% | 84.10% | 86.75% | 4.75% | 3.80% | 3.10% | 0.70% | 4.20% |
+  | 2020 | 78.45% | 85.30% | 88.60% | 3.70% | 4.00% | 3.25% | 0.60% | 8.25% |
+  | 2021 | 78.35% | 85.00% | 88.65% | 4.15% | 4.00% | 3.45% | 0.50% | 8.30% |
+  | 2022 | 78.60% | 85.10% | 88.30% | 3.65% | 4.55% | 3.40% | 0.60% | 4.25% |
+  | 2023 | 79.55% | 85.65% | 89.35% | 3.40% | 4.60% | 3.45% | 0.40% | 5.25% |
+  | 2024 | 80.85% | 86.15% | 89.90% | 3.40% | 4.45% | 3.50% | 0.40% | 3.90% |
+  | 2025 | 81.05% | 87.50% | 89.05% | 2.45% | 4.30% | 3.45% | 0.40% | 3.65% |
+  | 2026 | 80.20% | 87.33% | 87.60% | 2.80% | 3.93% | 3.73% | 0.40% | 3.13% |
+
+  The other statuses (error, multi-class, no split data, no price) are 0.00% in every year; no
+  facts is 0.80% to 2.20%, stale net income 0.00% to 2.75%.
+
+  By sector, pooled over every rebalance (member-rebalances, share ranked): Basic Materials
+  1,265, 86.40%; Communication Services 1,142, 51.49%; Consumer Cyclical 3,364, 78.57%;
+  Consumer Defensive 2,185, 65.17%; Energy 1,295, 86.64%; Financial Services 4,147, 82.37%;
+  Healthcare 3,572, 82.05%; Industrials 4,191, 89.53%; Real Estate 1,903, 77.88%; Technology
+  4,699, 86.44%; Utilities 2,010, 88.66%; no label 5,727, never ranked (1,064 of them IFRS
+  without dei). Names ever in the universe: 752, 501 with a sector label.
+
+  What the table shows, recorded before any return:
+  1. **2010 is thin.** Only 43% of members are ranked in 2010 and 64% in 2011, almost all for
+     want of four quarters of tagged net income (XBRL was phased in from mid-2009). The
+     registered comparison start (the first fill on or after 2010-01-01) is not changed by this
+     note; the early books hold fewer names per sector.
+  2. **About a quarter of member-rebalances have no sector label** (today's
+     `ticker_sectors.csv` covers 501 of the 752 names), so they are never ranked, whatever
+     their E/P. Communication Services and Consumer Defensive are the least covered sectors.
+  3. **The multi-class count of 0 is not a measurement.** SEC's company-facts API leaves out
+     dimensional facts, and a multi-class filer tags each class's cover-page count with a class
+     dimension. So the "more than one dei count in one filing" test of item 5 above can never
+     fire on this data. Checked in the cache: `GOOGL` has no dei count and falls back to the
+     us-gaap total; `META`, `ABNB`, `DASH`, `LEN`, `STZ`, `EL`, `TTD`, `NET` and 21 others have
+     no share count at all (these are the "no shares" column, not ranked); `BRK-B`'s only dei
+     counts (2010 to 2011) are about 956,000 shares, the size of the Class A count; against the
+     Class B price that understates the market value more than 1,000 times and would rank it
+     as extremely cheap while the count is fresh. **Before this group's backtest read, lab plan PR 4 must
+     detect share classes by a method that works on company-facts data** (for example a
+     market-value cross-check against another source, or names sharing a CIK) and record it
+     as a dated note here; until then the multi-class column reads 0 because it cannot see
+     them, not because there are none.
