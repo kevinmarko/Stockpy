@@ -684,6 +684,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "PAPER_LAB_STARTING_CASH",
     "PAPER_LAB_ARM_CASH",
     "PAPER_LAB_START_DATE",
+    "LAB_COVERAGE_COOLING_DAYS",
     # Fields flagged by scripts/auditor/stockpy_codebase_auditor.py's
     # undeclared_env_var check (2026-08) — non-secret tunables.
     "WATCHLIST",                # comma-separated ticker list; see main._load_watchlist()
