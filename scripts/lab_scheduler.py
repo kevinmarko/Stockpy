@@ -26,7 +26,8 @@ L9's own benchmark read is frozen once every group that can read has.
 
 5. **The paper-lab sleeve stage** (``scripts/lab_sleeve_build.py``, lab plan C1
    PR 1): eligibility on the gate only, target books on signal nights, dated
-   universe snapshots, the replay twin and the marks. It places no order.
+   universe snapshots, the replay twin and the marks, then the three safety
+   stops (PR 2; a pause is pushed at high priority). It places no order.
 
 Every run uses one universe and one end date per group: the candidate list is
 snapshot once to ``lab_studies/lab_candidates.txt`` (write-once), and the end
@@ -280,7 +281,7 @@ class Scheduler:
         self.events.append(ev)
         logger.info("%s %s: %s", ev.study, ev.kind, ev.detail)
         if ev.push and self.notifier is not None and not self.dry_run:
-            prio = "high" if ev.kind in ("error", "held") else "default"
+            prio = "high" if ev.kind in ("error", "held", "sleeves_paused") else "default"
             msg = ev.detail + (f"\n{ev.path}" if ev.path else "")
             try:
                 self.notifier(f"Lab {ev.study.upper()}: {ev.kind.replace('_', ' ')}", msg, prio)
