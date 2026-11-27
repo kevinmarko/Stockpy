@@ -1,6 +1,6 @@
 # S6: Kelly lower-bound sizing against a flat probe weight
 
-Status: **PROPOSED 2026-11-27, awaiting operator sign-off; no data has been read.**
+Status: **REGISTERED 2026-11-27 (operator sign-off; no data had been read).** Queued 2nd behind S2 and S3.
 **QUEUED** (queue position 2 of 3: S4, then S6, then S5; see "Queue" below).
 Template and rules: [README.md](README.md).
 
@@ -195,3 +195,4 @@ from activation.
   weight is never below the probe, so A and B differ only on entries where Kelly sizes above
   0.01; the divergent-entry assumption above is about those entries. The sign-off note still
   records the values in force at activation.
+- 2026-11-27: **signed off by the operator** ("Sign off all four"), before any S6 data was read. Registered as written above; nothing above is edited by this note. Collection starts when the study activates (a slot under `MAX_ACTIVE_STUDIES` frees); the activation code is a later PR.

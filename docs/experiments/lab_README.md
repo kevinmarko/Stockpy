@@ -669,3 +669,16 @@ on one bar series, with a re-score tool) once that lands.
        Kelly, `transactions_store` or main_pipeline's risk context.
      - The adoption false-positive bound in the ledger still applies, and
        every adoption adds to it.
+
+- 2026-11-27, later (operator decisions for phase 2's paper sleeves, recorded before any lab
+  read was frozen; nothing above is edited by this note):
+  1. **Who paper-trades: the gate only, as registered.** A group's arms paper-trade from
+     2027-01-04 when their frozen backtest reads pass the gate (rule 4: the treatment arm and
+     `lab/control/equal_weight` both). Guard A (Holm) and guard B (beat the lottery) are
+     checked at adoption, not before trading. This corrects the study automation plan's
+     section C, which asked for all four checks before trading; the registered rules govern.
+  2. **What a safety-stop pause does: hold, stop orders.** A paused sleeve keeps its
+     positions, places no orders and keeps being marked. Only the operator un-pauses it, and it
+     resumes at its next scheduled rebalance. A pause is never a verdict.
+  3. **Order rate: a lab-only limit of 60 orders a minute** for the separate paper-lab ledger.
+     The main account's limit (`MAX_ORDER_RATE_PER_MIN`, 10) is unchanged.
