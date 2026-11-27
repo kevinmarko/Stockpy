@@ -112,3 +112,18 @@ universe rule and the cost model use as-traded closes, as in phase 1.
 ## Dated notes
 
 - 2026-11-25: registered, with the shared `lab/control/equal_weight` control.
+- 2026-11-27 (phase 1 code, before any backtest data was read): the runner is
+  `scripts/lab_backtest.py --study l6` with `validation/lab_price_books.py`.
+  How the registered rule is read, fixed now:
+  1. Volatility is the sample standard deviation (ddof 1) of daily log
+     returns of adjusted closes over the 252 sessions ending on the signal
+     close, from at least 200 finite returns; a near-zero deviation
+     (< 1e-12) is not a score.
+  2. The arm starts at its first month with any name ranked, and the read
+     starts on the later of the two arms' first fills.
+  3. Beta and alpha of low_vol on equal_weight (exploratory) are an OLS fit
+     on the common days of the read window, alpha annualized by 252.
+  4. Overlap with L3's multifactor control (exploratory) needs L3's books,
+     which an L6 run does not build; the report says it was not computed.
+  `--coverage-only` prints membership counts and name turnover and computes
+  no return; run it before the read.

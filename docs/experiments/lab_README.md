@@ -209,6 +209,14 @@ on one bar series, with a re-score tool) once that lands.
   is `scripts/lab_backtest.py --study l3` with `validation/lab_quality.py`.
   The four choices above hold for it too; its own choices are in
   [l3_quality.md](l3_quality.md)'s dated notes.
+- 2026-11-27 (phase 1, L5 and L6, before any backtest data was read): the
+  runner is `scripts/lab_backtest.py --study l5|l6` with
+  `validation/lab_price_books.py`, which also holds the shared
+  `lab/control/equal_weight` arm (every universe member, equal weight,
+  monthly) that L8 and L9's e_t will reuse. The four choices above hold for
+  both; their own choices are in [l5_short_term_reversal.md](l5_short_term_reversal.md)
+  and [l6_low_volatility.md](l6_low_volatility.md)'s dated notes. Plan:
+  `.claude/paper_lab_l5_l9_phase1_implementation_plan.md` (PR 1).
 - 2026-11-25 (phase 1 code review, still before any backtest data was
   read): four corrections to the runner, none of which changes what a study
   asks.

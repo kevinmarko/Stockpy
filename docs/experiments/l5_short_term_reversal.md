@@ -132,3 +132,22 @@ rule.
 ## Dated notes
 
 - 2026-11-25: registered, with the shared `lab/control/equal_weight` control.
+- 2026-11-27 (phase 1 code, before any backtest data was read): the runner is
+  `scripts/lab_backtest.py --study l5` with `validation/lab_price_books.py`.
+  How the registered rule is read, fixed now:
+  1. A week is Monday to Sunday; its signal day is its last real session (a
+     Friday holiday moves it to Thursday). The last, unfinished week is
+     never a signal.
+  2. "The bottom 10% (50 names)" is held as the bottom 10% of the names
+     ranked, but never fewer than 50 (and never more than were ranked), so
+     a universe short of 500 does not shrink the book below the registered
+     50 names. With the full 500 the two readings agree.
+  3. A name is ranked only when all 6 closes of its 5-session window are
+     present; a gap is never a return.
+  4. The read starts on the later of the two arms' first fills, so d_t is
+     never read while one arm is still in cash.
+  5. The earnings-week cut (exploratory) needs the FMP `/earnings` events
+     cache that L7's coverage pass builds; until then the report says it
+     was not computed.
+  `--coverage-only` prints each arm's membership counts and name turnover and
+  computes no return; run it before the read.
