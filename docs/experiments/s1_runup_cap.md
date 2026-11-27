@@ -134,3 +134,15 @@ governs.
   counts, so a large share is visible.
 
 Shown in the webapp: Strategy Report Card → Rule testing (read-only).
+
+## Dated notes
+
+- 2026-11-27: **Retired by the operator.** No read will be made.
+  - Why: the run-up cap (`PAPER_PIPELINE_MAX_RUNUP_20D`) has defaulted to 0
+    (off) since the S3 no-caps re-base on 2026-11-25. With the cap off, no BUY
+    is withheld as `runup_20d_above_max`, so the skipped group gets no new
+    rows and the study cannot reach its floors.
+  - S3's arm C already tests putting the cap back (0.10), on the shadow
+    ledger and as a paper sleeve, with its own pre-registered read.
+  - Nothing above is edited. No arm, metric or threshold changed, and no
+    outcome was read. Rows already logged stay in the entry-decision log.

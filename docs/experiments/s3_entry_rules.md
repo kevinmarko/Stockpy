@@ -1012,3 +1012,30 @@ Dated and append-only.
   amendment above, this is an exit change applied identically to every arm's
   sleeve (A–H), to live and to the shadow's legs; entries, the arms, the metrics, the read point and
   the hard stop are unchanged.
+- **2026-11-27, a `None` sleeve result: the stricter reading governs (docs
+  only; resolves a contradiction in this file).** Three places still describe
+  a `None` sleeve check as harmless: the sleeve read's own definition ("It is
+  None (never a veto) when ..."), the Stage 3 "The sleeve veto" bullet ("None
+  (D, E, capacity-bound, too little evidence) is not a veto"), and the
+  lost-evidence text ("The sleeve check is None ('re-read later'), never a
+  veto"). They describe the behavior before 2026-11-25. An earlier dated note
+  (amendment of 2026-11-25, backlog F2) already says None no longer lets
+  auto-adoption go ahead. Both are true in their own sense, and this note
+  fixes how to read them:
+  - "Never a veto" means only that a `None` is not a contradiction: the
+    sleeve read does not set `sleeve_contradicts` to True, and the verdict the
+    read prints is unchanged.
+  - Stage 3 does not let a `None` through. A frozen sleeve read that could
+    not decide for the arm is **`refused: sleeve_undecided`**. Auto-adoption
+    fails closed, and the operator decides by hand or lets the ADOPT read
+    expire. This is what the code does
+    (`execution/rule_study_promotion.py::_sleeve_state` returns `undecided`
+    for a `None`, and the check blocks adoption) and what `docs/RUNBOOK.md`
+    §3.21 documents (`refused: sleeve_undecided`).
+  - The one exception stays: a sizing-only arm (D, E), confirmed against the
+    registry, has no sleeve check and passes (`no sleeve (sizing-only arm)`).
+  - "Re-read later" is not automatic: the sleeve read is frozen once, so a
+    `None` stays `None`. Where an older line says it will be re-read, it will
+    not be.
+  The arms, metrics, planned n, read points and the sleeve read itself are
+  unchanged.
