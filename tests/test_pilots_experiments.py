@@ -452,9 +452,36 @@ def test_detail_filters_by_strategy_and_orders_newest_first(monkeypatch):
     assert [p["cum_realized_pnl"] for p in d["control_curve"]] == [pytest.approx(-2.0), pytest.approx(-4.0)]
     assert d["control_sleeve_id"] == "module/control_random"
     assert d["partial_fills"] == {"orders": 3, "partial": 2, "reason": None}
-    assert d["impact"]["bps"] is None and d["impact"]["reason"]
+    # No stored fill context on these orders: a reason, never 0 bps.
+    assert d["impact"]["bps"] is None and d["impact"]["orders"] == 3 and d["impact"]["measured"] == 0
+    assert "recorded a fill context" in d["impact"]["reason"]
     assert d["independence"]["effective_n"] is None and d["backtest"]["sharpe"] is None
     json.dumps(d, allow_nan=False)
+
+
+def test_detail_impact_from_stored_fill_contexts():
+    """The drawer's impact comes from the sleeve's own filled orders' stored
+    fill contexts (notional-weighted), never another sleeve's."""
+    from sqlalchemy import insert
+
+    from data.paper_account_store import PaperOrder
+
+    store = _main_store()
+    _insert_closed(store.engine, "module/momentum", 1, pnl=5.0)
+    with store.engine.begin() as conn:
+        for i, (sid, q, bps) in enumerate([("module/momentum", 100, 2.0), ("module/momentum", 300, 6.0),
+                                           ("main_pipeline", 100, 50.0)]):
+            conn.execute(insert(PaperOrder.__table__).values(
+                client_order_id=f"fc-{i}", symbol="AAA", side="buy", qty=q, filled_qty=q,
+                filled_avg_price=10.0, status="filled", strategy_id=sid, timestamp=_T0,
+                fill_context_json=json.dumps({"impact_bps": bps, "impact_note": None,
+                                              "adv_shares": 10_000, "filled_qty": q})))
+    store.release()
+
+    imp = ex.compute_experiment_detail("module/momentum")["impact"]
+    assert imp["bps"] == pytest.approx(5.0) and imp["bps_median"] == pytest.approx(4.0)
+    assert imp["adv_participation"] == pytest.approx(0.02)
+    assert imp["measured"] == 2 and imp["orders"] == 2 and imp["reason"] is None
 
 
 def test_detail_main_pipeline_independence_from_readiness(monkeypatch):

@@ -87,8 +87,6 @@ describe("Diagnostics bench", () => {
       expect(it).toHaveTextContent("—");
       expect(it).not.toHaveTextContent(/\b0\b/);
     }
-    const fill = await screen.findByTestId("diag-headline-fill_realism");
-    expect(fill).toHaveTextContent("—");
   });
 
   it("shows an artifact's age reason while still serving its numbers", async () => {
@@ -106,6 +104,9 @@ describe("Diagnostics bench", () => {
     expect(inf).toHaveTextContent("Sessions38");
     const fill = await screen.findByTestId("diag-headline-fill_realism");
     expect(fill).toHaveTextContent("Partial-fill share1.4%");
+    // Impact from the stored per-order fill contexts: bps, and ADV participation as a fraction.
+    expect(fill).toHaveTextContent("Impact (notional-weighted)2.90 bps");
+    expect(fill).toHaveTextContent("ADV participation (median)0.4%");
   });
 
   it("an available artifact keeps its refresh command collapsed under a disclosure; a missing one shows it open", async () => {

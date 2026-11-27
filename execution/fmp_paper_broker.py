@@ -41,6 +41,7 @@ submits equity market orders exclusively):
 """
 
 import asyncio
+import json
 import logging
 import math
 import time
@@ -65,6 +66,46 @@ from data import fmp_client
 from settings import settings
 
 logger = logging.getLogger("FMPPaperBroker")
+
+#: Upper bound on the stored fill context (paper_orders.fill_context_json).
+#: Above it the free-text notes are cut first; the numbers are always kept.
+_FILL_CONTEXT_MAX_CHARS = 8192
+
+
+def _json_safe(value):
+    """``value`` with every non-finite float replaced by None (recursively), so
+    the stored JSON is strict (no NaN/Infinity a JavaScript reader rejects) and
+    an unmeasured number stays null, never a sentinel."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
+
+
+def _fill_context_json(fill_context) -> Optional[str]:
+    """``OrderResult.fill_context`` as the JSON stored on the filled
+    ``paper_orders`` row, or None (nothing to store, or it could not be
+    serialized: logged, and the fill goes ahead without it). Never raises."""
+    if not isinstance(fill_context, dict) or not fill_context:
+        return None
+    try:
+        safe = _json_safe(fill_context)
+        out = json.dumps(safe, sort_keys=True, default=str, allow_nan=False)
+        if len(out) > _FILL_CONTEXT_MAX_CHARS:
+            notes = safe.get("notes") if isinstance(safe.get("notes"), list) else []
+            safe["notes"] = [str(n)[:200] for n in notes[:5]] + ["(notes truncated)"]
+            out = json.dumps(safe, sort_keys=True, default=str, allow_nan=False)
+        if len(out) > _FILL_CONTEXT_MAX_CHARS:
+            logger.warning("FMPPaperBroker: fill context too large to store (%d chars)", len(out))
+            return None
+        return out
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"FMPPaperBroker: fill context not stored: {exc}")
+        return None
+
 
 def _short_kwargs(intent: OrderIntent, fill_price: float, qty: Optional[float] = None) -> dict:
     """``apply_fill`` kwargs for an intent allowed to open a short.
@@ -695,6 +736,12 @@ class FMPPaperBroker(BrokerBase):
         # Extended-hours session tag (paper_orders.order_kind); absent on the
         # regular path so that call is unchanged.
         kind_kwargs = {"order_kind": order_kind} if order_kind else {}
+        # The volume plan's fill context (cap, ADV, impact bps) on the order
+        # row, so fill-realism readers can report impact afterwards. Forwarded
+        # only when there is one; a failure to serialize is logged and the
+        # fill goes ahead without it.
+        _fc_json = _fill_context_json(fill_context)
+        fc_kwargs = {"fill_context_json": _fc_json} if _fc_json else {}
         success = await asyncio.to_thread(
             self.store.apply_fill,
             client_order_id=client_order_id,
@@ -711,6 +758,7 @@ class FMPPaperBroker(BrokerBase):
             **context_kwargs,
             **_short_kwargs(intent, fill_price, fill_qty),
             **({"ordered_qty": float(intent.qty)} if partial else {}),
+            **fc_kwargs,
         )
         
         if not success:

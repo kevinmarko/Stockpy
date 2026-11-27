@@ -364,6 +364,11 @@ class PaperOrder(Base):
     experiment_arm = Column(String(100), nullable=True)
     leg_group_id = Column(String(100), nullable=True)
     order_kind = Column(String(20), nullable=True)
+    # The paper broker's per-order fill context (OrderResult.fill_context:
+    # participation cap, ADV, square-root impact bps, notes) as JSON, on
+    # filled / partially filled rows from 2026-11 on. NULL = not recorded
+    # (an older row, a reject, or a caller with no context). Telemetry only.
+    fill_context_json = Column(Text, nullable=True)
     timestamp = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 
@@ -931,14 +936,26 @@ class PaperAccountStore:
             except Exception:
                 pass
             
+            # Each column is added only when it is missing. These used to be
+            # one try block: once strategy_id existed its ALTER raised and the
+            # four after it (order_kind included) were never attempted, so a
+            # ledger that predated them never got them.
             try:
-                conn.execute(text("ALTER TABLE paper_orders ADD COLUMN strategy_id VARCHAR(100)"))
-                conn.execute(text("ALTER TABLE paper_orders ADD COLUMN pilot_id VARCHAR(100)"))
-                conn.execute(text("ALTER TABLE paper_orders ADD COLUMN experiment_arm VARCHAR(100)"))
-                conn.execute(text("ALTER TABLE paper_orders ADD COLUMN leg_group_id VARCHAR(100)"))
-                conn.execute(text("ALTER TABLE paper_orders ADD COLUMN order_kind VARCHAR(20)"))
-            except Exception:
-                pass
+                insp = inspect(conn)
+                if insp.has_table("paper_orders"):
+                    have = {c["name"] for c in insp.get_columns("paper_orders")}
+                    for col, ddl in (
+                        ("strategy_id", "VARCHAR(100)"),
+                        ("pilot_id", "VARCHAR(100)"),
+                        ("experiment_arm", "VARCHAR(100)"),
+                        ("leg_group_id", "VARCHAR(100)"),
+                        ("order_kind", "VARCHAR(20)"),
+                        ("fill_context_json", "TEXT"),
+                    ):
+                        if col not in have:
+                            conn.execute(text(f"ALTER TABLE paper_orders ADD COLUMN {col} {ddl}"))  # nosec B608 -- fixed names
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"paper_orders column migration failed: {exc}")
 
             # Retrospective Learning Loop (M1): Migrate paper_closed_trades columns
             try:
@@ -2080,6 +2097,7 @@ class PaperAccountStore:
         close_reason: Optional[str] = None,
         exit_context_json: Optional[str] = None,
         ordered_qty: Optional[float] = None,
+        fill_context_json: Optional[str] = None,
     ) -> bool:
 
         """
@@ -2091,6 +2109,11 @@ class PaperAccountStore:
         participation-capped partial fill, ``status="partially_filled"``; the
         remainder is cancelled). ``paper_orders.qty`` records it and
         ``filled_qty`` records ``qty``. None = the order filled in full.
+
+        ``fill_context_json`` (keyword-only, default None): the broker's
+        per-order fill context (``OrderResult.fill_context``) as a JSON string,
+        stored on the filled row only (``paper_orders.fill_context_json``).
+        Reject rows never carry it. Telemetry: it changes nothing else.
 
         ``collateral_required``, when provided, is checked against available cash
         before a short position is opened or increased (mirroring the check
@@ -2378,7 +2401,8 @@ class PaperAccountStore:
                     _ordered = qty
             except (TypeError, ValueError):
                 _ordered = qty
-            self._insert_order(session, client_order_id, symbol, side, _ordered, qty, fill_price, status, target_qty, strategy_id, pilot_id, experiment_arm, leg_group_id, order_kind)
+            _fc = fill_context_json if isinstance(fill_context_json, str) and fill_context_json else None
+            self._insert_order(session, client_order_id, symbol, side, _ordered, qty, fill_price, status, target_qty, strategy_id, pilot_id, experiment_arm, leg_group_id, order_kind, fill_context_json=_fc)
             return True
 
     def apply_multi_leg_fill(
@@ -4345,7 +4369,7 @@ class PaperAccountStore:
         po = session.query(PaperOrder).filter_by(client_order_id=client_order_id).first()
         return po is not None and str(getattr(po.status, "value", po.status)) in _TERMINAL_FILL_STATUSES
 
-    def _insert_order(self, session, client_order_id, symbol, side, qty, filled_qty, fill_price, status, target_qty=None, strategy_id=None, pilot_id=None, experiment_arm=None, leg_group_id=None, order_kind=None):
+    def _insert_order(self, session, client_order_id, symbol, side, qty, filled_qty, fill_price, status, target_qty=None, strategy_id=None, pilot_id=None, experiment_arm=None, leg_group_id=None, order_kind=None, fill_context_json=None):
         # We use a derived broker_order_id
         broker_order_id = f"FMP-{client_order_id}"
         
@@ -4366,6 +4390,7 @@ class PaperAccountStore:
                 experiment_arm=experiment_arm,
                 leg_group_id=leg_group_id,
                 order_kind=order_kind,
+                fill_context_json=fill_context_json,
                 timestamp=datetime.now(timezone.utc).replace(tzinfo=None)
             )
             session.add(po)
@@ -4390,6 +4415,7 @@ class PaperAccountStore:
             if experiment_arm: po.experiment_arm = experiment_arm
             if leg_group_id: po.leg_group_id = leg_group_id
             if order_kind: po.order_kind = order_kind
+            if fill_context_json: po.fill_context_json = fill_context_json
 
     @staticmethod
     def _bridge_exclusion_reason(pos: PaperPosition, trade_id: Any = None) -> Optional[str]:
