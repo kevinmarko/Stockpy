@@ -1,0 +1,528 @@
+"""M1: does each signal module beat a random pick? The read's library.
+
+Pre-registration: ``docs/experiments/m1_module_sleeves.md`` (REGISTERED
+2026-11-27). Plan: ``.claude/study_automation_d1_implementation_plan.md`` Part 1.
+The CLI that freezes the read is ``scripts/module_sleeve_read.py``.
+
+What is read. The module sleeves' closed paper round trips
+(``paper_closed_trades``, ``strategy_id`` ``module/<name>``, written by
+``execution/module_sleeves.py``), each of the 18 registered modules against
+the random control ``module/control_random``. The primary metric is the round
+trip's net return on its entry notional, ``realized_pnl_pct`` (net of both
+sides' costs; ``PaperAccountStore._record_closed_trade``), in percent points.
+Partial closes of one position (same strategy, symbol, side, ``entry_ts``) are
+merged into one round trip (``model_trade_policy.merge_round_trips``).
+
+Which trips count (:func:`study_trips`). Entered on an ET session after the
+registration date (2026-11-27), closed (the trip's last close row is not a
+partial close), long, with a measured return. Every dropped trip is counted by
+reason, never silently lost (CONSTRAINT #4).
+
+Read point (:func:`read_point`). D* = the ET exit date of the control's 120th
+measured trip; the read day R = D* when it is on or before the hard stop
+(2027-11-26, 52 weeks after sign-off), else the hard stop. The read is due on
+the first run whose ET date is AFTER R, and it uses only trips that exited on
+or before R: the result does not depend on when the timer ran, and a close in
+R's post session is never missed.
+
+Before the read point only :func:`progress` is shown: counts and dates, no
+mean, no difference, no p, no verdict (``docs/experiments/README.md``, Rules).
+
+The read (:func:`build_read`), per module m, against the control:
+
+* ``n < 60`` -> UNDERPOWERED (p := 1). A control under 60 (only possible at the
+  hard stop) makes every module UNDERPOWERED.
+* D = mean(module) - mean(control), percent points.
+* Week-clustered bootstrap (:func:`cluster_bootstrap_p`): the clusters are the
+  ISO weeks of the ET entry date in which either group has a trip; each of
+  10,000 seeded draws takes that many weeks with replacement and both groups'
+  trips from them. A draw with no trip in one group is undefined, dropped and
+  counted; above 1% undefined the module is UNDERPOWERED (operator,
+  2026-11-27). p = the share of defined draws with D_b - D >= D (one-sided).
+* Holm step-down across all 18 (``rule_study_read.holm_adjust``; an
+  UNDERPOWERED module stays in m with p = 1).
+* PASS when the Holm-adjusted p < 0.05 and D > 0; otherwise NOT_DETECTED
+  ("not detected at about 3.7 points"), or UNDERPOWERED.
+
+Exploratory numbers (mean dollars per trip, Welch's t, the entry-session
+split) are labelled so and never enter a verdict. Two context items the study
+file asks for are not measurable and say so (``unavailable``).
+
+Report only: nothing here adopts, writes a setting or places an order. Pure
+functions except :func:`load_rows` (one read-only query). numpy at import;
+scipy and the Holm helper are imported where used.
+"""
+from __future__ import annotations
+
+import math
+from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from zoneinfo import ZoneInfo
+
+import numpy as np
+
+from execution.module_sleeve_ids import CONTROL_SLEEVE_ID, module_sleeve_id
+
+STUDY_ID = "m1_module_sleeves"
+DOC_PATH = "docs/experiments/m1_module_sleeves.md"
+
+#: The 18 registered modules, in the study file's order. m is fixed at sign-off:
+#: a module added later is not in this study.
+M1_MODULES: Tuple[str, ...] = (
+    "aroon_trend", "cross_sectional_momentum", "dividend_quality", "edge_garch",
+    "forecast_alignment", "graham_value", "lgbm_ranker", "macd_momentum",
+    "macro_regime", "multifactor", "news_catalyst", "regime_multiplier",
+    "relative_strength", "rsi2_mean_reversion", "rsi_extremes",
+    "sector_quality_rank", "sortino_drawdown", "timeseries_momentum",
+)
+M1_M = len(M1_MODULES)
+CONTROL_ID = CONTROL_SLEEVE_ID
+
+#: The sign-off date. Only trips entered on an ET session AFTER it count.
+REGISTERED_ON = date(2026, 11, 27)
+FIRST_ENTRY_DATE = REGISTERED_ON + timedelta(days=1)
+PLANNED_N = 120
+FLOOR_N = 60
+HARD_STOP = REGISTERED_ON + timedelta(weeks=52)
+
+DRAWS = 10_000
+SEED = 20261127
+ALPHA = 0.05
+#: Above this share of undefined bootstrap draws the module is UNDERPOWERED.
+MAX_UNDEFINED_SHARE = 0.01
+
+READ_DIRNAME = "module_sleeves"
+READ_FILENAME = "m1_read.json"
+NOTE_FILENAME = "m1_note.md"
+
+VERDICT_PASS = "PASS"
+VERDICT_NOT_DETECTED = "NOT_DETECTED"
+VERDICT_UNDERPOWERED = "UNDERPOWERED"
+
+REASON_POINT = "control_reached_planned_n"
+REASON_HARD_STOP = "hard_stop"
+
+DROP_REASONS: Tuple[str, ...] = (
+    "entry_ts_unknown", "before_registration", "still_open", "not_long",
+    "exit_ts_unknown", "return_unmeasured",
+)
+
+#: The study file's two context items that no stored data can answer.
+UNAVAILABLE: Dict[str, str] = {
+    "entries_against_plan": ("unavailable: OUTPUT_DIR/module_sleeves/module_sleeve_targets.json keeps "
+                             "only the latest session's plan, so planned entries per sleeve are not stored"),
+    "regime_share": "unavailable: no dated HMM regime series is stored",
+}
+
+_ET = ZoneInfo("America/New_York")
+
+
+def _et() -> ZoneInfo:
+    return _ET
+
+
+def sleeve_ids() -> List[str]:
+    """The 18 module sleeve ids, then the control."""
+    return [module_sleeve_id(m) for m in M1_MODULES] + [CONTROL_ID]
+
+
+def read_path(output_dir: Optional[Any] = None) -> Path:
+    """``OUTPUT_DIR/module_sleeves/m1_read.json`` (the path the study registers)."""
+    if output_dir is None:
+        from settings import settings  # noqa: PLC0415
+
+        output_dir = settings.OUTPUT_DIR
+    return Path(output_dir) / READ_DIRNAME / READ_FILENAME
+
+
+def note_path(output_dir: Optional[Any] = None) -> Path:
+    return read_path(output_dir).with_name(NOTE_FILENAME)
+
+
+def today_et(now: Optional[datetime] = None) -> date:
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return now.astimezone(_et()).date()
+
+
+def load_rows(store: Any = None) -> List[Dict[str, Any]]:
+    """The 19 sleeves' closed-trade rows (one read-only query, partial-close
+    tags included). Raises on any database error: the caller reports "data
+    unavailable" and never freezes."""
+    if store is None:
+        from data.paper_account_store import PaperAccountStore  # noqa: PLC0415
+
+        store = PaperAccountStore(readonly=True)
+    return list(store.closed_trades_for_strategies(sleeve_ids()))
+
+
+# ---------------------------------------------------------------------------
+# Trips
+# ---------------------------------------------------------------------------
+
+def _utc(value: Any) -> Optional[datetime]:
+    if value is None:
+        return None
+    if hasattr(value, "to_pydatetime"):
+        try:
+            value = value.to_pydatetime()
+        except Exception:  # noqa: BLE001
+            return None
+    if not isinstance(value, datetime):
+        try:
+            value = datetime.fromisoformat(str(value))
+        except (TypeError, ValueError):
+            return None
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+def _finite(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def iso_week(d: date) -> str:
+    iso = d.isocalendar()
+    return f"{iso[0]}-W{iso[1]:02d}"
+
+
+def entry_session(entry_utc: datetime) -> str:
+    """"pre" / "regular" / "post" by the ET clock (exploratory split only):
+    before 09:30 ET pre; at or after the close (13:00 on an NYSE early-close
+    day, else 16:00) post. An unknown early-close reading counts 16:00."""
+    et = entry_utc.astimezone(_et())
+    if et.time() < time(9, 30):
+        return "pre"
+    close = time(16, 0)
+    try:
+        from shared.market_hours import nyse_early_close  # noqa: PLC0415
+
+        if nyse_early_close(et.date()) is True:
+            close = time(13, 0)
+    except Exception:  # noqa: BLE001 -- exploratory only
+        pass
+    return "post" if et.time() >= close else "regular"
+
+
+def study_trips(rows: Iterable[Mapping[str, Any]]) -> Dict[str, Any]:
+    """The study's round trips from closed-trade rows. Pure.
+
+    Returns ``{"trips": {sleeve_id: [trip, ...]}, "dropped": {sleeve_id:
+    {reason: n}}, "not_registered": {strategy_id: rows}}`` for every one of
+    the 19 sleeves (an empty list is a real zero). A trip is ``{"strategy_id",
+    "symbol", "trade_id", "entry_ts", "exit_ts" (ISO UTC), "entry_date",
+    "exit_date" (ET dates), "week" (ISO week of the entry date), "ret_pct"
+    (percent points), "pnl" (dollars or None), "session", "rows"}``, sorted by
+    exit time then ``trade_id``."""
+    from execution.model_trade_policy import is_partial_close, merge_round_trips  # noqa: PLC0415
+
+    wanted = set(sleeve_ids())
+    trips: Dict[str, List[Dict[str, Any]]] = {sid: [] for sid in sleeve_ids()}
+    dropped: Dict[str, Dict[str, int]] = {sid: {r: 0 for r in DROP_REASONS} for sid in sleeve_ids()}
+    not_registered: Dict[str, int] = {}
+    keep: List[Dict[str, Any]] = []
+    for r in rows or []:
+        sid = str((r or {}).get("strategy_id") or "")
+        if sid in wanted:
+            keep.append(dict(r))
+        elif sid.lower().startswith("module/"):
+            not_registered[sid] = not_registered.get(sid, 0) + 1
+    for t in merge_round_trips(keep, strategy_key="strategy_id", qty_key="qty"):
+        sid = str(t.get("strategy_id"))
+        entry = _utc(t.get("entry_ts"))
+        if entry is None:
+            dropped[sid]["entry_ts_unknown"] += 1
+            continue
+        entry_date = entry.astimezone(_et()).date()
+        if entry_date <= REGISTERED_ON:
+            dropped[sid]["before_registration"] += 1
+            continue
+        if is_partial_close(t):
+            dropped[sid]["still_open"] += 1
+            continue
+        if str(t.get("side") or "").strip().lower() not in ("buy", "long"):
+            dropped[sid]["not_long"] += 1
+            continue
+        exit_ = _utc(t.get("exit_ts"))
+        if exit_ is None:
+            dropped[sid]["exit_ts_unknown"] += 1
+            continue
+        ret = _finite(t.get("realized_pnl_pct"))
+        if ret is None:
+            dropped[sid]["return_unmeasured"] += 1
+            continue
+        trips[sid].append({
+            "strategy_id": sid,
+            "symbol": str(t.get("symbol") or "").upper(),
+            "trade_id": t.get("trade_id"),
+            "entry_ts": entry.isoformat(),
+            "exit_ts": exit_.isoformat(),
+            "entry_date": entry_date,
+            "exit_date": exit_.astimezone(_et()).date(),
+            "week": iso_week(entry_date),
+            "ret_pct": 100.0 * ret,
+            "pnl": _finite(t.get("realized_pnl")),
+            "session": entry_session(entry),
+            "rows": int(t.get("round_trip_rows") or 1),
+        })
+    for lst in trips.values():
+        lst.sort(key=lambda x: (x["exit_ts"], _tid(x.get("trade_id"))))
+    return {"trips": trips, "dropped": dropped, "not_registered": not_registered}
+
+
+def _tid(v: Any) -> Tuple[int, Any]:
+    f = _finite(v)
+    return (0, f) if f is not None else (1, str(v))
+
+
+# ---------------------------------------------------------------------------
+# Read point and progress
+# ---------------------------------------------------------------------------
+
+def read_point(control_trips: Sequence[Mapping[str, Any]], today: date) -> Dict[str, Any]:
+    """``{"d_star", "read_day", "reason", "reached"}``. D* is the ET exit date
+    of the control's PLANNED_N-th measured trip (trips sorted by exit time,
+    then trade_id). R = D* when D* <= HARD_STOP, else HARD_STOP; None while
+    neither exists. ``reached`` = today is after R (R's own day is complete)."""
+    ordered = sorted(control_trips, key=lambda x: (x["exit_ts"], _tid(x.get("trade_id"))))
+    d_star = ordered[PLANNED_N - 1]["exit_date"] if len(ordered) >= PLANNED_N else None
+    if d_star is not None and d_star <= HARD_STOP:
+        r, why = d_star, REASON_POINT
+    elif d_star is not None or today > HARD_STOP:
+        r, why = HARD_STOP, REASON_HARD_STOP
+    else:
+        r, why = None, None
+    return {
+        "d_star": d_star.isoformat() if d_star is not None else None,
+        "read_day": r.isoformat() if r is not None else None,
+        "reason": why,
+        "reached": bool(r is not None and today > r),
+    }
+
+
+def progress(trip_set: Mapping[str, Any], today: date) -> Dict[str, Any]:
+    """Counts and dates only: trips per sleeve toward PLANNED_N, the drop
+    counts, weeks elapsed, the control's projected read date. No mean, no
+    difference, no p and no verdict."""
+    from shared.study_sample_eta import project_eta  # noqa: PLC0415
+
+    trips = trip_set["trips"]
+    sleeves = {sid: {"n": len(trips[sid]), "planned_n": PLANNED_N, "floor_n": FLOOR_N,
+                     "dropped": dict(trip_set["dropped"][sid])} for sid in sleeve_ids()}
+    ctrl = trips[CONTROL_ID]
+    rp = read_point(ctrl, today)
+    eta = project_eta([t["exit_date"] for t in ctrl], n=len(ctrl), planned_n=PLANNED_N, today=today,
+                      unit="round trips", start=FIRST_ENTRY_DATE, hard_stop=HARD_STOP)
+    return {
+        "study": STUDY_ID,
+        "doc_path": DOC_PATH,
+        "kind": "m1_progress",
+        "today_et": today.isoformat(),
+        "registered_on": REGISTERED_ON.isoformat(),
+        "first_entry_date": FIRST_ENTRY_DATE.isoformat(),
+        "hard_stop": HARD_STOP.isoformat(),
+        "weeks_elapsed": round(max(0.0, (today - FIRST_ENTRY_DATE).days / 7.0), 1),
+        "weeks_to_hard_stop": round(max(0.0, (HARD_STOP - today).days / 7.0), 1),
+        "m": M1_M,
+        "control_id": CONTROL_ID,
+        "sleeves": sleeves,
+        "not_registered": dict(trip_set.get("not_registered") or {}),
+        "read_point": rp,
+        "control_eta": eta,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Inference
+# ---------------------------------------------------------------------------
+
+def _week_arrays(weeks: List[str], trips: Sequence[Mapping[str, Any]]) -> Tuple[np.ndarray, np.ndarray]:
+    idx = {w: i for i, w in enumerate(weeks)}
+    s = np.zeros(len(weeks))
+    n = np.zeros(len(weeks))
+    for t in trips:
+        i = idx[t["week"]]
+        s[i] += float(t["ret_pct"])
+        n[i] += 1.0
+    return s, n
+
+
+def cluster_bootstrap_p(module_trips: Sequence[Mapping[str, Any]], control_trips: Sequence[Mapping[str, Any]],
+                        *, draws: int = DRAWS, seed: Any = SEED) -> Dict[str, Any]:
+    """One-sided week-clustered bootstrap p of "module beats the control".
+
+    Clusters: the ISO entry weeks in which either group has a trip. Each draw
+    takes that many weeks with replacement and BOTH groups' trips from them
+    (keeping the same-week correlation). A draw with no trip in one group is
+    undefined (dropped, counted). p = share of defined draws with
+    ``D_b - D >= D``. ``{"d", "p", "clusters", "defined_draws",
+    "undefined_draws", "undefined_share"}``; p None when no draw is defined."""
+    weeks = sorted({t["week"] for t in module_trips} | {t["week"] for t in control_trips})
+    d = (float(np.mean([t["ret_pct"] for t in module_trips])) - float(np.mean([t["ret_pct"] for t in control_trips]))
+         if module_trips and control_trips else None)
+    out: Dict[str, Any] = {"d": d, "p": None, "clusters": len(weeks), "draws": int(draws),
+                           "defined_draws": 0, "undefined_draws": int(draws), "undefined_share": 1.0}
+    if d is None or not weeks:
+        return out
+    sm, nm = _week_arrays(weeks, module_trips)
+    sc, nc = _week_arrays(weeks, control_trips)
+    rng = np.random.default_rng(seed)
+    pick = rng.integers(0, len(weeks), size=(int(draws), len(weeks)))
+    m_n, c_n = nm[pick].sum(axis=1), nc[pick].sum(axis=1)
+    ok = (m_n > 0) & (c_n > 0)
+    defined = int(ok.sum())
+    out.update(defined_draws=defined, undefined_draws=int(draws) - defined,
+               undefined_share=(int(draws) - defined) / float(draws))
+    if defined == 0:
+        return out
+    d_b = sm[pick][ok].sum(axis=1) / m_n[ok] - sc[pick][ok].sum(axis=1) / c_n[ok]
+    out["p"] = float(np.mean((d_b - d) >= d))
+    return out
+
+
+def _welch_p(a: Sequence[float], b: Sequence[float]) -> Tuple[Optional[float], Optional[str]]:
+    if len(a) < 2 or len(b) < 2:
+        return None, "fewer than 2 trips in a group"
+    if float(np.std(a, ddof=1)) < 1e-12 and float(np.std(b, ddof=1)) < 1e-12:
+        return None, "no variance in either group"
+    try:
+        from scipy import stats  # noqa: PLC0415
+
+        res = stats.ttest_ind(a, b, equal_var=False, alternative="greater")
+        p = _finite(res.pvalue)
+        return (p, None) if p is not None else (None, "undefined")
+    except Exception as exc:  # noqa: BLE001 -- exploratory only
+        return None, f"{type(exc).__name__}"
+
+
+def _dollars(trips: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    vals = [t["pnl"] for t in trips if t.get("pnl") is not None]
+    return {"mean_usd": float(np.mean(vals)) if vals else None, "n": len(vals),
+            "unmeasured": len(trips) - len(vals)}
+
+
+def _sessions(trips: Sequence[Mapping[str, Any]]) -> Dict[str, int]:
+    out = {"pre": 0, "regular": 0, "post": 0}
+    for t in trips:
+        out[t["session"]] = out.get(t["session"], 0) + 1
+    return out
+
+
+def build_read(trip_set: Mapping[str, Any], today: date, *, draws: int = DRAWS) -> Dict[str, Any]:
+    """The pre-registered read. Call only when :func:`read_point` is reached
+    (raises ``ValueError`` otherwise: no read is ever computed early)."""
+    from execution.rule_study_read import holm_adjust  # noqa: PLC0415
+
+    trips = trip_set["trips"]
+    rp = read_point(trips[CONTROL_ID], today)
+    if not rp["reached"]:
+        raise ValueError("M1 read point not reached: progress only")
+    r_day = date.fromisoformat(rp["read_day"])
+
+    def _window(lst: Sequence[Mapping[str, Any]]) -> List[Mapping[str, Any]]:
+        return [t for t in lst if t["exit_date"] <= r_day]
+
+    ctrl = _window(trips[CONTROL_ID])
+    n_c = len(ctrl)
+    ctrl_mean = float(np.mean([t["ret_pct"] for t in ctrl])) if ctrl else None
+    results: Dict[str, Dict[str, Any]] = {}
+    pvals: Dict[str, Optional[float]] = {}
+    for i, mod in enumerate(M1_MODULES):
+        sid = module_sleeve_id(mod)
+        mt = _window(trips[sid])
+        n_m = len(mt)
+        res: Dict[str, Any] = {
+            "strategy_id": sid, "n": n_m, "n_control": n_c,
+            "mean_pct": float(np.mean([t["ret_pct"] for t in mt])) if mt else None,
+            "d_pct": None, "p": None, "p_used": 1.0, "p_holm": None,
+            "clusters": None, "defined_draws": None, "undefined_draws": None, "undefined_share": None,
+            "verdict": None, "verdict_reason": None,
+        }
+        if n_c < FLOOR_N:
+            res.update(verdict=VERDICT_UNDERPOWERED,
+                       verdict_reason=f"control has {n_c} trips, under the {FLOOR_N} floor: not measured")
+        elif n_m < FLOOR_N:
+            res.update(verdict=VERDICT_UNDERPOWERED,
+                       verdict_reason=f"{n_m} trips, under the {FLOOR_N} floor: not measured")
+        else:
+            bs = cluster_bootstrap_p(mt, ctrl, draws=draws, seed=[SEED, i])
+            res.update(d_pct=bs["d"], p=bs["p"], clusters=bs["clusters"], defined_draws=bs["defined_draws"],
+                       undefined_draws=bs["undefined_draws"], undefined_share=bs["undefined_share"])
+            if bs["p"] is None or bs["undefined_share"] > MAX_UNDEFINED_SHARE:
+                res.update(verdict=VERDICT_UNDERPOWERED,
+                           verdict_reason=(f"{bs['undefined_draws']} of {bs['draws']} bootstrap draws had an "
+                                           f"empty group (above {MAX_UNDEFINED_SHARE:.0%}): not measured"))
+            else:
+                res["p_used"] = bs["p"]
+        pvals[mod] = res["p_used"]
+        results[mod] = res
+    adj = holm_adjust(pvals)
+    for mod, res in results.items():
+        res["p_holm"] = adj.get(mod)
+        if res["verdict"] is not None:
+            continue
+        if res["p_holm"] is not None and res["p_holm"] < ALPHA and res["d_pct"] is not None and res["d_pct"] > 0:
+            res.update(verdict=VERDICT_PASS,
+                       verdict_reason=f"Holm-adjusted p {res['p_holm']:.4f} < {ALPHA} and D > 0")
+        else:
+            res.update(verdict=VERDICT_NOT_DETECTED,
+                       verdict_reason="no edge detected at this n (minimum detectable about 3.7 points per trip); "
+                                      "not evidence that the module does not work")
+    exploratory: Dict[str, Any] = {"note": "exploratory: never part of a verdict"}
+    ctrl_ret = [t["ret_pct"] for t in ctrl]
+    exploratory["control"] = {"dollars": _dollars(ctrl), "sessions": _sessions(ctrl)}
+    for mod in M1_MODULES:
+        mt = _window(trips[module_sleeve_id(mod)])
+        wp, wr = _welch_p([t["ret_pct"] for t in mt], ctrl_ret)
+        exploratory[mod] = {"dollars": _dollars(mt), "sessions": _sessions(mt),
+                            "welch_p": wp, "welch_reason": wr}
+    passing = [m for m in M1_MODULES if results[m]["verdict"] == VERDICT_PASS]
+    return {
+        "study": STUDY_ID,
+        "doc_path": DOC_PATH,
+        "kind": "m1_read",
+        "report_only": True,
+        "today_et": today.isoformat(),
+        "read_day": rp["read_day"],
+        "read_point_reason": rp["reason"],
+        "d_star": rp["d_star"],
+        "registered_on": REGISTERED_ON.isoformat(),
+        "first_entry_date": FIRST_ENTRY_DATE.isoformat(),
+        "hard_stop": HARD_STOP.isoformat(),
+        "planned_n": PLANNED_N,
+        "floor_n": FLOOR_N,
+        "m": M1_M,
+        "modules": list(M1_MODULES),
+        "control_id": CONTROL_ID,
+        "alpha": ALPHA,
+        "seed": SEED,
+        "draws": int(draws),
+        "max_undefined_share": MAX_UNDEFINED_SHARE,
+        "control": {"n": n_c, "mean_pct": ctrl_mean},
+        "results": results,
+        "passing": passing,
+        "underpowered": [m for m in M1_MODULES if results[m]["verdict"] == VERDICT_UNDERPOWERED],
+        "dropped": {sid: dict(v) for sid, v in trip_set["dropped"].items()},
+        "trips_after_read_day": {sid: len(lst) - len(_window(lst)) for sid, lst in trips.items()},
+        "not_registered": dict(trip_set.get("not_registered") or {}),
+        "exploratory": exploratory,
+        "unavailable": dict(UNAVAILABLE),
+    }
+
+
+def frozen_identity_problem(frozen: Any) -> Optional[str]:
+    """Why a stored file is not this study's read (None when it is)."""
+    if not isinstance(frozen, dict):
+        return "not a JSON object"
+    if frozen.get("study") != STUDY_ID or frozen.get("kind") != "m1_read":
+        return "not an M1 read"
+    if list(frozen.get("modules") or []) != list(M1_MODULES):
+        return "registered module list differs"
+    return None

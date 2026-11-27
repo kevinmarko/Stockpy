@@ -182,3 +182,36 @@ verdict (`validation/harness.py`'s gate still applies).
   note here with the date; round trips entered after that session's date are
   the study's sample.
 - 2026-11-27: **signed off by the operator** ("Sign off all four"), before any M1 data was read. Registered as written above; nothing above is edited by this note. The registration date is 2026-11-27, so only round trips **entered on or after 2026-11-28** (the first ET session after sign-off) count toward the read.
+- 2026-11-27, later: **method details the file left to the code, fixed before any M1 data was read**
+  (written on 2026-11-27, before the first counting session, 2026-11-30; the reader's tests run on
+  synthetic trips only, and before its read point the reader shows counts only). Nothing above is edited by this note. Code: `execution/module_sleeve_study.py`,
+  `scripts/module_sleeve_read.py` (study automation D1 PR 1).
+  - **Empty-group bootstrap draws (operator answer, 2026-11-27).** A draw whose weeks hold no trip of
+    the module or no trip of the control is undefined: it is dropped and counted. A module with more
+    than 1% of its 10,000 draws undefined is UNDERPOWERED (p = 1 in Holm).
+  - **The read day and its window.** The read day is the ET exit date of the control's 120th closed
+    round trip (by exit time, then trade id), or the hard stop 2027-11-26 if that comes first. The read
+    freezes on the first run after that day and uses only trips that exited on or before it, so a late
+    timer run gives the same read and a close in that day's after-hours session is not missed.
+  - **A control under 60 trips** (only possible at the hard stop) makes every module UNDERPOWERED:
+    there is no measured control to compare with.
+  - **Which trips count.** Partial closes are merged into one round trip. A trip whose last close row
+    is a partial close is still open and is left out. A trip with no entry time, a short, or a return
+    that cannot be measured is left out and counted by reason, never counted as 0. The entry date is
+    the America/New_York date of `entry_ts`.
+  - **Seed:** 20261127, with each module's draws seeded by `[20261127, its index in the list above]`.
+    The p-value is the share of defined draws with D_b − D ≥ D.
+  - **Disclosures (operator, 2026-11-27):**
+    - `signals/dynamic_weights.py` already feeds each module sleeve's excess over the control into the
+      live signal weights (a factor within 0.75 to 1.25). The sleeves pick names by raw module score
+      (`execution/module_sleeves.py::select_top_k`), so this does not change M1's sample, but it is a
+      machine use of M1's data before the read.
+    - The sleeves trade the pre- and post-market paper sessions too (since 2026-11-25), not regular
+      hours only as "Costs" above says. The read reports each group's trips by entry session as an
+      exploratory split; it does not change the rule.
+    - Two context items asked for above cannot be measured, and the read says "unavailable": each
+      sleeve's entries against its plan (the targets file keeps only the latest session) and each
+      group's HMM regime share (no dated regime series is stored).
+  - **Screens (operator answer, 2026-11-27).** Until this read is frozen, the module-sleeve screens
+    will show module-vs-control numbers only on trips entered by 2026-11-27, labelled as already-seen
+    data (a later PR, server-side).

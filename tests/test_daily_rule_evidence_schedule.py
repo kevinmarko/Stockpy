@@ -1,8 +1,8 @@
 """Pins the daily rule-evidence launchd timer (scripts/com.investyo.daily-rule-evidence.plist).
 
-It must run, weekdays after the close, exactly the two A/B/C evidence scripts
-(the entry-decision outcome fill, then the rule-study report), never at load,
-and both scripts must exist. Every plist under scripts/ is also linted by
+It must run, weekdays after the close, the entry-decision outcome fill, the
+rule-study report, the promotion and then M1's read (report only), never at
+load, and every script must exist. Every plist under scripts/ is also linted by
 tests/test_nightly_local_ci_schedule.py.
 """
 from __future__ import annotations
@@ -31,14 +31,18 @@ def test_runs_weekdays_after_the_close():
     assert all((s["Hour"], s["Minute"]) == (18, 15) for s in slots)
 
 
-def test_runs_the_fill_then_the_report_then_the_promotion_and_all_exist():
+def test_runs_the_fill_then_the_report_then_the_promotion_then_m1_and_all_exist():
     cmd = _load()["ProgramArguments"][-1]
     fill = cmd.index("scripts/fill_entry_decision_outcomes.py")
     report = cmd.index("scripts/rule_study_report.py")
     promotion = cmd.index("scripts/rule_study_promotion.py")
+    m1 = cmd.index("scripts/module_sleeve_read.py")
     assert fill < report < promotion  # the report freezes the read the promotion acts on
+    assert promotion < m1  # M1 is report only and independent: last, so it never delays the others
+    assert cmd.count("scripts/module_sleeve_read.py") == 1
     assert "--dry-run" not in cmd
-    for name in ("fill_entry_decision_outcomes.py", "rule_study_report.py", "rule_study_promotion.py"):
+    for name in ("fill_entry_decision_outcomes.py", "rule_study_report.py", "rule_study_promotion.py",
+                 "module_sleeve_read.py"):
         assert (REPO / "scripts" / name).is_file()
 
 
