@@ -145,3 +145,43 @@ def summarize_fill_impact(rows: Iterable[Sequence[Any]]) -> Dict[str, Any]:
         "adv_participation_max": max(parts) if parts else None,
         "reason": reason,
     }
+
+
+def order_fill_summary(fill_context: Any, filled_qty: Any = None) -> Optional[Dict[str, Any]]:
+    """One order's stored fill context (already parsed, e.g. by
+    ``PaperAccountStore.get_full_orders``) as the Paper Broker order list shows
+    it, or None when the order has no recorded context.
+
+    ``impact_bps`` is set only when measured (finite, >= 0); otherwise
+    ``impact_reason`` says why (the broker's ``impact_note``, or impact not
+    modelled). ``adv_participation`` is ``filled_qty / adv_shares`` when both
+    are known. ``capped`` is True when the participation cap filled less than
+    was ordered."""
+    if not isinstance(fill_context, dict):
+        return None
+    fc = fill_context
+    bps = _nonneg(fc.get("impact_bps"))
+    if bps is not None:
+        reason: Optional[str] = None
+    elif "impact_note" not in fc:
+        reason = NOT_MODELLED_NOTE
+    else:
+        reason = str(fc.get("impact_note") or "impact not measured")
+    qty = _pos(filled_qty)
+    if qty is None:
+        qty = _pos(fc.get("filled_qty"))
+    adv = _pos(fc.get("adv_shares"))
+    ordered = _pos(fc.get("ordered_qty"))
+    notes = fc.get("notes")
+    return {
+        "impact_bps": bps,
+        "impact_reason": reason,
+        "adv_participation": (qty / adv) if (qty is not None and adv is not None) else None,
+        "adv_shares": adv,
+        "cap_qty": _nonneg(fc.get("cap_qty")),
+        "cap_basis": fc.get("cap_basis") if isinstance(fc.get("cap_basis"), str) else None,
+        "cap_budget": fc.get("cap_budget") if isinstance(fc.get("cap_budget"), str) else None,
+        "capped": (qty < ordered - 1e-9) if (qty is not None and ordered is not None) else None,
+        "liquidity_tier": fc.get("liquidity_tier") if isinstance(fc.get("liquidity_tier"), str) else None,
+        "notes": [str(n) for n in notes] if isinstance(notes, list) else [],
+    }

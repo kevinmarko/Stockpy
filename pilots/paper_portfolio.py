@@ -637,6 +637,12 @@ def compute_position_detail(symbol: str, *, store: Any = None, now: Optional[dat
             orders = [o for o in store.get_full_orders(limit=_ORDERS_SCAN_LIMIT)
                       if str(o.get("symbol", "")).upper() == sym][:DETAIL_ORDERS_LIMIT]
             _enrich(orders, store, "enrich_orders")
+            # Same order shape as GET /pilots/paper-broker/orders: the stored
+            # fill context summarized as ``fill`` (pilots.fill_impact).
+            from pilots.fill_impact import order_fill_summary
+
+            for o in orders:
+                o["fill"] = order_fill_summary(o.pop("fill_context", None), o.get("filled_qty"))
         except Exception as exc:  # noqa: BLE001
             orders = []
             errors.append(f"orders unreadable: {_err(exc)}")

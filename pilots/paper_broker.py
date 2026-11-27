@@ -184,11 +184,17 @@ def get_positions(ledger: str = "main") -> List[Dict[str, Any]]:
 def get_orders(status: Optional[str] = None, limit: int = 100,
                ledger: str = "main") -> List[Dict[str, Any]]:
     """Recent paper orders on ``ledger``, each with its session and fill quote
-    (pilots.paper_sessions)."""
+    (pilots.paper_sessions) and ``fill``: the stored fill context summarized
+    (impact bps or the reason there is none, ADV participation, cap;
+    pilots.fill_impact.order_fill_summary), None when not recorded."""
+    from pilots.fill_impact import order_fill_summary
     from pilots.paper_sessions import enrich_orders
 
     store = _read_store(ledger)
-    return enrich_orders(store.get_full_orders(status=status, limit=limit), store)
+    orders = enrich_orders(store.get_full_orders(status=status, limit=limit), store)
+    for o in orders:
+        o["fill"] = order_fill_summary(o.pop("fill_context", None), o.get("filled_qty"))
+    return orders
 
 
 def get_closed_trades(symbol: Optional[str] = None, limit: int = 100,
