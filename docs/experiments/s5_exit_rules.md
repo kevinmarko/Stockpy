@@ -1,0 +1,204 @@
+# S5: trailing stop and time stop
+
+Status: **PROPOSED 2026-11-27, awaiting operator sign-off; no data has been read.**
+**QUEUED** (queue position 3 of 3: S4, then S6, then S5; see "Queue" below).
+Template and rules: [README.md](README.md).
+
+## Question
+
+Would main_pipeline's paper trades earn more per entry with (B) a trailing
+stop or (C) a time stop added to the live exits than with the live exits
+alone?
+
+The live exits today are a signal exit (SELL, TRIM, RISK REDUCE or AVOID) and
+the fixed protective stop at entry price − `PAPER_PIPELINE_ATR_STOP_MULTIPLE`
+(2.5) × ATR(14) (`execution/paper_entry_rules.py::evaluate_atr_stop`). Of the
+first 32 closed trades, 26 exited on `signal_risk_reduce` (S2's file). So most
+holds end on a signal, and the stop and any time limit act on the rest.
+
+Operator answer 3 (2026-11-27): test both.
+
+## Evidence source
+
+The rule-study shadow ledger (`rule_shadow_legs`, `execution/rule_shadow.py`,
+`RuleShadowStep`), as S2: for every new main_pipeline paper entry, one virtual
+leg per arm, anchored on main_pipeline's own entry price and entry ATR,
+evaluated every cycle on the same dashboard row and price. No paper capital;
+the paper account, track record and Kelly are untouched.
+
+## Arms
+
+| Arm | Exit rules | Role |
+|-----|-----------|------|
+| A | signal exit, then the fixed ATR stop at 2.5× | control: the shadow replica of the live rule |
+| B | signal exit, then a **trailing** stop at 2.5×ATR below the highest price seen since entry | trailing |
+| C | signal exit, then the fixed 2.5× ATR stop, plus a **time stop** at 20 sessions | time stop |
+
+Each treatment arm changes one rule from A.
+
+- **B, trailing.** Stop level = high-water mark − 2.5 × entry ATR. The
+  high-water mark starts at the entry price and is the highest dashboard
+  `Price` seen on any cycle the leg was evaluated; it only rises. At entry B's
+  stop equals A's, so the arms diverge only after price has risen. It can only
+  tighten relative to A, never loosen. The mark ignores a price that fails the
+  live bad-price guard (price / entry below `STOP_MIN_PRICE_RATIO` 0.5 or above
+  `STOP_MAX_PRICE_RATIO` 2.0), as the live stop does, so an unadjusted split
+  cannot set a false peak. The trailing multiple is the live
+  `PAPER_PIPELINE_ATR_STOP_MULTIPLE`; why 2.5 below.
+- **C, time stop.** The leg is closed at the first cycle on or after the 20th
+  NYSE session after the entry session (the entry session is session 0), at
+  that cycle's row `Price`, with close reason `time_stop`. Signal exit and the
+  fixed 2.5× stop still apply first.
+
+**Why these numbers.**
+
+- B uses 2.5, not a looser or tighter number, so that the only difference from
+  A is the ratchet. A different multiple would also move S2's question (is 2.0
+  or 3.5 better than 2.5), and the two studies would be confounded.
+- C uses 20 sessions because main_pipeline's holds are signal-driven and not
+  capped, so a time stop only bites on a position that neither the signal nor
+  the stop has closed. Twenty sessions is about a month, the same as the
+  longest horizon the entry-decision log fills (20 days) and the run-up
+  window. A shorter limit such as 10 (the module sleeves' cap) would cut
+  positions that the live rule would still hold, and would test a different
+  idea. The number is a judgment, not measured: no hold-time distribution
+  was read.
+
+Arm A is also a validity check: its exits must match the real main_pipeline
+closes for the same entries (see "What counts as inconclusive").
+
+While the live `PAPER_PIPELINE_ATR_STOP_MULTIPLE` is not 2.5, the study opens
+no new legs. If S2 adopts a different multiple before S5 activates, a dated
+note sets B's trailing multiple and A's stop to that value before any data;
+the arms then still differ in one rule.
+
+## Primary metric
+
+Per entry i, d_X,i = net return of arm X's leg − net return of arm A's leg,
+in percent, for X in {B, C}. Net return is the round-trip return after the
+paper cost model (`rule_shadow.leg_returns`). A leg still open at the read is
+marked to market at its last seen price (the S2 rule).
+
+Secondary, exploratory only: holding days, return per capital-day, the
+divergence rate, and the 5th-percentile trade.
+
+## Unit of analysis and inference
+
+Identical to S2:
+
+- **Unit:** one main_pipeline entry, paired across arms.
+- **Cohort:** the first 120 entries by entry date after activation, fixed in
+  advance so slow-to-close legs are not dropped.
+- **Zeros:** most pairs have d = 0 (both arms exit on the same signal in the
+  same cycle), so no normality assumption.
+- **Clustering and test:** the mean of d_X with a sign-flip (wild cluster)
+  bootstrap over entry ISO weeks, 10,000 draws, seeded, reporting the
+  one-sided 97.5% lower bound (Bonferroni over two arms: 0.05 overall).
+- **Tail check:** each arm's 5th-percentile trade against A's.
+
+`row_lost` legs are excluded from pairs and counted; above 10% of any arm's
+legs the report says so next to the verdict.
+
+## Minimum n, with the power math
+
+The assumptions are not yet measured. A pre-read replay of A's past entries
+on daily bars can estimate them before the read. It is never the verdict.
+
+- Per-trade sd about 7.9%.
+- **B, trailing.** Divergence rate p about 30%: any position that rose by more
+  than 2.5 ATR and then fell back by that much before a signal. More than S2's
+  assumed 25% because a ratchet also bites winners, not only losers.
+  sigma_d about sqrt(0.30) × 7% = 3.8%.
+- **C, time stop.** p about 15%: only positions held 20 sessions without a
+  signal or stop. sigma_d about sqrt(0.15) × 7% = 2.7%.
+- One-sided alpha = 0.025 per arm and 80% power: n = 7.85 × (sigma_d / delta)².
+  - B, delta = 1.0 point: n = 113.
+  - C, delta = 1.0 point: n = 57.
+- **Planned n: 120 entries, with at least 25 divergent pairs per arm.** That
+  detects delta of about 0.97 points for B and about 0.69 points for C.
+- Pace: 35 entries in main_pipeline's first 8 weeks, about 4.4 a week. 120
+  entries is about 27 weeks. The no-caps re-base of 2026-11-25 may raise the
+  pace; it is not measured yet.
+- Week clustering costs power that this calculation does not correct for.
+- **Queued study:** this assumes collection starts at activation, not at
+  registration.
+
+## One fixed-horizon read
+
+- **Read point:** the first cycle after entry 120 has opened its legs and
+  every arm has at least 25 divergent pairs.
+- **Hard stop:** 30 weeks after activation. If that comes first, read what
+  exists. An arm short of 120 entries or 25 divergent pairs is UNDERPOWERED,
+  which means "not measured", not "no effect".
+- **Before the read point,** `scripts/rule_study_report.py` prints progress
+  only: entries, legs per arm, open/closed/row_lost, divergent count, shadow
+  agreement. No d, no mean, no verdict.
+- **The read is frozen** on the first run at or after the read point, in
+  `OUTPUT_DIR/rule_studies/s5_exit_rules_read.json`; later runs print that file.
+- No safety stop is needed: nothing trades.
+
+## Decision rule
+
+For arm X in {B, C}, recommend X only if both hold:
+
+1. The one-sided 97.5% lower bound of mean d_X is > 0.
+2. X's 5th-percentile trade is no worse than A's.
+
+If both arms qualify, recommend the one with the higher lower bound. Otherwise
+keep the live exits. Combining B and C is not tested.
+
+**Adoption is report-only until a key exists.** The six keys in
+`execution/rule_study_promotion.py::ALLOWED_KEYS` include no trailing-stop or
+time-stop setting. Automatic adoption needs a code PR that adds paper-only
+`PAPER_PIPELINE_*` keys for them (with the live exit code to honor them, the
+audit and the rollback). Until then an ADOPT read is a recommendation the
+operator applies. Never real money, Robinhood, queue mode or credentials. A
+live trailing or time stop would also re-price every open position at once
+(see S2's "It re-prices every open stop at once").
+
+## What counts as inconclusive
+
+- KEEP: neither arm meets the rule.
+- UNDERPOWERED: the hard stop came short of n or of 25 divergent pairs.
+- SHADOW_INVALID: arm A's agreement with the real closes is below 90% (S2's
+  rule, at least 10 comparable closes needed).
+
+Each keeps the live exits. A new, separately registered study may follow, for
+example a different trailing multiple. It is never a re-read of this one.
+
+## Honest data gaps and threats to validity
+
+- **Cycle prices, not bars.** The high-water mark is the highest price on a
+  cycle row, not the intraday high. A spike between cycles is missed, so B's
+  trailing stop is somewhat looser than a true trailing stop. The live system
+  would see the same cycles, so this matches what could actually be run.
+- **New leg state.** B needs the high-water mark stored on the leg; C needs
+  the session count. Neither exists yet. The code PR adds them, and legs for
+  entries before activation are never back-filled.
+- **Shadow vs real fills, re-entry, universe retention, legs open only in the
+  entry's own session, extended sessions, guard-blocked stops:** the same
+  disclosures as S2's "Threats to validity" apply unchanged.
+- **Time stop and signal-driven holds.** If nearly all holds end on a signal
+  before 20 sessions, C never diverges and is UNDERPOWERED. That would be an
+  honest answer: the time stop does nothing here.
+- **Interaction with S2.** See "Arms": S5 reads against whatever S2 leaves.
+
+## Queue
+
+`execution/rule_studies.py::MAX_ACTIVE_STUDIES = 2`, and S2 and S3 are both
+active, so S5 is **queued, in position 3**, and the cap is not raised. Queue
+order is S4, then S6, then S5.
+
+- S5 is last because its control, the 2.5×ATR stop, is what S2 may change, so
+  S5 reads against whatever S2 leaves.
+- S4 is first (extended-hours entries are a behavior whose value is
+  unmeasured). S6 is second (it depends on no other study).
+
+A queued study becomes active automatically when an active study's read
+freezes (the code is a later PR). Its clocks and the power math above count
+from activation.
+
+## Dated notes
+
+- 2026-11-27: proposed and queued. No data read. Operator answer 3 chose both
+  arms. Awaiting operator sign-off; on sign-off, add a dated note here.

@@ -613,3 +613,59 @@ on one bar series, with a re-score tool) once that lands.
   cash earns 0%), so the equal-weight control may fail on Sharpe alone. This
   is market history, not lab data. Any change to it needs its own dated note
   before 2026-12-07.
+
+- 2026-11-27 (amendment, operator decisions; no lab data had been read when
+  this was written; nothing above is edited, and where this note and the text
+  above disagree, this note governs):
+  1. **Lab backtest reads run automatically.** A nightly
+     `scripts/lab_scheduler.py` (being built; plan
+     `.claude/study_automation_implementation_plan.md`, section B) does this
+     for each lab study that has code:
+     - It freezes the study's coverage first.
+     - It then runs the study's one-time `--freeze` read, in the same pass.
+       `LAB_COVERAGE_COOLING_DAYS` sets the wait between the two. Its default
+       is 0 (operator answer: "run right away"). A positive value adds an
+       objection window.
+     - It computes guard A (Holm step-down over m = 8 groups; a group not yet
+       read counts as p = 1) and guard B (the arm's e_t against
+       `lab/control/equal_weight` must beat L9's 90th percentile, both over
+       the same days: from the later of the group's comparison start and L9's
+       common start, to the group's read end).
+     - It pushes each coverage freeze, read and guard result.
+     - L9's coverage (which gives L9's common start) is frozen before any
+       group read. Each group's L9 lottery window is computed and frozen after
+       that group's own read is frozen, write-once per group. So guard B is
+       available for every group, whatever order the reads happen in
+       (mechanics in the scheduler PR, `scripts/lab_scheduler.py`).
+     - A read is frozen once and never re-run. A frozen file is never
+       overwritten. Nothing is adopted by this step.
+     This replaces "a human runs `--freeze` by hand" as the way a read
+     happens. It does not change the read itself: arms, metric, gate and
+     rules are as registered.
+  2. **Auto-adopt on paper.** This reverses two earlier statements: the
+     "How the lab differs" table row "Auto-adoption
+     (`RULE_STUDY_AUTO_ADOPT_ENABLED`): Never. An adopted lab arm becomes a PR
+     for the operator's review", and the "Promotion" section ("An adopted arm
+     becomes a proposal, never an automatic change: a Pilot update or a
+     `SIGNAL_WEIGHTS` change in its own PR"). Both are left as written and are
+     superseded for paper only, as follows.
+     - An arm that passes its registered decision rule becomes a paper sleeve
+       `adopted/<study>/<arm>` automatically. "Passes" means, in order: the
+       backtest gate, backtest d_t one-sided p < 0.05, Holm (guard A), guard B,
+       then its paper fidelity read and its paper edge read (the edge read's
+       three conditions above).
+     - The sleeve is funded from the lab ledger's freed arm cash, never from
+       the main account.
+     - Every adoption is a row in a `lab_adoptions` table (value before and
+       after, the frozen read's file and SHA-256), with a `--rollback`. It is
+       also entered in the adoption ledger above.
+     - Kill switch: `LAB_AUTO_ADOPT_ENABLED`, default on (default-value policy,
+       2026-11-21). Off, the scheduler reports and writes nothing.
+     - It never changes main_pipeline, never writes a `DANGEROUS_KEYS` key,
+       and never touches real money, the Robinhood queue, queue mode or
+       credentials. A change to a Pilot, a `SIGNAL_WEIGHTS` value or anything
+       real-money stays the operator's own PR.
+     - Adopted sleeves keep the lab's isolation: never the feature freeze,
+       Kelly, `transactions_store` or main_pipeline's risk context.
+     - The adoption false-positive bound in the ledger still applies, and
+       every adoption adds to it.

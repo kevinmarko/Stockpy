@@ -1,0 +1,193 @@
+# S4: extended-hours entries
+
+Status: **PROPOSED 2026-11-27, awaiting operator sign-off; no data has been read.**
+**QUEUED** (queue position 1 of 3: S4, then S6, then S5; see "Queue" below).
+Template and rules: [README.md](README.md).
+
+## Question
+
+Would main_pipeline's paper trades earn more per entry if every BUY decided in
+the pre-market or after-hours session were deferred to the next regular-session
+open, instead of being filled in the extended session at the ask?
+
+Extended-session entries are a paper behavior turned on 2026-11-25. Their
+value has not been measured. There is no setting that switches them off for
+BUYs alone; they follow the paper session clock.
+
+## Evidence source
+
+The rule-study shadow ledger (`rule_shadow_legs`, `execution/rule_shadow.py`,
+`RuleShadowStep`). No paper capital. This is an exit-style study on entries
+that already happened: it pairs the real extended fill with a virtual
+deferred fill for the same name.
+
+**How an extended-session entry is identified.**
+
+- The entry-decision log records the paper session of each decision:
+  `entry_decisions.session` is `"regular"`, `"pre"` or `"post"`
+  (`data/entry_decision_store.py::EntryDecision.session`, set from
+  `shared/market_hours.py::paper_session` in `main_orchestrator.py`). In `pre`
+  and `post` the `decision_price` is the extended-hours ask
+  (`price_source = "ext_ask"`, from `execution/extended_quotes.py`'s one shared
+  `ExtendedQuoteBook` per cycle).
+- A study entry is a main_pipeline paper entry (taken) whose decision row has
+  `session in ("pre", "post")`. Entries made in the regular session, and rows
+  written before 2026-11-25 (`session` None), are never in this study.
+- `paper_session` is the clock for sessions: pre is 04:00 to 09:30 ET; post is
+  16:00 to 20:00 ET (13:00 to 17:00 on NYSE half days).
+
+## Arms
+
+| Arm | Entry | Role |
+|-----|-------|------|
+| A | The real fill, in the extended session | control: the live behavior |
+| B | The first regular-session cycle's price after the decision | defer to the open |
+
+The one thing that differs is when and at what price the position is entered.
+Both legs use the same exit loop as S2 and S3: a signal exit first, then the
+live ATR stop (`PAPER_PIPELINE_ATR_STOP_MULTIPLE`, entry-snapshot ATR), judged
+on the same dashboard rows (`rule_shadow.evaluate_leg_exit`). Both pay the
+paper cost model (`rule_shadow.leg_returns`).
+
+- **Arm A leg:** opens at main_pipeline's real fill price, as in S2.
+- **Arm B leg:** opens at the first regular-hours cycle's dashboard `Price` for
+  the name, on the first regular session at or after the decision: the same
+  ET date for a pre-market entry, the next NYSE session for an after-hours one.
+  Its ATR stop uses arm A's entry-snapshot ATR, measured from B's own entry
+  price.
+- **Re-check at the open.** The pipeline re-decides every cycle. B opens only
+  if the row's Action Signal at that first cycle is still BUY or STRONG BUY
+  (the BUY still stands). If not, B opens nothing: its return for that entry
+  is 0 (cash), the pair is kept, and the entry is counted as `deferred_cancelled`
+  in the report. Avoiding a trade that turned bad is part of what deferral does,
+  and the live system would not have had that choice. This is disclosed, not hidden.
+- If A's leg exits (signal or stop) before B's leg would open, B opens
+  nothing (return 0), the same way.
+
+## Primary metric
+
+Per entry i: d_i = net return of arm B's leg − net return of arm A's leg, in
+percent. Positive means deferring to the open was better.
+
+A leg still open at the read is marked to market at the stored close of the
+last completed session before the read day (the S3 rule), and a leg that
+cannot be measured (`row_lost`, no price) drops the pair, counted. Secondary,
+exploratory only: the same difference split by pre versus post, by spread
+width at entry, and the share `deferred_cancelled`.
+
+## Unit of analysis and inference
+
+- **Unit:** one extended-session main_pipeline entry, paired across arms.
+- **Cohort:** the first 80 such entries after activation (fixed in advance so
+  slow-closing legs are not dropped).
+- **Zeros:** here most pairs are not zero (the two fill prices differ), but
+  cancelled deferrals and pairs closed by the same signal in the same cycle
+  can be. No normality assumption is made.
+- **Clustering:** entries in the same ISO week share market moves.
+- **Test:** the mean of d with a sign-flip (wild cluster) bootstrap over entry
+  weeks, 10,000 draws, seeded. One-sided, one arm, so alpha = 0.05.
+- **Tail check:** arm B's 5th-percentile trade against arm A's.
+
+## Minimum n, with the power math
+
+- The sd of d is not measured. Assume sigma_d about 3.0%: an overnight or
+  pre-market gap in a single stock has an sd of about 2%, and about 10% of
+  pairs are cancelled deferrals, which carry A's whole return (sd about 7.9%):
+  0.9 × 2.0² + 0.1 × 7.9² = 9.8, so sigma_d is about 3.1, rounded to 3.0.
+- One-sided alpha = 0.05 and 80% power: n = (1.645 + 0.84)² × (sigma_d / delta)²
+  = 6.18 × (3.0 / delta)².
+- For delta = 0.8 points per entry, n is about 87. For delta = 1.0, n is about 56.
+- **Planned n: 80 extended-session entries.** The minimum detectable effect at
+  80 is about 0.83 points.
+- **Floor for a verdict:** 40 usable pairs (the hard stop below). Fewer is
+  UNDERPOWERED.
+- Pace is the unknown that matters. main_pipeline made about 4.4 entries a
+  week in its first 8 weeks, and extended trading started on 2026-11-25. The
+  share of entries made in pre or post is not measured. At a third of 4.4 a
+  week, 80 entries is about 55 weeks, which is too slow, so the hard stop is
+  set below it and the study may well end UNDERPOWERED. That is the honest
+  result of a rare event. The first read of the sample-size table will show
+  the real rate.
+- **Queued study:** this calculation assumes collection starts when the study
+  becomes active, not at registration.
+
+## One fixed-horizon read
+
+- **Read point:** the first cycle after the 80th extended-session entry's legs
+  have opened and, for arm B, every opened leg has closed or has been marked.
+- **Hard stop:** 40 weeks after activation. A cohort short of 40 usable pairs
+  is UNDERPOWERED.
+- **Before the read point,** `scripts/rule_study_report.py` prints progress only:
+  extended entries counted, legs per arm, weeks elapsed. No d, no mean, no
+  verdict.
+- **The read is frozen** on first run at or after the read point, in
+  `OUTPUT_DIR/rule_studies/s4_extended_hours_entries_read.json`, like S2.
+- No safety stop is needed: nothing trades.
+
+## Decision rule
+
+Recommend deferring extended-session BUYs to the open if both hold:
+
+1. D (mean of d) is at least +0.5 points and the one-sided p < 0.05.
+2. Arm B's 5th-percentile trade is no worse than A's.
+
+Otherwise keep the live behavior (extended entries as now). A result with
+D <= -0.5 and p < 0.05 means extended entries are the better rule: keep them.
+
+**Adoption is report-only until a switch exists.** No paper setting turns off
+extended BUYs alone, and none is in `execution/rule_study_promotion.py::ALLOWED_KEYS`
+(six keys). Adopting S4 automatically needs a code PR that adds one
+paper-only `PAPER_PIPELINE_*` key for it, with the audit and rollback that the
+other six have. Until then, an ADOPT read is a recommendation the operator
+applies (the S3 arm H rule). It never touches real money, Robinhood, queue
+mode or credentials.
+
+## What counts as inconclusive
+
+- KEEP: the rule above is not met.
+- UNDERPOWERED: the hard stop came with under 40 usable pairs.
+- SHADOW_INVALID: arm A's exits must match the real closes of the same entries
+  with at least 90% agreement, as in S2. Below that, no verdict.
+
+An inconclusive read can lead to a separate study (for example, deferring only
+wide-spread entries). It is never a re-read of this one.
+
+## Honest data gaps and threats to validity
+
+- **No open print.** The system stores no opening-auction price. Arm B's entry
+  is the first regular-hours cycle's row price, minutes after the open. B is
+  priced at a last or mid price, while A was filled at the extended ask, so
+  part of D is the spread A paid, which B does not. The paper cost model
+  (`TieredCostModel`) is charged to both, but it does not model the extended
+  spread. This can bias D toward B. The report shows D split by A's recorded
+  spread to make that visible. It never changes the rule.
+- **Cancel option.** B alone may cancel. See "Re-check at the open".
+- **Capital and cooldown.** Capital and risk-gate effects of entering later
+  are not modeled (shadow limits, as in S2).
+- **Regime and news days.** Extended-session entries cluster on earnings and
+  news days, so the sample is not a random draw of entries. That is what the
+  live rule faces, so D is the right estimate for it. It does not generalize
+  to quiet days.
+- **Same-window overlap with S2/S3.** The cohort's exit rule is the live
+  2.5×ATR stop. If S2 or S3 changes it before activation, a dated note
+  re-registers the control multiple before any data.
+
+## Queue
+
+`execution/rule_studies.py::MAX_ACTIVE_STUDIES = 2`, and S2 and S3 are both
+active, so S4 is **queued, in position 1**, and the cap is not raised. Queue
+order is S4, then S6, then S5:
+
+- S4 is first because it measures a paper behavior turned on 2026-11-25
+  whose value is unmeasured.
+- S6 is second because it depends on no other study.
+- S5 is last because its control, the 2.5×ATR stop, is what S2 may change.
+
+A queued study becomes active automatically when an active study's read
+freezes (the code is a later PR). Its start date, planned n and clocks count
+from activation, and this file's power math assumes that.
+
+## Dated notes
+
+- 2026-11-27: proposed and queued. No data read. Awaiting operator sign-off;
+  on sign-off, add a dated note here.
