@@ -892,3 +892,26 @@ def test_unreadable_legs_null_the_guard_blocked_disclosure(monkeypatch, tmp_path
     monkeypatch.setattr(rss.RuleShadowStore, "read_frame", boom)
     monkeypatch.setattr(rsr, "_load_real_closes", lambda: [])
     assert _one(tmp_path)["progress"]["guard_blocked_per_arm"] is None
+
+
+# -- the queue (D1 PR 2): an activated queued study gets a card ---------------
+
+def test_an_activated_queued_study_gets_a_card_with_its_activation_start(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "OUTPUT_DIR", str(tmp_path))
+    q = sorted(rs.STUDY_QUEUE, key=lambda x: x.position)
+    defn = replace(SMALL, study_id=q[0].study_id, status=rs.STATUS_QUEUED, start_date=None)
+    monkeypatch.setattr(rs, "STUDY_QUEUE", (replace(q[0], definition=defn),) + tuple(q[1:]))
+    legs = _cohort(SMALL, 5)
+    _feed(monkeypatch, legs, _real(legs))
+    out = prs.compute_rule_studies(today=TODAY, output_dir=str(tmp_path))
+    assert [c["study_id"] for c in out["studies"]] == [SMALL.study_id]  # not active: no card
+    prs.clear_cache()
+    path = rs.activation_path(defn.study_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"study_id": defn.study_id, "start_date": "2026-12-01",
+                                "definition_identity": rs.definition_identity(defn)}))
+    out = prs.compute_rule_studies(today=TODAY, output_dir=str(tmp_path))
+    cards = {c["study_id"]: c for c in out["studies"]}
+    assert set(cards) == {SMALL.study_id, defn.study_id}
+    assert cards[defn.study_id]["preregistered"]["start_date"] == "2026-12-01"
+    assert not (tmp_path / "rule_studies" / f"{defn.study_id}_read.json").exists()

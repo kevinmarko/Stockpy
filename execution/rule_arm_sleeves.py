@@ -55,7 +55,10 @@ Exits (first, every cycle, also while the study is paused or
     the position closes. The file is written right after the exit decisions
     (before any order), so a cycle that times out later keeps it.
 
-Entries (only while ``pause_reason(study)`` is None)
+Entries (only while ``pause_reason(study)`` is None and the study's shadow
+read is not frozen: once it is frozen, its sleeves open no new entries and only
+manage their open positions to exit, ``ENTRY_READ_FROZEN``; operator answer 4,
+2026-11-27, ``.claude/study_automation_d1_implementation_plan.md``)
     From the cycle's main_pipeline BUY candidates (``entry_candidates``, the
     entry-decision recorder's rows), only when their ``decided_at`` is in this
     ET session and on/after the study start (as in ``rule_shadow``).
@@ -262,6 +265,9 @@ ENTRY_STALE = "late_open"
 ENTRY_BEFORE_START = "before_study_start"
 ENTRY_PAUSED = "paused"
 ENTRY_PLAN_ERROR = "plan_error"
+#: The study's shadow read is frozen (operator answer 4, 2026-11-27): its
+#: sleeves open no new entries and only manage their open positions to exit.
+ENTRY_READ_FROZEN = "read_frozen"
 
 # Per-sleeve skip reasons added on top of the planner's.
 SKIP_QUOTE_UNMEASURED = "quote_unmeasured"
@@ -472,6 +478,26 @@ def entry_studies(studies: Optional[Sequence[Any]] = None) -> List[Any]:
 
     src = active_studies() if studies is None else studies
     return [s for s in src if getattr(s, "kind", None) == KIND_ENTRY]
+
+
+def _read_frozen_ids(studies: Sequence[Any]) -> Set[str]:
+    """Ids of the studies whose shadow read is frozen and usable
+    (``rule_study_queue.read_is_frozen``). A failed check counts as not frozen
+    (entries continue, as before this rule)."""
+    out: Set[str] = set()
+    try:
+        from execution.rule_study_queue import read_is_frozen  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("rule-arm sleeves: frozen-read check unavailable (%s)", exc)
+        return out
+    for st in studies:
+        try:
+            if read_is_frozen(st):
+                out.add(st.study_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("rule-arm sleeves %s: frozen-read check failed (%s)",
+                           getattr(st, "study_id", "?"), exc)
+    return out
 
 
 def regime_risk_skip(macro_dto: Any) -> frozenset:
@@ -1909,6 +1935,9 @@ async def run_rule_arm_sleeves(
                    else ENTRY_ACCOUNT_UNAVAILABLE if account_error is not None else None)
         if not entries_enabled:
             report.reason = ENTRY_DISABLED
+        # Studies whose shadow read is frozen: exits only (file reads, so off
+        # the event loop).
+        read_frozen = await asyncio.to_thread(_read_frozen_ids, active)
         for st in active:
             info: Dict[str, Any] = {"paused": None, "entry_reason": None, "candidates": 0,
                                     "decided_at": None, "cycle_block": None,
@@ -1923,6 +1952,12 @@ async def run_rule_arm_sleeves(
                 info["entry_reason"] = blocked
                 if account_error is not None and entries_enabled:
                     info["account_error"] = account_error
+                continue
+            if st.study_id in read_frozen:
+                info["settling"] = ENTRY_READ_FROZEN
+                info["entry_reason"] = ENTRY_READ_FROZEN
+                logger.info("rule-arm sleeves %s: shadow read frozen; exits only (no new entries)",
+                            st.study_id)
                 continue
             why = pause_reason(st)
             if why is not None:

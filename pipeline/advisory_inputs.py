@@ -323,9 +323,9 @@ def _rule_study_leg_symbols(universe: Iterable[str]) -> Tuple[set, set]:
 
     # 1. Rule-arm paper sleeves (real positions) first, uncapped.
     try:
-        from execution.rule_studies import KIND_ENTRY, RULE_STUDIES
+        from execution.rule_studies import KIND_ENTRY, registered_studies
 
-        entry_studies = [s for s in RULE_STUDIES if getattr(s, "kind", None) == KIND_ENTRY]
+        entry_studies = [s for s in registered_studies() if getattr(s, "kind", None) == KIND_ENTRY]
         sleeves_by_study = _rule_arm_sleeve_symbols(entry_studies)
     except Exception as exc:  # noqa: BLE001 -- universe build must never fail on this
         logger.warning("Universe: could not read open rule-arm sleeve positions: %s", exc)

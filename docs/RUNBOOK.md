@@ -1674,6 +1674,48 @@ python scripts/module_sleeve_read.py --dry-run  # compute and print; write and p
 | `M1: FROZEN_UNREADABLE` (exit 2) | `m1_read.json` exists but cannot be parsed or is not M1's read | Never delete it to "re-run" (the read is once only). Look at it; restore it from a backup if it was damaged; record what happened as a dated note in the study file |
 | Push "M1 read frozen" | The one read is done | An agent appends `m1_note.md` to the study file in a docs PR. A PASS is a candidate for a `SIGNAL_WEIGHTS` change **you** decide; it is not a deployability verdict |
 
+### 3.27 The rule-study queue: slots, activation, settling (`scripts/rule_study_queue.py`, D1 PR 2)
+
+At most `MAX_ACTIVE_STUDIES` (2) rule studies collect at once. S4, S6 and S5 are queued behind S2 and S3,
+in that order (`execution/rule_studies.py::STUDY_QUEUE`). The daily rule-evidence timer (weekdays
+18:15 ET) runs the queue step after the promotion (§3.21).
+
+- **A slot frees when a study's shadow read freezes** (`OUTPUT_DIR/rule_studies/<study>_read.json`). From
+  then on the study **settles**:
+  - it opens no new shadow legs; its open legs still exit;
+  - for S3, its rule-arm paper sleeves open no new entries and only manage open positions to exit
+    (operator answer 4);
+  - its report and its promotion carry on as before.
+  - An unreadable, stale or pending frozen file does not count: the slot stays held.
+- **Activation.** The first queued study activates when three things hold:
+  - its collection code exists;
+  - every study it waits for has settled (S5 waits for S2's read and promotion);
+  - a slot is free.
+
+  It gets a write-once record `OUTPUT_DIR/rule_studies/<study>_activation.json`, a push and a draft
+  note `<study>_activation_note.md`, which an agent appends to the study file. Collection starts the
+  next ET day.
+- **Strict order.** If the head cannot activate, nothing behind it does, and the slot stays empty. Today
+  all three are `collection_not_built` (their code is D2), so nothing activates.
+
+```bash
+python scripts/rule_study_queue.py --status    # slots and queue, writes nothing
+python scripts/rule_study_queue.py --dry-run   # what this pass would activate, writes nothing
+```
+
+| You see | Meaning | Do |
+|---|---|---|
+| `collection_not_built` | The study's collection code is not merged yet (D2) | Nothing; it stays queued |
+| `waiting_for_slot` | Both slots are held by studies still collecting | Nothing; it activates after a read freezes |
+| `waiting_for:s2_atr_stop (...)` | S5 waits for S2's read and promotion to settle | Nothing; or settle S2's promotion (§3.21) |
+| `queued_behind:<head>` | Strict order: the head cannot activate yet | Nothing |
+| `activation_unreadable` / `activation_stale` / `activation_orphan` (exit 2) | The activation record cannot be read, the registered definition changed after activation, or a record exists for a study with no code. The study collects nothing and **still holds its slot** | Do not delete the record to "retry". Read it. If the record is damaged, restore it from a backup. If the definition changed on purpose, record a dated note in the study file and decide by hand whether to retire the study (status `closed`) |
+| Push "over the cap" (exit 2) | More studies hold slots than the cap, for example a code change re-based a frozen study | Nothing new activates and nothing is deactivated; fix the registry in a PR |
+
+**Turn activation off:** `RULE_STUDY_QUEUE_AUTO_ACTIVATE_ENABLED=false`. The step then only reports. A
+study already active stays active. The frozen-study rules (no new legs or sleeve entries after a freeze)
+are not behind this setting. To restore the old behaviour, revert D1 PR 2.
+
 ## 4. Contacts
 
 | Role | Contact | Notes |
@@ -1706,8 +1748,9 @@ after the start; with no readable `progress.json` it is a full interval after th
 (restore both by reverting the 5.5 PR, §3.15).
 
 The rule-evidence timer `com.investyo.daily-rule-evidence` (weekdays 18:15 ET, installed by hand per
-its plist header) runs four steps in order: the entry-decision outcome fill, the rule-study report
-(freezes reads), the paper-only promotion (§3.21) and M1's read (§3.26, report only). The installed copy
+its plist header) runs five steps in order: the entry-decision outcome fill, the rule-study report
+(freezes reads), the paper-only promotion (§3.21), the rule-study queue (§3.27) and M1's read (§3.26,
+report only). The installed copy
 does not follow a `git pull`: when the plist changes, copy it into `~/Library/LaunchAgents/` again and
 `launchctl unload` / `launchctl load` it.
 

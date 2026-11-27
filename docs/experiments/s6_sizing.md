@@ -196,3 +196,16 @@ from activation.
   0.01; the divergent-entry assumption above is about those entries. The sign-off note still
   records the values in force at activation.
 - 2026-11-27: **signed off by the operator** ("Sign off all four"), before any S6 data was read. Registered as written above; nothing above is edited by this note. Collection starts when the study activates (a slot under `MAX_ACTIVE_STUDIES` frees); the activation code is a later PR.
+- 2026-11-27, later: **queue mechanics** (study automation D1 PR 2,
+  `.claude/study_automation_d1_implementation_plan.md`; no data read). The activation code exists:
+  `execution/rule_study_queue.py`, run daily by `scripts/rule_study_queue.py` on the rule-evidence
+  timer after the promotion. A slot frees when an active study's shadow read freezes. The queue goes in
+  strict registered order (S4, S6, S5; operator answer 1): a head study that cannot activate holds the
+  queue, and the slot stays empty. Activation writes a write-once record
+  `OUTPUT_DIR/rule_studies/<study>_activation.json` with the time, the start date (the ET day after
+  activation), the frozen reads in force and the control values in force; the planned n, read point and
+  hard stop count from that start date. **This study stays queued until its collection code is built**
+  (a later PR, D2): until then the queue reports `collection_not_built` and never activates it.
+  **Operator answer 2:** this study will not pause on `PAPER_PIPELINE_ATR_STOP_MULTIPLE` and will not
+  block S2's adoption of it (both arms share the live exit, so a change reaches both); D2's plan fixes
+  that in a dated note here before activation, and each leg records the multiple it opened under.

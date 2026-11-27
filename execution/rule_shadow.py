@@ -376,6 +376,25 @@ class _PersistBlocked(Exception):
     pass
 
 
+#: ``summary["settling"]`` / a study's ``info["settling"]``: its shadow read is
+#: frozen (``execution/rule_study_queue.py::read_is_frozen``), so it opens no
+#: new legs; its open legs still exit.
+SETTLING_READ_FROZEN = "read_frozen"
+
+
+def _settling(study: Any) -> bool:
+    """True when the study's shadow read is frozen and usable. An unreadable,
+    stale or pending frozen file is not frozen (the study keeps collecting)."""
+    try:
+        from execution.rule_study_queue import read_is_frozen  # noqa: PLC0415
+
+        return bool(read_is_frozen(study))
+    except Exception as exc:  # noqa: BLE001 -- unknown: keep collecting, as before
+        logger.warning("Rule shadow %s: frozen-read check failed (%s); still collecting.",
+                       getattr(study, "study_id", "?"), exc)
+        return False
+
+
 def _is_entry_study(study: Any) -> bool:
     from execution.rule_studies import KIND_ENTRY
 
@@ -870,7 +889,11 @@ def run_rule_shadow(
     marker; a well-formed one with ``candidates == []`` does (a measured
     zero-entry session).
     ``summary["paused"]`` maps each paused study to its reason (also logged
-    as a WARNING once per cycle).
+    as a WARNING once per cycle). ``summary["settling"]`` maps each study
+    whose shadow read is frozen to ``"read_frozen"``: it opens no new legs
+    (no run marker either) while its open legs still exit (D1 PR 2).
+    ``summary["unsupported"]`` lists studies of a kind outside
+    ``rule_studies.SUPPORTED_KINDS``, which are skipped entirely.
     """
     now_utc = _utc(now) or datetime.now(timezone.utc)
     session_given = paper_session != "unset"
@@ -894,6 +917,8 @@ def run_rule_shadow(
         "studies": {},
         "persist_blocked": False,
         "paused": {},
+        # Studies whose shadow read is frozen: no new legs (D1 PR 2).
+        "settling": {},
         "error": None,
     }
     cycle = summary["cycle_id"]
@@ -916,7 +941,15 @@ def run_rule_shadow(
             from execution.rule_studies import active_studies
 
             studies = active_studies()
-        studies = list(studies)
+        from execution.rule_studies import is_supported_kind
+
+        unsupported = {s.study_id: getattr(s, "kind", None) for s in studies if not is_supported_kind(s)}
+        if unsupported:
+            # A kind with no collection code would otherwise run as an exit
+            # study (arms read as ATR multiples): skipped, never guessed.
+            summary["unsupported"] = unsupported
+            logger.warning("Rule shadow: skipping studies of a kind with no collection code: %s", unsupported)
+        studies = [s for s in studies if is_supported_kind(s)]
         if not studies:
             summary["skipped_reason"] = "no_active_studies"
             return summary
@@ -1076,6 +1109,13 @@ def run_rule_shadow(
             if is_entry:
                 info["entry"] = {"candidates": 0, "skipped_reason": None, "error": None,
                                  "arms": {}, "run_recorded": False}
+            if _settling(study):
+                # The study's shadow read is frozen: no read uses a new leg, and
+                # its slot is free for the next queued study. Open legs still
+                # exit (phase 1). No run marker is written.
+                info["settling"] = SETTLING_READ_FROZEN
+                summary["settling"][study.study_id] = SETTLING_READ_FROZEN
+                continue
             why = pause_reason(study, settings_obj)
             if why is not None:
                 info["paused"] = why

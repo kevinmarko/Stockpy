@@ -588,6 +588,19 @@ class Settings(BaseSettings):
             "checked and reported, nothing is written."
         ),
     )
+    RULE_STUDY_QUEUE_AUTO_ACTIVATE_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Paper shadow ledger only. When a slot under MAX_ACTIVE_STUDIES frees "
+            "(an active study's shadow read froze), scripts/rule_study_queue.py "
+            "activates the next queued rule study in registration order "
+            "(execution/rule_studies.py::STUDY_QUEUE), with a write-once activation "
+            "record, a push and a draft dated note; its collection starts the next ET "
+            "day. A study whose collection code is not built is never activated. Off: "
+            "the queue is reported, nothing is written. It never writes a setting, "
+            "places an order or deactivates a study."
+        ),
+    )
     PAPER_PIPELINE_PROBE_WEIGHT: float = Field(
         default=0.0,
         ge=0.0,

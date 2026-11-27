@@ -1232,3 +1232,76 @@ def test_may_persist_false_records_no_guard_block(tmp_path):
     _run(st, _paper(), _df(("AAPL", "BUY", 101.0, 2.0)))
     s = _run(st, _paper(), _df(("AAPL", "HOLD", 40.0, 2.0)), now=T0 + timedelta(hours=1), may=lambda: False)
     assert s["persist_blocked"] and _legs(st)["guard_blocked_cycles"].isna().all()
+
+
+# -- the queue (D1 PR 2): settling, activated studies, unsupported kinds ----
+
+def test_a_study_whose_read_is_frozen_opens_no_new_legs_but_exits_continue(tmp_path, monkeypatch):
+    from settings import settings
+    from tests.test_rule_study_queue import write_frozen
+
+    monkeypatch.setattr(settings, "OUTPUT_DIR", str(tmp_path / "out"))
+    st = _store(tmp_path)
+    _run(st, _paper(), _df(("AAPL", "BUY", 101.0, 2.0)), studies=[S2])
+    write_frozen(S2)
+    paper = FakePaperStore(
+        positions=[{"symbol": "AAPL", "qty": 3.0, "avg_entry_price": 100.0},
+                   {"symbol": "MSFT", "qty": 1.0, "avg_entry_price": 400.0}],
+        entry_ts={"AAPL": ENTRY_TS, "MSFT": ENTRY_TS + timedelta(minutes=30)},
+        indicators={"AAPL": {"atr_at_entry": 2.0}, "MSFT": {"atr_at_entry": 5.0}},
+    )
+    s = _run(st, paper, _df(("AAPL", "SELL", 99.0, 2.0), ("MSFT", "BUY", 401.0, 5.0)),
+             now=T0 + timedelta(hours=1), studies=[S2])
+    assert s["settling"] == {"s2_atr_stop": rsh.SETTLING_READ_FROZEN}
+    assert s["studies"]["s2_atr_stop"]["settling"] == rsh.SETTLING_READ_FROZEN
+    assert s["opened"] == 0 and s["closed"] == 3  # the open legs still exit
+    assert "MSFT" not in set(st.read_frame()["symbol"])
+
+
+def test_an_unreadable_frozen_read_keeps_the_study_collecting(tmp_path, monkeypatch):
+    from settings import settings
+    from tests.test_rule_study_queue import write_frozen
+
+    monkeypatch.setattr(settings, "OUTPUT_DIR", str(tmp_path / "out"))
+    write_frozen(S2).write_text("{not json")
+    st = _store(tmp_path)
+    s = _run(st, _paper(), _df(("AAPL", "BUY", 101.0, 2.0)), studies=[S2])
+    assert s["settling"] == {} and s["opened"] == 3
+
+
+def test_an_activated_queued_study_collects_from_its_activation_start(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from execution import rule_studies as rs
+    from settings import settings
+
+    monkeypatch.setattr(settings, "OUTPUT_DIR", str(tmp_path / "out"))
+    q = sorted(rs.STUDY_QUEUE, key=lambda x: x.position)
+    defn = replace(S2, study_id=q[0].study_id, status=rs.STATUS_QUEUED, start_date=None)
+    monkeypatch.setattr(rs, "STUDY_QUEUE", (replace(q[0], definition=defn),) + tuple(q[1:]))
+    path = rs.activation_path(defn.study_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"study_id": defn.study_id, "start_date": "2026-11-25",
+                                "definition_identity": rs.definition_identity(defn)}))
+    st = _store(tmp_path)
+    # An entry on 2026-11-24 (before the activation start): S2 opens legs, the queued study none.
+    s = _run(st, _paper(), _df(("AAPL", "BUY", 101.0, 2.0)))
+    assert s["studies"][defn.study_id]["opened"] == 0
+    assert s["studies"]["s2_atr_stop"]["opened"] == 3
+    later = datetime(2026, 11, 25, 15, 0, tzinfo=timezone.utc)
+    paper = _paper(sym="MSFT", price=400.0, ts=datetime(2026, 11, 25, 14, 45))
+    s = _run(st, paper, _df(("MSFT", "BUY", 401.0, 5.0)), now=later)
+    assert s["studies"][defn.study_id]["opened"] == 3
+    legs = st.read_frame()
+    assert set(legs.loc[legs["study_id"] == defn.study_id, "symbol"]) == {"MSFT"}
+
+
+def test_a_study_of_an_unsupported_kind_is_skipped(tmp_path):
+    from dataclasses import replace
+
+    odd = replace(S2, study_id="s9_odd", kind="deferred_entry")
+    st = _store(tmp_path)
+    s = _run(st, _paper(), _df(("AAPL", "BUY", 101.0, 2.0)), studies=[odd, S2])
+    assert s["unsupported"] == {"s9_odd": "deferred_entry"}
+    assert "s9_odd" not in s["studies"]
+    assert set(st.read_frame()["study_id"]) == {"s2_atr_stop"}

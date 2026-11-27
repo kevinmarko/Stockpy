@@ -203,3 +203,14 @@ from activation.
 - 2026-11-27: proposed and queued. No data read. Operator answer 3 chose both
   arms. Awaiting operator sign-off; on sign-off, add a dated note here.
 - 2026-11-27: **signed off by the operator** ("Sign off all four"), before any S5 data was read. Registered as written above; nothing above is edited by this note. Collection starts when the study activates (a slot under `MAX_ACTIVE_STUDIES` frees); the activation code is a later PR.
+- 2026-11-27, later: **queue mechanics** (study automation D1 PR 2,
+  `.claude/study_automation_d1_implementation_plan.md`; no data read). The activation code exists:
+  `execution/rule_study_queue.py`, run daily by `scripts/rule_study_queue.py` on the rule-evidence
+  timer after the promotion. A slot frees when an active study's shadow read freezes. The queue goes in
+  strict registered order (S4, S6, S5; operator answer 1). Activation writes a write-once record
+  `OUTPUT_DIR/rule_studies/s5_exit_rules_activation.json` with the time, the start date (the ET day
+  after activation), the frozen reads in force and the control values in force; the planned n, read
+  point and hard stop count from that start date. **S5 also waits for S2 to settle** (`waits_for`:
+  S2's read frozen and its promotion applied, rolled back, expired, or with nothing to adopt), even with
+  a free slot, because its control, the 2.5×ATR stop, is what S2 may change ("Queue" above). It stays
+  queued until its collection code is built (D2): the queue reports `collection_not_built`.

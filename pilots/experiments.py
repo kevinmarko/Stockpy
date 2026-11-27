@@ -1243,7 +1243,7 @@ def _shadow_known(study_id: str, arm: str) -> bool:
     try:
         from execution import rule_studies as _rs
 
-        return any(s.study_id == study_id and arm in s.arms for s in _rs.RULE_STUDIES)
+        return any(s.study_id == study_id and arm in s.arms for s in _rs.registered_studies())
     except Exception:  # noqa: BLE001
         return False
 
