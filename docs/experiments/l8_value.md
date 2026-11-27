@@ -194,3 +194,18 @@ Anything else. Run 12 more months with no change, read again.
      day's members; a negative E/P is ranked. The by-year table averages each
      share of members over the year's rebalances; the by-sector table pools
      every rebalance per `ticker_sectors.csv` label.
+- 2026-11-27, later (operator decisions recorded in
+  [lab_README.md](lab_README.md), items 1 and 2; nothing above is edited by
+  this note).
+  1. Gate: this group's control is `lab/control/equal_weight`, and rule 4
+     stops a group whose control fails. So L8 paper trades from
+     2027-01-04 only if the treatment arm and lab/control/equal_weight
+     both pass the gate, not on the treatment arm alone: without its
+     control on paper the group's paper d_t could not be measured.
+     `lab/control/random` is a sanity floor only; its gate result never
+     stops this group.
+  2. Guard: the multiple-testing guard the decision rule above calls
+     "proposed" was signed off on 2026-11-25, before any backtest read, so
+     its condition is met. The backtest p-value must also pass (A) Holm with
+     m fixed at 8, and the treatment arm must pass (B) beat the L9 lottery's
+     90th percentile.

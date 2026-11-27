@@ -5,9 +5,11 @@ one file per study (``docs/experiments/l<N>_*.md``). This module COPIES the
 facts those files state, so code (the Experiments screen,
 ``pilots/experiments.py``) can list every lab group and arm before it trades.
 It decides nothing: every date, condition and planned sample here is the doc's
-own wording, and where two docs word a rule differently (for example "if both
-arms pass the gate" vs "only if the treatment arm passes the gate") each study
-keeps its own text.
+own wording. Where docs disagreed, the operator settled it by a dated note
+(lab_README.md, 2026-11-27 "six places" note) and the registry carries the
+settled wording: L5, L6 and L8 paper trade only if the treatment arm and
+``lab/control/equal_weight`` both pass the gate (rule 4), stated in each of
+their files' dated notes.
 
 The docs are the source of truth. ``tests/test_lab_registry.py`` fails when
 this file and the docs drift apart: a sleeve id, read date, condition or
@@ -132,7 +134,7 @@ LAB_STUDIES: Tuple[LabStudy, ...] = (
         "L5", "l5_short_term_reversal", "short-term reversal", "docs/experiments/l5_short_term_reversal.md",
         STATUS_REGISTERED, "2026-11-25",
         (LabArm("losers", ROLE_TREATMENT),),
-        EQUAL_WEIGHT_SLEEVE_ID, "only if the treatment arm passes the gate", None,
+        EQUAL_WEIGHT_SLEEVE_ID, "only if the treatment arm and lab/control/equal_weight both pass the gate", None,
         _PAPER_START, _FIDELITY, _EDGE,
         "the full 2005 to 2026 backtest, and 12 months of paper days",
     ),
@@ -140,7 +142,7 @@ LAB_STUDIES: Tuple[LabStudy, ...] = (
         "L6", "l6_low_volatility", "low volatility", "docs/experiments/l6_low_volatility.md",
         STATUS_REGISTERED, "2026-11-25",
         (LabArm("low_vol", ROLE_TREATMENT),),
-        EQUAL_WEIGHT_SLEEVE_ID, "only if the treatment arm passes the gate", None,
+        EQUAL_WEIGHT_SLEEVE_ID, "only if the treatment arm and lab/control/equal_weight both pass the gate", None,
         _PAPER_START, _FIDELITY, _EDGE,
         "the backtest from the first fill after warm-up, and 12 months of paper days",
     ),
@@ -156,7 +158,7 @@ LAB_STUDIES: Tuple[LabStudy, ...] = (
         "L8", "l8_value", "sector-neutral value (earnings yield)", "docs/experiments/l8_value.md",
         STATUS_REGISTERED, "2026-11-25",
         (LabArm("cheap", ROLE_TREATMENT),),
-        EQUAL_WEIGHT_SLEEVE_ID, "only if the treatment arm passes the gate", None,
+        EQUAL_WEIGHT_SLEEVE_ID, "only if the treatment arm and lab/control/equal_weight both pass the gate", None,
         _PAPER_START, _FIDELITY, _EDGE,
         "the 2010 to 2026 backtest, and 12 months of paper days",
     ),

@@ -291,3 +291,11 @@ Rules fixed now, from those findings:
     change can pass that test: for example PDS 2005 (factor 2.0, EPS ratio 14.75) and UGI 2005
     (factor 2.0, ratio 10.57). Those names lose their pre-split events, which drops data; it
     never adds a wrong event. The rule stands as registered.
+- 2026-11-27, later (operator decision recorded in
+  [lab_README.md](lab_README.md), item 2; nothing above is edited by this
+  note). The multiple-testing guard the decision rule above calls
+  "proposed" was signed off on 2026-11-25, before any backtest read, so its
+  condition is met. The backtest p-value must also pass (A) Holm with m
+  fixed at 8, and top_surprise must pass (B) beat the L9 lottery's 90th
+  percentile. The gate wording ("only if both arms pass the gate") already
+  matches rule 4 and is unchanged.

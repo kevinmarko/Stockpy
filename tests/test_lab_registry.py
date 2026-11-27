@@ -120,6 +120,24 @@ def test_planned_sleeves_match_the_lab_readme_cash_table():
     assert eq.group == "control" and eq.role == lr.ROLE_CONTROL and "L5" in eq.used_by
 
 
+@pytest.mark.parametrize("study", [s for s in lr.LAB_STUDIES if s.arms], ids=lambda s: s.study_id)
+def test_paper_condition_requires_the_primary_control_to_pass(study):
+    """lab_README rule 4: a group whose control fails does not paper trade
+    (settled for L5, L6 and L8 by the 2026-11-27 "six places" note). A study read
+    against its own arm says "both arms"; one read against a shared control names it."""
+    own_control = any(a.role == lr.ROLE_CONTROL for a in study.arms)
+    cond = study.paper_condition or ""
+    if "gate" not in cond:
+        # L2's file gives only its later start; L4 is proposed. Rule 4 governs both.
+        assert study.study_id in {"L2", "L4"}, (study.study_id, cond)
+        return
+    if own_control:
+        assert "both arms pass the gate" in cond, (study.study_id, cond)
+    else:
+        assert study.primary_control in cond and "both pass the gate" in cond, (study.study_id, cond)
+        assert lr.RANDOM_CONTROL_SLEEVE_ID not in cond
+
+
 def test_dates_move_rule_is_lab_readme_text():
     assert _norm(lr.DATES_MOVE_RULE) in _norm(_doc(lr.LAB_README))
 

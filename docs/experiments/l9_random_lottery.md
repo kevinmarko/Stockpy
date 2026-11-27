@@ -263,3 +263,9 @@ signal close.
   Every strategy holds its full N at every fill (no signal ranked fewer than N names). The
   latest first signal is 2006-01-03 (the L = 252 strategies), so the full window starts after
   that. The equal-weight control: 260 fills, 500 names.
+- 2026-11-27, later (operator decision recorded in
+  [lab_README.md](lab_README.md), item 3; nothing above is edited by this
+  note). The lab ledger is $100,000, not $50,000, with $5,000 per arm; the
+  15 possible paper arms commit $75,000. "No L9 strategy paper trades by
+  default" is unchanged: putting any on paper still needs its own dated
+  note, and they are chosen by number (R01, R02, ...), never by result.

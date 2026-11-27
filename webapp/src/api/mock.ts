@@ -10626,7 +10626,7 @@ export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
       progress: null, eta_date: "2027-04-01", eta_reason: "L5 fidelity read (planned; a group whose backtest read is not written into its file by then starts on the first trading day of the month after its read, and its fidelity and edge reads move by the same amount.)",
       metrics_reason: "Lab arm results stay hidden until the group's pre-registered read (docs/experiments/lab_README.md, no-peeking rule).",
       control: { sleeve_id: "lab/control/equal_weight", excess_pct: null, reason: "L5 reads d_t against lab/control/equal_weight; withheld until the study's frozen read" },
-      status: "not_started", status_reason: "L5: paper from 2027-01-04 only if the treatment arm passes the gate", budget: 5000, doc_path: "docs/experiments/l5_short_term_reversal.md",
+      status: "not_started", status_reason: "L5: paper from 2027-01-04 only if the treatment arm and lab/control/equal_weight both pass the gate", budget: 5000, doc_path: "docs/experiments/l5_short_term_reversal.md",
     }),
     fe2Row({
       sleeve_id: "lab/control/equal_weight", family: "lab", group: "control", ledger: "lab",

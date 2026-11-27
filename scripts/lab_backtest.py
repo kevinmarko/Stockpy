@@ -127,6 +127,21 @@ It prints no "adopt" or "drop" verdict. The study's decision rule needs the
 12-month paper read too; this prints the backtest half (gate and d_t) and
 the study file gets a dated note.
 
+"control" in a read (lab_README.md, 2026-11-27 "six places" note, item 5)
+--------------------------------------------------------------------------
+The word names two different arms, and the keys stay as they are so every
+frozen read keeps one format:
+
+* ``books["control"]``, ``gate["control"]`` and the exploratory
+  ``*_vs_control`` comparisons are the shared random control,
+  ``lab/control/random`` (a sanity floor, never the primary comparison).
+* ``labels["control"]`` (and ``control_sleeve_id`` where present) is the
+  study's **primary** control, the arm d_t is read against: ``raw`` (L1),
+  ``multifactor`` (L3), ``all_reporters`` (L7), or ``equal_weight``
+  (``lab/control/equal_weight``, for L5, L6 and L8). ``primary_read`` is d_t.
+* Inside any ``compare()`` result, ``sharpe_control`` and
+  ``max_drawdown_control`` describe that comparison's second arm.
+
 Usage
 -----
     # Dry run: fetch, build, print. Needs FMP_API_KEY and the local DB.
