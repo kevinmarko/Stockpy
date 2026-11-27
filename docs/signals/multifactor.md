@@ -194,6 +194,13 @@ gating exposure whenever `SPY < SMA(200)`.
   numbers for those strategies predate it and are stale until `python -m scripts.refresh_validations
   --strategies signal_replay_balanced_blend` is re-run (operator action).
 
+  **Re-run 2026-11-27 at `main` `be8d709df` (contains #1506):** `signal_replay_balanced_blend` is
+  still `deployable=True`: Sharpe 0.871 (0.8707), PBO 0.000, DSR 0.9999, MaxDD 16.0% (15.96%),
+  universe coverage 101/101, horizon 2007-01-04..2026-11-27 (5,007 sessions). Against the
+  2026-11-21 run: Sharpe +0.008, MaxDD +0.05 points; no verdict changed. The paper-rules replay
+  (`paper_rules_family` and its variants), which uses the same panel, was **not** re-run and is
+  still stale for this change. See `docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-27 entry).
+
 See [PR #310](https://github.com/kevinmarko/Stockpy/pull/310) and
 [`docs/VALIDATION_STRATEGY_FIX_LOG.md`](../VALIDATION_STRATEGY_FIX_LOG.md) for the
 full 12-strategy series this fix was part of.

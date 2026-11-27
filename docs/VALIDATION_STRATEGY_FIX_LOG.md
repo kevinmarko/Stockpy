@@ -4068,3 +4068,37 @@ replay span 2007-01-04..2026-11-25).
 
 Details, the four predictions checked, and the toggle table:
 `docs/experiments/v3x_left_tail_attribution_2026_11.md` §6.
+
+## 2026-11-27 — `signal_replay_balanced_blend` re-run after #1506 (no-cap names scored on their other factors): still `deployable=True`
+
+#1506 (signals sweep operator decision, 2026-11-26) stopped scoring a name with no point-in-time
+market cap as 0.0 in `MultifactorSignal`; it now gets a composite of its other factors
+(renormalized). The balanced-blend replay registers the live module, so its stored numbers were
+stale (`docs/signals/multifactor.md`). The operator approved the re-run on 2026-11-27. No strategy
+code, gate or threshold changed in this pass, and no `.env` key or flag was edited.
+
+**Run:** 2026-11-27 10:49-10:59 ET on the operator's machine at `origin/main` `be8d709df`, which
+contains #1506. Real FMP bars and FRED macro, with the live validation store recording the run
+(`validation_runs` id 703). Command:
+`python -m scripts.refresh_validations --strategies signal_replay_balanced_blend --workers 4`.
+It exited 0.
+
+| Strategy | Sharpe (net) | PBO | DSR | MaxDD | Horizon | Coverage | `deployable` |
+|---|---|---|---|---|---|---|---|
+| `signal_replay_balanced_blend` (2026-11-21, `c7b86de49`) | 0.863 | 0.000 | 0.9999 | 15.9% | 2007-01-04..2026-11-20 (5,003 sessions) | 101/101 | True |
+| **`signal_replay_balanced_blend` (2026-11-27, `be8d709df`)** | **0.871** | **0.000** | **0.9999** | **16.0%** | 2007-01-04..2026-11-27 (5,007 sessions) | **101/101 (1.000)** | **True** |
+
+Exact values: sharpe 0.8707091, dsr 0.9999312, max_drawdown 0.1596436, n_trials 1; skew −0.581,
+kurtosis 6.79; 45 of 45 CPCV paths valid; `universe_coverage_ok` true (none missing);
+`family_deployable` and `family_bh_significant` true; stress gate passed (not options-selling).
+
+**Reading:**
+- **No verdict flipped.** Sharpe went up 0.008 and MaxDD by 0.05 points. The change was not split
+  between #1506 and the four extra sessions of bars, so it is not attributed to either.
+- **The last bar is partial.** The run started at 10:49 ET on 2026-11-27, a half-day session, so its
+  final bar was mid-session. That is 1 of 5,007 sessions and cannot move these numbers materially,
+  but it is not a completed close.
+- **Still stale:** the paper-rules replay (`paper_rules_family` and its variants) uses the same
+  `_signal_replay_panel`, and was not re-run in this pass.
+
+The generated `reports/*.html` files are untracked and were not committed.
