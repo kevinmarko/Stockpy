@@ -181,7 +181,7 @@ def test_missing_db_and_bad_dates(env, capsys):
     assert not (env["tmp"] / "nope.db").exists()
     assert bt.main(["--study", "l1", "--start", "2020-01-01", "--end", "2019-01-01"]) == 1
     with pytest.raises(SystemExit):
-        bt.main(["--study", "l9"])
+        bt.main(["--study", "l99"])  # not a study (l9 is the lottery)
 
 
 def test_read_vix_and_candidates_file(env):

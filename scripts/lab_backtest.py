@@ -87,6 +87,20 @@ which L8 and L9 will reuse; the shared random control is exploratory.
 * ``--coverage-only`` prints each arm's membership counts and name turnover
   and stops, before any return is computed (the plan's no-peeking rule).
 
+Study L9 (``--study l9``)
+-------------------------
+The luck benchmark (``docs/experiments/l9_random_lottery.md``,
+``validation/lab_lottery.py``): the 20 registered random strategies, each
+long only, equal weight, whole book replaced every H sessions, against the
+shared ``lab/control/equal_weight`` arm (e_t). Same candidates, bars,
+monthly universe and costs as L5. It reports each strategy's summary over
+the full window and the null distribution (median and 90th percentile of
+each statistic, and the gate-pass count from a gate run on each window's own
+days) over the full window, 2015 on and each frozen real group's window.
+No L9 strategy is ever a sleeve or a paper arm. ``--coverage-only`` prints
+each strategy's membership counts and name turnover and computes no return. A random strategy failing the gate is
+the expected result, so the exit code is 2 only for a short universe.
+
 It prints no "adopt" or "drop" verdict. The study's decision rule needs the
 12-month paper read too; this prints the backtest half (gate and d_t) and
 the study file gets a dated note.
@@ -116,7 +130,7 @@ import logging
 import math
 import sqlite3
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import date
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -135,6 +149,7 @@ from scripts.build_lab_universe import (  # noqa: E402
     read_exclusions,
 )
 from validation import lab_books, lab_price_books, lab_quality, lab_stats  # noqa: E402
+from validation import lab_lottery  # noqa: E402
 
 logger = logging.getLogger("lab_backtest")
 
@@ -145,6 +160,18 @@ STUDY_FILES = {"l1": "l1_momentum", "l3": "l3_quality", "l5": "l5_short_term_rev
 DEFAULT_STARTS = {"l1": "2005-01-01", "l3": "2009-01-01", "l5": "2005-01-01", "l6": "2005-01-01"}
 #: Studies with a ``--coverage-only`` pass (no returns computed).
 COVERAGE_STUDIES = ("l3", "l5", "l6")
+# --- L9 (the random-strategy lottery): registered separately so the other
+# studies' entries above stay untouched. A benchmark only: no L9 strategy is
+# ever a sleeve or a paper arm.
+STUDIES += ("l9",)
+STUDY_FILES["l9"] = "l9_random_lottery"
+DEFAULT_STARTS["l9"] = "2005-01-01"
+COVERAGE_STUDIES += ("l9",)
+#: The groups whose frozen read windows L9's distribution is recomputed over
+#: (L1 to L8, lab_README.md guard B). Only each read's window dates are read.
+LOTTERY_GROUP_FILES = ("l1_momentum", "l2_ml_ranker", "l3_quality", "l4_etf_trend",
+                       "l5_short_term_reversal", "l6_low_volatility", "l7_earnings_drift", "l8_value")
+# --- end L9
 #: Price-only studies (``validation/lab_price_books.py``): treatment arm name.
 PRICE_STUDIES = {"l5": "losers", "l6": "low_vol"}
 DEFAULT_START = DEFAULT_STARTS["l1"]
@@ -710,6 +737,153 @@ def run_price_study(study: str, data: Dict[str, Any], u: Dict[str, Any], cost_mo
 
 
 # ---------------------------------------------------------------------------
+# L9: the random-strategy lottery (validation/lab_lottery.py)
+# ---------------------------------------------------------------------------
+
+def lottery_group_windows(output_dir: Path) -> List[Dict[str, Any]]:
+    """The comparison window of every real group (L1 to L8) whose backtest
+    read is frozen under ``output_dir/lab_studies``. Only the window's dates
+    are read, never a result. A file that cannot be read is listed with the
+    reason, never skipped silently."""
+    out: List[Dict[str, Any]] = []
+    for name in LOTTERY_GROUP_FILES:
+        path = Path(output_dir) / "lab_studies" / f"{name}_backtest.json"
+        if not path.exists():
+            continue
+        try:
+            rep = json.loads(path.read_text(encoding="utf-8"))
+            start = rep.get("comparison_start")
+            end = ((rep.get("primary_read") or {}).get("d_t") or {}).get("end")
+            if not start:
+                raise ValueError("no comparison_start")
+            out.append({"group": name, "start": str(start), "end": str(end) if end else None})
+        except Exception as exc:  # noqa: BLE001 -- one bad file never stops the run
+            out.append({"group": name, "start": None, "end": None, "error": str(exc)})
+    return out
+
+
+def run_lottery_study(data: Dict[str, Any], u: Dict[str, Any], cost_model: Any, *,
+                      gate: Optional[Callable[..., Dict[str, Any]]] = None, coverage_only: bool = False,
+                      group_windows: Sequence[Dict[str, Any]] = ()) -> Dict[str, Any]:
+    """L9's 20 registered strategies against ``lab/control/equal_weight``.
+
+    With ``coverage_only`` the report holds each strategy's membership counts
+    and name turnover, and no returns. Otherwise: each strategy's summary over
+    the full window (from the session after the latest first fill among the 20
+    and the control),
+    and the null distribution, with every strategy gated on that window's own
+    days, over the full window, 2015 on, and each frozen real group's own
+    window. Never a verdict: L9 is a benchmark.
+    """
+    cal = u["calendar"]
+    bars = lab_lottery.LotteryBars(
+        adj_close=data["adj_close"].reindex(cal),
+        raw_close=data["raw_close"].reindex(index=cal, columns=data["adj_close"].columns),
+        volume=data["raw_volume"].reindex(index=cal, columns=data["adj_close"].columns),
+    )
+    strategies = lab_lottery.draw_strategies()
+    report: Dict[str, Any] = {
+        "study": STUDY_FILES["l9"],
+        "benchmark_only": "L9 is never adopted; no strategy is a sleeve or a paper arm",
+        "seed": lab_lottery.SEED,
+        "strategies": [s.as_dict() for s in strategies],
+        "control_sleeve_id": lab_price_books.EQUAL_WEIGHT_SLEEVE_ID,
+        "primary": "e_t = strategy - equal_weight, net daily return; reported: the 90th percentile "
+                   "of the 20 annualized mean e_t values per window",
+        "universe": _universe_block(u),
+    }
+    if coverage_only:
+        sch = lab_lottery.lottery_schedules(bars, u["universe"], strategies)
+        membership = lab_lottery.membership_summary(sch["schedules"], sch["log"])
+        membership["equal_weight"] = lab_price_books.name_turnover(
+            lab_price_books.equal_weight_schedule(cal, u["universe"]))
+        report["membership"] = membership
+        report["coverage_only"] = True
+        return report
+    built = lab_lottery.build_lottery_books(bars, u["universe"], cost_model, strategies=strategies,
+                                            sleeve_cash=SLEEVE_CASH, trade_prices=bars.raw_close)
+    books: Dict[str, lab_books.BookResult] = built["books"]
+    control = books["equal_weight"]
+    rbooks = {s.id: books[s.id] for s in strategies}
+    t0 = built["common_start"]
+
+    def window(label: str, start: Optional[pd.Timestamp], end: Optional[pd.Timestamp] = None) -> Dict[str, Any]:
+        verdicts = None
+        if gate is not None:
+            # Each window is gated on its own days (the study's "same
+            # statistics"), under its own report name.
+            verdicts = {}
+            for sid, b in rbooks.items():
+                wb = b if label == "full" else replace(
+                    b, name=f"{sid}_{label}", returns=b.returns.loc[:end] if end is not None else b.returns)
+                verdicts[sid] = gate(wb, start)
+        dist = lab_lottery.lottery_distribution(rbooks, control, start, end, gate=verdicts)
+        if verdicts is not None:
+            dist["gate_verdicts"] = verdicts
+        return dist
+
+    windows: Dict[str, Any] = {"full": window("full", t0)}
+    sub0 = max(pd.Timestamp(SUBPERIOD_START), t0) if t0 is not None else pd.Timestamp(SUBPERIOD_START)
+    windows["2015+"] = window("from2015", sub0)
+    skipped: List[Dict[str, Any]] = []
+    for w in group_windows:
+        if not w.get("start"):
+            skipped.append(w)
+            continue
+        start = pd.Timestamp(w["start"])
+        if t0 is not None:
+            start = max(start, t0)
+        windows[w["group"]] = window(w["group"], start, pd.Timestamp(w["end"]) if w.get("end") else None)
+    report.update({
+        "comparison_start": str(t0.date()) if t0 is not None else None,
+        "first_fills": {k: (str(v.date()) if v is not None else None) for k, v in built["starts"].items()},
+        "arms": {k: b.summary(t0) for k, b in books.items()},
+        "windows": windows,
+        "group_windows_skipped": skipped,
+    })
+    if gate is not None:
+        report["lottery_gate"] = windows["full"]["gate_verdicts"]
+    return report
+
+
+def lottery_lines(report: Dict[str, Any]) -> List[str]:
+    """L9's terminal read: membership only with ``--coverage-only``, else the
+    distribution per window. Never an adopt or drop verdict."""
+    lines = [f"Study {report['study']}: the luck benchmark (never adopted, never a sleeve)"]
+    if report.get("coverage_only"):
+        lines[0] = f"Study {report['study']}: membership and turnover (no returns computed)"
+        for s in report["strategies"]:
+            m = report["membership"][s["id"]]
+            lines.append(
+                f"{s['id']} {s['factor']} L={s['lookback']} {s['direction']} H={s['hold']} N={s['top_n']}: "
+                f"{m['fills']} fills from {m['first_signal_day'] or 'unavailable'}, "
+                f"{_fmt(m['mean_names_held'], digits=1)} names held on average, "
+                f"{_fmt(m['mean_name_turnover_per_fill'], pct=True)} replaced per fill")
+        ew = report["membership"]["equal_weight"]
+        lines.append(f"equal_weight: {ew['fills']} fills, {_fmt(ew['mean_names_held'], digits=1)} names held on average")
+    else:
+        lines.append(f"Full window from {report.get('comparison_start') or 'unavailable'} "
+                     "(the session after the latest first fill among the 20 and the control)")
+        for label, w in report["windows"].items():
+            e = w["statistics"]["e_t_mean_annualized"]
+            sh = w["statistics"]["sharpe"]
+            g = w.get("gate")
+            gate_txt = (f"; gate passed by {g['passed']} of {len(w['strategies'])}"
+                        f" ({g['did_not_run']} did not run)") if g else ""
+            lines.append(
+                f"{label} ({w['start'] or 'start'} to {w['end'] or 'end'}): mean e_t median "
+                f"{_fmt(e['median'], pct=True)}, 90th percentile {_fmt(e['p90'], pct=True)} a year "
+                f"(n={e['n']}); net Sharpe median {_fmt(sh['median'], digits=2)}, 90th percentile "
+                f"{_fmt(sh['p90'], digits=2)}{gate_txt}")
+        for w in report.get("group_windows_skipped") or []:
+            lines.append(f"{w['group']}: frozen read not usable for a window ({w.get('error')})")
+    u = report["universe"]
+    lines.append(f"Universe: {u['rebalances']} rebalances, {u['short_rebalances']} short of {u['rule']['size']} (smallest {u['min_size']})")
+    lines.extend(_data_lines(report))
+    return lines
+
+
+# ---------------------------------------------------------------------------
 # Output
 # ---------------------------------------------------------------------------
 
@@ -723,6 +897,8 @@ def _fmt(value: Any, pct: bool = False, digits: int = 3) -> str:
 
 def summary_lines(report: Dict[str, Any]) -> List[str]:
     """A short plain-text read for the terminal."""
+    if report.get("study") == STUDY_FILES["l9"]:
+        return lottery_lines(report)
     if report.get("coverage_only"):
         return membership_lines(report) if "membership" in report else coverage_lines(report)
     trt, ctl = report["labels"]["treatment"], report["labels"]["control"]
@@ -871,7 +1047,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="print the whole read as JSON")
     p.add_argument("--facts-cache", type=Path, default=None, help="l3: pickle to reuse EDGAR facts across runs")
     p.add_argument("--coverage-only", action="store_true",
-                   help="l3: print each input's coverage by year; l5, l6: print each arm's membership "
+                   help="l3: print each input's coverage by year; l5, l6, l9: print each arm's membership "
                         "counts and name turnover. Stops before any return is computed")
     p.add_argument("--n-draws", type=int, default=lab_stats.DEFAULT_N_DRAWS, help=argparse.SUPPRESS)
     return p
@@ -930,6 +1106,11 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
         if args.study == "l1":
             report = run_l1(data, vix, exclusions, ex_sha, cost_model,
                             n_draws=args.n_draws, gate=gate)
+        elif args.study == "l9":
+            u = price_universe(data, exclusions, ex_sha)
+            report = run_lottery_study(data, u, cost_model, gate=None if args.coverage_only else gate,
+                                       coverage_only=args.coverage_only,
+                                       group_windows=lottery_group_windows(output_dir))
         elif args.study in PRICE_STUDIES:
             u = price_universe(data, exclusions, ex_sha)
             report = run_price_study(args.study, data, u, cost_model, n_draws=args.n_draws,

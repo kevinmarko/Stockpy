@@ -78,7 +78,8 @@ def test_freeze_names_the_study_file(env, capsys):  # noqa: F811
 def test_coverage_only_flag_rules(env, capsys):  # noqa: F811
     assert bt.main(_argv(env, "l5", "--coverage-only", "--freeze"), fetch=env["fetch"]) == 1
     assert bt.main(_argv(env, "l1", "--coverage-only"), fetch=env["fetch"]) == 1
-    assert "--study l3, l5, l6" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "--coverage-only is for --study" in err and "l5" in err and "l6" in err
 
 
 def test_run_price_study_refuses_other_studies(env):  # noqa: F811

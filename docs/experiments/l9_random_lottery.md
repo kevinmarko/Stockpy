@@ -160,3 +160,71 @@ signal close.
 ## Dated notes
 
 - 2026-11-25: registered; seed, grammar and the 20 strategies fixed above.
+- 2026-11-27 (phase 1 code, before any backtest data was read): the runner is
+  `scripts/lab_backtest.py --study l9` with `validation/lab_lottery.py`. The
+  generator reproduces the table above exactly (checked with Python 3.12.3,
+  the repository's interpreter); `tests/test_lab_lottery.py` pins it against
+  a literal copy of the table and against the table parsed out of this file.
+  How the registered rules are read, fixed now:
+  1. Generator: each field's list is in the order of the grammar table, and
+     `choice([+1, -1])` puts + first. Ids R01 to R20 follow the draw order.
+  2. "Over L": the three return factors (`return`, `volatility`,
+     `max_daily_return`) use the L daily returns that L+1 closes give. The
+     three level factors (`high_proximity`, `trend_gap`, `dollar_volume`)
+     use the last L sessions (t−L+1 to t). Every factor ranks a name only
+     when all L+1 adjusted closes t−L to t are present and positive, so at a
+     given L every factor ranks the same names.
+  3. `volatility` is the sample standard deviation (ddof 1) of the L log
+     returns. A near-zero value (below 1e-12) is not ranked.
+     `max_daily_return` uses simple daily returns.
+  4. `dollar_volume` is the median over the last L sessions of the as-traded
+     close times the volume. A missing as-traded close or volume makes the
+     day missing, so the name is not ranked that day. A reported volume of 0
+     is a real zero.
+  5. Universe: the lab's monthly point-in-time universe (lab_README.md
+     rule 1, as for L5). Between monthly builds, a signal ranks the latest
+     universe built on or before it.
+  6. First rebalance: the first session on or after the first universe build
+     at which the calendar (SPY's sessions) holds L+1 sessions. After that,
+     every H sessions of the calendar. Each signal fills at the next
+     session's close, as for every lab arm. A name without its L+1 closes
+     that day is not ranked.
+  7. Top N: when fewer than N names are ranked, the book holds every ranked
+     name; when none is ranked, it holds cash. Empty fills before a
+     strategy's first holding are dropped, as for L5 and L6, so a strategy
+     never "starts" in cash. Ties break by symbol.
+  8. Whole-book replacement: each fill sets every name in the new book to an
+     equal weight, including names kept from the old book.
+  9. Costs: `TieredCostModel` at the as-traded close with the $5,000 arm
+     notional, as for every lab arm.
+  10. Windows: the "full window" runs from the session after the latest
+      first fill among the 20 strategies and the control (on a fill day an
+      arm has earned nothing yet and pays its buy-in; the same rule as L5
+      and L6, batch review #7) to the last bar, so all 20 values cover
+      the same days. "2015 to 2026" starts at the later of 2015-01-01 and
+      that day. A real group's window runs from the later of its frozen
+      read's `comparison_start` and that day, to its d_t end. Only those two
+      dates are read from a group's frozen file, never its result. Every
+      statistic is computed on the days on which both the strategy and the
+      control have a net return. e_t's annualized mean is the daily mean
+      times 252; its Sharpe is `lab_stats.annualized_sharpe`.
+  11. The 90th percentile is numpy's default (linear interpolation, Hyndman
+      and Fan type 7). With 20 values it lies one tenth of the way from the
+      18th to the 19th smallest, between the third- and the second-highest,
+      so a value above it beats at least 18 of the 20. That is lab_README.md's
+      "better than about 18 of 20 random rules". "Roughly the second-highest
+      value" under "Unit of analysis" above is an approximation of it. A
+      strategy with no measurable value for a statistic is left out of that
+      statistic and counted, never filled in.
+  12. Gate: every strategy is put through the harness gate (on DSR, Sharpe
+      and max drawdown; PBO not measurable, as for every lab arm) separately
+      in each window, so each window's gate-pass count covers that window's
+      own days.
+  13. Exit code: a random strategy failing the gate is the expected result,
+      so the runner exits 2 only for a universe short of 500.
+  14. A read frozen before a group's read cannot carry that group's window.
+      Re-running L9 later with the same bars cache, without `--freeze`,
+      prints the distribution for every group frozen by then. That uses the
+      same data, so it is not a re-run "with different data".
+  `--coverage-only` prints each strategy's membership counts and name
+  turnover and computes no return. Run it before the read.
