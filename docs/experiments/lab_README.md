@@ -627,11 +627,14 @@ on one bar series, with a re-score tool) once that lands.
        is 0 (operator answer: "run right away"). A positive value adds an
        objection window.
      - It computes guard A (Holm step-down over m = 8 groups; a group not yet
-       read counts as p = 1) and guard B (the arm must beat L9's 90th
-       percentile over the group's own window).
+       read counts as p = 1) and guard B (the arm's e_t against
+       `lab/control/equal_weight` must beat L9's 90th percentile, both over
+       the same days: from the later of the group's comparison start and L9's
+       common start, to the group's read end).
      - It pushes each coverage freeze, read and guard result.
-     - Each group's L9 lottery window is computed and frozen after that
-       group's own read is frozen, write-once per group. So guard B is
+     - L9's coverage (which gives L9's common start) is frozen before any
+       group read. Each group's L9 lottery window is computed and frozen after
+       that group's own read is frozen, write-once per group. So guard B is
        available for every group, whatever order the reads happen in
        (mechanics in the scheduler PR, `scripts/lab_scheduler.py`).
      - A read is frozen once and never re-run. A frozen file is never

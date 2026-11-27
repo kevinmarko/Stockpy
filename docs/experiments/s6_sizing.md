@@ -189,3 +189,9 @@ from activation.
 
 - 2026-11-27: proposed and queued. No data read. Awaiting operator sign-off;
   on sign-off, add a dated note here with the probe weight in force.
+- 2026-11-27, later: the values in force on the operator's machine when this was proposed
+  (read from the live settings, before any S6 data exists): `PAPER_PIPELINE_PROBE_WEIGHT` =
+  0.01 and `PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY` = true. With the floor on, arm A's live
+  weight is never below the probe, so A and B differ only on entries where Kelly sizes above
+  0.01; the divergent-entry assumption above is about those entries. The sign-off note still
+  records the values in force at activation.
