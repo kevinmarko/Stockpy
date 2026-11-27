@@ -2,9 +2,10 @@
 scripts/lab_backtest.py
 =======================
 Runs a paper lab study's pre-registered backtest (phase 1 of the paper lab)
-and prints its read. Two studies are built: L1 (risk-managed vs raw
-momentum, monthly) and L3 (a sector-neutral quality composite vs the
-Multifactor rule, quarterly). Steps 1 to 7 below are L1's; L3's differences
+and prints its read. Four studies are built: L1 (risk-managed vs raw
+momentum, monthly), L3 (a sector-neutral quality composite vs the
+Multifactor rule, quarterly), and L5 and L6 (short-term reversal and low
+volatility, each against the shared equal-weight control). Steps 1 to 7 below are L1's; L3's differences
 are listed after them.
 
 What it does, in order
@@ -70,6 +71,22 @@ differences (``docs/experiments/l3_quality.md``; the quality math is in
   before any return is computed. The study file asks for that table as a
   dated note before the backtest result is read, so run this first.
 
+Studies L5 and L6 (``--study l5`` / ``--study l6``)
+---------------------------------------------------
+Prices only (``validation/lab_price_books.py``), same candidates, bars,
+monthly universe, costs, read and gate as L1. The control is the shared
+equal-weight arm ``lab/control/equal_weight`` (every universe member, monthly),
+which L8 and L9 will reuse; the shared random control is exploratory.
+
+* L5 (``docs/experiments/l5_short_term_reversal.md``): ``losers``, each week
+  the bottom 10% (at least 50 names) of the latest universe by 5-session
+  return, signal at the week's last close, whole book replaced.
+* L6 (``docs/experiments/l6_low_volatility.md``): ``low_vol``, monthly, the
+  lowest 20% by 252-session volatility of daily log returns (at least 200
+  returns) enters, a held name stays while in the lowest 40%.
+* ``--coverage-only`` prints each arm's membership counts and name turnover
+  and stops, before any return is computed (the plan's no-peeking rule).
+
 It prints no "adopt" or "drop" verdict. The study's decision rule needs the
 12-month paper read too; this prints the backtest half (gate and d_t) and
 the study file gets a dated note.
@@ -117,14 +134,19 @@ from scripts.build_lab_universe import (  # noqa: E402
     default_db_path,
     read_exclusions,
 )
-from validation import lab_books, lab_quality, lab_stats  # noqa: E402
+from validation import lab_books, lab_price_books, lab_quality, lab_stats  # noqa: E402
 
 logger = logging.getLogger("lab_backtest")
 
-STUDIES = ("l1", "l3")
-STUDY_FILES = {"l1": "l1_momentum", "l3": "l3_quality"}
+STUDIES = ("l1", "l3", "l5", "l6")
+STUDY_FILES = {"l1": "l1_momentum", "l3": "l3_quality", "l5": "l5_short_term_reversal",
+               "l6": "l6_low_volatility"}
 #: Where each study's data starts (the first year is warm-up).
-DEFAULT_STARTS = {"l1": "2005-01-01", "l3": "2009-01-01"}
+DEFAULT_STARTS = {"l1": "2005-01-01", "l3": "2009-01-01", "l5": "2005-01-01", "l6": "2005-01-01"}
+#: Studies with a ``--coverage-only`` pass (no returns computed).
+COVERAGE_STUDIES = ("l3", "l5", "l6")
+#: Price-only studies (``validation/lab_price_books.py``): treatment arm name.
+PRICE_STUDIES = {"l5": "losers", "l6": "low_vol"}
 DEFAULT_START = DEFAULT_STARTS["l1"]
 #: L3's comparison starts no earlier than this: EDGAR XBRL facts are
 #: unreliable before it (``data/sneqr_quality_facts.py::SNEQR_BACKTEST_START``).
@@ -601,6 +623,90 @@ def run_l3(data: Dict[str, Any], u: Dict[str, Any], edgar_facts: Dict[str, pd.Da
     return report
 
 
+def price_universe(data: Dict[str, Any], exclusions: Iterable[str], exclusions_sha: Optional[str],
+                   rule: UniverseRule = UniverseRule()) -> Dict[str, Any]:
+    """L5 and L6's calendar and monthly point-in-time universe (as L1's)."""
+    adj = data["adj_close"]
+    if CALENDAR_SYMBOL not in adj.columns or adj[CALENDAR_SYMBOL].dropna().empty:
+        raise RuntimeError("SPY bars are missing; they are the trading calendar")
+    calendar = pd.DatetimeIndex(adj[CALENDAR_SYMBOL].dropna().index)
+    first_ok = calendar[min(len(calendar) - 1, rule.window)]
+    signals = lab_books.month_end_signal_days(calendar, start=first_ok)
+    universe, diag = lab_books.pit_universe(
+        data["raw_close"], data["raw_volume"], calendar, signals,
+        rule=rule, exclusions=exclusions, exclusions_sha256=exclusions_sha,
+    )
+    members = sorted({m for v in universe.values() for m in v})
+    return {"calendar": calendar, "signals": signals, "universe": universe, "diagnostics": diag,
+            "members": members, "rule": rule, "exclusions_sha256": exclusions_sha}
+
+
+def run_price_study(study: str, data: Dict[str, Any], u: Dict[str, Any], cost_model: Any, *,
+                    seed: int = lab_stats.DEFAULT_SEED, n_draws: int = lab_stats.DEFAULT_N_DRAWS,
+                    gate: Optional[Callable[..., Dict[str, Any]]] = None,
+                    coverage_only: bool = False) -> Dict[str, Any]:
+    """Build L5's or L6's books against the shared equal-weight control and
+    compute the read. With ``coverage_only`` the report holds each arm's
+    membership counts and name turnover, and no returns."""
+    if study not in PRICE_STUDIES:
+        raise ValueError(f"not a price study: {study}")
+    trt = PRICE_STUDIES[study]
+    cal = u["calendar"]
+    closes = data["adj_close"].reindex(cal)
+    trade_prices = data["raw_close"].reindex(cal)
+    if study == "l5":
+        params: Any = lab_price_books.L5Params()
+        sch = lab_price_books.l5_schedules(closes, u["universe"], params)
+    else:
+        params = lab_price_books.L6Params()
+        sch = lab_price_books.l6_schedules(closes, u["universe"], params)
+    report: Dict[str, Any] = {
+        "study": STUDY_FILES[study],
+        "labels": {"treatment": trt, "control": "equal_weight"},
+        "control_sleeve_id": lab_price_books.EQUAL_WEIGHT_SLEEVE_ID,
+        "primary": f"d_t = {trt} - equal_weight, net daily return",
+        "params": asdict(params),
+        "universe": _universe_block(u),
+        "membership": {
+            trt: lab_price_books.name_turnover(sch[trt]),
+            "equal_weight": lab_price_books.name_turnover(
+                lab_price_books.equal_weight_schedule(cal, u["universe"])),
+            "by_signal": sch["log"],
+        },
+    }
+    if coverage_only:
+        report["coverage_only"] = True
+        return report
+    build = lab_price_books.build_l5_books if study == "l5" else lab_price_books.build_l6_books
+    built = build(closes, u["universe"], cost_model, sleeve_cash=SLEEVE_CASH, params=params,
+                  trade_prices=trade_prices)
+    books: Dict[str, lab_books.BookResult] = built["books"]
+    t0 = built["comparison_start"]
+    sub0 = max(pd.Timestamp(SUBPERIOD_START), t0) if t0 is not None else None
+    exploratory: Dict[str, Any] = {
+        "gross_d_t": compare(books[trt].gross_returns, books["equal_weight"].gross_returns, t0, seed, n_draws),
+        f"{trt}_vs_control": compare(books[trt].returns, books["control"].returns, t0, seed, n_draws),
+    }
+    if study == "l5":
+        exploratory["earnings_week_cut"] = (
+            "not computed: needs the FMP /earnings events cache that L7's coverage pass (lab PR 2) builds")
+    else:
+        exploratory["beta_alpha_vs_equal_weight"] = lab_price_books.beta_alpha(
+            books[trt].returns, books["equal_weight"].returns, t0)
+        exploratory["overlap_with_l3_multifactor"] = (
+            "not computed: needs L3's books, which this run does not build")
+    report.update({
+        "comparison_start": str(t0.date()) if t0 is not None else None,
+        "primary_read": compare(books[trt].returns, books["equal_weight"].returns, t0, seed, n_draws),
+        "subperiod_2015": compare(books[trt].returns, books["equal_weight"].returns, sub0, seed, n_draws),
+        "exploratory": exploratory,
+        "arms": {k: b.summary(t0) for k, b in books.items()},
+    })
+    if gate is not None:
+        report["gate"] = {arm: gate(books[arm], t0) for arm in (trt, "equal_weight", "control")}
+    return report
+
+
 # ---------------------------------------------------------------------------
 # Output
 # ---------------------------------------------------------------------------
@@ -616,7 +722,7 @@ def _fmt(value: Any, pct: bool = False, digits: int = 3) -> str:
 def summary_lines(report: Dict[str, Any]) -> List[str]:
     """A short plain-text read for the terminal."""
     if report.get("coverage_only"):
-        return coverage_lines(report)
+        return membership_lines(report) if "membership" in report else coverage_lines(report)
     trt, ctl = report["labels"]["treatment"], report["labels"]["control"]
     p = report["primary_read"]
     d = p["d_t"]
@@ -647,6 +753,26 @@ def summary_lines(report: Dict[str, Any]) -> List[str]:
                 f"(Sharpe {_fmt(g.get('sharpe'), digits=2)}, DSR {_fmt(g.get('dsr'))}, "
                 f"max DD {_fmt(g.get('max_drawdown'), pct=True)}; PBO not measurable with one configuration)"
             )
+    return lines
+
+
+def membership_lines(report: Dict[str, Any]) -> List[str]:
+    """L5's or L6's membership counts and name turnover. No returns."""
+    trt = report["labels"]["treatment"]
+    lines = [f"Study {report['study']}: membership and turnover (no returns computed)"]
+    for arm in (trt, "equal_weight"):
+        m = report["membership"][arm]
+        lines.append(
+            f"{arm}: {m['fills']} fills, {_fmt(m['mean_names_held'], digits=1)} names held on average "
+            f"(fewest {m['min_names_held'] if m['min_names_held'] is not None else 'unavailable'}), "
+            f"{_fmt(m['mean_name_turnover_per_fill'], pct=True)} of names replaced per fill")
+    by = report["membership"]["by_signal"]
+    ranked = [r["ranked"] for r in by]
+    if ranked:
+        lines.append(f"{trt}: names ranked per signal {min(ranked)} to {max(ranked)} over {len(ranked)} signals")
+    u = report["universe"]
+    lines.append(f"Universe: {u['rebalances']} rebalances, {u['short_rebalances']} short of {u['rule']['size']} (smallest {u['min_size']})")
+    lines.extend(_data_lines(report))
     return lines
 
 
@@ -730,7 +856,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--study", choices=STUDIES, required=True)
     p.add_argument("--start", type=_parse_date, default=None,
-                   help="first day of data (default: 2005-01-01 for l1, 2009-01-01 for l3)")
+                   help="first day of data (default: 2009-01-01 for l3, 2005-01-01 for the others)")
     p.add_argument("--end", type=_parse_date, default=None,
                    help="last day of bars (default today; with --bars-cache, the cached bars' end)")
     p.add_argument("--db", type=Path, default=None, help="local database (opened read-only)")
@@ -743,7 +869,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="print the whole read as JSON")
     p.add_argument("--facts-cache", type=Path, default=None, help="l3: pickle to reuse EDGAR facts across runs")
     p.add_argument("--coverage-only", action="store_true",
-                   help="l3: print each input's coverage by year and stop, before any return is computed")
+                   help="l3: print each input's coverage by year; l5, l6: print each arm's membership "
+                        "counts and name turnover. Stops before any return is computed")
     p.add_argument("--n-draws", type=int, default=lab_stats.DEFAULT_N_DRAWS, help=argparse.SUPPRESS)
     return p
 
@@ -756,8 +883,8 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
     end_given = args.end is not None
     if not end_given:
         args.end = date.today().isoformat()
-    if args.coverage_only and args.study != "l3":
-        print("--coverage-only is for --study l3", file=sys.stderr)
+    if args.coverage_only and args.study not in COVERAGE_STUDIES:
+        print(f"--coverage-only is for --study {', '.join(COVERAGE_STUDIES)}", file=sys.stderr)
         return 1
     if args.coverage_only and args.freeze:
         print("--coverage-only prints coverage; it has no read to freeze", file=sys.stderr)
@@ -801,6 +928,11 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
         if args.study == "l1":
             report = run_l1(data, vix, exclusions, ex_sha, cost_model,
                             n_draws=args.n_draws, gate=gate)
+        elif args.study in PRICE_STUDIES:
+            u = price_universe(data, exclusions, ex_sha)
+            report = run_price_study(args.study, data, u, cost_model, n_draws=args.n_draws,
+                                     gate=None if args.coverage_only else gate,
+                                     coverage_only=args.coverage_only)
         else:
             u = l3_universe(data, exclusions, ex_sha)
             facts = load_edgar_facts(u["members"], facts_fetch or edgar_fetch_facts, args.facts_cache,
