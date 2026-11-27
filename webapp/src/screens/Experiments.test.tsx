@@ -258,7 +258,8 @@ describe("Sleeve detail drawer", () => {
     await waitFor(() => expect(screen.getByTestId("edge-glyph-ic")).toHaveTextContent("●"));
     expect(screen.getByTestId("edge-check-backtest")).toHaveTextContent("forward tests only");
     expect(screen.getByTestId("fill-partial")).toHaveTextContent("1 of 62 orders");
-    expect(screen.getByTestId("fill-impact")).toHaveTextContent("— Impact and ADV participation are not recorded");
+    expect(screen.getByTestId("fill-impact")).toHaveTextContent("3.2 bps (notional-weighted, 41 of 62 orders measured)");
+    expect(screen.getByTestId("fill-adv-participation")).toHaveTextContent("0.41% of ADV (median order)");
     const trades = screen.getByTestId("sleeve-trades-table");
     expect(within(trades).getAllByText("NVDA").length).toBeGreaterThan(0);
     expect(within(trades).getAllByText("—").length).toBeGreaterThan(0); // null partial_close / exit_session

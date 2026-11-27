@@ -7,7 +7,8 @@
 - [x] PR 2: L7 and L8 coverage-only passes (+ tests, quick local-ci) — 2026-11-27
 - [ ] Operator: run L7/L8 `--coverage-only`, record both tables (and L7's
       window start) as dated notes in the study files
-- [ ] PR 3: L9 generator with the pinning test, factors, runs
+- [x] PR 3: L9 generator with the pinning test, factors, runs (+ tests, quick local-ci) — 2026-11-27
+- [ ] Operator: run L9 `--coverage-only`, then the read and `--freeze` (once)
 - [ ] PR 4: Holm (m = 8) and beat-the-lottery in lab_stats.py; L7 event
       books; L8 cheap book with share-class sums
 - [ ] Operator: each study's read and `--freeze` (once)

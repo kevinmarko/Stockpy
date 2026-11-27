@@ -320,6 +320,22 @@ coordinating session; plan `.claude/paper_split_fee_refund_oversell_exclusion_im
      first. A reset then deletes the resolved markers with their closes, because
      `paper_closed_trades` ids are reused after a full delete and a kept marker would attach to a
      new, unrelated close.
+   **Batch review #7 (2026-11-27): shares left after the real holding ended**
+   (`tests/test_paper_split_phantom_remainder.py`). A missed reverse split, the ledger sells
+   part of its old-basis position (which already used up every real share), and the split is
+   applied before the rest is sold. Before, the close was re-booked but the remaining shares
+   stayed open on the old basis; selling them later booked fabricated P&L that no marker caught
+   (+$4,495 in the reviewer's case), and the split could not be re-applied. Now:
+   * a **long** remainder with **no fills after the end** is all phantom. The closes are
+     re-booked; the position's leftover entry fees (real fees on real shares, all of which the
+     ending close sold) are charged to that close and its Kelly row; the position is removed.
+     Effect notes `phantom_shares_removed=N`, `phantom_entry_fees_charged=X.XX`; logged at ERROR.
+     Cash needs no adjustment: the phantom shares carried no cost the closes did not already have.
+   * a **short** remainder, later fills mixed in, or a re-booking that fails cannot be separated.
+     Nothing is re-booked; the holding's closes go to the unverified path; the position stays for
+     the operator. Effect note `ledger_holds_shares_after_holding_ended=N`; logged at ERROR.
+     Residual risk: when the operator closes that position, its close is not marked
+     automatically, so resolve the split before trading it.
 
 **Live state.** No unmatched close can be seen from this session (no access to the operator's
 database). The 2026-11-26 check above found 0 applied split rows on the live ledger, and

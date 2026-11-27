@@ -144,8 +144,11 @@ rule.
      50 names. With the full 500 the two readings agree.
   3. A name is ranked only when all 6 closes of its 5-session window are
      present; a gap is never a return.
-  4. The read starts on the later of the two arms' first fills, so d_t is
-     never read while one arm is still in cash.
+  4. The read starts the session after the later of the two arms' first
+     fills, so d_t is never read while one arm is still in cash (corrected
+     the same day by batch review #7, still before any data was read: the
+     first version started on the fill day itself, when the arm had not yet
+     earned anything and was paying its buy-in cost).
   5. The earnings-week cut (exploratory) needs the FMP `/earnings` events
      cache that L7's coverage pass builds; until then the report says it
      was not computed.

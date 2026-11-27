@@ -228,6 +228,15 @@ on one bar series, with a re-score tool) once that lands.
   table. How each study's ambiguous rules are read is in
   [l7_earnings_drift.md](l7_earnings_drift.md)'s and
   [l8_value.md](l8_value.md)'s dated notes. Plan: PR 2.
+- 2026-11-27 (phase 1, L9, before any backtest data was read): the runner is
+  `scripts/lab_backtest.py --study l9` with `validation/lab_lottery.py`. The
+  generator reproduces the registered 20-strategy table exactly, and a test
+  pins it to the study file. e_t's baseline is the shared
+  `lab/control/equal_weight` arm. The four choices above hold. L9's own
+  choices are in [l9_random_lottery.md](l9_random_lottery.md)'s dated notes,
+  among them the 90th percentile (numpy's linear interpolation: a value above
+  it beats at least 18 of the 20) and each window's own gate run. No L9
+  strategy is a sleeve or a paper arm. Plan: PR 3.
 - 2026-11-25 (phase 1 code review, still before any backtest data was
   read): four corrections to the runner, none of which changes what a study
   asks.
