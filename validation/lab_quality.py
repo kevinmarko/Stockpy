@@ -539,8 +539,12 @@ def build_l3_books(
             row[c] = int(m_inputs[c].notna().sum())
         coverage.append(row)
 
+    # Each arm's fill-day target weights (the live lab sleeves trade these;
+    # scripts/lab_sleeve_build.py). Built before any return is computed.
+    schedules = {"quality": q_sched, "multifactor": m_sched, "control": c_sched}
     if coverage_only:
-        return {"books": {}, "comparison_start": None, "coverage": coverage, "params": params}
+        return {"books": {}, "comparison_start": None, "coverage": coverage, "params": params,
+                "schedules": schedules}
     books = {
         "quality": simulate_book("quality", closes, q_sched, cost_model, sleeve_cash, raw_close),
         "multifactor": simulate_book("multifactor", closes, m_sched, cost_model, sleeve_cash, raw_close),
@@ -550,7 +554,8 @@ def build_l3_books(
     if min_start is not None:
         both = [f for f in both if f >= pd.Timestamp(min_start)]
     start = both[0] if both else None
-    return {"books": books, "comparison_start": start, "coverage": coverage, "params": params}
+    return {"books": books, "comparison_start": start, "coverage": coverage, "params": params,
+            "schedules": schedules}
 
 
 def coverage_by_year(coverage: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:

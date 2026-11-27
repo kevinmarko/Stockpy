@@ -682,3 +682,30 @@ on one bar series, with a re-score tool) once that lands.
      resumes at its next scheduled rebalance. A pause is never a verdict.
   3. **Order rate: a lab-only limit of 60 orders a minute** for the separate paper-lab ledger.
      The main account's limit (`MAX_ORDER_RATE_PER_MIN`, 10) is unchanged.
+
+- 2026-11-27, later (phase 2 mechanics, C1 PR 1: no lab data was read, and no rule above is
+  changed; plan `.claude/lab_sleeves_c1_implementation_plan.md`). How the phase 2 rules are read in
+  code, fixed now, before any arm trades:
+  1. **Eligibility** (`execution/lab_eligibility.py`). An arm passes rule 4 only when its group's
+     frozen read names the group and its `gate` entry has no error, `deployable` true and the lab
+     `gate_basis`. A group paper trades when every arm and its primary control pass. It is decided
+     once, the night before its start, and the record never changes. `lab/control/equal_weight`
+     passes only if every frozen read that gates it at that moment passes (L5's and L6's reads each
+     gate it on their own window, so "its one gate result" is read as all of them).
+     `lab/control/random` counts only the reads that build the monthly random book (L1, L5, L6):
+     L3's read gates a quarterly random book under the same key, which is not rule 5's book. A
+     read frozen later that disagrees is logged, never applied.
+  2. **"Written into its file"** (the dates-move rule) is read as the date the read was frozen: the
+     scheduler's guard-log line, or else its draft note's date.
+  3. **Targets** (`scripts/lab_sleeve_build.py`). A sleeve's book for a fill day is the
+     backtest's own schedule entry for that day, built on FMP bars through the signal day from
+     the study's registered data start, so banded and managed arms keep their history. The next
+     NYSE session is added to the calendar with no price, so the last bar's month or week is
+     complete. Each book is saved once; a later rebuild that differs is logged, never applied.
+  4. **Universe** (operator answer 2): the backtest's monthly point-in-time rule on FMP as-traded
+     bars, each signal day saved once as `lab_universe_<date>.json`; the 2026-12-31 one is copied
+     here as rule 1 promised.
+  5. **Replay twin and marks**: the replay twin is `simulate_book` over the sleeve's own saved
+     books, at closes, net of `TieredCostModel` costs; the live NAV is the sleeve's lab positions at
+     the session's as-traded close, taken before the next session opens. A missing day stays
+     missing. These are the safety stops' inputs (next PR) and the fidelity read's.

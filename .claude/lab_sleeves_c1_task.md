@@ -1,0 +1,25 @@
+# Lab sleeves C1: task tracker
+
+Plan: `.claude/lab_sleeves_c1_implementation_plan.md` (approved 2026-11-27 with the operator's answers).
+
+## PR 1: eligibility, live target builder, universe snapshots, replay twin, marks (places nothing)
+- [x] Merge origin/main (#1532 atomic write-once + exclusion snapshot, #1533 operator decisions)
+- [x] Plan updated with the operator's answers; section 9 disagreements resolved
+- [x] Behaviour-preserving hooks in the backtest code: `pit_universe(results_out=)`, `build_l1_books` /
+      `build_l3_books` return `schedules`, `lab_backtest.l1_universe()`, `lab_calendar(extra_sessions)`
+- [x] `execution/lab_files.py` (write-once, atomic)
+- [x] `execution/lab_eligibility.py` (gate only, write-once, shared controls, dates-move rule)
+- [x] `execution/lab_sleeve_store.py` (`lab_sleeve_marks`, `lab_replay_days`, lab DB only, own metadata)
+- [x] `scripts/lab_sleeve_build.py` (scheduler stage + CLI `--status/--run/--rehearse`)
+- [x] `scripts/lab_scheduler.py` runs the stage last (`run_sleeve_stage`)
+- [x] Tests: eligibility, builder (parity + perturbation), store
+- [x] Docs: lab_README dated note, RUNBOOK §3.25 addendum, execution.md, validation-and-signals.md, testing.md
+- [x] Walkthrough `.claude/lab_sleeves_c1_pr1_walkthrough.md`
+- [ ] Open the PR (not pushed in this session, per the coordinator)
+
+## PR 2: safety stops (places nothing)
+- [ ] `execution/lab_safety_stops.py`, `lab_sleeve_pauses` table, nightly evaluation, push, `--status/--unpause`
+
+## PR 3: LabSleeveStep (orders on the lab ledger from 2027-01-04)
+- [ ] `execution/lab_sleeves.py`, step + wiring, `LAB_SLEEVES_ENABLED`, `PAPER_LAB_MAX_ORDER_RATE_PER_MIN=60`,
+      `--preview`, CLAUDE.md/AGENTS.md step list (+ `PaperCorporateActionsStep`)

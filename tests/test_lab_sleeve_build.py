@@ -1,0 +1,491 @@
+"""Tests for scripts/lab_sleeve_build.py (paper lab phase 2, C1 PR 1).
+
+The live target builder must trade the same rule as the backtest: on the same
+bars, a live target for signal day s equals the backtest's schedule at s's
+fill day (parity), and nothing after s can change it (lookahead perturbation).
+No network: bars, facts, VIX and the holiday calendar are synthetic; the lab
+database is the root conftest's per-test file. Nothing here places an order.
+"""
+from __future__ import annotations
+
+import json
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from execution import lab_eligibility as le
+from execution import lab_sleeve_store
+from execution.cost_model import TieredCostModel
+from scripts import lab_backtest as bt
+from scripts import lab_scheduler as ls
+from scripts import lab_sleeve_build as sb
+from validation import lab_books, lab_price_books, lab_quality
+from validation.lab_stats import LAB_GATE_BASIS
+
+N_NAMES = 40
+CAL = pd.bdate_range("2016-01-04", "2019-12-31")
+SIGNAL = pd.Timestamp("2019-03-29")   # last session of March, of Q1 and of its week
+FILL = pd.Timestamp("2019-04-01")
+NAMES = [f"S{i:02d}" for i in range(N_NAMES)]
+
+
+def make_bars(cal=CAL, names=NAMES, seed=0):
+    adj, raw, vol = {}, {}, {}
+    for i, t in enumerate(list(names) + ["SPY"]):
+        rng = np.random.default_rng(seed + i)
+        close = 20 * np.exp(np.cumsum(rng.normal(0.0003 * (i % 7) - 0.0005, 0.012 + 0.0005 * (i % 9), len(cal))))
+        adj[t] = pd.Series(close, index=cal)
+        raw[t] = pd.Series(close * 1.02, index=cal)
+        vol[t] = pd.Series(rng.integers(200_000, 5_000_000, len(cal)).astype(float), index=cal)
+    return {"adj_close": pd.DataFrame(adj), "raw_close": pd.DataFrame(raw), "raw_volume": pd.DataFrame(vol),
+            "requested": len(names) + 1, "fetched_returns": len(names) + 1, "fetched_universe": len(names) + 1,
+            "end": str(cal[-1].date())}
+
+
+def truncate(data, day):
+    out = dict(data)
+    for k in ("adj_close", "raw_close", "raw_volume"):
+        out[k] = data[k].loc[:day]
+    return out
+
+
+def perturb_after(data, day, seed=99):
+    out = dict(data)
+    rng = np.random.default_rng(seed)
+    for k in ("adj_close", "raw_close", "raw_volume"):
+        f = data[k].copy()
+        later = f.index > day
+        f.loc[later] = f.loc[later] * rng.uniform(0.3, 3.0, size=f.loc[later].shape)
+        out[k] = f
+    return out
+
+
+VIX = pd.Series(np.where(np.arange(len(CAL)) % 40 == 0, 32.0, 18.0), index=CAL)
+
+
+def l3_inputs(cal=CAL, names=NAMES):
+    facts, fund = {}, {}
+    for i, s in enumerate(names):
+        filed = pd.date_range(cal[0], cal[-1], freq="QE") + pd.Timedelta(days=40)
+        rng = np.random.default_rng(sum(map(ord, s)))
+        facts[s] = pd.DataFrame({"accrual_ratio": rng.normal(0, 0.05, len(filed)),
+                                 "gross_profitability": rng.normal(0.3, 0.1, len(filed))}, index=filed)
+        q = pd.date_range(cal[0], cal[-1], freq="QE")
+        rep = q + pd.Timedelta(days=35)
+        fund[s] = pd.DataFrame({"report_date": rep, "as_of_day": rep,
+                                "eps": 1.0 + 0.1 * ((i + np.arange(len(q))) % 4) + 0.01 * i,
+                                "debt_to_equity": 0.5 + 0.05 * i, "market_cap": 1e9 * (i + 1)})
+    sectors = {n: f"sec{i % 3}" for i, n in enumerate(names)}
+    return facts, fund, sectors
+
+
+def loader(facts, fund, sectors):
+    return lambda members: (facts, fund, sectors)
+
+
+COST = TieredCostModel()
+
+
+def live(family, data, **kw):
+    return sb.family_schedules(family, truncate(data, SIGNAL), set(), None, COST, extra_sessions=[FILL], **kw)
+
+
+# ---------------------------------------------------------------------------
+# Parity: the live target equals the backtest's book on the same bars
+# ---------------------------------------------------------------------------
+
+def _book_weights(book, f):
+    names = book.holdings[f]
+    expo = float(book.exposure.loc[f])
+    return {n: expo / len(names) for n in names} if names else {}
+
+
+def _close(a, b):
+    assert set(a) == set(b)
+    for k in a:
+        assert a[k] == pytest.approx(b[k], rel=1e-12, abs=1e-12)
+
+
+def test_price_family_targets_equal_the_backtest_books():
+    data = make_bars()
+    got = live("price", data)["schedules"]
+    u = bt.price_universe(data, set(), None)
+    cal = u["calendar"]
+    closes, trade = data["adj_close"].reindex(cal), data["raw_close"].reindex(cal)
+    b5 = lab_price_books.build_l5_books(closes, u["universe"], COST, trade_prices=trade)["books"]
+    b6 = lab_price_books.build_l6_books(closes, u["universe"], COST, trade_prices=trade)["books"]
+    for key, book in (("losers", b5["losers"]), ("equal_weight", b5["equal_weight"]),
+                      ("random", b5["control"]), ("low_vol", b6["low_vol"])):
+        assert got[key][FILL], key
+        _close(got[key][FILL], _book_weights(book, FILL))
+
+
+def test_l1_targets_equal_the_backtest_books_including_managed_exposure():
+    data = make_bars()
+    fam = live("l1", data, vix=VIX)
+    u = bt.l1_universe(data, set(), None)
+    cal = u["calendar"]
+    built = lab_books.build_l1_books(data["adj_close"].reindex(cal), u["universe"],
+                                     data["raw_close"]["SPY"].reindex(cal), VIX, COST,
+                                     trade_prices=data["raw_close"].reindex(cal))
+    for key in ("raw", "managed"):
+        assert fam["schedules"][key][FILL], key
+        _close(fam["schedules"][key][FILL], _book_weights(built["books"][key], FILL))
+    managed_invested = sum(fam["schedules"]["managed"][FILL].values())
+    assert 0 < managed_invested <= 1.0
+
+
+def test_l3_targets_equal_the_backtest_books():
+    data = make_bars()
+    facts, fund, sectors = l3_inputs()
+    fam = live("l3", data, l3_loader=loader(facts, fund, sectors))
+    u = bt.l3_universe(data, set(), None)
+    cal = u["calendar"]
+    built = lab_quality.build_l3_books(data["adj_close"].reindex(cal), data["raw_close"].reindex(cal),
+                                       u["universe"], facts, fund, sectors, COST,
+                                       min_start=pd.Timestamp(bt.L3_STUDY_START))
+    assert fam["schedules"]["multifactor"][FILL]
+    for key in ("quality", "multifactor"):
+        _close(fam["schedules"][key][FILL], _book_weights(built["books"][key], FILL)
+               if built["books"][key].holdings.get(FILL) else {})
+
+
+def test_the_read_path_still_matches_its_own_schedules():
+    """lab_backtest's runner and the new ``schedules`` key describe the same book."""
+    data = make_bars()
+    u = bt.l1_universe(data, set(), None)
+    cal = u["calendar"]
+    built = lab_books.build_l1_books(data["adj_close"].reindex(cal), u["universe"],
+                                     data["raw_close"]["SPY"].reindex(cal), VIX, COST)
+    for key in ("raw", "managed", "control"):
+        for f, w in built["schedules"][key].items():
+            assert tuple(sorted(w)) == built["books"][key].holdings[f]
+
+
+# ---------------------------------------------------------------------------
+# Lookahead: nothing after the signal day changes its target
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("family", ["price", "l1", "l3"])
+def test_perturbing_every_bar_after_the_signal_leaves_its_target_bit_identical(family):
+    data = make_bars()
+    facts, fund, sectors = l3_inputs()
+    kw = {"vix": VIX} if family == "l1" else {}
+    if family == "l3":
+        kw["l3_loader"] = loader(facts, fund, sectors)
+    base = sb.family_schedules(family, data, set(), None, COST, **kw)["schedules"]
+    bad = perturb_after(data, SIGNAL)
+    kw2 = dict(kw)
+    if family == "l1":
+        kw2["vix"] = VIX.where(VIX.index <= SIGNAL, 99.0)
+    if family == "l3":
+        f2 = {s: f.assign(gross_profitability=np.where(f.index > SIGNAL, 9.0, f["gross_profitability"]))
+              for s, f in facts.items()}
+        fu2 = {s: f.assign(eps=np.where(f["as_of_day"] > SIGNAL, -50.0, f["eps"])) for s, f in fund.items()}
+        kw2["l3_loader"] = loader(f2, fu2, sectors)
+    moved = sb.family_schedules(family, bad, set(), None, COST, **kw2)["schedules"]
+    for key in base:
+        assert moved[key].get(FILL) == base[key].get(FILL), key
+
+
+@pytest.mark.parametrize("family", ["price", "l1"])
+def test_the_next_session_placeholder_equals_a_run_with_the_real_next_bar(family):
+    data = make_bars()
+    kw = {"vix": VIX} if family == "l1" else {}
+    with_bar = sb.family_schedules(family, truncate(data, FILL), set(), None, COST, **kw)
+    placeholder = sb.family_schedules(family, truncate(data, SIGNAL), set(), None, COST,
+                                      extra_sessions=[FILL], **kw)
+    without = sb.family_schedules(family, truncate(data, SIGNAL), set(), None, COST, **kw)
+    for key in with_bar["schedules"]:
+        assert placeholder["schedules"][key][FILL] == with_bar["schedules"][key][FILL]
+        assert FILL not in without["schedules"][key]  # without it, the month is "not complete"
+    # The placeholder adds a date, never a price.
+    assert FILL in placeholder["calendar"] and FILL not in truncate(data, SIGNAL)["adj_close"].index
+
+
+def test_universe_snapshot_is_select_universe_of_that_day():
+    data = make_bars()
+    fam = live("price", data)
+    res = fam["results"][SIGNAL]
+    assert tuple(res.symbols) == fam["universe"][SIGNAL]
+    snap = sb.universe_snapshot(res, signal_day=SIGNAL, data_end="2019-03-29", candidates_sha="x")
+    assert snap["rule"]["rule_version"] == 1 and snap["signal_day"] == "2019-03-29"
+    assert snap["symbols_sha256"] and "FMP non-split-adjusted" in snap["source"]
+
+
+# ---------------------------------------------------------------------------
+# Calendar helpers
+# ---------------------------------------------------------------------------
+
+def nyse(d):
+    from shared.market_hours import is_nyse_trading_day
+
+    return is_nyse_trading_day(d)
+
+
+@pytest.mark.parametrize("d, cadence, want", [
+    (date(2026, 12, 31), "monthly", True),     # Jan 1 is a holiday
+    (date(2026, 12, 31), "weekly", True),
+    (date(2026, 12, 31), "quarterly", True),
+    (date(2026, 12, 30), "monthly", False),
+    (date(2027, 1, 8), "weekly", True),
+    (date(2027, 1, 29), "quarterly", False),
+    (date(2027, 1, 29), "monthly", True),
+    (date(2027, 1, 2), "weekly", False),       # a Saturday
+])
+def test_is_signal_day(d, cadence, want):
+    assert sb.is_signal_day(d, cadence, nyse) is want
+
+
+def test_due_signal_days_from_the_start():
+    assert sb.due_signal_days(date(2027, 1, 4), date(2027, 1, 15), "weekly", nyse) == [
+        date(2026, 12, 31), date(2027, 1, 8), date(2027, 1, 15)]
+    assert sb.due_signal_days(date(2027, 1, 4), date(2027, 1, 15), "monthly", nyse) == [date(2026, 12, 31)]
+    assert sb.due_signal_days(date(2027, 1, 4), date(2027, 1, 15), "weekly", lambda d: None) is None
+
+
+def test_marks_only_before_the_next_session_opens():
+    nxt = date(2027, 1, 5)
+    assert sb.marks_allowed(datetime(2027, 1, 5, 7, 30, tzinfo=timezone.utc), nxt)        # 02:30 ET
+    assert not sb.marks_allowed(datetime(2027, 1, 5, 14, 31, tzinfo=timezone.utc), nxt)   # 09:31 ET
+
+
+# ---------------------------------------------------------------------------
+# The builder pass (files, write-once, drift, replay, marks)
+# ---------------------------------------------------------------------------
+
+class FakeFetch:
+    def __init__(self, data):
+        self.data = data
+        self.calls = 0
+
+    def __call__(self, tickers, start, end, variant):
+        self.calls += 1
+        src = self.data["adj_close"] if variant == bt.RETURNS_VARIANT else self.data["raw_close"]
+        out = {}
+        for t in tickers:
+            if t not in src.columns:
+                continue
+            close = src[t].loc[:end]
+            vol = self.data["raw_volume"][t].loc[:end]
+            out[t] = pd.DataFrame({"Open": close, "High": close, "Low": close, "Close": close, "Volume": vol})
+        return out
+
+
+def _freeze(out: Path, group: str, arms, frozen_on="2019-01-10T08:00:00+00:00"):
+    gate = {a: {"deployable": True, "gate_basis": LAB_GATE_BASIS} for a in arms}
+    p = out / "lab_studies" / f"{group}_backtest.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"study": group, "gate": gate}))
+    with open(out / "lab_studies" / "lab_guards_log.jsonl", "a") as fh:
+        fh.write(json.dumps({"at": frozen_on, "trigger": f"{group} frozen"}) + "\n")
+
+
+@pytest.fixture()
+def lab(tmp_path, monkeypatch):
+    from execution import paper_lab_ledger
+    from settings import settings
+
+    monkeypatch.setattr(settings, "PAPER_LAB_START_DATE", "2019-04-01")
+    paper_lab_ledger.ensure_lab_ledger()
+    out = tmp_path / "out"
+    (out / "lab_studies").mkdir(parents=True)
+    cand = out / "lab_studies" / "lab_candidates.txt"
+    cand.write_text("# test\n" + "\n".join(NAMES) + "\nSPY\n")
+    excl = out / "lab_studies" / "lab_exclusions.txt"
+    excl.write_text("SPY\n")
+    data = make_bars()
+    fetch = FakeFetch(data)
+    _freeze(out, "l5_short_term_reversal", ["losers", "equal_weight", "control"])
+    _freeze(out, "l1_momentum", ["raw", "managed", "control"])
+
+    def builder(now):
+        return sb.SleeveBuilder(output_dir=out, cache_dir=tmp_path / "cache", now_utc=now,
+                                candidates_file=lambda: cand, exclusions_file=lambda: excl, fetch=fetch,
+                                vix_reader=lambda: VIX, guards_fn=lambda _o: {})
+
+    return {"out": out, "builder": builder, "fetch": fetch, "data": data}
+
+
+NIGHT = datetime(2019, 4, 1, 6, 30, tzinfo=timezone.utc)  # 02:30 ET after the 2019-03-29 session
+
+
+def test_a_pass_decides_then_writes_each_trading_sleeves_target_once(lab):
+    events = lab["builder"](NIGHT).run()
+    out = lab["out"]
+    trading = le.trading_sleeves(out)
+    assert set(trading) == {"lab/l1_momentum/raw", "lab/l1_momentum/managed",
+                            "lab/l5_short_term_reversal/losers", "lab/control/equal_weight",
+                            "lab/control/random"}
+    for sid in trading:
+        p = sb.target_path(out, sid, SIGNAL)
+        rec = json.loads(p.read_text())
+        assert rec["fill_day"] == "2019-04-01" and rec["weights"] and rec["written_late"] is False
+    assert sb.universe_path(out, SIGNAL).exists()
+    assert any(e.kind == "targets_written" for e in events)
+    # The targets equal the read path's schedules on the same bars (parity, end to end).
+    fam = sb.family_schedules("price", truncate(lab["data"], SIGNAL), {"SPY"}, None, COST, extra_sessions=[FILL])
+    rec = json.loads(sb.target_path(out, "lab/l5_short_term_reversal/losers", SIGNAL).read_text())
+    assert rec["weights"] == {k: v for k, v in sorted(fam["schedules"]["losers"][FILL].items())}
+    # A second pass the same night writes nothing new and pushes nothing.
+    before = {p: p.read_text() for p in (out / "lab_sleeves").rglob("*.json")}
+    again = lab["builder"](NIGHT).run()
+    assert {p: p.read_text() for p in (out / "lab_sleeves").rglob("*.json")} == before
+    assert not [e for e in again if e.push]
+
+
+def test_drift_is_logged_and_the_frozen_target_kept(lab):
+    lab["builder"](NIGHT).run()
+    p = sb.target_path(lab["out"], "lab/control/equal_weight", SIGNAL)
+    rec = json.loads(p.read_text())
+    rec["weights"] = {"S00": 1.0}
+    p.chmod(0o644)
+    p.write_text(json.dumps(rec))
+    # Force a rebuild on a later signal night.
+    later = datetime(2019, 4, 6, 6, 30, tzinfo=timezone.utc)  # after Friday 2019-04-05: L5's week end
+    events = lab["builder"](later).run()
+    assert any(e.kind == "schedule_drift" for e in events)
+    assert json.loads(p.read_text())["weights"] == {"S00": 1.0}
+    assert (lab["out"] / "lab_sleeves" / "targets" / "drift.jsonl").exists()
+
+
+def test_replay_and_marks_after_the_first_fill(lab):
+    lab["builder"](NIGHT).run()
+    later = datetime(2019, 4, 4, 6, 30, tzinfo=timezone.utc)  # pinned 2019-04-03
+    lab["builder"](later).run()
+    sid = "lab/control/equal_weight"
+    replay = lab_sleeve_store.read_replay_days([sid])
+    assert [r["session_date"] for r in replay] == ["2019-04-01", "2019-04-02", "2019-04-03"]
+    # Equal to simulate_book over the frozen target.
+    rec = json.loads(sb.target_path(lab["out"], sid, SIGNAL).read_text())
+    cal = lab["data"]["adj_close"].loc[:"2019-04-03"].index
+    book = lab_books.simulate_book(sid, lab["data"]["adj_close"].loc[:"2019-04-03"],
+                                   {FILL: rec["weights"]}, COST, 5000.0,
+                                   trade_prices=lab["data"]["raw_close"].loc[:"2019-04-03"])
+    assert [r["net_return"] for r in replay] == pytest.approx(list(book.returns.dropna().loc[FILL:]))
+    assert len(cal)
+    # No lab positions (nothing trades in PR 1): the NAV is the arm's cash, honestly.
+    marks = lab_sleeve_store.read_marks([sid])
+    assert [(m["session_date"], m["nav"], m["n_positions"]) for m in marks] == [("2019-04-03", 5000.0, 0)]
+
+
+def test_marks_value_positions_at_the_as_traded_close(lab):
+    b = lab["builder"](NIGHT)
+
+    class FakeStore:
+        def closed_trade_stats_by_strategy(self, ids):
+            return {"lab/l1_momentum/raw": {"realized_pnl": -12.5}}
+
+        def corporate_action_income_by_strategy(self, ids):
+            return {"lab/l1_momentum/raw": 3.0}
+
+        def release(self):
+            pass
+
+    b.open_lab_store = lambda **kw: FakeStore()
+    raw = pd.DataFrame({"AAA": [10.0, 11.0], "BBB": [20.0, 19.0]},
+                       index=pd.to_datetime(["2019-04-02", "2019-04-03"]))
+    held = {"lab/l1_momentum/raw": [{"symbol": "AAA", "qty": 100.0, "avg_entry_price": 10.0},
+                                    {"symbol": "BBB", "qty": 50.0, "avg_entry_price": 20.0}]}
+    b.write_marks({"lab/l1_momentum/raw": {}}, held, raw, date(2019, 4, 3), 5000.0)
+    m = lab_sleeve_store.read_marks(["lab/l1_momentum/raw"])[0]
+    # 5000 - 12.5 + 3 + 100*(11-10) + 50*(19-20)
+    assert m["nav"] == pytest.approx(5040.5) and m["market_value"] == pytest.approx(2050.0)
+    assert m["cash"] == pytest.approx(5040.5 - 2050.0)
+    # A missing close is a gap, never a guess.
+    b.write_marks({"lab/l1_momentum/raw": {}}, {"lab/l1_momentum/raw": [{"symbol": "ZZZ", "qty": 1.0,
+                                                                          "avg_entry_price": 1.0}]},
+                  raw, date(2019, 4, 2), 5000.0)
+    assert [x["session_date"] for x in lab_sleeve_store.read_marks(["lab/l1_momentum/raw"])] == ["2019-04-03"]
+
+
+def test_bars_that_miss_the_last_session_build_nothing(lab):
+    lab["fetch"].data = truncate(lab["data"], pd.Timestamp("2019-03-28"))
+    events = lab["builder"](NIGHT).run()
+    assert any(e.kind == "error" and "not 2019-03-29" in e.detail for e in events)
+    assert not list((lab["out"] / "lab_sleeves").rglob("targets/*/*/*.json"))
+
+
+def test_nothing_is_fetched_until_a_sleeve_trades(tmp_path):
+    called = []
+    b = sb.SleeveBuilder(output_dir=tmp_path, cache_dir=tmp_path / "c", now_utc=NIGHT,
+                         candidates_file=lambda: called.append("c"), exclusions_file=lambda: called.append("e"),
+                         fetch=lambda *a: called.append("fetch"), guards_fn=lambda _o: {})
+    assert b.run() == []
+    assert called == []
+
+
+def test_dry_run_writes_nothing(lab):
+    # Decide first (a real pass), then a dry run on the next signal night.
+    lab["builder"](NIGHT).run()
+    before = sorted(p.name for p in (lab["out"] / "lab_sleeves").rglob("*"))
+    b = lab["builder"](datetime(2019, 4, 6, 6, 30, tzinfo=timezone.utc))
+    b.dry_run = True
+    b.run()
+    assert sorted(p.name for p in (lab["out"] / "lab_sleeves").rglob("*")) == before
+
+
+def test_the_builder_places_no_order_and_opens_no_main_store():
+    import ast
+
+    src = Path(sb.__file__).read_text()
+    tree = ast.parse(src)
+    calls = {n.func.attr if isinstance(n.func, ast.Attribute) else getattr(n.func, "id", None)
+             for n in ast.walk(tree) if isinstance(n, ast.Call)}
+    assert not calls & {"PaperAccountStore", "FMPPaperBroker", "OrderManager", "open_lab_broker",
+                        "submit_order_with_idempotency", "submit_order"}
+
+
+# ---------------------------------------------------------------------------
+# Rehearsal and the scheduler stage
+# ---------------------------------------------------------------------------
+
+def test_rehearsal_builds_every_arm_and_never_writes_under_lab_sleeves(lab, tmp_path):
+    out = lab["out"]
+    scratch = tmp_path / "rehearsal"
+    facts, fund, sectors = l3_inputs()
+    summary = sb.rehearse(SIGNAL.date(), scratch, output_dir=out, cache_dir=tmp_path / "cache",
+                          candidates=out / "lab_studies" / "lab_candidates.txt",
+                          exclusions=out / "lab_studies" / "lab_exclusions.txt", fetch=lab["fetch"],
+                          vix_reader=lambda: VIX, facts_fetch=lambda s: facts.get(s, pd.DataFrame()),
+                          fundamentals_reader=lambda syms: fund, sector_of=sectors)
+    assert set(summary["arms"]) == set(sb.ARMS)
+    assert all(v.get("n_names") for v in summary["arms"].values() if "n_names" in v)
+    assert (scratch / "summary.json").exists()
+    assert not (out / "lab_sleeves").exists()
+    with pytest.raises(ValueError):
+        sb.rehearse(SIGNAL.date(), out / "lab_sleeves" / "x", output_dir=out, cache_dir=tmp_path,
+                    candidates=out / "lab_studies" / "lab_candidates.txt",
+                    exclusions=out / "lab_studies" / "lab_exclusions.txt", fetch=lab["fetch"])
+
+
+def test_the_scheduler_runs_the_stage_after_the_reads_and_relays_its_events(tmp_path):
+    seen = []
+
+    def stage(sched):
+        seen.append(sched.output_dir)
+        return [le.Event("decided", "l1_momentum", "l1 paper trades")]
+
+    pushes = []
+    s = ls.Scheduler(output_dir=tmp_path / "out", cache_dir=tmp_path / "c",
+                     now_utc=datetime(2026, 12, 1, 7, tzinfo=timezone.utc), runner=lambda argv: 1,
+                     notifier=lambda t, m, p: pushes.append(t), candidates_reader=lambda: ["AAA"],
+                     sleeve_stage=stage)
+    events = s.run_pass()
+    assert seen == [tmp_path / "out"]
+    assert events[-1].study == "sleeves" and events[-1].kind == "sleeves_decided"
+    assert "Lab SLEEVES: sleeves decided" in pushes
+
+
+def test_a_failing_stage_is_an_error_event_not_a_failed_pass(tmp_path):
+    def stage(sched):
+        raise RuntimeError("boom")
+
+    s = ls.Scheduler(output_dir=tmp_path / "out", cache_dir=tmp_path / "c",
+                     now_utc=datetime(2026, 12, 1, 7, tzinfo=timezone.utc), runner=lambda argv: 1,
+                     candidates_reader=lambda: ["AAA"], sleeve_stage=stage)
+    events = s.run_pass()
+    assert events[-1].study == "sleeves" and events[-1].kind == "error"

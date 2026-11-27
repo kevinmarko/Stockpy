@@ -247,6 +247,7 @@ def pit_universe(
     exclusions: Iterable[str] = (),
     exclusions_sha256: Optional[str] = None,
     select_fn: Optional[Callable[..., Any]] = None,
+    results_out: Optional[Dict[pd.Timestamp, Any]] = None,
 ) -> Tuple[Dict[pd.Timestamp, Tuple[str, ...]], List[Dict[str, Any]]]:
     """Rebuild the lab universe at every signal day with the phase 0 rule.
 
@@ -259,7 +260,9 @@ def pit_universe(
     ``select_fn`` defaults to ``scripts.build_lab_universe.select_universe``
     (the one function the live snapshot uses too). Returns the membership
     per signal day and one diagnostics row per day (size, candidates, drops,
-    short_by).
+    short_by). ``results_out``, when given, also receives each day's full
+    ``select_fn`` result (the live lab sleeves save it as a dated snapshot);
+    the return value is unchanged.
     """
     if select_fn is None or rule is None:
         from scripts.build_lab_universe import UniverseRule, select_universe
@@ -295,6 +298,8 @@ def pit_universe(
         })
         result = select_fn(bars, days, s.strftime("%Y-%m-%d"), rule, excluded, exclusions_sha256)
         membership[s] = tuple(result.symbols)
+        if results_out is not None:
+            results_out[s] = result
         diagnostics.append({
             "signal_day": s.strftime("%Y-%m-%d"),
             "size": len(result.symbols),
@@ -718,6 +723,9 @@ def build_l1_books(
     known = [e for e in exposure_log if e["exposure"] is not None]
     return {
         "books": books,
+        # Each arm's fill-day target weights, the input simulate_book ran on.
+        # The live lab sleeves (scripts/lab_sleeve_build.py) trade these.
+        "schedules": {"raw": raw_sched, "managed": managed_sched, "control": ctrl_sched},
         "comparison_start": books["managed"].start,
         "exposure_log": exposure_log,
         "crash_filter_months": int(sum(1 for e in known if e["crash_filter"])),
