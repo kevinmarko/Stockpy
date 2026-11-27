@@ -1,0 +1,183 @@
+# M1: does each signal module beat a random pick
+
+Status: **PROPOSED 2026-11-27, awaiting operator sign-off; no data has been read.**
+Template and rules: [README.md](README.md). This is a **sleeve read**, not a
+rule study: it is outside `MAX_ACTIVE_STUDIES` and never queues.
+
+## Question
+
+Does buying the names a signal module ranks highest earn more per round trip,
+after costs, than buying random names from the same universe?
+
+## Evidence source
+
+Paper-capital sleeves that already trade every cycle
+(`execution/module_sleeves.py`, `ModuleSleeveStep`):
+
+- One sleeve per registered `SignalModule`, `strategy_id` `module/<name>`.
+  Once per ET session it holds the `MODULE_SLEEVE_TOP_K` (5) names with the
+  highest strictly positive raw module score. A name leaves when it drops out
+  of the top K or after `MODULE_SLEEVE_MAX_HOLD_DAYS` (10) weekdays.
+- One control, `module/control_random`: `K` random names from the session's
+  scored universe, drawn with a RNG seeded by the session date, independent of
+  any score (`select_control`).
+- Each new entry buys `equity / K` of the sleeve's own equity
+  (`MODULE_SLEEVE_CASH` 15,000 plus its P&L). The sleeves share the paper
+  account, the gates and the quote book. They never count toward the feature
+  freeze or Kelly and never reach `transactions_store`.
+
+No new trading is needed. The read is a query over `paper_closed_trades`.
+
+## Compared groups
+
+For each registered module m, the round trips of `module/<m>` against the
+round trips of `module/control_random`. The one thing that differs is how the
+names were chosen (module score versus random draw).
+
+The registered module list is the 18 modules in
+`signals/registry.py::global_registry` today: `aroon_trend`,
+`cross_sectional_momentum`, `dividend_quality`, `edge_garch`,
+`forecast_alignment`, `graham_value`, `lgbm_ranker`, `macd_momentum`,
+`macro_regime`, `multifactor`, `news_catalyst`, `regime_multiplier`,
+`relative_strength`, `rsi2_mean_reversion`, `rsi_extremes`,
+`sector_quality_rank`, `sortino_drawdown`, `timeseries_momentum`.
+
+**m = 18, fixed at sign-off.** A module added later is not in this study (it
+needs a dated amendment and a larger m). A module with no round trips at the
+read counts as p = 1 and stays in m. Two modules (`macro_regime`,
+`regime_multiplier`) are market-level, so the sleeve skips them for lack of
+cross-sectional dispersion (`_NO_DISPERSION`); they will most likely be
+UNDERPOWERED. Keeping them in m is the conservative choice.
+
+## Primary metric
+
+**Net paper return per round trip, on the round trip's entry notional**, in
+percent: (realized P&L after commission and the cost model, both sides) /
+(entry price × quantity). This is `paper_closed_trades.realized_pnl_pct`'s
+definition. Partial closes of one position (same strategy, symbol, side,
+`entry_ts`) are rolled up into one round trip.
+
+Why a return and not dollars. The operator asked for "profit per trade". A
+sleeve sizes each entry as its own equity / K, so sleeves of different size
+earn different dollars from the same skill. A return on entry notional makes
+the module and the control comparable. Mean dollars per round trip is reported
+as a secondary, exploratory number so the operator's literal question is
+still answered.
+
+## Which round trips count
+
+Only round trips **entered after M1's registration date**, meaning on an ET
+session later than the date of the sign-off note below. The Experiments screen
+has already shown sleeve metrics, so every earlier round trip is seen data and
+is excluded, whatever its outcome. The count is by entry, not exit: a trip
+entered after the date and closed later counts when it closes, and the read
+only includes closed trips (an open trip is never marked in).
+
+## Unit of analysis and inference
+
+- **Unit:** one round trip.
+- **Test:** one-sided, "module beats random": the difference of mean returns,
+  module minus control. Inference is a **week-clustered bootstrap**: draw
+  entry ISO weeks with replacement (10,000 draws, seeded), taking both the
+  module's and the control's trips from each drawn week. That keeps the
+  cross-correlation of the two sleeves (same market, same week). The p-value
+  is the share of draws, centered on the observed difference, at or above it.
+  A bootstrap is used over Welch's t because trips in one week share market
+  moves, so the trip count overstates the independent n; Welch's t is
+  reported as an exploratory cross-check.
+- **Multiple modules:** Holm step-down across m = 18 one-sided p-values
+  (family-wise 0.05). The control is shared by all 18 comparisons, which
+  makes the tests positively correlated. Holm needs no independence, so it is
+  valid, only a little conservative.
+
+## Minimum n, with the power math
+
+- Per-trip sd about 7.9%. This is main_pipeline's measured per-trade sd
+  (README.md); sleeves hold up to 10 weekdays, so their true sd is probably
+  lower, and 7.9% is the cautious choice. It is not measured for sleeves.
+- Holm's strictest step is 0.05 / 18 = 0.0028 one-sided, z = 2.77. With 80%
+  power, z = 0.84.
+- Unpaired groups of n trips each: n = (2.77 + 0.84)² × 2 × (σ / δ)² =
+  13.0 × 2 × (7.9 / δ)².
+  - δ = 3.0 points: n = 180.
+  - δ = 3.7 points: n = 120.
+  - δ = 5.0 points: n = 65.
+- **Planned n: 120 closed round trips per module sleeve and 120 for the
+  control**, a minimum detectable edge of about 3.7 points per trip. A smaller
+  true edge will usually go unseen. That is a stated limit, not a defect.
+- **Verdict floor: 60 trips.** A sleeve below 60 at the read is UNDERPOWERED
+  ("not measured", never "no effect") and counts p = 1.
+- Pace: a full sleeve turns about 5 names every 2 weeks, so roughly 2.5 to 5
+  round trips a week. 120 trips is 24 to 48 weeks. Modules with few positive
+  scores will take longer. The week clustering costs more power than this
+  calculation counts.
+
+## One fixed-horizon read
+
+- **Read point:** the first day on which the control has at least 120 closed
+  round trips entered after the registration date. Each module is read at
+  that same day with whatever it has.
+- **Hard stop:** 52 weeks after the sign-off date. If the read point has not
+  come, read then.
+- **Before the read point**, `scripts/module_sleeve_read.py` (a later PR)
+  prints progress only: trips per sleeve, weeks elapsed. No mean, no
+  difference, no verdict. Same rule as the other studies.
+- **The read is frozen once** in `OUTPUT_DIR/module_sleeves/m1_read.json`. Later
+  runs print that file. It is pushed when frozen. The reader is on the nightly
+  timer. An unreadable file is reported and never overwritten.
+- No safety stop is needed beyond the sleeves' existing gates: they already
+  trade, and M1 changes nothing about what they do.
+
+## Decision rule
+
+For module m: **PASS** if its Holm-adjusted p < 0.05 and the mean difference
+is above 0. Everything else is not a pass.
+
+**No automatic adoption.** The sleeves already trade, so there is nothing to
+switch on. A passing module is a candidate for a `SIGNAL_WEIGHTS` change that
+the operator decides. A pass on this read alone is not a deployability
+verdict (`validation/harness.py`'s gate still applies).
+
+## What counts as inconclusive
+
+- Holm leaves no module with p < 0.05: no module is shown to beat random. That
+  is the expected result for a small edge at this n. State it as "not
+  detected at about 3.7 points", not "modules do not work".
+- A module below 60 trips: UNDERPOWERED.
+- A larger n or a pre-registered pair of modules can be a new, separate study.
+  It is never a re-read of this one.
+
+## Honest data gaps and threats to validity
+
+- **Seen data.** The Experiments screen has shown sleeve metrics since the
+  module sleeves began. Excluding earlier trips removes that, but the operator
+  has seen how the sleeves were going, which may have shaped this proposal.
+- **Overlap of names.** Several sleeves can hold the same stock on the same
+  day. Their returns are not independent, so the 18 comparisons are
+  correlated (Holm remains valid).
+- **Cash and cap effects.** `MODULE_SLEEVE_MAX_ACCOUNT_FRACTION` (0.40) and
+  the cash left after main_pipeline and the forward-test sleeves can skip an
+  entry for one sleeve and not another. Skips are not logged per sleeve as a
+  paired outcome, so a sleeve that is skipped more often is a different
+  sample. The read reports each sleeve's entries against its plan as context.
+- **Selection of the exit.** Exits come from leaving the top K or the
+  10-weekday cap, so a module's trips are not a fixed-horizon return. This is
+  the rule as deployed, and the study measures it.
+- **Control is a single random draw path.** Its RNG is seeded by session
+  date, so there is one realized control, not a distribution. Its own luck is
+  a risk to every comparison, and Holm does not address it. L9's idea (many
+  seeded random strategies) is the remedy if the control looks lucky: a later,
+  separate study.
+- **Short regime sample.** The window will cover one market regime at most.
+  Report each group's HMM regime share as context. It does not change the
+  rule.
+- **Costs.** Net returns use the paper cost model and real quotes, regular
+  hours only. Sleeves trade in regular hours only (the module sleeve gate).
+
+## Dated notes
+
+- 2026-11-27: proposed. Operator answer 2 chose the metric ("profit per
+  trade"); this file fixes it as a return on entry notional, with dollars per
+  trip as a secondary. Awaiting operator sign-off. On sign-off, add a dated
+  note here with the date; round trips entered after that session's date are
+  the study's sample.
