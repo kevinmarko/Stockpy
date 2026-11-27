@@ -10666,7 +10666,7 @@ function fe2Detail(over: Partial<ExperimentDetail> & Pick<ExperimentDetail, "sle
     partial_fills: { orders: null, partial: null, reason: "Order counts are not available for this ledger." },
     impact: {
       bps: null, bps_median: null, adv_participation: null, measured: 0, orders: 12,
-      reason: "none of the 12 filled orders recorded a fill context (orders filled before fill contexts were stored are not recorded)",
+      reason: "none of the 12 filled orders recorded a fill context (only paper-broker fills since fill contexts were stored have one; earlier orders and manual Quick Trade orders do not)",
     },
     independence: { effective_n: null, n: null, reason: "Independence is measured for the main pipeline only." },
     backtest: { sharpe: null, win_rate: null, reason: "A backtest comparison exists for forward tests only." },

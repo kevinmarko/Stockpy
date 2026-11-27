@@ -12,6 +12,7 @@ import { useApi } from "../hooks/useApi";
 import { fmtDate, fmtDateTime, fmtNum, fmtPct, fmtUsd } from "../format";
 import { theme } from "../theme";
 import { chartAxisLine, chartAxisTick, chartCursorProps, chartGridProps, chartTooltipStyle } from "./charts";
+import { fmtAdvShare } from "./paper/FillDetail";
 import { Loading, Notice } from "./ui";
 
 /**
@@ -464,7 +465,7 @@ export function SleeveDetailDrawer({ row, onClose }: { row: ExperimentRow; onClo
               <dt className="muted">ADV participation</dt>
               <dd style={{ margin: 0 }} data-testid="fill-adv-participation">
                 {detail.impact.adv_participation != null
-                  ? `${fmtPct(detail.impact.adv_participation, 2, { fromFraction: true })} of ADV (median order)`
+                  ? `${fmtAdvShare(detail.impact.adv_participation)} of ADV (median order)`
                   : "—"}
               </dd>
             </dl>

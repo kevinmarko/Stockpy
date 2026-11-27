@@ -27,7 +27,7 @@ export function fillImpactText(fill: PaperOrderFill | null | undefined): string 
 }
 
 export function fillImpactTitle(fill: PaperOrderFill | null | undefined): string {
-  if (!fill) return "No fill context recorded for this order (filled before contexts were stored, or not filled).";
+  if (!fill) return "No fill context recorded for this order (a manual Quick Trade order, filled before contexts were stored, or not filled).";
   if (fill.impact_bps == null) return fill.impact_reason ?? "Impact not measured.";
   return fill.adv_participation != null
     ? `Square-root market impact charged; order was ${fmtAdvShare(fill.adv_participation)} of average daily volume.`
@@ -39,7 +39,7 @@ function FillDetailImpl({ fill }: { fill: PaperOrderFill | null | undefined }) {
     return (
       <div data-testid="fill-detail-empty" style={{ color: theme.textSecondary, fontSize: 13 }}>
         <strong style={{ color: theme.textPrimary, marginRight: 6 }}>Fill</strong>
-        No fill context recorded for this order (filled before contexts were stored, or not filled).
+        No fill context recorded for this order (a manual Quick Trade order, filled before contexts were stored, or not filled).
       </div>
     );
   }
