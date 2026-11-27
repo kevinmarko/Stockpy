@@ -6145,7 +6145,20 @@ export interface ExperimentDetail {
   curve_downsampled?: number | null;
   curve_basis: string | null;
   partial_fills: { orders: number | null; partial: number | null; reason: string | null };
-  impact: { bps: number | null; reason: string | null };
+  /**
+   * Market impact the paper broker charged this sleeve's filled orders, from each order's stored
+   * fill context (`paper_orders.fill_context_json`). `bps` is notional-weighted over the
+   * `measured` orders (of `orders` filled); `adv_participation` is the median filled qty / ADV.
+   * Unmeasured (older orders, extended-hours fills at the touch, ADV unknown) = null + reason.
+   */
+  impact: {
+    bps: number | null;
+    bps_median: number | null;
+    adv_participation: number | null;
+    measured: number | null;
+    orders: number | null;
+    reason: string | null;
+  };
   /** main_pipeline only; otherwise nulls + reason. */
   independence: { effective_n: number | null; n: number | null; reason: string | null };
   /** Forward tests only; otherwise nulls + reason. */

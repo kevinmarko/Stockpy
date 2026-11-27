@@ -601,16 +601,78 @@ def test_fill_realism_counts_by_strategy(tmp_path):
     env = _check_envelope(rd.build_fill_realism(store=store, now=NOW), "fill_realism")
     assert env["available"] is True and env["reason"] is None
     h = _head(env)
-    assert list(h) == ["Filled orders (30d)", "Partial fills", "Partial-fill share", "Impact"]
+    assert list(h) == ["Filled orders (30d)", "Partial fills", "Partial-fill share",
+                       "Impact (notional-weighted)", "ADV participation (median)"]
     assert h["Filled orders (30d)"]["value"] == 5 and h["Partial fills"]["value"] == 2
     assert h["Partial-fill share"]["value"] == pytest.approx(0.4)
-    assert h["Impact"]["value"] is None
+    # These rows carry no stored fill context: impact is a reason, never 0 bps.
+    assert h["Impact (notional-weighted)"]["value"] is None
+    assert h["ADV participation (median)"]["value"] is None
     d = env["detail"]
-    assert d["impact_bps"] is None and d["impact_reason"] == "Impact and ADV participation are not recorded per order yet."
+    assert d["impact_bps"] is None and d["impact_recorded"] == 0 and d["impact_measured"] == 0
+    assert "none of the 5 filled orders recorded a fill context" in d["impact_reason"]
     by = {r["strategy_id"]: r for r in d["by_strategy"]}
     assert by["main_pipeline"] == {"strategy_id": "main_pipeline", "orders": 3, "partial_fills": 1,
-                                   "share": pytest.approx(1 / 3)}
+                                   "share": pytest.approx(1 / 3), "impact_bps": None, "impact_measured": 0}
     assert by["module/alpha"]["orders"] == 1 and by[None]["orders"] == 1
+
+
+def test_fill_realism_reports_impact_from_stored_fill_contexts(tmp_path):
+    """Rows written with a broker fill context report notional-weighted impact
+    and median ADV participation; an extended-hours fill at the touch counts as
+    recorded but not measured."""
+    from data.paper_account_store import PaperAccountStore
+
+    recent = (NOW - timedelta(days=1)).replace(tzinfo=None).isoformat(sep=" ")
+    url = f"sqlite:///{tmp_path / 'paper.db'}"
+    PaperAccountStore(url).release()
+    rows = [  # (sid, qty, price, context)
+        ("main_pipeline", 100, 10.0, {"impact_bps": 2.0, "impact_note": None, "adv_shares": 10_000, "filled_qty": 100}),
+        ("main_pipeline", 300, 10.0, {"impact_bps": 6.0, "impact_note": None, "adv_shares": 10_000, "filled_qty": 300}),
+        ("module/alpha", 50, 20.0, {"impact_bps": None, "adv_shares": None, "filled_qty": 50,
+                                    "impact_note": "not charged: fill at the displayed touch (spread_paid)"}),
+        ("module/alpha", 10, 20.0, None),  # an order filled before contexts were stored
+    ]
+    with sqlite3.connect(tmp_path / "paper.db") as conn:
+        for i, (sid, q, px, fc) in enumerate(rows):
+            conn.execute(
+                "INSERT INTO paper_orders (client_order_id, symbol, side, qty, filled_qty, filled_avg_price, status, "
+                "strategy_id, timestamp, fill_context_json) VALUES (?, 'AAA', 'buy', ?, ?, ?, 'filled', ?, ?, ?)",
+                (f"o{i}", q, q, px, sid, recent, None if fc is None else json.dumps(fc)))
+    store = PaperAccountStore(url, readonly=True)
+    env = _check_envelope(rd.build_fill_realism(store=store, now=NOW), "fill_realism")
+    h, d = _head(env), env["detail"]
+    # (2 x $1,000 + 6 x $3,000) / $4,000 = 5.0 bps
+    assert h["Impact (notional-weighted)"]["value"] == pytest.approx(5.0)
+    assert h["ADV participation (median)"]["value"] == pytest.approx(0.02)  # median of 0.01, 0.03
+    assert d["impact_measured"] == 2 and d["impact_recorded"] == 3 and d["impact_reason"] is None
+    assert d["impact_bps_median"] == pytest.approx(4.0) and d["adv_participation_max"] == pytest.approx(0.03)
+    by = {r["strategy_id"]: r for r in d["by_strategy"]}
+    assert by["main_pipeline"]["impact_bps"] == pytest.approx(5.0)
+    assert by["module/alpha"]["impact_bps"] is None and by["module/alpha"]["impact_measured"] == 0
+    json.dumps(env, allow_nan=False)
+    store.release()
+
+
+def test_fill_realism_ledger_without_the_context_column(tmp_path):
+    """A read-only ledger whose paper_orders predates the column still renders,
+    with the reason instead of a number."""
+    from data.paper_account_store import PaperAccountStore
+    from pilots.fill_impact import NO_COLUMN_REASON
+
+    recent = (NOW - timedelta(days=1)).replace(tzinfo=None).isoformat(sep=" ")
+    with sqlite3.connect(tmp_path / "old.db") as conn:
+        conn.execute("CREATE TABLE paper_orders (client_order_id TEXT PRIMARY KEY, symbol TEXT, side TEXT, "
+                     "qty REAL, filled_qty REAL, filled_avg_price REAL, status TEXT, strategy_id TEXT, "
+                     "timestamp DATETIME)")
+        conn.execute("INSERT INTO paper_orders VALUES ('o1', 'AAA', 'buy', 1, 1, 10, 'filled', 'main_pipeline', ?)",
+                     (recent,))
+    store = PaperAccountStore(f"sqlite:///{tmp_path / 'old.db'}", readonly=True)
+    env = rd.build_fill_realism(store=store, now=NOW)
+    assert env["available"] is True and _head(env)["Filled orders (30d)"]["value"] == 1
+    assert env["detail"]["impact_bps"] is None and env["detail"]["impact_reason"] == NO_COLUMN_REASON
+    assert env["detail"]["by_strategy"][0]["impact_bps"] is None
+    store.release()
 
 
 def test_fill_realism_no_orders_and_no_table(tmp_path):

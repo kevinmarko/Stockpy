@@ -159,7 +159,8 @@ def test_l5_books_are_net_of_costs_and_compare_from_the_later_start():
     books = built["books"]
     assert set(books) == {"losers", "equal_weight", "control"}
     lo, ew = books["losers"], books["equal_weight"]
-    assert built["comparison_start"] == max(lo.start, ew.start)
+    later = max(lo.start, ew.start)
+    assert built["comparison_start"] == lo.returns.index[lo.returns.index > later][0]
     assert (lo.costs.loc[lo.turnover.index] > 0).all()
     r = lo.returns.dropna()
     g = lo.gross_returns.loc[r.index]
@@ -175,7 +176,7 @@ def test_l6_books_start_after_the_volatility_warm_up():
     built = pb.build_l6_books(close, universe, TieredCostModel())
     low = built["books"]["low_vol"]
     assert low.start is not None and low.start > cal[200]
-    assert built["comparison_start"] == low.start
+    assert built["comparison_start"] == low.returns.index[low.returns.index > low.start][0]
     assert all(low.holdings.values())  # never "started" holding nothing
 
 
@@ -253,3 +254,23 @@ def test_l6_schedule_carries_held_names_through_the_band(monkeypatch):
     assert "N00" in out["low_vol"][fills[s1]]
     assert "N00" in out["low_vol"][fills[s2]]
     assert "N00" not in out["low_vol"][fills[s3]]
+
+
+def test_read_window_starts_after_both_arms_are_invested():
+    """Batch review #7: on the later first fill the arm is still in cash and
+    pays its buy-in, so the read starts the next session."""
+    cal, close = _panel(700, 40, seed=6)
+    universe = _monthly_universe(cal, close, first=100)
+    built = pb.build_l6_books(close, universe, TieredCostModel())
+    low, ew = built["books"]["low_vol"], built["books"]["equal_weight"]
+    t0 = built["comparison_start"]
+    assert t0 > max(low.start, ew.start)
+    assert low.exposure.loc[t0 - pd.Timedelta(days=1):t0].iloc[-1] > 0.99  # invested going into t0
+    assert low.gross_returns.loc[low.start] == 0.0  # the fill day itself earned nothing
+
+
+def test_from_first_holding_drops_warm_up_fills_only():
+    f = [pd.Timestamp(d) for d in ("2020-01-02", "2020-02-03", "2020-03-02", "2020-04-01")]
+    sched = {f[0]: {}, f[1]: {}, f[2]: {"A": 1.0}, f[3]: {}}
+    out = pb.from_first_holding(sched)
+    assert sorted(out) == [f[2], f[3]]  # a later empty fill (a real move to cash) is kept

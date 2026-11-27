@@ -120,7 +120,10 @@ universe rule and the cost model use as-traded closes, as in phase 1.
      close, from at least 200 finite returns; a near-zero deviation
      (< 1e-12) is not a score.
   2. The arm starts at its first month with any name ranked, and the read
-     starts on the later of the two arms' first fills.
+     starts the session after the later of the two arms' first fills
+     (corrected the same day by batch review #7, before any data was read).
+     `--coverage-only` counts membership and turnover from that first
+     holding, so the empty warm-up months are not reported as 0 names held.
   3. Beta and alpha of low_vol on equal_weight (exploratory) are an OLS fit
      on the common days of the read window, alpha annualized by 252.
   4. Overlap with L3's multifactor control (exploratory) needs L3's books,

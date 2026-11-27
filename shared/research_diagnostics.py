@@ -84,7 +84,6 @@ FILL_REALISM_DAYS = 30
 
 ARTIFACTS_SUBDIR = "diagnostics"
 NOT_PRODUCED = "Not produced yet."
-IMPACT_REASON = "Impact and ADV participation are not recorded per order yet."
 
 
 class DiagnosticMeta(NamedTuple):
@@ -124,7 +123,8 @@ REGISTRY: Tuple[DiagnosticMeta, ...] = (
         "Where does the V3X paper-rules replay's left tail come from?", "artifact"),
     DiagnosticMeta(
         "fill_realism", "costs", "Partial fills",
-        "How often does the paper participation cap cut an order short, and in which sleeves?", "store"),
+        "How often does the paper participation cap cut an order short, what market impact do "
+        "paper fills pay, and in which sleeves?", "store"),
 )
 _META: Dict[str, DiagnosticMeta] = {m.id: m for m in REGISTRY}
 _CACHED_SOURCES = frozenset({"computed", "readiness"})
@@ -769,6 +769,12 @@ _FILL_SQL = (
     "FROM paper_orders WHERE timestamp >= :since AND lower(status) IN ('filled', 'partially_filled') "
     "GROUP BY strategy_id"
 )
+# The stored per-order fill context (paper_orders.fill_context_json), same
+# window and statuses, for impact bps and ADV participation.
+_FILL_CTX_SQL = (
+    "SELECT strategy_id, fill_context_json, filled_qty, filled_avg_price "
+    "FROM paper_orders WHERE timestamp >= :since AND lower(status) IN ('filled', 'partially_filled')"
+)
 
 
 def build_fill_realism(*, store: Any = None, now: Optional[datetime] = None) -> Dict[str, Any]:
@@ -786,9 +792,12 @@ def build_fill_realism(*, store: Any = None, now: Optional[datetime] = None) -> 
         if not inspect(store.engine).has_table("paper_orders"):
             return _unavailable(meta, "No paper_orders table yet (no paper order has been recorded).",
                                 computed_at=now.isoformat())
+        params = {"since": since.strftime("%Y-%m-%d %H:%M:%S")}
+        has_ctx = "fill_context_json" in {c["name"] for c in inspect(store.engine).get_columns("paper_orders")}
         with store.engine.connect() as conn:
-            rows = [tuple(r) for r in conn.execute(
-                text(_FILL_SQL), {"since": since.strftime("%Y-%m-%d %H:%M:%S")})]
+            rows = [tuple(r) for r in conn.execute(text(_FILL_SQL), params)]
+            ctx_rows = ([tuple(r) for r in conn.execute(text(_FILL_CTX_SQL), params)]
+                        if has_ctx else None)
     except Exception as exc:  # noqa: BLE001
         return _unavailable(meta, f"Paper order store unreadable ({_err(exc)})", computed_at=now.isoformat())
     finally:
@@ -798,11 +807,24 @@ def build_fill_realism(*, store: Any = None, now: Optional[datetime] = None) -> 
             except Exception:  # noqa: BLE001
                 pass
 
+    from pilots.fill_impact import NO_COLUMN_REASON, summarize_fill_impact
+
+    by_sid_ctx: Dict[Any, List[Tuple[Any, ...]]] = {}
+    for r in ctx_rows or []:
+        by_sid_ctx.setdefault(r[0], []).append(r[1:])
+    if ctx_rows is None:
+        impact = {**summarize_fill_impact([]), "reason": NO_COLUMN_REASON}
+    else:
+        impact = summarize_fill_impact([r[1:] for r in ctx_rows])
+
     by_strategy = []
     for sid, n, p in rows:
         n_i, p_i = int(n or 0), int(p or 0)
+        s_imp = summarize_fill_impact(by_sid_ctx.get(sid, [])) if ctx_rows is not None else None
         by_strategy.append({"strategy_id": sid, "orders": n_i, "partial_fills": p_i,
-                            "share": (p_i / n_i) if n_i else None})
+                            "share": (p_i / n_i) if n_i else None,
+                            "impact_bps": s_imp["impact_bps_weighted"] if s_imp else None,
+                            "impact_measured": s_imp["impact_measured"] if s_imp else None})
     by_strategy.sort(key=lambda r: (-r["orders"], str(r["strategy_id"] or "")))
     total = sum(r["orders"] for r in by_strategy)
     partial = sum(r["partial_fills"] for r in by_strategy)
@@ -814,18 +836,28 @@ def build_fill_realism(*, store: Any = None, now: Optional[datetime] = None) -> 
                        f"Filled or partially filled orders in the main paper ledger since "
                        f"{since.isoformat(sep=' ')} UTC, every strategy (main_pipeline and sleeves); "
                        "rejected orders and the separate paper-lab ledger are not counted. A partial fill "
-                       "is an order the paper participation cap cut short."),
+                       "is an order the paper participation cap cut short. Impact is the notional-weighted "
+                       "square-root market impact the paper broker charged, over the orders whose stored "
+                       "fill context has a measured impact (regular-hours fills with impact modelled; "
+                       "extended-hours fills at the touch pay none and are not counted)."),
         headline=[
             _h(f"Filled orders ({FILL_REALISM_DAYS}d)", total, "orders"),
             _h("Partial fills", partial, "orders"),
             _h("Partial-fill share", share, "fraction"),
-            _h("Impact", None, "bps"),
+            _h("Impact (notional-weighted)", impact["impact_bps_weighted"], "bps"),
+            _h("ADV participation (median)", impact["adv_participation_median"], "fraction"),
         ],
         detail={"window_days": FILL_REALISM_DAYS, "since": since.isoformat(sep=" "),
                 "orders_total": total, "partial_fills": partial, "share": share,
                 "share_reason": None if total else reason,
-                "by_strategy": by_strategy, "impact_bps": None, "adv_participation": None,
-                "impact_reason": IMPACT_REASON},
+                "by_strategy": by_strategy,
+                "impact_bps": impact["impact_bps_weighted"],
+                "impact_bps_median": impact["impact_bps_median"],
+                "adv_participation": impact["adv_participation_median"],
+                "adv_participation_max": impact["adv_participation_max"],
+                "impact_measured": impact["impact_measured"],
+                "impact_recorded": impact["recorded"],
+                "impact_reason": impact["reason"]},
     )
 
 
