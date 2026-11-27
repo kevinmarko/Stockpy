@@ -46,7 +46,10 @@ import fcntl
 import io
 import json
 import logging
+import os
+import shutil
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -73,6 +76,7 @@ EXTRA_CACHES = {"l3": ("--facts-cache", "l3_facts"), "l8": ("--facts-cache", "l8
 
 LOG_FILE = "lab_guards_log.jsonl"
 CANDIDATES_FILE = "lab_candidates.txt"
+EXCLUSIONS_FILE = "lab_exclusions.txt"
 RELEASES_FILE = "lab_scheduler_releases.json"
 
 Runner = Callable[[Sequence[str]], int]
@@ -105,14 +109,30 @@ def pinned_end(now_utc: datetime) -> date:
 
 
 def write_once(path: Path, text: str) -> bool:
-    """Create ``path`` with ``text``; False (and nothing written) if it exists."""
+    """Create ``path`` with ``text``, atomically; False (and nothing written)
+    if it exists. The text goes to a temp file first and is hard-linked into
+    place, which fails if ``path`` exists, so a crash or a full disk never
+    leaves a partial "frozen" file behind (batch review #9)."""
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        with open(path, "x", encoding="utf-8") as fh:
-            fh.write(text)
-    except FileExistsError:
+    if path.exists():
         return False
-    return True
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            return False
+        return True
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
 
 
 def parse_json_prefix(text: str) -> Optional[Dict[str, Any]]:
@@ -194,6 +214,27 @@ class Scheduler:
             write_once(path, header + "\n".join(names) + "\n")
         return path
 
+    def exclusions_file(self) -> Path:
+        """The exclusion list every scheduled run uses, copied once byte for
+        byte (so its SHA-256 is the source's): an edit to the live file after
+        a coverage freeze cannot change that study's universe (batch review #9)."""
+        path = self.studies_dir / EXCLUSIONS_FILE
+        if path.exists() or self.dry_run:
+            return path
+        source = Path(self.exclude_file or bt.DEFAULT_EXCLUDE_FILE)
+        if not source.exists():
+            raise FileNotFoundError(f"exclusion file {source} not found; nothing to snapshot")
+        self.studies_dir.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.tmp")
+        shutil.copyfile(source, tmp)
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            pass
+        finally:
+            tmp.unlink(missing_ok=True)
+        return path
+
     def releases(self) -> Dict[str, Any]:
         path = self.studies_dir / RELEASES_FILE
         try:
@@ -216,8 +257,7 @@ class Scheduler:
             out += [flag, str(Path(self.cache_dir) / f"{name}_{e}.pkl")]
         if self.db is not None:
             out += ["--db", str(self.db)]
-        if self.exclude_file is not None:
-            out += ["--exclude-file", str(self.exclude_file)]
+        out += ["--exclude-file", str(self.exclusions_file())]
         return out + list(extra)
 
     def run(self, argv: Sequence[str]) -> Tuple[int, Optional[Dict[str, Any]], str]:
@@ -377,6 +417,7 @@ class Scheduler:
             return
         code, _, _ = self.run(self.argv(LOTTERY, end, "--freeze"))
         if path.exists():
+            self.log_guards(f"{lab_guards.LOTTERY_FILE} frozen")
             self.emit(Event(LOTTERY, "lottery_frozen", "L9's benchmark read frozen (no decision; a bar only)",
                             str(path)))
         else:

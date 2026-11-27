@@ -219,16 +219,17 @@ def guard_report(output_dir: Path,
             b["reason"] = "unavailable: no read"
         else:
             e, e_why = group_e_t(rep)
-            bar, bar_why = lottery_bar(lottery, lottery_error, name, rep)
-            if bar is None and not lottery_error and not (
-                    lottery is not None and isinstance((lottery.get("windows") or {}).get(name), dict)):
-                # L9 was frozen before this group (or not at all): its own
-                # write-once window file, same checks (never an approximate bar).
-                w, w_err = read_lottery_window(output_dir, name)
-                if w_err:
-                    bar_why = f"L9's window file for this group is {w_err}"
-                elif w is not None:
-                    bar, bar_why = lottery_bar({"windows": {name: w}}, None, name, rep)
+            # The group's own write-once window file first: it was computed on
+            # the group's own bars and end date (scripts/lab_scheduler.py). L9's
+            # frozen read is used only when there is none (batch review #9: L9's
+            # read can end before a group frozen on a later night).
+            w, w_err = read_lottery_window(output_dir, name)
+            if w_err:
+                bar, bar_why = None, f"L9's window file for this group is {w_err}"
+            elif w is not None:
+                bar, bar_why = lottery_bar({"windows": {name: w}}, None, name, rep)
+            else:
+                bar, bar_why = lottery_bar(lottery, lottery_error, name, rep)
             b = lab_stats.beats_lottery(e, bar)
             if not b["measurable"]:
                 b["reason"] = "unavailable: " + "; ".join(r for r in (e_why, bar_why) if r)
