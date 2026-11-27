@@ -194,3 +194,48 @@ Rules fixed now, from those findings:
 ## Dated notes
 
 - 2026-11-25: registered. Window to be set by the coverage pass.
+- 2026-11-27 (phase 1 code, before any backtest data was read): the coverage
+  pass is `scripts/lab_backtest.py --study l7 --coverage-only` with
+  `validation/lab_events.py`. It computes no return; without
+  `--coverage-only` the study exits "not built yet" (the event books are lab
+  plan PR 4, after the coverage note below this one is written). How the
+  rules above are read, fixed now:
+  1. Data. FMP `/earnings` rows for every name ever in the monthly universe,
+     through `data/fmp_feeds_company.py::fetch_earnings_rows` (the shared FMP
+     client), saved to an operator-owned file (`--events-cache`). The
+     `earnings_events` table is never read or written. A failed fetch is not
+     cached and is retried; an empty list (FMP lists no earnings) is a real
+     answer and is cached. No row limit is passed, as for every other caller
+     in the repo; the pass prints the earliest and median first usable event
+     so a vendor history cut short would show. Bars start in 2004 so the
+     universe exists on every day of 2005.
+  2. Usable rows. Each row is counted once, under the first rule it fails, in
+     this order: no parseable date; dated after the last bar (the
+     `event_date <= signal day` rule); before 1993-01-01; a calendar
+     quarter-end date; a null `eps_actual`; a null `eps_estimated`; the
+     filled-in estimate (EPS actual = estimate **and** revenue actual =
+     revenue estimate, exact equality, all four values present; with a
+     revenue value missing there is only one match, which can be a real
+     in-line report, so the row is kept); a second usable row for the same
+     name and date (the first in FMP's order is kept, so a name is never two
+     events). Every drop is printed by reason and year.
+  3. Coverage. An event belongs to the latest monthly rebuild on or before
+     its `event_date`. A year's names are every member of a rebuild in force
+     on some day of the year (its rebuilds plus December's carried in); a
+     name counts as covered when it has a usable event dated that year while
+     it was a member.
+  4. Window. "The first year from which every later year has at least 80%"
+     includes that year itself. A year missing from the table counts as
+     below 80%. The start is never before 2005-01-01. "Fewer than 8 years"
+     is measured from that 1 January to the last bar, in years of 365.25
+     days, so the current part year counts only its part.
+  5. Split check. Split days are found from as-traded against
+     dividend-adjusted closes, more than 25% apart (L3's method,
+     `lab_quality.split_index`). For each split, the ratio is the EPS actual
+     of the last usable event before the split day over that of the first
+     usable event on or after it. "Near the split factor" means nearer the
+     factor than 1 on a log scale (for a 2-for-1 split, a ratio above √2). A
+     ratio that is not positive, or a split with no usable event on one side,
+     is listed as undetermined and not flagged. A flagged name loses its
+     events before its latest flagged split; the count is in the drop table
+     (`split_unadjusted`). Every split checked is printed with its ratio.
