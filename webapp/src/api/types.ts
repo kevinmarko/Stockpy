@@ -6040,14 +6040,25 @@ export interface EntryDecisionsResponse {
 // Every *_pct, win_rate and progress is a FRACTION (0.009 = 0.9%): format with fmtPct.
 // A value the backend could not measure is null with a reason (CONSTRAINT #4).
 
-export type ExperimentFamily =
+/** The families the backend names today; `other` is any paper strategy no family claims. */
+export type KnownExperimentFamily =
   | "main_pipeline"
   | "module_sleeve"
   | "forward_test"
   | "rule_arm"
   | "shadow_arm"
-  | "lab";
-export type ExperimentLedger = "main" | "lab" | "shadow";
+  | "lab"
+  | "other";
+/** Open on purpose: a family the backend adds later still typechecks and renders (under its
+ *  `families` label, or its id), so the UI never needs a new list entry. */
+export type ExperimentFamily = KnownExperimentFamily | (string & {});
+export type ExperimentLedger = "main" | "lab" | "shadow" | (string & {});
+/** `pilots/experiments.py::FAMILY_META` in display order, plus any family a row carries. */
+export interface ExperimentFamilyMeta {
+  id: ExperimentFamily;
+  label: string;
+  short: string;
+}
 export type ExperimentStatus =
   | "collecting"
   | "ready"
@@ -6126,7 +6137,10 @@ export interface ExperimentsSnapshot {
     main: ExperimentLedgerStatus;
     lab: ExperimentLedgerStatus;
     shadow: ExperimentLedgerStatus;
-  };
+  } & Record<string, ExperimentLedgerStatus>;
+  /** Display order and names of the families (absent from older backends: the UI falls back
+   *  to its built-in order). Every row's family is in it. */
+  families?: ExperimentFamilyMeta[];
   rows: ExperimentRow[];
   sources: Record<string, ExperimentSourceStatus>;
 }

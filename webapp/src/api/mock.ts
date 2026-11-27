@@ -10445,6 +10445,16 @@ export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
     },
     shadow: { available: true, reason: null },
   },
+  // pilots/experiments.py::FAMILY_META, in display order (the UI keeps no list of its own).
+  families: [
+    { id: "main_pipeline", label: "Main pipeline", short: "main" },
+    { id: "module_sleeve", label: "Module sleeves", short: "module" },
+    { id: "forward_test", label: "Forward tests", short: "forward test" },
+    { id: "rule_arm", label: "Rule arms", short: "rule arm" },
+    { id: "shadow_arm", label: "Shadow arms", short: "shadow" },
+    { id: "lab", label: "Lab arms", short: "lab" },
+    { id: "other", label: "Other strategies", short: "other" },
+  ],
   rows: [
     fe2Row({
       sleeve_id: "main_pipeline", family: "main_pipeline", group: "pipeline", ledger: "main",
@@ -10592,9 +10602,46 @@ export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
       control: { sleeve_id: null, excess_pct: null, reason: "No machine-readable lab registry yet." },
       status: "not_started", status_reason: "Lab sleeves are not running yet (phase 2).", budget: 5000,
     }),
+    // A second lab group: each group gets its own block in the table.
+    fe2Row({
+      sleeve_id: "lab/l5_reversal/losers", family: "lab", group: "l5_reversal", ledger: "lab",
+      n_closed: 0, n_open: 0, n_needed: null, n_unit: null, n_needed_basis: null,
+      progress: null, eta_reason: "No machine-readable lab registry yet.",
+      metrics_reason: "Lab arm results stay hidden until the group's pre-registered read (docs/experiments/lab_README.md, no-peeking rule).",
+      control: { sleeve_id: null, excess_pct: null, reason: "No machine-readable lab registry yet." },
+      status: "not_started", status_reason: "Lab sleeves are not running yet (phase 2).", budget: 5000,
+    }),
+    // A newly registered signal module: listed from the module-sleeve step's plan before its first fill.
+    fe2Row({
+      sleeve_id: "module/new_signal", family: "module_sleeve", group: "modules", ledger: "main",
+      n_closed: 0, n_open: 0, n_needed: 10, n_unit: "trades", n_needed_basis: "min_n.sharpe",
+      progress: 0, eta_reason: "no projected date for this family (no pace model)",
+      metrics_reason: "no closed trades yet; latest session: no positive scores this session",
+      control: { sleeve_id: "module/control_random", excess_pct: null, reason: "no module comparison row in paper_outcomes" },
+      status: "collecting", budget: 2000,
+    }),
+    // A rule-study arm the registry plans, before its first fill (results stay withheld).
+    fe2Row({
+      sleeve_id: "rulearm/s3_entry_rules/F", family: "rule_arm", group: "s3_entry_rules", ledger: "main",
+      n_closed: 0, n_open: 0, n_unit: "legs", metrics_n: 0,
+      metrics_reason: "rate metrics withheld until the study's frozen read",
+      control: { sleeve_id: "rulearm/s3_entry_rules/A", excess_pct: null, reason: "withheld until the study's frozen read" },
+      status: "collecting", budget: 2000, doc_path: "docs/experiments/s3_entry_rules.md",
+    }),
+    // A strategy no family claims: shown as "other", never dropped.
+    fe2Row({
+      sleeve_id: "hedge/spy_put", family: "other", group: "hedge", ledger: "main",
+      n_closed: 3, n_open: 1, n_needed: 10, n_unit: "trades", n_needed_basis: "min_n.sharpe",
+      progress: 0.3, eta_reason: "no projected date for this family (no pace model)",
+      metrics_reason: "n=3 < min 5 for win rate / expectancy / hold time",
+      control: { sleeve_id: null, excess_pct: null, reason: "no control sleeve registered for this strategy family" },
+      status: "collecting", budget: null,
+    }),
   ],
   sources: {
     paper_outcomes: { ok: true, reason: null },
+    module_sleeve_targets: { ok: true, reason: null },
+    rule_arm_registry: { ok: true, reason: null },
     forward_tests: { ok: true, reason: null },
     rule_studies: { ok: false, reason: "rule studies unavailable: ImportError: No module named 'pilots.rule_studies'" },
     readiness: { ok: true, reason: null },

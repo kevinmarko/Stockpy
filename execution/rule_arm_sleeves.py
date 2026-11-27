@@ -203,7 +203,6 @@ Isolation from main_pipeline
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import json
 import logging
 import math
@@ -225,6 +224,9 @@ from execution.forward_test_sleeves import (
     sleeve_short_reserve,
 )
 from execution.rule_arm_ids import experiment_arm_tag, parse_rule_arm_id, rule_arm_id
+# Lives in execution.rule_studies (light: the Experiments read helper needs it
+# without this module's pandas import); re-exported here for every caller.
+from execution.rule_studies import sizing_only_arms  # noqa: F401
 from settings import settings
 
 logger = logging.getLogger("RuleArmSleeves")
@@ -470,27 +472,6 @@ def entry_studies(studies: Optional[Sequence[Any]] = None) -> List[Any]:
 
     src = active_studies() if studies is None else studies
     return [s for s in src if getattr(s, "kind", None) == KIND_ENTRY]
-
-
-def sizing_only_arms(study: Any) -> frozenset:
-    """Arms whose entry profile differs from the control's ONLY in
-    ``regime_size_floor``: same names as the control at a scaled size, so
-    they get no sleeve. Never raises (unreadable -> none)."""
-    try:
-        profs = dict(getattr(study, "entry_profiles", {}) or {})
-        ctrl = profs.get(study.control_arm)
-        if ctrl is None:
-            return frozenset()
-        out = set()
-        for arm, prof in profs.items():
-            if arm == study.control_arm or prof == ctrl:
-                continue
-            if dataclasses.replace(prof, regime_size_floor=ctrl.regime_size_floor) == ctrl:
-                out.add(arm)
-        return frozenset(out)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("rule-arm sleeves: sizing-only arms unreadable (%s)", exc)
-        return frozenset()
 
 
 def regime_risk_skip(macro_dto: Any) -> frozenset:
