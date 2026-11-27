@@ -3024,3 +3024,23 @@ def test_a_frozen_read_without_the_key_still_formats():
     rep = rpt.build_report(SMALL, legs, _real(legs), TODAY)
     rep.pop("guard_blocked_per_arm")
     assert "bad-price guard" not in rpt.format_report(rep)
+
+
+# -- the queue (D1 PR 2) ------------------------------------------------------
+
+def test_main_on_a_queued_study_that_is_not_active_prints_its_state(capsys):
+    assert rpt.main(["--study", "s4_extended_hours_entries"]) == 0
+    out = capsys.readouterr().out
+    assert "queued (position 1)" in out and "collection_not_built" in out
+    assert rpt.main(["--study", "s6_sizing", "--json"]) == 0
+    [msg] = json.loads(capsys.readouterr().out)
+    assert msg["queued"] is True and msg["state"] == "queued" and msg["position"] == 2
+
+
+def test_main_skips_a_study_of_an_unsupported_kind(monkeypatch, capsys):
+    odd = replace(get_study("s2_atr_stop"), study_id="s9_odd", kind="deferred_entry")
+    monkeypatch.setattr(rpt, "active_studies", lambda: (odd,))
+    assert rpt.main([]) == 0
+    captured = capsys.readouterr()
+    assert "s9_odd: skipped" in captured.err
+    assert "No rule studies registered." in captured.out

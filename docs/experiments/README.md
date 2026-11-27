@@ -103,6 +103,14 @@ Each study file must state:
 - At most 2 shadow-ledger or arm studies run at the same time
   (`execution/rule_studies.py::MAX_ACTIVE_STUDIES`). Further studies queue in
   registration order and activate automatically when a slot frees (2026-11-27).
+  The mechanism (D1 PR 2): a study holds its slot until its shadow read freezes;
+  then it opens no new shadow legs, an entry study's paper sleeves open no new
+  entries, and the daily `scripts/rule_study_queue.py` activates the next queued
+  study (`execution/rule_studies.py::STUDY_QUEUE`) with a write-once record
+  `OUTPUT_DIR/rule_studies/<study>_activation.json`. Its start date, the day after
+  activation, is what its power math and clocks count from. Strict order: a head
+  study whose collection code is not built holds the queue, and the slot stays
+  empty. `python scripts/rule_study_queue.py --status` shows the queue.
 - **Adoption (operator, 2026-11-24).** A study's frozen ADOPT read changes the
   paper setting automatically (Stage 3, `execution/rule_study_promotion.py`):
   the recommended arm's one paper-only `PAPER_PIPELINE_*` value, audited, with a
@@ -135,9 +143,9 @@ one adoption was a false positive, and an adopted effect is biased upward
 | S2 | ATR stop multiple (`PAPER_PIPELINE_ATR_STOP_MULTIPLE`) | shadow ledger | active (collecting); registered 2026-11-23 | [s2_atr_stop.md](s2_atr_stop.md) |
 | S3 | Entry caps and regime levels (daily, sector and run-up caps; regime floor and veto) | shadow ledger, entry-decision log candidates | active (collecting); registered 2026-11-24 | [s3_entry_rules.md](s3_entry_rules.md) |
 | M1 | Does each signal module beat a random pick (sleeve read, outside `MAX_ACTIVE_STUDIES`) | module sleeves | registered 2026-11-27 (collecting from 2026-11-28; read by `scripts/module_sleeve_read.py` on the 18:15 timer) | [m1_module_sleeves.md](m1_module_sleeves.md) |
-| S4 | Defer extended-hours BUYs to the next regular open | shadow ledger | registered 2026-11-27, queued (1st) | [s4_extended_hours_entries.md](s4_extended_hours_entries.md) |
-| S6 | Kelly lower-bound weight against the flat probe weight | shadow ledger | registered 2026-11-27, queued (2nd) | [s6_sizing.md](s6_sizing.md) |
-| S5 | Trailing stop and time stop against the 2.5×ATR stop | shadow ledger | registered 2026-11-27, queued (3rd) | [s5_exit_rules.md](s5_exit_rules.md) |
+| S4 | Defer extended-hours BUYs to the next regular open | shadow ledger | registered 2026-11-27, queued (1st; collection code not built) | [s4_extended_hours_entries.md](s4_extended_hours_entries.md) |
+| S6 | Kelly lower-bound weight against the flat probe weight | shadow ledger | registered 2026-11-27, queued (2nd; collection code not built) | [s6_sizing.md](s6_sizing.md) |
+| S5 | Trailing stop and time stop against the 2.5×ATR stop | shadow ledger | registered 2026-11-27, queued (3rd; collection code not built; waits for S2 to settle) | [s5_exit_rules.md](s5_exit_rules.md) |
 
 Paper lab studies (strategy sleeves and forecast shadows, outside
 main_pipeline and outside `MAX_ACTIVE_STUDIES`) have their own rules and

@@ -1451,6 +1451,37 @@ def test_stop_cooldown_blocks_re_entry(paper_env, monkeypatch, wall):
     assert _sleeve(report, "A")["skips"]["stop_reentry_cooldown"] == 1
 
 
+def test_after_the_shadow_read_freezes_the_sleeves_only_exit(paper_env, monkeypatch, wall):
+    """Operator answer 4 (2026-11-27, D1 PR 2): once the study's shadow read is
+    frozen its sleeves open no new entries and only manage open positions to
+    exit."""
+    from tests.test_rule_study_queue import write_frozen
+
+    broker = _FakeBroker(PRICES)
+    _seed(broker)
+    assert pause_reason(S3) is None  # not paused: the freeze alone stops entries
+    write_frozen(S3)
+    _at(monkeypatch, wall, LATER)
+    rows = _rows(AAA=_row("AAA", 50.0, signal="SELL"))
+    payload = _payload([_cand("HHH", sector="Energy", price=10.0)],
+                       decided=LATER - timedelta(minutes=1))
+    report = _run(broker, now=LATER, rows=rows, payload=payload)
+    info = report.studies[STUDY]
+    assert info["settling"] == ras.ENTRY_READ_FROZEN and info["entry_reason"] == ras.ENTRY_READ_FROZEN
+    assert info["paused"] is None
+    held = _held(broker)
+    assert all("HHH" not in v for v in held.values())
+    assert all("AAA" not in held.get(sid(a), {}) for a in RUN_ARMS)  # the exit still happened
+    assert {o["side"] for s in report.sleeves for o in s["orders"]} == {"sell"}
+
+
+def test_an_unreadable_frozen_read_does_not_stop_entries(paper_env, monkeypatch, wall):
+    from tests.test_rule_study_queue import write_frozen
+
+    write_frozen(S3).write_text("{not json")
+    assert ras._read_frozen_ids([S3]) == set()
+
+
 def test_paused_study_runs_exits_only(paper_env, monkeypatch, wall):
     broker = _FakeBroker(PRICES)
     _seed(broker)

@@ -730,12 +730,14 @@ def _compute(today: Optional[date], output_dir: Optional[str]) -> Dict[str, Any]
         from data.rule_shadow_store import RuleShadowStore
 
         store = RuleShadowStore(readonly=True)
-        legs = read_study_legs(store, rs.RULE_STUDIES, strict=True)
+        legs = read_study_legs(store, rs.registered_studies(), strict=True)
     except Exception as exc:  # noqa: BLE001 -- reported; never shown as an empty ledger
         legs_error = f"shadow legs unreadable: {type(exc).__name__}: {exc}"
     real = rsr._load_real_closes()  # None when unreadable
 
-    for study in rs.RULE_STUDIES:
+    # RULE_STUDIES plus any activated queued study (resolved with its activation
+    # start date); a queued study that is not active has no card (no legs).
+    for study in rs.registered_studies():
         try:
             payload["studies"].append(_study_card(study, legs, legs_error, real, today, output_dir, store))
         except Exception as exc:  # noqa: BLE001 -- one study's failure never blanks the rest

@@ -230,7 +230,10 @@ from execution.rule_study_read import (  # noqa: E402,F401
     _WEIGHT_KEY_DECIMALS,
     _ZERO_CLUSTER_TOL,
 )
-from execution.rule_studies import KIND_ENTRY, RULE_STUDIES, RuleStudy, active_studies, get_study, study_starts_at  # noqa: E402,F401
+from execution.rule_studies import (  # noqa: E402,F401
+    KIND_ENTRY, RULE_STUDIES, STUDY_QUEUE, RuleStudy, active_studies, get_study, is_supported_kind,
+    resolve_queued, study_starts_at,
+)
 
 
 def build_report(
@@ -539,12 +542,29 @@ def format_report(rep: Dict[str, Any]) -> str:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--study", choices=sorted(s.study_id for s in RULE_STUDIES), default=None)
+    ap.add_argument("--study", choices=sorted([s.study_id for s in RULE_STUDIES]
+                                              + [q.study_id for q in STUDY_QUEUE]), default=None)
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     from data.rule_shadow_store import RuleShadowStore
 
+    if args.study and get_study(args.study) is None:
+        # A queued study that is not active: no legs, nothing to report.
+        q = next(x for x in STUDY_QUEUE if x.study_id == args.study)
+        r = resolve_queued(q)
+        msg = {"study_id": q.study_id, "queued": True, "position": q.position, "state": r["state"],
+               "reason": r["reason"]}
+        print(json.dumps([msg], indent=2) if args.json else
+              f"{q.study_id}: queued (position {q.position}): {r['state']}"
+              + (f" ({r['reason']})" if r["reason"] else "")
+              + ". See python scripts/rule_study_queue.py --status.")
+        return 0
     studies = [get_study(args.study)] if args.study else list(active_studies())
+    skipped = [s for s in studies if s is not None and not is_supported_kind(s)]
+    for s in skipped:
+        # A kind with no report code would be read as an exit study: never guessed.
+        print(f"{s.study_id}: skipped, kind {s.kind!r} has no report code", file=sys.stderr)
+    studies = [s for s in studies if s is None or is_supported_kind(s)]
     legs_error: Optional[str] = None
     store = None
     try:

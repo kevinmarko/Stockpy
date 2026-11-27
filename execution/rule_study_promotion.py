@@ -662,7 +662,9 @@ def _combined_note(study: RuleStudy, store: Any) -> str:
     """" combined with <study>:<arm> (<key>) ..." for every OTHER study whose
     promotion is applied (live), else ""."""
     parts: List[str] = []
-    for other in RULE_STUDIES:
+    from execution.rule_studies import registered_studies  # noqa: PLC0415
+
+    for other in registered_studies():
         if other.study_id == study.study_id:
             continue
         try:
@@ -1276,7 +1278,14 @@ def _recover(study: RuleStudy, store: Any, d: _Decision, settings_obj: Any, flag
 def run_all(*, dry_run: bool = False, flags_path: Optional[Any] = None) -> List[PromotionResult]:
     """Run every active study (the daily timer's entry point). Never raises."""
     out: List[PromotionResult] = []
+    from execution.rule_studies import is_supported_kind  # noqa: PLC0415
+
     for study in active_studies():
+        if not is_supported_kind(study):
+            # No promotion code for this kind: never derived as an exit study.
+            logger.warning("rule_study_promotion: %s skipped (kind %r has no promotion code)",
+                           study.study_id, study.kind)
+            continue
         out.append(run_study(study, dry_run=dry_run, flags_path=flags_path))
     return out
 

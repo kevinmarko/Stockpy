@@ -1,0 +1,471 @@
+"""Tests for the rule-study queue (execution/rule_study_queue.py, the queue
+half of execution/rule_studies.py, scripts/rule_study_queue.py).
+
+Slots held until a shadow read freezes (an unreadable, stale or pending read
+never frees one), strict order with a head lacking collection code holding the
+queue, waits_for, write-once activation records and what they hold, the
+resolution every runner reads (start date from the record; unreadable, stale
+and orphan records hold a slot and collect nothing), the over-cap stop, the
+setting off, a lost race, and that the step writes no setting.
+"""
+from __future__ import annotations
+
+import ast
+import importlib
+import json
+from dataclasses import replace
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from execution import rule_study_queue as rq
+from execution import rule_studies as rs
+
+REPO = Path(__file__).resolve().parents[1]
+S2 = rs.get_study("s2_atr_stop")
+S3 = rs.get_study("s3_entry_rules")
+# Friday 2027-05-07 18:15 ET (22:15 UTC): the timer's slot.
+NOW = datetime(2027, 5, 7, 22, 15, tzinfo=timezone.utc)
+
+
+@pytest.fixture(autouse=True)
+def _out(tmp_path, monkeypatch):
+    from settings import settings
+
+    monkeypatch.setattr(settings, "OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(settings, "RULE_STUDY_QUEUE_AUTO_ACTIVATE_ENABLED", True)
+    return tmp_path
+
+
+def write_frozen(study, *, recommended_arm=None, **extra):
+    """A frozen shadow read the registry accepts (not stale) for ``study``."""
+    from execution import rule_study_read as rsr
+
+    path = Path(rsr.frozen_read_path(study))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rd = {"study_id": study.study_id, "start_date": study.start_date.isoformat(), "arms": dict(study.arms),
+          **rsr.freeze_identity(study), "read_point": True, "today_et": "2027-05-07",
+          "recommended_arm": recommended_arm, **extra}
+    path.write_text(json.dumps(rd))
+    return path
+
+
+def exit_definition(study_id):
+    """A buildable queued definition (kind exit, S2's arms)."""
+    return replace(S2, study_id=study_id, title=study_id, status=rs.STATUS_QUEUED, start_date=None)
+
+
+def queue_with(monkeypatch, *defs, waits=None):
+    """STUDY_QUEUE with the real ids and the given definitions (None = not built)."""
+    waits = waits or {}
+    qs = []
+    for q, d in zip(sorted(rs.STUDY_QUEUE, key=lambda x: x.position), list(defs) + [None] * 3):
+        qs.append(replace(q, definition=d(q.study_id) if callable(d) else d,
+                          waits_for=waits.get(q.study_id, q.waits_for)))
+    monkeypatch.setattr(rs, "STUDY_QUEUE", tuple(qs))
+    rs.validate_registry()
+    return qs
+
+
+class _Push:
+    def __init__(self):
+        self.sent = []
+
+    def __call__(self, title, message, priority="default"):
+        self.sent.append((title, message, priority))
+
+
+class _Store:
+    def __init__(self, rows=None):
+        self.rows = rows or {}
+
+    def terminal_row(self, sid):
+        return self.rows.get(sid)
+
+
+def _rows(out):
+    return {r["study_id"]: r for r in out["rows"]}
+
+
+# ---------------------------------------------------------------------------
+# The registered queue
+# ---------------------------------------------------------------------------
+
+def test_the_queue_is_s4_s6_s5_in_order_and_unbuilt():
+    qs = sorted(rs.STUDY_QUEUE, key=lambda q: q.position)
+    assert [(q.study_id, q.position) for q in qs] == [
+        ("s4_extended_hours_entries", 1), ("s6_sizing", 2), ("s5_exit_rules", 3)]
+    for q in qs:
+        doc = (REPO / q.doc_path).read_text(encoding="utf-8")
+        assert f"OUTPUT_DIR/rule_studies/{q.study_id}_read.json" in doc  # the id is the registered stem
+        assert "QUEUED" in doc
+        assert q.definition is None  # D2 builds each study's collection code
+        assert q.registered_on == date(2026, 11, 27)
+    assert dict((q.study_id, q.waits_for) for q in qs) == {
+        "s4_extended_hours_entries": (), "s6_sizing": (), "s5_exit_rules": ("s2_atr_stop",)}
+
+
+def test_queued_entries_never_count_toward_the_import_time_cap():
+    assert len([s for s in rs.RULE_STUDIES if s.status == rs.STATUS_ACTIVE]) == rs.MAX_ACTIVE_STUDIES
+    rs.validate_registry()
+
+
+def test_registry_rejects_a_malformed_queue():
+    q = rs.STUDY_QUEUE
+    with pytest.raises(ValueError, match="duplicate"):
+        rs.validate_registry(rs.RULE_STUDIES, (replace(q[0], study_id="s2_atr_stop"),) + q[1:])
+    with pytest.raises(ValueError, match="duplicate"):
+        rs.validate_registry(rs.RULE_STUDIES, (q[0], q[0]))
+    with pytest.raises(ValueError, match="positions"):
+        rs.validate_registry(rs.RULE_STUDIES, (q[0], replace(q[1], position=1), q[2]))
+    with pytest.raises(ValueError, match="positions"):
+        rs.validate_registry(rs.RULE_STUDIES, (q[0], q[2]))
+    with pytest.raises(ValueError, match="waits_for"):
+        rs.validate_registry(rs.RULE_STUDIES, (q[0], q[1], replace(q[2], waits_for=("nope",))))
+    good = exit_definition(q[0].study_id)
+    for bad, match in ((replace(good, status=rs.STATUS_ACTIVE), "status"),
+                       (replace(good, start_date=date(2027, 1, 4)), "start_date"),
+                       (replace(good, study_id="other"), "study_id"),
+                       (replace(good, arms={"A": 2.5}), "treatment")):
+        with pytest.raises(ValueError, match=match):
+            rs.validate_registry(rs.RULE_STUDIES, (replace(q[0], definition=bad),) + q[1:])
+    # An unbuilt kind stays queued, unvalidated (never activated).
+    rs.validate_registry(rs.RULE_STUDIES, (replace(q[0], definition=replace(good, kind="deferred_entry")),) + q[1:])
+
+
+def test_rule_studies_holds_only_active_or_closed_studies_with_a_start_date():
+    with pytest.raises(ValueError, match="STUDY_QUEUE"):
+        rs.validate_registry((replace(S2, status=rs.STATUS_QUEUED),), ())
+    with pytest.raises(ValueError, match="start_date"):
+        rs.validate_registry((replace(S2, start_date=None),), ())
+
+
+# ---------------------------------------------------------------------------
+# Resolution (what every runner reads)
+# ---------------------------------------------------------------------------
+
+def test_no_record_means_not_active_and_no_file_is_read_without_a_definition(monkeypatch):
+    assert [s.study_id for s in rs.active_studies()] == ["s2_atr_stop", "s3_entry_rules"]
+    assert rs.get_study("s4_extended_hours_entries") is None
+    assert rs.get_queued("s4_extended_hours_entries") is not None
+    assert [r["reason"] for r in rs.resolved_queue()] == ["collection_not_built"] * 3
+    monkeypatch.setattr(rs, "read_activation", lambda *a, **k: pytest.fail("no definition: no read"))
+    assert rs.activated_studies() == ()
+
+
+def test_a_valid_record_activates_with_its_start_date(monkeypatch):
+    queue_with(monkeypatch, exit_definition)
+    write_frozen(S3)
+    out = rq.activate_due(now=NOW, notifier=_Push())
+    assert out["activated"] == ["s4_extended_hours_entries"]
+    st = rs.get_study("s4_extended_hours_entries")
+    assert st is not None and st.status == rs.STATUS_ACTIVE and st.start_date == date(2027, 5, 8)
+    assert [s.study_id for s in rs.active_studies()] == ["s2_atr_stop", "s3_entry_rules",
+                                                          "s4_extended_hours_entries"]
+    assert "s4_extended_hours_entries" in [s.study_id for s in rs.registered_studies()]
+    assert rs.study_starts_at(st) == datetime(2027, 5, 8, 4, 0, tzinfo=timezone.utc)  # 00:00 ET (EDT)
+
+
+@pytest.mark.parametrize("content, state", [
+    ("{broken", rs.QSTATE_UNREADABLE),
+    (json.dumps({"study_id": "someone_else"}), rs.QSTATE_UNREADABLE),
+    (json.dumps({"study_id": "s4_extended_hours_entries", "start_date": "2027-05-08",
+                 "definition_identity": {"kind": "exit"}}), rs.QSTATE_STALE),
+])
+def test_an_unusable_record_collects_nothing_and_holds_a_slot(monkeypatch, content, state):
+    queue_with(monkeypatch, exit_definition)
+    path = rs.activation_path("s4_extended_hours_entries")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+    write_frozen(S2)
+    write_frozen(S3)
+    r = rs.resolved_queue()[0]
+    assert r["state"] == state and r["study"] is None
+    assert rs.get_study("s4_extended_hours_entries") is None
+    holders = rq.slot_holders()
+    assert [h["study_id"] for h in holders] == ["s4_extended_hours_entries"]
+    out = rq.activate_due(now=NOW, notifier=_Push())
+    assert out["ok"] is False and out["activated"] == []
+    assert path.read_text() == content  # never written over
+    # Two slots, one held by the bad record: S6 is not built, so nothing else moves.
+    assert _rows(out)["s6_sizing"]["state"] == rs.QSTATE_QUEUED
+
+
+def test_a_record_for_a_study_without_a_definition_is_an_orphan():
+    path = rs.activation_path("s6_sizing")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"study_id": "s6_sizing", "start_date": "2027-05-08"}))
+    states = {r["queued"].study_id: r["state"] for r in rs.resolved_queue()}
+    assert states["s6_sizing"] == rs.QSTATE_ORPHAN
+    assert "s6_sizing" in [h["study_id"] for h in rq.slot_holders()]
+    assert rs.get_study("s6_sizing") is None
+
+
+def test_a_changed_definition_makes_the_record_stale(monkeypatch):
+    queue_with(monkeypatch, exit_definition)
+    write_frozen(S3)
+    rq.activate_due(now=NOW, notifier=_Push())
+    queue_with(monkeypatch, lambda sid: replace(exit_definition(sid), planned_entries=80))
+    r = rs.resolved_queue()[0]
+    assert r["state"] == rs.QSTATE_STALE and rs.get_study("s4_extended_hours_entries") is None
+
+
+# ---------------------------------------------------------------------------
+# Slots and settling
+# ---------------------------------------------------------------------------
+
+def test_two_collecting_studies_fill_both_slots():
+    out = rq.activate_due(now=NOW, notifier=_Push())
+    assert [h["study_id"] for h in out["holders"]] == ["s2_atr_stop", "s3_entry_rules"]
+    assert out["activated"] == [] and out["ok"] is True
+    rows = _rows(out)
+    assert rows["s4_extended_hours_entries"]["reason"] == "collection_not_built; waiting_for_slot"
+    assert rows["s6_sizing"]["reason"] == "queued_behind:s4_extended_hours_entries; collection_not_built"
+    assert rows["s5_exit_rules"]["reason"].startswith("queued_behind:s4_extended_hours_entries")
+
+
+def test_a_frozen_read_frees_the_slot_but_an_unbuilt_head_holds_the_queue(monkeypatch):
+    write_frozen(S3)
+    assert [h["study_id"] for h in rq.slot_holders()] == ["s2_atr_stop"]
+    assert rq.read_is_frozen(S3) and not rq.read_is_frozen(S2)
+    # Strict order: S6 is built, S4 is not -> nothing activates, the slot stays empty.
+    queue_with(monkeypatch, None, exit_definition)
+    push = _Push()
+    out = rq.activate_due(now=NOW, notifier=push)
+    assert out["activated"] == [] and push.sent == []
+    rows = _rows(out)
+    assert rows["s4_extended_hours_entries"]["reason"] == "collection_not_built"
+    assert rows["s6_sizing"]["reason"] == "queued_behind:s4_extended_hours_entries"
+    assert not rs.activation_path("s6_sizing").exists()
+    assert len(out["holders"]) == 1
+
+
+@pytest.mark.parametrize("damage", ["unparseable", "stale", "pending", "other_study"])
+def test_an_unusable_frozen_read_never_frees_a_slot(monkeypatch, damage):
+    queue_with(monkeypatch, exit_definition)
+    path = write_frozen(S3)
+    if damage == "unparseable":
+        path.write_text("{oops")
+    elif damage == "stale":
+        write_frozen(S3, start_date="2026-11-02")
+    elif damage == "pending":
+        write_frozen(S3, read_pending="agreement unavailable")
+    else:
+        write_frozen(S3, study_id="s2_atr_stop")
+    assert not rq.read_is_frozen(S3)
+    out = rq.activate_due(now=NOW, notifier=_Push())
+    assert out["activated"] == [] and len(out["holders"]) == 2
+
+
+def test_two_free_slots_activate_two_in_order(monkeypatch):
+    queue_with(monkeypatch, exit_definition, exit_definition)
+    write_frozen(S2)
+    write_frozen(S3)
+    push = _Push()
+    out = rq.activate_due(now=NOW, notifier=push)
+    assert out["activated"] == ["s4_extended_hours_entries", "s6_sizing"]
+    assert [p[0] for p in push.sent] == ["Rule study s4_extended_hours_entries activated",
+                                         "Rule study s6_sizing activated"]
+    rows = _rows(out)
+    assert rows["s5_exit_rules"]["reason"] == "collection_not_built; waiting_for_slot"
+    assert len(rq.slot_holders()) == 2
+    # A second pass changes nothing.
+    again = rq.activate_due(now=NOW, notifier=push)
+    assert again["activated"] == [] and len(push.sent) == 2
+
+
+def test_waits_for_holds_a_study_until_its_dependency_settles(monkeypatch):
+    queue_with(monkeypatch, exit_definition, waits={"s4_extended_hours_entries": ("s2_atr_stop",)})
+    write_frozen(S3)
+    out = rq.activate_due(now=NOW, notifier=_Push(), store=_Store())
+    assert out["activated"] == []
+    assert "waiting_for:s2_atr_stop (its read is not frozen" in _rows(out)["s4_extended_hours_entries"]["reason"]
+    write_frozen(S2, recommended_arm="B")
+    out = rq.activate_due(now=NOW, notifier=_Push(), store=_Store())
+    assert out["activated"] == []
+    assert "its promotion is still pending" in _rows(out)["s4_extended_hours_entries"]["reason"]
+    out = rq.activate_due(now=NOW, notifier=_Push(), store=_Store({"s2_atr_stop": {"status": "applied"}}))
+    assert out["activated"] == ["s4_extended_hours_entries"]
+
+
+def test_settled_with_nothing_to_adopt_and_an_unreadable_promotion_store():
+    write_frozen(S2)
+    assert rq.is_settled("s2_atr_stop", store=_Store()) == (True, "read frozen, nothing to adopt")
+    write_frozen(S2, recommended_arm="C")
+
+    class _Broken:
+        def terminal_row(self, sid):
+            raise RuntimeError("locked")
+
+    ok, why = rq.is_settled("s2_atr_stop", store=_Broken())
+    assert ok is False and "unreadable" in why
+    assert rq.is_settled("no_such_study")[0] is False
+
+
+# ---------------------------------------------------------------------------
+# The activation record
+# ---------------------------------------------------------------------------
+
+def test_the_record_holds_what_the_audit_needs(monkeypatch):
+    from settings import settings
+
+    queue_with(monkeypatch, exit_definition)
+    frozen = write_frozen(S3)
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_ATR_STOP_MULTIPLE", 2.5)
+    rq.activate_due(now=NOW, notifier=_Push())
+    rec = json.loads(rs.activation_path("s4_extended_hours_entries").read_text())
+    assert rec["activated_at"] == NOW.isoformat() and rec["activated_by"] == "scripts/rule_study_queue.py"
+    assert rec["start_date"] == "2027-05-08"  # Friday 18:15 ET -> the next ET day
+    assert rec["position"] == 1 and rec["registered_on"] == "2026-11-27"
+    import hashlib
+
+    assert rec["frozen_reads"] == [{"study_id": "s3_entry_rules", "read_path": str(frozen),
+                                    "sha256": hashlib.sha256(frozen.read_bytes()).hexdigest(),
+                                    "today_et": "2027-05-07"}]
+    assert [h["study_id"] for h in rec["slots"]["held_before"]] == ["s2_atr_stop"]
+    assert [h["study_id"] for h in rec["slots"]["held_after"]] == ["s2_atr_stop", "s4_extended_hours_entries"]
+    assert rec["controls_in_force"] == {"PAPER_PIPELINE_ATR_STOP_MULTIPLE": 2.5}
+    assert rec["definition_identity"] == rs.definition_identity(exit_definition("s4_extended_hours_entries"))
+    assert rec["doc_sha256"] and len(rec["doc_sha256"]) == 64
+    note = rs.activation_path("s4_extended_hours_entries").with_name(
+        "s4_extended_hours_entries_activation_note.md").read_text()
+    assert "Collection starts 2027-05-08" in note and "Nothing above is edited" in note
+
+
+def test_the_start_date_is_the_next_et_day_across_midnight_utc(monkeypatch):
+    queue_with(monkeypatch, exit_definition)
+    write_frozen(S3)
+    # 2027-05-08 02:30 UTC is still Friday 22:30 ET.
+    rq.activate_due(now=datetime(2027, 5, 8, 2, 30, tzinfo=timezone.utc), notifier=_Push())
+    assert rs.get_study("s4_extended_hours_entries").start_date == date(2027, 5, 8)
+
+
+def test_record_settings_from_a_definition_are_recorded(monkeypatch):
+    from settings import settings
+
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_PROBE_WEIGHT", 0.01)
+    queue_with(monkeypatch, lambda sid: replace(exit_definition(sid),
+                                                extra={"record_settings": ("PAPER_PIPELINE_PROBE_WEIGHT",)}))
+    write_frozen(S3)
+    rq.activate_due(now=NOW, notifier=_Push())
+    rec = json.loads(rs.activation_path("s4_extended_hours_entries").read_text())
+    assert rec["controls_in_force"]["PAPER_PIPELINE_PROBE_WEIGHT"] == 0.01
+
+
+def test_a_lost_race_never_writes_a_second_record(monkeypatch):
+    queue_with(monkeypatch, exit_definition)
+    write_frozen(S3)
+    real = rq._publish_once
+    state = {"raced": False}
+
+    def racing(path, text):
+        if path.name.endswith("_activation.json") and not state["raced"]:
+            state["raced"] = True
+            rec = json.loads(text)
+            rec["activated_by"] = "the other run"
+            real(path, json.dumps(rec))  # another run wins
+            return False
+        return real(path, text)
+
+    monkeypatch.setattr(rq, "_publish_once", racing)
+    push = _Push()
+    out = rq.activate_due(now=NOW, notifier=push)
+    assert out["activated"] == [] and push.sent == []
+    rec = json.loads(rs.activation_path("s4_extended_hours_entries").read_text())
+    assert rec["activated_by"] == "the other run"
+    assert rs.get_study("s4_extended_hours_entries") is not None  # the winner's record is used
+
+
+def test_a_failed_write_is_reported_and_nothing_activates(monkeypatch):
+    queue_with(monkeypatch, exit_definition)
+    write_frozen(S3)
+
+    def boom(path, text):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(rq, "_publish_once", boom)
+    out = rq.activate_due(now=NOW, notifier=_Push())
+    assert out["ok"] is False and "disk full" in out["errors"][0] and out["activated"] == []
+
+
+def test_over_the_cap_activates_nothing_and_alerts(monkeypatch):
+    queue_with(monkeypatch, exit_definition, exit_definition)
+    write_frozen(S3)
+    rq.activate_due(now=NOW, notifier=_Push())  # S4 takes S3's slot
+    # A code change makes S3 collect again (its frozen read goes stale).
+    write_frozen(S3, start_date="2027-01-04")
+    push = _Push()
+    out = rq.activate_due(now=NOW, notifier=push)
+    assert out["over_cap"] is True and out["ok"] is False and out["activated"] == []
+    assert push.sent and push.sent[0][2] == "high"
+    assert rs.get_study("s4_extended_hours_entries") is not None  # never deactivated
+
+
+@pytest.mark.parametrize("dry_run, enabled", [(True, True), (False, False)])
+def test_dry_run_and_the_setting_off_write_nothing(monkeypatch, dry_run, enabled):
+    from settings import settings
+
+    monkeypatch.setattr(settings, "RULE_STUDY_QUEUE_AUTO_ACTIVATE_ENABLED", enabled)
+    queue_with(monkeypatch, exit_definition)
+    write_frozen(S3)
+    push = _Push()
+    out = rq.activate_due(now=NOW, dry_run=dry_run, notifier=push)
+    assert out["activated"] == [] and push.sent == []
+    assert _rows(out)["s4_extended_hours_entries"]["state"] == rq.ROW_WOULD_ACTIVATE
+    assert not rs.activation_path("s4_extended_hours_entries").exists()
+
+
+def test_the_setting_ships_on():
+    from settings import Settings
+
+    assert Settings.model_fields["RULE_STUDY_QUEUE_AUTO_ACTIVATE_ENABLED"].default is True
+    from shared.env_io import ALLOWED_KEYS
+    from settings_keysets import DANGEROUS_KEYS
+
+    assert "RULE_STUDY_QUEUE_AUTO_ACTIVATE_ENABLED" in ALLOWED_KEYS
+    assert "RULE_STUDY_QUEUE_AUTO_ACTIVATE_ENABLED" not in DANGEROUS_KEYS  # paper shadow only
+
+
+def test_the_step_writes_no_setting(monkeypatch, tmp_path):
+    import runtime_flags_writer
+    import shared.env_io as env_io
+    from settings import settings
+
+    calls = []
+    for mod, names in ((runtime_flags_writer, ("write_override", "delete_override")),
+                       (env_io, ("write_setting", "write_many", "write_many_atomic"))):
+        for name in names:
+            if hasattr(mod, name):
+                monkeypatch.setattr(mod, name, lambda *a, _n=name, **k: calls.append(_n))
+    queue_with(monkeypatch, exit_definition)
+    write_frozen(S3)
+    before = settings.model_dump()
+    out = rq.activate_due(now=NOW, notifier=_Push())
+    assert out["activated"] == ["s4_extended_hours_entries"]
+    assert calls == [] and settings.model_dump() == before
+    files = sorted(p.name for p in (tmp_path / "rule_studies").iterdir())
+    assert files == [".queue.lock", "s3_entry_rules_read.json", "s4_extended_hours_entries_activation.json",
+                     "s4_extended_hours_entries_activation_note.md"]
+    tree = ast.parse((REPO / "execution/rule_study_queue.py").read_text())
+    mods = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module}
+    mods |= {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+    assert not mods & {"runtime_flags_writer", "shared.env_io", "execution.rule_study_promotion",
+                       "execution.order_manager"}
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def test_cli_status_writes_nothing_and_exit_codes(monkeypatch, capsys, tmp_path):
+    cli = importlib.import_module("scripts.rule_study_queue")
+    assert cli.main(["--status"]) == 0
+    text = capsys.readouterr().out
+    assert "2 of 2 held" in text and "collection_not_built" in text
+    assert not (tmp_path / "rule_studies").exists()
+    path = rs.activation_path("s6_sizing")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{bad")
+    assert cli.main(["--status", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["ok"] is False

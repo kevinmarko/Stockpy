@@ -1039,3 +1039,15 @@ Dated and append-only.
     not be.
   The arms, metrics, planned n, read points and the sleeve read itself are
   unchanged.
+- 2026-11-27, later: **after the shadow read freezes** (operator answer 4, study automation D1
+  PR 2, `.claude/study_automation_d1_implementation_plan.md`). Once
+  `OUTPUT_DIR/rule_studies/s3_entry_rules_read.json` is frozen and usable, the study settles:
+  - the shadow ledger opens no new S3 legs; open legs still exit (`execution/rule_shadow.py`,
+    `summary["settling"]`);
+  - its rule-arm paper sleeves (`rulearm/s3_entry_rules/<arm>`) open no new entries and only manage
+    their open positions to exit (`execution/rule_arm_sleeves.py`, entry reason `read_frozen`);
+  - its slot under `MAX_ACTIVE_STUDIES` frees for the next queued study (S4).
+  Entries after the freeze were in no read: the shadow read's sessions are fixed at the freeze, and the
+  sleeve read is pinned to the same window. The sleeve read and the promotion still finish afterwards
+  as written above. An unreadable, stale or pending frozen file does not count as frozen. The arms,
+  metrics, planned n, read points and the decision rule are unchanged.

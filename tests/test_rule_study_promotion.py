@@ -1040,6 +1040,12 @@ class TestKillFlagAndDryRun:
         assert {r.study_id for r in out} == {S2, S3}
         assert all(r.status == "skipped" and r.reason == "no_frozen_read" for r in out)
 
+    def test_run_all_skips_a_study_of_an_unsupported_kind(self, monkeypatch):
+        odd = dataclasses.replace(get_study(S2), study_id="s9_odd", kind="deferred_entry")
+        monkeypatch.setattr(rsp, "active_studies", lambda: (get_study(S2), odd))
+        out = rsp.run_all(dry_run=True)
+        assert [r.study_id for r in out] == [S2]
+
     def test_dry_run_reports_wait_and_defer(self):
         freeze(S3, "D")
         assert run(S3, dry_run=True).status == "waiting_sleeve_read"

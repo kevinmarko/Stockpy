@@ -24,17 +24,34 @@ A study
 control setting no longer equals arm A's value, because pairs opened under a
 different live rule would not be comparable.
 
+**The queue** (study automation D1 PR 2,
+``.claude/study_automation_d1_implementation_plan.md`` Part 2). Studies
+registered after the cap was full wait in :data:`STUDY_QUEUE`, in
+registration order. A queued study becomes active when
+``execution/rule_study_queue.py::activate_due`` (the daily rule-evidence timer)
+writes its write-once activation record
+``OUTPUT_DIR/rule_studies/<study>_activation.json``; its ``start_date`` comes
+from that record. :func:`active_studies`, :func:`registered_studies` and
+:func:`get_study` read the records at call time, so every runner picks an
+activation up on its next cycle. A queued study whose collection code is not
+built (``definition`` None, or a kind outside :data:`SUPPORTED_KINDS`) is never
+activated. The import-time check still counts only ``RULE_STUDIES``' active
+studies; the runtime slot count (a study holds a slot until its shadow read
+freezes) is ``rule_study_queue.slot_holders``.
+
 Stdlib + ``settings`` only, so it is cheap to import.
 """
 from __future__ import annotations
 
 import dataclasses
+import json
 import logging
 import math
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timezone
+from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from execution.rule_arm_ids import rule_arm_id
 from execution.rule_arm_voids import S3_REBASE_CUTOFF_UTC
@@ -49,6 +66,28 @@ KIND_ENTRY = "entry"
 
 STATUS_ACTIVE = "active"
 STATUS_CLOSED = "closed"
+#: A study in :data:`STUDY_QUEUE`: registered, not collecting until activated.
+STATUS_QUEUED = "queued"
+
+#: Kinds whose collection (rule_shadow), report (rule_study_read) and
+#: promotion code exist. Every runner skips any other kind, and the queue never
+#: activates one (it would otherwise run as an exit study). D2 adds a kind here
+#: in the same PR as its code.
+SUPPORTED_KINDS = frozenset({KIND_EXIT, KIND_ENTRY})
+
+#: Queue entry states (:func:`resolved_queue`).
+QSTATE_QUEUED = "queued"
+QSTATE_ACTIVE = "active"
+#: An activation record that cannot be read, no longer matches the registered
+#: definition, or names a study with no definition: the study collects
+#: nothing, but it still holds its slot (fail closed: the cap is never
+#: exceeded because a file was unreadable). The queue never writes over it.
+QSTATE_UNREADABLE = "activation_unreadable"
+QSTATE_STALE = "activation_stale"
+QSTATE_ORPHAN = "activation_orphan"
+SLOT_HOLDING_BAD_STATES = frozenset({QSTATE_UNREADABLE, QSTATE_STALE, QSTATE_ORPHAN})
+
+ACTIVATION_SUFFIX = "_activation.json"
 
 PAUSE_CONTROL_UNAVAILABLE = "control_setting_unavailable"
 PAUSE_CONTROL_MISMATCH = "control_setting_changed"
@@ -132,7 +171,9 @@ class RuleStudy:
     study_id: str
     title: str
     doc_path: str
-    start_date: date
+    #: None only for a queued definition (``status="queued"``): its start
+    #: date comes from its activation record (:func:`resolved_queue`).
+    start_date: Optional[date]
     arms: Mapping[str, float]
     control_arm: str = "A"
     control_setting: str = "PAPER_PIPELINE_ATR_STOP_MULTIPLE"
@@ -288,6 +329,57 @@ RULE_STUDIES: Tuple[RuleStudy, ...] = (
 )
 
 
+@dataclass(frozen=True)
+class QueuedStudy:
+    """A registered study waiting for a slot under ``MAX_ACTIVE_STUDIES``.
+
+    ``definition`` is its :class:`RuleStudy` (``status="queued"``,
+    ``start_date=None``), supplied by the PR that builds its collection code;
+    None until then, and a study without one is never activated
+    (``collection_not_built``). ``waits_for``: studies that must have SETTLED
+    (shadow read frozen, and their promotion terminal or nothing to adopt)
+    before this one may activate, even with a free slot."""
+
+    study_id: str
+    title: str
+    doc_path: str
+    position: int
+    registered_on: date
+    waits_for: Tuple[str, ...] = ()
+    definition: Optional[RuleStudy] = None
+
+
+#: The queue, in registration order (docs/experiments/README.md; each study
+#: file's "Queue" section). Ids are the stems of the frozen-read paths each file
+#: registers (``OUTPUT_DIR/rule_studies/<id>_read.json``). Strict order: a head
+#: that cannot activate holds the queue (operator answer 1, 2026-11-27).
+STUDY_QUEUE: Tuple[QueuedStudy, ...] = (
+    QueuedStudy(
+        study_id="s4_extended_hours_entries",
+        title="S4: defer extended-hours BUYs to the next regular open",
+        doc_path="docs/experiments/s4_extended_hours_entries.md",
+        position=1,
+        registered_on=date(2026, 11, 27),
+    ),
+    QueuedStudy(
+        study_id="s6_sizing",
+        title="S6: Kelly lower-bound weight against the flat probe weight",
+        doc_path="docs/experiments/s6_sizing.md",
+        position=2,
+        registered_on=date(2026, 11, 27),
+    ),
+    QueuedStudy(
+        study_id="s5_exit_rules",
+        title="S5: trailing stop and time stop against the 2.5x ATR stop",
+        doc_path="docs/experiments/s5_exit_rules.md",
+        position=3,
+        registered_on=date(2026, 11, 27),
+        # Its control, the 2.5x ATR stop, is what S2 may change (s5_exit_rules.md, Queue).
+        waits_for=("s2_atr_stop",),
+    ),
+)
+
+
 #: RuleStudy fields only an entry study may set (None on exit studies).
 ENTRY_ONLY_FIELDS: Tuple[str, ...] = (
     "planned_days", "min_divergent_weeks", "min_agreement_entries",
@@ -355,47 +447,100 @@ def is_on_or_after_start(study: Any, ts: Any) -> Optional[bool]:
     return t >= study_starts_at(study)
 
 
-def validate_registry(studies: Tuple[RuleStudy, ...] = RULE_STUDIES) -> None:
-    """Raise ``ValueError`` on a malformed registry (developer error)."""
+def validate_registry(studies: Tuple[RuleStudy, ...] = RULE_STUDIES,
+                      queue: Optional[Tuple["QueuedStudy", ...]] = None) -> None:
+    """Raise ``ValueError`` on a malformed registry (developer error).
+
+    ``studies`` (``RULE_STUDIES``): every study is ``active`` or ``closed``
+    with a start date, and at most ``MAX_ACTIVE_STUDIES`` are active.
+    ``queue`` (default: :data:`STUDY_QUEUE` when ``studies`` is ``RULE_STUDIES``,
+    else none; ``()`` skips it): ids unique across
+    both, positions 1..n, known ``waits_for`` ids, and each definition queued
+    (``status="queued"``, ``start_date=None``, no re-base) and well-formed.
+    Queued entries never count toward the cap."""
     seen = set()
     n_active = 0
     for st in studies:
         if st.study_id in seen:
             raise ValueError(f"duplicate rule study id {st.study_id!r}")
         seen.add(st.study_id)
-        if st.control_arm not in st.arms:
-            raise ValueError(f"{st.study_id}: control arm {st.control_arm!r} not in arms")
-        if len(st.arms) < 2:
-            raise ValueError(f"{st.study_id}: needs a control and at least one treatment arm")
-        for arm, mult in st.arms.items():
-            rule_arm_id(st.study_id, arm)  # validates the id grammar
-            m = float(mult)
-            if not (math.isfinite(m) and m > 0):
-                raise ValueError(f"{st.study_id}/{arm}: multiple must be finite and > 0")
-        if st.planned_entries <= 0 or st.min_divergent <= 0 or st.hard_stop_weeks <= 0:
-            raise ValueError(f"{st.study_id}: planned_entries/min_divergent/hard_stop_weeks must be > 0")
-        if not (0.0 < st.min_shadow_agreement <= 1.0):
-            raise ValueError(f"{st.study_id}: min_shadow_agreement must be in (0, 1]")
-        if st.kind not in (KIND_EXIT, KIND_ENTRY):
-            raise ValueError(f"{st.study_id}: unknown kind {st.kind!r}")
-        if st.rebased_at is not None and study_rebased_at(st) is None:
-            raise ValueError(f"{st.study_id}: rebased_at must be timezone-aware and inside "
-                             f"the start_date ET session")
-        if st.kind == KIND_ENTRY:
-            _validate_entry_study(st)
-        else:
-            if st.entry_profiles:
-                raise ValueError(f"{st.study_id}: entry_profiles only apply to kind='entry'")
-            if st.baseline_settings:
-                raise ValueError(f"{st.study_id}: baseline_settings only apply to kind='entry'")
-            for name in ENTRY_ONLY_FIELDS:
-                if getattr(st, name) is not None:
-                    raise ValueError(f"{st.study_id}: {name} only applies to kind='entry'")
+        if st.status not in (STATUS_ACTIVE, STATUS_CLOSED):
+            raise ValueError(f"{st.study_id}: RULE_STUDIES holds active or closed studies "
+                             f"(status {st.status!r}); a queued study belongs in STUDY_QUEUE")
+        if not isinstance(st.start_date, date):
+            raise ValueError(f"{st.study_id}: an active or closed study needs a start_date")
+        _validate_study(st)
         if st.status == STATUS_ACTIVE:
             n_active += 1
 
     if n_active > MAX_ACTIVE_STUDIES:
         raise ValueError(f"{n_active} active rule studies > MAX_ACTIVE_STUDIES={MAX_ACTIVE_STUDIES}")
+    if queue is None:
+        # The queue is checked against the real registry only: a caller
+        # validating its own tuple of studies is not judged on S5's waits_for.
+        queue = STUDY_QUEUE if studies is RULE_STUDIES else ()
+    _validate_queue(queue, seen)
+
+
+def _validate_queue(queue: Tuple["QueuedStudy", ...], taken: set) -> None:
+    ids = set(taken)
+    positions = []
+    for q in queue:
+        if q.study_id in ids:
+            raise ValueError(f"duplicate rule study id {q.study_id!r} (queue)")
+        ids.add(q.study_id)
+        positions.append(q.position)
+    if sorted(positions) != list(range(1, len(queue) + 1)):
+        raise ValueError(f"queue positions must be 1..{len(queue)} with no repeats: {positions}")
+    for q in queue:
+        for w in q.waits_for:
+            if w not in ids or w == q.study_id:
+                raise ValueError(f"{q.study_id}: waits_for names an unknown study {w!r}")
+        d = q.definition
+        if d is None:
+            continue
+        if d.study_id != q.study_id:
+            raise ValueError(f"{q.study_id}: definition has study_id {d.study_id!r}")
+        if d.status != STATUS_QUEUED:
+            raise ValueError(f"{q.study_id}: a queued definition has status 'queued' (got {d.status!r})")
+        if d.start_date is not None:
+            raise ValueError(f"{q.study_id}: a queued definition has no start_date (it comes from activation)")
+        if d.rebased_at is not None:
+            raise ValueError(f"{q.study_id}: a queued definition cannot be re-based")
+        if d.kind in SUPPORTED_KINDS:  # an unbuilt kind stays queued, unvalidated
+            _validate_study(dataclasses.replace(d, start_date=date(2000, 1, 3), status=STATUS_ACTIVE))
+
+
+def _validate_study(st: RuleStudy) -> None:
+    """One study's own checks (arms, n, kind, re-base, kind-specific fields)."""
+    if st.control_arm not in st.arms:
+        raise ValueError(f"{st.study_id}: control arm {st.control_arm!r} not in arms")
+    if len(st.arms) < 2:
+        raise ValueError(f"{st.study_id}: needs a control and at least one treatment arm")
+    for arm, mult in st.arms.items():
+        rule_arm_id(st.study_id, arm)  # validates the id grammar
+        m = float(mult)
+        if not (math.isfinite(m) and m > 0):
+            raise ValueError(f"{st.study_id}/{arm}: multiple must be finite and > 0")
+    if st.planned_entries <= 0 or st.min_divergent <= 0 or st.hard_stop_weeks <= 0:
+        raise ValueError(f"{st.study_id}: planned_entries/min_divergent/hard_stop_weeks must be > 0")
+    if not (0.0 < st.min_shadow_agreement <= 1.0):
+        raise ValueError(f"{st.study_id}: min_shadow_agreement must be in (0, 1]")
+    if st.kind not in SUPPORTED_KINDS:
+        raise ValueError(f"{st.study_id}: unknown kind {st.kind!r}")
+    if st.rebased_at is not None and study_rebased_at(st) is None:
+        raise ValueError(f"{st.study_id}: rebased_at must be timezone-aware and inside "
+                         f"the start_date ET session")
+    if st.kind == KIND_ENTRY:
+        _validate_entry_study(st)
+    else:
+        if st.entry_profiles:
+            raise ValueError(f"{st.study_id}: entry_profiles only apply to kind='entry'")
+        if st.baseline_settings:
+            raise ValueError(f"{st.study_id}: baseline_settings only apply to kind='entry'")
+        for name in ENTRY_ONLY_FIELDS:
+            if getattr(st, name) is not None:
+                raise ValueError(f"{st.study_id}: {name} only applies to kind='entry'")
 
 
 def _validate_entry_study(st: RuleStudy) -> None:
@@ -460,9 +605,148 @@ def earnings_observation_days(studies: Optional[Tuple[RuleStudy, ...]] = None) -
 
 
 def active_studies(studies: Optional[Tuple[RuleStudy, ...]] = None) -> Tuple[RuleStudy, ...]:
-    """Registered studies with status ``active`` (paused ones included)."""
-    src = RULE_STUDIES if studies is None else studies
-    return tuple(s for s in src if s.status == STATUS_ACTIVE)
+    """Studies with status ``active`` (paused and read-frozen ones included).
+
+    With ``studies`` None: ``RULE_STUDIES``' active studies, then every queued
+    study that has a valid activation record (resolved with its activation
+    start date), in queue order. A study whose read is frozen stays here: the
+    report still prints it and the promotion still acts on it; it only stops
+    holding a slot and opening new legs (``rule_study_queue``)."""
+    if studies is not None:
+        return tuple(s for s in studies if s.status == STATUS_ACTIVE)
+    return tuple(s for s in RULE_STUDIES if s.status == STATUS_ACTIVE) + activated_studies()
+
+
+def registered_studies() -> Tuple[RuleStudy, ...]:
+    """Every study with data: ``RULE_STUDIES`` plus the activated queued
+    studies (resolved). For loops that need start dates (cards, reports)."""
+    return tuple(RULE_STUDIES) + activated_studies()
+
+
+def is_supported_kind(study: Any) -> bool:
+    """Whether the study's kind has collection, report and promotion code."""
+    return getattr(study, "kind", None) in SUPPORTED_KINDS
+
+
+def collection_ready(q: QueuedStudy) -> bool:
+    """A queued study can be activated only once its collection code exists."""
+    return q.definition is not None and is_supported_kind(q.definition)
+
+
+# ---------------------------------------------------------------------------
+# Activation records (written by execution/rule_study_queue.py, write-once)
+# ---------------------------------------------------------------------------
+
+def activation_path(study_id: str, output_dir: Any = None) -> Path:
+    """``OUTPUT_DIR/rule_studies/<study>_activation.json`` (next to its read)."""
+    if output_dir is None:
+        from settings import settings  # noqa: PLC0415
+
+        output_dir = settings.OUTPUT_DIR
+    return Path(output_dir) / "rule_studies" / f"{study_id}{ACTIVATION_SUFFIX}"
+
+
+def definition_identity(study: Any) -> Dict[str, Any]:
+    """The registered parameters an activation is valid for (JSON-able). A
+    record whose stored identity differs is stale: the study does not collect
+    and the operator decides (``docs/RUNBOOK.md``). Title and doc path are
+    left out (a dated note may be appended to the doc at any time)."""
+    return json.loads(json.dumps({
+        "kind": study.kind,
+        "arms": {str(a): float(v) for a, v in dict(study.arms).items()},
+        "control_arm": study.control_arm,
+        "control_setting": study.control_setting,
+        "planned_entries": study.planned_entries,
+        "min_divergent": study.min_divergent,
+        "hard_stop_weeks": study.hard_stop_weeks,
+        "min_shadow_agreement": study.min_shadow_agreement,
+        "min_comparable_closes": study.min_comparable_closes,
+        "one_sided_alpha": study.one_sided_alpha,
+        "bootstrap_seed": study.bootstrap_seed,
+        "bootstrap_draws": study.bootstrap_draws,
+        "entry_profiles": {str(a): dataclasses.asdict(p) for a, p in dict(study.entry_profiles).items()},
+        "baseline_settings": dict(study.baseline_settings),
+        "planned_days": study.planned_days,
+        "min_divergent_weeks": study.min_divergent_weeks,
+        "min_agreement_entries": study.min_agreement_entries,
+        "max_row_lost_share": study.max_row_lost_share,
+        "benchmark_symbol": study.benchmark_symbol,
+    }, default=str))
+
+
+def read_activation(study_id: str, output_dir: Any = None) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """``(record, problem)``: ``(None, None)`` when there is no record,
+    ``(None, why)`` when one exists but cannot be used as a record."""
+    path = activation_path(study_id, output_dir)
+    if not path.exists():
+        return None, None
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        return None, f"{path}: unreadable ({type(exc).__name__}: {exc})"
+    if not isinstance(rec, dict) or rec.get("study_id") != study_id:
+        return None, f"{path}: not an activation record of {study_id}"
+    return rec, None
+
+
+def resolve_queued(q: QueuedStudy, output_dir: Any = None) -> Dict[str, Any]:
+    """One queue entry's state: ``{"queued", "state", "reason", "study",
+    "activation"}``. ``study`` is the resolved, active :class:`RuleStudy` only
+    in state ``active``. Never raises (an error is ``activation_unreadable``)."""
+    out: Dict[str, Any] = {"queued": q, "state": QSTATE_QUEUED, "reason": None, "study": None, "activation": None}
+    try:
+        rec, problem = read_activation(q.study_id, output_dir)
+        if rec is None and problem is None:
+            if not collection_ready(q):
+                out["reason"] = "collection_not_built"
+            return out
+        if problem is not None:
+            out.update(state=QSTATE_UNREADABLE, reason=problem)
+            return out
+        out["activation"] = rec
+        if q.definition is None:
+            out.update(state=QSTATE_ORPHAN, reason="an activation record exists but the study has no definition")
+            return out
+        if not is_supported_kind(q.definition):
+            out.update(state=QSTATE_STALE, reason=f"kind {q.definition.kind!r} has no collection code")
+            return out
+        if rec.get("definition_identity") != definition_identity(q.definition):
+            out.update(state=QSTATE_STALE,
+                       reason="the registered definition changed after activation (definition_identity differs)")
+            return out
+        try:
+            start = date.fromisoformat(str(rec.get("start_date")))
+        except (TypeError, ValueError):
+            out.update(state=QSTATE_UNREADABLE, reason=f"start_date unreadable: {rec.get('start_date')!r}")
+            return out
+        out.update(state=QSTATE_ACTIVE,
+                   study=dataclasses.replace(q.definition, status=STATUS_ACTIVE, start_date=start))
+        return out
+    except Exception as exc:  # noqa: BLE001 -- fail closed: holds its slot, collects nothing
+        out.update(state=QSTATE_UNREADABLE, reason=f"{type(exc).__name__}: {exc}")
+        return out
+
+
+def resolved_queue(output_dir: Any = None) -> List[Dict[str, Any]]:
+    """:func:`resolve_queued` for every :data:`STUDY_QUEUE` entry, in order."""
+    return [resolve_queued(q, output_dir) for q in sorted(STUDY_QUEUE, key=lambda x: x.position)]
+
+
+def activated_studies(output_dir: Any = None) -> Tuple[RuleStudy, ...]:
+    """The queued studies with a valid activation record, resolved, in queue
+    order. Only entries with a definition are read (no file I/O otherwise).
+    Never raises."""
+    out: List[RuleStudy] = []
+    try:
+        for q in sorted(STUDY_QUEUE, key=lambda x: x.position):
+            if q.definition is None:
+                continue
+            r = resolve_queued(q, output_dir)
+            if r["state"] == QSTATE_ACTIVE:
+                out.append(r["study"])
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("rule studies: activated queue studies unreadable (%s); none used", exc)
+    return tuple(out)
 
 
 def sizing_only_arms(study: Any) -> frozenset:
@@ -487,9 +771,22 @@ def sizing_only_arms(study: Any) -> frozenset:
 
 
 def get_study(study_id: str) -> Optional[RuleStudy]:
+    """The study by id: a ``RULE_STUDIES`` entry, or an activated queued study
+    (resolved with its activation start date); None for an unknown id or a
+    queued study that is not active."""
     for s in RULE_STUDIES:
         if s.study_id == study_id:
             return s
+    for s in activated_studies():
+        if s.study_id == study_id:
+            return s
+    return None
+
+
+def get_queued(study_id: str) -> Optional[QueuedStudy]:
+    for q in STUDY_QUEUE:
+        if q.study_id == study_id:
+            return q
     return None
 
 

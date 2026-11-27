@@ -142,6 +142,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "RULE_ARM_SLEEVE_WEIGHT_SCALE",  # float — common factor on rule-arm sleeve weights (2026-11-24)
     "RULE_ARM_MAX_ACCOUNT_FRACTION",  # float — rule-arm sleeves' combined gross backstop (2026-11-24)
     "RULE_STUDY_AUTO_ADOPT_ENABLED",  # bool — Stage 3 auto-adoption of frozen ADOPT reads, paper keys only (2026-11-24)
+    "RULE_STUDY_QUEUE_AUTO_ACTIVATE_ENABLED",  # bool — queued rule studies activate when a slot frees, paper shadow only (D1 PR 2)
     "PAPER_PIPELINE_REGIME_VETO_ENABLED",  # bool — paper-only full regime veto (S3 arm F's rule, 2026-11-24)
     "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER",  # Optional[float] — paper-only regime size floor; None = HMM_BEAR_MIN_SIZE_MULTIPLIER (2026-11-24)
     "EDGE_RATIO_SCORING_MIN_TRADES",
