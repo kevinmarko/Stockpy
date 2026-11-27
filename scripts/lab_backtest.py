@@ -87,6 +87,28 @@ which L8 and L9 will reuse; the shared random control is exploratory.
 * ``--coverage-only`` prints each arm's membership counts and name turnover
   and stops, before any return is computed (the plan's no-peeking rule).
 
+Studies L7 and L8 (``--study l7`` / ``--study l8``): coverage only
+-------------------------------------------------------------------
+Only ``--coverage-only`` is built (lab plan PR 2); without it either study
+exits 1, "not built yet", before anything is fetched. Their return books are
+PR 4, after each coverage table is recorded in its study file.
+
+* L7 (``docs/experiments/l7_earnings_drift.md``, ``validation/lab_events.py``):
+  FMP ``/earnings`` rows for every name ever in the monthly universe, read
+  through ``data/fmp_feeds_company.py::fetch_earnings_rows`` (the shared FMP
+  client and its rate limiter) into an operator-owned pickle,
+  ``--events-cache``. It never reads or writes the ``earnings_events`` table.
+  Prints the usable-event coverage by year, every drop by reason and year,
+  the split check, and the backtest start the 80% rule gives (not before
+  2005; fewer than 8 years means no paper trading). Data starts in 2004 so
+  the universe exists for all of 2005.
+* L8 (``docs/experiments/l8_value.md``, ``validation/lab_value.py``): EDGAR
+  company facts (trimmed to net income and share counts, fetched through
+  ``data/edgar_fundamentals.py``'s SEC throttle; ``--facts-cache``, its own
+  cache kind, never L3's file) for every name ever in the quarterly
+  universe. Prints E/P coverage by year and by sector, and the multi-class
+  and IFRS-without-dei filers that are not ranked.
+
 It prints no "adopt" or "drop" verdict. The study's decision rule needs the
 12-month paper read too; this prints the backtest half (gate and d_t) and
 the study file gets a dated note.
@@ -134,17 +156,20 @@ from scripts.build_lab_universe import (  # noqa: E402
     default_db_path,
     read_exclusions,
 )
-from validation import lab_books, lab_price_books, lab_quality, lab_stats  # noqa: E402
+from validation import lab_books, lab_events, lab_price_books, lab_quality, lab_stats, lab_value  # noqa: E402
 
 logger = logging.getLogger("lab_backtest")
 
-STUDIES = ("l1", "l3", "l5", "l6")
+STUDIES = ("l1", "l3", "l5", "l6", "l7", "l8")
 STUDY_FILES = {"l1": "l1_momentum", "l3": "l3_quality", "l5": "l5_short_term_reversal",
-               "l6": "l6_low_volatility"}
+               "l6": "l6_low_volatility", "l7": "l7_earnings_drift", "l8": "l8_value"}
 #: Where each study's data starts (the first year is warm-up).
-DEFAULT_STARTS = {"l1": "2005-01-01", "l3": "2009-01-01", "l5": "2005-01-01", "l6": "2005-01-01"}
+DEFAULT_STARTS = {"l1": "2005-01-01", "l3": "2009-01-01", "l5": "2005-01-01", "l6": "2005-01-01",
+                  "l7": "2004-01-01", "l8": "2009-01-01"}
 #: Studies with a ``--coverage-only`` pass (no returns computed).
-COVERAGE_STUDIES = ("l3", "l5", "l6")
+COVERAGE_STUDIES = ("l3", "l5", "l6", "l7", "l8")
+#: Studies whose return books are not built yet: only ``--coverage-only`` runs.
+COVERAGE_ONLY_STUDIES = ("l7", "l8")
 #: Price-only studies (``validation/lab_price_books.py``): treatment arm name.
 PRICE_STUDIES = {"l5": "losers", "l6": "low_vol"}
 DEFAULT_START = DEFAULT_STARTS["l1"]
@@ -161,6 +186,10 @@ SLEEVE_CASH = 5_000.0
 BarsFetcher = Callable[[List[str], str, str, str], Dict[str, pd.DataFrame]]
 #: EDGAR ratio rows for one symbol, indexed by SEC filed date.
 FactsFetcher = Callable[[str], pd.DataFrame]
+#: One symbol's FMP ``/earnings`` rows; ``None`` when the fetch failed.
+EventsFetcher = Callable[[str], Optional[List[Dict[str, Any]]]]
+#: One symbol's trimmed EDGAR company facts (``{}`` when none came back).
+ValueFactsFetcher = Callable[[str], Dict[str, Any]]
 
 
 # ---------------------------------------------------------------------------
@@ -708,6 +737,230 @@ def run_price_study(study: str, data: Dict[str, Any], u: Dict[str, Any], cost_mo
 
 
 # ---------------------------------------------------------------------------
+# Studies L7 and L8: coverage-only passes (lab plan PR 2). No returns.
+# ---------------------------------------------------------------------------
+
+def fmp_fetch_events(symbol: str) -> Optional[List[Dict[str, Any]]]:
+    """One symbol's FMP ``/earnings`` rows through the shared FMP client
+    (``fetch_earnings_rows``, strict: ``None`` when the fetch failed, ``[]``
+    when FMP lists none). Read-only; nothing is written to the database."""
+    from data.fmp_feeds_company import fetch_earnings_rows
+
+    return fetch_earnings_rows(symbol, strict=True)
+
+
+def edgar_fetch_value_facts(symbol: str) -> Dict[str, Any]:
+    """One symbol's EDGAR company facts, trimmed to L8's concepts, through
+    ``data/edgar_fundamentals.py`` (its SEC throttle). ``{}`` when the CIK or
+    the facts cannot be had (the client never raises)."""
+    from data import edgar_fundamentals as ef
+
+    cik = ef.get_cik(symbol)
+    if not cik:
+        logger.warning("no CIK for %s", symbol)
+        return {}
+    return lab_value.trim_companyfacts(ef.fetch_companyfacts(cik))
+
+
+def load_symbol_cache(symbols: Sequence[str], fetch: Callable[[str], Any], cache: Optional[Path], *,
+                      kind: str, as_of: Optional[str], keep: Callable[[Any], bool]) -> Dict[str, Any]:
+    """Per-symbol fetch results for ``symbols``, from ``cache`` when it holds
+    them, as :func:`load_edgar_facts` does for L3 (one at a time; a cache
+    fetched before ``as_of`` is refetched whole; a fetched result is cached
+    only when ``keep(result)``, so a failure is retried on the next run).
+
+    The cache names its ``kind``. A file of another kind (L3's facts, say) is
+    refused, never overwritten. Written atomically. A symbol whose fetch
+    failed maps to ``None``.
+    """
+    held: Dict[str, Any] = {}
+    if cache is not None and Path(cache).exists():
+        payload = pd.read_pickle(cache)  # nosec B301 - the operator's own cache file, written by this script
+        if not (isinstance(payload, dict) and payload.get("kind") == kind):
+            found = payload.get("kind") if isinstance(payload, dict) else type(payload).__name__
+            raise RuntimeError(f"{cache} holds {found!r}, not {kind!r}; pass a separate cache file")
+        cached_as_of = payload.get("as_of")
+        if as_of is not None and (cached_as_of is None or str(cached_as_of) < str(as_of)):
+            logger.info("%s cache %s was fetched for %s, before %s; refetching",
+                        kind, cache, cached_as_of or "an unknown day", as_of)
+        else:
+            held = dict(payload["items"])
+            as_of = cached_as_of if as_of is None else max(str(as_of), str(cached_as_of))
+    missing = [s for s in symbols if s not in held]
+    fetched: Dict[str, Any] = {}
+    for i, sym in enumerate(missing, 1):
+        try:
+            fetched[sym] = fetch(sym)
+        except Exception as exc:  # noqa: BLE001 -- per-symbol dead-letter
+            logger.warning("%s fetch failed for %s: %s", kind, sym, exc)
+            fetched[sym] = None
+        if i % 50 == 0:
+            logger.info("%s: %d of %d fetched", kind, i, len(missing))
+    kept = {s: v for s, v in fetched.items() if keep(v)}
+    if len(kept) < len(missing):
+        logger.warning("%s: %d of %d symbols came back failed or empty; they are retried on the next run",
+                       kind, len(missing) - len(kept), len(missing))
+    if cache is not None and kept:
+        Path(cache).parent.mkdir(parents=True, exist_ok=True)
+        tmp = Path(str(cache) + ".tmp")
+        pd.to_pickle({"kind": kind, "items": {**held, **kept}, "as_of": as_of}, tmp)
+        tmp.replace(cache)
+    merged = {**held, **fetched}
+    return {s: merged.get(s) for s in symbols}
+
+
+def l8_universe(data: Dict[str, Any], exclusions: Iterable[str], exclusions_sha: Optional[str],
+                rule: UniverseRule = UniverseRule()) -> Dict[str, Any]:
+    """L8's calendar, quarterly signal days (last session of March, June,
+    September and December) and point-in-time universe."""
+    adj = data["adj_close"]
+    if CALENDAR_SYMBOL not in adj.columns or adj[CALENDAR_SYMBOL].dropna().empty:
+        raise RuntimeError("SPY bars are missing; they are the trading calendar")
+    calendar = pd.DatetimeIndex(adj[CALENDAR_SYMBOL].dropna().index)
+    first_ok = calendar[min(len(calendar) - 1, rule.window)]
+    signals = lab_books.month_end_signal_days(calendar, months=lab_value.REBALANCE_MONTHS, start=first_ok)
+    universe, diag = lab_books.pit_universe(
+        data["raw_close"], data["raw_volume"], calendar, signals,
+        rule=rule, exclusions=exclusions, exclusions_sha256=exclusions_sha,
+    )
+    members = sorted({m for v in universe.values() for m in v})
+    return {"calendar": calendar, "signals": signals, "universe": universe, "diagnostics": diag,
+            "members": members, "rule": rule, "exclusions_sha256": exclusions_sha}
+
+
+def run_l7_coverage(data: Dict[str, Any], u: Dict[str, Any],
+                    events_by_symbol: Dict[str, Optional[List[Dict[str, Any]]]],
+                    params: lab_events.L7Params = lab_events.L7Params()) -> Dict[str, Any]:
+    """L7's coverage pass: usable events, the split check, coverage by year
+    and the registered window. No book, no return."""
+    cal = u["calendar"]
+    as_of = pd.Timestamp(cal[-1])
+    members = [m for m in u["members"]]
+    fetched = {s: events_by_symbol.get(s) for s in members if events_by_symbol.get(s) is not None}
+    es = lab_events.usable_events(fetched, as_of=as_of, params=params)
+    cols = [m for m in members if m in data["raw_close"].columns and m in data["adj_close"].columns]
+    splits = lab_events.split_days(data["raw_close"].reindex(cal)[cols], data["adj_close"].reindex(cal)[cols],
+                                   params.split_threshold)
+    split_rows, cutoffs = lab_events.split_check(es.usable, splits)
+    es = lab_events.apply_split_cutoffs(es, cutoffs)
+    usable = es.usable
+    table = lab_events.coverage_by_year(usable, u["universe"], end=as_of)
+    first = usable.groupby("symbol")["event_date"].min() if not usable.empty else pd.Series(dtype="datetime64[ns]")
+    return {
+        "study": STUDY_FILES["l7"],
+        "coverage_only": True,
+        "labels": {"treatment": "top_surprise", "control": "all_reporters"},
+        "events_coverage": table,
+        "window": lab_events.window_start(table, end=as_of, params=params),
+        "drops_by_year": es.drops_by_year(),
+        "split_check": split_rows,
+        "split_flagged": sorted(cutoffs),
+        "events": {
+            "symbols_requested": len(members),
+            "symbols_fetched": len(fetched),
+            "fetch_failed": len(members) - len(fetched),
+            "symbols_with_rows": int(sum(1 for v in fetched.values() if v)),
+            "rows": int(len(es.rows)),
+            "usable": int(len(usable)),
+            "symbols_with_usable": int(usable["symbol"].nunique()) if not usable.empty else 0,
+            # A shallow history here (a recent median first event) would mean
+            # the vendor returned only recent rows, not that names lack events.
+            "first_usable_event_min": first.min().strftime("%Y-%m-%d") if len(first) else None,
+            "first_usable_event_median": (first.sort_values().iloc[len(first) // 2].strftime("%Y-%m-%d")
+                                          if len(first) else None),
+        },
+        "params": asdict(params),
+        "universe": _universe_block(u),
+    }
+
+
+def run_l8_coverage(data: Dict[str, Any], u: Dict[str, Any], facts: Dict[str, Any], sector_of: Dict[str, str], *,
+                    peer_groups_fn: Optional[Callable[..., Any]] = None,
+                    params: lab_value.L8Params = lab_value.L8Params()) -> Dict[str, Any]:
+    """L8's coverage pass: E/P status per name per quarterly signal day, by
+    year and by sector. No book, no return."""
+    cal = u["calendar"]
+    rows = lab_value.l8_coverage(data["raw_close"].reindex(cal), data["adj_close"].reindex(cal), u["universe"],
+                                 facts, sector_of, params=params, peer_groups_fn=peer_groups_fn)
+    return {
+        "study": STUDY_FILES["l8"],
+        "coverage_only": True,
+        "labels": {"treatment": "cheap", "control": "equal_weight"},
+        "value_coverage": lab_value.coverage_by_year(rows),
+        "value_by_sector": lab_value.coverage_by_sector(rows),
+        "multi_class_names": sorted({n for r in rows for n in r["multi_class_names"]}),
+        "ifrs_no_dei_names": sorted({n for r in rows for n in r["ifrs_no_dei_names"]}),
+        "coverage_by_rebalance": rows,
+        "sectors": _sector_coverage(u["members"], sector_of),
+        "l8_inputs": {"edgar_symbols_with_facts": int(sum(1 for f in facts.values() if f))},
+        "params": asdict(params),
+        "universe": _universe_block(u),
+    }
+
+
+def events_coverage_lines(report: Dict[str, Any]) -> List[str]:
+    """L7's coverage table, window, drops and split check. No returns."""
+    lines = [f"Study {report['study']}: usable-event coverage by year (no returns computed)",
+             "year   names  with event  coverage  events"]
+    for r in report["events_coverage"]:
+        lines.append(f"{r['year']}  {r['names']:>6}  {r['with_event']:>10}  "
+                     f"{_fmt(r['coverage'], pct=True):>8}  {r['events']:>6}")
+    w = report["window"]
+    if w.get("start_date"):
+        lines.append(f"Backtest start (80% rule, not before 2005): {w['start_date']}, "
+                     f"{_fmt(w['years'], digits=1)} years; paper trading: {'yes' if w['paper'] else 'no'}"
+                     + (f" ({w['reason']})" if w.get("reason") else ""))
+    else:
+        lines.append(f"Backtest start: none ({w.get('reason')}); paper trading: no")
+    heads = ("rows", "usable") + lab_events.DROP_REASONS
+    lines.append("Rows by event year: year  " + "  ".join(heads))
+    for r in report["drops_by_year"]:
+        lines.append(f"{r['year'] if r['year'] is not None else 'none'}  " + "  ".join(str(r[h]) for h in heads))
+    checks = report["split_check"]
+    undetermined = sum(1 for c in checks if c["status"] == "undetermined")
+    lines.append(f"Split check: {len(checks)} splits on {len({c['symbol'] for c in checks})} names; "
+                 f"{len(report['split_flagged'])} names flagged (events before the split dropped); "
+                 f"{undetermined} undetermined")
+    for c in checks:
+        if c["flagged"] or c["status"] == "undetermined":
+            lines.append(f"  {c['symbol']} {c['split_day']} factor {_fmt(c['factor'], digits=3)}: "
+                         f"{c['status']} (ratio {_fmt(c['ratio'], digits=3)})")
+    e = report["events"]
+    lines.append(f"Events: {e['symbols_fetched']} of {e['symbols_requested']} names fetched "
+                 f"({e['fetch_failed']} failed, retried next run), {e['usable']} usable of {e['rows']} rows; "
+                 f"first usable event earliest {e['first_usable_event_min']}, median {e['first_usable_event_median']}")
+    u = report["universe"]
+    lines.append(f"Universe: {u['rebalances']} rebalances, {u['short_rebalances']} short of {u['rule']['size']} (smallest {u['min_size']})")
+    lines.extend(_data_lines(report))
+    return lines
+
+
+def value_coverage_lines(report: Dict[str, Any]) -> List[str]:
+    """L8's E/P coverage by year and by sector. No returns."""
+    heads = {"ranked": "ranked", "with_sector": "sector", "negative_ep": "neg E/P", "error": "error",
+             "no_facts": "no facts", "multi_class": "multi-cls", "ifrs_no_dei_shares": "IFRS no dei",
+             "no_net_income": "no NI", "stale_net_income": "stale NI", "no_shares": "no shares",
+             "stale_shares": "stale sh", "no_split_data": "no split", "no_price": "no price", "ok": "has E/P"}
+    cols = ("ranked", "with_sector", "negative_ep") + lab_value.STATUSES
+    lines = [f"Study {report['study']}: E/P coverage by year (no returns computed; share of members)",
+             "year  " + "  ".join(f"{heads.get(c, c):>11}" for c in cols)]
+    for r in report["value_coverage"]:
+        lines.append(f"{r['year']}  " + "  ".join(f"{_fmt(r[c], pct=True):>11}" for c in cols))
+    lines.append("By sector (all rebalances pooled): sector, member-rebalances, ranked, multi-class, IFRS without dei")
+    for r in report["value_by_sector"]:
+        lines.append(f"  {r['sector']}: {r['member_rebalances']}, {_fmt(r['ranked'], pct=True)}, "
+                     f"{r['multi_class']}, {r['ifrs_no_dei_shares']}")
+    lines.append(f"Not ranked in this PR: {len(report['multi_class_names'])} multi-class filers, "
+                 f"{len(report['ifrs_no_dei_names'])} IFRS filers without a dei share count")
+    s = report["sectors"]
+    lines.append(f"Names ever in the universe: {s['names']}, with a sector label: {s['with_sector']}")
+    u = report["universe"]
+    lines.append(f"Universe: {u['rebalances']} rebalances, {u['short_rebalances']} short of {u['rule']['size']} (smallest {u['min_size']})")
+    lines.extend(_data_lines(report))
+    return lines
+
+
+# ---------------------------------------------------------------------------
 # Output
 # ---------------------------------------------------------------------------
 
@@ -722,6 +975,10 @@ def _fmt(value: Any, pct: bool = False, digits: int = 3) -> str:
 def summary_lines(report: Dict[str, Any]) -> List[str]:
     """A short plain-text read for the terminal."""
     if report.get("coverage_only"):
+        if "events_coverage" in report:
+            return events_coverage_lines(report)
+        if "value_coverage" in report:
+            return value_coverage_lines(report)
         return membership_lines(report) if "membership" in report else coverage_lines(report)
     trt, ctl = report["labels"]["treatment"], report["labels"]["control"]
     p = report["primary_read"]
@@ -856,7 +1113,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--study", choices=STUDIES, required=True)
     p.add_argument("--start", type=_parse_date, default=None,
-                   help="first day of data (default: 2009-01-01 for l3, 2005-01-01 for the others)")
+                   help="first day of data (default: 2009-01-01 for l3 and l8, 2004-01-01 for l7, "
+                        "2005-01-01 for the others)")
     p.add_argument("--end", type=_parse_date, default=None,
                    help="last day of bars (default today; with --bars-cache, the cached bars' end)")
     p.add_argument("--db", type=Path, default=None, help="local database (opened read-only)")
@@ -867,17 +1125,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-gate", action="store_true", help="skip the harness gate (faster look at d_t)")
     p.add_argument("--freeze", action="store_true", help="save the read; refuses if one was saved already")
     p.add_argument("--json", action="store_true", help="print the whole read as JSON")
-    p.add_argument("--facts-cache", type=Path, default=None, help="l3: pickle to reuse EDGAR facts across runs")
+    p.add_argument("--facts-cache", type=Path, default=None,
+                   help="l3, l8: pickle to reuse EDGAR facts across runs (one file per study)")
+    p.add_argument("--events-cache", type=Path, default=None,
+                   help="l7: pickle to reuse FMP /earnings rows across runs (never the earnings_events table)")
     p.add_argument("--coverage-only", action="store_true",
                    help="l3: print each input's coverage by year; l5, l6: print each arm's membership "
-                        "counts and name turnover. Stops before any return is computed")
+                        "counts and name turnover; l7: usable-event coverage and the backtest window; "
+                        "l8: E/P coverage by year and sector. Stops before any return is computed")
     p.add_argument("--n-draws", type=int, default=lab_stats.DEFAULT_N_DRAWS, help=argparse.SUPPRESS)
     return p
 
 
 def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] = None,
          harness_cls: Any = None, cost_model: Any = None, facts_fetch: Optional[FactsFetcher] = None,
-         sector_of: Optional[Dict[str, str]] = None, peer_groups_fn: Optional[Callable[..., Any]] = None) -> int:
+         sector_of: Optional[Dict[str, str]] = None, peer_groups_fn: Optional[Callable[..., Any]] = None,
+         events_fetch: Optional[EventsFetcher] = None, value_facts_fetch: Optional[ValueFactsFetcher] = None) -> int:
     args = build_parser().parse_args(argv)
     args.start = args.start or DEFAULT_STARTS[args.study]
     end_given = args.end is not None
@@ -888,6 +1151,10 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
         return 1
     if args.coverage_only and args.freeze:
         print("--coverage-only prints coverage; it has no read to freeze", file=sys.stderr)
+        return 1
+    if args.study in COVERAGE_ONLY_STUDIES and not args.coverage_only:
+        print(f"--study {args.study}: the return books are not built yet (lab plan PR 4); "
+              "only --coverage-only runs", file=sys.stderr)
         return 1
     if args.start >= args.end:
         print("--start must be before --end", file=sys.stderr)
@@ -928,6 +1195,20 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
         if args.study == "l1":
             report = run_l1(data, vix, exclusions, ex_sha, cost_model,
                             n_draws=args.n_draws, gate=gate)
+        elif args.study == "l7":
+            u = price_universe(data, exclusions, ex_sha)
+            events = load_symbol_cache(u["members"], events_fetch or fmp_fetch_events, args.events_cache,
+                                       kind="fmp_earnings_rows", as_of=args.end,
+                                       keep=lambda rows: rows is not None)
+            report = run_l7_coverage(data, u, events)
+        elif args.study == "l8":
+            u = l8_universe(data, exclusions, ex_sha)
+            facts = load_symbol_cache(u["members"], value_facts_fetch or edgar_fetch_value_facts,
+                                      args.facts_cache, kind="edgar_l8_value_facts", as_of=args.end,
+                                      keep=bool)
+            report = run_l8_coverage(data, u, facts,
+                                     sector_of if sector_of is not None else default_sector_map(),
+                                     peer_groups_fn=peer_groups_fn)
         elif args.study in PRICE_STUDIES:
             u = price_universe(data, exclusions, ex_sha)
             report = run_price_study(args.study, data, u, cost_model, n_draws=args.n_draws,

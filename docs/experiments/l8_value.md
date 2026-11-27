@@ -150,3 +150,47 @@ Anything else. Run 12 more months with no change, read again.
 ## Dated notes
 
 - 2026-11-25: registered, with the shared `lab/control/equal_weight` control.
+- 2026-11-27 (phase 1 code, before any backtest data was read): the coverage
+  pass is `scripts/lab_backtest.py --study l8 --coverage-only` with
+  `validation/lab_value.py`. It computes no return; without
+  `--coverage-only` the study exits "not built yet" (the `cheap` book and
+  the share-class sums are lab plan PR 4). How the rules above are read,
+  fixed now:
+  1. Data. EDGAR company facts for every name ever in the quarterly
+     universe, through `data/edgar_fundamentals.py` (its SEC throttle),
+     trimmed to the net income and share-count concepts and saved to an
+     operator-owned file (`--facts-cache`, its own cache kind; a file of
+     L3's kind is refused, never overwritten). Bars start in 2009.
+  2. Net income. "`NetIncomeLoss` (fallback `ProfitLoss`)" is read the way
+     `data/sneqr_quality_facts.py` reads that concept group for L3: of the
+     two TTMs (`edgar_flow_ttm`), the one whose period ends later, a tie
+     going to `NetIncomeLoss`, so a filer that stopped tagging one is not
+     held on a stale year. A filer with neither concept in us-gaap is read
+     in `ifrs-full` (`ProfitLoss`, USD only).
+  3. Age. Each input's own SEC filed date counts: for a TTM, the latest
+     filed of its parts; for shares, the point `extract_shares` read. More
+     than 400 days before the signal day is missing.
+  4. Shares. `extract_shares` returns `0.0` for "none": that is missing,
+     never zero shares. Its value is used; the filed date and the class
+     count come from the same point (`edgar_latest_instant`, which it
+     calls, in its dei-then-us-gaap order).
+  5. Multi-class. A dei cover page that reports more than one distinct share
+     count for the same date in the same filing (accession) is a multi-class
+     filer: not ranked, counted. Only dei can show this; a count from the
+     us-gaap fallback cannot.
+  6. IFRS without dei. A filer read in `ifrs-full` with no dei share count
+     filed by the signal day is not ranked, counted, even if a us-gaap count
+     exists.
+  7. Splits. The share count is in the units of its filing date; the split
+     factor from that date (the latest session on or before it) to the
+     signal day scales it. A filing older than the first bar cannot be
+     checked for a split, so that name is not ranked (`no_split_data`).
+  8. Price. The as-traded close on the signal day itself; a missing close is
+     not carried (`no_price`).
+  9. Coverage. Each name gets one status per signal day, the first that
+     applies (error, no facts, multi-class, IFRS without dei, no net income,
+     stale net income, no shares, stale shares, no split data, no price, has
+     E/P). "Ranked" is has E/P and in a `sector_peer_groups` group of that
+     day's members; a negative E/P is ranked. The by-year table averages each
+     share of members over the year's rebalances; the by-sector table pools
+     every rebalance per `ticker_sectors.csv` label.

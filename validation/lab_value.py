@@ -1,0 +1,427 @@
+"""Study L8 of the paper lab, sector-neutral value: earnings yield from
+point-in-time SEC filings, and the coverage-only pass
+(``docs/experiments/l8_value.md``).
+
+Phase 1 of the paper lab, PR 2 of the L5-L9 plan
+(``.claude/paper_lab_l5_l9_phase1_implementation_plan.md``). This module
+computes each name's E/P as it stood on a signal day and the coverage table
+the study file asks for before any return is computed. The ``cheap`` book
+(top 20% per peer group, 20/40 band) and the share-class sums for
+multi-class filers are PR 4. Nothing here computes a return.
+
+Pure functions over EDGAR ``companyfacts`` dicts and price frames: no
+network, no database. ``scripts/lab_backtest.py --study l8 --coverage-only``
+fetches the facts through the shared EDGAR client (its SEC throttle) and
+calls these.
+
+E/P on signal day d (:func:`earnings_yield_asof`)
+-------------------------------------------------
+* **Net income, TTM**: ``data/fundamentals_crosscheck.py::edgar_flow_ttm``
+  for ``NetIncomeLoss`` and ``ProfitLoss`` (us-gaap), or ``ProfitLoss``
+  (ifrs-full, in USD) for a filer that tags neither in us-gaap. Of the
+  concepts with a value, the one whose period ends latest is used, a tie
+  going to ``NetIncomeLoss``: the same rule ``data/sneqr_quality_facts.py``
+  applies to this concept group for L3's accrual input. Only points filed on
+  or before d are read.
+* **Shares**: ``data/edgar_fundamentals.py::extract_shares`` (dei cover-page
+  count, else us-gaap ``CommonStockSharesOutstanding``), filed on or before
+  d. Its ``0.0`` return means **missing**, never zero shares.
+* **Age**: an input whose filing (its SEC ``filed`` date; for a TTM, the
+  latest filed of its parts) is more than 400 days before d is missing.
+* **Splits**: the share count is in the units of its filing. A split between
+  that filing and d is found from as-traded against adjusted closes
+  (``lab_quality.split_index``, more than 25% apart) and the count is
+  scaled by it. A filing older than the first bar cannot be checked for a
+  split, so that name is not ranked (``no_split_data``).
+* **Market value**: scaled shares times the as-traded close on d itself (a
+  missing close is ``no_price``, not a carried price).
+* E/P = net income / market value. A loss gives a negative E/P, which is
+  ranked (at the bottom of its group), never dropped or filled.
+
+Not ranked in this PR, and counted (the study file's "Honest data gaps")
+-----------------------------------------------------------------------
+* **Multi-class filers**: a dei cover page that reports more than one share
+  count for the same date in the same filing (one per class). Summing the
+  classes is PR 4.
+* **IFRS filers with no dei share count**: ``extract_shares`` reads only dei
+  and us-gaap, so an IFRS filer without a dei count is not ranked, even if a
+  us-gaap count happens to exist.
+
+Each name gets one status per signal day, the first that applies in
+:data:`STATUSES` order, so the coverage table's columns add up to the
+members. A filer whose facts raise inside the EDGAR helpers is ``error``
+(counted, never ranked), so one bad filer never stops the pass.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from datetime import date
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+
+from data.edgar_fundamentals import extract_shares
+from data.fundamentals_crosscheck import SourceValue, edgar_flow_ttm, edgar_latest_instant
+from validation import lab_quality
+
+__all__ = [
+    "NET_INCOME_CONCEPTS",
+    "SHARE_CONCEPTS",
+    "STATUSES",
+    "L8Params",
+    "trim_companyfacts",
+    "net_income_namespace",
+    "ttm_net_income",
+    "share_count",
+    "earnings_yield_asof",
+    "value_inputs_asof",
+    "l8_coverage",
+    "coverage_by_year",
+    "coverage_by_sector",
+]
+
+#: Net income concepts per taxonomy, in tie-break order.
+NET_INCOME_CONCEPTS: Dict[str, Tuple[str, ...]] = {
+    "us-gaap": ("NetIncomeLoss", "ProfitLoss"),
+    "ifrs-full": ("ProfitLoss",),
+}
+#: Share count concepts, in ``extract_shares``'s order.
+SHARE_CONCEPTS: Tuple[Tuple[str, str], ...] = (
+    ("dei", "EntityCommonStockSharesOutstanding"),
+    ("us-gaap", "CommonStockSharesOutstanding"),
+)
+#: One status per name per signal day, tested in this order. ``ok`` has an E/P.
+STATUSES: Tuple[str, ...] = (
+    "error",
+    "no_facts",
+    "multi_class",
+    "ifrs_no_dei_shares",
+    "no_net_income",
+    "stale_net_income",
+    "no_shares",
+    "stale_shares",
+    "no_split_data",
+    "no_price",
+    "ok",
+)
+#: Calendar months whose last session is a signal day (as L3).
+REBALANCE_MONTHS: Tuple[int, ...] = (3, 6, 9, 12)
+
+
+@dataclass(frozen=True)
+class L8Params:
+    """L8's input constants (``docs/experiments/l8_value.md``). Fixed now."""
+
+    #: A filing older than this on the signal day is missing (L3's rule).
+    max_input_age_days: int = 400
+    #: As-traded against adjusted move beyond this factor is a split (L3's rule).
+    split_threshold: float = 1.25
+
+
+# ---------------------------------------------------------------------------
+# Facts
+# ---------------------------------------------------------------------------
+
+def _concepts() -> Dict[str, Tuple[str, ...]]:
+    keep: Dict[str, List[str]] = {}
+    for ns, cs in NET_INCOME_CONCEPTS.items():
+        keep.setdefault(ns, []).extend(cs)
+    for ns, c in SHARE_CONCEPTS:
+        keep.setdefault(ns, []).append(c)
+    return {ns: tuple(dict.fromkeys(cs)) for ns, cs in keep.items()}
+
+
+def trim_companyfacts(facts: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Only the concepts L8 reads, from a full EDGAR ``companyfacts`` dict,
+    so the operator's cache holds a few hundred points per name instead of
+    the whole filing history. ``{}`` when there is nothing to keep."""
+    ns_all = (facts or {}).get("facts") if isinstance(facts, Mapping) else None
+    if not isinstance(ns_all, Mapping):
+        return {}
+    kept: Dict[str, Dict[str, Any]] = {}
+    for ns, concepts in _concepts().items():
+        src = ns_all.get(ns) or {}
+        got = {c: src[c] for c in concepts if isinstance(src, Mapping) and c in src}
+        if got:
+            kept[ns] = got
+    return {"facts": kept} if kept else {}
+
+
+def net_income_namespace(facts: Mapping[str, Any]) -> Optional[str]:
+    """``us-gaap`` when the filer tags a us-gaap net income concept,
+    else ``ifrs-full`` when it tags ``ProfitLoss`` there, else ``None``."""
+    ns_all = (facts or {}).get("facts") or {}
+    for ns, concepts in NET_INCOME_CONCEPTS.items():
+        if any(c in (ns_all.get(ns) or {}) for c in concepts):
+            return ns
+    return None
+
+
+def ttm_net_income(facts: Mapping[str, Any], as_of: date) -> Tuple[Optional[SourceValue], Optional[str]]:
+    """Trailing-twelve-month net income as of ``as_of`` (filed on or before
+    it), in the filer's taxonomy; ``(None, reason)`` when there is none."""
+    ns = net_income_namespace(facts)
+    if ns is None:
+        return None, "no_net_income_concept"
+    best: Optional[SourceValue] = None
+    why: Optional[str] = None
+    for concept in NET_INCOME_CONCEPTS[ns]:
+        v, reason = edgar_flow_ttm(facts, concept, as_of, namespace=ns)
+        if v is None or v.value is None or not math.isfinite(float(v.value)):
+            why = why or reason
+            continue
+        if best is None or (v.period_end or "") > (best.period_end or ""):
+            best = v
+    return (best, None) if best is not None else (None, why or "edgar_ttm_incomplete")
+
+
+def _dei_classes(facts: Mapping[str, Any], as_of: date, chosen: SourceValue) -> int:
+    """Distinct dei share counts in the filing that gave ``chosen``: the
+    points with its end date and its accession (or, without one, its filed
+    date). More than one means one count per share class."""
+    try:
+        pts = facts["facts"]["dei"]["EntityCommonStockSharesOutstanding"]["units"]["shares"]
+    except (KeyError, TypeError):
+        return 0
+    same = [p for p in pts if isinstance(p, Mapping)
+            and str(p.get("end") or "")[:10] == chosen.period_end
+            and str(p.get("filed") or "")[:10] <= as_of.isoformat()]
+    if not same:
+        return 0
+    filed_pt = [p for p in same if str(p.get("filed") or "")[:10] == chosen.filed]
+    accn = next((p.get("accn") for p in filed_pt if p.get("accn")), None)
+    if accn is not None:
+        same = [p for p in same if p.get("accn") == accn]
+    else:
+        same = filed_pt
+    vals = {float(p["val"]) for p in same if p.get("val") is not None}
+    return len(vals)
+
+
+def share_count(facts: Mapping[str, Any], as_of: date) -> Dict[str, Any]:
+    """Shares outstanding as of ``as_of``: ``value`` from ``extract_shares``
+    (``None`` for its missing ``0.0``), the ``filed`` date and namespace of
+    the point it read, whether a dei count exists, and the number of dei
+    classes in that filing."""
+    value = extract_shares(dict(facts), as_of.isoformat())
+    out: Dict[str, Any] = {"value": None, "filed": None, "namespace": None, "has_dei": False, "classes": 0}
+    for ns, concept in SHARE_CONCEPTS:
+        v = edgar_latest_instant(facts, concept, as_of, unit="shares", namespace=ns)
+        if v is None:
+            continue
+        if ns == "dei":
+            out["has_dei"] = True
+            out["classes"] = _dei_classes(facts, as_of, v)
+        out["filed"] = v.filed
+        out["namespace"] = ns
+        break
+    if value is not None and math.isfinite(float(value)) and float(value) > 0:
+        out["value"] = float(value)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# E/P
+# ---------------------------------------------------------------------------
+
+def _value_at(series: Optional[pd.Series], day: pd.Timestamp, *, exact: bool) -> Optional[float]:
+    """The series' value on ``day`` (``exact``) or on the latest index date
+    on or before it; ``None`` when missing or not a positive finite number."""
+    if series is None or len(series) == 0:
+        return None
+    if exact:
+        if day not in series.index:
+            return None
+        v = series.loc[day]
+    else:
+        idx = series.index.searchsorted(day, side="right") - 1
+        if idx < 0:
+            return None
+        v = series.iloc[idx]
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) and f > 0 else None
+
+
+def earnings_yield_asof(facts: Optional[Mapping[str, Any]], raw_close: Optional[pd.Series],
+                        splits: Optional[pd.Series], day: pd.Timestamp,
+                        params: L8Params = L8Params()) -> Dict[str, Any]:
+    """One name's E/P as it stood at the close of ``day`` (see the module
+    docstring). Returns ``{"ep", "status", ...}``; ``ep`` is NaN unless
+    ``status == "ok"``.
+
+    ``raw_close`` is the name's as-traded closes and ``splits`` its
+    cumulative split index (``lab_quality.split_index``), both by session.
+    """
+    day = pd.Timestamp(day).normalize()
+    as_of = day.date()
+    out: Dict[str, Any] = {"ep": float("nan"), "status": None, "net_income": None, "net_income_filed": None,
+                           "shares": None, "shares_filed": None, "split_factor": None, "price": None,
+                           "market_value": None}
+
+    def done(status: str) -> Dict[str, Any]:
+        out["status"] = status
+        return out
+
+    if not facts or not (facts.get("facts") if isinstance(facts, Mapping) else None):
+        return done("no_facts")
+    shares = share_count(facts, as_of)
+    if shares["classes"] > 1:
+        return done("multi_class")
+    ns = net_income_namespace(facts)
+    if ns == "ifrs-full" and not shares["has_dei"]:
+        return done("ifrs_no_dei_shares")
+    ni, _why = ttm_net_income(facts, as_of)
+    if ni is None:
+        return done("no_net_income")
+    out["net_income"] = float(ni.value)
+    out["net_income_filed"] = ni.filed
+    if not ni.filed or (day - pd.Timestamp(ni.filed)).days > params.max_input_age_days:
+        return done("stale_net_income")
+    if shares["value"] is None:
+        return done("no_shares")
+    out["shares"] = shares["value"]
+    out["shares_filed"] = shares["filed"]
+    if not shares["filed"] or (day - pd.Timestamp(shares["filed"])).days > params.max_input_age_days:
+        return done("stale_shares")
+    filed = pd.Timestamp(shares["filed"])
+    if splits is None or len(splits) == 0 or filed < pd.Timestamp(splits.index[0]):
+        return done("no_split_data")
+    c_filed = _value_at(splits, filed, exact=False)
+    c_day = _value_at(splits.loc[:day], day, exact=False)
+    if c_filed is None or c_day is None:
+        return done("no_split_data")
+    # split_index: a price on day r in the share units of day a is
+    # raw[r] * C[a] / C[r]; a share count moves the other way.
+    factor = c_filed / c_day
+    out["split_factor"] = factor
+    price = _value_at(raw_close.loc[:day] if raw_close is not None else None, day, exact=True)
+    if price is None:
+        return done("no_price")
+    out["price"] = price
+    mv = shares["value"] * factor * price
+    out["market_value"] = mv
+    out["ep"] = float(ni.value) / mv
+    return done("ok")
+
+
+def value_inputs_asof(facts: Mapping[str, Optional[Mapping[str, Any]]], raw_close: pd.DataFrame,
+                      splits: pd.DataFrame, symbols: Iterable[str], day: pd.Timestamp,
+                      params: L8Params = L8Params()) -> pd.DataFrame:
+    """E/P and status for each symbol on ``day``, indexed by symbol."""
+    rows: Dict[str, Dict[str, Any]] = {}
+    for sym in symbols:
+        sym = str(sym)
+        px = raw_close[sym] if sym in raw_close.columns else None
+        sp = splits[sym] if sym in splits.columns else None
+        try:
+            r = earnings_yield_asof(facts.get(sym), px, sp, day, params)
+        except Exception as exc:  # noqa: BLE001 -- one bad filer never stops the pass
+            r = {"ep": float("nan"), "status": "error", "error": str(exc)}
+        rows[sym] = {"ep": r["ep"], "status": r["status"]}
+    return pd.DataFrame.from_dict(rows, orient="index", columns=["ep", "status"])
+
+
+# ---------------------------------------------------------------------------
+# Coverage
+# ---------------------------------------------------------------------------
+
+def _default_peer_groups(sector_by_ticker: Mapping[str, Any]) -> Dict[str, List[str]]:
+    from signals.sector_quality_rank import sector_peer_groups
+
+    return sector_peer_groups(sector_by_ticker)
+
+
+def _sector_key(label: Any) -> str:
+    if label is None or (isinstance(label, float) and math.isnan(label)) or not str(label).strip():
+        return "(no label)"
+    return str(label)
+
+
+def l8_coverage(raw_close: pd.DataFrame, adj_close: pd.DataFrame,
+                universe: Mapping[pd.Timestamp, Sequence[str]],
+                facts: Mapping[str, Optional[Mapping[str, Any]]], sector_of: Mapping[str, Any], *,
+                params: L8Params = L8Params(),
+                peer_groups_fn: Optional[Callable[[Mapping[str, Any]], Dict[str, List[str]]]] = None
+                ) -> List[Dict[str, Any]]:
+    """One coverage row per quarterly signal day: members, each status's
+    count, ``with_sector`` (in a peer group) and ``ranked`` (an E/P and a
+    peer group), plus a per-sector breakdown. Computes no return."""
+    peer_groups_fn = peer_groups_fn or _default_peer_groups
+    cal = pd.DatetimeIndex(adj_close.index)
+    raw = raw_close.reindex(cal)
+    splits = lab_quality.split_index(raw, adj_close, params.split_threshold)
+    rows: List[Dict[str, Any]] = []
+    for s in sorted(pd.Timestamp(d) for d in universe):
+        members = [str(m) for m in universe[s]]
+        if not members:
+            continue
+        inputs = value_inputs_asof(facts, raw, splits, members, s, params)
+        groups = peer_groups_fn({m: sector_of.get(m) for m in members})
+        group_of = {m: g for g, ms in groups.items() for m in ms}
+        row: Dict[str, Any] = {"signal_day": s.strftime("%Y-%m-%d"), "members": len(members)}
+        for st in STATUSES:
+            row[st] = int((inputs["status"] == st).sum())
+        ok = inputs["status"] == "ok"
+        in_group = inputs.index.to_series().map(lambda m: m in group_of)
+        row["with_sector"] = int(in_group.sum())
+        row["ranked"] = int((ok & in_group).sum())
+        row["negative_ep"] = int((ok & in_group & (inputs["ep"] < 0)).sum())
+        by_sector: Dict[str, Dict[str, int]] = {}
+        for m in members:
+            key = _sector_key(sector_of.get(m))
+            cell = by_sector.setdefault(key, {"members": 0, "ranked": 0, "multi_class": 0,
+                                              "ifrs_no_dei_shares": 0})
+            cell["members"] += 1
+            st = inputs.at[m, "status"]
+            if st == "ok" and m in group_of:
+                cell["ranked"] += 1
+            if st in ("multi_class", "ifrs_no_dei_shares"):
+                cell[st] += 1
+        row["by_sector"] = by_sector
+        row["multi_class_names"] = sorted(inputs.index[inputs["status"] == "multi_class"])
+        row["ifrs_no_dei_names"] = sorted(inputs.index[inputs["status"] == "ifrs_no_dei_shares"])
+        rows.append(row)
+    return rows
+
+
+def coverage_by_year(coverage: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """Each status's share of members, averaged over a year's rebalances,
+    with ``ranked`` and ``with_sector`` likewise, and the distinct
+    multi-class and IFRS-without-dei names seen that year (counts)."""
+    if not coverage:
+        return []
+    frame = pd.DataFrame([{k: v for k, v in r.items() if k != "by_sector"} for r in coverage])
+    frame["year"] = pd.to_datetime(frame["signal_day"]).dt.year
+    out: List[Dict[str, Any]] = []
+    for year, g in frame.groupby("year"):
+        denom = g["members"].replace(0, np.nan)
+        row: Dict[str, Any] = {"year": int(year), "rebalances": int(len(g)), "members": float(g["members"].mean())}
+        for c in ("ranked", "with_sector", "negative_ep") + STATUSES:
+            row[c] = float((g[c] / denom).mean())
+        row["multi_class_names"] = len({n for v in g["multi_class_names"] for n in v})
+        row["ifrs_no_dei_names"] = len({n for v in g["ifrs_no_dei_names"] for n in v})
+        out.append(row)
+    return out
+
+
+def coverage_by_sector(coverage: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """Per sector label, pooled over every rebalance: member-rebalances, the
+    share ranked, and the multi-class and IFRS-without-dei counts."""
+    pooled: Dict[str, Dict[str, int]] = {}
+    for r in coverage:
+        for sector, cell in (r.get("by_sector") or {}).items():
+            acc = pooled.setdefault(sector, {"members": 0, "ranked": 0, "multi_class": 0, "ifrs_no_dei_shares": 0})
+            for k in acc:
+                acc[k] += int(cell.get(k, 0))
+    out: List[Dict[str, Any]] = []
+    for sector in sorted(pooled):
+        acc = pooled[sector]
+        out.append({"sector": sector, "member_rebalances": acc["members"],
+                    "ranked": (acc["ranked"] / acc["members"]) if acc["members"] else None,
+                    "multi_class": acc["multi_class"], "ifrs_no_dei_shares": acc["ifrs_no_dei_shares"]})
+    return out

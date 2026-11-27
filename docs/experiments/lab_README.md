@@ -217,6 +217,17 @@ on one bar series, with a re-score tool) once that lands.
   both; their own choices are in [l5_short_term_reversal.md](l5_short_term_reversal.md)
   and [l6_low_volatility.md](l6_low_volatility.md)'s dated notes. Plan:
   `.claude/paper_lab_l5_l9_phase1_implementation_plan.md` (PR 1).
+- 2026-11-27 (phase 1, L7 and L8, before any backtest data was read): their
+  coverage-only passes are `scripts/lab_backtest.py --study l7|l8
+  --coverage-only`, with `validation/lab_events.py` (L7: usable FMP
+  `/earnings` events, coverage by year, the 80% window rule, the split
+  check) and `validation/lab_value.py` (L8: point-in-time E/P coverage by
+  year and by sector). Neither computes a return; their return books wait
+  for each coverage table to be recorded in its study file (plan PR 4). L7's
+  events live in an operator-owned cache file, never the `earnings_events`
+  table. How each study's ambiguous rules are read is in
+  [l7_earnings_drift.md](l7_earnings_drift.md)'s and
+  [l8_value.md](l8_value.md)'s dated notes. Plan: PR 2.
 - 2026-11-25 (phase 1 code review, still before any backtest data was
   read): four corrections to the runner, none of which changes what a study
   asks.
