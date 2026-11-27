@@ -302,6 +302,24 @@ coordinating session; plan `.claude/paper_split_fee_refund_oversell_exclusion_im
    Kelly has no evidence that read (ERROR log). The freeze count, paper outcomes, the post-mortem
    and the Experiments detail count the rows and say so (`exclusions_unreadable`, the existing
    `EXCLUSIONS_UNREADABLE` pattern). Tested.
+   **Batch review #6 (2026-11-27), three fixes** (`tests/test_paper_split_unverified_holding_closes.py`):
+   * *Which closes are marked:* only the unmatched holding's closes
+     (`PaperAccountStore._holding_closes`). A holding re-opened after the old one ended has a new
+     `entry_ts` and is no longer marked with it (it was correctly booked).
+   * *An oversell booked over several closes:* the replay ends at the first close, but the ledger
+     kept selling the same position (same `entry_ts`). Those trailing closes sold shares that no
+     longer existed. Before, the first close was re-booked and the trailing one kept its
+     fabricated P&L, was counted as a separate trade and was never marked. Now nothing is
+     re-booked and the whole holding goes to the unverified path (effect note
+     `closes_after_holding_ended=N`; the reason says oversell). The single-close oversell is
+     still re-booked as before.
+   * *Account reset:* `reset_account` (and `POST /pilots/paper-broker/reset`, which returns 409)
+     is refused while a marker is unresolved (`UnresolvedUnverifiedCloses`, nothing changed). A
+     reset deletes the paper close, but its bridged Kelly row survives and the marker reaches it
+     only through the paper close, so the trade would have re-entered Kelly. Resolve each marker
+     first. A reset then deletes the resolved markers with their closes, because
+     `paper_closed_trades` ids are reused after a full delete and a kept marker would attach to a
+     new, unrelated close.
 
 **Live state.** No unmatched close can be seen from this session (no access to the operator's
 database). The 2026-11-26 check above found 0 applied split rows on the live ledger, and
