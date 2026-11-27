@@ -1047,6 +1047,10 @@ def test_global_kill_switch_still_blocks_sleeves(paper_env, monkeypatch):
 # skip set is pinned in tests/test_paper_pipeline_regime_skip.py).
 _RISK_SKIP_ALLOWED_FILES = frozenset({
     "execution/forward_test_sleeves.py",
+    # Paper-lab sleeves skip the same two regime vetoes (sleeve_risk_skip): the
+    # lab's backtests are not regime-gated, so the paper arm trades the same
+    # rule as its read. Lab ledger only; never main_pipeline or real money.
+    "execution/lab_sleeves.py",
     "execution/module_sleeves.py",
     "execution/rule_arm_sleeves.py",
     "main_orchestrator.py",
