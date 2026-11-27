@@ -472,3 +472,33 @@ on one bar series, with a re-score tool) once that lands.
   commit $75,000; the rest is cushion.
   **3. The guard is unchanged:** (A) Holm with m fixed at 8 and (B) beat the
   L9 lottery's 90th percentile, both required.
+- 2026-11-27 (guard code, lab plan PR 4 part 1; mechanics only, no rule
+  changes; no backtest data was read). Both guards are now computed:
+  `validation/lab_stats.py::holm_step_down` and `::beats_lottery`, with
+  `scripts/lab_guards.py` collecting their inputs from the frozen reads under
+  `OUTPUT_DIR/lab_studies/` (files only; no database, no network, nothing
+  written). `scripts/lab_backtest.py` attaches the result to every L1 to L8
+  read it prints, so a frozen read keeps the Holm run made when it was
+  frozen; `python -m scripts.lab_guards` prints the current standing at any
+  time. How the note above is read, fixed now:
+  1. Holm's family is the eight study files L1 to L8, m = 8 always. A group
+     with no frozen read, an unreadable file or no p counts as p = 1 and
+     cannot pass. A p outside [0, 1] or a group outside the family is an
+     error, never dropped or clamped. Ties sort by study file name; equal
+     p-values always share a verdict. p equal to its threshold passes
+     ("p(j) ≤ 0.05 / (m − j + 1)").
+  2. Guard B is strict: e_t must be higher than the bar, not equal. The bar
+     is L9's frozen 90th percentile for this group's window, and only when
+     that window starts on this group's `comparison_start` and ends on its
+     last d_t day; any mismatch, a missing number or an unreadable file is
+     "unavailable" and does not pass.
+  3. e_t is read only from a read whose control is
+     `lab/control/equal_weight` (its d_t): L5, L6 and, once built, L8. L1,
+     L3 and L7 compare against other controls, so guard B is unavailable for
+     them until their reads also report e_t against the equal-weight arm
+     (lab plan PR 4 part 2). L2 and L4 have no runner yet.
+  4. Order of freezing matters for guard B. L9 computes a group's window only
+     for groups already frozen when L9's own read is frozen, and a frozen
+     read is never re-run. So L9 must be frozen after every group read it
+     benchmarks, or that group's guard B stays unavailable. Not decided
+     here; for the operator to sequence.

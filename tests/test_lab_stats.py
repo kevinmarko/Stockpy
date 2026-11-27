@@ -111,3 +111,102 @@ def test_detectable_gain_matches_lab_readme_numbers():
     assert ls.detectable_sharpe_gain(21.0, 0.9) == pytest.approx(0.24, abs=0.01)
     assert ls.detectable_sharpe_gain(0.0, 0.9) is None
     assert ls.detectable_sharpe_gain(10.0, 1.0) is None
+
+
+# ---------------------------------------------------------------------------
+# The multiple-testing guard (lab_README.md, signed off 2026-11-25)
+# ---------------------------------------------------------------------------
+
+FAMILY = tuple(f"g{i}" for i in range(1, 9))
+
+
+def test_holm_thresholds_are_the_registered_ones():
+    thr = ls.holm_thresholds(8)
+    expected = [0.00625, 0.00714, 0.00833, 0.0100, 0.0125, 0.0167, 0.0250, 0.0500]
+    assert thr == pytest.approx(expected, abs=5e-5)  # the README rounds to 3 significant figures
+    assert thr[0] == 0.05 / 8 and thr[-1] == 0.05
+    with pytest.raises(ValueError):
+        ls.holm_thresholds(0)
+    with pytest.raises(ValueError):
+        ls.holm_thresholds(3, alpha=1.0)
+
+
+def test_holm_hand_worked_example_with_an_early_stop():
+    # Sorted: g1 0.001 (<= .00625 pass), g2 0.006 (<= .00714 pass),
+    # g3 0.009 (> .00833 FAIL) -> g4 0.0101 would clear .0100? no, and
+    # g5 0.012 would clear .0125 on its own but the step-down has stopped.
+    p = {"g1": 0.001, "g2": 0.006, "g3": 0.009, "g4": 0.0101, "g5": 0.012,
+         "g6": 0.3, "g7": 0.6, "g8": 0.9}
+    out = ls.holm_step_down(p, FAMILY)
+    passes = {g: r["passes"] for g, r in out["groups"].items()}
+    assert passes == {"g1": True, "g2": True, "g3": False, "g4": False, "g5": False,
+                      "g6": False, "g7": False, "g8": False}
+    assert out["order"][:3] == ["g1", "g2", "g3"]
+    assert out["groups"]["g5"]["threshold"] == pytest.approx(0.0125)
+    assert out["m"] == 8
+
+
+def test_holm_unread_groups_count_as_p_one_and_m_stays_fixed():
+    # Only one read so far: it faces the strictest threshold, 0.05 / 8.
+    out = ls.holm_step_down({"g3": 0.006}, FAMILY)
+    g3 = out["groups"]["g3"]
+    assert out["m"] == 8 and g3["rank"] == 1 and g3["threshold"] == pytest.approx(0.00625)
+    assert g3["passes"] is True
+    assert ls.holm_step_down({"g3": 0.007}, FAMILY)["groups"]["g3"]["passes"] is False
+    for g in FAMILY:
+        if g != "g3":
+            row = out["groups"][g]
+            assert row == {**row, "p": 1.0, "read": False, "passes": False}
+    # None and non-finite are unread too, never a pass.
+    for bad in (None, float("nan"), float("inf")):
+        r = ls.holm_step_down({"g1": bad}, FAMILY)["groups"]["g1"]
+        assert r["read"] is False and r["passes"] is False
+
+
+def test_holm_a_later_read_never_undoes_an_earlier_pass():
+    first = ls.holm_step_down({"g1": 0.004}, FAMILY)
+    assert first["groups"]["g1"]["passes"]
+    rng = np.random.default_rng(11)
+    for _ in range(200):
+        later = {"g1": 0.004}
+        for g in rng.choice(FAMILY[1:], size=rng.integers(1, 8), replace=False):
+            later[str(g)] = float(rng.uniform(0, 1))
+        assert ls.holm_step_down(later, FAMILY)["groups"]["g1"]["passes"], later
+
+
+def test_holm_ties_share_a_verdict_and_order_is_deterministic():
+    tie = {"g2": 0.007, "g1": 0.007}
+    out = ls.holm_step_down(tie, FAMILY)
+    assert out["order"][:2] == ["g1", "g2"]
+    # 0.007 fails rank 1 (0.00625), so both fail even though rank 2 is 0.00714.
+    assert out["groups"]["g1"]["passes"] is False and out["groups"]["g2"]["passes"] is False
+    both = ls.holm_step_down({"g1": 0.006, "g2": 0.006}, FAMILY)
+    assert both["groups"]["g1"]["passes"] and both["groups"]["g2"]["passes"]
+
+
+def test_holm_refuses_inputs_that_would_change_the_family():
+    with pytest.raises(ValueError, match="outside the fixed family"):
+        ls.holm_step_down({"l9_random_lottery": 0.001}, FAMILY)
+    with pytest.raises(ValueError, match="outside"):
+        ls.holm_step_down({"g1": 1.5}, FAMILY)
+    with pytest.raises(ValueError):
+        ls.holm_step_down({"g1": -0.1}, FAMILY)
+    with pytest.raises(ValueError):
+        ls.holm_step_down({}, ("a", "a"))
+    with pytest.raises(ValueError):
+        ls.holm_step_down({}, ())
+
+
+def test_holm_boundary_p_equal_to_threshold_passes():
+    out = ls.holm_step_down({"g1": 0.05 / 8}, FAMILY)
+    assert out["groups"]["g1"]["passes"] is True
+
+
+def test_beats_lottery_is_strict_and_fails_closed():
+    assert ls.beats_lottery(0.031, 0.03)["passes"] is True
+    assert ls.beats_lottery(0.03, 0.03)["passes"] is False  # "higher than", not "at least"
+    assert ls.beats_lottery(-0.01, -0.02)["passes"] is True
+    for e, bar in ((None, 0.01), (0.05, None), (float("nan"), 0.01), (0.05, float("inf")), (True, 0.0)):
+        out = ls.beats_lottery(e, bar)
+        assert out["passes"] is False and out["measurable"] is False
+        assert out["reason"].startswith("unavailable")

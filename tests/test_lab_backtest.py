@@ -478,3 +478,35 @@ def test_empty_edgar_results_are_retried_not_cached(tmp_path):
     second = bt.load_edgar_facts(["A", "B"], flaky, cache)
     assert calls == ["B"]  # A came from the cache; B is asked again
     pd.testing.assert_frame_equal(second["A"], good)
+
+
+# ---------------------------------------------------------------------------
+# The multiple-testing guard beside every read (lab_README.md, 2026-11-25)
+# ---------------------------------------------------------------------------
+
+def test_dry_run_prints_both_guards_for_this_group_only(env, capsys):
+    bt.main(_argv(env, "--no-gate"), fetch=env["fetch"])
+    out = capsys.readouterr().out
+    assert "Multiple-testing guard (Holm m = 8" in out
+    assert "l1_momentum: Holm rank" in out
+    assert "l3_quality: Holm" not in out  # only this group's line beside its read
+    # L1's control is the raw book, not equal_weight: guard B is unavailable, never a pass.
+    assert "not lab/control/equal_weight" in out
+    assert "both: no" in out
+
+
+def test_frozen_read_keeps_its_holm_run_and_others_see_it(env):
+    argv = [a for a in _argv(env, "--no-gate", "--freeze") if a not in ("--n-draws", "300")]
+    bt.main(argv, fetch=env["fetch"])
+    frozen = json.loads((env["out"] / "lab_studies" / "l1_momentum_backtest.json").read_text())
+    g = frozen["guards"]
+    assert g["m"] == 8 and g["family"] == list(bt.LOTTERY_GROUP_FILES)
+    row = g["groups"]["l1_momentum"]
+    assert row["read"] == "this read (not frozen yet)"
+    assert row["holm"]["p"] == frozen["primary_read"]["d_t"]["p_better"]
+    assert row["lottery"]["passes"] is False
+    from scripts import lab_guards
+
+    later = lab_guards.guard_report(env["out"])
+    assert later["groups"]["l1_momentum"]["read"] == "frozen"
+    assert later["groups"]["l1_momentum"]["holm"]["p"] == row["holm"]["p"]
