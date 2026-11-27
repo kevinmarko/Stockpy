@@ -565,6 +565,19 @@ class PaperCorporateActionCheck(Base):
 UNVERIFIED_SOURCE_SPLIT_UNMATCHED = "paper_split_unmatched"
 
 
+class UnresolvedUnverifiedCloses(RuntimeError):
+    """``reset_account`` refused: these unverified-close markers are still
+    unresolved (``trade_ids``). See ``PaperAccountStore.reset_account``."""
+
+    def __init__(self, trade_ids: List[int]):
+        self.trade_ids = list(trade_ids)
+        super().__init__(
+            f"paper account reset refused: {len(self.trade_ids)} unverified close(s) are unresolved "
+            f"(paper trade ids {self.trade_ids}). Resolve each with "
+            "PaperAccountStore.resolve_unverified_close first: a reset would delete the paper close "
+            "while its Kelly ledger row stays, letting the unverified trade back into Kelly.")
+
+
 class PaperTradeExclusion(Base):
     """A paper close whose booked result could not be verified, excluded from
     the track record (freeze count, probe gate) and from Kelly until the
@@ -1827,16 +1840,35 @@ class PaperAccountStore:
 
     def reset_account(self, starting_cash: Optional[float] = None) -> None:
         """
-        Deletes all PaperPosition and PaperOrder rows. Resets cash balance to
-        `starting_cash` if provided, otherwise to this ledger's seed (the
-        constructor's ``starting_cash``, else FMP_PAPER_STARTING_CASH).
+        Deletes all PaperPosition, PaperOrder and PaperClosedTrade rows. Resets
+        cash balance to `starting_cash` if provided, otherwise to this ledger's
+        seed (the constructor's ``starting_cash``, else FMP_PAPER_STARTING_CASH).
+
+        Refused (:class:`UnresolvedUnverifiedCloses`, nothing changed) while an
+        unverified-close marker is unresolved (batch review #6, item 1): the
+        reset deletes the paper close, but its bridged Kelly row in
+        ``transactions_store`` survives, and the marker reaches that row only
+        through the paper close, so the unverified trade would silently
+        re-enter Kelly. Resolve each marker first
+        (``resolve_unverified_close``). Resolved markers are deleted with the
+        closes they describe: ``paper_closed_trades`` ids are reused after a
+        full delete (no AUTOINCREMENT), and a kept marker would otherwise
+        attach to a new, unrelated close with the same id.
         """
         if self._readonly:
             raise RuntimeError("Cannot reset account in readonly mode.")
 
         cash_value = starting_cash if starting_cash is not None else self._seed_cash()
+        has_markers = self._has_table(PaperTradeExclusion.__tablename__)
 
         with session_scope(self.Session) as session:
+            if has_markers:
+                open_ids = [int(m.trade_id) for m in session.query(PaperTradeExclusion.trade_id)
+                            .filter(PaperTradeExclusion.resolved_at.is_(None))
+                            .order_by(PaperTradeExclusion.trade_id)]
+                if open_ids:
+                    raise UnresolvedUnverifiedCloses(open_ids)
+                session.query(PaperTradeExclusion).delete()
             session.query(PaperPosition).delete()
             session.query(PaperOrder).delete()
             session.query(PaperClosedTrade).delete()
@@ -3238,14 +3270,42 @@ class PaperAccountStore:
             .all()
         )
 
+    @staticmethod
+    def _holding_closes(all_closes: List["PaperClosedTrade"], n_reductions: int,
+                        ended: bool) -> Tuple[List["PaperClosedTrade"], int]:
+        """The post-ex closes (``_post_ex_closes``) that belong to the holding
+        the replay rebuilt, and how many of them came AFTER it really ended.
+
+        Not ``ended``: the replay saw one continuous holding through every
+        fill, so every post-ex close is one of its reductions. ``ended``: the
+        first ``n_reductions`` closes, plus every later close the ledger still
+        booked against the same position (same ``entry_ts`` and side as the
+        close that ended it: the ledger resets ``entry_ts`` only when it
+        re-opens from flat). Such a trailing close sold (or covered) shares
+        that no longer existed: a missed reverse split's oversell spread over
+        several closes (batch review #6, item 2). A holding re-opened after it
+        ended has a new ``entry_ts`` and is left out (item 3)."""
+        if not ended or n_reductions <= 0:
+            return list(all_closes), 0
+        head = list(all_closes[:n_reductions])
+        if len(head) < n_reductions:
+            return head, 0
+        last = head[-1]
+        trailing = [t for t in all_closes[n_reductions:]
+                    if t.entry_ts == last.entry_ts and str(t.side or "").lower() == str(last.side or "").lower()]
+        return head + trailing, len(trailing)
+
     def _correct_old_basis_closes(self, session, sym: str, sid: str, ex_start: datetime,
                                   reductions: List[Dict[str, float]],
                                   ended: bool = False) -> Optional[List[Dict[str, Any]]]:
         """Re-book each post-ex close of this holding as the replay saw it.
         The closes (``_post_ex_closes``) are matched to the replay's
         reductions in time order; a count or booked-quantity mismatch corrects
-        nothing (None). Closes after the last reduction (a new holding opened
-        after this one ended) are left alone.
+        nothing (None). Closes after the last reduction of a new holding
+        opened after this one ended are left alone; a close the ledger still
+        booked against this position after it really ended (an oversell
+        spread over several closes) also corrects nothing (None), so the
+        caller marks the holding unverified (``_holding_closes``).
 
         Per close: ``entry_price`` = the new-basis average cost, ``qty`` = the
         qty really closed, ``realized_pnl`` re-derived with the booked costs
@@ -3270,8 +3330,15 @@ class PaperAccountStore:
         correction is refused or fails, the paper correction stands and the
         row is reported as ``kelly_row_correction_failed`` (flagged for
         review, never silent)."""
-        closes = self._post_ex_closes(session, sym, sid, ex_start)[:len(reductions)]
+        all_closes = self._post_ex_closes(session, sym, sid, ex_start)
+        closes = all_closes[:len(reductions)]
         if len(closes) != len(reductions):
+            return None
+        if self._holding_closes(all_closes, len(reductions), ended)[1]:
+            # The ledger booked closes against this position after it really
+            # ended (an oversell spread over several closes): those cannot be
+            # re-booked from the replay, so nothing is corrected and the
+            # holding's closes go to the unverified path (batch review #6).
             return None
         for t, r in zip(closes, reductions):
             if abs(float(t.qty) - r["booked"]) > max(1e-6, 1e-6 * r["booked"]):
@@ -3353,8 +3420,10 @@ class PaperAccountStore:
         return out
 
     def _mark_unverified_closes(self, session, sym: str, ex: str, sid: str, ex_start: datetime,
-                                reductions: List[Dict[str, float]], now: datetime) -> int:
-        """Mark every post-ex close of an unmatched holding as UNVERIFIED
+                                reductions: List[Dict[str, float]], now: datetime,
+                                ended: bool = False) -> int:
+        """Mark every close of an unmatched holding (``_holding_closes``: not
+        those of a holding re-opened after it ended) as UNVERIFIED
         (``PaperTradeExclusion``), in the split's own transaction (operator
         decision 2026-11-26): the replay could not tie them to the order
         history, so their booked qty and P&L (old share basis; possibly a
@@ -3362,14 +3431,16 @@ class PaperAccountStore:
         count, the probe gate and Kelly leave them out, with the reason, until
         ``resolve_unverified_close``. An already-marked close keeps its row.
         Returns the number of closes newly marked."""
-        oversell = any(r["booked"] > r["qty"] + _QTY_EPSILON for r in reductions)
+        holding, trailing = self._holding_closes(
+            self._post_ex_closes(session, sym, sid, ex_start), len(reductions), ended)
+        oversell = trailing > 0 or any(r["booked"] > r["qty"] + _QTY_EPSILON for r in reductions)
         kind = ("the replay shows an oversell (more shares sold than held: a missed reverse split)"
                 if oversell else "the close stays on the pre-split share basis")
         reason = (f"unverified close: late split {sym} ex {ex} could not be matched to the order "
                   f"history; {kind}. Excluded from the track record and Kelly until resolved "
                   "(PaperAccountStore.resolve_unverified_close).")
         marked = 0
-        for t in self._post_ex_closes(session, sym, sid, ex_start):
+        for t in holding:
             if session.get(PaperTradeExclusion, int(t.trade_id)) is not None:
                 continue
             session.add(PaperTradeExclusion(
@@ -3643,8 +3714,14 @@ class PaperAccountStore:
                                                        ended=bool(replay.get("ended")))
                 if fixed is None:
                     notes.append(f"closed_trades_unmatched={len(replay['reductions'])}")
+                    ended = bool(replay.get("ended"))
+                    trailing = self._holding_closes(
+                        self._post_ex_closes(session, sym, sid, ex_start),
+                        len(replay["reductions"]), ended)[1]
+                    if trailing:
+                        notes.append(f"closes_after_holding_ended={trailing}")
                     marked = self._mark_unverified_closes(session, sym, ex, sid, ex_start,
-                                                          replay["reductions"], now)
+                                                          replay["reductions"], now, ended=ended)
                     notes.append(f"unverified_closes_excluded={marked}")
                     logger.error(
                         "Paper split %s %s: %d close(s) of %s after the ex-date could not be matched "

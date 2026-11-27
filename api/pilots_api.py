@@ -6892,10 +6892,15 @@ def get_paper_broker_bridge_metrics() -> dict[str, Any]:
 
 @app.post("/pilots/paper-broker/reset", dependencies=[Depends(require_command_token), Depends(require_paper_broker_writes_enabled)])
 def post_paper_broker_reset(body: Optional[PaperBrokerResetRequest] = None) -> Dict[str, Any]:
-    from data.paper_account_store import PaperAccountStore
+    from data.paper_account_store import PaperAccountStore, UnresolvedUnverifiedCloses
     store = PaperAccountStore()
     starting_cash = body.cash if body and body.cash is not None else None
-    store.reset_account(starting_cash=starting_cash)
+    try:
+        store.reset_account(starting_cash=starting_cash)
+    except UnresolvedUnverifiedCloses as exc:
+        # Nothing was reset: an unresolved unverified close would re-enter
+        # Kelly once its paper row is deleted (batch review #6, item 1).
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     acc = store.get_account()
     return {"status": "ok", "message": "Paper account reset", "cash": acc.cash}
 
