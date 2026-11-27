@@ -3204,8 +3204,9 @@ class PaperAccountStore:
         giving each post-ex close its new-basis entry price. Returns
         ``{"final": (qty, avg) | None, "reductions": [{qty, entry, booked}],
         "ended": bool}`` (``final`` None and ``ended`` True when that holding
-        was closed out after the ex-date), or None when it cannot be rebuilt
-        exactly."""
+        was closed out after the ex-date; then ``fills_after_end`` counts the
+        fills the ledger booked after that point), or None when it cannot be
+        rebuilt exactly."""
         events = self._ca_events_after(session, sym, sid, ex_start, need_price=True)
         if events is None:
             return None
@@ -3251,7 +3252,8 @@ class PaperAccountStore:
         # it sold the 100 it thought it had of a 1-for-10).
         reductions: List[Dict[str, float]] = []
         ended = False
-        for _ts, _o, kind, a, px in events:
+        after_end = 0
+        for i_ev, (_ts, _o, kind, a, px) in enumerate(events):
             if kind == "split":
                 q *= a
                 continue
@@ -3266,11 +3268,15 @@ class PaperAccountStore:
             reductions.append({"qty": closed, "entry": avg_now, "booked": abs(a)})
             if abs(a) >= abs(q) - _QTY_EPSILON:   # flat or oversold: this holding ended
                 ended = True
+                # Fills the ledger booked after the real holding ended: the
+                # caller needs to know whether today's position is entirely
+                # phantom shares (none) or mixes in later trades.
+                after_end = sum(1 for e in events[i_ev + 1:] if e[2] == "fill")
                 break
             c *= (q + a) / q
             q += a
         if ended:
-            return {"final": None, "reductions": reductions, "ended": True}
+            return {"final": None, "reductions": reductions, "ended": True, "fills_after_end": after_end}
         # Still held after replaying every fill. With ``pos`` None the ledger
         # closed it on the old share count (e.g. it sold the 100 shares it
         # thought it had of a 4-for-1): the other split shares are still owned.
@@ -3321,7 +3327,8 @@ class PaperAccountStore:
 
     def _correct_old_basis_closes(self, session, sym: str, sid: str, ex_start: datetime,
                                   reductions: List[Dict[str, float]],
-                                  ended: bool = False) -> Optional[List[Dict[str, Any]]]:
+                                  ended: bool = False,
+                                  ending_extra_cost: float = 0.0) -> Optional[List[Dict[str, Any]]]:
         """Re-book each post-ex close of this holding as the replay saw it.
         The closes (``_post_ex_closes``) are matched to the replay's
         reductions in time order; a count or booked-quantity mismatch corrects
@@ -3353,7 +3360,12 @@ class PaperAccountStore:
         decision 2026-11-26): ``kelly_row_corrected`` = its trade id. If that
         correction is refused or fails, the paper correction stands and the
         row is reported as ``kelly_row_correction_failed`` (flagged for
-        review, never silent)."""
+        review, never silent).
+
+        ``ending_extra_cost`` is charged to the close that ended the holding
+        (its P&L, and its Kelly row): the entry fees still held on a phantom
+        remainder the caller removes (batch review #7). They were paid in
+        cash on real shares, all of which that close sold."""
         all_closes = self._post_ex_closes(session, sym, sid, ex_start)
         closes = all_closes[:len(reductions)]
         if len(closes) != len(reductions):
@@ -3379,6 +3391,9 @@ class PaperAccountStore:
             # Costs as booked: realized = gross - costs (gross side-aware).
             gross_old = (exit_px - old_entry) * booked if is_long else (old_entry - exit_px) * booked
             costs = gross_old - old_pnl
+            is_ending = ended and i == len(reductions) - 1
+            extra_cost = float(ending_extra_cost) if is_ending else 0.0
+            costs += extra_cost
             gross_new = (exit_px - new_entry) * qty if is_long else (new_entry - exit_px) * qty
             excess = booked - qty
             cash_adj = 0.0
@@ -3417,7 +3432,7 @@ class PaperAccountStore:
             t.realized_pnl = new_pnl
             notional = abs(new_entry) * qty
             t.realized_pnl_pct = t.realized_pnl / notional if notional >= 1e-12 else None
-            partial = not (ended and i == len(reductions) - 1)
+            partial = not is_ending
             if has_partial:
                 t.partial_close = partial
             new_entry_ts = None
@@ -3438,6 +3453,7 @@ class PaperAccountStore:
                         "cash_adjustment": cash_adj, "old_commission": old_comm,
                         "new_commission": _finite_float(t.commission), "fee_refund": fee_refund,
                         "fee_refund_unrecorded": fee_refund_unrecorded, "partial_close": partial,
+                        "phantom_entry_fees_charged": extra_cost,
                         "kelly_row_corrected": kelly_ok,
                         "kelly_row_correction_failed": kelly_failed,
                         "kelly_row_correction_error": kelly_error})
@@ -3733,9 +3749,35 @@ class PaperAccountStore:
                 _skip("fills_after_ex_date_unreconstructable")
                 return
             notes.append("rebased_through_post_ex_fills")
+            # The real holding ended (a missed reverse split sold every real
+            # share) but the ledger still holds shares: those do not exist,
+            # and selling them later would book fabricated P&L that nothing
+            # marks (batch review #7). A long remainder with no fills after
+            # the end is all phantom: the closes are re-booked, its leftover
+            # entry fees go to the ending close, and the position is removed.
+            # Anything else (a short, or later fills mixed in) cannot be
+            # separated, so nothing is re-booked and the closes go to the
+            # unverified path; the position stays for the operator.
+            phantom_qty = (float(pos.qty) if (replay.get("ended") and pos is not None
+                                              and abs(float(pos.qty)) >= _QTY_EPSILON) else 0.0)
+            phantom_clean = phantom_qty > 0.0 and not replay.get("fills_after_end")
+            phantom_fees = 0.0
+            if phantom_clean:
+                phantom_fees = _finite_float(pos.entry_fees)
+                phantom_fees = phantom_fees if phantom_fees is not None and phantom_fees > 0.0 else 0.0
+            if phantom_qty and not phantom_clean:
+                notes.append(f"ledger_holds_shares_after_holding_ended={phantom_qty:.6g}")
             if replay["reductions"]:
-                fixed = self._correct_old_basis_closes(session, sym, sid, ex_start, replay["reductions"],
-                                                       ended=bool(replay.get("ended")))
+                fixed = None
+                if not (phantom_qty and not phantom_clean):
+                    fixed = self._correct_old_basis_closes(session, sym, sid, ex_start, replay["reductions"],
+                                                           ended=bool(replay.get("ended")),
+                                                           ending_extra_cost=phantom_fees)
+                if fixed is None and phantom_clean:
+                    # Re-booking failed: keep the position, mark the closes
+                    # (same as a short or mixed remainder).
+                    notes.append(f"ledger_holds_shares_after_holding_ended={phantom_qty:.6g}")
+                    phantom_clean = False
                 if fixed is None:
                     notes.append(f"closed_trades_unmatched={len(replay['reductions'])}")
                     ended = bool(replay.get("ended"))
@@ -3774,6 +3816,21 @@ class PaperAccountStore:
                             notes.append(f"oversold_fees_refunded={refunded:.2f}")
                         if any(c["fee_refund_unrecorded"] for c in oversold):
                             notes.append("oversold_fee_unrecorded")
+            if phantom_clean:
+                notes.append(f"phantom_shares_removed={phantom_qty:.6g}")
+                if phantom_fees > 0.0:
+                    notes.append(f"phantom_entry_fees_charged={phantom_fees:.2f}")
+                logger.error(
+                    "Paper split %s %s: %s still held %.6g shares after the real holding ended "
+                    "(missed reverse split); they do not exist and were removed (entry fees %.2f "
+                    "charged to the ending close).", sym, ex, sid, phantom_qty, phantom_fees)
+                session.delete(pos)
+                pos = None
+            elif phantom_qty:
+                logger.error(
+                    "Paper split %s %s: %s still holds %.6g shares after the real holding ended, "
+                    "and they cannot be separated from later trades; position left for operator "
+                    "review, closes excluded until resolved.", sym, ex, sid, phantom_qty)
             final_open = replay["final"] is not None
             if final_open and pos is None:
                 # Reinstate the split shares the old share count closed out of

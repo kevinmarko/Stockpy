@@ -84,3 +84,11 @@ def test_coverage_only_flag_rules(env, capsys):  # noqa: F811
 def test_run_price_study_refuses_other_studies(env):  # noqa: F811
     with pytest.raises(ValueError):
         bt.run_price_study("l1", {}, {}, None)
+
+
+def test_coverage_turnover_skips_the_volatility_warm_up(env, capsys):  # noqa: F811
+    """Batch review #7: L6's empty warm-up fills are not counted as names held."""
+    bt.main(_argv(env, "l6", "--coverage-only", "--json"), fetch=env["fetch"])
+    rep = json.loads(capsys.readouterr().out)
+    m = rep["membership"]["low_vol"]
+    assert m["min_names_held"] is not None and m["min_names_held"] > 0
