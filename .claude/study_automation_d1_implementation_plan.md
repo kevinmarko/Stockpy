@@ -1,6 +1,6 @@
 # Study automation D1: M1's automatic read and the rule-study queue
 
-Status: **PLAN, awaiting review** (2026-11-27). Parent plan: `.claude/study_automation_implementation_plan.md`
+Status: **APPROVED** (2026-11-27; operator answers at the end). Parent plan: `.claude/study_automation_implementation_plan.md`
 section D (approved 2026-11-27). "Everything else" tier: no production code until this is approved.
 
 D1 has two pieces:
@@ -482,3 +482,22 @@ Robinhood, queue-mode or credential key is touched. The timer plist changes, and
    file says the script shows progress only, but does not say the screens must hide this. **Recommended:**
    until M1 is frozen, show those numbers over trips entered on or before 2026-11-27 only, labelled as
    seen data, plus M1's progress. The dynamic weights' machine input stays as it is.
+
+## Operator answers (2026-11-27)
+Status: **APPROVED** (2026-11-27), with these answers.
+1. **Strict registered queue order: yes.** A head study that cannot activate holds the queue.
+2. **S4 and S6 do not pause on the ATR multiple and do not block S2's adoption.** Fixed in each D2 plan
+   with a dated note in the study file before activation. S5 still waits for S2 (D1).
+3. **M1 bootstrap:** a draw with an empty group is dropped and counted; a module with more than 1% of
+   draws dropped is UNDERPOWERED. Recorded as a dated note in `docs/experiments/m1_module_sleeves.md`
+   before any M1 data is read (PR 1).
+4. **After S3's shadow read freezes, its rule-arm paper sleeves stop new entries** and only manage their
+   open positions to exit. This is a paper-trading change: it goes in PR 2 with the frozen-study rule, with
+   a dated note in `docs/experiments/s3_entry_rules.md` and the RUNBOOK.
+5. **Hide M1's sample until its read freezes.** The Experiments rows, the Paper Outcomes panel and the
+   sleeve drawer show module-vs-control numbers only on trips entered by 2026-11-27, labelled as
+   already-seen data; M1's verdict appears once frozen. PR 3. Any API endpoint that serves
+   post-registration module excess hides it **server-side**, not only in the UI.
+- The disclosures stay in M1's dated note: `signals/dynamic_weights.py` feeds sleeve excess into the live
+  weights; the sleeves trade pre/post sessions; two context items (entries against plan, HMM regime
+  share) are unmeasurable.
