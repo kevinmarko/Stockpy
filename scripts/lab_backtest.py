@@ -769,7 +769,8 @@ def run_lottery_study(data: Dict[str, Any], u: Dict[str, Any], cost_model: Any, 
 
     With ``coverage_only`` the report holds each strategy's membership counts
     and name turnover, and no returns. Otherwise: each strategy's summary over
-    the full window (from the latest first fill among the 20 and the control),
+    the full window (from the session after the latest first fill among the 20
+    and the control),
     and the null distribution, with every strategy gated on that window's own
     days, over the full window, 2015 on, and each frozen real group's own
     window. Never a verdict: L9 is a benchmark.
@@ -862,7 +863,7 @@ def lottery_lines(report: Dict[str, Any]) -> List[str]:
         lines.append(f"equal_weight: {ew['fills']} fills, {_fmt(ew['mean_names_held'], digits=1)} names held on average")
     else:
         lines.append(f"Full window from {report.get('comparison_start') or 'unavailable'} "
-                     "(the latest first fill among the 20 and the control)")
+                     "(the session after the latest first fill among the 20 and the control)")
         for label, w in report["windows"].items():
             e = w["statistics"]["e_t_mean_annualized"]
             sh = w["statistics"]["sharpe"]

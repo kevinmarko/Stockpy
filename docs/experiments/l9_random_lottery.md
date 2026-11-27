@@ -197,8 +197,10 @@ signal close.
      equal weight, including names kept from the old book.
   9. Costs: `TieredCostModel` at the as-traded close with the $5,000 arm
      notional, as for every lab arm.
-  10. Windows: the "full window" runs from the latest first fill among the
-      20 strategies and the control to the last bar, so all 20 values cover
+  10. Windows: the "full window" runs from the session after the latest
+      first fill among the 20 strategies and the control (on a fill day an
+      arm has earned nothing yet and pays its buy-in; the same rule as L5
+      and L6, batch review #7) to the last bar, so all 20 values cover
       the same days. "2015 to 2026" starts at the later of 2015-01-01 and
       that day. A real group's window runs from the later of its frozen
       read's `comparison_start` and that day, to its d_t end. Only those two

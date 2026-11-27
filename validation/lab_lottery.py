@@ -56,7 +56,7 @@ from validation import lab_books
 from validation.lab_books import BookResult, _DEGENERATE_STD, _equal_weights, fill_days, rank_members, simulate_book
 from validation.lab_price_books import (
     EQUAL_WEIGHT_SLEEVE_ID,
-    _from_first_holding,
+    from_first_holding,
     equal_weight_schedule,
     name_turnover,
     universe_asof,
@@ -352,8 +352,9 @@ def build_lottery_books(
     e_t baseline), all net of costs. Costs price each trade at the as-traded
     close (``trade_prices``, default ``bars.raw_close``).
 
-    ``common_start`` is the latest first fill among the strategies and the
-    control: the full window over which the 20 values are comparable.
+    ``common_start`` is the session after the latest first fill among the
+    strategies and the control: the full window over which the 20 values
+    are comparable, with every arm already invested.
     """
     strategies = list(strategies) if strategies is not None else draw_strategies()
     closes = bars.adj_close
@@ -362,12 +363,18 @@ def build_lottery_books(
     sch = lottery_schedules(bars, universe, strategies, exec_lag)
     books: Dict[str, BookResult] = {}
     for strat in strategies:
-        books[strat.id] = simulate_book(strat.id, closes, _from_first_holding(sch["schedules"][strat.id]),
+        books[strat.id] = simulate_book(strat.id, closes, from_first_holding(sch["schedules"][strat.id]),
                                         cost_model, sleeve_cash, tp)
     books["equal_weight"] = simulate_book("equal_weight", closes, equal_weight_schedule(cal, universe, exec_lag),
                                           cost_model, sleeve_cash, tp)
     starts = {k: b.start for k, b in books.items()}
-    common = None if any(v is None for v in starts.values()) else max(starts.values())
+    common = None
+    if not any(v is None for v in starts.values()):
+        # The session after the latest first fill: on its fill day an arm
+        # earns nothing yet and pays its buy-in, so every strategy and the
+        # control are invested from here (as L5/L6, batch review #7).
+        later = cal[cal > max(starts.values())]
+        common = pd.Timestamp(later[0]) if len(later) else None
     return {"books": books, "starts": starts, "common_start": common, "log": sch["log"],
             "schedules": sch["schedules"], "strategies": strategies,
             "control_sleeve_id": EQUAL_WEIGHT_SLEEVE_ID}

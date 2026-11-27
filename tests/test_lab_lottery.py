@@ -260,7 +260,9 @@ def test_registered_books_against_the_equal_weight_control():
     books = built["books"]
     assert set(books) == {f"R{i:02d}" for i in range(1, 21)} | {"equal_weight"}
     assert built["control_sleeve_id"] == "lab/control/equal_weight"
-    assert built["common_start"] == max(b.start for b in books.values())
+    latest = max(b.start for b in books.values())
+    idx = books["equal_weight"].returns.index
+    assert built["common_start"] == idx[idx > latest][0]  # the session after: every arm invested
     ew = books["equal_weight"]
     assert all(len(v) == 60 for v in ew.holdings.values())
     for s in built["strategies"]:

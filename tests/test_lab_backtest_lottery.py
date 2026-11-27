@@ -79,8 +79,8 @@ def test_read_reports_the_distribution_and_gates_every_strategy(env, capsys):  #
     assert isinstance(full["p90_e_t_mean_annualized"], float)
     assert full["statistics"]["e_t_mean_annualized"]["n"] == 20
     assert rep["windows"]["2015+"]["gate"]["passed"] == 20
-    # The full window starts at the latest first fill (an L = 252 strategy or later).
-    assert rep["comparison_start"] == max(rep["first_fills"].values())
+    # The full window starts the session after the latest first fill.
+    assert rep["comparison_start"] > max(rep["first_fills"].values())
 
 
 def test_frozen_group_windows_are_read_for_their_dates_only(env, capsys):  # noqa: F811
