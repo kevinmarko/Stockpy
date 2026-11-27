@@ -44,10 +44,16 @@ pre_compute(universe_df, context):
     1. For each symbol, read raw factor inputs from dashboard_df:
        book_to_market, earnings_yield, quality_factor_score,
        low_vol_score, log_market_cap
-    2. EXCLUDE tickers with market_cap < MULTIFACTOR_MICROCAP_THRESHOLD from z-scoring
-       (they stay in the universe but receive a neutral 0.0 score)
-    3. Z-score each factor across the remaining universe; winsorise at ±3
-    4. Average factors into Multifactor_Composite per symbol; re-clip to ±3
+    2. EXCLUDE tickers with a KNOWN market_cap < MULTIFACTOR_MICROCAP_THRESHOLD
+       from z-scoring (they stay in the universe but receive a neutral 0.0 score)
+    3. Z-score each factor across the known-cap, non-microcap population;
+       winsorise at ±3. A name with NO reported market cap is not in that
+       population (it never moves anyone's mean/std) but is z-scored against
+       the population's statistics for Value / Quality / Low-Vol; its Size Z is
+       NaN (never ranked as a zero cap)
+    4. Average the AVAILABLE factors into Multifactor_Composite per symbol
+       (a NaN factor is skipped and the mean renormalises over the rest);
+       re-clip to ±3
     5. Write composite back to context.multifactor_scores[symbol]
 
 compute(row, context):
@@ -102,13 +108,20 @@ Microcap tickers:
 - Receive `Multifactor_Composite = 0.0` (neutral) from this module specifically.
 - Are never assigned a fabricated score.
 
-**No market cap reported (NaN) is not a microcap** (fixed 2026-11-25, signals sweep P3). It used
-to be `fillna(0.0) < threshold`, i.e. labelled "microcap". It now has its own bucket: the entry
-carries `excluded_unknown_market_cap = True` (and `excluded_microcap = False`), the name is still
-left out of the z-scoring population (no size tilt, no effect on anyone else's z-scores), and
-`compute()` returns 0.0 with a DETAIL line "Market cap not reported for …", flagged by `is_missing_input`.
-Scoring such a name on value/quality/low-vol alone is an operator decision (a missing cap is often
-a tiny name), not made here.
+**No market cap reported (NaN or non-finite) is not a microcap, and is now scored** (label fixed
+2026-11-25, signals sweep P3; scoring changed 2026-11-26 by operator decision). It used to be
+`fillna(0.0) < threshold`, i.e. labelled "microcap"; for one day it had its own bucket but still
+scored 0.0. It now has its own bucket AND a score: the entry carries
+`excluded_unknown_market_cap = True` (and `excluded_microcap = False`); Value, Quality and Low-Vol are
+z-scored against the known-cap population's mean/std (the name is not in that population, so the
+z-scores of every name WITH a cap are bit-identical to before); `Size_Z` is NaN, so the composite
+is the mean over the factors it does have (graduated degrade, CLAUDE.md); `compute()` returns
+`tanh(composite/2)` and appends "size factor unavailable (market cap not reported for <T>), composite
+renormalised over the other factors" to the explanation (`Size=n/a`). A name with no other factor
+either keeps the NaN-composite neutral 0.0 (`is_missing_input`). A missing cap is often a tiny
+name: it is now scored on the other three factors anyway, the operator's call. Both the per-ticker
+`compute()` and the base-class vectorized fallback share one code path, so they agree.
+A real microcap (cap known and below the threshold) is still excluded.
 
 **Duplicate `Symbol` rows** (fixed 2026-11-25, sweep P2): the row with the most measured inputs is
 kept (earliest on a tie, so a NaN-filled duplicate never wins) and the dropped symbols are logged at
@@ -120,6 +133,7 @@ WARNING; everyone else scores. It used to raise `ValueError`.
 
 | Failure | Behaviour |
 |---------|-----------|
+| Name with no reported market cap | Scored on Value / Quality / Low-Vol only (Size left out, composite renormalised); explanation says the size factor was unavailable. Never ranked as a zero cap, never part of the z-scoring population. |
 | Universe has < 2 non-microcap tickers | Z-scoring is meaningless. Composite defaults to 0.0 for all tickers. |
 | `pb_ratio` or `pe_ratio` not available (yfinance NaN) | `book_to_market` and/or `earnings_yield` are NaN. Composite uses only available factors. If all four factors are NaN, composite = 0.0. |
 | `realized_vol_60d` not available (< 60 bars) | `low_vol_score = NaN`. Composite built from remaining 3 factors. |
@@ -163,6 +177,22 @@ gating exposure whenever `SPY < SMA(200)`.
 | DSR | 1.000 (shortcut) | 1.000 (shortcut) | > 0.95 ✅ |
 | MaxDD | 34.0% | **21.1%** | < 30% ✅ (was FAIL) |
 | `deployable` | False | **True** | |
+
+### 2026-11-26: does the no-market-cap change affect validation?
+
+- **`multifactor_lowvol_size`** (`_build_lowvol_size_adapter`): **no.** The adapter has its own
+  vectorised Low-Vol + Size z-score (`_xsec_zscore`) and does not call `MultifactorSignal`; a
+  ticker with no shares snapshot already drops out of the Size cross-section there (NaN Size).
+  Its recorded results above stand.
+- **`signal_replay_balanced_blend`** and anything built on `_signal_replay_panel`
+  (`scripts/refresh_validations.py::_compute_signal_replay_panel`, the paper-rules replay): **yes,
+  they could change.** The replay registers the live `MultifactorSignal`, builds `Market Cap` from
+  point-in-time EDGAR `market_cap` (NaN wherever the PIT frame has none) and calls `pre_compute` +
+  `compute` per (ticker, date). Those NaN-cap rows scored 0.0 before; they now carry a composite
+  on the other factors, so the multifactor module's replayed scores, the blend's final scores and
+  hence PBO / DSR / Sharpe / MaxDD can move. **No validation was run for this change**; the stored
+  numbers for those strategies predate it and are stale until `python -m scripts.refresh_validations
+  --strategies signal_replay_balanced_blend` is re-run (operator action).
 
 See [PR #310](https://github.com/kevinmarko/Stockpy/pull/310) and
 [`docs/VALIDATION_STRATEGY_FIX_LOG.md`](../VALIDATION_STRATEGY_FIX_LOG.md) for the

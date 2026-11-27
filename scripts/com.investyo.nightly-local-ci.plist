@@ -10,9 +10,11 @@
   nightly.yml workflow) in this checkout, as it is (no fetch or pull).
   There is no GitHub Actions in this repo; this timer is local only.
 
-  Schedule: every day at 22:30 local time. That is after the US close and
-  after the daemon's 04:00-20:00 ET weekday window, and the run (3 h timeout
-  at most) ends before the 02:00 Sunday weekly-edgar job. Keep the Mac on
+  Schedule: every day at 20:30 local time (22:30 until 2026-11-26). That is
+  after the US close and after the daemon's 04:00-20:00 ET weekday window. The
+  run has a 4 h budget (scripts/local_ci.py), so it ends by 00:30 normally and
+  by 01:30 after the full 1 h precheck wait: before the Sunday 02:00
+  weekly-edgar job and the daemon's 04:00 window. Keep the Mac on
   America/New_York and awake, or launchd runs it at the next wake.
 
   NOT INSTALLED BY install_schedule.command, on purpose. Install it by hand,
@@ -54,11 +56,11 @@
         <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
     </dict>
 
-    <!-- Every day at 22:30 local time (outside market hours). -->
+    <!-- Every day at 20:30 local time (outside market hours). -->
     <key>StartCalendarInterval</key>
     <dict>
         <key>Hour</key>
-        <integer>22</integer>
+        <integer>20</integer>
         <key>Minute</key>
         <integer>30</integer>
     </dict>

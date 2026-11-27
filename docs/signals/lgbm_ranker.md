@@ -60,11 +60,12 @@ Two-phase cross-sectional pattern:
 
 | Failure | Behaviour |
 |---------|-----------|
-| **No trained model** (the default — `ml/registry.yaml` ships `deployable: false`, `trained_date: null`) | `load_latest()` raises → caught → **every ticker gets a neutral rank 0.5 → score 0.0**. Logged at INFO (not WARNING — an untrained model is the documented default, not an error). The feature build is skipped entirely. |
-| Feature matrix build fails | Caught → neutral `0.5` for the whole universe (logged WARNING). |
-| `predict_score` raises | Caught → neutral `0.5` (logged WARNING). |
+| **No trained model** (the default — `ml/registry.yaml` ships `deployable: false`, `trained_date: null`) | `load_latest()` raises → caught → **`lgbm_scores` stays empty** and `compute()` scores every ticker a neutral 0.0 (rank 0.5 default). Logged at INFO (not WARNING — an untrained model is the documented default, not an error). The feature build is skipped entirely. |
+| Feature matrix build fails | Caught → `lgbm_scores` stays empty, every ticker scores neutral 0.0 (logged WARNING). |
+| `predict_score` raises | Caught → `lgbm_scores` stays empty, neutral 0.0 (logged WARNING). |
 | Ticker absent from `lgbm_scores` | `compute()` defaults to rank `0.5` → score `0.0` — no fabricated exposure (CONSTRAINT #4). |
-| `NaN` rank | Treated as `0.5` → score `0.0`. |
+| `NaN` / non-finite predicted rank | Dropped from `lgbm_scores` (only finite, model-predicted ranks are kept), so `compute()` scores it `0.0`. |
+| Not deployable per `ml/registry.yaml` (the shipped default) | No model load, feature build or predict; `lgbm_scores` stays empty, neutral 0.0. Until 2026-11-26 every no-measurement branch filled the dict with a placeholder `0.5` per ticker, which read as model output: [`docs/known_issues/lgbm_ranker_placeholder_scores_2026_11.md`](../known_issues/lgbm_ranker_placeholder_scores_2026_11.md). |
 
 Because the default deployment has no trained model, this module is a guaranteed **`0.0`
 contribution** to `final_score` until a model is trained, validated, and committed to

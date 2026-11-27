@@ -64,7 +64,8 @@ comparison). Real microcaps keep their label.
 `tests/test_advisory_inputs_multifactor_precompute.py` scored 0.0 as "microcap" before and scores
 0.0 as "market cap not reported" now; only the flag and the explanation text change. Scoring such a
 name on the non-size factors alone would change its score; that was left as an operator decision,
-because an unreported cap is often a tiny name the microcap rule exists to exclude.
+because an unreported cap is often a tiny name the microcap rule exists to exclude. **Decided
+2026-11-26: score it** (see "Operator decisions" below).
 
 ## P6 — a raising `is_active_in_regime` crashed aggregation
 
@@ -81,3 +82,38 @@ core group (unchanged: a broken gate must not drop the floor). In `aggregate_vec
 module's gate is no longer called (as in `aggregate()`); it was gated either way.
 
 Reach: no registered module's gate raises on a `MacroEconomicDTO` today.
+
+## Operator decisions (2026-11-26, branch `signals-sweep-operator-decisions`)
+
+Regression tests: `tests/test_signals_sweep_operator_decisions.py`; plan/walkthrough
+`.claude/signals_sweep_operator_decisions_*.md`.
+
+**P3, scoring: a name with no market cap is scored on its other factors.** `MultifactorSignal`
+no longer returns the neutral 0.0 for `excluded_unknown_market_cap`. Value / Quality / Low-Vol are
+z-scored against the known-cap, non-microcap population's mean/std (the name is not in that
+population, so it moves no one's statistics: the 33 known-cap, non-microcap names of the 40-name
+fixture hash identically before and after, sha256 `fdb80b7c...`, including two names with a partial
+NaN gap), `Size_Z` is NaN (never ranked as a zero cap, even if `log_market_cap` holds a number), and the
+composite is the mean over the available factors. The explanation ends "size factor unavailable
+(market cap not reported for <T>), composite renormalised over the other factors". Microcaps with a
+known cap stay excluded; a no-cap name with no other factor stays NaN -> neutral 0.0. **Paper
+scores change for no-cap names:** 6 of the fixture's 6 (all moved off 0.0; the flag
+`excluded_unknown_market_cap` still marks them). `is_missing_input` no longer flags them, so the IC
+panel and module sleeves will now see their scores. Validation: `signal_replay_balanced_blend` and the
+replay panel can change (PIT NaN-cap rows are now scored), `multifactor_lowvol_size` cannot; nothing was
+re-run (`docs/signals/multifactor.md`, Backtest Validation).
+
+**P5: the vectorized meta-label hard gate matches `aggregate()`.**
+`SignalAggregator.aggregate_vectorized` gated on any active module's clamped
+`meta_label_proba < META_LABEL_MIN_CONFIDENCE`, including the 1.0-by-default `SignalOutput`
+placeholder of a module with no registered labeler; `aggregate()` gates only registered labelers.
+The vectorized gate now looks only at columns of modules with a registered labeler (the geometric
+mean still includes every active module, clamped, as in `aggregate()`). Every reachable input gives
+the same output (no placeholder other than 1.0 exists today); the regression test uses a 0.05
+placeholder, which gated the vectorized path to 0.0 before.
+
+**P8: docstring only.** `signals/sentiment_index.py` said a missing review is "NEVER `w1*news +
+w2*0`", but `_score_day` returns `w1 * news`, numerically exactly that. The module docstring now
+says so: a missing term is scored as a neutral term, raw methodology weights (0.4 / 0.1) kept, a
+one-term day sits on a smaller scale. The math is unchanged and pinned by a test. No other doc
+repeated the claim.

@@ -35,6 +35,7 @@ import pytest
 from execution import queue_builder as qb
 from execution.broker_base import AccountSnapshot, OrderIntent, OrderSide, PositionSnapshot
 from execution.risk_gate import PreTradeRiskGate, RiskContext
+from tests._repo_walk import iter_repo_files
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -176,7 +177,7 @@ _EXCLUDED_DIRS = {".venv", "legacy", "tests", "node_modules", ".git", "webapp", 
 
 def _risk_context_builders(root: Path = REPO_ROOT) -> set:
     found = set()
-    for path in root.rglob("*.py"):
+    for path in iter_repo_files("*.py", root):
         rel = path.relative_to(root)
         if rel.parts[0] in _EXCLUDED_DIRS or rel.name == "Gravity AI Review Suite.py":
             continue

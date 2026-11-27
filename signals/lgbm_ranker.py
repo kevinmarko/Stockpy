@@ -17,7 +17,9 @@ SignalAggregator.aggregate().
 
 Monthly retraining is the *caller's* responsibility (main_orchestrator.py or a
 scheduled job); this module just loads the latest persisted model.  If no model
-has been trained yet, it returns 0.0 for every ticker and logs a warning.
+has been trained yet (or it is not deployable, or the feature build / predict
+fails), ``context.lgbm_scores`` stays EMPTY -- it only ever holds ranks a real
+model predicted -- and ``compute()`` scores every ticker a neutral 0.0.
 """
 
 from __future__ import annotations
@@ -87,8 +89,13 @@ class LGBMRankerSignal(SignalModule):
     def pre_compute(self, universe_df: pd.DataFrame, context: SignalContext) -> None:
         """Score the full cross-section using the latest persisted LGBMRanker.
 
-        Stores results in context.lgbm_scores: {ticker -> rank_pct ∈ [0,1]}.
-        Silently returns neutral (0.5) for all tickers if no model is available.
+        Stores results in context.lgbm_scores: {ticker -> rank_pct ∈ [0,1]},
+        holding only finite ranks a deployable model actually predicted. When
+        nothing was measured (not deployable, no model, a failed feature build
+        or predict) the dict stays EMPTY: it used to be filled with a
+        placeholder 0.5 for every ticker, which read as model output
+        (CONSTRAINT #4; signals sweep P7). compute() still scores a missing
+        ticker as rank 0.5 -> 0.0, so per-ticker output is unchanged.
         """
         global _NON_DEPLOYABLE_LOGGED
 
@@ -119,7 +126,6 @@ class LGBMRankerSignal(SignalModule):
                     "LGBMRankerSignal.pre_compute: lgbm_ranker is not deployable per "
                     "ml/registry.yaml; contributing neutral scores (no feature build, no predict)."
                 )
-            context.lgbm_scores = {t: 0.5 for t in universe_df.index}
             return
 
         from ml.lgbm_ranker import LGBMCrossSectionalRanker
@@ -140,7 +146,6 @@ class LGBMRankerSignal(SignalModule):
         # No model → neutral for the whole cross-section; skip the (wasted)
         # feature build entirely.
         if ranker is None:
-            context.lgbm_scores = {t: 0.5 for t in universe_df.index}
             return
 
         vix = getattr(getattr(context, "macro", None), "vix", None)
@@ -153,18 +158,18 @@ class LGBMRankerSignal(SignalModule):
             )
         except Exception as exc:
             logger.warning("LGBMRankerSignal.pre_compute: feature build failed: %s. Neutral.", exc)
-            context.lgbm_scores = {t: 0.5 for t in universe_df.index}
             return
 
         try:
             scores = ranker.predict_score(feat_df)
-            context.lgbm_scores = scores.to_dict()
-            self._measured_tickers = frozenset(
-                str(t) for t, v in context.lgbm_scores.items() if _finite_rank(v)
-            )
+            # Only finite ranks are measurements: a NaN/inf rank is dropped,
+            # so the dict's keys are exactly _measured_tickers.
+            measured = {t: v for t, v in scores.to_dict().items() if _finite_rank(v)}
         except Exception as exc:
             logger.warning("LGBMRankerSignal.pre_compute: predict_score failed: %s. Neutral.", exc)
-            context.lgbm_scores = {t: 0.5 for t in feat_df.index}
+            return
+        context.lgbm_scores = measured
+        self._measured_tickers = frozenset(str(t) for t in measured)
 
     def compute(self, row: pd.Series, context: SignalContext) -> SignalOutput:
         """Map pre-computed rank percentile to [-1, +1] signal score."""

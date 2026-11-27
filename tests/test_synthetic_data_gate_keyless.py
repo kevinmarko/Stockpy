@@ -45,6 +45,7 @@ from tests.test_daemon_agentic_queue_primary import (  # noqa: F401 (fixture)
     _frozen_macro,
     daemon_primary_env,
 )
+from tests._repo_walk import iter_repo_files
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -501,7 +502,7 @@ _SKIP_DIRS = {".venv", "venv", "legacy", "tests", "node_modules", ".git", ".clau
 
 def _provider_classes() -> set:
     found = set()
-    for path in _REPO_ROOT.rglob("*.py"):
+    for path in iter_repo_files("*.py", _REPO_ROOT):
         rel = path.relative_to(_REPO_ROOT)
         if any(part in _SKIP_DIRS for part in rel.parts):
             continue

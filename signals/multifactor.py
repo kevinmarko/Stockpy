@@ -25,16 +25,19 @@ Two-phase hook pattern, same convention as CrossSectionalMomentumSignal:
       Reads the raw factor inputs (book_to_market, earnings_yield,
       quality_factor_score, low_vol_score, log_market_cap, Market Cap)
       written into universe_df by processing_engine.calculate_fundamental_metrics().
-      Excludes microcaps (Market Cap < settings.MULTIFACTOR_MICROCAP_THRESHOLD)
-      and names with no market cap reported (their own "unknown" bucket, not
-      microcap) from the cross-sectional z-scoring population. A duplicate
+      Excludes microcaps (Market Cap < settings.MULTIFACTOR_MICROCAP_THRESHOLD).
+      Names with no market cap reported (their own "unknown" bucket, not
+      microcap) are outside the z-scoring population (they never move anyone's
+      mean/std and are never ranked as a zero cap) but ARE scored: Value /
+      Quality / LowVol against the known-cap population's statistics, Size left
+      out, composite renormalised over the available factors. A duplicate
       Symbol keeps its most complete row, earliest on a tie (logged). Z-scores each input,
       winsorizes at +/-3, averages into per-factor Z's and a composite, and
       stores everything in context.multifactor_scores keyed by ticker.
 
   compute(row, context)              -- once PER TICKER
       Looks up the ticker's composite Z from context.multifactor_scores and
-      maps it to [-1, +1] via tanh(z / 2). Microcap-excluded, unknown-cap or
+      maps it to [-1, +1] via tanh(z / 2). Microcap-excluded or
       data-unavailable tickers get a neutral 0.0 score (never a fabricated
       factor exposure).
 
@@ -91,29 +94,20 @@ RAW_INPUT_COLS = [
 WINSOR_LIMIT = 3.0
 
 
-def _zscore_winsorize(series: pd.Series, limit: float = WINSOR_LIMIT) -> pd.Series:
-    """Cross-sectional z-score, then clip to [-limit, +limit].
+def _zscore_stats(series: pd.Series):
+    """Mean and sample std (ddof=1) of the finite values of ``series``, or None.
 
-    NaN inputs propagate as NaN (never fabricated as 0); a zero-variance
-    cross-section (all values identical, or <2 valid observations) returns
-    all-NaN rather than dividing by zero.
+    None when fewer than 2 finite values exist or the std is degenerate
+    (< 1e-12 / NaN). +/-inf is missing, like NaN. The mean/std are taken over a
+    symbol-sorted copy so they are identical however the frame's rows are
+    ordered (floating-point sums depend on summation order).
     """
-    # ±inf is missing too, like NaN: kept, one inf cell made the mean/std
-    # non-finite and the degenerate-std guard below returned NaN for EVERY
-    # ticker (one gap silencing the whole factor). The inf ticker gets NaN for
-    # this factor; everyone else is z-scored on the finite cross-section. A
-    # finite series is untouched, so its z-scores are bit-identical.
     numeric = pd.to_numeric(series, errors="coerce").astype(float)
     if not np.isfinite(numeric.dropna().to_numpy()).all():
         series = numeric.where(np.isfinite(numeric.to_numpy()))
     valid = series.dropna()
     if len(valid) < 2:
-        return pd.Series(float("nan"), index=series.index)
-    # Floating-point sums depend on summation order, so the mean/std are taken
-    # over a symbol-sorted copy: the z-scores are then identical however the
-    # universe frame's rows happen to be ordered (the pipeline's and the
-    # advisory path's universe frames differ in row order, which made their
-    # composites differ in the last bit under some PYTHONHASHSEEDs).
+        return None
     try:
         valid = valid.sort_index(kind="mergesort")
     except TypeError:  # an unorderable mixed-type index: keep the given order
@@ -128,17 +122,37 @@ def _zscore_winsorize(series: pd.Series, limit: float = WINSOR_LIMIT) -> pd.Seri
     # would fabricate a confident (bounded but arbitrary-sign) +/-WINSOR_LIMIT
     # z-score from noise instead of the honest NaN this docstring promises.
     if not std or std < 1e-12 or math.isnan(std):
-        return pd.Series(float("nan"), index=series.index)
+        return None
+    return mean, std
 
+
+def _apply_zscore(series: pd.Series, stats, limit: float = WINSOR_LIMIT) -> pd.Series:
+    """z-score ``series`` against precomputed ``stats`` (all-NaN when None)."""
+    if stats is None:
+        return pd.Series(float("nan"), index=series.index)
+    numeric = pd.to_numeric(series, errors="coerce").astype(float)
+    if not np.isfinite(numeric.dropna().to_numpy()).all():
+        series = numeric.where(np.isfinite(numeric.to_numpy()))
+    mean, std = stats
     z = (series - mean) / std
     return z.clip(lower=-limit, upper=limit)
+
+
+def _zscore_winsorize(series: pd.Series, limit: float = WINSOR_LIMIT) -> pd.Series:
+    """Cross-sectional z-score, then clip to [-limit, +limit].
+
+    NaN inputs propagate as NaN (never fabricated as 0); a zero-variance
+    cross-section (all values identical, or <2 valid observations) returns
+    all-NaN rather than dividing by zero. +/-inf is missing too, like NaN (one
+    inf cell must not silence the whole factor).
+    """
+    return _apply_zscore(series, _zscore_stats(series), limit)
 
 
 # Reason strings of compute()'s no-score branches (read by is_missing_input).
 _UNAVAILABLE_PREFIX = "WARNING: Multifactor scores unavailable for "
 _MICROCAP_SUFFIX = " excluded from multifactor scoring (microcap)."
 _NAN_COMPOSITE_PREFIX = "WARNING: Multifactor composite is NaN for "
-_UNKNOWN_CAP_PREFIX = "DETAIL: Market cap not reported for "
 
 
 class MultifactorSignal(SignalModule):
@@ -226,58 +240,65 @@ class MultifactorSignal(SignalModule):
         )
 
         microcap_threshold = settings.MULTIFACTOR_MICROCAP_THRESHOLD
-        # Unknown is unknown: an unreported (NaN) market cap is its own bucket,
-        # not "microcap" (it used to be fillna(0.0) < threshold). It is still
-        # left out of the cross-sectional population (no size tilt, no effect
-        # on anyone else's z-scores) and gets no exposure: a missing cap is
-        # often a tiny name, so scoring it on the other factors alone is an
-        # operator decision, not made here.
-        # Non-finite (NaN or ±inf) is unknown: an inf cap is not a measurement.
+        # Unknown is unknown: an unreported (NaN / non-finite) market cap is its
+        # own bucket, not "microcap" (it used to be fillna(0.0) < threshold).
+        # Operator decision 2026-11-26: such a name is scored on the factors it
+        # does have (Value, Quality, LowVol), renormalised over them (the
+        # composite is the mean over the available factors); only the Size
+        # factor, which needs the cap, is left out. It is NOT part of the
+        # cross-sectional population (it does not move anyone's mean/std, so
+        # scores of names WITH a cap are unchanged) and it is never ranked as
+        # a zero cap. Its z-scores use the known-cap population's statistics.
+        # Microcaps (cap known and below the threshold) stay excluded.
         is_unknown_cap = pd.Series(~np.isfinite(market_cap.to_numpy(dtype=float)), index=market_cap.index)
         is_microcap = (market_cap < microcap_threshold) & ~is_unknown_cap
-        is_excluded = is_microcap | is_unknown_cap
 
         scores: Dict[str, Dict[str, float]] = {}
 
-        # Microcaps and unknown caps are excluded from the cross-sectional
-        # population entirely (they neither contribute to the mean/std nor
-        # receive an exposure).
-        eligible_df = df.loc[~is_excluded]
+        # The z-scoring population: known-cap, non-microcap names only.
+        population = df.loc[~is_microcap & ~is_unknown_cap]
+        scorable = df.loc[~is_microcap]  # population + unknown-cap names
 
-        b2m_z = _zscore_winsorize(eligible_df["book_to_market"])
-        ey_z = _zscore_winsorize(eligible_df["earnings_yield"])
-        quality_z = _zscore_winsorize(eligible_df["quality_factor_score"])
-        lowvol_z = _zscore_winsorize(eligible_df["low_vol_score"])
-        size_z_raw = _zscore_winsorize(eligible_df["log_market_cap"])
+        def _z(col: str) -> pd.Series:
+            return _apply_zscore(scorable[col], _zscore_stats(population[col]))
+
+        b2m_z = _z("book_to_market")
+        ey_z = _z("earnings_yield")
+        quality_z = _z("quality_factor_score")
+        lowvol_z = _z("low_vol_score")
+        size_z_raw = _zscore_winsorize(population["log_market_cap"])
 
         value_z = pd.concat([b2m_z, ey_z], axis=1).mean(axis=1, skipna=True)
-        size_z = -size_z_raw  # smaller market cap -> positive size exposure
+        # smaller market cap -> positive size exposure; reindexed over the
+        # scorable names, an unknown-cap name's Size_Z is NaN (never ranked).
+        size_z = (-size_z_raw).reindex(scorable.index)
 
         composite = pd.concat(
             [value_z, quality_z, lowvol_z, size_z], axis=1
         ).mean(axis=1, skipna=True).clip(lower=-WINSOR_LIMIT, upper=WINSOR_LIMIT)
 
         for ticker in df.index:
-            if ticker in is_excluded.index and bool(is_excluded.loc[ticker]):
+            if bool(is_microcap.loc[ticker]):
                 scores[str(ticker)] = {
                     "Value_Z": float("nan"),
                     "Quality_Z": float("nan"),
                     "LowVol_Z": float("nan"),
                     "Size_Z": float("nan"),
                     "Multifactor_Composite": float("nan"),
-                    "excluded_microcap": bool(is_microcap.loc[ticker]),
-                    "excluded_unknown_market_cap": bool(is_unknown_cap.loc[ticker]),
+                    "excluded_microcap": True,
+                    "excluded_unknown_market_cap": False,
                 }
                 continue
 
+            unknown = bool(is_unknown_cap.loc[ticker])
             scores[str(ticker)] = {
                 "Value_Z": float(value_z.get(ticker, float("nan"))),
                 "Quality_Z": float(quality_z.get(ticker, float("nan"))),
                 "LowVol_Z": float(lowvol_z.get(ticker, float("nan"))),
-                "Size_Z": float(size_z.get(ticker, float("nan"))),
+                "Size_Z": float("nan") if unknown else float(size_z.get(ticker, float("nan"))),
                 "Multifactor_Composite": float(composite.get(ticker, float("nan"))),
                 "excluded_microcap": False,
-                "excluded_unknown_market_cap": False,
+                "excluded_unknown_market_cap": unknown,
             }
 
         context.multifactor_scores = scores
@@ -288,7 +309,7 @@ class MultifactorSignal(SignalModule):
         # case DEBUG already covers.
         logger.debug(
             "MultifactorSignal.pre_compute: scored %d tickers (%d microcap-excluded, "
-            "%d with no market cap reported).",
+            "%d with no market cap reported, scored without the size factor).",
             len(scores), int(is_microcap.sum()), int(is_unknown_cap.sum()),
         )
 
@@ -297,16 +318,15 @@ class MultifactorSignal(SignalModule):
     # ------------------------------------------------------------------ #
 
     def is_missing_input(self, ticker: str, output: SignalOutput) -> bool:
-        """compute()'s four no-score branches, by reason string
-        (``SignalModule.is_missing_input``): scores unavailable, market cap
-        not reported, microcap excluded, NaN composite. Not confidence: it is ``|score|``, so a real
+        """compute()'s three no-score branches, by reason string
+        (``SignalModule.is_missing_input``): scores unavailable,
+        microcap excluded, NaN composite. Not confidence: it is ``|score|``, so a real
         0.0 composite also has confidence 0.0.
         """
         text = str(getattr(output, "explanation", ""))
         return (
             text.startswith(_UNAVAILABLE_PREFIX)
             or text.startswith(_NAN_COMPOSITE_PREFIX)
-            or text.startswith(_UNKNOWN_CAP_PREFIX)
             or (text.startswith("DETAIL: ") and text.endswith(_MICROCAP_SUFFIX))
         )
 
@@ -314,7 +334,7 @@ class MultifactorSignal(SignalModule):
         """Map this ticker's composite Z-score to a [-1, +1] score via tanh(z/2).
 
         Returns a neutral 0.0 score (never a fabricated factor exposure) if
-        the ticker is microcap-excluded, has no market cap reported, is missing
+        the ticker is microcap-excluded, is missing
         from context.multifactor_scores,
         or its composite is NaN (e.g. insufficient cross-sectional population).
         """
@@ -327,16 +347,6 @@ class MultifactorSignal(SignalModule):
                 confidence=0.0,
                 explanation=(
                     f"{_UNAVAILABLE_PREFIX}{ticker}. "
-                    "Score set to 0 (neutral)."
-                ),
-            )
-
-        if entry.get("excluded_unknown_market_cap"):
-            return SignalOutput(
-                score=0.0,
-                confidence=0.0,
-                explanation=(
-                    f"{_UNKNOWN_CAP_PREFIX}{ticker}: excluded from multifactor scoring. "
                     "Score set to 0 (neutral)."
                 ),
             )
@@ -364,13 +374,20 @@ class MultifactorSignal(SignalModule):
         contrib = score * weight
         sign = "+" if contrib >= 0 else ""
 
+        unknown_cap = bool(entry.get("excluded_unknown_market_cap"))
+        size_txt = "n/a" if unknown_cap else f"{entry.get('Size_Z', float('nan')):+.2f}"
         explanation = (
             f"{sign}{contrib:.1f}pts: Multifactor composite={composite:+.2f} "
             f"(Value={entry.get('Value_Z', float('nan')):+.2f}, "
             f"Quality={entry.get('Quality_Z', float('nan')):+.2f}, "
             f"LowVol={entry.get('LowVol_Z', float('nan')):+.2f}, "
-            f"Size={entry.get('Size_Z', float('nan')):+.2f}) -> score={score:+.3f}"
+            f"Size={size_txt}) -> score={score:+.3f}"
         )
+        if unknown_cap:
+            explanation += (
+                f"; size factor unavailable (market cap not reported for {ticker}), "
+                "composite renormalised over the other factors"
+            )
         return SignalOutput(
             score=score,
             confidence=abs(score),

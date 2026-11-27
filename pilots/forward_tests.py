@@ -75,6 +75,14 @@ def forward_test_rows(*, output_dir: Optional[Path] = None, store: Any = None) -
             store = PaperAccountStore(readonly=True)
         positions = store.open_positions_by_strategy(ids)
         stats = store.closed_trade_stats_by_strategy(ids)
+        # closed_trades / wins per position round trip (a sleeve's trims merge
+        # into one trade, as paper_outcomes and the freeze count do); realized
+        # P&L and the last exit stay the per-row SQL figures (sums are the same).
+        rt = getattr(store, "closed_round_trip_stats_by_strategy", None)
+        if callable(rt):
+            for sid, counts in (rt(ids) or {}).items():
+                if sid in stats:
+                    stats[sid] = {**stats[sid], "n": counts["n"], "wins": counts["wins"]}
     except Exception as exc:  # noqa: BLE001
         ledger_error = f"paper ledger unavailable: {type(exc).__name__}"
         logger.error("forward tests: %s", exc)

@@ -86,6 +86,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set
 
 import pytest
+from tests._repo_walk import iter_repo_files
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -111,7 +112,7 @@ def _iter_store_files() -> List[Path]:
     even that), legacy/ (archived code nothing active imports), and
     vendored/build directories."""
     found: List[Path] = []
-    for path in REPO_ROOT.rglob("*_store.py"):
+    for path in iter_repo_files("*_store.py"):
         rel = path.relative_to(REPO_ROOT)
         if rel.parts and rel.parts[0] in ("tests", "legacy"):
             continue

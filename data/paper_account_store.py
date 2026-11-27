@@ -160,6 +160,15 @@ def _positive_finite(value: Any) -> Optional[float]:
     return v if (math.isfinite(v) and v > 0.0) else None
 
 
+def _finite_float(value: Any) -> Optional[float]:
+    """``float(value)`` when finite, else None (never a fabricated 0.0)."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
 def _option_chain_row(underlying: str, exp_str: str, strike: float, opt_type: str) -> Any:
     """The live chain row for one contract, or ``None``."""
     is_call = str(opt_type).lower().startswith("c")
@@ -550,6 +559,51 @@ class PaperCorporateActionCheck(Base):
     session_date = Column(String(10), primary_key=True)
     action_type = Column(String(16), primary_key=True)
     checked_at = Column(DateTime, nullable=False)
+
+
+#: ``PaperTradeExclusion.source`` of a close a late split could not match.
+UNVERIFIED_SOURCE_SPLIT_UNMATCHED = "paper_split_unmatched"
+
+
+class UnresolvedUnverifiedCloses(RuntimeError):
+    """``reset_account`` refused: these unverified-close markers are still
+    unresolved (``trade_ids``). See ``PaperAccountStore.reset_account``."""
+
+    def __init__(self, trade_ids: List[int]):
+        self.trade_ids = list(trade_ids)
+        super().__init__(
+            f"paper account reset refused: {len(self.trade_ids)} unverified close(s) are unresolved "
+            f"(paper trade ids {self.trade_ids}). Resolve each with "
+            "PaperAccountStore.resolve_unverified_close first: a reset would delete the paper close "
+            "while its Kelly ledger row stays, letting the unverified trade back into Kelly.")
+
+
+class PaperTradeExclusion(Base):
+    """A paper close whose booked result could not be verified, excluded from
+    the track record (freeze count, probe gate) and from Kelly until the
+    operator resolves it (operator decision 2026-11-26).
+
+    Written by ``_mark_unverified_closes`` when a late stock split's replay
+    cannot match the post-ex closes to the order history
+    (``closed_trades_unmatched``): those closes stay on the old share basis
+    (and may hold a missed reverse split's phantom shares). Every reader reads
+    it through ``execution.model_trade_policy.read_unverified_closes``; only
+    rows with ``resolved_at`` NULL exclude. ``resolve_unverified_close`` sets
+    ``resolved_at`` / ``resolution``: the trade then counts again. The row is
+    kept as the audit trail. The table name is
+    ``model_trade_policy.UNVERIFIED_CLOSES_TABLE``."""
+    __tablename__ = 'paper_trade_exclusions'
+
+    trade_id = Column(Integer, primary_key=True)          # paper_closed_trades.trade_id
+    symbol = Column(String(64), nullable=False)
+    strategy_id = Column(String(100), nullable=True)
+    side = Column(String(10), nullable=True)
+    entry_ts = Column(DateTime, nullable=True)
+    reason = Column(Text, nullable=False)
+    source = Column(String(40), nullable=False)
+    created_at = Column(DateTime, nullable=False)
+    resolved_at = Column(DateTime, nullable=True)
+    resolution = Column(Text, nullable=True)
 
 
 _OPTION_SYMBOL_REGEX = re.compile(
@@ -1560,6 +1614,50 @@ class PaperAccountStore:
             for sid, sym, ts, snap in rows if sid and sym
         }
 
+    def closed_round_trip_stats_by_strategy(self, strategy_ids: Iterable[str]) -> Dict[str, Dict[str, int]]:
+        """``{strategy_id: {"n": position round trips, "wins": round trips whose
+        summed realized_pnl > 0}}`` -- :meth:`closed_trade_stats_by_strategy`'s
+        counts, but one trade per round trip: the partial closes of one position
+        (a capped exit, a sleeve's trim) merge into one
+        (``execution.model_trade_policy.merge_round_trips``, the freeze count's
+        rule). A round trip with an unknown P&L part is not a win. An id with
+        no closed trade is absent. Raises on a database error, like
+        :meth:`closed_trade_stats_by_strategy`."""
+        from execution.model_trade_policy import merge_round_trips
+
+        ids = [str(s) for s in strategy_ids]
+        if not ids:
+            return {}
+        if self._readonly and not inspect(self.engine).has_table("paper_closed_trades"):
+            return {}
+        with session_scope(self.Session) as session:
+            rows = [
+                {"trade_id": tid, "strategy_id": sid, "symbol": sym, "side": side, "entry_ts": ets,
+                 "exit_ts": xts, "qty": qty, "realized_pnl": pnl}
+                for tid, sid, sym, side, ets, xts, qty, pnl in (
+                    session.query(PaperClosedTrade.trade_id, PaperClosedTrade.strategy_id,
+                                  PaperClosedTrade.symbol, PaperClosedTrade.side,
+                                  PaperClosedTrade.entry_ts, PaperClosedTrade.exit_ts,
+                                  PaperClosedTrade.qty, PaperClosedTrade.realized_pnl)
+                    .filter(PaperClosedTrade.strategy_id.in_(ids))
+                    .all()
+                )
+            ]
+            flags = self._partial_close_flags(session, [r["trade_id"] for r in rows])
+        for r in rows:
+            r["partial_close"] = flags.get(r["trade_id"])
+        out: Dict[str, Dict[str, int]] = {}
+        for t in merge_round_trips(rows, strategy_key="strategy_id", qty_key="qty"):
+            sid = t.get("strategy_id")
+            if not sid:
+                continue
+            st = out.setdefault(str(sid), {"n": 0, "wins": 0})
+            st["n"] += 1
+            pnl = t.get("realized_pnl")
+            if pnl is not None and pnl == pnl and pnl > 0:
+                st["wins"] += 1
+        return out
+
     def closed_trade_stats_by_strategy(self, strategy_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
         """``{strategy_id: {"n": closed trades, "realized_pnl": sum (net of
         costs), "wins": count with realized_pnl > 0, "last_exit_ts": iso|None}}``
@@ -1742,16 +1840,35 @@ class PaperAccountStore:
 
     def reset_account(self, starting_cash: Optional[float] = None) -> None:
         """
-        Deletes all PaperPosition and PaperOrder rows. Resets cash balance to
-        `starting_cash` if provided, otherwise to this ledger's seed (the
-        constructor's ``starting_cash``, else FMP_PAPER_STARTING_CASH).
+        Deletes all PaperPosition, PaperOrder and PaperClosedTrade rows. Resets
+        cash balance to `starting_cash` if provided, otherwise to this ledger's
+        seed (the constructor's ``starting_cash``, else FMP_PAPER_STARTING_CASH).
+
+        Refused (:class:`UnresolvedUnverifiedCloses`, nothing changed) while an
+        unverified-close marker is unresolved (batch review #6, item 1): the
+        reset deletes the paper close, but its bridged Kelly row in
+        ``transactions_store`` survives, and the marker reaches that row only
+        through the paper close, so the unverified trade would silently
+        re-enter Kelly. Resolve each marker first
+        (``resolve_unverified_close``). Resolved markers are deleted with the
+        closes they describe: ``paper_closed_trades`` ids are reused after a
+        full delete (no AUTOINCREMENT), and a kept marker would otherwise
+        attach to a new, unrelated close with the same id.
         """
         if self._readonly:
             raise RuntimeError("Cannot reset account in readonly mode.")
 
         cash_value = starting_cash if starting_cash is not None else self._seed_cash()
+        has_markers = self._has_table(PaperTradeExclusion.__tablename__)
 
         with session_scope(self.Session) as session:
+            if has_markers:
+                open_ids = [int(m.trade_id) for m in session.query(PaperTradeExclusion.trade_id)
+                            .filter(PaperTradeExclusion.resolved_at.is_(None))
+                            .order_by(PaperTradeExclusion.trade_id)]
+                if open_ids:
+                    raise UnresolvedUnverifiedCloses(open_ids)
+                session.query(PaperTradeExclusion).delete()
             session.query(PaperPosition).delete()
             session.query(PaperOrder).delete()
             session.query(PaperClosedTrade).delete()
@@ -3153,21 +3270,56 @@ class PaperAccountStore:
             .all()
         )
 
+    @staticmethod
+    def _holding_closes(all_closes: List["PaperClosedTrade"], n_reductions: int,
+                        ended: bool) -> Tuple[List["PaperClosedTrade"], int]:
+        """The post-ex closes (``_post_ex_closes``) that belong to the holding
+        the replay rebuilt, and how many of them came AFTER it really ended.
+
+        Not ``ended``: the replay saw one continuous holding through every
+        fill, so every post-ex close is one of its reductions. ``ended``: the
+        first ``n_reductions`` closes, plus every later close the ledger still
+        booked against the same position (same ``entry_ts`` and side as the
+        close that ended it: the ledger resets ``entry_ts`` only when it
+        re-opens from flat). Such a trailing close sold (or covered) shares
+        that no longer existed: a missed reverse split's oversell spread over
+        several closes (batch review #6, item 2). A holding re-opened after it
+        ended has a new ``entry_ts`` and is left out (item 3)."""
+        if not ended or n_reductions <= 0:
+            return list(all_closes), 0
+        head = list(all_closes[:n_reductions])
+        if len(head) < n_reductions:
+            return head, 0
+        last = head[-1]
+        trailing = [t for t in all_closes[n_reductions:]
+                    if t.entry_ts == last.entry_ts and str(t.side or "").lower() == str(last.side or "").lower()]
+        return head + trailing, len(trailing)
+
     def _correct_old_basis_closes(self, session, sym: str, sid: str, ex_start: datetime,
                                   reductions: List[Dict[str, float]],
                                   ended: bool = False) -> Optional[List[Dict[str, Any]]]:
         """Re-book each post-ex close of this holding as the replay saw it.
         The closes (``_post_ex_closes``) are matched to the replay's
         reductions in time order; a count or booked-quantity mismatch corrects
-        nothing (None). Closes after the last reduction (a new holding opened
-        after this one ended) are left alone.
+        nothing (None). Closes after the last reduction of a new holding
+        opened after this one ended are left alone; a close the ledger still
+        booked against this position after it really ended (an oversell
+        spread over several closes) also corrects nothing (None), so the
+        caller marks the holding unverified (``_holding_closes``).
 
         Per close: ``entry_price`` = the new-basis average cost, ``qty`` = the
         qty really closed, ``realized_pnl`` re-derived with the booked costs
         unchanged, ``realized_pnl_pct``. When the ledger closed more shares
         than really existed (a missed reverse split), the excess proceeds are
         taken back out of cash (a sale) or refunded (a short cover), and the
-        effect notes it (``oversold_shares_removed``). Each close is tagged
+        effect notes it (``oversold_shares_removed``). The exit fee charged on
+        the phantom shares is refunded pro rata (``commission x excess /
+        booked``, operator decision 2026-11-26): ``commission``, cash and the
+        P&L end as if only the true shares had traded, and the entry records
+        ``old_commission`` / ``new_commission`` / ``fee_refund`` (the split
+        event's ``detail_json``; effect note ``oversold_fees_refunded``). A
+        fee that was not recorded (non-finite or negative) is never guessed:
+        no refund, ``fee_refund_unrecorded`` True, logged. Each close is tagged
         ``partial_close`` unless it is the one that ended the holding, and
         carries the holding's original ``entry_ts``, so the holding counts as
         ONE round trip (freeze count, probe gate, Kelly; item 3).
@@ -3178,8 +3330,15 @@ class PaperAccountStore:
         correction is refused or fails, the paper correction stands and the
         row is reported as ``kelly_row_correction_failed`` (flagged for
         review, never silent)."""
-        closes = self._post_ex_closes(session, sym, sid, ex_start)[:len(reductions)]
+        all_closes = self._post_ex_closes(session, sym, sid, ex_start)
+        closes = all_closes[:len(reductions)]
         if len(closes) != len(reductions):
+            return None
+        if self._holding_closes(all_closes, len(reductions), ended)[1]:
+            # The ledger booked closes against this position after it really
+            # ended (an oversell spread over several closes): those cannot be
+            # re-booked from the replay, so nothing is corrected and the
+            # holding's closes go to the unverified path (batch review #6).
             return None
         for t, r in zip(closes, reductions):
             if abs(float(t.qty) - r["booked"]) > max(1e-6, 1e-6 * r["booked"]):
@@ -3197,20 +3356,39 @@ class PaperAccountStore:
             gross_old = (exit_px - old_entry) * booked if is_long else (old_entry - exit_px) * booked
             costs = gross_old - old_pnl
             gross_new = (exit_px - new_entry) * qty if is_long else (new_entry - exit_px) * qty
-            new_pnl = gross_new - costs
             excess = booked - qty
             cash_adj = 0.0
+            # Exit fee on the phantom shares (operator decision 2026-11-26):
+            # refunded pro rata, ``commission x excess / booked``. The close's
+            # ``commission`` is the exit fee charged to cash for the booked qty
+            # (apply_fill prorates the order's fee by the closed qty). Entry
+            # fees in ``costs`` were paid on real shares and stay charged.
+            old_comm = _finite_float(t.commission)
+            fee_refund = 0.0
+            fee_refund_unrecorded = False
             if excess > _QTY_EPSILON:
                 if acc is None:
                     acc = session.query(PaperAccount).filter_by(id=1).with_for_update().first()
-                cash_adj = (-excess if is_long else excess) * exit_px
+                if old_comm is None or old_comm < 0.0:
+                    # Never a guessed fee (CONSTRAINT #4): nothing recorded, nothing refunded.
+                    fee_refund_unrecorded = True
+                    logger.warning(
+                        "Paper split %s: close %s has no usable recorded exit fee (%r); no fee "
+                        "refund for its %.6g phantom shares.", sym, t.trade_id, t.commission, excess)
+                elif booked > _QTY_EPSILON:
+                    fee_refund = old_comm * excess / booked
+                    t.commission = old_comm - fee_refund
+                # A sale's excess proceeds come back out of cash, a cover's
+                # excess cost goes back in; the phantom fee is refunded either way.
+                cash_adj = (-excess if is_long else excess) * exit_px + fee_refund
                 if acc is not None:
                     acc.cash_balance = float(acc.cash_balance) + cash_adj
                 t.qty = qty
                 logger.error(
                     "Paper split %s: close %s sold %.6g shares where only %.6g existed (missed "
-                    "reverse split); re-booked at %.6g, cash %+.2f.", sym, t.trade_id, booked, qty, qty,
-                    cash_adj)
+                    "reverse split); re-booked at %.6g, phantom exit fee %.2f refunded, cash %+.2f.",
+                    sym, t.trade_id, booked, qty, qty, fee_refund, cash_adj)
+            new_pnl = gross_new - (costs - fee_refund)
             t.entry_price = new_entry
             t.realized_pnl = new_pnl
             notional = abs(new_entry) * qty
@@ -3233,11 +3411,81 @@ class PaperAccountStore:
             out.append({"trade_id": t.trade_id, "strategy_id": sid, "old_entry": old_entry,
                         "new_entry": new_entry, "old_realized_pnl": old_pnl,
                         "new_realized_pnl": t.realized_pnl, "old_qty": booked, "new_qty": qty,
-                        "cash_adjustment": cash_adj, "partial_close": partial,
+                        "cash_adjustment": cash_adj, "old_commission": old_comm,
+                        "new_commission": _finite_float(t.commission), "fee_refund": fee_refund,
+                        "fee_refund_unrecorded": fee_refund_unrecorded, "partial_close": partial,
                         "kelly_row_corrected": kelly_ok,
                         "kelly_row_correction_failed": kelly_failed,
                         "kelly_row_correction_error": kelly_error})
         return out
+
+    def _mark_unverified_closes(self, session, sym: str, ex: str, sid: str, ex_start: datetime,
+                                reductions: List[Dict[str, float]], now: datetime,
+                                ended: bool = False) -> int:
+        """Mark every close of an unmatched holding (``_holding_closes``: not
+        those of a holding re-opened after it ended) as UNVERIFIED
+        (``PaperTradeExclusion``), in the split's own transaction (operator
+        decision 2026-11-26): the replay could not tie them to the order
+        history, so their booked qty and P&L (old share basis; possibly a
+        missed reverse split's phantom shares) are not evidence. The freeze
+        count, the probe gate and Kelly leave them out, with the reason, until
+        ``resolve_unverified_close``. An already-marked close keeps its row.
+        Returns the number of closes newly marked."""
+        holding, trailing = self._holding_closes(
+            self._post_ex_closes(session, sym, sid, ex_start), len(reductions), ended)
+        oversell = trailing > 0 or any(r["booked"] > r["qty"] + _QTY_EPSILON for r in reductions)
+        kind = ("the replay shows an oversell (more shares sold than held: a missed reverse split)"
+                if oversell else "the close stays on the pre-split share basis")
+        reason = (f"unverified close: late split {sym} ex {ex} could not be matched to the order "
+                  f"history; {kind}. Excluded from the track record and Kelly until resolved "
+                  "(PaperAccountStore.resolve_unverified_close).")
+        marked = 0
+        for t in holding:
+            if session.get(PaperTradeExclusion, int(t.trade_id)) is not None:
+                continue
+            session.add(PaperTradeExclusion(
+                trade_id=int(t.trade_id), symbol=sym, strategy_id=sid, side=t.side,
+                entry_ts=t.entry_ts, reason=reason, source=UNVERIFIED_SOURCE_SPLIT_UNMATCHED,
+                created_at=now))
+            marked += 1
+        session.flush()
+        return marked
+
+    def unverified_closes(self, *, include_resolved: bool = False) -> List[Dict[str, Any]]:
+        """The unverified-close markers (``PaperTradeExclusion``), oldest
+        first; resolved ones too with ``include_resolved``. Empty when the
+        table does not exist yet. Raises on a read error."""
+        if not self._has_table(PaperTradeExclusion.__tablename__):
+            return []
+        with session_scope(self.Session) as session:
+            q = session.query(PaperTradeExclusion)
+            if not include_resolved:
+                q = q.filter(PaperTradeExclusion.resolved_at.is_(None))
+            return [{"trade_id": m.trade_id, "symbol": m.symbol, "strategy_id": m.strategy_id,
+                     "side": m.side, "entry_ts": m.entry_ts, "reason": m.reason, "source": m.source,
+                     "created_at": m.created_at, "resolved_at": m.resolved_at,
+                     "resolution": m.resolution}
+                    for m in q.order_by(PaperTradeExclusion.created_at, PaperTradeExclusion.trade_id)]
+
+    def resolve_unverified_close(self, trade_id: int, resolution: str) -> bool:
+        """Resolve one unverified-close marker (operator): the close counts
+        again in the track record and Kelly from the next read. ``resolution``
+        (required) says how it was verified or fixed; the marker row is kept.
+        Returns False when no unresolved marker exists for ``trade_id``."""
+        if self._readonly:
+            raise RuntimeError("Cannot resolve an unverified close in readonly mode.")
+        text_ = str(resolution or "").strip()
+        if not text_:
+            raise ValueError("a resolution needs a reason")
+        with session_scope(self.Session) as session:
+            m = session.get(PaperTradeExclusion, int(trade_id))
+            if m is None or m.resolved_at is not None:
+                return False
+            m.resolved_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            m.resolution = text_
+        logger.warning("Paper close %s: unverified marker resolved (%s); it counts again.",
+                       trade_id, text_)
+        return True
 
     def _correct_bridged_kelly_row(self, session, t: "PaperClosedTrade", sym: str, ex_start: datetime,
                                    old_entry: float, new_entry: float, qty: float,
@@ -3466,10 +3714,20 @@ class PaperAccountStore:
                                                        ended=bool(replay.get("ended")))
                 if fixed is None:
                     notes.append(f"closed_trades_unmatched={len(replay['reductions'])}")
+                    ended = bool(replay.get("ended"))
+                    trailing = self._holding_closes(
+                        self._post_ex_closes(session, sym, sid, ex_start),
+                        len(replay["reductions"]), ended)[1]
+                    if trailing:
+                        notes.append(f"closes_after_holding_ended={trailing}")
+                    marked = self._mark_unverified_closes(session, sym, ex, sid, ex_start,
+                                                          replay["reductions"], now, ended=ended)
+                    notes.append(f"unverified_closes_excluded={marked}")
                     logger.error(
                         "Paper split %s %s: %d close(s) of %s after the ex-date could not be matched "
-                        "to the order history and stay on the old basis (operator review).",
-                        sym, ex, len(replay["reductions"]), sid)
+                        "to the order history and stay on the old basis; %d close(s) excluded from "
+                        "the track record and Kelly until resolved (operator review).",
+                        sym, ex, len(replay["reductions"]), sid, marked)
                 else:
                     corrected = fixed
                     notes.append(f"closed_trades_corrected={len(fixed)}")
@@ -3487,6 +3745,11 @@ class PaperAccountStore:
                     oversold = [c for c in fixed if c["new_qty"] < c["old_qty"] - _QTY_EPSILON]
                     if oversold:
                         notes.append(f"oversold_shares_removed={sum(c['old_qty'] - c['new_qty'] for c in oversold):.6g}")
+                        refunded = sum(c["fee_refund"] for c in oversold)
+                        if refunded > 0.0:
+                            notes.append(f"oversold_fees_refunded={refunded:.2f}")
+                        if any(c["fee_refund_unrecorded"] for c in oversold):
+                            notes.append("oversold_fee_unrecorded")
             final_open = replay["final"] is not None
             if final_open and pos is None:
                 # Reinstate the split shares the old share count closed out of
@@ -4562,6 +4825,18 @@ class PaperAccountStore:
             q = q.order_by(PaperClosedTrade.exit_ts.desc()).limit(limit)
             rows = q.all()
             partial_by_id = self._partial_close_flags(session, [t.trade_id for t in rows])
+            # Unresolved unverified-close markers (model_trade_policy): the
+            # freeze count and the post-mortem exclude these rows. An
+            # unreadable table is disclosed on every row, never a silent count.
+            from execution.model_trade_policy import UnverifiedMarkersUnreadable, read_unverified_closes
+
+            markers_unreadable = False
+            try:
+                unverified = read_unverified_closes(session.connection(), key="paper") if rows else {}
+            except UnverifiedMarkersUnreadable as exc:
+                logger.error("paper_closed_trades: unverified-close markers unreadable (%s); "
+                             "readers disclose exclusions_unreadable", exc)
+                unverified, markers_unreadable = {}, True
 
             for t in rows:
                 entry_ts = t.entry_ts.replace(tzinfo=timezone.utc).isoformat() if t.entry_ts else None
@@ -4592,6 +4867,10 @@ class PaperAccountStore:
                     "bridge_error": t.bridge_error,
                     "bridged_at": t.bridged_at.replace(tzinfo=timezone.utc).isoformat() if t.bridged_at else None,
                 })
+                if t.trade_id in unverified:
+                    results[-1]["unverified_reason"] = unverified[t.trade_id]
+                if markers_unreadable:
+                    results[-1]["unverified_markers_unreadable"] = True
         return results
 
     def get_entry_snapshot(self, snapshot_id: Optional[str]) -> Optional[Dict[str, Any]]:

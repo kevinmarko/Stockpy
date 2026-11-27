@@ -68,6 +68,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from tests._repo_walk import iter_repo_files
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -111,7 +112,7 @@ _SKIP_FILE_PATTERNS = (
 
 def _production_py_files() -> list[Path]:
     out: list[Path] = []
-    for path in sorted(REPO_ROOT.rglob("*.py")):
+    for path in iter_repo_files("*.py"):
         rel_parts = path.relative_to(REPO_ROOT).parts
         if any(part in _SKIP_DIRS for part in rel_parts[:-1]):
             continue

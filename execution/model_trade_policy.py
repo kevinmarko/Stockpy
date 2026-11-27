@@ -15,7 +15,14 @@ it is named here):
   (default ``["main_pipeline"]``), case-insensitive;
 * it is not an option contract;
 * it is not in :data:`EXCLUDED_TRADES` (operator-ruled-out trades, each with
-  a dated reason; the feature-freeze count uses the same table).
+  a dated reason; the feature-freeze count uses the same table);
+* it is not an UNVERIFIED close: a row whose ``unverified_reason`` is set
+  (an unresolved ``paper_trade_exclusions`` marker, written when a late stock
+  split's replay cannot match the close to the order history --
+  ``data/paper_account_store.py::_mark_unverified_closes``). The producers
+  attach it (``PaperAccountStore.get_full_closed_trades``,
+  ``TransactionsStore.closed_trades_df``, the probe gate's SQL) with
+  :func:`read_unverified_closes`; resolving the marker counts the trade again.
 
 One position round trip is ONE outcome (:func:`merge_round_trips` /
 :func:`group_round_trips_df`): an exit the paper participation cap spread over
@@ -48,6 +55,12 @@ __all__ = [
     "group_round_trips_df",
     "is_partial_close",
     "PARTIAL_CLOSE_NOTE",
+    "UNVERIFIED_CLOSES_TABLE",
+    "UNVERIFIED_MARKERS_UNREADABLE",
+    "UnverifiedMarkersUnreadable",
+    "read_unverified_closes",
+    "unverified_reason",
+    "row_exclusion_reason",
 ]
 
 #: Pipeline-tagged trades the operator ruled out, keyed by
@@ -62,6 +75,79 @@ EXCLUDED_TRADES: Dict[tuple, str] = {
         "the daemon universe (docs/known_issues/daemon_benchmark_spy_leak.md)"
     ),
 }
+
+
+#: Paper-ledger table of closes whose booked result could not be verified
+#: (``data/paper_account_store.py::PaperTradeExclusion``). Only rows with
+#: ``resolved_at IS NULL`` exclude a trade.
+UNVERIFIED_CLOSES_TABLE = "paper_trade_exclusions"
+
+#: The ``unverified_reason`` a producer puts on EVERY row when the marker
+#: table exists but cannot be read, where it must fail closed (the Kelly
+#: ledger read, ``TransactionsStore.closed_trades_df``): no row is evidence
+#: until the markers can be read again. Reports disclose instead
+#: (``exclusions_unreadable``).
+UNVERIFIED_MARKERS_UNREADABLE = (
+    "unverified-close markers (paper_trade_exclusions) could not be read: "
+    "not counted until they can be"
+)
+
+
+class UnverifiedMarkersUnreadable(RuntimeError):
+    """The ``paper_trade_exclusions`` table exists but could not be read."""
+
+
+def read_unverified_closes(conn: Any, *, key: str = "paper") -> Dict[int, str]:
+    """Unresolved unverified-close markers as ``{trade_id: reason}``.
+
+    ``conn``: a SQLAlchemy Connection (or Engine) on the paper database.
+    ``key="paper"`` keys by ``paper_closed_trades.trade_id``; ``key="bridged"``
+    by the transactions ``trades.trade_id`` the close was bridged into
+    (``paper_closed_trades.bridged_trade_id``, the same database), for the
+    Kelly ledger. ``{}`` when the table (or, for ``bridged``,
+    ``paper_closed_trades``) does not exist: no marker can have been written.
+    Raises :class:`UnverifiedMarkersUnreadable` on any other failure, so each
+    caller chooses to fail closed or to disclose (never a silent count)."""
+    if key not in ("paper", "bridged"):
+        raise ValueError(f"unknown key {key!r}")
+    try:
+        from sqlalchemy import inspect, text
+        from sqlalchemy.engine import Engine
+
+        if isinstance(conn, Engine):
+            with conn.connect() as c:
+                return read_unverified_closes(c, key=key)
+        insp = inspect(conn)
+        if not insp.has_table(UNVERIFIED_CLOSES_TABLE):
+            return {}
+        if key == "paper":
+            sql = (f"SELECT trade_id, reason FROM {UNVERIFIED_CLOSES_TABLE} "  # nosec B608 -- constant
+                   "WHERE resolved_at IS NULL")
+        else:
+            if not insp.has_table("paper_closed_trades"):
+                return {}
+            sql = (f"SELECT c.bridged_trade_id, m.reason FROM {UNVERIFIED_CLOSES_TABLE} m "  # nosec B608
+                   "JOIN paper_closed_trades c ON c.trade_id = m.trade_id "
+                   "WHERE m.resolved_at IS NULL AND c.bridged_trade_id IS NOT NULL")
+        out: Dict[int, str] = {}
+        for tid, reason in conn.execute(text(sql)):
+            if tid is not None:
+                out[int(tid)] = str(reason or "unverified close")
+        return out
+    except UnverifiedMarkersUnreadable:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- re-raised as one type for the callers
+        raise UnverifiedMarkersUnreadable(f"{type(exc).__name__}: {exc}"[:300]) from exc
+
+
+def unverified_reason(row: Any) -> Optional[str]:
+    """The row's unverified-close reason (``row["unverified_reason"]``) when
+    it is a non-blank string, else None. Never raises."""
+    try:
+        value = row.get("unverified_reason") if hasattr(row, "get") else None
+    except Exception:  # noqa: BLE001
+        return None
+    return value.strip() if isinstance(value, str) and value.strip() else None
 
 
 def _parse_ts(value: Any) -> Optional[datetime]:
@@ -124,6 +210,18 @@ def excluded_trade_reason(
     return None
 
 
+def row_exclusion_reason(row: Dict[str, Any], *, match_trade_id: bool = True) -> Optional[str]:
+    """Why this closed-trade row is not model evidence on its own: its
+    :data:`EXCLUDED_TRADES` reason, else its :func:`unverified_reason`, else
+    None (round-trip spreading is the callers'). Never raises."""
+    try:
+        reason = excluded_trade_reason(row.get("symbol"), row.get("entry_ts"), row.get("trade_id"),
+                                       match_trade_id=match_trade_id)
+    except Exception:  # noqa: BLE001
+        reason = None
+    return reason if reason is not None else unverified_reason(row)
+
+
 def _is_option_symbol(symbol: Any) -> bool:
     """Paper option-contract symbol (``"AAPL 2026-12-18 $200 C"`` style) -- the
     same test as ``data/paper_account_store.py::_is_option_symbol``."""
@@ -155,6 +253,9 @@ def filter_model_trades(
       sharing its ``(strategy, symbol, side, entry_ts)`` is dropped too (a
       partial close and the final close of one position are one trade, kept
       or excluded together).
+    * A row whose ``unverified_reason`` column is a non-blank string (an
+      unresolved unverified-close marker, attached by the producer) is
+      excluded the same way, round trip included.
     * ``extra_strategies``: ids allowed for this call only (tests).
 
     Returns an empty frame (same columns when known) on a missing column or
@@ -178,6 +279,7 @@ def filter_model_trades(
                 if since_col in df.columns \
                 else pd.Series(pd.NaT, index=df.index)
             keep &= when.notna() & (when >= pd.Timestamp(cut))
+        excl_s = pd.Series(False, index=df.index, dtype=bool)
         if EXCLUDED_TRADES and "symbol" in df.columns and "entry_ts" in df.columns:
             match_id = ledger == "paper" and "trade_id" in df.columns
             excl = [
@@ -187,9 +289,13 @@ def filter_model_trades(
                 for r in df[["symbol", "entry_ts"] + (["trade_id"] if match_id else [])].to_dict("records")
             ]
             excl_s = pd.Series(excl, index=df.index, dtype=bool)
-            if excl_s.any():
-                excl_s = _spread_to_round_trips(df, excl_s, strategy_col)
-            keep &= ~excl_s
+        if "unverified_reason" in df.columns:
+            # An unresolved unverified-close marker (module docstring), attached
+            # by the producer; excluded like an EXCLUDED_TRADES match.
+            excl_s |= df["unverified_reason"].map(
+                lambda v: isinstance(v, str) and bool(v.strip())).astype(bool)
+        if excl_s.any():
+            keep &= ~_spread_to_round_trips(df, excl_s, strategy_col)
         return df[keep]
     except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6: degrade to "no evidence"
         logger.warning("filter_model_trades: unusable frame (%s); treating as no trades", exc)
@@ -234,7 +340,8 @@ def excluded_round_trip_flags(
     rows: Iterable[Dict[str, Any]], *, strategy_key: str = "strategy_id", match_trade_id: bool = True,
 ) -> List[bool]:
     """Per row of ``rows`` (closed-trade dicts), True when it is
-    operator-excluded: its own :data:`EXCLUDED_TRADES` match, or another close
+    operator-excluded: its own :data:`EXCLUDED_TRADES` match or
+    ``unverified_reason`` (:func:`unverified_reason`), or another close
     of the same merged position round trip's -- the rule of
     :func:`filter_model_trades` and the freeze count, for readers that hold
     dict rows rather than a frame. Only a position :func:`merge_round_trips`
@@ -246,6 +353,7 @@ def excluded_round_trip_flags(
     direct = [
         excluded_trade_reason(r.get("symbol"), r.get("entry_ts"), r.get("trade_id"),
                               match_trade_id=match_trade_id) is not None
+        or unverified_reason(r) is not None
         for r in rows
     ]
     if not any(direct):

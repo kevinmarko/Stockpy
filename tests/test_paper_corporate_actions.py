@@ -11,7 +11,7 @@ import json
 import math
 import os
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import text
@@ -1300,3 +1300,299 @@ class TestReplayReview4:
         sample = __import__("sizing.kelly", fromlist=["x"])._per_strategy_model_sample(
             store._transactions_store.closed_trades_df(), "main_pipeline")
         assert len(sample) == 1
+
+
+class TestSplitFeeRefundAndUnverified:
+    """Operator decisions 2026-11-26 (.claude/paper_split_fee_refund_oversell_exclusion_*):
+    (1) a missed reverse split's oversell refunds the exit fee on the phantom
+    shares, pro rata; (2) a late-split close the replay cannot match is
+    excluded from the track record, the probe gate and Kelly until resolved."""
+
+    @pytest.fixture(autouse=True)
+    def _bridge_on(self, monkeypatch):
+        monkeypatch.setattr("settings.settings.PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", True,
+                            raising=False)
+        monkeypatch.setattr("settings.settings.KELLY_SAMPLE_START_DATE", "", raising=False)
+        monkeypatch.setattr("settings.settings.PAPER_FILL_MAX_QUOTE_AGE_SECONDS", 0.0, raising=False)
+        monkeypatch.setattr("alerting.notify", lambda *a, **k: True)
+
+    @staticmethod
+    def _open_with_fee(store, qty, price, fee, sid="main_pipeline", short=False, coid="open-x"):
+        assert store.apply_fill(coid, "X", "sell" if short else "buy", qty, price, fee,
+                                allow_short=short, collateral_required=qty * price if short else None,
+                                strategy_id=sid)
+        with session_scope(store.Session) as s:
+            s.query(PaperPosition).filter_by(symbol="X", strategy_id=sid).update({"entry_ts": ENTRY})
+            s.query(PaperOrder).filter_by(client_order_id=coid).update({"timestamp": ENTRY})
+
+    @staticmethod
+    def _close_row(store):
+        with session_scope(store.Session) as s:
+            t = s.query(PaperClosedTrade).filter_by(symbol="X").one()
+            return {"qty": float(t.qty), "entry": float(t.entry_price), "pnl": float(t.realized_pnl),
+                    "commission": float(t.commission), "bridged": t.bridged_trade_id}
+
+    @staticmethod
+    def _trade(store, tid):
+        with store.engine.connect() as c:
+            return dict(c.execute(text("SELECT * FROM trades WHERE trade_id = :t"), {"t": tid}).one()._mapping)
+
+    # -- decision 1: prorated fee refund ------------------------------------
+    def test_long_oversell_refunds_the_phantom_exit_fee(self):
+        """100 @ $10 (entry fee $3), 1:10 missed, the ledger sold "100" @ $100
+        with a $5 exit fee. Truth: 10 sold @ $100, exit fee 10/100 x $5 = $0.50.
+        Cash $100,000 - $3 - $0.50; P&L -$3.50 (was -$8 with the full $5 kept)."""
+        store = _store()
+        self._open_with_fee(store, 100.0, 10.0, 3.0)
+        assert store.apply_fill("sell", "X", "sell", 100.0, 100.0, 5.0, strategy_id="main_pipeline")
+        assert store.get_account().cash == pytest.approx(108_992.0)
+        res = store.apply_split("X", EX, 1, 10)
+        assert store.get_account().cash == pytest.approx(100_000.0 - 3.0 - 0.5)
+        row = self._close_row(store)
+        assert (row["qty"], row["entry"], row["commission"], row["pnl"]) == (
+            pytest.approx(10.0), pytest.approx(100.0), pytest.approx(0.5), pytest.approx(-3.5))
+        fixed = res["closed_trades_corrected"][0]
+        assert (fixed["old_commission"], fixed["new_commission"], fixed["fee_refund"]) == (
+            pytest.approx(5.0), pytest.approx(0.5), pytest.approx(4.5))
+        assert fixed["cash_adjustment"] == pytest.approx(-9_000.0 + 4.5)
+        assert "oversold_fees_refunded=4.50" in res["applied"][0]["note"]
+        # Audit trail: the split event's detail carries the refund.
+        with session_scope(store.Session) as s:
+            ev = s.get(PaperCorporateAction, ("X", EX, "split"))
+            assert json.loads(ev.detail_json)["closed_trades_corrected"][0]["fee_refund"] == pytest.approx(4.5)
+        # Kelly row: net exit = entry + pnl / qty = 100 - 0.35.
+        t = self._trade(store, row["bridged"])
+        assert (t["shares"], t["entry_price"], t["exit_price"]) == (
+            pytest.approx(10.0), pytest.approx(100.0), pytest.approx(99.65))
+
+    def test_short_overcover_refunds_the_phantom_exit_fee(self):
+        store = _store()
+        cash0 = store.get_account().cash
+        self._open_with_fee(store, 100.0, 10.0, 0.0, sid="fwd/x", short=True)
+        assert store.apply_fill("cover", "X", "buy", 100.0, 100.0, 5.0, strategy_id="fwd/x")
+        assert store.get_account().cash == pytest.approx(cash0 - 9_005.0)
+        res = store.apply_split("X", EX, 1, 10)
+        assert store.get_account().cash == pytest.approx(cash0 - 0.5)
+        row = self._close_row(store)
+        assert (row["qty"], row["commission"], row["pnl"]) == (
+            pytest.approx(10.0), pytest.approx(0.5), pytest.approx(-0.5))
+        assert "oversold_fees_refunded=4.50" in res["applied"][0]["note"]
+
+    def test_unrecorded_fee_is_never_refunded(self):
+        """A close whose exit fee is not a usable number (a corrupt negative
+        value) gets the share clawback only: no guessed refund, flagged."""
+        store = _store()
+        self._open_with_fee(store, 100.0, 10.0, 0.0)
+        assert store.apply_fill("sell", "X", "sell", 100.0, 100.0, 5.0, strategy_id="main_pipeline")
+        with store.engine.begin() as c:
+            c.execute(text("UPDATE paper_closed_trades SET commission = -1.0"))
+        cash = store.get_account().cash
+        res = store.apply_split("X", EX, 1, 10)
+        assert store.get_account().cash == pytest.approx(cash - 9_000.0)
+        fixed = res["closed_trades_corrected"][0]
+        assert fixed["fee_refund"] == 0.0 and fixed["fee_refund_unrecorded"] is True
+        assert "oversold_fee_unrecorded" in res["applied"][0]["note"]
+        assert self._close_row(store)["commission"] == pytest.approx(-1.0)
+
+    def test_fee_refund_happens_once(self):
+        store = _store()
+        self._open_with_fee(store, 100.0, 10.0, 0.0)
+        assert store.apply_fill("sell", "X", "sell", 100.0, 100.0, 5.0, strategy_id="main_pipeline")
+        split = lambda s: _splits_payload(num=1, den=10)  # noqa: E731
+        run_paper_corporate_actions(store, now=NOW_EX, fetch_splits=split)
+        cash, row = store.get_account().cash, self._close_row(store)
+        assert cash == pytest.approx(100_000.0 - 0.5)
+        run_paper_corporate_actions(store, now=NOW_EX, fetch_splits=split)
+        assert store.apply_split("X", EX, 1, 10)["status"] == "already_applied"
+        assert store.get_account().cash == pytest.approx(cash)
+        assert self._close_row(store) == row
+
+    # -- decision 2: unmatched closes are excluded until resolved -------------
+    @staticmethod
+    def _unmatched_oversell():
+        """A pipeline winner Y, then X: 100 @ $10, 1:10 missed, sold "100" @
+        $100 -- but the order history says 99 were sold, so the replay cannot
+        match the close (closed_trades_unmatched)."""
+        store = PaperAccountStore()   # root conftest: a temp DB every reader resolves
+        store.reset_account(100_000.0)
+        _open(store, symbol="Y", qty=10.0, price=50.0, coid="open-y")
+        assert store.apply_fill("close-y", "Y", "sell", 10.0, 55.0, 0.0, strategy_id="main_pipeline")
+        _open(store, qty=100.0, price=10.0)
+        assert store.apply_fill("sell-x", "X", "sell", 100.0, 100.0, 0.0, strategy_id="main_pipeline")
+        with session_scope(store.Session) as s:
+            s.query(PaperOrder).filter_by(client_order_id="sell-x").update({"filled_qty": 99.0, "qty": 99.0})
+        return store
+
+    @staticmethod
+    def _counts(store):
+        import main_orchestrator as mo
+        from pilots.paper_outcomes import compute_paper_outcomes
+        from scripts.feature_freeze_status import summarize
+        from sizing.kelly import _per_strategy_model_sample
+
+        s = summarize(store.get_full_closed_trades(limit=100), [])
+        url = store.engine.url.render_as_string(hide_password=False)
+        row = next(r for r in compute_paper_outcomes(db_url=url, include_kelly_pace=False)["strategies"]
+                   if r["strategy_id"] == "main_pipeline")
+        kelly = _per_strategy_model_sample(store._transactions_store.closed_trades_df(), "main_pipeline")
+        return s, row, mo._model_paper_closed_count(), len(kelly)
+
+    def test_unmatched_close_is_excluded_everywhere_then_counts_once_resolved(self):
+        store = self._unmatched_oversell()
+        s, row, probe, kelly = self._counts(store)
+        assert (s["closed_pipeline_trades"], row["n_closed"], probe, kelly) == (2, 2, 2, 2)
+
+        res = store.apply_split("X", EX, 1, 10)
+        note = res["applied"][0]["note"]
+        assert "closed_trades_unmatched=1" in note and "unverified_closes_excluded=1" in note
+        x_id = next(t["trade_id"] for t in store.get_full_closed_trades(limit=10) if t["symbol"] == "X")
+        [marker] = store.unverified_closes()
+        assert marker["trade_id"] == x_id and "oversell" in marker["reason"]
+
+        s, row, probe, kelly = self._counts(store)
+        assert (s["closed_pipeline_trades"], row["n_closed"], probe, kelly) == (1, 1, 1, 1)
+        [ex] = s["excluded_pipeline_trades"]
+        assert ex["trade_id"] == x_id and ex["reason"].startswith("unverified close: late split X")
+        assert row["excluded"] == 1 and s["exclusions_unreadable"] is False
+        # The close itself is untouched (nothing corrected) and still flagged for review.
+        assert self._close_row(store)["qty"] == pytest.approx(100.0)
+        assert any("closed_trades_unmatched" in (a.get("reason") or "")
+                   for a in store.corporate_action_attention())
+
+        with pytest.raises(ValueError):
+            store.resolve_unverified_close(x_id, "  ")
+        assert store.resolve_unverified_close(x_id, "operator checked the broker statement")
+        assert store.resolve_unverified_close(x_id, "again") is False
+        s, row, probe, kelly = self._counts(store)
+        assert (s["closed_pipeline_trades"], row["n_closed"], probe, kelly) == (2, 2, 2, 2)
+        [kept] = store.unverified_closes(include_resolved=True)
+        assert kept["resolution"] == "operator checked the broker statement"
+
+    def test_unreadable_markers_fail_closed_for_sizing_and_are_disclosed_in_reports(self):
+        import main_orchestrator as mo
+        from execution.model_trade_policy import UNVERIFIED_MARKERS_UNREADABLE, UnverifiedMarkersUnreadable
+        from pilots.paper_outcomes import compute_paper_outcomes
+        from scripts.feature_freeze_status import summarize
+        from sizing.kelly import _per_strategy_model_sample
+
+        store = self._unmatched_oversell()
+        store.apply_split("X", EX, 1, 10)
+        with store.engine.begin() as c:   # a table that exists but cannot be read as markers
+            c.execute(text("DROP TABLE paper_trade_exclusions"))
+            c.execute(text("CREATE TABLE paper_trade_exclusions (x INTEGER)"))
+        s = summarize(store.get_full_closed_trades(limit=100), [])
+        assert s["exclusions_unreadable"] is True and s["closed_pipeline_trades"] == 2
+        url = store.engine.url.render_as_string(hide_password=False)
+        assert compute_paper_outcomes(db_url=url, include_kelly_pace=False)["exclusions_unreadable"] is True
+        with pytest.raises(UnverifiedMarkersUnreadable):
+            mo._model_paper_closed_count()
+        df = store._transactions_store.closed_trades_df()
+        assert set(df["unverified_reason"]) == {UNVERIFIED_MARKERS_UNREADABLE}
+        assert len(_per_strategy_model_sample(df, "main_pipeline")) == 0
+
+    def test_no_marker_table_reads_as_no_markers(self):
+        import main_orchestrator as mo
+
+        store = self._unmatched_oversell()
+        store.apply_split("X", EX, 1, 10)
+        with store.engine.begin() as c:
+            c.execute(text("DROP TABLE paper_trade_exclusions"))
+        assert "unverified_reason" not in store._transactions_store.closed_trades_df().columns
+        assert mo._model_paper_closed_count() == 2
+        assert not any("unverified_markers_unreadable" in t for t in store.get_full_closed_trades(limit=10))
+
+
+class TestLabLedgerCorporateActions:
+    """2026-11-26 (operator): the paper-lab ledger gets the same splits and
+    dividends as the main ledger (lab_README.md phase 2 prerequisite, before
+    the lab trades from 2027-01-04)."""
+
+    def _ctx(self):
+        return TestPipelineStep()._ctx()
+
+    def _record_ledgers(self, monkeypatch, fail_on=None):
+        from execution.paper_corporate_actions import CorporateActionsReport
+
+        seen = []
+
+        def fake(store, *, may_persist):
+            seen.append(store.ledger)
+            if store.ledger == fail_on:
+                raise RuntimeError(f"{fail_on} db locked")
+            return CorporateActionsReport(ran=True, session_date="2026-03-02")
+
+        monkeypatch.setattr("execution.paper_corporate_actions.run_paper_corporate_actions", fake)
+        return seen
+
+    def test_runs_on_the_lab_ledger_once_it_exists(self, monkeypatch):
+        import asyncio
+
+        import execution.paper_lab_ledger as pll
+        from pipeline.production_steps import PaperCorporateActionsStep
+
+        assert pll.ensure_lab_ledger()  # conftest: a private temp lab DB
+        seen = self._record_ledgers(monkeypatch)
+        ctx = self._ctx()
+        asyncio.run(PaperCorporateActionsStep().run(ctx))
+        assert seen == ["main", "lab"]
+        assert ctx.context_extras["paper_corporate_actions_lab"]["ran"] is True
+        assert ctx.context_extras["paper_corporate_actions"]["ran"] is True
+
+    def test_never_creates_the_lab_ledger(self, monkeypatch):
+        import asyncio
+
+        import execution.paper_lab_ledger as pll
+        from db_config import sqlite_file_path
+        from pipeline.production_steps import PaperCorporateActionsStep
+
+        url, _ = pll.lab_ledger_url()
+        path = sqlite_file_path(url)
+        assert path is not None and not os.path.exists(path)
+        seen = self._record_ledgers(monkeypatch)
+        ctx = self._ctx()
+        asyncio.run(PaperCorporateActionsStep().run(ctx))
+        assert seen == ["main"] and not os.path.exists(path)
+        assert "paper_corporate_actions_lab" not in ctx.context_extras
+
+    @pytest.mark.parametrize("fail_on,kept", [("main", "paper_corporate_actions_lab"),
+                                              ("lab", "paper_corporate_actions")])
+    def test_one_ledger_failing_never_skips_the_other(self, monkeypatch, fail_on, kept):
+        import asyncio
+
+        import execution.paper_lab_ledger as pll
+        from pipeline.production_steps import PaperCorporateActionsStep
+
+        assert pll.ensure_lab_ledger()
+        seen = self._record_ledgers(monkeypatch, fail_on=fail_on)
+        ctx = self._ctx()
+        asyncio.run(PaperCorporateActionsStep().run(ctx))  # logged, never raised
+        assert seen == ["main", "lab"]
+        assert ctx.context_extras[kept]["ran"] is True
+
+    def test_lab_split_is_applied_to_a_lab_position(self, monkeypatch):
+        """End to end on the real lab store (the step's own lab open): a lab
+        sleeve holding through a 4-for-1 split has its quantity x4 and its
+        basis /4, exactly as the main ledger's would."""
+        import asyncio
+
+        import execution.paper_lab_ledger as pll
+        from pipeline.production_steps import PaperCorporateActionsStep
+
+        assert pll.ensure_lab_ledger()
+        lab = pll.open_lab_store()
+        _open(lab, symbol="X", sid="lab/control/a")
+        lab.release()
+        monkeypatch.setattr("execution.paper_corporate_actions._default_fetch_splits",
+                            lambda s: _splits_payload())
+        monkeypatch.setattr("execution.paper_corporate_actions._default_fetch_dividends",
+                            lambda s: [])
+        monkeypatch.setattr("execution.paper_corporate_actions.et_session_date",
+                            lambda now=None: EX)
+        ctx = self._ctx()
+        asyncio.run(PaperCorporateActionsStep().run(ctx))
+        rep = ctx.context_extras["paper_corporate_actions_lab"]
+        lab = pll.open_lab_store(readonly=True)
+        try:
+            assert _pos(lab, "X", "lab/control/a") == (pytest.approx(400.0), pytest.approx(25.0)), rep
+        finally:
+            lab.release()

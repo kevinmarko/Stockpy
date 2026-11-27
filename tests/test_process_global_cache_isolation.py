@@ -24,7 +24,6 @@ from __future__ import annotations
 import ast
 import functools
 import importlib
-import os
 from pathlib import Path
 from typing import Dict, Set
 from unittest.mock import MagicMock
@@ -38,6 +37,7 @@ from tests._process_global_caches import (
     restore,
     snapshot,
 )
+from tests._repo_walk import iter_repo_files
 
 # The pair in TestAutouseFixtureIsWired must run in order on one worker.
 pytestmark = pytest.mark.xdist_group(name="process_global_cache_isolation")
@@ -202,11 +202,13 @@ def _module_name(path: Path) -> str:
 
 
 def _production_files():
-    for root, dirs, files in os.walk(REPO_ROOT):
-        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS and not d.startswith(".")]
-        for name in files:
-            if name.endswith(".py") and not name.startswith("test_") and name != "conftest.py":
-                yield Path(root) / name
+    for path in iter_repo_files("*.py"):
+        dir_parts = path.relative_to(REPO_ROOT).parts[:-1]
+        if any(d in _SKIP_DIRS or d.startswith(".") for d in dir_parts):
+            continue
+        name = path.name
+        if not name.startswith("test_") and name != "conftest.py":
+            yield path
 
 
 def _find_module_global_caches(tree: ast.Module, module: str) -> Set[str]:

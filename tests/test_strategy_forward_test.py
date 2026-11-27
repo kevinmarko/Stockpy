@@ -34,6 +34,7 @@ from execution.forward_test_ids import (
     sleeve_label,
 )
 from settings import settings
+from tests._repo_walk import iter_repo_files
 
 
 def _spy(n: int = 1200, seed: int = 7, end: str = "2026-11-20") -> pd.Series:
@@ -1058,7 +1059,7 @@ def test_only_forward_test_sleeves_pass_risk_skip():
 
     root = Path(__file__).resolve().parent.parent
     offenders, seen = [], 0
-    for path in root.rglob("*.py"):
+    for path in iter_repo_files("*.py", root):
         rel = path.relative_to(root).as_posix()
         if rel.startswith(("legacy/", "tests/", ".venv/", "webapp/", ".claude/")) \
                 or rel in _RISK_SKIP_ALLOWED_FILES:

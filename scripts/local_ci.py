@@ -295,7 +295,10 @@ def build_steps(*, python: str, coverage: bool, site_packages: str) -> list[Step
         Step("nightly", "full suite, no marker filter (network + slow)",
              (python, "-m", "pytest", "-q", "--tb=short", "-n", WORKERS_TOKEN,
               "--dist", "loadgroup", "--timeout=600", "--timeout-method=thread"),
-             10800, "nightly.yml (hits live upstreams; a red run can be upstream flake)",
+             # 4 h: the full suite on the nightly timer's 2 workers reached 99% at
+             # 3 h (2026-11-25). 20:30 start + up to 1 h precheck wait + 4 h ends by
+             # 01:30: before the Sunday 02:00 weekly-edgar job and the 04:00 ET window.
+             14400, "nightly.yml (hits live upstreams; a red run can be upstream flake)",
              ("nightly",), env=XDIST_ENV, heavy=True),
     ]
 
@@ -441,8 +444,9 @@ def guarded_runner(*, floor_gib: float, sample: Callable[[], object] = _read_sna
                 bad = bad + 1 if why else 0
                 if why and bad >= strikes:
                     raise MemoryAbort(why)
-        except BaseException:  # TimeoutExpired, MemoryAbort, KeyboardInterrupt
-            _kill_group(proc)
+        except BaseException as exc:  # TimeoutExpired, MemoryAbort, KeyboardInterrupt
+            # A memory emergency gets no SIGINT grace: free the memory now.
+            _kill_group(proc, interrupt_grace_seconds=0 if isinstance(exc, MemoryAbort) else None)
             raise
     return run
 
@@ -609,8 +613,44 @@ def describe_checkout(*, timeout: int = 30) -> str:
             f"python {sys.executable} (prefix {sys.prefix})")
 
 
-def _kill_group(proc: subprocess.Popen, grace_seconds: float = 10.0) -> None:
-    """SIGTERM the step's whole process group, then SIGKILL whatever is left."""
+#: Seconds a step gets after SIGINT to print what it has so far. pytest answers
+#: SIGINT (KeyboardInterrupt) with its "short test summary info", naming every
+#: failure up to that point; SIGTERM/SIGKILL lose it. The 2026-11-25 nightly
+#: timed out at 99% with several failures and no test names in its log.
+INTERRUPT_GRACE_SECONDS = 45.0
+
+
+def _kill_group(proc: subprocess.Popen, grace_seconds: float = 10.0,
+                interrupt_grace_seconds: Optional[float] = None) -> None:
+    """SIGINT the step's whole process group (pytest then prints its failure
+    summary), then SIGTERM, then SIGKILL whatever is left. ``interrupt_grace_seconds``
+    defaults to :data:`INTERRUPT_GRACE_SECONDS`, read at call time; 0 skips the SIGINT.
+
+    A second Ctrl-C while waiting SIGKILLs the group at once and re-raises: the
+    step must never outlive ``local_ci`` (which then releases the suite lock)."""
+    if interrupt_grace_seconds is None:
+        interrupt_grace_seconds = INTERRUPT_GRACE_SECONDS
+    try:
+        _signal_group_then_wait(proc, grace_seconds, interrupt_grace_seconds)
+    except KeyboardInterrupt:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        raise
+
+
+def _signal_group_then_wait(proc: subprocess.Popen, grace_seconds: float,
+                            interrupt_grace_seconds: float) -> None:
+    if interrupt_grace_seconds > 0 and proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGINT)
+        except (ProcessLookupError, PermissionError):
+            return
+        try:
+            proc.wait(timeout=interrupt_grace_seconds)
+        except subprocess.TimeoutExpired:
+            pass
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(proc.pid, sig)

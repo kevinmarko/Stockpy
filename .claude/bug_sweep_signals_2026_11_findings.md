@@ -94,3 +94,13 @@ Nothing from the candidate list is left unchecked. Read only by the probes, not 
   `docs/known_issues/signals_sweep_leftovers_2026_11.md`. P6 was also present in
   `aggregate_vectorized` (`is_active_in_regime` unguarded there too) and is fixed on both paths.
   Scores on valid inputs bit-identical (fixture sha256 before = after).
+- **P3 (scoring), P5, P8** — operator decisions of 2026-11-26, branch `signals-sweep-operator-decisions`
+  (`tests/test_signals_sweep_operator_decisions.py`; write-up
+  `docs/known_issues/signals_sweep_leftovers_2026_11.md` "Operator decisions" section):
+  P3 a no-cap name is now scored on its other factors (Size left out, composite renormalised;
+  scores of names WITH a cap bit-identical); P5 the vectorized meta-label hard gate now fires only
+  for modules with a registered labeler, matching `aggregate()`; P8 docstring-only, `_score_day`
+  returns `w1 * news` = a missing review scored as a neutral review (raw methodology weights kept).
+- **P7** — fixed on branch `lgbm-ranker-empty-when-undeployable` (2026-11-26): `lgbm_scores` stays
+  empty when nothing was measured and keeps only finite predicted ranks; per-ticker output unchanged.
+  Write-up `docs/known_issues/lgbm_ranker_placeholder_scores_2026_11.md`.
