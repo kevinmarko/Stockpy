@@ -56,28 +56,28 @@
     {
       "expr": "getattr(settings, body.key)",
       "file": "api/pilots_api.py",
-      "line": 3653,
+      "line": 3763,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 4921,
+      "line": 5073,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 5026,
+      "line": 5178,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 5914,
+      "line": 6066,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -180,6 +180,13 @@
       "rules": []
     },
     {
+      "expr": "getattr(settings, name, None)",
+      "file": "pilots/experiments.py",
+      "line": 174,
+      "resolved_by_factory": null,
+      "rules": []
+    },
+    {
       "expr": "getattr(settings_module.settings, key, None)",
       "file": "runtime_flags_writer.py",
       "line": 969,
@@ -215,7 +222,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 469,
+  "files_scanned": 476,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MACRO_SCORE_PENALTY",
@@ -615,7 +622,7 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 1019,
+    "attr": 1026,
     "factory_param": 4,
     "getattr_const": 447,
     "os_environ": 2
@@ -646,7 +653,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5451",
+        "site": "api/pilots_api.py:5603",
         "via": []
       },
       {
@@ -695,7 +702,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:4669",
+        "site": "api/pilots_api.py:4821",
         "via": []
       }
     ],
@@ -800,7 +807,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:701",
+        "site": "data/paper_account_store.py:755",
         "via": []
       },
       {
@@ -809,7 +816,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:706",
+        "site": "data/paper_account_store.py:760",
         "via": []
       },
       {
@@ -1009,7 +1016,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:720",
+        "site": "data/paper_account_store.py:774",
         "via": []
       },
       {
@@ -1018,7 +1025,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:722",
+        "site": "data/paper_account_store.py:776",
         "via": []
       },
       {
@@ -1317,7 +1324,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:720",
+        "site": "data/paper_account_store.py:774",
         "via": []
       },
       {
@@ -1326,7 +1333,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:722",
+        "site": "data/paper_account_store.py:776",
         "via": []
       },
       {
@@ -1582,7 +1589,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5402",
+        "site": "api/pilots_api.py:5554",
         "via": []
       }
     ],
@@ -1593,7 +1600,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5401",
+        "site": "api/pilots_api.py:5553",
         "via": []
       }
     ],
@@ -1639,7 +1646,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5552",
+        "site": "api/pilots_api.py:5704",
         "via": []
       }
     ],
@@ -1650,10 +1657,10 @@
         "rules": [
           "indirect_init_helper_d2"
         ],
-        "site": "data/paper_account_store.py:762",
+        "site": "data/paper_account_store.py:816",
         "via": [
-          745,
-          924
+          799,
+          978
         ]
       }
     ],
@@ -2280,9 +2287,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/paper_account_store.py:609",
+        "site": "data/paper_account_store.py:663",
         "via": [
-          717
+          771
         ]
       },
       {
@@ -2291,7 +2298,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:720",
+        "site": "data/paper_account_store.py:774",
         "via": []
       },
       {
@@ -2753,7 +2760,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/paper_account_store.py:750",
+        "site": "data/paper_account_store.py:804",
         "via": []
       }
     ],
