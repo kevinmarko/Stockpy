@@ -9,7 +9,7 @@ def test_tiered_cost_model_aapl():
     - Bid-ask spread = 1.0 bps round-trip (0.5 bps each side)
     - Market order slippage = 5.0 bps each side = 10.0 bps round-trip
     - SEC fee = 0.0000206 ($20.60 per $1M, FY2026 rate effective 2026-04-04; only on sells)
-    - TAF = 0.000166 per share (only on sells, capped at $8.30)
+    - TAF = 0.000195 per share (2026 FINRA schedule; only on sells, capped at $9.79)
     """
     model = TieredCostModel()
     
@@ -35,17 +35,17 @@ def test_tiered_cost_model_aapl():
     assert sell_costs["slippage"] == 7.50
     # sec_fee = 15000 * 0.0000206 = $0.309
     assert abs(sell_costs["sec_fee"] - 0.309) < 0.001
-    # TAF = 100 * 0.000166 = $0.0166
-    assert abs(sell_costs["taf"] - 0.0166) < 0.0001
+    # TAF = 100 * 0.000195 = $0.0195
+    assert abs(sell_costs["taf"] - 0.0195) < 0.0001
     
-    expected_sell_total = 0.75 + 7.50 + 0.309 + 0.0166 # ~8.5756
+    expected_sell_total = 0.75 + 7.50 + 0.309 + 0.0195 # ~8.5785
     assert abs(sell_costs["total_dollars"] - expected_sell_total) < 0.01
 
     # 3. Test TAF Cap
     # 100,000 shares of AAPL at $150
     huge_sell_costs = model.calculate_cost(side="sell", shares=100000, price=150.0, order_type="market")
-    # TAF cap should be $8.30
-    assert huge_sell_costs["taf"] == 8.30
+    # TAF cap should be $9.79
+    assert huge_sell_costs["taf"] == 9.79
 
 
 def test_estimate_round_trip_cost_aapl():

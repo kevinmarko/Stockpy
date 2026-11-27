@@ -655,12 +655,12 @@ class GravityAIAuditor:
             aapl_costs = model.estimate_round_trip_cost("AAPL", 100, 150.0, "market")
             cost_report["aapl_round_trip_dollars"] = aapl_costs["total_dollars"]
             # Total dollars should be close to 16.83 (spread is 1.50, slippage is 15.00, SEC fee is 0.309 at the
-            # FY2026 rate of $20.60 per $1M, TAF is 0.0166)
+            # FY2026 rate of $20.60 per $1M, TAF is 0.0195 at the 2026 FINRA rate)
             cost_report["cost_calculation_valid"] = abs(aapl_costs["total_dollars"] - 16.83) < 0.1
             
             # Check TAF Cap
             huge_costs = model.calculate_cost("sell", 100000, 150.0, "market")
-            cost_report["taf_cap_valid"] = huge_costs["taf"] == 8.30
+            cost_report["taf_cap_valid"] = huge_costs["taf"] == 9.79
             
             status = "PASSED" if (cost_report["cost_calculation_valid"] and cost_report["taf_cap_valid"]) else "FAILED"
             cost_report["status"] = status
