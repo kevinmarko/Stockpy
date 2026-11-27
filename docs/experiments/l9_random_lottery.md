@@ -269,3 +269,8 @@ signal close.
   15 possible paper arms commit $75,000. "No L9 strategy paper trades by
   default" is unchanged: putting any on paper still needs its own dated
   note, and they are chosen by number (R01, R02, ...), never by result.
+- 2026-11-27, relative drawdown leg (operator decision recorded in
+  [lab_README.md](lab_README.md); nothing above is edited by this note). The
+  gate-pass count above reads each strategy by the lab's gate, whose
+  drawdown leg now also passes a strategy no more than 15 points deeper than
+  SPY's over the same days. No return was computed before this note.

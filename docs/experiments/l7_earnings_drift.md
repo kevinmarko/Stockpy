@@ -299,3 +299,10 @@ Rules fixed now, from those findings:
   fixed at 8, and top_surprise must pass (B) beat the L9 lottery's 90th
   percentile. The gate wording ("only if both arms pass the gate") already
   matches rule 4 and is unchanged.
+- 2026-11-27, relative drawdown leg (operator decision recorded in
+  [lab_README.md](lab_README.md); nothing above is edited by this note). The
+  backtest gate's drawdown leg (rule 4, "max drawdown < 30%") now also
+  passes when the arm's max drawdown is no more than 15 points deeper than
+  SPY's over the same days.
+  The other legs are unchanged, and the decision rule is otherwise as
+  written. Recorded before any return of this group was computed.

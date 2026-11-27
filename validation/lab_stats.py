@@ -58,6 +58,11 @@ __all__ = [
 
 #: Fewer finite days than this is not enough to bootstrap honestly.
 MIN_OBS: int = 60
+#: The words a lab gate verdict is read on (lab_README rule 4 with the 2026-11-27
+#: relative drawdown leg): ``scripts/lab_backtest.py::lab_gate_verdict`` and L9's
+#: gate count both carry it.
+LAB_GATE_BASIS: str = ("DSR, Sharpe and max drawdown (below 30%, or within 15 points of SPY's on the "
+                       "same days); PBO not measurable")
 TRADING_DAYS_PER_YEAR: float = 252.0
 #: Pre-registered in lab_README.md rule 7.
 DEFAULT_BLOCK_LEN: int = 20

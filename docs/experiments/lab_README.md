@@ -579,3 +579,37 @@ on one bar series, with a re-score tool) once that lands.
 
   `execution/lab_registry.py` carries item 1's wording for L5, L6 and L8, so
   the Experiments screen shows the condition that applies.
+- 2026-11-27, relative drawdown leg (operator decision: "just fix that";
+  nothing above is edited by this note). Recorded before any lab return was
+  computed: the coverage passes recorded today computed no return, d_t or
+  gate, and the phase 1 reads run 2026-12-07 to 12-23. The session that wrote
+  this could not see `OUTPUT_DIR/lab_studies/`; a group whose backtest read
+  is already frozen keeps the old drawdown leg, as the guard's timing rule
+  above requires.
+
+  **Why.** Rule 4's drawdown leg is "max drawdown < 30%" over 2005 to 2026.
+  That window holds 2008, when SPY fell about 55%, so nearly any long-only
+  stock book fails it for living through the market rather than for being a
+  bad rule: `lab/control/equal_weight`, `lab/control/random`, raw momentum,
+  low volatility, value. Since item 1 of the "six places" note, a failing
+  equal-weight control would stop L5, L6 and L8 together.
+
+  **The rule, for lab gate runs only.** An arm passes the drawdown leg if
+  either holds:
+  1. the harness's max drawdown is below 30% (unchanged), or
+  2. its max drawdown over its comparison window is **no more than 15
+     points deeper than SPY's** (dividend-adjusted closes) over the same
+     days. Fifteen points is the lab's paper safety stop against a control.
+  The other legs are unchanged: DSR > 0.95, net Sharpe > 0.5, the harness's
+  stress and universe-coverage checks, PBO not measurable. The new leg can
+  only pass an arm the old one failed, never the reverse. Without usable SPY
+  returns it is not measured and only the 30% leg counts. Each read prints
+  both legs and keeps the plain harness verdict as `harness_deployable`
+  (`scripts/lab_backtest.py::lab_gate_verdict`). The main platform's
+  deployability gate (`validation/thresholds.py`) is not changed.
+
+  **Disclosed, not changed: the Sharpe leg.** Net Sharpe > 0.5 over 2005 to
+  2026 is close to what a long-only equal-weight stock book earns (uninvested
+  cash earns 0%), so the equal-weight control may fail on Sharpe alone. This
+  is market history, not lab data. Any change to it needs its own dated note
+  before 2026-12-07.
