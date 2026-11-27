@@ -28,6 +28,8 @@ Stdlib + ``settings`` only, so it is cheap to import.
 """
 from __future__ import annotations
 
+import dataclasses
+import logging
 import math
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timezone
@@ -36,6 +38,8 @@ from typing import Any, Dict, Mapping, Optional, Tuple
 
 from execution.rule_arm_ids import rule_arm_id
 from execution.rule_arm_voids import S3_REBASE_CUTOFF_UTC
+
+logger = logging.getLogger(__name__)
 
 #: Hard ceiling on concurrently active studies (checked at import and by a test).
 MAX_ACTIVE_STUDIES = 2
@@ -459,6 +463,27 @@ def active_studies(studies: Optional[Tuple[RuleStudy, ...]] = None) -> Tuple[Rul
     """Registered studies with status ``active`` (paused ones included)."""
     src = RULE_STUDIES if studies is None else studies
     return tuple(s for s in src if s.status == STATUS_ACTIVE)
+
+
+def sizing_only_arms(study: Any) -> frozenset:
+    """Arms whose entry profile differs from the control's ONLY in
+    ``regime_size_floor``: same names as the control at a scaled size, so
+    they get no sleeve. Never raises (unreadable -> none)."""
+    try:
+        profs = dict(getattr(study, "entry_profiles", {}) or {})
+        ctrl = profs.get(study.control_arm)
+        if ctrl is None:
+            return frozenset()
+        out = set()
+        for arm, prof in profs.items():
+            if arm == study.control_arm or prof == ctrl:
+                continue
+            if dataclasses.replace(prof, regime_size_floor=ctrl.regime_size_floor) == ctrl:
+                out.add(arm)
+        return frozenset(out)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("rule-arm sleeves: sizing-only arms unreadable (%s)", exc)
+        return frozenset()
 
 
 def get_study(study_id: str) -> Optional[RuleStudy]:

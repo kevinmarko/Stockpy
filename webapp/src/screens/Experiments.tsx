@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 import { api } from "../api/client";
 import type {
-  ExperimentFamily,
+  ExperimentFamilyMeta,
   ExperimentLedger,
   ExperimentRow,
   ExperimentStatus,
@@ -24,40 +24,59 @@ import { theme } from "../theme";
  * win_rate and progress is a fraction → fmtPct with `fromFraction`.
  */
 
-const FAMILY_ORDER: ExperimentFamily[] = [
-  "main_pipeline",
-  "module_sleeve",
-  "forward_test",
-  "rule_arm",
-  "shadow_arm",
-  "lab",
+/**
+ * Families come from the API (`families`, named once in pilots/experiments.py::FAMILY_META);
+ * this list is only the fallback for an older backend that does not send them. Any row whose
+ * family is in neither list is still shown, under its own id: a new strategy, sleeve or study
+ * appears without editing this file.
+ */
+const FALLBACK_FAMILIES: ExperimentFamilyMeta[] = [
+  { id: "main_pipeline", label: "Main pipeline", short: "main" },
+  { id: "module_sleeve", label: "Module sleeves", short: "module" },
+  { id: "forward_test", label: "Forward tests", short: "forward test" },
+  { id: "rule_arm", label: "Rule arms", short: "rule arm" },
+  { id: "shadow_arm", label: "Shadow arms", short: "shadow" },
+  { id: "lab", label: "Lab arms", short: "lab" },
+  { id: "other", label: "Other strategies", short: "other" },
 ];
 
-const FAMILY_LABEL: Record<ExperimentFamily, string> = {
-  main_pipeline: "Main pipeline",
-  module_sleeve: "Module sleeves",
-  forward_test: "Forward tests",
-  rule_arm: "Rule arms",
-  shadow_arm: "Shadow arms",
-  lab: "Lab arms",
-};
-
-const FAMILY_SHORT: Record<ExperimentFamily, string> = {
-  main_pipeline: "main",
-  module_sleeve: "module",
-  forward_test: "forward test",
-  rule_arm: "rule arm",
-  shadow_arm: "shadow",
-  lab: "lab",
-};
+/** The API's families (or the fallback), plus any family a row carries that neither names. */
+export function familyList(data: Pick<ExperimentsSnapshot, "families" | "rows">): ExperimentFamilyMeta[] {
+  const base = data.families && data.families.length > 0 ? data.families : FALLBACK_FAMILIES;
+  const out = [...base];
+  const seen = new Set<string>(base.map((f) => f.id));
+  for (const r of data.rows) {
+    if (!seen.has(r.family)) {
+      seen.add(r.family);
+      out.push({ id: r.family, label: r.family, short: r.family });
+    }
+  }
+  return out;
+}
 
 type LedgerFilter = "all" | ExperimentLedger;
-const FILTERS: Array<{ id: LedgerFilter; label: string }> = [
-  { id: "all", label: "All" },
-  { id: "main", label: "Main" },
-  { id: "lab", label: "Lab" },
-  { id: "shadow", label: "Shadow" },
-];
+const LEDGER_ORDER = ["main", "lab", "shadow"];
+const LEDGER_LABEL: Record<string, string> = { main: "Main", lab: "Lab", shadow: "Shadow" };
+
+/** "All", then every ledger the API reports (known ones first), so a new ledger gets a chip. */
+export function ledgerFilters(ledgers: ExperimentsSnapshot["ledgers"]): Array<{ id: LedgerFilter; label: string }> {
+  const keys = Object.keys(ledgers ?? {});
+  const ordered = [
+    ...LEDGER_ORDER.filter((k) => keys.includes(k)),
+    ...keys.filter((k) => !LEDGER_ORDER.includes(k)).sort(),
+  ];
+  return [{ id: "all", label: "All" }, ...ordered.map((k) => ({ id: k, label: LEDGER_LABEL[k] ?? k }))];
+}
+
+/** A family's rows split by `group` (study, strategy, lab group) when they span more than one,
+ *  so a new test group shows up as its own block; one block (null) otherwise. */
+function subGroups(rows: ExperimentRow[]): Array<{ group: string | null; rows: ExperimentRow[] }> {
+  const keys = Array.from(new Set(rows.map((r) => r.group ?? "")));
+  if (keys.length <= 1) return [{ group: null, rows }];
+  return keys
+    .sort()
+    .map((k) => ({ group: k === "" ? "ungrouped" : k, rows: rows.filter((r) => (r.group ?? "") === k) }));
+}
 
 const STATUS_VIEW: Record<ExperimentStatus, { glyph: "●" | "▲"; text: string; cls: string }> = {
   collecting: { glyph: "●", text: "Collecting", cls: "badge-neutral" },
@@ -105,8 +124,9 @@ function Tiles({ data }: { data: ExperimentsSnapshot }) {
       r.status !== "not_started" &&
       r.status !== "unavailable"
   );
-  const liveByFamily = FAMILY_ORDER.filter((f) => f !== "main_pipeline")
-    .map((f) => [f, live.filter((r) => r.family === f).length] as const)
+  const liveByFamily = familyList(data)
+    .filter((f) => f.id !== "main_pipeline")
+    .map((f) => [f, live.filter((r) => r.family === f.id).length] as const)
     .filter(([, n]) => n > 0);
   const decided = rows.filter((r) => r.status === "decided" || r.status === "adopted" || r.status === "rolled_back");
   // One study is one read: count distinct groups, not the arms that share it.
@@ -139,7 +159,7 @@ function Tiles({ data }: { data: ExperimentsSnapshot }) {
         <div className="tile-label">Paper sleeves (ex. controls)</div>
         <div className="tile-value num">{live.length}</div>
         <div style={{ ...muted, fontSize: "var(--t-footnote)", marginTop: 4 }}>
-          {liveByFamily.length ? liveByFamily.map(([f, n]) => `${n} ${FAMILY_SHORT[f]}`).join(" · ") : "None running."}
+          {liveByFamily.length ? liveByFamily.map(([f, n]) => `${n} ${f.short}`).join(" · ") : "None running."}
         </div>
       </div>
       <div className="tile" data-testid="tile-decided">
@@ -221,11 +241,15 @@ export function Experiments() {
     () => (data ? data.rows.filter((r) => filter === "all" || r.ledger === filter) : []),
     [data, filter]
   );
+  const families = useMemo(() => (data ? familyList(data) : FALLBACK_FAMILIES), [data]);
   const groups = useMemo(
     () =>
-      FAMILY_ORDER.map((f) => ({ family: f, rows: visible.filter((r) => r.family === f) })).filter((g) => g.rows.length > 0),
-    [visible]
+      families
+        .map((f) => ({ family: f.id, label: f.label, rows: visible.filter((r) => r.family === f.id) }))
+        .filter((g) => g.rows.length > 0),
+    [visible, families]
   );
+  const filters = useMemo(() => (data ? ledgerFilters(data.ledgers) : []), [data]);
   const failedSources = data ? Object.entries(data.sources).filter(([, s]) => !s.ok) : [];
 
   const closeDrawer = useCallback(() => {
@@ -258,8 +282,9 @@ export function Experiments() {
               <span>Experiments could not be read, so nothing below is complete: {data.error}</span>
             </Notice>
           )}
-          {(["main", "shadow"] as const).map((k) =>
-            data.ledgers[k].available === false ? (
+          {/* Every ledger but lab (its own notices below), including any new one. */}
+          {Object.keys(data.ledgers).filter((k) => k !== "lab").map((k) =>
+            data.ledgers[k]?.available === false ? (
               <Notice key={k} variant="warn" style={{ marginBottom: "var(--s-3)" }} data-testid={`ledger-unavailable-${k}`}>
                 <span>
                   The {k} ledger is unavailable: {data.ledgers[k].reason ?? "no reason given"}
@@ -300,7 +325,7 @@ export function Experiments() {
 
           <div style={{ display: "flex", alignItems: "center", gap: "var(--s-3)", flexWrap: "wrap", marginBottom: "var(--s-3)" }}>
             <div className="segmented" role="group" aria-label="Ledger filter" style={{ width: "auto" }}>
-              {FILTERS.map((f) => (
+              {filters.map((f) => (
                 <button
                   key={f.id}
                   type="button"
@@ -355,9 +380,19 @@ export function Experiments() {
                 {groups.map((g) => (
                   <tbody key={g.family} data-testid={`family-${g.family}`}>
                     <tr className="exp-group-row">
-                      <th scope="rowgroup" colSpan={8}>{FAMILY_LABEL[g.family]}</th>
+                      <th scope="rowgroup" colSpan={8}>{g.label}</th>
                     </tr>
-                    {g.rows.map((r) => (
+                    {subGroups(g.rows).flatMap((sg) => [
+                      ...(sg.group != null
+                        ? [
+                            <tr key={`sub-${g.family}-${sg.group}`} className="exp-subgroup-row" data-testid={`group-${g.family}-${sg.group}`}>
+                              <th scope="rowgroup" colSpan={8} style={{ fontWeight: 500, color: "var(--text-secondary)", paddingLeft: "var(--s-4)" }}>
+                                {sg.group}
+                              </th>
+                            </tr>,
+                          ]
+                        : []),
+                      ...sg.rows.map((r) => (
                       <tr key={r.sleeve_id} data-testid={`row-${r.sleeve_id}`}>
                         <th scope="row">
                           <button
@@ -386,7 +421,8 @@ export function Experiments() {
                         <td className="num" title={r.metrics_reason ?? undefined}>{fmtNum(r.sharpe_proxy)}</td>
                         <td><StatusBadge status={r.status} reason={r.status_reason ?? r.verdict_reason} /></td>
                       </tr>
-                    ))}
+                      )),
+                    ])}
                   </tbody>
                 ))}
               </table>

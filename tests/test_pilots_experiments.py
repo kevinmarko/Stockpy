@@ -129,7 +129,9 @@ def _lab(stats=None, opened=None, started=False):
 
 def _payloads(**over):
     base = {"paper_outcomes": _paper_outcomes(), "readiness": _readiness(), "forward_tests": _forward_tests(),
-            "rule_studies": _rule_studies(), "promotions": _promotions(), "lab": _lab()}
+            "rule_studies": _rule_studies(), "promotions": _promotions(), "lab": _lab(),
+            "module_sleeve_targets": {"sleeves": {}, "session_date": None, "note": None},
+            "rule_arm_registry": {"arms": []}}
     base.update(over)
     return base
 
@@ -147,9 +149,117 @@ def _row(out, sid):
 # ---------------------------------------------------------------------------
 # list payload (pure)
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# auto-discovery: a new strategy, sleeve or arm appears without editing a list
+# ---------------------------------------------------------------------------
+def test_a_strategy_no_family_claims_is_shown_as_other_never_dropped():
+    po = _paper_outcomes()
+    po["strategies"] += [_strategy("newfam/alpha_v1", "other", 12, win=0.6, exp=0.01),
+                         _strategy("untagged", "other", 3)]  # not an experiment
+    out = _build(paper_outcomes=po)
+    row = _row(out, "newfam/alpha_v1")
+    assert row["family"] == "other" and row["group"] == "newfam" and row["ledger"] == "main"
+    assert row["n_closed"] == 12 and row["win_rate"] == pytest.approx(0.6)
+    assert row["control"]["reason"] and row["status"] == "ready"  # 12 >= min_n.sharpe 10
+    assert all(r["sleeve_id"] not in ("untagged", "manual") for r in out["rows"])
+
+
+def test_every_row_family_is_named_in_families():
+    po = _paper_outcomes()
+    po["strategies"].append(_strategy("newfam/x", "other", 1))
+    out = _build(paper_outcomes=po)
+    fams = {f["id"]: f for f in out["families"]}
+    assert [f["id"] for f in out["families"]][: len(ex.FAMILIES)] == list(ex.FAMILIES)
+    for r in out["rows"]:
+        assert r["family"] in fams and fams[r["family"]]["label"]
+    # A family the backend table does not name (a future builder) is still listed.
+    assert ex._families([{"family": "brand_new"}])[-1] == {"id": "brand_new", "label": "brand_new",
+                                                           "short": "brand_new"}
+
+
+def test_a_planned_module_sleeve_appears_before_its_first_fill():
+    out = _build(module_sleeve_targets={"sleeves": {"module/new_signal": None,
+                                                    "module/quiet": "no positive scores this session",
+                                                    "module/momentum": None}})
+    new = _row(out, "module/new_signal")
+    assert new["family"] == "module_sleeve" and new["n_closed"] == 0 and new["n_open"] == 0
+    assert new["win_rate"] is None and new["metrics_reason"] == "no closed trades yet"
+    assert new["control"]["sleeve_id"] == ex.CONTROL_MODULE_ID
+    assert "no positive scores" in _row(out, "module/quiet")["metrics_reason"]
+    assert _row(out, "module/momentum")["n_closed"] == 31  # ledger row wins, not duplicated
+    assert sum(r["sleeve_id"] == "module/momentum" for r in out["rows"]) == 1
+
+
+def test_a_planned_rule_arm_appears_before_its_first_fill_with_no_peek_intact():
+    out = _build(rule_arm_registry={"arms": [
+        {"sleeve_id": "rulearm/s3_entry_rules/F", "study_id": "s3_entry_rules", "arm": "F"},
+        {"sleeve_id": "rulearm/s3_entry_rules/B", "study_id": "s3_entry_rules", "arm": "B"}]})
+    f = _row(out, "rulearm/s3_entry_rules/F")
+    assert f["family"] == "rule_arm" and f["group"] == "s3_entry_rules"
+    assert f["n_closed"] == 0 and f["n_open"] == 0
+    assert f["win_rate"] is None and "withheld" in f["metrics_reason"]  # study not frozen
+    assert sum(r["sleeve_id"] == "rulearm/s3_entry_rules/B" for r in out["rows"]) == 1
+    assert _row(out, "rulearm/s3_entry_rules/B")["n_closed"] == 7
+
+
+def test_rule_arm_registry_loader_matches_the_sleeve_step(monkeypatch):
+    """The loader lists what RuleArmSleeveStep runs: every arm of every active entry
+    study except the sizing-only ones."""
+    from execution.rule_studies import KIND_ENTRY, active_studies, sizing_only_arms
+
+    arms = ex._load_rule_arm_registry()["arms"]
+    want = {f"rulearm/{st.study_id}/{a}" for st in active_studies() if st.kind == KIND_ENTRY
+            for a in st.arm_ids if a not in sizing_only_arms(st)}
+    assert {a["sleeve_id"] for a in arms} == want
+
+
+def test_module_targets_loader(tmp_path, monkeypatch):
+    from settings import settings
+
+    monkeypatch.setattr(settings, "OUTPUT_DIR", str(tmp_path))
+    assert ex._load_module_targets()["sleeves"] == {}  # not written yet: ok, empty, with a note
+    d = tmp_path / ex.MODULE_TARGETS_DIRNAME
+    d.mkdir()
+    (d / ex.MODULE_TARGETS_FILENAME).write_text(json.dumps({
+        "session_date": "2026-11-26",
+        "selections": {"module/a": {"skip": None}, "module/b": {"skip": "no dispersion"}, "x/y": {}},
+        "sleeves": [{"strategy_id": "module/c", "skip": None}],
+    }), encoding="utf-8")
+    assert ex._load_module_targets()["sleeves"] == {"module/a": None, "module/b": "no dispersion", "module/c": None}
+    (d / ex.MODULE_TARGETS_FILENAME).write_text("not json", encoding="utf-8")
+    with pytest.raises(ValueError):
+        ex._load_module_targets()
+
+
+def test_module_targets_constants_match_the_sleeve_step():
+    from execution import module_sleeves
+
+    assert ex.MODULE_TARGETS_DIRNAME == module_sleeves.TARGETS_DIRNAME
+    assert ex.MODULE_TARGETS_FILENAME == module_sleeves.TARGETS_FILENAME
+
+
+def test_a_failed_registry_source_is_reported_and_ledger_rows_stay():
+    payloads = _payloads()
+    payloads["module_sleeve_targets"] = None
+    errors = {k: None for k in payloads}
+    errors["module_sleeve_targets"] = "ValueError: not json"
+    out = ex.build_experiments(payloads, errors, NOW)
+    assert out["sources"]["module_sleeve_targets"] == {"ok": False, "reason": "ValueError: not json"}
+    assert _row(out, "module/momentum")["n_closed"] == 31
+
+
+def test_detail_of_an_other_family_strategy_is_available():
+    store = _main_store()
+    _insert_closed(store.engine, "newfam/alpha_v1", 2, pnl=3.0)
+    store.release()
+    d = ex.compute_experiment_detail("newfam/alpha_v1")
+    assert d["available"] is True and d["family"] == "other" and d["ledger"] == "main"
+    assert len(d["trades"]) == 2 and d["control_sleeve_id"] is None
+
+
 def test_contract_shape_and_json_safe():
     out = _build()
-    assert set(out) == {"generated_at", "basis_note", "track_record", "ledgers", "rows", "sources"}
+    assert set(out) == {"generated_at", "basis_note", "track_record", "ledgers", "families", "rows", "sources"}
     assert set(out["ledgers"]) == {"main", "lab", "shadow"}
     assert set(out["ledgers"]["lab"]) == {"available", "reason", "started", "start_date", "arm_cash"}
     json.dumps(out, allow_nan=False)

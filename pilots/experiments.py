@@ -57,9 +57,28 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 logger = logging.getLogger(__name__)
 
 __all__ = ["compute_experiments", "compute_experiment_detail", "build_experiments",
-           "FAMILIES", "STATUSES", "LEDGERS", "SHADOW_PREFIX", "TRADES_LIMIT"]
+           "FAMILIES", "FAMILY_META", "STATUSES", "LEDGERS", "SHADOW_PREFIX", "TRADES_LIMIT"]
 
-FAMILIES = ("main_pipeline", "module_sleeve", "forward_test", "rule_arm", "shadow_arm", "lab")
+# Display order and names of the families, sent to the UI as ``families`` so a new
+# family is named in this one place (the webapp keeps no list of its own). "other"
+# is every paper strategy id no family claims: shown, never dropped.
+FAMILY_META = (
+    ("main_pipeline", "Main pipeline", "main"),
+    ("module_sleeve", "Module sleeves", "module"),
+    ("forward_test", "Forward tests", "forward test"),
+    ("rule_arm", "Rule arms", "rule arm"),
+    ("shadow_arm", "Shadow arms", "shadow"),
+    ("lab", "Lab arms", "lab"),
+    ("other", "Other strategies", "other"),
+)
+FAMILIES = tuple(f for f, _, _ in FAMILY_META)
+# Ids in the main ledger that are not experiments (operator trades, untagged rows).
+_NOT_EXPERIMENTS = frozenset({"", "manual", "manual trade", "untagged"})
+# The module-sleeve step's per-session report (execution/module_sleeves.py
+# TARGETS_DIRNAME / TARGETS_FILENAME, pinned equal by a test): read with plain json
+# so this read helper never imports the heavy module.
+MODULE_TARGETS_DIRNAME = "module_sleeves"
+MODULE_TARGETS_FILENAME = "module_sleeve_targets.json"
 STATUSES = ("collecting", "ready", "decided", "adopted", "rolled_back", "control",
             "not_started", "unavailable")
 LEDGERS = ("main", "lab", "shadow")
@@ -253,6 +272,56 @@ def _load_rule_studies() -> Dict[str, Any]:
     return compute_rule_studies()
 
 
+def _load_module_targets() -> Dict[str, Any]:
+    """Every module sleeve the module-sleeve step planned in its latest session,
+    ``{"sleeves": {strategy_id: skip_reason_or_None}, "note": ...}``. A file not
+    written yet (the step has not run) is an empty, ok payload with a note; an
+    unreadable one raises (the source is then reported not ok)."""
+    import json
+
+    from settings import settings
+
+    path = Path(str(settings.OUTPUT_DIR)) / MODULE_TARGETS_DIRNAME / MODULE_TARGETS_FILENAME
+    if not path.exists():
+        return {"sleeves": {}, "session_date": None,
+                "note": "module sleeves have not written their targets yet"}
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, Mapping):
+        raise ValueError("module sleeve targets file is not an object")
+    out: Dict[str, Optional[str]] = {}
+    sel = raw.get("selections")
+    if isinstance(sel, Mapping):
+        for sid, v in sel.items():
+            if isinstance(sid, str) and sid.startswith(MODULE_PREFIX):
+                skip = (v or {}).get("skip") if isinstance(v, Mapping) else None
+                out[sid] = str(skip) if skip else None
+    for v in raw.get("sleeves") or []:
+        sid = (v or {}).get("strategy_id") if isinstance(v, Mapping) else None
+        if isinstance(sid, str) and sid.startswith(MODULE_PREFIX):
+            skip = v.get("skip")
+            out[sid] = str(skip) if skip else out.get(sid)
+    return {"sleeves": out, "session_date": raw.get("session_date"), "note": None}
+
+
+def _load_rule_arm_registry() -> Dict[str, Any]:
+    """Every rule-arm paper sleeve the registry plans: each arm of each active
+    entry study, minus the sizing-only arms (they get no sleeve), exactly as
+    RuleArmSleeveStep enumerates them. ``{"arms": [{sleeve_id, study_id, arm}]}``."""
+    from execution.rule_arm_ids import rule_arm_id
+    from execution.rule_studies import KIND_ENTRY, active_studies, sizing_only_arms
+
+    arms = []
+    for st in active_studies():
+        if getattr(st, "kind", None) != KIND_ENTRY:
+            continue
+        skip = sizing_only_arms(st)
+        for arm in st.arm_ids:
+            if arm in skip:
+                continue
+            arms.append({"sleeve_id": rule_arm_id(st.study_id, arm), "study_id": st.study_id, "arm": arm})
+    return {"arms": arms}
+
+
 def _load_promotions() -> Dict[str, Any]:
     from pilots.rule_study_lab import compute_promotions
 
@@ -386,7 +455,11 @@ def _sleeve_rows_from_outcomes(po: Mapping[str, Any], family: str) -> List[Dict[
             and s.get("family") == family and s.get("strategy_id")]
 
 
-def _module_rows(po: Optional[Mapping[str, Any]], po_err: Optional[str]) -> List[Dict[str, Any]]:
+def _module_rows(po: Optional[Mapping[str, Any]], po_err: Optional[str],
+                 planned: Optional[Mapping[str, Optional[str]]] = None) -> List[Dict[str, Any]]:
+    """Module sleeves from the ledger, plus every sleeve the module-sleeve step
+    planned (``planned``: ``{strategy_id: skip_reason}``) that has no ledger row
+    yet, so a newly registered signal module appears before its first fill."""
     if po is None or po_err:
         return []
     min_n = _count((po.get("min_n") or {}).get("sharpe"))
@@ -396,12 +469,21 @@ def _module_rows(po: Optional[Mapping[str, Any]], po_err: Optional[str]) -> List
         if isinstance(sl, Mapping) and sl.get("strategy_id"):
             excess_by_sid[str(sl["strategy_id"])] = sl
     rows = []
-    for st in _sleeve_rows_from_outcomes(po, "module_sleeve"):
-        sid = str(st["strategy_id"])
+    ledger_rows = {str(st["strategy_id"]): st for st in _sleeve_rows_from_outcomes(po, "module_sleeve")}
+    for sid in sorted(set(ledger_rows) | set(planned or {})):
+        st = ledger_rows.get(sid)
         row = _blank_row(sid, "module_sleeve", "modules", "main")
-        row["n_closed"] = _count(st.get("n_closed"))
-        row["n_open"] = _count(st.get("n_open"))
+        if st is not None:
+            row["n_closed"] = _count(st.get("n_closed"))
+            row["n_open"] = _count(st.get("n_open"))
+        else:
+            # paper_outcomes lists every strategy with a closed OR open position, so a
+            # planned sleeve missing from it has none of either (a real zero).
+            row["n_closed"], row["n_open"] = 0, 0
         _apply_metrics(row, st)
+        if st is None:
+            skip = (planned or {}).get(sid)
+            row["metrics_reason"] = "no closed trades yet" + (f"; latest session: {skip}" if skip else "")
         _trade_progress(row, min_n, "min_n.sharpe (paper_outcomes' minimum n for sharpe_proxy; "
                                     "not a pre-registered sample size)")
         if sid == CONTROL_MODULE_ID:
@@ -420,6 +502,46 @@ def _module_rows(po: Optional[Mapping[str, Any]], po_err: Optional[str]) -> List
                 row["status_reason"] = "min_n.sharpe reached: sharpe_proxy is measurable (not a read point)"
         rows.append(row)
     return rows
+
+
+def _other_rows(po: Optional[Mapping[str, Any]], po_err: Optional[str]) -> List[Dict[str, Any]]:
+    """Every paper strategy no family claims (paper_outcomes' ``family == "other"``),
+    except operator and untagged trades: a new kind of strategy is shown, never
+    dropped. Group = the id's prefix before the first "/"."""
+    if po is None or po_err:
+        return []
+    min_n = _count((po.get("min_n") or {}).get("sharpe"))
+    rows = []
+    for st in _sleeve_rows_from_outcomes(po, "other"):
+        sid = str(st["strategy_id"])
+        if sid.strip().lower() in _NOT_EXPERIMENTS:
+            continue
+        group = sid.split("/", 1)[0] if "/" in sid else "other"
+        row = _blank_row(sid, "other", group, "main")
+        row["n_closed"] = _count(st.get("n_closed"))
+        row["n_open"] = _count(st.get("n_open"))
+        _apply_metrics(row, st)
+        _trade_progress(row, min_n, "min_n.sharpe (paper_outcomes' minimum n for sharpe_proxy; "
+                                    "not a pre-registered sample size)")
+        row["control"]["reason"] = "no control sleeve registered for this strategy family"
+        if row["progress"] is not None and row["progress"] >= 1.0:
+            row["status"] = "ready"
+            row["status_reason"] = "min_n.sharpe reached: sharpe_proxy is measurable (not a read point)"
+        rows.append(row)
+    return rows
+
+
+def _families(rows: List[Mapping[str, Any]]) -> List[Dict[str, str]]:
+    """``FAMILY_META`` in order, plus any family a row carries that it does not
+    name (label = id), so the UI can always place every row."""
+    out = [{"id": f, "label": label, "short": short} for f, label, short in FAMILY_META]
+    known = {f for f, _, _ in FAMILY_META}
+    for r in rows:
+        fam = str(r.get("family") or "")
+        if fam and fam not in known:
+            known.add(fam)
+            out.append({"id": fam, "label": fam, "short": fam})
+    return out
 
 
 def _forward_rows(po: Optional[Mapping[str, Any]], po_err: Optional[str],
@@ -551,12 +673,18 @@ def _apply_study_state(row: Dict[str, Any], card: Optional[Mapping[str, Any]], s
 
 def _rule_arm_rows(po: Optional[Mapping[str, Any]], po_err: Optional[str],
                    cards: Mapping[str, Mapping[str, Any]], rs_err: Optional[str],
-                   promos: Mapping[Tuple[str, str], Mapping[str, Any]], now: datetime) -> List[Dict[str, Any]]:
+                   promos: Mapping[Tuple[str, str], Mapping[str, Any]], now: datetime,
+                   planned: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    """Rule-arm sleeves from the ledger, plus every sleeve the study registry plans
+    (``planned``: sleeve ids from ``_load_rule_arm_registry``) with no ledger row yet,
+    so a new entry study's arms appear before their first fill."""
     if po is None or po_err:
         return []
     rows = []
-    for st in _sleeve_rows_from_outcomes(po, "rule_arm"):
-        sid = str(st["strategy_id"])
+    ledger_rows = {str(st["strategy_id"]): st for st in _sleeve_rows_from_outcomes(po, "rule_arm")}
+    for sid in sorted(set(ledger_rows) | set(planned or [])):
+        # Not in paper_outcomes = no closed and no open position (a real zero).
+        st = ledger_rows.get(sid) or {"strategy_id": sid, "n_closed": 0, "n_open": 0}
         parsed = _parse_arm_id(sid, RULE_ARM_PREFIX)
         study_id, arm = parsed if parsed else (None, None)
         row = _blank_row(sid, "rule_arm", study_id, "main")
@@ -700,14 +828,21 @@ def build_experiments(payloads: Mapping[str, Any], errors: Mapping[str, Optional
     by_sid = ({str(s["strategy_id"]): s for s in (po.get("strategies") or [])
                if isinstance(s, Mapping) and s.get("strategy_id")} if po is not None and not po_err else {})
 
+    mt = payloads.get("module_sleeve_targets")
+    planned_modules = (mt or {}).get("sleeves") if isinstance(mt, Mapping) else None
+    ra = payloads.get("rule_arm_registry")
+    planned_arms = [str(a["sleeve_id"]) for a in ((ra or {}).get("arms") or [])
+                    if isinstance(a, Mapping) and a.get("sleeve_id")] if isinstance(ra, Mapping) else None
+
     rows: List[Dict[str, Any]] = []
     builders: List[Tuple[str, Callable[[], List[Dict[str, Any]]]]] = [
         ("main_pipeline", lambda: [_main_row(po, po_err, freeze, freeze_err, by_sid)]),
-        ("module_sleeve", lambda: _module_rows(po, po_err)),
+        ("module_sleeve", lambda: _module_rows(po, po_err, planned_modules)),
         ("forward_test", lambda: _forward_rows(po, po_err, ft, ft_err)),
-        ("rule_arm", lambda: _rule_arm_rows(po, po_err, cards, rs_err, promos, now)),
+        ("rule_arm", lambda: _rule_arm_rows(po, po_err, cards, rs_err, promos, now, planned_arms)),
         ("shadow_arm", lambda: _shadow_rows(cards, promos, now)),
         ("lab", lambda: _lab_rows(lab, min_stats)),
+        ("other", lambda: _other_rows(po, po_err)),
     ]
     family_errors: Dict[str, str] = {}
     for family, build in builders:
@@ -719,7 +854,8 @@ def build_experiments(payloads: Mapping[str, Any], errors: Mapping[str, Optional
     rows.sort(key=lambda r: (_FAMILY_ORDER.get(r["family"], 99), r["sleeve_id"]))
 
     sources = {name: _source(errors.get(name) is None and payloads.get(name) is not None, errors.get(name))
-               for name in ("paper_outcomes", "readiness", "forward_tests", "rule_studies", "promotions", "lab")}
+               for name in ("paper_outcomes", "readiness", "forward_tests", "rule_studies", "promotions", "lab",
+                            "module_sleeve_targets", "rule_arm_registry")}
     # A payload that loaded but reports its own error is not ok either.
     if po is not None and po.get("error"):
         sources["paper_outcomes"] = _source(False, str(po["error"]))
@@ -739,6 +875,7 @@ def build_experiments(payloads: Mapping[str, Any], errors: Mapping[str, Optional
         "basis_note": BASIS_NOTE,
         "track_record": _track_record(freeze, freeze_err),
         "ledgers": _ledgers(po_err, lab, lab_err, rs, rs_err),
+        "families": _families(rows),
         "rows": rows,
         "sources": sources,
     })
@@ -753,6 +890,7 @@ def _empty(reason: str, now: Optional[datetime] = None) -> Dict[str, Any]:
                     "lab": {"available": False, "reason": reason, "started": None, "start_date": None,
                             "arm_cash": None},
                     "shadow": {"available": False, "reason": reason}},
+        "families": _families([]),
         "rows": [],
         "sources": {},
         "error": reason,
@@ -771,6 +909,8 @@ def compute_experiments(*, db_url: Optional[str] = None, now: Optional[datetime]
             "rule_studies": _load_rule_studies,
             "promotions": _load_promotions,
             "lab": lambda: _load_lab(now),
+            "module_sleeve_targets": _load_module_targets,
+            "rule_arm_registry": _load_rule_arm_registry,
         }
         payloads: Dict[str, Any] = {}
         errors: Dict[str, Optional[str]] = {}
