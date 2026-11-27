@@ -4591,6 +4591,28 @@ export interface PaperBrokerOrder {
   ext_quote: PaperExtQuote | null;
   /** Set when the fill-quote lookup failed. */
   session_error?: string | null;
+  /** The broker's stored fill context, summarized; null when none was recorded (an order filled
+   *  before contexts were stored, or a reject). Absent from older backends. */
+  fill?: PaperOrderFill | null;
+}
+
+/** `pilots/fill_impact.py::order_fill_summary` -- one paper order's fill context. */
+export interface PaperOrderFill {
+  /** Square-root market impact charged, bps; null when not measured (see impact_reason). */
+  impact_bps: number | null;
+  /** Why there is no impact number (fill at the touch, ADV unknown, impact not modelled). */
+  impact_reason: string | null;
+  /** filled qty / average daily volume (a fraction); null when ADV is unknown. */
+  adv_participation: number | null;
+  adv_shares: number | null;
+  cap_qty: number | null;
+  cap_basis: string | null;
+  /** "entry" / "exit": which per-window budget the participation cap used. */
+  cap_budget: string | null;
+  /** True when the cap filled less than was ordered; null when unknown. */
+  capped: boolean | null;
+  liquidity_tier: string | null;
+  notes: string[];
 }
 
 // Realized-PnL history for a flattened/expired/rolled paper position --

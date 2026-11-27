@@ -18,13 +18,37 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 
 from sqlalchemy import Boolean, Column, FetchedValue, Integer, String, Float, DateTime, case, inspect, literal, text, Text, func
-from sqlalchemy.orm import declarative_base, defer, deferred, sessionmaker
+from sqlalchemy.orm import declarative_base, defer, deferred, sessionmaker, undefer
 
 from db_config import resolve_database_url, create_db_engine, session_scope
 from settings import settings
 from execution.broker_base import AccountSnapshot, PositionSnapshot, OrderResult, OrderStatus
 
 logger = logging.getLogger(__name__)
+
+
+def _finite_or_none(value: Any) -> Any:
+    """``value`` with every non-finite float replaced by None (recursively)."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(k): _finite_or_none(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_finite_or_none(v) for v in value]
+    return value
+
+
+def _parse_fill_context(raw: Any) -> Optional[Dict[str, Any]]:
+    """A stored ``paper_orders.fill_context_json`` as a dict with every
+    non-finite number null (strict-JSON safe for the API), or None when
+    missing or unreadable. Never raises."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        out = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return _finite_or_none(out) if isinstance(out, dict) else None
 
 # Position quantities near zero after a full sell can carry float noise
 # (e.g. 1e-13 rather than exactly 0.0) -- see CLAUDE.md's "Degenerate-std
@@ -368,7 +392,10 @@ class PaperOrder(Base):
     # participation cap, ADV, square-root impact bps, notes) as JSON, on
     # filled / partially filled rows from 2026-11 on. NULL = not recorded
     # (an older row, a reject, or a caller with no context). Telemetry only.
-    fill_context_json = Column(Text, nullable=True)
+    # Deferred: a read-only store can open a ledger no writer has migrated
+    # yet, and an eagerly loaded missing column fails every PaperOrder query
+    # there. Readers that want it undefer it after _has_fill_context_column.
+    fill_context_json = deferred(Column(Text, nullable=True))
     timestamp = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 
@@ -4799,6 +4826,11 @@ class PaperAccountStore:
             )
 
     def get_full_orders(self, status: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
+        """Newest-first paper orders as dicts. ``fill_context`` is the broker's
+        stored per-order fill context (``paper_orders.fill_context_json``:
+        participation cap, ADV, impact bps, notes) parsed, with every
+        non-finite number null; None when the order has none (an older order,
+        a reject) or the ledger has no such column yet."""
         if self._readonly:
             try:
                 insp = inspect(self.engine)
@@ -4809,7 +4841,10 @@ class PaperAccountStore:
 
         results = []
         with session_scope(self.Session) as session:
+            has_fc = self._has_fill_context_column(session)
             q = session.query(PaperOrder)
+            if has_fc:
+                q = q.options(undefer(PaperOrder.fill_context_json))
             if status:
                 q = q.filter_by(status=status)
             q = q.order_by(PaperOrder.timestamp.desc()).limit(limit)
@@ -4831,8 +4866,26 @@ class PaperAccountStore:
                     "experiment_arm": po.experiment_arm,
                     "leg_group_id": po.leg_group_id,
                     "order_kind": po.order_kind,
+                    "fill_context": _parse_fill_context(po.fill_context_json) if has_fc else None,
                 })
         return results
+
+    def _has_fill_context_column(self, session) -> bool:
+        """Whether ``paper_orders.fill_context_json`` exists, probed on
+        ``session``'s own connection (see ``_has_partial_close_column``). Only
+        a positive answer is cached: a read-only store sees the column once a
+        writer has migrated the ledger. False on a probe error."""
+        if getattr(self, "_fill_context_col_cache", False):
+            return True
+        try:
+            cols = {c["name"] for c in inspect(session.connection()).get_columns("paper_orders")}
+        except Exception as exc:  # noqa: BLE001 - list orders without it, never fail the read
+            logger.warning("paper_orders.fill_context_json probe failed: %s", exc)
+            return False
+        found = "fill_context_json" in cols
+        if found:
+            self._fill_context_col_cache = True
+        return found
 
     def _has_partial_close_column(self, session) -> bool:
         """Whether ``paper_closed_trades.partial_close`` exists (probed once

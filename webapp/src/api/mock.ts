@@ -16183,6 +16183,7 @@ const MOCK_EXT_PAPER_ORDERS: PaperBrokerOrder[] = [
     strategy_id: "main_pipeline", pilot_id: null, experiment_arm: null,
     order_kind: "ext_pre", session: "pre", session_source: "order_kind", ext_quote: MOCK_EXT_QUOTE_FULL,
     session_error: null,
+    fill: { impact_bps: null, impact_reason: "not charged: fill at the displayed touch (spread_paid)", adv_participation: 0.00000027, adv_shares: 4400000, cap_qty: 22000, cap_basis: "ext_adv_participation", cap_budget: "entry", capped: false, liquidity_tier: "large_cap", notes: [] },
   },
   {
     order_id: "mock_ext_post_idxx_1", symbol: "IDXX", side: "BUY", qty: 0.42, price: 714.95,
@@ -16190,6 +16191,7 @@ const MOCK_EXT_PAPER_ORDERS: PaperBrokerOrder[] = [
     strategy_id: "module/news_catalyst", pilot_id: null, experiment_arm: null,
     order_kind: "ext_post", session: "post", session_source: "order_kind", ext_quote: MOCK_EXT_QUOTE_PARTIAL,
     session_error: null,
+    fill: { impact_bps: null, impact_reason: "not charged: fill at the displayed touch (spread_paid)", adv_participation: 0.00000064, adv_shares: 660000, cap_qty: 3300, cap_basis: "ext_adv_participation", cap_budget: "entry", capped: false, liquidity_tier: "large_cap", notes: [] },
   },
   {
     // A participation-capped exit: 5,000 of 8,000 shares filled, remainder cancelled.
@@ -16198,6 +16200,11 @@ const MOCK_EXT_PAPER_ORDERS: PaperBrokerOrder[] = [
     strategy_id: "main_pipeline", pilot_id: null, experiment_arm: null,
     order_kind: null, session: "regular", session_source: "order_time", ext_quote: null,
     session_error: null,
+    // 5,000 sh = 5% of 100k ADV at 4% daily vol: 0.04 * sqrt(0.05) = 89.4 bps.
+    fill: {
+      impact_bps: 89.44, impact_reason: null, adv_participation: 0.05, adv_shares: 100000, cap_qty: 5000,
+      cap_basis: "adv_participation", cap_budget: "exit", capped: true, liquidity_tier: "small_cap", notes: [],
+    },
   },
 ];
 
@@ -17292,6 +17299,8 @@ let paperOrders: PaperBrokerOrder[] = [
     session: "regular",
     session_source: "order_time",
     ext_quote: null,
+    // A reject never carries a fill context.
+    fill: null,
   },
   ...MOCK_EXT_PAPER_ORDERS,
 ];

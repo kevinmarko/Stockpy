@@ -254,3 +254,75 @@ def test_parse_fill_context():
     assert parse_fill_context('{"a": 1}') == {"a": 1}
     for bad in (None, "", "  ", "{", "[]", 3):
         assert parse_fill_context(bad) is None
+
+
+# ---------------------------------------------------------------------------
+# Order list (get_full_orders -> pilots.paper_broker.get_orders -> ``fill``)
+# ---------------------------------------------------------------------------
+
+def test_order_list_returns_the_parsed_context_and_nulls_non_finite(tmp_path):
+    st = _store(tmp_path)
+    st.apply_fill("o1", "AAPL", "buy", 10.0, 100.0, strategy_id="s",
+                  fill_context_json='{"impact_bps": 2.5, "impact_note": null, "adv_shares": 1000, '
+                                    '"daily_vol": NaN, "filled_qty": 10, "ordered_qty": 10}')
+    st.apply_fill("o2", "AAPL", "buy", 1.0, 100.0, strategy_id="s")  # no context recorded
+    by_id = {o["order_id"]: o for o in st.get_full_orders()}
+    assert by_id["o1"]["fill_context"]["impact_bps"] == 2.5
+    assert by_id["o1"]["fill_context"]["daily_vol"] is None  # NaN in storage -> null, strict JSON
+    assert by_id["o2"]["fill_context"] is None
+    json.dumps(list(by_id.values()), allow_nan=False)
+
+
+def test_read_only_store_lists_orders_on_a_ledger_without_the_column(tmp_path):
+    """The column is deferred: a read-only store on a ledger no writer has
+    migrated yet still lists orders (fill_context None) instead of failing on
+    'no such column'."""
+    path = tmp_path / "paper.db"
+    with sqlite3.connect(path) as con:
+        con.execute("CREATE TABLE paper_orders (client_order_id VARCHAR(100) PRIMARY KEY, "
+                    "broker_order_id VARCHAR(100), symbol VARCHAR(64) NOT NULL, side VARCHAR(10) NOT NULL, "
+                    "qty FLOAT NOT NULL, target_qty FLOAT, filled_qty FLOAT NOT NULL, filled_avg_price FLOAT, "
+                    "status VARCHAR(20) NOT NULL, strategy_id VARCHAR(100), pilot_id VARCHAR(100), "
+                    "experiment_arm VARCHAR(100), leg_group_id VARCHAR(100), order_kind VARCHAR(20), "
+                    "timestamp DATETIME NOT NULL)")
+        con.execute("INSERT INTO paper_orders VALUES ('o1', 'FMP-o1', 'AAPL', 'buy', 1, NULL, 1, 100, "
+                    "'filled', 's', NULL, NULL, NULL, NULL, '2026-11-26 15:00:00')")
+    ro = PaperAccountStore(_db(tmp_path), readonly=True)
+    orders = ro.get_full_orders()
+    assert [o["order_id"] for o in orders] == ["o1"] and orders[0]["fill_context"] is None
+    assert len(ro.get_orders()) == 1
+    # Once a writer migrates the ledger, the same read-only store sees the column.
+    PaperAccountStore(_db(tmp_path)).release()
+    assert ro.get_full_orders()[0]["fill_context"] is None  # the old row has none recorded
+
+
+def test_order_fill_summary():
+    from pilots.fill_impact import order_fill_summary
+
+    s = order_fill_summary({"impact_bps": 4.0, "impact_note": None, "adv_shares": 2000.0, "ordered_qty": 15.0,
+                            "cap_qty": 10.0, "cap_basis": "adv_participation", "cap_budget": "entry",
+                            "liquidity_tier": "small_cap", "notes": ["n1"]}, 10.0)
+    assert s == {"impact_bps": 4.0, "impact_reason": None, "adv_participation": pytest.approx(0.005),
+                 "adv_shares": 2000.0, "cap_qty": 10.0, "cap_basis": "adv_participation", "cap_budget": "entry",
+                 "capped": True, "liquidity_tier": "small_cap", "notes": ["n1"]}
+    touch = order_fill_summary({"impact_bps": None, "impact_note": "not charged: fill at the displayed touch"}, 5)
+    assert touch["impact_bps"] is None and "touch" in touch["impact_reason"]
+    assert touch["adv_participation"] is None and touch["capped"] is None
+    assert NOT_MODELLED_NOTE == order_fill_summary({"adv_shares": 10.0}, 1)["impact_reason"]
+    assert order_fill_summary(None, 1) is None and order_fill_summary("x", 1) is None
+
+
+def test_paper_broker_order_list_carries_the_summary(tmp_path, monkeypatch):
+    from pilots import paper_broker
+
+    st = _store(tmp_path)
+    st.apply_fill("o1", "AAPL", "buy", 10.0, 100.0, strategy_id="s",
+                  fill_context_json=json.dumps({"impact_bps": 1.5, "impact_note": None, "adv_shares": 1000.0}))
+    st.apply_fill("o2", "MSFT", "buy", 1.0, 100.0, strategy_id="s")
+    monkeypatch.setattr(paper_broker, "_read_store", lambda ledger="main": st)
+    by_id = {o["order_id"]: o for o in paper_broker.get_orders(limit=10)}
+    assert by_id["o1"]["fill"]["impact_bps"] == 1.5
+    assert by_id["o1"]["fill"]["adv_participation"] == pytest.approx(0.01)
+    assert by_id["o2"]["fill"] is None
+    assert all("fill_context" not in o for o in by_id.values())  # raw context stays server-side
+    json.dumps(list(by_id.values()), allow_nan=False)
