@@ -179,7 +179,7 @@ import sys
 from dataclasses import asdict, replace
 from datetime import date
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -494,6 +494,42 @@ def compare(treatment: pd.Series, control: pd.Series, start: Optional[pd.Timesta
     }
 
 
+def equal_weight_book(data: Dict[str, Any], ew_universe: Dict[str, Any], cost_model: Any) -> "lab_books.BookResult":
+    """``lab/control/equal_weight`` (the shared monthly book L5, L6 and L9 use)
+    on this read's own bars."""
+    cal = ew_universe["calendar"]
+    return lab_books.simulate_book(
+        "equal_weight", data["adj_close"].reindex(cal),
+        lab_price_books.equal_weight_schedule(cal, ew_universe["universe"]), cost_model, SLEEVE_CASH,
+        data["raw_close"].reindex(cal))
+
+
+def equal_weight_guard_input(treatment: "lab_books.BookResult", equal_weight: "lab_books.BookResult",
+                             comparison_start: Optional[pd.Timestamp], guard_start: Optional[pd.Timestamp], *,
+                             seed: int = lab_stats.DEFAULT_SEED,
+                             n_draws: int = lab_stats.DEFAULT_N_DRAWS) -> Dict[str, Any]:
+    """Guard B's input (lab_README.md, 2026-11-25): the treatment's e_t against
+    ``lab/control/equal_weight`` over the window L9's lottery is computed on,
+    from the later of the group's comparison start and ``guard_start`` (L9's
+    common start, which the scheduler reads from L9's frozen coverage) to the
+    read's end. Exploratory; it never changes the group's decision rule.
+    ``scripts/lab_guards.py`` checks that L9's window starts on the same day."""
+    w0 = comparison_start
+    if comparison_start is not None and guard_start is not None:
+        w0 = max(comparison_start, guard_start)
+    out: Dict[str, Any] = {"control_sleeve_id": lab_price_books.EQUAL_WEIGHT_SLEEVE_ID,
+                           "window_start": str(w0.date()) if w0 is not None else None,
+                           "l9_common_start": str(guard_start.date()) if guard_start is not None else None,
+                           "equal_weight_first_fill": (str(equal_weight.start.date())
+                                                       if equal_weight.start is not None else None)}
+    if w0 is None or equal_weight.start is None or equal_weight.start >= w0:
+        out["reason"] = ("unavailable: the equal-weight book is not invested before the guard window "
+                         "starts")
+        return out
+    out.update(compare(treatment.returns, equal_weight.returns, w0, seed, n_draws))
+    return out
+
+
 #: lab_README.md dated note of 2026-11-27 ("relative drawdown leg"): an arm whose
 #: max drawdown is 30% or more still passes the drawdown leg if it is no more
 #: than this many points (as a fraction) deeper than SPY's over the same days.
@@ -633,8 +669,12 @@ def gate_book(book: lab_books.BookResult, start: Optional[pd.Timestamp], study: 
 def run_l1(data: Dict[str, Any], vix: pd.Series, exclusions: Iterable[str], exclusions_sha: Optional[str],
            cost_model: Any, *, seed: int = lab_stats.DEFAULT_SEED,
            n_draws: int = lab_stats.DEFAULT_N_DRAWS, gate: Optional[Callable[..., Dict[str, Any]]] = None,
-           rule: UniverseRule = UniverseRule()) -> Dict[str, Any]:
-    """Build L1's books from loaded bars and compute its read."""
+           rule: UniverseRule = UniverseRule(),
+           ew_universe: Optional[Dict[str, Any]] = None,
+           guard_start: Optional[pd.Timestamp] = None) -> Dict[str, Any]:
+    """Build L1's books from loaded bars and compute its read. With
+    ``ew_universe`` (``price_universe``'s result) it also reports guard B's
+    input, ``guard_inputs.e_t_vs_equal_weight``."""
     adj = data["adj_close"]
     if CALENDAR_SYMBOL not in adj.columns or adj[CALENDAR_SYMBOL].dropna().empty:
         raise RuntimeError("SPY bars are missing; they are the calendar and the crash filter's market series")
@@ -687,6 +727,10 @@ def run_l1(data: Dict[str, Any], vix: pd.Series, exclusions: Iterable[str], excl
         },
         "exposure_log": built["exposure_log"],
     }
+    if ew_universe is not None:
+        report["guard_inputs"] = {"e_t_vs_equal_weight": equal_weight_guard_input(
+            books["managed"], equal_weight_book(data, ew_universe, cost_model), t0, guard_start,
+            seed=seed, n_draws=n_draws)}
     if gate is not None:
         report["gate"] = {arm: gate(books[arm], t0) for arm in ("raw", "managed", "control")}
     return report
@@ -739,7 +783,9 @@ def run_l3(data: Dict[str, Any], u: Dict[str, Any], edgar_facts: Dict[str, pd.Da
            fundamentals: Dict[str, pd.DataFrame], sector_of: Dict[str, str], cost_model: Any, *,
            seed: int = lab_stats.DEFAULT_SEED, n_draws: int = lab_stats.DEFAULT_N_DRAWS,
            gate: Optional[Callable[..., Dict[str, Any]]] = None, coverage_only: bool = False,
-           peer_groups_fn: Optional[Callable[..., Any]] = None) -> Dict[str, Any]:
+           peer_groups_fn: Optional[Callable[..., Any]] = None,
+           ew_universe: Optional[Dict[str, Any]] = None,
+           guard_start: Optional[pd.Timestamp] = None) -> Dict[str, Any]:
     """Build L3's books and compute its read. With ``coverage_only`` the
     report holds the input coverage and the universe, and no returns."""
     closes = data["adj_close"].reindex(u["calendar"])
@@ -776,6 +822,10 @@ def run_l3(data: Dict[str, Any], u: Dict[str, Any], edgar_facts: Dict[str, pd.Da
         "arms": {k: b.summary(t0) for k, b in books.items()},
         "coverage_by_rebalance": built["coverage"],
     })
+    if ew_universe is not None:
+        report["guard_inputs"] = {"e_t_vs_equal_weight": equal_weight_guard_input(
+            books["quality"], equal_weight_book(data, ew_universe, cost_model), t0, guard_start,
+            seed=seed, n_draws=n_draws)}
     if gate is not None:
         report["gate"] = {arm: gate(books[arm], t0) for arm in ("quality", "multifactor", "control")}
     return report
@@ -802,7 +852,8 @@ def price_universe(data: Dict[str, Any], exclusions: Iterable[str], exclusions_s
 def run_price_study(study: str, data: Dict[str, Any], u: Dict[str, Any], cost_model: Any, *,
                     seed: int = lab_stats.DEFAULT_SEED, n_draws: int = lab_stats.DEFAULT_N_DRAWS,
                     gate: Optional[Callable[..., Dict[str, Any]]] = None,
-                    coverage_only: bool = False) -> Dict[str, Any]:
+                    coverage_only: bool = False,
+                    guard_start: Optional[pd.Timestamp] = None) -> Dict[str, Any]:
     """Build L5's or L6's books against the shared equal-weight control and
     compute the read. With ``coverage_only`` the report holds each arm's
     membership counts and name turnover, and no returns."""
@@ -861,6 +912,8 @@ def run_price_study(study: str, data: Dict[str, Any], u: Dict[str, Any], cost_mo
         "subperiod_2015": compare(books[trt].returns, books["equal_weight"].returns, sub0, seed, n_draws),
         "exploratory": exploratory,
         "arms": {k: b.summary(t0) for k, b in books.items()},
+        "guard_inputs": {"e_t_vs_equal_weight": equal_weight_guard_input(
+            books[trt], books["equal_weight"], t0, guard_start, seed=seed, n_draws=n_draws)},
     })
     if gate is not None:
         report["gate"] = {arm: gate(books[arm], t0) for arm in (trt, "equal_weight", "control")}
@@ -1150,9 +1203,11 @@ def run_lottery_study(data: Dict[str, Any], u: Dict[str, Any], cost_model: Any, 
     if coverage_only:
         sch = lab_lottery.lottery_schedules(bars, u["universe"], strategies)
         membership = lab_lottery.membership_summary(sch["schedules"], sch["log"])
-        membership["equal_weight"] = lab_price_books.name_turnover(
-            lab_price_books.equal_weight_schedule(cal, u["universe"]))
+        ew_sch = lab_price_books.equal_weight_schedule(cal, u["universe"])
+        membership["equal_weight"] = lab_price_books.name_turnover(ew_sch)
         report["membership"] = membership
+        report["common_start"] = lottery_common_start(
+            cal, [lab_price_books.from_first_holding(sch["schedules"][s.id]) for s in strategies] + [ew_sch])
         report["coverage_only"] = True
         return report
     built = lab_lottery.build_lottery_books(bars, u["universe"], cost_model, strategies=strategies,
@@ -1199,6 +1254,22 @@ def run_lottery_study(data: Dict[str, Any], u: Dict[str, Any], cost_model: Any, 
     if gate is not None:
         report["lottery_gate"] = windows["full"]["gate_verdicts"]
     return report
+
+
+def lottery_common_start(calendar: pd.DatetimeIndex, schedules: Sequence[Mapping[Any, Any]]) -> Optional[str]:
+    """L9's common start from its schedules alone (no return computed): the
+    session after the latest first fill. ``simulate_book`` starts a book on
+    its first scheduled fill day, so this is the ``common_start`` the read's
+    books give (``lab_lottery.build_lottery_books``; a test pins the match)."""
+    cal = pd.DatetimeIndex(calendar)
+    firsts = []
+    for sch in schedules:
+        days = sorted(pd.Timestamp(d) for d in sch if pd.Timestamp(d) in cal)
+        if not days:
+            return None
+        firsts.append(days[0])
+    later = cal[cal > max(firsts)]
+    return str(later[0].date()) if len(later) else None
 
 
 def lottery_lines(report: Dict[str, Any]) -> List[str]:
@@ -1424,6 +1495,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="l3: print each input's coverage by year; l5, l6, l9: print each arm's membership "
                         "counts and name turnover; l7: usable-event coverage and the backtest window; "
                         "l8: E/P coverage by year and sector. Stops before any return is computed")
+    p.add_argument("--guard-window-start", type=_parse_date, default=None, metavar="YYYY-MM-DD",
+                   help=("L9's common start (from L9's frozen coverage): guard B's e_t against "
+                         "lab/control/equal_weight is computed from the later of this and the read's "
+                         "comparison start, the window L9's lottery uses"))
+    p.add_argument("--lottery-window-for", default=None, metavar="GROUP_FILE",
+                   help=("--study l9 only: compute L9's distribution over one frozen group's window "
+                         "(e.g. l5_short_term_reversal), for a group frozen after L9's own read "
+                         "(l9_random_lottery.md item 14). Never frozen by this script."))
     p.add_argument("--n-draws", type=int, default=lab_stats.DEFAULT_N_DRAWS, help=argparse.SUPPRESS)
     return p
 
@@ -1450,8 +1529,20 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
     if args.start >= args.end:
         print("--start must be before --end", file=sys.stderr)
         return 1
+    if args.lottery_window_for is not None:
+        if args.study != "l9" or args.freeze or args.coverage_only:
+            print("--lottery-window-for is for --study l9, without --freeze or --coverage-only",
+                  file=sys.stderr)
+            return 1
+        if args.lottery_window_for not in LOTTERY_GROUP_FILES:
+            print(f"--lottery-window-for must be one of {', '.join(LOTTERY_GROUP_FILES)}", file=sys.stderr)
+            return 1
     if args.freeze and args.n_draws != lab_stats.DEFAULT_N_DRAWS:
         print("a frozen read must use the registered 10,000 draws", file=sys.stderr)
+        return 1
+    guard_start = pd.Timestamp(args.guard_window_start) if args.guard_window_start else None
+    if guard_start is not None and (args.study == "l9" or args.coverage_only):
+        print("--guard-window-start is for a group's read, not L9 or --coverage-only", file=sys.stderr)
         return 1
     output_dir = args.output_dir or default_output_dir()
     frozen_path = output_dir / "lab_studies" / f"{STUDY_FILES[args.study]}_backtest.json"
@@ -1493,7 +1584,8 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
                                  benchmark=spy_ret)
         if args.study == "l1":
             report = run_l1(data, vix, exclusions, ex_sha, cost_model,
-                            n_draws=args.n_draws, gate=gate)
+                            n_draws=args.n_draws, gate=gate,
+                            ew_universe=price_universe(data, exclusions, ex_sha), guard_start=guard_start)
         elif args.study == "l7":
             u = price_universe(data, exclusions, ex_sha)
             events = load_symbol_cache(u["members"], events_fetch or fmp_fetch_events, args.events_cache,
@@ -1510,14 +1602,21 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
                                      peer_groups_fn=peer_groups_fn)
         elif args.study == "l9":
             u = price_universe(data, exclusions, ex_sha)
+            group_windows = lottery_group_windows(output_dir)
+            if args.lottery_window_for is not None:
+                group_windows = [w for w in group_windows if w["group"] == args.lottery_window_for]
+                if not group_windows:
+                    print(f"{args.lottery_window_for} has no frozen read, so it has no window yet",
+                          file=sys.stderr)
+                    return 1
             report = run_lottery_study(data, u, cost_model, gate=None if args.coverage_only else gate,
                                        coverage_only=args.coverage_only,
-                                       group_windows=lottery_group_windows(output_dir))
+                                       group_windows=group_windows)
         elif args.study in PRICE_STUDIES:
             u = price_universe(data, exclusions, ex_sha)
             report = run_price_study(args.study, data, u, cost_model, n_draws=args.n_draws,
                                      gate=None if args.coverage_only else gate,
-                                     coverage_only=args.coverage_only)
+                                     coverage_only=args.coverage_only, guard_start=guard_start)
         else:
             u = l3_universe(data, exclusions, ex_sha)
             facts = load_edgar_facts(u["members"], facts_fetch or edgar_fetch_facts, args.facts_cache,
@@ -1525,7 +1624,9 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
             report = run_l3(data, u, facts, fundamentals,
                             sector_of if sector_of is not None else default_sector_map(), cost_model,
                             n_draws=args.n_draws, gate=None if args.coverage_only else gate,
-                            coverage_only=args.coverage_only, peer_groups_fn=peer_groups_fn)
+                            coverage_only=args.coverage_only, peer_groups_fn=peer_groups_fn,
+                            ew_universe=None if args.coverage_only else price_universe(data, exclusions, ex_sha),
+                            guard_start=guard_start)
             report["l3_inputs"] = {
                 "edgar_symbols_with_rows": int(sum(1 for f in facts.values() if f is not None and not f.empty)),
                 "fundamentals_symbols": int(len(fundamentals)),

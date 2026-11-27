@@ -1,0 +1,531 @@
+"""The paper lab's nightly read scheduler (operator decision, 2026-11-27:
+"Auto-run and push"; plan ``.claude/study_automation_implementation_plan.md`` B).
+
+Each pass, for every lab group that has code, in order:
+
+1. **Coverage first.** A group with a ``--coverage-only`` pass and no frozen
+   coverage runs it and freezes the output, write-once, to
+   ``OUTPUT_DIR/lab_studies/<study>_coverage.json``. No return is computed.
+   A coverage short of the 500-name universe holds the read for the operator
+   (``--release-short <study>``): it is never read automatically.
+2. **The read**, once the coverage has been frozen for at least
+   ``settings.LAB_COVERAGE_COOLING_DAYS`` (default 0: the same pass). It runs
+   ``scripts/lab_backtest.py --freeze`` exactly once; a frozen read is never
+   re-run or rewritten. A study whose return books are not built (L7, L8 until
+   lab plan PR 4) waits.
+3. **L9's window for that group**, written once to
+   ``lab_studies/l9_windows/<study>.json`` with the same universe and end date,
+   so guard B (beat the lottery) is available whatever order the reads happen
+   in (``docs/experiments/l9_random_lottery.md`` item 14).
+4. **Both guards** (Holm, m = 8, and beat the lottery) recomputed from every
+   frozen file and appended to ``lab_studies/lab_guards_log.jsonl`` (never
+   rewritten), then a push (``alerting.notify``) and a draft dated note
+   ``lab_studies/<study>_note.md`` for the agent to commit.
+
+L9's own benchmark read is frozen once every group that can read has.
+
+Every run uses one universe and one end date per group: the candidate list is
+snapshot once to ``lab_studies/lab_candidates.txt`` (write-once), and the end
+is the last NYSE session before the pass's ET date (never a forming bar). Bars
+and facts caches are keyed by that end under ``LOCAL_DATA_ROOT/lab_caches/
+scheduler``.
+
+Nothing here is adopted, ordered, sized or written to a database: it runs
+backtests and writes files under ``OUTPUT_DIR/lab_studies`` only. No real
+money, no Robinhood, no queue, no credentials, no ``.env``.
+
+Usage::
+
+    python -m scripts.lab_scheduler [--dry-run] [--json] [--release-short l5]
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import io
+import json
+import logging
+import sys
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from scripts import lab_backtest as bt  # noqa: E402
+from scripts import lab_guards  # noqa: E402
+
+logger = logging.getLogger("lab_scheduler")
+
+#: Groups the scheduler drives, in the order a pass visits them.
+GROUP_ORDER: Tuple[str, ...] = ("l1", "l3", "l5", "l6", "l7", "l8")
+LOTTERY = "l9"
+
+#: Which bars cache each study shares (same symbols, same start -> same bars).
+BARS_FAMILY = {"l1": "from2005", "l5": "from2005", "l6": "from2005", "l9": "from2005",
+               "l3": "from2009", "l8": "from2009", "l7": "from2004"}
+#: Extra per-study caches: (lab_backtest flag, cache name).
+EXTRA_CACHES = {"l3": ("--facts-cache", "l3_facts"), "l8": ("--facts-cache", "l8_facts"),
+                "l7": ("--events-cache", "l7_events")}
+
+LOG_FILE = "lab_guards_log.jsonl"
+CANDIDATES_FILE = "lab_candidates.txt"
+RELEASES_FILE = "lab_scheduler_releases.json"
+
+Runner = Callable[[Sequence[str]], int]
+Notifier = Callable[[str, str, str], Any]
+
+
+def file_name(study: str) -> str:
+    return bt.STUDY_FILES[study]
+
+
+def _now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def pinned_end(now_utc: datetime) -> date:
+    """The last NYSE session strictly before the ET date of ``now_utc``: its
+    bar is final whatever time the pass runs. Raises when the holiday
+    calendar is unavailable (fail closed: no read on a guessed calendar)."""
+    from shared.market_hours import et_session_date, is_nyse_trading_day
+
+    d = et_session_date(now_utc) - timedelta(days=1)
+    for _ in range(15):
+        ok = is_nyse_trading_day(d)
+        if ok is None:
+            raise RuntimeError("the NYSE holiday calendar is unavailable; no end date can be pinned")
+        if ok:
+            return d
+        d -= timedelta(days=1)
+    raise RuntimeError("no NYSE session in the 15 days before the pass")
+
+
+def write_once(path: Path, text: str) -> bool:
+    """Create ``path`` with ``text``; False (and nothing written) if it exists."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with open(path, "x", encoding="utf-8") as fh:
+            fh.write(text)
+    except FileExistsError:
+        return False
+    return True
+
+
+def parse_json_prefix(text: str) -> Optional[Dict[str, Any]]:
+    """The JSON object ``lab_backtest --json`` printed first (a trailing
+    "Frozen read saved to ..." line is ignored)."""
+    t = text.lstrip()
+    if not t.startswith("{"):
+        return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(t)
+    except ValueError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+@dataclass
+class Event:
+    study: str
+    kind: str          # coverage_frozen | read_frozen | guards | lottery_frozen | held | waiting | error
+    detail: str
+    path: Optional[str] = None
+    push: bool = True
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {"study": self.study, "kind": self.kind, "detail": self.detail, "path": self.path}
+
+
+@dataclass
+class Scheduler:
+    output_dir: Path
+    cache_dir: Path
+    now_utc: datetime = field(default_factory=_now_utc)
+    cooling_days: int = 0
+    runner: Runner = bt.main
+    notifier: Optional[Notifier] = None
+    db: Optional[Path] = None
+    exclude_file: Optional[Path] = None
+    dry_run: bool = False
+    candidates_reader: Optional[Callable[[], List[str]]] = None
+    events: List[Event] = field(default_factory=list)
+
+    # -- paths -----------------------------------------------------------
+    @property
+    def studies_dir(self) -> Path:
+        return Path(self.output_dir) / "lab_studies"
+
+    def coverage_path(self, study: str) -> Path:
+        return self.studies_dir / f"{file_name(study)}_coverage.json"
+
+    def read_path(self, study: str) -> Path:
+        return lab_guards.frozen_path(self.output_dir, file_name(study))
+
+    def window_path(self, study: str) -> Path:
+        return lab_guards.lottery_window_path(self.output_dir, file_name(study))
+
+    def note_path(self, study: str) -> Path:
+        return self.studies_dir / f"{file_name(study)}_note.md"
+
+    # -- inputs ----------------------------------------------------------
+    def candidates_file(self) -> Path:
+        """The universe every scheduled run uses, snapshot once."""
+        path = self.studies_dir / CANDIDATES_FILE
+        if path.exists():
+            return path
+        if self.candidates_reader is not None:
+            names = self.candidates_reader()
+        else:
+            conn = bt.connect_readonly(self.db or bt.default_db_path())
+            try:
+                names = bt.read_candidates(conn)
+            finally:
+                conn.close()
+        names = sorted({str(n).strip() for n in names if str(n).strip()})
+        if not names:
+            raise RuntimeError("no candidate symbols to snapshot")
+        header = (f"# Lab universe candidates, snapshot {self.now_utc.date().isoformat()} by "
+                  f"scripts/lab_scheduler.py; every scheduled read uses this list (write-once).\n")
+        if not self.dry_run:
+            write_once(path, header + "\n".join(names) + "\n")
+        return path
+
+    def releases(self) -> Dict[str, Any]:
+        path = self.studies_dir / RELEASES_FILE
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except FileNotFoundError:
+            return {}
+        except Exception as exc:  # noqa: BLE001 -- unreadable = no release (fail closed)
+            logger.warning("releases file unreadable (%s): short coverages stay held", exc)
+            return {}
+
+    def argv(self, study: str, end: date, *extra: str) -> List[str]:
+        e = end.isoformat()
+        out = ["--study", study, "--end", e, "--json",
+               "--candidates-file", str(self.candidates_file()),
+               "--output-dir", str(self.output_dir),
+               "--bars-cache", str(Path(self.cache_dir) / f"{BARS_FAMILY[study]}_bars_{e}.pkl")]
+        if study in EXTRA_CACHES:
+            flag, name = EXTRA_CACHES[study]
+            out += [flag, str(Path(self.cache_dir) / f"{name}_{e}.pkl")]
+        if self.db is not None:
+            out += ["--db", str(self.db)]
+        if self.exclude_file is not None:
+            out += ["--exclude-file", str(self.exclude_file)]
+        return out + list(extra)
+
+    def run(self, argv: Sequence[str]) -> Tuple[int, Optional[Dict[str, Any]], str]:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = self.runner(list(argv))
+        out = buf.getvalue()
+        return int(code), parse_json_prefix(out), out
+
+    # -- events ----------------------------------------------------------
+    def emit(self, ev: Event) -> None:
+        self.events.append(ev)
+        logger.info("%s %s: %s", ev.study, ev.kind, ev.detail)
+        if ev.push and self.notifier is not None and not self.dry_run:
+            prio = "high" if ev.kind in ("error", "held") else "default"
+            msg = ev.detail + (f"\n{ev.path}" if ev.path else "")
+            try:
+                self.notifier(f"Lab {ev.study.upper()}: {ev.kind.replace('_', ' ')}", msg, prio)
+            except Exception as exc:  # noqa: BLE001 -- a push never stops the pass
+                logger.warning("push failed: %s", exc)
+
+    # -- steps -----------------------------------------------------------
+    def coverage_record(self, study: str) -> Optional[Dict[str, Any]]:
+        path = self.coverage_path(study)
+        if not path.exists():
+            return None
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def freeze_coverage(self, study: str) -> Optional[Dict[str, Any]]:
+        end = pinned_end(self.now_utc)
+        argv = self.argv(study, end, "--coverage-only")
+        if self.dry_run:
+            self.emit(Event(study, "waiting", f"would run coverage: {' '.join(argv)}", push=False))
+            return None
+        code, rep, out = self.run(argv)
+        if code not in (0, 2) or rep is None:
+            self.emit(Event(study, "error", f"coverage pass failed (exit {code}); retried next pass"))
+            return None
+        short = int(((rep.get("universe") or {}).get("short_rebalances")) or 0)
+        record = {"study": file_name(study), "frozen_at": self.now_utc.isoformat(), "end": end.isoformat(),
+                  "exit_code": code, "short_rebalances": short, "argv": argv, "report": rep}
+        path = self.coverage_path(study)
+        if not write_once(path, json.dumps(bt._jsonable(record), indent=2, sort_keys=True)):
+            return self.coverage_record(study)
+        self.emit(Event(study, "coverage_frozen",
+                        f"coverage frozen (end {end}, {short} rebalances short of 500); no return computed",
+                        str(path)))
+        return record
+
+    def coverage_ready(self, study: str) -> Tuple[Optional[date], Optional[str]]:
+        """``(end, None)`` when the read may run, else ``(None, why)``."""
+        if study not in bt.COVERAGE_STUDIES:
+            return pinned_end(self.now_utc), None
+        rec = self.coverage_record(study) or self.freeze_coverage(study)
+        if rec is None:
+            return None, "coverage not frozen"
+        if int(rec.get("short_rebalances") or 0) > 0 and study not in self.releases():
+            # Pushed once (a write-once marker), then reported quietly each pass.
+            first = self.dry_run or write_once(self.studies_dir / f".held_{file_name(study)}",
+                                               self.now_utc.isoformat())
+            self.emit(Event(study, "held", push=first, detail=
+                            f"coverage is short of the 500-name universe on {rec['short_rebalances']} "
+                            "rebalances; the read is held until the operator runs "
+                            f"--release-short {study}", path=str(self.coverage_path(study))))
+            return None, "short coverage held"
+        frozen_at = datetime.fromisoformat(rec["frozen_at"])
+        if self.now_utc < frozen_at + timedelta(days=self.cooling_days):
+            return None, f"cooling until {(frozen_at + timedelta(days=self.cooling_days)).date()}"
+        return date.fromisoformat(rec["end"]), None
+
+    def lottery_start(self) -> Tuple[Optional[str], Optional[str]]:
+        """L9's common start from its frozen coverage (frozen first, so every
+        group's guard input is measured on L9's window): ``(date, None)`` or
+        ``(None, why)``."""
+        end, why = self.coverage_ready(LOTTERY)
+        if end is None:
+            return None, f"L9's coverage is not ready ({why})"
+        start = ((self.coverage_record(LOTTERY) or {}).get("report") or {}).get("common_start")
+        if not start:
+            return None, "L9's frozen coverage has no common start"
+        return str(start), None
+
+    def freeze_read(self, study: str, end: date, guard_start: str) -> bool:
+        argv = self.argv(study, end, "--freeze", "--guard-window-start", guard_start)
+        if self.dry_run:
+            self.emit(Event(study, "waiting", f"would freeze the read: {' '.join(argv)}", push=False))
+            return False
+        code, rep, _ = self.run(argv)
+        if not self.read_path(study).exists():
+            self.emit(Event(study, "error", f"the read did not freeze (exit {code}); retried next pass"))
+            return False
+        self.emit(Event(study, "read_frozen", read_summary(rep or {}), str(self.read_path(study))))
+        return True
+
+    def freeze_window(self, study: str) -> bool:
+        """L9's distribution over this group's window, write-once."""
+        if self.window_path(study).exists():
+            return True
+        rep, err = lab_guards.read_frozen(self.output_dir, file_name(study))
+        if rep is None or err:
+            return False
+        try:
+            end = date.fromisoformat(str((rep.get("data") or {}).get("end"))[:10])
+        except ValueError:
+            self.emit(Event(study, "error", "its frozen read has no end date; L9 window not computed"))
+            return False
+        if self.dry_run:
+            return False
+        code, l9, _ = self.run(self.argv(LOTTERY, end, "--lottery-window-for", file_name(study)))
+        w = ((l9 or {}).get("windows") or {}).get(file_name(study))
+        if code not in (0, 2) or not isinstance(w, dict):
+            self.emit(Event(study, "error", f"L9's window for this group failed (exit {code}); retried next pass"))
+            return False
+        record = {"group": file_name(study), "frozen_at": self.now_utc.isoformat(), "end": end.isoformat(),
+                  "window": w, "l9_comparison_start": (l9 or {}).get("comparison_start"),
+                  "source": "scripts/lab_backtest.py --study l9 --lottery-window-for (l9_random_lottery.md item 14)"}
+        write_once(self.window_path(study), json.dumps(bt._jsonable(record), indent=2, sort_keys=True))
+        return True
+
+    def log_guards(self, trigger: str) -> Dict[str, Any]:
+        guards = lab_guards.guard_report(self.output_dir)
+        line = {"at": self.now_utc.isoformat(), "trigger": trigger, "guards": guards}
+        if not self.dry_run:
+            self.studies_dir.mkdir(parents=True, exist_ok=True)
+            with open(self.studies_dir / LOG_FILE, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(bt._jsonable(line), sort_keys=True) + "\n")
+        return guards
+
+    def finish_group(self, study: str) -> None:
+        """After a group's read froze (now or on an earlier pass): its L9
+        window, the guard log, the push and the draft note, each once."""
+        if self.note_path(study).exists():
+            return
+        if not self.freeze_window(study):
+            return
+        guards = self.log_guards(f"{file_name(study)} frozen")
+        rep, _ = lab_guards.read_frozen(self.output_dir, file_name(study))
+        g = (guards.get("groups") or {}).get(file_name(study)) or {}
+        text = draft_note(study, rep or {}, g, self.read_path(study), self.now_utc)
+        if write_once(self.note_path(study), text):
+            self.emit(Event(study, "guards", guard_summary(g) + "; draft dated note written",
+                            str(self.note_path(study))))
+
+    def maybe_freeze_lottery(self) -> None:
+        """L9's benchmark read, once every group that can read has frozen."""
+        path = lab_guards.frozen_path(self.output_dir, lab_guards.LOTTERY_FILE)
+        if path.exists():
+            return
+        readable = [s for s in GROUP_ORDER if s not in bt.COVERAGE_ONLY_STUDIES]
+        if not all(self.read_path(s).exists() for s in readable):
+            return
+        end, why = self.coverage_ready(LOTTERY)
+        if end is None:
+            self.emit(Event(LOTTERY, "waiting", why or "coverage not ready", push=False))
+            return
+        if self.dry_run:
+            return
+        code, _, _ = self.run(self.argv(LOTTERY, end, "--freeze"))
+        if path.exists():
+            self.emit(Event(LOTTERY, "lottery_frozen", "L9's benchmark read frozen (no decision; a bar only)",
+                            str(path)))
+        else:
+            self.emit(Event(LOTTERY, "error", f"L9's read did not freeze (exit {code}); retried next pass"))
+
+    def run_pass(self) -> List[Event]:
+        try:
+            guard_start, guard_why = self.lottery_start()
+        except Exception as exc:  # noqa: BLE001
+            logger.error("l9 coverage failed: %s", exc, exc_info=True)
+            self.emit(Event(LOTTERY, "error", f"{type(exc).__name__}: {exc}"))
+            guard_start, guard_why = None, "L9's coverage failed"
+        for study in GROUP_ORDER:
+            try:
+                if self.read_path(study).exists():
+                    self.finish_group(study)
+                    continue
+                end, why = self.coverage_ready(study)
+                if end is None:
+                    self.emit(Event(study, "waiting", why or "not ready", push=False))
+                    continue
+                if study in bt.COVERAGE_ONLY_STUDIES:
+                    self.emit(Event(study, "waiting", "return books not built yet (lab plan PR 4)", push=False))
+                    continue
+                if guard_start is None:
+                    # A read frozen without guard B's window could never pass it.
+                    self.emit(Event(study, "waiting", guard_why or "L9's common start unknown", push=False))
+                    continue
+                if self.freeze_read(study, end, guard_start):
+                    self.finish_group(study)
+            except Exception as exc:  # noqa: BLE001 -- one group's problem never stops the pass
+                logger.error("%s failed: %s", study, exc, exc_info=True)
+                self.emit(Event(study, "error", f"{type(exc).__name__}: {exc}"))
+        try:
+            self.maybe_freeze_lottery()
+        except Exception as exc:  # noqa: BLE001
+            logger.error("l9 failed: %s", exc, exc_info=True)
+            self.emit(Event(LOTTERY, "error", f"{type(exc).__name__}: {exc}"))
+        return self.events
+
+
+# ---------------------------------------------------------------------------
+# Text
+# ---------------------------------------------------------------------------
+
+def _pct(v: Any) -> str:
+    try:
+        return f"{float(v) * 100:.2f}%"
+    except (TypeError, ValueError):
+        return "unavailable"
+
+
+def read_summary(rep: Dict[str, Any]) -> str:
+    d = ((rep.get("primary_read") or {}).get("d_t") or {})
+    gate = rep.get("gate") or {}
+    verdicts = ", ".join(f"{k} {'pass' if (v or {}).get('deployable') else 'fail'}"
+                         for k, v in sorted(gate.items()) if isinstance(v, dict))
+    p = d.get("p_better")
+    return (f"d_t mean {_pct(d.get('mean_annualized'))}/yr, one-sided p "
+            f"{'unavailable' if p is None else f'{float(p):.4f}'}, n {d.get('n')}; gate: {verdicts or 'not run'}")
+
+
+def guard_summary(g: Dict[str, Any]) -> str:
+    h = g.get("holm") or {}
+    lot = g.get("lottery") or {}
+    return (f"Holm {'pass' if h.get('passes') else 'fail'}, lottery "
+            f"{'pass' if lot.get('passes') else ('unavailable' if not lot.get('measurable') else 'fail')}"
+            " (exploratory input, not an adoption)")
+
+
+def draft_note(study: str, rep: Dict[str, Any], g: Dict[str, Any], path: Path, now_utc: datetime) -> str:
+    data = rep.get("data") or {}
+    return (f"- {now_utc.date().isoformat()} (backtest read, frozen by scripts/lab_scheduler.py): "
+            f"`python -m scripts.lab_backtest --study {study} --freeze`, data {data.get('start')} to "
+            f"{data.get('end')}, comparison from {rep.get('comparison_start')}. Frozen file: "
+            f"`{path}`.\n  {read_summary(rep)}.\n  Guards: {guard_summary(g)}.\n")
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def release_short(output_dir: Path, study: str, now_utc: datetime) -> Path:
+    path = Path(output_dir) / "lab_studies" / RELEASES_FILE
+    data: Dict[str, Any] = {}
+    if path.exists():
+        data = json.loads(path.read_text(encoding="utf-8"))
+    data.setdefault(study, {"released_at": now_utc.isoformat()})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Freeze the paper lab's coverage passes and one-time reads, then push.")
+    p.add_argument("--output-dir", type=Path, default=None)
+    p.add_argument("--cache-dir", type=Path, default=None)
+    p.add_argument("--db", type=Path, default=None)
+    p.add_argument("--exclude-file", type=Path, default=None)
+    p.add_argument("--dry-run", action="store_true", help="say what would run; freeze, write and push nothing")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--release-short", choices=GROUP_ORDER + (LOTTERY,), default=None,
+                   help="let a study whose frozen coverage is short of 500 names be read")
+    return p
+
+
+def main(argv: Optional[Sequence[str]] = None, *, runner: Optional[Runner] = None,
+         notifier: Optional[Notifier] = None, now_utc: Optional[datetime] = None,
+         candidates_reader: Optional[Callable[[], List[str]]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    from settings import settings
+
+    output_dir = args.output_dir or bt.default_output_dir()
+    now = now_utc or _now_utc()
+    if args.release_short:
+        print(f"released {args.release_short}: {release_short(output_dir, args.release_short, now)}")
+        return 0
+    cache_dir = args.cache_dir or Path(settings.LOCAL_DATA_ROOT).expanduser() / "lab_caches" / "scheduler"
+    if notifier is None:
+        import alerting
+
+        notifier = alerting.notify
+    lock_path = Path(output_dir) / "lab_studies" / ".lab_scheduler.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("another lab scheduler pass is running; nothing done")
+            return 0
+        sched = Scheduler(output_dir=Path(output_dir), cache_dir=Path(cache_dir), now_utc=now,
+                          cooling_days=int(settings.LAB_COVERAGE_COOLING_DAYS),
+                          runner=runner or bt.main, notifier=notifier, db=args.db,
+                          exclude_file=args.exclude_file, dry_run=args.dry_run,
+                          candidates_reader=candidates_reader)
+        events = sched.run_pass()
+    if args.json:
+        print(json.dumps([e.as_dict() for e in events], indent=2))
+    else:
+        for e in events:
+            print(f"{e.study}: {e.kind}: {e.detail}" + (f" ({e.path})" if e.path else ""))
+    return 1 if any(e.kind == "error" for e in events) else 0
+
+
+if __name__ == "__main__":
+    from scripts._bootstrap import bootstrap
+
+    bootstrap()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    raise SystemExit(main())

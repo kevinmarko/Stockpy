@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  com.investyo.lab-scheduler.plist
+  ================================
+  macOS launchd job for the paper lab's automatic reads (operator, 2026-11-27:
+  "Auto-run and push"; docs/RUNBOOK.md 3.25). Tuesday to Saturday at 02:30 local
+  time (the Mac runs on America/New_York): after the nightly local CI (20:30, done
+  by about 00:30), never on Sunday (the 02:00 weekly-edgar job shares the SEC
+  throttle), and before the daemon's 04:00 window.
+
+  It runs scripts/lab_scheduler.py once: for each lab study with code it freezes
+  the coverage pass, then the one-time backtest read, then L9's lottery window
+  and both guards, each write-once under OUTPUT_DIR/lab_studies, and pushes each
+  result. A frozen read is never re-run. Studies with nothing left to do cost
+  nothing, so most nights it only checks files.
+
+  It never places an order, writes .env, touches a paper account, the Robinhood
+  queue, queue mode or credentials. This is an OS timer only.
+
+  INSTALL:
+      cp scripts/com.investyo.lab-scheduler.plist ~/Library/LaunchAgents/
+      launchctl load ~/Library/LaunchAgents/com.investyo.lab-scheduler.plist
+  RUN NOW:   launchctl kickstart gui/$(id -u)/com.investyo.lab-scheduler
+  DRY RUN:   scripts/lab_scheduler.py with its dry-run option
+  UNINSTALL: launchctl unload ~/Library/LaunchAgents/com.investyo.lab-scheduler.plist
+             rm ~/Library/LaunchAgents/com.investyo.lab-scheduler.plist
+  LOGS:      ~/.stockpy_local/output/scheduled_lab_scheduler.{out,err}
+
+  Paths are absolute (launchd does not expand ~ inside strings); edit them if the
+  repo or LOCAL_DATA_ROOT lives elsewhere. If the Mac is asleep at 02:30, launchd
+  runs the job at the next wake.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.investyo.lab-scheduler</string>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/kevinlee/Stockpy-live</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/zsh</string>
+        <string>-c</string>
+        <string>echo "== $(date -u +%FT%TZ) lab scheduler"; .venv/bin/python3 scripts/lab_scheduler.py</string>
+    </array>
+
+    <!-- Tuesday..Saturday (Weekday 2-6) at 02:30 local time. -->
+    <key>StartCalendarInterval</key>
+    <array>
+        <dict><key>Weekday</key><integer>2</integer><key>Hour</key><integer>2</integer><key>Minute</key><integer>30</integer></dict>
+        <dict><key>Weekday</key><integer>3</integer><key>Hour</key><integer>2</integer><key>Minute</key><integer>30</integer></dict>
+        <dict><key>Weekday</key><integer>4</integer><key>Hour</key><integer>2</integer><key>Minute</key><integer>30</integer></dict>
+        <dict><key>Weekday</key><integer>5</integer><key>Hour</key><integer>2</integer><key>Minute</key><integer>30</integer></dict>
+        <dict><key>Weekday</key><integer>6</integer><key>Hour</key><integer>2</integer><key>Minute</key><integer>30</integer></dict>
+    </array>
+
+    <key>RunAtLoad</key>
+    <false/>
+
+    <key>StandardOutPath</key>
+    <string>/Users/kevinlee/.stockpy_local/output/scheduled_lab_scheduler.out</string>
+
+    <key>StandardErrorPath</key>
+    <string>/Users/kevinlee/.stockpy_local/output/scheduled_lab_scheduler.err</string>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>

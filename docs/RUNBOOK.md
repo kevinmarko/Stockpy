@@ -1545,6 +1545,39 @@ whose source is not `fmp`. Nothing writes these on a schedule yet.
 
 ---
 
+### 3.25 Paper lab automatic reads (`scripts/lab_scheduler.py`, 2026-11-27)
+
+The operator chose "Auto-run and push" for the paper lab's one-time backtest reads
+(`docs/experiments/lab_README.md`, 2026-11-27). The timer `com.investyo.lab-scheduler`
+(Tuesday–Saturday 02:30, §5.1) runs one pass:
+
+1. **L9's coverage**, frozen first to `OUTPUT_DIR/lab_studies/l9_random_lottery_coverage.json`.
+   Its `common_start` fixes the window guard B is measured on. No group is read before it.
+2. **Each group** (L1, L3, L5, L6; L7 and L8 only freeze coverage until lab plan PR 4 builds
+   their books): coverage frozen once, then the one `lab_backtest --freeze` read in the same
+   pass (`LAB_COVERAGE_COOLING_DAYS`, default 0). Every run uses
+   `lab_studies/lab_candidates.txt` (snapshot once) and the last NYSE session before the pass
+   as its end. Caches: `LOCAL_DATA_ROOT/lab_caches/scheduler/` (keyed by that end).
+3. **After a read freezes:** L9's window for that group (`lab_studies/l9_windows/<study>.json`),
+   both guards appended to `lab_studies/lab_guards_log.jsonl`, a push, and a draft dated note
+   `lab_studies/<study>_note.md`. An agent copies the note into the study file in a docs PR.
+4. **L9's own read** freezes once L1, L3, L5 and L6 have.
+
+Everything is write-once: a frozen file is never rewritten or re-run. Nothing is adopted here.
+
+| You see | Meaning | Do |
+|---|---|---|
+| Push "Lab Lx: held" | Its frozen coverage is short of the 500-name universe on some rebalances | Read the coverage file. If the read should still run: `python scripts/lab_scheduler.py --release-short lx` (L9 too, if it is held) |
+| Push "Lab Lx: error" | A run failed; nothing was frozen | It is retried next pass; read `~/.stockpy_local/output/scheduled_lab_scheduler.err` |
+| "waiting: L9's coverage is not ready" | Every group waits for L9's common start | Release or fix L9's coverage first |
+| A read you think is wrong | Frozen files are never deleted to re-run | Add a dated note to the study file; the read stays as the record |
+
+**See what would run:** `python scripts/lab_scheduler.py --dry-run` (runs, writes and pushes
+nothing). **Turn it off:** unload the timer (§5.1). **Run now:**
+`launchctl kickstart gui/$(id -u)/com.investyo.lab-scheduler`. The first pass fetches bars
+for three data families and EDGAR facts for L3 and L8, so it can take hours; later passes
+only check files.
+
 ## 4. Contacts
 
 | Role | Contact | Notes |
@@ -1644,6 +1677,18 @@ harmless otherwise).
 - **Invalid time or cut-off** (e.g. `8:40pm`): the scheduled login is
   disabled and the daemon logs a warning.
 - **Turn off:** `ROBINHOOD_SCHEDULED_LOGIN_ENABLED=false`.
+
+#### 5.1c Paper lab read scheduler (optional timer)
+
+`scripts/com.investyo.lab-scheduler.plist` runs `scripts/lab_scheduler.py` Tuesday to Saturday
+at 02:30 local time: after the nightly local CI, never on Sunday (the 02:00 `weekly-edgar` job
+shares the SEC throttle), and before the daemon's 04:00 window. What a pass does and what to do
+about its pushes: §3.25. Install it from the checkout that tracks `main`:
+
+```bash
+cp scripts/com.investyo.lab-scheduler.plist ~/Library/LaunchAgents/
+launchctl load ~/Library/LaunchAgents/com.investyo.lab-scheduler.plist
+```
 
 #### 5.1b Nightly local CI (optional timer)
 

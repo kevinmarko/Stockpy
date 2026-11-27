@@ -118,3 +118,22 @@ runs 12 more months with no change and is read again by the same rule.
   SPY's over the same days.
   The other legs are unchanged, and the decision rule is otherwise as
   written. Recorded before any return of this group was computed.
+- 2026-11-27, lab scheduler (before any backtest return of this group was computed;
+  nothing above is edited by this note):
+  1. **Guard B's input.** The read now also reports
+     `guard_inputs.e_t_vs_equal_weight`: the treatment's net daily return minus
+     `lab/control/equal_weight`'s (the shared monthly book L5, L6 and L9 use, on this read's
+     own bars), from the later of the comparison start and L9's common start
+     (`--guard-window-start`, read from L9's frozen coverage) to the read's end. That is the
+     window L9's lottery distribution is computed on, so the two can be compared day for
+     day. L1's read compares managed against raw, so before this note it carried no e_t against the equal-weight control at all and guard B could never be measured for it. This is guard B's input only. The primary d_t, the gate and the
+     decision rule above are unchanged (a test pins that the primary read is identical with
+     and without it). If the equal-weight book is not invested before that window starts,
+     the input says "unavailable" and guard B fails closed.
+  2. **The read is run by `scripts/lab_scheduler.py`** ([lab_README.md](lab_README.md),
+     operator decision "Auto-run and push"): coverage first where the study has a coverage
+     pass, then the one `--freeze` read in the same pass (`LAB_COVERAGE_COOLING_DAYS` = 0),
+     both on one candidate list snapshot (`lab_studies/lab_candidates.txt`) and one end date
+     (the last NYSE session before the pass, so no forming bar). A coverage short of the
+     500-name universe holds the read for the operator. The frozen file's draft dated note is
+     written for an agent to add here.

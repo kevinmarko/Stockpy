@@ -292,6 +292,18 @@ class Settings(BaseSettings):
         ),
     )
 
+    LAB_COVERAGE_COOLING_DAYS: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Days the lab scheduler (scripts/lab_scheduler.py) waits between freezing a lab "
+            "study's coverage pass and running its one-time frozen backtest read. Default 0 "
+            "(operator, 2026-11-27: \"run right away\"): the read runs in the same pass, right "
+            "after its coverage freezes. A positive value gives the operator that many days to "
+            "object to the coverage before any return is computed. Backtests and paper only."
+        ),
+    )
+
     @field_validator("PAPER_LAB_START_DATE")
     @classmethod
     def _validate_paper_lab_start_date(cls, v: str) -> str:
