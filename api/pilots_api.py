@@ -2531,7 +2531,10 @@ def get_strategy_experiment_detail(sleeve_id: str = "") -> Dict[str, Any]:
             "trades": [], "equity_curve": [], "control_curve": [], "control_curve_reason": None,
             "curve_basis": None,
             "partial_fills": {"orders": None, "partial": None, "reason": reason},
-            "impact": {"bps": None, "reason": reason},
+            # Same six keys as pilots.experiments._impact_shell, so the
+            # webapp's ExperimentDetail.impact shape holds on this path too.
+            "impact": {"bps": None, "bps_median": None, "adv_participation": None,
+                       "measured": None, "orders": None, "reason": reason},
             "independence": {"effective_n": None, "n": None, "reason": reason},
             "backtest": {"sharpe": None, "win_rate": None, "reason": reason},
         }

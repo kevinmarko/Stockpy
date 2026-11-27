@@ -14,7 +14,7 @@ import sqlite3
 import threading
 import uuid
 from datetime import datetime, timezone, date
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 
 from sqlalchemy import Boolean, Column, FetchedValue, Integer, String, Float, DateTime, case, inspect, literal, text, Text, func
@@ -3280,13 +3280,20 @@ class PaperAccountStore:
         reductions: List[Dict[str, float]] = []
         ended = False
         after_end = 0
+        # The real quantity after each event (batch review #8): the order rows
+        # keep the ledger's booked qty, phantom shares included, so a later
+        # reader (the dividend rebase) needs this path, not the orders.
+        path: List[Tuple[datetime, float]] = []
+        unknown_from: Optional[datetime] = None
         for i_ev, (_ts, _o, kind, a, px) in enumerate(events):
             if kind == "split":
                 q *= a
+                path.append((_ts, q))
                 continue
             if (a > 0) == (q > 0):
                 c += a * px
                 q += a
+                path.append((_ts, q))
                 continue
             avg_now = c / q
             if not (math.isfinite(avg_now) and avg_now > 0):
@@ -3299,11 +3306,17 @@ class PaperAccountStore:
                 # caller needs to know whether today's position is entirely
                 # phantom shares (none) or mixes in later trades.
                 after_end = sum(1 for e in events[i_ev + 1:] if e[2] == "fill")
+                path.append((_ts, 0.0))
+                later = [e[0] for e in events[i_ev + 1:] if e[2] == "fill"]
+                unknown_from = later[0] if later else None
                 break
             c *= (q + a) / q
             q += a
+            path.append((_ts, q))
+        q_path = {"start": (ex_start, q_prev * ratio), "after": path, "unknown_from": unknown_from}
         if ended:
-            return {"final": None, "reductions": reductions, "ended": True, "fills_after_end": after_end}
+            return {"final": None, "reductions": reductions, "ended": True, "fills_after_end": after_end,
+                    "qty_path": q_path}
         # Still held after replaying every fill. With ``pos`` None the ledger
         # closed it on the old share count (e.g. it sold the 100 shares it
         # thought it had of a 4-for-1): the other split shares are still owned.
@@ -3312,7 +3325,23 @@ class PaperAccountStore:
             return None
         if pos is not None and (q > 0) != (float(pos.qty) > 0):
             return None
-        return {"final": (q, avg), "reductions": reductions, "ended": False}
+        return {"final": (q, avg), "reductions": reductions, "ended": False, "qty_path": q_path}
+
+    @staticmethod
+    def _held_from_qty_path(qty_path: Mapping[str, Any], ex_start: datetime) -> Tuple[Optional[float], bool]:
+        """``(real qty held at the close before ex_start, known)`` from a
+        replay's ``qty_path``. Unknown once the ledger booked fills after the
+        real holding ended (those mix phantom and real shares)."""
+        unknown_from = qty_path.get("unknown_from")
+        if unknown_from is not None and unknown_from < ex_start:
+            return None, False
+        start_ts, q = qty_path["start"]
+        if ex_start <= start_ts:
+            return None, True
+        for ts, q_after in qty_path.get("after") or []:
+            if ts < ex_start:
+                q = q_after
+        return (q if abs(q) >= _QTY_EPSILON else 0.0), True
 
     def _post_ex_closes(self, session, sym: str, sid: str, ex_start: datetime) -> List["PaperClosedTrade"]:
         """Every close of this strategy's ``sym`` exited at/after the ex-date
@@ -3585,7 +3614,8 @@ class PaperAccountStore:
         return None, err
 
     def _rebase_dividends_for_split(self, session, sym: str, ex: str, sid: str,
-                                    pos: Optional["PaperPosition"], now: datetime) -> List[Dict[str, Any]]:
+                                    pos: Optional["PaperPosition"], now: datetime,
+                                    qty_path: Optional[Mapping[str, Any]] = None) -> List[Dict[str, Any]]:
         """Re-derive this strategy's entitlement to every dividend of ``sym``
         with an ex-date AFTER this split's, now that the split is applied
         (batch review #4, item 2). A dividend booked while the split was still
@@ -3599,7 +3629,14 @@ class PaperAccountStore:
         is added as accrued (paid by ``pay_due_dividends``). Each change is
         recorded in the effect's reason (``rebased_for_split_<ex>``). A
         dividend on the split's own ex-date is ambiguous (which share basis
-        FMP's per-share amount uses) and left as booked."""
+        FMP's per-share amount uses) and left as booked.
+
+        ``qty_path`` (the replay's real quantity path) replaces the order
+        walk-back when the replay saw an oversell (batch review #8): the
+        order rows still hold the phantom shares, so the walk-back would
+        entitle them to the dividend. Where the path cannot know the qty
+        (fills booked after the real holding ended), an accrued effect is
+        set to skipped for the operator and nothing is paid on a guess."""
         events = (
             session.query(PaperCorporateAction)
             .filter(PaperCorporateAction.symbol == sym,
@@ -3615,8 +3652,35 @@ class PaperAccountStore:
             dps = _positive_finite(ev.amount_per_share)
             if dps is None:
                 continue
-            held, _how = self._held_at_prior_close(session, sym, sid, live,
-                                                    self.ex_date_start_utc(ev.ex_date))
+            ev_start = self.ex_date_start_utc(ev.ex_date)
+            if qty_path is not None:
+                held, known = self._held_from_qty_path(qty_path, ev_start)
+                if not known:
+                    unk = (
+                        session.query(PaperCorporateActionEffect)
+                        .filter(PaperCorporateActionEffect.symbol == sym,
+                                PaperCorporateActionEffect.ex_date == ev.ex_date,
+                                PaperCorporateActionEffect.action_type == CORPORATE_ACTION_DIVIDEND,
+                                PaperCorporateActionEffect.strategy_id == sid)
+                        .with_for_update()
+                        .first()
+                    )
+                    reason = f"dividend_qty_unknown_after_split_{ex}_oversell"
+                    if unk is not None and unk.status == CA_EFFECT_ACCRUED:
+                        unk.status = CA_EFFECT_SKIPPED
+                        unk.reason = (((unk.reason + ";") if unk.reason else "") + reason)[-200:]
+                    elif unk is not None:
+                        unk.reason = (((unk.reason + ";") if unk.reason else "") + reason)[-200:]
+                    changed.append({"ex_date": ev.ex_date, "old_qty": float(unk.eligible_qty or 0.0)
+                                    if unk is not None else 0.0, "new_qty": None, "amount": None,
+                                    "cash_adjustment": 0.0, "unknown": True})
+                    logger.error(
+                        "Paper split %s %s: the real qty of %s at dividend ex %s cannot be known "
+                        "(fills after the oversold holding ended); dividend left for operator review.",
+                        sym, ex, sid, ev.ex_date)
+                    continue
+            else:
+                held, _how = self._held_at_prior_close(session, sym, sid, live, ev_start)
             new_q = float(held or 0.0)
             eff = (
                 session.query(PaperCorporateActionEffect)
@@ -3764,6 +3828,7 @@ class PaperAccountStore:
         traded_since = any(k == "fill" for _t, _o, k, _a, _p in
                            (self._ca_events_after(session, sym, sid, ex_start, need_price=False) or []))
         corrected: List[Dict[str, Any]] = []
+        div_qty_path: Optional[Mapping[str, Any]] = None
         if not traded_since:
             if pos is None:
                 return
@@ -3776,6 +3841,11 @@ class PaperAccountStore:
                 _skip("fills_after_ex_date_unreconstructable")
                 return
             notes.append("rebased_through_post_ex_fills")
+            if any(r["booked"] > r["qty"] + _QTY_EPSILON for r in replay["reductions"]):
+                # The ledger sold or covered shares that did not exist: its
+                # order rows overstate the holding, so dividends after this
+                # split are re-derived from the replay's real quantities.
+                div_qty_path = replay.get("qty_path")
             # The real holding ended (a missed reverse split sold every real
             # share) but the ledger still holds shares: those do not exist,
             # and selling them later would book fabricated P&L that nothing
@@ -3892,7 +3962,7 @@ class PaperAccountStore:
                 session, pos.entry_snapshot_id, ratio, sym, ex):
             notes.append("no_entry_snapshot")
         session.flush()
-        rebased = self._rebase_dividends_for_split(session, sym, ex, sid, pos, now)
+        rebased = self._rebase_dividends_for_split(session, sym, ex, sid, pos, now, qty_path=div_qty_path)
         if rebased:
             notes.append(f"dividends_rebased={len(rebased)}")
             out.setdefault("dividends_rebased", []).extend({"strategy_id": sid, **r} for r in rebased)

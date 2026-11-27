@@ -42,7 +42,12 @@ export function fmtValue(item: DiagnosticHeadlineItem): string {
   if (v == null) return "—";
   if (typeof v === "string") return v === "" ? "—" : item.unit ? `${v} ${item.unit}` : v;
   if (!Number.isFinite(v)) return "—";
-  if (item.unit === "fraction" || /\bshare\b/i.test(item.label)) return fmtPct(v, 1, { fromFraction: true });
+  if (item.unit === "fraction" || /\bshare\b/i.test(item.label)) {
+    // A real but tiny share (an order's slice of ADV, say) is "<0.1%", never a "0.0%" that reads as zero.
+    if (v > 0 && v * 100 < 0.05) return "<0.1%";
+    if (v < 0 && v * 100 > -0.05) return ">-0.1%";
+    return fmtPct(v, 1, { fromFraction: true });
+  }
   const text = Number.isInteger(v) ? String(v) : fmtNum(v, /effective|bets/i.test(item.label) ? 1 : 2);
   return item.unit ? `${text} ${item.unit}` : text;
 }
