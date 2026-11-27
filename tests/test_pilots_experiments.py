@@ -131,7 +131,7 @@ def _payloads(**over):
     base = {"paper_outcomes": _paper_outcomes(), "readiness": _readiness(), "forward_tests": _forward_tests(),
             "rule_studies": _rule_studies(), "promotions": _promotions(), "lab": _lab(),
             "module_sleeve_targets": {"sleeves": {}, "session_date": None, "note": None},
-            "rule_arm_registry": {"arms": []}}
+            "rule_arm_registry": {"arms": []}, "lab_registry": {"sleeves": []}}
     base.update(over)
     return base
 
@@ -410,12 +410,74 @@ def test_lab_rows_null_metrics_and_min_n_win_rate():
     assert m["expectancy_pct"] is None and m["sharpe_proxy"] is None and m["metrics_reason"] == ex.LAB_NO_PEEK
     assert m["win_rate"] is None and m["total_realized_pnl"] is None  # no peeking: counts only
     assert m["n_closed"] == 6 and m["n_open"] == 2
-    assert m["n_needed"] is None and m["progress"] is None and m["eta_reason"] == ex.NO_LAB_REGISTRY
+    # No registry payload here: every id is "not in the lab registry", still shown (never dropped).
+    assert m["n_needed"] is None and m["progress"] is None and "not in the lab registry" in m["eta_reason"]
     assert m["status"] == "not_started" and m["budget"] is not None
     small = _row(out, "lab/l2_ml_ranker/top")
     assert small["win_rate"] is None and small["metrics_reason"] == ex.LAB_NO_PEEK
     assert _row(out, "lab/control/equal_weight")["status"] == "control"
     assert out["ledgers"]["lab"]["reason"] == ex.LAB_NOT_RUNNING  # not started yet
+
+
+def _lab_registry():
+    from execution import lab_registry
+
+    return {"sleeves": lab_registry.planned_sleeve_dicts()}
+
+
+def test_every_registered_lab_arm_is_listed_before_the_lab_starts():
+    out = _build(lab=_lab(started=False), lab_registry=_lab_registry())
+    lab = {r["sleeve_id"]: r for r in out["rows"] if r["family"] == "lab"}
+    assert len(lab) == 15  # lab_README's cash table
+    m = lab["lab/l1_momentum/managed"]
+    assert m["group"] == "l1_momentum" and m["n_closed"] == 0 and m["n_open"] == 0  # nothing can have traded
+    assert m["control"]["sleeve_id"] == "lab/l1_momentum/raw"
+    assert m["eta_date"] == "2027-04-01" and "L1 fidelity read (planned;" in m["eta_reason"]
+    assert m["status"] == "not_started" and m["status_reason"] == "L1: paper from 2027-01-04 if both arms pass the gate"
+    assert m["doc_path"] == "docs/experiments/l1_momentum.md"
+    assert m["win_rate"] is None and m["metrics_reason"] == ex.LAB_NO_PEEK  # no peeking, unchanged
+    raw = lab["lab/l1_momentum/raw"]
+    assert raw["control"]["sleeve_id"] is None and raw["control"]["reason"].startswith("this row is the control")
+    losers = lab["lab/l5_short_term_reversal/losers"]
+    assert losers["control"]["sleeve_id"] == "lab/control/equal_weight"
+    assert "only if the treatment arm passes the gate" in losers["status_reason"]
+    eq = lab["lab/control/equal_weight"]
+    assert eq["group"] == "control" and "L5" in eq["control"]["reason"] and eq["eta_date"] is None
+    assert lab["lab/l2_ml_ranker/gbm"]["eta_date"] == "2027-05-03"
+    for sid in ("lab/l2_ml_ranker/gbm", "lab/l4_etf_trend/trend"):
+        assert lab[sid]["status"] == "not_started" and "operator's OK" in lab[sid]["status_reason"]
+    assert not [sid for sid in lab if "l9_random_lottery" in sid]  # backtest only: no sleeves
+    assert out["sources"]["lab_registry"]["ok"] is True
+    json.dumps(out, allow_nan=False)
+
+
+def test_registered_and_unregistered_lab_arms_once_the_lab_trades():
+    lab = _lab(stats={"lab/l1_momentum/managed": {"n": 4, "realized_pnl": 9.0, "wins": 3, "last_exit_ts": None},
+                      "lab/l10_new/arm_x": {"n": 1, "realized_pnl": 1.0, "wins": 1, "last_exit_ts": None}},
+               started=True)
+    out = _build(lab=lab, lab_registry=_lab_registry(), )
+    m = _row(out, "lab/l1_momentum/managed")
+    assert m["n_closed"] == 4 and m["status"] == "collecting" and m["win_rate"] is None
+    assert _row(out, "lab/l3_quality/quality")["n_closed"] == 0  # registered, not traded: a real 0
+    new = _row(out, "lab/l10_new/arm_x")  # traded but not registered: shown, never dropped
+    assert new["group"] == "l10_new" and "not in the lab registry" in new["eta_reason"]
+
+
+def test_a_failed_lab_registry_falls_back_to_ledger_rows():
+    payloads = _payloads(lab=_lab(stats={"lab/l1_momentum/managed": {"n": 2, "realized_pnl": 1.0, "wins": 1}}))
+    payloads["lab_registry"] = None
+    errors = {k: None for k in payloads}
+    errors["lab_registry"] = "ImportError: boom"
+    out = ex.build_experiments(payloads, errors, NOW)
+    assert out["sources"]["lab_registry"] == {"ok": False, "reason": "ImportError: boom"}
+    assert [r["sleeve_id"] for r in out["rows"] if r["family"] == "lab"] == ["lab/l1_momentum/managed"]
+
+
+def test_lab_registry_loader_is_the_registry():
+    from execution import lab_registry
+
+    got = ex._load_lab_registry()["sleeves"]
+    assert [p["sleeve_id"] for p in got] == [p.sleeve_id for p in lab_registry.planned_sleeves()]
 
 
 def test_lab_ledger_not_running_reason_when_no_trades():

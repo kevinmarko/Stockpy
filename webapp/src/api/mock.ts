@@ -10594,22 +10594,47 @@ export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
       status: "decided", verdict: "no_difference", verdict_reason: "Pre-registered read: no difference from the control.",
       doc_path: "docs/experiments/s1_exit_timing.md", budget: null,
     }),
+    // Lab arms from execution/lab_registry.py (mirrors docs/experiments/l<N>_*.md): listed before they
+    // trade, one block per study group, each with its control and next planned read.
     fe2Row({
-      sleeve_id: "lab/g1/arm_a", family: "lab", group: "g1", ledger: "lab",
-      n_closed: 0, n_open: 0, n_needed: null, n_unit: null, n_needed_basis: null,
-      progress: null, eta_reason: "No machine-readable lab registry yet.",
+      sleeve_id: "lab/l1_momentum/managed", family: "lab", group: "l1_momentum", ledger: "lab",
+      n_closed: 0, n_open: 0, n_needed: null, n_unit: "trades", n_needed_basis: null,
+      progress: null, eta_date: "2027-04-01", eta_reason: "L1 fidelity read (planned; a group whose backtest read is not written into its file by then starts on the first trading day of the month after its read, and its fidelity and edge reads move by the same amount.)",
       metrics_reason: "Lab arm results stay hidden until the group's pre-registered read (docs/experiments/lab_README.md, no-peeking rule).",
-      control: { sleeve_id: null, excess_pct: null, reason: "No machine-readable lab registry yet." },
-      status: "not_started", status_reason: "Lab sleeves are not running yet (phase 2).", budget: 5000,
+      control: { sleeve_id: "lab/l1_momentum/raw", excess_pct: null, reason: "L1 reads d_t against lab/l1_momentum/raw; withheld until the study's frozen read" },
+      status: "not_started", status_reason: "L1: paper from 2027-01-04 if both arms pass the gate", budget: 5000, doc_path: "docs/experiments/l1_momentum.md",
     }),
-    // A second lab group: each group gets its own block in the table.
     fe2Row({
-      sleeve_id: "lab/l5_reversal/losers", family: "lab", group: "l5_reversal", ledger: "lab",
-      n_closed: 0, n_open: 0, n_needed: null, n_unit: null, n_needed_basis: null,
-      progress: null, eta_reason: "No machine-readable lab registry yet.",
+      sleeve_id: "lab/l1_momentum/raw", family: "lab", group: "l1_momentum", ledger: "lab",
+      n_closed: 0, n_open: 0, n_needed: null, n_unit: "trades", n_needed_basis: null,
+      progress: null, eta_date: "2027-04-01", eta_reason: "L1 fidelity read (planned; a group whose backtest read is not written into its file by then starts on the first trading day of the month after its read, and its fidelity and edge reads move by the same amount.)",
       metrics_reason: "Lab arm results stay hidden until the group's pre-registered read (docs/experiments/lab_README.md, no-peeking rule).",
-      control: { sleeve_id: null, excess_pct: null, reason: "No machine-readable lab registry yet." },
-      status: "not_started", status_reason: "Lab sleeves are not running yet (phase 2).", budget: 5000,
+      control: { sleeve_id: null, excess_pct: null, reason: "this row is the control (for L1)" },
+      status: "not_started", status_reason: "L1: paper from 2027-01-04 if both arms pass the gate", budget: 5000, doc_path: "docs/experiments/l1_momentum.md",
+    }),
+    fe2Row({
+      sleeve_id: "lab/l4_etf_trend/trend", family: "lab", group: "l4_etf_trend", ledger: "lab",
+      n_closed: 0, n_open: 0, n_needed: null, n_unit: "trades", n_needed_basis: null,
+      progress: null, eta_date: "2027-04-01", eta_reason: "L4 fidelity read (planned; a group whose backtest read is not written into its file by then starts on the first trading day of the month after its read, and its fidelity and edge reads move by the same amount.)",
+      metrics_reason: "Lab arm results stay hidden until the group's pre-registered read (docs/experiments/lab_README.md, no-peeking rule).",
+      control: { sleeve_id: "lab/l4_etf_trend/sixty_forty", excess_pct: null, reason: "L4 reads d_t against lab/l4_etf_trend/sixty_forty; withheld until the study's frozen read" },
+      status: "not_started", status_reason: "L4: This is a new strategy and Pilot, so per CLAUDE.md it needs the operator's OK before any code is built.", budget: 5000, doc_path: "docs/experiments/l4_etf_trend.md",
+    }),
+    fe2Row({
+      sleeve_id: "lab/l5_short_term_reversal/losers", family: "lab", group: "l5_short_term_reversal", ledger: "lab",
+      n_closed: 0, n_open: 0, n_needed: null, n_unit: "trades", n_needed_basis: null,
+      progress: null, eta_date: "2027-04-01", eta_reason: "L5 fidelity read (planned; a group whose backtest read is not written into its file by then starts on the first trading day of the month after its read, and its fidelity and edge reads move by the same amount.)",
+      metrics_reason: "Lab arm results stay hidden until the group's pre-registered read (docs/experiments/lab_README.md, no-peeking rule).",
+      control: { sleeve_id: "lab/control/equal_weight", excess_pct: null, reason: "L5 reads d_t against lab/control/equal_weight; withheld until the study's frozen read" },
+      status: "not_started", status_reason: "L5: paper from 2027-01-04 only if the treatment arm passes the gate", budget: 5000, doc_path: "docs/experiments/l5_short_term_reversal.md",
+    }),
+    fe2Row({
+      sleeve_id: "lab/control/equal_weight", family: "lab", group: "control", ledger: "lab",
+      n_closed: 0, n_open: 0, n_needed: null, n_unit: "trades", n_needed_basis: null,
+      progress: null, eta_date: null, eta_reason: "a shared control: it has no read of its own",
+      metrics_reason: "Lab arm results stay hidden until the group's pre-registered read (docs/experiments/lab_README.md, no-peeking rule).",
+      control: { sleeve_id: null, excess_pct: null, reason: "this row is the control (for L5, L6, L7, L8, L9)" },
+      status: "not_started", status_reason: "paper from 2027-01-04 (Lab sleeves are not running yet (phase 2).)", budget: 5000, doc_path: "docs/experiments/lab_README.md",
     }),
     // A newly registered signal module: listed from the module-sleeve step's plan before its first fill.
     fe2Row({
@@ -10795,8 +10820,8 @@ export const MOCK_EXPERIMENT_DETAILS: Record<string, ExperimentDetail> = {
     curve_basis: null,
   }),
   // Lab arm: counts only, the no-peek reason instead of a curve.
-  "lab/g1/arm_a": fe2Detail({
-    sleeve_id: "lab/g1/arm_a",
+  "lab/l1_momentum/managed": fe2Detail({
+    sleeve_id: "lab/l1_momentum/managed",
     family: "lab",
     ledger: "lab",
     reason: "Lab arm results stay hidden until the group's pre-registered read (docs/experiments/lab_README.md, no-peeking rule).",

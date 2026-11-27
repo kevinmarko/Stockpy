@@ -138,7 +138,7 @@ describe("Experiments leaderboard", () => {
     expect(screen.getByTestId("row-rulearm/s3_entry_cap/arm_d")).toHaveTextContent("▲Rolled back");
     expect(screen.getByTestId("row-module/control_random")).toHaveTextContent("●Control");
     expect(screen.getByTestId("row-forward_test/spy_timing/vol_target")).toHaveTextContent("▲Unavailable");
-    expect(screen.getByTestId("row-lab/g1/arm_a")).toHaveTextContent("▲Not started");
+    expect(screen.getByTestId("row-lab/l1_momentum/managed")).toHaveTextContent("▲Not started");
     // unmeasured counts are dashes, not zeros
     expect(screen.getByTestId("row-forward_test/spy_timing/vol_target")).toHaveTextContent("— / —");
   });
@@ -172,11 +172,11 @@ describe("Experiments leaderboard", () => {
     renderScreen();
     await screen.findByTestId("experiments-table");
     fireEvent.click(screen.getByTestId("ledger-filter-lab"));
-    expect(screen.getByTestId("row-lab/g1/arm_a")).toBeInTheDocument();
+    expect(screen.getByTestId("row-lab/l1_momentum/managed")).toBeInTheDocument();
     expect(screen.queryByTestId("row-module/momentum")).toBeNull();
     fireEvent.click(screen.getByTestId("ledger-filter-shadow"));
     expect(screen.getByTestId("row-shadow/s1_exit_timing/arm_a")).toBeInTheDocument();
-    expect(screen.queryByTestId("row-lab/g1/arm_a")).toBeNull();
+    expect(screen.queryByTestId("row-lab/l1_momentum/managed")).toBeNull();
   });
 
   it("shows the basis note as a caption", async () => {
@@ -334,7 +334,7 @@ describe("Sleeve detail drawer", () => {
     fireEvent.click(screen.getByTestId("open-shadow/s1_exit_timing/arm_a"));
     expect(await screen.findByTestId("sleeve-hidden-notice")).toHaveTextContent("Shadow legs are virtual");
     fireEvent.click(screen.getByTestId("sleeve-drawer-close"));
-    fireEvent.click(screen.getByTestId("open-lab/g1/arm_a"));
+    fireEvent.click(screen.getByTestId("open-lab/l1_momentum/managed"));
     expect(await screen.findByTestId("sleeve-hidden-notice")).toHaveTextContent("lab_README.md");
     fireEvent.click(screen.getByTestId("sleeve-drawer-close"));
     fireEvent.click(screen.getByTestId("open-main_pipeline"));
@@ -344,7 +344,7 @@ describe("Sleeve detail drawer", () => {
   it("lab rows show counts only, with the no-peek reason on the metrics", async () => {
     stubApi();
     renderScreen();
-    const row = await screen.findByTestId("row-lab/g1/arm_a");
+    const row = await screen.findByTestId("row-lab/l1_momentum/managed");
     const tds = row.querySelectorAll("td.num");
     expect(tds[1]).toHaveTextContent("—");
     expect(tds[1].getAttribute("title")).toContain("no-peeking rule");
@@ -536,8 +536,8 @@ describe("Experiments: new strategies, families, groups and ledgers appear witho
     stubApi();
     renderScreen();
     const lab = await screen.findByTestId("family-lab");
-    expect(within(lab).getByTestId("group-lab-g1")).toBeInTheDocument();
-    expect(within(lab).getByTestId("group-lab-l5_reversal")).toBeInTheDocument();
+    expect(within(lab).getByTestId("group-lab-l1_momentum")).toBeInTheDocument();
+    expect(within(lab).getByTestId("group-lab-l5_short_term_reversal")).toBeInTheDocument();
     // A family with one group gets no sub-header.
     expect(within(screen.getByTestId("family-main_pipeline")).queryByTestId(/^group-/)).toBeNull();
   });
@@ -549,5 +549,20 @@ describe("Experiments: new strategies, families, groups and ledgers appear witho
     renderScreen();
     expect(await screen.findByTestId("family-main_pipeline")).toBeInTheDocument();
     expect(within(screen.getByTestId("family-other")).getByText("Other strategies")).toBeInTheDocument();
+  });
+});
+
+describe("Experiments: lab arms from the lab registry", () => {
+  it("lists registered lab arms before they trade, with their study doc, control and operator-OK status", async () => {
+    stubApi();
+    renderScreen();
+    const lab = await screen.findByTestId("family-lab");
+    expect(within(lab).getByTestId("group-lab-l4_etf_trend")).toBeInTheDocument();
+    expect(within(lab).getByTestId("group-lab-control")).toBeInTheDocument();
+    expect(within(lab).getByTestId("row-lab/l4_etf_trend/trend")).toHaveTextContent("▲Not started");
+    fireEvent.click(screen.getByTestId("open-lab/l1_momentum/managed"));
+    const doc = await screen.findByTestId("sleeve-study-doc");
+    expect(doc).toHaveTextContent("docs/experiments/l1_momentum.md");
+    expect(screen.queryByTestId("sleeve-rule-tests-link")).toBeNull();
   });
 });

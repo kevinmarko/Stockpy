@@ -733,36 +733,112 @@ def _shadow_rows(cards: Mapping[str, Mapping[str, Any]],
     return rows
 
 
-def _lab_rows(lab: Optional[Mapping[str, Any]], min_stats: Optional[int]) -> List[Dict[str, Any]]:
-    if not lab or not lab.get("store_open"):
-        return []
+def _load_lab_registry() -> Dict[str, Any]:
+    """Every pre-registered lab arm that could get paper cash
+    (``execution/lab_registry.py``, which mirrors docs/experiments/l<N>_*.md;
+    stdlib only). ``{"sleeves": [PlannedSleeve as dict, ...]}``."""
+    from execution import lab_registry as _lr
+
+    return {"sleeves": _lr.planned_sleeve_dicts()}
+
+
+def _lab_rows(lab: Optional[Mapping[str, Any]], min_stats: Optional[int],
+              registry: Optional[Mapping[str, Any]] = None,
+              now: Optional[datetime] = None) -> List[Dict[str, Any]]:
+    """Lab arms: every pre-registered arm (the lab registry) plus any id the lab
+    ledger holds that the registry does not know (shown, never dropped).
+
+    Counts come from the lab ledger. Before the lab starts nothing can have
+    traded, so an arm with no ledger row is a real 0; once it has started and
+    the ledger cannot be read, the counts are unknown (None, with the reason).
+    No-peeking: no rate metrics until the group's pre-registered read."""
+    lab = lab or {}
     status = lab.get("status") or {}
+    store_open = bool(lab.get("store_open"))
     stats = lab.get("stats") or {}
     opened = lab.get("open") or {}
+    planned = {str(p.get("sleeve_id")): p for p in ((registry or {}).get("sleeves") or [])
+               if isinstance(p, Mapping) and p.get("sleeve_id")}
+    ledger_ids = set(lab.get("ids") or []) | set(stats) | set(opened) if store_open else set()
+    if not planned and not store_open:
+        return []
+    today = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).date()
+    not_started = status.get("started") is False
     rows = []
-    for sid in sorted(set(lab.get("ids") or []) | set(stats) | set(opened)):
+    for sid in sorted(set(planned) | ledger_ids):
+        p = planned.get(sid)
         parts = sid[len(LAB_PREFIX):].split("/")
-        group = parts[0] if parts and parts[0] else None
+        group = (p or {}).get("group") or (parts[0] if parts and parts[0] else None)
         row = _blank_row(sid, "lab", group, "lab")
-        row["doc_path"] = _doc_exists(LAB_DOC_PATH)
-        st = stats.get(sid) or {}
-        n = _count(st.get("n")) if st else 0
-        row["n_closed"] = n
-        row["n_open"] = _count(opened.get(sid, 0))
+        row["doc_path"] = _doc_exists(str((p or {}).get("doc_path") or LAB_DOC_PATH))
+        if store_open:
+            st = stats.get(sid) or {}
+            row["n_closed"] = _count(st.get("n")) if st else 0
+            row["n_open"] = _count(opened.get(sid, 0))
+        elif not_started:
+            row["n_closed"], row["n_open"] = 0, 0  # the lab has not started: nothing has traded
+        else:
+            row["n_closed"] = row["n_open"] = None
         row["n_unit"] = "trades"
-        row["eta_reason"] = NO_LAB_REGISTRY
         # no-peeking rule (lab_README.md): counts only until the group's pre-registered read
         row["metrics_n"] = None
         row["metrics_reason"] = LAB_NO_PEEK
-        if group == LAB_CONTROL_GROUP:
-            row["status"], row["status_reason"] = "control", "a lab control arm"
-            row["control"]["reason"] = "this row is the control"
-        else:
-            row["control"]["reason"] = f"lab controls: {NO_LAB_REGISTRY}"
-            if status.get("started") is False:
+        traded = bool(row["n_closed"]) or bool(row["n_open"])
+        if p is None:
+            row["eta_reason"] = "not in the lab registry (execution/lab_registry.py)"
+            row["control"]["reason"] = "not in the lab registry: no registered control"
+            if group == LAB_CONTROL_GROUP:
+                row["status"], row["status_reason"] = "control", "a lab control arm"
+                row["control"]["reason"] = "this row is the control"
+            elif not_started:
                 row["status"], row["status_reason"] = "not_started", f"lab starts {status.get('start_date')}"
+        else:
+            _apply_lab_registry(row, p, today, traded, not_started, status)
+        if row["n_closed"] is None and not store_open and not not_started:
+            row["status"] = "unavailable"
+            row["status_reason"] = status.get("reason") or "lab ledger unreadable"
         rows.append(row)
     return rows
+
+
+def _apply_lab_registry(row: Dict[str, Any], p: Mapping[str, Any], today: Any, traded: bool,
+                        not_started: bool, status: Mapping[str, Any]) -> None:
+    """Fill a lab row from its registry entry: study, control, next read, status."""
+    from execution.lab_registry import DATES_MOVE_RULE, ROLE_CONTROL
+
+    study = p.get("study_id")
+    control = p.get("primary_control")
+    if p.get("role") == ROLE_CONTROL and control is None:
+        users = ", ".join(p.get("used_by") or []) if not study else study
+        row["control"]["reason"] = "this row is the control" + (f" (for {users})" if users else "")
+    else:
+        row["control"] = {"sleeve_id": control, "excess_pct": None,
+                          "reason": f"{study} reads d_t against {control}; {NO_PEEK}"}
+    reads = [(k, d) for k, d in (("fidelity read", p.get("fidelity_read")), ("edge read", p.get("edge_read")))
+             if d]
+    upcoming = [(k, d) for k, d in reads if datetime.fromisoformat(d).date() >= today]
+    if upcoming:
+        kind, d = upcoming[0]
+        row["eta_date"] = d
+        row["eta_reason"] = f"{study} {kind} (planned; {DATES_MOVE_RULE[0].lower()}{DATES_MOVE_RULE[1:]})"
+    elif reads:
+        row["eta_reason"] = f"{study}: every planned read date has passed"
+    else:
+        row["eta_reason"] = ("a shared control: it has no read of its own" if not study
+                             else f"{study} plans no paper read")
+    start = p.get("planned_start")
+    if p.get("needs_operator_ok"):
+        row["status"], row["status_reason"] = "not_started", f"{study}: {p['needs_operator_ok']}"
+    elif traded:
+        row["status"] = "control" if p.get("role") == ROLE_CONTROL and control is None else "collecting"
+    elif not_started or (start and datetime.fromisoformat(start).date() > today):
+        cond = p.get("paper_condition")
+        row["status"] = "not_started"
+        row["status_reason"] = (f"{study}: paper from {start} {cond}" if study and cond and cond.startswith(("if", "only"))
+                                else f"{study}: {cond}" if study and cond
+                                else f"paper from {start}" + (f" ({status.get('reason')})" if status.get("reason") else ""))
+    elif p.get("role") == ROLE_CONTROL and control is None:
+        row["status"], row["status_reason"] = "control", "a lab control arm"
 
 
 def _ledgers(po_err: Optional[str], lab: Optional[Mapping[str, Any]], lab_err: Optional[str],
@@ -841,7 +917,7 @@ def build_experiments(payloads: Mapping[str, Any], errors: Mapping[str, Optional
         ("forward_test", lambda: _forward_rows(po, po_err, ft, ft_err)),
         ("rule_arm", lambda: _rule_arm_rows(po, po_err, cards, rs_err, promos, now, planned_arms)),
         ("shadow_arm", lambda: _shadow_rows(cards, promos, now)),
-        ("lab", lambda: _lab_rows(lab, min_stats)),
+        ("lab", lambda: _lab_rows(lab, min_stats, payloads.get("lab_registry"), now)),
         ("other", lambda: _other_rows(po, po_err)),
     ]
     family_errors: Dict[str, str] = {}
@@ -855,7 +931,7 @@ def build_experiments(payloads: Mapping[str, Any], errors: Mapping[str, Optional
 
     sources = {name: _source(errors.get(name) is None and payloads.get(name) is not None, errors.get(name))
                for name in ("paper_outcomes", "readiness", "forward_tests", "rule_studies", "promotions", "lab",
-                            "module_sleeve_targets", "rule_arm_registry")}
+                            "module_sleeve_targets", "rule_arm_registry", "lab_registry")}
     # A payload that loaded but reports its own error is not ok either.
     if po is not None and po.get("error"):
         sources["paper_outcomes"] = _source(False, str(po["error"]))
@@ -911,6 +987,7 @@ def compute_experiments(*, db_url: Optional[str] = None, now: Optional[datetime]
             "lab": lambda: _load_lab(now),
             "module_sleeve_targets": _load_module_targets,
             "rule_arm_registry": _load_rule_arm_registry,
+            "lab_registry": _load_lab_registry,
         }
         payloads: Dict[str, Any] = {}
         errors: Dict[str, Optional[str]] = {}

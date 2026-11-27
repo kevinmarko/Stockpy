@@ -472,3 +472,15 @@ on one bar series, with a re-score tool) once that lands.
   commit $75,000; the rest is cushion.
   **3. The guard is unchanged:** (A) Holm with m fixed at 8 and (B) beat the
   L9 lottery's 90th percentile, both required.
+- 2026-11-27 (lab registry; mechanics only, no rule changes):
+  `execution/lab_registry.py` now mirrors this file and each study file
+  (L1 to L9): groups, arms and their sleeve ids, each study's control, the
+  paper condition and any operator-OK reason in the study's own words, the
+  planned start, fidelity and edge read dates, and the planned n. It copies
+  and decides nothing; where two files word a rule differently, each study
+  keeps its own text. The Experiments screen lists every possible paper arm
+  from it (the 15 in the cash table above; L9 has none) before the arm trades.
+  `tests/test_lab_registry.py` fails when the registry and these files drift
+  apart, including a new `l<N>_*.md` study with no registry entry. A
+  pre-registered value still changes only by a dated note here or in the
+  study file, then in the registry.
