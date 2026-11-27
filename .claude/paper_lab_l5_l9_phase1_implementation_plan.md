@@ -1,7 +1,10 @@
 # Paper lab phase 1, studies L5 to L9: implementation plan
 
-Status: PLAN ONLY, for review. No code is written until this is approved
-(CLAUDE.md, "Everything else" tier: `validation/` and `scripts/`).
+Status: APPROVED by the operator on 2026-11-27, with the proposed answer to
+each open question below (new modules per study family; L7 events in a cache
+file, never the `earnings_events` table; PRs 1 and 3 before PR 4, and PR 4 only
+after PR 2's coverage notes are recorded). Build order: PR 1, then 2 and 3, then 4.
+("Everything else" tier: `validation/` and `scripts/`.)
 
 Study files (registered 2026-11-25, PR #1464):
 `docs/experiments/l5_short_term_reversal.md`, `l6_low_volatility.md`,

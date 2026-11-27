@@ -1,7 +1,7 @@
 # Paper lab phase 1, studies L5 to L9: task tracker
 
 - [x] Implementation plan written (this PR, docs only)
-- [ ] Operator: review and approve the plan
+- [x] Operator: review and approve the plan (2026-11-27, proposed answers to all three open questions)
 - [ ] PR 1: shared equal_weight control, L5, L6 (+ tests, quick local-ci)
 - [ ] PR 2: L7 and L8 coverage-only passes (+ tests, quick local-ci)
 - [ ] Operator: run L7/L8 `--coverage-only`, record both tables (and L7's
