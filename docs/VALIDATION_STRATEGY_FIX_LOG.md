@@ -4098,7 +4098,39 @@ kurtosis 6.79; 45 of 45 CPCV paths valid; `universe_coverage_ok` true (none miss
 - **The last bar is partial.** The run started at 10:49 ET on 2026-11-27, a half-day session, so its
   final bar was mid-session. That is 1 of 5,007 sessions and cannot move these numbers materially,
   but it is not a completed close.
-- **Still stale:** the paper-rules replay (`paper_rules_family` and its variants) uses the same
-  `_signal_replay_panel`, and was not re-run in this pass.
+- **Still stale at the time:** the paper-rules replay uses the same `_signal_replay_panel` and was
+  not re-run in this pass. It was re-run the same day (next entry).
 
 The generated `reports/*.html` files are untracked and were not committed.
+
+## 2026-11-27 — `paper_rules_family` re-run after #1506: still `deployable=True`, V3R selected again
+
+The paper-rules replay registers the live `MultifactorSignal` through `_signal_replay_panel`, so
+#1506 (no-cap names scored on their other factors) made its stored numbers stale, as with
+`signal_replay_balanced_blend` above. The operator approved the re-run on 2026-11-27. No strategy
+code, gate or threshold changed; no `.env` key or flag was edited.
+
+**Run:** 2026-11-27 11:18-12:25 ET on the operator's machine at `origin/main` `be8d709df` (contains
+#1506). Real FMP bars and FRED macro, point-in-time HMM ensemble, the live validation store
+recording it (`validation_runs` id 704). Command: `python -m scripts.refresh_validations
+--strategies paper_rules_family --start 2005-01-01 --workers 1 --json`. Exit 0. Diagnostics
+(`reports/paper_rules_family_paper_rules_diagnostics.json`): `errors` empty,
+`calibration_test.passed` true.
+
+| Run | Sharpe | PBO | DSR | MaxDD | Selected | Coverage | `deployable` |
+|---|---|---|---|---|---|---|---|
+| 2026-11-26 (id 702, bars to 2026-11-25, 10 trials) | 0.881 | 0.378 | 0.9997 | 8.7% | V3R | 101/101 | True |
+| **2026-11-27 (id 704, 10 trials, 15 effective)** | **0.912** | **0.333** | **0.9998** | **8.6%** | **V3R** | **101/101** | **True** |
+
+Exact values: sharpe 0.9120882, pbo 0.3333333, dsr 0.9997616, max_drawdown 0.0864119; 45 of 45
+CPCV paths valid; horizon 2007-01-04..2026-11-27. Full-sample Sharpe per variant
+(`selection_and_dsr.per_variant`): V3R 0.908, V3RX 0.901, V2 0.834, V0X 0.783, V3X 0.770, V0 0.764,
+V3 0.756, V1 0.695. Sharpe variance across variants 0.0050.
+
+**Reading:**
+- **No verdict flipped.** The family improved slightly: Sharpe +0.031, PBO −0.045 (more margin under
+  0.5), MaxDD −0.1 points. The change was not split between #1506 and the extra session of bars.
+- **The selected variant is still V3R**, and the live paper config still matches no pre-registered
+  variant (the 2026-11-26 caveat stands).
+- **The last bar is partial:** the run read the 2026-11-27 half-day session mid-session (1 bar).
+- The generated `reports/*` files are untracked and were not committed.
