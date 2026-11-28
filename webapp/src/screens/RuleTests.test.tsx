@@ -132,6 +132,24 @@ describe("RuleTests", () => {
     expect(await screen.findByTestId("rule-study-verdicts-s2_atr_stop")).toBeInTheDocument();
   });
 
+  it("S4 (deferral) shows only its registered progress: entries, pending B, weeks; no divergence, agreement or results", async () => {
+    vi.spyOn(api, "getRuleStudies").mockResolvedValue(MOCK_RULE_STUDIES.lab_s4_active);
+    renderAt("/strategies/rule-tests?study=s4_extended_hours_entries");
+    const checklist = await screen.findByTestId("rule-tests-checklist-s4_extended_hours_entries");
+    expect(checklist).toHaveTextContent("Extended-hours entries");
+    expect(checklist).toHaveTextContent("6 of 80 planned");
+    expect(screen.getByTestId("rule-tests-pending-b-s4_extended_hours_entries")).toHaveTextContent("1");
+    expect(screen.getByTestId("rule-tests-agreement-s4_extended_hours_entries")).toHaveTextContent("measured at the read point");
+    expect(checklist).not.toHaveTextContent("Divergent pairs");
+    expect(checklist).not.toHaveTextContent("progress unreadable");
+    const armB = screen.getByTestId("rule-tests-arm-s4_extended_hours_entries-B");
+    expect(armB).toHaveTextContent("deferred to the first regular-session cycle");
+    expect(armB).toHaveTextContent("n/a (paired per entry)");
+    expect(screen.getByTestId("rule-tests-locked-s4_extended_hours_entries-B")).toHaveTextContent("at read point");
+    expect(screen.getByTestId("rule-tests-arms-s4_extended_hours_entries")).not.toHaveTextContent(/ADOPT|KEEP|UNDERPOWERED|undefined/);
+    expect(screen.getByTestId("rule-tests-pane-s4_extended_hours_entries")).toHaveTextContent("report-only");
+  });
+
   it("pre-registration tab lists the amendments, including one with no date", async () => {
     renderAt("/strategies/rule-tests?study=s3_entry_rules&tab=prereg");
     const am = await screen.findByTestId("rule-tests-amendments-s3_entry_rules");
@@ -620,7 +638,8 @@ describe("RuleTests queue", () => {
       "queue-row-s4_extended_hours_entries", "queue-row-s6_sizing", "queue-row-s5_exit_rules",
     ]);
     const s4 = within(q).getByTestId("queue-row-s4_extended_hours_entries");
-    expect(s4).toHaveTextContent("Its collection code is not built yet");
+    // S4 is built (D2 PR 2): only the slots hold it back.
+    expect(s4).not.toHaveTextContent("Its collection code is not built yet");
     expect(s4).toHaveTextContent("Waiting for a free slot");
     expect(s4).toHaveTextContent("Not activated");
     expect(within(q).getByTestId("queue-row-s6_sizing")).toHaveTextContent("Behind s4_extended_hours_entries in the queue");

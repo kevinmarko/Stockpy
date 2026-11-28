@@ -9734,8 +9734,8 @@ const RS_READ_POINT_PROGRESS: RuleStudy["progress"] = {
 const RS_FROZEN_PATH = "~/.stockpy_local/output/rule_studies/s2_atr_stop_read.json";
 
 // ── The rule-study queue (pilots/rule_studies.py::queue_block; D1 PR 3) ──
-// Default = the live shape after PR 2: S2 and S3 hold both slots; S4 heads the queue with no
-// collection code yet, so S6 and S5 wait behind it (strict registered order).
+// Default = the live shape after D2 PR 2: S2 and S3 hold both slots; S4 heads the queue, built
+// and waiting only for a slot; S6 and S5 (no collection code yet) wait behind it (strict order).
 function rsQueueRow(over: Partial<RuleStudyQueueRow> & Pick<RuleStudyQueueRow, "study_id" | "position">): RuleStudyQueueRow {
   return {
     title: over.study_id,
@@ -9759,7 +9759,7 @@ const RS_Q_S5 = { study_id: "s5_exit_rules", position: 3, waits_for: ["s2_atr_st
   title: "S5: trailing stop and time stop against the 2.5x ATR stop", doc_path: "docs/experiments/s5_exit_rules.md" };
 
 const RS_QUEUE_DEFAULT: RuleStudyQueueRow[] = [
-  rsQueueRow({ ...RS_Q_S4, reason: "collection_not_built; waiting_for_slot", reasons: ["collection_not_built", "waiting_for_slot"] }),
+  rsQueueRow({ ...RS_Q_S4, reason: "waiting_for_slot", reasons: ["waiting_for_slot"] }),
   rsQueueRow({ ...RS_Q_S6, reason: "queued_behind:s4_extended_hours_entries; collection_not_built",
     reasons: ["queued_behind:s4_extended_hours_entries", "collection_not_built"] }),
   rsQueueRow({ ...RS_Q_S5, reason: "queued_behind:s4_extended_hours_entries; collection_not_built",
@@ -9915,6 +9915,60 @@ export function s3Study(over: Partial<RuleStudy>): RuleStudy {
   };
 }
 
+/** S4 (deferral study, D2): active after S3's read froze. Its progress carries only the
+ *  registered fields (entries, legs per arm, weeks, the read point, pending B rows): the
+ *  agreement, divergence and lost-share keys are null by design, never 0. */
+export function s4Study(over: Partial<RuleStudy>): RuleStudy {
+  return {
+    study_id: "s4_extended_hours_entries",
+    title: "S4: defer extended-hours BUYs to the next regular open",
+    doc_path: "docs/experiments/s4_extended_hours_entries.md",
+    status: "active",
+    kind: "deferral",
+    preregistered: {
+      start_date: "2027-05-08",
+      rebased_at: null,
+      starts_at: "2027-05-08T04:00:00+00:00",
+      arms: { A: 2.5, B: 2.5 },
+      control_arm: "A",
+      control_setting: "PAPER_PIPELINE_ATR_STOP_MULTIPLE",
+      planned_entries: 80,
+      min_usable_pairs: 40,
+      min_effect: 0.005,
+      hard_stop_weeks: 40,
+      min_shadow_agreement: 0.9,
+      min_comparable_closes: 10,
+      one_sided_alpha: 0.05,
+      bootstrap_draws: 10000,
+      bootstrap_seed: 20261127,
+    },
+    live_control_value: 2.5,
+    entry_rules_check: null,
+    paused: false,
+    pause_reason: null,
+    read_state: "collecting",
+    read_state_detail: null,
+    progress: {
+      entries: 6,
+      legs_per_arm: {
+        A: { open: 3, closed: 3, row_lost: 0, total: 6 },
+        B: { open: 3, closed: 1, row_lost: 0, total: 4 },
+      },
+      divergent_pairs_in_cohort: null,
+      weeks_elapsed: 2.1,
+      row_lost_share: null,
+      shadow_agreement: null,
+      read_point: false,
+      read_point_reason: null,
+      pending_b: 1,
+      hard_stop: false,
+    },
+    sample_eta: null,
+    frozen_read: null,
+    ...over,
+  };
+}
+
 const RS_DETAIL_WITHHELD =
   "Before the frozen read, an entry shows only how many of its legs are open, closed or lost, never which arm closed (pre-registration: no peeking).";
 
@@ -10014,6 +10068,21 @@ export const MOCK_RULE_STUDIES = {
   collecting: ruleStudiesPayload([s2Study({})]),
   /** The Rule Tests screen's default: S2 (exit) beside S3 (entry). */
   lab: ruleStudiesPayload([s2Study({}), s3Study({})]),
+  /** After S3's read froze: S4 (deferral) active beside S2; S3's card stays (frozen). */
+  lab_s4_active: {
+    ...ruleStudiesPayload([s2Study({}), s4Study({})]),
+    queue: [
+      rsQueueRow({ ...RS_Q_S4, state: "active", activated_at: "2027-05-07T22:15:00+00:00", start_date: "2027-05-08",
+        controls_in_force: { ENTRY_DECISION_LOG_ENABLED: true, PAPER_PIPELINE_ATR_STOP_MULTIPLE: 2.5 } }),
+      rsQueueRow({ ...RS_Q_S6, reason: "collection_not_built", reasons: ["collection_not_built"] }),
+      rsQueueRow({ ...RS_Q_S5, reason: "queued_behind:s6_sizing; collection_not_built",
+        reasons: ["queued_behind:s6_sizing", "collection_not_built"] }),
+    ],
+    slots: { max: 2, held: 2, over_cap: false, holders: [
+      { study_id: "s2_atr_stop", why: "collecting (no_frozen_read)" },
+      { study_id: "s4_extended_hours_entries", why: "collecting (no_frozen_read)" },
+    ] },
+  },
   /** S3 paused: the live sector cap is 2 while arm A (the no-caps control) has it off. */
   lab_sector_cap_differs: ruleStudiesPayload([
     s2Study({}),

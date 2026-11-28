@@ -4,12 +4,14 @@ The pure report code behind ``scripts/rule_study_report.py``, kept here so the
 Pilots API (``pilots/rule_studies.py``) can import it: this module never calls
 ``scripts._bootstrap.bootstrap()`` (no venv re-exec, no ``.env`` load). The
 script stays the CLI (``bootstrap()``, ``main()``, ``format_report``) and
-re-exports every name defined here. The full method for both kinds (S2 exit
-studies: read point, cohort, paired d, sign-flip bound, tail, verdicts, shadow
-agreement; S3 entry studies: observed sessions, market-adjusted daily D, exact
-sign-flip p with Holm, divergent weeks, drawdown and row_lost rules, entry
-agreement) is documented in that script's module docstring and in
-``docs/experiments/``.
+re-exports every name defined here. The full method for the three kinds (S2
+exit studies: read point, cohort, paired d, sign-flip bound, tail, verdicts,
+shadow agreement; S3 entry studies: observed sessions, market-adjusted daily
+D, exact sign-flip p with Holm, divergent weeks, drawdown and row_lost rules,
+entry agreement; S4 deferral studies: the deferral rows, marks by the S3
+rule, paired d = B - A, the seeded sign-flip p and its mirror, report-only
+ADOPT) is documented in that script's module docstring, the "Deferral
+studies" comment below and ``docs/experiments/``.
 
 Read-only except :func:`freeze_or_load_read`, which writes the study's one
 frozen read, and :func:`freeze_or_load_sleeve_read`, which writes the entry
@@ -39,7 +41,7 @@ import pandas as pd
 
 from execution.rule_arm_voids import VOIDED_CLOSE_REASONS, is_rebase_voided, is_voided_entry
 from execution.rule_shadow import STOP_ATR_CLOSE_REASON, leg_returns
-from execution.rule_studies import KIND_ENTRY, RuleStudy
+from execution.rule_studies import KIND_DEFERRAL, KIND_ENTRY, RuleStudy
 
 logger = logging.getLogger(__name__)
 
@@ -2476,6 +2478,466 @@ def freeze_or_load_sleeve_read(study: RuleStudy, block: Dict[str, Any],
         return out
 
 
+# ---------------------------------------------------------------------------
+# Deferral studies (kind="deferral", S4)
+# ---------------------------------------------------------------------------
+#
+# docs/experiments/s4_extended_hours_entries.md (the 2026-11-28 D2 note) and
+# .claude/study_automation_d2_s4_implementation_plan.md section 3. One entry =
+# one ``rule_shadow_deferrals`` row (written with arm A's leg in one
+# transaction): A mirrors the real pre/post fill, B is the same entry deferred
+# to the first usable regular cycle (``opened``), or no leg with a 0 return
+# (``deferred_cancelled``, ``a_exited_first``: the pair is kept), or a dropped
+# pair (``a_lost``, ``b_unpriced``, ``b_missed_session``: counted).
+#
+# Progress before the read point shows exactly the registered fields: the
+# extended entries counted, legs per arm by status, weeks elapsed, the read
+# point and the pending-B count (no d, mean, p, verdict, agreement rate or
+# cancelled / exited-first count). Read point: the first ``planned_entries``
+# entries all resolved, or the hard stop (then every pending one is dropped,
+# counted). At the read point a leg still open, or one that closed on the read
+# day, is marked at the stored close of the last completed session before the
+# read day (the S3 rule), with the exit cost via ``leg_returns``; that close
+# must be later than the leg's entry instant, else (and while a close may
+# still be stored) the read pends. d = net B - net A per usable pair,
+# clustered by the ET ISO week of A's entry: the seeded wild-cluster sign-flip
+# p of :func:`sign_flip_lower_bound` for ADOPT, its mirror (on -d) for the
+# ``extended_better`` label inside KEEP only, and the 5th-percentile tail.
+
+DEFERRAL_STATUS_PENDING = "pending"
+DEFERRAL_STATUS_OPENED = "opened"
+#: B has no leg and a 0 return; the pair is kept (registration, "Re-check at the open").
+DEFERRAL_B_ZERO_STATUSES = ("deferred_cancelled", "a_exited_first")
+#: The pair is dropped, counted by status.
+DEFERRAL_DROPPED_STATUSES = ("a_lost", "b_unpriced", "b_missed_session")
+DEFERRAL_KNOWN_STATUSES = frozenset(
+    (DEFERRAL_STATUS_PENDING, DEFERRAL_STATUS_OPENED) + DEFERRAL_B_ZERO_STATUSES + DEFERRAL_DROPPED_STATUSES)
+#: The report keys a deferral study's progress block holds before the read
+#: point (reading 14), besides the registry facts.
+DEFERRAL_PROGRESS_KEYS = ("entries", "legs_per_arm", "weeks_elapsed", "read_point", "pending_b")
+#: The registry facts a frozen deferral read is only valid for (beyond
+#: start_date, arms and rebased_at): the deferral-only identity keys.
+DEFERRAL_IDENTITY_KEYS = ("kind", "min_usable_pairs", "min_effect")
+#: A B entry price within this relative distance of the prior stored close
+#: counts as "opened at the prior close" (PR 1 walkthrough: the vendor bar was
+#: not yet published; disclosed, never corrected).
+_PRIOR_CLOSE_REL_TOL = 1e-9
+_DEFERRAL_DROP_KEYS = DEFERRAL_DROPPED_STATUSES + (
+    "pending_at_hard_stop", "missing_leg", "row_lost", "mark_gap", "unpriced", "unknown_status")
+
+
+def _is_deferral(study: Any) -> bool:
+    return getattr(study, "kind", None) == KIND_DEFERRAL
+
+
+def deferral_entries(deferrals: Optional[pd.DataFrame], study: RuleStudy) -> List[Dict[str, Any]]:
+    """One record per deferral row of the study (one per extended entry), in
+    entry order (A's ``source_entry_ts``, then symbol); a row whose entry time
+    cannot be parsed is left out."""
+    if deferrals is None or len(deferrals) == 0:
+        return []
+    df = deferrals
+    if "study_id" in df.columns:
+        df = df[df["study_id"].astype(str) == str(study.study_id)]
+    out: Dict[Tuple[str, pd.Timestamp], Dict[str, Any]] = {}
+    for r in df.to_dict("records"):
+        ts = _ts(r.get("source_entry_ts"))
+        if ts is None:
+            continue
+        key = (str(r.get("symbol") or "").upper(), ts)
+        out.setdefault(key, dict(r, symbol=key[0], source_entry_ts=ts, status=str(r.get("status") or "")))
+    return sorted(out.values(), key=lambda r: (r["source_entry_ts"], r["symbol"]))
+
+
+def _session_close_utc(d: date) -> datetime:
+    """The regular close of ET session ``d`` (aware UTC): 13:00 ET on a known
+    half day, 16:00 otherwise. With the calendar unavailable it is 13:00, the
+    earlier (stricter) close: a mark then waits rather than predate an entry."""
+    try:
+        from shared.market_hours import nyse_early_close
+
+        early = nyse_early_close(d)
+    except Exception:  # noqa: BLE001 -- unknown: the stricter close
+        early = None
+    hour = 16 if early is False else 13
+    return datetime(d.year, d.month, d.day, hour, 0, tzinfo=_ET).astimezone(timezone.utc)
+
+
+def _leg_entry_instant(leg: Mapping[str, Any]) -> Optional[pd.Timestamp]:
+    """The later of the leg's source entry time and its open time (A: its real
+    fill; B: the regular cycle that opened it)."""
+    ts = [t for t in (_ts(leg.get("source_entry_ts")), _ts(leg.get("opened_at"))) if t is not None]
+    return max(ts) if ts else None
+
+
+def _deferral_mark(leg: Mapping[str, Any], sym: StoredCloses, last_day: date, close_at: datetime,
+                   today: date) -> Tuple[str, Optional[float], bool]:
+    """``(state, net, marked)`` of one leg at the read: ``ok`` with its net
+    return, ``pending`` (the mark close is not later than the entry, or may
+    still be stored), ``gap`` (the close is missing for good) or ``unpriced``.
+    A leg closed before the read day keeps its stored ``net_ret``; an open leg,
+    or one closed on the read day (or later), is marked at ``last_day``'s
+    stored close with the exit cost (the S3 rule)."""
+    status = leg.get("status")
+    if status == "closed":
+        x = _et_date(leg.get("exit_ts"))
+        if x is None:
+            return "unpriced", None, False
+        if x < today:
+            net = _finite(leg.get("net_ret"))
+            return ("ok", net, False) if net is not None else ("unpriced", None, False)
+    elif status != "open":
+        return "unpriced", None, False
+    entry = _leg_entry_instant(leg)
+    if entry is None:
+        return "unpriced", None, True
+    if entry >= pd.Timestamp(close_at):
+        # A post entry (or a B opened today) needs a LATER session's close.
+        return "pending", None, True
+    mark = sym.get(last_day)
+    if mark is None:
+        return sym.missing_kind(last_day), None, True
+    _gross, net = leg_returns(leg.get("source_entry_price"), mark, qty=leg.get("qty"),
+                              market_cap=leg.get("market_cap"))
+    net_f = _finite(net)
+    return ("ok", net_f, True) if net_f is not None else ("unpriced", None, True)
+
+
+def _mean(values: List[float]) -> Optional[float]:
+    return float(np.mean(np.asarray(values, dtype=float))) if values else None
+
+
+def _split(pairs: List[Mapping[str, Any]]) -> Dict[str, Any]:
+    d = [p["d"] for p in pairs]
+    return {"pairs": len(d), "mean_d": _mean(d)}
+
+
+def _deferral_exploratory(pairs: List[Dict[str, Any]], study: RuleStudy, entries: List[Mapping[str, Any]],
+                          decisions: Optional[pd.DataFrame], today: date,
+                          stored: Mapping[str, StoredCloses]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """``(exploratory, disclosures)`` at the read. Exploratory never changes
+    the verdict: d by decision session and by A's recorded spread (median
+    split), the cancelled share and exited-first count, B's open lag, pairs
+    whose legs opened under different multiples, and the coverage line.
+    Disclosures: cancels where ``Action_Signal_Pre_Macro`` was still BUY
+    (operator answer 2) and B legs opened at the prior stored close (the
+    vendor's bar not yet published at the eligible cycle; PR 1 walkthrough)."""
+    from execution.rule_shadow import DEFERRAL_BUY_SIGNALS
+
+    by_session = {s: _split([p for p in pairs if p["session"] == s]) for s in ("pre", "post")}
+    other = [p for p in pairs if p["session"] not in ("pre", "post")]
+    if other:
+        by_session["other"] = _split(other)
+    known = [p for p in pairs if p["spread_bps"] is not None]
+    median = float(np.median([p["spread_bps"] for p in known])) if known else None
+    by_spread = {
+        "median_bps": median,
+        "below_median": _split([p for p in known if p["spread_bps"] < median]) if known else _split([]),
+        "at_or_above_median": _split([p for p in known if p["spread_bps"] >= median]) if known else _split([]),
+        "unknown_spread": len(pairs) - len(known),
+    }
+    cancelled = [p for p in pairs if p["status"] == "deferred_cancelled"]
+    lags = [p["b_lag_hours"] for p in pairs if p["b_lag_hours"] is not None]
+    mult_changed = sum(1 for p in pairs if len(p["multiples"]) == 2 and None not in p["multiples"]
+                       and abs(p["multiples"][0] - p["multiples"][1]) > 1e-9)
+    registered = float(study.control_value)
+    off_registered = sum(1 for p in pairs for m in p["multiples"] if m is not None
+                         and abs(m - registered) > 1e-9)
+    coverage: Dict[str, Any] = {"study_entries": len(entries), "extended_taken_decisions": None,
+                                "reason": None}
+    if decisions is None:
+        coverage["reason"] = "live entry decisions unreadable"
+    else:
+        df = decisions
+        try:
+            if "strategy_id" in df.columns:
+                df = df[df["strategy_id"] == "main_pipeline"]
+            df = df[(df["outcome"] == "taken") & df["session"].isin(["pre", "post"])]
+            td = pd.to_datetime(df["trading_date"], errors="coerce").dt.date
+            df = df[td.notna() & (td >= study.start_date) & (td <= today)]
+            coverage["extended_taken_decisions"] = int(len(df))
+        except Exception as exc:  # noqa: BLE001 -- exploratory: unavailable, never 0
+            coverage["reason"] = f"coverage unavailable: {type(exc).__name__}"
+    exploratory = {
+        "d_by_session": by_session,
+        "d_by_spread": by_spread,
+        "cancelled": len(cancelled),
+        "cancelled_share": (len(cancelled) / len(pairs)) if pairs else None,
+        "exited_first": sum(1 for p in pairs if p["status"] == "a_exited_first"),
+        "b_open_lag_hours": {"n": len(lags), "mean": _mean(lags),
+                             "median": float(np.median(lags)) if lags else None},
+        "pairs_opened_under_different_multiples": mult_changed,
+        "legs_opened_off_registered_multiple": off_registered,
+        "multiple_note": ("from the multiple each leg recorded at open (A vs B, and vs the registered "
+                          f"{registered:g}); a change while both legs were open is not recorded per cycle"),
+        "coverage": coverage,
+    }
+    prior_close = unchecked = 0
+    for p in pairs:
+        b = p.get("b_leg")
+        if b is None:
+            continue
+        day = _et_date(b.get("opened_at"))
+        px = _finite(b.get("source_entry_price"))
+        sym = stored.get(p["symbol"])
+        i = bisect.bisect_left(sym.dates, day) if (sym is not None and day is not None) else 0
+        if px is None or sym is None or day is None or i == 0:
+            unchecked += 1
+            continue
+        prev = sym.closes[sym.dates[i - 1]]
+        if abs(px - prev) <= _PRIOR_CLOSE_REL_TOL * max(abs(prev), 1.0):
+            prior_close += 1
+    disclosures = {
+        "cancelled_with_pre_macro_buy": sum(
+            1 for p in cancelled if str(p.get("b_pre_macro_signal") or "").strip().upper() in DEFERRAL_BUY_SIGNALS),
+        "b_opened_at_prior_close": prior_close,
+        "b_prior_close_unchecked": unchecked,
+        "b_prior_close_note": ("B legs whose entry price equals the stored close of the session before B's "
+                               "open: the day's vendor bar was likely not yet published at the eligible "
+                               "cycle, so B opened at the prior close. Disclosed, not corrected."),
+    }
+    return exploratory, disclosures
+
+
+def _build_deferral_report(
+    study: RuleStudy,
+    legs: pd.DataFrame,
+    deferrals: Optional[pd.DataFrame],
+    real_closes: Optional[List[Mapping[str, Any]]],
+    today: date,
+    decisions: Optional[pd.DataFrame] = None,
+    *,
+    deferrals_error: Optional[str] = None,
+    leg_closes: Optional[Mapping[str, Any]] = None,
+    compute_results: bool = True,
+    weeks_elapsed_fn: Callable[[RuleStudy, date], float] = weeks_elapsed,
+    lower_bound_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """The deferral-study (S4) report; see the comment above."""
+    lower_bound_fn = lower_bound_fn or sign_flip_lower_bound
+    legs = legs if legs is not None else pd.DataFrame()
+    weeks = weeks_elapsed_fn(study, today)
+    hard_stop = weeks >= study.hard_stop_weeks
+    planned = int(study.planned_entries)
+    rep: Dict[str, Any] = {
+        "kind": KIND_DEFERRAL,
+        "study_id": study.study_id,
+        "title": study.title,
+        "doc_path": study.doc_path,
+        "start_date": study.start_date.isoformat(),
+        **freeze_identity(study),
+        "today_et": today.isoformat(),
+        "arms": dict(study.arms),
+        "control_arm": study.control_arm,
+        "planned_entries": planned,
+        "min_usable_pairs": study.min_usable_pairs,
+        "hard_stop_weeks": study.hard_stop_weeks,
+        "hard_stop": bool(hard_stop),
+        "report_only": True,
+        "entries": None,
+        "legs_per_arm": _leg_counts(legs, study),
+        "weeks_elapsed": round(weeks, 2),
+        "pending_b": None,
+        "deferrals_unavailable": None,
+        "read_point": False,
+        "read_point_reason": None,
+        "results": None,
+        "recommended_arm": None,
+    }
+    if deferrals is None:
+        # Which entries exist and which B rows resolved is unknown: no read.
+        rep["deferrals_unavailable"] = deferrals_error or "deferral rows unavailable"
+        return rep
+    entries = deferral_entries(deferrals, study)
+    cohort = entries[:planned]
+    resolved = len(entries) >= planned and all(e["status"] != DEFERRAL_STATUS_PENDING for e in cohort)
+    read_point = resolved or hard_stop
+    rep.update(
+        entries=len(entries),
+        pending_b=sum(1 for e in entries if e["status"] == DEFERRAL_STATUS_PENDING),
+        read_point=bool(read_point),
+        read_point_reason=("planned entries reached and every cohort deferral resolved" if resolved
+                           else "hard stop reached" if hard_stop else None),
+    )
+    if not read_point:
+        return rep  # progress only: no d, no mean, no p, no verdict, no agreement rate
+    rep["cohort_entries"] = len(cohort)
+    rep["shadow_agreement"] = shadow_agreement(entry_table(legs, study), study, real_closes, today)
+    if not compute_results:
+        rep["results_computed"] = False  # the API path: the read point only, nothing measured
+        return rep
+    if leg_closes is None:
+        rep["marks_unavailable"] = "leg symbols' stored closes unavailable: open legs cannot be marked"
+        return rep
+    cal = session_days(today - timedelta(days=21), today)
+    if not cal:
+        rep["marks_unavailable"] = "no completed session before the read day"
+        return rep
+    last_day = cal[-1]
+    close_at = _session_close_utc(last_day)
+    rep["mark_session"] = last_day.isoformat()
+
+    by_key: Dict[Tuple[str, str, pd.Timestamp], Mapping[str, Any]] = {}
+    if not legs.empty:
+        for leg in legs[legs["study_id"] == study.study_id].to_dict("records"):
+            ts = _ts(leg.get("source_entry_ts"))
+            if ts is not None:
+                by_key[(str(leg.get("arm")), str(leg.get("symbol")).upper(), ts)] = leg
+    stored: Dict[str, StoredCloses] = {}
+
+    def _closes(sym_name: str) -> StoredCloses:
+        if sym_name not in stored:
+            got = leg_closes.get(sym_name)
+            stored[sym_name] = got if isinstance(got, StoredCloses) else StoredCloses(got, today)
+        return stored[sym_name]
+
+    ctl, treat = study.control_arm, study.treatment_arms[0]
+    dropped = {k: 0 for k in _DEFERRAL_DROP_KEYS}
+    pairs: List[Dict[str, Any]] = []
+    pending_legs = 0
+    marked = 0
+    for e in cohort:
+        st = e["status"]
+        if st == DEFERRAL_STATUS_PENDING:
+            dropped["pending_at_hard_stop"] += 1
+            continue
+        if st in DEFERRAL_DROPPED_STATUSES:
+            dropped[st] += 1
+            continue
+        if st not in DEFERRAL_KNOWN_STATUSES:
+            dropped["unknown_status"] += 1
+            continue
+        key = (e["symbol"], e["source_entry_ts"])
+        a = by_key.get((ctl,) + key)
+        b = by_key.get((treat,) + key) if st == DEFERRAL_STATUS_OPENED else None
+        if a is None or (st == DEFERRAL_STATUS_OPENED and b is None):
+            dropped["missing_leg"] += 1
+            continue
+        if "row_lost" in (a.get("status"), (b or {}).get("status")):
+            dropped["row_lost"] += 1
+            continue
+        sym = _closes(e["symbol"])
+        marks = [_deferral_mark(leg, sym, last_day, close_at, today) for leg in (a, b) if leg is not None]
+        states = {m[0] for m in marks}
+        if "pending" in states:
+            pending_legs += sum(1 for m in marks if m[0] == "pending")
+            continue
+        if "gap" in states:
+            dropped["mark_gap"] += 1
+            continue
+        if "unpriced" in states:
+            dropped["unpriced"] += 1
+            continue
+        net_a = float(marks[0][1])
+        net_b = float(marks[1][1]) if b is not None else 0.0
+        marked += int(any(m[2] for m in marks))
+        iso = e["source_entry_ts"].tz_convert(_ET).isocalendar()
+        lag = None
+        if b is not None:
+            t_b = _ts(b.get("opened_at"))
+            if t_b is not None:
+                lag = (t_b - e["source_entry_ts"]).total_seconds() / 3600.0
+        pairs.append({
+            "symbol": e["symbol"], "status": st, "d": net_b - net_a, "net_a": net_a, "net_b": net_b,
+            "week": f"{iso[0]}-W{iso[1]:02d}", "session": str(e.get("decision_session") or ""),
+            "spread_bps": _finite(e.get("ext_spread_bps")), "b_lag_hours": lag,
+            "b_pre_macro_signal": e.get("b_pre_macro_signal"), "b_leg": b,
+            "multiples": ((_finite(a.get("atr_multiple")), _finite(b.get("atr_multiple"))) if b is not None
+                          else (_finite(a.get("atr_multiple")),)),
+        })
+    if pending_legs:
+        # Never frozen, and nothing measured is shown until every mark exists.
+        rep["marks_pending"] = (f"{pending_legs} legs need a close later than their entry that is not "
+                                f"stored yet (mark session {last_day.isoformat()})")
+        return rep
+
+    d = [p["d"] for p in pairs]
+    wk = [p["week"] for p in pairs]
+    net_a = [p["net_a"] for p in pairs]
+    net_b = [p["net_b"] for p in pairs]
+    kw = dict(alpha=study.one_sided_alpha, draws=study.bootstrap_draws, seed=study.bootstrap_seed)
+    inf = lower_bound_fn(d, wk, **kw)
+    mirror = lower_bound_fn([-x for x in d], wk, **kw)
+    p_up, p_low = inf.get("p_value"), mirror.get("p_value")
+    p5_b, p5_a = _pct(net_b, TAIL_PCT), _pct(net_a, TAIL_PCT)
+    tail_ok = None if (p5_b is None or p5_a is None) else bool(p5_b >= p5_a - _DEGENERATE_STD)
+    exploratory, disclosures = _deferral_exploratory(pairs, study, entries, decisions, today, stored)
+    agreement = rep["shadow_agreement"]
+    rate = agreement.get("rate")
+    n_min = int(study.min_usable_pairs or 0)
+    eff = float(study.min_effect)
+    alpha = float(study.one_sided_alpha)
+    mean_d = inf.get("mean")
+    res: Dict[str, Any] = {
+        "multiple": float(study.arms[treat]),
+        "pairs": len(d),
+        "min_usable_pairs": n_min,
+        "dropped": dropped,
+        "marked_to_market": marked,
+        "mean_d": mean_d,
+        "min_effect": eff,
+        "p_value": p_up,
+        "p_value_lower": p_low,
+        "lower_bound": inf.get("lower_bound"),
+        "lower_bound_level": 1.0 - alpha,
+        "clusters": inf.get("clusters"),
+        "inference_note": inf.get("reason"),
+        "p5_arm": p5_b,
+        "p5_control": p5_a,
+        "tail_no_worse": tail_ok,
+        "verdict_sub_reason": None,
+        "exploratory": exploratory,
+        "disclosures": disclosures,
+    }
+    if rate is not None and rate < study.min_shadow_agreement:
+        res["verdict"] = VERDICT_SHADOW_INVALID
+        res["verdict_reason"] = f"A-shadow agreement {rate:.1%} < {study.min_shadow_agreement:.0%}"
+    elif len(d) < n_min:
+        # Operator answer 3: freezes even with the agreement unavailable.
+        res["verdict"] = VERDICT_UNDERPOWERED
+        res["verdict_reason"] = (f"{len(d)} usable pairs < {n_min} needed: not measured"
+                                 + ("" if rate is not None
+                                    else f" (shadow agreement unavailable: {agreement.get('reason')})"))
+    elif rate is None:
+        res["verdict"] = None
+        res["verdict_reason"] = f"shadow agreement unavailable: {agreement.get('reason')}"
+    elif (mean_d is not None and mean_d >= eff - _DEGENERATE_STD and p_up is not None and p_up < alpha
+          and tail_ok):
+        res["verdict"] = VERDICT_ADOPT
+        res["verdict_reason"] = (f"mean d >= {eff:g}, one-sided p < {alpha:g} and B's 5th-percentile trade "
+                                 "no worse than A's: defer extended BUYs to the open (report-only)")
+    else:
+        res["verdict"] = VERDICT_KEEP
+        if mean_d is not None and mean_d <= -eff + _DEGENERATE_STD and p_low is not None and p_low < alpha:
+            res["verdict_sub_reason"] = "extended_better"
+            res["verdict_reason"] = (f"mean d <= -{eff:g} with the mirrored p < {alpha:g}: extended entries "
+                                     "are the better rule; keep them")
+        elif p_up is None:
+            res["verdict_reason"] = (f"inference unavailable ({inf.get('reason')}); cannot adopt, keep the "
+                                     "extended entries")
+        else:
+            res["verdict_reason"] = "decision rule not met; keep the extended entries"
+    rep["results"] = {treat: res}
+    if res["verdict"] == VERDICT_ADOPT:
+        rep["recommended_arm"] = treat
+    rep["adoption_note"] = ("report-only: no paper setting turns extended BUYs off, so an ADOPT is a "
+                            "recommendation the operator applies (the S3 arm H rule); auto-adoption writes nothing")
+    return rep
+
+
+def _load_deferrals(store: Any, study: RuleStudy) -> Tuple[Optional[pd.DataFrame], Optional[str]]:
+    """``(deferral rows, None)`` or ``(None, reason)``: a strict read of the
+    study's ``rule_shadow_deferrals`` rows (a store without the method or the
+    read failing is unavailable, never "no entries")."""
+    fn = getattr(store, "read_deferrals", None) if store is not None else None
+    if not callable(fn):
+        return None, "RuleShadowStore.read_deferrals is not available"
+    try:
+        return fn(study.study_id, strict=True), None
+    except Exception as exc:  # noqa: BLE001 -- reported; never frozen as an empty read
+        return None, f"deferral rows unreadable: {type(exc).__name__}: {exc}"
+
+
 def _build_entry_report(
     study: RuleStudy,
     legs: pd.DataFrame,
@@ -2512,6 +2974,8 @@ def build_report(
     compute_results: bool = True,
     weeks_elapsed_fn: Optional[Callable[[RuleStudy, date], float]] = None,
     lower_bound_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    deferrals: Optional[pd.DataFrame] = None,
+    deferrals_error: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Progress, and at the read point the verdicts. Only entry studies read
     ``decisions`` (the ``entry_decisions`` frame; None = unreadable),
@@ -2528,10 +2992,21 @@ def build_report(
     :func:`sign_flip_lower_bound`; the CLI passes the names from its own
     namespace so a test that patches the script still takes effect.
 
+    Deferral studies (S4) read ``deferrals`` (the study's
+    ``rule_shadow_deferrals`` rows; None = unreadable, ``deferrals_error``
+    says why: no read), ``real_closes`` (the agreement), ``leg_closes`` (the
+    marks; None = unavailable, the read pends) and ``decisions`` (a coverage
+    count only): :func:`_build_deferral_report`.
+
     The paper-sleeve read is not part of this report: see
     :func:`build_sleeve_read` (the CLI builds it after the shadow read)."""
     weeks_elapsed_fn = weeks_elapsed_fn or weeks_elapsed
     lower_bound_fn = lower_bound_fn or sign_flip_lower_bound
+    if study.kind == KIND_DEFERRAL:
+        return _build_deferral_report(study, legs, deferrals, real_closes, today, decisions,
+                                      deferrals_error=deferrals_error, leg_closes=leg_closes,
+                                      compute_results=compute_results, weeks_elapsed_fn=weeks_elapsed_fn,
+                                      lower_bound_fn=lower_bound_fn)
     if study.kind == KIND_ENTRY:
         return _build_entry_report(study, legs, decisions, today, observed_sessions,
                                    observed_error, benchmark, leg_closes=leg_closes,
@@ -2995,6 +3470,8 @@ def read_pending_reason(rep: Mapping[str, Any]) -> Optional[str]:
     too few live entries exist is a finding (every arm NOT_MEASURED), and that
     read may freeze."""
     ag = rep.get("shadow_agreement") or {}
+    if rep.get("kind") == KIND_DEFERRAL:
+        return _deferral_pending_reason(rep, ag)
     if rep.get("kind") == KIND_ENTRY:
         if rep.get("sessions_unavailable"):
             return f"observed sessions unavailable: {rep['sessions_unavailable']}"
@@ -3013,22 +3490,55 @@ def read_pending_reason(rep: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
+def _deferral_pending_reason(rep: Mapping[str, Any], ag: Mapping[str, Any]) -> Optional[str]:
+    """:func:`read_pending_reason` for a deferral study (S4): its deferral
+    rows or the marks are unavailable, a mark close is not stored yet, no
+    results were computed, or the verdict is unavailable (the agreement is
+    unavailable with at least ``min_usable_pairs`` usable pairs; with fewer
+    the verdict is UNDERPOWERED and the read freezes, operator answer 3). On
+    the API path (results not computed) only the agreement is known."""
+    for key, label in (("deferrals_unavailable", "deferral rows unavailable"),
+                       ("marks_unavailable", "marks unavailable"),
+                       ("marks_pending", "marks pending")):
+        if rep.get(key):
+            return f"{label}: {rep[key]}"
+    if rep.get("results") is None:
+        if rep.get("results_computed", True):
+            return "no results computed"
+        if ag.get("rate") is None:
+            return (f"shadow agreement unavailable: {ag.get('reason')} (fewer than "
+                    f"{rep.get('min_usable_pairs')} usable pairs would still freeze as UNDERPOWERED)")
+        return None
+    for arm, r in sorted((rep.get("results") or {}).items()):
+        if r.get("verdict") is None:
+            return f"arm {arm} verdict unavailable: {r.get('verdict_reason')}"
+    return None
+
+
 def freeze_identity(study: RuleStudy) -> Dict[str, Any]:
     """The registry facts a frozen read is only valid for, embedded in every
     report: ``rebased_at`` (ISO-8601 UTC string, or None for a study with no
     re-base) and ``entry_profiles`` (``{arm_id: EntryArmProfile as a plain
     dict}``; ``{}`` for a study without them). :func:`freeze_or_load_read`
     treats a stored file whose ``start_date``, ``arms``, ``rebased_at`` or
-    ``entry_profiles`` differ from these as stale."""
+    ``entry_profiles`` differ from these as stale. A deferral study (S4) also
+    embeds ``kind``, ``min_usable_pairs`` and ``min_effect``
+    (:data:`DEFERRAL_IDENTITY_KEYS`); a stored deferral read is stale when
+    any of them differs or is missing."""
     import dataclasses
 
     from execution.rule_studies import study_rebased_at
 
     cut = study_rebased_at(study)
-    return {
+    out: Dict[str, Any] = {
         "rebased_at": cut.isoformat() if cut is not None else None,
         "entry_profiles": {str(a): dataclasses.asdict(p) for a, p in study.entry_profiles.items()},
     }
+    if _is_deferral(study):
+        # The deferral-only identity keys (as in ``definition_identity``), for
+        # that kind alone so no S2/S3 report or frozen read changes.
+        out.update(kind=KIND_DEFERRAL, min_usable_pairs=study.min_usable_pairs, min_effect=study.min_effect)
+    return out
 
 
 def _frozen_is_stale(study: RuleStudy, frozen: Mapping[str, Any]) -> Optional[str]:
@@ -3048,6 +3558,11 @@ def _frozen_is_stale(study: RuleStudy, frozen: Mapping[str, Any]) -> Optional[st
         return "rebased_at"
     if "entry_profiles" in frozen and frozen.get("entry_profiles") != ident["entry_profiles"]:
         return "entry_profiles"
+    if _is_deferral(study):
+        for key in DEFERRAL_IDENTITY_KEYS:
+            # Missing counts as changed: every deferral read embeds them (fail closed).
+            if key not in frozen or json.loads(json.dumps(frozen.get(key))) != json.loads(json.dumps(ident[key])):
+                return key
     return None
 
 
@@ -3115,7 +3630,8 @@ def freeze_or_load_read(
     if not rep.get("read_point"):
         return rep
     pending = read_pending_reason(rep)
-    entry = rep.get("kind") == KIND_ENTRY
+    # Entry (S3) and deferral (S4) reads show no D, p or verdict until frozen.
+    entry = rep.get("kind") in (KIND_ENTRY, KIND_DEFERRAL)
     if pending is not None:
         out = dict(rep, read_pending=pending)
         if entry:  # an entry read shows no D, p or verdict until it is frozen

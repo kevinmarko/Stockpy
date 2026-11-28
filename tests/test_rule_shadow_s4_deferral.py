@@ -2,9 +2,9 @@
 the shadow ledger (study automation D2 PR 1,
 ``.claude/study_automation_d2_s4_implementation_plan.md`` sections 2 and 5).
 
-S4 is not activatable in this PR (its kind is not in ``SUPPORTED_KINDS`` and
-``STUDY_QUEUE[0].definition`` is None), so these tests build the registered
-definition themselves and patch ``SUPPORTED_KINDS``. Real stores on a temp
+Since D2 PR 2 the registered definition is ``STUDY_QUEUE[0].definition`` and
+the kind is in ``SUPPORTED_KINDS``; these tests resolve that definition with a
+test start date. Real stores on a temp
 SQLite file; a real ``ExtendedQuoteBook`` over an injected fetch for the
 extended cycles; the real NYSE calendar.
 """
@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 from datetime import date, datetime, timedelta, timezone
-from types import MappingProxyType, SimpleNamespace
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -26,8 +26,6 @@ from tests.test_paper_extended_sessions_sleeves import _book
 from tests.test_rule_shadow import FakePaperStore
 
 ET = ZoneInfo("America/New_York")
-#: The real registry's value, read at import (before the autouse patch).
-ORIGINAL_SUPPORTED_KINDS = rs.SUPPORTED_KINDS
 START = date(2026, 11, 30)  # a Monday: the (test) activation start date
 
 
@@ -36,39 +34,26 @@ def et(y, m, d, h, mi=0, s=0, us=0):
 
 
 def s4_definition(**kw):
-    """The registered S4 definition (plan section 2.1), resolved as active."""
-    base = rs.RuleStudy(
-        study_id="s4_extended_hours_entries",
-        title="S4: defer extended-hours BUYs to the next regular open",
-        doc_path="docs/experiments/s4_extended_hours_entries.md",
-        start_date=None,
-        status=rs.STATUS_QUEUED,
-        kind=rs.KIND_DEFERRAL,
-        arms={"A": 2.5, "B": 2.5},
-        control_arm="A",
-        control_setting="PAPER_PIPELINE_ATR_STOP_MULTIPLE",
-        planned_entries=80,
-        hard_stop_weeks=40,
-        min_divergent=1,
-        min_shadow_agreement=0.90,
-        min_comparable_closes=10,
-        one_sided_alpha=0.05,
-        bootstrap_draws=10_000,
-        bootstrap_seed=20261127,
-        min_usable_pairs=40,
-        min_effect=0.005,
-        extra=MappingProxyType({"record_settings": ("ENTRY_DECISION_LOG_ENABLED",), "report_only": True}),
-    )
+    """The registered S4 definition (``STUDY_QUEUE[0].definition``, plan
+    section 2.1), resolved as active from the test start date."""
+    base = next(q.definition for q in rs.STUDY_QUEUE if q.study_id == "s4_extended_hours_entries")
     return dataclasses.replace(base, **{"status": rs.STATUS_ACTIVE, "start_date": START, **kw})
 
 
 S4 = s4_definition()
 
 
-@pytest.fixture(autouse=True)
-def _deferral_supported(monkeypatch):
-    # PR 2 adds the kind; until then only these tests run it.
-    monkeypatch.setattr(rs, "SUPPORTED_KINDS", rs.SUPPORTED_KINDS | {rs.KIND_DEFERRAL})
+def test_the_registered_definition_is_the_plan_table():
+    d = next(q.definition for q in rs.STUDY_QUEUE if q.study_id == "s4_extended_hours_entries")
+    assert d.kind == rs.KIND_DEFERRAL and d.status == rs.STATUS_QUEUED and d.start_date is None
+    assert dict(d.arms) == {"A": 2.5, "B": 2.5} and d.control_arm == "A"
+    assert d.control_setting == "PAPER_PIPELINE_ATR_STOP_MULTIPLE"
+    assert (d.planned_entries, d.hard_stop_weeks, d.min_divergent) == (80, 40, 1)
+    assert (d.min_shadow_agreement, d.min_comparable_closes, d.one_sided_alpha) == (0.90, 10, 0.05)
+    assert (d.bootstrap_draws, d.bootstrap_seed) == (10_000, 20261127)
+    assert (d.min_usable_pairs, d.min_effect) == (40, 0.005)
+    assert dict(d.extra) == {"record_settings": ("ENTRY_DECISION_LOG_ENABLED",), "report_only": True}
+    assert rs.KIND_DEFERRAL in rs.SUPPORTED_KINDS
 
 
 def _live(mult=2.5, log=True, ttl=900):
@@ -148,11 +133,11 @@ def _pre_entry(env, sym="AAPL", price=100.0, **kw):
 
 # -- the registry half ---------------------------------------------------------
 
-def test_s4_definition_validates_and_s4_is_still_not_built():
+def test_s4_definition_validates_and_s4_is_activatable():
     rs._validate_study(S4)
     q = rs.get_queued("s4_extended_hours_entries")
-    assert q.definition is None and not rs.collection_ready(q), "PR 2 sets the definition"
-    assert rs.KIND_DEFERRAL not in ORIGINAL_SUPPORTED_KINDS, "switched on in PR 2 with the read"
+    assert q.definition is not None and rs.collection_ready(q), "D2 PR 2 switched S4 on"
+    assert rs.resolve_queued(q)["reason"] is None  # no longer collection_not_built
 
 
 @pytest.mark.parametrize("change,msg", [

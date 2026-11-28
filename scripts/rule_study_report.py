@@ -80,6 +80,24 @@ shadow legs' prior). It freezes on its own, write-once, in
 ``<study>_sleeve_read.json``, once the shadow read is frozen and nothing is
 pending, and never blocks the shadow read. Stage 3 reads only that file.
 
+**Deferral studies** (``kind="deferral"``, S4,
+``docs/experiments/s4_extended_hours_entries.md``) read one pair per
+``rule_shadow_deferrals`` row: arm A (the real pre/post fill) and arm B (the
+entry deferred to the first usable regular cycle; a cancelled or exited-first
+deferral has a 0 return and is kept, ``a_lost`` / ``b_unpriced`` /
+``b_missed_session`` drop the pair, counted). Before the read point it prints
+only the extended entries counted, legs per arm by status, weeks elapsed, the
+read point and the pending-B count. Read point: the first ``planned_entries``
+(80) entries all resolved, or the hard stop (40 weeks; pending rows dropped,
+counted). Open legs (and legs closed on the read day) are marked at the stored
+close of the last completed session before the read day, which must be later
+than the leg's entry (else the read pends). d = B - A clustered by the ET ISO
+week of A's entry; the seeded sign-flip p (ADOPT: mean d >= 0.005, p < 0.05,
+B's 5th percentile no worse) and its mirror (the ``extended_better`` label in
+KEEP); UNDERPOWERED below 40 usable pairs (freezes even with the agreement
+unavailable); SHADOW_INVALID below 90% agreement. ADOPT is report-only. Method:
+the "Deferral studies" comment in ``execution/rule_study_read.py``.
+
 Usage: python scripts/rule_study_report.py [--study s2_atr_stop] [--json]
 """
 from __future__ import annotations
@@ -168,6 +186,26 @@ from execution.rule_study_read import (  # noqa: E402,F401
     _load_sleeve_legs,
     _load_capacity_skips,
     _build_entry_core,
+    _build_deferral_report,
+    _DEFERRAL_DROP_KEYS,
+    _deferral_exploratory,
+    _deferral_mark,
+    _deferral_pending_reason,
+    _is_deferral,
+    _leg_entry_instant,
+    _load_deferrals,
+    _mean,
+    _PRIOR_CLOSE_REL_TOL,
+    _session_close_utc,
+    _split,
+    DEFERRAL_B_ZERO_STATUSES,
+    DEFERRAL_DROPPED_STATUSES,
+    deferral_entries,
+    DEFERRAL_IDENTITY_KEYS,
+    DEFERRAL_KNOWN_STATUSES,
+    DEFERRAL_PROGRESS_KEYS,
+    DEFERRAL_STATUS_OPENED,
+    DEFERRAL_STATUS_PENDING,
     _sign,
     SLEEVE_BLOCK_NOTE,
     SLEEVE_CONTRADICT_SE,
@@ -231,7 +269,7 @@ from execution.rule_study_read import (  # noqa: E402,F401
     _ZERO_CLUSTER_TOL,
 )
 from execution.rule_studies import (  # noqa: E402,F401
-    KIND_ENTRY, RULE_STUDIES, STUDY_QUEUE, RuleStudy, active_studies, get_study, is_supported_kind,
+    KIND_DEFERRAL, KIND_ENTRY, RULE_STUDIES, STUDY_QUEUE, RuleStudy, active_studies, get_study, is_supported_kind,
     resolve_queued, study_starts_at,
 )
 
@@ -248,6 +286,8 @@ def build_report(
     benchmark: Optional[pd.Series] = None,
     leg_closes: Optional[Mapping[str, Any]] = None,
     compute_results: bool = True,
+    deferrals: Optional[pd.DataFrame] = None,
+    deferrals_error: Optional[str] = None,
 ) -> Dict[str, Any]:
     """``execution.rule_study_read.build_report`` with this module's
     ``weeks_elapsed`` / ``sign_flip_lower_bound`` (looked up at call time, so a
@@ -257,6 +297,7 @@ def build_report(
         observed_sessions=observed_sessions, observed_error=observed_error, benchmark=benchmark,
         leg_closes=leg_closes, compute_results=compute_results,
         weeks_elapsed_fn=weeks_elapsed, lower_bound_fn=sign_flip_lower_bound,
+        deferrals=deferrals, deferrals_error=deferrals_error,
     )
 
 
@@ -472,7 +513,85 @@ def _format_entry_body(rep: Dict[str, Any]) -> List[str]:
     return lines
 
 
+def _format_deferral_report(rep: Dict[str, Any]) -> str:
+    """A deferral study (S4). Before the read point: progress only (entries,
+    legs per arm by status, weeks, the read point, pending B rows). While the
+    read pends or is not frozen nothing measured is printed (the results are
+    None then)."""
+    lines = [
+        f"{rep['title']}  ({rep['study_id']}, doc {rep['doc_path']})",
+        f"Start {rep['start_date']}, today {rep['today_et']} ET, {rep['weeks_elapsed']} of "
+        f"{rep['hard_stop_weeks']} weeks. Arm A = the real extended-session fill; arm B = the same entry "
+        "deferred to the first usable regular cycle (only if its Action Signal is still BUY). Report-only.",
+    ]
+    if rep.get("deferrals_unavailable"):
+        lines.append(f"Deferral rows: UNAVAILABLE ({rep['deferrals_unavailable']}); no entry counts, no read.")
+    else:
+        lines.append(f"Extended entries counted: {rep['entries']} / {rep['planned_entries']} planned; "
+                     f"pending B deferrals: {rep['pending_b']}.")
+    for arm, c in sorted((rep.get("legs_per_arm") or {}).items()):
+        lines.append(f"  arm {arm}: {c['total']} legs ({c['open']} open, {c['closed']} closed, "
+                     f"{c['row_lost']} row_lost)")
+    if rep.get("data_unavailable"):
+        lines.append(f"DATA UNAVAILABLE: {rep['data_unavailable']}. Nothing computed or frozen; rerun.")
+    if not rep["read_point"]:
+        lines.append("Read point not reached: progress only (no differences, no verdict).")
+        return "\n".join(lines)
+    lines.append(f"READ POINT ({rep['read_point_reason']}); cohort {rep.get('cohort_entries')} entries.")
+    ag = rep.get("shadow_agreement") or {}
+    if ag.get("rate") is None:
+        lines.append(f"  Shadow agreement: unavailable ({ag.get('reason')}).")
+    else:
+        lines.append(f"  Shadow agreement: {ag['rate']:.1%} ({ag['matches']}/{ag['comparable']}, "
+                     f"threshold {ag['threshold']:.0%}).")
+    if rep.get("read_pending"):
+        lines.append(f"  READ PENDING, not frozen: {rep['read_pending']}. The next run tries again.")
+    if rep.get("frozen_read_path"):
+        lines.append(f"  Frozen read of {rep['today_et']} ET ({rep['frozen_read_path']}); later runs print this read.")
+    if rep.get("frozen_read_error"):
+        lines.append(f"  WARNING: {rep['frozen_read_error']}")
+    for arm, r in sorted((rep.get("results") or {}).items()):
+        dropped = ", ".join(f"{k} {v}" for k, v in sorted((r.get("dropped") or {}).items()) if v) or "none"
+        lines.append(
+            f"  arm {arm} vs {rep['control_arm']}: {r['pairs']} usable pairs (need {r['min_usable_pairs']}), "
+            f"mean d {_fmt_pct(r['mean_d'])} (needs >= {_fmt_pct(r['min_effect'])}), one-sided p "
+            f"{_fmt_p(r['p_value'])}, mirrored p {_fmt_p(r['p_value_lower'])} ({r['clusters']} week clusters"
+            + (f"; {r['inference_note']}" if r.get("inference_note") else "") + ")")
+        lines.append(f"    p5 B {_fmt_pct(r['p5_arm'])} vs A {_fmt_pct(r['p5_control'])}; dropped: {dropped}; "
+                     f"marked to market {r['marked_to_market']} (mark session {rep.get('mark_session')})")
+        x = r.get("exploratory") or {}
+        sess = x.get("d_by_session") or {}
+        spread = x.get("d_by_spread") or {}
+        lag = x.get("b_open_lag_hours") or {}
+        cov = x.get("coverage") or {}
+        share = x.get("cancelled_share")
+        lines.append(
+            "    exploratory (never changes the verdict): "
+            + "; ".join(f"{k} {v['pairs']} pairs mean d {_fmt_pct(v['mean_d'])}" for k, v in sorted(sess.items()))
+            + f"; spread median {spread.get('median_bps')} bps: below {_fmt_pct((spread.get('below_median') or {}).get('mean_d'))}"
+            f", at/above {_fmt_pct((spread.get('at_or_above_median') or {}).get('mean_d'))}, unknown "
+            f"{spread.get('unknown_spread')}")
+        lines.append(
+            f"    cancelled {x.get('cancelled')} ({'n/a' if share is None else f'{share:.0%}'}), exited first "
+            f"{x.get('exited_first')}, B open lag median "
+            f"{'n/a' if lag.get('median') is None else format(lag['median'], '.1f')} h over {lag.get('n')}, pairs opened "
+            f"under different multiples {x.get('pairs_opened_under_different_multiples')}; coverage: "
+            f"{cov.get('study_entries')} study entries vs {cov.get('extended_taken_decisions')} extended taken "
+            "decisions" + (f" ({cov['reason']})" if cov.get("reason") else ""))
+        dis = r.get("disclosures") or {}
+        lines.append(f"    disclosed: {dis.get('cancelled_with_pre_macro_buy')} cancels with Action_Signal_Pre_Macro "
+                     f"BUY; {dis.get('b_opened_at_prior_close')} B legs opened at the prior stored close "
+                     f"({dis.get('b_prior_close_unchecked')} unchecked)")
+        sub = f" [{r['verdict_sub_reason']}]" if r.get("verdict_sub_reason") else ""
+        lines.append(f"    verdict: {r['verdict']}{sub} ({r['verdict_reason']})")
+    if rep.get("recommended_arm"):
+        lines.append(f"Recommended arm: {rep['recommended_arm']} (report-only: the operator applies it by hand).")
+    return "\n".join(lines)
+
+
 def format_report(rep: Dict[str, Any]) -> str:
+    if rep.get("kind") == KIND_DEFERRAL:
+        return _format_deferral_report(rep)
     if rep.get("kind") == KIND_ENTRY:
         return _format_entry_report(rep)
     lines = [
@@ -584,6 +703,7 @@ def main(argv=None) -> int:
         legs, legs_error = pd.DataFrame(), f"shadow legs unreadable: {type(exc).__name__}: {exc}"
     today = _today_et()
     entry_studies = [s for s in studies if s is not None and s.kind == KIND_ENTRY]
+    deferral_studies = [s for s in studies if s is not None and s.kind == KIND_DEFERRAL]
     # ONE closed-trades read for the S2 agreement and every sleeve.
     closed_ids = ["main_pipeline"] + [sid for s in entry_studies for sid in sleeve_strategy_ids(s)]
     closed_rows: Optional[List[Dict[str, Any]]] = None
@@ -596,8 +716,9 @@ def main(argv=None) -> int:
     base_unavailable = legs_error or (None if real is not None else "real main_pipeline closes unreadable")
     decisions: Optional[pd.DataFrame] = None
     decisions_error: Optional[str] = None
-    if entry_studies:
-        decisions, decisions_error = _load_entry_decisions(min(s.start_date for s in entry_studies))
+    if entry_studies or deferral_studies:
+        decisions, decisions_error = _load_entry_decisions(
+            min(s.start_date for s in entry_studies + deferral_studies))
     capacity, capacity_error = (_load_capacity_skips() if entry_studies else (None, None))
     reports = []
     for s in studies:
@@ -621,6 +742,17 @@ def main(argv=None) -> int:
                              shadow_legs_error=legs_error, **extra)
             if unavailable is None:
                 unavailable = decisions_error or (observed_error if observed_raised else None)
+        elif s.kind == KIND_DEFERRAL:
+            deferrals, deferrals_error = _load_deferrals(store, s)
+            extra = dict(deferrals=deferrals, deferrals_error=deferrals_error)
+            # Stored closes are read only at the read point (the marks).
+            probe = build_report(s, legs, real, today, decisions, compute_results=False, **extra)
+            if probe.get("read_point"):
+                syms = set(legs.loc[legs["study_id"] == s.study_id, "symbol"].dropna().astype(str).str.upper()
+                           .unique() if not legs.empty and "symbol" in legs.columns else [])
+                extra["leg_closes"] = _load_leg_closes(sorted(syms), s.start_date, today)
+            if unavailable is None:
+                unavailable = deferrals_error or decisions_error
         rep = freeze_or_load_read(s, build_report(s, legs, real, today, decisions, **extra),
                                   data_unavailable=unavailable)
         if s.kind == KIND_ENTRY:

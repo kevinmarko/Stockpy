@@ -1,7 +1,9 @@
 # S4: extended-hours entries
 
 Status: **REGISTERED 2026-11-27 (operator sign-off; no data had been read).** Queued 1st behind S2 and S3.
-**QUEUED** (queue position 1 of 3: S4, then S6, then S5; see "Queue" below).
+**QUEUED, activatable** (queue position 1 of 3: S4, then S6, then S5; see "Queue" below). Its
+collection, read and report-only adoption are built (2026-11-28, D2 PR 2): it activates by itself
+when a slot frees.
 Template and rules: [README.md](README.md).
 
 ## Question
@@ -238,3 +240,40 @@ from activation, and this file's power math assumes that.
   - **Collection code (D2 PR 1):** the `deferral` kind, the `rule_shadow_deferrals` table and the
     spread column exist; the study stays `collection_not_built` until D2 PR 2 adds the read and
     switches the kind on.
+- 2026-11-28, later: **collection built, activatable** (study automation D2 PR 2; no S4 data read,
+  and none exists: the study is still queued). The registered definition is
+  `execution/rule_studies.py::STUDY_QUEUE[0].definition` (the plan's table: arms A/B at 2.5, 80 entries,
+  40 weeks, 40 usable pairs, 0.005, alpha 0.05, 10,000 draws, seed 20261127) and `deferral` is in
+  `SUPPORTED_KINDS`, so the queue activates it on the first daily pass with a free slot
+  (`RULE_STUDY_QUEUE_AUTO_ACTIVATE_ENABLED`, on). Nothing above is edited by this note.
+  - **The read, as registered** (`execution/rule_study_read.py::_build_deferral_report`, printed by
+    `scripts/rule_study_report.py`). One pair per `rule_shadow_deferrals` row. Before the read point the
+    report shows only the extended entries counted, legs per arm by status, weeks elapsed, the read
+    point and the pending-B count (reading 14), on the CLI and on the API card alike. Read point: the
+    first 80 entries all resolved, or the hard stop (then the cohort is every entry resolved by then;
+    those still pending are dropped and counted). Marks follow the S3 rule: a leg still open, or one
+    that closed on the read day, is marked at the stored close of the last completed session before the
+    read day, with the exit cost; that close must be later than the leg's entry (a post entry, or a B
+    opened that day, waits for the next session's close), and while a close may still be stored the
+    read pends; a close missing for good drops the pair (`mark_gap`, counted). `deferred_cancelled` and
+    `a_exited_first` keep B at 0; `a_lost`, `b_unpriced`, `b_missed_session`, `row_lost` on either leg
+    and a missing leg drop the pair, counted. d = B - A, clustered by the ET ISO week of A's entry; the
+    one-sided p is the seeded sign-flip p of `sign_flip_lower_bound`, its mirror (the same test on -d)
+    decides only the `extended_better` label inside KEEP. Verdicts in order: SHADOW_INVALID (agreement
+    measurable and < 90%), UNDERPOWERED (< 40 usable pairs; freezes even with the agreement unavailable,
+    operator answer 3), pending (agreement unavailable), ADOPT (mean d >= 0.005, p < 0.05, B's 5th
+    percentile no worse than A's), else KEEP. The exploratory splits (session, spread median, cancelled
+    share, exited first, B's open lag, pairs whose legs opened under different multiples, the coverage
+    line against the entry-decision log) appear only in the read. The read is frozen once, write-once, in
+    `OUTPUT_DIR/rule_studies/s4_extended_hours_entries_read.json`; a stored read whose start date, arms,
+    `kind`, `min_usable_pairs` or `min_effect` differ is stale and retired.
+  - **ADOPT is report-only.** `rule_study_promotion` records it as `manual_adoption` and writes nothing
+    (no setting, no audit row; `ALLOWED_KEYS` unchanged), the S3 arm H rule. Because nothing is ever
+    adopted, `rule_study_queue.is_settled` never reports S4 settled after an ADOPT; nothing waits on S4,
+    so that is harmless (its slot frees when its read freezes).
+  - **B opened at the prior close (disclosed, not corrected).** D2 PR 1 found that if the vendor has not
+    published the day's bar when B's first eligible cycle runs (from 09:46 ET with the default cache
+    TTL), the dashboard `Price` is still the previous close and B opens there. The read counts the B legs
+    whose entry price equals the stored close of the session before B's open
+    (`disclosures.b_opened_at_prior_close`, with the ones it could not check); the count is printed with
+    the verdict and never changes it.

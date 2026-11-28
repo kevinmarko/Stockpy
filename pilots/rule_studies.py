@@ -28,6 +28,12 @@ calls ``freeze_or_load_read``.
   next daily report freezes it.
 * ``collecting`` -- before the read point.
 
+A deferral study (S4, ``kind="deferral"``) reads its ``rule_shadow_deferrals``
+rows (strict; unreadable -> ``data_unavailable``) and its progress block holds
+exactly the registered fields (extended entries counted, legs per arm by
+status, weeks elapsed, the read point, the pending-B count); every other
+progress key is null (no agreement rate, no cancelled count, no outcome).
+
 ``queue`` / ``slots`` (:func:`queue_block`): the rule-study queue
 (``execution.rule_study_queue.plan``, read-only) -- each queued study's state
 and reasons in registered order, any activation record's time and start date,
@@ -363,6 +369,22 @@ def _preregistered(study: Any) -> Dict[str, Any]:
 
 
 def _preregistered_core(study: Any) -> Dict[str, Any]:
+    if _is_deferral(study):
+        return {
+            "start_date": study.start_date.isoformat(),
+            "arms": {str(k): float(v) for k, v in sorted(study.arms.items())},
+            "control_arm": study.control_arm,
+            "control_setting": study.control_setting,
+            "planned_entries": int(study.planned_entries),
+            "min_usable_pairs": _int_or_none(study.min_usable_pairs),
+            "min_effect": _float_or_none(study.min_effect),
+            "hard_stop_weeks": int(study.hard_stop_weeks),
+            "min_shadow_agreement": float(study.min_shadow_agreement),
+            "min_comparable_closes": int(study.min_comparable_closes),
+            "one_sided_alpha": float(study.one_sided_alpha),
+            "bootstrap_draws": int(study.bootstrap_draws),
+            "bootstrap_seed": int(study.bootstrap_seed),
+        }
     if _is_entry(study):
         return {
             "start_date": study.start_date.isoformat(),
@@ -406,6 +428,19 @@ def _is_entry(study: Any) -> bool:
     return str(getattr(study, "kind", None) or "exit") == "entry"
 
 
+def _is_deferral(study: Any) -> bool:
+    return str(getattr(study, "kind", None) or "exit") == "deferral"
+
+
+# A deferral study's (S4) progress block before a frozen read: exactly the
+# registered fields (reading 14: extended entries counted, legs per arm by
+# status, weeks elapsed, the read point, the pending-B count), never an
+# outcome, a cancelled count or an agreement rate. The other keys of the
+# common shape are null.
+_DEFERRAL_PROGRESS_KEYS = ("entries", "legs_per_arm", "weeks_elapsed", "read_point", "read_point_reason",
+                           "pending_b", "hard_stop")
+
+
 def _int_or_none(v: Any) -> Optional[int]:
     return None if v is None else int(v)
 
@@ -427,11 +462,18 @@ def _agreement(ag: Any, real_readable: bool) -> Any:
 
 
 def _progress(rep: Optional[Mapping[str, Any]], legs_readable: bool, weeks: Optional[float],
-              real_readable: bool = True, entry: bool = False) -> Dict[str, Any]:
+              real_readable: bool = True, entry: bool = False, deferral: bool = False) -> Dict[str, Any]:
     """Progress block. Leg-derived numbers are null when the legs are unreadable;
     the agreement counts are null when the real closes are (exit studies only:
     an entry study's agreement is against the entry-decision log). An entry
     study's block adds its session counts (``_ENTRY_PROGRESS_KEYS``)."""
+    if deferral:
+        out = {"entries": None, "legs_per_arm": None, "divergent_pairs_in_cohort": None,
+               "weeks_elapsed": weeks, "row_lost_share": None, "shadow_agreement": None,
+               "read_point": None, "read_point_reason": None, "pending_b": None, "hard_stop": None}
+        if rep is not None and legs_readable:
+            out.update({k: rep.get(k) for k in _DEFERRAL_PROGRESS_KEYS})
+        return out
     if rep is None or not legs_readable:
         out = {
             "entries": None, "legs_per_arm": None, "divergent_pairs_in_cohort": None,
@@ -526,6 +568,25 @@ def sample_eta(study: Any, rep: Optional[Mapping[str, Any]], legs: Any,
 
     block["unit"] = "entries"
     block["planned_n_field"] = "planned_entries"
+    if _is_deferral(study):
+        # S4: n is the extended entries (arm A's legs); B opens only for a
+        # deferral that is not cancelled, so it has no planned n of its own
+        # (its count is in the progress block's legs per arm).
+        dates = [rsr._et_date(e["source_entry_ts"]) for e in entries] if entries is not None else None
+        block["study"] = project_eta(dates, n=(rep or {}).get("entries"), planned_n=study.planned_entries,
+                                     unit="entries", **common)
+        for arm in study.arm_ids:
+            if arm == study.control_arm:
+                row = project_eta(dates, n=len(dates) if dates is not None else None,
+                                  planned_n=study.planned_entries, unit="entries", **common)
+            else:
+                row = project_eta(None, n=None, planned_n=None, unit="legs", **common)
+                row["eta_unavailable_reason"] = ("no planned n of its own: B opens only when the BUY still "
+                                                 f"stands at the open; the study reads at {study.planned_entries} "
+                                                 "extended entries")
+            row["is_control"] = arm == study.control_arm
+            block["arms"][arm] = row
+        return block
     dates = [rsr._et_date(e["source_entry_ts"]) for e in entries] if entries is not None else None
     block["study"] = project_eta(dates, n=(rep or {}).get("entries"), planned_n=study.planned_entries,
                                  unit="entries", **common)
@@ -584,6 +645,12 @@ def _study_card(study: Any, legs: Any, legs_error: Optional[str], real: Any,
             if output_dir is not None else rsr.frozen_read_path(study))
     entry_inputs: Dict[str, Any] = {}
     entry_unavailable: Optional[str] = None
+    deferral = _is_deferral(study)
+    if deferral:
+        # The deferral rows (strict); unreadable -> data_unavailable, never "no entries".
+        deferrals, deferrals_error = rsr._load_deferrals(store, study)
+        entry_inputs = dict(deferrals=deferrals, deferrals_error=deferrals_error)
+        entry_unavailable = deferrals_error
     if entry:
         observed, observed_error, observed_raised = rsr._load_observed_sessions(store, study)
         entry_inputs = dict(observed_sessions=observed, observed_error=observed_error)
@@ -595,7 +662,7 @@ def _study_card(study: Any, legs: Any, legs_error: Optional[str], real: Any,
     if legs_readable:
         rep = rsr.build_report(study, legs, real, today, compute_results=False, **entry_inputs)
     card["progress"] = _progress(rep, legs_readable, weeks,
-                                 real_readable=entry or real is not None, entry=entry)
+                                 real_readable=entry or real is not None, entry=entry, deferral=deferral)
     try:
         card["sample_eta"] = sample_eta(study, rep, legs if legs_readable else None,
                                         entry_inputs.get("observed_sessions"), today)
@@ -711,6 +778,18 @@ def _check_frozen_matches_study(frozen: Dict[str, Any], study: Any) -> None:
     if frozen.get("rebased_at") != want_rebased:
         raise ValueError(f"frozen under rebased_at {frozen.get('rebased_at')!r}, study re-based at "
                          f"{want_rebased!r}: it read the earlier arm definitions")
+    if _is_deferral(study):
+        try:
+            from execution import rule_study_read as rsr
+
+            ident = rsr.freeze_identity(study)
+            for key in rsr.DEFERRAL_IDENTITY_KEYS:
+                if key not in frozen or json.loads(json.dumps(frozen.get(key))) != json.loads(json.dumps(ident.get(key))):
+                    raise ValueError(f"frozen under a different {key}: it read an earlier definition")
+        except ValueError:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- fail closed: not shown as this study's read
+            raise ValueError(f"deferral identity unavailable: {type(exc).__name__}") from exc
     if want_profiles is not None and "entry_profiles" in frozen:
         try:
             same = json.loads(json.dumps(frozen.get("entry_profiles"))) == json.loads(json.dumps(want_profiles))

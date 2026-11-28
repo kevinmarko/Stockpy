@@ -459,7 +459,13 @@ function StudyPane({
       </div>
       <div style={{ fontSize: "var(--t-caption)", color: theme.textMuted }}>
         {s.preregistered ? <>Started {s.preregistered.start_date} · </> : null}
-        {s.kind === "exit" ? "Exit rule, shadow ledger" : s.kind === "entry" ? "Entry rules, shadow ledger + paper sleeves" : s.kind}
+        {s.kind === "exit"
+          ? "Exit rule, shadow ledger"
+          : s.kind === "entry"
+            ? "Entry rules, shadow ledger + paper sleeves"
+            : s.kind === "deferral"
+              ? "Extended-hours entries deferred to the open, shadow ledger (report-only)"
+              : s.kind}
         {" · "}
         <span style={MONO}>{s.doc_path}</span>
       </div>
@@ -639,6 +645,7 @@ function ReadPointChecklist({ study: s }: { study: ReadableStudy }) {
   const treatment = Object.keys(p.arms).filter((a) => a !== p.control_arm);
   const sa = pr.shadow_agreement;
   const isEntry = s.kind === "entry";
+  const isDeferral = s.kind === "deferral";
   return (
     <div data-testid={`rule-tests-checklist-${s.study_id}`}>
       <h4 style={{ fontSize: "var(--t-caption)", textTransform: "uppercase", letterSpacing: "0.05em", color: theme.textSecondary, margin: "0 0 var(--s-2)" }}>
@@ -667,6 +674,20 @@ function ReadPointChecklist({ study: s }: { study: ReadableStudy }) {
             );
           })}
         </>
+      ) : isDeferral ? (
+        <>
+          <Meter
+            label="Extended-hours entries"
+            value={pr.entries}
+            max={p.planned_entries ?? null}
+            text={`${pr.entries} of ${p.planned_entries} planned`}
+            reason={reason}
+          />
+          <div style={{ fontSize: "var(--t-caption)", color: theme.textSecondary, marginBottom: "var(--s-2)" }} data-testid={`rule-tests-pending-b-${s.study_id}`}>
+            Pending B deferrals (waiting for their regular-session open):{" "}
+            <span style={MONO}>{pr.pending_b == null ? unavailable(reason) : String(pr.pending_b)}</span>
+          </div>
+        </>
       ) : (
         <>
           <Meter label="Entries" value={pr.entries} max={p.planned_entries ?? null} text={`${pr.entries} of ${p.planned_entries} planned`} reason={reason} />
@@ -691,7 +712,13 @@ function ReadPointChecklist({ study: s }: { study: ReadableStudy }) {
           value={null}
           max={null}
           text=""
-          reason={sa == null ? reason : sa.reason ?? "no rate yet"}
+          reason={
+            sa == null
+              ? isDeferral && pr.legs_per_arm != null
+                ? "measured at the read point (not part of this study's progress)"
+                : reason
+              : sa.reason ?? "no rate yet"
+          }
           testId={`rule-tests-agreement-${s.study_id}`}
         />
       ) : (
@@ -739,6 +766,7 @@ function ArmTable({ study: s, detail }: { study: ReadableStudy; detail: RuleStud
   const frozen = s.read_state === "frozen";
   const results = s.frozen_read?.results ?? null;
   const isEntry = s.kind === "entry";
+  const isDeferral = s.kind === "deferral";
   // F3 disclosure: an exit study's progress carries the key (null when the legs are unreadable).
   const showGuard = !isEntry && pr.guard_blocked_per_arm !== undefined;
   const reason = s.read_state === "data_unavailable" && s.read_state_detail ? s.read_state_detail : "progress unreadable";
@@ -770,9 +798,11 @@ function ArmTable({ study: s, detail }: { study: ReadableStudy; detail: RuleStud
             const isControl = arm === p.control_arm;
             const div = isControl
               ? "control"
-              : isEntry
-                ? cell(pr.divergent_weeks_per_arm?.[arm])
-                : cell(pr.divergent_pairs_in_cohort?.[arm]);
+              : isDeferral
+                ? "n/a (paired per entry)"
+                : isEntry
+                  ? cell(pr.divergent_weeks_per_arm?.[arm])
+                  : cell(pr.divergent_pairs_in_cohort?.[arm]);
             const share = pr.row_lost_share?.[arm];
             const verdict = results?.[arm]?.verdict ?? null;
             return (
@@ -784,14 +814,18 @@ function ArmTable({ study: s, detail }: { study: ReadableStudy; detail: RuleStud
                 <td style={{ color: theme.textSecondary }}>
                   {isEntry
                     ? (def?.differs_by ?? (isControl ? controlRuleLabel(def?.entry_rules) : "see Arms tab"))
-                    : `${p.arms[arm]}× ATR stop`}
+                    : isDeferral
+                      ? isControl
+                        ? "the real extended-hours fill"
+                        : "deferred to the first regular-session cycle"
+                      : `${p.arms[arm]}× ATR stop`}
                 </td>
                 <td className="num">{cell(legs?.open)}</td>
                 <td className="num">{cell(legs?.closed)}</td>
                 <td className="num">{cell(legs?.row_lost)}</td>
                 <td className="num">{div}</td>
-                <td className="num" title={share == null ? "no legs yet, so unmeasured" : undefined}>
-                  {share == null ? "unavailable" : pctOrUnavailable(share, 1)}
+                <td className="num" title={isDeferral ? "shown with the read" : share == null ? "no legs yet, so unmeasured" : undefined}>
+                  {isDeferral ? "at read point" : share == null ? "unavailable" : pctOrUnavailable(share, 1)}
                 </td>
                 {showGuard && (
                   <td className="num" data-testid={`rule-tests-guard-${s.study_id}-${arm}`}>
@@ -1271,6 +1305,7 @@ function LiveSettingsCard({ studies }: { studies: RuleStudy[] }) {
                   <div style={{ color: theme.textSecondary }}>
                     <span style={MONO}>{p.control_setting}</span> = {numOrUnavailable(s.live_control_value)} · arm{" "}
                     {p.control_arm} = {numOrUnavailable(armA)}
+                    {s.kind === "deferral" ? " (recorded only: both arms stop at the live value; never paused on)" : null}
                   </div>
                 ) : null}
                 {p && s.kind === "entry" ? <EntryRulesCheck study={s} /> : null}

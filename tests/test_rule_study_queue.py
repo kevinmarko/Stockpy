@@ -92,7 +92,7 @@ def _rows(out):
 # The registered queue
 # ---------------------------------------------------------------------------
 
-def test_the_queue_is_s4_s6_s5_in_order_and_unbuilt():
+def test_the_queue_is_s4_s6_s5_in_order_and_only_s4_is_built():
     qs = sorted(rs.STUDY_QUEUE, key=lambda q: q.position)
     assert [(q.study_id, q.position) for q in qs] == [
         ("s4_extended_hours_entries", 1), ("s6_sizing", 2), ("s5_exit_rules", 3)]
@@ -100,7 +100,8 @@ def test_the_queue_is_s4_s6_s5_in_order_and_unbuilt():
         doc = (REPO / q.doc_path).read_text(encoding="utf-8")
         assert f"OUTPUT_DIR/rule_studies/{q.study_id}_read.json" in doc  # the id is the registered stem
         assert "QUEUED" in doc
-        assert q.definition is None  # D2 builds each study's collection code
+        # D2 builds each study's collection code: S4's (D2 PR 2) is built, S6 / S5 are not.
+        assert (q.definition is not None) == (q.study_id == "s4_extended_hours_entries")
         assert q.registered_on == date(2026, 11, 27)
     assert dict((q.study_id, q.waits_for) for q in qs) == {
         "s4_extended_hours_entries": (), "s6_sizing": (), "s5_exit_rules": ("s2_atr_stop",)}
@@ -149,9 +150,18 @@ def test_no_record_means_not_active_and_no_file_is_read_without_a_definition(mon
     assert [s.study_id for s in rs.active_studies()] == ["s2_atr_stop", "s3_entry_rules"]
     assert rs.get_study("s4_extended_hours_entries") is None
     assert rs.get_queued("s4_extended_hours_entries") is not None
-    assert [r["reason"] for r in rs.resolved_queue()] == ["collection_not_built"] * 3
-    monkeypatch.setattr(rs, "read_activation", lambda *a, **k: pytest.fail("no definition: no read"))
+    assert [r["reason"] for r in rs.resolved_queue()] == [None, "collection_not_built", "collection_not_built"]
+    # S4 has a definition, so its record is looked up (none: not active); S6 / S5 have none: no read.
+    looked = []
+    real = rs.read_activation
+
+    def spy(study_id, *a, **k):
+        looked.append(study_id)
+        return real(study_id, *a, **k)
+
+    monkeypatch.setattr(rs, "read_activation", spy)
     assert rs.activated_studies() == ()
+    assert looked == ["s4_extended_hours_entries"]
 
 
 def test_a_valid_record_activates_with_its_start_date(monkeypatch):
@@ -220,7 +230,8 @@ def test_two_collecting_studies_fill_both_slots():
     assert [h["study_id"] for h in out["holders"]] == ["s2_atr_stop", "s3_entry_rules"]
     assert out["activated"] == [] and out["ok"] is True
     rows = _rows(out)
-    assert rows["s4_extended_hours_entries"]["reason"] == "collection_not_built; waiting_for_slot"
+    # S4 is built (D2 PR 2): only the slots hold it back.
+    assert rows["s4_extended_hours_entries"]["reason"] == "waiting_for_slot"
     assert rows["s6_sizing"]["reason"] == "queued_behind:s4_extended_hours_entries; collection_not_built"
     assert rows["s5_exit_rules"]["reason"].startswith("queued_behind:s4_extended_hours_entries")
 
@@ -469,3 +480,55 @@ def test_cli_status_writes_nothing_and_exit_codes(monkeypatch, capsys, tmp_path)
     path.write_text("{bad")
     assert cli.main(["--status", "--json"]) == 2
     assert json.loads(capsys.readouterr().out)["ok"] is False
+
+
+# ---------------------------------------------------------------------------
+# S4 switched on (study automation D2 PR 2)
+# ---------------------------------------------------------------------------
+
+def test_s4_activates_from_the_real_queue_and_its_first_shadow_cycle_collects(tmp_path):
+    """The registered S4 definition: a free slot activates it (write-once
+    record with its definition identity); the resolved study, with the
+    record's start date, runs one pre-market shadow cycle that opens arm A
+    and a pending B deferral."""
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+
+    from tests.test_rule_shadow_s4_deferral import Env
+
+    write_frozen(S3)  # one slot frees
+    out = rq.activate_due(now=NOW, notifier=_Push())
+    assert out["activated"] == ["s4_extended_hours_entries"]
+    rec = json.loads(rs.activation_path("s4_extended_hours_entries").read_text())
+    q = rs.get_queued("s4_extended_hours_entries")
+    assert rec["definition_identity"] == rs.definition_identity(q.definition)
+    assert rec["start_date"] == "2027-05-08"
+    assert "ENTRY_DECISION_LOG_ENABLED" in rec["controls_in_force"]
+    st = rs.get_study("s4_extended_hours_entries")
+    assert st.kind == rs.KIND_DEFERRAL and st.start_date == date(2027, 5, 8) and rs.is_supported_kind(st)
+    assert "s4_extended_hours_entries" in [s.study_id for s in rs.active_studies()]
+
+    et = ZoneInfo("America/New_York")
+    at = datetime(2027, 5, 10, 8, 0, tzinfo=et).astimezone(timezone.utc)  # Mon pre-market
+    (tmp_path / "db").mkdir()
+    env = Env(tmp_path / "db")
+    env.entry("AAPL", at, "pre")
+    res = env.cycle(at + timedelta(minutes=1), "pre", studies=[st])
+    assert res["error"] is None and res["opened"] == 1
+    assert list(env.legs(st.study_id).index) == ["A"]
+    d = env.deferrals()
+    assert len(d) == 1 and d.iloc[0]["status"] == "pending" and d.iloc[0]["target_session_date"] == "2027-05-10"
+
+
+def test_s4_adopt_never_settles_and_nothing_waits_on_it():
+    """An S4 ADOPT is report-only: no terminal promotion row is ever written,
+    so ``is_settled`` stays False; harmless because no queued study waits for
+    S4, and its slot frees once its read is frozen."""
+    write_frozen(S3)
+    rq.activate_due(now=NOW, notifier=_Push())
+    st = rs.get_study("s4_extended_hours_entries")
+    write_frozen(st, recommended_arm="B", results={"B": {"verdict": "ADOPT"}})
+    ok, why = rq.is_settled(st.study_id, store=_Store())
+    assert ok is False and "still pending" in why
+    assert all("s4_extended_hours_entries" not in q.waits_for for q in rs.STUDY_QUEUE)
+    assert "s4_extended_hours_entries" not in [h["study_id"] for h in rq.slot_holders()]

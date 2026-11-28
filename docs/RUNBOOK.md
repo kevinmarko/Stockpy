@@ -1697,8 +1697,16 @@ in that order (`execution/rule_studies.py::STUDY_QUEUE`). The daily rule-evidenc
   It gets a write-once record `OUTPUT_DIR/rule_studies/<study>_activation.json`, a push and a draft
   note `<study>_activation_note.md`, which an agent appends to the study file. Collection starts the
   next ET day.
-- **Strict order.** If the head cannot activate, nothing behind it does, and the slot stays empty. Today
-  all three are `collection_not_built` (their code is D2), so nothing activates.
+- **Strict order.** If the head cannot activate, nothing behind it does, and the slot stays empty.
+  Since 2026-11-28 (D2 PR 2) **S4 is activatable**: it activates on the first daily pass after a slot
+  frees (today it is `waiting_for_slot` while S2 and S3 collect). S6 and S5 are still
+  `collection_not_built`, and they stay behind S4 until it activates.
+- **S4's ADOPT is report-only and never "settles".** A frozen S4 read that says ADOPT recommends arm B,
+  but no setting can switch extended BUYs off, so the promotion reports `manual_adoption` and writes
+  nothing (no audit row). `is_settled(s4_extended_hours_entries)` therefore stays False ("its promotion
+  is still pending") forever. That is harmless: nothing waits on S4 (`waits_for` names only S2, for S5),
+  and S4's slot frees when its read freezes, whatever the verdict. Applying it is a code PR (one new
+  paper-only `PAPER_PIPELINE_*` key) and the operator's call (§3.28).
 
 ```bash
 python scripts/rule_study_queue.py --status    # slots and queue, writes nothing
@@ -1717,6 +1725,58 @@ python scripts/rule_study_queue.py --dry-run   # what this pass would activate, 
 **Turn activation off:** `RULE_STUDY_QUEUE_AUTO_ACTIVATE_ENABLED=false`. The step then only reports. A
 study already active stays active. The frozen-study rules (no new legs or sleeve entries after a freeze)
 are not behind this setting. To restore the old behaviour, revert D1 PR 2.
+
+### 3.28 S4's deferral rows and its read (`rule_shadow_deferrals`, D2)
+
+S4 (`docs/experiments/s4_extended_hours_entries.md`) pairs each main_pipeline entry decided in the pre or
+post session with a deferred twin. Arm A's leg mirrors the real extended fill (in `rule_shadow_legs`);
+arm B waits in **`rule_shadow_deferrals`** (`quant_platform.db`, one row per entry, written with A's leg
+in one transaction) until the first usable regular-hours cycle of its target session (the same day for
+a pre entry, the next NYSE session for a post entry; from 09:30 ET plus the daily-bars cache TTL plus
+60 s, 09:46 ET with the default).
+
+| `status` | Meaning | In the read |
+|---|---|---|
+| `pending` | B has not resolved yet: before its target session's first eligible cycle, or that cycle had no row / no price (`b_unpriced_cycles` counts them), or the NYSE calendar was unavailable (`target_session_date` NULL, recomputed later) | Blocks the read point until resolved; at the hard stop dropped, counted (`pending_at_hard_stop`) |
+| `opened` | B opened at that cycle's dashboard `Price` (its leg is in `rule_shadow_legs`, same `source_entry_ts` as A's) | A pair: d = B - A |
+| `deferred_cancelled` | At that cycle the row's `Action Signal` was not BUY / STRONG BUY, or the name had an exit row: B opens nothing | Kept, B = 0 (`b_pre_macro_signal` = BUY is disclosed) |
+| `a_exited_first` | A closed in an earlier cycle, before B could open | Kept, B = 0 |
+| `a_lost` | A's leg was lost (no row for 3 sessions) before B could open | Dropped, counted |
+| `b_unpriced` / `b_missed_session` | The target session passed: its eligible cycles found no price / no eligible cycle ran | Dropped, counted |
+
+**Where to look.**
+
+```bash
+python scripts/rule_study_report.py --study s4_extended_hours_entries      # progress, or the read
+python scripts/rule_study_report.py --study s4_extended_hours_entries --json
+sqlite3 ~/.stockpy_local/quant_platform.db \
+  "SELECT status, COUNT(*) FROM rule_shadow_deferrals WHERE study_id='s4_extended_hours_entries' GROUP BY status"
+```
+
+(The SQL shows the cancelled and exited-first counts the report hides before the read point: looking is
+allowed, acting on it is not; the registration fixes the read.) A row stuck in `pending` for days after
+its `target_session_date` means no regular cycle ran since; the next regular cycle resolves it
+(`b_unpriced` or `b_missed_session`). A NULL `target_session_date` means the `holidays` package was not
+importable when the entry was keyed.
+
+**Reading the report.** Before the read point it prints only the extended entries counted (of 80), legs
+per arm by status, weeks elapsed (of 40), the read point and the pending-B count. At the read point:
+
+- `READ PENDING ... marks pending`: an open leg (or one closed today) needs the stored close of the last
+  completed session, and that close must be later than its entry. A post entry, or a B opened today,
+  waits a day; a close not stored yet waits up to 3 sessions, then the pair drops (`mark_gap`). Nothing
+  measured is printed while it pends, and nothing is frozen.
+- `READ PENDING ... verdict unavailable`: the A-shadow agreement with the real closes is unavailable
+  (fewer than 10 comparable real closes) with at least 40 usable pairs. With fewer than 40 usable pairs
+  the read freezes as UNDERPOWERED anyway (operator answer 3).
+- Frozen: `usable pairs`, `mean d` (B - A, needs at least +0.50%), the one-sided p and its mirror, the
+  5th-percentile trades, the drops by reason, the exploratory splits, the disclosures (cancels whose
+  pre-macro signal was BUY; B legs opened at the prior stored close, i.e. the day's vendor bar was not
+  yet published at the eligible cycle) and the verdict: ADOPT, KEEP (`[extended_better]` when extended
+  entries were significantly better), UNDERPOWERED or SHADOW_INVALID.
+- **ADOPT is a recommendation only** (§3.27). The promotion prints `manual_adoption` and writes nothing.
+  Deferring extended BUYs needs a code PR adding a paper-only setting; never edit `.env` or the runtime
+  flags for it.
 
 ## 4. Contacts
 

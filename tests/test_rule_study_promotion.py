@@ -1808,3 +1808,58 @@ class TestSleeveUndecidedFailsClosed:
         res = run(S3)
         assert res.status == "refused" and res.reason.startswith("sleeve_undecided:")
         assert store_flags() == {}
+
+
+# ---------------------------------------------------------------------------
+# S4: the deferral kind is report-only (study automation D2 PR 2)
+# ---------------------------------------------------------------------------
+
+S4 = "s4_extended_hours_entries"
+
+
+def _activate_s4(start: str = "2026-12-01"):
+    """A valid activation record for the registered S4 definition."""
+    from execution import rule_studies as rs
+
+    q = rs.get_queued(S4)
+    p = rs.activation_path(S4)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"study_id": S4, "start_date": start,
+                             "definition_identity": rs.definition_identity(q.definition)}))
+    st = get_study(S4)
+    assert st is not None and st.kind == "deferral"
+    return st
+
+
+class TestDeferralReportOnly:
+    def test_derive_change_is_manual_adoption_only(self):
+        st = _activate_s4()
+        ch, why = rsp.derive_change(st, "B")
+        assert ch is None and why.startswith(rsp.MANUAL_ADOPTION_REASON) and "operator" in why
+        assert rsp.ALLOWED_KEYS == frozenset({DAILY, SECTOR, RUNUP, ATR, FLOOR, VETO})
+
+    def test_s4_adopt_is_manual_and_writes_nothing(self, alerts):
+        _activate_s4()
+        freeze(S4, "B")
+        for _ in range(2):
+            res = run(S4)
+            assert res.status == rsp.S_MANUAL and res.reason.startswith(rsp.MANUAL_ADOPTION_REASON)
+            assert not res.wrote and res.arm == "B" and res.key is None
+        assert store_flags() == {} and rows() == [] and alerts == []
+        assert rsp._live_value(ATR, settings) == 2.5
+        by = {r.study_id: r for r in rsp.run_all()}
+        assert by[S4].status == rsp.S_MANUAL  # run_all now runs the supported kind
+        assert store_flags() == {} and rows() == []
+
+    def test_s4_keep_or_no_frozen_read_is_a_plain_skip(self):
+        _activate_s4()
+        assert run(S4).status == rsp.S_SKIPPED  # collecting: no frozen read
+        freeze(S4, None, {"B": "KEEP"})
+        assert run(S4).status == rsp.S_SKIPPED
+
+    def test_an_active_collecting_s4_does_not_defer_s2s_adopt(self):
+        _activate_s4()  # collecting: its read is not frozen
+        freeze_s2("B")
+        res = run(S2)
+        assert res.status == "applied", res.reason
+        assert store_flags() == {ATR: 2.0}
