@@ -203,6 +203,60 @@ def test_lack_of_cash_is_skipped_and_recorded(lab):
     assert st["cash_skips"] and not st.get("done")
 
 
+class SlipLabBroker(FakeLabBroker):
+    """Fills buys 10 bps above the quote (price drift between the plan's quotes
+    and the fill), so a fully invested basket runs a few dollars short."""
+
+    async def submit_order(self, intent):
+        orig = self.quotes[intent.symbol]
+        self.quotes[intent.symbol] = orig * (1.001 if intent.side.value == "buy" else 0.999)
+        try:
+            return await super().submit_order(intent)
+        finally:
+            self.quotes[intent.symbol] = orig
+
+
+def test_cash_drift_buys_what_fits_then_settles(lab):
+    # Batch review #10: the last buy was all-or-nothing, so the plan never
+    # finished and every later cycle re-quoted every name.
+    broker = SlipLabBroker(lab["broker"].quotes)
+    rep = run(lab, broker=broker)
+    row = next(r for r in rep.sleeves if r["strategy_id"] == LOSERS)
+    bbb = next(o for o in row["orders"] if o["symbol"] == "BBB")
+    assert bbb["cash_limited"] and bbb["status"] == "filled" and 0 < bbb["qty"] < 50
+    run(lab, broker=broker, now=datetime(2027, 1, 4, 15, 35, tzinfo=timezone.utc))
+    st = json.loads(ls_mod.status_path(lab["out"], LOSERS, FILL).read_text())
+    assert st["done"] and st["done_reason"] == "cash_limited_remainder"
+    broker.orders.clear()
+    rep = run(lab, broker=broker, now=datetime(2027, 1, 4, 15, 40, tzinfo=timezone.utc))
+    assert next(r for r in rep.sleeves if r["strategy_id"] == LOSERS)["skip"] == "rebalance done for this fill day"
+    assert not [o for o in broker.orders if o.strategy_id == LOSERS]
+
+
+def test_cash_limited_remainder_is_strict():
+    buy = [("BBB", "buy", 1.0)]
+    skipped = [{"status": "skipped: lack of cash"}]
+    assert ls_mod._cash_limited_remainder(buy, skipped, {"BBB": 10.0}, 5000.0)       # $10 of $5000
+    assert not ls_mod._cash_limited_remainder(buy, skipped, {"BBB": 30.0}, 5000.0)   # 0.6% > 0.5%
+    assert not ls_mod._cash_limited_remainder([("BBB", "sell", 1.0)], skipped, {"BBB": 1.0}, 5000.0)
+    assert not ls_mod._cash_limited_remainder(buy, [{"status": "deferred: step deadline"}], {"BBB": 1.0}, 5000.0)
+    assert not ls_mod._cash_limited_remainder(buy, skipped, {}, 5000.0)                # no quote
+    assert not ls_mod._cash_limited_remainder(buy, skipped, {"BBB": 1.0}, float("nan"))
+
+
+def test_missing_target_after_the_first_fill_still_pushes(lab):
+    # Batch review #10: once any target existed the alert never fired again.
+    run(lab)  # Jan 4: first fill
+    for d in ("2027-01-04", "2027-01-05", "2027-01-06", "2027-01-07", "2027-01-08"):
+        ss.record_evaluation(LOSERS, d, [], current=True, paused=False)
+    pushes = []
+    rep = run(lab, now=datetime(2027, 1, 11, 15, 30, tzinfo=timezone.utc),  # L5's next weekly fill day
+              notify=lambda t, m, p: pushes.append(m))
+    row = next(r for r in rep.sleeves if r["strategy_id"] == LOSERS)
+    assert row["targets_missing"] == "2027-01-11"
+    assert any(LOSERS in m and "2027-01-11" in m for m in pushes)
+
+
 # ---------------------------------------------------------------------------
 # Gates
 # ---------------------------------------------------------------------------

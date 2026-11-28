@@ -1642,6 +1642,8 @@ send (it writes, orders and pushes nothing).
 | Push "Lab sleeves: targets missing" | A fill day with no target for that sleeve (the nightly stage failed or the timer is not installed) | Check `scheduled_lab_scheduler.err`; run `python scripts/lab_sleeve_build.py --run`; the sleeve trades late once the target exists (the lag is recorded) |
 | `lab_sleeves_status.json` row `skip: ...` | Why a sleeve did not trade this cycle (paused, stops not current, done, before start) | Usually nothing; `python scripts/lab_sleeves.py --status` |
 | Plan status `cash_skips` / `blocks` | A buy lacked cash, or the risk gate refused it | Read it; C2's fidelity read counts "no rebalance skipped for lack of cash" |
+| Plan status `done_reason: "cash_limited_remainder"` | The fills cost a little more than the plan's quotes, so the last buy took only the share that fit, and the shortfall left is at most 0.5% of the sleeve's NAV | Nothing; the replay twin's tracking-error stop still sees the difference |
+| The cycle after a lab fill day starts late | A busy fill day (the first session of a month): about 950 orders at 60/min hold `LabSleeveStep` up to 0.8 x `PIPELINE_STEP_TIMEOUT_SECONDS` (~24 min), and cycles run one after another | Expected once a month; orders past the deadline are deferred to the next cycle |
 
 **Turn the lab's trading off:** `LAB_SLEEVES_ENABLED=false` (Paper Broker screen, "Paper-lab ledger"
 group, or `.env`); positions are held, targets, marks and stops keep running. **Roll back:** revert

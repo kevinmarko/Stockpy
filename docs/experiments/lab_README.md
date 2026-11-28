@@ -107,7 +107,7 @@ on edge. A group passes when all four hold:
 - Holdings overlap with the replay twin above 95% on rebalance days.
 - Annualized tracking error between the live sleeve and its replay below 2%.
 - Mean realized cost per trade within 50% of `TieredCostModel`'s estimate.
-- No rebalance skipped for lack of cash.
+- No rebalance skipped for lack of cash. (2026-11-28, batch review #10: a buy short of cash buys the share that fits; a plan left with only such buys worth at most 0.5% of the sleeve's NAV is done, `done_reason: "cash_limited_remainder"`. The fidelity read counts a `cash_skips` entry with `bought_qty` 0 as a skip.)
 
 If it fails, the cause is fixed and the group's clock restarts from the fix.
 

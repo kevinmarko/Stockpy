@@ -65,7 +65,7 @@ import time as _time
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from execution import lab_files
 from settings import settings
@@ -93,6 +93,10 @@ CADENCE: Dict[str, str] = {
 #: A remaining difference this small is done (shares; and notional dollars).
 QTY_TOL = 1e-6
 NOTIONAL_TOL = 0.01
+#: A plan whose only remainder is cash-limited buys worth at most this share of
+#: the sleeve's NAV is done (price drift between the plan's quotes and the fills;
+#: batch review #10). A larger shortfall keeps retrying.
+CASH_LIMITED_TOL_FRAC = 0.005
 #: Share of PIPELINE_STEP_TIMEOUT_SECONDS the order loop may use.
 _DEADLINE_FRACTION = 0.8
 
@@ -212,6 +216,27 @@ def plan_targets(weights: Mapping[str, float], quotes: Mapping[str, float], nav:
     scale = (want / got) if (got > 0 and want > 0) else 0.0
     out = {s: _qty(w * scale * nav / float(quotes[s])) for s, w in usable.items()}
     return {s: q for s, q in out.items() if q > 0}, unfillable
+
+
+def _cash_limited_remainder(orders: Sequence[Tuple[str, str, float]], results: Sequence[Mapping[str, Any]],
+                            quotes: Mapping[str, float], nav: float) -> bool:
+    """True when every order left this cycle is a buy that was cash-limited or
+    skipped for lack of cash, and their whole planned notional is at most
+    ``CASH_LIMITED_TOL_FRAC`` of the sleeve's NAV. Anything else (a sell, an
+    order that did not run, a missing quote, a non-finite NAV) is not done."""
+    if not orders or len(results) != len(orders) or not (math.isfinite(nav) and nav > 0):
+        return False
+    short = 0.0
+    for (sym, side, qty), rec in zip(orders, results):
+        if side != "buy":
+            return False
+        if not (rec.get("cash_limited") or rec.get("status") == "skipped: lack of cash"):
+            return False
+        px = quotes.get(sym)
+        if px is None or not (math.isfinite(float(px)) and float(px) > 0):
+            return False
+        short += float(qty) * float(px)
+    return short <= CASH_LIMITED_TOL_FRAC * nav
 
 
 def remaining_orders(target_qty: Mapping[str, float], held: Mapping[str, float],
@@ -347,34 +372,46 @@ async def run_lab_sleeves(
         income = await asyncio.to_thread(sleeve_income_by_strategy, store, ids)
         arm_cash = float(settings.PAPER_LAB_ARM_CASH)
 
+        def _scan_targets(sid: str) -> Dict[date, Dict[str, Any]]:
+            """The sleeve's targets (read and hashed) and, outside a preview,
+            older unfinished plans marked superseded. File I/O: run in a thread."""
+            # A preview also shows a target whose fill day is still ahead.
+            targets = {f: r for f, r in read_targets(output_dir, sid).items()
+                       if (preview or f <= today) and f >= trading[sid].start}
+            if targets and not preview:
+                fill = max(targets)
+                # An older fill day's unfinished plan is superseded by this one (C2's fidelity input).
+                for old in sorted(f for f in targets if f < fill):
+                    st_old = read_status(output_dir, sid, old)
+                    if st_old.get("done") or st_old.get("superseded_by"):
+                        continue  # settled: no plan read
+                    if read_plan(output_dir, sid, old) is not None and _may_persist():
+                        st_old["superseded_by"] = fill.isoformat()
+                        lab_files.replace_atomic(status_path(output_dir, sid, old), lab_files.to_json(st_old) + "\n")
+            return targets
+
         work: List[Tuple[str, date, Dict[str, Any], Dict[str, Any]]] = []
         for sid in ids:
             row: Dict[str, Any] = {"strategy_id": sid, "start": trading[sid].start.isoformat()}
             report.sleeves.append(row)
-            # A preview also shows a target whose fill day is still ahead.
-            targets = {f: r for f, r in read_targets(output_dir, sid).items()
-                       if (preview or f <= today) and f >= trading[sid].start}
+            targets = await asyncio.to_thread(_scan_targets, sid)
+            # Today is a fill day when the last session was a signal day. Its
+            # target must exist whether or not older ones do (batch review #10:
+            # checked only for an empty target set, the alert went silent after
+            # a sleeve's first fill).
+            due = (not preview and today >= trading[sid].start
+                   and is_signal_day(last_session, CADENCE[sid], is_trading_day) is True)
+            if due and today not in targets:
+                report.pushes.append((f"targets_missing_{sid.replace('/', '_')}_{today}",
+                                      "Lab sleeves: targets missing",
+                                      f"{sid} has no target for its fill day {today}: nothing traded for it; "
+                                      "check the lab scheduler's sleeve stage"))
+                row["targets_missing"] = today.isoformat()
             if not targets:
-                cad = CADENCE[sid]
-                due = (today >= trading[sid].start and
-                       is_signal_day(last_session, cad, is_trading_day) is True)
                 row["skip"] = "no target for a fill day on or before today"
-                if due and not preview:
-                    report.pushes.append((f"targets_missing_{sid.replace('/', '_')}_{today}",
-                                          "Lab sleeves: targets missing",
-                                          f"{sid} has no target for its fill day {today}: nothing traded; "
-                                          "check the lab scheduler's sleeve stage"))
                 continue
             fill = max(targets)
             tgt = targets[fill]
-            if not preview:
-                # An older fill day's unfinished plan is superseded by this one (C2's fidelity input).
-                for old in sorted(f for f in targets if f < fill):
-                    st_old = read_status(output_dir, sid, old)
-                    if (read_plan(output_dir, sid, old) is not None and not st_old.get("done")
-                            and not st_old.get("superseded_by") and _may_persist()):
-                        st_old["superseded_by"] = fill.isoformat()
-                        lab_files.replace_atomic(status_path(output_dir, sid, old), lab_files.to_json(st_old) + "\n")
             row.update({"fill_day": fill.isoformat(), "signal_day": tgt.get("signal_day")})
             first_fill = min(targets)
             try:
@@ -387,11 +424,12 @@ async def run_lab_sleeves(
             if not st.ok:
                 row["skip"] = st.reason
                 continue
-            plan = read_plan(output_dir, sid, fill)
+            plan, fill_status = await asyncio.to_thread(
+                lambda sid_=sid, f_=fill: (read_plan(output_dir, sid_, f_), read_status(output_dir, sid_, f_)))
             if plan and plan.get("_unreadable"):
                 row["skip"] = "its plan file is unreadable (never replaced; not traded)"
                 continue
-            if plan is not None and read_status(output_dir, sid, fill).get("done"):
+            if plan is not None and fill_status.get("done"):
                 row["skip"] = "rebalance done for this fill day"
                 continue
             work.append((sid, fill, tgt, plan or {}))
@@ -518,10 +556,20 @@ async def run_lab_sleeves(
                 if side == "buy":
                     need_cash = qty * px
                     if not (need_cash <= free + 1e-9 and math.isfinite(cash_now) and need_cash <= cash_now):
-                        rec["status"] = "skipped: lack of cash"
+                        # Buy the share that fits rather than nothing (batch review
+                        # #10): earlier buys are charged at their fill price, so
+                        # drift across a fully invested basket leaves the last name
+                        # a few dollars short of its plan-time cost.
+                        room = min(free, cash_now) if math.isfinite(cash_now) else float("nan")
+                        fit = _qty(room / px) if (math.isfinite(room) and room > 0) else 0.0
                         status.setdefault("cash_skips", []).append(
-                            {"at": now.isoformat(), "symbol": sym, "need": need_cash, "sleeve_free": free})
-                        continue
+                            {"at": now.isoformat(), "symbol": sym, "need": need_cash, "sleeve_free": free,
+                             "bought_qty": fit if fit * px >= NOTIONAL_TOL else 0.0})
+                        if not (fit > QTY_TOL and fit * px >= NOTIONAL_TOL):
+                            rec["status"] = "skipped: lack of cash"
+                            continue
+                        rec["qty"] = qty = fit
+                        rec["cash_limited"] = True
                 target_after = float((plan.get("target_qty") or {}).get(sym, 0.0))
                 intent = OrderIntent(
                     strategy_id=sid, symbol=sym, side=OrderSide.BUY if side == "buy" else OrderSide.SELL,
@@ -577,10 +625,16 @@ async def run_lab_sleeves(
                     rec["error"] = str(exc)
             row["orders"] = results
             if not preview:
-                # Done when the next cycle would have nothing to send (re-read positions).
+                # Done when the next cycle would have nothing to send (re-read positions),
+                # or when all that is left is buys the sleeve's cash cannot fund and
+                # their shortfall is within CASH_LIMITED_TOL_FRAC of its NAV.
                 if not orders:
                     status["done"] = True
                     status["done_at"] = now.isoformat()
+                elif _cash_limited_remainder(orders, results, quotes, equity):
+                    status["done"] = True
+                    status["done_at"] = now.isoformat()
+                    status["done_reason"] = "cash_limited_remainder"
                 if _may_persist():
                     lab_files.replace_atomic(status_path(output_dir, sid, fill), lab_files.to_json(status) + "\n")
             row["plan"] = {k: plan.get(k) for k in ("fill_day", "signal_day", "nav", "invested", "unfillable")}
@@ -589,8 +643,11 @@ async def run_lab_sleeves(
         if not preview and notify is not None and _may_persist():
             for key, title, msg in report.pushes:
                 try:
-                    if lab_files.write_once(sleeves_dir(output_dir) / ".pushed" / key, msg + "\n"):
-                        notify(title, msg, "high")
+                    marked = await asyncio.to_thread(
+                        lab_files.write_once, sleeves_dir(output_dir) / ".pushed" / key, msg + "\n")
+                    if marked:
+                        # alerting.notify is a blocking HTTP POST: off the event loop.
+                        await asyncio.to_thread(notify, title, msg, "high")
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("lab sleeves: push failed: %s", exc)
         if not preview and _may_persist():
