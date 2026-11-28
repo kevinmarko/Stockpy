@@ -363,10 +363,34 @@ def build_signal_influence(*, panel_loader: Optional[Callable[[str], Any]] = Non
 # ---------------------------------------------------------------------------
 # sleeve_ic (computed)
 # ---------------------------------------------------------------------------
+def _m1_blinding() -> Dict[str, Any]:
+    """M1's blinding block (``execution.module_sleeve_study.blinding``); a
+    failed check fails closed (blinded)."""
+    try:
+        from execution.module_sleeve_study import blinding
+
+        return blinding()
+    except Exception as exc:  # noqa: BLE001
+        return {"blinded": True, "detail": _err(exc)}
+
+
+M1_SLEEVE_IC_WITHHELD = (
+    "Withheld until M1's read is frozen (docs/experiments/m1_module_sleeves.md; operator, 2026-11-27): "
+    "this card compares each module sleeve's recent trades with the control, and its window holds only "
+    "trips that are M1's sample. The live IC side is on the dynamic-weights panel.")
+
+
 def build_sleeve_ic(*, sleeve_loader=None, panel_loader=None, closes_loader=None,
                     end: Optional[datetime] = None) -> Dict[str, Any]:
     meta = _META["sleeve_ic"]
     now = _now()
+    # M1 blinding (operator answer 5): the card's window is recent sleeve trips,
+    # i.e. M1's sample, so the whole card is withheld (never cached) until the
+    # read is frozen.
+    blind = _m1_blinding()
+    if blind.get("blinded"):
+        return _unavailable(meta, M1_SLEEVE_IC_WITHHELD, computed_at=now.isoformat(),
+                            detail={"m1_blinding": blind})
     try:
         from signals.sleeve_ic_crosscheck import collect_crosscheck
 

@@ -325,6 +325,15 @@ export function PaperOutcomesPanel({
               : "Minimum sample sizes unavailable."}
             {data.since ? ` Since ${data.since}.` : ""}
           </p>
+          {!data.error && data.m1_blinding?.blinded && (
+            <p
+              data-testid="paper-outcomes-m1-blinding"
+              style={{ margin: "0 0 var(--s-2)", fontSize: "var(--t-footnote)", color: theme.textMuted }}
+            >
+              {data.m1_blinding.note ??
+                `Module-sleeve figures cover trips entered on or before ${data.m1_blinding.as_of_cutoff ?? "M1's cutoff"} only, until M1's read is frozen.`}
+            </p>
+          )}
           {!data.error && (
             <>
               <Section title="By strategy">

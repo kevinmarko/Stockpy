@@ -1685,6 +1685,24 @@ export interface StrategyMatrix {
  * the engine could not measure is `null` (never 0): a pinned module has no gate
  * or IC factor, an immature/undefined IC has no t-stat.
  */
+/**
+ * M1 blinding (operator answer 5, 2026-11-27; `execution/module_sleeve_study.py::blinding`).
+ * Until M1's read is frozen every served module-sleeve outcome covers only trips entered on or
+ * before `as_of_cutoff` (already-seen data); later trips are M1's sample and are hidden
+ * server-side (counted, never measured). `blinded` stays true when the read file is unreadable.
+ */
+export interface M1Blinding {
+  blinded: boolean;
+  /** "seen_before_m1" while blinded, "all_trips" once frozen. */
+  basis?: string | null;
+  /** "2026-11-27" while blinded; null once frozen. */
+  as_of_cutoff?: string | null;
+  /** "not_frozen" | "frozen" | "frozen_unreadable" (null when the state itself was unreadable). */
+  m1_read_state?: string | null;
+  detail?: string | null;
+  note?: string | null;
+}
+
 export type DynamicWeightsMode = "off" | "shadow" | "on";
 export type DynamicWeightsStatus = "ok" | "partial" | "stale" | "unavailable";
 
@@ -1730,6 +1748,9 @@ export interface DynamicWeightsPaper {
   factor: number | null;
   /** Why the input was excluded; null when used. */
   reason: string | null;
+  /** Set while M1 is collecting: `excess_vs_control_pct` and `factor` are hidden (null) in this
+   *  display; the engine still uses them (the machine input is not blinded). */
+  withheld_reason?: string | null;
 }
 
 export interface DynamicWeightsModule {
@@ -1758,6 +1779,8 @@ export interface DynamicWeights {
   computed_at: string | null;
   scope_notes: string[];
   modules: DynamicWeightsModule[];
+  /** M1 blinding label (absent on the unavailable shape and on older backends). */
+  m1_blinding?: M1Blinding | null;
 }
 
 /** Body for PUT /strategy/modules. `weights` must cover EVERY known module. */
@@ -5468,6 +5491,13 @@ export interface PaperOutcomeStrategy {
   /** main_pipeline only, present when > 0: option-contract closes left out (never model
    * evidence; the freeze count and Kelly drop them too). */
   option_contracts_dropped?: number;
+  /** Module sleeves while M1 is collecting: every figure above covers trips entered on or before
+   *  `as_of_cutoff` only ("seen_before_m1"); `n_withheld` later trips are hidden, `n_closed_total`
+   *  counts all. Absent once M1's read is frozen. */
+  basis?: string;
+  as_of_cutoff?: string | null;
+  n_closed_total?: number;
+  n_withheld?: number;
 }
 
 export interface PaperOutcomeModuleSleeve {
@@ -5477,6 +5507,12 @@ export interface PaperOutcomeModuleSleeve {
   expectancy_pct: number | null;
   excess_vs_control_pct: number | null;
   reason: string | null;
+  /** M1 blinding (see PaperOutcomeStrategy.basis); `control_n_withheld` is the control's. */
+  basis?: string;
+  as_of_cutoff?: string | null;
+  n_closed_total?: number;
+  n_withheld?: number;
+  control_n_withheld?: number;
 }
 
 export interface PaperOutcomeModuleAttribution {
@@ -5541,6 +5577,8 @@ export interface PaperOutcomesSnapshot {
   kelly_pace?: KellyPace | null;
   /** Set when the backend could not compute outcomes ("paper outcomes unavailable: ..."). */
   error?: string;
+  /** M1 blinding label for the module sleeves (absent on older backends). */
+  m1_blinding?: M1Blinding | null;
 }
 
 // ---- Rule testing (GET /strategy/rule-studies, GET /strategy/entry-decisions) ----
@@ -5901,6 +5939,53 @@ export interface RuleStudiesResponse {
   /** Top-level read failure; `studies` is then empty. */
   error: string | null;
   studies: RuleStudy[];
+  /** The rule-study queue in registered order (`execution/rule_study_queue.py::plan`, read-only).
+   *  null with `queue_error` when it could not be read; absent on an older backend. */
+  queue?: RuleStudyQueueRow[] | null;
+  slots?: RuleStudySlots | null;
+  queue_error?: string | null;
+}
+
+/** `queued` (waiting), `due` (the next daily run activates it), `active` (activated: it also has a
+ *  card), or an unusable activation record that holds a slot and collects nothing. */
+export type RuleStudyQueueState =
+  | "queued"
+  | "due"
+  | "active"
+  | "activation_unreadable"
+  | "activation_stale"
+  | "activation_orphan";
+
+export interface RuleStudyQueueRow {
+  study_id: string;
+  title: string;
+  doc_path: string;
+  position: number;
+  state: RuleStudyQueueState | string;
+  /** As the backend joins it ("; "-separated); `reasons` is the same split into codes. */
+  reason: string | null;
+  /** e.g. "collection_not_built", "waiting_for_slot", "queued_behind:<id>", "waiting_for:<id> (why)". */
+  reasons: string[];
+  /** Studies that must settle (read frozen, promotion terminal) before this one may activate. */
+  waits_for: string[];
+  /** From the write-once activation record; null until activated. */
+  activated_at: string | null;
+  start_date: string | null;
+  controls_in_force: Record<string, unknown> | null;
+}
+
+export interface RuleStudySlotHolder {
+  study_id: string;
+  /** e.g. "collecting (no_frozen_read)" or "activation_unreadable: <why>". */
+  why: string;
+}
+
+export interface RuleStudySlots {
+  max: number | null;
+  held: number;
+  holders: RuleStudySlotHolder[];
+  /** More holders than slots: the queue activates nothing (RUNBOOK 3.27). */
+  over_cap: boolean;
 }
 
 /** `_group_counts` for one side of a group. */
@@ -6106,6 +6191,17 @@ export interface ExperimentRow {
   verdict_reason: string | null;
   budget: number | null;
   doc_path: string | null;
+  /** Module sleeves only (null elsewhere; optional for older backends). While M1 is collecting the
+   *  rate metrics and `control.excess_pct` cover trips entered on or before `as_of_cutoff`
+   *  ("seen_before_m1"; `metrics_n` counts them) and `n_withheld` later trips are hidden. */
+  basis?: string | null;
+  as_of_cutoff?: string | null;
+  n_withheld?: number | null;
+  /** M1's own qualifying trips (entered after the registration day). */
+  m1_trips?: number | null;
+  /** M1's frozen verdict (PASS | NOT_DETECTED | UNDERPOWERED); null before the freeze. */
+  m1_verdict?: string | null;
+  m1_verdict_reason?: string | null;
 }
 
 export interface ExperimentSourceStatus {
@@ -6143,6 +6239,94 @@ export interface ExperimentsSnapshot {
   families?: ExperimentFamilyMeta[];
   rows: ExperimentRow[];
   sources: Record<string, ExperimentSourceStatus>;
+  /** M1 (module sleeves vs the random control): progress before its read freezes, the verdicts
+   *  after. null on the route's fallback; absent on an older backend. */
+  m1?: M1Block | null;
+}
+
+export type M1ReadState = "collecting" | "frozen" | "frozen_unreadable" | "data_unavailable";
+export type M1VerdictLabel = "PASS" | "NOT_DETECTED" | "UNDERPOWERED";
+
+export interface M1SleeveProgress {
+  strategy_id: string;
+  /** null for the control. */
+  module: string | null;
+  is_control: boolean;
+  /** Qualifying round trips (entered after the registration day, closed, long, measured). */
+  n: number | null;
+  planned_n: number | null;
+  floor_n: number | null;
+  /** Trips left out, by reason (counts). */
+  dropped: Record<string, number | null>;
+}
+
+export interface M1ReadPoint {
+  d_star: string | null;
+  read_day: string | null;
+  /** "control_reached_planned_n" | "hard_stop" | null. */
+  reason: string | null;
+  /** The read day is complete: the next daily run freezes the read. */
+  reached: boolean;
+}
+
+/** `module_sleeve_study.progress`: counts and dates only (no mean, difference or p). */
+export interface M1Progress {
+  today_et: string | null;
+  weeks_elapsed: number | null;
+  weeks_to_hard_stop: number | null;
+  read_point: M1ReadPoint | null;
+  /** The control's trips toward the planned n and its projected date. */
+  control_eta: SampleEtaRow | null;
+  sleeves: M1SleeveProgress[];
+  not_registered: Record<string, number>;
+}
+
+/** One module's frozen verdict, from `m1_read.json` only. `mean_pct` / `d_pct` are PERCENT POINTS
+ *  per trip (not fractions). */
+export interface M1Verdict {
+  module: string;
+  strategy_id: string;
+  verdict: M1VerdictLabel | string | null;
+  verdict_reason: string | null;
+  n: number | null;
+  n_control: number | null;
+  mean_pct: number | null;
+  d_pct: number | null;
+  p_holm: number | null;
+}
+
+export interface M1ReadSummary {
+  read_day: string | null;
+  read_point_reason: string | null;
+  frozen_at: string | null;
+  frozen_read_path: string | null;
+  passing: string[];
+  underpowered: string[];
+  alpha: number | null;
+  control_n: number | null;
+  /** Percent points per trip. */
+  control_mean_pct: number | null;
+  report_only: boolean | null;
+}
+
+export interface M1Block {
+  study_id: string;
+  doc_path: string;
+  read_state: M1ReadState;
+  read_state_detail: string | null;
+  registered_on: string | null;
+  first_entry_date: string | null;
+  hard_stop: string | null;
+  planned_n: number | null;
+  floor_n: number | null;
+  m: number | null;
+  control_id: string | null;
+  blinding: M1Blinding;
+  /** Before the freeze (and with an unreadable read file); null when frozen or unreadable data. */
+  progress: M1Progress | null;
+  /** Frozen only. */
+  verdicts: M1Verdict[] | null;
+  read: M1ReadSummary | null;
 }
 
 export interface ExperimentTrade {
@@ -6199,6 +6383,9 @@ export interface ExperimentDetail {
   independence: { effective_n: number | null; n: number | null; reason: string | null };
   /** Forward tests only; otherwise nulls + reason. */
   backtest: { sharpe: number | null; win_rate: number | null; reason: string | null };
+  /** Module sleeves while M1 is collecting: trades and both curves cover trips entered on or before
+   *  the cutoff only; `n_withheld` later closes are hidden. Absent once frozen and for other families. */
+  m1_blinding?: (M1Blinding & { n_withheld?: number | null }) | null;
 }
 
 export type DiagnosticGroup = "track_record" | "signals" | "costs";

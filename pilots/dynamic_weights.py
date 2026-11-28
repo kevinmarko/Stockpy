@@ -17,6 +17,11 @@ Design invariants (same as ``pilots/strategy_matrix.py``):
 * **Honesty (CONSTRAINT #4)** — a number the engine did not measure stays
   ``None``; nothing is defaulted to ``0.0``. A non-finite or non-numeric value is
   dropped to ``None`` rather than passed through. Booleans are not numbers.
+* **M1 blinding (operator, 2026-11-27)** — until M1's read is frozen each
+  module's ``paper.excess_vs_control_pct`` / ``paper.factor`` and the reason
+  string quoting them are hidden in the served payload
+  (``execution.module_sleeve_study.blind_weight_rows``, imported lazily);
+  ``m1_blinding`` labels it. The engine's machine input is untouched.
 * **Never raises (CONSTRAINT #6)** — a missing, unreadable, corrupt or
   malformed snapshot/block degrades to ``{"status": "unavailable", "reason": ...}``
   with the same keys as a good payload, so the screen needs one shape.
@@ -177,6 +182,9 @@ def dynamic_weights(snapshot_path: str) -> Dict[str, Any]:
     else:
         reason = _str(block.get("reason"))
     notes = block.get("scope_notes")
+    blind = _m1_blinding()
+    if blind.get("blinded"):
+        modules = _blind_modules(modules, blind)
     return {
         "status": status,
         "reason": reason,
@@ -185,4 +193,33 @@ def dynamic_weights(snapshot_path: str) -> Dict[str, Any]:
         "computed_at": _str(block.get("computed_at")),
         "scope_notes": [n for n in notes if isinstance(n, str)] if isinstance(notes, list) else [],
         "modules": modules,
+        "m1_blinding": blind,
     }
+
+
+def _m1_blinding() -> Dict[str, Any]:
+    """M1's blinding block (``execution.module_sleeve_study.blinding``, lazy);
+    a failed check fails closed (blinded)."""
+    try:
+        from execution.module_sleeve_study import blinding
+
+        return blinding()
+    except Exception as exc:  # noqa: BLE001
+        return {"blinded": True, "basis": "seen_before_m1", "as_of_cutoff": "2026-11-27",
+                "m1_read_state": None, "detail": f"{type(exc).__name__}: {exc}"[:300],
+                "note": "M1 blinding state unreadable: the paper-sleeve excess stays hidden."}
+
+
+def _blind_modules(modules: List[Dict[str, Any]], blind: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Hide each module's paper excess / paper factor (and the reason quoting
+    them) until M1's read is frozen (operator answer 5). Only this served copy
+    changes; the engine's machine input is untouched. If the shared helper
+    cannot load, every paper block is dropped (fail closed)."""
+    try:
+        from execution.module_sleeve_study import blind_weight_rows
+
+        return blind_weight_rows(modules, blind)
+    except Exception:  # noqa: BLE001
+        return [{**m, "paper": None,
+                 "reasons": [r for r in m.get("reasons") or [] if not str(r).startswith("paper sleeve excess")]}
+                for m in modules]

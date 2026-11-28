@@ -28,6 +28,12 @@ calls ``freeze_or_load_read``.
   next daily report freezes it.
 * ``collecting`` -- before the read point.
 
+``queue`` / ``slots`` (:func:`queue_block`): the rule-study queue
+(``execution.rule_study_queue.plan``, read-only) -- each queued study's state
+and reasons in registered order, any activation record's time and start date,
+and who holds the ``MAX_ACTIVE_STUDIES`` slots and why. On error both are null
+with ``queue_error`` set; the cards are unaffected.
+
 Honesty: unmeasurable values are null, never 0, and every NaN/inf is nulled
 by a JSON sanitizer (CONSTRAINT #4). Never raises: a top-level failure is an
 empty ``studies`` list with ``error`` set; one study's failure is that study
@@ -52,7 +58,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["compute_rule_studies", "clear_cache", "study_start", "read_study_legs",
+__all__ = ["compute_rule_studies", "clear_cache", "queue_block", "study_start", "read_study_legs",
            "count_legs_before_start", "sample_eta", "CACHE_TTL_SECONDS", "READ_STATES"]
 
 CACHE_TTL_SECONDS = 30.0
@@ -714,6 +720,59 @@ def _check_frozen_matches_study(frozen: Dict[str, Any], study: Any) -> None:
             raise ValueError("frozen under different entry profiles: it read the earlier arm definitions")
 
 
+def _split_reason(reason: Any) -> List[str]:
+    """``plan()`` joins a row's reasons with "; "; a code's own detail is in
+    parentheses and never contains "; "."""
+    if not isinstance(reason, str) or not reason.strip():
+        return []
+    return [p.strip() for p in reason.split("; ") if p.strip()]
+
+
+def queue_block() -> Dict[str, Any]:
+    """``{"queue", "slots", "queue_error"}`` for the payload, from
+    ``execution.rule_study_queue.plan()`` (read-only: it never writes an
+    activation record, a read or a setting). ``queue`` rows, in registered
+    order: ``study_id``, ``title``, ``doc_path``, ``position``, ``state``
+    (``queued`` | ``due`` | ``active`` | ``activation_unreadable`` |
+    ``activation_stale`` | ``activation_orphan``), ``reason`` (as ``plan()``
+    gives it) and ``reasons`` (split into codes such as
+    ``collection_not_built``, ``waiting_for_slot``, ``queued_behind:<id>``,
+    ``waiting_for:<id> (why)``), ``waits_for``, and from the activation record
+    ``activated_at``, ``start_date``, ``controls_in_force``. ``slots``:
+    ``max``, ``held``, ``holders`` (``study_id``, ``why``), ``over_cap``.
+    Never raises: on error both are null and ``queue_error`` says why."""
+    try:
+        from execution import rule_studies as rs
+        from execution import rule_study_queue as rsq
+
+        p = rsq.plan()
+        waits = {q.study_id: list(q.waits_for) for q in rs.STUDY_QUEUE}
+        records: Dict[str, Any] = {}
+        try:
+            for e in rs.resolved_queue():
+                records[e["queued"].study_id] = e.get("activation") or {}
+        except Exception:  # noqa: BLE001 -- the rows still carry activated_at/start_date
+            records = {}
+        rows = []
+        for r in p.get("rows") or []:
+            rec = records.get(r.get("study_id")) or {}
+            controls = rec.get("controls_in_force")
+            rows.append({
+                "study_id": r.get("study_id"), "title": r.get("title"), "doc_path": r.get("doc_path"),
+                "position": r.get("position"), "state": r.get("state"), "reason": r.get("reason"),
+                "reasons": _split_reason(r.get("reason")), "waits_for": waits.get(r.get("study_id"), []),
+                "activated_at": r.get("activated_at"), "start_date": r.get("start_date"),
+                "controls_in_force": dict(controls) if isinstance(controls, Mapping) else None,
+            })
+        holders = [{"study_id": h.get("study_id"), "why": h.get("why")} for h in p.get("holders") or []]
+        slots = {"max": p.get("max"), "held": len(holders), "holders": holders,
+                 "over_cap": bool(p.get("over_cap"))}
+        return {"queue": rows, "slots": slots, "queue_error": None}
+    except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6: an honest unavailable, never an empty queue
+        logger.warning("rule studies: queue unavailable: %s", exc)
+        return {"queue": None, "slots": None, "queue_error": f"queue unavailable: {type(exc).__name__}: {exc}"}
+
+
 def _compute(today: Optional[date], output_dir: Optional[str]) -> Dict[str, Any]:
     from execution import rule_studies as rs
     from execution import rule_study_read as rsr
@@ -725,6 +784,7 @@ def _compute(today: Optional[date], output_dir: Optional[str]) -> Dict[str, Any]
         "error": None,
         "studies": [],
     }
+    payload.update(queue_block())
     legs, legs_error, store = None, None, None
     try:
         from data.rule_shadow_store import RuleShadowStore
@@ -785,6 +845,7 @@ def compute_rule_studies(today: Optional[date] = None, output_dir: Optional[str]
                 "today_et": today.isoformat() if today is not None else None,
                 "error": f"rule studies unavailable: {type(exc).__name__}: {exc}",
                 "studies": [],
+                "queue": None, "slots": None, "queue_error": "rule studies unavailable",
             }  # a failure is not cached: the next request retries
         with _cache_lock:
             _cache[key] = (time.monotonic() + CACHE_TTL_SECONDS, copy.deepcopy(payload))

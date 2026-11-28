@@ -4,7 +4,8 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 import { RuleTests, estimatePace, newestFirst } from "./RuleTests";
 import { api } from "../api/client";
-import { MOCK_RULE_STUDIES, MOCK_RULE_STUDY_DETAIL, MOCK_RULE_STUDY_PROMOTIONS } from "../api/mock";
+import { MOCK_RULE_STUDIES, MOCK_RULE_STUDY_DETAIL, MOCK_RULE_STUDY_PROMOTIONS, MOCK_RULE_STUDY_QUEUES } from "../api/mock";
+import { holderWhyLabel, queueReasonLabel } from "../components/RuleStudyQueuePanel";
 import type { RuleStudy, RuleStudyDetailResponse } from "../api/types";
 import type { ReadableStudy } from "../components/RuleStudiesPanel";
 
@@ -607,3 +608,83 @@ describe("estimatePace", () => {
     expect((e as { reason: string }).reason).toMatch(reason);
   });
 });
+
+describe("RuleTests queue", () => {
+  it("shows who holds the slots and the queued studies in order, in plain English (default mock)", async () => {
+    renderAt();
+    const q = await screen.findByTestId("rule-study-queue");
+    expect(within(q).getByTestId("rule-study-slots")).toHaveTextContent("Slots: 2 of 2 held");
+    expect(within(q).getByTestId("slot-holder-s2_atr_stop")).toHaveTextContent("Collecting: its read is not frozen yet");
+    const rows = within(q).getAllByTestId(/^queue-row-/);
+    expect(rows.map((r) => r.getAttribute("data-testid"))).toEqual([
+      "queue-row-s4_extended_hours_entries", "queue-row-s6_sizing", "queue-row-s5_exit_rules",
+    ]);
+    const s4 = within(q).getByTestId("queue-row-s4_extended_hours_entries");
+    expect(s4).toHaveTextContent("Its collection code is not built yet");
+    expect(s4).toHaveTextContent("Waiting for a free slot");
+    expect(s4).toHaveTextContent("Not activated");
+    expect(within(q).getByTestId("queue-row-s6_sizing")).toHaveTextContent("Behind s4_extended_hours_entries in the queue");
+    expect(within(q).getByTestId("queue-row-s5_exit_rules")).toHaveTextContent("Waits for: s2_atr_stop");
+    // raw codes are not shown as such
+    expect(q).not.toHaveTextContent("collection_not_built");
+  });
+
+  it("shows an activation record: when, collection start and controls in force", async () => {
+    vi.spyOn(api, "getRuleStudies").mockResolvedValue({ ...MOCK_RULE_STUDIES.lab, ...pickQueue("activated") });
+    renderAt();
+    const act = await screen.findByTestId("queue-activation-s4_extended_hours_entries");
+    expect(act).toHaveTextContent("Collection starts");
+    expect(act).toHaveTextContent("PAPER_PIPELINE_ATR_STOP_MULTIPLE=2.5");
+    expect(screen.getByTestId("queue-state-s4_extended_hours_entries")).toHaveTextContent("Active");
+  });
+
+  it("a head waiting for another study to settle says which and why", async () => {
+    vi.spyOn(api, "getRuleStudies").mockResolvedValue({ ...MOCK_RULE_STUDIES.lab, ...pickQueue("waiting_for") });
+    renderAt();
+    const s5 = await screen.findByTestId("queue-row-s5_exit_rules");
+    expect(s5).toHaveTextContent("Waiting for s2_atr_stop to settle");
+    expect(s5).toHaveTextContent("its promotion is still pending");
+  });
+
+  it("an unreadable activation record is shown as holding a slot", async () => {
+    vi.spyOn(api, "getRuleStudies").mockResolvedValue({ ...MOCK_RULE_STUDIES.lab, ...pickQueue("unreadable") });
+    renderAt();
+    expect(await screen.findByTestId("queue-state-s4_extended_hours_entries")).toHaveTextContent(
+      "Activation record unreadable: it holds a slot"
+    );
+    expect(screen.getByTestId("slot-holder-s4_extended_hours_entries")).toHaveTextContent("JSONDecodeError");
+  });
+
+  it("an unreadable queue is said so, never shown as an empty queue", async () => {
+    vi.spyOn(api, "getRuleStudies").mockResolvedValue({ ...MOCK_RULE_STUDIES.lab, ...pickQueue("unavailable") });
+    renderAt();
+    expect(await screen.findByTestId("rule-study-queue-unavailable")).toHaveTextContent("Permission denied");
+    expect(screen.queryByTestId("rule-study-queue-table")).not.toBeInTheDocument();
+  });
+
+  it("an older backend with no queue keys shows no queue section", async () => {
+    const { queue: _q, slots: _s, queue_error: _e, ...old } = MOCK_RULE_STUDIES.lab;
+    vi.spyOn(api, "getRuleStudies").mockResolvedValue(old);
+    renderAt();
+    await screen.findByTestId("rule-tests-rail");
+    expect(screen.queryByTestId("rule-study-queue")).not.toBeInTheDocument();
+  });
+
+  it("labels reason codes and holders", () => {
+    expect(queueReasonLabel("waiting_for:s2_atr_stop")).toBe(
+      "Waiting for s2_atr_stop to settle (its read frozen and its adoption decided)"
+    );
+    expect(queueReasonLabel("something_new")).toBe("something_new");
+    expect(holderWhyLabel({ study_id: "x", why: "collecting (read_stale (arms changed))" })).toBe(
+      "Collecting: its frozen read is stale"
+    );
+    expect(holderWhyLabel({ study_id: "x", why: "activation_orphan: no definition" })).toMatch(/^Activation record without/);
+  });
+});
+
+function pickQueue(k: keyof typeof MOCK_RULE_STUDY_QUEUES) {
+  const { queue, slots, queue_error } = MOCK_RULE_STUDY_QUEUES[k] as {
+    queue?: unknown; slots?: unknown; queue_error?: unknown;
+  };
+  return { queue, slots, queue_error } as Pick<typeof MOCK_RULE_STUDIES.lab, "queue" | "slots" | "queue_error">;
+}

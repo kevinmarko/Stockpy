@@ -11,6 +11,7 @@ import { MOCK_MODE } from "./mockMode";
 import { ApiError, ForecastBackfillConflictError, JobConflictError, JobsListResponse } from "./types";
 import type {
   DiagnosticCard, DiagnosticsIndex, ExperimentCurvePoint, ExperimentDetail, ExperimentRow, ExperimentTrade, ExperimentsSnapshot,
+  M1Block, M1Blinding, RuleStudyQueueRow, RuleStudySlots,
 } from "./types"; // FE-2
 import type { EntryDecisionComparison, EntryDecisionGroup, EntryDecisionsResponse, RuleStudiesResponse, RuleStudy, RuleStudySampleEta, SampleEtaRow, RuleStudyDetailResponse, RuleStudyEntryRow, RuleStudyPromotionsResponse, RuleStudyRollbackResult, ForwardTestSnapshot, KellyPace, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
   RetrospectiveTradeRecord,
@@ -9732,9 +9733,103 @@ const RS_READ_POINT_PROGRESS: RuleStudy["progress"] = {
 
 const RS_FROZEN_PATH = "~/.stockpy_local/output/rule_studies/s2_atr_stop_read.json";
 
-function ruleStudiesPayload(studies: RuleStudy[], error: string | null = null): RuleStudiesResponse {
-  return { generated_at: RS_GENERATED_AT, today_et: "2026-11-24", error, studies };
+// ── The rule-study queue (pilots/rule_studies.py::queue_block; D1 PR 3) ──
+// Default = the live shape after PR 2: S2 and S3 hold both slots; S4 heads the queue with no
+// collection code yet, so S6 and S5 wait behind it (strict registered order).
+function rsQueueRow(over: Partial<RuleStudyQueueRow> & Pick<RuleStudyQueueRow, "study_id" | "position">): RuleStudyQueueRow {
+  return {
+    title: over.study_id,
+    doc_path: `docs/experiments/${over.study_id}.md`,
+    state: "queued",
+    reason: null,
+    reasons: [],
+    waits_for: [],
+    activated_at: null,
+    start_date: null,
+    controls_in_force: null,
+    ...over,
+  };
 }
+
+const RS_Q_S4 = { study_id: "s4_extended_hours_entries", position: 1,
+  title: "S4: defer extended-hours BUYs to the next regular open", doc_path: "docs/experiments/s4_extended_hours_entries.md" };
+const RS_Q_S6 = { study_id: "s6_sizing", position: 2,
+  title: "S6: Kelly lower-bound weight against the flat probe weight", doc_path: "docs/experiments/s6_sizing.md" };
+const RS_Q_S5 = { study_id: "s5_exit_rules", position: 3, waits_for: ["s2_atr_stop"],
+  title: "S5: trailing stop and time stop against the 2.5x ATR stop", doc_path: "docs/experiments/s5_exit_rules.md" };
+
+const RS_QUEUE_DEFAULT: RuleStudyQueueRow[] = [
+  rsQueueRow({ ...RS_Q_S4, reason: "collection_not_built; waiting_for_slot", reasons: ["collection_not_built", "waiting_for_slot"] }),
+  rsQueueRow({ ...RS_Q_S6, reason: "queued_behind:s4_extended_hours_entries; collection_not_built",
+    reasons: ["queued_behind:s4_extended_hours_entries", "collection_not_built"] }),
+  rsQueueRow({ ...RS_Q_S5, reason: "queued_behind:s4_extended_hours_entries; collection_not_built",
+    reasons: ["queued_behind:s4_extended_hours_entries", "collection_not_built"] }),
+];
+
+const RS_SLOTS_DEFAULT: RuleStudySlots = {
+  max: 2, held: 2, over_cap: false,
+  holders: [
+    { study_id: "s2_atr_stop", why: "collecting (no_frozen_read)" },
+    { study_id: "s3_entry_rules", why: "collecting (no_frozen_read)" },
+  ],
+};
+
+function ruleStudiesPayload(studies: RuleStudy[], error: string | null = null): RuleStudiesResponse {
+  return {
+    generated_at: RS_GENERATED_AT, today_et: "2026-11-24", error, studies,
+    queue: error ? null : RS_QUEUE_DEFAULT, slots: error ? null : RS_SLOTS_DEFAULT,
+    queue_error: error ? "rule studies unavailable" : null,
+  };
+}
+
+/** Queue shapes for the Rule Tests queue panel: one study activated (with its record), a head
+ *  waiting for another study to settle, an unreadable activation record holding a slot, the
+ *  queue unreadable, and an older backend with no queue keys at all. */
+export const MOCK_RULE_STUDY_QUEUES = {
+  activated: {
+    ...ruleStudiesPayload([]),
+    queue: [
+      rsQueueRow({ ...RS_Q_S4, state: "active", activated_at: "2027-05-07T22:15:00+00:00", start_date: "2027-05-08",
+        controls_in_force: { PAPER_PIPELINE_ATR_STOP_MULTIPLE: 2.5, PAPER_PIPELINE_PROBE_WEIGHT: 0.02 } }),
+      rsQueueRow({ ...RS_Q_S6, reason: "collection_not_built; waiting_for_slot", reasons: ["collection_not_built", "waiting_for_slot"] }),
+      rsQueueRow({ ...RS_Q_S5, reason: "queued_behind:s6_sizing; collection_not_built",
+        reasons: ["queued_behind:s6_sizing", "collection_not_built"] }),
+    ],
+    slots: { max: 2, held: 2, over_cap: false, holders: [
+      { study_id: "s3_entry_rules", why: "collecting (no_frozen_read)" },
+      { study_id: "s4_extended_hours_entries", why: "collecting (no_frozen_read)" },
+    ] },
+  },
+  waiting_for: {
+    ...ruleStudiesPayload([]),
+    queue: [
+      rsQueueRow({ ...RS_Q_S4, state: "active", activated_at: "2027-05-07T22:15:00+00:00", start_date: "2027-05-08" }),
+      rsQueueRow({ ...RS_Q_S6, state: "active", activated_at: "2027-09-03T22:15:00+00:00", start_date: "2027-09-04" }),
+      rsQueueRow({ ...RS_Q_S5, reason: "waiting_for:s2_atr_stop (read frozen, its promotion is still pending); waiting_for_slot",
+        reasons: ["waiting_for:s2_atr_stop (read frozen, its promotion is still pending)", "waiting_for_slot"] }),
+    ],
+    slots: { max: 2, held: 2, over_cap: false, holders: [
+      { study_id: "s4_extended_hours_entries", why: "collecting (no_frozen_read)" },
+      { study_id: "s6_sizing", why: "collecting (no_frozen_read)" },
+    ] },
+  },
+  unreadable: {
+    ...ruleStudiesPayload([]),
+    queue: [
+      rsQueueRow({ ...RS_Q_S4, state: "activation_unreadable", reason: "JSONDecodeError: Expecting value: line 1 column 1 (char 0)",
+        reasons: ["JSONDecodeError: Expecting value: line 1 column 1 (char 0)"] }),
+      rsQueueRow({ ...RS_Q_S6, reason: "collection_not_built; waiting_for_slot", reasons: ["collection_not_built", "waiting_for_slot"] }),
+      rsQueueRow({ ...RS_Q_S5, reason: "queued_behind:s6_sizing; collection_not_built", reasons: ["queued_behind:s6_sizing", "collection_not_built"] }),
+    ],
+    slots: { max: 2, held: 2, over_cap: false, holders: [
+      { study_id: "s3_entry_rules", why: "collecting (read_unreadable (JSONDecodeError))" },
+      { study_id: "s4_extended_hours_entries", why: "activation_unreadable: JSONDecodeError: Expecting value: line 1 column 1 (char 0)" },
+    ] },
+  },
+  unavailable: { ...ruleStudiesPayload([]), queue: null, slots: null,
+    queue_error: "queue unavailable: PermissionError: [Errno 13] Permission denied: 'rule_studies'" },
+  absent: { generated_at: RS_GENERATED_AT, today_et: "2026-11-24", error: null, studies: [] },
+} satisfies Record<string, RuleStudiesResponse>;
 
 /** S3 (entry study, re-based: arm A = no caps, B..G each put one rule back): plans in
  *  sessions, not entries; one arm (B, sector cap 2 back on) has legs since the re-base. */
@@ -10415,6 +10510,94 @@ function fe2Row(over: Partial<ExperimentRow> & Pick<ExperimentRow, "sleeve_id" |
   };
 }
 
+// ── M1 (module sleeves vs the random control; pilots/experiments.py::build_m1_block) ──
+// The 18 registered modules (execution/module_sleeve_study.py::M1_MODULES).
+const M1_MODULES = [
+  "aroon_trend", "cross_sectional_momentum", "dividend_quality", "edge_garch", "forecast_alignment", "graham_value",
+  "lgbm_ranker", "macd_momentum", "macro_regime", "multifactor", "news_catalyst", "regime_multiplier",
+  "relative_strength", "rsi2_mean_reversion", "rsi_extremes", "sector_quality_rank", "sortino_drawdown",
+  "timeseries_momentum",
+];
+const M1_DROPPED = { entry_ts_unknown: 0, before_registration: 0, still_open: 0, not_long: 0, exit_ts_unknown: 0, return_unmeasured: 0 };
+
+export const MOCK_M1_BLINDING: M1Blinding = {
+  blinded: true, basis: "seen_before_m1", as_of_cutoff: "2026-11-27", m1_read_state: "not_frozen", detail: null,
+  note: "M1 is collecting (docs/experiments/m1_module_sleeves.md): module-sleeve outcomes are shown only for trips entered on or before 2026-11-27, data already seen when M1 was registered. Later trips are M1's sample and stay hidden until its read is frozen; their count is shown, not their outcome.",
+};
+
+function m1Base(over: Partial<M1Block>): M1Block {
+  return {
+    study_id: "m1_module_sleeves", doc_path: "docs/experiments/m1_module_sleeves.md",
+    read_state: "collecting", read_state_detail: null,
+    registered_on: "2026-11-27", first_entry_date: "2026-11-28", hard_stop: "2027-11-26",
+    planned_n: 120, floor_n: 60, m: 18, control_id: "module/control_random",
+    blinding: MOCK_M1_BLINDING, progress: null, verdicts: null, read: null,
+    ...over,
+  };
+}
+
+/** Pre-freeze: counts and dates only (no mean, difference or p). */
+export const MOCK_M1_COLLECTING: M1Block = m1Base({
+  progress: {
+    today_et: "2026-12-10", weeks_elapsed: 1.7, weeks_to_hard_stop: 50.1,
+    read_point: { d_star: null, read_day: null, reason: null, reached: false },
+    control_eta: {
+      unit: "round trips", n: 14, planned_n: 120, progress: 14 / 120, reached: false, window_days: 13,
+      window_start: "2026-11-28", window_end: "2026-12-10", window_entries: 14, rate_per_week: 7.538,
+      eta_date: "2027-02-17", eta_unavailable_reason: null, after_hard_stop: false, hard_stop_date: "2027-11-26",
+      unparsed_dates: 0,
+    },
+    sleeves: [
+      ...M1_MODULES.map((m, i) => ({
+        strategy_id: `module/${m}`, module: m, is_control: false, n: (i * 5) % 13, planned_n: 120, floor_n: 60,
+        dropped: { ...M1_DROPPED, still_open: i % 3 },
+      })),
+      { strategy_id: "module/control_random", module: null, is_control: true, n: 14, planned_n: 120, floor_n: 60,
+        dropped: { ...M1_DROPPED, still_open: 2 } },
+    ],
+    not_registered: {},
+  },
+});
+
+/** Frozen: the verdicts from m1_read.json only (d_pct / mean_pct are percent points). */
+export const MOCK_M1_FROZEN: M1Block = m1Base({
+  read_state: "frozen",
+  blinding: { blinded: false, basis: "all_trips", as_of_cutoff: null, m1_read_state: "frozen", detail: null, note: null },
+  verdicts: M1_MODULES.map((m, i) => ({
+    module: m, strategy_id: `module/${m}`,
+    verdict: m === "cross_sectional_momentum" ? "PASS" : i % 5 === 4 ? "UNDERPOWERED" : "NOT_DETECTED",
+    verdict_reason: m === "cross_sectional_momentum"
+      ? "Holm-adjusted p 0.0210 < 0.05 and D > 0"
+      : i % 5 === 4 ? "48 trips, under the 60 floor: not measured"
+        : "no edge detected at this n (minimum detectable about 3.7 points per trip); not evidence that the module does not work",
+    n: i % 5 === 4 ? 48 : 120 + i, n_control: 120,
+    mean_pct: i % 5 === 4 ? null : 0.4 + i * 0.05, d_pct: i % 5 === 4 ? null : m === "cross_sectional_momentum" ? 4.1 : 0.2 - i * 0.03,
+    p_holm: i % 5 === 4 ? null : m === "cross_sectional_momentum" ? 0.021 : 1.0,
+  })),
+  read: {
+    read_day: "2027-03-05", read_point_reason: "control_reached_planned_n", frozen_at: "2027-03-08T23:15:04+00:00",
+    frozen_read_path: "~/.stockpy_local/output/module_sleeves/m1_read.json", passing: ["cross_sectional_momentum"],
+    underpowered: ["forecast_alignment", "multifactor", "rsi_extremes"], alpha: 0.05, control_n: 120,
+    control_mean_pct: 0.31, report_only: true,
+  },
+});
+
+/** The trades could not be read and no read is frozen: no counts, never zeros. */
+export const MOCK_M1_UNAVAILABLE: M1Block = m1Base({
+  read_state: "data_unavailable",
+  read_state_detail: "module sleeve trades unreadable: OperationalError: database is locked",
+});
+
+/** The read file exists but is not a usable read: the blinding stays on; progress still shows. */
+export const MOCK_M1_FROZEN_UNREADABLE: M1Block = {
+  ...MOCK_M1_COLLECTING,
+  read_state: "frozen_unreadable",
+  read_state_detail: "~/.stockpy_local/output/module_sleeves/m1_read.json: registered module list differs",
+  blinding: { ...MOCK_M1_BLINDING, m1_read_state: "frozen_unreadable", detail: "registered module list differs" },
+};
+
+const M1_ROW_BLIND = { basis: "seen_before_m1", as_of_cutoff: "2026-11-27" } as const;
+
 export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
   generated_at: "2026-11-26T19:05:00+00:00",
   basis_note:
@@ -10470,9 +10653,10 @@ export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
       n_closed: 31, n_open: 2, n_needed: 10, n_unit: "trades", n_needed_basis: "min_n.sharpe",
       progress: 1.0, eta_date: null, eta_reason: "reached",
       win_rate: 0.58, expectancy_pct: 0.009, sharpe_proxy: 1.31, total_realized_pnl: 212.4,
-      metrics_n: 31, metrics_reason: null,
+      metrics_n: 27, metrics_reason: MOCK_M1_BLINDING.note ?? null,
       control: { sleeve_id: "module/control_random", excess_pct: 0.004, reason: null },
-      status: "ready", budget: 5000,
+      status: "ready", status_reason: "min_n.sharpe reached on trips entered on or before 2026-11-27 (already seen): sharpe_proxy is measurable (not a read point)",
+      budget: 5000, ...M1_ROW_BLIND, n_withheld: 4,
     }),
     fe2Row({
       sleeve_id: "module/lowvol", family: "module_sleeve", group: "modules", ledger: "main",
@@ -10481,7 +10665,7 @@ export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
       win_rate: null, expectancy_pct: null, sharpe_proxy: null, total_realized_pnl: 12.0,
       metrics_n: 3, metrics_reason: "3 closed trades; rate metrics need at least 10.",
       control: { sleeve_id: "module/control_random", excess_pct: null, reason: "Too few closed trades to compare with the control." },
-      status: "collecting", budget: 5000,
+      status: "collecting", budget: 5000, ...M1_ROW_BLIND, n_withheld: 0,
     }),
     fe2Row({
       sleeve_id: "module/value", family: "module_sleeve", group: "modules", ledger: "main",
@@ -10497,18 +10681,19 @@ export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
       n_closed: 22, n_open: 1, n_needed: 10, n_unit: "trades", n_needed_basis: "min_n.sharpe",
       progress: 1.0, eta_date: null, eta_reason: "reached",
       win_rate: 0.41, expectancy_pct: -0.003, sharpe_proxy: -0.4, total_realized_pnl: -64.0,
-      metrics_n: 22, metrics_reason: null,
+      metrics_n: 20, metrics_reason: MOCK_M1_BLINDING.note ?? null,
       control: { sleeve_id: "module/control_random", excess_pct: -0.002, reason: null },
-      status: "ready", budget: 5000,
+      status: "ready", status_reason: "min_n.sharpe reached on trips entered on or before 2026-11-27 (already seen): sharpe_proxy is measurable (not a read point)",
+      budget: 5000, ...M1_ROW_BLIND, n_withheld: 2,
     }),
     fe2Row({
       sleeve_id: "module/control_random", family: "module_sleeve", group: "modules", ledger: "main",
       n_closed: 29, n_open: 2, n_needed: 10, n_unit: "trades", n_needed_basis: "min_n.sharpe",
       progress: 1.0, eta_date: null, eta_reason: "reached",
       win_rate: 0.5, expectancy_pct: 0.005, sharpe_proxy: 0.6, total_realized_pnl: 55.1,
-      metrics_n: 29, metrics_reason: null,
+      metrics_n: 26, metrics_reason: MOCK_M1_BLINDING.note ?? null,
       control: null, status: "control", status_reason: "The seeded random control the module sleeves are compared with.",
-      budget: 5000,
+      budget: 5000, ...M1_ROW_BLIND, n_withheld: 3, m1_trips: 14,
     }),
     fe2Row({
       sleeve_id: "forward_test/spy_timing/trend_filter", family: "forward_test", group: "forward_tests", ledger: "main",
@@ -10675,6 +10860,19 @@ export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
     // A family whose row builder raised: its rows are missing, the others are intact.
     "rows:shadow_arm": { ok: false, reason: "RuntimeError: shadow ledger read failed" },
   },
+  m1: MOCK_M1_COLLECTING,
+};
+
+/** After M1's read froze: module rows carry the verdict and full-sample figures (basis all_trips). */
+export const MOCK_EXPERIMENTS_M1_FROZEN: ExperimentsSnapshot = {
+  ...MOCK_EXPERIMENTS,
+  m1: MOCK_M1_FROZEN,
+  rows: MOCK_EXPERIMENTS.rows.map((r) =>
+    r.family === "module_sleeve"
+      ? { ...r, basis: "all_trips", as_of_cutoff: null, n_withheld: null, metrics_n: r.n_closed,
+          metrics_reason: null, status_reason: r.status === "control" ? r.status_reason : null }
+      : r
+  ),
 };
 
 /** Honest cold-start shape: nothing reads, every source failed. */
@@ -10691,6 +10889,7 @@ export const MOCK_EXPERIMENTS_EMPTY: ExperimentsSnapshot = {
   sources: { paper_outcomes: { ok: false, reason: "paper outcomes unavailable: OperationalError: no such table" } },
   // pilots/experiments.py::_empty: the whole route fell back; `error` carries the reason.
   error: "experiments could not be computed: OperationalError: database is locked",
+  m1: MOCK_M1_UNAVAILABLE,
 };
 
 /** Lab ledger availability unknown (`started: null`) with a readable lab, and an unavailable shadow ledger. */
@@ -10750,6 +10949,8 @@ export const MOCK_EXPERIMENT_DETAILS: Record<string, ExperimentDetail> = {
   "module/momentum": fe2Detail({
     sleeve_id: "module/momentum",
     family: "module_sleeve",
+    reason: "4 close(s) entered after 2026-11-27 withheld until M1's read is frozen (M1's sample); trades and curves cover already-seen trips only",
+    m1_blinding: { ...MOCK_M1_BLINDING, n_withheld: 4 },
     curve_skipped: 2,
     trades: fe2Trades(6),
     equity_curve: fe2Curve([41.3, 60.1, 55.0, 92.4, 150.2, 212.4]),
@@ -11183,6 +11384,8 @@ export const mockApi = {
       return {
         generated_at: new Date().toISOString(),
         since: since ?? null,
+        // M1 is collecting: the module sleeves' figures cover already-seen trips only.
+        m1_blinding: MOCK_M1_BLINDING,
         min_n: { stats: 5, sharpe: 10, ic: 10 },
         strategies: [
           { strategy_id: "main_pipeline", family: "main_pipeline", n_closed: 31, n_open: 4,
@@ -11192,7 +11395,8 @@ export const mockApi = {
           { strategy_id: "module/momentum", family: "module_sleeve", n_closed: 18, n_open: 2,
             win_rate: 0.611, expectancy_pct: 0.0094, median_hold_days: 2, sharpe_proxy: 1.31,
             trades_per_day: 1.4, total_realized_pnl: 96.1, first_trade: "2026-11-03", last_trade: "2026-11-21",
-            reason: null },
+            reason: "5 later round trip(s) withheld until M1's read is frozen; figures are over trips entered on or before 2026-11-27 (already seen)",
+            basis: "seen_before_m1", as_of_cutoff: "2026-11-27", n_closed_total: 23, n_withheld: 5 },
           { strategy_id: "module/value", family: "module_sleeve", n_closed: 7, n_open: 1,
             win_rate: 0.429, expectancy_pct: -0.0031, median_hold_days: 4, sharpe_proxy: null,
             trades_per_day: 0.6, total_realized_pnl: -12.8, first_trade: "2026-11-05", last_trade: "2026-11-20",
@@ -11213,7 +11417,8 @@ export const mockApi = {
         modules: [
           { module: "momentum",
             sleeve: { strategy_id: "module/momentum", n_closed: 18, win_rate: 0.611, expectancy_pct: 0.0094,
-              excess_vs_control_pct: 0.0086, reason: null },
+              excess_vs_control_pct: 0.0086, reason: null,
+              basis: "seen_before_m1", as_of_cutoff: "2026-11-27", n_closed_total: 23, n_withheld: 5, control_n_withheld: 4 },
             pipeline_attribution: { n: 31, spearman_ic: 0.18, top_tercile_expectancy_pct: 0.012,
               bottom_tercile_expectancy_pct: -0.002, reason: null } },
           { module: "value",

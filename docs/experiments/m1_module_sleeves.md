@@ -215,3 +215,26 @@ verdict (`validation/harness.py`'s gate still applies).
   - **Screens (operator answer, 2026-11-27).** Until this read is frozen, the module-sleeve screens
     will show module-vs-control numbers only on trips entered by 2026-11-27, labelled as already-seen
     data (a later PR, server-side).
+- 2026-11-28: **the screens are blinded server-side (operator answer 5; study automation D1 PR 3).**
+  No M1 outcome was read to write this note. Nothing above is edited by it. Until
+  `OUTPUT_DIR/module_sleeves/m1_read.json` exists and is this study's read, every API response that
+  serves module-sleeve outcomes computes them only over round trips **entered on an ET date on or
+  before 2026-11-27**, and labels them (`basis: "seen_before_m1"`, `as_of_cutoff: "2026-11-27"`, or an
+  `m1_blinding` block). Later trips are M1's sample: their count is shown, their outcome is not. The
+  cutoff and the frozen check live in one place, `execution/module_sleeve_study.py` (`BLIND_CUTOFF`,
+  `frozen_state`, `blinding`, `withhold`). A read file that exists but is not a usable M1 read keeps the
+  blinding on, and so does any failure of the check (fail closed). A trip with no entry time is withheld.
+  The blinded responses: `GET /strategy/paper-outcomes`; `GET /strategy/experiments` (module rows; it
+  also gains an `m1` block: progress counts before the freeze, the verdicts from the frozen file after);
+  `GET /strategy/experiments/detail` for a `module/*` sleeve (trades, its curve and the control's curve);
+  `GET /pilots/paper-broker/closed-trades` and the closed trades in
+  `GET /pilots/paper-broker/positions/{symbol}/detail` (a later module trip is listed with its P&L,
+  return, exit price and exit quote null); `GET /diagnostics/sleeve_ic` (withheld whole: its window is
+  recent sleeve trips); `GET /strategy/dynamic-weights` and the state API's `GET /state` (each module's
+  paper excess, paper factor and the reason text quoting them are null). The dynamic weights' machine
+  input is not blinded (operator): `signals/dynamic_weights.py` still reads every trip, so the live
+  weights, which those served payloads still show, move with M1's sample. Not blinded, by design:
+  the hand-run CLIs `scripts/paper_outcome_report.py` and `scripts/sleeve_ic_crosscheck.py`, the order
+  blotter's fill prices, open positions' marks, and the account-wide realized totals of
+  `GET /pilots/paper-broker/portfolio` (all strategies together). The walkthrough
+  `.claude/study_automation_d1_pr3_walkthrough.md` lists why each of these is or is not a leak.

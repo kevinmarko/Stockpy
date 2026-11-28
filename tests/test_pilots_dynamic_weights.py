@@ -165,7 +165,11 @@ class TestReader:
                 roots.update(a.name.split(".")[0] for a in n.names)
             elif isinstance(n, ast.ImportFrom) and n.level == 0 and n.module:
                 roots.add(n.module.split(".")[0])
-        assert roots <= {"__future__", "json", "logging", "math", "pathlib", "typing"}
+        assert roots <= {"__future__", "json", "logging", "math", "pathlib", "typing", "execution"}
+        # execution is only the lazy, function-local M1 blinding helper.
+        top = {(n.module or "").split(".")[0] for n in tree.body if isinstance(n, ast.ImportFrom)}
+        top |= {a.name.split(".")[0] for n in tree.body if isinstance(n, ast.Import) for a in n.names}
+        assert "execution" not in top
 
 
 class TestEndpoint:

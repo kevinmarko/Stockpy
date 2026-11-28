@@ -245,7 +245,9 @@ def _main_db_url(db_url: Optional[str]) -> Optional[str]:
 def _load_paper_outcomes(db_url: Optional[str]) -> Dict[str, Any]:
     from pilots.paper_outcomes import compute_paper_outcomes
 
-    return compute_paper_outcomes(db_url=_main_db_url(db_url), include_kelly_pace=False)
+    # blind_m1: module rows show figures over trips entered by M1's cutoff only
+    # until its read is frozen (operator answer 5).
+    return compute_paper_outcomes(db_url=_main_db_url(db_url), include_kelly_pace=False, blind_m1=True)
 
 
 def _load_readiness() -> Dict[str, Any]:
@@ -374,6 +376,96 @@ def _release(store: Any) -> None:
 
 
 # ---------------------------------------------------------------------------
+# M1 (docs/experiments/m1_module_sleeves.md): progress before the freeze, the
+# frozen verdicts after. A GET never computes a mean, a difference or a p: it
+# calls execution.module_sleeve_study.progress (counts and dates only) or reads
+# the frozen file m1_read.json, which only scripts/module_sleeve_read.py writes.
+# ---------------------------------------------------------------------------
+M1_READ_STATES = ("collecting", "frozen", "frozen_unreadable", "data_unavailable")
+_M1_VERDICT_KEYS = ("verdict", "verdict_reason", "n", "n_control", "mean_pct", "d_pct", "p_holm")
+
+
+def _m1_unavailable(reason: str) -> Dict[str, Any]:
+    return {"study_id": "m1_module_sleeves", "doc_path": "docs/experiments/m1_module_sleeves.md",
+            "read_state": "data_unavailable", "read_state_detail": reason,
+            "registered_on": None, "first_entry_date": None, "hard_stop": None,
+            "planned_n": None, "floor_n": None, "m": None, "control_id": CONTROL_MODULE_ID,
+            "blinding": {"blinded": True, "basis": "seen_before_m1", "as_of_cutoff": "2026-11-27",
+                         "m1_read_state": None, "detail": reason,
+                         "note": "M1's state is unavailable: module-sleeve outcomes stay blinded."},
+            "progress": None, "verdicts": None, "read": None}
+
+
+def _m1_progress_view(prog: Mapping[str, Any], m1: Any) -> Dict[str, Any]:
+    sleeves = []
+    for sid in m1.sleeve_ids():
+        sl = (prog.get("sleeves") or {}).get(sid) or {}
+        dropped = sl.get("dropped") if isinstance(sl.get("dropped"), Mapping) else {}
+        sleeves.append({"strategy_id": sid, "module": None if sid == m1.CONTROL_ID else sid[len(MODULE_PREFIX):],
+                        "is_control": sid == m1.CONTROL_ID, "n": _count(sl.get("n")),
+                        "planned_n": _count(sl.get("planned_n")), "floor_n": _count(sl.get("floor_n")),
+                        "dropped": {str(k): _count(v) for k, v in dropped.items()}})
+    return {"today_et": prog.get("today_et"), "weeks_elapsed": _fin(prog.get("weeks_elapsed")),
+            "weeks_to_hard_stop": _fin(prog.get("weeks_to_hard_stop")),
+            "read_point": prog.get("read_point"), "control_eta": prog.get("control_eta"),
+            "sleeves": sleeves, "not_registered": dict(prog.get("not_registered") or {})}
+
+
+def build_m1_block(m1: Any, *, today: Any, state: Mapping[str, Any],
+                   rows_loader: Callable[[], Any]) -> Dict[str, Any]:
+    """The Experiments ``m1`` block (pure but for ``rows_loader``). Never raises."""
+    out = _m1_unavailable("not built")
+    out.update(registered_on=m1.REGISTERED_ON.isoformat(), first_entry_date=m1.FIRST_ENTRY_DATE.isoformat(),
+               hard_stop=m1.HARD_STOP.isoformat(), planned_n=m1.PLANNED_N, floor_n=m1.FLOOR_N, m=m1.M1_M,
+               control_id=m1.CONTROL_ID, read_state_detail=None, blinding=m1.blinding(state=state))
+    if state.get("frozen"):
+        rd = state.get("read") or {}
+        results = rd.get("results") if isinstance(rd.get("results"), Mapping) else {}
+        out["read_state"] = "frozen"
+        out["verdicts"] = [
+            {"module": mod, "strategy_id": (results.get(mod) or {}).get("strategy_id") or f"{MODULE_PREFIX}{mod}",
+             **{k: (results.get(mod) or {}).get(k) for k in _M1_VERDICT_KEYS}}
+            for mod in (rd.get("modules") or [])]
+        ctrl = rd.get("control") if isinstance(rd.get("control"), Mapping) else {}
+        out["read"] = {"read_day": rd.get("read_day"), "read_point_reason": rd.get("read_point_reason"),
+                       "frozen_at": rd.get("frozen_at"), "frozen_read_path": state.get("path"),
+                       "passing": list(rd.get("passing") or []), "underpowered": list(rd.get("underpowered") or []),
+                       "alpha": rd.get("alpha"), "control_n": _count(ctrl.get("n")),
+                       "control_mean_pct": _fin(ctrl.get("mean_pct")), "report_only": rd.get("report_only")}
+        return out
+    if state.get("state") == "frozen_unreadable":
+        out["read_state"] = "frozen_unreadable"
+        out["read_state_detail"] = f"{state.get('path')}: {state.get('detail')}"
+    try:
+        trip_set = m1.study_trips(rows_loader())
+        out["progress"] = _m1_progress_view(m1.progress(trip_set, today), m1)
+        if out["read_state"] != "frozen_unreadable":
+            out["read_state"] = "collecting"
+    except Exception as exc:  # noqa: BLE001 -- counts unavailable; never a 0
+        if out["read_state"] != "frozen_unreadable":
+            out["read_state"] = "data_unavailable"
+            out["read_state_detail"] = f"module sleeve trades unreadable: {_err(exc)}"
+        else:
+            out["read_state_detail"] = _join(out["read_state_detail"], f"trades unreadable: {_err(exc)}")
+    return out
+
+
+def _load_m1(db_url: Optional[str], now: Optional[datetime]) -> Dict[str, Any]:
+    from execution import module_sleeve_study as m1
+
+    def _rows() -> Any:
+        from data.paper_account_store import PaperAccountStore
+
+        store = PaperAccountStore(_main_db_url(db_url), readonly=True, shared_engine=True)
+        try:
+            return m1.load_rows(store)
+        finally:
+            _release(store)
+
+    return build_m1_block(m1, today=m1.today_et(now), state=m1.frozen_state(), rows_loader=_rows)
+
+
+# ---------------------------------------------------------------------------
 # composition (pure: payloads in, payload out)
 # ---------------------------------------------------------------------------
 def _blank_row(sleeve_id: str, family: str, group: Optional[str], ledger: str) -> Dict[str, Any]:
@@ -387,6 +479,10 @@ def _blank_row(sleeve_id: str, family: str, group: Optional[str], ledger: str) -
         "control": {"sleeve_id": None, "excess_pct": None, "reason": None},
         "status": "collecting", "status_reason": None, "verdict": None, "verdict_reason": None,
         "budget": _budget(family), "doc_path": None,
+        # M1 (module sleeves only; null on every other row): the figures' basis while
+        # M1's read is not frozen, withheld trip counts, M1 trips and the frozen verdict.
+        "basis": None, "as_of_cutoff": None, "n_withheld": None,
+        "m1_trips": None, "m1_verdict": None, "m1_verdict_reason": None,
     }
 
 
@@ -456,12 +552,23 @@ def _sleeve_rows_from_outcomes(po: Mapping[str, Any], family: str) -> List[Dict[
 
 
 def _module_rows(po: Optional[Mapping[str, Any]], po_err: Optional[str],
-                 planned: Optional[Mapping[str, Optional[str]]] = None) -> List[Dict[str, Any]]:
+                 planned: Optional[Mapping[str, Optional[str]]] = None,
+                 m1: Optional[Mapping[str, Any]] = None) -> List[Dict[str, Any]]:
     """Module sleeves from the ledger, plus every sleeve the module-sleeve step
     planned (``planned``: ``{strategy_id: skip_reason}``) that has no ledger row
-    yet, so a newly registered signal module appears before its first fill."""
+    yet, so a newly registered signal module appears before its first fill.
+
+    M1 blinding (operator answer 5): ``paper_outcomes`` was loaded with
+    ``blind_m1=True``, so until M1's read is frozen every rate metric and the
+    excess over the control cover only trips entered by the cutoff
+    (``basis`` / ``as_of_cutoff``; ``metrics_n`` counts them). ``n_closed`` is
+    every closed round trip (a count, never an outcome). ``m1_trips`` /
+    ``m1_verdict`` come from the ``m1`` block (counts before the freeze, the
+    frozen verdict after)."""
     if po is None or po_err:
         return []
+    blind = po.get("m1_blinding") if isinstance(po.get("m1_blinding"), Mapping) else None
+    m1_trips, m1_verdicts = _m1_row_index(m1)
     min_n = _count((po.get("min_n") or {}).get("sharpe"))
     excess_by_sid: Dict[str, Mapping[str, Any]] = {}
     for m in po.get("modules") or []:
@@ -474,7 +581,8 @@ def _module_rows(po: Optional[Mapping[str, Any]], po_err: Optional[str],
         st = ledger_rows.get(sid)
         row = _blank_row(sid, "module_sleeve", "modules", "main")
         if st is not None:
-            row["n_closed"] = _count(st.get("n_closed"))
+            total = _count(st.get("n_closed_total"))
+            row["n_closed"] = total if total is not None else _count(st.get("n_closed"))
             row["n_open"] = _count(st.get("n_open"))
         else:
             # paper_outcomes lists every strategy with a closed OR open position, so a
@@ -486,6 +594,16 @@ def _module_rows(po: Optional[Mapping[str, Any]], po_err: Optional[str],
             row["metrics_reason"] = "no closed trades yet" + (f"; latest session: {skip}" if skip else "")
         _trade_progress(row, min_n, "min_n.sharpe (paper_outcomes' minimum n for sharpe_proxy; "
                                     "not a pre-registered sample size)")
+        blinded = bool(blind and blind.get("blinded"))
+        row["basis"] = (st or {}).get("basis") or ((blind or {}).get("basis") if blind else None)
+        row["as_of_cutoff"] = (blind or {}).get("as_of_cutoff") if blinded else None
+        row["n_withheld"] = _count((st or {}).get("n_withheld")) if blinded else None
+        row["m1_trips"] = m1_trips.get(sid)
+        v = m1_verdicts.get(sid)
+        row["m1_verdict"] = (v or {}).get("verdict")
+        row["m1_verdict_reason"] = (v or {}).get("verdict_reason")
+        if blinded:
+            row["metrics_reason"] = _join(row["metrics_reason"], (blind or {}).get("note"))
         if sid == CONTROL_MODULE_ID:
             row["status"] = "control"
             row["status_reason"] = "the seeded random-entry control every module sleeve is compared with"
@@ -497,11 +615,42 @@ def _module_rows(po: Optional[Mapping[str, Any]], po_err: Optional[str],
                 "excess_pct": _fin((sl or {}).get("excess_vs_control_pct")),
                 "reason": (sl or {}).get("reason") if sl is not None else "no module comparison row in paper_outcomes",
             }
-            if row["progress"] is not None and row["progress"] >= 1.0:
+            if row["m1_verdict"]:
+                row["status"] = "decided"
+                row["status_reason"] = "M1's read is frozen (report only; nothing was adopted)"
+                row["verdict"], row["verdict_reason"] = row["m1_verdict"], row["m1_verdict_reason"]
+            elif blinded:
+                # sharpe_proxy is measured on the already-seen trips only: "ready" counts those.
+                seen_n, need = row["metrics_n"], row["n_needed"]
+                if seen_n is not None and need and seen_n >= need:
+                    row["status"] = "ready"
+                    row["status_reason"] = (f"min_n.sharpe reached on trips entered on or before {row['as_of_cutoff']} "
+                                            "(already seen): sharpe_proxy is measurable (not a read point)")
+                else:
+                    row["status_reason"] = ("M1 collecting: figures cover trips entered on or before "
+                                            f"{row['as_of_cutoff']} only (already seen); see the M1 block")
+            elif row["progress"] is not None and row["progress"] >= 1.0:
                 row["status"] = "ready"
                 row["status_reason"] = "min_n.sharpe reached: sharpe_proxy is measurable (not a read point)"
         rows.append(row)
     return rows
+
+
+def _m1_row_index(m1: Optional[Mapping[str, Any]]) -> Tuple[Dict[str, Optional[int]], Dict[str, Mapping[str, Any]]]:
+    """``({strategy_id: trips}, {strategy_id: verdict row})`` from the ``m1`` block."""
+    trips: Dict[str, Optional[int]] = {}
+    verdicts: Dict[str, Mapping[str, Any]] = {}
+    if not isinstance(m1, Mapping):
+        return trips, verdicts
+    prog = m1.get("progress") if isinstance(m1.get("progress"), Mapping) else {}
+    for sl in prog.get("sleeves") or []:
+        if isinstance(sl, Mapping) and sl.get("strategy_id"):
+            trips[str(sl["strategy_id"])] = _count(sl.get("n"))
+    for v in m1.get("verdicts") or []:
+        if isinstance(v, Mapping) and v.get("strategy_id"):
+            verdicts[str(v["strategy_id"])] = v
+            trips.setdefault(str(v["strategy_id"]), _count(v.get("n")))
+    return trips, verdicts
 
 
 def _other_rows(po: Optional[Mapping[str, Any]], po_err: Optional[str]) -> List[Dict[str, Any]]:
@@ -910,10 +1059,14 @@ def build_experiments(payloads: Mapping[str, Any], errors: Mapping[str, Optional
     planned_arms = [str(a["sleeve_id"]) for a in ((ra or {}).get("arms") or [])
                     if isinstance(a, Mapping) and a.get("sleeve_id")] if isinstance(ra, Mapping) else None
 
+    m1_block = payloads.get("m1") if isinstance(payloads.get("m1"), Mapping) else None
+    if m1_block is None:
+        m1_block = _m1_unavailable(errors.get("m1") or "not loaded")
+
     rows: List[Dict[str, Any]] = []
     builders: List[Tuple[str, Callable[[], List[Dict[str, Any]]]]] = [
         ("main_pipeline", lambda: [_main_row(po, po_err, freeze, freeze_err, by_sid)]),
-        ("module_sleeve", lambda: _module_rows(po, po_err, planned_modules)),
+        ("module_sleeve", lambda: _module_rows(po, po_err, planned_modules, m1_block)),
         ("forward_test", lambda: _forward_rows(po, po_err, ft, ft_err)),
         ("rule_arm", lambda: _rule_arm_rows(po, po_err, cards, rs_err, promos, now, planned_arms)),
         ("shadow_arm", lambda: _shadow_rows(cards, promos, now)),
@@ -931,7 +1084,7 @@ def build_experiments(payloads: Mapping[str, Any], errors: Mapping[str, Optional
 
     sources = {name: _source(errors.get(name) is None and payloads.get(name) is not None, errors.get(name))
                for name in ("paper_outcomes", "readiness", "forward_tests", "rule_studies", "promotions", "lab",
-                            "module_sleeve_targets", "rule_arm_registry", "lab_registry")}
+                            "module_sleeve_targets", "rule_arm_registry", "lab_registry", "m1")}
     # A payload that loaded but reports its own error is not ok either.
     if po is not None and po.get("error"):
         sources["paper_outcomes"] = _source(False, str(po["error"]))
@@ -954,6 +1107,7 @@ def build_experiments(payloads: Mapping[str, Any], errors: Mapping[str, Optional
         "families": _families(rows),
         "rows": rows,
         "sources": sources,
+        "m1": m1_block,
     })
 
 
@@ -969,6 +1123,7 @@ def _empty(reason: str, now: Optional[datetime] = None) -> Dict[str, Any]:
         "families": _families([]),
         "rows": [],
         "sources": {},
+        "m1": _m1_unavailable(reason),
         "error": reason,
     }
 
@@ -988,6 +1143,7 @@ def compute_experiments(*, db_url: Optional[str] = None, now: Optional[datetime]
             "module_sleeve_targets": _load_module_targets,
             "rule_arm_registry": _load_rule_arm_registry,
             "lab_registry": _load_lab_registry,
+            "m1": lambda: _load_m1(db_url, now),
         }
         payloads: Dict[str, Any] = {}
         errors: Dict[str, Optional[str]] = {}
@@ -1165,6 +1321,27 @@ def _rule_arm_withheld(sid: str) -> Optional[str]:
     return f"rule-arm outcomes {NO_PEEK}"
 
 
+def _m1_detail_blinding(family: str) -> Optional[Dict[str, Any]]:
+    """M1's blinding block for a module sleeve's detail (None for any other
+    family). A failed state check fails closed: blinded."""
+    if family != "module_sleeve":
+        return None
+    try:
+        from execution.module_sleeve_study import blinding
+
+        return blinding()
+    except Exception as exc:  # noqa: BLE001 -- fail closed
+        return {**_m1_unavailable(_err(exc))["blinding"]}
+
+
+def _drop_withheld(sid: str, rows: List[Dict[str, Any]], blind: Mapping[str, Any]) -> Tuple[List[Dict[str, Any]], int]:
+    """``(kept rows, withheld count)``: the closes M1 hides (entered after the cutoff)."""
+    from execution.module_sleeve_study import withhold
+
+    kept = [r for r in rows if not withhold(sid, r.get("entry_ts"), blind)]
+    return kept, len(rows) - len(kept)
+
+
 def _trade_view(r: Mapping[str, Any]) -> Dict[str, Any]:
     pc = r.get("partial_close")
     return {
@@ -1320,6 +1497,11 @@ def _detail(sleeve_id: Any, db_url: Optional[str]) -> Dict[str, Any]:
             out["impact"] = _impact(engine, sid)  # execution cost, not an outcome (like partial fills)
             return out
         rows, has_table = _closed_rows(engine, sid)
+        blind = _m1_detail_blinding(family)
+        withheld_closes = 0
+        if blind is not None and blind.get("blinded"):
+            rows, withheld_closes = _drop_withheld(sid, rows, blind)
+            out["m1_blinding"] = {**blind, "n_withheld": withheld_closes}
         excluded = 0
         exclusions_unreadable = sid == PIPELINE_ID and any(
             r.get("unverified_markers_unreadable") for r in rows)
@@ -1352,12 +1534,17 @@ def _detail(sleeve_id: Any, db_url: Optional[str]) -> Dict[str, Any]:
             notes.append(f"{excluded} operator-excluded close(s) left out (EXCLUDED_TRADES and unverified closes, per position round trip)")
         if len(rows) > TRADES_LIMIT:
             notes.append(f"newest {TRADES_LIMIT} of {len(rows)} closed trades listed; the curve uses all")
+        if blind is not None and blind.get("blinded"):
+            notes.append(f"{withheld_closes} close(s) entered after {blind.get('as_of_cutoff')} withheld until "
+                         "M1's read is frozen (M1's sample); trades and curves cover already-seen trips only")
         out["reason"] = _join(*notes)
 
         control = _control_for(sid, family)
         out["control_sleeve_id"] = control
         if control is not None:
             c_rows, _ = _closed_rows(engine, control)
+            if blind is not None and blind.get("blinded"):
+                c_rows, _c_withheld = _drop_withheld(control, c_rows, blind)
             c_curve, _ = _curve(c_rows)
             out["control_curve"], c_down = _downsample(c_curve)
             if c_down is not None:

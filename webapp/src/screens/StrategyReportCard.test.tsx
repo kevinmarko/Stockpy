@@ -232,6 +232,24 @@ describe("StrategyReportCard", () => {
       expect(await screen.findByTestId("kelly-pace-missing")).toHaveTextContent("Kelly sample pace unavailable.");
     });
 
+    it("says the module figures cover already-seen trips only while M1 collects (default mock)", async () => {
+      renderScreen();
+      expect(await screen.findByTestId("paper-outcomes-m1-blinding")).toHaveTextContent(
+        "trips entered on or before 2026-11-27"
+      );
+    });
+
+    it("drops the M1 note once the backend says the read is frozen", async () => {
+      vi.spyOn(api, "getPaperOutcomes").mockResolvedValue({
+        generated_at: "2027-03-09T00:00:00Z", since: null, min_n: { stats: 5, sharpe: 10, ic: 10 },
+        strategies: [], modules: [], forward_tests: [], kelly_pace: null,
+        m1_blinding: { blinded: false, basis: "all_trips", as_of_cutoff: null, m1_read_state: "frozen" },
+      });
+      renderScreen();
+      await screen.findByTestId("kelly-pace-missing");
+      expect(screen.queryByTestId("paper-outcomes-m1-blinding")).not.toBeInTheDocument();
+    });
+
     it("shows the backend's fail-open error instead of tables", async () => {
       vi.spyOn(api, "getPaperOutcomes").mockResolvedValue({
         generated_at: "2026-11-23T00:00:00Z", since: null, min_n: null,

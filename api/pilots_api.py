@@ -2455,14 +2455,18 @@ def get_strategy_paper_outcomes(since: Optional[str] = None) -> Dict[str, Any]:
     (``pilots/paper_outcomes.py::compute_paper_outcomes``): closed/open trade
     counts, win rate, expectancy, Sharpe proxy, module sleeves vs. the random
     control, main_pipeline module attribution and forward-test rows beside their
-    backtest. ``*_pct`` and ``win_rate`` are fractions. Unmeasurable values are
+    backtest. Until M1's read is frozen the module sleeves' figures cover only
+    trips entered on or before 2026-11-27 (``m1_blinding``; already-seen data).
+    ``*_pct`` and ``win_rate`` are fractions. Unmeasurable values are
     null with a reason (CONSTRAINT #4). Fail-open read tier; the helper is
     imported lazily and any failure degrades to an honest empty payload with
     ``error`` set -- never a 500 (CONSTRAINT #6)."""
     try:
         from pilots import paper_outcomes as _paper_outcomes
 
-        return _paper_outcomes.compute_paper_outcomes(since=since)
+        # blind_m1: module-sleeve figures over trips entered by M1's cutoff only,
+        # until M1's read is frozen (operator answer 5, 2026-11-27).
+        return _paper_outcomes.compute_paper_outcomes(since=since, blind_m1=True)
     except Exception as exc:  # noqa: BLE001 -- ImportError included; fail open
         logger.warning("paper outcomes unavailable: %s", exc)
         return {
@@ -2507,6 +2511,7 @@ def get_strategy_experiments() -> Dict[str, Any]:
             },
             "rows": [],
             "sources": {},
+            "m1": None,
             "error": reason,
         }
 
@@ -2550,7 +2555,10 @@ def get_strategy_rule_studies() -> Dict[str, Any]:
     ``frozen`` | ``frozen_unreadable`` | ``data_unavailable``). **A GET never
     computes a result and never writes the frozen read**: results come only from
     ``OUTPUT_DIR/rule_studies/<id>_read.json``, written by
-    ``scripts/rule_study_report.py``. Fail-open read tier; never a 500."""
+    ``scripts/rule_study_report.py``. ``queue`` / ``slots``: the rule-study
+    queue in registered order and who holds the slots (read-only
+    ``execution.rule_study_queue.plan``; null with ``queue_error`` on failure).
+    Fail-open read tier; never a 500."""
     try:
         from pilots import rule_studies as _rule_studies
 
@@ -2562,6 +2570,7 @@ def get_strategy_rule_studies() -> Dict[str, Any]:
             "today_et": None,
             "error": f"rule studies unavailable: {type(exc).__name__}: {exc}",
             "studies": [],
+            "queue": None, "slots": None, "queue_error": "rule studies unavailable",
         }
 
 

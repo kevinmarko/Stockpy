@@ -10,6 +10,7 @@ import type {
 import { useApi } from "../hooks/useApi";
 import { ErrorState, Loading, Notice, StaleDataNotice } from "../components/ui";
 import { SleeveDetailDrawer } from "../components/SleeveDetailDrawer";
+import { M1StudyPanel } from "../components/M1StudyPanel";
 import { TabGuide } from "../components/TabGuide";
 import { fmtDate, fmtNum, fmtPct, fmtUsd, timeAgo } from "../format";
 import { theme } from "../theme";
@@ -22,6 +23,10 @@ import { theme } from "../theme";
  * is the track record, and the lab arms are a separate ledger. A value the backend could not
  * measure is null with a reason and renders "—" (CONSTRAINT #4), never 0. Units: every *_pct,
  * win_rate and progress is a fraction → fmtPct with `fromFraction`.
+ *
+ * M1 (operator, 2026-11-27): until M1's read is frozen the backend computes every module-sleeve
+ * outcome over trips entered on or before the cutoff only (`basis: "seen_before_m1"`); those rows
+ * carry a "seen data" chip, and the M1 panel shows progress (counts) or, once frozen, the verdicts.
  */
 
 /**
@@ -134,6 +139,7 @@ function Tiles({ data }: { data: ExperimentsSnapshot }) {
   const modules = rows.filter((r) => r.family === "module_sleeve" && r.status !== "control");
   const measurable = modules.filter((r) => r.control?.excess_pct != null);
   const beating = measurable.filter((r) => (r.control?.excess_pct ?? 0) > 0);
+  const seenOnly = measurable.find((r) => r.basis === "seen_before_m1")?.as_of_cutoff ?? null;
   // One promotion is applied to both the rulearm/ and the shadow/ row of an arm: count (group, arm) once.
   const armKey = (r: ExperimentRow) => `${r.group ?? ""}|${r.sleeve_id.split("/").pop() ?? r.sleeve_id}`;
   const adopted = new Set(rows.filter((r) => r.status === "adopted").map(armKey));
@@ -174,6 +180,7 @@ function Tiles({ data }: { data: ExperimentsSnapshot }) {
           {measurable.length === 0
             ? "No module sleeve has a measurable excess yet."
             : `Module sleeves with a measurable excess; ${modules.length - measurable.length} not yet measurable.`}
+          {seenOnly ? ` Trips entered on or before ${seenOnly} only, while M1 collects.` : ""}
         </div>
       </div>
       <div className="tile" data-testid="tile-adoptions">
@@ -323,6 +330,8 @@ export function Experiments() {
             </Notice>
           )}
 
+          <M1StudyPanel m1={data.m1} />
+
           <div style={{ display: "flex", alignItems: "center", gap: "var(--s-3)", flexWrap: "wrap", marginBottom: "var(--s-3)" }}>
             <div className="segmented" role="group" aria-label="Ledger filter" style={{ width: "auto" }}>
               {filters.map((f) => (
@@ -406,6 +415,16 @@ export function Experiments() {
                           >
                             {r.sleeve_id}
                           </button>
+                          {r.basis === "seen_before_m1" && (
+                            <span
+                              className="chip"
+                              data-testid={`seen-data-${r.sleeve_id}`}
+                              title={`Figures cover trips entered on or before ${r.as_of_cutoff ?? "M1's cutoff"} only (already seen). ${r.n_withheld ?? 0} later trip(s) are M1's sample and stay hidden until its read is frozen.`}
+                              style={{ marginLeft: 6, fontSize: "var(--t-footnote)" }}
+                            >
+                              seen data ≤ {r.as_of_cutoff ?? "cutoff"}
+                            </span>
+                          )}
                         </th>
                         <td>{r.ledger}</td>
                         <td className="num" title={r.n_needed == null ? (r.eta_reason ?? undefined) : (r.n_needed_basis ?? undefined)}>
