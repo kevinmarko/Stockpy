@@ -372,3 +372,41 @@ def test_ext_spread_is_log_only_in_the_orchestrator():
     uses = [ln.strip() for ln in src.splitlines() if "ext_buy_spread" in ln and not ln.strip().startswith("#")]
     reads = [u for u in uses if "ext_buy_spread.get(" in u]
     assert reads and all(u.startswith('fields["ext_spread_bps"]') for u in reads), reads
+
+
+# ── Rule study S6 (D2 S6 PR 1): collection stays out of orders, the freeze and Kelly ──
+
+def test_sizing_collection_never_reaches_orders_the_paper_account_or_kelly():
+    """The sizing code paths only read the paper store and the decision log and
+    write the shadow store: no order, no fill, no trades row (so nothing reaches
+    the freeze count or Kelly), and no Kelly computation of their own."""
+    import ast
+    import inspect
+
+    import execution.paper_probe as pp
+    import execution.rule_shadow as rsh
+
+    for mod in (rsh, pp):
+        imported = set()
+        for node in ast.walk(ast.parse(inspect.getsource(mod))):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module)
+            elif isinstance(node, ast.Import):
+                imported.update(a.name for a in node.names)
+        for banned in ("execution.order_manager", "transactions_store", "execution.fmp_paper_broker",
+                       "execution.broker_base", "data.broker_fills_store", "sizing.kelly", "main_orchestrator"):
+            assert banned not in imported, (mod.__name__, banned)
+    for fn in (rsh.plan_sizing_entries, rsh._open_sizing_entries):
+        body = inspect.getsource(fn)
+        for call in ("apply_fill", "record_trade", "submit", "place_order", "aggregate_kelly"):
+            assert call not in body, (fn.__name__, call)
+
+
+def test_sizing_path_is_log_only_in_the_orchestrator():
+    """The row's ``Sizing_Path`` is read only into the decision row's
+    ``sizing_path`` field: no order decision reads it."""
+    import inspect
+
+    src = inspect.getsource(main_orchestrator._execute_broker_orders)
+    uses = [ln.strip() for ln in src.splitlines() if "Sizing_Path" in ln and not ln.strip().startswith("#")]
+    assert uses == ['_sp = (row or {}).get("Sizing_Path")'], uses

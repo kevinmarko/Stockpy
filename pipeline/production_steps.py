@@ -4131,6 +4131,10 @@ class StrategyEvalStep(PipelineStep):
                     # Pre-clamp score (measurement only; 'Score' is capped at
                     # 100). Bare .get(): absent stays None -> NaN.
                     'Score_Uncapped': strategy_output.get('Score_Uncapped'),
+                    # Which sizing path set the Kelly Target (the path tag up to
+                    # its first "("): log-only, for the entry-decision log (rule
+                    # study S6, operator answer 5). Bare .get(): absent -> None.
+                    'Sizing_Path': strategy_output.get('Sizing_Path'),
                 }
 
             except Exception as ticker_exc:
@@ -4211,7 +4215,7 @@ class StrategyEvalStep(PipelineStep):
             'buyRange', 'sellRange',
             'Strategy Explainer Notes', 'Robinhood Shares', 'Robinhood Avg Cost',
             'Robinhood Dividends', 'Robinhood Advice', 'Score_Components',
-            *_SIZING_DECOMPOSITION_COLS,
+            *_SIZING_DECOMPOSITION_COLS, 'Sizing_Path',
         ]:
             if col == 'Edge Ratio':
                 # A ticker the evaluator did not score (dead-lettered) has no
@@ -4260,6 +4264,11 @@ class StrategyEvalStep(PipelineStep):
                 # value is actively misleading (CONSTRAINT #4), and 0.0 is a
                 # real, operationally significant value (a MetaLabeler hard
                 # gate) that must never be confused with "not computed".
+                ctx.dashboard_df[col] = ctx.dashboard_df['Symbol'].map(lambda x: eval_results.get(x, {}).get(col, None))
+            elif col == 'Sizing_Path':
+                # Log-only and NOT in config.COLUMN_SCHEMA (like the
+                # decomposition columns): None for a ticker the evaluator did
+                # not score, never "" read as a path.
                 ctx.dashboard_df[col] = ctx.dashboard_df['Symbol'].map(lambda x: eval_results.get(x, {}).get(col, None))
             else:
                 ctx.dashboard_df[col] = ctx.dashboard_df['Symbol'].map(lambda x: eval_results.get(x, {}).get(col, ""))

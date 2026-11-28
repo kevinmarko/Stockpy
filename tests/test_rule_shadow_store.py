@@ -631,3 +631,95 @@ def test_legs_for_entries_reads_exact_keys_whatever_the_status(tmp_path):
 def test_deferrals_read_without_the_table_is_empty_and_readonly(tmp_path):
     ro = _store(tmp_path, name="none.db", readonly=True)
     assert ro.read_deferrals().empty and list(ro.read_deferrals().columns) == rss.DEFERRAL_COLUMNS
+
+
+# ── rule_shadow_sizing (rule study S6, D2 S6 PR 1) ─────────────────────────────
+
+def _s6_leg(arm="A", sym="AAPL", ts=T0, **kw):
+    return _leg(arm=arm, sym=sym, ts=ts, study_id="s6_sizing", **kw)
+
+
+def _sizing(sym="AAPL", ts=T0, **kw):
+    d = {"study_id": "s6_sizing", "symbol": sym, "source_entry_ts": ts, "decision_id": 7,
+         "decision_cycle_id": "c1", "decided_at": ts - timedelta(seconds=1), "session": "regular",
+         "kelly_target": 0.03, "sizing_source": "kelly", "regime_multiplier": 0.8, "w_a": 0.03,
+         "probe_setting": 0.01, "w_b": 0.0, "w_b_reason": "vol_unmeasured", "floor_on": True,
+         "snapshot_weight": 0.03, "atr_multiple_at_open": 2.5, "sizing_path": "aggregate_kelly_5th_pct"}
+    d.update(kw)
+    return d
+
+
+def test_open_legs_and_sizing_writes_both_and_is_idempotent(tmp_path):
+    st = _store(tmp_path)
+    legs = [_s6_leg("A", weight=0.03), _s6_leg("B", weight=0.0)]
+    out = st.open_legs_and_sizing(legs, [_sizing()], opened_at=T0, opened_cycle_id="c1")
+    assert out == {"legs": 2, "sizing": 1}
+    again = st.open_legs_and_sizing(legs, [_sizing(w_a=0.5)], opened_at=T0 + timedelta(minutes=1),
+                                    opened_cycle_id="c2")
+    assert again == {"legs": 0, "sizing": 0}, "write-once: the first weights stay"
+    df = st.read_sizing("s6_sizing")
+    assert list(df.columns) == rss.SIZING_COLUMNS and len(df) == 1
+    r = df.iloc[0]
+    assert r["w_a"] == 0.03 and r["w_b"] == 0.0, "a legitimate w_B = 0 is stored"
+    assert r["w_b_reason"] == "vol_unmeasured" and bool(r["floor_on"]) is True and int(r["decision_id"]) == 7
+    assert str(df["source_entry_ts"].dt.tz) == "UTC" and r["source_entry_ts"] == pd.Timestamp(T0)
+    legs_df = st.read_frame(study_id="s6_sizing").set_index("arm")
+    assert legs_df.loc["A", "weight"] == 0.03 and pd.isna(legs_df.loc["B", "weight"])
+    assert st.read_sizing("other").empty
+
+
+@pytest.mark.parametrize("bad", [
+    {"w_a": 0.0}, {"w_a": None}, {"w_a": float("nan")}, {"w_b": -0.01}, {"w_b": None},
+    {"probe_setting": 0.0}, {"sizing_source": "manual"}, {"sizing_source": None},
+    {"session": "closed"}, {"decided_at": None}, {"symbol": ""},
+])
+def test_an_unusable_sizing_row_writes_nothing(tmp_path, bad):
+    st = _store(tmp_path)
+    with pytest.raises(ValueError):
+        st.open_legs_and_sizing([_s6_leg("A"), _s6_leg("B")], [_sizing(**bad)], opened_at=T0,
+                                opened_cycle_id="c1")
+    assert st.read_frame().empty and st.read_sizing().empty
+
+
+@pytest.mark.parametrize("legs", [[], [_s6_leg("A")], [_s6_leg("B")], [_s6_leg("A"), _s6_leg("B", sym="MSFT")]])
+def test_a_sizing_row_without_both_legs_writes_nothing(tmp_path, legs):
+    st = _store(tmp_path)
+    with pytest.raises(ValueError, match="no usable arm"):
+        st.open_legs_and_sizing(legs, [_sizing()], opened_at=T0, opened_cycle_id="c1")
+    assert st.read_frame().empty and st.read_sizing().empty
+
+
+def test_a_failing_sizing_insert_rolls_the_legs_back(tmp_path, monkeypatch):
+    st = _store(tmp_path)
+    real = RuleShadowStore._insert_ignore
+
+    def boom(self, conn, table, values, key_cols):
+        if table.name == rss.SIZING_TABLE_NAME:
+            raise RuntimeError("disk full")
+        return real(self, conn, table, values, key_cols)
+
+    monkeypatch.setattr(RuleShadowStore, "_insert_ignore", boom)
+    with pytest.raises(RuntimeError):
+        st.open_legs_and_sizing([_s6_leg("A"), _s6_leg("B")], [_sizing()], opened_at=T0, opened_cycle_id="c1")
+    assert st.read_frame().empty
+
+
+def test_sizing_read_without_the_table_is_empty_strict_raises_on_error(tmp_path, monkeypatch):
+    ro = _store(tmp_path, name="none.db", readonly=True)
+    got = ro.read_sizing(strict=False)
+    assert got.empty and list(got.columns) == rss.SIZING_COLUMNS
+    # A database without the sizing table yet (an older one): empty, even strict.
+    import sqlite3
+
+    sqlite3.connect(tmp_path / "old.db").execute("CREATE TABLE t (x INTEGER)").connection.close()
+    assert _store(tmp_path, name="old.db", readonly=True).read_sizing().empty
+    st = _store(tmp_path)
+    st.open_legs_and_sizing([_s6_leg("A"), _s6_leg("B")], [_sizing()], opened_at=T0, opened_cycle_id="c1")
+
+    def broken(*a, **k):
+        raise RuntimeError("db gone")
+
+    monkeypatch.setattr(st, "Session", broken)
+    with pytest.raises(RuntimeError):
+        st.read_sizing("s6_sizing")
+    assert st.read_sizing("s6_sizing", strict=False).empty

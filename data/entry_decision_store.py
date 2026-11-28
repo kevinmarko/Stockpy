@@ -71,17 +71,19 @@ FRAME_COLUMNS = [
     "sector", "signal", "outcome", "reason", "detail", "rule_value", "threshold",
     "kelly_target", "effective_weight", "regime_multiplier", "sizing_source", "decision_price", "price_source", "fill_price",
     "roc_20", "rule_runup", "rule_earnings", "rule_cooldown", "rule_caps",
-    "rule_regime", "hmm_risk_on_probability", "would_be_weight", "session", "ext_spread_bps",
+    "rule_regime", "hmm_risk_on_probability", "would_be_weight", "session", "ext_spread_bps", "sizing_path",
     *FWD_COLUMNS, *SPY_COLUMNS, "fill_status", "filled_at", "written_at",
 ]
 # Nullable REAL columns added after the table first shipped; migrated on init.
 _ADDED_REAL_COLUMNS = ("effective_weight", "regime_multiplier", "hmm_risk_on_probability", "would_be_weight",
                        "ext_spread_bps")
 # Nullable VARCHAR columns added the same way (name -> SQL type).
-_ADDED_STRING_COLUMNS = {"rule_regime": "VARCHAR(64)", "session": "VARCHAR(16)"}
-#: :meth:`EntryDecisionStore.taken_decisions`'s columns (rule study S4).
+_ADDED_STRING_COLUMNS = {"rule_regime": "VARCHAR(64)", "session": "VARCHAR(16)", "sizing_path": "VARCHAR(48)"}
+#: :meth:`EntryDecisionStore.taken_decisions`'s columns (rule studies S4 and
+#: S6: S6's arm A weight is the matched row's ``effective_weight``).
 TAKEN_COLUMNS = ["id", "cycle_id", "decided_at", "trading_date", "symbol", "outcome", "session",
-                 "decision_price", "price_source", "ext_spread_bps"]
+                 "decision_price", "price_source", "ext_spread_bps",
+                 "kelly_target", "effective_weight", "sizing_source", "regime_multiplier", "sizing_path"]
 PENDING_COLUMNS = ["id", "trading_date", "symbol", "decision_price", "outcome", *FWD_COLUMNS, *SPY_COLUMNS]
 
 
@@ -121,6 +123,7 @@ class EntryDecisionRow(Base):
     would_be_weight = Column(Float, nullable=True)  # weight a rule-withheld BUY would have had (S3)
     session = Column(String(16), nullable=True)  # paper session: regular / pre / post (None = before 2026-11-25)
     ext_spread_bps = Column(Float, nullable=True)  # extended-session ask spread at decision (bps); NULL otherwise
+    sizing_path = Column(String(48), nullable=True)  # StrategyEngine's sizing path (tag before "("); log only
     fwd_ret_5d = Column(Float, nullable=True)
     fwd_ret_10d = Column(Float, nullable=True)
     fwd_ret_20d = Column(Float, nullable=True)
@@ -208,6 +211,13 @@ class EntryDecision:
     #: regular session, when no ask was served, and on rows written before
     #: 2026-11-28. Log only (rule study S4's exploratory spread split).
     ext_spread_bps: Optional[float] = None
+    #: Which sizing path produced the dashboard Kelly Target: the
+    #: ``sizing_path_tag`` of ``StrategyEngine._calculate_kelly_sizing_detailed``
+    #: up to its first ``(`` (e.g. ``aggregate_kelly_lower_bound`` vs
+    #: ``vol_target_postcut_ramp``), from the row's ``Sizing_Path``. None when
+    #: unknown and on rows written before 2026-11-28. Log only (rule study S6's
+    #: exploratory sizing-path split, operator answer 5).
+    sizing_path: Optional[str] = None
 
 
 _DECISION_FIELDS = frozenset(EntryDecision.__dataclass_fields__)
@@ -366,6 +376,7 @@ class EntryDecisionStore:
                     would_be_weight=_finite(d.would_be_weight),
                     session=_clip(d.session, 16),
                     ext_spread_bps=_finite(d.ext_spread_bps),
+                    sizing_path=_clip(d.sizing_path, 48),
                     written_at=now,
                 ))
             session.add_all(new)

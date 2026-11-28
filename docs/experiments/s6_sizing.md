@@ -209,3 +209,43 @@ from activation.
   **Operator answer 2:** this study will not pause on `PAPER_PIPELINE_ATR_STOP_MULTIPLE` and will not
   block S2's adoption of it (both arms share the live exit, so a change reaches both); D2's plan fixes
   that in a dated note here before activation, and each leg records the multiple it opened under.
+- 2026-11-28: **D2 readings and operator answers, before activation** (study automation D2,
+  `.claude/study_automation_d2_s6_implementation_plan.md`, approved by the operator 2026-11-28; no S6
+  data read, and none exists: the study is still queued). This is an amendment note recording how the
+  text above is implemented; the registered design is unchanged (100 entries, at least 25 divergent
+  pairs, 26 weeks, the metric d_i = 100,000 × (w_B − w_A) × r_i, the decision rule, the 1.25
+  comparability guard, alpha 0.05).
+  - **D1 operator answer 2, as built:** S6 never pauses on `PAPER_PIPELINE_ATR_STOP_MULTIPLE` and never
+    blocks S2's adoption of it (its promotion control keys are `PAPER_PIPELINE_PROBE_WEIGHT` only).
+    Both legs of an entry stop at the LIVE multiple each cycle, and each leg records the multiple it
+    opened under.
+  - **Operator answers (2026-11-28):** (1) Arm B's weight is the probe as live applies it: the probe
+    weight × min(`Regime_Multiplier`, 1), withheld (B = 0, the reason recorded) on the Dual Momentum
+    safe asset, a regime multiplier or meta-label composite <= 0, or unmeasured vol; so w_A = w_B on
+    every entry the probe or its floor sized. (2) The pause basis is the probe weight in force at
+    activation (the activation record's `controls_in_force`), not a pinned 0.01. (3) The study freezes
+    as UNDERPOWERED as soon as the complete 100-entry cohort has fewer than 25 divergent pairs, decided
+    from the weights alone, never from returns. (4) The adoption key is a new paper-only
+    `PAPER_PIPELINE_FLAT_PROBE_SIZING` (bool, default False, in the promotion allowlist, with the audit
+    and `--rollback`), built in D2 S6 PR 2. (5) The sizing path is disclosed, exploratory only, through
+    a nullable log-only `entry_decisions.sizing_path` column (it touched no column-schema parity test,
+    so it is built), alongside the `sizing_source` counts.
+  - **Readings:** (1) Arm B is the probe as live applies it (answer 1). (2) Early UNDERPOWERED as in
+    answer 3. (3) **Correction:** the 2026-11-27 note's "arm A's live weight is never below the probe"
+    is wrong for the code: a positive Kelly Target always wins live, even one below the probe. So a
+    divergent entry is one with a Kelly Target > 0 that differs from probe × regime, in either
+    direction. The design is unchanged. (4) With fewer than 30 model trades since
+    `KELLY_SAMPLE_START_DATE`, a positive Kelly Target comes from the vol-target ramp, not the
+    bootstrap lower bound; arm A is still the logged live weight, as registered, and the path is
+    disclosed (answer 5). (5) Both legs use the real qty, so they have the same return; r_i is arm A's
+    leg return, and a B return that differs is counted. (6) The study pauses on a probe-weight change
+    against the activation value, on a probe of 0 and on the decision log being off; the floor flag
+    and the ATR multiple are recorded and never paused on. (7) The guard's total weight is over all 100
+    cohort entries' recorded weights (outcome-free); the usable-pair totals are reported too. (8) The
+    read point is checked on the first daily report run; marks follow the S3/S4 rule. (9) The
+    bootstrap seed is **20261127**. (10) `kelly_better` is only a sub-label of KEEP, from the mirrored
+    bound. (11) The cohort counts entries with legs; skipped entries go in the coverage line.
+  - **Collection code (D2 S6 PR 1):** the `sizing` kind, the `rule_shadow_sizing` table and the
+    `entry_decisions.sizing_path` column exist; each entry gets its two legs only in the cycle that
+    entered it (a later cycle is `late_open`). The study stays `collection_not_built` until D2 S6 PR 2
+    adds the read and switches the kind on.

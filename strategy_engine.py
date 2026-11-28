@@ -43,6 +43,16 @@ def _nan_if_none(value: Optional[float]) -> float:
     return float("nan") if value is None else float(value)
 
 
+def _sizing_path(tag: object) -> Optional[str]:
+    """The sizing path tag up to its first ``(`` (``"aggregate_kelly_5th_pct"``,
+    ``"vol_target_postcut_ramp"``, ...), or None when it is not a non-empty
+    string. Log-only: no sizing decision reads it."""
+    if not isinstance(tag, str):
+        return None
+    head = tag.split("(", 1)[0].strip()
+    return head[:48] or None
+
+
 def uncapped_score_from_components(score_components: Dict[str, float]) -> float:
     """Pre-clamp entry score: the 50.0 neutral base plus every finite module
     contribution in ``score_components``. NaN -- never 50.0 or the capped score --
@@ -729,6 +739,11 @@ class StrategyEngine:
             "Regime_Multiplier": float(regime_multiplier),
             "Kelly_Target_Pre_Regime": float(kelly_fraction_pre_regime),
             "Kelly_Target_Post_Regime": float(kelly_fraction),
+            # Which sizing path set the weight (the path tag up to its first
+            # "(", e.g. aggregate_kelly_5th_pct vs vol_target_postcut_ramp).
+            # Log-only (entry-decision log, rule study S6 operator answer 5);
+            # not in config.COLUMN_SCHEMA. None when the tag is unusable.
+            "Sizing_Path": _sizing_path(sizing_path_tag),
             # New guardrail telemetry (sizing/position_sizer.py) -- did any
             # hard sizing ceiling (KELLY_CAP, MAX_POSITION_WEIGHT, or
             # cap-aware escalation) bind this cycle, and which one. Never

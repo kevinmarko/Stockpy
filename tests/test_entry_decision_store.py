@@ -468,3 +468,57 @@ def test_taken_decisions_is_strict_by_default(tmp_path):
     with pytest.raises(Exception):
         st.taken_decisions("2026-11-23", ["AAPL"])
     assert st.taken_decisions("2026-11-23", ["AAPL"], strict=False).empty
+
+
+# ── sizing_path and the S6 taken columns (rule study S6, D2 S6 PR 1) ──────────
+
+def test_sizing_path_round_trips_and_missing_stays_null(tmp_path):
+    st = _store(tmp_path)
+    r = _rec()
+    r.record(_taken("kel", sizing_source="kelly", effective_weight=0.03, sizing_path="aggregate_kelly_5th_pct"))
+    r.record(_taken("ramp", sizing_path="vol_target_postcut_ramp"))
+    r.record(_taken("none"))
+    st.write_cycle(r)
+    df = st.read_frame().set_index("symbol")
+    assert "sizing_path" in FRAME_COLUMNS
+    assert df.loc["KEL", "sizing_path"] == "aggregate_kelly_5th_pct"
+    assert df.loc["RAMP", "sizing_path"] == "vol_target_postcut_ramp"
+    assert df.loc["NONE", "sizing_path"] is None
+
+
+def test_sizing_path_migrates_onto_an_existing_table(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "pre_s6.db"
+    st = EntryDecisionStore(f"sqlite:///{path}")
+    del st
+    con = sqlite3.connect(path)
+    con.execute("ALTER TABLE entry_decisions DROP COLUMN sizing_path")
+    con.commit()
+    con.close()
+    ro = EntryDecisionStore(f"sqlite:///{path}", readonly=True)
+    assert list(ro.read_frame().columns) == FRAME_COLUMNS
+    assert ro.taken_decisions("2026-11-23", ["AAPL"]).empty
+    EntryDecisionStore(f"sqlite:///{path}")
+    EntryDecisionStore(f"sqlite:///{path}")  # idempotent second init
+    con = sqlite3.connect(path)
+    cols = [r[1] for r in con.execute("PRAGMA table_info(entry_decisions)")]
+    con.close()
+    assert cols.count("sizing_path") == 1
+
+
+def test_taken_decisions_carry_the_s6_sizing_columns(tmp_path):
+    st = _store(tmp_path)
+    r = _rec("c1", T0)
+    r.record(_taken("AAPL", session="regular", kelly_target=0.031, effective_weight=0.03, sizing_source="kelly",
+                    regime_multiplier=0.8, sizing_path="aggregate_kelly_5th_pct"))
+    r.record(_taken("MSFT", session="regular", kelly_target=0.0, effective_weight=0.01, sizing_source="probe",
+                    regime_multiplier=float("nan")))
+    st.write_cycle(r)
+    df = st.taken_decisions("2026-11-23", ["AAPL", "MSFT"]).set_index("symbol")
+    for c in ("kelly_target", "effective_weight", "sizing_source", "regime_multiplier", "sizing_path"):
+        assert c in df.columns
+    assert df.loc["AAPL", "effective_weight"] == pytest.approx(0.03)
+    assert df.loc["AAPL", "kelly_target"] == pytest.approx(0.031)
+    assert df.loc["AAPL", "sizing_source"] == "kelly" and df.loc["AAPL", "sizing_path"] == "aggregate_kelly_5th_pct"
+    assert df.loc["MSFT", "sizing_source"] == "probe" and pd.isna(df.loc["MSFT", "regime_multiplier"])

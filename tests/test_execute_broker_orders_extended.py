@@ -540,6 +540,29 @@ def test_regular_session_logs_no_ext_spread(monkeypatch):
     assert d.ext_spread_bps is None
 
 
+def test_sizing_path_is_logged_from_the_row_and_changes_no_order(monkeypatch):
+    """Rule study S6 (operator answer 5): the decision row keeps the row's
+    Sizing_Path, log only: the orders are the same with or without it."""
+    def go(with_path):
+        broker = MockBroker(equity=100_000.0)
+        _install(monkeypatch, broker=broker, now=datetime(2026, 10, 5, 15, 0, tzinfo=timezone.utc))
+        recorders = _recording(monkeypatch)
+        rows = [{"Symbol": "AAPL", "Action Signal": "BUY", "Kelly Target": 0.1, "Price": 50.0},
+                {"Symbol": "MSFT", "Action Signal": "BUY", "Kelly Target": 0.05, "Price": 20.0}]
+        if with_path:
+            rows[0]["Sizing_Path"] = "aggregate_kelly_5th_pct"
+            rows[1]["Sizing_Path"] = None
+        _run(_df(rows), session="regular", book=None, may_persist=lambda: True)
+        by = {d.symbol: d for d in recorders[0].decisions()}
+        return [(i.symbol, i.qty) for i in broker.submitted], by
+
+    orders_plain, plain = go(False)
+    orders_tagged, tagged = go(True)
+    assert orders_plain == orders_tagged and len(orders_plain) == 2
+    assert tagged["AAPL"].sizing_path == "aggregate_kelly_5th_pct" and tagged["AAPL"].outcome == "taken"
+    assert tagged["MSFT"].sizing_path is None and plain["AAPL"].sizing_path is None
+
+
 def test_buy_candidates_are_prefetched_strongest_first(monkeypatch):
     """A deadline cut drops the weakest names: Kelly Target, then Score,
     descending, whatever the dashboard row order."""
