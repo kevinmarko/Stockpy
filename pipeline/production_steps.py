@@ -5741,8 +5741,12 @@ class LabSleeveStep(PipelineStep):
     phase 2), toward the target books the nightly lab-scheduler stage froze,
     at the first regular-hours cycle of each fill day, from
     ``PAPER_LAB_START_DATE``. Last before the snapshot: its own ledger and cash,
-    so its place only matters for time, and it never delays main_pipeline or
-    the other sleeves.
+    so it never delays main_pipeline or the other sleeves within a cycle. On a
+    fill day with many orders (the first session of a month, when the weekly,
+    monthly and quarterly arms coincide) the 60/min lab rate can hold this step
+    for most of its deadline (0.8 x ``PIPELINE_STEP_TIMEOUT_SECONDS``), so the
+    NEXT cycle starts that much later (batch review #10; ``docs/RUNBOOK.md``
+    §3.25).
 
     Same gates as the other sleeves (checked by the runner): nothing on a
     synthetic, abandoned or forced-account cycle (``may_persist`` re-checked
