@@ -203,7 +203,10 @@ def test_default_paper_loader_maps_sleeves_and_fails_soft(monkeypatch):
 
 
 # ---- /strategy/dynamic-weights reader ---------------------------------------
-def test_pilots_reader_passes_paper_through_additively(tmp_path):
+def test_pilots_reader_passes_paper_through_additively(tmp_path, monkeypatch):
+    # Once M1's read is frozen the reader passes the paper block through; before it the
+    # excess and factor are hidden (tests/test_m1_blinding.py covers that side).
+    monkeypatch.setattr(pdw, "_m1_blinding", lambda: {"blinded": False, "basis": "all_trips"})
     snap = {"dynamic_signal_weights": {
         "mode": "shadow", "status": "ok", "modules": [
             {"module": "mod_a", "paper": {"strategy_id": "module/mod_a", "n_closed": 12,
@@ -218,6 +221,9 @@ def test_pilots_reader_passes_paper_through_additively(tmp_path):
     assert rows["mod_a"]["paper"]["n_closed"] == 12 and rows["mod_a"]["paper"]["factor"] == 1.04
     assert rows["mod_b"]["paper"] is None
     assert rows["mod_c"]["paper"]["excess_vs_control_pct"] is None and rows["mod_c"]["paper"]["n_closed"] is None
+    monkeypatch.setattr(pdw, "_m1_blinding", lambda: {"blinded": True, "basis": "seen_before_m1"})
+    blinded = {m["module"]: m for m in pdw.dynamic_weights(str(p))["modules"]}
+    assert blinded["mod_a"]["paper"]["factor"] is None and blinded["mod_a"]["paper"]["n_closed"] == 12
 
 
 def test_positive_paper_never_lifts_a_module_with_negative_live_ic():

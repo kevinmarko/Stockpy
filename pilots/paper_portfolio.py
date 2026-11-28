@@ -650,6 +650,11 @@ def compute_position_detail(symbol: str, *, store: Any = None, now: Optional[dat
             closed = store.get_full_closed_trades(symbol=sym, limit=DETAIL_CLOSED_LIMIT)
             _enrich(closed, store, "enrich_closed_trades")  # reads exit_context_json before it is dropped
             closed = [{k: v for k, v in t.items() if k != "exit_context_json"} for t in closed]
+            # M1 blinding (operator answer 5): a module-sleeve trip entered after
+            # M1's cutoff is listed without its outcome until the read is frozen.
+            from pilots.paper_broker import blind_m1_closed_trades
+
+            closed = blind_m1_closed_trades(closed)
         except Exception as exc:  # noqa: BLE001
             closed = []
             errors.append(f"closed trades unreadable: {_err(exc)}")

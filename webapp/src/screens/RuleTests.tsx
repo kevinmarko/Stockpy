@@ -21,6 +21,7 @@ import { Modal } from "../components/Modal";
 import { Toggle } from "../components/Toggle";
 import { TabGuide } from "../components/TabGuide";
 import { EntryDecisionPanel } from "../components/EntryDecisionPanel";
+import { RuleStudyQueuePanel } from "../components/RuleStudyQueuePanel";
 import { SampleEtaTable, type SampleEtaLine } from "../components/SampleEtaTable";
 import {
   CONTROLS_LINK,
@@ -43,7 +44,8 @@ import { fmtRuleValue } from "../ruleStudyRules";
  *
  * Left: the studies (S1 entry-decision log, S2 ATR stop A/B/C, S3 entry rules A–G) with their
  * state. Right: the selected study's tabs (Overview, Arms, Entries, Pre-registration, Results).
- * Below: the control room -- auto-adoption, adoption history with rollback, live control
+ * Below: the queue (studies waiting for a slot, who holds the slots and why), then the control
+ * room -- auto-adoption, adoption history with rollback, live control
  * settings, how the daily read runs, and an activity log.
  *
  * No peeking: before a study's frozen read this screen shows progress only (counts toward the
@@ -222,6 +224,8 @@ export function RuleTests() {
           </div>
         </div>
       )}
+
+      {!studies.error && studies.data && <RuleStudyQueuePanel data={studies.data} />}
 
       <ControlRoom studies={list} promotions={promotions} />
     </div>

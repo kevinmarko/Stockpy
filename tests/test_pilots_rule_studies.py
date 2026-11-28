@@ -915,3 +915,105 @@ def test_an_activated_queued_study_gets_a_card_with_its_activation_start(monkeyp
     assert set(cards) == {SMALL.study_id, defn.study_id}
     assert cards[defn.study_id]["preregistered"]["start_date"] == "2026-12-01"
     assert not (tmp_path / "rule_studies" / f"{defn.study_id}_read.json").exists()
+
+
+# -- the queue and the slots (D1 PR 3) ----------------------------------------------
+
+def _queue_env(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(settings, "RULE_STUDY_QUEUE_AUTO_ACTIVATE_ENABLED", True)
+
+
+def _qrows(block):
+    return {r["study_id"]: r for r in block["queue"]}
+
+
+def test_payload_carries_queue_and_slots(monkeypatch, tmp_path):
+    _queue_env(monkeypatch, tmp_path)
+    legs = _cohort(SMALL, 5)
+    _feed(monkeypatch, legs, _real(legs))
+    out = prs.compute_rule_studies(today=TODAY, output_dir=str(tmp_path))
+    assert out["queue_error"] is None
+    assert [r["study_id"] for r in out["queue"]] == ["s4_extended_hours_entries", "s6_sizing", "s5_exit_rules"]
+    assert [r["position"] for r in out["queue"]] == [1, 2, 3]
+    s4, s6, s5 = (_qrows(out)[k] for k in ("s4_extended_hours_entries", "s6_sizing", "s5_exit_rules"))
+    # One active study (SMALL) holds one of two slots: S4 is held back only by its missing code.
+    assert s4["state"] == "queued" and s4["reasons"] == ["collection_not_built"]
+    assert s6["reasons"] == ["queued_behind:s4_extended_hours_entries", "collection_not_built"]
+    assert s5["waits_for"] == ["s2_atr_stop"] and s5["activated_at"] is None and s5["start_date"] is None
+    assert out["slots"] == {"max": 2, "held": 1, "over_cap": False,
+                            "holders": [{"study_id": SMALL.study_id, "why": "collecting (no_frozen_read)"}]}
+    json.dumps(out, allow_nan=False)
+
+
+def test_queue_waiting_for_slot_and_for_a_study_to_settle(monkeypatch, tmp_path):
+    from tests.test_rule_study_queue import exit_definition, queue_with
+
+    _queue_env(monkeypatch, tmp_path)
+    other = replace(SMALL, study_id="s9_other", title="other")
+    monkeypatch.setattr(rs, "RULE_STUDIES", (SMALL, other))  # both slots held
+    queue_with(monkeypatch, exit_definition)
+    s4 = _qrows(prs.queue_block())["s4_extended_hours_entries"]
+    assert s4["state"] == "queued" and s4["reasons"] == ["waiting_for_slot"]
+    assert prs.queue_block()["slots"]["held"] == 2
+
+    monkeypatch.setattr(rs, "RULE_STUDIES", (SMALL,))
+    queue_with(monkeypatch, exit_definition, waits={"s4_extended_hours_entries": (SMALL.study_id,)})
+    s4 = _qrows(prs.queue_block())["s4_extended_hours_entries"]
+    assert len(s4["reasons"]) == 1 and s4["reasons"][0].startswith(f"waiting_for:{SMALL.study_id} (")
+
+
+def test_queue_shows_an_activation_record_and_its_slot(monkeypatch, tmp_path):
+    from execution import rule_study_queue as rq
+    from tests.test_rule_study_queue import NOW, exit_definition, queue_with
+
+    _queue_env(monkeypatch, tmp_path)
+    queue_with(monkeypatch, exit_definition)
+    assert rq.activate_due(now=NOW, notifier=lambda *a, **k: None)["activated"] == ["s4_extended_hours_entries"]
+    before = sorted(p.name for p in (tmp_path / "rule_studies").iterdir())
+    block = prs.queue_block()
+    s4 = _qrows(block)["s4_extended_hours_entries"]
+    assert s4["state"] == "active" and s4["activated_at"].startswith("2027-05-07T22:15")
+    assert s4["start_date"] == "2027-05-08"
+    assert s4["controls_in_force"]["PAPER_PIPELINE_ATR_STOP_MULTIPLE"] == 2.5
+    assert [h["study_id"] for h in block["slots"]["holders"]] == [SMALL.study_id, "s4_extended_hours_entries"]
+    assert sorted(p.name for p in (tmp_path / "rule_studies").iterdir()) == before  # the GET wrote nothing
+
+
+def test_queue_unreadable_activation_holds_a_slot(monkeypatch, tmp_path):
+    from tests.test_rule_study_queue import exit_definition, queue_with
+
+    _queue_env(monkeypatch, tmp_path)
+    queue_with(monkeypatch, exit_definition)
+    path = rs.activation_path("s4_extended_hours_entries")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{broken")
+    block = prs.queue_block()
+    s4 = _qrows(block)["s4_extended_hours_entries"]
+    assert s4["state"] == rs.QSTATE_UNREADABLE and s4["reasons"]
+    assert any(h["study_id"] == "s4_extended_hours_entries" and h["why"].startswith(rs.QSTATE_UNREADABLE)
+               for h in block["slots"]["holders"])
+    assert path.read_text() == "{broken"
+
+
+def test_queue_failure_is_an_honest_unavailable_and_cards_stay(monkeypatch, tmp_path):
+    from execution import rule_study_queue as rq
+
+    _queue_env(monkeypatch, tmp_path)
+
+    def boom(**_k):
+        raise RuntimeError("queue files unreadable")
+
+    monkeypatch.setattr(rq, "plan", boom)
+    legs = _cohort(SMALL, 5)
+    _feed(monkeypatch, legs, _real(legs))
+    out = prs.compute_rule_studies(today=TODAY, output_dir=str(tmp_path))
+    assert out["queue"] is None and out["slots"] is None
+    assert "queue files unreadable" in out["queue_error"]
+    assert len(out["studies"]) == 1 and out["error"] is None
+
+
+def test_split_reason():
+    assert prs._split_reason(None) == [] and prs._split_reason("") == []
+    assert prs._split_reason("a; waiting_for:x (its read is not frozen (no_frozen_read)); b") == [
+        "a", "waiting_for:x (its read is not frozen (no_frozen_read))", "b"]

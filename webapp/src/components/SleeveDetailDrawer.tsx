@@ -360,6 +360,15 @@ export function SleeveDetailDrawer({ row, onClose }: { row: ExperimentRow; onClo
             <span>No curve or trades are shown for this arm. {detail.reason}</span>
           </Notice>
         )}
+        {detail?.m1_blinding?.blinded && (
+          <Notice variant="info" style={{ marginBottom: "var(--s-3)" }} data-testid="sleeve-m1-blinding-notice">
+            <span>
+              M1 is collecting: these trades and curves cover trips entered on or before{" "}
+              {detail.m1_blinding.as_of_cutoff ?? "M1's cutoff"} only (already seen).{" "}
+              {detail.m1_blinding.n_withheld ?? 0} later close(s) are M1&apos;s sample and stay hidden until its read is frozen.
+            </span>
+          </Notice>
+        )}
         {!hidden && detail && detail.available && detail.reason && (
           <p className="muted" style={{ fontSize: "var(--t-footnote)", margin: "0 0 var(--s-3)" }} data-testid="sleeve-detail-reason">
             {detail.reason}

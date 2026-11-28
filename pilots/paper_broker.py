@@ -204,7 +204,26 @@ def get_closed_trades(symbol: Optional[str] = None, limit: int = 100,
     from pilots.paper_sessions import enrich_closed_trades
 
     store = _read_store(ledger)
-    return enrich_closed_trades(store.get_full_closed_trades(symbol=symbol, limit=limit), store)
+    return blind_m1_closed_trades(enrich_closed_trades(store.get_full_closed_trades(symbol=symbol, limit=limit), store))
+
+
+def blind_m1_closed_trades(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Until M1's read is frozen, a module-sleeve trip entered after M1's cutoff
+    is listed with its outcome fields (P&L, return, exit price and quote) null
+    and ``outcome_withheld`` set (operator answer 5;
+    ``execution.module_sleeve_study.redact_trade_rows``). A failed check
+    withholds every module-sleeve row's outcome (fail closed)."""
+    try:
+        from execution.module_sleeve_study import blinding, redact_trade_rows
+
+        return redact_trade_rows(rows, blinding())
+    except Exception as exc:  # noqa: BLE001 -- fail closed
+        logger.warning("paper broker: M1 blinding unavailable (%s); module-sleeve outcomes withheld", exc)
+        keys = ("realized_pnl", "realized_pnl_pct", "exit_price", "exit_ext_quote", "exit_context_json")
+        return [{**r, **{k: None for k in keys if k in r},
+                 "outcome_withheld": "M1 blinding state unreadable: withheld"}
+                if isinstance(r, dict) and str(r.get("strategy_id") or "").lower().startswith("module/") else r
+                for r in rows]
 
 
 def execute_equity_order(

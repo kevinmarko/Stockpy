@@ -392,12 +392,19 @@ def test_state_api_never_imports_engine_or_broker_code():
     src = pathlib.Path(state_api.__file__).read_text(encoding="utf-8")
     tree = ast.parse(src)
 
+    # One exception, by full name: execution.module_sleeve_study, the M1
+    # blinding helper (operator answer 5, 2026-11-27) that hides the dynamic-
+    # weights block's paper excess in GET /state until M1's read file is frozen.
+    # It is file-backed (reads OUTPUT_DIR/module_sleeves/m1_read.json), places no
+    # order and calls no engine: numpy + execution.module_sleeve_ids only.
+    allowed_full = {"execution.module_sleeve_study"}
     imported_modules = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                imported_modules.add(alias.name.split(".")[0])
-        elif isinstance(node, ast.ImportFrom) and node.module:
+                if alias.name not in allowed_full:
+                    imported_modules.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module and node.module not in allowed_full:
             imported_modules.add(node.module.split(".")[0])
 
     forbidden_modules = {

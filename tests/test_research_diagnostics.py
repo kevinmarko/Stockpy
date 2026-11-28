@@ -28,6 +28,8 @@ import api.pilots_api as pilots_api
 from settings import settings
 from shared import research_diagnostics as rd
 
+_REAL_M1_BLINDING = rd._m1_blinding  # captured before the autouse fixture replaces it
+
 client = TestClient(pilots_api.app, client=("127.0.0.1", 54123))
 
 ENVELOPE_KEYS = {"id", "group", "title", "question", "source", "available", "reason", "cached",
@@ -46,6 +48,14 @@ def _fresh_cache():
 def _no_read_token():
     with mock.patch.object(settings, "STATE_API_TOKEN", None):
         yield
+
+
+@pytest.fixture(autouse=True)
+def _m1_frozen_by_default(monkeypatch):
+    """The sleeve_ic card is withheld until M1's read is frozen (operator answer 5);
+    these tests exercise the card itself, so M1 reads as frozen unless a test says
+    otherwise (the blinding tests below)."""
+    monkeypatch.setattr(rd, "_m1_blinding", lambda: {"blinded": False, "basis": "all_trips"})
 
 
 def _reject_constant(c):
@@ -944,3 +954,34 @@ def test_computed_card_is_single_flight_per_id(monkeypatch):
     assert len(calls) == 1 and len(out) == 6
     assert sorted(o["cached"] for o in out) == [False] + [True] * 5
     assert rd._compute_lock_for("sleeve_ic") is not rd._compute_lock_for("signal_influence")
+
+
+# ---------------------------------------------------------------------------
+# sleeve_ic: withheld until M1's read is frozen (operator answer 5)
+# ---------------------------------------------------------------------------
+def test_sleeve_ic_withheld_before_m1_freeze_and_never_cached(monkeypatch, tmp_path):
+    from execution import module_sleeve_study as m1
+
+    monkeypatch.setattr(settings, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(rd, "_m1_blinding", m1.blinding)  # the real check: no m1_read.json
+    called = []
+    env = _check_envelope(rd.build_sleeve_ic(sleeve_loader=lambda a, b: called.append(1) or []), "sleeve_ic")
+    assert env["available"] is False and env["reason"] == rd.M1_SLEEVE_IC_WITHHELD
+    assert env["detail"]["m1_blinding"]["blinded"] is True
+    assert called == []  # no sleeve trade was even read
+    monkeypatch.setitem(rd._BUILDERS, "sleeve_ic", rd.build_sleeve_ic)
+    rd.get_diagnostic("sleeve_ic")
+    assert "sleeve_ic" not in rd._cache  # it reappears on the first request after the freeze
+
+
+def test_sleeve_ic_blinding_check_failure_fails_closed(monkeypatch):
+    def boom():
+        raise RuntimeError("no state")
+
+    import execution.module_sleeve_study as m1
+
+    monkeypatch.setattr(m1, "blinding", boom)
+    monkeypatch.setattr(rd, "_m1_blinding", _REAL_M1_BLINDING)
+    env = rd.build_sleeve_ic(sleeve_loader=lambda a, b: [])
+    assert env["available"] is False and env["reason"] == rd.M1_SLEEVE_IC_WITHHELD
+

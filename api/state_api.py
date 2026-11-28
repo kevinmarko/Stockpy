@@ -140,7 +140,29 @@ def get_state() -> Dict[str, Any]:
             status_code=404,
             content={"detail": _MISSING_SNAPSHOT_DETAIL},
         )
-    return snapshot
+    return _blind_m1(snapshot)
+
+
+def _blind_m1(snapshot: Any) -> Any:
+    """Hide the dynamic-weights block's per-module paper excess until M1's
+    read is frozen (operator answer 5; ``execution.module_sleeve_study``).
+    The file on disk is untouched. A failed check drops the block's paper
+    evidence (fail closed)."""
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("dynamic_signal_weights"), dict):
+        return snapshot
+    block = dict(snapshot["dynamic_signal_weights"])
+    try:
+        from execution.module_sleeve_study import blind_weight_rows, blinding
+
+        blind = blinding()
+        block["modules"] = blind_weight_rows(block.get("modules"), blind)
+        block["m1_blinding"] = blind
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("state_api: M1 blinding unavailable (%s); paper evidence dropped", exc)
+        mods = block.get("modules")
+        block["modules"] = [{**m, "paper": None, "reasons": []} if isinstance(m, dict) else m
+                            for m in mods] if isinstance(mods, list) else mods
+    return {**snapshot, "dynamic_signal_weights": block}
 
 
 @app.get("/signals", dependencies=[Depends(require_token)])

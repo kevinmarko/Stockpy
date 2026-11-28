@@ -526,3 +526,163 @@ def frozen_identity_problem(frozen: Any) -> Optional[str]:
     if list(frozen.get("modules") or []) != list(M1_MODULES):
         return "registered module list differs"
     return None
+
+
+# ---------------------------------------------------------------------------
+# Blinding the operator screens until the read freezes (operator answer 5)
+# ---------------------------------------------------------------------------
+#
+# Until ``m1_read.json`` is frozen, every API response that serves module
+# sleeve outcomes (expectancy, excess over the control, P&L, per-trip returns,
+# curves) computes them only over trips ENTERED on an ET date on or before
+# BLIND_CUTOFF: data the operator had already seen when M1 was registered.
+# Trips entered later are M1's sample and stay hidden, server-side. Counts of
+# trips may still be shown (they are progress). This is the ONE place that
+# holds the cutoff and the "is M1 frozen" check; ``pilots/paper_outcomes.py``,
+# ``pilots/experiments.py``, ``pilots/paper_broker.py``,
+# ``pilots/paper_portfolio.py``, ``pilots/dynamic_weights.py``,
+# ``shared/research_diagnostics.py`` and ``api/state_api.py`` all call it.
+# The dynamic weights' machine input (``signals/dynamic_weights.py``) is NOT
+# blinded (operator, 2026-11-27): only what the operator reads is.
+
+#: Trips entered on an ET date on or before this are already-seen data.
+BLIND_CUTOFF = REGISTERED_ON
+BASIS_SEEN = "seen_before_m1"
+BASIS_ALL = "all_trips"
+BLIND_NOTE = (f"M1 is collecting (docs/experiments/m1_module_sleeves.md): module-sleeve outcomes are shown "
+              f"only for trips entered on or before {BLIND_CUTOFF.isoformat()}, data already seen when M1 was "
+              f"registered. Later trips are M1's sample and stay hidden until its read is frozen; their "
+              f"count is shown, not their outcome.")
+WITHHELD_REASON = (f"withheld until M1's read is frozen: entered after {BLIND_CUTOFF.isoformat()} "
+                   f"(M1's sample; docs/experiments/m1_module_sleeves.md)")
+
+M1_FROZEN = "frozen"
+M1_NOT_FROZEN = "not_frozen"
+M1_FROZEN_UNREADABLE = "frozen_unreadable"
+
+
+def frozen_state(output_dir: Optional[Any] = None) -> Dict[str, Any]:
+    """``{"frozen", "state", "detail", "read", "path"}`` for M1's read file.
+
+    ``frozen`` is True only when the file exists, parses and is this study's
+    read (:func:`frozen_identity_problem`). A file that exists but is not a
+    usable read is ``frozen_unreadable`` and counts as NOT frozen (the screens
+    stay blinded: fail closed). Never raises."""
+    import json  # noqa: PLC0415
+
+    out: Dict[str, Any] = {"frozen": False, "state": M1_NOT_FROZEN, "detail": None, "read": None, "path": None}
+    try:
+        path = read_path(output_dir)
+        out["path"] = str(path)
+        if not path.exists():
+            return out
+        try:
+            rd = json.loads(path.read_text(encoding="utf-8"))
+            problem = frozen_identity_problem(rd)
+        except Exception as exc:  # noqa: BLE001
+            rd, problem = None, f"{type(exc).__name__}: {exc}"
+        if problem is not None:
+            out.update(state=M1_FROZEN_UNREADABLE, detail=problem)
+            return out
+        out.update(frozen=True, state=M1_FROZEN, read=rd)
+        return out
+    except Exception as exc:  # noqa: BLE001 -- unreadable: not frozen, blinded
+        out.update(state=M1_FROZEN_UNREADABLE, detail=f"{type(exc).__name__}: {exc}")
+        return out
+
+
+def blinding(output_dir: Optional[Any] = None, *, state: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """The label block a blinded response carries: ``{"blinded", "basis",
+    "as_of_cutoff", "m1_read_state", "detail", "note"}``. ``blinded`` is True
+    unless M1's read is frozen (an unreadable file keeps it True). Never raises."""
+    st = state if state is not None else frozen_state(output_dir)
+    blinded = not bool(st.get("frozen"))
+    return {
+        "blinded": blinded,
+        "basis": BASIS_SEEN if blinded else BASIS_ALL,
+        "as_of_cutoff": BLIND_CUTOFF.isoformat() if blinded else None,
+        "m1_read_state": st.get("state"),
+        "detail": st.get("detail"),
+        "note": BLIND_NOTE if blinded else None,
+    }
+
+
+def is_blinded_strategy(strategy_id: Any) -> bool:
+    """True for every module sleeve id, the control included (``module/...``)."""
+    return isinstance(strategy_id, str) and strategy_id.strip().lower().startswith("module/")
+
+
+def entered_by_cutoff(entry_ts: Any) -> bool:
+    """True when the trip was entered on an ET date on or before
+    :data:`BLIND_CUTOFF` (a naive timestamp is UTC, as the ledger stores it).
+    An unknown entry time is False: it is withheld (fail closed)."""
+    t = _utc(entry_ts)
+    return t is not None and t.astimezone(_et()).date() <= BLIND_CUTOFF
+
+
+def withhold(strategy_id: Any, entry_ts: Any, blind: Mapping[str, Any]) -> bool:
+    """True when this row's outcome must be hidden under ``blind`` (a
+    :func:`blinding` block): a module sleeve trip entered after the cutoff
+    while M1 is not frozen."""
+    return bool(blind.get("blinded")) and is_blinded_strategy(strategy_id) and not entered_by_cutoff(entry_ts)
+
+
+#: The dynamic weights' paper input is computed over every sleeve trip (its
+#: machine input is not blinded), so a served copy hides it whole.
+DW_PAPER_WITHHELD = ("withheld until M1's read is frozen: the dynamic weights read each module sleeve's "
+                     "excess over the control on every trip, M1's sample included (the machine input is "
+                     "unchanged; only this display is hidden)")
+_DW_PAPER_REASON_PREFIX = "paper sleeve excess"
+_DW_PAPER_HIDDEN_KEYS = ("excess_vs_control_pct", "factor", "shrunk_excess_pct")
+
+
+def blind_weight_rows(rows: Any, blind: Mapping[str, Any]) -> Any:
+    """A served copy of the dynamic-weights module rows with each row's paper
+    excess, its paper factor and the reason string that quotes them hidden
+    while ``blind`` is blinded. ``rows`` is returned unchanged when not
+    blinded or not a list. Never mutates its input; never raises."""
+    if not blind.get("blinded") or not isinstance(rows, list):
+        return rows
+    out = []
+    for r in rows:
+        if not isinstance(r, dict):
+            out.append(r)
+            continue
+        r = dict(r)
+        paper = r.get("paper")
+        if isinstance(paper, dict):
+            paper = dict(paper)
+            for k in _DW_PAPER_HIDDEN_KEYS:
+                if k in paper:
+                    paper[k] = None
+            paper["withheld_reason"] = DW_PAPER_WITHHELD
+            r["paper"] = paper
+        if "paper_factor" in r:
+            r["paper_factor"] = None
+        reasons = r.get("reasons")
+        if isinstance(reasons, list):
+            r["reasons"] = [f"paper evidence {DW_PAPER_WITHHELD}"
+                            if isinstance(x, str) and x.startswith(_DW_PAPER_REASON_PREFIX) else x
+                            for x in reasons]
+        out.append(r)
+    return out
+
+
+#: A closed-trade row's outcome fields (``PaperAccountStore.get_full_closed_trades``
+#: plus ``pilots.paper_sessions.enrich_closed_trades``): with the entry price
+#: and qty, any one of them gives the trip's return.
+TRADE_OUTCOME_KEYS = ("realized_pnl", "realized_pnl_pct", "exit_price", "exit_ext_quote", "exit_context_json")
+
+
+def redact_trade_rows(rows: Any, blind: Mapping[str, Any]) -> Any:
+    """Copies of closed-trade rows with every outcome field of a withheld
+    module-sleeve trip (:func:`withhold`) set to None and ``outcome_withheld``
+    giving why. Other rows pass through unchanged. Never raises."""
+    if not blind.get("blinded") or not isinstance(rows, list):
+        return rows
+    out = []
+    for r in rows:
+        if isinstance(r, dict) and withhold(r.get("strategy_id"), r.get("entry_ts"), blind):
+            r = {**r, **{k: None for k in TRADE_OUTCOME_KEYS if k in r}, "outcome_withheld": WITHHELD_REASON}
+        out.append(r)
+    return out

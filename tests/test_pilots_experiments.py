@@ -127,11 +127,21 @@ def _lab(stats=None, opened=None, started=False):
             "store_open": True, "stats": stats, "open": opened, "ids": sorted(set(stats) | set(opened))}
 
 
+def _m1_collecting(**over):
+    blk = ex._m1_unavailable("x")
+    blk.update(read_state="collecting", read_state_detail=None,
+               progress={"sleeves": [{"strategy_id": "module/momentum", "n": 7},
+                                     {"strategy_id": "module/control_random", "n": 9}]})
+    blk.update(over)
+    return blk
+
+
 def _payloads(**over):
     base = {"paper_outcomes": _paper_outcomes(), "readiness": _readiness(), "forward_tests": _forward_tests(),
             "rule_studies": _rule_studies(), "promotions": _promotions(), "lab": _lab(),
             "module_sleeve_targets": {"sleeves": {}, "session_date": None, "note": None},
-            "rule_arm_registry": {"arms": []}, "lab_registry": {"sleeves": []}}
+            "rule_arm_registry": {"arms": []}, "lab_registry": {"sleeves": []},
+            "m1": _m1_collecting()}
     base.update(over)
     return base
 
@@ -259,7 +269,8 @@ def test_detail_of_an_other_family_strategy_is_available():
 
 def test_contract_shape_and_json_safe():
     out = _build()
-    assert set(out) == {"generated_at", "basis_note", "track_record", "ledgers", "families", "rows", "sources"}
+    assert set(out) == {"generated_at", "basis_note", "track_record", "ledgers", "families", "rows", "sources",
+                        "m1"}
     assert set(out["ledgers"]) == {"main", "lab", "shadow"}
     assert set(out["ledgers"]["lab"]) == {"available", "reason", "started", "start_date", "arm_cash"}
     json.dumps(out, allow_nan=False)
@@ -796,8 +807,10 @@ def test_detail_notes_when_operator_exclusions_unreadable(monkeypatch):
 
 def test_curve_reports_rows_skipped_for_null_pnl(monkeypatch):
     ts = "2026-11-01T00:00:00+00:00"
-    rows = [{"realized_pnl": 5.0, "exit_ts": ts}, {"realized_pnl": None, "exit_ts": ts},
-            {"realized_pnl": float("nan"), "exit_ts": ts}, {"realized_pnl": 1.0, "exit_ts": ts}]
+    # entry_ts before M1's cutoff: a module sleeve's rows with no entry time
+    # would be withheld until M1's read is frozen (fail closed).
+    rows = [{"realized_pnl": p, "exit_ts": ts, "entry_ts": "2026-10-30T15:00:00"}
+            for p in (5.0, None, float("nan"), 1.0)]
     curve, skipped = ex._curve(rows)
     assert skipped == 2 and [c["cum_realized_pnl"] for c in curve] == [5.0, 6.0]
     store = _main_store()
@@ -893,3 +906,126 @@ def test_detail_reports_curve_downsampled(monkeypatch):
     # a short curve reports null
     monkeypatch.setattr(ex, "_closed_rows", lambda engine, sid: (big[:10] if sid == "module/momentum" else [], True))
     assert ex.compute_experiment_detail("module/momentum")["curve_downsampled"] is None
+
+
+# ---------------------------------------------------------------------------
+# the M1 block (docs/experiments/m1_module_sleeves.md; D1 PR 3)
+# ---------------------------------------------------------------------------
+def _m1_rows():
+    from tests.test_module_sleeve_study import row
+
+    # ET entry 2026-12-01 10:00, exit the next day: counted trips.
+    return ([row("module/macd_momentum", datetime(2026, 12, 1, 10), datetime(2026, 12, 2, 10), 0.02)
+             for _ in range(3)]
+            + [row("module/control_random", datetime(2026, 12, 1, 10), datetime(2026, 12, 2, 10), 0.01)
+               for _ in range(2)])
+
+
+def _m1_state(**over):
+    st = {"frozen": False, "state": "not_frozen", "detail": None, "read": None, "path": "/x/m1_read.json"}
+    st.update(over)
+    return st
+
+
+_NO_RESULT_KEYS = {"mean_pct", "d_pct", "p", "p_holm", "excess", "mean_usd", "welch_p"}
+
+
+def _keys(obj):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            yield k
+            yield from _keys(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _keys(v)
+
+
+def test_m1_block_collecting_is_counts_and_dates_only():
+    from datetime import date
+
+    from execution import module_sleeve_study as m1
+
+    blk = ex.build_m1_block(m1, today=date(2026, 12, 10), state=_m1_state(), rows_loader=_m1_rows)
+    assert blk["read_state"] == "collecting" and blk["verdicts"] is None and blk["read"] is None
+    sl = {s["strategy_id"]: s for s in blk["progress"]["sleeves"]}
+    assert len(sl) == 19 and sl["module/macd_momentum"]["n"] == 3 and sl["module/control_random"]["n"] == 2
+    assert sl["module/control_random"]["is_control"] is True and sl["module/aroon_trend"]["n"] == 0
+    assert blk["progress"]["read_point"]["reached"] is False
+    assert blk["progress"]["control_eta"]["planned_n"] == 120
+    assert blk["planned_n"] == 120 and blk["floor_n"] == 60 and blk["hard_stop"] == "2027-11-26"
+    assert blk["blinding"]["blinded"] is True and blk["blinding"]["as_of_cutoff"] == "2026-11-27"
+    assert not (set(_keys(blk)) & _NO_RESULT_KEYS)  # no mean, difference or p before the freeze
+    json.dumps(blk, allow_nan=False)
+
+
+def test_m1_block_frozen_reads_the_file_only():
+    from datetime import date
+
+    from execution import module_sleeve_study as m1
+
+    results = {mod: {"strategy_id": f"module/{mod}", "verdict": "NOT_DETECTED", "verdict_reason": "r",
+                     "n": 70, "n_control": 120, "mean_pct": 0.5, "d_pct": 0.2, "p_holm": 0.6}
+               for mod in m1.M1_MODULES}
+    results["macd_momentum"].update(verdict="PASS", p_holm=0.01)
+    rd = {"study": m1.STUDY_ID, "kind": "m1_read", "modules": list(m1.M1_MODULES), "results": results,
+          "read_day": "2027-06-01", "passing": ["macd_momentum"], "control": {"n": 120, "mean_pct": 0.3}}
+
+    def never():
+        raise AssertionError("a frozen read never reads trades")
+
+    blk = ex.build_m1_block(m1, today=date(2027, 6, 3), state=_m1_state(frozen=True, state="frozen", read=rd),
+                            rows_loader=never)
+    assert blk["read_state"] == "frozen" and blk["progress"] is None
+    v = {x["module"]: x for x in blk["verdicts"]}
+    assert len(v) == 18 and v["macd_momentum"]["verdict"] == "PASS" and v["macd_momentum"]["p_holm"] == 0.01
+    assert blk["read"]["passing"] == ["macd_momentum"] and blk["read"]["control_n"] == 120
+    assert blk["blinding"]["blinded"] is False
+    # module rows pick up the verdict
+    po = _paper_outcomes()
+    po["strategies"].append(_strategy("module/macd_momentum", "module_sleeve", 70))
+    out = _build(paper_outcomes=po, m1=blk)
+    row = _row(out, "module/macd_momentum")
+    assert row["m1_verdict"] == "PASS" and row["status"] == "decided" and row["verdict"] == "PASS"
+    assert row["m1_trips"] == 70
+
+
+def test_m1_block_frozen_unreadable_keeps_progress_and_blinding():
+    from datetime import date
+
+    from execution import module_sleeve_study as m1
+
+    blk = ex.build_m1_block(m1, today=date(2026, 12, 10),
+                            state=_m1_state(state="frozen_unreadable", detail="JSONDecodeError: x"),
+                            rows_loader=_m1_rows)
+    assert blk["read_state"] == "frozen_unreadable" and "JSONDecodeError" in blk["read_state_detail"]
+    assert blk["progress"] is not None and blk["verdicts"] is None and blk["blinding"]["blinded"] is True
+
+
+def test_m1_block_data_unavailable_is_never_zero():
+    from datetime import date
+
+    from execution import module_sleeve_study as m1
+
+    def boom():
+        raise RuntimeError("db locked")
+
+    blk = ex.build_m1_block(m1, today=date(2026, 12, 10), state=_m1_state(), rows_loader=boom)
+    assert blk["read_state"] == "data_unavailable" and "db locked" in blk["read_state_detail"]
+    assert blk["progress"] is None
+
+
+def test_m1_source_failure_never_blanks_the_rest():
+    payloads = _payloads(m1=None)
+    errors = {k: None for k in payloads}
+    errors["m1"] = "RuntimeError: boom"
+    out = ex.build_experiments(payloads, errors, NOW)
+    assert out["m1"]["read_state"] == "data_unavailable" and "boom" in out["m1"]["read_state_detail"]
+    assert out["sources"]["m1"] == {"ok": False, "reason": "RuntimeError: boom"}
+    assert _row(out, "module/momentum")["n_closed"] == 31 and _row(out, "main_pipeline")
+
+
+def test_module_rows_carry_m1_trips_before_the_freeze():
+    out = _build()
+    assert _row(out, "module/momentum")["m1_trips"] == 7
+    assert _row(out, "module/control_random")["m1_trips"] == 9
+    assert _row(out, "main_pipeline")["m1_trips"] is None

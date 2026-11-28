@@ -36,8 +36,9 @@ def test_happy_path_passes_since(monkeypatch):
     monkeypatch.setattr(settings, "STATE_API_TOKEN", "", raising=False)
     seen = {}
 
-    def fake(since=None, db_url=None):
+    def fake(since=None, db_url=None, blind_m1=False):
         seen["since"] = since
+        seen["blind_m1"] = blind_m1
         return _PAYLOAD
 
     _install_fake(monkeypatch, fake)
@@ -45,6 +46,8 @@ def test_happy_path_passes_since(monkeypatch):
     assert r.status_code == 200
     assert r.json()["strategies"][0]["n_closed"] == 31
     assert seen["since"] == "2026-11-01"
+    # The endpoint blinds M1's sample server-side (operator answer 5).
+    assert seen["blind_m1"] is True
 
 
 def test_import_error_degrades(monkeypatch):
@@ -64,7 +67,7 @@ def test_import_error_degrades(monkeypatch):
 def test_exception_degrades(monkeypatch):
     monkeypatch.setattr(settings, "STATE_API_TOKEN", "", raising=False)
 
-    def boom(since=None, db_url=None):
+    def boom(since=None, db_url=None, blind_m1=False):
         raise RuntimeError("db locked")
 
     _install_fake(monkeypatch, boom)

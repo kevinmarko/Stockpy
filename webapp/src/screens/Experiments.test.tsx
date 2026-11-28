@@ -14,10 +14,14 @@ import { buildEdgeChecks } from "../components/SleeveDetailDrawer";
 import { api } from "../api/client";
 import {
   MOCK_DIAGNOSTICS,
+  MOCK_DIAGNOSTIC_SLEEVE_IC_WITHHELD,
   MOCK_EXPERIMENTS,
   MOCK_EXPERIMENTS_EMPTY,
   MOCK_EXPERIMENTS_LEDGER_STATES,
+  MOCK_EXPERIMENTS_M1_FROZEN,
   MOCK_EXPERIMENT_DETAILS,
+  MOCK_M1_FROZEN_UNREADABLE,
+  MOCK_M1_UNAVAILABLE,
 } from "../api/mock";
 import type { ExperimentDetail, ExperimentsSnapshot } from "../api/types";
 
@@ -564,5 +568,82 @@ describe("Experiments: lab arms from the lab registry", () => {
     const doc = await screen.findByTestId("sleeve-study-doc");
     expect(doc).toHaveTextContent("docs/experiments/l1_momentum.md");
     expect(screen.queryByTestId("sleeve-rule-tests-link")).toBeNull();
+  });
+});
+
+describe("M1 block and the module-sleeve blinding", () => {
+  it("before the freeze: progress counts only, no difference or p, and a blinding notice", async () => {
+    stubApi();
+    renderScreen();
+    const panel = await screen.findByTestId("m1-panel");
+    expect(within(panel).getByTestId("m1-state")).toHaveTextContent("Collecting");
+    expect(within(panel).getByTestId("m1-blinding-notice")).toHaveTextContent("trips entered on or before 2026-11-27");
+    expect(within(panel).getByTestId("m1-sleeve-module/control_random")).toHaveTextContent("14 / 120");
+    expect(within(panel).getAllByTestId(/^m1-sleeve-/)).toHaveLength(19);
+    expect(within(panel).getByTestId("m1-progress")).toHaveTextContent("Control: 14 of 120 trips");
+    expect(within(panel).queryByTestId("m1-verdict-table")).not.toBeInTheDocument();
+    expect(panel).not.toHaveTextContent(/Holm p|D \(pts\)|Beats the control/);
+  });
+
+  it("marks the module rows whose figures are already-seen data", async () => {
+    stubApi();
+    renderScreen();
+    const chip = await screen.findByTestId("seen-data-module/momentum");
+    expect(chip).toHaveTextContent("seen data ≤ 2026-11-27");
+    expect(chip.getAttribute("title")).toMatch(/4 later trip\(s\)/);
+    expect(screen.queryByTestId("seen-data-main_pipeline")).not.toBeInTheDocument();
+    expect(screen.getByTestId("tile-beating")).toHaveTextContent("on or before 2026-11-27 only");
+  });
+
+  it("once frozen: the verdicts from the read file, and no seen-data marks", async () => {
+    stubApi(MOCK_EXPERIMENTS_M1_FROZEN);
+    renderScreen();
+    const panel = await screen.findByTestId("m1-panel");
+    expect(within(panel).getByTestId("m1-state")).toHaveTextContent("Read frozen");
+    expect(within(panel).queryByTestId("m1-blinding-notice")).not.toBeInTheDocument();
+    expect(within(panel).getByTestId("m1-verdict-cross_sectional_momentum")).toHaveTextContent("Beats the control");
+    expect(within(panel).getByTestId("m1-verdict-forecast_alignment")).toHaveTextContent("Underpowered");
+    expect(within(panel).getByTestId("m1-verdicts")).toHaveTextContent("1 of 18 modules beat the control");
+    expect(screen.queryByTestId("seen-data-module/momentum")).not.toBeInTheDocument();
+  });
+
+  it("an unreadable read file keeps the blinding and says why", async () => {
+    stubApi({ ...MOCK_EXPERIMENTS, m1: MOCK_M1_FROZEN_UNREADABLE });
+    renderScreen();
+    const panel = await screen.findByTestId("m1-panel");
+    expect(within(panel).getByTestId("m1-frozen-unreadable")).toHaveTextContent("registered module list differs");
+    expect(within(panel).getByTestId("m1-blinding-notice")).toBeInTheDocument();
+    expect(within(panel).getByTestId("m1-progress")).toBeInTheDocument();
+  });
+
+  it("unreadable trades: an honest unavailable, never zero counts", async () => {
+    stubApi({ ...MOCK_EXPERIMENTS, m1: MOCK_M1_UNAVAILABLE });
+    renderScreen();
+    const panel = await screen.findByTestId("m1-panel");
+    expect(within(panel).getByTestId("m1-unavailable")).toHaveTextContent("database is locked");
+    expect(within(panel).queryByTestId("m1-progress")).not.toBeInTheDocument();
+  });
+
+  it("an older backend with no m1 block shows no M1 panel", async () => {
+    const { m1: _m1, ...old } = MOCK_EXPERIMENTS;
+    stubApi(old);
+    renderScreen();
+    await screen.findByTestId("experiments-table");
+    expect(screen.queryByTestId("m1-panel")).not.toBeInTheDocument();
+  });
+
+  it("the module drawer says its trades and curves are already-seen data only", async () => {
+    stubApi();
+    renderScreen();
+    fireEvent.click(await screen.findByTestId("open-module/momentum"));
+    expect(await screen.findByTestId("sleeve-m1-blinding-notice")).toHaveTextContent("4 later close(s)");
+  });
+
+  it("the edge check says why the sleeve-vs-IC card is withheld while M1 collects", () => {
+    const checks = buildEdgeChecks(MOCK_EXPERIMENTS.rows.find((r) => r.sleeve_id === "module/momentum")!,
+      MOCK_EXPERIMENT_DETAILS["module/momentum"], { card: MOCK_DIAGNOSTIC_SLEEVE_IC_WITHHELD, error: null, loading: false });
+    const ic = checks.find((c) => c.key === "ic")!;
+    expect(ic.glyph).toBe("—");
+    expect(ic.text).toMatch(/^Withheld until M1's read is frozen/);
   });
 });

@@ -58,7 +58,7 @@ import logging
 import math
 import statistics
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
@@ -428,10 +428,22 @@ def _empty(since: Optional[str], error: Optional[str] = None) -> Dict[str, Any]:
 # public API
 # ---------------------------------------------------------------------------
 def compute_paper_outcomes(since: Optional[str] = None, db_url: Optional[str] = None,
-                           *, include_kelly_pace: bool = True) -> Dict[str, Any]:
+                           *, include_kelly_pace: bool = True, blind_m1: bool = False) -> Dict[str, Any]:
     """Realized paper outcomes (see module docstring), plus ``kelly_pace`` unless
     ``include_kelly_pace`` is False (the dynamic weights' per-cycle paper loader
-    does not need it). Never raises."""
+    does not need it). Never raises.
+
+    ``blind_m1`` (every operator-facing API caller passes True; the dynamic
+    weights' machine input keeps the default False, operator 2026-11-27): until
+    M1's read is frozen, every module sleeve's figures (control included) are
+    computed only over round trips entered on or before the cutoff
+    (``execution.module_sleeve_study.blinding``), and the payload carries an
+    ``m1_blinding`` label block. Withheld trips are counted (``n_withheld``,
+    ``n_closed_total``), never measured. A failed state check fails closed
+    (blinded)."""
+    blind: Optional[Dict[str, Any]] = None
+    if blind_m1:
+        blind = _m1_blinding()
     try:
         since_naive: Optional[str] = None
         if since:
@@ -440,15 +452,50 @@ def compute_paper_outcomes(since: Optional[str] = None, db_url: Optional[str] = 
                 return _empty(since, f"invalid since {since!r} (expected an ISO date or datetime)")
             since_naive = dt.replace(tzinfo=None).isoformat(sep=" ")
         closed, opened, snaps, valid, exclusions_unreadable = _read_all(db_url, since_naive)
-        out = _build(since, closed, opened, snaps, valid)
+        out = _build(since, closed, opened, snaps, valid, blind=blind)
         if exclusions_unreadable:
             out["exclusions_unreadable"] = True
     except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
         logger.warning("compute_paper_outcomes failed: %s", exc)
         out = _empty(since, f"{type(exc).__name__}: {exc}"[:300])
+    if blind is not None:
+        out["m1_blinding"] = blind
     if include_kelly_pace:
         out["kelly_pace"] = _kelly_pace()
     return out
+
+
+def _m1_blinding() -> Dict[str, Any]:
+    """M1's blinding block (``execution.module_sleeve_study.blinding``); any
+    failure fails closed: blinded, with the reason."""
+    try:
+        from execution.module_sleeve_study import blinding
+
+        return blinding()
+    except Exception as exc:  # noqa: BLE001 -- fail closed
+        return {"blinded": True, "basis": "seen_before_m1", "as_of_cutoff": "2026-11-27",
+                "m1_read_state": "frozen_unreadable", "detail": f"{type(exc).__name__}: {exc}"[:300],
+                "note": "M1 blinding state unreadable: module-sleeve outcomes are shown on trips entered "
+                        "on or before 2026-11-27 only."}
+
+
+def _blind_module_trips(by_closed: Dict[str, List[Dict[str, Any]]],
+                        blind: Optional[Mapping[str, Any]]) -> Dict[str, Dict[str, int]]:
+    """Drop, in place, every module sleeve round trip whose outcome M1 hides
+    (``withhold``); returns ``{sid: {"total", "withheld"}}`` for each module sleeve."""
+    counts: Dict[str, Dict[str, int]] = {}
+    if blind is None or not blind.get("blinded"):
+        return counts
+    from execution.module_sleeve_study import is_blinded_strategy, withhold
+
+    for sid in list(by_closed):
+        if not is_blinded_strategy(sid):
+            continue
+        rows = by_closed[sid]
+        kept = [r for r in rows if not withhold(sid, r.get("entry_ts"), blind)]
+        counts[sid] = {"total": len(rows), "withheld": len(rows) - len(kept)}
+        by_closed[sid] = kept
+    return counts
 
 
 def _kelly_pace() -> Dict[str, Any]:
@@ -495,12 +542,24 @@ def _round_trips(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         return rows
 
 
+def _label_blinded(st: Dict[str, Any], counts: Mapping[str, int], blind: Optional[Mapping[str, Any]]) -> None:
+    """Label a blinded module sleeve's stats: every figure is over the seen trips."""
+    st["basis"] = (blind or {}).get("basis") or "seen_before_m1"
+    st["as_of_cutoff"] = (blind or {}).get("as_of_cutoff")
+    st["n_closed_total"] = int(counts["total"])
+    st["n_withheld"] = int(counts["withheld"])
+    if counts["withheld"]:
+        note = (f"{counts['withheld']} later round trip(s) withheld until M1's read is frozen; "
+                f"figures are over trips entered on or before {st['as_of_cutoff']} (already seen)")
+        st["reason"] = f"{st['reason']}; {note}" if st.get("reason") else note
+
+
 def _is_option_row(row: Dict[str, Any]) -> bool:
     sym = str(row.get("symbol") or "")
     return " " in sym and "$" in sym  # == execution.model_trade_policy._is_option_symbol
 
 
-def _build(since, closed, opened, snaps, valid) -> Dict[str, Any]:
+def _build(since, closed, opened, snaps, valid, blind: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     raw: Dict[str, List[Dict[str, Any]]] = {}
     for r in closed:
         raw.setdefault(str(r.get("strategy_id") or "untagged"), []).append(r)
@@ -528,6 +587,9 @@ def _build(since, closed, opened, snaps, valid) -> Dict[str, Any]:
     by_closed: Dict[str, List[Dict[str, Any]]] = {
         sid: kept for sid, rows in raw.items() if (kept := _in_window(_round_trips(rows)))
     }
+    # M1 blinding (operator answer 5): module sleeves keep only the round trips
+    # entered by the cutoff; a sleeve whose trips are all withheld still gets a row.
+    blind_counts = _blind_module_trips(by_closed, blind)
     open_counts: Dict[str, int] = {}
     open_entries: Dict[str, List[datetime]] = {}
     for r in opened:
@@ -538,8 +600,10 @@ def _build(since, closed, opened, snaps, valid) -> Dict[str, Any]:
             open_entries.setdefault(sid, []).append(t)
 
     stats: Dict[str, Dict[str, Any]] = {}
-    for sid in sorted(set(by_closed) | set(open_counts)):
+    for sid in sorted(set(by_closed) | set(open_counts) | set(blind_counts)):
         stats[sid] = _strategy_stats(by_closed.get(sid, []), open_counts.get(sid, 0), open_entries.get(sid, []))
+        if sid in blind_counts:
+            _label_blinded(stats[sid], blind_counts[sid], blind)
     strategies = [
         {"strategy_id": sid, "family": family_of(sid), **st}
         for sid, st in sorted(stats.items(), key=lambda kv: (-kv[1]["n_closed"], kv[0]))
@@ -593,6 +657,11 @@ def _build(since, closed, opened, snaps, valid) -> Dict[str, Any]:
                 "strategy_id": sid, "n_closed": st["n_closed"], "win_rate": st["win_rate"],
                 "expectancy_pct": st["expectancy_pct"], "excess_vs_control_pct": excess, "reason": reason,
             }
+            if "basis" in st:
+                sleeve.update(basis=st["basis"], as_of_cutoff=st["as_of_cutoff"],
+                              n_closed_total=st["n_closed_total"], n_withheld=st["n_withheld"])
+                if control is not None and control.get("n_withheld"):
+                    sleeve["control_n_withheld"] = control["n_withheld"]
         modules.append({
             "module": module,
             "sleeve": sleeve,

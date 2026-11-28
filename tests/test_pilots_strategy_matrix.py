@@ -706,6 +706,12 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # TransactionsStore).
         # copy/threading/time: the 60 s lock-guarded TTL cache (cached_readiness).
         allowed = allowed | {"copy", "data", "datetime", "scripts", "sqlalchemy", "threading", "time"}
+    if module_name == "dynamic_weights":
+        # execution.module_sleeve_study (lazy, function-local): the one M1
+        # blinding helper (operator answer 5, 2026-11-27) that hides each
+        # module's paper excess in the served block until M1's read freezes.
+        # numpy at its import, no engine; never loaded at module import.
+        allowed = allowed | {"execution"}
     if module_name == "var_es":
         # GET /risk/var-es: every project import is lazy, inside a function --
         # data.historical_store.HistoricalStore(readonly=True) (account
