@@ -50,6 +50,20 @@ it, then ``opened`` (B's leg is in ``rule_shadow_legs`` with the same
 separate table because a pending or cancelled B has no entry price, and a leg's
 ``source_entry_price`` is NOT NULL (CONSTRAINT #4: never a placeholder).
 Every resolution is guarded by ``status = 'pending'`` (idempotent).
+
+Table ``rule_shadow_sizing`` (sizing studies, S6; study automation D2,
+``.claude/study_automation_d2_s6_implementation_plan.md`` section 2.2): one
+row per main_pipeline entry the study paired, unique on ``(study_id, symbol,
+source_entry_ts)``, written in the SAME transaction as the entry's arm A and
+arm B legs (:meth:`RuleShadowStore.open_legs_and_sizing`). It holds each arm's
+weight: ``w_a`` (the matched ``entry_decisions`` taken row's
+``effective_weight``, with its ``kelly_target``, ``sizing_source`` and
+``regime_multiplier``) and ``w_b`` (the probe as live applies it; 0 with
+``w_b_reason`` when the probe would have been withheld), plus the probe
+setting, the probe-floor flag, the position's entry-snapshot weight (a
+cross-check only), the live ATR multiple at open and the sizing path. A side
+table because a leg's ``weight`` is NULL for a value <= 0, and a legitimate
+``w_b = 0`` must be stored. Write-once: nothing ever updates it.
 """
 from __future__ import annotations
 
@@ -59,8 +73,8 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set
 
 import pandas as pd
-from sqlalchemy import (Column, DateTime, Float, Index, Integer, String, UniqueConstraint, and_, case, func, inspect,
-                        or_, text, update)
+from sqlalchemy import (Boolean, Column, DateTime, Float, Index, Integer, String, UniqueConstraint, and_, case, func,
+                        inspect, or_, text, update)
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import declarative_base, sessionmaker
 
@@ -104,6 +118,18 @@ DEFERRAL_COLUMNS = [
 ]
 _DEFERRAL_TS_COLUMNS = ("source_entry_ts", "decided_at", "resolved_at", "b_cycle_started_at", "created_at")
 _DEFERRAL_KEY = ("study_id", "symbol", "source_entry_ts")
+
+SIZING_TABLE_NAME = "rule_shadow_sizing"
+SIZING_COLUMNS = [
+    "id", "study_id", "symbol", "source_entry_ts", "decision_id", "decision_cycle_id", "decided_at",
+    "session", "kelly_target", "sizing_source", "regime_multiplier", "w_a", "probe_setting", "w_b",
+    "w_b_reason", "floor_on", "snapshot_weight", "atr_multiple_at_open", "sizing_path", "created_at",
+]
+_SIZING_TS_COLUMNS = ("source_entry_ts", "decided_at", "created_at")
+_SIZING_KEY = ("study_id", "symbol", "source_entry_ts")
+#: The live sizing sources an S6 arm A weight may carry (main_orchestrator's
+#: ``sizing_source``): a positive Kelly Target, the cold-start probe, the floor.
+SIZING_SOURCES = frozenset({"kelly", "probe", "probe_floor"})
 
 STATUS_OPEN = "open"
 STATUS_CLOSED = "closed"
@@ -226,6 +252,36 @@ class RuleShadowDeferral(Base):
     b_pre_macro_signal = Column(String(32), nullable=True)
     b_price = Column(Float, nullable=True)
     b_cycle_started_at = Column(DateTime, nullable=True)  # naive UTC
+    created_at = Column(DateTime, nullable=False)
+
+
+class RuleShadowSizing(Base):
+    """Each arm's weight for one paired entry (sizing studies, S6)."""
+
+    __tablename__ = SIZING_TABLE_NAME
+    __table_args__ = (
+        UniqueConstraint("study_id", "symbol", "source_entry_ts", name="uq_rule_shadow_sizing"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    study_id = Column(String(64), nullable=False, index=True)
+    symbol = Column(String(32), nullable=False)
+    source_entry_ts = Column(DateTime, nullable=False)  # naive UTC: the real entry_ts (the legs' key)
+    decision_id = Column(Integer, nullable=True)  # entry_decisions.id of the matched taken row
+    decision_cycle_id = Column(String(64), nullable=True)
+    decided_at = Column(DateTime, nullable=False)  # naive UTC
+    session = Column(String(16), nullable=False)  # regular | pre | post
+    kelly_target = Column(Float, nullable=True)  # the row's raw Kelly Target (log); NULL = unknown
+    sizing_source = Column(String(16), nullable=False)  # kelly | probe | probe_floor
+    regime_multiplier = Column(Float, nullable=True)
+    w_a = Column(Float, nullable=False)  # arm A: the live effective_weight (> 0)
+    probe_setting = Column(Float, nullable=False)  # live PAPER_PIPELINE_PROBE_WEIGHT at open (> 0)
+    w_b = Column(Float, nullable=False)  # arm B: the probe as live applies it (>= 0)
+    w_b_reason = Column(String(48), nullable=True)  # why w_b is not the computed probe; NULL = it is
+    floor_on = Column(Boolean, nullable=True)  # PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY at open
+    snapshot_weight = Column(Float, nullable=True)  # entry snapshot effective_weight (cross-check only)
+    atr_multiple_at_open = Column(Float, nullable=True)
+    sizing_path = Column(String(48), nullable=True)  # StrategyEngine sizing path (operator answer 5)
     created_at = Column(DateTime, nullable=False)
 
 
@@ -823,6 +879,111 @@ class RuleShadowStore:
         """``pending`` deferrals of one study (indexed on ``(study_id, status)``),
         ordered by id; ``strict`` (default True) raises on a DB error."""
         return self.read_deferrals(study_id, DEFERRAL_PENDING, strict=strict)
+
+    # -- sizing (S6) ------------------------------------------------------------
+    @staticmethod
+    def _sizing_values(sizing: Iterable[Mapping[str, Any]], *, created_at: Any) -> List[Dict[str, Any]]:
+        """Validated column values of new sizing rows. Raises ``ValueError`` on
+        an unusable one (never stored with a guessed key or weight)."""
+        created = naive_utc(created_at)
+        if created is None:
+            raise ValueError("a sizing row needs created_at")
+        rows: List[Dict[str, Any]] = []
+        keys = set()
+        for r in sizing:
+            sid = _clip(r.get("study_id"), 64)
+            sym = (_clip(r.get("symbol"), 32) or "").strip().upper()
+            src = naive_utc(r.get("source_entry_ts"))
+            decided = naive_utc(r.get("decided_at"))
+            sess = str(r.get("session") or "")
+            source = str(r.get("sizing_source") or "")
+            w_a, w_b, probe = _finite(r.get("w_a")), _finite(r.get("w_b")), _finite(r.get("probe_setting"))
+            if not (sid and sym and src is not None and decided is not None) \
+                    or sess not in ("regular", "pre", "post") or source not in SIZING_SOURCES:
+                raise ValueError("a sizing row needs study_id, symbol, source_entry_ts, decided_at, a "
+                                 "regular/pre/post session and a known sizing_source")
+            if w_a is None or w_a <= 0 or w_b is None or w_b < 0 or probe is None or probe <= 0:
+                raise ValueError(f"sizing row {sid}/{sym}: w_a and probe_setting must be finite > 0, "
+                                 f"w_b finite >= 0")
+            key = (sid, sym, src)
+            if key in keys:
+                continue
+            keys.add(key)
+            floor = r.get("floor_on")
+            dec_id = r.get("decision_id")
+            try:
+                dec_id = int(dec_id) if dec_id is not None and not isinstance(dec_id, bool) else None
+            except (TypeError, ValueError):
+                dec_id = None
+            snap = _finite(r.get("snapshot_weight"))
+            mult = _finite(r.get("atr_multiple_at_open"))
+            rows.append(dict(
+                study_id=sid, symbol=sym, source_entry_ts=src, decision_id=dec_id,
+                decision_cycle_id=_clip(r.get("decision_cycle_id"), 64), decided_at=decided, session=sess,
+                kelly_target=_finite(r.get("kelly_target")), sizing_source=source,
+                regime_multiplier=_finite(r.get("regime_multiplier")), w_a=w_a, probe_setting=probe, w_b=w_b,
+                w_b_reason=_clip(r.get("w_b_reason"), 48),
+                floor_on=floor if isinstance(floor, bool) else None,
+                snapshot_weight=snap, atr_multiple_at_open=mult if mult is not None and mult > 0 else None,
+                sizing_path=_clip(r.get("sizing_path"), 48), created_at=created,
+            ))
+        return rows
+
+    def open_legs_and_sizing(
+        self,
+        legs: Iterable[Mapping[str, Any]],
+        sizing: Iterable[Mapping[str, Any]],
+        *,
+        opened_at: datetime,
+        opened_cycle_id: Optional[str],
+        arms: Sequence[str] = ("A", "B"),
+    ) -> Dict[str, int]:
+        """Insert-or-ignore the entries' ``legs`` (as :meth:`open_legs`) AND
+        their sizing rows in ONE transaction, so a pair's legs never exist
+        without its weights (or the reverse). Every sizing row must have a
+        usable leg for each of ``arms`` with the same ``(study_id, symbol,
+        source_entry_ts)`` in ``legs``, else ``ValueError`` and nothing is
+        written. Idempotent. Returns ``{"legs": n, "sizing": m}`` inserted.
+        Raises on a DB error."""
+        self._ensure_table()
+        rows = self._leg_values(legs, opened_at=opened_at, opened_cycle_id=opened_cycle_id)
+        sz = self._sizing_values(sizing, created_at=opened_at)
+        have = {(r["study_id"], r["symbol"], r["source_entry_ts"], r["arm"]) for r in rows}
+        for r in sz:
+            for arm in arms:
+                if (r["study_id"], r["symbol"], r["source_entry_ts"], str(arm)) not in have:
+                    raise ValueError(f"sizing row {r['study_id']}/{r['symbol']} has no usable arm {arm} leg")
+        table = RuleShadowSizing.__table__
+        with self.engine.begin() as conn:
+            n_legs = self._insert_legs(conn, rows) if rows else 0
+            n_sz = sum(self._insert_ignore(conn, table, r, _SIZING_KEY) for r in sz)
+        return {"legs": int(n_legs), "sizing": int(n_sz)}
+
+    def read_sizing(self, study_id: Optional[str] = None, *, strict: bool = True) -> pd.DataFrame:
+        """Sizing rows (optionally one study), ordered by id, timestamps
+        UTC-aware. Empty when the table does not exist yet. ``strict``
+        (default True) raises on a DB error, so a reader can tell
+        "unreadable" from "none yet"."""
+        try:
+            if not self._has_table(SIZING_TABLE_NAME):
+                return pd.DataFrame(columns=SIZING_COLUMNS)
+            session = self.Session()
+            try:
+                q = session.query(*[getattr(RuleShadowSizing, c) for c in SIZING_COLUMNS])
+                if study_id is not None:
+                    q = q.filter(RuleShadowSizing.study_id == str(study_id))
+                rows = q.order_by(RuleShadowSizing.id).all()
+            finally:
+                session.close()
+        except Exception as exc:  # noqa: BLE001 -- dead-letter read
+            if strict:
+                raise
+            logger.warning("RuleShadowStore sizing read failed: %s", exc)
+            return pd.DataFrame(columns=SIZING_COLUMNS)
+        df = pd.DataFrame([tuple(r) for r in rows], columns=SIZING_COLUMNS)
+        for c in _SIZING_TS_COLUMNS:
+            df[c] = pd.to_datetime(df[c], utc=True, errors="coerce")
+        return df
 
     def legs_for_entries(self, study_id: str, arm: str, entries: Iterable[Any], *,
                          strict: bool = True) -> pd.DataFrame:

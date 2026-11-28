@@ -439,3 +439,47 @@ def test_live_deferral_multiple():
     assert rs_mod.live_deferral_multiple(SimpleNamespace(PAPER_PIPELINE_ATR_STOP_MULTIPLE=2.0)) == 2.0
     for bad in (None, 0, -1, float("inf"), "2", False):
         assert rs_mod.live_deferral_multiple(SimpleNamespace(PAPER_PIPELINE_ATR_STOP_MULTIPLE=bad)) is None
+
+
+# ── sizing kind (rule study S6, D2 S6 PR 1) ───────────────────────────────────
+
+def test_sizing_kind_is_not_supported_until_its_read_exists():
+    import execution.rule_studies as rs_mod
+
+    assert rs_mod.KIND_SIZING == "sizing"
+    assert rs_mod.KIND_SIZING not in rs_mod.SUPPORTED_KINDS
+    q = rs_mod.get_queued("s6_sizing")
+    assert q.definition is None and not rs_mod.collection_ready(q)
+    assert rs_mod.resolve_queued(q)["reason"] == "collection_not_built"
+
+
+def test_a_queued_sizing_definition_stays_unvalidated_while_unsupported():
+    import dataclasses
+
+    import execution.rule_studies as rs_mod
+
+    bad = rs_mod.RuleStudy(study_id="s6_sizing", title="t", doc_path="d", start_date=None,
+                           status=rs_mod.STATUS_QUEUED, kind=rs_mod.KIND_SIZING, arms={"A": 2.5, "B": 2.0})
+    q = dataclasses.replace(rs_mod.STUDY_QUEUE[1], definition=bad)
+    rs_mod._validate_queue((rs_mod.STUDY_QUEUE[0], q, *rs_mod.STUDY_QUEUE[2:]),
+                           {s.study_id for s in rs_mod.RULE_STUDIES})
+
+
+def test_existing_identities_are_unchanged_by_the_sizing_fields():
+    import execution.rule_studies as rs_mod
+
+    for st in (*rs_mod.RULE_STUDIES, rs_mod.STUDY_QUEUE[0].definition):
+        ident = rs_mod.definition_identity(st)
+        assert "reference_equity" not in ident and "max_weight_ratio" not in ident
+        assert "activation_controls" not in ident
+
+
+def test_live_probe_weight():
+    from types import SimpleNamespace
+
+    from execution.rule_studies import live_probe_weight
+
+    assert live_probe_weight(SimpleNamespace(PAPER_PIPELINE_PROBE_WEIGHT=0.01)) == 0.01
+    for bad in (None, 0, 0.0, -0.01, float("nan"), float("inf"), True, "0.01"):
+        assert live_probe_weight(SimpleNamespace(PAPER_PIPELINE_PROBE_WEIGHT=bad)) is None, bad
+    assert live_probe_weight(SimpleNamespace()) is None

@@ -74,9 +74,11 @@ from execution.rule_studies import (
     KIND_DEFERRAL,
     KIND_ENTRY,
     KIND_EXIT,
+    KIND_SIZING,
     PAPER_REGIME_FLOOR_KEY,
     PAPER_REGIME_VETO_KEY,
     RULE_STUDIES,
+    SIZING_PROBE_KEY,
     RuleStudy,
     active_studies,
     paper_regime_floor,
@@ -268,6 +270,11 @@ def control_keys(study: RuleStudy) -> FrozenSet[str]:
         # the ATR multiple: both its arms run at the live one (D1 operator
         # answer 2). Its pause inputs are not adoption targets.
         return frozenset()
+    if getattr(study, "kind", None) == KIND_SIZING:
+        # S6 pauses on the probe weight only. Never the ATR multiple (both its
+        # arms run at the live one, D1 operator answer 2), so it never blocks
+        # S2's adoption of it. The probe-floor flag is recorded, not paused on.
+        return frozenset({SIZING_PROBE_KEY})
     keys = {study.control_setting}
     if study.kind == KIND_ENTRY:
         keys |= {k for k, _ in ENTRY_CONTROL_SETTINGS}

@@ -8,7 +8,7 @@ the same dashboard rows (``execution/rule_shadow.py``). The pre-registration
 (question, arms, n, decision rule) lives in each study's ``doc_path``;
 ``scripts/rule_study_report.py`` reads the ledger against it.
 
-Three kinds of study exist:
+Four kinds of study exist:
 
 * ``kind="exit"`` (S2): arms differ in the ATR-stop multiple; every new
   main_pipeline paper entry opens one leg per arm.
@@ -29,6 +29,15 @@ Three kinds of study exist:
   activates from the queue when a slot frees. An ADOPT is report-only (no
   paper setting switches extended BUYs off): ``rule_study_promotion`` records
   it as ``manual_adoption`` and writes nothing.
+* ``kind="sizing"`` (S6, ``.claude/study_automation_d2_s6_implementation_plan.md``):
+  every main_pipeline paper entry, in its own session, gets two legs at the
+  real fill and the real qty (so both have the same return); arm A carries the
+  live weight from the entry-decision log (Kelly where positive, else the
+  probe), arm B the probe as live applies it, both recorded in
+  ``rule_shadow_sizing``. Both arms share the LIVE exit rule. It pauses on a
+  probe-weight change against the value in force at activation. Collection
+  only so far (D2 S6 PR 1): the kind is not in :data:`SUPPORTED_KINDS` and
+  ``STUDY_QUEUE[1].definition`` is None until its read exists (PR 2).
 
 A study
 **pauses** (no NEW legs; existing legs still run to exit) while the live
@@ -76,6 +85,10 @@ KIND_EXIT = "exit"
 KIND_ENTRY = "entry"
 #: S4: defer an extended-session entry to the next regular open (arms A/B).
 KIND_DEFERRAL = "deferral"
+#: S6: the live (Kelly-where-positive) weight against the flat probe weight on
+#: the same entries (arms A/B; study automation D2, S6 plan section 2.1). Not
+#: in SUPPORTED_KINDS until its read exists (D2 S6 PR 2).
+KIND_SIZING = "sizing"
 
 STATUS_ACTIVE = "active"
 STATUS_CLOSED = "closed"
@@ -107,10 +120,16 @@ PAUSE_CONTROL_MISMATCH = "control_setting_changed"
 PAUSE_ENTRY_CONTROL_MISMATCH = "entry_control_changed"
 PAUSE_ENTRY_CONTROL_UNAVAILABLE = "entry_control_unavailable"
 PAUSE_ENTRY_DECISION_LOG_OFF = "entry_decision_log_off"
+#: A sizing study (S6): the live probe weight is missing, non-finite or <= 0,
+#: so arm B has no weight (the study opens no legs).
+PAUSE_PROBE_WEIGHT_OFF = "probe_weight_off"
 
 #: The live exit rule a deferral study's legs read each cycle (D1 operator
 #: answer 2 / D2 operator answer 1): recorded per leg at open, never paused on.
 DEFERRAL_LIVE_MULTIPLE_KEY = "PAPER_PIPELINE_ATR_STOP_MULTIPLE"
+#: A sizing study's control setting: arm B's flat weight. Paused on a change
+#: against the value in force at activation (S6 operator answer 2).
+SIZING_PROBE_KEY = "PAPER_PIPELINE_PROBE_WEIGHT"
 
 _CONTROL_TOL = 1e-9
 
@@ -259,12 +278,23 @@ class RuleStudy:
     #: every other kind.
     min_usable_pairs: Optional[int] = None
     min_effect: Optional[float] = None
+    #: Sizing studies (S6) only: the fixed reference equity of the dollar
+    #: metric (d_i = reference_equity * (w_B - w_A) * r_i) and the
+    #: comparability guard (sum w_B <= max_weight_ratio * sum w_A). None for
+    #: every other kind.
+    reference_equity: Optional[float] = None
+    max_weight_ratio: Optional[float] = None
+    #: The activation record's ``controls_in_force`` (``resolve_queued``
+    #: fills it for a sizing study; empty otherwise). Not part of the
+    #: identity: it is what the study pauses against, not what it measures.
+    activation_controls: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
 
     def __post_init__(self) -> None:
         # Freeze the mappings so the frozen dataclass is genuinely immutable.
         object.__setattr__(self, "arms", MappingProxyType(dict(self.arms)))
         object.__setattr__(self, "entry_profiles", MappingProxyType(dict(self.entry_profiles)))
         object.__setattr__(self, "baseline_settings", MappingProxyType(dict(self.baseline_settings)))
+        object.__setattr__(self, "activation_controls", MappingProxyType(dict(self.activation_controls)))
 
     @property
     def control_value(self) -> float:
@@ -441,6 +471,9 @@ ENTRY_ONLY_FIELDS: Tuple[str, ...] = (
 #: RuleStudy fields only a deferral study may set (None on the other kinds).
 DEFERRAL_ONLY_FIELDS: Tuple[str, ...] = ("min_usable_pairs", "min_effect")
 
+#: RuleStudy fields only a sizing study may set (None on the other kinds).
+SIZING_ONLY_FIELDS: Tuple[str, ...] = ("reference_equity", "max_weight_ratio")
+
 
 #: Memo of the ET conversions below, keyed on what they depend on (the study
 #: dataclass is not hashable; ``replace(..., rebased_at=...)`` in tests changes
@@ -590,6 +623,10 @@ def _validate_study(st: RuleStudy) -> None:
         for name in DEFERRAL_ONLY_FIELDS:
             if getattr(st, name) is not None:
                 raise ValueError(f"{st.study_id}: {name} only applies to kind='deferral'")
+    if st.kind != KIND_SIZING:
+        for name in SIZING_ONLY_FIELDS:
+            if getattr(st, name) is not None:
+                raise ValueError(f"{st.study_id}: {name} only applies to kind='sizing'")
     if st.kind == KIND_ENTRY:
         _validate_entry_study(st)
     else:
@@ -602,6 +639,29 @@ def _validate_study(st: RuleStudy) -> None:
                 raise ValueError(f"{st.study_id}: {name} only applies to kind='entry'")
         if st.kind == KIND_DEFERRAL:
             _validate_deferral_study(st)
+        elif st.kind == KIND_SIZING:
+            _validate_sizing_study(st)
+
+
+def _validate_sizing_study(st: RuleStudy) -> None:
+    """A sizing study (S6): exactly arms A (control) and B with one shared
+    exit rule (equal multiples, kept for the identity only; the legs stop at
+    the LIVE multiple), the probe weight as its control setting, and its two
+    read fields set. The generic checks already refuse entry profiles,
+    baseline settings and the entry / deferral fields."""
+    if set(st.arms) != {"A", "B"} or st.control_arm != "A":
+        raise ValueError(f"{st.study_id}: a sizing study has exactly arms A (control) and B")
+    if st.control_setting != SIZING_PROBE_KEY:
+        raise ValueError(f"{st.study_id}: a sizing study's control setting is {SIZING_PROBE_KEY}")
+    if abs(float(st.arms["A"]) - float(st.arms["B"])) > _CONTROL_TOL:
+        raise ValueError(f"{st.study_id}: sizing arms share one exit rule (equal multiples)")
+    for name, lo, strict in (("reference_equity", 0.0, True), ("max_weight_ratio", 1.0, False)):
+        v = getattr(st, name)
+        ok = (v is not None and not isinstance(v, bool) and isinstance(v, (int, float))
+              and math.isfinite(float(v)) and (float(v) > lo if strict else float(v) >= lo))
+        if not ok:
+            raise ValueError(f"{st.study_id}: a sizing study needs {name} finite and "
+                             f"{'>' if strict else '>='} {lo:g}")
 
 
 def _validate_deferral_study(st: RuleStudy) -> None:
@@ -759,6 +819,11 @@ def definition_identity(study: Any) -> Dict[str, Any]:
         # study's identity (or activation record) changes.
         ident["min_usable_pairs"] = study.min_usable_pairs
         ident["min_effect"] = study.min_effect
+    if getattr(study, "kind", None) == KIND_SIZING:
+        # Sizing-only keys, for that kind alone (as above). The activation
+        # controls are what it pauses against, never part of the identity.
+        ident["reference_equity"] = study.reference_equity
+        ident["max_weight_ratio"] = study.max_weight_ratio
     return json.loads(json.dumps(ident, default=str))
 
 
@@ -807,8 +872,13 @@ def resolve_queued(q: QueuedStudy, output_dir: Any = None) -> Dict[str, Any]:
         except (TypeError, ValueError):
             out.update(state=QSTATE_UNREADABLE, reason=f"start_date unreadable: {rec.get('start_date')!r}")
             return out
-        out.update(state=QSTATE_ACTIVE,
-                   study=dataclasses.replace(q.definition, status=STATUS_ACTIVE, start_date=start))
+        resolved = dataclasses.replace(q.definition, status=STATUS_ACTIVE, start_date=start)
+        if q.definition.kind == KIND_SIZING:
+            # S6 pauses on a probe-weight change against the value in force
+            # at activation (operator answer 2), so it carries that record.
+            ctl = rec.get("controls_in_force")
+            resolved = dataclasses.replace(resolved, activation_controls=dict(ctl) if isinstance(ctl, dict) else {})
+        out.update(state=QSTATE_ACTIVE, study=resolved)
         return out
     except Exception as exc:  # noqa: BLE001 -- fail closed: holds its slot, collects nothing
         out.update(state=QSTATE_UNREADABLE, reason=f"{type(exc).__name__}: {exc}")
@@ -883,6 +953,9 @@ def pause_reason(study: RuleStudy, settings_obj: Any = None) -> Optional[str]:
 
     A deferral study (S4) pauses only on the entry decision log being off or
     the live ATR multiple being unusable (:func:`_deferral_pause_reason`).
+    A sizing study (S6) pauses on the log being off, an unusable probe weight
+    or one that differs from the value in force at activation, and an
+    unusable ATR multiple (:func:`_sizing_pause_reason`).
     Otherwise paused when the live control setting is missing, non-finite, <= 0 or
     differs from arm A's registered value; for an entry study also while any
     live entry rule or the regime handling differs from arm A's profile
@@ -896,6 +969,10 @@ def pause_reason(study: RuleStudy, settings_obj: Any = None) -> Optional[str]:
             # Before the generic compare: a deferral study never pauses on a
             # changed multiple (D1 operator answer 2).
             return _deferral_pause_reason(study, settings_obj)
+        if study.kind == KIND_SIZING:
+            # Before the generic compare: the probe is compared with the value
+            # in force at activation, not arm A's multiple.
+            return _sizing_pause_reason(study, settings_obj)
         raw = getattr(settings_obj, study.control_setting, None)
         if raw is None or isinstance(raw, bool):
             return PAUSE_CONTROL_UNAVAILABLE
@@ -940,6 +1017,53 @@ def _deferral_pause_reason(study: RuleStudy, settings_obj: Any) -> Optional[str]
     if live_deferral_multiple(settings_obj) is None:
         return PAUSE_CONTROL_UNAVAILABLE
     return None
+
+
+def live_probe_weight(settings_obj: Any = None) -> Optional[float]:
+    """The live ``PAPER_PIPELINE_PROBE_WEIGHT`` (a sizing study's arm B
+    weight before the regime scaling), or None when it is missing,
+    non-numeric, non-finite or <= 0. Never raises."""
+    try:
+        if settings_obj is None:
+            from settings import settings as settings_obj  # noqa: PLC0415
+        raw = getattr(settings_obj, SIZING_PROBE_KEY, None)
+        if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return None
+        v = float(raw)
+        return v if (math.isfinite(v) and v > 0) else None
+    except Exception:  # noqa: BLE001 -- unreadable: unknown
+        return None
+
+
+def _sizing_pause_reason(study: RuleStudy, settings_obj: Any) -> Optional[str]:
+    """Sizing-study (S6) half of :func:`pause_reason`, in order: the entry
+    decision log off (arm A's weight comes from it) -> ``entry_decision_log_off``;
+    the live probe weight unusable -> ``probe_weight_off``; the probe weight
+    in force at activation (``activation_controls``) missing or unusable ->
+    ``control_setting_unavailable`` (fail closed); the live probe differs from
+    it -> ``control_setting_changed:...`` (operator answer 2); the live ATR
+    multiple unusable -> ``control_setting_unavailable``. NEVER on a changed
+    ATR multiple (D1 operator answer 2) or the probe-floor flag."""
+    if getattr(settings_obj, "ENTRY_DECISION_LOG_ENABLED", None) is not True:
+        return PAUSE_ENTRY_DECISION_LOG_OFF
+    live = live_probe_weight(settings_obj)
+    if live is None:
+        return PAUSE_PROBE_WEIGHT_OFF
+    at_activation = live_probe_weight(_Controls(getattr(study, "activation_controls", None) or {}))
+    if at_activation is None:
+        return PAUSE_CONTROL_UNAVAILABLE
+    if abs(live - at_activation) > _CONTROL_TOL:
+        return f"{PAUSE_CONTROL_MISMATCH}:{SIZING_PROBE_KEY}={live} != activation {at_activation}"
+    if live_deferral_multiple(settings_obj) is None:
+        return PAUSE_CONTROL_UNAVAILABLE
+    return None
+
+
+class _Controls:
+    """Attribute view of a ``controls_in_force`` mapping (for the live readers)."""
+
+    def __init__(self, controls: Mapping[str, Any]) -> None:
+        self.__dict__.update({str(k): v for k, v in dict(controls).items()})
 
 
 def _entry_pause_reason(study: RuleStudy, settings_obj: Any) -> Optional[str]:

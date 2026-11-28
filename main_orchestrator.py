@@ -992,49 +992,17 @@ def _fill_cash_delta(intent: Any, result: Any, prices: Dict[str, float]) -> floa
 def _probe_weight_for_row(row: Any, base_weight: float) -> tuple:
     """Paper probe weight for one zero-Kelly BUY row, or 0.0 + a reason.
 
-    The probe stands in for a Kelly Target that is zero because Kelly has not
-    scaled in yet (cold start) or, as the paper floor
-    (PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY), because measured Kelly came out
-    zero. It must never override a zero the risk logic set on purpose, so it
-    is withheld when:
-      * Dual Momentum picked the safe asset and this is one of its risky assets
-        (pipeline/production_steps.py zeroes their Kelly Target);
-      * the HMM regime multiplier or the meta-label composite is <= 0, or is
-        missing/NaN (fail closed: an unknown risk opinion is not a yes);
-      * the row's GARCH vol is unmeasured (missing, NaN or <= 0): the zero
-        Kelly Target then means "sizing could not run" (``cold_start_no_vol``),
-        not "Kelly has not scaled in yet", the only zero the probe stands in
-        for (``vol_unmeasured``). New entries only: exits never read Kelly.
-    It is scaled by the regime multiplier, like a real Kelly weight would be.
-    That holds with PAPER_PIPELINE_SKIP_REGIME_GATES on too (operator,
-    2026-11-23: "#1325 size-down governs"): the skip removes the regime
-    *vetoes* from the paper risk gate, while the row's ``Regime_Multiplier``
-    (``signals/regime_multiplier.py::bear_sizing_multiplier``, floored at
-    HMM_BEAR_MIN_SIZE_MULTIPLIER in ``size_down`` mode) still sizes the probe.
-    Returns ``(weight, reason)``; reason is None when the probe applies.
+    Alias of ``execution/paper_probe.py::probe_weight_for_row`` (moved there
+    for rule study S6's arm B, study automation D2), called with this module's
+    ``settings`` so the outputs are identical (pinned by
+    ``tests/test_paper_probe.py``). Withheld on the Dual Momentum safe asset,
+    a regime multiplier or meta-label composite <= 0 (or NaN) and unmeasured
+    vol; otherwise ``base_weight * min(Regime_Multiplier, 1)``. Returns
+    ``(weight, reason)``; reason is None when the probe applies.
     """
-    def _num(key: str) -> float:
-        try:
-            v = float(row.get(key))
-        except (TypeError, ValueError):
-            return float("nan")
-        return v
+    from execution.paper_probe import probe_weight_for_row
 
-    dm_signal = str(row.get("DualMomentum_Signal", "") or "")
-    safe_asset = str(getattr(settings, "DUAL_MOMENTUM_SAFE_ASSET", "") or "")
-    risky = {str(s).upper() for s in (getattr(settings, "DUAL_MOMENTUM_RISKY_ASSETS", None) or [])}
-    if safe_asset and dm_signal == safe_asset and str(row.get("Symbol", "")).upper() in risky:
-        return 0.0, "dual_momentum_safe_asset"
-    regime = _num("Regime_Multiplier")
-    if not (regime > 0):  # False for NaN too
-        return 0.0, "regime_multiplier_not_positive"
-    meta = _num("Meta_Label_Composite")
-    if not (meta > 0):
-        return 0.0, "meta_label_not_positive"
-    vol = _num("GARCH_Vol")
-    if not (math.isfinite(vol) and vol > 0):
-        return 0.0, "vol_unmeasured"
-    return base_weight * min(regime, 1.0), None
+    return probe_weight_for_row(row, base_weight, settings)
 
 
 # Actions the macro kill switch turns into HOLD in strategy_engine.
@@ -2208,6 +2176,10 @@ async def _execute_broker_orders(
                 fields = {k: "off" for k in _RULE_KEYS}
             fields["kelly_target"] = _finite_or_none((row or {}).get("Kelly Target"))
             fields["regime_multiplier"] = _finite_or_none((row or {}).get("Regime_Multiplier"))
+            # Which sizing path set the Kelly Target (strategy_engine's
+            # Sizing_Path): log only (rule study S6's exploratory split).
+            _sp = (row or {}).get("Sizing_Path")
+            fields["sizing_path"] = _sp if isinstance(_sp, str) and _sp else None
             _pxf = _finite_or_none(prices.get(sym))
             _pxf = _pxf if _pxf is not None and _pxf > 0 else None
             if ext_session is not None:

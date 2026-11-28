@@ -423,6 +423,19 @@ class TestKillSwitchOverlay:
         assert killed["Action_Signal_Pre_Macro"] == benign["Action Signal"]
         assert killed["Action_Signal_Pre_Macro"] in {"BUY", "STRONG BUY"}
 
+    def test_sizing_path_is_the_tag_head_and_log_only(self):
+        """Sizing_Path (rule study S6, operator answer 5): the sizing path tag up
+        to its first "(", or None; it never changes the Kelly Target."""
+        from strategy_engine import _sizing_path
+
+        out = self._run(_macro_riskon(vix=15.0))
+        assert isinstance(out["Sizing_Path"], str) and "(" not in out["Sizing_Path"] and out["Sizing_Path"]
+        assert _sizing_path("vol_target_postcut_ramp(scalein=0.50,n=12)") == "vol_target_postcut_ramp"
+        assert _sizing_path("aggregate_kelly_5th_pct(n=40,k5=0.01,k50=0.02)") == "aggregate_kelly_5th_pct"
+        assert _sizing_path("cold_start_no_vol") == "cold_start_no_vol"
+        for bad in (None, "", "  ", 3.0):
+            assert _sizing_path(bad) is None
+
     def test_killswitch_property_actually_active(self):
         """Sanity: the macro used above truly has killSwitch True (vix>30)."""
         assert _macro_riskon(vix=35.0).killSwitch is True

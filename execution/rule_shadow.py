@@ -75,6 +75,20 @@ opens at that ``Price`` with A's entry ATR and qty. Both arms stop at the LIVE
 ``PAPER_PIPELINE_ATR_STOP_MULTIPLE`` each cycle (the one at open is recorded
 per leg); a B leg's ``holding_days`` counts from its own ``opened_at``.
 
+SIZING studies (``kind="sizing"``, S6, study automation D2,
+``.claude/study_automation_d2_s6_implementation_plan.md``) open two legs (A
+and B) for each main_pipeline entry, in the entry's own session and cycle
+(regular, pre or post), at the real fill and the REAL qty, so both legs have
+the same return (:func:`plan_sizing_entries`). The weights go in
+``rule_shadow_sizing``, written in the SAME transaction: arm A's is the matched
+``entry_decisions`` taken row's ``effective_weight`` (what live sizing logged
+that cycle; never recomputed, so no Kelly is read here), arm B's the probe as
+live applies it (``execution/paper_probe.py::probe_weight_for_row`` on the
+same cycle's row: base x min(Regime_Multiplier, 1), 0 with a reason where live
+would withhold it; equal to A on a probe-sized entry). Both legs stop at the
+LIVE ``PAPER_PIPELINE_ATR_STOP_MULTIPLE`` each cycle (the one at open is
+recorded) and count holding time from the real entry.
+
 :func:`run_rule_shadow` never raises: any failure is logged and returned in
 the summary's ``error`` field. Every write is preceded by a ``may_persist()``
 call; the first False stops all further writes for the cycle.
@@ -320,6 +334,12 @@ def holding_days(source_entry_ts: Any, exit_ts: Any) -> Optional[float]:
     return (b - a).total_seconds() / 86400.0
 
 
+def _is_sizing_study(study: Any) -> bool:
+    from execution.rule_studies import KIND_SIZING
+
+    return getattr(study, "kind", None) == KIND_SIZING
+
+
 def plan_new_legs(
     study: Any,
     *,
@@ -346,7 +366,7 @@ def plan_new_legs(
 
     legs: List[Dict[str, Any]] = []
     skipped: Dict[str, str] = {}
-    if _is_entry_study(study) or _is_deferral_study(study):
+    if _is_entry_study(study) or _is_deferral_study(study) or _is_sizing_study(study):
         return legs, skipped
     for pos in positions:
         sym = str(pos.get("symbol", "") or "").strip().upper()
@@ -944,22 +964,12 @@ def plan_deferral_entries(
             plan.skipped[sym] = "control_setting_unavailable"
         return plan
     trading_date = _et_date(now_utc).isoformat()
-    decisions = load_decisions(trading_date, sorted(candidates))
-    if decisions is None:
-        decisions = pd.DataFrame(columns=["symbol", "decided_at", "session"])
-    if len(decisions):
-        decisions = decisions.assign(
-            _sym=decisions["symbol"].astype(str).str.upper(),
-            _at=pd.to_datetime(decisions["decided_at"], utc=True, errors="coerce"),
-        )
+    decisions = _prepare_decisions(load_decisions(trading_date, sorted(candidates)))
     for sym, (entry_ts, pos, qty) in candidates.items():
-        d = decisions[decisions["_sym"] == sym] if len(decisions) else decisions
-        if len(d):
-            d = d[d["_at"].notna() & (d["_at"] <= pd.Timestamp(entry_ts + DEFERRAL_DECISION_SLACK))]
-        if not len(d):
+        top = _match_taken_decision(decisions, sym, entry_ts)
+        if top is None:
             plan.skipped[sym] = "decision_unmatched"
             continue
-        top = d[d["_at"] == d["_at"].max()]
         sessions = {(None if (v is None or (isinstance(v, float) and math.isnan(v))) else str(v))
                     for v in top["session"].tolist()}
         if len(sessions) > 1:
@@ -1003,6 +1013,32 @@ def plan_deferral_entries(
             "target_session_date": target.isoformat() if target is not None else None,
         })
     return plan
+
+
+def _prepare_decisions(decisions: Optional[pd.DataFrame]) -> pd.DataFrame:
+    """``taken_decisions`` rows with ``_sym`` (upper-cased) and ``_at`` (UTC)."""
+    if decisions is None:
+        decisions = pd.DataFrame(columns=["symbol", "decided_at", "session"])
+    if len(decisions):
+        decisions = decisions.assign(
+            _sym=decisions["symbol"].astype(str).str.upper(),
+            _at=pd.to_datetime(decisions["decided_at"], utc=True, errors="coerce"),
+        )
+    return decisions
+
+
+def _match_taken_decision(decisions: pd.DataFrame, sym: str, entry_ts: datetime) -> Optional[pd.DataFrame]:
+    """An entry's decision (rule studies S4 and S6): the taken rows of
+    ``sym`` decided at the LATEST instant at or before ``entry_ts`` +
+    :data:`DEFERRAL_DECISION_SLACK` (every row at that instant, so a caller
+    can see a conflict), or None when there is none. ``decisions`` comes from
+    :func:`_prepare_decisions`. A row decided after the fill is never matched."""
+    d = decisions[decisions["_sym"] == sym] if len(decisions) else decisions
+    if len(d):
+        d = d[d["_at"].notna() & (d["_at"] <= pd.Timestamp(entry_ts + DEFERRAL_DECISION_SLACK))]
+    if not len(d):
+        return None
+    return d[d["_at"] == d["_at"].max()]
 
 
 def _deferral_info() -> Dict[str, Any]:
@@ -1226,6 +1262,335 @@ def _resolve_deferrals(
         dinfo["error"] = f"{type(exc).__name__}: {exc}"
 
 
+# ---------------------------------------------------------------------------
+# Sizing studies (S6): the live weight against the flat probe, same entries
+# ---------------------------------------------------------------------------
+
+#: Two weights closer than this are the same weight (a non-divergent pair).
+SIZING_DIVERGENCE_TOL = 1e-9
+#: ``w_b_reason`` on a probe- or floor-sized entry: arm B's weight is A's.
+SIZING_B_PROBE_ENTRY = "probe_entry"
+
+
+@dataclass
+class SizingPlan:
+    """:func:`plan_sizing_entries`' result: both arms' legs, the sizing rows
+    (one per entry, same keys), ``skipped`` ``{SYMBOL: reason}``, the symbols
+    whose entry-snapshot weight disagrees with the logged one (a disclosure;
+    the log is the source), and ``cycle_skip`` when nothing could be planned."""
+
+    legs: List[Dict[str, Any]]
+    sizing: List[Dict[str, Any]]
+    skipped: Dict[str, str]
+    snapshot_mismatches: List[str]
+    cycle_skip: Optional[str] = None
+
+
+class _SettingsView:
+    """Attribute reads through :func:`_setting` (the given object, else live)."""
+
+    def __init__(self, settings_obj: Any) -> None:
+        self._settings_obj = settings_obj
+
+    def __getattr__(self, name: str) -> Any:
+        return _setting(self._settings_obj, name)
+
+
+def _entry_clock_session(ts: datetime) -> str:
+    """The paper session ``ts`` falls in on its own ET date: ``pre`` / ``post``
+    inside that window (``paper_session_window``), else ``regular`` (fills
+    happen only in a session; the decision row's session is checked too)."""
+    from shared.market_hours import paper_session_window
+
+    for sess in ("pre", "post"):
+        w = paper_session_window(ts, sess)
+        if w is not None and w[0] <= ts < w[1]:
+            return sess
+    return "regular"
+
+
+def _num_or_none(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _str_or_none(value: Any) -> Optional[str]:
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return None
+    out = str(value).strip()
+    return out or None
+
+
+def plan_sizing_entries(
+    study: Any,
+    *,
+    positions: Iterable[Mapping[str, Any]],
+    entry_ts_by_symbol: Mapping[str, Any],
+    entry_indicators_by_symbol: Mapping[str, Any],
+    rows: Mapping[str, Mapping[str, Any]],
+    existing_entries: Set[Tuple[str, str, datetime]],
+    now: datetime,
+    session: Any,
+    cycle_started_at: Any,
+    load_decisions: Callable[[str, List[str]], pd.DataFrame],
+    live_multiple: Optional[float],
+    live_probe: Optional[float],
+    floor_on: Optional[bool] = None,
+    settings_obj: Any = None,
+) -> SizingPlan:
+    """Arm A and arm B legs (and their sizing rows) for one sizing study (S6).
+
+    In any paper session, for main_pipeline long positions with an ET entry
+    date on/after ``start_date`` that are not yet keyed and were entered in
+    THIS session today (else ``late_open``: the cycle that entered them
+    passed). Each candidate's decision is matched as for S4
+    (:func:`_match_taken_decision`, ONE ``load_decisions`` query, only when
+    there is a candidate): none -> ``decision_unmatched``; rows at that
+    instant that disagree (session, sizing source or weight), or a session
+    other than this one -> ``decision_ambiguous``; decided before this
+    cycle started (``cycle_started_at``; unknown -> ``cycle_start_unknown``)
+    -> ``late_open``, since arm B's weight is read from THIS cycle's row; an
+    ``effective_weight`` missing or <= 0 -> ``weight_unavailable``; a
+    ``sizing_source`` outside kelly / probe / probe_floor ->
+    ``sizing_source_unavailable``.
+
+    w_A is the logged ``effective_weight``. w_B: on a probe or floor entry,
+    w_A (the probe already sized it); on a Kelly entry,
+    ``probe_weight_for_row(row, live_probe)`` on this cycle's row (no row ->
+    ``row_unavailable``), 0 with the withholding reason when live would
+    withhold it. Both legs open at the position's ``avg_entry_price`` with
+    its qty, entry-snapshot ATR, the row's market cap and the live multiple.
+    The entry snapshot's ``effective_weight`` is recorded as a cross-check
+    only (a mismatch is listed, never used). No Kelly is computed here."""
+    from data.rule_shadow_store import SIZING_SOURCES
+    from execution.paper_entry_rules import entry_atr_from_indicators
+    from execution.paper_probe import probe_weight_for_row
+
+    plan = SizingPlan([], [], {}, [])
+    if session not in ("regular", "pre", "post"):
+        plan.cycle_skip = "market_closed"
+        return plan
+    now_utc = _utc(now)
+    if now_utc is None:
+        plan.cycle_skip = "clock_unavailable"
+        return plan
+    today = _et_date(now_utc)
+    candidates: Dict[str, Tuple[datetime, Mapping[str, Any], float]] = {}
+    for pos in positions:
+        sym = str(pos.get("symbol", "") or "").strip().upper()
+        if not sym:
+            continue
+        qty = _positive_finite(pos.get("qty"))
+        if qty is None:
+            plan.skipped[sym] = "not_long"
+            continue
+        entry_ts = _utc(entry_ts_by_symbol.get(sym))
+        if entry_ts is None:
+            plan.skipped[sym] = "entry_ts_unavailable"
+            continue
+        if _et_date(entry_ts) < study.start_date:
+            plan.skipped[sym] = "before_study_start"
+            continue
+        if (study.study_id, sym, entry_ts.replace(tzinfo=None)) in existing_entries:
+            continue
+        if _et_date(entry_ts) != today or _entry_clock_session(entry_ts) != session:
+            plan.skipped[sym] = "late_open"  # entered in an earlier session: not a clean pair
+            continue
+        candidates[sym] = (entry_ts, pos, qty)
+    if not candidates:
+        return plan
+    started = _utc(cycle_started_at)
+    for sym in list(candidates):
+        if started is None:
+            plan.skipped[sym] = "cycle_start_unknown"
+        elif live_multiple is None:
+            plan.skipped[sym] = "control_setting_unavailable"
+        elif live_probe is None:
+            plan.skipped[sym] = "probe_weight_off"
+        else:
+            continue
+        candidates.pop(sym)
+    if not candidates:
+        return plan
+    decisions = _prepare_decisions(load_decisions(today.isoformat(), sorted(candidates)))
+    probe_settings = _SettingsView(settings_obj)
+    for sym, (entry_ts, pos, qty) in candidates.items():
+        top = _match_taken_decision(decisions, sym, entry_ts)
+        if top is None:
+            plan.skipped[sym] = "decision_unmatched"
+            continue
+        keys = set()
+        for rec in top.to_dict("records"):
+            w = _num_or_none(rec.get("effective_weight"))
+            keys.add((_str_or_none(rec.get("session")), _str_or_none(rec.get("sizing_source")),
+                      None if w is None else round(w, 12)))
+        if len(keys) > 1:
+            plan.skipped[sym] = "decision_ambiguous"
+            continue
+        dec = top.iloc[-1]
+        if _str_or_none(dec.get("session")) != session:
+            plan.skipped[sym] = "decision_ambiguous"
+            continue
+        decided = dec["_at"].to_pydatetime()
+        if decided < started:
+            plan.skipped[sym] = "late_open"  # an earlier cycle's entry: its row is gone
+            continue
+        w_a = _positive_finite(dec.get("effective_weight"))
+        if w_a is None:
+            plan.skipped[sym] = "weight_unavailable"
+            continue
+        source = _str_or_none(dec.get("sizing_source"))
+        if source not in SIZING_SOURCES:
+            plan.skipped[sym] = "sizing_source_unavailable"
+            continue
+        entry_price = _positive_finite(pos.get("avg_entry_price"))
+        if entry_price is None:
+            plan.skipped[sym] = "entry_price_unavailable"
+            continue
+        row = rows.get(sym)
+        if source in ("probe", "probe_floor"):
+            # The probe (or its floor) sized this entry: flat sizing is the
+            # same weight (operator answer 1), d = 0.
+            w_b, w_b_reason = w_a, SIZING_B_PROBE_ENTRY
+        else:
+            if row is None:
+                plan.skipped[sym] = "row_unavailable"
+                continue
+            w, why = probe_weight_for_row(row, float(live_probe), probe_settings)
+            if why is None:
+                w_b = _num_or_none(w)
+                if w_b is None or w_b < 0:
+                    plan.skipped[sym] = "probe_weight_unavailable"
+                    continue
+                w_b_reason = None
+            else:
+                w_b, w_b_reason = 0.0, str(why)
+        snap_raw = entry_indicators_by_symbol.get(sym)
+        snap = _num_or_none(snap_raw.get("effective_weight")) if isinstance(snap_raw, Mapping) else None
+        if snap is not None and abs(snap - w_a) > SIZING_DIVERGENCE_TOL:
+            plan.snapshot_mismatches.append(sym)
+        atr = entry_atr_from_indicators(snap_raw)
+        base_leg = {
+            "study_id": study.study_id,
+            "symbol": sym,
+            "source_entry_ts": entry_ts,
+            "source_entry_price": entry_price,
+            "qty": qty,
+            "market_cap": _positive_finite((row or {}).get("Market Cap")),
+            "atr_multiple": float(live_multiple),
+            "entry_atr": atr,
+            "atr_source": ATR_SOURCE_ENTRY_SNAPSHOT if atr is not None else ATR_SOURCE_UNAVAILABLE,
+        }
+        plan.legs.append({**base_leg, "arm": study.control_arm, "weight": w_a})
+        plan.legs.append({**base_leg, "arm": study.treatment_arms[0], "weight": w_b})
+        dec_id = dec.get("id")
+        plan.sizing.append({
+            "study_id": study.study_id,
+            "symbol": sym,
+            "source_entry_ts": entry_ts,
+            "decision_id": None if dec_id is None or pd.isna(dec_id) else int(dec_id),
+            "decision_cycle_id": _str_or_none(dec.get("cycle_id")),
+            "decided_at": decided,
+            "session": session,
+            "kelly_target": _num_or_none(dec.get("kelly_target")),
+            "sizing_source": source,
+            "regime_multiplier": _num_or_none(dec.get("regime_multiplier")),
+            "w_a": w_a,
+            "probe_setting": float(live_probe),
+            "w_b": w_b,
+            "w_b_reason": w_b_reason,
+            "floor_on": floor_on if isinstance(floor_on, bool) else None,
+            "snapshot_weight": snap,
+            "atr_multiple_at_open": float(live_multiple),
+            "sizing_path": _str_or_none(dec.get("sizing_path")),
+        })
+    return plan
+
+
+def _sizing_info() -> Dict[str, Any]:
+    return {"entries_opened": 0, "divergent_opened": 0, "skipped": {}, "snapshot_mismatches": 0,
+            "skipped_reason": None, "error": None}
+
+
+def _open_sizing_entries(
+    study: Any,
+    info: Dict[str, Any],
+    summary: Dict[str, Any],
+    *,
+    store: Any,
+    positions: Sequence[Mapping[str, Any]],
+    entry_ts_by_symbol: Mapping[str, Any],
+    indicators: Mapping[str, Any],
+    rows: Mapping[str, Mapping[str, Any]],
+    existing: Set[Tuple[str, str, datetime]],
+    now_utc: datetime,
+    session: Any,
+    cycle_started_at: Any,
+    cycle: str,
+    gate: Callable[[], None],
+    settings_obj: Any,
+    entry_decision_store: Any,
+) -> None:
+    """Open this cycle's sizing-study legs (both arms) and their sizing rows,
+    behind ONE gate check and in ONE transaction. A persist block propagates;
+    any other failure is recorded in ``info["sizing"]["error"]``."""
+    from execution.rule_studies import live_deferral_multiple, live_probe_weight
+
+    sinfo = info["sizing"]
+    try:
+        holder: Dict[str, Any] = {"store": entry_decision_store}
+
+        def _load(trading_date: str, symbols: List[str]) -> pd.DataFrame:
+            if holder["store"] is None:
+                from data.entry_decision_store import EntryDecisionStore  # noqa: PLC0415
+
+                holder["store"] = EntryDecisionStore(readonly=True)
+            return holder["store"].taken_decisions(trading_date, symbols, strict=True)
+
+        floor_raw = _setting(settings_obj, "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY")
+        plan = plan_sizing_entries(
+            study, positions=positions, entry_ts_by_symbol=entry_ts_by_symbol,
+            entry_indicators_by_symbol=indicators, rows=rows, existing_entries=existing,
+            now=now_utc, session=session, cycle_started_at=cycle_started_at, load_decisions=_load,
+            live_multiple=live_deferral_multiple(settings_obj), live_probe=live_probe_weight(settings_obj),
+            floor_on=floor_raw if isinstance(floor_raw, bool) else None, settings_obj=settings_obj,
+        )
+        sinfo["skipped_reason"] = plan.cycle_skip
+        info["skipped"] = {k: v for k, v in plan.skipped.items() if v != "before_study_start"}
+        for why in info["skipped"].values():
+            sinfo["skipped"][why] = sinfo["skipped"].get(why, 0) + 1
+        sinfo["snapshot_mismatches"] = len(plan.snapshot_mismatches)
+        if info["skipped"]:
+            logger.info("Rule shadow %s: entries skipped: %s", study.study_id, info["skipped"])
+        if plan.snapshot_mismatches:
+            logger.info("Rule shadow %s: entry-snapshot weight differs from the decision log for %s "
+                        "(the log is used).", study.study_id, plan.snapshot_mismatches)
+        if not plan.sizing:
+            return
+        gate()
+        res = store.open_legs_and_sizing(plan.legs, plan.sizing, opened_at=now_utc, opened_cycle_id=cycle,
+                                         arms=(study.control_arm, study.treatment_arms[0])) or {}
+        n = int(res.get("legs", 0) or 0)
+        n_sz = int(res.get("sizing", 0) or 0)
+        info["opened"] += n
+        summary["opened"] += n
+        sinfo["entries_opened"] += n_sz
+        if n_sz:
+            sinfo["divergent_opened"] += sum(
+                1 for r in plan.sizing if abs(float(r["w_b"]) - float(r["w_a"])) > SIZING_DIVERGENCE_TOL)
+    except _PersistBlocked:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- this study opens nothing more; the cycle goes on
+        logger.warning("Rule shadow %s: sizing entries failed this cycle: %s", study.study_id, exc,
+                       exc_info=True)
+        sinfo["error"] = f"{type(exc).__name__}: {exc}"
+
+
 @dataclass(frozen=True)
 class _BidOnly:
     """A bid-only stand-in for ``ExtQuote`` (``ext_price_rows`` reads ``.bid``)."""
@@ -1360,6 +1725,13 @@ def run_rule_shadow(
     entry to its decision row. Each deferral study's summary entry carries a
     ``"deferral"`` section (A legs opened, B resolutions by status, waits,
     unpriced cycles, errors).
+
+    Sizing studies (S6): in every paper session, each main_pipeline entry
+    made in THIS cycle (decided at or after ``cycle_started_at``) gets an A
+    and a B leg plus its ``rule_shadow_sizing`` row (:func:`plan_sizing_entries`).
+    Each sizing study's summary entry carries a ``"sizing"`` section (entries
+    opened, divergent opened, skips by reason, entry-snapshot mismatches,
+    errors).
     """
     now_utc = _utc(now) or datetime.now(timezone.utc)
     session_given = paper_session != "unset"
@@ -1423,6 +1795,9 @@ def run_rule_shadow(
 
         by_id = {s.study_id: s for s in studies}
         rows = rows_by_symbol(dashboard_df)
+        # The dashboard rows as the cycle's sizing saw them (before any
+        # extended-session bid pricing below): a sizing study's arm B weight.
+        dash_rows = rows
         exit_rows = exit_rows_by_symbol(dashboard_df)
         session_date = _et_date(now_utc).isoformat()
         summary["ran"] = True
@@ -1431,21 +1806,23 @@ def run_rule_shadow(
         open_df = store.open_legs_frame(strict=True)
         if not open_df.empty:
             open_df = open_df[open_df["study_id"].isin(by_id.keys())]
-        # Deferral studies (S4) stop at the LIVE multiple each cycle (operator
-        # answer 1); the leg keeps the one it opened at for audit. Unreadable
-        # -> no stop check this cycle (signal exits still run). Exit and entry
-        # studies keep their stored multiple.
+        # Deferral (S4) and sizing (S6) studies stop at the LIVE multiple each
+        # cycle (S4 operator answer 1; S6 by analogy, D1 answer 2); the leg
+        # keeps the one it opened at for audit. Unreadable -> no stop check
+        # this cycle (signal exits still run). Exit and entry studies keep
+        # their stored multiple.
         deferral_ids = {sid for sid, st in by_id.items() if _is_deferral_study(st)}
+        live_mult_ids = deferral_ids | {sid for sid, st in by_id.items() if _is_sizing_study(st)}
         deferral_controls = {sid: by_id[sid].control_arm for sid in deferral_ids}
-        deferral_mult: Optional[float] = None
-        if deferral_ids:
+        live_mult: Optional[float] = None
+        if live_mult_ids:
             from execution.rule_studies import live_deferral_multiple
 
-            deferral_mult = live_deferral_multiple(settings_obj)
+            live_mult = live_deferral_multiple(settings_obj)
 
         def _eval_leg(leg_: Mapping[str, Any]) -> Mapping[str, Any]:
-            if str(leg_.get("study_id")) in deferral_ids:
-                return {**dict(leg_), "atr_multiple": deferral_mult}
+            if str(leg_.get("study_id")) in live_mult_ids:
+                return {**dict(leg_), "atr_multiple": live_mult}
             return leg_
 
         def _hold_from(leg_: Mapping[str, Any]) -> Any:
@@ -1597,6 +1974,9 @@ def run_rule_shadow(
             summary["studies"][study.study_id] = info
             is_entry = _is_entry_study(study)
             is_deferral = _is_deferral_study(study)
+            is_sizing = _is_sizing_study(study)
+            if is_sizing:
+                info["sizing"] = _sizing_info()
             if is_entry:
                 info["entry"] = {"candidates": 0, "skipped_reason": None, "error": None,
                                  "arms": {}, "run_recorded": False}
@@ -1631,6 +2011,17 @@ def run_rule_shadow(
                     entry_ts_by_symbol=entry_ts_by_symbol, indicators=indicators, rows=rows,
                     existing=existing, now_utc=now_utc, session=summary["paper_session"], cycle=cycle,
                     gate=_gate, settings_obj=settings_obj, entry_decision_store=entry_decision_store,
+                )
+                continue
+            if is_sizing:
+                # Every main_pipeline entry in its own cycle: two legs at the
+                # real fill, the weights in rule_shadow_sizing (one txn).
+                _open_sizing_entries(
+                    study, info, summary, store=store, positions=positions,
+                    entry_ts_by_symbol=entry_ts_by_symbol, indicators=indicators, rows=dash_rows,
+                    existing=existing, now_utc=now_utc, session=summary["paper_session"],
+                    cycle_started_at=cycle_started_at, cycle=cycle, gate=_gate, settings_obj=settings_obj,
+                    entry_decision_store=entry_decision_store,
                 )
                 continue
             if is_entry:
