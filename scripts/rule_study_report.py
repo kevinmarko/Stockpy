@@ -573,7 +573,8 @@ def _format_deferral_report(rep: Dict[str, Any]) -> str:
             f"{spread.get('unknown_spread')}")
         lines.append(
             f"    cancelled {x.get('cancelled')} ({'n/a' if share is None else f'{share:.0%}'}), exited first "
-            f"{x.get('exited_first')}, B open lag median {lag.get('median')} h over {lag.get('n')}, pairs opened "
+            f"{x.get('exited_first')}, B open lag median "
+            f"{'n/a' if lag.get('median') is None else format(lag['median'], '.1f')} h over {lag.get('n')}, pairs opened "
             f"under different multiples {x.get('pairs_opened_under_different_multiples')}; coverage: "
             f"{cov.get('study_entries')} study entries vs {cov.get('extended_taken_decisions')} extended taken "
             "decisions" + (f" ({cov['reason']})" if cov.get("reason") else ""))
