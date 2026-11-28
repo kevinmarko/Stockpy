@@ -389,3 +389,45 @@ def test_s3_pauses_when_a_registered_baseline_setting_changes(name, value):
 def test_baseline_settings_are_entry_only():
     with pytest.raises(ValueError, match="baseline_settings"):
         rs.validate_registry((replace(rs.get_study("s2_atr_stop"), baseline_settings={"X": 1}),))
+
+
+# ── deferral kind (rule study S4, D2 PR 1) ────────────────────────────────────
+
+def test_deferral_kind_is_not_supported_until_its_read_exists():
+    import execution.rule_studies as rs_mod
+
+    assert rs_mod.KIND_DEFERRAL == "deferral"
+    assert rs_mod.KIND_DEFERRAL not in rs_mod.SUPPORTED_KINDS
+    q = rs_mod.get_queued("s4_extended_hours_entries")
+    assert q.definition is None
+    assert rs_mod.resolve_queued(q)["reason"] == "collection_not_built"
+
+
+def test_a_queued_deferral_definition_stays_unvalidated_while_unsupported():
+    import dataclasses
+
+    import execution.rule_studies as rs_mod
+
+    bad = rs_mod.RuleStudy(study_id="s4_extended_hours_entries", title="t", doc_path="d", start_date=None,
+                           status=rs_mod.STATUS_QUEUED, kind=rs_mod.KIND_DEFERRAL, arms={"A": 2.5, "B": 2.0})
+    q = dataclasses.replace(rs_mod.STUDY_QUEUE[0], definition=bad)
+    rs_mod._validate_queue((q, *rs_mod.STUDY_QUEUE[1:]), {s.study_id for s in rs_mod.RULE_STUDIES})
+
+
+def test_exit_and_entry_identities_are_unchanged_by_the_deferral_fields():
+    import execution.rule_studies as rs_mod
+
+    for st in rs_mod.RULE_STUDIES:
+        ident = rs_mod.definition_identity(st)
+        assert "min_usable_pairs" not in ident and "min_effect" not in ident
+        assert st.min_usable_pairs is None and st.min_effect is None
+
+
+def test_live_deferral_multiple():
+    from types import SimpleNamespace
+
+    import execution.rule_studies as rs_mod
+
+    assert rs_mod.live_deferral_multiple(SimpleNamespace(PAPER_PIPELINE_ATR_STOP_MULTIPLE=2.0)) == 2.0
+    for bad in (None, 0, -1, float("inf"), "2", False):
+        assert rs_mod.live_deferral_multiple(SimpleNamespace(PAPER_PIPELINE_ATR_STOP_MULTIPLE=bad)) is None

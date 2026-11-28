@@ -498,3 +498,136 @@ def test_mark_guard_blocked_counts_keeps_the_lowest_ratio_and_first_time(tmp_pat
     assert st.close_leg(b, exit_ts=T0, exit_price=40.0, close_reason="signal_sell", exit_cycle_id="c",
                         gross_ret=-0.6, net_ret=-0.6, holding_days=1.0)
     assert st.mark_guard_blocked(b, price_ratio=0.4, at=T0) is False
+
+
+# ── rule_shadow_deferrals (rule study S4, D2 PR 1) ─────────────────────────────
+
+def _s4_leg(arm="A", sym="AAPL", ts=T0, **kw):
+    return _leg(arm=arm, sym=sym, ts=ts, study_id="s4_extended_hours_entries", **kw)
+
+
+def _deferral(sym="AAPL", ts=T0, **kw):
+    d = {"study_id": "s4_extended_hours_entries", "symbol": sym, "source_entry_ts": ts,
+         "decision_session": "pre", "decided_at": ts - timedelta(seconds=1), "decision_cycle_id": "c1",
+         "decision_price": 100.0, "ext_spread_bps": 12.0, "target_session_date": "2026-11-24"}
+    d.update(kw)
+    return d
+
+
+def test_open_legs_and_deferrals_writes_both_and_is_idempotent(tmp_path):
+    st = _store(tmp_path)
+    out = st.open_legs_and_deferrals([_s4_leg()], [_deferral()], opened_at=T0, opened_cycle_id="c1")
+    assert out == {"legs": 1, "deferrals": 1}
+    again = st.open_legs_and_deferrals([_s4_leg()], [_deferral()], opened_at=T0, opened_cycle_id="c1")
+    assert again == {"legs": 0, "deferrals": 0}
+    d = st.read_deferrals("s4_extended_hours_entries")
+    assert len(d) == 1 and d.iloc[0]["status"] == rss.DEFERRAL_PENDING
+    assert d.iloc[0]["b_unpriced_cycles"] == 0 and pd.isna(d.iloc[0]["b_price"])
+    assert str(d["source_entry_ts"].dt.tz) == "UTC"
+    assert len(st.pending_deferrals("s4_extended_hours_entries")) == 1
+
+
+@pytest.mark.parametrize("bad", [{"decision_session": "regular"}, {"decided_at": None},
+                                 {"target_session_date": "2026-13-40"}, {"symbol": ""}])
+def test_an_unusable_deferral_writes_nothing(tmp_path, bad):
+    st = _store(tmp_path)
+    with pytest.raises(ValueError):
+        st.open_legs_and_deferrals([_s4_leg()], [_deferral(**bad)], opened_at=T0, opened_cycle_id="c1")
+    assert st.read_frame().empty and st.read_deferrals().empty
+
+
+def test_a_deferral_without_its_a_leg_writes_nothing(tmp_path):
+    st = _store(tmp_path)
+    with pytest.raises(ValueError, match="no usable arm A leg"):
+        st.open_legs_and_deferrals([_s4_leg(source_entry_price=None)], [_deferral()], opened_at=T0,
+                                   opened_cycle_id="c1")
+    assert st.read_frame().empty and st.read_deferrals().empty
+
+
+def test_unknown_target_is_null_never_guessed_and_can_be_set_once(tmp_path):
+    st = _store(tmp_path)
+    st.open_legs_and_deferrals([_s4_leg()], [_deferral(target_session_date=None)], opened_at=T0,
+                               opened_cycle_id="c1")
+    d = st.read_deferrals().iloc[0]
+    assert d["target_session_date"] is None
+    assert st.set_deferral_target(int(d["id"]), "2026-11-25") is True
+    assert st.set_deferral_target(int(d["id"]), "2026-11-26") is False, "never overwritten"
+    assert st.read_deferrals().iloc[0]["target_session_date"] == "2026-11-25"
+
+
+def test_resolve_deferral_opened_writes_the_b_leg_once(tmp_path):
+    st = _store(tmp_path)
+    st.open_legs_and_deferrals([_s4_leg()], [_deferral()], opened_at=T0, opened_cycle_id="c1")
+    did = int(st.read_deferrals().iloc[0]["id"])
+    b_at = T0 + timedelta(hours=2)
+    b = _s4_leg(arm="B", source_entry_price=101.0)
+    assert st.resolve_deferral(did, rss.DEFERRAL_OPENED, resolved_at=b_at, resolved_cycle_id="c9",
+                               b_action_signal="BUY", b_price=101.0, b_cycle_started_at=b_at, b_leg=b) is True
+    assert st.resolve_deferral(did, rss.DEFERRAL_OPENED, resolved_at=b_at, resolved_cycle_id="c9",
+                               b_leg=b) is False, "idempotent"
+    legs = st.read_frame().set_index("arm")
+    assert legs.loc["B", "source_entry_price"] == 101.0
+    assert legs.loc["B", "opened_at"] == pd.Timestamp(b_at) and legs.loc["B", "source_entry_ts"] == pd.Timestamp(T0)
+    d = st.read_deferrals().iloc[0]
+    assert d["status"] == rss.DEFERRAL_OPENED and d["resolved_cycle_id"] == "c9" and d["b_price"] == 101.0
+    assert st.pending_deferrals("s4_extended_hours_entries").empty
+
+
+def test_resolve_deferral_refuses_inconsistent_calls(tmp_path):
+    st = _store(tmp_path)
+    st.open_legs_and_deferrals([_s4_leg(), _s4_leg(sym="MSFT")], [_deferral(), _deferral(sym="MSFT")],
+                               opened_at=T0, opened_cycle_id="c1")
+    ids = st.read_deferrals().set_index("symbol")["id"]
+    with pytest.raises(ValueError):
+        st.resolve_deferral(int(ids["AAPL"]), rss.DEFERRAL_OPENED, resolved_at=T0)  # no B leg
+    with pytest.raises(ValueError):
+        st.resolve_deferral(int(ids["AAPL"]), rss.DEFERRAL_CANCELLED, resolved_at=T0, b_leg=_s4_leg(arm="B"))
+    with pytest.raises(ValueError):
+        st.resolve_deferral(int(ids["AAPL"]), "pending", resolved_at=T0)
+    with pytest.raises(ValueError, match="another entry"):
+        st.resolve_deferral(int(ids["AAPL"]), rss.DEFERRAL_OPENED, resolved_at=T0,
+                            b_leg=_s4_leg(arm="B", sym="MSFT"))
+    assert set(st.read_deferrals()["status"]) == {rss.DEFERRAL_PENDING}
+    assert set(st.read_frame()["arm"]) == {"A"}
+
+
+def test_a_failing_b_leg_insert_rolls_the_resolution_back(tmp_path, monkeypatch):
+    st = _store(tmp_path)
+    st.open_legs_and_deferrals([_s4_leg()], [_deferral()], opened_at=T0, opened_cycle_id="c1")
+    did = int(st.read_deferrals().iloc[0]["id"])
+
+    def boom(self, conn, rows):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(RuleShadowStore, "_insert_legs", boom)
+    with pytest.raises(RuntimeError):
+        st.resolve_deferral(did, rss.DEFERRAL_OPENED, resolved_at=T0, b_leg=_s4_leg(arm="B"))
+    assert st.read_deferrals().iloc[0]["status"] == rss.DEFERRAL_PENDING
+
+
+def test_bump_deferral_unpriced_counts_pending_rows_only(tmp_path):
+    st = _store(tmp_path)
+    st.open_legs_and_deferrals([_s4_leg()], [_deferral()], opened_at=T0, opened_cycle_id="c1")
+    did = int(st.read_deferrals().iloc[0]["id"])
+    assert st.bump_deferral_unpriced(did) and st.bump_deferral_unpriced(did)
+    assert st.read_deferrals().iloc[0]["b_unpriced_cycles"] == 2
+    st.resolve_deferral(did, rss.DEFERRAL_B_UNPRICED, resolved_at=T0)
+    assert st.bump_deferral_unpriced(did) is False
+
+
+def test_legs_for_entries_reads_exact_keys_whatever_the_status(tmp_path):
+    st = _store(tmp_path)
+    st.open_legs_and_deferrals([_s4_leg(), _s4_leg(ts=T0 + timedelta(days=1))], [], opened_at=T0,
+                               opened_cycle_id="c1")
+    leg_id = int(st.read_frame().iloc[0]["id"])
+    st.close_leg(leg_id, exit_ts=T0, exit_price=99.0, close_reason="signal_sell", exit_cycle_id="c2",
+                 gross_ret=None, net_ret=None, holding_days=None)
+    got = st.legs_for_entries("s4_extended_hours_entries", "A", [("aapl", T0)])
+    assert len(got) == 1 and got.iloc[0]["status"] == "closed"
+    assert st.legs_for_entries("s4_extended_hours_entries", "B", [("AAPL", T0)]).empty
+    assert st.legs_for_entries("s4_extended_hours_entries", "A", []).empty
+
+
+def test_deferrals_read_without_the_table_is_empty_and_readonly(tmp_path):
+    ro = _store(tmp_path, name="none.db", readonly=True)
+    assert ro.read_deferrals().empty and list(ro.read_deferrals().columns) == rss.DEFERRAL_COLUMNS

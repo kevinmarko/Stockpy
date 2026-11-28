@@ -205,3 +205,36 @@ from activation, and this file's power math assumes that.
   **Operator answer 2:** this study will not pause on `PAPER_PIPELINE_ATR_STOP_MULTIPLE` and will not
   block S2's adoption of it (both arms share the live exit, so a change reaches both); D2's plan fixes
   that in a dated note here before activation, and each leg records the multiple it opened under.
+- 2026-11-28: **D2 readings and operator answers, before activation** (study automation D2,
+  `.claude/study_automation_d2_s4_implementation_plan.md`, approved by the operator 2026-11-28; no S4
+  data read, and none exists: the study is still queued). This is an amendment note recording how the
+  text above is implemented; the registered design is unchanged (80 entries, 40 weeks, the decision
+  rule, alpha 0.05).
+  - **D1 operator answer 2, as built:** S4 never pauses on `PAPER_PIPELINE_ATR_STOP_MULTIPLE` and never
+    blocks another study's adoption of it (its promotion control keys are empty). It pauses only while
+    the entry decision log is off or the live multiple is missing / not a positive number.
+  - **Operator answers (2026-11-28):** (1) running legs on both arms stop at the LIVE multiple each
+    cycle, and each leg records the multiple it opened under; the read counts pairs that spanned a
+    change. (2) B's re-check is the literal `Action Signal` column, as written; cancels where
+    `Action_Signal_Pre_Macro` was BUY are disclosed. (3) At the hard stop, fewer than 40 usable pairs
+    freezes as UNDERPOWERED even when the agreement is unavailable. (4) The readings below are approved
+    and recorded in this one note; the design is kept, and it is revisited only by a signed amendment,
+    and only if the first sample-size table after activation shows fewer than about 1 entry a week.
+  - **Readings:** (1) "+0.5 points" is in percent: the threshold is 0.005 in `net_ret` units. (2)
+    "D <= -0.5 and p < 0.05 means extended is better" uses a lower-tail p and is a label inside KEEP
+    only. (3) The read point is reached when every cohort deferral is resolved and every open leg can be
+    marked. (4) A post entry's A leg needs a close later than its entry; a leg that closed on the read
+    day is marked by the S3 rule. (5) "First regular-hours cycle": a cycle that started before the open
+    does not count (in the code: before 09:30 ET plus the daily-bars cache TTL plus 60 s, so no frame
+    fetched before the open can price B), a cycle with no row or no price does not count, and a missed
+    target session drops the pair (counted). (6) An A exit in the same cycle as B's open is not
+    "before". (7) "Action Signal" is the literal column. (8) "The live ATR stop" on running legs is the
+    live multiple each cycle. (9) The bootstrap seed is **20261127**. (10) "A's recorded spread" is the
+    new `entry_decisions.ext_spread_bps` column (the extended ask's spread in bps of the mid, logged from
+    2026-11-28), split at the median, exploratory only. (11) `min_comparable_closes` is 10, as in S2.
+    (12) Entries that are later dropped still count toward the 80. (13) Arm A opens only in its
+    decision's own session; otherwise it is `late_open` (skipped, counted). (14) Progress shows exactly
+    the registered fields, with no agreement rate.
+  - **Collection code (D2 PR 1):** the `deferral` kind, the `rule_shadow_deferrals` table and the
+    spread column exist; the study stays `collection_not_built` until D2 PR 2 adds the read and
+    switches the kind on.

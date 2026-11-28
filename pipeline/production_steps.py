@@ -5586,6 +5586,14 @@ class RuleShadowStep(PipelineStep):
             entry_candidates = ctx.context_extras.get(_ENTRY_CANDIDATES_KEY)
             if entry_candidates is not None and _accepts_kwarg(run_rule_shadow, "entry_candidates"):
                 shadow_kwargs["entry_candidates"] = entry_candidates
+            # Deferral studies (S4): arm B opens only in a cycle that STARTED
+            # after the open plus the bars-cache TTL; unknown = wait.
+            started_at = getattr(ctx, "started_at", None)
+            if isinstance(started_at, datetime) and _accepts_kwarg(run_rule_shadow, "cycle_started_at"):
+                # RunContext.started_at is naive local time (datetime.now()).
+                shadow_kwargs["cycle_started_at"] = (
+                    started_at.astimezone() if started_at.tzinfo is None else started_at
+                ).astimezone(timezone.utc)
 
             def _run() -> dict:
                 is_open = market_open if market_open is not None else bool(is_us_market_open_now(now))

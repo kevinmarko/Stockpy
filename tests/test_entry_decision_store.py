@@ -404,3 +404,67 @@ def test_read_frame_strict_raises_where_lenient_returns_empty(tmp_path):
         st.read_frame(strict=True)  # strict: the unreadable log is distinguishable from an empty one
     ok = _store(tmp_path, name="ok.db")
     assert ok.read_frame(strict=True).empty
+
+
+# ── ext_spread_bps and taken_decisions (rule study S4, D2 PR 1) ───────────────
+
+def test_ext_spread_bps_round_trips_and_missing_stays_null(tmp_path):
+    st = _store(tmp_path)
+    r = _rec()
+    r.record(_taken("ext", session="pre", decision_price=10.0, price_source="ext_ask", ext_spread_bps=17.5))
+    r.record(_taken("reg", session="regular", decision_price=10.0))
+    r.record(_taken("bad", session="post", ext_spread_bps=float("nan")))
+    st.write_cycle(r)
+    df = st.read_frame().set_index("symbol")
+    assert "ext_spread_bps" in FRAME_COLUMNS
+    assert df.loc["EXT", "ext_spread_bps"] == pytest.approx(17.5)
+    assert pd.isna(df.loc["REG", "ext_spread_bps"]) and pd.isna(df.loc["BAD", "ext_spread_bps"])
+
+
+def test_ext_spread_bps_migrates_onto_an_existing_table(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "pre_s4.db"
+    st = EntryDecisionStore(f"sqlite:///{path}")
+    del st
+    con = sqlite3.connect(path)
+    con.execute("ALTER TABLE entry_decisions DROP COLUMN ext_spread_bps")
+    con.commit()
+    con.close()
+    ro = EntryDecisionStore(f"sqlite:///{path}", readonly=True).read_frame()
+    assert list(ro.columns) == FRAME_COLUMNS
+    EntryDecisionStore(f"sqlite:///{path}")
+    EntryDecisionStore(f"sqlite:///{path}")  # idempotent second init
+    con = sqlite3.connect(path)
+    cols = [r[1] for r in con.execute("PRAGMA table_info(entry_decisions)")]
+    con.close()
+    assert cols.count("ext_spread_bps") == 1
+
+
+def test_taken_decisions_filters_date_symbols_outcome_and_strategy(tmp_path):
+    st = _store(tmp_path)
+    r1 = _rec("c1", T0)
+    r1.record(_taken("aapl", session="pre", ext_spread_bps=5.0))
+    r1.record(_skipped("MSFT", session="pre"))
+    st.write_cycle(r1)
+    r2 = _rec("c2", T0.replace(hour=16))
+    r2.record(_taken("AAPL", session="regular"))
+    st.write_cycle(r2)
+    r3 = EntryDecisionRecorder("c3", T0, strategy_id="module/x")
+    r3.record(_taken("AAPL", session="pre"))
+    st.write_cycle(r3)
+    r4 = _rec("c4", datetime(2026, 11, 24, 15, 0, tzinfo=timezone.utc))
+    r4.record(_taken("AAPL", session="pre"))
+    st.write_cycle(r4)
+    df = st.taken_decisions("2026-11-23", ["aapl", "MSFT"])
+    assert list(df["cycle_id"]) == ["c1", "c2"], "taken, main_pipeline, that date, ordered by decided_at"
+    assert str(df["decided_at"].dt.tz) == "UTC"
+    assert df.iloc[0]["ext_spread_bps"] == pytest.approx(5.0)
+    assert st.taken_decisions("2026-11-23", []).empty
+
+
+def test_taken_decisions_is_strict_by_default(tmp_path):
+    st = EntryDecisionStore(f"sqlite:///{tmp_path / 'never_created.db'}", readonly=True)
+    with pytest.raises(Exception):
+        st.taken_decisions("2026-11-23", ["AAPL"])
+    assert st.taken_decisions("2026-11-23", ["AAPL"], strict=False).empty

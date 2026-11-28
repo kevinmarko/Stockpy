@@ -112,6 +112,15 @@
 
 **`data/signal_score_panel_store.py` (2026-11)** — `signal_module_scores_daily(trading_date, symbol, module, raw_score, run_id, written_at)`, unique per (ET trading day, symbol, module), first write of the day wins, finite raw (pre-weight) scores only. Written by `StrategyEvalStep` (vectorized real-data cycles) and `scripts/backfill_signal_score_panel.py`; read by `signals/dynamic_weights.py`. Resolved through `db_config.py`; isolated in tests by `_isolate_signal_score_panel_db_in_tests` + the session baseline.
 
+### Rule study S4 tables and columns (2026-11-28)
+
+Study automation D2 PR 1 (`.claude/study_automation_d2_s4_implementation_plan.md` section 2.2), both in `quant_platform.db`:
+
+| Table / column | Written by | What it holds |
+|---|---|---|
+| `rule_shadow_deferrals` (`data/rule_shadow_store.py::RuleShadowDeferral`, same `Base` and lazy `create_all` as `rule_shadow_legs`) | `execution/rule_shadow.py` (deferral studies) | One row per extended-session main_pipeline entry, unique on `(study_id, symbol, source_entry_ts)` (A's real entry time, naive UTC), indexed on `(study_id, status)`: the decision (`decision_session` pre/post, `decided_at`, `decision_cycle_id`, `decision_price`, `ext_spread_bps`), `target_session_date` (ET date; NULL while the NYSE calendar is unknown, recomputed later), `status` (`pending`, `opened`, `deferred_cancelled`, `a_exited_first`, `a_lost`, `b_unpriced`, `b_missed_session`), `b_unpriced_cycles`, and B's resolution (`resolved_at`, `resolved_cycle_id`, `b_action_signal`, `b_pre_macro_signal`, `b_price`, `b_cycle_started_at`). A separate table because a pending or cancelled B has no entry price and a leg's `source_entry_price` is NOT NULL. Writes: `open_legs_and_deferrals` (A leg + row, one transaction), `resolve_deferral` (`UPDATE ... WHERE status='pending'` + the B leg, one transaction), `set_deferral_target`, `bump_deferral_unpriced`; reads `read_deferrals` / `pending_deferrals` / `legs_for_entries`. |
+| `entry_decisions.ext_spread_bps` (REAL, nullable; `data/entry_decision_store.py`, added by the idempotent `_ADDED_REAL_COLUMNS` migration) | `main_orchestrator._execute_broker_orders` | The spread, in bps of the mid, of the extended-session ask a BUY decision was priced at (`ExtQuote.spread_bps`). NULL in the regular session, when no ask was served, and on rows before 2026-11-28. Log only: no order decision reads it. `EntryDecisionStore.taken_decisions(trading_date, symbols)` is one indexed query for a date's taken rows (S4's decision match). |
+
 ### Fundamentals and API bar caches (2026-11-24)
 
 - **FMP fundamentals TTLs** (`data/market_data.py`). Quote/TTM fundamentals and dividends use

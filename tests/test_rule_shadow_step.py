@@ -195,3 +195,27 @@ def test_step_reads_the_clock_itself_without_a_broker_record(captured, monkeypat
     monkeypatch.setattr(mh, "is_us_market_open_now", lambda now: False)
     _run(_ctx(dashboard_df=_dash(["AAPL"])))
     assert captured[0]["market_open"] is False
+
+
+def test_step_passes_the_cycle_start_as_aware_utc(monkeypatch):
+    """Rule study S4: arm B opens only in a cycle that STARTED after the open
+    plus the bars-cache TTL, so the step hands the runner RunContext.started_at
+    (naive local time in production) as aware UTC."""
+    import execution.rule_shadow as rs
+
+    calls: list = []
+
+    def fake_run(*, dashboard_df, store, paper_store, now, may_persist, market_open,
+                 cycle_started_at=None):
+        calls.append(cycle_started_at)
+        return {}
+
+    monkeypatch.setattr(rs, "run_rule_shadow", fake_run)
+    monkeypatch.setattr(settings, "RULE_STUDIES_ENABLED", True)
+    naive_local = datetime(2026, 12, 1, 10, 0)
+    _run(_ctx(dashboard_df=_dash(["AAPL"]), started_at=naive_local))
+    assert calls[0] == naive_local.astimezone().astimezone(timezone.utc)
+    assert calls[0].tzinfo is timezone.utc
+    aware = datetime(2026, 12, 1, 15, 0, tzinfo=timezone.utc)
+    _run(_ctx(dashboard_df=_dash(["AAPL"]), started_at=aware))
+    assert calls[1] == aware

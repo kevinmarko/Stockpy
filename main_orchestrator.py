@@ -2183,6 +2183,10 @@ async def _execute_broker_orders(
         # usable ask). Filled by the prefetch below; set here so _rec can read
         # it even when an abort logs the candidates before the prefetch ran.
         ext_buy_reason: Dict[str, Optional[str]] = {}
+        # Extended session: the spread (bps) of each served BUY ask, logged on
+        # the decision row (``ext_spread_bps``; rule study S4's exploratory
+        # split). Log only: no order decision reads it.
+        ext_buy_spread: Dict[str, Optional[float]] = {}
 
         def _rec(symbol: str, outcome: str, reason: str, row: Optional[Dict[str, Any]] = None, **kw: Any) -> None:
             """Log one BUY-candidate decision (no-op with the log off).
@@ -2216,6 +2220,7 @@ async def _execute_broker_orders(
                 _pxf = _pxf if ext_buy_reason.get(sym, "missing") is None else None
                 fields["decision_price"] = _pxf
                 fields["price_source"] = "ext_ask" if _pxf is not None else None
+                fields["ext_spread_bps"] = ext_buy_spread.get(sym) if _pxf is not None else None
             else:
                 fields["decision_price"] = _pxf
                 fields["price_source"] = "dashboard_price" if _pxf is not None else None
@@ -2626,6 +2631,11 @@ async def _execute_broker_orders(
                 if _q is not None:
                     prices[_s] = float(_q.ask)
                     ext_buy_reason[_s] = None
+                    try:
+                        _sp = float(_q.spread_bps)
+                        ext_buy_spread[_s] = _sp if math.isfinite(_sp) and _sp >= 0 else None
+                    except Exception:  # noqa: BLE001 -- logging only (CONSTRAINT #4: unknown, never 0)
+                        ext_buy_spread[_s] = None
                 else:
                     # No usable ask: no decision price (CONSTRAINT #4).
                     prices[_s] = float("nan")
