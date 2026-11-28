@@ -240,6 +240,7 @@ What and why: sizing sweep P8 / O1. Operator item (see the Operator items sectio
 ## C. Speed
 
 **C1. Forecast-tracker SQLite contention dominates forecasting time.**
+**Status: done in code (2026-11-28, branch `forecast-tracker-bulk-io`): ledger phases around the pool, multi-symbol reads, one flush. Local synthetic measurement and the live-log lines to check: `docs/known_issues/forecast_tracker_lock_contention_2026_11.md`. Live gain not yet measured.**
 What and why: measured in `Forecasting phases` (2026-11-25): `tracker_lock_wait` 187–241 s,
 `tracker_read` 144–178 s and `tracker_write` 91–121 s out of 312–371 s of summed worker time, across
 810–884 contended lock acquisitions and 328 commits per step. The model work (fits + cnn_lstm +
