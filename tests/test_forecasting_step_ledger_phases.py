@@ -149,7 +149,8 @@ def test_actualize_runs_before_the_reads(tmp_path, monkeypatch):
     _seed(db)
     fe = ForecastingEngine(tracker=ForecastTracker(db_path=db))
     order = []
-    for name in ("update_actuals", "naive_gate_stats", "mc_band_calibration", "get_skill_weights"):
+    for name in ("update_actuals", "naive_gate_stats", "mc_band_calibration", "get_skill_weights",
+                 "naive_gate_stats_many", "mc_band_calibration_many", "get_skill_weights_many"):
         real = getattr(fe._tracker, name)
 
         def wrap(*a, _n=name, _r=real, **k):
@@ -161,6 +162,10 @@ def test_actualize_runs_before_the_reads(tmp_path, monkeypatch):
     first_read = min(i for i, (n, _) in enumerate(order) if n != "update_actuals")
     assert [s for n, s in order[:first_read]] == list(SYMBOLS)  # every symbol actualized first
     assert all(n != "update_actuals" for n, _ in order[first_read:])
+    # The reads are the multi-symbol ones: one call each (per horizon for the weights).
+    reads = [n for n, _ in order[first_read:]]
+    assert reads.count("naive_gate_stats_many") == 1 and reads.count("mc_band_calibration_many") == 1
+    assert reads.count("get_skill_weights_many") == 4
     # The matured row was scored, so the read saw it.
     conn = sqlite3.connect(db)
     try:
@@ -349,3 +354,80 @@ def test_snapshot_equals_a_live_read_after_actualization(tmp_path):
         arima10 = (live_gate["by_horizon"].get(10) or {}).get("arima") or {}
         assert arima10.get("losses", 0) >= 10  # the scored rows are in the read
         assert snaps[sym].skill_weights_by_h == {h: fe._ledger_skill_weights(sym, h) for h in (10, 30, 60, 90)}
+
+
+# -- multi-symbol reads equal the single-symbol reads ---------------------------------
+
+def _rich_ledger(db: str, n_symbols: int = 5) -> list:
+    """A ledger with scored rows for several models and horizons, Monte Carlo
+    bounds, a sub-$1 symbol and one symbol with no rows at all."""
+    t = ForecastTracker(db_path=db)
+    syms = [f"R{i:03d}" for i in range(n_symbols)] + ["PENNY"]
+    rng = np.random.default_rng(7)
+    for j, sym in enumerate(syms):
+        base = 0.5 if sym == "PENNY" else 100.0 + j
+        for k in range(45):
+            ts = NOW - timedelta(days=30 + k)
+            for h in (10, 30, 60):
+                t.record_forecasts(
+                    sym, h, {"arima": base * (1 + rng.normal(0, 0.05)), "naive": base,
+                             "monte_carlo": base * (1 + rng.normal(0, 0.03))}, ts,
+                    model_bounds={"monte_carlo": (base * 0.9, base * 1.1)})
+    conn = sqlite3.connect(db)
+    try:  # score everything at a price near base
+        conn.execute("UPDATE forecast_errors SET actual_price = forecast_price * 1.02, "
+                     "squared_error = (forecast_price * 0.02) * (forecast_price * 0.02)")
+        conn.commit()
+    finally:
+        conn.close()
+    return syms + ["NOROWS"]
+
+
+def test_many_reads_equal_single_reads(tmp_path):
+    db = str(tmp_path / "rich.db")
+    syms = _rich_ledger(db)
+    t = ForecastTracker(db_path=db)
+    many_gate = t.naive_gate_stats_many(syms, [10, 30, 60, 90], 90, NOW)
+    for s in syms:
+        assert many_gate[s] == t.naive_gate_stats(s, [10, 30, 60, 90], 90, NOW), s
+    hz = {s: ([10, 30] if i % 2 else [10, 30, 60, 90]) for i, s in enumerate(syms)}
+    many_band = t.mc_band_calibration_many(hz, NOW)
+    for s in syms:
+        assert many_band[s] == t.mc_band_calibration(s, hz[s], NOW), s
+    for h in (10, 30, 60, 90):
+        many_w = t.get_skill_weights_many(syms, h, window_days=365, min_obs=3)
+        for s in syms:
+            assert many_w[s] == t.get_skill_weights(s, h, window_days=365, min_obs=3), (s, h)
+    # The reads see real data (not a vacuous equality of empties).
+    assert any(many_gate[s]["by_horizon"][10] for s in syms)
+    assert any(t.get_skill_weights_many(syms, 10, window_days=365, min_obs=3)[s] for s in syms)
+
+
+def test_many_reads_chunk_past_the_bind_limit(tmp_path, monkeypatch):
+    db = str(tmp_path / "chunk.db")
+    syms = _rich_ledger(db, n_symbols=3)
+    t = ForecastTracker(db_path=db)
+    monkeypatch.setattr(ForecastTracker, "_BULK_SYMBOL_CHUNK", 2)  # force several chunks
+    full = syms + [f"ZZ{i}" for i in range(5)]
+    g = t.naive_gate_stats_many(full, [10, 30], 90, NOW)
+    w = t.get_skill_weights_many(full, 10, window_days=365, min_obs=3)
+    b = t.mc_band_calibration_many({s: [10, 30] for s in full}, NOW)
+    for s in full:
+        assert g[s] == t.naive_gate_stats(s, [10, 30], 90, NOW)
+        assert w[s] == t.get_skill_weights(s, 10, window_days=365, min_obs=3)
+        assert b[s] == t.mc_band_calibration(s, [10, 30], NOW)
+
+
+def test_a_failed_bulk_query_marks_every_symbol_error(tmp_path, monkeypatch):
+    db = str(tmp_path / "e.db")
+    syms = _rich_ledger(db, n_symbols=2)
+    t = ForecastTracker(db_path=db)
+
+    def boom():
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(t, "_get_conn", boom)
+    g = t.naive_gate_stats_many(syms, [10], 90, NOW)
+    assert all(v["reason"] == "error" for v in g.values())
+    b = t.mc_band_calibration_many({s: [10] for s in syms}, NOW)
+    assert all(v["reason"] == "error" and v["by_horizon"][10]["scale"] == 1.0 for v in b.values())
+    assert t.get_skill_weights_many(syms, 10, window_days=365, min_obs=3) == {s: {} for s in syms}

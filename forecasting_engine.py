@@ -626,13 +626,19 @@ class ForecastingEngine:
                 _cal = self._tracker.mc_band_calibration(
                     symbol, needed_horizons, as_of=now_utc,
                 )
-            for _h, _info in (_cal.get("by_horizon") or {}).items():
-                _k = float(_info.get("scale", 1.0))
-                if math.isfinite(_k) and _k > 0:
-                    band_scale_by_h[int(_h)] = _k
+            band_scale_by_h = self._band_scales_from_calibration(_cal)
         except Exception as _exc:
             logger.debug("ForecastTracker.mc_band_calibration skipped for %s: %s", symbol, _exc)
             band_scale_by_h = {}
+        return band_scale_by_h
+
+    @staticmethod
+    def _band_scales_from_calibration(cal: Mapping[str, Any]) -> Dict[int, float]:
+        band_scale_by_h: Dict[int, float] = {}
+        for _h, _info in (cal.get("by_horizon") or {}).items():
+            _k = float(_info.get("scale", 1.0))
+            if math.isfinite(_k) and _k > 0:
+                band_scale_by_h[int(_h)] = _k
         return band_scale_by_h
 
     def _ledger_skill_weights(self, symbol: str, h: int) -> Dict[str, float]:
@@ -687,16 +693,61 @@ class ForecastingEngine:
             prepared.append((row, symbol, actualized))
         out: Dict[str, LedgerSnapshot] = {}
         gate = self._read_naive_gate_settings()
+        needed_by: Dict[str, List[int]] = {}
+        meta: Dict[str, bool] = {}
         for row, symbol, actualized in prepared:
             try:
                 target_days = self.target_days_for(row)
             except Exception:  # noqa: BLE001 -- generate_forecast reads it itself
                 continue
-            needed = sorted(set(horizons) | {target_days})
-            gate_stats = self._ledger_gate_stats(symbol, horizons, gate["window_days"], now_utc)
-            bands = self._ledger_band_scales(symbol, needed, now_utc) if MC_BAND_CALIBRATION_ENABLED else {}
-            skills = {h: self._ledger_skill_weights(symbol, h) for h in horizons}
-            out[symbol] = LedgerSnapshot(symbol, now_utc, actualized, gate_stats, bands, skills)
+            needed_by[symbol] = sorted(set(horizons) | {target_days})
+            meta[symbol] = actualized
+        syms = list(needed_by)
+        if not syms:
+            return out
+        # Phase B, the reads: one multi-symbol query per read (per horizon
+        # for the skill weights) instead of ~6 per symbol. Same SQL and
+        # computation as the single-symbol reads (ForecastTracker *_many);
+        # an unexpected failure falls back to them.
+        tr = self._tracker
+        try:
+            with self._phase("tracker_read"):
+                gates = tr.naive_gate_stats_many(syms, horizons, gate["window_days"], now_utc)
+        except Exception as _exc:  # noqa: BLE001
+            logger.debug("ForecastTracker.naive_gate_stats_many failed (%s); reading per symbol.", _exc)
+            gates = {s_: self._ledger_gate_stats(s_, horizons, gate["window_days"], now_utc) for s_ in syms}
+        bands: Dict[str, Dict[int, float]] = {s_: {} for s_ in syms}
+        if MC_BAND_CALIBRATION_ENABLED:
+            try:
+                with self._phase("tracker_read"):
+                    cals = tr.mc_band_calibration_many(needed_by, as_of=now_utc)
+                bands = {s_: self._band_scales_from_calibration(cals[s_]) for s_ in syms}
+            except Exception as _exc:  # noqa: BLE001
+                logger.debug("ForecastTracker.mc_band_calibration_many failed (%s); reading per symbol.", _exc)
+                bands = {s_: self._ledger_band_scales(s_, needed_by[s_], now_utc) for s_ in syms}
+        skills: Dict[str, Dict[int, Dict[str, float]]] = {s_: {} for s_ in syms}
+        try:
+            from settings import settings as _settings
+            weighting = bool(_settings.FORECAST_SKILL_WEIGHTING_ENABLED)
+            win, mobs = _settings.FORECAST_SKILL_WINDOW_DAYS, _settings.FORECAST_SKILL_MIN_OBS
+        except Exception:  # noqa: BLE001
+            weighting = False
+        for h in horizons:
+            if not weighting:
+                for s_ in syms:
+                    skills[s_][h] = {}
+                continue
+            try:
+                with self._phase("tracker_read"):
+                    by_s = tr.get_skill_weights_many(syms, h, window_days=win, min_obs=mobs)
+                for s_ in syms:
+                    skills[s_][h] = by_s.get(s_, {})
+            except Exception as _exc:  # noqa: BLE001
+                logger.debug("ForecastTracker.get_skill_weights_many(h=%d) failed (%s); per symbol.", h, _exc)
+                for s_ in syms:
+                    skills[s_][h] = self._ledger_skill_weights(s_, h)
+        for s_ in syms:
+            out[s_] = LedgerSnapshot(s_, now_utc, meta[s_], gates.get(s_), bands[s_], skills[s_])
         return out
 
     def flush_ledger_records(self, records: Sequence[Tuple[tuple, Dict[str, Any]]], *,
