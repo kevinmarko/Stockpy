@@ -59,6 +59,22 @@ row's ``Market Cap`` tier or the model's unknown-cap fallback), and
 ``net_ret`` follows ``paper_closed_trades.realized_pnl_pct``'s definition:
 P&L net of both legs' costs over the entry notional.
 
+DEFERRAL studies (``kind="deferral"``, S4, study automation D2,
+``.claude/study_automation_d2_s4_implementation_plan.md``) open an arm A leg
+for each main_pipeline entry made in the pre/post session, in that session,
+at the real fill (:func:`plan_deferral_entries`: the entry's ``entry_decisions``
+row must say the same extended session), with a ``pending`` row in
+``rule_shadow_deferrals`` written in the SAME transaction. Arm B is resolved
+in the regular session (:func:`_resolve_deferrals`): A gone before the cycle
+(``a_exited_first`` / ``a_lost``), the target session passed
+(``b_missed_session`` / ``b_unpriced``), else on the first cycle that STARTED
+at or after the target session's 09:30 ET open plus the bars-cache TTL (no
+pre-open quote can price it) with a usable row ``Price``: cancelled when the
+row is an exit or its ``Action Signal`` is not BUY / STRONG BUY, otherwise B
+opens at that ``Price`` with A's entry ATR and qty. Both arms stop at the LIVE
+``PAPER_PIPELINE_ATR_STOP_MULTIPLE`` each cycle (the one at open is recorded
+per leg); a B leg's ``holding_days`` counts from its own ``opened_at``.
+
 :func:`run_rule_shadow` never raises: any failure is logged and returned in
 the summary's ``error`` field. Every write is preceded by a ``may_persist()``
 call; the first False stops all further writes for the cycle.
@@ -68,7 +84,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import pandas as pd
@@ -97,6 +113,17 @@ ATR_SOURCE_ENTRY_SNAPSHOT = "entry_snapshot"
 ATR_SOURCE_UNAVAILABLE = "unavailable"
 
 SKIP_STOP_INELIGIBLE = "stop_ineligible_no_atr"
+
+#: Deferral studies (S4): B opens only while the row's upper-cased
+#: ``Action Signal`` is still one of these (operator answer 2: the literal column).
+DEFERRAL_BUY_SIGNALS = frozenset({"BUY", "STRONG BUY"})
+#: An entry's decision is the latest taken entry_decisions row decided at or
+#: before ``entry_ts`` plus this (the fill lands just after the decision).
+DEFERRAL_DECISION_SLACK = timedelta(seconds=1)
+#: Margin on top of ``MARKET_DATA_BARS_TTL_SECONDS`` before B may open: a bars
+#: fetch in flight across 09:30 is cached when it RETURNS, so its expiry can be
+#: a little later than 09:30 + TTL.
+DEFERRAL_FETCH_MARGIN_SECONDS = 60.0
 
 
 @dataclass(frozen=True)
@@ -319,7 +346,7 @@ def plan_new_legs(
 
     legs: List[Dict[str, Any]] = []
     skipped: Dict[str, str] = {}
-    if _is_entry_study(study):
+    if _is_entry_study(study) or _is_deferral_study(study):
         return legs, skipped
     for pos in positions:
         sym = str(pos.get("symbol", "") or "").strip().upper()
@@ -399,6 +426,12 @@ def _is_entry_study(study: Any) -> bool:
     from execution.rule_studies import KIND_ENTRY
 
     return getattr(study, "kind", None) == KIND_ENTRY
+
+
+def _is_deferral_study(study: Any) -> bool:
+    from execution.rule_studies import KIND_DEFERRAL
+
+    return getattr(study, "kind", None) == KIND_DEFERRAL
 
 
 def _setting(settings_obj: Any, name: str) -> Any:
@@ -771,6 +804,428 @@ def _open_entry_study_legs(
         entry["error"] = f"{type(exc).__name__}: {exc}"
 
 
+# ---------------------------------------------------------------------------
+# Deferral studies (S4): arm A at the extended fill, arm B at the next open
+# ---------------------------------------------------------------------------
+
+@dataclass
+class DeferralPlan:
+    """:func:`plan_deferral_entries`' result: arm A legs, their ``pending``
+    deferral rows (same keys, same order), ``skipped`` ``{SYMBOL: reason}``,
+    and ``cycle_skip`` when nothing could be planned this cycle."""
+
+    legs: List[Dict[str, Any]]
+    deferrals: List[Dict[str, Any]]
+    skipped: Dict[str, str]
+    cycle_skip: Optional[str] = None
+
+
+def deferral_target_session(entry_ts: Any, session: Any) -> Optional[date]:
+    """The ET date of the regular session arm B targets: the entry's own ET
+    date for a ``pre`` entry, the next NYSE trading day for a ``post`` entry
+    (the half-day 13:00-17:00 post window included). None when the calendar
+    is unavailable (never guessed; the row stays pending and is recomputed)."""
+    from shared.market_hours import is_nyse_trading_day
+
+    ts = _utc(entry_ts)
+    if ts is None or session not in ("pre", "post"):
+        return None
+    day = _et_date(ts)
+    if session == "pre":
+        return day if is_nyse_trading_day(day) is True else None
+    for k in range(1, 15):
+        d = day + timedelta(days=k)
+        trading = is_nyse_trading_day(d)
+        if trading is None:
+            return None
+        if trading:
+            return d
+    return None
+
+
+def deferral_b_eligible_from(target_day: date, settings_obj: Any = None) -> Optional[datetime]:
+    """The earliest cycle START (aware UTC) whose dashboard may price arm B on
+    ``target_day``: 09:30 ET plus ``MARKET_DATA_BARS_TTL_SECONDS`` (the
+    in-process daily-bars cache the dashboard ``Price`` is read through, so no
+    frame fetched before the open can be served) plus
+    :data:`DEFERRAL_FETCH_MARGIN_SECONDS`. None when the TTL is unreadable
+    (B waits; fail closed)."""
+    from zoneinfo import ZoneInfo
+
+    try:
+        ttl = float(_setting(settings_obj, "MARKET_DATA_BARS_TTL_SECONDS"))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(ttl) or ttl < 0:
+        return None
+    et = ZoneInfo("America/New_York")
+    open_et = datetime(target_day.year, target_day.month, target_day.day, 9, 30, tzinfo=et)
+    return (open_et + timedelta(seconds=ttl + DEFERRAL_FETCH_MARGIN_SECONDS)).astimezone(timezone.utc)
+
+
+def _in_extended_window(ts: datetime) -> bool:
+    """Whether ``ts`` falls in its own ET date's pre or post paper window."""
+    from shared.market_hours import paper_session_window
+
+    for sess in ("pre", "post"):
+        w = paper_session_window(ts, sess)
+        if w is not None and w[0] <= ts < w[1]:
+            return True
+    return False
+
+
+def plan_deferral_entries(
+    study: Any,
+    *,
+    positions: Iterable[Mapping[str, Any]],
+    entry_ts_by_symbol: Mapping[str, Any],
+    entry_indicators_by_symbol: Mapping[str, Any],
+    rows: Mapping[str, Mapping[str, Any]],
+    existing_entries: Set[Tuple[str, str, datetime]],
+    now: datetime,
+    session: Any,
+    load_decisions: Callable[[str, List[str]], pd.DataFrame],
+    live_multiple: Optional[float],
+) -> DeferralPlan:
+    """Arm A legs (and their pending deferrals) for one deferral study.
+
+    Only in a ``pre``/``post`` cycle, for main_pipeline long positions whose
+    ``entry_ts`` is inside today's window of THIS session
+    (``paper_session_window``), ET date on/after ``start_date``, not yet
+    keyed. A not-yet-keyed position entered in an EARLIER extended window
+    (the step missed its session) is ``late_open``. Each candidate's decision
+    is the latest taken ``entry_decisions`` row of that trading date decided
+    at or before ``entry_ts`` + :data:`DEFERRAL_DECISION_SLACK`
+    (``load_decisions(trading_date, symbols)``, ONE query, only when there is
+    a candidate): none -> ``decision_unmatched``; rows of different sessions
+    at that instant, or a pre/post session other than this one ->
+    ``decision_ambiguous``; a ``regular`` or None session -> not an S4 entry
+    (skipped silently). The A leg opens at the position's ``avg_entry_price``
+    with its entry-snapshot ATR, at the live multiple (recorded)."""
+    from execution.paper_entry_rules import entry_atr_from_indicators
+    from shared.market_hours import paper_session_window
+
+    plan = DeferralPlan([], [], {})
+    if session not in ("pre", "post"):
+        plan.cycle_skip = "not_extended_session"
+        return plan
+    now_utc = _utc(now)
+    window = paper_session_window(now_utc, session) if now_utc is not None else None
+    if window is None:
+        plan.cycle_skip = "session_window_unavailable"
+        return plan
+    candidates: Dict[str, Tuple[datetime, Mapping[str, Any], float]] = {}
+    for pos in positions:
+        sym = str(pos.get("symbol", "") or "").strip().upper()
+        if not sym:
+            continue
+        qty = _positive_finite(pos.get("qty"))
+        if qty is None:
+            plan.skipped[sym] = "not_long"
+            continue
+        entry_ts = _utc(entry_ts_by_symbol.get(sym))
+        if entry_ts is None:
+            plan.skipped[sym] = "entry_ts_unavailable"
+            continue
+        if _et_date(entry_ts) < study.start_date:
+            plan.skipped[sym] = "before_study_start"
+            continue
+        if (study.study_id, sym, entry_ts.replace(tzinfo=None)) in existing_entries:
+            continue
+        if not (window[0] <= entry_ts < window[1]):
+            if entry_ts < window[0] and _in_extended_window(entry_ts):
+                plan.skipped[sym] = "late_open"  # an extended entry whose own session passed
+            continue  # a regular-session entry: not an S4 entry
+        candidates[sym] = (entry_ts, pos, qty)
+    if not candidates:
+        return plan
+    if live_multiple is None:
+        for sym in candidates:
+            plan.skipped[sym] = "control_setting_unavailable"
+        return plan
+    trading_date = _et_date(now_utc).isoformat()
+    decisions = load_decisions(trading_date, sorted(candidates))
+    if decisions is None:
+        decisions = pd.DataFrame(columns=["symbol", "decided_at", "session"])
+    if len(decisions):
+        decisions = decisions.assign(
+            _sym=decisions["symbol"].astype(str).str.upper(),
+            _at=pd.to_datetime(decisions["decided_at"], utc=True, errors="coerce"),
+        )
+    for sym, (entry_ts, pos, qty) in candidates.items():
+        d = decisions[decisions["_sym"] == sym] if len(decisions) else decisions
+        if len(d):
+            d = d[d["_at"].notna() & (d["_at"] <= pd.Timestamp(entry_ts + DEFERRAL_DECISION_SLACK))]
+        if not len(d):
+            plan.skipped[sym] = "decision_unmatched"
+            continue
+        top = d[d["_at"] == d["_at"].max()]
+        sessions = {(None if (v is None or (isinstance(v, float) and math.isnan(v))) else str(v))
+                    for v in top["session"].tolist()}
+        if len(sessions) > 1:
+            plan.skipped[sym] = "decision_ambiguous"
+            continue
+        dec_session = next(iter(sessions))
+        if dec_session not in ("pre", "post"):
+            continue  # a regular-session (or pre-2026-11-25) decision: not an S4 entry
+        if dec_session != session:
+            plan.skipped[sym] = "decision_ambiguous"
+            continue
+        entry_price = _positive_finite(pos.get("avg_entry_price"))
+        if entry_price is None:
+            plan.skipped[sym] = "entry_price_unavailable"
+            continue
+        dec = top.iloc[-1]
+        row = rows.get(sym) or {}
+        atr = entry_atr_from_indicators(entry_indicators_by_symbol.get(sym))
+        target = deferral_target_session(entry_ts, dec_session)
+        plan.legs.append({
+            "study_id": study.study_id,
+            "arm": study.control_arm,
+            "symbol": sym,
+            "source_entry_ts": entry_ts,
+            "source_entry_price": entry_price,
+            "qty": qty,
+            "market_cap": _positive_finite(row.get("Market Cap")),
+            "atr_multiple": float(live_multiple),
+            "entry_atr": atr,
+            "atr_source": ATR_SOURCE_ENTRY_SNAPSHOT if atr is not None else ATR_SOURCE_UNAVAILABLE,
+        })
+        plan.deferrals.append({
+            "study_id": study.study_id,
+            "symbol": sym,
+            "source_entry_ts": entry_ts,
+            "decision_session": dec_session,
+            "decided_at": dec["_at"].to_pydatetime(),
+            "decision_cycle_id": dec.get("cycle_id"),
+            "decision_price": dec.get("decision_price"),
+            "ext_spread_bps": dec.get("ext_spread_bps"),
+            "target_session_date": target.isoformat() if target is not None else None,
+        })
+    return plan
+
+
+def _deferral_info() -> Dict[str, Any]:
+    return {"pending_at_start": 0, "opened_a": 0, "opened_b": 0, "resolved": {}, "waiting": 0,
+            "unpriced_cycles": 0, "calendar_unavailable": 0, "multiple_unavailable": 0,
+            "skipped_reason": None, "error": None}
+
+
+def _open_deferral_entries(
+    study: Any,
+    info: Dict[str, Any],
+    summary: Dict[str, Any],
+    *,
+    store: Any,
+    positions: Sequence[Mapping[str, Any]],
+    entry_ts_by_symbol: Mapping[str, Any],
+    indicators: Mapping[str, Any],
+    rows: Mapping[str, Mapping[str, Any]],
+    existing: Set[Tuple[str, str, datetime]],
+    now_utc: datetime,
+    session: Any,
+    cycle: str,
+    gate: Callable[[], None],
+    settings_obj: Any,
+    entry_decision_store: Any,
+) -> None:
+    """Open this extended cycle's arm A legs and their pending deferrals,
+    behind ONE gate check and in ONE transaction. A persist block propagates;
+    any other failure is recorded in ``info["deferral"]["error"]``."""
+    from execution.rule_studies import live_deferral_multiple
+
+    dinfo = info["deferral"]
+    try:
+        holder: Dict[str, Any] = {"store": entry_decision_store}
+
+        def _load(trading_date: str, symbols: List[str]) -> pd.DataFrame:
+            if holder["store"] is None:
+                from data.entry_decision_store import EntryDecisionStore  # noqa: PLC0415
+
+                holder["store"] = EntryDecisionStore(readonly=True)
+            return holder["store"].taken_decisions(trading_date, symbols, strict=True)
+
+        plan = plan_deferral_entries(
+            study, positions=positions, entry_ts_by_symbol=entry_ts_by_symbol,
+            entry_indicators_by_symbol=indicators, rows=rows, existing_entries=existing,
+            now=now_utc, session=session, load_decisions=_load,
+            live_multiple=live_deferral_multiple(settings_obj),
+        )
+        dinfo["skipped_reason"] = plan.cycle_skip
+        info["skipped"] = {k: v for k, v in plan.skipped.items() if v != "before_study_start"}
+        if info["skipped"]:
+            logger.info("Rule shadow %s: extended entries skipped: %s", study.study_id, info["skipped"])
+        if not plan.legs:
+            return
+        gate()
+        res = store.open_legs_and_deferrals(plan.legs, plan.deferrals, opened_at=now_utc,
+                                            opened_cycle_id=cycle) or {}
+        n = int(res.get("legs", 0) or 0)
+        info["opened"] += n
+        summary["opened"] += n
+        dinfo["opened_a"] += n
+    except _PersistBlocked:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- this study opens nothing more; the cycle goes on
+        logger.warning("Rule shadow %s: deferral entries failed this cycle: %s", study.study_id, exc,
+                       exc_info=True)
+        dinfo["error"] = f"{type(exc).__name__}: {exc}"
+
+
+def _resolve_deferrals(
+    study: Any,
+    info: Dict[str, Any],
+    summary: Dict[str, Any],
+    *,
+    store: Any,
+    open_before: pd.DataFrame,
+    rows: Mapping[str, Mapping[str, Any]],
+    exit_rows: Mapping[str, Mapping[str, Any]],
+    now_utc: datetime,
+    cycle_started_at: Any,
+    session: Any,
+    cycle: str,
+    gate: Callable[[], None],
+    settings_obj: Any,
+) -> None:
+    """Resolve the study's pending B deferrals in a REGULAR cycle, in order
+    (plan section 2.4): A not open at the cycle's start -> ``a_exited_first``
+    (A closed) or ``a_lost``; the cycle's ET date past the target ->
+    ``b_unpriced`` (eligible cycles found no price) or ``b_missed_session``;
+    no cycle start, a start before :func:`deferral_b_eligible_from`, or
+    ``now`` not after the decision -> wait; no row / no usable ``Price`` ->
+    wait (counted on the row); an exit row or a non-BUY ``Action Signal`` ->
+    ``deferred_cancelled``; else B opens at the row ``Price`` with A's entry
+    ATR, atr_source and qty at the live multiple. Each resolution is one
+    gate check and one transaction. Runs while the study is paused (it only
+    completes existing pairs). A persist block propagates; any other failure
+    is recorded in ``info["deferral"]["error"]``."""
+    from data.rule_shadow_store import (DEFERRAL_A_EXITED_FIRST, DEFERRAL_A_LOST, DEFERRAL_B_MISSED_SESSION,
+                                        DEFERRAL_B_UNPRICED, DEFERRAL_CANCELLED, DEFERRAL_OPENED, STATUS_CLOSED,
+                                        naive_utc)
+    from execution.rule_studies import live_deferral_multiple
+
+    dinfo = info["deferral"]
+    if session != "regular":
+        return
+    try:
+        pending = store.pending_deferrals(study.study_id, strict=True)
+        if pending is None or not len(pending):
+            return
+        dinfo["pending_at_start"] = int(len(pending))
+        ctl = study.control_arm
+        treat = study.treatment_arms[0]
+        a_open: Dict[Tuple[str, datetime], Mapping[str, Any]] = {}
+        if open_before is not None and len(open_before):
+            ob = open_before[(open_before["study_id"].astype(str) == str(study.study_id))
+                             & (open_before["arm"].astype(str) == str(ctl))]
+            for leg in ob.to_dict("records"):
+                t = naive_utc(leg.get("source_entry_ts"))
+                if t is not None:
+                    a_open[(str(leg.get("symbol") or "").upper(), t)] = leg
+        recs = pending.to_dict("records")
+        gone = [(str(r["symbol"]).upper(), naive_utc(r["source_entry_ts"])) for r in recs
+                if (str(r["symbol"]).upper(), naive_utc(r["source_entry_ts"])) not in a_open]
+        a_status: Dict[Tuple[str, datetime], str] = {}
+        if gone:
+            hist = store.legs_for_entries(study.study_id, ctl, gone, strict=True)
+            for leg in hist.to_dict("records"):
+                a_status[(str(leg["symbol"]).upper(), naive_utc(leg["source_entry_ts"]))] = str(leg["status"])
+        today = _et_date(now_utc)
+        started = _utc(cycle_started_at)
+        live_mult = live_deferral_multiple(settings_obj)
+        resolved = dinfo["resolved"]
+
+        def _resolve(rec: Mapping[str, Any], status: str, **kw: Any) -> None:
+            gate()
+            if store.resolve_deferral(int(rec["id"]), status, resolved_at=now_utc, resolved_cycle_id=cycle,
+                                      b_cycle_started_at=started, **kw):
+                resolved[status] = resolved.get(status, 0) + 1
+
+        for rec in recs:
+            sym = str(rec["symbol"]).upper()
+            key = (sym, naive_utc(rec["source_entry_ts"]))
+            a_leg = a_open.get(key)
+            if a_leg is None:
+                # A was not open when this cycle started: it exited (or was
+                # lost) BEFORE the cycle in which B could open.
+                st = a_status.get(key)
+                _resolve(rec, DEFERRAL_A_EXITED_FIRST if st == STATUS_CLOSED else DEFERRAL_A_LOST)
+                continue
+            tgt_raw = rec.get("target_session_date")
+            tgt: Optional[date] = None
+            if isinstance(tgt_raw, str) and len(tgt_raw) >= 10:
+                tgt = date.fromisoformat(tgt_raw[:10])
+            else:
+                tgt = deferral_target_session(rec.get("source_entry_ts"), rec.get("decision_session"))
+                if tgt is None:
+                    dinfo["calendar_unavailable"] += 1  # still unknown: stays pending, never guessed
+                    continue
+                gate()
+                store.set_deferral_target(int(rec["id"]), tgt.isoformat())
+            if today > tgt:
+                n_unpriced = rec.get("b_unpriced_cycles")
+                try:
+                    n_unpriced = int(n_unpriced or 0)
+                except (TypeError, ValueError):
+                    n_unpriced = 0
+                _resolve(rec, DEFERRAL_B_UNPRICED if n_unpriced > 0 else DEFERRAL_B_MISSED_SESSION)
+                continue
+            eligible_from = deferral_b_eligible_from(tgt, settings_obj) if today == tgt else None
+            decided = _utc(rec.get("decided_at"))
+            if (eligible_from is None or started is None or started < eligible_from
+                    or decided is None or not now_utc > decided):
+                # Before the target date, a cycle that started too early (its
+                # dashboard may hold a pre-open price), or an unknown start.
+                dinfo["waiting"] += 1
+                continue
+            row = exit_rows.get(sym) or rows.get(sym)
+            px = _positive_finite(row.get("Price")) if row is not None else None
+            if px is None:
+                # This cycle cannot price B: it does not count (plan 2.4 step 4).
+                gate()
+                store.bump_deferral_unpriced(int(rec["id"]))
+                dinfo["unpriced_cycles"] += 1
+                continue
+            sig = str(row.get("Action Signal", "") or "").strip().upper()
+            pre_raw = row.get("Action_Signal_Pre_Macro")
+            pre = str(pre_raw).strip().upper() if isinstance(pre_raw, str) and pre_raw.strip() else None
+            if sym in exit_rows or sig not in DEFERRAL_BUY_SIGNALS:
+                _resolve(rec, DEFERRAL_CANCELLED, b_action_signal=sig or None, b_pre_macro_signal=pre,
+                         b_price=px)
+                continue
+            if live_mult is None:
+                dinfo["multiple_unavailable"] += 1  # never a guessed stop multiple: wait
+                continue
+            entry_atr = _positive_finite(a_leg.get("entry_atr"))
+            b_leg = {
+                "study_id": study.study_id,
+                "arm": treat,
+                "symbol": sym,
+                "source_entry_ts": key[1],  # the pair key: A's real entry time
+                "source_entry_price": px,
+                "qty": _positive_finite(a_leg.get("qty")),
+                "market_cap": _positive_finite(row.get("Market Cap")),
+                "atr_multiple": float(live_mult),
+                "entry_atr": entry_atr,
+                "atr_source": (a_leg.get("atr_source") if entry_atr is not None else ATR_SOURCE_UNAVAILABLE),
+            }
+            gate()
+            if store.resolve_deferral(int(rec["id"]), DEFERRAL_OPENED, resolved_at=now_utc,
+                                      resolved_cycle_id=cycle, b_action_signal=sig, b_pre_macro_signal=pre,
+                                      b_price=px, b_cycle_started_at=started, b_leg=b_leg):
+                resolved[DEFERRAL_OPENED] = resolved.get(DEFERRAL_OPENED, 0) + 1
+                dinfo["opened_b"] += 1
+                info["opened"] += 1
+                summary["opened"] += 1
+    except _PersistBlocked:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- the study resolves nothing more; the cycle goes on
+        logger.warning("Rule shadow %s: deferral resolution failed this cycle: %s", study.study_id, exc,
+                       exc_info=True)
+        dinfo["error"] = f"{type(exc).__name__}: {exc}"
+
+
 @dataclass(frozen=True)
 class _BidOnly:
     """A bid-only stand-in for ``ExtQuote`` (``ext_price_rows`` reads ``.bid``)."""
@@ -843,6 +1298,8 @@ def run_rule_shadow(
     paper_session: Any = "unset",
     quote_book: Any = None,
     main_ext_quotes: Optional[Mapping[str, Any]] = None,
+    cycle_started_at: Any = None,
+    entry_decision_store: Any = None,
 ) -> Dict[str, Any]:
     """Advance every active study's shadow ledger by one cycle. Never raises.
 
@@ -894,6 +1351,15 @@ def run_rule_shadow(
     (no run marker either) while its open legs still exit (D1 PR 2).
     ``summary["unsupported"]`` lists studies of a kind outside
     ``rule_studies.SUPPORTED_KINDS``, which are skipped entirely.
+
+    Deferral studies (S4): ``cycle_started_at`` is the cycle's start
+    (``RunContext.started_at``); arm B opens only in a regular cycle that
+    started at or after :func:`deferral_b_eligible_from` (unknown = wait).
+    ``entry_decision_store`` (default: a read-only ``EntryDecisionStore``,
+    opened only when an extended cycle has a candidate entry) matches each
+    entry to its decision row. Each deferral study's summary entry carries a
+    ``"deferral"`` section (A legs opened, B resolutions by status, waits,
+    unpriced cycles, errors).
     """
     now_utc = _utc(now) or datetime.now(timezone.utc)
     session_given = paper_session != "unset"
@@ -965,6 +1431,29 @@ def run_rule_shadow(
         open_df = store.open_legs_frame(strict=True)
         if not open_df.empty:
             open_df = open_df[open_df["study_id"].isin(by_id.keys())]
+        # Deferral studies (S4) stop at the LIVE multiple each cycle (operator
+        # answer 1); the leg keeps the one it opened at for audit. Unreadable
+        # -> no stop check this cycle (signal exits still run). Exit and entry
+        # studies keep their stored multiple.
+        deferral_ids = {sid for sid, st in by_id.items() if _is_deferral_study(st)}
+        deferral_controls = {sid: by_id[sid].control_arm for sid in deferral_ids}
+        deferral_mult: Optional[float] = None
+        if deferral_ids:
+            from execution.rule_studies import live_deferral_multiple
+
+            deferral_mult = live_deferral_multiple(settings_obj)
+
+        def _eval_leg(leg_: Mapping[str, Any]) -> Mapping[str, Any]:
+            if str(leg_.get("study_id")) in deferral_ids:
+                return {**dict(leg_), "atr_multiple": deferral_mult}
+            return leg_
+
+        def _hold_from(leg_: Mapping[str, Any]) -> Any:
+            # A deferral B leg's holding period starts at its own open.
+            sid_ = str(leg_.get("study_id"))
+            if sid_ in deferral_ids and str(leg_.get("arm")) != str(deferral_controls.get(sid_)):
+                return leg_.get("opened_at")
+            return leg_.get("source_entry_ts")
         unpriced: Set[str] = set()
         # Old-quote stop exits (operator 2026-11-25), as live: an unpriced
         # leg's ATR stop may be judged and closed on the session's standing
@@ -1010,8 +1499,9 @@ def run_rule_shadow(
         open_before = open_df.copy()
         seen: Dict[str, List[int]] = {}
         missing: List[int] = []
-        for leg in open_df.to_dict("records"):
+        for leg_rec in open_df.to_dict("records"):
             summary["legs_evaluated"] += 1
+            leg = _eval_leg(leg_rec)
             sym = str(leg.get("symbol") or "").upper()
             row = exit_rows.get(sym) or rows.get(sym)
             if row is None:
@@ -1061,7 +1551,7 @@ def run_rule_shadow(
                 int(leg["id"]), exit_ts=now_utc, exit_price=ex.exit_price,
                 close_reason=ex.close_reason, exit_cycle_id=cycle,
                 gross_ret=gross, net_ret=net,
-                holding_days=holding_days(leg.get("source_entry_ts"), now_utc),
+                holding_days=holding_days(_hold_from(leg), now_utc),
             ):
                 summary["closed"] += 1
                 cbr = summary["closed_by_reason"]
@@ -1106,9 +1596,12 @@ def run_rule_shadow(
             info: Dict[str, Any] = {"paused": None, "opened": 0, "skipped": {}}
             summary["studies"][study.study_id] = info
             is_entry = _is_entry_study(study)
+            is_deferral = _is_deferral_study(study)
             if is_entry:
                 info["entry"] = {"candidates": 0, "skipped_reason": None, "error": None,
                                  "arms": {}, "run_recorded": False}
+            if is_deferral:
+                info["deferral"] = _deferral_info()
             if _settling(study):
                 # The study's shadow read is frozen: no read uses a new leg, and
                 # its slot is free for the next queued study. Open legs still
@@ -1116,6 +1609,14 @@ def run_rule_shadow(
                 info["settling"] = SETTLING_READ_FROZEN
                 summary["settling"][study.study_id] = SETTLING_READ_FROZEN
                 continue
+            if is_deferral:
+                # B resolves even while the study is paused: it completes
+                # pairs whose A leg already exists (plan section 2.4).
+                _resolve_deferrals(
+                    study, info, summary, store=store, open_before=open_before, rows=rows,
+                    exit_rows=exit_rows, now_utc=now_utc, cycle_started_at=cycle_started_at,
+                    session=summary["paper_session"], cycle=cycle, gate=_gate, settings_obj=settings_obj,
+                )
             why = pause_reason(study, settings_obj)
             if why is not None:
                 info["paused"] = why
@@ -1123,6 +1624,14 @@ def run_rule_shadow(
                 # Once per cycle per study: a paused study is silent otherwise.
                 logger.warning("Rule shadow %s: paused (%s); no new legs this cycle, open legs still exit.",
                                study.study_id, why)
+                continue
+            if is_deferral:
+                _open_deferral_entries(
+                    study, info, summary, store=store, positions=positions,
+                    entry_ts_by_symbol=entry_ts_by_symbol, indicators=indicators, rows=rows,
+                    existing=existing, now_utc=now_utc, session=summary["paper_session"], cycle=cycle,
+                    gate=_gate, settings_obj=settings_obj, entry_decision_store=entry_decision_store,
+                )
                 continue
             if is_entry:
                 # Entry studies never mirror main_pipeline's entries: their

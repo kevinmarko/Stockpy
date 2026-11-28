@@ -512,6 +512,34 @@ def test_regular_session_decision_price_is_still_the_dashboard_price(monkeypatch
     assert d.decision_price == pytest.approx(50.0) and d.price_source == "dashboard_price"
 
 
+def test_ext_spread_bps_is_logged_on_priced_extended_buys_only(monkeypatch):
+    """Rule study S4: the decision row keeps the spread of the ask it was
+    priced at (log only: the order is the same as without it)."""
+    broker = MockBroker(equity=100_000.0)
+    _install(monkeypatch, broker=broker, now=PRE_NOW)
+    recorders = _recording(monkeypatch)
+    book = _book({"AAPL": _payload(199.8, 200.0, PRE_NOW)}, PRE_NOW)
+    _run(_df([
+        {"Symbol": "AAPL", "Action Signal": "BUY", "Kelly Target": 0.1, "Price": 150.0},
+        {"Symbol": "ZERO", "Action Signal": "BUY", "Kelly Target": 0.0, "Price": 50.0},
+        {"Symbol": "GONE", "Action Signal": "BUY", "Kelly Target": 0.1, "Price": 10.0},
+    ]), session="pre", book=book, may_persist=lambda: True)
+    assert [i.symbol for i in broker.submitted] == ["AAPL"]
+    by = {d.symbol: d for d in recorders[0].decisions()}
+    assert by["AAPL"].ext_spread_bps == pytest.approx((200.0 - 199.8) / 199.9 * 1e4)
+    assert by["ZERO"].ext_spread_bps is None and by["GONE"].ext_spread_bps is None
+
+
+def test_regular_session_logs_no_ext_spread(monkeypatch):
+    broker = MockBroker(equity=100_000.0)
+    _install(monkeypatch, broker=broker, now=datetime(2026, 10, 5, 15, 0, tzinfo=timezone.utc))
+    recorders = _recording(monkeypatch)
+    _run(_df([{"Symbol": "AAPL", "Action Signal": "BUY", "Kelly Target": 0.1, "Price": 50.0}]),
+         session="regular", book=None, may_persist=lambda: True)
+    (d,) = recorders[0].decisions()
+    assert d.ext_spread_bps is None
+
+
 def test_buy_candidates_are_prefetched_strongest_first(monkeypatch):
     """A deadline cut drops the weakest names: Kelly Target, then Score,
     descending, whatever the dashboard row order."""

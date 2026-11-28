@@ -69,6 +69,7 @@ from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 from data.rule_study_promotion_store import PromotionStoreReadError, claim_token
 from execution.rule_studies import (
     ENTRY_CONTROL_SETTINGS,
+    KIND_DEFERRAL,
     KIND_ENTRY,
     KIND_EXIT,
     PAPER_REGIME_FLOOR_KEY,
@@ -260,6 +261,11 @@ def control_keys(study: RuleStudy) -> FrozenSet[str]:
     floor, the regime handling and its registered ``baseline_settings``
     (so another study's adoption that would move one of them defers while
     this study is unsettled)."""
+    if getattr(study, "kind", None) == KIND_DEFERRAL:
+        # S4 never pauses on, and never blocks another study's adoption of,
+        # the ATR multiple: both its arms run at the live one (D1 operator
+        # answer 2). Its pause inputs are not adoption targets.
+        return frozenset()
     keys = {study.control_setting}
     if study.kind == KIND_ENTRY:
         keys |= {k for k, _ in ENTRY_CONTROL_SETTINGS}

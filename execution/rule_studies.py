@@ -8,7 +8,7 @@ the same dashboard rows (``execution/rule_shadow.py``). The pre-registration
 (question, arms, n, decision rule) lives in each study's ``doc_path``;
 ``scripts/rule_study_report.py`` reads the ledger against it.
 
-Two kinds of study exist:
+Three kinds of study exist:
 
 * ``kind="exit"`` (S2): arms differ in the ATR-stop multiple; every new
   main_pipeline paper entry opens one leg per arm.
@@ -18,6 +18,14 @@ Two kinds of study exist:
   BUY candidates (the entry-decision recorder) and its legs open at the
   recorded decision price with a sizing ``weight``; all arms share one exit
   rule (``arms`` holds the same ATR multiple for every arm).
+* ``kind="deferral"`` (S4, study automation D2,
+  ``.claude/study_automation_d2_s4_implementation_plan.md``): main_pipeline's
+  extended-session entries. Arm A mirrors the real pre/post fill; arm B is the
+  same entry deferred to the first usable regular-session cycle, opened only
+  if that cycle's ``Action Signal`` is still BUY / STRONG BUY. Both arms share
+  the LIVE exit rule (the ATR multiple is read each cycle, never paused on).
+  Its collection code exists, but the kind is not in :data:`SUPPORTED_KINDS`
+  until the read and the report-only adoption are built (D2 PR 2).
 
 A study
 **pauses** (no NEW legs; existing legs still run to exit) while the live
@@ -63,6 +71,8 @@ MAX_ACTIVE_STUDIES = 2
 
 KIND_EXIT = "exit"
 KIND_ENTRY = "entry"
+#: S4: defer an extended-session entry to the next regular open (arms A/B).
+KIND_DEFERRAL = "deferral"
 
 STATUS_ACTIVE = "active"
 STATUS_CLOSED = "closed"
@@ -94,6 +104,10 @@ PAUSE_CONTROL_MISMATCH = "control_setting_changed"
 PAUSE_ENTRY_CONTROL_MISMATCH = "entry_control_changed"
 PAUSE_ENTRY_CONTROL_UNAVAILABLE = "entry_control_unavailable"
 PAUSE_ENTRY_DECISION_LOG_OFF = "entry_decision_log_off"
+
+#: The live exit rule a deferral study's legs read each cycle (D1 operator
+#: answer 2 / D2 operator answer 1): recorded per leg at open, never paused on.
+DEFERRAL_LIVE_MULTIPLE_KEY = "PAPER_PIPELINE_ATR_STOP_MULTIPLE"
 
 _CONTROL_TOL = 1e-9
 
@@ -236,6 +250,12 @@ class RuleStudy:
     #: ``start_date``. Ignored (midnight ET) when not inside that session, so a
     #: fixture that moves ``start_date`` keeps the old behaviour.
     rebased_at: Optional[datetime] = None
+    #: Deferral studies (S4) only: the floor of usable pairs for a verdict
+    #: (fewer at the read is UNDERPOWERED) and the minimum mean effect in
+    #: ``net_ret`` units (a fraction: S4's "+0.5 points" is 0.005). None for
+    #: every other kind.
+    min_usable_pairs: Optional[int] = None
+    min_effect: Optional[float] = None
 
     def __post_init__(self) -> None:
         # Freeze the mappings so the frozen dataclass is genuinely immutable.
@@ -386,6 +406,9 @@ ENTRY_ONLY_FIELDS: Tuple[str, ...] = (
     "max_row_lost_share", "benchmark_symbol",
 )
 
+#: RuleStudy fields only a deferral study may set (None on the other kinds).
+DEFERRAL_ONLY_FIELDS: Tuple[str, ...] = ("min_usable_pairs", "min_effect")
+
 
 #: Memo of the ET conversions below, keyed on what they depend on (the study
 #: dataclass is not hashable; ``replace(..., rebased_at=...)`` in tests changes
@@ -531,6 +554,10 @@ def _validate_study(st: RuleStudy) -> None:
     if st.rebased_at is not None and study_rebased_at(st) is None:
         raise ValueError(f"{st.study_id}: rebased_at must be timezone-aware and inside "
                          f"the start_date ET session")
+    if st.kind != KIND_DEFERRAL:
+        for name in DEFERRAL_ONLY_FIELDS:
+            if getattr(st, name) is not None:
+                raise ValueError(f"{st.study_id}: {name} only applies to kind='deferral'")
     if st.kind == KIND_ENTRY:
         _validate_entry_study(st)
     else:
@@ -541,6 +568,29 @@ def _validate_study(st: RuleStudy) -> None:
         for name in ENTRY_ONLY_FIELDS:
             if getattr(st, name) is not None:
                 raise ValueError(f"{st.study_id}: {name} only applies to kind='entry'")
+        if st.kind == KIND_DEFERRAL:
+            _validate_deferral_study(st)
+
+
+def _validate_deferral_study(st: RuleStudy) -> None:
+    """A deferral study: exactly arms A (control) and B with one shared exit
+    rule (equal multiples, kept for the identity and stale checks; the legs
+    stop at the LIVE multiple), and its two read fields set."""
+    if set(st.arms) != {"A", "B"} or st.control_arm != "A":
+        raise ValueError(f"{st.study_id}: a deferral study has exactly arms A (control) and B")
+    if st.control_setting != DEFERRAL_LIVE_MULTIPLE_KEY:
+        raise ValueError(f"{st.study_id}: a deferral study records {DEFERRAL_LIVE_MULTIPLE_KEY} as its control setting")
+    if abs(float(st.arms["A"]) - float(st.arms["B"])) > _CONTROL_TOL:
+        raise ValueError(f"{st.study_id}: deferral arms share one exit rule (equal multiples)")
+    n = st.min_usable_pairs
+    if n is None or isinstance(n, bool) or not isinstance(n, int) or n <= 0:
+        raise ValueError(f"{st.study_id}: a deferral study needs min_usable_pairs as an integer > 0")
+    if n > st.planned_entries:
+        raise ValueError(f"{st.study_id}: min_usable_pairs cannot exceed planned_entries")
+    eff = st.min_effect
+    if eff is None or isinstance(eff, bool) or not isinstance(eff, (int, float)) \
+            or not (math.isfinite(float(eff)) and float(eff) > 0):
+        raise ValueError(f"{st.study_id}: a deferral study needs min_effect finite and > 0 (a net_ret fraction)")
 
 
 def _validate_entry_study(st: RuleStudy) -> None:
@@ -651,7 +701,7 @@ def definition_identity(study: Any) -> Dict[str, Any]:
     record whose stored identity differs is stale: the study does not collect
     and the operator decides (``docs/RUNBOOK.md``). Title and doc path are
     left out (a dated note may be appended to the doc at any time)."""
-    return json.loads(json.dumps({
+    ident: Dict[str, Any] = {
         "kind": study.kind,
         "arms": {str(a): float(v) for a, v in dict(study.arms).items()},
         "control_arm": study.control_arm,
@@ -671,7 +721,13 @@ def definition_identity(study: Any) -> Dict[str, Any]:
         "min_agreement_entries": study.min_agreement_entries,
         "max_row_lost_share": study.max_row_lost_share,
         "benchmark_symbol": study.benchmark_symbol,
-    }, default=str))
+    }
+    if getattr(study, "kind", None) == KIND_DEFERRAL:
+        # Deferral-only keys, added for that kind alone so no existing
+        # study's identity (or activation record) changes.
+        ident["min_usable_pairs"] = study.min_usable_pairs
+        ident["min_effect"] = study.min_effect
+    return json.loads(json.dumps(ident, default=str))
 
 
 def read_activation(study_id: str, output_dir: Any = None) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -793,7 +849,9 @@ def get_queued(study_id: str) -> Optional[QueuedStudy]:
 def pause_reason(study: RuleStudy, settings_obj: Any = None) -> Optional[str]:
     """Why the study opens no NEW legs right now, or None when it may.
 
-    Paused when the live control setting is missing, non-finite, <= 0 or
+    A deferral study (S4) pauses only on the entry decision log being off or
+    the live ATR multiple being unusable (:func:`_deferral_pause_reason`).
+    Otherwise paused when the live control setting is missing, non-finite, <= 0 or
     differs from arm A's registered value; for an entry study also while any
     live entry rule or the regime handling differs from arm A's profile
     (:func:`_entry_pause_reason`). Fails closed (paused) on any read error.
@@ -802,6 +860,10 @@ def pause_reason(study: RuleStudy, settings_obj: Any = None) -> Optional[str]:
     try:
         if settings_obj is None:
             from settings import settings as settings_obj  # noqa: PLW0127
+        if study.kind == KIND_DEFERRAL:
+            # Before the generic compare: a deferral study never pauses on a
+            # changed multiple (D1 operator answer 2).
+            return _deferral_pause_reason(study, settings_obj)
         raw = getattr(settings_obj, study.control_setting, None)
         if raw is None or isinstance(raw, bool):
             return PAUSE_CONTROL_UNAVAILABLE
@@ -818,6 +880,34 @@ def pause_reason(study: RuleStudy, settings_obj: Any = None) -> Optional[str]:
         return None
     except Exception:  # noqa: BLE001 -- fail closed
         return PAUSE_CONTROL_UNAVAILABLE
+
+
+def live_deferral_multiple(settings_obj: Any = None) -> Optional[float]:
+    """The live ``PAPER_PIPELINE_ATR_STOP_MULTIPLE`` a deferral study's legs
+    stop at, or None when it is missing, non-numeric, non-finite or <= 0
+    (callers fail closed: no new legs, no stop check). Never raises."""
+    try:
+        if settings_obj is None:
+            from settings import settings as settings_obj  # noqa: PLC0415
+        raw = getattr(settings_obj, DEFERRAL_LIVE_MULTIPLE_KEY, None)
+        if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return None
+        v = float(raw)
+        return v if (math.isfinite(v) and v > 0) else None
+    except Exception:  # noqa: BLE001 -- unreadable: unknown
+        return None
+
+
+def _deferral_pause_reason(study: RuleStudy, settings_obj: Any) -> Optional[str]:
+    """Deferral-study half of :func:`pause_reason`. Paused while the entry
+    decision log is off (the study identifies its entries from it) or the
+    live ATR multiple is unusable; NEVER on a changed multiple (both arms run
+    at the live one; D1 operator answer 2)."""
+    if getattr(settings_obj, "ENTRY_DECISION_LOG_ENABLED", None) is not True:
+        return PAUSE_ENTRY_DECISION_LOG_OFF
+    if live_deferral_multiple(settings_obj) is None:
+        return PAUSE_CONTROL_UNAVAILABLE
+    return None
 
 
 def _entry_pause_reason(study: RuleStudy, settings_obj: Any) -> Optional[str]:

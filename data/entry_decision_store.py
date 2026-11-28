@@ -71,13 +71,17 @@ FRAME_COLUMNS = [
     "sector", "signal", "outcome", "reason", "detail", "rule_value", "threshold",
     "kelly_target", "effective_weight", "regime_multiplier", "sizing_source", "decision_price", "price_source", "fill_price",
     "roc_20", "rule_runup", "rule_earnings", "rule_cooldown", "rule_caps",
-    "rule_regime", "hmm_risk_on_probability", "would_be_weight", "session",
+    "rule_regime", "hmm_risk_on_probability", "would_be_weight", "session", "ext_spread_bps",
     *FWD_COLUMNS, *SPY_COLUMNS, "fill_status", "filled_at", "written_at",
 ]
 # Nullable REAL columns added after the table first shipped; migrated on init.
-_ADDED_REAL_COLUMNS = ("effective_weight", "regime_multiplier", "hmm_risk_on_probability", "would_be_weight")
+_ADDED_REAL_COLUMNS = ("effective_weight", "regime_multiplier", "hmm_risk_on_probability", "would_be_weight",
+                       "ext_spread_bps")
 # Nullable VARCHAR columns added the same way (name -> SQL type).
 _ADDED_STRING_COLUMNS = {"rule_regime": "VARCHAR(64)", "session": "VARCHAR(16)"}
+#: :meth:`EntryDecisionStore.taken_decisions`'s columns (rule study S4).
+TAKEN_COLUMNS = ["id", "cycle_id", "decided_at", "trading_date", "symbol", "outcome", "session",
+                 "decision_price", "price_source", "ext_spread_bps"]
 PENDING_COLUMNS = ["id", "trading_date", "symbol", "decision_price", "outcome", *FWD_COLUMNS, *SPY_COLUMNS]
 
 
@@ -116,6 +120,7 @@ class EntryDecisionRow(Base):
     hmm_risk_on_probability = Column(Float, nullable=True)  # HMM P(risk-on) the cycle sized with
     would_be_weight = Column(Float, nullable=True)  # weight a rule-withheld BUY would have had (S3)
     session = Column(String(16), nullable=True)  # paper session: regular / pre / post (None = before 2026-11-25)
+    ext_spread_bps = Column(Float, nullable=True)  # extended-session ask spread at decision (bps); NULL otherwise
     fwd_ret_5d = Column(Float, nullable=True)
     fwd_ret_10d = Column(Float, nullable=True)
     fwd_ret_20d = Column(Float, nullable=True)
@@ -198,6 +203,11 @@ class EntryDecision:
     #: (execution/extended_quotes.py, e.g. "ext_spread_too_wide"). None on rows
     #: written before extended-hours paper trading (2026-11-25).
     session: Optional[str] = None
+    #: Extended sessions only: the spread, in basis points of the mid, of the
+    #: ask the decision was priced at (``ExtQuote.spread_bps``). None in the
+    #: regular session, when no ask was served, and on rows written before
+    #: 2026-11-28. Log only (rule study S4's exploratory spread split).
+    ext_spread_bps: Optional[float] = None
 
 
 _DECISION_FIELDS = frozenset(EntryDecision.__dataclass_fields__)
@@ -355,6 +365,7 @@ class EntryDecisionStore:
                     hmm_risk_on_probability=_finite(d.hmm_risk_on_probability),
                     would_be_weight=_finite(d.would_be_weight),
                     session=_clip(d.session, 16),
+                    ext_spread_bps=_finite(d.ext_spread_bps),
                     written_at=now,
                 ))
             session.add_all(new)
@@ -442,6 +453,37 @@ class EntryDecisionStore:
             return q.order_by(EntryDecisionRow.id).all()
 
         return self._frame(_q, FRAME_COLUMNS, strict=strict)
+
+    def taken_decisions(self, trading_date: Any, symbols: Any, *, strict: bool = True,
+                        strategy_id: str = "main_pipeline") -> pd.DataFrame:
+        """``taken`` rows of ``strategy_id`` on ET ``trading_date``
+        (``YYYY-MM-DD``) for ``symbols`` (upper-cased), ordered by
+        ``decided_at`` then id: ONE query on the indexed ``trading_date``.
+        Columns :data:`TAKEN_COLUMNS`, ``decided_at`` as UTC-aware timestamps.
+        Empty for no symbols. ``strict`` (default True) raises on a DB error so
+        a caller can tell "no decision" from "unreadable" (rule study S4)."""
+        syms = sorted({str(s).strip().upper() for s in (symbols or ()) if str(s).strip()})
+        tdate = str(trading_date)[:10]
+        if not syms:
+            return pd.DataFrame(columns=TAKEN_COLUMNS)
+
+        def _q(session):
+            return (
+                session.query(*self._select(TAKEN_COLUMNS))
+                .filter(
+                    EntryDecisionRow.trading_date == tdate,
+                    EntryDecisionRow.symbol.in_(syms),
+                    EntryDecisionRow.outcome == OUTCOME_TAKEN,
+                    EntryDecisionRow.strategy_id == strategy_id,
+                )
+                .order_by(EntryDecisionRow.decided_at, EntryDecisionRow.id)
+                .all()
+            )
+
+        df = self._frame(_q, TAKEN_COLUMNS, strict=strict)
+        if not df.empty:
+            df["decided_at"] = pd.to_datetime(df["decided_at"], utc=True, errors="coerce")
+        return df
 
     def pending_fills(self) -> pd.DataFrame:
         """Rows whose fill_status is NULL or "pending" (not yet final), every

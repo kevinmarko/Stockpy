@@ -333,3 +333,42 @@ def test_timeout_stops_the_worker_threads_writes(monkeypatch):
     asyncio.run(ps.RuleShadowStep().run(ctx))
     assert seen == {"before": True, "after": False}
     assert "rule_shadow" not in ctx.context_extras
+
+
+# ── Rule study S4 (D2 PR 1): collection stays out of orders, the freeze and Kelly ──
+
+def test_deferral_collection_never_reaches_orders_or_the_paper_account():
+    """The deferral code paths (A legs, B resolution) only read the paper
+    store and write the shadow store: no order, no fill, no trades row, so
+    nothing reaches the freeze count or Kelly."""
+    import ast
+    import inspect
+
+    import execution.rule_shadow as rsh
+
+    src = inspect.getsource(rsh)
+    tree = ast.parse(src)
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module)
+        elif isinstance(node, ast.Import):
+            imported.update(a.name for a in node.names)
+    for banned in ("execution.order_manager", "transactions_store", "execution.fmp_paper_broker",
+                   "execution.broker_base", "data.broker_fills_store"):
+        assert banned not in imported, banned
+    for fn in (rsh.plan_deferral_entries, rsh._open_deferral_entries, rsh._resolve_deferrals):
+        body = inspect.getsource(fn)
+        for call in ("apply_fill", "record_trade", "submit", "place_order"):
+            assert f".{call}(" not in body, (fn.__name__, call)
+
+
+def test_ext_spread_is_log_only_in_the_orchestrator():
+    """``ext_buy_spread`` is written from the ask and read only into the
+    decision row's ``ext_spread_bps`` field: no order decision reads it."""
+    import inspect
+
+    src = inspect.getsource(main_orchestrator._execute_broker_orders)
+    uses = [ln.strip() for ln in src.splitlines() if "ext_buy_spread" in ln and not ln.strip().startswith("#")]
+    reads = [u for u in uses if "ext_buy_spread.get(" in u]
+    assert reads and all(u.startswith('fields["ext_spread_bps"]') for u in reads), reads

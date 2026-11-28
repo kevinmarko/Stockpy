@@ -37,6 +37,19 @@ measured zero, not missing data. Unique on ``(study_id, session_date,
 cycle_id)``, insert-or-ignore (:meth:`RuleShadowStore.record_study_run`);
 read with :meth:`RuleShadowStore.observed_sessions`. Created by the same
 idempotent ``create_all`` as the legs table.
+
+Table ``rule_shadow_deferrals`` (deferral studies, S4; study automation D2,
+``.claude/study_automation_d2_s4_implementation_plan.md`` section 2.2): one
+row per extended-session main_pipeline entry, keyed like the arm A leg it
+belongs to, unique on ``(study_id, symbol, source_entry_ts)``. It holds arm B's
+deferral: ``pending`` until the first usable regular-session cycle resolves
+it, then ``opened`` (B's leg is in ``rule_shadow_legs`` with the same
+``source_entry_ts`` and ``opened_at`` = B's open), ``deferred_cancelled`` or
+``a_exited_first`` (B's return is 0 and the pair is kept), or ``a_lost`` /
+``b_unpriced`` / ``b_missed_session`` (the pair is dropped and counted). A
+separate table because a pending or cancelled B has no entry price, and a leg's
+``source_entry_price`` is NOT NULL (CONSTRAINT #4: never a placeholder).
+Every resolution is guarded by ``status = 'pending'`` (idempotent).
 """
 from __future__ import annotations
 
@@ -46,8 +59,8 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set
 
 import pandas as pd
-from sqlalchemy import (Column, DateTime, Float, Integer, String, UniqueConstraint, and_, case, func, inspect, or_,
-                        text, update)
+from sqlalchemy import (Column, DateTime, Float, Index, Integer, String, UniqueConstraint, and_, case, func, inspect,
+                        or_, text, update)
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import declarative_base, sessionmaker
 
@@ -65,6 +78,32 @@ RUN_STATUS_OK = "ok"
 #: observed (``observed_sessions`` counts ``"ok"`` only).
 RUN_STATUS_UNMEASURED_PREFIX = "unmeasured:"
 _RUN_STATUS_LEN = 64
+
+DEFERRALS_TABLE_NAME = "rule_shadow_deferrals"
+DEFERRAL_PENDING = "pending"
+DEFERRAL_OPENED = "opened"
+#: B's re-check at the open said not BUY / STRONG BUY (or an exit row): B = 0, kept.
+DEFERRAL_CANCELLED = "deferred_cancelled"
+#: A closed in a cycle before the one B would open in: B = 0, kept.
+DEFERRAL_A_EXITED_FIRST = "a_exited_first"
+#: A's leg became row_lost (or is missing) before B opened: dropped, counted.
+DEFERRAL_A_LOST = "a_lost"
+#: The target session passed with eligible cycles but no usable row price: dropped.
+DEFERRAL_B_UNPRICED = "b_unpriced"
+#: The target session passed with no eligible cycle at all: dropped, counted.
+DEFERRAL_B_MISSED_SESSION = "b_missed_session"
+DEFERRAL_STATUSES = frozenset({
+    DEFERRAL_PENDING, DEFERRAL_OPENED, DEFERRAL_CANCELLED, DEFERRAL_A_EXITED_FIRST,
+    DEFERRAL_A_LOST, DEFERRAL_B_UNPRICED, DEFERRAL_B_MISSED_SESSION,
+})
+DEFERRAL_COLUMNS = [
+    "id", "study_id", "symbol", "source_entry_ts", "decision_session", "decided_at",
+    "decision_cycle_id", "decision_price", "ext_spread_bps", "target_session_date", "status",
+    "b_unpriced_cycles", "resolved_at", "resolved_cycle_id", "b_action_signal", "b_pre_macro_signal",
+    "b_price", "b_cycle_started_at", "created_at",
+]
+_DEFERRAL_TS_COLUMNS = ("source_entry_ts", "decided_at", "resolved_at", "b_cycle_started_at", "created_at")
+_DEFERRAL_KEY = ("study_id", "symbol", "source_entry_ts")
 
 STATUS_OPEN = "open"
 STATUS_CLOSED = "closed"
@@ -157,6 +196,37 @@ class RuleStudyRun(Base):
     cycle_id = Column(String(64), nullable=False)
     ran_at = Column(DateTime, nullable=False)  # naive UTC
     status = Column(String(64), nullable=False)  # "ok" | "unmeasured:<cause>"
+
+
+class RuleShadowDeferral(Base):
+    """Arm B's deferral of one extended-session entry (deferral studies, S4)."""
+
+    __tablename__ = DEFERRALS_TABLE_NAME
+    __table_args__ = (
+        UniqueConstraint("study_id", "symbol", "source_entry_ts", name="uq_rule_shadow_deferral"),
+        Index("ix_rule_shadow_deferrals_study_status", "study_id", "status"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    study_id = Column(String(64), nullable=False)
+    symbol = Column(String(32), nullable=False)
+    source_entry_ts = Column(DateTime, nullable=False)  # naive UTC: A's real entry_ts (the pair key)
+    decision_session = Column(String(8), nullable=False)  # "pre" | "post"
+    decided_at = Column(DateTime, nullable=False)  # naive UTC: the matched entry_decisions row
+    decision_cycle_id = Column(String(64), nullable=True)
+    decision_price = Column(Float, nullable=True)  # the extended ask the decision was priced at
+    ext_spread_bps = Column(Float, nullable=True)  # that ask's spread; NULL = not recorded
+    target_session_date = Column(String(10), nullable=True)  # ET date; NULL = calendar unknown (recomputed)
+    status = Column(String(24), nullable=False, default=DEFERRAL_PENDING)
+    #: Eligible target-session cycles in which B found no row or no usable price.
+    b_unpriced_cycles = Column(Integer, nullable=False, default=0)
+    resolved_at = Column(DateTime, nullable=True)
+    resolved_cycle_id = Column(String(64), nullable=True)
+    b_action_signal = Column(String(32), nullable=True)
+    b_pre_macro_signal = Column(String(32), nullable=True)
+    b_price = Column(Float, nullable=True)
+    b_cycle_started_at = Column(DateTime, nullable=True)  # naive UTC
+    created_at = Column(DateTime, nullable=False)
 
 
 def is_duplicate_column_error(exc: BaseException) -> bool:
@@ -558,6 +628,223 @@ class RuleShadowStore:
                 return bool(self._insert_run(conn, run))
         except IntegrityError:
             return False  # a concurrent writer recorded the same cycle (legacy-table path)
+
+    # -- deferrals (S4) ---------------------------------------------------------
+    @staticmethod
+    def _deferral_values(deferrals: Iterable[Mapping[str, Any]], *, created_at: Any) -> List[Dict[str, Any]]:
+        """Validated column values of new ``pending`` deferral rows. Raises
+        ``ValueError`` on an unusable one (never stored with a guessed key)."""
+        created = naive_utc(created_at)
+        if created is None:
+            raise ValueError("a deferral needs created_at")
+        rows: List[Dict[str, Any]] = []
+        keys = set()
+        for d in deferrals:
+            sid = _clip(d.get("study_id"), 64)
+            sym = (_clip(d.get("symbol"), 32) or "").strip().upper()
+            src = naive_utc(d.get("source_entry_ts"))
+            decided = naive_utc(d.get("decided_at"))
+            sess = str(d.get("decision_session") or "")
+            if not (sid and sym and src is not None and decided is not None) or sess not in ("pre", "post"):
+                raise ValueError("a deferral needs study_id, symbol, source_entry_ts, decided_at and a "
+                                 "pre/post decision_session")
+            tgt = d.get("target_session_date")
+            if tgt is not None:
+                tgt = str(tgt)[:10]
+                datetime.strptime(tgt, "%Y-%m-%d")  # raises ValueError when malformed
+            key = (sid, sym, src)
+            if key in keys:
+                continue
+            keys.add(key)
+            price = _finite(d.get("decision_price"))
+            spread = _finite(d.get("ext_spread_bps"))
+            rows.append(dict(
+                study_id=sid, symbol=sym, source_entry_ts=src, decision_session=sess,
+                decided_at=decided, decision_cycle_id=_clip(d.get("decision_cycle_id"), 64),
+                decision_price=price if price is not None and price > 0 else None,
+                ext_spread_bps=spread if spread is not None and spread >= 0 else None,
+                target_session_date=tgt, status=DEFERRAL_PENDING, b_unpriced_cycles=0,
+                created_at=created,
+            ))
+        return rows
+
+    def open_legs_and_deferrals(
+        self,
+        legs: Iterable[Mapping[str, Any]],
+        deferrals: Iterable[Mapping[str, Any]],
+        *,
+        opened_at: datetime,
+        opened_cycle_id: Optional[str],
+    ) -> Dict[str, int]:
+        """Insert-or-ignore arm A ``legs`` (as :meth:`open_legs`) AND their
+        ``pending`` deferral rows in ONE transaction, so an A leg never exists
+        without its deferral (or the reverse). Every deferral must have a
+        usable leg with the same ``(study_id, symbol, source_entry_ts)`` in
+        ``legs``, else ``ValueError`` and nothing is written. Idempotent.
+        Returns ``{"legs": n, "deferrals": m}`` inserted. Raises on a DB error."""
+        self._ensure_table()
+        rows = self._leg_values(legs, opened_at=opened_at, opened_cycle_id=opened_cycle_id)
+        defs = self._deferral_values(deferrals, created_at=opened_at)
+        leg_keys = {(r["study_id"], r["symbol"], r["source_entry_ts"]) for r in rows}
+        for d in defs:
+            if (d["study_id"], d["symbol"], d["source_entry_ts"]) not in leg_keys:
+                raise ValueError(f"deferral {d['study_id']}/{d['symbol']} has no usable arm A leg")
+        table = RuleShadowDeferral.__table__
+        with self.engine.begin() as conn:
+            n_legs = self._insert_legs(conn, rows) if rows else 0
+            n_defs = sum(self._insert_ignore(conn, table, d, _DEFERRAL_KEY) for d in defs)
+        return {"legs": int(n_legs), "deferrals": int(n_defs)}
+
+    def resolve_deferral(
+        self,
+        deferral_id: int,
+        status: str,
+        *,
+        resolved_at: datetime,
+        resolved_cycle_id: Optional[str] = None,
+        b_action_signal: Any = None,
+        b_pre_macro_signal: Any = None,
+        b_price: Any = None,
+        b_cycle_started_at: Any = None,
+        b_leg: Optional[Mapping[str, Any]] = None,
+    ) -> bool:
+        """Resolve one ``pending`` deferral to ``status`` in ONE transaction:
+        ``UPDATE ... WHERE status = 'pending'`` and, for ``opened``, the B leg
+        insert (``b_leg``, keyed like the deferral: same study, symbol and
+        ``source_entry_ts``; ``opened_at`` = ``resolved_at``). Returns False
+        when the row was not pending (idempotent: nothing written). Raises
+        ``ValueError`` on an unknown status, ``opened`` without a usable B leg
+        (or a B leg on any other status), or a B leg keyed on another entry;
+        raises on a DB error (then nothing is written)."""
+        if status not in DEFERRAL_STATUSES or status == DEFERRAL_PENDING:
+            raise ValueError(f"unknown deferral resolution {status!r}")
+        if (status == DEFERRAL_OPENED) != (b_leg is not None):
+            raise ValueError("a B leg is written exactly when the deferral resolves 'opened'")
+        self._ensure_table()
+        leg_rows: List[Dict[str, Any]] = []
+        if b_leg is not None:
+            leg_rows = self._leg_values([b_leg], opened_at=resolved_at, opened_cycle_id=resolved_cycle_id)
+            if not leg_rows:
+                raise ValueError("the B leg has no usable key, entry price or multiple")
+        price = _finite(b_price)
+        tbl = RuleShadowDeferral.__table__
+        with self.engine.begin() as conn:
+            key = conn.execute(
+                tbl.select().with_only_columns(tbl.c.study_id, tbl.c.symbol, tbl.c.source_entry_ts)
+                .where(tbl.c.id == int(deferral_id))
+            ).first()
+            if key is None:
+                return False
+            if leg_rows and (leg_rows[0]["study_id"], leg_rows[0]["symbol"], leg_rows[0]["source_entry_ts"]) \
+                    != (key[0], key[1], key[2]):
+                raise ValueError("the B leg is keyed on another entry than its deferral")
+            res = conn.execute(
+                update(tbl)
+                .where(tbl.c.id == int(deferral_id), tbl.c.status == DEFERRAL_PENDING)
+                .values(
+                    status=status, resolved_at=naive_utc(resolved_at),
+                    resolved_cycle_id=_clip(resolved_cycle_id, 64),
+                    b_action_signal=_clip(b_action_signal, 32),
+                    b_pre_macro_signal=_clip(b_pre_macro_signal, 32),
+                    b_price=price if price is not None and price > 0 else None,
+                    b_cycle_started_at=naive_utc(b_cycle_started_at),
+                )
+            )
+            if not res.rowcount:
+                return False
+            if leg_rows and self._insert_legs(conn, leg_rows) != 1:
+                # The B leg already exists while its deferral was pending:
+                # inconsistent; roll the resolution back (raise) and report it.
+                raise RuntimeError(f"deferral {deferral_id}: B leg already in the ledger")
+        return True
+
+    def set_deferral_target(self, deferral_id: int, target_session_date: str) -> bool:
+        """Fill a ``pending`` deferral's NULL ``target_session_date`` (the
+        calendar was unknown when it opened). False when not pending or
+        already set. Raises on a malformed date or a DB error."""
+        tgt = str(target_session_date)[:10]
+        datetime.strptime(tgt, "%Y-%m-%d")
+        self._ensure_table()
+        tbl = RuleShadowDeferral.__table__
+        with self.engine.begin() as conn:
+            res = conn.execute(
+                update(tbl)
+                .where(tbl.c.id == int(deferral_id), tbl.c.status == DEFERRAL_PENDING,
+                       tbl.c.target_session_date.is_(None))
+                .values(target_session_date=tgt)
+            )
+            return bool(res.rowcount)
+
+    def bump_deferral_unpriced(self, deferral_id: int) -> bool:
+        """Count one eligible target-session cycle in which B found no row or
+        no usable price (``pending`` rows only). False when not pending."""
+        self._ensure_table()
+        tbl = RuleShadowDeferral.__table__
+        with self.engine.begin() as conn:
+            res = conn.execute(
+                update(tbl)
+                .where(tbl.c.id == int(deferral_id), tbl.c.status == DEFERRAL_PENDING)
+                .values(b_unpriced_cycles=func.coalesce(tbl.c.b_unpriced_cycles, 0) + 1)
+            )
+            return bool(res.rowcount)
+
+    def read_deferrals(self, study_id: Optional[str] = None, status: Optional[str] = None, *,
+                       strict: bool = False) -> pd.DataFrame:
+        """Deferral rows (optionally one study / one status), ordered by id,
+        timestamps UTC-aware. Empty when the table does not exist yet, or on a
+        DB error unless ``strict``."""
+        filters = []
+        if study_id is not None:
+            filters.append(RuleShadowDeferral.study_id == str(study_id))
+        if status is not None:
+            filters.append(RuleShadowDeferral.status == str(status))
+        try:
+            if not self._has_table(DEFERRALS_TABLE_NAME):
+                return pd.DataFrame(columns=DEFERRAL_COLUMNS)
+            session = self.Session()
+            try:
+                q = session.query(*[getattr(RuleShadowDeferral, c) for c in DEFERRAL_COLUMNS])
+                for f in filters:
+                    q = q.filter(f)
+                rows = q.order_by(RuleShadowDeferral.id).all()
+            finally:
+                session.close()
+        except Exception as exc:  # noqa: BLE001 -- dead-letter read
+            if strict:
+                raise
+            logger.warning("RuleShadowStore deferrals read failed: %s", exc)
+            return pd.DataFrame(columns=DEFERRAL_COLUMNS)
+        df = pd.DataFrame([tuple(r) for r in rows], columns=DEFERRAL_COLUMNS)
+        for c in _DEFERRAL_TS_COLUMNS:
+            df[c] = pd.to_datetime(df[c], utc=True, errors="coerce")
+        return df
+
+    def pending_deferrals(self, study_id: str, *, strict: bool = True) -> pd.DataFrame:
+        """``pending`` deferrals of one study (indexed on ``(study_id, status)``),
+        ordered by id; ``strict`` (default True) raises on a DB error."""
+        return self.read_deferrals(study_id, DEFERRAL_PENDING, strict=strict)
+
+    def legs_for_entries(self, study_id: str, arm: str, entries: Iterable[Any], *,
+                         strict: bool = True) -> pd.DataFrame:
+        """Legs of one study arm keyed on the given ``(symbol, source_entry_ts)``
+        entries, whatever their status (a deferral's arm A leg, which may have
+        closed long before). One query on the symbols, then the exact keys.
+        Same frame shape as :meth:`read_frame`."""
+        want = set()
+        for sym, ts in entries:
+            t = naive_utc(ts)
+            if t is not None and str(sym).strip():
+                want.add((str(sym).strip().upper(), t))
+        if not want:
+            return pd.DataFrame(columns=FRAME_COLUMNS)
+        df = self._query_frame([RuleShadowLeg.study_id == str(study_id), RuleShadowLeg.arm == str(arm),
+                                RuleShadowLeg.symbol.in_(sorted({s for s, _ in want}))], strict=strict)
+        if df.empty:
+            return df
+        naive = df["source_entry_ts"].dt.tz_localize(None)
+        keep = [(str(s).upper(), t.to_pydatetime() if pd.notna(t) else None) in want
+                for s, t in zip(df["symbol"], naive)]
+        return df[keep]
 
     # -- reads ----------------------------------------------------------------
     def observed_sessions(self, study_id: str, *, strict: bool = False,
