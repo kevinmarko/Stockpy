@@ -1,5 +1,5 @@
 import type { M1Block, M1Verdict } from "../api/types";
-import { fmtDate, fmtDateTime, fmtNum } from "../format";
+import { fmtDateTime, fmtNum } from "../format";
 import { theme } from "../theme";
 import { Notice } from "./ui";
 
@@ -13,6 +13,9 @@ import { Notice } from "./ui";
  * backend sends none). Once `m1_read.json` is frozen it shows each module's verdict from that
  * file. While M1 collects, every other module-sleeve number on this screen covers only trips
  * entered on or before the cutoff (already-seen data; operator, 2026-11-27).
+ *
+ * Study dates are shown as ISO dates (YYYY-MM-DD): the read can fall in a later year (hard stop
+ * 2027-11-26), and a month-day label would hide that.
  */
 
 const STATE_TEXT: Record<string, string> = {
@@ -44,11 +47,11 @@ function Progress({ m1 }: { m1: M1Block }) {
   const ctrl = p.sleeves.find((s) => s.is_control);
   const modules = p.sleeves.filter((s) => !s.is_control);
   const readDue = rp?.reached
-    ? `the read point (${rp.read_day ? fmtDate(rp.read_day) : "—"}) has passed: the next daily run freezes the read`
+    ? `the read point (${rp.read_day ? rp.read_day : "—"}) has passed: the next daily run freezes the read`
     : rp?.read_day
-      ? `read day ${fmtDate(rp.read_day)} (${rp.reason === "hard_stop" ? "the hard stop" : `the control's trip number ${m1.planned_n ?? "—"}`})`
+      ? `read day ${rp.read_day} (${rp.reason === "hard_stop" ? "the hard stop" : `the control's trip number ${m1.planned_n ?? "—"}`})`
       : eta?.eta_date
-        ? `projected ${fmtDate(eta.eta_date)} at the control's current pace`
+        ? `projected ${eta.eta_date} at the control's current pace`
         : `no projected date yet (${eta?.eta_unavailable_reason ?? "pace unavailable"})`;
   return (
     <div data-testid="m1-progress">
@@ -57,8 +60,8 @@ function Progress({ m1 }: { m1: M1Block }) {
           Control: {ctrl?.n ?? "—"} of {m1.planned_n ?? "—"} trips. Read: {readDue}.
         </li>
         <li>
-          {fmtNum(p.weeks_elapsed, 1)} weeks since the first counted day ({m1.first_entry_date ? fmtDate(m1.first_entry_date) : "—"});{" "}
-          {fmtNum(p.weeks_to_hard_stop, 1)} weeks to the hard stop ({m1.hard_stop ? fmtDate(m1.hard_stop) : "—"}).
+          {fmtNum(p.weeks_elapsed, 1)} weeks since the first counted day ({m1.first_entry_date ? m1.first_entry_date : "—"});{" "}
+          {fmtNum(p.weeks_to_hard_stop, 1)} weeks to the hard stop ({m1.hard_stop ? m1.hard_stop : "—"}).
         </li>
       </ul>
       <div style={{ overflowX: "auto" }}>
@@ -99,7 +102,7 @@ function Verdicts({ m1 }: { m1: M1Block }) {
   return (
     <div data-testid="m1-verdicts">
       <p style={{ margin: "0 0 var(--s-2)", fontSize: "var(--t-caption)", color: theme.textSecondary }}>
-        Read day {rd?.read_day ? fmtDate(rd.read_day) : "—"}, frozen {rd?.frozen_at ? fmtDateTime(rd.frozen_at) : "—"}.{" "}
+        Read day {rd?.read_day ? rd.read_day : "—"}, frozen {rd?.frozen_at ? fmtDateTime(rd.frozen_at) : "—"}.{" "}
         {rd?.passing?.length ? `${rd.passing.length} of ${m1.m ?? vs.length} modules beat the control (Holm-adjusted).` : "No module beat the control."}{" "}
         Report only: nothing was adopted or changed.
       </p>
@@ -154,8 +157,8 @@ export function M1StudyPanel({ m1 }: { m1: M1Block | null | undefined }) {
         </span>
       </div>
       <p style={{ ...muted, margin: "var(--s-1) 0 var(--s-2)" }}>
-        Pre-registered {m1.registered_on ? fmtDate(m1.registered_on) : "—"} ({m1.doc_path}): {m1.m ?? "—"} module sleeves
-        against {m1.control_id ?? "the random control"}, trips entered from {m1.first_entry_date ? fmtDate(m1.first_entry_date) : "—"}.
+        Pre-registered {m1.registered_on ? m1.registered_on : "—"} ({m1.doc_path}): {m1.m ?? "—"} module sleeves
+        against {m1.control_id ?? "the random control"}, trips entered from {m1.first_entry_date ? m1.first_entry_date : "—"}.
       </p>
       {blinded && (
         <Notice variant="info" data-testid="m1-blinding-notice" style={{ marginBottom: "var(--s-2)" }}>

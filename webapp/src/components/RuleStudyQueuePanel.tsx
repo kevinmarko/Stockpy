@@ -1,7 +1,7 @@
 import type { RuleStudiesResponse, RuleStudyQueueRow, RuleStudySlotHolder } from "../api/types";
-import { fmtDate, fmtDateTime } from "../format";
+import { fmtDateTime } from "../format";
 import { theme } from "../theme";
-import { Notice, Table } from "./ui";
+import { Notice } from "./ui";
 
 /**
  * The rule-study queue (GET /strategy/rule-studies `queue` / `slots`; backend
@@ -80,36 +80,50 @@ function QueueRow({ r }: { r: RuleStudyQueueRow }) {
   const reasons = r.reasons?.length ? r.reasons : r.reason ? [r.reason] : [];
   const controls = r.controls_in_force ? Object.entries(r.controls_in_force) : [];
   return (
-    <tr data-testid={`queue-row-${r.study_id}`}>
-      <td className="num">{r.position}</td>
-      <td>
-        <div style={{ color: theme.textPrimary }}>{r.title}</div>
-        <div style={{ fontSize: "var(--t-footnote)", color: theme.textMuted, fontFamily: "monospace" }}>{r.doc_path}</div>
+    <li
+      data-testid={`queue-row-${r.study_id}`}
+      style={{
+        display: "grid",
+        gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 220px), 1fr))",
+        gap: "var(--s-2)",
+        padding: "var(--s-2) 0",
+        borderTop: `1px solid ${theme.border}`,
+        minWidth: 0,
+      }}
+    >
+      <div style={{ minWidth: 0 }}>
+        <div style={{ color: theme.textPrimary }}>
+          <span style={{ color: theme.textMuted }}>{r.position}. </span>
+          {r.title}
+        </div>
+        <div style={{ fontSize: "var(--t-footnote)", color: theme.textMuted, fontFamily: "monospace", overflowWrap: "anywhere" }}>
+          {r.doc_path}
+        </div>
         {r.waits_for?.length > 0 && (
           <div style={{ fontSize: "var(--t-footnote)", color: theme.textMuted }}>Waits for: {r.waits_for.join(", ")}</div>
         )}
-      </td>
-      <td>
+      </div>
+      <div style={{ minWidth: 0 }}>
         <span style={{ color: stateTone(r.state) }} data-testid={`queue-state-${r.study_id}`}>
           {queueStateLabel(r.state)}
         </span>
         {reasons.length > 0 && (
           <ul style={{ margin: "var(--s-1) 0 0", paddingLeft: "var(--s-4)", fontSize: "var(--t-caption)", color: theme.textSecondary }}>
             {reasons.map((c) => (
-              <li key={c} data-testid={`queue-reason-${r.study_id}`}>
+              <li key={c} data-testid={`queue-reason-${r.study_id}`} style={{ overflowWrap: "anywhere" }}>
                 {queueReasonLabel(c)}
               </li>
             ))}
           </ul>
         )}
-      </td>
-      <td style={{ fontSize: "var(--t-caption)" }}>
+      </div>
+      <div style={{ fontSize: "var(--t-caption)", minWidth: 0 }}>
         {r.activated_at ? (
           <div data-testid={`queue-activation-${r.study_id}`}>
             <div>Activated {fmtDateTime(r.activated_at)}</div>
-            <div>Collection starts {r.start_date ? fmtDate(r.start_date) : "unavailable"}</div>
+            <div>Collection starts {r.start_date ?? "unavailable"}</div>
             {controls.length > 0 && (
-              <div style={{ color: theme.textMuted, marginTop: 2 }}>
+              <div style={{ color: theme.textMuted, marginTop: 2, overflowWrap: "anywhere" }}>
                 Controls in force:{" "}
                 {controls.map(([k, v]) => (
                   <span key={k} style={{ fontFamily: "monospace", marginRight: 6 }}>
@@ -122,8 +136,8 @@ function QueueRow({ r }: { r: RuleStudyQueueRow }) {
         ) : (
           <span style={{ color: theme.textMuted }}>Not activated</span>
         )}
-      </td>
-    </tr>
+      </div>
+    </li>
   );
 }
 
@@ -175,23 +189,11 @@ export function RuleStudyQueuePanel({ data }: { data: RuleStudiesResponse | null
           {queue.length === 0 ? (
             <div className="empty">No study is queued.</div>
           ) : (
-            <div style={{ overflowX: "auto" }}>
-              <Table data-testid="rule-study-queue-table">
-                <thead>
-                  <tr>
-                    <th scope="col" className="num">#</th>
-                    <th scope="col">Study</th>
-                    <th scope="col">State</th>
-                    <th scope="col">Activation</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {queue.map((r) => (
-                    <QueueRow key={r.study_id} r={r} />
-                  ))}
-                </tbody>
-              </Table>
-            </div>
+            <ol data-testid="rule-study-queue-table" aria-label="Queued studies in registered order" style={{ listStyle: "none", margin: 0, padding: 0 }}>
+              {queue.map((r) => (
+                <QueueRow key={r.study_id} r={r} />
+              ))}
+            </ol>
           )}
         </>
       )}

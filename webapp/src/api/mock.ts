@@ -10674,7 +10674,7 @@ export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
       win_rate: null, expectancy_pct: null, sharpe_proxy: null, total_realized_pnl: -18.5,
       metrics_n: 4, metrics_reason: "4 closed trades; rate metrics need at least 10.",
       control: { sleeve_id: "module/control_random", excess_pct: null, reason: "Too few closed trades to compare with the control." },
-      status: "collecting", budget: 5000,
+      status: "collecting", budget: 5000, ...M1_ROW_BLIND, n_withheld: 0,
     }),
     fe2Row({
       sleeve_id: "module/quality", family: "module_sleeve", group: "modules", ledger: "main",
@@ -10828,7 +10828,7 @@ export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
       progress: 0, eta_reason: "no projected date for this family (no pace model)",
       metrics_reason: "no closed trades yet; latest session: no positive scores this session",
       control: { sleeve_id: "module/control_random", excess_pct: null, reason: "no module comparison row in paper_outcomes" },
-      status: "collecting", budget: 2000,
+      status: "collecting", budget: 2000, ...M1_ROW_BLIND, n_withheld: null,
     }),
     // A rule-study arm the registry plans, before its first fill (results stay withheld).
     fe2Row({
@@ -11164,6 +11164,8 @@ export const MOCK_DIAGNOSTICS: Record<string, DiagnosticCard> = {
       ],
     },
   }),
+  // Before M1's read is frozen the live backend withholds this card whole (operator answer 5;
+  // shared/research_diagnostics.py::build_sleeve_ic): MOCK_DIAGNOSTIC_SLEEVE_IC_WITHHELD below.
   // computed: independent outcomes per horizon, not the raw pair count.
   forecast_honest_n: fe2Card("forecast_honest_n", {
     sample: { n: 1260, n_effective: 21, note: "h=5d, matched pairs: 1260 raw (symbol, day) pairs over 105 origin dates ~ 21 independent 5-day windows (dates / h)." },
@@ -11237,6 +11239,14 @@ export const MOCK_DIAGNOSTICS: Record<string, DiagnosticCard> = {
   }),
 };
 
+/** `GET /diagnostics/sleeve_ic` while M1 collects: unavailable with the blinding reason (never cached). */
+export const MOCK_DIAGNOSTIC_SLEEVE_IC_WITHHELD: DiagnosticCard = fe2Card("sleeve_ic", {
+  available: false,
+  reason:
+    "Withheld until M1's read is frozen (docs/experiments/m1_module_sleeves.md; operator, 2026-11-27): this card compares each module sleeve's recent trades with the control, and its window holds only trips that are M1's sample. The live IC side is on the dynamic-weights panel.",
+  detail: { m1_blinding: { blinded: true, basis: "seen_before_m1", as_of_cutoff: "2026-11-27", m1_read_state: "not_frozen" } },
+});
+
 const fe2MockApi = {
   getExperiments: async (): Promise<ExperimentsSnapshot> => {
     await delay(300);
@@ -11263,6 +11273,9 @@ const fe2MockApi = {
   },
   getDiagnostic: async (id: string): Promise<DiagnosticCard> => {
     await delay(300);
+    // The mock's default M1 state is collecting (MOCK_EXPERIMENTS.m1), so sleeve_ic is withheld
+    // as the live backend withholds it; MOCK_DIAGNOSTICS.sleeve_ic is the post-freeze shape.
+    if (id === "sleeve_ic") return MOCK_DIAGNOSTIC_SLEEVE_IC_WITHHELD;
     const card = MOCK_DIAGNOSTICS[id];
     if (!card) throw new ApiError("unknown diagnostic", 404);
     return card;

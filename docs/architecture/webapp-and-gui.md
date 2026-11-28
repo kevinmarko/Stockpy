@@ -232,7 +232,9 @@ A `NetworkFirst` runtime caching rule is configured for API `GET` requests (excl
   2026-11-27" chip), `m1_trips` and, once frozen, `m1_verdict` (status `decided`). The sleeve drawer shows a notice and only
   seen trades and curves (`m1_blinding`), the Paper Outcomes panel a one-line note (`m1_blinding`), and the `sleeve_ic`
   diagnostic is unavailable with the reason. Mock fixtures: `MOCK_M1_COLLECTING` (in `MOCK_EXPERIMENTS`), `MOCK_M1_FROZEN`
-  (`MOCK_EXPERIMENTS_M1_FROZEN`), `MOCK_M1_FROZEN_UNREADABLE`, `MOCK_M1_UNAVAILABLE` (in `MOCK_EXPERIMENTS_EMPTY`). Tests:
+  (`MOCK_EXPERIMENTS_M1_FROZEN`), `MOCK_M1_FROZEN_UNREADABLE`, `MOCK_M1_UNAVAILABLE` (in `MOCK_EXPERIMENTS_EMPTY`);
+  the mock `getDiagnostic("sleeve_ic")` returns `MOCK_DIAGNOSTIC_SLEEVE_IC_WITHHELD` (the pre-freeze shape) and
+  `MOCK_DIAGNOSTICS.sleeve_ic` stays the post-freeze card. The queue renders as a list of cards (no sideways scroll at 390 px). Tests:
   `Experiments.test.tsx` ("M1 block and the module-sleeve blinding"), `StrategyReportCard.test.tsx`, `tests/test_m1_blinding.py`,
   `tests/test_pilots_experiments.py`.
 - **Research, Diagnostics bench** (`/research/diagnostics`, `screens/DiagnosticsBench.tsx`). The index drives three groups;

@@ -14,6 +14,7 @@ import { buildEdgeChecks } from "../components/SleeveDetailDrawer";
 import { api } from "../api/client";
 import {
   MOCK_DIAGNOSTICS,
+  MOCK_DIAGNOSTIC_SLEEVE_IC_WITHHELD,
   MOCK_EXPERIMENTS,
   MOCK_EXPERIMENTS_EMPTY,
   MOCK_EXPERIMENTS_LEDGER_STATES,
@@ -636,5 +637,13 @@ describe("M1 block and the module-sleeve blinding", () => {
     renderScreen();
     fireEvent.click(await screen.findByTestId("open-module/momentum"));
     expect(await screen.findByTestId("sleeve-m1-blinding-notice")).toHaveTextContent("4 later close(s)");
+  });
+
+  it("the edge check says why the sleeve-vs-IC card is withheld while M1 collects", () => {
+    const checks = buildEdgeChecks(MOCK_EXPERIMENTS.rows.find((r) => r.sleeve_id === "module/momentum")!,
+      MOCK_EXPERIMENT_DETAILS["module/momentum"], { card: MOCK_DIAGNOSTIC_SLEEVE_IC_WITHHELD, error: null, loading: false });
+    const ic = checks.find((c) => c.key === "ic")!;
+    expect(ic.glyph).toBe("—");
+    expect(ic.text).toMatch(/^Withheld until M1's read is frozen/);
   });
 });
