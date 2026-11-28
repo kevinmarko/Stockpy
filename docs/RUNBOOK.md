@@ -1778,6 +1778,62 @@ per arm by status, weeks elapsed (of 40), the read point and the pending-B count
   Deferring extended BUYs needs a code PR adding a paper-only setting; never edit `.env` or the runtime
   flags for it.
 
+### 3.29 S6's sizing rows, its read and the flat-sizing key (`rule_shadow_sizing`, D2 S6)
+
+S6 (`docs/experiments/s6_sizing.md`) gives every main_pipeline paper entry two legs in `rule_shadow_legs`
+(arm A and B, both at the real fill and qty, so the same return) and one row in **`rule_shadow_sizing`**
+(`quant_platform.db`, written with the legs in one transaction) holding each arm's weight: `w_a` (the
+live weight the entry-decision log recorded), `w_b` (the probe as live applies it; equal to `w_a` on a
+probe entry, 0 with `w_b_reason` when live would have withheld the probe), the `sizing_source`, the
+probe setting, the floor flag and the sizing path. Legs open only in the cycle that entered the position
+(a later cycle skips it as `late_open`).
+
+**Where to look.**
+
+```bash
+python scripts/rule_study_report.py --study s6_sizing      # progress, or the read
+python scripts/rule_study_report.py --study s6_sizing --json
+sqlite3 ~/.stockpy_local/quant_platform.db \
+  "SELECT sizing_source, COUNT(*), SUM(ABS(w_b - w_a) > 1e-9) FROM rule_shadow_sizing WHERE study_id='s6_sizing' GROUP BY sizing_source"
+```
+
+**Pauses** (no new legs; open legs still exit): the decision log off (`entry_decision_log_off`), the
+probe weight 0 (`probe_weight_off`), the live probe weight different from its value at activation
+(`control_setting_changed:PAPER_PIPELINE_PROBE_WEIGHT=...`), or the ATR multiple unusable. A changed ATR
+multiple or floor flag never pauses it.
+
+**Reading the report.** Before the read point it prints only the entries counted (of 100), legs per arm,
+the divergent count (entries whose two weights differ, of the 25 needed), weeks elapsed (of 26) and the
+read point. At the read point:
+
+- `UNDERPOWERED` straight away when the complete 100-entry cohort has fewer than 25 divergent entries (or
+  the hard stop comes short): decided from the weights alone, frozen even with the agreement unavailable
+  (operator answer 3).
+- `READ PENDING ... marks pending` / `verdict unavailable`: as for S4 (§3.28): a mark close not stored
+  yet, or the A-shadow agreement unavailable on a powered cohort. Nothing measured is printed, nothing is
+  frozen.
+- Frozen: the weight sums and their ratio (`NOT_COMPARABLE` when Σw_B > 1.25 × Σw_A), the usable pairs,
+  mean d in dollars per $100k, the 95% lower bound and its mirror, the 5th-percentile dollar outcomes, the
+  drops, the B return mismatches, the exploratory lines and the verdict: ADOPT, KEEP (`[kelly_better]`),
+  UNDERPOWERED, NOT_COMPARABLE or SHADOW_INVALID.
+
+**Adoption: `PAPER_PIPELINE_FLAT_PROBE_SIZING`.** An S6 ADOPT is applied by the rule-study promotion
+(§3.21) as `PAPER_PIPELINE_FLAT_PROBE_SIZING=True` in the runtime-flags store: every main_pipeline paper
+BUY that live would size is then sized at the probe (`sizing_source = flat_probe` on its decision row
+and entry snapshot), or skipped as `flat_probe_unavailable` when the probe cannot run that cycle. Paper
+only: the advisory path and the Robinhood queue never read it. The promotion refuses with
+`baseline_changed` if the probe weight or the floor flag moved since activation, and defers while S3 is
+unsettled. To undo it:
+
+```bash
+python scripts/rule_study_promotion.py --status            # find the applied row's id
+python scripts/rule_study_promotion.py --rollback <id>     # restores the previous override (or removes it)
+```
+
+`--rollback` refuses when the live value no longer equals the value written (someone changed it since):
+then set it by hand in the settings editor (a `DANGEROUS_KEYS` member: it asks for a typed confirmation),
+and update the runtime-flags store override with it.
+
 ## 4. Contacts
 
 | Role | Contact | Notes |

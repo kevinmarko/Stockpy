@@ -249,3 +249,51 @@ from activation.
     `entry_decisions.sizing_path` column exist; each entry gets its two legs only in the cycle that
     entered it (a later cycle is `late_open`). The study stays `collection_not_built` until D2 S6 PR 2
     adds the read and switches the kind on.
+- 2026-11-28, later: **read, adoption key, switch-on (study automation D2 S6 PR 2)**, before
+  activation (no S6 data read, and none exists). Nothing above is edited by this note.
+  - **Built and activatable.** The `sizing` kind is in `SUPPORTED_KINDS` and this study's definition is
+    `STUDY_QUEUE[1].definition` (the plan's table: 100 entries, 25 divergent, 26 weeks, agreement 0.90 on
+    10 comparable closes, alpha 0.05, 10,000 draws, seed 20261127, reference equity 100,000, weight
+    ratio 1.25). It activates automatically behind S4 (strict order) when a slot frees; its activation
+    record holds the probe weight and the floor flag in force (`controls_in_force`).
+  - **The read** (`execution/rule_study_read.py::_build_sizing_report`, printed by
+    `scripts/rule_study_report.py`): the cohort is the first 100 `rule_shadow_sizing` rows by entry time;
+    a dropped pair still counts toward the 100 and is counted by reason (`weight_unreadable`,
+    `missing_leg`, `row_lost`, `mark_gap`, `unpriced`). Before the read point only the entries, legs
+    per arm, the divergent count (|w_B − w_A| > 1e-9, weights only), weeks elapsed and the read point
+    are shown. The read point is the 100th entry or the hard stop. A complete cohort with fewer than 25
+    divergent entries, or the hard stop short of 100 / 25, is UNDERPOWERED from the weights alone
+    (answer 3; it freezes even with the agreement unavailable and reads no return). Otherwise every
+    cohort leg must be closed or marked at a stored close later than its entry (the S3/S4 rule), else
+    the read pends. d_i = 100,000 × (w_B − w_A) × r_i, clustered by the ET ISO week of the entry, read
+    with the seeded sign-flip lower bound. Verdicts in order: SHADOW_INVALID, UNDERPOWERED, pending
+    (agreement unavailable), NOT_COMPARABLE (Σw_B > 1.25 × Σw_A over the cohort's recorded weights),
+    ADOPT (lower bound > 0 and B's 5th-percentile dollar outcome no worse than A's), KEEP
+    (`kelly_better` when the mirrored bound on −d is > 0). Exploratory, at the read only: mean weight
+    per arm, the divergent share, d per unit of total weight, entries per probe setting, pairs opened
+    under different multiples, `sizing_source` and sizing-path counts, B's withholding reasons, entry
+    snapshot weight mismatches and the coverage line. The read is frozen once in
+    `OUTPUT_DIR/rule_studies/s6_sizing_read.json`, and is stale if `kind`, `reference_equity` or
+    `max_weight_ratio` changes.
+  - **The adoption key** (answer 4): `PAPER_PIPELINE_FLAT_PROBE_SIZING` (bool, default False, the
+    control). When True, every main_pipeline paper BUY the live path would size (a positive Kelly
+    Target, or one the probe applies to) is sized at the probe as live applies it
+    (`execution/paper_probe.py::probe_weight_for_row` at `PAPER_PIPELINE_PROBE_WEIGHT`: scaled by
+    min(regime multiplier, 1), withheld on Dual Momentum, the meta-label or unmeasured vol), under the
+    probe's `MAX_PORTFOLIO_GROSS` budget; a BUY whose probe cannot run that cycle (probe weight 0, an
+    unknown closed-trade count, no equity) is skipped as `flat_probe_unavailable`, never sized at Kelly.
+    The decision row and the entry snapshot log `sizing_source = flat_probe`. The advisory path and the
+    Robinhood queue never read it. This study's ADOPT writes it through `rule_study_promotion` (the
+    seventh allowlisted key) with an audit row, an alert and `--rollback`, only while the live probe
+    weight and floor flag still equal the values at activation (`baseline_changed` otherwise) and never
+    while S3 is unsettled (the key is one of S3's control keys).
+  - **Open point for the operator: the key is a `DANGEROUS_KEYS` member.** The Adoption paragraph
+    above says an adoption "never changes ... a `DANGEROUS_KEYS` key". Every existing promotion key
+    (the caps, the run-up cap, the ATR multiple, the paper regime floor and veto) is a `DANGEROUS_KEYS`
+    member, as is `PAPER_PIPELINE_PROBE_WEIGHT`, under `settings_keysets.py`'s rule that a paper key
+    changing which trades reach the Kelly ledger needs a typed confirmation in a settings editor
+    (pinned for the probe weight by `tests/test_settings_keysets.py`). This key is classified the same
+    way. Read here as: the adoption never changes a real-money, Robinhood, queue-mode, advisory or
+    credential key (the promotion's own allowlist test). If the registration's wording is to be read
+    literally instead, removing the key from `SAFETY_CRITICAL_KEY_REASONS` is a one-line change before
+    S6's read; it changes only the editor's confirmation prompt, not what the promotion may write.

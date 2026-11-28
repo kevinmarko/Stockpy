@@ -43,6 +43,9 @@ ATR = "PAPER_PIPELINE_ATR_STOP_MULTIPLE"
 FLOOR = PAPER_REGIME_FLOOR_KEY
 SKIP = "PAPER_PIPELINE_SKIP_REGIME_GATES"
 VETO = PAPER_REGIME_VETO_KEY
+FLAT = "PAPER_PIPELINE_FLAT_PROBE_SIZING"
+PROBE = "PAPER_PIPELINE_PROBE_WEIGHT"
+PFLOOR = "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY"
 HMM_FLOOR = "HMM_BEAR_MIN_SIZE_MULTIPLIER"
 
 #: The real seam, read before any fixture patches it.
@@ -199,7 +202,7 @@ def rows() -> list:
 
 class TestAllowlist:
     def test_exact_keys(self):
-        assert rsp.ALLOWED_KEYS == frozenset({DAILY, SECTOR, RUNUP, ATR, FLOOR, VETO})
+        assert rsp.ALLOWED_KEYS == frozenset({DAILY, SECTOR, RUNUP, ATR, FLOOR, VETO, FLAT})
         assert SKIP not in rsp.ALLOWED_KEYS  # re-enabling the gates is not what arm F measured
 
     def test_none_is_secret_bootstrap_or_real_money(self):
@@ -611,6 +614,7 @@ class TestCrossStudy:
         assert rsp.control_keys(get_study(S2)) == {ATR}
         assert rsp.control_keys(get_study(S3)) == {
             ATR, DAILY, SECTOR, RUNUP, FLOOR, VETO, SKIP, "HMM_REGIME_GATE_MODE",
+            FLAT,  # S6's adoption key defers while S3 is unsettled (D2 S6 PR 2)
             "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS",  # arm H (amendment 8): live must keep it off
             "HMM_RISK_OFF_BLOCK_THRESHOLD", "MACRO_REGIME_GATE_ENABLED", "MAX_POSITION_WEIGHT"}
 
@@ -1836,7 +1840,7 @@ class TestDeferralReportOnly:
         st = _activate_s4()
         ch, why = rsp.derive_change(st, "B")
         assert ch is None and why.startswith(rsp.MANUAL_ADOPTION_REASON) and "operator" in why
-        assert rsp.ALLOWED_KEYS == frozenset({DAILY, SECTOR, RUNUP, ATR, FLOOR, VETO})
+        assert rsp.ALLOWED_KEYS == frozenset({DAILY, SECTOR, RUNUP, ATR, FLOOR, VETO, FLAT})
 
     def test_s4_adopt_is_manual_and_writes_nothing(self, alerts):
         _activate_s4()
@@ -1859,6 +1863,112 @@ class TestDeferralReportOnly:
 
     def test_an_active_collecting_s4_does_not_defer_s2s_adopt(self):
         _activate_s4()  # collecting: its read is not frozen
+        freeze_s2("B")
+        res = run(S2)
+        assert res.status == "applied", res.reason
+        assert store_flags() == {ATR: 2.0}
+
+
+# ---------------------------------------------------------------------------
+# S6: the sizing kind writes PAPER_PIPELINE_FLAT_PROBE_SIZING (D2 S6 PR 2)
+# ---------------------------------------------------------------------------
+
+S6 = "s6_sizing"
+
+
+def _activate_s6(start: str = "2026-12-01", probe=0.01, floor=True):
+    """A valid activation record for the registered S6 definition, with the
+    controls the queue records (``control_keys`` + ``record_settings``)."""
+    from execution import rule_studies as rs
+
+    q = rs.get_queued(S6)
+    p = rs.activation_path(S6)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"study_id": S6, "start_date": start,
+                             "definition_identity": rs.definition_identity(q.definition),
+                             "controls_in_force": {PROBE: probe, PFLOOR: floor,
+                                                   "ENTRY_DECISION_LOG_ENABLED": True, ATR: 2.5,
+                                                   "KELLY_SAMPLE_START_DATE": None}}))
+    st = get_study(S6)
+    assert st is not None and st.kind == "sizing" and st.activation_controls[PROBE] == probe
+    return st
+
+
+@pytest.fixture
+def s6_live(monkeypatch):
+    set_env(monkeypatch, PROBE, 0.01)
+    set_env(monkeypatch, PFLOOR, True)
+    set_env(monkeypatch, FLAT, False)
+
+
+class TestSizingAdoption:
+    def test_the_key_is_allowlisted_paper_only_and_boolean(self):
+        from settings import Settings
+        from settings_keysets import DANGEROUS_KEYS, SAFETY_CRITICAL_KEY_REASONS
+        from shared import env_io
+
+        assert FLAT in rsp.ALLOWED_KEYS and FLAT in rsp._BOOL_KEYS
+        assert Settings.model_fields[FLAT].default is False
+        assert FLAT in env_io.ALLOWED_KEYS and FLAT not in env_io.SECRET_KEYS
+        # Classified like the other promotion keys: typed confirmation in an editor.
+        assert {FLAT, ATR, DAILY, VETO} <= DANGEROUS_KEYS and FLAT in SAFETY_CRITICAL_KEY_REASONS
+
+    def test_derive_change_is_the_flat_sizing_switch(self):
+        st = _activate_s6()
+        assert rsp.derive_change(st, "B") == (rsp.Change(FLAT, True, False), None)
+        assert rsp.derive_change(st, "A")[0] is None  # the control is never a change
+
+    def test_control_keys_never_block_s2(self):
+        st = _activate_s6()
+        assert rsp.control_keys(st) == {PROBE}
+        assert ATR not in rsp.control_keys(st) and FLAT in rsp.control_keys(get_study(S3))
+
+    def test_s6_adoption_defers_while_s3_is_unsettled(self, s6_live, alerts):
+        _activate_s6()
+        freeze(S6, "B")
+        res = run(S6)
+        assert res.status == "deferred" and S3 in res.reason and not res.wrote
+        assert store_flags() == {}
+
+    def test_s6_adopts_once_s3_has_settled_and_rolls_back(self, s6_live, alerts):
+        _activate_s6()
+        freeze(S3, None, {"B": "KEEP"})
+        freeze(S6, "B")
+        res = run(S6)
+        assert res.status == "applied", res.reason
+        assert (res.key, res.value_before, res.value_after) == (FLAT, False, True) and res.wrote
+        assert store_flags() == {FLAT: True}
+        assert any("adopted" in t and FLAT in m for t, m, _p in alerts)
+        assert run(S6).status == rsp.S_SKIPPED  # once per study
+        back = rsp.rollback(res.promotion_id)
+        assert back.status == "rolled_back" and store_flags() == {}
+
+    @pytest.mark.parametrize("key,value,why", [(PROBE, 0.02, PROBE), (PFLOOR, False, PFLOOR)])
+    def test_baseline_changed_when_the_probe_or_floor_moved(self, monkeypatch, s6_live, alerts, key, value, why):
+        _activate_s6()
+        freeze(S3, None, {"B": "KEEP"})
+        freeze(S6, "B")
+        set_env(monkeypatch, key, value)
+        res = run(S6)
+        assert res.status == "refused" and res.reason.startswith("baseline_changed:") and why in res.reason
+        assert store_flags() == {}
+
+    def test_baseline_refuses_when_the_activation_did_not_record_the_floor(self, s6_live):
+        import dataclasses as dc
+
+        st = dc.replace(_activate_s6(), activation_controls={PROBE: 0.01})
+        assert "at activation unavailable" in rsp._baseline_reason(st, rsp.Change(FLAT, True, False), settings)
+
+    def test_live_changed_when_flat_sizing_is_already_on(self, monkeypatch, s6_live, alerts):
+        _activate_s6()
+        freeze(S3, None, {"B": "KEEP"})
+        freeze(S6, "B")
+        set_env(monkeypatch, FLAT, True)
+        res = run(S6)
+        assert res.status == "refused" and res.reason.startswith("live_changed:")
+
+    def test_an_active_collecting_s6_does_not_defer_s2s_adopt(self, s6_live):
+        _activate_s6()  # collecting: its read is not frozen
         freeze_s2("B")
         res = run(S2)
         assert res.status == "applied", res.reason

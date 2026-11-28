@@ -3033,7 +3033,10 @@ def test_main_on_a_queued_study_that_is_not_active_prints_its_state(capsys):
     out = capsys.readouterr().out
     # S4 is built (D2 PR 2) but not active: queued, nothing to report.
     assert "queued (position 1): queued" in out and "collection_not_built" not in out
+    # S6 is built too (D2 S6 PR 2); S5 is not.
     assert rpt.main(["--study", "s6_sizing"]) == 0
+    assert "queued (position 2): queued" in capsys.readouterr().out
+    assert rpt.main(["--study", "s5_exit_rules"]) == 0
     assert "collection_not_built" in capsys.readouterr().out
     assert rpt.main(["--study", "s6_sizing", "--json"]) == 0
     [msg] = json.loads(capsys.readouterr().out)
@@ -3119,4 +3122,91 @@ def test_main_s4_unreadable_deferrals_are_data_unavailable(monkeypatch, tmp_path
     assert rpt.main(["--study", sid]) == 2
     out = capsys.readouterr().out
     assert "DATA UNAVAILABLE" in out and "deferrals table locked" in out
+    assert not (tmp_path / "rule_studies" / f"{sid}_read.json").exists()
+
+
+# =============================================================================
+# Sizing studies (kind="sizing", S6; study automation D2 S6 PR 2)
+# =============================================================================
+
+def _s6_cli(monkeypatch, tmp_path, n=100, *, sizing_boom=False, decisions_boom=False, **study_kw):
+    """S6 activated (a record in a temp OUTPUT_DIR), the synthetic legs and
+    sizing rows of ``tests/test_rule_study_read_s6.py`` behind the store,
+    mirrored real closes, an empty decision log and no stored closes."""
+    from data import rule_shadow_store as rss
+    from execution import rule_studies as rs
+    from settings import settings
+    from tests import test_rule_study_read_s6 as s6t
+
+    monkeypatch.setattr(settings, "OUTPUT_DIR", str(tmp_path))
+    q = rs.get_queued("s6_sizing")
+    path = rs.activation_path(q.study_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"study_id": q.study_id, "start_date": s6t.START.isoformat(),
+                                "definition_identity": rs.definition_identity(q.definition),
+                                "controls_in_force": {"PAPER_PIPELINE_PROBE_WEIGHT": 0.01,
+                                                      "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY": True}}))
+    sizing, legs = s6t._study(n, **study_kw)
+
+    def read_frame(self, *a, **k):
+        ids = k.get("study_ids")
+        return legs if ids is None or q.study_id in ids else legs.iloc[0:0]
+
+    def read_sizing(self, study_id=None, *, strict=False):
+        assert strict is True
+        if sizing_boom:
+            raise RuntimeError("sizing table locked")
+        return sizing
+
+    monkeypatch.setattr(rss.RuleShadowStore, "read_frame", read_frame)
+    monkeypatch.setattr(rss.RuleShadowStore, "read_sizing", read_sizing)
+    monkeypatch.setattr(rpt, "_load_closed_trades", lambda ids: s6t._real(legs))
+    monkeypatch.setattr(rpt, "_load_entry_decisions", lambda since: (None, "decisions locked") if decisions_boom
+                        else (pd.DataFrame(columns=["strategy_id", "outcome", "session", "trading_date"]), None))
+    seen = {}
+    monkeypatch.setattr(rpt, "_load_leg_closes", lambda syms, since, today: seen.setdefault("closes", {}))
+    monkeypatch.setattr(rpt, "_today_et", lambda: s6t.TODAY)
+    return q.study_id, seen
+
+
+def test_main_s6_progress_prints_only_the_registered_fields(monkeypatch, tmp_path, capsys):
+    sid, seen = _s6_cli(monkeypatch, tmp_path, n=40)
+    assert rpt.main(["--study", sid]) == 0
+    out = capsys.readouterr().out
+    assert "Entries counted: 40 / 100 planned; divergent (weights differ) in the cohort: B 20 (need 25)." in out
+    assert "progress only" in out and "mean d" not in out and "agreement" not in out.lower()
+    assert "sum w" not in out
+    assert "closes" not in seen  # stored closes are read only at the read point
+    assert not (tmp_path / "rule_studies" / f"{sid}_read.json").exists()
+
+
+def test_main_s6_freezes_the_read_once_and_reports_adopt(monkeypatch, tmp_path, capsys):
+    sid, seen = _s6_cli(monkeypatch, tmp_path)
+    assert rpt.main(["--study", sid, "--json"]) == 0
+    [rep] = json.loads(capsys.readouterr().out)
+    assert "closes" in seen
+    assert rep["kind"] == "sizing" and rep["results"]["B"]["verdict"] == "ADOPT"
+    assert rep["recommended_arm"] == "B" and rep["frozen_read_path"].endswith(f"{sid}_read.json")
+    frozen = (tmp_path / "rule_studies" / f"{sid}_read.json").read_text()
+    assert rpt.main(["--study", sid]) == 0
+    text = capsys.readouterr().out
+    assert "Frozen read of" in text and "verdict: ADOPT" in text and "PAPER_PIPELINE_FLAT_PROBE_SIZING" in text
+    assert (tmp_path / "rule_studies" / f"{sid}_read.json").read_text() == frozen
+
+
+def test_main_s6_underpowered_freezes_from_the_weights(monkeypatch, tmp_path, capsys):
+    sid, _seen = _s6_cli(monkeypatch, tmp_path, divergent=lambda i: i % 5 == 0)
+    assert rpt.main(["--study", sid]) == 0
+    out = capsys.readouterr().out
+    assert "verdict: UNDERPOWERED" in out and "usable pairs" not in out
+    assert (tmp_path / "rule_studies" / f"{sid}_read.json").exists()
+
+
+@pytest.mark.parametrize("kw,needle", [({"sizing_boom": True}, "sizing table locked"),
+                                       ({"decisions_boom": True}, "decisions locked")])
+def test_main_s6_unreadable_inputs_are_data_unavailable(monkeypatch, tmp_path, capsys, kw, needle):
+    sid, _seen = _s6_cli(monkeypatch, tmp_path, **kw)
+    assert rpt.main(["--study", sid]) == 2
+    out = capsys.readouterr().out
+    assert "DATA UNAVAILABLE" in out and needle in out
     assert not (tmp_path / "rule_studies" / f"{sid}_read.json").exists()

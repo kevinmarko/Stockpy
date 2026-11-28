@@ -71,6 +71,21 @@ RULE_STUDY_MOVED = (
     "_session_close_utc",
     "_split",
     "deferral_entries",
+    # D2 S6 PR 2 (2026-11-28): the S6 sizing read
+    "_mark_leg",
+    "VERDICT_NOT_COMPARABLE",
+    "SIZING_DIVERGENT_TOL",
+    "SIZING_PROGRESS_KEYS",
+    "SIZING_IDENTITY_KEYS",
+    "_SIZING_RETURN_TOL",
+    "_SIZING_DROP_KEYS",
+    "_is_sizing",
+    "sizing_entries",
+    "_sizing_weight_totals",
+    "_sizing_exploratory",
+    "_build_sizing_report",
+    "_load_sizing",
+    "_sizing_pending_reason",
 )
 ENTRY_DECISION_MOVED = (
     "_ET", "COUNT_HORIZON", "LABEL", "NON_VERDICTS", "RULE_COLUMNS", "STUDIES", "_group_counts",

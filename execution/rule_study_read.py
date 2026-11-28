@@ -4,14 +4,17 @@ The pure report code behind ``scripts/rule_study_report.py``, kept here so the
 Pilots API (``pilots/rule_studies.py``) can import it: this module never calls
 ``scripts._bootstrap.bootstrap()`` (no venv re-exec, no ``.env`` load). The
 script stays the CLI (``bootstrap()``, ``main()``, ``format_report``) and
-re-exports every name defined here. The full method for the three kinds (S2
+re-exports every name defined here. The full method for the four kinds (S2
 exit studies: read point, cohort, paired d, sign-flip bound, tail, verdicts,
 shadow agreement; S3 entry studies: observed sessions, market-adjusted daily
 D, exact sign-flip p with Holm, divergent weeks, drawdown and row_lost rules,
 entry agreement; S4 deferral studies: the deferral rows, marks by the S3
 rule, paired d = B - A, the seeded sign-flip p and its mirror, report-only
-ADOPT) is documented in that script's module docstring, the "Deferral
-studies" comment below and ``docs/experiments/``.
+ADOPT; S6 sizing studies: the sizing rows, d = 100k x (w_B - w_A) x r,
+the seeded sign-flip lower bound, the weight guard, the weights-only
+UNDERPOWERED) is documented in that script's module docstring, the
+"Deferral studies" and "Sizing studies" comments below and
+``docs/experiments/``.
 
 Read-only except :func:`freeze_or_load_read`, which writes the study's one
 frozen read, and :func:`freeze_or_load_sleeve_read`, which writes the entry
@@ -41,7 +44,7 @@ import pandas as pd
 
 from execution.rule_arm_voids import VOIDED_CLOSE_REASONS, is_rebase_voided, is_voided_entry
 from execution.rule_shadow import STOP_ATR_CLOSE_REASON, leg_returns
-from execution.rule_studies import KIND_DEFERRAL, KIND_ENTRY, RuleStudy
+from execution.rule_studies import KIND_DEFERRAL, KIND_ENTRY, KIND_SIZING, RuleStudy
 
 logger = logging.getLogger(__name__)
 
@@ -2570,9 +2573,10 @@ def _leg_entry_instant(leg: Mapping[str, Any]) -> Optional[pd.Timestamp]:
     return max(ts) if ts else None
 
 
-def _deferral_mark(leg: Mapping[str, Any], sym: StoredCloses, last_day: date, close_at: datetime,
-                   today: date) -> Tuple[str, Optional[float], bool]:
-    """``(state, net, marked)`` of one leg at the read: ``ok`` with its net
+def _mark_leg(leg: Mapping[str, Any], sym: StoredCloses, last_day: date, close_at: datetime,
+              today: date) -> Tuple[str, Optional[float], bool]:
+    """``(state, net, marked)`` of one leg at the read (S4 and S6; the S3 mark
+    rule): ``ok`` with its net
     return, ``pending`` (the mark close is not later than the entry, or may
     still be stored), ``gap`` (the close is missing for good) or ``unpriced``.
     A leg closed before the read day keeps its stored ``net_ret``; an open leg,
@@ -2601,6 +2605,10 @@ def _deferral_mark(leg: Mapping[str, Any], sym: StoredCloses, last_day: date, cl
                               market_cap=leg.get("market_cap"))
     net_f = _finite(net)
     return ("ok", net_f, True) if net_f is not None else ("unpriced", None, True)
+
+
+#: The S4 name of :func:`_mark_leg` (kept: the report re-exports it).
+_deferral_mark = _mark_leg
 
 
 def _mean(values: List[float]) -> Optional[float]:
@@ -2817,7 +2825,7 @@ def _build_deferral_report(
             dropped["row_lost"] += 1
             continue
         sym = _closes(e["symbol"])
-        marks = [_deferral_mark(leg, sym, last_day, close_at, today) for leg in (a, b) if leg is not None]
+        marks = [_mark_leg(leg, sym, last_day, close_at, today) for leg in (a, b) if leg is not None]
         states = {m[0] for m in marks}
         if "pending" in states:
             pending_legs += sum(1 for m in marks if m[0] == "pending")
@@ -2938,6 +2946,446 @@ def _load_deferrals(store: Any, study: RuleStudy) -> Tuple[Optional[pd.DataFrame
         return None, f"deferral rows unreadable: {type(exc).__name__}: {exc}"
 
 
+# ---------------------------------------------------------------------------
+# Sizing studies (kind="sizing", S6)
+# ---------------------------------------------------------------------------
+#
+# docs/experiments/s6_sizing.md (the 2026-11-28 D2 notes) and
+# .claude/study_automation_d2_s6_implementation_plan.md section 3. One entry =
+# one ``rule_shadow_sizing`` row (written with both legs in one transaction):
+# both legs open at the real fill with the real qty, so they have the same
+# return r_i (arm A's leg ``net_ret``, or its mark by the S3 rule; a B return
+# that differs is counted, A's is kept). w_A is the live weight the cycle
+# logged, w_B the probe as live applies it (w_B = w_A on a probe entry).
+#
+#   d_i = reference_equity x (w_B - w_A) x r_i   (dollars per $100k)
+#
+# The cohort is the first ``planned_entries`` (100) sizing rows by entry time;
+# a dropped pair (row_lost, a mark gap, an unreadable weight, a missing leg)
+# still counts toward the 100 and is itself counted. Divergent: |w_B - w_A| >
+# 1e-9 (weights only, never returns). Progress before the read point shows
+# exactly the registered fields: entries, legs per arm, the divergent count,
+# weeks elapsed and the read point (no d, mean, p, verdict or agreement rate).
+#
+# Read point: the 100th entry is recorded, or the hard stop (26 weeks). With
+# the complete cohort holding fewer than ``min_divergent`` (25) divergent
+# entries, or at the hard stop with fewer than 100 entries or 25 divergent,
+# the read is UNDERPOWERED from the weights alone (operator answer 3: it
+# freezes even with the agreement unavailable and needs no mark). Otherwise
+# every cohort leg must be closed or have a stored mark close later than its
+# entry, else the read pends. Verdicts in order: SHADOW_INVALID (agreement
+# measurable and < 0.90) -> UNDERPOWERED -> pending (agreement unavailable) ->
+# NOT_COMPARABLE (sum w_B > max_weight_ratio x sum w_A over all cohort rows'
+# recorded weights) -> ADOPT (the seeded week-clustered sign-flip lower bound
+# of mean d > 0 and B's 5th-percentile dollar outcome no worse than A's) ->
+# KEEP (``kelly_better`` when the mirrored bound on -d is > 0).
+
+VERDICT_NOT_COMPARABLE = "NOT_COMPARABLE"
+#: Two weights differ when they are more than this apart (plan section 3).
+SIZING_DIVERGENT_TOL = 1e-9
+#: The report keys a sizing study's progress block holds before the read
+#: point, besides the registry facts (plan section 3).
+SIZING_PROGRESS_KEYS = ("entries", "legs_per_arm", "divergent_pairs_in_cohort", "weeks_elapsed", "read_point")
+#: The registry facts a frozen sizing read is only valid for (beyond
+#: start_date, arms and rebased_at): the sizing-only identity keys.
+SIZING_IDENTITY_KEYS = ("kind", "reference_equity", "max_weight_ratio")
+#: A B leg whose return differs from A's by more than this is counted.
+_SIZING_RETURN_TOL = 1e-12
+_SIZING_DROP_KEYS = ("weight_unreadable", "missing_leg", "row_lost", "mark_gap", "unpriced")
+
+
+def _is_sizing(study: Any) -> bool:
+    return getattr(study, "kind", None) == KIND_SIZING
+
+
+def sizing_entries(sizing: Optional[pd.DataFrame], study: RuleStudy) -> List[Dict[str, Any]]:
+    """One record per ``rule_shadow_sizing`` row of the study, in entry order
+    (``source_entry_ts``, then symbol), with ``w_a`` / ``w_b`` as finite
+    floats (None when unreadable: such an entry stays in the cohort and its
+    pair is dropped as ``weight_unreadable``) and ``divergent``. A row whose
+    entry time cannot be parsed is left out."""
+    if sizing is None or len(sizing) == 0:
+        return []
+    df = sizing
+    if "study_id" in df.columns:
+        df = df[df["study_id"].astype(str) == str(study.study_id)]
+    out: Dict[Tuple[str, pd.Timestamp], Dict[str, Any]] = {}
+    for r in df.to_dict("records"):
+        ts = _ts(r.get("source_entry_ts"))
+        if ts is None:
+            continue
+        key = (str(r.get("symbol") or "").upper(), ts)
+        w_a, w_b = _finite(r.get("w_a")), _finite(r.get("w_b"))
+        if w_a is not None and w_a <= 0:
+            w_a = None  # the collection never writes one: unreadable, never a weight
+        if w_b is not None and w_b < 0:
+            w_b = None
+        div = None if (w_a is None or w_b is None) else abs(w_b - w_a) > SIZING_DIVERGENT_TOL
+        out.setdefault(key, dict(r, symbol=key[0], source_entry_ts=ts, w_a=w_a, w_b=w_b, divergent=div))
+    return sorted(out.values(), key=lambda r: (r["source_entry_ts"], r["symbol"]))
+
+
+def _sizing_weight_totals(rows: List[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Sums of the recorded weights (outcome-free), the guard's input."""
+    readable = [r for r in rows if r["w_a"] is not None and r["w_b"] is not None]
+    return {
+        "entries": len(rows),
+        "readable": len(readable),
+        "unreadable": len(rows) - len(readable),
+        "sum_w_a": float(sum(r["w_a"] for r in readable)),
+        "sum_w_b": float(sum(r["w_b"] for r in readable)),
+    }
+
+
+def _sizing_exploratory(pairs: List[Dict[str, Any]], cohort: List[Mapping[str, Any]], study: RuleStudy,
+                        entries: List[Mapping[str, Any]], decisions: Optional[pd.DataFrame],
+                        today: date) -> Dict[str, Any]:
+    """Exploratory, at the read only; never changes the verdict: mean weight
+    per arm, the divergent share, d per unit of total weight, legs per probe
+    value, pairs whose legs opened under different multiples (or off the
+    registered one), ``sizing_source`` counts, the sizing-path split, B's
+    withholding reasons, entry-snapshot weight mismatches and the coverage
+    line (main_pipeline taken decisions since the start vs the study's
+    entries). ``pairs`` may be empty (a weights-only verdict)."""
+    readable = [e for e in cohort if e["w_a"] is not None and e["w_b"] is not None]
+    n_div = sum(1 for e in readable if e["divergent"])
+
+    def _counts(field_name: str, rows: Iterable[Mapping[str, Any]]) -> Dict[str, int]:
+        out: Dict[str, int] = {}
+        for e in rows:
+            v = e.get(field_name)
+            k = "unknown" if v is None or (isinstance(v, float) and not math.isfinite(v)) else str(v)
+            out[k] = out.get(k, 0) + 1
+        return dict(sorted(out.items()))
+
+    by_probe: Dict[str, int] = {}
+    for e in cohort:
+        p = _finite(e.get("probe_setting"))
+        k = "unknown" if p is None else f"{p:g}"
+        by_probe[k] = by_probe.get(k, 0) + 1
+    by_path: Dict[str, List[Dict[str, Any]]] = {}
+    for p in pairs:
+        k = str(p.get("sizing_path") or "unknown")
+        by_path.setdefault(k, []).append(p)
+    path_split = {k: {"pairs": len(v), "divergent": sum(1 for p in v if p["divergent"]),
+                      "mean_d": _mean([p["d"] for p in v])} for k, v in sorted(by_path.items())}
+    registered = float(study.arms[study.control_arm])
+    mult_changed = sum(1 for p in pairs if None not in p["multiples"]
+                       and abs(p["multiples"][0] - p["multiples"][1]) > 1e-9)
+    off_registered = sum(1 for p in pairs for m in p["multiples"] if m is not None and abs(m - registered) > 1e-9)
+    mismatch = unknown_snap = 0
+    for e in cohort:
+        snap = _finite(e.get("snapshot_weight"))
+        if snap is None or e["w_a"] is None:
+            unknown_snap += 1
+        elif abs(snap - e["w_a"]) > SIZING_DIVERGENT_TOL:
+            mismatch += 1
+    sum_d = sum(p["d"] for p in pairs)
+    total_w = sum(p["w_a"] + p["w_b"] for p in pairs)
+    coverage: Dict[str, Any] = {"study_entries": len(entries), "taken_decisions": None, "reason": None}
+    if decisions is None:
+        coverage["reason"] = "live entry decisions unreadable"
+    else:
+        try:
+            df = decisions
+            if "strategy_id" in df.columns:
+                df = df[df["strategy_id"] == "main_pipeline"]
+            df = df[df["outcome"] == "taken"]
+            td = pd.to_datetime(df["trading_date"], errors="coerce").dt.date
+            df = df[td.notna() & (td >= study.start_date) & (td <= today)]
+            coverage["taken_decisions"] = int(len(df))
+        except Exception as exc:  # noqa: BLE001 -- exploratory: unavailable, never 0
+            coverage["reason"] = f"coverage unavailable: {type(exc).__name__}"
+    return {
+        "mean_weight_a": _mean([e["w_a"] for e in readable]),
+        "mean_weight_b": _mean([e["w_b"] for e in readable]),
+        "divergent_share": (n_div / len(readable)) if readable else None,
+        "d_per_unit_total_weight": (sum_d / (float(study.reference_equity) * total_w)
+                                    if pairs and total_w >= _DEGENERATE_STD else None),
+        "d_per_unit_note": "sum d / (reference_equity x sum (w_A + w_B)) over the usable pairs",
+        "entries_per_probe_setting": dict(sorted(by_probe.items())),
+        "sizing_source": _counts("sizing_source", cohort),
+        "w_b_reason": _counts("w_b_reason", cohort),
+        "sizing_path": path_split,
+        "sizing_path_entries": _counts("sizing_path", cohort),
+        "pairs_opened_under_different_multiples": mult_changed,
+        "legs_opened_off_registered_multiple": off_registered,
+        "multiple_note": ("from the multiple each leg recorded at open (A vs B, and vs the registered "
+                          f"{registered:g}); both legs stop at the live multiple each cycle, and a change while "
+                          "they were open is not recorded per cycle"),
+        "snapshot_weight_mismatches": mismatch,
+        "snapshot_weight_unknown": unknown_snap,
+        "gross_cap_note": ("arm B ignores the paper probe's MAX_PORTFOLIO_GROSS budget (shadow legs hold no "
+                           "capital): a cycle where live would have run out of probe gross is not modelled"),
+        "coverage": coverage,
+    }
+
+
+def _build_sizing_report(
+    study: RuleStudy,
+    legs: pd.DataFrame,
+    sizing: Optional[pd.DataFrame],
+    real_closes: Optional[List[Mapping[str, Any]]],
+    today: date,
+    decisions: Optional[pd.DataFrame] = None,
+    *,
+    sizing_error: Optional[str] = None,
+    leg_closes: Optional[Mapping[str, Any]] = None,
+    compute_results: bool = True,
+    weeks_elapsed_fn: Callable[[RuleStudy, date], float] = weeks_elapsed,
+    lower_bound_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """The sizing-study (S6) report; see the comment above."""
+    lower_bound_fn = lower_bound_fn or sign_flip_lower_bound
+    legs = legs if legs is not None else pd.DataFrame()
+    weeks = weeks_elapsed_fn(study, today)
+    hard_stop = weeks >= study.hard_stop_weeks
+    planned = int(study.planned_entries)
+    n_div_min = int(study.min_divergent)
+    ctl, treat = study.control_arm, study.treatment_arms[0]
+    rep: Dict[str, Any] = {
+        "kind": KIND_SIZING,
+        "study_id": study.study_id,
+        "title": study.title,
+        "doc_path": study.doc_path,
+        "start_date": study.start_date.isoformat(),
+        **freeze_identity(study),
+        "today_et": today.isoformat(),
+        "arms": dict(study.arms),
+        "control_arm": ctl,
+        "planned_entries": planned,
+        "min_divergent": n_div_min,
+        "hard_stop_weeks": study.hard_stop_weeks,
+        "hard_stop": bool(hard_stop),
+        "entries": None,
+        "legs_per_arm": _leg_counts(legs, study),
+        "divergent_pairs_in_cohort": None,
+        "weeks_elapsed": round(weeks, 2),
+        "sizing_unavailable": None,
+        "read_point": False,
+        "read_point_reason": None,
+        "results": None,
+        "recommended_arm": None,
+    }
+    if sizing is None:
+        # Which entries exist and what each arm weighed is unknown: no read.
+        rep["sizing_unavailable"] = sizing_error or "sizing rows unavailable"
+        return rep
+    entries = sizing_entries(sizing, study)
+    cohort = entries[:planned]
+    n_div = sum(1 for e in cohort if e["divergent"])
+    complete = len(entries) >= planned
+    read_point = complete or hard_stop
+    underpowered = read_point and (len(cohort) < planned or n_div < n_div_min)
+    rep.update(
+        entries=len(entries),
+        divergent_pairs_in_cohort={treat: n_div},
+        read_point=bool(read_point),
+        read_point_reason=(
+            (f"planned entries reached with {n_div} divergent (< {n_div_min}): underpowered from the weights"
+             if underpowered else "planned entries and divergent pairs reached") if complete
+            else "hard stop reached" if hard_stop else None),
+    )
+    if not read_point:
+        return rep  # progress only: no d, no mean, no p, no verdict, no agreement rate
+    rep["cohort_entries"] = len(cohort)
+    rep["shadow_agreement"] = shadow_agreement(entry_table(legs, study), study, real_closes, today)
+    if not compute_results:
+        rep["results_computed"] = False  # the API path: the read point only, nothing measured
+        return rep
+
+    agreement = rep["shadow_agreement"]
+    rate = agreement.get("rate")
+    eq = float(study.reference_equity)
+    ratio = float(study.max_weight_ratio)
+    alpha = float(study.one_sided_alpha)
+    totals = _sizing_weight_totals(cohort)
+    guard_hit = totals["sum_w_b"] > ratio * totals["sum_w_a"] + _DEGENERATE_STD
+    res: Dict[str, Any] = {
+        "multiple": float(study.arms[treat]),
+        "reference_equity": eq,
+        "cohort_entries": len(cohort),
+        "divergent": n_div,
+        "min_divergent": n_div_min,
+        "weights": dict(totals, max_weight_ratio=ratio, ratio=(totals["sum_w_b"] / totals["sum_w_a"]
+                                                                if totals["sum_w_a"] >= _DEGENERATE_STD
+                                                                else None)),
+        "pairs": None,
+        "dropped": None,
+        "marked_to_market": None,
+        "b_return_mismatch": None,
+        "mean_d": None,
+        "lower_bound": None,
+        "lower_bound_level": 1.0 - alpha,
+        "lower_bound_kelly": None,
+        "p_value": None,
+        "clusters": None,
+        "inference_note": None,
+        "p5_arm": None,
+        "p5_control": None,
+        "tail_no_worse": None,
+        "verdict": None,
+        "verdict_reason": None,
+        "verdict_sub_reason": None,
+    }
+
+    def _done(exploratory_pairs: List[Dict[str, Any]]) -> Dict[str, Any]:
+        res["exploratory"] = _sizing_exploratory(exploratory_pairs, cohort, study, entries, decisions, today)
+        rep["results"] = {treat: res}
+        if res["verdict"] == VERDICT_ADOPT:
+            rep["recommended_arm"] = treat
+        rep["adoption_note"] = ("an ADOPT writes PAPER_PIPELINE_FLAT_PROBE_SIZING=True (paper only: every "
+                                "main_pipeline paper BUY sized at the probe as live applies it; never the "
+                                "advisory path or the Robinhood queue), with an audit row and --rollback")
+        return rep
+
+    if rate is not None and rate < study.min_shadow_agreement:
+        res["verdict"] = VERDICT_SHADOW_INVALID
+        res["verdict_reason"] = f"A-shadow agreement {rate:.1%} < {study.min_shadow_agreement:.0%}"
+        return _done([])
+    if underpowered:
+        # Operator answer 3: decided from the weights alone (never a return),
+        # and it freezes even with the agreement unavailable.
+        res["verdict"] = VERDICT_UNDERPOWERED
+        why = (f"{len(cohort)} entries / {n_div} divergent (< {planned} / {n_div_min}) at the hard stop"
+               if not complete else f"the complete {planned}-entry cohort has {n_div} divergent (< {n_div_min})")
+        res["verdict_reason"] = (f"{why}: not measured"
+                                 + ("" if rate is not None
+                                    else f" (shadow agreement unavailable: {agreement.get('reason')})"))
+        return _done([])
+    if rate is None:
+        res["verdict_reason"] = f"shadow agreement unavailable: {agreement.get('reason')}"
+        rep["results"] = {treat: res}  # pending: never frozen, hidden by freeze_or_load_read
+        return rep
+    if guard_hit:
+        res["verdict"] = VERDICT_NOT_COMPARABLE
+        res["verdict_reason"] = (f"sum w_B {totals['sum_w_b']:.4f} > {ratio:g} x sum w_A {totals['sum_w_a']:.4f} "
+                                 f"over the {totals['readable']} cohort entries with readable weights: arm B "
+                                 "carries more exposure, so a dollar difference is not comparable; nothing "
+                                 "recommended")
+        return _done([])
+
+    if leg_closes is None:
+        rep["marks_unavailable"] = "leg symbols' stored closes unavailable: open legs cannot be marked"
+        return rep
+    cal = session_days(today - timedelta(days=21), today)
+    if not cal:
+        rep["marks_unavailable"] = "no completed session before the read day"
+        return rep
+    last_day = cal[-1]
+    close_at = _session_close_utc(last_day)
+    rep["mark_session"] = last_day.isoformat()
+    by_key: Dict[Tuple[str, str, pd.Timestamp], Mapping[str, Any]] = {}
+    if not legs.empty:
+        for leg in legs[legs["study_id"] == study.study_id].to_dict("records"):
+            ts = _ts(leg.get("source_entry_ts"))
+            if ts is not None:
+                by_key[(str(leg.get("arm")), str(leg.get("symbol")).upper(), ts)] = leg
+    stored: Dict[str, StoredCloses] = {}
+
+    def _closes(sym_name: str) -> StoredCloses:
+        if sym_name not in stored:
+            got = leg_closes.get(sym_name)
+            stored[sym_name] = got if isinstance(got, StoredCloses) else StoredCloses(got, today)
+        return stored[sym_name]
+
+    dropped = {k: 0 for k in _SIZING_DROP_KEYS}
+    pairs: List[Dict[str, Any]] = []
+    pending_legs = marked = mismatch = b_unmarked = 0
+    for e in cohort:
+        if e["w_a"] is None or e["w_b"] is None:
+            dropped["weight_unreadable"] += 1
+            continue
+        key = (e["symbol"], e["source_entry_ts"])
+        a, b = by_key.get((ctl,) + key), by_key.get((treat,) + key)
+        if a is None:
+            dropped["missing_leg"] += 1
+            continue
+        if "row_lost" in (a.get("status"), (b or {}).get("status")):
+            dropped["row_lost"] += 1
+            continue
+        sym = _closes(e["symbol"])
+        state, net, was_marked = _mark_leg(a, sym, last_day, close_at, today)
+        if state == "pending":
+            pending_legs += 1
+            continue
+        if state == "gap":
+            dropped["mark_gap"] += 1
+            continue
+        if state != "ok" or net is None:
+            dropped["unpriced"] += 1
+            continue
+        if b is None:
+            b_unmarked += 1
+        else:
+            b_state, b_net, _bm = _mark_leg(b, sym, last_day, close_at, today)
+            if b_state != "ok" or b_net is None:
+                b_unmarked += 1
+            elif abs(b_net - net) > _SIZING_RETURN_TOL:
+                mismatch += 1  # A's return is kept (reading 5)
+        marked += int(was_marked)
+        r = float(net)
+        pairs.append({
+            "symbol": e["symbol"], "w_a": e["w_a"], "w_b": e["w_b"], "r": r, "divergent": bool(e["divergent"]),
+            "d": eq * (e["w_b"] - e["w_a"]) * r, "dollars_a": eq * e["w_a"] * r, "dollars_b": eq * e["w_b"] * r,
+            "week": _week_key(e["source_entry_ts"].tz_convert(_ET).date()),
+            "sizing_path": e.get("sizing_path"),
+            "multiples": (_finite(a.get("atr_multiple")), _finite((b or {}).get("atr_multiple"))),
+        })
+    if pending_legs:
+        # Never frozen, and nothing measured is shown until every mark exists.
+        rep["marks_pending"] = (f"{pending_legs} legs need a close later than their entry that is not "
+                                f"stored yet (mark session {last_day.isoformat()})")
+        return rep
+
+    d = [p["d"] for p in pairs]
+    wk = [p["week"] for p in pairs]
+    kw = dict(alpha=alpha, draws=study.bootstrap_draws, seed=study.bootstrap_seed)
+    inf = lower_bound_fn(d, wk, **kw)
+    mirror = lower_bound_fn([-x for x in d], wk, **kw)
+    lb, lb_k = inf.get("lower_bound"), mirror.get("lower_bound")
+    p5_b = _pct([p["dollars_b"] for p in pairs], TAIL_PCT)
+    p5_a = _pct([p["dollars_a"] for p in pairs], TAIL_PCT)
+    tail_ok = None if (p5_b is None or p5_a is None) else bool(p5_b >= p5_a - _DEGENERATE_STD)
+    usable = _sizing_weight_totals([{"w_a": p["w_a"], "w_b": p["w_b"]} for p in pairs])
+    res.update(
+        pairs=len(d), dropped=dropped, marked_to_market=marked, b_return_mismatch=mismatch,
+        b_unmarked=b_unmarked, usable_weights={k: usable[k] for k in ("sum_w_a", "sum_w_b")},
+        mean_d=inf.get("mean"), lower_bound=lb, lower_bound_kelly=lb_k, p_value=inf.get("p_value"),
+        clusters=inf.get("clusters"), inference_note=inf.get("reason"), p5_arm=p5_b, p5_control=p5_a,
+        tail_no_worse=tail_ok,
+    )
+    if lb is not None and lb > 0 and tail_ok:
+        res["verdict"] = VERDICT_ADOPT
+        res["verdict_reason"] = ("lower bound of mean d > 0 and B's 5th-percentile dollar outcome no worse than "
+                                 "A's: size every paper BUY at the probe")
+    else:
+        res["verdict"] = VERDICT_KEEP
+        if lb_k is not None and lb_k > 0:
+            res["verdict_sub_reason"] = "kelly_better"
+            res["verdict_reason"] = ("the mirrored lower bound (on -d) is > 0: the live Kelly weight did better; "
+                                     "keep it")
+        elif lb is None:
+            res["verdict_reason"] = (f"inference unavailable ({inf.get('reason')}); cannot adopt, keep the live "
+                                     "weight")
+        else:
+            res["verdict_reason"] = "decision rule not met; keep the live weight"
+    return _done(pairs)
+
+
+def _load_sizing(store: Any, study: RuleStudy) -> Tuple[Optional[pd.DataFrame], Optional[str]]:
+    """``(sizing rows, None)`` or ``(None, reason)``: a strict read of the
+    study's ``rule_shadow_sizing`` rows (a store without the method or the
+    read failing is unavailable, never "no entries")."""
+    fn = getattr(store, "read_sizing", None) if store is not None else None
+    if not callable(fn):
+        return None, "RuleShadowStore.read_sizing is not available"
+    try:
+        return fn(study.study_id, strict=True), None
+    except Exception as exc:  # noqa: BLE001 -- reported; never frozen as an empty read
+        return None, f"sizing rows unreadable: {type(exc).__name__}: {exc}"
+
+
 def _build_entry_report(
     study: RuleStudy,
     legs: pd.DataFrame,
@@ -2976,6 +3424,8 @@ def build_report(
     lower_bound_fn: Optional[Callable[..., Dict[str, Any]]] = None,
     deferrals: Optional[pd.DataFrame] = None,
     deferrals_error: Optional[str] = None,
+    sizing: Optional[pd.DataFrame] = None,
+    sizing_error: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Progress, and at the read point the verdicts. Only entry studies read
     ``decisions`` (the ``entry_decisions`` frame; None = unreadable),
@@ -2998,10 +3448,21 @@ def build_report(
     marks; None = unavailable, the read pends) and ``decisions`` (a coverage
     count only): :func:`_build_deferral_report`.
 
+    Sizing studies (S6) read ``sizing`` (the study's ``rule_shadow_sizing``
+    rows; None = unreadable, ``sizing_error`` says why: no read),
+    ``real_closes`` (the agreement), ``leg_closes`` (the marks; None =
+    unavailable, the read pends) and ``decisions`` (a coverage count only):
+    :func:`_build_sizing_report`.
+
     The paper-sleeve read is not part of this report: see
     :func:`build_sleeve_read` (the CLI builds it after the shadow read)."""
     weeks_elapsed_fn = weeks_elapsed_fn or weeks_elapsed
     lower_bound_fn = lower_bound_fn or sign_flip_lower_bound
+    if study.kind == KIND_SIZING:
+        return _build_sizing_report(study, legs, sizing, real_closes, today, decisions,
+                                    sizing_error=sizing_error, leg_closes=leg_closes,
+                                    compute_results=compute_results, weeks_elapsed_fn=weeks_elapsed_fn,
+                                    lower_bound_fn=lower_bound_fn)
     if study.kind == KIND_DEFERRAL:
         return _build_deferral_report(study, legs, deferrals, real_closes, today, decisions,
                                       deferrals_error=deferrals_error, leg_closes=leg_closes,
@@ -3470,6 +3931,8 @@ def read_pending_reason(rep: Mapping[str, Any]) -> Optional[str]:
     too few live entries exist is a finding (every arm NOT_MEASURED), and that
     read may freeze."""
     ag = rep.get("shadow_agreement") or {}
+    if rep.get("kind") == KIND_SIZING:
+        return _sizing_pending_reason(rep, ag)
     if rep.get("kind") == KIND_DEFERRAL:
         return _deferral_pending_reason(rep, ag)
     if rep.get("kind") == KIND_ENTRY:
@@ -3515,6 +3978,37 @@ def _deferral_pending_reason(rep: Mapping[str, Any], ag: Mapping[str, Any]) -> O
     return None
 
 
+def _sizing_pending_reason(rep: Mapping[str, Any], ag: Mapping[str, Any]) -> Optional[str]:
+    """:func:`read_pending_reason` for a sizing study (S6): its sizing rows or
+    the marks are unavailable, a mark close is not stored yet, no results were
+    computed, or the verdict is unavailable (the agreement is unavailable on a
+    powered cohort; an UNDERPOWERED cohort freezes even then, operator answer
+    3). On the API path (results not computed) only the agreement is known:
+    it is pending while that is unavailable, unless the weights alone already
+    make the read UNDERPOWERED."""
+    for key, label in (("sizing_unavailable", "sizing rows unavailable"),
+                       ("marks_unavailable", "marks unavailable"),
+                       ("marks_pending", "marks pending")):
+        if rep.get(key):
+            return f"{label}: {rep[key]}"
+    if rep.get("results") is None:
+        if rep.get("results_computed", True):
+            return "no results computed"
+        if ag.get("rate") is None:
+            div = (rep.get("divergent_pairs_in_cohort") or {})
+            n_div = min(div.values()) if div else None
+            weak = (rep.get("cohort_entries") is not None and rep.get("planned_entries") is not None
+                    and (rep["cohort_entries"] < rep["planned_entries"]
+                         or (n_div is not None and n_div < (rep.get("min_divergent") or 0))))
+            if not weak:
+                return f"shadow agreement unavailable: {ag.get('reason')}"
+        return None
+    for arm, r in sorted((rep.get("results") or {}).items()):
+        if r.get("verdict") is None:
+            return f"arm {arm} verdict unavailable: {r.get('verdict_reason')}"
+    return None
+
+
 def freeze_identity(study: RuleStudy) -> Dict[str, Any]:
     """The registry facts a frozen read is only valid for, embedded in every
     report: ``rebased_at`` (ISO-8601 UTC string, or None for a study with no
@@ -3523,8 +4017,10 @@ def freeze_identity(study: RuleStudy) -> Dict[str, Any]:
     treats a stored file whose ``start_date``, ``arms``, ``rebased_at`` or
     ``entry_profiles`` differ from these as stale. A deferral study (S4) also
     embeds ``kind``, ``min_usable_pairs`` and ``min_effect``
-    (:data:`DEFERRAL_IDENTITY_KEYS`); a stored deferral read is stale when
-    any of them differs or is missing."""
+    (:data:`DEFERRAL_IDENTITY_KEYS`), a sizing study (S6) ``kind``,
+    ``reference_equity`` and ``max_weight_ratio``
+    (:data:`SIZING_IDENTITY_KEYS`); a stored read of either kind is stale
+    when any of its keys differs or is missing."""
     import dataclasses
 
     from execution.rule_studies import study_rebased_at
@@ -3538,6 +4034,10 @@ def freeze_identity(study: RuleStudy) -> Dict[str, Any]:
         # The deferral-only identity keys (as in ``definition_identity``), for
         # that kind alone so no S2/S3 report or frozen read changes.
         out.update(kind=KIND_DEFERRAL, min_usable_pairs=study.min_usable_pairs, min_effect=study.min_effect)
+    if _is_sizing(study):
+        # Likewise the sizing-only identity keys (S6, SIZING_IDENTITY_KEYS).
+        out.update(kind=KIND_SIZING, reference_equity=study.reference_equity,
+                   max_weight_ratio=study.max_weight_ratio)
     return out
 
 
@@ -3558,9 +4058,9 @@ def _frozen_is_stale(study: RuleStudy, frozen: Mapping[str, Any]) -> Optional[st
         return "rebased_at"
     if "entry_profiles" in frozen and frozen.get("entry_profiles") != ident["entry_profiles"]:
         return "entry_profiles"
-    if _is_deferral(study):
-        for key in DEFERRAL_IDENTITY_KEYS:
-            # Missing counts as changed: every deferral read embeds them (fail closed).
+    if _is_deferral(study) or _is_sizing(study):
+        for key in (DEFERRAL_IDENTITY_KEYS if _is_deferral(study) else SIZING_IDENTITY_KEYS):
+            # Missing counts as changed: every deferral / sizing read embeds them (fail closed).
             if key not in frozen or json.loads(json.dumps(frozen.get(key))) != json.loads(json.dumps(ident[key])):
                 return key
     return None
@@ -3630,8 +4130,8 @@ def freeze_or_load_read(
     if not rep.get("read_point"):
         return rep
     pending = read_pending_reason(rep)
-    # Entry (S3) and deferral (S4) reads show no D, p or verdict until frozen.
-    entry = rep.get("kind") in (KIND_ENTRY, KIND_DEFERRAL)
+    # Entry (S3), deferral (S4) and sizing (S6) reads show no D, p or verdict until frozen.
+    entry = rep.get("kind") in (KIND_ENTRY, KIND_DEFERRAL, KIND_SIZING)
     if pending is not None:
         out = dict(rep, read_pending=pending)
         if entry:  # an entry read shows no D, p or verdict until it is frozen

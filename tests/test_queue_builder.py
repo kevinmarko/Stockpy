@@ -911,3 +911,29 @@ def test_risk_context_treats_unpriced_robinhood_position_as_unpriced():
     (pos,) = ctx.open_positions
     assert pos.symbol == "UNPX"
     assert pos.unrealized_pl == 0.0  # no loss registered, never -cost_basis
+
+
+# ===========================================================================
+# Paper-only flat probe sizing never reaches the Robinhood queue (D2 S6 PR 2)
+# ===========================================================================
+
+
+def test_flat_probe_sizing_key_never_changes_the_queue(monkeypatch, cap5k):
+    """PAPER_PIPELINE_FLAT_PROBE_SIZING (rule study S6's adoption key) sizes
+    main_pipeline PAPER BUYs only; the queue builds the same intents with it
+    on or off, and neither this module nor the advisory engine reads it."""
+    import pathlib
+
+    from settings import settings
+
+    rr = _rr([_Rec("AAPL", "BUY", 0.9, suggested_position_pct=4.0), _Rec("NVDA", "SELL", 0.9)])
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_FLAT_PROBE_SIZING", False)
+    off = qb.build_execution_queue(rr, mode="review", now=_RTH, side_effects=False)
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_FLAT_PROBE_SIZING", True)
+    on = qb.build_execution_queue(rr, mode="review", now=_RTH, side_effects=False)
+    assert json.dumps(on["intents"], sort_keys=True, default=str) == json.dumps(off["intents"], sort_keys=True,
+                                                                                default=str)
+    assert on["n_intents"] == off["n_intents"] == 2
+    root = pathlib.Path(__file__).resolve().parent.parent
+    for rel in ("execution/queue_builder.py", "engine/advisory.py"):
+        assert "PAPER_PIPELINE_FLAT_PROBE_SIZING" not in (root / rel).read_text(encoding="utf-8"), rel

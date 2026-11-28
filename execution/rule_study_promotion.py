@@ -10,7 +10,7 @@ one-step rollback (:func:`rollback`).
 
 Safety properties (each pinned by ``tests/test_rule_study_promotion.py``):
 
-* The module can only ever write :data:`ALLOWED_KEYS`, six paper-only
+* The module can only ever write :data:`ALLOWED_KEYS`, seven paper-only
   ``PAPER_PIPELINE_*`` settings. Never PAPER_TRADING, ADVISORY_ONLY, a
   Robinhood, queue-mode, notional-cap, secret or bootstrap key.
 * The change is DERIVED from the registry (``execution/rule_studies.py``), not
@@ -20,6 +20,12 @@ Safety properties (each pinned by ``tests/test_rule_study_promotion.py``):
   the arm measured.
 * A deferral study (S4) has no setting to write: its ADOPT is report-only
   (``manual_adoption``, nothing written, no audit row; :func:`derive_change`).
+* A sizing study's (S6) arm B writes ``PAPER_PIPELINE_FLAT_PROBE_SIZING=True``
+  (every main_pipeline paper BUY sized at the probe; paper only, never the
+  advisory path or the Robinhood queue), only while the probe weight and the
+  probe-floor flag still equal the values in force at activation
+  (``baseline_changed`` otherwise), and never while S3 is unsettled (the key
+  is one of every entry study's :func:`control_keys`).
 * It acts on a frozen read only, on its ``recommended_arm`` only (no fallback
   to another ADOPT arm), once per study, only while the live value still
   equals the control arm's (an entry study: while the rest of arm A's
@@ -87,6 +93,12 @@ from execution.rule_studies import (
 
 logger = logging.getLogger(__name__)
 
+#: S6's adoption key (operator answer 4): True sizes every main_pipeline
+#: paper BUY at the probe as live applies it (main_orchestrator, paper only).
+FLAT_PROBE_SIZING_KEY = "PAPER_PIPELINE_FLAT_PROBE_SIZING"
+#: The probe-floor flag S6 records; its adoption refuses when it moved.
+PROBE_FLOOR_KEY = "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY"
+
 #: The only settings this module may write (all paper-only; see module doc).
 ALLOWED_KEYS = frozenset({
     "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY",
@@ -95,6 +107,7 @@ ALLOWED_KEYS = frozenset({
     "PAPER_PIPELINE_ATR_STOP_MULTIPLE",
     PAPER_REGIME_FLOOR_KEY,
     PAPER_REGIME_VETO_KEY,
+    FLAT_PROBE_SIZING_KEY,
 })
 
 #: Keys an arm may vary whose adoption is the operator's manual call: this
@@ -107,7 +120,7 @@ MANUAL_ADOPTION_REASON = "manual_adoption_only"
 SKIP_REGIME_GATES_KEY = "PAPER_PIPELINE_SKIP_REGIME_GATES"
 REGIME_GATE_MODE_KEY = "HMM_REGIME_GATE_MODE"
 #: Boolean allowlisted keys.
-_BOOL_KEYS = frozenset({PAPER_REGIME_VETO_KEY})
+_BOOL_KEYS = frozenset({PAPER_REGIME_VETO_KEY, FLAT_PROBE_SIZING_KEY})
 #: Cap-style keys where None and 0 both mean "rule off".
 _INT_CAP_KEYS = frozenset({
     "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY",
@@ -279,6 +292,10 @@ def control_keys(study: RuleStudy) -> FrozenSet[str]:
     if study.kind == KIND_ENTRY:
         keys |= {k for k, _ in ENTRY_CONTROL_SETTINGS}
         keys |= {PAPER_REGIME_VETO_KEY, SKIP_REGIME_GATES_KEY, REGIME_GATE_MODE_KEY}
+        # Flat probe sizing (S6's adoption) changes every arm's paper sizing
+        # basis, so an S6 adoption defers while an entry study is unsettled.
+        # It is never a pause input (pause_reason does not read it).
+        keys.add(FLAT_PROBE_SIZING_KEY)
     keys |= set(study.baseline_settings)
     return frozenset(keys)
 
@@ -309,6 +326,11 @@ def derive_change(study: RuleStudy, arm: str) -> Tuple[Optional[Change], Optiona
                           "regular open; no paper setting switches that, so auto-adoption never writes it; "
                           "the verdict is report-only and adopting it is the operator's call (a code PR "
                           "adding one paper-only PAPER_PIPELINE_* key)")
+        if study.kind == KIND_SIZING:
+            # S6: arm B is the flat probe weight; its one rule is the
+            # paper-only flat-sizing switch (operator answer 4). The control
+            # (arm A, today's live sizing) is the key off.
+            return Change(FLAT_PROBE_SIZING_KEY, True, False), None
         changes: List[Change] = []
         if study.kind == KIND_EXIT:
             value, control = float(study.arms[arm]), float(study.control_value)
@@ -781,12 +803,38 @@ def _baseline_reason(study: RuleStudy, change: Change, settings_obj: Any) -> Opt
     """Entry studies: why the rest of arm A's baseline no longer holds (None
     when it does). The study's own exit rule (``control_setting``, which an
     exit study's adoption may have moved) and the changed key itself are set
-    to their control values first, so only the OTHER entry rules count."""
+    to their control values first, so only the OTHER entry rules count.
+
+    Sizing studies (S6): the live probe weight and the probe-floor flag must
+    still equal the values in force at activation (``activation_controls``,
+    from the activation record's ``controls_in_force``, which records the
+    definition's ``record_settings`` too): the read measured the probe at
+    that weight under that floor rule. A value missing on either side
+    refuses (fail closed)."""
+    if study.kind == KIND_SIZING:
+        return _sizing_baseline_reason(study, settings_obj)
     if study.kind != KIND_ENTRY:
         return None
     probe = _copy_with(settings_obj, study.control_setting, study.control_value)
     probe = _copy_with(probe, change.key, change.control_value)
     return pause_reason(study, probe)
+
+
+def _sizing_baseline_reason(study: RuleStudy, settings_obj: Any) -> Optional[str]:
+    """The sizing branch of :func:`_baseline_reason` (S6)."""
+    at = dict(getattr(study, "activation_controls", None) or {})
+    want = _num(at.get(SIZING_PROBE_KEY))
+    live = _num(getattr(settings_obj, SIZING_PROBE_KEY, None))
+    if want is None or want <= 0:
+        return f"{SIZING_PROBE_KEY} at activation unavailable"
+    if live is None or live <= 0 or not _values_equal(live, want):
+        return f"{SIZING_PROBE_KEY}={live!r} != activation {want!r}"
+    f_want, f_live = at.get(PROBE_FLOOR_KEY), getattr(settings_obj, PROBE_FLOOR_KEY, None)
+    if not isinstance(f_want, bool):
+        return f"{PROBE_FLOOR_KEY} at activation unavailable"
+    if not (isinstance(f_live, bool) and f_want == f_live):
+        return f"{PROBE_FLOOR_KEY}={f_live!r} != activation {f_want!r}"
+    return None
 
 
 def _decide(study: RuleStudy, store: Any, settings_obj: Any, *, nested: bool = False) -> _Decision:

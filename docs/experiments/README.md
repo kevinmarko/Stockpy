@@ -49,6 +49,11 @@ differ in one exit rule only. `scripts/rule_study_report.py` reads it.
   `Action Signal` is still BUY, or records `deferred_cancelled` (B = 0). Both
   legs exit on the live rule. `scripts/rule_study_report.py` reads the pairs;
   an ADOPT is report-only (no setting exists to switch extended BUYs off).
+- **Sizing pairs (S6, `kind="sizing"`, 2026-11-28).** Every main_pipeline
+  entry gets two legs at the real fill and qty (one return) and a
+  `rule_shadow_sizing` row with each arm's weight: A the logged live weight,
+  B the probe as live applies it. d = 100,000 × (w_B − w_A) × r per entry.
+  An ADOPT writes the paper-only `PAPER_PIPELINE_FLAT_PROBE_SIZING`.
 
 **(c) Paper-capital rule arms (used by S3).** A copy of main_pipeline with
 one rule changed, trading in the paper account under strategy id
@@ -151,7 +156,7 @@ one adoption was a false positive, and an adopted effect is biased upward
 | S3 | Entry caps and regime levels (daily, sector and run-up caps; regime floor and veto) | shadow ledger, entry-decision log candidates | active (collecting); registered 2026-11-24 | [s3_entry_rules.md](s3_entry_rules.md) |
 | M1 | Does each signal module beat a random pick (sleeve read, outside `MAX_ACTIVE_STUDIES`) | module sleeves | registered 2026-11-27 (collecting from 2026-11-28; read by `scripts/module_sleeve_read.py` on the 18:15 timer) | [m1_module_sleeves.md](m1_module_sleeves.md) |
 | S4 | Defer extended-hours BUYs to the next regular open | shadow ledger (deferral pairs, `rule_shadow_deferrals`) | registered 2026-11-27, queued (1st; collection and read built 2026-11-28, activates when a slot frees; ADOPT report-only) | [s4_extended_hours_entries.md](s4_extended_hours_entries.md) |
-| S6 | Kelly lower-bound weight against the flat probe weight | shadow ledger | registered 2026-11-27, queued (2nd; collection code not built) | [s6_sizing.md](s6_sizing.md) |
+| S6 | Kelly lower-bound weight against the flat probe weight | shadow ledger (sizing pairs, `rule_shadow_sizing`) | registered 2026-11-27, queued (2nd; collection and read built 2026-11-28, activates behind S4 when a slot frees; ADOPT writes `PAPER_PIPELINE_FLAT_PROBE_SIZING`) | [s6_sizing.md](s6_sizing.md) |
 | S5 | Trailing stop and time stop against the 2.5×ATR stop | shadow ledger | registered 2026-11-27, queued (3rd; collection code not built; waits for S2 to settle) | [s5_exit_rules.md](s5_exit_rules.md) |
 
 Paper lab studies (strategy sleeves and forecast shadows, outside

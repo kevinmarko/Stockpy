@@ -454,6 +454,12 @@ SAFETY_CRITICAL_KEY_REASONS: dict[str, str] = {
         "'trades' ledger production Kelly learns from (paper ledger only, never "
         "the Robinhood queue)."
     ),
+    "PAPER_PIPELINE_FLAT_PROBE_SIZING": (
+        "Sizes every automated main_pipeline paper BUY at PAPER_PIPELINE_PROBE_WEIGHT "
+        "instead of its Kelly Target (rule study S6's adoption key; paper ledger only, "
+        "never the advisory path or the Robinhood queue). Those trades' closes feed the "
+        "'trades' ledger production Kelly reads and the feature-freeze trade count."
+    ),
     "PAPER_PIPELINE_PROBE_WEIGHT": (
         "Turns on automated cold-start paper orders (a fraction of paper equity "
         "per zero-Kelly BUY). Their closed trades are bridged into the "
@@ -490,8 +496,8 @@ SAFETY_CRITICAL_KEY_REASONS: dict[str, str] = {
     ),
     "RULE_STUDY_AUTO_ADOPT_ENABLED": (
         "Lets the rule-study promotion job change allowlisted main_pipeline paper "
-        "entry/exit settings (caps, run-up cap, ATR stop, paper regime floor and "
-        "paper regime veto) without a typed confirmation, when a pre-registered "
+        "entry/exit settings (caps, run-up cap, ATR stop, paper regime floor, "
+        "paper regime veto and flat probe sizing) without a typed confirmation, when a pre-registered "
         "study's frozen read says ADOPT."
     ),
     "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS": (
