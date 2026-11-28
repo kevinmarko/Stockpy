@@ -18,6 +18,8 @@ Safety properties (each pinned by ``tests/test_rule_study_promotion.py``):
   else ``registry_arm_not_single_change`` and nothing is written. S3's arm F
   (``regime_veto``) writes ``PAPER_PIPELINE_REGIME_VETO_ENABLED``, the rule
   the arm measured.
+* A deferral study (S4) has no setting to write: its ADOPT is report-only
+  (``manual_adoption``, nothing written, no audit row; :func:`derive_change`).
 * It acts on a frozen read only, on its ``recommended_arm`` only (no fallback
   to another ADOPT arm), once per study, only while the live value still
   equals the control arm's (an entry study: while the rest of arm A's
@@ -292,6 +294,14 @@ def derive_change(study: RuleStudy, arm: str) -> Tuple[Optional[Change], Optiona
     try:
         if arm not in study.arms or arm == study.control_arm:
             return None, f"registry_arm_not_single_change: {arm!r} is not a treatment arm"
+        if study.kind == KIND_DEFERRAL:
+            # S4: no paper setting turns extended BUYs off, and none is in
+            # ALLOWED_KEYS. An ADOPT is a recommendation the operator applies
+            # (the S3 arm H rule): S_MANUAL, nothing written, no audit row.
+            return None, (f"{MANUAL_ADOPTION_REASON}: arm {arm} defers extended-session BUYs to the next "
+                          "regular open; no paper setting switches that, so auto-adoption never writes it; "
+                          "the verdict is report-only and adopting it is the operator's call (a code PR "
+                          "adding one paper-only PAPER_PIPELINE_* key)")
         changes: List[Change] = []
         if study.kind == KIND_EXIT:
             value, control = float(study.arms[arm]), float(study.control_value)

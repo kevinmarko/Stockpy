@@ -24,8 +24,11 @@ Three kinds of study exist:
   same entry deferred to the first usable regular-session cycle, opened only
   if that cycle's ``Action Signal`` is still BUY / STRONG BUY. Both arms share
   the LIVE exit rule (the ATR multiple is read each cycle, never paused on).
-  Its collection code exists, but the kind is not in :data:`SUPPORTED_KINDS`
-  until the read and the report-only adoption are built (D2 PR 2).
+  Collection (D2 PR 1), the read and the report-only adoption (D2 PR 2) are
+  built; its registered definition is ``STUDY_QUEUE[0].definition`` and it
+  activates from the queue when a slot frees. An ADOPT is report-only (no
+  paper setting switches extended BUYs off): ``rule_study_promotion`` records
+  it as ``manual_adoption`` and writes nothing.
 
 A study
 **pauses** (no NEW legs; existing legs still run to exit) while the live
@@ -82,8 +85,8 @@ STATUS_QUEUED = "queued"
 #: Kinds whose collection (rule_shadow), report (rule_study_read) and
 #: promotion code exist. Every runner skips any other kind, and the queue never
 #: activates one (it would otherwise run as an exit study). D2 adds a kind here
-#: in the same PR as its code.
-SUPPORTED_KINDS = frozenset({KIND_EXIT, KIND_ENTRY})
+#: in the same PR as its code (``deferral``: D2 PR 2, with the read).
+SUPPORTED_KINDS = frozenset({KIND_EXIT, KIND_ENTRY, KIND_DEFERRAL})
 
 #: Queue entry states (:func:`resolved_queue`).
 QSTATE_QUEUED = "queued"
@@ -380,6 +383,35 @@ STUDY_QUEUE: Tuple[QueuedStudy, ...] = (
         doc_path="docs/experiments/s4_extended_hours_entries.md",
         position=1,
         registered_on=date(2026, 11, 27),
+        # The registered definition (docs/experiments/s4_extended_hours_entries.md,
+        # the 2026-11-28 D2 note; .claude/study_automation_d2_s4_implementation_plan.md
+        # section 2.1). The arms are one shared exit rule kept for the identity
+        # and stale checks: both legs stop at the LIVE multiple each cycle
+        # (operator answer 1), and the study never pauses on it.
+        definition=RuleStudy(
+            study_id="s4_extended_hours_entries",
+            title="S4: defer extended-hours BUYs to the next regular open",
+            doc_path="docs/experiments/s4_extended_hours_entries.md",
+            start_date=None,
+            status=STATUS_QUEUED,
+            kind=KIND_DEFERRAL,
+            arms={"A": 2.5, "B": 2.5},
+            control_arm="A",
+            control_setting="PAPER_PIPELINE_ATR_STOP_MULTIPLE",
+            planned_entries=80,
+            hard_stop_weeks=40,
+            # Unused by this kind (the validator requires > 0).
+            min_divergent=1,
+            min_shadow_agreement=0.90,
+            min_comparable_closes=10,
+            one_sided_alpha=0.05,
+            bootstrap_draws=10_000,
+            bootstrap_seed=20261127,
+            # "+0.5 points" in percent is 0.005 in net_ret units (reading 1).
+            min_usable_pairs=40,
+            min_effect=0.005,
+            extra=MappingProxyType({"record_settings": ("ENTRY_DECISION_LOG_ENABLED",), "report_only": True}),
+        ),
     ),
     QueuedStudy(
         study_id="s6_sizing",

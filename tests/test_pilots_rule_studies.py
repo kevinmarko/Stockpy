@@ -937,9 +937,11 @@ def test_payload_carries_queue_and_slots(monkeypatch, tmp_path):
     assert [r["study_id"] for r in out["queue"]] == ["s4_extended_hours_entries", "s6_sizing", "s5_exit_rules"]
     assert [r["position"] for r in out["queue"]] == [1, 2, 3]
     s4, s6, s5 = (_qrows(out)[k] for k in ("s4_extended_hours_entries", "s6_sizing", "s5_exit_rules"))
-    # One active study (SMALL) holds one of two slots: S4 is held back only by its missing code.
-    assert s4["state"] == "queued" and s4["reasons"] == ["collection_not_built"]
-    assert s6["reasons"] == ["queued_behind:s4_extended_hours_entries", "collection_not_built"]
+    # One active study (SMALL) holds one of two slots and S4 is built (D2 PR 2): this pass would
+    # activate it (the GET only plans; it never writes an activation record).
+    assert s4["state"] == "due" and s4["reasons"] == []
+    assert s6["reasons"] == ["collection_not_built", "waiting_for_slot"]
+    assert not rs.activation_path("s4_extended_hours_entries").exists()
     assert s5["waits_for"] == ["s2_atr_stop"] and s5["activated_at"] is None and s5["start_date"] is None
     assert out["slots"] == {"max": 2, "held": 1, "over_cap": False,
                             "holders": [{"study_id": SMALL.study_id, "why": "collecting (no_frozen_read)"}]}
@@ -1017,3 +1019,89 @@ def test_split_reason():
     assert prs._split_reason(None) == [] and prs._split_reason("") == []
     assert prs._split_reason("a; waiting_for:x (its read is not frozen (no_frozen_read)); b") == [
         "a", "waiting_for:x (its read is not frozen (no_frozen_read))", "b"]
+
+
+# -- S4, the deferral kind (study automation D2 PR 2) ----------------------------------
+
+def _s4_card(monkeypatch, tmp_path, n, *, boom=False, today=None):
+    from tests import test_rule_study_read_s4 as s4t
+
+    monkeypatch.setattr(settings, "OUTPUT_DIR", str(tmp_path))
+    q = rs.get_queued("s4_extended_hours_entries")
+    path = rs.activation_path(q.study_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"study_id": q.study_id, "start_date": s4t.START.isoformat(),
+                                "definition_identity": rs.definition_identity(q.definition)}))
+    defs, legs = s4t._study(n, status=lambda i: ["opened", "deferred_cancelled", "a_exited_first"][i % 3])
+    _feed(monkeypatch, legs, s4t._real(legs))
+    seen = {}
+
+    def read_deferrals(self, study_id=None, status=None, *, strict=False):
+        seen["strict"] = strict
+        if boom:
+            raise RuntimeError("deferrals locked")
+        return defs
+
+    monkeypatch.setattr(rss.RuleShadowStore, "read_deferrals", read_deferrals)
+    out = prs.compute_rule_studies(today=today or s4t.TODAY, output_dir=str(tmp_path))
+    json.dumps(out, allow_nan=False)
+    cards = {c["study_id"]: c for c in out["studies"]}
+    return cards[q.study_id], seen
+
+
+_S4_OUTCOME_WORDS = ("mean_d", "p_value", "lower_bound", "verdict", "cancel", "exited", "dropped", "p5_")
+
+
+def test_s4_card_progress_holds_only_the_registered_fields(monkeypatch, tmp_path):
+    card, seen = _s4_card(monkeypatch, tmp_path, 30)
+    assert seen["strict"] is True
+    assert card["kind"] == "deferral" and card["read_state"] == "collecting" and card["frozen_read"] is None
+    pr = card["progress"]
+    assert pr["entries"] == 30 and pr["pending_b"] == 0 and pr["read_point"] is False
+    assert pr["legs_per_arm"]["A"]["total"] == 30 and pr["legs_per_arm"]["B"]["total"] == 10
+    assert pr["shadow_agreement"] is None and pr["divergent_pairs_in_cohort"] is None
+    assert pr["row_lost_share"] is None
+    pre = card["preregistered"]
+    assert (pre["planned_entries"], pre["min_usable_pairs"], pre["min_effect"], pre["hard_stop_weeks"]) == (
+        80, 40, 0.005, 40)
+    blob = json.dumps(card)
+    for w in _S4_OUTCOME_WORDS:
+        assert w not in blob, w
+    # B has no planned n of its own in the ETA block.
+    assert card["sample_eta"]["arms"]["B"]["planned_n"] is None
+    assert card["sample_eta"]["study"]["n"] == 30
+
+
+def test_s4_card_at_the_read_point_computes_nothing(monkeypatch, tmp_path):
+    card, _seen = _s4_card(monkeypatch, tmp_path, 80)
+    assert card["read_state"] == "read_point_reached_unfrozen" and card["frozen_read"] is None
+    assert card["progress"]["read_point"] is True and card["progress"]["shadow_agreement"] is None
+    blob = json.dumps(card)
+    for w in _S4_OUTCOME_WORDS:
+        assert w not in blob, w
+    assert not (tmp_path / "rule_studies" / "s4_extended_hours_entries_read.json").exists()
+
+
+def test_s4_card_unreadable_deferrals_are_data_unavailable(monkeypatch, tmp_path):
+    card, _seen = _s4_card(monkeypatch, tmp_path, 30, boom=True)
+    assert card["read_state"] == "data_unavailable" and "deferrals locked" in card["read_state_detail"]
+    assert card["progress"]["entries"] is None and card["progress"]["pending_b"] is None
+
+
+def test_s4_frozen_read_needs_its_deferral_identity(monkeypatch, tmp_path):
+    from tests import test_rule_study_read_s4 as s4t
+
+    st = s4t.S4  # the registered definition, started 2026-11-30 (the record below)
+    body = {"study_id": st.study_id, "start_date": st.start_date.isoformat(), "arms": dict(st.arms),
+            **rsr.freeze_identity(st), "today_et": "2027-05-03", "results": {"B": {"verdict": "KEEP"}},
+            "recommended_arm": None}
+    p = tmp_path / "rule_studies" / f"{st.study_id}_read.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(body))
+    card, _ = _s4_card(monkeypatch, tmp_path, 80)
+    assert card["read_state"] == "frozen" and card["frozen_read"]["results"]["B"]["verdict"] == "KEEP"
+    prs.clear_cache()
+    p.write_text(json.dumps(dict(body, min_effect=0.01)))
+    card, _ = _s4_card(monkeypatch, tmp_path, 80)
+    assert card["read_state"] == "frozen_unreadable" and "min_effect" in card["read_state_detail"]
+

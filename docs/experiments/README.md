@@ -42,6 +42,13 @@ differ in one exit rule only. `scripts/rule_study_report.py` reads it.
 - Caveat: it does not model an arm changing *which* entries happen (capital
   freed by an earlier exit, re-entry cooldowns). Those need paper-capital
   arms.
+- **Deferral pairs (S4, `kind="deferral"`, 2026-11-28).** For a main_pipeline
+  entry decided in the pre or post session, arm A mirrors the real extended
+  fill and a row in `rule_shadow_deferrals` holds arm B until the first usable
+  regular-hours cycle: B opens there at the dashboard `Price` if the row's
+  `Action Signal` is still BUY, or records `deferred_cancelled` (B = 0). Both
+  legs exit on the live rule. `scripts/rule_study_report.py` reads the pairs;
+  an ADOPT is report-only (no setting exists to switch extended BUYs off).
 
 **(c) Paper-capital rule arms (used by S3).** A copy of main_pipeline with
 one rule changed, trading in the paper account under strategy id
@@ -143,7 +150,7 @@ one adoption was a false positive, and an adopted effect is biased upward
 | S2 | ATR stop multiple (`PAPER_PIPELINE_ATR_STOP_MULTIPLE`) | shadow ledger | active (collecting); registered 2026-11-23 | [s2_atr_stop.md](s2_atr_stop.md) |
 | S3 | Entry caps and regime levels (daily, sector and run-up caps; regime floor and veto) | shadow ledger, entry-decision log candidates | active (collecting); registered 2026-11-24 | [s3_entry_rules.md](s3_entry_rules.md) |
 | M1 | Does each signal module beat a random pick (sleeve read, outside `MAX_ACTIVE_STUDIES`) | module sleeves | registered 2026-11-27 (collecting from 2026-11-28; read by `scripts/module_sleeve_read.py` on the 18:15 timer) | [m1_module_sleeves.md](m1_module_sleeves.md) |
-| S4 | Defer extended-hours BUYs to the next regular open | shadow ledger | registered 2026-11-27, queued (1st; collection code not built) | [s4_extended_hours_entries.md](s4_extended_hours_entries.md) |
+| S4 | Defer extended-hours BUYs to the next regular open | shadow ledger (deferral pairs, `rule_shadow_deferrals`) | registered 2026-11-27, queued (1st; collection and read built 2026-11-28, activates when a slot frees; ADOPT report-only) | [s4_extended_hours_entries.md](s4_extended_hours_entries.md) |
 | S6 | Kelly lower-bound weight against the flat probe weight | shadow ledger | registered 2026-11-27, queued (2nd; collection code not built) | [s6_sizing.md](s6_sizing.md) |
 | S5 | Trailing stop and time stop against the 2.5×ATR stop | shadow ledger | registered 2026-11-27, queued (3rd; collection code not built; waits for S2 to settle) | [s5_exit_rules.md](s5_exit_rules.md) |
 

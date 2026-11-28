@@ -393,17 +393,22 @@ def test_baseline_settings_are_entry_only():
 
 # ── deferral kind (rule study S4, D2 PR 1) ────────────────────────────────────
 
-def test_deferral_kind_is_not_supported_until_its_read_exists():
+def test_deferral_kind_is_supported_with_its_read_and_s4_is_built():
+    """D2 PR 2: the kind is in SUPPORTED_KINDS (collection, read and promotion
+    exist) and S4's registered definition is on the queue entry."""
     import execution.rule_studies as rs_mod
 
     assert rs_mod.KIND_DEFERRAL == "deferral"
-    assert rs_mod.KIND_DEFERRAL not in rs_mod.SUPPORTED_KINDS
+    assert rs_mod.SUPPORTED_KINDS == frozenset({rs_mod.KIND_EXIT, rs_mod.KIND_ENTRY, rs_mod.KIND_DEFERRAL})
     q = rs_mod.get_queued("s4_extended_hours_entries")
-    assert q.definition is None
-    assert rs_mod.resolve_queued(q)["reason"] == "collection_not_built"
+    assert q.definition is not None and q.definition.kind == rs_mod.KIND_DEFERRAL
+    assert rs_mod.collection_ready(q) and rs_mod.resolve_queued(q)["reason"] is None
+    # S6 and S5 are still unbuilt.
+    for sid in ("s6_sizing", "s5_exit_rules"):
+        assert rs_mod.resolve_queued(rs_mod.get_queued(sid))["reason"] == "collection_not_built"
 
 
-def test_a_queued_deferral_definition_stays_unvalidated_while_unsupported():
+def test_a_queued_deferral_definition_is_validated_now_that_it_is_supported():
     import dataclasses
 
     import execution.rule_studies as rs_mod
@@ -411,7 +416,10 @@ def test_a_queued_deferral_definition_stays_unvalidated_while_unsupported():
     bad = rs_mod.RuleStudy(study_id="s4_extended_hours_entries", title="t", doc_path="d", start_date=None,
                            status=rs_mod.STATUS_QUEUED, kind=rs_mod.KIND_DEFERRAL, arms={"A": 2.5, "B": 2.0})
     q = dataclasses.replace(rs_mod.STUDY_QUEUE[0], definition=bad)
-    rs_mod._validate_queue((q, *rs_mod.STUDY_QUEUE[1:]), {s.study_id for s in rs_mod.RULE_STUDIES})
+    with pytest.raises(ValueError, match="equal multiples"):
+        rs_mod._validate_queue((q, *rs_mod.STUDY_QUEUE[1:]), {s.study_id for s in rs_mod.RULE_STUDIES})
+    # The registered one passes (it also passed at import).
+    rs_mod._validate_queue(rs_mod.STUDY_QUEUE, {s.study_id for s in rs_mod.RULE_STUDIES})
 
 
 def test_exit_and_entry_identities_are_unchanged_by_the_deferral_fields():

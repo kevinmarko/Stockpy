@@ -5609,8 +5609,12 @@ export interface RuleStudyPreregistered {
   min_divergent?: number;
   hard_stop_weeks: number;
   min_shadow_agreement: number;
-  /** Exit studies (S2). */
+  /** Exit studies (S2) and the deferral study (S4). */
   min_comparable_closes?: number;
+  /** Deferral study (S4): usable pairs a verdict needs (fewer is UNDERPOWERED). */
+  min_usable_pairs?: number;
+  /** Deferral study (S4): the minimum mean d, a net-return fraction (0.005 = +0.5 points). */
+  min_effect?: number;
   one_sided_alpha: number;
   /** Entry studies (S3): planned ET sessions before the read. */
   planned_days?: number;
@@ -5685,6 +5689,8 @@ export interface RuleStudyProgress {
   divergent_weeks_per_arm?: Record<string, number> | null;
   min_divergent_weeks?: number | null;
   hard_stop?: boolean | null;
+  /** Deferral study (S4) only: entries whose arm B has not resolved yet (null when unreadable). */
+  pending_b?: number | null;
 }
 
 export type RuleStudyVerdict = "ADOPT" | "KEEP" | "UNDERPOWERED" | "SHADOW_INVALID";
@@ -5731,7 +5737,9 @@ export interface RuleStudy {
   title: string;
   doc_path: string;
   status: string;
-  /** "exit" (S2-style ATR-stop arms). Other kinds (e.g. a future "entry" study) render generically. */
+  /** "exit" (S2-style ATR-stop arms), "entry" (S3) or "deferral" (S4: extended-hours entries
+   *  deferred to the open; its progress carries only entries, legs per arm, weeks, the read point
+   *  and `pending_b`). Other kinds render generically. */
   kind: string;
   /** null only on a study whose read failed outright (`data_unavailable`). */
   preregistered: RuleStudyPreregistered | null;

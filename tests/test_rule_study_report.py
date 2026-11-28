@@ -3031,7 +3031,10 @@ def test_a_frozen_read_without_the_key_still_formats():
 def test_main_on_a_queued_study_that_is_not_active_prints_its_state(capsys):
     assert rpt.main(["--study", "s4_extended_hours_entries"]) == 0
     out = capsys.readouterr().out
-    assert "queued (position 1)" in out and "collection_not_built" in out
+    # S4 is built (D2 PR 2) but not active: queued, nothing to report.
+    assert "queued (position 1): queued" in out and "collection_not_built" not in out
+    assert rpt.main(["--study", "s6_sizing"]) == 0
+    assert "collection_not_built" in capsys.readouterr().out
     assert rpt.main(["--study", "s6_sizing", "--json"]) == 0
     [msg] = json.loads(capsys.readouterr().out)
     assert msg["queued"] is True and msg["state"] == "queued" and msg["position"] == 2
@@ -3044,3 +3047,76 @@ def test_main_skips_a_study_of_an_unsupported_kind(monkeypatch, capsys):
     captured = capsys.readouterr()
     assert "s9_odd: skipped" in captured.err
     assert "No rule studies registered." in captured.out
+
+
+# =============================================================================
+# Deferral studies (kind="deferral", S4; study automation D2 PR 2)
+# =============================================================================
+
+def _s4_cli(monkeypatch, tmp_path, n=80, *, deferrals_boom=False):
+    """S4 activated (a record in a temp OUTPUT_DIR), the synthetic legs and
+    deferral rows of ``tests/test_rule_study_read_s4.py`` behind the store,
+    mirrored real closes, an empty decision log and no stored closes."""
+    from data import rule_shadow_store as rss
+    from execution import rule_studies as rs
+    from settings import settings
+    from tests import test_rule_study_read_s4 as s4t
+
+    monkeypatch.setattr(settings, "OUTPUT_DIR", str(tmp_path))
+    q = rs.get_queued("s4_extended_hours_entries")
+    path = rs.activation_path(q.study_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"study_id": q.study_id, "start_date": s4t.START.isoformat(),
+                                "definition_identity": rs.definition_identity(q.definition)}))
+    defs, legs = s4t._study(n)
+
+    def read_frame(self, *a, **k):
+        ids = k.get("study_ids")
+        return legs if ids is None or q.study_id in ids else legs.iloc[0:0]
+
+    def read_deferrals(self, study_id=None, status=None, *, strict=False):
+        if deferrals_boom:
+            raise RuntimeError("deferrals table locked")
+        return defs
+
+    monkeypatch.setattr(rss.RuleShadowStore, "read_frame", read_frame)
+    monkeypatch.setattr(rss.RuleShadowStore, "read_deferrals", read_deferrals)
+    monkeypatch.setattr(rpt, "_load_closed_trades", lambda ids: s4t._real(legs))
+    monkeypatch.setattr(rpt, "_load_entry_decisions", lambda since: (pd.DataFrame(
+        columns=["strategy_id", "outcome", "session", "trading_date"]), None))
+    seen = {}
+    monkeypatch.setattr(rpt, "_load_leg_closes", lambda syms, since, today: seen.setdefault("closes", {}))
+    monkeypatch.setattr(rpt, "_today_et", lambda: s4t.TODAY)
+    return q.study_id, seen
+
+
+def test_main_s4_progress_prints_only_the_registered_fields(monkeypatch, tmp_path, capsys):
+    sid, seen = _s4_cli(monkeypatch, tmp_path, n=30)
+    assert rpt.main(["--study", sid]) == 0
+    out = capsys.readouterr().out
+    assert "Extended entries counted: 30 / 80 planned; pending B deferrals: 0." in out
+    assert "progress only" in out and "mean d" not in out and "agreement" not in out.lower()
+    assert "closes" not in seen  # stored closes are read only at the read point
+    assert not (tmp_path / "rule_studies" / f"{sid}_read.json").exists()
+
+
+def test_main_s4_freezes_the_read_once_and_reports_adopt(monkeypatch, tmp_path, capsys):
+    sid, seen = _s4_cli(monkeypatch, tmp_path)
+    assert rpt.main(["--study", sid, "--json"]) == 0
+    [rep] = json.loads(capsys.readouterr().out)
+    assert "closes" in seen
+    assert rep["kind"] == "deferral" and rep["results"]["B"]["verdict"] == "ADOPT"
+    assert rep["recommended_arm"] == "B" and rep["frozen_read_path"].endswith(f"{sid}_read.json")
+    frozen = (tmp_path / "rule_studies" / f"{sid}_read.json").read_text()
+    assert rpt.main(["--study", sid]) == 0
+    text = capsys.readouterr().out
+    assert "Frozen read of" in text and "verdict: ADOPT" in text and "report-only" in text
+    assert (tmp_path / "rule_studies" / f"{sid}_read.json").read_text() == frozen
+
+
+def test_main_s4_unreadable_deferrals_are_data_unavailable(monkeypatch, tmp_path, capsys):
+    sid, _seen = _s4_cli(monkeypatch, tmp_path, deferrals_boom=True)
+    assert rpt.main(["--study", sid]) == 2
+    out = capsys.readouterr().out
+    assert "DATA UNAVAILABLE" in out and "deferrals table locked" in out
+    assert not (tmp_path / "rule_studies" / f"{sid}_read.json").exists()
