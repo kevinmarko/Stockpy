@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 393,
+    "live_safe": 394,
     "no_op": 2,
     "restart_required": 82,
-    "total": 477
+    "total": 478
   },
   "dynamic_sites": [
     {
@@ -112,42 +112,49 @@
     {
       "expr": "getattr(live, name, None)",
       "file": "execution/rule_shadow.py",
-      "line": 391,
+      "line": 410,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings_obj, PAPER_REGIME_FLOOR_KEY, None)",
       "file": "execution/rule_studies.py",
-      "line": 119,
+      "line": 158,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings_obj, study.control_setting, None)",
       "file": "execution/rule_studies.py",
-      "line": 508,
+      "line": 805,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings_obj, field_name)",
       "file": "execution/rule_studies.py",
-      "line": 556,
+      "line": 853,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings_obj, name)",
       "file": "execution/rule_studies.py",
-      "line": 572,
+      "line": 869,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings_obj, PAPER_REGIME_VETO_KEY, False)",
       "file": "execution/rule_studies.py",
-      "line": 584,
+      "line": 881,
+      "resolved_by_factory": null,
+      "rules": []
+    },
+    {
+      "expr": "getattr(settings_obj, k, None)",
+      "file": "execution/rule_study_queue.py",
+      "line": 265,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -222,7 +229,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 492,
+  "files_scanned": 496,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MACRO_SCORE_PENALTY",
@@ -561,6 +568,7 @@
     "RULE_STUDIES_ENABLED",
     "RULE_STUDY_AUTO_ADOPT_ENABLED",
     "RULE_STUDY_MAX_UNIVERSE_SYMBOLS",
+    "RULE_STUDY_QUEUE_AUTO_ACTIVATE_ENABLED",
     "RUNTIME_FLAGS_REFRESH_ENABLED",
     "RUNTIME_FLAGS_REFRESH_INTERVAL_SECONDS",
     "SECTOR_HEAT_CACHE_TTL_SECONDS",
@@ -625,15 +633,15 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 1035,
+    "attr": 1038,
     "factory_param": 4,
-    "getattr_const": 454,
+    "getattr_const": 456,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 290,
     "factory_param": 4,
-    "getattr_const": 249,
+    "getattr_const": 250,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
