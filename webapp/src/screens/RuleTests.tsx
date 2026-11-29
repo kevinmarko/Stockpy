@@ -484,7 +484,7 @@ function StudyPane({
               : s.kind === "sizing"
                 ? "Position sizing (live Kelly weight vs the flat probe weight), shadow ledger"
                 : s.kind === "exit_rules"
-                  ? "Exit rules (the live exits vs a trailing stop and a time stop added to them), shadow ledger (report-only)"
+                  ? "Exit rules (the live exits vs a trailing stop and a time stop added to them), shadow ledger"
                   : s.kind}
         {" · "}
         <span style={MONO}>{s.doc_path}</span>

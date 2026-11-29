@@ -297,7 +297,9 @@ from activation.
     whose marks differ) appears only in the frozen read. The frozen read is stale if the arms, the exit
     profiles, the activation decision or k_act change.
   - **Adoption is report-only until the keys exist** (D2 S5 PR 3): an ADOPT is recorded as
-    `manual_adoption` and nothing is written.
+    `manual_adoption` and nothing is written. *(2026-11-29, batch review #12: superseded by the
+    adoption-keys note below. Since D2 S5 PR 3 an ADOPT writes the arm's paper-only key, and the read's
+    `adoption_note` names it.)*
   - **The detail page** (`GET /strategy/rule-studies/s5_exit_rules/detail`) withholds each entry's leg
     counts before the read, as well as every per-arm status: B and C can only close at or before A, so
     an entry with some legs closed and some open would name a divergent pair. Before activation the arm

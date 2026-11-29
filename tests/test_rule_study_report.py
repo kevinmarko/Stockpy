@@ -3267,7 +3267,7 @@ def test_main_s5_progress_prints_only_the_registered_fields(monkeypatch, tmp_pat
     assert not (tmp_path / "rule_studies" / f"{sid}_read.json").exists()
 
 
-def test_main_s5_freezes_the_read_once_and_reports_report_only(monkeypatch, tmp_path, capsys):
+def test_main_s5_freezes_the_read_once_and_names_the_adoption_key(monkeypatch, tmp_path, capsys):
     sid = _s5_cli(monkeypatch, tmp_path)
     assert rpt.main(["--study", sid, "--json"]) == 0
     [rep] = json.loads(capsys.readouterr().out)
@@ -3277,7 +3277,9 @@ def test_main_s5_freezes_the_read_once_and_reports_report_only(monkeypatch, tmp_
     frozen = (tmp_path / "rule_studies" / f"{sid}_read.json").read_text()
     assert rpt.main(["--study", sid]) == 0
     text = capsys.readouterr().out
-    assert "Frozen read of" in text and "verdict: ADOPT" in text and "report-only" in text
+    # S5's ADOPT writes a paper-only key since D2 S5 PR 3 (batch review #12, F5).
+    assert "Frozen read of" in text and "verdict: ADOPT" in text and "report-only" not in text
+    assert "arm B writes PAPER_PIPELINE_TRAILING_STOP_ENABLED=True" in text
     assert "time stops 120" in text and "marks check B vs A" in text
     assert (tmp_path / "rule_studies" / f"{sid}_read.json").read_text() == frozen
 

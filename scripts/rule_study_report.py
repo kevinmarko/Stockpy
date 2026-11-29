@@ -135,7 +135,9 @@ open legs marked at ``last_price``; the seeded sign-flip one-sided 97.5% lower
 bound (seed 20261127). Verdict order: SHADOW_INVALID -> UNDERPOWERED (freezes
 even with the agreement unavailable) -> pending -> ADOPT (bound > 0 and the
 arm's 5th-percentile trade no worse than A's; two ADOPTs: the higher bound) ->
-KEEP. Report-only until the adoption keys exist. A pending read prints no
+KEEP. An ADOPT writes the arm's one paper-only key (D2 S5 PR 3: B
+PAPER_PIPELINE_TRAILING_STOP_ENABLED, C PAPER_PIPELINE_TIME_STOP_SESSIONS,
+via ``rule_study_promotion``). A pending read prints no
 result. Method: the "Exit-rules studies" comment in
 ``execution/rule_study_read.py``.
 

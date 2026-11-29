@@ -384,3 +384,20 @@ before PR #1484 flagged `kelly_ledger_rows_not_corrected=N` instead of correctin
   run it with `--apply`; everything is written in one transaction. Tests:
   `tests/test_backfill_split_kelly_rows.py`.
 
+
+## Follow-up 2026-11-29: batch review #12 (exit-state marks and not-a-split events)
+
+Branch `batch-review-12-fixes`; walkthrough `.claude/batch_review_12_fixes_walkthrough.md`.
+* **Seed mark time (F2).** A `paper_position_exit_state` seed (S5's adoption keys, off by
+  default) was stamped `high_water_at = now`, so a pre-ex position first seeded after the ex-date
+  start but before the split was applied (FMP late) kept its old-basis mark while
+  `avg_entry_price` moved: a false `stop_trailing` close next cycle. The seed's mark time is now
+  its `entry_ts` (the planner passes it; `_seed_exit_state` defaults to it), so the split moves it.
+  A seed written after the split is applied is not divided again (the event row blocks re-apply).
+* **Not-a-split events (F3, F3b).** A spin-off or unrecognised `splitType` adjusts no position,
+  and now no exit-state mark and no open rule-shadow leg either (both used to be divided by the
+  factor, e.g. 6.665 for CTVA 1333:200). A real split moves exit-state marks only for the
+  strategies it actually applied to (`out["applied"]`).
+* **Not repaired.** Rule-shadow legs already divided by a past spin-off's factor (the
+  `paper_corporate_actions` row's `shadow_legs_adjusted` > 0 for a `spin-off` event) are not
+  repaired by this change; the live ledger is checked separately.

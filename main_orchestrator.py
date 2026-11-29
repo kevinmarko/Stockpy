@@ -1692,8 +1692,11 @@ def _plan_exit_rule_stops(
             mark: Optional[float] = entry
             if time_stop_sessions > 0:
                 due = time_stop_due(entry_ts, time_stop_sessions)
+            # The seed is the entry price as of entry: its mark time is the
+            # entry time, so a split applied later (FMP late) still moves it
+            # with avg_entry_price (batch review #12, F2).
             writes["seeds"].append({
-                "symbol": sym, "entry_ts": entry_ts, "high_water_price": entry,
+                "symbol": sym, "entry_ts": entry_ts, "high_water_price": entry, "high_water_at": entry_ts,
                 "time_stop_sessions": time_stop_sessions if (time_stop_sessions > 0 and due is not None) else None,
                 "time_stop_due_date": due.isoformat() if due is not None else None,
             })

@@ -244,9 +244,14 @@ def test_adopt_and_keep_with_the_recommended_arm():
     assert rep["recommended_arm"] == "B"
     assert b["multiple"] == K_ACT and b["exit_profile"] == {"trailing": True, "time_stop_sessions": None}
     assert b["lower_bound_level"] == pytest.approx(0.975) and b["pairs"] == 120
-    assert "report-only" in rep["adoption_note"]
+    # S5's ADOPT writes one paper-only key since D2 S5 PR 3 (#1559): the note names them (batch review #12, F5).
+    note = rep["adoption_note"]
+    assert "report-only" not in note
+    assert "PAPER_PIPELINE_TRAILING_STOP_ENABLED=True" in note and "PAPER_PIPELINE_TIME_STOP_SESSIONS=20" in note
+    assert "paper only" in note and "--rollback" in note
     text = rpt.format_report(rep)
-    assert "verdict: ADOPT" in text and "Recommended arm: B" in text and "report-only" in text
+    assert "verdict: ADOPT" in text and "Recommended arm: B" in text and "report-only" not in text
+    assert "PAPER_PIPELINE_TRAILING_STOP_ENABLED=True" in text
 
 
 def test_two_adopt_arms_recommend_the_higher_lower_bound():

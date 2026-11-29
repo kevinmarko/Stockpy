@@ -1966,7 +1966,12 @@ class PaperAccountStore:
             sessions = r.get("time_stop_sessions")
             values = {
                 "strategy_id": str(strategy_id), "symbol": str(r["symbol"]).upper(), "entry_ts": ts,
-                "high_water_price": px, "high_water_at": _naive_utc_or_none(r.get("high_water_at")) or now,
+                # The seed is the entry price as of entry, so its mark time is
+                # the entry time (never ``now``): a pre-ex position first
+                # seeded after the ex-date start but before the split is
+                # applied must still be moved by ``_adjust_exit_state_for_split``
+                # (batch review #12, F2).
+                "high_water_price": px, "high_water_at": _naive_utc_or_none(r.get("high_water_at")) or ts,
                 "guard_skips": 0,
                 "time_stop_sessions": int(sessions) if isinstance(sessions, int) and not isinstance(sessions, bool)
                 else None,
@@ -4108,22 +4113,30 @@ class PaperAccountStore:
         )
         return int(res.rowcount or 0)
 
-    def _adjust_exit_state_for_split(self, session, symbol: str, ratio: float, ex_start: datetime) -> int:
+    def _adjust_exit_state_for_split(self, session, symbol: str, ratio: float, ex_start: datetime,
+                                     strategy_ids: Iterable[str]) -> int:
         """``paper_position_exit_state`` marks of ``symbol``'s entries made
         before the ex-date start, last raised before it, move to the new share
         basis (``high_water_price / r``), in the caller's transaction, as the
         position's ``avg_entry_price`` does. Left alone, a 4:1 split would
         read every post-split price as far below the mark and trip the
-        trailing stop. Returns rows changed (0 when the table is absent)."""
-        if not self._has_table(PaperPositionExitState.__tablename__):
+        trailing stop. Only ``strategy_ids`` (the strategies whose position
+        this split actually adjusted, ``apply_split``'s ``applied``) move: a
+        skipped position stays on its old basis, so its mark does too (batch
+        review #12, F3). Returns rows changed (0 when the table is absent or
+        no strategy was adjusted)."""
+        sids = sorted({str(s) for s in strategy_ids})
+        if not sids or not self._has_table(PaperPositionExitState.__tablename__):
             return 0
+        from sqlalchemy import bindparam
+
         res = session.execute(
             text(
                 "UPDATE paper_position_exit_state SET high_water_price = high_water_price / :r "
                 "WHERE symbol = :s AND entry_ts < :ex AND high_water_price IS NOT NULL "
-                "AND (high_water_at IS NULL OR high_water_at < :ex)"
-            ),
-            {"r": float(ratio), "s": symbol, "ex": self._bind_ts(ex_start)},
+                "AND (high_water_at IS NULL OR high_water_at < :ex) AND strategy_id IN :sids"
+            ).bindparams(bindparam("sids", expanding=True)),
+            {"r": float(ratio), "s": symbol, "ex": self._bind_ts(ex_start), "sids": sids},
         )
         return int(res.rowcount or 0)
 
@@ -4410,8 +4423,17 @@ class PaperAccountStore:
                         continue
                     self._apply_split_to_strategy(session, sym, ex, ex_start, ratio, sid, pos, now, out,
                                                   type_note=st_note)
-                out["shadow_legs"] = self._adjust_shadow_legs_for_split(session, sym, ratio, ex_start)
-                out["exit_state_rows"] = self._adjust_exit_state_for_split(session, sym, ratio, ex_start)
+                # A not-a-split event (spin-off, unrecognised type) adjusts no
+                # position, so it moves no shadow leg and no exit-state mark
+                # either (batch review #12, F3 / F3b): dividing them by a
+                # spin-off's factor would put them on a basis nothing else uses.
+                if not_a_split:
+                    out["shadow_legs"] = 0
+                    out["exit_state_rows"] = 0
+                else:
+                    out["shadow_legs"] = self._adjust_shadow_legs_for_split(session, sym, ratio, ex_start)
+                    out["exit_state_rows"] = self._adjust_exit_state_for_split(
+                        session, sym, ratio, ex_start, [a["strategy_id"] for a in out["applied"]])
                 event.positions_applied = len(out["applied"])
                 event.positions_skipped = len(out["skipped"])
                 event.shadow_legs_adjusted = out["shadow_legs"]
