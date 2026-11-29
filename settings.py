@@ -655,6 +655,45 @@ class Settings(BaseSettings):
             "positive, the probe otherwise."
         ),
     )
+    # 2026-11-29 (study automation D2 S5 PR 3): rule study S5's two adoption
+    # keys (arm B, arm C). Both default to the control (off): only an S5 ADOPT
+    # (rule-study promotion, audit row, --rollback) or the operator turns one on.
+    PAPER_PIPELINE_TRAILING_STOP_ENABLED: bool = Field(
+        default=False,
+        description=(
+            "PAPER ONLY, main_pipeline only; the advisory path and the Robinhood queue "
+            "never read it. When on, every main_pipeline paper position also gets a "
+            "trailing stop at its high-water mark - PAPER_PIPELINE_ATR_STOP_MULTIPLE x ATR "
+            "(the ATR stop's ATR choice and bad-price guard; no trailing stop while the "
+            "multiple is 0), checked after the signal exits and the fixed ATR stop "
+            "(close_reason 'stop_trailing'; the stop re-entry cooldown covers it). The mark "
+            "starts at the entry price (a position held before the key turned on starts "
+            "there too) and is raised after each cycle's exit check by the cycle's "
+            "fill-usable price (the extended-hours bid included, never the stop-check bid), "
+            "behind the guard; it is kept in paper_position_exit_state. An unreadable state "
+            "means no trailing or time stops that cycle (fail closed). Rule study S5's arm B "
+            "(docs/experiments/s5_exit_rules.md); its ADOPT writes True. False (default) = "
+            "today's exits."
+        ),
+    )
+    PAPER_PIPELINE_TIME_STOP_SESSIONS: int = Field(
+        default=0,
+        ge=0,
+        le=260,
+        description=(
+            "PAPER ONLY, main_pipeline only; the advisory path and the Robinhood queue "
+            "never read it. When > 0, a main_pipeline paper position is closed "
+            "(close_reason 'time_stop') on the first cycle, in any paper session, on or "
+            "after the Nth NYSE session after its entry session (the entry's ET date is "
+            "session 0; a half day counts as one), after the signal exits and the price "
+            "stops, at a usable price inside the bad-price guard; otherwise it waits for a "
+            "later cycle (the wait is counted). An unknown calendar or a position with no "
+            "recorded entry time gets no time stop (never a weekday count). Never on the "
+            "extended session's old quote, and not covered by the stop re-entry cooldown. "
+            "Rule study S5's arm C (docs/experiments/s5_exit_rules.md); its ADOPT writes 20. "
+            "0 (default) = off."
+        ),
+    )
     # 2026-11-23 (paper-pipeline-loosen-gates): the operator wants main_pipeline
     # trading far more on paper so outcomes can be measured in every regime.
     PAPER_PIPELINE_SKIP_REGIME_GATES: bool = Field(
@@ -737,8 +776,9 @@ class Settings(BaseSettings):
         description=(
             "Paper ledger only, and consulted ONLY while PAPER_PIPELINE_ATR_STOP_MULTIPLE "
             "> 0 (it is by default): after a "
-            "main_pipeline position is closed by the ATR stop (close_reason 'stop_atr') on "
-            "US/Eastern day D, new BUYs of that symbol are withheld through day D + this "
+            "main_pipeline position is closed by the ATR stop (close_reason 'stop_atr'; "
+            "also 'stop_trailing' while PAPER_PIPELINE_TRAILING_STOP_ENABLED is on, never "
+            "'time_stop') on US/Eastern day D, new BUYs of that symbol are withheld through day D + this "
             "many days, so a name whose row still says BUY is not re-bought the next "
             "cycle. If the stop history can't be read, no new BUYs that cycle (fail "
             "closed). 0 = no cooldown. Default 0 (off) since 2026-11-25, operator: no entry "

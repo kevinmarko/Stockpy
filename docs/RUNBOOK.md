@@ -1710,8 +1710,9 @@ in that order (`execution/rule_studies.py::STUDY_QUEUE`). The daily rule-evidenc
   nothing (no audit row). `is_settled(s4_extended_hours_entries)` therefore stays False ("its promotion
   is still pending") forever. That is harmless: nothing waits on S4 (`waits_for` names only S2, for S5),
   and S4's slot frees when its read freezes, whatever the verdict. Applying it is a code PR (one new
-  paper-only `PAPER_PIPELINE_*` key) and the operator's call (§3.28). S5's ADOPT is report-only the
-  same way until its adoption keys exist (D2 S5 PR 3); nothing queues behind S5 (§3.30).
+  paper-only `PAPER_PIPELINE_*` key) and the operator's call (§3.28). S5's ADOPT is applied (one of
+  its two paper-only adoption keys, D2 S5 PR 3, §3.31), so it settles on its terminal row; nothing
+  queues behind S5 (§3.30).
 
 ```bash
 python scripts/rule_study_queue.py --status    # slots and queue, writes nothing
@@ -1885,8 +1886,76 @@ C short of 25 waits for the hard stop, for B too. At the read point:
   5th-percentile trades and the verdict (SHADOW_INVALID, UNDERPOWERED, ADOPT, KEEP), then the exploratory
   lines (closes by session and reason, time stops and their waits, the mark's guard skips, and the
   non-divergent pairs whose marks differ, which should read 0).
-- **ADOPT is a recommendation only until the adoption keys exist** (D2 S5 PR 3): the promotion prints
-  `manual_adoption` and writes nothing. Never edit `.env` or the runtime flags for it.
+- **ADOPT** writes one of S5's two paper-only adoption keys (D2 S5 PR 3; §3.31). Never edit `.env` or
+  the runtime flags for it by hand.
+
+### 3.31 S5's adoption keys: the live trailing stop and time stop (`paper_position_exit_state`, D2 S5 PR 3)
+
+S5 (`docs/experiments/s5_exit_rules.md`) measures two exits added to main_pipeline's live ones (the signal
+exits and the fixed ATR stop). Its ADOPT writes one of two paper-only keys, both **off by default** and both
+`DANGEROUS_KEYS` members (typed confirmation in any settings editor):
+
+| Key | Arm | Written by an ADOPT | Live effect (main_pipeline paper positions only) |
+|---|---|---|---|
+| `PAPER_PIPELINE_TRAILING_STOP_ENABLED` | B | `True` | closes `stop_trailing` at the high-water mark − `PAPER_PIPELINE_ATR_STOP_MULTIPLE` × ATR |
+| `PAPER_PIPELINE_TIME_STOP_SESSIONS` | C | `20` | closes `time_stop` on the first cycle on or after the 20th NYSE session after entry |
+
+Neither key is ever read by the advisory path or the Robinhood queue (`tests/test_execute_broker_orders_s5_exit_rules.py`
+pins it). With both off, `_execute_broker_orders` reads and writes nothing new and its orders are unchanged.
+
+**How it runs each cycle (a key on).** After the signal exits and the ATR stop, for every held main_pipeline
+position neither closed, in this order: the trailing stop (on the same row the ATR stop used, with its ATR
+choice and bad-price guard; an extended-hours name with no fill-usable bid is judged on its stop-check bid,
+detection only), then the time stop (at a usable fill price inside the guard; otherwise it waits and
+`time_stop_wait_cycles` goes up by one). A triggered exit is a full URGENT SELL routed like the ATR stop; in
+pre/post it is a LIMIT a buffer below the bid, and only the trailing stop may fall back to the session's
+standing quote (never the time stop). Then the mark is raised for positions still held, from the fill price
+only (the extended-hours bid included, never the stop-check bid), behind the guard (a guard-failing price
+bumps `guard_skips`). The stop re-entry cooldown covers `stop_trailing`, not `time_stop` (operator N3).
+
+**The state.** `paper_position_exit_state` (`quant_platform.db`), one row per `(strategy_id, symbol,
+entry_ts)`: a reopened position starts fresh. A stock split moves the mark to the new share basis. The
+cycle's `Exit-rule stops on (...)` line in `logs/investyo.log` gives the counts (seeded, marks raised,
+guard skips, waits, the honest gaps) and what triggered; `Exit state written: {...}` the rows written.
+
+```bash
+sqlite3 ~/.stockpy_local/quant_platform.db \
+  "SELECT symbol, entry_ts, high_water_price, guard_skips, time_stop_due_date, time_stop_wait_cycles
+     FROM paper_position_exit_state WHERE strategy_id='main_pipeline' ORDER BY symbol"
+```
+
+**Fail closed.** An unreadable state means no trailing or time stops that cycle (logged at WARNING; the
+signal exits and the ATR stop still run; a mark is never guessed). A position with no recorded entry time
+(a legacy row) or an unknown NYSE calendar gets no time stop (counted, never a weekday count). The trailing
+stop needs `PAPER_PIPELINE_ATR_STOP_MULTIPLE` > 0 (its distance; a WARNING says so otherwise). A failed
+write leaves the marks where they were (the next level is looser, never tighter). A dry run, a synthetic or
+abandoned cycle, or a call without the persist gate writes nothing.
+
+**The first cycle after an adoption (operator N2).** The rule applies to every open main_pipeline position,
+as measured. The trailing stop closes nothing on its first cycle (each mark starts at the entry price, so the
+first trailing level is the fixed stop) and then ratchets. The time stop closes, on its first cycle, every
+position already past its due date (at a usable price): **the ADOPT push alert lists them** (and any legacy
+position it never stops).
+
+**Adoption conditions** (§3.21 for the rest): `baseline_changed` when the live ATR multiple is no longer
+the one in force at S5's activation (k_act), or when the other S5 key is on (B and C combined was not
+tested); deferred (`other_study_unsettled`) while any other study is unsettled, since both keys are in every
+study's control keys. S5 itself pauses (`exit_rule_key_on:<KEY>`) while either key is on.
+
+**Unguarded: a key set by hand while S4 or S6 collects (operator N1, 2026-11-29).** S4 and S6 are NOT paused
+when a key is on. Their arm-A legs model only the signal exit and the fixed stop, so a hand-set trailing or
+time stop makes live diverge from them and their shadow agreement can drift toward `SHADOW_INVALID`. Do not
+set either key by hand while S4 or S6 is collecting; an S5 adoption itself waits for them.
+
+**Undo.**
+
+```bash
+python scripts/rule_study_promotion.py --status            # find the applied row's id
+python scripts/rule_study_promotion.py --rollback <id>     # restores the previous override (or removes it)
+```
+
+The closes these keys make are real main_pipeline paper trades: they count toward the feature-freeze trade
+count and Kelly like any live exit. A rollback stops new ones; it does not undo closes already made.
 
 ## 4. Contacts
 

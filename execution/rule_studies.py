@@ -51,8 +51,10 @@ Five kinds of study exist:
   built; its registered definition is ``STUDY_QUEUE[2].definition`` and it
   activates from the queue after S6, once S2 has settled, when a slot frees
   (never while the live multiple is unusable: ``rule_study_queue``'s
-  ``control_unavailable``). Its ADOPT is report-only until the adoption keys
-  exist (D2 S5 PR 3): ``rule_study_promotion`` records ``manual_adoption``.
+  ``control_unavailable``). Its ADOPT writes one paper-only key (D2 S5 PR 3,
+  ``rule_study_promotion``): arm B ``PAPER_PIPELINE_TRAILING_STOP_ENABLED``,
+  arm C ``PAPER_PIPELINE_TIME_STOP_SESSIONS``; it pauses while either is on
+  (:func:`exit_rule_key_pause`).
 
 A study
 **pauses** (no NEW legs; existing legs still run to exit) while the live
@@ -169,6 +171,15 @@ EXIT_RULES_MULTIPLE_KEY = "PAPER_PIPELINE_ATR_STOP_MULTIPLE"
 #: numbers"), not a tunable. The definition's profile and its arm label both
 #: take it from here.
 S5_TIME_STOP_SESSIONS = 20
+#: S5's two paper-only adoption keys (D2 S5 PR 3; plan section 5.1): arm B's
+#: trailing stop and arm C's time stop on main_pipeline's live paper exits.
+EXIT_RULES_TRAILING_KEY = "PAPER_PIPELINE_TRAILING_STOP_ENABLED"
+EXIT_RULES_TIME_STOP_KEY = "PAPER_PIPELINE_TIME_STOP_SESSIONS"
+#: An exit-rules study (S5) while either adoption key is on: arm A (the
+#: signal exit and the fixed stop) no longer replicates live, so no new legs
+#: (``exit_rule_key_on:<KEY>``; the #1552 ``flat_probe_sizing_on`` pattern).
+#: S4 and S6 are NOT paused on these keys (operator, N1, 2026-11-29).
+PAUSE_EXIT_RULE_KEY_ON = "exit_rule_key_on"
 
 _CONTROL_TOL = 1e-9
 
@@ -1190,6 +1201,8 @@ def pause_reason(study: RuleStudy, settings_obj: Any = None) -> Optional[str]:
     An exit-rules study (S5) takes the generic compare below against its
     RESOLVED arms, i.e. against k_act, the multiple in force at activation
     (operator answer 1, 2026-11-29); its open legs keep their stored k_act.
+    It then pauses while either of its own adoption keys is on
+    (:func:`exit_rule_key_pause`, D2 S5 PR 3).
     Otherwise paused when the live control setting is missing, non-finite, <= 0 or
     differs from arm A's registered value; for an entry study also while any
     live entry rule or the regime handling differs from arm A's profile
@@ -1220,9 +1233,28 @@ def pause_reason(study: RuleStudy, settings_obj: Any = None) -> Optional[str]:
             )
         if study.kind == KIND_ENTRY:
             return _entry_pause_reason(study, settings_obj)
+        if study.kind == KIND_EXIT_RULES:
+            return exit_rule_key_pause(settings_obj)
         return None
     except Exception:  # noqa: BLE001 -- fail closed
         return PAUSE_CONTROL_UNAVAILABLE
+
+
+def exit_rule_key_pause(settings_obj: Any) -> Optional[str]:
+    """An exit-rules study's (S5) pause on its own adoption keys, after the
+    generic compare: ``exit_rule_key_on:<KEY>`` while
+    ``PAPER_PIPELINE_TRAILING_STOP_ENABLED`` is True or
+    ``PAPER_PIPELINE_TIME_STOP_SESSIONS`` is > 0 (set by hand mid-collection:
+    an ADOPT freezes the read first, so the study is already settling when the
+    key flips), and also while either reads as something other than its type
+    (fail closed). A missing attribute reads as off. None otherwise."""
+    trailing = getattr(settings_obj, EXIT_RULES_TRAILING_KEY, False)
+    if trailing is True or not isinstance(trailing, bool):
+        return f"{PAUSE_EXIT_RULE_KEY_ON}:{EXIT_RULES_TRAILING_KEY}"
+    sessions = getattr(settings_obj, EXIT_RULES_TIME_STOP_KEY, 0)
+    if isinstance(sessions, bool) or not isinstance(sessions, int) or sessions != 0:
+        return f"{PAUSE_EXIT_RULE_KEY_ON}:{EXIT_RULES_TIME_STOP_KEY}"
+    return None
 
 
 def hard_stop_date(study: Any) -> Optional[date]:

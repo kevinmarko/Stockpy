@@ -17,7 +17,7 @@ from datetime import datetime, timezone, date
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 
-from sqlalchemy import Boolean, Column, FetchedValue, Integer, String, Float, DateTime, case, inspect, literal, text, Text, func
+from sqlalchemy import Boolean, Column, FetchedValue, Integer, String, Float, DateTime, UniqueConstraint, case, inspect, literal, text, Text, func
 from sqlalchemy.orm import declarative_base, defer, deferred, sessionmaker, undefer
 
 from db_config import resolve_database_url, create_db_engine, session_scope
@@ -636,6 +636,51 @@ class PaperTradeExclusion(Base):
     created_at = Column(DateTime, nullable=False)
     resolved_at = Column(DateTime, nullable=True)
     resolution = Column(Text, nullable=True)
+
+
+class PaperPositionExitState(Base):
+    """Per-entry exit state of an open paper position for rule study S5's
+    adoption keys (``PAPER_PIPELINE_TRAILING_STOP_ENABLED`` /
+    ``PAPER_PIPELINE_TIME_STOP_SESSIONS``; D2 S5 PR 3, plan section 5.3).
+
+    One row per ``(strategy_id, symbol, entry_ts)``: a position reopened
+    from flat has a new ``entry_ts`` and starts fresh. Written only by
+    ``main_orchestrator._execute_broker_orders`` for main_pipeline, only
+    while a key is on, behind the cycle's persist gate. A side table, not
+    ``paper_positions`` columns: that table's migration history is delicate
+    (``_migrate_paper_positions_schema``) and this state is per entry.
+
+    * ``high_water_price`` / ``high_water_at``: the trailing stop's mark,
+      seeded at the entry price, only ever raised (a guard-failing price
+      bumps ``guard_skips`` instead). A split moves it to the new share basis
+      (``_adjust_exit_state_for_split``).
+    * ``time_stop_sessions`` / ``time_stop_due_date``: the session count the
+      due date (an ET date) was computed for; NULL due = calendar unknown,
+      recomputed next cycle. A changed count recomputes it.
+    * ``time_stop_wait_cycles``: cycles a due time stop waited for a usable,
+      guard-passing price (operator answer 4)."""
+    __tablename__ = "paper_position_exit_state"
+    __table_args__ = (
+        UniqueConstraint("strategy_id", "symbol", "entry_ts", name="uq_paper_position_exit_state_entry"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    strategy_id = Column(String(100), nullable=False)
+    symbol = Column(String(64), nullable=False)
+    entry_ts = Column(DateTime, nullable=False)
+    high_water_price = Column(Float, nullable=True)
+    high_water_at = Column(DateTime, nullable=True)
+    guard_skips = Column(Integer, nullable=False, default=0)
+    time_stop_sessions = Column(Integer, nullable=True)
+    time_stop_due_date = Column(String(10), nullable=True)
+    time_stop_wait_cycles = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime, nullable=False)
+    updated_at = Column(DateTime, nullable=False)
+
+
+#: ``PaperAccountStore.exit_state`` field names (one dict per open position).
+EXIT_STATE_FIELDS = ("high_water_price", "high_water_at", "guard_skips", "time_stop_sessions",
+                     "time_stop_due_date", "time_stop_wait_cycles")
 
 
 _OPTION_SYMBOL_REGEX = re.compile(
@@ -1823,28 +1868,233 @@ class PaperAccountStore:
         return out
 
     def symbols_closed_with_reason_since(
-        self, strategy_id: str, close_reason: str, since_utc: datetime
+        self, strategy_id: str, close_reason: Any, since_utc: datetime
     ) -> set:
         """Upper-cased symbols of ``paper_closed_trades`` rows tagged
         ``strategy_id`` with ``close_reason`` and ``exit_ts >= since_utc``
-        (naive UTC, like the column).
+        (naive UTC, like the column). ``close_reason`` is one reason (a str:
+        the original equality query) or several (any iterable of str: an IN
+        query; the stop re-entry cooldown with the trailing stop on).
 
         Database only. Raises on a database error (callers fail closed); only a
         table that genuinely does not exist means the empty set.
         """
         if self._readonly and not inspect(self.engine).has_table("paper_closed_trades"):
             return set()
+        if isinstance(close_reason, str):
+            reason_filter = PaperClosedTrade.close_reason == close_reason
+        else:
+            reasons = sorted({str(r) for r in close_reason})
+            if not reasons:
+                return set()
+            reason_filter = PaperClosedTrade.close_reason.in_(reasons)
         with session_scope(self.Session) as session:
             rows = (
                 session.query(PaperClosedTrade.symbol)
                 .filter(
                     PaperClosedTrade.strategy_id == strategy_id,
-                    PaperClosedTrade.close_reason == close_reason,
+                    reason_filter,
                     PaperClosedTrade.exit_ts >= since_utc,
                 )
                 .all()
             )
         return {str(r[0]).upper() for r in rows if r[0]}
+
+    # -- rule study S5's adoption keys: per-entry exit state ------------------
+    # (paper_position_exit_state; D2 S5 PR 3, plan section 5.3). Every write
+    # is idempotent: seeds insert-or-ignore, the mark only rises, a due date is
+    # set only while missing or computed for another session count.
+
+    def exit_state(self, strategy_id: str) -> Dict[str, Dict[str, Any]]:
+        """``{SYMBOL: {"entry_ts", "avg_entry_price", "qty", "state"}}`` for
+        every open position tagged ``strategy_id``, in one read of each table.
+        ``state`` is that entry's exit-state row (:data:`EXIT_STATE_FIELDS`)
+        or None when it has none yet (or ``entry_ts`` is unknown, a legacy
+        row: such a position can never have one). A row of an earlier entry of
+        the same symbol never matches (keyed on ``entry_ts``).
+
+        Strict: raises on a database error (the caller then places no
+        trailing or time stop that cycle, fail closed). A read-only store on a
+        database without ``paper_positions`` reads no positions; without the
+        exit-state table, every ``state`` is None."""
+        insp = inspect(self.engine)
+        if not insp.has_table("paper_positions"):
+            return {}
+        has_state = insp.has_table(PaperPositionExitState.__tablename__)
+        out: Dict[str, Dict[str, Any]] = {}
+        with session_scope(self.Session) as session:
+            rows = (
+                session.query(PaperPosition.symbol, PaperPosition.entry_ts, PaperPosition.avg_entry_price,
+                              PaperPosition.qty)
+                .filter(PaperPosition.qty != 0, PaperPosition.strategy_id == strategy_id)
+                .all()
+            )
+            for sym, ts, avg, qty in rows:
+                if not sym:
+                    continue
+                out[str(sym).upper()] = {"entry_ts": _naive_utc_or_none(ts), "avg_entry_price": avg,
+                                         "qty": qty, "state": None}
+            if not out or not has_state:
+                return out
+            state_rows = (
+                session.query(PaperPositionExitState)
+                .filter(PaperPositionExitState.strategy_id == strategy_id,
+                        PaperPositionExitState.symbol.in_(sorted(out)))
+                .all()
+            )
+            for r in state_rows:
+                pos = out.get(str(r.symbol).upper())
+                if pos is None or pos["entry_ts"] is None or _naive_utc_or_none(r.entry_ts) != pos["entry_ts"]:
+                    continue
+                pos["state"] = {f: getattr(r, f) for f in EXIT_STATE_FIELDS}
+        return out
+
+    def _exit_state_where(self, table: Any, strategy_id: str, symbol: str, entry_ts: datetime) -> List[Any]:
+        return [table.c.strategy_id == str(strategy_id), table.c.symbol == str(symbol).upper(),
+                table.c.entry_ts == _naive_utc_or_none(entry_ts)]
+
+    def _seed_exit_state(self, conn: Any, strategy_id: str, rows: Iterable[Mapping[str, Any]],
+                         now: datetime) -> int:
+        table = PaperPositionExitState.__table__
+        n = 0
+        dialect = conn.dialect.name
+        for r in rows:
+            ts = _naive_utc_or_none(r.get("entry_ts"))
+            px = _positive_finite(r.get("high_water_price"))
+            if ts is None or px is None or not r.get("symbol"):
+                continue
+            sessions = r.get("time_stop_sessions")
+            values = {
+                "strategy_id": str(strategy_id), "symbol": str(r["symbol"]).upper(), "entry_ts": ts,
+                "high_water_price": px, "high_water_at": _naive_utc_or_none(r.get("high_water_at")) or now,
+                "guard_skips": 0,
+                "time_stop_sessions": int(sessions) if isinstance(sessions, int) and not isinstance(sessions, bool)
+                else None,
+                "time_stop_due_date": (str(r["time_stop_due_date"])[:10] if r.get("time_stop_due_date") else None),
+                "time_stop_wait_cycles": 0, "created_at": now, "updated_at": now,
+            }
+            if dialect in ("sqlite", "postgresql"):
+                if dialect == "sqlite":
+                    from sqlalchemy.dialects.sqlite import insert as d_insert
+                else:
+                    from sqlalchemy.dialects.postgresql import insert as d_insert
+                res = conn.execute(d_insert(table).values(**values).on_conflict_do_nothing())
+                n += int(res.rowcount or 0)
+                continue
+            where = self._exit_state_where(table, strategy_id, values["symbol"], ts)
+            if conn.execute(table.select().with_only_columns(table.c.id).where(*where).limit(1)).first():
+                continue
+            conn.execute(table.insert().values(**values))
+            n += 1
+        return n
+
+    def _raise_high_water(self, conn: Any, strategy_id: str, entries: Iterable[Any], now: datetime) -> int:
+        table = PaperPositionExitState.__table__
+        n = 0
+        for symbol, entry_ts, price in entries:
+            px = _positive_finite(price)
+            if px is None or _naive_utc_or_none(entry_ts) is None:
+                continue
+            where = self._exit_state_where(table, strategy_id, symbol, entry_ts)
+            stmt = (table.update()
+                    .where(*where, (table.c.high_water_price.is_(None)) | (table.c.high_water_price < px))
+                    .values(high_water_price=px, high_water_at=now, updated_at=now))
+            n += int(conn.execute(stmt).rowcount or 0)
+        return n
+
+    def _bump_exit_counter(self, conn: Any, column: str, strategy_id: str, keys: Iterable[Any],
+                           now: datetime) -> int:
+        table = PaperPositionExitState.__table__
+        col = table.c[column]
+        n = 0
+        for symbol, entry_ts in keys:
+            if _naive_utc_or_none(entry_ts) is None:
+                continue
+            stmt = (table.update().where(*self._exit_state_where(table, strategy_id, symbol, entry_ts))
+                    .values({column: func.coalesce(col, 0) + 1, "updated_at": now}))
+            n += int(conn.execute(stmt).rowcount or 0)
+        return n
+
+    def _set_time_stop_due(self, conn: Any, strategy_id: str, entries: Iterable[Any], now: datetime) -> int:
+        table = PaperPositionExitState.__table__
+        n = 0
+        for symbol, entry_ts, sessions, due in entries:
+            if _naive_utc_or_none(entry_ts) is None or isinstance(sessions, bool) or not isinstance(sessions, int):
+                continue
+            due_s = str(due)[:10] if due else None
+            if due_s is None:
+                continue  # unknown calendar: stays NULL, recomputed next cycle
+            where = self._exit_state_where(table, strategy_id, symbol, entry_ts)
+            stale = (table.c.time_stop_due_date.is_(None) | table.c.time_stop_sessions.is_(None)
+                     | (table.c.time_stop_sessions != sessions))
+            stmt = (table.update().where(*where, stale)
+                    .values(time_stop_sessions=sessions, time_stop_due_date=due_s, updated_at=now))
+            n += int(conn.execute(stmt).rowcount or 0)
+        return n
+
+    def _exit_state_write(self, fn: Any, *args: Any, now: Optional[datetime] = None) -> int:
+        if self._readonly:
+            raise RuntimeError("Cannot write the paper exit state in readonly mode.")
+        at = _naive_utc_or_none(now) or datetime.now(timezone.utc).replace(tzinfo=None)
+        with self.engine.begin() as conn:
+            return int(fn(conn, *args, at) or 0)
+
+    def seed_exit_state(self, strategy_id: str, rows: Iterable[Mapping[str, Any]], *,
+                        now: Optional[datetime] = None) -> int:
+        """Insert-or-ignore one exit-state row per ``{"symbol", "entry_ts",
+        "high_water_price", "time_stop_sessions", "time_stop_due_date"}``
+        (the mark seeded at the entry price; a row whose entry time or price
+        is unusable is skipped). Returns rows inserted."""
+        return self._exit_state_write(self._seed_exit_state, strategy_id, list(rows), now=now)
+
+    def raise_high_water(self, strategy_id: str, entries: Iterable[Any], *,
+                         now: Optional[datetime] = None) -> int:
+        """Raise each ``(symbol, entry_ts, price)`` entry's mark to ``price``
+        only when it is higher (rise-only, so a re-run is a no-op). Returns
+        rows raised."""
+        return self._exit_state_write(self._raise_high_water, strategy_id, list(entries), now=now)
+
+    def bump_exit_guard_skips(self, strategy_id: str, keys: Iterable[Any], *,
+                              now: Optional[datetime] = None) -> int:
+        """``guard_skips += 1`` for each ``(symbol, entry_ts)``."""
+        return self._exit_state_write(
+            lambda conn, sid, ks, at: self._bump_exit_counter(conn, "guard_skips", sid, ks, at),
+            strategy_id, list(keys), now=now)
+
+    def set_time_stop_due(self, strategy_id: str, entries: Iterable[Any], *,
+                          now: Optional[datetime] = None) -> int:
+        """Store each ``(symbol, entry_ts, sessions, due)`` entry's due date,
+        only while it is missing or was computed for another session count. A
+        None ``due`` (calendar unknown) writes nothing. Returns rows set."""
+        return self._exit_state_write(self._set_time_stop_due, strategy_id, list(entries), now=now)
+
+    def bump_time_stop_wait(self, strategy_id: str, keys: Iterable[Any], *,
+                            now: Optional[datetime] = None) -> int:
+        """``time_stop_wait_cycles += 1`` for each ``(symbol, entry_ts)``."""
+        return self._exit_state_write(
+            lambda conn, sid, ks, at: self._bump_exit_counter(conn, "time_stop_wait_cycles", sid, ks, at),
+            strategy_id, list(keys), now=now)
+
+    def apply_exit_state_cycle(self, strategy_id: str, *, seeds: Iterable[Mapping[str, Any]] = (),
+                               due_dates: Iterable[Any] = (), raises: Iterable[Any] = (),
+                               guard_skips: Iterable[Any] = (), waits: Iterable[Any] = (),
+                               now: Optional[datetime] = None) -> Dict[str, int]:
+        """One cycle's exit-state writes in ONE transaction, in order: seeds,
+        due dates, mark raises, guard skips, time-stop waits (the methods
+        above). A failure writes none of them (the caller logs it; the next
+        cycle's stop is then at most slightly looser, never tighter than
+        measured). Returns the per-kind row counts."""
+        if self._readonly:
+            raise RuntimeError("Cannot write the paper exit state in readonly mode.")
+        at = _naive_utc_or_none(now) or datetime.now(timezone.utc).replace(tzinfo=None)
+        with self.engine.begin() as conn:
+            return {
+                "seeded": self._seed_exit_state(conn, strategy_id, list(seeds), at),
+                "due_set": self._set_time_stop_due(conn, strategy_id, list(due_dates), at),
+                "raised": self._raise_high_water(conn, strategy_id, list(raises), at),
+                "guard_skips": self._bump_exit_counter(conn, "guard_skips", strategy_id, list(guard_skips), at),
+                "waits": self._bump_exit_counter(conn, "time_stop_wait_cycles", strategy_id, list(waits), at),
+            }
 
     def get_open_positions(self) -> List[PositionSnapshot]:
         if self._readonly:
@@ -3828,15 +4078,50 @@ class PaperAccountStore:
         stop. Returns legs changed (0 when the table is not in this DB)."""
         if not self._has_table("rule_shadow_legs"):
             return 0
+        # S5 legs' high-water mark (rule_shadow_store's added column, D2 S5
+        # PR 1) moves too when it was last raised before the ex-date: left
+        # alone it reads every post-split price as far below the mark and
+        # trips arm B's trailing stop. Only when the column exists (a table
+        # the shadow store has not migrated yet has no mark to move).
+        try:
+            cols = {c["name"] for c in inspect(session.connection()).get_columns("rule_shadow_legs")}
+        except Exception:  # noqa: BLE001 -- unknown columns: leave the mark alone
+            cols = set()
+        hw = (
+            "high_water_price = CASE WHEN high_water_price IS NOT NULL "
+            "AND (high_water_at IS NULL OR high_water_at < :ex) "
+            "THEN high_water_price / :r ELSE high_water_price END, "
+            if {"high_water_price", "high_water_at"} <= cols else ""
+        )
         res = session.execute(
             text(
-                "UPDATE rule_shadow_legs SET "
+                "UPDATE rule_shadow_legs SET "  # nosec B608 -- fixed column names, values bound
                 "source_entry_price = source_entry_price / :r, "
                 "qty = CASE WHEN qty IS NULL THEN NULL ELSE qty * :r END, "
                 "entry_atr = CASE WHEN entry_atr IS NULL THEN NULL ELSE entry_atr / :r END, "
+                + hw +
                 "last_price = CASE WHEN last_price IS NOT NULL AND last_seen_at < :ex "
                 "THEN last_price / :r ELSE last_price END "
                 "WHERE status = 'open' AND symbol = :s AND opened_at < :ex"
+            ),
+            {"r": float(ratio), "s": symbol, "ex": self._bind_ts(ex_start)},
+        )
+        return int(res.rowcount or 0)
+
+    def _adjust_exit_state_for_split(self, session, symbol: str, ratio: float, ex_start: datetime) -> int:
+        """``paper_position_exit_state`` marks of ``symbol``'s entries made
+        before the ex-date start, last raised before it, move to the new share
+        basis (``high_water_price / r``), in the caller's transaction, as the
+        position's ``avg_entry_price`` does. Left alone, a 4:1 split would
+        read every post-split price as far below the mark and trip the
+        trailing stop. Returns rows changed (0 when the table is absent)."""
+        if not self._has_table(PaperPositionExitState.__tablename__):
+            return 0
+        res = session.execute(
+            text(
+                "UPDATE paper_position_exit_state SET high_water_price = high_water_price / :r "
+                "WHERE symbol = :s AND entry_ts < :ex AND high_water_price IS NOT NULL "
+                "AND (high_water_at IS NULL OR high_water_at < :ex)"
             ),
             {"r": float(ratio), "s": symbol, "ex": self._bind_ts(ex_start)},
         )
@@ -4126,6 +4411,7 @@ class PaperAccountStore:
                     self._apply_split_to_strategy(session, sym, ex, ex_start, ratio, sid, pos, now, out,
                                                   type_note=st_note)
                 out["shadow_legs"] = self._adjust_shadow_legs_for_split(session, sym, ratio, ex_start)
+                out["exit_state_rows"] = self._adjust_exit_state_for_split(session, sym, ratio, ex_start)
                 event.positions_applied = len(out["applied"])
                 event.positions_skipped = len(out["skipped"])
                 event.shadow_legs_adjusted = out["shadow_legs"]

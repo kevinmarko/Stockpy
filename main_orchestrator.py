@@ -1579,6 +1579,213 @@ def _all_entry_rule_verdicts(
     return out
 
 
+#: Close reasons of rule study S5's adoption keys on main_pipeline's paper
+#: exits (equal to execution.trade_context's; pinned by a test).
+EXIT_RULE_TRAILING = "stop_trailing"
+EXIT_RULE_TIME_STOP = "time_stop"
+
+
+def _exit_rule_keys() -> tuple:
+    """``(trailing_on, time_stop_sessions)`` from rule study S5's two
+    paper-only adoption keys: ``PAPER_PIPELINE_TRAILING_STOP_ENABLED`` is on
+    only when exactly True; ``PAPER_PIPELINE_TIME_STOP_SESSIONS`` counts only
+    as an int > 0 (anything else is off: 0). Never raises."""
+    try:
+        trailing = getattr(settings, "PAPER_PIPELINE_TRAILING_STOP_ENABLED", False) is True
+        raw = getattr(settings, "PAPER_PIPELINE_TIME_STOP_SESSIONS", 0)
+        sessions = raw if (isinstance(raw, int) and not isinstance(raw, bool) and raw > 0) else 0
+        return trailing, sessions
+    except Exception:  # noqa: BLE001 -- unreadable: off (the keys only ever add exits)
+        return False, 0
+
+
+def _plan_exit_rule_stops(
+    *,
+    positions: List[Any],
+    state: Dict[str, Dict[str, Any]],
+    fill_rows: Dict[str, Any],
+    eval_rows: Dict[str, Any],
+    entry_indicators: Dict[str, Any],
+    atr_multiple: float,
+    trailing_on: bool,
+    time_stop_sessions: int,
+    exiting: Any,
+    session_date: Any,
+    trailing_ok: bool = True,
+) -> tuple:
+    """Rule study S5's adoption keys on main_pipeline's held paper positions,
+    for one cycle (D2 S5 PR 3, plan section 5.3). Pure: decides, writes
+    nothing. Returns ``(stops, writes, counts)``:
+
+    * ``stops``: ``{SYM: {"kind": "stop_trailing", "decision": TrailingStopDecision}}``
+      or ``{SYM: {"kind": "time_stop", "price", "entry_price", "entry_ts",
+      "due", "sessions", "wait_cycles"}}``.
+    * ``writes``: ``PaperAccountStore.apply_exit_state_cycle`` kwargs
+      (``seeds``, ``due_dates``, ``raises``, ``guard_skips``, ``waits``).
+    * ``counts``: telemetry (positions evaluated, seeded, honest gaps).
+
+    The same pure functions as the S5 shadow (``paper_entry_rules.
+    evaluate_trailing_stop`` / ``time_stop_due``), in the shadow's order:
+    the signal exit and the fixed ATR stop first (``exiting``: positions
+    already closing this cycle, which get nothing here, mark included), then
+    the trailing stop on the stop-evaluation row (``eval_rows``: in an
+    extended session a held name with no fill-usable bid is judged on its
+    stop-check bid), then the time stop on the first cycle with
+    ``session_date >= due`` at a usable, guard-passing FILL price
+    (``fill_rows``), else it waits. ``state`` is ``PaperAccountStore.exit_state``
+    read at the cycle start, so the trailing level uses the mark through the
+    previous cycle; a position with no row yet is seeded at its entry price
+    (its first trailing level is the fixed stop). The mark is raised only
+    after the exit check, only for a position still held, only by the fill
+    price, behind the bad-price guard (a guard-failing price is counted
+    instead); never by the stop-check bid. A position with no recorded entry
+    time (a legacy row) gets neither stop. ``trailing_ok`` False (the ATR
+    stop evaluation failed this cycle) withholds the trailing stop."""
+    from execution.paper_entry_rules import (STOP_MAX_PRICE_RATIO, STOP_MIN_PRICE_RATIO, STOP_SKIP_NOT_TRIGGERED,
+                                             entry_atr_from_indicators, evaluate_trailing_stop, time_stop_due)
+
+    def _pos(v: Any) -> Optional[float]:
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return None
+        return f if (math.isfinite(f) and f > 0) else None
+
+    def _guard_ok(px: float, entry: float) -> bool:
+        return STOP_MIN_PRICE_RATIO <= px / entry <= STOP_MAX_PRICE_RATIO
+
+    stops: Dict[str, Dict[str, Any]] = {}
+    writes: Dict[str, List[Any]] = {"seeds": [], "due_dates": [], "raises": [], "guard_skips": [], "waits": []}
+    counts: Dict[str, int] = {}
+
+    def _count(k: str) -> None:
+        counts[k] = counts.get(k, 0) + 1
+
+    exiting_set = {str(s).upper() for s in (exiting or ())}
+    trail_live = bool(trailing_on) and trailing_ok and _pos(atr_multiple) is not None
+    seen: set = set()
+    for p in positions:
+        sym = str(getattr(p, "symbol", "") or "").upper()
+        if not sym or sym in seen:
+            continue
+        seen.add(sym)
+        qty = _pos(getattr(p, "qty", None))
+        if qty is None:
+            continue  # longs only, as the ATR stop
+        _count("evaluated")
+        info = state.get(sym)
+        if info is None:
+            _count("state_missing")
+            continue
+        entry_ts = info.get("entry_ts")
+        if entry_ts is None:
+            _count("entry_ts_unavailable")
+            continue
+        entry = _pos(getattr(p, "avg_entry_price", None))
+        if entry is None:
+            _count("entry_price_unavailable")
+            continue
+        st = info.get("state")
+        due = None
+        wait_cycles = 0
+        if st is None:
+            mark: Optional[float] = entry
+            if time_stop_sessions > 0:
+                due = time_stop_due(entry_ts, time_stop_sessions)
+            writes["seeds"].append({
+                "symbol": sym, "entry_ts": entry_ts, "high_water_price": entry,
+                "time_stop_sessions": time_stop_sessions if (time_stop_sessions > 0 and due is not None) else None,
+                "time_stop_due_date": due.isoformat() if due is not None else None,
+            })
+            _count("seeded")
+        else:
+            mark = _pos(st.get("high_water_price"))
+            if mark is not None:
+                mark = max(mark, entry)
+            wait_cycles = int(st.get("time_stop_wait_cycles") or 0)
+            if time_stop_sessions > 0:
+                stored = st.get("time_stop_due_date")
+                if stored and st.get("time_stop_sessions") == time_stop_sessions:
+                    try:
+                        from datetime import date as _date
+                        due = _date.fromisoformat(str(stored)[:10])
+                    except ValueError:
+                        due = None
+                if due is None:
+                    due = time_stop_due(entry_ts, time_stop_sessions)
+                    if due is not None:
+                        writes["due_dates"].append((sym, entry_ts, time_stop_sessions, due.isoformat()))
+        if time_stop_sessions > 0 and due is None:
+            _count("time_stop_calendar_unavailable")
+        if sym in exiting_set:
+            _count("closing_on_signal_or_atr_stop")
+            continue
+        fill_row = fill_rows.get(sym)
+        eval_row = eval_rows.get(sym, fill_row)
+        if fill_row is None and eval_row is None:
+            _count("not_in_dashboard")
+            continue
+        # 1. The trailing stop (after the signal exit and the fixed stop).
+        if trail_live and eval_row is not None:
+            decision, why = evaluate_trailing_stop(
+                symbol=sym, entry_price=entry, high_water=mark, price=eval_row.get("Price"),
+                entry_atr=entry_atr_from_indicators(entry_indicators.get(sym)),
+                current_atr=eval_row.get("ATR"), multiple=atr_multiple,
+            )
+            if decision is not None:
+                stops[sym] = {"kind": EXIT_RULE_TRAILING, "decision": decision}
+                _count("trailing_triggered")
+                continue
+            if why != STOP_SKIP_NOT_TRIGGERED:
+                _count(f"trailing_{why}")
+        fill_px = _pos((fill_row or {}).get("Price"))
+        # 2. The time stop: due, at a usable, guard-passing fill price.
+        if time_stop_sessions > 0 and due is not None and session_date is not None and session_date >= due:
+            if fill_px is not None and _guard_ok(fill_px, entry):
+                stops[sym] = {"kind": EXIT_RULE_TIME_STOP, "price": fill_px, "entry_price": entry,
+                              "entry_ts": entry_ts, "due": due, "sessions": time_stop_sessions,
+                              "wait_cycles": wait_cycles}
+                _count("time_stop_triggered")
+                continue
+            writes["waits"].append((sym, entry_ts))
+            _count("time_stop_waits")
+        # 3. Still held and priced: raise the mark (after the exit check).
+        if fill_px is None:
+            continue
+        if not _guard_ok(fill_px, entry):
+            writes["guard_skips"].append((sym, entry_ts))
+            _count("mark_guard_skips")
+        elif mark is None or fill_px > mark:
+            writes["raises"].append((sym, entry_ts, fill_px))
+            _count("marks_raised")
+    return stops, writes, counts
+
+
+def _write_exit_state(strategy_id: str, writes: Dict[str, List[Any]], now: datetime) -> Dict[str, int]:
+    """One cycle's exit-state writes (``PaperAccountStore.apply_exit_state_cycle``,
+    one transaction). Sync DB I/O: callers run it off the event loop."""
+    from data.paper_account_store import PaperAccountStore
+
+    store = PaperAccountStore()
+    try:
+        return store.apply_exit_state_cycle(strategy_id, now=now, **writes)
+    finally:
+        store.release()
+
+
+def _read_exit_state(strategy_id: str) -> Dict[str, Dict[str, Any]]:
+    """``PaperAccountStore(readonly=True).exit_state(strategy_id)``; raises
+    on a database error (the caller places no trailing or time stop then).
+    Sync DB I/O: callers run it off the event loop."""
+    from data.paper_account_store import PaperAccountStore
+
+    store = PaperAccountStore(readonly=True)
+    try:
+        return store.exit_state(strategy_id)
+    finally:
+        store.release()
+
+
 def _apply_ext_limit(intent: Any, session: str, touch: Any, *, exit: bool = False) -> None:
     """Make ``intent`` an extended-hours paper LIMIT for ``session``: limit
     = ask x (1 + PAPER_EXT_LIMIT_BUFFER_BPS) for a BUY, bid x (1 - buffer)
@@ -1667,6 +1874,13 @@ async def _execute_broker_orders(
       PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR choose WHICH BUYs go (Kelly
       Target descending, then a neutral daily hash), and PAPER_PIPELINE_ATR_STOP_MULTIPLE
       closes a held position below entry - m x ATR. None changes a size.
+    * Rule study S5's adoption keys (paper only, main_pipeline only, both
+      default off = nothing read or written, orders unchanged):
+      PAPER_PIPELINE_TRAILING_STOP_ENABLED adds a trailing stop at the
+      high-water mark - m x ATR and PAPER_PIPELINE_TIME_STOP_SESSIONS a time
+      stop after N NYSE sessions, after the signal exits and the ATR stop
+      (``_plan_exit_rule_stops``; state in ``paper_position_exit_state``, read
+      and written off the event loop, writes behind ``may_persist``).
     * Entry-decision log (ENTRY_DECISION_LOG_ENABLED, measurement only):
       every BUY candidate, taken or skipped with its reason and each rule's
       verdict, goes to data/entry_decision_store.py, flushed in ``finally``
@@ -2316,6 +2530,10 @@ async def _execute_broker_orders(
             int(getattr(settings, "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS", 0) or 0)
             if atr_multiple > 0 else 0
         )
+        # Rule study S5's paper-only adoption keys (both default off: then
+        # nothing below reads or writes the exit state, and every order is
+        # today's). The trailing stop's distance is the ATR multiple above.
+        exit_trailing_on, exit_time_stop_n = _exit_rule_keys()
         # Options 5 and 3 of the paper-losses write-up (both 0 = off).
         earnings_blackout_days = int(getattr(settings, "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", 0) or 0)
         # Observation only (S3 amendment 8, arm H): while live's own blackout
@@ -2417,8 +2635,14 @@ async def _execute_broker_orders(
             try:
                 from data.paper_account_store import PaperAccountStore
                 from execution.trade_context import STOP_ATR_CLOSE_REASON
+                # The trailing stop (S5's arm B key) is a stop on a falling
+                # price: its closes cool down too; a time stop's do not
+                # (operator answer N3). Key off: the one-reason query, as before.
+                _cool_reasons: Any = (
+                    (STOP_ATR_CLOSE_REASON, EXIT_RULE_TRAILING) if exit_trailing_on else STOP_ATR_CLOSE_REASON
+                )
                 cooldown_symbols = PaperAccountStore(readonly=True).symbols_closed_with_reason_since(
-                    PIPELINE_STRATEGY_ID, STOP_ATR_CLOSE_REASON,
+                    PIPELINE_STRATEGY_ID, _cool_reasons,
                     _entry_rules.cooldown_since_utc(now, cooldown_days),
                 )
             except Exception as exc:  # noqa: BLE001 -- unknown stop history: fail closed
@@ -2671,6 +2895,10 @@ async def _execute_broker_orders(
                 _retried_held, quote_book.stats(),
             )
 
+        # The ATR stop's entry snapshots and outcome, also read by S5's
+        # trailing stop below (same ATR choice; none when the stop failed).
+        entry_indicators: Dict[str, Any] = {}
+        atr_stop_failed = False
         if _entry_rules is not None and atr_multiple > 0 and own_pos:
             try:
                 try:
@@ -2735,6 +2963,101 @@ async def _execute_broker_orders(
             except Exception as exc:  # noqa: BLE001 -- no stops this cycle, exits still run
                 telemetry.warning("ATR stop could not be evaluated (%s). No stops this cycle.", exc)
                 atr_stops = dict()
+                atr_stop_failed = True
+
+        # Rule study S5's adoption keys (paper only, main_pipeline only;
+        # D2 S5 PR 3, plan section 5.3): a trailing stop at the high-water mark
+        # - ATR multiple x ATR and/or a time stop after N NYSE sessions, after
+        # the signal exits and the ATR stop, for positions neither closes.
+        # Both keys off (the default): nothing here runs, reads or writes.
+        # The state (paper_position_exit_state) is read once, off the event
+        # loop; unreadable -> no trailing or time stops this cycle (fail
+        # closed: a mark is never guessed). Writes (seeds, due dates, mark
+        # raises after the exit check, guard skips, waits) go in one
+        # transaction, off the loop, behind may_persist() at write time; a dry
+        # run or a cycle without the gate writes nothing.
+        exit_rule_stops: Dict[str, Dict[str, Any]] = {}
+        if (exit_trailing_on or exit_time_stop_n > 0) and own_pos:
+            try:
+                _xstate = await asyncio.to_thread(_read_exit_state, PIPELINE_STRATEGY_ID)
+            except Exception as exc:  # noqa: BLE001 -- unknown marks: no new stops (fail closed)
+                _xstate = None
+                telemetry.warning(
+                    "Exit-rule stops (PAPER_PIPELINE_TRAILING_STOP_ENABLED / PAPER_PIPELINE_TIME_STOP_SESSIONS): "
+                    "the exit state is unreadable (%s). No trailing or time stops this cycle; signal exits "
+                    "and the ATR stop still run.", exc,
+                )
+            if _xstate is not None:
+                try:
+                    from shared.market_hours import et_session_date
+                    # The ATR stop's evaluation rows: in an extended session a
+                    # held name with no fill-usable bid is judged on its
+                    # stop-check bid (detection only; it never raises a mark).
+                    _x_eval_rows: Dict[str, Any] = stop_rows
+                    if ext_session is not None:
+                        _x_eval_rows = {}
+                        for _s, _r in stop_rows.items():
+                            _fill_px = _finite_or_none((_r or {}).get("Price"))
+                            _chk_px = _finite_or_none((_r or {}).get("Price_Stop_Check"))
+                            if _fill_px is None and _chk_px is not None and _chk_px > 0:
+                                _x_eval_rows[_s] = {**_r, "Price": _chk_px}
+                                stop_check_used.setdefault(_s, (_r or {}).get("Stop_Check_Quote"))
+                            else:
+                                _x_eval_rows[_s] = _r
+                    _x_exiting = set(atr_stops) | {
+                        str(r.get("Symbol", "")).upper() for r in records
+                        if str(r.get("Action Signal", "")).upper() in EXIT_SIGNALS
+                    }
+                    exit_rule_stops, _x_writes, _x_counts = _plan_exit_rule_stops(
+                        positions=own_pos, state=_xstate, fill_rows=stop_rows, eval_rows=_x_eval_rows,
+                        entry_indicators=entry_indicators, atr_multiple=atr_multiple,
+                        trailing_on=exit_trailing_on, time_stop_sessions=exit_time_stop_n,
+                        exiting=_x_exiting, session_date=et_session_date(now),
+                        trailing_ok=not atr_stop_failed,
+                    )
+                    for _h, _xs in exit_rule_stops.items():
+                        if _xs["kind"] == EXIT_RULE_TRAILING and ext_session is not None:
+                            # As an extended-session ATR stop: the submission
+                            # bid must still be at or below the trailing level.
+                            ext_stop_syms.add(_h)
+                            _lv = _finite_or_none(getattr(_xs["decision"], "stop_level", None))
+                            if _lv is not None:
+                                stop_check_levels[_h] = _lv
+                            if _h in stop_check_used:
+                                stop_check_hit.add(_h)
+                    telemetry.info(
+                        "Exit-rule stops on (trailing=%s, time stop=%s sessions): %s; triggered: %s.",
+                        exit_trailing_on, exit_time_stop_n or "off",
+                        ", ".join(f"{k}={v}" for k, v in sorted(_x_counts.items())) or "nothing evaluated",
+                        ", ".join(f"{s}:{x['kind']}" for s, x in sorted(exit_rule_stops.items())) or "none",
+                    )
+                    if exit_trailing_on and not (atr_multiple > 0):
+                        telemetry.warning(
+                            "PAPER_PIPELINE_TRAILING_STOP_ENABLED is on but PAPER_PIPELINE_ATR_STOP_MULTIPLE "
+                            "is 0: the trailing stop has no distance, so none is placed.",
+                        )
+                    if any(_x_writes.values()):
+                        try:
+                            if dry_run or may_persist is None:
+                                telemetry.info("Exit state not written (%s).",
+                                               "dry run" if dry_run else "no persist gate passed")
+                            elif not may_persist():
+                                telemetry.info("Exit state not written: the cycle may not persist "
+                                               "(synthetic or abandoned).")
+                            else:
+                                _x_done = await asyncio.to_thread(
+                                    _write_exit_state, PIPELINE_STRATEGY_ID, _x_writes,
+                                    now.astimezone(timezone.utc).replace(tzinfo=None),
+                                )
+                                telemetry.info("Exit state written: %s.", _x_done)
+                        except Exception as exc:  # noqa: BLE001 -- the next cycle's stop is looser, never tighter
+                            telemetry.warning(
+                                "Exit state write failed (%s): marks not raised this cycle "
+                                "(the next trailing level stays at the last stored mark).", exc,
+                            )
+                except Exception as exc:  # noqa: BLE001 -- no exit-rule stops this cycle, exits still run
+                    telemetry.warning("Exit-rule stops could not be evaluated (%s). None this cycle.", exc)
+                    exit_rule_stops = dict()
         stops_sent: set = set()
 
         loop_order = [str(r.get("Symbol", "")).upper() for r in records]
@@ -3112,6 +3435,73 @@ async def _execute_broker_orders(
                         pending_queue.push((intent, _log_stop, None), OrderPriority.URGENT)
                     else:
                         await _submit_and_log(intent, _log_stop)
+
+                elif symbol in exit_rule_stops and symbol in open_symbols and symbol not in stops_sent:
+                    # Rule study S5's adoption keys (paper only): a trailing
+                    # stop or a time stop, a full close routed exactly like the
+                    # ATR stop (URGENT, same OrderManager, risk gate, kill
+                    # switch and stops_sent dedupe). Only positions the signal
+                    # exits and the ATR stop left open get here.
+                    _xs = exit_rule_stops[symbol]
+                    stops_sent.add(symbol)
+                    sell_qty = abs(open_symbols[symbol])
+                    intent = OrderIntent(
+                        strategy_id=PIPELINE_STRATEGY_ID,
+                        symbol=symbol,
+                        side=OrderSide.SELL,
+                        qty=sell_qty,
+                        order_type=OrderType.MARKET,
+                        priority=OrderPriority.URGENT,
+                        target_qty=sell_qty,
+                    )
+                    _x_row = stop_rows.get(symbol, row) if ext_session is not None else row
+                    if _xs["kind"] == EXIT_RULE_TRAILING:
+                        _td = _xs["decision"]
+                        if ext_session is not None:
+                            # A price stop: it may fill on the session's standing
+                            # quote, as the ATR stop (the shadow's old-quote set).
+                            intent.ext_old_quote_exit = True
+                            _apply_ext_limit(intent, ext_session, ext_bid.get(symbol, _td.price_at_decision),
+                                             exit=True)
+                        intent.decision_context = _safe_decision_context(
+                            "build_trailing_stop_exit_context", symbol, _x_row,
+                            held_qty=sell_qty, entry_price=_td.entry_price, high_water=_td.high_water,
+                            atr=_td.atr, atr_source=_td.atr_source, multiple=_td.multiple,
+                            stop_level=_td.stop_level, price_at_decision=_td.price_at_decision,
+                            macro_dto=macro_dto, stop_check_quote=stop_check_used.get(symbol),
+                        )
+                        telemetry.info(
+                            "Trailing stop: %s price %.4f <= stop %.4f (high-water %.4f - %.2f x ATR %.4f [%s]; "
+                            "entry %.4f), closing.",
+                            symbol, _td.price_at_decision, _td.stop_level, _td.high_water, _td.multiple,
+                            _td.atr, _td.atr_source, _td.entry_price,
+                        )
+                    else:
+                        if ext_session is not None:
+                            # Never the old quote (a time stop is not a price stop).
+                            _apply_ext_limit(intent, ext_session, ext_bid.get(symbol, _xs["price"]), exit=True)
+                        intent.decision_context = _safe_decision_context(
+                            "build_time_stop_exit_context", symbol, _x_row,
+                            held_qty=sell_qty, entry_price=_xs["entry_price"], entry_ts=_xs["entry_ts"],
+                            sessions=_xs["sessions"], due_date=_xs["due"].isoformat(),
+                            price_at_decision=_xs["price"], wait_cycles=_xs["wait_cycles"],
+                            macro_dto=macro_dto,
+                        )
+                        telemetry.info(
+                            "Time stop: %s held %d NYSE sessions (due %s), price %.4f, closing.",
+                            symbol, _xs["sessions"], _xs["due"].isoformat(), _xs["price"],
+                        )
+
+                    def _log_exit_rule(result, symbol=symbol, sell_qty=sell_qty, kind=_xs["kind"]):
+                        telemetry.info(
+                            "Order submitted: SELL (%s) %s x %.4f -> status=%s broker_id=%s",
+                            kind, symbol, sell_qty, result.status.value, result.broker_order_id,
+                        )
+
+                    if pending_queue is not None:
+                        pending_queue.push((intent, _log_exit_rule, None), OrderPriority.URGENT)
+                    else:
+                        await _submit_and_log(intent, _log_exit_rule)
 
             except KillSwitchActiveError as ks_err:
                 telemetry.critical(

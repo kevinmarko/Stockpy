@@ -631,8 +631,9 @@ def test_orchestrator_attaches_context_after_construction():
             assert "decision_context" not in {k.arg for k in node.keywords}
     assigns = [n for n in ast.walk(fn) if isinstance(n, ast.Assign)
                and any(isinstance(t, ast.Attribute) and t.attr == "decision_context" for t in n.targets)]
-    # entry (BUY), signal exit, and ATR-stop exit (2026-11-20, paper_entry_rules)
-    assert len(assigns) == 3
+    # entry (BUY), signal exit, and ATR-stop exit (2026-11-20, paper_entry_rules),
+    # plus rule study S5's trailing-stop and time-stop exits (D2 S5 PR 3)
+    assert len(assigns) == 5
 
 
 # =============================================================================

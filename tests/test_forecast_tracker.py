@@ -2483,16 +2483,22 @@ class TestRecordForecastsReturn:
         assert t.record_forecasts("AAPL", 30, {"arima": 0.0}, datetime.now(timezone.utc)) is True
         assert _ledger_count(t._db_path) == 0
 
-    def test_false_when_the_write_fails(self, tmp_path):
+    def test_false_when_the_write_fails(self, tmp_path, monkeypatch):
         from decimal import Decimal
-        t = _make_tracker(tmp_path)
         # sqlite cannot bind a Decimal: the statement fails inside the write.
+        # peewee (imported with yfinance by other tests in the same process)
+        # registers a process-global sqlite3 Decimal adapter; drop it for this
+        # test so the result never depends on test order.
+        monkeypatch.delitem(_sqlite3.adapters, (Decimal, _sqlite3.PrepareProtocol), raising=False)
+        t = _make_tracker(tmp_path)
         ok = t.record_forecasts("AAPL", 30, {"arima": Decimal("101")}, datetime.now(timezone.utc))
         assert ok is False
         assert _ledger_count(t._db_path) == 0
 
-    def test_false_inside_a_batch_rolls_back_only_that_call(self, tmp_path):
+    def test_false_inside_a_batch_rolls_back_only_that_call(self, tmp_path, monkeypatch):
         from decimal import Decimal
+        # No sqlite3 Decimal adapter (peewee's, test-order dependent): see above.
+        monkeypatch.delitem(_sqlite3.adapters, (Decimal, _sqlite3.PrepareProtocol), raising=False)
         t = _make_tracker(tmp_path)
         now = datetime.now(timezone.utc)
         with t.batch():

@@ -10,7 +10,7 @@ one-step rollback (:func:`rollback`).
 
 Safety properties (each pinned by ``tests/test_rule_study_promotion.py``):
 
-* The module can only ever write :data:`ALLOWED_KEYS`, seven paper-only
+* The module can only ever write :data:`ALLOWED_KEYS`, nine paper-only
   ``PAPER_PIPELINE_*`` settings. Never PAPER_TRADING, ADVISORY_ONLY, a
   Robinhood, queue-mode, notional-cap, secret or bootstrap key.
 * The change is DERIVED from the registry (``execution/rule_studies.py``), not
@@ -20,13 +20,22 @@ Safety properties (each pinned by ``tests/test_rule_study_promotion.py``):
   the arm measured.
 * A deferral study (S4) has no setting to write: its ADOPT is report-only
   (``manual_adoption``, nothing written, no audit row; :func:`derive_change`).
-  So is an exit-rules study (S5) until its adoption keys exist (D2 S5 PR 3).
 * A sizing study's (S6) arm B writes ``PAPER_PIPELINE_FLAT_PROBE_SIZING=True``
   (every main_pipeline paper BUY sized at the probe; paper only, never the
   advisory path or the Robinhood queue), only while the probe weight and the
   probe-floor flag still equal the values in force at activation
   (``baseline_changed`` otherwise), and never while S3 is unsettled (the key
   is one of every entry study's :func:`control_keys`).
+* An exit-rules study's (S5) arm B writes
+  ``PAPER_PIPELINE_TRAILING_STOP_ENABLED=True`` and arm C
+  ``PAPER_PIPELINE_TIME_STOP_SESSIONS=<its sessions>`` (main_pipeline's live
+  paper exits; never the advisory path or the Robinhood queue), only while the
+  live ATR multiple still equals the one in force at activation (k_act) and
+  the OTHER S5 key is still at its control value (B and C combined was not
+  tested; ``baseline_changed`` otherwise), and never while any other study is
+  unsettled (both keys are in every kind's :func:`control_keys`). Its ADOPT
+  alert lists the open positions the rule's first cycle would close
+  (operator answer N2).
 * It acts on a frozen read only, on its ``recommended_arm`` only (no fallback
   to another ADOPT arm), once per study, only while the live value still
   equals the control arm's (an entry study: while the rest of arm A's
@@ -78,6 +87,9 @@ from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 from data.rule_study_promotion_store import PromotionStoreReadError, claim_token
 from execution.rule_studies import (
     ENTRY_CONTROL_SETTINGS,
+    EXIT_RULES_MULTIPLE_KEY,
+    EXIT_RULES_TIME_STOP_KEY,
+    EXIT_RULES_TRAILING_KEY,
     KIND_DEFERRAL,
     KIND_ENTRY,
     KIND_EXIT,
@@ -100,6 +112,14 @@ logger = logging.getLogger(__name__)
 FLAT_PROBE_SIZING_KEY = "PAPER_PIPELINE_FLAT_PROBE_SIZING"
 #: The probe-floor flag S6 records; its adoption refuses when it moved.
 PROBE_FLOOR_KEY = "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY"
+#: S5's adoption keys (operator answer 6; plan section 5.1): arm B's trailing
+#: stop (True) and arm C's time stop (its session count; 0 = off), both on
+#: main_pipeline's live paper exits only (main_orchestrator).
+TRAILING_STOP_KEY = EXIT_RULES_TRAILING_KEY
+TIME_STOP_KEY = EXIT_RULES_TIME_STOP_KEY
+#: Both S5 keys: every kind's control keys (an S5 adoption defers while any
+#: other study is unsettled; operator N1, 2026-11-29: adoption only, no pause).
+EXIT_RULE_KEYS = frozenset({TRAILING_STOP_KEY, TIME_STOP_KEY})
 
 #: The only settings this module may write (all paper-only; see module doc).
 ALLOWED_KEYS = frozenset({
@@ -110,6 +130,8 @@ ALLOWED_KEYS = frozenset({
     PAPER_REGIME_FLOOR_KEY,
     PAPER_REGIME_VETO_KEY,
     FLAT_PROBE_SIZING_KEY,
+    TRAILING_STOP_KEY,
+    TIME_STOP_KEY,
 })
 
 #: Keys an arm may vary whose adoption is the operator's manual call: this
@@ -122,12 +144,13 @@ MANUAL_ADOPTION_REASON = "manual_adoption_only"
 SKIP_REGIME_GATES_KEY = "PAPER_PIPELINE_SKIP_REGIME_GATES"
 REGIME_GATE_MODE_KEY = "HMM_REGIME_GATE_MODE"
 #: Boolean allowlisted keys.
-_BOOL_KEYS = frozenset({PAPER_REGIME_VETO_KEY, FLAT_PROBE_SIZING_KEY})
+_BOOL_KEYS = frozenset({PAPER_REGIME_VETO_KEY, FLAT_PROBE_SIZING_KEY, TRAILING_STOP_KEY})
 #: Cap-style keys where None and 0 both mean "rule off".
 _INT_CAP_KEYS = frozenset({
     "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY",
     "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR",
     "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS",  # read only (arm H is report-only)
+    TIME_STOP_KEY,  # 0 = off (S5 arm C writes its session count)
 })
 _OFF_IS_ZERO_KEYS = _INT_CAP_KEYS | {"PAPER_PIPELINE_MAX_RUNUP_20D"}
 
@@ -279,18 +302,26 @@ def control_keys(study: RuleStudy) -> FrozenSet[str]:
     its exit rule, and for an entry study the entry caps, the paper regime
     floor, the regime handling and its registered ``baseline_settings``
     (so another study's adoption that would move one of them defers while
-    this study is unsettled)."""
+    this study is unsettled).
+
+    Every kind also lists S5's two adoption keys (:data:`EXIT_RULE_KEYS`):
+    every study's arm-A legs model only the signal exit and the fixed stop,
+    so a live trailing or time stop would bias it, and an S5 adoption defers
+    while any other study is unsettled. They are a pause input for S5 only
+    (``rule_studies.exit_rule_key_pause``), never for S2, S3, S4 or S6
+    (operator N1, 2026-11-29: a key set by hand while one of them collects
+    is unguarded; RUNBOOK §3.31)."""
     if getattr(study, "kind", None) == KIND_DEFERRAL:
         # S4 never pauses on, and never blocks another study's adoption of,
         # the ATR multiple: both its arms run at the live one (D1 operator
         # answer 2). Its pause inputs are not adoption targets.
-        return frozenset()
+        return EXIT_RULE_KEYS
     if getattr(study, "kind", None) == KIND_SIZING:
         # S6 pauses on the probe weight only. Never the ATR multiple (both its
         # arms run at the live one, D1 operator answer 2), so it never blocks
         # S2's adoption of it. The probe-floor flag is recorded, not paused on.
-        return frozenset({SIZING_PROBE_KEY})
-    keys = {study.control_setting}
+        return frozenset({SIZING_PROBE_KEY}) | EXIT_RULE_KEYS
+    keys = {study.control_setting} | set(EXIT_RULE_KEYS)
     if study.kind == KIND_ENTRY:
         keys |= {k for k, _ in ENTRY_CONTROL_SETTINGS}
         keys |= {PAPER_REGIME_VETO_KEY, SKIP_REGIME_GATES_KEY, REGIME_GATE_MODE_KEY}
@@ -328,21 +359,28 @@ def derive_change(study: RuleStudy, arm: str) -> Tuple[Optional[Change], Optiona
                           "regular open; no paper setting switches that, so auto-adoption never writes it; "
                           "the verdict is report-only and adopting it is the operator's call (a code PR "
                           "adding one paper-only PAPER_PIPELINE_* key)")
-        if study.kind == KIND_EXIT_RULES:
-            # S5 (D2 S5 PR 2): no paper setting adds a trailing or a time stop
-            # yet, and none is in ALLOWED_KEYS. Until the adoption keys exist
-            # (PR 3) an ADOPT is a recommendation the operator applies (the S4
-            # rule): S_MANUAL, nothing written, no audit row.
-            return None, (f"{MANUAL_ADOPTION_REASON}: arm {arm} adds an exit rule to the live exits; no paper "
-                          "setting switches it on yet (the adoption keys are D2 S5 PR 3), so auto-adoption "
-                          "never writes it; the verdict is report-only and adopting it is the operator's call")
         if study.kind == KIND_SIZING:
             # S6: arm B is the flat probe weight; its one rule is the
             # paper-only flat-sizing switch (operator answer 4). The control
             # (arm A, today's live sizing) is the key off.
             return Change(FLAT_PROBE_SIZING_KEY, True, False), None
         changes: List[Change] = []
-        if study.kind == KIND_EXIT:
+        if study.kind == KIND_EXIT_RULES:
+            # S5: the arms share k_act and differ in one exit rule each
+            # (validated at import): B's trailing stop, C's time stop. Each is
+            # its paper-only key; the control (arm A, the live exits) is off.
+            profiles = study.exit_profiles or {}
+            prof, ctl = profiles[arm], profiles[study.control_arm]
+            if bool(prof.trailing) != bool(ctl.trailing):
+                changes.append(Change(TRAILING_STOP_KEY, bool(prof.trailing), bool(ctl.trailing)))
+            a = _off_zero(TIME_STOP_KEY, prof.time_stop_sessions)
+            c = _off_zero(TIME_STOP_KEY, ctl.time_stop_sessions)
+            if a != c:
+                changes.append(Change(TIME_STOP_KEY, a, c))
+            if abs(float(study.arms[arm]) - float(study.arms[study.control_arm])) > _TOL:
+                changes.append(Change(study.control_setting, float(study.arms[arm]),
+                                      float(study.arms[study.control_arm])))
+        elif study.kind == KIND_EXIT:
             value, control = float(study.arms[arm]), float(study.control_value)
             if abs(value - control) > _TOL:
                 changes.append(Change(study.control_setting, value, control))
@@ -733,6 +771,88 @@ def _combined_note(study: RuleStudy, store: Any) -> str:
     return f" Combined with {', '.join(parts)} — the combination was not measured."
 
 
+#: How many symbols the first-cycle note names before "and N more".
+_FIRST_CYCLE_MAX_NAMES = 25
+
+
+def _first_cycle_note(study: RuleStudy, key: str, value: Any, *, now: Optional[datetime] = None,
+                      positions: Optional[Dict[Any, Any]] = None) -> str:
+    """" First cycle: ..." for an S5 adoption's ADOPT alert (operator answer
+    N2: the rule applies to every open main_pipeline paper position, as
+    measured; the alert names the positions its first cycle would close).
+
+    * Trailing stop: none on the trailing stop alone. Each position's mark
+      starts at its entry price, so its first trailing level equals its fixed
+      ATR stop; the mark then rises from each later evaluated price.
+    * Time stop: every open main_pipeline position whose due date
+      (``paper_entry_rules.time_stop_due(entry_ts, value)``) is on or before
+      today's ET session date, closed at a usable, guard-passing price (one
+      with no usable price waits for a later cycle). A position with no
+      recorded entry time, or an unknown calendar, is named as never time
+      stopped / unknown.
+
+    ``positions`` (tests) is ``{(strategy_id, SYMBOL): entry_ts}``; None
+    reads the paper ledger (read-only). "" for any other study or key.
+    Never raises: an unreadable ledger says so (check the positions by hand)."""
+    try:
+        if getattr(study, "kind", None) != KIND_EXIT_RULES:
+            return ""
+        if key == TRAILING_STOP_KEY:
+            return (" First cycle: no position closes on the trailing stop alone (each open main_pipeline "
+                    "paper position's mark starts at its entry price, so its first trailing level is its "
+                    "fixed ATR stop; the mark then rises from each later evaluated price).")
+        if key != TIME_STOP_KEY:
+            return ""
+        from execution.paper_entry_rules import time_stop_due  # noqa: PLC0415
+        from shared.market_hours import et_session_date  # noqa: PLC0415
+
+        sessions = int(value) if isinstance(value, int) and not isinstance(value, bool) else None
+        if not sessions or sessions <= 0:
+            return ""
+        if positions is None:
+            from data.paper_account_store import PaperAccountStore  # noqa: PLC0415
+
+            store = PaperAccountStore(readonly=True)
+            try:
+                positions = store.open_position_entry_ts_by_strategy(["main_pipeline"])
+            finally:
+                store.release()
+        today = et_session_date(now or datetime.now(timezone.utc))
+        due_now: List[str] = []
+        legacy: List[str] = []
+        unknown: List[str] = []
+        for (sid, sym), ts in sorted((positions or {}).items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1]))):
+            if str(sid) != "main_pipeline":
+                continue
+            if ts is None:
+                legacy.append(str(sym))
+                continue
+            due = time_stop_due(ts, sessions)
+            if due is None:
+                unknown.append(str(sym))
+            elif today >= due:
+                due_now.append(f"{sym} (due {due.isoformat()})")
+
+        def _names(xs: List[str]) -> str:
+            head = ", ".join(xs[:_FIRST_CYCLE_MAX_NAMES])
+            more = len(xs) - _FIRST_CYCLE_MAX_NAMES
+            return head + (f" and {more} more" if more > 0 else "")
+
+        parts = [f" First cycle (as of {today.isoformat()} ET): "
+                 + (f"{len(due_now)} open main_pipeline paper position(s) past their {sessions}-session due "
+                    f"date would close on the time stop at a usable, guard-passing price: {_names(due_now)}."
+                    if due_now else f"no open main_pipeline paper position is past its {sessions}-session due "
+                                    "date.")]
+        if legacy:
+            parts.append(f" Never time-stopped (no recorded entry time): {_names(legacy)}.")
+        if unknown:
+            parts.append(f" Due date unknown (NYSE calendar unavailable), no time stop yet: {_names(unknown)}.")
+        return "".join(parts)
+    except Exception as exc:  # noqa: BLE001 -- an alert detail never fails the promotion
+        return (f" First cycle: the open main_pipeline positions could not be read ({type(exc).__name__}); "
+                "check which are past their due date by hand.")
+
+
 def _applied_reason(timing: str, sleeve_note: Optional[str], prefix: str = "applied") -> str:
     """The audit reason of an applied row (and the result reason)."""
     return "; ".join(p for p in (prefix, sleeve_note, timing) if p)
@@ -744,9 +864,10 @@ def _adopted_alert(study: RuleStudy, store: Any, arm: str, key: str, before: Any
     hint = (f"python scripts/rule_study_promotion.py --rollback {row_id}" if row_id is not None
             else f"restore {key} by hand (runtime-flags store)")
     sleeve = f" {sleeve_note[:1].upper()}{sleeve_note[1:]}." if sleeve_note else ""
+    first = _first_cycle_note(study, key, after)
     _send_alert(
         f"Rule study {study.study_id}: arm {arm} adopted",
-        f"{key}: {before!r} -> {after!r} (paper only); {timing}.{sleeve}{extra}"
+        f"{key}: {before!r} -> {after!r} (paper only); {timing}.{sleeve}{extra}{first}"
         f"{_combined_note(study, store)} Record it in {ADOPTION_LEDGER}'s adoption ledger."
         f" Roll back: {hint}",
         "high",
@@ -820,9 +941,13 @@ def _baseline_reason(study: RuleStudy, change: Change, settings_obj: Any) -> Opt
     from the activation record's ``controls_in_force``, which records the
     definition's ``record_settings`` too): the read measured the probe at
     that weight under that floor rule. A value missing on either side
-    refuses (fail closed)."""
+    refuses (fail closed).
+
+    Exit-rules studies (S5): :func:`_exit_rules_baseline_reason`."""
     if study.kind == KIND_SIZING:
         return _sizing_baseline_reason(study, settings_obj)
+    if study.kind == KIND_EXIT_RULES:
+        return _exit_rules_baseline_reason(study, change, settings_obj)
     if study.kind != KIND_ENTRY:
         return None
     probe = _copy_with(settings_obj, study.control_setting, study.control_value)
@@ -844,6 +969,34 @@ def _sizing_baseline_reason(study: RuleStudy, settings_obj: Any) -> Optional[str
         return f"{PROBE_FLOOR_KEY} at activation unavailable"
     if not (isinstance(f_live, bool) and f_want == f_live):
         return f"{PROBE_FLOOR_KEY}={f_live!r} != activation {f_want!r}"
+    return None
+
+
+def _exit_rules_baseline_reason(study: RuleStudy, change: Change, settings_obj: Any) -> Optional[str]:
+    """The exit-rules branch of :func:`_baseline_reason` (S5; plan section
+    5.2). The arm was measured at k_act (the ATR multiple in force at
+    activation, ``activation_controls``) and alone: the live multiple must
+    still equal k_act (it is also B's trailing distance), and the OTHER S5
+    key must still be at its control value (off), since B and C combined was
+    not tested. A value missing or unusable on either side refuses (fail
+    closed)."""
+    at = dict(getattr(study, "activation_controls", None) or {})
+    want = _num(at.get(EXIT_RULES_MULTIPLE_KEY))
+    live = _num(getattr(settings_obj, EXIT_RULES_MULTIPLE_KEY, None))
+    if want is None or want <= 0:
+        return f"{EXIT_RULES_MULTIPLE_KEY} at activation unavailable"
+    if live is None or live <= 0 or not _values_equal(live, want):
+        return f"{EXIT_RULES_MULTIPLE_KEY}={live!r} != activation {want!r}"
+    others = [k for k in (TRAILING_STOP_KEY, TIME_STOP_KEY) if k != change.key]
+    if len(others) != 1:
+        return f"{change.key} is not an exit-rules key"
+    other = others[0]
+    other_live = _live_value(other, settings_obj)
+    other_control = False if other == TRAILING_STOP_KEY else 0
+    if other_live is None:
+        return f"{other} unavailable"
+    if not _values_equal(other_live, other_control):
+        return f"{other}={other_live!r} != control {other_control!r} (B and C combined was not tested)"
     return None
 
 

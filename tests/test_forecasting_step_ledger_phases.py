@@ -283,11 +283,17 @@ def test_failed_batch_commit_is_retried_call_by_call(tmp_path, monkeypatch):
     assert len(rows) == 2 * len(SYMBOLS)
 
 
-def test_one_failing_record_counts_as_failed(tmp_path):
+def test_one_failing_record_counts_as_failed(tmp_path, monkeypatch):
     """record_forecasts catches its own errors; the flush counts its result,
     so a call rolled back to its savepoint inside the batch is failed, not
     written, and the batch's other calls still commit."""
+    import sqlite3
     from decimal import Decimal
+
+    # sqlite cannot bind a Decimal, unless peewee (imported with yfinance by
+    # other tests in the same process) registered its global adapter: drop it
+    # so the result never depends on test order.
+    monkeypatch.delitem(sqlite3.adapters, (Decimal, sqlite3.PrepareProtocol), raising=False)
     db = str(tmp_path / "l.db")
     fe = ForecastingEngine(tracker=ForecastTracker(db_path=db))
     records = [((s, 10, {"naive": 100.0, "arima": Decimal("1") if s == "BBB" else 100.0}, NOW),
