@@ -156,6 +156,8 @@ operator applies. Never real money, Robinhood, queue mode or credentials. A
 live trailing or time stop would also re-price every open position at once
 (see S2's "It re-prices every open stop at once").
 
+*Note, 2026-11-29: `ALLOWED_KEYS` is now seven keys (S6 added `PAPER_PIPELINE_FLAT_PROBE_SIZING`, kevinmarko/Stockpy#1548); it still includes no trailing-stop or time-stop setting. The registered text above is left as written.*
+
 ## What counts as inconclusive
 
 - KEEP: neither arm meets the rule.

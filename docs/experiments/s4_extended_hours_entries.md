@@ -144,6 +144,8 @@ other six have. Until then, an ADOPT read is a recommendation the operator
 applies (the S3 arm H rule). It never touches real money, Robinhood, queue
 mode or credentials.
 
+*Note, 2026-11-29: `ALLOWED_KEYS` is now seven keys (S6 added `PAPER_PIPELINE_FLAT_PROBE_SIZING`, kevinmarko/Stockpy#1548). S4 still has no switch of its own; the registration above is left as written.*
+
 ## What counts as inconclusive
 
 - KEEP: the rule above is not met.

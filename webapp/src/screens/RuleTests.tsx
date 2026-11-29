@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router";
 import { api } from "../api/client";
+import { RULE_STUDY_VERDICTS } from "../api/types";
 import type {
   EntryDecisionsResponse,
   RuleStudiesResponse,
@@ -59,6 +60,8 @@ const DAILY_JOB = "com.investyo.daily-rule-evidence";
 const REPORT_CMD = "python scripts/rule_study_report.py";
 const S1_ID = "s1";
 const MONO = { fontFamily: "monospace" } as const;
+/** "ADOPT, KEEP, UNDERPOWERED, SHADOW_INVALID or NOT_COMPARABLE", from the verdict type's own list. */
+const VERDICT_LIST = `${RULE_STUDY_VERDICTS.slice(0, -1).join(", ")} or ${RULE_STUDY_VERDICTS[RULE_STUDY_VERDICTS.length - 1]}`;
 const PANEL = {
   border: `1px solid ${theme.border}`,
   borderRadius: 8,
@@ -1153,8 +1156,7 @@ function ResultsTab({ study: s }: { study: ReadableStudy }) {
   }
   return (
     <Locked testId={`rule-tests-results-locked-${s.study_id}`}>
-      <strong>Results unlock when the read is frozen.</strong> The verdict per arm (ADOPT, KEEP, UNDERPOWERED or
-      SHADOW_INVALID), the paired difference and its lower bound appear here once the daily report freezes the read.
+      <strong>Results unlock when the read is frozen.</strong> The verdict per arm ({VERDICT_LIST}), the paired difference and its lower bound appear here once the daily report freezes the read.
       Current state: {stateLabel(s.read_state)}.
       {s.progress?.read_point_reason ? ` ${s.progress.read_point_reason}.` : ""}
     </Locked>

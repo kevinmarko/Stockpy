@@ -5697,7 +5697,9 @@ export interface RuleStudyProgress {
   pending_b?: number | null;
 }
 
-export type RuleStudyVerdict = "ADOPT" | "KEEP" | "UNDERPOWERED" | "SHADOW_INVALID" | "NOT_COMPARABLE";
+/** The one list of verdicts: the type and the "results unlock" text on Rule tests derive from it. */
+export const RULE_STUDY_VERDICTS = ["ADOPT", "KEEP", "UNDERPOWERED", "SHADOW_INVALID", "NOT_COMPARABLE"] as const;
+export type RuleStudyVerdict = (typeof RULE_STUDY_VERDICTS)[number];
 
 /** One treatment arm's frozen result. */
 export interface RuleStudyArmResult {

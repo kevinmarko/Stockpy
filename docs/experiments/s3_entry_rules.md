@@ -701,6 +701,7 @@ automatically (plan `.claude/rule_study_promotion_implementation_plan.md`).
   `..._MAX_RUNUP_20D`, `..._ATR_STOP_MULTIPLE`, `..._REGIME_MIN_SIZE_MULTIPLIER`,
   `..._REGIME_VETO_ENABLED`); never `PAPER_TRADING`, `ADVISORY_ONLY`, a
   Robinhood, queue-mode, notional-cap or credential key.
+  *(Note, 2026-11-29: the allowlist is now seven keys; S6 added `PAPER_PIPELINE_FLAT_PROBE_SIZING` in kevinmarko/Stockpy#1548. The registered text above is left as written.)*
 - **When it refuses or waits.** The live value no longer equals the control
   arm's (`live_changed`), the rest of an entry study's control baseline has
   changed since (`baseline_changed`), the key is pinned by a shell export
@@ -743,6 +744,7 @@ automatically (plan `.claude/rule_study_promotion_implementation_plan.md`).
   turning the blackout back on is the operator's manual call. Because there is
   no fallback to another arm, a read that recommends H adopts nothing
   automatically.
+  *(Note, 2026-11-29: the allowlist is now seven keys; S6 added `PAPER_PIPELINE_FLAT_PROBE_SIZING` in kevinmarko/Stockpy#1548. H is still not among them.)*
 - **Regime arms are paper-only.** D and E write
   `PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER` (0.50 / 1.00), which re-sizes only
   main_pipeline's paper BUYs by the same rescale the arms used (then scaled
