@@ -9,6 +9,7 @@
 # =============================================================================
 
 import contextlib
+from dataclasses import dataclass, field
 import importlib.util
 import logging
 import math
@@ -76,7 +77,7 @@ import numpy as np
 import pandas as pd
 from statsmodels.tsa.arima.model import ARIMA
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
-from typing import Dict, Any, Iterator, List, Mapping, Optional, Sequence, Tuple, Union, TYPE_CHECKING
+from typing import Callable, Dict, Any, Iterator, List, Mapping, Optional, Sequence, Tuple, Union, TYPE_CHECKING
 
 if TYPE_CHECKING:  # annotation only; the runtime imports are function-local (keeps sklearn off the import path)
     from sklearn.preprocessing import MinMaxScaler
@@ -311,6 +312,29 @@ MC_DIVIDEND_DRIFT_ENABLED = True
 # factor ForecastTracker.mc_band_calibration measures from that symbol's own
 # past misses (needs a tracker; never narrows the band).
 MC_BAND_CALIBRATION_ENABLED = True
+
+
+@dataclass(frozen=True)
+class LedgerSnapshot:
+    """One symbol's forecast-ledger reads, taken once before the forecasting
+    worker pool (backlog C1, ``ForecastingEngine.prefetch_ledger``).
+
+    ``generate_forecast(ledger=...)`` uses these values instead of reading
+    the ledger itself, and skips its inline ``update_actuals`` when
+    ``actualized`` (the prefetch already did it, in the same order: actualize
+    first, then read, so the reads see this cycle's newly scored outcomes).
+    Every value comes from the same helper the inline path calls, with the
+    same error fallback, so a forecast is identical either way.
+
+    ``skill_weights_by_h`` holds a horizon only when it was read; a missing
+    horizon makes ``generate_forecast`` read it live."""
+
+    symbol: str
+    as_of: datetime
+    actualized: bool
+    gate_stats: Optional[Dict[str, Any]]
+    band_scale_by_h: Dict[int, float]
+    skill_weights_by_h: Dict[int, Dict[str, float]] = field(default_factory=dict)
 # A reported yield at or above this is treated as bad data, not a dividend.
 MC_DIVIDEND_YIELD_MAX = 1.0
 
@@ -566,6 +590,236 @@ class ForecastingEngine:
         if isinstance(tracker, ForecastTracker):
             return tracker.batch()
         return contextlib.nullcontext()
+
+    # -- forecast-ledger calls (backlog C1) --------------------------------
+    # Each helper is the exact try/except block generate_forecast used to run
+    # inline; generate_forecast and prefetch_ledger both call them, so the
+    # values (and the error fallbacks) cannot drift apart.
+
+    def _ledger_update_actuals(self, symbol: str, horizons: Sequence[int], current_price: float,
+                               now_utc: datetime, cycle_bars: Optional[pd.DataFrame]) -> None:
+        try:
+            with self._phase("tracker_write"):
+                self._tracker.update_actuals(
+                    symbol, list(horizons), current_price, now_utc,
+                    cycle_bars=cycle_bars,
+                )
+        except Exception as _exc:
+            logger.debug("ForecastTracker.update_actuals skipped for %s: %s", symbol, _exc)
+
+    def _ledger_gate_stats(self, symbol: str, horizons: Sequence[int], window_days: Any,
+                           now_utc: datetime) -> Dict[str, Any]:
+        try:
+            with self._phase("tracker_read"):
+                return self._tracker.naive_gate_stats(
+                    symbol, horizons, window_days=window_days, as_of=now_utc,
+                )
+        except Exception as _exc:
+            logger.debug("ForecastTracker.naive_gate_stats skipped for %s: %s", symbol, _exc)
+            return {"by_horizon": {}, "reason": "error"}
+
+    def _ledger_band_scales(self, symbol: str, needed_horizons: Sequence[int],
+                            now_utc: datetime) -> Dict[int, float]:
+        band_scale_by_h: Dict[int, float] = {}
+        try:
+            with self._phase("tracker_read"):
+                _cal = self._tracker.mc_band_calibration(
+                    symbol, needed_horizons, as_of=now_utc,
+                )
+            band_scale_by_h = self._band_scales_from_calibration(_cal)
+        except Exception as _exc:
+            logger.debug("ForecastTracker.mc_band_calibration skipped for %s: %s", symbol, _exc)
+            band_scale_by_h = {}
+        return band_scale_by_h
+
+    @staticmethod
+    def _band_scales_from_calibration(cal: Mapping[str, Any]) -> Dict[int, float]:
+        band_scale_by_h: Dict[int, float] = {}
+        for _h, _info in (cal.get("by_horizon") or {}).items():
+            _k = float(_info.get("scale", 1.0))
+            if math.isfinite(_k) and _k > 0:
+                band_scale_by_h[int(_h)] = _k
+        return band_scale_by_h
+
+    def _ledger_skill_weights(self, symbol: str, h: int) -> Dict[str, float]:
+        skill_weights: Dict[str, float] = {}
+        try:
+            from settings import settings as _settings
+            if _settings.FORECAST_SKILL_WEIGHTING_ENABLED:
+                with self._phase("tracker_read"):
+                    skill_weights = self._tracker.get_skill_weights(
+                        symbol, h,
+                        window_days=_settings.FORECAST_SKILL_WINDOW_DAYS,
+                        min_obs=_settings.FORECAST_SKILL_MIN_OBS,
+                    )
+        except Exception as _exc:
+            logger.debug("ForecastTracker.get_skill_weights skipped for %s h=%d: %s", symbol, h, _exc)
+        return skill_weights
+
+    FORECAST_HORIZONS: Tuple[int, ...] = (10, 30, 60, 90)
+
+    def target_days_for(self, row: Union[pd.Series, Mapping[str, Any]]) -> int:
+        """The sector's ``Target_Days``, the same lookup ``generate_forecast``
+        does (``sector_configs``, 60 days for an unlisted sector)."""
+        sector = row.get('sector', 'Unknown')
+        return int(self.sector_configs.get(sector, {"days": 60, "model": "MC"})['days'])
+
+    def prefetch_ledger(
+        self,
+        items: Sequence[Tuple[Union[pd.Series, Mapping[str, Any]], float, Optional[pd.DataFrame], bool]],
+        now_utc: datetime,
+        *,
+        should_write: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, "LedgerSnapshot"]:
+        """Backlog C1: every symbol's ledger reads (and, when it persists, its
+        ``update_actuals``), on the calling thread, BEFORE the worker pool.
+
+        ``items`` are ``(row, current_price, cycle_bars, persist)``. Phase A
+        actualizes every persisting symbol (one commit each, as before: one
+        symbol's failure never rolls back another's scored actuals); phase B
+        then reads the gate stats, band calibration and skill weights, so they
+        see this cycle's newly scored outcomes, exactly as the inline order
+        did. ``should_write`` is the caller's write-time check
+        (``pipeline/cycle_abandon.should_persist``), called before EACH
+        symbol's ``update_actuals``: once it returns False (the cycle was
+        abandoned mid-prefetch) the remaining symbols are not actualized and
+        their snapshots carry ``actualized=False``, so ``generate_forecast``'s
+        own per-call persist check governs them. Returns
+        ``{SYMBOL: LedgerSnapshot}``; no tracker -> ``{}``.
+        Never raises (each call keeps its own fallback)."""
+        if self._tracker is None:
+            return {}
+        horizons = list(self.FORECAST_HORIZONS)
+        prepared = []
+        for row, price, cycle_bars, persist in items:
+            symbol = str(row.get('Symbol', row.get('Ticker', 'UNKNOWN'))).upper()
+            if not price or price == 0:
+                continue  # generate_forecast returns before any ledger call
+            actualized = bool(persist)
+            if actualized and should_write is not None:
+                try:
+                    actualized = bool(should_write())
+                except Exception:  # noqa: BLE001 -- fail closed: no write
+                    actualized = False
+            if actualized:
+                self._ledger_update_actuals(symbol, horizons, price, now_utc, cycle_bars)
+            prepared.append((row, symbol, actualized))
+        out: Dict[str, LedgerSnapshot] = {}
+        gate = self._read_naive_gate_settings()
+        needed_by: Dict[str, List[int]] = {}
+        meta: Dict[str, bool] = {}
+        for row, symbol, actualized in prepared:
+            try:
+                target_days = self.target_days_for(row)
+            except Exception:  # noqa: BLE001 -- generate_forecast reads it itself
+                continue
+            needed_by[symbol] = sorted(set(horizons) | {target_days})
+            meta[symbol] = actualized
+        syms = list(needed_by)
+        if not syms:
+            return out
+        # Phase B, the reads: one multi-symbol query per read (per horizon
+        # for the skill weights) instead of ~6 per symbol. Same SQL and
+        # computation as the single-symbol reads (ForecastTracker *_many),
+        # all anchored at the step's one now_utc. The *_many reads never
+        # raise: a failed chunk query is re-read symbol by symbol inside the
+        # tracker, so a transient failure costs only the symbols whose own
+        # read fails. The except branches below are a belt-and-braces
+        # fallback to the single-symbol helpers for an unexpected raise.
+        tr = self._tracker
+        try:
+            with self._phase("tracker_read"):
+                gates = tr.naive_gate_stats_many(syms, horizons, gate["window_days"], now_utc)
+        except Exception as _exc:  # noqa: BLE001
+            logger.debug("ForecastTracker.naive_gate_stats_many failed (%s); reading per symbol.", _exc)
+            gates = {s_: self._ledger_gate_stats(s_, horizons, gate["window_days"], now_utc) for s_ in syms}
+        bands: Dict[str, Dict[int, float]] = {s_: {} for s_ in syms}
+        if MC_BAND_CALIBRATION_ENABLED:
+            try:
+                with self._phase("tracker_read"):
+                    cals = tr.mc_band_calibration_many(needed_by, as_of=now_utc)
+                bands = {s_: self._band_scales_from_calibration(cals[s_]) for s_ in syms}
+            except Exception as _exc:  # noqa: BLE001
+                logger.debug("ForecastTracker.mc_band_calibration_many failed (%s); reading per symbol.", _exc)
+                bands = {s_: self._ledger_band_scales(s_, needed_by[s_], now_utc) for s_ in syms}
+        skills: Dict[str, Dict[int, Dict[str, float]]] = {s_: {} for s_ in syms}
+        try:
+            from settings import settings as _settings
+            weighting = bool(_settings.FORECAST_SKILL_WEIGHTING_ENABLED)
+            win, mobs = _settings.FORECAST_SKILL_WINDOW_DAYS, _settings.FORECAST_SKILL_MIN_OBS
+        except Exception:  # noqa: BLE001
+            weighting = False
+        for h in horizons:
+            if not weighting:
+                for s_ in syms:
+                    skills[s_][h] = {}
+                continue
+            try:
+                with self._phase("tracker_read"):
+                    by_s = tr.get_skill_weights_many(syms, h, window_days=win, min_obs=mobs,
+                                                     as_of=now_utc)
+                for s_ in syms:
+                    skills[s_][h] = by_s.get(s_, {})
+            except Exception as _exc:  # noqa: BLE001
+                logger.debug("ForecastTracker.get_skill_weights_many(h=%d) failed (%s); per symbol.", h, _exc)
+                for s_ in syms:
+                    skills[s_][h] = self._ledger_skill_weights(s_, h)
+        for s_ in syms:
+            out[s_] = LedgerSnapshot(s_, now_utc, meta[s_], gates.get(s_), bands[s_], skills[s_])
+        return out
+
+    def flush_ledger_records(self, records: Sequence[Tuple[tuple, Dict[str, Any]]], *,
+                             persist: bool) -> Dict[str, int]:
+        """Backlog C1: write the ``record_forecasts`` calls the worker pool
+        buffered (``generate_forecast(record_sink=...)``) in one commit, AFTER
+        the pool. ``persist`` is the caller's write-time check
+        (``pipeline/cycle_abandon.should_persist``): False writes nothing.
+        When the batch's one commit does not land (it failed and was rolled
+        back: ``ForecastTracker.last_batch_committed``) or the block raised,
+        every call is retried on its own, each committing by itself, so one
+        bad row or one failed commit cannot lose the cycle's records.
+        ``written``/``failed`` count each call's own result
+        (``record_forecasts`` returns False when it caught an error; a
+        tracker that returns nothing counts as written).
+        Returns ``{"written", "dropped", "failed"}``. Never raises."""
+        stats = {"written": 0, "dropped": 0, "failed": 0}
+        if not records:
+            return stats
+        if not persist or self._tracker is None:
+            stats["dropped"] = len(records)
+            return stats
+
+        def _write(args: tuple, kwargs: Dict[str, Any]) -> bool:
+            with self._phase("tracker_write"):
+                return self._tracker.record_forecasts(*args, **kwargs) is not False
+
+        from forecasting.forecast_tracker import ForecastTracker
+        try:
+            results = []
+            with self.ledger_batch():
+                for args, kwargs in records:
+                    results.append(_write(args, kwargs))
+            landed = True
+            if isinstance(self._tracker, ForecastTracker):
+                landed = self._tracker.last_batch_committed() is not False
+            if landed:
+                stats["written"] = sum(1 for ok in results if ok)
+                stats["failed"] = len(results) - stats["written"]
+                return stats
+            logger.warning("Forecast ledger batch commit did not land; writing %d records one by one.",
+                           len(records))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Forecast ledger batch flush failed (%s); writing %d records one by one.",
+                           exc, len(records))
+        for args, kwargs in records:
+            try:
+                ok = _write(args, kwargs)
+            except Exception as _exc:  # noqa: BLE001
+                ok = False
+                logger.debug("ForecastTracker.record_forecasts skipped for %s h=%s: %s",
+                             args[0] if args else "?", args[1] if len(args) > 1 else "?", _exc)
+            stats["written" if ok else "failed"] += 1
+        return stats
 
     def pop_guard_stats(self) -> Dict[str, int]:
         """Return and reset the F2 guard counters accumulated since the last
@@ -2167,7 +2421,7 @@ class ForecastingEngine:
     # ORCHESTRATOR
     # =========================================================================
 
-    def generate_forecast(self, row: Union[pd.Series, Mapping[str, Any]], current_price: float, history_series: Optional[pd.Series] = None, history_df: Optional[pd.DataFrame] = None, precomputed_garch_annual_vol: Optional[float] = None, precomputed_garch_term_structure: Optional[Dict[int, float]] = None, *, persist: bool = True, cycle_bars: Optional[pd.DataFrame] = None) -> Dict[str, Any]:
+    def generate_forecast(self, row: Union[pd.Series, Mapping[str, Any]], current_price: float, history_series: Optional[pd.Series] = None, history_df: Optional[pd.DataFrame] = None, precomputed_garch_annual_vol: Optional[float] = None, precomputed_garch_term_structure: Optional[Dict[int, float]] = None, *, persist: bool = True, cycle_bars: Optional[pd.DataFrame] = None, ledger: Optional["LedgerSnapshot"] = None, record_sink: Optional[List[Tuple[tuple, Dict[str, Any]]]] = None, forecast_now: Optional[datetime] = None) -> Dict[str, Any]:
         """
         Generates forecasts and maps them to SCHEMA KEYS:
         Forecast_10, Forecast_30, Forecast_60, Forecast_90.
@@ -2404,7 +2658,9 @@ class ForecastingEngine:
 
             # Symbol and timestamp for skill tracker integration (Tier 2.2)
             symbol = str(row.get('Symbol', row.get('Ticker', 'UNKNOWN'))).upper()
-            now_utc = datetime.now(timezone.utc)
+            # forecast_now: one timestamp for a whole ForecastingStep (backlog
+            # C1), the same one its ledger prefetch used.
+            now_utc = forecast_now if forecast_now is not None else datetime.now(timezone.utc)
             # Ticker for model-persistence keying (2026-07) -- None for an
             # unlabeled/synthetic row so ad-hoc/test calls never touch the
             # on-disk artifact cache under a shared "UNKNOWN" key.
@@ -2442,19 +2698,13 @@ class ForecastingEngine:
             # consumers (pilots/observability.py's per-symbol error/reliability
             # views) depend on actual_price being filled in regardless of whether
             # skill-weighted blending is enabled.
-            if self._tracker is not None and persist:
+            # ledger.actualized: ForecastingStep's prefetch already ran it.
+            if self._tracker is not None and persist and not (ledger is not None and ledger.actualized):
                 # One call for every horizon: one historical-bar read per symbol.
                 # cycle_bars: the cycle's own bars stand in for the tracker's
                 # HistoricalStore read when they cover the same window and are
                 # not a substituted frame (ForecastTracker._cycle_bars_for_window).
-                try:
-                    with self._phase("tracker_write"):
-                        self._tracker.update_actuals(
-                            symbol, list(horizons), current_price, now_utc,
-                            cycle_bars=cycle_bars,
-                        )
-                except Exception as _exc:
-                    logger.debug("ForecastTracker.update_actuals skipped for %s: %s", symbol, _exc)
+                self._ledger_update_actuals(symbol, horizons, current_price, now_utc, cycle_bars)
 
             # Forecasting rebuild F3: naive-gate inputs, read ONCE per symbol
             # for all horizons. Only when a tracker (the ledger) is attached:
@@ -2466,32 +2716,20 @@ class ForecastingEngine:
             gate = self._read_naive_gate_settings()
             gate_stats: Optional[Dict[str, Any]] = None
             if self._tracker is not None:
-                try:
-                    with self._phase("tracker_read"):
-                        gate_stats = self._tracker.naive_gate_stats(
-                            symbol, horizons, window_days=gate["window_days"], as_of=now_utc,
-                        )
-                except Exception as _exc:
-                    logger.debug("ForecastTracker.naive_gate_stats skipped for %s: %s", symbol, _exc)
-                    gate_stats = {"by_horizon": {}, "reason": "error"}
+                if ledger is not None and ledger.gate_stats is not None:
+                    gate_stats = ledger.gate_stats
+                else:
+                    gate_stats = self._ledger_gate_stats(symbol, horizons, gate["window_days"], now_utc)
 
             # Monte Carlo band calibration (2026-11-25): one read per symbol
             # for every horizon, of outcomes that matured before today's
             # US/Eastern day (no lookahead). 1.0 = the model's own band.
             band_scale_by_h: Dict[int, float] = {}
             if MC_BAND_CALIBRATION_ENABLED and self._tracker is not None:
-                try:
-                    with self._phase("tracker_read"):
-                        _cal = self._tracker.mc_band_calibration(
-                            symbol, needed_horizons, as_of=now_utc,
-                        )
-                    for _h, _info in (_cal.get("by_horizon") or {}).items():
-                        _k = float(_info.get("scale", 1.0))
-                        if math.isfinite(_k) and _k > 0:
-                            band_scale_by_h[int(_h)] = _k
-                except Exception as _exc:
-                    logger.debug("ForecastTracker.mc_band_calibration skipped for %s: %s", symbol, _exc)
-                    band_scale_by_h = {}
+                if ledger is not None:
+                    band_scale_by_h = dict(ledger.band_scale_by_h)
+                else:
+                    band_scale_by_h = self._ledger_band_scales(symbol, needed_horizons, now_utc)
 
             def _mc_band_kwargs(horizon: int) -> Dict[str, float]:
                 # Passed only when it changes something, so a stubbed
@@ -2587,17 +2825,10 @@ class ForecastingEngine:
                 # existing dynamic read of FORECAST_SKILL_WINDOW_DAYS/MIN_OBS below.
                 skill_weights: Dict[str, float] = {}
                 if self._tracker is not None:
-                    try:
-                        from settings import settings as _settings
-                        if _settings.FORECAST_SKILL_WEIGHTING_ENABLED:
-                            with self._phase("tracker_read"):
-                                skill_weights = self._tracker.get_skill_weights(
-                                    symbol, h,
-                                    window_days=_settings.FORECAST_SKILL_WINDOW_DAYS,
-                                    min_obs=_settings.FORECAST_SKILL_MIN_OBS,
-                                )
-                    except Exception as _exc:
-                        logger.debug("ForecastTracker.get_skill_weights skipped for %s h=%d: %s", symbol, h, _exc)
+                    if ledger is not None and h in ledger.skill_weights_by_h:
+                        skill_weights = dict(ledger.skill_weights_by_h[h])
+                    else:
+                        skill_weights = self._ledger_skill_weights(symbol, h)
 
                 # Forecasting rebuild F3: the naive-gated forecast, computed
                 # from the SAME guarded model outputs as the live blend below.
@@ -2704,12 +2935,16 @@ class ForecastingEngine:
                             record_kwargs["blend_meta"] = blend_meta
                         if "monte_carlo" in recordable_forecasts and _mc_band_kwargs(h):
                             record_kwargs["model_band_scales"] = {"monte_carlo": band_scale_by_h[h]}
-                        with self._phase("tracker_write"):
-                            self._tracker.record_forecasts(
-                                symbol, h, recordable_forecasts, now_utc,
-                                model_bounds={"monte_carlo": (mc_lo, mc_hi)} if "monte_carlo" in recordable_forecasts else None,
-                                **record_kwargs,
-                            )
+                        _rec_args = (symbol, h, recordable_forecasts, now_utc)
+                        record_kwargs["model_bounds"] = (
+                            {"monte_carlo": (mc_lo, mc_hi)} if "monte_carlo" in recordable_forecasts else None)
+                        if record_sink is not None:
+                            # ForecastingStep writes these after the pool, in
+                            # one commit (flush_ledger_records, backlog C1).
+                            record_sink.append((_rec_args, record_kwargs))
+                        else:
+                            with self._phase("tracker_write"):
+                                self._tracker.record_forecasts(*_rec_args, **record_kwargs)
                     except Exception as _exc:
                         logger.debug("ForecastTracker.record_forecasts skipped for %s h=%d: %s", symbol, h, _exc)
 

@@ -1538,6 +1538,11 @@ class ForecastTracker:
           commit. An exception escaping the block rolls the whole batch back,
           is logged, and propagates. A failed final commit is rolled back and
           logged, never raised (CONSTRAINT #6).
+        * Whether the outermost block's writes landed is readable after it
+          ends, on the same thread, from :meth:`last_batch_committed`: False
+          when the final commit failed or the block raised (everything the
+          block wrote was rolled back), True otherwise. A caller that must
+          not lose the writes retries them outside a batch.
         * Nested ``batch()`` blocks on one thread join the outer one. Other
           threads are unaffected (per-thread state).
         """
@@ -1553,10 +1558,13 @@ class ForecastTracker:
                 state.depth -= 1
             return
         failed = False
+        self._batch_local.committed = None
+        committed = True
         try:
             yield self
         except BaseException:
             failed = True
+            committed = False
             raise
         finally:
             state.depth -= 1
@@ -1573,6 +1581,7 @@ class ForecastTracker:
                         else:
                             self._timed_commit(conn)
                 except Exception as exc:
+                    committed = False
                     try:
                         if self._conn is not None:
                             self._conn.rollback()
@@ -1582,6 +1591,15 @@ class ForecastTracker:
                 finally:
                     state.holding = False
                     self._lock.release()
+            # Set in the finally so a block that raised reports False too.
+            self._batch_local.committed = committed
+
+    def last_batch_committed(self) -> Optional[bool]:
+        """Whether the last outermost :meth:`batch` block that ended on THIS
+        thread kept its writes: True (committed, or nothing to commit), False
+        (its final commit failed or the block raised, so it was rolled back),
+        None (no batch has ended on this thread). Never raises."""
+        return getattr(self._batch_local, "committed", None)
 
     def pop_timings(self) -> Dict[str, float]:
         """Measurement only: ``{"lock_wait_s", "lock_contended", "commit_s",
@@ -1730,7 +1748,7 @@ class ForecastTracker:
         blend_meta: Optional[Dict[str, Sequence[str]]] = None,
         origin_price: Optional[float] = None,
         model_band_scales: Optional[Dict[str, float]] = None,
-    ) -> None:
+    ) -> bool:
         """Record per-model forecast prices for future validation.
 
         **One row per symbol x model x horizon x US/Eastern trading day**
@@ -1751,6 +1769,11 @@ class ForecastTracker:
 
         Skips models with a price of 0.0 or below (model did not produce output).
         A per-call try/except ensures a DB failure never aborts the caller.
+
+        Returns True when the write succeeded (or there was nothing to
+        write), False when it failed and was rolled back (logged). Inside
+        :meth:`batch` True means the call's own savepoint was released; the
+        batch's final commit is reported by :meth:`last_batch_committed`.
 
         Parameters
         ----------
@@ -1850,7 +1873,7 @@ class ForecastTracker:
                 rows.append((symbol.upper(), name, horizon_days, ts_iso, price, lower, upper,
                              now_iso, g_fallback, g_admitted, b_models, b_scale))
             if not rows:
-                return
+                return True
             with self._write_txn() as conn:
                 for sym, name, h, ts, price, lower, upper, rec, g_fb, g_adm, b_mod, b_sc in rows:
                     updated = 0
@@ -1888,9 +1911,11 @@ class ForecastTracker:
                             (sym, name, h, ts, price, lower, upper, rec, day, g_fb, g_adm, b_mod,
                              origin, reason, b_sc),
                         )
+            return True
         except Exception as exc:
             self._safe_rollback()
             logger.warning("ForecastTracker.record_forecasts(%s, h=%d) failed: %s", symbol, horizon_days, exc)
+            return False
 
     def update_actuals(
         self,
@@ -2708,9 +2733,61 @@ class ForecastTracker:
         dict[str, float]
             ``{model_name: normalized_weight}``.  Empty when no history.
         """
-        try:
-            lookback = effective_lookback_days(window_days, horizon_days, min_obs)
-            since_iso = (datetime.now(timezone.utc) - timedelta(days=lookback)).isoformat()
+        sym = str(symbol).upper()
+        return self.get_skill_weights_many(
+            [sym], horizon_days, window_days=window_days, min_obs=min_obs,
+        ).get(sym, {})
+
+    # Backlog C1: the SQL takes a list of symbols, so ForecastingStep's
+    # prefetch reads every symbol in one query per horizon
+    # (get_skill_weights_many); get_skill_weights is the same query for one
+    # symbol, and both compute from the rows with the same function.
+    _BULK_SYMBOL_CHUNK = 200  # well under SQLite's bound-variable limit
+
+    def _bulk_rows(self, symbols: Sequence[str], query, log_failure) -> Tuple[list, set]:
+        """Run ``query(chunk)`` (returns rows, may raise) for each chunk of
+        ``symbols``. A failed multi-symbol chunk is re-read one symbol at a
+        time, so one transient failure ('database is locked') costs only the
+        symbols whose OWN read fails, never the whole chunk; a one-symbol
+        chunk is not re-run (the single-symbol reads keep one query).
+        Returns ``(rows, failed_symbols)``; ``log_failure(symbol, exc)`` is
+        called once per failed symbol. Never raises."""
+        rows: list = []
+        failed: set = set()
+        for i in range(0, len(symbols), self._BULK_SYMBOL_CHUNK):
+            chunk = list(symbols[i:i + self._BULK_SYMBOL_CHUNK])
+            try:
+                rows.extend(query(chunk))
+                continue
+            except Exception as exc:
+                if len(set(chunk)) <= 1:
+                    for s_ in set(chunk):
+                        log_failure(s_, exc)
+                        failed.add(s_)
+                    continue
+                logger.warning("ForecastTracker: a %d-symbol ledger read failed (%s); "
+                               "re-reading it symbol by symbol", len(chunk), exc)
+            for s_ in dict.fromkeys(chunk):
+                try:
+                    rows.extend(query([s_]))
+                except Exception as exc:
+                    log_failure(s_, exc)
+                    failed.add(s_)
+        return rows, failed
+
+    def _skill_rows(self, symbols: Sequence[str], horizon_days: int, window_days: int,
+                    min_obs: int, now: Optional[datetime] = None) -> Tuple[list, set]:
+        """Skill-weight rows for ``symbols`` and the set of symbols whose read
+        failed (see :meth:`_bulk_rows`)."""
+        lookback = effective_lookback_days(window_days, horizon_days, min_obs)
+        now = now or datetime.now(timezone.utc)
+        # forecast_ts is stored as UTC ISO text: compare in UTC (naive = UTC).
+        now = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
+        since_iso = (now - timedelta(days=lookback)).isoformat()
+        syms = [str(x).upper() for x in symbols]
+
+        def _query(chunk: list) -> list:
+            ph = ",".join("?" for _ in chunk)
             with self._lock:
                 conn = self._get_conn()
                 # Published-value invariance (2026-11 review): this read feeds
@@ -2725,38 +2802,73 @@ class ForecastTracker:
                     " OR unscorable_reason IS NOT NULL"
                     if "unscorable_reason" in ledger_columns(conn) else ""
                 )
-                rows = conn.execute(
+                return conn.execute(
                     f"""SELECT id, symbol, model_name, forecast_ts, forecast_day,
                               COALESCE(squared_error,
                                        (actual_price - forecast_price) * (actual_price - forecast_price))
                        FROM forecast_errors
-                       WHERE symbol        = ?
+                       WHERE symbol        IN ({ph})
                          AND horizon_days  = ?
                          AND actual_price  IS NOT NULL
                          AND (squared_error IS NOT NULL{keep_unscorable})
-                         AND forecast_ts   >= ?""",  # nosec B608 -- fixed SQL text only
-                    (symbol.upper(), horizon_days, since_iso),
+                         AND forecast_ts   >= ?""",  # nosec B608 -- fixed SQL text and "?" only
+                    (*chunk, horizon_days, since_iso),
                 ).fetchall()
 
-            if not rows:
-                return {}
+        def _log(s_: str, exc: Exception) -> None:
+            logger.warning("ForecastTracker.get_skill_weights(%s, h=%d) failed: %s",
+                           s_, horizon_days, exc)
 
-            df = pd.DataFrame(
-                rows,
-                columns=["id", "symbol", "model_name", "forecast_ts", "forecast_day",
-                         "squared_error"],
-            )
-            model_stats = skill_model_stats_from_rows(df, horizon_days).get(symbol.upper(), {})
-            if not model_stats:
-                return {}
+        return self._bulk_rows(syms, _query, _log)
 
-            return compute_skill_weights_from_stats(model_stats, min_obs)
-
-        except Exception as exc:
-            logger.warning(
-                "ForecastTracker.get_skill_weights(%s, h=%d) failed: %s", symbol, horizon_days, exc
-            )
+    @staticmethod
+    def _skill_weights_from_rows(symbol: str, rows: list, horizon_days: int,
+                                 min_obs: int) -> Dict[str, float]:
+        sym = str(symbol).upper()
+        rows = [r for r in rows if r[1] == sym]
+        if not rows:
             return {}
+        df = pd.DataFrame(
+            rows,
+            columns=["id", "symbol", "model_name", "forecast_ts", "forecast_day",
+                     "squared_error"],
+        )
+        model_stats = skill_model_stats_from_rows(df, horizon_days).get(sym, {})
+        if not model_stats:
+            return {}
+        return compute_skill_weights_from_stats(model_stats, min_obs)
+
+    def get_skill_weights_many(self, symbols: Sequence[str], horizon_days: int,
+                               window_days: int = 60, min_obs: int = 30,
+                               as_of: Optional[datetime] = None,
+                               ) -> Dict[str, Dict[str, float]]:
+        """:meth:`get_skill_weights` for many symbols, from ONE query per
+        chunk of symbols (backlog C1). ``{SYMBOL: weights}``. A failed chunk
+        query is re-read symbol by symbol (:meth:`_bulk_rows`), so only a
+        symbol whose own read fails gets ``{}``, as the single read returns.
+        ``as_of`` anchors the lookback window (default: the wall clock, as
+        :meth:`get_skill_weights`). Never raises."""
+        syms = [str(x).upper() for x in symbols]
+        try:
+            rows, failed = self._skill_rows(syms, horizon_days, window_days, min_obs, now=as_of)
+        except Exception as exc:
+            logger.warning("ForecastTracker.get_skill_weights_many(h=%d) failed: %s", horizon_days, exc)
+            return {s: {} for s in syms}
+        by_sym: Dict[str, list] = {}
+        for r in rows:
+            by_sym.setdefault(r[1], []).append(r)
+        out: Dict[str, Dict[str, float]] = {}
+        for s_ in syms:
+            if s_ in failed:
+                out[s_] = {}
+                continue
+            try:
+                out[s_] = self._skill_weights_from_rows(s_, by_sym.get(s_, []), horizon_days, min_obs)
+            except Exception as exc:
+                logger.warning("ForecastTracker.get_skill_weights(%s, h=%d) failed: %s",
+                               s_, horizon_days, exc)
+                out[s_] = {}
+        return out
 
     def get_error_by_model(
         self,
@@ -3238,82 +3350,145 @@ class ForecastTracker:
         "reason": None | str}``. On any failure every horizon is ``1.0`` and
         ``reason == "error"``. Never raises (CONSTRAINT #6).
         """
-        horizons = [int(h) for h in horizons]
+        sym = str(symbol).upper()
+        return self.mc_band_calibration_many(
+            {sym: horizons}, as_of, window_days=window_days, min_rows=min_rows,
+            min_independent=min_independent, max_scale=max_scale,
+            nominal_coverage=nominal_coverage,
+        )[sym]
+
+    def mc_band_calibration_many(
+        self,
+        horizons_by_symbol: Mapping[str, Sequence[int]],
+        as_of: datetime,
+        window_days: int = MC_BAND_CALIBRATION_WINDOW_DAYS,
+        min_rows: int = MC_BAND_CALIBRATION_MIN_ROWS,
+        min_independent: int = MC_BAND_CALIBRATION_MIN_INDEPENDENT,
+        max_scale: float = MC_BAND_CALIBRATION_MAX_SCALE,
+        nominal_coverage: float = MC_NOMINAL_COVERAGE,
+    ) -> Dict[str, Dict[str, object]]:
+        """:meth:`mc_band_calibration` for many symbols (each with its own
+        horizons), from ONE query per chunk of symbols over the union of the
+        horizons (backlog C1); each symbol keeps only its own horizons' rows,
+        so the result equals the single-symbol read (which is this with one
+        symbol). ``{SYMBOL: result}``. A failed chunk query is re-read symbol
+        by symbol (:meth:`_bulk_rows`), so only a symbol whose own read (or
+        computation) fails gets ``reason == "error"``. Never raises."""
+        hz_by: Dict[str, list] = {
+            str(k).upper(): [int(h) for h in v] for k, v in horizons_by_symbol.items()
+        }
+        syms = list(hz_by)
+
         def _blank(reason: Optional[str]) -> Dict[str, object]:
             return {"scale": 1.0, "n": 0, "n_eff": 0, "reason": reason}
-        result: Dict[str, object] = {
-            "by_horizon": {h: _blank("no rows") for h in horizons},
-            "reason": None,
-        }
+
+        def _fresh(s_: str, reason: Optional[str], per_h: Optional[str] = "no rows") -> Dict[str, object]:
+            return {"by_horizon": {h: _blank(per_h) for h in hz_by[s_]}, "reason": reason}
+
         try:
             as_of_ts = pd.Timestamp(as_of)
             if as_of_ts.tzinfo is None:
                 as_of_ts = as_of_ts.tz_localize("UTC")
             as_of_day = eastern_trading_day(as_of_ts)
-            if as_of_day is None or not horizons:
-                result["reason"] = "no as_of day"
-                return result
+            if as_of_day is None:
+                return {s_: _fresh(s_, "no as_of day") for s_ in syms}
+            all_h = sorted({h for hs in hz_by.values() for h in hs})
             since_iso = (as_of_ts - pd.Timedelta(days=int(window_days))).isoformat()
-            placeholders = ",".join("?" for _ in horizons)
-            with self._lock:
-                conn = self._get_conn()
-                cols = ledger_columns(conn)
-                scorable = scorable_rows_sql(cols)
-                # A read-only reader on an older ledger has no band_scale
-                # column: every row there is a raw band (NULL -> 1.0).
-                scale_col = "band_scale" if "band_scale" in cols else "NULL"
-                # The band forecasts the PRICE: check it against the price
-                # score, not the total-return actual (band_actual_sql).
-                outcome = band_actual_sql(cols)
-                rows = conn.execute(
-                    f"""SELECT horizon_days, forecast_day, {outcome},
-                               forecast_lower, forecast_upper, {scale_col}
-                        FROM forecast_errors
-                        WHERE symbol         = ?
-                          AND model_name     = ?
-                          AND actual_price   IS NOT NULL
-                          AND forecast_lower IS NOT NULL
-                          AND forecast_upper IS NOT NULL
-                          AND forecast_day   IS NOT NULL
-                          AND forecast_ts    >= ?
-                          AND forecast_ts    <= ?
-                          AND horizon_days IN ({placeholders}){scorable}""",  # nosec B608 -- fixed SQL text and "?" only
-                    [symbol.upper(), MODEL_MONTE_CARLO, since_iso, as_of_ts.isoformat(), *horizons],
-                ).fetchall()
-            cutoff = pd.Timestamp(as_of_day)
-            by_h = result["by_horizon"]
-            for h in horizons:
-                matured = []
-                days = []
-                for hz, day, actual, lo, hi, scale in rows:
-                    if int(hz) != h:
-                        continue
-                    try:
-                        due = pd.Timestamp(day) + pd.offsets.BDay(h)
-                    except (TypeError, ValueError):
-                        continue
-                    if not due < cutoff:
-                        continue
-                    matured.append((actual, lo, hi, scale))
-                    days.append(day)
-                n = len(matured)
-                n_eff = count_non_overlapping_outcomes(days, h) if days else 0
-                if n < int(min_rows) or n_eff < int(min_independent):
-                    by_h[h] = {"scale": 1.0, "n": n, "n_eff": n_eff,
-                               "reason": f"insufficient_history (n={n}, n_eff={n_eff})"}
-                    continue
-                scale, used = compute_band_scale(matured, nominal_coverage, max_scale)
-                if scale is None or used < int(min_rows):
-                    by_h[h] = {"scale": 1.0, "n": used, "n_eff": n_eff,
-                               "reason": f"insufficient_usable_rows (n={used})"}
-                    continue
-                by_h[h] = {"scale": float(scale), "n": used, "n_eff": n_eff, "reason": None}
-            return result
+            rows: list = []
+            failed: set = set()
+            queried = [s_ for s_ in syms if hz_by[s_]]
+            if all_h:
+                placeholders = ",".join("?" for _ in all_h)
+
+                def _query(chunk: list) -> list:
+                    sph = ",".join("?" for _ in chunk)
+                    with self._lock:
+                        conn = self._get_conn()
+                        cols = ledger_columns(conn)
+                        scorable = scorable_rows_sql(cols)
+                        # A read-only reader on an older ledger has no band_scale
+                        # column: every row there is a raw band (NULL -> 1.0).
+                        scale_col = "band_scale" if "band_scale" in cols else "NULL"
+                        # The band forecasts the PRICE: check it against the price
+                        # score, not the total-return actual (band_actual_sql).
+                        outcome = band_actual_sql(cols)
+                        return conn.execute(
+                            f"""SELECT symbol, horizon_days, forecast_day, {outcome},
+                                       forecast_lower, forecast_upper, {scale_col}
+                                FROM forecast_errors
+                                WHERE symbol         IN ({sph})
+                                  AND model_name     = ?
+                                  AND actual_price   IS NOT NULL
+                                  AND forecast_lower IS NOT NULL
+                                  AND forecast_upper IS NOT NULL
+                                  AND forecast_day   IS NOT NULL
+                                  AND forecast_ts    >= ?
+                                  AND forecast_ts    <= ?
+                                  AND horizon_days IN ({placeholders}){scorable}""",  # nosec B608 -- fixed SQL text and "?" only
+                            [*chunk, MODEL_MONTE_CARLO, since_iso, as_of_ts.isoformat(), *all_h],
+                        ).fetchall()
+
+                def _log(s_: str, exc: Exception) -> None:
+                    logger.warning("ForecastTracker.mc_band_calibration(%s) failed: %s", s_, exc)
+
+                # A failed chunk is re-read symbol by symbol: only a symbol
+                # whose own read fails gets the error shape.
+                rows, failed = self._bulk_rows(queried, _query, _log)
         except Exception as exc:
-            logger.warning("ForecastTracker.mc_band_calibration(%s) failed: %s", symbol, exc)
-            result["by_horizon"] = {h: _blank("error") for h in horizons}
-            result["reason"] = "error"
-            return result
+            out_err: Dict[str, Dict[str, object]] = {}
+            for s_ in syms:
+                logger.warning("ForecastTracker.mc_band_calibration(%s) failed: %s", s_, exc)
+                out_err[s_] = _fresh(s_, "error", "error")
+            return out_err
+
+        by_sym: Dict[str, list] = {}
+        for r in rows:
+            by_sym.setdefault(r[0], []).append(r[1:])
+        cutoff = pd.Timestamp(as_of_day)
+        out: Dict[str, Dict[str, object]] = {}
+        for s_ in syms:
+            horizons = hz_by[s_]
+            if not horizons:
+                out[s_] = _fresh(s_, "no as_of day")
+                continue
+            if s_ in failed:
+                out[s_] = _fresh(s_, "error", "error")
+                continue
+            result = _fresh(s_, None)
+            try:
+                srows = by_sym.get(s_, [])
+                by_h = result["by_horizon"]
+                for h in horizons:
+                    matured = []
+                    days = []
+                    for hz, day, actual, lo, hi, scale in srows:
+                        if int(hz) != h:
+                            continue
+                        try:
+                            due = pd.Timestamp(day) + pd.offsets.BDay(h)
+                        except (TypeError, ValueError):
+                            continue
+                        if not due < cutoff:
+                            continue
+                        matured.append((actual, lo, hi, scale))
+                        days.append(day)
+                    n = len(matured)
+                    n_eff = count_non_overlapping_outcomes(days, h) if days else 0
+                    if n < int(min_rows) or n_eff < int(min_independent):
+                        by_h[h] = {"scale": 1.0, "n": n, "n_eff": n_eff,
+                                   "reason": f"insufficient_history (n={n}, n_eff={n_eff})"}
+                        continue
+                    scale, used = compute_band_scale(matured, nominal_coverage, max_scale)
+                    if scale is None or used < int(min_rows):
+                        by_h[h] = {"scale": 1.0, "n": used, "n_eff": n_eff,
+                                   "reason": f"insufficient_usable_rows (n={used})"}
+                        continue
+                    by_h[h] = {"scale": float(scale), "n": used, "n_eff": n_eff, "reason": None}
+                out[s_] = result
+            except Exception as exc:
+                logger.warning("ForecastTracker.mc_band_calibration(%s) failed: %s", s_, exc)
+                out[s_] = _fresh(s_, "error", "error")
+        return out
 
     def interval_score_stats(
         self,
@@ -3703,16 +3878,38 @@ class ForecastTracker:
         nothing). ``reason == "error"`` means the read failed and the stats
         must not be trusted. Never raises (CONSTRAINT #6).
         """
+        sym = str(symbol).upper()
+        return self.naive_gate_stats_many(
+            [sym], horizons, window_days, as_of, min_price=min_price, min_obs=min_obs,
+        )[sym]
+
+    def naive_gate_stats_many(
+        self,
+        symbols: Sequence[str],
+        horizons: Sequence[int],
+        window_days: int,
+        as_of: datetime,
+        min_price: float = 1.0,
+        min_obs: Optional[int] = None,
+    ) -> Dict[str, Dict[str, object]]:
+        """:meth:`naive_gate_stats` for many symbols, from ONE query per chunk
+        of symbols (backlog C1); the single-symbol method is this with one
+        symbol. ``{SYMBOL: result}``. A failed chunk query is re-read symbol
+        by symbol (:meth:`_bulk_rows`), so only a symbol whose own read (or
+        computation) fails gets ``reason == "error"``. Never raises."""
         horizons = [int(h) for h in horizons]
-        result: Dict[str, object] = {"by_horizon": {h: {} for h in horizons}, "reason": None}
+        syms = [str(x).upper() for x in symbols]
+
+        def _blank(reason: Optional[str]) -> Dict[str, object]:
+            return {"by_horizon": {h: {} for h in horizons}, "reason": reason}
+
         try:
             as_of_ts = pd.Timestamp(as_of)
             if as_of_ts.tzinfo is None:
                 as_of_ts = as_of_ts.tz_localize("UTC")
             as_of_day = eastern_trading_day(as_of_ts)
             if as_of_day is None or not horizons:
-                result["reason"] = "no as_of day"
-                return result
+                return {s_: _blank("no as_of day") for s_ in syms}
             if min_obs is None:
                 from settings import settings as _settings
                 min_obs = int(_settings.FORECAST_NAIVE_GATE_MIN_OBS)
@@ -3723,52 +3920,77 @@ class ForecastTracker:
             since_iso = min(since_by_h.values()).isoformat()
             # Only "?" placeholders are interpolated into the SQL below.
             placeholders = ",".join("?" for _ in horizons)
-            with self._lock:
-                conn = self._get_conn()
-                # No scorable_rows_sql here (2026-11 review): this read
-                # drives the F3 gate (CNN-LSTM admission, gated_blend), so it
-                # keeps exactly its pre-rule input; compute_skill_vs_naive's
-                # min_price already drops sub-$1 pairs.
-                rows = conn.execute(
-                    f"""SELECT id, symbol, model_name, horizon_days, forecast_ts,
-                               forecast_day, forecast_price, actual_price
-                        FROM forecast_errors
-                        WHERE symbol       = ?
-                          AND actual_price IS NOT NULL
-                          AND forecast_ts  >= ?
-                          AND forecast_ts  <= ?
-                          AND horizon_days IN ({placeholders})""",  # nosec B608
-                    [symbol.upper(), since_iso, as_of_ts.isoformat(), *horizons],
-                ).fetchall()
-            if not rows:
-                result["reason"] = "no completed forecasts in window"
-                return result
 
-            df = pd.DataFrame(
-                rows,
-                columns=["id", "symbol", "model_name", "horizon_days", "forecast_ts",
-                         "forecast_day", "forecast_price", "actual_price"],
-            )
-            df = _latest_row_per_day(df)
-            cutoff = pd.Timestamp(as_of_day)
-            by_h = result["by_horizon"]
-            for h in horizons:
-                sub = df[(df["horizon_days"] == h) & (df["_ts"] >= since_by_h[h])]
-                if sub.empty:
-                    continue
-                due = pd.to_datetime(sub["day"], errors="coerce") + pd.offsets.BDay(h)
-                sub = sub[due < cutoff]
-                if sub.empty:
-                    continue
-                by_h[h] = compute_skill_vs_naive(
-                    _pairs_with_naive(sub, with_day=True), min_price=min_price, horizon_days=h,
-                )
-            return result
+            def _query(chunk: list) -> list:
+                sph = ",".join("?" for _ in chunk)
+                with self._lock:
+                    conn = self._get_conn()
+                    # No scorable_rows_sql here (2026-11 review): this read
+                    # drives the F3 gate (CNN-LSTM admission, gated_blend), so it
+                    # keeps exactly its pre-rule input; compute_skill_vs_naive's
+                    # min_price already drops sub-$1 pairs.
+                    return conn.execute(
+                        f"""SELECT id, symbol, model_name, horizon_days, forecast_ts,
+                                   forecast_day, forecast_price, actual_price
+                            FROM forecast_errors
+                            WHERE symbol       IN ({sph})
+                              AND actual_price IS NOT NULL
+                              AND forecast_ts  >= ?
+                              AND forecast_ts  <= ?
+                              AND horizon_days IN ({placeholders})""",  # nosec B608
+                        [*chunk, since_iso, as_of_ts.isoformat(), *horizons],
+                    ).fetchall()
+
+            def _log(s_: str, exc: Exception) -> None:
+                logger.warning("ForecastTracker.naive_gate_stats(%s) failed: %s", s_, exc)
+
+            # A failed chunk is re-read symbol by symbol: only a symbol whose
+            # own read fails gets the error shape.
+            rows, failed = self._bulk_rows(syms, _query, _log)
         except Exception as exc:
-            logger.warning("ForecastTracker.naive_gate_stats(%s) failed: %s", symbol, exc)
-            result["by_horizon"] = {h: {} for h in horizons}
-            result["reason"] = "error"
-            return result
+            for s_ in syms:
+                logger.warning("ForecastTracker.naive_gate_stats(%s) failed: %s", s_, exc)
+            return {s_: _blank("error") for s_ in syms}
+
+        by_sym: Dict[str, list] = {}
+        for r in rows:
+            by_sym.setdefault(r[1], []).append(r)
+        cutoff = pd.Timestamp(as_of_day)
+        out: Dict[str, Dict[str, object]] = {}
+        for s_ in syms:
+            if s_ in failed:
+                out[s_] = _blank("error")
+                continue
+            result = _blank(None)
+            try:
+                srows = by_sym.get(s_)
+                if not srows:
+                    result["reason"] = "no completed forecasts in window"
+                    out[s_] = result
+                    continue
+                df = pd.DataFrame(
+                    srows,
+                    columns=["id", "symbol", "model_name", "horizon_days", "forecast_ts",
+                             "forecast_day", "forecast_price", "actual_price"],
+                )
+                df = _latest_row_per_day(df)
+                by_h = result["by_horizon"]
+                for h in horizons:
+                    sub = df[(df["horizon_days"] == h) & (df["_ts"] >= since_by_h[h])]
+                    if sub.empty:
+                        continue
+                    due = pd.to_datetime(sub["day"], errors="coerce") + pd.offsets.BDay(h)
+                    sub = sub[due < cutoff]
+                    if sub.empty:
+                        continue
+                    by_h[h] = compute_skill_vs_naive(
+                        _pairs_with_naive(sub, with_day=True), min_price=min_price, horizon_days=h,
+                    )
+                out[s_] = result
+            except Exception as exc:
+                logger.warning("ForecastTracker.naive_gate_stats(%s) failed: %s", s_, exc)
+                out[s_] = _blank("error")
+        return out
 
     def latest_gate_decisions(
         self,

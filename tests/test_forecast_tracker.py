@@ -2445,3 +2445,121 @@ class TestPendingRowIndex:
         slow, rows_slow = steps(without_idx)
         assert rows_fast == rows_slow
         assert fast * 2 < slow, (fast, slow)
+
+
+# ---------------------------------------------------------------------------
+# record_forecasts' return value and batch()'s commit flag (C1 review fixes)
+# ---------------------------------------------------------------------------
+
+def _ledger_count(db: str) -> int:
+    with _closing(_sqlite3.connect(db)) as conn:
+        return conn.execute("SELECT COUNT(*) FROM forecast_errors").fetchone()[0]
+
+
+def _fail_first_batch_commit(monkeypatch, tracker: ForecastTracker) -> list:
+    """Make the first commit issued while a batch holds the lock raise."""
+    real = tracker._timed_commit
+    raised: list = []
+
+    def flaky(conn):
+        state = getattr(tracker._batch_local, "state", None)
+        if state is not None and state.holding and not raised:
+            raised.append(1)
+            raise _sqlite3.OperationalError("database is locked")
+        return real(conn)
+
+    monkeypatch.setattr(tracker, "_timed_commit", flaky)
+    return raised
+
+
+class TestRecordForecastsReturn:
+    def test_true_when_written(self, tmp_path):
+        t = _make_tracker(tmp_path)
+        assert t.record_forecasts("AAPL", 30, {"arima": 101.0}, datetime.now(timezone.utc)) is True
+        assert _ledger_count(t._db_path) == 1
+
+    def test_true_when_nothing_to_write(self, tmp_path):
+        t = _make_tracker(tmp_path)
+        assert t.record_forecasts("AAPL", 30, {"arima": 0.0}, datetime.now(timezone.utc)) is True
+        assert _ledger_count(t._db_path) == 0
+
+    def test_false_when_the_write_fails(self, tmp_path):
+        from decimal import Decimal
+        t = _make_tracker(tmp_path)
+        # sqlite cannot bind a Decimal: the statement fails inside the write.
+        ok = t.record_forecasts("AAPL", 30, {"arima": Decimal("101")}, datetime.now(timezone.utc))
+        assert ok is False
+        assert _ledger_count(t._db_path) == 0
+
+    def test_false_inside_a_batch_rolls_back_only_that_call(self, tmp_path):
+        from decimal import Decimal
+        t = _make_tracker(tmp_path)
+        now = datetime.now(timezone.utc)
+        with t.batch():
+            assert t.record_forecasts("AAA", 30, {"arima": 101.0}, now) is True
+            assert t.record_forecasts("BBB", 30, {"naive": 100.0, "arima": Decimal("1")}, now) is False
+            assert t.record_forecasts("CCC", 30, {"arima": 103.0}, now) is True
+        assert t.last_batch_committed() is True
+        with _closing(_sqlite3.connect(t._db_path)) as conn:
+            syms = {r[0] for r in conn.execute("SELECT symbol FROM forecast_errors")}
+        assert syms == {"AAA", "CCC"}
+
+
+class TestBatchCommitFlag:
+    def test_none_before_any_batch(self, tmp_path):
+        assert _make_tracker(tmp_path).last_batch_committed() is None
+
+    def test_true_after_a_committed_batch(self, tmp_path):
+        t = _make_tracker(tmp_path)
+        with t.batch():
+            t.record_forecasts("AAPL", 30, {"arima": 101.0}, datetime.now(timezone.utc))
+        assert t.last_batch_committed() is True
+        assert _ledger_count(t._db_path) == 1
+
+    def test_true_after_a_batch_with_no_writes(self, tmp_path):
+        t = _make_tracker(tmp_path)
+        with t.batch():
+            pass
+        assert t.last_batch_committed() is True
+
+    def test_false_after_a_failed_final_commit_which_still_never_raises(self, tmp_path, monkeypatch):
+        t = _make_tracker(tmp_path)
+        raised = _fail_first_batch_commit(monkeypatch, t)
+        with t.batch():  # must not raise (CONSTRAINT #6)
+            t.record_forecasts("AAPL", 30, {"arima": 101.0}, datetime.now(timezone.utc))
+        assert raised == [1]
+        assert t.last_batch_committed() is False
+        assert _ledger_count(t._db_path) == 0
+        # The next batch starts fresh and reports its own outcome.
+        with t.batch():
+            t.record_forecasts("AAPL", 30, {"arima": 101.0}, datetime.now(timezone.utc))
+        assert t.last_batch_committed() is True
+        assert _ledger_count(t._db_path) == 1
+
+    def test_false_after_a_block_that_raised(self, tmp_path):
+        t = _make_tracker(tmp_path)
+        with pytest.raises(RuntimeError):
+            with t.batch():
+                t.record_forecasts("AAPL", 30, {"arima": 101.0}, datetime.now(timezone.utc))
+                raise RuntimeError("boom")
+        assert t.last_batch_committed() is False
+        assert _ledger_count(t._db_path) == 0
+
+    def test_nested_block_reports_the_outer_outcome(self, tmp_path):
+        t = _make_tracker(tmp_path)
+        with t.batch():
+            with t.batch():
+                t.record_forecasts("AAPL", 30, {"arima": 101.0}, datetime.now(timezone.utc))
+            assert t.last_batch_committed() is None  # the outer block has not ended
+        assert t.last_batch_committed() is True
+
+    def test_flag_is_per_thread(self, tmp_path):
+        import threading
+        t = _make_tracker(tmp_path)
+        with t.batch():
+            t.record_forecasts("AAPL", 30, {"arima": 101.0}, datetime.now(timezone.utc))
+        seen = []
+        th = threading.Thread(target=lambda: seen.append(t.last_batch_committed()))
+        th.start()
+        th.join()
+        assert seen == [None]

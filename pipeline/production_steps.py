@@ -1815,6 +1815,19 @@ def _pop_forecast_phase_timings(fe):
     return phases, tracker_t
 
 
+def _accepts_ledger_kwargs(fe) -> bool:
+    """Whether ``fe.generate_forecast`` takes the backlog-C1 keywords
+    (``ledger``/``record_sink``/``forecast_now``). A subclass that overrides
+    it with the older signature keeps reading the ledger inline, and the
+    step skips the prefetch for it, so nothing is actualized twice."""
+    try:
+        import inspect
+        params = inspect.signature(fe.generate_forecast).parameters
+        return all(k in params for k in ("ledger", "record_sink", "forecast_now"))
+    except (TypeError, ValueError):
+        return False
+
+
 def _log_forecast_phase_timings(fe, wall_s: float, workers: int) -> None:
     """One INFO line per cycle: where ForecastingStep's time went (seconds
     summed over worker threads; measurement only, never changes a result)."""
@@ -1937,16 +1950,25 @@ class ForecastingStep(PipelineStep):
                 precomputed_term_structure = ctx.context_extras.get(
                     "garch_term_structures", {}
                 ).get(ticker)
-                # No ledger batch around the call (review 2026-11-24): a
-                # per-symbol ForecastTracker.batch() held the tracker lock and
-                # an open SQLite write transaction from update_actuals through
-                # every horizon's compute, serializing the worker pool and
-                # rolling back scored actuals when a later horizon raised.
-                # Each ledger call commits on its own, as before; the
-                # tracker_commit timer in the phase line measures that cost.
+                # In ledger mode the pool makes no ledger calls: the reads and
+                # update_actuals ran in prefetch_ledger before it, and the
+                # record_forecasts writes are buffered for one flush after it.
+                # (Backed out 2026-11-24: a per-symbol ForecastTracker.batch()
+                # held the tracker lock and an open SQLite write transaction
+                # from update_actuals through every horizon's compute,
+                # serializing the pool and rolling back scored actuals when a
+                # later horizon raised.) Without ledger mode (a fake engine or
+                # no tracker) each ledger call still commits on its own.
                 forecasts = fe.generate_forecast(
                     row, price, history_series, history_df=history_df,
                     precomputed_garch_term_structure=precomputed_term_structure,
+                    # Backlog C1: the ledger was read (and actualized) once
+                    # before the pool; records are buffered and written in one
+                    # commit after it. Only for a real engine with a tracker
+                    # (``ledger_mode``); otherwise the engine reads inline.
+                    **({"ledger": ledger_snapshots.get(str(ticker).upper()),
+                        "record_sink": ledger_records,
+                        "forecast_now": ledger_now} if ledger_mode else {}),
                     # Per call, not once per step: a cycle abandoned mid-loop
                     # stops persisting from the next symbol on.
                     persist=persist_forecasts and not is_cycle_abandoned(ctx),
@@ -2037,12 +2059,53 @@ class ForecastingStep(PipelineStep):
         # per-cycle line below covers this step only.
         _pop_forecast_phase_timings(fe)
         _step_t0 = time.perf_counter()
+        # Backlog C1 (docs/known_issues/forecast_tracker_lock_contention_2026_11.md):
+        # the ledger calls run on this thread, around a ledger-free pool.
+        # Phase A+B (prefetch): actualize every persisting symbol, then read
+        # its gate stats / band calibration / skill weights, in that order.
+        # Phase C (flush, after the pool): the buffered record_forecasts in
+        # one commit, only if should_persist(ctx) still holds at write time.
+        from forecasting_engine import ForecastingEngine as _RealForecastingEngine
+        ledger_mode = (isinstance(fe, _RealForecastingEngine) and getattr(fe, "_tracker", None) is not None
+                       and _accepts_ledger_kwargs(fe))
+        ledger_snapshots: dict = {}
+        ledger_records: list = []
+        ledger_now = datetime.now(timezone.utc)
+        _prefetch_s = 0.0
+        if ledger_mode:
+            _t = time.perf_counter()
+            try:
+                _persist_now = persist_forecasts and not is_cycle_abandoned(ctx)
+                ledger_snapshots = fe.prefetch_ledger(
+                    [(r, r.get('Price'), ctx.tech_raw.get(r.get('Symbol')), _persist_now) for r in rows],
+                    ledger_now,
+                    # Write-time check per symbol: a step timeout during the
+                    # serial prefetch must stop the remaining actualization.
+                    should_write=lambda: persist_forecasts and not is_cycle_abandoned(ctx),
+                )
+            except Exception as _pf_exc:  # noqa: BLE001 - the engine reads inline instead
+                telemetry.warning("Forecast ledger prefetch failed (%s); reading per symbol.", _pf_exc)
+                ledger_snapshots = {}
+            _prefetch_s = time.perf_counter() - _t
         if workers == 1 or len(rows) <= 1:
             pairs = [_forecast_one(r) for r in rows]
         else:
             with ThreadPoolExecutor(max_workers=min(workers, len(rows))) as pool:
                 pairs = list(pool.map(_forecast_one, rows))
         forecast_results = {tk: fc for tk, fc in pairs if fc is not None}
+        if ledger_mode:
+            _t = time.perf_counter()
+            _flush = fe.flush_ledger_records(
+                ledger_records, persist=persist_forecasts and should_persist(ctx))
+            telemetry.info(
+                "Forecast ledger phases: prefetch=%.2fs (%d symbols) flush=%.2fs "
+                "(%d records written, %d dropped, %d failed)",
+                _prefetch_s, len(ledger_snapshots), time.perf_counter() - _t,
+                _flush["written"], _flush["dropped"], _flush["failed"],
+            )
+            if _flush["dropped"]:
+                telemetry.info("Forecast ledger: %d buffered records not written (cycle synthetic, "
+                               "abandoned or observe-only).", _flush["dropped"])
         _log_forecast_phase_timings(
             fe, time.perf_counter() - _step_t0, min(workers, max(1, len(rows))),
         )
