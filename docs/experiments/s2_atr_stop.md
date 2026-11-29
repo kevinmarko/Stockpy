@@ -364,3 +364,22 @@ Shown in the webapp: Strategy Report Card → Rule testing (read-only).
   name live held with its exit not sent stays held for every arm). The read
   can split closes by `exit_session`. Arms, the primary metric, the planned
   n and the read point are unchanged.
+- **2026-11-29, the hard-stop cohort is cut at the hard stop (operator decision).** Operator
+  decision 2026-11-29: at the hard stop the cohort is the entries made at or before the hard-stop
+  instant, 00:00 ET on the hard-stop date; later ones are excluded and disclosed
+  (`post_stop_entries_excluded`), as S4/S6 (kevinmarko/Stockpy#1552). The registered text above is
+  left as written; "If that comes first, read what exists" is read as what exists *at the hard
+  stop*.
+  - The hard-stop instant is 00:00 ET on 2027-05-25 (`execution/rule_studies.py::hard_stop_instant`,
+    the first day the read's `weeks_elapsed >= hard_stop_weeks`). At the hard stop the cohort is the
+    first 100 entries whose `source_entry_ts` is at or before it. Before this, a read still pending
+    past the stop (agreement or a verdict unavailable) could fill a cohort the stop left short with
+    later entries and turn UNDERPOWERED into a measured verdict.
+  - Past the hard stop the report adds `cohort_entries`, `hard_stop_at`,
+    `post_stop_entries_excluded` and `post_stop_note`, and the CLI prints a "Hard stop at …" line.
+    `entries` stays the count of every entry with legs, and the shadow agreement still checks every
+    entry's A-shadow against live (it validates the mechanism, as in the S4/S6 reads).
+  - The planned read point (100 entries with 25 divergent pairs per arm, all made before the stop)
+    is unchanged. Before the hard stop the report is byte-identical to the uncut one.
+  - Collection is unchanged: the shadow keeps opening legs after the hard stop until the read
+    freezes; those legs are collected but never read.

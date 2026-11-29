@@ -15,7 +15,10 @@ has ``min_divergent`` divergent pairs among them; or the hard stop
 
 **At the read point**, per treatment arm X:
 
-* Cohort: the first ``planned_entries`` entries by source entry time. A leg
+* Cohort: the first ``planned_entries`` entries by source entry time (at the
+  hard stop, only entries made at or before the hard-stop instant, 00:00 ET on
+  the hard-stop date; later ones are excluded and disclosed, operator
+  2026-11-29). A leg
   still open is marked to market at its ``last_price`` (with the exit cost);
   ``row_lost`` legs and unpriced legs drop that pair (counted).
 * ``d_X = net_ret_X - net_ret_A`` per entry. A pair is divergent when X's
@@ -40,7 +43,8 @@ shadow leg is still open is pending, not a mismatch.
 
 **Entry studies** (``kind="entry"``, S3, ``execution/rule_studies.py``) read the
 legs entered on the FIRST ``planned_days`` OBSERVED ET sessions
-(``RuleShadowStore.observed_sessions``) through a calendar-time daily book:
+(``RuleShadowStore.observed_sessions``; at the hard stop only those dated
+before the hard-stop date) through a calendar-time daily book:
 D_arm(t) = book_arm(t) - book_A(t), book = sum of weight x (leg's daily return
 from stored closes - shrunk beta x SPY's daily return) over the legs open on
 session t; then a calendar-week sign-flip test (exact up to 16 non-zero weeks)
@@ -242,6 +246,8 @@ from execution.rule_study_read import (  # noqa: E402,F401
     _cut_at_hard_stop,
     _hard_stop_disclosure,
     _coverage_through,
+    _cut_sessions_at_hard_stop,
+    _entry_hard_stop_disclosure,
     _sign,
     SLEEVE_BLOCK_NOTE,
     SLEEVE_CONTRADICT_SE,
@@ -380,6 +386,7 @@ def _format_sleeves(rep: Dict[str, Any]) -> List[str]:
     win = block.get("read_window")
     lines.append(f"  {block.get('read_sessions')} read sessions ({win[0]} to {win[1]})" if win
                  else f"  {block.get('read_sessions')} read sessions")
+    lines.extend(_hard_stop_lines(block, sessions=True))
     if not block.get("capacity_known"):
         lines.append(f"  capacity unknown: {block.get('capacity_unknown_reason')}")
     if block.get("shadow_frozen") and block.get("book_today_et"):
@@ -499,6 +506,7 @@ def _format_entry_body(rep: Dict[str, Any]) -> List[str]:
         lines.append("Read point not reached: progress only (no differences, no verdict).")
         return lines
     lines.append(f"READ POINT ({rep['read_point_reason']}).")
+    lines.extend(_hard_stop_lines(rep, sessions=True))
     if rep.get("benchmark_unavailable"):
         lines.append(f"  BENCHMARK UNAVAILABLE: {rep['benchmark_unavailable']}.")
     if rep.get("read_pending"):
@@ -714,11 +722,14 @@ def _format_sizing_report(rep: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _hard_stop_lines(rep: Dict[str, Any]) -> List[str]:
-    """The S4/S6 hard-stop cohort disclosure (batch review 11); none before it."""
+def _hard_stop_lines(rep: Dict[str, Any], *, sessions: bool = False) -> List[str]:
+    """The hard-stop cohort disclosure (S4/S6, batch review 11; S2/S3, operator
+    2026-11-29); none before it. ``sessions``: an entry study (S3) or its
+    sleeve read, whose count is of observed sessions."""
     if not rep.get("hard_stop_at"):
         return []
-    line = (f"  Hard stop at {rep['hard_stop_at']}: {rep.get('post_stop_entries_excluded')} entries made "
+    unit = "observed sessions" if sessions else "entries made"
+    line = (f"  Hard stop at {rep['hard_stop_at']}: {rep.get('post_stop_entries_excluded')} {unit} "
             "after it excluded (never measured, never waited on)")
     if rep.get("resolved_after_hard_stop") is not None:
         line += (f"; {rep['resolved_after_hard_stop']} cohort deferrals resolved after it "
@@ -772,7 +783,9 @@ def format_report(rep: Dict[str, Any]) -> str:
     if not rep["read_point"]:
         lines.append("Read point not reached: progress only (no differences, no verdict).")
         return "\n".join(lines)
-    lines.append(f"READ POINT ({rep['read_point_reason']}).")
+    lines.append(f"READ POINT ({rep['read_point_reason']})."
+                 + (f" Cohort {rep['cohort_entries']} entries." if rep.get("cohort_entries") is not None else ""))
+    lines.extend(_hard_stop_lines(rep))
     if rep.get("read_pending"):
         lines.append(f"  READ PENDING, not frozen: {rep['read_pending']}. The next run tries again.")
     if rep.get("frozen_read_path"):

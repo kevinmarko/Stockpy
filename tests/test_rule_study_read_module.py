@@ -90,6 +90,9 @@ RULE_STUDY_MOVED = (
     "_cut_at_hard_stop",
     "_hard_stop_disclosure",
     "_coverage_through",
+    # S2/S3 hard-stop cut (operator, 2026-11-29)
+    "_cut_sessions_at_hard_stop",
+    "_entry_hard_stop_disclosure",
 )
 ENTRY_DECISION_MOVED = (
     "_ET", "COUNT_HORIZON", "LABEL", "NON_VERDICTS", "RULE_COLUMNS", "STUDIES", "_group_counts",
