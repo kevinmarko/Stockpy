@@ -92,7 +92,7 @@ def _rows(out):
 # The registered queue
 # ---------------------------------------------------------------------------
 
-def test_the_queue_is_s4_s6_s5_in_order_and_only_s4_is_built():
+def test_the_queue_is_s4_s6_s5_in_order_and_only_s4_and_s6_are_built():
     qs = sorted(rs.STUDY_QUEUE, key=lambda q: q.position)
     assert [(q.study_id, q.position) for q in qs] == [
         ("s4_extended_hours_entries", 1), ("s6_sizing", 2), ("s5_exit_rules", 3)]
@@ -100,8 +100,9 @@ def test_the_queue_is_s4_s6_s5_in_order_and_only_s4_is_built():
         doc = (REPO / q.doc_path).read_text(encoding="utf-8")
         assert f"OUTPUT_DIR/rule_studies/{q.study_id}_read.json" in doc  # the id is the registered stem
         assert "QUEUED" in doc
-        # D2 builds each study's collection code: S4's (D2 PR 2) is built, S6 / S5 are not.
-        assert (q.definition is not None) == (q.study_id == "s4_extended_hours_entries")
+        # D2 builds each study's collection code: S4's (D2 PR 2) and S6's (D2 S6 PR 2)
+        # are built, S5's is not.
+        assert (q.definition is not None) == (q.study_id in ("s4_extended_hours_entries", "s6_sizing"))
         assert q.registered_on == date(2026, 11, 27)
     assert dict((q.study_id, q.waits_for) for q in qs) == {
         "s4_extended_hours_entries": (), "s6_sizing": (), "s5_exit_rules": ("s2_atr_stop",)}
@@ -150,8 +151,8 @@ def test_no_record_means_not_active_and_no_file_is_read_without_a_definition(mon
     assert [s.study_id for s in rs.active_studies()] == ["s2_atr_stop", "s3_entry_rules"]
     assert rs.get_study("s4_extended_hours_entries") is None
     assert rs.get_queued("s4_extended_hours_entries") is not None
-    assert [r["reason"] for r in rs.resolved_queue()] == [None, "collection_not_built", "collection_not_built"]
-    # S4 has a definition, so its record is looked up (none: not active); S6 / S5 have none: no read.
+    assert [r["reason"] for r in rs.resolved_queue()] == [None, None, "collection_not_built"]
+    # S4 and S6 have a definition, so their records are looked up (none: not active); S5 has none: no read.
     looked = []
     real = rs.read_activation
 
@@ -161,7 +162,7 @@ def test_no_record_means_not_active_and_no_file_is_read_without_a_definition(mon
 
     monkeypatch.setattr(rs, "read_activation", spy)
     assert rs.activated_studies() == ()
-    assert looked == ["s4_extended_hours_entries"]
+    assert looked == ["s4_extended_hours_entries", "s6_sizing"]
 
 
 def test_a_valid_record_activates_with_its_start_date(monkeypatch):
@@ -203,13 +204,13 @@ def test_an_unusable_record_collects_nothing_and_holds_a_slot(monkeypatch, conte
 
 
 def test_a_record_for_a_study_without_a_definition_is_an_orphan():
-    path = rs.activation_path("s6_sizing")
+    path = rs.activation_path("s5_exit_rules")
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"study_id": "s6_sizing", "start_date": "2027-05-08"}))
+    path.write_text(json.dumps({"study_id": "s5_exit_rules", "start_date": "2027-05-08"}))
     states = {r["queued"].study_id: r["state"] for r in rs.resolved_queue()}
-    assert states["s6_sizing"] == rs.QSTATE_ORPHAN
-    assert "s6_sizing" in [h["study_id"] for h in rq.slot_holders()]
-    assert rs.get_study("s6_sizing") is None
+    assert states["s5_exit_rules"] == rs.QSTATE_ORPHAN
+    assert "s5_exit_rules" in [h["study_id"] for h in rq.slot_holders()]
+    assert rs.get_study("s5_exit_rules") is None
 
 
 def test_a_changed_definition_makes_the_record_stale(monkeypatch):
@@ -230,9 +231,10 @@ def test_two_collecting_studies_fill_both_slots():
     assert [h["study_id"] for h in out["holders"]] == ["s2_atr_stop", "s3_entry_rules"]
     assert out["activated"] == [] and out["ok"] is True
     rows = _rows(out)
-    # S4 is built (D2 PR 2): only the slots hold it back.
+    # S4 (D2 PR 2) and S6 (D2 S6 PR 2) are built: only the slots and the order hold them back.
     assert rows["s4_extended_hours_entries"]["reason"] == "waiting_for_slot"
-    assert rows["s6_sizing"]["reason"] == "queued_behind:s4_extended_hours_entries; collection_not_built"
+    assert rows["s6_sizing"]["reason"].startswith("queued_behind:s4_extended_hours_entries")
+    assert "collection_not_built" not in rows["s6_sizing"]["reason"]
     assert rows["s5_exit_rules"]["reason"].startswith("queued_behind:s4_extended_hours_entries")
 
 
@@ -532,3 +534,51 @@ def test_s4_adopt_never_settles_and_nothing_waits_on_it():
     assert ok is False and "still pending" in why
     assert all("s4_extended_hours_entries" not in q.waits_for for q in rs.STUDY_QUEUE)
     assert "s4_extended_hours_entries" not in [h["study_id"] for h in rq.slot_holders()]
+
+
+# ---------------------------------------------------------------------------
+# S6 switched on (study automation D2 S6 PR 2)
+# ---------------------------------------------------------------------------
+
+def test_s6_activates_behind_s4_and_its_first_shadow_cycle_collects(tmp_path, monkeypatch):
+    """The registered S6 definition: with two free slots S4 then S6 activate
+    (strict order); S6's record holds the probe weight and floor flag in force
+    (its pause and adoption baseline); the resolved study runs one regular
+    shadow cycle that opens both legs and a sizing row."""
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+
+    from settings import settings
+    from tests.test_rule_shadow_s6_sizing import Env, row
+
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_PROBE_WEIGHT", 0.01)
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY", True)
+    write_frozen(S2)
+    write_frozen(S3)  # both slots free
+    out = rq.activate_due(now=NOW, notifier=_Push())
+    assert out["activated"] == ["s4_extended_hours_entries", "s6_sizing"]
+    rec = json.loads(rs.activation_path("s6_sizing").read_text())
+    q = rs.get_queued("s6_sizing")
+    assert rec["definition_identity"] == rs.definition_identity(q.definition)
+    assert rec["definition_identity"]["reference_equity"] == 100_000.0
+    assert rec["start_date"] == "2027-05-08"
+    ctl = rec["controls_in_force"]
+    assert ctl["PAPER_PIPELINE_PROBE_WEIGHT"] == 0.01 and ctl["PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY"] is True
+    st = rs.get_study("s6_sizing")
+    assert st.kind == rs.KIND_SIZING and st.start_date == date(2027, 5, 8) and rs.is_supported_kind(st)
+    assert st.activation_controls["PAPER_PIPELINE_PROBE_WEIGHT"] == 0.01
+    assert rs.pause_reason(st, Env(tmp_path).live) is None
+    assert "s5_exit_rules" in _rows(out) and len(rq.slot_holders()) == 2
+
+    et = ZoneInfo("America/New_York")
+    decided = datetime(2027, 5, 10, 10, 0, tzinfo=et).astimezone(timezone.utc)  # Mon regular session
+    (tmp_path / "db").mkdir()
+    env = Env(tmp_path / "db")
+    env.entry("AAPL", decided, "regular", weight=0.03, regime=0.8)
+    res = env.cycle(decided + timedelta(seconds=30), "regular", rows=[row("AAPL", regime=0.8)],
+                    started=decided - timedelta(seconds=30), studies=[st])
+    assert res["error"] is None and res["opened"] == 2
+    legs = env.legs(st.study_id)
+    assert sorted(legs.index) == ["A", "B"]
+    sz = env.store.read_sizing(st.study_id)
+    assert len(sz) == 1 and sz.iloc[0]["w_a"] == 0.03 and abs(sz.iloc[0]["w_b"] - 0.008) < 1e-12

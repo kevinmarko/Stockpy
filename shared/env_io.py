@@ -739,6 +739,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES",
     "PAPER_PIPELINE_PROBE_WEIGHT",
     "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY",  # bool — paper probe keeps acting as a zero-Kelly floor after cold start (2026-11-23)
+    "PAPER_PIPELINE_FLAT_PROBE_SIZING",  # bool — paper-only: size every main_pipeline paper BUY at the probe (rule study S6's adoption key, 2026-11-28)
     "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY",  # int — daily main_pipeline paper entry cap, 0 = off (2026-11-20)
     "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR",  # int — per-sector main_pipeline paper position cap, 0 = off
     "PAPER_PIPELINE_ATR_STOP_MULTIPLE",  # float — protective ATR stop multiple for main_pipeline paper positions, 0 = off

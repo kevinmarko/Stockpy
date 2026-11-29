@@ -637,6 +637,24 @@ class Settings(BaseSettings):
             "a measured zero stays zero."
         ),
     )
+    # 2026-11-28 (study automation D2 S6 PR 2): rule study S6's adoption key.
+    PAPER_PIPELINE_FLAT_PROBE_SIZING: bool = Field(
+        default=False,
+        description=(
+            "PAPER ONLY, main_pipeline only; the advisory path and the Robinhood queue "
+            "never read it. When on, every main_pipeline paper BUY the live path would "
+            "size (a positive Kelly Target, or one the probe applies to) is sized at "
+            "PAPER_PIPELINE_PROBE_WEIGHT as live applies the probe (scaled by the regime "
+            "multiplier, withheld on Dual Momentum, the meta-label or unmeasured vol), "
+            "under the probe's MAX_PORTFOLIO_GROSS budget; a BUY whose probe is unavailable "
+            "for the cycle (probe weight 0, unknown closed-trade count, no equity) is "
+            "skipped as flat_probe_unavailable (fail closed). The decision row logs "
+            "sizing_source='flat_probe'. Rule study S6 (docs/experiments/s6_sizing.md) "
+            "measures this rule; its ADOPT writes True through the rule-study promotion "
+            "(audit row, --rollback). False (default) = today's sizing: Kelly where "
+            "positive, the probe otherwise."
+        ),
+    )
     # 2026-11-23 (paper-pipeline-loosen-gates): the operator wants main_pipeline
     # trading far more on paper so outcomes can be measured in every regime.
     PAPER_PIPELINE_SKIP_REGIME_GATES: bool = Field(

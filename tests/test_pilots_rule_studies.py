@@ -940,7 +940,9 @@ def test_payload_carries_queue_and_slots(monkeypatch, tmp_path):
     # One active study (SMALL) holds one of two slots and S4 is built (D2 PR 2): this pass would
     # activate it (the GET only plans; it never writes an activation record).
     assert s4["state"] == "due" and s4["reasons"] == []
-    assert s6["reasons"] == ["collection_not_built", "waiting_for_slot"]
+    # S6 is built (D2 S6 PR 2): only the slot holds it.
+    assert s6["reasons"] == ["waiting_for_slot"]
+    assert "collection_not_built" in s5["reasons"]
     assert not rs.activation_path("s4_extended_hours_entries").exists()
     assert s5["waits_for"] == ["s2_atr_stop"] and s5["activated_at"] is None and s5["start_date"] is None
     assert out["slots"] == {"max": 2, "held": 1, "over_cap": False,
@@ -1105,3 +1107,90 @@ def test_s4_frozen_read_needs_its_deferral_identity(monkeypatch, tmp_path):
     card, _ = _s4_card(monkeypatch, tmp_path, 80)
     assert card["read_state"] == "frozen_unreadable" and "min_effect" in card["read_state_detail"]
 
+
+
+# -- S6, the sizing kind (study automation D2 S6 PR 2) ----------------------------------
+
+def _s6_card(monkeypatch, tmp_path, n, *, boom=False, today=None, divergent=lambda i: i % 2 == 0):
+    from tests import test_rule_study_read_s6 as s6t
+
+    monkeypatch.setattr(settings, "OUTPUT_DIR", str(tmp_path))
+    q = rs.get_queued("s6_sizing")
+    path = rs.activation_path(q.study_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"study_id": q.study_id, "start_date": s6t.START.isoformat(),
+                                "definition_identity": rs.definition_identity(q.definition),
+                                "controls_in_force": {"PAPER_PIPELINE_PROBE_WEIGHT": 0.01,
+                                                      "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY": True}}))
+    sizing, legs = s6t._study(n, divergent=divergent)
+    _feed(monkeypatch, legs, s6t._real(legs))
+    seen = {}
+
+    def read_sizing(self, study_id=None, *, strict=False):
+        seen["strict"] = strict
+        if boom:
+            raise RuntimeError("sizing locked")
+        return sizing
+
+    monkeypatch.setattr(rss.RuleShadowStore, "read_sizing", read_sizing)
+    out = prs.compute_rule_studies(today=today or s6t.TODAY, output_dir=str(tmp_path))
+    json.dumps(out, allow_nan=False)
+    cards = {c["study_id"]: c for c in out["studies"]}
+    return cards[q.study_id], seen
+
+
+_S6_OUTCOME_WORDS = ("mean_d", "p_value", "lower_bound", "verdict", "dropped", "p5_", "sum_w", "dollars",
+                     "mismatch", "exploratory")
+
+
+def test_s6_card_progress_holds_only_the_registered_fields(monkeypatch, tmp_path):
+    card, seen = _s6_card(monkeypatch, tmp_path, 40)
+    assert seen["strict"] is True
+    assert card["kind"] == "sizing" and card["read_state"] == "collecting" and card["frozen_read"] is None
+    pr = card["progress"]
+    assert pr["entries"] == 40 and pr["divergent_pairs_in_cohort"] == {"B": 20} and pr["read_point"] is False
+    assert pr["legs_per_arm"]["A"]["total"] == 40 and pr["legs_per_arm"]["B"]["total"] == 40
+    assert pr["shadow_agreement"] is None and pr["row_lost_share"] is None
+    assert set(pr) == {"entries", "legs_per_arm", "divergent_pairs_in_cohort", "weeks_elapsed", "row_lost_share",
+                       "shadow_agreement", "read_point", "read_point_reason", "hard_stop"}
+    pre = card["preregistered"]
+    assert (pre["planned_entries"], pre["min_divergent"], pre["hard_stop_weeks"]) == (100, 25, 26)
+    assert (pre["reference_equity"], pre["max_weight_ratio"]) == (100_000.0, 1.25)
+    blob = json.dumps(card)
+    for w in _S6_OUTCOME_WORDS:
+        assert w not in blob, w
+    assert card["sample_eta"]["study"]["n"] == 40
+
+
+def test_s6_card_at_the_read_point_computes_nothing(monkeypatch, tmp_path):
+    card, _seen = _s6_card(monkeypatch, tmp_path, 100)
+    assert card["read_state"] == "read_point_reached_unfrozen" and card["frozen_read"] is None
+    assert card["progress"]["read_point"] is True and card["progress"]["shadow_agreement"] is None
+    blob = json.dumps(card)
+    for w in _S6_OUTCOME_WORDS:
+        assert w not in blob, w
+    assert not (tmp_path / "rule_studies" / "s6_sizing_read.json").exists()
+
+
+def test_s6_card_unreadable_sizing_rows_are_data_unavailable(monkeypatch, tmp_path):
+    card, _seen = _s6_card(monkeypatch, tmp_path, 30, boom=True)
+    assert card["read_state"] == "data_unavailable" and "sizing locked" in card["read_state_detail"]
+    assert card["progress"]["entries"] is None and card["progress"]["divergent_pairs_in_cohort"] is None
+
+
+def test_s6_frozen_read_needs_its_sizing_identity(monkeypatch, tmp_path):
+    from tests import test_rule_study_read_s6 as s6t
+
+    st = s6t.S6
+    body = {"study_id": st.study_id, "start_date": st.start_date.isoformat(), "arms": dict(st.arms),
+            **rsr.freeze_identity(st), "today_et": "2027-05-03", "results": {"B": {"verdict": "KEEP"}},
+            "recommended_arm": None}
+    p = tmp_path / "rule_studies" / f"{st.study_id}_read.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(body))
+    card, _ = _s6_card(monkeypatch, tmp_path, 100)
+    assert card["read_state"] == "frozen" and card["frozen_read"]["results"]["B"]["verdict"] == "KEEP"
+    prs.clear_cache()
+    p.write_text(json.dumps(dict(body, reference_equity=50_000.0)))
+    card, _ = _s6_card(monkeypatch, tmp_path, 100)
+    assert card["read_state"] == "frozen_unreadable" and "reference_equity" in card["read_state_detail"]

@@ -465,7 +465,9 @@ function StudyPane({
             ? "Entry rules, shadow ledger + paper sleeves"
             : s.kind === "deferral"
               ? "Extended-hours entries deferred to the open, shadow ledger (report-only)"
-              : s.kind}
+              : s.kind === "sizing"
+                ? "Position sizing (live Kelly weight vs the flat probe weight), shadow ledger"
+                : s.kind}
         {" · "}
         <span style={MONO}>{s.doc_path}</span>
       </div>
@@ -646,6 +648,7 @@ function ReadPointChecklist({ study: s }: { study: ReadableStudy }) {
   const sa = pr.shadow_agreement;
   const isEntry = s.kind === "entry";
   const isDeferral = s.kind === "deferral";
+  const isSizing = s.kind === "sizing";
   return (
     <div data-testid={`rule-tests-checklist-${s.study_id}`}>
       <h4 style={{ fontSize: "var(--t-caption)", textTransform: "uppercase", letterSpacing: "0.05em", color: theme.textSecondary, margin: "0 0 var(--s-2)" }}>
@@ -696,7 +699,7 @@ function ReadPointChecklist({ study: s }: { study: ReadableStudy }) {
             return (
               <Meter
                 key={arm}
-                label={`Divergent pairs, arm ${arm} (${p.arms[arm]}×)`}
+                label={isSizing ? `Divergent entries, arm ${arm} (the two weights differ)` : `Divergent pairs, arm ${arm} (${p.arms[arm]}×)`}
                 value={v ?? null}
                 max={p.min_divergent ?? null}
                 text={`${v} of ${p.min_divergent} needed`}
@@ -714,7 +717,7 @@ function ReadPointChecklist({ study: s }: { study: ReadableStudy }) {
           text=""
           reason={
             sa == null
-              ? isDeferral && pr.legs_per_arm != null
+              ? (isDeferral || isSizing) && pr.legs_per_arm != null
                 ? "measured at the read point (not part of this study's progress)"
                 : reason
               : sa.reason ?? "no rate yet"
@@ -767,6 +770,7 @@ function ArmTable({ study: s, detail }: { study: ReadableStudy; detail: RuleStud
   const results = s.frozen_read?.results ?? null;
   const isEntry = s.kind === "entry";
   const isDeferral = s.kind === "deferral";
+  const isSizing = s.kind === "sizing";
   // F3 disclosure: an exit study's progress carries the key (null when the legs are unreadable).
   const showGuard = !isEntry && pr.guard_blocked_per_arm !== undefined;
   const reason = s.read_state === "data_unavailable" && s.read_state_detail ? s.read_state_detail : "progress unreadable";
@@ -781,7 +785,7 @@ function ArmTable({ study: s, detail }: { study: ReadableStudy; detail: RuleStud
             <th className="num">Open</th>
             <th className="num">Closed</th>
             <th className="num">Lost</th>
-            <th className="num">{isEntry ? "Divergent weeks" : "Divergent pairs"}</th>
+            <th className="num">{isEntry ? "Divergent weeks" : isSizing ? "Divergent entries" : "Divergent pairs"}</th>
             <th className="num">Lost share</th>
             {showGuard && (
               <th className="num" title={GUARD_TITLE}>
@@ -818,14 +822,18 @@ function ArmTable({ study: s, detail }: { study: ReadableStudy; detail: RuleStud
                       ? isControl
                         ? "the real extended-hours fill"
                         : "deferred to the first regular-session cycle"
-                      : `${p.arms[arm]}× ATR stop`}
+                      : isSizing
+                        ? isControl
+                          ? "the live weight (Kelly where positive, else the probe)"
+                          : "the flat probe weight, as live applies it"
+                        : `${p.arms[arm]}× ATR stop`}
                 </td>
                 <td className="num">{cell(legs?.open)}</td>
                 <td className="num">{cell(legs?.closed)}</td>
                 <td className="num">{cell(legs?.row_lost)}</td>
                 <td className="num">{div}</td>
-                <td className="num" title={isDeferral ? "shown with the read" : share == null ? "no legs yet, so unmeasured" : undefined}>
-                  {isDeferral ? "at read point" : share == null ? "unavailable" : pctOrUnavailable(share, 1)}
+                <td className="num" title={isDeferral || isSizing ? "shown with the read" : share == null ? "no legs yet, so unmeasured" : undefined}>
+                  {isDeferral || isSizing ? "at read point" : share == null ? "unavailable" : pctOrUnavailable(share, 1)}
                 </td>
                 {showGuard && (
                   <td className="num" data-testid={`rule-tests-guard-${s.study_id}-${arm}`}>
@@ -1303,8 +1311,14 @@ function LiveSettingsCard({ studies }: { studies: RuleStudy[] }) {
                 </div>
                 {p && p.control_setting ? (
                   <div style={{ color: theme.textSecondary }}>
-                    <span style={MONO}>{p.control_setting}</span> = {numOrUnavailable(s.live_control_value)} · arm{" "}
-                    {p.control_arm} = {numOrUnavailable(armA)}
+                    <span style={MONO}>{p.control_setting}</span> = {numOrUnavailable(s.live_control_value)}
+                    {s.kind === "sizing" ? (
+                      " (arm B's weight; paused when it differs from its value at activation)"
+                    ) : (
+                      <>
+                        {" "}· arm {p.control_arm} = {numOrUnavailable(armA)}
+                      </>
+                    )}
                     {s.kind === "deferral" ? " (recorded only: both arms stop at the live value; never paused on)" : null}
                   </div>
                 ) : null}

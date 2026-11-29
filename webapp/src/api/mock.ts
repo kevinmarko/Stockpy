@@ -2289,6 +2289,8 @@ const MOCK_DANGEROUS_KEYS = new Set([
   "RULE_STUDY_AUTO_ADOPT_ENABLED",
   "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER",
   "PAPER_PIPELINE_REGIME_VETO_ENABLED",
+  // 2026-11-28: rule study S6's paper-only adoption key (flat probe sizing).
+  "PAPER_PIPELINE_FLAT_PROBE_SIZING",
   // 2026-11-20: opt-in calibrated HMM regime measure (regime-adaptive PR A).
   "HMM_REGIME_CALIBRATION_ENABLED",
   // 2026-11-21: opt-in order-time validation owner for main_pipeline BUYs.
@@ -4677,6 +4679,15 @@ const FEATURE_FLAGS_TUNABLE_DEFS: MockTunableDef[] = [
     default: true,
     description:
       "Paper ledger only: after the cold start, a BUY measured Kelly sized to zero still buys PAPER_PIPELINE_PROBE_WEIGHT, so evidence keeps arriving. Never applies to the Robinhood queue.",
+  },
+  {
+    group: "Write & Execution Gates",
+    key: "PAPER_PIPELINE_FLAT_PROBE_SIZING",
+    type: "boolean",
+    value: false,
+    default: false,
+    description:
+      "Paper ledger only: size every main_pipeline paper BUY at PAPER_PIPELINE_PROBE_WEIGHT (as the probe applies it) instead of its Kelly Target; a BUY whose probe is unavailable that cycle is skipped. Rule study S6's adoption key, written by rule-study auto-adoption. Never applies to the advisory path or the Robinhood queue.",
   },
   {
     group: "Write & Execution Gates",
@@ -9760,8 +9771,9 @@ const RS_Q_S5 = { study_id: "s5_exit_rules", position: 3, waits_for: ["s2_atr_st
 
 const RS_QUEUE_DEFAULT: RuleStudyQueueRow[] = [
   rsQueueRow({ ...RS_Q_S4, reason: "waiting_for_slot", reasons: ["waiting_for_slot"] }),
-  rsQueueRow({ ...RS_Q_S6, reason: "queued_behind:s4_extended_hours_entries; collection_not_built",
-    reasons: ["queued_behind:s4_extended_hours_entries", "collection_not_built"] }),
+  // S6 is built (D2 S6 PR 2): only the strict order holds it.
+  rsQueueRow({ ...RS_Q_S6, reason: "queued_behind:s4_extended_hours_entries",
+    reasons: ["queued_behind:s4_extended_hours_entries"] }),
   rsQueueRow({ ...RS_Q_S5, reason: "queued_behind:s4_extended_hours_entries; collection_not_built",
     reasons: ["queued_behind:s4_extended_hours_entries", "collection_not_built"] }),
 ];
@@ -9791,7 +9803,7 @@ export const MOCK_RULE_STUDY_QUEUES = {
     queue: [
       rsQueueRow({ ...RS_Q_S4, state: "active", activated_at: "2027-05-07T22:15:00+00:00", start_date: "2027-05-08",
         controls_in_force: { PAPER_PIPELINE_ATR_STOP_MULTIPLE: 2.5, PAPER_PIPELINE_PROBE_WEIGHT: 0.02 } }),
-      rsQueueRow({ ...RS_Q_S6, reason: "collection_not_built; waiting_for_slot", reasons: ["collection_not_built", "waiting_for_slot"] }),
+      rsQueueRow({ ...RS_Q_S6, reason: "waiting_for_slot", reasons: ["waiting_for_slot"] }),
       rsQueueRow({ ...RS_Q_S5, reason: "queued_behind:s6_sizing; collection_not_built",
         reasons: ["queued_behind:s6_sizing", "collection_not_built"] }),
     ],
@@ -9818,7 +9830,7 @@ export const MOCK_RULE_STUDY_QUEUES = {
     queue: [
       rsQueueRow({ ...RS_Q_S4, state: "activation_unreadable", reason: "JSONDecodeError: Expecting value: line 1 column 1 (char 0)",
         reasons: ["JSONDecodeError: Expecting value: line 1 column 1 (char 0)"] }),
-      rsQueueRow({ ...RS_Q_S6, reason: "collection_not_built; waiting_for_slot", reasons: ["collection_not_built", "waiting_for_slot"] }),
+      rsQueueRow({ ...RS_Q_S6, reason: "waiting_for_slot", reasons: ["waiting_for_slot"] }),
       rsQueueRow({ ...RS_Q_S5, reason: "queued_behind:s6_sizing; collection_not_built", reasons: ["queued_behind:s6_sizing", "collection_not_built"] }),
     ],
     slots: { max: 2, held: 2, over_cap: false, holders: [
@@ -9969,6 +9981,60 @@ export function s4Study(over: Partial<RuleStudy>): RuleStudy {
   };
 }
 
+/** S6 (sizing study, D2 S6): active behind S4 once S2's and S3's reads froze. Its progress
+ *  carries only the registered fields (entries, legs per arm, the divergent count -- weights
+ *  only --, weeks, the read point): the agreement and lost-share keys are null by design. */
+export function s6Study(over: Partial<RuleStudy>): RuleStudy {
+  return {
+    study_id: "s6_sizing",
+    title: "S6: Kelly lower-bound weight against the flat probe weight",
+    doc_path: "docs/experiments/s6_sizing.md",
+    status: "active",
+    kind: "sizing",
+    preregistered: {
+      start_date: "2027-09-04",
+      rebased_at: null,
+      starts_at: "2027-09-04T04:00:00+00:00",
+      arms: { A: 2.5, B: 2.5 },
+      control_arm: "A",
+      control_setting: "PAPER_PIPELINE_PROBE_WEIGHT",
+      planned_entries: 100,
+      min_divergent: 25,
+      reference_equity: 100000,
+      max_weight_ratio: 1.25,
+      hard_stop_weeks: 26,
+      min_shadow_agreement: 0.9,
+      min_comparable_closes: 10,
+      one_sided_alpha: 0.05,
+      bootstrap_draws: 10000,
+      bootstrap_seed: 20261127,
+    },
+    live_control_value: 0.01,
+    entry_rules_check: null,
+    paused: false,
+    pause_reason: null,
+    read_state: "collecting",
+    read_state_detail: null,
+    progress: {
+      entries: 14,
+      legs_per_arm: {
+        A: { open: 9, closed: 5, row_lost: 0, total: 14 },
+        B: { open: 9, closed: 5, row_lost: 0, total: 14 },
+      },
+      divergent_pairs_in_cohort: { B: 5 },
+      weeks_elapsed: 1.4,
+      row_lost_share: null,
+      shadow_agreement: null,
+      read_point: false,
+      read_point_reason: null,
+      hard_stop: false,
+    },
+    sample_eta: null,
+    frozen_read: null,
+    ...over,
+  };
+}
+
 const RS_DETAIL_WITHHELD =
   "Before the frozen read, an entry shows only how many of its legs are open, closed or lost, never which arm closed (pre-registration: no peeking).";
 
@@ -10074,13 +10140,31 @@ export const MOCK_RULE_STUDIES = {
     queue: [
       rsQueueRow({ ...RS_Q_S4, state: "active", activated_at: "2027-05-07T22:15:00+00:00", start_date: "2027-05-08",
         controls_in_force: { ENTRY_DECISION_LOG_ENABLED: true, PAPER_PIPELINE_ATR_STOP_MULTIPLE: 2.5 } }),
-      rsQueueRow({ ...RS_Q_S6, reason: "collection_not_built", reasons: ["collection_not_built"] }),
+      rsQueueRow({ ...RS_Q_S6, reason: "waiting_for_slot", reasons: ["waiting_for_slot"] }),
       rsQueueRow({ ...RS_Q_S5, reason: "queued_behind:s6_sizing; collection_not_built",
         reasons: ["queued_behind:s6_sizing", "collection_not_built"] }),
     ],
     slots: { max: 2, held: 2, over_cap: false, holders: [
       { study_id: "s2_atr_stop", why: "collecting (no_frozen_read)" },
       { study_id: "s4_extended_hours_entries", why: "collecting (no_frozen_read)" },
+    ] },
+  },
+  /** After S2's and S3's reads froze: S4 and S6 (sizing) active; S5 waits on S2's promotion. */
+  lab_s6_active: {
+    ...ruleStudiesPayload([s4Study({}), s6Study({})]),
+    queue: [
+      rsQueueRow({ ...RS_Q_S4, state: "active", activated_at: "2027-05-07T22:15:00+00:00", start_date: "2027-05-08",
+        controls_in_force: { ENTRY_DECISION_LOG_ENABLED: true, PAPER_PIPELINE_ATR_STOP_MULTIPLE: 2.5 } }),
+      rsQueueRow({ ...RS_Q_S6, state: "active", activated_at: "2027-09-03T22:15:00+00:00", start_date: "2027-09-04",
+        controls_in_force: { ENTRY_DECISION_LOG_ENABLED: true, KELLY_SAMPLE_START_DATE: null,
+          PAPER_PIPELINE_ATR_STOP_MULTIPLE: 2.5, PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY: true,
+          PAPER_PIPELINE_PROBE_WEIGHT: 0.01 } }),
+      rsQueueRow({ ...RS_Q_S5, reason: "collection_not_built; waiting_for_slot",
+        reasons: ["collection_not_built", "waiting_for_slot"] }),
+    ],
+    slots: { max: 2, held: 2, over_cap: false, holders: [
+      { study_id: "s4_extended_hours_entries", why: "collecting (no_frozen_read)" },
+      { study_id: "s6_sizing", why: "collecting (no_frozen_read)" },
     ] },
   },
   /** S3 paused: the live sector cap is 2 while arm A (the no-caps control) has it off. */

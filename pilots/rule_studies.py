@@ -34,6 +34,12 @@ exactly the registered fields (extended entries counted, legs per arm by
 status, weeks elapsed, the read point, the pending-B count); every other
 progress key is null (no agreement rate, no cancelled count, no outcome).
 
+A sizing study (S6, ``kind="sizing"``) reads its ``rule_shadow_sizing`` rows
+(strict; unreadable -> ``data_unavailable``) and its progress block holds
+exactly the registered fields (entries counted, legs per arm by status, the
+divergent count -- weights only --, weeks elapsed, the read point); every
+other progress key is null (no agreement rate, no d, no weight sums).
+
 ``queue`` / ``slots`` (:func:`queue_block`): the rule-study queue
 (``execution.rule_study_queue.plan``, read-only) -- each queued study's state
 and reasons in registered order, any activation record's time and start date,
@@ -369,6 +375,23 @@ def _preregistered(study: Any) -> Dict[str, Any]:
 
 
 def _preregistered_core(study: Any) -> Dict[str, Any]:
+    if _is_sizing(study):
+        return {
+            "start_date": study.start_date.isoformat(),
+            "arms": {str(k): float(v) for k, v in sorted(study.arms.items())},
+            "control_arm": study.control_arm,
+            "control_setting": study.control_setting,
+            "planned_entries": int(study.planned_entries),
+            "min_divergent": int(study.min_divergent),
+            "reference_equity": _float_or_none(study.reference_equity),
+            "max_weight_ratio": _float_or_none(study.max_weight_ratio),
+            "hard_stop_weeks": int(study.hard_stop_weeks),
+            "min_shadow_agreement": float(study.min_shadow_agreement),
+            "min_comparable_closes": int(study.min_comparable_closes),
+            "one_sided_alpha": float(study.one_sided_alpha),
+            "bootstrap_draws": int(study.bootstrap_draws),
+            "bootstrap_seed": int(study.bootstrap_seed),
+        }
     if _is_deferral(study):
         return {
             "start_date": study.start_date.isoformat(),
@@ -432,6 +455,10 @@ def _is_deferral(study: Any) -> bool:
     return str(getattr(study, "kind", None) or "exit") == "deferral"
 
 
+def _is_sizing(study: Any) -> bool:
+    return str(getattr(study, "kind", None) or "exit") == "sizing"
+
+
 # A deferral study's (S4) progress block before a frozen read: exactly the
 # registered fields (reading 14: extended entries counted, legs per arm by
 # status, weeks elapsed, the read point, the pending-B count), never an
@@ -439,6 +466,14 @@ def _is_deferral(study: Any) -> bool:
 # common shape are null.
 _DEFERRAL_PROGRESS_KEYS = ("entries", "legs_per_arm", "weeks_elapsed", "read_point", "read_point_reason",
                            "pending_b", "hard_stop")
+
+# A sizing study's (S6) progress block before a frozen read: exactly the
+# registered fields (plan section 3: entries, legs per arm, the divergent
+# count -- |w_B - w_A| > 1e-9, weights only --, weeks elapsed, the read point),
+# never a d, a weight sum, a verdict or an agreement rate. The other keys of
+# the common shape are null.
+_SIZING_PROGRESS_KEYS = ("entries", "legs_per_arm", "divergent_pairs_in_cohort", "weeks_elapsed", "read_point",
+                         "read_point_reason", "hard_stop")
 
 
 def _int_or_none(v: Any) -> Optional[int]:
@@ -462,11 +497,19 @@ def _agreement(ag: Any, real_readable: bool) -> Any:
 
 
 def _progress(rep: Optional[Mapping[str, Any]], legs_readable: bool, weeks: Optional[float],
-              real_readable: bool = True, entry: bool = False, deferral: bool = False) -> Dict[str, Any]:
+              real_readable: bool = True, entry: bool = False, deferral: bool = False,
+              sizing: bool = False) -> Dict[str, Any]:
     """Progress block. Leg-derived numbers are null when the legs are unreadable;
     the agreement counts are null when the real closes are (exit studies only:
     an entry study's agreement is against the entry-decision log). An entry
     study's block adds its session counts (``_ENTRY_PROGRESS_KEYS``)."""
+    if sizing:
+        out = {"entries": None, "legs_per_arm": None, "divergent_pairs_in_cohort": None,
+               "weeks_elapsed": weeks, "row_lost_share": None, "shadow_agreement": None,
+               "read_point": None, "read_point_reason": None, "hard_stop": None}
+        if rep is not None and legs_readable:
+            out.update({k: rep.get(k) for k in _SIZING_PROGRESS_KEYS})
+        return out
     if deferral:
         out = {"entries": None, "legs_per_arm": None, "divergent_pairs_in_cohort": None,
                "weeks_elapsed": weeks, "row_lost_share": None, "shadow_agreement": None,
@@ -651,6 +694,12 @@ def _study_card(study: Any, legs: Any, legs_error: Optional[str], real: Any,
         deferrals, deferrals_error = rsr._load_deferrals(store, study)
         entry_inputs = dict(deferrals=deferrals, deferrals_error=deferrals_error)
         entry_unavailable = deferrals_error
+    sizing = _is_sizing(study)
+    if sizing:
+        # The sizing rows (strict); unreadable -> data_unavailable, never "no entries".
+        sizing_rows, sizing_error = rsr._load_sizing(store, study)
+        entry_inputs = dict(sizing=sizing_rows, sizing_error=sizing_error)
+        entry_unavailable = sizing_error
     if entry:
         observed, observed_error, observed_raised = rsr._load_observed_sessions(store, study)
         entry_inputs = dict(observed_sessions=observed, observed_error=observed_error)
@@ -662,7 +711,8 @@ def _study_card(study: Any, legs: Any, legs_error: Optional[str], real: Any,
     if legs_readable:
         rep = rsr.build_report(study, legs, real, today, compute_results=False, **entry_inputs)
     card["progress"] = _progress(rep, legs_readable, weeks,
-                                 real_readable=entry or real is not None, entry=entry, deferral=deferral)
+                                 real_readable=entry or real is not None, entry=entry, deferral=deferral,
+                                 sizing=sizing)
     try:
         card["sample_eta"] = sample_eta(study, rep, legs if legs_readable else None,
                                         entry_inputs.get("observed_sessions"), today)
@@ -778,18 +828,19 @@ def _check_frozen_matches_study(frozen: Dict[str, Any], study: Any) -> None:
     if frozen.get("rebased_at") != want_rebased:
         raise ValueError(f"frozen under rebased_at {frozen.get('rebased_at')!r}, study re-based at "
                          f"{want_rebased!r}: it read the earlier arm definitions")
-    if _is_deferral(study):
+    if _is_deferral(study) or _is_sizing(study):
         try:
             from execution import rule_study_read as rsr
 
             ident = rsr.freeze_identity(study)
-            for key in rsr.DEFERRAL_IDENTITY_KEYS:
+            keys = rsr.DEFERRAL_IDENTITY_KEYS if _is_deferral(study) else rsr.SIZING_IDENTITY_KEYS
+            for key in keys:
                 if key not in frozen or json.loads(json.dumps(frozen.get(key))) != json.loads(json.dumps(ident.get(key))):
                     raise ValueError(f"frozen under a different {key}: it read an earlier definition")
         except ValueError:
             raise
         except Exception as exc:  # noqa: BLE001 -- fail closed: not shown as this study's read
-            raise ValueError(f"deferral identity unavailable: {type(exc).__name__}") from exc
+            raise ValueError(f"{study.kind} identity unavailable: {type(exc).__name__}") from exc
     if want_profiles is not None and "entry_profiles" in frozen:
         try:
             same = json.loads(json.dumps(frozen.get("entry_profiles"))) == json.loads(json.dumps(want_profiles))

@@ -75,7 +75,7 @@ S6 = s6_definition()
 
 @pytest.fixture(autouse=True)
 def _sizing_supported(monkeypatch):
-    # PR 2 adds the kind; until then only these tests run it.
+    # PR 1 ran these tests with the kind patched in; PR 2 supports it (a no-op).
     monkeypatch.setattr(rs, "SUPPORTED_KINDS", rs.SUPPORTED_KINDS | {rs.KIND_SIZING})
 
 
@@ -170,12 +170,15 @@ def _kelly_entry(env, sym="AAPL", weight=0.03, regime=0.8, **kw):
 
 # -- the registry half ---------------------------------------------------------
 
-def test_s6_stays_collection_not_built_in_this_pr():
+def test_s6_is_switched_on_with_the_plans_definition():
+    """D2 S6 PR 2: the kind is supported and the queue entry's definition is
+    the one these tests build (the plan's table)."""
     assert rs.KIND_SIZING == "sizing"
-    assert rs.KIND_SIZING not in ORIGINAL_SUPPORTED_KINDS, "PR 2 switches the kind on"
+    assert rs.KIND_SIZING in ORIGINAL_SUPPORTED_KINDS
     q = rs.get_queued("s6_sizing")
-    assert q.definition is None
-    assert rs.resolve_queued(q)["reason"] == "collection_not_built"
+    assert q.definition == dataclasses.replace(S6, status=rs.STATUS_QUEUED, start_date=None,
+                                               activation_controls={})
+    assert rs.resolve_queued(q)["reason"] is None
 
 
 def test_s6_definition_validates():
@@ -279,7 +282,7 @@ def test_promotion_control_keys_are_the_probe_only():
 
 
 def test_runner_skips_the_kind_while_unsupported(tmp_path, monkeypatch):
-    monkeypatch.setattr(rs, "SUPPORTED_KINDS", ORIGINAL_SUPPORTED_KINDS)
+    monkeypatch.setattr(rs, "SUPPORTED_KINDS", ORIGINAL_SUPPORTED_KINDS - {rs.KIND_SIZING})
     env = Env(tmp_path)
     out = _kelly_entry(env)
     assert out["unsupported"] == {S6.study_id: rs.KIND_SIZING}

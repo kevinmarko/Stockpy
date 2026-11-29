@@ -5615,6 +5615,10 @@ export interface RuleStudyPreregistered {
   min_usable_pairs?: number;
   /** Deferral study (S4): the minimum mean d, a net-return fraction (0.005 = +0.5 points). */
   min_effect?: number;
+  /** Sizing study (S6): the equity d is expressed in (dollars per $100k). */
+  reference_equity?: number | null;
+  /** Sizing study (S6): NOT_COMPARABLE when sum w_B > this x sum w_A over the cohort. */
+  max_weight_ratio?: number | null;
   one_sided_alpha: number;
   /** Entry studies (S3): planned ET sessions before the read. */
   planned_days?: number;
@@ -5693,7 +5697,7 @@ export interface RuleStudyProgress {
   pending_b?: number | null;
 }
 
-export type RuleStudyVerdict = "ADOPT" | "KEEP" | "UNDERPOWERED" | "SHADOW_INVALID";
+export type RuleStudyVerdict = "ADOPT" | "KEEP" | "UNDERPOWERED" | "SHADOW_INVALID" | "NOT_COMPARABLE";
 
 /** One treatment arm's frozen result. */
 export interface RuleStudyArmResult {
@@ -5739,7 +5743,9 @@ export interface RuleStudy {
   status: string;
   /** "exit" (S2-style ATR-stop arms), "entry" (S3) or "deferral" (S4: extended-hours entries
    *  deferred to the open; its progress carries only entries, legs per arm, weeks, the read point
-   *  and `pending_b`). Other kinds render generically. */
+   *  and `pending_b`) or "sizing" (S6: the live Kelly weight vs the flat probe weight; its progress
+   *  carries only entries, legs per arm, `divergent_pairs_in_cohort` (weights only), weeks and the
+   *  read point). Other kinds render generically. */
   kind: string;
   /** null only on a study whose read failed outright (`data_unavailable`). */
   preregistered: RuleStudyPreregistered | null;

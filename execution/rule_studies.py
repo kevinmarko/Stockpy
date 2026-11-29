@@ -36,8 +36,10 @@ Four kinds of study exist:
   probe), arm B the probe as live applies it, both recorded in
   ``rule_shadow_sizing``. Both arms share the LIVE exit rule. It pauses on a
   probe-weight change against the value in force at activation. Collection
-  only so far (D2 S6 PR 1): the kind is not in :data:`SUPPORTED_KINDS` and
-  ``STUDY_QUEUE[1].definition`` is None until its read exists (PR 2).
+  (D2 S6 PR 1), the read and the adoption key (PR 2) are built; its
+  registered definition is ``STUDY_QUEUE[1].definition`` and it activates
+  from the queue after S4, when a slot frees. Its ADOPT writes the paper-only
+  ``PAPER_PIPELINE_FLAT_PROBE_SIZING`` (``rule_study_promotion``).
 
 A study
 **pauses** (no NEW legs; existing legs still run to exit) while the live
@@ -86,8 +88,7 @@ KIND_ENTRY = "entry"
 #: S4: defer an extended-session entry to the next regular open (arms A/B).
 KIND_DEFERRAL = "deferral"
 #: S6: the live (Kelly-where-positive) weight against the flat probe weight on
-#: the same entries (arms A/B; study automation D2, S6 plan section 2.1). Not
-#: in SUPPORTED_KINDS until its read exists (D2 S6 PR 2).
+#: the same entries (arms A/B; study automation D2, S6 plan section 2.1).
 KIND_SIZING = "sizing"
 
 STATUS_ACTIVE = "active"
@@ -98,8 +99,9 @@ STATUS_QUEUED = "queued"
 #: Kinds whose collection (rule_shadow), report (rule_study_read) and
 #: promotion code exist. Every runner skips any other kind, and the queue never
 #: activates one (it would otherwise run as an exit study). D2 adds a kind here
-#: in the same PR as its code (``deferral``: D2 PR 2, with the read).
-SUPPORTED_KINDS = frozenset({KIND_EXIT, KIND_ENTRY, KIND_DEFERRAL})
+#: in the same PR as its code (``deferral``: D2 PR 2, with the read;
+#: ``sizing``: D2 S6 PR 2, with the read and the adoption key).
+SUPPORTED_KINDS = frozenset({KIND_EXIT, KIND_ENTRY, KIND_DEFERRAL, KIND_SIZING})
 
 #: Queue entry states (:func:`resolved_queue`).
 QSTATE_QUEUED = "queued"
@@ -449,6 +451,37 @@ STUDY_QUEUE: Tuple[QueuedStudy, ...] = (
         doc_path="docs/experiments/s6_sizing.md",
         position=2,
         registered_on=date(2026, 11, 27),
+        # The registered definition (docs/experiments/s6_sizing.md, the
+        # 2026-11-28 D2 notes; .claude/study_automation_d2_s6_implementation_plan.md
+        # section 2.1). The arms are one shared exit rule kept for the identity
+        # only: both legs stop at the LIVE multiple each cycle (D1 operator
+        # answer 2); arm A's weight is the logged live weight, arm B's the probe
+        # as live applies it. ``activation_controls`` comes from the activation
+        # record (resolve_queued), never from here.
+        definition=RuleStudy(
+            study_id="s6_sizing",
+            title="S6: Kelly lower-bound weight against the flat probe weight",
+            doc_path="docs/experiments/s6_sizing.md",
+            start_date=None,
+            status=STATUS_QUEUED,
+            kind=KIND_SIZING,
+            arms={"A": 2.5, "B": 2.5},
+            control_arm="A",
+            control_setting=SIZING_PROBE_KEY,
+            planned_entries=100,
+            min_divergent=25,
+            hard_stop_weeks=26,
+            min_shadow_agreement=0.90,
+            min_comparable_closes=10,
+            one_sided_alpha=0.05,
+            bootstrap_draws=10_000,
+            bootstrap_seed=20261127,
+            reference_equity=100_000.0,
+            max_weight_ratio=1.25,
+            extra=MappingProxyType({"record_settings": (
+                "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY", "ENTRY_DECISION_LOG_ENABLED",
+                "PAPER_PIPELINE_ATR_STOP_MULTIPLE", "KELLY_SAMPLE_START_DATE")}),
+        ),
     ),
     QueuedStudy(
         study_id="s5_exit_rules",

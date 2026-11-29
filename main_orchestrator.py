@@ -1195,16 +1195,26 @@ def _new_entry_decision_recorder(cycle_id: Optional[str], now: datetime) -> Opti
         return None
 
 
-def _would_be_weight(row: Any, kelly: float, probe_weight: float) -> Optional[float]:
+def _would_be_weight(row: Any, kelly: float, probe_weight: float,
+                     flat_base: Optional[float] = None) -> Optional[float]:
     """The weight a rule-withheld BUY would have been sized at: its Kelly
     Target when positive, else the paper probe (``_probe_weight_for_row``) when
-    the probe is on and would apply; None otherwise. For the rule-study entry
-    arms (S3) only; spends nothing and never changes an order. Never raises."""
+    the probe is on and would apply; None otherwise. With flat probe sizing on
+    (``flat_base`` not None: PAPER_PIPELINE_FLAT_PROBE_SIZING), a BUY either
+    rule would size gets the probe at ``flat_base`` instead (None when the
+    flat probe is unavailable this cycle, ``flat_base`` <= 0, or withheld).
+    For the rule-study entry arms (S3) only; spends nothing and never changes
+    an order. Never raises."""
     try:
         # A NaN Kelly Target is never sized live (``kelly_unmeasured``): no
         # probe either, so no weight (CONSTRAINT #4).
         if not math.isfinite(kelly):
             return None
+        if flat_base is not None:
+            if not (kelly > 0 or probe_weight > 0) or not (math.isfinite(flat_base) and flat_base > 0):
+                return None
+            w, why = _probe_weight_for_row(row, flat_base)
+            return float(w) if (why is None and math.isfinite(w) and w > 0) else None
         if kelly > 0:
             return float(kelly)
         if probe_weight > 0:
@@ -1647,7 +1657,10 @@ async def _execute_broker_orders(
     * Only BUY signals with Kelly Target > 0 generate new orders (on the paper
       ledger, PAPER_PIPELINE_PROBE_WEIGHT stands in for a zero Kelly Target:
       during the cold start, and afterwards as a floor while
-      PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY is on);
+      PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY is on); with
+      PAPER_PIPELINE_FLAT_PROBE_SIZING on (rule study S6's adoption key,
+      default off) every such BUY is sized at the probe instead, or skipped
+      as ``flat_probe_unavailable`` when the probe cannot run that cycle;
       EXIT_SIGNALS (SELL/TRIM/RISK REDUCE/AVOID) close existing positions.
     * Entry discipline and the ATR stop (execution/paper_entry_rules.py, on
       by default since 2026-11-21; each 0 = off): PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY and
@@ -2082,6 +2095,27 @@ async def _execute_broker_orders(
         probe_gross_left = 0.0
         probe_is_floor = False
         n_closed: Optional[int] = None
+        # Rule study S6's adoption key (PAPER_PIPELINE_FLAT_PROBE_SIZING, paper
+        # only; default off = the sizing above unchanged): every BUY the live
+        # path would size (Kelly > 0, or the probe applies) is sized at the
+        # probe as live applies it (_probe_weight_for_row at the probe
+        # setting), under the probe's MAX_PORTFOLIO_GROSS budget. flat_base > 0
+        # only when the probe can run this cycle (setting > 0, a known
+        # closed-trade count, equity > 0); otherwise such a BUY is skipped as
+        # flat_probe_unavailable (fail closed). Never the advisory path or the
+        # Robinhood queue.
+        flat_on = getattr(settings, "PAPER_PIPELINE_FLAT_PROBE_SIZING", False) is True
+        flat_base = 0.0
+        probe_setting = probe_weight
+
+        def _probe_gross_budget(equity: float) -> float:
+            existing = sum(
+                abs(float(p.market_value)) for p in own_pos
+                if p.market_value is not None and math.isfinite(float(p.market_value))
+            )
+            gross_cap = float(getattr(settings, "MAX_PORTFOLIO_GROSS", 2.0) or 0.0)
+            return max(0.0, gross_cap - existing / equity)
+
         if probe_weight > 0:
             from sizing.kelly import MIN_TRADES_REQUIRED
             try:
@@ -2127,12 +2161,19 @@ async def _execute_broker_orders(
                         "(PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY).",
                         n_closed, MIN_TRADES_REQUIRED, probe_weight,
                     )
-                existing = sum(
-                    abs(float(p.market_value)) for p in own_pos
-                    if p.market_value is not None and math.isfinite(float(p.market_value))
-                )
-                gross_cap = float(getattr(settings, "MAX_PORTFOLIO_GROSS", 2.0) or 0.0)
-                probe_gross_left = max(0.0, gross_cap - existing / equity_now)
+                probe_gross_left = _probe_gross_budget(equity_now)
+            if flat_on and n_closed is not None and equity_now > 0:
+                flat_base = probe_setting
+                if probe_weight <= 0:
+                    # The probe proper is off this cycle (floor off or withheld):
+                    # flat sizing still spends the same gross budget.
+                    probe_gross_left = _probe_gross_budget(equity_now)
+        if flat_on:
+            telemetry.info(
+                "Flat probe sizing ON (PAPER_PIPELINE_FLAT_PROBE_SIZING): every sizable main_pipeline "
+                "paper BUY is sized at the probe %.4f%s.", probe_setting,
+                "" if flat_base > 0 else " -- UNAVAILABLE this cycle, such BUYs are skipped",
+            )
 
         now = datetime.now(timezone.utc)
         records = final_df.to_dict("records")
@@ -2757,7 +2798,7 @@ async def _execute_broker_orders(
                     # withheld it (Kelly Target, else the probe), for the
                     # rule-study entry arms only (S3). Pure: spends no probe
                     # gross; the probe gross cap is not re-simulated (disclosed).
-                    _would_w = _would_be_weight(row, kelly, probe_weight)
+                    _would_w = _would_be_weight(row, kelly, probe_weight, flat_base if flat_on else None)
                     if _why_cap.startswith("runup_20d"):
                         # rule_value: the ROC_20 the rule read (roc_20 column).
                         _rec(symbol, "skipped", _why_cap, row,
@@ -2783,11 +2824,14 @@ async def _execute_broker_orders(
                     _why_veto = f"regime_veto:{_veto}"
                     entry_skips[_why_veto] = entry_skips.get(_why_veto, 0) + 1
                     _rec(symbol, "skipped", _why_veto, row,
-                         would_be_weight=_would_be_weight(row, kelly, probe_weight))
+                         would_be_weight=_would_be_weight(row, kelly, probe_weight,
+                                                          flat_base if flat_on else None))
                     continue
 
             # Records whether the probe sized this BUY (decision context only).
             used_probe = False
+            # ... and whether flat probe sizing did (PAPER_PIPELINE_FLAT_PROBE_SIZING).
+            flat_sized = False
 
             # Paper-only probe (settings.PAPER_PIPELINE_PROBE_WEIGHT): with no
             # closed pipeline trades Kelly scales every target to 0, and after
@@ -2797,6 +2841,27 @@ async def _execute_broker_orders(
             # the row's regime multiplier even with the regime gates skipped
             # (#1325's bear size-down governs paper sizing).
             if (
+                flat_on and "BUY" in signal and symbol not in open_symbols
+                and (kelly > 0 or (kelly <= 0 and probe_weight > 0))
+            ):
+                # Flat probe sizing (S6's adoption key): the BUY the branches
+                # below would size gets the probe instead, or nothing.
+                if flat_base > 0:
+                    w, why = _probe_weight_for_row(row, flat_base)
+                    if why is None and w > probe_gross_left:
+                        w, why = 0.0, "gross_cap"
+                else:
+                    w, why = 0.0, "unavailable"
+                if why is None and w > 0:
+                    kelly = w
+                    probe_gross_left -= w
+                    used_probe = True
+                    flat_sized = True
+                else:
+                    kelly = 0.0  # never falls back to the Kelly weight (fail closed)
+                    probe_skips[f"flat_{why}"] = probe_skips.get(f"flat_{why}", 0) + 1
+                    _rec(symbol, "skipped", f"flat_probe_{why or 'unknown'}", row)
+            elif (
                 "BUY" in signal and kelly <= 0
                 and probe_weight > 0 and symbol not in open_symbols
             ):
@@ -2828,6 +2893,11 @@ async def _execute_broker_orders(
                     row,
                 )
 
+            # This BUY's sizing source, logged on its decision row and entry
+            # snapshot (S6 / Kelly accounting: flat_probe never reads as kelly).
+            _sizing_src = ("flat_probe" if flat_sized
+                           else ("probe_floor" if probe_is_floor else "probe") if used_probe else "kelly")
+
             # Extended session: a sizable BUY with no usable ask is skipped
             # with the book's reason (after the entry rules and the probe, so
             # a BUY the probe refused keeps the probe's reason), e.g.
@@ -2843,9 +2913,8 @@ async def _execute_broker_orders(
                     probe_gross_left += kelly
                 _rec(symbol, "skipped", _why_ext, row,
                      would_be_weight=_would_be_weight(row, float(row.get("Kelly Target", 0.0) or 0.0),
-                                                      probe_weight),
-                     sizing_source=(("probe_floor" if probe_is_floor else "probe") if used_probe
-                                    else "kelly"),
+                                                      probe_weight, flat_base if flat_on else None),
+                     sizing_source=_sizing_src,
                      effective_weight=kelly)
                 continue
 
@@ -2869,9 +2938,7 @@ async def _execute_broker_orders(
                         )
                         _rec(
                             symbol, "skipped", "unsizable", row, effective_weight=kelly,
-                            sizing_source=(
-                                ("probe_floor" if probe_is_floor else "probe") if used_probe else "kelly"
-                            ),
+                            sizing_source=_sizing_src,
                             detail=f"kelly={kelly:.4f} equity={equity:.2f} price={price:.2f}",
                         )
                         continue
@@ -2892,7 +2959,10 @@ async def _execute_broker_orders(
                     # is what makes the ML feature paper_size_vs_kelly_ratio_30d
                     # (ml/training_data.py) carry real signal instead of a constant
                     # 1.0 for BUY orders.
-                    target_weight = float(row.get("Kelly_Target_Post_Regime", kelly) or kelly)
+                    # Flat probe sizing has no pre-cap target of its own: the
+                    # probe weight is the target (target_qty == qty, as a probe BUY).
+                    target_weight = (kelly if flat_sized
+                                     else float(row.get("Kelly_Target_Post_Regime", kelly) or kelly))
                     target_qty_value = _kelly_target_qty(target_weight, equity, price)
                     intent = OrderIntent(
                         strategy_id=PIPELINE_STRATEGY_ID,
@@ -2911,9 +2981,7 @@ async def _execute_broker_orders(
                     # sizing, the risk gate and the client_order_id.
                     entry_ctx = _safe_decision_context(
                         "build_entry_context", symbol, row,
-                        sizing_source=(
-                            ("probe_floor" if probe_is_floor else "probe") if used_probe else "kelly"
-                        ),
+                        sizing_source=_sizing_src,
                         effective_weight=kelly,
                         equity=equity,
                         price=price,
@@ -2924,10 +2992,7 @@ async def _execute_broker_orders(
                             entry_ctx, row, macro_dto, paper_risk_skip,
                         )
                     intent.decision_context = entry_ctx
-                    buy_sizing.setdefault(symbol, (
-                        ("probe_floor" if probe_is_floor else "probe") if used_probe else "kelly",
-                        kelly,
-                    ))
+                    buy_sizing.setdefault(symbol, (_sizing_src, kelly))
 
                     def _log_buy(result, symbol=symbol, buy_qty=buy_qty, kelly=kelly,
                                  equity=equity, price=price):

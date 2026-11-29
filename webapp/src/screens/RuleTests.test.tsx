@@ -150,6 +150,27 @@ describe("RuleTests", () => {
     expect(screen.getByTestId("rule-tests-pane-s4_extended_hours_entries")).toHaveTextContent("report-only");
   });
 
+  it("S6 (sizing) shows only its registered progress: entries, divergent entries, weeks; no agreement, lost share or results", async () => {
+    vi.spyOn(api, "getRuleStudies").mockResolvedValue(MOCK_RULE_STUDIES.lab_s6_active);
+    renderAt("/strategies/rule-tests?study=s6_sizing");
+    const checklist = await screen.findByTestId("rule-tests-checklist-s6_sizing");
+    expect(checklist).toHaveTextContent("14 of 100 planned");
+    expect(checklist).toHaveTextContent("Divergent entries, arm B (the two weights differ)");
+    expect(checklist).toHaveTextContent("5 of 25 needed");
+    expect(checklist).not.toHaveTextContent("2.5×");
+    expect(checklist).not.toHaveTextContent("progress unreadable");
+    expect(screen.getByTestId("rule-tests-agreement-s6_sizing")).toHaveTextContent("measured at the read point");
+    const armA = screen.getByTestId("rule-tests-arm-s6_sizing-A");
+    expect(armA).toHaveTextContent("the live weight (Kelly where positive, else the probe)");
+    const armB = screen.getByTestId("rule-tests-arm-s6_sizing-B");
+    expect(armB).toHaveTextContent("the flat probe weight, as live applies it");
+    expect(armB).toHaveTextContent("at read point");
+    expect(armB).not.toHaveTextContent("ATR stop");
+    expect(screen.getByTestId("rule-tests-locked-s6_sizing-B")).toHaveTextContent("at read point");
+    expect(screen.getByTestId("rule-tests-arms-s6_sizing")).not.toHaveTextContent(/ADOPT|KEEP|UNDERPOWERED|NOT_COMPARABLE|undefined/);
+    expect(screen.getByTestId("rule-tests-pane-s6_sizing")).toHaveTextContent("Position sizing");
+  });
+
   it("pre-registration tab lists the amendments, including one with no date", async () => {
     renderAt("/strategies/rule-tests?study=s3_entry_rules&tab=prereg");
     const am = await screen.findByTestId("rule-tests-amendments-s3_entry_rules");
