@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `153346c850302572d50cdb6d19dd21ab9afd13f9`
+- Measured at commit: `f89b645985ae2c14b3c5f86b2f32851a199e67ed`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -182,25 +182,25 @@ module-level helper which itself calls `env_io.write_*` (or builds the response 
 | Route | Method | Handler | Line | `.env` | `setattr` | daemon push | `applies` claims |
 |---|---|---|---|---|---|---|---|
 | `/observability/macro-gate` | PUT | `put_macro_gate` | 1967 | yes | no | no | `next_daemon_restart` |
-| `/llm/setting` | PUT | `set_llm_setting` | 3697 | yes | no | no | `immediately`, `next_daemon_restart` |
-| `/automation/schedule/interval` | PUT | `set_automation_interval` | 4406 | yes | no | yes | `immediately`, `next_daemon_restart` |
-| `/strategy/modules` | PUT | `set_strategy_modules` | 4489 | yes | no | no | `next_daemon_restart` |
-| `/automation/execution-mode` | PUT | `update_execution_mode` | 4576 | yes | no | no | _(none)_ |
-| `/settings/tunables` | PUT | `put_settings_tunables` | 5139 | yes | no | no | _(none)_ |
-| `/settings/tunables` | PATCH | `put_settings_tunables` | 5139 | yes | no | no | _(none)_ |
-| `/settings/sentiment` | PUT | `put_settings_sentiment` | 5752 | yes | no | no | _(none)_ |
-| `/settings/sentiment` | PATCH | `put_settings_sentiment` | 5752 | yes | no | no | _(none)_ |
-| `/settings/sector-selection` | PUT | `put_settings_sector_selection` | 5777 | yes | no | no | _(none)_ |
-| `/settings/sector-selection` | PATCH | `put_settings_sector_selection` | 5777 | yes | no | no | _(none)_ |
-| `/settings/paper-broker` | PUT | `put_settings_paper_broker` | 5800 | yes | no | no | _(none)_ |
-| `/settings/paper-broker` | PATCH | `put_settings_paper_broker` | 5800 | yes | no | no | _(none)_ |
-| `/settings/feature-flags` | PUT | `put_feature_flags_settings` | 5913 | yes | no | no | _(none)_ |
-| `/settings/feature-flags` | PATCH | `put_feature_flags_settings` | 5913 | yes | no | no | _(none)_ |
-| `/settings/fmp` | PUT | `put_settings_fmp` | 5942 | yes | no | no | _(none)_ |
-| `/settings/fmp` | PATCH | `put_settings_fmp` | 5942 | yes | no | no | _(none)_ |
-| `/settings/reference` | PUT | `put_settings_reference` | 6154 | yes | no | no | _(none)_ |
-| `/settings/reference` | PATCH | `put_settings_reference` | 6154 | yes | no | no | _(none)_ |
-| `/prompts/pin` | PUT | `put_prompts_pin` | 6495 | yes | no | no | `next_daemon_restart` |
+| `/llm/setting` | PUT | `set_llm_setting` | 3706 | yes | no | no | `immediately`, `next_daemon_restart` |
+| `/automation/schedule/interval` | PUT | `set_automation_interval` | 4415 | yes | no | yes | `immediately`, `next_daemon_restart` |
+| `/strategy/modules` | PUT | `set_strategy_modules` | 4498 | yes | no | no | `next_daemon_restart` |
+| `/automation/execution-mode` | PUT | `update_execution_mode` | 4585 | yes | no | no | _(none)_ |
+| `/settings/tunables` | PUT | `put_settings_tunables` | 5148 | yes | no | no | _(none)_ |
+| `/settings/tunables` | PATCH | `put_settings_tunables` | 5148 | yes | no | no | _(none)_ |
+| `/settings/sentiment` | PUT | `put_settings_sentiment` | 5761 | yes | no | no | _(none)_ |
+| `/settings/sentiment` | PATCH | `put_settings_sentiment` | 5761 | yes | no | no | _(none)_ |
+| `/settings/sector-selection` | PUT | `put_settings_sector_selection` | 5786 | yes | no | no | _(none)_ |
+| `/settings/sector-selection` | PATCH | `put_settings_sector_selection` | 5786 | yes | no | no | _(none)_ |
+| `/settings/paper-broker` | PUT | `put_settings_paper_broker` | 5809 | yes | no | no | _(none)_ |
+| `/settings/paper-broker` | PATCH | `put_settings_paper_broker` | 5809 | yes | no | no | _(none)_ |
+| `/settings/feature-flags` | PUT | `put_feature_flags_settings` | 5922 | yes | no | no | _(none)_ |
+| `/settings/feature-flags` | PATCH | `put_feature_flags_settings` | 5922 | yes | no | no | _(none)_ |
+| `/settings/fmp` | PUT | `put_settings_fmp` | 5951 | yes | no | no | _(none)_ |
+| `/settings/fmp` | PATCH | `put_settings_fmp` | 5951 | yes | no | no | _(none)_ |
+| `/settings/reference` | PUT | `put_settings_reference` | 6163 | yes | no | no | _(none)_ |
+| `/settings/reference` | PATCH | `put_settings_reference` | 6163 | yes | no | no | _(none)_ |
+| `/prompts/pin` | PUT | `put_prompts_pin` | 6504 | yes | no | no | `next_daemon_restart` |
 
 ### Existing in-process hot-reload beachhead — `shared/ai_control_center.py::LIVE_PATCHABLE_KEYS`
 
@@ -232,7 +232,7 @@ Module-level helpers in this file that write `.env` directly: `_validate_and_wri
 
 ## 7. Read-form census
 
-Scope: **496** production `.py` files (excludes `tests/`, `test_*.py`, `conftest.py`, `.venv/`, `webapp/`, `node_modules/`).
+Scope: **497** production `.py` files (excludes `tests/`, `test_*.py`, `conftest.py`, `.venv/`, `webapp/`, `node_modules/`).
 
 Files that could not be parsed: **0**
 
@@ -246,8 +246,8 @@ _S.settings, _dsr_settings, _gravity_settings, _guard_settings, _mt_settings, _o
 | Form | Total reads | Distinct fields reached |
 |---|---|---|
 | (a) `settings.KEY` | 929 | 287 |
-| (b) `getattr(settings, "KEY", default)` | 456 | 250 |
-| (c) `getattr(settings, <var>)` (dynamic) | 30 sites | n/a — key not statically known |
+| (b) `getattr(settings, "KEY", default)` | 458 | 250 |
+| (c) `getattr(settings, <var>)` (dynamic) | 32 sites | n/a — key not statically known |
 | (d) `os.environ` / `os.getenv("KEY")` | 2 | 2 |
 
 Fields reached by at least one form: **469** of 478.
@@ -261,11 +261,11 @@ referenced by name somewhere and is probably read dynamically.
 
 | Field | Name-literal sites | Verdict |
 |---|---|---|
-| `BROKER_BACKEND` | `api/pilots_api.py:5606`, `settings_keysets.py:355` | likely read dynamically |
-| `CORRELATION_CLUSTER_LOOKBACK_DAYS` | `api/pilots_api.py:4824` | likely read dynamically |
-| `EDGAR_FULLTEXT_CHUNK_TOKENS` | `api/pilots_api.py:5557` | likely read dynamically |
-| `EDGAR_FULLTEXT_FORMS` | `api/pilots_api.py:5556` | likely read dynamically |
-| `FMP_ECON_INDICATORS` | `api/pilots_api.py:5711` | likely read dynamically |
+| `BROKER_BACKEND` | `api/pilots_api.py:5615`, `settings_keysets.py:355` | likely read dynamically |
+| `CORRELATION_CLUSTER_LOOKBACK_DAYS` | `api/pilots_api.py:4833` | likely read dynamically |
+| `EDGAR_FULLTEXT_CHUNK_TOKENS` | `api/pilots_api.py:5566` | likely read dynamically |
+| `EDGAR_FULLTEXT_FORMS` | `api/pilots_api.py:5565` | likely read dynamically |
+| `FMP_ECON_INDICATORS` | `api/pilots_api.py:5720` | likely read dynamically |
 | `PROMPT_MAX_CHARS` | _none_ | no read and no name reference found |
 | `PROMPT_REGISTRY_REFRESH_SECONDS` | `Gravity AI Review Suite.py:10542` | likely read dynamically |
 | `SENTIMENT_PIT_MIN_MONTHS` | _none_ | no read and no name reference found |
@@ -300,7 +300,7 @@ These are exactly the keys an attribute-only static analysis would miss entirely
 | `EDGE_RATIO_SCORING_LOOKBACK_TRADES` | b | 1 | 0 |
 | `EDGE_RATIO_SCORING_MIN_TRADES` | b | 1 | 0 |
 | `EDGE_RATIO_SCORING_PRIOR_TRADES` | b | 1 | 0 |
-| `ENTRY_DECISION_LOG_ENABLED` | b | 2 | 0 |
+| `ENTRY_DECISION_LOG_ENABLED` | b | 4 | 0 |
 | `EVAL_BROKER_TRADES_ENABLED` | b | 1 | 0 |
 | `EXCURSION_INTRADAY_ENABLED` | b | 1 | 0 |
 | `EXECUTION_PRIORITY_QUEUE_ENABLED` | b | 1 | 0 |
@@ -460,7 +460,7 @@ These are exactly the keys an attribute-only static analysis would miss entirely
 | `VALIDATION_DSR_SINGLE_TRIAL_CORRECTION_ENABLED` | b | 2 | 0 |
 | `VALIDATION_HARNESS_OOS_GATE_ENABLED` | b | 1 | 0 |
 
-### Dynamic `getattr` sites (form c) — **30**
+### Dynamic `getattr` sites (form c) — **32**
 
 The key is not a literal, so no static analysis can attribute these to a field name.
 
@@ -471,20 +471,22 @@ The key is not a literal, so no static analysis can attribute these to a field n
 | `api/auth.py:165` | `getattr(settings, token_setting_name, None)` |
 | `api/data_api.py:166` | `getattr(settings, flag_name, False)` |
 | `api/pilots_api.py:2132` | `getattr(settings, name, None)` |
-| `api/pilots_api.py:3766` | `getattr(settings, body.key)` |
-| `api/pilots_api.py:5076` | `getattr(settings, key, None)` |
-| `api/pilots_api.py:5181` | `getattr(settings, key, None)` |
-| `api/pilots_api.py:6073` | `getattr(settings, key, None)` |
+| `api/pilots_api.py:3775` | `getattr(settings, body.key)` |
+| `api/pilots_api.py:5085` | `getattr(settings, key, None)` |
+| `api/pilots_api.py:5190` | `getattr(settings, key, None)` |
+| `api/pilots_api.py:6082` | `getattr(settings, key, None)` |
 | `data/brokerage_credentials.py:125` | `getattr(_settings, k, None)` |
 | `data/robinhood_portfolio.py:85` | `getattr(_settings, name, None)` |
 | `execution/agentic_preflight.py:1194` | `getattr(settings, name)` |
 | `execution/extended_quotes.py:1015` | `getattr(settings, key, default)` |
-| `execution/rule_shadow.py:410` | `getattr(live, name, None)` |
-| `execution/rule_studies.py:158` | `getattr(settings_obj, PAPER_REGIME_FLOOR_KEY, None)` |
-| `execution/rule_studies.py:805` | `getattr(settings_obj, study.control_setting, None)` |
-| `execution/rule_studies.py:853` | `getattr(settings_obj, field_name)` |
-| `execution/rule_studies.py:869` | `getattr(settings_obj, name)` |
-| `execution/rule_studies.py:881` | `getattr(settings_obj, PAPER_REGIME_VETO_KEY, False)` |
+| `execution/rule_shadow.py:463` | `getattr(live, name, None)` |
+| `execution/rule_studies.py:194` | `getattr(settings_obj, PAPER_REGIME_FLOOR_KEY, None)` |
+| `execution/rule_studies.py:976` | `getattr(settings_obj, study.control_setting, None)` |
+| `execution/rule_studies.py:1001` | `getattr(settings_obj, DEFERRAL_LIVE_MULTIPLE_KEY, None)` |
+| `execution/rule_studies.py:1029` | `getattr(settings_obj, SIZING_PROBE_KEY, None)` |
+| `execution/rule_studies.py:1099` | `getattr(settings_obj, field_name)` |
+| `execution/rule_studies.py:1115` | `getattr(settings_obj, name)` |
+| `execution/rule_studies.py:1127` | `getattr(settings_obj, PAPER_REGIME_VETO_KEY, False)` |
 | `execution/rule_study_queue.py:265` | `getattr(settings_obj, k, None)` |
 | `execution/validation_owner.py:243` | `getattr(settings_obj, setting, None)` |
 | `execution/validation_owner.py:268` | `getattr(settings_obj, setting, None)` |
