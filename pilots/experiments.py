@@ -44,16 +44,13 @@ never blanks the others. Nothing here raises (CONSTRAINT #6). Read-only througho
 
 Dependency-light at import (stdlib only); every project import is lazy, inside a
 function (``tests/test_pilots_strategy_matrix.py`` allowlist). The expensive parts
-(readiness, rule studies) carry their own TTL caches; the only cache here is the 30 s
-one on M1's closed-trade rows (``_m1_rows_cached``). Its freeze/blinding state is
-re-read on every request, never cached, so a freeze shows at once.
+(readiness, rule studies) carry their own TTL caches. No module-global cache here:
+M1's closed-trade rows are read per request so they agree with the counts beside them.
 """
 from __future__ import annotations
 
 import logging
 import math
-import threading
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
@@ -467,41 +464,21 @@ def build_m1_block(m1: Any, *, today: Any, state: Mapping[str, Any],
     return out
 
 
-_M1_ROWS_TTL_SECONDS = 30.0
-_m1_rows_lock = threading.Lock()
-_m1_rows_cache: Dict[Optional[str], Tuple[float, Any]] = {}
-
-
-def _m1_rows_cached(db_url: Optional[str], m1: Any) -> Any:
-    """M1's closed module-sleeve trades, cached 30 s per ``db_url`` under a compute
-    lock (the ``/strategy/rule-studies`` pattern). Only reached while M1's read is not
-    frozen (``build_m1_block`` returns before calling the loader otherwise), and a
-    failure is never cached."""
-    with _m1_rows_lock:
-        hit = _m1_rows_cache.get(db_url)
-        if hit is not None and hit[0] > time.monotonic():
-            return hit[1]
-        from data.paper_account_store import PaperAccountStore
-
-        store = PaperAccountStore(_main_db_url(db_url), readonly=True, shared_engine=True)
-        try:
-            rows = m1.load_rows(store)
-        finally:
-            _release(store)
-        _m1_rows_cache[db_url] = (time.monotonic() + _M1_ROWS_TTL_SECONDS, rows)
-        return rows
-
-
-def clear_m1_rows_cache() -> None:
-    with _m1_rows_lock:
-        _m1_rows_cache.clear()
-
-
 def _load_m1(db_url: Optional[str], now: Optional[datetime]) -> Dict[str, Any]:
     from execution import module_sleeve_study as m1
 
     def _rows() -> Any:
-        return _m1_rows_cached(db_url, m1)
+        # Read fresh on every request: build_m1_block calls this only while M1's
+        # read is not frozen. Not cached: the rows must agree with the closed-trade
+        # counts the same response reads (batch review 11 tried a 30 s cache; it
+        # let m1_trips lag n_closed).
+        from data.paper_account_store import PaperAccountStore
+
+        store = PaperAccountStore(_main_db_url(db_url), readonly=True, shared_engine=True)
+        try:
+            return m1.load_rows(store)
+        finally:
+            _release(store)
 
     return build_m1_block(m1, today=m1.today_et(now), state=m1.frozen_state(), rows_loader=_rows)
 
