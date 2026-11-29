@@ -287,13 +287,15 @@ from activation.
     seventh allowlisted key) with an audit row, an alert and `--rollback`, only while the live probe
     weight and floor flag still equal the values at activation (`baseline_changed` otherwise) and never
     while S3 is unsettled (the key is one of S3's control keys).
-  - **Open point for the operator: the key is a `DANGEROUS_KEYS` member.** The Adoption paragraph
-    above says an adoption "never changes ... a `DANGEROUS_KEYS` key". Every existing promotion key
-    (the caps, the run-up cap, the ATR multiple, the paper regime floor and veto) is a `DANGEROUS_KEYS`
-    member, as is `PAPER_PIPELINE_PROBE_WEIGHT`, under `settings_keysets.py`'s rule that a paper key
-    changing which trades reach the Kelly ledger needs a typed confirmation in a settings editor
-    (pinned for the probe weight by `tests/test_settings_keysets.py`). This key is classified the same
-    way. Read here as: the adoption never changes a real-money, Robinhood, queue-mode, advisory or
-    credential key (the promotion's own allowlist test). If the registration's wording is to be read
-    literally instead, removing the key from `SAFETY_CRITICAL_KEY_REASONS` is a one-line change before
-    S6's read; it changes only the editor's confirmation prompt, not what the promotion may write.
+  - **The key is a `DANGEROUS_KEYS` member (operator decision, 2026-11-29: keep it there).** The
+    Adoption paragraph above says an adoption "never changes ... a `DANGEROUS_KEYS` key". Every
+    existing promotion key (the caps, the run-up cap, the ATR multiple, the paper regime floor and
+    veto) is a `DANGEROUS_KEYS` member, as is `PAPER_PIPELINE_PROBE_WEIGHT`, under
+    `settings_keysets.py`'s rule that a paper key changing which trades reach the Kelly ledger needs a
+    typed confirmation in a settings editor (pinned for the probe weight by
+    `tests/test_settings_keysets.py`). This key is classified the same way, so the editor still asks
+    for typed confirmation. **Reading (operator, 2026-11-29):** the registration's phrase means the
+    real-money and live-execution `DANGEROUS_KEYS` (`ROBINHOOD_EXECUTION_MODE`, `PAPER_TRADING` /
+    `ADVISORY_ONLY`, notional caps, queue mode) and credentials, which the promotion's own allowlist
+    can never write; a paper-only `PAPER_PIPELINE_*` key in `rule_study_promotion.ALLOWED_KEYS` is
+    what the paragraph itself allows. The design is unchanged.
