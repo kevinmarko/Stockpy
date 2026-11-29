@@ -8,7 +8,7 @@ Status legend: `[ ]` not started, `[~]` in progress, `[x]` done, `[-]` dropped (
 - [x] Operator answers 1–8 recorded (2026-11-29): take the live multiple at activation; no early read; build the
       keys and live exit code (PR 3).
 - [x] Plan revised to the answers; PR split re-done (1 → 2 → 3).
-- [ ] Operator answers to the new questions N1–N4 (plan section 14).
+- [x] Operator answers to the new questions N1–N4 (plan section 14.1, 2026-11-29).
 - [ ] Plan marked APPROVED.
 - [ ] Track `study-detail-queued-studies` (worktree `/home/user/wt-23`); PR 2 rebases onto it once it merges.
 
@@ -80,7 +80,7 @@ Code
 - [ ] `shared/env_io.ALLOWED_KEYS`; `settings_keysets.SAFETY_CRITICAL_KEY_REASONS` (→ `DANGEROUS_KEYS`).
 - [ ] `execution/rule_study_promotion.py`: `ALLOWED_KEYS` 7 → 9, `_BOOL_KEYS`, `_INT_CAP_KEYS`, `derive_change`
       (B, C), `_exit_rules_baseline_reason`, `control_keys` for every kind; docstring.
-- [ ] `execution/rule_studies.py`: S5 `exit_rule_key_on` pause (and S4/S6 if N1 = yes).
+- [ ] `execution/rule_studies.py`: S5 `exit_rule_key_on` pause (S5 only; N1 = no).
 - [ ] `data/paper_account_store.py`: `paper_position_exit_state` + methods.
 - [ ] `execution/trade_context.py`: `stop_trailing` / `time_stop` context builders.
 - [ ] `main_orchestrator.py`: trailing and time-stop branches next to the ATR stop, paper path only, writes via

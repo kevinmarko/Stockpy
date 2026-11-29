@@ -470,7 +470,7 @@ the freeze count and Kelly like any live exit. Whether the stop re-entry cooldow
 - S5 pauses with `exit_rule_key_on:<KEY>` while either key is on during collection, after the generic compare.
   This is the `flat_probe_sizing_on` pattern from #1552: arm A would no longer replicate live.
 - An ADOPT freezes the read first, so the study is already settling when the key flips.
-- Pausing S4 and S6 the same way is question N1.
+- S4 and S6 are NOT paused while a key is on (operator, N1 = no, 2026-11-29): only an S5 adoption is deferred while they are unsettled.
 
 ## 6. Switch-on (PR 2)
 
@@ -604,7 +604,7 @@ the freeze count and Kelly like any live exit. Whether the stop re-entry cooldow
 - `settings.py`, `shared/env_io.py`, `settings_keysets.py`;
 - `execution/rule_study_promotion.py`: keys, `derive_change`, `_exit_rules_baseline_reason`, `control_keys` for every
   kind, docstring seven → nine;
-- `execution/rule_studies.py`: the `exit_rule_key_on` pause, and S4/S6 if N1 is yes;
+- `execution/rule_studies.py`: the `exit_rule_key_on` pause (S5 only; N1 = no, operator 2026-11-29);
 - `data/paper_account_store.py`: `paper_position_exit_state` and its methods;
 - `execution/trade_context.py`: the context builders and close reasons;
 - `main_orchestrator.py`: 5.3;
@@ -753,3 +753,14 @@ the freeze count and Kelly like any live exit. Whether the stop re-entry cooldow
 - **N4. The queue's `control_unavailable` hold** while the live multiple is unusable: S5 is never activated with
   nothing to take.
   - **Recommended: keep it.** It is not the dropped `control_differs` condition: any usable value is taken.
+
+### 14.1 Operator answers to N1-N4 (2026-11-29)
+
+- **N1: defer adoption only. Do NOT pause S4/S6 while a key is on.** This is NOT the recommendation. `control_keys`
+  still holds an S5 adoption while S4 or S6 is unsettled. A key set by hand while S4/S6 collect is not guarded;
+  PR 3's walkthrough and RUNBOOK §3.30 must say so (their shadow agreement can drift toward SHADOW_INVALID). Drop
+  "S4/S6 if N1 is yes" from PR 3's `rule_studies.py` item. S5's own `exit_rule_key_on` pause stays.
+- **N2: apply the rule as measured to every open main_pipeline position,** with the ADOPT alert listing the positions
+  the first cycle would close (as recommended).
+- **N3: the cooldown covers `stop_trailing`, not `time_stop`** (as recommended).
+- **N4: keep the narrow `control_unavailable` hold** for S5 (as recommended).
