@@ -44,7 +44,7 @@ import pandas as pd
 
 from execution.rule_arm_voids import VOIDED_CLOSE_REASONS, is_rebase_voided, is_voided_entry
 from execution.rule_shadow import STOP_ATR_CLOSE_REASON, leg_returns
-from execution.rule_studies import KIND_DEFERRAL, KIND_ENTRY, KIND_SIZING, RuleStudy
+from execution.rule_studies import KIND_DEFERRAL, KIND_ENTRY, KIND_SIZING, RuleStudy, hard_stop_instant
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +117,34 @@ def close_family(reason: Any) -> Optional[str]:
 
 def weeks_elapsed(study: RuleStudy, today: date) -> float:
     return max(0.0, (today - study.start_date).days / 7.0)
+
+
+def _cut_at_hard_stop(entries: List[Dict[str, Any]],
+                      stop_at: Optional[pd.Timestamp]) -> Tuple[List[Dict[str, Any]], int]:
+    """``(entries at or before the hard-stop instant, how many came after)``,
+    keeping entry order; every entry and 0 when ``stop_at`` is None (the hard
+    stop not reached, or its instant unknown)."""
+    if stop_at is None:
+        return list(entries), 0
+    kept = [e for e in entries if e["source_entry_ts"] <= stop_at]
+    return kept, len(entries) - len(kept)
+
+
+def _hard_stop_disclosure(stop_at: pd.Timestamp, post_stop: int) -> Dict[str, Any]:
+    return {
+        "hard_stop_at": stop_at.isoformat(),
+        "post_stop_entries_excluded": int(post_stop),
+        "post_stop_note": ("entries made after the hard-stop instant (00:00 ET on the hard-stop date) are "
+                           "outside the cohort: never measured, never waited on"),
+    }
+
+
+def _coverage_through(today: date, stop_at: Optional[pd.Timestamp]) -> date:
+    """The last ET date the coverage line counts live decisions for: the day
+    before the hard-stop date once the cohort is cut there, else ``today``."""
+    if stop_at is None:
+        return today
+    return min(today, stop_at.tz_convert(_ET).date() - timedelta(days=1))
 
 
 # ---------------------------------------------------------------------------
@@ -2491,16 +2519,20 @@ def freeze_or_load_sleeve_read(study: RuleStudy, block: Dict[str, Any],
 # transaction): A mirrors the real pre/post fill, B is the same entry deferred
 # to the first usable regular cycle (``opened``), or no leg with a 0 return
 # (``deferred_cancelled``, ``a_exited_first``: the pair is kept), or a dropped
-# pair (``a_lost``, ``b_unpriced``, ``b_missed_session``: counted).
+# pair (``a_lost``, ``b_unpriced``, ``b_missed_session``, ``b_multiple_unavailable``:
+# counted).
 #
 # Progress before the read point shows exactly the registered fields: the
 # extended entries counted, legs per arm by status, weeks elapsed, the read
 # point and the pending-B count (no d, mean, p, verdict, agreement rate or
 # cancelled / exited-first count). Read point: the first ``planned_entries``
-# entries all resolved, or the hard stop (then every pending one is dropped,
-# counted). At the read point a leg still open, or one that closed on the read
-# day, is marked at the stored close of the last completed session before the
-# read day (the S3 rule), with the exit cost via ``leg_returns``; that close
+# entries all resolved, or the hard stop (then the cohort is the entries made
+# at or before the hard-stop instant, 00:00 ET on the hard-stop date: one
+# whose B had not resolved by that instant is dropped as pending, counted, and
+# a later entry is excluded and disclosed, never waited on). At the read point
+# a leg still open, or one that closed on the read day, is marked at the
+# stored close of the last completed session before the read day (the S3 rule),
+# with the exit cost via ``leg_returns``; that close
 # must be later than the leg's entry instant, else (and while a close may
 # still be stored) the read pends. d = net B - net A per usable pair,
 # clustered by the ET ISO week of A's entry: the seeded wild-cluster sign-flip
@@ -2512,7 +2544,7 @@ DEFERRAL_STATUS_OPENED = "opened"
 #: B has no leg and a 0 return; the pair is kept (registration, "Re-check at the open").
 DEFERRAL_B_ZERO_STATUSES = ("deferred_cancelled", "a_exited_first")
 #: The pair is dropped, counted by status.
-DEFERRAL_DROPPED_STATUSES = ("a_lost", "b_unpriced", "b_missed_session")
+DEFERRAL_DROPPED_STATUSES = ("a_lost", "b_unpriced", "b_missed_session", "b_multiple_unavailable")
 DEFERRAL_KNOWN_STATUSES = frozenset(
     (DEFERRAL_STATUS_PENDING, DEFERRAL_STATUS_OPENED) + DEFERRAL_B_ZERO_STATUSES + DEFERRAL_DROPPED_STATUSES)
 #: The report keys a deferral study's progress block holds before the read
@@ -2757,8 +2789,27 @@ def _build_deferral_report(
         rep["deferrals_unavailable"] = deferrals_error or "deferral rows unavailable"
         return rep
     entries = deferral_entries(deferrals, study)
-    cohort = entries[:planned]
-    resolved = len(entries) >= planned and all(e["status"] != DEFERRAL_STATUS_PENDING for e in cohort)
+    # At the hard stop the cohort is the entries made by then (registration:
+    # "the cohort is every entry resolved by then; those still pending are
+    # dropped and counted"). An entry after the hard-stop instant is never in
+    # it: it would otherwise join the cohort while the read pends and, as a
+    # post entry or a B opened after the mark session, hold the freeze back
+    # with ``marks_pending`` again and again (batch review 11).
+    stop_at = _ts(hard_stop_instant(study)) if hard_stop else None
+    eligible, post_stop = _cut_at_hard_stop(entries, stop_at)
+    cohort = eligible[:planned]
+
+    def _resolved_by_then(e: Mapping[str, Any]) -> bool:
+        if e["status"] == DEFERRAL_STATUS_PENDING:
+            return False
+        if stop_at is None:
+            return True
+        # Resolved by the hard stop: a B that resolved after it (or whose
+        # resolution time is unreadable) was still pending at the stop.
+        at = _ts(e.get("resolved_at"))
+        return at is not None and at <= stop_at
+
+    resolved = len(eligible) >= planned and all(_resolved_by_then(e) for e in cohort)
     read_point = resolved or hard_stop
     rep.update(
         entries=len(entries),
@@ -2770,6 +2821,10 @@ def _build_deferral_report(
     if not read_point:
         return rep  # progress only: no d, no mean, no p, no verdict, no agreement rate
     rep["cohort_entries"] = len(cohort)
+    if stop_at is not None:
+        rep.update(_hard_stop_disclosure(stop_at, post_stop))
+        rep["resolved_after_hard_stop"] = sum(
+            1 for e in cohort if e["status"] != DEFERRAL_STATUS_PENDING and not _resolved_by_then(e))
     rep["shadow_agreement"] = shadow_agreement(entry_table(legs, study), study, real_closes, today)
     if not compute_results:
         rep["results_computed"] = False  # the API path: the read point only, nothing measured
@@ -2806,7 +2861,7 @@ def _build_deferral_report(
     marked = 0
     for e in cohort:
         st = e["status"]
-        if st == DEFERRAL_STATUS_PENDING:
+        if not _resolved_by_then(e):
             dropped["pending_at_hard_stop"] += 1
             continue
         if st in DEFERRAL_DROPPED_STATUSES:
@@ -2869,7 +2924,8 @@ def _build_deferral_report(
     p_up, p_low = inf.get("p_value"), mirror.get("p_value")
     p5_b, p5_a = _pct(net_b, TAIL_PCT), _pct(net_a, TAIL_PCT)
     tail_ok = None if (p5_b is None or p5_a is None) else bool(p5_b >= p5_a - _DEGENERATE_STD)
-    exploratory, disclosures = _deferral_exploratory(pairs, study, entries, decisions, today, stored)
+    exploratory, disclosures = _deferral_exploratory(pairs, study, eligible, decisions,
+                                                     _coverage_through(today, stop_at), stored)
     agreement = rep["shadow_agreement"]
     rate = agreement.get("rate")
     n_min = int(study.min_usable_pairs or 0)
@@ -3172,9 +3228,16 @@ def _build_sizing_report(
         rep["sizing_unavailable"] = sizing_error or "sizing rows unavailable"
         return rep
     entries = sizing_entries(sizing, study)
-    cohort = entries[:planned]
+    # At the hard stop the cohort is the entries made by then (registration:
+    # "UNDERPOWERED: the hard stop came short of n or of 25 divergent
+    # pairs"): one made after the hard-stop instant never enters it, so a
+    # late read cannot complete a cohort the hard stop left short, nor wait
+    # on a post-stop entry's marks (batch review 11, as S4).
+    stop_at = _ts(hard_stop_instant(study)) if hard_stop else None
+    eligible, post_stop = _cut_at_hard_stop(entries, stop_at)
+    cohort = eligible[:planned]
     n_div = sum(1 for e in cohort if e["divergent"])
-    complete = len(entries) >= planned
+    complete = len(eligible) >= planned
     read_point = complete or hard_stop
     underpowered = read_point and (len(cohort) < planned or n_div < n_div_min)
     rep.update(
@@ -3189,6 +3252,8 @@ def _build_sizing_report(
     if not read_point:
         return rep  # progress only: no d, no mean, no p, no verdict, no agreement rate
     rep["cohort_entries"] = len(cohort)
+    if stop_at is not None:
+        rep.update(_hard_stop_disclosure(stop_at, post_stop))
     rep["shadow_agreement"] = shadow_agreement(entry_table(legs, study), study, real_closes, today)
     if not compute_results:
         rep["results_computed"] = False  # the API path: the read point only, nothing measured
@@ -3230,7 +3295,8 @@ def _build_sizing_report(
     }
 
     def _done(exploratory_pairs: List[Dict[str, Any]]) -> Dict[str, Any]:
-        res["exploratory"] = _sizing_exploratory(exploratory_pairs, cohort, study, entries, decisions, today)
+        res["exploratory"] = _sizing_exploratory(exploratory_pairs, cohort, study, eligible, decisions,
+                                                  _coverage_through(today, stop_at))
         rep["results"] = {treat: res}
         if res["verdict"] == VERDICT_ADOPT:
             rep["recommended_arm"] = treat

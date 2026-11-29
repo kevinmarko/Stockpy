@@ -46,7 +46,8 @@ deferral: ``pending`` until the first usable regular-session cycle resolves
 it, then ``opened`` (B's leg is in ``rule_shadow_legs`` with the same
 ``source_entry_ts`` and ``opened_at`` = B's open), ``deferred_cancelled`` or
 ``a_exited_first`` (B's return is 0 and the pair is kept), or ``a_lost`` /
-``b_unpriced`` / ``b_missed_session`` (the pair is dropped and counted). A
+``b_unpriced`` / ``b_missed_session`` / ``b_multiple_unavailable`` (the pair is
+dropped and counted). A
 separate table because a pending or cancelled B has no entry price, and a leg's
 ``source_entry_price`` is NOT NULL (CONSTRAINT #4: never a placeholder).
 Every resolution is guarded by ``status = 'pending'`` (idempotent).
@@ -106,15 +107,19 @@ DEFERRAL_A_LOST = "a_lost"
 DEFERRAL_B_UNPRICED = "b_unpriced"
 #: The target session passed with no eligible cycle at all: dropped, counted.
 DEFERRAL_B_MISSED_SESSION = "b_missed_session"
+#: The target session passed with eligible, priced BUY cycles in which the
+#: live ATR multiple was unreadable (B never opens at a guessed multiple):
+#: dropped, counted (batch review 11: was mislabelled ``b_missed_session``).
+DEFERRAL_B_MULTIPLE_UNAVAILABLE = "b_multiple_unavailable"
 DEFERRAL_STATUSES = frozenset({
     DEFERRAL_PENDING, DEFERRAL_OPENED, DEFERRAL_CANCELLED, DEFERRAL_A_EXITED_FIRST,
-    DEFERRAL_A_LOST, DEFERRAL_B_UNPRICED, DEFERRAL_B_MISSED_SESSION,
+    DEFERRAL_A_LOST, DEFERRAL_B_UNPRICED, DEFERRAL_B_MISSED_SESSION, DEFERRAL_B_MULTIPLE_UNAVAILABLE,
 })
 DEFERRAL_COLUMNS = [
     "id", "study_id", "symbol", "source_entry_ts", "decision_session", "decided_at",
     "decision_cycle_id", "decision_price", "ext_spread_bps", "target_session_date", "status",
     "b_unpriced_cycles", "resolved_at", "resolved_cycle_id", "b_action_signal", "b_pre_macro_signal",
-    "b_price", "b_cycle_started_at", "created_at",
+    "b_price", "b_cycle_started_at", "created_at", "b_multiple_unavailable_cycles",
 ]
 _DEFERRAL_TS_COLUMNS = ("source_entry_ts", "decided_at", "resolved_at", "b_cycle_started_at", "created_at")
 _DEFERRAL_KEY = ("study_id", "symbol", "source_entry_ts")
@@ -161,6 +166,13 @@ _ADDED_COLUMNS: Dict[str, str] = {
     "guard_blocked_cycles": "INTEGER",
     "guard_min_price_ratio": "REAL",
     "guard_first_blocked_at": "TIMESTAMP",
+}
+#: Nullable deferral-table columns added after it first shipped (same
+#: migration; reads select only the columns an older table has).
+_ADDED_DEFERRAL_COLUMNS: Dict[str, str] = {
+    # Eligible target-session cycles in which B was priced and still BUY but
+    # the live ATR multiple was unreadable (batch review 11).
+    "b_multiple_unavailable_cycles": "INTEGER",
 }
 #: Kept for callers/tests that name the REAL-typed subset.
 _ADDED_REAL_COLUMNS = tuple(c for c, t in _ADDED_COLUMNS.items() if t == "REAL")
@@ -253,6 +265,9 @@ class RuleShadowDeferral(Base):
     b_price = Column(Float, nullable=True)
     b_cycle_started_at = Column(DateTime, nullable=True)  # naive UTC
     created_at = Column(DateTime, nullable=False)
+    #: Eligible target-session cycles in which B was priced and still BUY but
+    #: the live ATR multiple was unreadable (NULL on rows older than it = 0).
+    b_multiple_unavailable_cycles = Column(Integer, nullable=True)
 
 
 class RuleShadowSizing(Base):
@@ -353,36 +368,48 @@ class RuleShadowStore:
             self._migrate_added_columns()
             self._table_ready = True
 
-    def _table_columns(self) -> Optional[set]:
-        """Column names of the existing table; None when it does not exist."""
+    def _columns_of(self, table: str) -> Optional[set]:
+        """Column names of the existing ``table``; None when it does not exist."""
         insp = inspect(self.engine)
-        if not insp.has_table(TABLE_NAME):
+        if not insp.has_table(table):
             return None
-        return {c["name"] for c in insp.get_columns(TABLE_NAME)}
+        return {c["name"] for c in insp.get_columns(table)}
+
+    def _table_columns(self) -> Optional[set]:
+        """Column names of the existing legs table; None when it does not exist."""
+        return self._columns_of(TABLE_NAME)
+
+    def _deferral_table_columns(self) -> Optional[set]:
+        """Column names of the existing deferrals table; None when it does not exist."""
+        return self._columns_of(DEFERRALS_TABLE_NAME)
 
     def _migrate_added_columns(self) -> None:
         """Idempotent ``ALTER TABLE ADD COLUMN`` for each ``_ADDED_COLUMNS``
-        entry an existing table lacks (``create_all`` never adds columns)."""
-        have = self._table_columns()
-        if have is None:
-            return
-        missing = [c for c in _ADDED_COLUMNS if c not in have]
-        if not missing:
-            return
-        added = []
-        for col in missing:
-            try:
-                with self.engine.begin() as conn:
-                    conn.execute(text(f"ALTER TABLE {TABLE_NAME} ADD COLUMN {col} {_ADDED_COLUMNS[col]}"))
-                added.append(col)
-            except OperationalError as exc:
-                # Check-then-ALTER race: another process (worktree, daemon)
-                # added it after our inspect. Re-inspect; only a column that
-                # is now really there is fine.
-                if not is_duplicate_column_error(exc) or col not in (self._table_columns() or set()):
-                    raise
-        if added:
-            logger.info("RuleShadowStore: added columns %s to %s.", added, TABLE_NAME)
+        (legs) / ``_ADDED_DEFERRAL_COLUMNS`` (deferrals) entry an existing
+        table lacks (``create_all`` never adds columns)."""
+        for table, wanted, columns in ((TABLE_NAME, _ADDED_COLUMNS, self._table_columns),
+                                       (DEFERRALS_TABLE_NAME, _ADDED_DEFERRAL_COLUMNS,
+                                        self._deferral_table_columns)):
+            have = columns()
+            if have is None:
+                continue
+            missing = [c for c in wanted if c not in have]
+            if not missing:
+                continue
+            added = []
+            for col in missing:
+                try:
+                    with self.engine.begin() as conn:
+                        conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col} {wanted[col]}"))
+                    added.append(col)
+                except OperationalError as exc:
+                    # Check-then-ALTER race: another process (worktree, daemon)
+                    # added it after our inspect. Re-inspect; only a column that
+                    # is now really there is fine.
+                    if not is_duplicate_column_error(exc) or col not in (columns() or set()):
+                        raise
+            if added:
+                logger.info("RuleShadowStore: added columns %s to %s.", added, table)
 
     def _has_table(self, name: str = TABLE_NAME) -> bool:
         if self._table_ready:
@@ -720,7 +747,7 @@ class RuleShadowStore:
                 decision_price=price if price is not None and price > 0 else None,
                 ext_spread_bps=spread if spread is not None and spread >= 0 else None,
                 target_session_date=tgt, status=DEFERRAL_PENDING, b_unpriced_cycles=0,
-                created_at=created,
+                b_multiple_unavailable_cycles=0, created_at=created,
             ))
         return rows
 
@@ -844,11 +871,26 @@ class RuleShadowStore:
             )
             return bool(res.rowcount)
 
+    def bump_deferral_multiple_unavailable(self, deferral_id: int) -> bool:
+        """Count one eligible target-session cycle in which B was priced and
+        still BUY but the live ATR multiple was unreadable (``pending`` rows
+        only). False when not pending."""
+        self._ensure_table()
+        tbl = RuleShadowDeferral.__table__
+        with self.engine.begin() as conn:
+            res = conn.execute(
+                update(tbl)
+                .where(tbl.c.id == int(deferral_id), tbl.c.status == DEFERRAL_PENDING)
+                .values(b_multiple_unavailable_cycles=func.coalesce(tbl.c.b_multiple_unavailable_cycles, 0) + 1)
+            )
+            return bool(res.rowcount)
+
     def read_deferrals(self, study_id: Optional[str] = None, status: Optional[str] = None, *,
                        strict: bool = False) -> pd.DataFrame:
         """Deferral rows (optionally one study / one status), ordered by id,
         timestamps UTC-aware. Empty when the table does not exist yet, or on a
-        DB error unless ``strict``."""
+        DB error unless ``strict``. An older table read through a read-only
+        store (never migrated) gives a column it lacks as all-None."""
         filters = []
         if study_id is not None:
             filters.append(RuleShadowDeferral.study_id == str(study_id))
@@ -857,9 +899,11 @@ class RuleShadowStore:
         try:
             if not self._has_table(DEFERRALS_TABLE_NAME):
                 return pd.DataFrame(columns=DEFERRAL_COLUMNS)
+            have = None if self._table_ready else self._deferral_table_columns()
+            cols = [c for c in DEFERRAL_COLUMNS if have is None or c in have]
             session = self.Session()
             try:
-                q = session.query(*[getattr(RuleShadowDeferral, c) for c in DEFERRAL_COLUMNS])
+                q = session.query(*[getattr(RuleShadowDeferral, c) for c in cols])
                 for f in filters:
                     q = q.filter(f)
                 rows = q.order_by(RuleShadowDeferral.id).all()
@@ -870,7 +914,11 @@ class RuleShadowStore:
                 raise
             logger.warning("RuleShadowStore deferrals read failed: %s", exc)
             return pd.DataFrame(columns=DEFERRAL_COLUMNS)
-        df = pd.DataFrame([tuple(r) for r in rows], columns=DEFERRAL_COLUMNS)
+        df = pd.DataFrame([tuple(r) for r in rows], columns=cols)
+        for c in DEFERRAL_COLUMNS:
+            if c not in df.columns:
+                df[c] = None
+        df = df[DEFERRAL_COLUMNS]
         for c in _DEFERRAL_TS_COLUMNS:
             df[c] = pd.to_datetime(df[c], utc=True, errors="coerce")
         return df

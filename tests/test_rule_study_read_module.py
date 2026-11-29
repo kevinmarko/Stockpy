@@ -86,6 +86,10 @@ RULE_STUDY_MOVED = (
     "_build_sizing_report",
     "_load_sizing",
     "_sizing_pending_reason",
+    # Batch review 11 (2026-11-29): the S4/S6 hard-stop cohort cutoff
+    "_cut_at_hard_stop",
+    "_hard_stop_disclosure",
+    "_coverage_through",
 )
 ENTRY_DECISION_MOVED = (
     "_ET", "COUNT_HORIZON", "LABEL", "NON_VERDICTS", "RULE_COLUMNS", "STUDIES", "_group_counts",

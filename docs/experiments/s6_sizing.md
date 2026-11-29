@@ -299,3 +299,20 @@ from activation.
     `ADVISORY_ONLY`, notional caps, queue mode) and credentials, which the promotion's own allowlist
     can never write; a paper-only `PAPER_PIPELINE_*` key in `rule_study_promotion.ALLOWED_KEYS` is
     what the paragraph itself allows. The design is unchanged.
+- 2026-11-29: **the hard-stop cohort and a flat-probe pause (batch review 11)**, before activation (no
+  S6 data read). Nothing above is edited by this note.
+  - **The cohort at the hard stop is the entries made by then.** "UNDERPOWERED: the hard stop came short
+    of n or of 25 divergent pairs" is read as a count at the hard stop. The read now cuts the cohort at
+    the hard-stop instant, 00:00 ET on start date + 26 weeks (`execution/rule_studies.py::hard_stop_instant`,
+    the day the read's `weeks_elapsed >= hard_stop_weeks` turns the read point on): an entry after it never
+    enters the cohort, so a read run late cannot complete a cohort the hard stop left short (and measure
+    it on returns), nor wait on a post-stop entry's marks. Excluded entries are disclosed as
+    `post_stop_entries_excluded` (with `hard_stop_at`); a cohort of 100 reached before the hard stop is
+    unchanged. The coverage line counts up to the day before the hard-stop date. From the hard-stop
+    instant the shadow opens no new S6 legs (`summary["hard_stopped"]`); open legs still exit.
+  - **Paused while `PAPER_PIPELINE_FLAT_PROBE_SIZING` is on.** With the adoption key on, every new paper
+    entry logs `sizing_source = flat_probe`, so there is no Kelly-sized arm A to pair; the shadow skipped
+    each one as `sizing_source_unavailable` while the study still showed as active. `pause_reason` now
+    returns `flat_probe_sizing_on` (checked after the existing checks), shown on the study card and the
+    queue like the other pause reasons. An ADOPT freezes the read before it writes the key, so this only
+    fires when the key is turned on by hand mid-collection.

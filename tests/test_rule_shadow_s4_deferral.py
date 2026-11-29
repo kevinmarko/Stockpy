@@ -438,6 +438,135 @@ def test_target_session_passed_after_unpriced_cycles_is_b_unpriced(tmp_path):
     assert env.deferrals().iloc[0]["status"] == "b_unpriced"
 
 
+def test_unreadable_live_multiple_in_the_target_session_resolves_b_multiple_unavailable(tmp_path):
+    """Batch review 11: a priced BUY cycle whose live multiple is unreadable
+    counts on the row, so the pair is dropped as b_multiple_unavailable, not
+    mislabelled b_missed_session. Still dropped (the verdict effect is the
+    same), and the read counts it under its own name."""
+    from execution import rule_study_read as rsr
+
+    env = Env(tmp_path)
+    _pre_entry(env)
+    env.live.PAPER_PIPELINE_ATR_STOP_MULTIPLE = None
+    out = env.cycle(ELIGIBLE, "regular", rows=[("AAPL", "BUY", 101.0)])
+    assert out["studies"][S4.study_id]["deferral"]["multiple_unavailable"] == 1
+    d = env.deferrals().iloc[0]
+    assert d["status"] == "pending" and d["b_multiple_unavailable_cycles"] == 1 and d["b_unpriced_cycles"] == 0
+    env.live.PAPER_PIPELINE_ATR_STOP_MULTIPLE = 2.5
+    env.cycle(et(2026, 12, 2, 10, 0), "regular", rows=[("AAPL", "BUY", 101.0)])
+    assert env.deferrals().iloc[0]["status"] == "b_multiple_unavailable"
+    assert "B" not in env.legs().index
+    assert "b_multiple_unavailable" in rsr.DEFERRAL_DROPPED_STATUSES
+
+
+def test_multiple_readable_again_in_the_same_session_still_opens_b(tmp_path):
+    env = Env(tmp_path)
+    _pre_entry(env)
+    env.live.PAPER_PIPELINE_ATR_STOP_MULTIPLE = None
+    env.cycle(ELIGIBLE, "regular", rows=[("AAPL", "BUY", 101.0)])
+    env.live.PAPER_PIPELINE_ATR_STOP_MULTIPLE = 2.5
+    env.cycle(ELIGIBLE + timedelta(hours=1), "regular", rows=[("AAPL", "BUY", 102.0)])
+    assert env.deferrals().iloc[0]["status"] == "opened"
+    assert env.legs().loc["B"]["source_entry_price"] == 102.0
+
+
+def test_unpriced_cycles_still_win_over_an_unreadable_multiple(tmp_path):
+    env = Env(tmp_path)
+    _pre_entry(env)
+    env.cycle(ELIGIBLE, "regular", rows=[])  # no row: unpriced
+    env.live.PAPER_PIPELINE_ATR_STOP_MULTIPLE = None
+    env.cycle(ELIGIBLE + timedelta(hours=1), "regular", rows=[("AAPL", "BUY", 101.0)])
+    env.live.PAPER_PIPELINE_ATR_STOP_MULTIPLE = 2.5
+    env.cycle(et(2026, 12, 2, 10, 0), "regular", rows=[("AAPL", "BUY", 101.0)])
+    assert env.deferrals().iloc[0]["status"] == "b_unpriced"
+
+
+def test_an_unmigrated_deferrals_table_reads_and_migrates(tmp_path):
+    """A table from before the counter column: a read-only read gives it as
+    None; the first write adds it; the counter then works."""
+    from sqlalchemy import create_engine, text
+
+    env = Env(tmp_path)
+    _pre_entry(env)
+    url = f"sqlite:///{tmp_path / 's4.db'}"
+    eng = create_engine(url)
+    with eng.begin() as conn:
+        conn.execute(text("ALTER TABLE rule_shadow_deferrals DROP COLUMN b_multiple_unavailable_cycles"))
+    ro = RuleShadowStore(url)
+    df = ro.read_deferrals(S4.study_id, strict=True)
+    assert len(df) == 1 and df.iloc[0]["b_multiple_unavailable_cycles"] is None
+    env2 = Env(tmp_path)
+    env2.paper = env.paper
+    env2.live.PAPER_PIPELINE_ATR_STOP_MULTIPLE = None
+    env2.cycle(ELIGIBLE, "regular", rows=[("AAPL", "BUY", 101.0)])
+    assert env2.deferrals().iloc[0]["b_multiple_unavailable_cycles"] == 1
+
+
+def test_no_new_a_legs_after_the_hard_stop_but_b_still_resolves(tmp_path):
+    """Batch review 11: from the hard-stop instant (00:00 ET on start + 40
+    weeks) S4 opens no new A legs (its read's cohort ends there), while a
+    pending pre-stop deferral still resolves."""
+    stop_day = rs.hard_stop_date(S4)
+    assert stop_day == START + timedelta(weeks=40) == date(2027, 9, 6)
+    env = Env(tmp_path)
+    # Fri 2027-09-03 post entry (before the stop): A opens, B pending.
+    fri_post = et(2027, 9, 3, 16, 30)
+    env.entry("AAPL", fri_post, "post")
+    out = env.cycle(fri_post + timedelta(minutes=1), "post")
+    assert "hard_stopped" not in out["studies"][S4.study_id] and len(env.deferrals()) == 1
+    # Tue 2027-09-07 pre entry (after the stop; Mon is Labor Day): nothing opens.
+    tue_pre = et(2027, 9, 7, 8, 0)
+    env.entry("MSFT", tue_pre, "pre")
+    out = env.cycle(tue_pre + timedelta(minutes=1), "pre")
+    assert out["hard_stopped"] == {S4.study_id: rsh.HARD_STOP_REACHED}
+    assert out["studies"][S4.study_id]["hard_stopped"] == rsh.HARD_STOP_REACHED
+    assert list(env.deferrals()["symbol"]) == ["AAPL"]
+    # The pre-stop B still resolves in Tuesday's regular session.
+    env.cycle(et(2027, 9, 7, 10, 0), "regular", rows=[("AAPL", "BUY", 101.0), ("MSFT", "BUY", 50.0)])
+    assert env.deferrals().iloc[0]["status"] == "opened"
+    assert set(env.store.read_frame(study_id=S4.study_id)["symbol"]) == {"AAPL"}
+
+
+def test_hard_stop_date_matches_the_reads_weeks_elapsed():
+    from execution import rule_study_read as rsr
+
+    stop_day = rs.hard_stop_date(S4)
+    assert rsr.weeks_elapsed(S4, stop_day) >= S4.hard_stop_weeks
+    assert rsr.weeks_elapsed(S4, stop_day - timedelta(days=1)) < S4.hard_stop_weeks
+    assert rs.hard_stop_instant(S4) == et(2027, 9, 6, 0, 0)
+    assert rs.hard_stop_date(dataclasses.replace(S4, start_date=None)) is None
+    assert rs.hard_stop_instant(dataclasses.replace(S4, start_date=None)) is None
+
+
+def test_one_decision_store_is_opened_per_cycle_for_s4_and_s6(tmp_path, monkeypatch):
+    """Batch review 11: S4 and S6 share one lazily opened read-only
+    EntryDecisionStore per cycle (it was built once per study)."""
+    import data.entry_decision_store as eds_mod
+
+    url = f"sqlite:///{tmp_path / 's4.db'}"
+    built = []
+
+    class Counting(EntryDecisionStore):
+        def __init__(self, *a, **kw):
+            built.append(kw)
+            super().__init__(url)
+
+    monkeypatch.setattr(eds_mod, "EntryDecisionStore", Counting)
+    s6 = dataclasses.replace(next(q.definition for q in rs.STUDY_QUEUE if q.study_id == "s6_sizing"),
+                             status=rs.STATUS_ACTIVE, start_date=START,
+                             activation_controls={"PAPER_PIPELINE_PROBE_WEIGHT": 0.02})
+    env = Env(tmp_path)
+    env.live.PAPER_PIPELINE_PROBE_WEIGHT = 0.02
+    env.entry("AAPL", PRE_AT, "pre")
+    rsh.run_rule_shadow(
+        dashboard_df=_df(("AAPL", "BUY", 100.0)), store=env.store, paper_store=env.paper, now=PRE_CYCLE,
+        may_persist=lambda: True, market_open=False, studies=[S4, s6], settings_obj=env.live,
+        paper_session="pre", quote_book=_book({}, PRE_CYCLE), cycle_started_at=PRE_CYCLE - timedelta(minutes=1),
+    )
+    assert built == [{"readonly": True}]
+    assert len(env.deferrals()) == 1
+
+
 def test_b_resolves_while_paused(tmp_path):
     env = Env(tmp_path)
     _pre_entry(env)

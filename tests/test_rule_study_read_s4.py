@@ -187,6 +187,111 @@ def test_hard_stop_reads_every_resolved_entry_and_drops_pending():
     assert r["dropped"]["pending_at_hard_stop"] == 5 and r["pairs"] == 45
 
 
+# -- the hard-stop cohort (batch review 11) ---------------------------------------------
+# Hard stop: START + 40 weeks = Mon 2027-09-06 (Labor Day), instant 00:00 ET.
+STOP_DAY = date(2027, 9, 6)
+AFTER_STOP_READ = date(2027, 9, 8)  # Wed: last completed session Tue 2027-09-07
+
+
+def _with(defs, legs, extra_defs, extra_legs):
+    return (pd.DataFrame(defs.to_dict("records") + list(extra_defs)),
+            pd.DataFrame(legs.to_dict("records") + list(extra_legs)))
+
+
+def test_hard_stop_instant_is_the_reads_hard_stop():
+    assert rs.hard_stop_date(S4) == STOP_DAY
+    assert rs.hard_stop_instant(S4) == _et(STOP_DAY, 0, 0).to_pydatetime()
+    assert _report(*_study(5), today=STOP_DAY)["hard_stop"] is True
+    assert _report(*_study(5), today=STOP_DAY - timedelta(days=1))["hard_stop"] is False
+
+
+def test_a_post_stop_entry_never_joins_the_cohort_nor_holds_the_freeze():
+    """The reviewer's repro: 45 resolved entries, then a post entry on Tue
+    2027-09-07 (after the stop) whose B opened Wed 09:47. The old read took
+    it into the cohort (46) and pended on its marks; each new extended entry
+    would push the freeze back again."""
+    defs, legs = _study(45)
+    ts = _et(date(2027, 9, 7), 16, 30)
+    defs, legs = _with(defs, legs, [_deferral(99, "opened", sym="LATE", ts=ts, session="post")], [
+        _leg(99, "A", status="open", sym="LATE", ts=ts),
+        _leg(99, "B", status="open", sym="LATE", ts=ts, opened_at=_et(AFTER_STOP_READ, 9, 47)),
+    ])
+    rep = _report(defs, legs, today=AFTER_STOP_READ, closes={"LATE": {"2027-09-07": 100.0}})
+    assert rep["read_point"] is True and rep["read_point_reason"] == "hard stop reached"
+    assert rep["entries"] == 46 and rep["cohort_entries"] == 45
+    assert rep["post_stop_entries_excluded"] == 1 and rep["resolved_after_hard_stop"] == 0
+    assert rep["hard_stop_at"] == _et(STOP_DAY, 0, 0).isoformat()
+    assert "marks_pending" not in rep and rsr.read_pending_reason(rep) is None
+    assert rep["results"]["B"]["pairs"] == 45
+    assert rep["results"]["B"]["exploratory"]["coverage"]["study_entries"] == 45
+    text = rpt.format_report(rep)
+    assert "Hard stop at" in text and "1 entries made after it excluded" in text
+
+
+def test_more_post_stop_entries_change_nothing():
+    defs, legs = _study(45)
+    base = _report(defs, legs, today=AFTER_STOP_READ)
+    for k, day in enumerate((date(2027, 9, 7), date(2027, 9, 8))):
+        ts = _et(day, 8, 0)
+        defs, legs = _with(defs, legs, [_deferral(90 + k, "pending", sym=f"P{k}", ts=ts, session="pre")],
+                           [_leg(90 + k, "A", status="open", sym=f"P{k}", ts=ts)])
+    rep = _report(defs, legs, today=AFTER_STOP_READ)
+    assert rep["post_stop_entries_excluded"] == 2 and rep["cohort_entries"] == 45
+    assert rep["results"]["B"]["mean_d"] == base["results"]["B"]["mean_d"]
+    assert rep["results"]["B"]["dropped"] == base["results"]["B"]["dropped"]
+
+
+def test_a_pre_stop_entry_whose_b_resolved_after_the_stop_is_dropped_as_pending():
+    """Registration: at the hard stop "the cohort is every entry resolved by
+    then; those still pending are dropped and counted". A Fri 2027-09-03 post
+    entry (before the stop) whose B opened Tue 09-07 (after it) was still
+    pending at the stop."""
+    defs, legs = _study(45)
+    ts = _et(date(2027, 9, 3), 16, 30)
+    late = dict(_deferral(98, "opened", sym="EDGE", ts=ts, session="post"),
+                resolved_at=_et(date(2027, 9, 7), 9, 47))
+    defs, legs = _with(defs, legs, [late], [
+        _leg(98, "A", sym="EDGE", ts=ts, net=0.01),
+        _leg(98, "B", sym="EDGE", ts=ts, net=0.03, opened_at=_et(date(2027, 9, 7), 9, 47)),
+    ])
+    rep = _report(defs, legs, today=AFTER_STOP_READ)
+    assert rep["cohort_entries"] == 46 and rep["post_stop_entries_excluded"] == 0
+    assert rep["resolved_after_hard_stop"] == 1
+    r = rep["results"]["B"]
+    assert r["dropped"]["pending_at_hard_stop"] == 1 and r["pairs"] == 45
+    # Resolved before the stop instant: an ordinary pair.
+    defs.loc[defs["symbol"] == "EDGE", "resolved_at"] = _et(date(2027, 9, 3), 23, 0)
+    rep = _report(defs, legs, today=AFTER_STOP_READ)
+    assert rep["resolved_after_hard_stop"] == 0 and rep["results"]["B"]["pairs"] == 46
+
+
+def test_an_unreadable_resolution_time_at_the_hard_stop_is_pending_fail_closed():
+    defs, legs = _study(45)
+    defs.loc[0, "resolved_at"] = pd.NaT
+    rep = _report(defs, legs, today=AFTER_STOP_READ)
+    assert rep["results"]["B"]["dropped"]["pending_at_hard_stop"] == 1 and rep["results"]["B"]["pairs"] == 44
+    # Before the hard stop the planned read point never reads the time.
+    defs80, legs80 = _study(80)
+    defs80.loc[0, "resolved_at"] = pd.NaT
+    assert _report(defs80, legs80)["results"]["B"]["pairs"] == 80
+
+
+def test_80_entries_resolved_before_the_stop_is_still_the_planned_read():
+    defs, legs = _study(80)
+    ts = _et(date(2027, 9, 7), 8, 0)
+    defs, legs = _with(defs, legs, [_deferral(99, "pending", sym="LATE", ts=ts, session="pre")],
+                       [_leg(99, "A", status="open", sym="LATE", ts=ts)])
+    rep = _report(defs, legs, today=AFTER_STOP_READ)
+    assert rep["read_point_reason"] == "planned entries reached and every cohort deferral resolved"
+    assert rep["cohort_entries"] == 80 and rep["post_stop_entries_excluded"] == 1
+
+
+def test_before_the_hard_stop_nothing_is_cut():
+    defs, legs = _study(80)
+    rep = _report(defs, legs)
+    assert "post_stop_entries_excluded" not in rep and "hard_stop_at" not in rep
+
+
 def test_a_post_entry_mark_must_wait_for_the_next_sessions_close():
     """The 80th entry is a post entry on Fri 04-30 (16:30 ET), still open, its B
     opened Mon 05-03 09:47. On the Monday read neither leg has a close later
@@ -479,7 +584,8 @@ def test_store_status_names_match_the_read():
     assert rsr.DEFERRAL_STATUS_OPENED == rss.DEFERRAL_OPENED
     assert set(rsr.DEFERRAL_B_ZERO_STATUSES) == {rss.DEFERRAL_CANCELLED, rss.DEFERRAL_A_EXITED_FIRST}
     assert set(rsr.DEFERRAL_DROPPED_STATUSES) == {rss.DEFERRAL_A_LOST, rss.DEFERRAL_B_UNPRICED,
-                                                  rss.DEFERRAL_B_MISSED_SESSION}
+                                                  rss.DEFERRAL_B_MISSED_SESSION,
+                                                  rss.DEFERRAL_B_MULTIPLE_UNAVAILABLE}
     assert rsr.DEFERRAL_KNOWN_STATUSES == rss.DEFERRAL_STATUSES
 
 

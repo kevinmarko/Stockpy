@@ -239,6 +239,9 @@ from execution.rule_study_read import (  # noqa: E402,F401
     _build_sizing_report,
     _load_sizing,
     _sizing_pending_reason,
+    _cut_at_hard_stop,
+    _hard_stop_disclosure,
+    _coverage_through,
     _sign,
     SLEEVE_BLOCK_NOTE,
     SLEEVE_CONTRADICT_SE,
@@ -574,6 +577,7 @@ def _format_deferral_report(rep: Dict[str, Any]) -> str:
         lines.append("Read point not reached: progress only (no differences, no verdict).")
         return "\n".join(lines)
     lines.append(f"READ POINT ({rep['read_point_reason']}); cohort {rep.get('cohort_entries')} entries.")
+    lines.extend(_hard_stop_lines(rep))
     ag = rep.get("shadow_agreement") or {}
     if ag.get("rate") is None:
         lines.append(f"  Shadow agreement: unavailable ({ag.get('reason')}).")
@@ -656,6 +660,7 @@ def _format_sizing_report(rep: Dict[str, Any]) -> str:
         lines.append("Read point not reached: progress only (no differences, no verdict).")
         return "\n".join(lines)
     lines.append(f"READ POINT ({rep['read_point_reason']}); cohort {rep.get('cohort_entries')} entries.")
+    lines.extend(_hard_stop_lines(rep))
     ag = rep.get("shadow_agreement") or {}
     if ag.get("rate") is None:
         lines.append(f"  Shadow agreement: unavailable ({ag.get('reason')}).")
@@ -707,6 +712,18 @@ def _format_sizing_report(rep: Dict[str, Any]) -> str:
     if rep.get("recommended_arm"):
         lines.append(f"Recommended arm: {rep['recommended_arm']} ({rep.get('adoption_note')}).")
     return "\n".join(lines)
+
+
+def _hard_stop_lines(rep: Dict[str, Any]) -> List[str]:
+    """The S4/S6 hard-stop cohort disclosure (batch review 11); none before it."""
+    if not rep.get("hard_stop_at"):
+        return []
+    line = (f"  Hard stop at {rep['hard_stop_at']}: {rep.get('post_stop_entries_excluded')} entries made "
+            "after it excluded (never measured, never waited on)")
+    if rep.get("resolved_after_hard_stop") is not None:
+        line += (f"; {rep['resolved_after_hard_stop']} cohort deferrals resolved after it "
+                 "(dropped as pending at the hard stop)")
+    return [line + "."]
 
 
 def format_report(rep: Dict[str, Any]) -> str:
