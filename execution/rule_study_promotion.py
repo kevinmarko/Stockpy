@@ -20,6 +20,7 @@ Safety properties (each pinned by ``tests/test_rule_study_promotion.py``):
   the arm measured.
 * A deferral study (S4) has no setting to write: its ADOPT is report-only
   (``manual_adoption``, nothing written, no audit row; :func:`derive_change`).
+  So is an exit-rules study (S5) until its adoption keys exist (D2 S5 PR 3).
 * A sizing study's (S6) arm B writes ``PAPER_PIPELINE_FLAT_PROBE_SIZING=True``
   (every main_pipeline paper BUY sized at the probe; paper only, never the
   advisory path or the Robinhood queue), only while the probe weight and the
@@ -80,6 +81,7 @@ from execution.rule_studies import (
     KIND_DEFERRAL,
     KIND_ENTRY,
     KIND_EXIT,
+    KIND_EXIT_RULES,
     KIND_SIZING,
     PAPER_REGIME_FLOOR_KEY,
     PAPER_REGIME_VETO_KEY,
@@ -326,6 +328,14 @@ def derive_change(study: RuleStudy, arm: str) -> Tuple[Optional[Change], Optiona
                           "regular open; no paper setting switches that, so auto-adoption never writes it; "
                           "the verdict is report-only and adopting it is the operator's call (a code PR "
                           "adding one paper-only PAPER_PIPELINE_* key)")
+        if study.kind == KIND_EXIT_RULES:
+            # S5 (D2 S5 PR 2): no paper setting adds a trailing or a time stop
+            # yet, and none is in ALLOWED_KEYS. Until the adoption keys exist
+            # (PR 3) an ADOPT is a recommendation the operator applies (the S4
+            # rule): S_MANUAL, nothing written, no audit row.
+            return None, (f"{MANUAL_ADOPTION_REASON}: arm {arm} adds an exit rule to the live exits; no paper "
+                          "setting switches it on yet (the adoption keys are D2 S5 PR 3), so auto-adoption "
+                          "never writes it; the verdict is report-only and adopting it is the operator's call")
         if study.kind == KIND_SIZING:
             # S6: arm B is the flat probe weight; its one rule is the
             # paper-only flat-sizing switch (operator answer 4). The control

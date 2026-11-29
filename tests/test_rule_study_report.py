@@ -3033,11 +3033,12 @@ def test_main_on_a_queued_study_that_is_not_active_prints_its_state(capsys):
     out = capsys.readouterr().out
     # S4 is built (D2 PR 2) but not active: queued, nothing to report.
     assert "queued (position 1): queued" in out and "collection_not_built" not in out
-    # S6 is built too (D2 S6 PR 2); S5 is not.
+    # S6 is built too (D2 S6 PR 2), and S5 (D2 S5 PR 2).
     assert rpt.main(["--study", "s6_sizing"]) == 0
     assert "queued (position 2): queued" in capsys.readouterr().out
     assert rpt.main(["--study", "s5_exit_rules"]) == 0
-    assert "collection_not_built" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "queued (position 3): queued" in out and "collection_not_built" not in out
     assert rpt.main(["--study", "s6_sizing", "--json"]) == 0
     [msg] = json.loads(capsys.readouterr().out)
     assert msg["queued"] is True and msg["state"] == "queued" and msg["position"] == 2
@@ -3209,4 +3210,84 @@ def test_main_s6_unreadable_inputs_are_data_unavailable(monkeypatch, tmp_path, c
     assert rpt.main(["--study", sid]) == 2
     out = capsys.readouterr().out
     assert "DATA UNAVAILABLE" in out and needle in out
+    assert not (tmp_path / "rule_studies" / f"{sid}_read.json").exists()
+
+
+# =============================================================================
+# Exit-rules studies (kind="exit_rules", S5; study automation D2 S5 PR 2)
+# =============================================================================
+
+def _s5_cli(monkeypatch, tmp_path, n=120, *, k_act=2.0, today=None, closes_boom=False, **legs_kw):
+    """S5 activated (a record with k_act in a temp OUTPUT_DIR), the synthetic
+    legs of ``tests/test_rule_study_read_s5.py`` behind the store and mirrored
+    real closes. Stored bars and the decision log are never read for this kind."""
+    from data import rule_shadow_store as rss
+    from execution import rule_studies as rs
+    from settings import settings
+    from tests import test_rule_study_read_s5 as s5t
+
+    monkeypatch.setattr(settings, "OUTPUT_DIR", str(tmp_path))
+    q = rs.get_queued("s5_exit_rules")
+    path = rs.activation_path(q.study_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"study_id": q.study_id, "start_date": s5t.START.isoformat(),
+                                "definition_identity": rs.definition_identity(q.definition),
+                                "controls_in_force": {"PAPER_PIPELINE_ATR_STOP_MULTIPLE": k_act}}))
+    legs = s5t._legs(range(n), study=s5t.resolved(k_act), **legs_kw)
+
+    def read_frame(self, *a, **k):
+        ids = k.get("study_ids")
+        return legs if ids is None or q.study_id in ids else legs.iloc[0:0]
+
+    def boom(*a, **k):
+        raise AssertionError("an exit-rules read never loads stored bars or the decision log")
+
+    def closed(ids):
+        if closes_boom:
+            raise RuntimeError("closed trades locked")
+        return s5t._real(legs)
+
+    monkeypatch.setattr(rss.RuleShadowStore, "read_frame", read_frame)
+    monkeypatch.setattr(rpt, "_load_closed_trades", closed)
+    monkeypatch.setattr(rpt, "_load_leg_closes", boom)
+    monkeypatch.setattr(rpt, "_load_entry_decisions", boom)
+    monkeypatch.setattr(rpt, "_today_et", lambda: today or s5t.TODAY)
+    return q.study_id
+
+
+def test_main_s5_progress_prints_only_the_registered_fields(monkeypatch, tmp_path, capsys):
+    sid = _s5_cli(monkeypatch, tmp_path, n=40)
+    assert rpt.main(["--study", sid]) == 0
+    out = capsys.readouterr().out
+    assert "Every arm stops at k_act 2 x ATR" in out and "Entries with legs: 40 / 120 planned." in out
+    assert "divergent pairs B vs A: 40 / 25 needed" in out and "Shadow agreement: 100.0%" in out
+    assert "arm C (treatment): signal exit, fixed ATR stop + 20-session time stop" in out
+    assert "progress only" in out and "mean d" not in out and "verdict:" not in out
+    assert "time stops" not in out and "close reasons" not in out
+    assert not (tmp_path / "rule_studies" / f"{sid}_read.json").exists()
+
+
+def test_main_s5_freezes_the_read_once_and_reports_report_only(monkeypatch, tmp_path, capsys):
+    sid = _s5_cli(monkeypatch, tmp_path)
+    assert rpt.main(["--study", sid, "--json"]) == 0
+    [rep] = json.loads(capsys.readouterr().out)
+    assert rep["kind"] == "exit_rules" and rep["results"]["B"]["verdict"] == "ADOPT"
+    assert rep["results"]["C"]["verdict"] == "KEEP" and rep["recommended_arm"] == "B"
+    assert rep["activation_multiple"] == 2.0 and rep["frozen_read_path"].endswith(f"{sid}_read.json")
+    frozen = (tmp_path / "rule_studies" / f"{sid}_read.json").read_text()
+    assert rpt.main(["--study", sid]) == 0
+    text = capsys.readouterr().out
+    assert "Frozen read of" in text and "verdict: ADOPT" in text and "report-only" in text
+    assert "time stops 120" in text and "marks check B vs A" in text
+    assert (tmp_path / "rule_studies" / f"{sid}_read.json").read_text() == frozen
+
+
+def test_main_s5_pending_prints_no_result(monkeypatch, tmp_path, capsys):
+    from tests import test_rule_study_read_s5 as s5t
+
+    sid = _s5_cli(monkeypatch, tmp_path, today=s5t.LATE, closes_boom=True)
+    assert rpt.main(["--study", sid]) == 2
+    out = capsys.readouterr().out
+    assert "DATA UNAVAILABLE: real main_pipeline closes unreadable" in out and "READ PENDING" in out
+    assert "verdict:" not in out and "mean d" not in out and "exploratory" not in out
     assert not (tmp_path / "rule_studies" / f"{sid}_read.json").exists()

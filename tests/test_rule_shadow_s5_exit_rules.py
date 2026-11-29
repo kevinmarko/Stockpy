@@ -2,10 +2,10 @@
 in the shadow ledger (study automation D2 S5 PR 1,
 ``.claude/study_automation_d2_s5_implementation_plan.md`` sections 2, 3 and 8).
 
-S5 is not activatable in this PR (``KIND_EXIT_RULES`` is not in
-``SUPPORTED_KINDS`` and ``STUDY_QUEUE[2].definition`` is None), so these tests
-build the plan's definition themselves (``s5_definition``, the plan's section
-2.2 table) and patch ``SUPPORTED_KINDS``. Real stores on a temp SQLite file; a
+PR 1 kept S5 unactivatable, so these tests build the plan's definition
+themselves (``s5_definition``, the plan's section 2.2 table); D2 S5 PR 2 moved
+it into ``STUDY_QUEUE[2].definition`` unchanged (pinned equal) and added the
+kind to ``SUPPORTED_KINDS``. Real stores on a temp SQLite file; a
 real ``ExtendedQuoteBook`` over an injected fetch for the extended cycles; the
 real NYSE calendar.
 
@@ -87,7 +87,7 @@ S5 = resolved()
 
 @pytest.fixture(autouse=True)
 def _exit_rules_supported(monkeypatch):
-    # PR 1 runs these tests with the kind patched in; PR 2 supports it (a no-op then).
+    # PR 1 ran these tests with the kind patched in; since PR 2 it is supported (a no-op).
     monkeypatch.setattr(rs, "SUPPORTED_KINDS", rs.SUPPORTED_KINDS | {rs.KIND_EXIT_RULES})
 
 
@@ -201,11 +201,13 @@ def _open(env, sym="AAPL", px=100.0, atr=2.0, at=ENTRY, shadow=SHADOW, studies=N
 
 # -- the registry half ---------------------------------------------------------
 
-def test_s5_stays_collection_not_built_in_pr1():
+def test_s5_is_switched_on_in_pr2_with_this_files_definition():
+    # PR 1 kept S5 collection_not_built; D2 S5 PR 2 adds the kind and moves
+    # this file's definition into the registry unchanged.
     assert rs.KIND_EXIT_RULES == "exit_rules"
-    assert rs.KIND_EXIT_RULES not in ORIGINAL_SUPPORTED_KINDS
+    assert rs.KIND_EXIT_RULES in ORIGINAL_SUPPORTED_KINDS
     q = rs.get_queued("s5_exit_rules")
-    assert q.definition is None and q.waits_for == ("s2_atr_stop",)
+    assert q.definition == s5_definition() and q.waits_for == ("s2_atr_stop",)
 
 
 def test_s5_definition_validates_and_its_resolved_form_too():
@@ -338,8 +340,10 @@ def test_pause_compares_the_live_multiple_with_k_act():
     assert rs.pause_reason(st, _live(None)) == rs.PAUSE_CONTROL_UNAVAILABLE
 
 
-def test_the_real_registry_skips_s5_until_its_kind_is_supported(tmp_path, monkeypatch):
-    monkeypatch.setattr(rs, "SUPPORTED_KINDS", ORIGINAL_SUPPORTED_KINDS)
+def test_a_registry_without_the_kind_skips_s5(tmp_path, monkeypatch):
+    # The fail-safe of a separate kind: a registry (or an old checkout) that
+    # does not support it never runs B or C as copies of A.
+    monkeypatch.setattr(rs, "SUPPORTED_KINDS", ORIGINAL_SUPPORTED_KINDS - {rs.KIND_EXIT_RULES})
     env = Env(tmp_path)
     out = _open(env)
     assert out["unsupported"] == {S5.study_id: "exit_rules"}

@@ -93,6 +93,18 @@ RULE_STUDY_MOVED = (
     # S2/S3 hard-stop cut (operator, 2026-11-29)
     "_cut_sessions_at_hard_stop",
     "_entry_hard_stop_disclosure",
+    # D2 S5 PR 2 (2026-11-29): the S5 exit-rules read
+    "EXIT_RULES_PROGRESS_KEYS",
+    "EXIT_RULES_IDENTITY_KEYS",
+    "_MARK_REL_TOL",
+    "_EXIT_SESSIONS",
+    "_is_exit_rules",
+    "activation_multiple",
+    "_exit_profile_dicts",
+    "_exit_rules_exploratory",
+    "_build_exit_rules_report",
+    "_exit_rules_pending_reason",
+    "_null_top_exploratory",
 )
 ENTRY_DECISION_MOVED = (
     "_ET", "COUNT_HORIZON", "LABEL", "NON_VERDICTS", "RULE_COLUMNS", "STUDIES", "_group_counts",

@@ -1694,19 +1694,24 @@ in that order (`execution/rule_studies.py::STUDY_QUEUE`). The daily rule-evidenc
   - every study it waits for has settled (S5 waits for S2's read and promotion);
   - a slot is free.
 
+  S5 also needs a usable live `PAPER_PIPELINE_ATR_STOP_MULTIPLE`, the multiple it takes at activation
+  (`control_unavailable` below; §3.30).
+
   It gets a write-once record `OUTPUT_DIR/rule_studies/<study>_activation.json`, a push and a draft
   note `<study>_activation_note.md`, which an agent appends to the study file. Collection starts the
   next ET day.
 - **Strict order.** If the head cannot activate, nothing behind it does, and the slot stays empty.
   Since 2026-11-28 (D2 PR 2) **S4 is activatable**: it activates on the first daily pass after a slot
-  frees (today it is `waiting_for_slot` while S2 and S3 collect). S6 and S5 are still
-  `collection_not_built`, and they stay behind S4 until it activates.
+  frees (today it is `waiting_for_slot` while S2 and S3 collect). S6 (D2 S6 PR 2) and S5 (D2 S5 PR 2,
+  2026-11-29) are built too; they stay behind S4 (`queued_behind:s4_extended_hours_entries`) until it
+  activates, then S5 behind S6.
 - **S4's ADOPT is report-only and never "settles".** A frozen S4 read that says ADOPT recommends arm B,
   but no setting can switch extended BUYs off, so the promotion reports `manual_adoption` and writes
   nothing (no audit row). `is_settled(s4_extended_hours_entries)` therefore stays False ("its promotion
   is still pending") forever. That is harmless: nothing waits on S4 (`waits_for` names only S2, for S5),
   and S4's slot frees when its read freezes, whatever the verdict. Applying it is a code PR (one new
-  paper-only `PAPER_PIPELINE_*` key) and the operator's call (§3.28).
+  paper-only `PAPER_PIPELINE_*` key) and the operator's call (§3.28). S5's ADOPT is report-only the
+  same way until its adoption keys exist (D2 S5 PR 3); nothing queues behind S5 (§3.30).
 
 ```bash
 python scripts/rule_study_queue.py --status    # slots and queue, writes nothing
@@ -1719,6 +1724,7 @@ python scripts/rule_study_queue.py --dry-run   # what this pass would activate, 
 | `waiting_for_slot` | Both slots are held by studies still collecting | Nothing; it activates after a read freezes |
 | `waiting_for:s2_atr_stop (...)` | S5 waits for S2's read and promotion to settle | Nothing; or settle S2's promotion (§3.21) |
 | `queued_behind:<head>` | Strict order: the head cannot activate yet | Nothing |
+| `control_unavailable:PAPER_PIPELINE_ATR_STOP_MULTIPLE=<live>` | S5 only: the live ATR multiple it would take at activation is missing, non-numeric, non-finite or <= 0 (for example 0, stops off), so it is held queued rather than activated with nothing to take | Nothing, if the stop is off on purpose. Otherwise restore a usable multiple; S5 then activates at that value on the next daily pass (any usable value is taken) |
 | `activation_unreadable` / `activation_stale` / `activation_orphan` (exit 2) | The activation record cannot be read, the registered definition changed after activation, or a record exists for a study with no code. The study collects nothing and **still holds its slot** | Do not delete the record to "retry". Read it. If the record is damaged, restore it from a backup. If the definition changed on purpose, record a dated note in the study file and decide by hand whether to retire the study (status `closed`) |
 | Push "over the cap" (exit 2) | More studies hold slots than the cap, for example a code change re-based a frozen study | Nothing new activates and nothing is deactivated; fix the registry in a PR |
 
@@ -1833,6 +1839,54 @@ python scripts/rule_study_promotion.py --rollback <id>     # restores the previo
 `--rollback` refuses when the live value no longer equals the value written (someone changed it since):
 then set it by hand in the settings editor (a `DANGEROUS_KEYS` member: it asks for a typed confirmation),
 and update the runtime-flags store override with it.
+
+### 3.30 S5's read and the multiple in force at activation (`kind="exit_rules"`, D2 S5)
+
+S5 (`docs/experiments/s5_exit_rules.md`) is S2's exit study with the arms differing in the exit rule:
+A = the live exits (signal, then the fixed ATR stop), B = A + a trailing stop (high-water mark − k × ATR),
+C = A + a time stop after 20 NYSE sessions. Every main_pipeline entry opens three legs in
+`rule_shadow_legs` at the real fill; the S5 state is on the leg (`high_water_price`,
+`high_water_guard_skips`, `time_stop_due_date`, `time_stop_wait_cycles`, `exit_session`).
+
+**k_act, the multiple in force at activation** (operator answer 1, 2026-11-29). S5 takes whatever
+`PAPER_PIPELINE_ATR_STOP_MULTIPLE` is live when the queue activates it; every arm, and B's trailing
+distance, use it. It is the activation record's `controls_in_force` value
+(`OUTPUT_DIR/rule_studies/s5_exit_rules_activation.json`; the draft note carries it too).
+
+- **Before activation:** the queue holds S5 with `control_unavailable:...` while the live multiple is
+  unusable (§3.27). The detail page shows "the live PAPER_PIPELINE_ATR_STOP_MULTIPLE at activation (now
+  X)", never a fixed value.
+- **After activation:** S5 pauses (`control_setting_changed:PAPER_PIPELINE_ATR_STOP_MULTIPLE=<live> !=
+  arm A <k_act>`: no new legs, open legs keep k_act and still exit) whenever the live multiple differs
+  from k_act, including after an S2 rollback. Restoring k_act resumes it. A record whose recorded value
+  is unusable resolves `activation_unreadable` (§3.27); it is never guessed.
+
+**Where to look.**
+
+```bash
+python scripts/rule_study_queue.py --status                  # S5's queue row (control_unavailable, waiting_for:s2_atr_stop, ...)
+python scripts/rule_study_report.py --study s5_exit_rules    # progress, or the read
+python scripts/rule_study_report.py --study s5_exit_rules --json
+```
+
+**Reading the report.** Before the read point it prints only k_act, each arm's rule, the entries (of
+120), legs per arm by status, the divergent pairs per arm (of the 25 needed), the shadow agreement, weeks
+(of 30) and the guard disclosure. There is **no early read** (operator answer 5): the read point is 120
+entries with 25 divergent pairs for every treatment arm, or the 30-week hard stop. A complete cohort with
+C short of 25 waits for the hard stop, for B too. At the read point:
+
+- At the hard stop the cohort is the entries made by its instant (00:00 ET on the hard-stop date);
+  later ones are excluded and counted (`Hard stop at ...: N entries made after it excluded`).
+- `UNDERPOWERED` for an arm short of 120 entries or 25 divergent pairs at the hard stop; it freezes even
+  with the agreement unavailable.
+- `READ PENDING ... verdict unavailable`: the A-shadow agreement is unavailable (fewer than 10 comparable
+  real closes) for an arm that is not UNDERPOWERED. Nothing measured is printed and nothing is frozen.
+- Frozen (`s5_exit_rules_read.json`): per arm the pairs, mean d (X − A), the 97.5% lower bound, the
+  5th-percentile trades and the verdict (SHADOW_INVALID, UNDERPOWERED, ADOPT, KEEP), then the exploratory
+  lines (closes by session and reason, time stops and their waits, the mark's guard skips, and the
+  non-divergent pairs whose marks differ, which should read 0).
+- **ADOPT is a recommendation only until the adoption keys exist** (D2 S5 PR 3): the promotion prints
+  `manual_adoption` and writes nothing. Never edit `.env` or the runtime flags for it.
 
 ## 4. Contacts
 

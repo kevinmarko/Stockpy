@@ -19,8 +19,12 @@ the daily rule-evidence timer, after the promotion). Strict registration order
 (operator answer 1): the first queued study is due when its collection code
 exists (``rule_studies.collection_ready``), every study it ``waits_for`` has
 settled (read frozen, and its promotion terminal or nothing to adopt), and a
-slot is free. If the head is not due, nothing behind it activates, and the
-slot stays empty. A due study gets a write-once activation record
+slot is free. An exit-rules study (S5) that takes the live ATR multiple at
+activation is also held while that multiple is unusable (``control_unavailable``:
+missing, non-numeric, non-finite or <= 0, e.g. 0 = stops off; S5 operator
+answer N4), so it is never activated with nothing to take; any usable value is
+taken (there is no "differs from 2.5" hold). If the head is not due, nothing
+behind it activates, and the slot stays empty. A due study gets a write-once activation record
 (``rule_studies.activation_path``, a hard-link publish, so it can never be
 overwritten) holding the activation time, ``start_date`` (the ET day after
 it: no partial session), the frozen reads in force, the slots, the registered
@@ -144,11 +148,36 @@ def slot_holders(entries: Optional[List[Dict[str, Any]]] = None) -> List[Dict[st
     return out
 
 
-def plan(*, store: Any = None) -> Dict[str, Any]:
+#: A queue reason (S5, operator answer N4): the live multiple an exit-rules
+#: study would take at activation is unusable, so it is held queued.
+REASON_CONTROL_UNAVAILABLE = "control_unavailable"
+
+
+def _control_unavailable(q: Any, settings_obj: Any) -> Optional[str]:
+    """``control_unavailable:<KEY>=<live>`` when ``q`` is an exit-rules study
+    (S5) whose live ``PAPER_PIPELINE_ATR_STOP_MULTIPLE`` is unusable, else
+    None. Only that kind: no other study takes a value at activation."""
+    defn = getattr(q, "definition", None)
+    if getattr(defn, "kind", None) != rs.KIND_EXIT_RULES:
+        return None
+    if rs.live_deferral_multiple(settings_obj) is not None:
+        return None
+    try:
+        raw = getattr(settings_obj, rs.EXIT_RULES_MULTIPLE_KEY, None)
+    except Exception:  # noqa: BLE001 -- unreadable is unusable
+        raw = None
+    return f"{REASON_CONTROL_UNAVAILABLE}:{rs.EXIT_RULES_MULTIPLE_KEY}={raw!r}"
+
+
+def plan(*, store: Any = None, settings_obj: Any = None) -> Dict[str, Any]:
     """The queue as it stands: ``{"max", "holders", "over_cap", "rows",
     "due"}``. Read-only. ``rows`` (queue order) carry ``study_id``,
     ``position``, ``state``, ``reason``, ``activated_at``, ``start_date``;
-    ``due`` are the queue entries this pass may activate, in order."""
+    ``due`` are the queue entries this pass may activate, in order.
+    ``settings_obj`` (default the live settings) is read for an exit-rules
+    study's ``control_unavailable`` hold only."""
+    if settings_obj is None:
+        from settings import settings as settings_obj  # noqa: PLC0415
     entries = rs.resolved_queue()
     holders = slot_holders(entries)
     free = rs.MAX_ACTIVE_STUDIES - len(holders)
@@ -174,6 +203,9 @@ def plan(*, store: Any = None) -> Dict[str, Any]:
             ok, why = is_settled(w, store=store)
             if not ok:
                 own.append(f"waiting_for:{w} ({why})")
+        held = _control_unavailable(q, settings_obj)
+        if held is not None:
+            own.append(held)
         if free - len(due) <= 0:
             own.append("waiting_for_slot")
         if own:
@@ -325,7 +357,7 @@ def activate_due(*, now: Optional[datetime] = None, dry_run: bool = False,
     try:
         with _queue_lock():
             for _attempt in range(len(rs.STUDY_QUEUE) + 2):
-                p = plan(store=store)
+                p = plan(store=store, settings_obj=settings_obj)
                 out.update(rows=p["rows"], holders=p["holders"], over_cap=p["over_cap"])
                 if p["over_cap"]:
                     out["ok"] = False

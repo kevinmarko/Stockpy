@@ -87,11 +87,18 @@ def _known_read_state(state: Any) -> bool:
         return False
 
 _LEG_STATUSES = ("open", "closed", "row_lost")
-#: Kinds whose ``arms`` are one shared exit rule: the arms differ in entry
-#: timing (deferral, S4) or weight (sizing, S6), described by ``arm_labels``.
-_LABELLED_KINDS = ("deferral", "sizing")
+#: Kinds whose arms are described in words by ``arm_labels``: the arms differ
+#: in entry timing (deferral, S4), weight (sizing, S6) or exit rule
+#: (exit_rules, S5).
+_LABELLED_KINDS = ("deferral", "sizing", "exit_rules")
+#: Of those, the kinds whose ``arms`` are one shared exit rule kept for the
+#: identity (the legs stop at the LIVE multiple): no ATR multiple is shown. An
+#: exit-rules study's multiple is real (every arm stops at k_act), so it stays.
+_NO_MULTIPLE_KINDS = ("deferral", "sizing")
 #: A deferral study's entry-row fields withheld before the read (:func:`_withheld_fields`).
 _DEFERRAL_WITHHELD = ("arms_with_leg", "counts", "per_arm")
+#: An exit-rules study's (S5) entry-row fields withheld before the read.
+_EXIT_RULES_WITHHELD = ("counts", "per_arm")
 _WITHHELD_GENERIC = (
     "Before the frozen read, an entry shows only how many of its legs are open, closed "
     "or lost, never which arm closed (pre-registration: no peeking)."
@@ -172,6 +179,22 @@ def _kind(study: Any) -> str:
     return str(getattr(study, "kind", None) or "exit")
 
 
+def _pending_multiple_note() -> str:
+    """What a queued exit-rules study's (S5) arms will stop at: the live ATR
+    multiple in force at activation, with today's live value (read from
+    settings; "unavailable" when it is unusable, the queue's
+    ``control_unavailable`` hold). Never the registration's nominal value."""
+    live: Optional[float] = None
+    try:
+        from execution import rule_studies as _registry  # noqa: PLC0415
+
+        live = _registry.live_deferral_multiple()
+    except Exception:  # noqa: BLE001 -- unavailable, never guessed
+        logger.warning("rule_study_lab: live multiple unavailable", exc_info=True)
+    now = f"now {live:g}" if live is not None else "now unavailable"
+    return f"the live PAPER_PIPELINE_ATR_STOP_MULTIPLE at activation ({now})"
+
+
 def _arm_rows(study: Any) -> List[Dict[str, Any]]:
     """One row per arm: its value(s) and what it changes versus the control.
 
@@ -180,10 +203,17 @@ def _arm_rows(study: Any) -> List[Dict[str, Any]]:
     shared exit rule kept for the identity (the legs stop at the LIVE multiple),
     so ``atr_stop_multiple`` is null there and ``label`` carries what the arm
     does, from the registry's ``arm_labels`` (null when the registry has none,
-    never a guessed description)."""
+    never a guessed description). An exit-rules study (S5) is labelled too,
+    and keeps ``atr_stop_multiple``: every arm stops at k_act, the live
+    multiple in force at activation. Before activation (a queued definition
+    with ``multiple_at_activation``) k_act is not known yet, so it is null and
+    ``multiple_note`` says why (never the registration's nominal 2.5)."""
     control = getattr(study, "control_arm", "A")
     kind = _kind(study)
     timing_or_weight = kind in _LABELLED_KINDS
+    no_multiple = kind in _NO_MULTIPLE_KINDS
+    pending_k = (kind == "exit_rules" and bool(getattr(study, "multiple_at_activation", False))
+                 and getattr(study, "start_date", None) is None)
     labels = dict(getattr(study, "arm_labels", {}) or {})
     rows: List[Dict[str, Any]] = []
     profiles = dict(getattr(study, "entry_profiles", {}) or {})
@@ -192,11 +222,13 @@ def _arm_rows(study: Any) -> List[Dict[str, Any]]:
         row: Dict[str, Any] = {
             "arm": arm,
             "is_control": arm == control,
-            "atr_stop_multiple": None if timing_or_weight else _finite(study.arms[arm]),
+            "atr_stop_multiple": None if (no_multiple or pending_k) else _finite(study.arms[arm]),
             "label": label if isinstance(label, str) and label.strip() else None,
             "entry_rules": None,
             "differs_by": None,
         }
+        if pending_k:
+            row["multiple_note"] = _pending_multiple_note()
         prof = profiles.get(arm)
         if prof is not None:
             row["entry_rules"] = {
@@ -213,7 +245,8 @@ def _arm_rows(study: Any) -> List[Dict[str, Any]]:
     by_arm = {r["arm"]: r for r in rows}
     ctrl = by_arm.get(control)
     if timing_or_weight:
-        # The one difference is the entry timing (S4) or the weight (S6), in words.
+        # The one difference is the entry timing (S4), the weight (S6) or the
+        # exit rule (S5; every arm shares the multiple), in words.
         for r in rows:
             if not r["is_control"] and r["label"] is not None and ctrl is not None:
                 r["differs_by"] = (f"{r['label']} (control: {ctrl['label']})" if ctrl["label"] is not None
@@ -361,11 +394,19 @@ def _withheld_fields(study: Any, frozen: bool) -> List[str]:
     (``docs/experiments/s4_extended_hours_entries.md`` reading 14). A sizing
     study's (S6) two legs are the same shadow leg (same entry, exits and
     status), so their counts say nothing arm-specific; its weights and
-    per-entry divergence are never in this payload."""
+    per-entry divergence are never in this payload. An exit-rules study (S5)
+    also withholds ``counts``: B's trailing stop and C's time stop can only
+    close a leg at or before A's exit, so an entry with some legs closed and
+    some open names a divergent pair and which way it went before the read
+    (its registration shows only the aggregate per-arm counts and divergent
+    totals before the read, line 133). Every entry opens all three legs at
+    once, so ``arms_with_leg`` says nothing arm-specific and stays."""
     if frozen:
         return []
     if _kind(study) == "deferral":
         return list(_DEFERRAL_WITHHELD)
+    if _kind(study) == "exit_rules":
+        return list(_EXIT_RULES_WITHHELD)
     return ["per_arm"]
 
 
@@ -380,6 +421,12 @@ def _withheld_reason(study: Any) -> str:
                 "never which arm closed. Both arms are the same leg at different weights; the weights and "
                 "each entry's divergence stay out until the read (pre-registration: no peeking; progress "
                 "shows only the divergent count).")
+    if _kind(study) == "exit_rules":
+        return ("Before the frozen read, an entry shows only its symbol, entry time and that every arm has a "
+                "leg. A trailing or time stop can only close a leg at or before the control's exit, so how many "
+                "of an entry's legs are open or closed would show which entries diverged and how, before the "
+                "read; those counts stay withheld with every per-arm status (pre-registration: no peeking; "
+                "progress shows only the registered per-arm counts and divergent totals).")
     return _WITHHELD_GENERIC
 
 

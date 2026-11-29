@@ -13,6 +13,7 @@ import { useApi } from "../hooks/useApi";
 import { useAutoPoll } from "../hooks/useAutoPoll";
 import { fmtPct } from "../format";
 import { theme } from "../theme";
+import { exitRuleText } from "../ruleStudyRules";
 import { ErrorState, InfoTip, Loading, Notice } from "./ui";
 
 /**
@@ -388,7 +389,7 @@ function ExitStudyCard({ study: s }: { study: ReadableStudy }) {
   );
 }
 
-function ArmRow({ arm, r, level }: { arm: string; r: RuleStudyArmResult; level: number | null }) {
+function ArmRow({ arm, r, level, label }: { arm: string; r: RuleStudyArmResult; level: number | null; label?: string }) {
   const lbText =
     r.lower_bound == null
       ? "unavailable"
@@ -397,7 +398,7 @@ function ArmRow({ arm, r, level }: { arm: string; r: RuleStudyArmResult; level: 
   return (
     <tr data-testid={`rule-study-arm-${arm}`}>
       <td>
-        {arm} ({r.multiple})
+        {arm} ({label ?? r.multiple})
         {r.row_lost_warning && (
           <InfoTip triggerClassName="chip" triggerStyle={{ marginLeft: 4 }} content="Too many legs lost their rows for this arm or the control: read with caution.">
             row loss
@@ -427,6 +428,12 @@ export function FrozenResults({ study: s }: { study: ReadableStudy }) {
   const fr = s.frozen_read;
   const results = fr?.results ?? null;
   const p = s.preregistered;
+  // An exit-rules study (S5): every arm shares k_act, so an arm is named by its rule, not a multiple.
+  const exitRules = s.kind === "exit_rules";
+  const armName = (arm: string, multiple: number | null | undefined): string =>
+    exitRules
+      ? `${exitRuleText(p.exit_profiles?.[arm])}, ${multiple ?? "unavailable"}×`
+      : String(multiple ?? "unavailable");
   let body: ReactNode;
   if (!fr || !results || Object.keys(results).length === 0) {
     body = <div className="empty">The frozen read carries no per-arm results.</div>;
@@ -436,7 +443,7 @@ export function FrozenResults({ study: s }: { study: ReadableStudy }) {
         <table className="table" style={{ width: "100%", fontSize: "var(--t-caption)" }} data-testid={`rule-study-verdicts-${s.study_id}`}>
           <thead>
             <tr>
-              <th style={{ textAlign: "left" }}>Arm (stop multiple)</th>
+              <th style={{ textAlign: "left" }}>{exitRules ? "Arm (exit rule, stop multiple)" : "Arm (stop multiple)"}</th>
               <th style={{ textAlign: "right" }}>Divergent / pairs</th>
               <th style={{ textAlign: "right" }}>Mean d vs {p.control_arm}</th>
               <th style={{ textAlign: "right" }}>Lower bound (level)</th>
@@ -447,7 +454,7 @@ export function FrozenResults({ study: s }: { study: ReadableStudy }) {
           </thead>
           <tbody>
             {Object.entries(results).map(([arm, r]) => (
-              <ArmRow key={arm} arm={arm} r={r} level={r.lower_bound_level ?? null} />
+              <ArmRow key={arm} arm={arm} r={r} level={r.lower_bound_level ?? null} label={exitRules ? armName(arm, r.multiple) : undefined} />
             ))}
           </tbody>
         </table>
@@ -469,9 +476,11 @@ export function FrozenResults({ study: s }: { study: ReadableStudy }) {
       {body}
       <div style={{ marginTop: "var(--s-2)", fontSize: "var(--t-caption)", color: theme.textPrimary }} data-testid={`rule-study-recommended-${s.study_id}`}>
         {rec != null
-          ? `Recommended arm: ${rec} (${p.arms[rec] ?? "unavailable"}). The operator decides.`
+          ? `Recommended arm: ${rec} (${armName(rec, p.arms[rec])}). The operator decides.`
           : allMeasured
-            ? `No arm is recommended: keep the control value (arm ${p.control_arm} = ${p.arms[p.control_arm] ?? "unavailable"}). The operator decides.`
+            ? exitRules
+              ? `No arm is recommended: keep the live exits (arm ${p.control_arm}, ${armName(p.control_arm, p.arms[p.control_arm])}). The operator decides.`
+              : `No arm is recommended: keep the control value (arm ${p.control_arm} = ${p.arms[p.control_arm] ?? "unavailable"}). The operator decides.`
             : "No arm is recommended: the read did not measure every arm (see each arm's reason), so it reaches no conclusion. The operator decides."}
       </div>
     </div>

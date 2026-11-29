@@ -269,3 +269,36 @@ from activation.
     (the high-water mark and its time, the guard skips, the time-stop due date and waits, the close's
     session) exist. The study stays `collection_not_built` until D2 S5 PR 2 adds the read and switches
     the kind on; the adoption keys are D2 S5 PR 3.
+- 2026-11-29, later: **read, card, switch-on (study automation D2 S5 PR 2)**, before activation (no
+  S5 data read, and none exists: the study is still queued). Nothing above is edited by this note.
+  - **Built and activatable.** The `exit_rules` kind is in `SUPPORTED_KINDS` and this study's definition
+    is `STUDY_QUEUE[2].definition` (the plan's section 2.2 table, unchanged from the PR 1 tests: arms
+    A/B/C at the nominal 2.5 for the identity, `multiple_at_activation`, B = trailing, C = the 20-session
+    time stop, 120 entries, 25 divergent pairs per arm, 30 weeks, agreement 0.90 on 10 comparable
+    closes, one-sided alpha 0.025, 10,000 draws, seed 20261127). Its arm labels name the rule only
+    ("fixed ATR stop", "fixed ATR stop + trailing stop", "fixed ATR stop + 20-session time stop"); the
+    multiple is shown from the payload. The live queue reports it `queued_behind:s4_extended_hours_entries`.
+  - **When it activates.** After S4 and S6 (strict order), once S2 has settled (`waits_for`) and a slot
+    is free, and never while the live `PAPER_PIPELINE_ATR_STOP_MULTIPLE` is unusable (missing,
+    non-numeric, non-finite or <= 0): the queue then reports
+    `control_unavailable:PAPER_PIPELINE_ATR_STOP_MULTIPLE=<live>` and holds it (operator answer N4). Any
+    usable value is taken as k_act; there is no "differs from 2.5" hold.
+  - **The read** (`execution/rule_study_read.py::_build_exit_rules_report`, printed by
+    `scripts/rule_study_report.py`): as registered under "One fixed-horizon read" and "Decision rule",
+    with the 2026-11-29 readings. Before the read point it shows only the entries, legs per arm by
+    status, the divergent pairs per arm, the shadow agreement, weeks, the hard stop, the guard
+    disclosure and k_act. The read point is 120 entries with 25 divergent pairs for every treatment arm,
+    or the hard stop; there is no early read, so a complete cohort with C short of 25 waits for the
+    hard stop for B too. At the hard stop the cohort is cut at its instant with the shared helpers
+    (`hard_stop_at`, `post_stop_entries_excluded`). Verdicts per arm in the order SHADOW_INVALID,
+    UNDERPOWERED (frozen even with the agreement unavailable), pending, ADOPT, KEEP; two ADOPT arms
+    recommend the higher lower bound. A pending read prints no result, and the exploratory block
+    (closes by session and by reason, time stops and waits, the mark's guard skips, non-divergent pairs
+    whose marks differ) appears only in the frozen read. The frozen read is stale if the arms, the exit
+    profiles, the activation decision or k_act change.
+  - **Adoption is report-only until the keys exist** (D2 S5 PR 3): an ADOPT is recorded as
+    `manual_adoption` and nothing is written.
+  - **The detail page** (`GET /strategy/rule-studies/s5_exit_rules/detail`) withholds each entry's leg
+    counts before the read, as well as every per-arm status: B and C can only close at or before A, so
+    an entry with some legs closed and some open would name a divergent pair. Before activation the arm
+    rows show no multiple, only "the live PAPER_PIPELINE_ATR_STOP_MULTIPLE at activation (now X)".

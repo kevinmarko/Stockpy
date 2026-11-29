@@ -47,6 +47,10 @@ function stateTone(state: string): string {
 export function queueReasonLabel(code: string): string {
   if (code === "collection_not_built") return "Its collection code is not built yet";
   if (code === "waiting_for_slot") return "Waiting for a free slot (every slot is held)";
+  if (code.startsWith("control_unavailable:")) {
+    // S5 takes the live multiple at activation: held while that value is unusable (e.g. 0, stops off).
+    return `Held: the live setting it would take at activation is unusable (${code.slice("control_unavailable:".length)}); any usable value is taken`;
+  }
   if (code.startsWith("queued_behind:")) {
     return `Behind ${code.slice("queued_behind:".length)} in the queue (studies start in registered order)`;
   }

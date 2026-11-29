@@ -352,6 +352,34 @@ def test_shadow_exit_study_entries_unit_progress_null():
     assert _row(out, "shadow/s2_atr_stop/A")["status"] == "control"
 
 
+def test_an_activated_s5_appears_as_three_shadow_arms_without_outcomes():
+    """D2 S5 PR 2: S5's card (kind exit_rules, every arm at k_act) adds three
+    shadow-arm rows on its own: counts and the planned n only, no metric."""
+    card = {
+        "study_id": "s5_exit_rules", "doc_path": "docs/experiments/s5_exit_rules.md", "kind": "exit_rules",
+        "preregistered": {"arms": {"A": 2.0, "B": 2.0, "C": 2.0}, "control_arm": "A",
+                          "starts_at": "2028-03-04T05:00:00+00:00", "activation_multiple": 2.0,
+                          "exit_profiles": {"A": {"trailing": False, "time_stop_sessions": None},
+                                            "B": {"trailing": True, "time_stop_sessions": None},
+                                            "C": {"trailing": False, "time_stop_sessions": 20}}},
+        "paused": False, "pause_reason": None, "read_state": "collecting", "read_state_detail": None,
+        "progress": {"legs_per_arm": {a: {"total": 12, "open": 9, "closed": 3, "row_lost": 0} for a in "ABC"}},
+        "sample_eta": {"unit": "entries", "planned_n_field": "planned_entries", "study": {},
+                       "arms": {a: _eta_row("entries", 12, 120, is_control=a == "A") for a in "ABC"}},
+        "frozen_read": None,
+    }
+    out = _build(rule_studies=_rule_studies(_s2_card(), card))
+    rows = {a: _row(out, f"shadow/s5_exit_rules/{a}") for a in "ABC"}
+    assert rows["A"]["status"] == "control"
+    for arm in "BC":
+        r = rows[arm]
+        assert r["family"] == "shadow_arm" and r["group"] == "s5_exit_rules" and r["ledger"] == "shadow"
+        assert (r["n_closed"], r["n_open"], r["n_needed"], r["n_unit"]) == (3, 9, 120, "entries")
+        assert r["win_rate"] is None and r["expectancy_pct"] is None and r["progress"] is None
+        assert r["control"]["sleeve_id"] == "shadow/s5_exit_rules/A" and r["control"]["excess_pct"] is None
+        assert "frozen read" in r["metrics_reason"]
+
+
 def test_days_unit_gives_null_progress():
     card = _s3_card()
     card["sample_eta"]["arms"]["B"] = _eta_row("sessions", 20, 60)

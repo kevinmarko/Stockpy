@@ -92,7 +92,7 @@ def _rows(out):
 # The registered queue
 # ---------------------------------------------------------------------------
 
-def test_the_queue_is_s4_s6_s5_in_order_and_only_s4_and_s6_are_built():
+def test_the_queue_is_s4_s6_s5_in_order_and_all_three_are_built():
     qs = sorted(rs.STUDY_QUEUE, key=lambda q: q.position)
     assert [(q.study_id, q.position) for q in qs] == [
         ("s4_extended_hours_entries", 1), ("s6_sizing", 2), ("s5_exit_rules", 3)]
@@ -100,9 +100,9 @@ def test_the_queue_is_s4_s6_s5_in_order_and_only_s4_and_s6_are_built():
         doc = (REPO / q.doc_path).read_text(encoding="utf-8")
         assert f"OUTPUT_DIR/rule_studies/{q.study_id}_read.json" in doc  # the id is the registered stem
         assert "QUEUED" in doc
-        # D2 builds each study's collection code: S4's (D2 PR 2) and S6's (D2 S6 PR 2)
-        # are built, S5's is not.
-        assert (q.definition is not None) == (q.study_id in ("s4_extended_hours_entries", "s6_sizing"))
+        # D2 builds each study's collection code: S4's (D2 PR 2), S6's (D2 S6 PR 2)
+        # and S5's (D2 S5 PR 2).
+        assert q.definition is not None and rs.collection_ready(q)
         assert q.registered_on == date(2026, 11, 27)
     assert dict((q.study_id, q.waits_for) for q in qs) == {
         "s4_extended_hours_entries": (), "s6_sizing": (), "s5_exit_rules": ("s2_atr_stop",)}
@@ -151,8 +151,23 @@ def test_no_record_means_not_active_and_no_file_is_read_without_a_definition(mon
     assert [s.study_id for s in rs.active_studies()] == ["s2_atr_stop", "s3_entry_rules"]
     assert rs.get_study("s4_extended_hours_entries") is None
     assert rs.get_queued("s4_extended_hours_entries") is not None
+    assert [r["reason"] for r in rs.resolved_queue()] == [None, None, None]
+    # Every queue entry has a definition, so each record is looked up (none: not active).
+    looked = []
+    real = rs.read_activation
+
+    def spy(study_id, *a, **k):
+        looked.append(study_id)
+        return real(study_id, *a, **k)
+
+    monkeypatch.setattr(rs, "read_activation", spy)
+    assert rs.activated_studies() == ()
+    assert looked == ["s4_extended_hours_entries", "s6_sizing", "s5_exit_rules"]
+
+
+def test_no_file_is_read_for_a_queue_entry_without_a_definition(monkeypatch):
+    queue_with(monkeypatch, rs.STUDY_QUEUE[0].definition, rs.STUDY_QUEUE[1].definition)  # S5: None
     assert [r["reason"] for r in rs.resolved_queue()] == [None, None, "collection_not_built"]
-    # S4 and S6 have a definition, so their records are looked up (none: not active); S5 has none: no read.
     looked = []
     real = rs.read_activation
 
@@ -203,7 +218,8 @@ def test_an_unusable_record_collects_nothing_and_holds_a_slot(monkeypatch, conte
     assert _rows(out)["s6_sizing"]["state"] == rs.QSTATE_QUEUED
 
 
-def test_a_record_for_a_study_without_a_definition_is_an_orphan():
+def test_a_record_for_a_study_without_a_definition_is_an_orphan(monkeypatch):
+    queue_with(monkeypatch, rs.STUDY_QUEUE[0].definition, rs.STUDY_QUEUE[1].definition)  # S5: None
     path = rs.activation_path("s5_exit_rules")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"study_id": "s5_exit_rules", "start_date": "2027-05-08"}))
@@ -475,7 +491,8 @@ def test_cli_status_writes_nothing_and_exit_codes(monkeypatch, capsys, tmp_path)
     cli = importlib.import_module("scripts.rule_study_queue")
     assert cli.main(["--status"]) == 0
     text = capsys.readouterr().out
-    assert "2 of 2 held" in text and "collection_not_built" in text
+    assert "2 of 2 held" in text and "queued_behind:s4_extended_hours_entries" in text
+    assert "collection_not_built" not in text  # every queued study is built (D2 S5 PR 2)
     assert not (tmp_path / "rule_studies").exists()
     path = rs.activation_path("s6_sizing")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -582,3 +599,140 @@ def test_s6_activates_behind_s4_and_its_first_shadow_cycle_collects(tmp_path, mo
     assert sorted(legs.index) == ["A", "B"]
     sz = env.store.read_sizing(st.study_id)
     assert len(sz) == 1 and sz.iloc[0]["w_a"] == 0.03 and abs(sz.iloc[0]["w_b"] - 0.008) < 1e-12
+
+
+# ---------------------------------------------------------------------------
+# S5 switched on (study automation D2 S5 PR 2)
+# ---------------------------------------------------------------------------
+
+#: The day after S4 and S6 activated, once both their reads froze: S5 is the head.
+LATER = datetime(2028, 3, 3, 23, 15, tzinfo=timezone.utc)
+
+
+def _s5_head(monkeypatch, *, k=2.0):
+    """S4 and S6 activate (S2's and S3's reads frozen), then their reads
+    freeze too: every slot is free and S5 heads the queue. The live ATR
+    multiple is ``k``."""
+    from settings import settings
+
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_ATR_STOP_MULTIPLE", k)
+    write_frozen(S2)
+    write_frozen(S3)
+    assert rq.activate_due(now=NOW, notifier=_Push())["activated"] == ["s4_extended_hours_entries", "s6_sizing"]
+    write_frozen(rs.get_study("s4_extended_hours_entries"))
+    write_frozen(rs.get_study("s6_sizing"))
+    assert rq.slot_holders() == []
+
+
+def test_s5_is_reported_queued_behind_s4_on_the_real_queue():
+    rows = {r["study_id"]: r for r in rq.plan()["rows"]}
+    assert rows["s5_exit_rules"]["state"] == rs.QSTATE_QUEUED
+    assert rows["s5_exit_rules"]["reason"] == "queued_behind:s4_extended_hours_entries"
+
+
+@pytest.mark.parametrize("s2_state,terminal,settled", [
+    ("not_frozen", None, False),
+    ("adopt_pending", None, False),
+    ("nothing_to_adopt", None, True),
+    ("adopt_pending", "applied", True),
+    ("adopt_pending", "rolled_back", True),
+    ("adopt_pending", "expired", True),
+])
+def test_s5_waits_for_s2_to_settle_in_each_state(monkeypatch, s2_state, terminal, settled):
+    _s5_head(monkeypatch)
+    path = Path(__import__("execution.rule_study_read", fromlist=["x"]).frozen_read_path(S2))
+    if s2_state == "not_frozen":
+        path.unlink()
+    elif s2_state == "adopt_pending":
+        write_frozen(S2, recommended_arm="B")
+    store = _Store({"s2_atr_stop": {"id": 7, "status": terminal}} if terminal else {})
+    out = rq.activate_due(now=LATER, notifier=_Push(), store=store)
+    row = _rows(out)["s5_exit_rules"]
+    if settled:
+        assert out["activated"] == ["s5_exit_rules"] and row["state"] == rq.ROW_ACTIVATED_NOW
+    else:
+        assert out["activated"] == [] and not rs.activation_path("s5_exit_rules").exists()
+        assert row["reason"].startswith("waiting_for:s2_atr_stop (")
+        assert ("its read is not frozen" if s2_state == "not_frozen" else "its promotion is still pending") \
+            in row["reason"]
+
+
+def test_s5_activates_at_the_live_multiple_and_its_legs_open_at_it(tmp_path, monkeypatch):
+    """Operator answer 1: the live multiple in force at activation (2.0 here,
+    not the registration's 2.5) is recorded, every resolved arm takes it, and
+    the first shadow cycle opens all three legs at it."""
+    from tests.test_rule_shadow_s5_exit_rules import ENTRY, SHADOW, Env, _live, row
+
+    _s5_head(monkeypatch, k=2.0)
+    out = rq.activate_due(now=LATER, notifier=_Push())
+    assert out["activated"] == ["s5_exit_rules"]
+    rec = json.loads(rs.activation_path("s5_exit_rules").read_text())
+    q = rs.get_queued("s5_exit_rules")
+    assert rec["definition_identity"] == rs.definition_identity(q.definition)
+    assert rec["definition_identity"]["arms"] == {"A": 2.5, "B": 2.5, "C": 2.5}  # nominal: the identity
+    assert rec["controls_in_force"]["PAPER_PIPELINE_ATR_STOP_MULTIPLE"] == 2.0
+    assert "k_act" not in rec  # k_act IS the recorded control value, nothing new is written
+    st = rs.get_study("s5_exit_rules")
+    assert st.kind == rs.KIND_EXIT_RULES and st.start_date == date(2028, 3, 4) and rs.is_supported_kind(st)
+    assert dict(st.arms) == {"A": 2.0, "B": 2.0, "C": 2.0}
+    assert st.activation_controls["PAPER_PIPELINE_ATR_STOP_MULTIPLE"] == 2.0
+    assert rs.pause_reason(st, _live(mult=2.0)) is None
+    assert rs.pause_reason(st, _live(mult=2.5)).startswith("control_setting_changed")
+    assert len(rq.slot_holders()) == 1
+    # The draft note carries k_act too (written before any data).
+    note = rs.activation_path("s5_exit_rules").with_name("s5_exit_rules_activation_note.md").read_text()
+    assert "`PAPER_PIPELINE_ATR_STOP_MULTIPLE` = 2.0" in note
+
+    st = replace(st, start_date=date(2026, 12, 1))  # the collection fixture's calendar
+    (tmp_path / "db").mkdir()
+    env = Env(tmp_path / "db", live=_live(mult=2.0))
+    env.entry("AAPL", ENTRY)
+    res = env.cycle(SHADOW, rows=[row("AAPL")], studies=[st])
+    assert res["studies"][st.study_id]["opened"] == 3
+    legs = env.legs(st.study_id)
+    assert sorted(legs.index) == ["A", "B", "C"] and set(legs["atr_multiple"]) == {2.0}
+
+
+@pytest.mark.parametrize("bad", [0, 0.0, -1.0, None, float("nan"), True])
+def test_control_unavailable_holds_s5_while_the_live_multiple_is_unusable(monkeypatch, bad):
+    """Operator answer N4: never activated with nothing to take. Any usable
+    value is taken (there is no "differs from 2.5" hold)."""
+    from settings import settings
+
+    _s5_head(monkeypatch)
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_ATR_STOP_MULTIPLE", bad)
+    out = rq.activate_due(now=LATER, notifier=_Push())
+    row = _rows(out)["s5_exit_rules"]
+    assert out["activated"] == [] and row["state"] == rs.QSTATE_QUEUED
+    assert row["reason"] == f"control_unavailable:PAPER_PIPELINE_ATR_STOP_MULTIPLE={bad!r}"
+    assert not rs.activation_path("s5_exit_rules").exists()
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_ATR_STOP_MULTIPLE", 3.5)
+    assert rq.activate_due(now=LATER, notifier=_Push())["activated"] == ["s5_exit_rules"]
+    assert dict(rs.get_study("s5_exit_rules").arms) == {"A": 3.5, "B": 3.5, "C": 3.5}
+
+
+def test_control_unavailable_is_for_the_exit_rules_kind_only(monkeypatch):
+    from settings import settings
+
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_ATR_STOP_MULTIPLE", 0.0)
+    write_frozen(S3)  # one slot: S4 (deferral) is due; its own pause handles the multiple
+    out = rq.activate_due(now=NOW, notifier=_Push())
+    assert out["activated"] == ["s4_extended_hours_entries"]
+    assert "control_unavailable" not in (_rows(out)["s6_sizing"]["reason"] or "")
+    assert rq._control_unavailable(rs.get_queued("s6_sizing"), settings) is None
+    assert rq._control_unavailable(rs.get_queued("s5_exit_rules"), settings).startswith("control_unavailable:")
+
+
+def test_the_activation_record_with_an_unusable_multiple_is_unreadable_not_guessed(monkeypatch):
+    """A hand-made record whose recorded multiple is unusable (the queue
+    never writes one): the entry holds a slot and collects nothing."""
+    _s5_head(monkeypatch)
+    rq.activate_due(now=LATER, notifier=_Push())
+    path = rs.activation_path("s5_exit_rules")
+    rec = json.loads(path.read_text())
+    rec["controls_in_force"]["PAPER_PIPELINE_ATR_STOP_MULTIPLE"] = 0.0
+    path.write_text(json.dumps(rec))
+    r = next(e for e in rs.resolved_queue() if e["queued"].study_id == "s5_exit_rules")
+    assert r["state"] == rs.QSTATE_UNREADABLE and "unusable" in r["reason"]
+    assert rs.get_study("s5_exit_rules") is None
+    assert "s5_exit_rules" in [h["study_id"] for h in rq.slot_holders()]

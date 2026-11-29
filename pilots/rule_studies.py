@@ -40,6 +40,12 @@ exactly the registered fields (entries counted, legs per arm by status, the
 divergent count -- weights only --, weeks elapsed, the read point); every
 other progress key is null (no agreement rate, no d, no weight sums).
 
+An exit-rules study (S5, ``kind="exit_rules"``) reads like an exit study (the
+legs and the real closes; its progress is S2's block plus ``hard_stop`` and
+``activation_multiple``, k_act, the multiple every arm stops at). Its
+``preregistered`` adds each arm's ``exit_profiles`` and ``multiple_at_activation``;
+its frozen file is checked against the exit-rules identity keys too.
+
 ``queue`` / ``slots`` (:func:`queue_block`): the rule-study queue
 (``execution.rule_study_queue.plan``, read-only) -- each queued study's state
 and reasons in registered order, any activation record's time and start date,
@@ -392,6 +398,27 @@ def _preregistered_core(study: Any) -> Dict[str, Any]:
             "bootstrap_draws": int(study.bootstrap_draws),
             "bootstrap_seed": int(study.bootstrap_seed),
         }
+    if _is_exit_rules(study):
+        from execution import rule_study_read as rsr
+
+        return {
+            "start_date": study.start_date.isoformat(),
+            # Every arm at k_act (the resolved study), never the registration's nominal 2.5.
+            "arms": {str(k): float(v) for k, v in sorted(study.arms.items())},
+            "control_arm": study.control_arm,
+            "control_setting": study.control_setting,
+            "exit_profiles": dict(sorted(rsr._exit_profile_dicts(study).items())),
+            "multiple_at_activation": bool(study.multiple_at_activation),
+            "activation_multiple": rsr.activation_multiple(study),
+            "planned_entries": int(study.planned_entries),
+            "min_divergent": int(study.min_divergent),
+            "hard_stop_weeks": int(study.hard_stop_weeks),
+            "min_shadow_agreement": float(study.min_shadow_agreement),
+            "min_comparable_closes": int(study.min_comparable_closes),
+            "one_sided_alpha": float(study.one_sided_alpha),
+            "bootstrap_draws": int(study.bootstrap_draws),
+            "bootstrap_seed": int(study.bootstrap_seed),
+        }
     if _is_deferral(study):
         return {
             "start_date": study.start_date.isoformat(),
@@ -459,6 +486,10 @@ def _is_sizing(study: Any) -> bool:
     return str(getattr(study, "kind", None) or "exit") == "sizing"
 
 
+def _is_exit_rules(study: Any) -> bool:
+    return str(getattr(study, "kind", None) or "exit") == "exit_rules"
+
+
 # A deferral study's (S4) progress block before a frozen read: exactly the
 # registered fields (reading 14: extended entries counted, legs per arm by
 # status, weeks elapsed, the read point, the pending-B count), never an
@@ -474,6 +505,11 @@ _DEFERRAL_PROGRESS_KEYS = ("entries", "legs_per_arm", "weeks_elapsed", "read_poi
 # the common shape are null.
 _SIZING_PROGRESS_KEYS = ("entries", "legs_per_arm", "divergent_pairs_in_cohort", "weeks_elapsed", "read_point",
                          "read_point_reason", "hard_stop")
+
+# An exit-rules study's (S5) progress block adds these to the exit-study block
+# (plan section 7): the hard stop and k_act. The rest is S2's block (registered
+# fields only: never a d, a verdict, a close reason, a mark or a wait).
+_EXIT_RULES_EXTRA_KEYS = ("hard_stop", "activation_multiple")
 
 
 def _int_or_none(v: Any) -> Optional[int]:
@@ -498,11 +534,16 @@ def _agreement(ag: Any, real_readable: bool) -> Any:
 
 def _progress(rep: Optional[Mapping[str, Any]], legs_readable: bool, weeks: Optional[float],
               real_readable: bool = True, entry: bool = False, deferral: bool = False,
-              sizing: bool = False) -> Dict[str, Any]:
+              sizing: bool = False, exit_rules: bool = False) -> Dict[str, Any]:
     """Progress block. Leg-derived numbers are null when the legs are unreadable;
     the agreement counts are null when the real closes are (exit studies only:
     an entry study's agreement is against the entry-decision log). An entry
-    study's block adds its session counts (``_ENTRY_PROGRESS_KEYS``)."""
+    study's block adds its session counts (``_ENTRY_PROGRESS_KEYS``); an
+    exit-rules study's the hard stop and k_act (``_EXIT_RULES_EXTRA_KEYS``)."""
+    if exit_rules:
+        out = _progress(rep, legs_readable, weeks, real_readable)
+        out.update({k: (rep.get(k) if rep is not None and legs_readable else None) for k in _EXIT_RULES_EXTRA_KEYS})
+        return out
     if sizing:
         out = {"entries": None, "legs_per_arm": None, "divergent_pairs_in_cohort": None,
                "weeks_elapsed": weeks, "row_lost_share": None, "shadow_agreement": None,
@@ -712,7 +753,7 @@ def _study_card(study: Any, legs: Any, legs_error: Optional[str], real: Any,
         rep = rsr.build_report(study, legs, real, today, compute_results=False, **entry_inputs)
     card["progress"] = _progress(rep, legs_readable, weeks,
                                  real_readable=entry or real is not None, entry=entry, deferral=deferral,
-                                 sizing=sizing)
+                                 sizing=sizing, exit_rules=_is_exit_rules(study))
     try:
         card["sample_eta"] = sample_eta(study, rep, legs if legs_readable else None,
                                         entry_inputs.get("observed_sessions"), today)
@@ -828,12 +869,13 @@ def _check_frozen_matches_study(frozen: Dict[str, Any], study: Any) -> None:
     if frozen.get("rebased_at") != want_rebased:
         raise ValueError(f"frozen under rebased_at {frozen.get('rebased_at')!r}, study re-based at "
                          f"{want_rebased!r}: it read the earlier arm definitions")
-    if _is_deferral(study) or _is_sizing(study):
+    if _is_deferral(study) or _is_sizing(study) or _is_exit_rules(study):
         try:
             from execution import rule_study_read as rsr
 
             ident = rsr.freeze_identity(study)
-            keys = rsr.DEFERRAL_IDENTITY_KEYS if _is_deferral(study) else rsr.SIZING_IDENTITY_KEYS
+            keys = (rsr.DEFERRAL_IDENTITY_KEYS if _is_deferral(study)
+                    else rsr.SIZING_IDENTITY_KEYS if _is_sizing(study) else rsr.EXIT_RULES_IDENTITY_KEYS)
             for key in keys:
                 if key not in frozen or json.loads(json.dumps(frozen.get(key))) != json.loads(json.dumps(ident.get(key))):
                     raise ValueError(f"frozen under a different {key}: it read an earlier definition")
