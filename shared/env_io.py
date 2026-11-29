@@ -743,6 +743,8 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY",  # int — daily main_pipeline paper entry cap, 0 = off (2026-11-20)
     "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR",  # int — per-sector main_pipeline paper position cap, 0 = off
     "PAPER_PIPELINE_ATR_STOP_MULTIPLE",  # float — protective ATR stop multiple for main_pipeline paper positions, 0 = off
+    "PAPER_PIPELINE_TRAILING_STOP_ENABLED",  # bool — paper-only: trailing stop at high-water mark - ATR multiple x ATR (rule study S5 arm B's adoption key, 2026-11-29)
+    "PAPER_PIPELINE_TIME_STOP_SESSIONS",  # int — paper-only: time stop after N NYSE sessions, 0 = off (rule study S5 arm C's adoption key, 2026-11-29)
     "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS",  # int — re-entry cooldown after an ATR stop, read only while the stop is on
     "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS",  # int — withhold main_pipeline paper BUYs 0..N ET days before earnings, 0 = off (2026-11-20)
     "PAPER_PIPELINE_MAX_RUNUP_20D",  # float — withhold main_pipeline paper BUYs whose ROC_20 is above this, 0 = off

@@ -524,7 +524,7 @@ below comes from a defect found on 2026-11-22.
   also update or clear that key's runtime-flags store override**, or the stored value silently wins
   (`PUT /automation/execution-mode` does this; see
   `docs/known_issues/runtime_flags_store_test_contamination_2026_10.md`). The one automated writer
-  is rule-study auto-adoption (`execution/rule_study_promotion.py`): it may write only its seven
+  is rule-study auto-adoption (`execution/rule_study_promotion.py`): it may write only its nine
   paper-only `PAPER_PIPELINE_*` keys (`ALLOWED_KEYS`), never a real-money, Robinhood, queue-mode or
   credential key, each write audited in `rule_study_promotions` with a `--rollback`.
 - **Default-value policy: features ship on (operator, 2026-11-21).** Every feature we build ships

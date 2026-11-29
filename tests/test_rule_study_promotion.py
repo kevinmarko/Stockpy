@@ -46,6 +46,8 @@ VETO = PAPER_REGIME_VETO_KEY
 FLAT = "PAPER_PIPELINE_FLAT_PROBE_SIZING"
 PROBE = "PAPER_PIPELINE_PROBE_WEIGHT"
 PFLOOR = "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY"
+TRAIL = "PAPER_PIPELINE_TRAILING_STOP_ENABLED"
+TSTOP = "PAPER_PIPELINE_TIME_STOP_SESSIONS"
 HMM_FLOOR = "HMM_BEAR_MIN_SIZE_MULTIPLIER"
 
 #: The real seam, read before any fixture patches it.
@@ -202,7 +204,7 @@ def rows() -> list:
 
 class TestAllowlist:
     def test_exact_keys(self):
-        assert rsp.ALLOWED_KEYS == frozenset({DAILY, SECTOR, RUNUP, ATR, FLOOR, VETO, FLAT})
+        assert rsp.ALLOWED_KEYS == frozenset({DAILY, SECTOR, RUNUP, ATR, FLOOR, VETO, FLAT, TRAIL, TSTOP})
         assert SKIP not in rsp.ALLOWED_KEYS  # re-enabling the gates is not what arm F measured
 
     def test_none_is_secret_bootstrap_or_real_money(self):
@@ -611,10 +613,13 @@ class TestCrossStudy:
         assert run(S3).status == "applied"
 
     def test_control_keys(self):
-        assert rsp.control_keys(get_study(S2)) == {ATR}
+        # S5's two adoption keys are every kind's control keys (D2 S5 PR 3):
+        # an S5 adoption defers while any other study is unsettled.
+        assert rsp.control_keys(get_study(S2)) == {ATR, TRAIL, TSTOP}
         assert rsp.control_keys(get_study(S3)) == {
             ATR, DAILY, SECTOR, RUNUP, FLOOR, VETO, SKIP, "HMM_REGIME_GATE_MODE",
             FLAT,  # S6's adoption key defers while S3 is unsettled (D2 S6 PR 2)
+            TRAIL, TSTOP,
             "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS",  # arm H (amendment 8): live must keep it off
             "HMM_RISK_OFF_BLOCK_THRESHOLD", "MACRO_REGIME_GATE_ENABLED", "MAX_POSITION_WEIGHT"}
 
@@ -1840,7 +1845,7 @@ class TestDeferralReportOnly:
         st = _activate_s4()
         ch, why = rsp.derive_change(st, "B")
         assert ch is None and why.startswith(rsp.MANUAL_ADOPTION_REASON) and "operator" in why
-        assert rsp.ALLOWED_KEYS == frozenset({DAILY, SECTOR, RUNUP, ATR, FLOOR, VETO, FLAT})
+        assert rsp.ALLOWED_KEYS == frozenset({DAILY, SECTOR, RUNUP, ATR, FLOOR, VETO, FLAT, TRAIL, TSTOP})
 
     def test_s4_adopt_is_manual_and_writes_nothing(self, alerts):
         _activate_s4()
@@ -1920,7 +1925,7 @@ class TestSizingAdoption:
 
     def test_control_keys_never_block_s2(self):
         st = _activate_s6()
-        assert rsp.control_keys(st) == {PROBE}
+        assert rsp.control_keys(st) == {PROBE, TRAIL, TSTOP}  # + S5's keys (D2 S5 PR 3)
         assert ATR not in rsp.control_keys(st) and FLAT in rsp.control_keys(get_study(S3))
 
     def test_s6_adoption_defers_while_s3_is_unsettled(self, s6_live, alerts):
@@ -1976,7 +1981,8 @@ class TestSizingAdoption:
 
 
 # ---------------------------------------------------------------------------
-# S5: the exit-rules kind is report-only until its keys exist (D2 S5 PR 2)
+# S5: the exit-rules kind writes its two paper-only keys (D2 S5 PR 3; PR 2's
+# report-only stand-in is replaced)
 # ---------------------------------------------------------------------------
 
 S5 = "s5_exit_rules"
@@ -1997,29 +2003,260 @@ def _activate_s5(start: str = "2026-12-01", k_act=2.5):
     return st
 
 
-class TestExitRulesReportOnly:
-    @pytest.mark.parametrize("arm", ["B", "C"])
-    def test_derive_change_is_manual_adoption_only(self, arm):
-        st = _activate_s5()
-        ch, why = rsp.derive_change(st, arm)
-        assert ch is None and why.startswith(rsp.MANUAL_ADOPTION_REASON) and "operator" in why
-        assert rsp.derive_change(st, "A")[0] is None  # the control is never a change
-
-    @pytest.mark.parametrize("arm", ["B", "C"])
-    def test_s5_adopt_is_manual_and_writes_nothing(self, alerts, arm):
-        _activate_s5()
-        freeze(S5, arm, {"B": "ADOPT" if arm == "B" else "KEEP", "C": "ADOPT" if arm == "C" else "KEEP"})
-        for _ in range(2):
-            res = run(S5)
-            assert res.status == rsp.S_MANUAL and res.reason.startswith(rsp.MANUAL_ADOPTION_REASON)
-            assert not res.wrote and res.arm == arm and res.key is None
-        assert store_flags() == {} and rows() == [] and alerts == []
-        by = {r.study_id: r for r in rsp.run_all()}
-        assert by[S5].status == rsp.S_MANUAL  # run_all runs the now-supported kind
-        assert store_flags() == {} and rows() == []
-
+class TestExitRulesRegistered:
     def test_s5_keep_or_no_frozen_read_is_a_plain_skip(self):
         _activate_s5()
         assert run(S5).status == rsp.S_SKIPPED  # collecting: no frozen read
         freeze(S5, None, {"B": "KEEP", "C": "UNDERPOWERED"})
         assert run(S5).status == rsp.S_SKIPPED
+
+    @pytest.mark.parametrize("arm,key,value", [("B", TRAIL, True), ("C", TSTOP, 20)])
+    def test_the_registered_s5_adopt_applies_through_run_all(self, monkeypatch, alerts, arm, key, value):
+        # The registered definition (STUDY_QUEUE[2], activated): run_all runs
+        # it and writes its arm's one key (no longer manual_adoption, PR 2's
+        # stand-in until these keys existed).
+        set_env(monkeypatch, TRAIL, False)
+        set_env(monkeypatch, TSTOP, 0)
+        _activate_s5()
+        freeze(S3, None, {"B": "KEEP"})
+        freeze(S2, None, {"B": "KEEP", "C": "KEEP"})
+        freeze(S5, arm, {"B": "ADOPT" if arm == "B" else "KEEP", "C": "ADOPT" if arm == "C" else "KEEP"})
+        by = {r.study_id: r for r in rsp.run_all()}
+        assert by[S5].status == "applied", by[S5].reason
+        assert store_flags() == {key: value}
+
+
+def _s5(k_act=2.5):
+    """The registered S5 (``STUDY_QUEUE[2].definition``) as activated with k_act."""
+    return _activate_s5(k_act=k_act)
+
+
+def freeze_s5(st, arm, verdicts=None) -> Path:
+    from execution import rule_study_read as rr
+
+    body = {"start_date": st.start_date.isoformat(), **rr.freeze_identity(st), "arms": dict(st.arms),
+            "study_id": S5, "recommended_arm": arm,
+            "results": {a: {"verdict": v} for a, v in (verdicts or {arm: "ADOPT"}).items()},
+            "today_et": rsp._today_et().isoformat()}
+    p = _rd(f"{S5}_read.json")
+    p.write_text(json.dumps(body))
+    return p
+
+
+def _settle_s2_s3():
+    """S2 and S3 frozen with nothing to adopt: both settled (S5 queues behind
+    S2 anyway), so neither defers an S5 adoption."""
+    freeze(S3, None, {"B": "KEEP"})
+    freeze(S2, None, {"B": "KEEP", "C": "KEEP"})
+
+
+@pytest.fixture
+def s5_live(monkeypatch):
+    set_env(monkeypatch, TRAIL, False)
+    set_env(monkeypatch, TSTOP, 0)
+
+
+class TestExitRulesAdoption:
+    def test_the_keys_are_allowlisted_paper_only_and_typed(self):
+        from settings import Settings
+        from settings_keysets import DANGEROUS_KEYS, SAFETY_CRITICAL_KEY_REASONS
+        from shared import env_io
+
+        assert {TRAIL, TSTOP} <= rsp.ALLOWED_KEYS and len(rsp.ALLOWED_KEYS) == 9
+        assert TRAIL in rsp._BOOL_KEYS and TSTOP in rsp._INT_CAP_KEYS
+        assert Settings.model_fields[TRAIL].default is False and Settings.model_fields[TSTOP].default == 0
+        for k in (TRAIL, TSTOP):
+            assert k in env_io.ALLOWED_KEYS and k not in env_io.SECRET_KEYS
+            assert k in DANGEROUS_KEYS and k in SAFETY_CRITICAL_KEY_REASONS
+        with pytest.raises(Exception):
+            Settings.__pydantic_validator__.validate_assignment(Settings.model_construct(), TSTOP, -1)
+
+    def test_derive_change_per_arm(self):
+        st = _s5()
+        assert rsp.derive_change(st, "B") == (rsp.Change(TRAIL, True, False), None)
+        assert rsp.derive_change(st, "C") == (rsp.Change(TSTOP, 20, 0), None)
+        assert rsp.derive_change(st, "A")[0] is None  # the control is never a change
+
+    def test_derive_change_refuses_an_arm_with_two_rules(self):
+        from execution.rule_studies import ExitArmProfile
+
+        # The registry's validation refuses such a definition at import; this
+        # forces one past it to pin derive_change's own single-change check.
+        bad = _s5()
+        object.__setattr__(bad, "exit_profiles", {**bad.exit_profiles, "B": ExitArmProfile(True, 20)})
+        ch, why = rsp.derive_change(bad, "B")
+        assert ch is None and why.startswith("registry_arm_not_single_change: 2 differing keys")
+
+    def test_control_keys_of_s5_and_every_kind(self):
+        assert rsp.control_keys(_s5()) == {ATR, TRAIL, TSTOP}
+        for st in rsp.RULE_STUDIES:
+            assert {TRAIL, TSTOP} <= rsp.control_keys(st), st.study_id
+
+    @pytest.mark.parametrize("arm,key,value", [("B", TRAIL, True), ("C", TSTOP, 20)])
+    def test_adopt_applies_its_one_key(self, s5_live, alerts, arm, key, value):
+        st = _s5()
+        _settle_s2_s3()
+        freeze_s5(st, arm)
+        res = rsp.run_study(st)
+        assert res.status == "applied" and res.wrote, res.reason
+        assert (res.key, res.value_before, res.value_after) == (key, False if key == TRAIL else 0, value)
+        assert store_flags() == {key: value}
+        (title, msg, prio), = alerts
+        assert f"arm {arm} adopted" in title and prio == "high" and "First cycle" in msg
+
+    def test_the_trailing_alert_says_no_position_closes_on_its_first_cycle(self, s5_live, alerts):
+        st = _s5()
+        _settle_s2_s3()
+        freeze_s5(st, "B")
+        assert rsp.run_study(st).status == "applied"
+        assert "no position closes on the trailing stop alone" in alerts[0][1]
+
+    def test_the_time_stop_alert_lists_the_positions_its_first_cycle_closes(self, s5_live, alerts):
+        from data.paper_account_store import PaperAccountStore, PaperPosition
+        from db_config import session_scope
+
+        today = rsp._today_et()
+        old = datetime.combine(today - timedelta(days=60), datetime.min.time()).replace(hour=15)
+        new = datetime.combine(today - timedelta(days=3), datetime.min.time()).replace(hour=15)
+        store = PaperAccountStore()
+        with session_scope(store.Session) as s:
+            s.add(PaperPosition(symbol="OLDY", strategy_id="main_pipeline", qty=1, avg_entry_price=10, entry_ts=old))
+            s.add(PaperPosition(symbol="NEWY", strategy_id="main_pipeline", qty=1, avg_entry_price=10, entry_ts=new))
+            s.add(PaperPosition(symbol="LEGY", strategy_id="main_pipeline", qty=1, avg_entry_price=10, entry_ts=None))
+            s.add(PaperPosition(symbol="SLVE", strategy_id="module/x", qty=1, avg_entry_price=10, entry_ts=old))
+        st = _s5()
+        _settle_s2_s3()
+        freeze_s5(st, "C")
+        assert rsp.run_study(st).status == "applied"
+        msg = alerts[0][1]
+        assert "1 open main_pipeline paper position(s) past their 20-session due date" in msg
+        assert "OLDY (due " in msg and "NEWY" not in msg and "SLVE" not in msg
+        assert "Never time-stopped (no recorded entry time): LEGY" in msg
+
+    def test_first_cycle_note_never_raises(self, monkeypatch):
+        import data.paper_account_store as pas
+
+        def _boom(*a, **k):
+            raise RuntimeError("db locked")
+
+        monkeypatch.setattr(pas.PaperAccountStore, "open_position_entry_ts_by_strategy", _boom)
+        note = rsp._first_cycle_note(_s5(), TSTOP, 20)
+        assert "could not be read (RuntimeError)" in note
+        assert rsp._first_cycle_note(get_study(S2), ATR, 2.0) == ""
+
+    @pytest.mark.parametrize("arm", ["B", "C"])
+    def test_baseline_changed_when_the_multiple_moved_from_k_act(self, monkeypatch, s5_live, alerts, arm):
+        st = _s5(k_act=2.5)
+        _settle_s2_s3()
+        freeze_s5(st, arm)
+        set_env(monkeypatch, ATR, 3.0)
+        res = rsp.run_study(st)
+        assert res.status == "refused" and res.reason.startswith("baseline_changed:") and ATR in res.reason
+        assert store_flags() == {}
+
+    @pytest.mark.parametrize("arm,other,value", [("B", TSTOP, 20), ("C", TRAIL, True)])
+    def test_baseline_changed_when_the_other_key_is_on(self, monkeypatch, s5_live, alerts, arm, other, value):
+        st = _s5()
+        _settle_s2_s3()
+        freeze_s5(st, arm)
+        set_env(monkeypatch, other, value)
+        res = rsp.run_study(st)
+        assert res.status == "refused" and "B and C combined was not tested" in res.reason
+        assert store_flags() == {}
+
+    def test_baseline_refuses_without_k_act(self, s5_live):
+        st = dataclasses.replace(_s5(), activation_controls={})
+        why = rsp._baseline_reason(st, rsp.Change(TRAIL, True, False), settings)
+        assert why == f"{ATR} at activation unavailable"
+
+    @pytest.mark.parametrize("arm,key,value", [("B", TRAIL, True), ("C", TSTOP, 15)])
+    def test_live_changed_when_its_key_is_already_set(self, monkeypatch, s5_live, alerts, arm, key, value):
+        st = _s5()
+        _settle_s2_s3()
+        freeze_s5(st, arm)
+        set_env(monkeypatch, key, value)
+        res = rsp.run_study(st)
+        assert res.status == "refused" and res.reason.startswith("live_changed:")
+
+    def test_defers_while_s4_is_unsettled(self, s5_live, alerts):
+        _activate_s4()  # collecting: its read is not frozen
+        st = _s5()
+        _settle_s2_s3()
+        freeze_s5(st, "B")
+        res = rsp.run_study(st)
+        assert res.status == "deferred" and "s4_extended_hours_entries" in res.reason
+        assert store_flags() == {}
+
+    def test_defers_while_s6_is_unsettled(self, s5_live, s6_live, alerts):
+        _activate_s6()
+        st = _s5()
+        _settle_s2_s3()
+        freeze_s5(st, "C")
+        res = rsp.run_study(st)
+        assert res.status == "deferred" and S6 in res.reason
+        assert store_flags() == {}
+
+    def test_defers_while_s3_collects(self, s5_live, alerts):
+        st = _s5()
+        freeze(S2, None, {"B": "KEEP", "C": "KEEP"})  # S3 still collecting
+        freeze_s5(st, "B")
+        res = rsp.run_study(st)
+        assert res.status == "deferred" and S3 in res.reason
+
+    @pytest.mark.parametrize("arm,key", [("B", TRAIL), ("C", TSTOP)])
+    def test_rollback_restores_the_control(self, s5_live, alerts, arm, key):
+        st = _s5()
+        _settle_s2_s3()
+        freeze_s5(st, arm)
+        pid = rsp.run_study(st).promotion_id
+        res = rsp.rollback(pid)
+        assert res.status == "rolled_back" and res.wrote and store_flags() == {}
+
+    def test_s2_and_s5_never_both_wait_on_each_other(self):
+        # Each reads the other's key (S2's arm A has no trailing or time stop;
+        # S5's arms run at k_act), a mutual pair the cross-study check alone
+        # would strand: S5's queue entry waits for S2 to SETTLE before it
+        # activates, so S5 is never active while S2 is unsettled.
+        from execution import rule_studies as rs
+
+        s5q = rs.get_queued(S5)
+        assert "s2_atr_stop" in s5q.waits_for
+        assert ATR in rsp.control_keys(_s5()) and TRAIL in rsp.control_keys(get_study(S2))
+
+
+class TestExitRuleKeyPause:
+    def _live(self, **kw):
+        from types import SimpleNamespace
+
+        base = dict(PAPER_PIPELINE_ATR_STOP_MULTIPLE=2.5, PAPER_PIPELINE_PROBE_WEIGHT=0.01,
+                    ENTRY_DECISION_LOG_ENABLED=True, PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY=True,
+                    PAPER_PIPELINE_TRAILING_STOP_ENABLED=False, PAPER_PIPELINE_TIME_STOP_SESSIONS=0)
+        base.update(kw)
+        return SimpleNamespace(**base)
+
+    def test_s5_pauses_while_either_key_is_on(self):
+        st = _s5()
+        assert pause_reason(st, self._live()) is None
+        assert pause_reason(st, self._live(PAPER_PIPELINE_TRAILING_STOP_ENABLED=True)) == f"exit_rule_key_on:{TRAIL}"
+        assert pause_reason(st, self._live(PAPER_PIPELINE_TIME_STOP_SESSIONS=20)) == f"exit_rule_key_on:{TSTOP}"
+        # Unreadable as its type: paused (fail closed).
+        assert pause_reason(st, self._live(PAPER_PIPELINE_TRAILING_STOP_ENABLED="yes")).startswith("exit_rule_key_on")
+        assert pause_reason(st, self._live(PAPER_PIPELINE_TIME_STOP_SESSIONS=None)).startswith("exit_rule_key_on")
+
+    def test_the_generic_compare_comes_first(self):
+        st = _s5(k_act=2.5)
+        why = pause_reason(st, self._live(PAPER_PIPELINE_ATR_STOP_MULTIPLE=3.0,
+                                          PAPER_PIPELINE_TRAILING_STOP_ENABLED=True))
+        assert why.startswith("control_setting_changed")
+
+    def test_no_other_study_pauses_on_the_keys(self):
+        # Operator N1 (2026-11-29): adoption deferral only; a hand-set key while
+        # S2, S3, S4 or S6 collects is unguarded (RUNBOOK §3.31).
+        from execution import rule_studies as rs
+
+        on = self._live(PAPER_PIPELINE_TRAILING_STOP_ENABLED=True, PAPER_PIPELINE_TIME_STOP_SESSIONS=20)
+        off = self._live()
+        others = [get_study(S2), rs.STUDY_QUEUE[0].definition,
+                  dataclasses.replace(rs.STUDY_QUEUE[1].definition, activation_controls={PROBE: 0.01})]
+        for st in others:
+            assert pause_reason(st, on) == pause_reason(st, off), st.study_id

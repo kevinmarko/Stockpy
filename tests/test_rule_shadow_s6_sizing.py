@@ -276,7 +276,10 @@ def test_sizing_never_pauses_on_the_atr_multiple_or_the_floor_flag():
 def test_promotion_control_keys_are_the_probe_only():
     from execution.rule_study_promotion import control_keys
 
-    assert control_keys(S6) == frozenset({PROBE})
+    # + S5's two adoption keys (D2 S5 PR 3): an S5 adoption defers while S6 is
+    # unsettled; S6 never pauses on them (operator N1).
+    assert control_keys(S6) == frozenset({PROBE, "PAPER_PIPELINE_TRAILING_STOP_ENABLED",
+                                          "PAPER_PIPELINE_TIME_STOP_SESSIONS"})
     assert "PAPER_PIPELINE_ATR_STOP_MULTIPLE" not in control_keys(S6), "S6 never blocks S2"
     assert "PAPER_PIPELINE_ATR_STOP_MULTIPLE" in control_keys(rs.get_study("s2_atr_stop"))
 

@@ -2291,6 +2291,9 @@ const MOCK_DANGEROUS_KEYS = new Set([
   "PAPER_PIPELINE_REGIME_VETO_ENABLED",
   // 2026-11-28: rule study S6's paper-only adoption key (flat probe sizing).
   "PAPER_PIPELINE_FLAT_PROBE_SIZING",
+  // 2026-11-29: rule study S5's two paper-only adoption keys (trailing stop, time stop).
+  "PAPER_PIPELINE_TRAILING_STOP_ENABLED",
+  "PAPER_PIPELINE_TIME_STOP_SESSIONS",
   // 2026-11-20: opt-in calibrated HMM regime measure (regime-adaptive PR A).
   "HMM_REGIME_CALIBRATION_ENABLED",
   // 2026-11-21: opt-in order-time validation owner for main_pipeline BUYs.
@@ -4688,6 +4691,27 @@ const FEATURE_FLAGS_TUNABLE_DEFS: MockTunableDef[] = [
     default: false,
     description:
       "Paper ledger only: size every main_pipeline paper BUY at PAPER_PIPELINE_PROBE_WEIGHT (as the probe applies it) instead of its Kelly Target; a BUY whose probe is unavailable that cycle is skipped. Rule study S6's adoption key, written by rule-study auto-adoption. Never applies to the advisory path or the Robinhood queue.",
+  },
+  {
+    group: "Write & Execution Gates",
+    key: "PAPER_PIPELINE_TRAILING_STOP_ENABLED",
+    type: "boolean",
+    value: false,
+    default: false,
+    description:
+      "Paper ledger only: main_pipeline positions also close on a trailing stop at their high-water mark minus PAPER_PIPELINE_ATR_STOP_MULTIPLE x ATR (close_reason stop_trailing), after the signal exits and the ATR stop. Rule study S5's arm B adoption key, written by rule-study auto-adoption. Never applies to the advisory path or the Robinhood queue.",
+  },
+  {
+    group: "Write & Execution Gates",
+    key: "PAPER_PIPELINE_TIME_STOP_SESSIONS",
+    type: "number",
+    value: 0,
+    default: 0,
+    min: 0,
+    max: 260,
+    step: 1,
+    description:
+      "Paper ledger only: close a main_pipeline position on the first cycle on or after its Nth NYSE session after entry (close_reason time_stop), at a usable price inside the bad-price guard. Rule study S5's arm C adoption key (it writes 20). 0 = off. Never applies to the advisory path or the Robinhood queue.",
   },
   {
     group: "Write & Execution Gates",

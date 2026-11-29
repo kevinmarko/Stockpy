@@ -495,6 +495,134 @@ def build_stop_exit_context(
         }
 
 
+# close_reasons of rule study S5's two adoption keys on main_pipeline's paper
+# exits (PAPER_PIPELINE_TRAILING_STOP_ENABLED / PAPER_PIPELINE_TIME_STOP_SESSIONS;
+# D2 S5 PR 3). Equal to execution.rule_shadow's (pinned by a test); both fit
+# paper_closed_trades.close_reason (String(20)).
+STOP_TRAILING_CLOSE_REASON = "stop_trailing"
+TIME_STOP_CLOSE_REASON = "time_stop"
+
+
+def _exit_rule_payload(row: Any, core: Dict[str, Any], *, held_qty: Any, macro_dto: Any) -> Dict[str, Any]:
+    payload: Dict[str, Any] = dict(core)
+    payload.update({
+        "context_schema_version": CONTEXT_SCHEMA_VERSION,
+        "context_status": _status(core),
+        "exit_signal": _str_or_none(_get(row, "Action Signal"), 30),
+        "held_qty": _finite_or_none(held_qty),
+        "score": _finite_or_none(_get(row, "Score")),
+        "macro_status": _str_or_none(_get(row, "Macro Status"), 50),
+        "kelly_target_row": _finite_or_none(_get(row, "Kelly Target")),
+        "hmm_risk_on_probability": _finite_or_none(_get(row, "HMM_Risk_On_Probability")),
+        "regime_multiplier": _finite_or_none(_get(row, "Regime_Multiplier")),
+        "advisory_action": _str_or_none(_get(row, "Advisory_Action"), 50),
+        "macro_inputs": macro_inputs_snapshot(macro_dto),
+    })
+    return payload
+
+
+def build_trailing_stop_exit_context(
+    row: Any,
+    *,
+    held_qty: Any,
+    entry_price: Any,
+    high_water: Any,
+    atr: Any,
+    atr_source: Any,
+    multiple: Any,
+    stop_level: Any,
+    price_at_decision: Any,
+    macro_dto: Any = None,
+    stop_check_quote: Any = None,
+) -> Dict[str, Any]:
+    """Exit context for a pipeline SELL triggered by the trailing stop
+    (``PAPER_PIPELINE_TRAILING_STOP_ENABLED``). Never raises.
+    ``close_reason`` is always ``stop_trailing``; the payload records the
+    stop arithmetic (the mark, the level) and, for an extended-hours stop
+    judged on a stop-check bid, that quote (as :func:`build_stop_exit_context`)."""
+    try:
+        core = {
+            "exit_trigger": "trailing_stop",
+            "price_at_decision": _positive_or_none(price_at_decision),
+            "stop_level": _finite_or_none(stop_level),
+            "high_water": _positive_or_none(high_water),
+            "atr": _positive_or_none(atr),
+            "atr_multiple": _positive_or_none(multiple),
+            "entry_price": _positive_or_none(entry_price),
+        }
+        payload = _exit_rule_payload(row, core, held_qty=held_qty, macro_dto=macro_dto)
+        payload["atr_source"] = _str_or_none(atr_source, 30)
+        if isinstance(stop_check_quote, dict):
+            payload["price_source"] = "ext_stop_check_bid"
+            payload["stop_check_quote"] = {
+                k: stop_check_quote.get(k) for k in ("bid", "ask", "quote_ts", "spread_bps")
+            }
+        return {
+            "kind": "exit",
+            "context_schema_version": CONTEXT_SCHEMA_VERSION,
+            "close_reason": STOP_TRAILING_CLOSE_REASON,
+            "exit_context_json": _dumps_within_budget(
+                payload, _EXIT_JSON_BUDGET, drop_order=("advisory_action", "macro_inputs"),
+            ),
+        }
+    except Exception as exc:  # noqa: BLE001 -- telemetry never blocks an order
+        logger.warning("build_trailing_stop_exit_context failed: %s", exc)
+        return {
+            "kind": "exit",
+            "context_schema_version": CONTEXT_SCHEMA_VERSION,
+            "close_reason": STOP_TRAILING_CLOSE_REASON,
+            "exit_context_json": None,
+        }
+
+
+def build_time_stop_exit_context(
+    row: Any,
+    *,
+    held_qty: Any,
+    entry_price: Any,
+    entry_ts: Any,
+    sessions: Any,
+    due_date: Any,
+    price_at_decision: Any,
+    wait_cycles: Any = None,
+    macro_dto: Any = None,
+) -> Dict[str, Any]:
+    """Exit context for a pipeline SELL triggered by the time stop
+    (``PAPER_PIPELINE_TIME_STOP_SESSIONS``). Never raises. ``close_reason``
+    is always ``time_stop``; the payload records the session count, the due
+    ET date, the entry time and the cycles it waited for a usable price."""
+    try:
+        core = {
+            "exit_trigger": "time_stop",
+            "price_at_decision": _positive_or_none(price_at_decision),
+            "time_stop_sessions": (int(sessions) if isinstance(sessions, int) and not isinstance(sessions, bool)
+                                   else None),
+            "time_stop_due_date": _str_or_none(due_date, 10),
+            "entry_price": _positive_or_none(entry_price),
+        }
+        payload = _exit_rule_payload(row, core, held_qty=held_qty, macro_dto=macro_dto)
+        payload["entry_ts"] = _str_or_none(entry_ts.isoformat() if hasattr(entry_ts, "isoformat") else entry_ts,
+                                           40)
+        payload["time_stop_wait_cycles"] = (int(wait_cycles) if isinstance(wait_cycles, int)
+                                            and not isinstance(wait_cycles, bool) else None)
+        return {
+            "kind": "exit",
+            "context_schema_version": CONTEXT_SCHEMA_VERSION,
+            "close_reason": TIME_STOP_CLOSE_REASON,
+            "exit_context_json": _dumps_within_budget(
+                payload, _EXIT_JSON_BUDGET, drop_order=("advisory_action", "macro_inputs"),
+            ),
+        }
+    except Exception as exc:  # noqa: BLE001 -- telemetry never blocks an order
+        logger.warning("build_time_stop_exit_context failed: %s", exc)
+        return {
+            "kind": "exit",
+            "context_schema_version": CONTEXT_SCHEMA_VERSION,
+            "close_reason": TIME_STOP_CLOSE_REASON,
+            "exit_context_json": None,
+        }
+
+
 _ENTRY_KWARGS = (
     "provenance", "provenance_tag", "conviction", "macro_regime", "signal_score",
     "raw_forecast", "forecast_model", "key_indicators_json", "decision_rationale",

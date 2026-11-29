@@ -440,6 +440,12 @@ def test_exit_rules_collection_never_reaches_orders_the_paper_account_or_kelly()
         body = inspect.getsource(fn)
         for call in ("apply_fill", "record_trade", "submit", "place_order", "aggregate_kelly"):
             assert f"{call}(" not in body, (fn.__name__, call)
-    # The shadow's new close reasons never reach the live paper exit code in this PR.
+    # PR 1 kept the shadow's close reasons out of the live paper exit code; D2 S5
+    # PR 3 brings them in, only behind S5's two paper-only adoption keys
+    # (tests/test_execute_broker_orders_s5_exit_rules.py pins keys-off orders):
+    # the shadow itself still never imports the orchestrator.
     src = inspect.getsource(main_orchestrator)
-    assert "stop_trailing" not in src and "time_stop_due" not in src
+    assert "PAPER_PIPELINE_TRAILING_STOP_ENABLED" in src and "PAPER_PIPELINE_TIME_STOP_SESSIONS" in src
+    shadow_imports = {n.module for n in ast.walk(ast.parse(inspect.getsource(rsh)))
+                      if isinstance(n, ast.ImportFrom) and n.module}
+    assert "main_orchestrator" not in shadow_imports

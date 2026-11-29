@@ -460,6 +460,21 @@ SAFETY_CRITICAL_KEY_REASONS: dict[str, str] = {
         "never the advisory path or the Robinhood queue). Those trades' closes feed the "
         "'trades' ledger production Kelly reads and the feature-freeze trade count."
     ),
+    "PAPER_PIPELINE_TRAILING_STOP_ENABLED": (
+        "Adds automated closes of main_pipeline paper positions on a trailing stop "
+        "(high-water mark - ATR multiple x ATR; rule study S5's arm B adoption key; paper "
+        "ledger only, never the advisory path or the Robinhood queue). It changes which "
+        "paper trades close and when, so the closes the 'trades' ledger production Kelly "
+        "reads and the feature-freeze trade count."
+    ),
+    "PAPER_PIPELINE_TIME_STOP_SESSIONS": (
+        "Adds automated closes of main_pipeline paper positions held N NYSE sessions "
+        "(a time stop; rule study S5's arm C adoption key; paper ledger only, never the "
+        "advisory path or the Robinhood queue). On its first cycle it can close every open "
+        "position already past its due date. It changes which paper trades close and when, "
+        "so the closes the 'trades' ledger production Kelly reads and the feature-freeze "
+        "trade count."
+    ),
     "PAPER_PIPELINE_PROBE_WEIGHT": (
         "Turns on automated cold-start paper orders (a fraction of paper equity "
         "per zero-Kelly BUY). Their closed trades are bridged into the "
@@ -497,12 +512,13 @@ SAFETY_CRITICAL_KEY_REASONS: dict[str, str] = {
     "RULE_STUDY_AUTO_ADOPT_ENABLED": (
         "Lets the rule-study promotion job change allowlisted main_pipeline paper "
         "entry/exit settings (caps, run-up cap, ATR stop, paper regime floor, "
-        "paper regime veto and flat probe sizing) without a typed confirmation, when a pre-registered "
-        "study's frozen read says ADOPT."
+        "paper regime veto, flat probe sizing, trailing stop and time stop) without a "
+        "typed confirmation, when a pre-registered study's frozen read says ADOPT."
     ),
     "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS": (
         "Withholds automated main_pipeline paper BUYs of a symbol recently "
-        "closed by the ATR stop. Same blast radius as "
+        "closed by the ATR stop (or, while PAPER_PIPELINE_TRAILING_STOP_ENABLED is "
+        "on, by the trailing stop). Same blast radius as "
         "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY."
     ),
     "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS": (

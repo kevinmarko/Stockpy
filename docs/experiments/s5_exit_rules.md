@@ -302,3 +302,29 @@ from activation.
     counts before the read, as well as every per-arm status: B and C can only close at or before A, so
     an entry with some legs closed and some open would name a divergent pair. Before activation the arm
     rows show no multiple, only "the live PAPER_PIPELINE_ATR_STOP_MULTIPLE at activation (now X)".
+- 2026-11-29: **the adoption keys** (study automation D2 S5 PR 3, plan sections 5 and 14.1; no S5 data
+  read, and none exists: the study is still queued). The text above is not edited.
+  - **Key count.** The registration's "six keys" (Decision rule) and the 2026-11-29 note under it ("now
+    seven keys") are superseded: `execution/rule_study_promotion.py::ALLOWED_KEYS` is now **nine** keys. It
+    adds S5's two paper-only keys, `PAPER_PIPELINE_TRAILING_STOP_ENABLED` (arm B; an ADOPT writes `True`)
+    and `PAPER_PIPELINE_TIME_STOP_SESSIONS` (arm C; an ADOPT writes `20`). Both default to the control
+    (off). "Adoption is report-only until a key exists" no longer applies once S5's read code (PR 2) is in:
+    an ADOPT is applied by the promotion, with its audit row, push alert and `--rollback`.
+  - **`DANGEROUS_KEYS`.** Both keys are `DANGEROUS_KEYS` members (typed confirmation in an editor), as S6's
+    key is. The registration's "never a `DANGEROUS_KEYS` key" is read, per the operator's 2026-11-29
+    reading, as the real-money and live-execution keys (`ROBINHOOD_EXECUTION_MODE`,
+    `PAPER_TRADING`/`ADVISORY_ONLY`, notional caps, queue mode) and credentials; the promotion can write
+    none of those.
+  - **The live exit code** (`main_orchestrator._execute_broker_orders`, main_pipeline paper positions only;
+    never the advisory path or the Robinhood queue) runs the same pure functions as the shadow
+    (`paper_entry_rules.evaluate_trailing_stop` / `time_stop_due`), after the signal exits and the fixed
+    stop. Its per-entry state is `paper_position_exit_state` (keyed on the position's entry time). The mark
+    is raised after each cycle's exit check, from the fill-usable price only (reading 12).
+  - **Operator answers N1–N3.** N1: S4 and S6 are not paused while a key is on (only S5's own
+    `exit_rule_key_on` pause exists); an S5 adoption defers while any other study is unsettled, and a key
+    set by hand while S4 or S6 collects is unguarded (RUNBOOK §3.31). N2: the rule applies to every open
+    main_pipeline position at adoption (as measured), and the ADOPT alert lists the positions the first
+    cycle would close (the time stop's past-due positions; the trailing stop closes none on its first
+    cycle). N3: the stop re-entry cooldown covers `stop_trailing`, not `time_stop`.
+  - **Adoption conditions added:** `baseline_changed` when the live ATR multiple is no longer k_act, or the
+    other S5 key is on (B and C combined was not tested).

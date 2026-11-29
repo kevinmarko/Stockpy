@@ -181,7 +181,11 @@ def test_identity_has_deferral_keys_and_other_kinds_unchanged():
 def test_promotion_control_keys_empty_for_deferral():
     from execution.rule_study_promotion import control_keys
 
-    assert control_keys(S4) == frozenset()
+    # Only S5's two adoption keys (D2 S5 PR 3): an S5 adoption defers while S4
+    # is unsettled; S4 never pauses on them (operator N1) or on the ATR multiple.
+    assert control_keys(S4) == frozenset({"PAPER_PIPELINE_TRAILING_STOP_ENABLED",
+                                          "PAPER_PIPELINE_TIME_STOP_SESSIONS"})
+    assert "PAPER_PIPELINE_ATR_STOP_MULTIPLE" not in control_keys(S4)
     assert "PAPER_PIPELINE_ATR_STOP_MULTIPLE" in control_keys(rs.get_study("s2_atr_stop"))
 
 
