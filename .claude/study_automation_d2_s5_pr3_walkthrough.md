@@ -92,16 +92,45 @@ Methods `exit_state`, `seed_exit_state`, `raise_high_water`, `set_time_stop_due`
 4. **The mark is maintained with either key on** (plan: "Each cycle, with either key on"), so with only the time
    stop on, marks still accrue; turning the trailing key on later starts from those marks, not the entry price.
 
-## Coordination with PR 2
+## Coordination with PR 2 (#1558, merged first as 5e2ed425; this branch is rebased onto it)
 
-- PR 2 adds a temporary `manual_adoption_only` branch in `derive_change` for `KIND_EXIT_RULES` (plan section 6).
-  This PR replaces it with the real derivation; whichever merges second keeps this PR's branch and drops PR 2's
-  temporary test.
-- PR 2 merged first (#1558, 5e2ed425) with RUNBOOK §3.30 (the read); this PR's section is §3.31 (the keys), and §3.30's "ADOPT is a recommendation only" bullet now points to it.
-- `docs/experiments/README.md` (the S5 index row) is left to PR 2.
-- The S5 promotion tests here build PR 1's test definition (`tests/test_rule_shadow_s5_exit_rules.py::resolved`)
-  because `STUDY_QUEUE[2].definition` is still None on main.
+- **`derive_change`:** PR 2 added a `KIND_EXIT_RULES` branch returning `manual_adoption_only` "until PR 3". Git
+  auto-merged it ABOVE this PR's real branch, which would have silently kept S5 report-only. It is removed; the
+  real derivation is the only exit-rules branch. PR 2's report-only docstring lines in `rule_study_promotion.py`
+  and `rule_studies.py` now describe the key writes.
+- **Tests:** PR 2's `TestExitRulesReportOnly` manual-adoption tests are replaced (they pinned the stand-in); its
+  `_activate_s5` helper and its "KEEP / no frozen read is a plain skip" test are kept (`TestExitRulesRegistered`),
+  plus a `run_all` test that the registered, activated S5 now applies its arm's key. The S5 promotion tests now
+  use the registered definition.
+- **RUNBOOK:** PR 2's §3.30 (the read) stays; this PR's section is §3.31. §3.30's "ADOPT is a recommendation
+  only" bullet and §3.27's "S5's ADOPT is report-only" sentence now point to §3.31.
+- **Docs:** `execution.md`, `testing.md` and `s5_exit_rules.md` keep both PRs' entries/notes.
+- **Not changed (out of this PR's files):** `execution/rule_study_read.py`'s S5 `adoption_note` still says
+  "report-only until the adoption keys exist (D2 S5 PR 3)" (embedded in the frozen read and printed by the
+  report; `tests/test_rule_study_read_s5.py` pins "report-only"). A follow-up should reword it, as S6's note
+  names its key.
+
+## Also fixed: a pre-existing order-dependent failure on main
+
+`tests/test_forecast_tracker.py::TestRecordForecastsReturn` (two tests) and
+`tests/test_forecasting_step_ledger_phases.py::test_one_failing_record_counts_as_failed` (#1546) rely on sqlite
+being unable to bind a `Decimal`. peewee, imported with yfinance by other tests, registers a process-global sqlite3
+Decimal adapter, so in the full offline suite they fail (reproduced with a bare `import yfinance` first). A
+separate test-only commit removes that adapter for each test's duration.
 
 ## Verification
 
-Filled in from the runs below (see the PR description for the final table).
+- Keys off, byte-identical: a scratch worktree of origin/main 7c58fbcb ran the same four scenarios (regular with
+  every exit kind and a BUY, with and without the priority queue; pre-market; the cooldown); the full intent fields
+  and decision contexts (client ids included) were identical (`cmp`). `main_orchestrator.py`,
+  `data/paper_account_store.py`, `execution/trade_context.py` and `execution/paper_entry_rules.py` are unchanged
+  between 7c58fbcb and 5e2ed425, so the comparison holds after the rebase.
+- New tests: 113 in the three new files plus 28 S5 promotion/pause tests. Against origin/main's code: 82 failed and
+  16 errored of the updated/new tests (`test_paper_position_exit_state.py` does not import there); the keys-off
+  tests also fail there only because they set the new keys / state.
+- Every test file importing a changed module (261 files, `-m "not network"`, `-n 2`) after the rebase: 9871 passed,
+  7 skipped, 3 failed (the forecast-ledger order flake above, fixed after).
+- Full gate `scripts/local_ci.py --profile pr` at ad6962f0: lint, webapp-typecheck, webapp-test, webapp-build,
+  bandit, pip-audit, offline (23513 passed, 32 skipped), coverage, slow (62 passed, 1 skipped) PASS; ml-audit and
+  ml-lookahead SKIPPED (no watched path). The only untracked path was the `.venv` symlink.
+- `ruff --select=F821,F822,F823,E9`: clean. `tests/test_agent_docs_sync.py`: pass.
