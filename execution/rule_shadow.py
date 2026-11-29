@@ -427,6 +427,11 @@ class _PersistBlocked(Exception):
 #: frozen (``execution/rule_study_queue.py::read_is_frozen``), so it opens no
 #: new legs; its open legs still exit.
 SETTLING_READ_FROZEN = "read_frozen"
+#: ``summary["hard_stopped"]`` / a study's ``info["hard_stopped"]``: a deferral
+#: (S4) or sizing (S6) study past its hard-stop instant opens no new legs (its
+#: read's cohort ends there; batch review 11). Pending B deferrals still
+#: resolve and open legs still exit.
+HARD_STOP_REACHED = "hard_stop_reached"
 
 
 def _settling(study: Any) -> bool:
@@ -1047,6 +1052,50 @@ def _deferral_info() -> Dict[str, Any]:
             "skipped_reason": None, "error": None}
 
 
+def _cycle_count(value: Any) -> int:
+    """A stored per-row cycle counter as an int; NULL / NaN / unreadable = 0."""
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return 0
+    return int(f) if math.isfinite(f) and f > 0 else 0
+
+
+class _LazyEntryDecisionStore:
+    """One read-only ``EntryDecisionStore`` shared by every study in a cycle
+    (S4 and S6 both match entries to decision rows), opened on first use
+    only. Wraps an injected store unchanged (tests). A failed open raises to
+    the calling study (recorded as its error) and is retried by the next."""
+
+    def __init__(self, store: Any = None) -> None:
+        self._store = store
+
+    def taken_decisions(self, *args: Any, **kwargs: Any) -> Any:
+        if self._store is None:
+            from data.entry_decision_store import EntryDecisionStore  # noqa: PLC0415
+
+            self._store = EntryDecisionStore(readonly=True)
+        return self._store.taken_decisions(*args, **kwargs)
+
+
+def _shared_decision_store(store: Any) -> Any:
+    """``store`` when it is already the cycle's lazy wrapper, else one."""
+    return store if isinstance(store, _LazyEntryDecisionStore) else _LazyEntryDecisionStore(store)
+
+
+def _past_hard_stop(study: Any, now_utc: datetime) -> bool:
+    """True once ``now_utc`` is at or after the study's hard-stop instant
+    (:func:`execution.rule_studies.hard_stop_instant`). Unknown = False."""
+    from execution.rule_studies import hard_stop_instant  # noqa: PLC0415
+
+    try:
+        at = hard_stop_instant(study)
+        now = _utc(now_utc)
+        return at is not None and now is not None and now >= at
+    except Exception:  # noqa: BLE001 -- unknown: collection goes on, the read still cuts at it
+        return False
+
+
 def _open_deferral_entries(
     study: Any,
     info: Dict[str, Any],
@@ -1072,14 +1121,10 @@ def _open_deferral_entries(
 
     dinfo = info["deferral"]
     try:
-        holder: Dict[str, Any] = {"store": entry_decision_store}
+        decisions_store = _shared_decision_store(entry_decision_store)
 
         def _load(trading_date: str, symbols: List[str]) -> pd.DataFrame:
-            if holder["store"] is None:
-                from data.entry_decision_store import EntryDecisionStore  # noqa: PLC0415
-
-                holder["store"] = EntryDecisionStore(readonly=True)
-            return holder["store"].taken_decisions(trading_date, symbols, strict=True)
+            return decisions_store.taken_decisions(trading_date, symbols, strict=True)
 
         plan = plan_deferral_entries(
             study, positions=positions, entry_ts_by_symbol=entry_ts_by_symbol,
@@ -1127,7 +1172,9 @@ def _resolve_deferrals(
     """Resolve the study's pending B deferrals in a REGULAR cycle, in order
     (plan section 2.4): A not open at the cycle's start -> ``a_exited_first``
     (A closed) or ``a_lost``; the cycle's ET date past the target ->
-    ``b_unpriced`` (eligible cycles found no price) or ``b_missed_session``;
+    ``b_unpriced`` (eligible cycles found no price), ``b_multiple_unavailable``
+    (priced BUY cycles but the live ATR multiple unreadable) or
+    ``b_missed_session``;
     no cycle start, a start before :func:`deferral_b_eligible_from`, or
     ``now`` not after the decision -> wait; no row / no usable ``Price`` ->
     wait (counted on the row); an exit row or a non-BUY ``Action Signal`` ->
@@ -1137,8 +1184,8 @@ def _resolve_deferrals(
     completes existing pairs). A persist block propagates; any other failure
     is recorded in ``info["deferral"]["error"]``."""
     from data.rule_shadow_store import (DEFERRAL_A_EXITED_FIRST, DEFERRAL_A_LOST, DEFERRAL_B_MISSED_SESSION,
-                                        DEFERRAL_B_UNPRICED, DEFERRAL_CANCELLED, DEFERRAL_OPENED, STATUS_CLOSED,
-                                        naive_utc)
+                                        DEFERRAL_B_MULTIPLE_UNAVAILABLE, DEFERRAL_B_UNPRICED, DEFERRAL_CANCELLED,
+                                        DEFERRAL_OPENED, STATUS_CLOSED, naive_utc)
     from execution.rule_studies import live_deferral_multiple
 
     dinfo = info["deferral"]
@@ -1200,12 +1247,16 @@ def _resolve_deferrals(
                 gate()
                 store.set_deferral_target(int(rec["id"]), tgt.isoformat())
             if today > tgt:
-                n_unpriced = rec.get("b_unpriced_cycles")
-                try:
-                    n_unpriced = int(n_unpriced or 0)
-                except (TypeError, ValueError):
-                    n_unpriced = 0
-                _resolve(rec, DEFERRAL_B_UNPRICED if n_unpriced > 0 else DEFERRAL_B_MISSED_SESSION)
+                # The target session's eligible cycles each counted why B
+                # could not open: no usable price first, then an unreadable
+                # live multiple; neither counted = no eligible cycle at all.
+                if _cycle_count(rec.get("b_unpriced_cycles")) > 0:
+                    missed = DEFERRAL_B_UNPRICED
+                elif _cycle_count(rec.get("b_multiple_unavailable_cycles")) > 0:
+                    missed = DEFERRAL_B_MULTIPLE_UNAVAILABLE
+                else:
+                    missed = DEFERRAL_B_MISSED_SESSION
+                _resolve(rec, missed)
                 continue
             eligible_from = deferral_b_eligible_from(tgt, settings_obj) if today == tgt else None
             decided = _utc(rec.get("decided_at"))
@@ -1231,7 +1282,11 @@ def _resolve_deferrals(
                          b_price=px)
                 continue
             if live_mult is None:
-                dinfo["multiple_unavailable"] += 1  # never a guessed stop multiple: wait
+                # Never a guessed stop multiple: wait, counted on the row so a
+                # session that ends this way resolves b_multiple_unavailable.
+                gate()
+                store.bump_deferral_multiple_unavailable(int(rec["id"]))
+                dinfo["multiple_unavailable"] += 1
                 continue
             entry_atr = _positive_finite(a_leg.get("entry_atr"))
             b_leg = {
@@ -1543,14 +1598,10 @@ def _open_sizing_entries(
 
     sinfo = info["sizing"]
     try:
-        holder: Dict[str, Any] = {"store": entry_decision_store}
+        decisions_store = _shared_decision_store(entry_decision_store)
 
         def _load(trading_date: str, symbols: List[str]) -> pd.DataFrame:
-            if holder["store"] is None:
-                from data.entry_decision_store import EntryDecisionStore  # noqa: PLC0415
-
-                holder["store"] = EntryDecisionStore(readonly=True)
-            return holder["store"].taken_decisions(trading_date, symbols, strict=True)
+            return decisions_store.taken_decisions(trading_date, symbols, strict=True)
 
         floor_raw = _setting(settings_obj, "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY")
         plan = plan_sizing_entries(
@@ -1714,6 +1765,9 @@ def run_rule_shadow(
     as a WARNING once per cycle). ``summary["settling"]`` maps each study
     whose shadow read is frozen to ``"read_frozen"``: it opens no new legs
     (no run marker either) while its open legs still exit (D1 PR 2).
+    ``summary["hard_stopped"]`` maps each deferral or sizing study past its
+    hard-stop instant to ``"hard_stop_reached"``: no new legs, since its
+    read's cohort ends there (open legs still exit, S4's B still resolves).
     ``summary["unsupported"]`` lists studies of a kind outside
     ``rule_studies.SUPPORTED_KINDS``, which are skipped entirely.
 
@@ -1757,6 +1811,8 @@ def run_rule_shadow(
         "paused": {},
         # Studies whose shadow read is frozen: no new legs (D1 PR 2).
         "settling": {},
+        # S4/S6 studies past their hard stop: no new legs (batch review 11).
+        "hard_stopped": {},
         "error": None,
     }
     cycle = summary["cycle_id"]
@@ -1969,6 +2025,8 @@ def run_rule_shadow(
             strict=True,
         )
         existing = _existing_entry_keys(all_legs, held)
+        # One lazily opened read-only decision store for every study this cycle.
+        entry_decision_store = _shared_decision_store(entry_decision_store)
         for study in studies:
             info: Dict[str, Any] = {"paused": None, "opened": 0, "skipped": {}}
             summary["studies"][study.study_id] = info
@@ -2004,6 +2062,13 @@ def run_rule_shadow(
                 # Once per cycle per study: a paused study is silent otherwise.
                 logger.warning("Rule shadow %s: paused (%s); no new legs this cycle, open legs still exit.",
                                study.study_id, why)
+                continue
+            if (is_deferral or is_sizing) and _past_hard_stop(study, now_utc):
+                # The read's cohort ends at the hard-stop instant: a later leg
+                # is never read. Open legs still exit (phase 1); S4's pending
+                # B deferrals resolved above.
+                info["hard_stopped"] = HARD_STOP_REACHED
+                summary["hard_stopped"][study.study_id] = HARD_STOP_REACHED
                 continue
             if is_deferral:
                 _open_deferral_entries(

@@ -345,6 +345,46 @@ def test_underpowered_at_the_hard_stop_with_fewer_than_100_entries():
     assert r["verdict"] == rsr.VERDICT_UNDERPOWERED and "at the hard stop" in r["verdict_reason"]
 
 
+def test_post_stop_entries_never_complete_a_cohort_the_hard_stop_left_short():
+    """Batch review 11: at the hard stop (START + 26 weeks = Mon 2027-05-31,
+    00:00 ET) the cohort is the entries made by then ("UNDERPOWERED: the hard
+    stop came short of n"). 60 entries before it and 45 after: a late read is
+    still UNDERPOWERED at 60, never a complete 100 measured on returns."""
+    stop_day = rs.hard_stop_date(S6)
+    assert stop_day == START + timedelta(weeks=26) == date(2027, 5, 31)
+    sizing, legs = _study(60)
+    late_s, late_l = [], []
+    for k in range(45):
+        ts = _et(stop_day + timedelta(days=1 + k // 5), 10, k % 5)
+        late_s.append(_sizing(200 + k, w_a=0.008, w_b=0.01, sym=f"L{k}", ts=ts))
+        late_l += [_leg(200 + k, "A", sym=f"L{k}", ts=ts), _leg(200 + k, "B", sym=f"L{k}", ts=ts)]
+    sizing = pd.DataFrame(sizing.to_dict("records") + late_s)
+    legs = pd.DataFrame(legs.to_dict("records") + late_l)
+    rep = _report(sizing, legs, today=stop_day + timedelta(days=14))
+    assert rep["entries"] == 105 and rep["cohort_entries"] == 60
+    assert rep["post_stop_entries_excluded"] == 45 and rep["hard_stop_at"] == _et(stop_day, 0, 0).isoformat()
+    assert rep["read_point_reason"] == "hard stop reached"
+    r = rep["results"]["B"]
+    assert r["verdict"] == rsr.VERDICT_UNDERPOWERED and r["verdict_reason"].startswith("60 entries")
+    assert r["exploratory"]["coverage"]["study_entries"] == 60
+    assert "45 entries made after it excluded" in rpt.format_report(rep)
+
+
+def test_a_post_stop_entry_never_holds_the_freeze_with_marks_pending():
+    """99 entries by the stop, the 100th after it and still unmarked: the old
+    read completed the cohort with it and pended on its marks."""
+    sizing, legs = _study(99)
+    stop_day = rs.hard_stop_date(S6)
+    ts = _et(stop_day + timedelta(days=1), 15, 0)  # Tue 06-01, open; read Wed 06-02: no later close
+    sizing = pd.DataFrame(sizing.to_dict("records") + [_sizing(300, w_a=0.008, w_b=0.01, sym="LATE", ts=ts)])
+    legs = pd.DataFrame(legs.to_dict("records") + [_leg(300, "A", status="open", sym="LATE", ts=ts),
+                                                   _leg(300, "B", status="open", sym="LATE", ts=ts)])
+    rep = _report(sizing, legs, today=stop_day + timedelta(days=2), closes={"LATE": _series({"2027-05-28": 99.0})})
+    assert rep["cohort_entries"] == 99 and rep["post_stop_entries_excluded"] == 1
+    assert "marks_pending" not in rep and rsr.read_pending_reason(rep) is None
+    assert rep["results"]["B"]["verdict"] == rsr.VERDICT_UNDERPOWERED
+
+
 def test_shadow_invalid_comes_first():
     sizing, legs = _study(100, divergent=lambda i: i % 5 == 0)  # would be UNDERPOWERED
     rep = _report(sizing, legs, real=_real(legs, reason="stop_atr"))

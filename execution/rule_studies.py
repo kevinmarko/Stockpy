@@ -70,7 +70,7 @@ import json
 import logging
 import math
 from dataclasses import dataclass, field
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Dict, List, Mapping, Optional, Tuple
@@ -125,6 +125,12 @@ PAUSE_ENTRY_DECISION_LOG_OFF = "entry_decision_log_off"
 #: A sizing study (S6): the live probe weight is missing, non-finite or <= 0,
 #: so arm B has no weight (the study opens no legs).
 PAUSE_PROBE_WEIGHT_OFF = "probe_weight_off"
+#: A sizing study (S6): ``PAPER_PIPELINE_FLAT_PROBE_SIZING`` (its own ADOPT
+#: key) is on, so every new paper entry logs ``sizing_source="flat_probe"``
+#: and arm A's live Kelly sizing no longer exists to pair (batch review 11:
+#: without this the study kept showing active while skipping every entry as
+#: ``sizing_source_unavailable``).
+PAUSE_FLAT_PROBE_SIZING_ON = "flat_probe_sizing_on"
 
 #: The live exit rule a deferral study's legs read each cycle (D1 operator
 #: answer 2 / D2 operator answer 1): recorded per leg at open, never paused on.
@@ -1024,6 +1030,39 @@ def pause_reason(study: RuleStudy, settings_obj: Any = None) -> Optional[str]:
         return PAUSE_CONTROL_UNAVAILABLE
 
 
+def hard_stop_date(study: Any) -> Optional[date]:
+    """The ET date the study's hard stop is reached: the first ``today`` with
+    ``rule_study_read.weeks_elapsed(study, today) >= hard_stop_weeks``
+    (``(today - start_date).days / 7 >= hard_stop_weeks``). None when the
+    start date or the hard stop is unknown (a queued definition)."""
+    start = getattr(study, "start_date", None)
+    raw = getattr(study, "hard_stop_weeks", None)
+    if not isinstance(start, date) or raw is None or isinstance(raw, bool):
+        return None
+    try:
+        weeks = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(weeks) or weeks <= 0:
+        return None
+    if isinstance(start, datetime):
+        start = start.date()
+    return start + timedelta(days=math.ceil(7.0 * weeks))
+
+
+def hard_stop_instant(study: Any) -> Optional[datetime]:
+    """00:00 ET on :func:`hard_stop_date` (aware UTC): the instant the read's
+    ``hard_stop`` turns true. An entry at or before it was made before the
+    hard stop; one after it was not (S4/S6 cohorts at the hard stop, and
+    the shadow stops opening their legs from it). None when unknown."""
+    day = hard_stop_date(study)
+    if day is None:
+        return None
+    from zoneinfo import ZoneInfo  # noqa: PLC0415
+
+    return datetime.combine(day, time(0, 0), tzinfo=ZoneInfo("America/New_York")).astimezone(timezone.utc)
+
+
 def live_deferral_multiple(settings_obj: Any = None) -> Optional[float]:
     """The live ``PAPER_PIPELINE_ATR_STOP_MULTIPLE`` a deferral study's legs
     stop at, or None when it is missing, non-numeric, non-finite or <= 0
@@ -1075,8 +1114,10 @@ def _sizing_pause_reason(study: RuleStudy, settings_obj: Any) -> Optional[str]:
     in force at activation (``activation_controls``) missing or unusable ->
     ``control_setting_unavailable`` (fail closed); the live probe differs from
     it -> ``control_setting_changed:...`` (operator answer 2); the live ATR
-    multiple unusable -> ``control_setting_unavailable``. NEVER on a changed
-    ATR multiple (D1 operator answer 2) or the probe-floor flag."""
+    multiple unusable -> ``control_setting_unavailable``; the study's own
+    adoption key ``PAPER_PIPELINE_FLAT_PROBE_SIZING`` on ->
+    ``flat_probe_sizing_on`` (no Kelly-sized arm A to pair). NEVER on a
+    changed ATR multiple (D1 operator answer 2) or the probe-floor flag."""
     if getattr(settings_obj, "ENTRY_DECISION_LOG_ENABLED", None) is not True:
         return PAUSE_ENTRY_DECISION_LOG_OFF
     live = live_probe_weight(settings_obj)
@@ -1089,6 +1130,11 @@ def _sizing_pause_reason(study: RuleStudy, settings_obj: Any) -> Optional[str]:
         return f"{PAUSE_CONTROL_MISMATCH}:{SIZING_PROBE_KEY}={live} != activation {at_activation}"
     if live_deferral_multiple(settings_obj) is None:
         return PAUSE_CONTROL_UNAVAILABLE
+    if getattr(settings_obj, "PAPER_PIPELINE_FLAT_PROBE_SIZING", False) is True:
+        # Turned on by hand mid-collection (an ADOPT freezes the read first,
+        # so the study is settling before the key flips): arm A is no longer
+        # the live Kelly sizing, so no new pair can be formed.
+        return PAUSE_FLAT_PROBE_SIZING_ON
     return None
 
 

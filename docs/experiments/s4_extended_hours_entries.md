@@ -279,3 +279,32 @@ from activation, and this file's power math assumes that.
     whose entry price equals the stored close of the session before B's open
     (`disclosures.b_opened_at_prior_close`, with the ones it could not check); the count is printed with
     the verdict and never changes it.
+- 2026-11-29: **the hard-stop cohort is cut at the hard stop (batch review 11)**, before activation (no
+  S4 data read). Nothing above is edited by this note; it implements the D2 PR 2 note's "the hard stop
+  (then the cohort is every entry resolved by then; those still pending are dropped and counted)",
+  which the read did not do: entries collected after the hard stop joined the cohort while the read
+  was pending, and a post entry (or a B opened after the mark session) gave `marks_pending` again with
+  each new extended entry, so the read could never freeze.
+  - **The hard-stop instant** is 00:00 ET on start date + 40 weeks
+    (`execution/rule_studies.py::hard_stop_date` / `hard_stop_instant`): the first ET day on which the
+    read's `weeks_elapsed >= hard_stop_weeks` already turned the read point on. At the hard stop the
+    cohort is the first 80 entries whose A entry (`source_entry_ts`) is at or before that instant.
+    A later entry is never in the cohort, never measured and never waited on; the read discloses it as
+    `post_stop_entries_excluded` (with `hard_stop_at`).
+  - **"Resolved by then" is read as resolved by the hard-stop instant.** A cohort entry whose B row was
+    still `pending` at that instant (its `resolved_at` after it, or unreadable) is dropped as
+    `pending_at_hard_stop`, counted, even if B resolved later; the read discloses how many as
+    `resolved_after_hard_stop`. The planned read point (the first 80 all resolved) still wins when those
+    80 were all made and resolved by the hard stop. A pre-stop entry's marks still follow the S3 rule
+    (a Friday post entry waits for the next session's close), so the freeze waits at most a session.
+  - The coverage line counts the cohort's entries against the live extended taken decisions up to the
+    day before the hard-stop date.
+  - **Collection stops at the hard stop.** From the hard-stop instant the shadow opens no new A legs or
+    deferrals for S4 (`summary["hard_stopped"]`, `"hard_stop_reached"`); open legs still exit and a
+    pending pre-stop B still resolves (it is kept for audit; the read drops it as above).
+  - **A new drop reason, `b_multiple_unavailable`.** An eligible target-session cycle that priced B at
+    BUY but could not read the live ATR multiple used to leave nothing on the row, so the pair resolved
+    as `b_missed_session`. Such a cycle is now counted on the row
+    (`rule_shadow_deferrals.b_multiple_unavailable_cycles`, added by the store's migration) and the
+    pair resolves `b_multiple_unavailable` (no-price cycles still win, as `b_unpriced`). It is dropped
+    and counted like the other drop reasons; the verdict effect is unchanged.

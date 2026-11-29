@@ -544,6 +544,51 @@ def test_a_paused_study_opens_nothing(tmp_path, live, why):
     assert env.store.read_frame().empty and env.sizing().empty
 
 
+def test_flat_probe_sizing_on_by_hand_pauses_s6_instead_of_skipping_silently(tmp_path):
+    """Batch review 11: with PAPER_PIPELINE_FLAT_PROBE_SIZING on, every new
+    entry logs sizing_source="flat_probe" (no Kelly-sized arm A). S6 used to
+    show active while skipping each one as sizing_source_unavailable; it now
+    pauses with its own reason, after the existing checks."""
+    live = _live()
+    live.PAPER_PIPELINE_FLAT_PROBE_SIZING = True
+    assert rs.PAUSE_FLAT_PROBE_SIZING_ON == "flat_probe_sizing_on"
+    assert rs.pause_reason(S6, live) == rs.PAUSE_FLAT_PROBE_SIZING_ON
+    assert rs.is_paused(S6, live)
+    # The earlier checks still come first.
+    live.ENTRY_DECISION_LOG_ENABLED = False
+    assert rs.pause_reason(S6, live) == rs.PAUSE_ENTRY_DECISION_LOG_OFF
+    for off in (False, None, "true", 1):
+        other = _live()
+        other.PAPER_PIPELINE_FLAT_PROBE_SIZING = off
+        assert rs.pause_reason(S6, other) is None, off
+    # Other kinds never read it.
+    live = _live()
+    live.PAPER_PIPELINE_FLAT_PROBE_SIZING = True
+    s4 = dataclasses.replace(next(q.definition for q in rs.STUDY_QUEUE if q.study_id == "s4_extended_hours_entries"),
+                             status=rs.STATUS_ACTIVE, start_date=S6.start_date)
+    assert rs.pause_reason(s4, live) is None
+    env = Env(tmp_path, live=live)
+    env.entry("AAPL", DECIDED, "regular", source="flat_probe", weight=0.01)
+    out = env.cycle(SHADOW, "regular", rows=[row("AAPL")], started=STARTED)
+    assert out["paused"][S6.study_id] == rs.PAUSE_FLAT_PROBE_SIZING_ON
+    assert env.store.read_frame().empty and env.sizing().empty
+
+
+def test_no_new_s6_legs_after_the_hard_stop(tmp_path):
+    """Batch review 11: from 00:00 ET on start + 26 weeks S6 opens nothing
+    (its read's cohort ends there); before it, it collects as usual."""
+    late = dataclasses.replace(S6, start_date=DECIDED.astimezone(ET).date() - timedelta(weeks=26))
+    assert rs.hard_stop_date(late) == DECIDED.astimezone(ET).date()
+    env = Env(tmp_path)
+    env.entry("AAPL", DECIDED, "regular", weight=0.03)
+    out = env.cycle(SHADOW, "regular", rows=[row("AAPL")], started=STARTED, studies=[late])
+    assert out["hard_stopped"] == {S6.study_id: rsh.HARD_STOP_REACHED}
+    assert env.store.read_frame().empty and env.sizing().empty
+    before = dataclasses.replace(late, start_date=late.start_date + timedelta(days=1))
+    out = env.cycle(SHADOW, "regular", rows=[row("AAPL")], started=STARTED, studies=[before])
+    assert out["hard_stopped"] == {} and len(env.sizing()) == 1
+
+
 def test_an_atr_change_does_not_pause_and_moves_s6_stops_but_not_s2s(tmp_path):
     s2 = rs.get_study("s2_atr_stop")
     env = Env(tmp_path)
