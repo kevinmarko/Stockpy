@@ -2069,7 +2069,7 @@ class TestExitRulesAdoption:
             assert k in env_io.ALLOWED_KEYS and k not in env_io.SECRET_KEYS
             assert k in DANGEROUS_KEYS and k in SAFETY_CRITICAL_KEY_REASONS
         with pytest.raises(Exception):
-            Settings.__pydantic_validator__.validate_assignment(Settings.model_construct(), TSTOP, -1)
+            Settings.__pydantic_validator__.validate_assignment(settings.model_copy(), TSTOP, -1)
 
     def test_derive_change_per_arm(self):
         st = _s5()
