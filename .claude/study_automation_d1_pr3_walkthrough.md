@@ -71,8 +71,17 @@ After the freeze every one of these serves the full numbers as before (`basis: a
     positions/portfolio views mark open module positions. Rebuilding a module's excess from them means
     pairing fills by hand across hundreds of orders; they are execution and risk views, not
     module-vs-control numbers, and an open position is not yet a trip.
-  - *Account-wide realized totals* in `GET /pilots/paper-broker/portfolio` (`realized`): one sum over
-    every strategy (main, forward tests, rule arms, all module sleeves). Not per module, not vs control.
+  - *Account-wide realized totals* in `GET /pilots/paper-broker/portfolio` (`realized`): the
+    totals are one sum over every strategy (main, forward tests, rule arms, all module sleeves).
+    (Corrected 2026-11-29, batch review 11.) The block also has `by_close_reason`, the realized P&L
+    and trade count per close reason over every closed trip, and the close reasons `left_top_k`,
+    `not_in_universe` and `max_hold` are written only by `execution/module_sleeves.py`. Those three
+    rows are therefore the module-sleeve family's aggregate over all its trips (every module and the
+    control together, M1's sample included). It is a family aggregate, not per module and not
+    module against control, and it was accepted unblinded.
+  - *Closed by batch review 11 (2026-11-29)*: the trade retrospective, its cohort insights and the
+    Strategy Report Card also served M1's sample; they are blinded now
+    (`.claude/batch_review_11_m1_blinding_gaps_walkthrough.md`).
   - *Hand-run CLIs*: `scripts/paper_outcome_report.py` and `scripts/sleeve_ic_crosscheck.py` keep
     reading every trip. They are not API responses and run only when the operator runs them.
   - *`scripts/module_sleeve_read.py`* shows progress only before the read point (PR 1, unchanged).

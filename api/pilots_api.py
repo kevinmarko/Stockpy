@@ -6867,13 +6867,20 @@ def get_paper_broker_position_detail(symbol: str) -> Dict[str, Any]:
 
 @app.get("/pilots/paper-broker/trades/{trade_id}/retrospective", dependencies=[Depends(require_read_token)])
 def get_paper_broker_trade_retrospective(trade_id: int) -> dict[str, Any]:
-    """Single composed trade retrospective record with entry context, excursion metrics, and calibration."""
+    """Single composed trade retrospective record with entry context, excursion metrics, and calibration.
+
+    M1 blinding (operator answer 5): a module-sleeve trip entered after M1's
+    cutoff keeps this shape with its outcome, excursion, exit context and
+    outcome-derived narrative withheld (``outcome_withheld`` says why) until
+    M1's read is frozen; a failed blinding check withholds every module trip
+    (``pilots/m1_blind.py``)."""
+    from pilots.m1_blind import redact_retrospective
     from pilots.retrospective_composer import RetrospectiveComposer
     composer = RetrospectiveComposer()
     record = composer.compose_trade_retrospective(trade_id=trade_id)
     if record is None:
         raise HTTPException(status_code=404, detail=f"Paper trade {trade_id} not found")
-    return record
+    return redact_retrospective(record)
 
 @app.get("/pilots/paper-broker/retrospective/insights", dependencies=[Depends(require_read_token)])
 def get_paper_broker_retrospective_insights(
@@ -6881,16 +6888,26 @@ def get_paper_broker_retrospective_insights(
     symbol: str | None = None,
     strategy_id: str | None = None,
 ) -> dict[str, Any]:
-    """Batch retrospective insights strictly partitioned by cohort with zero blended metrics."""
+    """Batch retrospective insights strictly partitioned by cohort with zero blended metrics.
+
+    M1 blinding (operator answer 5): until M1's read is frozen, module-sleeve
+    trips entered after M1's cutoff are left out of every cohort, with or
+    without a ``strategy_id`` filter; ``m1_withheld_trips`` counts them and
+    ``m1_withheld_reason`` says why (``pilots/m1_blind.py``, fail closed)."""
+    from pilots.m1_blind import drop_withheld, insights_blinding_fields, withhold_check
     from pilots.retrospective_composer import RetrospectiveComposer
     from pilots.retrospective_insights import generate_batch_retrospective_insights
     composer = RetrospectiveComposer()
     records = composer.compose_retrospectives_batch(symbol=symbol, strategy_id=strategy_id, limit=limit)
-    return generate_batch_retrospective_insights(
+    check, info = withhold_check()
+    records, n_withheld = drop_withheld(records, check)
+    payload = generate_batch_retrospective_insights(
         composed_records=records,
         limit=limit,
         paper_store=composer.paper_store,
     )
+    payload.update(insights_blinding_fields(n_withheld, info))
+    return payload
 
 @app.get("/pilots/paper-broker/bridge/metrics", dependencies=[Depends(require_read_token)])
 def get_paper_broker_bridge_metrics() -> dict[str, Any]:

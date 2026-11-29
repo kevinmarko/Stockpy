@@ -8792,6 +8792,10 @@ export const mockDegradedDigestFixture: DigestPayload = {
   reason: "Not enough browsing history yet to personalize this digest -- showing today's top Radar picks instead.",
 };
 
+/** execution/module_sleeve_study.py::WITHHELD_REASON, verbatim. */
+export const MOCK_M1_WITHHELD_REASON =
+  "withheld until M1's read is frozen: entered after 2026-11-27 (M1's sample; docs/experiments/m1_module_sleeves.md)";
+
 // =============================================================================
 // Retrospective Learning Loop Mock Fixtures (R4, R5, R6)
 // =============================================================================
@@ -9116,6 +9120,63 @@ export const MOCK_RETROSPECTIVE_TRADES: RetrospectiveTradeRecord[] = [
     },
     narrative: "Trade executed with unrecorded provenance; entry context not captured and evaluation data unavailable (bridge failed).",
   },
+  // 6. M1-withheld module-sleeve trip (pilots/m1_blind.py::redact_retrospective): entered
+  // after M1's cutoff while M1's read is not frozen. Same shape; the outcome, excursion,
+  // exit context and outcome-derived narrative are withheld, with the reason.
+  {
+    trade_id: 501,
+    symbol: "AMD",
+    strategy_id: "module/macd_momentum",
+    pilot_id: null,
+    side: "BUY",
+    qty: 3,
+    entry_ts: "2026-12-01T15:05:00Z",
+    entry_price: 142.3,
+    exit_ts: "2026-12-04T20:55:00Z",
+    exit_price: null,
+    commission: 0.12,
+    realized_pnl: null,
+    realized_pnl_pct: null,
+    holding_period_days: 3.24,
+    close_reason: "left_top_k",
+    exit_context: null,
+    exit_context_status: "withheld",
+    provenance: "unknown",
+    snapshot: {
+      captured: false,
+      decision_context_status: "not_captured",
+      provenance: "unknown",
+      reason: "not captured",
+    },
+    bridge_status: "excluded",
+    bridged_trade_id: null,
+    bridge_error: null,
+    bridged_at: null,
+    excursion: {
+      evaluation_status: "withheld",
+      status: "withheld",
+      bridge_reached: true,
+      mae: null,
+      mfe: null,
+      edge_ratio: null,
+      realized_slippage: null,
+      reason: MOCK_M1_WITHHELD_REASON,
+    },
+    calibration: {
+      status: "not_applicable",
+      calibration_status: "not_applicable",
+      conviction: null,
+      bin_range: null,
+      bin_center: null,
+      bin_win_rate: null,
+      historical_bin_win_rate: null,
+      bin_trade_count: null,
+      calibration_error: null,
+      reason: "Model calibration not applicable for manual or uncalibrated trades",
+    },
+    narrative: `module/macd_momentum BUY on AMD: the outcome, the hold-period excursion and the exit context are ${MOCK_M1_WITHHELD_REASON}.`,
+    outcome_withheld: MOCK_M1_WITHHELD_REASON,
+  },
 ];
 
 export const MOCK_RETROSPECTIVE_INSIGHTS: BatchRetrospectiveInsightsResponse = {
@@ -9235,6 +9296,11 @@ export const MOCK_RETROSPECTIVE_INSIGHTS: BatchRetrospectiveInsightsResponse = {
       error: "Database lock contention during TransactionsStore write",
     },
   },
+  // M1 blinding (pilots/m1_blind.py): the one later module-sleeve trip (trade 501) is left out of every cohort.
+  m1_blinded: true,
+  m1_withheld_trips: 1,
+  m1_withheld_reason: MOCK_M1_WITHHELD_REASON,
+  m1_as_of_cutoff: "2026-11-27",
 };
 
 export const MOCK_BRIDGE_RELIABILITY: BridgeReliabilityResponse = MOCK_RETROSPECTIVE_INSIGHTS.bridge_health;
@@ -11829,7 +11895,41 @@ export const mockApi = {
           last_exit_ts: null,
           reason: "insufficient sample (n=7)",
         },
-      }
+      },
+      {
+        // A module-sleeve bucket while M1 collects (pilots/m1_blind.py): the actual side
+        // covers only trips entered on or before the cutoff; 14 later trips are dropped
+        // before any stat and counted in m1_blinding.
+        pilot_id: "module/macd_momentum",
+        name: "module/macd_momentum",
+        category: "Other",
+        is_pilot: false,
+        predicted: {
+          sharpe: null, max_drawdown: null, pbo: null, dsr: null, deployable: null,
+          reason: "non-pilot bucket", n_trials: null, is_options_selling: null,
+          stress_gate_passed: null, report_date: null,
+        },
+        actual: {
+          realized_sharpe_proxy: 0.41,
+          max_cumulative_drawdown_usd: 38.5,
+          trade_count: 11,
+          unmeasured_trade_count: 0,
+          win_rate: 0.545,
+          avg_realized_pnl_pct: 0.0021,
+          total_realized_pnl_usd: 24.1,
+          first_exit_ts: "2026-11-03T20:58:00Z",
+          last_exit_ts: "2026-11-27T20:58:00Z",
+          reason: null,
+        },
+        m1_blinding: {
+          blinded: true,
+          basis: "seen_before_m1",
+          as_of_cutoff: "2026-11-27",
+          withheld_trade_count: 14,
+          reason: MOCK_M1_WITHHELD_REASON,
+          note: "M1 collecting: these figures cover trips entered on or before 2026-11-27 only (already seen); 14 later trip(s) withheld until M1's read is frozen.",
+        },
+      },
     ];
   },
   async health() {
@@ -17827,6 +17927,9 @@ let paperClosedTrades: PaperBrokerClosedTrade[] = [...MOCK_EXT_PAPER_CLOSED_TRAD
   leg_group_id: null,
   // Legacy rows (before the session tags): entry and exit session unknown.
   ...MOCK_UNKNOWN_SESSIONS,
+  // M1 blinding (redact_trade_rows): a withheld module-sleeve trip carries the reason; its
+  // outcome fields (exit price, P&L, return, exit quote and context) are already null.
+  ...(t.outcome_withheld ? { outcome_withheld: t.outcome_withheld } : {}),
 }))];
 let paperClosedTradeIdSeq = 105;
 

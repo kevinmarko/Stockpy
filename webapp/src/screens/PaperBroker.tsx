@@ -21,6 +21,7 @@ import { FillDetail, fillImpactText, fillImpactTitle, fmtAdvShare } from "../com
 import { PaperSessionIndicator } from "../components/paper/PaperSessionIndicator";
 import { SessionTag } from "../components/paper/SessionTag";
 import { LabLedgerPanel } from "../components/paper/LabLedgerPanel";
+import { OutcomeWithheld } from "../components/paper/OutcomeWithheld";
 
 // Loading/error placeholder for the screen's core (always-on) data sections.
 function CoreSectionLoading({ label }: { label: string }) {
@@ -127,6 +128,9 @@ const OrderRow = memo(function OrderRow({ o, open, onToggle }: { o: PaperBrokerO
 const ClosedTradeRow = memo(function ClosedTradeRow({
   t, open, onToggle, onAutopsy,
 }: { t: PaperBrokerClosedTrade; open: boolean; onToggle: (id: number) => void; onAutopsy: (id: number) => void }) {
+  // M1 blinding: a module-sleeve trip entered after M1's cutoff arrives with its outcome
+  // fields null and `outcome_withheld` set (redact_trade_rows); render "withheld", never $0.00.
+  const withheld = t.outcome_withheld ?? null;
   return (
     <Fragment>
       <tr style={{ borderBottom: open ? "none" : `1px solid ${theme.border}` }}>
@@ -151,23 +155,33 @@ const ClosedTradeRow = memo(function ClosedTradeRow({
         <td style={{ padding: "12px 16px", color: t.side === "BUY" ? theme.growth : theme.decline }}>{t.side}</td>
         <td style={{ padding: "12px 16px", textAlign: "right" }}>{t.qty}</td>
         <td style={{ padding: "12px 16px", textAlign: "right" }}>${t.entry_price.toFixed(2)}</td>
-        <td style={{ padding: "12px 16px", textAlign: "right" }}>${t.exit_price.toFixed(2)}</td>
-        <td style={{ padding: "12px 16px", textAlign: "right", color: t.realized_pnl >= 0 ? theme.growth : theme.decline }}>
-          ${t.realized_pnl.toFixed(2)}
+        <td style={{ padding: "12px 16px", textAlign: "right" }} data-testid={`paper-trade-exit-${t.trade_id}`}>
+          {withheld ? <OutcomeWithheld reason={withheld} /> : t.exit_price != null ? `$${t.exit_price.toFixed(2)}` : "—"}
+        </td>
+        <td
+          style={{ padding: "12px 16px", textAlign: "right", color: t.realized_pnl == null ? theme.textMuted : t.realized_pnl >= 0 ? theme.growth : theme.decline }}
+          data-testid={`paper-trade-pnl-${t.trade_id}`}
+        >
+          {withheld ? <OutcomeWithheld reason={withheld} /> : t.realized_pnl != null ? `$${t.realized_pnl.toFixed(2)}` : "—"}
         </td>
         <td style={{ padding: "12px 16px", textAlign: "right", color: t.realized_pnl_pct == null ? theme.textMuted : t.realized_pnl_pct >= 0 ? theme.growth : theme.decline }}>
-          {t.realized_pnl_pct != null ? `${(t.realized_pnl_pct * 100).toFixed(2)}%` : "—"}
+          {withheld ? <OutcomeWithheld reason={withheld} /> : t.realized_pnl_pct != null ? `${(t.realized_pnl_pct * 100).toFixed(2)}%` : "—"}
         </td>
         <td style={{ padding: "12px 16px", color: theme.textSecondary }} title={t.close_reason}>{closeReasonLabel(t.close_reason)}</td>
         <td style={{ padding: "12px 16px", textAlign: "center" }}>
-          <button
-            type="button"
-            className="btn btn-neutral"
-            onClick={() => onAutopsy(t.trade_id)}
-            style={{ padding: "4px 8px", fontSize: 11 }}
-          >
-            Autopsy &rarr;
-          </button>
+          {/* No autopsy for a withheld trip: its outcome, excursion and narrative are M1's sample. */}
+          {withheld ? (
+            <OutcomeWithheld reason={withheld} testId={`paper-trade-autopsy-withheld-${t.trade_id}`} />
+          ) : (
+            <button
+              type="button"
+              className="btn btn-neutral"
+              onClick={() => onAutopsy(t.trade_id)}
+              style={{ padding: "4px 8px", fontSize: 11 }}
+            >
+              Autopsy &rarr;
+            </button>
+          )}
         </td>
       </tr>
       {open && (

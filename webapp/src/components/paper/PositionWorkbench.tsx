@@ -28,6 +28,7 @@ import { useApi } from "../../hooks/useApi";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { alpha, theme } from "../../theme";
 import { ExtQuoteDetail } from "./ExtQuoteDetail";
+import { OutcomeWithheld } from "./OutcomeWithheld";
 import { SessionTag } from "./SessionTag";
 import { Button, Chip, ErrorState, InfoTip, Loading, Notice, Select, Table } from "../ui";
 
@@ -620,7 +621,12 @@ function PositionDetail({ symbol, onTrade }: { symbol: string; onTrade?: (symbol
                     </td>
                     <td className="num">{daysOr(t.holding_period_days)}</td>
                     <td className="num" style={{ color: signColor(t.realized_pnl) }}>
-                      {signedUsdOr(t.realized_pnl)} ({pctOr(t.realized_pnl_pct, true)})
+                      {/* M1 blinding: a withheld module-sleeve trip says so, not "unavailable". */}
+                      {t.outcome_withheld ? (
+                        <OutcomeWithheld reason={t.outcome_withheld} />
+                      ) : (
+                        <>{signedUsdOr(t.realized_pnl)} ({pctOr(t.realized_pnl_pct, true)})</>
+                      )}
                     </td>
                     <td>{t.close_reason}</td>
                   </tr>

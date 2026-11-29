@@ -149,21 +149,45 @@ export function RetrospectiveDetailModal({
                   style={{
                     fontSize: 20,
                     fontWeight: 700,
-                    color: trade.realized_pnl >= 0 ? theme.growth : theme.decline,
+                    color: trade.realized_pnl == null ? theme.textMuted : trade.realized_pnl >= 0 ? theme.growth : theme.decline,
                   }}
+                  data-testid="retro-realized-pnl"
                 >
-                  {trade.realized_pnl >= 0 ? "+" : ""}${trade.realized_pnl.toFixed(2)}
+                  {/* M1 blinding: a withheld module-sleeve trip has its outcome null (outcome_withheld). */}
+                  {trade.outcome_withheld ? (
+                    <span title={trade.outcome_withheld}>withheld</span>
+                  ) : trade.realized_pnl != null ? (
+                    `${trade.realized_pnl >= 0 ? "+" : ""}$${trade.realized_pnl.toFixed(2)}`
+                  ) : (
+                    "—"
+                  )}
                 </div>
                 <div style={{ fontSize: 13, color: theme.textSecondary, marginTop: 2 }}>
                   {trade.realized_pnl_pct != null
                     ? `${(trade.realized_pnl_pct * 100).toFixed(2)}%`
-                    : "—"}
+                    : trade.outcome_withheld ? "return withheld" : "—"}
                   {trade.holding_period_days != null
                     ? ` over ${trade.holding_period_days.toFixed(1)}d`
                     : ""}
                 </div>
               </div>
             </div>
+
+            {trade.outcome_withheld && (
+              <div
+                data-testid="retro-outcome-withheld"
+                style={{
+                  padding: "10px 14px",
+                  borderRadius: 8,
+                  border: `1px solid ${theme.border}`,
+                  background: theme.surface2,
+                  color: theme.textSecondary,
+                  fontSize: 13,
+                }}
+              >
+                Outcome, hold-period excursion and exit context hidden (M1 blinding): {trade.outcome_withheld}
+              </div>
+            )}
 
             {/* Badges: Provenance & Snapshot status */}
             <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
@@ -345,7 +369,7 @@ export function RetrospectiveDetailModal({
                       </span>
                     ) : (
                       <span style={{ fontSize: 12, fontWeight: 500, color: theme.textMuted }}>
-                        Evaluation data unavailable
+                        {trade.excursion.evaluation_status === "withheld" ? "Withheld" : "Evaluation data unavailable"}
                       </span>
                     )}
                   </div>
@@ -371,7 +395,7 @@ export function RetrospectiveDetailModal({
                       </span>
                     ) : (
                       <span style={{ fontSize: 12, fontWeight: 500, color: theme.textMuted }}>
-                        Evaluation data unavailable
+                        {trade.excursion.evaluation_status === "withheld" ? "Withheld" : "Evaluation data unavailable"}
                       </span>
                     )}
                   </div>

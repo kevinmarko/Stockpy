@@ -3,7 +3,7 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 import { MemoryRouter } from "react-router";
 import { PaperBroker } from "./PaperBroker";
 import { api } from "../api/client";
-import { MOCK_CORPORATE_ACTIONS, MOCK_PAPER_PORTFOLIO, MOCK_PAPER_PORTFOLIO_ERROR, mockPaperPositionNotHeld } from "../api/mock";
+import { MOCK_CORPORATE_ACTIONS, MOCK_PAPER_PORTFOLIO, MOCK_PAPER_PORTFOLIO_ERROR, mockApi, mockPaperPositionNotHeld } from "../api/mock";
 import type { PaperBrokerOrder, PaperPortfolioResponse, PaperSessionStatus } from "../api/types";
 
 /** An empty, healthy portfolio (no positions) for tests that are about something else. */
@@ -213,6 +213,38 @@ describe("PaperBroker", () => {
     const pctCell = cells.find((c) => c.textContent === "—") as HTMLElement;
     expect(pctCell).toBeDefined();
     expect(pctCell.style.color).toBe("var(--text-muted)");
+  });
+
+  it("an M1-withheld closed trade renders 'withheld' with the reason and no Autopsy button, never a crash or $0.00", async () => {
+    // redact_trade_rows sends exit_price / realized_pnl / realized_pnl_pct as null with
+    // outcome_withheld; the row used to call exit_price.toFixed() and blank the whole screen.
+    const rows = await mockApi.getPaperBrokerClosedTrades(100);
+    const withheld = rows.find((t) => t.outcome_withheld);
+    expect(withheld).toBeDefined();
+    expect(withheld!.exit_price).toBeNull();
+    expect(withheld!.realized_pnl).toBeNull();
+    vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({ equity: 100000, cash: 100000, buying_power: 100000 });
+    vi.mocked(api.getPaperBrokerPositions).mockResolvedValue([]);
+    vi.mocked(api.getPaperBrokerOrders).mockResolvedValue([]);
+    vi.mocked(api.getPaperBrokerClosedTrades).mockResolvedValue(rows);
+    render(
+      <MemoryRouter>
+        <PaperBroker />
+      </MemoryRouter>
+    );
+    fireEvent.click(await screen.findByTestId("paper-view-closed"));
+    const id = withheld!.trade_id;
+    const exitCell = await screen.findByTestId(`paper-trade-exit-${id}`);
+    expect(exitCell).toHaveTextContent("withheld");
+    expect(within(exitCell).getByText("withheld")).toHaveAttribute("title", withheld!.outcome_withheld!);
+    const pnlCell = screen.getByTestId(`paper-trade-pnl-${id}`);
+    expect(pnlCell).toHaveTextContent("withheld");
+    const row = exitCell.closest("tr") as HTMLElement;
+    expect(row.textContent).not.toMatch(/\$0\.00|NaN/);
+    expect(within(row).queryByRole("button", { name: /Autopsy/ })).not.toBeInTheDocument();
+    expect(screen.getByTestId(`paper-trade-autopsy-withheld-${id}`)).toBeInTheDocument();
+    // the other rows still render their outcomes and their Autopsy buttons
+    expect(screen.getAllByRole("button", { name: /Autopsy/ }).length).toBe(rows.length - 1);
   });
 
   it("a rejected order with a null price renders '—', never '$0.00'", async () => {

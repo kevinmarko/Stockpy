@@ -238,3 +238,27 @@ verdict (`validation/harness.py`'s gate still applies).
   blotter's fill prices, open positions' marks, and the account-wide realized totals of
   `GET /pilots/paper-broker/portfolio` (all strategies together). The walkthrough
   `.claude/study_automation_d1_pr3_walkthrough.md` lists why each of these is or is not a leak.
+- 2026-11-29: **three more screens blinded, and a correction to the 2026-11-28 note (batch review
+  11).** No M1 outcome was read to write this note. Nothing above is edited by it. A review found
+  three operator paths that still served M1's sample; they are now blinded the same way, through
+  `pilots/m1_blind.py`, which only applies `execution/module_sleeve_study.py`'s cutoff and check.
+  When the check itself fails, every `module/*` trip is withheld, pre-cutoff ones too (as the
+  paper-broker blotter already did).
+  - `GET /pilots/paper-broker/trades/{id}/retrospective`: a later module trip keeps the record's
+    shape, with `exit_price`, `realized_pnl`, `realized_pnl_pct` and `exit_context` null, the
+    excursion (`evaluation_status: "withheld"`; MAE, MFE, edge ratio, slippage null), a narrative
+    with no outcome in it, and `outcome_withheld`.
+  - `GET /pilots/paper-broker/retrospective/insights`: later module trips are left out of every
+    cohort, with or without a `strategy_id` filter; `m1_withheld_trips` counts them and
+    `m1_withheld_reason` says why.
+  - `GET /strategy/report-card`: later module trips are dropped before the per-bucket statistics,
+    so each `module/*` row (the control included) covers already-seen trips only, with an
+    `m1_blinding` block (`withheld_trade_count`, the reason, a note). Every other row is unchanged.
+  - **Correction.** The 2026-11-28 note calls the portfolio's realized totals "all strategies
+    together". That is incomplete. `GET /pilots/paper-broker/portfolio`'s `realized` block also has
+    `by_close_reason`, the realized P&L and trade count per close reason over every closed trip. The
+    close reasons `left_top_k`, `not_in_universe` and `max_hold` are written only by
+    `execution/module_sleeves.py`, so those three rows are the module-sleeve family's aggregate over
+    all its trips: every module and the control together, M1's sample included. They are not per
+    module and not module against control. This was disclosed in review and accepted; it stays
+    unblinded.

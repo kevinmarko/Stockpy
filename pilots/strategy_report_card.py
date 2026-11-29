@@ -232,12 +232,26 @@ def strategy_report_card_rows() -> List[Dict[str, Any]]:
         logger.error(f"PaperAccountStore query failed: {e}")
         trades = []
         
+    # M1 blinding (operator answer 5; pilots/m1_blind.py): until M1's read is
+    # frozen, a module-sleeve trip entered after M1's cutoff is left out of its
+    # bucket before any stat is computed (as the experiments drawer drops it),
+    # and counted per bucket. A failed check withholds every module trip.
+    from pilots.m1_blind import report_card_blinding, withhold_check
+
+    withhold, blind_info = withhold_check()
+    blinded = bool(blind_info.get("blinded"))
+    withheld_by_bucket: Dict[str, int] = {}
+
     # Group trades by normalized pilot ID
     grouped_trades: Dict[str, List[Dict[str, Any]]] = {}
     for t in trades:
         raw_id = t.get("strategy_id") or ""
         norm_id = _normalize_strategy_id(raw_id)
         if norm_id:
+            if blinded and withhold(raw_id, t.get("entry_ts")):
+                withheld_by_bucket[norm_id] = withheld_by_bucket.get(norm_id, 0) + 1
+                grouped_trades.setdefault(norm_id, [])  # the bucket still shows, with its count
+                continue
             grouped_trades.setdefault(norm_id, []).append(t)
             
     # Process Pilots
@@ -288,6 +302,13 @@ def strategy_report_card_rows() -> List[Dict[str, Any]]:
                 "predicted": pred,
                 "actual": act,
             }
+            if blinded and _is_module_bucket(norm_id):
+                row["m1_blinding"] = report_card_blinding(withheld_by_bucket.get(norm_id, 0), blind_info)
             rows.append(row)
             
     return rows
+
+
+def _is_module_bucket(norm_id: str) -> bool:
+    """A module-sleeve bucket (``module/<name>``, the control included)."""
+    return norm_id.strip().lower().startswith("module/")

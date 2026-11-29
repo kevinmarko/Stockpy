@@ -9,6 +9,7 @@ import type {
   RetrospectiveTradeRecord,
 } from "../api/types";
 import { RetrospectiveDetailModal } from "../components/RetrospectiveDetailModal";
+import { OutcomeWithheld } from "../components/paper/OutcomeWithheld";
 import { TabGuide } from "../components/TabGuide";
 import { Tile, Loading, EmptyState, ErrorState, Select, Notice } from "../components/ui";
 import {
@@ -398,7 +399,9 @@ export function RetrospectiveJournal() {
                   {filteredTrades.map((t) => {
                     const retro = retroMap[t.trade_id];
                     const prov = retro ? retro.provenance : "unknown"; // Never infer provenance from strategy_id presence (the same anti-fabrication rule pilots/retrospective_composer.py itself enforces) -- until the composer's own read has resolved, the honest state is "unknown", not a guess.
-                    const isWin = t.realized_pnl >= 0;
+                    // M1 blinding: a withheld module-sleeve trip has its outcome null (outcome_withheld).
+                    const withheld = t.outcome_withheld ?? retro?.outcome_withheld ?? null;
+                    const isWin = t.realized_pnl != null && t.realized_pnl >= 0;
 
                     return (
                       <tr
@@ -494,10 +497,17 @@ export function RetrospectiveJournal() {
                             padding: "10px 14px",
                             textAlign: "right",
                             fontWeight: 600,
-                            color: isWin ? theme.growth : theme.decline,
+                            color: t.realized_pnl == null ? theme.textMuted : isWin ? theme.growth : theme.decline,
                           }}
+                          data-testid={`journal-pnl-${t.trade_id}`}
                         >
-                          {isWin ? "+" : ""}${t.realized_pnl.toFixed(2)}
+                          {withheld ? (
+                            <OutcomeWithheld reason={withheld} />
+                          ) : t.realized_pnl != null ? (
+                            `${isWin ? "+" : ""}$${t.realized_pnl.toFixed(2)}`
+                          ) : (
+                            "—"
+                          )}
                         </td>
 
                         {/* Realized PnL % */}
@@ -513,7 +523,7 @@ export function RetrospectiveJournal() {
                             color: t.realized_pnl_pct == null ? theme.textMuted : t.realized_pnl_pct >= 0 ? theme.growth : theme.decline,
                           }}
                         >
-                          {t.realized_pnl_pct != null ? `${(t.realized_pnl_pct * 100).toFixed(2)}%` : "—"}
+                          {withheld ? <OutcomeWithheld reason={withheld} /> : t.realized_pnl_pct != null ? `${(t.realized_pnl_pct * 100).toFixed(2)}%` : "—"}
                         </td>
 
                         {/* MAE -- a fraction of entry price (evaluation_engine.py's
@@ -524,7 +534,7 @@ export function RetrospectiveJournal() {
                               `-${(retro.excursion.mae * 100).toFixed(1)}%`
                             ) : (
                               <span style={{ fontSize: 11, color: theme.textMuted }}>
-                                {retro.bridge_status === "failed" ? "Bridge error" : "Unavailable"}
+                                {retro.excursion.evaluation_status === "withheld" ? "Withheld" : retro.bridge_status === "failed" ? "Bridge error" : "Unavailable"}
                               </span>
                             )
                           ) : (
@@ -539,7 +549,7 @@ export function RetrospectiveJournal() {
                               `+${(retro.excursion.mfe * 100).toFixed(1)}%`
                             ) : (
                               <span style={{ fontSize: 11, color: theme.textMuted }}>
-                                {retro.bridge_status === "failed" ? "Bridge error" : "Unavailable"}
+                                {retro.excursion.evaluation_status === "withheld" ? "Withheld" : retro.bridge_status === "failed" ? "Bridge error" : "Unavailable"}
                               </span>
                             )
                           ) : (
@@ -672,6 +682,14 @@ export function RetrospectiveJournal() {
             <EmptyState title="No insight data available" />
           ) : (
             <>
+              {/* M1 blinding: module-sleeve trips whose outcome M1 hides are left out of every cohort. */}
+              {(insights.data.m1_withheld_trips ?? 0) > 0 && (
+                <Notice variant="info" data-testid="retro-insights-m1-withheld">
+                  {insights.data.m1_withheld_trips} module-sleeve trip{insights.data.m1_withheld_trips === 1 ? " is" : "s are"} left
+                  out of every cohort below: {insights.data.m1_withheld_reason ?? "outcome withheld (M1 blinding)"}
+                </Notice>
+              )}
+
               {/* Automated vs Manual Cohort Cards */}
               <div
                 style={{

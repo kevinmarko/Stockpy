@@ -94,6 +94,16 @@ describe("StrategyReportCard", () => {
     expect(within(tf).queryByText(/non-pilot bucket/)).not.toBeInTheDocument();
   });
 
+  it("says a module-sleeve row covers already-seen trips only while M1 collects, and on no other row", async () => {
+    renderScreen();
+    const mod = await screen.findByTestId("report-card-row-module/macd_momentum");
+    const note = within(mod).getByTestId("report-card-m1-blinding-module/macd_momentum");
+    expect(note).toHaveTextContent("trips entered on or before 2026-11-27 only");
+    expect(note).toHaveTextContent("14 later trip(s) withheld");
+    expect(note).toHaveAttribute("title", expect.stringContaining("withheld until M1's read is frozen"));
+    expect(screen.getAllByTestId(/^report-card-m1-blinding-/)).toHaveLength(1);
+  });
+
   it("never renders the string 'N/A' anywhere on the page (CONSTRAINT #4)", async () => {
     renderScreen();
     await screen.findByTestId("report-card-row-trend-following");
