@@ -296,6 +296,14 @@ class RuleStudy:
     #: fills it for a sizing study; empty otherwise). Not part of the
     #: identity: it is what the study pauses against, not what it measures.
     activation_controls: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    #: Display only: what each arm does, in words, for a kind whose ``arms``
+    #: values are not what the arms vary (a deferral or sizing study's arms
+    #: are one shared exit rule). Read by the Rule Tests detail
+    #: (``pilots/rule_study_lab.py``); never part of the identity, the read or
+    #: any runner. Empty = no labels (exit and entry studies describe their
+    #: arms from ``arms`` / ``entry_profiles``). Left out of equality too
+    #: (``compare=False``): two studies that measure the same thing are equal.
+    arm_labels: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}), compare=False)
 
     def __post_init__(self) -> None:
         # Freeze the mappings so the frozen dataclass is genuinely immutable.
@@ -303,6 +311,7 @@ class RuleStudy:
         object.__setattr__(self, "entry_profiles", MappingProxyType(dict(self.entry_profiles)))
         object.__setattr__(self, "baseline_settings", MappingProxyType(dict(self.baseline_settings)))
         object.__setattr__(self, "activation_controls", MappingProxyType(dict(self.activation_controls)))
+        object.__setattr__(self, "arm_labels", MappingProxyType(dict(self.arm_labels)))
 
     @property
     def control_value(self) -> float:
@@ -449,6 +458,8 @@ STUDY_QUEUE: Tuple[QueuedStudy, ...] = (
             min_usable_pairs=40,
             min_effect=0.005,
             extra=MappingProxyType({"record_settings": ("ENTRY_DECISION_LOG_ENABLED",), "report_only": True}),
+            # The doc's Arms table, in words (display only; not in the identity).
+            arm_labels={"A": "enter at the extended-hours fill", "B": "defer to the regular session"},
         ),
     ),
     QueuedStudy(
@@ -487,6 +498,8 @@ STUDY_QUEUE: Tuple[QueuedStudy, ...] = (
             extra=MappingProxyType({"record_settings": (
                 "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY", "ENTRY_DECISION_LOG_ENABLED",
                 "PAPER_PIPELINE_ATR_STOP_MULTIPLE", "KELLY_SAMPLE_START_DATE")}),
+            # The doc's Arms table, in words (display only; not in the identity).
+            arm_labels={"A": "Kelly weight", "B": "flat paper probe"},
         ),
     ),
     QueuedStudy(
@@ -655,6 +668,9 @@ def _validate_study(st: RuleStudy) -> None:
         raise ValueError(f"{st.study_id}: min_shadow_agreement must be in (0, 1]")
     if st.kind not in SUPPORTED_KINDS:
         raise ValueError(f"{st.study_id}: unknown kind {st.kind!r}")
+    for arm, label in dict(st.arm_labels).items():
+        if arm not in st.arms or not isinstance(label, str) or not label.strip():
+            raise ValueError(f"{st.study_id}: arm_labels must name its arms with non-empty text ({arm!r})")
     if st.rebased_at is not None and study_rebased_at(st) is None:
         raise ValueError(f"{st.study_id}: rebased_at must be timezone-aware and inside "
                          f"the start_date ET session")
