@@ -1538,6 +1538,11 @@ class ForecastTracker:
           commit. An exception escaping the block rolls the whole batch back,
           is logged, and propagates. A failed final commit is rolled back and
           logged, never raised (CONSTRAINT #6).
+        * Whether the outermost block's writes landed is readable after it
+          ends, on the same thread, from :meth:`last_batch_committed`: False
+          when the final commit failed or the block raised (everything the
+          block wrote was rolled back), True otherwise. A caller that must
+          not lose the writes retries them outside a batch.
         * Nested ``batch()`` blocks on one thread join the outer one. Other
           threads are unaffected (per-thread state).
         """
@@ -1553,10 +1558,13 @@ class ForecastTracker:
                 state.depth -= 1
             return
         failed = False
+        self._batch_local.committed = None
+        committed = True
         try:
             yield self
         except BaseException:
             failed = True
+            committed = False
             raise
         finally:
             state.depth -= 1
@@ -1573,6 +1581,7 @@ class ForecastTracker:
                         else:
                             self._timed_commit(conn)
                 except Exception as exc:
+                    committed = False
                     try:
                         if self._conn is not None:
                             self._conn.rollback()
@@ -1582,6 +1591,15 @@ class ForecastTracker:
                 finally:
                     state.holding = False
                     self._lock.release()
+            # Set in the finally so a block that raised reports False too.
+            self._batch_local.committed = committed
+
+    def last_batch_committed(self) -> Optional[bool]:
+        """Whether the last outermost :meth:`batch` block that ended on THIS
+        thread kept its writes: True (committed, or nothing to commit), False
+        (its final commit failed or the block raised, so it was rolled back),
+        None (no batch has ended on this thread). Never raises."""
+        return getattr(self._batch_local, "committed", None)
 
     def pop_timings(self) -> Dict[str, float]:
         """Measurement only: ``{"lock_wait_s", "lock_contended", "commit_s",
@@ -1730,7 +1748,7 @@ class ForecastTracker:
         blend_meta: Optional[Dict[str, Sequence[str]]] = None,
         origin_price: Optional[float] = None,
         model_band_scales: Optional[Dict[str, float]] = None,
-    ) -> None:
+    ) -> bool:
         """Record per-model forecast prices for future validation.
 
         **One row per symbol x model x horizon x US/Eastern trading day**
@@ -1751,6 +1769,11 @@ class ForecastTracker:
 
         Skips models with a price of 0.0 or below (model did not produce output).
         A per-call try/except ensures a DB failure never aborts the caller.
+
+        Returns True when the write succeeded (or there was nothing to
+        write), False when it failed and was rolled back (logged). Inside
+        :meth:`batch` True means the call's own savepoint was released; the
+        batch's final commit is reported by :meth:`last_batch_committed`.
 
         Parameters
         ----------
@@ -1850,7 +1873,7 @@ class ForecastTracker:
                 rows.append((symbol.upper(), name, horizon_days, ts_iso, price, lower, upper,
                              now_iso, g_fallback, g_admitted, b_models, b_scale))
             if not rows:
-                return
+                return True
             with self._write_txn() as conn:
                 for sym, name, h, ts, price, lower, upper, rec, g_fb, g_adm, b_mod, b_sc in rows:
                     updated = 0
@@ -1888,9 +1911,11 @@ class ForecastTracker:
                             (sym, name, h, ts, price, lower, upper, rec, day, g_fb, g_adm, b_mod,
                              origin, reason, b_sc),
                         )
+            return True
         except Exception as exc:
             self._safe_rollback()
             logger.warning("ForecastTracker.record_forecasts(%s, h=%d) failed: %s", symbol, horizon_days, exc)
+            return False
 
     def update_actuals(
         self,

@@ -769,9 +769,14 @@ class ForecastingEngine:
         buffered (``generate_forecast(record_sink=...)``) in one commit, AFTER
         the pool. ``persist`` is the caller's write-time check
         (``pipeline/cycle_abandon.should_persist``): False writes nothing.
-        A failing batch is retried call by call so one bad row cannot lose
-        the cycle's records. Returns ``{"written", "dropped", "failed"}``.
-        Never raises."""
+        When the batch's one commit does not land (it failed and was rolled
+        back: ``ForecastTracker.last_batch_committed``) or the block raised,
+        every call is retried on its own, each committing by itself, so one
+        bad row or one failed commit cannot lose the cycle's records.
+        ``written``/``failed`` count each call's own result
+        (``record_forecasts`` returns False when it caught an error; a
+        tracker that returns nothing counts as written).
+        Returns ``{"written", "dropped", "failed"}``. Never raises."""
         stats = {"written": 0, "dropped": 0, "failed": 0}
         if not records:
             return stats
@@ -779,27 +784,36 @@ class ForecastingEngine:
             stats["dropped"] = len(records)
             return stats
 
-        def _write(args: tuple, kwargs: Dict[str, Any]) -> None:
+        def _write(args: tuple, kwargs: Dict[str, Any]) -> bool:
             with self._phase("tracker_write"):
-                self._tracker.record_forecasts(*args, **kwargs)
+                return self._tracker.record_forecasts(*args, **kwargs) is not False
 
+        from forecasting.forecast_tracker import ForecastTracker
         try:
+            results = []
             with self.ledger_batch():
                 for args, kwargs in records:
-                    _write(args, kwargs)
-            stats["written"] = len(records)
-            return stats
+                    results.append(_write(args, kwargs))
+            landed = True
+            if isinstance(self._tracker, ForecastTracker):
+                landed = self._tracker.last_batch_committed() is not False
+            if landed:
+                stats["written"] = sum(1 for ok in results if ok)
+                stats["failed"] = len(results) - stats["written"]
+                return stats
+            logger.warning("Forecast ledger batch commit did not land; writing %d records one by one.",
+                           len(records))
         except Exception as exc:  # noqa: BLE001
             logger.warning("Forecast ledger batch flush failed (%s); writing %d records one by one.",
                            exc, len(records))
         for args, kwargs in records:
             try:
-                _write(args, kwargs)
-                stats["written"] += 1
+                ok = _write(args, kwargs)
             except Exception as _exc:  # noqa: BLE001
-                stats["failed"] += 1
+                ok = False
                 logger.debug("ForecastTracker.record_forecasts skipped for %s h=%s: %s",
                              args[0] if args else "?", args[1] if len(args) > 1 else "?", _exc)
+            stats["written" if ok else "failed"] += 1
         return stats
 
     def pop_guard_stats(self) -> Dict[str, int]:

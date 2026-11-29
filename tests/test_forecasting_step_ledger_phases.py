@@ -257,6 +257,46 @@ def test_failing_batch_falls_back_to_per_call_writes(tmp_path, monkeypatch):
     assert {r[1] for r in _rows(db)} == set(SYMBOLS)
 
 
+def test_failed_batch_commit_is_retried_call_by_call(tmp_path, monkeypatch):
+    """ForecastTracker.batch() swallows a failed final commit (database
+    locked, disk full) and rolls the whole batch back; the flush must notice
+    and write every record on its own instead of reporting them written."""
+    db = str(tmp_path / "l.db")
+    tracker = ForecastTracker(db_path=db)
+    fe = ForecastingEngine(tracker=tracker)
+    real = tracker._timed_commit
+    raised = []
+
+    def flaky(conn):
+        state = getattr(tracker._batch_local, "state", None)
+        if state is not None and state.holding and not raised:
+            raised.append(1)
+            raise sqlite3.OperationalError("database is locked")
+        return real(conn)
+    monkeypatch.setattr(tracker, "_timed_commit", flaky)
+    records = [((s, 10, {"arima": 100.0, "naive": 100.0}, NOW), {"model_bounds": None}) for s in SYMBOLS]
+    stats = fe.flush_ledger_records(records, persist=True)
+    assert raised == [1]  # the batch's one commit did fail
+    assert stats == {"written": len(records), "dropped": 0, "failed": 0}
+    rows = _rows(db)
+    assert {r[1] for r in rows} == set(SYMBOLS)
+    assert len(rows) == 2 * len(SYMBOLS)
+
+
+def test_one_failing_record_counts_as_failed(tmp_path):
+    """record_forecasts catches its own errors; the flush counts its result,
+    so a call rolled back to its savepoint inside the batch is failed, not
+    written, and the batch's other calls still commit."""
+    from decimal import Decimal
+    db = str(tmp_path / "l.db")
+    fe = ForecastingEngine(tracker=ForecastTracker(db_path=db))
+    records = [((s, 10, {"naive": 100.0, "arima": Decimal("1") if s == "BBB" else 100.0}, NOW),
+                {"model_bounds": None}) for s in SYMBOLS]
+    stats = fe.flush_ledger_records(records, persist=True)
+    assert stats == {"written": len(records) - 1, "dropped": 0, "failed": 1}
+    assert {r[1] for r in _rows(db)} == set(SYMBOLS) - {"BBB"}
+
+
 def test_snapshot_replaces_the_live_reads(tmp_path, monkeypatch):
     db = str(tmp_path / "l.db")
     _seed(db)
