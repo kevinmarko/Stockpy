@@ -74,6 +74,23 @@ def test_rule_studies_real_helper_end_to_end_on_isolated_dbs():
     prs.clear_cache()
 
 
+def test_rule_study_detail_import_error_degrades_with_the_full_shape(monkeypatch):
+    """The route's own fallback carries every key of the lab's payload (status,
+    queue_entry, withheld_fields, ...), so the webapp never meets a missing key."""
+    from pilots import rule_study_lab as lab
+
+    monkeypatch.setitem(sys.modules, "pilots.rule_study_lab", None)
+    import pilots
+
+    monkeypatch.delattr(pilots, "rule_study_lab", raising=False)
+    r = client.get("/strategy/rule-studies/s6_sizing/detail")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["error"].startswith("rule study detail unavailable:")
+    assert set(body) - {"generated_at"} == set(lab._base_payload("x")) - {"generated_at"}
+    assert body["entries"] is None and body["arms"] == [] and body["queue_entry"] is None
+
+
 # -- /strategy/entry-decisions ------------------------------------------------------
 
 def test_entry_decisions_happy_path_passes_since(monkeypatch):

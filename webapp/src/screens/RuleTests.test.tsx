@@ -2,9 +2,15 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import { act, render, screen, within, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
-import { RuleTests, estimatePace, newestFirst } from "./RuleTests";
+import { ArmsTab, RuleTests, estimatePace, newestFirst } from "./RuleTests";
 import { api } from "../api/client";
-import { MOCK_RULE_STUDIES, MOCK_RULE_STUDY_DETAIL, MOCK_RULE_STUDY_PROMOTIONS, MOCK_RULE_STUDY_QUEUES } from "../api/mock";
+import {
+  MOCK_RULE_STUDIES,
+  MOCK_RULE_STUDY_DETAIL,
+  MOCK_RULE_STUDY_DETAIL_S4_QUEUED,
+  MOCK_RULE_STUDY_PROMOTIONS,
+  MOCK_RULE_STUDY_QUEUES,
+} from "../api/mock";
 import { holderWhyLabel, queueReasonLabel } from "../components/RuleStudyQueuePanel";
 import { RULE_STUDY_VERDICTS, type RuleStudy, type RuleStudyDetailResponse } from "../api/types";
 import type { ReadableStudy } from "../components/RuleStudiesPanel";
@@ -723,6 +729,115 @@ describe("RuleTests queue", () => {
       "Collecting: its frozen read is stale"
     );
     expect(holderWhyLabel({ study_id: "x", why: "activation_orphan: no definition" })).toMatch(/^Activation record without/);
+  });
+});
+
+describe("Arms tab per study kind", () => {
+  const headers = (testId: string) =>
+    within(screen.getByTestId(testId)).getAllByRole("columnheader").map((h) => h.textContent);
+
+  it("exit (S2): each arm's ATR multiple", () => {
+    render(<ArmsTab kind="exit" studyId="s2_atr_stop" detail={MOCK_RULE_STUDY_DETAIL.s2_atr_stop} />);
+    expect(headers("rule-tests-armdefs-s2_atr_stop")).toEqual(["Arm", "ATR stop", "The one difference"]);
+    expect(screen.getByTestId("rule-tests-armvalue-s2_atr_stop-B")).toHaveTextContent("2×");
+    expect(screen.getByTestId("rule-tests-armdef-s2_atr_stop-C")).toHaveTextContent("ATR stop 3.5× (control 2.5×)");
+  });
+
+  it("entry (S3): the entry-rule columns, no ATR column", () => {
+    render(<ArmsTab kind="entry" studyId="s3_entry_rules" detail={MOCK_RULE_STUDY_DETAIL.s3_entry_rules} />);
+    const head = headers("rule-tests-armdefs-s3_entry_rules");
+    expect(head).toContain("Daily cap");
+    expect(head).not.toContain("ATR stop");
+  });
+
+  it("deferral (S4): what each arm does, never an ATR multiple", () => {
+    render(<ArmsTab kind="deferral" studyId="s4" detail={MOCK_RULE_STUDY_DETAIL.s4_extended_hours_entries} />);
+    expect(headers("rule-tests-armdefs-s4")).toEqual(["Arm", "Entry", "The one difference"]);
+    expect(screen.getByTestId("rule-tests-armvalue-s4-A")).toHaveTextContent("enter at the extended-hours fill");
+    expect(screen.getByTestId("rule-tests-armvalue-s4-B")).toHaveTextContent("defer to the regular session");
+    const table = screen.getByTestId("rule-tests-armdefs-s4");
+    expect(table).not.toHaveTextContent(/ATR stop|×/);
+  });
+
+  it("sizing (S6): Kelly weight vs the flat paper probe", () => {
+    render(<ArmsTab kind="sizing" studyId="s6" detail={MOCK_RULE_STUDY_DETAIL.s6_sizing} />);
+    expect(headers("rule-tests-armdefs-s6")).toEqual(["Arm", "Weight", "The one difference"]);
+    expect(screen.getByTestId("rule-tests-armvalue-s6-A")).toHaveTextContent("Kelly weight");
+    expect(screen.getByTestId("rule-tests-armvalue-s6-B")).toHaveTextContent("flat paper probe");
+    expect(screen.getByTestId("rule-tests-armdef-s6-B")).toHaveTextContent("flat paper probe (control: Kelly weight)");
+    expect(screen.getByTestId("rule-tests-armdefs-s6")).not.toHaveTextContent(/ATR stop|×/);
+  });
+
+  it("a labelled kind with no label says unavailable, never a guessed rule", () => {
+    const bare: RuleStudyDetailResponse = {
+      ...MOCK_RULE_STUDY_DETAIL.s4_extended_hours_entries,
+      arms: MOCK_RULE_STUDY_DETAIL.s4_extended_hours_entries.arms.map((a) => ({ ...a, label: null, differs_by: null })),
+    };
+    render(<ArmsTab kind="deferral" studyId="s4" detail={bare} />);
+    expect(screen.getByTestId("rule-tests-armvalue-s4-B")).toHaveTextContent("unavailable: no arm label in the registry");
+  });
+
+  it("no definition (S5): the reason, never invented arms", () => {
+    render(<ArmsTab kind="unknown" studyId="s5" detail={MOCK_RULE_STUDY_DETAIL.s5_exit_rules} />);
+    expect(screen.getByTestId("rule-tests-armdefs-empty-s5")).toHaveTextContent("collection_not_built");
+  });
+});
+
+/** The S2 + S4 (activated) mock, with S4's activated detail. */
+function activeS4() {
+  vi.spyOn(api, "getRuleStudies").mockResolvedValue(MOCK_RULE_STUDIES.lab_s4_active);
+  vi.spyOn(api, "getRuleStudyDetail").mockImplementation(async (id: string) => MOCK_RULE_STUDY_DETAIL[id]);
+}
+
+describe("activated S4 and queued studies", () => {
+  it("activated S4: the arms tab labels come from the detail", async () => {
+    activeS4();
+    renderAt("/strategies/rule-tests?study=s4_extended_hours_entries&tab=arms");
+    expect(await screen.findByTestId("rule-tests-armvalue-s4_extended_hours_entries-B")).toHaveTextContent(
+      "defer to the regular session"
+    );
+    expect(screen.getByTestId("rule-tests-armdefs-s4_extended_hours_entries")).not.toHaveTextContent(/ATR stop|×/);
+  });
+
+  it("activated S4 before the read: the entries tab withholds which arms have a leg and the counts", async () => {
+    activeS4();
+    renderAt("/strategies/rule-tests?study=s4_extended_hours_entries&tab=entries");
+    const table = await screen.findByTestId("rule-tests-entries");
+    expect(within(table).getAllByRole("columnheader").map((h) => h.textContent)).toEqual(["Symbol", "Entered"]);
+    expect(screen.getByTestId("rule-tests-entries-withheld")).toHaveTextContent("cancelled at the open");
+    expect(table).not.toHaveTextContent(/withheld|closed|open \d/);
+  });
+
+  it("a queued study opens read-only: not collecting, its queue reasons and registered arms, no entries", async () => {
+    vi.spyOn(api, "getRuleStudies").mockResolvedValue(MOCK_RULE_STUDIES.lab_s4_active);
+    renderAt("/strategies/rule-tests?study=s6_sizing");
+    const pane = await screen.findByTestId("rule-tests-queued-s6_sizing");
+    expect(screen.queryByTestId("rule-tests-unknown-study")).not.toBeInTheDocument();
+    expect(within(pane).getByTestId("rule-tests-queued-state-s6_sizing")).toHaveTextContent("Not collecting · Queued");
+    expect(await within(pane).findByTestId("rule-tests-not-collecting-s6_sizing")).toHaveTextContent("not collecting");
+    expect(within(pane).getByTestId("rule-tests-queued-reason-s6_sizing")).toHaveTextContent("Waiting for a free slot");
+    expect(within(pane).getByTestId("rule-tests-armvalue-s6_sizing-B")).toHaveTextContent("flat paper probe");
+    expect(within(pane).queryByTestId("rule-tests-entries")).not.toBeInTheDocument();
+    expect(within(pane).queryByRole("tab")).not.toBeInTheDocument();
+  });
+
+  it("the queue panel's button opens a queued study", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, "getRuleStudyDetail").mockImplementation(async (id: string) =>
+      id === "s4_extended_hours_entries" ? MOCK_RULE_STUDY_DETAIL_S4_QUEUED : MOCK_RULE_STUDY_DETAIL[id]
+    );
+    renderAt();
+    await user.click(await screen.findByTestId("queue-open-s4_extended_hours_entries"));
+    const pane = await screen.findByTestId("rule-tests-queued-s4_extended_hours_entries");
+    expect(await within(pane).findByTestId("rule-tests-armvalue-s4_extended_hours_entries-A")).toHaveTextContent(
+      "enter at the extended-hours fill"
+    );
+    expect(screen.queryByTestId("rule-tests-pane-s2_atr_stop")).not.toBeInTheDocument();
+  });
+
+  it("an id that is neither a card nor in the queue is still unknown", async () => {
+    renderAt("/strategies/rule-tests?study=s9_nope");
+    expect(await screen.findByTestId("rule-tests-unknown-study")).toHaveTextContent("s9_nope");
   });
 });
 

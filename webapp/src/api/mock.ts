@@ -10108,7 +10108,115 @@ function s2Entry(symbol: string, open: number, closed: number): RuleStudyEntryRo
   return { symbol, entry_ts: "2026-11-24T15:07:00+00:00", arms_with_leg: ["A", "B", "C"], counts: { open, closed, row_lost: 0 }, per_arm: null };
 }
 
+// S4/S6 arm rows as the registry's `arm_labels` describe them: one shared live exit rule, so the
+// ATR multiple is null (never shown as the arm's value).
+const RS_S4_ARMS: RuleStudyDetailResponse["arms"] = [
+  { arm: "A", is_control: true, atr_stop_multiple: null, label: "enter at the extended-hours fill", entry_rules: null, differs_by: null },
+  { arm: "B", is_control: false, atr_stop_multiple: null, label: "defer to the regular session", entry_rules: null,
+    differs_by: "defer to the regular session (control: enter at the extended-hours fill)" },
+];
+const RS_S6_ARMS: RuleStudyDetailResponse["arms"] = [
+  { arm: "A", is_control: true, atr_stop_multiple: null, label: "Kelly weight", entry_rules: null, differs_by: null },
+  { arm: "B", is_control: false, atr_stop_multiple: null, label: "flat paper probe", entry_rules: null,
+    differs_by: "flat paper probe (control: Kelly weight)" },
+];
+
+/** An S4 entry before the read: symbol and time only. Which arms have a leg and the leg counts
+ *  are withheld (null) -- B opens only when the BUY still stands, so they would show which
+ *  deferrals the open cancelled. */
+function s4Entry(symbol: string, entry_ts: string | null): RuleStudyEntryRow {
+  return { symbol, entry_ts, arms_with_leg: null, counts: null, per_arm: null };
+}
+
+/** S4 activated by the queue (lab_s4_active), collecting, pre-freeze: every row withheld. */
+const RS_DETAIL_S4_ACTIVE: RuleStudyDetailResponse = {
+  generated_at: RS_GENERATED_AT,
+  study_id: "s4_extended_hours_entries",
+  error: null,
+  title: "S4: defer extended-hours BUYs to the next regular open",
+  kind: "deferral",
+  status: "active",
+  queue_entry: { ...rsQueueRow({ ...RS_Q_S4, state: "active", activated_at: "2027-05-07T22:15:00+00:00", start_date: "2027-05-08",
+    controls_in_force: { ENTRY_DECISION_LOG_ENABLED: true, PAPER_PIPELINE_ATR_STOP_MULTIPLE: 2.5 } }) },
+  not_collecting_reason: null,
+  arms_unavailable_reason: null,
+  read_state: "collecting",
+  per_arm_outcomes_visible: false,
+  withheld_reason:
+    "Before the frozen read, an entry shows only its symbol and entry time. Which arms have a leg and how many are open or closed would show which deferrals were cancelled at the open, so they stay withheld with every per-arm status (pre-registration: no peeking; progress shows only the registered counts).",
+  withheld_fields: ["arms_with_leg", "counts", "per_arm"],
+  arms: RS_S4_ARMS,
+  entries: [
+    s4Entry("CRAI", "2027-05-10T12:05:00+00:00"), s4Entry("NXST", "2027-05-11T20:35:00+00:00"),
+    s4Entry("STX", "2027-05-12T12:20:00+00:00"), s4Entry("FIX", "2027-05-13T21:10:00+00:00"),
+    s4Entry("PBF", "2027-05-17T12:02:00+00:00"),
+    // A leg with no entry time (honest null) renders "unavailable", not a fake date.
+    s4Entry("PK", null),
+  ],
+  entries_error: null,
+  amendments: [{ title: "2026-11-28: collection built, activatable", date: "2026-11-28" }],
+  amendments_error: null,
+  doc_path: "docs/experiments/s4_extended_hours_entries.md",
+  rebased_at: null,
+  starts_at: "2027-05-08T04:00:00+00:00",
+  excluded_before_start: 0,
+};
+
+/** A queue entry that is not collecting: no legs exist, so `entries` is null (never []) and
+ *  there is no read state; its registered arms and doc are real. */
+function rsQueuedDetail(over: Partial<RuleStudyDetailResponse> & Pick<RuleStudyDetailResponse, "study_id">): RuleStudyDetailResponse {
+  return {
+    generated_at: RS_GENERATED_AT,
+    error: null,
+    title: null,
+    kind: null,
+    status: "queued",
+    queue_entry: null,
+    not_collecting_reason: null,
+    arms_unavailable_reason: null,
+    read_state: null,
+    per_arm_outcomes_visible: false,
+    withheld_reason: null,
+    withheld_fields: [],
+    arms: [],
+    entries: null,
+    entries_error: null,
+    amendments: [],
+    amendments_error: null,
+    doc_path: null,
+    rebased_at: null,
+    starts_at: null,
+    excluded_before_start: null,
+    ...over,
+  };
+}
+
+/** S4 while still queued (the default `lab` mock, S2 and S3 holding both slots). */
+const RS_DETAIL_S4_QUEUED = rsQueuedDetail({
+  study_id: "s4_extended_hours_entries", title: RS_Q_S4.title, kind: "deferral", doc_path: RS_Q_S4.doc_path,
+  queue_entry: rsQueueRow({ ...RS_Q_S4, reason: "waiting_for_slot", reasons: ["waiting_for_slot"] }),
+  not_collecting_reason: "Queued at position 1: not collecting. No shadow legs exist until the daily rule-evidence run activates it.",
+  arms: RS_S4_ARMS,
+});
+
 export const MOCK_RULE_STUDY_DETAIL: Record<string, RuleStudyDetailResponse> = {
+  /** Activated (lab_s4_active), collecting, pre-freeze: rows withheld. */
+  s4_extended_hours_entries: RS_DETAIL_S4_ACTIVE,
+  /** Queued, not yet active (behind S4): its registered arms, null entries. */
+  s6_sizing: rsQueuedDetail({
+    study_id: "s6_sizing", title: RS_Q_S6.title, kind: "sizing", doc_path: RS_Q_S6.doc_path,
+    queue_entry: rsQueueRow({ ...RS_Q_S6, reason: "waiting_for_slot", reasons: ["waiting_for_slot"] }),
+    not_collecting_reason: "Queued at position 2: not collecting. No shadow legs exist until the daily rule-evidence run activates it.",
+    arms: RS_S6_ARMS,
+  }),
+  /** Queued with no registered definition yet: no arms at all (never invented). */
+  s5_exit_rules: rsQueuedDetail({
+    study_id: "s5_exit_rules", title: RS_Q_S5.title, doc_path: RS_Q_S5.doc_path,
+    queue_entry: rsQueueRow({ ...RS_Q_S5, reason: "queued_behind:s6_sizing; collection_not_built",
+      reasons: ["queued_behind:s6_sizing", "collection_not_built"] }),
+    not_collecting_reason: "Queued at position 3: not collecting. No shadow legs exist until the daily rule-evidence run activates it.",
+    arms_unavailable_reason: "collection_not_built: the study has no registered definition yet",
+  }),
   s2_atr_stop: {
     generated_at: RS_GENERATED_AT,
     study_id: "s2_atr_stop",
@@ -10168,6 +10276,20 @@ export const MOCK_RULE_STUDY_DETAIL: Record<string, RuleStudyDetailResponse> = {
     excluded_before_start: null,
   },
 };
+
+export const MOCK_RULE_STUDY_DETAIL_S4_QUEUED = RS_DETAIL_S4_QUEUED;
+
+// Rule Tests mock scenario (localStorage):
+//   localStorage.setItem("stockpy.mock.rule_studies_s4_active", "1")  // S2 + S4 (activated) cards; S6 queued
+//   localStorage.removeItem("stockpy.mock.rule_studies_s4_active")   // back to S2 + S3, S4 queued
+const RULE_STUDIES_S4_ACTIVE_KEY = "stockpy.mock.rule_studies_s4_active";
+function mockRuleStudiesS4Active(): boolean {
+  try {
+    return localStorage.getItem(RULE_STUDIES_S4_ACTIVE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
 
 export const MOCK_RULE_STUDY_PROMOTIONS: Record<"empty" | "history" | "error", RuleStudyPromotionsResponse> = {
   empty: {
@@ -11569,10 +11691,12 @@ export const mockApi = {
     },
     getRuleStudies: async (): Promise<RuleStudiesResponse> => {
       await delay(300);
-      return MOCK_RULE_STUDIES.lab;
+      return mockRuleStudiesS4Active() ? MOCK_RULE_STUDIES.lab_s4_active : MOCK_RULE_STUDIES.lab;
     },
     getRuleStudyDetail: async (studyId: string): Promise<RuleStudyDetailResponse> => {
       await delay(250);
+      // The default `lab` mock has S4 still queued; its detail must agree with that queue.
+      if (studyId === "s4_extended_hours_entries" && !mockRuleStudiesS4Active()) return MOCK_RULE_STUDY_DETAIL_S4_QUEUED;
       const d = MOCK_RULE_STUDY_DETAIL[studyId];
       if (!d) throw new ApiError("No registered rule study", 404);
       return d;

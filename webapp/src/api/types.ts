@@ -5894,7 +5894,14 @@ export interface RuleStudyEntryRuleCheck {
 export interface RuleStudyArmDef {
   arm: string;
   is_control: boolean;
+  /** Exit (S2) and entry (S3) studies; null for a deferral (S4) or sizing (S6) study, whose arms
+   *  share one live exit rule and differ in entry timing / weight instead (see `label`). */
   atr_stop_multiple: number | null;
+  /** What the arm does, in words, from the registry's `arm_labels` (S4: "enter at the
+   *  extended-hours fill" / "defer to the regular session"; S6: "Kelly weight" / "flat paper
+   *  probe"). null when the registry has none (S2/S3 describe arms by their values). Optional:
+   *  absent on an older backend. */
+  label?: string | null;
   /** Entry studies only; a null cap means that rule is off for the arm. */
   entry_rules: {
     max_new_entries_per_day: number | null;
@@ -5911,13 +5918,17 @@ export interface RuleStudyArmDef {
 
 export type RuleStudyLegStatus = "open" | "closed" | "row_lost";
 
-/** One entry (symbol + entry time) and its legs. */
+/** One entry (symbol + entry time) and its legs. A field the detail's `withheld_fields` names is
+ *  null before the frozen read (no peeking). */
 export interface RuleStudyEntryRow {
   symbol: string;
   entry_ts: string | null;
-  arms_with_leg: string[];
-  /** Legs across the arms by status. Before the frozen read this is all there is. */
-  counts: Record<RuleStudyLegStatus, number>;
+  /** null before the read for a deferral study (S4): whether an entry has a B leg says which
+   *  deferrals the open cancelled. */
+  arms_with_leg: string[] | null;
+  /** Legs across the arms by status. Before the frozen read this is all there is (null for S4,
+   *  as `arms_with_leg`). */
+  counts: Record<RuleStudyLegStatus, number> | null;
   /** Per-arm status, ONLY once the read is frozen (null before: no peeking). */
   per_arm: Record<string, { status: string; close_reason: string | null }> | null;
 }
@@ -5927,15 +5938,37 @@ export interface RuleStudyAmendment {
   date: string | null;
 }
 
+/** `status` of a detail payload: `queued` = a registered queue entry that is not collecting. */
+export type RuleStudyDetailStatus = "active" | "closed" | "queued";
+
+/** A queue row (`RuleStudyQueueRow`), plus `queue_error` when the queue could not be read and the
+ *  state came from the registry's own resolver instead. */
+export type RuleStudyDetailQueueEntry = RuleStudyQueueRow & { queue_error?: string | null };
+
 export interface RuleStudyDetailResponse {
   generated_at: string;
   study_id: string;
   error: string | null;
+  /** Optional fields below are absent on an older backend. */
+  title?: string | null;
+  /** "exit" | "entry" | "deferral" | "sizing"; null for a queued study with no definition yet. */
+  kind?: string | null;
+  status?: RuleStudyDetailStatus | string | null;
+  /** The study's queue row (activated or still queued); null for a RULE_STUDIES study. */
+  queue_entry?: RuleStudyDetailQueueEntry | null;
+  /** Set only when `status` is "queued": why nothing is collected (entries are then null). */
+  not_collecting_reason?: string | null;
+  /** Set when `arms` is empty because the queued study has no registered definition yet. */
+  arms_unavailable_reason?: string | null;
   read_state: RuleStudyReadState | null;
   per_arm_outcomes_visible: boolean;
   withheld_reason: string | null;
+  /** Entry-row fields nulled before the frozen read (e.g. ["per_arm"], or for S4
+   *  ["arms_with_leg", "counts", "per_arm"]); [] once frozen. */
+  withheld_fields?: string[];
   arms: RuleStudyArmDef[];
-  /** null (with `entries_error`) when the shadow ledger is unreadable; never an empty list for that. */
+  /** null (with `entries_error`) when the shadow ledger is unreadable, and (with
+   *  `not_collecting_reason`) for a queued study; never an empty list for either. */
   entries: RuleStudyEntryRow[] | null;
   entries_error: string | null;
   amendments: RuleStudyAmendment[] | null;

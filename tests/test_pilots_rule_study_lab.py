@@ -614,3 +614,283 @@ def test_detail_compute_lock_is_per_study(monkeypatch, _fresh_detail_cache):
         release_a.set()
         ta.join(5)
         tb.join(5)
+
+
+# -- queued studies (S4 / S6 / S5): resolved like the cards, never a 404 -----------------
+
+_S4 = "s4_extended_hours_entries"
+_S6 = "s6_sizing"
+_QSTART = "2026-11-30"
+_Q_ENTRY_TS = (datetime(2026, 12, 1, 13, 0, tzinfo=timezone.utc), datetime(2026, 12, 2, 13, 0, tzinfo=timezone.utc),
+               datetime(2026, 12, 3, 21, 30, tzinfo=timezone.utc))
+#: Arm-specific fields that would leak an S4 / S6 outcome (or weight) before the read.
+_QUEUED_LEAK_KEYS = ("close_reason", "net_ret", "gross_ret", "exit_price", "last_price", "weight", "w_a", "w_b",
+                     "kelly_target", "b_price", "deferral_status", "divergent", "source_entry_price",
+                     "holding_days", "status_per_arm")
+
+
+@pytest.fixture()
+def _queued_out(monkeypatch, tmp_path):
+    """OUTPUT_DIR in tmp (activation records live there) and fresh caches."""
+    import pilots.rule_studies as prs
+
+    monkeypatch.setattr(settings, "OUTPUT_DIR", str(tmp_path))
+    lab.clear_cache()
+    prs.clear_cache()
+    yield tmp_path
+    lab.clear_cache()
+    prs.clear_cache()
+
+
+def _activate(study_id, controls=None):
+    q = rs.get_queued(study_id)
+    path = rs.activation_path(study_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rec = {"study_id": study_id, "start_date": _QSTART, "activated_at": "2026-11-29T22:15:00+00:00",
+           "definition_identity": rs.definition_identity(q.definition)}
+    if controls is not None:
+        rec["controls_in_force"] = controls
+    path.write_text(json.dumps(rec))
+
+
+def _leg(study_id, arm, ts, sym, weight=None):
+    leg = {"study_id": study_id, "arm": arm, "symbol": sym, "source_entry_ts": ts, "source_entry_price": 100.0,
+           "atr_multiple": 2.5}
+    if weight is not None:
+        leg["weight"] = weight
+    return leg
+
+
+def _close(store, study_id, arm, sym, reason="stop_atr"):
+    df = store.read_frame(study_id=study_id)
+    leg_id = int(df.loc[(df["arm"] == arm) & (df["symbol"] == sym), "id"].iloc[0])
+    assert store.close_leg(leg_id, exit_ts=_Q_ENTRY_TS[-1], exit_price=95.0, close_reason=reason,
+                           exit_cycle_id="c9", gross_ret=-0.05, net_ret=-0.051, holding_days=2.0)
+
+
+def _seed_s4():
+    """Three extended entries: OPEN1 (both legs open), CANC (A closed by its stop, B
+    never opened: the open cancelled it), PEND (A open, B still pending)."""
+    store = rss.RuleShadowStore()
+    legs = [_leg(_S4, "A", _Q_ENTRY_TS[0], "OPEN1"), _leg(_S4, "B", _Q_ENTRY_TS[0], "OPEN1"),
+            _leg(_S4, "A", _Q_ENTRY_TS[1], "CANC"), _leg(_S4, "A", _Q_ENTRY_TS[2], "PEND")]
+    assert store.open_legs(legs, opened_at=_Q_ENTRY_TS[2]) == 4
+    _close(store, _S4, "A", "CANC")
+
+
+def _seed_s6():
+    """Two entries, both legs the same shadow leg at different weights; DIV closed."""
+    store = rss.RuleShadowStore()
+    legs = [_leg(_S6, "A", _Q_ENTRY_TS[0], "DIV", weight=0.008), _leg(_S6, "B", _Q_ENTRY_TS[0], "DIV", weight=0.01),
+            _leg(_S6, "A", _Q_ENTRY_TS[1], "SAME", weight=0.01), _leg(_S6, "B", _Q_ENTRY_TS[1], "SAME", weight=0.01)]
+    assert store.open_legs(legs, opened_at=_Q_ENTRY_TS[1]) == 4
+    _close(store, _S6, "A", "DIV", reason="signal_sell")
+    _close(store, _S6, "B", "DIV", reason="signal_sell")
+
+
+def _no_side_tables(monkeypatch):
+    """The detail never reads the deferral / sizing tables (their rows are arm outcomes)."""
+    def boom(self, *a, **k):
+        raise AssertionError("the detail must not read the deferral / sizing tables")
+
+    monkeypatch.setattr(rss.RuleShadowStore, "read_deferrals", boom)
+    monkeypatch.setattr(rss.RuleShadowStore, "read_sizing", boom)
+
+
+def test_activated_s4_detail_resolves_like_its_card(monkeypatch, _queued_out):
+    _activate(_S4)
+    _seed_s4()
+    _no_side_tables(monkeypatch)
+    monkeypatch.setattr(lab, "_read_state", lambda sid: "collecting")
+    out = lab.compute_study_detail(_S4)
+    assert out["error"] is None
+    assert (out["kind"], out["status"]) == ("deferral", "active")
+    assert out["starts_at"] == "2026-11-30T05:00:00+00:00"
+    assert out["queue_entry"]["state"] == "active" and out["queue_entry"]["start_date"] == _QSTART
+    assert out["not_collecting_reason"] is None
+    assert [e["symbol"] for e in out["entries"]] == ["OPEN1", "CANC", "PEND"]
+
+
+def test_s4_pre_freeze_rows_withhold_legs_counts_and_status(monkeypatch, _queued_out):
+    """B opens only when the BUY still stands: whether an entry has a B leg, or how
+    many of its legs closed, says which deferral the open cancelled (and, with one
+    leg, that A closed). Before the read an S4 row is its symbol and time only."""
+    _activate(_S4)
+    _seed_s4()
+    _no_side_tables(monkeypatch)
+    monkeypatch.setattr(lab, "_read_state", lambda sid: "read_point_reached_unfrozen")
+    out = lab.compute_study_detail(_S4)
+    assert out["per_arm_outcomes_visible"] is False and "cancelled" in out["withheld_reason"]
+    assert out["withheld_fields"] == ["arms_with_leg", "counts", "per_arm"]
+    for row in out["entries"]:
+        assert set(row) == {"symbol", "entry_ts", "arms_with_leg", "counts", "per_arm"}
+        assert row["arms_with_leg"] is None and row["counts"] is None and row["per_arm"] is None
+    assert not _keys(out) & set(_QUEUED_LEAK_KEYS)
+    blob = json.dumps(out, default=str)
+    assert "stop_atr" not in blob and "95.0" not in blob
+
+
+def test_s4_frozen_rows_show_per_arm_status(monkeypatch, _queued_out):
+    _activate(_S4)
+    _seed_s4()
+    _no_side_tables(monkeypatch)
+    monkeypatch.setattr(lab, "_read_state", lambda sid: "frozen")
+    out = lab.compute_study_detail(_S4)
+    assert out["per_arm_outcomes_visible"] is True and out["withheld_fields"] == []
+    rows = {e["symbol"]: e for e in out["entries"]}
+    assert rows["CANC"]["arms_with_leg"] == ["A"] and rows["CANC"]["per_arm"]["A"]["close_reason"] == "stop_atr"
+    assert rows["OPEN1"]["counts"] == {"open": 2, "closed": 0, "row_lost": 0}
+    assert not _keys(out) & {"net_ret", "gross_ret", "exit_price", "last_price", "weight", "source_entry_price"}
+
+
+def test_activated_s6_pre_freeze_shows_counts_never_weights(monkeypatch, _queued_out):
+    _activate(_S6, controls={"PAPER_PIPELINE_PROBE_WEIGHT": 0.01, "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY": True})
+    _seed_s6()
+    _no_side_tables(monkeypatch)
+    monkeypatch.setattr(lab, "_read_state", lambda sid: "collecting")
+    out = lab.compute_study_detail(_S6)
+    assert out["error"] is None and (out["kind"], out["status"]) == ("sizing", "active")
+    assert out["withheld_fields"] == ["per_arm"] and "weights" in out["withheld_reason"]
+    rows = {e["symbol"]: e for e in out["entries"]}
+    # Both arms are the same leg: the counts say nothing arm-specific.
+    assert rows["DIV"]["counts"] == {"open": 0, "closed": 2, "row_lost": 0}
+    assert rows["DIV"]["arms_with_leg"] == ["A", "B"] and rows["DIV"]["per_arm"] is None
+    assert not _keys(out) & set(_QUEUED_LEAK_KEYS)
+    blob = json.dumps(out, default=str)
+    assert "0.008" not in blob and "signal_sell" not in blob
+
+
+def test_activated_s4_real_read_state_comes_from_its_card(monkeypatch, _queued_out):
+    """Unpatched: the read state is the activated study's own card (pilots/rule_studies.py)."""
+    import pilots.rule_studies as prs
+
+    _activate(_S4)
+    _seed_s4()
+    card = next(c for c in prs.compute_rule_studies()["studies"] if c["study_id"] == _S4)
+    out = lab.compute_study_detail(_S4)
+    assert out["error"] is None and card["read_state"] is not None
+    assert out["read_state"] == card["read_state"] != "frozen"
+    assert out["withheld_fields"] == ["arms_with_leg", "counts", "per_arm"]
+    assert all(e["counts"] is None for e in out["entries"])
+
+
+def test_queued_s6_is_an_honest_not_collecting_payload(monkeypatch, _queued_out):
+    """Not activated (no record): 200-shaped, its registered arms, null entries."""
+    out = lab.compute_study_detail(_S6)
+    assert out["error"] is None
+    assert (out["kind"], out["status"], out["read_state"]) == ("sizing", "queued", None)
+    assert out["entries"] is None and out["entries_error"] is None and out["excluded_before_start"] is None
+    assert out["starts_at"] is None and out["per_arm_outcomes_visible"] is False
+    assert "not collecting" in out["not_collecting_reason"]
+    assert out["queue_entry"]["state"] == "queued" and out["queue_entry"]["position"] == 2
+    assert "queued_behind:s4_extended_hours_entries" in out["queue_entry"]["reasons"]
+    assert [a["label"] for a in out["arms"]] == ["Kelly weight", "flat paper probe"]
+    assert out["amendments_error"] is None and isinstance(out["amendments"], list)
+    assert not _keys(out) & set(_QUEUED_LEAK_KEYS)
+
+
+def test_queued_without_definition_has_no_fabricated_arms(_queued_out):
+    out = lab.compute_study_detail("s5_exit_rules")
+    assert out["error"] is None and out["status"] == "queued" and out["kind"] is None
+    assert out["arms"] == [] and "collection_not_built" in out["arms_unavailable_reason"]
+    assert out["entries"] is None
+    assert "collection_not_built" in out["queue_entry"]["reasons"]
+
+
+def test_unusable_activation_record_is_not_collecting(_queued_out):
+    path = rs.activation_path(_S4)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{not json")
+    out = lab.compute_study_detail(_S4)
+    assert out["error"] is None and out["status"] == "queued" and out["entries"] is None
+    assert out["queue_entry"]["state"] == rs.QSTATE_UNREADABLE
+    assert "holds a slot and collects nothing" in out["not_collecting_reason"]
+
+
+def test_queued_detail_falls_back_to_the_registry_resolver(monkeypatch, _queued_out):
+    """Queue block unreadable: the state comes from rule_studies.resolve_queued, not cached."""
+    import pilots.rule_studies as prs
+
+    calls = []
+
+    def gone():
+        calls.append(1)
+        return {"queue": None, "slots": None, "queue_error": "queue gone"}
+
+    monkeypatch.setattr(prs, "queue_block", gone)
+    out = lab.compute_study_detail(_S6)
+    assert out["error"] is None and out["status"] == "queued"
+    assert out["queue_entry"]["state"] == "queued" and out["queue_entry"]["queue_error"] == "queue gone"
+    assert "_degraded" not in out
+    lab.compute_study_detail(_S6)
+    assert len(calls) == 2, "a fallback payload was cached"
+
+
+# -- arm labels per kind ------------------------------------------------------------
+
+def test_arm_labels_per_kind():
+    s2 = {a["arm"]: a for a in lab._arm_rows(rs.get_study("s2_atr_stop"))}
+    assert s2["B"]["atr_stop_multiple"] == 2.0 and s2["B"]["label"] is None
+    assert s2["B"]["differs_by"] == "ATR stop 2.0× (control 2.5×)"
+    s3 = {a["arm"]: a for a in lab._arm_rows(rs.get_study("s3_entry_rules"))}
+    assert s3["B"]["entry_rules"]["max_positions_per_sector"] == 2 and s3["B"]["label"] is None
+    s4 = {a["arm"]: a for a in lab._arm_rows(rs.get_queued(_S4).definition)}
+    assert s4["A"]["label"] == "enter at the extended-hours fill"
+    assert s4["B"]["label"] == "defer to the regular session"
+    assert s4["B"]["differs_by"] == "defer to the regular session (control: enter at the extended-hours fill)"
+    s6 = {a["arm"]: a for a in lab._arm_rows(rs.get_queued(_S6).definition)}
+    assert (s6["A"]["label"], s6["B"]["label"]) == ("Kelly weight", "flat paper probe")
+    assert s6["B"]["differs_by"] == "flat paper probe (control: Kelly weight)"
+    for rows in (s4, s6):  # one shared exit rule, never shown as an arm's ATR multiple
+        assert all(r["atr_stop_multiple"] is None and "ATR" not in (r["differs_by"] or "") for r in rows.values())
+        assert rows["A"]["differs_by"] is None and rows["A"]["is_control"]
+
+
+def test_labelled_kind_without_labels_is_null_never_guessed():
+    import dataclasses
+
+    bare = dataclasses.replace(rs.get_queued(_S4).definition, arm_labels={})
+    rows = lab._arm_rows(bare)
+    assert all(r["label"] is None and r["differs_by"] is None and r["atr_stop_multiple"] is None for r in rows)
+
+
+def test_registry_rejects_arm_labels_for_unknown_arms():
+    import dataclasses
+
+    bad = dataclasses.replace(rs.get_study("s2_atr_stop"), arm_labels={"Z": "nope"})
+    with pytest.raises(ValueError, match="arm_labels"):
+        rs._validate_study(bad)
+
+
+def test_arm_labels_are_not_part_of_the_identity():
+    import dataclasses
+
+    d = rs.get_queued(_S6).definition
+    assert rs.definition_identity(d) == rs.definition_identity(dataclasses.replace(d, arm_labels={}))
+
+
+# -- the endpoint -------------------------------------------------------------------
+
+def test_detail_endpoint_activated_queued_study_is_200(monkeypatch, _queued_out):
+    _activate(_S4)
+    _seed_s4()
+    monkeypatch.setattr(lab, "_read_state", lambda sid: "collecting")
+    r = client.get(f"/strategy/rule-studies/{_S4}/detail")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["error"] is None and body["status"] == "active" and body["kind"] == "deferral"
+    assert len(body["entries"]) == 3 and all(e["arms_with_leg"] is None for e in body["entries"])
+
+
+def test_detail_endpoint_queued_study_is_200_not_404(_queued_out):
+    r = client.get(f"/strategy/rule-studies/{_S6}/detail")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["status"] == "queued" and body["entries"] is None and body["queue_entry"]["state"] == "queued"
+    r = client.get("/strategy/rule-studies/s5_exit_rules/detail")
+    assert r.status_code == 200 and r.json()["status"] == "queued"
+
+
+def test_detail_endpoint_unknown_id_is_still_404(_queued_out):
+    r = client.get("/strategy/rule-studies/s9_not_registered/detail")
+    assert r.status_code == 404 and r.json()["detail"]["error"] == "unknown_study"

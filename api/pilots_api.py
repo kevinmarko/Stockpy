@@ -2643,10 +2643,16 @@ def post_strategy_rule_study_rollback(promotion_id: int, body: RuleStudyRollback
 @app.get("/strategy/rule-studies/{study_id}/detail", dependencies=[Depends(require_read_token)])
 def get_strategy_rule_study_detail(study_id: str) -> Dict[str, Any]:
     """One study's arms, entries and amendments
-    (``pilots/rule_study_lab.py::compute_study_detail``). No peeking: before the
-    frozen read an entry shows only open/closed/lost counts across its arms, never
-    which arm closed. 404 ``unknown_study`` for an unregistered id. Fail-open read
-    tier; never a 500."""
+    (``pilots/rule_study_lab.py::compute_study_detail``). The study resolves the
+    way the cards do: ``RULE_STUDIES`` plus every queued study the queue has
+    activated. A registered queue entry that is not collecting (queued, due, or
+    an unusable activation record) is a 200 with ``status`` ``queued``, its
+    ``queue_entry`` row, its registered arms and null ``entries``. No peeking:
+    before the frozen read an entry shows only open/closed/lost counts across
+    its arms, never which arm closed; a deferral study (S4) shows only each
+    entry's symbol and time (``withheld_fields``). 404 ``unknown_study`` only
+    for an id that is neither registered nor queued. Fail-open read tier;
+    never a 500."""
     try:
         from pilots import rule_study_lab as _lab
 
@@ -2657,9 +2663,12 @@ def get_strategy_rule_study_detail(study_id: str) -> Dict[str, Any]:
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "study_id": study_id,
             "error": f"rule study detail unavailable: {type(exc).__name__}: {exc}",
+            "title": None, "kind": None, "status": None, "queue_entry": None,
+            "not_collecting_reason": None, "arms_unavailable_reason": None,
             "read_state": None, "per_arm_outcomes_visible": False, "withheld_reason": None,
-            "arms": [], "entries": None, "entries_error": None,
+            "withheld_fields": [], "arms": [], "entries": None, "entries_error": None,
             "amendments": None, "amendments_error": None, "doc_path": None,
+            "rebased_at": None, "starts_at": None, "excluded_before_start": None,
         }
     if payload.get("error") == "unknown_study":
         raise HTTPException(

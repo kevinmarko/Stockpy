@@ -10,6 +10,7 @@ import type {
   RuleStudyGuardBlocked,
   RuleStudyPromotionRow,
   RuleStudyPromotionsResponse,
+  RuleStudyQueueRow,
   RuleStudyRollbackResult,
 } from "../api/types";
 import { useApi } from "../hooks/useApi";
@@ -22,7 +23,7 @@ import { Modal } from "../components/Modal";
 import { Toggle } from "../components/Toggle";
 import { TabGuide } from "../components/TabGuide";
 import { EntryDecisionPanel } from "../components/EntryDecisionPanel";
-import { RuleStudyQueuePanel } from "../components/RuleStudyQueuePanel";
+import { RuleStudyQueuePanel, queueReasonLabel, queueStateLabel } from "../components/RuleStudyQueuePanel";
 import { SampleEtaTable, type SampleEtaLine } from "../components/SampleEtaTable";
 import {
   CONTROLS_LINK,
@@ -146,8 +147,12 @@ export function RuleTests() {
   const { reload: reloadPromotions } = promotions;
   const [params, setParams] = useSearchParams();
   const list = studies.data?.studies ?? [];
+  // A queued study (no card: it collects nothing yet) still opens, read-only, from the queue panel.
+  const queueRows = studies.data?.queue ?? [];
   const requestedId = params.get("study");
-  const knownRequest = requestedId != null && (requestedId === S1_ID || list.some((s) => s.study_id === requestedId));
+  const knownRequest =
+    requestedId != null &&
+    (requestedId === S1_ID || list.some((s) => s.study_id === requestedId) || queueRows.some((r) => r.study_id === requestedId));
   // An id in the URL that matches no study (stale link): say so and fall back to the first study.
   const unknownId = requestedId != null && !knownRequest && list.length > 0 ? requestedId : null;
   const selectedId = knownRequest ? requestedId : (list[0]?.study_id ?? null);
@@ -170,6 +175,11 @@ export function RuleTests() {
     next.delete("tab");
     setParams(next, { replace: true });
   };
+  // The queue panel sits below the detail: bring the opened study into view.
+  const openFromQueue = (id: string) => {
+    select(id);
+    document.querySelector('[data-testid="rule-tests"]')?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+  };
   const selectTab = (id: TabId) => {
     const next = new URLSearchParams(params);
     next.set("tab", id);
@@ -177,6 +187,7 @@ export function RuleTests() {
   };
 
   const selected = list.find((s) => s.study_id === selectedId) ?? null;
+  const selectedQueued = selected == null ? (queueRows.find((r) => r.study_id === selectedId) ?? null) : null;
   // Rail beside the detail on wide screens; a horizontal row of studies above it otherwise.
   const wide = useMediaQuery("(min-width: 1100px)");
 
@@ -221,6 +232,8 @@ export function RuleTests() {
               <S1Pane entryLog={entryLog} />
             ) : selected ? (
               <StudyPane key={selected.study_id} study={selected} tab={tab} onTab={selectTab} pollTick={pollTick} />
+            ) : selectedQueued ? (
+              <QueuedStudyPane key={selectedQueued.study_id} row={selectedQueued} />
             ) : (
               <div className="empty">No rule studies are registered.</div>
             )}
@@ -228,7 +241,7 @@ export function RuleTests() {
         </div>
       )}
 
-      {!studies.error && studies.data && <RuleStudyQueuePanel data={studies.data} />}
+      {!studies.error && studies.data && <RuleStudyQueuePanel data={studies.data} onOpen={openFromQueue} />}
 
       <ControlRoom studies={list} promotions={promotions} />
     </div>
@@ -510,7 +523,7 @@ function StudyPane({
         ) : tab === "overview" ? (
           <OverviewTab study={s} detail={d} />
         ) : tab === "arms" ? (
-          <DetailGate detail={detail}>{(dd) => <ArmsTab study={s} detail={dd} />}</DetailGate>
+          <DetailGate detail={detail}>{(dd) => <ArmsTab kind={s.kind} studyId={s.study_id} detail={dd} />}</DetailGate>
         ) : tab === "entries" ? (
           <DetailGate detail={detail}>{(dd) => <EntriesTab detail={dd} />}</DetailGate>
         ) : tab === "prereg" ? (
@@ -519,6 +532,55 @@ function StudyPane({
           <ResultsTab study={s} />
         )}
       </div>
+    </div>
+  );
+}
+
+/**
+ * A registered queue entry with no card (queued, due, or an unusable activation record): what the
+ * detail endpoint says about it -- why it is not collecting, its queue reasons and its registered
+ * arms. It has no legs, so no entries, progress or results exist to show (never an empty ledger).
+ */
+function QueuedStudyPane({ row }: { row: RuleStudyQueueRow }) {
+  const detail = useApi<RuleStudyDetailResponse>(() => api.getRuleStudyDetail(row.study_id), [row.study_id]);
+  const d = detail.currentData;
+  // State and reasons from the same queue payload the panel below shows, so the two never disagree.
+  const reasons = row.reasons?.length ? row.reasons : (d?.queue_entry?.reasons ?? []);
+  const state = row.state;
+  return (
+    <div style={{ ...PANEL, display: "flex", flexDirection: "column", gap: "var(--s-3)" }} data-testid={`rule-tests-queued-${row.study_id}`}>
+      <div style={{ display: "flex", alignItems: "baseline", gap: "var(--s-2)", flexWrap: "wrap" }}>
+        <h3 style={{ margin: 0, fontSize: "var(--t-body)", color: theme.textPrimary }}>{d?.title ?? row.title}</h3>
+        <span className="chip" data-testid={`rule-tests-queued-state-${row.study_id}`}>
+          Not collecting · {queueStateLabel(state)}
+        </span>
+      </div>
+      <div style={{ fontSize: "var(--t-caption)", color: theme.textMuted }}>
+        Queue position {row.position} · <span style={MONO}>{row.doc_path}</span>
+      </div>
+      <DetailGate detail={detail}>
+        {(dd) => (
+          <>
+            <Notice variant="info" data-testid={`rule-tests-not-collecting-${row.study_id}`}>
+              {dd.not_collecting_reason ?? "This study is not collecting yet."} Entries, progress and results appear
+              here once it collects; nothing on this screen starts it.
+            </Notice>
+            {reasons.length > 0 && (
+              <ul style={{ margin: 0, paddingLeft: "var(--s-4)", fontSize: "var(--t-caption)", color: theme.textSecondary }}>
+                {reasons.map((c) => (
+                  <li key={c} data-testid={`rule-tests-queued-reason-${row.study_id}`}>
+                    {queueReasonLabel(c)}
+                  </li>
+                ))}
+              </ul>
+            )}
+            <h4 style={{ fontSize: "var(--t-caption)", textTransform: "uppercase", letterSpacing: "0.05em", color: theme.textSecondary, margin: 0 }}>
+              Arms (pre-registered)
+            </h4>
+            <ArmsTab kind={dd.kind ?? "unknown"} studyId={row.study_id} detail={dd} />
+          </>
+        )}
+      </DetailGate>
     </div>
   );
 }
@@ -892,12 +954,34 @@ function fmtCap(v: number | null | undefined): string {
   return v == null ? "off" : String(v);
 }
 
-function ArmsTab({ study: s, detail }: { study: ReadableStudy; detail: RuleStudyDetailResponse }) {
-  const isEntry = s.kind === "entry";
-  if (detail.arms.length === 0) return <div className="empty">No arm definitions were returned.</div>;
+/** The column an arm's own value goes in, per study kind. S4/S6 arms share one live exit rule, so
+ *  their value is what the registry's `arm_labels` say the arm does, never an ATR multiple. */
+const ARM_VALUE_HEADER: Record<string, string> = { exit: "ATR stop", deferral: "Entry", sizing: "Weight" };
+
+function armValue(kind: string, a: RuleStudyDetailResponse["arms"][number]): string {
+  if (kind === "exit") return a.atr_stop_multiple == null ? "unavailable" : `${a.atr_stop_multiple}×`;
+  if (a.label) return a.label;
+  if (kind === "deferral" || kind === "sizing") return unavailable("no arm label in the registry");
+  return a.atr_stop_multiple == null ? "unavailable" : `${a.atr_stop_multiple}× ATR stop`;
+}
+
+/**
+ * The arm definitions (registry, read-only). Exit studies (S2) show each arm's ATR multiple, entry
+ * studies (S3) their entry rules, deferral (S4) and sizing (S6) studies what each arm does in words
+ * (`label`). Used by an active study's pane and by a queued study's pane alike.
+ */
+export function ArmsTab({ kind, studyId, detail }: { kind: string; studyId: string; detail: RuleStudyDetailResponse }) {
+  const isEntry = kind === "entry";
+  if (detail.arms.length === 0) {
+    return (
+      <div className="empty" data-testid={`rule-tests-armdefs-empty-${studyId}`}>
+        No arm definitions were returned{detail.arms_unavailable_reason ? ` (${detail.arms_unavailable_reason})` : ""}.
+      </div>
+    );
+  }
   return (
     <div style={{ overflowX: "auto" }}>
-      <Table style={{ width: "100%", fontSize: "var(--t-caption)" }} data-testid={`rule-tests-armdefs-${s.study_id}`}>
+      <Table style={{ width: "100%", fontSize: "var(--t-caption)" }} data-testid={`rule-tests-armdefs-${studyId}`}>
         <thead>
           <tr>
             <th style={{ textAlign: "left" }}>Arm</th>
@@ -911,14 +995,16 @@ function ArmsTab({ study: s, detail }: { study: ReadableStudy; detail: RuleStudy
                 <th className="num">Earnings blackout</th>
               </>
             ) : (
-              <th className="num">ATR stop</th>
+              <th className={kind === "exit" ? "num" : undefined} style={kind === "exit" ? undefined : { textAlign: "left" }}>
+                {ARM_VALUE_HEADER[kind] ?? "Arm rule"}
+              </th>
             )}
             <th style={{ textAlign: "left" }}>The one difference</th>
           </tr>
         </thead>
         <tbody>
           {detail.arms.map((a) => (
-            <tr key={a.arm}>
+            <tr key={a.arm} data-testid={`rule-tests-armdef-${studyId}-${a.arm}`}>
               <td style={{ fontWeight: 600 }}>{a.arm}</td>
               {isEntry ? (
                 <>
@@ -936,7 +1022,9 @@ function ArmsTab({ study: s, detail }: { study: ReadableStudy; detail: RuleStudy
                   </td>
                 </>
               ) : (
-                <td className="num">{a.atr_stop_multiple == null ? "unavailable" : `${a.atr_stop_multiple}×`}</td>
+                <td className={kind === "exit" ? "num" : undefined} data-testid={`rule-tests-armvalue-${studyId}-${a.arm}`}>
+                  {armValue(kind, a)}
+                </td>
               )}
               <td style={{ color: theme.textSecondary }}>{a.is_control
                   ? isEntry
@@ -949,6 +1037,9 @@ function ArmsTab({ study: s, detail }: { study: ReadableStudy; detail: RuleStudy
       </Table>
       <p style={{ fontSize: "var(--t-caption)", color: theme.textMuted }}>
         Arm values are pre-registered and read-only. Changing one is a docs and code change.
+        {kind === "deferral" || kind === "sizing"
+          ? " Both arms exit on the same live rule (signal exit, then the live ATR stop)."
+          : ""}
       </p>
     </div>
   );
@@ -984,6 +1075,11 @@ function EntriesTab({ detail }: { detail: RuleStudyDetailResponse }) {
   if (detail.entries.length === 0) return <div className="empty">No entries yet: no arm has opened a leg.</div>;
   const visible = detail.per_arm_outcomes_visible;
   const arms = detail.arms.map((a) => a.arm);
+  // Before the read a deferral study (S4) withholds which arms have a leg and the leg counts too
+  // (`withheld_fields`): those columns are not drawn at all rather than shown as empty.
+  const withheld = new Set(visible ? [] : (detail.withheld_fields ?? []));
+  const showArms = !withheld.has("arms_with_leg");
+  const showCounts = !visible && !withheld.has("counts");
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--s-2)" }}>
       {!visible && detail.withheld_reason && (
@@ -997,20 +1093,20 @@ function EntriesTab({ detail }: { detail: RuleStudyDetailResponse }) {
             <tr>
               <th style={{ textAlign: "left" }}>Symbol</th>
               <th style={{ textAlign: "left" }}>Entered</th>
-              <th style={{ textAlign: "left" }}>Arms with a leg</th>
+              {showArms && <th style={{ textAlign: "left" }}>Arms with a leg</th>}
               {visible ? (
                 arms.map((a) => (
                   <th key={a} style={{ textAlign: "left" }}>
                     {a}
                   </th>
                 ))
-              ) : (
+              ) : showCounts ? (
                 <>
                   <th className="num">Open</th>
                   <th className="num">Closed</th>
                   <th className="num">Lost</th>
                 </>
-              )}
+              ) : null}
             </tr>
           </thead>
           <tbody>
@@ -1018,7 +1114,7 @@ function EntriesTab({ detail }: { detail: RuleStudyDetailResponse }) {
               <tr key={`${e.symbol}-${e.entry_ts ?? "na"}`}>
                 <td style={{ fontWeight: 600 }}>{e.symbol}</td>
                 <td>{e.entry_ts == null ? "unavailable" : fmtDateTime(e.entry_ts)}</td>
-                <td style={MONO}>{e.arms_with_leg.join(" ") || "none"}</td>
+                {showArms && <td style={MONO}>{e.arms_with_leg == null ? "withheld" : e.arms_with_leg.join(" ") || "none"}</td>}
                 {visible ? (
                   arms.map((a) => {
                     const leg = e.per_arm?.[a];
@@ -1029,13 +1125,13 @@ function EntriesTab({ detail }: { detail: RuleStudyDetailResponse }) {
                       </td>
                     );
                   })
-                ) : (
+                ) : showCounts ? (
                   <>
-                    <td className="num">{e.counts.open}</td>
-                    <td className="num">{e.counts.closed}</td>
-                    <td className="num">{e.counts.row_lost}</td>
+                    <td className="num">{e.counts == null ? "withheld" : e.counts.open}</td>
+                    <td className="num">{e.counts == null ? "withheld" : e.counts.closed}</td>
+                    <td className="num">{e.counts == null ? "withheld" : e.counts.row_lost}</td>
                   </>
-                )}
+                ) : null}
               </tr>
             ))}
           </tbody>

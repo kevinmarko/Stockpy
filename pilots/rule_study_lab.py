@@ -87,6 +87,15 @@ def _known_read_state(state: Any) -> bool:
         return False
 
 _LEG_STATUSES = ("open", "closed", "row_lost")
+#: Kinds whose ``arms`` are one shared exit rule: the arms differ in entry
+#: timing (deferral, S4) or weight (sizing, S6), described by ``arm_labels``.
+_LABELLED_KINDS = ("deferral", "sizing")
+#: A deferral study's entry-row fields withheld before the read (:func:`_withheld_fields`).
+_DEFERRAL_WITHHELD = ("arms_with_leg", "counts", "per_arm")
+_WITHHELD_GENERIC = (
+    "Before the frozen read, an entry shows only how many of its legs are open, closed "
+    "or lost, never which arm closed (pre-registration: no peeking)."
+)
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 # Promotion statuses that count as an adoption in the README's ledger.
 _ADOPTED_STATUSES = ("applied", "rolled_back")
@@ -159,16 +168,32 @@ def _blackout_days(value: Any) -> Optional[int]:
     return days if days > 0 else None
 
 
+def _kind(study: Any) -> str:
+    return str(getattr(study, "kind", None) or "exit")
+
+
 def _arm_rows(study: Any) -> List[Dict[str, Any]]:
-    """One row per arm: its value(s) and what it changes versus the control."""
+    """One row per arm: its value(s) and what it changes versus the control.
+
+    Exit studies (S2) vary the ATR multiple and entry studies (S3) the entry
+    rules, as before. A deferral (S4) or sizing (S6) study's ``arms`` hold one
+    shared exit rule kept for the identity (the legs stop at the LIVE multiple),
+    so ``atr_stop_multiple`` is null there and ``label`` carries what the arm
+    does, from the registry's ``arm_labels`` (null when the registry has none,
+    never a guessed description)."""
     control = getattr(study, "control_arm", "A")
+    kind = _kind(study)
+    timing_or_weight = kind in _LABELLED_KINDS
+    labels = dict(getattr(study, "arm_labels", {}) or {})
     rows: List[Dict[str, Any]] = []
     profiles = dict(getattr(study, "entry_profiles", {}) or {})
     for arm in sorted(dict(study.arms)):
+        label = labels.get(arm)
         row: Dict[str, Any] = {
             "arm": arm,
             "is_control": arm == control,
-            "atr_stop_multiple": _finite(study.arms[arm]),
+            "atr_stop_multiple": None if timing_or_weight else _finite(study.arms[arm]),
+            "label": label if isinstance(label, str) and label.strip() else None,
             "entry_rules": None,
             "differs_by": None,
         }
@@ -187,6 +212,13 @@ def _arm_rows(study: Any) -> List[Dict[str, Any]]:
         rows.append(row)
     by_arm = {r["arm"]: r for r in rows}
     ctrl = by_arm.get(control)
+    if timing_or_weight:
+        # The one difference is the entry timing (S4) or the weight (S6), in words.
+        for r in rows:
+            if not r["is_control"] and r["label"] is not None and ctrl is not None:
+                r["differs_by"] = (f"{r['label']} (control: {ctrl['label']})" if ctrl["label"] is not None
+                                   else r["label"])
+        return rows
     for r in rows:
         if r["is_control"] or ctrl is None:
             continue
@@ -311,7 +343,44 @@ def _entries(study: Any, frozen: bool) -> Dict[str, Any]:
     rows = sorted(groups.values(), key=lambda g: (g["entry_ts"] or "", g["symbol"]))
     for g in rows:
         g["arms_with_leg"] = [a for a in arms if a in g["arms_with_leg"]]
+    for name in _withheld_fields(study, frozen):
+        for g in rows:  # nulled AFTER grouping: never derived from a partial view
+            g[name] = None
     return {"entries": rows, "entries_error": None, "excluded_before_start": excluded}
+
+
+def _withheld_fields(study: Any, frozen: bool) -> List[str]:
+    """The entry-row fields nulled before the frozen read (none after it).
+
+    Every kind: ``per_arm`` (which arm closed, and why). A deferral study (S4)
+    also ``arms_with_leg`` and ``counts``: arm B opens only when the BUY still
+    stands at the regular session and A has not exited first, so whether an
+    entry has a B leg, or how many of its legs exist or closed, says which
+    deferrals were cancelled and, with one leg, that A closed -- an arm
+    outcome. Its registration shows only aggregates before the read
+    (``docs/experiments/s4_extended_hours_entries.md`` reading 14). A sizing
+    study's (S6) two legs are the same shadow leg (same entry, exits and
+    status), so their counts say nothing arm-specific; its weights and
+    per-entry divergence are never in this payload."""
+    if frozen:
+        return []
+    if _kind(study) == "deferral":
+        return list(_DEFERRAL_WITHHELD)
+    return ["per_arm"]
+
+
+def _withheld_reason(study: Any) -> str:
+    if _kind(study) == "deferral":
+        return ("Before the frozen read, an entry shows only its symbol and entry time. Which arms have a "
+                "leg and how many are open or closed would show which deferrals were cancelled at the "
+                "open, so they stay withheld with every per-arm status (pre-registration: no peeking; "
+                "progress shows only the registered counts).")
+    if _kind(study) == "sizing":
+        return ("Before the frozen read, an entry shows only how many of its legs are open, closed or lost, "
+                "never which arm closed. Both arms are the same leg at different weights; the weights and "
+                "each entry's divergence stay out until the read (pre-registration: no peeking; progress "
+                "shows only the divergent count).")
+    return _WITHHELD_GENERIC
 
 
 def compute_study_detail(study_id: str) -> Dict[str, Any]:
@@ -336,13 +405,8 @@ def compute_study_detail(study_id: str) -> Dict[str, Any]:
             payload = _compute_study_detail(study_id)
         except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6; never cached
             logger.warning("compute_study_detail failed: %s", exc)
-            return {"generated_at": _now_iso(), "study_id": study_id,
-                    "error": f"study detail unavailable: {type(exc).__name__}: {exc}",
-                    "read_state": None, "per_arm_outcomes_visible": False,
-                    "withheld_reason": None, "arms": [], "entries": None,
-                    "entries_error": None, "amendments": None, "amendments_error": None,
-                    "doc_path": None, "rebased_at": None, "starts_at": None,
-                    "excluded_before_start": None}
+            return dict(_base_payload(study_id),
+                        error=f"study detail unavailable: {type(exc).__name__}: {exc}")
         degraded = bool(payload.pop(_DEGRADED, False))
         if not (degraded or payload.get("error") or payload.get("entries_error")
                 or payload.get("amendments_error")):
@@ -351,14 +415,22 @@ def compute_study_detail(study_id: str) -> Dict[str, Any]:
         return payload
 
 
-def _compute_study_detail(study_id: str) -> Dict[str, Any]:
-    payload: Dict[str, Any] = {
+def _base_payload(study_id: str) -> Dict[str, Any]:
+    """Every key of the detail payload, unknown (null / empty) until filled."""
+    return {
         "generated_at": _now_iso(),
         "study_id": study_id,
         "error": None,
+        "title": None,
+        "kind": None,
+        "status": None,
+        "queue_entry": None,
+        "not_collecting_reason": None,
+        "arms_unavailable_reason": None,
         "read_state": None,
         "per_arm_outcomes_visible": False,
         "withheld_reason": None,
+        "withheld_fields": [],
         "arms": [],
         "entries": None,
         "entries_error": None,
@@ -369,17 +441,102 @@ def _compute_study_detail(study_id: str) -> Dict[str, Any]:
         "starts_at": None,
         "excluded_before_start": None,
     }
+
+
+def _queue_row(study_id: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """``(row, error)``: the study's row of the card payload's queue block
+    (``pilots/rule_studies.py::queue_block``, read from
+    ``execution.rule_study_queue.plan``: state, reasons, activation time and
+    start date), or ``(None, why)`` when the queue cannot be read."""
+    try:
+        from pilots.rule_studies import queue_block  # noqa: PLC0415
+
+        block = queue_block()
+        rows = block.get("queue")
+        if rows is None:
+            return None, block.get("queue_error") or "queue unavailable"
+        return next((dict(r) for r in rows if r.get("study_id") == study_id), None), None
+    except Exception as exc:  # noqa: BLE001
+        return None, f"queue unavailable: {type(exc).__name__}: {exc}"
+
+
+def _read_doc(payload: Dict[str, Any], doc_path: Any) -> None:
+    try:
+        text = (_REPO_ROOT / str(doc_path)).read_text(encoding="utf-8")
+        payload["amendments"] = parse_amendments(text)
+    except Exception as exc:  # noqa: BLE001
+        payload["amendments_error"] = f"doc unreadable: {type(exc).__name__}"
+
+
+def _queued_detail(payload: Dict[str, Any], q: Any) -> Dict[str, Any]:
+    """A queue entry that is not collecting (queued, due, or an activation
+    record that cannot be used): its registered arms and doc, its queue row,
+    and no entries (null: nothing has been collected, never an empty ledger).
+    The state comes from the queue (``queue_block``); when that cannot be read,
+    from the registry's own resolver (``rule_studies.resolve_queued``)."""
+    from execution import rule_studies as _registry  # noqa: PLC0415
+
+    defn = getattr(q, "definition", None)
+    payload.update(title=q.title, doc_path=q.doc_path, status=_registry.STATUS_QUEUED,
+                   kind=_kind(defn) if defn is not None else None)
+    row, queue_error = _queue_row(q.study_id)
+    if row is None:
+        payload[_DEGRADED] = True
+        entry = _registry.resolve_queued(q)
+        reason = entry.get("reason")
+        row = {"study_id": q.study_id, "title": q.title, "doc_path": q.doc_path, "position": q.position,
+               "state": entry.get("state"), "reason": reason, "reasons": [reason] if reason else [],
+               "waits_for": list(q.waits_for), "activated_at": None, "start_date": None,
+               "controls_in_force": None, "queue_error": queue_error}
+    payload["queue_entry"] = row
+    state = row.get("state")
+    if state == _registry.QSTATE_ACTIVE:  # activated between the two reads: retry, never cached
+        payload[_DEGRADED] = True
+        payload["not_collecting_reason"] = "Activated just now: reload for its entries."
+    elif state in _registry.SLOT_HOLDING_BAD_STATES:
+        payload["not_collecting_reason"] = (f"{state}: the activation record cannot be used, so this study "
+                                            "holds a slot and collects nothing until the operator resolves it "
+                                            "(docs/RUNBOOK.md).")
+    else:
+        payload["not_collecting_reason"] = (f"Queued at position {q.position}: not collecting. No shadow legs "
+                                            "exist until the daily rule-evidence run activates it.")
+    if defn is None:
+        payload["arms_unavailable_reason"] = "collection_not_built: the study has no registered definition yet"
+    else:
+        try:
+            payload["arms"] = _arm_rows(defn)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("rule_study_lab: queued arm rows failed", exc_info=True)
+            payload[_DEGRADED] = True
+            payload["error"] = f"arms unavailable: {type(exc).__name__}: {exc}"
+    _read_doc(payload, q.doc_path)
+    return payload
+
+
+def _compute_study_detail(study_id: str) -> Dict[str, Any]:
+    payload = _base_payload(study_id)
     try:
         from execution import rule_studies as _registry  # noqa: PLC0415
 
-        study = next((s for s in _registry.RULE_STUDIES if s.study_id == study_id), None)
+        # The same source as the cards (pilots/rule_studies.py): RULE_STUDIES
+        # plus every queued study the queue has activated, resolved with its
+        # activation start date.
+        study = next((s for s in _registry.registered_studies() if s.study_id == study_id), None)
+        queued = _registry.get_queued(study_id)
     except Exception as exc:  # noqa: BLE001
         payload["error"] = f"registry unavailable: {type(exc).__name__}: {exc}"
         return payload
+    if study is None and queued is not None:
+        return _queued_detail(payload, queued)
     if study is None:
         payload["error"] = UNKNOWN_STUDY
         return payload
-    payload["doc_path"] = study.doc_path
+    payload.update(doc_path=study.doc_path, title=study.title, kind=_kind(study), status=study.status)
+    if queued is not None:  # an activated queued study: its queue row (activation time, start date)
+        row, _queue_error = _queue_row(study_id)
+        if row is None:
+            payload[_DEGRADED] = True
+        payload["queue_entry"] = row
     try:
         from pilots.rule_studies import _start_fields  # noqa: PLC0415
 
@@ -400,17 +557,11 @@ def _compute_study_detail(study_id: str) -> Dict[str, Any]:
         payload[_DEGRADED] = True
     frozen = state == _FROZEN
     payload["per_arm_outcomes_visible"] = frozen
+    payload["withheld_fields"] = _withheld_fields(study, frozen)
     if not frozen:
-        payload["withheld_reason"] = (
-            "Before the frozen read, an entry shows only how many of its legs are open, closed "
-            "or lost, never which arm closed (pre-registration: no peeking)."
-        )
+        payload["withheld_reason"] = _withheld_reason(study)
     payload.update(_entries(study, frozen))
-    try:
-        text = (_REPO_ROOT / study.doc_path).read_text(encoding="utf-8")
-        payload["amendments"] = parse_amendments(text)
-    except Exception as exc:  # noqa: BLE001
-        payload["amendments_error"] = f"doc unreadable: {type(exc).__name__}"
+    _read_doc(payload, study.doc_path)
     return payload
 
 

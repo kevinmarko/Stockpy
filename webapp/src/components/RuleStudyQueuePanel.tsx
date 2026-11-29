@@ -76,7 +76,7 @@ function fmtControl(v: unknown): string {
   return JSON.stringify(v);
 }
 
-function QueueRow({ r }: { r: RuleStudyQueueRow }) {
+function QueueRow({ r, onOpen }: { r: RuleStudyQueueRow; onOpen?: (id: string) => void }) {
   const reasons = r.reasons?.length ? r.reasons : r.reason ? [r.reason] : [];
   const controls = r.controls_in_force ? Object.entries(r.controls_in_force) : [];
   return (
@@ -101,6 +101,25 @@ function QueueRow({ r }: { r: RuleStudyQueueRow }) {
         </div>
         {r.waits_for?.length > 0 && (
           <div style={{ fontSize: "var(--t-footnote)", color: theme.textMuted }}>Waits for: {r.waits_for.join(", ")}</div>
+        )}
+        {onOpen && (
+          <button
+            type="button"
+            onClick={() => onOpen(r.study_id)}
+            data-testid={`queue-open-${r.study_id}`}
+            style={{
+              marginTop: "var(--s-1)",
+              padding: 0,
+              border: "none",
+              background: "none",
+              color: theme.accent,
+              cursor: "pointer",
+              fontSize: "var(--t-caption)",
+              textDecoration: "underline",
+            }}
+          >
+            {r.state === "active" ? "Open study" : "View arms"}
+          </button>
         )}
       </div>
       <div style={{ minWidth: 0 }}>
@@ -141,7 +160,14 @@ function QueueRow({ r }: { r: RuleStudyQueueRow }) {
   );
 }
 
-export function RuleStudyQueuePanel({ data }: { data: RuleStudiesResponse | null | undefined }) {
+/** `onOpen` (optional): open a study's detail -- its card when active, else the read-only queued view. */
+export function RuleStudyQueuePanel({
+  data,
+  onOpen,
+}: {
+  data: RuleStudiesResponse | null | undefined;
+  onOpen?: (id: string) => void;
+}) {
   if (!data || (!("queue" in data) && !("slots" in data) && !("queue_error" in data))) return null; // older backend
   const queue = data.queue;
   const slots = data.slots;
@@ -191,7 +217,7 @@ export function RuleStudyQueuePanel({ data }: { data: RuleStudiesResponse | null
           ) : (
             <ol data-testid="rule-study-queue-table" aria-label="Queued studies in registered order" style={{ listStyle: "none", margin: 0, padding: 0 }}>
               {queue.map((r) => (
-                <QueueRow key={r.study_id} r={r} />
+                <QueueRow key={r.study_id} r={r} onOpen={onOpen} />
               ))}
             </ol>
           )}
