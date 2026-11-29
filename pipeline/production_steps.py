@@ -1950,13 +1950,15 @@ class ForecastingStep(PipelineStep):
                 precomputed_term_structure = ctx.context_extras.get(
                     "garch_term_structures", {}
                 ).get(ticker)
-                # No ledger batch around the call (review 2026-11-24): a
-                # per-symbol ForecastTracker.batch() held the tracker lock and
-                # an open SQLite write transaction from update_actuals through
-                # every horizon's compute, serializing the worker pool and
-                # rolling back scored actuals when a later horizon raised.
-                # Each ledger call commits on its own, as before; the
-                # tracker_commit timer in the phase line measures that cost.
+                # In ledger mode the pool makes no ledger calls: the reads and
+                # update_actuals ran in prefetch_ledger before it, and the
+                # record_forecasts writes are buffered for one flush after it.
+                # (Backed out 2026-11-24: a per-symbol ForecastTracker.batch()
+                # held the tracker lock and an open SQLite write transaction
+                # from update_actuals through every horizon's compute,
+                # serializing the pool and rolling back scored actuals when a
+                # later horizon raised.) Without ledger mode (a fake engine or
+                # no tracker) each ledger call still commits on its own.
                 forecasts = fe.generate_forecast(
                     row, price, history_series, history_df=history_df,
                     precomputed_garch_term_structure=precomputed_term_structure,
@@ -2077,6 +2079,9 @@ class ForecastingStep(PipelineStep):
                 ledger_snapshots = fe.prefetch_ledger(
                     [(r, r.get('Price'), ctx.tech_raw.get(r.get('Symbol')), _persist_now) for r in rows],
                     ledger_now,
+                    # Write-time check per symbol: a step timeout during the
+                    # serial prefetch must stop the remaining actualization.
+                    should_write=lambda: persist_forecasts and not is_cycle_abandoned(ctx),
                 )
             except Exception as _pf_exc:  # noqa: BLE001 - the engine reads inline instead
                 telemetry.warning("Forecast ledger prefetch failed (%s); reading per symbol.", _pf_exc)

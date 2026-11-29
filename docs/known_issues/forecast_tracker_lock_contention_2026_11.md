@@ -63,6 +63,13 @@ The ledger I/O now runs in three phases around a pool that does no ledger I/O:
    buffered writes inside one `tracker.batch()`, which is one commit. If that batch raises, it
    retries call by call, so one bad row cannot lose the whole cycle.
 
+**Behavior change for a timed-out step.** An abandoned (timed-out) step now writes no forecast
+records at all, including symbols that finished before the timeout: their records are buffered and
+the flush drops them because `should_persist(ctx)` is false. Before C1 those rows were written as
+the pool went. This is kept on purpose as the conservative choice (an abandoned cycle writes
+nothing). The prefetch also checks `should_persist` before each symbol's `update_actuals`, so a
+timeout during the serial prefetch stops the remaining actualization.
+
 The order is still actualize → read → compute → write. The reads see this cycle's scored actuals, as
 before. Rows recorded in the same cycle never mature in that cycle, so buffering the writes changes
 no read.

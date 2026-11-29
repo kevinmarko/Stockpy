@@ -207,6 +207,30 @@ def test_one_failing_actualize_never_rolls_back_the_others(tmp_path, monkeypatch
     assert pend == {"BBB": 20}  # its arima + naive rows stay pending; AAA and CCC are scored
 
 
+def _pending(db: str) -> dict:
+    conn = sqlite3.connect(db)
+    try:
+        return dict(conn.execute("SELECT symbol, COUNT(*) FROM forecast_errors WHERE actual_price IS NULL "
+                                 "GROUP BY symbol").fetchall())
+    finally:
+        conn.close()
+
+
+def test_should_write_false_after_first_symbol_stops_actualizing(tmp_path):
+    db = str(tmp_path / "l.db")
+    _seed(db)
+    fe = ForecastingEngine(tracker=ForecastTracker(db_path=db))
+    calls = []
+
+    def gate():
+        calls.append(1)
+        return len(calls) <= 1  # abandoned after the first symbol
+    snaps = fe.prefetch_ledger([(r, r["Price"], b, True) for r, b in _inputs()], NOW, should_write=gate)
+    assert _pending(db) == {"BBB": 20, "CCC": 20}  # only AAA was scored
+    assert snaps["AAA"].actualized is True
+    assert snaps["BBB"].actualized is False and snaps["CCC"].actualized is False
+
+
 def test_flush_writes_nothing_when_persist_is_false(tmp_path):
     db = str(tmp_path / "l.db")
     _seed(db)
@@ -335,6 +359,25 @@ def test_step_abandoned_before_the_flush_writes_no_records(tmp_path, monkeypatch
     # no new forecast row was inserted.
     assert len(_rows(db)) == len(recorded_before)
     assert any("not written" in m for m in rec.infos)
+
+
+def test_step_abandoned_during_prefetch_stops_actualization(tmp_path, monkeypatch):
+    import pipeline.production_steps as ps
+    monkeypatch.setattr(ps, "telemetry", _Rec())
+    db = str(tmp_path / "l.db")
+    _seed(db)
+    fe = ForecastingEngine(tracker=ForecastTracker(db_path=db))
+    real = fe._ledger_update_actuals
+    state = {"abandoned": False}
+
+    def flip_after_first(*a, **k):
+        real(*a, **k)
+        state["abandoned"] = True  # the step times out during the serial prefetch
+    monkeypatch.setattr(fe, "_ledger_update_actuals", flip_after_first)
+    monkeypatch.setattr(ps, "is_cycle_abandoned", lambda ctx: state["abandoned"])
+    monkeypatch.setattr(ps, "should_persist", lambda ctx: not state["abandoned"])
+    ps.ForecastingStep().run(_step_ctx(fe, _inputs()))
+    assert _pending(db) == {"BBB": 20, "CCC": 20}
 
 
 def test_snapshot_equals_a_live_read_after_actualization(tmp_path):

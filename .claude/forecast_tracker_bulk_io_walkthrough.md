@@ -52,3 +52,5 @@ before claiming any gain.
 
 - **CNN-LSTM worker count.** That item in `daemon_cycle_bottleneck_review_2026_11_24.md` can now be
   decided, because the lock wait no longer masks the per-worker cost.
+
+- **Timed-out step writes no records.** Records are buffered and the flush drops them when `should_persist` is false, so symbols finished before a timeout are no longer written (before C1 they were, as the pool went). Kept as the conservative choice; the prefetch also checks `should_persist` per symbol before `update_actuals`.

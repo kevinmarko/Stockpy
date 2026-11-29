@@ -77,7 +77,7 @@ import numpy as np
 import pandas as pd
 from statsmodels.tsa.arima.model import ARIMA
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
-from typing import Dict, Any, Iterator, List, Mapping, Optional, Sequence, Tuple, Union, TYPE_CHECKING
+from typing import Callable, Dict, Any, Iterator, List, Mapping, Optional, Sequence, Tuple, Union, TYPE_CHECKING
 
 if TYPE_CHECKING:  # annotation only; the runtime imports are function-local (keeps sklearn off the import path)
     from sklearn.preprocessing import MinMaxScaler
@@ -668,6 +668,8 @@ class ForecastingEngine:
         self,
         items: Sequence[Tuple[Union[pd.Series, Mapping[str, Any]], float, Optional[pd.DataFrame], bool]],
         now_utc: datetime,
+        *,
+        should_write: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, "LedgerSnapshot"]:
         """Backlog C1: every symbol's ledger reads (and, when it persists, its
         ``update_actuals``), on the calling thread, BEFORE the worker pool.
@@ -677,7 +679,13 @@ class ForecastingEngine:
         symbol's failure never rolls back another's scored actuals); phase B
         then reads the gate stats, band calibration and skill weights, so they
         see this cycle's newly scored outcomes, exactly as the inline order
-        did. Returns ``{SYMBOL: LedgerSnapshot}``; no tracker -> ``{}``.
+        did. ``should_write`` is the caller's write-time check
+        (``pipeline/cycle_abandon.should_persist``), called before EACH
+        symbol's ``update_actuals``: once it returns False (the cycle was
+        abandoned mid-prefetch) the remaining symbols are not actualized and
+        their snapshots carry ``actualized=False``, so ``generate_forecast``'s
+        own per-call persist check governs them. Returns
+        ``{SYMBOL: LedgerSnapshot}``; no tracker -> ``{}``.
         Never raises (each call keeps its own fallback)."""
         if self._tracker is None:
             return {}
@@ -688,6 +696,11 @@ class ForecastingEngine:
             if not price or price == 0:
                 continue  # generate_forecast returns before any ledger call
             actualized = bool(persist)
+            if actualized and should_write is not None:
+                try:
+                    actualized = bool(should_write())
+                except Exception:  # noqa: BLE001 -- fail closed: no write
+                    actualized = False
             if actualized:
                 self._ledger_update_actuals(symbol, horizons, price, now_utc, cycle_bars)
             prepared.append((row, symbol, actualized))
