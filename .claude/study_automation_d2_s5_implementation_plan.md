@@ -1,541 +1,755 @@
-# D2 / S5 implementation plan: shadow-ledger collection and read for S5 (trailing stop and time stop)
+# D2 / S5 implementation plan: shadow-ledger collection, read and adoption keys for S5 (trailing stop and time stop)
 
-Status: **DRAFT, for operator review (2026-11-29).** No code is written until it is approved. The questions are
-in section 13, each with a recommended answer.
+Status: **REVISED to the operator's answers of 2026-11-29** (section 13). The new questions those answers raise are
+in section 14, each with a recommended answer. No code is written until the plan is approved.
 
-The study is registered in `docs/experiments/s5_exit_rules.md` (signed off 2026-11-27, no data read). It is built
-exactly as written. Where the text needs interpreting, section 11 says how, and those readings go into one dated
-note in the study file before activation. The design is never changed here.
+The study is registered in `docs/experiments/s5_exit_rules.md` (signed off 2026-11-27, no data read). It is built as
+written, except for one operator decision that departs from the registration on purpose (answer 1: the multiple in
+force at activation, section 3). That decision and the section 11 readings go into dated 2026-11-29 notes in the
+study file before activation. Nothing above the notes is edited.
 
 This plan follows the S4 and S6 plans and their PR split (`.claude/study_automation_d2_s4_implementation_plan.md`,
-`.claude/study_automation_d2_s6_implementation_plan.md`, their four walkthroughs), and builds in from the start the
-hard-stop cut and the collection stop that #1552 added to S4 and S6
-(`.claude/batch_review_11_study_read_fixes_walkthrough.md`, finding 1).
+`.claude/study_automation_d2_s6_implementation_plan.md`, their four walkthroughs). It builds in from the start the
+hard-stop cut that #1552 added to S4 and S6 and #1553 (9f4f6360) added to S2 and S3. Those PRs share the
+`_cut_at_hard_stop` and `_hard_stop_disclosure` helpers in `execution/rule_study_read.py`, and S5 reuses them. It
+also builds in the collection stop that #1552 added to S4 and S6.
 
 ## 1. Summary
 
 **What S5 measures** (registration lines 7–19). Would main_pipeline's paper trades earn more per entry with
-(B) a trailing stop or (C) a time stop added to the live exits than with the live exits alone? The live exits are
-a signal exit (SELL, TRIM, RISK REDUCE, AVOID) and the fixed stop at entry − 2.5 × ATR(14)
+(B) a trailing stop or (C) a time stop added to the live exits than with the live exits alone? The live exits are a
+signal exit (SELL, TRIM, RISK REDUCE, AVOID) and the fixed stop at entry − k × ATR(14)
 (`execution/paper_entry_rules.py::evaluate_atr_stop`). The operator chose to test both (answer 3, line 19).
 
-**Arms** (lines 29–51). Each treatment arm changes one rule from A.
+**Arms** (lines 29–51). Each treatment arm changes one rule from A. Under answer 1, k is the live
+`PAPER_PIPELINE_ATR_STOP_MULTIPLE` in force at activation, written k_act below. The registration's k is 2.5.
 
-| Arm | Exit rules (registration) | Role |
+| Arm | Exit rules | Role |
 |---|---|---|
-| A | signal exit, then the fixed 2.5 × ATR stop | control, the shadow replica of the live rule |
-| B | signal exit, then a trailing stop at high-water mark − 2.5 × entry ATR | trailing |
-| C | signal exit, then the fixed 2.5 × ATR stop, plus a time stop at 20 sessions | time stop |
+| A | signal exit, then the fixed k_act × ATR stop | control, the shadow replica of the live rule |
+| B | signal exit, then a trailing stop at high-water mark − k_act × entry ATR | trailing |
+| C | signal exit, then the fixed k_act × ATR stop, plus a time stop at 20 sessions | time stop |
 
-- B's high-water mark starts at the entry price, is the highest dashboard `Price` on any cycle the leg was
-  evaluated, only rises, and ignores a price outside the live bad-price guard (price / entry < 0.5 or > 2.0)
-  (lines 39–47).
-- C closes at the first cycle on or after the 20th NYSE session after the entry session (entry session = 0), at
-  that cycle's row `Price`, with close reason `time_stop` (lines 48–51).
-- While the live `PAPER_PIPELINE_ATR_STOP_MULTIPLE` is not 2.5 the study opens no new legs (line 70).
+- B's high-water mark starts at the entry price and is the highest evaluated price. It only rises, and it ignores a
+  price outside the bad-price guard (price / entry < 0.5 or > 2.0) (lines 39–47).
+- C closes at the first cycle on or after the 20th NYSE session after the entry session (entry session = 0), at that
+  cycle's price, with close reason `time_stop` (lines 48–51).
 
-**Metric** (lines 75–83). d_X,i = net return of arm X's leg − net return of arm A's leg, for X in {B, C}, after
-the paper cost model (`rule_shadow.leg_returns`). An open leg at the read is marked at its last seen price (the S2
-rule). Exploratory only: holding days, return per capital-day, the divergence rate, the 5th-percentile trade.
+**Metric** (lines 75–83). d_X,i = net return of arm X's leg − net return of arm A's leg, for X in {B, C}, after the
+paper cost model (`rule_shadow.leg_returns`). An open leg at the read is marked at its last seen price (the S2 rule).
+Exploratory only: holding days, return per capital-day, the divergence rate, the 5th-percentile trade.
 
-**Inference** (lines 85–100). Identical to S2: one entry paired across arms; cohort = the first 120 entries after
-activation; mean d_X with a sign-flip (wild cluster) bootstrap over entry ISO weeks, 10,000 draws, seeded, one-sided
-97.5% lower bound (Bonferroni over two arms); tail check of each arm's 5th-percentile trade against A's; `row_lost`
-legs excluded and counted, flagged above 10% of an arm's legs.
+**Inference** (lines 85–100). Identical to S2:
+- one entry, paired across arms;
+- cohort = the first 120 entries after activation;
+- the mean of d_X with a sign-flip (wild cluster) bootstrap over entry ISO weeks, 10,000 draws, seeded, one-sided
+  97.5% lower bound (Bonferroni over the two arms);
+- the tail check: each arm's 5th-percentile trade against A's;
+- `row_lost` legs excluded and counted, flagged above 10% of an arm's legs.
 
-**n and the stop** (lines 102–138). Planned n = 120 entries with at least 25 divergent pairs per arm. Read point:
-the first cycle after entry 120 has opened its legs and every arm has at least 25 divergent pairs. Hard stop:
-30 weeks after activation; an arm short of 120 entries or 25 divergent pairs is UNDERPOWERED. Before the read,
-progress only. The read freezes once in `OUTPUT_DIR/rule_studies/s5_exit_rules_read.json`.
+**n and the stop** (lines 102–138).
+- Planned n: 120 entries, with at least 25 divergent pairs per arm.
+- Read point: the first cycle after entry 120 has opened its legs and every arm has at least 25 divergent pairs.
+- Hard stop: 30 weeks after activation. An arm short of 120 entries or 25 divergent pairs is UNDERPOWERED.
+- There is no early read (answer 5).
+- Before the read, progress only. The read freezes once, in `OUTPUT_DIR/rule_studies/s5_exit_rules_read.json`.
 
 **Decision** (lines 140–159). Recommend X only if its lower bound is > 0 and its 5th-percentile trade is no worse
-than A's; with both qualifying, the higher lower bound. B and C combined is not tested. Adoption is report-only
-until a key exists (lines 150–157).
+than A's. If both qualify, the higher lower bound wins. B and C combined is not tested. "Report-only until a key
+exists" (line 150): answer 6 builds the keys, so an ADOPT is applied by the promotion (section 5).
 
-**Where S5 stands.** `execution/rule_studies.py::STUDY_QUEUE[2]` (`s5_exit_rules`, position 3,
-`waits_for=("s2_atr_stop",)`, `definition=None`). `rule_studies.collection_ready(q)` needs a definition whose kind
-is in `SUPPORTED_KINDS`; that set gates collection, the report and promotion together, so the new kind and the
-definition go in only in PR 2. Until then the queue reports `collection_not_built`.
+**Where S5 stands.** It is `execution/rule_studies.py::STUDY_QUEUE[2]` (`s5_exit_rules`, position 3,
+`waits_for=("s2_atr_stop",)`, `definition=None`). `collection_ready(q)` needs a definition whose kind is in
+`SUPPORTED_KINDS`. That set gates collection, the report and promotion together, so the new kind and the definition
+go in only in PR 2. Until then the queue reports `collection_not_built`.
 
-**When it could start (assumption, not measured).** Strict queue order and `MAX_ACTIVE_STUDIES = 2`: S4 takes the
-first free slot (S3's read, about late February 2027), S6 the second (S2's read, by its 2027-05-25 hard stop at the
-latest). S5 needs a third slot (S4 or S6 freezing) and S2 settled. So mid-to-late 2027 at the earliest, and its
-read about 30 weeks after that.
+**When it could start (an assumption, not measured).** Queue order is strict and `MAX_ACTIVE_STUDIES = 2`. S4 takes
+the first free slot (S3's read, about late February 2027). S6 takes the second (S2's read, by its 2027-05-25 hard
+stop at the latest). S5 needs a third slot (S4 or S6 freezing) and S2 settled. That is mid-to-late 2027 at the
+earliest, with the read about 30 weeks later.
 
 ## 2. Collection design (PR 1)
 
 ### 2.1 Kind: new `KIND_EXIT_RULES = "exit_rules"`, reusing the exit machinery
 
-S5 is an exit study in every way but one: its arms differ in the exit **rule**, not the ATR multiple. So it reuses
-almost all of `KIND_EXIT`, under a new kind name.
+S5 is an exit study in every way but one: its arms differ in the exit **rule**, not the ATR multiple.
 
 | Need | Reused from `KIND_EXIT` (S2) | New |
 |---|---|---|
-| Legs from main_pipeline's entries, at the real fill and entry-snapshot ATR, in the entry's own session (pre/post too) | `plan_new_legs`, `late_open`, `entry_atr_from_indicators` | the per-arm state fields at open (2.4) |
-| Phase-1 exits on the same row for every arm, extended sessions at the bid, `_MainDecisionQuotes`, `row_lost`, guard disclosure | the whole loop | a per-arm exit evaluator (2.5) |
-| Pause while the live multiple is not 2.5 | the generic compare in `pause_reason` | nothing |
-| Read: `entry_table`, `arm_pairs`, `divergent_count`, `shadow_agreement`, `sign_flip_lower_bound`, `_leg_net` (marks at `last_price`) | all of it | the hard-stop cut, the verdict order, exploratory fields (section 4) |
+| Legs from main_pipeline's entries at the real fill and entry-snapshot ATR, in the entry's own session (pre and post included) | `plan_new_legs`, `late_open`, `entry_atr_from_indicators` | per-arm state at open (2.4) |
+| Phase-1 exits on the same row for every arm; extended sessions at the bid; `_MainDecisionQuotes`; `row_lost`; the guard disclosure | the whole loop | a per-arm evaluator (2.5) |
+| Pause on a changed multiple | the generic compare in `pause_reason`, against k_act (section 3) | the key-on pause (5.4, PR 3) |
+| Read: `entry_table`, `arm_pairs`, `divergent_count`, `shadow_agreement`, `sign_flip_lower_bound`, `_leg_net`, and since #1553 the hard-stop cut in `build_report`'s exit branch | all of it | verdict order and exploratory fields (section 4) |
 | Arms' rules | `arms` = ATR multiples | `exit_profiles` per arm |
 
-**Why a new kind, not `KIND_EXIT` with an optional field.** Every runner that does not know `exit_profiles` would
-run S5's B and C as copies of A (all three arms are 2.5), silently. A new kind makes every unupdated path skip S5
-(`run_rule_shadow`'s `unsupported` list, the report, `run_all`), so the failure mode is "not collected", never
-"collected wrong". It also keeps S2's code paths, identity and frozen read byte-identical. `derive_change` and the
-read need kind branches anyway.
+**Why a new kind, not `KIND_EXIT` with an optional field.**
+- Any runner that doesn't know `exit_profiles` would run S5's B and C as copies of A, silently. With a new kind,
+  every path that hasn't been updated skips S5 (the `unsupported` list in `run_rule_shadow`, the report, `run_all`).
+  The failure mode is "not collected", never "collected wrong".
+- S2's code paths, identity and frozen read stay byte-identical.
 
-**New frozen dataclass `ExitArmProfile`** (next to `EntryArmProfile`): `trailing: bool = False`,
-`time_stop_sessions: Optional[int] = None`. New `RuleStudy.exit_profiles: Mapping[str, ExitArmProfile]`, empty for
-every other kind (refused on them, like `DEFERRAL_ONLY_FIELDS`). `definition_identity` and `freeze_identity` add
-`exit_profiles` **for this kind only**, so no existing activation record or frozen read goes stale.
+**New fields.**
+- A frozen dataclass `ExitArmProfile(trailing: bool = False, time_stop_sessions: Optional[int] = None)`.
+- `RuleStudy.exit_profiles`, and `RuleStudy.multiple_at_activation: bool = False`. Both are refused on other kinds
+  (`EXIT_RULES_ONLY_FIELDS`).
+- `definition_identity` and `freeze_identity` add `exit_profiles` and `multiple_at_activation` for this kind only,
+  so no existing activation record or frozen read goes stale.
 
 ### 2.2 The S5 definition (`STUDY_QUEUE[2].definition`, set in PR 2)
 
 | Field | Value | Source |
 |---|---|---|
 | kind | `KIND_EXIT_RULES` | |
-| status / `start_date` | `STATUS_QUEUED` / None | the activation record supplies the start |
-| arms | `{"A": 2.5, "B": 2.5, "C": 2.5}` | B trails at the live multiple (line 47); C keeps the fixed stop |
+| status / `start_date` | `STATUS_QUEUED` / None | from the activation record |
+| arms | `{"A": 2.5, "B": 2.5, "C": 2.5}`: the registered nominal multiple, replaced by k_act on resolve (section 3) | lines 33–35 |
+| `multiple_at_activation` | True | operator answer 1 |
 | `exit_profiles` | A `(False, None)`, B `(True, None)`, C `(False, 20)` | lines 31–51 |
-| `control_arm` / `control_setting` | `"A"` / `PAPER_PIPELINE_ATR_STOP_MULTIPLE` | line 70 |
+| `control_arm` / `control_setting` | `"A"` / `PAPER_PIPELINE_ATR_STOP_MULTIPLE` | |
 | `planned_entries` / `min_divergent` / `hard_stop_weeks` | 120 / 25 / 30 | lines 117, 128–131 |
 | `min_shadow_agreement` / `min_comparable_closes` | 0.90 / 10 | line 166 |
-| `one_sided_alpha` | 0.025 | line 96 (Bonferroni over two arms) |
-| `bootstrap_draws` / `bootstrap_seed` | 10_000 / 20261127 | line 95; seed = registration date, reading 9 |
-| `extra` | `{"record_settings": ("PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED", "RULE_STUDY_MAX_UNIVERSE_SYMBOLS"), "report_only": True}` | recorded in `controls_in_force`, never paused on |
-| `arm_labels` (if the pending study-detail fix has landed, section 7) | A "fixed 2.5×ATR stop", B "trailing 2.5×ATR stop", C "fixed stop + 20-session time stop" | display only |
+| `one_sided_alpha` | 0.025 | line 96 |
+| `bootstrap_draws` / `bootstrap_seed` | 10_000 / 20261127 | line 95; seed = registration date (reading 9), independent of k_act |
+| `extra` | `{"record_settings": ("PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED", "RULE_STUDY_MAX_UNIVERSE_SYMBOLS", "PAPER_PIPELINE_TRAILING_STOP_ENABLED", "PAPER_PIPELINE_TIME_STOP_SESSIONS")}` | recorded in `controls_in_force`, never paused on (the two keys are paused on through 5.4) |
+| `arm_labels` (once the study-detail fix in `/home/user/wt-23` lands, section 7) | A "fixed ATR stop", B "trailing ATR stop", C "fixed ATR stop + 20-session time stop" | display only, no number in the text |
 
-**Validation, `_validate_exit_rules_study`:** exactly arms A (control), B and C with equal multiples;
-`control_setting` is the ATR key; A's profile is `(False, None)`; each treatment profile differs from A's in exactly
-one field; `time_stop_sessions`, when set, is an int > 0; no `entry_profiles`, `baseline_settings` or
-deferral / sizing / entry-only fields.
-
-**Pause.** The generic compare already does what line 70 says: `control_setting_unavailable` on a missing value,
-`control_setting_changed:...` when the live multiple is non-finite, <= 0 or differs from arm A's 2.5. No new pause
-reason is needed (with the report-only answer; see 5.2 for the extra one an adoption key would need). A pause stops
-new legs only; open legs keep their stored multiple (as S2's, not the live one) and still exit.
-
-**`rule_study_promotion.control_keys(S5)`** = `{PAPER_PIPELINE_ATR_STOP_MULTIPLE}`, the exit-kind default. In
-practice it blocks nothing: S2 has settled before S5 can activate (section 3).
+**Validation (`_validate_exit_rules_study`).**
+- Exactly arms A (the control), B and C, with equal multiples.
+- `control_setting` is the ATR key.
+- A's profile is `(False, None)`, and each treatment profile differs from A's in exactly one field.
+- `time_stop_sessions`, when set, is an int > 0.
+- No `entry_profiles`, `baseline_settings`, or deferral, sizing or entry-only fields.
 
 ### 2.3 Which legs open
 
-`plan_new_legs` handles the kind as it does `exit`: for each main_pipeline long whose ET entry date is on or after
-`start_date`, with no leg yet, in the entry's own ET session (else `late_open`), one leg per arm at
-`avg_entry_price`, the real qty, the row `Market Cap` and the entry-snapshot ATR (`atr_source` as S2). It runs in
-every paper session (regular, pre, post), as S2 has since its 2026-11-25 amendment. The 120-entry cap is applied in
-the read. From the hard-stop instant the runner opens no new S5 legs (`_past_hard_stop` widened from
-deferral + sizing to this kind; `summary["hard_stopped"]`).
+`plan_new_legs` handles the kind as it handles `exit`.
+- **Which positions:** each main_pipeline long whose ET entry date is on or after `start_date` and that has no leg
+  yet, in the entry's own ET session (else `late_open`).
+- **Each leg:** one per arm, at `avg_entry_price`, with the real qty, the row's `Market Cap` and the entry-snapshot
+  ATR. `atr_multiple` is `study.arms[arm]`, which is k_act after resolve.
+- **Sessions:** it runs in every paper session (regular, pre, post), as S2 has since its 2026-11-25 amendment.
+- **Cohort cap:** the 120-entry cap is applied in the read.
+- **Hard stop:** from the hard-stop instant the runner opens no new S5 legs. `_past_hard_stop` is widened from
+  deferral and sizing to this kind, and `summary["hard_stopped"]` records it. S2 still collects past its stop
+  (#1553 left that unchanged); S5 follows S4 and S6.
 
 ### 2.4 Per-leg state
 
-**High-water mark (B; stored on every S5 leg).** New nullable leg columns `high_water_price` (REAL),
-`high_water_at` (TIMESTAMP) and `high_water_guard_skips` (INTEGER).
-- **At open:** `high_water_price = source_entry_price`, `high_water_at = opened_at` (line 41: "starts at the entry
-  price").
-- **Which price raises it:** the price the leg was evaluated on this cycle, the same value phase 1 already passes
-  to `mark_seen` as `last_price`: the dashboard row `Price` in the regular session, and the shared book's exit bid
-  in pre/post (`ext_price_rows`), or main_pipeline's own decision-time bid on a name it held
-  (`_MainDecisionQuotes`). Never the old-quote stop-check bid, never a `Price_Stop_Check` value, and never a price
-  from a later cycle. Operator question 2 confirms the extended-session reading.
-- **When:** only for a leg that is still open after this cycle's exit check and was priced (`seen`). A leg with no
-  row, an unpriced extended leg, a NaN price or a leg that closed this cycle is not raised.
-- **Guard:** a price with price / `source_entry_price` < `STOP_MIN_PRICE_RATIO` (0.5) or > `STOP_MAX_PRICE_RATIO`
-  (2.0) does not raise the mark (line 44) and bumps `high_water_guard_skips` (a disclosure).
-- **Lookahead-free by construction:** phase 1 reads `open_legs_frame` once at the cycle start, so cycle t's stop
-  level uses the mark through cycle t − 1. The raise is written after the exit check. Because a new high can never
-  be at or below its own stop, including or excluding P_t gives the same trigger; the order is still fixed and
-  pinned by a test (section 8).
-- **Write:** in the same transaction as the leg's `mark_seen` update (a new `high_water_ids` argument): one
+**High-water mark (operator answer 2), stored on every S5 leg.** New nullable leg columns: `high_water_price`
+(REAL), `high_water_at` (TIMESTAMP) and `high_water_guard_skips` (INTEGER).
+- **At open:** `high_water_price = source_entry_price` and `high_water_at = opened_at`.
+- **What raises it:** every evaluated price, which is the value phase 1 already passes to `mark_seen` as
+  `last_price`:
+  - in the regular session, the dashboard `Price`;
+  - in pre and post, the shared book's exit bid (`ext_price_rows`), or main_pipeline's decision-time bid on a name it
+    held (`_MainDecisionQuotes`).
+- **What never raises it:** the old-quote stop-check bid, `Price_Stop_Check`, or any later cycle's price.
+- **When:** only for a leg that is still open after this cycle's exit check and was priced (`seen`).
+- **Guard:** a price whose ratio to `source_entry_price` is < 0.5 or > 2.0 doesn't raise the mark. It bumps
+  `high_water_guard_skips` instead.
+- **Lookahead-free:** phase 1 reads `open_legs_frame` once at the cycle start, so cycle t's stop level uses the mark
+  through t − 1. The raise is written after the exit check. A new high can never sit at or below its own stop, so
+  including or excluding P_t gives the same trigger. The order is still fixed, and a test pins it (section 8).
+- **Write:** the raise runs in the same transaction as the leg's `mark_seen` (a new `high_water_ids` argument):
   `UPDATE ... SET high_water_price = :px, high_water_at = :at WHERE id IN (...) AND status = 'open' AND
-  (high_water_price IS NULL OR high_water_price < :px)`. Monotone, so re-running a cycle is a no-op. A failed write
-  leaves both `last_price` and the mark at their old values (that cycle unobserved), never one without the other.
-- All three arms store the mark (an outcome-free state; it lets the read check that A, B and C share one price path
-  and gives the exploratory peak). Only B reads it for a stop.
+  (high_water_price IS NULL OR high_water_price < :px)`.
+  - The update only ever raises the value, so re-running a cycle is a no-op.
+  - A failed write leaves both `last_price` and the mark unchanged.
+- **Which arms:** all three arms store the mark, because it holds no outcome and lets the read check that the arms
+  saw one price path. Only B uses it for a stop.
 
-**Time-stop clock (C; stored on C legs).** New nullable leg column `time_stop_due_date` (VARCHAR(10), ET date).
-- **At open:** `nyse_session_after(entry_session_date, 20)`, where `entry_session_date = et_session_date(entry_ts)`
-  (a post-market entry's session 0 is its own date) and the helper is new in `shared/market_hours.py`: step day by
-  day, count each `is_nyse_trading_day(d) is True` (an NYSE half day counts as one session), return the 20th; None
-  when any day reads None (calendar unavailable). Bounded loop, no network.
-- **NULL:** recomputed at the start of each later phase 1 (`set_time_stop_due`, `WHERE time_stop_due_date IS
-  NULL`). While NULL, C has no time stop that cycle (signal and fixed stop still run) and the summary counts
-  `time_stop_calendar_unavailable`. Never guessed as weekdays.
-- **Fires** on the first cycle with `et_session_date(now) >= due date`, in whatever paper session that is (operator
-  question 3), and only with a usable price (2.5).
-- Lookahead-free: the due date depends only on the entry date and the published calendar, never on data.
+**Time-stop clock (C).** New nullable leg columns: `time_stop_due_date` (VARCHAR(10), an ET date) and
+`time_stop_wait_cycles` (INTEGER; operator answer 4).
+- **At open:** the due date is `nyse_session_after(et_session_date(entry_ts), 20)`, a new helper in
+  `shared/market_hours.py`.
+  - It counts each day with `is_nyse_trading_day(d) is True`; a half day counts as one session.
+  - It returns None if any day reads None.
+  - The loop is bounded and makes no network call.
+  - A post-market entry's session 0 is its own date.
+- **NULL due date:** it is recomputed at the start of each later phase 1 (`set_time_stop_due`, only while NULL).
+  - Meanwhile C has no time stop; the signal exit and the fixed stop still run.
+  - The cycle is counted as `time_stop_calendar_unavailable`.
+  - The date is never guessed from weekdays.
+- **When it fires (answer 3):** on the first cycle in any paper session with `et_session_date(now) >= due date`.
+- **Price:** it needs a usable, guard-passing price. Otherwise C holds, `time_stop_wait_cycles` goes up by 1, and it
+  retries next cycle (answer 4).
+- **Lookahead-free:** the due date depends only on the entry date and the published calendar.
 
 ### 2.5 Exits per arm, each cycle
 
-New pure function `evaluate_exit_rules_leg(leg, row, profile, *, session_date)` in `execution/rule_shadow.py`.
-Phase 1 calls it for S5 legs and `evaluate_leg_exit` for every other leg (S2 to S6 unchanged).
+The pure evaluators live in `execution/paper_entry_rules.py`, next to `evaluate_atr_stop`, so the shadow and PR 3's
+live code run the same functions:
+- `evaluate_trailing_stop(entry_price, high_water, price, entry_atr, current_atr, multiple)`;
+- `time_stop_due(entry_ts, sessions)`.
+
+`execution/rule_shadow.py::evaluate_exit_rules_leg(leg, row, profile, *, session_date)` composes them for S5 legs.
+Every other leg still goes through `evaluate_leg_exit`.
 
 | Arm | Order | Close reasons |
 |---|---|---|
-| A | signal, then fixed stop | `signal_*`, `stop_atr` (exactly `evaluate_leg_exit`) |
-| B | signal, then the fixed level, then the trailing level | `signal_*`, `stop_atr` when the price is at or below A's level too, else `stop_trailing` |
-| C | signal, then fixed stop, then time stop | `signal_*`, `stop_atr`, `time_stop` |
+| A | signal, then the fixed stop | `signal_*`, `stop_atr` |
+| B | signal, then the fixed level, then the trailing level | `signal_*`; `stop_atr` when the price is at or below A's level too, else `stop_trailing` |
+| C | signal, then the fixed stop, then the time stop | `signal_*`, `stop_atr`, `time_stop` |
 
-- **Trailing level** = `high_water_price − multiple × ATR`, with the live rule's ATR choice: the entry-snapshot ATR,
-  else the current row ATR each cycle, else no stop (reading 4). The bad-price guard is checked on price /
-  `source_entry_price`, exactly as `evaluate_atr_stop`. B's level is never below A's, so B can only tighten.
-- Checking the fixed level first gives B the same close reason as A whenever both fire in one cycle, so S2's
-  divergence rule (close reason or exit cycle, `_same_exit`) does not count a pair whose exits are identical.
-- **Time stop** closes at the row `Price` only when it is usable and passes the bad-price guard; otherwise C holds
-  and retries next cycle (operator question 4), counted as `time_stop_price_unusable`. It never needs an ATR, so a
-  stop-ineligible C leg still time-stops.
-- **Extended sessions:** all three arms are evaluated at the bid, as S2 is (registration line 180 carries S2's
-  extended-session disclosures). An unpriced leg holds. The old-quote path
-  (`PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED`, `ExtendedQuoteBook.peek_stop_exit`) closes a stop on the standing quote:
-  widen its check from `close_reason == stop_atr` to `{stop_atr, stop_trailing}`, so B's stop is judged where A's
-  is. A time stop never uses the old quote: it is not a stop live would send on a stale quote.
-- **Guard disclosure:** `guard_blocked_stop` gets the trailing level for B, so a guard-held trailing stop is
-  recorded (`guard_blocked_cycles`) like an ATR stop.
-- `close_family` (agreement) is used only on arm A, so `stop_trailing` and `time_stop` need no family.
+- **Trailing level:** high-water mark − k_act × ATR.
+  - The ATR is the live rule's choice: the entry-snapshot ATR, else the current row ATR, else no stop (reading 4).
+  - The guard is checked on price / `source_entry_price`, as `evaluate_atr_stop` does.
+  - B's level is never below A's.
+- **Close reasons and divergence:** checking the fixed level first gives B the same close reason as A when both fire
+  in one cycle, so S2's divergence rule (`_same_exit`) doesn't count identical exits.
+- **Extended sessions:** all three arms are evaluated at the bid, as S2's are (registration line 180).
+  - An unpriced leg holds.
+  - The old-quote path closes on the standing quote for `{stop_atr, stop_trailing}`; today it does so for `stop_atr`
+    only.
+  - A time stop never uses the old quote.
+- **Guard disclosure:** `guard_blocked_stop` takes B's trailing level.
 
 ### 2.6 Store schema and migrations (`data/rule_shadow_store.py`)
 
-- Four nullable columns on `rule_shadow_legs` in `_ADDED_COLUMNS`: `high_water_price` REAL, `high_water_at`
-  TIMESTAMP, `high_water_guard_skips` INTEGER, `time_stop_due_date` VARCHAR(10). The existing idempotent
-  `_migrate_added_columns` adds them on the next write. `FRAME_COLUMNS` and `_TS_COLUMNS` gain them; reads already
-  select only the columns an older table has (a missing one reads as None), so a read-only store on an un-migrated
-  DB keeps working. Every other study leaves them NULL.
-- `_leg_values` accepts the two open-time values (finite and > 0 / a 10-character date, else NULL).
-- New methods: `mark_seen(..., high_water_ids=())` (one transaction, 2.4), `bump_high_water_guard_skips(ids)`,
-  `set_time_stop_due(leg_id, date_str)` (only while NULL).
-- No new table: the state is nullable and belongs to one leg (registration line 177: "stored on the leg"). S4 and S6
-  needed side tables only because of NOT NULL leg columns.
+- **New columns:** six nullable columns on `rule_shadow_legs` in `_ADDED_COLUMNS`: `high_water_price`,
+  `high_water_at`, `high_water_guard_skips`, `time_stop_due_date`, `time_stop_wait_cycles`, and `exit_session`
+  (VARCHAR(8): the session of the close, for the read's exit-session split).
+- **Migration and reads:** the existing idempotent `_migrate_added_columns` adds them. Reads select only the columns
+  an older table has, so a read-only store on a DB that hasn't been migrated keeps working. Every other study leaves
+  these columns NULL.
+- **New methods:**
+  - `mark_seen(..., high_water_ids=())`;
+  - `bump_high_water_guard_skips`;
+  - `set_time_stop_due`;
+  - `bump_time_stop_wait`;
+  - `close_leg(..., exit_session=)`.
+- **No new table:** the state is nullable and belongs to one leg (registration line 177).
 
 ### 2.7 Runner, idempotency, fail-closed, isolation
 
-**Order inside one cycle for S5:** phase 1 (due-date recompute → per-arm exits → `mark_seen` + mark raise →
-`bump_missing`) → settling check → `pause_reason` → hard-stop check → `plan_new_legs` → `open_legs`. Every write
-behind `_gate()`. A per-study `"exit_rules"` summary section counts: legs opened, marks raised, guard skips, time
-stops fired, time stops waiting for a price, calendar-unavailable cycles, due dates recomputed. The summary stays in
-`ctx.context_extras` and the logs, never on the card or the API before the freeze.
+**Order of one cycle for S5.** Phase 1:
+1. Due-date recompute.
+2. Per-arm exits.
+3. `mark_seen`, with the mark raise.
+4. Time-stop waits.
+5. `bump_missing`.
 
-**Idempotency.** Legs are insert-or-ignore on `(study_id, arm, symbol, source_entry_ts)`; closes are guarded by
-`status = 'open'`; the mark only rises; the due date is set only while NULL. Re-running a cycle changes nothing.
+Then the settling check → `pause_reason` → the hard-stop check → `plan_new_legs` → `open_legs`.
+- Every write is behind `_gate()`.
+- The `"exit_rules"` summary section holds counts only (legs opened, marks raised, guard skips, time stops fired or
+  waiting, calendar-unavailable cycles).
+- It stays in `ctx.context_extras` and the logs, never on the card or the API before the freeze.
+
+**Idempotency.**
+- Legs are insert-or-ignore on `(study_id, arm, symbol, source_entry_ts)`.
+- Closes are guarded by `status = 'open'`.
+- The mark only rises.
+- The due date is set only while NULL.
+- A wait bump is keyed to the cycle (`last_seen_at` already moves once per cycle; the bump runs in the same
+  statement).
 
 **Fail-closed table.**
 
 | Missing | Effect |
 |---|---|
-| Dashboard row | `bump_missing`; `row_lost` after 3 sessions (dropped from pairs, counted) |
-| Price NaN / extended bid unusable | no exit, no mark raise this cycle; a signal exit with no price closes unmeasured (S2) |
-| Entry-snapshot ATR | current row ATR (live rule); with neither, A's and B's stops skip that cycle; C's time stop still runs |
-| Live multiple unreadable | the study pauses (no new legs); open S5 legs use their stored multiple |
-| Calendar | due date NULL, no time stop that cycle, counted, recomputed |
-| Activation record unreadable | `activation_unreadable`: holds a slot, collects nothing (existing queue rule) |
+| Dashboard row | `bump_missing`; `row_lost` after 3 sessions |
+| Price NaN / extended bid unusable | no exit and no mark raise this cycle; a signal exit without a price closes unmeasured (as S2) |
+| Entry-snapshot ATR | current row ATR; with neither, A's and B's stops skip; C's time stop still runs |
+| Live multiple ≠ k_act or unreadable | paused, no new legs; open legs keep their stored k_act |
+| Calendar | due date NULL, no time stop yet, counted |
+| `controls_in_force` multiple unusable | `activation_unreadable` (holds a slot, collects nothing; section 3) |
 
-**Isolation.** No order, no capital, no paper-account write, no `transactions_store` row: S5 legs never reach the
-freeze count, `feature_freeze_status.py` or Kelly. `RuleShadowStep` still returns before the runner on a synthetic,
-abandoned or `force_account` cycle. Extend `tests/test_rule_study_isolation_fixes.py`'s AST/source guards to the new
-functions.
+**Isolation.**
+- No order, no capital, no paper-account write, no `transactions_store` row. S5 legs never reach the freeze count,
+  `feature_freeze_status.py` or Kelly.
+- `RuleShadowStep` still returns early on a synthetic, abandoned or `force_account` cycle.
+- `tests/test_rule_study_isolation_fixes.py` is extended to cover the new functions.
 
-**Universe.** B and C exit no later than A (both rules only add exits), and A mirrors a held position, so S5 adds
-almost no observe-only symbols. `RULE_STUDY_MAX_UNIVERSE_SYMBOLS` is per study; the read discloses `row_lost` as S2's.
+**Universe.** B and C never exit later than A, and A mirrors a held position, so S5 adds almost no observe-only
+symbols.
 
-## 3. Why S5 waits for S2, and how activation and the control settings handle it
+## 3. Why S5 waits for S2, and the multiple in force at activation (operator answer 1)
 
-**Why.** S5's control (arm A) and B's trailing distance are both the 2.5 × ATR stop, and S2 exists to change that
-number (2.0 or 3.5). If S5 collected while S2 could still adopt, an adoption mid-collection would pause S5 (the
-generic compare) or mix legs run under two multiples. The registration puts S5 last for this reason (line 194) and
-says "S5 reads against whatever S2 leaves" (line 186).
+**Why S5 waits.**
+- S5's control and B's trailing distance are both the ATR stop multiple, which S2 exists to change. If S5 collected
+  while S2 could still adopt, an adoption mid-collection would pause S5 or mix legs run under two multiples.
+- The registration puts S5 last for this reason (line 194).
+- `waits_for=("s2_atr_stop",)` holds S5 until `is_settled("s2_atr_stop")`: S2's read is frozen, and it has either
+  nothing to adopt or a terminal promotion row (applied, rolled back or expired).
+- S2's own adoption defers while S3 is unsettled, so the chain is S3 → S2 → S5. A refused or deferred S2 promotion
+  ends at the latest as `expired`, 30 ET sessions after its read.
 
-**How the queue does it today** (`execution/rule_study_queue.py::plan`). `waits_for=("s2_atr_stop",)` holds S5
-with `waiting_for:s2_atr_stop (...)` until `is_settled("s2_atr_stop")`: S2's read frozen, and either nothing to
-adopt or a terminal promotion row (applied, rolled back or expired). A refused or deferred S2 promotion is not
-terminal; it ends at the latest as `expired`, 30 ET sessions after the read
-(`PROMOTION_MAX_READ_AGE_SESSIONS`). S2's own adoption defers while S3 is unsettled (S3's `control_keys` include the
-ATR key), so the chain is S3 → S2 → S5.
+**The operator decision (2026-11-29): take the live multiple.** S5 activates with whatever
+`PAPER_PIPELINE_ATR_STOP_MULTIPLE` is in force at activation. All three arms, and B's trailing distance, use it.
+There is no `control_differs` queue condition. How the definition carries it:
+- **Activation record:** `rule_study_queue.build_record` already records the control setting's live, effective value
+  (runtime flags applied) in `controls_in_force`. Nothing new is needed there.
+- **Resolve:** `rule_studies.resolve_queued`, for this kind (as for S6), sets `activation_controls` from
+  `controls_in_force` and **replaces every arm's multiple with k_act** (`dataclasses.replace(..., arms={a: k_act for
+  a in arms})`).
+  - If the recorded value is missing, non-numeric, non-finite or <= 0, the entry resolves as `activation_unreadable`.
+    It holds a slot and collects nothing, which is fail-closed.
+- **The queue never activates S5 into that state.** For this kind only, `plan()` appends `control_unavailable:
+  PAPER_PIPELINE_ATR_STOP_MULTIPLE=<live>` while the live multiple is unusable (for example 0, stops off). This is
+  not the dropped `control_differs` condition: any usable live value is taken.
+- **Pause:** the generic compare then pauses S5 whenever the live multiple differs from k_act (S6's pattern, against
+  the value at activation), including after an S2 rollback. Open legs keep k_act.
+- **Identity:** `definition_identity` comes from the unresolved definition (nominal arms, `multiple_at_activation`),
+  so it is stable before and after activation.
+  - `freeze_identity` adds `multiple_at_activation` and k_act (`activation_multiple`).
+  - The frozen read's `arms` are the resolved k_act.
+  - `_frozen_is_stale` compares against the resolved study. The activation record is write-once, so that comparison
+    is stable too.
+- **Read, card and seed:**
+  - The read, the CLI and the card show k_act from the resolved study.
+  - Before activation the card shows "the live multiple at activation (now X)", never a fixed 2.5.
+  - The webapp's arm labels carry no number (`${arms[arm]}×` from the payload).
+  - The seed (20261127) doesn't depend on k_act.
+  - The power math is unaffected: d is a difference of returns, not of multiples.
 
-**The gap.** If S2 adopts 2.0, S2 settles, a slot frees, and the queue would activate S5 with arms at 2.5. The
-generic compare would pause it from day one while its 30-week hard stop runs. The registration's remedy (lines
-70–73) is a dated note that sets A's stop and B's trailing multiple (and so C's fixed stop) to the adopted value
-**before any data**.
+**Departure from the registration, recorded.** Lines 70–73 say that while the live multiple is not 2.5 no legs open,
+and that a dated note would set the arms to S2's adopted value **before any data**. The operator chose to take the
+value automatically. PR 1 adds a dated **operator-decision note (2026-11-29)** to `docs/experiments/s5_exit_rules.md`.
+It records:
+- the decision;
+- that the arms still differ in one rule (all three share k_act);
+- that the activation record and its draft note (`OUTPUT_DIR/rule_studies/s5_exit_rules_activation_note.md`) carry
+  k_act, written before any data because collection starts the next ET day.
 
-**What PR 2 adds (operator question 1).** For this kind, `plan()` also appends
-`control_differs:PAPER_PIPELINE_ATR_STOP_MULTIPLE=<live> != registered <value>` when the definition's pause reason
-is not None, so S5 is never activated into a pause. The operator then writes the dated note and a one-line PR that
-sets all three arms to the adopted value; the queue activates S5 on its next pass. The activation record's
-`controls_in_force` records the multiple in force. After activation the generic compare pauses S5 on any later
-change (an S2 rollback included). RUNBOOK §3.30 says all this, and that an S2 ADOPT means an S5 dated note.
+The registration text is not edited.
 
 ## 4. The read (PR 2)
 
 **Where.** `_build_exit_rules_report` in `execution/rule_study_read.py`, dispatched from `build_report`. It is S2's
-exit branch with the changes below. `scripts/rule_study_report.py::main` loads only the legs and the real closes,
-as for S2. No stored-close marks: open legs are marked at `last_price` (line 80), so the read never pends on bars.
+exit branch as #1553 left it, with the changes below.
+- `scripts/rule_study_report.py::main` loads the legs and the real closes, as for S2.
+- Open legs are marked at `last_price`, so the read never waits on stored bars.
 
-**Cohort.** The first 120 entries by `source_entry_ts`. At the hard stop it is cut there: only entries at or before
-`hard_stop_instant` (00:00 ET on `start_date + ceil(7 × 30)` days) count, the rest are `post_stop_entries_excluded`
-and disclosed (the #1552 S4/S6 rule, built in from the start). Collection stops at the same instant (2.3).
+**Cohort.** The first 120 entries by `source_entry_ts`.
+- At the hard stop: `_cut_at_hard_stop(entries, hard_stop_instant)` keeps the entries made at or before the instant
+  (00:00 ET on `start_date + ceil(7 × 30)` days).
+- `_hard_stop_disclosure` adds `hard_stop_at`, `post_stop_entries_excluded` and the note, exactly as S2 to S6 do.
+- Shadow agreement stays over every entry, as #1553 left it for S2.
 
-**Read point.** `len(entries) >= 120` and every treatment arm has >= 25 divergent pairs in the cohort (S2's
-`divergent_count`, `row_lost` excluded), or the hard stop. Reading 6 and operator question 5 cover an optional
-early read once every cohort leg is closed.
+**Read point (answer 5: no early read).** `len(entries) >= 120` and every treatment arm has >= 25 divergent pairs in
+the cohort, or the hard stop. A complete, fully closed cohort with C short of 25 waits for the hard stop. That
+delays B's verdict too, and is disclosed (section 9).
 
-**Progress before the read point** (CLI, `--json`, card). Exactly the registered fields (line 133): entries, legs
-per arm (open / closed / row_lost), divergent count per arm, shadow agreement, plus weeks elapsed, `read_point`,
-`read_point_reason`, `hard_stop` and the guard disclosure S2 already shows. No d, mean, bound, p, verdict, per-arm
-close reasons, time-stop count, high-water value or exit price. Pinned by a key-allowlist test.
+**Progress before the read point** (CLI, `--json`, card):
+- shown: the registered fields (line 133): entries, legs per arm (open / closed / row_lost), divergent count per arm,
+  shadow agreement; plus weeks elapsed, `read_point`, `read_point_reason`, `hard_stop`, S2's guard disclosure and
+  k_act;
+- not shown: d, mean, bound, p, verdict, per-arm close reasons, the time-stop count, high-water values, waits or exit
+  prices;
+- a key-allowlist test pins this.
 
-**Verdicts per arm, in order (mirroring S4/S6):**
+**Verdicts per arm, in order (as S4 and S6):**
 1. Agreement measurable and < 0.90: SHADOW_INVALID (every arm).
-2. Cohort < 120 or the arm's divergent pairs < 25: UNDERPOWERED. This freezes even when the agreement is unavailable
-   (the S4/S6 operator answer 3), so a short arm never holds the read open.
-3. Agreement unavailable: pending (verdict None; the read does not freeze).
+2. Cohort < 120 or the arm's divergent pairs < 25: UNDERPOWERED. This freezes even when agreement is unavailable.
+3. Agreement unavailable: pending (no freeze).
 4. Lower bound > 0 and `_pct(net_X, 5) >= _pct(net_A, 5)`: ADOPT.
-5. Otherwise KEEP (also when the inference is unavailable).
+5. Otherwise KEEP.
 
-With two ADOPT arms, `recommended_arm` is the higher lower bound (S2's `max(adopt)`). `row_lost_warning` above 10%.
+With two ADOPT arms, `recommended_arm` is the one with the higher lower bound. `row_lost_warning` is raised above
+10%.
 
-**Exploratory, at the read only:** mean holding days per arm, return per capital-day, the divergence rate, each
-arm's 5th-percentile trade, the share of each arm's closes by `exit_session` (regular / pre / post), the time-stop
-count, the mark-raise guard skips, and pairs whose A and B marks differ (a consistency check that should be 0).
+**Exploratory, at the read only:**
+- holding days and return per capital-day;
+- the divergence rate;
+- each arm's 5th-percentile trade;
+- closes by `exit_session`;
+- the time-stop count and the sum of `time_stop_wait_cycles`;
+- guard skips on the mark;
+- pairs whose arms' marks differ (a consistency check that should read 0).
 
-**Freeze.** `freeze_or_load_read` writes `s5_exit_rules_read.json` once. New `EXIT_RULES_IDENTITY_KEYS =
-("kind", "exit_profiles")` in `freeze_identity` and `_frozen_is_stale` (missing = stale). A pending S5 read hides its
-results, as S3, S4 and S6 do (S2's does not). `read_pending_reason` gets a small branch for the kind.
+**Freeze.** `freeze_or_load_read` writes `s5_exit_rules_read.json` once.
+- `EXIT_RULES_IDENTITY_KEYS = ("kind", "exit_profiles", "multiple_at_activation", "activation_multiple")`; a missing
+  key counts as stale.
+- A pending S5 read hides its results.
+- `read_pending_reason` gets a branch for the kind.
 
-## 5. Adoption
+## 5. Adoption: two paper-only keys and the live exit code (operator answer 6; PR 3)
 
-### 5.1 Recommended: report-only (`S_MANUAL`, as S4)
+### 5.1 The keys
 
-`derive_change` returns `(None, "manual_adoption_only: ...")` for the kind, so an ADOPT becomes `S_MANUAL`: nothing
-written, no audit row, no alert, `ALLOWED_KEYS` stays at seven, no `DANGEROUS_KEYS` change, CLAUDE.md untouched.
-The registration allows exactly this until a key exists (lines 150–157). `is_settled(S5)` stays False after an
-ADOPT; nothing queues behind S5, and the RUNBOOK says so.
+| Key | Type / default | What an ADOPT writes | Live meaning |
+|---|---|---|---|
+| `PAPER_PIPELINE_TRAILING_STOP_ENABLED` | bool, False | B: `True` | main_pipeline paper positions also get a trailing stop at high-water mark − `PAPER_PIPELINE_ATR_STOP_MULTIPLE` × ATR |
+| `PAPER_PIPELINE_TIME_STOP_SESSIONS` | int, 0 (off) | C: `20` (from `exit_profiles`) | close a main_pipeline paper position on the first cycle on or after its Nth NYSE session |
 
-**Why not build the keys now (operator question 6).** A live trailing stop needs a high-water mark per real paper
-position, kept every cycle: new persistent state on the paper account's side, plus a rule for positions already open
-when the key flips (the registration's "re-prices every open position at once", line 156). S5 cannot read before
-about 2028. Building that path now would be untested-by-use live exit code for an ADOPT that may never come (C is
-likely UNDERPOWERED, section 9).
+- **Why these keys:** one key per arm, so each ADOPT writes exactly one rule. The trailing distance reuses the live
+  multiple, as the arm measured. Both defaults are the control (off), so paper behaviour is unchanged until an ADOPT.
+  This matches the default-value policy for an adoption key, as with S6's `PAPER_PIPELINE_FLAT_PROBE_SIZING`.
+- **Where they are added:**
+  - `settings.py`: the field descriptions say "paper only; never the advisory path or the Robinhood queue", and the
+    int validator requires >= 0;
+  - `shared/env_io.ALLOWED_KEYS`;
+  - `execution/rule_study_promotion.ALLOWED_KEYS` (seven → nine), with the bool in `_BOOL_KEYS` and the int in
+    `_INT_CAP_KEYS` (0 = off);
+  - `settings_keysets.SAFETY_CRITICAL_KEY_REASONS`, which puts both in `DANGEROUS_KEYS`. This follows S6's precedent
+    and the operator's 2026-11-29 reading that the adoption rule's "never a `DANGEROUS_KEYS` key" means the
+    real-money and live-execution keys and credentials.
+  - The reason text says both change which main_pipeline paper trades close, and so the freeze count and the trades
+    Kelly learns from.
+- **Webapp:** the mock Feature Flags fixture and `MOCK_DANGEROUS_KEYS` gain both keys
+  (`tests/test_feature_flags_registry.py::test_mock_ts_feature_flags_parity`).
 
-### 5.2 Alternative, if the operator wants keys now
+### 5.2 Promotion code
 
-- `settings.PAPER_PIPELINE_TRAILING_STOP_ENABLED: bool = False` and `PAPER_PIPELINE_TIME_STOP_SESSIONS: int = 0`
-  (0 = off). Defaults are the control values, consistent with the default-on policy.
-- `rule_study_promotion`: both in `ALLOWED_KEYS` (seven → nine), the bool in `_BOOL_KEYS`, the int in `_INT_CAP_KEYS`
-  (0 = off); `derive_change(S5, "B") = Change(TRAILING, True, False)`, `(S5, "C") = Change(TIME, 20, 0)`.
-- `shared/env_io.ALLOWED_KEYS`, and `settings_keysets.SAFETY_CRITICAL_KEY_REASONS` (so `DANGEROUS_KEYS`, matching
-  every other promotion key, as S6 did). This triggers the full `make local-ci` gate.
-- Live code in `main_orchestrator._execute_broker_orders`, next to `evaluate_atr_stops`, paper path only: the
-  trailing level from a new `paper_position_high_water` table (keyed `(strategy_id, symbol, entry_ts)`, raised each
-  cycle from the stop-evaluation price with the guard, seeded at the fill for new positions and at
-  max(entry, current price) for positions open at the flip), and a time stop from `entry_ts` and the session helper,
-  sent as an URGENT SELL with close reason `time_stop` / `stop_trailing` (and those reasons added to
-  `execution.trade_context`). The advisory path and the Robinhood queue never read them.
-- A new S5 pause reason `exit_rule_key_on:<key>` while either key is on (arm A would no longer replicate live), and
-  both keys added to the `control_keys` of S4 and S6, whose arm-A legs replicate only the fixed stop.
-- CLAUDE.md / AGENTS.md: "seven paper-only keys" → "nine".
+- `derive_change(S5, "B") = Change(TRAILING, True, False)` and `derive_change(S5, "C") = Change(TIME, 20, 0)`.
+- `_baseline_reason` gets an exit-rules branch, `_exit_rules_baseline_reason`. It refuses with `baseline_changed`
+  when:
+  - the live ATR multiple differs from `activation_controls` (the arm measured k_act);
+  - the other S5 key is not at its control value (B and C combined was not tested);
+  - either value is unreadable.
+- **`control_keys`:**
+  - `control_keys(S5)` = `{ATR, TRAILING, TIME}`.
+  - Both new keys are also added to `control_keys` for the exit, deferral, sizing and entry kinds. Their arm-A legs
+    model only the signal exit and the fixed stop, so an S5 adoption defers while S2, S3, S4 or S6 is unsettled.
+    By S5's read, S2 and S3 have settled; S4 or S6 may not have.
+- The audit row, the alert and `--rollback` come from the existing machinery. The ADOPT alert also lists the open
+  positions the rule would close on its first cycle (section 14, question N2).
+- After an applied adoption, `is_settled(S5)` waits on the terminal row (nothing queues behind S5).
+
+### 5.3 The live paper exit path (`main_orchestrator._execute_broker_orders`)
+
+**Where.** Next to the ATR stop (`evaluate_atr_stops`, about line 2706), for `own_pos` (main_pipeline only). This is
+the paper broker path; the advisory path (`engine/advisory.py`) and the Robinhood queue never import or read the
+keys, and an AST test pins that.
+
+**Persistence.** A new table `paper_position_exit_state` on `PaperAccountStore`'s `Base`, in
+`data/paper_account_store.py`.
+- **Key:** unique on `(strategy_id, symbol, entry_ts)`, so a reopened position starts fresh.
+- **Columns:** `high_water_price`, `high_water_at`, `guard_skips`, `time_stop_due_date`, `time_stop_wait_cycles`,
+  `created_at`, `updated_at`.
+- **Why a side table:**
+  - `paper_positions` has a delicate migration history (`_migrate_paper_positions_schema`), and this state is per
+    entry, not per symbol.
+  - Its existing root-conftest isolation (`_isolate_paper_and_transactions_db_in_tests`) covers the new table, so
+    `conftest.py` doesn't change.
+- **Methods:**
+  - `exit_state(strategy_id)`: one read, strict;
+  - `seed_exit_state(rows)`: insert-or-ignore;
+  - `raise_high_water(entries)`: rise-only UPDATE;
+  - `set_time_stop_due`: only while NULL;
+  - `bump_time_stop_wait`.
+
+**Each cycle, with either key on.**
+1. Read the state once, through `asyncio.to_thread`.
+2. Seed a row for each held main_pipeline position that has none: the mark at `avg_entry_price` (line 41) and the
+   due date from `time_stop_due(entry_ts, N)`.
+   - A position held before the key flipped starts at its entry price. Its first evaluated price then raises the mark.
+   - The path between its entry and the flip is never reconstructed from bars.
+3. Evaluate, after the signal exits and the ATR stop, for positions neither has closed:
+   - **trailing stop:** `evaluate_trailing_stop` on the stop-evaluation row, with the same ATR choice and guard as the
+     ATR stop;
+   - **time stop:** when `et_session_date(now) >= due` and the fill-usable price passes the guard; otherwise the wait
+     is bumped (answer 4).
+4. Send a triggered exit as a full URGENT SELL, routed exactly as the ATR stop: same `OrderManager`, risk gate, kill
+   switch, `stops_sent` dedupe.
+   - **Extended sessions:** a LIMIT a buffer below the bid. `ext_old_quote_exit = True` for the trailing stop only,
+     never for the time stop, matching the shadow.
+   - **Close reasons:** `stop_trailing` / `time_stop`. Both fit `paper_closed_trades.close_reason` (String(20),
+     `_CLOSE_REASON_RE`).
+   - **Decision context:** new `execution/trade_context.py` builders, with the level, the mark and the due date.
+5. Raise the mark after evaluation, only for positions still held and priced.
+   - The price is the fill-usable row `Price`; never the detection-only `Price_Stop_Check` bid. A stop-check bid may
+     trigger the trailing stop but never raises the mark, matching the shadow (reading 12).
+   - Writes go through `asyncio.to_thread`, behind `may_persist()` at write time (the same gate as the decision-log
+     flush), so a synthetic or abandoned cycle writes nothing.
+
+**Fail closed.**
+- If the state is unreadable, there are no trailing or time stops this cycle. Signal exits and the ATR stop still run,
+  and a telemetry warning is logged. The mark is never guessed.
+- If the calendar is unknown, or the position's `entry_ts` is NULL (a legacy position), there is no time stop; it is
+  counted and never guessed.
+- If a write fails, the mark isn't raised this cycle (logged). The next cycle's stop is slightly looser, never
+  tighter than measured.
+
+**Keys off:** nothing is read or written. Orders are pinned byte-identical against origin/main's orchestrator.
+
+**What it changes, on purpose, once adopted.** These closes are real main_pipeline paper trades. They count toward
+the freeze count and Kelly like any live exit. Whether the stop re-entry cooldown applies is question N3.
+
+### 5.4 Pauses while a key is on
+
+- S5 pauses with `exit_rule_key_on:<KEY>` while either key is on during collection, after the generic compare.
+  This is the `flat_probe_sizing_on` pattern from #1552: arm A would no longer replicate live.
+- An ADOPT freezes the read first, so the study is already settling when the key flips.
+- Pausing S4 and S6 the same way is question N1.
 
 ## 6. Switch-on (PR 2)
 
-`execution/rule_studies.py`: add `KIND_EXIT_RULES` to `SUPPORTED_KINDS` and set `STUDY_QUEUE[2].definition` (moved
-from the PR 1 test file's `s5_definition()`, pinned equal by a test). It validates at import. After PR 2 the queue
-reports S5 as `queued_behind:s6_sizing` and/or `waiting_for:s2_atr_stop`, then `waiting_for_slot`, and activates it
-automatically (`RULE_STUDY_QUEUE_AUTO_ACTIVATE_ENABLED`, on).
+- **Code:** `execution/rule_studies.py` adds `KIND_EXIT_RULES` to `SUPPORTED_KINDS` and sets
+  `STUDY_QUEUE[2].definition` (moved from PR 1's test `s5_definition()`, pinned equal). It validates at import.
+- **Queue states:** S5 then reports `queued_behind:s6_sizing` and/or `waiting_for:s2_atr_stop`, then
+  `waiting_for_slot`. While the multiple is unusable it reports `control_unavailable`. It activates automatically.
+- **Before PR 3 lands:** `derive_change` returns `manual_adoption_only` for the kind (S4's `S_MANUAL`, nothing
+  written).
 
-## 7. Webapp and the card (PR 2)
+## 7. Webapp and the card (PR 2; key fixtures in PR 3)
 
-- **`pilots/rule_studies.py`:** S5 uses the exit progress block (S2's shape: entries, legs per arm, divergent,
-  guard, agreement, read point) plus `hard_stop`. A `preregistered` branch adds `exit_profiles`; the frozen-file
-  check compares `EXIT_RULES_IDENTITY_KEYS`. S2's `sample_eta` (entries) applies.
-- **`pilots/rule_study_lab.py`:** the arm rows. The in-progress study-detail fix (worktree `/home/user/wt-23`,
-  branch `study-detail-queued-studies`, uncommitted) adds a display-only `RuleStudy.arm_labels` and a
-  `_LABELLED_KINDS = ("deferral", "sizing")` branch, and lets `compute_study_detail` find activated queued studies.
-  If it merges first, S5 PR 2 sets `arm_labels` and adds the kind there, keeping `atr_stop_multiple` (2.5 is real
-  for every S5 arm) with `differs_by` from the label. If not, PR 2 rebases onto it, or carries the S5 half and
-  leaves the queued-study lookup to that PR. The Entries tab keeps the existing no-peek rule (per entry: which arms
-  opened, and open / closed / lost counts; never which arm closed, a price, a return, a close reason or a mark).
-- **`webapp/src/screens/RuleTests.tsx`:** the kind label ("Exit rules (trailing stop, time stop) against the fixed
-  ATR stop, shadow ledger"); ArmTable rule labels from `exit_profiles` (A "2.5× ATR stop", B "2.5× ATR trailing stop
-  from the high-water mark", C "2.5× ATR stop + 20-session time stop"); divergent pairs, lost share and the guard
-  column as for S2; `ResultsTab`/`FrozenResults` accept the kind, labelled by rule rather than multiple;
-  LiveSettingsCard: "paused on a change: arm A is 2.5".
-- **`types.ts`** (`kind` union, `exit_profiles`), **`mock.ts`** (`s5Study`, `MOCK_RULE_STUDIES.lab_s5_active`; the
-  default queue's S5 row no longer `collection_not_built`, an honest `waiting_for:s2_atr_stop` row and a
-  `control_differs` fixture), **`RuleTests.test.tsx`** (no locked value leaks before the freeze; the
-  `control_differs` reason renders).
+- **`pilots/rule_studies.py`:**
+  - S5 gets the exit progress block plus `hard_stop` and k_act;
+  - a `preregistered` branch with `exit_profiles` and "multiple: in force at activation";
+  - the frozen-file check against `EXIT_RULES_IDENTITY_KEYS`;
+  - S2's `sample_eta` (it counts entries).
+- **`pilots/rule_study_lab.py`:** the pending fix in `/home/user/wt-23` (`study-detail-queued-studies`, uncommitted)
+  changes the study-detail page and the per-kind arm labels (`arm_labels`, `_LABELLED_KINDS`, and the lookup for
+  activated queued studies).
+  - S5 PR 2 rebases onto it once it merges.
+  - It then adds the kind to the labelled kinds, keeping `atr_stop_multiple` (k_act is real for every S5 arm), with
+    `differs_by` taken from the label.
+  - If that fix is not merged when PR 2 is ready, PR 2 waits for it rather than duplicating it.
+  - The Entries tab keeps the existing no-peek rule.
+- **`webapp/src/screens/RuleTests.tsx`:**
+  - the kind label;
+  - ArmTable rule labels from `exit_profiles` with the multiple from the payload;
+  - divergent pairs, lost share and the guard column as for S2;
+  - `ResultsTab` / `FrozenResults` accept the kind;
+  - LiveSettingsCard: "paused on a change from the value at activation (k_act)".
+- **Data files:**
+  - `types.ts`: the kind, `exit_profiles`, `multiple_at_activation`;
+  - `mock.ts`: `s5Study`, `MOCK_RULE_STUDIES.lab_s5_active`, honest queue rows including `control_unavailable`;
+  - `RuleTests.test.tsx`.
+- **PR 3:** the Feature Flags fixture and `MOCK_DANGEROUS_KEYS`.
 
-## 8. PR split
+## 8. PR split, and the recommended order
+
+**Order: PR 1 → PR 2 → PR 3.**
+- S5 can start collecting after PR 1 and PR 2. PR 3 is not needed for that.
+- PR 3 has to merge before S5's read, more than a year away. It is in the plan now so the keys exist when the read
+  comes.
+- PR 3's promotion half reads `exit_profiles` (PR 1). Its live exit code and store depend only on PR 1's shared
+  evaluators.
+- PR 3 can go in parallel with PR 2 once PR 1 is merged. It doesn't touch the read.
 
 ### PR 1: collection (S5 stays `collection_not_built`)
 
 **Code:**
-- `execution/rule_studies.py`: `KIND_EXIT_RULES`, `ExitArmProfile`, `exit_profiles` (+ `EXIT_RULES_ONLY_FIELDS`),
-  `_validate_exit_rules_study`, the identity keys for the kind.
-- `shared/market_hours.py`: `nyse_session_after(d, n)`.
-- `data/rule_shadow_store.py`: the four columns, `_leg_values`, `mark_seen(high_water_ids=)`,
-  `bump_high_water_guard_skips`, `set_time_stop_due`.
-- `execution/rule_shadow.py`: `_is_exit_rules_study`, `plan_new_legs` state fields, `evaluate_exit_rules_leg`, the
-  trailing branch of `guard_blocked_stop`, the old-quote stop-reason set, the mark raise, the due-date recompute,
-  `_past_hard_stop` for the kind, the summary section.
-- `execution/rule_study_promotion.py`: nothing (the exit-kind `control_keys` default already covers it; a test pins
-  it).
+- `execution/rule_studies.py`: the kind, `ExitArmProfile`, `exit_profiles`, `multiple_at_activation`, validation,
+  identity, and `resolve_queued`'s k_act replacement and `activation_controls`;
+- `shared/market_hours.py`: `nyse_session_after`;
+- `execution/paper_entry_rules.py`: `evaluate_trailing_stop`, `time_stop_due` (pure);
+- `data/rule_shadow_store.py`: the columns and methods (2.6);
+- `execution/rule_shadow.py`: the evaluator, mark raise, waits, due-date recompute, old-quote reason set, guard
+  disclosure, `_past_hard_stop`, the summary section.
 
 **Tests:**
 - New `tests/test_rule_shadow_s5_exit_rules.py`:
-  - three legs per entry, mark = entry price, C's due date set; pre and post entries in their own session;
-    `late_open`; before-start; settling; no new legs from the hard-stop instant;
-  - arm A gives the same exits as an S2 arm at 2.5 on the same rows (the replica check);
-  - B: the mark ratchets; a fall of 2.5 ATR from the peak closes `stop_trailing`; a leg that never rose closes
-    `stop_atr` in A's cycle; B never closes later than A (a seeded random-path property test);
-  - the mark ignores a 0.4× and a 2.1× price and bumps the skip count; never falls; is not raised on a missing,
-    unpriced or closing leg;
-  - C: closes at the first cycle on or after the due date with `time_stop`; signal and fixed stop win first;
-    across a weekend, Thanksgiving and its half day, and a post-market entry; calendar unavailable → NULL → later
-    recomputed; an unusable or guard-failing price waits; no ATR still time-stops;
-  - extended sessions at the bid; B's stop closes on the old quote where A's would; C's time stop never does;
-  - the guard disclosure at B's trailing level;
-  - pause on a live multiple != 2.5, and new legs resume when it returns;
-  - a persist block leaves nothing half-written (`last_price` and the mark move together);
-  - re-running a cycle is a no-op;
-  - a mixed S2+S3+S4+S6+S5 cycle, with every other study's legs byte-identical with and without S5.
-- **No-lookahead perturbation tests:**
-  - run cycles 1..T on a price path, snapshot every S5 leg after cycle t, rerun with every price, ATR and
-    `Action Signal` after t changed (spikes, crashes, exit signals): the state through t (mark, `high_water_at`,
-    status, close reason, exit cycle, `net_ret`) is byte-identical;
-  - cycle t's trailing level equals the mark stored before t (raising P_t to a new high never changes t's decision,
-    and `evaluate_exit_rules_leg`'s returned level equals mark_{t−1} − k × ATR);
+  - legs and state at open; pre and post entries in their own session; `late_open`; settling; no legs after the hard
+    stop;
+  - arm A identical to an S2 arm at k_act (the replica check);
+  - B: the mark ratchets; `stop_trailing`; a never-rose leg closes `stop_atr` with A; B never closes later than A
+    (seeded random-path property test);
+  - the mark: ignores 0.4× and 2.1× prices and bumps the skip count; never falls; not raised on a missing, unpriced or
+    closing leg; raised from extended bids;
+  - C: the time stop on the first cycle on or after the due date in any session; signal and fixed stop first; across
+    a weekend, Thanksgiving and its half day, and a post-market entry; calendar unavailable → NULL → recomputed; an
+    unusable or guard-failing price waits and bumps `time_stop_wait_cycles`; no ATR still time-stops;
+  - old quote for B, never for C;
+  - pause when the live multiple is not k_act;
+  - persist block; re-run is a no-op;
+  - a mixed S2+S3+S4+S6+S5 cycle, with the others byte-identical.
+- **Lookahead perturbations:**
+  - change every price, ATR and `Action Signal` after cycle t: every S5 leg's state through t is byte-identical;
+  - cycle t's trailing level equals mark_{t−1} − k × ATR (a new high at t never changes t's decision);
   - the due date is unchanged by any price perturbation.
-- `tests/test_shared_market_hours.py`: the session helper (holidays, half days, n = 0, unknown calendar).
-- Extend `test_rule_shadow_store.py` (migration of an old table, monotone raise, set-only-while-NULL, read-only on an
-  un-migrated table), `test_rule_studies.py` (validation; S2's, S4's and S6's identities unchanged),
-  `test_rule_shadow.py`, `test_rule_shadow_step.py`, `test_rule_shadow_extended_main_quotes.py`,
-  `test_rule_study_isolation_fixes.py`, `test_rule_study_promotion.py` (`control_keys`).
+- `resolve_queued`: k_act = 2.0 resolves all arms to 2.0; an unusable recorded value gives `activation_unreadable`;
+  the identity is unchanged by k_act.
+- `test_shared_market_hours.py`: the session helper.
+- `test_paper_entry_rules.py`: the two pure evaluators.
+- Extend `test_rule_shadow_store.py`, `test_rule_studies.py` (S2, S4 and S6 identities unchanged), `test_rule_shadow.py`,
+  `test_rule_shadow_step.py`, `test_rule_shadow_extended_main_quotes.py`, `test_rule_study_isolation_fixes.py`.
 
-**Docs:** a dated note in `docs/experiments/s5_exit_rules.md` (the section 11 readings, the seed, the operator
-answers; nothing above the notes is edited); `docs/architecture/data-layer.md` (the leg columns),
-`docs/architecture/execution.md` (the kind), `docs/architecture/testing.md`;
-`.claude/study_automation_d2_s5_pr1_walkthrough.md`.
+**Docs:**
+- the 2026-11-29 operator-decision note (k_act, section 3) and the readings note (section 11) in
+  `docs/experiments/s5_exit_rules.md`;
+- `docs/architecture/data-layer.md`, `execution.md`, `testing.md`;
+- `.claude/study_automation_d2_s5_pr1_walkthrough.md`.
 
-**Defaults changed:** none. `rule_shadow_legs` gains four nullable columns through the idempotent migration.
+**Defaults changed:** none. `rule_shadow_legs` gains six nullable columns.
 
-### PR 2: read, report-only adoption, switch-on
+### PR 2: read, card, switch-on
 
-**Code:** `execution/rule_study_read.py`, `scripts/rule_study_report.py` (format branch: arms by rule),
-`execution/rule_study_promotion.py` (`derive_change`), `execution/rule_study_queue.py` (`control_differs`),
-`pilots/rule_studies.py`, `pilots/rule_study_lab.py`, `webapp/` (types, mock, screen, test),
-`execution/rule_studies.py` (`SUPPORTED_KINDS`, `STUDY_QUEUE[2].definition`).
+**Code:**
+- `execution/rule_study_read.py`, `scripts/rule_study_report.py`;
+- `execution/rule_study_promotion.py`: the temporary `manual_adoption_only`;
+- `execution/rule_study_queue.py`: `control_unavailable`;
+- `pilots/rule_studies.py`, `pilots/rule_study_lab.py` (after the wt-23 fix);
+- `webapp/`;
+- `execution/rule_studies.py`: `SUPPORTED_KINDS` and the definition.
 
-**Tests:** new `tests/test_rule_study_read_s5.py` (progress allowlist; read point; hard-stop cut and
-`post_stop_entries_excluded`; UNDERPOWERED freezing with agreement unavailable; SHADOW_INVALID; ADOPT and KEEP;
-two ADOPTs → the higher bound; `row_lost` warning; marks at `last_price`; alpha 0.025 and the seed; stale identity on
-a changed profile; a pending read hides results; appending legs after the freeze changes nothing); updates to
-`test_rule_study_promotion.py` (`S_MANUAL`, nothing written), `test_rule_study_queue.py` (waits for S2 in each
-settled state, `control_differs`, activation → one shadow cycle opens three legs), `test_rule_study_report.py`,
-`test_pilots_rule_studies.py`, `test_pilots_rule_study_lab.py`, `test_pilots_experiments.py`, `RuleTests.test.tsx`.
-Each new read test is run once against origin/main's read code to show it fails there.
+**Tests:**
+- New `tests/test_rule_study_read_s5.py`:
+  - the progress allowlist and the read point;
+  - no early read with a closed cohort short of 25 divergent;
+  - the hard-stop cut and `post_stop_entries_excluded` (#1553's helpers);
+  - UNDERPOWERED freezing with agreement unavailable, SHADOW_INVALID, ADOPT and KEEP, two ADOPTs;
+  - the `row_lost` warning, marks at `last_price`, alpha and seed;
+  - a stale identity on a changed profile or k_act;
+  - a pending read hides results;
+  - appending legs after the freeze changes nothing;
+  - each new test run once against origin/main's read code to show it fails there.
+- Updates to `test_rule_study_queue.py` (S5 waits for S2 in each settled state; activation at 2.0 opens legs at 2.0;
+  `control_unavailable`), `test_rule_study_promotion.py`, `test_rule_study_report.py`, `test_pilots_rule_studies.py`,
+  `test_pilots_rule_study_lab.py`, `test_pilots_experiments.py`, `RuleTests.test.tsx`.
 
-**Docs:** an S5 dated note (collection built, activatable, report-only); the README index row;
-RUNBOOK §3.30 (S5's read; what to do on `control_differs`; that an S5 ADOPT is manual); `execution.md`, `testing.md`;
-`.claude/study_automation_d2_s5_pr2_walkthrough.md`. CLAUDE.md / AGENTS.md: no change (no rule or key count moves;
-only with 5.2).
+**Docs:**
+- the S5 dated note (collection built, activatable);
+- the README index row;
+- RUNBOOK §3.30 (S5's read, `control_unavailable`, k_act);
+- `execution.md`, `testing.md`;
+- the PR 2 walkthrough.
 
-**Defaults changed:** none, no new setting. Behaviour that changes on `git pull`: S5 becomes activatable behind S6.
+**Defaults changed:** none. S5 becomes activatable behind S6.
+
+### PR 3: adoption keys and the live paper exit code
+
+**Code:**
+- `settings.py`, `shared/env_io.py`, `settings_keysets.py`;
+- `execution/rule_study_promotion.py`: keys, `derive_change`, `_exit_rules_baseline_reason`, `control_keys` for every
+  kind, docstring seven → nine;
+- `execution/rule_studies.py`: the `exit_rule_key_on` pause, and S4/S6 if N1 is yes;
+- `data/paper_account_store.py`: `paper_position_exit_state` and its methods;
+- `execution/trade_context.py`: the context builders and close reasons;
+- `main_orchestrator.py`: 5.3;
+- `webapp/src/api/mock.ts`: flags and dangerous keys.
+
+**Tests:**
+- Orchestrator tests:
+  - keys off: orders byte-identical;
+  - trailing on: ratchet, stop, extended LIMIT and old quote;
+  - time on: first cycle on the due date, guard wait, no old quote;
+  - positions held before the flip;
+  - unreadable state: no new stops, other exits intact;
+  - synthetic and abandoned cycles write nothing;
+  - the Robinhood queue and advisory untouched (AST).
+- Store tests.
+- Promotion: allowlist nine, B and C changes, rollback, `baseline_changed` on k_act or the other key, deferral while
+  S4 or S6 is unsettled, `live_changed`.
+- The S5 pause.
+- The settings census, `env_io`, feature-flags parity, dangerous-key confirmation tests.
+- `tests/test_agent_docs_sync.py`.
+
+**Docs:**
+- CLAUDE.md and AGENTS.md ("seven paper-only keys" → "nine", mirrored);
+- RUNBOOK §3.30: the two keys, `--rollback`, the first-cycle effect;
+- the S5 dated note (the adoption keys);
+- `execution.md`, `data-layer.md`, `testing.md`;
+- the PR 3 walkthrough.
+
+**Defaults changed:** two new settings, `PAPER_PIPELINE_TRAILING_STOP_ENABLED=False` and
+`PAPER_PIPELINE_TIME_STOP_SESSIONS=0`. Paper behaviour is unchanged until an ADOPT writes one of them.
 
 ## 9. Risks and cost per cycle
 
 **Risks.**
-- **C is likely UNDERPOWERED by its own numbers.** The registration assumes C diverges on about 15% of entries
-  (line 113); 15% of 120 is 18, below the 25-divergent floor. C needs at least 21% to reach it. Reported, not
-  changed (the registration calls this an honest answer, line 183).
-- **Few week clusters.** The registration's pace is 4.4 entries a week (line 119). The S4 plan measured about 9 a
-  session after the no-caps re-base (2026-11-25 to 11-27). At that pace 120 entries fill in about 3 weeks, so the
-  bootstrap has 3–4 ISO-week clusters and the 97.5% bound is very coarse: an ADOPT would need a very large effect.
-  The design is not changed here (operator question 7).
-- **High-water write coupling:** the mark raise shares `mark_seen`'s transaction; a bug there would touch every
-  study's `last_price`. Guarded by the mixed-cycle byte-identity test.
-- **Unmodelled closures:** `holidays.NYSE` may miss an unscheduled closure, which would count as a session and
-  bring a time stop one session early. Disclosed in the dated note.
-- **Old-quote asymmetry, `Price_Stop_Check`, shadow vs real fills, re-entry, universe retention:** S2's disclosures,
-  unchanged (line 180).
-- **Pending study-detail fix:** merge order with `study-detail-queued-studies` (section 7).
+- **C is likely UNDERPOWERED by its own numbers.**
+  - The registration assumes C diverges on about 15% of entries (line 113). 15% × 120 ≈ 18 divergent pairs, below the
+    floor of 25; C needs at least 21%.
+  - With no early read (answer 5), B's verdict then waits for the 30-week hard stop even once the cohort has closed.
+    This is disclosed, and the design is not changed (line 183 calls it an honest answer).
+- **Few week clusters.**
+  - The registration assumes 4.4 entries a week (line 119). The S4 plan measured about 9 a session after the no-caps
+    re-base.
+  - At that pace 120 entries fill in about 3 weeks: 3–4 ISO-week clusters, so a very coarse bound.
+  - Built as registered (answer 7); any amendment is decided before activation.
+- **k_act:** S5 may run at a multiple other than 2.5. The question is unchanged, but the registration's MDE and
+  divergence-rate assumptions were made at 2.5.
+- **Live exit code (PR 3) when an ADOPT is applied:**
+  - It changes real paper closes, the freeze count and Kelly; the time stop can close every position past its due
+    date in one cycle (question N2).
+  - Mitigations: keys default off, typed confirmation, the full `--profile pr` gate, `--rollback`.
+- **The mark raise shares `mark_seen`'s transaction.** A mixed-cycle byte-identity test guards it.
+- **Unmodelled closures:** `holidays.NYSE` may miss an unscheduled closure, which brings a time stop one session early.
+  Disclosed.
+- **Unchanged from S2 (line 180):** the old-quote asymmetry, `Price_Stop_Check`, shadow vs real fills, re-entry,
+  universe retention.
+- **Merge order with the wt-23 fix** (section 7).
 
-**Cost per cycle.** Phase 1 gains three legs per open main_pipeline position while S5 collects (S2's settling legs
-drain at the same time). Each evaluation is O(1) pure Python. The mark raise adds one UPDATE per priced symbol,
-inside the existing `mark_seen` transaction. The due date is computed once per C leg (a loop over about 30 days,
-cached calendar). No new query, no network, no bars. Everything stays inside `RuleShadowStep`'s `asyncio.to_thread`
-and its `PIPELINE_STEP_TIMEOUT_SECONDS` bound. The read costs what S2's costs (no stored closes).
+**Cost per cycle.**
+- **Shadow:** three legs per open main_pipeline position while S5 collects, each evaluated in O(1). One extra UPDATE
+  per priced symbol, inside `mark_seen`'s transaction. One due-date calculation per C leg. No new query, network call
+  or bar read, all inside `RuleShadowStep`'s `asyncio.to_thread` and its timeout.
+- **Live, with a key on:** one indexed read and one batched write per cycle, off the event loop. Keys off: nothing.
+- **Read:** the same cost as S2's.
 
 ## 10. Verification gate per PR (recorded in the PR)
 
-- **PR 1:** the targeted files above, plus the hook-mapped tests, zero failures; then
-  `make local-ci ARGS="--profile quick"` (runtime code). No `DANGEROUS_KEYS`, `conftest.py` or dependency change,
-  so the full `--profile pr` run is not required.
-- **PR 2 (report-only):** the targeted files, `--profile quick`, `npm run --prefix webapp typecheck`, vitest, and a
-  mock-mode `npm run dev` browser check of the S5 card and queue row (0 console errors).
-  `scripts/rule_study_queue.py --status` shows S5's honest reason.
-- **PR 2 with 5.2:** additionally the full `make local-ci` (`--profile pr`), because `DANGEROUS_KEYS` and live
-  paper exits change; `tests/test_agent_docs_sync.py` for the CLAUDE.md edit; the default-off orders pinned
-  byte-identical against origin/main's orchestrator.
+- **PR 1:**
+  - the targeted files plus the hook-mapped tests, zero failures;
+  - `make local-ci ARGS="--profile quick"`.
+- **PR 2:**
+  - the targeted files and `--profile quick`;
+  - `npm run --prefix webapp typecheck`, vitest, and a mock-mode `npm run dev` browser check of the S5 card and queue
+    row (0 console errors);
+  - `scripts/rule_study_queue.py --status`.
+- **PR 3:**
+  - the targeted files;
+  - the full `make local-ci` (`local_ci.py --profile pr`), because `DANGEROUS_KEYS` and live paper exit behaviour
+    change;
+  - typecheck and vitest (mock flags);
+  - `tests/test_agent_docs_sync.py`;
+  - keys-off orders pinned byte-identical against origin/main's orchestrator.
 
-## 11. Readings of the registration (one dated note before activation)
+## 11. Readings of the registration (approved, answer 8; one dated 2026-11-29 note before activation)
 
 1. The kind is a new `exit_rules`, built on S2's machinery (2.1).
-2. B's mark rises on the price the leg was evaluated at each cycle: the dashboard `Price` in the regular session,
-   the exit bid in pre/post (question 2).
-3. B checks the fixed level first, so it shares A's close reason when both fire in one cycle; `stop_trailing` only
-   when the trailing level alone is crossed.
-4. B uses A's ATR choice (entry-snapshot ATR, else the current row ATR). The registration says "entry ATR"; a leg
-   without one would otherwise have no trailing stop while A still has a stop, a second difference.
-5. C's due date is the 20th NYSE trading day after the entry's ET date; half days count; unknown calendar = no time
-   stop yet, never weekdays. It fires in the first paper-session cycle on or after that date (question 3), at a
-   usable, guard-passing price (question 4).
-6. Divergence is S2's (`_same_exit`). An optional early read once every cohort leg is closed is question 5.
-7. The hard stop counts 30 weeks from `start_date` (the ET day after activation), as S4 and S6; the cohort and
-   collection are cut at that instant.
-8. UNDERPOWERED freezes even when the agreement is unavailable (the S4/S6 answer 3).
-9. The bootstrap seed is 20261127 (S5's registration date; the S4/S6 precedent). The registration names none.
-10. A pending read hides its results until frozen.
-11. Open S5 legs keep their stored multiple through a pause, as S2's do.
+2. B's mark rises on every evaluated price, the exit bid included in pre/post, behind the guard (answer 2).
+3. B checks the fixed level first, so it shares A's close reason when both fire in one cycle.
+4. B uses A's ATR choice (the entry-snapshot ATR, else the current row ATR).
+5. C's due date is the 20th NYSE trading day after the entry's ET date. Half days count. An unknown calendar means no
+   time stop yet, never a weekday count. It fires on the first cycle in any session on or after that date (answer 3),
+   at a usable, guard-passing price, with waits counted on the leg (answer 4).
+6. Divergence is S2's (`_same_exit`). There is no early read (answer 5).
+7. The hard stop counts 30 weeks from `start_date`. The cohort is cut at that instant with #1553's helpers, and
+   collection stops there.
+8. UNDERPOWERED freezes even when agreement is unavailable.
+9. The bootstrap seed is 20261127.
+10. A pending read hides its results.
+11. Open S5 legs keep their stored k_act through a pause.
+12. The live trailing stop (PR 3) raises its mark only from the fill-usable price, as the shadow does.
 
 ## 12. Where the registration and the code conflict
 
-1. **Lines 70–73 vs the auto-queue.** The registration expects a human dated note before any data if S2 adopts;
-   the queue would activate S5 as soon as S2 settles. Section 3 closes this with `control_differs` (question 1).
-2. **Lines 117 and 113 vs each other:** C's assumed 15% divergence gives about 18 divergent pairs in 120 entries,
-   under the registered 25. Not a code conflict; disclosed (section 9).
-3. **Line 119's pace vs the measured pace:** clusters (section 9, question 7).
-4. **Line 41 "entry ATR" vs the live stop's ATR fallback** (reading 4).
-5. **Line 44's guard vs the trailing stop above 2× entry:** the live guard's upper band means no stop fires above
-   2.0× entry, so B has no trailing stop there either (as A has no stop there). Disclosed, matching live.
-6. **Lines 150 and 159 (six vs seven keys):** already corrected by the 2026-11-29 note; nothing to do.
-7. **Line 3 "Queued 3rd behind S2 and S3"** vs the queue order S4 → S6 → S5 (line 4): the line names the active
-   studies; no conflict in code.
+1. **Lines 70–73 vs answer 1.** The registration pins 2.5 and asks for a dated note before any data. The operator
+   chose to take the live multiple at activation (section 3), recorded as a dated operator-decision note.
+2. **Lines 113 vs 117:** C's assumed divergence gives about 18 pairs, under 25. Disclosed.
+3. **Line 119's pace vs the measured pace:** few clusters (answer 7).
+4. **Line 41's "entry ATR" vs the live ATR fallback** (reading 4).
+5. **The guard's upper band:** no stop of any kind fires above 2× entry, live or shadow.
+6. **Line 156, "re-prices every open position at once":** with the keys, an adoption trails positions already open
+   from their first post-flip price and can time-stop everything past its due date in one cycle (question N2).
+7. **Lines 150 and 159:** the key counts. Seven today; PR 3 makes it nine, so another dated note is needed.
 
-## 13. Operator questions, with recommended answers
+## 13. Operator answers (2026-11-29)
 
-1. **If S2 adopts a different multiple, how does S5 take it?**
-   - (a) The queue holds S5 (`control_differs`) until a dated note and a one-line definition PR set all three arms
-     to the new value.
-   - (b) S5 takes the multiple in force at activation automatically, recorded in `controls_in_force`, with the
-     activation draft note as the dated note.
-   **Recommended: (a).** It is what lines 70–73 say, keeps the definition identity honest (the arms are the values
-   run), and costs one small PR at most.
-2. **The high-water mark in pre/post: the exit bid (what the leg is evaluated and marked at), or the regular-session
-   dashboard `Price` only?** **Recommended: the bid**, the price the leg is evaluated on, as `last_price` already
-   is. It is the price a live trailing stop would see, and it is never above a real tradeable price.
-3. **When does the time stop fire on the due date: the first cycle in any paper session (usually pre-market, at the
-   bid), or the first regular-session cycle?** **Recommended: the first cycle in any session**, as the registration
-   says ("the first cycle on or after") and as S2's legs exit in extended sessions. The read splits closes by
-   session. Choose regular-only if pre-market spreads should not be charged to C.
-4. **Should the time stop skip a price that fails the bad-price guard (hold and retry next cycle)?**
-   **Recommended: yes.** It is the live stop's protection against an unadjusted split or a bad print; a time stop
-   at such a price would book a fake loss.
-5. **Freeze early once every cohort leg in every arm is closed or lost?** Nothing can change after that, so waiting
-   for the hard stop only delays B's verdict while C stays short of 25. **Recommended: yes**, as S6's answer 3, with
-   the short arm UNDERPOWERED. Decided from leg status only, never from returns. If no, the read waits for the
-   hard stop as written.
-6. **Adoption: report-only (5.1), or build the two paper-only keys and the live exit code now (5.2)?**
-   **Recommended: report-only.** The registration allows it, the read is about a year and a half away, and a live
-   trailing stop needs new per-position state. A key PR can follow an ADOPT.
-7. **Pace and clusters.** At the measured pace the cohort spans 3–4 ISO weeks and the bound is very coarse. Do you
-   want to consider a signed amendment before activation (for example a cohort spread over a minimum number of
-   weeks)? **Recommended: build as registered now.** Decide on an amendment from the first sample-size table after
-   S4 or S6 activates, before S5 activates and before any S5 data, as was done for S4.
-8. **The readings in section 11:** approve them, recorded as one dated note, with the design unchanged.
-   **Recommended: yes.**
+1. **If S2 adopts a new multiple:** take the live multiple at activation automatically, recorded in
+   `activation_controls`; pause against that value; no `control_differs` condition. This departs from lines 70–73,
+   and an operator-decision note records it.
+2. **High-water mark:** raised by every evaluated price, including extended-hours bids, behind the guard.
+3. **Time stop:** the first cycle in any session on or after the due date.
+4. **Time stop at a price failing the guard:** skip and retry, with the delay counted on the leg.
+5. **Early freeze:** no. Wait for 120 entries and 25 divergent pairs per arm, or the 30-week hard stop.
+6. **Adoption:** build the two paper-only keys and the live exit code (PR 3), classified in `DANGEROUS_KEYS`, with
+   the full gate.
+7. **Pace and clusters:** build as registered; decide any signed amendment before activation from S4's or S6's first
+   sample-size table.
+8. **Section 11 readings:** approved, as one dated 2026-11-29 note, design unchanged.
+
+## 14. New questions raised by the answers (each with a recommended answer)
+
+- **N1. Pause S4 and S6 too while either new key is on?**
+  - Their arm-A legs replicate only the signal exit and the fixed stop. A live trailing or time stop would lower their
+    shadow agreement toward SHADOW_INVALID.
+  - `control_keys` already defers an S5 adoption while they are unsettled. This would cover a hand-set key.
+  - **Recommended: yes, in PR 3.** It is a one-line check per kind, the #1552 pattern.
+- **N2. At adoption, what about open positions?**
+  - Trailing: open positions start from their entry price and their first post-flip price.
+  - Time stop: positions already past their due date close on the first cycle.
+  - **Recommended: apply the rule as measured to every open position, and list in the ADOPT alert the positions the
+    first cycle would close.** The alternative is to apply it only to positions entered after the flip, which is not
+    what C measured.
+- **N3. Does the stop re-entry cooldown (`PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS`, keyed on `stop_atr` closes)
+  also cover `stop_trailing` and `time_stop`?**
+  - **Recommended: `stop_trailing` yes (it is a stop on a falling price), `time_stop` no.**
+  - The shadow models no re-entry either way (S2 disclosure). The read can't measure this choice, so it is the
+    operator's.
+- **N4. The queue's `control_unavailable` hold** while the live multiple is unusable: S5 is never activated with
+  nothing to take.
+  - **Recommended: keep it.** It is not the dropped `control_differs` condition: any usable value is taken.

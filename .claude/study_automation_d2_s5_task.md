@@ -1,88 +1,109 @@
-# D2 / S5 task tracker: trailing stop and time stop (collection, read, switch-on)
+# D2 / S5 task tracker: trailing stop and time stop (collection, read, switch-on, adoption keys)
 
 Plan: `.claude/study_automation_d2_s5_implementation_plan.md`. Registration: `docs/experiments/s5_exit_rules.md`.
 Status legend: `[ ]` not started, `[~]` in progress, `[x]` done, `[-]` dropped (with why).
 
 ## 0. Plan
 - [x] Draft the plan (2026-11-29; no code).
-- [ ] Operator review: answers to section 13's questions 1–8 recorded in the plan.
+- [x] Operator answers 1–8 recorded (2026-11-29): take the live multiple at activation; no early read; build the
+      keys and live exit code (PR 3).
+- [x] Plan revised to the answers; PR split re-done (1 → 2 → 3).
+- [ ] Operator answers to the new questions N1–N4 (plan section 14).
 - [ ] Plan marked APPROVED.
-- [ ] Check whether `study-detail-queued-studies` (worktree `/home/user/wt-23`) has merged; note the merge order.
+- [ ] Track `study-detail-queued-studies` (worktree `/home/user/wt-23`); PR 2 rebases onto it once it merges.
 
 ## 1. PR 1: collection (S5 stays `collection_not_built`)
-Branch: `s5-exit-rules-collection` (off origin/main).
+Branch: `s5-exit-rules-collection` (off origin/main, which includes #1553).
 
 Code
-- [ ] `execution/rule_studies.py`: `KIND_EXIT_RULES`, `ExitArmProfile`, `RuleStudy.exit_profiles`,
-      `EXIT_RULES_ONLY_FIELDS`, `_validate_exit_rules_study`, identity keys for the kind only.
-- [ ] `shared/market_hours.py`: `nyse_session_after(d, n)` (half days count, None on unknown calendar).
-- [ ] `data/rule_shadow_store.py`: columns `high_water_price`, `high_water_at`, `high_water_guard_skips`,
-      `time_stop_due_date` in `_ADDED_COLUMNS` / `FRAME_COLUMNS` / `_TS_COLUMNS`; `_leg_values`;
-      `mark_seen(high_water_ids=)`; `bump_high_water_guard_skips`; `set_time_stop_due`.
-- [ ] `execution/rule_shadow.py`: `_is_exit_rules_study`; open-time state in `plan_new_legs`;
-      `evaluate_exit_rules_leg`; trailing level in `guard_blocked_stop`; old-quote stop reasons
-      `{stop_atr, stop_trailing}`; the mark raise for `seen` legs; due-date recompute; `_past_hard_stop` for the
-      kind; the `"exit_rules"` summary section.
+- [ ] `execution/rule_studies.py`: `KIND_EXIT_RULES`, `ExitArmProfile`, `exit_profiles`, `multiple_at_activation`,
+      `EXIT_RULES_ONLY_FIELDS`, `_validate_exit_rules_study`, identity keys for the kind only; `resolve_queued` fills
+      `activation_controls` and replaces the arms with k_act (unusable → `activation_unreadable`).
+- [ ] `shared/market_hours.py`: `nyse_session_after(d, n)`.
+- [ ] `execution/paper_entry_rules.py`: pure `evaluate_trailing_stop`, `time_stop_due` (shared with PR 3).
+- [ ] `data/rule_shadow_store.py`: six nullable leg columns; `mark_seen(high_water_ids=)`;
+      `bump_high_water_guard_skips`; `set_time_stop_due`; `bump_time_stop_wait`; `close_leg(exit_session=)`.
+- [ ] `execution/rule_shadow.py`: `evaluate_exit_rules_leg`; the mark raise; time-stop waits; due-date recompute;
+      old-quote stop reasons `{stop_atr, stop_trailing}`; trailing guard disclosure; `_past_hard_stop` for the kind;
+      the `"exit_rules"` summary section.
 
 Tests
-- [ ] New `tests/test_rule_shadow_s5_exit_rules.py` (every case in plan section 8, PR 1).
-- [ ] No-lookahead perturbation tests (future prices / ATR / signals; same-cycle level; due date).
-- [ ] B-never-later-than-A seeded property test.
-- [ ] Mixed S2+S3+S4+S6+S5 byte-identity test.
-- [ ] `tests/test_shared_market_hours.py`: the session helper.
-- [ ] Extend `test_rule_shadow_store.py`, `test_rule_studies.py`, `test_rule_shadow.py`, `test_rule_shadow_step.py`,
-      `test_rule_shadow_extended_main_quotes.py`, `test_rule_study_isolation_fixes.py`, `test_rule_study_promotion.py`.
+- [ ] New `tests/test_rule_shadow_s5_exit_rules.py` (plan section 8, PR 1).
+- [ ] Lookahead perturbation tests (future prices / ATR / signals; same-cycle level; due date).
+- [ ] B-never-later-than-A seeded property test; mixed five-study byte-identity test.
+- [ ] `resolve_queued` k_act tests (2.0 → arms 2.0; unusable → `activation_unreadable`; identity unchanged).
+- [ ] `test_shared_market_hours.py`, `test_paper_entry_rules.py`; extend the store, studies, shadow, step,
+      extended-quotes and isolation tests.
 
 Docs
-- [ ] Dated note in `docs/experiments/s5_exit_rules.md` (readings, seed, operator answers).
+- [ ] `docs/experiments/s5_exit_rules.md`: the 2026-11-29 operator-decision note (multiple at activation, departing
+      from lines 70–73) and the 2026-11-29 readings note (section 11).
 - [ ] `docs/architecture/data-layer.md`, `execution.md`, `testing.md`.
 - [ ] `.claude/study_automation_d2_s5_pr1_walkthrough.md`.
 
-Verification (paste results in the PR)
+Verification
 - [ ] Targeted tests: zero failures.
 - [ ] `make local-ci ARGS="--profile quick"`: green.
-- [ ] Self-review of the full diff; "Defaults changed: none" in the PR.
-- [ ] PR opened, merged, local main synced.
+- [ ] Self-review; "Defaults changed: none" in the PR; merged; local main synced.
 
-## 2. PR 2: read, report-only adoption, switch-on
-Branch: `s5-exit-rules-read` (off origin/main after PR 1).
+## 2. PR 2: read, card, switch-on
+Branch: `s5-exit-rules-read` (after PR 1; rebased onto the wt-23 fix once merged).
 
 Code
-- [ ] `execution/rule_study_read.py`: `_build_exit_rules_report` (hard-stop cut, verdict order, exploratory),
-      `EXIT_RULES_IDENTITY_KEYS`, pending branch, hide pending results.
-- [ ] `scripts/rule_study_report.py`: dispatch and format (arms by rule).
-- [ ] `execution/rule_study_promotion.py`: `derive_change` → `manual_adoption_only` for the kind.
-- [ ] `execution/rule_study_queue.py`: `control_differs` for the kind.
-- [ ] `pilots/rule_studies.py`: card branch, preregistered `exit_profiles`, frozen identity check.
-- [ ] `pilots/rule_study_lab.py`: S5 arm rows (with or after the study-detail fix).
-- [ ] `webapp/`: `types.ts`, `mock.ts` (`s5Study`, queue rows), `RuleTests.tsx`, `RuleTests.test.tsx`.
+- [ ] `execution/rule_study_read.py`: `_build_exit_rules_report` with #1553's `_cut_at_hard_stop` /
+      `_hard_stop_disclosure`; verdict order; exploratory fields; `EXIT_RULES_IDENTITY_KEYS`; pending branch.
+- [ ] `scripts/rule_study_report.py`: dispatch, format (arms by rule, k_act), hard-stop line.
+- [ ] `execution/rule_study_promotion.py`: `derive_change` → `manual_adoption_only` until PR 3.
+- [ ] `execution/rule_study_queue.py`: `control_unavailable` for the kind (no `control_differs`).
+- [ ] `pilots/rule_studies.py`, `pilots/rule_study_lab.py`.
+- [ ] `webapp/`: `types.ts`, `mock.ts`, `RuleTests.tsx`, `RuleTests.test.tsx` (no fixed 2.5 in any label).
 - [ ] `execution/rule_studies.py`: `SUPPORTED_KINDS` += kind; `STUDY_QUEUE[2].definition`.
-- [ ] Only if question 6 = keys: plan section 5.2 (settings, allowlists, `DANGEROUS_KEYS`, live paper exit code,
-      new pause reason, CLAUDE.md / AGENTS.md seven → nine).
 
 Tests
-- [ ] New `tests/test_rule_study_read_s5.py`; each new test shown failing against origin/main's read code.
-- [ ] Update `test_rule_study_promotion.py`, `test_rule_study_queue.py`, `test_rule_study_report.py`,
-      `test_pilots_rule_studies.py`, `test_pilots_rule_study_lab.py`, `test_pilots_experiments.py`,
-      `RuleTests.test.tsx`.
+- [ ] New `tests/test_rule_study_read_s5.py` (incl. no early read; hard-stop cut); shown failing on origin/main.
+- [ ] Update queue (activation at 2.0 → legs at 2.0), promotion, report, pilots, lab, experiments, webapp tests.
 
 Docs
-- [ ] S5 dated note (collection built, activatable, report-only); README index row.
-- [ ] RUNBOOK §3.30 (the read, `control_differs`, manual adoption).
-- [ ] `docs/architecture/execution.md`, `testing.md`.
-- [ ] `.claude/study_automation_d2_s5_pr2_walkthrough.md`.
+- [ ] S5 dated note (collection built, activatable); README index row; RUNBOOK §3.30.
+- [ ] `docs/architecture/execution.md`, `testing.md`; `.claude/study_automation_d2_s5_pr2_walkthrough.md`.
 
-Verification (paste results in the PR)
-- [ ] Targeted tests: zero failures.
-- [ ] `make local-ci ARGS="--profile quick"`: green.
-- [ ] `npm run --prefix webapp typecheck` clean; vitest green; mock-mode `npm run dev` browser check of the S5 card
-      and queue row, 0 console errors.
-- [ ] `scripts/rule_study_queue.py --status` shows S5's honest reason.
-- [ ] Only with 5.2: full `make local-ci` (`--profile pr`) and `tests/test_agent_docs_sync.py`.
-- [ ] PR opened, merged, local main synced.
+Verification
+- [ ] Targeted tests; `--profile quick`; typecheck; vitest; mock-mode browser check (0 console errors);
+      `scripts/rule_study_queue.py --status`. Merged; local main synced.
 
-## 3. Around activation (no code)
-- [ ] Before S5 activates: entries per week and ISO-week clusters from the first sample-size table after S4 or S6
-      activates, for the operator's amendment decision (plan question 7).
-- [ ] If S2 adopted a multiple other than 2.5: the dated note and the one-line definition PR (plan section 3).
-- [ ] After activation: activation record and draft note reviewed; dated "activated" note added to the study file.
+## 3. PR 3: adoption keys and the live paper exit code
+Branch: `s5-exit-rules-adoption-keys` (after PR 1; independent of PR 2's read).
+
+Code
+- [ ] `settings.py`: `PAPER_PIPELINE_TRAILING_STOP_ENABLED: bool = False`,
+      `PAPER_PIPELINE_TIME_STOP_SESSIONS: int = 0` (>= 0).
+- [ ] `shared/env_io.ALLOWED_KEYS`; `settings_keysets.SAFETY_CRITICAL_KEY_REASONS` (→ `DANGEROUS_KEYS`).
+- [ ] `execution/rule_study_promotion.py`: `ALLOWED_KEYS` 7 → 9, `_BOOL_KEYS`, `_INT_CAP_KEYS`, `derive_change`
+      (B, C), `_exit_rules_baseline_reason`, `control_keys` for every kind; docstring.
+- [ ] `execution/rule_studies.py`: S5 `exit_rule_key_on` pause (and S4/S6 if N1 = yes).
+- [ ] `data/paper_account_store.py`: `paper_position_exit_state` + methods.
+- [ ] `execution/trade_context.py`: `stop_trailing` / `time_stop` context builders.
+- [ ] `main_orchestrator.py`: trailing and time-stop branches next to the ATR stop, paper path only, writes via
+      `asyncio.to_thread` behind `may_persist()`.
+- [ ] `webapp/src/api/mock.ts`: Feature Flags fixture and `MOCK_DANGEROUS_KEYS`.
+
+Tests
+- [ ] Orchestrator: keys off byte-identical; trailing; time stop; pre-flip positions; unreadable state; synthetic
+      cycle; Robinhood / advisory untouched (AST).
+- [ ] Store; promotion (allowlist, changes, rollback, baseline, deferral); pause; census / env_io / flags parity /
+      dangerous-key tests; `tests/test_agent_docs_sync.py`.
+
+Docs
+- [ ] CLAUDE.md + AGENTS.md "seven" → "nine"; RUNBOOK §3.30 (keys, `--rollback`, first-cycle effect); S5 dated
+      note; `execution.md`, `data-layer.md`, `testing.md`; `.claude/study_automation_d2_s5_pr3_walkthrough.md`.
+
+Verification
+- [ ] Full `make local-ci` (`local_ci.py --profile pr`): green.
+- [ ] Typecheck + vitest; keys-off orders pinned against origin/main. "Defaults changed: two new keys, both off"
+      in the PR. Merged; local main synced.
+
+## 4. Around activation (no code)
+- [ ] Before S5 activates: entries per week and ISO-week clusters from S4's or S6's first sample-size table, for the
+      operator's amendment decision (answer 7).
+- [ ] At activation: check the record's `controls_in_force` multiple (k_act) and the draft note; add the dated
+      "activated" note to the study file.
