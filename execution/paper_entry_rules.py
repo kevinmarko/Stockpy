@@ -524,3 +524,103 @@ def evaluate_atr_stops(
         else:
             skipped[symbol] = reason
     return triggered, skipped
+
+
+# ---------------------------------------------------------------------------
+# Trailing stop and time stop (rule study S5; shared with the live paper exit
+# code of its adoption keys, D2 S5 plan sections 2.4-2.5 and 5.3)
+# ---------------------------------------------------------------------------
+
+STOP_SKIP_HIGH_WATER_UNAVAILABLE = "high_water_unavailable"
+
+
+@dataclass(frozen=True)
+class TrailingStopDecision:
+    """A triggered trailing stop: everything the exit context records."""
+
+    symbol: str
+    entry_price: float
+    high_water: float
+    atr: float
+    atr_source: str
+    multiple: float
+    stop_level: float
+    price_at_decision: float
+
+
+def evaluate_trailing_stop(
+    *,
+    symbol: str = "",
+    entry_price: Any,
+    high_water: Any,
+    price: Any,
+    entry_atr: Any,
+    current_atr: Any,
+    multiple: Any,
+) -> Tuple[Optional[TrailingStopDecision], str]:
+    """``(decision, reason)``. ``decision`` is set only when the trailing stop
+    triggers: ``price <= mark - multiple * atr``, with the mark the highest
+    evaluated price since entry (it starts at ``entry_price`` and only rises,
+    so the level is never below :func:`evaluate_atr_stop`'s).
+
+    The same guard and ATR choice as :func:`evaluate_atr_stop`: a price whose
+    ratio to ``entry_price`` is outside [``STOP_MIN_PRICE_RATIO``,
+    ``STOP_MAX_PRICE_RATIO``] never triggers it; the entry-time ATR is
+    preferred, the current ATR is the fallback. A missing price, entry price,
+    ATR, multiple or high-water mark -> no stop (``reason`` says which),
+    never a guessed level. A recorded mark below the entry price is read as
+    the entry price (the mark's starting value by definition)."""
+    entry = _positive_finite(entry_price)
+    if entry is None:
+        return None, STOP_SKIP_ENTRY_PRICE_UNAVAILABLE
+    px = _positive_finite(price)
+    if px is None:
+        return None, STOP_SKIP_PRICE_UNAVAILABLE
+    ratio = px / entry
+    if ratio < STOP_MIN_PRICE_RATIO or ratio > STOP_MAX_PRICE_RATIO:
+        return None, STOP_SKIP_IMPLAUSIBLE_PRICE_RATIO
+    atr = _positive_finite(entry_atr)
+    source = ATR_SOURCE_ENTRY
+    if atr is None:
+        atr = _positive_finite(current_atr)
+        source = ATR_SOURCE_DASHBOARD
+    if atr is None:
+        return None, STOP_SKIP_ATR_UNAVAILABLE
+    mult = _positive_finite(multiple)
+    if mult is None:
+        return None, STOP_SKIP_ATR_UNAVAILABLE
+    mark = _positive_finite(high_water)
+    if mark is None:
+        return None, STOP_SKIP_HIGH_WATER_UNAVAILABLE
+    mark = max(mark, entry)
+    stop_level = mark - mult * atr
+    if px <= stop_level:
+        return TrailingStopDecision(
+            symbol=symbol, entry_price=entry, high_water=mark, atr=atr, atr_source=source,
+            multiple=mult, stop_level=stop_level, price_at_decision=px,
+        ), "triggered"
+    return None, STOP_SKIP_NOT_TRIGGERED
+
+
+def time_stop_due(entry_ts: Any, sessions: Any) -> Optional[date]:
+    """The ET date from which a time stop of ``sessions`` NYSE sessions
+    fires: ``shared.market_hours.nyse_session_after(et_session_date(entry_ts),
+    sessions)`` (the entry's own ET session is session 0, a half day counts as
+    one). Depends only on the entry time and the published calendar, so it is
+    lookahead-free. None when ``entry_ts`` is unusable (naive = UTC),
+    ``sessions`` is not an int > 0, or the calendar is unknown (never a
+    weekday count)."""
+    if isinstance(sessions, bool) or not isinstance(sessions, int) or sessions <= 0:
+        return None
+    if isinstance(entry_ts, datetime):
+        ts = entry_ts.replace(tzinfo=timezone.utc) if entry_ts.tzinfo is None else entry_ts.astimezone(timezone.utc)
+    else:
+        ts = _parse_utc(entry_ts)
+    if ts is None:
+        return None
+    from shared.market_hours import et_session_date, nyse_session_after
+
+    try:
+        return nyse_session_after(et_session_date(ts), sessions)
+    except Exception:  # noqa: BLE001 -- unknown calendar: no time stop yet, never guessed
+        return None

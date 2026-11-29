@@ -1469,3 +1469,79 @@ def test_queue_drain_is_paced_under_the_order_rate_cap(monkeypatch):
     _run(pd.DataFrame(_GOLDEN_ROWS))
     assert built == [pytest.approx(pq.RATE_CAP_HEADROOM * 10 / 60)]
     assert broker.submitted  # the drain still submits
+
+
+# ---------------------------------------------------------------------------
+# Trailing stop and time stop (rule study S5, D2 S5 PR 1): pure evaluators
+# ---------------------------------------------------------------------------
+
+def _trail(**kw):
+    args = dict(symbol="X", entry_price=100.0, high_water=108.0, price=103.0, entry_atr=2.0,
+                current_atr=9.9, multiple=2.5)
+    args.update(kw)
+    return rules.evaluate_trailing_stop(**args)
+
+
+def test_trailing_stop_fires_at_mark_minus_k_atr():
+    d, why = _trail()
+    assert why == "triggered" and d.stop_level == pytest.approx(103.0) and d.high_water == 108.0
+    assert d.atr == 2.0 and d.atr_source == rules.ATR_SOURCE_ENTRY and d.price_at_decision == 103.0
+    d, why = _trail(price=103.01)
+    assert d is None and why == rules.STOP_SKIP_NOT_TRIGGERED
+
+
+def test_trailing_stop_atr_choice_matches_the_fixed_stop():
+    d, _ = _trail(entry_atr=None, current_atr=2.0)
+    assert d is not None and d.atr_source == rules.ATR_SOURCE_DASHBOARD
+    d, why = _trail(entry_atr=None, current_atr=float("nan"))
+    assert d is None and why == rules.STOP_SKIP_ATR_UNAVAILABLE
+
+
+def test_trailing_stop_level_is_never_below_the_fixed_stop():
+    """A mark at (or recorded below) the entry gives exactly the fixed level."""
+    for hw in (100.0, 90.0):
+        d, _ = _trail(high_water=hw, price=95.0)
+        fixed, _ = rules.evaluate_atr_stop(symbol="X", entry_price=100.0, price=95.0, entry_atr=2.0,
+                                           current_atr=9.9, multiple=2.5)
+        assert d.stop_level == fixed.stop_level == 95.0
+    assert _trail(high_water=100.0, price=95.5)[0] is None
+
+
+@pytest.mark.parametrize("kw,why", [
+    ({"entry_price": None}, "entry_price_unavailable"),
+    ({"price": float("nan")}, "price_unavailable"),
+    ({"price": 49.0}, "implausible_price_ratio"),
+    ({"price": 201.0, "high_water": 300.0}, "implausible_price_ratio"),
+    ({"high_water": None}, "high_water_unavailable"),
+    ({"high_water": float("inf")}, "high_water_unavailable"),
+    ({"multiple": 0}, "atr_unavailable"),
+    ({"multiple": float("nan")}, "atr_unavailable"),
+])
+def test_trailing_stop_never_guesses(kw, why):
+    d, reason = _trail(**kw)
+    assert d is None and reason == why
+
+
+def test_time_stop_due_counts_nyse_sessions_from_the_entry_session():
+    from datetime import date
+
+    from zoneinfo import ZoneInfo
+
+    et = ZoneInfo("America/New_York")
+    entry = datetime(2026, 12, 1, 10, 0, tzinfo=et)
+    assert rules.time_stop_due(entry, 20) == date(2026, 12, 30)
+    # A post-market entry's session 0 is its own ET date (22:00 UTC is 17:00 ET).
+    assert rules.time_stop_due(datetime(2026, 11, 25, 22, 0), 20) == date(2026, 12, 24)
+    assert rules.time_stop_due(pd.Timestamp("2026-11-25 22:00", tz="UTC"), 20) == date(2026, 12, 24)
+    assert rules.time_stop_due("2026-11-25T22:00:00+00:00", 20) == date(2026, 12, 24)
+    for bad in (0, -1, None, True, 20.0):
+        assert rules.time_stop_due(entry, bad) is None
+    for bad in (None, "soon", pd.NaT):
+        assert rules.time_stop_due(bad, 20) is None
+
+
+def test_time_stop_due_unknown_calendar_is_none(monkeypatch):
+    import shared.market_hours as mh
+
+    monkeypatch.setattr(mh, "is_nyse_trading_day", lambda d: None)
+    assert rules.time_stop_due(datetime(2026, 12, 1, 15, 0, tzinfo=timezone.utc), 20) is None

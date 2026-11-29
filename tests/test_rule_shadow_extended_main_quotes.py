@@ -174,3 +174,35 @@ def test_step_passes_main_ext_quotes_in_an_extended_session(monkeypatch):
     ctx2.context_extras[ps._MAIN_EXT_QUOTES_KEY] = main_ext
     asyncio.run(ps.RuleShadowStep().run(ctx2))
     assert calls[0]["main_ext_quotes"] is None, "regular session: nothing extended handed over"
+
+
+# -- rule study S5 (D2 S5 PR 1): exit-rules legs on main_pipeline's own bids --------
+
+def test_s5_legs_stop_and_mark_at_mains_bid_and_a_due_time_stop_holds_when_main_could_not_send(
+        tmp_path, monkeypatch):
+    """An S5 leg on a name main_pipeline held is priced at main's decision-time
+    bid (the trailing stop fires there, never at a later book quote); where
+    main's exit was not sent, every arm holds and a due time stop waits."""
+    from datetime import timedelta
+
+    import execution.rule_studies as rs_mod
+    from tests.test_rule_shadow_s5_exit_rules import DUE, Env, _open, _quote, day, et, row
+
+    monkeypatch.setattr(rs_mod, "SUPPORTED_KINDS", rs_mod.SUPPORTED_KINDS | {rs_mod.KIND_EXIT_RULES})
+    env = Env(tmp_path)
+    _open(env, "AAA")
+    _open(env, "BBB", at=et(2026, 12, 1, 10, 5), shadow=et(2026, 12, 1, 10, 5, 30))
+    # Tue 12-02: AAA's mark rises to 108 (B's level 103); then the due date's post session.
+    env.cycle(day(DUE - timedelta(days=28)), rows=[row("AAA", px=108.0), row("BBB", px=101.0)])
+    post = et(2026, 12, 30, 17, 0)
+    main = {"session": "post", "bids": {"AAA": 102.5, "BBB": 101.0}, "reasons": {"AAA": None, "BBB": None},
+            "not_sent": {"BBB": "ext_stale_quote"}}
+    out = env.cycle(post, "post", rows=[row("AAA", px=104.0), row("BBB", px=101.0)], main_ext=main,
+                    quotes={"AAA": _quote(90.0, post), "BBB": _quote(101.0, post)})
+    assert out["ext_main_priced"] == ["AAA", "BBB"]
+    aaa, bbb = env.legs(sym="AAA"), env.legs(sym="BBB")
+    assert aaa.loc["B", "close_reason"] == "stop_trailing" and aaa.loc["B", "exit_price"] == pytest.approx(102.5)
+    assert aaa.loc["A", "status"] == "open", "main's 102.5, not the book's 90"
+    assert aaa.loc["C", "close_reason"] == "time_stop" and aaa.loc["C", "exit_price"] == pytest.approx(102.5)
+    assert set(bbb["status"]) == {"open"} and bbb.loc["C", "time_stop_wait_cycles"] == 1
+    assert set(bbb["high_water_price"]) == {101.0}

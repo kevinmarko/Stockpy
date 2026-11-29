@@ -13,33 +13,34 @@ Status legend: `[ ]` not started, `[~]` in progress, `[x]` done, `[-]` dropped (
 - [ ] Track `study-detail-queued-studies` (worktree `/home/user/wt-23`); PR 2 rebases onto it once it merges.
 
 ## 1. PR 1: collection (S5 stays `collection_not_built`)
-Branch: `s5-exit-rules-collection` (off origin/main, which includes #1553).
+Branch: `study-automation-d2-s5-pr1` (off origin/main 489eaa98, which includes #1553). Walkthrough:
+`.claude/study_automation_d2_s5_pr1_walkthrough.md`.
 
 Code
-- [ ] `execution/rule_studies.py`: `KIND_EXIT_RULES`, `ExitArmProfile`, `exit_profiles`, `multiple_at_activation`,
+- [x] `execution/rule_studies.py`: `KIND_EXIT_RULES`, `ExitArmProfile`, `exit_profiles`, `multiple_at_activation`,
       `EXIT_RULES_ONLY_FIELDS`, `_validate_exit_rules_study`, identity keys for the kind only; `resolve_queued` fills
       `activation_controls` and replaces the arms with k_act (unusable → `activation_unreadable`).
-- [ ] `shared/market_hours.py`: `nyse_session_after(d, n)`.
-- [ ] `execution/paper_entry_rules.py`: pure `evaluate_trailing_stop`, `time_stop_due` (shared with PR 3).
-- [ ] `data/rule_shadow_store.py`: six nullable leg columns; `mark_seen(high_water_ids=)`;
+- [x] `shared/market_hours.py`: `nyse_session_after(d, n)`.
+- [x] `execution/paper_entry_rules.py`: pure `evaluate_trailing_stop`, `time_stop_due` (shared with PR 3).
+- [x] `data/rule_shadow_store.py`: six nullable leg columns; `mark_seen(high_water_ids=)`;
       `bump_high_water_guard_skips`; `set_time_stop_due`; `bump_time_stop_wait`; `close_leg(exit_session=)`.
-- [ ] `execution/rule_shadow.py`: `evaluate_exit_rules_leg`; the mark raise; time-stop waits; due-date recompute;
+- [x] `execution/rule_shadow.py`: `evaluate_exit_rules_leg`; the mark raise; time-stop waits; due-date recompute;
       old-quote stop reasons `{stop_atr, stop_trailing}`; trailing guard disclosure; `_past_hard_stop` for the kind;
       the `"exit_rules"` summary section.
 
 Tests
-- [ ] New `tests/test_rule_shadow_s5_exit_rules.py` (plan section 8, PR 1).
-- [ ] Lookahead perturbation tests (future prices / ATR / signals; same-cycle level; due date).
-- [ ] B-never-later-than-A seeded property test; mixed five-study byte-identity test.
-- [ ] `resolve_queued` k_act tests (2.0 → arms 2.0; unusable → `activation_unreadable`; identity unchanged).
-- [ ] `test_shared_market_hours.py`, `test_paper_entry_rules.py`; extend the store, studies, shadow, step,
+- [x] New `tests/test_rule_shadow_s5_exit_rules.py` (plan section 8, PR 1).
+- [x] Lookahead perturbation tests (future prices / ATR / signals; same-cycle level; due date).
+- [x] B-never-later-than-A seeded property test; mixed five-study byte-identity test.
+- [x] `resolve_queued` k_act tests (2.0 → arms 2.0; unusable → `activation_unreadable`; identity unchanged).
+- [x] `test_shared_market_hours.py`, `test_paper_entry_rules.py`; extend the store, studies, shadow, step,
       extended-quotes and isolation tests.
 
 Docs
-- [ ] `docs/experiments/s5_exit_rules.md`: the 2026-11-29 operator-decision note (multiple at activation, departing
+- [x] `docs/experiments/s5_exit_rules.md`: the 2026-11-29 operator-decision note (multiple at activation, departing
       from lines 70–73) and the 2026-11-29 readings note (section 11).
-- [ ] `docs/architecture/data-layer.md`, `execution.md`, `testing.md`.
-- [ ] `.claude/study_automation_d2_s5_pr1_walkthrough.md`.
+- [x] `docs/architecture/data-layer.md`, `execution.md`, `testing.md`.
+- [x] `.claude/study_automation_d2_s5_pr1_walkthrough.md`.
 
 Verification
 - [ ] Targeted tests: zero failures.

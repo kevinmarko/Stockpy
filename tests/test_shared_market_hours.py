@@ -216,3 +216,66 @@ class TestLastCompletedSessionOpen:
         assert last_completed_session_open(_et(2026, 11, 26, 18, 0)) == _et(2026, 11, 25, 9, 30)
         # Monday before the open -> the previous Friday.
         assert last_completed_session_open(_et(2026, 11, 23, 8, 0)) == _et(2026, 11, 20, 9, 30)
+
+
+class TestNyseSessionAfter:
+    """``nyse_session_after``: rule study S5's time-stop clock (D2 S5 PR 1).
+    ``d`` is session 0; each later NYSE trading day counts one session (a half
+    day counts as one); an unknown calendar is None, never a weekday count."""
+
+    def test_counts_trading_days_skipping_weekends_and_holidays(self):
+        from datetime import date
+
+        from shared.market_hours import nyse_session_after
+        wed = date(2026, 11, 25)  # the day before Thanksgiving
+        assert nyse_session_after(wed, 0) == wed
+        assert nyse_session_after(wed, 1) == date(2026, 11, 27), "Thanksgiving skipped, the half day counts"
+        assert nyse_session_after(wed, 2) == date(2026, 11, 30), "the weekend skipped"
+        assert nyse_session_after(wed, 20) == date(2026, 12, 24)
+        assert nyse_session_after(date(2026, 12, 1), 20) == date(2026, 12, 30), "Christmas skipped"
+        # A Saturday's next session is Monday.
+        assert nyse_session_after(date(2026, 11, 28), 1) == date(2026, 11, 30)
+
+    def test_matches_a_hand_count_over_a_year(self):
+        from datetime import date
+
+        from shared.market_hours import is_nyse_trading_day, nyse_session_after
+        d0 = date(2026, 12, 18)
+        days, d = [], d0
+        while len(days) < 60:
+            d += timedelta(days=1)
+            if is_nyse_trading_day(d):
+                days.append(d)
+        for n in (1, 5, 20, 60):
+            assert nyse_session_after(d0, n) == days[n - 1]
+        assert date(2027, 1, 1) not in days, "New Year's Day"
+
+    @pytest.mark.parametrize("n", [-1, 1.0, "20", None, True])
+    def test_rejects_a_bad_count(self, n):
+        from datetime import date
+
+        from shared.market_hours import nyse_session_after
+        assert nyse_session_after(date(2026, 12, 1), n) is None
+
+    def test_unknown_calendar_is_none(self, monkeypatch):
+        from datetime import date
+
+        import shared.market_hours as mh
+        monkeypatch.setattr(mh, "is_nyse_trading_day", lambda d: None)
+        assert mh.nyse_session_after(date(2026, 12, 1), 20) is None
+        assert mh.nyse_session_after(date(2026, 12, 1), 0) == date(2026, 12, 1)
+
+    def test_bounded_scan(self, monkeypatch):
+        from datetime import date
+
+        import shared.market_hours as mh
+        calls = []
+        monkeypatch.setattr(mh, "is_nyse_trading_day", lambda d: calls.append(d) or False)
+        assert mh.nyse_session_after(date(2026, 12, 1), 20) is None
+        assert len(calls) == 2 * 20 + 30
+
+    def test_accepts_a_datetime(self):
+        from datetime import date
+
+        from shared.market_hours import nyse_session_after
+        assert nyse_session_after(datetime(2026, 12, 1, 23, 0), 1) == date(2026, 12, 2)

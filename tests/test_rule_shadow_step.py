@@ -219,3 +219,51 @@ def test_step_passes_the_cycle_start_as_aware_utc(monkeypatch):
     aware = datetime(2026, 12, 1, 15, 0, tzinfo=timezone.utc)
     _run(_ctx(dashboard_df=_dash(["AAPL"]), started_at=aware))
     assert calls[1] == aware
+
+
+# ── rule study S5 (D2 S5 PR 1): an abandoned cycle writes no S5 state ─────────
+
+def test_s5_state_writes_stop_when_the_cycle_is_abandoned_mid_run(tmp_path, monkeypatch):
+    """The step's ``may_persist`` (should_persist at write time) gates every S5
+    write: once the cycle is abandoned, no mark raise, wait or new leg lands."""
+    from datetime import timedelta
+
+    import execution.rule_shadow as rsh
+    import execution.rule_studies as rs_mod
+    from data.rule_shadow_store import RuleShadowStore
+    from tests.test_rule_shadow import FakePaperStore
+    from tests.test_rule_shadow_s5_exit_rules import S5, SHADOW, _live, row
+
+    monkeypatch.setattr(rs_mod, "SUPPORTED_KINDS", rs_mod.SUPPORTED_KINDS | {rs_mod.KIND_EXIT_RULES})
+    store = RuleShadowStore(f"sqlite:///{tmp_path / 's5_step.db'}")
+    paper = FakePaperStore(positions=[{"symbol": "AAPL", "qty": 3.0, "avg_entry_price": 100.0}],
+                           entry_ts={"AAPL": datetime(2026, 12, 1, 15, 0)},
+                           indicators={"AAPL": {"atr_at_entry": 2.0}})
+    real = rsh.run_rule_shadow
+    first = real(dashboard_df=pd.DataFrame([row()]), store=store, paper_store=paper, now=SHADOW,
+                 may_persist=lambda: True, market_open=True, studies=[S5], settings_obj=_live())
+    assert first["opened"] == 3
+    before = store.read_frame()
+    ctx = _ctx(dashboard_df=pd.DataFrame([row(px=108.0)]))
+
+    class _AbandonOnRead:
+        def __getattr__(self, name):
+            return getattr(store, name)
+
+        def open_legs_frame(self, *a, **k):
+            mark_cycle_abandoned(ctx, "step timeout")
+            return store.open_legs_frame(*a, **k)
+
+    def wrapped(**kw):
+        return real(dashboard_df=kw["dashboard_df"], store=_AbandonOnRead(), paper_store=paper,
+                    now=SHADOW + timedelta(hours=1), may_persist=kw["may_persist"], market_open=True,
+                    studies=[S5], settings_obj=_live())
+
+    monkeypatch.setattr(rsh, "run_rule_shadow", wrapped)
+    monkeypatch.setattr(settings, "RULE_STUDIES_ENABLED", True)
+    _run(ctx)
+    pd.testing.assert_frame_equal(store.read_frame(), before)
+    assert set(store.read_frame()["high_water_price"]) == {100.0}
+    # The runner did run (and stopped at its first write), not fail early.
+    out = ctx.context_extras["rule_shadow"]
+    assert out["persist_blocked"] is True and out["error"] is None and out["legs_evaluated"] == 3

@@ -8,7 +8,7 @@ the same dashboard rows (``execution/rule_shadow.py``). The pre-registration
 (question, arms, n, decision rule) lives in each study's ``doc_path``;
 ``scripts/rule_study_report.py`` reads the ledger against it.
 
-Four kinds of study exist:
+Five kinds of study exist:
 
 * ``kind="exit"`` (S2): arms differ in the ATR-stop multiple; every new
   main_pipeline paper entry opens one leg per arm.
@@ -40,6 +40,16 @@ Four kinds of study exist:
   registered definition is ``STUDY_QUEUE[1].definition`` and it activates
   from the queue after S4, when a slot frees. Its ADOPT writes the paper-only
   ``PAPER_PIPELINE_FLAT_PROBE_SIZING`` (``rule_study_promotion``).
+* ``kind="exit_rules"`` (S5, ``.claude/study_automation_d2_s5_implementation_plan.md``):
+  S2's exit machinery (legs from main_pipeline's entries, one per arm), but the
+  arms differ in the exit RULE, not the multiple: :class:`ExitArmProfile` adds a
+  trailing stop (high-water mark - k x ATR) or a time stop (N NYSE sessions)
+  to the signal exit and the fixed stop. All arms share one multiple, the live
+  ``PAPER_PIPELINE_ATR_STOP_MULTIPLE`` in force at activation (operator answer
+  1, 2026-11-29: ``multiple_at_activation``; :func:`resolve_queued` replaces
+  the nominal arms with it). Collection only so far (D2 S5 PR 1): the kind is
+  not in :data:`SUPPORTED_KINDS` and ``STUDY_QUEUE[2].definition`` is None
+  until its read exists (PR 2).
 
 A study
 **pauses** (no NEW legs; existing legs still run to exit) while the live
@@ -90,6 +100,12 @@ KIND_DEFERRAL = "deferral"
 #: S6: the live (Kelly-where-positive) weight against the flat probe weight on
 #: the same entries (arms A/B; study automation D2, S6 plan section 2.1).
 KIND_SIZING = "sizing"
+#: S5: the live exits (signal + fixed k x ATR stop) against a trailing stop and
+#: a time stop added to them (arms A/B/C, :class:`ExitArmProfile`; study
+#: automation D2, S5 plan section 2.1). Not in SUPPORTED_KINDS until its read
+#: exists (D2 S5 PR 2): every runner skips it until then, so an un-updated
+#: path never runs B or C as copies of A.
+KIND_EXIT_RULES = "exit_rules"
 
 STATUS_ACTIVE = "active"
 STATUS_CLOSED = "closed"
@@ -139,7 +155,27 @@ DEFERRAL_LIVE_MULTIPLE_KEY = "PAPER_PIPELINE_ATR_STOP_MULTIPLE"
 #: against the value in force at activation (S6 operator answer 2).
 SIZING_PROBE_KEY = "PAPER_PIPELINE_PROBE_WEIGHT"
 
+#: An exit-rules study (S5) with ``multiple_at_activation``: the activation
+#: record's ``controls_in_force`` value of the ATR multiple that every arm
+#: takes (operator answer 1, 2026-11-29). Missing or unusable -> the entry
+#: resolves ``activation_unreadable`` (holds a slot, collects nothing).
+EXIT_RULES_MULTIPLE_KEY = "PAPER_PIPELINE_ATR_STOP_MULTIPLE"
+
 _CONTROL_TOL = 1e-9
+
+
+@dataclass(frozen=True)
+class ExitArmProfile:
+    """One exit-rules arm's exit rules (``kind="exit_rules"`` studies only).
+
+    Every arm keeps the signal exit and the fixed stop at entry - k x ATR.
+    ``trailing`` adds a trailing stop at high-water mark - k x ATR (the same
+    k and ATR choice as the fixed stop); ``time_stop_sessions`` adds a time
+    stop on the first cycle on or after the Nth NYSE session after the entry
+    session (session 0). ``(False, None)`` is the live rule (the control)."""
+
+    trailing: bool = False
+    time_stop_sessions: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -304,6 +340,13 @@ class RuleStudy:
     #: arms from ``arms`` / ``entry_profiles``). Left out of equality too
     #: (``compare=False``): two studies that measure the same thing are equal.
     arm_labels: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}), compare=False)
+    #: Exit-rules studies (S5) only: each arm's exit rules (empty for every
+    #: other kind; :data:`EXIT_RULES_ONLY_FIELDS`).
+    exit_profiles: Mapping[str, ExitArmProfile] = field(default_factory=lambda: MappingProxyType({}))
+    #: Exit-rules studies (S5) only: every arm's multiple is the live
+    #: ``PAPER_PIPELINE_ATR_STOP_MULTIPLE`` in force at activation, not the
+    #: nominal ``arms`` value (:func:`resolve_queued`; operator answer 1).
+    multiple_at_activation: bool = False
 
     def __post_init__(self) -> None:
         # Freeze the mappings so the frozen dataclass is genuinely immutable.
@@ -312,6 +355,7 @@ class RuleStudy:
         object.__setattr__(self, "baseline_settings", MappingProxyType(dict(self.baseline_settings)))
         object.__setattr__(self, "activation_controls", MappingProxyType(dict(self.activation_controls)))
         object.__setattr__(self, "arm_labels", MappingProxyType(dict(self.arm_labels)))
+        object.__setattr__(self, "exit_profiles", MappingProxyType(dict(self.exit_profiles)))
 
     @property
     def control_value(self) -> float:
@@ -526,6 +570,10 @@ DEFERRAL_ONLY_FIELDS: Tuple[str, ...] = ("min_usable_pairs", "min_effect")
 #: RuleStudy fields only a sizing study may set (None on the other kinds).
 SIZING_ONLY_FIELDS: Tuple[str, ...] = ("reference_equity", "max_weight_ratio")
 
+#: RuleStudy fields only an exit-rules study may set (empty / False on the
+#: other kinds).
+EXIT_RULES_ONLY_FIELDS: Tuple[str, ...] = ("exit_profiles", "multiple_at_activation")
+
 
 #: Memo of the ET conversions below, keyed on what they depend on (the study
 #: dataclass is not hashable; ``replace(..., rebased_at=...)`` in tests changes
@@ -682,6 +730,11 @@ def _validate_study(st: RuleStudy) -> None:
         for name in SIZING_ONLY_FIELDS:
             if getattr(st, name) is not None:
                 raise ValueError(f"{st.study_id}: {name} only applies to kind='sizing'")
+    if st.kind != KIND_EXIT_RULES:
+        if st.exit_profiles:
+            raise ValueError(f"{st.study_id}: exit_profiles only apply to kind='exit_rules'")
+        if st.multiple_at_activation is not False:
+            raise ValueError(f"{st.study_id}: multiple_at_activation only applies to kind='exit_rules'")
     if st.kind == KIND_ENTRY:
         _validate_entry_study(st)
     else:
@@ -696,6 +749,45 @@ def _validate_study(st: RuleStudy) -> None:
             _validate_deferral_study(st)
         elif st.kind == KIND_SIZING:
             _validate_sizing_study(st)
+        elif st.kind == KIND_EXIT_RULES:
+            _validate_exit_rules_study(st)
+
+
+def _validate_exit_rules_study(st: RuleStudy) -> None:
+    """An exit-rules study (S5): exactly arms A (the control), B and C with
+    one shared multiple, the ATR multiple as the control setting, a profile
+    per arm with A's the live rule ``(False, None)`` and each treatment
+    differing from A's in exactly one field, ``time_stop_sessions`` None or
+    an int > 0, and ``multiple_at_activation`` a bool. The generic checks
+    already refuse entry profiles, baseline settings and the entry,
+    deferral and sizing fields."""
+    if set(st.arms) != {"A", "B", "C"} or st.control_arm != "A":
+        raise ValueError(f"{st.study_id}: an exit-rules study has exactly arms A (control), B and C")
+    if st.control_setting != EXIT_RULES_MULTIPLE_KEY:
+        raise ValueError(f"{st.study_id}: an exit-rules study's control setting is {EXIT_RULES_MULTIPLE_KEY}")
+    if len({float(v) for v in st.arms.values()}) != 1:
+        raise ValueError(f"{st.study_id}: exit-rules arms share one multiple (equal multiples)")
+    if set(st.exit_profiles) != set(st.arms):
+        raise ValueError(f"{st.study_id}: exit_profiles must cover exactly the arms")
+    if not isinstance(st.multiple_at_activation, bool):
+        raise ValueError(f"{st.study_id}: multiple_at_activation must be a bool")
+    for arm, prof in st.exit_profiles.items():
+        if not isinstance(prof, ExitArmProfile):
+            raise ValueError(f"{st.study_id}/{arm}: an exit profile is an ExitArmProfile")
+        if not isinstance(prof.trailing, bool):
+            raise ValueError(f"{st.study_id}/{arm}: trailing must be a bool")
+        n = prof.time_stop_sessions
+        if n is not None and (isinstance(n, bool) or not isinstance(n, int) or n <= 0):
+            raise ValueError(f"{st.study_id}/{arm}: time_stop_sessions is None (off) or an integer > 0")
+    control = st.exit_profiles[st.control_arm]
+    if control != ExitArmProfile():
+        raise ValueError(f"{st.study_id}: the control arm's exit profile is the live rule (no trailing, "
+                         f"no time stop)")
+    for arm in st.treatment_arms:
+        prof = st.exit_profiles[arm]
+        changed = int(prof.trailing != control.trailing) + int(prof.time_stop_sessions != control.time_stop_sessions)
+        if changed != 1:
+            raise ValueError(f"{st.study_id}/{arm}: a treatment arm changes exactly one exit rule from the control")
 
 
 def _validate_sizing_study(st: RuleStudy) -> None:
@@ -879,6 +971,12 @@ def definition_identity(study: Any) -> Dict[str, Any]:
         # controls are what it pauses against, never part of the identity.
         ident["reference_equity"] = study.reference_equity
         ident["max_weight_ratio"] = study.max_weight_ratio
+    if getattr(study, "kind", None) == KIND_EXIT_RULES:
+        # Exit-rules-only keys, for that kind alone (as above). The identity
+        # comes from the UNRESOLVED definition (nominal arms), so it is the
+        # same before and after activation; k_act is the activation's.
+        ident["exit_profiles"] = {str(a): dataclasses.asdict(p) for a, p in dict(study.exit_profiles).items()}
+        ident["multiple_at_activation"] = bool(study.multiple_at_activation)
     return json.loads(json.dumps(ident, default=str))
 
 
@@ -933,11 +1031,35 @@ def resolve_queued(q: QueuedStudy, output_dir: Any = None) -> Dict[str, Any]:
             # at activation (operator answer 2), so it carries that record.
             ctl = rec.get("controls_in_force")
             resolved = dataclasses.replace(resolved, activation_controls=dict(ctl) if isinstance(ctl, dict) else {})
+        if q.definition.kind == KIND_EXIT_RULES:
+            resolved, problem = _resolve_exit_rules(resolved, rec)
+            if problem is not None:
+                out.update(state=QSTATE_UNREADABLE, reason=problem)
+                return out
         out.update(state=QSTATE_ACTIVE, study=resolved)
         return out
     except Exception as exc:  # noqa: BLE001 -- fail closed: holds its slot, collects nothing
         out.update(state=QSTATE_UNREADABLE, reason=f"{type(exc).__name__}: {exc}")
         return out
+
+
+def _resolve_exit_rules(resolved: RuleStudy, rec: Mapping[str, Any]) -> Tuple[RuleStudy, Optional[str]]:
+    """An exit-rules study (S5) at activation: ``activation_controls`` from
+    the record's ``controls_in_force`` and, with ``multiple_at_activation``,
+    every arm's multiple replaced by the recorded live multiple k_act
+    (operator answer 1, 2026-11-29). ``(study, problem)``: a missing,
+    non-numeric, non-finite or <= 0 k_act is a problem (the entry resolves
+    ``activation_unreadable``: it holds a slot and collects nothing)."""
+    ctl = rec.get("controls_in_force")
+    controls = dict(ctl) if isinstance(ctl, dict) else {}
+    out = dataclasses.replace(resolved, activation_controls=controls)
+    if not resolved.multiple_at_activation:
+        return out, None
+    k_act = live_deferral_multiple(_Controls(controls))
+    if k_act is None:
+        return out, (f"controls_in_force {EXIT_RULES_MULTIPLE_KEY} unusable: "
+                     f"{controls.get(EXIT_RULES_MULTIPLE_KEY)!r}")
+    return dataclasses.replace(out, arms={a: k_act for a in resolved.arms}), None
 
 
 def resolved_queue(output_dir: Any = None) -> List[Dict[str, Any]]:
@@ -1011,6 +1133,9 @@ def pause_reason(study: RuleStudy, settings_obj: Any = None) -> Optional[str]:
     A sizing study (S6) pauses on the log being off, an unusable probe weight
     or one that differs from the value in force at activation, and an
     unusable ATR multiple (:func:`_sizing_pause_reason`).
+    An exit-rules study (S5) takes the generic compare below against its
+    RESOLVED arms, i.e. against k_act, the multiple in force at activation
+    (operator answer 1, 2026-11-29); its open legs keep their stored k_act.
     Otherwise paused when the live control setting is missing, non-finite, <= 0 or
     differs from arm A's registered value; for an entry study also while any
     live entry rule or the regime handling differs from arm A's profile

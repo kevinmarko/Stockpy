@@ -89,6 +89,27 @@ would withhold it; equal to A on a probe-sized entry). Both legs stop at the
 LIVE ``PAPER_PIPELINE_ATR_STOP_MULTIPLE`` each cycle (the one at open is
 recorded) and count holding time from the real entry.
 
+EXIT-RULES studies (``kind="exit_rules"``, S5, study automation D2,
+``.claude/study_automation_d2_s5_implementation_plan.md`` sections 2.3-2.7)
+open legs exactly as an exit study does (:func:`plan_new_legs`: one per arm,
+at the real fill and the entry-snapshot ATR, in the entry's own session, any
+paper session), at the multiple in force at activation (k_act, the resolved
+``arms``), plus per-leg state: the high-water mark (starts at the entry
+price) for every arm and, for an arm with a time stop, its due date
+(``paper_entry_rules.time_stop_due``; NULL while the calendar is unknown,
+recomputed at the start of each later phase 1). Each cycle every S5 leg is
+evaluated by :func:`evaluate_exit_rules_leg` on the same row as every other
+leg: the signal exit, the fixed stop, then the arm's trailing stop (B: mark -
+k_act x ATR; ``stop_atr`` when A's level fires too, else ``stop_trailing``) or
+its time stop (C: the first cycle in any session on or after the due date, at a
+usable, guard-passing price; otherwise it waits and the wait is counted). The
+mark is raised AFTER the exit check, from the price the cycle marks the leg
+at, only for a leg still open and priced, behind the bad-price guard (a
+guard-failing price is counted instead), in the same transaction as the
+sighting; so cycle t's stop uses the mark through t - 1. In pre/post an
+unpriced leg may close on the old quote for ``stop_atr`` / ``stop_trailing``
+only, never for a time stop. From the hard-stop instant no new S5 legs open.
+
 :func:`run_rule_shadow` never raises: any failure is logged and returned in
 the summary's ``error`` field. Every write is preceded by a ``may_persist()``
 call; the first False stops all further writes for the cycle.
@@ -117,6 +138,20 @@ SIGNAL_CLOSE_REASONS: Dict[str, str] = {
     "AVOID": "signal_avoid",
 }
 STOP_ATR_CLOSE_REASON = "stop_atr"
+#: Exit-rules studies (S5): arm B's trailing stop (when A's fixed level did not
+#: fire in the same cycle) and arm C's time stop.
+STOP_TRAILING_CLOSE_REASON = "stop_trailing"
+TIME_STOP_CLOSE_REASON = "time_stop"
+#: The close reasons an S5 leg may take on the extended session's standing
+#: (old) quote: the two price stops, never a signal exit or a time stop.
+EXIT_RULES_OLD_QUOTE_REASONS = frozenset({STOP_ATR_CLOSE_REASON, STOP_TRAILING_CLOSE_REASON})
+#: An S5 leg's time-stop state in one cycle (:func:`evaluate_exit_rules_leg`).
+TIME_STOP_OFF = "off"  # the arm has no time stop
+TIME_STOP_NOT_DUE = "not_due"
+TIME_STOP_CALENDAR_UNAVAILABLE = "calendar_unavailable"  # due date NULL: no time stop yet
+TIME_STOP_DUE = "due"  # due this cycle (a stop or signal closed it first, or it is about to be priced)
+TIME_STOP_WAIT = "wait"  # due, but no usable, guard-passing price: holds, counted
+TIME_STOP_FIRED = "fired"
 #: Must equal execution.paper_entry_rules.STOP_SKIP_IMPLAUSIBLE_PRICE_RATIO
 #: (pinned by a test): evaluate_atr_stop's reason when its bad-price guard
 #: skipped the stop.
@@ -290,6 +325,148 @@ def guard_blocked_stop(leg: Mapping[str, Any], row: Mapping[str, Any]) -> Option
         return None
 
 
+def _iso_date(value: Any) -> Optional[date]:
+    """A ``date`` from a date / ``YYYY-MM-DD`` string; None otherwise (NaN,
+    None, malformed)."""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value.strip()[:10])
+        except ValueError:
+            return None
+    return None
+
+
+def _exit_profile(profiles: Mapping[str, Any], arm: Any) -> Any:
+    """The arm's :class:`execution.rule_studies.ExitArmProfile`; the live rule
+    (no trailing, no time stop) for an arm the study does not list."""
+    from execution.rule_studies import ExitArmProfile
+
+    prof = profiles.get(str(arm)) if profiles else None
+    return prof if prof is not None else ExitArmProfile()
+
+
+def _time_stop_state(leg: Mapping[str, Any], profile: Any, session_date: Any) -> Tuple[str, Optional[date]]:
+    """``(state, due)`` of an S5 leg's time stop before the price check:
+    off, calendar_unavailable (due date NULL), not_due, or due."""
+    if getattr(profile, "time_stop_sessions", None) is None:
+        return TIME_STOP_OFF, None
+    due = _iso_date(leg.get("time_stop_due_date"))
+    if due is None:
+        return TIME_STOP_CALENDAR_UNAVAILABLE, None
+    today = _iso_date(session_date)
+    if today is None or today < due:
+        return TIME_STOP_NOT_DUE, due
+    return TIME_STOP_DUE, due
+
+
+def evaluate_exit_rules_leg(
+    leg: Mapping[str, Any],
+    row: Mapping[str, Any],
+    profile: Any,
+    *,
+    session_date: Any,
+) -> Tuple[Optional[LegExit], str, str]:
+    """``(exit, reason, time_stop_state)`` for one open exit-rules (S5) leg on
+    its symbol's row, in a fixed order:
+
+    1. the signal exit (closes at the row Price; an unusable Price still
+       closes, unmeasured, as :func:`evaluate_leg_exit`);
+    2. the fixed stop at entry - k x ATR (``stop_atr``; the leg's stored
+       multiple, the live rule's ATR choice and guard);
+    3. arm B (``profile.trailing``): the trailing stop at high-water mark -
+       k x ATR (``stop_trailing``; the mark is the leg's stored one, so the
+       mark through the PREVIOUS cycle). Checked after the fixed level, so
+       a cycle where both fire closes ``stop_atr`` as A does;
+    4. arm C (``profile.time_stop_sessions``): on or after the leg's due date
+       (``session_date`` is the cycle's ET date), the time stop closes at the
+       row Price when it is usable and passes the bad-price guard
+       (``time_stop``); otherwise it waits (``TIME_STOP_WAIT``, no exit). A
+       NULL due date is ``TIME_STOP_CALENDAR_UNAVAILABLE``: no time stop yet.
+       It needs no ATR.
+
+    ``reason`` is the fixed stop's skip reason when nothing fires (as
+    :func:`evaluate_leg_exit`'s). Pure; never raises on a malformed leg."""
+    from execution.paper_entry_rules import (STOP_MAX_PRICE_RATIO, STOP_MIN_PRICE_RATIO, evaluate_atr_stop,
+                                             evaluate_trailing_stop)
+
+    price = _positive_finite(row.get("Price"))
+    state, due = _time_stop_state(leg, profile, session_date)
+    reason = signal_exit_reason(row)
+    if reason is not None:
+        return LegExit(reason, price, "signal"), "signal", state
+    entry_atr = _positive_finite(leg.get("entry_atr"))  # None -> current row ATR
+    mult = _positive_finite(leg.get("atr_multiple"))
+    why = SKIP_STOP_INELIGIBLE
+    if mult is not None:
+        decision, why = evaluate_atr_stop(
+            symbol=str(leg.get("symbol", "")), entry_price=leg.get("source_entry_price"),
+            price=row.get("Price"), entry_atr=entry_atr, current_atr=row.get("ATR"), multiple=mult,
+        )
+        if decision is not None:
+            return LegExit(
+                STOP_ATR_CLOSE_REASON, decision.price_at_decision,
+                f"stop_level={decision.stop_level:.6g} atr={decision.atr:.6g} x{decision.multiple:g} "
+                f"atr_source={decision.atr_source}",
+            ), "triggered", state
+        if getattr(profile, "trailing", False) is True:
+            trail, _twhy = evaluate_trailing_stop(
+                symbol=str(leg.get("symbol", "")), entry_price=leg.get("source_entry_price"),
+                high_water=leg.get("high_water_price"), price=row.get("Price"), entry_atr=entry_atr,
+                current_atr=row.get("ATR"), multiple=mult,
+            )
+            if trail is not None:
+                return LegExit(
+                    STOP_TRAILING_CLOSE_REASON, trail.price_at_decision,
+                    f"stop_level={trail.stop_level:.6g} high_water={trail.high_water:.6g} "
+                    f"atr={trail.atr:.6g} x{trail.multiple:g} atr_source={trail.atr_source}",
+                ), "triggered", state
+    if state != TIME_STOP_DUE:
+        return None, why, state
+    entry = _positive_finite(leg.get("source_entry_price"))
+    if price is not None and entry is not None and STOP_MIN_PRICE_RATIO <= price / entry <= STOP_MAX_PRICE_RATIO:
+        return LegExit(
+            TIME_STOP_CLOSE_REASON, price,
+            f"due={due.isoformat() if due else None} sessions={getattr(profile, 'time_stop_sessions', None)}",
+        ), "triggered", TIME_STOP_FIRED
+    return None, why, TIME_STOP_WAIT
+
+
+def exit_rules_guard_blocked(leg: Mapping[str, Any], row: Mapping[str, Any], profile: Any) -> Optional[float]:
+    """:func:`guard_blocked_stop` for an S5 leg: the price / entry ratio when
+    the bad-price guard blocked a stop that the arm's highest level (A's fixed
+    level; for arm B its trailing level, high-water mark - k x ATR, which is
+    never below it) would otherwise have fired on this row; else None. A
+    disclosure only (the leg stays open). Never raises."""
+    from execution.paper_entry_rules import STOP_MIN_PRICE_RATIO
+
+    try:
+        if getattr(profile, "trailing", False) is not True:
+            return guard_blocked_stop(leg, row)
+        if signal_exit_reason(row) is not None:
+            return None
+        entry = _positive_finite(leg.get("source_entry_price"))
+        px = _positive_finite(row.get("Price"))
+        mult = _positive_finite(leg.get("atr_multiple"))
+        if entry is None or px is None or mult is None:
+            return None
+        ratio = px / entry
+        if not ratio < STOP_MIN_PRICE_RATIO:
+            return None
+        atr = _positive_finite(leg.get("entry_atr"))
+        if atr is None:
+            atr = _positive_finite(row.get("ATR"))
+        if atr is None:
+            return None
+        mark = max(_positive_finite(leg.get("high_water_price")) or entry, entry)
+        return ratio if px <= mark - mult * atr else None
+    except Exception:  # noqa: BLE001 -- a disclosure, never a reason to fail the cycle
+        return None
+
+
 def leg_returns(
     entry_price: Any,
     exit_price: Any,
@@ -340,6 +517,12 @@ def _is_sizing_study(study: Any) -> bool:
     return getattr(study, "kind", None) == KIND_SIZING
 
 
+def _is_exit_rules_study(study: Any) -> bool:
+    from execution.rule_studies import KIND_EXIT_RULES
+
+    return getattr(study, "kind", None) == KIND_EXIT_RULES
+
+
 def plan_new_legs(
     study: Any,
     *,
@@ -361,13 +544,22 @@ def plan_new_legs(
     so it would not be a clean pair.
 
     Exit studies only: an entry study (``kind="entry"``) gets no legs here
-    (its arms decide their own entries, :func:`_open_entry_study_legs`)."""
-    from execution.paper_entry_rules import entry_atr_from_indicators
+    (its arms decide their own entries, :func:`_open_entry_study_legs`).
+
+    An exit-rules study (S5) gets the same legs, at its resolved multiple
+    (k_act), each with its exit state: ``high_water_price`` = the entry price
+    (``high_water_at`` = ``opened_at``, set by the store) and no guard skip
+    yet; an arm with a time stop also gets ``time_stop_due_date``
+    (``paper_entry_rules.time_stop_due``; None while the calendar is unknown)
+    and no wait yet."""
+    from execution.paper_entry_rules import entry_atr_from_indicators, time_stop_due
 
     legs: List[Dict[str, Any]] = []
     skipped: Dict[str, str] = {}
     if _is_entry_study(study) or _is_deferral_study(study) or _is_sizing_study(study):
         return legs, skipped
+    exit_rules = _is_exit_rules_study(study)
+    profiles = dict(getattr(study, "exit_profiles", None) or {}) if exit_rules else {}
     for pos in positions:
         sym = str(pos.get("symbol", "") or "").strip().upper()
         if not sym:
@@ -400,7 +592,7 @@ def plan_new_legs(
         atr = entry_atr_from_indicators(entry_indicators_by_symbol.get(sym))
         atr_source = ATR_SOURCE_ENTRY_SNAPSHOT if atr is not None else ATR_SOURCE_UNAVAILABLE
         for arm in study.arm_ids:
-            legs.append({
+            leg = {
                 "study_id": study.study_id,
                 "arm": arm,
                 "symbol": sym,
@@ -411,7 +603,17 @@ def plan_new_legs(
                 "atr_multiple": float(study.arms[arm]),
                 "entry_atr": atr,
                 "atr_source": atr_source,
-            })
+            }
+            if exit_rules:
+                prof = _exit_profile(profiles, arm)
+                leg["high_water_price"] = entry_price
+                leg["high_water_guard_skips"] = 0
+                n_sessions = getattr(prof, "time_stop_sessions", None)
+                if n_sessions is not None:
+                    due = time_stop_due(entry_ts, n_sessions)
+                    leg["time_stop_due_date"] = due.isoformat() if due is not None else None
+                    leg["time_stop_wait_cycles"] = 0
+            legs.append(leg)
     return legs, skipped
 
 
@@ -1567,6 +1769,14 @@ def plan_sizing_entries(
     return plan
 
 
+def _exit_rules_info() -> Dict[str, Any]:
+    """An exit-rules (S5) study's ``info["exit_rules"]`` section: collection
+    counts only (no return, level, mark value or exit price)."""
+    return {"legs_opened": 0, "marks_raised": 0, "mark_guard_skips": 0, "time_stops_fired": 0,
+            "time_stop_waits": 0, "time_stop_calendar_unavailable": 0, "time_stop_due_set": 0,
+            "error": None}
+
+
 def _sizing_info() -> Dict[str, Any]:
     return {"entries_opened": 0, "divergent_opened": 0, "skipped": {}, "snapshot_mismatches": 0,
             "skipped_reason": None, "error": None}
@@ -1640,6 +1850,100 @@ def _open_sizing_entries(
         logger.warning("Rule shadow %s: sizing entries failed this cycle: %s", study.study_id, exc,
                        exc_info=True)
         sinfo["error"] = f"{type(exc).__name__}: {exc}"
+
+
+def _recompute_time_stop_due(
+    open_df: pd.DataFrame,
+    profiles: Mapping[str, Mapping[str, Any]],
+    counts: Mapping[str, Dict[str, Any]],
+    *,
+    store: Any,
+    gate: Callable[[], None],
+) -> Dict[int, str]:
+    """Fill the NULL time-stop due dates of open S5 legs whose arm has a time
+    stop (the calendar was unknown when they opened), at the start of phase
+    1. ``{leg id: ISO due date}`` for this cycle's evaluation; a due date
+    still unknown leaves the leg without a time stop this cycle (counted by
+    the loop as ``time_stop_calendar_unavailable``), never a weekday guess.
+    Each write is behind ``gate``; a failed write is logged (the leg keeps the
+    computed date this cycle: it depends only on the entry date and the
+    published calendar) and retried next cycle."""
+    from execution.paper_entry_rules import time_stop_due
+
+    out: Dict[int, str] = {}
+    for rec in open_df.to_dict("records"):
+        sid = str(rec.get("study_id"))
+        if sid not in profiles or _iso_date(rec.get("time_stop_due_date")) is not None:
+            continue
+        n_sessions = getattr(_exit_profile(profiles[sid], rec.get("arm")), "time_stop_sessions", None)
+        if n_sessions is None:
+            continue
+        due = time_stop_due(rec.get("source_entry_ts"), n_sessions)
+        if due is None:
+            continue
+        leg_id = int(rec["id"])
+        out[leg_id] = due.isoformat()
+        gate()
+        try:
+            if store.set_time_stop_due(leg_id, due.isoformat()):
+                counts[sid]["time_stop_due_set"] += 1
+        except Exception as exc:  # noqa: BLE001 -- recomputed next cycle
+            logger.warning("Rule shadow %s: could not store the time-stop due date of leg %s (%s).",
+                           sid, leg_id, exc)
+            counts[sid]["error"] = f"{type(exc).__name__}: {exc}"
+    return out
+
+
+def _high_water_split(ids: Sequence[int], entry: Mapping[int, Optional[float]],
+                      price: Optional[float]) -> Tuple[List[int], List[int]]:
+    """``(raise_ids, guard_skip_ids)`` of S5 legs at this cycle's evaluated
+    ``price``: a price whose ratio to the leg's entry price is outside the bad-
+    price guard [``STOP_MIN_PRICE_RATIO``, ``STOP_MAX_PRICE_RATIO``] never
+    raises the mark and is counted; no price (or no entry price) does neither."""
+    from execution.paper_entry_rules import STOP_MAX_PRICE_RATIO, STOP_MIN_PRICE_RATIO
+
+    raise_ids: List[int] = []
+    skip_ids: List[int] = []
+    if price is None:
+        return raise_ids, skip_ids
+    for i in ids:
+        e = entry.get(i)
+        if e is None:
+            continue
+        ratio = price / e
+        (raise_ids if STOP_MIN_PRICE_RATIO <= ratio <= STOP_MAX_PRICE_RATIO else skip_ids).append(i)
+    return raise_ids, skip_ids
+
+
+def _study_of_legs(open_df: pd.DataFrame, ids: Iterable[int]) -> Dict[int, str]:
+    want = {int(i) for i in ids}
+    if open_df is None or open_df.empty or not want:
+        return {}
+    d = open_df[open_df["id"].astype(int).isin(want)]
+    return {int(i): str(s) for i, s in zip(d["id"], d["study_id"])}
+
+
+def _add_mark_stats(counts: Mapping[str, Dict[str, Any]], open_df: pd.DataFrame, ids: Sequence[int],
+                    stats: Mapping[str, int]) -> None:
+    """Attribute one ``mark_seen`` call's S5 counts to the study of its legs
+    (a symbol's legs may belong to one S5 study; with several, the counts go
+    to the first, which only matters for a test registry with two S5s)."""
+    by_leg = _study_of_legs(open_df, ids)
+    sids = [by_leg[i] for i in ids if i in by_leg and by_leg[i] in counts]
+    if not sids:
+        return
+    c = counts[sids[0]]
+    c["marks_raised"] += int(stats.get("high_water_raised", 0) or 0)
+    c["mark_guard_skips"] += int(stats.get("high_water_guard_skips", 0) or 0)
+    c["time_stop_waits"] += int(stats.get("time_stop_waits", 0) or 0)
+
+
+def _add_unpriced_waits(counts: Mapping[str, Dict[str, Any]], open_df: pd.DataFrame, ids: Sequence[int],
+                        n: int) -> None:
+    by_leg = _study_of_legs(open_df, ids)
+    sids = [by_leg[i] for i in ids if i in by_leg and by_leg[i] in counts]
+    if sids:
+        counts[sids[0]]["time_stop_waits"] += int(n)
 
 
 @dataclass(frozen=True)
@@ -1765,9 +2069,10 @@ def run_rule_shadow(
     as a WARNING once per cycle). ``summary["settling"]`` maps each study
     whose shadow read is frozen to ``"read_frozen"``: it opens no new legs
     (no run marker either) while its open legs still exit (D1 PR 2).
-    ``summary["hard_stopped"]`` maps each deferral or sizing study past its
-    hard-stop instant to ``"hard_stop_reached"``: no new legs, since its
-    read's cohort ends there (open legs still exit, S4's B still resolves).
+    ``summary["hard_stopped"]`` maps each deferral, sizing or exit-rules
+    study past its hard-stop instant to ``"hard_stop_reached"``: no new legs,
+    since its read's cohort ends there (open legs still exit, S4's B still
+    resolves).
     ``summary["unsupported"]`` lists studies of a kind outside
     ``rule_studies.SUPPORTED_KINDS``, which are skipped entirely.
 
@@ -1786,6 +2091,15 @@ def run_rule_shadow(
     Each sizing study's summary entry carries a ``"sizing"`` section (entries
     opened, divergent opened, skips by reason, entry-snapshot mismatches,
     errors).
+
+    Exit-rules studies (S5): legs open as for an exit study, with their exit
+    state; phase 1 recomputes NULL due dates, evaluates each S5 leg with
+    :func:`evaluate_exit_rules_leg`, then marks it seen with the high-water
+    raise and the time-stop waits in one transaction (unpriced waits via
+    ``bump_time_stop_wait``), then ``bump_missing``. Each S5 study's summary
+    entry carries an ``"exit_rules"`` section of counts (legs opened, marks
+    raised, guard skips, time stops fired / waiting, calendar-unavailable
+    legs, due dates set, errors); it stays in the cycle summary and the logs.
     """
     now_utc = _utc(now) or datetime.now(timezone.utc)
     session_given = paper_session != "unset"
@@ -1811,7 +2125,7 @@ def run_rule_shadow(
         "paused": {},
         # Studies whose shadow read is frozen: no new legs (D1 PR 2).
         "settling": {},
-        # S4/S6 studies past their hard stop: no new legs (batch review 11).
+        # S4/S6/S5 studies past their hard stop: no new legs (batch review 11).
         "hard_stopped": {},
         "error": None,
     }
@@ -1887,6 +2201,19 @@ def run_rule_shadow(
             if sid_ in deferral_ids and str(leg_.get("arm")) != str(deferral_controls.get(sid_)):
                 return leg_.get("opened_at")
             return leg_.get("source_entry_ts")
+        # Exit-rules (S5) studies: each arm's profile, the cycle's counts, the
+        # cycle's ET date (the time stop's clock) and, before any exit, the
+        # due dates that were NULL (calendar unknown at open) recomputed.
+        er_profiles = {sid: dict(getattr(st, "exit_profiles", None) or {})
+                       for sid, st in by_id.items() if _is_exit_rules_study(st)}
+        er_counts: Dict[str, Dict[str, Any]] = {sid: _exit_rules_info() for sid in er_profiles}
+        session_day = _et_date(now_utc)
+        er_due: Dict[int, str] = {}
+        if er_profiles and not open_df.empty:
+            er_due = _recompute_time_stop_due(open_df, er_profiles, er_counts, store=store, gate=_gate)
+        er_entry: Dict[int, Optional[float]] = {}  # S5 leg id -> its entry price (the mark's guard)
+        er_wait_seen: Set[int] = set()  # seen S5 legs whose due time stop waited this cycle
+        er_wait_unpriced: List[int] = []  # unpriced S5 legs whose due time stop waited
         unpriced: Set[str] = set()
         # Old-quote stop exits (operator 2026-11-25), as live: an unpriced
         # leg's ATR stop may be judged and closed on the session's standing
@@ -1940,6 +2267,78 @@ def run_rule_shadow(
             if row is None:
                 missing.append(int(leg["id"]))
                 continue
+            sid = str(leg.get("study_id"))
+            if sid in er_profiles:
+                leg_id = int(leg["id"])
+                if leg_id in er_due:
+                    leg = {**dict(leg), "time_stop_due_date": er_due[leg_id]}
+                profile = _exit_profile(er_profiles[sid], leg.get("arm"))
+                counts = er_counts[sid]
+                if sym in unpriced:
+                    # Extended session, no usable bid: held, unless a price stop
+                    # fires on the standing quote; a time stop never uses it.
+                    bid = None
+                    if old_quote_book is not None and sym not in old_quote_held:
+                        if sym not in old_quote_bids:
+                            try:
+                                q_, _w = old_quote_book.peek_stop_exit(sym, not_before=old_quote_nb)
+                                old_quote_bids[sym] = _positive_finite(getattr(q_, "bid", None)) \
+                                    if q_ is not None else None
+                            except Exception:  # noqa: BLE001 - no standing quote: held
+                                old_quote_bids[sym] = None
+                        bid = old_quote_bids[sym]
+                    ex = None
+                    state = _time_stop_state(leg, profile, session_day)[0]
+                    if bid is not None:
+                        ex, _why, state = evaluate_exit_rules_leg(leg, {**dict(row), "Price": bid}, profile,
+                                                                  session_date=session_day)
+                        if ex is not None and ex.close_reason not in EXIT_RULES_OLD_QUOTE_REASONS:
+                            ex = None
+                    if ex is None:
+                        if state in (TIME_STOP_DUE, TIME_STOP_WAIT, TIME_STOP_FIRED):
+                            er_wait_unpriced.append(leg_id)
+                        elif state == TIME_STOP_CALENDAR_UNAVAILABLE:
+                            counts["time_stop_calendar_unavailable"] += 1
+                        continue
+                    summary.setdefault("ext_old_quote_stops", []).append(leg_id)
+                else:
+                    ex, _why, state = evaluate_exit_rules_leg(leg, row, profile, session_date=session_day)
+                if ex is None:
+                    if _why == STOP_SKIP_IMPLAUSIBLE_PRICE_RATIO:
+                        ratio = exit_rules_guard_blocked(leg, row, profile)
+                        if ratio is not None:
+                            _gate()
+                            try:
+                                if store.mark_guard_blocked(leg_id, price_ratio=ratio, at=now_utc):
+                                    summary["guard_blocked"] += 1
+                            except Exception as exc:  # noqa: BLE001 -- a disclosure write never stops exits
+                                logger.warning("Rule shadow: could not record the guard-blocked stop of leg %s "
+                                               "(%s).", leg_id, exc)
+                    if state == TIME_STOP_WAIT:
+                        er_wait_seen.add(leg_id)
+                    elif state == TIME_STOP_CALENDAR_UNAVAILABLE:
+                        counts["time_stop_calendar_unavailable"] += 1
+                    er_entry[leg_id] = _positive_finite(leg.get("source_entry_price"))
+                    seen.setdefault(sym, []).append(leg_id)
+                    continue
+                gross, net = leg_returns(
+                    leg.get("source_entry_price"), ex.exit_price,
+                    qty=leg.get("qty"), market_cap=leg.get("market_cap"), cost_model=cost_model,
+                )
+                _gate()
+                if store.close_leg(
+                    leg_id, exit_ts=now_utc, exit_price=ex.exit_price,
+                    close_reason=ex.close_reason, exit_cycle_id=cycle,
+                    gross_ret=gross, net_ret=net,
+                    holding_days=holding_days(_hold_from(leg), now_utc),
+                    exit_session=summary["paper_session"],
+                ):
+                    summary["closed"] += 1
+                    cbr = summary["closed_by_reason"]
+                    cbr[ex.close_reason] = cbr.get(ex.close_reason, 0) + 1
+                    if ex.close_reason == TIME_STOP_CLOSE_REASON:
+                        counts["time_stops_fired"] += 1
+                continue
             if sym in unpriced:
                 # Extended session, no usable bid: held this cycle, as the
                 # live exit is (no close at an unmeasured or stale price),
@@ -1991,7 +2390,25 @@ def run_rule_shadow(
                 cbr[ex.close_reason] = cbr.get(ex.close_reason, 0) + 1
         for sym, ids in seen.items():
             _gate()
-            summary["seen"] += int(store.mark_seen(ids, price=rows[sym].get("Price"), seen_at=now_utc) or 0)
+            er_ids = [i for i in ids if i in er_entry]
+            if not er_ids:
+                summary["seen"] += int(store.mark_seen(ids, price=rows[sym].get("Price"), seen_at=now_utc) or 0)
+                continue
+            # S5 legs: the high-water raise (behind the bad-price guard) and the
+            # time-stop waits, in the sighting's transaction.
+            px = _positive_finite(rows[sym].get("Price"))
+            raise_ids, skip_ids = _high_water_split(er_ids, er_entry, px)
+            stats: Dict[str, int] = {}
+            summary["seen"] += int(store.mark_seen(
+                ids, price=rows[sym].get("Price"), seen_at=now_utc, high_water_ids=raise_ids,
+                high_water_skip_ids=skip_ids, time_stop_wait_ids=[i for i in er_ids if i in er_wait_seen],
+                stats=stats,
+            ) or 0)
+            _add_mark_stats(er_counts, open_df, er_ids, stats)
+        if er_wait_unpriced:
+            _gate()
+            n_wait = int(store.bump_time_stop_wait(er_wait_unpriced, at=now_utc) or 0)
+            _add_unpriced_waits(er_counts, open_df, er_wait_unpriced, n_wait)
         if missing:
             _gate()
             res = store.bump_missing(missing, session_date=session_date, now=now_utc) or {}
@@ -2040,6 +2457,9 @@ def run_rule_shadow(
                                  "arms": {}, "run_recorded": False}
             if is_deferral:
                 info["deferral"] = _deferral_info()
+            is_exit_rules = _is_exit_rules_study(study)
+            if is_exit_rules:
+                info["exit_rules"] = er_counts.get(study.study_id) or _exit_rules_info()
             if _settling(study):
                 # The study's shadow read is frozen: no read uses a new leg, and
                 # its slot is free for the next queued study. Open legs still
@@ -2063,10 +2483,11 @@ def run_rule_shadow(
                 logger.warning("Rule shadow %s: paused (%s); no new legs this cycle, open legs still exit.",
                                study.study_id, why)
                 continue
-            if (is_deferral or is_sizing) and _past_hard_stop(study, now_utc):
+            if (is_deferral or is_sizing or is_exit_rules) and _past_hard_stop(study, now_utc):
                 # The read's cohort ends at the hard-stop instant: a later leg
                 # is never read. Open legs still exit (phase 1); S4's pending
-                # B deferrals resolved above.
+                # B deferrals resolved above. S5 follows S4/S6 (S2 still
+                # collects past its stop, #1553).
                 info["hard_stopped"] = HARD_STOP_REACHED
                 summary["hard_stopped"][study.study_id] = HARD_STOP_REACHED
                 continue
@@ -2119,6 +2540,8 @@ def run_rule_shadow(
             n = int(store.open_legs(legs, opened_at=now_utc, opened_cycle_id=cycle) or 0)
             info["opened"] = n
             summary["opened"] += n
+            if is_exit_rules:
+                info["exit_rules"]["legs_opened"] += n
         return summary
     except _PersistBlocked:
         logger.info("Rule shadow: may_persist() is False; stopped writing for this cycle.")
