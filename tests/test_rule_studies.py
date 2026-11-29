@@ -403,8 +403,8 @@ def test_deferral_kind_is_supported_with_its_read_and_s4_is_built():
     q = rs_mod.get_queued("s4_extended_hours_entries")
     assert q.definition is not None and q.definition.kind == rs_mod.KIND_DEFERRAL
     assert rs_mod.collection_ready(q) and rs_mod.resolve_queued(q)["reason"] is None
-    # S5 is still unbuilt (S6 is built since D2 S6 PR 2).
-    assert rs_mod.resolve_queued(rs_mod.get_queued("s5_exit_rules"))["reason"] == "collection_not_built"
+    # S6 is built since D2 S6 PR 2, S5 since D2 S5 PR 2.
+    assert rs_mod.resolve_queued(rs_mod.get_queued("s5_exit_rules"))["reason"] is None
 
 
 def test_a_queued_deferral_definition_is_validated_now_that_it_is_supported():
@@ -444,17 +444,14 @@ def test_live_deferral_multiple():
 
 def test_sizing_kind_is_supported_with_its_read_and_s6_is_built():
     """D2 S6 PR 2: the kind is in SUPPORTED_KINDS (collection, read and the
-    adoption key exist) and S6's registered definition is on the queue entry;
-    S5 stays unbuilt."""
+    adoption key exist) and S6's registered definition is on the queue entry."""
     import execution.rule_studies as rs_mod
 
     assert rs_mod.KIND_SIZING == "sizing"
-    assert rs_mod.SUPPORTED_KINDS == frozenset({rs_mod.KIND_EXIT, rs_mod.KIND_ENTRY, rs_mod.KIND_DEFERRAL,
-                                                rs_mod.KIND_SIZING})
+    assert rs_mod.KIND_SIZING in rs_mod.SUPPORTED_KINDS
     q = rs_mod.get_queued("s6_sizing")
     assert q.definition is not None and q.definition.kind == rs_mod.KIND_SIZING
     assert rs_mod.collection_ready(q) and rs_mod.resolve_queued(q)["reason"] is None
-    assert rs_mod.resolve_queued(rs_mod.get_queued("s5_exit_rules"))["reason"] == "collection_not_built"
 
 
 def test_a_queued_sizing_definition_is_validated_now_that_it_is_supported():
@@ -493,15 +490,62 @@ def test_live_probe_weight():
 
 # ── exit-rules kind (rule study S5, D2 S5 PR 1) ───────────────────────────────
 
-def test_exit_rules_kind_is_not_supported_until_its_read_exists():
+def test_exit_rules_kind_is_supported_with_its_read_and_s5_is_built():
+    """D2 S5 PR 2: the kind is in SUPPORTED_KINDS (collection and the read
+    exist; adoption is report-only until PR 3) and S5's registered definition
+    is on the queue entry. Every D2 kind is now built."""
     import execution.rule_studies as rs_mod
 
     assert rs_mod.KIND_EXIT_RULES == "exit_rules"
-    assert rs_mod.KIND_EXIT_RULES not in rs_mod.SUPPORTED_KINDS
+    assert rs_mod.SUPPORTED_KINDS == frozenset({rs_mod.KIND_EXIT, rs_mod.KIND_ENTRY, rs_mod.KIND_DEFERRAL,
+                                                rs_mod.KIND_SIZING, rs_mod.KIND_EXIT_RULES})
     q = rs_mod.get_queued("s5_exit_rules")
-    assert q.definition is None and not rs_mod.collection_ready(q)
-    assert rs_mod.resolve_queued(q)["reason"] == "collection_not_built"
+    assert q.definition is not None and q.definition.kind == rs_mod.KIND_EXIT_RULES
+    assert q.definition.multiple_at_activation is True and q.definition.status == rs_mod.STATUS_QUEUED
+    assert rs_mod.collection_ready(q) and rs_mod.resolve_queued(q)["reason"] is None
+    # Still queued (no activation record): never active, so nothing collects yet.
     assert all(st.kind != rs_mod.KIND_EXIT_RULES for st in rs_mod.active_studies())
+
+
+def test_a_queued_exit_rules_definition_is_validated_now_that_it_is_supported():
+    import dataclasses
+
+    import execution.rule_studies as rs_mod
+
+    good = rs_mod.STUDY_QUEUE[2].definition
+    bad = dataclasses.replace(good, arms={"A": 2.5, "B": 2.0, "C": 2.5})
+    q = dataclasses.replace(rs_mod.STUDY_QUEUE[2], definition=bad)
+    with pytest.raises(ValueError, match="equal multiples"):
+        rs_mod._validate_queue((*rs_mod.STUDY_QUEUE[:2], q), {s.study_id for s in rs_mod.RULE_STUDIES})
+    two = dataclasses.replace(good, exit_profiles={**good.exit_profiles,
+                                                   "B": rs_mod.ExitArmProfile(trailing=True, time_stop_sessions=20)})
+    q = dataclasses.replace(rs_mod.STUDY_QUEUE[2], definition=two)
+    with pytest.raises(ValueError, match="exactly one exit rule"):
+        rs_mod._validate_queue((*rs_mod.STUDY_QUEUE[:2], q), {s.study_id for s in rs_mod.RULE_STUDIES})
+    rs_mod._validate_queue(rs_mod.STUDY_QUEUE, {s.study_id for s in rs_mod.RULE_STUDIES})
+
+
+def test_the_s5_arm_labels_carry_no_tunable_number():
+    """Display only: the rule in words. The only number is C's registered
+    session count, taken from the definition's own constant; never a multiple
+    (k_act is shown from the payload)."""
+    import re
+
+    import execution.rule_studies as rs_mod
+
+    d = rs_mod.STUDY_QUEUE[2].definition
+    assert set(d.arm_labels) == set(d.arms)
+    nums = {m for v in d.arm_labels.values() for m in re.findall(r"\d+(?:\.\d+)?", v)}
+    assert nums == {str(rs_mod.S5_TIME_STOP_SESSIONS)}
+    assert d.exit_profiles["C"].time_stop_sessions == rs_mod.S5_TIME_STOP_SESSIONS
+    # Labels are not part of the identity.
+    assert rs_mod.definition_identity(d) == rs_mod.definition_identity(dataclasses_replace_labels(d))
+
+
+def dataclasses_replace_labels(d):
+    import dataclasses
+
+    return dataclasses.replace(d, arm_labels={})
 
 
 def test_existing_identities_are_unchanged_by_the_exit_rules_fields():

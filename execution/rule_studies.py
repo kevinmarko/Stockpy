@@ -47,9 +47,12 @@ Five kinds of study exist:
   to the signal exit and the fixed stop. All arms share one multiple, the live
   ``PAPER_PIPELINE_ATR_STOP_MULTIPLE`` in force at activation (operator answer
   1, 2026-11-29: ``multiple_at_activation``; :func:`resolve_queued` replaces
-  the nominal arms with it). Collection only so far (D2 S5 PR 1): the kind is
-  not in :data:`SUPPORTED_KINDS` and ``STUDY_QUEUE[2].definition`` is None
-  until its read exists (PR 2).
+  the nominal arms with it). Collection (D2 S5 PR 1) and the read (PR 2) are
+  built; its registered definition is ``STUDY_QUEUE[2].definition`` and it
+  activates from the queue after S6, once S2 has settled, when a slot frees
+  (never while the live multiple is unusable: ``rule_study_queue``'s
+  ``control_unavailable``). Its ADOPT is report-only until the adoption keys
+  exist (D2 S5 PR 3): ``rule_study_promotion`` records ``manual_adoption``.
 
 A study
 **pauses** (no NEW legs; existing legs still run to exit) while the live
@@ -102,9 +105,9 @@ KIND_DEFERRAL = "deferral"
 KIND_SIZING = "sizing"
 #: S5: the live exits (signal + fixed k x ATR stop) against a trailing stop and
 #: a time stop added to them (arms A/B/C, :class:`ExitArmProfile`; study
-#: automation D2, S5 plan section 2.1). Not in SUPPORTED_KINDS until its read
-#: exists (D2 S5 PR 2): every runner skips it until then, so an un-updated
-#: path never runs B or C as copies of A.
+#: automation D2, S5 plan section 2.1). A new kind, not ``exit`` with an
+#: optional field, so a path that does not know ``exit_profiles`` skips it
+#: rather than running B or C as copies of A.
 KIND_EXIT_RULES = "exit_rules"
 
 STATUS_ACTIVE = "active"
@@ -116,8 +119,9 @@ STATUS_QUEUED = "queued"
 #: promotion code exist. Every runner skips any other kind, and the queue never
 #: activates one (it would otherwise run as an exit study). D2 adds a kind here
 #: in the same PR as its code (``deferral``: D2 PR 2, with the read;
-#: ``sizing``: D2 S6 PR 2, with the read and the adoption key).
-SUPPORTED_KINDS = frozenset({KIND_EXIT, KIND_ENTRY, KIND_DEFERRAL, KIND_SIZING})
+#: ``sizing``: D2 S6 PR 2, with the read and the adoption key;
+#: ``exit_rules``: D2 S5 PR 2, with the read).
+SUPPORTED_KINDS = frozenset({KIND_EXIT, KIND_ENTRY, KIND_DEFERRAL, KIND_SIZING, KIND_EXIT_RULES})
 
 #: Queue entry states (:func:`resolved_queue`).
 QSTATE_QUEUED = "queued"
@@ -160,6 +164,11 @@ SIZING_PROBE_KEY = "PAPER_PIPELINE_PROBE_WEIGHT"
 #: takes (operator answer 1, 2026-11-29). Missing or unusable -> the entry
 #: resolves ``activation_unreadable`` (holds a slot, collects nothing).
 EXIT_RULES_MULTIPLE_KEY = "PAPER_PIPELINE_ATR_STOP_MULTIPLE"
+#: S5 arm C's time stop, in NYSE sessions after the entry session: a
+#: registered design constant (docs/experiments/s5_exit_rules.md, "Why these
+#: numbers"), not a tunable. The definition's profile and its arm label both
+#: take it from here.
+S5_TIME_STOP_SESSIONS = 20
 
 _CONTROL_TOL = 1e-9
 
@@ -554,6 +563,51 @@ STUDY_QUEUE: Tuple[QueuedStudy, ...] = (
         registered_on=date(2026, 11, 27),
         # Its control, the 2.5x ATR stop, is what S2 may change (s5_exit_rules.md, Queue).
         waits_for=("s2_atr_stop",),
+        # The registered definition (docs/experiments/s5_exit_rules.md and its
+        # 2026-11-29 notes; .claude/study_automation_d2_s5_implementation_plan.md
+        # section 2.2). ``arms`` hold the registration's nominal 2.5 for the
+        # identity only: with ``multiple_at_activation`` every arm takes k_act,
+        # the live PAPER_PIPELINE_ATR_STOP_MULTIPLE the activation record saw
+        # (resolve_queued; operator answer 1). ``activation_controls`` comes
+        # from that record, never from here.
+        definition=RuleStudy(
+            study_id="s5_exit_rules",
+            title="S5: trailing stop and time stop against the 2.5x ATR stop",
+            doc_path="docs/experiments/s5_exit_rules.md",
+            start_date=None,
+            status=STATUS_QUEUED,
+            kind=KIND_EXIT_RULES,
+            arms={"A": 2.5, "B": 2.5, "C": 2.5},
+            multiple_at_activation=True,
+            exit_profiles={
+                "A": ExitArmProfile(),                                          # control: the live exits
+                "B": ExitArmProfile(trailing=True),                             # + trailing stop
+                "C": ExitArmProfile(time_stop_sessions=S5_TIME_STOP_SESSIONS),  # + time stop
+            },
+            control_arm="A",
+            control_setting=EXIT_RULES_MULTIPLE_KEY,
+            planned_entries=120,
+            min_divergent=25,
+            hard_stop_weeks=30,
+            min_shadow_agreement=0.90,
+            min_comparable_closes=10,
+            # Bonferroni over the two treatment arms (registration line 96).
+            one_sided_alpha=0.025,
+            bootstrap_draws=10_000,
+            # The registration date (reading 9); independent of k_act.
+            bootstrap_seed=20261127,
+            extra=MappingProxyType({"record_settings": (
+                "PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED", "RULE_STUDY_MAX_UNIVERSE_SYMBOLS",
+                "PAPER_PIPELINE_TRAILING_STOP_ENABLED", "PAPER_PIPELINE_TIME_STOP_SESSIONS")}),
+            # The doc's Arms table, in words, with no multiple in the text: every
+            # arm's multiple is k_act, shown from the payload (display only; not
+            # in the identity).
+            arm_labels={
+                "A": "fixed ATR stop",
+                "B": "fixed ATR stop + trailing stop",
+                "C": f"fixed ATR stop + {S5_TIME_STOP_SESSIONS}-session time stop",
+            },
+        ),
     ),
 )
 

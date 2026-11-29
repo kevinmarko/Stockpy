@@ -10,7 +10,7 @@ Status legend: `[ ]` not started, `[~]` in progress, `[x]` done, `[-]` dropped (
 - [x] Plan revised to the answers; PR split re-done (1 → 2 → 3).
 - [x] Operator answers to the new questions N1–N4 (plan section 14.1, 2026-11-29).
 - [ ] Plan marked APPROVED.
-- [ ] Track `study-detail-queued-studies` (worktree `/home/user/wt-23`); PR 2 rebases onto it once it merges.
+- [x] Track `study-detail-queued-studies` (worktree `/home/user/wt-23`): merged as #1555 before PR 2 started; PR 2 is built on it.
 
 ## 1. PR 1: collection (S5 stays `collection_not_built`)
 Branch: `study-automation-d2-s5-pr1` (off origin/main 489eaa98, which includes #1553). Walkthrough:
@@ -48,25 +48,26 @@ Verification
 - [ ] Self-review; "Defaults changed: none" in the PR; merged; local main synced.
 
 ## 2. PR 2: read, card, switch-on
-Branch: `s5-exit-rules-read` (after PR 1; rebased onto the wt-23 fix once merged).
+Branch: `study-automation-d2-s5-pr2` (off origin/main 7c58fbcb: PR 1 #1556 and the wt-23 fix #1555). Walkthrough:
+`.claude/study_automation_d2_s5_pr2_walkthrough.md`.
 
 Code
-- [ ] `execution/rule_study_read.py`: `_build_exit_rules_report` with #1553's `_cut_at_hard_stop` /
+- [x] `execution/rule_study_read.py`: `_build_exit_rules_report` with #1553's `_cut_at_hard_stop` /
       `_hard_stop_disclosure`; verdict order; exploratory fields; `EXIT_RULES_IDENTITY_KEYS`; pending branch.
-- [ ] `scripts/rule_study_report.py`: dispatch, format (arms by rule, k_act), hard-stop line.
-- [ ] `execution/rule_study_promotion.py`: `derive_change` → `manual_adoption_only` until PR 3.
-- [ ] `execution/rule_study_queue.py`: `control_unavailable` for the kind (no `control_differs`).
-- [ ] `pilots/rule_studies.py`, `pilots/rule_study_lab.py`.
-- [ ] `webapp/`: `types.ts`, `mock.ts`, `RuleTests.tsx`, `RuleTests.test.tsx` (no fixed 2.5 in any label).
-- [ ] `execution/rule_studies.py`: `SUPPORTED_KINDS` += kind; `STUDY_QUEUE[2].definition`.
+- [x] `scripts/rule_study_report.py`: dispatch, format (arms by rule, k_act), hard-stop line.
+- [x] `execution/rule_study_promotion.py`: `derive_change` → `manual_adoption_only` until PR 3.
+- [x] `execution/rule_study_queue.py`: `control_unavailable` for the kind (no `control_differs`).
+- [x] `pilots/rule_studies.py`, `pilots/rule_study_lab.py`.
+- [x] `webapp/`: `types.ts`, `mock.ts`, `RuleTests.tsx`, `RuleTests.test.tsx` (no fixed 2.5 in any label).
+- [x] `execution/rule_studies.py`: `SUPPORTED_KINDS` += kind; `STUDY_QUEUE[2].definition`.
 
 Tests
-- [ ] New `tests/test_rule_study_read_s5.py` (incl. no early read; hard-stop cut); shown failing on origin/main.
-- [ ] Update queue (activation at 2.0 → legs at 2.0), promotion, report, pilots, lab, experiments, webapp tests.
+- [x] New `tests/test_rule_study_read_s5.py` (incl. no early read; hard-stop cut); shown failing on origin/main.
+- [x] Update queue (activation at 2.0 → legs at 2.0), promotion, report, pilots, lab, experiments, webapp tests.
 
 Docs
-- [ ] S5 dated note (collection built, activatable); README index row; RUNBOOK §3.30.
-- [ ] `docs/architecture/execution.md`, `testing.md`; `.claude/study_automation_d2_s5_pr2_walkthrough.md`.
+- [x] S5 dated note (collection built, activatable); README index row; RUNBOOK §3.30.
+- [x] `docs/architecture/execution.md`, `testing.md`; `.claude/study_automation_d2_s5_pr2_walkthrough.md`.
 
 Verification
 - [ ] Targeted tests; `--profile quick`; typecheck; vitest; mock-mode browser check (0 console errors);

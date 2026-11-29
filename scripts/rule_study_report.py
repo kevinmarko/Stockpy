@@ -121,6 +121,24 @@ w_B > 1.25 x sum w_A over the cohort, ADOPT when the bound > 0 and B's
 mirrored bound is > 0). Method: the "Sizing studies" comment in
 ``execution/rule_study_read.py``.
 
+**Exit-rules studies** (``kind="exit_rules"``, S5,
+``docs/experiments/s5_exit_rules.md``) are S2's exit read with the arms
+differing in the exit RULE: A = the live exits (signal, then the fixed ATR
+stop), B = A + a trailing stop, C = A + a time stop, every arm at k_act (the
+live ``PAPER_PIPELINE_ATR_STOP_MULTIPLE`` in force at activation). Before the
+read point it prints only the entries, legs per arm by status, the divergent
+pairs per arm, the shadow agreement, weeks, the guard disclosure and k_act.
+Read point: the first 120 entries AND 25 divergent pairs for every treatment
+arm, or the hard stop (30 weeks; the cohort cut at its instant). No early read:
+a complete cohort with an arm short of 25 waits for the hard stop. d = X - A,
+open legs marked at ``last_price``; the seeded sign-flip one-sided 97.5% lower
+bound (seed 20261127). Verdict order: SHADOW_INVALID -> UNDERPOWERED (freezes
+even with the agreement unavailable) -> pending -> ADOPT (bound > 0 and the
+arm's 5th-percentile trade no worse than A's; two ADOPTs: the higher bound) ->
+KEEP. Report-only until the adoption keys exist. A pending read prints no
+result. Method: the "Exit-rules studies" comment in
+``execution/rule_study_read.py``.
+
 Usage: python scripts/rule_study_report.py [--study s2_atr_stop] [--json]
 """
 from __future__ import annotations
@@ -243,6 +261,18 @@ from execution.rule_study_read import (  # noqa: E402,F401
     _build_sizing_report,
     _load_sizing,
     _sizing_pending_reason,
+    # D2 S5 PR 2: the S5 exit-rules read
+    EXIT_RULES_PROGRESS_KEYS,
+    EXIT_RULES_IDENTITY_KEYS,
+    _MARK_REL_TOL,
+    _EXIT_SESSIONS,
+    _is_exit_rules,
+    activation_multiple,
+    _exit_profile_dicts,
+    _exit_rules_exploratory,
+    _build_exit_rules_report,
+    _exit_rules_pending_reason,
+    _null_top_exploratory,
     _cut_at_hard_stop,
     _hard_stop_disclosure,
     _coverage_through,
@@ -311,8 +341,8 @@ from execution.rule_study_read import (  # noqa: E402,F401
     _ZERO_CLUSTER_TOL,
 )
 from execution.rule_studies import (  # noqa: E402,F401
-    KIND_DEFERRAL, KIND_ENTRY, KIND_SIZING, RULE_STUDIES, STUDY_QUEUE, RuleStudy, active_studies, get_study, is_supported_kind,
-    resolve_queued, study_starts_at,
+    KIND_DEFERRAL, KIND_ENTRY, KIND_EXIT_RULES, KIND_SIZING, RULE_STUDIES, STUDY_QUEUE, RuleStudy, active_studies,
+    get_study, is_supported_kind, resolve_queued, study_starts_at,
 )
 
 
@@ -722,6 +752,99 @@ def _format_sizing_report(rep: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _exit_rule_text(profile: Any) -> str:
+    """An exit-rules arm's rule in words, from its profile (never a number
+    other than the registered session count)."""
+    if not isinstance(profile, Mapping):
+        return "rule unavailable"
+    parts = ["signal exit, fixed ATR stop"]
+    if profile.get("trailing"):
+        parts.append("trailing stop")
+    if profile.get("time_stop_sessions"):
+        parts.append(f"{profile['time_stop_sessions']}-session time stop")
+    return " + ".join(parts)
+
+
+def _format_exit_rules_report(rep: Dict[str, Any]) -> str:
+    """An exit-rules study (S5). Before the read point: progress only
+    (entries, legs per arm by status, divergent pairs, the agreement, weeks,
+    the guard disclosure, k_act). While the read pends or is not frozen
+    nothing measured is printed (the results are None then)."""
+    k = rep.get("activation_multiple")
+    profiles = rep.get("exit_profiles") or {}
+    ctl = rep["control_arm"]
+    lines = [
+        f"{rep['title']}  ({rep['study_id']}, doc {rep['doc_path']})",
+        f"Start {rep['start_date']}, today {rep['today_et']} ET, {rep['weeks_elapsed']} of "
+        f"{rep['hard_stop_weeks']} weeks. Every arm stops at k_act {'n/a' if k is None else f'{k:g}'} x ATR "
+        "(the live multiple in force at activation). Report-only.",
+    ]
+    for arm in sorted(rep.get("arms") or {}):
+        role = "control" if arm == ctl else "treatment"
+        lines.append(f"  arm {arm} ({role}): {_exit_rule_text(profiles.get(arm))}")
+    lines.append(f"Entries with legs: {rep['entries']} / {rep['planned_entries']} planned.")
+    for arm, c in sorted((rep.get("legs_per_arm") or {}).items()):
+        share = (rep.get("row_lost_share") or {}).get(arm)
+        lines.append(f"  arm {arm}: {c['total']} legs ({c['open']} open, {c['closed']} closed, "
+                     f"{c['row_lost']} row_lost{'' if share is None else f', {share:.0%}'})")
+    for arm, n in sorted((rep.get("divergent_pairs_in_cohort") or {}).items()):
+        lines.append(f"  divergent pairs {arm} vs {ctl}: {n} / {rep['min_divergent']} needed")
+    gb = rep.get("guard_blocked_per_arm")
+    if gb and any(c.get("legs") for c in gb.values()):
+        parts = [f"{arm} {c['legs']} legs ({c['cohort']} in cohort"
+                 + (f", {c['cohort_pairs']} pairs vs {ctl}" if "cohort_pairs" in c else "") + ")"
+                 for arm, c in sorted(gb.items())]
+        lines.append("  stop blocked by the >50% bad-price guard (held, not a stop; kept in d): " + "; ".join(parts))
+    ag = rep.get("shadow_agreement") or {}
+    if ag.get("rate") is None:
+        lines.append(f"Shadow agreement: unavailable ({ag.get('reason')}).")
+    else:
+        lines.append(f"Shadow agreement: {ag['rate']:.1%} ({ag['matches']}/{ag['comparable']}, "
+                     f"threshold {ag['threshold']:.0%}).")
+    if rep.get("data_unavailable"):
+        lines.append(f"DATA UNAVAILABLE: {rep['data_unavailable']}. Nothing computed or frozen; rerun.")
+    if not rep["read_point"]:
+        lines.append("Read point not reached: progress only (no differences, no verdict).")
+        return "\n".join(lines)
+    lines.append(f"READ POINT ({rep['read_point_reason']}); cohort {rep.get('cohort_entries')} entries.")
+    lines.extend(_hard_stop_lines(rep))
+    if rep.get("read_pending"):
+        lines.append(f"  READ PENDING, not frozen: {rep['read_pending']}. The next run tries again.")
+    if rep.get("frozen_read_path"):
+        lines.append(f"  Frozen read of {rep['today_et']} ET ({rep['frozen_read_path']}); later runs print this read.")
+    if rep.get("frozen_read_error"):
+        lines.append(f"  WARNING: {rep['frozen_read_error']}")
+    for arm, r in sorted((rep.get("results") or {}).items()):
+        lines.append(
+            f"  arm {arm} vs {ctl} ({_exit_rule_text(r.get('exit_profile'))}, x{r['multiple']:g}): pairs {r['pairs']}, "
+            f"divergent {r['divergent']}, mean d {_fmt_pct(r['mean_d'])}, {r['lower_bound_level']:.1%} lower bound "
+            f"{_fmt_pct(r['lower_bound'])} ({r['clusters']} week clusters"
+            + (f"; {r['inference_note']}" if r.get("inference_note") else "") + ")")
+        lines.append(f"    p5 arm {_fmt_pct(r['p5_arm'])} vs control {_fmt_pct(r['p5_control'])}; dropped "
+                     f"{r['dropped']}; marked to market {r['marked_to_market']}")
+        x = r.get("exploratory") or {}
+        rate = x.get("divergence_rate")
+        hold_x, hold_a = x.get("mean_holding_days_arm"), x.get("mean_holding_days_control")
+        lines.append(
+            "    exploratory (never changes the verdict): divergence rate "
+            f"{'n/a' if rate is None else f'{rate:.0%}'}, mean holding days {'n/a' if hold_x is None else f'{hold_x:.1f}'} "
+            f"vs {'n/a' if hold_a is None else f'{hold_a:.1f}'}")
+        if r.get("row_lost_warning"):
+            lines.append(f"    WARNING: row_lost above {ROW_LOST_WARN_SHARE:.0%} of legs.")
+        lines.append(f"    verdict: {r['verdict']} ({r['verdict_reason']})")
+    x = rep.get("exploratory") or {}
+    for arm, a in sorted((x.get("per_arm") or {}).items()):
+        lines.append(f"  exploratory arm {arm}: closes by session {a.get('closes_by_exit_session')}, close reasons "
+                     f"{a.get('close_reasons')}, time stops {a.get('time_stops')} (waits "
+                     f"{a.get('time_stop_wait_cycles')} cycles), mark guard skips {a.get('mark_guard_skips')}")
+    for arm, m in sorted((x.get("non_divergent_pairs_marks_differ") or {}).items()):
+        lines.append(f"  marks check {arm} vs {ctl}: {m.get('differ')} of {m.get('compared')} non-divergent pairs "
+                     f"differ ({m.get('unknown')} unknown; should be 0)")
+    if rep.get("recommended_arm"):
+        lines.append(f"Recommended arm: {rep['recommended_arm']} ({rep.get('adoption_note')}).")
+    return "\n".join(lines)
+
+
 def _hard_stop_lines(rep: Dict[str, Any], *, sessions: bool = False) -> List[str]:
     """The hard-stop cohort disclosure (S4/S6, batch review 11; S2/S3, operator
     2026-11-29); none before it. ``sessions``: an entry study (S3) or its
@@ -738,6 +861,8 @@ def _hard_stop_lines(rep: Dict[str, Any], *, sessions: bool = False) -> List[str
 
 
 def format_report(rep: Dict[str, Any]) -> str:
+    if rep.get("kind") == KIND_EXIT_RULES:
+        return _format_exit_rules_report(rep)
     if rep.get("kind") == KIND_SIZING:
         return _format_sizing_report(rep)
     if rep.get("kind") == KIND_DEFERRAL:

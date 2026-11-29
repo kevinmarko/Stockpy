@@ -39,7 +39,7 @@ import {
   type ReadableStudy,
 } from "../components/RuleStudiesPanel";
 import { Button, ErrorState, InfoTip, Input, Loading, Notice, Table } from "../components/ui";
-import { fmtRuleValue } from "../ruleStudyRules";
+import { exitRuleText, fmtRuleValue } from "../ruleStudyRules";
 
 /**
  * Rule Tests -- the pre-registered paper rule studies (docs/experiments/), one screen.
@@ -483,7 +483,9 @@ function StudyPane({
               ? "Extended-hours entries deferred to the open, shadow ledger (report-only)"
               : s.kind === "sizing"
                 ? "Position sizing (live Kelly weight vs the flat probe weight), shadow ledger"
-                : s.kind}
+                : s.kind === "exit_rules"
+                  ? "Exit rules (the live exits vs a trailing stop and a time stop added to them), shadow ledger (report-only)"
+                  : s.kind}
         {" · "}
         <span style={MONO}>{s.doc_path}</span>
       </div>
@@ -714,6 +716,7 @@ function ReadPointChecklist({ study: s }: { study: ReadableStudy }) {
   const isEntry = s.kind === "entry";
   const isDeferral = s.kind === "deferral";
   const isSizing = s.kind === "sizing";
+  const isExitRules = s.kind === "exit_rules";
   return (
     <div data-testid={`rule-tests-checklist-${s.study_id}`}>
       <h4 style={{ fontSize: "var(--t-caption)", textTransform: "uppercase", letterSpacing: "0.05em", color: theme.textSecondary, margin: "0 0 var(--s-2)" }}>
@@ -764,7 +767,13 @@ function ReadPointChecklist({ study: s }: { study: ReadableStudy }) {
             return (
               <Meter
                 key={arm}
-                label={isSizing ? `Divergent entries, arm ${arm} (the two weights differ)` : `Divergent pairs, arm ${arm} (${p.arms[arm]}×)`}
+                label={
+                  isSizing
+                    ? `Divergent entries, arm ${arm} (the two weights differ)`
+                    : isExitRules
+                      ? `Divergent pairs, arm ${arm} (${exitRuleText(p.exit_profiles?.[arm])})`
+                      : `Divergent pairs, arm ${arm} (${p.arms[arm]}×)`
+                }
                 value={v ?? null}
                 max={p.min_divergent ?? null}
                 text={`${v} of ${p.min_divergent} needed`}
@@ -836,6 +845,7 @@ function ArmTable({ study: s, detail }: { study: ReadableStudy; detail: RuleStud
   const isEntry = s.kind === "entry";
   const isDeferral = s.kind === "deferral";
   const isSizing = s.kind === "sizing";
+  const isExitRules = s.kind === "exit_rules";
   // F3 disclosure: an exit study's progress carries the key (null when the legs are unreadable).
   const showGuard = !isEntry && pr.guard_blocked_per_arm !== undefined;
   const reason = s.read_state === "data_unavailable" && s.read_state_detail ? s.read_state_detail : "progress unreadable";
@@ -891,7 +901,9 @@ function ArmTable({ study: s, detail }: { study: ReadableStudy; detail: RuleStud
                         ? isControl
                           ? "the live weight (Kelly where positive, else the probe)"
                           : "the flat probe weight, as live applies it"
-                        : `${p.arms[arm]}× ATR stop`}
+                        : isExitRules
+                          ? `signal exit, ${exitRuleText(p.exit_profiles?.[arm])} at ${p.arms[arm]}× ATR`
+                          : `${p.arms[arm]}× ATR stop`}
                 </td>
                 <td className="num">{cell(legs?.open)}</td>
                 <td className="num">{cell(legs?.closed)}</td>
@@ -956,12 +968,12 @@ function fmtCap(v: number | null | undefined): string {
 
 /** The column an arm's own value goes in, per study kind. S4/S6 arms share one live exit rule, so
  *  their value is what the registry's `arm_labels` say the arm does, never an ATR multiple. */
-const ARM_VALUE_HEADER: Record<string, string> = { exit: "ATR stop", deferral: "Entry", sizing: "Weight" };
+const ARM_VALUE_HEADER: Record<string, string> = { exit: "ATR stop", deferral: "Entry", sizing: "Weight", exit_rules: "Exit rule" };
 
 function armValue(kind: string, a: RuleStudyDetailResponse["arms"][number]): string {
   if (kind === "exit") return a.atr_stop_multiple == null ? "unavailable" : `${a.atr_stop_multiple}×`;
   if (a.label) return a.label;
-  if (kind === "deferral" || kind === "sizing") return unavailable("no arm label in the registry");
+  if (kind === "deferral" || kind === "sizing" || kind === "exit_rules") return unavailable("no arm label in the registry");
   return a.atr_stop_multiple == null ? "unavailable" : `${a.atr_stop_multiple}× ATR stop`;
 }
 
@@ -970,8 +982,15 @@ function armValue(kind: string, a: RuleStudyDetailResponse["arms"][number]): str
  * studies (S3) their entry rules, deferral (S4) and sizing (S6) studies what each arm does in words
  * (`label`). Used by an active study's pane and by a queued study's pane alike.
  */
+/** An exit-rules (S5) arm's multiple: k_act once active; before activation, what it will be (never a fixed value). */
+function armMultiple(a: RuleStudyDetailResponse["arms"][number]): string {
+  if (a.atr_stop_multiple != null) return `${a.atr_stop_multiple}×`;
+  return a.multiple_note ?? "unavailable";
+}
+
 export function ArmsTab({ kind, studyId, detail }: { kind: string; studyId: string; detail: RuleStudyDetailResponse }) {
   const isEntry = kind === "entry";
+  const isExitRules = kind === "exit_rules";
   if (detail.arms.length === 0) {
     return (
       <div className="empty" data-testid={`rule-tests-armdefs-empty-${studyId}`}>
@@ -999,6 +1018,7 @@ export function ArmsTab({ kind, studyId, detail }: { kind: string; studyId: stri
                 {ARM_VALUE_HEADER[kind] ?? "Arm rule"}
               </th>
             )}
+            {isExitRules && <th style={{ textAlign: "left" }}>ATR stop multiple</th>}
             <th style={{ textAlign: "left" }}>The one difference</th>
           </tr>
         </thead>
@@ -1026,6 +1046,7 @@ export function ArmsTab({ kind, studyId, detail }: { kind: string; studyId: stri
                   {armValue(kind, a)}
                 </td>
               )}
+              {isExitRules && <td data-testid={`rule-tests-armmultiple-${studyId}-${a.arm}`}>{armMultiple(a)}</td>}
               <td style={{ color: theme.textSecondary }}>{a.is_control
                   ? isEntry
                     ? (controlRuleLabel(a.entry_rules) === "no-caps control" ? "no-caps control" : `control: ${controlRuleLabel(a.entry_rules)}`)
@@ -1039,7 +1060,9 @@ export function ArmsTab({ kind, studyId, detail }: { kind: string; studyId: stri
         Arm values are pre-registered and read-only. Changing one is a docs and code change.
         {kind === "deferral" || kind === "sizing"
           ? " Both arms exit on the same live rule (signal exit, then the live ATR stop)."
-          : ""}
+          : isExitRules
+            ? " Every arm keeps the signal exit and shares one ATR stop multiple, the live value in force at activation; each treatment arm adds one exit rule."
+            : ""}
       </p>
     </div>
   );
@@ -1170,6 +1193,7 @@ const PREREG_LABELS: Record<string, string> = {
   one_sided_alpha: "One-sided alpha",
   bootstrap_draws: "Bootstrap draws",
   bootstrap_seed: "Bootstrap seed",
+  activation_multiple: "ATR stop multiple at activation (k_act, every arm)",
 };
 
 function PreregTab({
@@ -1202,6 +1226,17 @@ function PreregTab({
               {Object.entries(s.preregistered.arms).map(([a, m]) => `${a}=${m}`).join(", ")}
             </td>
           </tr>
+          {s.kind === "exit_rules" && s.preregistered.exit_profiles ? (
+            <tr data-testid={`rule-tests-prereg-exit-rules-${s.study_id}`}>
+              <td style={{ color: theme.textSecondary }}>Exit rules (signal exit first)</td>
+              <td style={{ ...MONO, textAlign: "right" }}>
+                {Object.keys(s.preregistered.arms)
+                  .sort()
+                  .map((a) => `${a}: ${exitRuleText(s.preregistered.exit_profiles?.[a])}`)
+                  .join("; ")}
+              </td>
+            </tr>
+          ) : null}
           {rows.map(([k, v]) => (
             <tr key={k}>
               <td style={{ color: theme.textSecondary }}>{k}</td>
@@ -1242,7 +1277,7 @@ function PreregTab({
 
 function ResultsTab({ study: s }: { study: ReadableStudy }) {
   if (s.read_state === "frozen") {
-    if (s.kind === "exit") return <FrozenResults study={s} />;
+    if (s.kind === "exit" || s.kind === "exit_rules") return <FrozenResults study={s} />;
     return (
       <Notice variant="info">
         The read is frozen. This screen shows verdicts for exit studies only so far; the frozen read for this study is in{" "}
@@ -1418,6 +1453,9 @@ function LiveSettingsCard({ studies }: { studies: RuleStudy[] }) {
                       </>
                     )}
                     {s.kind === "deferral" ? " (recorded only: both arms stop at the live value; never paused on)" : null}
+                    {s.kind === "exit_rules"
+                      ? " (every arm stops at the value in force at activation; paused when the live value differs from it)"
+                      : null}
                   </div>
                 ) : null}
                 {p && s.kind === "entry" ? <EntryRulesCheck study={s} /> : null}

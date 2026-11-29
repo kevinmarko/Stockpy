@@ -11,7 +11,7 @@ import { MOCK_MODE } from "./mockMode";
 import { ApiError, ForecastBackfillConflictError, JobConflictError, JobsListResponse } from "./types";
 import type {
   DiagnosticCard, DiagnosticsIndex, ExperimentCurvePoint, ExperimentDetail, ExperimentRow, ExperimentTrade, ExperimentsSnapshot,
-  M1Block, M1Blinding, RuleStudyQueueRow, RuleStudySlots,
+  M1Block, M1Blinding, RuleStudyPreregistered, RuleStudyQueueRow, RuleStudySlots,
 } from "./types"; // FE-2
 import type { EntryDecisionComparison, EntryDecisionGroup, EntryDecisionsResponse, RuleStudiesResponse, RuleStudy, RuleStudySampleEta, SampleEtaRow, RuleStudyDetailResponse, RuleStudyEntryRow, RuleStudyPromotionsResponse, RuleStudyRollbackResult, ForwardTestSnapshot, KellyPace, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
   RetrospectiveTradeRecord,
@@ -9811,8 +9811,8 @@ const RS_READ_POINT_PROGRESS: RuleStudy["progress"] = {
 const RS_FROZEN_PATH = "~/.stockpy_local/output/rule_studies/s2_atr_stop_read.json";
 
 // ── The rule-study queue (pilots/rule_studies.py::queue_block; D1 PR 3) ──
-// Default = the live shape after D2 PR 2: S2 and S3 hold both slots; S4 heads the queue, built
-// and waiting only for a slot; S6 and S5 (no collection code yet) wait behind it (strict order).
+// Default = the live shape after D2 S5 PR 2: S2 and S3 hold both slots; S4 heads the queue, built
+// and waiting only for a slot; S6 and S5 (both built too) wait behind it (strict order).
 function rsQueueRow(over: Partial<RuleStudyQueueRow> & Pick<RuleStudyQueueRow, "study_id" | "position">): RuleStudyQueueRow {
   return {
     title: over.study_id,
@@ -9840,8 +9840,9 @@ const RS_QUEUE_DEFAULT: RuleStudyQueueRow[] = [
   // S6 is built (D2 S6 PR 2): only the strict order holds it.
   rsQueueRow({ ...RS_Q_S6, reason: "queued_behind:s4_extended_hours_entries",
     reasons: ["queued_behind:s4_extended_hours_entries"] }),
-  rsQueueRow({ ...RS_Q_S5, reason: "queued_behind:s4_extended_hours_entries; collection_not_built",
-    reasons: ["queued_behind:s4_extended_hours_entries", "collection_not_built"] }),
+  // S5 is built (D2 S5 PR 2): only the strict order holds it.
+  rsQueueRow({ ...RS_Q_S5, reason: "queued_behind:s4_extended_hours_entries",
+    reasons: ["queued_behind:s4_extended_hours_entries"] }),
 ];
 
 const RS_SLOTS_DEFAULT: RuleStudySlots = {
@@ -9870,8 +9871,7 @@ export const MOCK_RULE_STUDY_QUEUES = {
       rsQueueRow({ ...RS_Q_S4, state: "active", activated_at: "2027-05-07T22:15:00+00:00", start_date: "2027-05-08",
         controls_in_force: { PAPER_PIPELINE_ATR_STOP_MULTIPLE: 2.5, PAPER_PIPELINE_PROBE_WEIGHT: 0.02 } }),
       rsQueueRow({ ...RS_Q_S6, reason: "waiting_for_slot", reasons: ["waiting_for_slot"] }),
-      rsQueueRow({ ...RS_Q_S5, reason: "queued_behind:s6_sizing; collection_not_built",
-        reasons: ["queued_behind:s6_sizing", "collection_not_built"] }),
+      rsQueueRow({ ...RS_Q_S5, reason: "queued_behind:s6_sizing", reasons: ["queued_behind:s6_sizing"] }),
     ],
     slots: { max: 2, held: 2, over_cap: false, holders: [
       { study_id: "s3_entry_rules", why: "collecting (no_frozen_read)" },
@@ -9897,12 +9897,24 @@ export const MOCK_RULE_STUDY_QUEUES = {
       rsQueueRow({ ...RS_Q_S4, state: "activation_unreadable", reason: "JSONDecodeError: Expecting value: line 1 column 1 (char 0)",
         reasons: ["JSONDecodeError: Expecting value: line 1 column 1 (char 0)"] }),
       rsQueueRow({ ...RS_Q_S6, reason: "waiting_for_slot", reasons: ["waiting_for_slot"] }),
-      rsQueueRow({ ...RS_Q_S5, reason: "queued_behind:s6_sizing; collection_not_built", reasons: ["queued_behind:s6_sizing", "collection_not_built"] }),
+      rsQueueRow({ ...RS_Q_S5, reason: "queued_behind:s6_sizing", reasons: ["queued_behind:s6_sizing"] }),
     ],
     slots: { max: 2, held: 2, over_cap: false, holders: [
       { study_id: "s3_entry_rules", why: "collecting (read_unreadable (JSONDecodeError))" },
       { study_id: "s4_extended_hours_entries", why: "activation_unreadable: JSONDecodeError: Expecting value: line 1 column 1 (char 0)" },
     ] },
+  },
+  /** S5 heads the queue with every slot free (S4's and S6's reads frozen, S2 settled), but the live
+   *  ATR multiple is 0 (stops off): it is held, never activated with nothing to take (operator N4). */
+  control_unavailable: {
+    ...ruleStudiesPayload([]),
+    queue: [
+      rsQueueRow({ ...RS_Q_S4, state: "active", activated_at: "2027-05-07T22:15:00+00:00", start_date: "2027-05-08" }),
+      rsQueueRow({ ...RS_Q_S6, state: "active", activated_at: "2027-09-03T22:15:00+00:00", start_date: "2027-09-04" }),
+      rsQueueRow({ ...RS_Q_S5, reason: "control_unavailable:PAPER_PIPELINE_ATR_STOP_MULTIPLE=0.0",
+        reasons: ["control_unavailable:PAPER_PIPELINE_ATR_STOP_MULTIPLE=0.0"] }),
+    ],
+    slots: { max: 2, held: 0, over_cap: false, holders: [] },
   },
   unavailable: { ...ruleStudiesPayload([]), queue: null, slots: null,
     queue_error: "queue unavailable: PermissionError: [Errno 13] Permission denied: 'rule_studies'" },
@@ -10101,6 +10113,86 @@ export function s6Study(over: Partial<RuleStudy>): RuleStudy {
   };
 }
 
+/** S5's registered exit rules (the definition's `exit_profiles`; the 20 is C's registered session count). */
+const RS_S5_PROFILES: NonNullable<RuleStudyPreregistered["exit_profiles"]> = {
+  A: { trailing: false, time_stop_sessions: null },
+  B: { trailing: true, time_stop_sessions: null },
+  C: { trailing: false, time_stop_sessions: 20 },
+};
+
+/** S5 (exit-rules study, D2 S5): active once S4's read froze and S2 had settled, beside S6. Every arm
+ *  stops at k_act = 2.0, the live multiple the activation record saw (not the registration's 2.5).
+ *  Its progress is the exit block (counts, divergent pairs, the guard disclosure, the agreement) plus
+ *  the hard stop and k_act: no close reason, mark, wait or result before the read. */
+export function s5Study(over: Partial<RuleStudy>): RuleStudy {
+  return {
+    study_id: "s5_exit_rules",
+    title: "S5: trailing stop and time stop against the 2.5x ATR stop",
+    doc_path: "docs/experiments/s5_exit_rules.md",
+    status: "active",
+    kind: "exit_rules",
+    preregistered: {
+      start_date: "2027-11-06",
+      rebased_at: null,
+      starts_at: "2027-11-06T04:00:00+00:00",
+      arms: { A: 2, B: 2, C: 2 },
+      control_arm: "A",
+      control_setting: "PAPER_PIPELINE_ATR_STOP_MULTIPLE",
+      exit_profiles: RS_S5_PROFILES,
+      multiple_at_activation: true,
+      activation_multiple: 2,
+      planned_entries: 120,
+      min_divergent: 25,
+      hard_stop_weeks: 30,
+      min_shadow_agreement: 0.9,
+      min_comparable_closes: 10,
+      one_sided_alpha: 0.025,
+      bootstrap_draws: 10000,
+      bootstrap_seed: 20261127,
+    },
+    live_control_value: 2,
+    entry_rules_check: null,
+    paused: false,
+    pause_reason: null,
+    read_state: "collecting",
+    read_state_detail: null,
+    progress: {
+      entries: 34,
+      legs_per_arm: {
+        A: { open: 30, closed: 4, row_lost: 0, total: 34 },
+        B: { open: 26, closed: 8, row_lost: 0, total: 34 },
+        C: { open: 30, closed: 4, row_lost: 0, total: 34 },
+      },
+      // Honest: C has not diverged yet (no leg has reached its time stop).
+      divergent_pairs_in_cohort: { B: 5, C: 0 },
+      guard_blocked_per_arm: {
+        A: { legs: 0, cohort: 0 },
+        B: { legs: 0, cohort: 0, cohort_pairs: 0 },
+        C: { legs: 0, cohort: 0, cohort_pairs: 0 },
+      },
+      weeks_elapsed: 3.1,
+      row_lost_share: { A: 0, B: 0, C: 0 },
+      shadow_agreement: {
+        rate: null,
+        matches: 4,
+        comparable: 4,
+        excluded_non_rule_close: 0,
+        pending_today: 0,
+        threshold: 0.9,
+        min_comparable: 10,
+        reason: "4 comparable closes < 10 needed",
+      },
+      read_point: false,
+      read_point_reason: null,
+      hard_stop: false,
+      activation_multiple: 2,
+    },
+    sample_eta: null,
+    frozen_read: null,
+    ...over,
+  };
+}
+
 const RS_DETAIL_WITHHELD =
   "Before the frozen read, an entry shows only how many of its legs are open, closed or lost, never which arm closed (pre-registration: no peeking).";
 
@@ -10120,6 +10212,23 @@ const RS_S6_ARMS: RuleStudyDetailResponse["arms"] = [
   { arm: "B", is_control: false, atr_stop_multiple: null, label: "flat paper probe", entry_rules: null,
     differs_by: "flat paper probe (control: Kelly weight)" },
 ];
+
+// S5 arm rows: labelled by rule, with the multiple k_act once active (real for every arm). Queued, the
+// multiple is not known yet: null with the note naming today's live value, never the nominal 2.5.
+const RS_S5_LABELS = { A: "fixed ATR stop", B: "fixed ATR stop + trailing stop", C: "fixed ATR stop + 20-session time stop" };
+function rsS5Arms(k: number | null, note: string | null = null): RuleStudyDetailResponse["arms"] {
+  return (["A", "B", "C"] as const).map((arm) => ({
+    arm, is_control: arm === "A", atr_stop_multiple: k, label: RS_S5_LABELS[arm], entry_rules: null,
+    differs_by: arm === "A" ? null : `${RS_S5_LABELS[arm]} (control: ${RS_S5_LABELS.A})`,
+    ...(note ? { multiple_note: note } : {}),
+  }));
+}
+
+/** An S5 entry before the read: every arm opens at once, so the arms are shown; the leg counts are
+ *  withheld (a closed treatment leg beside an open control names a divergent pair). */
+function s5Entry(symbol: string, entry_ts: string | null): RuleStudyEntryRow {
+  return { symbol, entry_ts, arms_with_leg: ["A", "B", "C"], counts: null, per_arm: null };
+}
 
 /** An S4 entry before the read: symbol and time only. Which arms have a leg and the leg counts
  *  are withheld (null) -- B opens only when the BUY still stands, so they would show which
@@ -10160,6 +10269,61 @@ const RS_DETAIL_S4_ACTIVE: RuleStudyDetailResponse = {
   rebased_at: null,
   starts_at: "2027-05-08T04:00:00+00:00",
   excluded_before_start: 0,
+};
+
+/** S5 activated (lab_s5_active), collecting, pre-freeze: counts and per-arm status withheld. */
+const RS_DETAIL_S5_ACTIVE: RuleStudyDetailResponse = {
+  generated_at: RS_GENERATED_AT,
+  study_id: "s5_exit_rules",
+  error: null,
+  title: "S5: trailing stop and time stop against the 2.5x ATR stop",
+  kind: "exit_rules",
+  status: "active",
+  queue_entry: { ...rsQueueRow({ ...RS_Q_S5, state: "active", activated_at: "2027-11-05T23:15:00+00:00", start_date: "2027-11-06",
+    controls_in_force: { PAPER_PIPELINE_ATR_STOP_MULTIPLE: 2, PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED: true,
+      RULE_STUDY_MAX_UNIVERSE_SYMBOLS: 400, PAPER_PIPELINE_TRAILING_STOP_ENABLED: null, PAPER_PIPELINE_TIME_STOP_SESSIONS: null } }) },
+  not_collecting_reason: null,
+  arms_unavailable_reason: null,
+  read_state: "collecting",
+  per_arm_outcomes_visible: false,
+  withheld_reason:
+    "Before the frozen read, an entry shows only its symbol, entry time and that every arm has a leg. A trailing or time stop can only close a leg at or before the control's exit, so how many of an entry's legs are open or closed would show which entries diverged and how, before the read; those counts stay withheld with every per-arm status (pre-registration: no peeking; progress shows only the registered per-arm counts and divergent totals).",
+  withheld_fields: ["counts", "per_arm"],
+  arms: rsS5Arms(2),
+  entries: [
+    s5Entry("CRAI", "2027-11-08T15:05:00+00:00"), s5Entry("NXST", "2027-11-09T21:35:00+00:00"),
+    s5Entry("STX", "2027-11-10T15:20:00+00:00"), s5Entry("FIX", "2027-11-11T13:10:00+00:00"),
+    // A leg with no entry time (honest null) renders "unavailable", not a fake date.
+    s5Entry("PK", null),
+  ],
+  entries_error: null,
+  amendments: [{ title: "2026-11-29: collection and read built, activatable", date: "2026-11-29" }],
+  amendments_error: null,
+  doc_path: "docs/experiments/s5_exit_rules.md",
+  rebased_at: null,
+  starts_at: "2027-11-06T04:00:00+00:00",
+  excluded_before_start: 0,
+};
+
+/** S6 activated (lab_s5_active), collecting, pre-freeze: counts shown (both legs are one shared
+ *  leg), per-arm status withheld; its weights are never in this payload. */
+const RS_DETAIL_S6_ACTIVE: RuleStudyDetailResponse = {
+  ...RS_DETAIL_S5_ACTIVE,
+  study_id: "s6_sizing",
+  title: "S6: Kelly lower-bound weight against the flat probe weight",
+  kind: "sizing",
+  queue_entry: { ...rsQueueRow({ ...RS_Q_S6, state: "active", activated_at: "2027-09-03T22:15:00+00:00", start_date: "2027-09-04" }) },
+  withheld_reason:
+    "Before the frozen read, an entry shows only how many of its legs are open, closed or lost, never which arm closed. Both arms are the same leg at different weights; the weights and each entry's divergence stay out until the read (pre-registration: no peeking; progress shows only the divergent count).",
+  withheld_fields: ["per_arm"],
+  arms: RS_S6_ARMS,
+  entries: [
+    { symbol: "CRAI", entry_ts: "2027-09-07T15:05:00+00:00", arms_with_leg: ["A", "B"], counts: { open: 2, closed: 0, row_lost: 0 }, per_arm: null },
+    { symbol: "NXST", entry_ts: "2027-09-08T15:35:00+00:00", arms_with_leg: ["A", "B"], counts: { open: 0, closed: 2, row_lost: 0 }, per_arm: null },
+  ],
+  amendments: [{ title: "2026-11-28: collection built, activatable", date: "2026-11-28" }],
+  doc_path: "docs/experiments/s6_sizing.md",
+  starts_at: "2027-09-04T04:00:00+00:00",
 };
 
 /** A queue entry that is not collecting: no legs exist, so `entries` is null (never []) and
@@ -10209,13 +10373,14 @@ export const MOCK_RULE_STUDY_DETAIL: Record<string, RuleStudyDetailResponse> = {
     not_collecting_reason: "Queued at position 2: not collecting. No shadow legs exist until the daily rule-evidence run activates it.",
     arms: RS_S6_ARMS,
   }),
-  /** Queued with no registered definition yet: no arms at all (never invented). */
+  /** Queued behind S4 (the default `lab` mock): its registered arms, the multiple not known until
+   *  activation (null + a note naming today's live value), null entries. */
   s5_exit_rules: rsQueuedDetail({
-    study_id: "s5_exit_rules", title: RS_Q_S5.title, doc_path: RS_Q_S5.doc_path,
-    queue_entry: rsQueueRow({ ...RS_Q_S5, reason: "queued_behind:s6_sizing; collection_not_built",
-      reasons: ["queued_behind:s6_sizing", "collection_not_built"] }),
+    study_id: "s5_exit_rules", title: RS_Q_S5.title, kind: "exit_rules", doc_path: RS_Q_S5.doc_path,
+    queue_entry: rsQueueRow({ ...RS_Q_S5, reason: "queued_behind:s4_extended_hours_entries",
+      reasons: ["queued_behind:s4_extended_hours_entries"] }),
     not_collecting_reason: "Queued at position 3: not collecting. No shadow legs exist until the daily rule-evidence run activates it.",
-    arms_unavailable_reason: "collection_not_built: the study has no registered definition yet",
+    arms: rsS5Arms(null, "the live PAPER_PIPELINE_ATR_STOP_MULTIPLE at activation (now 2.5)"),
   }),
   s2_atr_stop: {
     generated_at: RS_GENERATED_AT,
@@ -10278,14 +10443,34 @@ export const MOCK_RULE_STUDY_DETAIL: Record<string, RuleStudyDetailResponse> = {
 };
 
 export const MOCK_RULE_STUDY_DETAIL_S4_QUEUED = RS_DETAIL_S4_QUEUED;
+/** The activated S5 / S6 details of `lab_s5_active` (the default details have them queued). */
+export const MOCK_RULE_STUDY_DETAIL_S5_ACTIVE = RS_DETAIL_S5_ACTIVE;
+export const MOCK_RULE_STUDY_DETAIL_S6_ACTIVE = RS_DETAIL_S6_ACTIVE;
+/** A queue entry with no registered definition (an older registry): no arms at all (never invented). */
+export const MOCK_RULE_STUDY_DETAIL_NO_DEFINITION = rsQueuedDetail({
+  study_id: "s5_exit_rules", title: RS_Q_S5.title, doc_path: RS_Q_S5.doc_path,
+  queue_entry: rsQueueRow({ ...RS_Q_S5, reason: "queued_behind:s6_sizing; collection_not_built",
+    reasons: ["queued_behind:s6_sizing", "collection_not_built"] }),
+  not_collecting_reason: "Queued at position 3: not collecting. No shadow legs exist until the daily rule-evidence run activates it.",
+  arms_unavailable_reason: "collection_not_built: the study has no registered definition yet",
+});
 
 // Rule Tests mock scenario (localStorage):
 //   localStorage.setItem("stockpy.mock.rule_studies_s4_active", "1")  // S2 + S4 (activated) cards; S6 queued
 //   localStorage.removeItem("stockpy.mock.rule_studies_s4_active")   // back to S2 + S3, S4 queued
+//   localStorage.setItem("stockpy.mock.rule_studies_s5_active", "1")  // S6 + S5 (activated) cards
 const RULE_STUDIES_S4_ACTIVE_KEY = "stockpy.mock.rule_studies_s4_active";
+const RULE_STUDIES_S5_ACTIVE_KEY = "stockpy.mock.rule_studies_s5_active";
 function mockRuleStudiesS4Active(): boolean {
   try {
     return localStorage.getItem(RULE_STUDIES_S4_ACTIVE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+function mockRuleStudiesS5Active(): boolean {
+  try {
+    return localStorage.getItem(RULE_STUDIES_S5_ACTIVE_KEY) === "1";
   } catch {
     return false;
   }
@@ -10329,8 +10514,7 @@ export const MOCK_RULE_STUDIES = {
       rsQueueRow({ ...RS_Q_S4, state: "active", activated_at: "2027-05-07T22:15:00+00:00", start_date: "2027-05-08",
         controls_in_force: { ENTRY_DECISION_LOG_ENABLED: true, PAPER_PIPELINE_ATR_STOP_MULTIPLE: 2.5 } }),
       rsQueueRow({ ...RS_Q_S6, reason: "waiting_for_slot", reasons: ["waiting_for_slot"] }),
-      rsQueueRow({ ...RS_Q_S5, reason: "queued_behind:s6_sizing; collection_not_built",
-        reasons: ["queued_behind:s6_sizing", "collection_not_built"] }),
+      rsQueueRow({ ...RS_Q_S5, reason: "queued_behind:s6_sizing", reasons: ["queued_behind:s6_sizing"] }),
     ],
     slots: { max: 2, held: 2, over_cap: false, holders: [
       { study_id: "s2_atr_stop", why: "collecting (no_frozen_read)" },
@@ -10347,12 +10531,32 @@ export const MOCK_RULE_STUDIES = {
         controls_in_force: { ENTRY_DECISION_LOG_ENABLED: true, KELLY_SAMPLE_START_DATE: null,
           PAPER_PIPELINE_ATR_STOP_MULTIPLE: 2.5, PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY: true,
           PAPER_PIPELINE_PROBE_WEIGHT: 0.01 } }),
-      rsQueueRow({ ...RS_Q_S5, reason: "collection_not_built; waiting_for_slot",
-        reasons: ["collection_not_built", "waiting_for_slot"] }),
+      rsQueueRow({ ...RS_Q_S5, reason: "waiting_for:s2_atr_stop (read frozen, its promotion is still pending); waiting_for_slot",
+        reasons: ["waiting_for:s2_atr_stop (read frozen, its promotion is still pending)", "waiting_for_slot"] }),
     ],
     slots: { max: 2, held: 2, over_cap: false, holders: [
       { study_id: "s4_extended_hours_entries", why: "collecting (no_frozen_read)" },
       { study_id: "s6_sizing", why: "collecting (no_frozen_read)" },
+    ] },
+  },
+  /** After S4's read froze (S2 settled, nothing to adopt): S6 and S5 (exit rules, at k_act 2.0) active. */
+  lab_s5_active: {
+    ...ruleStudiesPayload([s6Study({}), s5Study({})]),
+    queue: [
+      rsQueueRow({ ...RS_Q_S4, state: "active", activated_at: "2027-05-07T22:15:00+00:00", start_date: "2027-05-08",
+        controls_in_force: { ENTRY_DECISION_LOG_ENABLED: true, PAPER_PIPELINE_ATR_STOP_MULTIPLE: 2.5 } }),
+      rsQueueRow({ ...RS_Q_S6, state: "active", activated_at: "2027-09-03T22:15:00+00:00", start_date: "2027-09-04",
+        controls_in_force: { ENTRY_DECISION_LOG_ENABLED: true, KELLY_SAMPLE_START_DATE: null,
+          PAPER_PIPELINE_ATR_STOP_MULTIPLE: 2.5, PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY: true,
+          PAPER_PIPELINE_PROBE_WEIGHT: 0.01 } }),
+      rsQueueRow({ ...RS_Q_S5, state: "active", activated_at: "2027-11-05T23:15:00+00:00", start_date: "2027-11-06",
+        controls_in_force: { PAPER_PIPELINE_ATR_STOP_MULTIPLE: 2, PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED: true,
+          RULE_STUDY_MAX_UNIVERSE_SYMBOLS: 400, PAPER_PIPELINE_TRAILING_STOP_ENABLED: null,
+          PAPER_PIPELINE_TIME_STOP_SESSIONS: null } }),
+    ],
+    slots: { max: 2, held: 2, over_cap: false, holders: [
+      { study_id: "s6_sizing", why: "collecting (no_frozen_read)" },
+      { study_id: "s5_exit_rules", why: "collecting (no_frozen_read)" },
     ] },
   },
   /** S3 paused: the live sector cap is 2 while arm A (the no-caps control) has it off. */
@@ -11691,10 +11895,14 @@ export const mockApi = {
     },
     getRuleStudies: async (): Promise<RuleStudiesResponse> => {
       await delay(300);
+      if (mockRuleStudiesS5Active()) return MOCK_RULE_STUDIES.lab_s5_active;
       return mockRuleStudiesS4Active() ? MOCK_RULE_STUDIES.lab_s4_active : MOCK_RULE_STUDIES.lab;
     },
     getRuleStudyDetail: async (studyId: string): Promise<RuleStudyDetailResponse> => {
       await delay(250);
+      // The S5 scenario has S6 and S5 activated; their details must agree with that queue.
+      if (mockRuleStudiesS5Active() && studyId === "s5_exit_rules") return RS_DETAIL_S5_ACTIVE;
+      if (mockRuleStudiesS5Active() && studyId === "s6_sizing") return RS_DETAIL_S6_ACTIVE;
       // The default `lab` mock has S4 still queued; its detail must agree with that queue.
       if (studyId === "s4_extended_hours_entries" && !mockRuleStudiesS4Active()) return MOCK_RULE_STUDY_DETAIL_S4_QUEUED;
       const d = MOCK_RULE_STUDY_DETAIL[studyId];

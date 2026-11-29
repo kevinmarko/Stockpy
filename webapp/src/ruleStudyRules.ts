@@ -1,4 +1,17 @@
-import type { RuleStudy, RuleStudyEntryRuleCheck } from "./api/types";
+import type { RuleStudy, RuleStudyEntryRuleCheck, RuleStudyExitProfile } from "./api/types";
+
+/**
+ * An exit-rules (S5) arm's rule in words, from its registered profile. The only number is the
+ * profile's own session count (a registered design constant); the multiple is never in the text,
+ * it comes from the payload (k_act). "rule unavailable" when the profile is missing.
+ */
+export function exitRuleText(p: RuleStudyExitProfile | null | undefined): string {
+  if (p == null) return "rule unavailable";
+  const parts = ["fixed ATR stop"];
+  if (p.trailing) parts.push("trailing stop");
+  if (p.time_stop_sessions) parts.push(`${p.time_stop_sessions}-session time stop`);
+  return parts.join(" + ");
+}
 
 /**
  * Display helpers for an entry rule study's (S3) live paper entry rules next to

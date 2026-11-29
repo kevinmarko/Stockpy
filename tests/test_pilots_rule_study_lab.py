@@ -789,7 +789,82 @@ def test_queued_s6_is_an_honest_not_collecting_payload(monkeypatch, _queued_out)
     assert not _keys(out) & set(_QUEUED_LEAK_KEYS)
 
 
-def test_queued_without_definition_has_no_fabricated_arms(_queued_out):
+_S5 = "s5_exit_rules"
+
+
+def _seed_s5():
+    """Two entries, three legs each. SAME: every arm open. DIV: C time-stopped
+    first (closed), A and B still open: one closed and two open legs name a
+    divergent pair (C left before A) before the read."""
+    store = rss.RuleShadowStore()
+    legs = [_leg(_S5, a, _Q_ENTRY_TS[0], "SAME") for a in "ABC"] + [_leg(_S5, a, _Q_ENTRY_TS[1], "DIV")
+                                                                     for a in "ABC"]
+    for leg in legs:
+        leg["atr_multiple"] = 2.0
+    assert store.open_legs(legs, opened_at=_Q_ENTRY_TS[1]) == 6
+    _close(store, _S5, "C", "DIV", reason="time_stop")
+
+
+def test_activated_s5_pre_freeze_rows_withhold_counts_and_status(monkeypatch, _queued_out):
+    """B's trailing and C's time stop only ever close a leg at or before A's:
+    an entry with some legs closed and some open is a divergent pair and says
+    which way it went. Before the read an S5 row is its symbol, time and arms."""
+    _activate(_S5, controls={"PAPER_PIPELINE_ATR_STOP_MULTIPLE": 2.0})
+    _seed_s5()
+    monkeypatch.setattr(lab, "_read_state", lambda sid: "collecting")
+    out = lab.compute_study_detail(_S5)
+    assert out["error"] is None and (out["kind"], out["status"]) == ("exit_rules", "active")
+    assert out["per_arm_outcomes_visible"] is False
+    assert out["withheld_fields"] == ["counts", "per_arm"] and "diverged" in out["withheld_reason"]
+    rows = {e["symbol"]: e for e in out["entries"]}
+    assert rows["DIV"]["arms_with_leg"] == ["A", "B", "C"]
+    assert rows["DIV"]["counts"] is None and rows["DIV"]["per_arm"] is None
+    assert not _keys(out) & set(_QUEUED_LEAK_KEYS)
+    blob = json.dumps(out, default=str)
+    assert "time_stop" not in blob and "95.0" not in blob
+    # The arms: labelled, every one at k_act (the multiple is real for this kind).
+    arms = {a["arm"]: a for a in out["arms"]}
+    assert {a: r["atr_stop_multiple"] for a, r in arms.items()} == {"A": 2.0, "B": 2.0, "C": 2.0}
+    assert arms["C"]["label"] == "fixed ATR stop + 20-session time stop"
+    assert arms["B"]["differs_by"] == "fixed ATR stop + trailing stop (control: fixed ATR stop)"
+    assert "multiple_note" not in arms["A"]
+
+
+def test_s5_frozen_rows_show_per_arm_status(monkeypatch, _queued_out):
+    _activate(_S5, controls={"PAPER_PIPELINE_ATR_STOP_MULTIPLE": 2.0})
+    _seed_s5()
+    monkeypatch.setattr(lab, "_read_state", lambda sid: "frozen")
+    out = lab.compute_study_detail(_S5)
+    assert out["per_arm_outcomes_visible"] is True and out["withheld_fields"] == []
+    rows = {e["symbol"]: e for e in out["entries"]}
+    assert rows["DIV"]["counts"] == {"open": 2, "closed": 1, "row_lost": 0}
+    assert rows["DIV"]["per_arm"]["C"]["close_reason"] == "time_stop"
+
+
+def test_queued_s5_arms_never_show_a_fixed_multiple(monkeypatch, _queued_out):
+    """Before activation k_act is unknown: null, with a note naming the live
+    value now (never the registration's nominal 2.5)."""
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_ATR_STOP_MULTIPLE", 3.0)
+    out = lab.compute_study_detail(_S5)
+    assert out["error"] is None and (out["kind"], out["status"]) == ("exit_rules", "queued")
+    assert out["entries"] is None and out["arms_unavailable_reason"] is None
+    assert [a["label"] for a in out["arms"]] == ["fixed ATR stop", "fixed ATR stop + trailing stop",
+                                                  "fixed ATR stop + 20-session time stop"]
+    for a in out["arms"]:
+        assert a["atr_stop_multiple"] is None
+        assert a["multiple_note"] == "the live PAPER_PIPELINE_ATR_STOP_MULTIPLE at activation (now 3)"
+    assert "2.5" not in json.dumps(out["arms"])
+    assert out["queue_entry"]["reasons"] == ["queued_behind:s4_extended_hours_entries"]
+    lab.clear_cache()
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_ATR_STOP_MULTIPLE", 0.0)
+    out = lab.compute_study_detail(_S5)
+    assert out["arms"][0]["multiple_note"].endswith("(now unavailable)")
+
+
+def test_queued_without_definition_has_no_fabricated_arms(_queued_out, monkeypatch):
+    from tests.test_rule_study_queue import queue_with
+
+    queue_with(monkeypatch, rs.STUDY_QUEUE[0].definition, rs.STUDY_QUEUE[1].definition)  # S5: None
     out = lab.compute_study_detail("s5_exit_rules")
     assert out["error"] is None and out["status"] == "queued" and out["kind"] is None
     assert out["arms"] == [] and "collection_not_built" in out["arms_unavailable_reason"]

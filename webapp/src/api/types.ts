@@ -5663,6 +5663,14 @@ export interface RuleStudyPreregistered {
   reference_equity?: number | null;
   /** Sizing study (S6): NOT_COMPARABLE when sum w_B > this x sum w_A over the cohort. */
   max_weight_ratio?: number | null;
+  /** Exit-rules study (S5): each arm's exit rules (A = the live exits; B adds a trailing stop,
+   *  C a time stop after `time_stop_sessions` NYSE sessions). */
+  exit_profiles?: Record<string, RuleStudyExitProfile>;
+  /** Exit-rules study (S5): every arm's multiple is the live ATR multiple in force at activation. */
+  multiple_at_activation?: boolean;
+  /** Exit-rules study (S5): k_act, that multiple (every arm in `arms` equals it); null when the
+   *  activation record's value is unusable. */
+  activation_multiple?: number | null;
   one_sided_alpha: number;
   /** Entry studies (S3): planned ET sessions before the read. */
   planned_days?: number;
@@ -5678,6 +5686,13 @@ export interface RuleStudyPreregistered {
   rebased_at?: string | null;
   /** UTC ISO instant the study starts (the re-base instant, else 00:00 ET of start_date). Legs before it are excluded. */
   starts_at?: string | null;
+}
+
+/** One exit-rules (S5) arm's rules: the signal exit and the fixed ATR stop always apply. */
+export interface RuleStudyExitProfile {
+  trailing: boolean;
+  /** null = no time stop. */
+  time_stop_sessions: number | null;
 }
 
 export interface RuleStudyLegCounts {
@@ -5739,6 +5754,8 @@ export interface RuleStudyProgress {
   hard_stop?: boolean | null;
   /** Deferral study (S4) only: entries whose arm B has not resolved yet (null when unreadable). */
   pending_b?: number | null;
+  /** Exit-rules study (S5) only: k_act, the multiple every arm stops at (null when unreadable). */
+  activation_multiple?: number | null;
 }
 
 /** The one list of verdicts: the type and the "results unlock" text on Rule tests derive from it. */
@@ -5748,6 +5765,8 @@ export type RuleStudyVerdict = (typeof RULE_STUDY_VERDICTS)[number];
 /** One treatment arm's frozen result. */
 export interface RuleStudyArmResult {
   multiple: number;
+  /** Exit-rules study (S5): the arm's exit rules (the multiple is k_act for every arm). */
+  exit_profile?: RuleStudyExitProfile | null;
   pairs: number;
   dropped: { row_lost: number; unpriced: number; missing_leg: number };
   divergent: number;
@@ -5791,7 +5810,9 @@ export interface RuleStudy {
    *  deferred to the open; its progress carries only entries, legs per arm, weeks, the read point
    *  and `pending_b`) or "sizing" (S6: the live Kelly weight vs the flat probe weight; its progress
    *  carries only entries, legs per arm, `divergent_pairs_in_cohort` (weights only), weeks and the
-   *  read point). Other kinds render generically. */
+   *  read point) or "exit_rules" (S5: the live exits vs a trailing stop and a time stop added to
+   *  them, every arm at k_act; its progress is the exit block plus `hard_stop` and
+   *  `activation_multiple`). Other kinds render generically. */
   kind: string;
   /** null only on a study whose read failed outright (`data_unavailable`). */
   preregistered: RuleStudyPreregistered | null;
@@ -5894,9 +5915,13 @@ export interface RuleStudyEntryRuleCheck {
 export interface RuleStudyArmDef {
   arm: string;
   is_control: boolean;
-  /** Exit (S2) and entry (S3) studies; null for a deferral (S4) or sizing (S6) study, whose arms
-   *  share one live exit rule and differ in entry timing / weight instead (see `label`). */
+  /** Exit (S2), entry (S3) and exit-rules (S5: k_act, every arm) studies; null for a deferral (S4)
+   *  or sizing (S6) study, whose arms share one live exit rule and differ in entry timing / weight
+   *  instead (see `label`), and for a queued S5, whose k_act is set at activation (`multiple_note`). */
   atr_stop_multiple: number | null;
+  /** Queued exit-rules study (S5) only: what the multiple will be ("the live ... at activation
+   *  (now X)"), never a fixed value. */
+  multiple_note?: string | null;
   /** What the arm does, in words, from the registry's `arm_labels` (S4: "enter at the
    *  extended-hours fill" / "defer to the regular session"; S6: "Kelly weight" / "flat paper
    *  probe"). null when the registry has none (S2/S3 describe arms by their values). Optional:
@@ -5951,7 +5976,7 @@ export interface RuleStudyDetailResponse {
   error: string | null;
   /** Optional fields below are absent on an older backend. */
   title?: string | null;
-  /** "exit" | "entry" | "deferral" | "sizing"; null for a queued study with no definition yet. */
+  /** "exit" | "entry" | "deferral" | "sizing" | "exit_rules"; null for a queued study with no definition yet. */
   kind?: string | null;
   status?: RuleStudyDetailStatus | string | null;
   /** The study's queue row (activated or still queued); null for a RULE_STUDIES study. */
@@ -5963,8 +5988,8 @@ export interface RuleStudyDetailResponse {
   read_state: RuleStudyReadState | null;
   per_arm_outcomes_visible: boolean;
   withheld_reason: string | null;
-  /** Entry-row fields nulled before the frozen read (e.g. ["per_arm"], or for S4
-   *  ["arms_with_leg", "counts", "per_arm"]); [] once frozen. */
+  /** Entry-row fields nulled before the frozen read (e.g. ["per_arm"], for S4
+   *  ["arms_with_leg", "counts", "per_arm"], for S5 ["counts", "per_arm"]); [] once frozen. */
   withheld_fields?: string[];
   arms: RuleStudyArmDef[];
   /** null (with `entries_error`) when the shadow ledger is unreadable, and (with

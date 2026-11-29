@@ -4,7 +4,7 @@ The pure report code behind ``scripts/rule_study_report.py``, kept here so the
 Pilots API (``pilots/rule_studies.py``) can import it: this module never calls
 ``scripts._bootstrap.bootstrap()`` (no venv re-exec, no ``.env`` load). The
 script stays the CLI (``bootstrap()``, ``main()``, ``format_report``) and
-re-exports every name defined here. The full method for the four kinds (S2
+re-exports every name defined here. The full method for the five kinds (S2
 exit studies: read point, cohort, paired d, sign-flip bound, tail, verdicts,
 shadow agreement; S3 entry studies: observed sessions, market-adjusted daily
 D, exact sign-flip p with Holm, divergent weeks, drawdown and row_lost rules,
@@ -12,8 +12,10 @@ entry agreement; S4 deferral studies: the deferral rows, marks by the S3
 rule, paired d = B - A, the seeded sign-flip p and its mirror, report-only
 ADOPT; S6 sizing studies: the sizing rows, d = 100k x (w_B - w_A) x r,
 the seeded sign-flip lower bound, the weight guard, the weights-only
-UNDERPOWERED) is documented in that script's module docstring, the
-"Deferral studies" and "Sizing studies" comments below and
+UNDERPOWERED; S5 exit-rules studies: S2's read with the arms differing in
+the exit rule, every arm at k_act, no early read, report-only ADOPT) is
+documented in that script's module docstring, the "Deferral studies",
+"Sizing studies" and "Exit-rules studies" comments below and
 ``docs/experiments/``.
 
 Read-only except :func:`freeze_or_load_read`, which writes the study's one
@@ -43,8 +45,11 @@ import numpy as np
 import pandas as pd
 
 from execution.rule_arm_voids import VOIDED_CLOSE_REASONS, is_rebase_voided, is_voided_entry
-from execution.rule_shadow import STOP_ATR_CLOSE_REASON, leg_returns
-from execution.rule_studies import KIND_DEFERRAL, KIND_ENTRY, KIND_SIZING, RuleStudy, hard_stop_instant
+from execution.rule_shadow import STOP_ATR_CLOSE_REASON, TIME_STOP_CLOSE_REASON, leg_returns
+from execution.rule_studies import (
+    EXIT_RULES_MULTIPLE_KEY, KIND_DEFERRAL, KIND_ENTRY, KIND_EXIT_RULES, KIND_SIZING, RuleStudy,
+    hard_stop_instant,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -3496,6 +3501,277 @@ def _load_sizing(store: Any, study: RuleStudy) -> Tuple[Optional[pd.DataFrame], 
         return None, f"sizing rows unreadable: {type(exc).__name__}: {exc}"
 
 
+# ---------------------------------------------------------------------------
+# Exit-rules studies (kind="exit_rules", S5)
+# ---------------------------------------------------------------------------
+#
+# S2's exit read (study automation D2, S5 plan section 4) with the arms
+# differing in the exit RULE: A = the live exits (signal, then the fixed
+# k_act x ATR stop), B = A + a trailing stop, C = A + a time stop. Every arm's
+# multiple is k_act, the live multiple in force at activation (the resolved
+# ``arms``). Per entry d_X = net_X - net_A (``arm_pairs``, ``_leg_net``: an
+# open leg is marked at its ``last_price``, so the read never waits on stored
+# bars). Cohort: the first ``planned_entries`` (120) entries by entry time; at
+# the hard stop only those made at or before its instant (``_cut_at_hard_stop``,
+# disclosed). Read point (operator answer 5, NO early read): the cohort is full
+# and every treatment arm has ``min_divergent`` (25) divergent pairs in it, or
+# the hard stop (30 weeks). A complete cohort with an arm short of 25 waits for
+# the hard stop, for every arm. The shadow agreement stays over every entry.
+# Verdict per arm, in order: SHADOW_INVALID (agreement measured and < 0.90) ->
+# UNDERPOWERED (cohort short of 120, or the arm short of 25 divergent pairs;
+# it freezes even with the agreement unavailable) -> pending (agreement
+# unavailable: never frozen) -> ADOPT (the seeded sign-flip one-sided
+# 1 - alpha lower bound of mean d > 0 and the arm's 5th-percentile trade no
+# worse than A's) -> KEEP. Two ADOPT arms: the higher lower bound is
+# recommended. Report-only until the adoption keys exist (D2 S5 PR 3). Before
+# the read point the report holds the registered progress only
+# (:data:`EXIT_RULES_PROGRESS_KEYS`); a pending read shows no result.
+
+#: The report keys an exit-rules study's progress block holds before the read
+#: point, besides the registry facts (plan section 4, registration line 133:
+#: entries, legs per arm by status, the divergent count per arm, the shadow
+#: agreement; plus weeks, the read point, the hard stop, S2's guard disclosure
+#: and k_act). Never a d, a mean, a bound, a verdict, a close reason, a time-stop
+#: count, a high-water value, a wait or an exit price.
+EXIT_RULES_PROGRESS_KEYS = ("entries", "legs_per_arm", "divergent_pairs_in_cohort", "guard_blocked_per_arm",
+                            "row_lost_share", "shadow_agreement", "weeks_elapsed", "read_point",
+                            "read_point_reason", "hard_stop", "activation_multiple")
+#: The registry facts a frozen exit-rules read is only valid for (beyond
+#: start_date, arms and rebased_at); a missing key counts as stale.
+EXIT_RULES_IDENTITY_KEYS = ("kind", "exit_profiles", "multiple_at_activation", "activation_multiple")
+#: Two high-water marks differ when they are more than this apart (relative).
+_MARK_REL_TOL = 1e-9
+_EXIT_SESSIONS = ("regular", "pre", "post")
+
+
+def _is_exit_rules(study: Any) -> bool:
+    return getattr(study, "kind", None) == KIND_EXIT_RULES
+
+
+def activation_multiple(study: Any) -> Optional[float]:
+    """k_act: the ``PAPER_PIPELINE_ATR_STOP_MULTIPLE`` the activation record
+    saw (``activation_controls``), for an exit-rules study with
+    ``multiple_at_activation``; None otherwise, or when the recorded value is
+    missing, non-numeric, non-finite or <= 0 (``resolve_queued`` never
+    resolves such a study active)."""
+    if not _is_exit_rules(study) or not getattr(study, "multiple_at_activation", False):
+        return None
+    raw = dict(getattr(study, "activation_controls", None) or {}).get(EXIT_RULES_MULTIPLE_KEY)
+    if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    v = float(raw)
+    return v if math.isfinite(v) and v > 0 else None
+
+
+def _exit_profile_dicts(study: Any) -> Dict[str, Dict[str, Any]]:
+    import dataclasses
+
+    return {str(a): dataclasses.asdict(p) for a, p in dict(getattr(study, "exit_profiles", {}) or {}).items()}
+
+
+def _exit_rules_exploratory(cohort: List[Mapping[str, Any]], study: RuleStudy) -> Dict[str, Any]:
+    """Exploratory, at the read only; never changes a verdict (plan section 4):
+    per arm the closes by ``exit_session`` and by close reason, the time-stop
+    closes and the summed ``time_stop_wait_cycles``, the mark's guard skips;
+    per treatment arm the non-divergent pairs whose high-water marks differ
+    from A's (a consistency check: the arms see one price path, so a pair that
+    exits the same way carries the same mark; it should read 0)."""
+    def _legs(arm: str) -> List[Mapping[str, Any]]:
+        return [e["arms"][arm] for e in cohort if arm in e["arms"]]
+
+    def _int_sum(legs: List[Mapping[str, Any]], col: str) -> int:
+        return int(sum(int(v) for v in (_finite(leg.get(col)) for leg in legs) if v is not None))
+
+    per_arm: Dict[str, Any] = {}
+    for arm in study.arm_ids:
+        legs = _legs(arm)
+        closed = [leg for leg in legs if leg.get("status") == "closed"]
+        by_session: Dict[str, int] = {}
+        by_reason: Dict[str, int] = {}
+        for leg in closed:
+            sess = str(leg.get("exit_session") or "")
+            k = sess if sess in _EXIT_SESSIONS else "unknown"
+            by_session[k] = by_session.get(k, 0) + 1
+            r = str(leg.get("close_reason") or "unknown")
+            by_reason[r] = by_reason.get(r, 0) + 1
+        per_arm[arm] = {
+            "closes_by_exit_session": dict(sorted(by_session.items())),
+            "close_reasons": dict(sorted(by_reason.items())),
+            "time_stops": sum(1 for leg in closed if leg.get("close_reason") == TIME_STOP_CLOSE_REASON),
+            "time_stop_wait_cycles": _int_sum(legs, "time_stop_wait_cycles"),
+            "mark_guard_skips": _int_sum(legs, "high_water_guard_skips"),
+        }
+    ctl = study.control_arm
+    marks: Dict[str, Dict[str, int]] = {}
+    for arm in study.treatment_arms:
+        differ = unknown = compared = 0
+        for e in cohort:
+            a, x = e["arms"].get(ctl), e["arms"].get(arm)
+            if a is None or x is None or "row_lost" in (a.get("status"), x.get("status")) or not _same_exit(a, x):
+                continue
+            ma, mx = _finite(a.get("high_water_price")), _finite(x.get("high_water_price"))
+            if ma is None or mx is None:
+                unknown += 1
+                continue
+            compared += 1
+            if abs(ma - mx) > _MARK_REL_TOL * max(1.0, abs(ma)):
+                differ += 1
+        marks[arm] = {"compared": compared, "differ": differ, "unknown": unknown}
+    return {
+        "per_arm": per_arm,
+        "non_divergent_pairs_marks_differ": marks,
+        "marks_note": ("non-divergent pairs (same exit as A) whose high-water marks differ from A's; the arms "
+                       "see one price path, so this should read 0"),
+    }
+
+
+def _build_exit_rules_report(
+    study: RuleStudy,
+    legs: pd.DataFrame,
+    real_closes: Optional[List[Mapping[str, Any]]],
+    today: date,
+    *,
+    compute_results: bool = True,
+    weeks_elapsed_fn: Callable[[RuleStudy, date], float] = weeks_elapsed,
+    lower_bound_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """The exit-rules-study (S5) report; see the comment above."""
+    lower_bound_fn = lower_bound_fn or sign_flip_lower_bound
+    legs = legs if legs is not None else pd.DataFrame()
+    entries = entry_table(legs, study)
+    weeks = weeks_elapsed_fn(study, today)
+    hard_stop = weeks >= study.hard_stop_weeks
+    planned, n_div_min = int(study.planned_entries), int(study.min_divergent)
+    stop_at = _ts(hard_stop_instant(study)) if hard_stop else None
+    eligible, post_stop = _cut_at_hard_stop(entries, stop_at)
+    cohort = eligible[:planned]
+    leg_counts = _leg_counts(legs, study)
+    divergent = {arm: divergent_count(cohort, study, arm) for arm in study.treatment_arms}
+    agreement = shadow_agreement(entries, study, real_closes, today)
+    n_reached = len(eligible) >= planned
+    div_reached = all(v >= n_div_min for v in divergent.values())
+    read_point = (n_reached and div_reached) or hard_stop
+    row_lost_share = {
+        arm: (c["row_lost"] / c["total"]) if c["total"] else None for arm, c in leg_counts.items()
+    }
+    rep: Dict[str, Any] = {
+        "kind": KIND_EXIT_RULES,
+        "study_id": study.study_id,
+        "title": study.title,
+        "doc_path": study.doc_path,
+        "start_date": study.start_date.isoformat(),
+        **freeze_identity(study),
+        "today_et": today.isoformat(),
+        "arms": dict(study.arms),
+        "control_arm": study.control_arm,
+        "planned_entries": planned,
+        "min_divergent": n_div_min,
+        "hard_stop_weeks": study.hard_stop_weeks,
+        "hard_stop": bool(hard_stop),
+        "report_only": True,
+        "entries": len(entries),
+        "legs_per_arm": leg_counts,
+        "divergent_pairs_in_cohort": divergent,
+        "guard_blocked_per_arm": guard_blocked_counts(entries, cohort, study),
+        "row_lost_share": row_lost_share,
+        "shadow_agreement": agreement,
+        "weeks_elapsed": round(weeks, 2),
+        "read_point": bool(read_point),
+        "read_point_reason": (
+            "planned entries and divergent pairs reached" if (n_reached and div_reached)
+            else "hard stop reached" if hard_stop else None
+        ),
+        "results": None,
+        "recommended_arm": None,
+    }
+    if not read_point:
+        return rep  # progress only: no d, no mean, no bound, no verdict
+    rep["cohort_entries"] = len(cohort)
+    if stop_at is not None:
+        rep.update(_hard_stop_disclosure(stop_at, post_stop))
+    if not compute_results:
+        rep["results_computed"] = False  # the API path: the read point only, nothing measured
+        return rep
+
+    rate = agreement.get("rate")
+    results: Dict[str, Any] = {}
+    adopt: List[Tuple[float, str]] = []
+    for arm in study.treatment_arms:
+        p = arm_pairs(cohort, study, arm)
+        inf = lower_bound_fn(p["d"], p["weeks"], alpha=study.one_sided_alpha,
+                             draws=study.bootstrap_draws, seed=study.bootstrap_seed)
+        p5_x, p5_a = _pct(p["net_x"], TAIL_PCT), _pct(p["net_a"], TAIL_PCT)
+        tail_ok = None if (p5_x is None or p5_a is None) else bool(p5_x >= p5_a - _DEGENERATE_STD)
+        sum_hold_x = float(sum(p["hold_x"])) if p["hold_x"] else None
+        sum_hold_a = float(sum(p["hold_a"])) if p["hold_a"] else None
+        res: Dict[str, Any] = {
+            "multiple": float(study.arms[arm]),
+            "exit_profile": _exit_profile_dicts(study).get(arm),
+            "pairs": inf["n"],
+            "dropped": p["dropped"],
+            "divergent": p["divergent"],
+            "divergent_in_cohort": divergent[arm],
+            "min_divergent": n_div_min,
+            "marked_to_market": p["marked_to_market"],
+            "mean_d": inf["mean"],
+            "lower_bound": inf["lower_bound"],
+            "lower_bound_level": 1.0 - study.one_sided_alpha,
+            "p_value": inf.get("p_value"),
+            "clusters": inf["clusters"],
+            "inference_note": inf["reason"],
+            "p5_arm": p5_x,
+            "p5_control": p5_a,
+            "tail_no_worse": tail_ok,
+            "exploratory": {
+                "mean_holding_days_arm": (sum_hold_x / len(p["hold_x"])) if p["hold_x"] else None,
+                "mean_holding_days_control": (sum_hold_a / len(p["hold_a"])) if p["hold_a"] else None,
+                "net_per_capital_day_arm": (float(sum(p["net_x"])) / sum_hold_x
+                                            if sum_hold_x is not None and sum_hold_x >= _DEGENERATE_STD else None),
+                "net_per_capital_day_control": (float(sum(p["net_a"])) / sum_hold_a
+                                                if sum_hold_a is not None and sum_hold_a >= _DEGENERATE_STD
+                                                else None),
+                "divergence_rate": (p["divergent"] / inf["n"]) if inf["n"] else None,
+            },
+            "row_lost_warning": bool((row_lost_share.get(arm) or 0.0) > ROW_LOST_WARN_SHARE
+                                     or (row_lost_share.get(study.control_arm) or 0.0) > ROW_LOST_WARN_SHARE),
+            "verdict": None,
+            "verdict_reason": None,
+        }
+        if rate is not None and rate < study.min_shadow_agreement:
+            res["verdict"] = VERDICT_SHADOW_INVALID
+            res["verdict_reason"] = f"A-shadow agreement {rate:.1%} < {study.min_shadow_agreement:.0%}"
+        elif len(cohort) < planned or divergent[arm] < n_div_min:
+            # Freezes even with the agreement unavailable (reading 8); the same
+            # divergence count as the read-point test (row_lost excluded).
+            res["verdict"] = VERDICT_UNDERPOWERED
+            res["verdict_reason"] = (
+                f"hard stop with {len(cohort)} entries / {divergent[arm]} divergent "
+                f"(< {planned} / {n_div_min}): not measured"
+                + ("" if rate is not None else f" (shadow agreement unavailable: {agreement.get('reason')})"))
+        elif rate is None:
+            # Pending: never frozen, and hidden by freeze_or_load_read.
+            res["verdict_reason"] = f"shadow agreement unavailable: {agreement.get('reason')}"
+        elif inf["lower_bound"] is not None and inf["lower_bound"] > 0 and tail_ok:
+            res["verdict"] = VERDICT_ADOPT
+            res["verdict_reason"] = "lower bound > 0 and 5th-percentile trade no worse than control"
+            adopt.append((float(inf["lower_bound"]), arm))
+        elif inf["lower_bound"] is None:
+            res["verdict"] = VERDICT_KEEP
+            res["verdict_reason"] = (f"inference unavailable ({inf['reason']}); "
+                                     "cannot adopt, keep the live exits")
+        else:
+            res["verdict"] = VERDICT_KEEP
+            res["verdict_reason"] = "decision rule not met; keep the live exits"
+        results[arm] = res
+    rep["results"] = results
+    rep["exploratory"] = _exit_rules_exploratory(cohort, study)
+    if adopt:
+        rep["recommended_arm"] = max(adopt)[1]
+    rep["adoption_note"] = ("report-only until the adoption keys exist (D2 S5 PR 3): an ADOPT is a "
+                            "recommendation the operator applies; nothing is written")
+    return rep
+
+
 def _build_entry_report(
     study: RuleStudy,
     legs: pd.DataFrame,
@@ -3564,6 +3840,10 @@ def build_report(
     unavailable, the read pends) and ``decisions`` (a coverage count only):
     :func:`_build_sizing_report`.
 
+    Exit-rules studies (S5) read the legs and ``real_closes`` (the agreement)
+    only; open legs are marked at their ``last_price``:
+    :func:`_build_exit_rules_report`.
+
     The paper-sleeve read is not part of this report: see
     :func:`build_sleeve_read` (the CLI builds it after the shadow read)."""
     weeks_elapsed_fn = weeks_elapsed_fn or weeks_elapsed
@@ -3578,6 +3858,9 @@ def build_report(
                                       deferrals_error=deferrals_error, leg_closes=leg_closes,
                                       compute_results=compute_results, weeks_elapsed_fn=weeks_elapsed_fn,
                                       lower_bound_fn=lower_bound_fn)
+    if study.kind == KIND_EXIT_RULES:
+        return _build_exit_rules_report(study, legs, real_closes, today, compute_results=compute_results,
+                                        weeks_elapsed_fn=weeks_elapsed_fn, lower_bound_fn=lower_bound_fn)
     if study.kind == KIND_ENTRY:
         return _build_entry_report(study, legs, decisions, today, observed_sessions,
                                    observed_error, benchmark, leg_closes=leg_closes,
@@ -4059,6 +4342,8 @@ def read_pending_reason(rep: Mapping[str, Any]) -> Optional[str]:
         return _sizing_pending_reason(rep, ag)
     if rep.get("kind") == KIND_DEFERRAL:
         return _deferral_pending_reason(rep, ag)
+    if rep.get("kind") == KIND_EXIT_RULES:
+        return _exit_rules_pending_reason(rep, ag)
     if rep.get("kind") == KIND_ENTRY:
         if rep.get("sessions_unavailable"):
             return f"observed sessions unavailable: {rep['sessions_unavailable']}"
@@ -4133,6 +4418,33 @@ def _sizing_pending_reason(rep: Mapping[str, Any], ag: Mapping[str, Any]) -> Opt
     return None
 
 
+def _exit_rules_pending_reason(rep: Mapping[str, Any], ag: Mapping[str, Any]) -> Optional[str]:
+    """:func:`read_pending_reason` for an exit-rules study (S5): no results
+    were computed, or an arm's verdict is unavailable (the agreement is
+    unavailable for an arm that is not UNDERPOWERED; an UNDERPOWERED arm
+    freezes even then, reading 8). On the API path (results not computed)
+    only the agreement and the counts are known: pending while the agreement
+    is unavailable, unless every treatment arm is already UNDERPOWERED from
+    the counts (the cohort short of ``planned_entries``, or each arm short of
+    ``min_divergent``)."""
+    if rep.get("results") is None:
+        if rep.get("results_computed", True):
+            return "no results computed"
+        rate = ag.get("rate")
+        if rate is None:
+            div = rep.get("divergent_pairs_in_cohort") or {}
+            short = rep.get("cohort_entries") is not None and rep.get("planned_entries") is not None and (
+                rep["cohort_entries"] < rep["planned_entries"]
+                or (bool(div) and all(v < (rep.get("min_divergent") or 0) for v in div.values())))
+            if not short:
+                return f"shadow agreement unavailable: {ag.get('reason')}"
+        return None
+    for arm, r in sorted((rep.get("results") or {}).items()):
+        if r.get("verdict") is None:
+            return f"arm {arm} verdict unavailable: {r.get('verdict_reason')}"
+    return None
+
+
 def freeze_identity(study: RuleStudy) -> Dict[str, Any]:
     """The registry facts a frozen read is only valid for, embedded in every
     report: ``rebased_at`` (ISO-8601 UTC string, or None for a study with no
@@ -4162,6 +4474,13 @@ def freeze_identity(study: RuleStudy) -> Dict[str, Any]:
         # Likewise the sizing-only identity keys (S6, SIZING_IDENTITY_KEYS).
         out.update(kind=KIND_SIZING, reference_equity=study.reference_equity,
                    max_weight_ratio=study.max_weight_ratio)
+    if _is_exit_rules(study):
+        # And the exit-rules-only ones (S5, EXIT_RULES_IDENTITY_KEYS): the
+        # arms' rules, the operator's "multiple at activation" decision and
+        # k_act itself (the frozen read's ``arms`` are the resolved k_act too).
+        out.update(kind=KIND_EXIT_RULES, exit_profiles=_exit_profile_dicts(study),
+                   multiple_at_activation=bool(study.multiple_at_activation),
+                   activation_multiple=activation_multiple(study))
     return out
 
 
@@ -4182,9 +4501,11 @@ def _frozen_is_stale(study: RuleStudy, frozen: Mapping[str, Any]) -> Optional[st
         return "rebased_at"
     if "entry_profiles" in frozen and frozen.get("entry_profiles") != ident["entry_profiles"]:
         return "entry_profiles"
-    if _is_deferral(study) or _is_sizing(study):
-        for key in (DEFERRAL_IDENTITY_KEYS if _is_deferral(study) else SIZING_IDENTITY_KEYS):
-            # Missing counts as changed: every deferral / sizing read embeds them (fail closed).
+    if _is_deferral(study) or _is_sizing(study) or _is_exit_rules(study):
+        keys = (DEFERRAL_IDENTITY_KEYS if _is_deferral(study)
+                else SIZING_IDENTITY_KEYS if _is_sizing(study) else EXIT_RULES_IDENTITY_KEYS)
+        for key in keys:
+            # Missing counts as changed: every deferral / sizing / exit-rules read embeds them (fail closed).
             if key not in frozen or json.loads(json.dumps(frozen.get(key))) != json.loads(json.dumps(ident[key])):
                 return key
     return None
@@ -4203,6 +4524,14 @@ def _sleeve_frozen_is_stale(study: RuleStudy, frozen: Mapping[str, Any]) -> Opti
     if "entry_profiles" in frozen and frozen.get("entry_profiles") != ident["entry_profiles"]:
         return "entry_profiles"
     return None
+
+
+def _null_top_exploratory(out: Dict[str, Any]) -> None:
+    """An exit-rules read (S5) carries its exploratory block beside
+    ``results`` (per arm close reasons, time stops, marks): hidden with the
+    results whenever they are. A no-op for every other kind (no such key)."""
+    if "exploratory" in out:
+        out["exploratory"] = None
 
 
 def freeze_or_load_read(
@@ -4225,6 +4554,7 @@ def freeze_or_load_read(
         except Exception as exc:  # noqa: BLE001
             out = dict(rep)
             out["results"], out["recommended_arm"] = None, None
+            _null_top_exploratory(out)
             out["frozen_read_error"] = f"{path}: {exc}"
             return out
         stale = _frozen_is_stale(study, frozen) if isinstance(frozen, dict) else "unreadable"
@@ -4242,11 +4572,13 @@ def freeze_or_load_read(
         except Exception as exc:  # noqa: BLE001
             out = dict(rep)
             out["results"], out["recommended_arm"] = None, None
+            _null_top_exploratory(out)
             out["frozen_read_error"] = f"{path}: stale frozen read ({stale} changed) could not be retired: {exc}"
             return out
     if data_unavailable:
         out = dict(rep)
         out["results"], out["recommended_arm"] = None, None
+        _null_top_exploratory(out)
         out["data_unavailable"] = data_unavailable
         if out.get("read_point"):
             out["read_pending"] = data_unavailable
@@ -4254,12 +4586,14 @@ def freeze_or_load_read(
     if not rep.get("read_point"):
         return rep
     pending = read_pending_reason(rep)
-    # Entry (S3), deferral (S4) and sizing (S6) reads show no D, p or verdict until frozen.
-    entry = rep.get("kind") in (KIND_ENTRY, KIND_DEFERRAL, KIND_SIZING)
+    # Entry (S3), deferral (S4), sizing (S6) and exit-rules (S5) reads show no
+    # D, p or verdict until frozen (S5 reading 10: a pending read hides its results).
+    entry = rep.get("kind") in (KIND_ENTRY, KIND_DEFERRAL, KIND_SIZING, KIND_EXIT_RULES)
     if pending is not None:
         out = dict(rep, read_pending=pending)
         if entry:  # an entry read shows no D, p or verdict until it is frozen
             out["results"], out["recommended_arm"], out["recommendation_note"] = None, None, None
+            _null_top_exploratory(out)
         return out
     try:
         text = json.dumps({k: v for k, v in rep.items() if k != "sleeves"}, default=str, indent=2)
@@ -4271,4 +4605,5 @@ def freeze_or_load_read(
         rep = dict(rep, frozen_read_error=f"could not write {path}: {exc}")
         if entry:  # not frozen: the next run recomputes, so nothing is shown now
             rep["results"], rep["recommended_arm"], rep["recommendation_note"] = None, None, None
+            _null_top_exploratory(rep)
     return rep

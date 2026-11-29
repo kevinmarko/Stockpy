@@ -54,6 +54,11 @@ differ in one exit rule only. `scripts/rule_study_report.py` reads it.
   `rule_shadow_sizing` row with each arm's weight: A the logged live weight,
   B the probe as live applies it. d = 100,000 × (w_B − w_A) × r per entry.
   An ADOPT writes the paper-only `PAPER_PIPELINE_FLAT_PROBE_SIZING`.
+- **Exit-rule legs (S5, `kind="exit_rules"`, 2026-11-29).** As S2, one leg
+  per arm for every main_pipeline entry, but the arms differ in the exit
+  rule (A the live exits, B adds a trailing stop, C a time stop), all at the
+  ATR multiple in force at activation. Read as S2 (d = X − A); an ADOPT is
+  report-only until its adoption keys exist.
 
 **(c) Paper-capital rule arms (used by S3).** A copy of main_pipeline with
 one rule changed, trading in the paper account under strategy id
@@ -157,7 +162,7 @@ one adoption was a false positive, and an adopted effect is biased upward
 | M1 | Does each signal module beat a random pick (sleeve read, outside `MAX_ACTIVE_STUDIES`) | module sleeves | registered 2026-11-27 (collecting from 2026-11-28; read by `scripts/module_sleeve_read.py` on the 18:15 timer) | [m1_module_sleeves.md](m1_module_sleeves.md) |
 | S4 | Defer extended-hours BUYs to the next regular open | shadow ledger (deferral pairs, `rule_shadow_deferrals`) | registered 2026-11-27, queued (1st; collection and read built 2026-11-28, activates when a slot frees; ADOPT report-only) | [s4_extended_hours_entries.md](s4_extended_hours_entries.md) |
 | S6 | Kelly lower-bound weight against the flat probe weight | shadow ledger (sizing pairs, `rule_shadow_sizing`) | registered 2026-11-27, queued (2nd; collection and read built 2026-11-28, activates behind S4 when a slot frees; ADOPT writes `PAPER_PIPELINE_FLAT_PROBE_SIZING`) | [s6_sizing.md](s6_sizing.md) |
-| S5 | Trailing stop and time stop against the 2.5×ATR stop | shadow ledger | registered 2026-11-27, queued (3rd; collection code not built; waits for S2 to settle) | [s5_exit_rules.md](s5_exit_rules.md) |
+| S5 | Trailing stop and time stop against the 2.5×ATR stop | shadow ledger (exit-rule legs, `kind="exit_rules"`) | registered 2026-11-27, queued (3rd; collection and read built 2026-11-29, activates behind S6 once S2 has settled and a slot frees, at the ATR multiple then in force; held while that multiple is unusable; ADOPT report-only until its keys exist) | [s5_exit_rules.md](s5_exit_rules.md) |
 
 Paper lab studies (strategy sleeves and forecast shadows, outside
 main_pipeline and outside `MAX_ACTIVE_STUDIES`) have their own rules and

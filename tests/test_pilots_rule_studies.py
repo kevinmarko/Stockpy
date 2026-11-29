@@ -942,7 +942,8 @@ def test_payload_carries_queue_and_slots(monkeypatch, tmp_path):
     assert s4["state"] == "due" and s4["reasons"] == []
     # S6 is built (D2 S6 PR 2): only the slot holds it.
     assert s6["reasons"] == ["waiting_for_slot"]
-    assert "collection_not_built" in s5["reasons"]
+    # S5 is built too (D2 S5 PR 2): only the strict order holds it (S6 waits for the slot).
+    assert s5["reasons"] == ["queued_behind:s6_sizing"]
     assert not rs.activation_path("s4_extended_hours_entries").exists()
     assert s5["waits_for"] == ["s2_atr_stop"] and s5["activated_at"] is None and s5["start_date"] is None
     assert out["slots"] == {"max": 2, "held": 1, "over_cap": False,
@@ -1204,3 +1205,98 @@ def test_s6_frozen_read_needs_its_sizing_identity(monkeypatch, tmp_path):
     p.write_text(json.dumps(dict(body, reference_equity=50_000.0)))
     card, _ = _s6_card(monkeypatch, tmp_path, 100)
     assert card["read_state"] == "frozen_unreadable" and "reference_equity" in card["read_state_detail"]
+
+
+# -- S5, the exit-rules kind (study automation D2 S5 PR 2) ------------------------------
+
+def _s5_card(monkeypatch, tmp_path, n, *, k_act=2.0, today=None, real="mirror", live=None, **legs_kw):
+    from tests import test_rule_study_read_s5 as s5t
+
+    monkeypatch.setattr(settings, "OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_ATR_STOP_MULTIPLE", k_act if live is None else live)
+    q = rs.get_queued("s5_exit_rules")
+    path = rs.activation_path(q.study_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"study_id": q.study_id, "start_date": s5t.START.isoformat(),
+                                "definition_identity": rs.definition_identity(q.definition),
+                                "controls_in_force": {"PAPER_PIPELINE_ATR_STOP_MULTIPLE": k_act}}))
+    study = s5t.resolved(k_act)
+    legs = s5t._legs(range(n), study=study, **legs_kw)
+    _feed(monkeypatch, legs, s5t._real(legs) if real == "mirror" else real)
+    out = prs.compute_rule_studies(today=today or s5t.TODAY, output_dir=str(tmp_path))
+    json.dumps(out, allow_nan=False)
+    cards = {c["study_id"]: c for c in out["studies"]}
+    return cards[q.study_id]
+
+
+_S5_OUTCOME_WORDS = ("mean_d", "p_value", "lower_bound", "verdict", "dropped", "p5_", "exploratory",
+                     "stop_trailing", "time_stops", "high_water", "close_reason", "net_ret", "exit_price")
+
+
+def test_s5_card_progress_is_the_exit_block_plus_the_hard_stop_and_k_act(monkeypatch, tmp_path):
+    card = _s5_card(monkeypatch, tmp_path, 40)
+    assert card["kind"] == "exit_rules" and card["read_state"] == "collecting" and card["frozen_read"] is None
+    pr = card["progress"]
+    assert set(pr) == {"entries", "legs_per_arm", "divergent_pairs_in_cohort", "guard_blocked_per_arm",
+                       "weeks_elapsed", "row_lost_share", "shadow_agreement", "read_point", "read_point_reason",
+                       "hard_stop", "activation_multiple"}
+    assert pr["entries"] == 40 and pr["divergent_pairs_in_cohort"] == {"B": 40, "C": 40}
+    assert pr["activation_multiple"] == 2.0 and pr["hard_stop"] is False and pr["read_point"] is False
+    assert pr["shadow_agreement"]["rate"] == 1.0
+    pre = card["preregistered"]
+    assert pre["arms"] == {"A": 2.0, "B": 2.0, "C": 2.0} and pre["activation_multiple"] == 2.0
+    assert pre["multiple_at_activation"] is True
+    assert pre["exit_profiles"]["C"] == {"trailing": False, "time_stop_sessions": 20}
+    assert (pre["planned_entries"], pre["min_divergent"], pre["hard_stop_weeks"]) == (120, 25, 30)
+    assert card["live_control_value"] == 2.0 and card["paused"] is False
+    blob = json.dumps(card)
+    for w in _S5_OUTCOME_WORDS:
+        assert w not in blob, w
+    assert card["sample_eta"]["study"]["n"] == 40 and card["sample_eta"]["study"]["planned_n"] == 120
+
+
+def test_s5_card_pauses_on_a_change_from_the_value_at_activation(monkeypatch, tmp_path):
+    card = _s5_card(monkeypatch, tmp_path, 10, k_act=2.0, live=2.5)
+    assert card["paused"] is True and card["pause_reason"].startswith("control_setting_changed")
+    assert card["live_control_value"] == 2.5 and card["progress"]["activation_multiple"] == 2.0
+
+
+def test_s5_card_at_the_read_point_computes_nothing(monkeypatch, tmp_path):
+    card = _s5_card(monkeypatch, tmp_path, 120)
+    assert card["read_state"] == "read_point_reached_unfrozen" and card["frozen_read"] is None
+    assert card["progress"]["read_point"] is True
+    for w in _S5_OUTCOME_WORDS:
+        assert w not in json.dumps(card), w
+    assert not (tmp_path / "rule_studies" / "s5_exit_rules_read.json").exists()
+
+
+def test_s5_card_pending_while_a_powered_arm_lacks_the_agreement(monkeypatch, tmp_path):
+    from tests import test_rule_study_read_s5 as s5t
+
+    card = _s5_card(monkeypatch, tmp_path, 120, real=[], today=s5t.LATE)
+    assert card["read_state"] == "read_pending" and "shadow agreement unavailable" in card["read_state_detail"]
+    prs.clear_cache()
+    # Every arm short of its pairs at the hard stop: UNDERPOWERED freezes from the counts.
+    card = _s5_card(monkeypatch, tmp_path, 40, real=[], today=s5t.LATE)
+    assert card["read_state"] == "read_point_reached_unfrozen"
+
+
+def test_s5_frozen_read_needs_its_exit_rules_identity(monkeypatch, tmp_path):
+    from tests import test_rule_study_read_s5 as s5t
+
+    st = s5t.resolved(2.0)
+    body = {"study_id": st.study_id, "start_date": st.start_date.isoformat(), "arms": dict(st.arms),
+            **rsr.freeze_identity(st), "today_et": "2027-11-08", "results": {"B": {"verdict": "KEEP"},
+                                                                            "C": {"verdict": "KEEP"}},
+            "recommended_arm": None}
+    p = tmp_path / "rule_studies" / f"{st.study_id}_read.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(body))
+    card = _s5_card(monkeypatch, tmp_path, 120)
+    assert card["read_state"] == "frozen" and card["frozen_read"]["results"]["B"]["verdict"] == "KEEP"
+    for key, bad in (("activation_multiple", 2.5), ("multiple_at_activation", False),
+                     ("exit_profiles", {"A": {}, "B": {}, "C": {}})):
+        prs.clear_cache()
+        p.write_text(json.dumps(dict(body, **{key: bad})))
+        card = _s5_card(monkeypatch, tmp_path, 120)
+        assert card["read_state"] == "frozen_unreadable" and key in card["read_state_detail"]

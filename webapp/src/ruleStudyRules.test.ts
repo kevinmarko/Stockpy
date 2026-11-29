@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { entryStudyRuleFor, fmtRuleValue } from "./ruleStudyRules";
+import { entryStudyRuleFor, exitRuleText, fmtRuleValue } from "./ruleStudyRules";
 import { MOCK_RULE_STUDIES } from "./api/mock";
 import type { RuleStudyEntryRuleCheck } from "./api/types";
 
@@ -38,5 +38,18 @@ describe("entryStudyRuleFor", () => {
     expect(entryStudyRuleFor("PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", studies)?.row.control).toBeNull();
     // The ATR stop is an exit setting: no entry study pins it.
     expect(entryStudyRuleFor("PAPER_PIPELINE_ATR_STOP_MULTIPLE", studies)).toBeNull();
+  });
+});
+
+describe("exitRuleText", () => {
+  it("names the rule from the profile, the session count from the profile itself", () => {
+    expect(exitRuleText({ trailing: false, time_stop_sessions: null })).toBe("fixed ATR stop");
+    expect(exitRuleText({ trailing: true, time_stop_sessions: null })).toBe("fixed ATR stop + trailing stop");
+    expect(exitRuleText({ trailing: false, time_stop_sessions: 15 })).toBe("fixed ATR stop + 15-session time stop");
+  });
+
+  it("a missing profile is unavailable, never a guessed rule", () => {
+    expect(exitRuleText(null)).toBe("rule unavailable");
+    expect(exitRuleText(undefined)).toBe("rule unavailable");
   });
 });

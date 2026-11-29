@@ -1973,3 +1973,53 @@ class TestSizingAdoption:
         res = run(S2)
         assert res.status == "applied", res.reason
         assert store_flags() == {ATR: 2.0}
+
+
+# ---------------------------------------------------------------------------
+# S5: the exit-rules kind is report-only until its keys exist (D2 S5 PR 2)
+# ---------------------------------------------------------------------------
+
+S5 = "s5_exit_rules"
+
+
+def _activate_s5(start: str = "2026-12-01", k_act=2.5):
+    """A valid activation record for the registered S5 definition (k_act recorded)."""
+    from execution import rule_studies as rs
+
+    q = rs.get_queued(S5)
+    p = rs.activation_path(S5)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"study_id": S5, "start_date": start,
+                             "definition_identity": rs.definition_identity(q.definition),
+                             "controls_in_force": {ATR: k_act}}))
+    st = get_study(S5)
+    assert st is not None and st.kind == "exit_rules" and dict(st.arms) == {"A": k_act, "B": k_act, "C": k_act}
+    return st
+
+
+class TestExitRulesReportOnly:
+    @pytest.mark.parametrize("arm", ["B", "C"])
+    def test_derive_change_is_manual_adoption_only(self, arm):
+        st = _activate_s5()
+        ch, why = rsp.derive_change(st, arm)
+        assert ch is None and why.startswith(rsp.MANUAL_ADOPTION_REASON) and "operator" in why
+        assert rsp.derive_change(st, "A")[0] is None  # the control is never a change
+
+    @pytest.mark.parametrize("arm", ["B", "C"])
+    def test_s5_adopt_is_manual_and_writes_nothing(self, alerts, arm):
+        _activate_s5()
+        freeze(S5, arm, {"B": "ADOPT" if arm == "B" else "KEEP", "C": "ADOPT" if arm == "C" else "KEEP"})
+        for _ in range(2):
+            res = run(S5)
+            assert res.status == rsp.S_MANUAL and res.reason.startswith(rsp.MANUAL_ADOPTION_REASON)
+            assert not res.wrote and res.arm == arm and res.key is None
+        assert store_flags() == {} and rows() == [] and alerts == []
+        by = {r.study_id: r for r in rsp.run_all()}
+        assert by[S5].status == rsp.S_MANUAL  # run_all runs the now-supported kind
+        assert store_flags() == {} and rows() == []
+
+    def test_s5_keep_or_no_frozen_read_is_a_plain_skip(self):
+        _activate_s5()
+        assert run(S5).status == rsp.S_SKIPPED  # collecting: no frozen read
+        freeze(S5, None, {"B": "KEEP", "C": "UNDERPOWERED"})
+        assert run(S5).status == rsp.S_SKIPPED

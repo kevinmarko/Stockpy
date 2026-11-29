@@ -7,9 +7,13 @@ import { api } from "../api/client";
 import {
   MOCK_RULE_STUDIES,
   MOCK_RULE_STUDY_DETAIL,
+  MOCK_RULE_STUDY_DETAIL_NO_DEFINITION,
   MOCK_RULE_STUDY_DETAIL_S4_QUEUED,
+  MOCK_RULE_STUDY_DETAIL_S5_ACTIVE,
+  MOCK_RULE_STUDY_DETAIL_S6_ACTIVE,
   MOCK_RULE_STUDY_PROMOTIONS,
   MOCK_RULE_STUDY_QUEUES,
+  s5Study,
 } from "../api/mock";
 import { holderWhyLabel, queueReasonLabel } from "../components/RuleStudyQueuePanel";
 import { RULE_STUDY_VERDICTS, type RuleStudy, type RuleStudyDetailResponse } from "../api/types";
@@ -179,6 +183,69 @@ describe("RuleTests", () => {
     expect(screen.getByTestId("rule-tests-locked-s6_sizing-B")).toHaveTextContent("at read point");
     expect(screen.getByTestId("rule-tests-arms-s6_sizing")).not.toHaveTextContent(/ADOPT|KEEP|UNDERPOWERED|NOT_COMPARABLE|undefined/);
     expect(screen.getByTestId("rule-tests-pane-s6_sizing")).toHaveTextContent("Position sizing");
+  });
+
+  it("S5 (exit rules) shows its registered progress with each arm's rule at k_act, never a result", async () => {
+    vi.spyOn(api, "getRuleStudies").mockResolvedValue(MOCK_RULE_STUDIES.lab_s5_active);
+    vi.spyOn(api, "getRuleStudyDetail").mockImplementation(async (id: string) =>
+      id === "s5_exit_rules" ? MOCK_RULE_STUDY_DETAIL_S5_ACTIVE : MOCK_RULE_STUDY_DETAIL_S6_ACTIVE
+    );
+    renderAt("/strategies/rule-tests?study=s5_exit_rules");
+    const checklist = await screen.findByTestId("rule-tests-checklist-s5_exit_rules");
+    expect(checklist).toHaveTextContent("34 of 120 planned");
+    expect(checklist).toHaveTextContent("Divergent pairs, arm B (fixed ATR stop + trailing stop)");
+    expect(checklist).toHaveTextContent("Divergent pairs, arm C (fixed ATR stop + 20-session time stop)");
+    expect(checklist).toHaveTextContent("0 of 25 needed");
+    expect(checklist).not.toHaveTextContent(/2\.5|2×/);
+    expect(screen.getByTestId("rule-tests-agreement-s5_exit_rules")).toHaveTextContent("4 comparable closes < 10 needed");
+    expect(screen.getByTestId("rule-tests-arm-s5_exit_rules-A")).toHaveTextContent("signal exit, fixed ATR stop at 2× ATR");
+    const armC = screen.getByTestId("rule-tests-arm-s5_exit_rules-C");
+    expect(armC).toHaveTextContent("signal exit, fixed ATR stop + 20-session time stop at 2× ATR");
+    expect(armC).toHaveTextContent("at read point");
+    expect(screen.getByTestId("rule-tests-guard-s5_exit_rules-B")).toHaveTextContent("0 (0)");
+    expect(screen.getByTestId("rule-tests-arms-s5_exit_rules")).not.toHaveTextContent(/ADOPT|KEEP|UNDERPOWERED|SHADOW_INVALID|undefined|time_stop|stop_trailing/);
+    expect(screen.getByTestId("rule-tests-pane-s5_exit_rules")).toHaveTextContent("Exit rules");
+    expect(screen.getByTestId("rule-tests-pane-s5_exit_rules")).toHaveTextContent("report-only");
+    // The live setting: k_act is the value at activation, paused on a change from it.
+    expect(screen.getByTestId("rule-tests-live-s5_exit_rules")).toHaveTextContent(
+      "every arm stops at the value in force at activation; paused when the live value differs from it"
+    );
+  });
+
+  it("S5 arms and entries tabs: the rule in words with k_act; leg counts withheld before the read", async () => {
+    vi.spyOn(api, "getRuleStudies").mockResolvedValue(MOCK_RULE_STUDIES.lab_s5_active);
+    vi.spyOn(api, "getRuleStudyDetail").mockResolvedValue(MOCK_RULE_STUDY_DETAIL_S5_ACTIVE);
+    renderAt("/strategies/rule-tests?study=s5_exit_rules&tab=arms");
+    expect(await screen.findByTestId("rule-tests-armvalue-s5_exit_rules-B")).toHaveTextContent("fixed ATR stop + trailing stop");
+    expect(screen.getByTestId("rule-tests-armmultiple-s5_exit_rules-C")).toHaveTextContent("2×");
+    await userEvent.click(screen.getByTestId("rule-tests-tab-entries"));
+    const table = await screen.findByTestId("rule-tests-entries");
+    const head = within(table).getAllByRole("columnheader").map((h) => h.textContent);
+    expect(head).toEqual(["Symbol", "Entered", "Arms with a leg"]);
+    expect(table).toHaveTextContent("A B C");
+    expect(screen.getByTestId("rule-tests-entries-withheld")).toHaveTextContent("diverged");
+  });
+
+  it("a frozen S5 read names each arm by its rule, never as a bare multiple", async () => {
+    const result = (verdict: "ADOPT" | "KEEP", lb: number) => ({
+      multiple: 2, pairs: 120, dropped: { row_lost: 0, unpriced: 0, missing_leg: 0 }, divergent: 40,
+      marked_to_market: 3, mean_d: 0.004, lower_bound: lb, lower_bound_level: 0.975, clusters: 12,
+      inference_note: null, p5_arm: -0.03, p5_control: -0.031, tail_no_worse: true,
+      exploratory: { mean_holding_days_arm: 6, mean_holding_days_control: 7, net_per_capital_day_arm: 0.001 },
+      row_lost_warning: false, verdict, verdict_reason: "x",
+    });
+    const frozen = s5Study({
+      read_state: "frozen",
+      frozen_read: { study_id: "s5_exit_rules", results: { B: result("ADOPT", 0.001), C: result("KEEP", -0.002) }, recommended_arm: "B" },
+    });
+    vi.spyOn(api, "getRuleStudies").mockResolvedValue({ ...MOCK_RULE_STUDIES.lab_s5_active, studies: [frozen] });
+    vi.spyOn(api, "getRuleStudyDetail").mockResolvedValue(MOCK_RULE_STUDY_DETAIL_S5_ACTIVE);
+    renderAt("/strategies/rule-tests?study=s5_exit_rules&tab=results");
+    const table = await screen.findByTestId("rule-study-verdicts-s5_exit_rules");
+    expect(within(table).getByTestId("rule-study-arm-C")).toHaveTextContent("C (fixed ATR stop + 20-session time stop, 2×)");
+    expect(screen.getByTestId("rule-study-recommended-s5_exit_rules")).toHaveTextContent(
+      "Recommended arm: B (fixed ATR stop + trailing stop, 2×)"
+    );
   });
 
   it("pre-registration tab lists the amendments, including one with no date", async () => {
@@ -696,6 +763,15 @@ describe("RuleTests queue", () => {
     expect(s5).toHaveTextContent("its promotion is still pending");
   });
 
+  it("S5 held while the live multiple is unusable says so in plain English", async () => {
+    vi.spyOn(api, "getRuleStudies").mockResolvedValue({ ...MOCK_RULE_STUDIES.lab, ...pickQueue("control_unavailable") });
+    renderAt();
+    const s5 = await screen.findByTestId("queue-row-s5_exit_rules");
+    expect(s5).toHaveTextContent("Held: the live setting it would take at activation is unusable (PAPER_PIPELINE_ATR_STOP_MULTIPLE=0.0)");
+    expect(s5).toHaveTextContent("any usable value is taken");
+    expect(screen.getByTestId("rule-study-slots")).toHaveTextContent("Slots: 0 of 2 held");
+  });
+
   it("an unreadable activation record is shown as holding a slot", async () => {
     vi.spyOn(api, "getRuleStudies").mockResolvedValue({ ...MOCK_RULE_STUDIES.lab, ...pickQueue("unreadable") });
     renderAt();
@@ -777,9 +853,20 @@ describe("Arms tab per study kind", () => {
     expect(screen.getByTestId("rule-tests-armvalue-s4-B")).toHaveTextContent("unavailable: no arm label in the registry");
   });
 
-  it("no definition (S5): the reason, never invented arms", () => {
-    render(<ArmsTab kind="unknown" studyId="s5" detail={MOCK_RULE_STUDY_DETAIL.s5_exit_rules} />);
+  it("no definition (an older registry): the reason, never invented arms", () => {
+    render(<ArmsTab kind="unknown" studyId="s5" detail={MOCK_RULE_STUDY_DETAIL_NO_DEFINITION} />);
     expect(screen.getByTestId("rule-tests-armdefs-empty-s5")).toHaveTextContent("collection_not_built");
+  });
+
+  it("exit rules (S5) queued: the rule per arm and what the multiple will be, never a fixed value", () => {
+    render(<ArmsTab kind="exit_rules" studyId="s5" detail={MOCK_RULE_STUDY_DETAIL.s5_exit_rules} />);
+    expect(headers("rule-tests-armdefs-s5")).toEqual(["Arm", "Exit rule", "ATR stop multiple", "The one difference"]);
+    expect(screen.getByTestId("rule-tests-armvalue-s5-C")).toHaveTextContent("fixed ATR stop + 20-session time stop");
+    expect(screen.getByTestId("rule-tests-armmultiple-s5-A")).toHaveTextContent(
+      "the live PAPER_PIPELINE_ATR_STOP_MULTIPLE at activation (now 2.5)"
+    );
+    expect(screen.getByTestId("rule-tests-armdef-s5-B")).toHaveTextContent("fixed ATR stop + trailing stop (control: fixed ATR stop)");
+    expect(screen.getByTestId("rule-tests-armdefs-s5")).not.toHaveTextContent("2.5×");
   });
 });
 
