@@ -850,11 +850,16 @@ def _check_frozen_matches_study(frozen: Dict[str, Any], study: Any) -> None:
             raise ValueError("frozen under different entry profiles: it read the earlier arm definitions")
 
 
-def _split_reason(reason: Any) -> List[str]:
-    """``plan()`` joins a row's reasons with "; "; a code's own detail is in
-    parentheses and never contains "; "."""
+def _split_reason(reason: Any, state: Optional[str] = None) -> List[str]:
+    """``plan()`` joins a *queued* row's reason codes with "; "; a code's own
+    detail is in parentheses and never contains "; ". Any other state (the
+    ``activation_*`` ones) carries free text, possibly a raw exception string
+    containing "; ", so it stays one item. ``state=None`` means a queue-code
+    string (the splitting behaviour)."""
     if not isinstance(reason, str) or not reason.strip():
         return []
+    if state is not None and state != "queued":
+        return [reason.strip()]
     return [p.strip() for p in reason.split("; ") if p.strip()]
 
 
@@ -890,7 +895,7 @@ def queue_block() -> Dict[str, Any]:
             rows.append({
                 "study_id": r.get("study_id"), "title": r.get("title"), "doc_path": r.get("doc_path"),
                 "position": r.get("position"), "state": r.get("state"), "reason": r.get("reason"),
-                "reasons": _split_reason(r.get("reason")), "waits_for": waits.get(r.get("study_id"), []),
+                "reasons": _split_reason(r.get("reason"), r.get("state")), "waits_for": waits.get(r.get("study_id"), []),
                 "activated_at": r.get("activated_at"), "start_date": r.get("start_date"),
                 "controls_in_force": dict(controls) if isinstance(controls, Mapping) else None,
             })

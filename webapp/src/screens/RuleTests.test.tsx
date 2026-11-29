@@ -6,7 +6,7 @@ import { RuleTests, estimatePace, newestFirst } from "./RuleTests";
 import { api } from "../api/client";
 import { MOCK_RULE_STUDIES, MOCK_RULE_STUDY_DETAIL, MOCK_RULE_STUDY_PROMOTIONS, MOCK_RULE_STUDY_QUEUES } from "../api/mock";
 import { holderWhyLabel, queueReasonLabel } from "../components/RuleStudyQueuePanel";
-import type { RuleStudy, RuleStudyDetailResponse } from "../api/types";
+import { RULE_STUDY_VERDICTS, type RuleStudy, type RuleStudyDetailResponse } from "../api/types";
 import type { ReadableStudy } from "../components/RuleStudiesPanel";
 
 // Records the reload callbacks screens hand to useAutoPoll (still delegating to the real hook), so a
@@ -124,6 +124,10 @@ describe("RuleTests", () => {
     expect(await screen.findByTestId("rule-tests-results-locked-s2_atr_stop")).toHaveTextContent(
       "Results unlock when the read is frozen."
     );
+    // every verdict the type lists is named, NOT_COMPARABLE included
+    for (const v of RULE_STUDY_VERDICTS) {
+      expect(screen.getByTestId("rule-tests-results-locked-s2_atr_stop")).toHaveTextContent(v);
+    }
   });
 
   it("results tab shows the frozen verdicts once frozen", async () => {

@@ -649,8 +649,9 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # shared read-only engine), execution.paper_lab_ledger.open_lab_store
         # (lab), execution.rule_studies (registry, shadow-id check), with
         # strategy_id-filtered sqlalchemy text() queries. Every project import
-        # is lazy, inside a function; datetime the timestamps.
-        allowed = allowed | {"data", "datetime", "execution", "pilots", "sqlalchemy"}
+        # is lazy, inside a function; datetime the timestamps; threading + time
+        # for the 30 s M1 closed-trade rows cache (stdlib).
+        allowed = allowed | {"data", "datetime", "execution", "pilots", "sqlalchemy", "threading", "time"}
     if module_name == "prompt_registry":
         allowed = allowed | {"prompt_registry"}
     if module_name == "catalog":

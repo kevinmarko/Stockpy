@@ -1,7 +1,8 @@
 # Rule-study auto-adoption applied an arm when the paper sleeve could not decide (2026-11)
 
 **Status: Fixed (2026-11-25), operator-directed (improvement wave, backlog F2 / execution sweep P8).**
-Paper only: the writer can only touch its six `PAPER_PIPELINE_*` keys. Branch
+Paper only: the writer can only touch its `PAPER_PIPELINE_*` keys (six when this was written; seven since 2026-11-29, when S6 added
+`PAPER_PIPELINE_FLAT_PROBE_SIZING`, kevinmarko/Stockpy#1548). Branch
 `rule-study-adoption-and-stop-guard`.
 
 ## What happened

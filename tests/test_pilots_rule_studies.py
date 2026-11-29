@@ -1023,6 +1023,16 @@ def test_split_reason():
         "a", "waiting_for:x (its read is not frozen (no_frozen_read))", "b"]
 
 
+def test_split_reason_only_splits_queued_codes():
+    raw = "ValueError: bad json; line 3 (a; b)"
+    # an activation_* state carries free text (maybe a raw exception): one item
+    for st in ("activation_unreadable", "activation_stale", "activation_orphan"):
+        assert prs._split_reason(raw, st) == [raw]
+    # a queued row's joined codes still split
+    assert prs._split_reason("queued_behind:s1; waiting_for_slot", "queued") == ["queued_behind:s1", "waiting_for_slot"]
+    assert prs._split_reason("  ", "activation_stale") == []
+
+
 # -- S4, the deferral kind (study automation D2 PR 2) ----------------------------------
 
 def _s4_card(monkeypatch, tmp_path, n, *, boom=False, today=None):

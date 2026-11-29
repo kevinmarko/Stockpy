@@ -80,6 +80,10 @@ export const GLOSSARY: Record<string, GlossaryValue> = {
   "guard-blocked stops":
     // 0.5 is the fixed STOP_MIN_PRICE_RATIO algorithm constant of execution/paper_entry_rules.py (not a tunable).
     "The paper ATR stop has a bad-price guard: when the price is below half the entry price it treats the quote as an unadjusted split or a bad print and does not stop. The S2 arm table's Guard-blocked column counts, per arm, the legs whose stop would have fired but the guard held (for a treatment arm, in brackets, the cohort pairs touched). These legs are not stop hits and are not dropped: they stay in the comparison with their real later outcome, exactly as the live position is held. It is a disclosure, so it is shown before the read; a count concentrated in one arm is the case to read with care.",
+  "rule study queue":
+    "The Rule tests screen runs only a few pre-registered studies at once (the 'max' on the queue panel), so the rest wait in a registered order. A study holds a slot from activation until its read is frozen and its promotion has nothing left to do; a study with an unreadable, stale or orphaned activation record also holds a slot and collects nothing. Each queued row says why it is waiting, in plain words: behind an earlier study, waiting for another study's read, waiting for a free slot, or its collection is not built yet. The panel is read-only; the daily rule-evidence job activates a study, never this screen. An unreadable queue is reported as unavailable, never shown as empty.",
+  "m1 module sleeves":
+    "M1 asks one question: does each signal module's paper sleeve beat the seeded random control? Until its read is frozen the panel shows only progress (qualifying trips per sleeve toward the planned n, weeks elapsed, when the read is due), never a mean, a difference or a p-value. While M1 collects, every other module-sleeve figure on the Experiments screen covers only trips entered on or before the shown cutoff, data already seen when M1 was registered, so later results stay blinded. Once frozen, each module shows its verdict from the frozen file: beats the control, no edge detected, or underpowered.",
   "s3 re-base":
     "The S3 entry-rule study was restarted ('re-based') at the instant shown on the Rule tests screen. Arm A is now the no-caps control, and every other arm changes exactly one rule versus A (the arm table lists each difference). Legs, decisions and capacity rows from before that instant ran under the old arm definitions, so they are excluded from the read, and sleeve entries from before it were sold with the close reason 'Voided (pre-re-base arm)'. The excluded count is shown on the banner; when it cannot be counted it reads 'unavailable', never 0. Which arm is ahead stays hidden until the frozen read, as before.",
   "tiered cost model":
@@ -304,13 +308,13 @@ export const TAB_HELP: Record<string, TabHelp> = {
     title: "Rule Tests",
     description:
       "Pre-registered paper studies of one trading rule each. You see progress only until a study's read is frozen, never which arm is ahead. When a study has been re-based, a banner states the re-base instant, which arm is the control and how many earlier entries were excluded. Entry decisions skipped outside regular hours carry an ext_* reason, shown in plain words with the raw code on hover.",
-    keyConcepts: ["frozen read", "sample size and eta", "guard-blocked stops", "s3 re-base", "extended-hours fills"],
+    keyConcepts: ["frozen read", "rule study queue", "sample size and eta", "guard-blocked stops", "s3 re-base", "extended-hours fills"],
   },
   experiments: {
     title: "Experiments",
     description:
       "One leaderboard of every paper sleeve, rule-study arm, shadow leg and lab arm, each against its control. Only the main pipeline row is the paper track record; sleeves, shadow legs and lab arms never count toward it or toward Kelly, and the lab arms trade a separate paper ledger. Closed / needed shows how many trades, entries, days or legs a sleeve has against the minimum its registry states; where no minimum is registered the needed count and the runway show a dash and say why. Click a row for its equity curve against the control, the checklist for whether the edge is real, fill realism and recent trades.",
-    keyConcepts: ["excess vs control", "minimum sample (min-n)", "shadow leg", "expectancy"],
+    keyConcepts: ["excess vs control", "minimum sample (min-n)", "shadow leg", "expectancy", "m1 module sleeves"],
   },
   diagnostics: {
     title: "Diagnostics bench",

@@ -1386,8 +1386,8 @@ as static weights. Fix the cause (validation DB: §3.11) and the next cycle reco
 
 When a rule study's single frozen read says ADOPT (S2 `docs/experiments/s2_atr_stop.md`, S3
 `docs/experiments/s3_entry_rules.md`), the daily rule-evidence timer (18:15 ET weekdays) changes
-that arm's one paper setting in the runtime-flags store and sends a push alert. Only six
-`PAPER_PIPELINE_*` keys can ever change; nothing real-money, Robinhood or queue-related.
+that arm's one paper setting in the runtime-flags store and sends a push alert. Only seven
+`PAPER_PIPELINE_*` keys can ever change (`execution/rule_study_promotion.py::ALLOWED_KEYS`); nothing real-money, Robinhood or queue-related.
 
 ```bash
 python scripts/rule_study_promotion.py --status          # every decision, with before/after

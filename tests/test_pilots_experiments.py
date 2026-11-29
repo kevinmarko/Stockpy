@@ -1029,3 +1029,47 @@ def test_module_rows_carry_m1_trips_before_the_freeze():
     assert _row(out, "module/momentum")["m1_trips"] == 7
     assert _row(out, "module/control_random")["m1_trips"] == 9
     assert _row(out, "main_pipeline")["m1_trips"] is None
+
+
+def test_m1_unavailable_cutoff_comes_from_the_study_module():
+    from execution import module_sleeve_study as m1
+
+    blk = ex._m1_unavailable("x")
+    assert blk["blinding"]["as_of_cutoff"] == m1.BLIND_CUTOFF.isoformat() == "2026-11-27"
+
+
+def test_m1_rows_cache_30s_ttl_and_failures_not_cached(monkeypatch):
+    import sys
+    import types
+
+    ex.clear_m1_rows_cache()
+    calls = {"n": 0, "boom": False}
+
+    class _M1:
+        @staticmethod
+        def load_rows(store):
+            calls["n"] += 1
+            if calls["boom"]:
+                raise RuntimeError("locked")
+            return [calls["n"]]
+
+    fake = types.ModuleType("data.paper_account_store")
+    fake.PaperAccountStore = lambda *a, **k: object()
+    monkeypatch.setitem(sys.modules, "data.paper_account_store", fake)
+    monkeypatch.setattr(ex, "_main_db_url", lambda u: u)
+    monkeypatch.setattr(ex, "_release", lambda s: None)
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(ex.time, "monotonic", lambda: clock["t"])
+    try:
+        assert ex._m1_rows_cached("db", _M1) == [1] and ex._m1_rows_cached("db", _M1) == [1]
+        assert calls["n"] == 1
+        clock["t"] += ex._M1_ROWS_TTL_SECONDS + 1
+        assert ex._m1_rows_cached("db", _M1) == [2]
+        clock["t"] += ex._M1_ROWS_TTL_SECONDS + 1
+        calls["boom"] = True
+        with pytest.raises(RuntimeError):
+            ex._m1_rows_cached("db", _M1)
+        calls["boom"] = False
+        assert ex._m1_rows_cached("db", _M1) == [4]
+    finally:
+        ex.clear_m1_rows_cache()

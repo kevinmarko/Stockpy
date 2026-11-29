@@ -43,13 +43,17 @@ degrades on its own and reports ``sources[name] = {ok, reason}``; one broken sou
 never blanks the others. Nothing here raises (CONSTRAINT #6). Read-only throughout.
 
 Dependency-light at import (stdlib only); every project import is lazy, inside a
-function (``tests/test_pilots_strategy_matrix.py`` allowlist). No module-global cache:
-the expensive parts (readiness, rule studies) carry their own TTL caches.
+function (``tests/test_pilots_strategy_matrix.py`` allowlist). The expensive parts
+(readiness, rule studies) carry their own TTL caches; the only cache here is the 30 s
+one on M1's closed-trade rows (``_m1_rows_cached``). Its freeze/blinding state is
+re-read on every request, never cached, so a freeze shows at once.
 """
 from __future__ import annotations
 
 import logging
 import math
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
@@ -385,12 +389,25 @@ M1_READ_STATES = ("collecting", "frozen", "frozen_unreadable", "data_unavailable
 _M1_VERDICT_KEYS = ("verdict", "verdict_reason", "n", "n_control", "mean_pct", "d_pct", "p_holm")
 
 
+def _m1_blind_cutoff() -> Optional[str]:
+    """M1's blinding cutoff, from the study module (function-local import: pilots/*
+    stays off heavy imports at module load). Never raises: a failed import is an
+    honest None, not a stale literal."""
+    try:
+        from execution.module_sleeve_study import BLIND_CUTOFF
+
+        return BLIND_CUTOFF.isoformat()
+    except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
+        logger.warning("experiments: M1 blind cutoff unavailable: %s", exc)
+        return None
+
+
 def _m1_unavailable(reason: str) -> Dict[str, Any]:
     return {"study_id": "m1_module_sleeves", "doc_path": "docs/experiments/m1_module_sleeves.md",
             "read_state": "data_unavailable", "read_state_detail": reason,
             "registered_on": None, "first_entry_date": None, "hard_stop": None,
             "planned_n": None, "floor_n": None, "m": None, "control_id": CONTROL_MODULE_ID,
-            "blinding": {"blinded": True, "basis": "seen_before_m1", "as_of_cutoff": "2026-11-27",
+            "blinding": {"blinded": True, "basis": "seen_before_m1", "as_of_cutoff": _m1_blind_cutoff(),
                          "m1_read_state": None, "detail": reason,
                          "note": "M1's state is unavailable: module-sleeve outcomes stay blinded."},
             "progress": None, "verdicts": None, "read": None}
@@ -450,17 +467,41 @@ def build_m1_block(m1: Any, *, today: Any, state: Mapping[str, Any],
     return out
 
 
-def _load_m1(db_url: Optional[str], now: Optional[datetime]) -> Dict[str, Any]:
-    from execution import module_sleeve_study as m1
+_M1_ROWS_TTL_SECONDS = 30.0
+_m1_rows_lock = threading.Lock()
+_m1_rows_cache: Dict[Optional[str], Tuple[float, Any]] = {}
 
-    def _rows() -> Any:
+
+def _m1_rows_cached(db_url: Optional[str], m1: Any) -> Any:
+    """M1's closed module-sleeve trades, cached 30 s per ``db_url`` under a compute
+    lock (the ``/strategy/rule-studies`` pattern). Only reached while M1's read is not
+    frozen (``build_m1_block`` returns before calling the loader otherwise), and a
+    failure is never cached."""
+    with _m1_rows_lock:
+        hit = _m1_rows_cache.get(db_url)
+        if hit is not None and hit[0] > time.monotonic():
+            return hit[1]
         from data.paper_account_store import PaperAccountStore
 
         store = PaperAccountStore(_main_db_url(db_url), readonly=True, shared_engine=True)
         try:
-            return m1.load_rows(store)
+            rows = m1.load_rows(store)
         finally:
             _release(store)
+        _m1_rows_cache[db_url] = (time.monotonic() + _M1_ROWS_TTL_SECONDS, rows)
+        return rows
+
+
+def clear_m1_rows_cache() -> None:
+    with _m1_rows_lock:
+        _m1_rows_cache.clear()
+
+
+def _load_m1(db_url: Optional[str], now: Optional[datetime]) -> Dict[str, Any]:
+    from execution import module_sleeve_study as m1
+
+    def _rows() -> Any:
+        return _m1_rows_cached(db_url, m1)
 
     return build_m1_block(m1, today=m1.today_et(now), state=m1.frozen_state(), rows_loader=_rows)
 

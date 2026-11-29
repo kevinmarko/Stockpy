@@ -274,6 +274,7 @@ automatically (plan `.claude/rule_study_promotion_implementation_plan.md`):
   `..._MAX_RUNUP_20D`, `..._ATR_STOP_MULTIPLE`, `..._REGIME_MIN_SIZE_MULTIPLIER`,
   `..._REGIME_VETO_ENABLED`); never `PAPER_TRADING`, `ADVISORY_ONLY`, a
   Robinhood, queue-mode, notional-cap or credential key.
+  *(Note, 2026-11-29: the allowlist is now seven keys; S6 added `PAPER_PIPELINE_FLAT_PROBE_SIZING` in kevinmarko/Stockpy#1548. The registered text above is left as written.)*
 - **When it refuses or waits.** The live value no longer equals the control
   arm's (`live_changed`), the rest of an entry study's control baseline has
   changed since (`baseline_changed`), the key is pinned by a shell export
