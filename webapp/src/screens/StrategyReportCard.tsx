@@ -285,6 +285,16 @@ function ReportCardRow({ row }: { row: StrategyReportCardRow }) {
                 {actual.reason}
               </div>
             )}
+            {/* M1 blinding (module sleeves only): the figures above cover already-seen trips only. */}
+            {row.m1_blinding && (
+              <div
+                data-testid={`report-card-m1-blinding-${row.pilot_id}`}
+                title={row.m1_blinding.reason}
+                style={{ fontSize: "var(--t-caption)", color: theme.textMuted, marginTop: "var(--s-1)" }}
+              >
+                {row.m1_blinding.note}
+              </div>
+            )}
           </div>
         </div>
       </div>

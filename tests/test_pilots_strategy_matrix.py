@@ -712,6 +712,12 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # module's paper excess in the served block until M1's read freezes.
         # numpy at its import, no engine; never loaded at module import.
         allowed = allowed | {"execution"}
+    if module_name == "m1_blind":
+        # execution.module_sleeve_study (lazy, function-local): M1's one
+        # blinding helper, applied to the trade retrospective and the Strategy
+        # Report Card (batch review 11). numpy at its import, no engine.
+        # collections: collections.abc (Callable, Mapping) for the type hints.
+        allowed = allowed | {"collections", "execution"}
     if module_name == "var_es":
         # GET /risk/var-es: every project import is lazy, inside a function --
         # data.historical_store.HistoricalStore(readonly=True) (account

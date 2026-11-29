@@ -541,7 +541,8 @@ def frozen_identity_problem(frozen: Any) -> Optional[str]:
 # holds the cutoff and the "is M1 frozen" check; ``pilots/paper_outcomes.py``,
 # ``pilots/experiments.py``, ``pilots/paper_broker.py``,
 # ``pilots/paper_portfolio.py``, ``pilots/dynamic_weights.py``,
-# ``shared/research_diagnostics.py`` and ``api/state_api.py`` all call it.
+# ``shared/research_diagnostics.py``, ``api/state_api.py`` and ``pilots/m1_blind.py``
+# (the trade retrospective, its insights and the Strategy Report Card) all call it.
 # The dynamic weights' machine input (``signals/dynamic_weights.py``) is NOT
 # blinded (operator, 2026-11-27): only what the operator reads is.
 

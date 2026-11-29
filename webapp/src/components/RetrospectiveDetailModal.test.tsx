@@ -46,3 +46,22 @@ describe("RetrospectiveDetailModal", () => {
     expect(await screen.findByText("MSFT")).toBeInTheDocument();
   });
 });
+
+describe("RetrospectiveDetailModal — M1-withheld trip", () => {
+  beforeEach(() => { vi.mocked(api.getRetrospectiveTrade).mockReset(); });
+  afterEach(() => cleanup());
+
+  it("renders a withheld record (null outcome) without crashing and never shows a P&L", async () => {
+    const withheld = MOCK_RETROSPECTIVE_TRADES.find((t) => t.outcome_withheld) as RetrospectiveTradeRecord;
+    expect(withheld).toBeDefined();
+    expect(withheld.realized_pnl).toBeNull();
+    vi.mocked(api.getRetrospectiveTrade).mockResolvedValue(withheld);
+    render(<RetrospectiveDetailModal isOpen tradeId={withheld.trade_id} onClose={() => {}} />);
+    const pnl = await screen.findByTestId("retro-realized-pnl");
+    expect(pnl).toHaveTextContent("withheld");
+    expect(pnl.textContent).not.toMatch(/\$|NaN/);
+    expect(screen.getByTestId("retro-outcome-withheld")).toHaveTextContent(withheld.outcome_withheld as string);
+    expect(screen.getAllByText("Withheld").length).toBe(2); // MAE and MFE tiles
+    expect(screen.queryByText("Evaluation data unavailable")).toBeNull();
+  });
+});

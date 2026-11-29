@@ -4789,9 +4789,11 @@ export interface PaperBrokerClosedTrade {
   entry_ts: string | null;
   entry_price: number;
   exit_ts: string;
-  exit_price: number;
+  /** null when M1 withholds this trip's outcome (`outcome_withheld`), never a fabricated 0. */
+  exit_price: number | null;
   commission: number;
-  realized_pnl: number;
+  /** null when M1 withholds this trip's outcome (`outcome_withheld`), never a fabricated 0. */
+  realized_pnl: number | null;
   realized_pnl_pct: number | null;
   holding_period_days: number | null;
   // "flatten" (default/manual), "roll", "expiry_settlement", or for pipeline
@@ -4811,6 +4813,13 @@ export interface PaperBrokerClosedTrade {
   exit_ext_quote: PaperExtQuote | null;
   /** Set when the entry-session lookup failed (the exit side is read from the row itself). */
   session_error?: string | null;
+  /**
+   * M1 blinding (execution/module_sleeve_study.py::redact_trade_rows): a module-sleeve
+   * trip entered after M1's cutoff is listed with every outcome field
+   * (TRADE_OUTCOME_KEYS: realized_pnl, realized_pnl_pct, exit_price, exit_ext_quote,
+   * exit_context_json) null until M1's read is frozen; this says why. Absent otherwise.
+   */
+  outcome_withheld?: string | null;
 }
 
 export interface PaperBrokerResetResult {
@@ -4952,6 +4961,23 @@ export interface StrategyReportCardRow {
   is_pilot: boolean;
   predicted: StrategyReportCardPredicted;
   actual: StrategyReportCardActual;
+  /** Module-sleeve buckets only, while M1 is blinded (absent on every other row). */
+  m1_blinding?: StrategyReportCardM1Blinding | null;
+}
+
+/**
+ * pilots/m1_blind.py::report_card_blinding. While M1's read is not frozen a module-sleeve
+ * bucket's `actual` covers only trips entered on or before `as_of_cutoff`; later trips are
+ * dropped before any stat and counted here. `as_of_cutoff` null = the blinding state was
+ * unreadable and every trip of the sleeve is withheld (fail closed).
+ */
+export interface StrategyReportCardM1Blinding {
+  blinded: boolean;
+  basis: string | null;
+  as_of_cutoff: string | null;
+  withheld_trade_count: number;
+  reason: string;
+  note: string;
 }
 
 /**
@@ -5164,7 +5190,8 @@ export type RetrospectiveSnapshotStatus = "captured" | "not_captured";
 // "bars_unavailable", and "pending" -- none of which the backend has ever
 // emitted (grep pilots/retrospective_composer.py's excursion_record
 // construction: only "available" and "evaluation data unavailable" appear).
-export type RetrospectiveEvaluationStatus = "available" | "evaluation data unavailable";
+// "withheld": an M1 module-sleeve trip whose outcome is hidden until M1's read is frozen.
+export type RetrospectiveEvaluationStatus = "available" | "evaluation data unavailable" | "withheld";
 // Real wire values only (STATUS_AVAILABLE / STATUS_INSUFFICIENT_SAMPLE /
 // STATUS_NOT_APPLICABLE in pilots/retrospective_composer.py). A prior
 // version of the frontend checked `=== "scored"` -- a value the backend has
@@ -5248,9 +5275,11 @@ export interface RetrospectiveTradeRecord {
   entry_ts: string | null;
   entry_price: number;
   exit_ts: string | null;
-  exit_price: number;
+  /** null when M1 withholds this trip's outcome (`outcome_withheld`). */
+  exit_price: number | null;
   commission: number;
-  realized_pnl: number;
+  /** null when M1 withholds this trip's outcome (`outcome_withheld`). */
+  realized_pnl: number | null;
   realized_pnl_pct: number | null;
   holding_period_days: number | null;
   close_reason: string;
@@ -5269,6 +5298,13 @@ export interface RetrospectiveTradeRecord {
   calibration: RetrospectiveCalibration;
   narrative: string;
   narrative_text?: string;
+  /**
+   * M1 blinding (pilots/m1_blind.py::redact_retrospective): set on a module-sleeve trip
+   * entered after M1's cutoff while M1's read is not frozen. The outcome fields, the
+   * excursion (evaluation_status "withheld"), the exit context and the outcome-derived
+   * narrative are withheld; this says why. Absent otherwise.
+   */
+  outcome_withheld?: string | null;
 }
 
 export interface StrategyCohortBreakdown {
@@ -5332,6 +5368,14 @@ export interface BatchRetrospectiveInsightsResponse {
   unrecorded_cohort: CohortInsightMetrics;
   contrastive_insights: string[];
   bridge_health: BridgeHealthMetrics;
+  /** M1 blinding (pilots/m1_blind.py): true while M1's read is not frozen (or its state is unreadable). */
+  m1_blinded?: boolean | null;
+  /** Module-sleeve trips left out of every cohort because M1 withholds their outcome. */
+  m1_withheld_trips?: number | null;
+  /** Why they were left out; null when none was. */
+  m1_withheld_reason?: string | null;
+  /** The cutoff the kept module trips were entered by; null when not blinded. */
+  m1_as_of_cutoff?: string | null;
 }
 
 export interface BridgeReliabilityResponse extends BridgeHealthMetrics {}

@@ -237,6 +237,17 @@ A `NetworkFirst` runtime caching rule is configured for API `GET` requests (excl
   `MOCK_DIAGNOSTICS.sleeve_ic` stays the post-freeze card. The queue renders as a list of cards (no sideways scroll at 390 px). Tests:
   `Experiments.test.tsx` ("M1 block and the module-sleeve blinding"), `StrategyReportCard.test.tsx`, `tests/test_m1_blinding.py`,
   `tests/test_pilots_experiments.py`.
+  **Batch review 11 (2026-11-29)** closed three more paths with `pilots/m1_blind.py` (fail closed: a failed check withholds every
+  `module/*` trip, as `pilots/paper_broker.py` does): `GET /pilots/paper-broker/trades/{id}/retrospective` keeps its shape for a
+  withheld trip (outcome, excursion `evaluation_status: "withheld"`, exit context and narrative withheld, `outcome_withheld`);
+  `GET /pilots/paper-broker/retrospective/insights` leaves withheld trips out of every cohort and reports `m1_withheld_trips` /
+  `m1_withheld_reason`; `GET /strategy/report-card` drops them before bucketing and gives each module row an `m1_blinding` block
+  (`withheld_trade_count`, `note`). The webapp renders a withheld closed trade as "withheld" with the reason as a tooltip
+  (`components/paper/OutcomeWithheld.tsx`) on Paper Broker (no Autopsy button), the position detail, the Retrospective Journal and
+  its detail modal, instead of crashing on `exit_price.toFixed()`. Mock: trade 501 in `MOCK_RETROSPECTIVE_TRADES` (also a
+  closed-trade row), `MOCK_RETROSPECTIVE_INSIGHTS.m1_*`, the `module/macd_momentum` report-card row. Tests:
+  `tests/test_m1_blinding_gaps.py`, `PaperBroker.test.tsx`, `RetrospectiveDetailModal.test.tsx`,
+  `RetrospectiveJournalM1Blinding.test.tsx`, `StrategyReportCard.test.tsx`.
 - **Research, Diagnostics bench** (`/research/diagnostics`, `screens/DiagnosticsBench.tsx`). The index drives three groups;
   each card fetches its own `GET /diagnostics/{id}`, so one failing card never blanks the others. An unavailable card shows its
   reason and, for artifact cards, the exact command from `how_to_produce` in `components/CopyCommandBlock.tsx`.
