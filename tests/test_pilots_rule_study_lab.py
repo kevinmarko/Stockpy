@@ -131,8 +131,12 @@ def test_no_peeking_before_frozen(monkeypatch):
     assert out["entries_error"] is None and len(out["entries"]) == 1
     row = out["entries"][0]
     assert row["symbol"] == "AAPL" and row["arms_with_leg"] == ["A", "B", "C"]
-    assert row["counts"] == {"open": 2, "closed": 1, "row_lost": 0}
+    # S2's arms are nested stops off one entry: {closed:1, open:2} would say B
+    # stopped out -- an arm outcome -- so the counts are withheld too.
+    assert row["counts"] is None
     assert row["per_arm"] is None
+    assert out["withheld_fields"] == ["counts", "per_arm"]
+    assert "which of an entry's legs" in out["withheld_reason"]
     keys = _keys(json.loads(json.dumps(out, default=str)))
     assert not keys & set(_FORBIDDEN_KEYS)
     blob = json.dumps(out, default=str)
@@ -144,6 +148,7 @@ def test_frozen_shows_per_arm_status(monkeypatch):
     monkeypatch.setattr(lab, "_read_state", lambda sid: "frozen")
     out = lab.compute_study_detail("s2_atr_stop")
     assert out["per_arm_outcomes_visible"] is True and out["withheld_reason"] is None
+    assert out["entries"][0]["counts"] == {"open": 2, "closed": 1, "row_lost": 0}
     per_arm = out["entries"][0]["per_arm"]
     assert per_arm["B"]["status"] == "closed" and per_arm["B"]["close_reason"] == "stop_atr"
     assert per_arm["A"]["status"] == "open" and per_arm["C"]["status"] == "open"

@@ -99,6 +99,8 @@ _NO_MULTIPLE_KINDS = ("deferral", "sizing")
 _DEFERRAL_WITHHELD = ("arms_with_leg", "counts", "per_arm")
 #: An exit-rules study's (S5) entry-row fields withheld before the read.
 _EXIT_RULES_WITHHELD = ("counts", "per_arm")
+#: An exit (ATR-multiple) study's (S2) entry-row fields withheld before the read.
+_EXIT_WITHHELD = ("counts", "per_arm")
 _WITHHELD_GENERIC = (
     "Before the frozen read, an entry shows only how many of its legs are open, closed "
     "or lost, never which arm closed (pre-registration: no peeking)."
@@ -400,13 +402,22 @@ def _withheld_fields(study: Any, frozen: bool) -> List[str]:
     some open names a divergent pair and which way it went before the read
     (its registration shows only the aggregate per-arm counts and divergent
     totals before the read, line 133). Every entry opens all three legs at
-    once, so ``arms_with_leg`` says nothing arm-specific and stays."""
+    once, so ``arms_with_leg`` says nothing arm-specific and stays. An exit
+    study (S2) withholds ``counts`` for the same reason: its arms are nested
+    ATR stops (B 2.0 inside A 2.5 inside C 3.5) off one entry price, ATR and
+    row, and a SELL signal closes all three in one cycle, so an entry with one
+    leg closed and two open can only mean B stopped out -- an arm outcome
+    (``docs/experiments/s2_atr_stop.md``: only aggregates before the read).
+    An entry study (S3) keeps ``counts``: each arm opens its own legs under its
+    own entry rules, so the counts are arm-agnostic leg totals."""
     if frozen:
         return []
     if _kind(study) == "deferral":
         return list(_DEFERRAL_WITHHELD)
     if _kind(study) == "exit_rules":
         return list(_EXIT_RULES_WITHHELD)
+    if _kind(study) == "exit":
+        return list(_EXIT_WITHHELD)
     return ["per_arm"]
 
 
@@ -427,6 +438,12 @@ def _withheld_reason(study: Any) -> str:
                 "of an entry's legs are open or closed would show which entries diverged and how, before the "
                 "read; those counts stay withheld with every per-arm status (pre-registration: no peeking; "
                 "progress shows only the registered per-arm counts and divergent totals).")
+    if _kind(study) == "exit":
+        return ("Before the frozen read, an entry shows only its symbol, entry time and that every arm has a "
+                "leg. The arms are nested ATR stops off the same entry, so how many of an entry's legs are "
+                "open or closed would show which of an entry's legs stopped out first, before the read; those "
+                "counts stay withheld with every per-arm status (pre-registration: no peeking; progress shows "
+                "only the registered aggregates).")
     return _WITHHELD_GENERIC
 
 

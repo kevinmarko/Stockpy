@@ -95,7 +95,8 @@ def test_seed_is_insert_or_ignore_and_skips_unusable_rows():
     assert store.seed_exit_state(SID, [_seed(px=150.0)], now=NOW) == 0  # existing row kept
     st = store.exit_state(SID)["X"]["state"]
     assert st["high_water_price"] == 100.0 and st["guard_skips"] == 0 and st["time_stop_wait_cycles"] == 0
-    assert st["time_stop_due_date"] is None and st["high_water_at"] == NOW
+    # The seed's mark time is the entry time, not the write time (batch review #12, F2).
+    assert st["time_stop_due_date"] is None and st["high_water_at"] == ENTRY
 
 
 def test_the_mark_only_rises_and_a_rerun_is_a_no_op():
@@ -245,3 +246,139 @@ def test_split_moves_an_s5_shadow_legs_mark_too():
     with store.engine.connect() as c:
         hw, px = c.execute(text("SELECT high_water_price, source_entry_price FROM rule_shadow_legs")).one()
     assert (hw, px) == (pytest.approx(30.0), pytest.approx(25.0))
+
+
+# -- batch review #12: split adjustment edge cases (F2, F3, F3b) -------------------
+
+PRE_EX = datetime(2026, 2, 27, 20, 0)  # held at the 2026-03-02 ex-date's prior close
+EX_DAY_CYCLE = datetime(2026, 3, 2, 15, 0)  # the ex-date's cycle, split not applied yet (FMP late)
+
+
+def _held_x(store=None, sym="X", sid=SID, ts=PRE_EX):
+    from data.paper_account_store import PaperOrder
+
+    if store is None:
+        store = _store()
+        store.reset_account(1_000_000.0)
+    assert store.apply_fill(f"open-{sym}-{sid}", sym, "buy", 100.0, 100.0, 0.0, strategy_id=sid)
+    with session_scope(store.Session) as s:
+        s.query(PaperPosition).filter_by(symbol=sym, strategy_id=sid).update({"entry_ts": ts})
+        s.query(PaperOrder).filter_by(client_order_id=f"open-{sym}-{sid}").update({"timestamp": ts})
+    return store
+
+
+def _plan_x(store, price):
+    from datetime import date
+    from types import SimpleNamespace
+
+    import main_orchestrator as mo
+
+    xs = store.exit_state(SID)
+    info = xs["X"]
+    pos = SimpleNamespace(symbol="X", qty=info["qty"], avg_entry_price=info["avg_entry_price"])
+    row = {"Price": price, "ATR": 1.0}
+    return mo._plan_exit_rule_stops(positions=[pos], state=xs, fill_rows={"X": row}, eval_rows={"X": row},
+                                    entry_indicators={}, atr_multiple=2.5, trailing_on=True,
+                                    time_stop_sessions=0, exiting=set(), session_date=date(2026, 3, 3))
+
+
+def test_a_seed_written_after_the_ex_date_before_the_split_moves_with_the_split():
+    """F2: a pre-ex position first seeded on the ex-date (split not applied
+    yet) carries its mark as of entry, so the split divides it with the
+    position's avg; left at ``now`` it kept 100 against an avg of 25 and the
+    next cycle closed it on a false trailing stop."""
+    store = _held_x()
+    stops, writes, _ = _plan_x(store, 25.0)  # post-split price on the old basis: guard skip
+    assert not stops
+    assert writes["seeds"] and writes["seeds"][0]["high_water_at"] == PRE_EX
+    store.apply_exit_state_cycle(SID, now=EX_DAY_CYCLE, **writes)
+    res = store.apply_split("X", "2026-03-02", 4, 1)
+    assert res["status"] == "applied" and res["exit_state_rows"] == 1
+    st = store.exit_state(SID)["X"]
+    assert st["avg_entry_price"] == pytest.approx(25.0)
+    assert st["state"]["high_water_price"] == pytest.approx(25.0)
+    stops, _, _ = _plan_x(store, 25.0)  # flat on the new basis
+    assert "X" not in stops
+
+
+def test_a_seed_with_no_high_water_at_defaults_to_its_entry_time_not_now():
+    store = _store()
+    _hold(store, ts=PRE_EX)
+    store.seed_exit_state(SID, [_seed(ts=PRE_EX)], now=EX_DAY_CYCLE)
+    with store.engine.connect() as c:
+        at = c.execute(text("SELECT high_water_at FROM paper_position_exit_state")).scalar()
+    assert str(at).startswith("2026-02-27 20:00:00")
+
+
+def test_a_seed_written_after_the_split_is_applied_is_not_divided_twice():
+    store = _held_x()
+    assert store.apply_split("X", "2026-03-02", 4, 1)["status"] == "applied"
+    stops, writes, _ = _plan_x(store, 25.0)  # seeded at the new-basis avg 25, stamped at entry (pre-ex)
+    store.apply_exit_state_cycle(SID, now=EX_DAY_CYCLE, **writes)
+    again = store.apply_split("X", "2026-03-02", 4, 1)
+    assert again["status"] == "already_applied"
+    assert store.exit_state(SID)["X"]["state"]["high_water_price"] == pytest.approx(25.0)
+
+
+def test_a_spin_off_moves_neither_the_position_nor_its_mark():
+    """F3: a not-a-split event leaves the position alone (``not_a_split``),
+    so its exit-state mark stays on the same basis too."""
+    store = _held_x()
+    store.seed_exit_state(SID, [_seed(ts=PRE_EX)], now=PRE_EX)
+    store.raise_high_water(SID, [("X", PRE_EX, 130.0)], now=datetime(2026, 2, 28, 15, 0))
+    res = store.apply_split("X", "2026-03-02", 1333, 200, split_type="spin-off")
+    assert res["skipped"] and res["skipped"][0]["reason"] == "not_a_split:spin-off"
+    assert res["exit_state_rows"] == 0
+    st = store.exit_state(SID)["X"]
+    assert st["avg_entry_price"] == pytest.approx(100.0)
+    assert st["state"]["high_water_price"] == pytest.approx(130.0)
+
+
+def test_only_the_strategies_the_split_applied_to_get_their_marks_moved(monkeypatch):
+    """F3: a strategy whose position the split skipped (FILLED orders after
+    the ex-date start that cannot be replayed) keeps its mark on its
+    unadjusted basis."""
+    from data.paper_account_store import PaperOrder
+
+    store = _held_x()
+    monkeypatch.setattr(store, "_replay_split", lambda *a, **k: None)  # unreconstructable
+    other = "module/momentum"
+    _held_x(store, sid=other)
+    # The other strategy traded after the ex-date start: the split skips it.
+    assert store.apply_fill("add-X-other", "X", "buy", 1.0, 26.0, 0.0, strategy_id=other)
+    with session_scope(store.Session) as s:
+        s.query(PaperOrder).filter_by(client_order_id="add-X-other").update(
+            {"timestamp": datetime(2026, 3, 2, 16, 0)})
+    store.seed_exit_state(SID, [_seed(ts=PRE_EX)], now=PRE_EX)
+    store.seed_exit_state(other, [_seed(ts=PRE_EX)], now=PRE_EX)
+    res = store.apply_split("X", "2026-03-02", 4, 1)
+    assert [a["strategy_id"] for a in res["applied"]] == [SID]
+    assert [k["strategy_id"] for k in res["skipped"]] == [other]
+    assert res["exit_state_rows"] == 1
+    with store.engine.connect() as c:
+        marks = dict(c.execute(text("SELECT strategy_id, high_water_price FROM paper_position_exit_state")).all())
+    assert marks == {SID: pytest.approx(25.0), other: pytest.approx(100.0)}
+
+
+def test_a_spin_off_leaves_open_shadow_legs_alone():
+    """F3b: a not-a-split event never moves the rule-shadow legs either (it
+    used to divide their anchor, ATR, last price and mark by the factor)."""
+    from data.rule_shadow_store import RuleShadowStore
+
+    store = _held_x()
+    shadow = RuleShadowStore(db_url=str(store.engine.url))
+    shadow.open_legs([{"study_id": "s5_exit_rules", "arm": "B", "symbol": "X", "source_entry_ts": PRE_EX,
+                       "source_entry_price": 100.0, "qty": 100.0, "atr_multiple": 2.5, "entry_atr": 4.0,
+                       "high_water_price": 100.0, "high_water_guard_skips": 0}], opened_at=PRE_EX)
+    res = store.apply_split("X", "2026-03-02", 1333, 200, split_type="spin-off")
+    assert res["shadow_legs"] == 0
+    with store.engine.connect() as c:
+        row = c.execute(text("SELECT source_entry_price, entry_atr, qty, high_water_price FROM rule_shadow_legs")).one()
+    assert tuple(row) == (pytest.approx(100.0), pytest.approx(4.0), pytest.approx(100.0), pytest.approx(100.0))
+    # A real split still moves them.
+    store2 = _held_x()
+    shadow2 = RuleShadowStore(db_url=str(store2.engine.url))
+    shadow2.open_legs([{"study_id": "s5_exit_rules", "arm": "B", "symbol": "X", "source_entry_ts": PRE_EX,
+                        "source_entry_price": 100.0, "qty": 100.0, "atr_multiple": 2.5, "entry_atr": 4.0,
+                        "high_water_price": 100.0, "high_water_guard_skips": 0}], opened_at=PRE_EX)
+    assert store2.apply_split("X", "2026-03-02", 4, 1)["shadow_legs"] == 1

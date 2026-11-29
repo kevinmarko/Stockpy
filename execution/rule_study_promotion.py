@@ -781,9 +781,12 @@ def _first_cycle_note(study: RuleStudy, key: str, value: Any, *, now: Optional[d
     N2: the rule applies to every open main_pipeline paper position, as
     measured; the alert names the positions its first cycle would close).
 
-    * Trailing stop: none on the trailing stop alone. Each position's mark
-      starts at its entry price, so its first trailing level equals its fixed
-      ATR stop; the mark then rises from each later evaluated price.
+    * Trailing stop: none on the trailing stop alone while every stored mark
+      is at its entry price (a new mark starts there, so the first trailing
+      level equals the fixed ATR stop). Exit-state rows kept from a period
+      when the time-stop key was on carry a raised mark (the mark rises while
+      either key is on): those positions are named, since their first
+      trailing level is off that stored mark (:func:`_first_cycle_trailing_note`).
     * Time stop: every open main_pipeline position whose due date
       (``paper_entry_rules.time_stop_due(entry_ts, value)``) is on or before
       today's ET session date, closed at a usable, guard-passing price (one
@@ -798,9 +801,7 @@ def _first_cycle_note(study: RuleStudy, key: str, value: Any, *, now: Optional[d
         if getattr(study, "kind", None) != KIND_EXIT_RULES:
             return ""
         if key == TRAILING_STOP_KEY:
-            return (" First cycle: no position closes on the trailing stop alone (each open main_pipeline "
-                    "paper position's mark starts at its entry price, so its first trailing level is its "
-                    "fixed ATR stop; the mark then rises from each later evaluated price).")
+            return _first_cycle_trailing_note()
         if key != TIME_STOP_KEY:
             return ""
         from execution.paper_entry_rules import time_stop_due  # noqa: PLC0415
@@ -851,6 +852,50 @@ def _first_cycle_note(study: RuleStudy, key: str, value: Any, *, now: Optional[d
     except Exception as exc:  # noqa: BLE001 -- an alert detail never fails the promotion
         return (f" First cycle: the open main_pipeline positions could not be read ({type(exc).__name__}); "
                 "check which are past their due date by hand.")
+
+
+def _first_cycle_trailing_note(exit_states: Optional[Dict[str, Dict[str, Any]]] = None) -> str:
+    """The trailing-stop adoption's " First cycle: ..." sentence. Reads
+    main_pipeline's exit-state rows read-only (``exit_states`` = tests): a
+    row whose stored mark is above its position's entry price (kept from a
+    period when the time-stop key was on) makes that position's first
+    trailing level the stored mark minus the multiple x ATR, which may already
+    be above the current price, so those positions are named (up to
+    :data:`_FIRST_CYCLE_MAX_NAMES`). Never raises: an unreadable ledger says
+    so."""
+    try:
+        if exit_states is None:
+            from data.paper_account_store import PaperAccountStore  # noqa: PLC0415
+
+            store = PaperAccountStore(readonly=True)
+            try:
+                exit_states = store.exit_state("main_pipeline")
+            finally:
+                store.release()
+        raised: List[str] = []
+        for sym, info in sorted((exit_states or {}).items()):
+            st = (info or {}).get("state") or {}
+            try:
+                mark, entry = float(st.get("high_water_price")), float(info.get("avg_entry_price"))
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(mark) and math.isfinite(entry) and entry > 0 and mark > entry + 1e-12:
+                raised.append(f"{sym} (mark {mark:.4g} vs entry {entry:.4g})")
+    except Exception as exc:  # noqa: BLE001 -- an alert detail never fails the promotion
+        return (f" First cycle: the main_pipeline exit-state marks could not be read ({type(exc).__name__}); "
+                "a position whose stored mark is above its entry may close on the trailing stop at once, "
+                "check them by hand.")
+    if not raised:
+        return (" First cycle: no position closes on the trailing stop alone (each open main_pipeline "
+                "paper position's mark starts at its entry price, so its first trailing level is its "
+                "fixed ATR stop; the mark then rises from each later evaluated price).")
+    head = ", ".join(raised[:_FIRST_CYCLE_MAX_NAMES])
+    more = len(raised) - _FIRST_CYCLE_MAX_NAMES
+    return (f" First cycle: {len(raised)} open main_pipeline paper position(s) already have a stored mark "
+            "above their entry (kept from while the time-stop key was on), so their first trailing level "
+            "is that stored mark minus the multiple x ATR and may close them at once: "
+            + head + (f" and {more} more" if more > 0 else "") + ". Every other position's mark is at its "
+            "entry price (first trailing level = its fixed ATR stop).")
 
 
 def _applied_reason(timing: str, sleeve_note: Optional[str], prefix: str = "applied") -> str:

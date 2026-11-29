@@ -2105,6 +2105,9 @@ class TestExitRulesAdoption:
         assert f"arm {arm} adopted" in title and prio == "high" and "First cycle" in msg
 
     def test_the_trailing_alert_says_no_position_closes_on_its_first_cycle(self, s5_live, alerts):
+        from data.paper_account_store import PaperAccountStore
+
+        PaperAccountStore()  # the paper ledger exists (no exit-state row): marks at entry
         st = _s5()
         _settle_s2_s3()
         freeze_s5(st, "B")
@@ -2132,6 +2135,51 @@ class TestExitRulesAdoption:
         assert "1 open main_pipeline paper position(s) past their 20-session due date" in msg
         assert "OLDY (due " in msg and "NEWY" not in msg and "SLVE" not in msg
         assert "Never time-stopped (no recorded entry time): LEGY" in msg
+
+    def test_the_trailing_alert_names_positions_with_a_stored_mark_above_entry(self):
+        """Batch review #12, F4: exit-state rows survive from a period when the
+        time-stop key was on (the mark is raised while either key is on), so a
+        position's first trailing level can be off a raised mark, not entry."""
+        from data.paper_account_store import PaperAccountStore, PaperPosition
+        from db_config import session_scope
+
+        ts = datetime(2026, 11, 2, 15, 0)
+        store = PaperAccountStore()
+        with session_scope(store.Session) as s:
+            s.add(PaperPosition(symbol="HIGH", strategy_id="main_pipeline", qty=1, avg_entry_price=10, entry_ts=ts))
+            s.add(PaperPosition(symbol="FLAT", strategy_id="main_pipeline", qty=1, avg_entry_price=10, entry_ts=ts))
+            s.add(PaperPosition(symbol="SLVE", strategy_id="module/x", qty=1, avg_entry_price=10, entry_ts=ts))
+        store.seed_exit_state("main_pipeline", [
+            {"symbol": "HIGH", "entry_ts": ts, "high_water_price": 10.0},
+            {"symbol": "FLAT", "entry_ts": ts, "high_water_price": 10.0}])
+        store.raise_high_water("main_pipeline", [("HIGH", ts, 14.0)])
+        store.seed_exit_state("module/x", [{"symbol": "SLVE", "entry_ts": ts, "high_water_price": 10.0}])
+        store.raise_high_water("module/x", [("SLVE", ts, 14.0)])
+        note = rsp._first_cycle_note(_s5(), TRAIL, True)
+        assert "no position closes on the trailing stop alone" not in note
+        assert "1 open main_pipeline paper position(s) already have a stored mark above their entry" in note
+        assert "HIGH" in note and "FLAT" not in note and "SLVE" not in note
+
+    def test_the_trailing_alert_keeps_its_sentence_when_no_mark_is_above_entry(self):
+        from data.paper_account_store import PaperAccountStore, PaperPosition
+        from db_config import session_scope
+
+        ts = datetime(2026, 11, 2, 15, 0)
+        store = PaperAccountStore()
+        with session_scope(store.Session) as s:
+            s.add(PaperPosition(symbol="FLAT", strategy_id="main_pipeline", qty=1, avg_entry_price=10, entry_ts=ts))
+        store.seed_exit_state("main_pipeline", [{"symbol": "FLAT", "entry_ts": ts, "high_water_price": 10.0}])
+        assert "no position closes on the trailing stop alone" in rsp._first_cycle_note(_s5(), TRAIL, True)
+
+    def test_the_trailing_alert_says_so_when_the_exit_state_is_unreadable(self, monkeypatch):
+        import data.paper_account_store as pas
+
+        def _boom(*a, **k):
+            raise RuntimeError("db locked")
+
+        monkeypatch.setattr(pas.PaperAccountStore, "exit_state", _boom)
+        note = rsp._first_cycle_note(_s5(), TRAIL, True)
+        assert "could not be read (RuntimeError)" in note and "no position closes" not in note
 
     def test_first_cycle_note_never_raises(self, monkeypatch):
         import data.paper_account_store as pas

@@ -13,7 +13,8 @@ rule, paired d = B - A, the seeded sign-flip p and its mirror, report-only
 ADOPT; S6 sizing studies: the sizing rows, d = 100k x (w_B - w_A) x r,
 the seeded sign-flip lower bound, the weight guard, the weights-only
 UNDERPOWERED; S5 exit-rules studies: S2's read with the arms differing in
-the exit rule, every arm at k_act, no early read, report-only ADOPT) is
+the exit rule, every arm at k_act, no early read, an ADOPT writing one
+paper-only key, D2 S5 PR 3) is
 documented in that script's module docstring, the "Deferral studies",
 "Sizing studies" and "Exit-rules studies" comments below and
 ``docs/experiments/``.
@@ -47,8 +48,8 @@ import pandas as pd
 from execution.rule_arm_voids import VOIDED_CLOSE_REASONS, is_rebase_voided, is_voided_entry
 from execution.rule_shadow import STOP_ATR_CLOSE_REASON, TIME_STOP_CLOSE_REASON, leg_returns
 from execution.rule_studies import (
-    EXIT_RULES_MULTIPLE_KEY, KIND_DEFERRAL, KIND_ENTRY, KIND_EXIT_RULES, KIND_SIZING, RuleStudy,
-    hard_stop_instant,
+    EXIT_RULES_MULTIPLE_KEY, EXIT_RULES_TIME_STOP_KEY, EXIT_RULES_TRAILING_KEY, KIND_DEFERRAL, KIND_ENTRY,
+    KIND_EXIT_RULES, KIND_SIZING, RuleStudy, hard_stop_instant,
 )
 
 logger = logging.getLogger(__name__)
@@ -3523,7 +3524,9 @@ def _load_sizing(store: Any, study: RuleStudy) -> Tuple[Optional[pd.DataFrame], 
 # unavailable: never frozen) -> ADOPT (the seeded sign-flip one-sided
 # 1 - alpha lower bound of mean d > 0 and the arm's 5th-percentile trade no
 # worse than A's) -> KEEP. Two ADOPT arms: the higher lower bound is
-# recommended. Report-only until the adoption keys exist (D2 S5 PR 3). Before
+# recommended. An ADOPT writes the arm's one paper-only key (D2 S5 PR 3:
+# B PAPER_PIPELINE_TRAILING_STOP_ENABLED, C PAPER_PIPELINE_TIME_STOP_SESSIONS;
+# ``rule_study_promotion``, its ``adoption_note``). Before
 # the read point the report holds the registered progress only
 # (:data:`EXIT_RULES_PROGRESS_KEYS`); a pending read shows no result.
 
@@ -3767,8 +3770,23 @@ def _build_exit_rules_report(
     rep["exploratory"] = _exit_rules_exploratory(cohort, study)
     if adopt:
         rep["recommended_arm"] = max(adopt)[1]
-    rep["adoption_note"] = ("report-only until the adoption keys exist (D2 S5 PR 3): an ADOPT is a "
-                            "recommendation the operator applies; nothing is written")
+    # What an ADOPT writes (D2 S5 PR 3, ``rule_study_promotion``): one
+    # paper-only key per arm, named from the registered exit profiles (arm B
+    # PAPER_PIPELINE_TRAILING_STOP_ENABLED=True, arm C
+    # PAPER_PIPELINE_TIME_STOP_SESSIONS=20), as S6's note names its key.
+    writes: List[str] = []
+    for p_arm, prof in sorted(dict(getattr(study, "exit_profiles", {}) or {}).items()):
+        if p_arm == study.control_arm:
+            continue
+        if getattr(prof, "trailing", False):
+            writes.append(f"arm {p_arm} writes {EXIT_RULES_TRAILING_KEY}=True")
+        n_sessions = getattr(prof, "time_stop_sessions", None)
+        if n_sessions:
+            writes.append(f"arm {p_arm} writes {EXIT_RULES_TIME_STOP_KEY}={int(n_sessions)}")
+    what = "; ".join(writes) if writes else "the arm's exit-rule key"
+    rep["adoption_note"] = (f"an ADOPT writes one key ({what}; paper only: main_pipeline's live paper exits, "
+                            "never the advisory path or the Robinhood queue), via rule_study_promotion, with "
+                            "an audit row and --rollback")
     return rep
 
 

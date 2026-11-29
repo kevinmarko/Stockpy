@@ -10220,9 +10220,14 @@ export function s5Study(over: Partial<RuleStudy>): RuleStudy {
 const RS_DETAIL_WITHHELD =
   "Before the frozen read, an entry shows only how many of its legs are open, closed or lost, never which arm closed (pre-registration: no peeking).";
 
-function s2Entry(symbol: string, open: number, closed: number): RuleStudyEntryRow {
-  return { symbol, entry_ts: "2026-11-24T15:07:00+00:00", arms_with_leg: ["A", "B", "C"], counts: { open, closed, row_lost: 0 }, per_arm: null };
+/** S2 before the read (as the API sends it): its arms are nested ATR stops off one entry, so the
+ *  per-entry counts would say which arm stopped out and are withheld (null) with per_arm. */
+function s2Entry(symbol: string, entry_ts: string | null = "2026-11-24T15:07:00+00:00"): RuleStudyEntryRow {
+  return { symbol, entry_ts, arms_with_leg: ["A", "B", "C"], counts: null, per_arm: null };
 }
+
+const RS_DETAIL_S2_WITHHELD =
+  "Before the frozen read, an entry shows only its symbol, entry time and that every arm has a leg. The arms are nested ATR stops off the same entry, so how many of an entry's legs are open or closed would show which of an entry's legs stopped out first, before the read; those counts stay withheld with every per-arm status (pre-registration: no peeking; progress shows only the registered aggregates).";
 
 // S4/S6 arm rows as the registry's `arm_labels` describe them: one shared live exit rule, so the
 // ATR multiple is null (never shown as the arm's value).
@@ -10412,17 +10417,17 @@ export const MOCK_RULE_STUDY_DETAIL: Record<string, RuleStudyDetailResponse> = {
     error: null,
     read_state: "collecting",
     per_arm_outcomes_visible: false,
-    withheld_reason: RS_DETAIL_WITHHELD,
+    withheld_reason: RS_DETAIL_S2_WITHHELD,
+    withheld_fields: ["counts", "per_arm"],
     arms: [
       { arm: "A", is_control: true, atr_stop_multiple: 2.5, entry_rules: null, differs_by: null },
       { arm: "B", is_control: false, atr_stop_multiple: 2.0, entry_rules: null, differs_by: "ATR stop 2.0× (control 2.5×)" },
       { arm: "C", is_control: false, atr_stop_multiple: 3.5, entry_rules: null, differs_by: "ATR stop 3.5× (control 2.5×)" },
     ],
     entries: [
-      s2Entry("CRAI", 3, 0), s2Entry("NXST", 2, 1), s2Entry("STX", 3, 0), s2Entry("FIX", 1, 2),
-      s2Entry("PBF", 3, 0), s2Entry("PK", 3, 0),
+      s2Entry("CRAI"), s2Entry("NXST"), s2Entry("STX"), s2Entry("FIX"), s2Entry("PBF"), s2Entry("PK"),
       // A leg with no entry time (honest null) renders "unavailable", not a fake date.
-      { symbol: "WMT", entry_ts: null, arms_with_leg: ["A", "B", "C"], counts: { open: 3, closed: 0, row_lost: 0 }, per_arm: null },
+      s2Entry("WMT", null),
     ],
     entries_error: null,
     amendments: [],

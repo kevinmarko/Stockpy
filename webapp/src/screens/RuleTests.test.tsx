@@ -90,12 +90,15 @@ describe("RuleTests", () => {
     expect(rowG).not.toHaveTextContent("5 days");
   });
 
-  it("entries tab before the read: counts per entry and the withheld notice, never per-arm status", async () => {
+  it("S2 entries tab before the read: counts and per-arm status withheld (nested stops), with the notice", async () => {
     renderAt("/strategies/rule-tests?study=s2_atr_stop&tab=entries");
     const table = await screen.findByTestId("rule-tests-entries");
     expect(screen.getByTestId("rule-tests-entries-withheld")).toHaveTextContent("no peeking");
+    expect(screen.getByTestId("rule-tests-entries-withheld")).toHaveTextContent("nested ATR stops");
     const head = within(table).getAllByRole("columnheader").map((h) => h.textContent);
-    expect(head).toEqual(["Symbol", "Entered", "Arms with a leg", "Open", "Closed", "Lost"]);
+    // {closed: 1, open: 2} would say B (the tightest stop) closed: no Open/Closed/Lost columns.
+    expect(head).toEqual(["Symbol", "Entered", "Arms with a leg"]);
+    expect(table).not.toHaveTextContent(/closed|open \d/);
     // A null entry time is "unavailable", not a made-up date.
     expect(within(table).getByText("WMT").closest("tr")).toHaveTextContent("unavailable");
   });
@@ -106,6 +109,7 @@ describe("RuleTests", () => {
       read_state: "frozen",
       per_arm_outcomes_visible: true,
       withheld_reason: null,
+      withheld_fields: [],
       entries: [
         {
           symbol: "CRAI",
@@ -120,6 +124,8 @@ describe("RuleTests", () => {
     renderAt("/strategies/rule-tests?study=s2_atr_stop&tab=entries");
     const table = await screen.findByTestId("rule-tests-entries");
     expect(within(table).getByText("CRAI").closest("tr")).toHaveTextContent("closed (stop_atr)");
+    // After the read every arm's own status is drawn.
+    expect(within(table).getAllByRole("columnheader").map((h) => h.textContent)).toEqual(["Symbol", "Entered", "Arms with a leg", "A", "B", "C"]);
     expect(screen.queryByTestId("rule-tests-entries-withheld")).not.toBeInTheDocument();
   });
 
@@ -205,7 +211,8 @@ describe("RuleTests", () => {
     expect(screen.getByTestId("rule-tests-guard-s5_exit_rules-B")).toHaveTextContent("0 (0)");
     expect(screen.getByTestId("rule-tests-arms-s5_exit_rules")).not.toHaveTextContent(/ADOPT|KEEP|UNDERPOWERED|SHADOW_INVALID|undefined|time_stop|stop_trailing/);
     expect(screen.getByTestId("rule-tests-pane-s5_exit_rules")).toHaveTextContent("Exit rules");
-    expect(screen.getByTestId("rule-tests-pane-s5_exit_rules")).toHaveTextContent("report-only");
+    // S5's ADOPT writes a paper-only key (D2 S5 PR 3): not report-only (batch review #12, F5).
+    expect(screen.getByTestId("rule-tests-pane-s5_exit_rules")).not.toHaveTextContent("report-only");
     // The live setting: k_act is the value at activation, paused on a change from it.
     expect(screen.getByTestId("rule-tests-live-s5_exit_rules")).toHaveTextContent(
       "every arm stops at the value in force at activation; paused when the live value differs from it"

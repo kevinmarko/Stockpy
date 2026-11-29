@@ -113,6 +113,17 @@ Before the read:
 | Arm definitions (`arms[]`: label, differs_by) | shown | shown | shown | Pre-registered, read-only facts. They do not depend on data. |
 | `queue_entry` (state, reasons, activated_at, start_date, controls_in_force) | n/a | shown | shown | Queue and settings facts. `controls_in_force` holds settings (such as the probe weight), not outcomes. |
 
+**Correction (2026-11-29, batch review #12, F1).** The "S2 / S3 counts shown"
+cell above was a leak for S2. S2's arms (A 2.5×, B 2.0×, C 3.5× ATR) are nested
+stops off the same entry price, ATR, guard and row, and a SELL signal closes all
+three in one cycle, so `{closed: 1, open: 2}` can only mean B stopped out: an arm
+outcome before the read, which S2's registration forbids
+(`docs/experiments/s2_atr_stop.md`: only aggregates before the read). Since then
+an exit study (S2) withholds `counts` and `per_arm` before the read, like S5
+(`pilots/rule_study_lab.py::_EXIT_WITHHELD`, with its own `withheld_reason`).
+S3 keeps `counts` (each arm opens its own legs under its own entry rules) and S6
+is unchanged. The table above is left as it was written.
+
 After the frozen read, `withheld_fields` is `[]`. Every kind shows
 `arms_with_leg`, `counts` and `per_arm` (status and close reason). Prices,
 returns, weights and holding days are still never served: the frozen read file

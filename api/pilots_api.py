@@ -2648,9 +2648,12 @@ def get_strategy_rule_study_detail(study_id: str) -> Dict[str, Any]:
     activated. A registered queue entry that is not collecting (queued, due, or
     an unusable activation record) is a 200 with ``status`` ``queued``, its
     ``queue_entry`` row, its registered arms and null ``entries``. No peeking:
-    before the frozen read an entry shows only open/closed/lost counts across
-    its arms, never which arm closed; a deferral study (S4) shows only each
-    entry's symbol and time (``withheld_fields``). 404 ``unknown_study`` only
+    before the frozen read an entry study (S3) or a sizing study (S6) shows
+    only open/closed/lost counts across its arms, never which arm closed; an
+    exit study (S2) or an exit-rules study (S5) withholds those counts too
+    (nested stops off one entry: the counts would say which arm closed) and a
+    deferral study (S4) shows only each entry's symbol and time
+    (``withheld_fields``). 404 ``unknown_study`` only
     for an id that is neither registered nor queued. Fail-open read tier;
     never a 500."""
     try:
