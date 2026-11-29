@@ -2733,14 +2733,10 @@ class ForecastTracker:
         dict[str, float]
             ``{model_name: normalized_weight}``.  Empty when no history.
         """
-        try:
-            rows = self._skill_rows([symbol], horizon_days, window_days, min_obs)
-            return self._skill_weights_from_rows(symbol, rows, horizon_days, min_obs)
-        except Exception as exc:
-            logger.warning(
-                "ForecastTracker.get_skill_weights(%s, h=%d) failed: %s", symbol, horizon_days, exc
-            )
-            return {}
+        sym = str(symbol).upper()
+        return self.get_skill_weights_many(
+            [sym], horizon_days, window_days=window_days, min_obs=min_obs,
+        ).get(sym, {})
 
     # Backlog C1: the SQL takes a list of symbols, so ForecastingStep's
     # prefetch reads every symbol in one query per horizon
@@ -2748,14 +2744,49 @@ class ForecastTracker:
     # symbol, and both compute from the rows with the same function.
     _BULK_SYMBOL_CHUNK = 200  # well under SQLite's bound-variable limit
 
+    def _bulk_rows(self, symbols: Sequence[str], query, log_failure) -> Tuple[list, set]:
+        """Run ``query(chunk)`` (returns rows, may raise) for each chunk of
+        ``symbols``. A failed multi-symbol chunk is re-read one symbol at a
+        time, so one transient failure ('database is locked') costs only the
+        symbols whose OWN read fails, never the whole chunk; a one-symbol
+        chunk is not re-run (the single-symbol reads keep one query).
+        Returns ``(rows, failed_symbols)``; ``log_failure(symbol, exc)`` is
+        called once per failed symbol. Never raises."""
+        rows: list = []
+        failed: set = set()
+        for i in range(0, len(symbols), self._BULK_SYMBOL_CHUNK):
+            chunk = list(symbols[i:i + self._BULK_SYMBOL_CHUNK])
+            try:
+                rows.extend(query(chunk))
+                continue
+            except Exception as exc:
+                if len(set(chunk)) <= 1:
+                    for s_ in set(chunk):
+                        log_failure(s_, exc)
+                        failed.add(s_)
+                    continue
+                logger.warning("ForecastTracker: a %d-symbol ledger read failed (%s); "
+                               "re-reading it symbol by symbol", len(chunk), exc)
+            for s_ in dict.fromkeys(chunk):
+                try:
+                    rows.extend(query([s_]))
+                except Exception as exc:
+                    log_failure(s_, exc)
+                    failed.add(s_)
+        return rows, failed
+
     def _skill_rows(self, symbols: Sequence[str], horizon_days: int, window_days: int,
-                    min_obs: int, now: Optional[datetime] = None) -> list:
+                    min_obs: int, now: Optional[datetime] = None) -> Tuple[list, set]:
+        """Skill-weight rows for ``symbols`` and the set of symbols whose read
+        failed (see :meth:`_bulk_rows`)."""
         lookback = effective_lookback_days(window_days, horizon_days, min_obs)
-        since_iso = ((now or datetime.now(timezone.utc)) - timedelta(days=lookback)).isoformat()
+        now = now or datetime.now(timezone.utc)
+        # forecast_ts is stored as UTC ISO text: compare in UTC (naive = UTC).
+        now = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
+        since_iso = (now - timedelta(days=lookback)).isoformat()
         syms = [str(x).upper() for x in symbols]
-        out: list = []
-        for i in range(0, len(syms), self._BULK_SYMBOL_CHUNK):
-            chunk = syms[i:i + self._BULK_SYMBOL_CHUNK]
+
+        def _query(chunk: list) -> list:
             ph = ",".join("?" for _ in chunk)
             with self._lock:
                 conn = self._get_conn()
@@ -2771,7 +2802,7 @@ class ForecastTracker:
                     " OR unscorable_reason IS NOT NULL"
                     if "unscorable_reason" in ledger_columns(conn) else ""
                 )
-                out.extend(conn.execute(
+                return conn.execute(
                     f"""SELECT id, symbol, model_name, forecast_ts, forecast_day,
                               COALESCE(squared_error,
                                        (actual_price - forecast_price) * (actual_price - forecast_price))
@@ -2782,8 +2813,13 @@ class ForecastTracker:
                          AND (squared_error IS NOT NULL{keep_unscorable})
                          AND forecast_ts   >= ?""",  # nosec B608 -- fixed SQL text and "?" only
                     (*chunk, horizon_days, since_iso),
-                ).fetchall())
-        return out
+                ).fetchall()
+
+        def _log(s_: str, exc: Exception) -> None:
+            logger.warning("ForecastTracker.get_skill_weights(%s, h=%d) failed: %s",
+                           s_, horizon_days, exc)
+
+        return self._bulk_rows(syms, _query, _log)
 
     @staticmethod
     def _skill_weights_from_rows(symbol: str, rows: list, horizon_days: int,
@@ -2803,15 +2839,18 @@ class ForecastTracker:
         return compute_skill_weights_from_stats(model_stats, min_obs)
 
     def get_skill_weights_many(self, symbols: Sequence[str], horizon_days: int,
-                               window_days: int = 60, min_obs: int = 30
+                               window_days: int = 60, min_obs: int = 30,
+                               as_of: Optional[datetime] = None,
                                ) -> Dict[str, Dict[str, float]]:
         """:meth:`get_skill_weights` for many symbols, from ONE query per
-        chunk of symbols (backlog C1). ``{SYMBOL: weights}``; on a failed
-        read every symbol gets ``{}``, as the single read returns. Never
-        raises."""
+        chunk of symbols (backlog C1). ``{SYMBOL: weights}``. A failed chunk
+        query is re-read symbol by symbol (:meth:`_bulk_rows`), so only a
+        symbol whose own read fails gets ``{}``, as the single read returns.
+        ``as_of`` anchors the lookback window (default: the wall clock, as
+        :meth:`get_skill_weights`). Never raises."""
         syms = [str(x).upper() for x in symbols]
         try:
-            rows = self._skill_rows(syms, horizon_days, window_days, min_obs)
+            rows, failed = self._skill_rows(syms, horizon_days, window_days, min_obs, now=as_of)
         except Exception as exc:
             logger.warning("ForecastTracker.get_skill_weights_many(h=%d) failed: %s", horizon_days, exc)
             return {s: {} for s in syms}
@@ -2820,6 +2859,9 @@ class ForecastTracker:
             by_sym.setdefault(r[1], []).append(r)
         out: Dict[str, Dict[str, float]] = {}
         for s_ in syms:
+            if s_ in failed:
+                out[s_] = {}
+                continue
             try:
                 out[s_] = self._skill_weights_from_rows(s_, by_sym.get(s_, []), horizon_days, min_obs)
             except Exception as exc:
@@ -3329,9 +3371,9 @@ class ForecastTracker:
         horizons), from ONE query per chunk of symbols over the union of the
         horizons (backlog C1); each symbol keeps only its own horizons' rows,
         so the result equals the single-symbol read (which is this with one
-        symbol). ``{SYMBOL: result}``. A failed query makes every symbol
-        ``reason == "error"``; a failed computation only that symbol's.
-        Never raises."""
+        symbol). ``{SYMBOL: result}``. A failed chunk query is re-read symbol
+        by symbol (:meth:`_bulk_rows`), so only a symbol whose own read (or
+        computation) fails gets ``reason == "error"``. Never raises."""
         hz_by: Dict[str, list] = {
             str(k).upper(): [int(h) for h in v] for k, v in horizons_by_symbol.items()
         }
@@ -3353,11 +3395,12 @@ class ForecastTracker:
             all_h = sorted({h for hs in hz_by.values() for h in hs})
             since_iso = (as_of_ts - pd.Timedelta(days=int(window_days))).isoformat()
             rows: list = []
+            failed: set = set()
             queried = [s_ for s_ in syms if hz_by[s_]]
             if all_h:
                 placeholders = ",".join("?" for _ in all_h)
-                for i in range(0, len(queried), self._BULK_SYMBOL_CHUNK):
-                    chunk = queried[i:i + self._BULK_SYMBOL_CHUNK]
+
+                def _query(chunk: list) -> list:
                     sph = ",".join("?" for _ in chunk)
                     with self._lock:
                         conn = self._get_conn()
@@ -3369,7 +3412,7 @@ class ForecastTracker:
                         # The band forecasts the PRICE: check it against the price
                         # score, not the total-return actual (band_actual_sql).
                         outcome = band_actual_sql(cols)
-                        rows.extend(conn.execute(
+                        return conn.execute(
                             f"""SELECT symbol, horizon_days, forecast_day, {outcome},
                                        forecast_lower, forecast_upper, {scale_col}
                                 FROM forecast_errors
@@ -3383,7 +3426,14 @@ class ForecastTracker:
                                   AND forecast_ts    <= ?
                                   AND horizon_days IN ({placeholders}){scorable}""",  # nosec B608 -- fixed SQL text and "?" only
                             [*chunk, MODEL_MONTE_CARLO, since_iso, as_of_ts.isoformat(), *all_h],
-                        ).fetchall())
+                        ).fetchall()
+
+                def _log(s_: str, exc: Exception) -> None:
+                    logger.warning("ForecastTracker.mc_band_calibration(%s) failed: %s", s_, exc)
+
+                # A failed chunk is re-read symbol by symbol: only a symbol
+                # whose own read fails gets the error shape.
+                rows, failed = self._bulk_rows(queried, _query, _log)
         except Exception as exc:
             out_err: Dict[str, Dict[str, object]] = {}
             for s_ in syms:
@@ -3400,6 +3450,9 @@ class ForecastTracker:
             horizons = hz_by[s_]
             if not horizons:
                 out[s_] = _fresh(s_, "no as_of day")
+                continue
+            if s_ in failed:
+                out[s_] = _fresh(s_, "error", "error")
                 continue
             result = _fresh(s_, None)
             try:
@@ -3841,9 +3894,9 @@ class ForecastTracker:
     ) -> Dict[str, Dict[str, object]]:
         """:meth:`naive_gate_stats` for many symbols, from ONE query per chunk
         of symbols (backlog C1); the single-symbol method is this with one
-        symbol. ``{SYMBOL: result}``. A failed query makes every symbol's
-        result ``reason == "error"``; a failed computation only that
-        symbol's. Never raises."""
+        symbol. ``{SYMBOL: result}``. A failed chunk query is re-read symbol
+        by symbol (:meth:`_bulk_rows`), so only a symbol whose own read (or
+        computation) fails gets ``reason == "error"``. Never raises."""
         horizons = [int(h) for h in horizons]
         syms = [str(x).upper() for x in symbols]
 
@@ -3867,9 +3920,8 @@ class ForecastTracker:
             since_iso = min(since_by_h.values()).isoformat()
             # Only "?" placeholders are interpolated into the SQL below.
             placeholders = ",".join("?" for _ in horizons)
-            rows: list = []
-            for i in range(0, len(syms), self._BULK_SYMBOL_CHUNK):
-                chunk = syms[i:i + self._BULK_SYMBOL_CHUNK]
+
+            def _query(chunk: list) -> list:
                 sph = ",".join("?" for _ in chunk)
                 with self._lock:
                     conn = self._get_conn()
@@ -3877,7 +3929,7 @@ class ForecastTracker:
                     # drives the F3 gate (CNN-LSTM admission, gated_blend), so it
                     # keeps exactly its pre-rule input; compute_skill_vs_naive's
                     # min_price already drops sub-$1 pairs.
-                    rows.extend(conn.execute(
+                    return conn.execute(
                         f"""SELECT id, symbol, model_name, horizon_days, forecast_ts,
                                    forecast_day, forecast_price, actual_price
                             FROM forecast_errors
@@ -3887,7 +3939,14 @@ class ForecastTracker:
                               AND forecast_ts  <= ?
                               AND horizon_days IN ({placeholders})""",  # nosec B608
                         [*chunk, since_iso, as_of_ts.isoformat(), *horizons],
-                    ).fetchall())
+                    ).fetchall()
+
+            def _log(s_: str, exc: Exception) -> None:
+                logger.warning("ForecastTracker.naive_gate_stats(%s) failed: %s", s_, exc)
+
+            # A failed chunk is re-read symbol by symbol: only a symbol whose
+            # own read fails gets the error shape.
+            rows, failed = self._bulk_rows(syms, _query, _log)
         except Exception as exc:
             for s_ in syms:
                 logger.warning("ForecastTracker.naive_gate_stats(%s) failed: %s", s_, exc)
@@ -3899,6 +3958,9 @@ class ForecastTracker:
         cutoff = pd.Timestamp(as_of_day)
         out: Dict[str, Dict[str, object]] = {}
         for s_ in syms:
+            if s_ in failed:
+                out[s_] = _blank("error")
+                continue
             result = _blank(None)
             try:
                 srows = by_sym.get(s_)

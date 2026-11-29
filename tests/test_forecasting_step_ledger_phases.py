@@ -501,8 +501,89 @@ def test_many_reads_chunk_past_the_bind_limit(tmp_path, monkeypatch):
         assert b[s] == t.mc_band_calibration(s, [10, 30], NOW)
 
 
-def test_a_failed_bulk_query_marks_every_symbol_error(tmp_path, monkeypatch):
+class _FlakyConn:
+    """Wraps the tracker's connection; ``execute`` raises 'database is locked'
+    on a ledger read when ``fail(params)`` says so (never on a PRAGMA)."""
+
+    def __init__(self, conn, fail):
+        self._conn, self._fail = conn, fail
+
+    def execute(self, sql, params=()):
+        if "FROM forecast_errors" in sql and self._fail(list(params)):
+            raise sqlite3.OperationalError("database is locked")
+        return self._conn.execute(sql, params)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def _flaky(monkeypatch, t, fail):
+    real = t._get_conn
+    monkeypatch.setattr(t, "_get_conn", lambda: _FlakyConn(real(), fail))
+
+
+def _single_reads(t, syms):
+    g = {s: t.naive_gate_stats(s, [10, 30], 90, NOW) for s in syms}
+    b = {s: t.mc_band_calibration(s, [10, 30], NOW) for s in syms}
+    w = {s: t.get_skill_weights(s, 10, window_days=365, min_obs=3) for s in syms}
+    return g, b, w
+
+
+def test_a_bulk_query_that_fails_once_is_retried_symbol_by_symbol(tmp_path, monkeypatch):
+    """One transient failure of a multi-symbol query must not degrade every
+    symbol: the chunk is re-read one symbol at a time, so the results equal
+    the single-symbol reads."""
     db = str(tmp_path / "e.db")
+    syms = _rich_ledger(db, n_symbols=3)
+    t = ForecastTracker(db_path=db)
+    g0, b0, w0 = _single_reads(t, syms)
+    assert any(g0[s]["by_horizon"][10] for s in syms) and any(w0.values())
+    state = {"failed": 0}
+    sym_set = set(syms)
+
+    def fail_first_multi(params):
+        if state["failed"] == 0 and sum(1 for p in params if p in sym_set) > 1:
+            state["failed"] = 1
+            return True
+        return False
+
+    _flaky(monkeypatch, t, fail_first_multi)
+    assert t.naive_gate_stats_many(syms, [10, 30], 90, NOW) == g0
+    assert state["failed"] == 1
+    state["failed"] = 0
+    assert t.mc_band_calibration_many({s: [10, 30] for s in syms}, NOW) == b0
+    assert state["failed"] == 1
+    state["failed"] = 0
+    assert t.get_skill_weights_many(syms, 10, window_days=365, min_obs=3) == w0
+    assert state["failed"] == 1
+
+
+def test_only_the_symbol_whose_own_read_fails_gets_the_error_shape(tmp_path, monkeypatch):
+    db = str(tmp_path / "e1.db")
+    syms = _rich_ledger(db, n_symbols=3)
+    t = ForecastTracker(db_path=db)
+    g0, b0, w0 = _single_reads(t, syms)
+    bad = "R001"
+    assert g0[bad]["by_horizon"][10] and w0[bad]
+    _flaky(monkeypatch, t, lambda params: bad in params)
+    g = t.naive_gate_stats_many(syms, [10, 30], 90, NOW)
+    b = t.mc_band_calibration_many({s: [10, 30] for s in syms}, NOW)
+    w = t.get_skill_weights_many(syms, 10, window_days=365, min_obs=3)
+    assert g[bad] == {"by_horizon": {10: {}, 30: {}}, "reason": "error"}
+    assert b[bad] == {"by_horizon": {h: {"scale": 1.0, "n": 0, "n_eff": 0, "reason": "error"}
+                                     for h in (10, 30)}, "reason": "error"}
+    assert w[bad] == {}
+    for s in syms:
+        if s != bad:
+            assert (g[s], b[s], w[s]) == (g0[s], b0[s], w0[s]), s
+    # The single-symbol API keeps its contract: never raises, same error shapes.
+    assert t.naive_gate_stats(bad, [10, 30], 90, NOW) == g[bad]
+    assert t.mc_band_calibration(bad, [10, 30], NOW) == b[bad]
+    assert t.get_skill_weights(bad, 10, window_days=365, min_obs=3) == {}
+
+
+def test_a_dead_connection_marks_every_symbol_error(tmp_path, monkeypatch):
+    db = str(tmp_path / "e2.db")
     syms = _rich_ledger(db, n_symbols=2)
     t = ForecastTracker(db_path=db)
 
@@ -514,3 +595,29 @@ def test_a_failed_bulk_query_marks_every_symbol_error(tmp_path, monkeypatch):
     b = t.mc_band_calibration_many({s: [10] for s in syms}, NOW)
     assert all(v["reason"] == "error" and v["by_horizon"][10]["scale"] == 1.0 for v in b.values())
     assert t.get_skill_weights_many(syms, 10, window_days=365, min_obs=3) == {s: {} for s in syms}
+
+
+def test_skill_weights_many_reads_the_window_as_of_the_given_time(tmp_path):
+    db = str(tmp_path / "asof.db")
+    syms = _rich_ledger(db, n_symbols=2)  # rows made NOW-30d .. NOW-74d
+    t = ForecastTracker(db_path=db)
+    at_now = t.get_skill_weights_many(syms, 10, window_days=60, min_obs=3, as_of=NOW)
+    assert any(at_now.values())
+    # Anchored a year later, the window holds none of those rows.
+    later = t.get_skill_weights_many(syms, 10, window_days=60, min_obs=3,
+                                     as_of=NOW + timedelta(days=365))
+    assert later == {s: {} for s in syms}
+
+
+def test_prefetch_passes_now_utc_to_the_skill_read(tmp_path, monkeypatch):
+    fe = ForecastingEngine(tracker=ForecastTracker(db_path=str(tmp_path / "p.db")))
+    seen = []
+    real = fe._tracker.get_skill_weights_many
+
+    def spy(*a, **kw):
+        seen.append(kw.get("as_of"))
+        return real(*a, **kw)
+    monkeypatch.setattr(fe._tracker, "get_skill_weights_many", spy)
+    row, bars = _inputs()[0]
+    fe.prefetch_ledger([(row, row["Price"], bars, False)], NOW)
+    assert seen and all(x == NOW for x in seen)

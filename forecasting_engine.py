@@ -720,8 +720,12 @@ class ForecastingEngine:
             return out
         # Phase B, the reads: one multi-symbol query per read (per horizon
         # for the skill weights) instead of ~6 per symbol. Same SQL and
-        # computation as the single-symbol reads (ForecastTracker *_many);
-        # an unexpected failure falls back to them.
+        # computation as the single-symbol reads (ForecastTracker *_many),
+        # all anchored at the step's one now_utc. The *_many reads never
+        # raise: a failed chunk query is re-read symbol by symbol inside the
+        # tracker, so a transient failure costs only the symbols whose own
+        # read fails. The except branches below are a belt-and-braces
+        # fallback to the single-symbol helpers for an unexpected raise.
         tr = self._tracker
         try:
             with self._phase("tracker_read"):
@@ -752,7 +756,8 @@ class ForecastingEngine:
                 continue
             try:
                 with self._phase("tracker_read"):
-                    by_s = tr.get_skill_weights_many(syms, h, window_days=win, min_obs=mobs)
+                    by_s = tr.get_skill_weights_many(syms, h, window_days=win, min_obs=mobs,
+                                                     as_of=now_utc)
                 for s_ in syms:
                     skills[s_][h] = by_s.get(s_, {})
             except Exception as _exc:  # noqa: BLE001
