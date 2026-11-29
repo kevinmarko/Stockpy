@@ -216,3 +216,56 @@ from activation.
   S2's read frozen and its promotion applied, rolled back, expired, or with nothing to adopt), even with
   a free slot, because its control, the 2.5×ATR stop, is what S2 may change ("Queue" above). It stays
   queued until its collection code is built (D2): the queue reports `collection_not_built`.
+- 2026-11-29: **operator decision: the multiple in force at activation** (study automation D2,
+  `.claude/study_automation_d2_s5_implementation_plan.md` section 3 and operator answer 1 of section
+  13; no S5 data read, and none exists: the study is still queued). This note departs on purpose from
+  the registration's lines on the multiple ("While the live `PAPER_PIPELINE_ATR_STOP_MULTIPLE` is not
+  2.5, the study opens no new legs. If S2 adopts a different multiple before S5 activates, a dated note
+  sets B's trailing multiple and A's stop to that value before any data"). The text above is not edited.
+  - **The decision:** S5 takes whatever `PAPER_PIPELINE_ATR_STOP_MULTIPLE` is in force at activation,
+    written k_act, automatically. Every arm's fixed stop and B's trailing distance use k_act. There is no
+    "while the live multiple is not 2.5" hold and no `control_differs` queue condition; the only queue
+    hold is a narrow `control_unavailable` while the live multiple is unusable (for example 0, stops off;
+    operator answer N4), so S5 is never activated with nothing to take.
+  - **The arms still differ in one rule:** all three share k_act; B adds only the ratchet and C only the
+    20-session time stop, as registered.
+  - **Recorded before any data:** the activation record (`OUTPUT_DIR/rule_studies/s5_exit_rules_activation.json`,
+    `controls_in_force`) and its draft note (`s5_exit_rules_activation_note.md`) carry k_act, written at
+    activation; collection starts the next ET day. A missing or unusable recorded value makes the entry
+    `activation_unreadable` (it holds its slot and collects nothing).
+  - **After activation:** the study pauses (no new legs) while the live multiple differs from k_act,
+    including after an S2 rollback; open legs keep the k_act they opened at. The power math is
+    unchanged (d is a difference of returns), but the MDE and divergence-rate assumptions above were
+    made at 2.5. The bootstrap seed (20261127) does not depend on k_act.
+- 2026-11-29: **readings of the registration, approved by the operator** (operator answer 8; one note,
+  the design unchanged; plan section 11; no S5 data read).
+  1. The study is a new kind, `exit_rules`, built on S2's exit machinery: legs from main_pipeline's
+     entries, one per arm, at the real fill and the entry-snapshot ATR, in the entry's own session.
+  2. B's high-water mark is raised by every evaluated price, the extended-hours exit bid included,
+     behind the bad-price guard (a guard-failing price never raises it and is counted). It is raised
+     after the cycle's exit check, so cycle t's stop uses the mark through t − 1 (operator answer 2).
+     The old-quote stop-check bid never raises it.
+  3. B checks the fixed level first, so when both levels fire in one cycle it shares A's close reason
+     (`stop_atr`); otherwise its close reason is `stop_trailing`.
+  4. B uses A's ATR choice: the entry-snapshot ATR, else the current row ATR (the registration's
+     "entry ATR").
+  5. C's due date is the 20th NYSE trading day after the entry's ET date (the entry session is session
+     0, a post-market entry's session 0 is its own date). Half days count as one session. An unknown
+     calendar means no time stop yet, never a weekday count. It fires on the first cycle in any session
+     (regular, pre or post) on or after that date (operator answer 3), at a usable, guard-passing price;
+     otherwise it waits and the wait is counted on the leg (operator answer 4). A time stop never closes
+     on the old quote.
+  6. Divergence is S2's (`_same_exit`). There is no early read: the read waits for 120 entries and 25
+     divergent pairs per arm, or the 30-week hard stop (operator answer 5).
+  7. The hard stop counts 30 weeks from `start_date`; the cohort is cut at that instant (00:00 ET) with
+     the shared hard-stop helpers, and collection stops there (no new S5 legs from that instant).
+  8. UNDERPOWERED freezes even when the shadow agreement is unavailable.
+  9. The bootstrap seed is **20261127** (the registration date).
+  10. A pending read hides its results.
+  11. Open S5 legs keep their stored k_act through a pause.
+  12. The live trailing stop the adoption key adds later raises its mark only from the fill-usable
+      price, as the shadow does.
+  - **Collection code (D2 S5 PR 1):** the `exit_rules` kind and six nullable `rule_shadow_legs` columns
+    (the high-water mark and its time, the guard skips, the time-stop due date and waits, the close's
+    session) exist. The study stays `collection_not_built` until D2 S5 PR 2 adds the read and switches
+    the kind on; the adoption keys are D2 S5 PR 3.

@@ -9,7 +9,7 @@ from __future__ import annotations
 import functools
 import logging
 import threading
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, Optional, Tuple
 from zoneinfo import ZoneInfo
 
@@ -284,6 +284,43 @@ def nyse_early_close(d: date) -> Optional[bool]:
         thursday = d.day - 1
         return thursday >= 1 and (thursday - 1) // 7 == 3
     return False
+
+
+#: Calendar days :func:`nyse_session_after` scans per session asked for, plus
+#: a fixed margin (weekends and holiday clusters): a bound, never a guess.
+_SESSION_SCAN_DAYS_PER_SESSION = 2
+_SESSION_SCAN_MARGIN_DAYS = 30
+
+
+def nyse_session_after(d: date, n: int) -> Optional[date]:
+    """The ET date of the ``n``-th NYSE session after ``d``, counting ``d``'s
+    own session as session 0 (rule study S5's time stop: a post-market entry's
+    session 0 is its own date). Each later day with ``is_nyse_trading_day(day)
+    is True`` counts one session; a half day counts as one. ``n == 0`` is
+    ``d``.
+
+    None when ``n`` is not an int >= 0, when any day it reads is unknown (the
+    holiday package is unavailable: never a weekday count), or when the
+    bounded scan (``2 * n + 30`` calendar days) finds no such session. No
+    network.
+    """
+    if isinstance(n, bool) or not isinstance(n, int) or n < 0 or not isinstance(d, date):
+        return None
+    if isinstance(d, datetime):
+        d = d.date()
+    if n == 0:
+        return d
+    count = 0
+    for k in range(1, _SESSION_SCAN_DAYS_PER_SESSION * n + _SESSION_SCAN_MARGIN_DAYS + 1):
+        day = d + timedelta(days=k)
+        trading = is_nyse_trading_day(day)
+        if trading is None:
+            return None
+        if trading:
+            count += 1
+            if count == n:
+                return day
+    return None
 
 
 def paper_session(

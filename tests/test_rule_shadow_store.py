@@ -723,3 +723,228 @@ def test_sizing_read_without_the_table_is_empty_strict_raises_on_error(tmp_path,
     with pytest.raises(RuntimeError):
         st.read_sizing("s6_sizing")
     assert st.read_sizing("s6_sizing", strict=False).empty
+
+
+# ── exit-rules leg state (rule study S5, D2 S5 PR 1) ──────────────────────────
+
+_S5_COLUMNS = ("high_water_price", "high_water_at", "high_water_guard_skips", "time_stop_due_date",
+               "time_stop_wait_cycles", "exit_session")
+
+
+def _s5_leg(arm="A", sym="AAPL", ts=T0, **kw):
+    d = _leg(arm=arm, sym=sym, ts=ts, study_id="s5_exit_rules", high_water_price=100.0,
+             high_water_guard_skips=0)
+    if arm == "C":
+        d.update(time_stop_due_date="2026-12-23", time_stop_wait_cycles=0)
+    d.update(kw)
+    return d
+
+
+def _s5_ids(st):
+    df = st.read_frame(strict=True).set_index("arm")
+    return {a: int(df.loc[a, "id"]) for a in df.index}
+
+
+def test_s5_columns_are_registered_for_the_migration():
+    for c in _S5_COLUMNS:
+        assert c in rss.FRAME_COLUMNS and c in rss._ADDED_COLUMNS
+    assert "high_water_at" in rss._TS_COLUMNS
+
+
+def _old_table_without_s5_columns(tmp_path):
+    """A rule_shadow_legs table as it shipped before the S5 columns (origin/main)."""
+    from sqlalchemy import Column, MetaData, Table, create_engine
+
+    path = tmp_path / "old_s5.db"
+    engine = create_engine(f"sqlite:///{path}")
+    md = MetaData()
+    cols = [Column(c.name, c.type, primary_key=c.primary_key, nullable=c.nullable)
+            for c in rss.RuleShadowLeg.__table__.columns if c.name not in _S5_COLUMNS]
+    Table(rss.TABLE_NAME, md, *cols)
+    md.create_all(engine)
+    with engine.begin() as conn:
+        conn.execute(md.tables[rss.TABLE_NAME].insert().values(
+            study_id="s2_atr_stop", arm="A", symbol="OLD", source_entry_ts=T0.replace(tzinfo=None),
+            source_entry_price=100.0, atr_multiple=2.5, opened_at=T0.replace(tzinfo=None),
+            status="open", rows_missing_sessions=0,
+        ))
+    engine.dispose()
+    return path
+
+
+def test_migration_adds_the_s5_columns_to_an_old_table_idempotently(tmp_path):
+    from sqlalchemy import inspect as sa_inspect
+
+    path = _old_table_without_s5_columns(tmp_path)
+    # A read-only store on the old table never migrates and reads the new columns as None.
+    ro = RuleShadowStore(f"sqlite:///{path}", readonly=True)
+    df = ro.read_frame(strict=True)
+    assert list(df.columns) == FRAME_COLUMNS and len(df) == 1
+    for c in _S5_COLUMNS:
+        assert df[c].isna().all(), c
+    assert not set(_S5_COLUMNS) & {c["name"] for c in sa_inspect(ro.engine).get_columns(rss.TABLE_NAME)}
+    # A writer adds them on first write, keeps the old row NULL, and stores the new state.
+    st = RuleShadowStore(f"sqlite:///{path}")
+    assert st.open_legs([_s5_leg("C", sym="NEW")], opened_at=T0) == 1
+    df = st.read_frame(strict=True).set_index("symbol")
+    for c in _S5_COLUMNS:
+        assert pd.isna(df.loc["OLD", c]), c
+    assert df.loc["NEW", "high_water_price"] == 100.0 and df.loc["NEW", "time_stop_due_date"] == "2026-12-23"
+    st2 = RuleShadowStore(f"sqlite:///{path}")
+    assert st2.open_legs([_s5_leg("A", sym="NEW2")], opened_at=T0) == 1
+    names = [c["name"] for c in sa_inspect(st2.engine).get_columns(rss.TABLE_NAME)]
+    for c in _S5_COLUMNS:
+        assert names.count(c) == 1, c
+    # The old leg still works with every existing write.
+    old_id = int(df.loc["OLD", "id"])
+    assert st2.mark_seen([old_id], price=101.0, seen_at=T0) == 1
+    assert st2.close_leg(old_id, exit_ts=T0, exit_price=99.0, close_reason="signal_sell", exit_cycle_id="c",
+                         gross_ret=-0.01, net_ret=-0.012, holding_days=1.0)
+
+
+def test_s5_state_at_open_and_other_studies_leave_it_null(tmp_path):
+    st = _store(tmp_path)
+    st.open_legs([_s5_leg("A"), _s5_leg("C"), _leg("A")], opened_at=T0)
+    df = st.read_frame(strict=True)
+    s5 = df[df["study_id"] == "s5_exit_rules"].set_index("arm")
+    assert s5.loc["A", "high_water_price"] == 100.0 and s5.loc["A", "high_water_at"] == pd.Timestamp(T0)
+    assert s5.loc["A", "high_water_guard_skips"] == 0 and pd.isna(s5.loc["A", "time_stop_due_date"])
+    assert pd.isna(s5.loc["A", "time_stop_wait_cycles"])
+    assert s5.loc["C", "time_stop_due_date"] == "2026-12-23" and s5.loc["C", "time_stop_wait_cycles"] == 0
+    s2 = df[df["study_id"] == "s2_atr_stop"].iloc[0]
+    for c in _S5_COLUMNS:
+        assert pd.isna(s2[c]), c
+
+
+@pytest.mark.parametrize("field,value", [("high_water_price", float("nan")), ("high_water_price", 0.0),
+                                         ("high_water_price", -1.0), ("time_stop_due_date", "12/23/2026"),
+                                         ("time_stop_due_date", "soon"), ("high_water_guard_skips", -1),
+                                         ("time_stop_wait_cycles", True)])
+def test_unusable_s5_state_is_null_never_guessed(tmp_path, field, value):
+    st = _store(tmp_path)
+    st.open_legs([_s5_leg("C", **{field: value})], opened_at=T0)
+    row = st.read_frame(strict=True).iloc[0]
+    assert pd.isna(row[field])
+    if field == "high_water_price":
+        assert pd.isna(row["high_water_at"])
+
+
+def test_mark_seen_raises_the_mark_only_upward_in_the_sighting_transaction(tmp_path):
+    st = _store(tmp_path)
+    st.open_legs([_s5_leg("A"), _s5_leg("B")], opened_at=T0)
+    ids = _s5_ids(st)
+    stats = {}
+    t1 = T0 + timedelta(hours=1)
+    assert st.mark_seen(list(ids.values()), price=104.0, seen_at=t1, high_water_ids=[ids["A"]], stats=stats) == 2
+    assert stats == {"high_water_raised": 1, "high_water_guard_skips": 0, "time_stop_waits": 0}
+    df = st.read_frame(strict=True).set_index("arm")
+    assert df.loc["A", "high_water_price"] == 104.0 and df.loc["A", "high_water_at"] == pd.Timestamp(t1)
+    assert df.loc["B", "high_water_price"] == 100.0, "only the ids asked for"
+    assert set(df["last_price"]) == {104.0}
+    t2 = T0 + timedelta(hours=2)
+    st.mark_seen([ids["A"]], price=101.0, seen_at=t2, high_water_ids=[ids["A"]], stats=stats)
+    assert stats["high_water_raised"] == 0
+    a = st.read_frame(strict=True).set_index("arm").loc["A"]
+    assert a["high_water_price"] == 104.0 and a["high_water_at"] == pd.Timestamp(t1) and a["last_price"] == 101.0
+    for bad in (None, float("nan"), 0.0, -5.0):
+        st.mark_seen([ids["A"]], price=bad, seen_at=t2, high_water_ids=[ids["A"]])
+    assert st.read_frame(strict=True).set_index("arm").loc["A", "high_water_price"] == 104.0
+    # An id outside leg_ids is ignored.
+    st.mark_seen([ids["A"]], price=150.0, seen_at=t2, high_water_ids=[ids["B"]])
+    assert st.read_frame(strict=True).set_index("arm").loc["B", "high_water_price"] == 100.0
+
+
+def test_mark_seen_per_cycle_counters_are_keyed_to_the_cycle(tmp_path):
+    st = _store(tmp_path)
+    st.open_legs([_s5_leg("C")], opened_at=T0)
+    cid = _s5_ids(st)["C"]
+    t1 = T0 + timedelta(hours=1)
+    for _ in range(3):  # the same cycle, re-run
+        stats = {}
+        st.mark_seen([cid], price=250.0, seen_at=t1, high_water_skip_ids=[cid], time_stop_wait_ids=[cid],
+                     stats=stats)
+    assert stats == {"high_water_raised": 0, "high_water_guard_skips": 0, "time_stop_waits": 0}
+    c = st.read_frame(strict=True).iloc[0]
+    assert c["high_water_guard_skips"] == 1 and c["time_stop_wait_cycles"] == 1
+    st.mark_seen([cid], price=250.0, seen_at=t1 + timedelta(hours=1), high_water_skip_ids=[cid],
+                 time_stop_wait_ids=[cid])
+    c = st.read_frame(strict=True).iloc[0]
+    assert c["high_water_guard_skips"] == 2 and c["time_stop_wait_cycles"] == 2
+    assert c["high_water_price"] == 100.0, "a skipped price never raises the mark"
+
+
+def test_mark_seen_without_s5_ids_is_unchanged(tmp_path):
+    st = _store(tmp_path)
+    st.open_legs([_leg("A")], opened_at=T0)
+    lid = int(st.read_frame(strict=True)["id"].iloc[0])
+    stats = {}
+    assert st.mark_seen([lid], price=101.0, seen_at=T0, stats=stats) == 1
+    row = st.read_frame(strict=True).iloc[0]
+    for c in _S5_COLUMNS:
+        assert pd.isna(row[c]), c
+    assert stats == {"high_water_raised": 0, "high_water_guard_skips": 0, "time_stop_waits": 0}
+
+
+def test_a_failed_counter_write_rolls_the_sighting_back(tmp_path, monkeypatch):
+    st = _store(tmp_path)
+    st.open_legs([_s5_leg("C")], opened_at=T0)
+    cid = _s5_ids(st)["C"]
+    before = st.read_frame(strict=True)
+
+    def boom(session, ids, column, name):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(RuleShadowStore, "_bump", staticmethod(boom))
+    with pytest.raises(RuntimeError):
+        st.mark_seen([cid], price=104.0, seen_at=T0 + timedelta(hours=1), high_water_ids=[cid],
+                     time_stop_wait_ids=[cid])
+    pd.testing.assert_frame_equal(st.read_frame(strict=True), before)
+
+
+def test_bump_time_stop_wait_and_guard_skips_standalone(tmp_path):
+    st = _store(tmp_path)
+    st.open_legs([_s5_leg("C"), _s5_leg("B")], opened_at=T0)
+    ids = _s5_ids(st)
+    t1 = T0 + timedelta(hours=1)
+    assert st.bump_time_stop_wait([ids["C"]], at=t1) == 1
+    assert st.bump_time_stop_wait([ids["C"]], at=t1) == 0, "keyed to the cycle"
+    assert st.bump_high_water_guard_skips([ids["B"]], at=t1) == 1
+    assert st.bump_high_water_guard_skips([ids["B"]], at=t1) == 0
+    df = st.read_frame(strict=True).set_index("arm")
+    assert df.loc["C", "time_stop_wait_cycles"] == 1 and df.loc["C", "last_seen_at"] == pd.Timestamp(t1)
+    assert pd.isna(df.loc["C", "last_price"]), "a wait never invents a price"
+    assert df.loc["B", "high_water_guard_skips"] == 1
+    assert st.bump_time_stop_wait([], at=t1) == 0
+    # Closed legs are never touched.
+    st.close_leg(ids["C"], exit_ts=t1, exit_price=99.0, close_reason="stop_atr", exit_cycle_id="c",
+                 gross_ret=None, net_ret=None, holding_days=None)
+    assert st.bump_time_stop_wait([ids["C"]], at=t1 + timedelta(hours=1)) == 0
+
+
+def test_set_time_stop_due_only_while_null_and_open(tmp_path):
+    st = _store(tmp_path)
+    st.open_legs([_s5_leg("C", time_stop_due_date=None)], opened_at=T0)
+    cid = _s5_ids(st)["C"]
+    with pytest.raises(ValueError):
+        st.set_time_stop_due(cid, "not a date")
+    assert st.set_time_stop_due(cid, "2026-12-23") is True
+    assert st.set_time_stop_due(cid, "2026-12-30") is False, "never overwritten"
+    assert st.read_frame(strict=True).iloc[0]["time_stop_due_date"] == "2026-12-23"
+
+
+def test_close_leg_records_the_exit_session_only_when_given(tmp_path):
+    st = _store(tmp_path)
+    st.open_legs([_s5_leg("A"), _s5_leg("B"), _leg("A")], opened_at=T0)
+    df = st.read_frame(strict=True)
+    s5 = df[df["study_id"] == "s5_exit_rules"].set_index("arm")
+    kw = dict(exit_ts=T0, exit_price=99.0, close_reason="stop_trailing", exit_cycle_id="c",
+              gross_ret=-0.01, net_ret=-0.012, holding_days=1.0)
+    assert st.close_leg(int(s5.loc["A", "id"]), exit_session="post", **kw)
+    assert st.close_leg(int(s5.loc["B", "id"]), exit_session="overnight", **kw)
+    s2_id = int(df[df["study_id"] == "s2_atr_stop"]["id"].iloc[0])
+    assert st.close_leg(s2_id, **kw)
+    out = st.read_frame(strict=True)
+    s5 = out[out["study_id"] == "s5_exit_rules"].set_index("arm")
+    assert s5.loc["A", "exit_session"] == "post" and pd.isna(s5.loc["B", "exit_session"])
+    assert pd.isna(out[out["study_id"] == "s2_atr_stop"]["exit_session"].iloc[0])
+    assert s5.loc["A", "close_reason"] == "stop_trailing"

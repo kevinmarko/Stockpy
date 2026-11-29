@@ -410,3 +410,36 @@ def test_sizing_path_is_log_only_in_the_orchestrator():
     src = inspect.getsource(main_orchestrator._execute_broker_orders)
     uses = [ln.strip() for ln in src.splitlines() if "Sizing_Path" in ln and not ln.strip().startswith("#")]
     assert uses == ['_sp = (row or {}).get("Sizing_Path")'], uses
+
+
+# ── Rule study S5 (D2 S5 PR 1): collection stays out of orders, the freeze and Kelly ──
+
+def test_exit_rules_collection_never_reaches_orders_the_paper_account_or_kelly():
+    """The exit-rules code paths (the evaluator, the mark raise, the time-stop
+    clock) only read the paper store and write the shadow store: no order, no
+    fill, no trades row (so nothing reaches the freeze count or Kelly). The
+    shared pure evaluators in paper_entry_rules import no order or store code."""
+    import ast
+    import inspect
+
+    import execution.paper_entry_rules as per
+    import execution.rule_shadow as rsh
+
+    imported = set()
+    for node in ast.walk(ast.parse(inspect.getsource(per))):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module)
+        elif isinstance(node, ast.Import):
+            imported.update(a.name for a in node.names)
+    for banned in ("execution.order_manager", "transactions_store", "execution.fmp_paper_broker",
+                   "execution.broker_base", "data.broker_fills_store", "data.paper_account_store",
+                   "sizing.kelly", "main_orchestrator"):
+        assert banned not in imported, banned
+    for fn in (rsh.evaluate_exit_rules_leg, rsh.exit_rules_guard_blocked, rsh._recompute_time_stop_due,
+               rsh._high_water_split, rsh.plan_new_legs, per.evaluate_trailing_stop, per.time_stop_due):
+        body = inspect.getsource(fn)
+        for call in ("apply_fill", "record_trade", "submit", "place_order", "aggregate_kelly"):
+            assert f"{call}(" not in body, (fn.__name__, call)
+    # The shadow's new close reasons never reach the live paper exit code in this PR.
+    src = inspect.getsource(main_orchestrator)
+    assert "stop_trailing" not in src and "time_stop_due" not in src

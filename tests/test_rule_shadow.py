@@ -1305,3 +1305,53 @@ def test_a_study_of_an_unsupported_kind_is_skipped(tmp_path):
     assert s["unsupported"] == {"s9_odd": "deferred_entry"}
     assert "s9_odd" not in s["studies"]
     assert set(st.read_frame()["study_id"]) == {"s2_atr_stop"}
+
+
+# -- rule study S5 (D2 S5 PR 1): the S2 path is unchanged ------------------------
+
+class _RecordingStore:
+    """A real store that records the keyword names of each write call."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.calls = []
+
+    def __getattr__(self, name):
+        attr = getattr(self._inner, name)
+        if name in ("mark_seen", "close_leg", "bump_missing", "open_legs", "bump_time_stop_wait",
+                    "set_time_stop_due"):
+            def wrapped(*a, **kw):
+                self.calls.append((name, tuple(sorted(kw))))
+                return attr(*a, **kw)
+            return wrapped
+        return attr
+
+
+def test_an_exit_study_cycle_makes_the_same_store_calls_as_before_s5(tmp_path):
+    """S2's writes carry exactly the keywords they did before S5: no high-water
+    or wait ids, no exit_session, and its legs keep every S5 column NULL."""
+    st = _RecordingStore(_store(tmp_path))
+    paper = _paper()
+    _run(st, paper, _df(("AAPL", "BUY", 100.0, 2.0)), studies=[S2])
+    _run(st, paper, _df(("AAPL", "HOLD", 104.0, 2.0)), now=T0 + timedelta(hours=1), studies=[S2])
+    _run(st, paper, _df(("AAPL", "SELL", 103.0, 2.0)), now=T0 + timedelta(hours=2), studies=[S2])
+    names = {n for n, _ in st.calls}
+    assert names == {"open_legs", "mark_seen", "close_leg"}
+    assert set(kw for n, kw in st.calls if n == "mark_seen") == {("price", "seen_at")}
+    assert set(kw for n, kw in st.calls if n == "close_leg") == {
+        ("close_reason", "exit_cycle_id", "exit_price", "exit_ts", "gross_ret", "holding_days", "net_ret")}
+    legs = st.read_frame()
+    for c in ("high_water_price", "high_water_at", "high_water_guard_skips", "time_stop_due_date",
+              "time_stop_wait_cycles", "exit_session"):
+        assert legs[c].isna().all(), c
+
+
+def test_plan_new_legs_gives_exit_studies_no_s5_state():
+    paper = _paper()
+    legs, _ = rsh.plan_new_legs(S2, positions=paper.positions, entry_ts_by_symbol=paper.entry_ts,
+                                entry_indicators_by_symbol=paper.indicators, rows={}, existing_entries=set(),
+                                now=T0)
+    assert len(legs) == 3
+    for leg in legs:
+        assert set(leg) == {"study_id", "arm", "symbol", "source_entry_ts", "source_entry_price", "qty",
+                            "market_cap", "atr_multiple", "entry_atr", "atr_source"}

@@ -65,6 +65,22 @@ setting, the probe-floor flag, the position's entry-snapshot weight (a
 cross-check only), the live ATR multiple at open and the sizing path. A side
 table because a leg's ``weight`` is NULL for a value <= 0, and a legitimate
 ``w_b = 0`` must be stored. Write-once: nothing ever updates it.
+
+Exit-rules legs (S5; study automation D2,
+``.claude/study_automation_d2_s5_implementation_plan.md`` sections 2.4 and
+2.6) carry their per-leg exit state in six nullable ``rule_shadow_legs``
+columns that every other study leaves NULL (no new table: the state belongs
+to one leg): the high-water mark ``high_water_price`` / ``high_water_at``
+(set to the entry price at open, raised only, by :meth:`RuleShadowStore.mark_seen`'s
+``high_water_ids``, in the same transaction as the sighting), the count of
+prices the bad-price guard kept from raising it (``high_water_guard_skips``),
+arm C's time-stop due date (``time_stop_due_date``, an ET date; NULL = the
+calendar was unknown, recomputed while NULL by :meth:`RuleShadowStore.set_time_stop_due`)
+and the cycles a due time stop waited for a usable, guard-passing price
+(``time_stop_wait_cycles``), and the session of the close (``exit_session``).
+The two per-cycle counters are keyed to the cycle: a bump applies only to a
+leg whose ``last_seen_at`` is before the cycle instant, and moves it there, so
+re-running a cycle changes nothing.
 """
 from __future__ import annotations
 
@@ -153,6 +169,8 @@ FRAME_COLUMNS = [
     "holding_days", "last_price", "last_seen_at", "rows_missing_sessions",
     "last_missing_session", "lost_at", "weight",
     "guard_blocked_cycles", "guard_min_price_ratio", "guard_first_blocked_at",
+    "high_water_price", "high_water_at", "high_water_guard_skips", "time_stop_due_date",
+    "time_stop_wait_cycles", "exit_session",
 ]
 #: Nullable columns added after the table first shipped, with their SQL type;
 #: migrated on write (``_migrate_added_columns``).
@@ -166,6 +184,14 @@ _ADDED_COLUMNS: Dict[str, str] = {
     "guard_blocked_cycles": "INTEGER",
     "guard_min_price_ratio": "REAL",
     "guard_first_blocked_at": "TIMESTAMP",
+    # Rule study S5 (D2 S5 PR 1): exit-rules legs' state (module docstring);
+    # NULL on every other study's legs.
+    "high_water_price": "REAL",
+    "high_water_at": "TIMESTAMP",
+    "high_water_guard_skips": "INTEGER",
+    "time_stop_due_date": "VARCHAR(10)",
+    "time_stop_wait_cycles": "INTEGER",
+    "exit_session": "VARCHAR(8)",
 }
 #: Nullable deferral-table columns added after it first shipped (same
 #: migration; reads select only the columns an older table has).
@@ -176,7 +202,10 @@ _ADDED_DEFERRAL_COLUMNS: Dict[str, str] = {
 }
 #: Kept for callers/tests that name the REAL-typed subset.
 _ADDED_REAL_COLUMNS = tuple(c for c, t in _ADDED_COLUMNS.items() if t == "REAL")
-_TS_COLUMNS = ("source_entry_ts", "opened_at", "exit_ts", "last_seen_at", "lost_at", "guard_first_blocked_at")
+_TS_COLUMNS = ("source_entry_ts", "opened_at", "exit_ts", "last_seen_at", "lost_at", "guard_first_blocked_at",
+               "high_water_at")
+#: A close's paper session (``exit_session``; S5 legs only).
+EXIT_SESSIONS = frozenset({"regular", "pre", "post"})
 #: Unique keys (the tables' UniqueConstraints) used by insert-or-ignore.
 _LEG_KEY = ("study_id", "arm", "symbol", "source_entry_ts")
 _RUN_KEY = ("study_id", "session_date", "cycle_id")
@@ -218,6 +247,13 @@ class RuleShadowLeg(Base):
     guard_blocked_cycles = Column(Integer, nullable=True)  # NULL = the stop guard never blocked
     guard_min_price_ratio = Column(Float, nullable=True)
     guard_first_blocked_at = Column(DateTime, nullable=True)  # naive UTC
+    # Exit-rules (S5) state; NULL on every other study's legs.
+    high_water_price = Column(Float, nullable=True)  # highest guard-passing evaluated price (>= entry)
+    high_water_at = Column(DateTime, nullable=True)  # naive UTC: when it was set
+    high_water_guard_skips = Column(Integer, nullable=True)  # cycles the guard kept a price from raising it
+    time_stop_due_date = Column(String(10), nullable=True)  # ET date; NULL = no time stop or calendar unknown
+    time_stop_wait_cycles = Column(Integer, nullable=True)  # due cycles without a usable, guard-passing price
+    exit_session = Column(String(8), nullable=True)  # regular | pre | post (the close's session)
 
 
 class RuleStudyRun(Base):
@@ -335,6 +371,22 @@ def naive_utc(dt: Any) -> Optional[datetime]:
     if dt.tzinfo is not None:
         dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
     return dt
+
+
+def _iso_date_or_none(value: Any) -> Optional[str]:
+    """``YYYY-MM-DD`` of a date / ISO string, else None (never guessed)."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        value = value.date()
+    if hasattr(value, "isoformat") and not isinstance(value, str):
+        value = value.isoformat()
+    text_ = str(value)[:10]
+    try:
+        datetime.strptime(text_, "%Y-%m-%d")
+    except ValueError:
+        return None
+    return text_
 
 
 def _clip(value: Any, n: int) -> Optional[str]:
@@ -493,7 +545,7 @@ class RuleShadowStore:
             weight = _finite(leg.get("weight"))
             if weight is not None and weight <= 0:
                 weight = None
-            rows.append(dict(
+            row = dict(
                 study_id=study_id, arm=arm, symbol=symbol, source_entry_ts=src_ts,
                 source_entry_price=price, qty=_finite(leg.get("qty")),
                 market_cap=_finite(leg.get("market_cap")), atr_multiple=mult,
@@ -501,8 +553,32 @@ class RuleShadowStore:
                 atr_source=_clip(leg.get("atr_source"), 32) if entry_atr is not None else "unavailable",
                 opened_at=opened, opened_cycle_id=_clip(opened_cycle_id, 64),
                 status=STATUS_OPEN, rows_missing_sessions=0, weight=weight,
-            ))
+            )
+            row.update(self._exit_rules_state(leg, opened=opened))
+            rows.append(row)
         return rows
+
+    @staticmethod
+    def _exit_rules_state(leg: Mapping[str, Any], *, opened: Optional[datetime]) -> Dict[str, Any]:
+        """The S5 state columns a new leg carries, only those its mapping sets
+        (every other study's legs insert exactly the columns they did before).
+        A non-finite or <= 0 mark, a malformed due date or a negative counter
+        is stored NULL, never guessed; ``high_water_at`` defaults to
+        ``opened_at``."""
+        out: Dict[str, Any] = {}
+        if "high_water_price" in leg:
+            hw = _finite(leg.get("high_water_price"))
+            out["high_water_price"] = hw if hw is not None and hw > 0 else None
+            at = naive_utc(leg.get("high_water_at")) if leg.get("high_water_at") is not None else opened
+            out["high_water_at"] = at if out["high_water_price"] is not None else None
+        for col in ("high_water_guard_skips", "time_stop_wait_cycles"):
+            if col in leg:
+                v = leg.get(col)
+                ok = v is not None and not isinstance(v, bool) and isinstance(v, int) and v >= 0
+                out[col] = int(v) if ok else None
+        if "time_stop_due_date" in leg:
+            out["time_stop_due_date"] = _iso_date_or_none(leg.get("time_stop_due_date"))
+        return out
 
     @staticmethod
     def _run_values(study_id: Any, *, session_date: Any, cycle_id: Any, ran_at: Any,
@@ -571,30 +647,57 @@ class RuleShadowStore:
         gross_ret: Optional[float],
         net_ret: Optional[float],
         holding_days: Optional[float],
+        exit_session: Optional[str] = None,
     ) -> bool:
-        """Close an OPEN leg. Returns False when it was not open (idempotent)."""
+        """Close an OPEN leg. Returns False when it was not open (idempotent).
+        ``exit_session`` (S5 legs: ``regular`` / ``pre`` / ``post``) is stored
+        only when given and known; other studies leave it NULL."""
         self._ensure_table()
+        values: Dict[str, Any] = dict(
+            status=STATUS_CLOSED,
+            exit_ts=naive_utc(exit_ts),
+            exit_price=_finite(exit_price),
+            close_reason=_clip(close_reason, 32),
+            exit_cycle_id=_clip(exit_cycle_id, 64),
+            gross_ret=_finite(gross_ret),
+            net_ret=_finite(net_ret),
+            holding_days=_finite(holding_days),
+        )
+        if exit_session is not None:
+            values["exit_session"] = exit_session if exit_session in EXIT_SESSIONS else None
         with session_scope(self.Session) as session:
             res = session.execute(
                 update(RuleShadowLeg)
                 .where(RuleShadowLeg.id == int(leg_id), RuleShadowLeg.status == STATUS_OPEN)
-                .values(
-                    status=STATUS_CLOSED,
-                    exit_ts=naive_utc(exit_ts),
-                    exit_price=_finite(exit_price),
-                    close_reason=_clip(close_reason, 32),
-                    exit_cycle_id=_clip(exit_cycle_id, 64),
-                    gross_ret=_finite(gross_ret),
-                    net_ret=_finite(net_ret),
-                    holding_days=_finite(holding_days),
-                )
+                .values(**values)
             )
             return bool(res.rowcount)
 
-    def mark_seen(self, leg_ids: Iterable[int], *, price: Any, seen_at: datetime) -> int:
+    def mark_seen(
+        self,
+        leg_ids: Iterable[int],
+        *,
+        price: Any,
+        seen_at: datetime,
+        high_water_ids: Iterable[int] = (),
+        high_water_skip_ids: Iterable[int] = (),
+        time_stop_wait_ids: Iterable[int] = (),
+        stats: Optional[Dict[str, int]] = None,
+    ) -> int:
         """Record a dashboard sighting: ``last_seen_at``, ``last_price`` (only
         when finite and > 0) and reset the consecutive-missing counter.
-        Open legs only. Returns rows updated."""
+        Open legs only. Returns rows updated.
+
+        Exit-rules legs (S5), in the SAME transaction, before the sighting:
+        ``time_stop_wait_ids`` / ``high_water_skip_ids`` each count one cycle
+        (keyed to the cycle: only legs whose ``last_seen_at`` is before
+        ``seen_at``, so re-running the cycle is a no-op), and
+        ``high_water_ids`` raise the high-water mark to ``price`` (rise only:
+        ``high_water_price IS NULL OR high_water_price < price``; no raise
+        without a finite price > 0). Ids outside ``leg_ids`` are ignored. A
+        failed write leaves the sighting, the counters and the mark unchanged.
+        ``stats`` (optional) receives ``high_water_raised``,
+        ``high_water_guard_skips`` and ``time_stop_waits`` (rows changed)."""
         ids = [int(i) for i in leg_ids]
         if not ids:
             return 0
@@ -607,13 +710,129 @@ class RuleShadowStore:
         px = _finite(price)
         if px is not None and px > 0:
             values["last_price"] = px
+        in_ids = set(ids)
+        raise_ids = sorted({int(i) for i in high_water_ids} & in_ids)
+        skip_ids = sorted({int(i) for i in high_water_skip_ids} & in_ids)
+        wait_ids = sorted({int(i) for i in time_stop_wait_ids} & in_ids)
+        at = naive_utc(seen_at)
         with session_scope(self.Session) as session:
+            counts = {"high_water_raised": 0, "high_water_guard_skips": 0, "time_stop_waits": 0}
+            if skip_ids or wait_ids or raise_ids:
+                # One eligibility read for both counters (the sighting below
+                # moves last_seen_at for every leg afterwards).
+                fresh = self._not_seen_since(session, sorted(set(skip_ids) | set(wait_ids)), at)
+                counts["time_stop_waits"] = self._bump(
+                    session, [i for i in wait_ids if i in fresh], RuleShadowLeg.time_stop_wait_cycles,
+                    "time_stop_wait_cycles")
+                counts["high_water_guard_skips"] = self._bump(
+                    session, [i for i in skip_ids if i in fresh], RuleShadowLeg.high_water_guard_skips,
+                    "high_water_guard_skips")
+                if raise_ids and px is not None and px > 0:
+                    col = RuleShadowLeg
+                    res = session.execute(
+                        update(col)
+                        .where(col.id.in_(raise_ids), col.status == STATUS_OPEN,
+                               or_(col.high_water_price.is_(None), col.high_water_price < px))
+                        .values(high_water_price=px, high_water_at=at)
+                    )
+                    counts["high_water_raised"] = int(res.rowcount or 0)
             res = session.execute(
                 update(RuleShadowLeg)
                 .where(RuleShadowLeg.id.in_(ids), RuleShadowLeg.status == STATUS_OPEN)
                 .values(**values)
             )
-            return int(res.rowcount or 0)
+            n = int(res.rowcount or 0)
+        if stats is not None:
+            stats.update(counts)
+        return n
+
+    @staticmethod
+    def _not_seen_since(session: Any, ids: Sequence[int], at: Optional[datetime]) -> Set[int]:
+        """The OPEN legs in ``ids`` whose ``last_seen_at`` is NULL or before
+        ``at`` (not yet counted in this cycle)."""
+        if not ids or at is None:
+            return set()
+        col = RuleShadowLeg
+        rows = session.execute(
+            col.__table__.select().with_only_columns(col.__table__.c.id)
+            .where(col.__table__.c.id.in_(list(ids)), col.__table__.c.status == STATUS_OPEN,
+                   or_(col.__table__.c.last_seen_at.is_(None), col.__table__.c.last_seen_at < at))
+        ).all()
+        return {int(r[0]) for r in rows}
+
+    @staticmethod
+    def _bump(session: Any, ids: Sequence[int], column: Any, name: str) -> int:
+        """``column += 1`` on the OPEN legs in ``ids``. Returns rows bumped."""
+        if not ids:
+            return 0
+        col = RuleShadowLeg
+        res = session.execute(
+            update(col).where(col.id.in_(list(ids)), col.status == STATUS_OPEN)
+            .values(**{name: func.coalesce(column, 0) + 1})
+        )
+        return int(res.rowcount or 0)
+
+    @staticmethod
+    def _bump_per_cycle(session: Any, ids: Sequence[int], column: Any, name: str, at: Optional[datetime]) -> int:
+        """``column += 1`` on the OPEN legs in ``ids`` whose ``last_seen_at``
+        is before ``at`` (NULL counts as before), moving it to ``at``: one
+        bump per cycle per leg. Returns rows bumped."""
+        if not ids or at is None:
+            return 0
+        col = RuleShadowLeg
+        res = session.execute(
+            update(col)
+            .where(col.id.in_(list(ids)), col.status == STATUS_OPEN,
+                   or_(col.last_seen_at.is_(None), col.last_seen_at < at))
+            .values(**{name: func.coalesce(column, 0) + 1, "last_seen_at": at})
+        )
+        return int(res.rowcount or 0)
+
+    def bump_high_water_guard_skips(self, leg_ids: Iterable[int], *, at: datetime) -> int:
+        """Count one cycle in which the bad-price guard kept an evaluated price
+        from raising these OPEN S5 legs' high-water mark (keyed to the cycle,
+        as :meth:`mark_seen`'s ``high_water_skip_ids``; moves ``last_seen_at``
+        to ``at``). Returns rows bumped."""
+        ids = sorted({int(i) for i in leg_ids})
+        if not ids:
+            return 0
+        self._ensure_table()
+        with session_scope(self.Session) as session:
+            return self._bump_per_cycle(session, ids, RuleShadowLeg.high_water_guard_skips,
+                                        "high_water_guard_skips", naive_utc(at))
+
+    def bump_time_stop_wait(self, leg_ids: Iterable[int], *, at: datetime) -> int:
+        """Count one cycle in which these OPEN S5 legs' due time stop found no
+        usable, guard-passing price (an unpriced extended-session leg; a seen
+        leg's wait goes through :meth:`mark_seen`'s ``time_stop_wait_ids``).
+        Keyed to the cycle: only legs whose ``last_seen_at`` is before ``at``,
+        moving it to ``at`` (for an S5 leg ``last_seen_at`` is the last cycle
+        that evaluated it on a row; ``last_price`` is untouched). Returns rows
+        bumped."""
+        ids = sorted({int(i) for i in leg_ids})
+        if not ids:
+            return 0
+        self._ensure_table()
+        with session_scope(self.Session) as session:
+            return self._bump_per_cycle(session, ids, RuleShadowLeg.time_stop_wait_cycles,
+                                        "time_stop_wait_cycles", naive_utc(at))
+
+    def set_time_stop_due(self, leg_id: int, due_date: Any) -> bool:
+        """Fill an OPEN leg's NULL ``time_stop_due_date`` (the calendar was
+        unknown when it opened). False when not open or already set. Raises
+        ``ValueError`` on a malformed date, and on a DB error."""
+        due = _iso_date_or_none(due_date)
+        if due is None:
+            raise ValueError(f"set_time_stop_due: not an ISO date: {due_date!r}")
+        self._ensure_table()
+        col = RuleShadowLeg
+        with session_scope(self.Session) as session:
+            res = session.execute(
+                update(col)
+                .where(col.id == int(leg_id), col.status == STATUS_OPEN, col.time_stop_due_date.is_(None))
+                .values(time_stop_due_date=due)
+            )
+            return bool(res.rowcount)
 
     def bump_missing(
         self,

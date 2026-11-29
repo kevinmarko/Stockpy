@@ -489,3 +489,50 @@ def test_live_probe_weight():
     for bad in (None, 0, 0.0, -0.01, float("nan"), float("inf"), True, "0.01"):
         assert live_probe_weight(SimpleNamespace(PAPER_PIPELINE_PROBE_WEIGHT=bad)) is None, bad
     assert live_probe_weight(SimpleNamespace()) is None
+
+
+# ── exit-rules kind (rule study S5, D2 S5 PR 1) ───────────────────────────────
+
+def test_exit_rules_kind_is_not_supported_until_its_read_exists():
+    import execution.rule_studies as rs_mod
+
+    assert rs_mod.KIND_EXIT_RULES == "exit_rules"
+    assert rs_mod.KIND_EXIT_RULES not in rs_mod.SUPPORTED_KINDS
+    q = rs_mod.get_queued("s5_exit_rules")
+    assert q.definition is None and not rs_mod.collection_ready(q)
+    assert rs_mod.resolve_queued(q)["reason"] == "collection_not_built"
+    assert all(st.kind != rs_mod.KIND_EXIT_RULES for st in rs_mod.active_studies())
+
+
+def test_existing_identities_are_unchanged_by_the_exit_rules_fields():
+    import execution.rule_studies as rs_mod
+
+    for st in (*rs_mod.RULE_STUDIES, rs_mod.STUDY_QUEUE[0].definition, rs_mod.STUDY_QUEUE[1].definition):
+        ident = rs_mod.definition_identity(st)
+        assert "exit_profiles" not in ident and "multiple_at_activation" not in ident
+        assert dict(st.exit_profiles) == {} and st.multiple_at_activation is False
+
+
+def test_exit_profiles_mapping_is_immutable_and_profiles_are_frozen():
+    import dataclasses
+
+    import execution.rule_studies as rs_mod
+
+    st = dataclasses.replace(rs_mod.RULE_STUDIES[0], exit_profiles={"A": rs_mod.ExitArmProfile()})
+    with pytest.raises(TypeError):
+        st.exit_profiles["B"] = rs_mod.ExitArmProfile()  # type: ignore[index]
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        rs_mod.ExitArmProfile().trailing = True  # type: ignore[misc]
+    assert rs_mod.ExitArmProfile() == rs_mod.ExitArmProfile(trailing=False, time_stop_sessions=None)
+
+
+@pytest.mark.parametrize("field,value", [("exit_profiles", {"A": None}), ("multiple_at_activation", True)])
+def test_exit_rules_only_fields_are_rejected_on_other_kinds(field, value):
+    import dataclasses
+
+    import execution.rule_studies as rs_mod
+
+    assert field in rs_mod.EXIT_RULES_ONLY_FIELDS
+    for st in rs_mod.RULE_STUDIES:
+        with pytest.raises(ValueError, match="only appl"):
+            rs_mod._validate_study(dataclasses.replace(st, **{field: value}))

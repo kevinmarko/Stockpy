@@ -130,6 +130,27 @@ Study automation D2 S6 PR 1 (`.claude/study_automation_d2_s6_implementation_plan
 | `rule_shadow_sizing` (`data/rule_shadow_store.py::RuleShadowSizing`, same `Base` and lazy `create_all` as `rule_shadow_legs`) | `execution/rule_shadow.py` (sizing studies) | One row per main_pipeline entry a sizing study paired, unique on `(study_id, symbol, source_entry_ts)` (the real entry time, naive UTC, the same key as its two legs): the matched decision (`decision_id`, `decision_cycle_id`, `decided_at`, `session`), arm A's weight `w_a` (the taken row's `effective_weight`, > 0) with `kelly_target`, `sizing_source` (`kelly` / `probe` / `probe_floor`) and `regime_multiplier`, arm B's `w_b` (>= 0; the probe as live applies it) with `w_b_reason` (`probe_entry` when the probe sized the entry, the live withholding reason when B is 0, NULL when the probe applied), `probe_setting`, `floor_on`, `snapshot_weight` (the entry snapshot's `effective_weight`, a cross-check only), `atr_multiple_at_open` and `sizing_path`. A side table because a leg's `weight` is NULL for a value <= 0 and a real `w_b = 0` must be kept. Write-once. Writes: `open_legs_and_sizing` (both legs + the row, one transaction; a row without a usable leg for each arm raises and writes nothing); read: `read_sizing(study_id, strict=True)`. |
 | `entry_decisions.sizing_path` (VARCHAR(48), nullable; `data/entry_decision_store.py`, added by the idempotent `_ADDED_STRING_COLUMNS` migration) | `main_orchestrator._execute_broker_orders` (`_rec`), from the dashboard row's `Sizing_Path` (`strategy_engine.py::evaluate_security`, the sizing path tag up to its first `(`, threaded through `pipeline/production_steps.py`; not in `config.COLUMN_SCHEMA`) | Which sizing path set the Kelly Target (`aggregate_kelly_5th_pct`, `vol_target_postcut_ramp`, ...). NULL when unknown and on rows before 2026-11-28. Log only (S6's exploratory sizing-path split, operator answer 5): no order decision reads it. `EntryDecisionStore.taken_decisions` now also returns `kelly_target`, `effective_weight`, `sizing_source`, `regime_multiplier` and `sizing_path` (`TAKEN_COLUMNS`; existing columns, no migration besides `sizing_path`). |
 
+### Rule study S5 columns (2026-11-29)
+
+Study automation D2 S5 PR 1 (`.claude/study_automation_d2_s5_implementation_plan.md` sections 2.4 and 2.6): six
+nullable `rule_shadow_legs` columns in `quant_platform.db`, added by the idempotent `_ADDED_COLUMNS` migration
+(`_migrate_added_columns`; a read-only store on an unmigrated table reads them as None). Written by
+`execution/rule_shadow.py` for exit-rules (S5) legs only; every other study's legs leave them NULL. No new table:
+the state belongs to one leg.
+
+| Column | What it holds |
+|---|---|
+| `high_water_price` (REAL), `high_water_at` (TIMESTAMP, naive UTC) | Arm B's high-water mark, stored on every S5 leg: the entry price at open (`high_water_at` = `opened_at`), then raised only (`UPDATE ... WHERE high_water_price IS NULL OR high_water_price < :px`) by `RuleShadowStore.mark_seen(high_water_ids=)` in the sighting's transaction, from the cycle's evaluated price (regular `Price`, or the pre/post exit bid), never from the old-quote stop-check bid. A non-finite or <= 0 value is NULL. |
+| `high_water_guard_skips` (INTEGER) | Cycles in which the bad-price guard (price / entry outside [0.5, 2.0]) kept the evaluated price from raising the mark (0 at open). |
+| `time_stop_due_date` (VARCHAR(10), an ET date) | Arm C's time-stop due date, `paper_entry_rules.time_stop_due(entry_ts, 20)`; NULL while the NYSE calendar is unknown, filled once known by `set_time_stop_due` (only while NULL). NULL on A and B. |
+| `time_stop_wait_cycles` (INTEGER) | Cycles a due time stop held for want of a usable, guard-passing price (0 at open on C). |
+| `exit_session` (VARCHAR(8)) | The paper session of the close (`regular` / `pre` / `post`), via `close_leg(exit_session=)`. |
+
+The two counters are keyed to the cycle: a bump applies only to a leg whose `last_seen_at` is before the cycle
+instant (one eligibility read per `mark_seen`), so re-running a cycle changes nothing; `bump_time_stop_wait` /
+`bump_high_water_guard_skips` (an unpriced extended leg's wait) also move `last_seen_at` to the cycle instant,
+never `last_price`.
+
 ### Fundamentals and API bar caches (2026-11-24)
 
 - **FMP fundamentals TTLs** (`data/market_data.py`). Quote/TTM fundamentals and dividends use
