@@ -1053,3 +1053,26 @@ Dated and append-only.
   sleeve read is pinned to the same window. The sleeve read and the promotion still finish afterwards
   as written above. An unreadable, stale or pending frozen file does not count as frozen. The arms,
   metrics, planned n, read points and the decision rule are unchanged.
+- 2026-11-29: **the hard-stop read is cut at the hard stop (operator decision).** Operator decision
+  2026-11-29: at the hard stop the cohort is the entries (S3: observed sessions) made at or before the
+  hard-stop instant, 00:00 ET on the hard-stop date; later ones are excluded and disclosed
+  (`post_stop_entries_excluded`), as S4/S6 (kevinmarko/Stockpy#1552). Nothing above is edited by this
+  note; "at the hard stop with fewer, all of them" and "If that comes first, read what exists" are read
+  as all of them / what exists *at the hard stop*.
+  - The hard-stop instant is 00:00 ET on 2027-05-26 (`execution/rule_studies.py::hard_stop_instant`).
+    S3 dates sessions by ET date and enters legs from 04:00 ET, so an observed session is at or before
+    the instant exactly when it is dated before the hard-stop date. At the hard stop the read uses the
+    first 60 of those sessions (all of them with fewer). Before this, a read still pending past the
+    stop could take later sessions into its window and turn NOT_MEASURED into a measured verdict.
+  - For S3, `post_stop_entries_excluded` counts observed **sessions** on or after the hard-stop date
+    (`post_stop_note` says so), with `hard_stop_at`; the CLI prints a "Hard stop at …" line. `entries`,
+    the divergent days and weeks, and the agreement already count the read sessions only, so they follow
+    the cut. `sessions`, `unobserved_sessions` and `legs_outside_observed_sessions` stay collection
+    counts over every session so far.
+  - The paper-sleeve read uses the same cut (judged on its pinned book day), so its window still matches
+    the frozen shadow read's; it carries the same disclosure.
+  - The planned read point (60 observed sessions, all before the stop) is unchanged. Before the hard
+    stop the shadow and sleeve reads are byte-identical to the uncut ones.
+  - Collection is unchanged: the shadow and the rule-arm sleeves keep collecting after the hard stop
+    until the shadow read freezes (the sleeves then stop new entries, as the 2026-11-27 note says);
+    post-stop legs are collected but never read.

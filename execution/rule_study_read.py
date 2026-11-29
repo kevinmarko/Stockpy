@@ -139,6 +139,30 @@ def _hard_stop_disclosure(stop_at: pd.Timestamp, post_stop: int) -> Dict[str, An
     }
 
 
+def _cut_sessions_at_hard_stop(days: List[date], study: Any,
+                               hard_stop: bool) -> Tuple[List[date], int, Optional[pd.Timestamp]]:
+    """An entry study's (S3) cut: ``(observed sessions at or before the
+    hard-stop instant, how many came after, the instant)``. An ET session
+    dated before the hard-stop date ran entirely before 00:00 ET on it; one on
+    or after it did not (its legs are entered from 04:00 ET). Every session, 0
+    and None when ``hard_stop`` is False or the instant is unknown."""
+    stop_at = _ts(hard_stop_instant(study)) if hard_stop else None
+    if stop_at is None:
+        return list(days), 0, None
+    stop_day = stop_at.tz_convert(_ET).date()
+    kept = [d for d in days if d < stop_day]
+    return kept, len(days) - len(kept), stop_at
+
+
+def _entry_hard_stop_disclosure(stop_at: pd.Timestamp, post_stop_sessions: int) -> Dict[str, Any]:
+    """:func:`_hard_stop_disclosure` for an entry study (S3), whose cohort unit
+    is the observed session: ``post_stop_entries_excluded`` counts SESSIONS."""
+    out = _hard_stop_disclosure(stop_at, post_stop_sessions)
+    out["post_stop_note"] = ("observed sessions on or after the hard-stop date (after the hard-stop instant, "
+                             "00:00 ET) are outside the read: their legs are never measured, never waited on")
+    return out
+
+
 def _coverage_through(today: date, stop_at: Optional[pd.Timestamp]) -> date:
     """The last ET date the coverage line counts live decisions for: the day
     before the hard-stop date once the cohort is cut there, else ``today``."""
@@ -420,7 +444,10 @@ def _leg_counts(legs: pd.DataFrame, study: RuleStudy) -> Dict[str, Dict[str, int
 # and D_arm(t) = book_arm(t) - book_A(t). The legs are the ones each arm entered
 # on the FIRST ``planned_days`` observed sessions (``RuleShadowStore.
 # observed_sessions``: the study ran unpaused); at the hard stop with fewer, all
-# of them. A leg's daily return comes from stored daily closes
+# of them made by then (operator, 2026-11-29: the sessions dated before the
+# hard-stop date, i.e. at or before the 00:00 ET hard-stop instant; later ones
+# are excluded and disclosed as ``post_stop_entries_excluded``). A leg's daily
+# return comes from stored daily closes
 # (``HistoricalStore.read_stored_bars``, no fetch): its entry session runs from
 # the entry price to that session's close, its exit session from the previous
 # close to the exit price, and the round-trip cost of the paper cost model is
@@ -1266,15 +1293,22 @@ def _build_entry_core(
     days = _parse_observed(observed_sessions, study, today)
     # Fixed n: the read uses the FIRST planned_days observed sessions only (all
     # of them at the hard stop when there are fewer), so later sessions can
-    # never enter or move it.
+    # never enter or move it. At the hard stop "all of them" is all of them AT
+    # the hard stop (operator, 2026-11-29, as S4/S6): a session on or after
+    # the hard-stop date never enters the read, so a read still pending past
+    # the stop cannot fill a window the stop left short. Before the hard stop
+    # nothing is cut. ``sessions``, ``unobserved_sessions`` and
+    # ``legs_outside_observed_sessions`` stay collection counts over
+    # [start, today): the shadow keeps collecting until the read freezes.
     planned = int(study.planned_days or 0)
-    read_days = days[:planned] if planned and len(days) >= planned else days
+    eligible_days, post_stop, stop_at = _cut_sessions_at_hard_stop(days, study, hard_stop)
+    read_days = _fixed_read_days(study, eligible_days)
     day_set = set(days)
     unobserved = [d for d in session_days(study.start_date, today) if d not in day_set]
     outside = sum(len(v) for arm_days in by_arm_day.values() for d, v in arm_days.items()
                   if study.start_date <= d < today and d not in day_set)
     div_days, div_weeks = _divergence(by_arm_day, study, read_days)
-    days_reached = bool(planned) and len(days) >= planned
+    days_reached = bool(planned) and len(eligible_days) >= planned
     read_point = days_reached or hard_stop
     agreement = entry_agreement(by_arm_day, study, decisions, read_days)
     read_set = set(read_days)
@@ -1295,6 +1329,8 @@ def _build_entry_core(
             else "hard stop reached" if hard_stop else None
         ),
     )
+    if stop_at is not None:
+        rep.update(_entry_hard_stop_disclosure(stop_at, post_stop))
     if not read_point:
         return rep  # progress only: no D, no mean, no verdict
     if not compute_results:
@@ -2148,10 +2184,18 @@ def build_sleeve_read(
     if observed_sessions is None:
         gaps.append(f"observed sessions unavailable: {observed_error or 'unknown'}")
         return _done()
-    read_days = _fixed_read_days(study, _parse_observed(observed_sessions, study, book_today))
+    # The shadow's window: at the hard stop (judged on the pinned book day,
+    # as the frozen shadow judged it on its today_et) only the observed
+    # sessions before the hard-stop date, so the two windows still agree.
+    eligible_days, post_stop, stop_at = _cut_sessions_at_hard_stop(
+        _parse_observed(observed_sessions, study, book_today), study,
+        weeks_elapsed(study, book_today) >= study.hard_stop_weeks)
+    read_days = _fixed_read_days(study, eligible_days)
     read_set = set(read_days)
     block["read_sessions"] = len(read_days)
     block["read_window"] = [read_days[0].isoformat(), read_days[-1].isoformat()] if read_days else None
+    if stop_at is not None:
+        block.update(_entry_hard_stop_disclosure(stop_at, post_stop))
     if frozen_shadow and shadow.get("read_window") != block["read_window"]:
         gaps.append(f"read window {block['read_window']} differs from the frozen shadow read's "
                     f"{shadow.get('read_window')}")
@@ -3540,14 +3584,24 @@ def build_report(
                                    compute_results=compute_results,
                                    weeks_elapsed_fn=weeks_elapsed_fn, lower_bound_fn=lower_bound_fn)
     entries = entry_table(legs, study)
-    cohort = entries[: study.planned_entries]
     weeks = weeks_elapsed_fn(study, today)
+    hard_stop = weeks >= study.hard_stop_weeks
+    # At the hard stop the cohort is the entries made by then (operator,
+    # 2026-11-29: "read what exists" is what exists AT the hard stop, as S4/S6
+    # in batch review 11). An entry after the hard-stop instant never enters
+    # it, so a read still pending past the stop (agreement or a verdict
+    # unavailable) cannot fill a cohort the stop left short and turn
+    # UNDERPOWERED into a measured verdict. Before the hard stop nothing is cut.
+    stop_at = _ts(hard_stop_instant(study)) if hard_stop else None
+    eligible, post_stop = _cut_at_hard_stop(entries, stop_at)
+    cohort = eligible[: study.planned_entries]
     leg_counts = _leg_counts(legs, study)
     divergent = {arm: divergent_count(cohort, study, arm) for arm in study.treatment_arms}
+    # The agreement checks the A-shadow against live over every entry, as the
+    # S4/S6 reads do: it validates the mechanism, it is not the cohort.
     agreement = shadow_agreement(entries, study, real_closes, today)
-    n_reached = len(entries) >= study.planned_entries
+    n_reached = len(eligible) >= study.planned_entries
     div_reached = all(v >= study.min_divergent for v in divergent.values())
-    hard_stop = weeks >= study.hard_stop_weeks
     read_point = (n_reached and div_reached) or hard_stop
     row_lost_share = {
         arm: (c["row_lost"] / c["total"]) if c["total"] else None for arm, c in leg_counts.items()
@@ -3579,6 +3633,10 @@ def build_report(
         "results": None,
         "recommended_arm": None,
     }
+    if stop_at is not None:
+        # Past the hard stop only (before it the report is unchanged).
+        rep["cohort_entries"] = len(cohort)
+        rep.update(_hard_stop_disclosure(stop_at, post_stop))
     if not read_point or not compute_results:
         return rep  # progress only: no d, no mean, no verdict
 
