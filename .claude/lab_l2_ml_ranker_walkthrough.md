@@ -198,3 +198,27 @@ guard in place and so changed nothing; rerun with the guard also replaced by
   webapp-typecheck PASS 18.8s, webapp-test PASS 142.0s, webapp-build PASS 22.6s,
   bandit PASS 16.0s, ml-audit PASS 9.2s, ml-lookahead PASS 305.4s; all selected
   steps passed.
+
+### Follow-up: an operator hold for the cooling week
+The cooling week had no action behind it: `--release-short` only lets a held
+study through, and nothing could stop a read whose coverage looked wrong but
+was not short of 500 names. `scripts/lab_scheduler.py` now has
+`--hold <study> [--reason ...]` and `--unhold <study>`, kept in
+`lab_studies/lab_scheduler_holds.json`. A hold is checked before cooling and
+short coverage, so the coverage still freezes and the read waits; it pushes
+once per hold (`.operator_held_<study>` marker, removed by `--unhold`). An
+unreadable holds file holds every read (a read that waits a night is retried;
+a frozen read cannot be undone), and the CLI refuses to rewrite it. Holding
+L2 also holds L9's own benchmark read (it waits for every readable group);
+other groups' reads and guards are not affected.
+
+| Mutation | Caught by |
+|---|---|
+| hold not checked | operator-hold cooling test |
+| hold blocks the coverage too | hold-before-coverage test |
+| unreadable holds file = no hold | unreadable-holds test |
+| push every night while held | operator-hold cooling test (pushed once) |
+| unhold leaves the read blocked | operator-hold cooling test |
+
+Gate: `tests/test_lab_scheduler.py` + `tests/test_lab_scheduler_schedule.py`
+27 passed; the 4 new tests fail on the previous scheduler.
