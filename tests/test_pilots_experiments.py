@@ -486,13 +486,17 @@ def test_every_registered_lab_arm_is_listed_before_the_lab_starts():
     eq = lab["lab/control/equal_weight"]
     assert eq["group"] == "control" and "L5" in eq["control"]["reason"] and eq["eta_date"] is None
     assert lab["lab/l2_ml_ranker/gbm"]["eta_date"] == "2027-05-03"
-    gbm = lab["lab/l2_ml_ranker/gbm"]
-    assert gbm["status"] == "not_started" and "operator's OK" in gbm["status_reason"]
     # L4 is registered (operator OK 2026-11-30): it shows its paper condition, not the OK reason.
     trend = lab["lab/l4_etf_trend/trend"]
     assert trend["status"] == "not_started" and "operator's OK" not in trend["status_reason"]
     assert trend["status_reason"] == "L4: paper from 2027-01-04 if both arms pass the gate"
     assert trend["control"]["sleeve_id"] == "lab/l4_etf_trend/sixty_forty"
+    # L2 is built (operator OK 2026-11-30): it shows its paper condition, which adds the IC gate.
+    gbm = lab["lab/l2_ml_ranker/gbm"]
+    assert gbm["status"] == "not_started" and "operator's OK" not in gbm["status_reason"]
+    assert gbm["status_reason"] == ("L2: paper from 2027-02-01 only if both arms pass the gate "
+                                    "and the IC gate passes")
+    assert gbm["control"]["sleeve_id"] == "lab/l2_ml_ranker/blend"
     assert not [sid for sid in lab if "l9_random_lottery" in sid]  # backtest only: no sleeves
     assert out["sources"]["lab_registry"]["ok"] is True
     json.dumps(out, allow_nan=False)

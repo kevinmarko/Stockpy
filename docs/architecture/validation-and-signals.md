@@ -157,3 +157,28 @@ bounded=True)`: sqrt(f) < ratio < f*sqrt(f)), never gating. L8's reads add `mv_c
 `l8_value.md` before the run); `--coverage-only --coverage-table CSV` writes the table for the
 point-in-time check of FMP's market value history.
 Rules: the 2026-11-30 notes in `docs/experiments/l7_earnings_drift.md` and `l8_value.md`.
+
+**L2, the ML ranker (operator OK 2026-11-30; the method is pre-registered in
+`docs/experiments/l2_ml_ranker.md`'s dated note of that day).** `validation/lab_ml_ranker.py` builds
+a stacked monthly panel on the lab universe from 2010: seven features (12-1 and 6-1 momentum, 1-month
+reversal, 6-month volatility, the month's largest daily return, book-to-market as 1 / `pb_ratio` of
+the latest visible `fundamentals_history` row, and L3's sector-neutral quality composite through
+`lab_quality`'s own functions), each a rank in [0, 1] within the month; the label is the
+dividend-adjusted return from the fill day to the next month's fill day, with its end `t1`. `blend`
+averages the signed ranks; `gbm` is a fixed LightGBM regressor (depth 3, 200 rows per leaf, 200
+trees, deterministic, one thread) on the label rank, retrained each quarter end on the rows whose `t1`
+is on or before the retrain day (the one-month purge), predicting each month with the latest model;
+both hold the top 20%. Each read adds the IC gate (Newey-West t of gbm's mean monthly rank IC above 3
+and above blend's) and the model's own CPCV (purged on the real `t1`, DSR with `n_trials = 1`, PBO
+not measurable). It fails closed (`L2DataError`, `L2FitError`): a universe member without adjusted
+bars, a failed EDGAR fetch (`scripts/lab_backtest.py::edgar_fetch_l2_facts` is strict: only a
+definite no-CIK or HTTP 404 is an empty answer; it turns the payload into L3's ratios through
+`data/sneqr_quality_facts.py::sneqr_quality_frame`), an unreadable fundamentals table, a failed or
+spread-less fit, or a broken purge raises, so nothing freezes and no live target is built.
+`scripts/lab_backtest.py --study l2` (`run_l2`, `l2_universe`, `read_l2_fundamentals`) runs it with
+the from2009 bars; `scripts/lab_scheduler.py` and `scripts/lab_sleeve_build.py` (family `l2`) drive
+it; `execution/lab_eligibility.py` lets L2 trade only when both arms pass the gate and the IC gate
+passes (`EXTRA_GATES`), from the first session after its read (`DAY_AFTER_FREEZE_GROUPS`, the
+mechanism held PR #1568 adds for L4). No model file or registry entry is written: every fit is refit
+from bars in the one code path. Tests: `tests/test_lab_ml_ranker.py` (every registered rule, the
+lookahead perturbation, purging), `tests/test_lab_backtest_l2.py`, `tests/test_lab_sleeve_build_l2.py`.

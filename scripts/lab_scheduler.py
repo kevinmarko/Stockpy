@@ -100,6 +100,14 @@ BARS_FAMILY["l4"] = "from2005"
 SNAPSHOT_CACHES: Dict[str, Tuple[str, str]] = {"l4": ("--etf-bars-cache", "l4_etf")}
 # --- end L4
 
+# --- L2 (ML ranker; operator OK 2026-11-30), appended so the entries above stay
+# untouched. Its bars are the from2009 cache L3 and L8 share; its strict EDGAR
+# ratio frames have their own cache (never L3's file).
+GROUP_ORDER += ("l2",)
+BARS_FAMILY["l2"] = "from2009"
+EXTRA_CACHES["l2"] = ("--facts-cache", "l2_facts")
+# --- end L2
+
 LOG_FILE = "lab_guards_log.jsonl"
 CANDIDATES_FILE = "lab_candidates.txt"
 EXCLUSIONS_FILE = "lab_exclusions.txt"

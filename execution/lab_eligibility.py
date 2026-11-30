@@ -41,7 +41,7 @@ pass that froze it); failing that, the date that opens the scheduler's draft
 note ``lab_studies/<file>_note.md``. Start = ``PAPER_LAB_START_DATE`` when the
 read date is before it, else the first NYSE session of the month after the
 read date (``execution/lab_registry.py::DATES_MOVE_RULE``); a group in
-``DAY_AFTER_FREEZE_GROUPS`` (L4, operator decision of 2026-11-30) starts on the
+``DAY_AFTER_FREEZE_GROUPS`` (L4 and L2, operator decisions of 2026-11-30) starts on the
 first NYSE session after its read date instead, and its record carries its
 first fill and the reads moved from it. A group registered
 with ``START_AFTER_FREEZE_RULE`` (L7, L8; operator decision 3, 2026-11-30)
@@ -167,6 +167,44 @@ def moved_reads(study: "LabStudy", first_fill: date) -> Dict[str, Optional[str]]
         out[k] = (date.fromisoformat(v) + shift).isoformat() if v else None
     return out
 # --- end L4
+
+# --- L2 (ML ranker; operator OK 2026-11-30): its builder exists now
+# (scripts/lab_sleeve_build.py's l2 family). Its primary control is its own arm
+# blend. Besides rule 4's gate it needs its own extra gate, the IC gate, which
+# its frozen read carries (docs/experiments/l2_ml_ranker.md, "Extra gate before
+# any paper cash" and the dated note of 2026-11-30).
+LIVE_GROUPS += ("l2_ml_ranker",)
+#: The operator's decision of 2026-11-30 (L4, L7, L8 and L2): L2 too starts on
+#: the first NYSE session after its read's date, the same mechanism as L4's
+#: (day_after_freeze_start, first_fill_on_or_after and moved_reads above).
+DAY_AFTER_FREEZE_GROUPS += ("l2_ml_ranker",)
+
+
+def l2_ic_gate(report: Mapping[str, Any]) -> Dict[str, Any]:
+    """L2's extra gate from its frozen read (strict: ``ic_gate.passes is True``;
+    a missing or malformed block fails)."""
+    ic = report.get("ic_gate")
+    out: Dict[str, Any] = {"name": "IC gate", "passes": False}
+    if not isinstance(ic, Mapping):
+        out["reason"] = "the read has no IC gate result"
+        return out
+    for k in ("months", "t_bar", "first_month", "last_month"):
+        if k in ic:
+            out[k] = ic[k]
+    out["gbm_t"] = (ic.get("gbm") or {}).get("t") if isinstance(ic.get("gbm"), Mapping) else None
+    out["gbm_mean_ic"] = (ic.get("gbm") or {}).get("mean") if isinstance(ic.get("gbm"), Mapping) else None
+    out["blend_mean_ic"] = (ic.get("blend") or {}).get("mean") if isinstance(ic.get("blend"), Mapping) else None
+    if ic.get("passes") is not True:
+        out["reason"] = f"IC gate not passed: {ic.get('reason')}"
+    else:
+        out["passes"] = True
+        out["reason"] = "IC gate passed"
+    return out
+
+
+#: A group's own gate beyond rule 4, read from its frozen read (strict).
+EXTRA_GATES: Dict[str, Callable[[Mapping[str, Any]], Dict[str, Any]]] = {"l2_ml_ranker": l2_ic_gate}
+# --- end L2
 
 
 def _lab_gate_basis() -> str:
@@ -615,6 +653,10 @@ def _decide_group(output_dir: Path, group: str, *, pinned_end: date, now_utc: da
     for a, v in arms.items():
         if not v["passes"]:
             reasons.append(f"{a}: {v['reason']}")
+    extra_fn = EXTRA_GATES.get(group)
+    extra_gate = extra_fn(rep) if extra_fn is not None else None
+    if extra_gate is not None and not extra_gate["passes"]:
+        reasons.append(f"{extra_gate['name']}: {extra_gate['reason']}")
     if not control_ok:
         reasons.append(f"its primary control {primary} failed its gate")
     trades = study_ok and not reasons
@@ -639,7 +681,9 @@ def _decide_group(output_dir: Path, group: str, *, pinned_end: date, now_utc: da
         "primary_control": primary,
         "primary_control_gate_passes": control_ok,
         "trades": bool(trades),
-        "reason": "every arm and its primary control pass the gate" if trades else "; ".join(reasons),
+        "reason": (("every arm and its primary control pass the gate"
+                    + (f" and the {extra_gate['name']} passes" if extra_gate is not None else ""))
+                   if trades else "; ".join(reasons)),
         "rule": "the gate only (lab_README rule 4; operator answer 1, 2026-11-27)",
         "not_a_trading_condition": {
             "note": "C2 adoption inputs only; they decide nothing here",
@@ -647,6 +691,8 @@ def _decide_group(output_dir: Path, group: str, *, pinned_end: date, now_utc: da
             **_guard_info(guards, group),
         },
     }
+    if extra_gate is not None:
+        rec["extra_gate"] = extra_gate
     if after_freeze:
         rec["fidelity_read"], rec["edge_read"] = reads_from_start(start)
         rec["reads_rule"] = "the registered reads moved by the actual start's offset (dates-move rule)"

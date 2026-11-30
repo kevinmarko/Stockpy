@@ -1,0 +1,562 @@
+"""Tests for validation/lab_ml_ranker.py (paper lab study L2, the ML ranker).
+
+Every registered rule of docs/experiments/l2_ml_ranker.md (the registration and
+its dated note of 2026-11-30) is pinned here: the features, the label and its
+end t1, the blend, the model's fixed hyperparameters, the quarterly retrains
+with the one-month purge, the IC gate, the fit diagnostics and the fail-closed
+paths. The lookahead test mutates every price, fundamentals row and EDGAR row
+after a date and checks every earlier ranking, prediction and target weight is
+bit-identical. No network, no database, no files.
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from validation import lab_books, lab_ml_ranker as m, lab_quality
+from validation.purged_cv import CombinatorialPurgedCV
+
+
+class FlatCost:
+    """A cost model that charges a flat 5 bps (the books' arithmetic, not costs, is tested here)."""
+
+    def calculate_cost(self, side, shares, price):
+        return {"total_bps": 5.0}
+
+
+COST = FlatCost()
+#: The registered constants, with the data-size floors scaled to this small synthetic panel.
+P = m.L2Params(panel_start="2009-01-01", walk_forward_start="2010-07-01", ic_gate_end="2012-12-31",
+               min_train_months=6, min_train_rows=200, min_child_samples=20, n_estimators=20,
+               ic_min_names=10, vol_min_returns=60, max_min_returns=10, cv_splits=4)
+
+
+def groups(sector_by_ticker):
+    out = {}
+    for k, v in sector_by_ticker.items():
+        if v:
+            out.setdefault(v, []).append(k)
+    return out
+
+
+def make(n=36, start="2008-01-01", end="2012-06-29", seed=7):
+    rng = np.random.default_rng(seed)
+    cal = pd.bdate_range(start, end)
+    syms = [f"S{i:03d}" for i in range(n)]
+    rets = rng.normal(0.0003, 0.015, size=(len(cal), n))
+    closes = pd.DataFrame(100 * np.exp(np.cumsum(rets, axis=0)), index=cal, columns=syms)
+    raw = closes * 1.0
+    signals = lab_books.month_end_signal_days(cal, start=cal[260])
+    universe = {s: tuple(syms) for s in signals}
+    fund, edgar = {}, {}
+    for s in syms:
+        rd = pd.date_range("2007-03-31", end, freq="QE")
+        fund[s] = pd.DataFrame({"report_date": rd, "as_of_day": rd + pd.Timedelta(days=30),
+                                "eps": rng.normal(2, 0.3, len(rd)), "debt_to_equity": rng.uniform(0.1, 2, len(rd)),
+                                "market_cap": rng.uniform(1e9, 1e11, len(rd)),
+                                "pb_ratio": rng.uniform(0.5, 6, len(rd))})
+        fd = rd + pd.Timedelta(days=40)
+        edgar[s] = pd.DataFrame({"gross_profitability": rng.normal(0.3, 0.1, len(fd)),
+                                 "accrual_ratio": rng.normal(0, 0.05, len(fd))}, index=fd)
+    sector_of = {s: ["Tech", "Energy", "Health"][i % 3] for i, s in enumerate(syms)}
+    return {"closes": closes, "raw": raw, "universe": universe, "fund": fund, "edgar": edgar,
+            "sectors": sector_of}
+
+
+def build(d, **kw):
+    kw.setdefault("params", P)
+    return m.build_l2_books(d["closes"], d["raw"], d["universe"], d["fund"], d["edgar"], d["sectors"], COST,
+                            peer_groups_fn=groups, **kw)
+
+
+@pytest.fixture(scope="module")
+def data():
+    return make()
+
+
+@pytest.fixture(scope="module")
+def built(data):
+    return build(data)
+
+
+# ---------------------------------------------------------------------------
+# The registered constants
+# ---------------------------------------------------------------------------
+
+def test_registered_constants_are_the_study_files():
+    p = m.L2Params()
+    assert p.top_frac == 0.2
+    assert (p.mom12_skip, p.mom12_lookback, p.mom6_skip, p.mom6_lookback) == (22, 252, 22, 126)
+    assert (p.vol_window, p.vol_min_returns, p.max_min_returns, p.bm_max_age_days) == (126, 100, 15, 400)
+    assert (p.panel_start, p.walk_forward_start, p.ic_gate_end) == ("2010-01-01", "2017-01-01", "2026-12-31")
+    assert p.retrain_months == (3, 6, 9, 12)
+    assert (p.min_train_months, p.min_train_rows, p.ic_min_names, p.ic_t_bar) == (24, 1600, 30, 3.0)
+    assert (p.cv_splits, p.cv_test_splits, p.cv_embargo_pct) == (6, 2, 0.01)
+    lg = p.lgbm_params()
+    # The arm table: a regressor, depth 3, at least 200 rows per leaf; the rest fixed in the dated note.
+    assert lg["objective"] == "regression" and lg["max_depth"] == 3 and lg["min_child_samples"] == 200
+    assert lg["num_leaves"] == 8 and lg["n_estimators"] == 200 and lg["learning_rate"] == 0.05
+    assert lg["subsample"] == 1.0 and lg["colsample_bytree"] == 1.0
+    assert lg["reg_alpha"] == 0.0 and lg["reg_lambda"] == 0.0
+    assert lg["deterministic"] is True and lg["force_row_wise"] is True and lg["n_jobs"] == 1
+    assert lg["random_state"] == 42
+    assert m.FEATURES == ("mom_12_1", "mom_6_1", "rev_1m", "vol_6m", "max_1m", "book_to_market", "quality")
+    assert m.SIGNS == {"mom_12_1": 1, "mom_6_1": 1, "rev_1m": -1, "vol_6m": -1, "max_1m": -1,
+                       "book_to_market": 1, "quality": 1}
+
+
+# ---------------------------------------------------------------------------
+# Ranks, features, labels
+# ---------------------------------------------------------------------------
+
+def test_unit_rank_is_rank_minus_one_over_n_minus_one_with_missing_kept():
+    r = m.unit_rank(pd.Series({"a": 3.0, "b": 1.0, "c": np.nan, "d": 2.0, "e": 2.0}))
+    assert r["b"] == 0.0 and r["a"] == 1.0 and math.isnan(r["c"])
+    assert r["d"] == r["e"] == pytest.approx(0.5)  # ties averaged: ranks 2.5 of 4 -> 1.5 / 3
+    assert m.unit_rank(pd.Series({"a": 1.0, "b": np.nan})).isna().all()
+
+
+def test_price_features_are_the_registered_definitions(data):
+    c = data["closes"].copy()
+    c.iloc[100:105, 3] = np.nan            # a gap for S003
+    sigs = sorted(data["universe"])
+    s = sigs[20]
+    f = m.price_features(c, [s], P)[s]
+    cal = c.index
+    i = cal.get_loc(s)
+    col = c["S001"]
+    assert f.loc["S001", "mom_12_1"] == pytest.approx(col.iloc[i - 22] / col.iloc[i - 252] - 1, rel=1e-12)
+    assert f.loc["S001", "mom_6_1"] == pytest.approx(col.iloc[i - 22] / col.iloc[i - 126] - 1, rel=1e-12)
+    prev = s.replace(day=1) - pd.Timedelta(days=1)
+    prev_end = cal[(cal.year == prev.year) & (cal.month == prev.month)].max()
+    assert f.loc["S001", "rev_1m"] == pytest.approx(col.loc[s] / col.loc[prev_end] - 1, rel=1e-12)
+    rets = col.pct_change()
+    assert f.loc["S001", "vol_6m"] == pytest.approx(rets.iloc[i - 125:i + 1].std(ddof=1), rel=1e-10)
+    month = rets[(cal.year == s.year) & (cal.month == s.month)]
+    assert f.loc["S001", "max_1m"] == pytest.approx(month.max(), rel=1e-12)
+
+
+def test_price_feature_minimum_counts_leave_a_name_missing_never_filled():
+    cal = pd.bdate_range("2009-01-01", "2010-06-30")
+    c = pd.DataFrame({"A": np.linspace(10, 20, len(cal)), "B": np.linspace(10, 20, len(cal))}, index=cal)
+    s = lab_books.month_end_signal_days(cal)[-2]
+    month = (cal.year == s.year) & (cal.month == s.month)
+    c.loc[month & (cal < s - pd.Timedelta(days=4)), "B"] = np.nan  # leaves < 15 returns in the month
+    f = m.price_features(c, [s], m.L2Params())[s]
+    assert np.isfinite(f.loc["A", "max_1m"]) and math.isnan(f.loc["B", "max_1m"])
+    short = m.price_features(c.iloc[:200], [lab_books.month_end_signal_days(cal[:200])[-1]], m.L2Params())
+    assert next(iter(short.values()))["mom_12_1"].isna().all()  # fewer than 252 sessions
+
+
+def test_label_is_fill_to_next_fill_return_carrying_a_delisted_name():
+    cal = pd.bdate_range("2020-01-01", "2020-04-30")
+    c = pd.DataFrame({"A": np.arange(len(cal), dtype=float) + 10, "B": np.arange(len(cal), dtype=float) + 50,
+                      "C": np.arange(len(cal), dtype=float) + 30}, index=cal)
+    sigs = lab_books.month_end_signal_days(cal)
+    fills = lab_books.fill_days(cal, sigs)
+    f0, f1 = fills[sigs[0]], fills[sigs[1]]
+    c.loc[c.index > f0 + pd.Timedelta(days=5), "B"] = np.nan   # delisted after the fill
+    c.loc[f0, "C"] = np.nan                                    # cannot be bought on the fill day
+    labels, ends = m.label_returns(c, sigs, fills)
+    lab = labels[sigs[0]]
+    assert ends[sigs[0]] == f1
+    assert lab["A"] == pytest.approx(c.loc[f1, "A"] / c.loc[f0, "A"] - 1, rel=1e-12)
+    last_b = c["B"].loc[:f1].dropna().iloc[-1]
+    assert lab["B"] == pytest.approx(last_b / c.loc[f0, "B"] - 1, rel=1e-12)
+    assert math.isnan(lab["C"])
+    assert sigs[-1] not in labels  # no later fill: no label
+
+
+def test_book_to_market_is_point_in_time_and_missing_when_stale_or_not_positive():
+    rows = pd.DataFrame({"report_date": pd.to_datetime(["2020-03-31", "2020-06-30", "2020-06-30"]),
+                         "as_of_day": pd.to_datetime(["2020-04-30", "2020-07-30", "2020-08-15"]),
+                         "pb_ratio": [2.0, 4.0, 5.0], "eps": 1.0, "debt_to_equity": 1.0, "market_cap": 1.0})
+    assert math.isnan(m.book_to_market_asof(rows, pd.Timestamp("2020-04-29")))   # not written yet
+    assert m.book_to_market_asof(rows, pd.Timestamp("2020-07-29")) == pytest.approx(0.5)
+    assert m.book_to_market_asof(rows, pd.Timestamp("2020-08-01")) == pytest.approx(0.25)
+    assert m.book_to_market_asof(rows, pd.Timestamp("2020-08-20")) == pytest.approx(0.2)  # latest write
+    assert math.isnan(m.book_to_market_asof(rows, pd.Timestamp("2021-08-20")))   # > 400 days old
+    neg = rows.assign(pb_ratio=[2.0, -1.0, np.nan])
+    assert math.isnan(m.book_to_market_asof(neg, pd.Timestamp("2020-08-20")))
+
+
+def test_vectorized_book_to_market_equals_the_scalar_rule(data):
+    days = sorted(data["universe"])
+    for k, sym in enumerate(list(data["fund"])[:6]):
+        rows = data["fund"][sym].copy()
+        rows.loc[rows.index[::5], "pb_ratio"] = -1.0
+        if k % 2:  # reports stop in mid-2010, so later days pass the 400-day age limit
+            rows = rows[rows["report_date"] < pd.Timestamp("2010-06-30")]
+        a = m.book_to_market_by_day(rows, days, 400)
+        b = np.array([m.book_to_market_asof(rows, d, 400) for d in days])
+        assert np.array_equal(np.isnan(a), np.isnan(b))
+        assert np.array_equal(a[~np.isnan(a)], b[~np.isnan(b)])
+        if k % 2:
+            assert np.isnan(a[-1]) and not np.isnan(a).all()
+
+
+def test_quality_feature_is_l3s_composite_ranked_within_the_month(data):
+    rows = m.build_panel(data["closes"], data["raw"], data["universe"], data["fund"], data["edgar"],
+                         data["sectors"], params=P, peer_groups_fn=groups)["rows"]
+    s = sorted(data["universe"])[30]
+    cal = data["closes"].index
+    members = list(data["universe"][s])
+    splits = lab_quality.split_index(data["raw"].reindex(cal), data["closes"], lab_quality.L3Params().split_threshold)
+    traded = {c: data["raw"][c].dropna() for c in data["raw"].columns}
+    q = m._quality_scores(members, s, data["edgar"], data["fund"], traded, splits, data["sectors"], groups)
+    month = rows.xs(s, level=0)
+    expect = m.unit_rank(q.reindex(month.index))
+    assert np.allclose(month["quality"].to_numpy(), expect.to_numpy(), equal_nan=True)
+
+
+def test_eligible_needs_all_five_price_features_and_blend_uses_the_signs():
+    ranks = pd.DataFrame({"mom_12_1": [1.0, 0.0], "mom_6_1": [1.0, 0.0], "rev_1m": [0.0, 1.0],
+                          "vol_6m": [0.0, 1.0], "max_1m": [0.0, 1.0], "book_to_market": [1.0, np.nan],
+                          "quality": [np.nan, 0.0]}, index=["good", "bad"])
+    b = m.blend_scores(ranks)
+    assert b["good"] == pytest.approx(1.0) and b["bad"] == pytest.approx(0.0)
+
+
+def test_panel_rows_are_only_eligible_names(data):
+    c = data["closes"].copy()
+    c.loc[c.index[-200]:, "S005"] = np.nan  # no momentum, volatility or max late on
+    panel = m.build_panel(c, data["raw"], data["universe"], data["fund"], data["edgar"], data["sectors"],
+                          params=P, peer_groups_fn=groups)
+    last = panel["signals"][-1]
+    assert "S005" not in panel["rows"].xs(last, level=0).index
+    assert panel["rows"][list(m.PRICE_FEATURES)].notna().all().all()
+
+
+# ---------------------------------------------------------------------------
+# The walk-forward: retrains, the one-month purge, the books
+# ---------------------------------------------------------------------------
+
+def test_retrain_days_are_quarter_ends_plus_the_first_walk_forward_signal():
+    sigs = [pd.Timestamp(d) for d in ("2016-11-30", "2016-12-30", "2017-01-31", "2017-02-28", "2017-03-31",
+                                      "2017-04-28")]
+    assert m.retrain_days(sigs) == [pd.Timestamp("2016-11-30"), pd.Timestamp("2016-12-30"),
+                                    pd.Timestamp("2017-03-31")]
+
+
+def test_every_fit_uses_only_labels_ended_by_its_retrain_day_the_one_month_purge(data, built):
+    fits = built["fits"]
+    assert fits and all(pd.Timestamp(f["retrain_day"]).month in P.retrain_months for f in fits[1:])
+    sigs = sorted(data["universe"])
+    for f in fits:
+        r = pd.Timestamp(f["retrain_day"])
+        assert pd.Timestamp(f["max_t1"]) <= r
+        # The month before the rebalance has a label ending after it, so it is purged:
+        # the newest training month is two signal days back.
+        k = sigs.index(r)
+        assert pd.Timestamp(f["last_month"]) == sigs[k - 2]
+
+
+def test_a_retrain_day_t1_on_the_cutoff_is_in_and_one_day_later_is_out(data):
+    panel = m.build_panel(data["closes"], data["raw"], data["universe"], data["fund"], data["edgar"],
+                          data["sectors"], params=P, peer_groups_fn=groups)
+    rows = panel["rows"]
+    r = sorted(set(rows.index.get_level_values(0)))[24]
+    seen = {}
+
+    def fake_fit(X, y, params=P):
+        seen.setdefault("months", sorted(set(X.index.get_level_values(0))))
+        raise m.L2FitError("stop")
+
+    t1 = pd.to_datetime(rows["t1"])
+    cut = t1[t1.notna() & (t1 <= r)].max()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(m, "fit_model", fake_fit)
+        with pytest.raises(m.L2FitError):
+            m.walk_forward(rows, [cut], P)
+    used = seen["months"]
+    assert all(pd.Timestamp(rows.xs(u, level=0)["t1"].iloc[0]) <= cut for u in used)
+    later = rows[pd.to_datetime(rows["t1"]) > cut].index.get_level_values(0)
+    assert not set(used) & set(later)
+
+
+def test_the_arms_hold_the_top_fifth_equal_weight_and_differ_only_in_the_combiner(data, built):
+    sched = built["schedules"]
+    assert set(sched) == {"gbm", "blend", "control"}
+    assert list(sched["gbm"]) == list(sched["blend"])
+    for f, w in sched["gbm"].items():
+        n_el = next(h["eligible"] for h in built["held_log"] if h["fill_day"] == f.strftime("%Y-%m-%d"))
+        assert len(w) == max(1, int(math.floor(0.2 * n_el + 1e-9)))
+        assert all(v == pytest.approx(1.0 / len(w)) for v in w.values())
+        assert len(sched["blend"][f]) == len(w)
+    s0 = pd.Timestamp(built["walk_forward"]["first_signal"])
+    preds = built["predictions"][s0]
+    top = lab_books.top_selection(lab_books.rank_members(preds, preds.index), 0.2)
+    first_fill = min(sched["gbm"])
+    assert sorted(sched["gbm"][first_fill]) == sorted(top)
+    assert min(sched["gbm"]) >= pd.Timestamp(P.walk_forward_start)
+    # The random control is the shared monthly draw (lab/control/random's seed).
+    s = pd.Timestamp(built["walk_forward"]["first_signal"])
+    assert sorted(sched["control"][first_fill]) == lab_books.random_selection(data["universe"][s], s)
+
+
+def test_comparison_starts_the_session_after_both_arms_first_fill(built):
+    first = min(built["schedules"]["gbm"])
+    cal = built["books"]["gbm"].returns.index
+    assert built["comparison_start"] == cal[cal > first][0]
+
+
+def test_two_builds_are_bit_identical(data, built):
+    again = build(data, diagnostics=False)
+    for arm in ("gbm", "blend"):
+        assert again["schedules"][arm] == built["schedules"][arm]
+    for s, v in built["predictions"].items():
+        assert np.array_equal(v.to_numpy(), again["predictions"][s].to_numpy())
+
+
+# ---------------------------------------------------------------------------
+# Lookahead: mutate the future, the past is bit-identical
+# ---------------------------------------------------------------------------
+
+def _perturb_after(d, day, seed=11):
+    rng = np.random.default_rng(seed)
+    out = dict(d)
+    for k in ("closes", "raw"):
+        f = d[k].copy()
+        later = f.index > day
+        f.loc[later] = f.loc[later] * rng.uniform(0.3, 3.0, size=f.loc[later].shape)
+        out[k] = f
+    out["fund"] = {s: r.assign(pb_ratio=np.where(r["as_of_day"] > day, r["pb_ratio"] * 7.0, r["pb_ratio"]),
+                               eps=np.where(r["as_of_day"] > day, -r["eps"], r["eps"]))
+                   for s, r in d["fund"].items()}
+    out["edgar"] = {s: r.assign(gross_profitability=np.where(r.index > day, 9.0, r["gross_profitability"]))
+                    for s, r in d["edgar"].items()}
+    return out
+
+
+def test_lookahead_perturbation_past_rankings_predictions_and_weights_are_bit_identical(data, built):
+    sigs = sorted(pd.Timestamp(s) for s in built["predictions"])
+    cut = sigs[len(sigs) // 2]
+    mutated = build(_perturb_after(data, cut), schedules_only=True)
+    changed = False
+    for s in sigs:
+        a, b = built["predictions"][s], mutated["predictions"][s]
+        if s <= cut:
+            assert a.index.equals(b.index)
+            assert np.array_equal(a.to_numpy(), b.to_numpy()), s       # bit-identical, not approx
+            assert np.array_equal(built["blend_scores"][s].to_numpy(), mutated["blend_scores"][s].to_numpy())
+        elif not (a.index.equals(b.index) and np.array_equal(a.to_numpy(), b.to_numpy())):
+            changed = True
+    assert changed, "the perturbation must change something after the cut, or the test proves nothing"
+    fills = {pd.Timestamp(h["signal_day"]): pd.Timestamp(h["fill_day"]) for h in built["held_log"]}
+    for s in sigs:
+        if s <= cut:
+            for arm in ("gbm", "blend"):
+                assert built["schedules"][arm][fills[s]] == mutated["schedules"][arm][fills[s]]
+    for a, b in zip(built["fits"], mutated["fits"]):
+        if pd.Timestamp(a["retrain_day"]) <= cut:
+            assert a == b
+
+
+# ---------------------------------------------------------------------------
+# The IC gate
+# ---------------------------------------------------------------------------
+
+def test_newey_west_t_matches_the_bartlett_formula_and_statsmodels():
+    x = np.random.default_rng(1).normal(0.02, 0.1, 120)
+    out = m.newey_west_t(x)
+    assert out["lags"] == 4 == m.newey_west_lags(120)
+    e = x - x.mean()
+    var = e @ e / 120 + sum(2 * (1 - k / 5) * (e[k:] @ e[:-k]) / 120 for k in range(1, 5))
+    assert out["t"] == pytest.approx(x.mean() / math.sqrt(var / 120), rel=1e-12)
+    sm = pytest.importorskip("statsmodels.api")
+    r = sm.OLS(x, np.ones_like(x)).fit(cov_type="HAC", cov_kwds={"maxlags": 4, "use_correction": False})
+    assert out["t"] == pytest.approx(float(r.tvalues[0]), rel=1e-10)
+    assert m.newey_west_t([0.1, 0.1, 0.1])["t"] is None    # degenerate: never a t
+    assert m.newey_west_t([0.1, 0.2])["t"] is None
+
+
+PIC = m.L2Params(ic_min_names=10, ic_gate_end="2030-12-31")
+
+
+def _ic_rows(n_months=40, n_names=40, seed=3, strength=1.0, blend_strength=0.0):
+    rng = np.random.default_rng(seed)
+    cal = pd.bdate_range("2015-01-01", periods=n_months * 22 + 5)
+    sigs = lab_books.month_end_signal_days(cal)[:n_months]
+    fills = lab_books.fill_days(cal, sigs)
+    frames, g, b = [], {}, {}
+    for s in sigs:
+        lab = pd.Series(rng.normal(0, 0.05, n_names), index=[f"N{i}" for i in range(n_names)])
+        g[s] = strength * lab + rng.normal(0, 0.05, n_names)
+        b[s] = blend_strength * lab + rng.normal(0, 0.05, n_names)
+        fr = pd.DataFrame({"label_return": lab, "fill_day": fills[s]})
+        fr.index = pd.MultiIndex.from_arrays([[s] * n_names, lab.index], names=["signal_day", "symbol"])
+        frames.append(fr)
+    return pd.concat(frames), g, b, sigs
+
+
+def test_ic_gate_passes_only_when_t_is_above_3_and_gbm_beats_blend():
+    rows, g, b, sigs = _ic_rows()
+    out = m.ic_gate(rows, g, b, sigs, PIC)
+    assert out["passes"] is True and out["gbm"]["t"] > 3 and out["months"] == len(sigs)
+    assert out["gbm"]["mean"] > out["blend"]["mean"]
+    # gbm's t above 3 but blend's mean IC higher: fails.
+    rows2, g2, b2, _ = _ic_rows(blend_strength=3.0)
+    fail = m.ic_gate(rows2, g2, b2, sigs, PIC)
+    assert fail["passes"] is False and "not above blend's" in fail["reason"]
+    # No signal: t below 3, fails.
+    rows3, g3, b3, _ = _ic_rows(strength=0.0)
+    assert m.ic_gate(rows3, g3, b3, sigs, PIC)["passes"] is False
+
+
+def test_ic_gate_bar_is_strict_and_unmeasurable_fails_closed():
+    rows, g, b, sigs = _ic_rows()
+    t = m.ic_gate(rows, g, b, sigs, PIC)["gbm"]["t"]
+    from dataclasses import replace
+
+    assert m.ic_gate(rows, g, b, sigs, replace(PIC, ic_t_bar=t))["passes"] is False   # t equal to the bar
+    assert m.ic_gate(rows, g, b, sigs, replace(PIC, ic_t_bar=t - 1e-9))["passes"] is True
+    few = m.ic_gate(rows, g, b, sigs, replace(PIC, ic_min_names=41))                # every month too thin
+    assert few["passes"] is False and few["months"] == 0 and few["unmeasured_months"] == len(sigs)
+    assert m.ic_gate(rows, g, b, [], PIC)["passes"] is False
+
+
+def test_ic_gate_reads_only_months_filled_by_the_registered_end_with_a_label():
+    rows, g, b, sigs = _ic_rows()
+    from dataclasses import replace
+
+    end = rows["fill_day"].iloc[0] + pd.Timedelta(days=200)
+    out = m.ic_gate(rows, g, b, sigs, replace(PIC, ic_gate_end=str(end.date())))
+    assert 0 < out["months"] < len(sigs)
+    assert all(pd.Timestamp(r["fill_day"]) <= end for r in out["monthly"])
+    rows.loc[rows.index.get_level_values(0) == sigs[-1], "label_return"] = np.nan
+    assert m.ic_gate(rows, g, b, sigs, PIC)["months"] == len(sigs) - 1
+
+
+def test_the_read_carries_the_ic_gate_over_the_walk_forward_months(built):
+    ic = built["ic_gate"]
+    assert isinstance(ic["passes"], bool) and ic["t_bar"] == 3.0
+    assert ic["months"] + ic["unmeasured_months"] == len(ic["monthly"])
+    assert ic["first_month"] >= P.walk_forward_start
+
+
+# ---------------------------------------------------------------------------
+# Fit diagnostics: the model's own CPCV
+# ---------------------------------------------------------------------------
+
+def test_cv_diagnostics_report_n_trials_one_and_no_pbo(built):
+    cv = built["cv"]
+    assert cv["n_trials"] == 1 and cv["pbo"] is None and "not measurable" in cv["pbo_note"]
+    assert cv["n_splits"] == math.comb(P.cv_splits, P.cv_test_splits)
+    assert cv["train_rows_overlapping_test"] == 0
+    assert cv["dsr"] is None or 0.0 <= cv["dsr"] <= 1.0
+
+
+def test_cpcv_purging_zero_train_rows_whose_label_overlaps_a_test_block(data):
+    panel = m.build_panel(data["closes"], data["raw"], data["universe"], data["fund"], data["edgar"],
+                          data["sectors"], params=P, peer_groups_fn=groups)
+    d = panel["rows"][panel["rows"]["label_rank"].notna()].sort_index(level=[0, 1])
+    starts = d.index.get_level_values(0).to_numpy()
+    t1 = pd.to_datetime(d["t1"]).to_numpy()
+    cv = CombinatorialPurgedCV(n_splits=P.cv_splits, n_test_splits=P.cv_test_splits, embargo_pct=P.cv_embargo_pct)
+    n = 0
+    for tr, te, _ in cv.split(d[list(m.FEATURES)], d["label_rank"], pd.Series(t1, index=d.index)):
+        for blk in m._blocks(np.asarray(te)):
+            lo, hi = starts[blk].min(), t1[blk].max()
+            assert int(((starts[tr] <= hi) & (t1[tr] >= lo)).sum()) == 0
+            n += 1
+    assert n >= P.cv_splits
+
+
+def test_cv_diagnostics_fail_closed_when_the_splitter_does_not_purge(data, monkeypatch):
+    panel = m.build_panel(data["closes"], data["raw"], data["universe"], data["fund"], data["edgar"],
+                          data["sectors"], params=P, peer_groups_fn=groups)
+
+    def leaky(self, X, y=None, t1=None):
+        n = len(X)
+        idx = np.arange(n)
+        yield idx[: n // 2], idx[n // 2:], (0,)   # no purge at the boundary
+
+    monkeypatch.setattr(CombinatorialPurgedCV, "split", leaky)
+    with pytest.raises(m.L2FitError, match="overlap a test block"):
+        m.cv_diagnostics(panel["rows"], P)
+
+
+def test_probabilistic_sharpe_is_the_dsr_with_one_trial(monkeypatch):
+    from scipy.stats import kurtosis, skew
+
+    from settings import settings
+    from validation.metrics import deflated_sharpe_ratio
+
+    x = np.random.default_rng(5).normal(0.01, 0.04, 90)
+    monkeypatch.setattr(settings, "VALIDATION_DSR_SINGLE_TRIAL_CORRECTION_ENABLED", True)
+    sr = x.mean() / x.std(ddof=1)
+    ref = deflated_sharpe_ratio(sr * math.sqrt(12), 1, 0.0, float(skew(x)), float(kurtosis(x, fisher=False)),
+                                len(x), freq=12)
+    assert m.probabilistic_sharpe(x) == pytest.approx(ref, rel=1e-12)
+    assert m.probabilistic_sharpe([0.1, 0.1, 0.1]) is None
+
+
+# ---------------------------------------------------------------------------
+# Fail closed
+# ---------------------------------------------------------------------------
+
+def test_too_little_training_data_is_a_failed_fit(data):
+    from dataclasses import replace
+
+    with pytest.raises(m.L2FitError, match="too little training data"):
+        build(data, params=replace(P, min_train_rows=10**6), schedules_only=True)
+    with pytest.raises(m.L2FitError, match="too little training data"):
+        build(data, params=replace(P, min_train_months=10**3), schedules_only=True)
+
+
+def test_a_fit_that_raises_or_predicts_no_spread_fails_closed(data, monkeypatch):
+    import lightgbm
+
+    rows = m.build_panel(data["closes"], data["raw"], data["universe"], data["fund"], data["edgar"],
+                         data["sectors"], params=P, peer_groups_fn=groups)["rows"]
+    rows = rows[rows["label_rank"].notna()]
+    X, y = rows[list(m.FEATURES)], rows["label_rank"]
+    with pytest.raises(m.L2FitError, match="no spread"):
+        m.fit_model(X, y * 0 + 0.5, P)           # constant labels: no split, no spread
+    with pytest.raises(m.L2FitError, match="missing"):
+        m.fit_model(X, y.where(y.index != y.index[0]), P)
+
+    def boom(self, *a, **k):
+        raise RuntimeError("lightgbm exploded")
+
+    monkeypatch.setattr(lightgbm.LGBMRegressor, "fit", boom)
+    with pytest.raises(m.L2FitError, match="exploded"):
+        m.fit_model(X, y, P)
+
+
+def test_a_universe_member_with_no_adjusted_bars_is_a_partial_fetch(data):
+    d = dict(data)
+    d["closes"] = data["closes"].drop(columns=["S007"])
+    with pytest.raises(m.L2DataError, match="S007"):
+        build(d, schedules_only=True)
+
+
+def test_coverage_only_computes_no_label_return_or_fit(data, monkeypatch):
+    def forbidden(*a, **k):
+        raise AssertionError("the coverage pass must not compute this")
+
+    monkeypatch.setattr(m, "label_returns", forbidden)
+    monkeypatch.setattr(m, "fit_model", forbidden)
+    monkeypatch.setattr(m, "simulate_book", forbidden)
+    out = build(data, coverage_only=True)
+    assert out["books"] == {} and out["coverage"]
+    table = m.coverage_by_year(out["coverage"])
+    assert table and all(0.0 <= r["quality"] <= 1.0 for r in table)
+    assert sum(r["panel_rows"] for r in table) == out["panel_rows"]
+
+
+def test_the_random_control_is_drawn_with_the_signal_day_seed(data, monkeypatch):
+    """lab/control/random's rule: seeded by the sleeve id and the rebalance (signal) date only."""
+    seen = []
+
+    def spy(members, day, *a, **k):
+        seen.append(pd.Timestamp(day))
+        return lab_books.random_selection(members, day, *a, **k)
+
+    monkeypatch.setattr(m, "random_selection", spy)
+    out = build(data, schedules_only=True)
+    signals = [pd.Timestamp(h["signal_day"]) for h in out["held_log"]]
+    assert seen == signals

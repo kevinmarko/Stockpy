@@ -40,6 +40,7 @@ ARMS = {
     "l7_earnings_drift": ("all_reporters", "top_surprise"),
     "l8_value": ("cheap",),
     "l4_etf_trend": ("sixty_forty", "trend"),
+    "l2_ml_ranker": ("blend", "gbm"),
 }
 
 

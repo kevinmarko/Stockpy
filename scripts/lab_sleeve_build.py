@@ -196,6 +196,14 @@ ARMS["lab/l4_etf_trend/sixty_forty"] = ArmSpec("l4", "sixty_forty", "monthly")
 ARMS["lab/l4_etf_trend/trend"] = ArmSpec("l4", "trend", "monthly")
 # --- end L4
 
+# --- L2 (ML ranker; operator OK 2026-11-30), appended so the entries above stay
+# untouched. Its family refits the walk-forward models from the from2009 bars
+# (validation/lab_ml_ranker.py), the same function the read runs.
+FAMILIES["l2"] = ("l2", "from2009")
+ARMS["lab/l2_ml_ranker/blend"] = ArmSpec("l2", "blend", "monthly")
+ARMS["lab/l2_ml_ranker/gbm"] = ArmSpec("l2", "gbm", "monthly")
+# --- end L2
+
 Schedule = Dict[pd.Timestamp, Dict[str, float]]
 
 
@@ -219,7 +227,8 @@ L8Loader = Callable[[Sequence[str]], Tuple[Dict[str, Any], Dict[str, Any], Dict[
 def family_schedules(family: str, data: Dict[str, Any], exclusions: Iterable[str], exclusions_sha: Optional[str],
                      cost_model: Any, *, extra_sessions: Sequence[Any] = (), vix: Optional[pd.Series] = None,
                      l3_loader: Optional[L3Loader] = None, l7_loader: Optional[L7Loader] = None,
-                     l8_loader: Optional[L8Loader] = None) -> Dict[str, Any]:
+                     l8_loader: Optional[L8Loader] = None, l2_loader: Optional[L3Loader] = None,
+                     l2_params: Any = None) -> Dict[str, Any]:
     """One family's schedules (fill day -> target weights), its calendar, its
     universe and each signal day's ``UniverseResult``, built by the same
     functions ``scripts/lab_backtest.py`` uses for the frozen reads."""
@@ -294,6 +303,25 @@ def family_schedules(family: str, data: Dict[str, Any], exclusions: Iterable[str
         schedules = {"trend": sch["trend"], "sixty_forty": sch["sixty_forty"]}
         u = {"universe": {}, "diagnostics": []}
         extras["rebalance_log"] = sch["log"]
+    elif family == "l2":
+        from validation import lab_ml_ranker
+
+        if l2_loader is None:
+            raise ValueError("the l2 family needs its EDGAR ratio frames, fundamentals and sectors (l2_loader)")
+        u = bt.l2_universe(data, exclusions, exclusions_sha, extra_sessions=extra_sessions, results_out=results)
+        cal = u["calendar"]
+        frames, fundamentals, sector_of = l2_loader(u["members"])
+        # Fail closed (l2_ml_ranker.md item 12): a partial fetch or a failed fit
+        # raises, so no target is built from it; the pass retries.
+        problems = bt.l2_input_problems(u, data, frames, fundamentals, sector_of)
+        if problems:
+            raise lab_ml_ranker.L2DataError("; ".join(problems))
+        built = lab_ml_ranker.build_l2_books(
+            data["adj_close"].reindex(cal), data["raw_close"].reindex(cal), u["universe"], fundamentals,
+            {k: v for k, v in frames.items() if v is not None}, sector_of, cost_model,
+            sleeve_cash=bt.SLEEVE_CASH, params=l2_params or lab_ml_ranker.L2Params(), schedules_only=True)
+        schedules = {"blend": built["schedules"]["blend"], "gbm": built["schedules"]["gbm"]}
+        extras["l2_fits"] = built["fits"]
     else:
         raise ValueError(f"unknown family {family!r}")
     return {"family": family, "calendar": cal, "universe": u["universe"], "diagnostics": u["diagnostics"],
@@ -773,6 +801,10 @@ class SleeveBuilder:
     #: rehearsal gives its own, so it never writes into the nightly scheduler's
     #: cache (review lr010, for the L7/L8 code paths).
     symbol_cache_dir: Optional[Path] = None
+    #: L2's strict EDGAR fetcher (a failure raises; scripts/lab_backtest.py::edgar_fetch_l2_facts).
+    l2_facts_fetch: Callable[[str], pd.DataFrame] = bt.edgar_fetch_l2_facts
+    #: L2's constants (None = the registered ``L2Params()``; tests pass smaller ones).
+    l2_params: Any = None
     events: List[le.Event] = field(default_factory=list)
 
     # -- plumbing --------------------------------------------------------
@@ -872,6 +904,25 @@ class SleeveBuilder:
                                                 for k, v in bad.items() if v["failed"]))
             sector_of = self.sector_of if self.sector_of is not None else bt.default_sector_map()
             return facts, mcaps, sector_of
+
+    def _l2_loader(self, end: str) -> L3Loader:
+        """L2's inputs for the names ever in its universe: strict EDGAR ratio
+        frames (a failed fetch is None, never cached), the fundamentals rows with
+        ``pb_ratio`` (read-only) and the sector map."""
+        def load(members: Sequence[str]):
+            frames = bt.load_symbol_cache(list(members), self.l2_facts_fetch,
+                                          self.symbol_cache_dir / f"l2_facts_{end}.pkl", kind=bt.L2_FACTS_KIND,
+                                          as_of=end, keep=lambda v: v is not None)
+            if self.fundamentals_reader is not None:
+                fundamentals = self.fundamentals_reader(members)
+            else:
+                conn = bt.connect_readonly(self.db or bt.default_db_path())
+                try:
+                    fundamentals = bt.read_l2_fundamentals(conn, members)
+                finally:
+                    conn.close()
+            sector_of = self.sector_of if self.sector_of is not None else bt.default_sector_map()
+            return frames, fundamentals, sector_of
         return load
 
     def load_family(self, family: str, end: date, nxt: date, *, symbols: List[str], exclusions: set,
@@ -924,7 +975,9 @@ class SleeveBuilder:
             fam = family_schedules(family, data, exclusions, ex_sha, self.cost_model, extra_sessions=[nxt], vix=vix,
                                    l3_loader=self._l3_loader(e, symbols) if family == "l3" else None,
                                    l7_loader=self._l7_loader(e) if family == "l7" else None,
-                                   l8_loader=self._l8_loader(e) if family == "l8" else None)
+                                   l8_loader=self._l8_loader(e) if family == "l8" else None,
+                                   l2_loader=self._l2_loader(e) if family == "l2" else None,
+                                   l2_params=self.l2_params)
         except FetchIncomplete as exc:
             self.emit("error", family, f"fetch incomplete: {exc}; no targets built (a failed fetch is never "
                                        "read as no events or no market value); retried next pass")
@@ -1578,7 +1631,8 @@ def rehearse(signal_day: date, out_dir: Path, *, output_dir: Path, cache_dir: Pa
              sector_of: Optional[Dict[str, str]] = None, force: bool = False, with_l7_l8: bool = False,
              events_fetch: Optional[Callable[[str], Any]] = None,
              value_facts_fetch: Optional[Callable[[str], Any]] = None,
-             mcap_fetch: Optional[Callable[[str, str, str], Any]] = None) -> Dict[str, Any]:
+             mcap_fetch: Optional[Callable[[str, str, str], Any]] = None,
+             l2_facts_fetch: Optional[Callable[[str], pd.DataFrame]] = None, l2_params: Any = None) -> Dict[str, Any]:
     """Every C1 arm's target for ``signal_day`` (its bars end that day), into
     ``out_dir``; eligibility is ignored. Refuses an ``out_dir`` inside
     ``OUTPUT_DIR/lab_sleeves``, the scheduler's bars cache as ``cache_dir``
@@ -1605,7 +1659,8 @@ def rehearse(signal_day: date, out_dir: Path, *, output_dir: Path, cache_dir: Pa
                       candidates_file=lambda: candidates, exclusions_file=lambda: exclusions, db=db,
                       fetch=fetch, cost_model=cost_model, is_trading_day=is_trading_day, vix_reader=vix_reader,
                       facts_fetch=facts_fetch, fundamentals_reader=fundamentals_reader, sector_of=sector_of,
-                      force=force, symbol_cache_dir=out_dir / "cache")
+                      force=force, symbol_cache_dir=out_dir / "cache",
+                      l2_facts_fetch=l2_facts_fetch or bt.edgar_fetch_l2_facts, l2_params=l2_params)
     for name, fn in (("events_fetch", events_fetch), ("value_facts_fetch", value_facts_fetch),
                      ("mcap_fetch", mcap_fetch)):
         if fn is not None:
@@ -1621,6 +1676,8 @@ def rehearse(signal_day: date, out_dir: Path, *, output_dir: Path, cache_dir: Pa
     families.append("l4")  # L4: its own ten ETFs
     if with_l7_l8:
         families += ["l7", "l8"]
+    if not skip_l3:
+        families.append("l2")  # L2 (operator OK 2026-11-30); like L3 it fetches EDGAR facts
     for family in families:
         try:
             fam = b.load_family(family, signal_day, nxt, symbols=symbols, exclusions=excl, ex_sha=ex_sha)
@@ -1717,7 +1774,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="--run / --rehearse: run the bar store's job outside bulk hours (20:00-04:00 ET on "
                         "weekdays); logged by the usage ledger")
     p.add_argument("--out", type=Path, default=None, help="--rehearse: the scratch folder")
-    p.add_argument("--skip-l3", action="store_true", help="--rehearse: leave out L3 (EDGAR fetches)")
+    p.add_argument("--skip-l3", action="store_true", help="--rehearse: leave out L3 and L2 (EDGAR fetches)")
     p.add_argument("--with-l7-l8", action="store_true",
                    help="--rehearse: add L7 and L8 (FMP /earnings, EDGAR facts, FMP market values)")
     p.add_argument("--output-dir", type=Path, default=None)
