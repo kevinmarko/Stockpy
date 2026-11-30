@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api/client";
 import { useApi } from "../hooks/useApi";
 import { theme, alpha } from "../theme";
@@ -27,6 +27,9 @@ import {
   Sliders,
 } from "lucide-react";
 
+/** Max parallel GET /retrospective/trade/{id} requests. */
+const RETRO_FETCH_CONCURRENCY = 4;
+
 export function RetrospectiveJournal() {
   const [tab, setTab] = useState<"journal" | "insights">("journal");
   const [selectedTradeId, setSelectedTradeId] = useState<number | null>(null);
@@ -54,30 +57,56 @@ export function RetrospectiveJournal() {
   const [retroMap, setRetroMap] = useState<Record<number, RetrospectiveTradeRecord>>({});
   const [fetchingRetros, setFetchingRetros] = useState<boolean>(false);
 
-  // When closed trades are loaded, proactively fetch retrospective records for visible trades
+  // Every trade id that has been queued, is in flight, succeeded or failed. An id is
+  // attempted at most once per mount, so a failed id is not refetched each time the
+  // trade list changes. At most RETRO_FETCH_CONCURRENCY requests run at once.
+  const attemptedRetroIds = useRef<Set<number>>(new Set());
+  const retroQueue = useRef<number[]>([]);
+  const retroActive = useRef(0);
+  const retroAlive = useRef(true);
+  useEffect(() => {
+    retroAlive.current = true;
+    return () => {
+      retroAlive.current = false;
+    };
+  }, []);
+
+  const pumpRetroQueue = useCallback(() => {
+    while (retroActive.current < RETRO_FETCH_CONCURRENCY && retroQueue.current.length > 0) {
+      const id = retroQueue.current.shift() as number;
+      retroActive.current += 1;
+      api
+        .getRetrospectiveTrade(id)
+        .then((rec) => {
+          if (retroAlive.current) setRetroMap((prev) => ({ ...prev, [id]: rec }));
+        })
+        .catch(() => {
+          // Left as "unknown" provenance; stays in attemptedRetroIds so it is not retried.
+        })
+        .finally(() => {
+          retroActive.current -= 1;
+          if (retroQueue.current.length === 0 && retroActive.current === 0) {
+            if (retroAlive.current) setFetchingRetros(false);
+          } else {
+            pumpRetroQueue();
+          }
+        });
+    }
+  }, []);
+
+  // When closed trades are loaded, fetch retrospective records for the visible trades
   useEffect(() => {
     if (!closedTrades.data || closedTrades.data.length === 0) return;
-    const tradesToFetch = closedTrades.data.slice(0, 50).filter((t) => !retroMap[t.trade_id]);
-    if (tradesToFetch.length === 0) return;
-
+    const fresh = closedTrades.data
+      .slice(0, 50)
+      .map((t) => t.trade_id)
+      .filter((id) => !attemptedRetroIds.current.has(id));
+    if (fresh.length === 0) return;
+    for (const id of fresh) attemptedRetroIds.current.add(id);
+    retroQueue.current.push(...fresh);
     setFetchingRetros(true);
-    Promise.allSettled(
-      tradesToFetch.map((t) =>
-        api.getRetrospectiveTrade(t.trade_id).then((rec) => ({ id: t.trade_id, rec }))
-      )
-    ).then((results) => {
-      setRetroMap((prev) => {
-        const next = { ...prev };
-        for (const res of results) {
-          if (res.status === "fulfilled") {
-            next[res.value.id] = res.value.rec;
-          }
-        }
-        return next;
-      });
-      setFetchingRetros(false);
-    });
-  }, [closedTrades.data]);
+    pumpRetroQueue();
+  }, [closedTrades.data, pumpRetroQueue]);
 
   // Unique strategies for filter dropdown
   const strategyOptions = useMemo(() => {

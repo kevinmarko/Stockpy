@@ -6,7 +6,6 @@ import { ThemeToggle } from "./ThemeToggle";
 import { api } from "../api/client";
 import { useApi } from "../hooks/useApi";
 import { useMutation } from "../hooks/useMutation";
-import { usePoll } from "../hooks/usePoll";
 import { useAutoPoll } from "../hooks/useAutoPoll";
 import { useAutoRefresh } from "./AutoRefreshContext";
 import { computeMarketSession } from "../marketSession";
@@ -16,7 +15,6 @@ import { Chip } from "./ui";
 import { timeAgo } from "../format";
 import type { ObservabilitySummary } from "../api/types";
 
-const AUTOMATION_POLL_MS = 30_000;
 // Regime is a slow-moving macro read (recomputed once per pipeline cycle,
 // not per request) sourced from the heavier observability summary -- polled
 // far less often than the kill-switch/heartbeat status so this always-on bar
@@ -35,13 +33,9 @@ export function TopStatusBar() {
   const { safetyTelemetryEnabled, autoRefreshIntervalMs } = useAutoRefresh();
 
   const { data: automationData, reload: reloadAutomation, error: automationError, mode } = useExecutionMode();
-  // Kill-switch/heartbeat telemetry -- deliberately outside the
-  // market-session/visibility/category auto-refresh gates (a plain usePoll,
-  // not useAutoPoll). A stale kill-switch reading is a safety issue, not a
-  // battery optimization, so it gets its own independent toggle
-  // (safetyTelemetryEnabled) rather than folding under the data auto-refresh
-  // master switch.
-  usePoll(reloadAutomation, AUTOMATION_POLL_MS, safetyTelemetryEnabled);
+  // The kill-switch/heartbeat poll (gated on safetyTelemetryEnabled, outside the
+  // market-session/visibility/category auto-refresh gates) now lives in
+  // ExecutionModeProvider, so every screen gets it, not only ones with this bar.
 
   const regime = useApi<ObservabilitySummary>(() => api.getObservabilitySummary("1M", 30), []);
   // Heavy composite read -- the Math.max is a FLOOR, not an override: this

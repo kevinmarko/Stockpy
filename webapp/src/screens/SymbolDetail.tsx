@@ -274,7 +274,10 @@ export function SymbolDetail() {
 
   const back = () => (window.history.length > 1 ? nav(-1) : nav("/"));
 
-  if (loading) {
+  // Skeleton only while there is nothing to show: a background poll reload sets
+  // loading=true too, and unmounting the page on each poll would drop on-demand
+  // results held by child cards.
+  if (loading && !data) {
     return (
       <div className="screen">
         <BackButton onClick={back} />
@@ -282,7 +285,7 @@ export function SymbolDetail() {
       </div>
     );
   }
-  if (error || !data) {
+  if (!data) {
     return (
       <div className="screen">
         <BackButton onClick={back} />
