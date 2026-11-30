@@ -262,7 +262,7 @@ verdict (`validation/harness.py`'s gate still applies).
     all its trips: every module and the control together, M1's sample included. They are not per
     module and not module against control. This was disclosed in review and accepted; it stays
     unblinded.
-- 2026-11-30: **PROPOSED, needs operator sign-off before merge: the sleeves' selection now covers the
+- 2026-11-30: **Amendment, operator-approved 2026-11-30 (option "amend M1, deploy now"): the sleeves' selection now covers the
   binary / few-valued stock pickers** (branch `module-sleeve-coverage`,
   `.claude/module_sleeve_coverage_walkthrough.md`). No M1 outcome was read to write this note (the
   diagnosis used only the latest day's score distribution per module, which is an input, and the
