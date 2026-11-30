@@ -7,7 +7,7 @@
 - [x] f0180 Robinhood advice text
 - [x] f0560 GARCH convergence flag
 - [x] f0812 PSI collapsed buckets
-- [x] f0458 negative debt/equity (L3 note appended)
+- [ ] f0458 negative debt/equity — HELD OUT (2026-11-30): L3 starts paper trading 2026-12-01 as registered; goes into an L3 amendment with a re-run backtest
 - [x] f0080 evaluate_portfolio per-row try
 - [x] f0170 dual momentum cumprod
 - [x] f0189 simulation cash share

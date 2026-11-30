@@ -11,7 +11,7 @@ file table. Points worth reading:
   `PBO = 0.000` single-specification convention; making that NaN would flip every
   currently-deployable single-trial strategy at the next `refresh_validations`. It is an
   operator policy decision, not changed here, and recorded in the fix log.
-- **f0458.** Can change the L3 quality book (names with negative debt/equity lose the
+- **f0458 (held out of this PR, 2026-11-30: L3 starts as registered on 2026-12-01; the fix needs an L3 amendment and a re-run backtest).** Can change the L3 quality book (names with negative debt/equity lose the
   leverage advantage). Dated note appended to `docs/experiments/l3_quality.md`.
 - **f0180.** Advisory text only; `Action Signal`, `Advice`, `Kelly Target`, ranges unchanged.
 - **f0323 / f0209 / f0210** change paper signal behaviour; the lookahead perturbation tests
