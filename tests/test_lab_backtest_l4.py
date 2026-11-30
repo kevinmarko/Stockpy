@@ -87,11 +87,26 @@ def test_read_gate_and_guard_input(env, capsys):  # noqa: F811
         assert str(h.run_args["X"].index[0].date()) >= rep["comparison_start"]
     assert set(rep["arms"]) == {"trend", "sixty_forty"}
     assert rep["arms"]["trend"]["max_drawdown"] is not None
-    # Guard B's input: e_t against the stock universe's equal-weight book, on L9's window.
+    # The equal-weight e_t is still carried, for L9's benchmark window only.
     gi = rep["guard_inputs"]["e_t_vs_equal_weight"]
     assert gi["control_sleeve_id"] == "lab/control/equal_weight"
     assert gi["window_start"] == max(rep["comparison_start"], "2015-03-02") and gi["d_t"]["n"] > 0
-    assert lab_guards.group_e_t(rep)[0] == pytest.approx(gi["d_t"]["mean_annualized"])
+    # Guard B for L4 (decision 1, second 2026-11-30 note): 20 random in/out rules
+    # against the same risk-matched control as d_t, L9's bar.
+    rr = rep["guard_inputs"]["random_etf_rules"]
+    assert rr["n_rules"] == 20 and len(rr["rules_e_t_mean_annualized"]) == 20 and len(rr["seeds"]) == 20
+    assert rr["e_t_mean_annualized"] == pytest.approx(d["mean_annualized"])
+    assert rr["window_start"] == rep["comparison_start"]
+    gb = rep["guards"]["groups"]["l4_etf_trend"]["lottery"]
+    assert gb["basis"] == rr["basis"] and gb["e_t_mean_annualized"] == pytest.approx(rr["e_t_mean_annualized"])
+    assert gb["lottery_p90"] == pytest.approx(rr["lottery_p90"]) and gb["passes"] == rr["passes"]
+    # Decision 2: the primary is against the risk-matched control; the unscaled
+    # 60/40 is a disclosed secondary.
+    assert "diluted with BIL" in rep["primary"]
+    sec = rep["secondary_read_raw_sixty_forty"]
+    assert "decides nothing" in sec["note"] and sec["d_t"]["n"] == d["n"]
+    rm = rep["control_risk_match"]
+    assert rm["months"] > 0 and 0 < rm["min_scale"] <= rm["mean_scale"] <= 1.0
     # Guard A sees this read as L4's p.
     assert rep["guards"]["groups"]["l4_etf_trend"]["holm"]["p"] == pytest.approx(d["p_better"])
     ex = rep["exploratory"]
@@ -99,6 +114,7 @@ def test_read_gate_and_guard_input(env, capsys):  # noqa: F811
     assert ex["spy_worst_months"]["k"] >= 1
     assert rep["universe"]["rule"]["size"] == 10 and rep["universe"]["short_rebalances"] == 0
     assert "hindsight" in rep["etf_data"]["survivorship"]
+    assert "does NOT cancel" in rep["etf_data"]["survivorship"]          # lr014
     assert rep["start_signal_day"] < rep["comparison_start"]
 
 
@@ -106,6 +122,8 @@ def test_text_read_names_the_arms(env, capsys):  # noqa: F811
     bt.main(_argv(env, "--no-gate"), fetch=env["fetch"])
     out = capsys.readouterr().out
     assert "Primary d_t (trend - sixty_forty)" in out and "Sharpe sixty_forty" in out
+    assert "Control: 60/40 diluted with BIL" in out and "Secondary (decides nothing)" in out
+    assert "Guard B (20 random in/out rules" in out
 
 
 def test_a_frozen_l4_read_is_decided_by_the_eligibility_step(env, capsys):  # noqa: F811
@@ -168,3 +186,135 @@ def test_etf_and_stock_bars_must_end_on_the_same_day():
         bt.run_l4({"end": "2018-06-30"}, {"end": "2018-06-29", "adj_close": pd.DataFrame(
             {"SPY": [1.0, 1.1]}, index=pd.bdate_range("2018-06-28", periods=2)),
             "raw_close": pd.DataFrame()}, None)
+
+
+# --- lr001 / lr002: signals read adjusted closes, trades are priced as traded --
+
+def _distributing(fetch):
+    """The fake bars, with the ETFs' as-traded closes losing a time-varying
+    distribution (never a constant multiple of the adjusted ones)."""
+    import numpy as np
+
+    def f(tickers, start, end, variant):
+        out = fetch(tickers, start, end, variant)
+        if variant == bt.UNIVERSE_VARIANT and set(tickers) == set(et.L4_ETFS):
+            for t, frame in out.items():
+                n = len(frame)
+                factor = np.exp((0.0002 if t == "BIL" else 0.00005) * (n - 1 - np.arange(n)))
+                frame = frame.copy()
+                for col in ("Open", "High", "Low", "Close"):
+                    frame[col] = frame[col] * factor
+                out[t] = frame
+        return out
+
+    return f
+
+
+def test_the_read_signals_on_adjusted_and_prices_trades_as_traded(env, monkeypatch):  # noqa: F811
+    seen = {}
+    orig_build, orig_load = et.build_l4_books, bt.load_bars
+
+    def spy_build(closes, cost_model, **kw):
+        seen["closes"], seen["trade_prices"] = closes, kw.get("trade_prices")
+        out = orig_build(closes, cost_model, **kw)
+        seen["books"] = out["books"]
+        return out
+
+    def spy_load(symbols, *a, **k):
+        data = orig_load(symbols, *a, **k)
+        if set(symbols) == set(et.L4_ETFS):
+            seen["etf"] = data
+        return data
+
+    monkeypatch.setattr(et, "build_l4_books", spy_build)
+    monkeypatch.setattr(bt, "load_bars", spy_load)
+    bt.main(_argv(env, "--no-gate"), fetch=_distributing(env["fetch"]))
+    etf = seen["etf"]
+    cal = seen["closes"].index
+    adj = etf["adj_close"].reindex(index=cal, columns=list(et.L4_ETFS))
+    raw = etf["raw_close"].reindex(index=cal, columns=list(et.L4_ETFS))
+    assert not adj.equals(raw)                                         # the check is not vacuous
+    assert seen["closes"].equals(adj)                                  # signals and returns: adjusted
+    assert seen["trade_prices"].equals(raw)                            # cost prices: as traded
+    for arm in ("trend", "sixty_forty"):
+        assert seen["books"][arm].cost_price_fallbacks == 0
+
+
+# --- decision 3 (second 2026-11-30 note): L4 starts the session after its freeze --
+
+def test_l4_starts_on_the_session_after_its_read_other_groups_keep_the_dates_move_rule():
+    ps = date(2026, 12, 1)
+    assert le.group_start(date(2026, 12, 2), ps, _weekdays, "l4_etf_trend") == date(2026, 12, 3)
+    assert le.group_start(date(2027, 1, 15), ps, _weekdays, "l4_etf_trend") == date(2027, 1, 18)
+    assert le.group_start(date(2026, 12, 31), ps, _weekdays, "l4_etf_trend") == date(2027, 1, 4)  # 1-1 a holiday
+    assert le.group_start(date(2026, 11, 20), ps, _weekdays, "l4_etf_trend") == ps       # never before the lab
+    assert le.group_start(date(2027, 1, 15), ps, _weekdays, "l4_etf_trend") != \
+        le.group_start(date(2027, 1, 15), ps, _weekdays)
+    assert le.group_start(date(2027, 1, 15), ps, _weekdays, "l1_momentum") == date(2027, 2, 1)   # unchanged
+    assert le.group_start(date(2027, 1, 15), ps, lambda d: None, "l4_etf_trend") is None
+
+
+def test_for_monthly_l4_the_first_fill_is_the_first_month_start_after_the_read():
+    """L4's first fill is the first month's first session after its read date.
+    For a read on a session that is the dates-move rule's start; for a read on a
+    weekend or holiday before a month's first session it is that session, one
+    month earlier than the dates-move rule would give (the case the decision
+    changes)."""
+    ps = date(2026, 12, 1)
+    d = date(2026, 12, 1)
+    earlier = 0
+    while d <= date(2027, 12, 31):
+        start = le.group_start(d, ps, _weekdays, "l4_etf_trend")
+        ff = le.first_fill_on_or_after(start, "monthly", _weekdays)
+        assert ff > d and ff.day <= 4 and le.previous_session(ff, _weekdays).month != ff.month, d
+        old = le.group_start(d, ps, _weekdays)
+        if _weekdays(d):
+            assert ff == old, d
+        elif ff != old:
+            assert (ff.year, ff.month) == (d.year, d.month) and old > ff, d
+            earlier += 1
+        d = d.fromordinal(d.toordinal() + 1)
+    assert earlier >= 1
+
+
+def test_an_l4_record_carries_its_first_fill_and_the_reads_that_follow(env, capsys):  # noqa: F811
+    argv = [a for a in _argv(env, "--freeze") if a not in ("--n-draws", "300")]
+    assert bt.main(argv, fetch=env["fetch"], harness_cls=FakeHarness) == 0
+    with open(env["out"] / "lab_studies" / "lab_guards_log.jsonl", "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"at": "2027-01-15T07:30:00+00:00", "trigger": "l4_etf_trend frozen"}) + "\n")
+    le.decide_all(env["out"], pinned_end=date(2027, 1, 15), now_utc=datetime(2027, 1, 16, 7, 30, tzinfo=timezone.utc),
+                  paper_start=date(2026, 12, 1), is_trading_day=_weekdays)
+    rec = json.loads(le.group_path(env["out"], "l4_etf_trend").read_text())
+    assert rec["start"] == "2027-01-18" and "after the read" in rec["start_rule"]
+    assert rec["first_fill"] == "2027-02-01"
+    assert (rec["fidelity_read"], rec["edge_read"]) == ("2027-04-29", "2028-01-31")   # +28 days
+
+
+def test_a_december_freeze_keeps_the_registered_reads(env, capsys):  # noqa: F811
+    argv = [a for a in _argv(env, "--freeze") if a not in ("--n-draws", "300")]
+    assert bt.main(argv, fetch=env["fetch"], harness_cls=FakeHarness) == 0
+    with open(env["out"] / "lab_studies" / "lab_guards_log.jsonl", "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"at": "2026-12-02T07:30:00+00:00", "trigger": "l4_etf_trend frozen"}) + "\n")
+    le.decide_all(env["out"], pinned_end=date(2026, 12, 2), now_utc=datetime(2026, 12, 3, 7, 30, tzinfo=timezone.utc),
+                  paper_start=date(2026, 12, 1), is_trading_day=_weekdays)
+    rec = json.loads(le.group_path(env["out"], "l4_etf_trend").read_text())
+    assert rec["start"] == "2026-12-03" and rec["first_fill"] == "2027-01-04"
+    from execution import lab_registry as lr
+
+    l4 = next(s for s in lr.LAB_STUDIES if s.study_id == "L4")
+    assert (rec["fidelity_read"], rec["edge_read"]) == (l4.fidelity_read, l4.edge_read) == ("2027-04-01", "2028-01-03")
+    assert l4.planned_start == rec["first_fill"]
+
+
+# --- guard B for L4 reads only its own random rules (fails closed) -------------
+
+def test_l4_guard_b_never_falls_back_to_the_equal_weight_lottery():
+    rep = {"guard_inputs": {"e_t_vs_equal_weight": {"window_start": "2015-03-02", "d_t": {"mean_annualized": 0.5}}}}
+    b = lab_guards.l4_random_rules_guard(rep)
+    assert b["passes"] is False and b["measurable"] is False and "random-rule" in b["reason"]
+    ok = {"e_t_mean_annualized": 0.03, "lottery_p90": 0.01, "passes": True, "basis": "x", "n_beaten": 19,
+          "n_rules": 20}
+    assert lab_guards.l4_random_rules_guard({"guard_inputs": {"random_etf_rules": ok}})["passes"] is True
+    bad = {**ok, "passes": False, "reason": "unavailable: 19 of 20 random rules measurable"}
+    b = lab_guards.l4_random_rules_guard({"guard_inputs": {"random_etf_rules": bad}})
+    assert b["passes"] is False and "19 of 20" in b["reason"]

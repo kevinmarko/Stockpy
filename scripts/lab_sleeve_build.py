@@ -325,6 +325,29 @@ def l1_vix_hold_reason(fam: Mapping[str, Any], signal_day: Any) -> Optional[str]
             "is held; retried next pass")
 
 
+def l4_late_etfs(data: Mapping[str, Any], end: date) -> List[str]:
+    """L4's ETFs without a finite, positive adjusted AND as-traded close on
+    ``end`` (lr015/lr017: every ETF's signal-day close is a decision input)."""
+    from validation import lab_etf_trend
+
+    day = pd.Timestamp(end)
+    late: List[str] = []
+    for sym in lab_etf_trend.L4_ETFS:
+        for col in ("adj_close", "raw_close"):
+            frame = data.get(col)
+            ok = (isinstance(frame, pd.DataFrame) and sym in frame.columns and day in frame.index)
+            if ok:
+                try:
+                    v = float(frame.at[day, sym])
+                    ok = math.isfinite(v) and v > 0
+                except (TypeError, ValueError):
+                    ok = False
+            if not ok:
+                late.append(sym)
+                break
+    return late
+
+
 def same_weights(a: Mapping[str, Any], b: Mapping[str, Any], tol: float = 1e-9) -> bool:
     if set(a) != set(b):
         return False
@@ -531,10 +554,15 @@ class SleeveBuilder:
             data = bt.load_bars(symbols, bt.DEFAULT_STARTS[study], e, self.fetch,
                                 cache, match_end=True,
                                 job_name=f"lab_sleeve_build:{family}", force=self.force)
+            if family == "l4":
+                # L4 never trades a degraded book: every ETF's signal-day close or nothing.
+                data = self._l4_complete_bars(data, symbols, end, nxt, cache)
         except (bt.BarsUnavailable, sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
             # Any bar-store failure (an incomplete manifest, a busy store, no
             # calendar, a snapshot I/O error) builds nothing; the next pass retries.
             self.emit("error", family, f"{type(exc).__name__}: {exc}: no targets built; retried next pass")
+            return None
+        if data is None:
             return None
         for col in ("adj_close", "raw_close"):
             frame = data.get(col)
@@ -584,6 +612,60 @@ class SleeveBuilder:
             if targets:
                 out |= set((targets[max(targets)].get("weights") or {}))
         return out
+
+    # -- L4: never a degraded book (review findings lr015/lr017; operator,
+    # 2026-11-30: retry until the fill cycle, then fail closed with an error) --
+    def _l4_complete_bars(self, data: Dict[str, Any], symbols: List[str], end: date, nxt: date,
+                          cache: Path) -> Optional[Dict[str, Any]]:
+        """``data`` when every one of L4's ten ETFs has a finite adjusted and
+        as-traded close on ``end``; else the snapshot is dropped and the bars are
+        read from the FMP bar store once more. Still incomplete: None, with a retry event while the
+        fill day's session has not opened and an error after it. Never a
+        smaller book: a late bar is not a registered data gap."""
+        for attempt in (1, 2):
+            late = l4_late_etfs(data, end)
+            if not late:
+                return data
+            # The snapshot is only a copy of the store: dropping it makes the
+            # retry read the store again, which fetches a day it lacks itself.
+            self._drop_cache(cache)
+            if attempt == 1:
+                data = bt.load_bars(symbols, bt.DEFAULT_STARTS[FAMILIES["l4"][0]], end.isoformat(), self.fetch,
+                                    cache, match_end=True, job_name="lab_sleeve_build:l4", force=self.force)
+        msg = (f"{', '.join(late)} {'has' if len(late) == 1 else 'have'} no finite {end} bar (adjusted and "
+               f"as-traded): no L4 target built for either arm (never a smaller book)")
+        if marks_allowed(self.now_utc, nxt):
+            self.emit("retry", "l4", msg + f"; retried on every pass until {nxt}'s session opens")
+        else:
+            self.emit("error", "l4", msg + f"; {nxt}'s session has opened, so the fill is missed and the "
+                                           "sleeves keep their books (fail closed); retried next pass")
+        return None
+
+    def _l4_refuse_gap_months(self, fam: Dict[str, Any], trading: Mapping[str, le.TradingSleeve],
+                              nxt: date) -> Dict[str, Any]:
+        """L4's live targets are never a degraded book: a fill whose month has a
+        missing ETF input (the backtest's renormalized gap month) is not
+        written for either arm, and a month held by rule (no fill) is reported.
+        Each is an error event, pushed once per signal day."""
+        if not trading:
+            return fam
+        first = min(pd.Timestamp(ts.start) for ts in trading.values())
+        limit = pd.Timestamp(nxt)
+        schedules = {k: dict(v) for k, v in fam["schedules"].items()}
+        for row in (fam.get("extras") or {}).get("rebalance_log") or []:
+            f = pd.Timestamp(row["fill_day"])
+            if f < first or f > limit or not (row.get("missing") or not row.get("traded")):
+                continue
+            for sched in schedules.values():
+                sched.pop(f, None)
+            why = (f"missing inputs for {', '.join(row['missing'])}" if row.get("missing")
+                   else row.get("reason") or "no fill by rule")
+            key = f"l4_gap:{row['signal_day']}"
+            self.emit("error", "l4", f"signal day {row['signal_day']} (fill {row['fill_day']}): {why}; no L4 "
+                                     "target written for either arm, so both keep their books; the operator "
+                                     "decides (l4_etf_trend.md, second 2026-11-30 note)",
+                      push=le._push_once(self.output_dir, key) if not self.dry_run else False)
+        return {**fam, "schedules": schedules}
 
     # -- the pass --------------------------------------------------------
     def run(self) -> List[le.Event]:
@@ -721,6 +803,8 @@ class SleeveBuilder:
 
     def write_family(self, fam: Dict[str, Any], trading: Mapping[str, le.TradingSleeve], nxt: date,
                      candidates_sha: Optional[str]) -> None:
+        if fam.get("family") == "l4":
+            fam = self._l4_refuse_gap_months(fam, trading, nxt)
         cal = fam["calendar"]
         limit = pd.Timestamp(nxt)
         written: List[str] = []

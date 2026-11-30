@@ -136,7 +136,11 @@ LAB_STUDIES: Tuple[LabStudy, ...] = (
         "the 2010 to 2026 backtest, and 12 months of paper days",
     ),
     LabStudy(
-        # Registered on the operator's OK of 2026-11-30 (the study file's dated note).
+        # Registered on the operator's OK of 2026-11-30 (the study file's dated note). Its start is
+        # the session after its read freezes (second 2026-11-30 note;
+        # lab_eligibility.DAY_AFTER_FREEZE_GROUPS); a December 2026 freeze gives the first fill
+        # 2027-01-04 and the registered reads below. A later freeze moves them per DATES_MOVE_RULE
+        # (the eligibility record carries the moved dates).
         "L4", "l4_etf_trend", "trend following across asset-class ETFs", "docs/experiments/l4_etf_trend.md",
         STATUS_REGISTERED, "2026-11-30",
         (LabArm("sixty_forty", ROLE_CONTROL), LabArm("trend", ROLE_TREATMENT)),

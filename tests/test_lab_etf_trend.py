@@ -124,9 +124,12 @@ def test_both_arms_start_on_the_first_month_all_ten_are_complete():
     assert sch["start_signal_day"] == want
     fills = lb.fill_days(cal, signals)
     assert min(sch["trend"]) == fills[want] == min(sch["sixty_forty"])
-    assert set(sch["trend"]) == set(sch["sixty_forty"])            # same fill days, every month
-    for f, w in sch["sixty_forty"].items():
+    assert set(sch["trend"]) == set(sch["sixty_forty"]) == set(sch["sixty_forty_raw"])  # same fill days
+    for f, w in sch["sixty_forty_raw"].items():
         assert w == {"SPY": 0.6, "IEF": 0.4}
+    for f, w in sch["sixty_forty"].items():                        # the risk-matched control
+        assert sum(w.values()) == pytest.approx(1.0) and set(w) <= {"SPY", "IEF", "BIL"}
+        assert w["SPY"] / w["IEF"] == pytest.approx(1.5) and w["SPY"] <= 0.6 + 1e-12
     for f, w in sch["trend"].items():
         assert sum(w.values()) == pytest.approx(1.0) and set(w) <= set(et.L4_ETFS)
     assert sch["short_rebalances"] == 0 and all(r["traded"] for r in sch["log"])
@@ -272,3 +275,209 @@ def test_worst_spy_months_uses_complete_months_and_the_lowest_spy_returns():
     gap = arm.copy()
     gap.loc[cal[cal.month == 3][3]] = np.nan                # an arm missing a March day drops March
     assert "2020-03" not in et.worst_spy_months(spy, {"trend": gap}, cal, pd.Timestamp("2020-01-15"))["worst"]
+
+
+# --- second 2026-11-30 note: the risk-matched control (decision 2) -----------
+
+def _book_vol_by_hand(close, weights, day, window=60):
+    """Independent: sample sd (ddof 1) of the last ``window`` daily log returns
+    of the book rebalanced daily to ``weights``."""
+    pos = close.index.get_loc(day)
+    syms = [s for s, w in weights.items() if w != 0]
+    c = close[syms].iloc[pos - window:pos + 1].to_numpy()
+    r = c[1:] / c[:-1] - 1.0
+    port = r @ np.array([weights[s] for s in syms])
+    return float(np.std(np.log1p(port), ddof=1))
+
+
+def test_book_log_vol_is_the_sample_sd_of_exactly_60_log_returns():
+    cal, close = _panel(400, seed=2)
+    day = cal[300]
+    w = {"SPY": 0.6, "IEF": 0.4}
+    assert et.book_log_vol(close, w, day) == pytest.approx(_book_vol_by_hand(close, w, day), rel=1e-12)
+    assert np.isfinite(et.book_log_vol(close, w, cal[60]))      # 61 closes = 60 returns: enough
+    assert np.isnan(et.book_log_vol(close, w, cal[59]))         # 59 returns: never filled in
+    gap = close.copy()
+    gap.loc[cal[280], "IEF"] = np.nan                            # one missing close in the window
+    assert np.isnan(et.book_log_vol(gap, w, day))
+    assert np.isfinite(et.book_log_vol(gap, {"SPY": 1.0}, day))  # a zero-weight name is not needed
+
+
+def test_risk_matched_control_known_answer():
+    cal, close = _panel(400, seed=2)
+    day = cal[300]
+    trend = {"BIL": 0.7, "IEF": 0.3}                             # a calm trend book
+    out = et.risk_matched_control(close, trend, day)
+    tv = _book_vol_by_hand(close, trend, day)
+    cv = _book_vol_by_hand(close, {"SPY": 0.6, "IEF": 0.4}, day)
+    k = min(1.0, tv / cv)
+    assert 0 < k < 1 and out["scale"] == pytest.approx(k, rel=1e-12)
+    assert out["weights"] == pytest.approx({"SPY": 0.6 * k, "IEF": 0.4 * k, "BIL": 1 - k})
+    assert out["trend_vol"] == pytest.approx(tv) and out["sixty_forty_vol"] == pytest.approx(cv)
+
+
+def test_the_control_is_never_levered_above_100_percent_60_40():
+    cal, close = _panel(400, seed=2)
+    day = cal[300]
+    out = et.risk_matched_control(close, {"EEM": 0.5, "DBC": 0.5}, day)   # a wilder trend book
+    assert out["trend_vol"] > out["sixty_forty_vol"]
+    assert out["scale"] == 1.0 and out["weights"] == {"SPY": 0.6, "IEF": 0.4}
+
+
+def test_an_unmeasurable_risk_match_holds_every_book_and_counts_short():
+    cal, close = _panel(700, seed=4)
+    sch0 = et.l4_schedules(close)
+    s = pd.Timestamp(sch0["log"][4]["signal_day"])
+    bad = close.copy()
+    bad.loc[cal[cal.get_loc(s) - 10], "IEF"] = np.nan            # 60/40's window is not whole on s
+    sch = et.l4_schedules(bad)
+    row = next(r for r in sch["log"] if r["signal_day"] == s.strftime("%Y-%m-%d"))
+    f = pd.Timestamp(row["fill_day"])
+    assert row["traded"] is False and "risk match" in row["reason"]
+    assert f not in sch["trend"] and f not in sch["sixty_forty"] and f not in sch["sixty_forty_raw"]
+    assert sch["short_rebalances"] >= 1
+
+
+def _control_weights_ignore_prices_after(close, s):
+    """Mutate every price strictly after signal day ``s`` (the fill day's
+    included): the control's weights for every fill up to the one after ``s``
+    must be bit-identical."""
+    rng = np.random.default_rng(13)
+    shocked = close.copy()
+    mask = shocked.index > s
+    shocked.loc[mask] *= rng.uniform(0.3, 3.0, size=shocked.loc[mask].shape)
+    a, b = et.l4_schedules(close), et.l4_schedules(shocked)
+    f = close.index[close.index.get_loc(s) + 1]
+    for key in ("sixty_forty", "trend"):
+        if {d: w for d, w in a[key].items() if d <= f} != {d: w for d, w in b[key].items() if d <= f}:
+            return False
+    return True
+
+
+def test_the_control_weights_never_see_a_price_after_the_signal_day():
+    cal, close = _panel(800, seed=8)
+    signals = [pd.Timestamp(r["signal_day"]) for r in et.l4_schedules(close)["log"]]
+    for s in (signals[1], signals[len(signals) // 2], signals[-2]):
+        assert _control_weights_ignore_prices_after(close, s)
+
+
+def test_the_control_lookahead_check_catches_a_planted_peek(monkeypatch):
+    cal, close = _panel(800, seed=8)
+    orig = et.book_log_vol
+    # The volatility read one session late: it sees the fill day's close.
+    monkeypatch.setattr(et, "book_log_vol",
+                        lambda c, w, day, window=60: orig(c, w, c.index[c.index.get_loc(day) + 1], window))
+    signals = [pd.Timestamp(r["signal_day"]) for r in et.l4_schedules(close)["log"]]
+    assert not all(_control_weights_ignore_prices_after(close, s) for s in (signals[1], signals[5]))
+
+
+# --- second 2026-11-30 note: guard B's random in/out rules (decision 1) -------
+
+def test_random_rule_seeds_are_fixed_by_rule_index_and_sleeve_id():
+    import hashlib
+
+    want = int.from_bytes(hashlib.sha256(b"lab/l4_etf_trend/trend|l4 random in/out rule|7").digest()[:8], "big")
+    assert et.random_rule_seed(7) == want
+    assert et.random_rule_seed(7, "lab/x/y") != want and et.random_rule_seed(8) != want
+    assert et.RANDOM_RULES_N == 20 and et.TREND_SLEEVE_ID == "lab/l4_etf_trend/trend"
+
+
+def test_random_rules_use_trends_slots_and_fill_days_and_only_draw_in_or_out():
+    cal, close = _panel(800, seed=9)
+    sch = et.l4_schedules(close)
+    rr = et.random_rule_schedules(close)
+    again = et.random_rule_schedules(close)
+    assert list(rr["rules"]) == [f"R{k:02d}" for k in range(1, 21)]
+    assert rr["rules"] == again["rules"]                                    # deterministic
+    tr, vol = et.l4_inputs(close)
+    for rid, sched in rr["rules"].items():
+        assert set(sched) == set(sch["trend"])                             # trend's fill days exactly
+        for row in sch["log"]:
+            f, s = pd.Timestamp(row["fill_day"]), pd.Timestamp(row["signal_day"])
+            slots = et.inverse_vol_slots(vol.loc[s, [x for x in et.RISK_ETFS if x not in row["missing"]]])
+            w = sched[f]
+            assert sum(w.values()) == pytest.approx(1.0)
+            for sym in et.RISK_ETFS:
+                if sym in w:
+                    assert w[sym] == pytest.approx(slots[sym])               # the same slot weight
+            out_slots = sum(slots[x] for x in slots if x not in w)
+            assert w.get("BIL", 0.0) == pytest.approx(out_slots)
+    assert len({tuple(sorted(s[min(s)].items())) for s in rr["rules"].values()}) > 1   # they differ
+
+
+def test_random_rules_match_trends_exposure_on_average():
+    cal, close = _panel(3000, seed=10)
+    sch = et.l4_schedules(close)
+    rr = et.random_rule_schedules(close)
+    share = et.in_shares(sch["log"])
+    n = len(sch["trend"])
+    for sym in et.RISK_ETFS:
+        held = np.mean([sum(1 for w in s.values() if sym in w) / n for s in rr["rules"].values()])
+        assert held == pytest.approx(share[sym], abs=0.05), sym
+        trend_held = sum(1 for w in sch["trend"].values() if sym in w) / n
+        assert trend_held == pytest.approx(share[sym])
+
+
+def _flat_book(name, idx, mean):
+    r = pd.Series(mean, index=idx)
+    zero = pd.Series(0.0, index=idx)
+    return lb.BookResult(name, r, r, zero, pd.Series(1.0, index=idx), zero)
+
+
+def test_random_rule_guard_is_l9s_bar_strictly_above_the_90th_percentile():
+    idx = pd.bdate_range("2020-01-01", periods=300)
+    noise = np.random.default_rng(0).normal(0, 1e-4, len(idx))
+    ctl = _flat_book("c", idx, 0.0)
+    rules = {}
+    for k in range(1, 21):
+        r = pd.Series(k * 1e-5 + noise, index=idx)
+        rules[f"R{k:02d}"] = lb.BookResult(f"R{k:02d}", r, r, r * 0, r * 0 + 1, r * 0)
+    e = {rid: float(b.returns.mean() * 252) for rid, b in rules.items()}
+    p90 = float(np.percentile(list(e.values()), 90))
+    # The 90th percentile of 20 lies a tenth of the way from the 18th to the 19th
+    # smallest: beating 18 is necessary, not sufficient (L9's bar, kept exactly).
+    below_bar = pd.Series(18.05e-5 + noise, index=idx)              # above R18, below the 90th percentile
+    above_bar = pd.Series(18.5e-5 + noise, index=idx)               # above it, still only 18 beaten
+    g_below = et.random_rule_guard(lb.BookResult("t", below_bar, below_bar, below_bar * 0, below_bar * 0 + 1, below_bar * 0),
+                               ctl, rules, None)
+    g_above = et.random_rule_guard(lb.BookResult("t", above_bar, above_bar, above_bar * 0, above_bar * 0 + 1, above_bar * 0),
+                               ctl, rules, None)
+    assert g_below["lottery_p90"] == pytest.approx(p90) and g_below["n_beaten"] == 18 and g_below["passes"] is False
+    assert g_above["n_beaten"] == 18 and g_above["passes"] is True and g_above["measurable"] is True
+    short = dict(list(rules.items())[:19])
+    assert et.random_rule_guard(rules["R20"], ctl, short, None)["passes"] is False   # fails closed
+
+
+# --- second 2026-11-30 note: survivorship (review finding lr014) -------------
+
+def test_the_survivorship_disclosure_never_claims_the_bias_cancels():
+    note = et.SURVIVORSHIP_NOTE
+    assert "mostly cancels" not in note and "does NOT cancel" in note
+    for sym in ("EFA", "EEM", "TLT", "TIP", "GLD", "DBC", "VNQ"):
+        assert sym in note
+    assert "toward the treatment" in note
+
+
+# --- review finding lr003: the ETF volatility's registered definition --------
+
+def test_l4_volatility_is_the_registered_sample_sd_of_60_log_returns():
+    cal, close = _panel(400, seed=2)
+    tr, vol = et.l4_inputs(close)
+    s = 300
+    for sym in ("EEM", "TLT"):
+        want = np.std(np.diff(np.log(close[sym].iloc[s - 60:s + 1].to_numpy())), ddof=1)
+        assert vol.iloc[s][sym] == pytest.approx(want, rel=1e-12)
+    assert np.isnan(vol.iloc[59]["EEM"]) and np.isfinite(vol.iloc[60]["EEM"])   # exactly 60 returns
+
+
+# --- review finding lr041: a complete final month counts ---------------------
+
+def test_worst_spy_months_counts_a_final_month_that_ends_on_its_last_session():
+    cal = pd.bdate_range("2020-01-01", "2020-12-31")
+    spy = pd.Series(0.0, index=cal)
+    spy.loc[cal[cal.month == 12][0]] = -0.5                      # December is the worst month
+    arm = spy * 0.5
+    old = et.worst_spy_months(spy, {"trend": arm}, cal, None)
+    new = et.worst_spy_months(spy, {"trend": arm}, cal, None, last_month_complete=True)
+    assert old["months"] == 11 and "2020-12" not in old["worst"]
+    assert new["months"] == 12 and new["worst"] == ["2020-12"]

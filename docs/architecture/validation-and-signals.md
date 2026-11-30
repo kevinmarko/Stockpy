@@ -120,5 +120,16 @@ book; its read gates `trend` and `sixty_forty` and has no random control. The sc
 the stock groups (`GROUP_ORDER` + `l4`, so L9's read waits for it), the eligibility step decides it
 (`LIVE_GROUPS` + `l4_etf_trend`; it never triggers or serves a shared control) and the sleeve
 builder's `l4` family builds its targets from the same `l4_schedules` on the same ETF cache.
-Choices: `docs/experiments/l4_etf_trend.md` (2026-11-30 note). Tests: `tests/test_lab_etf_trend.py`,
+Operator decisions of 2026-11-30 (the study file's second note of that day): the control
+`sixty_forty` is a 60/40 diluted with BIL to the trend book's trailing 60-session volatility at
+each signal day, capped at 100% 60/40 (`risk_matched_control`, `book_log_vol`), in the backtest and
+on paper; the unscaled 60/40 is the backtest-only secondary `sixty_forty_raw`. Guard B for L4 is
+20 seeded random in/out rules on trend's own slots (`random_rule_schedules`, `random_rule_guard`;
+`scripts/lab_guards.py::l4_random_rules_guard` reads the read's `guard_inputs.random_etf_rules`,
+never L9's equal-weight window). L4 starts on the first NYSE session after its read
+(`lab_eligibility.DAY_AFTER_FREEZE_GROUPS`; the record carries `first_fill` and the moved reads).
+The builder's `l4` family needs every ETF's signal-day bar (`l4_late_etfs`: drop the cache, fetch
+once more, then a retry event before the fill day's open and an error after) and never writes a
+gap month (`_l4_refuse_gap_months`).
+Choices: `docs/experiments/l4_etf_trend.md` (both 2026-11-30 notes). Tests: `tests/test_lab_etf_trend.py`,
 `tests/test_lab_backtest_l4.py`, `tests/test_lab_sleeve_build_l4.py`.

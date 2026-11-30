@@ -930,3 +930,23 @@ on one bar series, with a re-score tool) once that lands.
      (`scripts/lab_scheduler.py`, `execution/lab_eligibility.py`, `scripts/lab_sleeve_build.py`,
      `execution/lab_sleeves.py`); `execution/lab_registry.py` lists it as registered. Plan:
      `.claude/lab_l4_etf_trend_implementation_plan.md`.
+
+- 2026-11-30 (operator decisions on L4's method after an independent review; no L4 data had
+  been read, and nothing above is edited). The detail is L4's own second 2026-11-30 note
+  ([l4_etf_trend.md](l4_etf_trend.md)); what it changes in the shared rules, for L4 only:
+  1. **Guard B.** L4 trades ten ETFs, so its guard B is no longer its trend arm's e_t against
+     `lab/control/equal_weight` placed in L9's distribution: it is the same bar (strictly above
+     the 90th percentile, so at least 18 of 20 beaten) over 20 seeded random in/out rules on its
+     own slots, each against its own primary control (`scripts/lab_guards.py::l4_random_rules_guard`).
+     L9 still computes an equal-weight window for L4, reported only. Guard A is unchanged (m = 8).
+  2. **Control.** L4's primary control `lab/l4_etf_trend/sixty_forty` is a 60/40 diluted with BIL
+     to the trend book's trailing 60-session volatility at each signal day (never above 100%
+     60/40), in the backtest and on paper; the unscaled 60/40 is a disclosed secondary.
+  3. **Start.** L4 starts on the first NYSE session after its read date (its first fill after the
+     read freezes and passes), and its reads count from its first fill
+     (`execution/lab_eligibility.py::DAY_AFTER_FREEZE_GROUPS`). The 2026-11-30 approval note's item 1
+     ("a read frozen before 2027-01-04 starts paper trading then") is replaced; a December 2026
+     freeze still gives the first fill 2027-01-04, fidelity read 2027-04-01 and edge read 2028-01-03.
+  4. **Live data.** L4's sleeve builder needs every one of its ten ETFs' signal-day bars, retries
+     until the fill day's session opens and then fails closed with an error; it never writes a
+     smaller book, and a gap month is never traded live (the operator decides).

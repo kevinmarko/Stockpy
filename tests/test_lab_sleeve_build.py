@@ -455,7 +455,10 @@ def test_rehearsal_builds_every_arm_and_never_writes_under_lab_sleeves(lab, tmp_
                           exclusions=out / "lab_studies" / "lab_exclusions.txt", fetch=lab["fetch"],
                           vix_reader=lambda: VIX, facts_fetch=lambda s: facts.get(s, pd.DataFrame()),
                           fundamentals_reader=lambda syms: fund, sector_of=sectors)
-    assert set(summary["arms"]) == set(sb.ARMS)
+    # This fixture has no L4 ETF bars, so the l4 family fails closed as one error (never a smaller book).
+    l4_arms = {sid for sid, spec in sb.ARMS.items() if spec.family == "l4"}
+    assert set(summary["arms"]) == (set(sb.ARMS) - l4_arms) | {"l4"}
+    assert "no finite" in summary["arms"]["l4"]["error"]
     assert all(v.get("n_names") for v in summary["arms"].values() if "n_names" in v)
     assert (scratch / "summary.json").exists()
     assert not (out / "lab_sleeves").exists()

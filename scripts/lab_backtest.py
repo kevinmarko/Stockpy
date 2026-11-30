@@ -1722,8 +1722,10 @@ def run_l4(data: Dict[str, Any], etf: Dict[str, Any], cost_model: Any, *,
         raise RuntimeError(f"the ETF bars end {etf.get('end')} and the stock bars {data.get('end')}: pass "
                            "caches made for the same --end")
     built = lab_etf_trend.build_l4_books(closes, cost_model, sleeve_cash=SLEEVE_CASH, params=params,
-                                         trade_prices=trade_prices)
+                                         trade_prices=trade_prices,
+                                         random_rules=lab_etf_trend.RANDOM_RULES_N)
     books: Dict[str, lab_books.BookResult] = built["books"]
+    raw6040 = built["secondary_books"]["sixty_forty_raw"]
     t0 = built["comparison_start"]
     sub0 = max(pd.Timestamp(SUBPERIOD_START), t0) if t0 is not None else None
     spy = closes["SPY"].where(closes["SPY"] > 0)
@@ -1731,24 +1733,49 @@ def run_l4(data: Dict[str, Any], etf: Dict[str, Any], cost_model: Any, *,
     exploratory: Dict[str, Any] = {
         "gross_d_t": compare(books["trend"].gross_returns, books["sixty_forty"].gross_returns, t0, seed, n_draws),
         "spy_worst_months": lab_etf_trend.worst_spy_months(
-            spy_ret, {"trend": books["trend"].returns, "sixty_forty": books["sixty_forty"].returns}, cal, t0),
+            spy_ret, {"trend": books["trend"].returns, "sixty_forty": books["sixty_forty"].returns,
+                      "sixty_forty_raw": raw6040.returns}, cal, t0,
+            last_month_complete=_l4_last_month_complete(cal)),
         "correlation_with_stock_groups": ("only against lab/control/equal_weight here (below); the other "
                                           "groups' arms are not built by this run"),
     }
+    scales = [r["control_scale"] for r in built["log"] if r.get("control_scale") is not None]
     report.update({
         "comparison_start": str(t0.date()) if t0 is not None else None,
         "start_signal_day": (str(built["start_signal_day"].date())
                              if built["start_signal_day"] is not None else None),
+        "primary": "d_t = trend - sixty_forty (60/40 diluted with BIL to trend's trailing volatility), net daily",
         "primary_read": compare(books["trend"].returns, books["sixty_forty"].returns, t0, seed, n_draws),
         "subperiod_2015": compare(books["trend"].returns, books["sixty_forty"].returns, sub0, seed, n_draws),
+        # Decision 2: the unscaled 60/40 difference, disclosed, deciding nothing.
+        "secondary_read_raw_sixty_forty": {
+            "note": "d_t = trend - the unscaled 60/40 (60% SPY, 40% IEF); disclosed secondary, decides nothing",
+            **compare(books["trend"].returns, raw6040.returns, t0, seed, n_draws),
+            "control_summary": raw6040.summary(t0),
+        },
+        "control_risk_match": {
+            "rule": ("60/40 scaled by min(1, vol(trend book) / vol(60/40)) at each signal day, the rest in BIL; "
+                     "vol = sample sd of the last 60 daily log returns of the book at its new weights, closes up "
+                     "to the signal day only"),
+            "months": len(scales),
+            "mean_scale": float(np.mean(scales)) if scales else None,
+            "min_scale": float(np.min(scales)) if scales else None,
+            "months_at_cap": int(sum(1 for x in scales if x >= 1.0)),
+        },
         "exploratory": exploratory,
         # Every arm summarized over the comparison window (max drawdown included).
         "arms": {k: b.summary(t0) for k, b in books.items()},
     })
+    # Guard B (decision 1): 20 seeded random in/out rules against the same control.
+    report["guard_inputs"] = {"random_etf_rules": {
+        **lab_etf_trend.random_rule_guard(books["trend"], books["sixty_forty"], built["random_books"], t0),
+        "in_share": built["random_rules"]["in_share"], "seeds": built["random_rules"]["seeds"],
+    }}
     if ew_universe is not None:
         ew = equal_weight_book(data, ew_universe, cost_model)
-        report["guard_inputs"] = {"e_t_vs_equal_weight": equal_weight_guard_input(
-            books["trend"], ew, t0, guard_start, seed=seed, n_draws=n_draws)}
+        # Kept for L9's benchmark window only; L4's guard B is the random rules above.
+        report["guard_inputs"]["e_t_vs_equal_weight"] = equal_weight_guard_input(
+            books["trend"], ew, t0, guard_start, seed=seed, n_draws=n_draws)
         a, b = _window(books["trend"].returns, t0), _window(ew.returns, t0)
         both = pd.concat([a.rename("t"), b.rename("e")], axis=1, join="inner").dropna()
         exploratory["trend_vs_equal_weight_rho"] = (lab_stats.return_correlation(both["t"], both["e"])
@@ -1756,6 +1783,45 @@ def run_l4(data: Dict[str, Any], etf: Dict[str, Any], cost_model: Any, *,
     if gate is not None:
         report["gate"] = {arm: gate(books[arm], t0) for arm in ("trend", "sixty_forty")}
     return report
+
+
+def _l4_last_month_complete(cal: pd.DatetimeIndex) -> bool:
+    """Whether the calendar's last day is its month's last NYSE session (the
+    final month is then complete; review finding lr041). False when the
+    holiday calendar cannot say."""
+    if not len(cal):
+        return False
+    from shared.market_hours import is_nyse_trading_day
+
+    last = pd.Timestamp(cal[-1]).date()
+    d = last
+    for _ in range(15):
+        d = d + timedelta(days=1)
+        ok = is_nyse_trading_day(d)
+        if ok is None:
+            return False
+        if ok:
+            return (d.year, d.month) != (last.year, last.month)
+    return False
+
+
+def l4_read_lines(report: Dict[str, Any]) -> List[str]:
+    """L4's control rule, its disclosed secondary and guard B's random rules."""
+    rm = report.get("control_risk_match") or {}
+    sec = report.get("secondary_read_raw_sixty_forty") or {}
+    sd = sec.get("d_t") or {}
+    rr = (report.get("guard_inputs") or {}).get("random_etf_rules") or {}
+    return [
+        f"Control: 60/40 diluted with BIL to trend's trailing volatility (mean scale "
+        f"{_fmt(rm.get('mean_scale'), digits=2)}, lowest {_fmt(rm.get('min_scale'), digits=2)}, "
+        f"{rm.get('months_at_cap')} of {rm.get('months')} months at 100% 60/40)",
+        f"Secondary (decides nothing): d_t against the unscaled 60/40 {_fmt(sd.get('mean_annualized'), pct=True)} "
+        f"a year, one-sided p = {_fmt(sd.get('p_better'), digits=4)}",
+        f"Guard B (20 random in/out rules vs the same control): trend {_fmt(rr.get('e_t_mean_annualized'), pct=True)} "
+        f"vs their 90th percentile {_fmt(rr.get('lottery_p90'), pct=True)}, beats {rr.get('n_beaten')} of "
+        f"{rr.get('n_rules')}: {'PASS' if rr.get('passes') else 'FAIL'}"
+        + (f" ({rr['reason']})" if rr.get("reason") else ""),
+    ]
 
 
 def l4_coverage_lines(report: Dict[str, Any]) -> List[str]:
@@ -1822,6 +1888,8 @@ def summary_lines(report: Dict[str, Any]) -> List[str]:
     u = report["universe"]
     lines.append(f"Universe: {u['rebalances']} rebalances, {u['short_rebalances']} short of {u['rule']['size']} (smallest {u['min_size']})")
     lines.extend(_data_lines(report))
+    if report.get("study") == STUDY_FILES["l4"]:
+        lines.extend(l4_read_lines(report))
     for arm, g in (report.get("gate") or {}).items():
         if "error" in g:
             lines.append(f"Gate {arm}: did not run ({g['error']})")
