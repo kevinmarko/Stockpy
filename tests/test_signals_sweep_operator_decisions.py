@@ -14,8 +14,10 @@ Plan/walkthrough: ``.claude/signals_sweep_operator_decisions_*.md``.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 from datetime import datetime
+from pathlib import Path
 from typing import List
 
 import numpy as np
@@ -78,15 +80,62 @@ def _digest(scores, outs, symbols) -> str:
 
 # sha256 of the names WITH a market cap (microcap excluded), computed on
 # origin/main's signals/multifactor.py (before this change) over _universe().
+# It hashes float.hex() of every value, so it is reproducible only on a
+# numpy build and CPU path that round every last bit the same way (the Linux
+# x86_64 one that made it does; macOS arm64 does not), so it now pins the golden
+# file below, not a live run.
 _PRE_CHANGE_CAPPED_DIGEST = "fdb80b7c050bc03399294ad581ee4ca9db52aa39e5b31622918ee298a3aea77f"
+
+# The pre-change numbers themselves, captured on Linux (where the live run
+# reproduces _PRE_CHANGE_CAPPED_DIGEST exactly). See its "_meta" key.
+_PRE_CHANGE_GOLDEN = Path(__file__).parent / "fixtures" / "multifactor_capped_pre_change_golden.json"
+
+# Cross-platform float tolerance. numpy's mean/std/log/tanh loops are
+# vectorized differently on x86_64 and arm64, so the last bit or two of a
+# value can differ between machines. Rounding every input of _universe() by up
+# to +-4 ulps moved no value by more than 2.7e-14 absolute (1.6e-12 relative,
+# on the name whose score is 0.0044), so atol=1e-12 is about 40x that noise
+# while any real change to the multifactor math moves values by far more.
+_GOLDEN_RTOL = 1e-12
+_GOLDEN_ATOL = 1e-12
+
+
+def _load_pre_change_golden():
+    names = json.loads(_PRE_CHANGE_GOLDEN.read_text(encoding="utf-8"))["names"]
+    scores = {sym: {k: row[k] for k in _FACTOR_KEYS} for sym, row in names.items()}
+    outs = {
+        sym: SignalOutput(score=row["score"], confidence=abs(row["score"]), explanation=row["explanation"])
+        for sym, row in names.items()
+    }
+    return scores, outs
+
+
+def test_pre_change_golden_is_the_pinned_pre_change_output():
+    """The golden file holds exactly the numbers #1506 hashed: re-hashing it
+    gives the pre-change digest on any platform (no numpy math involved)."""
+    scores, outs = _load_pre_change_golden()
+    assert len(scores) == 33
+    assert _digest(scores, outs, list(scores)) == _PRE_CHANGE_CAPPED_DIGEST
 
 
 def test_names_with_a_market_cap_are_bit_identical_to_before():
+    """Names with a market cap score the same as before the no-cap change.
+
+    Compared value by value with a tolerance that only absorbs last-bit
+    platform differences; the explanation text (rounded to 1-3 decimals, every
+    value at least 1e-5 away from a rounding boundary) must match exactly.
+    """
     df = _universe()
     _, scores, outs = _run(df)
     capped = [s for s, c in zip(df["Symbol"], df["Market Cap"]) if np.isfinite(c) and c >= 1e8]
     assert len(capped) == 33
-    assert _digest(scores, outs, capped) == _PRE_CHANGE_CAPPED_DIGEST
+    golden_scores, golden_outs = _load_pre_change_golden()
+    assert sorted(capped) == sorted(golden_scores)
+    for sym in sorted(capped):
+        actual = [float(scores[sym][k]) for k in _FACTOR_KEYS] + [float(outs[sym].score)]
+        expected = [float(golden_scores[sym][k]) for k in _FACTOR_KEYS] + [float(golden_outs[sym].score)]
+        np.testing.assert_allclose(actual, expected, rtol=_GOLDEN_RTOL, atol=_GOLDEN_ATOL, err_msg=sym)
+        assert outs[sym].explanation == golden_outs[sym].explanation, sym
 
 
 def test_no_cap_names_are_scored_on_the_other_factors():
