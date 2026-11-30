@@ -101,3 +101,11 @@ complete), `lab_books.pit_universe` (now with `results_out`, each day's `Univers
 dated snapshot), and the `schedules` that `lab_books.build_l1_books` and
 `lab_quality.build_l3_books` now also return (the fill-day weights they already simulated). No
 frozen read changes. Parity and lookahead tests: `tests/test_lab_sleeve_build.py`.
+
+**Live review fixes (2026-11-30, `docs/known_issues/lab_live_review_fixes_2026_11.md`).**
+`lab_books.spy_below_year_ago` is the crash filter's market leg, extracted unchanged from
+`managed_exposure` so the live builder can tell when L1's managed target must wait for the signal
+day's own VIX print. `BookResult.summary` now also reports `worst_month` / `worst_month_period`
+(the worst calendar month's compounded net return in the window; L1's exploratory "worst month",
+absent from its frozen read). `lab_backtest.lab_gate_verdict`'s relative drawdown leg has a 1e-12
+rounding guard, so exactly 15 points deeper than SPY passes; the other legs stay strict.

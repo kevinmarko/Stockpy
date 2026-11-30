@@ -5026,6 +5026,33 @@ class PaperAccountStore:
             rows = q.group_by(PaperCorporateActionEffect.strategy_id).all()
         return {str(sid): float(v or 0.0) for sid, v in rows if sid}
 
+    def corporate_action_effects_after(
+        self, strategy_ids: Iterable[str], after_ex_date: str
+    ) -> List[Dict[str, Any]]:
+        """Effects that changed a position or booked income for the given ids
+        (status applied, accrued or paid) whose ex-date is AFTER
+        ``after_ex_date``: a split or dividend effective after that session's
+        close. The paper lab's nightly mark reads it, because a mark values the
+        positions at that session's close and must not mix in a later action
+        (``docs/known_issues/lab_live_review_fixes_2026_11.md``, lr018).
+        Database only; [] when the ledger has no effects table yet. Raises on a
+        read error (the caller fails closed)."""
+        ids = [str(s) for s in strategy_ids]
+        if not ids or not self._ca_effects_table_ready():
+            return []
+        with session_scope(self.Session) as session:
+            rows = (
+                session.query(PaperCorporateActionEffect)
+                .filter(PaperCorporateActionEffect.strategy_id.in_(ids),
+                        PaperCorporateActionEffect.ex_date > str(after_ex_date)[:10],
+                        PaperCorporateActionEffect.status.in_(
+                            [CA_EFFECT_APPLIED, CA_EFFECT_ACCRUED, CA_EFFECT_PAID]))
+                .order_by(PaperCorporateActionEffect.id)
+                .all()
+            )
+            return [{"strategy_id": r.strategy_id, "symbol": r.symbol, "ex_date": r.ex_date,
+                     "action_type": r.action_type, "status": r.status} for r in rows]
+
     def corporate_action_attention(self, limit: int = 50) -> List[Dict[str, Any]]:
         """Ledger rows the operator must look at, newest first: skipped
         effects (position NOT adjusted / dividend NOT booked), late splits

@@ -100,6 +100,13 @@ _EDGE = "2027-11-30"
 _REGISTERED_START = "2027-01-04"
 _REGISTERED_FIDELITY = "2027-04-01"
 _REGISTERED_EDGE = "2028-01-03"
+# Operator, 2026-11-30 (later; l3_quality.md and lab_README.md dated notes): L3's fidelity and edge
+# reads count from its first paper fill. L3 rebalances quarterly, so its first fill is 2027-01-04
+# (signal day 2026-12-31) and its reads are the registered 2027-04-01 and 2028-01-03 again. It is
+# still eligible from the lab's paper start (2026-12-01); it simply has no fill before January.
+_L3_FIRST_FILL = "2027-01-04"
+_L3_FIDELITY = _REGISTERED_FIDELITY
+_L3_EDGE = _REGISTERED_EDGE
 
 LAB_STUDIES: Tuple[LabStudy, ...] = (
     LabStudy(
@@ -125,7 +132,7 @@ LAB_STUDIES: Tuple[LabStudy, ...] = (
         STATUS_REGISTERED, "2026-11-25",
         (LabArm("multifactor", ROLE_CONTROL), LabArm("quality", ROLE_TREATMENT)),
         "lab/l3_quality/multifactor", "if both arms pass the gate", None,
-        _PAPER_START, _FIDELITY, _EDGE,
+        _PAPER_START, _L3_FIDELITY, _L3_EDGE,
         "the 2010 to 2026 backtest, and 12 months of paper days",
     ),
     LabStudy(

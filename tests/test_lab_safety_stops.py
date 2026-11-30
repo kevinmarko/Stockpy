@@ -398,3 +398,106 @@ def test_nothing_here_places_an_order():
                  for n in ast.walk(tree) if isinstance(n, ast.Call)}
         assert not calls & {"PaperAccountStore", "FMPPaperBroker", "OrderManager", "open_lab_broker",
                             "submit_order_with_idempotency", "submit_order"}
+
+
+# ---------------------------------------------------------------------------
+# lr037 (review 2026-11-30): L1 and L3 read against their OWN control arm
+# ---------------------------------------------------------------------------
+
+@pytest.fixture(params=[("l1_momentum", "managed", "raw"), ("l3_quality", "quality", "multifactor")],
+                ids=["L1", "L3"])
+def own_control(request, tmp_path):
+    """A group whose primary control is one of its own arms (not a shared
+    control): both arms trade from 2027-01-04 with targets for that fill day."""
+    group, treat, ctrl = request.param
+    paper_lab_ledger.ensure_lab_ledger()
+    out = tmp_path / "out"
+    edir = le.eligibility_dir(out)
+    edir.mkdir(parents=True)
+    t_id, c_id = f"lab/{group}/{treat}", f"lab/{group}/{ctrl}"
+    (edir / f"{group}.json").write_text(json.dumps({
+        "group": group, "trades": True, "start": "2027-01-04", "sleeves": {treat: t_id, ctrl: c_id}}))
+    for sid in (t_id, c_id):
+        p = sb.target_path(out, sid, "2026-12-31")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"fill_day": "2027-01-04", "weights": {"AAA": 1.0}}))
+
+    def builder(now):
+        return sb.SleeveBuilder(output_dir=out, cache_dir=tmp_path / "c", now_utc=now,
+                                candidates_file=lambda: None, exclusions_file=lambda: None,
+                                fetch=lambda *a: {}, guards_fn=lambda _o: {})
+
+    return {"out": out, "builder": builder, "treatment": t_id, "control": c_id}
+
+
+def test_the_treatment_is_stopped_against_its_own_control_arm(own_control):
+    t, c = own_control["treatment"], own_control["control"]
+    _marks(t, series([5000.0, 5000.0, 4000.0]))   # -20%: inside the 25% drawdown stop
+    _marks(c, series([5000.0, 5000.0, 5050.0]))   # its control is at a new peak: 20 points worse
+    _replay(t, days(3))
+    _replay(c, days(3))
+    ev = _run(own_control, "2027-01-06")
+    paused = [e for e in ev if e.kind == "paused"]
+    assert [e.subject for e in paused] == [t]
+    rows = ss.read_pauses(None)
+    assert len(rows) == 1 and rows[0]["stop"] == "worse_than_control"
+    evidence = json.loads(rows[0]["evidence"])
+    assert evidence["primary_control"] == c and evidence["triggered"] == ["worse_than_control"]
+    wtc = {r["stop"]: r for r in evidence["results"]}["worse_than_control"]
+    assert wtc["measured"] and wtc["value"] == pytest.approx(-0.20)
+    # The control arm itself has no control: not applicable, never paused.
+    ctrl_eval = json.loads(ss.read_evaluations([c])[-1]["results"])
+    assert {r["stop"]: r for r in ctrl_eval}["worse_than_control"]["reason"].startswith("not applicable")
+    assert ss.trading_status(c, last_session=date(2027, 1, 6), first_fill=date(2027, 1, 4)).ok
+
+
+def test_exactly_15_points_worse_than_its_own_control_does_not_stop(own_control):
+    t, c = own_control["treatment"], own_control["control"]
+    _marks(t, series([5000.0, 4250.0]))           # -15%
+    _marks(c, series([5000.0, 5000.0]))
+    _replay(t, days(2))
+    _replay(c, days(2))
+    ev = _run(own_control, "2027-01-05")
+    assert not [e for e in ev if e.kind == "paused"]
+    res = {r["stop"]: r for r in json.loads(ss.read_evaluations([t])[-1]["results"])}
+    assert res["worse_than_control"]["measured"] and not res["worse_than_control"]["triggered"]
+
+
+# ---------------------------------------------------------------------------
+# lr043 (review 2026-11-30): --status shows no treatment-vs-control difference
+# ---------------------------------------------------------------------------
+
+def test_status_hides_the_worse_than_control_value_before_a_read(started, capsys):
+    """lab_README "Before a read date": no treatment-versus-control difference.
+    The worse-than-control stop's value is exactly that, so --status shows only
+    measured / tripped; the stored evaluation row keeps the value."""
+    _marks(LOSERS, series([5000.0, 4600.0]))      # -8%
+    _marks(EW, series([5000.0, 5100.0]))          # control at a new peak: 8 points worse, no stop
+    _replay(LOSERS, days(2))
+    _replay(EW, days(2))
+    _run(started, "2027-01-05")
+    stored = {r["stop"]: r for r in json.loads(ss.read_evaluations([LOSERS])[-1]["results"])}
+    assert stored["worse_than_control"]["value"] == pytest.approx(-0.08)     # kept in the row
+    st = cli.status(started["out"])
+    shown = {r["stop"]: r for r in st["trading"][LOSERS]["last_evaluation"]["results"]}
+    assert shown["worse_than_control"]["value"] is None
+    assert shown["worse_than_control"]["measured"] and not shown["worse_than_control"]["triggered"]
+    assert "points" not in shown["worse_than_control"]["reason"]
+    assert cli.main(["--status", "--output-dir", str(started["out"])]) == 0
+    text = capsys.readouterr().out
+    assert "worse_than_control: ok" in text and "-8.00 points" not in text and "vs its control" not in text
+    assert cli.main(["--status", "--json", "--output-dir", str(started["out"])]) == 0
+    assert "vs its control" not in capsys.readouterr().out
+
+
+def test_status_shows_the_evidence_once_a_pause_row_exists(started, capsys):
+    _marks(LOSERS, series([5000.0, 5000.0, 3700.0]))
+    _marks(EW, series([5000.0, 5000.0, 4900.0]))
+    _replay(LOSERS, days(3))
+    _replay(EW, days(3))
+    _run(started, "2027-01-06")
+    assert ss.read_pauses(None)
+    st = cli.status(started["out"])
+    shown = {r["stop"]: r for r in st["trading"][LOSERS]["last_evaluation"]["results"]}
+    assert shown["worse_than_control"]["value"] == pytest.approx(-0.24)
+    assert "vs its control" in shown["worse_than_control"]["reason"]

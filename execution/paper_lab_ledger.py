@@ -284,9 +284,13 @@ def start_date() -> Optional[date]:
 def lab_status(now: Optional[datetime] = None) -> Dict[str, Any]:
     """Configuration and availability for the API. No account numbers here:
     those come from the ledger itself, never from configuration."""
+    from shared.market_hours import et_session_date
+
     url, reason = lab_ledger_url()
     sd = start_date()
-    today = (now or datetime.now(timezone.utc)).date()
+    # lr034: the start date is an ET session date, so "started" compares the ET
+    # date (a UTC date says "started" from 19:00 ET the evening before).
+    today = et_session_date(now or datetime.now(timezone.utc))
     return {
         "ledger": LEDGER,
         "available": url is not None,

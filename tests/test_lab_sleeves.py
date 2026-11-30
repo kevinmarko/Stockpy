@@ -624,3 +624,29 @@ def test_measured_macro_still_skips_the_regime_veto_for_lab_buys(lab, monkeypatc
     assert stressed.killSwitch and not stressed.data_unavailable
     run(lab, macro_dto=stressed)
     assert held(lab["broker"], LOSERS) == {"AAA": 25.0, "BBB": 50.0}
+
+
+# lr036 (review 2026-11-30): a partly invested target (L1's managed arm below
+# full exposure) keeps the rest in cash, in the plan and end to end.
+
+def test_plan_targets_keeps_a_partly_invested_targets_cash():
+    q, unf = ls_mod.plan_targets({"A": 0.3, "B": 0.3}, {"A": 10.0, "B": 20.0}, 1000.0)
+    assert q == {"A": 30.0, "B": 15.0} and unf == []
+    assert 30.0 * 10.0 + 15.0 * 20.0 == pytest.approx(600.0)   # 60% invested, 40% cash
+    # A name with no quote spreads its weight over the rest; the total stays 60%.
+    q, unf = ls_mod.plan_targets({"A": 0.3, "B": 0.3}, {"A": 10.0}, 1000.0)
+    assert q == {"A": 60.0} and unf == ["B"]
+
+
+def test_a_partly_invested_target_keeps_its_cash_end_to_end(lab):
+    write_target(lab["out"], LOSERS, "2026-12-31", "2027-01-04", {"AAA": 0.3, "BBB": 0.3})
+    cash0 = lab["broker"].cash
+    rep = run(lab)
+    assert rep.ran, rep.reason
+    assert held(lab["broker"], LOSERS) == {"AAA": 15.0, "BBB": 30.0}       # 1500 / 100, 1500 / 50
+    spent_on_losers = sum(o.qty * lab["broker"].quotes[o.symbol] for o in lab["broker"].orders
+                          if o.strategy_id == LOSERS)
+    assert spent_on_losers == pytest.approx(3000.0)                       # 60% of 5,000; 2,000 stays cash
+    plan = json.loads(ls_mod.plan_path(lab["out"], LOSERS, FILL).read_text())
+    assert plan["invested"] == pytest.approx(0.6) and plan["nav"] == pytest.approx(5000.0)
+    assert lab["broker"].cash == pytest.approx(cash0 - 3000.0 - 5000.0)  # EW is fully invested

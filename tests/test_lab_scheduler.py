@@ -136,9 +136,12 @@ def test_a_pass_freezes_coverage_then_the_read_then_the_window_and_guards(sched)
     assert reads and all(_flag(c, "--guard-window-start") == L9_START for c in reads)
     assert all(_flag(c, "--candidates-file") == str(out / "lab_candidates.txt") for c in calls)
     assert sum(1 for c in calls if "--freeze" in c and _flag(c, "--study") == "l5") == 1
-    # The guard log has one line per group, and the last sees all four reads.
+    # The guard log: each group's "frozen" line is written when its read
+    # freezes (it fixes the read date), then one line once L9's window exists.
     lines = [json.loads(x) for x in (out / ls.LOG_FILE).read_text().splitlines()]
-    assert [x["trigger"] for x in lines] == [f"{ls.file_name(s)} frozen" for s in ("l1", "l3", "l5", "l6", "l9")]
+    groups = ("l1", "l3", "l5", "l6")
+    expect = [t for st in groups for t in (f"{ls.file_name(st)} frozen", f"{ls.file_name(st)} lottery window")]
+    assert [x["trigger"] for x in lines] == expect + ["l9_random_lottery frozen"]
     g5 = lines[-1]["guards"]["groups"]["l5_short_term_reversal"]
     assert g5["lottery"]["measurable"] and g5["lottery"]["passes"]     # 3% > the 1% bar
     # L9's benchmark read freezes after the four readable groups.
@@ -146,6 +149,47 @@ def test_a_pass_freezes_coverage_then_the_read_then_the_window_and_guards(sched)
     assert "lottery_frozen" in _kinds(events, "l9")
     titles = [t for t, _, _ in sched["pushes"]]
     assert "Lab L5: coverage frozen" in titles and "Lab L5: read frozen" in titles and "Lab L5: guards" in titles
+
+
+def test_a_failed_l9_window_neither_blocks_nor_moves_a_groups_read_date(sched):
+    """lr031: the read date (lab_eligibility.read_date: the first "<group>
+    frozen" guard-log line) is written when the read freezes, before and
+    independent of L9's window. Before the fix a failed window held the line
+    back to a later pass, which could move a group's start by a month."""
+    from execution import lab_eligibility as le
+
+    class WindowFails(FakeRunner):
+        def __call__(self, argv):
+            if _flag(argv, "--lottery-window-for"):
+                self.calls.append(list(argv))
+                print("boom")
+                return 1
+            return super().__call__(argv)
+
+    runner = WindowFails(sched["out"])
+    events = sched["make"](runner=runner).run_pass()
+    out = sched["out"]
+    for st in ("l1", "l5"):
+        assert lab_guards.frozen_path(out, ls.file_name(st)).exists()
+        assert not (out / "lab_studies" / "l9_windows" / f"{ls.file_name(st)}.json").exists()
+        assert le.read_date(out, ls.file_name(st)) == (date(2026, 11, 30), le.GUARDS_LOG)
+    assert "error" in _kinds(events, "l1")
+    # A later pass whose window succeeds does not move the date, and adds the guard line once.
+    later = NOW + timedelta(days=3)
+    sched["make"](now_utc=later).run_pass()
+    for st in ("l1", "l5"):
+        assert le.read_date(out, ls.file_name(st)) == (date(2026, 11, 30), le.GUARDS_LOG)
+        assert (out / "lab_studies" / "l9_windows" / f"{ls.file_name(st)}.json").exists()
+    triggers = [json.loads(x)["trigger"] for x in (out / "lab_studies" / ls.LOG_FILE).read_text().splitlines()]
+    assert triggers.count("l1_momentum frozen") == 1
+    assert triggers.count("l1_momentum lottery window") == 1
+
+
+def test_the_draft_note_is_dated_by_the_et_date():
+    """lr021: NOW is 2026-12-01 02:30 UTC, i.e. 2026-11-30 21:30 ET. The note
+    (read_date's fallback) carries the ET date, not the UTC one."""
+    text = ls.draft_note("l1", {"data": {}}, {}, Path("x.json"), NOW)
+    assert text.startswith("- 2026-11-30 (backtest read")
 
 
 def test_a_second_pass_reruns_and_pushes_nothing(sched, monkeypatch):

@@ -369,7 +369,28 @@ class Scheduler:
             self.emit(Event(study, "error", f"the read did not freeze (exit {code}); retried next pass"))
             return False
         self.emit(Event(study, "read_frozen", read_summary(rep or {}), str(self.read_path(study))))
+        # The read date (execution/lab_eligibility.py::read_date reads the first
+        # "<file> frozen" line) is fixed in the pass that froze the read, never
+        # later: a failed L9 window must not hold back or move a group's start.
+        try:
+            if not self.has_trigger(f"{file_name(study)} frozen"):
+                self.log_guards(f"{file_name(study)} frozen")
+        except Exception as exc:  # noqa: BLE001 -- finish_group logs it again if this failed
+            logger.error("%s: guard log line at freeze failed: %s", study, exc, exc_info=True)
         return True
+
+    def has_trigger(self, trigger: str) -> bool:
+        """Whether the guard log already holds a line with ``trigger``."""
+        try:
+            for line in (self.studies_dir / LOG_FILE).read_text(encoding="utf-8").splitlines():
+                try:
+                    if json.loads(line).get("trigger") == trigger:
+                        return True
+                except (ValueError, AttributeError):
+                    continue
+        except FileNotFoundError:
+            return False
+        return False
 
     def freeze_window(self, study: str) -> bool:
         """L9's distribution over this group's window, write-once."""
@@ -412,7 +433,11 @@ class Scheduler:
             return
         if not self.freeze_window(study):
             return
-        guards = self.log_guards(f"{file_name(study)} frozen")
+        frozen_trigger = f"{file_name(study)} frozen"
+        # The freeze line was written when the read froze (freeze_read); this
+        # line carries the guards once L9's window for the group exists.
+        guards = self.log_guards(f"{file_name(study)} lottery window" if self.has_trigger(frozen_trigger)
+                                 else frozen_trigger)
         rep, _ = lab_guards.read_frozen(self.output_dir, file_name(study))
         g = (guards.get("groups") or {}).get(file_name(study)) or {}
         text = draft_note(study, rep or {}, g, self.read_path(study), self.now_utc)
@@ -527,8 +552,12 @@ def guard_summary(g: Dict[str, Any]) -> str:
 
 
 def draft_note(study: str, rep: Dict[str, Any], g: Dict[str, Any], path: Path, now_utc: datetime) -> str:
+    """The draft dated note, dated by the pass's ET date (lr021: the lab's dates
+    are ET dates, and ``lab_eligibility.read_date`` falls back to this date)."""
+    from shared.market_hours import et_session_date
+
     data = rep.get("data") or {}
-    return (f"- {now_utc.date().isoformat()} (backtest read, frozen by scripts/lab_scheduler.py): "
+    return (f"- {et_session_date(now_utc).isoformat()} (backtest read, frozen by scripts/lab_scheduler.py): "
             f"`python -m scripts.lab_backtest --study {study} --freeze`, data {data.get('start')} to "
             f"{data.get('end')}, comparison from {rep.get('comparison_start')}. Frozen file: "
             f"`{path}`.\n  {read_summary(rep)}.\n  Guards: {guard_summary(g)}.\n")
