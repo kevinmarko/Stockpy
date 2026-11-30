@@ -314,7 +314,10 @@ class TestBackfillEqualsLiveCode:
 @pytest.fixture
 def backfill_ledger(tmp_path):
     db = _new_ledger(tmp_path)
-    _bars(db, "GOOD", [("2026-08-06", 19.0), ("2026-08-07", 20.0), ("2026-08-10", 21.0), ("2026-08-11", 22.0)])
+    # 2026-08-24 is the 10-business-day due date of the 08-10 keys; its close
+    # equals the siblings' stored actual (23.0), i.e. one price scale.
+    _bars(db, "GOOD", [("2026-08-06", 19.0), ("2026-08-07", 20.0), ("2026-08-10", 21.0), ("2026-08-11", 22.0),
+                       ("2026-08-24", 23.0)])
     _bars(db, "LOW", [("2026-08-10", 0.8)])
     # GOOD: after-close cycle on 08-10 (matured siblings), pre-open cycle on
     # 08-11 (pending), an existing naive on 08-07.
@@ -348,6 +351,29 @@ class TestBackfillPlan:
         assert math.isnan(pre.actual_price)  # siblings pending -> pending
         assert s["skipped"]["no_bar"] == 1 and s["skipped"]["sub_dollar"] == 1
         assert s["skipped"]["today_or_later"] == 1
+
+    def test_naive_is_measured_in_the_siblings_price_scale(self, tmp_path):
+        """w012: bars are re-adjusted today (a later dividend scaled every
+        stored close by 0.9) while the siblings' actual (23.0) is in the old
+        scale. naive_price must move into that scale, so the naive error is the
+        within-series move, not that move plus the dividend gap."""
+        db = _new_ledger(tmp_path)
+        # Old scale: origin 20.0 -> due 23.0. Today's series: x0.9.
+        _bars(db, "DIV", [("2026-08-10", 18.0), ("2026-08-24", 20.7)])
+        _row(db, "DIV", "arima", 10, AFTER_CLOSE, 21.0, 23.0)
+        rows, s, _ = _plan(db)
+        r = rows.iloc[0]
+        assert r["actual_price"] == 23.0
+        assert r["forecast_price"] == pytest.approx(20.0)  # 18.0 * (23.0 / 20.7)
+        assert r["squared_error"] == pytest.approx((23.0 - 20.0) ** 2)
+        assert s["skipped"]["no_due_bar_scale"] == 0
+
+    def test_matured_key_without_a_due_date_bar_is_skipped_and_reported(self, tmp_path):
+        db = _new_ledger(tmp_path)
+        _bars(db, "NODUE", [("2026-08-10", 18.0)])  # nothing at/near 2026-08-24
+        _row(db, "NODUE", "arima", 10, AFTER_CLOSE, 21.0, 23.0)
+        rows, s, _ = _plan(db)
+        assert rows.empty and s["skipped"]["no_due_bar_scale"] == 1
 
     def test_stale_bar_is_skipped(self, tmp_path):
         db = _new_ledger(tmp_path)

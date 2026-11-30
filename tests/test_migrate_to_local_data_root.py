@@ -381,3 +381,83 @@ class TestMissingSourceSkippedWithoutError:
 
         exit_code = migrate.main(["--apply", "--verify"])
         assert exit_code == 0
+
+
+# ---------------------------------------------------------------------------
+# w005: the DB and its -wal/-shm are one unit
+# ---------------------------------------------------------------------------
+
+
+class TestDbAndSidecarsAreOneUnit:
+    def _plan(self, repo_root, local_root):
+        items = migrate.build_items(repo_root, local_root)
+        for item in items:
+            migrate.compute_action(item)
+        return items
+
+    def test_stale_wal_is_not_moved_next_to_a_live_db_that_was_skipped(self, tmp_path):
+        repo_root = tmp_path / "repo"
+        local_root = tmp_path / "local"
+        repo_root.mkdir()
+        local_root.mkdir()
+        # The repo-root stray DB leaves a WAL behind; the live DB already sits
+        # at the destination (so the main file is skipped), with no WAL there.
+        (repo_root / "quant_platform.db").write_bytes(b"stray-db")
+        (repo_root / "quant_platform.db-wal").write_bytes(b"stale-wal")
+        (repo_root / "quant_platform.db-shm").write_bytes(b"stale-shm")
+        (local_root / "quant_platform.db").write_bytes(b"live-db")
+
+        items = self._plan(repo_root, local_root)
+        by_label = {i.label: i for i in items if i.pair_id == "quant_platform_db"}
+        assert by_label["quant_platform.db"].action == "skip_dest_exists"
+        assert by_label["quant_platform.db-wal"].action == "skip_main_not_moved"
+        assert by_label["quant_platform.db-shm"].action == "skip_main_not_moved"
+
+        migrate.apply_items(items)
+        assert not (local_root / "quant_platform.db-wal").exists()
+        assert not (local_root / "quant_platform.db-shm").exists()
+        assert (local_root / "quant_platform.db").read_bytes() == b"live-db"
+        assert (repo_root / "quant_platform.db-wal").read_bytes() == b"stale-wal"
+
+    def test_orphan_wal_without_a_source_db_is_not_moved(self, tmp_path):
+        repo_root = tmp_path / "repo"
+        local_root = tmp_path / "local"
+        repo_root.mkdir()
+        (repo_root / "quant_platform.db-wal").write_bytes(b"orphan")
+        items = self._plan(repo_root, local_root)
+        migrate.apply_items(items)
+        assert not (local_root / "quant_platform.db-wal").exists()
+        assert (repo_root / "quant_platform.db-wal").exists()
+
+    def test_sidecars_stay_when_the_main_move_fails(self, tmp_path, monkeypatch):
+        repo_root = tmp_path / "repo"
+        local_root = tmp_path / "local"
+        repo_root.mkdir()
+        for suffix in ("", "-wal", "-shm"):
+            (repo_root / f"quant_platform.db{suffix}").write_bytes(b"x" + suffix.encode())
+        items = self._plan(repo_root, local_root)
+
+        real_move = migrate._move_file
+
+        def _fail_main(source, dest):
+            if source.name == "quant_platform.db":
+                raise OSError("disk full")
+            real_move(source, dest)
+
+        monkeypatch.setattr(migrate, "_move_file", _fail_main)
+        migrate.apply_items(items)
+        assert not (local_root / "quant_platform.db-wal").exists()
+        assert not (local_root / "quant_platform.db-shm").exists()
+        assert (repo_root / "quant_platform.db-wal").exists()
+
+    def test_whole_unit_moves_together_when_the_destination_is_free(self, tmp_path):
+        repo_root = tmp_path / "repo"
+        local_root = tmp_path / "local"
+        repo_root.mkdir()
+        for suffix in ("", "-wal", "-shm"):
+            (repo_root / f"quant_platform.db{suffix}").write_bytes(b"v" + suffix.encode())
+        items = self._plan(repo_root, local_root)
+        migrate.apply_items(items)
+        for suffix in ("", "-wal", "-shm"):
+            assert (local_root / f"quant_platform.db{suffix}").exists()
+            assert not (repo_root / f"quant_platform.db{suffix}").exists()

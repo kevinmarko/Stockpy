@@ -78,7 +78,7 @@ forecast-math half plus one directly-coupled options-engine regression the fix s
   `settings.FORECAST_TRACKER_DUE_DATE_LOOKUP_ENABLED` (default `True` in production; the test suite's
   own `conftest.py` autouse fixture disables it so a bare unit test's `ForecastTracker` never reaches a
   live `HistoricalStore`/network path). A historic-repair script
-  (`scripts/repair_forecast_errors_horizon.py`) amends the `forecast_errors` table's `actual_price`/
+  (`scripts/repair_forecast_errors_horizon.py`, **retired 2026-11 to `legacy/scripts/`**: it re-adjusted actuals from today's bars and ignored `unscorable_reason`; use `scripts/score_pending_forecasts.py` and `scripts/rescore_forecast_ledger.py`, see `audit_group_g_scripts_2026_11.md`) amended the `forecast_errors` table's `actual_price`/
   `squared_error` columns from real closes without discarding the 2.36M already-recorded rows.
 - **F6:** `forecast_from_hw_fit` now returns `float('nan')` on fit failure, matching ARIMA's sibling.
   `generate_forecast`'s existing `if h_res > 0` admission check then excludes it from the blend and
@@ -166,9 +166,10 @@ Fixed: `get_sizing_multiplier` now explicitly checks `np.isfinite(prob)` first a
 Live database state (`~/.stockpy_local/quant_platform.db`, read-only inspection):
 `forecast_errors` holds 2,362,035 rows, 379,606 actualized, spanning 2026-07-10 → 2026-09-06.
 h=60 and h=90 have zero actualized rows across every model, so those horizons have never had skill data at all.
-See `scripts/repair_forecast_errors_horizon.py --dry-run` for the current-state repair report; the
-operator (not the agent — matching the precedent in
-`docs/known_issues/pr872_live_db_test_contamination_2026.md`) runs `--apply` after a `sqlite3
+The repair script that used to produce the current-state report
+(`scripts/repair_forecast_errors_horizon.py`) is retired (`legacy/scripts/`); `scripts/rescore_forecast_ledger.py`
+(dry run by default) and `scripts/score_pending_forecasts.py` replace it. The operator (not the agent — matching the
+precedent in `docs/known_issues/pr872_live_db_test_contamination_2026.md`) runs `--write` after a `sqlite3
 ".backup"` snapshot.
 
 ### Bug Specifics
