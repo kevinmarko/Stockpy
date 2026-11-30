@@ -1,7 +1,10 @@
 # Sentiment audit table stored ~45 copies of every document (2026-11)
 
-**Status: Fixed (2026-11-22)** for new writes. A one-off cleanup of the existing rows
-(`scripts/dedupe_sentiment_audit.py --apply`) is the operator's to run.
+**Status: Fixed (2026-11-22)** for new writes; **old rows already cleaned (confirmed 2026-11-30).**
+The operator's dry run of `scripts/dedupe_sentiment_audit.py` on the live DB on 2026-11-30 reported
+46,472 rows = 46,472 distinct documents, 0 duplicate rows, 0 RAG-referenced rows to keep and 0 rows
+to stamp: nothing is left to remove, so `--apply` is not needed. A week of cycles after the fix added
+no copies, so the UNIQUE `doc_key` is holding.
 
 ## Symptom
 

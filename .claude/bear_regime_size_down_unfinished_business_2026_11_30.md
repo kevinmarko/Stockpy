@@ -11,19 +11,7 @@ itself) and `docs/RUNBOOK.md` §3.6 (rollback: `HMM_REGIME_GATE_MODE=block`, no 
 
 ## 1. Still open
 
-### 1.1 Sentiment-audit dedupe was never confirmed (owner: operator; unverified)
-- **Origin:** sub-session "Daemon code review and bottlenecks (fork)" merged PR #1279 and ended with:
-  *"peer session will run the sentiment dedupe dry run and `--apply` after the daemon restarts"*.
-  `docs/known_issues/sentiment_audit_duplicate_rows_2026_11.md` says the cleanup of old rows is
-  the operator's. No document records that it ran.
-- **State:** new writes are fixed (UNIQUE `doc_key` + `INSERT OR IGNORE`). Old rows (~1.2M rows for
-  ~26.6k documents) stay until the script runs.
-- **To do (on the Mac):** back up the DB, stop the daemon, then
-  `python scripts/dedupe_sentiment_audit.py` (dry run: counts only), read the counts, then
-  `python scripts/dedupe_sentiment_audit.py --apply`, restart. The script does not `VACUUM`.
-  If the dry run reports nothing to remove, it was already done: record that in the known-issue doc.
-
-### 1.2 The agentic preflight has never run with `size_down` on a real queue (unverified)
+### 1.1 The agentic preflight has never run with `size_down` on a real queue (unverified)
 - **What was proven:** unit tests (`tests/test_bear_regime_size_down.py`,
   `tests/test_agentic_preflight_regime_check.py`) and a live pipeline cycle on 2026-11-23.
 - **What was not:** on 2026-11-23 the queue was empty (the BUY sizes were 0), so the
@@ -38,7 +26,7 @@ itself) and `docs/RUNBOOK.md` §3.6 (rollback: `HMM_REGIME_GATE_MODE=block`, no 
 - **To do:** after the next queue with a non-zero BUY, open the newest
   `~/.stockpy_local/output/agentic/<run_id>/preflight.json` and confirm the points above.
 
-### 1.3 Paper-outcome review of the size-down entries has not been done
+### 1.2 Paper-outcome review of the size-down entries has not been done
 - **First entries:** MFIN and WTM, opened 2026-11-23 at 0.25 % of paper equity each (the first
   pipeline trades under the new rule). No outcome has been checked since.
 - **Baseline for context (2026-11-23, before those trades):** 31 closed `main_pipeline` trades, win
@@ -80,11 +68,12 @@ happens if only one is switched off. Decide, then add a short "who owns what" ta
 | Spawned task "Fix failing SPY sleeve forward-test tests" (two sleeve tests + a TensorFlow lazy-import test red in `make local-ci`) | Fixed by #1301 ("forward-test clock, TF skip vs sys.modules stub, leaked settings override"). On 2026-11-30, `tests/test_strategy_forward_test.py`: 61 passed. The TF test is skipped where TensorFlow isn't installed. |
 | "Feature freeze ends at the operator's call" (31 of 30 trades on 2026-11-23) | Operator ended it: #1348, wording #1391, cockpit tile now "Paper track record" (#1393). |
 | "Robinhood queue sized 0 because the real-money Kelly sample is empty" | Superseded: #1371 (operator sign-off 2026-11-25) composes regime x meta-label through `size_position`, with a cold-start fallback and the bear size-down applied once. Real-money sizes changed; tables are in `docs/known_issues/advisory_invented_macro_defaults_2026_11.md`. |
+| Sentiment-audit dedupe (handed to the operator after #1279) | Dry run on the live Mac, 2026-11-30: 46,472 rows = 46,472 distinct documents, 0 duplicates, 0 rows to stamp. Already clean; `--apply` not needed. Recorded in the known-issue doc. |
 | Local-CI table promised in #1325's description | Posted on the PR on 2026-11-23: every step PASS (offline 793 s, slow, webapp, bandit, pip-audit). |
 | Scheduled reminders (daemon cycle check 2026-11-20, agentic rehearsal check 2026-11-23, HMM `as_of` check) | All fired and were answered in session; nothing pending. |
 
 ## 5. Limits of this audit
-- The Mac (`kevins-mac-mini`) had not reconnected, so 1.1 and 1.2 are unverified live.
+- The Mac had not reconnected when this was written, so 1.1 (agentic preflight) is unverified live. The dedupe was later confirmed by the operator's dry run.
 - The sub-session list returned only two child records (a code-review fork, archived; and an idle
   session with no activity) while reporting more pages. Other child sessions may exist that this
   file does not cover.
