@@ -111,12 +111,13 @@ LAB_STUDIES: Tuple[LabStudy, ...] = (
         "the full 2005 to 2026 backtest, and 12 months of paper days",
     ),
     LabStudy(
+        # Operator OK of 2026-11-30 (the study file's dated note of that day): built; it paper trades only
+        # if both arms pass the gate and the IC gate passes. Its start follows the default dates-move
+        # rule (amendment of 2026-11-30, item 2); the reads below move with it, earlier or later.
         "L2", "l2_ml_ranker", "a gradient-boosted ranker on a stacked monthly panel",
         "docs/experiments/l2_ml_ranker.md", STATUS_REGISTERED, "2026-11-25",
         (LabArm("blend", ROLE_CONTROL), LabArm("gbm", ROLE_TREATMENT)),
-        "lab/l2_ml_ranker/blend", "Planned start 2027-02-01",
-        "The model is a new ML model entry (`lgbm_ranker_panel`), so phase 4 builds it only after the "
-        "operator's OK.",
+        "lab/l2_ml_ranker/blend", "only if both arms pass the gate and the IC gate passes", None,
         "2027-02-01", "2027-05-03", "2028-02-01",
         "120 walk-forward months, and 12 months of paper days",
     ),

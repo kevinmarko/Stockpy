@@ -122,6 +122,14 @@ ARMS: Dict[str, ArmSpec] = {
     "lab/control/random": ArmSpec("price", "random", "monthly"),
 }
 
+# --- L2 (ML ranker; operator OK 2026-11-30), appended so the entries above stay
+# untouched. Its family refits the walk-forward models from the from2009 bars
+# (validation/lab_ml_ranker.py), the same function the read runs.
+FAMILIES["l2"] = ("l2", "from2009")
+ARMS["lab/l2_ml_ranker/blend"] = ArmSpec("l2", "blend", "monthly")
+ARMS["lab/l2_ml_ranker/gbm"] = ArmSpec("l2", "gbm", "monthly")
+# --- end L2
+
 Schedule = Dict[pd.Timestamp, Dict[str, float]]
 #: L3's extra inputs for the names ever in its universe: (EDGAR facts, fundamentals rows, sector map).
 L3Loader = Callable[[Sequence[str]], Tuple[Dict[str, pd.DataFrame], Dict[str, pd.DataFrame], Dict[str, str]]]
@@ -133,7 +141,8 @@ L3Loader = Callable[[Sequence[str]], Tuple[Dict[str, pd.DataFrame], Dict[str, pd
 
 def family_schedules(family: str, data: Dict[str, Any], exclusions: Iterable[str], exclusions_sha: Optional[str],
                      cost_model: Any, *, extra_sessions: Sequence[Any] = (), vix: Optional[pd.Series] = None,
-                     l3_loader: Optional[L3Loader] = None) -> Dict[str, Any]:
+                     l3_loader: Optional[L3Loader] = None, l2_loader: Optional[L3Loader] = None,
+                     l2_params: Any = None) -> Dict[str, Any]:
     """One family's schedules (fill day -> target weights), its calendar, its
     universe and each signal day's ``UniverseResult``, built by the same
     functions ``scripts/lab_backtest.py`` uses for the frozen reads."""
@@ -171,6 +180,26 @@ def family_schedules(family: str, data: Dict[str, Any], exclusions: Iterable[str
             sector_of, cost_model, sleeve_cash=bt.SLEEVE_CASH, min_start=pd.Timestamp(bt.L3_STUDY_START),
             coverage_only=True)
         schedules = {"quality": built["schedules"]["quality"], "multifactor": built["schedules"]["multifactor"]}
+    elif family == "l2":
+        from validation import lab_ml_ranker
+
+        if l2_loader is None:
+            raise ValueError("the l2 family needs its EDGAR ratio frames, fundamentals and sectors (l2_loader)")
+        u = bt.l2_universe(data, exclusions, exclusions_sha, extra_sessions=extra_sessions, results_out=results)
+        cal = u["calendar"]
+        frames, fundamentals, sector_of = l2_loader(u["members"])
+        # Fail closed (l2_ml_ranker.md item 12): a partial fetch or a failed fit
+        # raises, so no target is built from it; the pass retries.
+        problems = bt.l2_input_problems(u, data, frames, fundamentals, sector_of)
+        if problems:
+            raise lab_ml_ranker.L2DataError("; ".join(problems))
+        built = lab_ml_ranker.build_l2_books(
+            data["adj_close"].reindex(cal), data["raw_close"].reindex(cal), u["universe"], fundamentals,
+            {k: v for k, v in frames.items() if v is not None}, sector_of, cost_model,
+            sleeve_cash=bt.SLEEVE_CASH, params=l2_params or lab_ml_ranker.L2Params(), schedules_only=True)
+        schedules = {"blend": built["schedules"]["blend"], "gbm": built["schedules"]["gbm"]}
+        extras["l2_fits"] = built["fits"]
+        extras["l2_model_strings"] = built["model_strings"]
     else:
         raise ValueError(f"unknown family {family!r}")
     return {"family": family, "calendar": cal, "universe": u["universe"], "diagnostics": u["diagnostics"],
@@ -338,6 +367,17 @@ class SleeveBuilder:
     guards_fn: Optional[Callable[[Path], Mapping[str, Any]]] = None
     vix_reader: Optional[Callable[[], pd.Series]] = None
     fundamentals_reader: Optional[Callable[[Sequence[str]], Dict[str, pd.DataFrame]]] = None
+    #: L2's strict EDGAR fetcher (a failure raises; scripts/lab_backtest.py::edgar_fetch_l2_facts).
+    l2_facts_fetch: Callable[[str], pd.DataFrame] = bt.edgar_fetch_l2_facts
+    #: L2's constants (None = the registered ``L2Params()``; tests pass smaller ones).
+    l2_params: Any = None
+    #: L2 amendment item 4: a live retrain runs only under the LightGBM version
+    #: its frozen read was fitted with, and every live fit is recorded in the
+    #: ``lgbm_ranker_panel`` registry. A rehearsal turns both off.
+    l2_require_pin: bool = True
+    l2_record_fits: bool = True
+    l2_records_dir: Optional[Path] = None
+    l2_registry_path: Optional[Path] = None
     events: List[le.Event] = field(default_factory=list)
 
     # -- plumbing --------------------------------------------------------
@@ -393,6 +433,26 @@ class SleeveBuilder:
             return facts, fundamentals, sector_of
         return load
 
+    def _l2_loader(self, end: str) -> L3Loader:
+        """L2's inputs for the names ever in its universe: strict EDGAR ratio
+        frames (a failed fetch is None, never cached), the fundamentals rows with
+        fundamentals rows L3's quality inputs read (read-only) and the sector map."""
+        def load(members: Sequence[str]):
+            frames = bt.load_symbol_cache(list(members), self.l2_facts_fetch,
+                                          self.cache_dir / f"l2_facts_{end}.pkl", kind=bt.L2_FACTS_KIND,
+                                          as_of=end, keep=lambda v: v is not None)
+            if self.fundamentals_reader is not None:
+                fundamentals = self.fundamentals_reader(members)
+            else:
+                conn = bt.connect_readonly(self.db or bt.default_db_path())
+                try:
+                    fundamentals = bt.read_l2_fundamentals(conn, members)
+                finally:
+                    conn.close()
+            sector_of = self.sector_of if self.sector_of is not None else bt.default_sector_map()
+            return frames, fundamentals, sector_of
+        return load
+
     def load_family(self, family: str, end: date, nxt: date, *, symbols: List[str], exclusions: set,
                     ex_sha: Optional[str]) -> Optional[Dict[str, Any]]:
         """Bars from the family's registered start to ``end`` (the reads' cache
@@ -412,10 +472,58 @@ class SleeveBuilder:
                                            "retried next pass")
                 return None
         vix = self._vix() if family == "l1" else None
+        if family == "l2" and self.l2_require_pin and not self._l2_version_ok():
+            return None
         fam = family_schedules(family, data, exclusions, ex_sha, self.cost_model, extra_sessions=[nxt], vix=vix,
-                               l3_loader=self._l3_loader(e, symbols) if family == "l3" else None)
+                               l3_loader=self._l3_loader(e, symbols) if family == "l3" else None,
+                               l2_loader=self._l2_loader(e) if family == "l2" else None, l2_params=self.l2_params)
         fam["data_end"] = e
+        if family == "l2" and self.l2_record_fits and not self.dry_run and not self._l2_record(fam):
+            return None
         return fam
+
+    # -- L2 (amendment item 4): the pinned LightGBM version and the registry --
+    def _l2_frozen_model(self) -> Dict[str, Any]:
+        path = self.output_dir / le.STUDIES_DIRNAME / "l2_ml_ranker_backtest.json"
+        try:
+            return dict((json.loads(path.read_text(encoding="utf-8")).get("model") or {}))
+        except Exception:  # noqa: BLE001 -- no readable read: no pin, so no retrain
+            return {}
+
+    def _l2_version_ok(self) -> bool:
+        """True when the installed LightGBM is the frozen read's; else an error
+        event and no L2 target (fail closed)."""
+        from validation import lab_ml_ranker
+
+        pin = self._l2_frozen_model().get("lightgbm_version")
+        have = lab_ml_ranker.lightgbm_version()
+        if pin is None or have is None or str(pin) != str(have):
+            self.emit("error", "l2", f"LightGBM {have} is not the frozen read's pinned {pin}: no L2 target built "
+                                     "(fail closed; l2_ml_ranker.md amendment item 4)")
+            return False
+        return True
+
+    def _l2_record(self, fam: Mapping[str, Any]) -> bool:
+        """Record every live fit write-once; False (with an error event, so no
+        target is written) when the registry cannot be written."""
+        from ml import lgbm_ranker_panel_registry as reg
+        from validation import lab_ml_ranker
+
+        params = self.l2_params or lab_ml_ranker.L2Params()
+        try:
+            out = reg.record_fits(fam["extras"]["l2_fits"], fam["extras"]["l2_model_strings"],
+                                  params=params.lgbm_params(), features=lab_ml_ranker.FEATURES, source="live",
+                                  bars_end=fam.get("data_end"), recorded_at=self.now_utc.isoformat(),
+                                  cv_dsr=(self._l2_frozen_model().get("cv") or {}).get("dsr"),
+                                  records_dir=self.l2_records_dir, registry_path=self.l2_registry_path)
+        except Exception as exc:  # noqa: BLE001 -- fail closed: no target without its registry record
+            self.emit("error", "l2", f"lgbm_ranker_panel registry not written ({exc}): no L2 target built")
+            return False
+        for d in out["drift"]:
+            self.emit("l2_model_drift", "l2", f"retrain {d['retrain_day']}: model {d['model_sha256'][:16]} differs "
+                                              f"from the recorded {', '.join(x[:16] for x in d['other_sha256'])} "
+                                              "(both kept)", push=False)
+        return True
 
     # -- the pass --------------------------------------------------------
     def run(self) -> List[le.Event]:
@@ -764,7 +872,8 @@ def rehearse(signal_day: date, out_dir: Path, *, output_dir: Path, cache_dir: Pa
              is_trading_day: Optional[le.TradingDayFn] = None, vix_reader: Optional[Callable[[], pd.Series]] = None,
              facts_fetch: Callable[[str], pd.DataFrame] = bt.edgar_fetch_facts,
              fundamentals_reader: Optional[Callable[[Sequence[str]], Dict[str, pd.DataFrame]]] = None,
-             sector_of: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+             sector_of: Optional[Dict[str, str]] = None,
+             l2_facts_fetch: Optional[Callable[[str], pd.DataFrame]] = None, l2_params: Any = None) -> Dict[str, Any]:
     """Every C1 arm's target for ``signal_day`` (its bars end that day), into
     ``out_dir``; eligibility is ignored. Refuses an ``out_dir`` inside
     ``OUTPUT_DIR/lab_sleeves``."""
@@ -775,7 +884,9 @@ def rehearse(signal_day: date, out_dir: Path, *, output_dir: Path, cache_dir: Pa
     b = SleeveBuilder(output_dir=out_dir, cache_dir=cache_dir, now_utc=datetime.now(timezone.utc),
                       candidates_file=lambda: candidates, exclusions_file=lambda: exclusions, db=db,
                       fetch=fetch, cost_model=cost_model, is_trading_day=is_trading_day, vix_reader=vix_reader,
-                      facts_fetch=facts_fetch, fundamentals_reader=fundamentals_reader, sector_of=sector_of)
+                      facts_fetch=facts_fetch, fundamentals_reader=fundamentals_reader, sector_of=sector_of,
+                      l2_facts_fetch=l2_facts_fetch or bt.edgar_fetch_l2_facts, l2_params=l2_params,
+                      l2_require_pin=False, l2_record_fits=False)
     ok = b.is_trading_day(signal_day)
     if not ok:
         raise ValueError(f"{signal_day} is not an NYSE session")
@@ -784,6 +895,8 @@ def rehearse(signal_day: date, out_dir: Path, *, output_dir: Path, cache_dir: Pa
     summary: Dict[str, Any] = {"signal_day": signal_day.isoformat(), "fill_day": nxt.isoformat(),
                                "out_dir": str(out_dir), "arms": {}}
     families = [f for f in ("price", "l1", "l3") if not (f == "l3" and skip_l3)]
+    if not skip_l3:
+        families.append("l2")  # L2 (operator OK 2026-11-30); like L3 it fetches EDGAR facts
     for family in families:
         try:
             fam = b.load_family(family, signal_day, nxt, symbols=symbols, exclusions=excl, ex_sha=ex_sha)
@@ -860,7 +973,7 @@ def build_parser() -> argparse.ArgumentParser:
                       help="build every arm's target for this signal day into a scratch folder")
     p.add_argument("--dry-run", action="store_true", help="with --run: compute, write and push nothing")
     p.add_argument("--out", type=Path, default=None, help="--rehearse: the scratch folder")
-    p.add_argument("--skip-l3", action="store_true", help="--rehearse: leave out L3 (EDGAR fetches)")
+    p.add_argument("--skip-l3", action="store_true", help="--rehearse: leave out L3 and L2 (EDGAR fetches)")
     p.add_argument("--output-dir", type=Path, default=None)
     p.add_argument("--cache-dir", type=Path, default=None)
     p.add_argument("--db", type=Path, default=None)

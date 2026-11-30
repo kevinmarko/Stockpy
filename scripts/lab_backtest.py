@@ -944,6 +944,282 @@ def run_price_study(study: str, data: Dict[str, Any], u: Dict[str, Any], cost_mo
 
 
 # ---------------------------------------------------------------------------
+# Study L2: the ML ranker (validation/lab_ml_ranker.py). Registered on the
+# operator's OK of 2026-11-30; every rule is an item of the dated note of that
+# day in docs/experiments/l2_ml_ranker.md. Appended as its own block so the
+# entries above stay untouched (as L9's are, and held #1568's L4).
+#
+# Same candidates, bars (the from2009 family L3 and L8 use), monthly
+# point-in-time universe, costs, read and gate as L1. Its extra inputs are the
+# point-in-time ``fundamentals_history`` rows L3 reads (for L3's quality
+# inputs), the sector snapshot, and EDGAR companyfacts fetched by a STRICT
+# loader (a fetch that failed is a failure, never an empty answer, so a read
+# never freezes on a partial fetch: item 12): book-to-market reads them on L8's
+# market-value path (amendment item 1), and L3's quality ratios are derived
+# from them. The read adds the IC gate (the study's "Extra gate before any
+# paper cash"), the coverage floor (amendment item 3), the model's fit
+# diagnostics, and on ``--freeze`` a registry record of every fit
+# (``ml/lgbm_ranker_panel_registry.py``, amendment item 4). ``--coverage-only``
+# computes no label, no return and no fit, and records nothing.
+# ---------------------------------------------------------------------------
+STUDIES += ("l2",)
+STUDY_FILES["l2"] = "l2_ml_ranker"
+DEFAULT_STARTS["l2"] = "2009-01-01"
+COVERAGE_STUDIES += ("l2",)
+#: The cache kind of L2's strict, trimmed EDGAR companyfacts (never L3's or L8's file).
+L2_FACTS_KIND = "edgar_l2_companyfacts"
+
+
+def l2_universe(data: Dict[str, Any], exclusions: Iterable[str], exclusions_sha: Optional[str],
+                rule: UniverseRule = UniverseRule(), *, extra_sessions: Iterable[Any] = (),
+                results_out: Optional[Dict[pd.Timestamp, Any]] = None) -> Dict[str, Any]:
+    """L2's calendar, monthly signal days and point-in-time universe: from the
+    first month end with a full universe window and 252 sessions of history
+    (as L1's), with no SPY price-level requirement (L2 has no crash filter)."""
+    calendar = lab_calendar(data, extra_sessions)
+    first_ok = calendar[min(len(calendar) - 1, max(rule.window, 252))]
+    signals = lab_books.month_end_signal_days(calendar, start=first_ok)
+    universe, diag = lab_books.pit_universe(
+        data["raw_close"], data["raw_volume"], calendar, signals,
+        rule=rule, exclusions=exclusions, exclusions_sha256=exclusions_sha, results_out=results_out,
+    )
+    members = sorted({m for v in universe.values() for m in v})
+    return {"calendar": calendar, "signals": signals, "universe": universe, "diagnostics": diag,
+            "members": members, "rule": rule, "exclusions_sha256": exclusions_sha}
+
+
+def edgar_fetch_l2_facts(symbol: str) -> Dict[str, Any]:
+    """One symbol's EDGAR companyfacts, trimmed to the concepts L2 reads
+    (``lab_ml_ranker.trim_l2_companyfacts``: L3's quality concepts, book
+    equity, L8's share counts), fetched STRICTLY through
+    ``data/edgar_fundamentals.py`` (its SEC throttle): a definite answer that
+    the symbol has no CIK or no XBRL facts (HTTP 404) is ``{}``, a data gap;
+    anything else that goes wrong raises, so ``load_symbol_cache`` records a
+    failure and the read refuses to freeze (``l2_ml_ranker.md`` item 12)."""
+    import urllib.error
+
+    from data import edgar_fundamentals as ef
+    from validation.lab_ml_ranker import trim_l2_companyfacts
+
+    sym = str(symbol).upper()
+    cik = ef.get_cik(sym)
+    if not cik:
+        # get_cik answers None both for an unknown symbol and when the SEC
+        # ticker map could not be loaded; only the first is a definite answer.
+        if not ef._cik_cache:
+            raise RuntimeError("the SEC ticker map is unavailable")
+        return {}
+    try:
+        payload = ef._http_get(ef.SEC_FACTS_URL_TEMPLATE.format(cik=cik))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return {}
+        raise
+    return trim_l2_companyfacts(json.loads(payload.decode("utf-8")))
+
+
+def read_l2_fundamentals(conn: sqlite3.Connection, symbols: Iterable[str]) -> Dict[str, pd.DataFrame]:
+    """:func:`read_fundamentals`'s rows (L3's quality inputs). Unlike that
+    reader it raises when the table cannot be read, so an unreadable table is a
+    failed input, never "no rows" (item 12). An empty table is not refused
+    here: the coverage floor decides (amendment item 3)."""
+    wanted = {str(s).upper() for s in symbols}
+    rows = conn.execute(
+        "SELECT symbol, report_date, substr(as_of, 1, 10), eps, debt_to_equity, market_cap "
+        "FROM fundamentals_history WHERE report_date IS NOT NULL"
+    ).fetchall()
+    frame = pd.DataFrame(rows, columns=["symbol", *lab_quality.FUNDAMENTALS_COLUMNS])
+    frame["symbol"] = frame["symbol"].astype(str).str.upper()
+    frame = frame[frame["symbol"].isin(wanted)]
+    if frame.empty:
+        return {}
+    frame["report_date"] = pd.to_datetime(frame["report_date"].astype(str).str[:10], errors="coerce")
+    frame["as_of_day"] = pd.to_datetime(frame["as_of_day"], errors="coerce")
+    for c in ("eps", "debt_to_equity", "market_cap"):
+        frame[c] = pd.to_numeric(frame[c], errors="coerce")
+    frame = frame.dropna(subset=["report_date", "as_of_day"])
+    return {s: g.drop(columns="symbol").reset_index(drop=True) for s, g in frame.groupby("symbol")}
+
+
+def l2_input_problems(u: Dict[str, Any], data: Dict[str, Any], edgar_facts: Mapping[str, Any],
+                      fundamentals: Mapping[str, Any], sector_of: Mapping[str, Any]) -> List[str]:
+    """Item 12's partial-fetch checks, before anything is built: every reason
+    the read (or the coverage pass) must not run. Empty = inputs complete."""
+    from validation import lab_ml_ranker
+
+    problems: List[str] = []
+    missing = lab_ml_ranker.missing_return_bars(u["universe"], data["adj_close"])
+    if missing:
+        problems.append(f"{len(missing)} universe members have no dividend-adjusted bars: "
+                        f"{', '.join(missing[:10])}{' ...' if len(missing) > 10 else ''}")
+    failed = [s for s in u["members"] if edgar_facts.get(s) is None]
+    if failed:
+        problems.append(f"the EDGAR fetch failed for {len(failed)} universe members (retried next run): "
+                        f"{', '.join(failed[:10])}{' ...' if len(failed) > 10 else ''}")
+    if not sector_of:
+        problems.append("the sector map is empty")
+    return problems
+
+
+def run_l2(data: Dict[str, Any], u: Dict[str, Any], edgar_facts: Mapping[str, Any],
+           fundamentals: Mapping[str, pd.DataFrame], sector_of: Mapping[str, str], cost_model: Any, *,
+           seed: int = lab_stats.DEFAULT_SEED, n_draws: int = lab_stats.DEFAULT_N_DRAWS,
+           gate: Optional[Callable[..., Dict[str, Any]]] = None, coverage_only: bool = False,
+           peer_groups_fn: Optional[Callable[..., Any]] = None,
+           ew_universe: Optional[Dict[str, Any]] = None,
+           guard_start: Optional[pd.Timestamp] = None,
+           params: Any = None,
+           record_fits: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """Build L2's books and compute its read: d_t = gbm - blend, the IC gate,
+    the coverage floor, the fit diagnostics, the gate and guard B's input.
+    With ``coverage_only`` the report holds the feature coverage, the floor
+    check and the universe only (no label, no return, no fit). Raises
+    ``lab_ml_ranker.L2DataError`` on incomplete inputs or a coverage floor not
+    met and ``L2FitError`` on a failed fit, so ``main`` exits 1 and freezes
+    nothing. ``record_fits`` (``main`` passes it on ``--freeze`` only) gets the
+    built result and records every fit in the model registry; if it raises,
+    nothing freezes."""
+    from validation import lab_ml_ranker
+
+    params = params or lab_ml_ranker.L2Params()
+    problems = l2_input_problems(u, data, edgar_facts, fundamentals, sector_of)
+    if problems:
+        raise lab_ml_ranker.L2DataError("; ".join(problems))
+    cal = u["calendar"]
+    closes = data["adj_close"].reindex(cal)
+    raw_close = data["raw_close"].reindex(cal)
+    facts = {s: v for s, v in edgar_facts.items() if v is not None}
+    built = lab_ml_ranker.build_l2_books(
+        closes, raw_close, u["universe"], fundamentals, facts, sector_of, cost_model,
+        sleeve_cash=SLEEVE_CASH, params=params, peer_groups_fn=peer_groups_fn, coverage_only=coverage_only)
+    report: Dict[str, Any] = {
+        "study": STUDY_FILES["l2"],
+        "labels": {"treatment": "gbm", "control": "blend"},
+        "primary": "d_t = gbm - blend, net daily return",
+        "feature_coverage": lab_ml_ranker.coverage_by_year(built["coverage"]),
+        "panel": {"rows": built["panel_rows"], "months": built["panel_signals"]},
+        "sectors": _sector_coverage(u["members"], sector_of),
+        "l2_inputs": {
+            "edgar_symbols_with_rows": int(sum(1 for f in facts.values() if f)),
+            "edgar_symbols_without_facts": int(sum(1 for f in facts.values() if not f)),
+            "fundamentals_symbols": int(len(fundamentals)),
+        },
+        "params": lab_ml_ranker.params_dict(params),
+        "universe": _universe_block(u),
+        "coverage_floor": built["coverage_floor"],
+    }
+    if coverage_only:
+        report["coverage_only"] = True
+        return report
+    books: Dict[str, lab_books.BookResult] = built["books"]
+    t0 = built["comparison_start"]
+    sub0 = max(pd.Timestamp(SUBPERIOD_START), t0) if t0 is not None else None
+    report.update({
+        "comparison_start": str(t0.date()) if t0 is not None else None,
+        "primary_read": compare(books["gbm"].returns, books["blend"].returns, t0, seed, n_draws),
+        # The walk-forward starts in 2017, so the 2015-on check is the same window.
+        "subperiod_2015": compare(books["gbm"].returns, books["blend"].returns, sub0, seed, n_draws),
+        "ic_gate": {k: v for k, v in built["ic_gate"].items()},
+        "model": {"walk_forward": built["walk_forward"], "fits": built["fits"], "cv": built["cv"],
+                  "importance_stability": built["importance_stability"],
+                  "lightgbm_version": lab_ml_ranker.lightgbm_version(), "seed": params.random_state,
+                  "registry": None},
+        "exploratory": {
+            "gbm_vs_control": compare(books["gbm"].returns, books["control"].returns, t0, seed, n_draws),
+            "blend_vs_control": compare(books["blend"].returns, books["control"].returns, t0, seed, n_draws),
+            "gross_d_t": compare(books["gbm"].gross_returns, books["blend"].gross_returns, t0, seed, n_draws),
+            "missing_fundamentals": lab_ml_ranker.missing_fundamentals_summary(built["held_log"]),
+        },
+        "held_log": built["held_log"],
+        # Every arm summarized over the comparison window, like the read.
+        "arms": {k: b.summary(t0) for k, b in books.items()},
+    })
+    if ew_universe is not None:
+        report["guard_inputs"] = {"e_t_vs_equal_weight": equal_weight_guard_input(
+            books["gbm"], equal_weight_book(data, ew_universe, cost_model), t0, guard_start,
+            seed=seed, n_draws=n_draws)}
+    if gate is not None:
+        report["gate"] = {arm: gate(books[arm], t0) for arm in ("gbm", "blend", "control")}
+    if record_fits is not None:
+        report["model"]["registry"] = record_fits(built)
+    return report
+
+
+def l2_record_fits_for_read(built: Dict[str, Any], *, bars_end: Optional[str],
+                            records_dir: Optional[Path] = None,
+                            registry_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Every walk-forward fit of a read being frozen, recorded write-once in
+    the ``lgbm_ranker_panel`` registry (amendment item 4). Raises on any
+    failure, so the read does not freeze."""
+    from datetime import datetime, timezone
+
+    from ml import lgbm_ranker_panel_registry as reg
+    from validation import lab_ml_ranker
+
+    out = reg.record_fits(built["fits"], built["model_strings"], params=built["params"].lgbm_params(),
+                          features=lab_ml_ranker.FEATURES, source="read", bars_end=bars_end,
+                          recorded_at=datetime.now(timezone.utc).isoformat(),
+                          cv_dsr=(built.get("cv") or {}).get("dsr"), records_dir=records_dir,
+                          registry_path=registry_path)
+    return {k: v for k, v in out.items() if k != "entry"} | {"entry_trained_date": (out.get("entry") or {})
+                                                            .get("trained_date")}
+
+
+def l2_coverage_lines(report: Dict[str, Any]) -> List[str]:
+    """L2's feature coverage by year. No label, no return, no fit."""
+    from validation.lab_ml_ranker import FEATURES
+
+    lines = [f"Study {report['study']}: feature coverage by year (no label, return or fit computed; "
+             "share of universe members)",
+             "year  months  eligible  panel rows  " + "  ".join(f"{f:>14}" for f in FEATURES)]
+    for r in report["feature_coverage"]:
+        lines.append(f"{r['year']}  {r['months']:>6}  {_fmt(r['eligible'], digits=1):>8}  {r['panel_rows']:>10}  "
+                     + "  ".join(f"{_fmt(r[f], pct=True):>14}" for f in FEATURES))
+    p = report["panel"]
+    i = report["l2_inputs"]
+    s = report["sectors"]
+    lines.append(f"Panel: {p['rows']} stock-months over {p['months']} months")
+    lines.extend(l2_floor_lines(report))
+    lines.append(f"EDGAR: {i['edgar_symbols_with_rows']} names with facts, {i['edgar_symbols_without_facts']} "
+                 f"without facts; fundamentals rows for {i['fundamentals_symbols']} names; "
+                 f"{s['with_sector']} of {s['names']} names with a sector label")
+    u = report["universe"]
+    lines.append(f"Universe: {u['rebalances']} rebalances, {u['short_rebalances']} short of {u['rule']['size']} (smallest {u['min_size']})")
+    lines.extend(_data_lines(report))
+    return lines
+
+
+def l2_floor_lines(report: Dict[str, Any]) -> List[str]:
+    """The coverage floor (amendment item 3): pass or the reason, per year."""
+    f = report.get("coverage_floor") or {}
+    lines = [f"Coverage floor (B/M >= {_fmt(f.get('bm_floor'), pct=True)}, quality >= "
+             f"{_fmt(f.get('quality_floor'), pct=True)} of members, every walk-forward year): "
+             f"{'PASS' if f.get('passes') else 'FAIL'} ({f.get('reason')})"]
+    for y in f.get("years") or []:
+        lines.append(f"  {y['year']}: B/M {_fmt(y.get('book_to_market'), pct=True)}, quality "
+                     f"{_fmt(y.get('quality'), pct=True)} over {y['months']} months")
+    return lines
+
+
+def l2_read_lines(report: Dict[str, Any]) -> List[str]:
+    """L2's IC gate and the model's fit diagnostics, beside the read."""
+    ic = report.get("ic_gate") or {}
+    g, b = ic.get("gbm") or {}, ic.get("blend") or {}
+    cv = (report.get("model") or {}).get("cv") or {}
+    wf = (report.get("model") or {}).get("walk_forward") or {}
+    return l2_floor_lines(report)[:1] + [
+        f"IC gate: {'PASS' if ic.get('passes') else 'FAIL'} ({ic.get('reason')}); {ic.get('months')} months "
+        f"{ic.get('first_month')} to {ic.get('last_month')}, {ic.get('unmeasured_months')} unmeasured",
+        f"  gbm mean IC {_fmt(g.get('mean'), digits=4)}, Newey-West t {_fmt(g.get('t'), digits=2)} "
+        f"({g.get('lags')} lags); blend mean IC {_fmt(b.get('mean'), digits=4)}, t {_fmt(b.get('t'), digits=2)}",
+        f"Model: {wf.get('retrains')} retrains over {wf.get('months')} walk-forward months; CPCV of the model "
+        f"({cv.get('n_splits')} splits): mean OOS Sharpe {_fmt(cv.get('mean_oos_sharpe'), digits=2)}, "
+        f"DSR {_fmt(cv.get('dsr'))} with n_trials = {cv.get('n_trials')}, PBO not measurable "
+        "(one configuration)",
+    ]
+
+
+# ---------------------------------------------------------------------------
 # Studies L7 and L8: coverage-only passes (lab plan PR 2). No returns.
 # ---------------------------------------------------------------------------
 
@@ -1356,6 +1632,8 @@ def summary_lines(report: Dict[str, Any]) -> List[str]:
             return events_coverage_lines(report)
         if "value_coverage" in report:
             return value_coverage_lines(report)
+        if "feature_coverage" in report:
+            return l2_coverage_lines(report)
         return membership_lines(report) if "membership" in report else coverage_lines(report)
     trt, ctl = report["labels"]["treatment"], report["labels"]["control"]
     p = report["primary_read"]
@@ -1393,6 +1671,8 @@ def summary_lines(report: Dict[str, Any]) -> List[str]:
                 f"{'yes' if g.get('drawdown_absolute_pass') else 'no'}; {rel_txt}]; "
                 f"PBO not measurable with one configuration)"
             )
+    if report.get("study") == STUDY_FILES["l2"]:
+        lines.extend(l2_read_lines(report))
     guards = report.get("guards")
     if isinstance(guards, dict) and "error" in guards:
         lines.append(f"Multiple-testing guard: did not run ({guards['error']})")
@@ -1612,6 +1892,23 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
             report = run_l1(data, vix, exclusions, ex_sha, cost_model,
                             n_draws=args.n_draws, gate=gate,
                             ew_universe=price_universe(data, exclusions, ex_sha), guard_start=guard_start)
+        elif args.study == "l2":
+            u = l2_universe(data, exclusions, ex_sha)
+            conn = connect_readonly(db_path)
+            try:
+                l2_fund = read_l2_fundamentals(conn, u["members"])
+            finally:
+                conn.close()
+            frames = load_symbol_cache(u["members"], facts_fetch or edgar_fetch_l2_facts, args.facts_cache,
+                                       kind=L2_FACTS_KIND, as_of=args.end, keep=lambda v: v is not None)
+            report = run_l2(data, u, frames, l2_fund,
+                            sector_of if sector_of is not None else default_sector_map(), cost_model,
+                            n_draws=args.n_draws, gate=None if args.coverage_only else gate,
+                            coverage_only=args.coverage_only, peer_groups_fn=peer_groups_fn,
+                            ew_universe=None if args.coverage_only else price_universe(data, exclusions, ex_sha),
+                            guard_start=guard_start,
+                            record_fits=(lambda built: l2_record_fits_for_read(built, bars_end=args.end))
+                            if args.freeze and not args.coverage_only else None)
         elif args.study == "l7":
             u = price_universe(data, exclusions, ex_sha)
             events = load_symbol_cache(u["members"], events_fetch or fmp_fetch_events, args.events_cache,

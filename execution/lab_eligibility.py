@@ -103,6 +103,57 @@ RANDOM_GATE_READS: Tuple[str, ...] = ("l1_momentum", "l5_short_term_reversal", "
 RANDOM_SERVES: Tuple[str, ...] = ("l1_momentum", "l2_ml_ranker", "l3_quality", "l5_short_term_reversal",
                                   "l6_low_volatility", "l7_earnings_drift", "l8_value")
 
+# --- L2 (ML ranker; operator OK 2026-11-30): its builder exists now
+# (scripts/lab_sleeve_build.py's l2 family). Its primary control is its own arm
+# blend, and it starts by the default dates-move rule (amendment item 2 of
+# docs/experiments/l2_ml_ranker.md). Besides rule 4's gate it needs its own
+# extra gate, the IC gate, which its frozen read carries ("Extra gate before any
+# paper cash").
+LIVE_GROUPS += ("l2_ml_ranker",)
+
+
+def l2_ic_gate(report: Mapping[str, Any]) -> Dict[str, Any]:
+    """L2's extra gate from its frozen read (strict: ``ic_gate.passes is True``;
+    a missing or malformed block fails)."""
+    ic = report.get("ic_gate")
+    out: Dict[str, Any] = {"name": "IC gate", "passes": False}
+    if not isinstance(ic, Mapping):
+        out["reason"] = "the read has no IC gate result"
+        return out
+    for k in ("months", "t_bar", "first_month", "last_month"):
+        if k in ic:
+            out[k] = ic[k]
+    gbm = ic.get("gbm") if isinstance(ic.get("gbm"), Mapping) else {}
+    blend = ic.get("blend") if isinstance(ic.get("blend"), Mapping) else {}
+    out.update({"gbm_t": gbm.get("t"), "gbm_mean_ic": gbm.get("mean"), "blend_mean_ic": blend.get("mean")})
+    if ic.get("passes") is not True:
+        out["reason"] = f"IC gate not passed: {ic.get('reason')}"
+    else:
+        out["passes"] = True
+        out["reason"] = "IC gate passed"
+    return out
+
+
+#: A group's own gate beyond rule 4, read from its frozen read (strict).
+EXTRA_GATES: Dict[str, Callable[[Mapping[str, Any]], Dict[str, Any]]] = {"l2_ml_ranker": l2_ic_gate}
+
+
+def moved_reads(study: LabStudy, start: date) -> Dict[str, Optional[str]]:
+    """The dates-move rule's second half: the registered fidelity and edge
+    reads moved by ``start`` minus the registered start (earlier or later; the
+    operator confirmed earlier for L2, amendment item 2). None when the study
+    registers no start or read."""
+    try:
+        shift = start - date.fromisoformat(str(study.planned_start))
+    except ValueError:
+        return {"fidelity_read": None, "edge_read": None}
+    out: Dict[str, Optional[str]] = {}
+    for k in ("fidelity_read", "edge_read"):
+        v = getattr(study, k)
+        out[k] = (date.fromisoformat(v) + shift).isoformat() if v else None
+    return out
+# --- end L2
+
 
 def _lab_gate_basis() -> str:
     from validation.lab_stats import LAB_GATE_BASIS
@@ -496,6 +547,10 @@ def _decide_group(output_dir: Path, group: str, *, pinned_end: date, now_utc: da
     for a, v in arms.items():
         if not v["passes"]:
             reasons.append(f"{a}: {v['reason']}")
+    extra_fn = EXTRA_GATES.get(group)
+    extra_gate = extra_fn(rep) if extra_fn is not None else None
+    if extra_gate is not None and not extra_gate["passes"]:
+        reasons.append(f"{extra_gate['name']}: {extra_gate['reason']}")
     if not control_ok:
         reasons.append(f"its primary control {primary} failed its gate")
     trades = study_ok and not reasons
@@ -516,7 +571,9 @@ def _decide_group(output_dir: Path, group: str, *, pinned_end: date, now_utc: da
         "primary_control": primary,
         "primary_control_gate_passes": control_ok,
         "trades": bool(trades),
-        "reason": "every arm and its primary control pass the gate" if trades else "; ".join(reasons),
+        "reason": (("every arm and its primary control pass the gate"
+                    + (f" and the {extra_gate['name']} passes" if extra_gate is not None else ""))
+                   if trades else "; ".join(reasons)),
         "rule": "the gate only (lab_README rule 4; operator answer 1, 2026-11-27)",
         "not_a_trading_condition": {
             "note": "C2 adoption inputs only; they decide nothing here",
@@ -524,6 +581,11 @@ def _decide_group(output_dir: Path, group: str, *, pinned_end: date, now_utc: da
             **_guard_info(guards, group),
         },
     }
+    if extra_gate is not None:
+        rec["extra_gate"] = extra_gate
+    if group == "l2_ml_ranker":
+        rec.update(moved_reads(study, start))
+        rec["reads_rule"] = "the registered reads moved by the start minus the registered start (dates-move rule)"
     if lab_files.write_once_json(path, rec):
         events.append(Event("decided", group,
                             f"{group} {'paper trades from ' + start.isoformat() if trades else 'does not paper trade'}"

@@ -12059,7 +12059,7 @@ function sbLabStudy(
 const SB_LAB_ROWS: LabScoreboardRow[] = [
   sbLabStudy("L1", "risk-managed momentum", [["raw", "control"], ["managed", "treatment"]], "l1_momentum", "lab/l1_momentum/raw"),
   sbLabStudy("L2", "a gradient-boosted ranker on a stacked monthly panel", [["blend", "control"], ["gbm", "treatment"]], "l2_ml_ranker", "lab/l2_ml_ranker/blend", {
-    status_reason: "L2: The model is a new ML model entry (`lgbm_ranker_panel`), so phase 4 builds it only after the operator's OK.",
+    status_reason: "L2: paper from 2027-02-01 only if both arms pass the gate and the IC gate passes",
     readable_on: { date: "2027-05-03", kind: "fidelity read", latest: "2028-02-01", reason: SB_LAB_READ_REASON },
     reads: [
       { kind: "fidelity read", date: "2027-05-03" },
