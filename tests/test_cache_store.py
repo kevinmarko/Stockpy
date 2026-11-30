@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Optional
 from unittest.mock import patch
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -445,9 +446,11 @@ class TestHistoryIncremental:
 
         # Delta fetch should have been triggered.
         assert len(call_log) == 2
-        # f0334: the start arg is the last cached bar itself (inclusive), so a
-        # partial in-progress last bar gets refreshed (2024-01-05).
-        assert call_log[1]["start"] == "2024-01-05"
+        # f0334 + w214: the start arg reaches HISTORY_OVERLAP_BARS bars behind
+        # the last cached bar, so a partial in-progress last bar (2024-01-05)
+        # is refreshed and the settled bars before it can be compared. With
+        # only 5 cached bars the window starts at the first one.
+        assert call_log[1]["start"] == "2024-01-01"
         # Log should contain the "delta from" message.
         delta_logs = [r.message for r in caplog.records if "delta from" in r.message.lower()]
         assert delta_logs, "expected 'Fetching history delta from' log message"
@@ -474,6 +477,135 @@ class TestHistoryIncremental:
             "AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_partial"
         )
         assert result.loc["2024-01-05", "Close"] == 109.5
+        assert len(result) == 6
+
+    # ── w214: adjustment-basis change on the overlap ─────────────────────── #
+
+    @staticmethod
+    def _expire(tmp_cache: Cache, namespace: str) -> None:
+        expired_ts = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat()
+        tmp_cache._conn.execute(
+            "UPDATE history_cache SET last_fetched_at=? WHERE symbol=? AND namespace=?",
+            (expired_ts, "AAPL", namespace),
+        )
+
+    def test_delta_window_starts_overlap_bars_before_the_last_bar(self, tmp_cache: Cache) -> None:
+        dates = pd.bdate_range("2024-01-01", periods=10)  # last bar 2024-01-12
+        initial = pd.DataFrame({"Close": np.arange(100.0, 110.0)}, index=dates)
+        starts: list = []
+
+        def fetch_fn(symbol: str, start: Optional[str] = None) -> pd.DataFrame:
+            starts.append(start)
+            return initial if start is None else initial.loc[start:]
+
+        tmp_cache.get_history_incremental("AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_win")
+        self._expire(tmp_cache, "t_win")
+        tmp_cache.get_history_incremental("AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_win")
+        # HISTORY_OVERLAP_BARS (5) settled bars + the last bar itself.
+        assert cs.HISTORY_OVERLAP_BARS == 5
+        assert starts[1] == dates[-6].strftime("%Y-%m-%d")
+
+    def test_adjustment_basis_change_triggers_a_full_refetch(self, tmp_cache: Cache) -> None:
+        """A 2:1 split after the cache was written: the vendor's adjusted
+        series halves every earlier close. Stitching the new delta onto the
+        old cache would show a fake -50% return at the seam; the cache must
+        be discarded and the full (consistent) history taken instead."""
+        dates = pd.bdate_range("2024-01-01", periods=8)
+        old_basis = pd.DataFrame({"Close": [200.0, 202.0, 204.0, 206.0, 208.0]}, index=dates[:5])
+        new_basis = pd.DataFrame(
+            {"Close": [100.0, 101.0, 102.0, 103.0, 104.0, 105.0, 106.0, 107.0]}, index=dates
+        )
+        calls: list = []
+
+        def fetch_fn(symbol: str, start: Optional[str] = None) -> pd.DataFrame:
+            calls.append(start)
+            if not calls[1:]:
+                return old_basis  # cold fetch
+            return new_basis if start is None else new_basis.loc[start:]
+
+        tmp_cache.get_history_incremental("AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_split")
+        self._expire(tmp_cache, "t_split")
+        result = tmp_cache.get_history_incremental(
+            "AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_split"
+        )
+        assert calls[-1] is None, "a full re-fetch must follow the basis change"
+        pd.testing.assert_series_equal(result["Close"], new_basis["Close"], check_freq=False)
+        rets = result["Close"].pct_change().dropna()
+        assert rets.abs().max() < 0.05, "no fake split return at a seam"
+        # The persisted copy is the consistent full series too.
+        self._expire(tmp_cache, "t_split")
+        again = tmp_cache.get_history_incremental(
+            "AAPL", lambda s, start=None: new_basis.loc[start:] if start else new_basis,
+            cadence=Cadence.DAILY, namespace="t_split",
+        )
+        pd.testing.assert_series_equal(again["Close"], new_basis["Close"], check_freq=False)
+
+    def test_basis_change_with_a_failed_full_refetch_is_not_persisted(self, tmp_cache: Cache) -> None:
+        dates = pd.bdate_range("2024-01-01", periods=6)
+        old_basis = pd.DataFrame({"Close": [200.0, 202.0, 204.0, 206.0, 208.0]}, index=dates[:5])
+        restated = pd.DataFrame({"Close": [100.0, 101.0, 102.0, 103.0, 104.0, 105.0]}, index=dates)
+        n = {"calls": 0}
+
+        def fetch_fn(symbol: str, start: Optional[str] = None) -> pd.DataFrame:
+            n["calls"] += 1
+            if n["calls"] == 1:
+                return old_basis
+            return restated.loc[start:] if start else pd.DataFrame()
+
+        tmp_cache.get_history_incremental("AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_fail")
+        self._expire(tmp_cache, "t_fail")
+        before = tmp_cache._conn.execute(
+            "SELECT last_fetched_at, data FROM history_cache WHERE symbol='AAPL' AND namespace='t_fail'"
+        ).fetchone()
+        result = tmp_cache.get_history_incremental(
+            "AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_fail"
+        )
+        after = tmp_cache._conn.execute(
+            "SELECT last_fetched_at, data FROM history_cache WHERE symbol='AAPL' AND namespace='t_fail'"
+        ).fetchone()
+        # Never a stitched series: the old (internally consistent) cache is
+        # served and the row is untouched, so the next call retries.
+        assert list(result["Close"]) == [200.0, 202.0, 204.0, 206.0, 208.0]
+        assert before == after
+
+    def test_clean_overlap_appends_without_a_full_refetch(self, tmp_cache: Cache) -> None:
+        dates = pd.bdate_range("2024-01-01", periods=8)
+        full = pd.DataFrame({"Close": np.arange(100.0, 108.0)}, index=dates)
+        calls: list = []
+
+        def fetch_fn(symbol: str, start: Optional[str] = None) -> pd.DataFrame:
+            calls.append(start)
+            if len(calls) == 1:
+                return full.iloc[:5]
+            return full.loc[start:]
+
+        tmp_cache.get_history_incremental("AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_clean")
+        self._expire(tmp_cache, "t_clean")
+        result = tmp_cache.get_history_incremental(
+            "AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_clean"
+        )
+        assert len(calls) == 2 and calls[1] is not None  # no full re-fetch
+        pd.testing.assert_series_equal(result["Close"], full["Close"], check_freq=False)
+
+    def test_forming_last_bar_difference_alone_is_not_a_basis_change(self, tmp_cache: Cache) -> None:
+        """Only the settled bars are compared: a last bar that was cached
+        mid-session legitimately differs from its final value."""
+        dates = pd.bdate_range("2024-01-01", periods=6)
+        cached = pd.DataFrame({"Close": [100.0, 101.0, 102.0, 103.0, 103.7]}, index=dates[:5])
+        fresh = pd.DataFrame({"Close": [100.0, 101.0, 102.0, 103.0, 104.0, 105.0]}, index=dates)
+        calls: list = []
+
+        def fetch_fn(symbol: str, start: Optional[str] = None) -> pd.DataFrame:
+            calls.append(start)
+            return cached if len(calls) == 1 else fresh.loc[start:]
+
+        tmp_cache.get_history_incremental("AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_form")
+        self._expire(tmp_cache, "t_form")
+        result = tmp_cache.get_history_incremental(
+            "AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_form"
+        )
+        assert len(calls) == 2  # merged, not re-fetched in full
+        assert result.loc["2024-01-05", "Close"] == 104.0
         assert len(result) == 6
 
     def test_empty_cold_history_fetch_is_not_persisted(self, tmp_cache: Cache) -> None:

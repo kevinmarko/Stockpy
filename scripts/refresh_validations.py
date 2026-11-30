@@ -1619,6 +1619,41 @@ def _asof_align(series: pd.Series, common_index: pd.DatetimeIndex) -> pd.Series:
     return aligned["value"]
 
 
+#: FRED publishes its daily series (VIXCLS, T10Y2Y, BAMLH0A0HYM2, BAA10Y) one to
+#: two business days after the observation date, so a value dated t is not
+#: known at t's close. The macro replays make each daily observation visible
+#: this many business days after its date -- the same lag the
+#: point-in-time HMM replay and the paper-rules replay apply
+#: (``validation/pit_hmm_regime.py::DEFAULT_MACRO_LAG_SESSIONS``, pinned equal
+#: by ``tests/test_refresh_validations_fred_release_lag.py``). Audit w013:
+#: both builders below used to align each series on its own observation date,
+#: a one-day lookahead.
+FRED_DAILY_RELEASE_LAG_SESSIONS: int = 1
+
+
+def _asof_align_released(
+    series: Optional[pd.Series],
+    common_index: pd.DatetimeIndex,
+    lag_sessions: int = FRED_DAILY_RELEASE_LAG_SESSIONS,
+) -> pd.Series:
+    """``_asof_align`` with a publication lag: each observation becomes
+    visible ``lag_sessions`` business days after its own date, so the value on
+    session t is the last observation dated on or before t minus that many
+    business days (for a regular week, the previous session -- the same cut
+    ``pit_hmm_regime`` and ``paper_rules_replay`` make on the trading
+    calendar). A date with nothing released yet is NaN (never back-filled --
+    CONSTRAINT #4)."""
+    lag = int(lag_sessions)
+    if lag < 0:
+        raise ValueError("lag_sessions must be >= 0")
+    if lag == 0 or series is None or series.empty:
+        return _asof_align(series, common_index)
+    released = series.sort_index()
+    released.index = pd.DatetimeIndex(released.index) + pd.offsets.BDay(lag)
+    released = released[~released.index.duplicated(keep="last")]
+    return _asof_align(released, common_index)
+
+
 # UNRATE reference months whose BLS Employment Situation release came out AFTER
 # the end of the following month, so the month-end rule in
 # ``_unrate_release_dates`` below would make them visible too early. Only
@@ -1703,6 +1738,7 @@ def _reconstruct_macro_regime_series(
     credit_spread: pd.Series,
     unrate: pd.Series,
     baa_spread: Optional[pd.Series] = None,
+    release_lag_sessions: int = FRED_DAILY_RELEASE_LAG_SESSIONS,
 ) -> pd.DataFrame:
     """Reconstruct the REAL ``dto_models.MacroEconomicDTO.market_regime`` /
     ``.killSwitch`` classification at every date in *common_index*, from raw
@@ -1723,6 +1759,11 @@ def _reconstruct_macro_regime_series(
     own walk-forward implementation — a materially larger, statistically
     delicate task deferred to a future v2.
 
+    Publication lag: each VIXCLS, T10Y2Y, BAMLH0A0HYM2 and BAA10Y observation
+    becomes visible ``release_lag_sessions`` business days after its date
+    (default ``FRED_DAILY_RELEASE_LAG_SESSIONS`` = 1), because FRED posts a
+    value dated t only after t's close.
+
     A date with any missing input series degrades to
     ``market_regime=None`` / ``kill_switch=False`` (never a fabricated
     classification — CONSTRAINT #4). When ``credit_spread`` (BAMLH0A0HYM2)
@@ -1739,10 +1780,17 @@ def _reconstruct_macro_regime_series(
     # Live Sahm formula, indexed by publication date (see _sahm_from_unrate).
     sahm = _sahm_from_unrate(unrate)
 
-    vix_daily = _asof_align(vix, common_index)
-    yc_daily = _asof_align(t10y2y, common_index)
-    oas_daily = _asof_align(credit_spread, common_index)
-    baa_daily = _asof_align(baa_spread, common_index) if baa_spread is not None else pd.Series(np.nan, index=common_index)
+    # Daily FRED series: visible `release_lag_sessions` business days after
+    # their date (the publication lag, see FRED_DAILY_RELEASE_LAG_SESSIONS).
+    # Sahm is already indexed by its release date.
+    lag = release_lag_sessions
+    vix_daily = _asof_align_released(vix, common_index, lag)
+    yc_daily = _asof_align_released(t10y2y, common_index, lag)
+    oas_daily = _asof_align_released(credit_spread, common_index, lag)
+    baa_daily = (
+        _asof_align_released(baa_spread, common_index, lag)
+        if baa_spread is not None else pd.Series(np.nan, index=common_index)
+    )
     sahm_daily = _asof_align(sahm, common_index)
 
     regimes: List[Optional[str]] = []
@@ -2337,9 +2385,17 @@ def _build_replay_macro_dtos(
     credit_spread: pd.Series,
     unrate: pd.Series,
     baa_spread: Optional[pd.Series] = None,
+    release_lag_sessions: int = FRED_DAILY_RELEASE_LAG_SESSIONS,
 ) -> Dict[pd.Timestamp, Any]:
     """One point-in-time ``MacroEconomicDTO`` per date in *common_index* for
     ``_build_signal_replay_adapter``'s ``SignalContext.macro``.
+
+    Each daily FRED observation becomes visible ``release_lag_sessions``
+    business days after its date (default ``FRED_DAILY_RELEASE_LAG_SESSIONS``
+    = 1, the publication lag). ``release_lag_sessions=0`` gives OBSERVATION-dated DTOs:
+    only for a consumer that applies the lag itself
+    (``validation/paper_rules_replay.py::regime_inputs`` takes each DTO from
+    ``macro_lag_sessions`` sessions back), which would otherwise lag twice.
 
     The Sahm reading comes from ``_sahm_from_unrate`` -- the live formula
     with the UNRATE publication lag -- so this replay and
@@ -2365,13 +2421,16 @@ def _build_replay_macro_dtos(
     """
     from dto_models import MacroEconomicDTO
 
-    vix_daily = _asof_align(vix, common_index)
-    yc_daily = _asof_align(t10y2y, common_index)
-    oas_daily = _asof_align(credit_spread, common_index)
+    lag = release_lag_sessions
+    vix_daily = _asof_align_released(vix, common_index, lag)
+    yc_daily = _asof_align_released(t10y2y, common_index, lag)
+    oas_daily = _asof_align_released(credit_spread, common_index, lag)
     if baa_spread is not None:
         # Same substitution as _reconstruct_macro_regime_series: HY OAS when
         # present, else the Baa spread, else NaN (fails closed below).
-        oas_daily = oas_daily.where(oas_daily.notna(), _asof_align(baa_spread, common_index))
+        oas_daily = oas_daily.where(
+            oas_daily.notna(), _asof_align_released(baa_spread, common_index, lag)
+        )
     sahm_daily = _asof_align(_sahm_from_unrate(unrate), common_index)
 
     macro_dtos: Dict[pd.Timestamp, Any] = {}
@@ -2398,6 +2457,10 @@ class SignalReplayPanel:
     post-warm-up index, ticker); NaN where the close is missing, 50.0 where
     ``aggregate()`` raised (the replay's existing per-(ticker, date)
     dead-letter). ``returns``/``vol_proxy`` span ``common_index``.
+    ``macro_dtos`` are OBSERVATION-dated (``release_lag_sessions=0``): their
+    one consumer, the paper-rules ``regime_inputs``, applies the FRED
+    publication lag itself. ``raw_scores`` were computed on release-lagged
+    DTOs (``FRED_DAILY_RELEASE_LAG_SESSIONS``).
     """
 
     common_index: pd.DatetimeIndex
@@ -2538,8 +2601,16 @@ def _compute_signal_replay_panel(closes: pd.DataFrame) -> Optional["SignalReplay
     unrate = store.get_macro("UNRATE")
     # Same release-dated live Sahm (_sahm_from_unrate) and credit fallback as
     # macro_regime_pit; fail-closed DTOs on missing inputs.
-    macro_dtos = _build_replay_macro_dtos(
+    # Two DTO maps from the same inputs: the aggregator below reads
+    # release-lagged DTOs (a FRED value dated t is not known at t's close);
+    # the panel keeps OBSERVATION-dated DTOs for the paper-rules replays,
+    # whose regime_inputs applies the same lag itself (macro_lag_sessions).
+    signal_macro_dtos = _build_replay_macro_dtos(
         common_index, vix, t10y2y, credit_spread, unrate, baa_spread=baa_spread
+    )
+    macro_dtos = _build_replay_macro_dtos(
+        common_index, vix, t10y2y, credit_spread, unrate, baa_spread=baa_spread,
+        release_lag_sessions=0,
     )
 
     # --- Sector map + OHLCV + PIT fundamentals ------------------------------
@@ -2695,7 +2766,7 @@ def _compute_signal_replay_panel(closes: pd.DataFrame) -> Optional["SignalReplay
                 "XSec_12_1M": f.at[dt, "XSec_12_1M"],
             })
         universe_df = pd.DataFrame(universe_rows)
-        macro_dto = macro_dtos[dt]
+        macro_dto = signal_macro_dtos[dt]
 
         precompute_ctx = SignalContext(
             bar=MarketBarDTO(date=dt, ticker="_UNIVERSE_", open_price=0.0, high_price=0.0,

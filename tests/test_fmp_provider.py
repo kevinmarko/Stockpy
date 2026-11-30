@@ -400,13 +400,11 @@ class TestGetFundamentals:
              patch("data.fmp_client.historical_eod", side_effect=_raise):
             result = provider.get_fundamentals("AAPL")
 
-        # Never raises; degrades to an all-NaN-but-structurally-present dict
-        # (CONSTRAINT #4 -- NaN, not a fabricated 0.0; CONSTRAINT #6 -- the
-        # data layer never raises into the pipeline).
-        assert isinstance(result, dict)
-        assert result["_source"] == "fmp"
-        assert math.isnan(result["currentPrice"])
-        assert math.isnan(result["beta"])
+        # Never raises (CONSTRAINT #6). A total outage is "no data", not an
+        # all-NaN shell: it returns {} so CompositeProvider's chain falls
+        # back to Yahoo and the miss is only negatively cached (audit w336;
+        # this test used to pin the shell).
+        assert result == {}
 
     def test_never_raises_on_a_totally_unexpected_exception(self):
         """Even a non-FMPUnavailable exception (e.g. a bug in map_fundamentals)
@@ -515,7 +513,9 @@ class TestGetFundamentals:
         def _raise(*_a, **_kw):
             raise FMPUnavailable("down")
 
-        with patch("data.fmp_client.quote", side_effect=_raise), \
+        # The quote alone answers (so this is a partial response, not the
+        # total outage that returns {}); every other endpoint is down.
+        with patch("data.fmp_client.quote", return_value=[{"price": 150.0}]), \
              patch("data.fmp_client.profile", side_effect=_raise), \
              patch("data.fmp_client.key_metrics_ttm", side_effect=_raise), \
              patch("data.fmp_client.ratios_ttm", side_effect=_raise), \

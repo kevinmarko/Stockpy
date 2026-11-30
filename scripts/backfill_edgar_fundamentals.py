@@ -55,7 +55,7 @@ def get_all_filed_dates(facts: dict, since: str) -> list[str]:
                         dates.add(filed)
     return sorted(list(dates))
 
-def _process_one(symbol: str, store: HistoricalStore, since: str):
+def _process_one(symbol: str, store: HistoricalStore, since: str, recompute: bool = False):
     """Fetch → compute → upsert one symbol's PIT fundamentals.
 
     Returns a small summary tuple ``(symbol, n_written, n_skipped, error)`` and
@@ -95,8 +95,15 @@ def _process_one(symbol: str, store: HistoricalStore, since: str):
         # and a widened --since produces older dates -- both fall outside `stored`
         # and are still processed. Scoped to source="edgar" so the daily
         # yahoo_computed writer's rows never mask an EDGAR filed date.
-        stored = store.get_pit_report_dates(symbol, source="edgar", since=since)
-        pending = [d for d in filed_dates if d not in stored]
+        # ``--recompute`` turns the skip off: when the computation itself
+        # changes (e.g. the 2026-11-30 multi-class share-count fix in
+        # ``edgar_fundamentals.extract_shares``), the stored rows are stale and
+        # must be rewritten in place (same primary key, so no duplicates).
+        if recompute:
+            pending = list(filed_dates)
+        else:
+            stored = store.get_pit_report_dates(symbol, source="edgar", since=since)
+            pending = [d for d in filed_dates if d not in stored]
 
         for report_date in pending:
             # Find latest price ON OR BEFORE report_date
@@ -144,6 +151,13 @@ def main():
              "tracked universe (held ∪ watchlists ∪ DEFAULT_TICKERS).",
     )
     parser.add_argument("--since", default="2015-01-01", help="YYYY-MM-DD cutoff")
+    parser.add_argument(
+        "--recompute",
+        action="store_true",
+        help="Recompute and overwrite report dates already stored from an earlier "
+             "EDGAR run (default: skip them). Use after a fix to the EDGAR "
+             "computation itself, e.g. the multi-class share-count fix.",
+    )
     args = parser.parse_args()
 
     # Shared resolver (data/portfolio_sync.resolve_universe) so the CLI and the
@@ -188,9 +202,9 @@ def main():
     # facts dicts to be held live at once.
     workers = max(1, int(getattr(settings, "EDGAR_MAX_CONCURRENCY", 4)))
     if workers == 1 or len(tickers) <= 1:
-        results = [_process_one(s, store, args.since) for s in tickers]
+        results = [_process_one(s, store, args.since, args.recompute) for s in tickers]
     else:
-        worker = partial(_process_one, store=store, since=args.since)
+        worker = partial(_process_one, store=store, since=args.since, recompute=args.recompute)
         with ThreadPoolExecutor(max_workers=min(workers, len(tickers))) as pool:
             results = list(pool.map(worker, tickers))
 
