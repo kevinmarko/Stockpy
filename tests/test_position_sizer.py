@@ -588,6 +588,30 @@ class TestPortfolioGrossCapCovPathIsReductionOnly:
         assert out.scaled_weights["MSFT"] == pytest.approx(-1.0, rel=1e-12)
         assert out.was_capped is False
 
+    def test_undefined_cov_risk_falls_back_to_the_gross_cap(self):
+        """Opus API audit f0190 (2026-11-30): a non-PSD or NaN covariance
+        estimate is undefined risk. portfolio_vol_target now returns NaN for
+        it (not the leverage cap), and the cap degrades to its plain
+        sum-of-|weight| path -- here gross 4.0 > max_gross 3.0, so the book is
+        scaled by 0.75. Before, the saturated scalar clamped to 1.0 and the
+        over-ceiling book passed uncapped."""
+        positions = {"AAPL": 2.0, "MSFT": -2.0}
+        non_psd = pd.DataFrame(
+            [[0.04, 0.10], [0.10, 0.04]], index=["AAPL", "MSFT"], columns=["AAPL", "MSFT"]
+        )
+        nan_cov = pd.DataFrame(
+            [[0.04, float("nan")], [float("nan"), 0.04]],
+            index=["AAPL", "MSFT"], columns=["AAPL", "MSFT"],
+        )
+        for cov in (non_psd, nan_cov):
+            out = apply_portfolio_gross_cap(
+                positions, max_gross=3.0, cov_matrix=cov, target_vol=0.10
+            )
+            assert out.method == "sum_gross_fallback"
+            assert out.was_capped is True
+            assert out.scale_factor == pytest.approx(0.75, rel=1e-12)
+            assert out.scaled_weights == {"AAPL": 1.5, "MSFT": -1.5}
+
     def test_genuine_capping_still_works_on_the_cov_path(self):
         """The guard must only bound the UPSIDE -- a book noisier than
         target_vol still gets scaled down, with full telemetry."""

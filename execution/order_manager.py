@@ -284,8 +284,10 @@ class OrderManager:
         timestamp : datetime | None
             Wall-clock time for idempotency bucketing and rate-limit tracking.
         risk_context : RiskContext | None
-            Per-call state for the risk gate.  Silently skipped when no gate
-            is configured (``self._risk_gate is None``).
+            Per-call state for the risk gate.  Not needed when no gate is
+            configured (``self._risk_gate is None``); required when one is --
+            a configured gate with no context refuses the order (ERROR,
+            ``PRE-TRADE GATE [missing_context]``) instead of skipping it.
         """
         # 1. Kill-switch gate — BEFORE dedup so the sentinel is impossible to bypass.
         if self._kill_switch.is_active():
@@ -350,13 +352,25 @@ class OrderManager:
                     status=OrderStatus.ACCEPTED,
                 )
 
-            # 3. Pre-trade risk gate (only when a gate and context were injected).
+            # 3. Pre-trade risk gate. A configured gate with no context fails
+            # CLOSED (CONSTRAINT #6): it used to log a warning and submit with
+            # every check skipped. Not registered, so a retry that passes a
+            # context can still go through. A gate-less manager is unchanged.
             if self._risk_gate is not None and risk_context is None:
-                logger.warning(
+                logger.error(
                     "Risk gate is configured but no risk_context was supplied for %s %s x %.4f "
-                    "(coid=%s) -- ALL pre-trade risk checks are being silently skipped for this "
-                    "order. Pass risk_context= to submit_order_with_idempotency to enable them.",
+                    "(coid=%s) -- order REFUSED (fail closed). Pass risk_context= to "
+                    "submit_order_with_idempotency.",
                     intent.side.value, intent.symbol, intent.qty, coid,
+                )
+                return OrderResult(
+                    client_order_id=coid,
+                    broker_order_id=None,
+                    status=OrderStatus.ERROR,
+                    error_message=(
+                        "PRE-TRADE GATE [missing_context]: a risk gate is configured but no "
+                        "risk_context was supplied -- refused rather than skipping every check"
+                    ),
                 )
             if self._risk_gate is not None and risk_context is not None:
                 gate_passed, gate_results = self._risk_gate.run_all(

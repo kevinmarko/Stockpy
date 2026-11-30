@@ -1971,6 +1971,13 @@ export interface TunablesUpdateResult {
   restart_endpoint?: string;
   /** One honest sentence about what this write actually did. */
   note?: string;
+  /**
+   * Keys whose stored runtime-flags override (which beats `.env`) could not
+   * be rewritten to the value just saved, so the `.env` value is NOT in force
+   * for them; `null` when none. Same shape as the execution-mode endpoint's.
+   * Absent from an older backend.
+   */
+  store_conflict?: ExecutionModeStoreConflict | null;
 }
 
 /** One field row in GET /settings/reference. */

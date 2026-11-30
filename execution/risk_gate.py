@@ -17,7 +17,7 @@ Design
 * "Risk-increasing" (``_increases_risk``) is not "BUY": a SELL with
   ``allow_short`` (a forward-test sleeve opening a short) is judged like a new
   long, and a BUY that covers a short of the same strategy and symbol passes
-  like a long's exit. Checks #0, 1, 2, 4, 5, 6 and 9 judge only risk-increasing
+  like a long's exit. Checks #0, 1, 2, 3, 4, 5, 6 and 9 judge only risk-increasing
   orders. For the long-only main_pipeline this is exactly "every BUY".
 * Correlation is checked via **absolute value** — both highly-positive (herding
   risk) and highly-negative (tail P&L amplification) positions are blocked.
@@ -27,7 +27,7 @@ Checks (execution order)
 0.  kill_switch_halt        — soft halt (blocks risk-increasing orders) / hard halt (blocks all)
 1.  max_position_size       — notional > MAX_POSITION_WEIGHT * account equity
 2.  portfolio_heat          — adverse open drawdown > MAX_PORTFOLIO_HEAT (6%)
-3.  max_correlation         — |r| > MAX_CORRELATION (0.85) with any existing holding
+3.  max_correlation         — |r| > MAX_CORRELATION (0.85) with any existing holding (risk-increasing only)
 4.  daily_loss_limit        — intraday P&L < -DAILY_LOSS_LIMIT_PCT (2%)
 5.  macro_kill_switch       — MacroEconomicDTO.killSwitch is True
 6.  hmm_regime              — HMM risk-off prob > HMM_RISK_OFF_BLOCK_THRESHOLD (0.80)
@@ -194,8 +194,8 @@ def _is_finite_number(value: object) -> bool:
 
 def _increases_risk(intent: OrderIntent, context: RiskContext) -> bool:
     """Whether ``intent`` adds exposure, the question every "don't add risk"
-    check asks (soft halt, position size, heat, daily loss, macro kill switch,
-    HMM, minimum validation).
+    check asks (soft halt, position size, heat, correlation, daily loss, macro
+    kill switch, HMM, minimum validation).
 
     * A SELL with ``allow_short`` opens or grows a short: True.
     * Any other SELL closes or trims a long: False (as before).
@@ -578,8 +578,16 @@ class PreTradeRiskGate:
     def max_correlation_check(
         self, intent: OrderIntent, context: RiskContext
     ) -> RiskCheckResult:
-        """Block when |r| > MAX_CORRELATION between new symbol and any existing position."""
+        """Block when |r| > MAX_CORRELATION between new symbol and any existing position.
+
+        Only risk-increasing orders (``_increases_risk``) are judged: closing or
+        trimming a long (or covering a short) reduces the correlated exposure
+        this check caps, so blocking it -- on a high |r| or a NaN correlation --
+        would trap the account in the very concentration it guards against.
+        """
         name = "max_correlation"
+        if not _increases_risk(intent, context):
+            return RiskCheckResult(name, True, "risk-reducing order — correlation check skipped")
         if context.returns_df is None or context.returns_df.empty:
             return RiskCheckResult(name, True, "no returns data — skipping")
         new_sym = intent.symbol.upper()

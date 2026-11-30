@@ -1096,3 +1096,28 @@ def test_abandoned_cycle_places_no_more_orders(paper_env):
     assert broker.submitted == []
     skipped = [o for s in report.sleeves for o in s.get("orders", [])]
     assert skipped and all(o["status"] == "skipped" for o in skipped)
+
+
+def test_cycle_abandoned_during_the_pre_submit_session_read_places_nothing(paper_env, monkeypatch):
+    """Opus API audit f0643 (2026-11-30): ``may_persist`` is re-checked right
+    before submission, after the awaited session re-read (and, in pre/post,
+    the fresh exit-bid read). Before, it ran only at the top of the order
+    loop, so a cycle abandoned during those reads still traded."""
+    import execution.extended_quotes as eq
+
+    state = {"live": True, "reads": 0}
+    real = eq.paper_session_or_regular
+
+    def _abandon_then_read(*a, **k):
+        state["reads"] += 1
+        if state["reads"] >= 2:  # the first read is the run's own, before the loop
+            state["live"] = False
+        return real(*a, **k)
+
+    monkeypatch.setattr(eq, "paper_session_or_regular", _abandon_then_read)
+    broker = _FakeBroker()
+    report = _run(broker, may_persist=lambda: state["live"])
+    assert broker.submitted == []
+    orders = [o for s in report.sleeves for o in s.get("orders", [])]
+    assert orders and all(o["status"] == "skipped" for o in orders)
+    assert all(o["error"] == "cycle abandoned" for o in orders)

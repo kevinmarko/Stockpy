@@ -315,6 +315,10 @@ class _Deferred(Exception):
     """An order not sent because the step deadline ran out first."""
 
 
+class _Abandoned(Exception):
+    """An order not sent because the cycle was abandoned while it waited."""
+
+
 # ---------------------------------------------------------------------------
 # Clocks (module level so tests can pin them)
 # ---------------------------------------------------------------------------
@@ -1773,6 +1777,10 @@ async def run_rule_arm_sleeves(
             except asyncio.TimeoutError:
                 out_of_time["on"] = True
                 raise _Deferred("step deadline reached waiting for the order's rate slot") from None
+            # Re-checked after the last await before submission: a cycle
+            # abandoned during the rate wait places nothing more.
+            if not _may_persist():
+                raise _Abandoned("cycle abandoned waiting for the order's rate slot")
             at = _wall_now()
             risk_ctx = RiskContext(
                 macro=macro_dto, open_positions=list(sl.positions), account=account,
@@ -1861,6 +1869,8 @@ async def run_rule_arm_sleeves(
                             closed_now.add((sid, o["symbol"]))
                 except _Deferred:
                     _note(sl, base, "deferred", _DEFERRED_MSG)
+                except _Abandoned:
+                    _note(sl, base, "skipped", SKIP_ABANDONED)
                 except KillSwitchActiveError as exc:
                     logger.critical("rule-arm sleeves %s: kill switch active (%s)", sid, exc)
                     _note(sl, base, "kill_switch", str(exc))
@@ -2253,6 +2263,11 @@ async def run_rule_arm_sleeves(
                             # The deadline ran out waiting for this order's rate slot:
                             # it and the rest of the arm's legs are deferred.
                             _stop_rest(legs, SKIP_DEFERRED)
+                            break
+                        except _Abandoned:
+                            # The cycle was abandoned during the wait: it and the
+                            # rest of the arm's legs are not sent.
+                            _stop_rest(legs, SKIP_ABANDONED)
                             break
                         except KillSwitchActiveError as exc:
                             logger.critical("rule-arm sleeves %s: kill switch active (%s)", sid, exc)

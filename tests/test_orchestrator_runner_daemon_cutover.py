@@ -324,21 +324,65 @@ class TestLaunchOrchestratorDaemonFastPath:
         with pytest.raises(RuntimeError, match=sub_mode):
             runner.launch_orchestrator()
 
-    @pytest.mark.parametrize(
-        "error", ["network_error", "unavailable", "kill_switch_active",
-                  "command_disabled", "unauthorized", "unexpected_response"],
-    )
-    def test_non_409_trigger_failure_falls_back_to_subprocess(
-        self, monkeypatch, runner, error,
-    ):
+    def test_503_unavailable_falls_back_to_subprocess(self, monkeypatch, runner):
+        """503: the Control API is up but has no daemon to run a cycle, so
+        nothing can start there -- the subprocess fallback applies."""
         self._patch_fast_path(
-            monkeypatch, runner, _trigger_response(error=error), allow_popen=True,
+            monkeypatch, runner, _trigger_response(error="unavailable"), allow_popen=True,
         )
 
         handle = runner.launch_orchestrator()
 
         assert handle.backend == "subprocess"
         assert handle.mode == "orchestrator"
+
+    # Opus API audit f0589 (2026-11-30): these used to fall through to the
+    # subprocess too -- a second, concurrent cycle (network_error /
+    # unexpected_response: the daemon may already have started the run) or a
+    # deliberate refusal turned into a run (kill switch, auth).
+    @pytest.mark.parametrize(
+        "error,match",
+        [("kill_switch_active", "kill switch"), ("command_disabled", "ORCHESTRATOR_DAEMON_TOKEN"),
+         ("unauthorized", "ORCHESTRATOR_DAEMON_TOKEN")],
+    )
+    def test_deliberate_refusal_raises_without_spawning(self, monkeypatch, runner, error, match):
+        self._patch_fast_path(monkeypatch, runner, _trigger_response(error=error))
+
+        with pytest.raises(RuntimeError, match=match):
+            runner.launch_orchestrator()
+
+    @pytest.mark.parametrize("error", ["network_error", "unexpected_response"])
+    def test_unconfirmed_trigger_attaches_to_the_in_flight_run(self, monkeypatch, runner, error):
+        self._patch_fast_path(
+            monkeypatch, runner, _trigger_response(error=error),
+            latest={"run_id": "run-late", "state": "running"},
+            status={"run_id": "run-late", "state": "running", "mode": "full"},
+        )
+
+        handle = runner.launch_orchestrator()
+
+        assert handle.backend == "daemon"
+        assert handle.daemon_run_id == "run-late"
+
+    @pytest.mark.parametrize("error", ["network_error", "unexpected_response"])
+    def test_unconfirmed_trigger_with_nothing_in_flight_raises(self, monkeypatch, runner, error):
+        self._patch_fast_path(
+            monkeypatch, runner, _trigger_response(error=error),
+            latest={"run_id": "run-old", "state": "succeeded"},
+        )
+
+        with pytest.raises(RuntimeError):
+            runner.launch_orchestrator()
+
+    def test_unconfirmed_trigger_on_a_non_full_run_refuses(self, monkeypatch, runner):
+        self._patch_fast_path(
+            monkeypatch, runner, _trigger_response(error="network_error"),
+            latest={"run_id": "run-sub", "state": "running"},
+            status={"run_id": "run-sub", "state": "running", "mode": "data"},
+        )
+
+        with pytest.raises(RuntimeError, match="data"):
+            runner.launch_orchestrator()
 
     def test_daemon_client_import_exception_falls_back(self, monkeypatch, runner):
         """Any unexpected exception in the fast-path block (e.g. a broken

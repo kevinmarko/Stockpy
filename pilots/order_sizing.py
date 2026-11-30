@@ -109,7 +109,18 @@ def validate_order_sizing(
 ) -> Tuple[bool, Optional[str]]:
     """
     Validates if the estimated order total fits within available cash and sizing limits.
+
+    A non-finite total, cash or cap fails closed: every ordered comparison
+    with NaN is False, so it would otherwise fall through to (True, None).
     """
+    try:
+        finite = all(
+            math.isfinite(float(v)) for v in (estimated_total, available_cash, max_position_pct)
+        )
+    except (TypeError, ValueError):
+        finite = False
+    if not finite:
+        return False, "Order total, available cash or position limit unavailable."
     if estimated_total <= 0:
         return False, "Order total must be greater than zero."
     if available_cash < estimated_total:

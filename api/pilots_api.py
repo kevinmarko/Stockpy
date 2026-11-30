@@ -5414,12 +5414,19 @@ def _validate_and_write_payload(
             to_write[key] = json.loads(value) if kind == "json" else value
         env_io.write_many_atomic(to_write)
         per_key_applies = _apply_live_overrides(to_write, actor=actor)
+        store_conflict = _sync_store_overrides_after_env_write(
+            to_write, per_key_applies, actor=actor
+        )
     else:
         per_key_applies = {}
+        store_conflict = None
 
     applied_now = sorted(
         k for k, v in per_key_applies.items() if v == settings_meta.APPLIES_IMMEDIATELY
     )
+    note = _write_note(per_key_applies, applied_now)
+    if store_conflict is not None:
+        note += " " + store_conflict["message"]
     return {
         "written": accepted,
         "rejected": rejected,
@@ -5432,7 +5439,70 @@ def _validate_and_write_payload(
             v != settings_meta.APPLIES_IMMEDIATELY for v in per_key_applies.values()
         ),
         "restart_endpoint": "POST /daemon/restart",
-        "note": _write_note(per_key_applies, applied_now),
+        "note": note,
+        # None, or {keys, reasons, message} for keys whose stored
+        # runtime-flags override could not be brought in line with .env.
+        "store_conflict": store_conflict,
+    }
+
+
+def _sync_store_overrides_after_env_write(
+    to_write: Dict[str, Any], per_key_applies: Dict[str, str], *, actor: str
+) -> Optional[Dict[str, Any]]:
+    """Bring a stored runtime-flags override in line with the ``.env`` write.
+
+    Precedence is shell env > runtime-flags store > ``.env``, so a ``.env``
+    write of a key the store also holds is silently shadowed by the stored
+    value (CLAUDE.md). A key ``_apply_live_overrides`` applied
+    ``immediately`` already went through the store; every other written key
+    goes through ``runtime_flags_writer.sync_override_after_env_write``,
+    which rewrites an existing override (and does nothing when there is
+    none). A stored override that could not be rewritten -- refused, a
+    writer failure, or a shell pin that disagrees -- is returned as
+    ``{"keys", "reasons", "message"}`` (the same shape as the execution-mode
+    endpoint's ``store_conflict``) instead of being assumed away. ``None``
+    when nothing conflicts. Never raises (CONSTRAINT #6); the ``.env`` write
+    already happened and stands.
+    """
+    pending = [k for k in to_write if per_key_applies.get(k) != settings_meta.APPLIES_IMMEDIATELY]
+    if not pending:
+        return None
+    conflicts: Dict[str, str] = {}
+    try:
+        import runtime_flags_writer  # noqa: PLC0415 - lazy, like _apply_live_overrides
+    except Exception:  # noqa: BLE001 - writer not installed: its store is never read either
+        return None
+    for key in pending:
+        value = to_write[key]
+        try:
+            result = runtime_flags_writer.sync_override_after_env_write(key, value, actor=actor)
+        except Exception as exc:  # noqa: BLE001 - per key, never raised
+            conflicts[key] = f"runtime-flags store sync failed ({type(exc).__name__})"
+            continue
+        if result is None:
+            continue  # no stored override: the .env value is the one in force
+        if not getattr(result, "ok", False):
+            conflicts[key] = str(
+                getattr(result, "reason", None) or "runtime-flags store write refused"
+            )
+        elif getattr(result, "applied_value", value) != value:
+            conflicts[key] = "a shell environment variable pins this key to a different value"
+    if not conflicts:
+        return None
+    keys = sorted(conflicts)
+    logger.warning(
+        "settings write: stored runtime-flags override not updated for %s; "
+        "the stored value still wins over .env.", keys,
+    )
+    return {
+        "keys": keys,
+        "reasons": conflicts,
+        "message": (
+            "But the runtime-flags store still overrides "
+            + ", ".join(keys)
+            + ", so the .env value is NOT in force for "
+            + ("it." if len(keys) == 1 else "them.")
+        ),
     }
 
 

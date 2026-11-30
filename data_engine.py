@@ -646,11 +646,30 @@ class DataEngine(IDataProvider):
                     rows = fetchers[key](from_str, to_str)
                     if not rows:
                         continue
-                    value = float(rows[-1]['value'])
+                    # The newest DATED row, held to the same staleness bound
+                    # as a FRED read (FRED_MAX_OBSERVATION_AGE_DAYS): the
+                    # 45-day window alone let a weeks-old T10Y2Y, or an
+                    # undatable row, count as a current reading. A stale or
+                    # undatable newest row leaves the key fabricated, so
+                    # macro_killswitch_data_unavailable still fails closed.
+                    observed, obs = None, None
+                    for r in rows:  # ascending; ">=" keeps the last of a tie, as rows[-1] did
+                        d = _iso_date_or_none(r.get('date'))
+                        if d is not None and (observed is None or d >= observed):
+                            observed, obs = d, r
+                    if obs is None:
+                        continue
+                    if fred_observation_is_stale(key, observed):
+                        logger.warning(
+                            "FMP macro fallback: newest %s row (%s) is stale; not used.",
+                            key, observed,
+                        )
+                        continue
+                    value = float(obs['value'])
                     if not np.isfinite(value):
                         continue
                     values[key] = value
-                    as_of[key] = _iso_date_or_none(rows[-1].get('date'))
+                    as_of[key] = observed
             except Exception as e:
                 # fetch_treasury_curve / fetch_unemployment_rate never raise
                 # (CONSTRAINT #6) -- this guards the import itself and any other
