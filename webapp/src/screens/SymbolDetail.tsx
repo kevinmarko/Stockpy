@@ -245,7 +245,9 @@ export function SymbolDetail() {
   const { ticker = "" } = useParams();
   const nav = useNavigate();
 
-  const { data, loading, error, status, reload } = useApi<SymbolDetailT>(
+  // currentData, not data: useApi keeps the previous ticker's result in `data`
+  // until the new one settles, and the skeleton guard below relies on it.
+  const { currentData: data, loading, error, status, reload } = useApi<SymbolDetailT>(
     () => api.getSymbol(ticker),
     [ticker]
   );
