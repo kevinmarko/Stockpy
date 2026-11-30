@@ -11,9 +11,70 @@
     "portfolio_heat"
   ],
   "account_checks_owner": "agentic_preflight",
-  "n_intents": 2,
+  "n_intents": 3,
   "n_placeable": 0,
   "intents": [
+    {
+      "client_order_id": "5fa32fbf570ae74a21d5c4a25bc8e02b4c8946fbaf7e2721",
+      "symbol": "KO",
+      "action": "SELL",
+      "side": "sell",
+      "qty": 60.0,
+      "target_notional": 2970.39,
+      "order_type": "market",
+      "limit_price": null,
+      "conviction": 0.8,
+      "gate_allowed": true,
+      "gate_reasons": [],
+      "allow_place": false,
+      "rationale": "KO: Exit or reduce the position. The multi-signal composite score is 28/100 (bearish; regime: RISK ON); the 30-day blended forecast implies 7.0% downside (target $46.04 vs current $49.51); Position is -13.0% below the dividend-adjusted cost basis and the 30-day forecast implies further downside. Cutting losses is warranted. (Raw strategy signal: RISK REDUCE.)",
+      "strategy": "risk-reduction signal [RISK ON]",
+      "sources": [
+        {
+          "source_id": "advisory",
+          "target_notional": 0.0
+        }
+      ],
+      "overridden": [],
+      "context": {
+        "decision_price": 49.5064,
+        "data_quality": "OK",
+        "synthetic_inputs": false,
+        "forecast_30d_pct": -0.07,
+        "forecast_is_fallback": false,
+        "forecast_effects": [
+          "case_a_exit"
+        ],
+        "score_components": {
+          "macro_regime": 10.0,
+          "graham_value": 0.0,
+          "dividend_quality": 0.0,
+          "macd_momentum": 10.0,
+          "aroon_trend": -15.0,
+          "forecast_alignment": -10.0,
+          "relative_strength": -10.0,
+          "rsi_extremes": 0.0,
+          "sortino_drawdown": 0.0,
+          "edge_garch": 0.0,
+          "timeseries_momentum": -4.515627,
+          "cross_sectional_momentum": -5.0,
+          "rsi2_mean_reversion": 0.0,
+          "multifactor": 2.895406,
+          "regime_multiplier": 0.0,
+          "lgbm_ranker": 0.0,
+          "news_catalyst": 0.0,
+          "sector_quality_rank": 0.0
+        },
+        "buy_range": "Trim @ $49.85 | Stop @ $49.51",
+        "sell_range": "Sell Now @ market | Stop @ $49.51",
+        "suggested_exit_pct": 1.0,
+        "sector": "Consumer Defensive",
+        "sizing_binding_constraint": null,
+        "regime": "RISK ON",
+        "news_sentiment": null
+      },
+      "exit_kind": "full"
+    },
     {
       "client_order_id": "610884579b0ae481dabf54e8d6f306a470a1605f02cc5216",
       "symbol": "NVDA",

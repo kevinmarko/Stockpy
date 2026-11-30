@@ -251,7 +251,7 @@ def write_advisory_source(
 
     A RAW, unfiltered record of every actionable (BUY/SELL) recommendation --
     conviction filtering happens at compose time (against the LIVE
-    ``queue_builder.CONFIG["min_conviction"]``), not here, so a later config
+    ``queue_builder.conviction_floor(action)``), not here, so a later config
     change is honored without needing to rewrite this file.
     """
     from execution.queue_builder import build_decision_context
@@ -333,11 +333,13 @@ class _ComposedRunResult:
     symbol_sectors: Optional[Dict[str, Optional[str]]] = None
 
 
-def _advisory_min_conviction() -> float:
+def _advisory_min_conviction(action: str = "BUY") -> float:
+    """The live queue floor for ``action`` (``queue_builder.conviction_floor``):
+    0.85 for a BUY, the lower SELL floor for an exit (w173)."""
     try:
-        from execution.queue_builder import CONFIG as _QB_CONFIG
-        return float(_QB_CONFIG.get("min_conviction", 0.85))
-    except Exception:  # pragma: no cover - defensive
+        from execution.queue_builder import conviction_floor
+        return float(conviction_floor(action))
+    except Exception:  # pragma: no cover - defensive: the strictest floor
         return 0.85
 
 
@@ -380,7 +382,7 @@ def compose_targets(
     if equity is None or equity <= 0:
         return []
 
-    min_conviction = _advisory_min_conviction()
+    floors = {"BUY": _advisory_min_conviction("BUY"), "SELL": _advisory_min_conviction("SELL")}
     advisory_claims: Dict[str, Dict[str, Any]] = {}
     for t in (advisory.targets if advisory is not None else []):
         try:
@@ -389,7 +391,7 @@ def compose_targets(
             if not symbol or action not in ("BUY", "SELL"):
                 continue
             conviction = _coerce_float(t.get("conviction")) or 0.0
-            if conviction < min_conviction:
+            if conviction < floors[action]:
                 continue
             if symbol in advisory_claims:
                 continue  # first one wins; duplicates within one cycle shouldn't happen
