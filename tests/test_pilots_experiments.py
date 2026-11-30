@@ -486,8 +486,13 @@ def test_every_registered_lab_arm_is_listed_before_the_lab_starts():
     eq = lab["lab/control/equal_weight"]
     assert eq["group"] == "control" and "L5" in eq["control"]["reason"] and eq["eta_date"] is None
     assert lab["lab/l2_ml_ranker/gbm"]["eta_date"] == "2027-05-03"
-    for sid in ("lab/l2_ml_ranker/gbm", "lab/l4_etf_trend/trend"):
-        assert lab[sid]["status"] == "not_started" and "operator's OK" in lab[sid]["status_reason"]
+    gbm = lab["lab/l2_ml_ranker/gbm"]
+    assert gbm["status"] == "not_started" and "operator's OK" in gbm["status_reason"]
+    # L4 is registered (operator OK 2026-11-30): it shows its paper condition, not the OK reason.
+    trend = lab["lab/l4_etf_trend/trend"]
+    assert trend["status"] == "not_started" and "operator's OK" not in trend["status_reason"]
+    assert trend["status_reason"] == "L4: paper from 2027-01-04 if both arms pass the gate"
+    assert trend["control"]["sleeve_id"] == "lab/l4_etf_trend/sixty_forty"
     assert not [sid for sid in lab if "l9_random_lottery" in sid]  # backtest only: no sleeves
     assert out["sources"]["lab_registry"]["ok"] is True
     json.dumps(out, allow_nan=False)

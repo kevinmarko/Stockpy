@@ -103,6 +103,12 @@ RANDOM_GATE_READS: Tuple[str, ...] = ("l1_momentum", "l5_short_term_reversal", "
 RANDOM_SERVES: Tuple[str, ...] = ("l1_momentum", "l2_ml_ranker", "l3_quality", "l5_short_term_reversal",
                                   "l6_low_volatility", "l7_earnings_drift", "l8_value")
 
+# --- L4 (ETF trend vs 60/40; operator OK 2026-11-30): its builder exists now
+# (scripts/lab_sleeve_build.py's l4 family). Its primary control is its own arm
+# sixty_forty, and it serves neither shared control: it trades its own ten ETFs.
+LIVE_GROUPS += ("l4_etf_trend",)
+# --- end L4
+
 
 def _lab_gate_basis() -> str:
     from validation.lab_stats import LAB_GATE_BASIS
@@ -424,7 +430,10 @@ def decide_all(output_dir: Path, *, pinned_end: date, now_utc: datetime,
         except Exception as exc:  # noqa: BLE001 -- one group never stops the others
             logger.error("lab eligibility %s failed: %s", group, exc, exc_info=True)
             events.append(Event("error", group, f"{type(exc).__name__}: {exc}"))
-    decided_stock = [g for g in LIVE_GROUPS if read_record(group_path(output_dir, g)) is not None]
+    # Only a stock group's decision may trigger the random control's (L4, an ETF
+    # group, is not one: RANDOM_SERVES).
+    decided_stock = [g for g in LIVE_GROUPS
+                     if g in RANDOM_SERVES and read_record(group_path(output_dir, g)) is not None]
     if decided_stock:
         _decide_shared(output_dir, file_name=RANDOM_FILE, sleeve_id=RANDOM_CONTROL_SLEEVE_ID,
                        gate_key=RANDOM_GATE_KEY, reads=RANDOM_GATE_READS, now_utc=now_utc,

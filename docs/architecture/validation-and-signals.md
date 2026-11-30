@@ -109,3 +109,16 @@ day's own VIX print. `BookResult.summary` now also reports `worst_month` / `wors
 (the worst calendar month's compounded net return in the window; L1's exploratory "worst month",
 absent from its frozen read). `lab_backtest.lab_gate_verdict`'s relative drawdown leg has a 1e-12
 rounding guard, so exactly 15 points deeper than SPY passes; the other legs stay strict.
+
+**L4, ETF trend vs 60/40 (operator OK 2026-11-30).** `validation/lab_etf_trend.py` holds both arms'
+rules (`l4_schedules`: monthly, from the first month-end on which all ten ETFs have a 252-session
+total return and the nine risk ETFs a 60-session volatility; `trend_weights`: inverse-volatility
+slots, a slot out of trend goes to BIL) and `build_l4_books` (`lab_books.simulate_book`, net of
+`TieredCostModel`). `scripts/lab_backtest.py --study l4` loads the ten ETFs from the FMP bar store as their own job
+(snapshot `--etf-bars-cache`, `l4_etf_bars_snapshot.pkl`, shared with the sleeve builder) and still loads the stock bars, only for guard B's `lab/control/equal_weight`
+book; its read gates `trend` and `sixty_forty` and has no random control. The scheduler runs it after
+the stock groups (`GROUP_ORDER` + `l4`, so L9's read waits for it), the eligibility step decides it
+(`LIVE_GROUPS` + `l4_etf_trend`; it never triggers or serves a shared control) and the sleeve
+builder's `l4` family builds its targets from the same `l4_schedules` on the same ETF cache.
+Choices: `docs/experiments/l4_etf_trend.md` (2026-11-30 note). Tests: `tests/test_lab_etf_trend.py`,
+`tests/test_lab_backtest_l4.py`, `tests/test_lab_sleeve_build_l4.py`.

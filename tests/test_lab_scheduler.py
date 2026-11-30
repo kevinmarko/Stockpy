@@ -139,7 +139,7 @@ def test_a_pass_freezes_coverage_then_the_read_then_the_window_and_guards(sched)
     # The guard log: each group's "frozen" line is written when its read
     # freezes (it fixes the read date), then one line once L9's window exists.
     lines = [json.loads(x) for x in (out / ls.LOG_FILE).read_text().splitlines()]
-    groups = ("l1", "l3", "l5", "l6")
+    groups = ("l1", "l3", "l5", "l6", "l4")
     expect = [t for st in groups for t in (f"{ls.file_name(st)} frozen", f"{ls.file_name(st)} lottery window")]
     assert [x["trigger"] for x in lines] == expect + ["l9_random_lottery frozen"]
     g5 = lines[-1]["guards"]["groups"]["l5_short_term_reversal"]

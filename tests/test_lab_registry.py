@@ -128,8 +128,9 @@ def test_paper_condition_requires_the_primary_control_to_pass(study):
     own_control = any(a.role == lr.ROLE_CONTROL for a in study.arms)
     cond = study.paper_condition or ""
     if "gate" not in cond:
-        # L2's file gives only its later start; L4 is proposed. Rule 4 governs both.
-        assert study.study_id in {"L2", "L4"}, (study.study_id, cond)
+        # L2's file gives only its later start; rule 4 governs it. (L4 states "both
+        # arms" since its registration on 2026-11-30.)
+        assert study.study_id == "L2", (study.study_id, cond)
         return
     if own_control:
         assert "both arms pass the gate" in cond, (study.study_id, cond)

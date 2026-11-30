@@ -134,6 +134,14 @@ ARMS: Dict[str, ArmSpec] = {
 #: L1's managed arm: its target waits for the signal day's own VIX print when the crash filter can bind.
 MANAGED_SLEEVE_ID = "lab/l1_momentum/managed"
 
+# --- L4 (ETF trend vs 60/40; operator OK 2026-11-30), appended so the entries
+# above stay untouched. Its family trades its own ten ETFs
+# (validation/lab_etf_trend.py), from bars in the scheduler's l4 ETF cache.
+FAMILIES["l4"] = ("l4", "l4_etf")
+ARMS["lab/l4_etf_trend/sixty_forty"] = ArmSpec("l4", "sixty_forty", "monthly")
+ARMS["lab/l4_etf_trend/trend"] = ArmSpec("l4", "trend", "monthly")
+# --- end L4
+
 Schedule = Dict[pd.Timestamp, Dict[str, float]]
 #: L3's extra inputs for the names ever in its universe: (EDGAR facts, fundamentals rows, sector map).
 L3Loader = Callable[[Sequence[str]], Tuple[Dict[str, pd.DataFrame], Dict[str, pd.DataFrame], Dict[str, str]]]
@@ -186,6 +194,15 @@ def family_schedules(family: str, data: Dict[str, Any], exclusions: Iterable[str
             sector_of, cost_model, sleeve_cash=bt.SLEEVE_CASH, min_start=pd.Timestamp(bt.L3_STUDY_START),
             coverage_only=True)
         schedules = {"quality": built["schedules"]["quality"], "multifactor": built["schedules"]["multifactor"]}
+    elif family == "l4":
+        from validation import lab_etf_trend
+
+        # L4 has no stock universe: the study file's ten ETFs, SPY's calendar.
+        cal = bt.lab_calendar(data, extra_sessions)
+        sch = lab_etf_trend.l4_schedules(data["adj_close"].reindex(index=cal, columns=list(lab_etf_trend.L4_ETFS)))
+        schedules = {"trend": sch["trend"], "sixty_forty": sch["sixty_forty"]}
+        u = {"universe": {}, "diagnostics": []}
+        extras["rebalance_log"] = sch["log"]
     else:
         raise ValueError(f"unknown family {family!r}")
     return {"family": family, "calendar": cal, "universe": u["universe"], "diagnostics": u["diagnostics"],
@@ -505,6 +522,10 @@ class SleeveBuilder:
         if end > finished:
             raise ValueError(f"{e} is not a finished ET session (the last one is {finished}): its bars may "
                              "still be forming, so no target is built from them")
+        if family == "l4":
+            from validation import lab_etf_trend
+
+            symbols = list(lab_etf_trend.L4_BAR_SYMBOLS)  # its own ETFs, not the stock candidates
         cache = self.cache_dir / bars_snapshot_name(cache_family)
         try:
             data = bt.load_bars(symbols, bt.DEFAULT_STARTS[study], e, self.fetch,
@@ -980,6 +1001,7 @@ def rehearse(signal_day: date, out_dir: Path, *, output_dir: Path, cache_dir: Pa
     summary: Dict[str, Any] = {"signal_day": signal_day.isoformat(), "fill_day": nxt.isoformat(),
                                "out_dir": str(out_dir), "arms": {}}
     families = [f for f in ("price", "l1", "l3") if not (f == "l3" and skip_l3)]
+    families.append("l4")  # L4: its own ten ETFs
     for family in families:
         try:
             fam = b.load_family(family, signal_day, nxt, symbols=symbols, exclusions=excl, ex_sha=ex_sha)

@@ -141,6 +141,18 @@ No L9 strategy is ever a sleeve or a paper arm. ``--coverage-only`` prints
 each strategy's membership counts and name turnover and computes no return. A random strategy failing the gate is
 the expected result, so the exit code is 2 only for a short universe.
 
+Study L4 (``--study l4``)
+-------------------------
+ETF trend vs 60/40 (``docs/experiments/l4_etf_trend.md``, operator OK
+2026-11-30; ``validation/lab_etf_trend.py``). Its own ten ETFs (SPY, EFA, EEM,
+IEF, TLT, TIP, GLD, DBC, VNQ, BIL), fetched like every other bar set (FMP
+dividend-adjusted closes for returns, non-split-adjusted for cost prices) and
+cached with ``--etf-bars-cache``; monthly, both arms from the first month all
+ten have 12 months of history. No stock universe and no random control. The
+stock bars are still loaded (``--bars-cache``, the cache L1, L5 and L6 share)
+for guard B's ``lab/control/equal_weight`` book only. ``--coverage-only``
+prints each ETF's bars and the start month, and computes no return.
+
 It prints no "adopt" or "drop" verdict. The study's decision rule needs the
 12-month paper read too; this prints the backtest half (gate and d_t) and
 the study file gets a dated note.
@@ -220,6 +232,7 @@ from scripts.build_lab_universe import (  # noqa: E402
 from validation import lab_books, lab_events, lab_price_books, lab_quality, lab_stats, lab_value  # noqa: E402
 from validation import lab_lottery  # noqa: E402
 from validation import lab_insider  # noqa: E402
+from validation import lab_etf_trend  # noqa: E402
 from scripts import lab_guards  # noqa: E402
 
 logger = logging.getLogger("lab_backtest")
@@ -253,6 +266,16 @@ STUDY_FILES["l10"] = "l10_insider"
 DEFAULT_STARTS["l10"] = "2004-01-01"
 COVERAGE_STUDIES += ("l10",)
 # --- end L10
+
+# --- L4 (ETF trend vs 60/40; operator OK 2026-11-30, docs/experiments/l4_etf_trend.md):
+# registered separately so the other studies' entries above stay untouched. It
+# trades its own ten ETFs (validation/lab_etf_trend.py, bars via --etf-bars-cache);
+# the stock bars are loaded as for L1, for guard B's lab/control/equal_weight book.
+STUDIES += ("l4",)
+STUDY_FILES["l4"] = "l4_etf_trend"
+DEFAULT_STARTS["l4"] = "2005-01-01"
+COVERAGE_STUDIES += ("l4",)
+# --- end L4
 #: Price-only studies (``validation/lab_price_books.py``): treatment arm name.
 PRICE_STUDIES = {"l5": "losers", "l6": "low_vol"}
 DEFAULT_START = DEFAULT_STARTS["l1"]
@@ -1636,6 +1659,123 @@ def lottery_lines(report: Dict[str, Any]) -> List[str]:
 
 
 # ---------------------------------------------------------------------------
+# L4: ETF trend vs 60/40 (validation/lab_etf_trend.py; operator OK 2026-11-30)
+# ---------------------------------------------------------------------------
+
+L4_CONTROL_SLEEVE_ID = "lab/l4_etf_trend/sixty_forty"
+
+
+def _l4_universe_block(cov: Dict[str, Any], missing_etfs: Sequence[str]) -> Dict[str, Any]:
+    """L4 has no stock universe: its "universe" is the study file's ten ETFs. A
+    rebalance with a data gap, or no complete month at all, counts as short, so
+    the scheduler holds the read for the operator as it does a short universe."""
+    n = len(lab_etf_trend.L4_ETFS)
+    sizes = [n - len(r["missing"]) - (0 if r["traded"] else 1) for r in cov["by_rebalance"]]
+    short = int(cov["short_rebalances"])
+    if cov["start_signal_day"] is None:
+        short = max(short, 1)
+    return {
+        "rule": {"size": n, "etfs": list(lab_etf_trend.L4_ETFS),
+                 "note": "the study file's ten ETFs, fixed; L4 does not use the lab stock universe"},
+        "exclusions_sha256": None,
+        "rebalances": int(cov["rebalances"]),
+        "short_rebalances": short,
+        "min_size": int(min(sizes)) if sizes else 0,
+        "etfs_without_bars": list(missing_etfs),
+        "by_rebalance": cov["by_rebalance"],
+    }
+
+
+def run_l4(data: Dict[str, Any], etf: Dict[str, Any], cost_model: Any, *,
+           seed: int = lab_stats.DEFAULT_SEED, n_draws: int = lab_stats.DEFAULT_N_DRAWS,
+           gate: Optional[Callable[..., Dict[str, Any]]] = None, coverage_only: bool = False,
+           ew_universe: Optional[Dict[str, Any]] = None,
+           guard_start: Optional[pd.Timestamp] = None) -> Dict[str, Any]:
+    """L4's read: trend against sixty_forty on the ten ETFs' bars (``etf``), with
+    guard B's e_t against ``lab/control/equal_weight`` built on the stock bars
+    (``data``, ``ew_universe``) like every other group. With ``coverage_only`` the
+    report holds each ETF's bar coverage and the start month, and no returns."""
+    cal = lab_calendar(etf)
+    etfs = list(lab_etf_trend.L4_ETFS)
+    adj = etf["adj_close"]
+    missing = [s for s in etfs if s not in adj.columns or adj[s].dropna().empty]
+    closes = adj.reindex(index=cal, columns=etfs)
+    trade_prices = etf["raw_close"].reindex(index=cal, columns=etfs)
+    params = lab_etf_trend.L4Params()
+    cov = lab_etf_trend.coverage(closes, params)
+    report: Dict[str, Any] = {
+        "study": STUDY_FILES["l4"],
+        "labels": {"treatment": "trend", "control": "sixty_forty"},
+        "control_sleeve_id": L4_CONTROL_SLEEVE_ID,
+        "primary": "d_t = trend - sixty_forty, net daily return",
+        "params": asdict(params),
+        "universe": _l4_universe_block(cov, missing),
+        "etf_coverage": {k: v for k, v in cov.items() if k != "by_rebalance"},
+        "etf_data": {"symbols_requested": etf.get("requested"), "symbols_with_return_bars": etf.get("fetched_returns"),
+                     "symbols_with_trade_price_bars": etf.get("fetched_universe"), "end": etf.get("end"),
+                     "survivorship": lab_etf_trend.SURVIVORSHIP_NOTE},
+    }
+    if coverage_only:
+        report["coverage_only"] = True
+        return report
+    if str(etf.get("end")) != str(data.get("end")):
+        raise RuntimeError(f"the ETF bars end {etf.get('end')} and the stock bars {data.get('end')}: pass "
+                           "caches made for the same --end")
+    built = lab_etf_trend.build_l4_books(closes, cost_model, sleeve_cash=SLEEVE_CASH, params=params,
+                                         trade_prices=trade_prices)
+    books: Dict[str, lab_books.BookResult] = built["books"]
+    t0 = built["comparison_start"]
+    sub0 = max(pd.Timestamp(SUBPERIOD_START), t0) if t0 is not None else None
+    spy = closes["SPY"].where(closes["SPY"] > 0)
+    spy_ret = spy / spy.shift(1) - 1.0
+    exploratory: Dict[str, Any] = {
+        "gross_d_t": compare(books["trend"].gross_returns, books["sixty_forty"].gross_returns, t0, seed, n_draws),
+        "spy_worst_months": lab_etf_trend.worst_spy_months(
+            spy_ret, {"trend": books["trend"].returns, "sixty_forty": books["sixty_forty"].returns}, cal, t0),
+        "correlation_with_stock_groups": ("only against lab/control/equal_weight here (below); the other "
+                                          "groups' arms are not built by this run"),
+    }
+    report.update({
+        "comparison_start": str(t0.date()) if t0 is not None else None,
+        "start_signal_day": (str(built["start_signal_day"].date())
+                             if built["start_signal_day"] is not None else None),
+        "primary_read": compare(books["trend"].returns, books["sixty_forty"].returns, t0, seed, n_draws),
+        "subperiod_2015": compare(books["trend"].returns, books["sixty_forty"].returns, sub0, seed, n_draws),
+        "exploratory": exploratory,
+        # Every arm summarized over the comparison window (max drawdown included).
+        "arms": {k: b.summary(t0) for k, b in books.items()},
+    })
+    if ew_universe is not None:
+        ew = equal_weight_book(data, ew_universe, cost_model)
+        report["guard_inputs"] = {"e_t_vs_equal_weight": equal_weight_guard_input(
+            books["trend"], ew, t0, guard_start, seed=seed, n_draws=n_draws)}
+        a, b = _window(books["trend"].returns, t0), _window(ew.returns, t0)
+        both = pd.concat([a.rename("t"), b.rename("e")], axis=1, join="inner").dropna()
+        exploratory["trend_vs_equal_weight_rho"] = (lab_stats.return_correlation(both["t"], both["e"])
+                                                    if len(both) else None)
+    if gate is not None:
+        report["gate"] = {arm: gate(books[arm], t0) for arm in ("trend", "sixty_forty")}
+    return report
+
+
+def l4_coverage_lines(report: Dict[str, Any]) -> List[str]:
+    """L4's bar coverage and start month. No returns."""
+    c = report["etf_coverage"]
+    lines = [f"Study {report['study']}: ETF coverage (no returns computed)"]
+    for e in c["etfs"]:
+        lines.append(f"{e['symbol']}: {e['bars']} bars, {e['first_bar'] or 'none'} to {e['last_bar'] or 'none'}")
+    lines.append(f"First month-end with all ten complete: {c['start_signal_day'] or 'none'} "
+                 f"(first fill {c['first_fill'] or 'none'}); {c['rebalances']} monthly rebalances, "
+                 f"{c['short_rebalances']} with a data gap")
+    for g in c["gaps"]:
+        lines.append(f"  gap {g['signal_day']}: missing {', '.join(g['missing']) or 'none'}"
+                     + ("" if g["traded"] else f"; no fill ({g.get('reason')})"))
+    lines.append(f"Risk ETFs in trend per month: {_fmt(c['mean_risk_etfs_in_trend'], digits=1)} of 9 on average")
+    lines.extend(_data_lines(report))
+    return lines
+
+
+# ---------------------------------------------------------------------------
 # Output
 # ---------------------------------------------------------------------------
 
@@ -1651,6 +1791,8 @@ def summary_lines(report: Dict[str, Any]) -> List[str]:
     """A short plain-text read for the terminal."""
     if report.get("study") == STUDY_FILES["l9"]:
         return lottery_lines(report)
+    if report.get("coverage_only") and report.get("study") == STUDY_FILES["l4"]:
+        return l4_coverage_lines(report)
     if report.get("coverage_only"):
         if "events_coverage" in report:
             return events_coverage_lines(report)
@@ -1847,6 +1989,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true",
                    help="run an FMP bar fetch in daytime (04:00-20:00 ET weekdays); logged")
     p.add_argument("--n-draws", type=int, default=lab_stats.DEFAULT_N_DRAWS, help=argparse.SUPPRESS)
+    p.add_argument("--etf-bars-cache", type=Path, default=None,
+                   help="l4: snapshot of its ten ETFs' bars from the FMP bar store (the stock bars stay in --bars-cache)")
     return p
 
 
@@ -1997,6 +2141,22 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
                                        coverage_only=args.coverage_only,
                                        group_windows=group_windows,
                                        only_group_windows=args.lottery_window_for is not None)
+        elif args.study == "l4":
+            # Its ten ETFs come through the FMP bar store like the stock bars
+            # (fetch=None in production; never a direct FMP call), as their own job.
+            try:
+                etf = load_bars(list(lab_etf_trend.L4_BAR_SYMBOLS), args.start, args.end, fetch,
+                                args.etf_bars_cache, match_end=end_given, force=args.force,
+                                job_name="lab_backtest:l4_etf")
+            except BarsUnavailable as exc:
+                print(f"lab backtest: L4 ETF bars: {exc}; nothing built, retried next pass", file=sys.stderr)
+                from data.eod_bar_store import EXIT_REFUSED
+
+                return EXIT_REFUSED if exc.refused else 1
+            report = run_l4(data, etf, cost_model, n_draws=args.n_draws,
+                            gate=None if args.coverage_only else gate, coverage_only=args.coverage_only,
+                            ew_universe=None if args.coverage_only else price_universe(data, exclusions, ex_sha),
+                            guard_start=guard_start)
         elif args.study in PRICE_STUDIES:
             u = price_universe(data, exclusions, ex_sha)
             report = run_price_study(args.study, data, u, cost_model, n_draws=args.n_draws,

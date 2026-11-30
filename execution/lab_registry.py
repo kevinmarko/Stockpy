@@ -136,12 +136,11 @@ LAB_STUDIES: Tuple[LabStudy, ...] = (
         "the 2010 to 2026 backtest, and 12 months of paper days",
     ),
     LabStudy(
+        # Registered on the operator's OK of 2026-11-30 (the study file's dated note).
         "L4", "l4_etf_trend", "trend following across asset-class ETFs", "docs/experiments/l4_etf_trend.md",
-        STATUS_PROPOSED, "2026-11-25",
+        STATUS_REGISTERED, "2026-11-30",
         (LabArm("sixty_forty", ROLE_CONTROL), LabArm("trend", ROLE_TREATMENT)),
-        "lab/l4_etf_trend/sixty_forty", None,
-        "This is a new strategy and Pilot, so per CLAUDE.md it needs the operator's OK before any code "
-        "is built.",
+        "lab/l4_etf_trend/sixty_forty", "if both arms pass the gate", None,
         _REGISTERED_START, _REGISTERED_FIDELITY, _REGISTERED_EDGE,
         "the backtest from the first full month, and 12 months of paper days",
     ),
