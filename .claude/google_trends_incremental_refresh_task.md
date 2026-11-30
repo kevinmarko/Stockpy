@@ -5,7 +5,7 @@ Plan: `.claude/google_trends_incremental_refresh_implementation_plan.md`
 - [x] Verify the phase-lock fix (PR #1215) with the 7-day check; record results and the capacity limit in
       `docs/known_issues/google_trends_rate_limit_phase_lock_2026_11.md` (2026-11-30)
 - [x] Draft the implementation plan
-- [ ] Operator review of the plan (open questions 1-3)
+- [x] Operator review of the plan: flag default off, full re-download every 14 days, low-volume terms out of scope (2026-11-30)
 - [ ] Store: `kind` column + migration, `record_batch(kind=)`, `last_full_completes`, prune per kind
 - [ ] Stitcher: `splice_newest_window`
 - [ ] Daemon: choose full vs incremental per term; incremental path

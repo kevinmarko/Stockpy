@@ -1,6 +1,6 @@
 # Google Trends incremental refresh: implementation plan
 
-**Status:** Draft for operator review (2026-11-30). No code yet.
+**Status:** Approved by the operator (2026-11-30), with the recommended answers below. No code yet.
 **Branch:** `claude/google-trends-svi-live-drw74r`.
 **Tier:** Data layer and daemon runtime. Display-only: nothing that scores, sizes or places trades
 reads Google Trends. Under the freeze it counts as an enhancement to an existing feature (operator
@@ -178,7 +178,7 @@ Verification: the targeted files above, `npm run --prefix webapp typecheck` plus
 4. Rollback: set the flag to false. Stored series stay valid, and the next refresh of each term is
    a full download.
 
-## Open questions for the operator
+## Decisions (operator, 2026-11-30: all three recommendations accepted)
 
 1. **Default on or off?** Recommendation: off, then turn it on after merging. It is display-only, so
    shipping it on is defensible, but off keeps `git pull` from changing behaviour.
