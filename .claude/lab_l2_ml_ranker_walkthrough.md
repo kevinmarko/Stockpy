@@ -109,3 +109,92 @@ three. Every conflict below is two appends at the same anchor: keep both sides.
   `lab_eligibility.DAY_AFTER_FREEZE_GROUPS`; #1567 does the same for L7/L8 via
   `lab_registry.START_AFTER_FREEZE_RULE`. Whoever merges second should keep one
   mechanism for all four groups.
+
+## Amendment of 2026-11-30 (the operator's answers on the method)
+
+Commits: `3acce664` restores the 2026-11-30 method note to its exact `d85e620a`
+wording (`git diff d85e620a` on the file shows only additions) and appends the
+amendment before any code; `fa917263` implements it; a later docs commit adds
+the record-key detail line. No L2 data was read.
+
+### What changed
+- **Book-to-market (item 1):** `validation/lab_ml_ranker.py::book_to_market_asof`
+  = EDGAR equity (us-gaap `StockholdersEquity`, else ifrs-full
+  `EquityAttributableToOwnersOfParent`) filed by the signal day, over
+  `market_value_asof` = L8's own helpers (`lab_value.share_count` with its
+  multi-class rule, `_value_at`, the split factor) x the as-traded close that
+  day. The strict loader (`edgar_fetch_l2_facts`) now keeps trimmed companyfacts
+  (`trim_l2_companyfacts`); L3's ratios are derived from them
+  (`sneqr_quality_frame`). The live sleeves call the same function. The
+  `pb_ratio` path is gone.
+- **Start (item 2):** L2 left `DAY_AFTER_FREEZE_GROUPS`; #1568's helpers copied
+  into this branch are removed (eligibility now differs from main only by L2's
+  block: `LIVE_GROUPS`, `l2_ic_gate`, `EXTRA_GATES`, `moved_reads`). A December
+  read starts L2 2027-01-04 with reads 2027-04-05 / 2028-01-04 (tested).
+- **Floor and cooling (item 3):** `L2Params.bm_coverage_floor` and
+  `quality_coverage_floor` = 0.80 (reason: 1 − top_frac, so names missing a
+  feature can never fill a book alone); the read raises `L2DataError` below it;
+  the coverage pass reports it. `lab_scheduler.STUDY_COOLING_DAYS = {"l2": 7}`;
+  `coverage_ready` uses the larger of it and the global setting (0).
+- **Registry (item 4):** `ml/lgbm_ranker_panel_registry.py` (+ an
+  `lgbm_ranker_panel` block in `ml/registry.yaml`). Read fits are recorded on
+  `--freeze` before the file is written (a failure stops the freeze); live fits
+  in `SleeveBuilder.load_family` (a failure builds no target). Live retrains need
+  the frozen read's LightGBM version. Default paths are under
+  `LOCAL_DATA_ROOT`, which the root conftest already redirects; no conftest
+  change was needed, and tests pass their own tmp paths.
+- **Disclosures and diagnostics (item 5):** in the note; the read now carries
+  `held_log[*].{gbm,blend}_missing_{bm,quality}` and
+  `exploratory.missing_fundamentals`.
+
+### Scheduler order check (asked for)
+`Scheduler.run_pass` freezes the reads first, then `run_sleeve_stage`, whose
+`SleeveBuilder.run` calls `lab_eligibility.decide_all` before
+`trading_sleeves` and before any target is built (pinned by
+`test_the_scheduler_writes_eligibility_before_the_sleeve_builder_builds_targets`).
+A group is decided only on the pass whose pinned end is the session before its
+start, so with the default rule a December L2 read is decided on the
+2026-12-31 pass and its first targets are built in that same pass.
+
+### Mutation proofs (amendment rules)
+21 mutations, all caught. The write-once mutation first left the hard-link
+guard in place and so changed nothing; rerun with the guard also replaced by
+`os.replace` (by hand, file restored), it was caught.
+
+| Mutation | Caught by |
+|---|---|
+| B/M priced at the adjusted close | `test_panel_book_to_market_uses_the_as_traded_close` |
+| equity visible 30 days before filing | EDGAR B/M test, B/M lookahead perturbation |
+| equity never stale | EDGAR B/M test |
+| negative book dropped | EDGAR B/M test |
+| split factor ignored | `test_market_value_is_l8s_market_value_for_every_name_and_day` |
+| floor `>` instead of `>=` | floor test |
+| floor not enforced on the read | floor test, runner floor test |
+| floor 70% | floor test |
+| missing-fundamentals diagnostic always 0 | diagnostic test |
+| L2 cooling 0 / per-study cooling ignored | scheduler cooling test |
+| records overwritten | registry write-once test (manual run) |
+| entry moved back to an older day | registry test |
+| hash not checked | registry bad-input test |
+| live retrain ignores the pin | pin test |
+| live fits not recorded | builder-pass and registry-failure tests |
+| read fits not recorded | frozen-read and registry-failure runner tests |
+| L2's reads not moved / only moved later | December-read test |
+| strict fetcher returns the untrimmed payload | strict fetcher test |
+
+### Gates for the amendment (committed tree `fa917263`)
+- Offline targeted run, `-m "not network"`: every `tests/test_lab_*.py`, the new
+  registry test, and every test importing a changed module or the registry
+  (`test_registry_load`, `test_registry_yaml_comment_preservation`,
+  `test_retrain_models`, `test_train_lgbm`, `test_train_meta_labelers`,
+  `test_pilots_api`, `test_investyo_mcp_server`, `test_lgbm_ranker_signal`, and
+  the rest listed in the PR): **2257 passed, 0 failed**.
+- Disclosure: an earlier run of the same list included
+  `tests/test_validation_lgbm_ranker_registry.py`, a `network`-marked module, by
+  name; its three tests tried a yfinance download for AAPL (rate-limited, no L2
+  data) and failed. They are not part of the offline gate and were left out of the
+  clean run above.
+- `scripts/local_ci.py --profile quick --all-paths`: lint PASS 0.1s,
+  webapp-typecheck PASS 18.8s, webapp-test PASS 142.0s, webapp-build PASS 22.6s,
+  bandit PASS 16.0s, ml-audit PASS 9.2s, ml-lookahead PASS 305.4s; all selected
+  steps passed.
