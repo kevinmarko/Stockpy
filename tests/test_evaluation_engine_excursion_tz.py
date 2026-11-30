@@ -47,7 +47,7 @@ class _OneTradeStore:
             "exit_price": entry_price,
             "shares": 1.0,
             "side": side,
-            "strategy": None,
+            "strategy": "main_pipeline",
             "notes": None,
             "conviction": np.nan,
         }])

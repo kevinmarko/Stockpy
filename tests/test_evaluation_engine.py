@@ -967,6 +967,7 @@ class TestEvaluatePortfolioWithHistory:
             entry_ts=entry_ts,
             entry_price=100.0,
             shares=50.0,
+            strategy="main_pipeline",
         )
 
         original_store_init = transactions_store.TransactionsStore.__init__
@@ -1019,7 +1020,7 @@ class TestEvaluatePortfolioWithHistory:
     def _run(side, highs, lows, entry_ts=datetime(2026, 6, 20, 14, 30, 0)):
         store = transactions_store.TransactionsStore(db_url="sqlite:///:memory:")
         store.record_trade(symbol="AAPL", side=side, entry_ts=entry_ts,
-                           entry_price=100.0, shares=50.0)
+                           entry_price=100.0, shares=50.0, strategy="main_pipeline")
         original_store_init = transactions_store.TransactionsStore.__init__
 
         def mock_init(self, db_url=None, *, readonly=False, **kwargs):
@@ -1463,6 +1464,7 @@ class TestCalibrationCurveEdges:
             "entry_price": [100.0, 100.0, 100.0, 100.0, 100.0],
             "exit_price": [110.0, 90.0, 95.0, 105.0, 120.0],
             "side": ["long", "short", "long", None, "long"],
+            "strategy": ["main_pipeline"] * 5,
         })
         out = calibration_curve(self._Store(df), n_bins=10, min_trades_per_bin=4)
         assert len(out) == 10
@@ -1793,7 +1795,8 @@ class TestEvaluatePortfolioBranches:
 
     def _trade_df(self, exit_ts="2026-06-24"):
         return pd.DataFrame({"entry_ts": ["2026-06-20"], "exit_ts": [exit_ts],
-                             "entry_price": [100.0], "side": ["long"]})
+                             "entry_price": [100.0], "side": ["long"],
+                             "strategy": ["main_pipeline"]})
 
     def test_fetch_technical_raw_provider_and_attribution_and_covar(self):
         class _Provider:

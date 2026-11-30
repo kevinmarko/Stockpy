@@ -209,7 +209,14 @@ def _run(mode: str, creds_fd: int, emit) -> int:
                 # below (which calls _login_with directly, bypassing
                 # _fetch_live_snapshot) needs to own them itself.
                 emit({"event": "phase", "phase": "fetching_snapshot"})
-                rp.fetch_account_snapshot(force=True)
+                # allow_stale_fallback=False: a failed login/fetch must reach
+                # the except branches below (challenge_unsupported /
+                # auth_failed). By default fetch_account_snapshot swallows it
+                # (EOFError from an input() challenge included) and returns
+                # the cached snapshot, so the worker reported ok:True for a
+                # refresh that never happened, and the orders ingest ran
+                # after a login that never succeeded.
+                rp.fetch_account_snapshot(force=True, allow_stale_fallback=False)
                 _ingest_orders_best_effort(emit)
             else:
                 # "connect": verify the candidate credentials and establish

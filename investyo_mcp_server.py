@@ -1944,7 +1944,11 @@ def execute_paper_trade(
     allowlisted model strategies (settings.MODEL_TRADE_STRATEGIES,
     execution/model_trade_policy.py). So the tool refuses a model strategy id
     (e.g. 'main_pipeline') -- a caller-supplied price must never become model
-    evidence -- and 'close' only closes a non-model open trade.
+    evidence -- and 'close' only closes a non-model open trade. The rows live in
+    the shared ``trades`` ledger but are filtered out of every learner and
+    display reader through ``filter_model_trades``: Kelly, the scoring Edge
+    Ratio, ``evaluation_engine.calibration_curve`` and
+    ``evaluation_engine.evaluate_portfolio`` (MAE/MFE/Edge Ratio).
 
     Args:
         symbol: The stock ticker (e.g. AAPL).
