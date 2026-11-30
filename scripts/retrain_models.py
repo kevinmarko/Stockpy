@@ -45,8 +45,9 @@ via the launchd plist ``scripts/com.investyo.monthly-retrain.plist``
 
 CLI
 ---
-    python -m scripts.retrain_models [--offline] [--tickers T,T,...]
-                                     [--signals S,S,...] [--log-level LEVEL]
+    python -m scripts.retrain_models [--offline --registry-path P --save-dir D]
+                                     [--tickers T,T,...] [--signals S,S,...]
+                                     [--log-level LEVEL]
 """
 
 from __future__ import annotations
@@ -55,6 +56,7 @@ import argparse
 import logging
 import sys
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional
 
@@ -110,6 +112,7 @@ def retrain_all(
     signals: Optional[List[str]] = None,
     offline: bool = False,
     registry_path: Optional[Path] = None,
+    save_dir: Optional[Path] = None,
 ) -> RetrainReport:
     """Retrain the LGBM ranker + every configured meta-labeler.
 
@@ -117,6 +120,12 @@ def retrain_all(
     the rest (dead-letter resilience). Returns a :class:`RetrainReport` whose
     ``any_crash`` flag drives the process exit code. This function itself never
     raises for a per-model failure — it records it and continues.
+
+    ``offline`` trains on synthetic data, which must never reach the shared
+    model dir/registry (audit w137, 2026-11-30): ``confirm_shared_write`` is
+    passed only on non-offline runs, and both trainers refuse a synthetic
+    run that has no isolated ``registry_path`` and ``save_dir`` (each such
+    refusal is recorded as that model's crash).
     """
     # Staleness sweep: warn (once per model, deduped) about any model that was
     # already past its retrain window BEFORE this run started. Lazy-imported
@@ -137,6 +146,11 @@ def retrain_all(
 
     lgbm_tickers = tickers if tickers else list(_DEFAULT_TICKERS)
     signal_ids = signals if signals else list(META_LABELED_SIGNAL_IDS)
+    save_dir = Path(save_dir) if save_dir is not None else None
+    lgbm_save_path = (
+        save_dir / f"lgbm_{datetime.now(timezone.utc):%Y%m%d}.pkl"
+        if save_dir is not None else None
+    )
 
     # ---- 1. LGBM cross-sectional ranker -------------------------------------
     logger.info("Retraining LGBM ranker (%d tickers, offline=%s) ...",
@@ -145,13 +159,14 @@ def retrain_all(
         summary = run_training(
             lgbm_tickers,
             offline=offline,
+            save_path=lgbm_save_path,
             registry_path=registry_path,
-            # This scheduled retraining job's entire purpose is a genuine,
-            # intentional production training run -- confirm_shared_write=True
-            # is the deliberate opt-in run_training() requires whenever
-            # save_path/registry_path are left unset (registry_path defaults
-            # to None here, and save_path is never passed at all).
-            confirm_shared_write=True,
+            # A real-data scheduled retrain is a genuine, intentional
+            # production training run -- confirm_shared_write=True is the
+            # deliberate opt-in run_training() requires whenever
+            # save_path/registry_path are left unset. Never for --offline:
+            # synthetic-data models must not reach the shared registry.
+            confirm_shared_write=not offline,
         )
         logger.info(
             "LGBM ranker retrained: dsr=%s pbo=%s n_train=%s deployable=%s",
@@ -176,6 +191,7 @@ def retrain_all(
                 force_synthetic=offline,
                 update_registry=True,
                 registry_path=registry_path,
+                models_dir=save_dir,
             )
             if path is None:
                 logger.warning(
@@ -248,6 +264,12 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--registry-path", type=str, default=None,
         help="Override registry.yaml path (for tests).",
     )
+    p.add_argument(
+        "--save-dir", type=str, default=None,
+        help="Write model artifacts to this directory instead of the shared "
+             "model dir. --offline (synthetic data) requires it and "
+             "--registry-path.",
+    )
     p.add_argument("--log-level", type=str, default="INFO")
     return p.parse_args(argv)
 
@@ -268,12 +290,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.signals else None
     )
     registry_path = Path(args.registry_path) if args.registry_path else None
+    save_dir = Path(args.save_dir) if args.save_dir else None
 
     report = retrain_all(
         tickers=tickers,
         signals=signals,
         offline=args.offline,
         registry_path=registry_path,
+        save_dir=save_dir,
     )
     _print_summary(report, registry_path)
 

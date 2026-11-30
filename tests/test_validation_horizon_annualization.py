@@ -375,8 +375,9 @@ class TestLgbmAdapterDeclaresHorizonAndUsesRealReturns:
             return pd.Series([0.01], index=[X_slice.index[0]])
         monkeypatch.setattr(train_lgbm, "_long_short_returns", _capture)
 
-        X, y, strategy_fn = rv._build_lgbm_ranker_adapter(closes)
+        X, y, (strategy_fn, t1) = rv._build_lgbm_ranker_adapter(closes)
         assert callable(strategy_fn) and not X.empty
+        assert t1.index.equals(X.index)
         assert strategy_fn.return_horizon_days == 21
         assert strategy_fn.sampling_step_days == 5
 

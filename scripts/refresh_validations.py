@@ -4076,6 +4076,12 @@ def _build_lgbm_ranker_adapter(
       ``docs/signals/lgbm_ranker.md``'s Backtest Validation section for
       whether a live run was able to measure it directly).
 
+    Returns ``(X_outer, y_outer, (strategy_fn, t1))``: ``t1`` is the outer
+    date's label end (its latest 21-trading-day forward-window end), which
+    the harness threads into CPCV so training dates whose labels overlap a
+    test block are purged (audit w011, 2026-11-30; before that the harness
+    got ``t1=None`` and purged one 5-day sampling step, not 21 days).
+
     Returns ``(X, y, {})`` on an empty/insufficient panel — the standard
     dead-letter shape every adapter here uses (``run_validations`` raises a
     per-strategy ``RuntimeError``, never crashes the whole sweep).
@@ -4225,7 +4231,21 @@ def _build_lgbm_ranker_adapter(
     strategy_fn.return_horizon_days = LGBM_RANKER_HORIZON_DAYS
     strategy_fn.sampling_step_days = LGBM_RANKER_STEP_DAYS
 
-    return X_outer, y_outer, strategy_fn
+    # Outer CPCV label ends (audit w011, 2026-11-30): each outer date's
+    # observation is a 21-TRADING-day forward return, so its label ends at
+    # the latest forward-window end (t1_panel, date + 21 trading rows of the
+    # panel's own price calendar) of any of that date's rows. Without this
+    # the harness got t1=None and CombinatorialPurgedCV synthesized a "next
+    # sampled date" end (5 trading days), so the ~4 training dates before
+    # each test block whose labels run into it were never purged. A date
+    # with no known end stays NaT, which the splitter purges as if it ran to
+    # the last observable time.
+    t1_outer = pd.Series(
+        pd.to_datetime(t1_panel).groupby(level=0).max().reindex(dates).to_numpy(),
+        index=dates,
+    )
+
+    return X_outer, y_outer, (strategy_fn, t1_outer)
 
 
 def _build_pairs_trading_adapter(
@@ -4950,13 +4970,14 @@ def _validate_single_strategy(
         #    from the MultiIndex's Date level (X.index[0] is a tuple for
         #    a MultiIndex, so `.date()` would raise AttributeError).
         #    Checked FIRST since this shape is also callable.
-        # 2. precomputed is itself a ready-made strategy_fn callable
-        #    (currently only _build_lgbm_ranker_adapter — see its own
+        # 2. precomputed is itself a ready-made strategy_fn callable, or a
+        #    (strategy_fn, t1) pair for a flat-indexed adapter whose labels
+        #    span more than one row (_build_lgbm_ranker_adapter, see its
         #    docstring for why a static precomputed dict can't honestly
-        #    validate a trained model). X stays flat-indexed for this
-        #    adapter, so the plain X.index[0].date() derivation applies;
-        #    no t1 override (CombinatorialPurgedCV synthesizes its own
-        #    default for a flat index).
+        #    validate a trained model, and for its t1). X stays flat-indexed,
+        #    so the plain X.index[0].date() derivation applies. A bare
+        #    callable gets no t1 override (CombinatorialPurgedCV synthesizes
+        #    its own default for a flat index).
         # 3. Otherwise, the pre-existing Dict[str, pd.Series] convention
         #    every other adapter uses, wrapped via _make_strategy_fn.
         is_multiindex = isinstance(X.index, pd.MultiIndex)
@@ -4965,9 +4986,14 @@ def _validate_single_strategy(
             date_level = X.index.get_level_values(0)
             start_date_str = str(pd.Timestamp(date_level.min()).date())
             end_date_str = str(pd.Timestamp(date_level.max()).date())
-        elif callable(precomputed):
-            strategy_fn = precomputed
-            t1 = None
+        elif callable(precomputed) or (
+            isinstance(precomputed, tuple) and len(precomputed) == 2
+            and callable(precomputed[0])
+        ):
+            if callable(precomputed):
+                strategy_fn, t1 = precomputed, None
+            else:
+                strategy_fn, t1 = precomputed
             start_date_str = str(X.index[0].date())
             end_date_str = str(X.index[-1].date())
         else:

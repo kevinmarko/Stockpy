@@ -187,17 +187,27 @@ def compute_cpcv_metrics(panel: TrainingPanel) -> dict:
     Returns metrics as ``None`` (honest) when the panel is too small to yield
     any CPCV path.
 
+    Purging uses the REAL label end on every path (audit w011, 2026-11-30).
+    Each row's target is a ``horizon_days`` (21) trading-day forward-return
+    rank sampled every ``step_days`` (5), so a training date up to ~4 sampled
+    dates before a test block carries test-period returns in its label. CPCV
+    must purge those rows, which it can only do from ``panel.t1`` (the
+    forward-window end ``ml/training_data.py`` computes). Until 2026-11-30
+    the default flatten path passed ``t1=None``, and the splitter's
+    synthesized "next row" default on a repeated-date index purged almost
+    nothing, so ``lgbm_ranker``'s registry DSR/PBO rested on leaky folds.
+
     ``settings.LGBM_RANKER_NATIVE_MULTIINDEX_CV_ENABLED`` (default ``False``)
-    gates a second, opt-in path (PR #648 / #650): instead of flattening the
-    panel to a date-only index before ``CombinatorialPurgedCV.split()`` --
-    which discards ``panel.t1`` (the real per-event forward-window end
-    timestamp ``ml/training_data.py`` already computed) in favour of the
-    splitter's own synthesized "next row" default -- the (date, ticker)
-    MultiIndex panel and its real ``t1`` are handed to the splitter directly,
-    and threaded into each fold's inner ``ranker.train(..., t1=...,
-    use_native_multiindex_cv=True)`` call too. Flag OFF reproduces today's
-    exact flatten-path behavior byte-for-byte (t1 stays discarded, exactly as
-    before this flag existed).
+    now only picks the index representation, not whether purging happens:
+
+    * flag ON (PR #648 / #650): the (date, ticker) MultiIndex panel and its
+      per-row ``t1`` go to the splitter directly, and each fold's inner
+      ``ranker.train(..., t1=..., use_native_multiindex_cv=True)``;
+    * flag OFF: the panel is flattened to a date-only index and ``t1`` is the
+      DATE-level label end, the latest forward-window end of any row on that
+      date (over-purging only drops training rows; under-purging leaks). The
+      inner ``ranker.train(..., t1=..., use_native_multiindex_cv=False)``
+      purges on the same date-level ``t1``.
     """
     empty = {"dsr": None, "pbo": None, "mean_oos_sharpe": None, "mean_oos_max_dd": None}
     if panel.X.empty or panel.n_dates < 6:
@@ -222,17 +232,26 @@ def compute_cpcv_metrics(panel: TrainingPanel) -> dict:
         y_for_cv = y.reindex(X_for_cv.index)
         t1_for_cv = panel.t1.reindex(X_for_cv.index)
     else:
-        # Flatten path (default / legacy): relabel the (date, ticker)
-        # MultiIndex panel to a date-only index the CV splitter understands --
-        # exactly as before this flag existed. t1 is never threaded on this
-        # path; CombinatorialPurgedCV synthesizes its own default.
+        # Flatten path (default): relabel the (date, ticker) MultiIndex panel
+        # to a date-only index the CV splitter understands. CPCV's contiguous
+        # blocks assume chronological row order, so a panel that is not
+        # date-sorted is sorted first (stable, rows within a date keep their
+        # order; the shared builder already emits date order).
+        if not X.index.get_level_values(0).is_monotonic_increasing:
+            X = X.sort_index(level=0, sort_remaining=False, kind="mergesort")
+            y = y.reindex(X.index)
         date_index = X.index.get_level_values(0)
         ticker_index = X.index.get_level_values(1)
         X_for_cv = X.set_axis(date_index)
         y_for_cv = pd.Series(y.values, index=date_index)
         # Keep ticker labels available for grouping inside strategy_fn.
         X_for_cv = X_for_cv.assign(_ticker=ticker_index.values)
-        t1_for_cv = None
+        # Date-level label end (audit w011): the latest forward-window end of
+        # any row on the date, so every row of a date purges as far as its
+        # longest label reaches. Never the splitter's synthesized "next row"
+        # default, which on this repeated-date index purged almost nothing.
+        t1_for_cv = _date_level_t1(panel.t1, date_index)
+        t1_by_date = t1_for_cv.groupby(level=0).max()
 
     # Multiple candidate hyper-parameter configs per fold so DSR/PBO actually
     # measure SELECTION BIAS (with a single candidate, n_trials=1 and DSR
@@ -262,17 +281,22 @@ def compute_cpcv_metrics(panel: TrainingPanel) -> dict:
             else:
                 X_tr_mi = _restore_multiindex(X_tr, feat_cols)
                 y_tr_al = pd.Series(y_tr.values, index=X_tr_mi.index)
-                t1_tr = None
+                # The same date-level label end the outer split purged on,
+                # so the inner early-stopping sub-CV purges too.
+                t1_tr = pd.Series(
+                    t1_by_date.reindex(X_tr_mi.index.get_level_values(0)).to_numpy(),
+                    index=X_tr_mi.index,
+                )
 
             trials = []
             for params in _CANDIDATE_PARAMS:
                 ranker = LGBMCrossSectionalRanker(
                     params=params, purged_kfold_splits=3, embargo_pct=0.0,
                 )
-                if use_native_multiindex_cv:
-                    ranker.train(X_tr_mi, y_tr_al, t1=t1_tr, use_native_multiindex_cv=True)
-                else:
-                    ranker.train(X_tr_mi, y_tr_al)
+                ranker.train(
+                    X_tr_mi, y_tr_al, t1=t1_tr,
+                    use_native_multiindex_cv=use_native_multiindex_cv,
+                )
                 if ranker._model is None:
                     continue
                 train_ret = _long_short_returns(ranker, X_tr, y_tr, feat_cols)
@@ -325,6 +349,19 @@ def compute_cpcv_metrics(panel: TrainingPanel) -> dict:
         # (scripts/refresh_validations.py::_build_lgbm_ranker_adapter).
         "mean_oos_max_dd": None,
     }
+
+
+def _date_level_t1(t1: pd.Series, date_index: pd.Index) -> pd.Series:
+    """Label end per DATE, aligned row-for-row to a flattened ``date_index``.
+
+    ``t1`` is the per-(date, ticker) forward-window end (MultiIndex, level 0 =
+    date). Each date takes the LATEST end of any of its rows; a date whose
+    rows all lack an end stays NaT, which ``CombinatorialPurgedCV`` treats as
+    running to the last observable time (always purged). Repeated labels are
+    kept, so the result lines up positionally with the flattened panel.
+    """
+    by_date = pd.to_datetime(t1).groupby(level=0).max()
+    return pd.Series(by_date.reindex(pd.Index(date_index)).to_numpy(), index=date_index)
 
 
 def _restore_multiindex(X_flat: pd.DataFrame, feat_cols: list[str]) -> pd.DataFrame:
@@ -458,6 +495,27 @@ class _SyntheticDataEngine:
         return out
 
 
+_SYNTHETIC_SHARED_WRITE_REFUSAL = (
+    "run_training() refuses to write a model trained on SYNTHETIC data into "
+    "the shared model dir/registry (offline run, injected MockDataEngine, or "
+    "the synthetic fallback when the live DataEngine is unavailable), even "
+    "with confirm_shared_write=True. Pass isolated save_path=... and "
+    "registry_path=..., or train on real data."
+)
+
+
+def _is_synthetic_engine(engine) -> bool:
+    """True for this module's offline random-walk engine or any engine
+    ``data_engine.is_synthetic_provider`` classifies as synthetic."""
+    if isinstance(engine, _SyntheticDataEngine):
+        return True
+    try:
+        from data_engine import is_synthetic_provider
+    except Exception:  # noqa: BLE001 - an import failure cannot prove synthetic
+        return False
+    return bool(is_synthetic_provider(engine))
+
+
 def run_training(
     tickers: list[str],
     *,
@@ -508,7 +566,18 @@ def run_training(
     (isolated ``tmp_path`` locations) and is unaffected by this guard.
     Raises ``ValueError`` — before any network/training work starts — when
     the guard trips, rather than silently proceeding.
+
+    Synthetic-data guard (audit w137, 2026-11-30): a run on synthetic data
+    (``offline=True``, an injected ``MockDataEngine``, or the synthetic
+    engine this function falls back to when the live one is unavailable)
+    never writes into the shared model dir/registry, even with
+    ``confirm_shared_write=True`` -- CLAUDE.md's synthetic-data gate. It
+    raises ``ValueError`` unless both ``save_path`` and ``registry_path`` are
+    explicit; for ``offline=True`` before any work, for the live fallback
+    once the fallback happens (still before training).
     """
+    if offline and (save_path is None or registry_path is None):
+        raise ValueError(_SYNTHETIC_SHARED_WRITE_REFUSAL)
     if (save_path is None or registry_path is None) and not confirm_shared_write:
         raise ValueError(
             "run_training() called with save_path and/or registry_path left "
@@ -544,6 +613,9 @@ def run_training(
             # degenerate all-tied cross-section).
             logger.error("Live DataEngine unavailable (%s) — using synthetic engine.", exc)
             de = _SyntheticDataEngine()
+
+    if _is_synthetic_engine(de) and (save_path is None or registry_path is None):
+        raise ValueError(_SYNTHETIC_SHARED_WRITE_REFUSAL)
 
     # 2. Panel
     # historical_store: explicit caller value wins; otherwise offline runs

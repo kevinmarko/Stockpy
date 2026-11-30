@@ -3169,3 +3169,69 @@ class TestPaperRulesFamilyLagSensitivitySkip:
         assert json.dumps(sa, sort_keys=True, default=str) == json.dumps(sb, sort_keys=True, default=str)
         # the default (harness) path still measures the lag sensitivity
         assert {"lag_0", "lag_2"} <= set(a["family_diagnostics"]["macro_lag_sensitivity"])
+
+
+# ---------------------------------------------------------------------------
+# lgbm_ranker outer CPCV purges its 21-trading-day labels (audit w011)
+# ---------------------------------------------------------------------------
+
+class TestLgbmRankerAdapterPurgeT1:
+    """The lgbm_ranker adapter used to hand the harness ``t1=None``: on its
+    date-sampled (every 5 trading days) outer index CPCV then synthesized a
+    "next sampled date" label end, so the ~4 training dates before each test
+    block, whose 21-trading-day labels run into it, were never purged."""
+
+    def test_adapter_returns_a_21_trading_day_t1(self) -> None:
+        import scripts.refresh_validations as rv
+
+        tickers = [f"T{i:02d}" for i in range(6)]
+        closes = _synthetic_closes(tickers, n=420)
+        with patch.object(rv, "_xsec_universe_capped", return_value=tickers):
+            X, y, precomputed = rv._build_lgbm_ranker_adapter(closes)
+
+        assert not X.empty
+        assert isinstance(precomputed, tuple) and len(precomputed) == 2
+        strategy_fn, t1 = precomputed
+        assert callable(strategy_fn)
+        assert isinstance(t1, pd.Series) and t1.index.equals(X.index)
+        assert t1.notna().all()
+        cal = closes.index
+        for date, end in t1.items():
+            assert pd.Timestamp(end) == cal[cal.get_loc(date) + rv.LGBM_RANKER_HORIZON_DAYS]
+        # The label end reaches past the NEXT sampled date (what the old
+        # synthesized default used as the end), so the old purge was short.
+        nxt = pd.Series(X.index[1:], index=X.index[:-1])
+        assert (t1.iloc[:-1].to_numpy() > nxt.to_numpy()).all()
+
+    def test_validate_single_strategy_threads_the_tuple_t1_to_the_harness(self) -> None:
+        import scripts.refresh_validations as rv
+
+        tickers = ["AAA", "BBB"]
+        closes = _synthetic_closes(tickers, n=80)
+        dates = closes.index[::5]
+        X = pd.DataFrame({"x": np.arange(len(dates), dtype=float)}, index=dates)
+        y = pd.Series(0.0, index=dates)
+        t1 = pd.Series(dates + pd.offsets.BDay(21), index=dates)
+
+        def _fn(X_tr, y_tr, X_te, y_te):
+            return []
+
+        def _adapter(closes_df, shares):
+            return X, y, (_fn, t1)
+
+        captured: Dict[str, Any] = {}
+
+        class _Harness:
+            def __init__(self, **kwargs):
+                captured["strategy_fn"] = kwargs["strategy_fn"]
+
+            def run(self, **kwargs):
+                captured["t1"] = kwargs.get("t1")
+                raise RuntimeError("stop after capture")
+
+        with patch.dict(rv.STRATEGY_REGISTRY, {"zz_tuple_t1": (_adapter, 0.03, tickers)}):
+            rv._validate_single_strategy(
+                "zz_tuple_t1", closes, {}, Path("."), 4, 2, MagicMock(), _Harness,
+            )
+        assert captured["strategy_fn"] is _fn
+        assert captured["t1"] is t1

@@ -133,3 +133,47 @@ def test_threshold_controls_frequency():
     assert len(events_tight) >= len(events_loose), (
         "Tighter threshold should produce at least as many events as a looser one"
     )
+
+
+# ---------------------------------------------------------------------------
+# Test 8: time-varying (Series) threshold -- audit w010, 2026-11-30
+# ---------------------------------------------------------------------------
+
+def test_constant_series_threshold_matches_scalar():
+    rng = np.random.default_rng(3)
+    close = _make_prices(rng.normal(0, 0.01, 400).tolist())
+    scalar = cusum_filter(close, threshold=0.04)
+    series = cusum_filter(close, threshold=pd.Series(0.04, index=close.index))
+    assert scalar.equals(series)
+
+
+def test_series_threshold_warmup_never_fires():
+    rng = np.random.default_rng(4)
+    close = _make_prices(rng.normal(0, 0.02, 300).tolist())
+    thr = pd.Series(0.03, index=close.index)
+    thr.iloc[:150] = np.nan
+    events = cusum_filter(close, threshold=thr)
+    assert len(events) > 0
+    assert events.min() > close.index[149]
+
+
+def test_trailing_threshold_is_lookahead_free():
+    """Perturbation proof: with a threshold built from data up to t only,
+    mutating prices after a cut leaves every event before the cut unchanged."""
+    from ml.triple_barrier import get_volatility
+
+    rng = np.random.default_rng(5)
+    rets = rng.normal(0, 0.01, 600)
+    close = _make_prices(rets.tolist())
+    cut = close.index[400]
+    mutated_rets = rets.copy()
+    mutated_rets[401:] = rng.normal(0, 0.08, len(rets) - 401)  # huge future vol
+    mutated = _make_prices(mutated_rets.tolist())
+
+    def trailing(c):
+        return 2.0 * get_volatility(c, span=50).expanding(min_periods=63).median()
+
+    a = cusum_filter(close, threshold=trailing(close))
+    b = cusum_filter(mutated, threshold=trailing(mutated))
+    assert len(a[a <= cut]) > 0
+    assert a[a <= cut].equals(b[b <= cut])
