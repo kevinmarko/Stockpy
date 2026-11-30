@@ -1028,6 +1028,7 @@ class EvaluationEngine:
         account_equity: Optional[float] = None,
         unmeasured_held_symbols: Optional[List[str]] = None,
         assess_portfolio_heat: bool = True,
+        model_trades_only: bool = True,
     ) -> pd.DataFrame:
         """
         Main execution method mapping MAE, MFE, Portfolio Heat, and Brinson-Fachler
@@ -1042,6 +1043,13 @@ class EvaluationEngine:
         equity unknown)", which flooded the daemon log
         (``docs/known_issues/paper_heat_account_equity_unknown_2026_11.md``).
         The pipeline's call keeps the default (True).
+
+        ``model_trades_only``: True (default) reads only MODEL outcomes from the
+        trade history (``execution.model_trade_policy.filter_model_trades``), so
+        a manual, caller-priced row (the MCP ``execute_paper_trade`` tool) never
+        drives the displayed MAE/MFE/Edge Ratio. False only for a caller that
+        injects a throwaway store holding strictly the one trade it wants
+        measured (``pilots/retrospective_composer.py``).
 
         ``account_equity``: the equity of the account whose holdings
         ``position_size`` describes -- the Portfolio Heat denominator (see
@@ -1181,6 +1189,14 @@ class EvaluationEngine:
                 if symbol_key is not None
                 else pd.DataFrame()
             )
+            # Model outcomes only (execution/model_trade_policy.py): the MCP
+            # execute_paper_trade tool writes caller-priced 'Manual Trade' rows
+            # into this ledger, and the latest trade of ANY strategy must not
+            # drive the displayed MAE/MFE/Edge Ratio. A symbol with only
+            # non-model history reads as "no history" (NaN, never a guess).
+            if model_trades_only and not trade_df.empty:
+                from execution.model_trade_policy import filter_model_trades
+                trade_df = filter_model_trades(trade_df).copy()
             # Internal history always wins -- the broker-trade fallback is
             # consulted ONLY when there is no internal trade for this symbol.
             if trade_df.empty and symbol_key is not None and symbol_key in broker_histories:
@@ -1665,6 +1681,15 @@ def calibration_curve(
         return _empty_calibration_df()
 
     if df.empty or "conviction" not in df.columns:
+        return _empty_calibration_df()
+
+    # Calibration measures the MODEL's conviction: keep model outcomes only
+    # (execution/model_trade_policy.py). Manual / caller-priced rows written by
+    # the MCP execute_paper_trade tool carry a conviction too but are not
+    # evidence about the model.
+    from execution.model_trade_policy import filter_model_trades
+    df = filter_model_trades(df)
+    if df.empty:
         return _empty_calibration_df()
 
     df = df.dropna(subset=["conviction", "entry_price", "exit_price"]).copy()

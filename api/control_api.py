@@ -352,7 +352,10 @@ def get_status() -> Dict[str, Any]:
         "kill_switch_active": ks_active,
         "kill_switch_reason": ks.reason() if ks_active else None,
         "advisory_only": settings.ADVISORY_ONLY,
-        "dry_run": settings.DRY_RUN,
+        # The daemon's effective value (CLI --dry-run OR settings.DRY_RUN);
+        # a status dict without the key (fake/legacy daemon) falls back to
+        # the setting alone.
+        "dry_run": bool(daemon_status.get("dry_run", settings.DRY_RUN)),
     }
 
 

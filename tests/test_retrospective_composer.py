@@ -492,7 +492,8 @@ class TestWPEMathematicalFidelity:
         # price doubling, hold-window relocation all passed unnoticed).
         test_df = pd.DataFrame([{"Symbol": "SPY", "Price": 500.0, "position_size": 10000.0}])
         with patch("transactions_store.resolve_database_url", return_value=isolated_db_url):
-            eval_df = evaluation_engine_inst.evaluate_portfolio(test_df, data_provider=data_provider)
+            eval_df = evaluation_engine_inst.evaluate_portfolio(
+                test_df, data_provider=data_provider, model_trades_only=False)
         expected_mae = float(eval_df.iloc[0]["MAE"])
         expected_mfe = float(eval_df.iloc[0]["MFE"])
         expected_edge = float(eval_df.iloc[0]["Edge Ratio"])
@@ -536,7 +537,8 @@ class TestWPEMathematicalFidelity:
         # isolated, since it always passes an explicit `db_url`.
         test_df = pd.DataFrame([{"Symbol": "TSLA", "Price": 200.0, "position_size": 2000.0}])
         with patch("transactions_store.resolve_database_url", return_value=isolated_db_url):
-            eval_df = evaluation_engine_inst.evaluate_portfolio(test_df, data_provider=data_provider)
+            eval_df = evaluation_engine_inst.evaluate_portfolio(
+                test_df, data_provider=data_provider, model_trades_only=False)
         expected_mae = float(eval_df.iloc[0]["MAE"])
         expected_mfe = float(eval_df.iloc[0]["MFE"])
         expected_edge = float(eval_df.iloc[0]["Edge Ratio"])
@@ -836,6 +838,7 @@ class TestCalibrationIntegration:
                 entry_ts=now - timedelta(days=10 + i),
                 entry_price=100.0,
                 shares=10.0,
+                strategy="main_pipeline",
                 conviction=0.85,
             )
             transactions_store_inst.close_trade(t_id, now - timedelta(days=5 + i), exit_p)
@@ -897,6 +900,7 @@ class TestCalibrationIntegration:
                 entry_ts=now - timedelta(days=10 + i),
                 entry_price=100.0,
                 shares=10.0,
+                strategy="main_pipeline",
                 conviction=0.85,
             )
             transactions_store_inst.close_trade(t_id, now - timedelta(days=5 + i), 110.0)

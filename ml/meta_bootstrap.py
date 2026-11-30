@@ -185,6 +185,23 @@ def check_feature_compatibility(feature_names: List[str]) -> tuple[bool, List[st
     return len(missing) == 0, missing
 
 
+def _unregister_managed(managed_ids, keep) -> None:
+    """Unregister every id in ``managed_ids`` that is not in ``keep``.
+    Best-effort (CONSTRAINT #6): never raises."""
+    try:
+        from ml.meta_labeling import global_meta_registry  # noqa: PLC0415
+        keep_set = set(keep)
+        for sid in sorted(managed_ids - keep_set):
+            if global_meta_registry.has(sid):
+                global_meta_registry.unregister(sid)
+                logger.warning(
+                    "bootstrap_meta_registry: unregistered meta-labeler for %r "
+                    "(no longer loadable/deployable/enabled).", sid,
+                )
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("bootstrap_meta_registry: could not unregister stale labelers (%s).", exc)
+
+
 def bootstrap_meta_registry(
     signal_ids: Optional[tuple[str, ...]] = None,
     registry_path: Optional[Path] = None,
@@ -241,14 +258,24 @@ def bootstrap_meta_registry(
         )
         return []
 
+    ids = signal_ids if signal_ids is not None else META_LABELED_SIGNAL_IDS
+    # Every signal id THIS bootstrap can register (the primary ids plus the
+    # backfill-eligible ones). Only these are ever unregistered: a labeler
+    # someone else put in the registry under another id is never touched.
+    managed_ids = set(ids) | {
+        str(s) for s in (getattr(settings, "META_LABELING_BACKFILL_ELIGIBLE_SIGNALS", None) or [])
+    }
+
     if not getattr(settings, "META_LABELING_ENABLED", True):
+        # global_meta_registry is a process-global singleton and the daemon is
+        # warm: a labeler an earlier cycle registered would keep gating sizing
+        # after the operator switched the feature off.
+        _unregister_managed(managed_ids, keep=())
         logger.info(
             "bootstrap_meta_registry: META_LABELING_ENABLED is False — "
             "no meta-labelers registered (aggregator behaves as P=1.0)."
         )
         return []
-
-    ids = signal_ids if signal_ids is not None else META_LABELED_SIGNAL_IDS
 
     try:
         from ml.meta_labeling import MetaLabeler, global_meta_registry  # noqa: PLC0415
@@ -373,6 +400,12 @@ def bootstrap_meta_registry(
                     "%r (%s) — skipping.", signal_id, exc,
                 )
                 continue
+
+    # Revocation: a managed id that did not pass this call (model removed,
+    # made non-deployable, failed to load/register) must not keep gating from
+    # an earlier call. Done after the loads so the registry is never empty
+    # while pickles are read (a concurrent reader would see P=1.0).
+    _unregister_managed(managed_ids, keep=registered)
 
     if registered:
         logger.info(

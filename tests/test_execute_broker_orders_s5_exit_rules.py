@@ -507,7 +507,9 @@ def test_the_store_cooldown_query_reads_several_reasons():
 _ALLOWED_NAMERS = {"settings.py", "settings_keysets.py", "shared/env_io.py", "main_orchestrator.py",
                    "data/paper_account_store.py", "execution/trade_context.py",
                    "execution/rule_study_promotion.py", "execution/rule_studies.py", "execution/rule_shadow.py",
-                   "execution/rule_study_read.py", "scripts/rule_study_report.py", "pilots/rule_studies.py"}
+                   "execution/rule_study_read.py", "scripts/rule_study_report.py", "pilots/rule_studies.py",
+                   # Disclosure + deployable=False while active (audit group D, w217); sizes nothing.
+                   "execution/validation_owner.py"}
 
 
 def test_only_the_paper_path_and_its_writers_name_the_keys():

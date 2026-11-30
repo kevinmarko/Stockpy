@@ -128,6 +128,7 @@ class TestFlagOnBrokerFallback:
         internal_store.record_trade(
             symbol="AAPL", side="long",
             entry_ts=datetime(2026, 6, 20, 9, 30, 0), entry_price=100.0, shares=50.0,
+            strategy="main_pipeline",
         )
 
         import data.broker_fills_store as bfs
