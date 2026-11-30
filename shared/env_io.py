@@ -576,6 +576,9 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "GOOGLE_TRENDS_MAX_SECONDS_PER_CYCLE",
     "GOOGLE_TRENDS_RAW_RETENTION_BATCHES",
     "GOOGLE_TRENDS_MAX_TERMS_PER_PASS",
+    "GOOGLE_TRENDS_INCREMENTAL_REFRESH_ENABLED",
+    "GOOGLE_TRENDS_FULL_REFRESH_DAYS",
+    "GOOGLE_TRENDS_INCREMENTAL_MIN_OVERLAP_DAYS",
     # Related Sector Selection tunables (webapp /settings/sector-selection,
     # api/pilots_api.py's _SECTOR_SELECTION_GROUPS) — data/sector_selection_heat.py's
     # semantic-similarity feature backing the SectorSelection.tsx screen.
