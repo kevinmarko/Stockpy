@@ -355,6 +355,12 @@ result that is neither. Run 12 more months, no change, read again.
        of the two. Why 7: one full week covers a weekend and a normal review
        cycle, and a merge by 2026-12-23 still freezes the read in December, so
        the start stays 2027-01-04.
+       During the week the operator stops the read with
+       `python scripts/lab_scheduler.py --hold l2 --reason "..."` and lets it
+       run with `--unhold l2`. A hold changes no part of the method, only when
+       the read freezes; a read that freezes later moves the dates by item 2's
+       rule. A held L2 also holds L9's own benchmark read, which waits for every
+       readable group, but not the other groups' reads or guards.
   4. **Model registry: every fit is recorded** (replaces item 16).
      - Each L2 fit, in the frozen read's walk-forward and at every live
        retrain, is written once to the ML model registry under the name the

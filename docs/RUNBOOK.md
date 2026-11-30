@@ -1568,6 +1568,8 @@ Everything is write-once: a frozen file is never rewritten or re-run. Nothing is
 | You see | Meaning | Do |
 |---|---|---|
 | Push "Lab Lx: held" | Its frozen coverage is short of the 500-name universe on some rebalances | Read the coverage file. If the read should still run: `python scripts/lab_scheduler.py --release-short lx` (L9 too, if it is held) |
+| Push "Lab Lx: held" saying "held by the operator" | You (or an agent at your request) ran `--hold lx`; the coverage froze, the read waits | When it may run: `python scripts/lab_scheduler.py --unhold lx`. A hold outlasts any cooling |
+| L2's coverage looks wrong during its 7-day cooling | The read has not frozen yet, so it can still be stopped | `python scripts/lab_scheduler.py --hold l2 --reason "..."` before the cooling ends (the push names the date); fix the data, then `--unhold l2` |
 | Push "Lab Lx: error" | A run failed; nothing was frozen | It is retried next pass; read `~/.stockpy_local/output/scheduled_lab_scheduler.err` |
 | "waiting: L9's coverage is not ready" | Every group waits for L9's common start | Release or fix L9's coverage first |
 | A read you think is wrong | Frozen files are never deleted to re-run | Add a dated note to the study file; the read stays as the record |

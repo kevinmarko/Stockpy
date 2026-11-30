@@ -282,6 +282,64 @@ def test_a_larger_global_cooling_still_applies_to_l2(sched):
     assert not (sched["out"] / "lab_studies" / "l2_ml_ranker_backtest.json").exists()
 
 
+def test_operator_hold_stops_l2s_read_during_cooling_and_unhold_lets_it_run(sched, capsys):
+    """The cooling week is only useful if a bad coverage can be stopped:
+    --hold freezes nothing new, pushes once, outlasts the cooling; --unhold
+    lets the read run at the next pass."""
+    out = sched["out"] / "lab_studies"
+    sched["make"]().run_pass()                                         # night 1: coverage freezes
+    assert (out / "l2_ml_ranker_coverage.json").exists()
+    assert ls.main(["--output-dir", str(sched["out"]), "--hold", "l2", "--reason", "B/M thin in 2008"],
+                   runner=sched["runner"], notifier=lambda *a: None, now_utc=NOW) == 0
+    assert "held l2" in capsys.readouterr().out
+    for days in (7, 8):
+        ev = sched["make"](now_utc=NOW + timedelta(days=days)).run_pass()
+        assert not (out / "l2_ml_ranker_backtest.json").exists()
+        assert any(e.kind == "held" and "B/M thin in 2008" in e.detail for e in ev if e.study == "l2")
+    held = [t for t, _, _ in sched["pushes"] if t == "Lab L2: held"]
+    assert len(held) == 1                                              # pushed once per hold
+    assert (out / "l5_short_term_reversal_backtest.json").exists()     # no other group is held
+    # L9's own benchmark read waits for every readable group, L2 included.
+    assert not (out / "l9_random_lottery_backtest.json").exists()
+    assert ls.main(["--output-dir", str(sched["out"]), "--unhold", "l2"],
+                   runner=sched["runner"], notifier=lambda *a: None, now_utc=NOW) == 0
+    sched["make"](now_utc=NOW + timedelta(days=9)).run_pass()
+    assert (out / "l2_ml_ranker_backtest.json").exists()
+    assert (out / "l9_random_lottery_backtest.json").exists()
+    read_call = [c for c in sched["runner"].calls if "--freeze" in c and _flag(c, "--study") == "l2"][0]
+    assert _flag(read_call, "--end") == END                            # still the coverage's pinned end
+
+
+def test_a_hold_placed_before_the_coverage_still_lets_the_coverage_freeze(sched):
+    ls.hold(sched["out"], "l2", NOW, "look first")
+    sched["make"](now_utc=NOW + timedelta(days=30)).run_pass()
+    out = sched["out"] / "lab_studies"
+    assert (out / "l2_ml_ranker_coverage.json").exists()
+    assert not (out / "l2_ml_ranker_backtest.json").exists()
+
+
+def test_an_unreadable_holds_file_holds_every_read(sched):
+    out = sched["out"] / "lab_studies"
+    out.mkdir(parents=True)
+    (out / ls.HOLDS_FILE).write_text("{not json")
+    ev = sched["make"]().run_pass()
+    assert not any(out.glob("*_backtest.json"))
+    assert any(e.kind == "held" and "unreadable" in e.detail for e in ev)
+    with pytest.raises(json.JSONDecodeError):                         # the CLI changes nothing either
+        ls.hold(sched["out"], "l2", NOW)
+    assert (out / ls.HOLDS_FILE).read_text() == "{not json"
+
+
+def test_hold_and_release_are_exclusive_and_unhold_is_idempotent(sched):
+    with pytest.raises(SystemExit):
+        ls.build_parser().parse_args(["--hold", "l2", "--release-short", "l2"])
+    path = ls.unhold(sched["out"], "l2")                               # nothing held: no error
+    assert json.loads(path.read_text()) == {}
+    ls.hold(sched["out"], "l2", NOW, "a")
+    ls.hold(sched["out"], "l2", NOW + timedelta(days=1), "b")          # the first hold is kept
+    assert json.loads(path.read_text())["l2"]["reason"] == "a"
+
+
 def test_cooling_days_setting_ships_at_zero():
     from settings import Settings
 
