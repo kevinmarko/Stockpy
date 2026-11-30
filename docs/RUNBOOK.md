@@ -1985,7 +1985,26 @@ count and Kelly like any live exit. A rollback stops new ones; it does not undo 
 ### 5.1 Unattended scheduled jobs (macOS launchd)
 
 The daily advisory run is the always-on daemon now (§0.1, `com.investyo.stack`; it cycles on
-`ORCHESTRATOR_INTERVAL_SECONDS` inside the 04:00–20:00 ET weekday window). A daemon restart does
+`ORCHESTRATOR_INTERVAL_SECONDS` inside the 04:00–20:00 ET weekday window). **Live cadence
+(operator, 2026-11-30): hourly (`ORCHESTRATOR_INTERVAL_SECONDS=3600`) inside that window only.**
+The live `.env` had `ORCHESTRATOR_EXTENDED_HOURS_ONLY=false`, so the timer had been running 24/7,
+including nights and weekends. On 2026-11-30 the gate was turned back on as a runtime-flags store
+override (`ORCHESTRATOR_EXTENDED_HOURS_ONLY=true`, which beats `.env` and is picked up by the
+daemon's flags refresh without a restart). Flip the `.env` line to `true` the next time you edit
+it, so the two agree.
+What the window means:
+- 16 automatic cycles a weekday (04:00 … 19:00 ET starts). They cover the pre-market,
+  regular and after-hours paper sessions.
+- No automatic cycles overnight, on weekends or after 20:00. That keeps the 20:30 nightly test
+  run and the 02:30 lab scheduler (both separate launchd jobs) off a busy Mac.
+- Market holidays are not in the gate's calendar. Cycles still run on those days, but the paper
+  broker is holiday-aware and places nothing.
+- Lab and module sleeves trade once per session whatever the cadence; only the main pipeline
+  and the rule shadow ledger act every cycle.
+- Hourly rather than 30-minute: a cycle takes about 4–8 minutes, so 30 minutes would also fit.
+  It would double FMP calls, forecast-ledger rows and churn chances, with no measured benefit.
+- Manual `POST /run` is never gated.
+A daemon restart does
 not reset the countdown: the first interval cycle after a start is due one interval after the last
 cycle's start in `OUTPUT_DIR/progress.json` (a cycle killed mid-run counts), and no sooner than 60 s
 after the start; with no readable `progress.json` it is a full interval after the start (2026-11-21,
