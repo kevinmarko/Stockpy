@@ -694,6 +694,7 @@ def run_cpcv_evaluation(
         "mean_oos_turnover": float("nan"), "mean_oos_return": float("nan"),
         "dsr_inputs": None,
         "oos_paths_total": 0, "oos_paths_valid": 0,
+        "selected_params": None,
     }
     if not is_sharpe_matrix:
         return _empty_result
@@ -823,6 +824,15 @@ def run_cpcv_evaluation(
         ),
     }
 
+    # The DSR-selected trial's own "params" (the candidate every DSR input
+    # above describes), so a caller that refits a final model can refit
+    # exactly that candidate rather than some other configuration.
+    selected_params = next(
+        (trials[best_overall_idx].get("params") for trials in all_trials_by_path
+         if best_overall_idx < len(trials)),
+        None,
+    )
+
     distribution = oos_sharpe_matrix[:, best_overall_idx]
     # NaN-aware: a per-path degenerate OOS Sharpe stays honestly NaN inside
     # `distribution` itself (never a fabricated -999.0), and is skipped here
@@ -897,6 +907,7 @@ def run_cpcv_evaluation(
         # full-period-annualized ratio.
         "mean_oos_return": mean_oos_return,
         "dsr_inputs": dsr_inputs,
+        "selected_params": selected_params,
         # How many CPCV paths backed mean_oos_sharpe above (the DSR-selected trial's
         # per-path Sharpes: the same NaN-skipping set _nanmean_or averages; the other
         # mean_oos_* lists skip their own NaNs, which can differ). The means

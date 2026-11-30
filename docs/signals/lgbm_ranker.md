@@ -422,6 +422,29 @@ corrections can only lower the registry Sharpe and DSR. The registry row
 changes on the next `python scripts/train_lgbm.py` run; until then the stored
 `deployable` value was computed the old way.
 
+### 2026-11-30: both CPCV paths purge on the 21-day label end (audit w011) — PENDING re-train / re-run
+
+Each label is a 21-trading-day forward-return rank sampled every 5 trading days, so a training date
+up to ~4 sampled dates before a CPCV test block carries test-period returns. Neither gate purged
+them: the registry CPCV's default flatten path
+(`scripts/train_lgbm.py::compute_cpcv_metrics`, `LGBM_RANKER_NATIVE_MULTIINDEX_CV_ENABLED` off)
+and this strategy's validation adapter (`scripts/refresh_validations.py::_build_lgbm_ranker_adapter`)
+both handed CPCV `t1=None`, and its synthesized "next row" end purged almost nothing. Now:
+
+- registry: the flatten path purges on the date-level label end (the latest `panel.t1` of any row on
+  the date), and so does each fold's inner early-stopping sub-CV; the native path (flag on) already
+  did. The flag is kept at its default and only picks the index representation.
+- validation: the adapter returns `(strategy_fn, t1)` with `t1` = each outer date + 21 trading days of
+  the panel's own price calendar, and the harness threads it into CPCV.
+
+No threshold, model or feature changed and nothing was re-run here. Stricter purging can only make
+the gate harder to pass; both verdicts were already `deployable=False`. The numbers above predate
+this fix. Re-train with `python scripts/train_lgbm.py` and re-run with
+`python -m scripts.refresh_validations --strategies lgbm_ranker --workers 1`, then record both here
+and in [`docs/VALIDATION_STRATEGY_FIX_LOG.md`](../VALIDATION_STRATEGY_FIX_LOG.md) (2026-11-30
+audit group F entry). Write-up:
+[`docs/known_issues/audit_group_f_ml_leakage_2026_11.md`](../known_issues/audit_group_f_ml_leakage_2026_11.md).
+
 ## Module paper sleeve (`module/lgbm_ranker`)
 
 While the model is not deployable (`ml/registry.yaml`, `deployable: false`) every output is the 0.5 fallback, a missing-input placeholder, so the module has no score rows and its sleeve never trades. Since 2026-11-30 `LGBMRankerSignal.unscored_reason()` says why its last `pre_compute` measured nothing (not deployable / no persisted model / feature build or predict failed / no finite rank) and the sleeve's skip reason carries it ("no scores this cycle: N of N outputs were missing-input placeholders: lgbm_ranker model is not deployable ...").

@@ -93,6 +93,50 @@ def test_offline_flag_threaded_to_trainers(patched_trainers):
     assert m_meta.call_args.kwargs.get("force_synthetic") is True
 
 
+def test_offline_never_confirms_a_shared_write(patched_trainers):
+    """Audit w137: --offline trains on synthetic data, so the orchestrator
+    must not opt the LGBM trainer into shared writes (it used to pass
+    confirm_shared_write=True unconditionally)."""
+    m_lgbm, m_meta = patched_trainers
+    retrain_models.retrain_all(offline=True)
+    assert m_lgbm.call_args.kwargs.get("confirm_shared_write") is False
+
+
+def test_real_data_run_confirms_the_shared_write(patched_trainers):
+    m_lgbm, _ = patched_trainers
+    retrain_models.retrain_all(offline=False)
+    assert m_lgbm.call_args.kwargs.get("confirm_shared_write") is True
+
+
+def test_save_dir_threads_isolated_paths_to_both_trainers(patched_trainers, tmp_path):
+    m_lgbm, m_meta = patched_trainers
+    reg = tmp_path / "registry.yaml"
+    retrain_models.retrain_all(offline=True, registry_path=reg, save_dir=tmp_path)
+    assert m_lgbm.call_args.kwargs["registry_path"] == reg
+    assert Path(m_lgbm.call_args.kwargs["save_path"]).parent == tmp_path
+    assert m_meta.call_args.kwargs["models_dir"] == tmp_path
+    assert m_meta.call_args.kwargs["registry_path"] == reg
+
+
+def test_offline_with_real_trainers_and_no_paths_writes_nothing(monkeypatch):
+    """End to end with the REAL trainers: an --offline run with no isolated
+    paths is refused by both before any work (recorded as crashes), so no
+    synthetic-data model reaches the shared registry or model dir."""
+    import scripts.train_lgbm as tl
+    import scripts.train_meta_labelers as tml
+
+    monkeypatch.setattr(tl, "build_training_panel", lambda *a, **k: pytest.fail("trained"))
+    monkeypatch.setattr(tml, "_build_price_panel", lambda *a, **k: pytest.fail("trained"))
+    monkeypatch.setattr(tml, "update_model_metrics", lambda *a, **k: pytest.fail("wrote registry"))
+    monkeypatch.setattr(tl, "update_model_metrics", lambda *a, **k: pytest.fail("wrote registry"))
+
+    report = retrain_models.retrain_all(offline=True)
+
+    assert report.any_crash
+    assert len(report.crashed) == len(report.results) == 1 + len(META_LABELED_SIGNAL_IDS)
+    assert all("ynthetic" in (r.error or "") for r in report.crashed)
+
+
 def test_signals_filter(patched_trainers):
     _, m_meta = patched_trainers
     only = [META_LABELED_SIGNAL_IDS[0]]

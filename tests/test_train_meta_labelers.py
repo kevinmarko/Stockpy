@@ -132,7 +132,10 @@ def test_train_signal_persists_and_updates_registry(signal_id, tmp_models_dir, t
     here for speed) into the registry row, and ``deployable`` is derived from
     them by the shared registry writer — never hardcoded.
     """
-    path = trainer.train_signal(signal_id, force_synthetic=True, seed=3)
+    path = trainer.train_signal(
+        signal_id, force_synthetic=True, seed=3,
+        models_dir=tmp_models_dir, registry_path=tmp_registry,
+    )
 
     assert path is not None, f"{signal_id} should have trained on the synthetic panel"
     assert path.exists(), "saved pickle should exist on disk"
@@ -168,7 +171,8 @@ def test_train_signal_no_registry_flag_skips_yaml(tmp_models_dir, tmp_registry, 
     """update_registry=False trains + saves but leaves the YAML untouched."""
     before = tmp_registry.read_text()
     path = trainer.train_signal(
-        "timeseries_momentum", force_synthetic=True, update_registry=False, seed=5
+        "timeseries_momentum", force_synthetic=True, update_registry=False, seed=5,
+        models_dir=tmp_models_dir,
     )
     assert path is not None and path.exists()
     assert tmp_registry.read_text() == before, "registry should be unchanged"
@@ -229,7 +233,10 @@ def test_cross_sectional_signal_is_genuinely_cross_sectional_not_per_symbol():
 def test_bootstrap_registers_saved_model(tmp_models_dir, tmp_registry, deployable_cpcv):
     """After a DEPLOYABLE model is saved, bootstrap_meta_registry() registers it."""
     # Train + save into the temp models dir.
-    labeler = trainer.train_signal("timeseries_momentum", force_synthetic=True, seed=1)
+    labeler = trainer.train_signal(
+        "timeseries_momentum", force_synthetic=True, seed=1,
+        models_dir=tmp_models_dir, registry_path=tmp_registry,
+    )
     assert labeler is not None
 
     # Registry starts empty (autouse fixture reset).
@@ -254,7 +261,10 @@ def test_bootstrap_skips_non_deployable_model(tmp_models_dir, tmp_registry, fast
     would have silently started dampening live position sizing the moment
     its file existed, regardless of how badly it failed CPCV.
     """
-    labeler = trainer.train_signal("timeseries_momentum", force_synthetic=True, seed=1)
+    labeler = trainer.train_signal(
+        "timeseries_momentum", force_synthetic=True, seed=1,
+        models_dir=tmp_models_dir, registry_path=tmp_registry,
+    )
     assert labeler is not None
 
     registered = bootstrap_meta_registry(
@@ -270,7 +280,8 @@ def test_bootstrap_fails_closed_on_missing_registry(tmp_models_dir, fast_cpcv, t
     registry) must be treated as non-deployable, not assumed fine -- the
     absence of a deployability record is not evidence of quality."""
     labeler = trainer.train_signal(
-        "timeseries_momentum", force_synthetic=True, update_registry=False, seed=1
+        "timeseries_momentum", force_synthetic=True, update_registry=False, seed=1,
+        models_dir=tmp_models_dir,
     )
     assert labeler is not None
 
@@ -300,7 +311,10 @@ def test_bootstrap_respects_disabled_setting(tmp_models_dir, tmp_registry, monke
     """META_LABELING_ENABLED=False disables registration even with a saved,
     deployable model (deployable so this test genuinely exercises the
     ENABLED flag rather than incidentally being blocked by the gate)."""
-    trainer.train_signal("timeseries_momentum", force_synthetic=True, seed=1)
+    trainer.train_signal(
+        "timeseries_momentum", force_synthetic=True, seed=1,
+        models_dir=tmp_models_dir, registry_path=tmp_registry,
+    )
 
     from settings import settings
     monkeypatch.setattr(settings, "META_LABELING_ENABLED", False)
@@ -539,6 +553,45 @@ class TestComputeBackfillCpcvMetricsReal:
         assert np.isfinite(result["cpcv_dsr"])
         assert np.isfinite(result["pbo"])
         assert 0.0 <= result["pbo"] <= 1.0
+        # Audit w295: the metrics name the one candidate they describe.
+        from ml.forecast_backfill_registry_bridge import _CANDIDATE_PARAMS
+        assert result["selected_params"] in _CANDIDATE_PARAMS
+
+    def test_selected_params_is_the_dsr_selected_candidate(self, monkeypatch):
+        """selected_params is the candidate with the best MEAN in-sample
+        Sharpe across paths -- the trial every DSR input describes."""
+        import validation.metrics as metrics_module
+        from ml.forecast_backfill_registry_bridge import (
+            _CANDIDATE_PARAMS, compute_backfill_cpcv_metrics,
+        )
+
+        seen = {}
+        real = metrics_module.run_cpcv_evaluation
+
+        def _spy(**kwargs):
+            inner = kwargs["strategy_fn"]
+            is_sr = {}
+
+            def _wrapped(*a):
+                trials = inner(*a)
+                for t in trials:
+                    is_sr.setdefault(t["params"], []).append(
+                        metrics_module.sharpe_ratio(t["train_returns"], freq=kwargs["freq"]))
+                return trials
+
+            out = real(**{**kwargs, "strategy_fn": _wrapped})
+            seen["is_sr"], seen["out"] = is_sr, out
+            return out
+
+        monkeypatch.setattr(metrics_module, "run_cpcv_evaluation", _spy)
+        X, signal_sign, target, dates = _synthetic_backfill_panel()
+        result = compute_backfill_cpcv_metrics(
+            X, signal_sign, target, dates, horizon_days=10, min_events=100,
+        )
+        best_label = max(seen["is_sr"], key=lambda k: np.nanmean(seen["is_sr"][k]))
+        assert seen["out"]["selected_params"] == best_label
+        assert str(result["selected_params"]) == best_label
+        assert result["selected_params"] in _CANDIDATE_PARAMS
 
     def test_below_min_events_returns_honest_none(self):
         from ml.forecast_backfill_registry_bridge import compute_backfill_cpcv_metrics
@@ -547,7 +600,7 @@ class TestComputeBackfillCpcvMetricsReal:
         result = compute_backfill_cpcv_metrics(
             X, signal_sign, target, dates, horizon_days=10, min_events=100,
         )
-        assert result == {"cpcv_dsr": None, "pbo": None, "mean_oos_sharpe": None}
+        assert result == {"cpcv_dsr": None, "pbo": None, "mean_oos_sharpe": None, "selected_params": None}
 
 
 class TestRegisterBackfillModelReal:
@@ -748,6 +801,8 @@ def test_real_cpcv_populates_metrics_and_gate(tmp_models_dir, tmp_registry):
         force_synthetic=True,
         seed=3,
         universe=small_universe,
+        models_dir=tmp_models_dir,
+        registry_path=tmp_registry,
     )
     assert path is not None and path.exists()
 
@@ -815,7 +870,11 @@ def test_compute_cpcv_metrics_never_passes_through_a_fabricated_max_dd(monkeypat
     }
     monkeypatch.setattr(trainer, "run_cpcv_evaluation", lambda *a, **k: dict(fake_result))
 
-    result = trainer.compute_cpcv_metrics(X, y_primary, y_barrier, min_events=60)
+    event_dates = pd.bdate_range("2023-01-02", periods=n)
+    result = trainer.compute_cpcv_metrics(
+        X, y_primary, y_barrier,
+        event_dates=event_dates, t1=event_dates + pd.offsets.BDay(21), min_events=60,
+    )
 
     assert result["dsr"] == pytest.approx(0.005)
     assert result["pbo"] == pytest.approx(0.2)
@@ -849,7 +908,10 @@ def test_bad_model_stays_non_deployable_gate_is_genuine(tmp_models_dir, tmp_regi
             trainer, "compute_cpcv_metrics",
             lambda *a, _d=dsr, _p=pbo, **k: {"dsr": _d, "pbo": _p, "mean_oos_sharpe": 0.5},
         )
-        path = trainer.train_signal("timeseries_momentum", force_synthetic=True, seed=10 + i)
+        path = trainer.train_signal(
+            "timeseries_momentum", force_synthetic=True, seed=10 + i,
+            models_dir=tmp_models_dir, registry_path=tmp_registry,
+        )
         assert path is not None
 
         data = yaml.safe_load(tmp_registry.read_text())
@@ -907,3 +969,146 @@ models:
     assert row["trained_date"] == "2026-08-15"
     assert row["cpcv_dsr"] == 0.99
     assert row["deployable"] is True
+
+
+
+# ---------------------------------------------------------------------------
+# Audit w010 (2026-11-30): meta-labeler CPCV purges in TIME, on the real t1
+# ---------------------------------------------------------------------------
+
+def _synthetic_event_set(universe=("AAPL", "MSFT", "JPM", "XOM"), seed=3):
+    panel = trainer._build_price_panel(universe, force_synthetic=True, seed=seed)
+    primary = trainer._build_primary_signal_series("timeseries_momentum", panel)
+    return panel, trainer._assemble_training_set(panel, primary)
+
+
+def _cross_block_leaks(dates, t1, n_splits=6, n_test_splits=2, purge_t1="same"):
+    """Count training events whose [date, t1] window overlaps a test event's
+    window, for the REAL CombinatorialPurgedCV split on (dates, t1)."""
+    from validation.purged_cv import CombinatorialPurgedCV
+
+    X = pd.DataFrame({"f": np.zeros(len(dates))}, index=pd.DatetimeIndex(dates))
+    split_t1 = pd.Series(pd.DatetimeIndex(t1), index=X.index) if purge_t1 == "same" else None
+    start = pd.DatetimeIndex(dates).to_numpy()
+    end = pd.DatetimeIndex(t1).to_numpy()
+    leaks = 0
+    cv = CombinatorialPurgedCV(n_splits=n_splits, n_test_splits=n_test_splits)
+    for train_idx, test_idx, _ in cv.split(X, None, split_t1):
+        te_s, te_e = start[test_idx], end[test_idx]
+        for tr in train_idx:
+            if ((start[tr] <= te_e) & (te_s <= end[tr])).any():
+                leaks += 1
+    return leaks
+
+
+def test_assembled_events_are_date_sorted_with_barrier_t1():
+    _, (X, yp, yb, times) = _synthetic_event_set()
+    assert len(X) == len(yp) == len(yb) == len(times) > 60
+    assert list(times.columns) == ["date", "t1"]
+    dates = pd.DatetimeIndex(times["date"])
+    assert dates.is_monotonic_increasing, "events must be in DATE order, not symbol-stacked"
+    t1 = pd.DatetimeIndex(times["t1"])
+    assert (t1 >= dates).all()
+    # Labels span real windows (the 21-business-day vertical barrier), not 0 days.
+    assert ((t1 - dates) > pd.Timedelta(days=7)).any()
+
+
+def test_train_signal_cpcv_gets_date_index_and_real_t1(tmp_models_dir, tmp_registry, monkeypatch):
+    """train_signal must hand run_cpcv_evaluation the events in DATE order
+    with their barrier ends as t1 (it used to pass a symbol-stacked
+    RangeIndex and t1=None, so CPCV blocks were symbols and nothing purged)."""
+    captured = {}
+
+    def _capture(**kwargs):
+        captured.update(kwargs)
+        return {"paths": []}
+
+    monkeypatch.setattr(trainer, "run_cpcv_evaluation", _capture)
+    trainer.train_signal(
+        "timeseries_momentum", force_synthetic=True, seed=3,
+        universe=("AAPL", "MSFT", "JPM", "XOM"),
+        models_dir=tmp_models_dir, registry_path=tmp_registry,
+    )
+    X, t1 = captured["X"], captured["t1"]
+    assert t1 is not None
+    assert isinstance(X.index, pd.DatetimeIndex) and X.index.is_monotonic_increasing
+    assert len(t1) == len(X) and (t1.to_numpy() >= X.index.to_numpy()).all()
+    assert _cross_block_leaks(X.index, t1.to_numpy()) == 0
+
+
+def test_cpcv_split_on_the_real_t1_leaves_no_overlapping_training_event():
+    _, (_X, _yp, _yb, times) = _synthetic_event_set()
+    assert _cross_block_leaks(times["date"], times["t1"]) == 0
+
+
+def test_the_old_unpurged_split_did_leak():
+    """Pins the failure mode: the same date-ordered events split without t1
+    (the pre-fix call) keep training events whose barrier windows overlap the
+    test blocks."""
+    _, (_X, _yp, _yb, times) = _synthetic_event_set()
+    assert _cross_block_leaks(times["date"], times["t1"], purge_t1=None) > 0
+
+
+def test_compute_cpcv_metrics_fails_closed_without_event_times(monkeypatch):
+    called = []
+    monkeypatch.setattr(trainer, "run_cpcv_evaluation", lambda **k: called.append(k) or {"paths": []})
+    n = 120
+    X = pd.DataFrame({"feat_a": np.linspace(0.0, 1.0, n)})
+    yp = pd.Series(np.resize([1.0, -1.0], n))
+    yb = pd.Series(np.resize([1.0, -1.0, 0.0], n))
+    result = trainer.compute_cpcv_metrics(X, yp, yb, min_events=60)
+    assert result == {"dsr": None, "pbo": None, "mean_oos_sharpe": None, "mean_oos_max_dd": None}
+    assert called == [], "an un-purged CPCV must never run"
+
+
+def test_cusum_event_sampling_is_lookahead_free():
+    """Perturbation proof for the trailing CUSUM threshold: a huge volatility
+    burst after a cut must not change which dates before the cut become
+    events, or their features. (The old full-sample median vol threshold
+    moved with future volatility.)"""
+    close = trainer._synthetic_price_series("AAPL", n_days=900, seed=1)
+    primary = close.pct_change(252)
+    cut = close.index[600]
+    rng = np.random.default_rng(9)
+    log_ret = np.log(close / close.shift(1)).fillna(0.0).to_numpy().copy()
+    log_ret[601:] = rng.normal(0.0, 0.10, len(log_ret) - 601)
+    mutated = pd.Series(close.iloc[0] * np.exp(np.cumsum(log_ret)), index=close.index)
+    mutated.iloc[0] = close.iloc[0]
+    mutated_primary = mutated.pct_change(252)
+
+    Xa, _, _, _ = trainer._events_features_labels_for_symbol(close, primary_signal=primary)
+    Xb, _, _, _ = trainer._events_features_labels_for_symbol(mutated, primary_signal=mutated_primary)
+    before_a = Xa.loc[Xa.index <= cut]
+    before_b = Xb.loc[Xb.index <= cut]
+    assert len(before_a) > 5
+    assert before_a.index.equals(before_b.index)
+    pd.testing.assert_frame_equal(before_a, before_b)
+
+
+
+# ---------------------------------------------------------------------------
+# Audit w137 (2026-11-30): synthetic-data runs never write shared state
+# ---------------------------------------------------------------------------
+
+class TestSyntheticRunNeverWritesSharedState:
+    def test_force_synthetic_without_isolated_paths_refuses_before_any_work(self, monkeypatch):
+        def _boom(*a, **k):
+            raise AssertionError("must refuse before building a panel")
+
+        monkeypatch.setattr(trainer, "_build_price_panel", _boom)
+        with pytest.raises(ValueError, match="synthetic"):
+            trainer.train_signal("timeseries_momentum", force_synthetic=True)
+
+    def test_force_synthetic_with_models_dir_but_shared_registry_refuses(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(trainer, "_build_price_panel", lambda *a, **k: pytest.fail("ran"))
+        with pytest.raises(ValueError, match="synthetic"):
+            trainer.train_signal(
+                "timeseries_momentum", force_synthetic=True, models_dir=tmp_path,
+            )
+
+    def test_force_synthetic_no_registry_needs_only_models_dir(self, tmp_path, fast_cpcv):
+        path = trainer.train_signal(
+            "timeseries_momentum", force_synthetic=True, update_registry=False,
+            seed=2, models_dir=tmp_path,
+        )
+        assert path is not None and path.parent == tmp_path

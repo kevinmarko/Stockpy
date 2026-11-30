@@ -1157,6 +1157,7 @@ class AgenticForecastBackfiller:
             BACKFILL_ELIGIBLE_SIGNAL_IDS,
             resolve_live_horizon,
             compute_backfill_cpcv_metrics,
+            fit_selected_backfill_model,
             register_backfill_model
         )
 
@@ -1170,7 +1171,6 @@ class AgenticForecastBackfiller:
             if model_key not in self.models or model_key not in self._training_sets:
                 continue
 
-            model = self.models[model_key]
             X, y, dates, features = self._training_sets[model_key]
             
             cpcv_result = compute_backfill_cpcv_metrics(
@@ -1186,12 +1186,34 @@ class AgenticForecastBackfiller:
                 trading_index=self.prices.index,
             )
 
-            hyperparams = {
-                "n_estimators": self.n_estimators,
-                "max_depth": self.max_depth,
-                "random_state": self.random_state,
-                "theta_c": self.theta_c
-            }
+            # The registered model must be the configuration the DSR/PBO
+            # measured (audit w295, 2026-11-30): CPCV evaluates RandomForests
+            # with min_samples_leaf 5/10/20 and picks one; step 5's clf_final
+            # (min_samples_leaf=1, never evaluated) used to be registered
+            # against those metrics. Refit the DSR-selected candidate on all
+            # data and record its real constructor arguments.
+            selected = cpcv_result.get("selected_params")
+            registry_cpcv = cpcv_result
+            if selected is not None:
+                model, hyperparams = fit_selected_backfill_model(
+                    X, y, selected,
+                    n_estimators=self.n_estimators,
+                    max_depth=self.max_depth,
+                    random_state=self.random_state,
+                )
+            else:
+                # No selected candidate (CPCV could not run): the diagnostic
+                # model is registered with NO metrics (non-deployable), never
+                # with metrics measured on some other configuration.
+                model = self.models[model_key]
+                hyperparams = {
+                    "n_estimators": self.n_estimators,
+                    "max_depth": self.max_depth,
+                    "random_state": self.random_state,
+                    "min_samples_leaf": getattr(model, "min_samples_leaf", None),
+                }
+                registry_cpcv = {"cpcv_dsr": None, "pbo": None, "mean_oos_sharpe": None}
+            hyperparams["theta_c"] = self.theta_c
             
             # ml.registry_io.update_model_metrics does `dict(train_window)`,
             # so this MUST be a dict, not a "start to end" string -- matches
@@ -1209,7 +1231,7 @@ class AgenticForecastBackfiller:
                 model=model,
                 feature_names=features,
                 n_train=len(X),
-                cpcv_result=cpcv_result,
+                cpcv_result=registry_cpcv,
                 hyperparameters=hyperparams,
                 train_window=train_window
             )

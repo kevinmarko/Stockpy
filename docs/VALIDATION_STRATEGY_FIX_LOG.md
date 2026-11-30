@@ -4259,3 +4259,48 @@ fix applies to rows written from now on; existing rows change only after
 EDGAR-PIT strategies (`dividend_yield_edgar_pit`, `deep_value_edgar_pit`, `value_quality_edgar_pit`) and
 the signal-replay panel family (which reads `market_cap`, `pb_ratio`, `dividend_yield` from
 `fundamentals_history`) should be re-run.
+
+## 2026-11-30: ML validation leakage (audit group F): `lgbm_ranker` and the meta-labelers purge on their real label ends — PENDING re-train / re-run
+
+Four leaks in how the ML models' deployability gates are measured were fixed. No threshold changed,
+no model was retrained and no validation was re-run (no network or real data here), so every
+`ml/registry.yaml` number and the last `lgbm_ranker` validation summary were computed the old way and
+must not be cited as current. Detail: [`known_issues/audit_group_f_ml_leakage_2026_11.md`](known_issues/audit_group_f_ml_leakage_2026_11.md).
+
+- **`lgbm_ranker`, registry and validation (w011).** Labels span 21 trading days, dates are sampled
+  every 5, so ~4 training dates before each test block carry test-period returns. The registry CPCV
+  (`scripts/train_lgbm.py::compute_cpcv_metrics`, default flatten path) and the validation adapter
+  (`_build_lgbm_ranker_adapter`) both passed `t1=None`, and CPCV's synthesized "next row" end purged
+  almost none of them. Both now purge on the real end: the date-level latest forward-window end
+  (registry) and date + 21 trading days of the panel's calendar (validation; the adapter returns
+  `(strategy_fn, t1)`). `LGBM_RANKER_NATIVE_MULTIINDEX_CV_ENABLED` is kept at its default: it only
+  picks the index representation now; both settings purge.
+- **Meta-labelers (w010).** CPCV split symbol-stacked CUSUM events (blocks = symbols, not time) with
+  `t1=None`; it now runs on date-ordered events with the triple-barrier touch time as `t1`, and fails
+  closed without them. The CUSUM threshold is now 2x the trailing median EWMA vol (it was the
+  full-sample median: future volatility chose the events). Same-date events count as one DSR
+  observation.
+- **Forecast Backfill bridge (w295).** DSR/PBO were measured on RandomForests with `min_samples_leaf`
+  5/10/20 but step 7 registered step 5's `min_samples_leaf=1` model. The DSR-selected candidate is
+  now refit on all data and registered, with its real hyperparameters.
+- **`--offline` retrain (w137).** Synthetic-data training runs can no longer write the shared
+  registry or model dir (they used to, via `confirm_shared_write=True`).
+
+Expected direction: stricter purging and the smaller DSR sample can only make these gates harder to
+pass. In the repo-tracked registry every one of these rows is already `deployable: false`
+(`lgbm_ranker` DSR 3.8e-11; `meta_labeler_timeseries_momentum` DSR 2.0e-48;
+`meta_labeler_cross_sectional_momentum` DSR 2.3e-9; the backfill rows have no metrics). Any row the
+machine-global registry (`LOCAL_DATA_ROOT/ml_models/registry.yaml`) holds as deployable may flip to
+false at the next retrain.
+
+| Model / strategy | Sharpe | PBO | DSR | MaxDD | `deployable` |
+|---|---|---|---|---|---|
+| `lgbm_ranker` (registry) | n/a | PENDING | PENDING | n/a | PENDING (last: False, 2026-11-01) |
+| `lgbm_ranker` (`STRATEGY_REGISTRY`) | PENDING | PENDING | PENDING | PENDING | PENDING (last: False) |
+| `meta_labeler_timeseries_momentum` | n/a | PENDING | PENDING | n/a | PENDING (last: False) |
+| `meta_labeler_cross_sectional_momentum` | n/a | PENDING | PENDING | n/a | PENDING (last: False) |
+
+**Re-train / re-run (operator's Mac):** `python scripts/train_lgbm.py`,
+`python scripts/train_meta_labelers.py` (or `python -m scripts.retrain_models` for both), and
+`python -m scripts.refresh_validations --strategies lgbm_ranker --workers 1`; record the results here
+and in [`signals/lgbm_ranker.md`](signals/lgbm_ranker.md).

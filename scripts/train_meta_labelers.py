@@ -269,17 +269,38 @@ def _build_primary_signal_series(
     return {sym: close.pct_change(252) for sym, close in panel.items()}
 
 
+# Bars of EWMA vol the trailing CUSUM threshold needs before any event can
+# fire (about one quarter): an expanding median over fewer bars is noise.
+_CUSUM_VOL_WARMUP_BARS = 63
+
+
+def _trailing_cusum_threshold(vol: pd.Series) -> pd.Series:
+    """Per-bar CUSUM threshold: 2x the median EWMA vol of bars up to and
+    including t (an expanding median), NaN during the warm-up.
+
+    Lookahead-free: ``vol[t]`` uses only returns up to t
+    (``ml.triple_barrier.get_volatility``), and the expanding median at t
+    only those vols. Until 2026-11-30 the threshold was 2x the median vol of
+    the WHOLE sample, so which dates became training events depended on
+    volatility that had not happened yet (audit w010).
+    """
+    return 2.0 * vol.expanding(min_periods=_CUSUM_VOL_WARMUP_BARS).median()
+
+
 def _events_features_labels_for_symbol(
     close: pd.Series,
     *,
     primary_signal: pd.Series,
     momentum_lookback: int = 63,
-) -> Tuple[pd.DataFrame, pd.Series, pd.Series]:
-    """Build (X, y_primary, y_barrier) for one name's price history.
+) -> Tuple[pd.DataFrame, pd.Series, pd.Series, pd.Series]:
+    """Build (X, y_primary, y_barrier, t1) for one name's price history.
 
-    - Events: sampled by ``cusum_filter`` at a threshold equal to the median
-      EWMA vol (adaptive, matches the AFML convention).
+    - Events: sampled by ``cusum_filter`` at a time-varying threshold of 2x
+      the TRAILING median EWMA vol (``_trailing_cusum_threshold``; adaptive,
+      the AFML convention, and lookahead-free).
     - y_barrier: triple-barrier label per event.
+    - t1: the barrier touch time of each event (the end of the window its
+      label looked at), for CPCV purging. All four are indexed by event date.
     - y_primary: sign of ``primary_signal`` (built by
       ``_build_primary_signal_series``, matching the REAL production signal
       this meta-labeler is meant to gate) reindexed to each event date — the
@@ -304,7 +325,7 @@ def _events_features_labels_for_symbol(
     over less than half its actual holding period, mostly capturing
     short-term noise rather than the outcome the primary signal is betting on.
 
-    CUSUM threshold is 2x the median EWMA vol, not the raw median. At 1x,
+    CUSUM threshold is 2x the (trailing) median EWMA vol, not the raw median. At 1x,
     events fired roughly every ~6-7 trading days per name (9,471 events
     across 25 tickers over ~10y) -- far more often than a "significant
     cumulative move" filter is meant to isolate, which dilutes the label set
@@ -313,13 +334,16 @@ def _events_features_labels_for_symbol(
     scales the threshold off the volatility estimate rather than using it
     directly), producing rarer but more economically meaningful events.
     """
-    empty = (pd.DataFrame(), pd.Series(dtype=int), pd.Series(dtype=int))
+    empty = (
+        pd.DataFrame(), pd.Series(dtype=int), pd.Series(dtype=int),
+        pd.Series(dtype="datetime64[ns]"),
+    )
     if close is None or len(close) < 200:
         return empty
 
     vol = get_volatility(close, span=50)
-    thr = float(np.nanmedian(vol.dropna())) * 2.0 if vol.notna().any() else 0.0
-    if thr <= 0:
+    thr = _trailing_cusum_threshold(vol)
+    if not (thr > 0).any():
         return empty
 
     try:
@@ -366,27 +390,35 @@ def _events_features_labels_for_symbol(
     y_primary = np.sign(sig_at_event).astype(int)
     X = X.loc[y_primary.index]
     y_barrier = y_barrier.loc[y_primary.index]
+    t1 = pd.to_datetime(barrier["t1"]).loc[y_primary.index]
 
-    return X, y_primary, y_barrier
+    return X, y_primary, y_barrier, t1
 
 
 def _assemble_training_set(
     panel: Dict[str, pd.Series],
     primary_series_by_symbol: Dict[str, pd.Series],
-) -> Tuple[pd.DataFrame, pd.Series, pd.Series]:
-    """Stack per-symbol (X, y_primary, y_barrier) into one training set.
+) -> Tuple[pd.DataFrame, pd.Series, pd.Series, pd.DataFrame]:
+    """Stack per-symbol (X, y_primary, y_barrier) into one training set,
+    plus each event's timing for CPCV purging.
 
-    Uses a RangeIndex to avoid duplicate-date collisions across symbols (the
-    meta-labeler treats each event as an i.i.d. row; cross-name date overlap is
-    fine because we don't do temporal CV in this training pass).
+    Returns ``(X, y_primary, y_barrier, event_times)`` on a shared RangeIndex
+    (duplicate dates across symbols are expected), rows SORTED by event date
+    (stable: same-date events keep symbol order). ``event_times`` has columns
+    ``date`` (the event date) and ``t1`` (its triple-barrier touch time, the
+    end of the window its label looked at). CPCV needs both in date order:
+    stacking symbol after symbol made its contiguous blocks partition
+    SYMBOLS, not time, and with no ``t1`` the overlapping 21-day barrier
+    windows were never purged or embargoed (audit w010, 2026-11-30).
     """
     X_parts: List[pd.DataFrame] = []
     yp_parts: List[pd.Series] = []
     yb_parts: List[pd.Series] = []
+    time_parts: List[pd.DataFrame] = []
 
     for symbol, close in panel.items():
         try:
-            X, yp, yb = _events_features_labels_for_symbol(
+            X, yp, yb, t1 = _events_features_labels_for_symbol(
                 close,
                 primary_signal=primary_series_by_symbol.get(symbol, pd.Series(dtype=float)),
             )
@@ -398,14 +430,28 @@ def _assemble_training_set(
         X_parts.append(X.reset_index(drop=True))
         yp_parts.append(yp.reset_index(drop=True))
         yb_parts.append(yb.reset_index(drop=True))
+        time_parts.append(pd.DataFrame({
+            "date": pd.DatetimeIndex(X.index),
+            "t1": pd.DatetimeIndex(t1.reindex(X.index)),
+        }))
 
     if not X_parts:
-        return pd.DataFrame(), pd.Series(dtype=int), pd.Series(dtype=int)
+        return (
+            pd.DataFrame(), pd.Series(dtype=int), pd.Series(dtype=int),
+            pd.DataFrame(columns=["date", "t1"]),
+        )
 
     X_all = pd.concat(X_parts, ignore_index=True)
     yp_all = pd.concat(yp_parts, ignore_index=True)
     yb_all = pd.concat(yb_parts, ignore_index=True)
-    return X_all, yp_all, yb_all
+    times_all = pd.concat(time_parts, ignore_index=True)
+
+    order = np.argsort(times_all["date"].to_numpy(), kind="stable")
+    X_all = X_all.iloc[order].reset_index(drop=True)
+    yp_all = yp_all.iloc[order].reset_index(drop=True)
+    yb_all = yb_all.iloc[order].reset_index(drop=True)
+    times_all = times_all.iloc[order].reset_index(drop=True)
+    return X_all, yp_all, yb_all, times_all
 
 
 # ---------------------------------------------------------------------------
@@ -465,6 +511,8 @@ def compute_cpcv_metrics(
     y_primary: pd.Series,
     y_barrier: pd.Series,
     *,
+    event_dates=None,
+    t1=None,
     n_splits: int = 6,
     n_test_splits: int = 2,
     min_events: int = 60,
@@ -494,9 +542,21 @@ def compute_cpcv_metrics(
     recover) -- neither reflects real capital risk, since a live gated
     trade risks a small sized fraction of the book, not the whole account.
 
+    ``event_dates`` / ``t1`` (array-likes aligned row-for-row with ``X``) are
+    each event's date and triple-barrier touch time. CPCV runs on the events
+    in DATE order with the real ``t1``, so a training event whose barrier
+    window overlaps a test block is purged and the blocks partition time, not
+    symbols (audit w010, 2026-11-30: the events used to be split in
+    symbol-stacked order with ``t1=None``). Without them the run fails
+    closed: an un-purged CPCV cannot back the deployable gate. Events that
+    share a date count as one DSR observation (``run_cpcv_evaluation``'s
+    convention for a repeated-date index), which is more conservative than
+    the old per-event count.
+
     Returns metrics as ``None`` (honest — CONSTRAINT #4) when the event set is
-    too small to yield any CPCV path. Never raises: any internal failure
-    degrades to all-``None`` (dead-letter — the model simply stays non-deployable).
+    too small to yield any CPCV path, or when ``event_dates``/``t1`` are
+    missing. Never raises: any internal failure degrades to all-``None``
+    (dead-letter — the model simply stays non-deployable).
     """
     empty = {"dsr": None, "pbo": None, "mean_oos_sharpe": None, "mean_oos_max_dd": None}
     try:
@@ -507,22 +567,46 @@ def compute_cpcv_metrics(
             )
             return empty
 
+        if event_dates is None or t1 is None:
+            logger.warning(
+                "CPCV skipped: no event dates / label ends (t1) to purge on -- "
+                "metrics stay null (honest, fails closed)."
+            )
+            return empty
+        dates_arr = pd.DatetimeIndex(np.asarray(event_dates))
+        t1_arr = pd.DatetimeIndex(np.asarray(t1))
+        if len(dates_arr) != len(X) or len(t1_arr) != len(X):
+            logger.warning(
+                "CPCV skipped: event dates/t1 (%d/%d) do not line up with %d events.",
+                len(dates_arr), len(t1_arr), len(X),
+            )
+            return empty
+
         feat_cols = list(X.columns)
         threshold = _meta_gate_threshold()
 
-        # A fresh RangeIndex so the CUSUM events (stacked across symbols) map
-        # cleanly onto CPCV's positional blocks; y_primary/y_barrier are aligned
-        # positionally to X (they come from the same _assemble_training_set stack).
-        X_flat = X.reset_index(drop=True).copy()
-        yp = pd.Series(np.asarray(y_primary), index=X_flat.index, dtype=float)
-        yb = pd.Series(np.asarray(y_barrier), index=X_flat.index, dtype=float)
+        # Events in DATE order (stable), indexed by event date, so CPCV's
+        # contiguous blocks are time blocks and its purge compares real
+        # times. y_primary/y_barrier are aligned positionally to X (they come
+        # from the same _assemble_training_set stack).
+        order = np.argsort(dates_arr.to_numpy(), kind="stable")
+        X_flat = X.reset_index(drop=True).iloc[order].copy()
+        X_flat.index = dates_arr[order]
+        yp_vals = np.asarray(y_primary, dtype=float)[order]
+        yb_vals = np.asarray(y_barrier, dtype=float)[order]
+        t1_cv = pd.Series(t1_arr[order], index=X_flat.index)
         # Stash the primary/barrier series as hidden columns so strategy_fn can
         # recover them from each fold's row slice (the CPCV splitter only carries
         # X/y through, exactly like train_lgbm stashes '_ticker').
-        X_flat = X_flat.assign(_yp=yp.values, _yb=yb.values)
+        X_flat = X_flat.assign(_yp=yp_vals, _yb=yb_vals)
         # y is nominally the binary meta-label; the splitter only uses it
         # positionally, our strategy_fn reads _yp/_yb from the X slice instead.
-        y_meta = build_meta_label_target(yp, yb).reindex(X_flat.index).fillna(0).astype(int)
+        pos = pd.RangeIndex(len(X_flat))
+        y_meta = pd.Series(
+            build_meta_label_target(pd.Series(yp_vals, index=pos), pd.Series(yb_vals, index=pos))
+            .reindex(pos).fillna(0).astype(int).to_numpy(),
+            index=X_flat.index,
+        )
 
         # ≥ 2 candidate configs → n_trials > 1 (see docstring). Kept modest
         # (small n_estimators) because this is a VALIDATION sweep run once per
@@ -539,6 +623,10 @@ def compute_cpcv_metrics(
             try:
                 if len(X_tr) < 30 or len(X_te) < 8:
                     return []
+                # Positional index inside the fold: the date index repeats
+                # across symbols, and MetaLabeler.fit aligns X/y by label.
+                X_tr = X_tr.reset_index(drop=True)
+                X_te = X_te.reset_index(drop=True)
                 yp_tr = X_tr["_yp"]
                 yb_tr = X_tr["_yb"]
                 Xf_tr = X_tr[feat_cols]
@@ -570,7 +658,7 @@ def compute_cpcv_metrics(
             strategy_fn=strategy_fn,
             X=X_flat,
             y=y_meta,
-            t1=None,
+            t1=t1_cv,
             n_splits=n_splits,
             n_test_splits=n_test_splits,
         )
@@ -673,12 +761,32 @@ def train_signal(
     lookback_days: int = _DEFAULT_LOOKBACK_DAYS,
     seed: int = 0,
     registry_path: Optional[Path] = None,
+    models_dir: Optional[Path] = None,
 ) -> Optional[Path]:
     """Train and persist a MetaLabeler for ``signal_id``.
 
     Returns the saved pickle path, or None if training was skipped (insufficient
-    data). Never raises — a training failure is logged and returns None.
+    data). A training failure is logged and returns None.
+
+    ``models_dir`` (default: ``ml.meta_labeling``'s machine-global models dir)
+    is where the pickle goes; ``registry_path`` the registry row's file.
+
+    Synthetic-data guard (audit w137, 2026-11-30): a ``force_synthetic`` run
+    trains on a fabricated random-walk panel, so it must never write into the
+    shared model dir or registry that live sizing reads (CLAUDE.md's
+    synthetic-data gate). It raises ``ValueError`` before any work unless
+    ``models_dir`` is given and, when ``update_registry``, ``registry_path``
+    is too (isolated locations, e.g. a test's tmp_path).
     """
+    if force_synthetic and (
+        models_dir is None or (update_registry and registry_path is None)
+    ):
+        raise ValueError(
+            "train_signal(force_synthetic=True) refuses to write a synthetic-"
+            "data meta-labeler into the shared model dir/registry. Pass "
+            "isolated models_dir=... and registry_path=... (or "
+            "update_registry=False), or train on real data."
+        )
     logger.info("Training meta-labeler for %r ...", signal_id)
     # Vary the seed per signal so the two labelers see different (still
     # deterministic) synthetic-panel fallbacks when force_synthetic=True or
@@ -692,7 +800,7 @@ def train_signal(
     )
 
     primary_series_by_symbol = _build_primary_signal_series(signal_id, panel)
-    X, y_primary, y_barrier = _assemble_training_set(panel, primary_series_by_symbol)
+    X, y_primary, y_barrier, event_times = _assemble_training_set(panel, primary_series_by_symbol)
     if X.empty or len(X) < 30:
         logger.warning(
             "Meta-labeler %r: only %d events (< 30 required) — not trained.",
@@ -715,14 +823,21 @@ def train_signal(
         return None
 
     try:
-        path = labeler.save()
+        if models_dir is not None:
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
+            path = labeler.save(Path(models_dir) / f"meta_{signal_id}_{stamp}.pkl")
+        else:
+            path = labeler.save()
     except Exception as exc:
         logger.warning("Meta-labeler %r save failed (%s).", signal_id, exc)
         return None
 
     # Real CPCV out-of-sample validation over the SAME event set the model was
     # fit on (dead-letter: honest None on failure/too-few-events → non-deployable).
-    cpcv = compute_cpcv_metrics(X, y_primary, y_barrier)
+    cpcv = compute_cpcv_metrics(
+        X, y_primary, y_barrier,
+        event_dates=event_times["date"], t1=event_times["t1"],
+    )
     cpcv_dsr, pbo = cpcv["dsr"], cpcv["pbo"]
     logger.info(
         "Meta-labeler %r CPCV: dsr=%s pbo=%s mean_oos_sharpe=%s",

@@ -1413,6 +1413,79 @@ class TestForecastBackfillStep7:
         assert metrics["timeseries_momentum_10d"]["cpcv_dsr"] is None
         
 
+    def _step7_engine(self, monkeypatch, cpcv_result):
+        from settings import settings
+        from ml.forecast_backfill import AgenticForecastBackfiller
+        import ml.forecast_backfill_registry_bridge as bridge
+        from sklearn.ensemble import RandomForestClassifier
+        import numpy as np
+        import pandas as pd
+
+        monkeypatch.setattr(settings, "META_LABELING_BACKFILL_BRIDGE_ENABLED", True)
+        monkeypatch.setattr(settings, "META_LABELING_BACKFILL_ELIGIBLE_SIGNALS", ["timeseries_momentum"])
+        rng = np.random.default_rng(0)
+        n = 80
+        X = pd.DataFrame({"feat1": rng.normal(size=n), "feat2": rng.normal(size=n)})
+        y = pd.Series((X["feat1"] > 0).astype(int))
+        dates = pd.Series(pd.bdate_range("2021-01-04", periods=n))
+        engine = AgenticForecastBackfiller()
+        engine.active_strategies = ["timeseries_momentum"]
+        # step 5's diagnostic clf_final: sklearn's default min_samples_leaf=1.
+        clf_final = RandomForestClassifier(
+            n_estimators=engine.n_estimators, max_depth=engine.max_depth,
+            random_state=engine.random_state,
+        ).fit(X, y)
+        engine.models = {"timeseries_momentum_10d": clf_final}
+        engine._training_sets = {"timeseries_momentum_10d": (X, y, dates, ["feat1", "feat2"])}
+        engine.data = pd.DataFrame({"timeseries_momentum_Signal": np.ones(n)})
+        engine.metrics = {"timeseries_momentum_10d": {}}
+        engine.prices = pd.DataFrame(index=pd.bdate_range("2021-01-04", periods=n + 20))
+
+        registered = {}
+
+        def mock_register(**kwargs):
+            registered.update(kwargs)
+            return True, None
+
+        monkeypatch.setattr(bridge, "compute_backfill_cpcv_metrics", lambda *a, **k: dict(cpcv_result))
+        monkeypatch.setattr(bridge, "register_backfill_model", mock_register)
+        return engine, clf_final, registered
+
+    def test_step_7_registers_the_dsr_selected_candidate_not_clf_final(self, monkeypatch):
+        """Audit w295: DSR/PBO are measured on RandomForests with
+        min_samples_leaf 5/10/20; the registered model must be the selected
+        one refit on all data, not step 5's min_samples_leaf=1 clf_final."""
+        engine, clf_final, registered = self._step7_engine(monkeypatch, {
+            "cpcv_dsr": 0.97, "pbo": 0.2, "mean_oos_sharpe": 1.1,
+            "selected_params": {"min_samples_leaf": 10},
+        })
+        engine.step_7_register_live_meta_labelers()
+
+        model = registered["model"]
+        assert model is not clf_final
+        assert model.min_samples_leaf == 10
+        assert model.n_estimators == engine.n_estimators
+        assert model.max_depth == engine.max_depth
+        assert model.random_state == engine.random_state
+        assert hasattr(model, "classes_"), "the selected candidate must be fit"
+        hp = registered["hyperparameters"]
+        assert hp["min_samples_leaf"] == 10
+        assert hp["n_estimators"] == engine.n_estimators
+        assert registered["cpcv_result"]["cpcv_dsr"] == 0.97
+
+    def test_step_7_without_a_selected_candidate_registers_no_metrics(self, monkeypatch):
+        """Metrics that do not name the configuration they measured are never
+        attached to a model (fails closed: the row stays non-deployable)."""
+        engine, clf_final, registered = self._step7_engine(monkeypatch, {
+            "cpcv_dsr": 0.99, "pbo": 0.1, "mean_oos_sharpe": 1.0,
+        })
+        engine.step_7_register_live_meta_labelers()
+
+        assert registered["model"] is clf_final
+        assert registered["cpcv_result"]["cpcv_dsr"] is None
+        assert registered["cpcv_result"]["pbo"] is None
+        assert registered["hyperparameters"]["min_samples_leaf"] == 1
+
     def test_step_5_never_writes_meta_prefixed_pickle_regression(self, tmp_path, monkeypatch):
         from ml.forecast_backfill import AgenticForecastBackfiller
         import ml.forecast_backfill as module

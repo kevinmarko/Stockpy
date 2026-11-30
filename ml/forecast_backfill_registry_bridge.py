@@ -149,15 +149,19 @@ def compute_backfill_cpcv_metrics(
     than many same-day events counted as separate days. The classifiers are
     still trained on the per-event rows of each fold's dates.
 
-    Returns ``{"cpcv_dsr", "pbo", "mean_oos_sharpe"}``, each honestly
-    ``None`` (never fabricated -- CONSTRAINT #4) when there are fewer than
-    ``min_events`` rows or CPCV produces zero paths. ``mean_oos_max_dd`` is
+    Returns ``{"cpcv_dsr", "pbo", "mean_oos_sharpe", "selected_params"}``,
+    each honestly ``None`` (never fabricated -- CONSTRAINT #4) when there are
+    fewer than ``min_events`` rows or CPCV produces zero paths.
+    ``selected_params`` is the DSR-selected candidate (one of
+    ``_CANDIDATE_PARAMS``, as a dict): the only configuration these metrics
+    describe, so the model registered against them must be refit with it
+    (``fit_selected_backfill_model``; audit w295, 2026-11-30). ``mean_oos_max_dd`` is
     deliberately never included: this discrete +-1 outcome series isn't a
     compoundable capital-fraction return, matching the AFML path's own
     documented limitation (see that function's docstring for the full
     reasoning). Never raises.
     """
-    empty = {"cpcv_dsr": None, "pbo": None, "mean_oos_sharpe": None}
+    empty = {"cpcv_dsr": None, "pbo": None, "mean_oos_sharpe": None, "selected_params": None}
 
     if X is None or len(X) < min_events:
         logger.warning(
@@ -274,14 +278,61 @@ def compute_backfill_cpcv_metrics(
             logger.warning("compute_backfill_cpcv_metrics: CPCV produced no paths -- metrics stay null (honest).")
             return empty
 
+        by_label = {str(p): dict(p) for p in _CANDIDATE_PARAMS}
+        selected = by_label.get(result.get("selected_params"))
+        if selected is None:
+            # Metrics that cannot be tied to one fitted configuration cannot
+            # back a registered model (fail closed).
+            logger.warning(
+                "compute_backfill_cpcv_metrics: CPCV did not report its selected "
+                "candidate -- metrics stay null (honest)."
+            )
+            return empty
+
         return {
             "cpcv_dsr": float(result["dsr"]),
             "pbo": float(result["pbo"]),
             "mean_oos_sharpe": float(result["mean_oos_sharpe"]),
+            "selected_params": selected,
         }
     except Exception as exc:
         logger.warning("compute_backfill_cpcv_metrics: cpcv evaluation failed: %s", exc)
         return empty
+
+
+def fit_selected_backfill_model(
+    X: pd.DataFrame,
+    target: pd.Series,
+    selected_params: Dict[str, Any],
+    *,
+    n_estimators: int = 100,
+    max_depth: int = 4,
+    random_state: int = 42,
+) -> Tuple[Any, Dict[str, Any]]:
+    """Refit the DSR-selected candidate on ALL of ``(X, target)``.
+
+    ``compute_backfill_cpcv_metrics`` measures DSR/PBO on RandomForests built
+    with ``n_estimators``/``max_depth``/``random_state`` plus one of
+    ``_CANDIDATE_PARAMS`` (``min_samples_leaf`` 5/10/20). The model registered
+    against those metrics must be that configuration, refit on all the data
+    (the CPCV select-then-refit convention), not step 5's diagnostic
+    ``clf_final`` (sklearn's default ``min_samples_leaf=1``, a configuration
+    CPCV never evaluated: audit w295, 2026-11-30).
+
+    Returns ``(fitted_model, hyperparameters)``; the hyperparameters are
+    exactly the constructor arguments used, for the registry row.
+    """
+    from sklearn.ensemble import RandomForestClassifier
+
+    hyperparameters: Dict[str, Any] = {
+        "n_estimators": n_estimators,
+        "max_depth": max_depth,
+        "random_state": random_state,
+        **dict(selected_params),
+    }
+    clf = RandomForestClassifier(n_jobs=-1, **hyperparameters)
+    clf.fit(X, pd.Series(target).to_numpy().astype(int))
+    return clf, hyperparameters
 
 
 def register_backfill_model(
