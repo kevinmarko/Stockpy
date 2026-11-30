@@ -1,8 +1,10 @@
 # Google Trends: rate-limited terms starved every day, and stale ASVI shown as current (2026-11)
 
-**Status:** Fixed in code (2026-11-20), in PR #1215 (branch `claude/google-trends-svi-live-drw74r`). The live DB needs no
-cleanup: on the first wake after a daemon restart, every term whose last attempt was rate-limited is
-retried first.
+**Status:** Fixed and verified live. Merged as PR #1215 (`e163403`, 2026-11-20) and running on the
+operator's daemon since the first pass after the merge (11-20 14:23 UTC). That pass started with
+exactly the six terms that had been rate-limited that morning. The 7-day check (2026-11-30, below)
+shows the phase lock is gone. It also found a separate capacity limit, recorded under
+[Capacity limit found during verification](#capacity-limit-found-during-verification-2026-11-30).
 
 ## Symptom
 
@@ -82,6 +84,67 @@ FROM trends_download_batches b JOIN cur USING(query_term)
 WHERE b.started_at >= datetime('now','-7 day')
 GROUP BY b.query_term ORDER BY ok7;
 ```
+
+## Verification results
+
+### First day (2026-11-21, live DB)
+
+- GS was blocked at 12:25 UTC, retried at 12:46 and completed at 13:46, about 1 h 21 m later. The old
+  rule would have retried it on 11-22 at 12:25. NTDOY and PK (blocked 11-20 morning) completed the same
+  afternoon.
+- The six terms blocked on 11-20 (SYF, ARR, CGBD, DEI, NTDOY, PK) all completed on 11-21 except CGBD;
+  that day's blocks fell on GS and SRET instead.
+
+### Seven days (2026-11-23 .. 11-30, run by the operator with the query above, extended)
+
+**The phase lock is gone.** The terms that failed on each day:
+
+| Day | Failed batches | Terms |
+|---|---|---|
+| 11-23 | 19 | REFI, CRAC, WFC, ARR, RWT |
+| 11-24 | 8 | RWT, FIX, MA |
+| 11-25 | 17 | MA, REFI, PBF, DEI, SRET, PSX |
+| 11-26 | 21 | MSGR, AM, MFA, CVX, LLY, MUFG, MS |
+| 11-27 | 15 | MS, WMT, MPC, V, VZ, MFIN, TLN |
+| 11-28 | 25 | WFC, ARR, SDIV, KNSL, CPAY, QUIT, MSGR, AM |
+| 11-29 | 29 | MFA, ASND, APP, WMK, JNJ, CRAI, UNH, NVDA, REFI |
+| 11-30 | 16 | REFI, CSCO, MAYS, REPX, QCOM |
+
+The set changes every day. REFI shows up most often (8 failed batches), but it also completed 4
+times, the most of any term. Every term with history completed at least once in the 7 days, so no
+term is starved.
+
+Some terms show `max_gap_h` of 550–1,093 h (AXON, C, MUFG, QCOM, BAC and others). That is not
+starvation. Their previous complete batch is weeks old, from before they re-entered the tracked
+universe, and their `hours_since_ok` (1.5–60 h) shows they are on the normal rotation now.
+
+## Capacity limit found during verification (2026-11-30)
+
+**The universe outgrew Google's limit.** The tracked Trends universe grew from about 32 terms
+(2026-11-21) to about 109 (2026-11-30). Google still allows roughly the same number of requests a
+day. The 7 days produced about 253 complete batches, about 36 terms a day (about 216 requests at 6
+windows each). At 109 terms that is one full rotation about every 3 days.
+
+**Effect.** Most terms had `ok7` = 2–3 and `max_gap_h` of 57–68 h. The staleness limit is
+2 × `GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS` = 48 h, so a typical term's dashboard ASVI is NaN for part
+of each cycle. The NaN is correct, not a bug (the honesty rule from this fix), but it is NaN more often
+than the old 32-term universe made it. On 11-30 LFUS (88.7 h), QCOM (59.5 h), UPBD (102.9 h), and BAC,
+KNSL, ONC and PSX (about 48 h) were over the limit.
+
+**Low-volume terms never complete.** AGLT, MSGK, VABK and VSXY (2 partial batches each, 0 complete),
+and earlier CGBD and UPBD, are low-search-volume tickers: a 90-day window typically has only 1–3
+non-zero days. Google returns an empty response for a window with no data, the client logs "returned
+empty data", and the batch is partial. A partial batch is never stitched, so these terms have no
+current series. That is honest, but each attempt still spends Google requests.
+
+**Options** (operator decision, 2026-11-30):
+
+- **A. Incremental refresh (chosen; being planned).** Download only the newest 90-day window on a
+  routine refresh and splice it onto the stored series, with a full 6-window re-download on a slower
+  schedule. Plan: [`.claude/google_trends_incremental_refresh_implementation_plan.md`](../../.claude/google_trends_incremental_refresh_implementation_plan.md).
+- **B. Stopgap setting.** `GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS=72` matches the schedule to today's
+  capacity and moves the staleness limit to 144 h.
+- **C. Trim the Trends universe.** Leave out terms that never complete.
 
 ## Still open (operator decision)
 
