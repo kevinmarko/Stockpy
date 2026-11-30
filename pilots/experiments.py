@@ -57,7 +57,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["compute_experiments", "compute_experiment_detail", "build_experiments",
+__all__ = ["compute_experiments", "compute_experiment_detail", "build_experiments", "load_module_targets",
            "FAMILIES", "FAMILY_META", "STATUSES", "LEDGERS", "SHADOW_PREFIX", "TRADES_LIMIT"]
 
 # Display order and names of the families, sent to the UI as ``families`` so a new
@@ -304,6 +304,11 @@ def _load_module_targets() -> Dict[str, Any]:
             skip = v.get("skip")
             out[sid] = str(skip) if skip else out.get(sid)
     return {"sleeves": out, "session_date": raw.get("session_date"), "note": None}
+
+
+#: Public name for the lab scoreboard (``pilots/lab_scoreboard.py``): each module sleeve's
+#: latest skip reason, read by the same loader the hub uses (no second reader).
+load_module_targets = _load_module_targets
 
 
 def _load_rule_arm_registry() -> Dict[str, Any]:

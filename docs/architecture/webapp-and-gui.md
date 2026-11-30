@@ -238,6 +238,21 @@ A `NetworkFirst` runtime caching rule is configured for API `GET` requests (excl
   `MOCK_DIAGNOSTICS.sleeve_ic` stays the post-freeze card. The queue renders as a list of cards (no sideways scroll at 390 px). Tests:
   `Experiments.test.tsx` ("M1 block and the module-sleeve blinding"), `StrategyReportCard.test.tsx`, `tests/test_m1_blinding.py`,
   `tests/test_pilots_experiments.py`.
+- **Experiments, the Scoreboard view (2026-11-30, the paper lab scoreboard)**. The Experiments tab has a Leaderboard / Scoreboard toggle
+  (`?view=scoreboard`; only the active view fetches). The Scoreboard (`components/LabScoreboard.tsx`, `GET /strategy/lab-scoreboard`,
+  `pilots/lab_scoreboard.py`) lists everything the platform is paper-testing in five sections (main pipeline, forward tests grouped by
+  strategy, module sleeves with each module's latest skip reason and the M1 plan, rule studies S2 to S6 including queued ones, the paper lab
+  L1 to L9 with the shared controls). Each row is a card (no sideways scroll at 390 px): what it tests, its control, a status badge
+  (glyph plus words), closed / open counts (a dash with the reason when unknown, never 0), the sample against its planned n, realized P&L,
+  and "readable on" as an ISO day (a lab read falls in 2027 or 2028, which a month-day label would hide) with the latest date and the
+  reason when there is none; arms open under `<details>`. Each section shows its master setting (read only, "Change in Feature flags").
+  No-peek is the backend's: rule-study and lab rows come with `realized_pnl: null` and a reason, an arm verdict only from a frozen read,
+  and module-sleeve P&L stays withheld until M1's read is frozen; the component never derives an outcome. A section whose source is down
+  shows its reason and no rows. Help: `TAB_HELP.experiments` plus the glossary terms "readable on" and "no peeking". Mock fixtures:
+  `MOCK_LAB_SCOREBOARD` (healthy, every status and no-peek branch), `MOCK_LAB_SCOREBOARD_DEGRADED` (Experiments sources down) and
+  `MOCK_LAB_SCOREBOARD_EMPTY` (the route's fallback); in mock mode `localStorage["stockpy.mock.lab_scoreboard"]` = `"degraded"` or
+  `"empty"` serves the others. Tests: `components/LabScoreboard.test.tsx`, `tests/test_pilots_lab_scoreboard.py`,
+  `tests/test_pilots_api_lab_scoreboard.py`.
   **Batch review 11 (2026-11-29)** closed three more paths with `pilots/m1_blind.py` (fail closed: a failed check withholds every
   `module/*` trip, as `pilots/paper_broker.py` does): `GET /pilots/paper-broker/trades/{id}/retrospective` keeps its shape for a
   withheld trip (outcome, excursion `evaluation_status: "withheld"`, exit context and narrative withheld, `outcome_withheld`);

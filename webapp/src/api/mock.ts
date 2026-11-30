@@ -11,6 +11,7 @@ import { MOCK_MODE } from "./mockMode";
 import { ApiError, ForecastBackfillConflictError, JobConflictError, JobsListResponse } from "./types";
 import type {
   DiagnosticCard, DiagnosticsIndex, ExperimentCurvePoint, ExperimentDetail, ExperimentRow, ExperimentTrade, ExperimentsSnapshot,
+  LabScoreboardRow, LabScoreboardSection, LabScoreboardSnapshot,
   M1Block, M1Blinding, RuleStudyPreregistered, RuleStudyQueueRow, RuleStudySlots,
 } from "./types"; // FE-2
 import type { EntryDecisionComparison, EntryDecisionGroup, EntryDecisionsResponse, RuleStudiesResponse, RuleStudy, RuleStudySampleEta, SampleEtaRow, RuleStudyDetailResponse, RuleStudyEntryRow, RuleStudyPromotionsResponse, RuleStudyRollbackResult, ForwardTestSnapshot, KellyPace, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
@@ -11844,10 +11845,525 @@ export const MOCK_DIAGNOSTIC_SLEEVE_IC_WITHHELD: DiagnosticCard = fe2Card("sleev
   detail: { m1_blinding: { blinded: true, basis: "seen_before_m1", as_of_cutoff: "2026-11-27", m1_read_state: "not_frozen" } },
 });
 
+// ── Paper lab scoreboard (GET /strategy/lab-scoreboard) ──────────────────────────────────────
+// Healthy (every status, every no-peek branch), degraded (the Experiments sources down) and the
+// route's own fallback. A row's `realized_pnl` is null with a reason everywhere the no-peek rules
+// apply: rule-study and lab rows, and module sleeves while M1 collects.
+const SB_NO_PEEK_NOTE =
+  "Rule-study and lab rows show counts and status only. Outcomes, arm comparisons and P&L stay hidden until each study's pre-registered read is frozen (docs/experiments/README.md Rules, lab_README.md); module-sleeve P&L stays hidden until M1's read is frozen.";
+const SB_STUDY_PNL =
+  "withheld: per-arm results exist only in the study's frozen read (Rule Tests); counts and status only before it";
+const SB_LAB_PNL = "withheld until the group's pre-registered read (docs/experiments/lab_README.md, no-peeking rule)";
+const SB_M1_PNL =
+  "withheld until M1's read is frozen (docs/experiments/m1_module_sleeves.md, operator answer 5); counts only";
+
+function sbRow(over: Partial<LabScoreboardRow> & Pick<LabScoreboardRow, "id" | "kind" | "label">): LabScoreboardRow {
+  return {
+    group: null,
+    sleeve_id: null,
+    tests: null,
+    control: null,
+    is_control: false,
+    status: "collecting",
+    status_reason: null,
+    n_closed: null,
+    n_open: null,
+    n_unit: null,
+    counts_reason: null,
+    sample: null,
+    planned: null,
+    realized_pnl: null,
+    realized_pnl_reason: null,
+    readable_on: { date: null, kind: null, latest: null, reason: "no read date available" },
+    reads: [],
+    verdict: null,
+    verdict_reason: null,
+    skip_reason: null,
+    skip_note: null,
+    skip_session_date: null,
+    arms: [],
+    doc_path: null,
+    ...over,
+  };
+}
+
+const SB_SWITCHES: Record<string, LabScoreboardSection["switches"]> = {
+  main_pipeline: [],
+  forward_test: [{ setting: "FORWARD_TEST_ENABLED", label: "Forward-test sleeves", enabled: true }],
+  module_sleeve: [{ setting: "MODULE_SLEEVES_ENABLED", label: "Module sleeves", enabled: true }],
+  rule_study: [
+    { setting: "RULE_STUDIES_ENABLED", label: "Rule-study shadow ledger", enabled: true },
+    { setting: "RULE_ARM_SLEEVES_ENABLED", label: "Entry-rule paper sleeves", enabled: true },
+  ],
+  lab: [
+    { setting: "PAPER_LAB_LEDGER_ENABLED", label: "Lab ledger", enabled: true },
+    { setting: "LAB_SLEEVES_ENABLED", label: "Lab sleeves", enabled: null },
+  ],
+};
+
+const SB_LAB_READ_FIDELITY = "2027-02-26";
+const SB_LAB_READ_EDGE = "2027-11-30";
+const SB_LAB_READ_REASON =
+  "planned; a group whose backtest read is not written into its file by then starts on the first trading day of the month after its read, and its fidelity and edge reads move by the same amount.";
+
+function sbLabStudy(
+  id: string,
+  title: string,
+  arms: Array<[string, "control" | "treatment"]>,
+  group: string,
+  control: string | null,
+  over: Partial<LabScoreboardRow> = {}
+): LabScoreboardRow {
+  return sbRow({
+    id,
+    kind: "lab",
+    label: `${id}: ${title}`,
+    group: "studies",
+    tests: `${title} (${arms.map(([a]) => a).join(" vs ")}).`,
+    control: control
+      ? { id: control, label: control, reason: "d_t is read against it at the pre-registered read; no comparison before" }
+      : { id: null, label: null, reason: "no paper control: backtest only" },
+    status: "not_started",
+    status_reason: `${id}: paper from 2026-12-01 if both arms pass the gate`,
+    n_closed: 0,
+    n_open: 0,
+    n_unit: "trades",
+    planned: "the full backtest, and 12 months of paper days",
+    realized_pnl_reason: SB_LAB_PNL,
+    readable_on: { date: SB_LAB_READ_FIDELITY, kind: "fidelity read", latest: SB_LAB_READ_EDGE, reason: SB_LAB_READ_REASON },
+    reads: [
+      { kind: "fidelity read", date: SB_LAB_READ_FIDELITY },
+      { kind: "edge read", date: SB_LAB_READ_EDGE },
+    ],
+    doc_path: `docs/experiments/${group}.md`,
+    arms: arms.map(([a, role]) => ({
+      arm: a,
+      sleeve_id: `lab/${group}/${a}`,
+      role,
+      n_closed: 0,
+      n_open: 0,
+      n_unit: "trades",
+      status: "not_started",
+      status_reason: null,
+    })),
+    ...over,
+  });
+}
+
+const SB_LAB_ROWS: LabScoreboardRow[] = [
+  sbLabStudy("L1", "risk-managed momentum", [["raw", "control"], ["managed", "treatment"]], "l1_momentum", "lab/l1_momentum/raw"),
+  sbLabStudy("L2", "a gradient-boosted ranker on a stacked monthly panel", [["blend", "control"], ["gbm", "treatment"]], "l2_ml_ranker", "lab/l2_ml_ranker/blend", {
+    status_reason: "L2: The model is a new ML model entry (`lgbm_ranker_panel`), so phase 4 builds it only after the operator's OK.",
+    readable_on: { date: "2027-05-03", kind: "fidelity read", latest: "2028-02-01", reason: SB_LAB_READ_REASON },
+    reads: [
+      { kind: "fidelity read", date: "2027-05-03" },
+      { kind: "edge read", date: "2028-02-01" },
+    ],
+  }),
+  sbLabStudy("L3", "a sector-neutral quality tilt", [["multifactor", "control"], ["quality", "treatment"]], "l3_quality", "lab/l3_quality/multifactor"),
+  sbLabStudy("L4", "trend following across asset-class ETFs", [["sixty_forty", "control"], ["trend", "treatment"]], "l4_etf_trend", "lab/l4_etf_trend/sixty_forty", {
+    status_reason: "proposed: This is a new strategy and Pilot, so per CLAUDE.md it needs the operator's OK before any code is built.",
+  }),
+  sbLabStudy("L5", "short-term reversal", [["losers", "treatment"]], "l5_short_term_reversal", "lab/control/equal_weight"),
+  sbLabStudy("L6", "low volatility", [["low_vol", "treatment"]], "l6_low_volatility", "lab/control/equal_weight"),
+  sbLabStudy("L7", "post-earnings-announcement drift", [["all_reporters", "control"], ["top_surprise", "treatment"]], "l7_earnings_drift", "lab/l7_earnings_drift/all_reporters"),
+  sbLabStudy("L8", "sector-neutral value (earnings yield)", [["cheap", "treatment"]], "l8_value", "lab/control/equal_weight"),
+  sbLabStudy("L9", "the random-strategy lottery (luck benchmark)", [], "l9_random_lottery", null, {
+    tests: "the random-strategy lottery (luck benchmark) (backtest only).",
+    status: "backtest_only",
+    status_reason: "backtest only: this study has no paper sleeve",
+    n_closed: null,
+    n_open: null,
+    counts_reason: "no paper sleeve",
+    planned: null,
+    readable_on: { date: null, kind: null, latest: null, reason: "no paper read planned" },
+    reads: [],
+    arms: [],
+  }),
+  ...(["equal_weight", "random"] as const).map((c) =>
+    sbRow({
+      id: `lab/control/${c}`,
+      kind: "lab",
+      label: `lab/control/${c}`,
+      group: "controls",
+      sleeve_id: `lab/control/${c}`,
+      tests: c === "equal_weight" ? "Shared control: every universe member, equal weight, monthly." : "Shared control: 100 random names, monthly: a sanity floor for every stock group, never a primary comparison.",
+      is_control: true,
+      control: { id: null, label: "this row is the control", reason: c === "equal_weight" ? "primary for L5, L6, L8; also used by L7, L9" : "sanity floor; also used by L1, L2, L3, L5, L6, L7, L8" },
+      status: "not_started",
+      status_reason: "paper from 2026-12-01",
+      n_closed: 0,
+      n_open: 0,
+      n_unit: "trades",
+      realized_pnl_reason: SB_LAB_PNL,
+      readable_on: { date: null, kind: null, latest: null, reason: "a shared control has no read of its own" },
+      doc_path: "docs/experiments/lab_README.md",
+    })
+  ),
+];
+
+function sbArm(arm: string, role: "control" | "treatment", closed: number, open: number, extra: Partial<LabScoreboardRow["arms"][number]> = {}): LabScoreboardRow["arms"][number] {
+  return { arm, role, n_closed: closed, n_open: open, n_unit: "legs", status: "collecting", paper_sleeve: null, verdict: null, verdict_reason: null, ...extra };
+}
+
+function sbSummary(sections: LabScoreboardSection[]): LabScoreboardSnapshot["summary"] {
+  const by: LabScoreboardSnapshot["summary"]["by_status"] = {};
+  let tests = 0;
+  for (const sec of sections) {
+    for (const r of sec.rows) {
+      if (r.is_control) continue;
+      tests += 1;
+      by[r.status] = (by[r.status] ?? 0) + 1;
+    }
+  }
+  return { tests, by_status: by };
+}
+
+export const MOCK_LAB_SCOREBOARD: LabScoreboardSnapshot = {
+  generated_at: "2026-11-30T15:00:00+00:00",
+  no_peek_note: SB_NO_PEEK_NOTE,
+  track_record: { closed: 38, target: 50, kelly_pace: MOCK_EXPERIMENTS.track_record.kelly_pace, reason: null },
+  summary: { tests: 0, by_status: {} }, // replaced below by sbSummary
+  sources: { experiments: { ok: true, reason: null }, rule_studies: { ok: true, reason: null }, module_targets: { ok: true, reason: null } },
+  error: null,
+  sections: [
+    {
+      kind: "main_pipeline",
+      label: "Main pipeline",
+      blurb: "The live paper strategy. Its closed trades are the paper track record.",
+      available: true,
+      reason: null,
+      switches: SB_SWITCHES.main_pipeline,
+      rows: [
+        sbRow({
+          id: "main_pipeline",
+          kind: "main_pipeline",
+          label: "main_pipeline",
+          sleeve_id: "main_pipeline",
+          tests: "The live paper strategy: every pipeline decision, sized and gated as in production. Its closed trades are the paper track record.",
+          control: { id: null, label: null, reason: "no control: it is the live strategy" },
+          status: "collecting",
+          n_closed: 38,
+          n_open: 2,
+          n_unit: "trades",
+          sample: { n: 38, planned_n: 50, unit: "trades", basis: "paper track-record target (the freeze count)" },
+          realized_pnl: 212.4,
+          realized_pnl_reason: "over 38 closed round trips (paper_outcomes)",
+          readable_on: {
+            date: "2026-12-18",
+            kind: "kelly_sample",
+            latest: null,
+            reason: "the date the Kelly sample is projected to fill; the 50-trade target itself has no projected date (no pace model)",
+          },
+        }),
+      ],
+    },
+    {
+      kind: "forward_test",
+      label: "Forward tests",
+      blurb: "Every variant of the SPY timing strategies, paper-traded as its own sleeve and compared with its backtest.",
+      available: true,
+      reason: null,
+      switches: SB_SWITCHES.forward_test,
+      rows: [
+        ["macd_trend", "macd-trend/MACD_LongOnly", 3, 0, 212.4, null],
+        ["macd_trend", "macd-trend/MACD_Gated", 11, 1, 88.1, null],
+        ["rsi2_mean_reversion", "dip-buyer/RSI2_Gated", 0, 1, null, "no closed trades yet"],
+      ].map(([group, sid, closed, open, pnl, why]) =>
+        sbRow({
+          id: sid as string,
+          kind: "forward_test",
+          label: sid as string,
+          group: group as string,
+          sleeve_id: sid as string,
+          tests: `Whether the ${(sid as string).split("/")[1]} variant of the ${group} strategy, paper-traded as its own sleeve, earns what its backtest said.`,
+          control: { id: null, label: "its own backtest", reason: "forward-test sleeves are compared with their backtest, not a control sleeve" },
+          status: (closed as number) >= 10 ? "ready" : "collecting",
+          status_reason: (closed as number) >= 10 ? "min_n.sharpe reached: sharpe_proxy is measurable (not a read point)" : null,
+          n_closed: closed as number,
+          n_open: open as number,
+          n_unit: "trades",
+          sample: { n: closed as number, planned_n: 10, unit: "trades", basis: "min_n.sharpe (paper_outcomes' minimum n for sharpe_proxy; not a pre-registered sample size)" },
+          realized_pnl: pnl as number | null,
+          realized_pnl_reason: (why as string | null) ?? null,
+          readable_on: { date: null, kind: "min_sample", latest: null, reason: "no projected date for this family (no pace model)" },
+        })
+      ),
+    },
+    {
+      kind: "module_sleeve",
+      label: "Module sleeves",
+      blurb: "Each signal module's top picks against a seeded random-entry control (study M1).",
+      available: true,
+      reason: null,
+      switches: SB_SWITCHES.module_sleeve,
+      study: {
+        study_id: "m1_module_sleeves",
+        read_state: "collecting",
+        read_state_detail: null,
+        hard_stop: "2027-11-26",
+        planned_n: 120,
+        floor_n: 60,
+        first_entry_date: "2026-11-28",
+        doc_path: "docs/experiments/m1_module_sleeves.md",
+      },
+      rows: [
+        ["module/momentum", 31, 3, 7, null, "collecting"],
+        ["module/value", 4, 1, 2, null, "collecting"],
+        ["module/quality", 0, 0, 0, "no scored universe this cycle", "skipped"],
+        ["module/control_random", 12, 2, 9, null, "control"],
+      ].map(([sid, closed, open, trips, skip, status]) =>
+        sbRow({
+          id: sid as string,
+          kind: "module_sleeve",
+          label: sid as string,
+          group: "module sleeves",
+          sleeve_id: sid as string,
+          tests:
+            status === "control"
+              ? "The seeded random-entry control every module sleeve is compared with."
+              : `Whether the ${(sid as string).split("/")[1]} signal module's top-scored names beat random entries.`,
+          is_control: status === "control",
+          control:
+            status === "control"
+              ? { id: null, label: "this row is the control", reason: "this row is the control" }
+              : { id: "module/control_random", label: "module/control_random", reason: "excess over the control is withheld until M1's read is frozen" },
+          status: status as LabScoreboardRow["status"],
+          status_reason: skip ? `latest session (2026-11-27): ${skip}; no position has been opened yet` : null,
+          n_closed: closed as number,
+          n_open: open as number,
+          n_unit: "trades",
+          sample: { n: trips as number, planned_n: 120, unit: "trades", basis: "M1 qualifying trips toward the planned n per sleeve (docs/experiments/m1_module_sleeves.md)" },
+          planned: "120 trips per sleeve (floor 60)",
+          realized_pnl_reason: SB_M1_PNL,
+          readable_on: { date: "2027-03-12", kind: "projected", latest: "2027-11-26", reason: null },
+          skip_reason: (skip as string | null) ?? null,
+          skip_session_date: skip ? "2026-11-27" : null,
+          doc_path: "docs/experiments/m1_module_sleeves.md",
+        })
+      ),
+    },
+    {
+      kind: "rule_study",
+      label: "Rule studies",
+      blurb: "Pre-registered studies of one trading rule each, run as zero-capital shadow legs and, for entry rules, paper sleeves.",
+      available: true,
+      reason: null,
+      switches: SB_SWITCHES.rule_study,
+      slots: { max: 5, held: 2 },
+      rows: [
+        sbRow({
+          id: "s2_atr_stop",
+          kind: "rule_study",
+          label: "S2: the ATR stop multiple (2.0 / 2.5 / 3.5)",
+          group: "exit",
+          tests: "S2: the ATR stop multiple (2.0 / 2.5 / 3.5). Control arm A.",
+          control: { id: "s2_atr_stop/A", label: "arm A = live setting PAPER_PIPELINE_ATR_STOP_MULTIPLE (2.5)", reason: "arm comparison is read only from the frozen read (Rule Tests)" },
+          status: "decided",
+          status_reason: "frozen read of 2026-12-20 ET",
+          n_closed: 61,
+          n_open: 12,
+          n_unit: "legs",
+          sample: { n: 100, planned_n: 100, unit: "entries", basis: "pre-registered planned_entries (read point)" },
+          realized_pnl_reason: SB_STUDY_PNL,
+          readable_on: { date: "2026-12-20", kind: "frozen", latest: "2027-05-26", reason: "the read is frozen; results are on Rule Tests" },
+          doc_path: "docs/experiments/s2_atr_stop.md",
+          arms: [
+            sbArm("A", "control", 61, 12, { verdict: "CONTROL", verdict_reason: "the control arm", status: "decided" }),
+            sbArm("B", "treatment", 61, 12, { verdict: "NO_EDGE", verdict_reason: "lower bound below zero", status: "decided" }),
+            sbArm("C", "treatment", 61, 12, { verdict: "NO_EDGE", verdict_reason: "lower bound below zero", status: "decided" }),
+          ],
+        }),
+        sbRow({
+          id: "s3_entry_rules",
+          kind: "rule_study",
+          label: "S3: entry rules",
+          group: "entry",
+          tests: "S3: entry rules. Control arm A.",
+          control: { id: "s3_entry_rules/A", label: "arm A = live setting PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", reason: "arm comparison is read only from the frozen read (Rule Tests)" },
+          status: "paused",
+          status_reason: "control setting drifted: PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY is not the arm-A value",
+          n_closed: 6,
+          n_open: 3,
+          n_unit: "legs",
+          sample: { n: 2, planned_n: 60, unit: "sessions", basis: "pre-registered planned_days (read point)" },
+          realized_pnl_reason: SB_STUDY_PNL,
+          readable_on: { date: null, kind: "projected", latest: "2027-05-26", reason: "too few sessions to project a date: 2 in the last 28 days" },
+          doc_path: "docs/experiments/s3_entry_rules.md",
+          arms: [
+            sbArm("A", "control", 6, 3, { paper_sleeve: { sleeve_id: "rulearm/s3_entry_rules/A", n_closed: 2, n_open: 1 }, status: "paused" }),
+            sbArm("B", "treatment", 5, 2, { paper_sleeve: { sleeve_id: "rulearm/s3_entry_rules/B", n_closed: 1, n_open: 1 }, status: "paused" }),
+          ],
+        }),
+        sbRow({
+          id: "s4_extended_hours_entries",
+          kind: "rule_study",
+          label: "S4: defer extended-hours BUYs to the next regular open",
+          group: "deferral",
+          tests: "S4: defer extended-hours BUYs to the next regular open. Control arm A.",
+          control: { id: "s4_extended_hours_entries/A", label: "arm A = live setting PAPER_PIPELINE_EXTENDED_HOURS_DEFERRAL", reason: "arm comparison is read only from the frozen read (Rule Tests)" },
+          status: "ready",
+          status_reason: "read point reached (planned entries); not frozen yet: the daily report freezes it. No results are shown until then.",
+          n_closed: 31,
+          n_open: 0,
+          n_unit: "legs",
+          sample: { n: 30, planned_n: 30, unit: "entries", basis: "pre-registered planned_entries (read point)" },
+          realized_pnl_reason: SB_STUDY_PNL,
+          readable_on: { date: null, kind: "read_point", latest: "2027-05-26", reason: "read point reached; the next daily report freezes the read" },
+          doc_path: "docs/experiments/s4_extended_hours_entries.md",
+          arms: [sbArm("A", "control", 31, 0, { status: "ready" }), sbArm("B", "treatment", 22, 0, { status: "ready" })],
+        }),
+        sbRow({
+          id: "s6_sizing",
+          kind: "rule_study",
+          label: "S6: Kelly lower-bound weight against the flat probe weight",
+          group: "queued",
+          tests: "S6: Kelly lower-bound weight against the flat probe weight",
+          control: { id: null, label: null, reason: "set when the study activates" },
+          status: "not_started",
+          status_reason: "queue state queued: waiting_for_slot; waiting_for:s4_extended_hours_entries (read not frozen)",
+          n_unit: "legs",
+          counts_reason: "the study has not started: no shadow legs",
+          realized_pnl_reason: SB_STUDY_PNL,
+          readable_on: { date: null, kind: null, latest: null, reason: "not collecting yet: no read date until the study activates" },
+          doc_path: "docs/experiments/s6_sizing.md",
+        }),
+        sbRow({
+          id: "s5_exit_rules",
+          kind: "rule_study",
+          label: "S5: trailing stop and time stop against the 2.5x ATR stop",
+          group: "queued",
+          tests: "S5: trailing stop and time stop against the 2.5x ATR stop",
+          control: { id: null, label: null, reason: "set when the study activates" },
+          status: "not_started",
+          status_reason: "queue state queued: collection_not_built",
+          n_unit: "legs",
+          counts_reason: "the study has not started: no shadow legs",
+          realized_pnl_reason: SB_STUDY_PNL,
+          readable_on: { date: null, kind: null, latest: null, reason: "not collecting yet: no read date until the study activates" },
+          doc_path: "docs/experiments/s5_exit_rules.md",
+        }),
+      ],
+    },
+    {
+      kind: "lab",
+      label: "Paper lab",
+      blurb: "The lab's pre-registered strategy studies in their own paper ledger, against shared controls.",
+      available: true,
+      reason: "The lab ledger has not started.",
+      switches: SB_SWITCHES.lab,
+      ledger: { started: false, start_date: "2026-12-01", arm_cash: 5000 },
+      rows: SB_LAB_ROWS,
+    },
+  ],
+};
+
+MOCK_LAB_SCOREBOARD.summary = sbSummary(MOCK_LAB_SCOREBOARD.sections);
+
+/** The Experiments sources down: hub sections degrade to a reason, the rule studies keep their
+ *  cards with unknown (null, never 0) counts, lab rows are unavailable. */
+export const MOCK_LAB_SCOREBOARD_DEGRADED: LabScoreboardSnapshot = (() => {
+  const why = "RuntimeError: paper account database unreadable (database is locked)";
+  const rules = MOCK_LAB_SCOREBOARD.sections.find((s) => s.kind === "rule_study")!;
+  return {
+    ...MOCK_LAB_SCOREBOARD,
+    track_record: { closed: null, target: null, kelly_pace: null, reason: why },
+    summary: { tests: 0, by_status: {} },
+    sources: { experiments: { ok: false, reason: why }, rule_studies: { ok: true, reason: null }, module_targets: { ok: true, reason: null } },
+    sections: [
+      {
+        ...MOCK_LAB_SCOREBOARD.sections[0],
+        available: false,
+        reason: why,
+        rows: [
+          sbRow({
+            id: "main_pipeline",
+            kind: "main_pipeline",
+            label: "main_pipeline",
+            sleeve_id: "main_pipeline",
+            tests: "The live paper strategy: every pipeline decision, sized and gated as in production. Its closed trades are the paper track record.",
+            control: { id: null, label: null, reason: "no control: it is the live strategy" },
+            status: "unavailable",
+            status_reason: "paper account database unreadable",
+            n_unit: "trades",
+            counts_reason: "counts unavailable: the Experiments sources could not be read",
+            realized_pnl_reason: "paper outcomes unavailable",
+            readable_on: { date: null, kind: "kelly_sample", latest: null, reason: "no projected date: readiness unavailable" },
+          }),
+        ],
+      },
+      { ...MOCK_LAB_SCOREBOARD.sections[1], available: false, reason: why, rows: [] },
+      { ...MOCK_LAB_SCOREBOARD.sections[2], available: false, reason: why, rows: [], study: null },
+      {
+        ...rules,
+        reason: "paper-sleeve and shadow counts need the Experiments sources, which could not be read",
+        rows: rules.rows.map((r) =>
+          r.status === "not_started"
+            ? r
+            : {
+                ...r,
+                n_closed: null,
+                n_open: null,
+                counts_reason: "shadow leg counts unreadable",
+                arms: r.arms.map((a) => ({ ...a, n_closed: null, n_open: null, paper_sleeve: null })),
+              }
+        ),
+      },
+      {
+        ...MOCK_LAB_SCOREBOARD.sections[4],
+        reason: why,
+        ledger: null,
+        rows: SB_LAB_ROWS.map((r) =>
+          r.status === "backtest_only"
+            ? r
+            : {
+                ...r,
+                status: "unavailable" as const,
+                status_reason: why,
+                n_closed: null,
+                n_open: null,
+                counts_reason: why,
+                arms: r.arms.map((a) => ({ ...a, n_closed: null, n_open: null, status: null })),
+              }
+        ),
+      },
+    ],
+  };
+})();
+
+MOCK_LAB_SCOREBOARD_DEGRADED.summary = sbSummary(MOCK_LAB_SCOREBOARD_DEGRADED.sections);
+
+/** The route's own fallback (pilots/lab_scoreboard.py::_empty): every section unavailable. */
+export const MOCK_LAB_SCOREBOARD_EMPTY: LabScoreboardSnapshot = {
+  generated_at: "2026-11-30T15:00:00+00:00",
+  no_peek_note: SB_NO_PEEK_NOTE,
+  track_record: { closed: null, target: null, kelly_pace: null, reason: "lab scoreboard unavailable: RuntimeError: boom" },
+  summary: { tests: 0, by_status: {} },
+  sections: MOCK_LAB_SCOREBOARD.sections.map((s) => ({ ...s, available: false, reason: "lab scoreboard unavailable: RuntimeError: boom", rows: [], switches: [] })),
+  sources: {},
+  error: "lab scoreboard unavailable: RuntimeError: boom",
+};
+
+/** Browser-check switch: `localStorage.setItem("stockpy.mock.lab_scoreboard", "degraded" | "empty")`. */
+function labScoreboardMockVariant(): LabScoreboardSnapshot {
+  try {
+    const v = localStorage.getItem("stockpy.mock.lab_scoreboard");
+    if (v === "degraded") return MOCK_LAB_SCOREBOARD_DEGRADED;
+    if (v === "empty") return MOCK_LAB_SCOREBOARD_EMPTY;
+  } catch {
+    /* storage blocked: the healthy fixture */
+  }
+  return MOCK_LAB_SCOREBOARD;
+}
+
 const fe2MockApi = {
   getExperiments: async (): Promise<ExperimentsSnapshot> => {
     await delay(300);
     return MOCK_EXPERIMENTS;
+  },
+  getLabScoreboard: async (): Promise<LabScoreboardSnapshot> => {
+    await delay(300);
+    return labScoreboardMockVariant();
   },
   getExperimentDetail: async (sleeveId: string): Promise<ExperimentDetail> => {
     await delay(300);
