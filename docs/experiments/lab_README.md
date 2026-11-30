@@ -900,3 +900,11 @@ on one bar series, with a re-score tool) once that lands.
       date said "started" from 19:00 ET the evening before).
   11. **Worst month.** Arm summaries now carry the worst calendar month's net return (L1's
       registered exploratory "worst month", which its frozen read lacks: "not computed" there).
+  12. **A first-day loss is a drawdown.** `validation/lab_stats.py::max_drawdown` now starts the
+      running peak at the starting capital 1.0 (`equity.cummax().clip(lower=1.0)`), the same rule
+      as the harness's `compute_max_drawdown` (audit w043, fixed on main in #1578). Before, a loss on
+      the very first day of a series was not a drawdown, so the gate's relative drawdown leg and the
+      arm summaries could understate it. **Unchanged:** the frozen L1, L3, L5 and L6 reads are never
+      re-run. Their recorded drawdowns used the old rule, which differs only when a series' first
+      day is a loss, by at most that one day's loss. That is disclosed here, and no read is
+      re-decided. L4, L7 and L8 freeze with the corrected rule.
