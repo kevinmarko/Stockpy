@@ -11,7 +11,7 @@ import { SymbolComparison } from "../components/SymbolComparison";
 import { TabGuide } from "../components/TabGuide";
 import { chartAxisLine, chartAxisTick, chartGridProps, chartTooltipStyle } from "../components/charts";
 import { seriesColor, theme } from "../theme";
-import { fmtNum, fmtPct } from "../format";
+import { fmtNum, fmtPbo, fmtPct, isSingleTrialPbo } from "../format";
 
 export function Comparison() {
   const [selectedIds, setSelectedIds] = useState<string[]>(() => {
@@ -381,7 +381,12 @@ export function Comparison() {
                   const sharpes = selectedPilots.map(p => p.headline.sharpe).filter((v): v is number => v != null);
                   const maxSharpe = sharpes.length > 0 ? Math.max(...sharpes) : -Infinity;
                   
-                  const pbos = selectedPilots.map(p => p.headline.pbo).filter((v): v is number => v != null);
+                  // A single-trial PBO (the gate's 0.0 convention) is not a
+                  // measurement, so it never wins the "best PBO" highlight.
+                  const pbos = selectedPilots
+                    .filter(p => !isSingleTrialPbo(p.headline.pbo_basis))
+                    .map(p => p.headline.pbo)
+                    .filter((v): v is number => v != null);
                   const minPbo = pbos.length > 0 ? Math.min(...pbos) : Infinity;
                   
                   const dsrs = selectedPilots.map(p => p.headline.dsr).filter((v): v is number => v != null);
@@ -450,8 +455,16 @@ export function Comparison() {
                       <div style={{ display: "contents" }} role="row">
                         <div role="cell" style={stickyColStyle}>PBO</div>
                         {selectedPilots.map(p => (
-                          <div role="cell" key={`pbo-${p.id}`} className="num" style={{ ...cellStyle, ...getHeatmap(p.headline.pbo, minPbo) }}>
-                            {p.headline.pbo == null ? "—" : fmtNum(p.headline.pbo, 2)}
+                          <div
+                            role="cell"
+                            key={`pbo-${p.id}`}
+                            className="num"
+                            style={{
+                              ...cellStyle,
+                              ...(isSingleTrialPbo(p.headline.pbo_basis) ? {} : getHeatmap(p.headline.pbo, minPbo)),
+                            }}
+                          >
+                            {fmtPbo(p.headline.pbo, p.headline.pbo_basis, 2)}
                           </div>
                         ))}
                       </div>

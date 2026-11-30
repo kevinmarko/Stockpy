@@ -68,6 +68,8 @@ class TestPilotHeadline:
             "pbo": pytest.approx(0.18),
             "max_drawdown": pytest.approx(0.176),
             "deployable": True,
+            # n_trials 24 in the fixture: a real CPCV PBO.
+            "pbo_basis": "cpcv",
         }
 
     def test_none_validation_id_all_none(self):
@@ -82,6 +84,7 @@ class TestPilotHeadline:
             "pbo": None,
             "max_drawdown": None,
             "deployable": None,
+            "pbo_basis": None,
         }
 
     def test_missing_summary_all_none(self):

@@ -15,7 +15,7 @@ import { useApi } from "../hooks/useApi";
 import { DeployableBadge, ErrorState, Loading, Select, Table } from "./ui";
 import { chartAxisLine, chartAxisTick, chartGridProps, chartTooltipStyle } from "./charts";
 import { seriesColor, theme } from "../theme";
-import { fmtDate, fmtNum, fmtPct } from "../format";
+import { PBO_SINGLE_TRIAL_TEXT, fmtDate, fmtNum, fmtPct, isSingleTrialPbo } from "../format";
 
 /**
  * ValidationTrend — the CROSS-STRATEGY counterpart to `StrategyHealth`'s
@@ -92,6 +92,9 @@ export function ValidationTrend() {
       const row: Record<string, string | number> = { date };
       strategiesWithTrend.forEach((sid) => {
         const point = data.trend[sid].find((p) => p.report_date === date);
+        // A single-trial run's PBO (the 0.0 convention) was never measured:
+        // left off the PBO line rather than plotted as a real 0.
+        if (metric === "pbo" && isSingleTrialPbo(point?.pbo_basis)) return;
         const v = point?.[metric];
         if (v != null) row[sid] = v;
       });
@@ -141,7 +144,9 @@ export function ValidationTrend() {
                     <td>
                       <DeployableBadge deployable={s.deployable} />
                     </td>
-                    <td className="num">{fmtGateNum("pbo", s.pbo)}</td>
+                    <td className="num">
+                      {isSingleTrialPbo(s.pbo_basis) ? PBO_SINGLE_TRIAL_TEXT : fmtGateNum("pbo", s.pbo)}
+                    </td>
                     <td className="num">{fmtGateNum("dsr", s.dsr)}</td>
                     <td className="num">{fmtGateNum("sharpe", s.sharpe)}</td>
                     <td className="num">

@@ -783,8 +783,10 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
     if module_name == "performance":
         # Referenced by pilots.strategy_health's docstring as "already
         # confirmed dependency-light" but never had its own override block --
-        # auto-discovery now actually checks it. datetime only.
-        allowed = allowed | {"datetime"}
+        # auto-discovery now actually checks it. datetime only, plus
+        # validation.pbo_basis (a stdlib-only leaf) for the headline's
+        # pbo_basis label.
+        allowed = allowed | {"datetime", "validation"}
     if module_name == "strategy_report_card":
         # `execution` only for execution.forward_test_ids (stdlib-only leaf):
         # a forward-test sleeve's trades count toward its Pilot.

@@ -11,7 +11,7 @@ import type {
 import { ErrorState, InfoTip, Loading } from "../components/ui";
 import { useApi } from "../hooks/useApi";
 import { useAutoPoll } from "../hooks/useAutoPoll";
-import { fmtNum, fmtPct, fmtUsd } from "../format";
+import { fmtNum, fmtPbo, fmtPct, fmtUsd } from "../format";
 import { theme } from "../theme";
 import { TabGuide } from "../components/TabGuide";
 import { PaperOutcomesPanel, pctOrDash } from "./PaperOutcomesPanel";
@@ -197,7 +197,11 @@ function ReportCardRow({ row }: { row: StrategyReportCardRow }) {
           <div style={{ display: "flex", flexDirection: "column", gap: "var(--s-1)" }}>
             <StatRow label="Sharpe:" value={fmtNum(predicted.sharpe, 2)} />
             <StatRow label="Max DD:" value={fmtPct(predicted.max_drawdown, 1, { fromFraction: true })} />
-            <StatRow label="PBO:" value={fmtPct(predicted.pbo, 1, { fromFraction: true })} />
+            {/* A single-trial PBO is the gate's 0.0 convention, not a measurement. */}
+            <StatRow
+              label="PBO:"
+              value={fmtPbo(predicted.pbo, predicted.pbo_basis, 1, { asPct: true })}
+            />
             <StatRow label="DSR:" value={fmtNum(predicted.dsr, 2)} />
             {predicted.is_options_selling === true && (
               <StatRow

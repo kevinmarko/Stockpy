@@ -4,6 +4,7 @@ from typing import Any, Dict, List, Optional
 
 from pilots.catalog import list_pilots, Pilot
 from data.paper_account_store import PaperAccountStore
+from validation.pbo_basis import pbo_basis_of
 from validation.validation_history_store import ValidationHistoryStore
 
 logger = logging.getLogger(__name__)
@@ -65,6 +66,7 @@ def _predicted_side(pilot: Pilot, db_latest: Dict[str, Dict[str, Any]]) -> Dict[
         return {
             "deployable": None,
             "pbo": None,
+            "pbo_basis": None,
             "dsr": None,
             "sharpe": None,
             "max_drawdown": None,
@@ -80,6 +82,7 @@ def _predicted_side(pilot: Pilot, db_latest: Dict[str, Dict[str, Any]]) -> Dict[
         return {
             "deployable": None,
             "pbo": None,
+            "pbo_basis": None,
             "dsr": None,
             "sharpe": None,
             "max_drawdown": None,
@@ -93,6 +96,8 @@ def _predicted_side(pilot: Pilot, db_latest: Dict[str, Dict[str, Any]]) -> Dict[
     return {
         "deployable": val.get("deployable"),
         "pbo": val.get("pbo"),
+        # "single_trial": that pbo is the 0.0 convention, not a measurement.
+        "pbo_basis": pbo_basis_of(val),
         "dsr": val.get("dsr"),
         "sharpe": val.get("sharpe"),
         "max_drawdown": val.get("max_drawdown"),
@@ -281,6 +286,7 @@ def strategy_report_card_rows() -> List[Dict[str, Any]]:
             pred = {
                 "deployable": None,
                 "pbo": None,
+            "pbo_basis": None,
                 "dsr": None,
                 "sharpe": None,
                 "max_drawdown": None,
