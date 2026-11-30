@@ -527,3 +527,28 @@ def test_probe_does_not_treat_unavailable_as_the_safe_asset(monkeypatch):
     assert reason_safe == "dual_momentum_safe_asset"
     assert reason_unavail is None
 
+
+
+def test_backtest_cumulative_return_does_not_compound_an_unmeasured_month_as_zero(monkeypatch):
+    """Audit f0170: a NaN monthly return used to be skipped by cumprod (the
+    month compounded as 0%) so later months looked measured."""
+    data = _build_price_data(n_days=400, spy_end=140.0, veu_end=110.0, bil_end=103.0)
+    start = data["SPY"].index[0].date()
+    end = _as_of(data)
+    allocator = DualMomentumAllocator(min_history_days=252)
+    real = DualMomentumAllocator._portfolio_return
+    calls = {"n": 0}
+
+    def gap_on_second(alloc, close_series, from_date, to_date):
+        calls["n"] += 1
+        return float("nan") if calls["n"] == 2 else real(alloc, close_series, from_date, to_date)
+
+    monkeypatch.setattr(DualMomentumAllocator, "_portfolio_return", staticmethod(gap_on_second))
+    result = allocator.backtest(start, end, price_data=data)
+    assert len(result) >= 3
+    assert result["return"].isna().sum() == 1
+    first_gap = result["return"].isna().to_numpy().argmax()
+    # From the unmeasured month on, the cumulative wealth is unknown, not a
+    # number that silently treats the gap as flat.
+    assert result["cumulative_return"].iloc[first_gap:].isna().all()
+    assert result["cumulative_return"].iloc[:first_gap].notna().all()

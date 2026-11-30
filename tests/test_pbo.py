@@ -97,3 +97,33 @@ def test_pbo_empty_input_returns_nan_not_fabricated_zero():
     out_of_sample_sharpes = np.empty((0, 0))
     pbo = probability_of_backtest_overfitting(in_sample_sharpes, out_of_sample_sharpes)
     assert math.isnan(pbo)
+
+
+def test_pbo_path_with_no_finite_peer_oos_is_excluded_not_counted_not_overfit():
+    """Audit f0733: the IS winner's OOS is finite but every OTHER trial's OOS
+    is NaN on that path -> nanmedian is the winner's own value, `<` is never
+    true, and the path used to count as a measured 'not overfit'."""
+    is_sharpes = np.array([
+        [1.0, 0.5, 0.2],   # winner 0, peers' OOS all NaN -> nothing to compare
+        [0.1, 0.9, 0.5],   # winner 1: OOS 0.05 < median 0.2 -> overfit
+    ])
+    oos_sharpes = np.array([
+        [0.7, np.nan, np.nan],
+        [0.2, 0.05, 0.3],
+    ])
+    assert probability_of_backtest_overfitting(is_sharpes, oos_sharpes) == 1.0
+
+
+def test_pbo_nan_when_no_path_has_a_finite_peer_oos():
+    is_sharpes = np.array([[1.0, 0.5, 0.2], [0.3, 0.9, 0.1]])
+    oos_sharpes = np.array([[0.7, np.nan, np.nan], [np.nan, 0.4, np.nan]])
+    assert math.isnan(probability_of_backtest_overfitting(is_sharpes, oos_sharpes))
+
+
+def test_nan_pbo_fails_the_deployability_gate_closed():
+    """A NaN PBO must fail both gate implementations, never pass or raise."""
+    from ml.registry_io import compute_deployable
+    from validation.thresholds import PBO_MAX
+
+    assert not (float("nan") < PBO_MAX)
+    assert compute_deployable(0.99, float("nan")) is False

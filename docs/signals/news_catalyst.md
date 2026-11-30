@@ -142,6 +142,15 @@ after-the-close report ~21 h early: with `now` = 2026-11-18 20:00 UTC, a 2026-11
 report it is still inside the 24 h post-earnings window (kept by `fetch_next_earnings_any`'s
 `dt >= now - 24h` filter, 0.5) instead of being dropped (1.0).
 
+**The social half of the blend is gated too (2026-11-30).** The multiplier used to scale only
+the headline score (in `_score_via_provider`); the credibility-weighted social aggregate
+(`SENTIMENT_SOCIAL_BLEND_WEIGHT` share, or the whole score when no headline was measured) bypassed
+it, so a symbol 10 hours from earnings still traded on full-strength social sentiment.
+`_social_earnings_multiplier(symbol)` now damps the social score by the same multiplier in
+`compute()` (via `_measured_inputs`) and in the archived blend (`_build_archive_scores`), so
+`hw*(headline*m) + sw*(social*m) = m * blend` and the live signal and `news_history` agree.
+Symbols with no known earnings date (or no earnings fetch) stay full strength.
+
 **Known limit:** a failed earnings fetch returns `None`, which is read as "not near
 earnings" (multiplier 1.0). The module cannot tell "no earnings soon" from "could not check".
 
@@ -194,6 +203,13 @@ unchanged text is not a lookahead risk, since the score is a pure, deterministic
 of the text alone and a cycle can only ever look up a hash for a headline it has *already*
 fetched (from either provider) this cycle (see the `finbert_score_cache` DDL comment and
 `tests/test_news_catalyst.py::TestFinbertScoreCacheLookaheadSafety` for the explicit proof).
+**Only FinBERT scores are cached (2026-11-30).** The key is the SHA-256 of the scorer-tagged text
+(`"finbert\x1f" + text`) and `score_headlines()` writes back only scores a loaded FinBERT pipeline
+actually returned. The keyword-lexicon fallback (no pipeline, a failed batch, a parse error) is
+recomputed each time and never stored: before, a lexicon score cached while FinBERT was
+unavailable was later served as a FinBERT score for the same headline. Rows written under the old
+bare-text key are simply never read again (the cache re-warms with real FinBERT scores; old rows
+stay in the table and count in the Pilots archived-score total until pruned).
 Gated by `settings.FINBERT_SCORE_CACHE_ENABLED` (default `True` — a pure performance
 optimization with identical outputs) and degrades gracefully to "score fresh, skip the
 cache" when `settings.HISTORICAL_STORE_ENABLED` is `False` or the DB is otherwise
@@ -204,7 +220,7 @@ unavailable.
 | Setting | Default | Purpose |
 |---------|---------|---------|
 | `FINBERT_BATCH_SIZE` | `16` | Headlines per FinBERT forward pass in `score_headlines()`. Only consulted when a real pipeline is loaded. |
-| `FINBERT_SCORE_CACHE_ENABLED` | `True` | Cache FinBERT/lexicon scores by headline content hash so unchanged headlines aren't re-scored every cycle. |
+| `FINBERT_SCORE_CACHE_ENABLED` | `True` | Cache FinBERT scores (never the lexicon fallback) by headline content hash so unchanged headlines aren't re-scored every cycle. |
 
 ---
 

@@ -135,3 +135,38 @@ class TestPurgedCVVectorizationParity:
             assert v_combo == r_combo
             np.testing.assert_array_equal(v_test, r_test)
             np.testing.assert_array_equal(v_train, r_train)
+
+
+class TestMissingT1IsPurgedNotIgnored:
+    """Audit f0729: a NaT in caller-supplied t1 used to turn every purge
+    comparison False (max over a NaT block is NaT), silently un-purging."""
+
+    def _frame(self, n=60):
+        idx = pd.date_range("2020-01-01", periods=n, freq="B")
+        X = pd.DataFrame({"f": np.arange(n, dtype=float)}, index=idx)
+        t1 = pd.Series(idx + pd.Timedelta(days=5), index=idx)
+        return X, t1
+
+    def test_nat_t1_in_a_test_block_still_purges_overlapping_train_rows(self):
+        X, t1 = self._frame()
+        cv = CombinatorialPurgedCV(n_splits=6, n_test_splits=1, embargo_pct=0.0)
+        clean = {c: tr for tr, _te, c in cv.split(X, t1=t1)}
+        t1_nat = t1.copy()
+        t1_nat.iloc[35] = pd.NaT  # lies in block 3 (rows 30-39)
+        dirty = {c: tr for tr, _te, c in cv.split(X, t1=t1_nat)}
+        # The unknown label end must never LOOSEN purging relative to the
+        # clean frame: every train set is a subset of the clean one.
+        for c in clean:
+            assert set(dirty[c]) <= set(clean[c])
+        # Test block 3 (rows 30-39) has a NaT end: everything after it is
+        # conservatively purged (it used to keep rows 40+).
+        assert dirty[(3,)].max() < 30
+
+    def test_nat_t1_outside_the_test_block_is_purged_from_train(self):
+        X, t1 = self._frame()
+        t1_nat = t1.copy()
+        t1_nat.iloc[5] = pd.NaT
+        cv = CombinatorialPurgedCV(n_splits=6, n_test_splits=1, embargo_pct=0.0)
+        for train_idx, _te, combo in cv.split(X, t1=t1_nat):
+            if combo != (0,):
+                assert 5 not in set(train_idx)

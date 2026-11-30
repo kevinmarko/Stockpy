@@ -761,7 +761,7 @@ class StrategyEngine:
             # dividend total is unknown; 0.0 only for a measured "no position".
             "Robinhood Avg Cost": _nan_if_none(robinhood_position.average_cost) if robinhood_position else 0.0,
             "Robinhood Dividends": _nan_if_none(robinhood_position.total_dividends) if robinhood_position else 0.0,
-            "Robinhood Advice": self._generate_robinhood_advice(actionable_advice_signal, current_price, robinhood_position) if robinhood_position else "N/A",
+            "Robinhood Advice": self._generate_robinhood_advice(signal, current_price, robinhood_position) if robinhood_position else "N/A",
             "Strategy Explainer Notes": "\n".join(verbose_notes)
         }
 

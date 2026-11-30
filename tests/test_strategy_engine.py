@@ -621,3 +621,39 @@ class TestNoOptionsOverlay:
 
     def test_select_options_overlay_is_removed(self):
         assert not hasattr(StrategyEngine, "_select_options_overlay")
+
+
+# ===========================================================================
+# 5b. Audit f0180: the holding-aware advice is built from the BARE signal
+# ===========================================================================
+class TestRobinhoodAdviceUsesBareSignal:
+    """``evaluate_security`` used to hand ``_generate_robinhood_advice`` the
+    composed sentence ("BUY: ... (Regime: ...)"), which is in no signal list,
+    so every held position was told "Consider trimming"."""
+
+    def _run(self, forecast_price, macro=None):
+        pos = RobinhoodPositionDTO("JNJ", shares=10.0, average_cost=100.0, total_dividends=0.0)
+        return _engine().evaluate_security(
+            bar=_bar(), fundamentals=_fund(), macro=macro or _macro_riskon(),
+            forecast_price=forecast_price, trend_strength=72.0, atr=2.50, garch_vol=0.20,
+            robinhood_position=pos,
+        )
+
+    def test_buy_signal_on_a_held_position_says_accumulate(self):
+        out = self._run(168.0)
+        assert out["Action Signal"] in {"STRONG BUY", "BUY"}
+        assert out["Robinhood Advice"].startswith("Accumulate more")
+
+    def test_kill_switch_hold_override_on_a_held_position_says_maintain(self):
+        # A BUY forced to HOLD by the macro kill switch: the advice follows the
+        # post-override signal, not the pre-override BUY.
+        out = self._run(168.0, macro=_macro_riskon(vix=45.0))
+        assert out["Action Signal"] == "HOLD"
+        assert out["Robinhood Advice"].startswith("Maintain existing")
+
+    def test_advice_matches_the_helper_on_the_final_signal_for_any_outcome(self):
+        eng = _engine()
+        out = self._run(120.0)
+        pos = RobinhoodPositionDTO("JNJ", shares=10.0, average_cost=100.0, total_dividends=0.0)
+        assert out["Robinhood Advice"] == eng._generate_robinhood_advice(
+            out["Action Signal"], out["Price"], pos)

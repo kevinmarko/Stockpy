@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from unittest import mock
 
 import pandas as pd
+import pytest
 
 from pilots import simulation as sim
 from pilots.catalog import Pilot
@@ -228,3 +229,49 @@ class TestHappyPath:
             out = sim.simulate_pilot_allocation("test-pilot", 1000.0)
         assert out["reason"] == "unknown pilot"
         assert out["heat_pct_projected"] is None
+
+
+class TestCashShareIsNotRedistributed:
+    """Audit f0189: ``_renormalize`` rescaled the covered weights to sum to 1,
+    dropping the cash share, so a cash-heavy account's projected risk came out
+    several times too large. Only the UNCOVERED exposure may be redistributed;
+    the cash residual earns 0%."""
+
+    def _projected_curve(self, bars, positions, holdings, equity=100_000.0, amount=10_000.0):
+        snap = _Snapshot(total_equity=equity, positions=positions)
+        fake_store = _FakeStore(snapshot=snap, bars=bars)
+        captured = {}
+
+        def _capture(equity_df):
+            captured["curve"] = list(equity_df["total_equity"])
+            return {"sharpe_ratio": 1.0, "max_drawdown": -0.1}
+
+        with mock.patch("pilots.catalog.get_pilot", return_value=_TEST_PILOT), \
+             mock.patch("data.historical_store.HistoricalStore", return_value=fake_store), \
+             mock.patch("pilots.scoring.load_snapshot", return_value={"signals": []}), \
+             mock.patch("pilots.scoring.pilot_holdings", return_value=holdings), \
+             mock.patch("pilots.simulation.portfolio_risk_metrics",
+                        return_value={"sharpe_ratio": 1.0, "max_drawdown": -0.1}), \
+             mock.patch("pilots.simulation.portfolio_heat_metric", return_value={"heat_pct": 0.0}), \
+             mock.patch("evaluation_engine.calculate_equity_curve_metrics", side_effect=_capture):
+            sim.simulate_pilot_allocation("test-pilot", amount)
+        return captured["curve"]
+
+    def test_full_coverage_keeps_the_cash_share_at_zero_return(self):
+        bars = {"AAPL": _bars(40, 150.0, _RATES), "MSFT": _bars(40, 300.0, _RATES[::-1])}
+        curve = self._projected_curve(
+            bars, {"AAPL": _Position("AAPL", 10_000.0)}, [{"symbol": "MSFT", "weight": 1.0}])
+        rets = pd.concat({s: b["Close"] for s, b in bars.items()}, axis=1).pct_change().dropna()
+        w = 10_000.0 / 110_000.0  # each of AAPL and MSFT; ~82% stays in cash
+        expected = 100.0 * (1.0 + w * (rets["AAPL"] + rets["MSFT"])).cumprod()
+        assert curve == pytest.approx(list(expected))
+
+    def test_uncovered_exposure_is_redistributed_but_cash_is_not(self):
+        # MSFT has no bars: its 1/11 is redistributed onto AAPL, cash untouched.
+        bars = {"AAPL": _bars(40, 150.0, _RATES)}
+        curve = self._projected_curve(
+            bars, {"AAPL": _Position("AAPL", 10_000.0)}, [{"symbol": "MSFT", "weight": 1.0}])
+        rets = bars["AAPL"]["Close"].pct_change().dropna()
+        total_w = 2 * 10_000.0 / 110_000.0       # AAPL + MSFT exposure
+        expected = 100.0 * (1.0 + total_w * rets).cumprod()
+        assert curve == pytest.approx(list(expected))

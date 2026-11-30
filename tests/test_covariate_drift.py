@@ -97,3 +97,32 @@ def test_check_and_alert_feature_drift_reports_nan_psi_as_inconclusive():
     assert "within normal range" not in res.details
     assert res.details == "PSI computation failed"
     assert len(alerts) == 0
+
+
+def test_compute_psi_tied_quantiles_collapsing_to_one_bucket_is_nan_not_zero():
+    """Audit f0812: a reference that is mostly one value has tied quantile
+    edges; they collapsed to a single (-inf, inf) bucket and PSI came out
+    exactly 0 ("no drift") even for a wholly different current window."""
+    import math
+
+    import numpy as np
+    import pandas as pd
+
+    from validation.covariate_drift import compute_psi
+
+    ref = pd.Series([0.0] * 95 + [1.0] * 5)          # edges: 0 ... 0, 1 -> unique {0, 1}
+    cur = pd.Series(np.full(50, 1.0))                  # entirely shifted
+    assert math.isnan(compute_psi(ref, cur))
+
+
+def test_compute_psi_two_real_buckets_is_still_measured():
+    import math
+
+    import numpy as np
+    import pandas as pd
+
+    from validation.covariate_drift import compute_psi
+
+    rng = np.random.RandomState(0)
+    ref = pd.Series(rng.normal(size=200))
+    assert not math.isnan(compute_psi(ref, ref.copy()))

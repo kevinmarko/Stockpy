@@ -160,6 +160,14 @@ class GarchVolatilityEstimator:
                 # arch ≥ 8.0 removed the `method` kwarg; default optimizer (SLSQP) works correctly
                 res = model.fit(update_freq=0, disp='off')
 
+                # arch reports a failed optimizer as a nonzero scipy exit
+                # status (a ConvergenceWarning, not an exception): those
+                # parameters are not a measured vol, so take the same
+                # historical fallback as any other failed fit.
+                _flag = getattr(res, "convergence_flag", 0)
+                if isinstance(_flag, (int, np.integer)) and int(_flag) != 0:
+                    raise RuntimeError(f"GJR-GARCH optimizer did not converge (convergence_flag={int(_flag)})")
+
                 # ONE multi-step forecast covers every requested horizon --
                 # h.1 of this call is identical to res.forecast(horizon=1)'s
                 # h.1 (the analytic recursion is invariant to how many further

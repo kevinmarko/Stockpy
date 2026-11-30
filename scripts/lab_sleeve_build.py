@@ -631,6 +631,10 @@ class SleeveBuilder:
         arm_cash = float(settings.PAPER_LAB_ARM_CASH)
         store = self.open_lab_store(readonly=True)
         held: Dict[str, List[Dict[str, Any]]] = {}
+        # Audit f0504: an unreadable ledger must never be read as "no open
+        # positions" -- write_marks would reopen it and could record a mark
+        # with market_value 0 / n_positions 0 that feeds the safety stops.
+        held_known = store is not None
         if store is not None:
             try:
                 held = store.open_positions_by_strategy(list(started))
@@ -674,6 +678,9 @@ class SleeveBuilder:
         if not marks_allowed(self.now_utc, nxt):
             self.emit("marks_skipped", "lab", f"the {nxt} session has opened, so the positions are no longer "
                                               f"the {e} closing book; no mark for {e}", push=False)
+            return
+        if not held_known:
+            self.emit("error", "lab", "lab ledger unavailable: open positions unknown, no marks")
             return
         self.write_marks(started, held, raw, pinned, arm_cash)
 

@@ -515,6 +515,17 @@ def probability_of_backtest_overfitting(
         if np.isnan(oos_perf_of_best_is):
             continue
 
+        # Audit f0733: with >= 2 candidate strategies, "below the median OOS"
+        # is only a measurement when at least one OTHER trial has a finite
+        # OOS Sharpe on this path. Otherwise nanmedian is the selected
+        # trial's own value, the strict `<` is never true and the path would
+        # count as "not overfit" without anything having been compared
+        # (CONSTRAINT #4: unmeasurable is excluded, never a pass). A single
+        # candidate (n_strategies == 1) has no peer set by construction and
+        # keeps its documented single-specification convention unchanged.
+        if n_strategies >= 2 and int(np.isfinite(out_of_sample_sharpes[s]).sum()) < 2:
+            continue
+
         # Median OOS performance of all strategies on path s
         median_oos_perf = np.nanmedian(out_of_sample_sharpes[s])
 

@@ -11,6 +11,69 @@ from validation.thresholds import (
     PAIRS_ADF_EXIT_PVALUE
 )
 
+
+def _pairs_positions(
+    z_score: np.ndarray,
+    rolling_p: np.ndarray,
+    entry_threshold: float,
+    exit_threshold: float,
+    stop_loss_threshold: float,
+    adf_exit_threshold: float,
+) -> np.ndarray:
+    """Position (+1 long Y / -1 short Y / 0 flat) per bar from the z-score and
+    rolling ADF p-value series.
+
+    Entry is gated by the same conditions that force an exit (audit f0323):
+    a fresh position needs the cointegration intact (``p <= adf_exit_threshold``)
+    and the spread inside the stop (``|z| < stop_loss_threshold``). Without the
+    gate, a bar with ``p > adf_exit_threshold`` or ``|z| > stop`` and
+    ``|z| > entry`` would enter and exit on the very next bar, flipping every
+    bar. After a stop-loss exit the pair stays flat until ``|z|`` has returned
+    inside the entry band (``|z| < entry_threshold``), so the spread falling
+    from beyond the stop to just inside it does not re-enter immediately.
+    A bar with an unmeasured z-score or p-value reports 0 and leaves the
+    carried position state untouched (unchanged from the original machine).
+    """
+    positions = np.zeros(len(z_score), dtype=float)
+    current_pos = 0.0
+    stopped_out = False
+
+    for t in range(len(z_score)):
+        z = z_score[t]
+        p = rolling_p[t]
+        if np.isnan(z) or np.isnan(p):
+            positions[t] = 0.0
+            continue
+
+        if current_pos == 0.0:
+            if stopped_out:
+                if abs(z) < entry_threshold:
+                    stopped_out = False
+            elif p <= adf_exit_threshold and abs(z) < stop_loss_threshold:
+                if z > entry_threshold:
+                    current_pos = -1.0  # Short Y, Long X
+                elif z < -entry_threshold:
+                    current_pos = 1.0   # Long Y, Short X
+        else:
+            should_exit = False
+            if current_pos == 1.0:
+                if z >= exit_threshold or p > adf_exit_threshold or z < -stop_loss_threshold:
+                    should_exit = True
+                if z < -stop_loss_threshold:
+                    stopped_out = True
+            elif current_pos == -1.0:
+                if z <= -exit_threshold or p > adf_exit_threshold or z > stop_loss_threshold:
+                    should_exit = True
+                if z > stop_loss_threshold:
+                    stopped_out = True
+
+            if should_exit:
+                current_pos = 0.0
+
+        positions[t] = current_pos
+    return positions
+
+
 def generate_pairs_signals(
     y_prices: pd.Series,
     x_prices: pd.Series,
@@ -96,36 +159,14 @@ def generate_pairs_signals(
     rolling_p = rolling_adf_pvalue(spread, window=adf_window)
     
     # State machine for generating positions
-    positions = pd.Series(0.0, index=idx)
-    current_pos = 0.0
-    
-    for t in range(len(idx)):
-        if pd.isna(z_score.iloc[t]) or pd.isna(rolling_p.iloc[t]):
-            positions.iloc[t] = 0.0
-            continue
-            
-        z = z_score.iloc[t]
-        p = rolling_p.iloc[t]
-        
-        if current_pos == 0.0:
-            if z > entry_threshold:
-                current_pos = -1.0  # Short Y, Long X
-            elif z < -entry_threshold:
-                current_pos = 1.0   # Long Y, Short X
-        else:
-            should_exit = False
-            if current_pos == 1.0:
-                if z >= exit_threshold or p > adf_exit_threshold or z < -stop_loss_threshold:
-                    should_exit = True
-            elif current_pos == -1.0:
-                if z <= -exit_threshold or p > adf_exit_threshold or z > stop_loss_threshold:
-                    should_exit = True
-                    
-            if should_exit:
-                current_pos = 0.0
-                
-        positions.iloc[t] = current_pos
-        
+    positions = pd.Series(
+        _pairs_positions(
+            z_score.to_numpy(dtype=float), rolling_p.to_numpy(dtype=float),
+            entry_threshold, exit_threshold, stop_loss_threshold, adf_exit_threshold,
+        ),
+        index=idx,
+    )
+
     # Calculate daily returns
     # Daily return on capital:
     # Capital = y_{t-1} + |beta_{t-1}| * x_{t-1}

@@ -1940,7 +1940,13 @@ class ForecastingStep(PipelineStep):
                 return ticker, None
 
             history_df = ctx.tech_raw.get(ticker)
-            history_series = history_df['Close'] if history_df is not None else None
+            # Audit f0130: a missing / column-less history frame is "no history"
+            # (None), never a KeyError that aborts the step for every symbol.
+            history_series = (
+                history_df['Close']
+                if history_df is not None and 'Close' in getattr(history_df, 'columns', ())
+                else None
+            )
 
             try:
                 # {horizon: annualized_vol}, fit ONCE by TrendVolatilityStep above

@@ -53,7 +53,11 @@ def compute_psi(reference: pd.Series, current: pd.Series, n_buckets: int = 10) -
     try:
         # Define bucket bins based on reference quantiles
         bins = np.unique(np.percentile(reference.dropna(), np.linspace(0, 100, n_buckets + 1)))
-        if len(bins) < 2:
+        # Audit f0812: tied reference quantiles can leave only 2 unique edges;
+        # after the two extremes are opened to +/-inf that is ONE bucket, so
+        # PSI would be exactly 0 ("no drift") whatever the current window
+        # looks like. Fewer than 2 buckets means drift is unmeasurable.
+        if len(bins) < 3:
             return float('nan')
 
         # Ensure extremes are caught

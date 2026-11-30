@@ -234,11 +234,20 @@ def simulate_pilot_allocation(pilot_id: str, allocation_amount: float) -> Dict[s
     # stays the direct reuse of portfolio_risk_metrics() (see below), so
     # `w_current` is not renormalized here.
     def _renormalize(weights: Dict[str, float]) -> Dict[str, float]:
+        # Redistribute only the UNCOVERED exposure onto the covered symbols:
+        # scale by sum(all)/sum(covered), so the covered weights still sum to
+        # the account's invested share and the cash residual (1 - sum) earns
+        # 0%. Rescaling to 1.0 dropped the cash share and inflated a
+        # cash-heavy account's projected risk several times over.
         kept = {s: w for s, w in weights.items() if s in closes}
         total_w = sum(kept.values())
         if total_w <= 0:
             return {}
-        return {s: w / total_w for s, w in kept.items()}
+        all_w = sum(weights.values())
+        if all_w <= 0:
+            return {}
+        scale = all_w / total_w
+        return {s: w * scale for s, w in kept.items()}
 
     w_projected_kept = _renormalize(w_projected)
 

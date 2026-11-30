@@ -122,6 +122,25 @@ class CombinatorialPurgedCV:
         else:
             X_times = X.index.to_numpy()
         t1_vals = t1.to_numpy()
+        # Audit f0729: a missing label end (NaT/NaN) makes every purge
+        # comparison False and the max over a block NaT, silently turning
+        # purging OFF for those events. An event whose end is unknown is
+        # treated as running to the last observable time, so it is always
+        # purged against any test block it could overlap (over-purging only
+        # drops training rows; under-purging leaks).
+        t1_missing = t1.isna().to_numpy()
+        if t1_missing.any():
+            valid_t1 = t1_vals[~t1_missing]
+            last_time = X_times.max()
+            if len(valid_t1) and valid_t1.max() > last_time:
+                last_time = valid_t1.max()
+            logger.warning(
+                "CombinatorialPurgedCV.split(): %d of %d t1 values are missing; "
+                "treating them as ending at the last observable time (always purged).",
+                int(t1_missing.sum()), len(t1_vals),
+            )
+            t1_vals = t1_vals.copy()
+            t1_vals[t1_missing] = last_time
 
         # Calculate embargo size (in index bars)
         embargo_size = int(n_samples * self.embargo_pct)
