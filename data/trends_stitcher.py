@@ -120,6 +120,80 @@ class GoogleTrendsStitcher:
         return stitched
 
     @staticmethod
+    def splice_newest_window(
+        stored: pd.Series,
+        window: pd.Series,
+        *,
+        min_overlap_days: int,
+    ) -> Tuple[pd.Series, dict]:
+        """Splice a freshly downloaded newest window onto a stored stitched series.
+
+        Used by the daemon's incremental refresh: instead of re-downloading the
+        whole year, it downloads only the newest window (one request) and
+        rescales it onto the stored series.
+
+        1. ``f`` comes from ``get_scaling_metadata`` over the dates the two
+           share (the single source of truth for ``f`` and the overlap).
+        2. The result is ``stored`` for every date **before** the window's first
+           date, then ``window * f`` for every window date.
+
+        Unlike ``stitch_intervals``, the overlap is not averaged. The splice
+        runs on every refresh, so averaging would rewrite the same past days
+        again each day, blending older samples into newer ones. The new window
+        is Google's most recent sample of those days, so it replaces them.
+
+        The latest ASVI does not depend on ``f``. ASVI is
+        ``ln(SVI_t) - ln(median(SVI_{t-84..t-1}))``, and the default 90-day
+        window holds day ``t`` and its whole 84-day baseline on one scale, so a
+        constant factor cancels. An error in ``f`` only moves older history.
+
+        Raises ``ValueError`` (the caller records a failed batch and does a full
+        download next) when:
+
+        - either input is empty;
+        - the two share fewer than ``min_overlap_days`` dates;
+        - either side's overlap sums to ~0. ``get_scaling_metadata`` would then
+          pass ``f = 1.0`` through, which a full stitch can tolerate but a
+          splice cannot: it would silently join two unrelated scales.
+
+        Returns ``(series, meta)``, where ``meta`` holds ``f``,
+        ``overlap_days``, ``window_start``, ``window_end``, ``sum_stored`` and
+        ``sum_window`` (ISO dates, plain floats).
+        """
+        if stored.empty:
+            raise ValueError("no stored series to splice onto")
+        if window.empty:
+            raise ValueError("the new window is empty")
+        window = window.sort_index()
+        stored = stored.sort_index()
+        overlap = stored.index.intersection(window.index)
+        if len(overlap) < max(1, int(min_overlap_days)):
+            raise ValueError(
+                f"only {len(overlap)} overlapping day(s) with the stored series "
+                f"(need {int(min_overlap_days)})"
+            )
+        sum_stored = float(stored.loc[overlap].sum())
+        sum_window = float(window.loc[overlap].sum())
+        if sum_stored <= 1e-9 or sum_window <= 1e-9:
+            raise ValueError(
+                f"overlap has no search volume to scale by "
+                f"(stored sum {sum_stored:g}, window sum {sum_window:g})"
+            )
+        f = float(GoogleTrendsStitcher.get_scaling_metadata(stored, window)["f"])
+
+        head = stored[stored.index < window.index[0]]
+        spliced = pd.concat([head, window * f]).sort_index()
+        meta = {
+            "f": f,
+            "overlap_days": int(len(overlap)),
+            "window_start": window.index[0].date().isoformat(),
+            "window_end": window.index[-1].date().isoformat(),
+            "sum_stored": sum_stored,
+            "sum_window": sum_window,
+        }
+        return spliced, meta
+
+    @staticmethod
     def group_raw_windows_into_series(raw_rows: Sequence[Any]) -> List[Tuple[str, pd.Series]]:
         """Groups ``data/trends_store.py::TrendsStore.load_raw_windows()`` rows
         (objects exposing ``.window_id``/``.date``/``.value``) by ``window_id``

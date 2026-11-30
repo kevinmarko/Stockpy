@@ -6335,6 +6335,40 @@ class Settings(BaseSettings):
             "thread and how many requests hit Google at once."
         ),
     )
+    GOOGLE_TRENDS_INCREMENTAL_REFRESH_ENABLED: bool = Field(
+        default=False,
+        description=(
+            "Refresh a term by downloading only its newest window (1 request) "
+            "and splicing it onto the stored series, instead of the whole "
+            "year (6 requests). A full download still runs every "
+            "GOOGLE_TRENDS_FULL_REFRESH_DAYS. About 4x fewer requests to "
+            "Google, so a large universe can refresh daily. Off = every "
+            "refresh is a full download (the behaviour before 2026-12). "
+            "Display-only data: nothing that trades reads it."
+        ),
+    )
+    GOOGLE_TRENDS_FULL_REFRESH_DAYS: int = Field(
+        default=14,
+        ge=1,
+        description=(
+            "With GOOGLE_TRENDS_INCREMENTAL_REFRESH_ENABLED, the longest a term "
+            "goes between full downloads. Each term's own period is fixed "
+            "between half of this and all of it (from a hash of the term), so "
+            "the full downloads do not all come due together. The full "
+            "download re-anchors the older history that incremental splices "
+            "only carry forward."
+        ),
+    )
+    GOOGLE_TRENDS_INCREMENTAL_MIN_OVERLAP_DAYS: int = Field(
+        default=30,
+        ge=7,
+        description=(
+            "Fewest days the newest window must share with the stored series "
+            "to rescale it. With fewer, or with no search volume in the "
+            "overlap, the incremental download is recorded as failed and the "
+            "term gets a full download next."
+        ),
+    )
 
     @property
     def fred_key_is_leaked(self) -> bool:

@@ -139,9 +139,12 @@ current series. That is honest, but each attempt still spends Google requests.
 
 **Options** (operator decision, 2026-11-30):
 
-- **A. Incremental refresh (chosen; being planned).** Download only the newest 90-day window on a
-  routine refresh and splice it onto the stored series, with a full 6-window re-download on a slower
-  schedule. Plan: [`.claude/google_trends_incremental_refresh_implementation_plan.md`](../../.claude/google_trends_incremental_refresh_implementation_plan.md).
+- **A. Incremental refresh (chosen; built 2026-12, off by default).** A routine refresh downloads only
+  the newest 90-day window and splices it onto the stored series; a full 6-window download runs per
+  term every 7–14 days (staggered). The operator turns it on with
+  `GOOGLE_TRENDS_INCREMENTAL_REFRESH_ENABLED=true` and a daemon restart. Plan:
+  [`.claude/google_trends_incremental_refresh_implementation_plan.md`](../../.claude/google_trends_incremental_refresh_implementation_plan.md);
+  walkthrough: [`.claude/google_trends_incremental_refresh_walkthrough.md`](../../.claude/google_trends_incremental_refresh_walkthrough.md).
 - **B. Stopgap setting.** `GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS=72` matches the schedule to today's
   capacity and moves the staleness limit to 144 h.
 - **C. Trim the Trends universe.** Leave out terms that never complete.
