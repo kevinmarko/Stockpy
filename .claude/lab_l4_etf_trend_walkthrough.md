@@ -55,7 +55,14 @@ L6 use that night), otherwise the same fetch as an L1 run. The uncached time was
 
 ## Verification
 
-See the PR body / report: the targeted tests and `scripts/local_ci.py --profile quick` table.
+- Targeted: every test file importing a changed module (30 files, the three new ones included),
+  `pytest -q -n 4 -m "not network"`: 929 passed, 0 failed.
+- `scripts/local_ci.py --profile quick` (2026-11-30, dirty worktree on `ff435bb0`): lint PASS,
+  webapp-typecheck PASS, webapp-test PASS, webapp-build PASS, bandit PASS, ml-audit and
+  ml-lookahead SKIPPED (no watched path changed). All selected steps passed.
+- Lookahead: `tests/test_lab_etf_trend.py` shocks every price from a fill day on and finds every
+  earlier target and return bit-identical; planting a one-day peek in either input makes the same
+  check fail. `tests/test_lab_sleeve_build_l4.py` does the same for the live targets.
 
 ## Operator questions
 
