@@ -74,6 +74,13 @@ CONFIG: Dict[str, Any] = {
     # A recommendation becomes a queued intent only at/above this conviction.
     # Mirrors the autonomous backlog siren (archived: legacy/engine/advisory_agent.py).
     "min_conviction": 0.85,
+    # SELL/exit intents use their own, lower floor (operator, 2026-11-30, wiring
+    # audit w173): the advisory gives an ordinary SELL conviction_sell = 0.65
+    # (engine/advisory.py CONFIG), so the BUY-calibrated 0.85 dropped almost every
+    # exit and RISK REDUCE never reached the queue. Never stricter than
+    # ``min_conviction`` (a caller that lowers the BUY floor lowers this too):
+    # see :func:`conviction_floor`.
+    "min_conviction_sell": 0.65,
     # strategy_id stamped on every intent (drives the deterministic order id).
     "strategy_id": "advisory",
 }
@@ -95,6 +102,22 @@ _RATIONALE_MAX_CHARS = 1200
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+def conviction_floor(action: str, config: Optional[Dict[str, Any]] = None) -> float:
+    """The conviction a BUY or SELL recommendation needs to become a queued intent.
+
+    BUY uses ``min_conviction``. SELL uses ``min_conviction_sell`` but never more
+    than ``min_conviction``, so a caller that lowers the BUY floor (the composer
+    passes 0.0 after filtering itself) never ends up with a stricter SELL floor.
+    The single source of the floor for both :func:`build_execution_queue` and
+    ``execution/compose.py``.
+    """
+    cfg = {**CONFIG, **(config or {})}
+    buy_floor = float(cfg["min_conviction"])
+    if str(action).upper() == "SELL":
+        return min(buy_floor, float(cfg.get("min_conviction_sell", buy_floor)))
+    return buy_floor
+
 
 def _truncate_rationale(text: str, limit: int = _RATIONALE_MAX_CHARS) -> str:
     """Truncate ``text`` to at most ``limit`` chars on a WORD boundary, marking
@@ -513,6 +536,7 @@ def _intent_dict(
     now: datetime,
     min_conviction: float,
     strategy_id: str,
+    min_conviction_sell: Optional[float] = None,
     limit_buffer_bps: int = 0,
     agentic_positions: Optional[Dict[str, Any]] = None,
     min_notional: float = 0.0,
@@ -550,7 +574,13 @@ def _intent_dict(
     action = str(getattr(rec, "action", "")).upper()
     symbol = str(getattr(rec, "symbol", "")).upper()
     conviction = _f(getattr(rec, "conviction", 0.0))
-    if not symbol or action not in ("BUY", "SELL") or conviction < min_conviction:
+    if not symbol or action not in ("BUY", "SELL"):
+        return None
+    # SELL has its own floor (w173); None = the BUY floor (the old single floor).
+    floor = min_conviction
+    if action == "SELL" and min_conviction_sell is not None:
+        floor = min(min_conviction, min_conviction_sell)
+    if conviction < floor:
         return None
 
     held = None
@@ -886,7 +916,8 @@ def build_execution_queue(
                 gate=gate,
                 context=context,
                 now=now,
-                min_conviction=float(cfg["min_conviction"]),
+                min_conviction=conviction_floor("BUY", cfg),
+                min_conviction_sell=conviction_floor("SELL", cfg),
                 strategy_id=str(cfg["strategy_id"]),
                 limit_buffer_bps=limit_buffer_bps,
                 agentic_positions=agentic_positions,
