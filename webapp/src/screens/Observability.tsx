@@ -1146,9 +1146,11 @@ export function Observability() {
   }, []);
 
   const attentionItems = useMemo(() => {
-    if (!data || !thresholds) return [];
+    // deriveAttentionItems never reads thresholds: gating on them hid real
+    // attention items behind "All clear" while /thresholds loaded or failed.
+    if (!data) return [];
     return deriveAttentionItems(data);
-  }, [data, thresholds]);
+  }, [data]);
 
   if (loading && !data) {
     return <Loading />;
