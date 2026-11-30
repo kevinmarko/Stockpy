@@ -184,3 +184,7 @@ entry in `docs/VALIDATION_STRATEGY_FIX_LOG.md`.
 
 
 *Note: The 2026-08-17 run verifies stability following a systemic parser fix. The `Deployable: False` outcome and its underlying causal reasoning remain exactly as previously documented.*
+
+## Module paper sleeve (`module/dividend_quality`)
+
+**2026-11-30: the sleeve now trades.** The module scores +0.4 (sustainable payer), 0 (measured non-payer) or -1 (yield trap) (live 2026-11-30: 72 / 24 / 25 of 121). Before this date `execution/module_sleeves.py::select_top_k` treated more than K tied positives as "no cross-sectional dispersion" and skipped the module, although its positives are a real selection against its zeros and negatives. Now only a module that scores every symbol the same is market-level; the K names are drawn from the tied top score, names the sleeve already holds first, then a per-session hash (the tie is disclosed in the selection's `note`). Paper only; the score itself is unchanged. See `.claude/module_sleeve_coverage_walkthrough.md`.

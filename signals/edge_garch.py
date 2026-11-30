@@ -20,6 +20,11 @@ EDGE_GARCH_NOT_REPORTED_EXPLANATION = "0pts: Edge ratio and GARCH volatility not
 class EdgeGarchSignal(SignalModule):
     name = "edge_garch"
     required_features = []
+    sleeve_note = (
+        "edge_garch is mostly a risk penalty: it scores positive only for an edge "
+        "ratio >= 1.2 without extreme GARCH volatility, so its sleeve trades only "
+        "on such names"
+    )
 
     def is_missing_input(self, ticker: str, output: SignalOutput) -> bool:
         """Neither input usable: the 0.0 is a placeholder (``SignalModule.is_missing_input``)."""

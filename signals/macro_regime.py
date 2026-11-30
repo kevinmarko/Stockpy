@@ -22,6 +22,11 @@ def _sector_unknown(sector) -> bool:
 class MacroRegimeSignal(SignalModule):
     name = "macro_regime"
     required_features = ["sector"]
+    sleeve_note = (
+        "macro_regime is a market-level regime overlay: every name gets the same "
+        "regime score, and its sector rotation (RECESSION / CREDIT EVENT only) "
+        "only shades that penalty, so it has no stock ranking to paper-test"
+    )
 
     def is_missing_input(self, ticker: str, output: SignalOutput) -> bool:
         """confidence 0.0 is emitted only by the no-macro branch below: a placeholder,

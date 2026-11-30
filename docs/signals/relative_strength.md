@@ -182,3 +182,6 @@ was removed in 2026-08 and the FMP fallback needs an unconfigured API key in thi
 environment). See `docs/VALIDATION_STRATEGY_FIX_LOG.md`'s 2026-08-21 entry for the full
 before/after table across all 7 affected strategies and the complete scope statement.
 
+## Module paper sleeve (`module/relative_strength`)
+
+**2026-11-30: the sleeve now trades.** The module scores per stock +1 or -1 (live 2026-11-30: 76 positive, 49 negative of 125). Before this date `execution/module_sleeves.py::select_top_k` treated more than K tied positives as "no cross-sectional dispersion" and skipped the module, although its positives are a real selection against its negatives. Now only a module that scores every symbol the same is market-level; the K names are drawn from the tied top score, names the sleeve already holds first, then a per-session hash (the tie is disclosed in the selection's `note`). Paper only; the score itself is unchanged. See `.claude/module_sleeve_coverage_walkthrough.md`.

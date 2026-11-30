@@ -604,3 +604,7 @@ spread stays on and remains unvalidated before 2024-04. Log: `docs/VALIDATION_ST
 > On the same replay T = 20 and T = 64 correlate 0.992; T = 20 saturates on 5.9% of days vs 2.0%
 > and is below risk-on 0.20 on 27.8% vs 25.3%. Details: `docs/regime_model_tuning_guide.md`,
 > "Temperature back to 20".
+
+## Module paper sleeve (`module/regime_multiplier`)
+
+A sizing overlay: its score is always 0.0 by design (the HMM multiplier rides in `confidence`), so its sleeve is skipped ("all scores zero or unmeasured"). Since 2026-11-30 the skip reason carries `RegimeMultiplierSignal.sleeve_note`.

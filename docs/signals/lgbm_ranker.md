@@ -421,3 +421,7 @@ labels for a flat index (unchanged for every unique-indexed caller). Both
 corrections can only lower the registry Sharpe and DSR. The registry row
 changes on the next `python scripts/train_lgbm.py` run; until then the stored
 `deployable` value was computed the old way.
+
+## Module paper sleeve (`module/lgbm_ranker`)
+
+While the model is not deployable (`ml/registry.yaml`, `deployable: false`) every output is the 0.5 fallback, a missing-input placeholder, so the module has no score rows and its sleeve never trades. Since 2026-11-30 `LGBMRankerSignal.unscored_reason()` says why its last `pre_compute` measured nothing (not deployable / no persisted model / feature build or predict failed / no finite rank) and the sleeve's skip reason carries it ("no scores this cycle: N of N outputs were missing-input placeholders: lgbm_ranker model is not deployable ...").

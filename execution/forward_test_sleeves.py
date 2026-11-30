@@ -389,9 +389,15 @@ def apply_gross_cap(
     plans: List[SleevePlan], *, current_gross: float, cap: float,
     price: "float | Callable[[PlannedOrder], float]",
     cap_name: str = "FORWARD_TEST_MAX_ACCOUNT_FRACTION",
+    round_robin: bool = False,
 ) -> None:
     """Drop orders that would push all sleeves' gross above ``cap`` (in place).
     Closing orders always pass and free room first.
+
+    New exposure is admitted plan by plan (default), or with ``round_robin``
+    one order per plan at a time (each plan's first new order, then each
+    plan's second, ...) so a tight cap trims every plan's tail instead of
+    starving the plans listed last (the module sleeves).
 
     ``price`` is one price for every order (the SPY sleeves) or a function of
     the order (the module sleeves' per-symbol quotes). A non-finite price for
@@ -405,6 +411,22 @@ def apply_gross_cap(
                 freed = o.qty * price_of(o)
                 if math.isfinite(freed):
                     gross -= freed
+    if round_robin:
+        new = [[o for o in p.orders if not o.closing] for p in plans]
+        admitted: set = set()
+        for i in range(max((len(n) for n in new), default=0)):
+            for p, n in zip(plans, new):
+                if i >= len(n):
+                    continue
+                add = n[i].qty * price_of(n[i])
+                if not math.isfinite(add) or gross + add > cap + 1e-9:
+                    p.skip = f"sleeve gross cap ({cap_name})"
+                    continue
+                gross += add
+                admitted.add(id(n[i]))
+        for p in plans:
+            p.orders = [o for o in p.orders if o.closing or id(o) in admitted]
+        return
     for p in plans:
         kept = []
         for o in p.orders:

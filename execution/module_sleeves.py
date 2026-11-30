@@ -11,9 +11,16 @@ Selection (once per ET session)
     At the first regular-hours cycle of a session that has per-module scores,
     each module's sleeve targets the ``MODULE_SLEEVE_TOP_K`` universe names with
     the highest RAW module score, among strictly positive scores only. Fewer
-    positives -> it holds fewer, never padded with non-positive names. Ties
-    break by a deterministic hash of (session, module, symbol), not by
-    alphabet. A held name leaves when it drops out of the top K or after
+    positives -> it holds fewer, never padded with non-positive names. Within
+    an exact tie a name the sleeve already holds (and may keep) comes first,
+    then a deterministic hash of (session, module, symbol), never the
+    alphabet; a tie at the cutoff is disclosed in the selection's ``note``.
+    This is what lets a binary or few-valued per-stock signal (aroon_trend,
+    macd_momentum, relative_strength: +1/-1; dividend_quality: +0.4/0/-1;
+    graham_value: +1/-0.33/-0.67) trade: its many tied positives are a real
+    selection against its zeros and negatives, and holding the tied names
+    already owned keeps the sleeve from churning its book every session.
+    A held name leaves when it drops out of the top K or after
     ``MODULE_SLEEVE_MAX_HOLD_DAYS`` weekdays (then it is not re-bought that
     session). The scores are this cycle's ``StrategyEvalStep`` per-module
     outputs, the same rows ``signal_module_scores_daily`` records, read from
@@ -24,11 +31,20 @@ Selection (once per ET session)
 
     A module is skipped (its held names kept, except those past max hold)
     when its scores are all zero / unmeasured, when it scored nothing this
-    cycle, or when it has more positives than K but no cross-sectional
-    dispersion (every symbol scored the same: a market-level signal has no
-    stock ranking to test). The reason is reported, never a guess
-    (CONSTRAINT #4). "No positive score" is a measured answer: the sleeve
-    then exits what it holds.
+    cycle, or when it is market-level: more positives than K and EVERY scored
+    symbol has the same score (no cross-sectional dispersion, so no stock
+    ranking to test). Tied positives next to zeros or negatives are not
+    market-level (before 2026-11-30 they were skipped, so five stock-picking
+    modules never traded). The reason is reported, never a guess
+    (CONSTRAINT #4): "no scores this cycle" carries the score payload's
+    ``unscored`` reason when StrategyEvalStep recorded one (every output a
+    missing-input placeholder: lgbm_ranker's undeployable model,
+    forecast_alignment's missing / fallback forecasts; pre_compute disabled
+    or raised), and a module that declares ``SignalModule.sleeve_note``
+    (macro_regime, regime_multiplier, edge_garch: overlays and penalties,
+    not pickers) gets it appended. Notes never change a selection. "No
+    positive score" is a measured answer (with its zero / negative counts):
+    the sleeve then exits what it holds.
 
     The control draws ``K`` names (minus those it keeps) from the session's
     scored universe with a RNG seeded by the session date: deterministic,
@@ -39,7 +55,9 @@ Sizing
     costs) + unrealized P&L. A new entry buys ``equity / K`` at the live quote
     (6 dp); held names are not resized. New exposure stops when all module
     sleeves together would pass ``MODULE_SLEEVE_MAX_ACCOUNT_FRACTION`` of
-    account equity, and a buy may spend only the cash beyond the forward-test
+    account equity (admitted round-robin by rank across sleeves, so a tight
+    cap trims every sleeve's tail rather than starving the sleeves that sort
+    last), and a buy may spend only the cash beyond the forward-test
     sleeves' short reserve. This step runs after main_pipeline's orders and
     the forward-test sleeves, so both get the account's cash first.
 
@@ -140,6 +158,8 @@ class ModuleSelection:
     skip: Optional[str] = None
     n_scored: int = 0
     n_positive: int = 0
+    #: How a tie at the top-K cutoff was resolved (None: no tie at the cutoff).
+    note: Optional[str] = None
 
     @property
     def target_symbols(self) -> List[str]:
@@ -188,6 +208,11 @@ def _expired(held: Mapping[str, Optional[datetime]], session_date: date,
     return sorted(s for s, ts in held.items() if held_too_long(ts, session_date, max_hold_days))
 
 
+def _with_note(reason: str, *notes: Optional[str]) -> str:
+    extra = [n for n in notes if n]
+    return f"{reason}: {'; '.join(extra)}" if extra else reason
+
+
 def select_top_k(
     module: str,
     scores: Optional[Mapping[str, Any]],
@@ -196,10 +221,16 @@ def select_top_k(
     session_date: date,
     held: Optional[Mapping[str, Optional[datetime]]] = None,
     max_hold_days: int,
+    unscored_reason: Optional[str] = None,
+    sleeve_note: Optional[str] = None,
 ) -> ModuleSelection:
     """One module sleeve's targets from this session's raw scores. Pure.
 
-    ``held`` maps each symbol the sleeve holds to its entry time."""
+    ``held`` maps each symbol the sleeve holds to its entry time.
+    ``unscored_reason`` (why the module recorded no score this cycle, from
+    the score payload) and ``sleeve_note`` (the module's own
+    ``SignalModule.sleeve_note``) only enrich a skip reason; they never
+    change which names are picked."""
     sid = module_sleeve_id(module)
     held = {str(s).upper(): ts for s, ts in (held or {}).items()}
     expired = _expired(held, session_date, max_hold_days)
@@ -217,25 +248,44 @@ def select_top_k(
         return sel
 
     if scores is None or not finite:
-        return _keep("no scores this cycle")
+        return _keep(_with_note("no scores this cycle", unscored_reason, sleeve_note))
     if all(abs(v) < _NO_DISPERSION for v in finite.values()):
-        return _keep("all scores zero or unmeasured")
+        return _keep(_with_note("all scores zero or unmeasured", sleeve_note))
     if not positives:
-        sel.skip = "no positive score this session"
+        n_zero = sum(1 for v in finite.values() if abs(v) < _NO_DISPERSION)
+        sel.skip = _with_note(
+            f"no positive score this session ({len(finite)} scored: {n_zero} zero, "
+            f"{len(finite) - n_zero} negative)", sleeve_note)
         for s in held:
             sel.exit_reasons.setdefault(s, CLOSE_LEFT_TOP_K)
         return sel
-    if len(positives) > k and (max(positives.values()) - min(positives.values())) < _NO_DISPERSION:
-        return _keep("no cross-sectional dispersion (every positive score is the same)")
-    ranked = sorted(positives, key=lambda s: (-positives[s], _tiebreak(session_date, module, s)))
-    rank = 0
-    for s in ranked:
-        if s in sel.exit_reasons:
-            continue  # past max hold: not re-bought this session
-        rank += 1
-        if rank > k:
-            break
+    # Market-level: EVERY scored symbol has the same score, so there is no
+    # stock selection to test. A module whose positives tie but that scores
+    # other names zero or negative DOES select (a binary pass/fail signal):
+    # it is ranked below, the tie at the cutoff broken deterministically.
+    if len(positives) > k and (max(finite.values()) - min(finite.values())) < _NO_DISPERSION:
+        return _keep(_with_note(
+            "market-level signal: every scored symbol has the same score "
+            "(no cross-sectional dispersion, no stock ranking to test)", sleeve_note))
+    # Highest score first. Within an exact tie a name the sleeve already holds
+    # (and may keep) comes first, so a binary signal's sleeve does not churn
+    # its whole book every session; then a hash of (session, module, symbol),
+    # never the alphabet. All inputs are this session's: lookahead-free.
+    incumbent = {s for s in held if s not in sel.exit_reasons}
+    ranked = sorted(positives, key=lambda s: (-positives[s], s not in incumbent,
+                                              _tiebreak(session_date, module, s)))
+    eligible = [s for s in ranked if s not in sel.exit_reasons]  # past max hold: not re-bought
+    for rank, s in enumerate(eligible[:k], start=1):
         sel.targets.append({"symbol": s, "rank": rank, "raw_score": positives[s]})
+    if len(eligible) > k:
+        cut = positives[eligible[k - 1]]
+        tied = [s for s in eligible if abs(positives[s] - cut) < _NO_DISPERSION]
+        if len(tied) > 1 and abs(positives[eligible[k]] - cut) < _NO_DISPERSION:
+            n_in = sum(1 for t in sel.targets if abs(t["raw_score"] - cut) < _NO_DISPERSION)
+            kept = sum(1 for t in sel.targets if t["symbol"] in incumbent
+                       and abs(t["raw_score"] - cut) < _NO_DISPERSION)
+            sel.note = (f"{len(tied)} names tied at score {cut:g} for the last {n_in} of "
+                        f"{k} slots: {kept} kept as held, the rest by a per-session hash")
     keep = set(sel.target_symbols)
     for s in held:
         if s not in keep:
@@ -427,7 +477,7 @@ def read_frozen_selections(output_dir: Optional[Path], session_date: date) -> Di
                 targets=[dict(t) for t in row.get("targets") or [] if t.get("symbol")],
                 exit_reasons={str(k): str(v) for k, v in (row.get("exit_reasons") or {}).items()},
                 skip=row.get("skip"), n_scored=int(row.get("n_scored") or 0),
-                n_positive=int(row.get("n_positive") or 0))
+                n_positive=int(row.get("n_positive") or 0), note=row.get("note"))
         return out
     except Exception:  # noqa: BLE001 -- missing / corrupt: select afresh
         return {}
@@ -435,7 +485,8 @@ def read_frozen_selections(output_dir: Optional[Path], session_date: date) -> Di
 
 def _selection_row(sel: ModuleSelection) -> Dict[str, Any]:
     return {"module": sel.module, "targets": sel.targets, "exit_reasons": sel.exit_reasons,
-            "skip": sel.skip, "n_scored": sel.n_scored, "n_positive": sel.n_positive}
+            "skip": sel.skip, "n_scored": sel.n_scored, "n_positive": sel.n_positive,
+            "note": sel.note}
 
 
 # ---------------------------------------------------------------------------
@@ -454,6 +505,21 @@ def registered_modules() -> List[str]:
         return []
 
 
+def module_sleeve_notes() -> Dict[str, str]:
+    """``{module: SignalModule.sleeve_note}`` for every registered module that
+    declares one (a market-level overlay, a sizing carrier, a risk penalty),
+    or {} when the registry cannot be read. Never raises."""
+    try:
+        from signals.registry import global_registry
+
+        return {str(n): str(getattr(m, "sleeve_note", "") or "")
+                for n, m in global_registry.get_all().items()
+                if getattr(m, "sleeve_note", "")}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("module sleeves: signal registry unreadable for notes (%s)", exc)
+        return {}
+
+
 def select_all(
     scores_by_module: Mapping[str, Mapping[str, Any]],
     *,
@@ -462,8 +528,14 @@ def select_all(
     k: int,
     session_date: date,
     max_hold_days: int,
+    unscored: Optional[Mapping[str, str]] = None,
+    notes: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, ModuleSelection]:
-    """Every sleeve's selection for the session (modules + control). Pure."""
+    """Every sleeve's selection for the session (modules + control). Pure.
+
+    ``unscored`` / ``notes`` (module -> text) only enrich skip reasons."""
+    unscored = unscored or {}
+    notes = notes or {}
     out: Dict[str, ModuleSelection] = {}
     names = set(modules) | set(scores_by_module)
     names |= {m for m in (module_of(s) for s in held_by_sleeve) if m and m != CONTROL_MODULE}
@@ -476,7 +548,9 @@ def select_all(
             continue
         out[sid] = select_top_k(module, scores_by_module.get(module), k=k,
                                 session_date=session_date, held=held_by_sleeve.get(sid),
-                                max_hold_days=max_hold_days)
+                                max_hold_days=max_hold_days,
+                                unscored_reason=unscored.get(module),
+                                sleeve_note=notes.get(module))
     universe = set()
     for sc in scores_by_module.values():
         universe |= set(_clean_scores(sc))
@@ -493,6 +567,16 @@ def _scores_from_payload(payload: Any) -> Optional[Dict[str, Dict[str, float]]]:
     if not isinstance(scores, Mapping) or not scores:
         return None
     return {str(m): dict(v) for m, v in scores.items() if isinstance(v, Mapping)}
+
+
+def _unscored_from_payload(payload: Any) -> Dict[str, str]:
+    """The payload's ``{module: why it has no score}`` block, or {}."""
+    if not isinstance(payload, Mapping):
+        return {}
+    raw = payload.get("unscored")
+    if not isinstance(raw, Mapping):
+        return {}
+    return {str(m): str(v) for m, v in raw.items() if v}
 
 
 async def run_module_sleeves(
@@ -597,7 +681,9 @@ async def run_module_sleeves(
                 return report
             mods = list(modules) if modules is not None else registered_modules()
             selections = select_all(scores, modules=mods, held_by_sleeve=held_by_sleeve,
-                                    k=k, session_date=session, max_hold_days=max_hold)
+                                    k=k, session_date=session, max_hold_days=max_hold,
+                                    unscored=_unscored_from_payload(scores_payload),
+                                    notes=module_sleeve_notes())
         # A sleeve holding names but missing from a frozen selection (it
         # bought after the file was written) keeps them until next session.
         for sid in held_ids:
@@ -700,8 +786,12 @@ async def run_module_sleeves(
                     return abs(float(st.market_value)) / abs(float(st.held_qty))
                 return quotes.get(o.symbol, float("nan"))
 
+            # Round-robin by rank, like the order loop below: a tight cap
+            # trims every sleeve's lowest ranks first instead of starving the
+            # sleeves that sort last alphabetically.
             apply_gross_cap(plans, current_gross=current_gross, cap=cap_frac * equity,
-                            price=_price_of, cap_name="MODULE_SLEEVE_MAX_ACCOUNT_FRACTION")
+                            price=_price_of, cap_name="MODULE_SLEEVE_MAX_ACCOUNT_FRACTION",
+                            round_robin=True)
         else:
             for p in plans:
                 if any(not o.closing for o in p.orders):
@@ -877,7 +967,7 @@ async def run_module_sleeves(
             held = states.get(p.strategy_id, {})
             report.sleeves.append({
                 "strategy_id": p.strategy_id, "module": sel.module,
-                "targets": sel.target_symbols, "skip": p.skip,
+                "targets": sel.target_symbols, "skip": p.skip, "selection_note": sel.note,
                 "held": sorted(held), "sleeve_equity": _json_num(p.sleeve_equity),
                 "income_pnl": _json_num(float(income.get(p.strategy_id, 0.0))),
                 "notes": p.notes, "orders": results.get(p.strategy_id, []),

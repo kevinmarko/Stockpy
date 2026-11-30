@@ -236,3 +236,6 @@ the same conclusion. See
 | **Max Drawdown** | 13.64% |
 | **Deployable** | ✅ True |
 
+## Module paper sleeve (`module/edge_garch`)
+
+The module is mostly a risk penalty: it is positive only for an edge ratio >= 1.2 without extreme GARCH volatility (live 2026-11-30: 0 positive, 83 zero, 44 negative of 127). Its sleeve is not forced to trade: it buys only such positive names. Since 2026-11-30 its skip reason says so (`EdgeGarchSignal.sleeve_note`, appended to "no positive score this session (N scored: z zero, n negative)").

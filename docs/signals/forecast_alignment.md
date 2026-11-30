@@ -251,3 +251,7 @@ for the full write-up, including the two additional structural test-suite bugs
 (`tests/test_refresh_validations.py::TestRegistryStructure`) this same universe-type change (a
 `STRATEGY_REGISTRY` universe becoming a callable rather than a static list) broke and this pass
 fixed.
+
+## Module paper sleeve (`module/forecast_alignment`)
+
+A missing or fallback forecast is a missing-input placeholder (`is_missing_input`), so it never reaches the score panel or the sleeve. When every name is a placeholder the module has no rows at all (live: no rows on recent days; 0 positives on 2026-11-20..24 while placeholders were still recorded). The likely cause, to confirm on the live dashboard: with `FORECAST_NAIVE_GATE_ENABLED` (default True) the gate admitted no component model, the published forecast is naive and `Forecast_30_Is_Fallback` is True (`Forecast_30_Gated_Naive` says so per row). That is an honest "no model view", not a wiring bug. Since 2026-11-30 the sleeve's skip reason names it: "no scores this cycle: N of N outputs were missing-input placeholders: '0pts: No usable forecast (missing or fallback); neutral'" (payload `unscored`).
