@@ -12,7 +12,9 @@ it opens no new shadow legs (``rule_shadow``), an entry study's rule-arm paper
 sleeves open no new entries (``rule_arm_sleeves``, operator answer 4), and the
 slot is free. An unreadable or stale frozen file never frees a slot. A queued
 study whose activation record is unreadable, stale or orphaned holds a slot
-too (fail closed). :func:`slot_holders` must stay <= ``MAX_ACTIVE_STUDIES``.
+too (fail closed). :func:`slot_holders` must stay <= ``MAX_ACTIVE_STUDIES``
+(5 since 2026-11-30: S2..S6 run concurrently, so S4, S6 and S5 activate in one
+pass when S2 and S3 hold the other two slots and S5 no longer ``waits_for`` S2).
 
 **Activation** (:func:`activate_due`, run by ``scripts/rule_study_queue.py`` on
 the daily rule-evidence timer, after the promotion). Strict registration order

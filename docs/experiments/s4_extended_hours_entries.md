@@ -308,3 +308,14 @@ from activation, and this file's power math assumes that.
     (`rule_shadow_deferrals.b_multiple_unavailable_cycles`, added by the store's migration) and the
     pair resolves `b_multiple_unavailable` (no-price cycles still win, as `b_unpriced`). It is dropped
     and counted like the other drop reasons; the verdict effect is unchanged.
+
+- 2026-11-30: **started concurrently (operator decision; nothing above is edited by this note).** The operator
+  raised `MAX_ACTIVE_STUDIES` from 2 to 5 and started S4, S6 and S5 now, alongside S2 and S3, rather than waiting
+  for slots. This supersedes the Queue section's "`MAX_ACTIVE_STUDIES = 2` ... queued, in position 1, and the cap is
+  not raised", the sentence "S5 is last because its control ... is what S2 may change" and "becomes active
+  automatically when an active study's read freezes": S4 activates on the next daily queue run (the first ET day
+  after it is the start date), and S6 and S5 activate in the same pass. S4 activates at the live 2.5×ATR
+  multiple, so the "If S2 or S3 changes it before activation, a dated note re-registers" case did not arise. Shadow
+  legs use no capital, so concurrency does not change the entry rate; the planned n, alpha, read points and hard
+  stops above are unchanged. S4 needs 80 extended-session entries and will likely run to its hard stop. S4 is
+  report-only, so it never adopts anything, but a frozen S5 ADOPT defers while S4 is unsettled (see the S5 note).

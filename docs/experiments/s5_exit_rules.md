@@ -330,3 +330,25 @@ from activation.
     cycle). N3: the stop re-entry cooldown covers `stop_trailing`, not `time_stop`.
   - **Adoption conditions added:** `baseline_changed` when the live ATR multiple is no longer k_act, or the
     other S5 key is on (B and C combined was not tested).
+
+- 2026-11-30: **runs concurrently with S2 (operator decision; nothing above is edited by this note).** The operator
+  raised `MAX_ACTIVE_STUDIES` from 2 to 5, started S4, S6 and S5 now, and removed S5's `waits_for` on S2. This
+  supersedes: "S5 reads against whatever S2 leaves", the Queue section's cap sentence (position 3), "S5 is last
+  because its control ... is what S2 may change", "becomes active ... when an active study's read freezes", "**S5 also
+  waits for S2 to settle** (`waits_for`)" and "once S2 has settled (`waits_for`)".
+  - S5 activates on the next daily queue run, with S4 and S6, at **k_act = 2.5** (the live multiple then in
+    force), the multiple its power math was made at. It runs alongside S2.
+  - **S5 no longer blocks S2's adoption.** `rule_study_promotion.control_keys` for S5 lists the two exit-rule
+    keys only; the ATR multiple stays S5's pause input (`control_setting_changed`) and its baseline check
+    (`baseline_changed`). Before this change S2 and S5 each listed the multiple, so each deferred while the other was
+    unsettled (a mutual deferral, ended only by the 30-session stale-read expiry).
+  - **An S2 ADOPT of a different multiple pauses S5 and refuses any S5 ADOPT.** S5 opens no new legs from then on
+    (the S2 adopted alert names it) and reads at its hard stop. Its open arm-A legs carry the stored 2.5 while
+    live exits use the new multiple, so S5 may read UNDERPOWERED or SHADOW_INVALID. If S5 holds a frozen ADOPT when S2
+    adopts, S2 applies first and the S5 ADOPT is refused `baseline_changed`; the operator decides by hand. The
+    operator accepts this.
+  - **S5's ADOPT can expire while it waits on S4 (operator Q2: accepted).** An S5 adoption defers while any other
+    study is unsettled. Assuming activation on 2026-12-01, S5's hard stop is 2027-06-29 and S4's is 2027-09-07; S4
+    needs 80 extended-session entries and will likely run to its hard stop, while a frozen ADOPT expires after 30 ET
+    sessions (about six weeks, around mid-August 2027). The read then expires with an alert ("stale read, decide by
+    hand") and the operator applies the arm by hand. Revisit when S5 actually freezes.

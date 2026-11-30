@@ -316,3 +316,18 @@ from activation.
     returns `flat_probe_sizing_on` (checked after the existing checks), shown on the study card and the
     queue like the other pause reasons. An ADOPT freezes the read before it writes the key, so this only
     fires when the key is turned on by hand mid-collection.
+
+- 2026-11-30: **started concurrently (operator decision; nothing above is edited by this note).** The operator
+  raised `MAX_ACTIVE_STUDIES` from 2 to 5 and started S4, S6 and S5 now, alongside S2 and S3. This supersedes the
+  Queue section's cap sentence ("`MAX_ACTIVE_STUDIES = 2` ... queued, in position 2"), "S5 is last (its control is
+  what S2 may change)" and "becomes active automatically when an active study's read freezes": S6 activates on the
+  next daily queue run, with S4 and S5. Its power math, alpha, read points and hard stop are unchanged (shadow legs
+  use no capital).
+  - **Overlap with S3, disclosed (operator Q3: disclosure only, no new pause).** S3 is still collecting and nothing
+    defers it. If S3 adopts a regime-floor arm (D or E, `PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER`) mid-collection,
+    the regime multiplier on the live weight shifts for the rest of S6's sample. S6 neither pauses on nor
+    baseline-checks that key. The A and B legs of one entry still share the same entry and the same regime
+    multiplier (pairs stay within-entry), but arm weights before and after the change are not comparable, and a
+    cap or veto adoption by S3 would also cut S6's entry rate and make UNDERPOWERED at the hard stop likelier. Treat a
+    mid-sample S3 adoption as a disclosed limitation of the read, not a defect. The 2026-11-30 audit did not trace how
+    S6's arm B weight uses the floor, so the regime-floor effect is likely, not confirmed.

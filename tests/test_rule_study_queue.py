@@ -51,6 +51,13 @@ def write_frozen(study, *, recommended_arm=None, **extra):
     return path
 
 
+@pytest.fixture
+def cap_two(monkeypatch):
+    """The 2026-11-27 cap of 2 (``MAX_ACTIVE_STUDIES`` is 5 since 2026-11-30): the slot mechanism,
+    strict order and over-cap tests need a queue that is actually slot-limited."""
+    monkeypatch.setattr(rs, "MAX_ACTIVE_STUDIES", 2)
+
+
 def exit_definition(study_id):
     """A buildable queued definition (kind exit, S2's arms)."""
     return replace(S2, study_id=study_id, title=study_id, status=rs.STATUS_QUEUED, start_date=None)
@@ -104,13 +111,50 @@ def test_the_queue_is_s4_s6_s5_in_order_and_all_three_are_built():
         # and S5's (D2 S5 PR 2).
         assert q.definition is not None and rs.collection_ready(q)
         assert q.registered_on == date(2026, 11, 27)
+    # 2026-11-30 (operator): S5 no longer waits for S2; the waits_for mechanism remains (tests below).
     assert dict((q.study_id, q.waits_for) for q in qs) == {
-        "s4_extended_hours_entries": (), "s6_sizing": (), "s5_exit_rules": ("s2_atr_stop",)}
+        "s4_extended_hours_entries": (), "s6_sizing": (), "s5_exit_rules": ()}
 
 
 def test_queued_entries_never_count_toward_the_import_time_cap():
-    assert len([s for s in rs.RULE_STUDIES if s.status == rs.STATUS_ACTIVE]) == rs.MAX_ACTIVE_STUDIES
+    assert rs.MAX_ACTIVE_STUDIES == 5
+    assert len([s for s in rs.RULE_STUDIES if s.status == rs.STATUS_ACTIVE]) <= rs.MAX_ACTIVE_STUDIES
     rs.validate_registry()
+
+
+def test_s4_s6_s5_all_activate_in_one_pass_beside_s2_and_s3(monkeypatch):
+    """2026-11-30: S2 and S3 hold two of five slots, so S4, S6 and S5 (all built, no waits_for) are due
+    together, in order, with one start date, at the live 2.5 multiple. Old code (cap 2) activated nothing."""
+    from settings import settings
+
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_ATR_STOP_MULTIPLE", 2.5)
+    push = _Push()
+    out = rq.activate_due(now=NOW, notifier=push)
+    assert out["activated"] == ["s4_extended_hours_entries", "s6_sizing", "s5_exit_rules"]
+    assert out["max"] == 5 and out["ok"] is True and out["over_cap"] is False
+    recs = {sid: json.loads(rs.activation_path(sid).read_text()) for sid in out["activated"]}
+    assert {r["start_date"] for r in recs.values()} == {"2027-05-08"}  # the next ET day, for all three
+    assert [len(r["slots"]["held_before"]) for r in recs.values()] == [2, 3, 4]
+    assert all(r["slots"]["max"] == 5 for r in recs.values())
+    assert recs["s5_exit_rules"]["controls_in_force"]["PAPER_PIPELINE_ATR_STOP_MULTIPLE"] == 2.5
+    assert dict(rs.get_study("s5_exit_rules").arms) == {"A": 2.5, "B": 2.5, "C": 2.5}
+    assert len(rq.slot_holders()) == 5 and len(push.sent) == 3
+    assert rq.activate_due(now=NOW, notifier=push)["activated"] == []  # a second pass changes nothing
+
+
+def test_s5_no_longer_waits_for_s2_on_the_real_queue(monkeypatch):
+    from settings import settings
+
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_ATR_STOP_MULTIPLE", 2.5)
+    rows = {r["study_id"]: r for r in rq.plan()["rows"]}
+    assert rows["s5_exit_rules"]["state"] == rq.ROW_DUE and rows["s5_exit_rules"]["reason"] is None
+    assert rs.get_queued("s5_exit_rules").waits_for == ()
+
+
+def test_the_queues_own_control_keys_still_record_the_atr_multiple_for_s5():
+    # rule_study_queue.control_keys is what the activation record stores (k_act): a different
+    # function from rule_study_promotion.control_keys, which no longer lists the multiple for S5.
+    assert "PAPER_PIPELINE_ATR_STOP_MULTIPLE" in rq.control_keys(rs.get_queued("s5_exit_rules").definition)
 
 
 def test_registry_rejects_a_malformed_queue():
@@ -242,7 +286,7 @@ def test_a_changed_definition_makes_the_record_stale(monkeypatch):
 # Slots and settling
 # ---------------------------------------------------------------------------
 
-def test_two_collecting_studies_fill_both_slots():
+def test_two_collecting_studies_fill_both_slots_at_cap_two(cap_two):
     out = rq.activate_due(now=NOW, notifier=_Push())
     assert [h["study_id"] for h in out["holders"]] == ["s2_atr_stop", "s3_entry_rules"]
     assert out["activated"] == [] and out["ok"] is True
@@ -271,7 +315,7 @@ def test_a_frozen_read_frees_the_slot_but_an_unbuilt_head_holds_the_queue(monkey
 
 
 @pytest.mark.parametrize("damage", ["unparseable", "stale", "pending", "other_study"])
-def test_an_unusable_frozen_read_never_frees_a_slot(monkeypatch, damage):
+def test_an_unusable_frozen_read_never_frees_a_slot(monkeypatch, cap_two, damage):
     queue_with(monkeypatch, exit_definition)
     path = write_frozen(S3)
     if damage == "unparseable":
@@ -287,7 +331,7 @@ def test_an_unusable_frozen_read_never_frees_a_slot(monkeypatch, damage):
     assert out["activated"] == [] and len(out["holders"]) == 2
 
 
-def test_two_free_slots_activate_two_in_order(monkeypatch):
+def test_two_free_slots_activate_two_in_order(monkeypatch, cap_two):
     queue_with(monkeypatch, exit_definition, exit_definition)
     write_frozen(S2)
     write_frozen(S3)
@@ -418,7 +462,7 @@ def test_a_failed_write_is_reported_and_nothing_activates(monkeypatch):
     assert out["ok"] is False and "disk full" in out["errors"][0] and out["activated"] == []
 
 
-def test_over_the_cap_activates_nothing_and_alerts(monkeypatch):
+def test_over_the_cap_activates_nothing_and_alerts(monkeypatch, cap_two):
     queue_with(monkeypatch, exit_definition, exit_definition)
     write_frozen(S3)
     rq.activate_due(now=NOW, notifier=_Push())  # S4 takes S3's slot
@@ -491,7 +535,8 @@ def test_cli_status_writes_nothing_and_exit_codes(monkeypatch, capsys, tmp_path)
     cli = importlib.import_module("scripts.rule_study_queue")
     assert cli.main(["--status"]) == 0
     text = capsys.readouterr().out
-    assert "2 of 2 held" in text and "queued_behind:s4_extended_hours_entries" in text
+    assert "2 of 5 held" in text and "s5_exit_rules" in text and "due" in text
+    assert "queued_behind" not in text and "waiting_for" not in text  # three free slots, nothing waits (2026-11-30)
     assert "collection_not_built" not in text  # every queued study is built (D2 S5 PR 2)
     assert not (tmp_path / "rule_studies").exists()
     path = rs.activation_path("s6_sizing")
@@ -505,7 +550,7 @@ def test_cli_status_writes_nothing_and_exit_codes(monkeypatch, capsys, tmp_path)
 # S4 switched on (study automation D2 PR 2)
 # ---------------------------------------------------------------------------
 
-def test_s4_activates_from_the_real_queue_and_its_first_shadow_cycle_collects(tmp_path):
+def test_s4_activates_from_the_real_queue_and_its_first_shadow_cycle_collects(tmp_path, cap_two):
     """The registered S4 definition: a free slot activates it (write-once
     record with its definition identity); the resolved study, with the
     record's start date, runs one pre-market shadow cycle that opens arm A
@@ -557,7 +602,7 @@ def test_s4_adopt_never_settles_and_nothing_waits_on_it():
 # S6 switched on (study automation D2 S6 PR 2)
 # ---------------------------------------------------------------------------
 
-def test_s6_activates_behind_s4_and_its_first_shadow_cycle_collects(tmp_path, monkeypatch):
+def test_s6_activates_behind_s4_and_its_first_shadow_cycle_collects(tmp_path, monkeypatch, cap_two):
     """The registered S6 definition: with two free slots S4 then S6 activate
     (strict order); S6's record holds the probe weight and floor flag in force
     (its pause and adoption baseline); the resolved study runs one regular
@@ -615,6 +660,7 @@ def _s5_head(monkeypatch, *, k=2.0):
     multiple is ``k``."""
     from settings import settings
 
+    monkeypatch.setattr(rs, "MAX_ACTIVE_STUDIES", 2)  # the cap-2 sequence: S4 and S6 first, then S5
     monkeypatch.setattr(settings, "PAPER_PIPELINE_ATR_STOP_MULTIPLE", k)
     write_frozen(S2)
     write_frozen(S3)
@@ -624,7 +670,7 @@ def _s5_head(monkeypatch, *, k=2.0):
     assert rq.slot_holders() == []
 
 
-def test_s5_is_reported_queued_behind_s4_on_the_real_queue():
+def test_s5_is_reported_queued_behind_s4_at_cap_two(cap_two):
     rows = {r["study_id"]: r for r in rq.plan()["rows"]}
     assert rows["s5_exit_rules"]["state"] == rs.QSTATE_QUEUED
     assert rows["s5_exit_rules"]["reason"] == "queued_behind:s4_extended_hours_entries"
@@ -638,8 +684,13 @@ def test_s5_is_reported_queued_behind_s4_on_the_real_queue():
     ("adopt_pending", "rolled_back", True),
     ("adopt_pending", "expired", True),
 ])
-def test_s5_waits_for_s2_to_settle_in_each_state(monkeypatch, s2_state, terminal, settled):
+def test_a_waits_for_s2_dependency_settles_in_each_state(monkeypatch, s2_state, terminal, settled):
     _s5_head(monkeypatch)
+    # No registered study waits for another since 2026-11-30, so the waits_for mechanism is exercised
+    # with S5 given its old dependency on S2 (the mechanism is kept; see also
+    # test_waits_for_holds_a_study_until_its_dependency_settles).
+    monkeypatch.setattr(rs, "STUDY_QUEUE", tuple(
+        replace(q, waits_for=("s2_atr_stop",)) if q.study_id == "s5_exit_rules" else q for q in rs.STUDY_QUEUE))
     path = Path(__import__("execution.rule_study_read", fromlist=["x"]).frozen_read_path(S2))
     if s2_state == "not_frozen":
         path.unlink()
@@ -715,10 +766,11 @@ def test_control_unavailable_is_for_the_exit_rules_kind_only(monkeypatch):
     from settings import settings
 
     monkeypatch.setattr(settings, "PAPER_PIPELINE_ATR_STOP_MULTIPLE", 0.0)
-    write_frozen(S3)  # one slot: S4 (deferral) is due; its own pause handles the multiple
     out = rq.activate_due(now=NOW, notifier=_Push())
-    assert out["activated"] == ["s4_extended_hours_entries"]
+    # S4 (deferral) and S6 (sizing) are due: their own pauses handle the multiple. S5 is held.
+    assert out["activated"] == ["s4_extended_hours_entries", "s6_sizing"]
     assert "control_unavailable" not in (_rows(out)["s6_sizing"]["reason"] or "")
+    assert _rows(out)["s5_exit_rules"]["reason"].startswith("control_unavailable:")
     assert rq._control_unavailable(rs.get_queued("s6_sizing"), settings) is None
     assert rq._control_unavailable(rs.get_queued("s5_exit_rules"), settings).startswith("control_unavailable:")
 
