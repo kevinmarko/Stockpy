@@ -40,7 +40,11 @@ line whose ``trigger`` is ``"<file> frozen"`` (written by the scheduler in the
 pass that froze it); failing that, the date that opens the scheduler's draft
 note ``lab_studies/<file>_note.md``. Start = ``PAPER_LAB_START_DATE`` when the
 read date is before it, else the first NYSE session of the month after the
-read date (``execution/lab_registry.py::DATES_MOVE_RULE``). A group is decided
+read date (``execution/lab_registry.py::DATES_MOVE_RULE``). A group registered
+with ``START_AFTER_FREEZE_RULE`` (L7, L8; operator decision 3, 2026-11-30)
+instead starts at its first fill day after the read date (never before
+``PAPER_LAB_START_DATE``), and its record carries its fidelity and edge reads:
+the registered dates moved by the start's offset. A group is decided
 on the first pass whose last finished session is on or after the session
 before its start, so every read frozen by then counts for the shared controls.
 
@@ -66,7 +70,9 @@ from execution.lab_registry import (
     EQUAL_WEIGHT_SLEEVE_ID,
     LAB_STUDIES,
     RANDOM_CONTROL_SLEEVE_ID,
+    START_AFTER_FREEZE_RULE,
     LabStudy,
+    reads_from_start,
 )
 
 logger = logging.getLogger("lab_eligibility")
@@ -298,6 +304,43 @@ def group_start(read_d: date, paper_start: date, is_trading_day: TradingDayFn) -
     return first_of_next if ok else next_session(first_of_next, is_trading_day)
 
 
+def first_fill_after(read_d: date, paper_start: date, cadence: str,
+                     is_trading_day: TradingDayFn) -> Optional[date]:
+    """Operator decision 3, 2026-11-30 (``LabStudy.start_rule ==
+    START_AFTER_FREEZE_RULE``): the group's first fill day strictly after the
+    read date, never before ``paper_start``. A fill day is the session after a
+    signal day of the group's cadence (L7's event cadence: every session; L8's
+    quarterly: the session after the last session of a quarter-end month).
+    None = calendar unavailable."""
+    from execution.lab_sleeves import is_signal_day
+
+    f = next_session(read_d, is_trading_day)
+    if f is not None and f < paper_start:
+        ok = is_trading_day(paper_start)
+        if ok is None:
+            return None
+        f = paper_start if ok else next_session(paper_start, is_trading_day)
+    for _ in range(200):  # a quarter is about 63 sessions
+        if f is None:
+            return None
+        prev = previous_session(f, is_trading_day)
+        sig = is_signal_day(prev, cadence, is_trading_day) if prev is not None else None
+        if sig is None:
+            return None
+        if sig:
+            return f
+        f = next_session(f, is_trading_day)
+    return None
+
+
+def group_cadence(study: LabStudy) -> Optional[str]:
+    """The cadence of the group's arms (one per group), or None when unknown."""
+    from execution.lab_sleeves import CADENCE
+
+    found = {CADENCE.get(sid) for sid in study.sleeve_ids()}
+    return found.pop() if len(found) == 1 and None not in found else None
+
+
 # ---------------------------------------------------------------------------
 # Deciding
 # ---------------------------------------------------------------------------
@@ -468,7 +511,16 @@ def _decide_group(output_dir: Path, group: str, *, pinned_end: date, now_utc: da
                             "the start cannot be set, so it is not decided",
                             push=_push_once(output_dir, f"read_date:{group}")))
         return
-    start = group_start(rd, paper_start, is_trading_day)
+    after_freeze = study.start_rule == START_AFTER_FREEZE_RULE
+    if after_freeze:
+        cadence = group_cadence(study)
+        if cadence is None:
+            events.append(Event("error", group, "its arms have no single cadence; the start cannot be set",
+                                push=_push_once(output_dir, f"cadence:{group}")))
+            return
+        start = first_fill_after(rd, paper_start, cadence, is_trading_day)
+    else:
+        start = group_start(rd, paper_start, is_trading_day)
     decide_on = previous_session(start, is_trading_day) if start is not None else None
     if start is None or decide_on is None:
         events.append(Event("error", group, "NYSE holiday calendar unavailable; not decided",
@@ -512,7 +564,9 @@ def _decide_group(output_dir: Path, group: str, *, pinned_end: date, now_utc: da
         "read_date": rd.isoformat(),
         "read_date_source": rd_source,
         "start": start.isoformat(),
-        "start_rule": ("PAPER_LAB_START_DATE (read before it)" if rd < paper_start
+        "start_rule": (("the first fill after the read froze, never before PAPER_LAB_START_DATE "
+                        "(operator decision 3, 2026-11-30)") if after_freeze
+                       else "PAPER_LAB_START_DATE (read before it)" if rd < paper_start
                        else "first NYSE session of the month after the read (dates-move rule)"),
         "sleeves": {a.arm: f"lab/{group}/{a.arm}" for a in study.arms},
         "arms": arms,
@@ -527,6 +581,9 @@ def _decide_group(output_dir: Path, group: str, *, pinned_end: date, now_utc: da
             **_guard_info(guards, group),
         },
     }
+    if after_freeze:
+        rec["fidelity_read"], rec["edge_read"] = reads_from_start(start)
+        rec["reads_rule"] = "the registered reads moved by the actual start's offset (dates-move rule)"
     if lab_files.write_once_json(path, rec):
         events.append(Event("decided", group,
                             f"{group} {'paper trades from ' + start.isoformat() if trades else 'does not paper trade'}"
@@ -536,6 +593,18 @@ def _decide_group(output_dir: Path, group: str, *, pinned_end: date, now_utc: da
 # ---------------------------------------------------------------------------
 # What trades (derived from the write-once files)
 # ---------------------------------------------------------------------------
+
+def decided_groups(output_dir: Path) -> Dict[str, Dict[str, Any]]:
+    """``{group: {"trades", "start", "fidelity_read", "edge_read", "reason"}}``
+    for every decided live group (read-only; an unreadable record is left out)."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for group in LIVE_GROUPS:
+        rec = read_record(group_path(output_dir, group))
+        if rec is None:
+            continue
+        out[group] = {k: rec.get(k) for k in ("trades", "start", "fidelity_read", "edge_read", "reason")}
+    return out
+
 
 @dataclass(frozen=True)
 class TradingSleeve:

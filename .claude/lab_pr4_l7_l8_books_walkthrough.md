@@ -32,20 +32,35 @@
 See the commit message / report: targeted tests and `scripts/local_ci.py --profile quick`.
 
 ## How to run on the Mac
-Dry runs (nothing frozen), reusing the scheduler's 2026-11-27 caches:
+Do **not** run the L7 or L8 read (with or without `--freeze`) before it freezes: that computes the
+group's returns before the pre-registered read, and with the scheduler's cache paths it would also
+write into the scheduler's cache. The nightly scheduler freezes both reads on its first pass after
+merge. The only pre-merge run is L8's point-in-time check (`--coverage-only`, no return computed)
+on copies of the caches in an isolated folder; the exact command is in the PR body.
 
-    python -m scripts.lab_backtest --study l7 --end 2026-11-27 \
-      --candidates-file ~/.stockpy_local/output/lab_studies/lab_candidates.txt \
-      --exclude-file ~/.stockpy_local/output/lab_studies/lab_exclusions.txt \
-      --bars-cache ~/.stockpy_local/lab_caches/scheduler/from2004_bars_2026-11-27.pkl \
-      --events-cache ~/.stockpy_local/lab_caches/scheduler/l7_events_2026-11-27.pkl
-
-    python -m scripts.lab_backtest --study l8 --end 2026-11-27 \
-      --candidates-file ~/.stockpy_local/output/lab_studies/lab_candidates.txt \
-      --exclude-file ~/.stockpy_local/output/lab_studies/lab_exclusions.txt \
-      --bars-cache ~/.stockpy_local/lab_caches/scheduler/from2009_bars_2026-11-27.pkl \
-      --facts-cache ~/.stockpy_local/lab_caches/scheduler/l8_facts_2026-11-27.pkl \
-      --mcap-cache ~/.stockpy_local/lab_caches/scheduler/l8_mcaps_2026-11-27.pkl
-
-The frozen reads are made by the nightly scheduler (`python -m scripts.lab_scheduler`), which
-adds `--freeze` and `--guard-window-start`.
+## Follow-up, 2026-11-30 (later): operator decisions 3 and 4, review fixes
+- **Start (decision 3).** `execution/lab_registry.py`: L7 and L8 carry `START_AFTER_FREEZE_RULE`
+  and no planned dates; `reads_from_start(start)` moves the registered 2027-04-01 / 2028-01-03 by
+  `start - 2027-01-04`. `execution/lab_eligibility.py::first_fill_after` gives the first fill day
+  of the group's cadence after the read date (never before `PAPER_LAB_START_DATE`); the record
+  carries `fidelity_read` / `edge_read`; `decided_groups()` feeds `pilots/lab_scoreboard.py`
+  (payload `lab_decided`); `pilots/experiments.py` rows say "set when decided". The builder's
+  first fill buys the book open that day.
+- **Fail closed (4(a)).** `scripts/lab_backtest.py`: `fetch_failures`, `report["fetch"]`,
+  `_refuse_freeze` before any return (exit `FREEZE_REFUSED_EXIT` = 3), `edgar_fetch_value_facts`
+  returns `None` on a failure and `{}` only for "no facts"; `scripts/lab_scheduler.py::
+  log_freeze_refused` (guard-log `"<file> freeze refused"`, an error push, retried);
+  `scripts/lab_sleeve_build.py::FetchIncomplete` (no L7/L8 target on such a night).
+- **PIT check (4(b)).** `validation/lab_value.py::mv_check_by_year`, `pit_verdict`, `PIT_*`;
+  `--coverage-table`; thresholds in `l8_value.md` written before any run.
+- **Exploratory (4(c)).** `lab_events.split_check(bounded=True)`,
+  `lab_backtest.bounded_split_d_t` -> `exploratory.d_t_bounded_split_flag`.
+- **Snapshots from merge (4(d)).** `SleeveBuilder.snapshot_l7_estimates` on every pass (all
+  candidates, the reads' cache name), until L7 is decided not to trade.
+- **Review.** lr004/lr028 (ET date + actual guard), lr008/lr022 (event books compared with the
+  frozen book going in: `catch_up` targets), lr010 (rehearsal `symbol_cache_dir`), lr011 (freeze
+  needs gate and registered start, L7/L8), lr012 (write-once freeze), lr025-lr027 tests;
+  lr005/lr029 disclosed in the L7 note; lr006/lr013 (draft-note UTC date) left to
+  `lab-live-review-fixes`, which owns the scheduler's ET dates.
+- **Webapp.** `webapp/src/api/mock.ts`: L7/L8 scoreboard rows have no read date until decided
+  (honest fixture); no type change.

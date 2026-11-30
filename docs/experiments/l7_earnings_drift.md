@@ -3,8 +3,8 @@
 Status: registered 2026-11-25 (operator decision of 2026-11-25, recorded in
 [lab_README.md](lab_README.md)). **The backtest window is not fixed yet:
 it is set by a coverage-only pass, by the rule below, before any return is
-computed.** Backtest in phase 1; paper trading starts 2027-01-04 only if both
-arms pass the gate. Shared lab rules: [lab_README.md](lab_README.md).
+computed.** Backtest in phase 1; paper trading starts only if both arms pass
+the gate, at the first fill after the read freezes (dated note of 2026-11-30, later). Shared lab rules: [lab_README.md](lab_README.md).
 Template: [README.md](README.md).
 
 ## Question
@@ -361,6 +361,61 @@ Rules fixed now, from those findings:
   10. **Trading days.** The arms trade on any session their set changes (cadence "event"); the
       builder writes a "no change" record for every other session, so a quiet day is never read as
       a missing target.
-  11. **Start.** Unchanged: 2027-01-04 if the read is frozen before then and both arms pass the
-      gate, else the dates-move rule. The scheduler freezes the read on its first nightly pass
-      after this code is merged.
+  11. **Start.** Replaced by the note below (operator decision 3, 2026-11-30, later): the group
+      starts at its first fill after its read freezes and passes, not on 2027-01-04. The scheduler
+      freezes the read on its first nightly pass after this code is merged.
+- 2026-11-30, later (operator decisions 3 and 4 of 2026-11-30 and the independent review of lab
+  plan PR 4, before any return of this group was computed and before the read froze; items 1 to
+  10 of the note above stand, item 11 is replaced by item 1 here).
+  1. **Start (decision 3).** L7 starts paper trading at its first fill after its backtest read
+     freezes and passes the gate, as L1, L3, L5 and L6 did, never before `PAPER_LAB_START_DATE`.
+     L7's cadence is "event", so that is the first NYSE session after the ET date of the read's
+     `"l7_earnings_drift frozen"` guard-log line. The group
+     starts paper trading at its first fill after its backtest read freezes and passes the gate;
+     its fidelity and edge reads move from the registered dates by the same amount
+     (`execution/lab_registry.py::START_AFTER_FREEZE_RULE`): the registered 2027-04-01 and
+     2028-01-03 move by the actual start minus 2027-01-04 (`reads_from_start`). The eligibility
+     record carries the start and both read dates (`execution/lab_eligibility.py::first_fill_after`);
+     the Experiments screen and the scoreboard show them once it is decided. This replaces
+     "Unchanged: 2027-01-04" above. The first fill buys the book the backtest holds that day, even
+     when its set does not change on that session.
+  2. **No read is frozen on a partial fetch (decision 4(a); review lr009/lr024).** `--freeze`
+     refuses, with nothing written and no return computed, when any member's FMP `/earnings` fetch
+     failed (`None`, as distinct from FMP's real empty list); the scheduler logs a
+     `"l7_earnings_drift freeze refused"` guard-log line (never `"frozen"`, so no read date is set)
+     and retries on its next pass. Every L7 read records `fetch.events` (requested, failed, the
+     failed symbols). A frozen read also needs the gate and the registered 2004-01-01 data start
+     (review lr011).
+  3. **No live target from a partial fetch (decision 4(a); review lr007/lr023).** On a night when
+     any member's `/earnings` fetch failed the builder writes no L7 target (an error, retried next
+     pass), so a failed fetch is never read as "no events" and never freezes a spurious sell.
+  4. **Exploratory, not gating (decision 4(c)).** The read also reports
+     `exploratory.d_t_bounded_split_flag`: the same books and window with the split check bounded
+     to sqrt(f) < EPS ratio < f * sqrt(f) (for a reverse split, the mirror), so a large real
+     earnings change across a split (PDS 2005, UGI 2005) keeps its pre-split events. It never
+     gates, never replaces the registered flag and decides nothing.
+  5. **Estimate snapshots start at merge (decision 4(d)).** The sleeve builder snapshots
+     pre-report estimates on every nightly pass from the first one after this code is merged, for
+     every candidate name, whatever L7's eligibility, until L7 is decided not to trade. So every
+     report from L7's start on has its estimate seen before the report.
+  6. **"While the report is ahead" (review lr004/lr028).** An entry is written or updated only
+     when the event date is after both the last finished session and the pass's own ET calendar
+     date, and FMP's row has no EPS actual yet. A pass during or after the report day, or a row
+     that already carries its actual, never touches it.
+  7. **A late EPS actual is caught up, counted (review lr008/lr022; chosen and registered here).**
+     An event whose actual reaches FMP after the nightly pass that built its entry day's target is
+     not dropped: each fill session's target is the book the recomputed schedule holds that day,
+     compared with the book the frozen targets hold going in. When they differ the session gets a
+     real target, flagged `catch_up` with the names added and removed (and pushed), so the late
+     name enters one or more sessions late and leaves on its registered exit day; when they match
+     it gets a "no change" record. No grace window is needed: a late name can be caught up only
+     while its 60-session hold is open. The number of catch-up fills and the names in them are
+     reported at the fidelity read. A Saturday or holiday report (review lr029) is the same case:
+     the pass that builds the next session's target runs at 02:30 ET, before such a report is
+     published, so it enters one session late by catch-up; setting the live `as_of` later would
+     not help, the row is not there yet.
+  8. **Disclosed, not fixed (review lr005).** A split effective after the bars' last session but
+     before the `/earnings` fetch (FMP may have restated the EPS already) scales that name's
+     surprises by the split factor for that build. Live, it lasts one night (the next build's bars
+     include the split); in the frozen read it could affect a name that split between the coverage
+     end and the freeze night. The read records the bars' end (`data.end`); no correction is made.

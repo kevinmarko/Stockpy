@@ -132,3 +132,135 @@ def test_the_l7_text_read_names_the_arms(env, capsys):  # noqa: F811
     out = capsys.readouterr().out
     assert "Primary d_t (top_surprise - all_reporters)" in out
     assert "Gate top_surprise: PASS" in out and "Gate all_reporters: PASS" in out
+
+
+# ---------------------------------------------------------------------------
+# Operator decisions of 2026-11-30 and the review findings (lr009, lr011,
+# lr012, lr024): a read is never frozen on a partial vendor fetch, with no
+# gate, or on a non-registered window; the freeze is write-once.
+# ---------------------------------------------------------------------------
+
+def _freeze_argv(env, study, *extra):  # noqa: F811
+    return ["--study", study, "--end", "2018-06-30", "--db", str(env["db"]), "--exclude-file",
+            str(env["exclude"]), "--output-dir", str(env["out"]), "--freeze", "--json", *extra]
+
+
+def _freeze(env, study, *extra, **kw):  # noqa: F811
+    kw.setdefault("events_fetch", DriftEvents())
+    kw.setdefault("value_facts_fetch", FakeValueFacts())
+    kw.setdefault("mcap_fetch", FakeMcaps(env["fetch"], NAMES))
+    return bt.main(_freeze_argv(env, study, *extra), fetch=env["fetch"], harness_cls=FakeHarness,
+                   sector_of=_sectors(), peer_groups_fn=_groups, **kw)
+
+
+@pytest.mark.parametrize("study, kw", [
+    ("l7", lambda env: {"events_fetch": DriftEvents(fail={"S03"})}),
+    ("l8", lambda env: {"mcap_fetch": lambda s, a, b: None if s == "S03" else FakeMcaps(env["fetch"], NAMES)(s, a, b)}),
+    ("l8", lambda env: {"value_facts_fetch": lambda s: None if s == "S03" else FakeValueFacts()(s)}),
+])
+def test_a_freeze_with_a_failed_member_fetch_is_refused_and_writes_nothing(env, capsys, study, kw):  # noqa: F811
+    FakeHarness.instances.clear()
+    code = _freeze(env, study, **kw(env))
+    out = capsys.readouterr()
+    assert code == bt.FREEZE_REFUSED_EXIT
+    assert not le.frozen_read_path(env["out"], bt.STUDY_FILES[study]).exists()
+    refused = json.loads(out.out)
+    assert refused["freeze_refused"] is True
+    assert any(v["failed"] == 1 and v["failed_symbols"] == ["S03"] for v in refused["fetch"].values())
+    assert "refused" in out.err
+    assert FakeHarness.instances == []          # no return and no gate was computed
+    # The next run, whose fetches all succeed, freezes.
+    assert _freeze(env, study) == 2
+    assert le.frozen_read_path(env["out"], bt.STUDY_FILES[study]).exists()
+
+
+def test_every_l7_and_l8_read_records_its_fetch_failures(env, capsys):  # noqa: F811
+    _, rep7 = _read(env, capsys, "l7", events_fetch=DriftEvents(fail={"S05"}))
+    assert rep7["fetch"]["events"]["failed"] == 1 and rep7["fetch"]["events"]["failed_symbols"] == ["S05"]
+    _, rep8 = _read(env, capsys, "l8")
+    assert rep8["fetch"]["market_caps"]["failed"] == 0 and rep8["fetch"]["facts"]["failed"] == 0
+    assert rep8["fetch"]["market_caps"]["requested"] > 0
+
+
+def test_a_real_empty_vendor_answer_is_not_a_failure(env, capsys):  # noqa: F811
+    # FMP listing no market values ([]) is an answer (no_mv_check), not a failed fetch.
+    code = _freeze(env, "l8", mcap_fetch=FakeMcaps(env["fetch"], NAMES, missing={"S03"}))
+    capsys.readouterr()
+    assert code == 2 and le.frozen_read_path(env["out"], "l8_value").exists()
+
+
+@pytest.mark.parametrize("extra", [("--no-gate",), ("--start", "2015-01-01")])
+@pytest.mark.parametrize("study", ["l7", "l8"])
+def test_a_freeze_must_be_gated_and_on_the_registered_window(env, capsys, study, extra):  # noqa: F811
+    assert _freeze(env, study, *extra) == 1
+    assert "frozen read" in capsys.readouterr().err
+    assert not le.frozen_read_path(env["out"], bt.STUDY_FILES[study]).exists()
+
+
+def test_freeze_is_write_once_even_when_a_concurrent_freeze_wins_the_race(tmp_path, monkeypatch):
+    path = tmp_path / "lab_studies" / "x_backtest.json"
+    bt.freeze({"study": "first"}, path)
+    # Simulate the race: the existence check misses the other process's file.
+    monkeypatch.setattr(type(path), "exists", lambda self: False)
+    with pytest.raises(FileExistsError):
+        bt.freeze({"study": "second"}, path)
+    assert json.loads(path.read_text())["study"] == "first"
+
+
+def test_the_l7_read_carries_an_exploratory_non_gating_bounded_split_d_t(env, capsys):  # noqa: F811
+    _, rep = _read(env, capsys, "l7", events_fetch=DriftEvents())
+    b = rep["exploratory"]["d_t_bounded_split_flag"]
+    assert b["exploratory"] is True and b["gating"] is False
+    assert "sqrt(f) < EPS ratio < f*sqrt(f)" in b["rule"]
+    assert "d_t" in b and b["comparison_start"] == rep["comparison_start"]
+    assert set(rep["gate"]) == {"top_surprise", "all_reporters"}   # the gate is unchanged
+
+
+def test_l8_coverage_only_writes_the_market_value_table_with_isolated_caches(env, capsys, tmp_path):  # noqa: F811
+    iso = tmp_path / "isolated"
+    table = iso / "l8_mv_by_year.csv"
+    code = _main(env, "l8", "--coverage-only", "--json", "--bars-cache", str(iso / "bars.pkl"),
+                 "--facts-cache", str(iso / "facts.pkl"), "--mcap-cache", str(iso / "mcaps.pkl"),
+                 "--coverage-table", str(table),
+                 mcap_fetch=FakeMcaps(env["fetch"], NAMES, factor={"S04": 1000.0}))
+    out = capsys.readouterr().out
+    assert code in (0, 2)
+    rep = json.loads(out[: out.rindex("}") + 1])
+    years = rep["mv_check_by_year"]
+    assert years and all({"checked", "mismatch_rate", "no_mv_check_rate", "median_abs_log_mv"} <= set(r)
+                         for r in years)
+    assert all("abs_log_mv_ratios" not in r for r in rep["coverage_by_rebalance"])
+    assert rep["pit_check"]["verdict"] in ("pass", "abort", "bring_to_operator", "unmeasurable")
+    text = table.read_text()
+    assert text.splitlines()[0].startswith("year,rebalances,checked,mv_mismatch,mismatch_rate")
+    assert "verdict," in text
+    assert sorted(p.name for p in iso.iterdir()) == ["bars.pkl", "facts.pkl", "l8_mv_by_year.csv", "mcaps.pkl"]
+
+
+def test_coverage_table_is_for_l8_coverage_only(env, capsys, tmp_path):  # noqa: F811
+    assert _main(env, "l8", "--coverage-table", str(tmp_path / "t.csv")) == 1
+    assert _main(env, "l7", "--coverage-only", "--coverage-table", str(tmp_path / "t.csv")) == 1
+
+
+def test_edgar_value_facts_tell_a_failure_from_no_facts(monkeypatch):
+    import urllib.error
+
+    from data import edgar_fundamentals as ef
+
+    monkeypatch.setattr(ef, "_cik_cache", {"AAA": "0000000001"})
+    monkeypatch.setattr(ef, "get_cik", lambda s: ef._cik_cache.get(s))
+
+    def http(code):
+        def get(url):
+            raise urllib.error.HTTPError(url, code, "x", {}, None)
+        return get
+
+    monkeypatch.setattr(ef, "_http_get", http(404))
+    assert bt.edgar_fetch_value_facts("AAA") == {}              # EDGAR has none: an answer
+    assert bt.edgar_fetch_value_facts("ZZZ") == {}              # not in the loaded map: an answer
+    monkeypatch.setattr(ef, "_http_get", http(503))
+    assert bt.edgar_fetch_value_facts("AAA") is None            # a failure, retried
+    monkeypatch.setattr(ef, "_http_get", lambda url: (_ for _ in ()).throw(OSError("reset")))
+    assert bt.edgar_fetch_value_facts("AAA") is None
+    monkeypatch.setattr(ef, "_cik_cache", {})
+    assert bt.edgar_fetch_value_facts("AAA") is None            # the ticker map did not load

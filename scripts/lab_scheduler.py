@@ -363,6 +363,9 @@ class Scheduler:
             return False
         code, rep, _ = self.run(argv)
         if not self.read_path(study).exists():
+            if code == bt.FREEZE_REFUSED_EXIT:
+                self.log_freeze_refused(study, rep or {})
+                return False
             self.emit(Event(study, "error", f"the read did not freeze (exit {code}); retried next pass"))
             return False
         self.emit(Event(study, "read_frozen", read_summary(rep or {}), str(self.read_path(study))))
@@ -375,6 +378,23 @@ class Scheduler:
         except Exception as exc:  # noqa: BLE001 -- finish_group logs it again if this failed
             logger.error("%s: guard log line at freeze failed: %s", study, exc, exc_info=True)
         return True
+
+    def log_freeze_refused(self, study: str, rep: Dict[str, Any]) -> None:
+        """Operator decision 4(a), 2026-11-30: ``lab_backtest`` refused to freeze
+        an L7/L8 read because a member's vendor fetch failed. One guards-log line
+        ``"<file> freeze refused"`` (never ``"<file> frozen"``, so no read date is
+        set) and one error push; retried on the next pass."""
+        fetch = rep.get("fetch") if isinstance(rep.get("fetch"), dict) else {}
+        counts = {k: {"requested": v.get("requested"), "failed": v.get("failed")}
+                  for k, v in fetch.items() if isinstance(v, dict)}
+        detail = "; ".join(f"{k} {v['failed']} of {v['requested']} failed" for k, v in counts.items()) or "unknown"
+        if not self.dry_run:
+            self.studies_dir.mkdir(parents=True, exist_ok=True)
+            with open(self.studies_dir / LOG_FILE, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"at": self.now_utc.isoformat(), "trigger": f"{file_name(study)} freeze refused",
+                                     "fetch": counts}, sort_keys=True) + "\n")
+        self.emit(Event(study, "error", f"freeze refused: a member's vendor fetch failed ({detail}); nothing "
+                                        "frozen, retried next pass"))
 
     def has_trigger(self, trigger: str) -> bool:
         """Whether the guard log already holds a line with ``trigger``."""

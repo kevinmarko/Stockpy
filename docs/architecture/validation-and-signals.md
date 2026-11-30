@@ -114,4 +114,13 @@ passes it as `l8_mcaps_<end>.pkl`. The scheduler now writes a group's `"<group> 
 line (its read date) in the pass that froze the read, independent of L9's window. Live: families
 `l7` (cadence `event`, "no change" target records, pre-event estimate snapshots under
 `OUTPUT_DIR/lab_sleeves/l7_estimates/`) and `l8` (quarterly) in `scripts/lab_sleeve_build.py`.
+Operator decisions of 2026-11-30 (later): `--freeze` of L7/L8 refuses (exit
+`FREEZE_REFUSED_EXIT` = 3, nothing written, no return computed) while any member's fetch failed,
+and the scheduler logs `"<group> freeze refused"` and retries; each read records `fetch` counts;
+`--freeze` needs the gate and the registered `--start`; `freeze()` is write-once (temp file +
+hard link). L7's read adds `exploratory.d_t_bounded_split_flag` (`lab_events.split_check(...,
+bounded=True)`: sqrt(f) < ratio < f*sqrt(f)), never gating. L8's reads add `mv_check_by_year` and
+`pit_check` (`lab_value.mv_check_by_year` / `pit_verdict`, thresholds `PIT_*` registered in
+`l8_value.md` before the run); `--coverage-only --coverage-table CSV` writes the table for the
+point-in-time check of FMP's market value history.
 Rules: the 2026-11-30 notes in `docs/experiments/l7_earnings_drift.md` and `l8_value.md`.

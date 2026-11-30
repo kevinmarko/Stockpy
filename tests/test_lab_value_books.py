@@ -178,3 +178,90 @@ def test_the_comparison_starts_at_the_first_fill_on_or_after_the_study_start():
     # The synthetic calendar is every weekday, so 2017-01-02 is a session.
     assert built["comparison_start"] == pd.Timestamp("2017-01-02")
     assert built["books"]["cheap"].returns.loc["2017-01-03":].notna().all()
+
+
+# ---------------------------------------------------------------------------
+# The point-in-time check of FMP's market value history (operator decision
+# 4(b), 2026-11-30; thresholds pre-registered in l8_value.md before any run).
+# ---------------------------------------------------------------------------
+
+def _cov_rows(spec):
+    """spec: {year: (abs_log_list, ok, mismatch, no_mv)} -> coverage rows (one rebalance a year)."""
+    return [{"signal_day": f"{y}-12-31", "ok": ok, "mv_mismatch": mm, "no_mv_check": nm,
+             "abs_log_mv_ratios": list(logs)} for y, (logs, ok, mm, nm) in sorted(spec.items())]
+
+
+def _flat(level, n=100):
+    return [level] * n
+
+
+def test_pit_thresholds_are_the_pre_registered_numbers():
+    assert lv.PIT_EARLY_YEARS == (2010, 2014) and lv.PIT_LATE_FROM == 2021
+    assert lv.PIT_MEDIAN_RATIO_MAX == 2.0 and lv.PIT_MEDIAN_FLOOR == 0.02
+    assert lv.PIT_MISMATCH_RATE_MAX == 0.05 and lv.PIT_NO_MV_RATE_MAX == 0.10
+
+
+def test_a_flat_gap_passes_the_pit_check():
+    rows = _cov_rows({y: (_flat(0.03), 100, 1, 2) for y in range(2010, 2027)})
+    v = lv.pit_verdict(rows)
+    assert v["verdict"] == "pass" and v["early_median"] == pytest.approx(0.03)
+    table = lv.mv_check_by_year(rows)
+    assert [r["year"] for r in table] == list(range(2010, 2027))
+    r = table[0]
+    assert r["checked"] == 101 and r["mismatch_rate"] == pytest.approx(1 / 101)
+    assert r["no_mv_check_rate"] == pytest.approx(2 / 103) and r["median_abs_log_mv"] == pytest.approx(0.03)
+
+
+def test_a_gap_growing_into_earlier_years_aborts():
+    spec = {y: (_flat(0.10 if y <= 2014 else 0.03), 100, 1, 0) for y in range(2010, 2027)}
+    v = lv.pit_verdict(_cov_rows(spec))
+    assert v["verdict"] == "abort" and any(r.startswith("A:") for r in v["reasons"])
+
+
+def test_the_floor_keeps_tiny_medians_from_tripping_the_ratio_test():
+    spec = {y: (_flat(0.015 if y <= 2014 else 0.005), 100, 0, 0) for y in range(2010, 2027)}
+    assert lv.pit_verdict(_cov_rows(spec))["verdict"] == "pass"
+
+
+def test_one_years_mismatch_rate_above_five_percent_aborts():
+    spec = {y: (_flat(0.03), 100, (6 if y == 2012 else 1), 0) for y in range(2010, 2027)}
+    v = lv.pit_verdict(_cov_rows(spec))
+    assert v["verdict"] == "abort" and any(r.startswith("B: 2012") for r in v["reasons"])
+    spec[2012] = (_flat(0.03), 100, 5, 0)      # 5 / 105 = 4.8%: under the bar
+    assert lv.pit_verdict(_cov_rows(spec))["verdict"] == "pass"
+
+
+def test_thin_fmp_coverage_alone_is_brought_to_the_operator_not_aborted():
+    spec = {y: (_flat(0.03), 100, 1, (20 if y == 2011 else 0)) for y in range(2010, 2027)}
+    v = lv.pit_verdict(_cov_rows(spec))
+    assert v["verdict"] == "bring_to_operator" and v["reasons"][0].startswith("C: 2011")
+
+
+def test_no_market_values_in_a_period_is_unmeasurable_never_a_pass():
+    spec = {y: (_flat(0.03), 100, 1, 0) for y in range(2021, 2027)}
+    assert lv.pit_verdict(_cov_rows(spec))["verdict"] == "unmeasurable"
+    assert lv.pit_verdict([])["verdict"] == "unmeasurable"
+
+
+def test_l8_coverage_carries_each_checked_names_log_ratio():
+    cal = pd.bdate_range("2014-01-02", "2016-12-30")
+    names = [f"N{i}" for i in range(6)]
+    raw = pd.DataFrame({n: np.full(len(cal), 10.0) for n in names}, index=cal)
+    facts = {}
+    for n in names:
+        ni = [{"start": f"{y}-01-01", "end": f"{y}-12-31", "val": 1e6, "filed": f"{y + 1}-02-14",
+               "form": "10-K", "accn": f"a{y}"} for y in range(2013, 2016)]
+        sh = [{"end": f"{y + 1}-02-01", "val": 1e6, "filed": f"{y + 1}-02-14", "form": "10-K",
+               "accn": f"a{y}"} for y in range(2013, 2016)]
+        facts[n] = {"facts": {"us-gaap": {"NetIncomeLoss": {"units": {"USD": ni}}},
+                              "dei": {"EntityCommonStockSharesOutstanding": {"units": {"shares": sh}}}}}
+    # FMP's value is 1.1x the filing value for every name: |ln| = ln(1.1).
+    mc = {n: pd.Series(1.1e7, index=cal) for n in names}
+    uni = {pd.Timestamp("2015-12-31"): tuple(names)}
+    rows = lv.l8_coverage(raw, raw, uni, facts, {n: "s" for n in names}, market_caps=mc,
+                                 peer_groups_fn=lambda m: {"s": list(m)})
+    assert rows[0]["abs_log_mv_ratios"] == [pytest.approx(np.log(1.1), abs=1e-6)] * 6
+    assert lv.mv_check_by_year(rows)[0]["median_abs_log_mv"] == pytest.approx(np.log(1.1), abs=1e-6)
+    # Without market values there is no ratio list (and no screen).
+    assert "abs_log_mv_ratios" not in lv.l8_coverage(raw, raw, uni, facts, {n: "s" for n in names},
+                                                            peer_groups_fn=lambda m: {"s": list(m)})[0]

@@ -398,8 +398,10 @@ def value_inputs_asof(facts: Mapping[str, Optional[Mapping[str, Any]]], raw_clos
                                     check_market_value=market_caps is not None)
         except Exception as exc:  # noqa: BLE001 -- one bad filer never stops the pass
             r = {"ep": float("nan"), "status": "error", "error": str(exc)}
-        rows[sym] = {"ep": r["ep"], "status": r["status"]}
-    return pd.DataFrame.from_dict(rows, orient="index", columns=["ep", "status"])
+        ratio = r.get("mv_ratio")
+        rows[sym] = {"ep": r["ep"], "status": r["status"],
+                     "mv_ratio": float(ratio) if ratio is not None else float("nan")}
+    return pd.DataFrame.from_dict(rows, orient="index", columns=["ep", "status", "mv_ratio"])
 
 
 # ---------------------------------------------------------------------------
@@ -465,8 +467,113 @@ def l8_coverage(raw_close: pd.DataFrame, adj_close: pd.DataFrame,
         row["multi_class_names"] = sorted(inputs.index[inputs["status"] == "multi_class"])
         row["ifrs_no_dei_names"] = sorted(inputs.index[inputs["status"] == "ifrs_no_dei_shares"])
         row["mv_mismatch_names"] = sorted(inputs.index[inputs["status"] == "mv_mismatch"])
+        if market_caps is not None:
+            # The point-in-time check of FMP's market value history (l8_value.md,
+            # dated note of 2026-11-30, later): |ln(filing MV / FMP MV)| of every
+            # name that reached the cross-check with an FMP value.
+            r = inputs["mv_ratio"].to_numpy(dtype=float)
+            r = r[np.isfinite(r) & (r > 0)]
+            row["abs_log_mv_ratios"] = [round(float(x), 6) for x in np.abs(np.log(r))]
         rows.append(row)
     return rows
+
+
+#: The pre-registered abort thresholds for the point-in-time check of FMP's
+#: market value history (l8_value.md, dated note of 2026-11-30, later; written
+#: before the check was run). FMP's history is "not point in time" when the
+#: filing-vs-FMP gap grows into earlier years.
+PIT_EARLY_YEARS: Tuple[int, int] = (2010, 2014)
+PIT_LATE_FROM: int = 2021
+PIT_MEDIAN_RATIO_MAX: float = 2.0       # early median |ln| over late median |ln|
+PIT_MEDIAN_FLOOR: float = 0.02          # an early median below 2% never trips the ratio test
+PIT_MISMATCH_RATE_MAX: float = 0.05     # any year: mv_mismatch / names checked
+PIT_NO_MV_RATE_MAX: float = 0.10        # any year: no_mv_check / names reaching the screen (coverage)
+
+
+def mv_check_by_year(coverage: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """Per year, pooled over its rebalances: names checked against FMP
+    (``ok`` + ``mv_mismatch``), ``no_mv_check``, the mismatch rate among the
+    checked, the no-check rate among the names reaching the screen, and the
+    median and 90th percentile of |ln(filing MV / FMP MV)|. Empty when the
+    coverage was built without market values."""
+    by: Dict[int, Dict[str, Any]] = {}
+    for r in coverage:
+        if "abs_log_mv_ratios" not in r:
+            continue
+        y = int(str(r["signal_day"])[:4])
+        acc = by.setdefault(y, {"year": y, "rebalances": 0, "checked": 0, "mv_mismatch": 0, "no_mv_check": 0,
+                                "_logs": []})
+        acc["rebalances"] += 1
+        acc["checked"] += int(r.get("ok", 0)) + int(r.get("mv_mismatch", 0))
+        acc["mv_mismatch"] += int(r.get("mv_mismatch", 0))
+        acc["no_mv_check"] += int(r.get("no_mv_check", 0))
+        acc["_logs"].extend(r["abs_log_mv_ratios"])
+    out: List[Dict[str, Any]] = []
+    for y in sorted(by):
+        acc = by.pop(y)
+        logs = np.asarray(acc.pop("_logs"), dtype=float)
+        reaching = acc["checked"] + acc["no_mv_check"]
+        acc["mismatch_rate"] = acc["mv_mismatch"] / acc["checked"] if acc["checked"] else None
+        acc["no_mv_check_rate"] = acc["no_mv_check"] / reaching if reaching else None
+        acc["median_abs_log_mv"] = float(np.median(logs)) if len(logs) else None
+        acc["p90_abs_log_mv"] = float(np.quantile(logs, 0.9)) if len(logs) else None
+        acc["n_ratios"] = int(len(logs))
+        out.append(acc)
+    return out
+
+
+def pit_verdict(coverage: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """The pre-registered verdict of the point-in-time check (see the
+    ``PIT_*`` constants): ``abort`` when (A) the pooled median |ln| of
+    2010-2014 is above ``PIT_MEDIAN_FLOOR`` and more than ``PIT_MEDIAN_RATIO_MAX``
+    times the pooled median from 2021, or (B) any year's mismatch rate is above
+    ``PIT_MISMATCH_RATE_MAX``; ``bring_to_operator`` when only (C) a year's
+    no-check rate is above ``PIT_NO_MV_RATE_MAX`` (coverage, not point in
+    time); ``pass`` otherwise; ``unmeasurable`` without market values in
+    either period (never a pass)."""
+    early: List[float] = []
+    late: List[float] = []
+    for r in coverage:
+        if "abs_log_mv_ratios" not in r:
+            continue
+        y = int(str(r["signal_day"])[:4])
+        if PIT_EARLY_YEARS[0] <= y <= PIT_EARLY_YEARS[1]:
+            early.extend(r["abs_log_mv_ratios"])
+        elif y >= PIT_LATE_FROM:
+            late.extend(r["abs_log_mv_ratios"])
+    years = mv_check_by_year(coverage)
+    out: Dict[str, Any] = {
+        "thresholds": {"early_years": list(PIT_EARLY_YEARS), "late_from": PIT_LATE_FROM,
+                       "median_ratio_max": PIT_MEDIAN_RATIO_MAX, "median_floor": PIT_MEDIAN_FLOOR,
+                       "mismatch_rate_max": PIT_MISMATCH_RATE_MAX, "no_mv_check_rate_max": PIT_NO_MV_RATE_MAX},
+        "early_median": float(np.median(early)) if early else None,
+        "late_median": float(np.median(late)) if late else None,
+        "reasons": [],
+    }
+    if not early or not late:
+        out["verdict"] = "unmeasurable"
+        out["reasons"].append("no market-value cross-check in " + ("2010-2014" if not early else "2021 on"))
+        return out
+    e, lt = out["early_median"], out["late_median"]
+    if e > PIT_MEDIAN_FLOOR and e > PIT_MEDIAN_RATIO_MAX * lt:
+        out["reasons"].append(f"A: early median |ln| {e:.4f} > {PIT_MEDIAN_RATIO_MAX:g} x late {lt:.4f}")
+    for row in years:
+        if row["year"] >= PIT_EARLY_YEARS[0] and row["mismatch_rate"] is not None \
+                and row["mismatch_rate"] > PIT_MISMATCH_RATE_MAX:
+            out["reasons"].append(f"B: {row['year']} mismatch rate {row['mismatch_rate']:.2%} > "
+                                  f"{PIT_MISMATCH_RATE_MAX:.0%}")
+    coverage_flags = [f"C: {row['year']} no-check rate {row['no_mv_check_rate']:.2%} > {PIT_NO_MV_RATE_MAX:.0%}"
+                      for row in years if row["year"] >= PIT_EARLY_YEARS[0]
+                      and row["no_mv_check_rate"] is not None and row["no_mv_check_rate"] > PIT_NO_MV_RATE_MAX]
+    if out["reasons"]:
+        out["verdict"] = "abort"
+        out["reasons"].extend(coverage_flags)
+    elif coverage_flags:
+        out["verdict"] = "bring_to_operator"
+        out["reasons"] = coverage_flags
+    else:
+        out["verdict"] = "pass"
+    return out
 
 
 def coverage_by_year(coverage: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:

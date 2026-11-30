@@ -205,3 +205,84 @@ def test_an_event_on_the_last_bar_enters_on_the_appended_session():
     built = le7.l7_schedules(usable(rows, as_of=CAL[-1]), raw.reindex(cal2), adj.reindex(cal2),
                              monthly_universe())
     assert built["schedules"]["all_reporters"][nxt] == {"N00": 1.0}
+
+
+# ---------------------------------------------------------------------------
+# Review findings lr025-lr027 and decision 4(c)
+# ---------------------------------------------------------------------------
+
+def test_top_surprise_window_is_exactly_63_sessions_ending_on_the_events_own():
+    # lr025: for session 70 the window is sessions 8..70. Session 7's huge
+    # surprise is outside it, session 8's inside it.
+    ok = pd.DataFrame({"session": [7, 8, 70, 70], "surprise": [10.0, 0.02, 0.01, 0.015]})
+    flags = le7.top_surprise_flags(ok, P)
+    thr = np.quantile([0.02, 0.01, 0.015], 0.8)               # 0.018
+    assert thr == pytest.approx(0.018)
+    assert flags.tolist() == [True, False, False, False]
+    # A 62-session window (session 8 left out) would flag the 0.015 event.
+    assert 0.015 >= np.quantile([0.01, 0.015], 0.8)
+
+
+def test_top_surprise_thresholds_match_an_independent_computation():
+    rng = np.random.default_rng(11)
+    n = 600
+    ok = pd.DataFrame({"session": rng.integers(0, 400, n), "surprise": rng.normal(0.002, 0.02, n)})
+    got = le7.top_surprise_flags(ok, P).to_numpy()
+    s, d = ok["surprise"].to_numpy(), ok["session"].to_numpy()
+    want = np.array([si > 0 and si >= np.quantile(s[(d >= di - 62) & (d <= di)], 0.8) for si, di in zip(s, d)])
+    assert (got == want).all()
+    assert P.window_sessions == 63 and P.top_quantile == 0.8
+
+
+def test_membership_is_the_latest_rebuild_on_or_before_the_event_date():
+    # lr026: an event dated exactly on a rebuild day uses that rebuild.
+    cal = pd.bdate_range("2020-01-01", periods=60)
+    d0, d1 = cal[5], cal[30]
+    uni = {d0: ("A",), d1: ("B",)}
+    price = pd.DataFrame({"A": np.full(60, 10.0), "B": np.full(60, 10.0)}, index=cal)
+    ev = usable([{"symbol": "B", "event_date": d1.strftime("%Y-%m-%d"), "eps_actual": 1.1, "eps_estimated": 1.0},
+                 {"symbol": "A", "event_date": d1.strftime("%Y-%m-%d"), "eps_actual": 1.1, "eps_estimated": 1.0},
+                 {"symbol": "B", "event_date": cal[29].strftime("%Y-%m-%d"), "eps_actual": 1.1,
+                  "eps_estimated": 1.0}])
+    out = le7.event_surprises(ev, price, cal, uni)
+    st = {(r.symbol, r.event_date): r.status for r in out.itertuples()}
+    assert st[("B", d1)] == "ok"
+    assert st[("A", d1)] == "not_member"
+    assert st[("B", cal[29])] == "not_member"
+
+
+def test_a_lone_event_is_held_exactly_sixty_sessions_through_l7_schedules():
+    # lr027: entry at the session after the event, exit 60 sessions later, nothing between.
+    cal = pd.bdate_range("2020-01-01", periods=120)
+    raw = pd.DataFrame({"A": np.full(120, 10.0)}, index=cal)
+    ev = usable([{"symbol": "A", "event_date": cal[9].strftime("%Y-%m-%d"), "eps_actual": 1.5,
+                  "eps_estimated": 1.0}])
+    out = le7.l7_schedules(ev, raw, raw, {cal[0]: ("A",)})
+    for arm in ("all_reporters", "top_surprise"):
+        sch = out["schedules"][arm]
+        assert sch == {cal[10]: {"A": 1.0}, cal[70]: {}}, arm
+
+
+def test_the_bounded_split_flag_keeps_a_large_real_earnings_change():
+    # Decision 4(c), exploratory: PDS 2005 (factor 2.0, EPS ratio 14.75) is
+    # flagged by the registered rule but not by the bounded one; a ratio near
+    # the factor is flagged by both. A reverse split mirrors it.
+    cal = pd.bdate_range("2005-01-03", periods=200)
+    split_day = cal[100]
+    ev = usable([{"symbol": "X", "event_date": cal[90].strftime("%Y-%m-%d"), "eps_actual": 14.75, "eps_estimated": 1},
+                 {"symbol": "X", "event_date": cal[110].strftime("%Y-%m-%d"), "eps_actual": 1.0, "eps_estimated": 1},
+                 {"symbol": "Y", "event_date": cal[90].strftime("%Y-%m-%d"), "eps_actual": 2.1, "eps_estimated": 1},
+                 {"symbol": "Y", "event_date": cal[110].strftime("%Y-%m-%d"), "eps_actual": 1.0, "eps_estimated": 1},
+                 {"symbol": "Z", "event_date": cal[90].strftime("%Y-%m-%d"), "eps_actual": 0.24, "eps_estimated": 1},
+                 {"symbol": "Z", "event_date": cal[110].strftime("%Y-%m-%d"), "eps_actual": 1.0, "eps_estimated": 1}])
+    splits = {"X": [(split_day, 2.0)], "Y": [(split_day, 2.0)], "Z": [(split_day, 0.25)]}
+    _, reg = le7.split_check(ev, splits)
+    _, bnd = le7.split_check(ev, splits, bounded=True)
+    assert set(reg) == {"X", "Y", "Z"}
+    assert set(bnd) == {"Y", "Z"}
+    # The bound is sqrt(f) < ratio < f * sqrt(f): 2.83 for a 2-for-1.
+    edge = usable([{"symbol": "W", "event_date": cal[90].strftime("%Y-%m-%d"), "eps_actual": 2.9, "eps_estimated": 1},
+                   {"symbol": "W", "event_date": cal[110].strftime("%Y-%m-%d"), "eps_actual": 1.0,
+                    "eps_estimated": 1}])
+    assert le7.split_check(edge, {"W": [(split_day, 2.0)]}, bounded=True)[1] == {}
+    assert set(le7.split_check(edge, {"W": [(split_day, 2.0)]})[1]) == {"W"}

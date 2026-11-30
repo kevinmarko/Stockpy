@@ -346,6 +346,46 @@ def test_l8_needs_cheap_and_the_shared_equal_weight_arm(out):
     assert le.trading_sleeves(out2)["lab/l8_value/cheap"].start == PAPER_START
 
 
+def test_l7_starts_at_the_first_fill_after_its_read_freezes_and_its_reads_move_with_it(out):
+    # Operator decision 3, 2026-11-30: not the first session of the next month.
+    freeze(out, "l7_earnings_drift", all_pass("l7_earnings_drift"), frozen_on="2027-01-12T08:00:00+00:00")
+    decide(out, pinned=date(2027, 1, 11), now=datetime(2027, 1, 12, 8, tzinfo=timezone.utc))
+    assert not le.group_path(out, "l7_earnings_drift").exists()      # decided the night before the start
+    decide(out, pinned=date(2027, 1, 12), now=datetime(2027, 1, 13, 7, 30, tzinfo=timezone.utc))
+    r = rec(out, "l7_earnings_drift")
+    assert r["trades"] is True and r["start"] == "2027-01-13"
+    assert "decision 3" in r["start_rule"]
+    # The registered reads (2027-04-01, 2028-01-03 for a 2027-01-04 start) move by 9 days.
+    assert (r["fidelity_read"], r["edge_read"]) == ("2027-04-10", "2028-01-12")
+    assert le.trading_sleeves(out)["lab/l7_earnings_drift/top_surprise"].start == date(2027, 1, 13)
+
+
+def test_l8_starts_at_its_first_quarterly_fill_after_its_read_freezes(out):
+    freeze(out, "l8_value", all_pass("l8_value"), frozen_on="2027-01-12T08:00:00+00:00")
+    decide(out, pinned=date(2027, 1, 12), now=datetime(2027, 1, 13, 7, 30, tzinfo=timezone.utc))
+    assert not le.group_path(out, "l8_value").exists()
+    decide(out, pinned=date(2027, 3, 31), now=datetime(2027, 4, 1, 6, 30, tzinfo=timezone.utc))
+    r = rec(out, "l8_value")
+    assert r["trades"] is True and r["start"] == "2027-04-01"         # the fill after the March quarter end
+    assert (r["fidelity_read"], r["edge_read"]) == ("2027-06-27", "2028-03-30")
+
+
+def test_first_fill_after_never_precedes_the_paper_start_and_fails_closed():
+    assert le.first_fill_after(date(2026, 12, 10), PAPER_START, "event", weekdays) == PAPER_START
+    assert le.first_fill_after(date(2026, 12, 10), PAPER_START, "quarterly", weekdays) == PAPER_START
+    assert le.first_fill_after(date(2027, 1, 15), PAPER_START, "event", weekdays) == date(2027, 1, 18)
+    assert le.first_fill_after(date(2027, 1, 15), PAPER_START, "event", lambda d: None) is None
+
+
+def test_decided_groups_lists_each_decided_groups_start_and_reads(out):
+    freeze(out, "l7_earnings_drift", all_pass("l7_earnings_drift"), frozen_on="2027-01-12T08:00:00+00:00")
+    decide(out, pinned=date(2027, 1, 12), now=datetime(2027, 1, 13, 7, 30, tzinfo=timezone.utc))
+    got = le.decided_groups(out)
+    assert got == {"l7_earnings_drift": {"trades": True, "start": "2027-01-13", "fidelity_read": "2027-04-10",
+                                         "edge_read": "2028-01-12",
+                                         "reason": "every arm and its primary control pass the gate"}}
+
+
 def test_the_module_never_imports_scripts():
     import ast
 

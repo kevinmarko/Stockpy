@@ -1,8 +1,9 @@
 # L8: sector-neutral value (earnings yield)
 
 Status: registered 2026-11-25 (operator decision of 2026-11-25, recorded in
-[lab_README.md](lab_README.md)). Backtest in phase 1; paper trading starts
-2027-01-04 only if the treatment arm passes the gate. Shared lab rules:
+[lab_README.md](lab_README.md)). Backtest in phase 1; paper trading starts only
+if the treatment arm passes the gate, at the first fill after the read freezes
+(dated note of 2026-11-30, later). Shared lab rules:
 [lab_README.md](lab_README.md). Template: [README.md](README.md).
 
 ## Question
@@ -327,6 +328,65 @@ Anything else. Run 12 more months with no change, read again.
      bar, filing and FMP value after a cutoff and finds every earlier fill bit-identical.
   7. **Coverage.** A coverage pass run from now on applies the screen too, so its table gains the
      two statuses. The coverage frozen on 2026-11-27 is not re-run.
-  8. **Start.** Unchanged: 2027-01-04 if the read is frozen before then and cheap and the
-     equal-weight arm pass the gate, else the dates-move rule. The scheduler freezes the read on
-     its first nightly pass after this code is merged.
+  8. **Start.** Replaced by the note below (operator decision 3, 2026-11-30, later): the group
+     starts at its first fill after its read freezes and passes, not on 2027-01-04. The scheduler
+     freezes the read on its first nightly pass after this code is merged.
+- 2026-11-30, later (operator decisions 3 and 4 of 2026-11-30 and the independent review of lab
+  plan PR 4, written before the point-in-time check below was run, before any return of this
+  group was computed and before the read froze; items 1 to 7 of the note above stand, item 8 is
+  replaced by item 1 here).
+  1. **Start (decision 3).** The group
+     starts paper trading at its first fill after its backtest read freezes and passes the gate;
+     its fidelity and edge reads move from the registered dates by the same amount
+     (`execution/lab_registry.py::START_AFTER_FREEZE_RULE`). L8 is quarterly, so its first fill is
+     the session after the first quarter-end signal day after the ET date of the read's
+     `"l8_value frozen"` guard-log line, never before `PAPER_LAB_START_DATE`: a read frozen in
+     December 2026 starts on 2027-01-04, which keeps the registered fidelity read 2027-04-01 and
+     edge read 2028-01-03; a later read moves both by the same number of days
+     (`reads_from_start`). The eligibility record carries the start and both dates. This replaces
+     "Unchanged: 2027-01-04" above.
+  2. **No read is frozen on a partial fetch (decision 4(a); review lr009/lr024).** `--freeze`
+     refuses, with nothing written and no return computed, when any member's FMP market-value
+     fetch failed (`None`; FMP's real empty list is an answer, `no_mv_check`) or any member's EDGAR
+     company-facts fetch failed (the lab's fetch now returns `None` for a failed fetch, the
+     ticker map not loading, the breaker open, a 429/5xx or a transport error, and `{}` only for
+     a name EDGAR has no facts for: not in SEC's ticker map, or a 404). The scheduler logs an
+     `"l8_value freeze refused"` guard-log line (never `"frozen"`) and retries on its next pass.
+     Every L8 read records `fetch.facts` and `fetch.market_caps`. A frozen read also needs the gate
+     and the registered 2009-01-01 data start (review lr011).
+  3. **No live target from a partial fetch (decision 4(a); review lr007/lr023).** On a signal
+     night when any member's facts or market-value fetch failed, the builder writes no L8 target
+     (an error, retried next pass), so a failed fetch never becomes `no_mv_check` / `no_facts` and
+     never sells a held name.
+  4. **The point-in-time check of FMP's market value history (decision 4(b)), registered now,
+     before it is run.** The share-class screen trusts FMP's daily market value for every past
+     signal day. If FMP rebuilt that history from today's share count times the old price (not
+     point in time), the gap between the filing's market value and FMP's grows the further back
+     the signal day is, because share counts drift a few percent a year through buybacks and
+     issuance. Before this PR merges, the operator runs `scripts/lab_backtest.py --study l8
+     --coverage-only` on the real caches (copied to an isolated folder, so the scheduler's cache
+     is never written) with `--coverage-table`, which writes the cross-check by year
+     (`validation/lab_value.py::mv_check_by_year`) and this verdict (`pit_verdict`). Over the
+     names that reach the cross-check with an FMP value, per year and pooled: the median and 90th
+     percentile of |ln(filing MV / FMP MV)|, the mismatch rate (`mv_mismatch` over names checked),
+     and the no-check rate (`no_mv_check` over names reaching the screen). **Abort** and bring it to
+     the operator, with this group's read not merged, if either:
+     - **(A)** the pooled median |ln| over the signal days of 2010 to 2014 is above 0.02 and more
+       than 2 times the pooled median from 2021 on. Point in time, the gap comes from timing (a
+       share count up to about a year old against FMP's daily one) and should be about flat by
+       year; rebuilt from today's count, a 2012 value is off by roughly the decade's share drift
+       (often 10% to 30%), several times the recent gap. Two times separates the two with room for
+       noise; the 0.02 floor (a tenth of the screen's band, ln 1.25 = 0.22) keeps two tiny medians
+       from tripping it;
+     - **(B)** any year from 2010 has a mismatch rate above 5%. A point-in-time history should
+       exceed the 1.25 band only for a missed share class or a unit error, a handful of names (the
+       2026-11-27 note found that most multi-class filers have no share count at all and are "no
+       shares" before the cross-check, BRK-B being the known exception); 5% of the roughly 400
+       names checked each quarter (about 80% of 500 ranked since 2012) is about 20, well above a
+       handful and below the share a non-point-in-time history would push past 25% in its older
+       years.
+     **Bring to the operator** (not an abort: coverage, not point in time) if only **(C)** some year
+     from 2010 has a no-check rate above 10%: FMP's history would then be too thin to screen that
+     year, which shrinks the ranked universe. **Pass** otherwise; a check with no cross-check in
+     either period is "unmeasurable", never a pass. These numbers are
+     `validation/lab_value.py::PIT_*`, pinned by a test, and are not tuned after the run.

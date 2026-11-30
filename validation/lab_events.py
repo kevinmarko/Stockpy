@@ -331,8 +331,8 @@ def split_days(raw_close: pd.DataFrame, adj_close: pd.DataFrame,
     return out
 
 
-def split_check(events: pd.DataFrame, splits: Mapping[str, Sequence[Tuple[pd.Timestamp, float]]]
-                ) -> Tuple[List[Dict[str, Any]], Dict[str, pd.Timestamp]]:
+def split_check(events: pd.DataFrame, splits: Mapping[str, Sequence[Tuple[pd.Timestamp, float]]],
+                *, bounded: bool = False) -> Tuple[List[Dict[str, Any]], Dict[str, pd.Timestamp]]:
     """For every split of a name with usable ``events``: the EPS actual on
     the last usable event before the split day over that on the first usable
     event on or after it, against the split factor.
@@ -340,6 +340,14 @@ def split_check(events: pd.DataFrame, splits: Mapping[str, Sequence[Tuple[pd.Tim
     Returns one row per split and the cutoff per flagged name: the latest
     flagged split day, before which its events are not split-adjusted and
     are dropped (:func:`apply_split_cutoffs`).
+
+    The registered flag is "the ratio is nearer the factor f than 1 on a log
+    scale" (ratio beyond sqrt(f)). ``bounded=True`` is the EXPLORATORY
+    variant of operator decision 4(c), 2026-11-30: flagged only when
+    sqrt(f) < ratio < f * sqrt(f) (for a reverse split, the mirror), i.e.
+    within half a log factor of f, so a large real earnings change (PDS 2005,
+    ratio 14.75 on a 2-for-1) is not taken for an unadjusted split. It never
+    gates and never replaces the registered flag.
     """
     rows: List[Dict[str, Any]] = []
     cutoffs: Dict[str, pd.Timestamp] = {}
@@ -375,6 +383,8 @@ def split_check(events: pd.DataFrame, splits: Mapping[str, Sequence[Tuple[pd.Tim
             row["ratio"] = ratio
             lr, lf = math.log(ratio), math.log(factor)
             flagged = abs(lr - lf) < abs(lr)
+            if bounded:
+                flagged = flagged and abs(lr - lf) < abs(lf) / 2.0
             row["flagged"] = bool(flagged)
             row["status"] = "not_adjusted" if flagged else "adjusted"
             if flagged and (sym not in cutoffs or day > cutoffs[sym]):

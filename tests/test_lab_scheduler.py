@@ -185,6 +185,41 @@ def test_a_failed_l9_window_neither_blocks_nor_moves_a_groups_read_date(sched, t
     assert triggers.count("l7_earnings_drift lottery window") == 1
 
 
+def test_a_refused_freeze_logs_a_refusal_line_never_frozen_and_is_retried(sched):
+    # Operator decision 4(a), 2026-11-30: lab_backtest refuses to freeze an L7
+    # read whose member fetch failed (exit FREEZE_REFUSED_EXIT, nothing written).
+    from execution import lab_eligibility as le
+    from scripts import lab_backtest as bt
+
+    class Refuses(FakeRunner):
+        refuse = True
+
+        def __call__(self, argv):
+            if self.refuse and _flag(argv, "--study") == "l7" and "--freeze" in argv:
+                self.calls.append(list(argv))
+                print(json.dumps({"study": "l7_earnings_drift", "freeze_refused": True,
+                                  "fetch": {"events": {"requested": 500, "failed": 3, "failed_symbols": ["A"]}}}))
+                return bt.FREEZE_REFUSED_EXIT
+            return super().__call__(argv)
+
+    runner = Refuses(sched["out"])
+    events = sched["make"](runner=runner).run_pass()
+    out = sched["out"]
+    assert not lab_guards.frozen_path(out, "l7_earnings_drift").exists()
+    lines = [json.loads(x) for x in (out / "lab_studies" / ls.LOG_FILE).read_text().splitlines()]
+    refused = [x for x in lines if x["trigger"] == "l7_earnings_drift freeze refused"]
+    assert refused and refused[0]["fetch"] == {"events": {"requested": 500, "failed": 3}}
+    assert not [x for x in lines if x["trigger"] == "l7_earnings_drift frozen"]
+    assert le.read_date(out, "l7_earnings_drift") == (None, None)       # no read date was set
+    err = [e for e in events if e.study == "l7" and e.kind == "error"]
+    assert err and "freeze refused" in err[0].detail and "events 3 of 500 failed" in err[0].detail
+    # The next pass, whose fetches succeed, freezes the read and sets its date then.
+    runner.refuse = False
+    sched["make"](runner=runner, now_utc=NOW + timedelta(days=1)).run_pass()
+    assert lab_guards.frozen_path(out, "l7_earnings_drift").exists()
+    assert le.read_date(out, "l7_earnings_drift")[0] == date(2026, 12, 1)
+
+
 def test_a_second_pass_reruns_and_pushes_nothing(sched, monkeypatch):
     # About the read stage only: a start of 2026-12-01 would legitimately let the sleeve stage decide
     # the groups (and push "sleeves decided") on this second pass, so keep the start out of reach.

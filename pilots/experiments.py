@@ -995,6 +995,8 @@ def _apply_lab_registry(row: Dict[str, Any], p: Mapping[str, Any], today: Any, t
         row["eta_reason"] = f"{study} {kind} (planned; {DATES_MOVE_RULE[0].lower()}{DATES_MOVE_RULE[1:]})"
     elif reads:
         row["eta_reason"] = f"{study}: every planned read date has passed"
+    elif p.get("start_rule"):
+        row["eta_reason"] = f"{study} {p['start_rule']} (the dates are set when it is decided)"
     else:
         row["eta_reason"] = ("a shared control: it has no read of its own" if not study
                              else f"{study} plans no paper read")
@@ -1006,7 +1008,8 @@ def _apply_lab_registry(row: Dict[str, Any], p: Mapping[str, Any], today: Any, t
     elif not_started or (start and datetime.fromisoformat(start).date() > today):
         cond = p.get("paper_condition")
         row["status"] = "not_started"
-        row["status_reason"] = (f"{study}: paper from {start} {cond}" if study and cond and cond.startswith(("if", "only"))
+        row["status_reason"] = (f"{study} {p['start_rule']}, {cond}" if study and not start and p.get("start_rule")
+                                else f"{study}: paper from {start} {cond}" if study and cond and cond.startswith(("if", "only"))
                                 else f"{study}: {cond}" if study and cond
                                 else f"paper from {start}" + (f" ({status.get('reason')})" if status.get("reason") else ""))
     elif p.get("role") == ROLE_CONTROL and control is None:

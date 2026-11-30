@@ -409,13 +409,24 @@ def test_bars_that_miss_the_last_session_build_nothing(lab):
     assert not list((lab["out"] / "lab_sleeves").rglob("targets/*/*/*.json"))
 
 
-def test_nothing_is_fetched_until_a_sleeve_trades(tmp_path):
+def test_nothing_but_l7_estimates_is_fetched_until_a_sleeve_trades(tmp_path):
+    # Operator decision 4(d), 2026-11-30: L7's pre-report estimate snapshots run
+    # from the first pass after merge, before any sleeve trades. Nothing else
+    # (no bars, no facts, no market values) is fetched until a sleeve trades.
     called = []
+    cand = tmp_path / "cand.txt"
+    cand.write_text("A\nB\nSPY\n")
+    excl = tmp_path / "excl.txt"
+    excl.write_text("")
     b = sb.SleeveBuilder(output_dir=tmp_path, cache_dir=tmp_path / "c", now_utc=NIGHT,
-                         candidates_file=lambda: called.append("c"), exclusions_file=lambda: called.append("e"),
-                         fetch=lambda *a: called.append("fetch"), guards_fn=lambda _o: {})
-    assert b.run() == []
-    assert called == []
+                         candidates_file=lambda: cand, exclusions_file=lambda: excl,
+                         fetch=lambda *a: called.append("fetch"), guards_fn=lambda _o: {},
+                         value_facts_fetch=lambda s: called.append("facts"),
+                         mcap_fetch=lambda *a: called.append("mcaps"))
+    b.events_fetch = lambda sym: called.append(("events", sym)) or []
+    events = b.run()
+    assert sorted(called) == [("events", "A"), ("events", "B")]
+    assert [e.kind for e in events] == ["estimates_snapshot"] and not events[0].push
 
 
 def test_dry_run_writes_nothing(lab):

@@ -74,6 +74,12 @@ class LabStudy:
     fidelity_read: Optional[str]       # ISO date (planned; moves per DATES_MOVE_RULE)
     edge_read: Optional[str]           # ISO date
     planned_n: Optional[str]           # the doc's "Planned n" text, verbatim
+    #: None: the group starts on ``planned_start`` (moved by ``DATES_MOVE_RULE``).
+    #: ``START_AFTER_FREEZE_RULE``: it starts at its first fill after its read
+    #: freezes and passes, and its reads move from the registered dates by the
+    #: same amount (:func:`reads_from_start`); ``planned_start`` and the read
+    #: dates are then None until the start is known.
+    start_rule: Optional[str] = None
 
     def sleeve_ids(self) -> Tuple[str, ...]:
         return tuple(f"{LAB_PREFIX}{self.group}/{a.arm}" for a in self.arms)
@@ -100,6 +106,23 @@ _EDGE = "2027-11-30"
 _REGISTERED_START = "2027-01-04"
 _REGISTERED_FIDELITY = "2027-04-01"
 _REGISTERED_EDGE = "2028-01-03"
+#: Operator decision 3, 2026-11-30 (L7 and L8; each study file's dated note of that day, later):
+#: the group starts paper trading at its first fill after its backtest read freezes and passes,
+#: as L1, L3, L5 and L6 did, and its fidelity and edge reads move from the registered
+#: 2027-01-04 / 2027-04-01 / 2028-01-03 by the same amount as the actual start.
+START_AFTER_FREEZE_RULE = (
+    "starts paper trading at its first fill after its backtest read freezes and passes the gate; "
+    "its fidelity and edge reads move from the registered dates by the same amount"
+)
+
+
+def reads_from_start(start: date) -> Tuple[str, str]:
+    """``(fidelity_read, edge_read)`` for a group whose actual start is
+    ``start``: the registered dates moved by ``start - 2027-01-04``
+    (``DATES_MOVE_RULE``, applied from the actual start)."""
+    off = start - date.fromisoformat(_REGISTERED_START)
+    return ((date.fromisoformat(_REGISTERED_FIDELITY) + off).isoformat(),
+            (date.fromisoformat(_REGISTERED_EDGE) + off).isoformat())
 
 LAB_STUDIES: Tuple[LabStudy, ...] = (
     LabStudy(
@@ -159,16 +182,18 @@ LAB_STUDIES: Tuple[LabStudy, ...] = (
         STATUS_REGISTERED, "2026-11-25",
         (LabArm("all_reporters", ROLE_CONTROL), LabArm("top_surprise", ROLE_TREATMENT)),
         "lab/l7_earnings_drift/all_reporters", "only if both arms pass the gate", None,
-        _REGISTERED_START, _REGISTERED_FIDELITY, _REGISTERED_EDGE,
+        None, None, None,
         "every usable event in the coverage-set window, and 12 months of paper days",
+        start_rule=START_AFTER_FREEZE_RULE,
     ),
     LabStudy(
         "L8", "l8_value", "sector-neutral value (earnings yield)", "docs/experiments/l8_value.md",
         STATUS_REGISTERED, "2026-11-25",
         (LabArm("cheap", ROLE_TREATMENT),),
         EQUAL_WEIGHT_SLEEVE_ID, "only if the treatment arm and lab/control/equal_weight both pass the gate", None,
-        _REGISTERED_START, _REGISTERED_FIDELITY, _REGISTERED_EDGE,
+        None, None, None,
         "the 2010 to 2026 backtest, and 12 months of paper days",
+        start_rule=START_AFTER_FREEZE_RULE,
     ),
     LabStudy(
         "L9", "l9_random_lottery", "the random-strategy lottery (luck benchmark)",
@@ -211,6 +236,7 @@ class PlannedSleeve:
     edge_read: Optional[str]
     doc_path: str
     used_by: Tuple[str, ...] = ()      # shared controls: the studies that read against it
+    start_rule: Optional[str] = None   # LabStudy.start_rule
 
 
 def planned_sleeves() -> List[PlannedSleeve]:
@@ -226,6 +252,7 @@ def planned_sleeves() -> List[PlannedSleeve]:
                 status=st.status, paper_condition=st.paper_condition,
                 needs_operator_ok=st.needs_operator_ok, planned_start=st.planned_start,
                 fidelity_read=st.fidelity_read, edge_read=st.edge_read, doc_path=st.doc_path,
+                start_rule=st.start_rule,
             ))
     for c in SHARED_CONTROLS:
         out.append(PlannedSleeve(

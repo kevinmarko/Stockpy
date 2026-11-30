@@ -192,6 +192,8 @@ def test_a_pass_writes_l7_and_l8_targets_and_no_change_records(lab):
     _freeze(out, "l8_value", ["cheap", "equal_weight"])
     rows = earnings_rows()
     facts, mcaps, sectors = l8_inputs(lab["data"])
+    rows["S01"] = rows["S01"] + [{"symbol": "S01", "event_date": "2019-04-25", "eps_actual": None,
+                                  "eps_estimated": 0.9, "revenue_actual": None, "revenue_estimated": None}]
     b = lab["builder"](NIGHT)
     b.events_fetch = lambda sym: rows.get(sym)
     b.value_facts_fetch = lambda sym: facts.get(sym, {})
@@ -213,5 +215,160 @@ def test_a_pass_writes_l7_and_l8_targets_and_no_change_records(lab):
         # A no-change record never reaches the replay or the trading step's plans.
         assert all(not r.get("no_change") for r in sb.read_targets(out, sid).values())
         assert sb.read_targets(out, sid, include_no_change=True)
-    # The pass snapshotted the not-yet-reported estimates it saw.
-    assert any((out / "lab_sleeves" / sb.ESTIMATES_DIRNAME).glob("*.json"))
+    # The pass snapshotted the not-yet-reported estimate it saw, and only that one
+    # (every other row already carries its actual: post-report data).
+    est = sorted(p.name for p in (out / "lab_sleeves" / sb.ESTIMATES_DIRNAME).glob("*.json"))
+    assert est == ["S01.json"]
+    assert json.loads(sb.estimates_path(out, "S01").read_text()) == {
+        "2019-04-25": {"eps_estimated": 0.9, "seen_on": "2019-03-29", "seen_on_et": "2019-04-01",
+                       "at": NIGHT.isoformat()}}
+
+
+# ---------------------------------------------------------------------------
+# Operator decisions of 2026-11-30 and review findings lr004/lr028, lr007/lr023,
+# lr008/lr022, lr010 (the L7/L8 paths)
+# ---------------------------------------------------------------------------
+
+NIGHT2 = datetime(2019, 4, 2, 6, 30, tzinfo=timezone.utc)    # 02:30 ET after the 2019-04-01 session
+L7_ALL = "lab/l7_earnings_drift/all_reporters"
+
+
+def _l7_l8_builder(lab, rows, facts, mcaps, sectors, now=NIGHT):
+    b = lab["builder"](now)
+    b.events_fetch = lambda sym: rows.get(sym)
+    b.value_facts_fetch = lambda sym: facts.get(sym, {})
+    b.mcap_fetch = lambda sym, s, e: mcaps.get(sym)
+    b.sector_of = sectors
+    return b
+
+
+def test_an_estimate_is_never_written_on_or_after_its_report_day_or_once_its_actual_is_in(tmp_path):
+    # lr004/lr028: pinned_end lags the pass's ET date. A pass during the report
+    # day (ET), or a row that already has its actual, never writes the snapshot.
+    row = {"symbol": "A", "event_date": "2027-01-11", "eps_actual": None, "eps_estimated": 1.0}
+    pinned = date(2027, 1, 8)                                      # Friday
+    early = datetime(2027, 1, 9, 12, 0, tzinfo=timezone.utc)       # Saturday ET
+    assert sb.record_pre_event_estimates(tmp_path, {"A": [row]}, pinned, now_utc=early) == 1
+    # Monday 21:30 ET (the report is in): pinned is still Friday, the vendor revised it.
+    late = datetime(2027, 1, 12, 2, 30, tzinfo=timezone.utc)
+    revised = {**row, "eps_estimated": 1.39}
+    assert sb.record_pre_event_estimates(tmp_path, {"A": [revised]}, pinned, now_utc=late) == 0
+    # Same pass time but before the ET report day, with the actual already in the row.
+    sunday = datetime(2027, 1, 10, 15, 0, tzinfo=timezone.utc)
+    assert sb.record_pre_event_estimates(tmp_path, {"A": [{**revised, "eps_actual": 1.4}]}, pinned,
+                                         now_utc=sunday) == 0
+    book = json.loads(sb.estimates_path(tmp_path, "A").read_text())
+    assert book["2027-01-11"]["eps_estimated"] == 1.0 and book["2027-01-11"]["seen_on_et"] == "2027-01-09"
+
+
+@pytest.mark.parametrize("family", ["l7", "l8"])
+def test_a_failed_member_fetch_writes_no_target_and_the_next_pass_does(lab, family):
+    # lr007/lr023, decision 4(a): a failed fetch is never read as "no events"
+    # or "no market value" (which would freeze a spurious sell).
+    out = lab["out"]
+    if family == "l7":
+        _freeze(out, "l7_earnings_drift", ["all_reporters", "top_surprise"])
+        sid = L7_ALL
+    else:
+        _freeze(out, "l8_value", ["cheap", "equal_weight"])
+        sid = "lab/l8_value/cheap"
+    rows = earnings_rows()
+    facts, mcaps, sectors = l8_inputs(lab["data"])
+    b = _l7_l8_builder(lab, rows, facts, mcaps, sectors)
+    if family == "l7":
+        b.events_fetch = lambda sym: None if sym == "S03" else rows.get(sym)
+    else:
+        b.mcap_fetch = lambda sym, s, e: None if sym == "S03" else mcaps.get(sym)
+    events = b.run()
+    errs = [e for e in events if e.kind == "error" and e.subject == family]
+    assert errs and "fetch incomplete" in errs[0].detail and "retried next pass" in errs[0].detail
+    assert not sb.target_path(out, sid, SIGNAL).exists()
+    again = _l7_l8_builder(lab, rows, facts, mcaps, sectors).run()
+    assert not [e for e in again if e.kind == "error"]
+    assert sb.target_path(out, sid, SIGNAL).exists()
+
+
+def test_the_first_fill_buys_the_book_open_that_day(lab):
+    # Decision 3: the sleeve starts at a fill with the book the backtest holds
+    # then, even when the schedule does not change on that session.
+    out = lab["out"]
+    _freeze(out, "l7_earnings_drift", ["all_reporters", "top_surprise"])
+    rows = earnings_rows()
+    facts, mcaps, sectors = l8_inputs(lab["data"])
+    _l7_l8_builder(lab, rows, facts, mcaps, sectors).run()
+    fam = sb.family_schedules("l7", truncate(lab["data"], SIGNAL), {"SPY"}, None, COST, extra_sessions=[FILL],
+                              l7_loader=l7_loader(rows))
+    sch = fam["schedules"]["all_reporters"]
+    open_book = sch[max(d for d in sch if d <= FILL)]
+    assert open_book
+    rec = json.loads(sb.target_path(out, L7_ALL, SIGNAL).read_text())
+    assert rec["first_fill"] is True and rec.get("no_change") is None
+    assert rec["weights"] == {k: v for k, v in sorted(open_book.items())}
+
+
+def test_an_event_whose_actual_arrives_a_night_late_is_caught_up_at_the_next_fill(lab):
+    # lr008/lr022: every name reported on 2019-01-15 (held to mid-April), so the
+    # recomputed schedule does not change on 04-02. Night 1 sees one member's
+    # 2019-03-29 report with no actual yet, so the 04-01 fill misses it. Night 2
+    # sees the actual; the recomputed book holds it from 04-01, so the 04-02
+    # fill buys it (a counted catch-up), never a frozen "no change".
+    out = lab["out"]
+    _freeze(out, "l7_earnings_drift", ["all_reporters", "top_surprise"])
+    facts, mcaps, sectors = l8_inputs(lab["data"])
+
+    def row(n, d, actual):
+        return {"symbol": n, "event_date": d, "eps_actual": actual, "eps_estimated": 1.0,
+                "revenue_actual": None, "revenue_estimated": None}
+
+    u = bt.price_universe(truncate(lab["data"], SIGNAL), {"SPY"}, None)
+    late = sorted(u["universe"][max(u["universe"])])[0]          # a member on the 03-29 report
+    base = {n: [row(n, "2019-01-15", 1.0 + 0.01 * k)] for k, n in enumerate(NAMES) if n != late}
+    night1 = {**base, late: [row(late, "2019-03-29", None)]}
+    _l7_l8_builder(lab, night1, facts, mcaps, sectors).run()
+    first = json.loads(sb.target_path(out, L7_ALL, SIGNAL).read_text())
+    assert first["first_fill"] is True and first["weights"] and late not in first["weights"]
+    night2 = {**base, late: [row(late, "2019-03-29", 1.3)]}
+    events = _l7_l8_builder(lab, night2, facts, mcaps, sectors, now=NIGHT2).run()
+    rec = json.loads(sb.target_path(out, L7_ALL, FILL).read_text())     # signal 04-01, fill 04-02
+    assert rec["fill_day"] == "2019-04-02" and rec.get("no_change") is None
+    assert late in rec["weights"] and rec["catch_up"] is True and rec["catch_up_detail"]["added"] == [late]
+    assert any(e.kind == "catch_up" and e.subject == L7_ALL for e in events)
+    assert any(e.kind == "schedule_drift" for e in events)            # the frozen 04-01 file is kept
+    assert json.loads(sb.target_path(out, L7_ALL, SIGNAL).read_text()) == first
+
+
+def test_l7_estimates_are_snapshotted_before_l7_is_decided(lab):
+    # Decision 4(d): from the first pass after merge, not from L7's paper start.
+    rows = {n: [{"symbol": n, "event_date": "2019-05-02", "eps_actual": None, "eps_estimated": 2.0}]
+            for n in ("S01", "S02")}
+    facts, mcaps, sectors = l8_inputs(lab["data"])
+    events = _l7_l8_builder(lab, rows, facts, mcaps, sectors).run()
+    assert le.read_record(le.group_path(lab["out"], "l7_earnings_drift")) is None    # L7 not decided
+    assert sorted(p.name for p in (lab["out"] / "lab_sleeves" / sb.ESTIMATES_DIRNAME).glob("*.json")) == [
+        "S01.json", "S02.json"]
+    assert any(e.kind == "estimates_snapshot" for e in events)
+    # Once L7 is decided not to trade, the snapshots stop.
+    le_path = le.group_path(lab["out"], "l7_earnings_drift")
+    le_path.write_text(json.dumps({"group": "l7_earnings_drift", "trades": False}))
+    rows2 = {"S09": [{"symbol": "S09", "event_date": "2019-05-02", "eps_actual": None, "eps_estimated": 2.0}]}
+    _l7_l8_builder(lab, rows2, facts, mcaps, sectors).run()
+    assert not sb.estimates_path(lab["out"], "S09").exists()
+
+
+def test_a_rehearsal_keeps_l7_and_l8_caches_out_of_the_scheduler_cache(lab, tmp_path):
+    # lr010 (the L7/L8 paths): a rehearsal's per-symbol caches go to its scratch folder.
+    out = lab["out"]
+    rows = earnings_rows()
+    facts, mcaps, sectors = l8_inputs(lab["data"])
+    sched_cache = tmp_path / "scheduler"
+    scratch = tmp_path / "rehearsal"
+    summary = sb.rehearse(SIGNAL.date(), scratch, output_dir=out, cache_dir=sched_cache,
+                          candidates=out / "lab_studies" / "lab_candidates.txt",
+                          exclusions=out / "lab_studies" / "lab_exclusions.txt", fetch=lab["fetch"],
+                          skip_l3=True, with_l7_l8=True, sector_of=sectors,
+                          events_fetch=lambda s: rows.get(s), value_facts_fetch=lambda s: facts.get(s, {}),
+                          mcap_fetch=lambda s, a, b: mcaps.get(s))
+    assert "error" not in summary["arms"].get("l7", {}) and "error" not in summary["arms"].get("l8", {})
+    names = sorted(p.name for p in (scratch / "cache").glob("*.pkl"))
+    assert names == ["l7_events_2019-03-29.pkl", "l8_facts_2019-03-29.pkl", "l8_mcaps_2019-03-29.pkl"]
+    assert not list(sched_cache.glob("l7_*")) and not list(sched_cache.glob("l8_*"))
