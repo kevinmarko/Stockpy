@@ -148,9 +148,9 @@ def test_study_for_sleeve_and_next_read():
     assert lr.study_for_sleeve("lab/nope/x") is None
     p = next(x for x in lr.planned_sleeves() if x.sleeve_id == "lab/l1_momentum/managed")
     assert p.primary_control == "lab/l1_momentum/raw"
-    assert lr.next_read(p, date(2026, 12, 1)) == ("2027-04-01", "fidelity read")
-    assert lr.next_read(p, date(2027, 4, 2)) == ("2028-01-03", "edge read")
-    assert lr.next_read(p, date(2028, 2, 1)) is None
+    assert lr.next_read(p, date(2026, 12, 1)) == ("2027-02-26", "fidelity read")
+    assert lr.next_read(p, date(2027, 2, 27)) == ("2027-11-30", "edge read")
+    assert lr.next_read(p, date(2027, 12, 1)) is None
     raw = next(x for x in lr.planned_sleeves() if x.sleeve_id == "lab/l1_momentum/raw")
     assert raw.primary_control is None  # this row is the control
 

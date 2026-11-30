@@ -471,8 +471,8 @@ def test_every_registered_lab_arm_is_listed_before_the_lab_starts():
     m = lab["lab/l1_momentum/managed"]
     assert m["group"] == "l1_momentum" and m["n_closed"] == 0 and m["n_open"] == 0  # nothing can have traded
     assert m["control"]["sleeve_id"] == "lab/l1_momentum/raw"
-    assert m["eta_date"] == "2027-04-01" and "L1 fidelity read (planned;" in m["eta_reason"]
-    assert m["status"] == "not_started" and m["status_reason"] == "L1: paper from 2027-01-04 if both arms pass the gate"
+    assert m["eta_date"] == "2027-02-26" and "L1 fidelity read (planned;" in m["eta_reason"]
+    assert m["status"] == "not_started" and m["status_reason"] == "L1: paper from 2026-12-01 if both arms pass the gate"
     assert m["doc_path"] == "docs/experiments/l1_momentum.md"
     assert m["win_rate"] is None and m["metrics_reason"] == ex.LAB_NO_PEEK  # no peeking, unchanged
     raw = lab["lab/l1_momentum/raw"]

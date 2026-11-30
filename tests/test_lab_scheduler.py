@@ -148,7 +148,12 @@ def test_a_pass_freezes_coverage_then_the_read_then_the_window_and_guards(sched)
     assert "Lab L5: coverage frozen" in titles and "Lab L5: read frozen" in titles and "Lab L5: guards" in titles
 
 
-def test_a_second_pass_reruns_and_pushes_nothing(sched):
+def test_a_second_pass_reruns_and_pushes_nothing(sched, monkeypatch):
+    # About the read stage only: a start of 2026-12-01 would legitimately let the sleeve stage decide
+    # the groups (and push "sleeves decided") on this second pass, so keep the start out of reach.
+    from settings import settings as _settings
+
+    monkeypatch.setattr(_settings, "PAPER_LAB_START_DATE", "2027-01-04")
     sched["make"]().run_pass()
     n_calls, n_push = len(sched["runner"].calls), len(sched["pushes"])
     before = {p: p.read_bytes() for p in (sched["out"] / "lab_studies").rglob("*.json")}

@@ -274,7 +274,7 @@ class Settings(BaseSettings):
         ),
     )
     PAPER_LAB_START_DATE: str = Field(
-        default="2027-01-04",
+        default="2026-12-01",
         description=(
             "ISO date (YYYY-MM-DD) of the first session the lab sleeves may trade. Shown by "
             "the Paper Broker screen and read by the lab sleeves (phase 2); the ledger "

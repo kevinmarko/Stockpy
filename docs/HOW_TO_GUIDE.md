@@ -692,7 +692,7 @@ count toward the paper track record or position sizing.
   the lab before it has traded, run `python scripts/paper_lab_ledger.py --set-starting-cash N
   --reason "..."` (refused once the lab has traded; every change is logged).
 - **When:** the daemon creates the ledger when it starts; the lab sleeves trade from
-  `PAPER_LAB_START_DATE` (2027-01-04).
+  `PAPER_LAB_START_DATE` (2026-12-01).
 - **Where it lives:** `~/.stockpy_local/paper_lab.db`, next to the main database. Back up both.
 - **Where to see it:** Paper Broker → **Lab ledger**. It is read-only: no manual trade and no reset.
   The settings are under Settings → Paper Broker → Paper-lab ledger.

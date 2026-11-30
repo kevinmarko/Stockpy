@@ -213,3 +213,15 @@ rule.
      (the last NYSE session before the pass, so no forming bar). A coverage short of the
      500-name universe holds the read for the operator. The frozen file's draft dated note is
      written for an agent to add here.
+
+- 2026-11-30 (operator: the paper start moves to 2026-12-01; no rule, arm, gate or statistic
+  changes). The backtest read named under "One fixed-horizon read" is frozen; the scheduler's
+  draft note, recorded verbatim:
+  L5: "2026-11-28 (backtest read, frozen by scripts/lab_scheduler.py): `python -m scripts.lab_backtest --study l5 --freeze`, data 2005-01-01 to 2026-11-27, comparison from 2005-04-05. d_t mean 1.90%/yr, one-sided p 0.2730, n 5448; gate: control pass, equal_weight pass, losers pass. Guards: Holm fail, lottery fail (exploratory input, not an adoption)."
+  The gate decides paper-trading eligibility only; the Holm and lottery guards are adoption
+  conditions for later reads, never trading conditions. Paper trading therefore starts
+  2026-12-01 (Planned start 2026-12-01, instead of 2027-01-04), earlier than the registered
+  phase-1 window, because the read had frozen on 2026-11-28. The fidelity and edge reads move
+  by the same amount (34 days, per the dates-move rule in lab_README.md):
+  Fidelity read: 2027-02-26. Edge read: 2027-11-30. They replace 2027-04-01 and 2028-01-03
+  above.

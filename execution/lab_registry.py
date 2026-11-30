@@ -89,9 +89,17 @@ class SharedControl:
     secondary_for: Tuple[str, ...]
 
 
-_PAPER_START = "2027-01-04"
-_FIDELITY = "2027-04-01"
-_EDGE = "2028-01-03"
+# Operator, 2026-11-30: the paper lab starts 2026-12-01 for the groups whose frozen backtest reads
+# already passed (L1, L3, L5, L6 and the shared controls). Their fidelity and edge reads move by the
+# same 34 calendar days (2027-04-01 -> 2027-02-26, 2028-01-03 -> 2027-11-30).
+_PAPER_START = "2026-12-01"
+_FIDELITY = "2027-02-26"
+_EDGE = "2027-11-30"
+# Groups whose reads are not frozen yet (L4 proposed, L7, L8) keep the dates registered on 2026-11-25;
+# they move per DATES_MOVE_RULE when their reads freeze.
+_REGISTERED_START = "2027-01-04"
+_REGISTERED_FIDELITY = "2027-04-01"
+_REGISTERED_EDGE = "2028-01-03"
 
 LAB_STUDIES: Tuple[LabStudy, ...] = (
     LabStudy(
@@ -127,7 +135,7 @@ LAB_STUDIES: Tuple[LabStudy, ...] = (
         "lab/l4_etf_trend/sixty_forty", None,
         "This is a new strategy and Pilot, so per CLAUDE.md it needs the operator's OK before any code "
         "is built.",
-        _PAPER_START, _FIDELITY, _EDGE,
+        _REGISTERED_START, _REGISTERED_FIDELITY, _REGISTERED_EDGE,
         "the backtest from the first full month, and 12 months of paper days",
     ),
     LabStudy(
@@ -151,7 +159,7 @@ LAB_STUDIES: Tuple[LabStudy, ...] = (
         STATUS_REGISTERED, "2026-11-25",
         (LabArm("all_reporters", ROLE_CONTROL), LabArm("top_surprise", ROLE_TREATMENT)),
         "lab/l7_earnings_drift/all_reporters", "only if both arms pass the gate", None,
-        _PAPER_START, _FIDELITY, _EDGE,
+        _REGISTERED_START, _REGISTERED_FIDELITY, _REGISTERED_EDGE,
         "every usable event in the coverage-set window, and 12 months of paper days",
     ),
     LabStudy(
@@ -159,7 +167,7 @@ LAB_STUDIES: Tuple[LabStudy, ...] = (
         STATUS_REGISTERED, "2026-11-25",
         (LabArm("cheap", ROLE_TREATMENT),),
         EQUAL_WEIGHT_SLEEVE_ID, "only if the treatment arm and lab/control/equal_weight both pass the gate", None,
-        _PAPER_START, _FIDELITY, _EDGE,
+        _REGISTERED_START, _REGISTERED_FIDELITY, _REGISTERED_EDGE,
         "the 2010 to 2026 backtest, and 12 months of paper days",
     ),
     LabStudy(

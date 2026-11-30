@@ -202,7 +202,7 @@ reads a gated execution queue the pipeline writes.
   sleeves: `execution/module_sleeves.py`) → `RuleArmSleeveStep` (paper sleeves for the S3 arms
   that change an entry rule, `rulearm/<study>/<arm>`, after the other sleeves have claimed their
   cash, same gates and isolation: `execution/rule_arm_sleeves.py`) → `LabSleeveStep` (the paper
-  lab's eligible arms, `lab/<group>/<arm>`, from `PAPER_LAB_START_DATE` 2027-01-04, toward the target
+  lab's eligible arms, `lab/<group>/<arm>`, from `PAPER_LAB_START_DATE` 2026-12-01, toward the target
   books the nightly `lab_scheduler` stage froze (eligibility on the gate only), at the first
   regular-hours cycle of each fill day, held while a lab safety stop pauses a sleeve:
   `execution/lab_sleeves.py`, `lab_eligibility.py`, `lab_safety_stops.py`) → `StateSnapshotStep`.

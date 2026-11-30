@@ -5440,7 +5440,7 @@ class PaperCorporateActionsStep(PipelineStep):
             telemetry.error(f"Paper corporate actions failed (nothing applied this cycle): {exc}")
             report = None
         # The paper-lab ledger gets the same splits and dividends (lab_README.md
-        # phase 2 prerequisite, before the lab trades from 2027-01-04). Its own
+        # phase 2 prerequisite, before the lab trades from 2026-12-01). Its own
         # store, so its own once-per-session FMP check markers; nothing held =
         # no FMP call. Independent of the main ledger's run: one failing never
         # skips the other.

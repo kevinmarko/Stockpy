@@ -141,7 +141,7 @@ def ensure_lab_ledger() -> bool:
 #
 # The lab's cash is seeded once, when its database is first created, and is
 # never re-seeded from the setting. To change it (for example the operator
-# settles on a different lab size before 2027-01-04) there is exactly one path:
+# settles on a different lab size before the lab starts (2026-12-01)) there is exactly one path:
 # set_starting_cash(), which works only while the lab ledger has NO orders,
 # positions or closed trades, and records who, when, the old and the new value,
 # and why, in the lab database's own ``paper_lab_cash_changes`` table. Once the

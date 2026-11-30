@@ -247,7 +247,7 @@ once the lab database exists (never creating it), with its own once-per-session 
 The lab report goes to `context_extras["paper_corporate_actions_lab"]` and the log; a failure on
 either ledger never skips the other. Lab closes are never bridged to the Kelly ledger, so no Kelly
 row is ever corrected for them. Nothing is held there until the lab sleeves trade from
-2027-01-04, so today it makes no FMP calls. Tests:
+2026-12-01 (moved from 2027-01-04 on 2026-11-30), so today it makes no FMP calls. Tests:
 `tests/test_paper_corporate_actions.py::TestLabLedgerCorporateActions`.
 
 
