@@ -267,3 +267,19 @@ models:
       AFML takes priority in meta_bootstrap.py if both exist and are deployable.
     path: null
     trained_date: null
+  lgbm_ranker_panel:
+    role: lab_ml_ranker
+    owner: TBD
+    materiality_tier: experimental
+    path: null
+    trained_date: null
+    cpcv_dsr: null
+    pbo: null
+    n_train: null
+    deployable: false
+    notes: Paper lab study L2 (docs/experiments/l2_ml_ranker.md). LightGBM regressor on the
+      lab universe's stacked monthly panel, refit quarterly inside validation/lab_ml_ranker.py.
+      Every fit is recorded write-once under LOCAL_DATA_ROOT/ml_models/lgbm_ranker_panel/ (model
+      string, hash, window, last t1, rows, importances, LightGBM version, seed) by
+      ml/lgbm_ranker_panel_registry.py; this entry tracks the latest fit. Never a signal weight;
+      pbo is null (one configuration), so it is never deployable.

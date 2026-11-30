@@ -106,6 +106,11 @@ SNAPSHOT_CACHES: Dict[str, Tuple[str, str]] = {"l4": ("--etf-bars-cache", "l4_et
 GROUP_ORDER += ("l2",)
 BARS_FAMILY["l2"] = "from2009"
 EXTRA_CACHES["l2"] = ("--facts-cache", "l2_facts")
+#: Per-study cooling days between a frozen coverage and its read, on top of
+#: the global ``LAB_COVERAGE_COOLING_DAYS`` (the larger of the two applies).
+#: L2: 7 calendar days, so the operator can read its coverage push first
+#: (docs/experiments/l2_ml_ranker.md, amendment item 3). Every other group: none.
+STUDY_COOLING_DAYS = {"l2": 7}
 # --- end L2
 
 LOG_FILE = "lab_guards_log.jsonl"
@@ -378,8 +383,9 @@ class Scheduler:
                             f"--release-short {study}", path=str(self.coverage_path(study))))
             return None, "short coverage held"
         frozen_at = datetime.fromisoformat(rec["frozen_at"])
-        if self.now_utc < frozen_at + timedelta(days=self.cooling_days):
-            return None, f"cooling until {(frozen_at + timedelta(days=self.cooling_days)).date()}"
+        cooling = max(int(self.cooling_days), int(STUDY_COOLING_DAYS.get(study, 0)))
+        if self.now_utc < frozen_at + timedelta(days=cooling):
+            return None, f"cooling until {(frozen_at + timedelta(days=cooling)).date()}"
         return date.fromisoformat(rec["end"]), None
 
     def lottery_start(self) -> Tuple[Optional[str], Optional[str]]:

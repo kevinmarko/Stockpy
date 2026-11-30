@@ -143,14 +143,22 @@ def test_a_pass_freezes_coverage_then_the_read_then_the_window_and_guards(sched)
     # The guard log: each group's "frozen" line is written when its read
     # freezes (it fixes the read date), then one line once L9's window exists.
     lines = [json.loads(x) for x in (out / ls.LOG_FILE).read_text().splitlines()]
-    groups = ("l1", "l3", "l5", "l6", "l7", "l8", "l4", "l2")
+    groups = ("l1", "l3", "l5", "l6", "l7", "l8", "l4")
     expect = [t for st in groups for t in (f"{ls.file_name(st)} frozen", f"{ls.file_name(st)} lottery window")]
-    assert [x["trigger"] for x in lines] == expect + ["l9_random_lottery frozen"]
+    assert [x["trigger"] for x in lines] == expect
     g5 = lines[-1]["guards"]["groups"]["l5_short_term_reversal"]
     assert g5["lottery"]["measurable"] and g5["lottery"]["passes"]     # 3% > the 1% bar
-    # L9's benchmark read freezes after the four readable groups.
+    # L2 froze its coverage and cools 7 days before its read (its amendment item 3),
+    # so L9's benchmark read, which comes after every readable group, waits too.
+    assert (out / "l2_ml_ranker_coverage.json").exists() and not (out / "l2_ml_ranker_backtest.json").exists()
+    assert any(e.kind == "waiting" and "cooling until 2026-12-08" in e.detail for e in events if e.study == "l2")
+    assert not (out / "l9_random_lottery_backtest.json").exists()
+    later = sched["make"](now_utc=NOW + timedelta(days=7)).run_pass()
+    lines = [json.loads(x) for x in (out / ls.LOG_FILE).read_text().splitlines()]
+    assert [x["trigger"] for x in lines] == expect + ["l2_ml_ranker frozen", "l2_ml_ranker lottery window",
+                                                      "l9_random_lottery frozen"]
     assert (out / "l9_random_lottery_backtest.json").exists()
-    assert "lottery_frozen" in _kinds(events, "l9")
+    assert "lottery_frozen" in _kinds(later, "l9")
     titles = [t for t, _, _ in sched["pushes"]]
     assert "Lab L5: coverage frozen" in titles and "Lab L5: read frozen" in titles and "Lab L5: guards" in titles
 
@@ -438,6 +446,8 @@ def test_a_failing_run_freezes_nothing_and_is_retried(sched):
     sched["runner"].fail = set()
     sched["make"]().run_pass()
     assert (sched["out"] / "lab_studies" / "l5_short_term_reversal_backtest.json").exists()
+    # L9 also waits for L2's read, which cools 7 days after its coverage (L2's amendment item 3).
+    sched["make"](now_utc=NOW + timedelta(days=7)).run_pass()
     assert (sched["out"] / "lab_studies" / "l9_random_lottery_backtest.json").exists()
 
 
@@ -476,6 +486,29 @@ def test_main_exit_code_reports_errors(sched, tmp_path):
                    runner=sched["runner"], notifier=lambda *a: None, now_utc=NOW,
                    candidates_reader=lambda: ["AAA"])
     assert code == 1
+
+
+def test_l2_cools_seven_days_and_no_other_group_gets_a_study_cooling(sched):
+    """L2's amendment item 3: its read waits 7 days after its coverage; the
+    global setting (0) still governs every other group, and a larger global
+    value still applies to L2."""
+    assert ls.STUDY_COOLING_DAYS == {"l2": 7}
+    ev = sched["make"]().run_pass()
+    out = sched["out"] / "lab_studies"
+    assert (out / "l5_short_term_reversal_backtest.json").exists()      # 0 days: same pass
+    assert (out / "l2_ml_ranker_coverage.json").exists() and not (out / "l2_ml_ranker_backtest.json").exists()
+    assert any(e.kind == "waiting" and "cooling until 2026-12-08" in e.detail for e in ev if e.study == "l2")
+    sched["make"](now_utc=NOW + timedelta(days=6, hours=23)).run_pass()
+    assert not (out / "l2_ml_ranker_backtest.json").exists()
+    sched["make"](now_utc=NOW + timedelta(days=7)).run_pass()
+    assert (out / "l2_ml_ranker_backtest.json").exists()
+
+
+def test_a_larger_global_cooling_still_applies_to_l2(sched):
+    ev = sched["make"](cooling_days=10).run_pass()
+    assert any(e.kind == "waiting" and "cooling until 2026-12-11" in e.detail for e in ev if e.study == "l2")
+    sched["make"](cooling_days=10, now_utc=NOW + timedelta(days=7)).run_pass()
+    assert not (sched["out"] / "lab_studies" / "l2_ml_ranker_backtest.json").exists()
 
 
 def test_cooling_days_setting_ships_at_zero():

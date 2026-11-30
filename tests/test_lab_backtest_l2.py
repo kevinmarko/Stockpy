@@ -21,6 +21,7 @@ import pytest
 
 from scripts import lab_backtest as bt
 from scripts import lab_scheduler as ls
+from tests.test_lab_ml_ranker import make_companyfacts
 from validation import lab_ml_ranker
 from validation.lab_stats import LAB_GATE_BASIS
 
@@ -55,11 +56,10 @@ class FakeFetch:
         return out
 
 
-def facts_for(sym: str) -> pd.DataFrame:
-    rng = np.random.default_rng(sum(map(ord, sym)))
-    filed = pd.date_range("2008-03-31", "2018-06-29", freq="QE") + pd.Timedelta(days=40)
-    return pd.DataFrame({"accrual_ratio": rng.normal(0, 0.05, len(filed)),
-                         "gross_profitability": rng.normal(0.3, 0.1, len(filed))}, index=filed)
+def facts_for(sym: str) -> dict:
+    """Synthetic trimmed EDGAR companyfacts (book equity, shares, L3's concepts)."""
+    return make_companyfacts(sum(map(ord, sym)), first_year=2006, last_year=2018,
+                             shares=float(1e8 + 1e6 * sum(map(ord, sym))))
 
 
 class FakeReport:
@@ -102,6 +102,14 @@ def _db(path: Path, *, fundamentals: bool = True) -> Path:
     conn.commit()
     conn.close()
     return path
+
+
+@pytest.fixture(autouse=True)
+def _registry_in_tmp(tmp_path, monkeypatch):
+    """Every fit record and registry write of these runs lands under tmp_path."""
+    from ml import lgbm_ranker_panel_registry as reg
+
+    monkeypatch.setattr(reg, "default_paths", lambda: (tmp_path / "reg" / "records", tmp_path / "reg" / "registry.yaml"))
 
 
 @pytest.fixture()
@@ -174,6 +182,19 @@ def test_the_frozen_read_carries_d_t_the_ic_gate_and_the_fit_diagnostics(env, ca
     assert fits[0]["retrain_day"] == "2016-12-30" and all(f["max_t1"] <= f["retrain_day"] for f in fits)
     assert rep["params"]["lgbm"]["max_depth"] == 3 and rep["params"]["lgbm"]["min_child_samples"] == 200
     assert "e_t_vs_equal_weight" in rep["guard_inputs"]
+    # Amendment of 2026-11-30: the floor, the version, the diagnostics and the registry records.
+    import lightgbm
+
+    assert rep["coverage_floor"]["passes"] is True and "Coverage floor" in text
+    assert rep["model"]["lightgbm_version"] == lightgbm.__version__ and rep["model"]["seed"] == 42
+    assert set(rep["exploratory"]["missing_fundamentals"]) >= {"gbm_missing_bm_mean", "blend_missing_bm_mean"}
+    assert all("gbm_missing_bm" in h for h in rep["held_log"])
+    regd = rep["model"]["registry"]
+    assert len(regd["written"]) == len(fits) and regd["entry_trained_date"] == fits[-1]["retrain_day"]
+    records = sorted((env["tmp"] / "reg" / "records").glob("*_read_*.json"))
+    assert len(records) == len(fits)
+    first = json.loads(records[0].read_text())
+    assert first["model_sha256"] == fits[0]["model_sha256"] and first["source"] == "read"
     # A frozen read is never re-run: a second --freeze prints the file.
     assert run(env, "--freeze") == 0
     assert json.loads(frozen(env).read_text()) == rep
@@ -218,15 +239,53 @@ def test_an_unreadable_fundamentals_table_refuses_the_read(env, capsys):
     assert "no such table: fundamentals_history" in capsys.readouterr().err
 
 
+def test_a_read_below_the_coverage_floor_refuses_to_freeze(env, capsys):
+    gone = set(NAMES[:10])                                 # 20 of 30 names with facts: 67% B/M coverage
+
+    def facts(sym):
+        return {} if sym in gone else facts_for(sym)
+
+    assert run(env, "--freeze", facts=facts) == 1
+    assert not frozen(env).exists()
+    assert "coverage floor not met" in capsys.readouterr().err
+    assert not (env["tmp"] / "reg" / "records").exists()   # nothing recorded for a read that did not freeze
+    code = run(env, "--coverage-only", "--json", facts=facts)   # the coverage pass still reports it
+    rep = json.loads(capsys.readouterr().out)
+    assert code == 2 and rep["coverage_floor"]["passes"] is False
+
+
+def test_a_failed_registry_write_refuses_the_read(env, monkeypatch, capsys):
+    from ml import lgbm_ranker_panel_registry as reg
+
+    def boom(*a, **k):
+        raise reg.RegistryWriteError("disk full")
+
+    monkeypatch.setattr(reg, "record_fits", boom)
+    assert run(env, "--freeze") == 1
+    assert not frozen(env).exists()
+    assert "disk full" in capsys.readouterr().err
+
+
+def test_a_dry_run_and_a_coverage_pass_record_no_fit(env):
+    assert run(env) in (0, 2)
+    assert run(env, "--coverage-only") in (0, 2)
+    assert not (env["tmp"] / "reg" / "records").exists() and not frozen(env).exists()
+
+
 def test_the_strict_edgar_fetcher_tells_a_failure_from_a_definite_empty_answer(monkeypatch):
     from data import edgar_fundamentals as ef
 
-    payload = {"facts": {}}
+    payload = make_companyfacts(1)
+    payload["facts"]["us-gaap"]["Revenues"] = {"units": {"USD": []}}      # trimmed away: L2 never reads it
     monkeypatch.setattr(ef, "_cik_cache", {"AAA": "0000000001"})
     monkeypatch.setattr(ef, "get_cik", lambda s: ef._cik_cache.get(s))
     monkeypatch.setattr(ef, "_http_get", lambda url: json.dumps(payload).encode())
-    assert bt.edgar_fetch_l2_facts("AAA").empty            # filer with no SNEQR concept: a gap
-    assert bt.edgar_fetch_l2_facts("ZZZ").empty            # the ticker map lists no CIK: a gap
+    got = bt.edgar_fetch_l2_facts("AAA")
+    assert "StockholdersEquity" in got["facts"]["us-gaap"] and "EntityCommonStockSharesOutstanding" in got["facts"]["dei"]
+    assert "Revenues" in got["facts"]["us-gaap"]          # an SNEQR concept is kept (L3's revenue fallback)
+    monkeypatch.setattr(ef, "_http_get", lambda url: json.dumps({"facts": {}}).encode())
+    assert bt.edgar_fetch_l2_facts("AAA") == {}            # filer with none of L2's concepts: a gap
+    assert bt.edgar_fetch_l2_facts("ZZZ") == {}            # the ticker map lists no CIK: a gap
 
     def http(code):
         def get(url):
@@ -234,7 +293,7 @@ def test_the_strict_edgar_fetcher_tells_a_failure_from_a_definite_empty_answer(m
         return get
 
     monkeypatch.setattr(ef, "_http_get", http(404))
-    assert bt.edgar_fetch_l2_facts("AAA").empty            # SEC has no XBRL facts: a gap
+    assert bt.edgar_fetch_l2_facts("AAA") == {}            # SEC has no XBRL facts: a gap
     monkeypatch.setattr(ef, "_http_get", http(503))
     with pytest.raises(urllib.error.HTTPError):
         bt.edgar_fetch_l2_facts("AAA")                     # a failure, never an empty answer

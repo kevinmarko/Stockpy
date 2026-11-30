@@ -41,7 +41,7 @@ pass that froze it); failing that, the date that opens the scheduler's draft
 note ``lab_studies/<file>_note.md``. Start = ``PAPER_LAB_START_DATE`` when the
 read date is before it, else the first NYSE session of the month after the
 read date (``execution/lab_registry.py::DATES_MOVE_RULE``); a group in
-``DAY_AFTER_FREEZE_GROUPS`` (L4 and L2, operator decisions of 2026-11-30) starts on the
+``DAY_AFTER_FREEZE_GROUPS`` (L4, operator decision of 2026-11-30) starts on the
 first NYSE session after its read date instead, and its record carries its
 first fill and the reads moved from it. A group registered
 with ``START_AFTER_FREEZE_RULE`` (L7, L8; operator decision 3, 2026-11-30)
@@ -170,14 +170,11 @@ def moved_reads(study: "LabStudy", first_fill: date) -> Dict[str, Optional[str]]
 
 # --- L2 (ML ranker; operator OK 2026-11-30): its builder exists now
 # (scripts/lab_sleeve_build.py's l2 family). Its primary control is its own arm
-# blend. Besides rule 4's gate it needs its own extra gate, the IC gate, which
-# its frozen read carries (docs/experiments/l2_ml_ranker.md, "Extra gate before
-# any paper cash" and the dated note of 2026-11-30).
+# blend, and it starts by the default dates-move rule (amendment item 2 of
+# docs/experiments/l2_ml_ranker.md). Besides rule 4's gate it needs its own
+# extra gate, the IC gate, which its frozen read carries ("Extra gate before any
+# paper cash").
 LIVE_GROUPS += ("l2_ml_ranker",)
-#: The operator's decision of 2026-11-30 (L4, L7, L8 and L2): L2 too starts on
-#: the first NYSE session after its read's date, the same mechanism as L4's
-#: (day_after_freeze_start, first_fill_on_or_after and moved_reads above).
-DAY_AFTER_FREEZE_GROUPS += ("l2_ml_ranker",)
 
 
 def l2_ic_gate(report: Mapping[str, Any]) -> Dict[str, Any]:
@@ -191,9 +188,9 @@ def l2_ic_gate(report: Mapping[str, Any]) -> Dict[str, Any]:
     for k in ("months", "t_bar", "first_month", "last_month"):
         if k in ic:
             out[k] = ic[k]
-    out["gbm_t"] = (ic.get("gbm") or {}).get("t") if isinstance(ic.get("gbm"), Mapping) else None
-    out["gbm_mean_ic"] = (ic.get("gbm") or {}).get("mean") if isinstance(ic.get("gbm"), Mapping) else None
-    out["blend_mean_ic"] = (ic.get("blend") or {}).get("mean") if isinstance(ic.get("blend"), Mapping) else None
+    gbm = ic.get("gbm") if isinstance(ic.get("gbm"), Mapping) else {}
+    blend = ic.get("blend") if isinstance(ic.get("blend"), Mapping) else {}
+    out.update({"gbm_t": gbm.get("t"), "gbm_mean_ic": gbm.get("mean"), "blend_mean_ic": blend.get("mean")})
     if ic.get("passes") is not True:
         out["reason"] = f"IC gate not passed: {ic.get('reason')}"
     else:
@@ -698,6 +695,11 @@ def _decide_group(output_dir: Path, group: str, *, pinned_end: date, now_utc: da
         rec["reads_rule"] = "the registered reads moved by the actual start's offset (dates-move rule)"
     elif group in DAY_AFTER_FREEZE_GROUPS:
         rec.update(_day_after_freeze_reads(study, start, is_trading_day))
+    elif group == "l2_ml_ranker":
+        # L2 starts by the default dates-move rule (amendment item 2); its reads move
+        # by its start minus the registered start (moved_reads above, L4's helper).
+        rec.update(moved_reads(study, start))
+        rec["reads_rule"] = "the registered reads moved by the start minus the registered start (dates-move rule)"
     if lab_files.write_once_json(path, rec):
         events.append(Event("decided", group,
                             f"{group} {'paper trades from ' + start.isoformat() if trades else 'does not paper trade'}"
