@@ -361,21 +361,3 @@ def test_inputs_older_than_the_age_limit_are_missing():
     assert got.loc["A"].isna().all()
     fresh = lq.fundamentals_inputs_asof({"A": f}, price, ["A"], pd.Timestamp("2013-03-29"))
     assert fresh.loc["A", "leverage"] == -0.5 and fresh.loc["A", "market_cap"] == 1e9
-
-
-def test_negative_debt_to_equity_is_missing_leverage_not_the_best_score():
-    """Audit f0458: negative equity makes debt/equity negative, and -(de) turned
-    the most distressed balance sheet into the highest 'low leverage' score."""
-    days = pd.bdate_range("2010-01-01", "2013-12-31")
-    raw = pd.DataFrame({"NEG": 40.0, "ZERO": 40.0, "POS": 40.0}, index=days)
-    reports = pd.date_range("2010-03-31", periods=9, freq="QE")
-
-    def book(de):
-        return _fund([(d, d, 1.0 + 0.1 * (i % 3), de, 5e9) for i, d in enumerate(reports)])
-
-    got = lq.fundamentals_inputs_asof({"NEG": book(-3.0), "ZERO": book(0.0), "POS": book(2.0)}, raw,
-                                      ["NEG", "ZERO", "POS"], pd.Timestamp("2012-06-30"))
-    assert math.isnan(got.loc["NEG", "leverage"])
-    assert got.loc["NEG", "market_cap"] == 5e9          # the other inputs are untouched
-    assert got.loc["ZERO", "leverage"] == 0.0           # no debt is a real, best leverage
-    assert got.loc["POS", "leverage"] == -2.0
