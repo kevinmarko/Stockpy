@@ -55,3 +55,29 @@ existing tuples or dicts.
 None of the settings. Paper behavior: once merged, the lab scheduler freezes L4's coverage and read,
 and if both arms pass the gate, two more lab sleeves trade on the separate lab ledger from
 2027-01-04 (cash already in the $75,000 of the $100,000 lab ledger). No real money, no Robinhood.
+
+## Second pass (2026-11-30): operator decisions and review fixes
+
+Registered by the second 2026-11-30 note in `docs/experiments/l4_etf_trend.md` (and a lab_README
+note) before any L4 data is read:
+
+1. Control `sixty_forty` = 60/40 × scale + BIL × (1 − scale), scale = min(1, vol(trend book) /
+   vol(60/40)), vol = sample sd of the book's last 60 daily log returns at its new weights, closes up
+   to the signal day only (`validation/lab_etf_trend.py::book_log_vol`, `risk_matched_control`). It
+   is the paper sleeve's book too. Unscaled 60/40: backtest-only secondary.
+2. Guard B for L4 = 20 random in/out rules on trend's slots and fill days, p(ETF) = trend's in-share,
+   seeds sha256("lab/l4_etf_trend/trend|l4 random in/out rule|k"); pass = strictly above the 90th
+   percentile of their d_t against the same control (`random_rule_schedules`, `random_rule_guard`,
+   `scripts/lab_guards.py::l4_random_rules_guard`).
+3. Start = first NYSE session after the read (`execution/lab_eligibility.py::group_start`,
+   `DAY_AFTER_FREEZE_GROUPS`), reads moved by first fill − 2027-01-04.
+4. Live builder: every ETF's signal-day bar or no target (retry before the fill day's open, error
+   after); a gap month is never written (`scripts/lab_sleeve_build.py::l4_late_etfs`,
+   `_l4_complete_bars`, `_l4_refuse_gap_months`).
+5. Survivorship text corrected; complete final month counted in the worst-months exploratory.
+
+Shared files touched in small isolated hunks only: `scripts/lab_guards.py` (a 2-line branch and a new
+function), `execution/lab_eligibility.py` (an optional `group` argument and the L4 block),
+`scripts/lab_sleeve_build.py` (two 2-line hooks and new methods), `tests/test_lab_sleeve_build.py`
+(the rehearsal assertion). Defaults changed: none of the settings; L4's control and start rule as
+above (paper only).

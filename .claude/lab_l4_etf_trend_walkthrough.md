@@ -83,3 +83,72 @@ L6 use that night), otherwise the same fetch as an L1 run. The uncached time was
   adoption (the study file's "phase 1 would add" line, item 18 of the note).
 - `execution/lab_eligibility.py`'s comment above `LIVE_GROUPS` still says L4 has no code; left
   untouched to keep this branch clear of the concurrent L7/L8 branch's edits there.
+
+## Second pass (2026-11-30): rebase, operator decisions, review fixes
+
+Registered by the second 2026-11-30 note in `docs/experiments/l4_etf_trend.md` and a lab_README
+note, before any L4 data is read. No L4 read exists; nothing was run against FMP.
+
+**Rebase onto `origin/main`** (#1561's `_REGISTERED_*` constants, #1572's scoreboard, #1573,
+#1574). Two conflicts: `execution/lab_registry.py` (main's L4 entry was "proposed" with the
+operator-OK reason and `_REGISTERED_*` dates; this branch had "registered" with `_PAPER_START`
+names that main renamed). Resolved to: registered 2026-11-30, "if both arms pass the gate", no
+operator-OK reason, `_REGISTERED_START/_FIDELITY/_EDGE`. `docs/experiments/lab_README.md`: both
+2026-11-30 notes kept in date order (main's lab-start note, then the L4 approval note). After the
+rebase, `tests/test_pilots_lab_scoreboard.py` and the scoreboard mock still showed L4 as proposed;
+both now show the registered row.
+
+**Decision 2, the control.** `sixty_forty` = 60/40 × scale + BIL × (1 − scale), scale = min(1,
+vol(trend's new book) / vol(60/40)); vol = sample sd (ddof 1) of the book's last 60 daily log
+returns `log(1 + Σ w_i r_i)`, adjusted closes up to the signal day, all 61 closes of every weighted
+name required. Unmeasurable: no fill for any book, counted short. The paper sleeve trades it too.
+The unscaled 60/40 is `sixty_forty_raw` (backtest only; `secondary_read_raw_sixty_forty`).
+
+**Decision 1, guard B.** R01..R20 fill on trend's fill days with trend's slots; each ETF with a
+slot is in with p = trend's in-share for it over the read's traded months; seeds = first 8 bytes of
+sha256("lab/l4_etf_trend/trend|l4 random in/out rule|k"), nine uniforms per traded month in
+RISK_ETFS order. Each rule's d_t against the same risk-matched control
+(`lab_lottery.window_stats`); pass = strictly above `np.percentile(20 values, 90)` (L9's bar: at
+least 18 beaten, 18 alone not always enough). Fewer than 20 measurable fails closed.
+
+**Decision 3, start.** `group_start(..., group)` returns the first NYSE session after the read for
+`DAY_AFTER_FREEZE_GROUPS` (L4); the record adds `first_fill`, `fidelity_read`, `edge_read` (registered
+reads + (first fill − 2027-01-04)). A December 2026 freeze: start e.g. 2026-12-03, first fill
+2027-01-04, reads unchanged, so the registry and the scoreboard keep 2027-01-04 / 2027-04-01 /
+2028-01-03.
+
+**Review findings** (`stockpy_api_audit/labreview/findings_l4.md`):
+- lr001 fixed (tests): synthetic as-traded bars now lose a time-varying distribution; builder and
+  runner tests pin adjusted closes for signals, non-vacuously.
+- lr002 fixed (test): the runner prices trades at as-traded closes, no cost-price fallback.
+- lr003 fixed (test): the ETF volatility is the sample sd of exactly 60 log returns.
+- lr014 fixed: the survivorship text says the bias does not cancel and favours trend.
+- lr015 / lr017 fixed: every ETF's signal-day bar is required; cache dropped, one refetch, retry
+  event before the fill day's open, error after; a gap month is never written (error pushed once).
+- lr041 fixed: a complete final month counts (NYSE calendar).
+- lr016 not done here: real, but the `lab-live-review-fixes` branch already fixes it (its lr021,
+  `draft_note` dated by `et_session_date`), in a line this branch must not touch.
+- lr040 deferred: the BIL-missing "held by rule" month still triggers the trading step's
+  "targets missing" push and a nightly rebuild. It fails closed and the builder now reports the month
+  itself (pushed once); a durable "held" record needs the shared trading step changed.
+
+Every fix's test was proven by mutation (the source line reverted or mutated in place from a scratch
+copy, the named test run and seen failing, the file restored): 14 mutations, 14 caught.
+
+### Second-pass operator questions
+
+1. The paper `sixty_forty` sleeve trades the risk-matched book (so paper d_t is the same quantity as
+   the backtest primary). The alternative, a third arm or an unscaled paper control, was not built.
+2. Guard B kept L9's exact bar (strictly above the 90th percentile), which needs a little more than
+   beating 18 of 20. If "at least 18 of 20" was meant literally, it is a one-line change before merge.
+3. The random rules' p uses trend's in-share over the whole read window (a property of the null, never
+   traded). An expanding in-share up to each month is the alternative.
+
+### Mac commands (read only, no freeze)
+
+Coverage only (computes no return, writes nothing under `OUTPUT_DIR/lab_studies`):
+
+    cd /Users/kevinlee/Stockpy-live && .venv/bin/python -m scripts.lab_backtest --study l4 --coverage-only --end 2026-11-30 --candidates-file ~/.stockpy_local/output/lab_studies/lab_candidates.txt --exclude-file ~/.stockpy_local/output/lab_studies/lab_exclusions.txt --bars-cache ~/.stockpy_local/lab_caches/l4_preview/from2005_bars_2026-11-30.pkl --etf-bars-cache ~/.stockpy_local/lab_caches/l4_preview/l4_etf_bars_2026-11-30.pkl
+
+Do not run the read itself (without `--coverage-only`) before the scheduler freezes it: that is
+reading the data. `--freeze` is for the scheduler only.
