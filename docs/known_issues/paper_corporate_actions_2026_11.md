@@ -383,6 +383,8 @@ before PR #1484 flagged `kelly_ledger_rows_not_corrected=N` instead of correctin
 * **How to run.** Stop the daemon, then run it dry first (the default, which writes nothing). Then
   run it with `--apply`; everything is written in one transaction. Tests:
   `tests/test_backfill_split_kelly_rows.py`.
+* **Run on the operator's Mac (2026-11-27).** The dry run found **0 rows** to correct, so
+  `--apply` had nothing to write and was not run. No live `trades` row was changed.
 
 
 ## Follow-up 2026-11-29: batch review #12 (exit-state marks and not-a-split events)
