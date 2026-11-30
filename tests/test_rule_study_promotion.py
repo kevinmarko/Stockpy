@@ -2088,7 +2088,9 @@ class TestExitRulesAdoption:
         assert ch is None and why.startswith("registry_arm_not_single_change: 2 differing keys")
 
     def test_control_keys_of_s5_and_every_kind(self):
-        assert rsp.control_keys(_s5()) == {ATR, TRAIL, TSTOP}
+        # 2026-11-30: S5 lists only its two adoption keys; the ATR multiple stays its pause
+        # input but no longer blocks S2's adoption (TestRuleStudiesRunConcurrently).
+        assert rsp.control_keys(_s5()) == {TRAIL, TSTOP}
         for st in rsp.RULE_STUDIES:
             assert {TRAIL, TSTOP} <= rsp.control_keys(st), st.study_id
 
@@ -2261,15 +2263,12 @@ class TestExitRulesAdoption:
         assert res.status == "rolled_back" and res.wrote and store_flags() == {}
 
     def test_s2_and_s5_never_both_wait_on_each_other(self):
-        # Each reads the other's key (S2's arm A has no trailing or time stop;
-        # S5's arms run at k_act), a mutual pair the cross-study check alone
-        # would strand: S5's queue entry waits for S2 to SETTLE before it
-        # activates, so S5 is never active while S2 is unsettled.
+        # Since 2026-11-30 S5 runs beside S2 (no waits_for) and lists only the exit-rule keys, so S2's
+        # adoption never defers on S5: the mutual S2<->S5 deferral is gone (TestRuleStudiesRunConcurrently).
         from execution import rule_studies as rs
 
-        s5q = rs.get_queued(S5)
-        assert "s2_atr_stop" in s5q.waits_for
-        assert ATR in rsp.control_keys(_s5()) and TRAIL in rsp.control_keys(get_study(S2))
+        assert rs.get_queued(S5).waits_for == ()
+        assert ATR not in rsp.control_keys(_s5()) and TRAIL in rsp.control_keys(get_study(S2))
 
 
 class TestExitRuleKeyPause:
@@ -2308,3 +2307,119 @@ class TestExitRuleKeyPause:
                   dataclasses.replace(rs.STUDY_QUEUE[1].definition, activation_controls={PROBE: 0.01})]
         for st in others:
             assert pause_reason(st, on) == pause_reason(st, off), st.study_id
+
+
+# ---------------------------------------------------------------------------
+# 2026-11-30: S2..S6 run concurrently (MAX_ACTIVE_STUDIES 5, S5 no longer waits for S2)
+# ---------------------------------------------------------------------------
+
+
+def _active_all():
+    _activate_s4()
+    _activate_s6()
+    return _activate_s5()
+
+
+class TestRuleStudiesRunConcurrently:
+    def test_s2_adopt_is_not_deferred_by_a_collecting_s5_and_pauses_it(self, alerts):
+        # Old code: S5 listed the ATR multiple, so S2 deferred "other_study_unsettled:s5_exit_rules".
+        st5 = _s5()
+        freeze_s2("C")  # S3 settled; S5 collecting
+        res = run(S2)
+        assert res.status == "applied", res.reason
+        assert store_flags() == {ATR: 3.5}
+        live = settings.model_copy(update={ATR: 3.5})
+        assert pause_reason(st5, live).startswith("control_setting_changed")
+
+    def test_both_adopt_s2_applies_and_s5_is_refused_not_deferred(self, monkeypatch, s5_live, alerts):
+        # Old code: both deferred, each naming the other as pending, on every run.
+        st5 = _s5()
+        freeze_s2("C")
+        freeze_s5(st5, "B")
+        by = {r.study_id: r for r in rsp.run_all()}
+        assert by[S2].status == "applied", by[S2].reason
+        assert by[S5].status == "refused" and by[S5].reason.startswith("baseline_changed"), by[S5].reason
+        assert store_flags() == {ATR: 3.5}  # only the multiple; no trailing stop at an unmeasured multiple
+        again = {r.study_id: r for r in rsp.run_all()}
+        assert all(r.status != "deferred" for r in again.values())
+
+    def test_s5_adopt_defers_naming_s2_while_s2_collects(self, s5_live, alerts):
+        st5 = _s5()
+        freeze(S3, None, {"B": "KEEP"})
+        freeze_s5(st5, "B")
+        res = rsp.run_study(st5)
+        assert res.status == "deferred" and S2 in res.reason and store_flags() == {}
+
+    def test_s5_adopt_defers_naming_s2_while_s2s_adopt_waits_behind_s3(self, s5_live, alerts):
+        st5 = _s5()
+        freeze(S2, "C")  # S3 still collecting: S2's own promotion is pending
+        freeze_s5(st5, "B")
+        res = rsp.run_study(st5)
+        assert res.status == "deferred" and S2 in res.reason and store_flags() == {}
+
+    def test_s5_adopt_applies_after_s2_keep_with_the_rest_settled(self, s5_live, alerts):
+        st5 = _s5()
+        _settle_s2_s3()  # S2 KEEP, S3 KEEP; S4 and S6 not activated
+        freeze_s5(st5, "B")
+        res = rsp.run_study(st5)
+        assert res.status == "applied", res.reason
+        assert store_flags() == {TRAIL: True}
+
+    def test_s2_adopt_still_defers_while_s3_is_unsettled_and_never_for_s4_or_s6(self, s5_live, alerts):
+        _active_all()  # S4, S6, S5 all collecting
+        freeze(S2, "C")  # S3 still collecting
+        res = run(S2)
+        assert res.status == "deferred" and S3 in res.reason
+        assert S4 not in res.reason and S6 not in res.reason and S5 not in res.reason
+        freeze(S3, None, {"B": "KEEP"})
+        res = run(S2)  # S4, S6 and S5 are collecting but none lists the multiple
+        assert res.status == "applied", res.reason
+
+    def test_the_adoption_block_graph_has_no_cycle(self):
+        # X -> Y when X's adoption key is one of Y's control_keys (X defers while Y is unsettled).
+        _active_all()
+        from execution.rule_studies import active_studies
+
+        studies = {st.study_id: st for st in active_studies()}
+        assert {S2, S3, S4, S5, S6} <= set(studies)
+        edges = {sid: set() for sid in studies}
+        for sid, st in studies.items():
+            keys = set()
+            for arm in st.arms:
+                ch, _why = rsp.derive_change(st, arm)
+                if ch is not None:
+                    keys.add(ch.key)
+            for oid, other in studies.items():
+                if oid != sid and keys & set(rsp.control_keys(other)):
+                    edges[sid].add(oid)
+
+        def has_cycle(node, stack):
+            if node in stack:
+                return True
+            return any(has_cycle(n, stack | {node}) for n in edges[node])
+
+        assert not any(has_cycle(n, frozenset()) for n in edges), edges
+        assert S5 not in edges[S2] and S2 in edges[S5]
+
+    def test_the_adopted_alert_names_the_study_it_pauses(self, alerts):
+        _s5()
+        freeze_s2("C")
+        assert run(S2).status == "applied"
+        msg = alerts[-1][1]
+        assert f"Pauses {S5} (control_setting_changed" in msg and "no new legs; reads at its hard stop" in msg
+
+    def test_the_adopted_alert_names_no_pause_when_nothing_is_paused(self, alerts):
+        freeze_s2("C")  # no S5 activated
+        assert run(S2).status == "applied"
+        assert "Pauses" not in alerts[-1][1]
+
+    def test_the_pause_note_is_fail_soft(self, monkeypatch, alerts):
+        _s5()
+        freeze_s2("C")
+
+        def _boom(*a, **k):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(rsp, "pause_reason", _boom)
+        assert run(S2).status == "applied"
+        assert alerts and "Pauses" not in alerts[-1][1]

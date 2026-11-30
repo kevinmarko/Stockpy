@@ -736,19 +736,21 @@ describe("RuleTests queue", () => {
   it("shows who holds the slots and the queued studies in order, in plain English (default mock)", async () => {
     renderAt();
     const q = await screen.findByTestId("rule-study-queue");
-    expect(within(q).getByTestId("rule-study-slots")).toHaveTextContent("Slots: 2 of 2 held");
+    expect(within(q).getByTestId("rule-study-slots")).toHaveTextContent("Slots: 2 of 5 held");
     expect(within(q).getByTestId("slot-holder-s2_atr_stop")).toHaveTextContent("Collecting: its read is not frozen yet");
     const rows = within(q).getAllByTestId(/^queue-row-/);
     expect(rows.map((r) => r.getAttribute("data-testid"))).toEqual([
       "queue-row-s4_extended_hours_entries", "queue-row-s6_sizing", "queue-row-s5_exit_rules",
     ]);
     const s4 = within(q).getByTestId("queue-row-s4_extended_hours_entries");
-    // S4 is built (D2 PR 2): only the slots hold it back.
+    // Cap 5 (2026-11-30): three slots are free and S4, S6, S5 are all built, so each is due.
     expect(s4).not.toHaveTextContent("Its collection code is not built yet");
-    expect(s4).toHaveTextContent("Waiting for a free slot");
+    expect(s4).toHaveTextContent("Due: the next daily run activates it");
+    expect(s4).not.toHaveTextContent("Waiting for a free slot");
     expect(s4).toHaveTextContent("Not activated");
-    expect(within(q).getByTestId("queue-row-s6_sizing")).toHaveTextContent("Behind s4_extended_hours_entries in the queue");
-    expect(within(q).getByTestId("queue-row-s5_exit_rules")).toHaveTextContent("Waits for: s2_atr_stop");
+    expect(within(q).getByTestId("queue-row-s6_sizing")).toHaveTextContent("Due: the next daily run activates it");
+    expect(within(q).getByTestId("queue-row-s5_exit_rules")).toHaveTextContent("Due: the next daily run activates it");
+    expect(within(q).getByTestId("queue-row-s5_exit_rules")).not.toHaveTextContent("Waits for");
     // raw codes are not shown as such
     expect(q).not.toHaveTextContent("collection_not_built");
   });
@@ -776,7 +778,7 @@ describe("RuleTests queue", () => {
     const s5 = await screen.findByTestId("queue-row-s5_exit_rules");
     expect(s5).toHaveTextContent("Held: the live setting it would take at activation is unusable (PAPER_PIPELINE_ATR_STOP_MULTIPLE=0.0)");
     expect(s5).toHaveTextContent("any usable value is taken");
-    expect(screen.getByTestId("rule-study-slots")).toHaveTextContent("Slots: 0 of 2 held");
+    expect(screen.getByTestId("rule-study-slots")).toHaveTextContent("Slots: 0 of 5 held");
   });
 
   it("an unreadable activation record is shown as holding a slot", async () => {
@@ -907,9 +909,8 @@ describe("activated S4 and queued studies", () => {
     renderAt("/strategies/rule-tests?study=s6_sizing");
     const pane = await screen.findByTestId("rule-tests-queued-s6_sizing");
     expect(screen.queryByTestId("rule-tests-unknown-study")).not.toBeInTheDocument();
-    expect(within(pane).getByTestId("rule-tests-queued-state-s6_sizing")).toHaveTextContent("Not collecting · Queued");
+    expect(within(pane).getByTestId("rule-tests-queued-state-s6_sizing")).toHaveTextContent("Not collecting · Due: the next daily run activates it");
     expect(await within(pane).findByTestId("rule-tests-not-collecting-s6_sizing")).toHaveTextContent("not collecting");
-    expect(within(pane).getByTestId("rule-tests-queued-reason-s6_sizing")).toHaveTextContent("Waiting for a free slot");
     expect(within(pane).getByTestId("rule-tests-armvalue-s6_sizing-B")).toHaveTextContent("flat paper probe");
     expect(within(pane).queryByTestId("rule-tests-entries")).not.toBeInTheDocument();
     expect(within(pane).queryByRole("tab")).not.toBeInTheDocument();

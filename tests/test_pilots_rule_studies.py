@@ -937,16 +937,14 @@ def test_payload_carries_queue_and_slots(monkeypatch, tmp_path):
     assert [r["study_id"] for r in out["queue"]] == ["s4_extended_hours_entries", "s6_sizing", "s5_exit_rules"]
     assert [r["position"] for r in out["queue"]] == [1, 2, 3]
     s4, s6, s5 = (_qrows(out)[k] for k in ("s4_extended_hours_entries", "s6_sizing", "s5_exit_rules"))
-    # One active study (SMALL) holds one of two slots and S4 is built (D2 PR 2): this pass would
-    # activate it (the GET only plans; it never writes an activation record).
+    # One active study (SMALL) holds one of five slots (2026-11-30) and S4, S6 and S5 are all built,
+    # so this pass would activate all three (the GET only plans; it never writes an activation record).
     assert s4["state"] == "due" and s4["reasons"] == []
-    # S6 is built (D2 S6 PR 2): only the slot holds it.
-    assert s6["reasons"] == ["waiting_for_slot"]
-    # S5 is built too (D2 S5 PR 2): only the strict order holds it (S6 waits for the slot).
-    assert s5["reasons"] == ["queued_behind:s6_sizing"]
+    assert s6["state"] == "due" and s6["reasons"] == []
+    assert s5["state"] == "due" and s5["reasons"] == []
     assert not rs.activation_path("s4_extended_hours_entries").exists()
-    assert s5["waits_for"] == ["s2_atr_stop"] and s5["activated_at"] is None and s5["start_date"] is None
-    assert out["slots"] == {"max": 2, "held": 1, "over_cap": False,
+    assert s5["waits_for"] == [] and s5["activated_at"] is None and s5["start_date"] is None
+    assert out["slots"] == {"max": 5, "held": 1, "over_cap": False,
                             "holders": [{"study_id": SMALL.study_id, "why": "collecting (no_frozen_read)"}]}
     json.dumps(out, allow_nan=False)
 
@@ -955,6 +953,7 @@ def test_queue_waiting_for_slot_and_for_a_study_to_settle(monkeypatch, tmp_path)
     from tests.test_rule_study_queue import exit_definition, queue_with
 
     _queue_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(rs, "MAX_ACTIVE_STUDIES", 2)  # the cap-2 mechanism (5 since 2026-11-30)
     other = replace(SMALL, study_id="s9_other", title="other")
     monkeypatch.setattr(rs, "RULE_STUDIES", (SMALL, other))  # both slots held
     queue_with(monkeypatch, exit_definition)

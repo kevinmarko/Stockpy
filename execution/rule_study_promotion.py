@@ -33,7 +33,10 @@ Safety properties (each pinned by ``tests/test_rule_study_promotion.py``):
   live ATR multiple still equals the one in force at activation (k_act) and
   the OTHER S5 key is still at its control value (B and C combined was not
   tested; ``baseline_changed`` otherwise), and never while any other study is
-  unsettled (both keys are in every kind's :func:`control_keys`). Its ADOPT
+  unsettled (both keys are in every kind's :func:`control_keys`; the ATR
+  multiple is not in S5's own, so S5 never blocks S2's adoption, operator
+  2026-11-30: an S2 adoption pauses S5 and S5's ADOPT is then refused as
+  ``baseline_changed``). Its ADOPT
   alert lists the open positions the rule's first cycle would close
   (operator answer N2).
 * It acts on a frozen read only, on its ``recommended_arm`` only (no fallback
@@ -101,6 +104,7 @@ from execution.rule_studies import (
     SIZING_PROBE_KEY,
     RuleStudy,
     active_studies,
+    hard_stop_date,
     paper_regime_floor,
     pause_reason,
 )
@@ -310,7 +314,11 @@ def control_keys(study: RuleStudy) -> FrozenSet[str]:
     while any other study is unsettled. They are a pause input for S5 only
     (``rule_studies.exit_rule_key_pause``), never for S2, S3, S4 or S6
     (operator N1, 2026-11-29: a key set by hand while one of them collects
-    is unguarded; RUNBOOK §3.31)."""
+    is unguarded; RUNBOOK §3.31).
+
+    S5 (``KIND_EXIT_RULES``) lists :data:`EXIT_RULE_KEYS` only, not the ATR
+    multiple (operator, 2026-11-30): S2's adoption is never deferred by S5,
+    and S5 adopts only after S2, S3, S4 and S6 settle."""
     if getattr(study, "kind", None) == KIND_DEFERRAL:
         # S4 never pauses on, and never blocks another study's adoption of,
         # the ATR multiple: both its arms run at the live one (D1 operator
@@ -321,6 +329,14 @@ def control_keys(study: RuleStudy) -> FrozenSet[str]:
         # arms run at the live one, D1 operator answer 2), so it never blocks
         # S2's adoption of it. The probe-floor flag is recorded, not paused on.
         return frozenset({SIZING_PROBE_KEY}) | EXIT_RULE_KEYS
+    if getattr(study, "kind", None) == KIND_EXIT_RULES:
+        # S5 lists the exit-rule keys only. The ATR multiple stays its pause
+        # input (rule_studies.pause_reason -> control_setting_changed) and its
+        # baseline check (_exit_rules_baseline_reason), but by the operator's
+        # 2026-11-30 decision it no longer blocks S2's adoption of it: with S2
+        # and S5 both listing it, each deferred while the other was unsettled
+        # (a mutual-deferral deadlock once S5 stopped waiting for S2).
+        return EXIT_RULE_KEYS
     keys = {study.control_setting} | set(EXIT_RULE_KEYS)
     if study.kind == KIND_ENTRY:
         keys |= {k for k, _ in ENTRY_CONTROL_SETTINGS}
@@ -903,13 +919,49 @@ def _applied_reason(timing: str, sleeve_note: Optional[str], prefix: str = "appl
     return "; ".join(p for p in (prefix, sleeve_note, timing) if p)
 
 
+def _pauses_note(study: RuleStudy, key: str, before: Any, after: Any, settings_obj: Any) -> str:
+    """" Pauses <id> (<why>): no new legs; reads at its hard stop <date>." for
+    every OTHER active, unfrozen study that this adoption pauses (its
+    :func:`pause_reason` is None with ``key`` at ``before`` and set with
+    ``key`` at ``after``); "" when none. Fail-soft (2026-11-30): on any error
+    nothing is appended and the error is logged."""
+    if settings_obj is None:
+        return ""
+    try:
+        was = _copy_with(settings_obj, key, before)
+        now = _copy_with(settings_obj, key, after)
+        parts: List[str] = []
+        for other in active_studies():
+            if other.study_id == study.study_id:
+                continue
+            try:
+                rd, _, _why = _frozen_shadow_read(other, _read_paths(other)[0])
+                if rd is not None:
+                    continue  # frozen: nothing more to collect, nothing to pause
+                if pause_reason(other, was) is not None:
+                    continue  # already paused before this change
+                why = pause_reason(other, now)
+                if why is None:
+                    continue
+                stop = hard_stop_date(other)
+                parts.append(f" Pauses {other.study_id} ({why}): no new legs; reads at its hard stop "
+                             f"{stop.isoformat() if stop else 'date unknown'}.")
+            except Exception:  # noqa: BLE001 -- per-study; never blocks the alert
+                logger.warning("rule_study_promotion: pause note for %s failed", other.study_id, exc_info=True)
+        return "".join(parts)
+    except Exception:  # noqa: BLE001 -- fail soft: the alert goes out without it
+        logger.warning("rule_study_promotion: pause note failed", exc_info=True)
+        return ""
+
+
 def _adopted_alert(study: RuleStudy, store: Any, arm: str, key: str, before: Any, after: Any,
                    row_id: Optional[int], *, timing: str, sleeve_note: Optional[str] = None,
-                   extra: str = "") -> None:
+                   extra: str = "", settings_obj: Any = None) -> None:
     hint = (f"python scripts/rule_study_promotion.py --rollback {row_id}" if row_id is not None
             else f"restore {key} by hand (runtime-flags store)")
     sleeve = f" {sleeve_note[:1].upper()}{sleeve_note[1:]}." if sleeve_note else ""
     first = _first_cycle_note(study, key, after)
+    first += _pauses_note(study, key, before, after, settings_obj)
     _send_alert(
         f"Rule study {study.study_id}: arm {arm} adopted",
         f"{key}: {before!r} -> {after!r} (paper only); {timing}.{sleeve}{extra}{first}"
@@ -1492,7 +1544,7 @@ def _apply(study: RuleStudy, store: Any, d: _Decision, settings_obj: Any, flags_
         return _release(study, store, d, pid, token, S_FAILED, reason, result,
                         still_changed=outcome == UNDO_FAILED)
     _adopted_alert(study, store, d.arm, key, d.value_before, value, pid, timing=timing,
-                   sleeve_note=d.sleeve_note)
+                   sleeve_note=d.sleeve_note, settings_obj=settings_obj)
     return result(S_APPLIED, applied_reason, promotion_id=pid, wrote=True)
 
 
@@ -1530,7 +1582,7 @@ def _recover(study: RuleStudy, store: Any, d: _Decision, settings_obj: Any, flag
             if not store.finish_applied(pid, token=new, reason=reason):
                 return result(S_SKIPPED, f"recovery_raced (row {pid})")
             _adopted_alert(study, store, str(d.arm), key, d.value_before, value_after, pid, timing=timing,
-                           sleeve_note=d.sleeve_note,
+                           sleeve_note=d.sleeve_note, settings_obj=settings_obj,
                            extra=" Recovered: an earlier run wrote it but did not record it.")
             return result(S_APPLIED, f"recovered_applied: the interrupted run's write landed; {timing}",
                           promotion_id=pid, value_before=d.value_before)

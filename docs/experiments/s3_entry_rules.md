@@ -1076,3 +1076,9 @@ Dated and append-only.
   - Collection is unchanged: the shadow and the rule-arm sleeves keep collecting after the hard stop
     until the shadow read freezes (the sleeves then stop new entries, as the 2026-11-27 note says);
     post-stop legs are collected but never read.
+
+- 2026-11-30: **note only (nothing above is edited).** The operator started S4, S6 and S5 alongside S2 and S3
+  (`MAX_ACTIVE_STUDIES` 2 -> 5). S3's design, arms, power math and clocks are unchanged. An S3 adoption does not
+  pause or defer S4, S5 or S6 (nothing defers S3 either): a cap or veto adoption cuts those studies' entry rate and
+  a regime-floor adoption shifts S6's weights mid-sample (disclosed in `s6_sizing.md`). As before, S2's and S6's adoptions
+  defer while S3 is unsettled (they list its keys); S3's own adoption defers for no study.

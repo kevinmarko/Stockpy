@@ -73,7 +73,7 @@ def test_registry_rejects_a_rebase_outside_the_start_session():
 
 
 def test_active_studies_within_cap():
-    assert len(rs.active_studies()) <= rs.MAX_ACTIVE_STUDIES == 2
+    assert len(rs.active_studies()) <= rs.MAX_ACTIVE_STUDIES == 5  # 2 until 2026-11-30
     rs.validate_registry()
 
 

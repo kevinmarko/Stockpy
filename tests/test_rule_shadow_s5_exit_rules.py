@@ -207,7 +207,7 @@ def test_s5_is_switched_on_in_pr2_with_this_files_definition():
     assert rs.KIND_EXIT_RULES == "exit_rules"
     assert rs.KIND_EXIT_RULES in ORIGINAL_SUPPORTED_KINDS
     q = rs.get_queued("s5_exit_rules")
-    assert q.definition == s5_definition() and q.waits_for == ("s2_atr_stop",)
+    assert q.definition == s5_definition() and q.waits_for == ()  # no waits_for since 2026-11-30
 
 
 def test_s5_definition_validates_and_its_resolved_form_too():

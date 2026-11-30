@@ -38,7 +38,7 @@ Five kinds of study exist:
   probe-weight change against the value in force at activation. Collection
   (D2 S6 PR 1), the read and the adoption key (PR 2) are built; its
   registered definition is ``STUDY_QUEUE[1].definition`` and it activates
-  from the queue after S4, when a slot frees. Its ADOPT writes the paper-only
+  from the queue after S4, when a slot frees (cap 5 since 2026-11-30). Its ADOPT writes the paper-only
   ``PAPER_PIPELINE_FLAT_PROBE_SIZING`` (``rule_study_promotion``).
 * ``kind="exit_rules"`` (S5, ``.claude/study_automation_d2_s5_implementation_plan.md``):
   S2's exit machinery (legs from main_pipeline's entries, one per arm), but the
@@ -49,7 +49,8 @@ Five kinds of study exist:
   1, 2026-11-29: ``multiple_at_activation``; :func:`resolve_queued` replaces
   the nominal arms with it). Collection (D2 S5 PR 1) and the read (PR 2) are
   built; its registered definition is ``STUDY_QUEUE[2].definition`` and it
-  activates from the queue after S6, once S2 has settled, when a slot frees
+  activates from the queue after S6 when a slot frees (since 2026-11-30 it no
+  longer waits for S2 to settle: the cap is 5 and S2..S6 run concurrently)
   (never while the live multiple is unusable: ``rule_study_queue``'s
   ``control_unavailable``). Its ADOPT writes one paper-only key (D2 S5 PR 3,
   ``rule_study_promotion``): arm B ``PAPER_PIPELINE_TRAILING_STOP_ENABLED``,
@@ -96,7 +97,9 @@ from execution.rule_arm_voids import S3_REBASE_CUTOFF_UTC
 logger = logging.getLogger(__name__)
 
 #: Hard ceiling on concurrently active studies (checked at import and by a test).
-MAX_ACTIVE_STUDIES = 2
+#: 5 since 2026-11-30 (operator): S2..S6 run concurrently; shadow legs use no
+#: capital, so the entry rate is unaffected.
+MAX_ACTIVE_STUDIES = 5
 
 KIND_EXIT = "exit"
 KIND_ENTRY = "entry"
@@ -572,8 +575,9 @@ STUDY_QUEUE: Tuple[QueuedStudy, ...] = (
         doc_path="docs/experiments/s5_exit_rules.md",
         position=3,
         registered_on=date(2026, 11, 27),
-        # Its control, the 2.5x ATR stop, is what S2 may change (s5_exit_rules.md, Queue).
-        waits_for=("s2_atr_stop",),
+        # No waits_for since 2026-11-30 (operator): S5 runs alongside S2 at the
+        # live multiple in force at activation; an S2 adoption of a different
+        # multiple pauses it (control_setting_changed).
         # The registered definition (docs/experiments/s5_exit_rules.md and its
         # 2026-11-29 notes; .claude/study_automation_d2_s5_implementation_plan.md
         # section 2.2). ``arms`` hold the registration's nominal 2.5 for the
@@ -730,7 +734,7 @@ def validate_registry(studies: Tuple[RuleStudy, ...] = RULE_STUDIES,
         raise ValueError(f"{n_active} active rule studies > MAX_ACTIVE_STUDIES={MAX_ACTIVE_STUDIES}")
     if queue is None:
         # The queue is checked against the real registry only: a caller
-        # validating its own tuple of studies is not judged on S5's waits_for.
+        # validating its own tuple of studies is not judged on the queue's waits_for.
         queue = STUDY_QUEUE if studies is RULE_STUDIES else ()
     _validate_queue(queue, seen)
 

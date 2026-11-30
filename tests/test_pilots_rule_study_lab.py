@@ -787,8 +787,9 @@ def test_queued_s6_is_an_honest_not_collecting_payload(monkeypatch, _queued_out)
     assert out["entries"] is None and out["entries_error"] is None and out["excluded_before_start"] is None
     assert out["starts_at"] is None and out["per_arm_outcomes_visible"] is False
     assert "not collecting" in out["not_collecting_reason"]
-    assert out["queue_entry"]["state"] == "queued" and out["queue_entry"]["position"] == 2
-    assert "queued_behind:s4_extended_hours_entries" in out["queue_entry"]["reasons"]
+    # Cap 5 (2026-11-30): free slots, S6 built, nothing ahead holds it: due, no reason.
+    assert out["queue_entry"]["state"] == "due" and out["queue_entry"]["position"] == 2
+    assert out["queue_entry"]["reasons"] == []
     assert [a["label"] for a in out["arms"]] == ["Kelly weight", "flat paper probe"]
     assert out["amendments_error"] is None and isinstance(out["amendments"], list)
     assert not _keys(out) & set(_QUEUED_LEAK_KEYS)
@@ -859,7 +860,7 @@ def test_queued_s5_arms_never_show_a_fixed_multiple(monkeypatch, _queued_out):
         assert a["atr_stop_multiple"] is None
         assert a["multiple_note"] == "the live PAPER_PIPELINE_ATR_STOP_MULTIPLE at activation (now 3)"
     assert "2.5" not in json.dumps(out["arms"])
-    assert out["queue_entry"]["reasons"] == ["queued_behind:s4_extended_hours_entries"]
+    assert out["queue_entry"]["state"] == "due" and out["queue_entry"]["reasons"] == []
     lab.clear_cache()
     monkeypatch.setattr(settings, "PAPER_PIPELINE_ATR_STOP_MULTIPLE", 0.0)
     out = lab.compute_study_detail(_S5)
@@ -966,7 +967,7 @@ def test_detail_endpoint_queued_study_is_200_not_404(_queued_out):
     r = client.get(f"/strategy/rule-studies/{_S6}/detail")
     assert r.status_code == 200
     body = r.json()
-    assert body["status"] == "queued" and body["entries"] is None and body["queue_entry"]["state"] == "queued"
+    assert body["status"] == "queued" and body["entries"] is None and body["queue_entry"]["state"] == "due"
     r = client.get("/strategy/rule-studies/s5_exit_rules/detail")
     assert r.status_code == 200 and r.json()["status"] == "queued"
 

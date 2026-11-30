@@ -1678,8 +1678,9 @@ python scripts/module_sleeve_read.py --dry-run  # compute and print; write and p
 
 ### 3.27 The rule-study queue: slots, activation, settling (`scripts/rule_study_queue.py`, D1 PR 2)
 
-At most `MAX_ACTIVE_STUDIES` (2) rule studies collect at once. S4, S6 and S5 are queued behind S2 and S3,
-in that order (`execution/rule_studies.py::STUDY_QUEUE`). The daily rule-evidence timer (weekdays
+At most `MAX_ACTIVE_STUDIES` (5, since 2026-11-30) rule studies collect at once. S2 and S3 hold two slots and S4, S6 and S5
+are queued, in that order (`execution/rule_studies.py::STUDY_QUEUE`); with three slots free all three activate in
+one daily pass. The daily rule-evidence timer (weekdays
 18:15 ET) runs the queue step after the promotion (§3.21).
 
 - **A slot frees when a study's shadow read freezes** (`OUTPUT_DIR/rule_studies/<study>_read.json`). From
@@ -1691,7 +1692,8 @@ in that order (`execution/rule_studies.py::STUDY_QUEUE`). The daily rule-evidenc
   - An unreadable, stale or pending frozen file does not count: the slot stays held.
 - **Activation.** The first queued study activates when three things hold:
   - its collection code exists;
-  - every study it waits for has settled (S5 waits for S2's read and promotion);
+  - every study it waits for has settled (no registered study waits for another since 2026-11-30: S5 no longer
+    waits for S2; the `waits_for` mechanism remains);
   - a slot is free.
 
   S5 also needs a usable live `PAPER_PIPELINE_ATR_STOP_MULTIPLE`, the multiple it takes at activation
@@ -1708,7 +1710,7 @@ in that order (`execution/rule_studies.py::STUDY_QUEUE`). The daily rule-evidenc
 - **S4's ADOPT is report-only and never "settles".** A frozen S4 read that says ADOPT recommends arm B,
   but no setting can switch extended BUYs off, so the promotion reports `manual_adoption` and writes
   nothing (no audit row). `is_settled(s4_extended_hours_entries)` therefore stays False ("its promotion
-  is still pending") forever. That is harmless: nothing waits on S4 (`waits_for` names only S2, for S5),
+  is still pending") forever. That is harmless: nothing waits on S4 (no study registers a `waits_for` since 2026-11-30),
   and S4's slot frees when its read freezes, whatever the verdict. Applying it is a code PR (one new
   paper-only `PAPER_PIPELINE_*` key) and the operator's call (§3.28). S5's ADOPT is applied (one of
   its two paper-only adoption keys, D2 S5 PR 3, §3.31), so it settles on its terminal row; nothing
@@ -1722,8 +1724,8 @@ python scripts/rule_study_queue.py --dry-run   # what this pass would activate, 
 | You see | Meaning | Do |
 |---|---|---|
 | `collection_not_built` | The study's collection code is not merged yet (D2) | Nothing; it stays queued |
-| `waiting_for_slot` | Both slots are held by studies still collecting | Nothing; it activates after a read freezes |
-| `waiting_for:s2_atr_stop (...)` | S5 waits for S2's read and promotion to settle | Nothing; or settle S2's promotion (§3.21) |
+| `waiting_for_slot` | Every slot (5) is held by studies still collecting | Nothing; it activates after a read freezes |
+| `waiting_for:<study> (...)` | A registered `waits_for` study has not settled (none registered since 2026-11-30) | Nothing; or settle that study's promotion (§3.21) |
 | `queued_behind:<head>` | Strict order: the head cannot activate yet | Nothing |
 | `control_unavailable:PAPER_PIPELINE_ATR_STOP_MULTIPLE=<live>` | S5 only: the live ATR multiple it would take at activation is missing, non-numeric, non-finite or <= 0 (for example 0, stops off), so it is held queued rather than activated with nothing to take | Nothing, if the stop is off on purpose. Otherwise restore a usable multiple; S5 then activates at that value on the next daily pass (any usable value is taken) |
 | `activation_unreadable` / `activation_stale` / `activation_orphan` (exit 2) | The activation record cannot be read, the registered definition changed after activation, or a record exists for a study with no code. The study collects nothing and **still holds its slot** | Do not delete the record to "retry". Read it. If the record is damaged, restore it from a backup. If the definition changed on purpose, record a dated note in the study file and decide by hand whether to retire the study (status `closed`) |
@@ -1940,7 +1942,11 @@ position it never stops).
 **Adoption conditions** (§3.21 for the rest): `baseline_changed` when the live ATR multiple is no longer
 the one in force at S5's activation (k_act), or when the other S5 key is on (B and C combined was not
 tested); deferred (`other_study_unsettled`) while any other study is unsettled, since both keys are in every
-study's control keys. S5 itself pauses (`exit_rule_key_on:<KEY>`) while either key is on.
+study's control keys. S5's own control keys are the two exit-rule keys only (2026-11-30): the ATR multiple stays its
+pause input and baseline check, so S5 never blocks S2's adoption. An S2 ADOPT that moves the multiple pauses S5
+(`control_setting_changed`; the S2 adopted alert says so) and any S5 ADOPT is then refused `baseline_changed`;
+S5 may read UNDERPOWERED or SHADOW_INVALID. A frozen S5 ADOPT can also expire (30 ET sessions) while it waits on
+S4 or S6: the read expires with an alert and you apply it by hand. S5 itself pauses (`exit_rule_key_on:<KEY>`) while either key is on.
 
 **Unguarded: a key set by hand while S4 or S6 collects (operator N1, 2026-11-29).** S4 and S6 are NOT paused
 when a key is on. Their arm-A legs model only the signal exit and the fixed stop, so a hand-set trailing or
