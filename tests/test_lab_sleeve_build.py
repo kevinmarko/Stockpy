@@ -489,3 +489,23 @@ def test_a_failing_stage_is_an_error_event_not_a_failed_pass(tmp_path):
                      candidates_reader=lambda: ["AAA"], sleeve_stage=stage)
     events = s.run_pass()
     assert events[-1].study == "sleeves" and events[-1].kind == "error"
+
+
+def test_marks_not_written_when_the_first_ledger_read_fails(lab):
+    """Audit f0504: the open-positions read returning None (ledger unreadable)
+    must not become 'no positions' and a fabricated mv-0 mark via write_marks'
+    second, successful open."""
+    lab["builder"](NIGHT).run()
+    later = datetime(2019, 4, 4, 6, 30, tzinfo=timezone.utc)
+    b = lab["builder"](later)
+    real = b.open_lab_store
+    calls = []
+
+    def flaky(**kw):
+        calls.append(1)
+        return None if len(calls) == 1 else real(**kw)
+
+    b.open_lab_store = flaky
+    events = b.run()
+    assert any(e.kind == "error" and "no marks" in e.detail for e in events)
+    assert lab_sleeve_store.read_marks(["lab/control/equal_weight"]) == []

@@ -210,3 +210,19 @@ rule.
      (the last NYSE session before the pass, so no forming bar). A coverage short of the
      500-name universe holds the read for the operator. The frozen file's draft dated note is
      written for an agent to add here.
+- 2026-11-30, leverage input fix (append-only; nothing above is edited by this
+  note; a code-review finding, not a new arm or rule). The "low leverage" input
+  was `-(debt_to_equity)`, so a company with NEGATIVE shareholders' equity (a
+  negative debt/equity) scored the highest leverage of all, the opposite of
+  what the arm means. `validation/lab_quality.py::fundamentals_inputs_asof` now
+  treats a negative debt/equity as missing leverage (that name is ranked on its
+  other quality inputs, the same as any name with a gap); zero debt/equity
+  (no debt) stays the best score and every non-negative value is unchanged.
+  **Effect on the book:** it can change the L3 quality book, by removing
+  negative-equity names' leverage advantage. A name is affected only if its
+  latest fresh report shows a negative debt/equity (rare, mostly buyback-heavy
+  names and distressed ones); the arms, the universe, the sector-neutral
+  composite, the cost model and the decision rule are unchanged. Any read or
+  freeze computed before this date used the old input and is not re-run here;
+  reads from this date on use the corrected one. Recorded before any further
+  return of this group was computed.

@@ -258,3 +258,16 @@ class TestForecastingStepFallbackHonesty:
         ForecastingStep().run(_ctx(df, None))
         assert len(built) == 1
         assert df.iloc[0]["Forecast_30"] == pytest.approx(150.0 * 1.03)
+
+
+class TestForecastingStepEmptyHistoryFrame:
+    """Audit f0130: a column-less / empty history frame must not abort the step."""
+
+    @pytest.mark.parametrize("bad", [pd.DataFrame(), pd.DataFrame({"Open": [1.0, 2.0]})])
+    def test_history_frame_without_close_does_not_abort_other_symbols(self, bad):
+        df = pd.DataFrame({"Symbol": ["BAD", "OK"], "Price": [100.0, 150.0]})
+        ctx = _ctx(df, _FakeEngineHealthy())
+        ctx.tech_raw = {"BAD": bad}
+        ForecastingStep().run(ctx)  # must not raise KeyError
+        ok = df[df["Symbol"] == "OK"].iloc[0]
+        assert ok["Forecast_10"] == pytest.approx(150.0 * 1.01)

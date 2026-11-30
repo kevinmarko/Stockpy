@@ -1193,66 +1193,78 @@ class EvaluationEngine:
             slippage = np.nan
             
             if not trade_df.empty:
-                # Get the most recent trade (open or closed)
-                # Sort by entry_ts descending
-                trade_df['entry_ts'] = pd.to_datetime(trade_df['entry_ts'])
-                trade_df = trade_df.sort_values(by='entry_ts', ascending=False)
-                latest_trade = trade_df.iloc[0]
+                # Audit f0080: parsing one ledger row (a None entry_price, mixed-
+                # timezone or unparseable stamps) must never abort the whole
+                # evaluation -- and with it the heat-limit halt below. A bad row
+                # leaves THAT symbol's metrics NaN (never a guess) and is logged.
+                try:
+                    # Get the most recent trade (open or closed)
+                    # Sort by entry_ts descending
+                    trade_df['entry_ts'] = pd.to_datetime(trade_df['entry_ts'])
+                    trade_df = trade_df.sort_values(by='entry_ts', ascending=False)
+                    latest_trade = trade_df.iloc[0]
                 
-                entry_price = float(latest_trade['entry_price'])
-                entry_ts = latest_trade['entry_ts']
-                exit_ts = latest_trade['exit_ts']
-                if pd.isna(exit_ts) or exit_ts is None:
-                    from datetime import datetime, timezone
-                    exit_ts = datetime.now(timezone.utc).replace(tzinfo=None)
-                else:
-                    exit_ts = pd.to_datetime(exit_ts)
+                    entry_price = float(latest_trade['entry_price'])
+                    entry_ts = latest_trade['entry_ts']
+                    exit_ts = latest_trade['exit_ts']
+                    if pd.isna(exit_ts) or exit_ts is None:
+                        from datetime import datetime, timezone
+                        exit_ts = datetime.now(timezone.utc).replace(tzinfo=None)
+                    else:
+                        exit_ts = pd.to_datetime(exit_ts)
                 
-                # Fetch actual OHLC history from data provider to get actual High and Low of the hold period
-                if data_provider is not None:
-                    try:
-                        if hasattr(data_provider, 'fetch_technical_raw'):
-                            # Index into the single batch pre-fetch above instead of
-                            # re-fetching this symbol on its own (latent N+1).
-                            history_df = prefetched_tech.get(symbol)
-                        elif isinstance(data_provider, dict):
-                            history_df = data_provider.get(symbol)
-                        else:
-                            history_df = None
+                    # Fetch actual OHLC history from data provider to get actual High and Low of the hold period
+                    if data_provider is not None:
+                        try:
+                            if hasattr(data_provider, 'fetch_technical_raw'):
+                                # Index into the single batch pre-fetch above instead of
+                                # re-fetching this symbol on its own (latent N+1).
+                                history_df = prefetched_tech.get(symbol)
+                            elif isinstance(data_provider, dict):
+                                history_df = data_provider.get(symbol)
+                            else:
+                                history_df = None
 
-                        if history_df is not None and not history_df.empty:
-                            # Same alignment + slice as calculate_edge_ratio
-                            # (_hold_period_bars): naive-UTC trade stamps,
-                            # daily bars by New York session date entry..exit
-                            # inclusive, intraday bars on exact UTC stamps.
-                            hold_period = self._hold_period_bars(history_df, entry_ts, exit_ts)[0]
-                            # A fill outside its (adjusted) entry bar, e.g.
-                            # after a split, is not measurable here: NaN.
-                            # Realized Slippage stays NaN too, deliberately:
-                            # it compares the raw fill with today's (split-
-                            # adjusted) Price, equally wrong after a split.
-                            if not hold_period.empty and self._entry_unmeasurable_reason(
-                                entry_price, hold_period, entry_ts
-                            ) is None:
-                                max_high = float(hold_period['High'].max())
-                                min_low = float(hold_period['Low'].min())
-                                position_type = self._normalize_trade_side(latest_trade['side'])
+                            if history_df is not None and not history_df.empty:
+                                # Same alignment + slice as calculate_edge_ratio
+                                # (_hold_period_bars): naive-UTC trade stamps,
+                                # daily bars by New York session date entry..exit
+                                # inclusive, intraday bars on exact UTC stamps.
+                                hold_period = self._hold_period_bars(history_df, entry_ts, exit_ts)[0]
+                                # A fill outside its (adjusted) entry bar, e.g.
+                                # after a split, is not measurable here: NaN.
+                                # Realized Slippage stays NaN too, deliberately:
+                                # it compares the raw fill with today's (split-
+                                # adjusted) Price, equally wrong after a split.
+                                if not hold_period.empty and self._entry_unmeasurable_reason(
+                                    entry_price, hold_period, entry_ts
+                                ) is None:
+                                    max_high = float(hold_period['High'].max())
+                                    min_low = float(hold_period['Low'].min())
+                                    position_type = self._normalize_trade_side(latest_trade['side'])
 
-                                # UNROUNDED excursions (identical to
-                                # calculate_edge_ratio); NaN for an unknown
-                                # direction -- never guessed.
-                                mae, mfe = self._excursions(
-                                    entry_price, max_high, min_low, position_type
-                                )
+                                    # UNROUNDED excursions (identical to
+                                    # calculate_edge_ratio); NaN for an unknown
+                                    # direction -- never guessed.
+                                    mae, mfe = self._excursions(
+                                        entry_price, max_high, min_low, position_type
+                                    )
 
-                                # Edge Ratio: NaN when MAE < 1e-12 or either is NaN.
-                                edge_ratio = self._edge_ratio_from(mfe, mae)
+                                    # Edge Ratio: NaN when MAE < 1e-12 or either is NaN.
+                                    edge_ratio = self._edge_ratio_from(mfe, mae)
 
-                                # Realized Slippage
-                                arrival_price = float(row.get('Price', entry_price))
-                                slippage = self.calculate_realized_slippage(entry_price, arrival_price)
-                    except Exception as e:
-                        logger.warning(f"Failed to fetch actual hold period history for {symbol}: {e}")
+                                    # Realized Slippage
+                                    arrival_price = float(row.get('Price', entry_price))
+                                    slippage = self.calculate_realized_slippage(entry_price, arrival_price)
+                        except Exception as e:
+                            logger.warning(f"Failed to fetch actual hold period history for {symbol}: {e}")
+                except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6 dead-letter this symbol
+                    logger.warning(
+                        "evaluate_portfolio: unusable trade row for %s (%s: %s) -- its "
+                        "Entry_Price/MAE/MFE/Edge Ratio/Slippage stay NaN.",
+                        symbol, type(exc).__name__, exc,
+                    )
+                    entry_price = mae = mfe = edge_ratio = slippage = np.nan
             
             # NOTE: a fallback used to live here that, when no TransactionsStore
             # trade existed, derived MAE/MFE from a single day's High/Low

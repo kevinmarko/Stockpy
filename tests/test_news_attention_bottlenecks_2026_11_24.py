@@ -294,7 +294,11 @@ class TestBatchedFinbertRead:
         monkeypatch.setattr(settings, "FINBERT_SCORE_CACHE_ENABLED", True)
 
         headlines = ["Stock surges on record profit", "Shares plunge after lawsuit", "Flat day"]
-        first = nc.score_headlines(headlines, pipeline=None)  # fills the cache
+        def _fake_finbert(batch, **kwargs):  # only FinBERT scores are cached (audit f0209)
+            return [[{"label": "positive", "score": 0.6}, {"label": "neutral", "score": 0.3},
+                     {"label": "negative", "score": 0.1}] for _ in batch]
+
+        first = nc.score_headlines(headlines, pipeline=_fake_finbert)  # fills the cache
         store = real_cls(db_path=db)
         calls = {"n": 0}
         orig = real_cls.get_finbert_score
@@ -304,7 +308,7 @@ class TestBatchedFinbertRead:
             return orig(self, h)
 
         monkeypatch.setattr(real_cls, "get_finbert_score", _counting)
-        second = nc.score_headlines(headlines, pipeline=None)
+        second = nc.score_headlines(headlines, pipeline=_fake_finbert)
         assert second == first
         assert calls["n"] == 0  # per-row reads no longer used
         assert store.get_finbert_scores([nc._content_hash(h) for h in headlines]).keys() == {

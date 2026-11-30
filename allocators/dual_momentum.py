@@ -285,7 +285,9 @@ class DualMomentumAllocator:
             return pd.DataFrame(columns=["date", "allocation", "return", "cumulative_return"])
 
         result = pd.DataFrame(records)
-        result["cumulative_return"] = (1.0 + result["return"]).cumprod() - 1.0
+        # skipna=False (audit f0170): an unmeasured (NaN) month makes every later
+        # cumulative value NaN instead of compounding the gap as a flat 0%.
+        result["cumulative_return"] = (1.0 + result["return"]).cumprod(skipna=False) - 1.0
         return result
 
     # ------------------------------------------------------------------

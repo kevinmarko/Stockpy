@@ -402,7 +402,11 @@ def fundamentals_inputs_asof(rows: Mapping[str, pd.DataFrame],
         if fresh:
             last = rep.iloc[-1]
             de = pd.to_numeric(last.get("debt_to_equity"), errors="coerce")
-            if pd.notna(de) and math.isfinite(float(de)):
+            # Audit f0458: negative equity makes debt/equity negative, and
+            # -(de) would rank the most distressed balance sheet as the
+            # lowest leverage. A negative ratio is unmeasurable here (missing,
+            # ranked on the other inputs); 0 (no debt) stays the best score.
+            if pd.notna(de) and math.isfinite(float(de)) and float(de) >= 0:
                 lev = -float(de)
             mc = pd.to_numeric(last.get("market_cap"), errors="coerce")
             if pd.notna(mc) and math.isfinite(float(mc)) and float(mc) > 0:

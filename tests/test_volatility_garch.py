@@ -322,3 +322,35 @@ class TestPinnedCoreValues:
         assert set(got) == set(_PINNED_INDICATORS)
         for name, expected in _PINNED_INDICATORS.items():
             assert got[name] == pytest.approx(expected, rel=1e-9), name
+
+
+class TestNonConvergedFitFallsBack:
+    """Audit f0560: arch reports a failed optimizer via a nonzero
+    ``convergence_flag`` (a ConvergenceWarning, not an exception); the fit's
+    numbers must not be used as a measured vol."""
+
+    @staticmethod
+    def _fake_model(flag: int):
+        res = mock.MagicMock()
+        res.convergence_flag = flag
+        fc = mock.MagicMock()
+        fc.variance.iloc.__getitem__.return_value.values = np.full(5, 4.0)  # a plausible-looking path
+        res.forecast.return_value = fc
+        model = mock.MagicMock()
+        model.fit.return_value = res
+        return mock.MagicMock(return_value=model)
+
+    def test_nonzero_convergence_flag_uses_the_historical_fallback(self):
+        df = _ohlcv(150, seed=11)
+        with mock.patch("volatility.garch.arch_model", self._fake_model(4)):
+            ts = GarchVolatilityEstimator().estimate_gjr_garch_volatility_term_structure(df, [1, 5])
+        returns = df["Close"].pct_change().dropna()
+        expected = float(max(0.02, min(3.0, returns.tail(20).std() * np.sqrt(252))))
+        assert ts == {1: pytest.approx(expected), 5: pytest.approx(expected)}
+
+    def test_zero_convergence_flag_keeps_the_fitted_term_structure(self):
+        df = _ohlcv(150, seed=11)
+        with mock.patch("volatility.garch.arch_model", self._fake_model(0)):
+            ts = GarchVolatilityEstimator().estimate_gjr_garch_volatility_term_structure(df, [1, 5])
+        # variance 4.0 (scaled units) -> sqrt(4)*sqrt(252)/100
+        assert ts[1] == pytest.approx(2.0 * np.sqrt(252) / 100.0)

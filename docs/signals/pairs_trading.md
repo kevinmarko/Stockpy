@@ -53,6 +53,19 @@ ADF p-value: rolling_adf_pvalue(u_t, window=60)
 | **Cointegration Break Exit** | Rolling ADF $p > 0.10$ | Emergency close (Cointegration broken) |
 | **Stop Loss Exit** | $\|Z_t\| > 4.0$ | Hard stop exit to prevent divergence runaway |
 
+**Entry is gated by the exit conditions (2026-11-30).** A new position needs the cointegration
+intact (rolling ADF $p \le 0.10$) **and** the spread inside the stop ($\|Z_t\| < 4.0$).
+Before, the entry only looked at $\|Z_t\| > 2.0$, so a bar with a broken ADF or $\|Z_t\| > 4.0$
+entered and the very next bar exited on the same condition, flipping every bar and paying
+turnover each time. After a **stop-loss exit** the pair stays flat until $\|Z_t\|$ is back
+inside the entry band ($< 2.0$), so a spread falling from beyond the stop to just inside it
+does not re-enter immediately. Normal round trips (enter at $\|Z_t\| > 2.0$ with $p \le 0.10$,
+exit on the 0-cross) are unchanged. The state machine is the pure function
+`signals/pairs_trading.py::_pairs_positions` (`tests/test_pairs_trading_entry_gating.py`);
+the lookahead perturbation tests (`tests/test_pairs_lookahead.py`) still pass. **Validation
+note:** the registered `pairs_trading` strategy's numbers below predate this change and were not
+re-run here; the next `refresh_validations` run reports the new ones.
+
 ---
 
 ## Risk Gates & Drawdown Controls

@@ -4134,3 +4134,43 @@ V3 0.756, V1 0.695. Sharpe variance across variants 0.0050.
   variant (the 2026-11-26 caveat stands).
 - **The last bar is partial:** the run read the 2026-11-27 half-day session mid-session (1 bar).
 - The generated `reports/*` files are untracked and were not committed.
+
+## 2026-11-30: PBO no longer counts an unmeasured path as "not overfit"; CPCV and drift code-review fixes
+
+A code review of the validation layer found five measurement gaps. None changes a threshold
+(`PBO < 0.50`, `DSR > 0.95`, net Sharpe `> 0.5`, MaxDD `< 30%` are untouched), and no
+validation was re-run for this entry: the numbers recorded above are as measured then.
+
+**PBO (`validation/metrics.py::probability_of_backtest_overfitting`).** With two or more
+candidate trials, a path where every OTHER trial's out-of-sample Sharpe is NaN made
+`nanmedian` the selected trial's own value, the strict `<` was never true, and the path
+counted as a measured "not overfit" without anything having been compared. Such a path (fewer
+than two finite OOS Sharpes) is now excluded from the denominator, like the existing
+all-NaN-IS and NaN-selected-OOS paths; if no path remains the PBO is NaN. **NaN fails closed**:
+`ValidationReport.deployable` evaluates `pbo < PBO_MAX` (False for NaN), `ml/registry_io.py::
+compute_deployable` does the same, `_json_float` writes it as JSON `null`, and
+`tests/test_pbo.py::test_nan_pbo_fails_the_deployability_gate_closed` pins it. Effect on
+registered strategies: only a multi-trial strategy that had such a path can move (its PBO is then
+computed over the remaining paths, or NaN); this needs the next `refresh_validations` run to
+see, and none was run.
+**Not changed, needs an operator decision:** a SINGLE-trial strategy (`n_trials == 1`, most
+`STRATEGY_REGISTRY` adapters, e.g. `macd_trend`, `aroon_trend`, `timeseries_momentum`) still
+reports `PBO = 0.000` by the documented single-specification convention (no selection, so no
+selection bias to measure). Strictly that is "not applicable", not "measured zero"; making it NaN
+would turn every currently-`deployable=True` single-trial strategy non-deployable at the next
+refresh. That is a policy change to the gate, so it is left as is and flagged in the review.
+
+**CPCV purge (`validation/purged_cv.py`).** A NaT in a caller-supplied `t1` made the block max
+NaT and every purge comparison False, silently turning purging off for those events. A missing
+`t1` is now treated as ending at the last observable time (always purged; logged), so it can only
+over-purge. Callers that reindex `t1` onto `X` (`ml/lgbm_ranker.py`) no longer leak through gaps.
+
+**Covariate drift (`validation/covariate_drift.py::compute_psi`).** Tied reference quantiles (a
+feature that is mostly one value) could collapse to a single bucket, so PSI was exactly 0 ("no
+drift") whatever the current window looked like. Fewer than two buckets is now NaN, which
+`check_and_alert_feature_drift` reports as "PSI computation failed", never as no drift.
+
+**`pairs_trading` entry gating** (`signals/pairs_trading.py`) is documented in
+[`signals/pairs_trading.md`](signals/pairs_trading.md): entry now needs `ADF p <= 0.10` and
+`|Z| < 4.0`, and a stop-out waits for `|Z| < 2.0`. The registered `pairs_trading` strategy's
+recorded numbers predate it; the next refresh reports the new ones.

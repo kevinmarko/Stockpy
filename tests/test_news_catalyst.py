@@ -588,7 +588,9 @@ class TestScoreHeadlinesCache:
         assert call_count["n"] == 1  # second call was a cache hit
         assert first[0] == pytest.approx(second[0])
 
-    def test_repeated_headline_scored_once_via_lexicon(self, tmp_path, monkeypatch):
+    def test_lexicon_fallback_is_not_cached(self, tmp_path, monkeypatch):
+        """Audit f0209: only FinBERT scores are cached; the lexicon fallback is
+        recomputed (a different scorer must never be served as FinBERT)."""
         self._patched_store(tmp_path, monkeypatch)
         headline = "Company beats and raises full-year guidance"
 
@@ -598,7 +600,7 @@ class TestScoreHeadlinesCache:
             first = score_headlines([headline], pipeline=None)
             second = score_headlines([headline], pipeline=None)
 
-        assert spy.call_count == 1  # second call was a cache hit
+        assert spy.call_count == 2  # nothing was cached
         assert first[0] == pytest.approx(second[0])
 
     def test_two_distinct_headlines_both_scored(self, tmp_path, monkeypatch):
@@ -2483,3 +2485,58 @@ def test_finbert_loads_from_the_local_cache_without_network(monkeypatch):
     fake_hub.snapshot_download.assert_called_once_with("ProsusAI/finbert", local_files_only=True)
     kwargs = fake_tf.pipeline.call_args.kwargs
     assert kwargs["model"] == "/cache/finbert" and kwargs["tokenizer"] == "/cache/finbert"
+
+
+# ===========================================================================
+# Audit f0210: social sentiment honours the earnings-proximity gate
+# ===========================================================================
+
+class TestSocialScoreHonoursEarningsProximity:
+    def _sig(self, hours_to_earnings, headline=None, social=0.8):
+        sig = _make_signal()
+        sig._earnings_dt = {
+            "AAPL": datetime.now(timezone.utc) + timedelta(hours=hours_to_earnings)
+        }
+        sig._sentiment_credibility = {"AAPL": {"credibility_weighted_sentiment": social}}
+        if headline is None:
+            sig._news_scores = {"AAPL": 0.0}
+            sig._news_archive_scores = {"AAPL": float("nan")}
+        else:
+            sig._news_scores = {"AAPL": headline}
+            sig._news_archive_scores = {"AAPL": headline}
+        return sig
+
+    def _row(self):
+        return pd.Series({"Symbol": "AAPL"})
+
+    def test_social_only_score_is_suppressed_inside_the_suppress_window(self):
+        sig = self._sig(hours_to_earnings=10)
+        assert sig.compute(self._row(), _make_context()).score == pytest.approx(0.0)
+
+    def test_social_only_score_is_dampened_in_the_dampen_window(self):
+        sig = self._sig(hours_to_earnings=24 * 5)
+        assert sig.compute(self._row(), _make_context()).score == pytest.approx(0.4)
+
+    def test_far_from_earnings_is_unchanged(self):
+        sig = self._sig(hours_to_earnings=24 * 60)
+        assert sig.compute(self._row(), _make_context()).score == pytest.approx(0.8)
+
+    def test_blend_damps_the_social_half_only_the_headline_half_is_already_damped(self):
+        # headline_score 0.3 was multiplied by 0.5 in pre_compute already.
+        sig = self._sig(hours_to_earnings=24 * 5, headline=0.3)
+        hw, sw = __import__("signals.news_catalyst", fromlist=["x"])._resolve_social_blend_weights()
+        out = sig.compute(self._row(), _make_context())
+        assert out.score == pytest.approx(hw * 0.3 + sw * 0.8 * 0.5)
+
+    def test_archive_scores_match_the_live_blend(self):
+        sig = self._sig(hours_to_earnings=10)
+        assert sig._build_archive_scores(["AAPL"])["AAPL"] == pytest.approx(0.0)
+        sig = self._sig(hours_to_earnings=24 * 60)
+        assert sig._build_archive_scores(["AAPL"])["AAPL"] == pytest.approx(0.8)
+
+    def test_unknown_earnings_date_is_full_strength(self):
+        sig = _make_signal()
+        sig._news_scores = {"AAPL": 0.0}
+        sig._news_archive_scores = {"AAPL": float("nan")}
+        sig._sentiment_credibility = {"AAPL": {"credibility_weighted_sentiment": 0.8}}
+        assert sig.compute(self._row(), _make_context()).score == pytest.approx(0.8)

@@ -33,7 +33,8 @@ Batched scoring + cache
 ``settings.FINBERT_BATCH_SIZE`` (default 16) headlines per forward pass
 instead of one call per headline, and returns the full 3-class softmax
 (``{"positive", "neutral", "negative"}``) per headline rather than a single
-collapsed scalar. Results are cached by a SHA-256 hash of the headline text
+collapsed scalar. FinBERT results (never the lexicon fallback) are cached by a
+SHA-256 hash of the scorer-tagged headline text
 in ``data/historical_store.py``'s ``finbert_score_cache`` table (gated by
 ``settings.FINBERT_SCORE_CACHE_ENABLED``, default ``True``), so an
 unchanged headline seen again in a later cycle's lookback window is not
@@ -214,7 +215,10 @@ def _content_hash(headline: str) -> str:
     headline could leak into an earlier cycle's read. See
     tests/test_news_catalyst.py::TestFinbertScoreCacheLookaheadSafety.
     """
-    return hashlib.sha256((headline or "").encode("utf-8")).hexdigest()
+    # The key names its scorer (audit f0209): the cache holds FinBERT scores
+    # only, so a row written before this prefix existed (possibly a lexicon
+    # fallback stored under the bare text hash) can never be read back as one.
+    return hashlib.sha256(("finbert\x1f" + (headline or "")).encode("utf-8")).hexdigest()
 
 
 def _lexicon_softmax(headline: str) -> Dict[str, float]:
@@ -328,6 +332,10 @@ def score_headlines(
 
     # ---- 2. Score cache misses ----
     miss_indices = [i for i in range(n) if results[i] is None]
+    # Only genuine pipeline outputs are cacheable: a lexicon fallback (no
+    # pipeline, a failed batch, a parse error) is a different scorer and must
+    # never be stored under the FinBERT key (audit f0209).
+    finbert_scored: set = set()
     if miss_indices:
         if pipeline is not None:
             for batch_start in range(0, len(miss_indices), effective_batch_size):
@@ -354,6 +362,7 @@ def score_headlines(
                             if label in dist:
                                 dist[label] = float(entry.get("score", 0.0))
                         results[i] = dist
+                        finbert_scored.add(i)
                     except Exception as exc:
                         logger.debug("score_headlines: per-item FinBERT parse error: %s", exc)
                         results[i] = _lexicon_softmax(headlines[i] or "")
@@ -367,7 +376,7 @@ def score_headlines(
             to_save = {
                 hashes[i]: {**results[i], "headline_snippet": (headlines[i] or "")[:200]}
                 for i in miss_indices
-                if results[i] is not None
+                if results[i] is not None and i in finbert_scored
             }
             if to_save:
                 store.save_finbert_scores(to_save)
@@ -1342,6 +1351,27 @@ class NewsCatalystSignal(SignalModule):
         }
         return pipeline
 
+    def _social_earnings_multiplier(self, symbol: str) -> float:
+        """The earnings-proximity multiplier (0 within the suppress window,
+        0.5 within the dampen window / the 24h after earnings, else 1) for the
+        SOCIAL half of the blend (audit f0210).
+
+        The headline half is already multiplied in ``_score_via_provider``;
+        the credibility-weighted social aggregate used to bypass the gate, so
+        a symbol 10 hours from earnings still traded on full-strength social
+        sentiment. ``hw*(raw*m) + sw*(social*m)`` is ``m * blend``, so
+        damping the social half alone gives the gated blend without double
+        damping the headline. An unknown earnings date is full strength (the
+        module's existing "could not check" limit)."""
+        from settings import settings as _settings
+
+        return _earnings_proximity_multiplier(
+            self._earnings_dt.get(symbol),
+            datetime.now(timezone.utc),
+            float(_settings.NEWS_EARNINGS_SUPPRESS_HOURS),
+            float(_settings.NEWS_EARNINGS_DAMPEN_DAYS),
+        )
+
     def _build_archive_scores(self, symbols: List[str]) -> Dict[str, float]:
         """Build the score actually written to ``news_history`` for each
         symbol -- the SAME headline+social blend ``compute()`` returns for
@@ -1368,6 +1398,8 @@ class NewsCatalystSignal(SignalModule):
                 if social_entry is not None else float("nan")
             )
             has_social = social_entry is not None and not math.isnan(social_raw)
+            if has_social:
+                social_raw = social_raw * self._social_earnings_multiplier(symbol)
 
             if has_headline and has_social:
                 out[symbol] = headline_weight * headline_raw + social_weight * social_raw
@@ -1416,6 +1448,9 @@ class NewsCatalystSignal(SignalModule):
                 social_score = float(social_entry.get("credibility_weighted_sentiment", float("nan")))
             except (TypeError, ValueError):
                 social_score = float("nan")
+            if math.isfinite(social_score):
+                # Earnings-proximity gate on the social half (audit f0210).
+                social_score *= self._social_earnings_multiplier(symbol)
         return had_real_headlines, social_score
 
     def is_missing_input(self, ticker: str, output: SignalOutput) -> bool:
