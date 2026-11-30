@@ -369,3 +369,76 @@ def test_compute_real_helpers_on_the_temp_databases():
     assert _row(out, "main_pipeline", "main_pipeline")["id"] == "main_pipeline"
     json.dumps(out, allow_nan=False)
     assert _strategy  # fixture import sanity
+
+
+# ---------------------------------------------------------------------------
+# Batch review 13 (br007, br009, br010)
+# ---------------------------------------------------------------------------
+def _s2_with_control(live):
+    card = _s2_card()
+    card["preregistered"] = {**card["preregistered"], "control_setting": "PAPER_PIPELINE_ATR_STOP_MULTIPLE"}
+    card["live_control_value"] = live
+    return card
+
+
+def test_control_label_shows_the_registered_arm_value_not_the_live_setting():
+    """br007: paused on control_setting_changed (live 3.0, arm A registered
+    2.5): the label must say arm A = 2.5 and flag the live 3.0 as differing."""
+    rs = _rule_studies()
+    rs["studies"] = [_s2_with_control(3.0)]
+    label = _row(_board(rs=rs), "rule_study", "s2_atr_stop")["control"]["label"]
+    assert label == "arm A = PAPER_PIPELINE_ATR_STOP_MULTIPLE 2.5 (live: 3, differs)"
+    assert "(3)" not in label
+
+
+def test_control_label_does_not_flag_an_equal_live_value():
+    rs = _rule_studies()
+    rs["studies"] = [_s2_with_control(2.5)]
+    label = _row(_board(rs=rs), "rule_study", "s2_atr_stop")["control"]["label"]
+    assert label == "arm A = PAPER_PIPELINE_ATR_STOP_MULTIPLE 2.5"
+
+
+def test_control_label_for_a_sizing_study_labels_the_live_value_as_live():
+    """A sizing study's arm values are the identity-only ATR multiple, not
+    the probe setting's value: never shown as the arm's value."""
+    card = _s2_with_control(0.02)
+    card["kind"] = "sizing"
+    card["preregistered"]["control_setting"] = "PAPER_PIPELINE_PROBE_WEIGHT"
+    rs = _rule_studies()
+    rs["studies"] = [card]
+    label = _row(_board(rs=rs), "rule_study", "s2_atr_stop")["control"]["label"]
+    assert label == "arm A; live PAPER_PIPELINE_PROBE_WEIGHT: 0.02"
+    assert "2.5" not in label
+
+
+@pytest.mark.parametrize("state", ["activation_unreadable", "activation_stale", "activation_orphan",
+                                   "active", "something_new"])
+def test_broken_or_cardless_queue_rows_are_unavailable_not_not_started(state):
+    """br009: a broken activation holds a slot and collects nothing; an active
+    queue row without a card reports nothing. Neither is 'not started'."""
+    rs = _rule_studies()
+    rs["queue"] = [{"study_id": "s9_probe", "title": "S9", "doc_path": "d.md", "state": state,
+                    "reason": "activation record unreadable", "reasons": ["activation record unreadable"]}]
+    q = _row(_board(rs=rs), "rule_study", "s9_probe")
+    assert q["status"] == "unavailable"
+    assert f"queue state {state}" in q["status_reason"]
+    assert "activation record unreadable" in q["status_reason"]
+
+
+@pytest.mark.parametrize("state", ["queued", "due"])
+def test_waiting_queue_rows_stay_not_started(state):
+    rs = _rule_studies()
+    rs["queue"] = [{"study_id": "s9_probe", "title": "S9", "state": state, "reasons": []}]
+    assert _row(_board(rs=rs), "rule_study", "s9_probe")["status"] == "not_started"
+
+
+@pytest.mark.parametrize("target, expected", [(75, "the 75-trade target"), (None, "the track-record target")])
+def test_main_readable_on_reason_interpolates_the_live_target(target, expected):
+    """br010: the reason names the freeze target actually in force, never a
+    re-typed 50 (and no number when the target is unreadable)."""
+    rd = _payloads()["readiness"]
+    rd["freeze"]["kelly_pace"] = {"status": "projected", "projected_date": "2027-01-15", "reason": None}
+    rd["freeze"]["target_trades"] = target
+    r = _row(_board(_hub(readiness=rd)), "main_pipeline", "main_pipeline")
+    assert expected in r["readable_on"]["reason"]
+    assert "50-trade" not in r["readable_on"]["reason"]

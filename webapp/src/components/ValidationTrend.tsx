@@ -94,7 +94,7 @@ export function ValidationTrend() {
         const point = data.trend[sid].find((p) => p.report_date === date);
         // A single-trial run's PBO (the 0.0 convention) was never measured:
         // left off the PBO line rather than plotted as a real 0.
-        if (metric === "pbo" && isSingleTrialPbo(point?.pbo_basis)) return;
+        if (metric === "pbo" && isSingleTrialPbo(point?.pbo_basis, point?.pbo)) return;
         const v = point?.[metric];
         if (v != null) row[sid] = v;
       });
@@ -145,7 +145,7 @@ export function ValidationTrend() {
                       <DeployableBadge deployable={s.deployable} />
                     </td>
                     <td className="num">
-                      {isSingleTrialPbo(s.pbo_basis) ? PBO_SINGLE_TRIAL_TEXT : fmtGateNum("pbo", s.pbo)}
+                      {isSingleTrialPbo(s.pbo_basis, s.pbo) ? PBO_SINGLE_TRIAL_TEXT : fmtGateNum("pbo", s.pbo)}
                     </td>
                     <td className="num">{fmtGateNum("dsr", s.dsr)}</td>
                     <td className="num">{fmtGateNum("sharpe", s.sharpe)}</td>

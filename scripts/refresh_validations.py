@@ -147,6 +147,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 
+from validation.pbo_basis import pbo_basis_of
 from validation.metrics import rolling_downside_deviation
 from validation.thresholds import (
     PBO_MAX,
@@ -5346,7 +5347,7 @@ def _print_summary_table(results: Dict[str, dict]) -> None:
         print(
             f"  {name:<32} {status:<10} "
             f"{_fmt(s.get('sharpe')):>7} "
-            f"{('1-trial' if s.get('pbo_basis') == 'single_trial' else _fmt(s.get('pbo'))):>7} "
+            f"{('1-trial' if pbo_basis_of(s) == 'single_trial' else _fmt(s.get('pbo'))):>7} "
             f"{_fmt(s.get('dsr')):>7} "
             f"{_fmt_pct(s.get('max_drawdown')):>8} "
             f"{_fmt_coverage(s.get('universe_coverage')):>9}  "
@@ -5354,7 +5355,7 @@ def _print_summary_table(results: Dict[str, dict]) -> None:
         )
 
     print()
-    if any(s.get("pbo_basis") == "single_trial" for s in results.values()):
+    if any(pbo_basis_of(s) == "single_trial" for s in results.values()):
         # validation/pbo_basis.py: one trial has no peer set to overfit
         # across; its recorded PBO 0.0 passes the gate by convention.
         print("  PBO '1-trial' = unmeasured (single trial): passes the PBO gate by convention.")

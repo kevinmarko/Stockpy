@@ -81,3 +81,68 @@ def test_still_deployable_stays_registered(monkeypatch):
     mb.bootstrap_meta_registry()
     assert sid in mb.bootstrap_meta_registry()
     assert global_meta_registry.has(sid)
+
+
+# Batch review 13 (br003): revocation is for definitive outcomes only. A
+# transient read error (registry.yaml mid-rewrite, a half-written pickle,
+# register() raising) must keep the earlier registration: an empty registry
+# reads as P=1.0 and bypasses meta_hard_gate, so dropping it would loosen the
+# sizing gate on an I/O glitch.
+
+def test_unreadable_registry_keeps_existing_registration(monkeypatch, caplog):
+    sid = mb.META_LABELED_SIGNAL_IDS[0]
+    _deployable(monkeypatch, True)
+    mb.bootstrap_meta_registry()
+    assert global_meta_registry.has(sid)
+
+    def _boom(*a, **k):
+        raise OSError("registry.yaml is being rewritten")
+
+    monkeypatch.setattr("ml.registry_io.load_registry", _boom)
+    with caplog.at_level("WARNING", logger=mb.logger.name):
+        assert mb.bootstrap_meta_registry() == []
+    assert global_meta_registry.has(sid)
+    assert any("could not load ml/registry.yaml" in r.getMessage() for r in caplog.records)
+
+
+def test_unreadable_registry_registers_nothing_new(monkeypatch):
+    sid = mb.META_LABELED_SIGNAL_IDS[0]
+
+    def _boom(*a, **k):
+        raise OSError("unreadable")
+
+    monkeypatch.setattr("ml.registry_io.load_registry", _boom)
+    # Even a stub that would say deployable is never consulted.
+    _deployable(monkeypatch, True)
+    assert mb.bootstrap_meta_registry() == []
+    assert not global_meta_registry.has(sid)
+
+
+def test_pickle_read_error_keeps_existing_registration(monkeypatch, caplog):
+    sid = mb.META_LABELED_SIGNAL_IDS[0]
+    _deployable(monkeypatch, True)
+    mb.bootstrap_meta_registry()
+    assert global_meta_registry.has(sid)
+
+    def _half_written(cls, s, **k):
+        raise EOFError("Ran out of input")
+
+    monkeypatch.setattr(ml_mod.MetaLabeler, "load_latest", classmethod(_half_written))
+    with caplog.at_level("WARNING", logger=mb.logger.name):
+        mb.bootstrap_meta_registry()
+    assert global_meta_registry.has(sid)
+    assert any("existing registration is kept" in r.getMessage() for r in caplog.records)
+
+
+def test_register_error_keeps_existing_registration(monkeypatch):
+    sid = mb.META_LABELED_SIGNAL_IDS[0]
+    _deployable(monkeypatch, True)
+    mb.bootstrap_meta_registry()
+    assert global_meta_registry.has(sid)
+
+    def _fail(labeler):
+        raise RuntimeError("register failed")
+
+    monkeypatch.setattr(global_meta_registry, "register", _fail)
+    mb.bootstrap_meta_registry()
+    assert global_meta_registry.has(sid)

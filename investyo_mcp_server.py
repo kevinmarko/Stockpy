@@ -160,10 +160,21 @@ def _mcp_pbo_text(record: Any, shown: Any) -> Any:
     """PBO as an MCP tool prints it: ``shown`` unchanged, except a single-trial
     PBO (``record["pbo_basis"] == "single_trial"``), which is the documented
     0.0 convention and not a measurement (validation/pbo_basis.py) -- printed
-    as "unmeasured (single trial)" instead of 0.0."""
-    if isinstance(record, dict) and record.get("pbo_basis") == "single_trial":
+    as "unmeasured (single trial)" instead of 0.0. A null/NaN PBO is never
+    that label: it is unmeasured and failed the gate closed (br012)."""
+    if (
+        isinstance(record, dict)
+        and record.get("pbo_basis") == "single_trial"
+        and _pbo_is_finite(record.get("pbo"))
+    ):
         return "unmeasured (single trial)"
     return shown
+
+
+def _pbo_is_finite(value: Any) -> bool:
+    from validation.pbo_basis import is_finite_pbo  # noqa: PLC0415 - stdlib-only leaf
+
+    return is_finite_pbo(value)
 
 
 def _active_universe() -> list:
@@ -5597,7 +5608,13 @@ def get_var_es_metrics(ticker: str, method: str = "historical") -> str:
 
 # Minimum share of priced portfolio value that must have bars in the shock window
 # for the replay to be reported as "the portfolio" (else it fails closed).
+# Applied per day too: a day on which the positions with a bar cover less
+# than this fails the replay closed (batch review 13, br002).
 _STRESS_MIN_COVERED_FRACTION = 0.5
+# Minimum share of the window's business days the aligned bars must span
+# (holidays cost a few percent; a later listing for the WHOLE book, or a
+# truncated history, fails closed instead of replaying a partial window).
+_STRESS_MIN_WINDOW_FRACTION = 0.8
 
 
 @mcp.tool()
@@ -5707,26 +5724,52 @@ def run_stress_scenario_simulation(portfolio_id: str, scenario: str) -> str:
                 # to describe "the portfolio": fail closed (empty -> error).
                 return pd.Series(dtype=float)
 
-            # Weights renormalized over the covered positions only. Days on which
-            # any covered symbol has no bar are dropped (inner alignment) --
-            # never zero-filled, which would understate the drawdown.
-            frame = pd.concat(
-                {
-                    sym: r * (values[sym] / covered_value)
-                    for sym, r in window_returns.items()
-                },
-                axis=1,
-            ).dropna(how="any")
-            if frame.empty:
+            # Aligned on the UNION of dates, weights renormalized PER DAY over
+            # the positions with a return that day (batch review 13, br002).
+            # An inner join dropped every day before one symbol's first bar
+            # (a later listing) for the whole book, so the crash days could
+            # go unreplayed while coverage still read 100%; zero-filling
+            # would understate the loss the same way. Coverage is measured
+            # per day, and the replay fails closed when any day's coverage
+            # is under the minimum or the bars span too little of the window.
+            frame = pd.concat(window_returns, axis=1).sort_index()
+            weights = pd.Series({sym: values[sym] / total_value for sym in frame.columns})
+            present = frame.notna()
+            day_cov = present.mul(weights, axis=1).sum(axis=1)
+            weighted = frame.fillna(0.0).mul(weights, axis=1).sum(axis=1)
+            expected_days = max(len(pd.bdate_range(start, end)) - 1, 1)
+            coverage.update(
+                daily_min_fraction=float(day_cov.min()) if len(day_cov) else 0.0,
+                daily_max_fraction=float(day_cov.max()) if len(day_cov) else 0.0,
+                partial_days=int((day_cov < (covered_value / total_value) - 1e-12).sum()),
+                n_days=int(len(frame)),
+                expected_days=expected_days,
+            )
+            short = day_cov[day_cov < _STRESS_MIN_COVERED_FRACTION]
+            if not short.empty:
+                d0 = pd.Timestamp(short.index[0]).date().isoformat()
+                coverage["fail_reason"] = (
+                    f"on {len(short)} day(s) (first {d0}) the positions with a bar cover "
+                    f"only {float(short.min()):.1%} of portfolio value, minimum "
+                    f"{_STRESS_MIN_COVERED_FRACTION:.0%}"
+                )
                 return pd.Series(dtype=float)
-            return frame.sum(axis=1)
+            if len(frame) < _STRESS_MIN_WINDOW_FRACTION * expected_days:
+                coverage["fail_reason"] = (
+                    f"bars span only {len(frame)} of about {expected_days} sessions in the "
+                    f"window (minimum {_STRESS_MIN_WINDOW_FRACTION:.0%})"
+                )
+                return pd.Series(dtype=float)
+            return weighted / day_cov
 
         scenario_obj = STRESS_SCENARIOS[scenario]
         result = run_stress_scenario(returns_fn, scenario_obj)
 
         if result.error:
             reason = ""
-            if coverage and coverage.get("uncovered"):
+            if coverage and coverage.get("fail_reason"):
+                reason = f" ({coverage['fail_reason']})"
+            elif coverage and coverage.get("uncovered"):
                 reason = (
                     f" (price history missing in this window for: "
                     f"{', '.join(coverage['uncovered'])}; covered "
@@ -5737,10 +5780,18 @@ def run_stress_scenario_simulation(portfolio_id: str, scenario: str) -> str:
 
         coverage_note = ""
         if coverage:
+            lo = coverage.get("daily_min_fraction", coverage["covered_fraction"])
+            hi = coverage.get("daily_max_fraction", coverage["covered_fraction"])
+            span = f"{hi:.1%}" if abs(hi - lo) < 1e-9 else f"{lo:.1%} to {hi:.1%} per day"
             coverage_note = (
-                f"\nCoverage: {coverage['covered_fraction']:.1%} of priced portfolio "
-                "value (weights renormalized over covered positions)"
+                f"\nCoverage: {span} of priced portfolio value (weights renormalized "
+                "per day over the positions with a bar that day)"
             )
+            if coverage.get("partial_days"):
+                coverage_note += (
+                    f"\nPartial days: {coverage['partial_days']} of {coverage['n_days']} "
+                    "(a covered position had no bar that day)"
+                )
             if coverage["uncovered"]:
                 coverage_note += (
                     f"\nExcluded (no price history in window): "

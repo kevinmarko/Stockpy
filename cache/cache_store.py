@@ -693,8 +693,18 @@ def _inject_cache(cache: Optional[Cache]) -> None:
 # @cached DECORATOR
 # ─────────────────────────────────────────────────────────────────────────────
 
+#: TTL for a genuinely empty ``@cached`` answer (a non-dividend payer, a name
+#: with no analyst ratings), capped at the cadence's own TTL. Long enough that
+#: an empty-by-nature lookup does not hit the vendor on every call, short
+#: enough that an empty answer from a failed fetch heals within the hour
+#: instead of being served for the full 7/90/365-day TTL (the f0335 bug;
+#: batch review 13, br013).
+EMPTY_RESULT_TTL = timedelta(hours=1)
+
+
 def _is_empty_result(value: Any) -> bool:
-    """True for None and empty frames/containers (never cached by ``@cached``)."""
+    """True for None and empty frames/containers (``@cached`` stores an empty
+    one only for ``EMPTY_RESULT_TTL``; None is never stored)."""
     if value is None:
         return True
     empty = getattr(value, "empty", None)
@@ -764,11 +774,21 @@ def cached(
                 logger.debug("Cache miss: %s/%s (cadence=%s)", namespace, key, cadence.name)
 
             value = fn(*args, **kwargs)
+            if value is None:
+                # None is the failed-fetch signal: never stored, so the next
+                # call retries.
+                logger.info("Cache skip (None result): %s/%s", namespace, key)
+                return value
             if _is_empty_result(value):
-                # A None/empty result is usually a failed or not-yet-available
-                # fetch: caching it would serve "nothing" for the full TTL
-                # (90/365 days for the slow cadences).
-                logger.info("Cache skip (empty result): %s/%s", namespace, key)
+                # A genuinely empty answer is cached, but only briefly
+                # (negative cache): never for the cadence's full 7/90/365-day
+                # TTL, where an empty answer from a failed fetch would be
+                # served as a hit for days (f0335), and never not at all,
+                # which re-hit the vendor on every call (br013).
+                ttl = min(CADENCE_TTL[cadence], EMPTY_RESULT_TTL)
+                logger.info("Cache store (empty result, %s TTL): %s/%s", ttl, namespace, key)
+                store.set(namespace, key, value, cadence,
+                          expires_at=datetime.now(timezone.utc) + ttl)
                 return value
             store.set(namespace, key, value, cadence)
             return value

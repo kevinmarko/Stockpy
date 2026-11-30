@@ -1375,7 +1375,7 @@ function AutoAdoptCard({ promotions }: { promotions: ReturnType<typeof useApi<Ru
           <div style={{ fontSize: "var(--t-caption)", color: theme.textSecondary }} data-testid="rule-tests-bound">
             Adoptions so far: <span style={MONO}>{numOrUnavailable(d.adoptions)}</span>
             {" · "}
-            Chance at least one was a false positive (upper bound):{" "}
+            Chance at least one was a false positive (upper bound, Σα capped at 100%):{" "}
             <span style={MONO}>{bound == null ? unavailable(d.bound_note) : pctOrUnavailable(bound, 1)}</span>
           </div>
           {message && (

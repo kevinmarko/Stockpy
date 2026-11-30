@@ -6057,6 +6057,24 @@ const STRATEGY_HEALTH_ROWS: StrategyHealthRow[] = [
     reason: null,
   },
   {
+    pilot_id: "deep-value",
+    pilot_name: "Deep Value",
+    strategy_id: "deep_value_edgar_pit",
+    // A one-trial adapter whose CPCV produced no measurable path: PBO is
+    // null (unmeasured), its gate's `passed` is null and the strategy fails
+    // closed. Never the single-trial 0.0 convention (batch review 13,
+    // br012): pilots/strategy_health.py derives pbo_basis null for a null
+    // PBO, so the chip reads "PBO —", never "— (single trial)".
+    deployable: false,
+    gates: healthGates(0.74, 0.962, null, 0.17),
+    pbo_basis: null,
+    is_options_selling: false,
+    stress_gate_passed: true,
+    report_date: "2026-07-07",
+    trend: [],
+    reason: null,
+  },
+  {
     pilot_id: "edge-garch",
     pilot_name: "Edge & Volatility",
     strategy_id: "garch_vol_target",
@@ -10622,7 +10640,7 @@ export const MOCK_RULE_STUDY_PROMOTIONS: Record<"empty" | "history" | "error", R
   empty: {
     generated_at: RS_GENERATED_AT, error: null, auto_adopt_enabled: true, rollback_writes_enabled: true,
     rows: [], adoptions: 0, cumulative_false_adoption_bound: 0,
-    bound_note: "1 − Π(1 − α) over every adoption so far (README adoption ledger); 0 while nothing has been adopted.",
+    bound_note: "Σα over every adoption so far, capped at 1 (README adoption ledger): the bound holds whether or not the studies' samples are independent; 0 while nothing has been adopted.",
   },
   history: {
     generated_at: RS_GENERATED_AT, error: null, auto_adopt_enabled: true, rollback_writes_enabled: true,
@@ -10635,7 +10653,7 @@ export const MOCK_RULE_STUDY_PROMOTIONS: Record<"empty" | "history" | "error", R
         status_since: "2027-03-02T21:00:00+00:00", created_at: "2027-03-02T21:00:00+00:00", updated_at: "2027-03-02T21:00:00+00:00" },
     ],
     adoptions: 1, cumulative_false_adoption_bound: 0.025,
-    bound_note: "1 − Π(1 − α) over every adoption so far (README adoption ledger); 0 while nothing has been adopted.",
+    bound_note: "Σα over every adoption so far, capped at 1 (README adoption ledger): the bound holds whether or not the studies' samples are independent; 0 while nothing has been adopted.",
   },
   error: {
     generated_at: RS_GENERATED_AT, error: "promotion audit unreadable: OperationalError: no such column",

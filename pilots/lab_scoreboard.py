@@ -225,9 +225,12 @@ def _main_section(ex: Optional[Mapping[str, Any]], ex_err: Optional[str]) -> Dic
         row["realized_pnl_reason"] = "paper outcomes unavailable"
     pace = tr.get("kelly_pace") if isinstance(tr.get("kelly_pace"), Mapping) else None
     if pace and pace.get("status") == "projected" and pace.get("projected_date"):
+        # The target is the live freeze count, never a re-typed literal (br010).
+        target = _count(tr.get("target"))
+        target_txt = f"the {target}-trade target" if target is not None else "the track-record target"
         row["readable_on"] = _readable(pace.get("projected_date"), "kelly_sample",
-                                       reason="the date the Kelly sample is projected to fill; the 50-trade "
-                                              "target itself has no projected date (no pace model)")
+                                       reason=f"the date the Kelly sample is projected to fill; {target_txt} "
+                                              "itself has no projected date (no pace model)")
     else:
         why = (pace or {}).get("reason") or tr.get("reason") or "no pace projection available"
         row["readable_on"] = _readable(None, "kelly_sample",
@@ -360,6 +363,31 @@ def _study_status(card: Mapping[str, Any], hub_arm_rows: List[Mapping[str, Any]]
     return "collecting", None
 
 
+def _control_label(card: Mapping[str, Any], pre: Mapping[str, Any], control_arm: Any) -> str:
+    """The control arm's label: its REGISTERED value, never the live setting
+    shown as the arm's value (batch review 13, br007). The live value of
+    ``control_setting`` is added, labelled as live, only when it differs --
+    exactly the paused (``control_setting_changed``) case the operator reads
+    this label in. A sizing study's arm values are the identity-only ATR
+    multiple, not the control setting's value, so there the live setting is
+    shown on its own, labelled live."""
+    setting = pre.get("control_setting")
+    live = _fin(card.get("live_control_value"))
+    label = f"arm {control_arm}"
+    if not setting:
+        return label
+    arms = pre.get("arms") if isinstance(pre.get("arms"), Mapping) else {}
+    registered = _fin(arms.get(control_arm)) if str(card.get("kind") or "exit") != "sizing" else None
+    if registered is None:
+        return label + f"; live {setting}: " + (f"{live:g}" if live is not None else "unavailable")
+    label += f" = {setting} {registered:g}"
+    if live is None:
+        return label + " (live value unavailable)"
+    if abs(live - registered) > 1e-9:
+        label += f" (live: {live:g}, differs)"
+    return label
+
+
 def _study_row(card: Mapping[str, Any], hub_rows: Mapping[str, Mapping[str, Any]], now: datetime) -> Dict[str, Any]:
     study_id = str(card.get("study_id"))
     pre = card.get("preregistered") if isinstance(card.get("preregistered"), Mapping) else {}
@@ -372,11 +400,8 @@ def _study_row(card: Mapping[str, Any], hub_rows: Mapping[str, Mapping[str, Any]
     paper = {a: hub_rows.get(f"rulearm/{study_id}/{a}") for a in arm_ids}
     control_arm = pre.get("control_arm")
     row["tests"] = f"{title}. Control arm {control_arm}." if control_arm else str(title)
-    live = _fin(card.get("live_control_value"))
-    setting = pre.get("control_setting")
     row["control"] = ({"id": f"{study_id}/{control_arm}",
-                       "label": f"arm {control_arm}" + (f" = live setting {setting}"
-                                                         + (f" ({live:g})" if live is not None else "") if setting else ""),
+                       "label": _control_label(card, pre, control_arm),
                        "reason": "arm comparison is read only from the frozen read (Rule Tests)"}
                       if control_arm else
                       {"id": None, "label": None, "reason": "study has no control arm registered"})
@@ -425,15 +450,32 @@ def _study_row(card: Mapping[str, Any], hub_rows: Mapping[str, Mapping[str, Any]
     return row
 
 
+#: Queue states that are genuinely waiting to start. Every other state
+#: (activation_* or an active study with no card) is ``unavailable`` (br009).
+_QUEUE_NOT_STARTED_STATES = ("queued", "due")
+
+
 def _queued_row(q: Mapping[str, Any]) -> Dict[str, Any]:
     sid = str(q.get("study_id"))
     row = _blank_row(sid, "rule_study", str(q.get("title") or sid), group="queued")
     row["doc_path"] = q.get("doc_path")
     row["tests"] = str(q.get("title") or sid)
     state = str(q.get("state") or "queued")
-    row["status"] = "not_started"
     reasons = [r for r in (q.get("reasons") or []) if r] or ([q["reason"]] if q.get("reason") else [])
-    row["status_reason"] = f"queue state {state}" + (f": {'; '.join(reasons)}" if reasons else "")
+    detail = f"queue state {state}" + (f": {'; '.join(reasons)}" if reasons else "")
+    if state in _QUEUE_NOT_STARTED_STATES:
+        row["status"], row["status_reason"] = "not_started", detail
+    elif state == "active":
+        # Activated, but no study card was built for it: it may hold a slot
+        # while nothing reports its collection (br009).
+        row["status"] = "unavailable"
+        row["status_reason"] = f"{detail}; active but no study card could be built (check Rule Tests)"
+    else:
+        # activation_unreadable / _stale / _orphan, or an unknown state: a
+        # broken activation that holds a slot and collects nothing
+        # (RUNBOOK 3.27), never "not started" (br009).
+        row["status"] = "unavailable"
+        row["status_reason"] = f"{detail}; the activation needs operator attention (RUNBOOK 3.27)"
     row["control"] = {"id": None, "label": None, "reason": "set when the study activates"}
     row["readable_on"] = _readable(None, None, reason="not collecting yet: no read date until the study activates")
     row["realized_pnl_reason"] = STUDY_PNL_REASON

@@ -325,7 +325,9 @@ def launch_orchestrator(dry_run: bool = False) -> RunHandle:
     ``RuntimeError`` rather than being reported as this run or duplicated.
     Falls back to the subprocess path below (unchanged) only when the daemon
     is unreachable (``/health`` fails), the Control API answers 503 (no
-    daemon), a 409 yields no verifiable run id, or ``dry_run=True``. Any
+    daemon), or ``dry_run=True``. A 409 that yields no verifiable run id
+    raises ``RuntimeError`` (a cycle is positively in flight, so a subprocess
+    would run concurrently with it), matching :func:`launch_daemon_cycle`. Any
     other trigger failure raises ``RuntimeError`` (the
     ``_daemon_trigger_failure_message`` text) instead of spawning: a
     deliberate refusal (kill switch, ``command_disabled``, ``unauthorized``)
@@ -384,10 +386,11 @@ def launch_orchestrator(dry_run: bool = False) -> RunHandle:
                                 attach_run_id,
                             )
                     else:
-                        logger.warning(
-                            "Daemon answered 409 already_running but no in-flight "
-                            "run id could be verified; falling back to subprocess launch."
-                        )
+                        # The daemon has positively said a cycle is in flight;
+                        # a subprocess here would be a second, concurrent cycle
+                        # on the same paper ledger. Refuse, as
+                        # launch_daemon_cycle does (batch review 13, br011).
+                        refusal = _daemon_trigger_failure_message(result)
                 elif result.error in ("network_error", "unexpected_response"):
                     # No usable reply from a daemon that just answered /health:
                     # a client timeout can fire AFTER it accepted the run, so a

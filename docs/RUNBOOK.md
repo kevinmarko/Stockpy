@@ -1634,8 +1634,8 @@ session.
 
 **Before the start (2026-12-01 since the 2026-11-30 operator move; first targets come from the pass that decides each group):** the scheduler timer installed; after the pass that decides the groups
 `python scripts/lab_sleeve_build.py --status` shows the decided groups and their targets, and
-`python scripts/lab_sleeves.py --preview` shows the orders Monday's first regular-hours cycle would
-send (it writes, orders and pushes nothing).
+`python scripts/lab_sleeves.py --preview` shows the orders the first regular-hours cycle of the start
+date (`PAPER_LAB_START_DATE`, 2026-12-01, a Tuesday) would send (it writes, orders and pushes nothing).
 
 | You see | Meaning | Do |
 |---|---|---|

@@ -347,20 +347,29 @@
             <div class="card">
                 <div>
                     <div class="card-header">Probability of Overfitting (PBO)</div>
-                    {% if pbo_basis == "single_trial" %}
+                    {# Finiteness first (batch review 13, br012): a null/NaN PBO is
+                       unmeasured and failed the gate closed, never the passing
+                       single-trial convention. #}
+                    {% set pbo_measured = pbo is not none and pbo == pbo %}
+                    {% if not pbo_measured %}
+                    <div class="card-value danger">N/A</div>
+                    {% elif pbo_basis == "single_trial" %}
                     {# One trial: PBO has no peer set to rank against; the recorded
                        0.0 is a convention (it still passes the gate), not a
                        measurement -- validation/pbo_basis.py. #}
                     <div class="card-value">&mdash; (single trial)</div>
                     {% else %}
                     <div class="card-value {% if pbo < 0.5 %}success{% else %}danger{% endif %}">
-                        {{ ("%.2f"|format(pbo * 100) ~ "%") if pbo is not none and pbo == pbo else "N/A" }}
+                        {{ "%.2f"|format(pbo * 100) ~ "%" }}
                     </div>
                     {% endif %}
                 </div>
                 <div class="card-footer">
                     Gated on backtest overfitting. Target: &lt; 50%.
-                    {% if pbo_basis == "single_trial" %}
+                    {% if not pbo_measured %}
+                    PBO unavailable: CPCV produced no measurable value, so the gate
+                    fails closed on it.
+                    {% elif pbo_basis == "single_trial" %}
                     Unmeasured (single trial): one specification was tested, so there is no
                     peer set to overfit across. The gate records PBO = 0 by convention and
                     passes it; that is not evidence against overfitting.

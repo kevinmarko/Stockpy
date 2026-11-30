@@ -5806,6 +5806,86 @@ class TestRunStressScenarioSimulation:
         assert "Stress test failed" in res
         assert "BBB" in res and "CCC" in res
 
+    # Batch review 13 (br002): the replay aligns on the union of dates and
+    # renormalizes per day; an inner join used to drop every day before one
+    # symbol's first bar for the whole book (the crash went unreplayed while
+    # coverage still read 100%).
+    @staticmethod
+    def _crash_bars(start="2008-09-01"):
+        import numpy as np
+        import pandas as pd
+
+        dates = pd.date_range(start, "2008-11-30", freq="B")
+        close = np.full(len(dates), 100.0)
+        crash = (dates >= "2008-10-06") & (dates <= "2008-10-10")
+        rets = np.where(crash, -0.08, 0.001)
+        close = 100.0 * np.cumprod(1 + rets)
+        return pd.DataFrame({"Close": close}, index=dates)
+
+    def test_late_listed_symbol_does_not_erase_the_crash_days(self, monkeypatch):
+        import re
+
+        import numpy as np
+        import pandas as pd
+        from investyo_mcp_server import run_stress_scenario_simulation
+
+        monkeypatch.setattr(
+            "data.robinhood_portfolio.fetch_account_snapshot",
+            lambda *a, **k: self._snap(["AAA", "NEW"]),
+        )
+
+        def mock_get_bars(_self, symbol, lookback_days=5000, **kwargs):
+            if symbol == "NEW":  # listed after the crash week
+                dates = pd.date_range("2008-10-20", "2008-11-30", freq="B")
+                return pd.DataFrame({"Close": np.linspace(50, 51, len(dates))}, index=dates)
+            return self._crash_bars()
+
+        monkeypatch.setattr("data.historical_store.HistoricalStore.get_bars", mock_get_bars)
+        res = run_stress_scenario_simulation("live", "OCT_2008")
+        assert "Scenario: OCT_2008" in res, res
+        dd = float(re.search(r"Max Drawdown: (-?\d+\.\d+)%", res).group(1))
+        assert dd > 30.0, res  # five -8% days replayed (about 34%), not skipped
+        assert "50.0% to 100.0% per day" in res
+        assert "Partial days:" in res
+
+    def test_a_day_under_the_minimum_coverage_fails_closed(self, monkeypatch):
+        import numpy as np
+        import pandas as pd
+        from investyo_mcp_server import run_stress_scenario_simulation
+
+        monkeypatch.setattr(
+            "data.robinhood_portfolio.fetch_account_snapshot",
+            lambda *a, **k: self._snap(["AAA", "BBB", "CCC"]),
+        )
+
+        def mock_get_bars(_self, symbol, lookback_days=5000, **kwargs):
+            if symbol == "AAA":
+                return self._crash_bars()
+            dates = pd.date_range("2008-10-20", "2008-11-30", freq="B")  # 2/3 of the book listed late
+            return pd.DataFrame({"Close": np.linspace(50, 51, len(dates))}, index=dates)
+
+        monkeypatch.setattr("data.historical_store.HistoricalStore.get_bars", mock_get_bars)
+        res = run_stress_scenario_simulation("live", "OCT_2008")
+        assert "Stress test failed" in res and "cover only 33.3%" in res, res
+
+    def test_bars_spanning_too_little_of_the_window_fail_closed(self, monkeypatch):
+        import numpy as np
+        import pandas as pd
+        from investyo_mcp_server import run_stress_scenario_simulation
+
+        monkeypatch.setattr(
+            "data.robinhood_portfolio.fetch_account_snapshot",
+            lambda *a, **k: self._snap(["AAA", "BBB"]),
+        )
+
+        def mock_get_bars(_self, symbol, lookback_days=5000, **kwargs):
+            dates = pd.date_range("2008-11-17", "2008-11-30", freq="B")  # the whole book, late
+            return pd.DataFrame({"Close": np.linspace(50, 40, len(dates))}, index=dates)
+
+        monkeypatch.setattr("data.historical_store.HistoricalStore.get_bars", mock_get_bars)
+        res = run_stress_scenario_simulation("live", "OCT_2008")
+        assert "Stress test failed" in res and "bars span only" in res, res
+
     def test_no_positions_degrades_honestly(self, monkeypatch):
         from investyo_mcp_server import run_stress_scenario_simulation
         from data.robinhood_portfolio import AccountSnapshot

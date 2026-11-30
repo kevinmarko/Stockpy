@@ -40,15 +40,24 @@ export const PBO_SINGLE_TRIAL_TEXT = "— (single trial)";
  * True when a record's PBO is the single-trial 0.0 convention, not a
  * measurement (`pbo_basis === "single_trial"`, validation/pbo_basis.py).
  * The gate still passes it; screens must not show it as 0.00.
+ *
+ * `value` is required and checked first: a null/NaN PBO is unmeasured and
+ * failed the gate closed, so it is never the passing single-trial convention
+ * (batch review 13, br012), whatever `basis` says.
  */
-export function isSingleTrialPbo(basis: string | null | undefined): boolean {
+export function isSingleTrialPbo(
+  basis: string | null | undefined,
+  value: number | null | undefined
+): boolean {
+  if (value == null || !Number.isFinite(value)) return false;
   return basis === "single_trial";
 }
 
 /**
- * PBO for display: "— (single trial)" for a single-trial record whatever
- * number was recorded, "—" when missing, else the number. `basis` null or
- * absent means unknown and leaves the number as recorded.
+ * PBO for display: "—" when missing or non-finite (checked first, whatever
+ * the basis), "— (single trial)" for a single-trial record's finite
+ * convention value, else the number. `basis` null or absent means unknown
+ * and leaves the number as recorded.
  */
 export function fmtPbo(
   v: number | null | undefined,
@@ -56,7 +65,8 @@ export function fmtPbo(
   digits = 2,
   { asPct = false }: { asPct?: boolean } = {}
 ): string {
-  if (isSingleTrialPbo(basis)) return PBO_SINGLE_TRIAL_TEXT;
+  if (v == null || !Number.isFinite(v)) return "—";
+  if (isSingleTrialPbo(basis, v)) return PBO_SINGLE_TRIAL_TEXT;
   return asPct ? fmtPct(v, digits, { fromFraction: true }) : fmtNum(v, digits);
 }
 

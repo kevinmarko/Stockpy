@@ -814,6 +814,31 @@ class TestPortfolioHeatBreach:
             "AVOID (HEAT LIMIT)", "AVOID (HEAT LIMIT)", "HOLD",
         ]
 
+    def test_breach_rewrites_the_robinhood_advice_of_halted_rows(self):
+        """Batch review 13 (br005): evaluate_security wrote 'Accumulate more'
+        from the pre-halt BUY; after the heat halt rewrites the signal to
+        AVOID, the advice must not still say accumulate."""
+        ee = _patched_ee()
+        df = self._df()
+        df["Robinhood Advice"] = [
+            "Accumulate more. Current position up 5.00% (adj. for divs).",
+            "No current position. Follow system signal for entry.",
+            "Maintain existing 10 shares. Up 2.00%.",
+        ]
+        result = ee.evaluate_portfolio(df, account_equity=self.EQUITY)
+        advice = dict(zip(result["Symbol"], result["Robinhood Advice"]))
+        assert "Accumulate" not in advice["AAPL"] and "heat limit" in advice["AAPL"]
+        assert advice["MSFT"] == "No current position. Entry halted by the portfolio heat limit."
+        assert advice["XOM"] == "Maintain existing 10 shares. Up 2.00%."  # HOLD row untouched
+
+    def test_no_breach_leaves_the_robinhood_advice(self):
+        ee = _patched_ee()
+        df = self._df()
+        df["stop_loss_pct"] = [0.02, 0.02, 0.02]
+        df["Robinhood Advice"] = ["Accumulate more. x", "N/A", "N/A"]
+        result = ee.evaluate_portfolio(df, account_equity=self.EQUITY)
+        assert result["Robinhood Advice"].tolist() == ["Accumulate more. x", "N/A", "N/A"]
+
     def test_same_book_in_a_large_account_does_not_breach(self):
         # 6000 / 1,000,000 = 0.006 < 0.06: the held VaR is small relative to
         # the account, so no halt (the old formula halted on 0.20 here).

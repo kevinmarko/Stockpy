@@ -913,11 +913,43 @@ class TestEdgarFilingStampLookahead:
         assert summer.astimezone(et).date().isoformat() == "2026-07-15"
 
     def test_acceptance_datetime_wins_when_present(self):
+        """The acceptance stamp replaces the conservative 20:00 ET date-only
+        stamp; its wall clock is read as the later of ET and UTC (br001), so
+        13:05:33 is 13:05:33 EDT = 17:05:33 UTC."""
         from data.sentiment_sources import _edgar_filing_stamp
 
         assert _edgar_filing_stamp("2026-07-15", "2026-07-15T13:05:33.000Z") == datetime(
-            2026, 7, 15, 13, 5, 33, tzinfo=timezone.utc
+            2026, 7, 15, 17, 5, 33, tzinfo=timezone.utc
         )
+
+    @pytest.mark.parametrize(
+        "acceptance, expected_utc",
+        [
+            # 8-K accepted 16:05 ET after the close (EDT, UTC-4): the feed's
+            # "16:05Z" read as UTC would be 12:05 ET, inside the session.
+            ("2026-07-15T16:05:00.000Z", datetime(2026, 7, 15, 20, 5, tzinfo=timezone.utc)),
+            # Same in winter (EST, UTC-5).
+            ("2026-01-15T16:05:00.000Z", datetime(2026, 1, 15, 21, 5, tzinfo=timezone.utc)),
+            # Late evening ET wall clock: the ET reading crosses into the next
+            # UTC day and still wins.
+            ("2026-07-15T22:30:00.000Z", datetime(2026, 7, 16, 2, 30, tzinfo=timezone.utc)),
+        ],
+    )
+    def test_acceptance_stamp_never_precedes_publication(self, acceptance, expected_utc):
+        """br001: acceptanceDateTime's timezone is unverified (SEC index pages
+        show ET). The stamp is the LATER of the wall clock read as ET and as
+        UTC, so a post-close 8-K can never be stamped inside that session."""
+        from data.sentiment_sources import _edgar_filing_stamp
+
+        stamp = _edgar_filing_stamp(acceptance[:10], acceptance)
+        assert stamp == expected_utc
+        wall = datetime.strptime(acceptance[:19], "%Y-%m-%dT%H:%M:%S")
+        as_utc = wall.replace(tzinfo=timezone.utc)
+        as_et = wall.replace(tzinfo=ZoneInfo("America/New_York"))
+        assert stamp >= as_utc and stamp >= as_et
+        # a 16:05 acceptance is after the 16:00 ET close whichever reading is true
+        if acceptance[11:16] == "16:05":
+            assert stamp.astimezone(ZoneInfo("America/New_York")).hour >= 16
 
     def test_unparseable_is_none(self):
         from data.sentiment_sources import _edgar_filing_stamp

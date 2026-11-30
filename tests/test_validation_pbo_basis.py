@@ -216,3 +216,52 @@ class TestMcpAndDynamicWeights:
         assert rec["pbo"] == 0.0 and rec["pbo_basis"] == "single_trial"
         rec = _gate_record("unknown", None, False, None, None, "n/a")
         assert rec["pbo_basis"] is None
+
+
+# ---------------------------------------------------------------------------
+# Batch review 13 (br012): a null/NaN PBO is unmeasured and failed the gate
+# closed -- it is never labelled single-trial / "passes by convention".
+# ---------------------------------------------------------------------------
+class TestUnmeasuredPboIsNeverSingleTrial:
+    @pytest.mark.parametrize("pbo", [None, float("nan"), float("inf"), "x", True])
+    def test_helpers_check_finiteness_first(self, pbo):
+        assert pbo_basis(1, pbo) is None
+        assert pbo_basis_of({"pbo": pbo, "n_trials": 1}) is None
+        assert pbo_basis_of({"pbo": pbo, "pbo_basis": "single_trial"}) is None
+        assert pbo_basis_of({"pbo": pbo, "dsr_inputs": {"n_trials": 1}}) is None
+        assert format_pbo(pbo, "single_trial") == "unavailable"
+
+    def test_finite_single_trial_unchanged(self):
+        assert pbo_basis(1, 0.0) == "single_trial"
+        assert pbo_basis_of({"pbo": 0.0, "pbo_basis": "single_trial"}) == "single_trial"
+
+    def test_summary_of_nan_pbo_single_trial_run_has_no_basis(self):
+        summary = _report(1, float("nan")).to_summary_dict()
+        assert summary["pbo"] is None
+        assert summary["pbo_basis"] is None
+        assert summary["deployable"] is False  # failed closed, unchanged
+
+    @pytest.mark.parametrize("render", ["_render_html_report", "_render_cpcv_report"])
+    def test_html_reports_render_nan_pbo_as_na(self, tmp_path, render):
+        harness = _harness(tmp_path)
+        getattr(harness, render)(_report(1, float("nan")))
+        html = "\n".join(p.read_text(encoding="utf-8") for p in Path(tmp_path).glob("*.html"))
+        pbo_card = html.split("Probability of Overfitting (PBO)")[1][:1500]
+        assert "(single trial)" not in pbo_card
+        assert "by convention" not in pbo_card
+        assert "N/A" in pbo_card
+
+    def test_strategy_health_nan_pbo_has_no_basis(self, tmp_path):
+        from pilots.strategy_health import pilot_strategy_health
+
+        pilot = TestPilotsPayloads()._pilot()
+        _write_summary(tmp_path, pilot.validation_strategy_id, n_trials=1, pbo=None,
+                       pbo_basis="single_trial", deployable=False)
+        payload = pilot_strategy_health(pilot, reports_dir=str(tmp_path))
+        assert payload["pbo_basis"] is None
+
+    def test_mcp_pbo_text_nan_is_not_single_trial(self):
+        import investyo_mcp_server as srv
+
+        assert srv._mcp_pbo_text({"pbo_basis": "single_trial", "pbo": None}, None) is None
+        assert srv._mcp_pbo_text({"pbo_basis": "single_trial", "pbo": float("nan")}, "nan") == "nan"

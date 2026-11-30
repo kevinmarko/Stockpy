@@ -322,7 +322,7 @@ export function HonestyRow({ h }: { h: Headline }) {
       <MetricBadge
         label="PBO"
         value={fmtPbo(h.pbo, h.pbo_basis, 2)}
-        good={h.pbo == null || isSingleTrialPbo(h.pbo_basis) ? null : h.pbo < 0.5}
+        good={h.pbo == null || isSingleTrialPbo(h.pbo_basis, h.pbo) ? null : h.pbo < 0.5}
       />
       <MetricBadge
         label="Sharpe"

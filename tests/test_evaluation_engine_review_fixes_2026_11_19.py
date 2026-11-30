@@ -220,7 +220,12 @@ class _BadRowStore:
 
 
 def _bad_frames():
-    base = {"side": "long", "exit_ts": None, "exit_price": None, "shares": 1.0}
+    # Tagged main_pipeline (an allowlisted model id): evaluate_portfolio runs
+    # filter_model_trades before the parsing under test, and untagged rows
+    # never count as model trades, so without the tag both frames were
+    # dropped and the parsing never ran (batch review 13, br006).
+    base = {"side": "long", "exit_ts": None, "exit_price": None, "shares": 1.0,
+            "strategy": "main_pipeline"}
     none_price = pd.DataFrame([{**base, "entry_ts": "2026-01-02T10:00:00", "entry_price": None}])
     mixed_tz = pd.DataFrame([{**base, "entry_price": 10.0}, {**base, "entry_price": 11.0}])
     mixed_tz["entry_ts"] = ["2026-01-02T10:00:00+00:00", "2026-01-03T10:00:00-05:00"]
@@ -230,11 +235,16 @@ def _bad_frames():
     return {"S0": none_price, "S1": mixed_tz}
 
 
-def test_bad_trade_rows_leave_metrics_nan_and_keep_the_heat_halt():
+def test_bad_trade_rows_leave_metrics_nan_and_keep_the_heat_halt(caplog):
     df = _book([50_000.0, 1_000.0, 0.0, 0.0], [0.20, 0.05, 0.05, 0.05])
-    out = EvaluationEngine(max_portfolio_heat=0.06).evaluate_portfolio(
-        df, transactions_store=_BadRowStore(_bad_frames()), account_equity=100_000.0,
-    )
+    with caplog.at_level("WARNING"):
+        out = EvaluationEngine(max_portfolio_heat=0.06).evaluate_portfolio(
+            df, transactions_store=_BadRowStore(_bad_frames()), account_equity=100_000.0,
+        )
+    # The rows really reached the parsing (and its dead-letter), for both symbols.
+    dead = [r.getMessage() for r in caplog.records if "unusable trade row" in r.getMessage()]
+    assert any("unusable trade row for S0" in m for m in dead), dead
+    assert any("unusable trade row for S1" in m for m in dead), dead
     for col in ("Entry_Price", "MAE", "MFE", "Edge Ratio"):
         assert out[col].iloc[:2].isna().all(), col
     # The heat-limit halt after the per-symbol loop still ran (10% > 6%).
