@@ -194,7 +194,12 @@ never `last_price`.
   tolerance `HISTORY_OVERLAP_RTOL` (1e-6) on the price columns; any difference means the vendor restated an
   adjusted series (ex-date, split), so the cache is discarded and the full history re-fetched. A failed full
   re-fetch returns the cached series without persisting. Otherwise the delta is merged with `keep="last"`, so
-  the last bar is always refreshed. No production code calls this method today (only `tests/test_cache_store.py`).
+  the last bar is always refreshed. On a cold cache, a full fetch that returns an empty frame (a delisted
+  symbol) is never written to `history_cache` (f0335); a marker in `cache_entries`
+  (namespace `"<namespace>__empty_history"`, key = symbol) answers with an empty frame for
+  `min(CADENCE_TTL[cadence], EMPTY_RESULT_TTL)` (1 hour at most), so the full history is not re-downloaded on
+  every call (br013). A `None` result (failed fetch) caches nothing; `clear(namespace)` drops the markers too.
+  No production code calls this method today (only `tests/test_cache_store.py`).
 
 ### Sentiment and news ingest: incremental fetches (2026-11-24)
 

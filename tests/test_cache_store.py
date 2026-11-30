@@ -608,8 +608,64 @@ class TestHistoryIncremental:
         assert result.loc["2024-01-05", "Close"] == 104.0
         assert len(result) == 6
 
+    # ── Empty cold fetch: short-lived marker, never persisted history ──────
+    # f0335 (PR #1563): an empty frame must never be pinned in history_cache for
+    # the cadence window. br013 (batch review 13): but a genuinely empty full
+    # history (a delisted symbol) must not re-download on every call either, so
+    # a marker in cache_entries answers for min(cadence TTL, EMPTY_RESULT_TTL).
+
+    _EMPTY_NS = "t_empty"
+    _MARKER_NS = "t_empty__empty_history"
+
+    def _history_row_count(self, cache: Cache, namespace: str) -> int:
+        return cache._conn.execute(
+            "SELECT COUNT(*) FROM history_cache WHERE namespace=?", (namespace,)
+        ).fetchone()[0]
+
+    def _marker_row(self, cache: Cache, symbol: str):
+        return cache._conn.execute(
+            "SELECT fetched_at, expires_at FROM cache_entries WHERE namespace=? AND key=?",
+            (self._MARKER_NS, symbol),
+        ).fetchone()
+
     def test_empty_cold_history_fetch_is_not_persisted(self, tmp_cache: Cache) -> None:
-        """f0335: an empty frame must not be pinned for the cadence window."""
+        """f0335: the empty frame never reaches history_cache; br013: within the
+        marker's TTL the second call is served without a fetch."""
+        calls = {"n": 0}
+
+        def fetch_fn(symbol: str, start: Optional[str] = None) -> pd.DataFrame:
+            calls["n"] += 1
+            return pd.DataFrame()
+
+        first = tmp_cache.get_history_incremental("DLST", fetch_fn, cadence=Cadence.DAILY, namespace=self._EMPTY_NS)
+        assert first.empty
+        assert self._history_row_count(tmp_cache, self._EMPTY_NS) == 0  # f0335 kept
+        second = tmp_cache.get_history_incremental("DLST", fetch_fn, cadence=Cadence.DAILY, namespace=self._EMPTY_NS)
+        assert second.empty
+        assert calls["n"] == 1  # marker hit, no second full download
+        assert self._history_row_count(tmp_cache, self._EMPTY_NS) == 0
+
+    def test_empty_history_marker_ttl_is_capped(self, tmp_cache: Cache) -> None:
+        """The marker lives min(CADENCE_TTL[cadence], EMPTY_RESULT_TTL): never the
+        cadence's full 20h/7d/90d window (the f0335 failure mode), and never
+        longer than a short cadence's own TTL."""
+        from cache.cache_store import EMPTY_RESULT_TTL
+
+        for cadence in (Cadence.INTRADAY, Cadence.DAILY, Cadence.QUARTERLY):
+            sym = f"E_{cadence.name}"
+            tmp_cache.get_history_incremental(
+                sym, lambda s, start=None: pd.DataFrame(), cadence=cadence, namespace=self._EMPTY_NS
+            )
+            row = self._marker_row(tmp_cache, sym)
+            assert row is not None
+            ttl = datetime.fromisoformat(row[1]) - datetime.fromisoformat(row[0])
+            expected = min(CADENCE_TTL[cadence], EMPTY_RESULT_TTL)
+            assert abs((ttl - expected).total_seconds()) < 1, cadence
+        assert CADENCE_TTL[Cadence.INTRADAY] < EMPTY_RESULT_TTL < CADENCE_TTL[Cadence.DAILY]
+
+    def test_empty_history_marker_expiry_refetches(self, tmp_cache: Cache) -> None:
+        """Once the marker expires the full history is fetched again, and real
+        data then persists normally."""
         calls = {"n": 0}
         good = self._make_initial_df()
 
@@ -617,11 +673,64 @@ class TestHistoryIncremental:
             calls["n"] += 1
             return pd.DataFrame() if calls["n"] == 1 else good
 
-        first = tmp_cache.get_history_incremental("AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_empty")
+        first = tmp_cache.get_history_incremental("RELIST", fetch_fn, cadence=Cadence.DAILY, namespace=self._EMPTY_NS)
         assert first.empty
-        second = tmp_cache.get_history_incremental("AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_empty")
-        assert calls["n"] == 2  # not served from a cached empty frame
+        # Within the TTL the marker answers.
+        assert tmp_cache.get_history_incremental("RELIST", fetch_fn, cadence=Cadence.DAILY, namespace=self._EMPTY_NS).empty
+        assert calls["n"] == 1
+        # Expire the marker without sleeping.
+        past = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        tmp_cache._conn.execute(
+            "UPDATE cache_entries SET expires_at=? WHERE namespace=? AND key=?",
+            (past, self._MARKER_NS, "RELIST"),
+        )
+        tmp_cache._conn.commit()
+        second = tmp_cache.get_history_incremental("RELIST", fetch_fn, cadence=Cadence.DAILY, namespace=self._EMPTY_NS)
+        assert calls["n"] == 2
         assert len(second) == 5
+        assert self._history_row_count(tmp_cache, self._EMPTY_NS) == 1
+        # Warm path now: no further fetch.
+        third = tmp_cache.get_history_incremental("RELIST", fetch_fn, cadence=Cadence.DAILY, namespace=self._EMPTY_NS)
+        assert calls["n"] == 2
+        assert len(third) == 5
+
+    def test_none_cold_history_fetch_is_not_marked(self, tmp_cache: Cache) -> None:
+        """None is the failed-fetch signal: no marker, no history row, and the
+        next call retries the fetch."""
+        calls = {"n": 0}
+        good = self._make_initial_df()
+
+        def fetch_fn(symbol: str, start: Optional[str] = None) -> Optional[pd.DataFrame]:
+            calls["n"] += 1
+            return None if calls["n"] == 1 else good
+
+        first = tmp_cache.get_history_incremental("FAIL", fetch_fn, cadence=Cadence.DAILY, namespace=self._EMPTY_NS)
+        assert isinstance(first, pd.DataFrame) and first.empty
+        assert self._marker_row(tmp_cache, "FAIL") is None
+        assert self._history_row_count(tmp_cache, self._EMPTY_NS) == 0
+        second = tmp_cache.get_history_incremental("FAIL", fetch_fn, cadence=Cadence.DAILY, namespace=self._EMPTY_NS)
+        assert calls["n"] == 2
+        assert len(second) == 5
+
+    def test_empty_history_marker_is_per_namespace_and_cleared(self, tmp_cache: Cache) -> None:
+        """The marker is scoped to (namespace, symbol) and clear(namespace)
+        drops it with the namespace's history."""
+        calls = {"n": 0}
+
+        def fetch_fn(symbol: str, start: Optional[str] = None) -> pd.DataFrame:
+            calls["n"] += 1
+            return pd.DataFrame()
+
+        tmp_cache.get_history_incremental("DLST", fetch_fn, cadence=Cadence.DAILY, namespace=self._EMPTY_NS)
+        tmp_cache.get_history_incremental("DLST", fetch_fn, cadence=Cadence.DAILY, namespace="other_ns")
+        assert calls["n"] == 2  # a marker in one namespace does not answer another
+        tmp_cache.get_history_incremental("DLST", fetch_fn, cadence=Cadence.DAILY, namespace=self._EMPTY_NS)
+        tmp_cache.get_history_incremental("DLST", fetch_fn, cadence=Cadence.DAILY, namespace="other_ns")
+        assert calls["n"] == 2  # each namespace's own marker answers its repeat call
+        tmp_cache.clear(self._EMPTY_NS)
+        assert self._marker_row(tmp_cache, "DLST") is None
+        tmp_cache.get_history_incremental("DLST", fetch_fn, cadence=Cadence.DAILY, namespace=self._EMPTY_NS)
+        assert calls["n"] == 3
 
     def test_delta_merged_and_deduped(self, tmp_cache: Cache) -> None:
         initial = self._make_initial_df()
