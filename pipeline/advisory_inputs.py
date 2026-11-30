@@ -1429,6 +1429,13 @@ def build_context_extras(
                     continue
                 if _th is None or _th.empty:
                     continue
+                # Model outcomes only (same rule as evaluate_portfolio): a
+                # manual MCP 'Manual Trade' row must not become the displayed
+                # MFE/MAE/Edge Ratio of this symbol.
+                from execution.model_trade_policy import filter_model_trades
+                _th = filter_model_trades(_th)
+                if _th.empty:
+                    continue
                 _th = _th.copy()
                 _th["entry_ts"] = pd.to_datetime(_th["entry_ts"])
                 _th = _th.sort_values("entry_ts", ascending=False)

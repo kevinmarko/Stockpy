@@ -2201,12 +2201,28 @@ class PaperAccountStore:
         closes they describe: ``paper_closed_trades`` ids are reused after a
         full delete (no AUTOINCREMENT), and a kept marker would otherwise
         attach to a new, unrelated close with the same id.
+
+        The per-position corporate-action EFFECT rows (accrued/paid dividends,
+        applied/skipped splits) and the per-entry exit state are deleted in
+        the same transaction: an ``accrued`` dividend left behind would keep
+        adding to equity (``_accrued_dividends_in``), be paid into the fresh
+        account by ``pay_due_dividends`` and keep feeding sleeve income
+        (``corporate_action_income_by_strategy``). The exactly-once MARKERS
+        (``paper_corporate_actions``) and the fetch CHECKS
+        (``paper_corporate_action_checks``) are deliberately KEPT: they are
+        keyed by symbol / ex-date, not by position, and say "this ex-date was
+        already processed". Every marker's ex-date is on or before the reset,
+        and a position opened afterwards is not entitled to it, so keeping
+        them can never suppress a legitimate action, while deleting them would
+        let a later cycle re-apply an old split to a new position.
         """
         if self._readonly:
             raise RuntimeError("Cannot reset account in readonly mode.")
 
         cash_value = starting_cash if starting_cash is not None else self._seed_cash()
         has_markers = self._has_table(PaperTradeExclusion.__tablename__)
+        has_ca_effects = self._has_table(PaperCorporateActionEffect.__tablename__)
+        has_exit_state = self._has_table(PaperPositionExitState.__tablename__)
 
         with session_scope(self.Session) as session:
             if has_markers:
@@ -2219,6 +2235,10 @@ class PaperAccountStore:
             session.query(PaperPosition).delete()
             session.query(PaperOrder).delete()
             session.query(PaperClosedTrade).delete()
+            if has_ca_effects:
+                session.query(PaperCorporateActionEffect).delete()
+            if has_exit_state:
+                session.query(PaperPositionExitState).delete()
 
             acc = session.query(PaperAccount).filter_by(id=1).with_for_update().first()
             if acc:

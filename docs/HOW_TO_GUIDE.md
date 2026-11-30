@@ -933,6 +933,18 @@ ready, decided, adopted, rolled back, control, not started or unavailable. Click
 cumulative realized P&L against its control (closed trades only), an "Is the edge real?" checklist, partial-fill counts and the
 newest 200 closed trades. Escape or the Close button closes it.
 
+**The Scoreboard view (Strategies, Experiments, Scoreboard).** The Leaderboard / Scoreboard buttons at the top of the tab switch
+between the per-sleeve table and the paper lab scoreboard (`/strategies/experiments?view=scoreboard`). The scoreboard lists
+everything the platform is paper-testing in five sections: the main pipeline (closed trades against the track-record target),
+the forward-test sleeves (grouped by strategy), the module sleeves (with each module's latest skip reason and the M1 plan), the
+rule studies S2 to S6 (including the queued ones) and the paper lab studies L1 to L9 with their shared controls. Each row says
+what it tests, its control, its status, its closed and open counts, and the date it becomes readable: a rule study's projected read
+point (and its hard stop), a lab study's next planned fidelity or edge read, M1's read day. Each section also shows the setting that
+switches that kind on (read only; change it in Feature flags). The scoreboard re-uses the Leaderboard's and Rule Tests' numbers
+and obeys the same no-peek rule: rule-study and lab rows show counts and status only (realized P&L is "—" with the reason), a
+verdict appears only from a frozen read, and module-sleeve P&L stays hidden until M1's read is frozen. A section whose source
+cannot be read says so and shows no rows; unknown counts are "—", never 0.
+
 **Why a value is "—".** The platform shows a dash, never a zero, when it could not measure something: too few closed trades,
 a control that has not traded, a source that failed to load (a notice names it), or fill impact that is not recorded per order yet.
 

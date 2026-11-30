@@ -4174,3 +4174,33 @@ drift") whatever the current window looked like. Fewer than two buckets is now N
 [`signals/pairs_trading.md`](signals/pairs_trading.md): entry now needs `ADF p <= 0.10` and
 `|Z| < 4.0`, and a stop-out waits for `|Z| < 2.0`. The registered `pairs_trading` strategy's
 recorded numbers predate it; the next refresh reports the new ones.
+
+## 2026-11-30: single-trial PBO labeled "unmeasured (single trial)" everywhere it is shown (gate unchanged)
+
+Operator decision (2026-11-30) on the item the entry above left open: a single-trial strategy
+(`n_trials <= 1`, most `STRATEGY_REGISTRY` adapters) keeps recording `PBO = 0.000` by the
+single-specification convention, and **the gate keeps passing it exactly as before**
+(`PBO < 0.50`; no threshold, `deployable` verdict or recorded number changes, and no validation was
+re-run). What changes is presentation: that 0.000 is no longer shown as if it were a measurement.
+
+- `validation/pbo_basis.py` (stdlib only): `pbo_basis(n_trials)` is `"single_trial"` for
+  `n_trials == 1`, `"cpcv"` for `n_trials >= 2`, `None` when the count is unknown (never guessed);
+  `pbo_basis_of(record)` reads an explicit `pbo_basis`, else `n_trials`, else
+  `dsr_inputs.n_trials`.
+- Persisted/exported: `ValidationReport.to_summary_dict()` writes `pbo_basis` next to `pbo` (so the
+  summary JSON, the history JSONL and the `validation_runs` blob carry it);
+  `ValidationHistoryStore` rows derive it for older rows; `refresh_validations.py --json` emits it and
+  its console table prints `1-trial` in the PBO column with a footnote.
+- Shown: the validation and CPCV HTML reports render "— (single trial)" with an explanation;
+  Strategy Health (`pbo_basis` on the row and on each trend point; the PBO gate chip is labeled and
+  neutral, and single-trial runs are left off the PBO sparkline), Validation trend (rows and trend
+  points; left off the PBO chart), Strategy Report Card (`predicted.pbo_basis`), Pilot headline and
+  performance metrics (honesty row on Pilot detail, Compare table; a single-trial PBO never wins the
+  "best PBO" highlight), the Strategy Matrix dynamic-weights gate (`signals/dynamic_weights.py` gate
+  record, display only), `shared/live_weight_deployability.py` and the preflight text, and the MCP
+  Pilot tools ("unmeasured (single trial)").
+- Not covered: the ML model registry (`ml/registry.yaml`, Models screen, MCP model tool) records no
+  trial count, so its PBO basis is unknown and is shown as before.
+
+Tests: `tests/test_validation_pbo_basis.py`, `webapp/src/screens/SingleTrialPboLabel.test.tsx`,
+`webapp/src/format.test.ts` (`fmtPbo`).

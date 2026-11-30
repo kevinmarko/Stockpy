@@ -33,6 +33,33 @@ export function fmtNum(v: number | null | undefined, digits = 2): string {
   return v.toFixed(digits);
 }
 
+/** Rendered in place of a single-trial PBO (see `isSingleTrialPbo`). */
+export const PBO_SINGLE_TRIAL_TEXT = "— (single trial)";
+
+/**
+ * True when a record's PBO is the single-trial 0.0 convention, not a
+ * measurement (`pbo_basis === "single_trial"`, validation/pbo_basis.py).
+ * The gate still passes it; screens must not show it as 0.00.
+ */
+export function isSingleTrialPbo(basis: string | null | undefined): boolean {
+  return basis === "single_trial";
+}
+
+/**
+ * PBO for display: "— (single trial)" for a single-trial record whatever
+ * number was recorded, "—" when missing, else the number. `basis` null or
+ * absent means unknown and leaves the number as recorded.
+ */
+export function fmtPbo(
+  v: number | null | undefined,
+  basis: string | null | undefined,
+  digits = 2,
+  { asPct = false }: { asPct?: boolean } = {}
+): string {
+  if (isSingleTrialPbo(basis)) return PBO_SINGLE_TRIAL_TEXT;
+  return asPct ? fmtPct(v, digits, { fromFraction: true }) : fmtNum(v, digits);
+}
+
 export function fmtSignedUsd(v: number | null | undefined): string {
   if (v == null || Number.isNaN(v)) return "—";
   const s = fmtUsd(Math.abs(v));

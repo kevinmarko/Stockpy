@@ -156,6 +156,16 @@ _STRATEGY_TUNER_UI = (
 )
 
 
+def _mcp_pbo_text(record: Any, shown: Any) -> Any:
+    """PBO as an MCP tool prints it: ``shown`` unchanged, except a single-trial
+    PBO (``record["pbo_basis"] == "single_trial"``), which is the documented
+    0.0 convention and not a measurement (validation/pbo_basis.py) -- printed
+    as "unmeasured (single trial)" instead of 0.0."""
+    if isinstance(record, dict) and record.get("pbo_basis") == "single_trial":
+        return "unmeasured (single trial)"
+    return shown
+
+
 def _active_universe() -> list:
     """
     Returns the active ticker universe from settings.DEFAULT_TICKERS.
@@ -1944,7 +1954,11 @@ def execute_paper_trade(
     allowlisted model strategies (settings.MODEL_TRADE_STRATEGIES,
     execution/model_trade_policy.py). So the tool refuses a model strategy id
     (e.g. 'main_pipeline') -- a caller-supplied price must never become model
-    evidence -- and 'close' only closes a non-model open trade.
+    evidence -- and 'close' only closes a non-model open trade. The rows live in
+    the shared ``trades`` ledger but are filtered out of every learner and
+    display reader through ``filter_model_trades``: Kelly, the scoring Edge
+    Ratio, ``evaluation_engine.calibration_curve`` and
+    ``evaluation_engine.evaluate_portfolio`` (MAE/MFE/Edge Ratio).
 
     Args:
         symbol: The stock ticker (e.g. AAPL).
@@ -5084,7 +5098,7 @@ def list_pilots() -> str:
                     dep="✅" if deployable else ("❌" if deployable is False else "—"),
                     sharpe=_fmt(headline.get("sharpe")),
                     dsr=_fmt(headline.get("dsr")),
-                    pbo=_fmt(headline.get("pbo")),
+                    pbo=_mcp_pbo_text(headline, _fmt(headline.get("pbo"))),
                     holdings=holdings_count,
                 )
             )
@@ -5167,7 +5181,7 @@ def get_pilot_detail(pilot_id: str) -> str:
             )
             lines.append(f"- **Sharpe**: {headline.get('sharpe')}")
             lines.append(f"- **DSR**: {headline.get('dsr')}")
-            lines.append(f"- **PBO**: {headline.get('pbo')}")
+            lines.append(f"- **PBO**: {_mcp_pbo_text(headline, headline.get('pbo'))}")
             lines.append(f"- **Max Drawdown**: {headline.get('max_drawdown')}\n")
 
         if snapshot is None:
@@ -5308,7 +5322,7 @@ def compare_pilots(pilot_ids: list[str], range: str = "1M") -> str:
                 )
                 lines.append(f"- **Sharpe**: {headline.get('sharpe')}")
                 lines.append(f"- **DSR**: {headline.get('dsr')}")
-                lines.append(f"- **PBO**: {headline.get('pbo')}")
+                lines.append(f"- **PBO**: {_mcp_pbo_text(headline, headline.get('pbo'))}")
                 lines.append(f"- **Max Drawdown**: {headline.get('max_drawdown')}")
             lines.append(f"- **Holdings**: {holdings_count}")
             if perf.get("curve"):
@@ -5384,7 +5398,7 @@ def get_pilot_performance(pilot_id: str, range: str = "1M") -> str:
             lines.append(f"- **Deployable**: {'✅' if m.get('deployable') else '❌'}")
             lines.append(
                 f"- **Sharpe**: {m.get('sharpe')}  |  **DSR**: {m.get('dsr')}  |  "
-                f"**PBO**: {m.get('pbo')}  |  **MaxDD**: {m.get('max_drawdown')}"
+                f"**PBO**: {_mcp_pbo_text(m, m.get('pbo'))}  |  **MaxDD**: {m.get('max_drawdown')}"
             )
             if result.get("curve"):
                 lines.append(

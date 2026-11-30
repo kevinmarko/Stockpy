@@ -87,6 +87,9 @@ def _gate(raw: Any) -> Optional[Dict[str, Any]]:
         "strategy_id": _str(raw.get("strategy_id")),
         "proxy": _bool(raw.get("proxy")),
         "run_date": _str(raw.get("run_date")),
+        # "single_trial" = the pbo below is the 0.0 convention, not a
+        # measurement (validation/pbo_basis.py); anything else is unknown.
+        "pbo_basis": raw.get("pbo_basis") if raw.get("pbo_basis") in ("single_trial", "cpcv") else None,
     }
     for k in _GATE_NUMERIC:
         out[k] = _num(raw.get(k))

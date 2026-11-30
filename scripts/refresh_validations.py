@@ -24,7 +24,8 @@ Options
 --n-test-splits  N         Walk-forward test splits (default: 2).
 --json                     Also print ONE machine-readable JSON line (last line
                            of stdout) mapping strategy_id → {deployable, pbo,
-                           dsr, sharpe, max_drawdown[, error]} for GUI parsing.
+                           pbo_basis, dsr, sharpe, max_drawdown[, error]} for
+                           GUI parsing.
 
 Strategy registry shape
 -----------------------
@@ -5248,7 +5249,7 @@ def _print_summary_table(results: Dict[str, dict]) -> None:
         print(
             f"  {name:<32} {status:<10} "
             f"{_fmt(s.get('sharpe')):>7} "
-            f"{_fmt(s.get('pbo')):>7} "
+            f"{('1-trial' if s.get('pbo_basis') == 'single_trial' else _fmt(s.get('pbo'))):>7} "
             f"{_fmt(s.get('dsr')):>7} "
             f"{_fmt_pct(s.get('max_drawdown')):>8} "
             f"{_fmt_coverage(s.get('universe_coverage')):>9}  "
@@ -5256,6 +5257,10 @@ def _print_summary_table(results: Dict[str, dict]) -> None:
         )
 
     print()
+    if any(s.get("pbo_basis") == "single_trial" for s in results.values()):
+        # validation/pbo_basis.py: one trial has no peer set to overfit
+        # across; its recorded PBO 0.0 passes the gate by convention.
+        print("  PBO '1-trial' = unmeasured (single trial): passes the PBO gate by convention.")
     if any_fail:
         print("⚠️  One or more strategies did not meet deployability thresholds.")
         print("   See reports/<strategy>_validation_summary.json for details.")
@@ -5349,6 +5354,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             sid: {
                 "deployable": bool(s.get("deployable", False)),
                 "pbo": s.get("pbo"),
+                "pbo_basis": s.get("pbo_basis"),
                 "dsr": s.get("dsr"),
                 "sharpe": s.get("sharpe"),
                 "max_drawdown": s.get("max_drawdown"),

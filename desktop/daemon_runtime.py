@@ -1015,7 +1015,7 @@ class OrchestratorDaemon:
             self._run_cycle_coroutine(
                 run_id,
                 main_orchestrator._main_body(
-                    self._dry_run,
+                    self.effective_dry_run,
                     strict=self._strict,
                     engines=self._engines,
                     data_engine=self._data_engine,
@@ -2632,6 +2632,16 @@ class OrchestratorDaemon:
     # Introspection
     # ------------------------------------------------------------------
 
+    @property
+    def effective_dry_run(self) -> bool:
+        """``--dry-run`` CLI flag OR ``settings.DRY_RUN`` (read each cycle).
+
+        Mirrors ``main_orchestrator.main()`` (``dry_run or settings.DRY_RUN``)
+        so the warm daemon honors the same switch as a one-shot run; the
+        runtime-flags refresh can flip ``settings.DRY_RUN`` between cycles.
+        """
+        return bool(self._dry_run) or bool(settings.DRY_RUN)
+
     def status(self) -> dict:
         with self._lock:
             current_run_id = self._current_run_id
@@ -2651,6 +2661,7 @@ class OrchestratorDaemon:
             "engines_warm": self._engines is not None,
             "started_at": self._started_at,
             "abandoned_threads_alive": self.abandoned_threads_alive(),
+            "dry_run": self.effective_dry_run,
         }
 
     def get_run(self, run_id: str) -> Optional[RunRecord]:

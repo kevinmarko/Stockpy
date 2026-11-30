@@ -119,10 +119,21 @@ export type PilotCategory =
  * (`false`). Treat both as "not deployable" for display; don't conflate them
  * with a strict `=== false` check.
  */
+/**
+ * What a recorded PBO is based on (validation/pbo_basis.py). `"single_trial"`:
+ * one trial (n_trials <= 1), so the PBO is the documented 0.0 convention — it
+ * still passes the PBO gate, but it is NOT a measurement; render
+ * "— (single trial)" (`format.ts::fmtPbo`), never 0.00. `"cpcv"`: a real CPCV
+ * rank statistic. `null`/absent: the trial count is unknown (an older record).
+ */
+export type PboBasis = "single_trial" | "cpcv";
+
 export interface Headline {
   sharpe: number | null;
   dsr: number | null;
   pbo: number | null;
+  /** See `PboBasis`. Absent/null = unknown. */
+  pbo_basis?: PboBasis | null;
   max_drawdown: number | null; // fraction, e.g. 0.18 = 18%
   deployable: boolean | null;
   stress_gate_passed?: boolean | null;
@@ -1716,6 +1727,8 @@ export interface DynamicWeightsGate {
   /** True when the verdict is from a proxy strategy, not the module itself. */
   proxy: boolean | null;
   pbo: number | null;
+  /** See `PboBasis`. Absent/null = unknown. */
+  pbo_basis?: PboBasis | null;
   dsr: number | null;
   sharpe: number | null;
   max_drawdown: number | null;
@@ -2039,6 +2052,8 @@ export interface StrategyHealthGate {
 export interface StrategyHealthTrendPoint {
   report_date: string | null;
   pbo: number | null;
+  /** See `PboBasis`. Absent/null = unknown. */
+  pbo_basis?: PboBasis | null;
   dsr: number | null;
   sharpe: number | null;
   max_drawdown: number | null;
@@ -2061,6 +2076,11 @@ export interface StrategyHealthRow {
   strategy_id: string | null;
   deployable: boolean | null;
   gates: StrategyHealthGate[];
+  /**
+   * Basis of the `pbo` gate's value (see `PboBasis`): "single_trial" means
+   * that gate passes on the 0.0 convention, not a measurement.
+   */
+  pbo_basis?: PboBasis | null;
   is_options_selling: boolean | null;
   stress_gate_passed: boolean | null;
   report_date: string | null;
@@ -2086,6 +2106,8 @@ export interface ValidationTrendStrategyRow {
   strategy_id: string;
   deployable: boolean | null;
   pbo: number | null;
+  /** See `PboBasis`. Absent/null = unknown. */
+  pbo_basis?: PboBasis | null;
   dsr: number | null;
   sharpe: number | null;
   max_drawdown: number | null;
@@ -2097,6 +2119,8 @@ export interface ValidationTrendStrategyRow {
 export interface ValidationTrendPoint {
   report_date: string | null;
   pbo: number | null;
+  /** See `PboBasis`. Absent/null = unknown. */
+  pbo_basis?: PboBasis | null;
   dsr: number | null;
   sharpe: number | null;
   max_drawdown: number | null;
@@ -4909,6 +4933,8 @@ export interface StrategyReportCardPredicted {
   sharpe: number | null;
   max_drawdown: number | null;
   pbo: number | null;
+  /** See `PboBasis`. Absent/null = unknown. */
+  pbo_basis?: PboBasis | null;
   dsr: number | null;
   deployable: boolean | null;
   reason: string | null;
@@ -6390,6 +6416,138 @@ export interface ExperimentsSnapshot {
   /** M1 (module sleeves vs the random control): progress before its read freezes, the verdicts
    *  after. null on the route's fallback; absent on an older backend. */
   m1?: M1Block | null;
+}
+
+// ── Paper lab scoreboard (GET /strategy/lab-scoreboard, pilots/lab_scoreboard.py) ──────────
+// One page for everything the platform is paper-testing, grouped by kind. It re-composes the
+// Experiments hub, the rule-study cards and the lab registry, and keeps their no-peek rules:
+// rule-study and lab rows carry counts and status only (`realized_pnl` null with a reason, a
+// verdict only from a frozen read); module-sleeve P&L stays null until M1's read is frozen. A
+// value the backend could not measure is null with a reason and renders "—" (CONSTRAINT #4).
+export type LabScoreboardKind = "main_pipeline" | "forward_test" | "module_sleeve" | "rule_study" | "lab";
+export type LabScoreboardStatus =
+  | "collecting"
+  | "not_started"
+  | "skipped"
+  | "paused"
+  | "ready"
+  | "decided"
+  | "adopted"
+  | "rolled_back"
+  | "control"
+  | "backtest_only"
+  | "unavailable";
+
+export interface LabScoreboardControl {
+  /** The comparison sleeve / arm id; null when the row IS the control or has none. */
+  id: string | null;
+  label: string | null;
+  reason: string | null;
+}
+
+/** Progress toward the registered (or minimum) sample, in the unit that sample counts. */
+export interface LabScoreboardSample {
+  n: number | null;
+  planned_n: number | null;
+  unit: string | null;
+  basis: string | null;
+}
+
+export interface LabScoreboardReadable {
+  /** The next read / projected date (YYYY-MM-DD); null = unknown, with `reason`. */
+  date: string | null;
+  kind: string | null;
+  /** The latest it can be read (hard stop / last planned read), when registered. */
+  latest: string | null;
+  reason: string | null;
+}
+
+export interface LabScoreboardArm {
+  arm: string;
+  role: string;
+  n_closed: number | null;
+  n_open: number | null;
+  n_unit: string | null;
+  status: string | null;
+  status_reason?: string | null;
+  sleeve_id?: string;
+  paper_sleeve?: { sleeve_id: string | null; n_closed: number | null; n_open: number | null } | null;
+  /** Only ever from a frozen read. */
+  verdict?: string | null;
+  verdict_reason?: string | null;
+}
+
+export interface LabScoreboardRow {
+  id: string;
+  kind: LabScoreboardKind;
+  group: string | null;
+  label: string;
+  /** The Experiments sleeve id (null for a study / lab study row). */
+  sleeve_id: string | null;
+  tests: string | null;
+  control: LabScoreboardControl | null;
+  is_control: boolean;
+  status: LabScoreboardStatus;
+  status_reason: string | null;
+  n_closed: number | null;
+  n_open: number | null;
+  n_unit: string | null;
+  counts_reason: string | null;
+  sample: LabScoreboardSample | null;
+  /** The registry's own wording of the planned n (labs, M1). */
+  planned: string | null;
+  realized_pnl: number | null;
+  realized_pnl_reason: string | null;
+  readable_on: LabScoreboardReadable;
+  reads: Array<{ kind: string; date: string }>;
+  verdict: string | null;
+  verdict_reason: string | null;
+  skip_reason: string | null;
+  skip_note: string | null;
+  skip_session_date: string | null;
+  arms: LabScoreboardArm[];
+  doc_path: string | null;
+}
+
+export interface LabScoreboardSwitch {
+  setting: string;
+  label: string;
+  /** null = unknown (setting unreadable). */
+  enabled: boolean | null;
+}
+
+export interface LabScoreboardSection {
+  kind: LabScoreboardKind;
+  label: string;
+  blurb: string;
+  /** false = the section's sources could not be read: `reason` says why and `rows` is empty. */
+  available: boolean;
+  reason: string | null;
+  switches: LabScoreboardSwitch[];
+  rows: LabScoreboardRow[];
+  slots?: { max: number | null; held: number | null } | null;
+  ledger?: { started: boolean | null; start_date: string | null; arm_cash: number | null } | null;
+  study?: {
+    study_id: string | null;
+    read_state: string | null;
+    read_state_detail: string | null;
+    hard_stop: string | null;
+    planned_n: number | null;
+    floor_n: number | null;
+    first_entry_date: string | null;
+    doc_path: string | null;
+  } | null;
+}
+
+export interface LabScoreboardSnapshot {
+  generated_at: string;
+  no_peek_note: string | null;
+  track_record: { closed: number | null; target: number | null; kelly_pace: KellyPace | null; reason: string | null };
+  summary: { tests: number; by_status: Partial<Record<LabScoreboardStatus, number>> };
+  sections: LabScoreboardSection[];
+  sources: Record<string, ExperimentSourceStatus>;
+  /** Set when the whole route fell back to an empty payload: why (render a warn notice). */
+  error: string | null;
 }
 
 export type M1ReadState = "collecting" | "frozen" | "frozen_unreadable" | "data_unavailable";

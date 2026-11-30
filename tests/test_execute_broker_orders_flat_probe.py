@@ -217,7 +217,10 @@ def test_would_be_weight_follows_flat_sizing():
 #: registry, read and report name it in docstrings / the adoption note only.
 _ALLOWED_READERS = {"settings.py", "settings_keysets.py", "shared/env_io.py", "main_orchestrator.py",
                     "execution/rule_study_promotion.py", "execution/rule_study_read.py",
-                    "execution/rule_studies.py", "scripts/rule_study_report.py"}
+                    "execution/rule_studies.py", "scripts/rule_study_report.py",
+                    # Disclosure only: the paper-rules validation owner lists the key as
+                    # not replayed (audit group D, w217); it never sizes anything.
+                    "execution/validation_owner.py"}
 
 
 def test_only_the_paper_path_and_its_writers_name_the_key():

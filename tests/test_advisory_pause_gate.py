@@ -93,7 +93,15 @@ def _macro_dto(
 # Full mock harness for engine.advisory.evaluate
 # ---------------------------------------------------------------------------
 
-def _patched_evaluate(symbol: str, macro_dto: Any, sector: str = "Technology") -> Any:
+def _patched_evaluate(
+    symbol: str,
+    macro_dto: Any,
+    sector: str = "Technology",
+    *,
+    action_signal: str = "BUY",
+    score: int = 65,
+    position: Any = None,
+) -> Any:
     """
     Call ``engine.advisory.evaluate`` with all heavy engines monkeypatched
     so no real network or DB access is needed.
@@ -138,8 +146,8 @@ def _patched_evaluate(symbol: str, macro_dto: Any, sector: str = "Technology") -
     # MetaLabeler registered), which advisory now composes the BUY size with.
     from signals.regime_multiplier import bear_sizing_multiplier
     fake_strategy_out = {
-        "Action Signal": "BUY",
-        "Score": 65,
+        "Action Signal": action_signal,
+        "Score": score,
         "Kelly Target": 0.03,
         "Regime_Multiplier": bear_sizing_multiplier(
             getattr(macro_dto, "hmm_risk_on_probability", None)
@@ -189,7 +197,7 @@ def _patched_evaluate(symbol: str, macro_dto: Any, sector: str = "Technology") -
 
         rec = evaluate(
             symbol=symbol,
-            position=None,
+            position=position,
             market=_FakeMarket(),
             snapshot=snapshot,
             macro_dto=macro_dto,
@@ -484,6 +492,130 @@ class TestMacroTriggeredGating:
             "macro data unavailable" in rec.rationale.lower()
             or "score penalty" in rec.rationale.lower()
         ), f"data_unavailable should trip the soft gate; got rationale: {rec.rationale!r}"
+
+
+class TestSoftGateDemotesAction:
+    """Audit f0684 (operator, 2026-11-30, "stricter only"): the macro SOFT gate
+    used to lower only ``adjusted_score``; the base action still came from the
+    raw StrategyEngine signal, so under VIX > 30 / Sahm >= 0.5 a BUY stayed a
+    sized BUY on the path that feeds the real-money Robinhood queue. The gate
+    now re-maps a STRONG BUY / BUY whose penalised score falls below
+    ``buy_score_threshold`` to HOLD, and below ``sell_score_threshold`` to
+    RISK REDUCE. It never promotes a signal."""
+
+    # NEUTRAL regime (OAS in (4.5, 6]) so the hard gate never fires; VIX 35
+    # trips the soft gate on its own.
+    @staticmethod
+    def _stress(**kw):
+        params = dict(vix_value=35.0, sahm_rule_indicator=0.0,
+                      yield_curve_10y_2y=0.2, high_yield_oas=5.0)
+        params.update(kw)
+        macro = _macro_dto(**params)
+        assert macro.market_regime == "NEUTRAL"
+        return macro
+
+    @staticmethod
+    def _calm():
+        macro = _macro_dto(vix_value=18.0, sahm_rule_indicator=0.0,
+                           yield_curve_10y_2y=0.2, high_yield_oas=5.0)
+        assert macro.market_regime == "NEUTRAL"
+        return macro
+
+    @staticmethod
+    def _holder(symbol: str):
+        from data.robinhood_portfolio import PortfolioPosition
+        return PortfolioPosition(
+            symbol=symbol, quantity=10.0, average_cost=100.0,
+            current_price=102.0, market_value=1020.0,
+            unrealized_pl=20.0, unrealized_pl_pct=2.0,
+            dividends_received=0.0, name=symbol,
+        )
+
+    def test_vix_35_score_60_buy_is_no_longer_a_buy(self, monkeypatch):
+        """The audit's reproduction: VIX 35, score 60, size_down penalty 10
+        -> adjusted 50 < 55 -> HOLD, unsized."""
+        from settings import settings
+        monkeypatch.setattr(settings, "HMM_REGIME_GATE_MODE", "size_down")
+        monkeypatch.setattr(settings, "ADVISORY_MACRO_SCORE_PENALTY", 10)
+        rec = _patched_evaluate("QQQ", self._stress(), action_signal="BUY", score=60)
+        assert rec.action == "HOLD", rec.rationale
+        assert rec.suggested_position_pct == 0.0
+        # The rationale's action phrase matches the action, and says why.
+        assert rec.rationale.startswith(
+            "QQQ: Maintain existing exposure without adding capital."
+        ), rec.rationale
+        assert "BUY demoted to HOLD" in rec.rationale, rec.rationale
+        assert "Accumulate" not in rec.rationale
+
+    def test_sahm_soft_gate_also_demotes(self, monkeypatch):
+        from settings import settings
+        monkeypatch.setattr(settings, "HMM_REGIME_GATE_MODE", "size_down")
+        monkeypatch.setattr(settings, "ADVISORY_MACRO_SCORE_PENALTY", 10)
+        macro = self._stress(vix_value=22.0, sahm_rule_indicator=0.55)
+        rec = _patched_evaluate("TLT", macro, action_signal="STRONG BUY", score=60)
+        assert rec.action == "HOLD", rec.rationale
+        assert "STRONG BUY demoted to HOLD" in rec.rationale
+
+    def test_no_stress_leaves_the_buy_unchanged(self, monkeypatch):
+        from settings import settings
+        monkeypatch.setattr(settings, "HMM_REGIME_GATE_MODE", "size_down")
+        monkeypatch.setattr(settings, "ADVISORY_MACRO_SCORE_PENALTY", 10)
+        rec = _patched_evaluate("QQQ", self._calm(), action_signal="BUY", score=60)
+        assert rec.action == "BUY", rec.rationale
+        assert "demoted" not in rec.rationale
+        assert rec.rationale.startswith("QQQ: Accumulate a new position.")
+
+    def test_buy_that_survives_the_penalty_stays_a_buy(self, monkeypatch):
+        """Score 78 - 10 = 68 >= 55: the soft gate only demotes below the line."""
+        from settings import settings
+        monkeypatch.setattr(settings, "HMM_REGIME_GATE_MODE", "size_down")
+        monkeypatch.setattr(settings, "ADVISORY_MACRO_SCORE_PENALTY", 10)
+        rec = _patched_evaluate("QQQ", self._stress(), action_signal="STRONG BUY", score=78)
+        assert rec.action == "BUY", rec.rationale
+        assert "demoted" not in rec.rationale
+
+    def test_block_mode_penalty_below_sell_line_is_risk_reduce(self, monkeypatch):
+        """Block-mode penalty 25: BUY at 58 -> 33 < 35 -> RISK REDUCE (SELL).
+        Not held: nothing is sized and there is nothing to exit."""
+        from settings import settings
+        monkeypatch.setattr(settings, "HMM_REGIME_GATE_MODE", "block")
+        rec = _patched_evaluate("QQQ", self._stress(), action_signal="BUY", score=58)
+        assert rec.action == "SELL", rec.rationale
+        assert rec.suggested_position_pct == 0.0
+        assert rec.suggested_exit_pct == 0.0
+        assert rec.rationale.startswith("QQQ: Exit or reduce the position."), rec.rationale
+        assert "BUY demoted to RISK REDUCE" in rec.rationale
+
+    def test_block_mode_risk_reduce_for_a_holder_is_an_ordinary_exit(self, monkeypatch):
+        from engine.advisory import CONFIG
+        from settings import settings
+        monkeypatch.setattr(settings, "HMM_REGIME_GATE_MODE", "block")
+        rec = _patched_evaluate("QQQ", self._stress(), action_signal="BUY", score=58,
+                                position=self._holder("QQQ"))
+        assert rec.action == "SELL", rec.rationale
+        assert rec.suggested_position_pct == 0.0
+        assert rec.suggested_exit_pct == CONFIG["exit_fraction_normal_sell"]
+
+    @pytest.mark.parametrize("mode", ["size_down", "block"])
+    @pytest.mark.parametrize(
+        "raw_signal, score, calm_action",
+        [
+            ("HOLD", 50, "HOLD"),
+            ("HOLD", 90, "HOLD"),          # a high score never promotes a HOLD
+            ("RISK REDUCE", 30, "SELL"),
+            ("RISK REDUCE", 80, "SELL"),   # nor a RISK REDUCE
+        ],
+    )
+    def test_never_promotes(self, monkeypatch, mode, raw_signal, score, calm_action):
+        from settings import settings
+        monkeypatch.setattr(settings, "HMM_REGIME_GATE_MODE", mode)
+        monkeypatch.setattr(settings, "ADVISORY_MACRO_SCORE_PENALTY", 10)
+        stressed = _patched_evaluate("SPY", self._stress(), action_signal=raw_signal, score=score)
+        calm = _patched_evaluate("SPY", self._calm(), action_signal=raw_signal, score=score)
+        assert calm.action == calm_action
+        assert stressed.action == calm_action, stressed.rationale
+        assert stressed.suggested_position_pct == 0.0
+        assert "demoted" not in stressed.rationale
 
 
 # ===========================================================================

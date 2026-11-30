@@ -738,6 +738,7 @@ def fetch_account_snapshot(
     force: bool = False,
     *,
     allow_live_fetch: bool = True,
+    allow_stale_fallback: bool = True,
 ) -> AccountSnapshot:
     """Return a Robinhood account snapshot, using a daily cache when fresh.
 
@@ -765,6 +766,13 @@ def fetch_account_snapshot(
         nobody is watching to approve.  Has no
         effect when ``force=True`` (an explicit "I want it now" request
         always takes precedence, exactly like ``ROBINHOOD_AUTO_REFRESH_ENABLED``).
+
+    allow_stale_fallback:
+        When False, a failed live fetch RE-RAISES instead of returning the
+        stale DB/JSON snapshot (default True: every existing caller keeps the
+        degrade-to-cache behaviour). For a caller whose success means "a
+        login/fetch just worked" (``data/robinhood_login_worker.py``'s
+        refresh): returning the cache there reports a failed login as ok.
 
     Returns
     -------
@@ -879,6 +887,8 @@ def fetch_account_snapshot(
         return snapshot
     except Exception as exc:
         logger.error("Live Robinhood fetch failed: %s", exc)
+        if not allow_stale_fallback:
+            raise
         # Check both fallback tiers, DB first then JSON — same order as the
         # "auto-refresh disabled" branch above, so a JSON-cache-missing-but-
         # DB-present split (e.g. a LOCAL_DATA_ROOT/worktree desync — see

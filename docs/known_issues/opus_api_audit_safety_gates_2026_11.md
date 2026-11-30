@@ -23,6 +23,7 @@ code and passes on the new one.
 | 2026-11-30 | f0036 | `data_engine.py::fetch_macro_raw_snapshot` FMP fallback | With `FMP_MACRO_ENABLED`, any row in the 45-day request window (T10Y2Y bound is 10 days) counted as a current reading, so the macro kill switch's data-unavailable check could trust weeks-old data. | The newest dated row is held to `FRED_MAX_OBSERVATION_AGE_DAYS`; stale or undatable leaves the key fabricated. | `tests/test_fmp_macro.py::TestFmpMacroFallbackStaleness` |
 | 2026-11-30 | f0716 | `api/pilots_api.py::_validate_and_write_payload` (every `PUT /settings/*` editor) | Only keys live-applied `immediately` touched the runtime-flags store; an existing stored override of any other written key kept winning over the new `.env` value. | `runtime_flags_writer.sync_override_after_env_write` for each such key; an override that cannot be rewritten is returned as `store_conflict` and appended to `note`. Webapp `TunablesUpdateResult.store_conflict` (optional), `null` in the mock. | `tests/test_pilots_api_feature_flags_kinds.py` (3 new) |
 | 2026-11-30 | f0643 | `execution/module_sleeves.py`, `lab_sleeves.py`, `rule_arm_sleeves.py`, `forward_test_sleeves.py` | The abandon check (`may_persist`) and the deadline ran before the rate-limit wait (up to a minute) and the fresh exit-bid read; a cycle abandoned during them still placed the paper order. | Re-checked after the last await before `submit_order_with_idempotency`: abandoned → skipped "cycle abandoned"; deadline passed → deferred (module, lab). | one new test in each of `tests/test_module_sleeves.py` (2), `test_lab_sleeves.py` (2), `test_rule_arm_sleeves.py`, `test_strategy_forward_test.py` |
+| 2026-11-30 | f0684 | `engine/advisory.py::evaluate` macro soft gate (Step 8b) | Under VIX > `macro_vix_gate_threshold` or Sahm ≥ `macro_sahm_gate_threshold` the soft gate only lowered `adjusted_score`; the base action came from `raw_signal`, which only the hard gate and the sector veto rewrite. So a STRONG BUY / BUY stayed a sized BUY on the path that feeds the real-money Robinhood queue, though `CONFIG` documented the penalty as applying "before mapping it to a base action". | Operator-approved 2026-11-30 ("stricter only", branch `advisory-soft-gate-demotes-and-pbo-labels`). After the penalty, a STRONG BUY / BUY with `adjusted_score < CONFIG["sell_score_threshold"]` becomes RISK REDUCE (→ SELL), else `< CONFIG["buy_score_threshold"]` becomes HOLD — the same bands as StrategyEngine's Phase-5 mapping. A HOLD / RISK REDUCE is never promoted; a BUY that still clears the buy line is unchanged. The rationale names the demotion ("BUY demoted to HOLD (penalised score 50 < 55)"). Queue consumers already drop HOLD and an unheld SELL (`execution/queue_builder.py`); a held SELL is the ordinary half exit. | `tests/test_advisory_pause_gate.py::TestSoftGateDemotesAction` (14; 4 failed on the old code) |
 
 ## Defaults / behavior changed
 
@@ -37,6 +38,10 @@ No setting or default changed. Paper behavior that changes:
   fabricated and the macro kill switch fails closed as it does for a stale FRED read.
 - A manual run from the Console (`launch_orchestrator`) whose daemon trigger is refused or unconfirmed now
   errors (HTTP 409 via `api/_jobs.py`) instead of starting a subprocess cycle.
+- f0684 (added 2026-11-30, separate branch): the advisory path issues fewer BUYs under macro stress. Defaults
+  changed: none. Real-money effect: stricter only — a BUY whose penalised score falls below 55 is a HOLD (not
+  queued), below 35 a RISK REDUCE (queued only as an exit of a held name). The paper main_pipeline is unaffected
+  (it trades from StrategyEngine's own signal, not the advisory overlay).
 
 ## Found while checking, not changed
 

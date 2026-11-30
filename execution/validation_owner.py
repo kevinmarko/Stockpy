@@ -153,6 +153,30 @@ def unreplayed_settings(settings_obj: Any) -> List[str]:
     if getattr(settings_obj, "PAPER_PIPELINE_REGIME_VETO_ENABLED", False) is True:
         out.append("PAPER_PIPELINE_REGIME_VETO_ENABLED=True (paper-only full regime veto) is not modelled "
                    "by the replay: unvalidated")
+    # Rule study S5's adoption keys (execution/rule_study_promotion.py): they
+    # change main_pipeline's paper EXITS, which the replay does not model
+    # (validation/paper_rules_replay.py has no trailing or time stop).
+    out.extend(_unreplayed_exit_rules(settings_obj))
+    # Rule study S6's adoption key: sizes every main_pipeline paper BUY at the
+    # probe weight, which the replay does not model either.
+    if getattr(settings_obj, "PAPER_PIPELINE_FLAT_PROBE_SIZING", False) is True:
+        out.append("PAPER_PIPELINE_FLAT_PROBE_SIZING=True (paper-only flat probe sizing) is not modelled "
+                   "by the replay: unvalidated")
+    return out
+
+
+def _unreplayed_exit_rules(settings_obj: Any) -> List[str]:
+    """Active S5 exit rules. These BLOCK deployability (``resolve_validation``
+    returns ``deployable=False``) while on: an exit rule the replay never ran
+    cannot ride on the replayed variant's DSR/Sharpe/MaxDD."""
+    out: List[str] = []
+    if getattr(settings_obj, "PAPER_PIPELINE_TRAILING_STOP_ENABLED", False) is True:
+        out.append("PAPER_PIPELINE_TRAILING_STOP_ENABLED=True (S5 trailing stop on main_pipeline paper exits) "
+                   "is not modelled by the replay: unvalidated")
+    sessions = int(_num(getattr(settings_obj, "PAPER_PIPELINE_TIME_STOP_SESSIONS", 0)))
+    if sessions > 0:
+        out.append(f"PAPER_PIPELINE_TIME_STOP_SESSIONS={sessions} (S5 time stop on main_pipeline paper exits) "
+                   "is not modelled by the replay: unvalidated")
     return out
 
 
@@ -381,6 +405,12 @@ def _resolve(strategy_id, *, settings_obj, reports_dir, today, max_age_days) -> 
 
     config = live_paper_rules_config(settings_obj)
     variant = match_variant(config)
+    exit_rules = _unreplayed_exit_rules(settings_obj)
+    if exit_rules:
+        # Fail closed: the replayed variant's metrics say nothing about a live
+        # exit rule the replay never ran.
+        return fail("an S5 exit rule is active that the paper-rules replay does not model, so the live "
+                    "config is not covered by any validation: " + "; ".join(exit_rules), variant)
     if variant is None:
         return fail(f"live paper-rules config {config} matches no pre-registered variant (unvalidated)")
 

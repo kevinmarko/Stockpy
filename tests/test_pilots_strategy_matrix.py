@@ -651,6 +651,11 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # strategy_id-filtered sqlalchemy text() queries. Every project import
         # is lazy, inside a function; datetime the timestamps.
         allowed = allowed | {"data", "datetime", "execution", "pilots", "sqlalchemy"}
+    if module_name == "lab_scoreboard":
+        # GET /strategy/lab-scoreboard: re-composes pilots.experiments / pilots.rule_studies
+        # (lazy, function-local) and reads the stdlib-only execution.lab_registry; datetime
+        # the timestamps. No store, no engine, no sqlalchemy.
+        allowed = allowed | {"datetime", "execution", "pilots"}
     if module_name == "prompt_registry":
         allowed = allowed | {"prompt_registry"}
     if module_name == "catalog":
@@ -778,8 +783,10 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
     if module_name == "performance":
         # Referenced by pilots.strategy_health's docstring as "already
         # confirmed dependency-light" but never had its own override block --
-        # auto-discovery now actually checks it. datetime only.
-        allowed = allowed | {"datetime"}
+        # auto-discovery now actually checks it. datetime only, plus
+        # validation.pbo_basis (a stdlib-only leaf) for the headline's
+        # pbo_basis label.
+        allowed = allowed | {"datetime", "validation"}
     if module_name == "strategy_report_card":
         # `execution` only for execution.forward_test_ids (stdlib-only leaf):
         # a forward-test sleeve's trades count toward its Pilot.

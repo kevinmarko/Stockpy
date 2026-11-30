@@ -6,7 +6,7 @@ import type {
   DynamicWeightsStatus,
 } from "../api/types";
 import { useApi } from "../hooks/useApi";
-import { fmtNum, fmtPct, timeAgo } from "../format";
+import { fmtNum, fmtPbo, fmtPct, timeAgo } from "../format";
 import { theme } from "../theme";
 import { HelpTip } from "./HelpTip";
 import { ErrorState, Loading, Notice } from "./ui";
@@ -68,7 +68,8 @@ function GateLine({ m }: { m: DynamicWeightsModule }) {
         </strong>
         {g.proxy ? " (proxy)" : ""}
       </span>
-      <Stat label="PBO" value={fmtNum(g.pbo, 2)} />
+      {/* A single-trial PBO is the gate's 0.0 convention, not a measurement. */}
+      <Stat label="PBO" value={fmtPbo(g.pbo, g.pbo_basis, 2)} />
       <Stat label="DSR" value={fmtNum(g.dsr, 2)} />
       <Stat label="Sharpe" value={fmtNum(g.sharpe, 2)} />
       <Stat label="MaxDD" value={fmtPct(g.max_drawdown, 0, { fromFraction: true })} />

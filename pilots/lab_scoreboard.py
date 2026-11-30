@@ -1,0 +1,723 @@
+"""pilots/lab_scoreboard.py -- the paper lab scoreboard (``GET /strategy/lab-scoreboard``).
+=======================================================================================
+
+One page for EVERYTHING the platform is paper-testing, grouped by kind, each row beside
+its control and with its trade counts and the date it becomes readable. It is a
+re-composition of helpers that already exist, never a second computation:
+
+* :func:`pilots.experiments.compute_experiments` -- the Experiments hub rows: the
+  main_pipeline track-record count, the forward-test sleeves, the module sleeves vs
+  ``module/control_random`` (incl. the M1 block), the rule-arm / shadow-arm rows and the
+  lab arms. Counts, status, control, realized P&L and the M1 blinding come from there.
+* :func:`pilots.rule_studies.compute_rule_studies` -- the rule-study cards S2..S6 (read
+  state, pause, sample ETA, hard stop, legs per arm) and the study queue.
+* :func:`pilots.experiments.load_module_targets` -- each module sleeve's latest skip
+  reason (``OUTPUT_DIR/module_sleeves/module_sleeve_targets.json``).
+* ``execution.lab_registry`` -- each lab study's title, arms, control, planned n and read
+  dates (the registry mirrors ``docs/experiments/l<N>_*.md``).
+* ``settings`` -- the master switch of each kind, read only (``switches``).
+
+Sections (fixed order): ``main_pipeline``, ``forward_test``, ``module_sleeve``,
+``rule_study``, ``lab``. Row statuses: ``collecting`` | ``not_started`` | ``skipped`` |
+``paused`` | ``ready`` | ``decided`` | ``adopted`` | ``rolled_back`` | ``control`` |
+``backtest_only`` | ``unavailable``.
+
+No peeking (``docs/experiments/README.md`` Rules, ``lab_README.md``, M1): the scoreboard
+shows exactly what the Experiments and Rule Tests screens show and nothing more.
+Rule-study, shadow, rule-arm and lab rows carry counts and status only: ``realized_pnl``
+is null with a reason and a verdict appears only from a study's FROZEN read. A module
+sleeve's realized P&L is shown only once M1's read is frozen (the hub's pre-freeze rate
+metrics cover already-seen trips and stay out of this page). A source that cannot be read
+degrades its own section to an explicit reason; nothing is guessed, and a missing value is
+null, never 0 (CONSTRAINT #4). Nothing here raises (CONSTRAINT #6) and nothing writes.
+
+Dependency-light at import (stdlib only); every project import is lazy, inside a function
+(``tests/test_pilots_strategy_matrix.py`` allowlist).
+"""
+from __future__ import annotations
+
+import logging
+import math
+from datetime import date, datetime, timezone
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+
+logger = logging.getLogger(__name__)
+
+__all__ = ["compute_lab_scoreboard", "build_scoreboard", "SECTIONS", "STATUSES", "NO_PEEK_NOTE"]
+
+SECTIONS: Tuple[Tuple[str, str, str], ...] = (
+    ("main_pipeline", "Main pipeline",
+     "The live paper strategy. Its closed trades are the paper track record."),
+    ("forward_test", "Forward tests",
+     "Every variant of the SPY timing strategies, paper-traded as its own sleeve and compared with its backtest."),
+    ("module_sleeve", "Module sleeves",
+     "Each signal module's top picks against a seeded random-entry control (study M1)."),
+    ("rule_study", "Rule studies",
+     "Pre-registered studies of one trading rule each, run as zero-capital shadow legs and, for entry rules, paper sleeves."),
+    ("lab", "Paper lab",
+     "The lab's pre-registered strategy studies in their own paper ledger, against shared controls."),
+)
+STATUSES = ("collecting", "not_started", "skipped", "paused", "ready", "decided", "adopted",
+            "rolled_back", "control", "backtest_only", "unavailable")
+
+NO_PEEK_NOTE = ("Rule-study and lab rows show counts and status only. Outcomes, arm comparisons and P&L stay "
+                "hidden until each study's pre-registered read is frozen (docs/experiments/README.md Rules, "
+                "lab_README.md); module-sleeve P&L stays hidden until M1's read is frozen.")
+STUDY_PNL_REASON = ("withheld: per-arm results exist only in the study's frozen read (Rule Tests); "
+                    "counts and status only before it")
+LAB_PNL_REASON = ("withheld until the group's pre-registered read "
+                  "(docs/experiments/lab_README.md, no-peeking rule)")
+M1_PNL_REASON = ("withheld until M1's read is frozen (docs/experiments/m1_module_sleeves.md, "
+                 "operator answer 5); counts only")
+
+# Master switches read (read-only) for each section.
+_SWITCHES: Dict[str, Tuple[Tuple[str, str], ...]] = {
+    "main_pipeline": (),
+    "forward_test": (("FORWARD_TEST_ENABLED", "Forward-test sleeves"),),
+    "module_sleeve": (("MODULE_SLEEVES_ENABLED", "Module sleeves"),),
+    "rule_study": (("RULE_STUDIES_ENABLED", "Rule-study shadow ledger"),
+                   ("RULE_ARM_SLEEVES_ENABLED", "Entry-rule paper sleeves")),
+    "lab": (("PAPER_LAB_LEDGER_ENABLED", "Lab ledger"), ("LAB_SLEEVES_ENABLED", "Lab sleeves")),
+}
+
+
+# ---------------------------------------------------------------------------
+# small pure helpers
+# ---------------------------------------------------------------------------
+def _fin(v: Any) -> Optional[float]:
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _count(v: Any) -> Optional[int]:
+    f = _fin(v)
+    if f is None or f < 0 or f != int(f):
+        return None
+    return int(f)
+
+
+def _err(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}"[:300]
+
+
+def _join(*parts: Optional[str]) -> Optional[str]:
+    kept = [p for p in parts if p]
+    return "; ".join(kept) if kept else None
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Mapping):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    return value
+
+
+def _iso_date(v: Any) -> Optional[str]:
+    """``YYYY-MM-DD`` of an ISO date / datetime string, else None."""
+    if not v:
+        return None
+    try:
+        return date.fromisoformat(str(v)[:10]).isoformat()
+    except ValueError:
+        return None
+
+
+def _readable(date_: Optional[str] = None, kind: Optional[str] = None, latest: Optional[str] = None,
+              reason: Optional[str] = None) -> Dict[str, Any]:
+    return {"date": _iso_date(date_), "kind": kind, "latest": _iso_date(latest), "reason": reason}
+
+
+def _blank_row(row_id: str, kind: str, label: str, *, group: Optional[str] = None,
+               sleeve_id: Optional[str] = None) -> Dict[str, Any]:
+    return {
+        "id": row_id, "kind": kind, "group": group, "label": label, "sleeve_id": sleeve_id,
+        "tests": None,
+        "control": None,                 # {id, label, reason} | null
+        "is_control": False,
+        "status": "collecting", "status_reason": None,
+        "n_closed": None, "n_open": None, "n_unit": None, "counts_reason": None,
+        "sample": None,                  # {n, planned_n, unit, basis} | null
+        "planned": None,                 # a registry's own wording of its planned n
+        "realized_pnl": None, "realized_pnl_reason": None,
+        "readable_on": _readable(reason="no read date available"),
+        "reads": [],                     # [{kind, date}] registered read dates (labs)
+        "verdict": None, "verdict_reason": None,
+        "skip_reason": None, "skip_note": None, "skip_session_date": None,
+        "arms": [],
+        "doc_path": None,
+    }
+
+
+def _hub_rows(ex: Optional[Mapping[str, Any]]) -> Dict[str, Mapping[str, Any]]:
+    return {str(r["sleeve_id"]): r for r in ((ex or {}).get("rows") or [])
+            if isinstance(r, Mapping) and r.get("sleeve_id")}
+
+
+def _section(kind: str, rows: List[Dict[str, Any]], *, available: bool = True, reason: Optional[str] = None,
+             extra: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    label, blurb = next((lb, bl) for k, lb, bl in SECTIONS if k == kind)
+    out = {"kind": kind, "label": label, "blurb": blurb, "available": available, "reason": reason,
+           "switches": [], "rows": rows}
+    out.update(extra or {})
+    return out
+
+
+def _sample(n: Any, planned: Any, unit: Optional[str], basis: Optional[str]) -> Optional[Dict[str, Any]]:
+    n_, p_ = _count(n), _count(planned)
+    if n_ is None and p_ is None:
+        return None
+    return {"n": n_, "planned_n": p_ if (p_ or 0) > 0 else None, "unit": unit, "basis": basis}
+
+
+def _hub_counts(row: Dict[str, Any], hub: Optional[Mapping[str, Any]], unit: str = "trades") -> None:
+    row["n_unit"] = unit
+    if hub is None:
+        row["counts_reason"] = "counts unavailable: the Experiments sources could not be read"
+        return
+    row["n_closed"], row["n_open"] = _count(hub.get("n_closed")), _count(hub.get("n_open"))
+    if row["n_closed"] is None or row["n_open"] is None:
+        row["counts_reason"] = hub.get("status_reason") or "a count could not be read"
+
+
+def _hub_status(row: Dict[str, Any], hub: Optional[Mapping[str, Any]]) -> None:
+    if hub is None:
+        row["status"], row["status_reason"] = "unavailable", "not in the Experiments rows (source unavailable)"
+        return
+    st = str(hub.get("status") or "unavailable")
+    row["status"] = st if st in STATUSES else "unavailable"
+    row["status_reason"] = hub.get("status_reason")
+    row["is_control"] = row["status"] == "control"
+
+
+# ---------------------------------------------------------------------------
+# section builders (pure: payloads in, section out)
+# ---------------------------------------------------------------------------
+def _main_section(ex: Optional[Mapping[str, Any]], ex_err: Optional[str]) -> Dict[str, Any]:
+    hub = _hub_rows(ex).get("main_pipeline")
+    row = _blank_row("main_pipeline", "main_pipeline", "main_pipeline", sleeve_id="main_pipeline")
+    row["tests"] = ("The live paper strategy: every pipeline decision, sized and gated as in production. "
+                    "Its closed trades are the paper track record.")
+    row["control"] = {"id": None, "label": None, "reason": "no control: it is the live strategy"}
+    _hub_status(row, hub)
+    _hub_counts(row, hub)
+    tr = (ex or {}).get("track_record") or {}
+    row["n_closed"] = _count(tr.get("closed")) if tr.get("closed") is not None else row["n_closed"]
+    row["sample"] = _sample(row["n_closed"], tr.get("target"), "trades",
+                            "paper track-record target (the freeze count)")
+    if hub is not None:
+        row["realized_pnl"] = _fin(hub.get("total_realized_pnl"))
+        if row["realized_pnl"] is None:
+            row["realized_pnl_reason"] = hub.get("metrics_reason") or "realized P&L unavailable"
+        else:
+            row["realized_pnl_reason"] = (f"over {hub.get('metrics_n')} closed round trips (paper_outcomes)"
+                                          if hub.get("metrics_n") is not None else None)
+    else:
+        row["realized_pnl_reason"] = "paper outcomes unavailable"
+    pace = tr.get("kelly_pace") if isinstance(tr.get("kelly_pace"), Mapping) else None
+    if pace and pace.get("status") == "projected" and pace.get("projected_date"):
+        row["readable_on"] = _readable(pace.get("projected_date"), "kelly_sample",
+                                       reason="the date the Kelly sample is projected to fill; the 50-trade "
+                                              "target itself has no projected date (no pace model)")
+    else:
+        why = (pace or {}).get("reason") or tr.get("reason") or "no pace projection available"
+        row["readable_on"] = _readable(None, "kelly_sample",
+                                       reason=f"no projected date: {why}")
+    row["doc_path"] = None
+    reason = ex_err if ex is None else None
+    return _section("main_pipeline", [row], available=ex is not None, reason=reason)
+
+
+def _forward_section(ex: Optional[Mapping[str, Any]], ex_err: Optional[str]) -> Dict[str, Any]:
+    if ex is None:
+        return _section("forward_test", [], available=False, reason=ex_err or "experiments unavailable")
+    rows = []
+    for hub in (r for r in ex.get("rows") or [] if isinstance(r, Mapping) and r.get("family") == "forward_test"):
+        sid = str(hub["sleeve_id"])
+        group = hub.get("group")
+        row = _blank_row(sid, "forward_test", sid, group=group, sleeve_id=sid)
+        row["tests"] = (f"Whether the {sid.split('/')[-1]} variant of the {group or 'SPY timing'} strategy, "
+                        "paper-traded as its own sleeve, earns what its backtest said.")
+        row["control"] = {"id": None, "label": "its own backtest", "reason": (hub.get("control") or {}).get("reason")}
+        _hub_status(row, hub)
+        _hub_counts(row, hub)
+        row["sample"] = _sample(hub.get("n_closed"), hub.get("n_needed"), "trades", hub.get("n_needed_basis"))
+        row["realized_pnl"] = _fin(hub.get("total_realized_pnl"))
+        if row["realized_pnl"] is None:
+            row["realized_pnl_reason"] = hub.get("metrics_reason") or "realized P&L unavailable"
+        row["readable_on"] = _readable(hub.get("eta_date"), "min_sample",
+                                       reason=hub.get("eta_reason") or "no pre-registered read date")
+        rows.append(row)
+    src = (ex.get("sources") or {}).get("forward_tests") or {}
+    reason = None if src.get("ok", True) else f"forward-test ledger: {src.get('reason')}"
+    return _section("forward_test", rows, available=True, reason=reason)
+
+
+def _module_section(ex: Optional[Mapping[str, Any]], ex_err: Optional[str],
+                    targets: Optional[Mapping[str, Any]], targets_err: Optional[str]) -> Dict[str, Any]:
+    if ex is None:
+        return _section("module_sleeve", [], available=False, reason=ex_err or "experiments unavailable")
+    m1 = ex.get("m1") if isinstance(ex.get("m1"), Mapping) else {}
+    frozen = m1.get("read_state") == "frozen"
+    planned_skips = (targets or {}).get("sleeves") if isinstance(targets, Mapping) else None
+    skip_session = (targets or {}).get("session_date") if isinstance(targets, Mapping) else None
+    skip_note = (f"module sleeve targets unreadable: {targets_err}" if targets_err
+                 else (targets or {}).get("note") if isinstance(targets, Mapping) else None)
+    prog = m1.get("progress") if isinstance(m1.get("progress"), Mapping) else {}
+    read_point = prog.get("read_point") if isinstance(prog.get("read_point"), Mapping) else {}
+    ctrl_eta = prog.get("control_eta") if isinstance(prog.get("control_eta"), Mapping) else {}
+    m1_read = m1.get("read") if isinstance(m1.get("read"), Mapping) else {}
+    if frozen:
+        readable = _readable(m1_read.get("read_day"), "frozen", m1.get("hard_stop"),
+                             reason="M1's read is frozen (report only; nothing was adopted)")
+    else:
+        date_ = read_point.get("read_day") or ctrl_eta.get("eta_date")
+        why = None if date_ else (ctrl_eta.get("eta_unavailable_reason") or m1.get("read_state_detail")
+                                  or "the control has too few trips to project the read")
+        readable = _readable(date_, "read_point" if read_point.get("read_day") else "projected",
+                             m1.get("hard_stop"), reason=why)
+    rows = []
+    for hub in (r for r in ex.get("rows") or [] if isinstance(r, Mapping) and r.get("family") == "module_sleeve"):
+        sid = str(hub["sleeve_id"])
+        mod = sid.split("/", 1)[-1]
+        row = _blank_row(sid, "module_sleeve", sid, group="module sleeves", sleeve_id=sid)
+        row["tests"] = (f"Whether the {mod} signal module's top-scored names beat random entries."
+                        if mod != "control_random"
+                        else "The seeded random-entry control every module sleeve is compared with.")
+        _hub_status(row, hub)
+        _hub_counts(row, hub)
+        ctl = hub.get("control") or {}
+        row["control"] = ({"id": None, "label": "this row is the control", "reason": ctl.get("reason")}
+                          if row["is_control"]
+                          else {"id": ctl.get("sleeve_id"), "label": ctl.get("sleeve_id"), "reason": ctl.get("reason")})
+        row["sample"] = _sample(hub.get("m1_trips"), m1.get("planned_n"), "trades",
+                                "M1 qualifying trips toward the planned n per sleeve "
+                                "(docs/experiments/m1_module_sleeves.md)")
+        row["planned"] = (f"{m1.get('planned_n')} trips per sleeve (floor {m1.get('floor_n')})"
+                          if m1.get("planned_n") is not None else None)
+        row["readable_on"] = dict(readable)
+        row["doc_path"] = m1.get("doc_path")
+        if frozen:
+            row["realized_pnl"] = _fin(hub.get("total_realized_pnl"))
+            if row["realized_pnl"] is None:
+                row["realized_pnl_reason"] = hub.get("metrics_reason") or "realized P&L unavailable"
+            row["verdict"], row["verdict_reason"] = hub.get("verdict"), hub.get("verdict_reason")
+        else:
+            row["realized_pnl_reason"] = M1_PNL_REASON
+        skip = (planned_skips or {}).get(sid) if isinstance(planned_skips, Mapping) else None
+        row["skip_reason"] = str(skip) if skip else None
+        row["skip_session_date"] = skip_session if skip else None
+        row["skip_note"] = skip_note if (targets_err or not skip) and skip_note else None
+        traded = bool(row["n_closed"]) or bool(row["n_open"])
+        if skip and row["status"] == "collecting" and not traded and row["n_closed"] is not None:
+            row["status"] = "skipped"
+            row["status_reason"] = _join(f"latest session{f' ({skip_session})' if skip_session else ''}: {skip}",
+                                         "no position has been opened yet")
+        rows.append(row)
+    src = (ex.get("sources") or {}).get("module_sleeve_targets") or {}
+    reason = None
+    if targets_err or not src.get("ok", True):
+        reason = f"skip reasons unavailable: {targets_err or src.get('reason')}"
+    study = {"study_id": m1.get("study_id"), "read_state": m1.get("read_state"),
+             "read_state_detail": m1.get("read_state_detail"), "hard_stop": m1.get("hard_stop"),
+             "planned_n": m1.get("planned_n"), "floor_n": m1.get("floor_n"),
+             "first_entry_date": m1.get("first_entry_date"), "doc_path": m1.get("doc_path")}
+    return _section("module_sleeve", rows, available=True, reason=reason, extra={"study": study})
+
+
+def _study_status(card: Mapping[str, Any], hub_arm_rows: List[Mapping[str, Any]], now: datetime) -> Tuple[str, Optional[str]]:
+    rs = card.get("read_state")
+    detail = card.get("read_state_detail")
+    arm_status = {str(r.get("status")) for r in hub_arm_rows}
+    if "adopted" in arm_status:
+        return "adopted", detail
+    if "rolled_back" in arm_status:
+        return "rolled_back", detail
+    if rs == "frozen":
+        return "decided", detail
+    if rs in ("data_unavailable", "frozen_unreadable"):
+        return "unavailable", detail
+    starts = (card.get("preregistered") or {}).get("starts_at") if isinstance(card.get("preregistered"), Mapping) else None
+    try:
+        started = datetime.fromisoformat(str(starts).replace("Z", "+00:00")) if starts else None
+    except ValueError:
+        started = None
+    if started is not None and started.tzinfo is not None and started > now.astimezone(timezone.utc):
+        return "not_started", f"study starts {started.isoformat()}"
+    if rs in ("read_point_reached_unfrozen", "read_pending"):
+        return "ready", detail
+    if card.get("paused"):
+        return "paused", card.get("pause_reason") or "paused"
+    return "collecting", None
+
+
+def _study_row(card: Mapping[str, Any], hub_rows: Mapping[str, Mapping[str, Any]], now: datetime) -> Dict[str, Any]:
+    study_id = str(card.get("study_id"))
+    pre = card.get("preregistered") if isinstance(card.get("preregistered"), Mapping) else {}
+    frozen = card.get("read_state") == "frozen" and isinstance(card.get("frozen_read"), Mapping)
+    title = card.get("title") or study_id
+    row = _blank_row(study_id, "rule_study", str(title), group=str(card.get("kind") or "rule study"))
+    row["doc_path"] = card.get("doc_path")
+    arm_ids = list((pre.get("arms") or {}).keys()) if isinstance(pre.get("arms"), Mapping) else []
+    shadow = {a: hub_rows.get(f"shadow/{study_id}/{a}") for a in arm_ids}
+    paper = {a: hub_rows.get(f"rulearm/{study_id}/{a}") for a in arm_ids}
+    control_arm = pre.get("control_arm")
+    row["tests"] = f"{title}. Control arm {control_arm}." if control_arm else str(title)
+    live = _fin(card.get("live_control_value"))
+    setting = pre.get("control_setting")
+    row["control"] = ({"id": f"{study_id}/{control_arm}",
+                       "label": f"arm {control_arm}" + (f" = live setting {setting}"
+                                                         + (f" ({live:g})" if live is not None else "") if setting else ""),
+                       "reason": "arm comparison is read only from the frozen read (Rule Tests)"}
+                      if control_arm else
+                      {"id": None, "label": None, "reason": "study has no control arm registered"})
+    row["status"], row["status_reason"] = _study_status(card, [r for r in shadow.values() if r], now)
+    # Counts: the control arm's shadow legs (the read counts what the arms share); per-arm in `arms`.
+    c_hub = shadow.get(control_arm) if control_arm else None
+    row["n_unit"] = "legs"
+    if c_hub is not None:
+        row["n_closed"], row["n_open"] = _count(c_hub.get("n_closed")), _count(c_hub.get("n_open"))
+    if row["n_closed"] is None or row["n_open"] is None:
+        row["counts_reason"] = "shadow leg counts unreadable" if card.get("read_state") != "data_unavailable" \
+            else (card.get("read_state_detail") or "study data unavailable")
+    eta = card.get("sample_eta") if isinstance(card.get("sample_eta"), Mapping) else {}
+    st_eta = eta.get("study") if isinstance(eta.get("study"), Mapping) else {}
+    if st_eta:
+        row["sample"] = _sample(st_eta.get("n"), st_eta.get("planned_n"), eta.get("unit") or st_eta.get("unit"),
+                                f"pre-registered {eta.get('planned_n_field') or 'planned n'} (read point)")
+    if frozen:
+        fr = card["frozen_read"]
+        row["readable_on"] = _readable(fr.get("today_et"), "frozen", st_eta.get("hard_stop_date"),
+                                       reason="the read is frozen; results are on Rule Tests")
+    elif st_eta.get("reached"):
+        row["readable_on"] = _readable(None, "read_point", st_eta.get("hard_stop_date"),
+                                       reason="read point reached; the next daily report freezes the read")
+    else:
+        row["readable_on"] = _readable(st_eta.get("eta_date"), "projected", st_eta.get("hard_stop_date"),
+                                       reason=None if st_eta.get("eta_date") else
+                                       (st_eta.get("eta_unavailable_reason") or "no projected read date"))
+    row["realized_pnl_reason"] = STUDY_PNL_REASON
+    results = (card["frozen_read"].get("results") if frozen and isinstance(card["frozen_read"].get("results"), Mapping)
+               else {})
+    for a in arm_ids:
+        h, p = shadow.get(a), paper.get(a)
+        res = results.get(a) if isinstance(results, Mapping) else None
+        row["arms"].append({
+            "arm": str(a), "role": "control" if a == control_arm else "treatment",
+            "n_closed": _count((h or {}).get("n_closed")), "n_open": _count((h or {}).get("n_open")),
+            "n_unit": "legs",
+            "paper_sleeve": ({"sleeve_id": p.get("sleeve_id"), "n_closed": _count(p.get("n_closed")),
+                              "n_open": _count(p.get("n_open"))} if p else None),
+            # A verdict exists only in the frozen read (no peeking).
+            "verdict": (res or {}).get("verdict") if isinstance(res, Mapping) else None,
+            "verdict_reason": (res or {}).get("verdict_reason") if isinstance(res, Mapping) else None,
+            "status": (h or {}).get("status"),
+        })
+    return row
+
+
+def _queued_row(q: Mapping[str, Any]) -> Dict[str, Any]:
+    sid = str(q.get("study_id"))
+    row = _blank_row(sid, "rule_study", str(q.get("title") or sid), group="queued")
+    row["doc_path"] = q.get("doc_path")
+    row["tests"] = str(q.get("title") or sid)
+    state = str(q.get("state") or "queued")
+    row["status"] = "not_started"
+    reasons = [r for r in (q.get("reasons") or []) if r] or ([q["reason"]] if q.get("reason") else [])
+    row["status_reason"] = f"queue state {state}" + (f": {'; '.join(reasons)}" if reasons else "")
+    row["control"] = {"id": None, "label": None, "reason": "set when the study activates"}
+    row["readable_on"] = _readable(None, None, reason="not collecting yet: no read date until the study activates")
+    row["realized_pnl_reason"] = STUDY_PNL_REASON
+    row["n_unit"] = "legs"
+    row["counts_reason"] = "the study has not started: no shadow legs"
+    return row
+
+
+def _rule_section(ex: Optional[Mapping[str, Any]], rs: Optional[Mapping[str, Any]], rs_err: Optional[str],
+                  now: datetime) -> Dict[str, Any]:
+    if rs is None:
+        return _section("rule_study", [], available=False, reason=rs_err or "rule studies unavailable")
+    hub_rows = _hub_rows(ex)
+    cards = [c for c in (rs.get("studies") or []) if isinstance(c, Mapping) and c.get("study_id")]
+    rows: List[Dict[str, Any]] = []
+    for card in cards:
+        try:
+            rows.append(_study_row(card, hub_rows, now))
+        except Exception as exc:  # noqa: BLE001 -- one study never blanks the rest
+            logger.warning("lab scoreboard: study %s failed: %s", card.get("study_id"), exc)
+            r = _blank_row(str(card.get("study_id")), "rule_study", str(card.get("title") or card.get("study_id")))
+            r["status"], r["status_reason"] = "unavailable", f"study row failed: {_err(exc)}"
+            rows.append(r)
+    have = {r["id"] for r in rows}
+    for q in rs.get("queue") or []:
+        if isinstance(q, Mapping) and q.get("study_id") and str(q["study_id"]) not in have:
+            rows.append(_queued_row(q))
+    reasons = []
+    if rs.get("error"):
+        reasons.append(str(rs["error"]))
+    if rs.get("queue_error"):
+        reasons.append(str(rs["queue_error"]))
+    if ex is None:
+        reasons.append("paper-sleeve and shadow counts need the Experiments sources, which could not be read")
+    slots = rs.get("slots") if isinstance(rs.get("slots"), Mapping) else None
+    return _section("rule_study", rows, available=True, reason=_join(*reasons),
+                    extra={"slots": ({"max": slots.get("max"), "held": slots.get("held")} if slots else None)})
+
+
+def _lab_arm(sid: str, role: str, hub: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    return {"arm": sid.rsplit("/", 1)[-1], "sleeve_id": sid, "role": role,
+            "n_closed": _count((hub or {}).get("n_closed")), "n_open": _count((hub or {}).get("n_open")),
+            "n_unit": "trades", "status": (hub or {}).get("status"),
+            "status_reason": (hub or {}).get("status_reason")}
+
+
+def _lab_status(arms: List[Mapping[str, Any]], backtest_only: bool, reg_reason: Optional[str]) -> Tuple[str, Optional[str]]:
+    if backtest_only:
+        return "backtest_only", "backtest only: this study has no paper sleeve"
+    sts = [a.get("status") for a in arms]
+    first_reason = next((a.get("status_reason") for a in arms if a.get("status_reason")), None)
+    if not arms or all(s is None for s in sts):
+        return "unavailable", reg_reason or "the lab ledger could not be read"
+    if "collecting" in sts:
+        return "collecting", first_reason
+    if "unavailable" in sts:
+        return "unavailable", first_reason
+    if all(s in ("not_started",) for s in sts):
+        return "not_started", first_reason
+    if all(s == "control" for s in sts):
+        return "control", first_reason
+    if "ready" in sts:
+        return "ready", first_reason
+    return str(next(s for s in sts if s)), first_reason
+
+
+def _sum_counts(arms: List[Mapping[str, Any]], key: str) -> Optional[int]:
+    vals = [a.get(key) for a in arms]
+    if not vals or any(v is None for v in vals):
+        return None
+    return int(sum(vals))
+
+
+def _lab_section(ex: Optional[Mapping[str, Any]], ex_err: Optional[str], now: datetime) -> Dict[str, Any]:
+    from execution import lab_registry as lr
+
+    hub_rows = _hub_rows(ex)
+    ledger = ((ex or {}).get("ledgers") or {}).get("lab") if ex is not None else None
+    reg_reason = (None if ex is not None else (ex_err or "experiments unavailable"))
+    rows: List[Dict[str, Any]] = []
+    for st in lr.LAB_STUDIES:
+        row = _blank_row(st.study_id, "lab", f"{st.study_id}: {st.title}", group="studies")
+        row["doc_path"] = st.doc_path
+        arms = [_lab_arm(f"{lr.LAB_PREFIX}{st.group}/{a.arm}", a.role, hub_rows.get(f"{lr.LAB_PREFIX}{st.group}/{a.arm}"))
+                for a in st.arms]
+        row["arms"] = arms
+        names = " vs ".join(f"{a.arm}" for a in st.arms) if st.arms else "backtest only"
+        row["tests"] = f"{st.title} ({names})."
+        ctl = st.primary_control
+        row["control"] = ({"id": ctl, "label": ctl, "reason": "d_t is read against it at the pre-registered read; "
+                                                              "no comparison before"}
+                          if ctl else {"id": None, "label": None, "reason": "no paper control: backtest only"})
+        row["status"], row["status_reason"] = _lab_status(arms, st.status == lr.STATUS_BACKTEST_ONLY, reg_reason)
+        if st.status == lr.STATUS_PROPOSED and row["status"] == "not_started" and st.needs_operator_ok:
+            row["status_reason"] = f"proposed: {st.needs_operator_ok}"
+        row["n_unit"] = "trades"
+        if st.arms:
+            row["n_closed"], row["n_open"] = _sum_counts(arms, "n_closed"), _sum_counts(arms, "n_open")
+            if row["n_closed"] is None or row["n_open"] is None:
+                row["counts_reason"] = reg_reason or "lab ledger counts unavailable"
+        else:
+            row["counts_reason"] = "no paper sleeve"
+        row["planned"] = st.planned_n
+        row["realized_pnl_reason"] = LAB_PNL_REASON
+        reads = [{"kind": k, "date": d} for k, d in (("fidelity read", st.fidelity_read), ("edge read", st.edge_read)) if d]
+        row["reads"] = reads
+        today = now.astimezone(timezone.utc).date()
+        upcoming = [r for r in reads if date.fromisoformat(r["date"]) >= today]
+        latest = reads[-1]["date"] if reads else None
+        if upcoming:
+            row["readable_on"] = _readable(upcoming[0]["date"], upcoming[0]["kind"], latest,
+                                           reason="planned; " + lr.DATES_MOVE_RULE[0].lower() + lr.DATES_MOVE_RULE[1:])
+        elif reads:
+            row["readable_on"] = _readable(None, None, latest, reason="every planned read date has passed")
+        else:
+            row["readable_on"] = _readable(None, None, None, reason="no paper read planned")
+        rows.append(row)
+    for c in lr.SHARED_CONTROLS:
+        hub = hub_rows.get(c.sleeve_id)
+        row = _blank_row(c.sleeve_id, "lab", c.sleeve_id, group="controls", sleeve_id=c.sleeve_id)
+        row["doc_path"] = lr.LAB_README
+        row["tests"] = f"Shared control: {c.description}."
+        row["is_control"] = True
+        used = sorted(set(c.primary_for) | set(c.secondary_for))
+        row["control"] = {"id": None, "label": "this row is the control",
+                          "reason": ("primary for " + ", ".join(c.primary_for) if c.primary_for else "sanity floor")
+                          + (f"; also used by {', '.join(used)}" if used else "")}
+        _hub_status(row, hub)
+        row["is_control"] = True
+        if hub is not None and row["status"] not in ("not_started", "unavailable", "collecting"):
+            row["status"] = "control"
+        if hub is None:
+            row["status"], row["status_reason"] = "unavailable", reg_reason or "no lab row for this control"
+        _hub_counts(row, hub)
+        row["realized_pnl_reason"] = LAB_PNL_REASON
+        row["readable_on"] = _readable(None, None, None, reason="a shared control has no read of its own")
+        rows.append(row)
+    reason = None
+    if ex is None:
+        reason = reg_reason
+    elif isinstance(ledger, Mapping) and ledger.get("available") is False:
+        reason = f"lab ledger unavailable: {ledger.get('reason')}"
+    elif isinstance(ledger, Mapping) and ledger.get("started") is not True:
+        reason = ledger.get("reason") or "the lab ledger has not started"
+    extra = {"ledger": ({"started": ledger.get("started"), "start_date": ledger.get("start_date"),
+                         "arm_cash": ledger.get("arm_cash")} if isinstance(ledger, Mapping) else None)}
+    return _section("lab", rows, available=True, reason=reason, extra=extra)
+
+
+# ---------------------------------------------------------------------------
+# composition
+# ---------------------------------------------------------------------------
+def _switches(read: Callable[[str], Any]) -> Dict[str, List[Dict[str, Any]]]:
+    out: Dict[str, List[Dict[str, Any]]] = {}
+    for kind, items in _SWITCHES.items():
+        rows = []
+        for name, label in items:
+            try:
+                v = read(name)
+            except Exception:  # noqa: BLE001
+                v = None
+            rows.append({"setting": name, "label": label, "enabled": v if isinstance(v, bool) else None})
+        out[kind] = rows
+    return out
+
+
+def _summary(sections: List[Mapping[str, Any]]) -> Dict[str, Any]:
+    by_status: Dict[str, int] = {}
+    total = 0
+    for s in sections:
+        for r in s.get("rows") or []:
+            if r.get("is_control"):
+                continue
+            total += 1
+            by_status[r["status"]] = by_status.get(r["status"], 0) + 1
+    return {"tests": total, "by_status": by_status}
+
+
+def build_scoreboard(payloads: Mapping[str, Any], errors: Mapping[str, Optional[str]],
+                     now: Optional[datetime] = None,
+                     switch_reader: Optional[Callable[[str], Any]] = None) -> Dict[str, Any]:
+    """Compose the payload from already-loaded source payloads (``experiments``,
+    ``rule_studies``, ``module_targets``). ``errors[name]`` is a source's failure
+    reason (None when it loaded). Pure but for ``switch_reader`` (default: ``settings``)."""
+    now = now or datetime.now(timezone.utc)
+    ex, ex_err = payloads.get("experiments"), errors.get("experiments")
+    if ex is not None and ex.get("error"):
+        ex_err = ex_err or str(ex["error"])
+    if ex_err and ex is not None and not ex.get("rows"):
+        ex = None  # an empty hub with an error: nothing to compose from
+    rs, rs_err = payloads.get("rule_studies"), errors.get("rule_studies")
+    if rs is not None and rs.get("error") and not rs.get("studies"):
+        rs_err, rs = rs_err or str(rs["error"]), None
+    targets, targets_err = payloads.get("module_targets"), errors.get("module_targets")
+
+    sections: List[Dict[str, Any]] = []
+    builders: List[Tuple[str, Callable[[], Dict[str, Any]]]] = [
+        ("main_pipeline", lambda: _main_section(ex, ex_err)),
+        ("forward_test", lambda: _forward_section(ex, ex_err)),
+        ("module_sleeve", lambda: _module_section(ex, ex_err, targets, targets_err)),
+        ("rule_study", lambda: _rule_section(ex, rs, rs_err, now)),
+        ("lab", lambda: _lab_section(ex, ex_err, now)),
+    ]
+    switches = _switches(switch_reader or _settings_reader())
+    for kind, build in builders:
+        try:
+            sec = build()
+        except Exception as exc:  # noqa: BLE001 -- one section never blanks the rest (CONSTRAINT #6)
+            logger.warning("lab scoreboard: section %s failed: %s", kind, exc)
+            sec = _section(kind, [], available=False, reason=f"{kind} section failed: {_err(exc)}")
+        sec["switches"] = switches.get(kind, [])
+        sections.append(sec)
+    sources = {
+        "experiments": {"ok": ex is not None and not ex_err, "reason": ex_err},
+        "rule_studies": {"ok": rs is not None and not rs_err, "reason": rs_err},
+        "module_targets": {"ok": targets is not None and not targets_err, "reason": targets_err},
+    }
+    return _json_safe({
+        "generated_at": now.astimezone(timezone.utc).isoformat(),
+        "no_peek_note": NO_PEEK_NOTE,
+        "track_record": ((ex or {}).get("track_record") if ex is not None else
+                         {"closed": None, "target": None, "kelly_pace": None,
+                          "reason": ex_err or "experiments unavailable"}),
+        "summary": _summary(sections),
+        "sections": sections,
+        "sources": sources,
+        "error": None,
+    })
+
+
+def _settings_reader() -> Callable[[str], Any]:
+    try:
+        from settings import settings as _s
+
+        return lambda name: getattr(_s, name, None)
+    except Exception:  # noqa: BLE001
+        return lambda name: None
+
+
+def _empty(reason: str, now: Optional[datetime] = None) -> Dict[str, Any]:
+    return {
+        "generated_at": (now or datetime.now(timezone.utc)).isoformat(),
+        "no_peek_note": NO_PEEK_NOTE,
+        "track_record": {"closed": None, "target": None, "kelly_pace": None, "reason": reason},
+        "summary": {"tests": 0, "by_status": {}},
+        "sections": [_section(k, [], available=False, reason=reason) for k, _l, _b in SECTIONS],
+        "sources": {},
+        "error": reason,
+    }
+
+
+def compute_lab_scoreboard(*, now: Optional[datetime] = None) -> Dict[str, Any]:
+    """The ``GET /strategy/lab-scoreboard`` payload. ``now`` is test injection.
+    Each source loads on its own (a failure degrades only what needs it).
+    Never raises, never writes."""
+    try:
+        now = now or datetime.now(timezone.utc)
+
+        def _experiments() -> Any:
+            from pilots import experiments as _ex
+
+            return _ex.compute_experiments(now=now)
+
+        def _rule_studies() -> Any:
+            from pilots import rule_studies as _rs
+
+            return _rs.compute_rule_studies()
+
+        def _targets() -> Any:
+            from pilots import experiments as _ex
+
+            return _ex.load_module_targets()
+
+        loaders: Dict[str, Callable[[], Any]] = {
+            "experiments": _experiments, "rule_studies": _rule_studies, "module_targets": _targets}
+        payloads: Dict[str, Any] = {}
+        errors: Dict[str, Optional[str]] = {}
+        for name, load in loaders.items():
+            try:
+                payloads[name], errors[name] = load(), None
+            except Exception as exc:  # noqa: BLE001 -- each source degrades alone
+                logger.warning("lab scoreboard: source %s failed: %s", name, exc)
+                payloads[name], errors[name] = None, _err(exc)
+        return build_scoreboard(payloads, errors, now)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("compute_lab_scoreboard failed: %s", exc)
+        return _empty(f"lab scoreboard unavailable: {_err(exc)}", now)

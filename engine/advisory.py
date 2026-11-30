@@ -444,7 +444,10 @@ CONFIG: Dict[str, Any] = {
     # Soft gate (VIX > macro_vix_gate_threshold OR Sahm ≥ macro_sahm_gate_threshold):
     #   Apply a -macro_score_penalty pt penalty to the composite score before
     #   mapping it to a base action.  A score that was marginally bullish may
-    #   become neutral or mildly bearish under stress.
+    #   become neutral or mildly bearish under stress: a STRONG BUY / BUY whose
+    #   penalised score falls below buy_score_threshold is re-mapped to HOLD,
+    #   below sell_score_threshold to RISK REDUCE (audit f0684, 2026-11-30).
+    #   A HOLD / RISK REDUCE is never promoted.
     #
     # Sector veto (Finance / Real Estate under inverted curve or blown spreads):
     #   These sectors face direct structural headwinds from an inverted yield
@@ -1436,6 +1439,32 @@ def evaluate(
             "advisory[%s]: macro soft gate — %s, score %d → %d",
             symbol, _stress_desc, score, adjusted_score,
         )
+        # Re-map the penalised score onto the action (audit f0684, operator
+        # 2026-11-30, "stricter only"). The base action below is derived from
+        # raw_signal, so a penalty that only lowered adjusted_score left a
+        # STRONG BUY / BUY a sized BUY under VIX/Sahm stress -- on the path that
+        # feeds the real-money Robinhood queue. Same score bands as
+        # StrategyEngine's Phase-5 mapping (>= buy -> BUY, >= sell -> HOLD,
+        # else RISK REDUCE). Only a STRONG BUY / BUY is ever touched: a HOLD or
+        # RISK REDUCE is never promoted, and a BUY that clears the buy line
+        # after the penalty is kept as it was.
+        _demoted_to: Optional[str] = None
+        _demote_line: Optional[int] = None
+        if raw_signal in ("STRONG BUY", "BUY"):
+            if adjusted_score < CONFIG["sell_score_threshold"]:
+                _demoted_to, _demote_line = "RISK REDUCE", CONFIG["sell_score_threshold"]
+            elif adjusted_score < CONFIG["buy_score_threshold"]:
+                _demoted_to, _demote_line = "HOLD", CONFIG["buy_score_threshold"]
+        if _demoted_to is not None:
+            macro_gate_reason = (
+                f"{macro_gate_reason} {raw_signal} demoted to {_demoted_to} "
+                f"(penalised score {adjusted_score} < {_demote_line})."
+            )
+            logger.info(
+                "advisory[%s]: macro soft gate demoted %s → %s (score %d)",
+                symbol, raw_signal, _demoted_to, adjusted_score,
+            )
+            raw_signal = _demoted_to
 
     # Sector-specific veto: Finance / Real Estate when yield curve is inverted
     # or HY credit spreads are at systemic-crisis levels.  These sectors face

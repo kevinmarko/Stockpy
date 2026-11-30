@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from settings import settings
+from validation.pbo_basis import pbo_basis_of
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +43,9 @@ __all__ = [
 # The five headline fields surfaced on the marketplace list / detail badge.
 # Kept as a module constant so the headline helper and the detail path agree.
 _HEADLINE_KEYS = ("sharpe", "dsr", "pbo", "max_drawdown", "deployable")
+# Every headline also carries ``pbo_basis`` (validation/pbo_basis.py):
+# "single_trial" means the recorded PBO is the 0.0 convention, not a
+# measurement -- render it as such, never as 0.00. None = unknown.
 
 # Approximate calendar-day windows for the PWA's range toggles. The persisted
 # equity curve is downsampled (~120 points over the full OOS span), so a short
@@ -196,6 +200,7 @@ def pilot_headline(pilot: Any, reports_dir: Optional[str] = None) -> Dict[str, A
     is None``) or its summary can't be loaded — never fabricated (CONSTRAINT #4).
     """
     headline: Dict[str, Any] = {k: None for k in _HEADLINE_KEYS}
+    headline["pbo_basis"] = None
     strategy_id = getattr(pilot, "validation_strategy_id", None)
     if not strategy_id:
         return headline
@@ -206,6 +211,7 @@ def pilot_headline(pilot: Any, reports_dir: Optional[str] = None) -> Dict[str, A
         # A field genuinely absent from the summary stays None (honest),
         # never coerced to 0.0.
         headline[key] = summary.get(key, None)
+    headline["pbo_basis"] = pbo_basis_of(summary)
     return headline
 
 
@@ -337,6 +343,9 @@ def pilot_performance(
     # Metrics exist. Surface the persisted equity curve when present, tail-sliced
     # to the requested range; a missing/empty curve stays None with an honest
     # reason (older summary, or no meaningful returns) — never fabricated.
+    # Older summaries predate the persisted pbo_basis: derive it (None = unknown).
+    summary = {**summary, "pbo_basis": pbo_basis_of(summary)}
+
     if curve_available:
         return {
             "metrics": summary,
