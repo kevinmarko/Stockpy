@@ -36,6 +36,11 @@ engine would have written for that day's LAST cycle:
   ``sibling_actual_conflict``); a key whose siblings are still pending is
   inserted pending and the live ``update_actuals`` matures it with them.
   ``squared_error`` uses ``update_actuals``'s formula.
+* **Price scale.** The bars are today's dividend-adjusted closes; the siblings'
+  actual is in the scale of its own scoring date. For a matured key the
+  reconstructed price is therefore rescaled by ``sibling actual / today's
+  due-date close`` (so the naive error is a move measured inside one series).
+  A matured key with no stored due-date bar is skipped (``no_due_bar_scale``).
 
 F1 rules honoured: a reconstructed price under $1 is skipped (sub-$1 names are
 excluded from every naive comparison); ``TEST`` rows (clean category a), the
@@ -166,6 +171,45 @@ def attach_last_completed_close(frame: pd.DataFrame, bars: pd.DataFrame) -> pd.D
     return out
 
 
+def due_date_closes(cand: pd.DataFrame, bars: pd.DataFrame) -> pd.Series:
+    """The stored close of each candidate's due date, from the SAME ``bars``
+    the reconstructed ``naive_price`` came from (index = ``cand.index``; NaN
+    when unresolvable).
+
+    Due date = US/Eastern forecast day + ``horizon_days`` business days (the
+    tracker's ``_due_of_ts_str``). The close is the bar ON that day, or the
+    prior bar only when every weekday in between is an NYSE holiday
+    (``_only_holidays_between``); anything else -- a missing bar, a gap that
+    skipped a real session -- stays NaN, never a guess (CONSTRAINT #4)."""
+    from forecasting.forecast_tracker import _due_of_ts_str, _only_holidays_between
+
+    out = pd.Series(np.nan, index=cand.index, dtype=float)
+    if cand.empty or bars.empty:
+        return out
+    due = pd.Series(
+        [_due_of_ts_str(str(ts), int(h)) for ts, h in zip(cand["forecast_ts"], cand["horizon_days"], strict=True)],
+        index=cand.index, dtype="datetime64[ns]",
+    )
+    ok = due.notna()
+    if not ok.any():
+        return out
+    left = pd.DataFrame({
+        "_row": cand.index[ok], "symbol": cand.loc[ok, "symbol"].to_numpy(), "due": due[ok].to_numpy(),
+    }).sort_values("due")
+    merged = pd.merge_asof(
+        left, bars.sort_values("bar_day"), left_on="due", right_on="bar_day",
+        by="symbol", direction="backward",
+    )
+    for row, bar_day, due_day, close in zip(
+        merged["_row"], merged["bar_day"], merged["due"], merged["close"], strict=True,
+    ):
+        if pd.isna(bar_day) or not (close > 0):
+            continue
+        if bar_day == due_day or _only_holidays_between(pd.Timestamp(bar_day), pd.Timestamp(due_day)):
+            out.loc[row] = float(close)
+    return out
+
+
 def _session_bucket(ts_et: pd.Series) -> pd.Series:
     minutes = ts_et.dt.hour * 60 + ts_et.dt.minute
     return pd.Series(
@@ -248,6 +292,32 @@ def plan_backfill(
     conflict = matured & ~agree
     skipped["sibling_actual_conflict"] = int(conflict.sum())
     cand = cand[~conflict].copy()
+    # Scale. ``naive_price`` is a close from TODAY's (re-adjusted) bars, while
+    # a sibling's stored actual is in the scale of its own scoring date or its
+    # origin (see rescore_forecast_ledger.py). Scoring one against the other
+    # biases the naive error by every dividend since. Measure the naive move
+    # inside ONE series instead: k = sibling actual / today's due-date close,
+    # and the naive price in the siblings' scale is today's reference close * k
+    # (so actual - naive = k * (due - ref), a within-series move). A matured
+    # key whose due-date close is not stored cannot be put on that scale and is
+    # skipped and reported, never mixed-scale (CONSTRAINT #4). Pending keys
+    # take no sibling actual: the live scorer stamps them from one series.
+    cand = cand.copy()
+    matured = cand["n_matured"] > 0
+    cand["scale_k"] = np.nan
+    if matured.any():
+        due_close = due_date_closes(cand[matured], bars)
+        k = cand.loc[matured, "a_max"] / due_close
+        k = k.where(np.isfinite(k) & (k > 0))
+        cand.loc[matured, "scale_k"] = k
+    unscalable = matured & cand["scale_k"].isna()
+    skipped["no_due_bar_scale"] = int(unscalable.sum())
+    cand = cand[~unscalable].copy()
+    scaled = cand["scale_k"].notna()
+    cand.loc[scaled, "naive_price"] = cand.loc[scaled, "naive_price"] * cand.loc[scaled, "scale_k"]
+    sub2 = cand["naive_price"] < min_price
+    skipped["sub_dollar"] += int(sub2.sum())
+    cand = cand[~sub2].copy()
     matured = cand["n_matured"] > 0
     mixed = matured & (cand["n_matured"] < cand["n_sib"])
     cand["actual_price"] = cand["a_max"].where(matured)
@@ -288,6 +358,10 @@ def plan_backfill(
         "excluded_rows": {"a": len(ex["a"]), "b": len(ex["b"]), "d": len(ex["d"])},
         "d_matched_by_symbol": {s: v["rows"] for s, v in (ex["d_report"] or {}).get("matched_by_symbol", {}).items()},
         "bars_error": bars_error,
+        "naive_scale_rule": (
+            "matured keys: the reconstructed close is rescaled by (sibling actual / today's due-date close) so naive "
+            "and actual share one price scale; keys without a stored due-date close are skipped (no_due_bar_scale)"
+        ),
         "naive_price_rule": (
             "last completed session's close at forecast_ts (same ET day at/after 16:00 ET, else the last "
             f"trading day before), HistoricalStore read-only, at most {NAIVE_BAR_MAX_AGE_DAYS} calendar days old"

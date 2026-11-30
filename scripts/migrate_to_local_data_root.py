@@ -74,7 +74,7 @@ import os
 import shutil
 import sys
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
 
@@ -113,7 +113,12 @@ class MigrationItem:
     dest: Path
     kind: str  # "file" | "dir" | "glob_placeholder" (never has real content)
 
-    action: str = ""  # computed by compute_action(): "skip_no_source" | "skip_dest_exists" | "move"
+    # A SQLite sidecar (-wal/-shm) names the main DB item it belongs to. The DB
+    # and its sidecars are ONE unit: a sidecar moves only when its main file
+    # moves, because a WAL replayed next to a different DB corrupts that DB.
+    leader: Optional["MigrationItem"] = field(default=None, repr=False, compare=False)
+
+    action: str = ""  # computed by compute_action(): "skip_no_source" | "skip_dest_exists" | "skip_main_not_moved" | "move"
     size_bytes: int = 0
     file_count: int = 0
     moved: bool = False
@@ -195,18 +200,21 @@ def build_items(repo_root: Path, local_root: Path) -> List[MigrationItem]:
     )
 
     # 2. quant_platform.db (+ -wal / -shm) -> {root}/quant_platform.db(+...)
+    db_leader: Optional[MigrationItem] = None
     for suffix in ("", "-wal", "-shm"):
         name = f"quant_platform.db{suffix}"
-        items.append(
-            MigrationItem(
-                category="DB",
-                pair_id="quant_platform_db",
-                label=name,
-                source=repo_root / name,
-                dest=local_root / name,
-                kind="file",
-            )
+        db_item = MigrationItem(
+            category="DB",
+            pair_id="quant_platform_db",
+            label=name,
+            source=repo_root / name,
+            dest=local_root / name,
+            kind="file",
+            leader=db_leader,
         )
+        if suffix == "":
+            db_leader = db_item
+        items.append(db_item)
 
     # 3. logs/ -> {root}/logs/
     items.append(
@@ -322,12 +330,26 @@ def build_items(repo_root: Path, local_root: Path) -> List[MigrationItem]:
 
 
 def compute_action(item: MigrationItem) -> None:
-    """Fill in ``item.action``/``.size_bytes``/``.file_count`` from current fs state."""
+    """Fill in ``item.action``/``.size_bytes``/``.file_count`` from current fs state.
+
+    A sidecar (``item.leader`` set) is planned as part of its main DB: when the
+    main file is not going to move (no source, or the destination already has
+    content) the sidecar is skipped too, never moved next to a different DB.
+    """
     if not item.source.exists():
         item.action = "skip_no_source"
         item.size_bytes = 0
         item.file_count = 0
         return
+
+    if item.leader is not None:
+        if not item.leader.action:
+            compute_action(item.leader)
+        if item.leader.action != "move":
+            item.action = "skip_main_not_moved"
+            item.size_bytes = _safe_getsize(item.source)
+            item.file_count = 1
+            return
 
     if item.kind == "dir":
         item.size_bytes = _dir_size(item.source)
@@ -392,6 +414,11 @@ def apply_items(items: List[MigrationItem]) -> None:
     for item in items:
         if item.action != "move":
             continue
+        if item.leader is not None and not item.leader.moved:
+            # The main DB did not move (skipped, failed, or never applied):
+            # its sidecar must not travel alone.
+            item.action = "skip_main_not_moved"
+            continue
         try:
             if item.kind == "dir":
                 _move_dir(item.source, item.dest)
@@ -409,6 +436,7 @@ def apply_items(items: List[MigrationItem]) -> None:
 _ACTION_LABELS = {
     "skip_no_source": "skip (no source)",
     "skip_dest_exists": "SKIP — destination already has content, resolve manually",
+    "skip_main_not_moved": "SKIP — its main DB file is not being moved; a sidecar never moves alone",
 }
 
 
