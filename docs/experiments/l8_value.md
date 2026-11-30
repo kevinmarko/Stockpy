@@ -278,3 +278,55 @@ Anything else. Run 12 more months with no change, read again.
      market-value cross-check against another source, or names sharing a CIK) and record it
      as a dated note here; until then the multi-class column reads 0 because it cannot see
      them, not because there are none.
+- 2026-11-30 (lab plan PR 4: the share-class method and the book, before any return of this
+  group was computed; nothing above is edited by this note). The read is
+  `scripts/lab_backtest.py --study l8` (no longer coverage-only), with the book in
+  `validation/lab_value.py::l8_schedules`; the live sleeve uses the same function.
+  1. **Share classes: a market-value cross-check against FMP** (the first method the note above
+     suggests). On each signal day the market value from the filing's share count (scaled for
+     splits, times the as-traded close) must be within a factor of 1.25, either way, of FMP's daily
+     market value for the same name (`/historical-market-capitalization`, through the shared FMP
+     client, `data/fmp_client.py::historical_market_cap`; the latest FMP date on or before the
+     signal day and at most 7 calendar days old). Outside the band the name is not ranked
+     (`mv_mismatch`); with no FMP value it is not ranked either (`no_mv_check`, fail closed). FMP's
+     value only vetoes a name, it never enters E/P. Checked through the FMP connector on
+     2026-11-30, before any return: BRK-B's FMP value in mid-2010 is about $197 billion, the whole
+     company, so its 956,000-share dei count (about $76 million at the B price) is caught; KO's
+     history reaches 2009. The registered dei test (item 5 of the 2026-11-27 note) stays and still
+     cannot fire on company facts.
+     - **Why not "names sharing a CIK".** SEC's ticker map files preferred shares, notes,
+       warrants and units under the issuer's CIK (BAC has 16 other tickers, DUK has DUKB, DUKU
+       and a preferred), so a shared CIK does not tell a second common class from a preferred
+       without a hand-made list, and restricting it to the lab's candidate symbols misses BRK-B,
+       BF-B and LEN, whose other class is not a candidate.
+     - **What it cannot see** (disclosed, not fixed): a one-class count that is within 25% of the
+       whole (a minor second class), whose E/P is then off by less than 25%; and FMP's market value
+       history itself, which is the vendor's reconstruction and cannot be checked point in time.
+       The share of names each status takes is printed by year in the read and the coverage pass.
+     - The factor 1.25 and the 7 days are chosen here, before any return; they are
+       `L8Params.mv_band` and `mv_max_age_days`.
+  2. **Counts.** "Rounded" is half up: the group's top 20% enters (n x 0.2 rounded, at least one)
+     and a held name stays while in the group's top 40% (rounded the same way, never fewer than the
+     entry count).
+  3. **Groups.** `sector_peer_groups` of that signal day's members, as in the coverage pass; each
+     group's names with an E/P (the share-class screen passed) are ranked best first, negative E/P
+     last, ties by symbol. The band runs within each group; a held name that lost its E/P, its
+     group or its membership is sold. Every held name gets an equal weight, fully invested.
+  4. **Timing.** Signal at the last session of March, June, September and December, fill at the
+     next session's close. The comparison starts at cheap's first fill on or after 2010-01-01 that
+     holds names.
+  5. **Control and gate.** `lab/control/equal_weight` is the shared monthly book on the monthly
+     universe of the same bars, the arm L5 and L6 read. The read gates `cheap` and `equal_weight`
+     (`LAB_GATE_BASIS`); the group paper trades only if both pass (the 2026-11-27 note), and this
+     read's equal-weight verdict joins L5's and L6's for the shared arm
+     (`execution/lab_eligibility.py`). `lab/control/random` is built for the exploratory
+     comparison and is not gated here. FCF yield, book-to-market, the overlap with L3 and the 50/50
+     mix are not computed.
+  6. **Point in time.** Each signal day reads facts filed on or before it, the split index up to
+     it, its own as-traded close and FMP values on or before it. A perturbation test changes every
+     bar, filing and FMP value after a cutoff and finds every earlier fill bit-identical.
+  7. **Coverage.** A coverage pass run from now on applies the screen too, so its table gains the
+     two statuses. The coverage frozen on 2026-11-27 is not re-run.
+  8. **Start.** Unchanged: 2027-01-04 if the read is frozen before then and cheap and the
+     equal-weight arm pass the gate, else the dates-move rule. The scheduler freezes the read on
+     its first nightly pass after this code is merged.

@@ -11,8 +11,10 @@ Each pass, for every lab group that has code, in order:
 2. **The read**, once the coverage has been frozen for at least
    ``settings.LAB_COVERAGE_COOLING_DAYS`` (default 0: the same pass). It runs
    ``scripts/lab_backtest.py --freeze`` exactly once; a frozen read is never
-   re-run or rewritten. A study whose return books are not built (L7, L8 until
-   lab plan PR 4) waits.
+   re-run or rewritten. A study whose return books are not built waits (none
+   since lab plan PR 4 built L7's and L8's). The guard-log line that fixes the
+   group's read date is written in the pass that froze the read, before and
+   independent of L9's window for it.
 3. **L9's window for that group**, written once to
    ``lab_studies/l9_windows/<study>.json`` with the same universe and end date,
    so guard B (beat the lottery) is available whatever order the reads happen
@@ -79,6 +81,9 @@ BARS_FAMILY = {"l1": "from2005", "l5": "from2005", "l6": "from2005", "l9": "from
 #: Extra per-study caches: (lab_backtest flag, cache name).
 EXTRA_CACHES = {"l3": ("--facts-cache", "l3_facts"), "l8": ("--facts-cache", "l8_facts"),
                 "l7": ("--events-cache", "l7_events")}
+#: Further per-study caches beyond EXTRA_CACHES: L8's FMP market values for its
+#: share-class screen (l8_value.md, dated note of 2026-11-30).
+MORE_CACHES = {"l8": (("--mcap-cache", "l8_mcaps"),)}
 
 LOG_FILE = "lab_guards_log.jsonl"
 CANDIDATES_FILE = "lab_candidates.txt"
@@ -264,6 +269,8 @@ class Scheduler:
         if study in EXTRA_CACHES:
             flag, name = EXTRA_CACHES[study]
             out += [flag, str(Path(self.cache_dir) / f"{name}_{e}.pkl")]
+        for flag, name in MORE_CACHES.get(study, ()):
+            out += [flag, str(Path(self.cache_dir) / f"{name}_{e}.pkl")]
         if self.db is not None:
             out += ["--db", str(self.db)]
         out += ["--exclude-file", str(self.exclusions_file())]
@@ -359,7 +366,28 @@ class Scheduler:
             self.emit(Event(study, "error", f"the read did not freeze (exit {code}); retried next pass"))
             return False
         self.emit(Event(study, "read_frozen", read_summary(rep or {}), str(self.read_path(study))))
+        # The read date (execution/lab_eligibility.py::read_date reads the first
+        # "<file> frozen" line) is fixed in the pass that froze the read, never
+        # later: a failed L9 window must not hold back or move a group's start.
+        try:
+            if not self.has_trigger(f"{file_name(study)} frozen"):
+                self.log_guards(f"{file_name(study)} frozen")
+        except Exception as exc:  # noqa: BLE001 -- finish_group logs it again if this failed
+            logger.error("%s: guard log line at freeze failed: %s", study, exc, exc_info=True)
         return True
+
+    def has_trigger(self, trigger: str) -> bool:
+        """Whether the guard log already holds a line with ``trigger``."""
+        try:
+            for line in (self.studies_dir / LOG_FILE).read_text(encoding="utf-8").splitlines():
+                try:
+                    if json.loads(line).get("trigger") == trigger:
+                        return True
+                except (ValueError, AttributeError):
+                    continue
+        except FileNotFoundError:
+            return False
+        return False
 
     def freeze_window(self, study: str) -> bool:
         """L9's distribution over this group's window, write-once."""
@@ -402,7 +430,11 @@ class Scheduler:
             return
         if not self.freeze_window(study):
             return
-        guards = self.log_guards(f"{file_name(study)} frozen")
+        frozen_trigger = f"{file_name(study)} frozen"
+        # The freeze line was written when the read froze (freeze_read); this
+        # line carries the guards once L9's window for the group exists.
+        guards = self.log_guards(f"{file_name(study)} lottery window" if self.has_trigger(frozen_trigger)
+                                 else frozen_trigger)
         rep, _ = lab_guards.read_frozen(self.output_dir, file_name(study))
         g = (guards.get("groups") or {}).get(file_name(study)) or {}
         text = draft_note(study, rep or {}, g, self.read_path(study), self.now_utc)

@@ -1,0 +1,134 @@
+"""Runner tests for L7's and L8's reads (scripts/lab_backtest.py --study
+l7|l8, lab plan PR 4). No network: the fake bars, harness and read-only
+database of tests/test_lab_backtest.py, and the fake earnings rows, company
+facts and FMP market values of tests/test_lab_backtest_coverage_studies.py.
+A frozen read must be decidable by execution/lab_eligibility.py."""
+from __future__ import annotations
+
+import json
+
+import pandas as pd
+import pytest
+
+from execution import lab_eligibility as le
+from scripts import lab_backtest as bt
+from tests.test_lab_backtest import FakeHarness, _sha, env  # noqa: F401  (env is a fixture)
+from tests.test_lab_backtest_coverage_studies import (NAMES, FakeEvents, FakeMcaps, FakeValueFacts, _groups,
+                                                      _main, _sectors)
+from validation.lab_stats import LAB_GATE_BASIS
+
+
+class DriftEvents(FakeEvents):
+    """FakeEvents with a different surprise per name and quarter, so the
+    top-fifth rule has something to choose."""
+
+    def __call__(self, sym):
+        rows = super().__call__(sym)
+        if rows is None:
+            return None
+        k = int(sym[1:])
+        for j, r in enumerate(rows):
+            if r.get("eps_actual") is not None and r["event_date"] < "2026":
+                r["eps_actual"] = 1.0 + 0.05 * (((k * 7 + j * 3) % 11) - 4)
+        return rows
+
+
+def _read(env, capsys, study, *extra, **kw):  # noqa: F811
+    code = _main(env, study, "--json", *extra, harness_cls=FakeHarness, **kw)
+    return code, json.loads(capsys.readouterr().out)
+
+
+def test_l7_read_shape_gate_and_controls(env, capsys):  # noqa: F811
+    before = _sha(env["db"])
+    code, rep = _read(env, capsys, "l7", events_fetch=DriftEvents())
+    assert code == 2 and rep["study"] == "l7_earnings_drift"   # 30 names: a short universe
+    assert rep["labels"] == {"treatment": "top_surprise", "control": "all_reporters"}
+    assert rep["registered_start"] == "2005-01-01" and rep["data"]["start"] == "2004-01-01"
+    # The synthetic bars start in 2015, so the window starts there; the recomputed
+    # window is reported, never applied.
+    assert rep["comparison_start"] >= "2015-01-01" and rep["window_matches_registered"] is False
+    assert set(rep["gate"]) == {"top_surprise", "all_reporters"}   # never the shared controls
+    assert all(g["gate_basis"] == LAB_GATE_BASIS for g in rep["gate"].values())
+    assert set(rep["arms"]) == {"top_surprise", "all_reporters", "control", "equal_weight"}
+    ev = rep["events"]
+    assert ev["usable"] > 0 and 0 < ev["top_surprise"] < ev["by_status"]["ok"]
+    assert rep["primary_read"]["d_t"]["n"] > 100
+    assert "e_t_vs_equal_weight" in rep["guard_inputs"]
+    names = sorted(h.run_args["name"] for h in FakeHarness.instances)
+    assert names == ["lab_l7_all_reporters", "lab_l7_top_surprise"]
+    assert _sha(env["db"]) == before and not (env["out"] / "lab_studies" / "l7_earnings_drift_backtest.json").exists()
+
+
+def test_l8_read_shape_gate_and_share_class_screen(env, capsys):  # noqa: F811
+    mc = FakeMcaps(env["fetch"], NAMES, factor={"S04": 1000.0})
+    code, rep = _read(env, capsys, "l8", mcap_fetch=mc)
+    assert code == 2 and rep["study"] == "l8_value"
+    assert rep["labels"] == {"treatment": "cheap", "control": "equal_weight"}
+    assert rep["control_sleeve_id"] == "lab/control/equal_weight"
+    assert set(rep["gate"]) == {"cheap", "equal_weight"}
+    assert rep["mv_mismatch_names"] == ["S04"]
+    assert any("S04" in r["mv_mismatch"] for r in rep["selection_log"])
+    assert rep["comparison_start"] >= "2015-01-01"
+    assert rep["share_class_screen"].startswith("FMP market-value cross-check, factor 1.25")
+    assert "e_t_vs_equal_weight" in rep["guard_inputs"]
+
+
+def test_l8_never_holds_a_name_whose_count_disagrees_with_fmp(env, capsys):  # noqa: F811
+    from validation import lab_value
+
+    seen = {}
+    orig = lab_value.l8_schedules
+
+    def spy(*a, **k):
+        out = orig(*a, **k)
+        seen.update(out["schedules"]["cheap"])
+        return out
+
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(lab_value, "l8_schedules", spy)
+        _read(env, capsys, "l8", mcap_fetch=FakeMcaps(env["fetch"], NAMES, factor={"S04": 1000.0}))
+    assert seen and all("S04" not in w for w in seen.values())
+    assert any(w for w in seen.values())
+
+
+@pytest.mark.parametrize("study, arms", [("l7", ("all_reporters", "top_surprise")), ("l8", ("cheap",))])
+def test_a_frozen_read_is_decidable_by_lab_eligibility(env, capsys, study, arms):  # noqa: F811
+    # A frozen read uses the registered 10,000 draws (no --n-draws).
+    argv = ["--study", study, "--end", "2018-06-30", "--db", str(env["db"]), "--exclude-file",
+            str(env["exclude"]), "--output-dir", str(env["out"]), "--freeze", "--json"]
+    code = bt.main(argv, fetch=env["fetch"], harness_cls=FakeHarness, events_fetch=DriftEvents(),
+                   value_facts_fetch=FakeValueFacts(), mcap_fetch=FakeMcaps(env["fetch"], NAMES),
+                   sector_of=_sectors(), peer_groups_fn=_groups)
+    capsys.readouterr()
+    assert code == 2
+    group = bt.STUDY_FILES[study]
+    rep, err = le.read_frozen(env["out"], group)
+    assert err is None and rep["study"] == group
+    for arm in arms:
+        assert le.arm_gate(rep, arm)["passes"] is True
+    if study == "l8":
+        assert le.arm_gate(rep, le.EQUAL_WEIGHT_GATE_KEY)["passes"] is True
+    assert "control" not in rep["gate"]   # these reads never gate lab/control/random
+    # A second --freeze prints the frozen read and never rewrites it.
+    before = _sha(le.frozen_read_path(env["out"], group))
+    assert bt.main(argv, fetch=env["fetch"], harness_cls=FakeHarness) == 0
+    assert _sha(le.frozen_read_path(env["out"], group)) == before
+
+
+def test_l8_market_values_are_cached_and_a_failed_fetch_is_retried(env, capsys, tmp_path):  # noqa: F811
+    cache = tmp_path / "mcaps.pkl"
+    first = FakeMcaps(env["fetch"], NAMES)
+    failing = lambda sym, s, e: None if sym == "S02" else first(sym, s, e)  # noqa: E731
+    _main(env, "l8", "--coverage-only", "--mcap-cache", str(cache), mcap_fetch=failing)
+    items = pd.read_pickle(cache)
+    assert items["kind"] == "fmp_market_caps" and "S02" not in items["items"]
+    again = FakeMcaps(env["fetch"], NAMES)
+    _main(env, "l8", "--coverage-only", "--mcap-cache", str(cache), mcap_fetch=again)
+    assert again.calls == ["S02"]
+
+
+def test_the_l7_text_read_names_the_arms(env, capsys):  # noqa: F811
+    _main(env, "l7", harness_cls=FakeHarness, events_fetch=DriftEvents())
+    out = capsys.readouterr().out
+    assert "Primary d_t (top_surprise - all_reporters)" in out
+    assert "Gate top_surprise: PASS" in out and "Gate all_reporters: PASS" in out

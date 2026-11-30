@@ -306,3 +306,61 @@ Rules fixed now, from those findings:
   SPY's over the same days.
   The other legs are unchanged, and the decision rule is otherwise as
   written. Recorded before any return of this group was computed.
+- 2026-11-30 (lab plan PR 4: the books, before any return of this group was computed; nothing
+  above is edited by this note). The read is `scripts/lab_backtest.py --study l7` (no longer
+  coverage-only), with the books in `validation/lab_events.py::l7_schedules`; the live sleeves use
+  the same function (`scripts/lab_sleeve_build.py`). How the rules above are read in code, fixed
+  now:
+  1. **Events.** The usable events of the coverage pass (the registered rules and the split
+     cutoffs), dated no later than the last bar. An event belongs to the group when its name is a
+     member of the latest monthly rebuild on or before its `event_date`.
+  2. **"Adjusted close" is read as the split-adjusted close**: the as-traded close moved into the
+     share units of the last bar (`split_adjusted_close`, the L3 split index), which are the units
+     of FMP's split-adjusted EPS (point 6 above). Not the dividend-adjusted close: that series
+     scales each name's old prices down by every later dividend, so future dividends would move a
+     past surprise's rank. Because FMP restates EPS by the same split factors, s is the same in any
+     share units, and a split after an event never moves its surprise (a test pins this).
+  3. **No close on the last session before `event_date`** (none is carried): the event has no
+     surprise and is left out of both arms, so the arms still differ only in the selection. The
+     count is in the read (`events.by_status`).
+  4. **The window.** An event's session is the last session on or before its `event_date`. Its
+     window is every usable surprise whose session is within the 63 sessions ending with its own,
+     itself and same-day reports included (all known by the entry close the next day).
+     top_surprise needs s > 0 and s at or above the window's 80th percentile (numpy's linear
+     interpolation).
+  5. **Holding.** Entry at the close of the first session strictly after `event_date` (a Saturday
+     report enters on Monday); exit at the close 60 sessions later, whatever the universe does
+     meanwhile. A qualifying new event while held, or on the exit day itself, restarts the clock;
+     a name is never held twice. Weights are equal across open positions and are reset only on a
+     session whose set changes; with none open the arm is all cash.
+  6. **Window of the read.** Bars from 2004, so the trailing window and the open positions are
+     warm on 1 January 2005. d_t runs from the first session on or after the registered
+     2005-01-01 start on which both arms have started. The coverage table and the 80% start are
+     recomputed and printed (`window_recomputed`, `window_matches_registered`); the registered
+     start is never moved by a recomputation.
+  7. **Gate.** Both arms (`gate.top_surprise`, `gate.all_reporters`), `LAB_GATE_BASIS`. The
+     shared random and equal-weight books are built only for the exploratory comparisons this file
+     asks for and for guard B's e_t (`guard_inputs.e_t_vs_equal_weight`); this read never gates
+     them (the random control is gated by the monthly reads L1, L5 and L6, the equal-weight arm by
+     L5, L6 and L8). The revenue-surprise and 8-surprise-sd versions are not computed.
+  8. **Point in time.** Every decision on a session uses events dated before it and closes up to
+     the session before the event; perturbation tests change every bar and earnings row after a
+     cutoff and find every earlier fill bit-identical. Two registered uses of later data remain and
+     are disclosed, not changed: the split check (point "Split check" above) decides from the first
+     post-split event whether earlier events are dropped, and the split-adjusted price of item 2
+     uses the splits up to the last bar (as FMP's restated EPS does).
+  9. **Paper leg** (this file's "Honest data gaps": the paper leg uses the live estimate known
+     before each report). The `earnings_events` table is written with INSERT OR REPLACE, so it no
+     longer holds the pre-report estimate once the report is in. The sleeve builder therefore keeps
+     its own snapshot: each night it fetches the same FMP `/earnings` rows as the read and records,
+     for every report dated after the last finished session, its estimate
+     (`OUTPUT_DIR/lab_sleeves/l7_estimates/<symbol>.json`; updated while the report is ahead,
+     never after). From the group's paper start, an event's surprise uses that snapshot; an event
+     with no snapshot is left out of both arms. Events before the start (the trailing window and
+     the positions open on day one) keep FMP's rows, as in the backtest.
+  10. **Trading days.** The arms trade on any session their set changes (cadence "event"); the
+      builder writes a "no change" record for every other session, so a quiet day is never read as
+      a missing target.
+  11. **Start.** Unchanged: 2027-01-04 if the read is frozen before then and both arms pass the
+      gate, else the dates-move rule. The scheduler freezes the read on its first nightly pass
+      after this code is merged.

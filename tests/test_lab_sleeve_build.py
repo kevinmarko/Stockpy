@@ -452,7 +452,8 @@ def test_rehearsal_builds_every_arm_and_never_writes_under_lab_sleeves(lab, tmp_
                           exclusions=out / "lab_studies" / "lab_exclusions.txt", fetch=lab["fetch"],
                           vix_reader=lambda: VIX, facts_fetch=lambda s: facts.get(s, pd.DataFrame()),
                           fundamentals_reader=lambda syms: fund, sector_of=sectors)
-    assert set(summary["arms"]) == set(sb.ARMS)
+    # L7 and L8 join a rehearsal only with with_l7_l8 (FMP and EDGAR fetches).
+    assert set(summary["arms"]) == {sid for sid, a in sb.ARMS.items() if a.family not in ("l7", "l8")}
     assert all(v.get("n_names") for v in summary["arms"].values() if "n_names" in v)
     assert (scratch / "summary.json").exists()
     assert not (out / "lab_sleeves").exists()

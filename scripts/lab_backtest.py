@@ -2,10 +2,12 @@
 scripts/lab_backtest.py
 =======================
 Runs a paper lab study's pre-registered backtest (phase 1 of the paper lab)
-and prints its read. Four studies are built: L1 (risk-managed vs raw
+and prints its read. Six studies are built: L1 (risk-managed vs raw
 momentum, monthly), L3 (a sector-neutral quality composite vs the
-Multifactor rule, quarterly), and L5 and L6 (short-term reversal and low
-volatility, each against the shared equal-weight control). Steps 1 to 7 below are L1's; L3's differences
+Multifactor rule, quarterly), L5 and L6 (short-term reversal and low
+volatility, each against the shared equal-weight control), L7 (post-earnings
+drift, top surprises vs all reporters) and L8 (sector-neutral earnings yield
+vs the shared equal-weight control). Steps 1 to 7 below are L1's; L3's differences
 are listed after them.
 
 What it does, in order
@@ -87,11 +89,28 @@ which L8 and L9 will reuse; the shared random control is exploratory.
 * ``--coverage-only`` prints each arm's membership counts and name turnover
   and stops, before any return is computed (the plan's no-peeking rule).
 
-Studies L7 and L8 (``--study l7`` / ``--study l8``): coverage only
--------------------------------------------------------------------
-Only ``--coverage-only`` is built (lab plan PR 2); without it either study
-exits 1, "not built yet", before anything is fetched. Their return books are
-PR 4, after each coverage table is recorded in its study file.
+Studies L7 and L8 (``--study l7`` / ``--study l8``)
+---------------------------------------------------
+Coverage first (``--coverage-only``, lab plan PR 2), then the read (lab plan
+PR 4; how each rule is read is in the study files' dated notes of
+2026-11-30):
+
+* L7 read: ``validation/lab_events.py::l7_schedules``. Every usable event of
+  a universe name (a member of the latest monthly rebuild on or before its
+  date) with a close on the session before it is bought at the close of the
+  first session after its date and held 60 sessions (all_reporters);
+  top_surprise keeps only s > 0 at or above the 80th percentile of the
+  surprises of the 63 sessions up to and including the event's own. Both
+  equal weight, trading only when the set changes. d_t from the registered
+  2005-01-01 start. The arms are gated; the random and equal-weight controls
+  are exploratory (and give guard B's e_t).
+* L8 read: ``validation/lab_value.py::build_l8_books``. Quarterly, within
+  each sector peer group enter the top 20% by E/P, exit below the top 40%
+  (rounded, at least one), equal weight, against the shared monthly
+  ``lab/control/equal_weight``; both are gated. The share-class screen needs
+  FMP daily market values (``--mcap-cache``): a name whose share-count market
+  value is not within a factor of 1.25 of FMP's, or has no FMP value within
+  7 days, is not ranked.
 
 * L7 (``docs/experiments/l7_earnings_drift.md``, ``validation/lab_events.py``):
   FMP ``/earnings`` rows for every name ever in the monthly universe, read
@@ -209,7 +228,13 @@ DEFAULT_STARTS = {"l1": "2005-01-01", "l3": "2009-01-01", "l5": "2005-01-01", "l
 #: Studies with a ``--coverage-only`` pass (no returns computed).
 COVERAGE_STUDIES = ("l3", "l5", "l6", "l7", "l8")
 #: Studies whose return books are not built yet: only ``--coverage-only`` runs.
-COVERAGE_ONLY_STUDIES = ("l7", "l8")
+#: Empty since lab plan PR 4 built L7's and L8's books.
+COVERAGE_ONLY_STUDIES: Tuple[str, ...] = ()
+#: L7's backtest start, fixed by its coverage pass (l7_earnings_drift.md, dated
+#: note of 2026-11-27: "the backtest start is fixed by the 80% rule: 2005-01-01").
+L7_STUDY_START = lab_events.L7BookParams().study_start
+#: L8's comparison starts at its first fill on or after this day (l8_value.md).
+L8_STUDY_START = lab_value.L8Params().study_start
 # --- L9 (the random-strategy lottery): registered separately so the other
 # studies' entries above stay untouched. A benchmark only: no L9 strategy is
 # ever a sleeve or a paper arm.
@@ -242,6 +267,8 @@ FactsFetcher = Callable[[str], pd.DataFrame]
 EventsFetcher = Callable[[str], Optional[List[Dict[str, Any]]]]
 #: One symbol's trimmed EDGAR company facts (``{}`` when none came back).
 ValueFactsFetcher = Callable[[str], Dict[str, Any]]
+#: One symbol's FMP market value rows; ``None`` when the fetch failed.
+MarketCapFetcher = Callable[[str, str, str], Optional[List[Dict[str, Any]]]]
 
 
 # ---------------------------------------------------------------------------
@@ -969,6 +996,19 @@ def edgar_fetch_value_facts(symbol: str) -> Dict[str, Any]:
     return lab_value.trim_companyfacts(ef.fetch_companyfacts(cik))
 
 
+def fmp_fetch_market_caps(symbol: str, start: str, end: str) -> Optional[List[Dict[str, Any]]]:
+    """One symbol's FMP daily market values, ``start`` to ``end``
+    (``fmp_client.historical_market_cap``, the shared client). ``None`` when
+    the fetch failed (retried next run); ``[]`` when FMP lists none."""
+    from data import fmp_client
+
+    try:
+        return fmp_client.historical_market_cap(symbol, from_date=start, to_date=end)
+    except Exception as exc:  # noqa: BLE001 -- per-symbol dead-letter
+        logger.warning("no FMP market values for %s: %s", symbol, exc)
+        return None
+
+
 def load_symbol_cache(symbols: Sequence[str], fetch: Callable[[str], Any], cache: Optional[Path], *,
                       kind: str, as_of: Optional[str], keep: Callable[[Any], bool]) -> Dict[str, Any]:
     """Per-symbol fetch results for ``symbols``, from ``cache`` when it holds
@@ -1017,31 +1057,36 @@ def load_symbol_cache(symbols: Sequence[str], fetch: Callable[[str], Any], cache
 
 
 def l8_universe(data: Dict[str, Any], exclusions: Iterable[str], exclusions_sha: Optional[str],
-                rule: UniverseRule = UniverseRule()) -> Dict[str, Any]:
+                rule: UniverseRule = UniverseRule(), *, extra_sessions: Iterable[Any] = (),
+                results_out: Optional[Dict[pd.Timestamp, Any]] = None) -> Dict[str, Any]:
     """L8's calendar, quarterly signal days (last session of March, June,
-    September and December) and point-in-time universe."""
-    adj = data["adj_close"]
-    if CALENDAR_SYMBOL not in adj.columns or adj[CALENDAR_SYMBOL].dropna().empty:
-        raise RuntimeError("SPY bars are missing; they are the trading calendar")
-    calendar = pd.DatetimeIndex(adj[CALENDAR_SYMBOL].dropna().index)
+    September and December) and point-in-time universe. ``extra_sessions`` as
+    in :func:`lab_calendar` (the live builder's next session, no prices)."""
+    calendar = lab_calendar(data, extra_sessions)
     first_ok = calendar[min(len(calendar) - 1, rule.window)]
     signals = lab_books.month_end_signal_days(calendar, months=lab_value.REBALANCE_MONTHS, start=first_ok)
     universe, diag = lab_books.pit_universe(
         data["raw_close"], data["raw_volume"], calendar, signals,
-        rule=rule, exclusions=exclusions, exclusions_sha256=exclusions_sha,
+        rule=rule, exclusions=exclusions, exclusions_sha256=exclusions_sha, results_out=results_out,
     )
     members = sorted({m for v in universe.values() for m in v})
     return {"calendar": calendar, "signals": signals, "universe": universe, "diagnostics": diag,
             "members": members, "rule": rule, "exclusions_sha256": exclusions_sha}
 
 
-def run_l7_coverage(data: Dict[str, Any], u: Dict[str, Any],
-                    events_by_symbol: Dict[str, Optional[List[Dict[str, Any]]]],
+def last_bar_day(data: Dict[str, Any]) -> pd.Timestamp:
+    """The last session with a SPY bar (the live builder's calendar may end
+    with one more session that has no prices)."""
+    return pd.Timestamp(data["adj_close"][CALENDAR_SYMBOL].dropna().index.max())
+
+
+def l7_event_inputs(data: Dict[str, Any], u: Dict[str, Any],
+                    events_by_symbol: Mapping[str, Optional[List[Dict[str, Any]]]],
                     params: lab_events.L7Params = lab_events.L7Params()) -> Dict[str, Any]:
-    """L7's coverage pass: usable events, the split check, coverage by year
-    and the registered window. No book, no return."""
+    """L7's usable events as the coverage pass reads them (registered rules,
+    the split check and its cutoffs), dated no later than the last bar."""
     cal = u["calendar"]
-    as_of = pd.Timestamp(cal[-1])
+    as_of = last_bar_day(data)
     members = [m for m in u["members"]]
     fetched = {s: events_by_symbol.get(s) for s in members if events_by_symbol.get(s) is not None}
     es = lab_events.usable_events(fetched, as_of=as_of, params=params)
@@ -1050,6 +1095,18 @@ def run_l7_coverage(data: Dict[str, Any], u: Dict[str, Any],
                                    params.split_threshold)
     split_rows, cutoffs = lab_events.split_check(es.usable, splits)
     es = lab_events.apply_split_cutoffs(es, cutoffs)
+    return {"as_of": as_of, "members": members, "fetched": fetched, "event_set": es,
+            "split_rows": split_rows, "cutoffs": cutoffs}
+
+
+def run_l7_coverage(data: Dict[str, Any], u: Dict[str, Any],
+                    events_by_symbol: Dict[str, Optional[List[Dict[str, Any]]]],
+                    params: lab_events.L7Params = lab_events.L7Params()) -> Dict[str, Any]:
+    """L7's coverage pass: usable events, the split check, coverage by year
+    and the registered window. No book, no return."""
+    inp = l7_event_inputs(data, u, events_by_symbol, params)
+    as_of, members, fetched, es = inp["as_of"], inp["members"], inp["fetched"], inp["event_set"]
+    split_rows, cutoffs = inp["split_rows"], inp["cutoffs"]
     usable = es.usable
     table = lab_events.coverage_by_year(usable, u["universe"], end=as_of)
     first = usable.groupby("symbol")["event_date"].min() if not usable.empty else pd.Series(dtype="datetime64[ns]")
@@ -1083,12 +1140,16 @@ def run_l7_coverage(data: Dict[str, Any], u: Dict[str, Any],
 
 def run_l8_coverage(data: Dict[str, Any], u: Dict[str, Any], facts: Dict[str, Any], sector_of: Dict[str, str], *,
                     peer_groups_fn: Optional[Callable[..., Any]] = None,
-                    params: lab_value.L8Params = lab_value.L8Params()) -> Dict[str, Any]:
+                    params: lab_value.L8Params = lab_value.L8Params(),
+                    market_caps: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """L8's coverage pass: E/P status per name per quarterly signal day, by
-    year and by sector. No book, no return."""
+    year and by sector. No book, no return. With ``market_caps`` (FMP rows or
+    series per symbol) the share-class screen of 2026-11-30 is applied."""
     cal = u["calendar"]
+    mcaps = None if market_caps is None else {s: lab_value.market_cap_series(v) for s, v in market_caps.items()}
     rows = lab_value.l8_coverage(data["raw_close"].reindex(cal), data["adj_close"].reindex(cal), u["universe"],
-                                 facts, sector_of, params=params, peer_groups_fn=peer_groups_fn)
+                                 facts, sector_of, params=params, peer_groups_fn=peer_groups_fn,
+                                 market_caps=mcaps)
     return {
         "study": STUDY_FILES["l8"],
         "coverage_only": True,
@@ -1097,12 +1158,191 @@ def run_l8_coverage(data: Dict[str, Any], u: Dict[str, Any], facts: Dict[str, An
         "value_by_sector": lab_value.coverage_by_sector(rows),
         "multi_class_names": sorted({n for r in rows for n in r["multi_class_names"]}),
         "ifrs_no_dei_names": sorted({n for r in rows for n in r["ifrs_no_dei_names"]}),
+        "mv_mismatch_names": sorted({n for r in rows for n in r.get("mv_mismatch_names", ())}),
+        "share_class_screen": ("FMP market-value cross-check, factor " + f"{params.mv_band:g}"
+                               if market_caps is not None else "not applied"),
         "coverage_by_rebalance": rows,
         "sectors": _sector_coverage(u["members"], sector_of),
         "l8_inputs": {"edgar_symbols_with_facts": int(sum(1 for f in facts.values() if f))},
         "params": asdict(params),
         "universe": _universe_block(u),
     }
+
+
+def _comparison_start(books: Sequence["lab_books.BookResult"], calendar: pd.DatetimeIndex,
+                      floor: str) -> Optional[pd.Timestamp]:
+    """The first session on or after ``floor`` on which every book has started."""
+    starts = [b.start for b in books]
+    if any(st is None for st in starts):
+        return None
+    cal = pd.DatetimeIndex(calendar)
+    after = cal[cal >= pd.Timestamp(floor)]
+    if not len(after):
+        return None
+    return max([pd.Timestamp(after[0])] + [pd.Timestamp(st) for st in starts])
+
+
+def run_l7(data: Dict[str, Any], u: Dict[str, Any],
+           events_by_symbol: Mapping[str, Optional[List[Dict[str, Any]]]], cost_model: Any, *,
+           seed: int = lab_stats.DEFAULT_SEED, n_draws: int = lab_stats.DEFAULT_N_DRAWS,
+           gate: Optional[Callable[..., Dict[str, Any]]] = None,
+           guard_start: Optional[pd.Timestamp] = None,
+           params: lab_events.L7Params = lab_events.L7Params(),
+           book_params: lab_events.L7BookParams = lab_events.L7BookParams()) -> Dict[str, Any]:
+    """L7's books and read (``docs/experiments/l7_earnings_drift.md``):
+    top_surprise against all_reporters, net daily, from the registered
+    2005-01-01 start. The shared random and equal-weight controls are built
+    for the exploratory comparisons (never gated here: the random control's
+    gate is read from the monthly reads L1, L5 and L6 only, and the
+    equal-weight arm's from L5, L6 and L8)."""
+    cal = u["calendar"]
+    inp = l7_event_inputs(data, u, events_by_symbol, params)
+    es = inp["event_set"]
+    usable = es.usable
+    closes = data["adj_close"].reindex(cal)
+    raw = data["raw_close"].reindex(cal)
+    built = lab_events.l7_schedules(usable, raw, closes, u["universe"], params=book_params,
+                                    split_threshold=params.split_threshold)
+    sch = built["schedules"]
+    books: Dict[str, lab_books.BookResult] = {
+        arm: lab_books.simulate_book(arm, closes, sch[arm], cost_model, SLEEVE_CASH, raw)
+        for arm in ("all_reporters", "top_surprise")}
+    books["control"] = lab_books.simulate_book("control", closes, lab_price_books.random_schedule(cal, u["universe"]),
+                                               cost_model, SLEEVE_CASH, raw)
+    books["equal_weight"] = lab_books.simulate_book(
+        "equal_weight", closes, lab_price_books.equal_weight_schedule(cal, u["universe"]), cost_model,
+        SLEEVE_CASH, raw)
+    t0 = _comparison_start([books["top_surprise"], books["all_reporters"]], cal, book_params.study_start)
+    sub0 = max(pd.Timestamp(SUBPERIOD_START), t0) if t0 is not None else None
+    table = lab_events.coverage_by_year(usable, u["universe"], end=inp["as_of"])
+    window = lab_events.window_start(table, end=inp["as_of"], params=params)
+    ev = built["events"]
+    report: Dict[str, Any] = {
+        "study": STUDY_FILES["l7"],
+        "labels": {"treatment": "top_surprise", "control": "all_reporters"},
+        "control_sleeve_id": "lab/l7_earnings_drift/all_reporters",
+        "primary": "d_t = top_surprise - all_reporters, net daily return",
+        "comparison_start": str(t0.date()) if t0 is not None else None,
+        "registered_start": book_params.study_start,
+        "window_recomputed": window,
+        "window_matches_registered": window.get("start_date") == book_params.study_start,
+        "params": asdict(params),
+        "book_params": asdict(book_params),
+        "universe": _universe_block(u),
+        "events": {
+            "rows": int(len(es.rows)),
+            "usable": int(len(usable)),
+            "split_flagged": sorted(inp["cutoffs"]),
+            "by_status": {st: int((ev["status"] == st).sum()) if len(ev) else 0
+                          for st in lab_events.EVENT_STATUSES},
+            "top_surprise": int(ev["top_surprise"].sum()) if len(ev) and "top_surprise" in ev else 0,
+            "holding_intervals": built["intervals"],
+        },
+        "events_by_year": built["events_by_year"],
+        "drops_by_year": es.drops_by_year(),
+    }
+    if t0 is None:
+        report["primary_read"] = {"d_t": {"reason": "unavailable: an arm never held a name"}, "years": None,
+                                  "rho": None, "detectable_sharpe_gain": None, "sharpe_treatment": None,
+                                  "sharpe_control": None, "max_drawdown_treatment": None,
+                                  "max_drawdown_control": None}
+        report["subperiod_2015"] = {"d_t": {}}
+        return report
+    report.update({
+        "primary_read": compare(books["top_surprise"].returns, books["all_reporters"].returns, t0, seed, n_draws),
+        "subperiod_2015": compare(books["top_surprise"].returns, books["all_reporters"].returns, sub0, seed, n_draws),
+        "exploratory": {
+            "gross_d_t": compare(books["top_surprise"].gross_returns, books["all_reporters"].gross_returns, t0,
+                                 seed, n_draws),
+            "top_surprise_vs_control": compare(books["top_surprise"].returns, books["control"].returns, t0,
+                                               seed, n_draws),
+            "all_reporters_vs_control": compare(books["all_reporters"].returns, books["control"].returns, t0,
+                                                seed, n_draws),
+            "top_surprise_vs_equal_weight": compare(books["top_surprise"].returns,
+                                                    books["equal_weight"].returns, t0, seed, n_draws),
+            "all_reporters_vs_equal_weight": compare(books["all_reporters"].returns,
+                                                     books["equal_weight"].returns, t0, seed, n_draws),
+            "revenue_surprise_version": "not computed: exploratory, not built in lab plan PR 4",
+            "surprise_scaled_by_8_quarter_sd": "not computed: exploratory, not built in lab plan PR 4",
+        },
+        "arms": {k: b.summary(t0) for k, b in books.items()},
+        "guard_inputs": {"e_t_vs_equal_weight": equal_weight_guard_input(
+            books["top_surprise"], books["equal_weight"], t0, guard_start, seed=seed, n_draws=n_draws)},
+    })
+    if gate is not None:
+        report["gate"] = {arm: gate(books[arm], t0) for arm in ("top_surprise", "all_reporters")}
+    return report
+
+
+def run_l8(data: Dict[str, Any], u: Dict[str, Any], ew_universe: Dict[str, Any], facts: Dict[str, Any],
+           market_caps: Mapping[str, Any], sector_of: Dict[str, str], cost_model: Any, *,
+           seed: int = lab_stats.DEFAULT_SEED, n_draws: int = lab_stats.DEFAULT_N_DRAWS,
+           gate: Optional[Callable[..., Dict[str, Any]]] = None,
+           peer_groups_fn: Optional[Callable[..., Any]] = None,
+           guard_start: Optional[pd.Timestamp] = None,
+           params: lab_value.L8Params = lab_value.L8Params()) -> Dict[str, Any]:
+    """L8's books and read (``docs/experiments/l8_value.md``): cheap (quarterly,
+    sector-neutral E/P band, with the share-class screen) against the shared
+    monthly ``lab/control/equal_weight``. Both arms are gated (rule 4: the
+    group trades only if both pass); the random control is exploratory."""
+    cal = u["calendar"]
+    mcaps = {s: lab_value.market_cap_series(v) for s, v in market_caps.items()}
+    closes = data["adj_close"].reindex(cal)
+    raw = data["raw_close"].reindex(cal)
+    built = lab_value.build_l8_books(raw, closes, u["universe"], facts, sector_of, mcaps, cost_model,
+                                     sleeve_cash=SLEEVE_CASH, params=params, peer_groups_fn=peer_groups_fn)
+    books: Dict[str, lab_books.BookResult] = dict(built["books"])
+    books["equal_weight"] = equal_weight_book(data, ew_universe, cost_model)
+    ecal = ew_universe["calendar"]
+    books["control"] = lab_books.simulate_book(
+        "control", data["adj_close"].reindex(ecal), lab_price_books.random_schedule(ecal, ew_universe["universe"]),
+        cost_model, SLEEVE_CASH, data["raw_close"].reindex(ecal))
+    t0 = built["comparison_start"]
+    sub0 = max(pd.Timestamp(SUBPERIOD_START), t0) if t0 is not None else None
+    rows = lab_value.l8_coverage(raw, closes, u["universe"], facts, sector_of, params=params,
+                                 peer_groups_fn=peer_groups_fn, market_caps=mcaps)
+    report: Dict[str, Any] = {
+        "study": STUDY_FILES["l8"],
+        "labels": {"treatment": "cheap", "control": "equal_weight"},
+        "control_sleeve_id": lab_price_books.EQUAL_WEIGHT_SLEEVE_ID,
+        "primary": "d_t = cheap - equal_weight, net daily return",
+        "comparison_start": str(t0.date()) if t0 is not None else None,
+        "params": asdict(params),
+        "universe": _universe_block(u),
+        "equal_weight_universe": _universe_block(ew_universe),
+        "value_coverage": lab_value.coverage_by_year(rows),
+        "value_by_sector": lab_value.coverage_by_sector(rows),
+        "mv_mismatch_names": sorted({n for r in rows for n in r.get("mv_mismatch_names", ())}),
+        "share_class_screen": f"FMP market-value cross-check, factor {params.mv_band:g} (l8_value.md, 2026-11-30)",
+        "selection_log": built["log"],
+        "sectors": _sector_coverage(u["members"], sector_of),
+    }
+    if t0 is None or books["equal_weight"].start is None or books["equal_weight"].start > t0:
+        report["primary_read"] = {"d_t": {"reason": "unavailable: cheap never held a name from 2010, or the "
+                                                    "equal-weight arm was not invested by then"},
+                                  "years": None, "rho": None, "detectable_sharpe_gain": None,
+                                  "sharpe_treatment": None, "sharpe_control": None,
+                                  "max_drawdown_treatment": None, "max_drawdown_control": None}
+        report["subperiod_2015"] = {"d_t": {}}
+        return report
+    report.update({
+        "primary_read": compare(books["cheap"].returns, books["equal_weight"].returns, t0, seed, n_draws),
+        "subperiod_2015": compare(books["cheap"].returns, books["equal_weight"].returns, sub0, seed, n_draws),
+        "exploratory": {
+            "gross_d_t": compare(books["cheap"].gross_returns, books["equal_weight"].gross_returns, t0, seed,
+                                 n_draws),
+            "cheap_vs_control": compare(books["cheap"].returns, books["control"].returns, t0, seed, n_draws),
+            "fcf_yield_version": "not computed: exploratory, needs capex facts not in the cache",
+            "book_to_market": "not computed: exploratory, not built in lab plan PR 4",
+            "overlap_with_l3_quality": "not computed: needs L3's books, which this run does not build",
+        },
+        "arms": {k: b.summary(t0) for k, b in books.items()},
+        "guard_inputs": {"e_t_vs_equal_weight": equal_weight_guard_input(
+            books["cheap"], books["equal_weight"], t0, guard_start, seed=seed, n_draws=n_draws)},
+    })
+    if gate is not None:
+        report["gate"] = {arm: gate(books[arm], t0) for arm in ("cheap", "equal_weight")}
+    return report
 
 
 def events_coverage_lines(report: Dict[str, Any]) -> List[str]:
@@ -1147,7 +1387,8 @@ def value_coverage_lines(report: Dict[str, Any]) -> List[str]:
     heads = {"ranked": "ranked", "with_sector": "sector", "negative_ep": "neg E/P", "error": "error",
              "no_facts": "no facts", "multi_class": "multi-cls", "ifrs_no_dei_shares": "IFRS no dei",
              "no_net_income": "no NI", "stale_net_income": "stale NI", "no_shares": "no shares",
-             "stale_shares": "stale sh", "no_split_data": "no split", "no_price": "no price", "ok": "has E/P"}
+             "stale_shares": "stale sh", "no_split_data": "no split", "no_price": "no price",
+             "no_mv_check": "no MV chk", "mv_mismatch": "MV mismatch", "ok": "has E/P"}
     cols = ("ranked", "with_sector", "negative_ep") + lab_value.STATUSES
     lines = [f"Study {report['study']}: E/P coverage by year (no returns computed; share of members)",
              "year  " + "  ".join(f"{heads.get(c, c):>11}" for c in cols)]
@@ -1158,7 +1399,9 @@ def value_coverage_lines(report: Dict[str, Any]) -> List[str]:
         lines.append(f"  {r['sector']}: {r['member_rebalances']}, {_fmt(r['ranked'], pct=True)}, "
                      f"{r['multi_class']}, {r['ifrs_no_dei_shares']}")
     lines.append(f"Not ranked in this PR: {len(report['multi_class_names'])} multi-class filers, "
-                 f"{len(report['ifrs_no_dei_names'])} IFRS filers without a dei share count")
+                 f"{len(report['ifrs_no_dei_names'])} IFRS filers without a dei share count, "
+                 f"{len(report.get('mv_mismatch_names') or [])} names whose share-count market value "
+                 f"disagreed with FMP's (share-class screen: {report.get('share_class_screen', 'not applied')})")
     s = report["sectors"]
     lines.append(f"Names ever in the universe: {s['names']}, with a sector label: {s['with_sector']}")
     u = report["universe"]
@@ -1517,6 +1760,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="l3, l8: pickle to reuse EDGAR facts across runs (one file per study)")
     p.add_argument("--events-cache", type=Path, default=None,
                    help="l7: pickle to reuse FMP /earnings rows across runs (never the earnings_events table)")
+    p.add_argument("--mcap-cache", type=Path, default=None,
+                   help="l8: pickle to reuse FMP daily market values (the share-class screen) across runs")
     p.add_argument("--coverage-only", action="store_true",
                    help="l3: print each input's coverage by year; l5, l6, l9: print each arm's membership "
                         "counts and name turnover; l7: usable-event coverage and the backtest window; "
@@ -1536,7 +1781,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] = None,
          harness_cls: Any = None, cost_model: Any = None, facts_fetch: Optional[FactsFetcher] = None,
          sector_of: Optional[Dict[str, str]] = None, peer_groups_fn: Optional[Callable[..., Any]] = None,
-         events_fetch: Optional[EventsFetcher] = None, value_facts_fetch: Optional[ValueFactsFetcher] = None) -> int:
+         events_fetch: Optional[EventsFetcher] = None, value_facts_fetch: Optional[ValueFactsFetcher] = None,
+         mcap_fetch: Optional[MarketCapFetcher] = None) -> int:
     args = build_parser().parse_args(argv)
     args.start = args.start or DEFAULT_STARTS[args.study]
     end_given = args.end is not None
@@ -1617,15 +1863,28 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
             events = load_symbol_cache(u["members"], events_fetch or fmp_fetch_events, args.events_cache,
                                        kind="fmp_earnings_rows", as_of=args.end,
                                        keep=lambda rows: rows is not None)
-            report = run_l7_coverage(data, u, events)
+            if args.coverage_only:
+                report = run_l7_coverage(data, u, events)
+            else:
+                report = run_l7(data, u, events, cost_model, n_draws=args.n_draws, gate=gate,
+                                guard_start=guard_start)
         elif args.study == "l8":
             u = l8_universe(data, exclusions, ex_sha)
             facts = load_symbol_cache(u["members"], value_facts_fetch or edgar_fetch_value_facts,
                                       args.facts_cache, kind="edgar_l8_value_facts", as_of=args.end,
                                       keep=bool)
-            report = run_l8_coverage(data, u, facts,
-                                     sector_of if sector_of is not None else default_sector_map(),
-                                     peer_groups_fn=peer_groups_fn)
+            mfetch = mcap_fetch or fmp_fetch_market_caps
+            mcaps = load_symbol_cache(u["members"], lambda sym: mfetch(sym, args.start, args.end),
+                                      args.mcap_cache, kind="fmp_market_caps", as_of=args.end,
+                                      keep=lambda rows: rows is not None)
+            sectors = sector_of if sector_of is not None else default_sector_map()
+            if args.coverage_only:
+                report = run_l8_coverage(data, u, facts, sectors, peer_groups_fn=peer_groups_fn,
+                                         market_caps=mcaps)
+            else:
+                report = run_l8(data, u, price_universe(data, exclusions, ex_sha), facts, mcaps, sectors,
+                                cost_model, n_draws=args.n_draws, gate=gate, peer_groups_fn=peer_groups_fn,
+                                guard_start=guard_start)
         elif args.study == "l9":
             u = price_universe(data, exclusions, ex_sha)
             group_windows = lottery_group_windows(output_dir)

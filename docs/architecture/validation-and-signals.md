@@ -100,3 +100,18 @@ complete), `lab_books.pit_universe` (now with `results_out`, each day's `Univers
 dated snapshot), and the `schedules` that `lab_books.build_l1_books` and
 `lab_quality.build_l3_books` now also return (the fill-day weights they already simulated). No
 frozen read changes. Parity and lookahead tests: `tests/test_lab_sleeve_build.py`.
+
+**L7 and L8 books (lab plan PR 4, 2026-11-30).** `lab_events.py::l7_schedules` (usable FMP
+`/earnings` events of universe members, surprise over the split-adjusted close of the session before
+the report, entry the session after, 60-session holds with restarts, top_surprise = s > 0 at or
+above the trailing 63-session 80th percentile; equal weight reset only when the set changes) and
+`lab_value.py::l8_schedules` / `build_l8_books` (quarterly E/P, banded 20/40 within each
+`sector_peer_groups` group, rounded half up, with the share-class screen: the filing-count market
+value must be within a factor of 1.25 of FMP's `/historical-market-capitalization` value,
+`data/fmp_client.py::historical_market_cap`, else `mv_mismatch` / `no_mv_check`). Runner:
+`scripts/lab_backtest.py::run_l7` / `run_l8` (`--mcap-cache` for L8's FMP values); the scheduler
+passes it as `l8_mcaps_<end>.pkl`. The scheduler now writes a group's `"<group> frozen"` guard-log
+line (its read date) in the pass that froze the read, independent of L9's window. Live: families
+`l7` (cadence `event`, "no change" target records, pre-event estimate snapshots under
+`OUTPUT_DIR/lab_sleeves/l7_estimates/`) and `l8` (quarterly) in `scripts/lab_sleeve_build.py`.
+Rules: the 2026-11-30 notes in `docs/experiments/l7_earnings_drift.md` and `l8_value.md`.

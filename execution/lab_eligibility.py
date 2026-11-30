@@ -81,11 +81,11 @@ DISAGREEMENTS_FILE = "disagreements.jsonl"
 EQUAL_WEIGHT_FILE = "control_equal_weight.json"
 RANDOM_FILE = "control_random.json"
 
-#: Groups with a live target builder in C1 (``scripts/lab_sleeve_build.py``).
-#: L2 and L4 have no code; L7 and L8 have no return books yet (lab plan PR 4);
-#: L9 is backtest only. A group outside this set is never decided here.
+#: Groups with a live target builder (``scripts/lab_sleeve_build.py``). L2 and
+#: L4 have no code; L9 is backtest only. L7 and L8 joined with lab plan PR 4
+#: (their books). A group outside this set is never decided here.
 LIVE_GROUPS: Tuple[str, ...] = ("l1_momentum", "l3_quality", "l5_short_term_reversal",
-                                "l6_low_volatility")
+                                "l6_low_volatility", "l7_earnings_drift", "l8_value")
 
 #: The gate key a read uses for each shared control (lab_README "six places"
 #: item 5: in a read, ``control`` is ``lab/control/random``).
@@ -93,10 +93,13 @@ EQUAL_WEIGHT_GATE_KEY = "equal_weight"
 RANDOM_GATE_KEY = "control"
 
 #: The reads whose ``gate.equal_weight`` judges the shared equal-weight arm:
-#: every read whose primary control it is (L8 once its book exists).
+#: every read whose primary control it is. L7's read builds the arm for its
+#: exploratory comparisons but never gates it.
 EQUAL_WEIGHT_GATE_READS: Tuple[str, ...] = ("l5_short_term_reversal", "l6_low_volatility", "l8_value")
 #: The reads that build the MONTHLY random book (rule 5, "drawn each month").
-#: L3's read builds a quarterly one under the same key, so it is not counted.
+#: L3's read builds a quarterly one under the same key, so it is not counted;
+#: L7's and L8's reads build the monthly book for exploratory comparisons only
+#: and never gate it (no ``gate.control`` key).
 RANDOM_GATE_READS: Tuple[str, ...] = ("l1_momentum", "l5_short_term_reversal", "l6_low_volatility")
 #: The stock groups the random control is a sanity floor for (rule 5; L4 trades
 #: ETFs, L9 is backtest only).

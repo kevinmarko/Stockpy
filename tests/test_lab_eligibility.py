@@ -37,6 +37,8 @@ ARMS = {
     "l3_quality": ("multifactor", "quality"),
     "l5_short_term_reversal": ("losers",),
     "l6_low_volatility": ("low_vol",),
+    "l7_earnings_drift": ("all_reporters", "top_surprise"),
+    "l8_value": ("cheap",),
 }
 
 
@@ -54,9 +56,11 @@ def freeze(out: Path, group: str, gate: dict, *, frozen_on: str = "2026-12-10T08
 
 def all_pass(group: str, **over):
     g = {a: _gate() for a in ARMS[group]}
-    if group in ("l5_short_term_reversal", "l6_low_volatility"):
+    if group in ("l5_short_term_reversal", "l6_low_volatility", "l8_value"):
         g["equal_weight"] = _gate()
-    if group != "l3_quality":
+    if group in ("l7_earnings_drift", "l8_value"):
+        pass  # their reads never gate the random control (lab plan PR 4)
+    elif group != "l3_quality":
         g["control"] = _gate()
     else:
         g["control"] = _gate(False)  # L3's quarterly random book: never counted for lab/control/random
@@ -306,10 +310,40 @@ def test_missing_paper_start_decides_nothing(out):
 
 
 def test_groups_without_a_live_builder_are_never_decided(out):
-    freeze(out, "l8_value", {"cheap": _gate(), "equal_weight": _gate()})
-    freeze(out, "l7_earnings_drift", {"top_surprise": _gate(), "all_reporters": _gate()})
+    # L2 and L4 have no runner; a stray read for them is never decided.
+    freeze(out, "l2_ml_ranker", {"gbm": _gate(), "blend": _gate()})
     decide(out)
-    assert not le.group_path(out, "l8_value").exists() and not le.group_path(out, "l7_earnings_drift").exists()
+    assert not le.group_path(out, "l2_ml_ranker").exists()
+
+
+def test_l7_trades_when_both_its_arms_pass_and_never_on_one(out):
+    # Lab plan PR 4: L7 is decided on its own two arms (its primary control is
+    # all_reporters, an arm of its own).
+    freeze(out, "l7_earnings_drift", all_pass("l7_earnings_drift"))
+    decide(out)
+    r = rec(out, "l7_earnings_drift")
+    assert r["trades"] is True and r["start"] == "2027-01-04"
+    assert r["sleeves"] == {"all_reporters": "lab/l7_earnings_drift/all_reporters",
+                            "top_surprise": "lab/l7_earnings_drift/top_surprise"}
+    out2 = out.parent / "out2"
+    freeze(out2, "l7_earnings_drift", all_pass("l7_earnings_drift", all_reporters=_gate(False)))
+    decide(out2)
+    r2 = rec(out2, "l7_earnings_drift")
+    assert r2["trades"] is False and "all_reporters" in r2["reason"]
+
+
+def test_l8_needs_cheap_and_the_shared_equal_weight_arm(out):
+    freeze(out, "l8_value", all_pass("l8_value", equal_weight=_gate(False)))
+    decide(out)
+    r = rec(out, "l8_value")
+    assert r["trades"] is False and "lab/control/equal_weight" in r["reason"]
+    ew = json.loads((le.eligibility_dir(out) / le.EQUAL_WEIGHT_FILE).read_text())
+    assert ew["gate_passes"] is False and [u["read"] for u in ew["reads"]] == ["l8_value"]
+    out2 = out.parent / "out2"
+    freeze(out2, "l8_value", all_pass("l8_value"))
+    decide(out2)
+    assert rec(out2, "l8_value")["trades"] is True
+    assert le.trading_sleeves(out2)["lab/l8_value/cheap"].start == PAPER_START
 
 
 def test_the_module_never_imports_scripts():
