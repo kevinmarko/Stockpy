@@ -21,6 +21,9 @@ book replaced at each monthly fill.
 
 No lookahead
 ------------
+* Book-to-market (amendment of 2026-11-30, item 1) is EDGAR book equity filed
+  by s over L8's market value (EDGAR shares filed by s, the split factor, the
+  as-traded close on s itself): :func:`book_to_market_asof`.
 * Features at signal day s read closes on or before s, fundamentals rows
   reported and written on or before s, and EDGAR ratio rows filed on or
   before s.
@@ -43,6 +46,7 @@ and freezes nothing, and the sleeve builder writes no target.
 """
 from __future__ import annotations
 
+import hashlib
 import math
 import warnings
 from dataclasses import asdict, dataclass
@@ -74,7 +78,9 @@ __all__ = [
     "price_features",
     "label_returns",
     "book_to_market_asof",
-    "book_to_market_by_day",
+    "book_to_market_frame",
+    "market_value_asof",
+    "trim_l2_companyfacts",
     "build_panel",
     "blend_scores",
     "retrain_days",
@@ -88,6 +94,9 @@ __all__ = [
     "missing_return_bars",
     "build_l2_books",
     "coverage_by_year",
+    "coverage_floor",
+    "lightgbm_version",
+    "missing_fundamentals_summary",
 ]
 
 #: The seven registered features, in the model's column order.
@@ -123,8 +132,15 @@ class L2Params:
     vol_window: int = 126
     vol_min_returns: int = 100
     max_min_returns: int = 15
-    #: A fundamentals report older than this on the signal day is missing (L3's rule).
+    #: An EDGAR book-equity or share filing older than this on the signal day is
+    #: missing (L3's and L8's rule).
     bm_max_age_days: int = 400
+    #: Amendment item 3 (2026-11-30): in every walk-forward year the mean share of
+    #: universe members with a finite B/M, and with a finite quality score, must be
+    #: at least this, or the read refuses to freeze (1 - top_frac: the names missing
+    #: a feature can never fill an arm's whole book on their own).
+    bm_coverage_floor: float = 0.80
+    quality_coverage_floor: float = 0.80
     #: The first panel month end is on or after this (EDGAR facts are reliable from 2010).
     panel_start: str = "2010-01-01"
     #: The first walk-forward fill is on or after this (the book held in January 2017).
@@ -285,51 +301,156 @@ def label_returns(closes: pd.DataFrame, signal_days: Sequence[pd.Timestamp],
     return labels, ends
 
 
-def book_to_market_asof(rows: Optional[pd.DataFrame], day: pd.Timestamp, max_age_days: int = 400) -> float:
-    """Item 5: 1 / ``pb_ratio`` of the latest visible fundamentals row
-    (``lab_quality.visible_reports``), NaN when there is none, it is older
-    than ``max_age_days``, or ``pb_ratio`` is not a finite positive number."""
-    if rows is None or rows.empty or "pb_ratio" not in rows.columns:
-        return float("nan")
-    day = pd.Timestamp(day)
-    rep = lab_quality.visible_reports(rows, day)
-    if rep.empty:
-        return float("nan")
-    last = rep.iloc[-1]
-    if (day - pd.Timestamp(last["report_date"])).days > int(max_age_days):
-        return float("nan")
-    pb = pd.to_numeric(last.get("pb_ratio"), errors="coerce")
-    try:
-        pb = float(pb)
-    except (TypeError, ValueError):
-        return float("nan")
-    if not math.isfinite(pb) or pb <= 0:
-        return float("nan")
-    return 1.0 / pb
+#: The EDGAR concepts L2 keeps from a companyfacts payload: L3's quality
+#: concepts (both taxonomies), book equity, and L8's share counts.
+L2_EQUITY_CONCEPTS: Tuple[Tuple[str, str], ...] = (
+    ("us-gaap", "StockholdersEquity"),
+    ("ifrs-full", "EquityAttributableToOwnersOfParent"),
+)
+#: One status per name per signal day for book-to-market, the first that applies.
+BM_STATUSES: Tuple[str, ...] = ("error", "no_facts", "multi_class", "ifrs_no_dei_shares", "no_equity",
+                                "stale_equity", "no_shares", "stale_shares", "no_split_data", "no_price", "ok")
 
 
-def book_to_market_by_day(rows: Optional[pd.DataFrame], days: Sequence[pd.Timestamp],
-                          max_age_days: int = 400) -> np.ndarray:
-    """:func:`book_to_market_asof` for many days at once (the same rule, the
-    same row: the last row in (report date, write date) order that was
-    reported and written by the day; a test pins the two equal)."""
-    out = np.full(len(days), np.nan)
-    if rows is None or rows.empty or "pb_ratio" not in rows.columns or not len(days):
+def l2_concepts() -> Dict[str, Tuple[str, ...]]:
+    """Every concept L2 reads, per namespace (the trimmed cache's contract)."""
+    from data.sneqr_quality_facts import SNEQR_CONCEPTS_BY_NAMESPACE
+    from validation.lab_value import SHARE_CONCEPTS
+
+    keep: Dict[str, List[str]] = {ns: list(cs) for ns, cs in SNEQR_CONCEPTS_BY_NAMESPACE.items()}
+    for ns, c in list(L2_EQUITY_CONCEPTS) + list(SHARE_CONCEPTS):
+        keep.setdefault(ns, []).append(c)
+    return {ns: tuple(dict.fromkeys(cs)) for ns, cs in keep.items()}
+
+
+def trim_l2_companyfacts(facts: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Only the concepts L2 reads, from a full EDGAR ``companyfacts`` dict
+    (``{}`` when nothing is kept: a filer with none of them)."""
+    ns_all = (facts or {}).get("facts") if isinstance(facts, Mapping) else None
+    if not isinstance(ns_all, Mapping):
+        return {}
+    kept: Dict[str, Dict[str, Any]] = {}
+    for ns, concepts in l2_concepts().items():
+        src = ns_all.get(ns) or {}
+        got = {c: src[c] for c in concepts if isinstance(src, Mapping) and c in src}
+        if got:
+            kept[ns] = got
+    return {"facts": kept} if kept else {}
+
+
+def book_equity_asof(facts: Mapping[str, Any], day: pd.Timestamp) -> Tuple[Optional[Any], Optional[str]]:
+    """Book equity as of ``day``: the latest-period-end instant filed on or
+    before it, us-gaap ``StockholdersEquity`` first, else ifrs-full
+    ``EquityAttributableToOwnersOfParent`` (USD). ``(SourceValue, namespace)``."""
+    from data.fundamentals_crosscheck import edgar_latest_instant
+
+    as_of = pd.Timestamp(day).date()
+    for ns, concept in L2_EQUITY_CONCEPTS:
+        v = edgar_latest_instant(facts, concept, as_of, namespace=ns)
+        if v is not None and v.value is not None and math.isfinite(float(v.value)):
+            return v, ns
+    return None, None
+
+
+def market_value_asof(facts: Mapping[str, Any], raw_close: Optional[pd.Series], splits: Optional[pd.Series],
+                      day: pd.Timestamp, max_age_days: int = 400) -> Dict[str, Any]:
+    """L8's market value on ``day`` (``validation/lab_value.py::earnings_yield_asof``'s
+    share, split and price steps, reused through its own helpers): the share count
+    filed on or before ``day`` (missing for a multi-class filing or when older than
+    ``max_age_days``), moved into ``day``'s share units by the split factor, times
+    the **as-traded** close on ``day`` itself. ``{"market_value", "status", ...}``;
+    a test pins the value to L8's."""
+    from validation import lab_value
+
+    day = pd.Timestamp(day).normalize()
+    out: Dict[str, Any] = {"market_value": None, "status": None, "shares": None, "shares_filed": None,
+                           "split_factor": None, "price": None, "has_dei": False}
+
+    def done(status: str) -> Dict[str, Any]:
+        out["status"] = status
         return out
-    r = rows.sort_values(["report_date", "as_of_day"], kind="mergesort")
-    rd = pd.to_datetime(r["report_date"]).to_numpy(dtype="datetime64[ns]")
-    wd = pd.to_datetime(r["as_of_day"]).to_numpy(dtype="datetime64[ns]")
-    pb = pd.to_numeric(r["pb_ratio"], errors="coerce").to_numpy(dtype=float)
-    d = pd.DatetimeIndex(days).to_numpy(dtype="datetime64[ns]")
-    vis = (rd[None, :] <= d[:, None]) & (wd[None, :] <= d[:, None])
-    any_vis = vis.any(axis=1)
-    last = vis.shape[1] - 1 - np.argmax(vis[:, ::-1], axis=1)
-    age = (d - rd[last]) / np.timedelta64(1, "D")
-    val = pb[last]
-    ok = any_vis & (age <= int(max_age_days)) & np.isfinite(val) & (val > 0)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        out[ok] = 1.0 / val[ok]
-    return out
+
+    shares = lab_value.share_count(facts, day.date())
+    out["has_dei"] = bool(shares["has_dei"])
+    if shares["classes"] > 1:
+        return done("multi_class")
+    if shares["value"] is None:
+        return done("no_shares")
+    out["shares"], out["shares_filed"] = shares["value"], shares["filed"]
+    if not shares["filed"] or (day - pd.Timestamp(shares["filed"])).days > int(max_age_days):
+        return done("stale_shares")
+    filed = pd.Timestamp(shares["filed"])
+    if splits is None or len(splits) == 0 or filed < pd.Timestamp(splits.index[0]):
+        return done("no_split_data")
+    c_filed = lab_value._value_at(splits, filed, exact=False)
+    c_day = lab_value._value_at(splits.loc[:day], day, exact=False)
+    if c_filed is None or c_day is None:
+        return done("no_split_data")
+    factor = c_filed / c_day
+    out["split_factor"] = factor
+    price = lab_value._value_at(raw_close.loc[:day] if raw_close is not None else None, day, exact=True)
+    if price is None:
+        return done("no_price")
+    out["price"] = price
+    out["market_value"] = shares["value"] * factor * price
+    return done("ok")
+
+
+def book_to_market_asof(facts: Optional[Mapping[str, Any]], raw_close: Optional[pd.Series],
+                        splits: Optional[pd.Series], day: pd.Timestamp,
+                        max_age_days: int = 400) -> Dict[str, Any]:
+    """Amendment item 1 (2026-11-30): EDGAR book equity visible on ``day``
+    over :func:`market_value_asof` (EDGAR shares times the as-traded close on
+    ``day``). ``{"bm", "status", ...}``; ``bm`` is NaN unless ``status == "ok"``.
+    A negative book gives a negative B/M, which is ranked, never dropped."""
+    day = pd.Timestamp(day).normalize()
+    out: Dict[str, Any] = {"bm": float("nan"), "status": None, "equity": None, "equity_filed": None,
+                           "market_value": None}
+
+    def done(status: str) -> Dict[str, Any]:
+        out["status"] = status
+        return out
+
+    if not facts or not (facts.get("facts") if isinstance(facts, Mapping) else None):
+        return done("no_facts")
+    from validation import lab_value
+
+    shares = lab_value.share_count(facts, day.date())
+    if shares["classes"] > 1:
+        return done("multi_class")
+    eq, ns = book_equity_asof(facts, day)
+    if ns == "ifrs-full" and not shares["has_dei"]:
+        return done("ifrs_no_dei_shares")
+    if eq is None:
+        return done("no_equity")
+    out["equity"], out["equity_filed"] = float(eq.value), eq.filed
+    if not eq.filed or (day - pd.Timestamp(eq.filed)).days > int(max_age_days):
+        return done("stale_equity")
+    mv = market_value_asof(facts, raw_close, splits, day, max_age_days)
+    if mv["status"] != "ok":
+        return done(mv["status"])
+    out["market_value"] = mv["market_value"]
+    out["bm"] = float(eq.value) / float(mv["market_value"])
+    return done("ok")
+
+
+def book_to_market_frame(facts: Mapping[str, Optional[Mapping[str, Any]]], raw_close: pd.DataFrame,
+                         splits: pd.DataFrame, symbols: Sequence[str], day: pd.Timestamp,
+                         max_age_days: int = 400) -> pd.DataFrame:
+    """B/M and its status for each symbol on ``day`` (one bad filer is
+    ``error``, never a stopped pass)."""
+    rows: Dict[str, Dict[str, Any]] = {}
+    for sym in symbols:
+        sym = str(sym)
+        px = raw_close[sym] if sym in raw_close.columns else None
+        sp = splits[sym] if sym in splits.columns else None
+        try:
+            r = book_to_market_asof(facts.get(sym), px, sp, day, max_age_days)
+        except Exception as exc:  # noqa: BLE001 -- one bad filer never stops the pass
+            r = {"bm": float("nan"), "status": "error", "error": str(exc)}
+        rows[sym] = {"bm": r["bm"], "status": r["status"]}
+    return pd.DataFrame.from_dict(rows, orient="index", columns=["bm", "status"])
+
 
 def _default_peer_groups(sector_by_ticker: Mapping[str, Any]) -> Dict[str, List[str]]:
     from signals.sector_quality_rank import sector_peer_groups
@@ -356,7 +477,7 @@ def _quality_scores(members: Sequence[str], day: pd.Timestamp, edgar_frames: Map
 # ---------------------------------------------------------------------------
 
 def build_panel(closes: pd.DataFrame, raw_close: pd.DataFrame, universe: Mapping[pd.Timestamp, Sequence[str]],
-                fundamentals: Mapping[str, pd.DataFrame], edgar_frames: Mapping[str, pd.DataFrame],
+                fundamentals: Mapping[str, pd.DataFrame], edgar_facts: Mapping[str, Optional[Mapping[str, Any]]],
                 sector_of: Mapping[str, str], *, params: L2Params = L2Params(), exec_lag: int = 1,
                 peer_groups_fn: Optional[Callable[[Mapping[str, Any]], Dict[str, List[str]]]] = None,
                 with_labels: bool = True) -> Dict[str, Any]:
@@ -365,7 +486,13 @@ def build_panel(closes: pd.DataFrame, raw_close: pd.DataFrame, universe: Mapping
     feature's month rank, and (``with_labels``) the label return, its rank and
     ``t1``. Also the coverage log (counts only, no return).
 
+    ``edgar_facts`` maps each symbol to its (trimmed) EDGAR companyfacts,
+    ``{}`` when the filer has none: book-to-market reads it directly, and L3's
+    quality ratios are derived from it (``sneqr_quality_frame``).
+
     ``with_labels=False`` (the coverage pass) computes no return at all."""
+    from data.sneqr_quality_facts import sneqr_quality_frame
+
     peer_groups_fn = peer_groups_fn or _default_peer_groups
     cal = pd.DatetimeIndex(closes.index)
     signals = sorted(pd.Timestamp(s) for s in universe if pd.Timestamp(s) >= pd.Timestamp(params.panel_start))
@@ -378,13 +505,15 @@ def build_panel(closes: pd.DataFrame, raw_close: pd.DataFrame, universe: Mapping
     labels, ends = label_returns(closes, signals, fills) if with_labels else ({}, {})
     cols = set(map(str, closes.columns))
     ever = sorted({str(m) for s in signals for m in universe[s] if str(m) in cols})
-    bm_by_symbol = {m: book_to_market_by_day(fundamentals.get(m), signals, params.bm_max_age_days) for m in ever}
+    edgar_frames = {m: sneqr_quality_frame(edgar_facts.get(m) or {}) for m in ever}
+    raw_by_day = raw_close.reindex(cal)
     frames: List[pd.DataFrame] = []
     coverage: List[Dict[str, Any]] = []
-    for k, s in enumerate(signals):
+    for s in signals:
         members = [str(m) for m in universe[s] if str(m) in cols]
         raw = feats[s].reindex(members)
-        bm = pd.Series({m: bm_by_symbol[m][k] for m in members}, dtype=float)
+        bm_frame = book_to_market_frame(edgar_facts, raw_by_day, splits, members, s, params.bm_max_age_days)
+        bm = bm_frame["bm"].astype(float)
         q = _quality_scores(members, s, edgar_frames, fundamentals, traded, splits, sector_of, peer_groups_fn) \
             if members else pd.Series(dtype=float)
         raw["book_to_market"] = bm.reindex(members)
@@ -396,6 +525,7 @@ def build_panel(closes: pd.DataFrame, raw_close: pd.DataFrame, universe: Mapping
                                "members": len(members), "eligible": int(eligible.sum())}
         for f in FEATURES:
             row[f] = int(raw[f].notna().sum())
+        row["bm_status"] = {st: int((bm_frame["status"] == st).sum()) for st in BM_STATUSES}
         coverage.append(row)
         if el.empty:
             continue
@@ -465,8 +595,11 @@ def fit_model(X: pd.DataFrame, y: pd.Series, params: L2Params = L2Params()) -> T
     gain = np.asarray(model.booster_.feature_importance(importance_type="gain"), dtype=float)
     total = float(gain.sum())
     importance = {f: (float(g) / total if total > 0 else None) for f, g in zip(FEATURES, gain)}
+    text = model.booster_.model_to_string()
     return model, {"train_rows": int(len(X)), "train_months": months, "pred_sd": sd,
-                   "importance_gain": importance}
+                   "importance_gain": importance, "model_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                   "lightgbm_version": lightgbm_version(), "seed": int(params.random_state),
+                   "_model_string": text}
 
 
 def _predict(model: Any, X: pd.DataFrame) -> np.ndarray:
@@ -486,6 +619,7 @@ def walk_forward(rows: pd.DataFrame, walk_signals: Sequence[pd.Timestamp],
     t1 = pd.to_datetime(have_label["t1"]) if len(have_label) else pd.Series(dtype="datetime64[ns]")
     predictions: Dict[pd.Timestamp, pd.Series] = {}
     fits: List[Dict[str, Any]] = []
+    model_strings: Dict[str, str] = {}
     model = None
     for s in walk:
         if s in retrains or model is None:
@@ -495,6 +629,7 @@ def walk_forward(rows: pd.DataFrame, walk_signals: Sequence[pd.Timestamp],
                 if max_t1 > s:  # cannot happen by the filter above; checked so a regression fails closed
                     raise L2FitError(f"purge broken: a training label ends {max_t1.date()}, after {s.date()}")
             model, diag = fit_model(train[list(FEATURES)], train["label_rank"], params)
+            model_strings[s.strftime("%Y-%m-%d")] = diag.pop("_model_string")
             months = train.index.get_level_values(0)
             fits.append({"retrain_day": s.strftime("%Y-%m-%d"),
                          "first_month": pd.Timestamp(months.min()).strftime("%Y-%m-%d"),
@@ -506,7 +641,7 @@ def walk_forward(rows: pd.DataFrame, walk_signals: Sequence[pd.Timestamp],
             predictions[s] = pd.Series(dtype=float)
             continue
         predictions[s] = pd.Series(_predict(model, month), index=[str(x) for x in month.index], dtype=float)
-    return {"predictions": predictions, "fits": fits}
+    return {"predictions": predictions, "fits": fits, "model_strings": model_strings}
 
 
 def importance_stability(fits: Sequence[Mapping[str, Any]]) -> List[Optional[float]]:
@@ -785,7 +920,7 @@ def build_l2_books(
     raw_close: pd.DataFrame,
     universe: Mapping[pd.Timestamp, Sequence[str]],
     fundamentals: Mapping[str, pd.DataFrame],
-    edgar_frames: Mapping[str, pd.DataFrame],
+    edgar_facts: Mapping[str, Optional[Mapping[str, Any]]],
     sector_of: Mapping[str, str],
     cost_model: Any,
     *,
@@ -817,12 +952,16 @@ def build_l2_books(
         raise L2DataError(f"{len(missing)} universe members have no dividend-adjusted bars "
                           f"(a partial fetch): {', '.join(missing[:10])}{' ...' if len(missing) > 10 else ''}")
     cal = pd.DatetimeIndex(closes.index)
-    panel = build_panel(closes, raw_close, universe, fundamentals, edgar_frames, sector_of, params=params,
+    panel = build_panel(closes, raw_close, universe, fundamentals, edgar_facts, sector_of, params=params,
                         exec_lag=exec_lag, peer_groups_fn=peer_groups_fn, with_labels=not coverage_only)
+    floor = coverage_floor(panel["coverage"], params)
     base = {"coverage": panel["coverage"], "params": params, "panel_rows": int(len(panel["rows"])),
-            "panel_signals": len(panel["signals"])}
+            "panel_signals": len(panel["signals"]), "coverage_floor": floor}
     if coverage_only:
         return {**base, "books": {}, "schedules": {}, "comparison_start": None}
+    if not floor["passes"] and not schedules_only:
+        # Amendment item 3: the read never freezes below the coverage floor.
+        raise L2DataError(f"coverage floor not met: {floor['reason']}")
     rows = panel["rows"]
     fills = panel["fills"]
     wf0 = pd.Timestamp(params.walk_forward_start)
@@ -850,15 +989,23 @@ def build_l2_books(
         g_sched[f] = _equal_weights(top_selection(g_ranked, params.top_frac)) if g_ranked else {}
         b_sched[f] = _equal_weights(top_selection(b_ranked, params.top_frac)) if b_ranked else {}
         c_sched[f] = _equal_weights(random_selection(universe[s], s))
-        held_log.append({"signal_day": s.strftime("%Y-%m-%d"), "fill_day": f.strftime("%Y-%m-%d"),
-                         "eligible": len(names), "gbm_held": len(g_sched[f]), "blend_held": len(b_sched[f])})
+        entry = {"signal_day": s.strftime("%Y-%m-%d"), "fill_day": f.strftime("%Y-%m-%d"),
+                 "eligible": len(names), "gbm_held": len(g_sched[f]), "blend_held": len(b_sched[f])}
+        for arm, sched in (("gbm", g_sched[f]), ("blend", b_sched[f])):
+            # Amendment item 5: the share of the arm's book missing each fundamental.
+            held = list(sched)
+            for feat, key in (("book_to_market", "missing_bm"), ("quality", "missing_quality")):
+                vals = month.loc[held, feat] if held else pd.Series(dtype=float)
+                entry[f"{arm}_{key}"] = float(vals.isna().mean()) if held else None
+        held_log.append(entry)
     schedules = {"gbm": g_sched, "blend": b_sched, "control": c_sched}
     out: Dict[str, Any] = {**base, "schedules": schedules, "fits": wf["fits"], "held_log": held_log,
                            "walk_forward": {"first_signal": walk[0].strftime("%Y-%m-%d"),
                                             "last_signal": walk[-1].strftime("%Y-%m-%d"),
                                             "months": len(walk),
                                             "retrains": len(wf["fits"])},
-                           "predictions": wf["predictions"], "blend_scores": blend}
+                           "predictions": wf["predictions"], "blend_scores": blend,
+                           "model_strings": wf["model_strings"]}
     if schedules_only:
         return {**out, "books": {}, "comparison_start": None}
     books: Dict[str, BookResult] = {
@@ -878,6 +1025,59 @@ def build_l2_books(
     return out
 
 
+def lightgbm_version() -> Optional[str]:
+    """The installed LightGBM version (recorded with every fit; the live
+    retrains are pinned to the frozen read's)."""
+    try:
+        import lightgbm
+
+        return str(lightgbm.__version__)
+    except Exception:  # noqa: BLE001 -- unknown is never a guessed version
+        return None
+
+
+def coverage_floor(coverage: Sequence[Mapping[str, Any]], params: L2Params = L2Params()) -> Dict[str, Any]:
+    """Amendment item 3: per walk-forward year (fills on or after
+    ``params.walk_forward_start``), the mean share of universe members with a
+    finite B/M and with a finite quality score, each against its floor. Fails
+    closed: no walk-forward month, or a year with no members, fails."""
+    wf0 = pd.Timestamp(params.walk_forward_start)
+    rows = [r for r in coverage if pd.Timestamp(r["fill_day"]) >= wf0]
+    years: List[Dict[str, Any]] = []
+    fails: List[str] = []
+    if not rows:
+        fails.append("no walk-forward month in the coverage")
+    by_year: Dict[int, List[Mapping[str, Any]]] = {}
+    for r in rows:
+        by_year.setdefault(pd.Timestamp(r["fill_day"]).year, []).append(r)
+    for year in sorted(by_year):
+        g = by_year[year]
+        cell: Dict[str, Any] = {"year": int(year), "months": len(g)}
+        for feat, floor in (("book_to_market", params.bm_coverage_floor), ("quality", params.quality_coverage_floor)):
+            shares = [r[feat] / r["members"] for r in g if r.get("members")]
+            share = float(np.mean(shares)) if shares and len(shares) == len(g) else None
+            cell[feat] = share
+            if share is None:
+                fails.append(f"{year}: a month with no universe members")
+            elif not share >= floor:
+                fails.append(f"{year}: {feat} on {share:.1%} of members, below the {floor:.0%} floor")
+        years.append(cell)
+    return {"passes": not fails, "reason": "every walk-forward year meets the floor" if not fails
+            else "; ".join(fails), "bm_floor": params.bm_coverage_floor,
+            "quality_floor": params.quality_coverage_floor, "years": years}
+
+
+def missing_fundamentals_summary(held_log: Sequence[Mapping[str, Any]]) -> Dict[str, Optional[float]]:
+    """Exploratory (amendment item 5): each arm's mean monthly share of its
+    book missing B/M and missing quality."""
+    out: Dict[str, Optional[float]] = {}
+    for arm in ("gbm", "blend"):
+        for key in ("missing_bm", "missing_quality"):
+            vals = [h.get(f"{arm}_{key}") for h in held_log if h.get(f"{arm}_{key}") is not None]
+            out[f"{arm}_{key}_mean"] = float(np.mean(vals)) if vals else None
+    return out
+
+
 def coverage_by_year(coverage: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     """Per year: the share of universe members with each feature, the mean
     eligible names per month and the panel rows (counts only, no return)."""
@@ -892,6 +1092,8 @@ def coverage_by_year(coverage: Sequence[Mapping[str, Any]]) -> List[Dict[str, An
                                "eligible": float(g["eligible"].mean()), "panel_rows": int(g["eligible"].sum())}
         for f in FEATURES:
             row[f] = float((g[f] / denom).mean())
+        if "bm_status" in g.columns:
+            row["bm_status"] = {st: int(sum((d or {}).get(st, 0) for d in g["bm_status"])) for st in BM_STATUSES}
         out.append(row)
     return out
 

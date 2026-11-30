@@ -112,8 +112,8 @@ LAB_STUDIES: Tuple[LabStudy, ...] = (
     ),
     LabStudy(
         # Operator OK of 2026-11-30 (the study file's dated note of that day): built; it paper trades only
-        # if both arms pass the gate and the IC gate passes. Its start is the session after its read
-        # freezes (lab_eligibility.DAY_AFTER_FREEZE_GROUPS); the reads below move with its first fill.
+        # if both arms pass the gate and the IC gate passes. Its start follows the default dates-move
+        # rule (amendment of 2026-11-30, item 2); the reads below move with it, earlier or later.
         "L2", "l2_ml_ranker", "a gradient-boosted ranker on a stacked monthly panel",
         "docs/experiments/l2_ml_ranker.md", STATUS_REGISTERED, "2026-11-25",
         (LabArm("blend", ROLE_CONTROL), LabArm("gbm", ROLE_TREATMENT)),

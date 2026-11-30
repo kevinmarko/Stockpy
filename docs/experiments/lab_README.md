@@ -779,3 +779,14 @@ on one bar series, with a re-score tool) once that lands.
   gate passes. It is one of the eight groups in guard A's Holm family (m = 8, unchanged) and its read
   carries guard B's input against `lab/control/equal_weight`; neither guard decides paper trading.
   The planned paper arms and the cash table are unchanged (`blend` and `gbm`, $5,000 each).
+- 2026-11-30, later still (the operator's answers on L2's method, recorded in
+  [l2_ml_ranker.md](l2_ml_ranker.md)'s amendment of 2026-11-30 before any L2 data was read; nothing
+  above is edited). This replaces the start sentence of the note just above: **L2 starts by the
+  default dates-move rule**, not on the session after its read, and is not in
+  `DAY_AFTER_FREEZE_GROUPS`; a read frozen in December 2026 starts it on 2027-01-04, with its
+  fidelity and edge reads 28 days earlier than registered (2027-04-05, 2028-01-04), which the operator
+  confirmed. Also for L2 only: book-to-market from EDGAR on L8's market-value path, an 80% coverage
+  floor per walk-forward year, a 7-day cooling window between its coverage and its read (the global
+  `LAB_COVERAGE_COOLING_DAYS` stays 0 for every other group), and every model fit recorded in the ML
+  registry as `lgbm_ranker_panel`. L9's benchmark read still freezes after every readable group,
+  so on a fresh install it also waits for L2's read.

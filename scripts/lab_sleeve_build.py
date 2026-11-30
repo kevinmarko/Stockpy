@@ -199,6 +199,7 @@ def family_schedules(family: str, data: Dict[str, Any], exclusions: Iterable[str
             sleeve_cash=bt.SLEEVE_CASH, params=l2_params or lab_ml_ranker.L2Params(), schedules_only=True)
         schedules = {"blend": built["schedules"]["blend"], "gbm": built["schedules"]["gbm"]}
         extras["l2_fits"] = built["fits"]
+        extras["l2_model_strings"] = built["model_strings"]
     else:
         raise ValueError(f"unknown family {family!r}")
     return {"family": family, "calendar": cal, "universe": u["universe"], "diagnostics": u["diagnostics"],
@@ -370,6 +371,13 @@ class SleeveBuilder:
     l2_facts_fetch: Callable[[str], pd.DataFrame] = bt.edgar_fetch_l2_facts
     #: L2's constants (None = the registered ``L2Params()``; tests pass smaller ones).
     l2_params: Any = None
+    #: L2 amendment item 4: a live retrain runs only under the LightGBM version
+    #: its frozen read was fitted with, and every live fit is recorded in the
+    #: ``lgbm_ranker_panel`` registry. A rehearsal turns both off.
+    l2_require_pin: bool = True
+    l2_record_fits: bool = True
+    l2_records_dir: Optional[Path] = None
+    l2_registry_path: Optional[Path] = None
     events: List[le.Event] = field(default_factory=list)
 
     # -- plumbing --------------------------------------------------------
@@ -428,7 +436,7 @@ class SleeveBuilder:
     def _l2_loader(self, end: str) -> L3Loader:
         """L2's inputs for the names ever in its universe: strict EDGAR ratio
         frames (a failed fetch is None, never cached), the fundamentals rows with
-        ``pb_ratio`` (read-only) and the sector map."""
+        fundamentals rows L3's quality inputs read (read-only) and the sector map."""
         def load(members: Sequence[str]):
             frames = bt.load_symbol_cache(list(members), self.l2_facts_fetch,
                                           self.cache_dir / f"l2_facts_{end}.pkl", kind=bt.L2_FACTS_KIND,
@@ -464,11 +472,58 @@ class SleeveBuilder:
                                            "retried next pass")
                 return None
         vix = self._vix() if family == "l1" else None
+        if family == "l2" and self.l2_require_pin and not self._l2_version_ok():
+            return None
         fam = family_schedules(family, data, exclusions, ex_sha, self.cost_model, extra_sessions=[nxt], vix=vix,
                                l3_loader=self._l3_loader(e, symbols) if family == "l3" else None,
                                l2_loader=self._l2_loader(e) if family == "l2" else None, l2_params=self.l2_params)
         fam["data_end"] = e
+        if family == "l2" and self.l2_record_fits and not self.dry_run and not self._l2_record(fam):
+            return None
         return fam
+
+    # -- L2 (amendment item 4): the pinned LightGBM version and the registry --
+    def _l2_frozen_model(self) -> Dict[str, Any]:
+        path = self.output_dir / le.STUDIES_DIRNAME / "l2_ml_ranker_backtest.json"
+        try:
+            return dict((json.loads(path.read_text(encoding="utf-8")).get("model") or {}))
+        except Exception:  # noqa: BLE001 -- no readable read: no pin, so no retrain
+            return {}
+
+    def _l2_version_ok(self) -> bool:
+        """True when the installed LightGBM is the frozen read's; else an error
+        event and no L2 target (fail closed)."""
+        from validation import lab_ml_ranker
+
+        pin = self._l2_frozen_model().get("lightgbm_version")
+        have = lab_ml_ranker.lightgbm_version()
+        if pin is None or have is None or str(pin) != str(have):
+            self.emit("error", "l2", f"LightGBM {have} is not the frozen read's pinned {pin}: no L2 target built "
+                                     "(fail closed; l2_ml_ranker.md amendment item 4)")
+            return False
+        return True
+
+    def _l2_record(self, fam: Mapping[str, Any]) -> bool:
+        """Record every live fit write-once; False (with an error event, so no
+        target is written) when the registry cannot be written."""
+        from ml import lgbm_ranker_panel_registry as reg
+        from validation import lab_ml_ranker
+
+        params = self.l2_params or lab_ml_ranker.L2Params()
+        try:
+            out = reg.record_fits(fam["extras"]["l2_fits"], fam["extras"]["l2_model_strings"],
+                                  params=params.lgbm_params(), features=lab_ml_ranker.FEATURES, source="live",
+                                  bars_end=fam.get("data_end"), recorded_at=self.now_utc.isoformat(),
+                                  cv_dsr=(self._l2_frozen_model().get("cv") or {}).get("dsr"),
+                                  records_dir=self.l2_records_dir, registry_path=self.l2_registry_path)
+        except Exception as exc:  # noqa: BLE001 -- fail closed: no target without its registry record
+            self.emit("error", "l2", f"lgbm_ranker_panel registry not written ({exc}): no L2 target built")
+            return False
+        for d in out["drift"]:
+            self.emit("l2_model_drift", "l2", f"retrain {d['retrain_day']}: model {d['model_sha256'][:16]} differs "
+                                              f"from the recorded {', '.join(x[:16] for x in d['other_sha256'])} "
+                                              "(both kept)", push=False)
+        return True
 
     # -- the pass --------------------------------------------------------
     def run(self) -> List[le.Event]:
@@ -830,7 +885,8 @@ def rehearse(signal_day: date, out_dir: Path, *, output_dir: Path, cache_dir: Pa
                       candidates_file=lambda: candidates, exclusions_file=lambda: exclusions, db=db,
                       fetch=fetch, cost_model=cost_model, is_trading_day=is_trading_day, vix_reader=vix_reader,
                       facts_fetch=facts_fetch, fundamentals_reader=fundamentals_reader, sector_of=sector_of,
-                      l2_facts_fetch=l2_facts_fetch or bt.edgar_fetch_l2_facts, l2_params=l2_params)
+                      l2_facts_fetch=l2_facts_fetch or bt.edgar_fetch_l2_facts, l2_params=l2_params,
+                      l2_require_pin=False, l2_record_fits=False)
     ok = b.is_trading_day(signal_day)
     if not ok:
         raise ValueError(f"{signal_day} is not an NYSE session")

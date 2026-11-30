@@ -22,6 +22,7 @@ from execution.cost_model import TieredCostModel
 from scripts import lab_backtest as bt
 from scripts import lab_scheduler as ls
 from scripts import lab_sleeve_build as sb
+from tests.test_lab_ml_ranker import make_companyfacts
 from validation import lab_books, lab_ml_ranker, lab_price_books, lab_quality
 from validation.lab_stats import LAB_GATE_BASIS
 
@@ -456,7 +457,8 @@ def test_rehearsal_builds_every_arm_and_never_writes_under_lab_sleeves(lab, tmp_
                           exclusions=out / "lab_studies" / "lab_exclusions.txt", fetch=lab["fetch"],
                           vix_reader=lambda: VIX, facts_fetch=lambda s: facts.get(s, pd.DataFrame()),
                           fundamentals_reader=lambda syms: fund, sector_of=sectors,
-                          l2_facts_fetch=lambda s: facts.get(s, pd.DataFrame()), l2_params=L2_SMALL)
+                          l2_facts_fetch=lambda s: make_companyfacts(sum(map(ord, s)), 2013, 2019),
+                          l2_params=L2_SMALL)
     assert set(summary["arms"]) == set(sb.ARMS)
     assert all(v.get("n_names") for v in summary["arms"].values() if "n_names" in v)
     assert (scratch / "summary.json").exists()

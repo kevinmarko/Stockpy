@@ -34,6 +34,34 @@ P = m.L2Params(panel_start="2009-01-01", walk_forward_start="2010-07-01", ic_gat
                ic_min_names=10, vol_min_returns=60, max_min_returns=10, cv_splits=4)
 
 
+def make_companyfacts(seed: int, first_year: int = 2006, last_year: int = 2019, shares: float = 1e8,
+                      equity_scale: float = 1.0, class_counts: int = 1) -> dict:
+    """A synthetic EDGAR companyfacts payload: one 10-K per fiscal year (filed
+    15 February of the next year) with net income, operating cash flow, gross
+    profit, assets and stockholders' equity, and a dei share count dated the
+    filing's cover page (``class_counts`` > 1 reports one count per class)."""
+    rng = np.random.default_rng(seed)
+    flows = {"NetIncomeLoss": [], "NetCashProvidedByUsedInOperatingActivities": [], "GrossProfit": []}
+    assets, equity, dei = [], [], []
+    for y in range(first_year, last_year + 1):
+        filed = f"{y + 1}-02-15"
+        base = dict(start=f"{y}-01-01", end=f"{y}-12-31", filed=filed, form="10-K", fy=y, fp="FY")
+        a = float(rng.uniform(5e9, 5e10))
+        flows["NetIncomeLoss"].append({**base, "val": float(rng.normal(0.05, 0.03) * a)})
+        flows["NetCashProvidedByUsedInOperatingActivities"].append({**base, "val": float(rng.normal(0.07, 0.03) * a)})
+        flows["GrossProfit"].append({**base, "val": float(rng.uniform(0.1, 0.5) * a)})
+        inst = dict(end=f"{y}-12-31", filed=filed, form="10-K", fy=y, fp="FY")
+        assets.append({**inst, "val": a})
+        equity.append({**inst, "val": float(equity_scale * rng.uniform(0.2, 0.6) * a)})
+        for k in range(class_counts):
+            dei.append({"end": f"{y + 1}-02-01", "filed": filed, "form": "10-K", "fy": y, "fp": "FY",
+                        "accn": f"0000-{y}", "val": float(shares * (1 + 0.5 * k))})
+    usg = {c: {"units": {"USD": v}} for c, v in flows.items()}
+    usg["Assets"] = {"units": {"USD": assets}}
+    usg["StockholdersEquity"] = {"units": {"USD": equity}}
+    return {"facts": {"us-gaap": usg, "dei": {"EntityCommonStockSharesOutstanding": {"units": {"shares": dei}}}}}
+
+
 def groups(sector_by_ticker):
     out = {}
     for k, v in sector_by_ticker.items():
@@ -52,15 +80,12 @@ def make(n=36, start="2008-01-01", end="2012-06-29", seed=7):
     signals = lab_books.month_end_signal_days(cal, start=cal[260])
     universe = {s: tuple(syms) for s in signals}
     fund, edgar = {}, {}
-    for s in syms:
+    for i, s in enumerate(syms):
         rd = pd.date_range("2007-03-31", end, freq="QE")
         fund[s] = pd.DataFrame({"report_date": rd, "as_of_day": rd + pd.Timedelta(days=30),
                                 "eps": rng.normal(2, 0.3, len(rd)), "debt_to_equity": rng.uniform(0.1, 2, len(rd)),
-                                "market_cap": rng.uniform(1e9, 1e11, len(rd)),
-                                "pb_ratio": rng.uniform(0.5, 6, len(rd))})
-        fd = rd + pd.Timedelta(days=40)
-        edgar[s] = pd.DataFrame({"gross_profitability": rng.normal(0.3, 0.1, len(fd)),
-                                 "accrual_ratio": rng.normal(0, 0.05, len(fd))}, index=fd)
+                                "market_cap": rng.uniform(1e9, 1e11, len(rd))})
+        edgar[s] = make_companyfacts(1000 + i, shares=float(rng.uniform(5e7, 5e8)))
     sector_of = {s: ["Tech", "Energy", "Health"][i % 3] for i, s in enumerate(syms)}
     return {"closes": closes, "raw": raw, "universe": universe, "fund": fund, "edgar": edgar,
             "sectors": sector_of}
@@ -170,32 +195,89 @@ def test_label_is_fill_to_next_fill_return_carrying_a_delisted_name():
     assert sigs[-1] not in labels  # no later fill: no label
 
 
-def test_book_to_market_is_point_in_time_and_missing_when_stale_or_not_positive():
-    rows = pd.DataFrame({"report_date": pd.to_datetime(["2020-03-31", "2020-06-30", "2020-06-30"]),
-                         "as_of_day": pd.to_datetime(["2020-04-30", "2020-07-30", "2020-08-15"]),
-                         "pb_ratio": [2.0, 4.0, 5.0], "eps": 1.0, "debt_to_equity": 1.0, "market_cap": 1.0})
-    assert math.isnan(m.book_to_market_asof(rows, pd.Timestamp("2020-04-29")))   # not written yet
-    assert m.book_to_market_asof(rows, pd.Timestamp("2020-07-29")) == pytest.approx(0.5)
-    assert m.book_to_market_asof(rows, pd.Timestamp("2020-08-01")) == pytest.approx(0.25)
-    assert m.book_to_market_asof(rows, pd.Timestamp("2020-08-20")) == pytest.approx(0.2)  # latest write
-    assert math.isnan(m.book_to_market_asof(rows, pd.Timestamp("2021-08-20")))   # > 400 days old
-    neg = rows.assign(pb_ratio=[2.0, -1.0, np.nan])
-    assert math.isnan(m.book_to_market_asof(neg, pd.Timestamp("2020-08-20")))
+def _px(days, values):
+    return pd.Series(values, index=pd.DatetimeIndex(days), dtype=float)
 
 
-def test_vectorized_book_to_market_equals_the_scalar_rule(data):
-    days = sorted(data["universe"])
-    for k, sym in enumerate(list(data["fund"])[:6]):
-        rows = data["fund"][sym].copy()
-        rows.loc[rows.index[::5], "pb_ratio"] = -1.0
-        if k % 2:  # reports stop in mid-2010, so later days pass the 400-day age limit
-            rows = rows[rows["report_date"] < pd.Timestamp("2010-06-30")]
-        a = m.book_to_market_by_day(rows, days, 400)
-        b = np.array([m.book_to_market_asof(rows, d, 400) for d in days])
-        assert np.array_equal(np.isnan(a), np.isnan(b))
-        assert np.array_equal(a[~np.isnan(a)], b[~np.isnan(b)])
-        if k % 2:
-            assert np.isnan(a[-1]) and not np.isnan(a).all()
+def test_book_to_market_is_edgar_equity_over_shares_times_the_as_traded_close():
+    """Amendment item 1: B/M = equity filed by the day / (shares filed by the
+    day x the split factor x the as-traded close on the day itself)."""
+    facts = make_companyfacts(3, first_year=2015, last_year=2018, shares=2e8)
+    days = pd.bdate_range("2017-01-02", "2019-12-31")
+    raw = _px(days, 40.0)
+    splits = _px(days, 1.0)
+    eq = facts["facts"]["us-gaap"]["StockholdersEquity"]["units"]["USD"]
+    day = pd.Timestamp("2018-06-29")
+    out = m.book_to_market_asof(facts, raw, splits, day)
+    want_eq = next(p["val"] for p in eq if p["end"] == "2017-12-31")   # filed 2018-02-15
+    assert out["status"] == "ok" and out["bm"] == pytest.approx(want_eq / (2e8 * 40.0), rel=1e-12)
+    # Visibility: on 2018-02-14 the 2017 filing is not public yet; the 2016 one is used.
+    early = m.book_to_market_asof(facts, raw, splits, pd.Timestamp("2018-02-14"))
+    assert early["equity"] == next(p["val"] for p in eq if p["end"] == "2016-12-31")
+    # Stale: more than 400 days after the last filing (2019-02-15) -> missing, never carried.
+    assert m.book_to_market_asof(facts, raw, splits, pd.Timestamp("2020-03-23"))["status"] in (
+        "stale_equity", "no_price")
+    stale = m.book_to_market_asof(facts, _px(pd.bdate_range("2017-01-02", "2020-06-30"), 40.0),
+                                  _px(pd.bdate_range("2017-01-02", "2020-06-30"), 1.0), pd.Timestamp("2020-03-23"))
+    assert stale["status"] == "stale_equity" and math.isnan(stale["bm"])
+    # No close on the day itself: missing (no carried price).
+    gap = raw.drop(day)
+    assert m.book_to_market_asof(facts, gap, splits, day)["status"] == "no_price"
+    # Negative book equity: a negative B/M, ranked, never dropped.
+    neg = make_companyfacts(3, first_year=2015, last_year=2018, shares=2e8, equity_scale=-1.0)
+    r = m.book_to_market_asof(neg, raw, splits, day)
+    assert r["status"] == "ok" and r["bm"] < 0
+    # Multi-class cover page and no facts: missing with their status.
+    assert m.book_to_market_asof(make_companyfacts(3, 2015, 2018, class_counts=2), raw, splits, day)["status"] \
+        == "multi_class"
+    assert m.book_to_market_asof({}, raw, splits, day)["status"] == "no_facts"
+
+
+def test_market_value_is_l8s_market_value_for_every_name_and_day(data):
+    """One code path: wherever L8's E/P computes a market value, L2's equals it."""
+    from validation import lab_value
+
+    raw = data["raw"].copy()
+    raw.iloc[600:, 2] = raw.iloc[600:, 2] / 3.0            # a 3-for-1 split in S002's as-traded closes
+    splits = lab_quality.split_index(raw, data["closes"], 1.25)
+    n = 0
+    for sym in list(data["edgar"])[:6]:
+        for day in sorted(data["universe"])[::5]:
+            a = m.market_value_asof(data["edgar"][sym], raw[sym], splits[sym], day)
+            b = lab_value.earnings_yield_asof(data["edgar"][sym], raw[sym], splits[sym], day)
+            if b.get("market_value") is not None:
+                assert a["status"] == "ok" and a["market_value"] == b["market_value"]
+                n += 1
+    assert n > 20
+
+
+def test_a_later_split_or_dividend_does_not_change_past_book_to_market():
+    """Known answer: a 2-for-1 split and a dividend after the signal day restate
+    the adjusted history and halve the as-traded closes after the split, but
+    leave every past B/M bit-identical."""
+    facts = make_companyfacts(5, first_year=2015, last_year=2019, shares=1e8)
+    days = pd.bdate_range("2015-01-02", "2020-06-30")
+    raw = pd.DataFrame({"X": np.linspace(30.0, 60.0, len(days))}, index=days)
+    adj = raw.copy()
+    before = {}
+    sigs = lab_books.month_end_signal_days(days)
+    past = [d for d in sigs if pd.Timestamp("2016-02-29") <= d <= pd.Timestamp("2019-06-28")]  # after the first 10-K
+    sp0 = lab_quality.split_index(raw, adj, 1.25)
+    for d in past:
+        before[d] = m.book_to_market_asof(facts, raw["X"], sp0["X"], d)["bm"]
+    assert all(math.isfinite(v) for v in before.values())
+    split_day, div_day = pd.Timestamp("2019-09-03"), pd.Timestamp("2019-11-01")
+    raw2 = raw.copy()
+    raw2.loc[raw2.index >= split_day, "X"] /= 2.0           # as traded: the price halves at the split
+    adj2 = raw2.copy()
+    adj2.loc[adj2.index < split_day, "X"] /= 2.0            # adjusted: history restated for the split
+    adj2.loc[adj2.index < div_day, "X"] *= 0.99             # and for the dividend
+    sp1 = lab_quality.split_index(raw2, adj2, 1.25)
+    for d in past:
+        after = m.book_to_market_asof(facts, raw2["X"], sp1["X"], d)["bm"]
+        assert after == before[d], d                         # bit-identical
+    later = m.book_to_market_asof(facts, raw2["X"], sp1["X"], pd.Timestamp("2019-12-31"))
+    assert later["status"] == "ok"
 
 
 def test_quality_feature_is_l3s_composite_ranked_within_the_month(data):
@@ -206,7 +288,10 @@ def test_quality_feature_is_l3s_composite_ranked_within_the_month(data):
     members = list(data["universe"][s])
     splits = lab_quality.split_index(data["raw"].reindex(cal), data["closes"], lab_quality.L3Params().split_threshold)
     traded = {c: data["raw"][c].dropna() for c in data["raw"].columns}
-    q = m._quality_scores(members, s, data["edgar"], data["fund"], traded, splits, data["sectors"], groups)
+    from data.sneqr_quality_facts import sneqr_quality_frame
+
+    frames = {k: sneqr_quality_frame(v) for k, v in data["edgar"].items()}
+    q = m._quality_scores(members, s, frames, data["fund"], traded, splits, data["sectors"], groups)
     month = rows.xs(s, level=0)
     expect = m.unit_rank(q.reindex(month.index))
     assert np.allclose(month["quality"].to_numpy(), expect.to_numpy(), equal_nan=True)
@@ -323,12 +408,31 @@ def _perturb_after(d, day, seed=11):
         later = f.index > day
         f.loc[later] = f.loc[later] * rng.uniform(0.3, 3.0, size=f.loc[later].shape)
         out[k] = f
-    out["fund"] = {s: r.assign(pb_ratio=np.where(r["as_of_day"] > day, r["pb_ratio"] * 7.0, r["pb_ratio"]),
-                               eps=np.where(r["as_of_day"] > day, -r["eps"], r["eps"]))
+    out["fund"] = {s: r.assign(eps=np.where(r["as_of_day"] > day, -r["eps"], r["eps"]))
                    for s, r in d["fund"].items()}
-    out["edgar"] = {s: r.assign(gross_profitability=np.where(r.index > day, 9.0, r["gross_profitability"]))
-                    for s, r in d["edgar"].items()}
+    out["edgar"] = {s: _perturb_facts(f, day) for s, f in d["edgar"].items()}
     return out
+
+
+def _perturb_facts(facts, day):
+    """Every EDGAR point filed after ``day`` changed (equity x7, shares x3,
+    gross profit x9), plus a restatement of an old period filed after ``day``."""
+    import copy
+
+    f = copy.deepcopy(facts)
+    cut = pd.Timestamp(day).strftime("%Y-%m-%d")
+    for ns in f["facts"].values():
+        for concept, body in ns.items():
+            for unit, pts in body["units"].items():
+                for p in pts:
+                    if p["filed"] > cut:
+                        p["val"] = p["val"] * {"StockholdersEquity": 7.0, "GrossProfit": 9.0}.get(concept, 3.0)
+                if pts:
+                    late = dict(pts[0])
+                    late["filed"] = "2099-01-01"
+                    late["val"] = late["val"] * 11.0
+                    pts.append(late)
+    return f
 
 
 def test_lookahead_perturbation_past_rankings_predictions_and_weights_are_bit_identical(data, built):
@@ -560,3 +664,98 @@ def test_the_random_control_is_drawn_with_the_signal_day_seed(data, monkeypatch)
     out = build(data, schedules_only=True)
     signals = [pd.Timestamp(h["signal_day"]) for h in out["held_log"]]
     assert seen == signals
+
+
+# ---------------------------------------------------------------------------
+# Amendment of 2026-11-30: B/M lookahead, the coverage floor, the fit records,
+# the missing-fundamentals diagnostic
+# ---------------------------------------------------------------------------
+
+def test_book_to_market_lookahead_perturbation_past_ranks_are_bit_identical(data):
+    """Every EDGAR point filed after a signal day (and every price after it)
+    is changed: every earlier month's book-to-market rank is bit-identical."""
+    sigs = sorted(data["universe"])
+    cut = sigs[len(sigs) // 2]
+    a = m.build_panel(data["closes"], data["raw"], data["universe"], data["fund"], data["edgar"],
+                      data["sectors"], params=P, peer_groups_fn=groups, with_labels=False)["rows"]
+    pert = _perturb_after(data, cut)
+    b = m.build_panel(pert["closes"], pert["raw"], data["universe"], pert["fund"], pert["edgar"],
+                      data["sectors"], params=P, peer_groups_fn=groups, with_labels=False)["rows"]
+    days = sorted(set(a.index.get_level_values(0)))
+    past = [d for d in days if d <= cut]
+    later = [d for d in days if d > cut]
+    for d in past:
+        x, y = a.xs(d, level=0)["book_to_market"], b.xs(d, level=0)["book_to_market"]
+        assert x.index.equals(y.index) and np.array_equal(x.to_numpy(), y.to_numpy(), equal_nan=True), d
+    assert any(not np.array_equal(a.xs(d, level=0)["book_to_market"].to_numpy(),
+                                  b.xs(d, level=0)["book_to_market"].to_numpy(), equal_nan=True) for d in later)
+
+
+def test_coverage_floor_is_80_percent_per_walk_forward_year_and_fails_the_read(data):
+    from dataclasses import replace
+
+    ok = build(data, coverage_only=True)["coverage_floor"]
+    assert ok["passes"] is True and ok["bm_floor"] == 0.80 and ok["quality_floor"] == 0.80
+    assert {y["year"] for y in ok["years"]} == {2010, 2011, 2012} and all(y["book_to_market"] >= 0.8 for y in ok["years"])
+    d = dict(data)
+    gone = list(data["edgar"])[:10]                    # 10 of 36 names: 72% B/M coverage
+    d["edgar"] = {k: ({} if k in gone else v) for k, v in data["edgar"].items()}
+    cov = build(d, coverage_only=True)["coverage_floor"]   # the coverage pass reports it and does not raise
+    assert cov["passes"] is False and "book_to_market" in cov["reason"] and "below the 80% floor" in cov["reason"]
+    with pytest.raises(m.L2DataError, match="coverage floor not met"):
+        build(d, diagnostics=False)
+    # The quality floor alone: drop the fundamentals rows too, so those names have no quality input.
+    d["fund"] = {k: v for k, v in data["fund"].items() if k not in gone}
+    both = build(d, coverage_only=True)["coverage_floor"]
+    assert "quality on" in both["reason"]
+    # The bar is ">=": a floor equal to the measured share passes.
+    share = min(y["book_to_market"] for y in cov["years"])
+    assert build(d, coverage_only=True, params=replace(P, bm_coverage_floor=share,
+                                                       quality_coverage_floor=0.0))["coverage_floor"]["passes"]
+    # Training years (before the walk-forward) are never gated.
+    assert m.coverage_floor([{"fill_day": "2009-02-02", "members": 10, "book_to_market": 0, "quality": 0}], P)[
+        "reason"] == "no walk-forward month in the coverage"
+
+
+def test_every_fit_carries_its_model_hash_string_version_and_seed(built):
+    import hashlib
+
+    import lightgbm
+
+    fits, strings = built["fits"], built["model_strings"]
+    assert [f["retrain_day"] for f in fits] == sorted(strings)
+    for f in fits:
+        assert f["model_sha256"] == hashlib.sha256(strings[f["retrain_day"]].encode()).hexdigest()
+        assert f["lightgbm_version"] == lightgbm.__version__ and f["seed"] == 42
+        assert "_model_string" not in f
+
+
+def test_the_read_reports_each_arms_share_of_book_missing_fundamentals(data):
+    d = dict(data)
+    gone = list(data["edgar"])[:3]
+    d["edgar"] = {k: ({} if k in gone else v) for k, v in data["edgar"].items()}
+    out = build(d, diagnostics=False)
+    for h in out["held_log"]:
+        for arm in ("gbm", "blend"):
+            held = list(out["schedules"][arm][pd.Timestamp(h["fill_day"])])
+            want = sum(1 for n in held if n in gone) / len(held)
+            assert h[f"{arm}_missing_bm"] == pytest.approx(want)
+            assert 0.0 <= h[f"{arm}_missing_quality"] <= 1.0
+    s = m.missing_fundamentals_summary(out["held_log"])
+    assert set(s) == {"gbm_missing_bm_mean", "gbm_missing_quality_mean", "blend_missing_bm_mean",
+                      "blend_missing_quality_mean"}
+
+
+def test_panel_book_to_market_uses_the_as_traded_close(data):
+    """The panel's B/M ranks come from the as-traded closes (each name priced at
+    its own scale here), not the dividend-adjusted ones."""
+    rng = np.random.default_rng(9)
+    raw = data["raw"] * rng.uniform(0.5, 4.0, size=data["raw"].shape[1])   # per-name scale, no splits
+    rows = m.build_panel(data["closes"], raw, data["universe"], data["fund"], data["edgar"], data["sectors"],
+                         params=P, peer_groups_fn=groups, with_labels=False)["rows"]
+    s = sorted(set(rows.index.get_level_values(0)))[20]
+    month = rows.xs(s, level=0)
+    splits = lab_quality.split_index(raw, data["closes"], 1.25)
+    bm = m.book_to_market_frame(data["edgar"], raw, splits, list(month.index), s)["bm"]
+    assert np.allclose(month["book_to_market"].to_numpy(), m.unit_rank(bm).reindex(month.index).to_numpy(),
+                       equal_nan=True, rtol=0, atol=0)
