@@ -17,7 +17,7 @@ there; the sw096 pin passed there, as expected for a pin.
 | sw088 | `investyo_mcp_server.py::get_portfolio_coverage` | Same call with every default (`allow_live_fetch=True`) from a headless MCP tool. | Passes `allow_live_fetch=False`. | `tests/test_investyo_mcp_server.py::TestGetPortfolioCoverageNeverLogsIn` |
 | sw301 | `shared/robinhood_execution_panel.py` | Receipts matched intents by symbol + side only, so an old `placed` receipt marked a new queued intent placed, and one receipt confirmed any number of ledger placements. No production caller reads these helpers today (the Streamlit panel was deleted), so no screen showed a wrong status; the helpers and their help text were still wrong. | `derive_intent_status(..., queue_generated_at=...)`: a receipt carrying a `client_order_id` matches only that id; otherwise only receipts written at or after the queue's `generated_at` match (an unparsable time matches nothing). Reconciliation pairs id-carrying entries first and consumes each placed receipt once. Help text in `shared/help_content.py` updated. | `tests/test_robinhood_execution_panel.py::TestSweepReceiptMatching` |
 | sw084 | `mcp_oauth_provider.py`, `mcp_oauth_store.py` | `set_user_active(False)` blocked only new logins; `load_access_token`, `load_refresh_token` and `exchange_refresh_token` never checked `is_active`, so issued tokens kept working until expiry (refresh tokens could be rotated indefinitely). | In multi-user mode the provider refuses an access token, refresh token or authorization code whose `subject` is missing, unknown, inactive or unreadable (fail closed), and re-checks in `exchange_refresh_token`. Deactivation deletes the user's access tokens, refresh tokens and unredeemed codes in the same transaction. Legacy single-password mode is unchanged. Tokens minted before multi-user mode was enabled (no subject) stop working once it is on: those users log in again. | `tests/test_mcp_oauth_provider.py::test_multi_user_*` |
-| sw111 | `execution/lab_sleeves.py`, `execution/module_sleeves.py` | Both built `OrderManager` with `risk_skip=sleeve_risk_skip()`, which takes no macro DTO, so with macro data unavailable they still skipped `macro_kill_switch` — the missing-data fail-closed that main_pipeline (`_paper_regime_skip`) and the rule-arm sleeves (`regime_risk_skip`) keep. | New `forward_test_sleeves.sleeve_risk_skip_keeping_missing_macro(macro_dto)` (keeps `macro_kill_switch` when `data_unavailable` is True or unreadable), used by the module and lab sleeves. **Forward-test sleeves unchanged**: their module docstring records the decision to skip the missing-FRED block because they read SPY closes only. Paper only. | `tests/test_lab_sleeves.py::test_missing_macro_data_keeps_the_macro_check_and_blocks_lab_buys`, `tests/test_module_sleeves.py::test_missing_macro_data_keeps_the_macro_check_for_module_sleeves`, `tests/test_strategy_forward_test.py::TestSleeveRiskSkipKeepingMissingMacro` |
+| sw111 | `execution/lab_sleeves.py`, `execution/module_sleeves.py` | Both built `OrderManager` with `risk_skip=sleeve_risk_skip()`, which takes no macro DTO, so with macro data unavailable they still skipped `macro_kill_switch` — the missing-data fail-closed that main_pipeline (`_paper_regime_skip`) and the rule-arm sleeves (`regime_risk_skip`) keep. | New `forward_test_sleeves.sleeve_risk_skip_keeping_missing_macro(macro_dto)` (keeps `macro_kill_switch` when `data_unavailable` is True or unreadable), used by the module and lab sleeves. The forward-test sleeves were left on the plain skip in this row and switched in the review follow-up below. Paper only. | `tests/test_lab_sleeves.py::test_missing_macro_data_keeps_the_macro_check_and_blocks_lab_buys`, `tests/test_module_sleeves.py::test_missing_macro_data_keeps_the_macro_check_for_module_sleeves`, `tests/test_strategy_forward_test.py::TestSleeveRiskSkipKeepingMissingMacro` |
 | sw061 | `dto_models.py::MacroEconomicDTO` | `yield_curve_10y_2y`, `high_yield_oas` and `vix_value` were coerced with no finiteness check: `None` became a fabricated 0.0 and NaN passed through, so a NaN VIX made `vix > 30` False (kill switch failed open). Only the Sahm reading set `data_unavailable`. | Each of the three is NaN when `None`, unparsable or non-finite, and sets `data_unavailable` (kill switch on, regime RECESSION). An omitted `vix_value` keeps its 15.0 default. Production builders were already consistent (`macro_engine.macro_killswitch_data_unavailable` flags NaN/missing FRED keys; `execution/macro_snapshot.py` and `engine/advisory.py` build NaN DTOs with `data_unavailable=True`), so this is a backstop; the old test that pinned `None → 0.0` was rewritten. | `tests/test_gravity_mirrored_invariants.py::TestMacroDataNullabilityMirror::test_missing_kill_switch_input_fails_closed` |
 | sw096 | `main_orchestrator.py::_main_body_impl` | Checked: `--dry-run` OR `settings.DRY_RUN` is `RunContext.force_account`, which `BrokerExecutionStep` passes as `dry_run` to `_execute_broker_orders`, which builds `OrderManager(dry_run=...)`; the sleeves read it too. **It already worked**; only the `_main_body_impl` → context link had no test. | Pin test added and the misleading `# Or pass it in context` comment replaced. No behaviour change. | `tests/test_main_orchestrator.py::TestDryRunReachesTheRunContext` |
 
@@ -26,12 +26,35 @@ there; the sw096 pin passed there, as expected for a pin.
 None of these changes places an order. `PUT /llm/setting` can no longer flip the real-money
 switches; the two new `DANGEROUS_KEYS` add typed confirmation in the settings editors; the burn-in
 script refuses an unreadable mode; the Robinhood login path is never started from `/data/sync` or the
-coverage MCP tool. Paper behaviour: module and lab sleeve BUYs are refused when the cycle's macro
-data is unavailable (they were not before).
+coverage MCP tool. Paper behaviour: forward-test, module and lab sleeve BUYs are refused when the
+cycle's macro data is unavailable (they were not before).
 
 ## Open decisions
 
 - `PUT /automation/execution-mode` writes `PAPER_TRADING` under the `DRY_RUN` confirmation of the
   same mode change, not a third typed field (operator decision 2026-08-04). Revisit before going live.
-- Forward-test (SPY) sleeves still skip the macro check on missing macro data, by their documented
-  design.
+
+## Review follow-ups
+
+Independent review approved the sweep and listed these small follow-ups (2026-11-30).
+
+- **sw111, forward-test sleeves.** `execution/forward_test_sleeves.py` now builds its `OrderManager`
+  with `sleeve_risk_skip_keeping_missing_macro(macro_dto)` (the cycle's macro DTO was already in the
+  sleeves' risk context). The sleeves may skip the macro regime veto; missing macro data is a
+  fail-closed case (CONSTRAINT #6), as for every other paper family. This reverses the "keep the
+  plain skip" call recorded above. Paper only. Test:
+  `tests/test_strategy_forward_test.py::test_forward_test_sleeves_refuse_buys_while_macro_data_is_unavailable`
+  (fails on the old code). Dated amendment lines added to `docs/experiments/m1_module_sleeves.md`
+  and `docs/experiments/lab_README.md`; no experiment file exists for the forward-test sleeves, so
+  none was amended.
+- **sw299, `--deactivate-soft-halt`.** It resumes BUYs, so it is now in `HIGH_STAKES_COMMANDS` and
+  needs `confirm=True` like `--deactivate`. `--activate-soft-halt` (it only stops BUYs) and
+  `--status` stay ungated. Test:
+  `tests/test_command_execution.py::test_kill_switch_deactivate_soft_halt_requires_confirmation_then_succeeds`.
+- **sw301, receipt claim order.** `build_reconciliation_summary` now lets every entry take the
+  receipt with its exact `client_order_id` first, then the remaining id'd entries, then the
+  id-less ones take what is left. Before, an id'd entry could spend the id-less receipt that
+  another entry (whose own receipt was missing) needed, or vice versa, giving a false "unmatched".
+  Test: `tests/test_robinhood_execution_panel.py::TestSweepReceiptMatching::test_exact_id_matches_are_claimed_before_id_less_receipts`.
+- **Docs.** CLAUDE.md's module-sleeve gate wording and `docs/architecture/execution.md` now describe
+  the shared sleeve risk skip.

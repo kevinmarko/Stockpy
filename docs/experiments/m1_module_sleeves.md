@@ -318,3 +318,5 @@ verdict (`validation/harness.py`'s gate still applies).
   the mid_cap tier when the FMP profile is also unavailable (net-of-cost returns slightly lower than an
   FMP-priced fill of a large cap). Unchanged: m, the module list, the metric, the sample rule, the read point,
   the hard stop, the bootstrap, Holm and the decision rule. Nothing above is edited by this note.
+
+- 2026-11-30 (safety-gate sweep, review follow-up; no M1 outcome was read): from this change a BUY is refused while macro data is unavailable (the macro kill switch fails closed; module sleeves already skipped only the regime veto, never the missing-data block). The arms, metric and read rule are unchanged.

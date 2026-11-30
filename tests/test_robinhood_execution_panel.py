@@ -769,6 +769,24 @@ class TestSweepReceiptMatching:
         assert summary.matched == [ledger[1]]
         assert summary.unmatched == [ledger[0]]
 
+    def test_exact_id_matches_are_claimed_before_id_less_receipts(self):
+        """Review follow-up: an id'd entry whose receipt carries a DIFFERENT
+        id took the first same symbol+side receipt, an id-less one, and left
+        the id'd receipt another entry needed -- a false "unmatched". Every
+        exact-id match is now taken first."""
+        ledger = [
+            {"symbol": "AAPL", "side": "buy", "client_order_id": "c1"},
+            {"symbol": "AAPL", "side": "buy", "client_order_id": "c2"},
+        ]
+        receipts = [
+            {"symbol": "AAPL", "side": "buy", "action": "placed"},
+            {"symbol": "AAPL", "side": "buy", "action": "placed", "client_order_id": "c1"},
+        ]
+        summary = build_reconciliation_summary(ledger, receipts)
+        # c1 takes its own receipt; c2 (no receipt of its own) takes the id-less one.
+        assert summary.unmatched == []
+        assert summary.matched == ledger
+
 
 # ---------------------------------------------------------------------------
 # Help-content keys for the new sections/metrics

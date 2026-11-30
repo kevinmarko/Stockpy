@@ -37,9 +37,11 @@ Gates
     ``macro_kill_switch``) while ``FORWARD_TEST_SKIP_REGIME_GATES`` is on:
     no sleeve's backtest has one (operator, 2026-11-23). The global kill
     switch, daily-loss limit, market hours and order rate still apply.
-    Skipping ``macro_kill_switch`` also skips its missing-FRED fail-closed
-    block; sleeves read SPY closes only, so it has nothing to protect. The
-    pipeline step checks the synthetic /
+    The sleeves skip the macro *regime veto* only
+    (``sleeve_risk_skip_keeping_missing_macro``): missing macro *data*
+    (``MacroEconomicDTO.data_unavailable``) keeps ``macro_kill_switch`` on and
+    refuses BUYs, a fail-closed case (CONSTRAINT #6) like every other paper
+    family. The pipeline step checks the synthetic /
     abandoned-cycle gate. NaN exposure (too little history, no position on the
     last bar) means no trade, never a guess (CONSTRAINT #4). One failing sleeve
     never stops the others (CONSTRAINT #6).
@@ -111,9 +113,8 @@ def sleeve_risk_skip_keeping_missing_macro(macro_dto: Any) -> frozenset:
     fail-closed, not a regime veto (CONSTRAINT #6), the same carve-out
     main_pipeline (``main_orchestrator._paper_regime_skip``) and the rule-arm
     sleeves (``rule_arm_sleeves.regime_risk_skip``) already make. Used by the
-    module and lab sleeves, which trade single names off module scores
-    (sw111). The forward-test sleeves keep plain :func:`sleeve_risk_skip`:
-    they read SPY closes only (see the module docstring). An unreadable DTO
+    forward-test, module and lab sleeves (sw111): they may skip the macro
+    regime veto, but missing macro data is a fail-closed case. An unreadable DTO
     counts as unavailable; no DTO at all does not (the risk gate's own
     macro check already passes on ``macro=None``)."""
     skip = sleeve_risk_skip()
@@ -783,7 +784,7 @@ async def run_forward_tests(
             is_premium_sell_strategy=False,
             paper_session=ext,
         )
-        risk_skip = sleeve_risk_skip()
+        risk_skip = sleeve_risk_skip_keeping_missing_macro(macro_dto)
         report.skipped_risk_checks = sorted(risk_skip)
         if risk_skip:
             logger.info("forward test: sleeve orders skip the risk checks %s "

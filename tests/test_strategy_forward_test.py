@@ -1168,8 +1168,31 @@ class TestSleeveRiskSkipKeepingMissingMacro:
         assert fwd.sleeve_risk_skip_keeping_missing_macro(self._dto(True)) == frozenset()
         assert fwd.sleeve_risk_skip_keeping_missing_macro(self._dto(False)) == frozenset()
 
-    def test_forward_test_sleeves_keep_their_documented_skip(self, monkeypatch):
-        """The SPY forward-test sleeves still skip both (they read SPY closes
-        only; module docstring): only module and lab sleeves changed."""
+    def test_plain_sleeve_risk_skip_is_unchanged(self, monkeypatch):
+        """The plain helper still names both regime vetoes; the forward-test
+        sleeves no longer use it directly (see the next test)."""
         monkeypatch.setattr(settings, "FORWARD_TEST_SKIP_REGIME_GATES", True, raising=False)
         assert fwd.sleeve_risk_skip() == frozenset({"hmm_regime", "macro_kill_switch"})
+
+
+def test_forward_test_sleeves_refuse_buys_while_macro_data_is_unavailable(paper_env, monkeypatch):
+    """Missing macro DATA is a fail-closed case, not a regime veto (CONSTRAINT
+    #6): the SPY forward-test sleeves keep ``macro_kill_switch`` on then, and
+    no BUY fills. (Before this change they skipped it and traded anyway.)"""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(settings, "MACRO_REGIME_GATE_ENABLED", True, raising=False)
+    monkeypatch.setattr(settings, "FORWARD_TEST_SKIP_REGIME_GATES", True, raising=False)
+    exp = _expected_orders()
+    buyers = [sid for sid, e in exp.items() if e > 0]
+    assert buyers
+    broker = _FakeBroker()
+    macro = SimpleNamespace(killSwitch=True, data_unavailable=True, market_regime="RISK OFF",
+                            hmm_risk_on_probability=None, vix=20.0)
+    report = _run_with(broker, macro)
+    assert report.ran, report.reason
+    assert report.skipped_risk_checks == ["hmm_regime"]
+    for sid in buyers:
+        row = next(s for s in report.sleeves if s["strategy_id"] == sid)
+        assert all(o["status"] != "filled" for o in row["orders"] if o["side"] == "buy"), row
+    assert not [p for p in broker.store.get_open_positions() if p.qty > 0]

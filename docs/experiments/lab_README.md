@@ -830,3 +830,5 @@ on one bar series, with a re-score tool) once that lands.
   0; the books map NaN volume to 0 (`validation/lab_books.py`), so no universe changes. Unchanged: frozen
   reads and coverages are never re-run or rewritten, and every group's arms, rules, metrics, read dates,
   gates and stops. Nothing above is edited by this note.
+
+- 2026-11-30 (safety-gate sweep, review follow-up; no lab data was read): from this change a BUY is refused while macro data is unavailable (the macro kill switch fails closed; lab sleeves skip only the regime veto, never the missing-data block). The arms, metric and read rule are unchanged.

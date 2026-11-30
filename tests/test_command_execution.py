@@ -664,13 +664,33 @@ def test_kill_switch_abbreviated_or_valued_flag_still_needs_confirmation(monkeyp
     mock_popen.assert_not_called()
 
 
+def test_kill_switch_deactivate_soft_halt_requires_confirmation_then_succeeds(monkeypatch):
+    """--deactivate-soft-halt resumes BUYs, so it is confirmation-gated like
+    --deactivate (it was the one way to lift a halt without a confirm)."""
+    created: list = []
+    monkeypatch.setattr(orchestrator_runner.subprocess, "Popen", _recording_popen(created))
+    body = {"job_type": "command",
+            "params": {"command": "execution.kill_switch", "args": ["--deactivate-soft-halt"]}}
+    with _manifest_patch(), _enabled():
+        refused = client.post("/jobs", json=body, headers=_HEADERS)
+        assert refused.status_code == 400
+        assert "confirmation required" in refused.json()["detail"].lower()
+        assert created == []
+        body["params"]["confirm"] = True
+        ok = client.post("/jobs", json=body, headers=_HEADERS)
+    assert ok.status_code == 200, ok.text
+    assert created[0].args == [sys.executable, "-m", "execution.kill_switch",
+                               "--deactivate-soft-halt"]
+
+
 def test_kill_switch_status_and_soft_halt_flags_are_not_over_gated(monkeypatch):
-    """--status and the soft-halt flags are not prefixes of a gated flag, so
-    the prefix-aware gate does not start asking for a confirmation there."""
+    """--status and --activate-soft-halt (which only stops BUYs) are not prefixes
+    of a gated flag, so the prefix-aware gate does not start asking for a
+    confirmation there."""
     created: list = []
     monkeypatch.setattr(orchestrator_runner.subprocess, "Popen", _recording_popen(created))
     with _manifest_patch(), _enabled():
-        for args in (["--status"], ["--activate-soft-halt"], ["--deactivate-soft-halt"]):
+        for args in (["--status"], ["--activate-soft-halt"]):
             resp = client.post(
                 "/jobs",
                 json={"job_type": "command",

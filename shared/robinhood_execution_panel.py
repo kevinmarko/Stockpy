@@ -534,11 +534,14 @@ def build_reconciliation_summary(
     ]
     used: set = set()
 
-    def _claim(entry: Dict[str, Any]) -> bool:
+    def _claim(entry: Dict[str, Any], *, exact_only: bool = False) -> bool:
+        coid = str(entry.get("client_order_id", "") or "").strip()
         for r in _matching_receipts(
             str(entry.get("symbol", "")), str(entry.get("side", "")), placed_receipts,
-            client_order_id=str(entry.get("client_order_id", "") or ""),
+            client_order_id=coid,
         ):
+            if exact_only and (not coid or _receipt_order_id(r) != coid):
+                continue
             if id(r) not in used:
                 used.add(id(r))
                 return True
@@ -546,14 +549,21 @@ def build_reconciliation_summary(
 
     entries = [e for e in placed_ledger if isinstance(e, dict)]
     ok: Dict[int, bool] = {}
-    # Pass 1: entries whose id a receipt carries; pass 2: everything else.
-    receipt_ids = {_receipt_order_id(r) for r in placed_receipts} - {""}
+    # Pass 1: EVERY entry first takes the receipt that carries its exact
+    # client_order_id, so an id-less receipt is never spent by an id'd entry
+    # while the id'd receipt another entry needs is still free. Pass 2: the
+    # remaining id'd entries, then the id-less ones, take what is left
+    # (id-less receipts, then any same symbol+side receipt).
     for i, entry in enumerate(entries):
-        if str(entry.get("client_order_id", "") or "").strip() in receipt_ids:
-            ok[i] = _claim(entry)
-    for i, entry in enumerate(entries):
-        if i not in ok:
-            ok[i] = _claim(entry)
+        if _claim(entry, exact_only=True):
+            ok[i] = True
+    for with_id in (True, False):
+        for i, entry in enumerate(entries):
+            if i in ok:
+                continue
+            has_id = bool(str(entry.get("client_order_id", "") or "").strip())
+            if has_id == with_id:
+                ok[i] = _claim(entry)
     matched = [e for i, e in enumerate(entries) if ok[i]]
     unmatched = [e for i, e in enumerate(entries) if not ok[i]]
     return ReconciliationSummary(

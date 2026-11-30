@@ -1143,6 +1143,7 @@ HIGH_STAKES_COMMANDS: Dict[str, Dict[frozenset, str]] = {
     "execution.kill_switch": {
         frozenset({"--activate"}): "This activates the platform's global kill switch -- it immediately blocks ALL order submission.",
         frozenset({"--deactivate"}): "This deactivates the platform's global kill switch -- order submission resumes.",
+        frozenset({"--deactivate-soft-halt"}): "This deactivates the platform's soft halt -- BUYs resume.",
     },
     # database_setup.py takes NO argv (see its own trivial argparse -- added
     # only so cli_introspect can capture a real parser instead of dead-
