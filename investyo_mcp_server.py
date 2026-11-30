@@ -1834,13 +1834,15 @@ def run_backtest(symbol: str, period: str = "1y") -> str:
             "starting_value": start_val,
             "final_value": final_val,
             "total_return": round(total_ret, 4) if total_ret is not None else None,
-            "sharpe": round(sharpe, 2) if sharpe is not None else None,
-            "max_drawdown": round(max_dd, 4) if max_dd is not None else None,
-            "deployable": (
-                sharpe is not None
-                and sharpe >= 1.0
-                and (max_dd is None or max_dd <= 0.25)
-            ),
+            # Sharpe / MaxDD below are computed from the UNDERLYING ASSET's
+            # buy-and-hold price returns, not from the strategy's equity curve
+            # (run_backtrader_simulation exposes no curve), so they are labelled
+            # as such and there is deliberately no `deployable` verdict: the real
+            # deployability gate is validation/harness.py (PBO/DSR/net Sharpe/
+            # MaxDD in validation/thresholds.py), never an ad-hoc threshold here.
+            "underlying_sharpe": round(sharpe, 2) if sharpe is not None else None,
+            "underlying_max_drawdown": round(max_dd, 4) if max_dd is not None else None,
+            "stats_basis": "underlying asset buy-and-hold price returns (not the strategy equity curve)",
             "monthly_returns": m_returns,
         }
 
@@ -2418,6 +2420,7 @@ def get_portfolio_summary() -> str:
         # 1. Open Positions (Holdings)
         unrealized_pl = 0.0
         holdings_value = 0.0
+        unpriced_count = 0
 
         if not open_df.empty:
             summary.append("## Current Holdings")
@@ -2444,19 +2447,24 @@ def get_portfolio_summary() -> str:
                 shares = row["shares"]
                 curr_price = current_prices.get(symbol)
 
-                if curr_price is not None:
+                priced = (
+                    curr_price is not None
+                    and math.isfinite(float(curr_price))
+                    and float(curr_price) > 0
+                )
+                if priced:
                     value = curr_price * shares
                     if side == "long":
                         pl = (curr_price - entry_price) * shares
                     else:
                         pl = (entry_price - curr_price) * shares
+                    unrealized_pl += pl
+                    holdings_value += value
                 else:
-                    curr_price = 0.0
-                    value = 0.0
-                    pl = 0.0
-
-                unrealized_pl += pl
-                holdings_value += value
+                    # CONSTRAINT #4: a missing/non-finite quote is "N/A", never a
+                    # 0.0 price/value/P&L summed into the totals.
+                    curr_price = value = pl = None
+                    unpriced_count += 1
 
                 holdings_rows.append(
                     {
@@ -2465,11 +2473,9 @@ def get_portfolio_summary() -> str:
                         "Side": side.upper(),
                         "Shares": shares,
                         "Avg Cost": f"${entry_price:.2f}",
-                        "Current Price": f"${curr_price:.2f}"
-                        if curr_price > 0
-                        else "N/A",
-                        "Value": f"${value:,.2f}" if value > 0 else "N/A",
-                        "Unrealized P&L": f"${pl:+,.2f}",
+                        "Current Price": f"${curr_price:.2f}" if priced else "N/A",
+                        "Value": f"${value:,.2f}" if priced else "N/A",
+                        "Unrealized P&L": f"${pl:+,.2f}" if priced else "N/A",
                     }
                 )
 
@@ -2515,6 +2521,11 @@ def get_portfolio_summary() -> str:
         summary.append(f"- **Net Profit/Loss**: ${total_pl:+,.2f}")
         summary.append(f"- **Total Unrealized P&L**: ${unrealized_pl:+,.2f}")
         summary.append(f"- **Total Open Holdings Value**: ${holdings_value:,.2f}")
+        if unpriced_count:
+            summary.append(
+                f"- **Unpriced positions excluded from the unrealized P&L and "
+                f"holdings totals (no live quote)**: {unpriced_count}"
+            )
 
         return "\n".join(summary)
     except Exception as e:
@@ -5570,6 +5581,11 @@ def get_var_es_metrics(ticker: str, method: str = "historical") -> str:
         return f"failed to compute metrics for {ticker}: {e!s}"
 
 
+# Minimum share of priced portfolio value that must have bars in the shock window
+# for the replay to be reported as "the portfolio" (else it fails closed).
+_STRESS_MIN_COVERED_FRACTION = 0.5
+
+
 @mcp.tool()
 def run_stress_scenario_simulation(portfolio_id: str, scenario: str) -> str:
     """
@@ -5632,9 +5648,13 @@ def run_stress_scenario_simulation(portfolio_id: str, scenario: str) -> str:
         if not positions:
             return "No priced positions in the cached portfolio snapshot to stress test."
 
+        coverage: dict = {}
+
         def returns_fn(start: str, end: str) -> pd.Series:
             store = HistoricalStore()
-            returns_series = []
+            window_returns: dict = {}
+            values: dict = {}
+            uncovered: list[str] = []
 
             # Sum up total portfolio value to weight the returns
             total_value = sum(pos.quantity * pos.current_price for pos in positions)
@@ -5642,7 +5662,11 @@ def run_stress_scenario_simulation(portfolio_id: str, scenario: str) -> str:
                 return pd.Series(dtype=float)
 
             for pos in positions:
-                bars = store.get_bars(pos.symbol, lookback_days=5000)
+                try:
+                    bars = store.get_bars(pos.symbol, lookback_days=5000)
+                except Exception:
+                    bars = None
+                r = None
                 if bars is not None and not bars.empty:
                     # Filter for start/end dates
                     mask = (bars.index >= pd.to_datetime(start)) & (
@@ -5651,21 +5675,63 @@ def run_stress_scenario_simulation(portfolio_id: str, scenario: str) -> str:
                     window_bars = bars.loc[mask]
                     if not window_bars.empty:
                         r = window_bars["Close"].pct_change().dropna()
-                        weight = (pos.quantity * pos.current_price) / total_value
-                        returns_series.append(r * weight)
+                if r is None or r.empty:
+                    uncovered.append(pos.symbol)
+                    continue
+                window_returns[pos.symbol] = r
+                values[pos.symbol] = pos.quantity * pos.current_price
 
-            if not returns_series:
+            covered_value = sum(values.values())
+            coverage.update(
+                uncovered=sorted(uncovered),
+                covered_fraction=(covered_value / total_value) if total_value else 0.0,
+            )
+            if not window_returns:
+                return pd.Series(dtype=float)
+            if coverage["covered_fraction"] < _STRESS_MIN_COVERED_FRACTION:
+                # Too little of the book has bars in this window for the result
+                # to describe "the portfolio": fail closed (empty -> error).
                 return pd.Series(dtype=float)
 
-            # Align indices and sum row-wise for daily portfolio return
-            agg_returns = pd.concat(returns_series, axis=1).sum(axis=1)
-            return agg_returns
+            # Weights renormalized over the covered positions only. Days on which
+            # any covered symbol has no bar are dropped (inner alignment) --
+            # never zero-filled, which would understate the drawdown.
+            frame = pd.concat(
+                {
+                    sym: r * (values[sym] / covered_value)
+                    for sym, r in window_returns.items()
+                },
+                axis=1,
+            ).dropna(how="any")
+            if frame.empty:
+                return pd.Series(dtype=float)
+            return frame.sum(axis=1)
 
         scenario_obj = STRESS_SCENARIOS[scenario]
         result = run_stress_scenario(returns_fn, scenario_obj)
 
         if result.error:
-            return f"Stress test failed: {result.error}"
+            reason = ""
+            if coverage and coverage.get("uncovered"):
+                reason = (
+                    f" (price history missing in this window for: "
+                    f"{', '.join(coverage['uncovered'])}; covered "
+                    f"{coverage['covered_fraction']:.1%} of portfolio value, "
+                    f"minimum {_STRESS_MIN_COVERED_FRACTION:.0%})"
+                )
+            return f"Stress test failed: {result.error}{reason}"
+
+        coverage_note = ""
+        if coverage:
+            coverage_note = (
+                f"\nCoverage: {coverage['covered_fraction']:.1%} of priced portfolio "
+                "value (weights renormalized over covered positions)"
+            )
+            if coverage["uncovered"]:
+                coverage_note += (
+                    f"\nExcluded (no price history in window): "
+                    f"{', '.join(coverage['uncovered'])}"
+                )
 
         return (
             f"Scenario: {result.scenario}\n"
@@ -5674,6 +5740,7 @@ def run_stress_scenario_simulation(portfolio_id: str, scenario: str) -> str:
             f"Final Return: {result.final_return:.4%}\n"
             f"Survived: {result.survived}\n"
             f"Expected DD for short vol: {result.expected_max_dd_for_short_vol:.4%}"
+            f"{coverage_note}"
             f"{unpriced_note}"
         )
     except Exception as e:
@@ -5904,6 +5971,31 @@ def get_model_drift_report() -> str:
         return f"failed to generate model drift report: {e!s}"
 
 
+_COMPLIANCE_VALID_SIDES = frozenset({"buy", "long", "sell"})
+# DailySignals is a daily table: > 5 calendar days old spans a long weekend plus
+# a missed cycle, so its Kelly Target is no longer the current sizing.
+_COMPLIANCE_MAX_SIGNAL_AGE_DAYS = 5
+
+
+def _compliance_signal_staleness(row_data: dict) -> str | None:
+    """None when the DailySignals row is fresh; otherwise the UNAVAILABLE reason."""
+    from datetime import datetime
+
+    raw = row_data.get("timestamp")
+    try:
+        ts = datetime.fromisoformat(str(raw).strip().replace("Z", ""))
+    except (TypeError, ValueError):
+        return f"DailySignals timestamp {raw!r} is unparseable -- cannot judge row age"
+    now = datetime.now(ts.tzinfo) if ts.tzinfo is not None else datetime.now()
+    age_days = (now - ts).total_seconds() / 86400.0
+    if age_days > _COMPLIANCE_MAX_SIGNAL_AGE_DAYS:
+        return (
+            f"latest DailySignals row is {age_days:.1f} days old "
+            f"(> {_COMPLIANCE_MAX_SIGNAL_AGE_DAYS}) -- Kelly cap not evaluated"
+        )
+    return None
+
+
 @mcp.tool()
 def validate_order_compliance(ticker: str, side: str, size: float) -> str:
     """
@@ -5942,6 +6034,28 @@ def validate_order_compliance(ticker: str, side: str, size: float) -> str:
         tuple[str, str, str]
     ] = []  # (name, "PASS"/"FAIL"/"UNAVAILABLE", detail)
 
+    # Input validation first. Only FAIL verdicts are appended here (never a
+    # PASS) so a bad input can fail the order but a good one cannot, on its own,
+    # turn an otherwise UNAVAILABLE verdict into PASSED.
+    if side_l not in _COMPLIANCE_VALID_SIDES:
+        checks.append(
+            (
+                "order_side",
+                "FAIL",
+                f"unrecognized side {side!r} -- expected one of "
+                f"{sorted(_COMPLIANCE_VALID_SIDES)}",
+            )
+        )
+    size_f = _num(size)
+    if size_f is None or size_f <= 0:
+        checks.append(
+            (
+                "order_size",
+                "FAIL",
+                f"size {size!r} is not a finite positive number",
+            )
+        )
+
     try:
         columns, rows = _db_query(
             """SELECT * FROM DailySignals
@@ -5962,6 +6076,8 @@ def validate_order_compliance(ticker: str, side: str, size: float) -> str:
                 f"no DailySignals row found for {ticker_u} -- cannot evaluate Kelly cap",
             )
         )
+    elif (stale_reason := _compliance_signal_staleness(row_data)) is not None:
+        checks.append(("kelly_sizing_cap", "UNAVAILABLE", stale_reason))
     else:
         # ---- Check 1: Kelly sizing cap (BUY-side only) ----
         if side_l not in ("buy", "long"):
@@ -6446,6 +6562,35 @@ def audit_all_pwa_screens() -> str:
     return "\n".join(lines)
 
 
+_LOCAL_PWA_BASE = "http://localhost:5173"
+
+
+def _local_pwa_url(route: str) -> str:
+    """Build a URL on the local PWA from a caller-supplied route (SSRF guard).
+
+    The route is forced to start with "/" and must not contain an authority
+    trick ('@', backslash, whitespace/control chars); the parsed hostname of the
+    result must be exactly ``localhost`` on the PWA port. Raises ValueError.
+    """
+    from urllib.parse import urlsplit
+
+    r = str(route if route is not None else "/")
+    if not r.startswith("/"):
+        r = "/" + r
+    if (
+        "\\" in r
+        or r.startswith("//")
+        or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in r)
+        or "@" in r.split("?", 1)[0].split("#", 1)[0]
+    ):
+        raise ValueError(f"invalid route: {route!r}")
+    url = f"{_LOCAL_PWA_BASE}{r}"
+    parts = urlsplit(url)
+    if parts.hostname != "localhost" or parts.port != 5173 or parts.scheme != "http":
+        raise ValueError(f"invalid route: {route!r}")
+    return url
+
+
 @mcp.tool(meta=_VISUAL_DIFF_UI)
 def compare_screen_snapshots(route: str = "/", threshold_pct: float = 1.0) -> str:
     """
@@ -6469,8 +6614,10 @@ def compare_screen_snapshots(route: str = "/", threshold_pct: float = 1.0) -> st
 
     from settings import settings
 
-    base_url = "http://localhost:5173"
-    target_url = f"{base_url}{route}"
+    try:
+        target_url = _local_pwa_url(route)
+    except ValueError as exc:
+        return f"compare_screen_snapshots refused: {exc}"
 
     if settings.BROWSER_DIAGNOSTICS_ENABLED:
         import browser_diagnostics

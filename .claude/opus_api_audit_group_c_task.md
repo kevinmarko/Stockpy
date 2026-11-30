@@ -1,0 +1,22 @@
+# Opus API audit, group C: task tracker
+
+- [x] f0351 SSRF in compare_screen_snapshots
+- [x] f0048 login lockout re-lock
+- [x] f0763 live-trade proposal approve/reject compare-and-swap
+- [x] f0349 validate_order_compliance side/size/staleness
+- [x] f0041 get_portfolio_summary unpriced positions
+- [x] f0039 run_backtest relabel, drop `deployable`
+- [x] f0350 stress scenario coverage
+- [x] f0784 multi-block MCP text response
+- [x] f0022 registry publish over a corrupt file
+- [x] f0453 atomic YAML write
+- [x] f0028 EDGAR as-of lookahead
+- [x] f0027 EFTS placeholder text
+- [x] f0767 Wikipedia article resolution
+- [x] f0771 mixed-weight sentiment aggregate
+- [x] f0536 gross-profit candidate freshness
+- [x] f0744 agent credibility unmeasured
+- [x] f0334 partial last bar refresh
+- [x] f0335 do not cache empty results
+- [x] f0712 total_unrealized_pl None + webapp parity
+- [x] docs, targeted tests, local_ci quick

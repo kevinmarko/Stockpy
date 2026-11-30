@@ -14,7 +14,7 @@
  */
 
 import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
-import { mockApi } from "./mock";
+import { mockApi, MOCK_PORTFOLIO_UNPRICED } from "./mock";
 import { ApiError, ForecastBackfillConflictError, JobConflictError } from "./types";
 import type {
   CurvePoint,
@@ -386,6 +386,16 @@ describe("mock API — dangerous-key confirmation gate parity", () => {
   it("reports per-key applies covering exactly the written keys", async () => {
     const result = await mockApi.updateTunables({ KELLY_FRACTION: 0.6 });
     expect(Object.keys(result.per_key_applies!)).toEqual(Object.keys(result.written));
+  });
+});
+
+describe("mock API — /portfolio degraded (unpriced position) contract", () => {
+  it("total_unrealized_pl is null (never a partial sum) when a position has no P&L", () => {
+    const pf = MOCK_PORTFOLIO_UNPRICED;
+    const missing = pf.positions.filter((p) => p.unrealized_pl == null).length;
+    expect(missing).toBeGreaterThan(0);
+    expect(pf.total_unrealized_pl).toBeNull();
+    expect(pf.unrealized_pl_missing_count).toBe(missing);
   });
 });
 

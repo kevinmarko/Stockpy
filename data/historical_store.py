@@ -4075,11 +4075,19 @@ class HistoricalStore:
                 rows, columns=["symbol", "final_weighted_score", "is_bot", "credibility_weight"]
             )
             grouped = df.groupby("symbol").agg(
-                summed_final_weighted_score=("final_weighted_score", "sum"),
-                summed_credibility_weight=("credibility_weight", "sum"),
                 bot_activity_ratio=("is_bot", "mean"),
                 aggregated_source_credibility=("credibility_weight", "mean"),
             )
+            # Numerator and denominator over the SAME rows: a document with a
+            # NULL credibility_weight (or score) contributes to neither, else a
+            # mixed day divides weighted+unweighted scores by the weighted rows'
+            # weight alone and leaves [-1, 1].
+            weighted = df.dropna(subset=["final_weighted_score", "credibility_weight"])
+            weighted_sums = weighted.groupby("symbol").agg(
+                summed_final_weighted_score=("final_weighted_score", "sum"),
+                summed_credibility_weight=("credibility_weight", "sum"),
+            )
+            grouped = grouped.join(weighted_sums, how="left")
             result: Dict[str, Dict[str, float]] = {}
 
             # F-03 FIX: Replace iterrows() with itertuples() for a significant

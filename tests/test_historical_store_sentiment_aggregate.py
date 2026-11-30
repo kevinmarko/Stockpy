@@ -251,6 +251,28 @@ class TestNullCredibilityWeightGuard:
         assert result["GME"]["credibility_weighted_sentiment"] != result["GME"]["credibility_weighted_sentiment"]  # NaN
 
 
+class TestMixedNullWeightRows:
+    """f0771: the numerator summed final_weighted_score over ALL rows while the
+    denominator skipped NULL credibility_weight rows, so a mixed day left the
+    [-1, 1] range (e.g. 3.0)."""
+
+    def test_mixed_day_stays_in_unit_range_and_ignores_unweighted_rows(self, tmp_path):
+        store = HistoricalStore(db_path=str(tmp_path / "sentiment.db"))
+        docs = [
+            _make_doc(symbol="MIX", raw_sentiment_score=1.0, credibility_weight=0.5, as_of=_AS_OF),
+            _make_doc(symbol="MIX", raw_sentiment_score=1.0, credibility_weight=None, as_of=_AS_OF),
+            _make_doc(symbol="MIX", raw_sentiment_score=1.0, credibility_weight=None, as_of=_AS_OF),
+        ]
+        store.save_sentiment_documents(docs)
+
+        result = store.get_sentiment_aggregate_by_symbol(_TRADING_DAY)
+        v = result["MIX"]["credibility_weighted_sentiment"]
+        assert -1.0 <= v <= 1.0
+        assert v == pytest.approx(1.0, abs=1e-9)  # 0.5 / 0.5, NULL-weight rows excluded
+        # bot ratio / mean credibility still describe the whole day
+        assert result["MIX"]["bot_activity_ratio"] == pytest.approx(0.0)
+
+
 class TestEmptyAndFailureDegradation:
     def test_no_rows_for_day_returns_empty_dict(self, tmp_path):
         store = HistoricalStore(db_path=str(tmp_path / "sentiment.db"))

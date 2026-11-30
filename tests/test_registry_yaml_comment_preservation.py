@@ -407,3 +407,22 @@ def test_restored_note_survives_a_real_metrics_write(tmp_registry: Path):
 
     after = load_registry(tmp_registry)["models"]["options_meta_labeler"]["notes"]
     assert after == before, "the restored note did not survive a registry write"
+
+
+def test_failed_dump_leaves_existing_file_untouched(tmp_path):
+    """f0453: a representer error used to truncate the target (opened with 'w'
+    before dump_yaml ran)."""
+    import pytest
+    import yaml
+
+    import yaml_comment_io as yio
+
+    target = tmp_path / "watch_rules.yaml"
+    original = "# header\nrules:\n  - a: 1\n"
+    target.write_text(original, encoding="utf-8")
+
+    with pytest.raises(yaml.YAMLError):
+        yio.write_yaml_preserving_header({"rules": [object()]}, target)
+
+    assert target.read_text(encoding="utf-8") == original
+    assert not list(tmp_path.glob("*.tmp"))

@@ -397,7 +397,7 @@ class Cache:
 
         On the first call (cold cache) the full history is downloaded once via
         ``fetch_fn(symbol)`` and persisted.  On subsequent calls only bars
-        after the last cached date are requested via
+        from the last cached date (inclusive) are requested via
         ``fetch_fn(symbol, start="YYYY-MM-DD")``, merged onto the cached
         series, de-duplicated on the DatetimeIndex, and re-persisted.
 
@@ -448,7 +448,12 @@ class Cache:
 
             # Cadence window elapsed: fetch only the delta.
             if last_bar_date_str:
-                start_dt = pd.Timestamp(last_bar_date_str) + pd.Timedelta(days=1)
+                # Start AT the last cached bar (inclusive), not the day after: a
+                # last bar cached while its session was still in progress is
+                # partial, and the keep="last" de-duplication below lets the
+                # re-fetched bar replace it. (Starting the day after never
+                # refreshed it.)
+                start_dt = pd.Timestamp(last_bar_date_str)
                 start_str = start_dt.strftime("%Y-%m-%d")
                 logger.info(
                     "Fetching history delta from %s for %s (namespace=%s)",
@@ -484,7 +489,8 @@ class Cache:
                     if merged.index.tz is not None:
                         merged.index = merged.index.tz_convert(None)
 
-            self._persist_history(symbol, namespace, cadence, merged, now)
+            if not merged.empty:
+                self._persist_history(symbol, namespace, cadence, merged, now)
             return merged
 
         # Cold cache — full fetch.
@@ -498,6 +504,11 @@ class Cache:
                 df.index = pd.to_datetime(df.index)
                 if df.index.tz is not None:
                     df.index = df.index.tz_convert(None)
+        if df.empty:
+            # An empty frame is a failed/empty fetch, not history: persisting it
+            # would pin "no data" for the whole cadence window.
+            logger.warning("Empty history fetch for %s (namespace=%s): not cached", symbol, namespace)
+            return df
         self._persist_history(symbol, namespace, cadence, df, now)
         return df
 
@@ -582,6 +593,18 @@ def _inject_cache(cache: Optional[Cache]) -> None:
 # @cached DECORATOR
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _is_empty_result(value: Any) -> bool:
+    """True for None and empty frames/containers (never cached by ``@cached``)."""
+    if value is None:
+        return True
+    empty = getattr(value, "empty", None)
+    if isinstance(empty, bool):
+        return empty
+    if isinstance(value, (dict, list, tuple, set, frozenset, str, bytes)):
+        return len(value) == 0
+    return False
+
+
 def cached(
     namespace: str,
     cadence: Cadence,
@@ -641,6 +664,12 @@ def cached(
                 logger.debug("Cache miss: %s/%s (cadence=%s)", namespace, key, cadence.name)
 
             value = fn(*args, **kwargs)
+            if _is_empty_result(value):
+                # A None/empty result is usually a failed or not-yet-available
+                # fetch: caching it would serve "nothing" for the full TTL
+                # (90/365 days for the slow cadences).
+                logger.info("Cache skip (empty result): %s/%s", namespace, key)
+                return value
             store.set(namespace, key, value, cadence)
             return value
 

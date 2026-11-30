@@ -49,11 +49,19 @@ class TestResolveArticleTitle:
     def test_ticker_only_when_no_company_name(self):
         assert resolve_article_title("AAPL") == ["AAPL"]
 
-    def test_ticker_then_company_name(self):
-        assert resolve_article_title("AAPL", "Apple Inc.") == ["AAPL", "Apple Inc."]
+    def test_company_name_first_and_ticker_not_tried_when_name_present(self):
+        assert resolve_article_title("AAPL", "Apple Inc.") == ["Apple Inc."]
+
+    def test_short_or_word_tickers_never_used_as_article_title(self):
+        """f0767: F, T, V, CAT, KEY, NOW, PLAY resolve to unrelated articles."""
+        for sym in ("F", "T", "V", "CAT", "KEY", "NOW", "PLAY"):
+            assert resolve_article_title(sym) == []
+        assert resolve_article_title("F", "Ford Motor Company") == ["Ford Motor Company", "Ford Motor"]
 
     def test_placeholder_company_name_excluded(self):
-        assert resolve_article_title("XYZ", "Unknown Asset") == ["XYZ"]
+        # placeholder name + a 3-letter ticker -> no safe candidate at all
+        assert resolve_article_title("XYZ", "Unknown Asset") == []
+        assert resolve_article_title("ABCD", "Unknown Asset") == ["ABCD"]
 
     def test_company_name_identical_to_ticker_not_duplicated(self):
         assert resolve_article_title("AAPL", "AAPL") == ["AAPL"]
@@ -181,7 +189,7 @@ class TestWikipediaPageviewsSource:
 # ---------------------------------------------------------------------------
 
 class TestComputeAttentionScore:
-    def test_ticker_title_succeeds_company_name_not_tried(self):
+    def test_company_title_succeeds_ticker_not_tried(self):
         mock_source = MagicMock()
         series, as_of = _series(1000.0, 1000.0)
         mock_source.fetch_daily_series.return_value = series
@@ -190,22 +198,23 @@ class TestComputeAttentionScore:
                 "AAPL", "Apple Inc.", source=mock_source, lookback_days=30, as_of=as_of,
             )
         assert score == pytest.approx(0.0, abs=1e-9)
-        mock_source.fetch_daily_series.assert_called_once_with("AAPL", 30)
+        mock_source.fetch_daily_series.assert_called_once_with("Apple Inc.", 30)
 
-    def test_falls_back_to_company_name_when_ticker_title_fails(self):
+    def test_ticker_never_tried_after_company_name_fails(self):
         mock_source = MagicMock()
         series, as_of = _series(1000.0, 2000.0)
 
         def side_effect(title, lookback_days):
-            return None if title == "AAPL" else series
+            return None if title == "Apple Inc." else series
 
         mock_source.fetch_daily_series.side_effect = side_effect
         with patch("settings.settings.PYTRENDS_ENABLED", False):
             score = compute_attention_score(
                 "AAPL", "Apple Inc.", source=mock_source, lookback_days=30, as_of=as_of,
             )
-        assert not math.isnan(score)
-        assert mock_source.fetch_daily_series.call_count == 2
+        # f0767: the bare ticker is never a fallback when a company name exists.
+        assert math.isnan(score)
+        mock_source.fetch_daily_series.assert_called_once_with("Apple Inc.", 30)
 
     def test_no_data_anywhere_and_pytrends_disabled_is_nan(self):
         mock_source = MagicMock()
@@ -467,7 +476,7 @@ def test_module_cites_da_engelberg_gao():
 class TestLegalSuffixCandidate:
     def test_medallion_financial_corp_gets_a_stripped_fallback(self):
         assert resolve_article_title("MFIN", "Medallion Financial Corp.") == [
-            "MFIN", "Medallion Financial Corp.", "Medallion Financial",
+            "Medallion Financial Corp.", "Medallion Financial",
         ]
 
     def test_stripped_candidate_is_last_never_before_the_full_name(self):
@@ -476,12 +485,12 @@ class TestLegalSuffixCandidate:
 
     def test_single_word_remainder_is_not_added(self):
         # "Apple" is the fruit: a wrong article would be a fabricated signal.
-        assert resolve_article_title("AAPL", "Apple Inc.") == ["AAPL", "Apple Inc."]
+        assert resolve_article_title("AAPL", "Apple Inc.") == ["Apple Inc."]
 
     def test_multiple_suffixes_and_no_suffix(self):
         assert _strip_legal_suffix("Foo Bar Co., Ltd.") == "Foo Bar"
         assert _strip_legal_suffix("Berkshire Hathaway") == "Berkshire Hathaway"
-        assert resolve_article_title("B", "Berkshire Hathaway") == ["B", "Berkshire Hathaway"]
+        assert resolve_article_title("B", "Berkshire Hathaway") == ["Berkshire Hathaway"]
 
 
 class TestWikipedia429Backoff:

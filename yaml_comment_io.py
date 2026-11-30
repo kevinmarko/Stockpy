@@ -34,6 +34,7 @@ Both splicers follow the same two rules:
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any, Optional
 
@@ -259,8 +260,22 @@ def write_yaml_preserving_header(
     if header is None:
         header = bootstrap_header
 
-    with open(path, "w", encoding="utf-8") as f:
-        if header:
-            f.write(header)
-            f.write("\n")
-        f.write(dump_yaml(data, width=width))
+    # Serialize FIRST: a representer error must leave the target untouched
+    # (opening with "w" truncated it before dump_yaml ran). Then write a temp
+    # file beside the target, fsync, and os.replace so a crash mid-write can
+    # never leave a truncated watch_rules.yaml / registry.yaml either.
+    body = dump_yaml(data, width=width)
+    text = (header + "\n" if header else "") + body
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise

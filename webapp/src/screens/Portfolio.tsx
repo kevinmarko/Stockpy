@@ -231,7 +231,7 @@ export function Portfolio() {
                 <div
                   className="num"
                   style={{
-                    color: p.total_unrealized_pl >= 0 ? theme.growth : theme.decline,
+                    color: p.total_unrealized_pl == null ? undefined : p.total_unrealized_pl >= 0 ? theme.growth : theme.decline,
                     fontWeight: 700,
                     fontSize: "var(--t-body)",
                   }}
@@ -245,7 +245,7 @@ export function Portfolio() {
               <Tile
                 label="Unrealized P&L"
                 value={fmtSignedUsd(p.total_unrealized_pl)}
-                tone={p.total_unrealized_pl >= 0 ? "pos" : "neg"}
+                tone={p.total_unrealized_pl == null ? undefined : p.total_unrealized_pl >= 0 ? "pos" : "neg"}
               />
               <Tile label="Dividends" value={fmtUsd(p.total_dividends)} />
               <Tile label="Positions" value={p.position_count} />

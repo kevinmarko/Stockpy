@@ -49,12 +49,12 @@ Wikipedia article titles are almost always company names, not ticker
 symbols -- e.g. the real article for `AAPL` is "Apple Inc.", not "AAPL".
 This module does NOT build a dedicated ticker->company-name resolution
 service (that would be a new API dependency all its own, out of scope for
-this first cut). Instead `resolve_article_title()` tries the ticker symbol
-itself first (works for the minority of tickers that also happen to be a
-real article/redirect title), then falls back to a `company_name` string if
-the caller supplies one (e.g. from `dto_models.FundamentalDataDTO
-.company_name`, already computed this cycle by `ProcessingStep` in
-`pipeline/production_steps.py`). For most symbols with no usable
+this first cut). Instead `resolve_article_title()` tries a `company_name`
+string first if the caller supplies one, and the bare ticker only when there
+is no company name and it is >= 4 characters and not a common word (a bare
+"F"/"T"/"CAT"/"KEY" is an unrelated article). The company name comes e.g.
+from `dto_models.FundamentalDataDTO.company_name`, already computed this
+cycle by `ProcessingStep` in `pipeline/production_steps.py`. For most symbols with no usable
 `company_name` on hand, this will legitimately 404 and degrade to NaN --
 that is an accepted, documented limitation of this first cut, not a bug.
 
@@ -502,32 +502,49 @@ def _strip_legal_suffix(name: str) -> str:
         out = new
 
 
+# Short tickers that are also ordinary English words / unrelated Wikipedia titles.
+# Best effort, deliberately conservative: used only when the bare ticker is the
+# LAST resort (no company name), where a wrong article's pageviews would be
+# silently scored as the symbol's attention.
+_AMBIGUOUS_WORD_TICKERS = frozenset({
+    "ALSO", "BEST", "CARE", "CASH", "COOL", "DATA", "DEAL", "EASY", "EDIT",
+    "FAST", "FREE", "FUND", "GOOD", "HOME", "HOPE", "LIFE", "LOVE", "MAIN",
+    "MIND", "NEXT", "OPEN", "PLAY", "REAL", "SAFE", "SAVE", "SEND", "TRUE",
+    "UNIT", "VIEW", "WELL", "WORK", "YEAR",
+})
+
+
 def resolve_article_title(symbol: str, company_name: Optional[str] = None) -> List[str]:
     """Ordered, best-effort list of candidate Wikipedia article titles for
     ``symbol`` -- SIMPLE by design, see module docstring. Try order:
 
-    1. The ticker symbol itself.
-    2. ``company_name`` (if supplied and distinct/non-placeholder) -- the
-       more reliable candidate in practice, tried second since it requires
-       the caller to already have fundamentals for this symbol on hand.
-    3. ``company_name`` with trailing legal suffixes stripped ("Medallion
+    1. ``company_name`` (if supplied and distinct/non-placeholder).
+    2. ``company_name`` with trailing legal suffixes stripped ("Medallion
        Financial Corp." -> "Medallion Financial"), because Wikipedia titles
-       rarely carry them. Tried LAST and only when at least two words remain:
-       a one-word remainder ("Apple") is too likely to be an unrelated article
-       (the fruit), and a wrong article's pageviews would be a fabricated
-       attention signal.
+       rarely carry them. Only when at least two words remain: a one-word
+       remainder ("Apple") is too likely to be an unrelated article (the
+       fruit), and a wrong article's pageviews would be a fabricated attention
+       signal.
+    3. The bare ticker, ONLY when there is no usable company name AND it
+       cannot be a letter or common word (>= 4 characters, not in
+       ``_AMBIGUOUS_WORD_TICKERS``). A bare "F", "T", "V", "CAT", "KEY" or
+       "NOW" resolves to an unrelated article whose pageviews would otherwise
+       become the symbol's attention score. With a company name that fails to
+       resolve, the ticker is never tried as a fallback.
     """
     candidates: List[str] = []
     sym = (symbol or "").strip()
-    if sym:
-        candidates.append(sym)
+    has_company = False
     if company_name:
         cleaned = str(company_name).strip()
         if cleaned and cleaned.upper() not in ("N/A", "UNKNOWN", "UNKNOWN ASSET") and cleaned != sym:
+            has_company = True
             candidates.append(cleaned)
             stripped = _strip_legal_suffix(cleaned)
             if stripped and stripped not in candidates and len(stripped.split()) >= 2:
                 candidates.append(stripped)
+    if not has_company and len(sym) >= 4 and sym.upper() not in _AMBIGUOUS_WORD_TICKERS:
+        candidates.append(sym)
     return candidates
 
 

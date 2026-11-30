@@ -201,6 +201,15 @@ class TestExtractPayload:
         blocks = [{"type": "text", "text": text[:10]}, {"type": "text", "text": text[10:]}]
         assert ai.extract_payload(blocks) == (True, POSITIONS)
 
+    def test_several_parsable_blocks_are_unusable_not_first_wins(self):
+        """f0784: two JSON blocks whose join is not JSON used to return only the
+        first one, silently dropping the rest."""
+        blocks = [
+            {"type": "text", "text": json.dumps(POSITIONS)},
+            {"type": "text", "text": json.dumps({"extra": 1})},
+        ]
+        assert ai.extract_payload(blocks) == (False, None)
+
     @pytest.mark.parametrize("resp", [
         "Error: rate limited",
         [{"type": "text", "text": "not json"}],

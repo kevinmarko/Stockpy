@@ -371,6 +371,20 @@ class TestLocalJSONStore:
         assert record.author == "kevin"
         assert manifest.prompts["gravity.system"].latest == "1.0.0"
 
+    def test_publish_refuses_to_overwrite_a_corrupt_registry(self, tmp_path):
+        """f0022: a corrupt registry must raise, not be replaced by a fresh
+        manifest containing only the new prompt."""
+        import pytest
+
+        from prompt_registry.store import RegistryFetchError
+
+        reg = tmp_path / "registry.json"
+        reg.write_text("{ this is not json", encoding="utf-8")
+        store = LocalJSONStore(reg)
+        with pytest.raises(RegistryFetchError):
+            store.publish("p.id", "1.0.0", "b", "sha", "sig")
+        assert reg.read_text(encoding="utf-8") == "{ this is not json"
+
     def test_publish_round_trip_via_fetch(self, tmp_path):
         """A published version is immediately readable via fetch_manifest()."""
         store = LocalJSONStore(tmp_path / "registry.json")

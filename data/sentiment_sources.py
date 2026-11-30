@@ -1690,6 +1690,37 @@ class StockTwitsSource(SentimentSource):
 # SEC EDGAR — free, no auth, requires a compliant User-Agent.
 # ---------------------------------------------------------------------------
 
+_EDGAR_DATE_ONLY_STAMP_HOUR_ET = 20  # after the 16:00 close and the 17:30 EDGAR cutoff
+
+
+def _edgar_filing_stamp(date_str: Any, acceptance: Any = None) -> Optional[datetime]:
+    """UTC as-of timestamp for an EDGAR filing, never earlier than it was public.
+
+    ``acceptance`` (the submissions feed's ``acceptanceDateTime``, UTC, e.g.
+    ``2026-11-02T21:05:33.000Z``) is the real moment the filing became public and
+    is used when present. A date-only ``filingDate`` / EFTS ``file_date`` is
+    stamped 20:00 America/New_York ON that date, not 00:00 UTC: midnight UTC is
+    19:00/20:00 ET on the PREVIOUS day, i.e. before the filing existed, which
+    leaks it into the prior session. Returns None when neither parses.
+    """
+    if isinstance(acceptance, str) and acceptance.strip():
+        try:
+            return datetime.strptime(acceptance.strip()[:19], "%Y-%m-%dT%H:%M:%S").replace(
+                tzinfo=timezone.utc
+            )
+        except ValueError:
+            pass
+    if not date_str or not isinstance(date_str, str):
+        return None
+    try:
+        day = datetime.strptime(date_str, "%Y-%m-%d")
+    except ValueError:
+        return None
+    return day.replace(
+        hour=_EDGAR_DATE_ONLY_STAMP_HOUR_ET, tzinfo=ZoneInfo("America/New_York")
+    ).astimezone(timezone.utc)
+
+
 class EdgarSource(SentimentSource):
     """SEC EDGAR recent-filings feed (8-K current reports) for a ticker, plus
     an opt-in full-text-search (EFTS) extension that also ingests 10-K/10-Q
@@ -1772,13 +1803,15 @@ class EdgarSource(SentimentSource):
             forms = recent.get("form", [])
             dates = recent.get("filingDate", [])
             descriptions = recent.get("primaryDocDescription", [])
+            acceptances = recent.get("acceptanceDateTime", []) or []
             docs: List[SentimentDocument] = []
-            for form, date_str, desc in zip(forms, dates, descriptions):
+            for i, (form, date_str, desc) in enumerate(zip(forms, dates, descriptions)):
                 if form != "8-K":
                     continue
-                try:
-                    as_of = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-                except ValueError:
+                as_of = _edgar_filing_stamp(
+                    date_str, acceptances[i] if i < len(acceptances) else None
+                )
+                if as_of is None:
                     continue
                 if as_of < since:
                     continue
@@ -1852,10 +1885,10 @@ class EdgarSource(SentimentSource):
     ) -> List[SentimentDocument]:
         """EFTS keyword/form/date-filtered search, plus 10-K/10-Q body-text
         ingestion for matched filings of those form types. Other matched
-        form types (e.g. 8-K, when included in ``EDGAR_FULLTEXT_FORMS``) are
-        represented by a short entity/form headline-style string rather than
-        a body fetch, since the always-on submissions-feed path above
-        already covers 8-K headline text.
+        form types (e.g. 8-K, when included in ``EDGAR_FULLTEXT_FORMS``) and
+        10-K/10-Q hits whose body cannot be fetched are skipped: no
+        synthesized text is ever scored, and the always-on submissions-feed
+        path already covers 8-K text.
         """
         forms = [f.strip().upper() for f in settings_obj.EDGAR_FULLTEXT_FORMS.split(",") if f.strip()]
         if not forms:
@@ -1890,15 +1923,17 @@ class EdgarSource(SentimentSource):
                         symbol, form, exc,
                     )
                 if not body_text:
-                    # Degrade to a headline-style stand-in rather than drop
-                    # the filing entirely -- still a real, dated document.
-                    body_text = f"{entity_name} {form} filing"
+                    # No body text -> nothing real to score: skip the filing
+                    # rather than score a synthesized "<entity> <form> filing"
+                    # string (CONSTRAINT #4; the 8-K path refuses this too).
+                    continue
                 for chunk in self._chunk_text(body_text, chunk_tokens)[: self._MAX_CHUNKS_PER_FILING]:
                     texts.append(chunk)
                     stamps.append(as_of)
-            else:
-                texts.append(f"{entity_name} {form} filing")
-                stamps.append(as_of)
+            # Other forms (e.g. 8-K) have no body fetched here and the always-on
+            # submissions-feed path already covers 8-K text; a synthesized
+            # "<entity> <form> filing" headline would be scored as if real, so
+            # they are skipped.
 
         if not texts:
             return []
@@ -1985,12 +2020,8 @@ class EdgarSource(SentimentSource):
 
     @staticmethod
     def _parse_filing_date(date_str: Optional[str]) -> Optional[datetime]:
-        if not date_str:
-            return None
-        try:
-            return datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-        except (ValueError, TypeError):
-            return None
+        # EFTS gives a date only: stamp it after the ET close (lookahead-safe).
+        return _edgar_filing_stamp(date_str)
 
     @staticmethod
     def _filing_document_url(cik: str, hit: Dict[str, Any]) -> Optional[str]:

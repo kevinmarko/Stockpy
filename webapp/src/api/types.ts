@@ -273,7 +273,10 @@ export interface PortfolioPositionView {
 export interface Portfolio {
   total_equity: number | null;
   buying_power: number | null;
-  total_unrealized_pl: number;
+  /** null when any position has no finite unrealized P/L (never a partial sum). */
+  total_unrealized_pl: number | null;
+  /** How many positions lack a finite unrealized P/L (why the total is null). */
+  unrealized_pl_missing_count?: number;
   total_dividends: number | null;
   position_count: number;
   positions: PortfolioPositionView[];

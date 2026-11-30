@@ -248,7 +248,8 @@ function DashboardBody() {
                     </button>
                   </div>
                 </div>
-                <div className="num" style={{ color: shownPortfolio.total_unrealized_pl >= 0 ? theme.growth : theme.decline, fontSize: "var(--t-body)", marginBottom: "var(--s-3)" }}>
+                <div className="num" style={{ color: shownPortfolio.total_unrealized_pl == null ? undefined : shownPortfolio.total_unrealized_pl >= 0 ? theme.growth : theme.decline, fontSize: "var(--t-body)", marginBottom: "var(--s-3)" }}
+                  title={shownPortfolio.total_unrealized_pl == null ? `Unavailable: ${shownPortfolio.unrealized_pl_missing_count ?? "some"} position(s) have no live price` : undefined}>
                   {fmtSignedUsd(shownPortfolio.total_unrealized_pl)} unrealized
                 </div>
                 <div className="tiles">

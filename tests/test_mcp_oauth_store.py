@@ -573,3 +573,24 @@ def test_ensure_login_state_schema_is_noop_on_fresh_db():
     store._ensure_login_state_schema()
     store._ensure_login_state_schema()
     assert store.is_locked_out() is False
+
+
+def test_lockout_relocks_after_first_lock_expires(monkeypatch: pytest.MonkeyPatch):
+    """f0048: after a lock expires the failure window restarts and re-locks."""
+    store = _store()
+    t0 = 1_000_000.0
+    with monkeypatch.context() as clock:
+        clock.setattr(oauth_store.time, "time", lambda: t0)
+        for _ in range(oauth_store.LOGIN_LOCKOUT_THRESHOLD):
+            store.record_login_failure()
+        assert store.is_locked_out() is True
+
+        t1 = t0 + oauth_store.LOGIN_LOCKOUT_SECONDS + 1
+        clock.setattr(oauth_store.time, "time", lambda: t1)
+        assert store.is_locked_out() is False
+
+        crossed = False
+        for _ in range(oauth_store.LOGIN_LOCKOUT_THRESHOLD):
+            crossed = store.record_login_failure()
+        assert crossed is True
+        assert store.is_locked_out() is True
