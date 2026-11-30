@@ -138,7 +138,8 @@ def test_a_pass_freezes_coverage_then_the_read_then_the_window_and_guards(sched)
     assert sum(1 for c in calls if "--freeze" in c and _flag(c, "--study") == "l5") == 1
     # The guard log has one line per group, and the last sees all four reads.
     lines = [json.loads(x) for x in (out / ls.LOG_FILE).read_text().splitlines()]
-    assert [x["trigger"] for x in lines] == [f"{ls.file_name(s)} frozen" for s in ("l1", "l3", "l5", "l6", "l9")]
+    assert [x["trigger"] for x in lines] == [f"{ls.file_name(s)} frozen"
+                                             for s in ("l1", "l3", "l5", "l6", "l2", "l9")]
     g5 = lines[-1]["guards"]["groups"]["l5_short_term_reversal"]
     assert g5["lottery"]["measurable"] and g5["lottery"]["passes"]     # 3% > the 1% bar
     # L9's benchmark read freezes after the four readable groups.

@@ -37,6 +37,7 @@ ARMS = {
     "l3_quality": ("multifactor", "quality"),
     "l5_short_term_reversal": ("losers",),
     "l6_low_volatility": ("low_vol",),
+    "l2_ml_ranker": ("blend", "gbm"),
 }
 
 

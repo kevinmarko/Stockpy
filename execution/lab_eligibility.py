@@ -40,7 +40,10 @@ line whose ``trigger`` is ``"<file> frozen"`` (written by the scheduler in the
 pass that froze it); failing that, the date that opens the scheduler's draft
 note ``lab_studies/<file>_note.md``. Start = ``PAPER_LAB_START_DATE`` when the
 read date is before it, else the first NYSE session of the month after the
-read date (``execution/lab_registry.py::DATES_MOVE_RULE``). A group is decided
+read date (``execution/lab_registry.py::DATES_MOVE_RULE``); a group in
+``DAY_AFTER_FREEZE_GROUPS`` (L2, operator decision of 2026-11-30) starts on the
+first NYSE session after its read date instead, and its record carries its
+first fill and the reads moved from it. A group is decided
 on the first pass whose last finished session is on or after the session
 before its start, so every read frozen by then counts for the shared controls.
 
@@ -102,6 +105,88 @@ RANDOM_GATE_READS: Tuple[str, ...] = ("l1_momentum", "l5_short_term_reversal", "
 #: ETFs, L9 is backtest only).
 RANDOM_SERVES: Tuple[str, ...] = ("l1_momentum", "l2_ml_ranker", "l3_quality", "l5_short_term_reversal",
                                   "l6_low_volatility", "l7_earnings_drift", "l8_value")
+
+# --- L2 (ML ranker; operator OK 2026-11-30): its builder exists now
+# (scripts/lab_sleeve_build.py's l2 family). Its primary control is its own arm
+# blend. Besides rule 4's gate it needs its own extra gate, the IC gate, which
+# its frozen read carries (docs/experiments/l2_ml_ranker.md, "Extra gate before
+# any paper cash" and the dated note of 2026-11-30).
+LIVE_GROUPS += ("l2_ml_ranker",)
+#: The operator's decision of 2026-11-30 (L4, L7, L8 and L2): these groups start
+#: on the first NYSE session after their read's date, so they trade from the
+#: first fill after the read freezes and passes, as L1, L3, L5 and L6 did; their
+#: reads count from that first fill (dates-move rule). The same mechanism as held
+#: PR #1568 (whose tuple adds l4_etf_trend).
+DAY_AFTER_FREEZE_GROUPS: Tuple[str, ...] = ("l2_ml_ranker",)
+
+
+def day_after_freeze_start(read_d: date, paper_start: date, is_trading_day: "TradingDayFn") -> Optional[date]:
+    """The first NYSE session strictly after ``read_d``, never before
+    ``paper_start``. None = calendar unavailable."""
+    nxt = next_session(read_d, is_trading_day)
+    if nxt is None:
+        return None
+    return max(nxt, paper_start)
+
+
+def first_fill_on_or_after(start: date, cadence: str, is_trading_day: "TradingDayFn") -> Optional[date]:
+    """The first session on or after ``start`` whose previous session is a
+    ``cadence`` signal day: the sleeve's first fill. None = calendar unavailable."""
+    from execution.lab_sleeves import is_signal_day
+
+    d = start if is_trading_day(start) else next_session(start, is_trading_day)
+    for _ in range(140):
+        if d is None:
+            return None
+        prev = previous_session(d, is_trading_day)
+        sig = is_signal_day(prev, cadence, is_trading_day) if prev is not None else None
+        if sig is None:
+            return None
+        if sig:
+            return d
+        d = next_session(d, is_trading_day)
+    return None
+
+
+def moved_reads(study: "LabStudy", first_fill: date) -> Dict[str, Optional[str]]:
+    """The study's registered fidelity and edge reads moved by the days its
+    first fill lies after its registered start (the dates-move rule)."""
+    try:
+        shift = first_fill - date.fromisoformat(str(study.planned_start))
+    except ValueError:
+        return {"fidelity_read": None, "edge_read": None}
+    out: Dict[str, Optional[str]] = {}
+    for k in ("fidelity_read", "edge_read"):
+        v = getattr(study, k)
+        out[k] = (date.fromisoformat(v) + shift).isoformat() if v else None
+    return out
+
+
+def l2_ic_gate(report: Mapping[str, Any]) -> Dict[str, Any]:
+    """L2's extra gate from its frozen read (strict: ``ic_gate.passes is True``;
+    a missing or malformed block fails)."""
+    ic = report.get("ic_gate")
+    out: Dict[str, Any] = {"name": "IC gate", "passes": False}
+    if not isinstance(ic, Mapping):
+        out["reason"] = "the read has no IC gate result"
+        return out
+    for k in ("months", "t_bar", "first_month", "last_month"):
+        if k in ic:
+            out[k] = ic[k]
+    out["gbm_t"] = (ic.get("gbm") or {}).get("t") if isinstance(ic.get("gbm"), Mapping) else None
+    out["gbm_mean_ic"] = (ic.get("gbm") or {}).get("mean") if isinstance(ic.get("gbm"), Mapping) else None
+    out["blend_mean_ic"] = (ic.get("blend") or {}).get("mean") if isinstance(ic.get("blend"), Mapping) else None
+    if ic.get("passes") is not True:
+        out["reason"] = f"IC gate not passed: {ic.get('reason')}"
+    else:
+        out["passes"] = True
+        out["reason"] = "IC gate passed"
+    return out
+
+
+#: A group's own gate beyond rule 4, read from its frozen read (strict).
+EXTRA_GATES: Dict[str, Callable[[Mapping[str, Any]], Dict[str, Any]]] = {"l2_ml_ranker": l2_ic_gate}
+# --- end L2
 
 
 def _lab_gate_basis() -> str:
@@ -283,9 +368,14 @@ def previous_session(d: date, is_trading_day: TradingDayFn) -> Optional[date]:
     return None
 
 
-def group_start(read_d: date, paper_start: date, is_trading_day: TradingDayFn) -> Optional[date]:
+def group_start(read_d: date, paper_start: date, is_trading_day: TradingDayFn,
+                group: Optional[str] = None) -> Optional[date]:
     """The dates-move rule: ``paper_start`` when the read came before it, else the
-    first NYSE session of the month after the read. None = calendar unavailable."""
+    first NYSE session of the month after the read. A group in
+    ``DAY_AFTER_FREEZE_GROUPS`` starts on the session after its read instead
+    (operator decision of 2026-11-30). None = calendar unavailable."""
+    if group in DAY_AFTER_FREEZE_GROUPS:
+        return day_after_freeze_start(read_d, paper_start, is_trading_day)
     if read_d < paper_start:
         return paper_start
     first_of_next = (read_d.replace(day=1) + timedelta(days=32)).replace(day=1)
@@ -465,7 +555,7 @@ def _decide_group(output_dir: Path, group: str, *, pinned_end: date, now_utc: da
                             "the start cannot be set, so it is not decided",
                             push=_push_once(output_dir, f"read_date:{group}")))
         return
-    start = group_start(rd, paper_start, is_trading_day)
+    start = group_start(rd, paper_start, is_trading_day, group)
     decide_on = previous_session(start, is_trading_day) if start is not None else None
     if start is None or decide_on is None:
         events.append(Event("error", group, "NYSE holiday calendar unavailable; not decided",
@@ -496,6 +586,10 @@ def _decide_group(output_dir: Path, group: str, *, pinned_end: date, now_utc: da
     for a, v in arms.items():
         if not v["passes"]:
             reasons.append(f"{a}: {v['reason']}")
+    extra_fn = EXTRA_GATES.get(group)
+    extra_gate = extra_fn(rep) if extra_fn is not None else None
+    if extra_gate is not None and not extra_gate["passes"]:
+        reasons.append(f"{extra_gate['name']}: {extra_gate['reason']}")
     if not control_ok:
         reasons.append(f"its primary control {primary} failed its gate")
     trades = study_ok and not reasons
@@ -509,14 +603,18 @@ def _decide_group(output_dir: Path, group: str, *, pinned_end: date, now_utc: da
         "read_date": rd.isoformat(),
         "read_date_source": rd_source,
         "start": start.isoformat(),
-        "start_rule": ("PAPER_LAB_START_DATE (read before it)" if rd < paper_start
+        "start_rule": ("first NYSE session after the read (operator decision of 2026-11-30)"
+                       if group in DAY_AFTER_FREEZE_GROUPS else
+                       "PAPER_LAB_START_DATE (read before it)" if rd < paper_start
                        else "first NYSE session of the month after the read (dates-move rule)"),
         "sleeves": {a.arm: f"lab/{group}/{a.arm}" for a in study.arms},
         "arms": arms,
         "primary_control": primary,
         "primary_control_gate_passes": control_ok,
         "trades": bool(trades),
-        "reason": "every arm and its primary control pass the gate" if trades else "; ".join(reasons),
+        "reason": (("every arm and its primary control pass the gate"
+                    + (f" and the {extra_gate['name']} passes" if extra_gate is not None else ""))
+                   if trades else "; ".join(reasons)),
         "rule": "the gate only (lab_README rule 4; operator answer 1, 2026-11-27)",
         "not_a_trading_condition": {
             "note": "C2 adoption inputs only; they decide nothing here",
@@ -524,10 +622,27 @@ def _decide_group(output_dir: Path, group: str, *, pinned_end: date, now_utc: da
             **_guard_info(guards, group),
         },
     }
+    if extra_gate is not None:
+        rec["extra_gate"] = extra_gate
+    if group in DAY_AFTER_FREEZE_GROUPS:
+        rec.update(_day_after_freeze_reads(study, start, is_trading_day))
     if lab_files.write_once_json(path, rec):
         events.append(Event("decided", group,
                             f"{group} {'paper trades from ' + start.isoformat() if trades else 'does not paper trade'}"
                             f": {rec['reason']}", str(path)))
+
+
+def _day_after_freeze_reads(study: LabStudy, start: date, is_trading_day: TradingDayFn) -> Dict[str, Any]:
+    """The first fill and the reads that follow from it (operator decision of
+    2026-11-30). Unknown (None) when the calendar or the cadence is unavailable."""
+    from execution.lab_sleeves import CADENCE
+
+    cadences = {CADENCE.get(sid) for sid in study.sleeve_ids()}
+    cadence = cadences.pop() if len(cadences) == 1 else None
+    ff = first_fill_on_or_after(start, cadence, is_trading_day) if cadence else None
+    reads = moved_reads(study, ff) if ff is not None else {"fidelity_read": None, "edge_read": None}
+    return {"first_fill": ff.isoformat() if ff is not None else None, **reads,
+            "reads_rule": "registered reads moved by the days the first fill lies after the registered start"}
 
 
 # ---------------------------------------------------------------------------

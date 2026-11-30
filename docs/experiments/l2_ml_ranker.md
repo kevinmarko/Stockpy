@@ -205,9 +205,11 @@ result that is neither. Run 12 more months, no change, read again.
      so no extra embargo applies in the walk-forward; the CV diagnostic
      (item 11) has one.
   9. Walk-forward months: from 2017-01 (the book filled on the first session
-     of January 2017, signal on the last session of December 2016) to the
-     last month whose label is complete in the read's bars, at most 2026-12.
-     Before that neither arm trades.
+     of January 2017, signal on the last session of December 2016). Before
+     that neither arm trades. The IC gate reads the walk-forward months up to
+     the last one whose label is complete in the read's bars, at most
+     2026-12 (the registered window). The books and the live sleeves keep
+     the same monthly rule after it, through the read's bars end.
   10. The IC gate: each walk-forward month's rank IC is the Spearman
       correlation of an arm's score (gbm: prediction; blend: blend score)
       with the label return over the eligible names with a label, at least

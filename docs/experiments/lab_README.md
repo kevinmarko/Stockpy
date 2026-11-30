@@ -167,7 +167,7 @@ README.md ledger.
 | Study | Question in short | Evidence | Status | File |
 |-------|-------------------|----------|--------|------|
 | L1 | Risk-managed vs raw momentum | lab sleeves + backtest | registered 2026-11-25 | [l1_momentum.md](l1_momentum.md) |
-| L2 | GBM ranker on a stacked panel vs equal-weight blend | lab sleeves + backtest | registered 2026-11-25; new model, needs operator OK before phase 4 | [l2_ml_ranker.md](l2_ml_ranker.md) |
+| L2 | GBM ranker on a stacked panel vs equal-weight blend | lab sleeves + backtest | registered 2026-11-25; operator OK to build 2026-11-30 (method in its dated note; IC gate before paper) | [l2_ml_ranker.md](l2_ml_ranker.md) |
 | L3 | Sector-neutral quality vs Multifactor | lab sleeves + backtest | registered 2026-11-25 | [l3_quality.md](l3_quality.md) |
 | L4 | ETF trend following vs 60/40 | lab sleeves + backtest | proposed 2026-11-25; new Pilot, needs operator OK | [l4_etf_trend.md](l4_etf_trend.md) |
 | F1 | HAR, GJR-GARCH or a blend vs EWMA volatility | replay + shadow | registered 2026-11-25 | [f1_volatility.md](f1_volatility.md) |
@@ -767,3 +767,15 @@ on one bar series, with a re-score tool) once that lands.
   2027-11-30 (was 2028-01-03). L7 and L8 keep the registered dates and follow the dates-move
   rule when their reads freeze (their books are not built yet; only coverage passes exist). L2
   (planned start 2027-02-01) and L4 (proposed) are unchanged and still need the operator's OK.
+
+- 2026-11-30, later (operator OK to build L2; nothing above is edited). L2's runner is
+  `scripts/lab_backtest.py --study l2` with `validation/lab_ml_ranker.py`; the method, every
+  reading of its registration and its fail-closed rules are fixed in
+  [l2_ml_ranker.md](l2_ml_ranker.md)'s dated note of 2026-11-30, written before any L2 code or data.
+  Like L4, L7 and L8 it starts on the first NYSE session after its read freezes, and its fidelity and
+  edge reads move from the registered 2027-05-03 and 2028-02-01 by the days its first fill lies after
+  the registered start 2027-02-01 (`execution/lab_eligibility.py::DAY_AFTER_FREEZE_GROUPS`). It paper
+  trades only if both arms pass the gate (rule 4, `blend` being its own primary control) and its IC
+  gate passes. It is one of the eight groups in guard A's Holm family (m = 8, unchanged) and its read
+  carries guard B's input against `lab/control/equal_weight`; neither guard decides paper trading.
+  The planned paper arms and the cash table are unchanged (`blend` and `gbm`, $5,000 each).
