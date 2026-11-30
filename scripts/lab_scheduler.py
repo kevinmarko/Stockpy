@@ -87,6 +87,10 @@ LOG_FILE = "lab_guards_log.jsonl"
 CANDIDATES_FILE = "lab_candidates.txt"
 EXCLUSIONS_FILE = "lab_exclusions.txt"
 RELEASES_FILE = "lab_scheduler_releases.json"
+#: The last real pass's record (``OUTPUT_DIR/lab_studies/lab_scheduler_last_pass.json``):
+#: ``{started_at, finished_at, exit_code, events}``, read by ``pilots/testing_health.py``.
+#: Not written by a dry run, ``--release-short`` or a pass that found the lock held.
+LAST_PASS_FILE = "lab_scheduler_last_pass.json"
 
 Runner = Callable[[Sequence[str]], int]
 Notifier = Callable[[str, str, str], Any]
@@ -547,6 +551,33 @@ def release_short(output_dir: Path, study: str, now_utc: datetime) -> Path:
     return path
 
 
+def write_last_pass(output_dir: Path, *, started_at: datetime, finished_at: datetime, exit_code: int,
+                    events: Sequence[Event]) -> Optional[Path]:
+    """Write the last-pass record atomically (temp file + ``os.replace``). The events are the
+    pass's own (their ``detail`` can carry frozen-read figures: the file stays under
+    ``OUTPUT_DIR`` and the testing-health reader passes on only operational kinds' text).
+    A failed write is logged and returns None; it never fails the pass."""
+    path = Path(output_dir) / "lab_studies" / LAST_PASS_FILE
+    record = {"started_at": started_at.isoformat(), "finished_at": finished_at.isoformat(),
+              "exit_code": int(exit_code), "events": [e.as_dict() for e in events]}
+    tmp: Optional[str] = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".lab_scheduler_last_pass.", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(bt._jsonable(record), indent=2, sort_keys=True))
+        os.replace(tmp, path)
+        tmp = None
+        return path
+    except Exception as exc:  # noqa: BLE001 -- the record never fails the pass
+        logger.warning("last-pass record not written: %s", exc)
+        return None
+    finally:
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Freeze the paper lab's coverage passes and one-time reads, then push.")
     p.add_argument("--output-dir", type=Path, default=None)
@@ -589,13 +620,25 @@ def main(argv: Optional[Sequence[str]] = None, *, runner: Optional[Runner] = Non
                           runner=runner or bt.main, notifier=notifier, db=args.db,
                           exclude_file=args.exclude_file, dry_run=args.dry_run,
                           candidates_reader=candidates_reader)
-        events = sched.run_pass()
+        started_at = _now_utc()
+        try:
+            events = sched.run_pass()
+        except BaseException as exc:
+            if not args.dry_run:
+                write_last_pass(output_dir, started_at=started_at, finished_at=_now_utc(), exit_code=1,
+                                events=[*sched.events,
+                                        Event("scheduler", "error", f"{type(exc).__name__}: {exc}")])
+            raise
+        exit_code = 1 if any(e.kind == "error" for e in events) else 0
+        if not args.dry_run:
+            write_last_pass(output_dir, started_at=started_at, finished_at=_now_utc(),
+                            exit_code=exit_code, events=events)
     if args.json:
         print(json.dumps([e.as_dict() for e in events], indent=2))
     else:
         for e in events:
             print(f"{e.study}: {e.kind}: {e.detail}" + (f" ({e.path})" if e.path else ""))
-    return 1 if any(e.kind == "error" for e in events) else 0
+    return exit_code
 
 
 if __name__ == "__main__":

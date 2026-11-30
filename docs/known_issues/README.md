@@ -6,6 +6,12 @@ rejected, what's still unverified) is exactly the context a future regression ne
 and a commit message won't carry. See [`docs/README.md`](../README.md) for the full
 documentation library index.
 
+**Batch-review footer (from batch review 14 on, operator 2026-11-30).** A
+`batch_review_<N>_fixes_<YYYY>_<MM>.md` doc ends with one machine-readable line,
+`<!-- batch-review: raised=N fixed=N open=N -->`, which the PWA's Testing health strip
+(`pilots/testing_health.py`) reads for the open count. A doc without it shows the open
+count as "—" with the reason "the doc has no machine-readable open count", never 0.
+
 | File | Status |
 |------|--------|
 | [`price_bars_unmarked_fallback_frames_2026_12.md`](price_bars_unmarked_fallback_frames_2026_12.md) | **Fixed in code (2026-12-01, PR 1b); operator runs the one-shot reset.** During the 2026-11-30 FMP outage the bars chain's yfinance frames were stored in `price_bars` next to FMP rows (only substitutes were refused), so VABK and GWW flip-flopped through drift re-backfills, and whole-span outage writes were recorded as scale-checked. `price_bars` now stores only primary-source frames: the chain stamps `bars_primary` and a `primary_skip` cause, and only `no_data` (a literal `[]`) or `value_refused` (a `dead_param_value` skip) lets a fallback frame be stored; any other is served whole and never stored, and cached 55 minutes per symbol. `scripts/reset_price_bars_scale_check_after_fmp_outage.py` (dry run first) deletes scale-check rows, never bars, for symbols written since the outage start, so their next top-up deep-checks. Open: within-tolerance rows keep yfinance OHLC/Volume; symbols no write-mode store tops up are not repaired. |

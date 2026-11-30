@@ -10,7 +10,7 @@
 import { MOCK_MODE } from "./mockMode";
 import { ApiError, ForecastBackfillConflictError, JobConflictError, JobsListResponse } from "./types";
 import { readCacheEntry, writeCacheEntryThrottled } from "./offlineCache";
-import type { DiagnosticCard, DiagnosticsIndex, ExperimentDetail, ExperimentsSnapshot, LabScoreboardSnapshot, LastCycle, CorporateActionsResponse, TodayChanges, EntryDecisionsResponse, RuleStudiesResponse, RuleStudyDetailResponse, RuleStudyPromotionsResponse, RuleStudyRollbackResult, ForwardTestSnapshot, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
+import type { DiagnosticCard, DiagnosticsIndex, ExperimentDetail, ExperimentsSnapshot, LabScoreboardSnapshot, TestingHealth, LastCycle, CorporateActionsResponse, TodayChanges, EntryDecisionsResponse, RuleStudiesResponse, RuleStudyDetailResponse, RuleStudyPromotionsResponse, RuleStudyRollbackResult, ForwardTestSnapshot, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
   ExplainTickerResponse,
   RetrospectiveTradeRecord,
   BatchRetrospectiveInsightsResponse,
@@ -1302,6 +1302,7 @@ const liveApi = {
   // ── FE-2: Experiments + Diagnostics ──
   getExperiments: () => http<ExperimentsSnapshot>("/strategy/experiments"),
   getLabScoreboard: () => http<LabScoreboardSnapshot>("/strategy/lab-scoreboard"),
+  getTestingHealth: () => http<TestingHealth>("/system/testing-health"),
   getExperimentDetail: (sleeveId: string) =>
     http<ExperimentDetail>(`/strategy/experiments/detail?sleeve_id=${encodeURIComponent(sleeveId)}`),
   getDiagnosticsIndex: () => http<DiagnosticsIndex>("/diagnostics"),

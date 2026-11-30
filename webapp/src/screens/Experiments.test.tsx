@@ -22,6 +22,7 @@ import {
   MOCK_EXPERIMENT_DETAILS,
   MOCK_M1_FROZEN_UNREADABLE,
   MOCK_M1_UNAVAILABLE,
+  MOCK_TESTING_HEALTH,
 } from "../api/mock";
 import type { ExperimentDetail, ExperimentsSnapshot } from "../api/types";
 
@@ -51,6 +52,9 @@ function renderScreen() {
 }
 
 beforeEach(() => {
+  // The testing health strip fetches on its own: stub it so its tiles are present from the first
+  // render (never a 260 ms mock-delay arrival mid-test; webapp-test-flake-fix skill).
+  vi.spyOn(api, "getTestingHealth").mockResolvedValue(MOCK_TESTING_HEALTH);
   HTMLDialogElement.prototype.showModal = showModal as unknown as HTMLDialogElement["showModal"];
   HTMLDialogElement.prototype.close = close as unknown as HTMLDialogElement["close"];
   showModal.mockClear();
@@ -568,6 +572,21 @@ describe("Experiments: lab arms from the lab registry", () => {
     const doc = await screen.findByTestId("sleeve-study-doc");
     expect(doc).toHaveTextContent("docs/experiments/l1_momentum.md");
     expect(screen.queryByTestId("sleeve-rule-tests-link")).toBeNull();
+  });
+});
+
+describe("Experiments: testing health strip", () => {
+  it("renders the full strip under the guide and above the view toggle, in both views", async () => {
+    stubApi();
+    renderScreen();
+    const strip = await screen.findByTestId("testing-health-strip");
+    expect(strip).toHaveAttribute("data-variant", "full");
+    for (const id of ["th-tile-nightly", "th-tile-track", "th-tile-lab", "th-tile-batch"]) {
+      expect(within(strip).getByTestId(id)).toBeInTheDocument();
+    }
+    const toggle = screen.getByTestId("experiments-view-leaderboard");
+    expect(strip.compareDocumentPosition(toggle) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(api.getTestingHealth).toHaveBeenCalledTimes(1);
   });
 });
 

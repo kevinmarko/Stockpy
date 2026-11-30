@@ -13,6 +13,7 @@ import { ErrorState, Loading, Notice, StaleDataNotice } from "../components/ui";
 import { SleeveDetailDrawer } from "../components/SleeveDetailDrawer";
 import { M1StudyPanel } from "../components/M1StudyPanel";
 import { LabScoreboard } from "../components/LabScoreboard";
+import { TestingHealthStrip } from "../components/TestingHealthStrip";
 import { TabGuide } from "../components/TabGuide";
 import { fmtDate, fmtNum, fmtPct, fmtUsd, timeAgo } from "../format";
 import { theme } from "../theme";
@@ -266,6 +267,8 @@ export function Experiments() {
       </p>
 
       <TabGuide tabKey="experiments" />
+
+      <TestingHealthStrip variant="full" />
 
       <div className="segmented exp-view-toggle" role="group" aria-label="Experiments view" style={{ width: "auto", display: "inline-flex" }}>
         {(

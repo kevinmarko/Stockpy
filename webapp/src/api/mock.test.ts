@@ -1108,3 +1108,41 @@ describe("mock API — createJob refusals for the daemon-hosted pipeline jobs (l
     expect(job.job_type).toBe("preflight");
   });
 });
+
+describe("mock testing health (GET /system/testing-health)", () => {
+  afterEach(() => localStorage.clear());
+
+  const KEYS = ["generated_at", "nightly_ci", "track_record", "lab_scheduler", "experiment_steps", "batch_review",
+    "sources", "error"];
+
+  it.each([
+    [null, "ok", null],
+    ["degraded", "bad", null],
+    ["deferred", "warn", null],
+    ["empty", "unknown", "testing health unavailable: RuntimeError: boom"],
+  ])("variant %s: full shape, nightly state %s", async (variant, state, error) => {
+    if (variant) localStorage.setItem("stockpy.mock.testing_health", variant);
+    const th = await mockApi.getTestingHealth();
+    expect(Object.keys(th).sort()).toEqual([...KEYS].sort());
+    expect(th.nightly_ci.state).toBe(state);
+    expect(th.error).toBe(error);
+  });
+
+  it("is honest: unknown is never ok, nulls carry reasons, and no lab detail carries a figure", async () => {
+    for (const v of [null, "degraded", "deferred", "empty"]) {
+      localStorage.clear();
+      if (v) localStorage.setItem("stockpy.mock.testing_health", v);
+      const th = await mockApi.getTestingHealth();
+      if (th.nightly_ci.result === "deferred" || th.nightly_ci.result === "unknown") {
+        expect(th.nightly_ci.state).not.toBe("ok");
+        expect(th.nightly_ci.reason).toBeTruthy();
+      }
+      if (th.track_record.closed === null) expect(th.track_record.reason).toBeTruthy();
+      if (th.batch_review.available && th.batch_review.open === null) expect(th.batch_review.open_reason).toBeTruthy();
+      for (const a of th.lab_scheduler.attention) {
+        if (a.kind === "sleeves_paused") expect(a.detail).toBeNull();
+        expect(a.detail ?? "").not.toMatch(/%|p=|d_t/);
+      }
+    }
+  });
+});

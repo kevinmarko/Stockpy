@@ -102,7 +102,8 @@ def test_wrapper_is_executable_and_valid_bash():
 
 
 def _run_wrapper(tmp_path: Path, make_exit: int, *, venv_python_exit: int | None = None,
-                 extra_env: dict | None = None) -> tuple[subprocess.CompletedProcess, Path]:
+                 extra_env: dict | None = None,
+                 make_stdout: str = "") -> tuple[subprocess.CompletedProcess, Path]:
     checkout = tmp_path / "checkout"
     (checkout / "scripts").mkdir(parents=True)
     script = checkout / "scripts" / "nightly_local_ci.sh"
@@ -125,10 +126,13 @@ def _run_wrapper(tmp_path: Path, make_exit: int, *, venv_python_exit: int | None
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     fake_make = bin_dir / "make"
+    stdout_file = tmp_path / "make_stdout.txt"
+    stdout_file.write_text(make_stdout)
     fake_make.write_text(
         "#!/bin/bash\n"
         'echo "fake make called with: $*"\n'
         'echo "cwd: $PWD"\n'
+        f'cat "{stdout_file}"\n'
         f"exit {make_exit}\n"
     )
     fake_make.chmod(0o755)
@@ -209,6 +213,45 @@ def test_a_deferred_run_exits_zero_and_says_deferred(tmp_path):
     assert "nothing ran" in (log_dir / "latest.log").read_text()
 
 
+@pytest.mark.skipif(not Path("/bin/bash").exists(), reason="needs /bin/bash")
+def test_a_deferred_run_through_real_make_is_still_deferred(tmp_path):
+    # Real GNU make reports a recipe's exit 75 as "Error 75" and exits 2 itself, so the
+    # wrapper reads local_ci.py's own deferral line from the log (sweep finding sw140).
+    out = "== deferred, nothing ran: 3.1 GiB free < 5.0 GiB\nmake: *** [Makefile:85: local-ci] Error 75\n"
+    proc, log_dir = _run_wrapper(tmp_path, 2, make_stdout=out)
+    assert proc.returncode == 0, proc.stderr
+    assert "exit=deferred" in (log_dir / "last_status").read_text()
+    from pilots import testing_health as th
+
+    block, _ = th.nightly_ci(tmp_path / "data_root")
+    assert block["state"] == "warn" and block["result"] == "deferred"
+
+
+@pytest.mark.skipif(not Path("/bin/bash").exists(), reason="needs /bin/bash")
+def test_a_real_failure_through_make_stays_red(tmp_path):
+    proc, log_dir = _run_wrapper(tmp_path, 2, make_stdout=_summary(("nightly", "FAIL", 9.0, "exit 1")))
+    assert proc.returncode == 2, proc.stderr
+    assert "exit=2" in (log_dir / "last_status").read_text()
+
+
+def test_wrapper_deferred_marker_matches_local_ci():
+    from scripts import local_ci
+    import inspect
+
+    assert "== deferred, nothing ran:" in inspect.getsource(local_ci)
+    assert "'^== deferred, nothing ran:'" in WRAPPER.read_text()
+
+
+@pytest.mark.skipif(not Path("/bin/bash").exists(), reason="needs /bin/bash")
+def test_real_gnu_make_turns_exit_75_into_2(tmp_path):
+    """Pins the premise of the deferral read above (skipped without make)."""
+    if shutil.which("make") is None:
+        pytest.skip("needs make")
+    (tmp_path / "Makefile").write_text("local-ci:\n\t@exit 75\n")
+    proc = subprocess.run(["make", "-C", str(tmp_path), "local-ci"], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 2 and "Error 75" in proc.stderr
+
+
 def test_wrapper_deferred_code_matches_local_ci():
     from scripts import local_ci
     assert f"EX_DEFERRED={local_ci.EX_DEFERRED}" in WRAPPER.read_text()
@@ -251,3 +294,69 @@ def test_regeneration_is_skipped_without_a_venv(tmp_path):
     proc, log_dir = _run_wrapper(tmp_path, 0)
     assert proc.returncode == 0, proc.stderr
     assert "skipped (no .venv)" in (log_dir / "settings_artifacts_status").read_text()
+
+
+# ── The PWA's testing-health reader parses what the wrapper really writes ──────
+# pilots/testing_health.py reads last_status, settings_artifacts_status and the
+# run log's local_ci.py summary block. These run the real wrapper (stub make that
+# prints a summary made by local_ci.print_summary itself) and feed its files to it.
+
+def _summary(*results) -> str:
+    import io
+
+    from scripts import local_ci
+
+    buf = io.StringIO()
+    local_ci.print_summary([local_ci.Result(*r) for r in results], buf, tested="abc1234 (main)")
+    return buf.getvalue()
+
+
+@pytest.mark.skipif(not Path("/bin/bash").exists(), reason="needs /bin/bash")
+def test_testing_health_reads_a_failed_run(tmp_path):
+    from pilots import testing_health as th
+
+    out = _summary(("nightly", "FAIL", 9000.5, "exit 1"), ("extra", "TIMEOUT", 12.0, "exceeded 10s"))
+    proc, log_dir = _run_wrapper(tmp_path, 2, make_stdout=out)
+    assert proc.returncode == 2, proc.stderr
+    block, src = th.nightly_ci(tmp_path / "data_root")
+    assert src["ok"] is True
+    assert block["state"] == "bad" and block["result"] == "failed" and block["exit_code"] == 2
+    assert block["failed_steps"] == ["nightly", "extra"]
+    assert block["steps"] == [{"id": "nightly", "status": "FAIL"}, {"id": "extra", "status": "TIMEOUT"}]
+    assert block["log_name"] == (log_dir / "latest.log").resolve().name
+    assert block["in_progress"] is False
+    assert block["stamp_local"] is not None and block["age_hours"] is not None
+    assert block["settings_artifacts"] == {"result": "skipped", "reason": "no .venv"}
+
+
+@pytest.mark.skipif(not Path("/bin/bash").exists(), reason="needs /bin/bash")
+def test_testing_health_reads_a_passed_run(tmp_path):
+    from pilots import testing_health as th
+
+    proc, _ = _run_wrapper(tmp_path, 0, venv_python_exit=0, make_stdout=_summary(("nightly", "PASS", 3.0)))
+    assert proc.returncode == 0, proc.stderr
+    block, _ = th.nightly_ci(tmp_path / "data_root")
+    assert block["state"] == "ok" and block["result"] == "passed" and block["exit_code"] == 0
+    assert block["failed_steps"] == [] and block["reason"] is None
+    assert block["settings_artifacts"] == {"result": "passed", "reason": None}
+
+
+@pytest.mark.skipif(not Path("/bin/bash").exists(), reason="needs /bin/bash")
+def test_testing_health_reads_a_deferred_run_as_a_warning(tmp_path):
+    from pilots import testing_health as th
+
+    proc, _ = _run_wrapper(tmp_path, 75, venv_python_exit=4)
+    assert proc.returncode == 0, proc.stderr
+    block, _ = th.nightly_ci(tmp_path / "data_root")
+    assert block["state"] == "warn" and block["result"] == "deferred" and block["exit_code"] is None
+    assert block["failed_steps"] is None and "deferred" in block["reason"]
+    assert block["settings_artifacts"] == {"result": "failed", "reason": "exit 4"}
+
+
+@pytest.mark.skipif(not Path("/bin/bash").exists(), reason="needs /bin/bash")
+def test_testing_health_reads_disabled_regeneration(tmp_path):
+    from pilots import testing_health as th
+
+    _run_wrapper(tmp_path, 0, extra_env={"NIGHTLY_REGEN_SETTINGS_ARTIFACTS": "0"})
+    block, _ = th.nightly_ci(tmp_path / "data_root")
+    assert block["settings_artifacts"] == {"result": "skipped", "reason": "disabled"}
