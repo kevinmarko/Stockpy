@@ -158,7 +158,16 @@ def _best_flow(facts: Mapping[str, Any], concepts: Sequence[str], as_of: date,
 def _same_period_flows(facts: Mapping[str, Any], groups: Sequence[Sequence[str]],
                        as_of: date, min_period_end: Optional[str] = None,
                        namespace: str = "us-gaap") -> Optional[List[float]]:
-    """One value per concept group, all over the SAME twelve-month period, or
+    """:func:`_same_period_flows_dated` without the shared period end."""
+    got = _same_period_flows_dated(facts, groups, as_of, min_period_end, namespace)
+    return None if got is None else got[0]
+
+
+def _same_period_flows_dated(facts: Mapping[str, Any], groups: Sequence[Sequence[str]],
+                             as_of: date, min_period_end: Optional[str] = None,
+                             namespace: str = "us-gaap",
+                             ) -> Optional[Tuple[List[float], str]]:
+    """``(values, period_end)`` -- one value per concept group, all over the SAME twelve-month period, or
     None.
 
     A 10-Q tags net income and gross profit per quarter but operating cash
@@ -179,7 +188,7 @@ def _same_period_flows(facts: Mapping[str, Any], groups: Sequence[Sequence[str]]
             period_end = vals[0].period_end
             if min_period_end is not None and (not period_end or period_end < min_period_end):
                 continue
-            return [float(v.value) for v in vals]
+            return [float(v.value) for v in vals], str(period_end)
     return None
 
 
@@ -229,14 +238,18 @@ def sneqr_quality_ratios_asof(facts: Mapping[str, Any], as_of: date, *,
         net_income, cfo = flows
         accrual_ratio = -((net_income - cfo) / assets)
 
+    # Both candidates, each with its own period end; the FRESHER period wins
+    # (tie -> the filer's own GrossProfit tag). Without a ``max_period_age_days``
+    # cap (backfill/harness) an old GrossProfit would otherwise beat a newer
+    # revenue-minus-cost period just for being tagged.
     gross_profit = None
-    gp = _same_period_flows(facts, [g["gross_profit"]], as_of, min_period_end, namespace)
-    if gp is not None:
-        gross_profit = gp[0]
-    else:
-        rev_cost = _same_period_flows(facts, [g["revenue"], g["cost"]], as_of, min_period_end, namespace)
-        if rev_cost is not None:
-            gross_profit = rev_cost[0] - rev_cost[1]
+    gp = _same_period_flows_dated(facts, [g["gross_profit"]], as_of, min_period_end, namespace)
+    rev_cost = _same_period_flows_dated(
+        facts, [g["revenue"], g["cost"]], as_of, min_period_end, namespace)
+    if gp is not None and (rev_cost is None or gp[1] >= rev_cost[1]):
+        gross_profit = gp[0][0]
+    elif rev_cost is not None:
+        gross_profit = rev_cost[0][0] - rev_cost[0][1]
 
     gross_profitability = float("nan")
     if gross_profit is not None and has_assets:

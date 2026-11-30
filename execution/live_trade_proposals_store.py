@@ -26,7 +26,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
-from sqlalchemy import Column, DateTime, Float, String
+from sqlalchemy import Column, DateTime, Float, String, or_, true
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from db_config import create_db_engine, resolve_database_url, session_scope
@@ -209,41 +209,61 @@ class LiveTradeProposalStore:
         to_status: str,
         extra_fields: Optional[dict] = None,
     ) -> LiveTradeProposal:
-        """Shared read-modify-write state transition: raises
+        """Shared compare-and-swap state transition: raises
         ``LiveTradeProposalNotFoundError`` if the token doesn't exist,
         ``LiveTradeProposalAlreadyDecidedError`` if the row's current status
         isn't one of ``from_statuses`` (lazily expiring a stale
         pending/approved row first, so an expired proposal is correctly
         reported as "already decided" rather than falsely matching).
 
-        NOT used by ``claim_for_execution`` -- that transition needs a
-        single atomic UPDATE (compare-and-swap), not a read-then-write,
-        to actually close the double-submission race between concurrent
-        ``confirm_live_trade`` calls. This helper is for the single-writer
-        approve/reject/mark_executed/mark_failed transitions, where a
-        read-then-write is safe because ``claim_for_execution`` is the sole
-        gate standing between "approved" and any broker submission.
+        Every transition (including approve/reject, which a human in the PWA
+        and an agent can race) is a single UPDATE ... WHERE token=? AND
+        status IN (from_statuses) [AND not expired], with a rowcount check.
+        ``claim_for_execution`` is the same pattern and the sole gate between
+        "approved" and any broker submission.
         """
         if self._readonly:
             raise RuntimeError(
                 f"LiveTradeProposalStore is read-only; cannot transition to {to_status!r}."
             )
+        # Compare-and-swap: one UPDATE whose WHERE clause carries the expected
+        # source status (and, for the pending/approved states, the TTL), so a
+        # concurrent decision committed between any earlier read and this write
+        # makes it match 0 rows instead of silently overwriting it. This is the
+        # real-money approval gate -- last-commit-wins is not acceptable.
+        time_bound = (
+            or_(
+                LiveTradeProposal.status.notin_((_PENDING, _APPROVED)),
+                LiveTradeProposal.expires_at >= _now(),
+            )
+            if any(st in (_PENDING, _APPROVED) for st in from_statuses)
+            else true()
+        )
+        values = {"status": to_status, **(extra_fields or {})}
         with session_scope(self.Session) as session:
+            updated = (
+                session.query(LiveTradeProposal)
+                .filter(
+                    LiveTradeProposal.token == token,
+                    LiveTradeProposal.status.in_(tuple(from_statuses)),
+                    time_bound,
+                )
+                .update(values, synchronize_session=False)
+            )
+            if updated != 1:
+                exists = (
+                    session.query(LiveTradeProposal.token)
+                    .filter(LiveTradeProposal.token == token)
+                    .first()
+                )
+                if exists is None:
+                    raise LiveTradeProposalNotFoundError(token)
+                raise LiveTradeProposalAlreadyDecidedError(token)
             db_row = (
                 session.query(LiveTradeProposal)
                 .filter(LiveTradeProposal.token == token)
-                .first()
+                .one()
             )
-            if db_row is None:
-                raise LiveTradeProposalNotFoundError(token)
-            if db_row.status in (_PENDING, _APPROVED) and db_row.expires_at < _now():
-                db_row.status = _EXPIRED
-            if db_row.status not in from_statuses:
-                raise LiveTradeProposalAlreadyDecidedError(token)
-            db_row.status = to_status
-            for key, value in (extra_fields or {}).items():
-                setattr(db_row, key, value)
-            session.flush()
             session.refresh(db_row)
             session.expunge(db_row)
             return db_row

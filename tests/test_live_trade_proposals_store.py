@@ -451,3 +451,61 @@ def test_readonly_store_construction_skips_ddl(tmp_path, monkeypatch):
     )
     LiveTradeProposalStore(db_url=f"sqlite:///{tmp_path / 'live_trade.db'}", readonly=True)
     assert calls == []
+
+
+# ---------------------------------------------------------------------------
+# f0763: approve/reject must be compare-and-swap, not read-then-write
+# ---------------------------------------------------------------------------
+
+
+def _inject_before_update(store, action):
+    """Run ``action()`` once, right before the first UPDATE statement ``store``
+    sends -- i.e. after its read, before its write: the exact race window."""
+    from sqlalchemy import event
+
+    fired = {"done": False}
+
+    @event.listens_for(store.engine, "before_cursor_execute")
+    def _hook(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith("UPDATE") and not fired["done"]:
+            fired["done"] = True
+            action()
+
+
+def test_late_reject_cannot_overwrite_a_concurrent_approval(tmp_path):
+    url = f"sqlite:///{tmp_path / 'lt.db'}"
+    approver = LiveTradeProposalStore(db_url=url)
+    rejecter = LiveTradeProposalStore(db_url=url)
+    token = approver.create_proposal(**_proposal())
+
+    # Between the rejecter's read (pending) and its write, the approval commits.
+    _inject_before_update(rejecter, lambda: approver.approve_proposal(token))
+
+    with pytest.raises(LiveTradeProposalAlreadyDecidedError):
+        rejecter.reject_proposal(token)
+    assert approver.get_by_token(token).status == "approved"
+
+
+def test_late_reject_cannot_overwrite_executing(tmp_path):
+    url = f"sqlite:///{tmp_path / 'lt.db'}"
+    a = LiveTradeProposalStore(db_url=url)
+    b = LiveTradeProposalStore(db_url=url)
+    token = a.create_proposal(**_proposal())
+    a.approve_proposal(token)
+
+    _inject_before_update(b, lambda: a.claim_for_execution(token))
+    with pytest.raises(LiveTradeProposalAlreadyDecidedError):
+        b.reject_proposal(token)
+    assert a.get_by_token(token).status == "executing"
+
+
+def test_concurrent_approve_and_reject_exactly_one_wins(tmp_path):
+    url = f"sqlite:///{tmp_path / 'lt.db'}"
+    a = LiveTradeProposalStore(db_url=url)
+    b = LiveTradeProposalStore(db_url=url)
+    token = a.create_proposal(**_proposal())
+
+    _inject_before_update(b, lambda: a.reject_proposal(token))
+    with pytest.raises(LiveTradeProposalAlreadyDecidedError):
+        b.approve_proposal(token)
+    assert a.get_by_token(token).status == "rejected"

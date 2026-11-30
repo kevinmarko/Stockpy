@@ -637,9 +637,17 @@ class McpOAuthStore:
         """
         with session_scope(self.Session) as session:
             row = self._get_or_create_login_state(session, username)
+            now = time.time()
+            if row.locked_until is not None and row.locked_until <= now:
+                # The previous lock has expired: start a fresh failure window.
+                # Without this fail_count stays past the threshold and the
+                # ``==`` check below never re-locks (brute-force budget would
+                # be unlimited after the first lockout).
+                row.fail_count = 0
+                row.locked_until = None
             row.fail_count = (row.fail_count or 0) + 1
-            if row.fail_count == LOGIN_LOCKOUT_THRESHOLD:
-                row.locked_until = time.time() + LOGIN_LOCKOUT_SECONDS
+            if row.fail_count >= LOGIN_LOCKOUT_THRESHOLD and row.locked_until is None:
+                row.locked_until = now + LOGIN_LOCKOUT_SECONDS
                 return True
             return False
 

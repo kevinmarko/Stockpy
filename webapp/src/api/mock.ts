@@ -961,6 +961,7 @@ const PORTFOLIO: Portfolio = {
   total_equity: 48213.55,
   buying_power: 6120.4,
   total_unrealized_pl: 3182.19,
+  unrealized_pl_missing_count: 0,
   total_dividends: 412.66,
   position_count: 6,
   source: "cache",
@@ -975,6 +976,23 @@ const PORTFOLIO: Portfolio = {
     pos("COST", 6, 712.0, 889.4),
     pos("DUK", 55, 96.3, 91.2),
   ],
+};
+
+/**
+ * A degraded GET /portfolio snapshot: one holding has no live price, so its
+ * market value / unrealized P&L are null and -- per the backend contract
+ * (pilots/portfolio.py) -- `total_unrealized_pl` is null rather than a partial
+ * sum. Exported for the contract test and the screens' degraded rendering.
+ */
+export const MOCK_PORTFOLIO_UNPRICED: Portfolio = {
+  ...PORTFOLIO,
+  total_unrealized_pl: null,
+  unrealized_pl_missing_count: 1,
+  positions: PORTFOLIO.positions.map((p, i) =>
+    i === PORTFOLIO.positions.length - 1
+      ? { ...p, current_price: null, market_value: null, unrealized_pl: null, unrealized_pl_pct: null }
+      : p,
+  ),
 };
 
 function pos(symbol: string, qty: number, avg: number, price: number) {

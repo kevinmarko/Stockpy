@@ -445,11 +445,51 @@ class TestHistoryIncremental:
 
         # Delta fetch should have been triggered.
         assert len(call_log) == 2
-        # The start arg should be the day after the last cached bar (2024-01-05 → 2024-01-06).
-        assert call_log[1]["start"] == "2024-01-06"
+        # f0334: the start arg is the last cached bar itself (inclusive), so a
+        # partial in-progress last bar gets refreshed (2024-01-05).
+        assert call_log[1]["start"] == "2024-01-05"
         # Log should contain the "delta from" message.
         delta_logs = [r.message for r in caplog.records if "delta from" in r.message.lower()]
         assert delta_logs, "expected 'Fetching history delta from' log message"
+
+    def test_partial_last_bar_is_replaced_by_the_refetched_bar(self, tmp_cache: Cache) -> None:
+        """f0334: the last cached bar (partial, session in progress) must be
+        re-fetched and replace the stale value."""
+        initial = self._make_initial_df()  # last bar 2024-01-05 close 104.0
+        corrected = pd.DataFrame(
+            {"Close": [109.5, 110.0]},
+            index=pd.to_datetime(["2024-01-05", "2024-01-08"]),
+        )
+
+        def fetch_fn(symbol: str, start: Optional[str] = None) -> pd.DataFrame:
+            return initial if start is None else corrected
+
+        tmp_cache.get_history_incremental("AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_partial")
+        expired_ts = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat()
+        tmp_cache._conn.execute(
+            "UPDATE history_cache SET last_fetched_at=? WHERE symbol=? AND namespace=?",
+            (expired_ts, "AAPL", "t_partial"),
+        )
+        result = tmp_cache.get_history_incremental(
+            "AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_partial"
+        )
+        assert result.loc["2024-01-05", "Close"] == 109.5
+        assert len(result) == 6
+
+    def test_empty_cold_history_fetch_is_not_persisted(self, tmp_cache: Cache) -> None:
+        """f0335: an empty frame must not be pinned for the cadence window."""
+        calls = {"n": 0}
+        good = self._make_initial_df()
+
+        def fetch_fn(symbol: str, start: Optional[str] = None) -> pd.DataFrame:
+            calls["n"] += 1
+            return pd.DataFrame() if calls["n"] == 1 else good
+
+        first = tmp_cache.get_history_incremental("AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_empty")
+        assert first.empty
+        second = tmp_cache.get_history_incremental("AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_empty")
+        assert calls["n"] == 2  # not served from a cached empty frame
+        assert len(second) == 5
 
     def test_delta_merged_and_deduped(self, tmp_cache: Cache) -> None:
         initial = self._make_initial_df()
@@ -654,3 +694,34 @@ class TestThreadSafety:
         for i in range(20):
             entry = tmp_cache.get("ns", f"key_{i}")
             assert entry is not None and entry.value == i
+
+
+class TestCachedDecoratorSkipsEmptyResults:
+    """f0335: @cached stored None/empty results for the full TTL."""
+
+    def test_none_and_empty_are_not_cached(self, tmp_cache: Cache) -> None:
+        from cache.cache_store import _inject_cache, cached
+
+        _inject_cache(tmp_cache)
+        try:
+            calls = {"n": 0}
+
+            @cached("t_dec_empty", Cadence.QUARTERLY)
+            def fetch(sym: str):
+                calls["n"] += 1
+                return None if calls["n"] == 1 else {"v": 1}
+
+            assert fetch("AAPL") is None
+            assert fetch("AAPL") == {"v": 1}   # refetched, the None was not cached
+            assert fetch("AAPL") == {"v": 1}
+            assert calls["n"] == 2             # the real value IS cached
+        finally:
+            _inject_cache(None)
+
+    def test_empty_frame_and_dict_not_cached(self, tmp_cache: Cache) -> None:
+        from cache.cache_store import _is_empty_result
+
+        assert _is_empty_result(None) and _is_empty_result({}) and _is_empty_result([])
+        assert _is_empty_result(pd.DataFrame())
+        assert not _is_empty_result(pd.DataFrame({"a": [1]}))
+        assert not _is_empty_result(0) and not _is_empty_result({"a": 1})

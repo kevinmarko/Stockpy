@@ -537,9 +537,14 @@ class TestAnalyticsWidgetsSmoke:
         assert payload["starting_value"] == 100000.0
         assert payload["final_value"] == 115000.0
         assert payload["total_return"] == 0.15
-        assert "sharpe" in payload
-        assert "max_drawdown" in payload
-        assert "deployable" in payload
+        # f0039: the Sharpe/MaxDD are the underlying asset's buy-and-hold
+        # stats, labelled as such, and there is no ad-hoc `deployable` verdict.
+        assert "underlying_sharpe" in payload
+        assert "underlying_max_drawdown" in payload
+        assert "stats_basis" in payload
+        assert "sharpe" not in payload
+        assert "max_drawdown" not in payload
+        assert "deployable" not in payload
 
     def test_get_regime_status_emits_json_matching_widget_schema(self, monkeypatch, tmp_path):
         """Tests that get_regime_status emits full JSON matching macro-regime-radar.html contract."""

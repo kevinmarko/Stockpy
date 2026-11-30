@@ -191,8 +191,8 @@ class LocalJSONStore(PromptStore):
     ) -> None:
         """Write a new signed prompt version into the local ``registry.json``.
 
-        Read-modify-write: loads the existing manifest (starting fresh if the
-        file doesn't exist yet), adds the ``(prompt_id, version)`` entry
+        Read-modify-write: loads the existing manifest (starting fresh only if the
+        file doesn't exist yet; a corrupt/unreadable file raises ``RegistryFetchError``), adds the ``(prompt_id, version)`` entry
         (overwriting an already-published version if republished, logged as a
         warning since that changes provenance after the fact), sets ``latest``
         to *version*, and atomically rewrites the file — a crash mid-write
@@ -202,10 +202,13 @@ class LocalJSONStore(PromptStore):
         (e.g. via ``prompt_registry.signing.sign``); this method persists
         exactly what it's given without re-deriving or re-validating them.
         """
-        try:
-            manifest = self.fetch_manifest()
-        except RegistryFetchError:
+        if not self._path.exists():
+            # Only a genuinely absent file starts a fresh registry. A corrupt or
+            # unreadable one must surface (RegistryFetchError): swallowing it
+            # here would atomically overwrite every previously published prompt.
             manifest = RegistryManifest(registry_version="", signing_alg="HMAC-SHA256", prompts={})
+        else:
+            manifest = self.fetch_manifest()
 
         existing_pv = manifest.prompts.get(prompt_id)
         existing_versions = dict(existing_pv.versions) if existing_pv is not None else {}

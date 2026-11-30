@@ -434,8 +434,9 @@ def _from_text(text: Any) -> Tuple[bool, Any]:
 def _from_content_blocks(blocks: Sequence[Any]) -> Tuple[bool, Any]:
     """JSON payload from MCP content blocks ``[{"type": "text", "text": "<json>"}]``.
 
-    The joined text as JSON, else any one block as JSON, else the joined
-    text's single fenced ``json`` block.
+    The joined text as JSON, else the ONE block that parses as JSON (several
+    parsable blocks are ambiguous -> unusable), else the joined text's single
+    fenced ``json`` block.
     """
     texts = [b.get("text") for b in blocks
              if isinstance(b, Mapping) and b.get("type") == "text" and isinstance(b.get("text"), str)]
@@ -445,10 +446,18 @@ def _from_content_blocks(blocks: Sequence[Any]) -> Tuple[bool, Any]:
     ok, val = _parse_json_text(joined)
     if ok and not isinstance(val, str):
         return True, val
+    parsed_blocks = []
     for t in texts:
         ok_t, val_t = _parse_json_text(t)
         if ok_t and not isinstance(val_t, str):
-            return True, val_t
+            parsed_blocks.append(val_t)
+    if len(parsed_blocks) == 1:
+        return True, parsed_blocks[0]
+    if len(parsed_blocks) > 1:
+        # Several JSON blocks whose concatenation is not JSON: which one is
+        # "the" payload is never guessed (returning the first would silently
+        # drop the rest), so the response is unusable and assemble exits 2.
+        return False, None
     return _from_fenced_block(val if ok else joined)
 
 

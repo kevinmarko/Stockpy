@@ -17,6 +17,7 @@ Dependency-light (stdlib + ``typing`` only) — pinned by
 """
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, List
 
 __all__ = ["serialize_portfolio"]
@@ -38,11 +39,18 @@ def serialize_portfolio(snap: Any) -> Dict[str, Any]:
     data = snap.to_dict()
     raw_positions = data.get("positions") or {}
     positions: List[Dict[str, Any]] = []
-    total_unrealized_pl = 0.0
+    unrealized_sum = 0.0
+    missing_pl = 0
     for pos in raw_positions.values():
         upl = pos.get("unrealized_pl")
-        if isinstance(upl, (int, float)) and upl == upl:  # skip None / NaN
-            total_unrealized_pl += float(upl)
+        if (
+            isinstance(upl, (int, float))
+            and not isinstance(upl, bool)
+            and math.isfinite(upl)
+        ):
+            unrealized_sum += float(upl)
+        else:
+            missing_pl += 1
         positions.append(
             {
                 "symbol": pos.get("symbol"),
@@ -58,7 +66,11 @@ def serialize_portfolio(snap: Any) -> Dict[str, Any]:
     return {
         "total_equity": data.get("total_equity"),
         "buying_power": data.get("buying_power"),
-        "total_unrealized_pl": total_unrealized_pl,
+        # CONSTRAINT #4: any position without a finite P/L makes the total
+        # unknowable -- None, never a silent partial sum. (No positions at all
+        # is a genuine 0.0.) The count tells the UI how many are unpriced.
+        "total_unrealized_pl": None if missing_pl else unrealized_sum,
+        "unrealized_pl_missing_count": missing_pl,
         "total_dividends": data.get("total_dividends"),
         "position_count": len(positions),
         "positions": positions,

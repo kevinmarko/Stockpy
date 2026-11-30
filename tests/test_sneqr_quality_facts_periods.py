@@ -326,3 +326,23 @@ def test_positive_assets_still_divide():
     )
     assert out["accrual_ratio"] == pytest.approx(-(100 - 80) / 1200)
     assert out["gross_profitability"] == pytest.approx(400 / 1200)
+
+
+def test_fresher_revenue_minus_cost_beats_a_stale_gross_profit_tag():
+    """f0536: with no max_period_age_days (backfill/harness) any old GrossProfit
+    used to beat a newer revenue-minus-cost period."""
+    stale_gp = [_pt("2020-01-01", "2020-12-31", 999, "2021-02-15", "10-K")]
+    revenue = [_pt("2022-01-01", "2022-12-31", 1000, "2023-02-15", "10-K")]
+    cost = [_pt("2022-01-01", "2022-12-31", 700, "2023-02-15", "10-K")]
+    facts = _facts(GrossProfit=stale_gp, Revenues=revenue, CostOfRevenue=cost, Assets=ASSETS)
+    r = sq.sneqr_quality_ratios_asof(facts, date(2023, 10, 25))
+    assert r["gross_profitability"] == pytest.approx(300 / 1200)
+
+
+def test_same_period_gross_profit_tag_still_wins_the_tie():
+    gp = [_pt("2022-01-01", "2022-12-31", 400, "2023-02-15", "10-K")]
+    revenue = [_pt("2022-01-01", "2022-12-31", 1000, "2023-02-15", "10-K")]
+    cost = [_pt("2022-01-01", "2022-12-31", 700, "2023-02-15", "10-K")]
+    facts = _facts(GrossProfit=gp, Revenues=revenue, CostOfRevenue=cost, Assets=ASSETS)
+    r = sq.sneqr_quality_ratios_asof(facts, date(2023, 10, 25))
+    assert r["gross_profitability"] == pytest.approx(400 / 1200)

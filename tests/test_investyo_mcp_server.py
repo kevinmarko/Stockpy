@@ -1603,6 +1603,46 @@ class TestGetPortfolioSummary:
 
         assert "N/A" in result
 
+    def test_missing_and_nan_quotes_excluded_from_totals(self, monkeypatch):
+        """f0041: an unpriced position must not become a 0.0 price/P&L, and a
+        NaN quote must not turn the totals NaN."""
+        import transactions_store
+        import data.market_data as md_mod
+
+        fake_store = MagicMock()
+        fake_store.open_trades_df.return_value = pd.DataFrame(
+            {
+                "trade_id": [1, 2, 3],
+                "symbol": ["AAPL", "NANQ", "NOQ"],
+                "side": ["long", "long", "long"],
+                "entry_price": [100.0, 100.0, 100.0],
+                "shares": [10.0, 10.0, 10.0],
+            }
+        )
+        fake_store.closed_trades_df.return_value = pd.DataFrame()
+        monkeypatch.setattr(transactions_store, "TransactionsStore", lambda: fake_store)
+
+        def _fake_quote(sym):
+            if sym == "NOQ":
+                raise md_mod.MarketDataError("no quote")
+            price = float("nan") if sym == "NANQ" else 110.0
+            return md_mod.Quote(
+                symbol=sym, price=price, bid=1.0, ask=1.0,
+                timestamp=datetime(2026, 8, 10), is_stale=False, source="fmp",
+            )
+
+        fake_provider = MagicMock()
+        fake_provider.get_latest_quote.side_effect = _fake_quote
+        monkeypatch.setattr(md_mod, "get_provider", lambda *a, **k: fake_provider, raising=False)
+
+        result = srv.get_portfolio_summary()
+
+        assert "$nan" not in result.lower()
+        assert "Total Unrealized P&L**: $+100.00" in result
+        assert "Total Open Holdings Value**: $1,100.00" in result
+        assert "(no live quote)**: 2" in result
+        assert "$+0.00" not in result.split("## Account Metrics")[0]
+
     def test_closed_trades_win_rate_and_realized_pl(self, monkeypatch):
         import transactions_store
 
@@ -5701,6 +5741,71 @@ class TestRunStressScenarioSimulation:
         dd = float(m.group(1))
         assert 0.0 <= dd <= 100.0
 
+    def _snap(self, symbols):
+        from data.robinhood_portfolio import AccountSnapshot, PortfolioPosition
+        from datetime import datetime, timezone
+
+        return AccountSnapshot(
+            positions={
+                s: PortfolioPosition(
+                    symbol=s, quantity=10.0, average_cost=100.0,
+                    current_price=100.0, market_value=1000.0,
+                    unrealized_pl=0.0, unrealized_pl_pct=0.0,
+                    dividends_received=0.0, name=s,
+                )
+                for s in symbols
+            },
+            buying_power=0.0, total_equity=1000.0 * len(symbols),
+            total_dividends=0.0, fetched_at=datetime.now(timezone.utc),
+        )
+
+    def test_positions_without_bars_are_reported_not_silently_dropped(self, monkeypatch):
+        """f0350: a symbol with no bars used to vanish while its weight stayed
+        in total_value (shrinking the loss); it must be named in the output."""
+        from investyo_mcp_server import run_stress_scenario_simulation
+        import pandas as pd
+        import numpy as np
+
+        monkeypatch.setattr(
+            "data.robinhood_portfolio.fetch_account_snapshot",
+            lambda *a, **k: self._snap(["AAA", "BBB", "CCC"]),
+        )
+
+        def mock_get_bars(self, symbol, lookback_days=5000, **kwargs):
+            if symbol == "CCC":
+                return pd.DataFrame()
+            dates = pd.date_range("2008-09-01", "2008-11-30", freq="B")
+            np.random.seed(3)
+            prices = (1 + np.random.normal(-0.01, 0.02, size=len(dates))).cumprod() * 100
+            return pd.DataFrame({"Close": prices}, index=dates)
+
+        monkeypatch.setattr("data.historical_store.HistoricalStore.get_bars", mock_get_bars)
+        res = run_stress_scenario_simulation("live", "OCT_2008")
+        assert "Scenario: OCT_2008" in res
+        assert "Excluded (no price history in window): CCC" in res
+        assert "Coverage: 66.7%" in res
+
+    def test_too_little_coverage_fails_closed(self, monkeypatch):
+        from investyo_mcp_server import run_stress_scenario_simulation
+        import pandas as pd
+        import numpy as np
+
+        monkeypatch.setattr(
+            "data.robinhood_portfolio.fetch_account_snapshot",
+            lambda *a, **k: self._snap(["AAA", "BBB", "CCC"]),
+        )
+
+        def mock_get_bars(self, symbol, lookback_days=5000, **kwargs):
+            if symbol != "AAA":
+                return pd.DataFrame()
+            dates = pd.date_range("2008-09-01", "2008-11-30", freq="B")
+            return pd.DataFrame({"Close": np.linspace(100, 80, len(dates))}, index=dates)
+
+        monkeypatch.setattr("data.historical_store.HistoricalStore.get_bars", mock_get_bars)
+        res = run_stress_scenario_simulation("live", "OCT_2008")
+        assert "Stress test failed" in res
+        assert "BBB" in res and "CCC" in res
+
     def test_no_positions_degrades_honestly(self, monkeypatch):
         from investyo_mcp_server import run_stress_scenario_simulation
         from data.robinhood_portfolio import AccountSnapshot
@@ -5921,6 +6026,10 @@ class TestGetModelDriftReport:
         assert '"cnn_lstm": 0.65' in result
 
 
+def _fresh_ts(days_ago: float = 0.0) -> str:
+    return (datetime.now() - timedelta(days=days_ago)).strftime("%Y-%m-%d %H:%M:%S")
+
+
 class TestValidateOrderCompliance:
     """The old test suite mocked execution.risk_gate.PreTradeRiskGate.run_all
     directly, which only proved the tool relayed whatever run_all returned
@@ -5933,14 +6042,14 @@ class TestValidateOrderCompliance:
     real-schema convention) so a genuinely-passing and a genuinely-failing
     case are driven by actual data, not a mocked risk-gate verdict."""
 
-    def _insert_signal_row(self, symbol, kelly, sizing_capped, binding_constraint):
+    def _insert_signal_row(self, symbol, kelly, sizing_capped, binding_constraint, ts=None):
         # "VRP"/"True_IVR" left COLUMN_SCHEMA (and so DailySignals) in step 4f.
         conn = sqlite3.connect("quant_platform.db")
         conn.execute(
             'INSERT INTO DailySignals ("Symbol", timestamp, "Kelly Target", '
             '"Sizing_Was_Capped", "Sizing_Binding_Constraint") '
             "VALUES (?, ?, ?, ?, ?)",
-            (symbol, "2026-01-01 09:30:00", kelly, sizing_capped, binding_constraint),
+            (symbol, ts or _fresh_ts(), kelly, sizing_capped, binding_constraint),
         )
         conn.commit()
         conn.close()
@@ -6001,6 +6110,44 @@ class TestValidateOrderCompliance:
         assert "kelly_sizing_cap**: FAIL" in result
         assert "exceeds KELLY_CAP" in result
         assert "vrp_premium_selling_regime" not in result
+
+    def _setup(self, monkeypatch, tmp_path):
+        monkeypatch.chdir(tmp_path)
+        _route_default_db_to_tmp_path(monkeypatch, tmp_path)
+        import database_setup
+        database_setup.initialize_database("quant_platform.db")
+
+    def test_unrecognized_side_fails_not_passes(self, monkeypatch, tmp_path):
+        """f0349: a typo'd side used to skip the Kelly cap and PASS."""
+        self._setup(monkeypatch, tmp_path)
+        self._insert_signal_row("TYPO", kelly=0.35, sizing_capped="Yes",
+                                 binding_constraint="kelly_cap")
+        from investyo_mcp_server import validate_order_compliance
+
+        result = validate_order_compliance("TYPO", "buyy", 10.0)
+        assert "Overall verdict: FAILED" in result
+        assert "order_side**: FAIL" in result
+
+    @pytest.mark.parametrize("size", [0.0, -5.0, float("nan"), float("inf")])
+    def test_invalid_size_fails(self, monkeypatch, tmp_path, size):
+        self._setup(monkeypatch, tmp_path)
+        self._insert_signal_row("SZ", kelly=0.05, sizing_capped="No",
+                                 binding_constraint="")
+        from investyo_mcp_server import validate_order_compliance
+
+        result = validate_order_compliance("SZ", "buy", size)
+        assert "Overall verdict: FAILED" in result
+        assert "order_size**: FAIL" in result
+
+    def test_stale_signal_row_is_unavailable_not_passed(self, monkeypatch, tmp_path):
+        self._setup(monkeypatch, tmp_path)
+        self._insert_signal_row("OLD", kelly=0.05, sizing_capped="No",
+                                 binding_constraint="", ts=_fresh_ts(days_ago=30))
+        from investyo_mcp_server import validate_order_compliance
+
+        result = validate_order_compliance("OLD", "buy", 10.0)
+        assert "Overall verdict: UNAVAILABLE" in result
+        assert "days old" in result
 
     def test_sell_side_skips_kelly_cap_check(self, monkeypatch, tmp_path):
         monkeypatch.chdir(tmp_path)

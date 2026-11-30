@@ -6387,3 +6387,39 @@ class TestAgenticApprovals:
         with mock.patch.object(settings, "STATE_API_TOKEN", "read-tok"):
             resp = client.get("/agentic/approvals", headers={"Authorization": "Bearer wrong"})
         assert resp.status_code == 401
+
+
+def test_serialize_portfolio_total_unrealized_pl_is_none_when_any_position_pl_missing():
+    """f0712: a missing per-position P/L used to be skipped, so the total was a
+    silent partial sum (or 0.0 with no data at all)."""
+    from pilots.portfolio import serialize_portfolio
+
+    class _Snap:
+        def __init__(self, positions):
+            self._p = positions
+
+        def to_dict(self):
+            return {"positions": self._p, "total_equity": 1.0, "buying_power": 1.0,
+                    "total_dividends": 0.0, "fetched_at": "2026-11-30T00:00:00+00:00"}
+
+        def is_stale(self):
+            return False
+
+        def age_hours(self):
+            return 1.0
+
+    ok = {"symbol": "A", "quantity": 1, "average_cost": 1, "unrealized_pl": 200.0}
+    nan_pl = {"symbol": "B", "quantity": 1, "average_cost": 1, "unrealized_pl": float("nan")}
+    none_pl = {"symbol": "C", "quantity": 1, "average_cost": 1, "unrealized_pl": None}
+
+    full = serialize_portfolio(_Snap({"A": ok}))
+    assert full["total_unrealized_pl"] == pytest.approx(200.0)
+    assert full["unrealized_pl_missing_count"] == 0
+
+    partial = serialize_portfolio(_Snap({"A": ok, "B": nan_pl, "C": none_pl}))
+    assert partial["total_unrealized_pl"] is None
+    assert partial["unrealized_pl_missing_count"] == 2
+
+    empty = serialize_portfolio(_Snap({}))
+    assert empty["total_unrealized_pl"] == 0.0  # no positions: a true zero
+    assert empty["unrealized_pl_missing_count"] == 0

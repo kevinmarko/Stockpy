@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 from urllib.parse import urlparse
 
 import pytest
+from zoneinfo import ZoneInfo
 
 import data.sentiment_sources as sentiment_sources_mod
 from data.sentiment_sources import (
@@ -801,10 +802,9 @@ class TestEdgarFullTextSearch:
                         docs = src.fetch("AAPL", datetime(2026, 7, 1, tzinfo=timezone.utc))
         assert docs == []
 
-    def test_missing_filing_text_degrades_to_headline_stand_in(self, monkeypatch):
-        """A filing whose body text can't be fetched (HTTP error) must not
-        drop the filing entirely -- it degrades to a short headline-style
-        stand-in string rather than raising or vanishing."""
+    def test_missing_filing_text_is_skipped_not_scored_as_stand_in(self, monkeypatch):
+        """f0027: a filing whose body text can't be fetched (HTTP error) is
+        skipped -- never scored as a synthesized "<entity> <form> filing"."""
         # EdgarSource.fetch asks for the FinBERT pipeline before it calls the
         # (patched) score_headlines; unpatched, this loaded the real model.
         monkeypatch.setattr("signals.news_catalyst._get_finbert_pipeline", lambda: None)
@@ -838,8 +838,7 @@ class TestEdgarFullTextSearch:
                             return_value=[{"positive": 0.1, "neutral": 0.8, "negative": 0.1}],
                         ):
                             docs = src.fetch("AAPL", datetime(2026, 7, 1, tzinfo=timezone.utc))
-        assert len(docs) == 1
-        assert "10-K filing" in docs[0].text_content
+        assert docs == []
 
     def test_fulltext_timestamp_derived_from_official_file_date_not_fetch_time(self, monkeypatch):
         """Leakage-safety proof (mirrors tests/test_sentiment_pit_lookahead.py's
@@ -892,8 +891,100 @@ class TestEdgarFullTextSearch:
                                 mock_dt.strptime = datetime.strptime
                                 docs = src.fetch("AAPL", datetime(2026, 1, 1, tzinfo=timezone.utc))
         assert len(docs) == 1
-        assert docs[0].as_of == datetime(2026, 3, 2, tzinfo=timezone.utc)
+        # f0028: date-only file_date -> 20:00 ET (EST, UTC-5) on that date.
+        assert docs[0].as_of == datetime(2026, 3, 3, 1, 0, tzinfo=timezone.utc)
         assert docs[0].as_of != fixed_fetch_time  # the actual leakage proof
+
+
+class TestEdgarFilingStampLookahead:
+    """f0028: date-only EDGAR dates were stamped 00:00 UTC (= 19:00/20:00 ET on
+    the PREVIOUS day), making a filing visible before it was public."""
+
+    def test_date_only_is_stamped_after_et_close_on_that_day(self):
+        from data.sentiment_sources import _edgar_filing_stamp
+
+        winter = _edgar_filing_stamp("2026-01-15")
+        summer = _edgar_filing_stamp("2026-07-15")
+        assert winter == datetime(2026, 1, 16, 1, 0, tzinfo=timezone.utc)  # 20:00 EST
+        assert summer == datetime(2026, 7, 16, 0, 0, tzinfo=timezone.utc)  # 20:00 EDT
+        # never before the filing day's close in New York
+        et = ZoneInfo("America/New_York")
+        assert winter.astimezone(et).date().isoformat() == "2026-01-15"
+        assert summer.astimezone(et).date().isoformat() == "2026-07-15"
+
+    def test_acceptance_datetime_wins_when_present(self):
+        from data.sentiment_sources import _edgar_filing_stamp
+
+        assert _edgar_filing_stamp("2026-07-15", "2026-07-15T13:05:33.000Z") == datetime(
+            2026, 7, 15, 13, 5, 33, tzinfo=timezone.utc
+        )
+
+    def test_unparseable_is_none(self):
+        from data.sentiment_sources import _edgar_filing_stamp
+
+        assert _edgar_filing_stamp(None) is None
+        assert _edgar_filing_stamp("07/15/2026") is None
+
+    def test_8k_doc_not_visible_before_it_was_public(self):
+        """Perturbation: an 8-K filed 2026-07-21 must not be returned for a
+        window that ends the evening of 2026-07-20 ET (the old 00:00 UTC stamp
+        would have placed it at 20:00 ET on 07-20)."""
+        src = EdgarSource()
+
+        def _get(url, *a, **k):
+            r = MagicMock()
+            r.raise_for_status = MagicMock()
+            if url == EdgarSource._TICKERS_URL:
+                r.json.return_value = {"0": {"ticker": "AAPL", "cik_str": 320193}}
+            else:
+                r.json.return_value = {"filings": {"recent": {
+                    "form": ["8-K"], "filingDate": ["2026-07-21"],
+                    "primaryDocDescription": ["Material event"],
+                }}}
+            return r
+
+        with patch("settings.settings.EDGAR_USER_AGENT", "Test test@example.com"), \
+             patch("settings.settings.EDGAR_FULLTEXT_ENABLED", False), \
+             patch("data.edgar_fundamentals._throttle"), \
+             patch("data.sentiment_sources.requests.get", side_effect=_get):
+            docs = src.fetch("AAPL", datetime(2026, 7, 1, tzinfo=timezone.utc))
+        assert len(docs) == 1
+        et = ZoneInfo("America/New_York")
+        assert docs[0].as_of.astimezone(et).date().isoformat() == "2026-07-21"
+        assert docs[0].as_of > datetime(2026, 7, 21, 4, 0, tzinfo=timezone.utc)  # > midnight ET
+
+
+class TestEdgarFulltextNoSynthesizedText:
+    """f0027: EFTS hits with no body (and non-10-K/Q forms) used to be scored
+    as the made-up text "<entity> <form> filing"."""
+
+    def test_8k_hit_is_not_scored_as_placeholder(self, monkeypatch):
+        monkeypatch.setattr("signals.news_catalyst._get_finbert_pipeline", lambda: None)
+        src = EdgarSource()
+        efts = MagicMock()
+        efts.raise_for_status = MagicMock()
+        efts.json.return_value = {"hits": {"hits": [{
+            "_id": "0000320193-26-000001:x.htm",
+            "_source": {"form": "8-K", "file_date": "2026-07-15",
+                        "display_names": ["Apple Inc. (AAPL)"]},
+        }]}}
+        tickers = MagicMock()
+        tickers.raise_for_status = MagicMock()
+        tickers.json.return_value = {"0": {"ticker": "AAPL", "cik_str": 320193}}
+        subs = MagicMock()
+        subs.raise_for_status = MagicMock()
+        subs.json.return_value = {"filings": {"recent": {
+            "form": [], "filingDate": [], "primaryDocDescription": []}}}
+        with patch("settings.settings.EDGAR_USER_AGENT", "Test test@example.com"), \
+             patch("settings.settings.EDGAR_FULLTEXT_ENABLED", True), \
+             patch("settings.settings.EDGAR_FULLTEXT_FORMS", "8-K,10-K"), \
+             patch("data.edgar_fundamentals._throttle"), \
+             patch("data.sentiment_sources.requests.get",
+                   side_effect=[tickers, subs, efts]), \
+             patch("signals.news_catalyst.score_headlines") as mock_score:
+            docs = src.fetch("AAPL", datetime(2026, 7, 1, tzinfo=timezone.utc))
+        assert docs == []
+        mock_score.assert_not_called()
 
 
 class TestCompositeSentimentSource:

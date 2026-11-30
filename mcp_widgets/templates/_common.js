@@ -571,6 +571,9 @@ function renderBacktestTearSheet(container, payload) {
     ["DSR", fmtMetric(payload.dsr)],
     ["PBO", fmtMetric(payload.pbo)],
     ["Max DD", payload.max_drawdown != null ? (payload.max_drawdown * 100).toFixed(1) + "%" : "—"],
+    // run_backtest reports the underlying asset's buy-and-hold stats (not the strategy's).
+    ...(payload.underlying_sharpe !== undefined ? [["Asset Sharpe (B&H)", fmtMetric(payload.underlying_sharpe)]] : []),
+    ...(payload.underlying_max_drawdown !== undefined ? [["Asset Max DD (B&H)", payload.underlying_max_drawdown != null ? (payload.underlying_max_drawdown * 100).toFixed(1) + "%" : "—"]] : []),
     ["Total Return", payload.total_return != null ? (payload.total_return * 100).toFixed(1) + "%" : "—"],
   ];
   for (const [label, val] of stats) {

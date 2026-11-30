@@ -39,6 +39,32 @@ def get_recent_news(ticker: str) -> str:
     headlines = [item.get("headline", "") for item in news_items if item.get("headline")]
     return "\n".join(headlines[:20]) # Limit to top 20 headlines
 
+def _measured_credibility(ticker: str):
+    """``(mean S_total credibility over the last 7 days of headlines, None)`` or
+    ``(None, reason)`` when there is nothing to measure."""
+    from datetime import datetime, timezone
+    from signals.credibility import score_documents, SentimentDocument
+    from signals.news_catalyst import fetch_company_headlines
+
+    news_items = fetch_company_headlines(ticker, lookback_days=7)
+    if not news_items:
+        return None, "no recent news headlines to score"
+    docs = []
+    for item in news_items:
+        docs.append(SentimentDocument(
+            as_of=datetime.fromtimestamp(float(item.get("datetime", 0.0)), tz=timezone.utc),
+            symbol=ticker,
+            source_name=str(item.get("_provider", "unknown")),
+            text_content=str(item.get("headline", "")),
+            raw_sentiment_score=0.0,
+            author_handle=item.get("author"),
+        ))
+    cred_scores = score_documents(docs)
+    if not cred_scores:
+        return None, "credibility scoring produced no scores"
+    return float(sum(c.S_total for c in cred_scores) / len(cred_scores)), None
+
+
 async def analyze_sentiment(ticker: str) -> Dict[str, Any]:
     """
     Uses the Google Antigravity SDK to analyze recent news and determine
@@ -85,29 +111,15 @@ async def analyze_sentiment(ticker: str) -> Dict[str, Any]:
                 # Convert BaseModel to dict
                 result = data.model_dump() if hasattr(data, "model_dump") else data.dict()
                 
-                # Compute credibility via SSOT
-                from datetime import datetime, timezone
-                from signals.credibility import score_documents, SentimentDocument
-                from signals.news_catalyst import fetch_company_headlines
+                # Compute credibility via SSOT. No news / no scorable documents
+                # means credibility is UNMEASURED: None + a reason, never a
+                # neutral-looking 0.5 (CONSTRAINT #4). The LLM's own
+                # self-reported credibility_score is not trusted as a measure.
+                avg_cred, reason = _measured_credibility(ticker)
+                result["credibility_score"] = avg_cred
+                if avg_cred is None:
+                    result["credibility_unavailable"] = reason
 
-                news_items = fetch_company_headlines(ticker, lookback_days=7)
-                if news_items:
-                    docs = []
-                    for item in news_items:
-                        docs.append(SentimentDocument(
-                            as_of=datetime.fromtimestamp(float(item.get("datetime", 0.0)), tz=timezone.utc),
-                            symbol=ticker,
-                            source_name=str(item.get("_provider", "unknown")),
-                            text_content=str(item.get("headline", "")),
-                            raw_sentiment_score=0.0,
-                            author_handle=item.get("author"),
-                        ))
-                    cred_scores = score_documents(docs)
-                    avg_cred = sum(c.S_total for c in cred_scores) / len(cred_scores) if cred_scores else 0.5
-                    result["credibility_score"] = float(avg_cred)
-                else:
-                    result["credibility_score"] = 0.5
-                    
                 return result
             return {}
     except Exception as e:
