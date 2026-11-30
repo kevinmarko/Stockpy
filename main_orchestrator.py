@@ -2080,16 +2080,17 @@ async def _execute_broker_orders(
         # tradable cycle, usually 04:00 ET pre-market, so the daily loss limit
         # is measured from the prior-close marks of that cycle and includes
         # the overnight / pre-market gap (a changed default, disclosed). Without one the
-        # gate blocks BUYs (fail closed); SELLs still pass. Not recorded from
-        # a book with a cost-basis-estimated mark (its equity is a guess).
+        # gate blocks BUYs (fail closed); SELLs still pass. A book with
+        # positions valued at cost (no live quote) is recorded only while
+        # that part is measurable, long and within
+        # RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION (execution/unpriced_marks.py,
+        # 2026-11-30); the value returned adds back the above-cost gain of
+        # names unpriced at the start and priced now.
         # This function is only reached on a real-data cycle
         # (BrokerExecutionStep returns first on a synthetic one).
         from execution import start_of_day_equity as _sod_store
         _now_sod = datetime.now(timezone.utc)
-        if account is not None and not any(getattr(p, "mark_is_estimated", False) for p in open_pos):
-            start_of_day_equity = _sod_store.record_if_new_session(account.equity, _now_sod)
-        else:
-            start_of_day_equity = _sod_store.get(_now_sod)
+        start_of_day_equity = _sod_store.for_risk_gate(account, open_pos, _now_sod)
 
         # Paper sleeves (forward-test: execution/forward_test_sleeves.py;
         # signal-module: execution/module_sleeves.py) are other strategies'

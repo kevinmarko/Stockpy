@@ -1263,10 +1263,40 @@ def test_paper_path_records_first_session_equity_and_passes_it(monkeypatch, tmp_
     assert gate.contexts[-1].start_of_day_equity == pytest.approx(100_000.0)
 
 
-def test_paper_path_does_not_record_equity_from_an_estimated_mark(monkeypatch, tmp_path):
+def test_paper_path_does_not_record_equity_from_an_estimated_mark_over_the_limit(monkeypatch, tmp_path):
+    """$600 of $100,000 (0.6%) valued at cost is over the 0.5% default
+    RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION: no start-of-day equity is
+    recorded (the daily loss check then blocks the BUY, as before)."""
     from execution import start_of_day_equity as sod
 
     monkeypatch.setattr(main_orchestrator.settings, "OUTPUT_DIR", tmp_path, raising=False)
+    monkeypatch.setattr(main_orchestrator.settings, "RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION", 0.005,
+                        raising=False)
+    gate = _RecordingGate()
+    unpriced = PositionSnapshot(
+        symbol="MSFT", qty=6.0, avg_entry_price=100.0, market_value=600.0, unrealized_pl=0.0,
+        strategy_id=main_orchestrator.PIPELINE_STRATEGY_ID, mark_is_estimated=True,
+    )
+    broker = MockBroker(positions=[unpriced], equity=100_000.0)
+    _install_fmp_paper_stack(monkeypatch, broker=broker, ts_store=_make_ts_store(), market_open=True)
+    _install_recording_gate(monkeypatch, gate)
+    df = _df([{"Symbol": "AAPL", "Action Signal": "BUY", "Kelly Target": 0.01, "Price": 100.0}])
+    asyncio.run(main_orchestrator._execute_broker_orders(df, dry_run=False))
+    assert gate.contexts[-1].start_of_day_equity is None
+    assert not (tmp_path / sod.FILENAME).exists()
+
+
+def test_paper_path_records_equity_with_an_estimated_mark_within_the_limit(monkeypatch, tmp_path):
+    """$500 of $100,000 (exactly the 0.5% limit; equal passes) valued at cost:
+    the reported equity is recorded, with the unpriced name listed
+    (execution/unpriced_marks.py, 2026-11-30)."""
+    import json
+
+    from execution import start_of_day_equity as sod
+
+    monkeypatch.setattr(main_orchestrator.settings, "OUTPUT_DIR", tmp_path, raising=False)
+    monkeypatch.setattr(main_orchestrator.settings, "RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION", 0.005,
+                        raising=False)
     gate = _RecordingGate()
     unpriced = PositionSnapshot(
         symbol="MSFT", qty=5.0, avg_entry_price=100.0, market_value=500.0, unrealized_pl=0.0,
@@ -1277,8 +1307,9 @@ def test_paper_path_does_not_record_equity_from_an_estimated_mark(monkeypatch, t
     _install_recording_gate(monkeypatch, gate)
     df = _df([{"Symbol": "AAPL", "Action Signal": "BUY", "Kelly Target": 0.01, "Price": 100.0}])
     asyncio.run(main_orchestrator._execute_broker_orders(df, dry_run=False))
-    assert gate.contexts[-1].start_of_day_equity is None
-    assert not (tmp_path / sod.FILENAME).exists()
+    assert gate.contexts[-1].start_of_day_equity == pytest.approx(100_000.0)
+    doc = json.loads((tmp_path / sod.FILENAME).read_text())
+    assert doc["equity"] == pytest.approx(100_000.0) and doc["unpriced_symbols"] == ["MSFT"]
 
 
 def test_real_gate_blocks_paper_buy_without_start_of_day_equity_but_not_the_sell(monkeypatch):

@@ -26,6 +26,7 @@ Checks (execution order)
 ------------------------
 0.  kill_switch_halt        — soft halt (blocks risk-increasing orders) / hard halt (blocks all)
 1.  max_position_size       — notional > MAX_POSITION_WEIGHT * account equity
+                              (unpriced paper marks: see execution/unpriced_marks.py)
 2.  portfolio_heat          — adverse open drawdown > MAX_PORTFOLIO_HEAT (6%)
 3.  max_correlation         — |r| > MAX_CORRELATION (0.85) with any existing holding (risk-increasing only)
 4.  daily_loss_limit        — intraday P&L < -DAILY_LOSS_LIMIT_PCT (2%)
@@ -55,6 +56,7 @@ import pandas as pd
 
 from execution.broker_base import AccountSnapshot, OrderIntent, OrderSide, PositionSnapshot
 from execution.kill_switch import GlobalKillSwitch
+from execution.unpriced_marks import UnpricedExposure, exposure_block_reason, unpriced_exposure
 from settings import settings
 
 if TYPE_CHECKING:
@@ -92,9 +94,17 @@ class RiskContext:
     to pass conservatively, EXCEPT ``start_of_day_equity`` (and ``account``
     for the daily loss check): a BUY with either missing is blocked by
     ``daily_loss_limit_check`` (fail closed, operator decision 2026-11);
-    SELLs are unaffected. A BUY is also blocked by ``max_position_size`` and
-    ``portfolio_heat`` while any open position's mark is a cost-basis
-    estimate (``PositionSnapshot.mark_is_estimated``).
+    SELLs are unaffected.
+
+    Unpriced marks (execution/unpriced_marks.py, 2026-11-30): positions the
+    paper store valued at cost because no live quote was available
+    (``PositionSnapshot.mark_is_estimated``; the ledger-wide total in
+    ``AccountSnapshot.unpriced_value``) are written down to $0 by
+    ``max_position_size``, ``portfolio_heat`` and ``daily_loss_limit`` while
+    they are measurable, long and at most
+    ``RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION`` of the account's equity;
+    otherwise those checks block a risk-increasing order (fail closed, as
+    before). Contexts with nothing unpriced are judged exactly as before.
 
     Parameters
     ----------
@@ -264,6 +274,7 @@ class PreTradeRiskGate:
         enforce_market_hours: Optional[bool] = None,
         require_validation_report: bool = False,
         side_effects: bool = True,
+        max_unpriced_equity_fraction: Optional[float] = None,
     ) -> None:
         self.max_position_size_pct = (
             max_position_size_pct
@@ -295,6 +306,13 @@ class PreTradeRiskGate:
             enforce_market_hours
             if enforce_market_hours is not None
             else settings.RISK_GATE_ENFORCE_MARKET_HOURS
+        )
+        # Largest unpriced share of a ledger's equity that is written down to
+        # $0 instead of blocking (execution/unpriced_marks.py).
+        self.max_unpriced_equity_fraction = (
+            max_unpriced_equity_fraction
+            if max_unpriced_equity_fraction is not None
+            else getattr(settings, "RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION", 0.0)
         )
         # When True, block a strategy that has no entry in validation_reports.
         # Default False: unknown strategy passes conservatively.
@@ -392,32 +410,44 @@ class PreTradeRiskGate:
         except Exception as exc:  # pragma: no cover - defensive
             logger.debug("risk_gate: send_alert on kill_switch_halt failed (%s)", exc)
 
-    @staticmethod
-    def _estimated_mark_symbols(context: RiskContext) -> list[str]:
-        """Open positions whose mark is a cost-basis placeholder (no live quote).
+    def _unpriced_verdict(self, context: RiskContext) -> tuple[Optional[str], UnpricedExposure]:
+        """``(block reason or None, exposure)`` for the context's unpriced marks.
 
-        ``data/paper_account_store.py`` values such a position at its average
-        cost (``mark_is_estimated=True``), so its unrealized P&L reads 0 and
-        it inflates/deflates equity by an unknown amount. A BUY sized or
-        heat-checked against that book would rest on an invented number.
+        ``data/paper_account_store.py`` values a position with no live quote
+        at its average cost (``mark_is_estimated=True``), so its unrealized
+        P&L reads 0 and it puts an unmeasured amount into equity. The
+        exposure unions the account's ledger-wide ``unpriced_value`` /
+        ``unpriced_symbols`` with the context positions' flags
+        (execution/unpriced_marks.py). A reason means a risk-increasing order
+        is blocked (unmeasurable, short, equity not > 0, or over
+        ``max_unpriced_equity_fraction``); None with ``exposure.any`` means
+        the unpriced positions are written down to $0 instead. An unreadable
+        position row counts as estimated and unmeasurable.
         """
-        out = []
-        for p in context.open_positions or []:
-            try:
-                if bool(getattr(p, "mark_is_estimated", False)):
-                    out.append(str(p.symbol).upper())
-            except Exception:  # noqa: BLE001 -- an unreadable row is treated as estimated
-                out.append(str(getattr(p, "symbol", "?")).upper())
-        return sorted(set(out))
+        exp = unpriced_exposure(context.account, context.open_positions)
+        limit = getattr(self, "max_unpriced_equity_fraction", None)
+        if limit is None:  # an instance built without __init__ (test doubles)
+            limit = getattr(settings, "RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION", 0.0)
+        return exposure_block_reason(exp, limit), exp
+
+    @staticmethod
+    def _unpriced_note(exp: UnpricedExposure) -> str:
+        return (
+            f"sized against ${exp.priced_equity:,.0f} priced equity "
+            f"(${exp.ledger_value:,.0f} unpriced: {', '.join(exp.symbols) or '(unnamed)'} "
+            "valued at $0)"
+        )
 
     def max_position_size_check(
         self, intent: OrderIntent, context: RiskContext
     ) -> RiskCheckResult:
         """Block BUY when notional > max_position_size_pct * account equity.
 
-        Fails closed for a BUY while any open position is marked at cost
-        (``mark_is_estimated``): the equity it is sized against is then an
-        estimate.
+        Unpriced marks (``_unpriced_verdict``): the limit is
+        ``max_position_size_pct x (E - U)``, the equity with every position
+        that has no live quote valued at $0. The check fails closed for a
+        risk-increasing order when that exposure is unmeasurable, short, on a
+        non-positive equity or above ``max_unpriced_equity_fraction``.
 
         **Missing vs NaN price (deliberate asymmetry).** A symbol with no entry
         in ``context.current_prices`` PASSES ("no market price -- skipping"); a
@@ -433,24 +463,25 @@ class PreTradeRiskGate:
         name = "max_position_size"
         if not _increases_risk(intent, context):
             return RiskCheckResult(name, True, f"risk-reducing {intent.side.value.upper()} — position-size check skipped")
-        estimated = self._estimated_mark_symbols(context)
-        if estimated:
-            return RiskCheckResult(
-                name, False,
-                "open position(s) " + ", ".join(estimated) + " have no live mark "
-                "(valued at cost basis) — account equity is an estimate; failing closed for BUY",
-            )
-        if context.account is None:
-            return RiskCheckResult(name, True, "no account snapshot — skipping")
-        equity = context.account.equity
-        if not _is_finite_number(equity):
-            return RiskCheckResult(
-                name, False,
-                f"account equity is not a finite number ({equity!r}) — position size "
-                "unmeasured; failing closed for BUY",
-            )
-        if equity <= 0:
-            return RiskCheckResult(name, True, "no account snapshot — skipping")
+        block, unpriced = self._unpriced_verdict(context)
+        if block is not None:
+            return RiskCheckResult(name, False, block)
+        if unpriced.any:
+            # Measured, long and within the limit: size against E - U (> 0,
+            # checked by the verdict) BEFORE the "equity <= 0 -> skip" branch.
+            equity = unpriced.priced_equity
+        else:
+            if context.account is None:
+                return RiskCheckResult(name, True, "no account snapshot — skipping")
+            equity = context.account.equity
+            if not _is_finite_number(equity):
+                return RiskCheckResult(
+                    name, False,
+                    f"account equity is not a finite number ({equity!r}) — position size "
+                    "unmeasured; failing closed for BUY",
+                )
+            if equity <= 0:
+                return RiskCheckResult(name, True, "no account snapshot — skipping")
         price = context.current_prices.get(intent.symbol.upper())
         if price is None:
             return RiskCheckResult(name, True, "no market price — skipping")
@@ -477,10 +508,22 @@ class PreTradeRiskGate:
                 "a finite number — failing closed for BUY",
             )
         if notional > max_notional:
+            if unpriced.any:
+                return RiskCheckResult(
+                    name, False,
+                    f"{intent.symbol} notional ${notional:,.0f} > max ${max_notional:,.0f} "
+                    f"({self.max_position_size_pct*100:.0f}% of ${equity:,.0f} equity after valuing "
+                    f"${unpriced.ledger_value:,.0f} unpriced ({', '.join(unpriced.symbols)}) at $0)",
+                )
             return RiskCheckResult(
                 name, False,
                 f"{intent.symbol} notional ${notional:,.0f} > max ${max_notional:,.0f} "
                 f"({self.max_position_size_pct*100:.0f}% of ${context.account.equity:,.0f} equity)",
+            )
+        if unpriced.any:
+            return RiskCheckResult(
+                name, True,
+                f"notional ${notional:,.0f} ≤ ${max_notional:,.0f}; {self._unpriced_note(unpriced)}",
             )
         return RiskCheckResult(name, True, f"notional ${notional:,.0f} ≤ ${max_notional:,.0f}")
 
@@ -489,38 +532,45 @@ class PreTradeRiskGate:
     ) -> RiskCheckResult:
         """Block new BUY when aggregate adverse open P&L > MAX_PORTFOLIO_HEAT.
 
-        Fails closed for a BUY while any open position is marked at cost
-        (``mark_is_estimated``): its unrealized P&L reads 0, which is not a
-        measured "no loss".
+        Unpriced marks (``_unpriced_verdict``): a context position with no
+        live quote has an unrealized P&L that reads 0, which is not a measured
+        "no loss", so it counts as a total loss -- its cost
+        (``exposure.context_value``) is added to the measured adverse P&L of
+        the priced positions -- and heat is taken against ``E - U`` (the
+        ledger's equity with every unpriced position at $0). Fails closed for
+        a risk-increasing order when that exposure is unmeasurable, short, on
+        a non-positive equity or above ``max_unpriced_equity_fraction``.
         """
         name = "portfolio_heat"
         if not _increases_risk(intent, context):
             return RiskCheckResult(name, True, f"risk-reducing {intent.side.value.upper()} — heat check skipped")
         if not context.open_positions:
             return RiskCheckResult(name, True, "no open positions — heat = 0%")
-        estimated = self._estimated_mark_symbols(context)
-        if estimated:
-            return RiskCheckResult(
-                name, False,
-                "open position(s) " + ", ".join(estimated) + " have no live mark "
-                "(valued at cost basis, unrealized P&L unknown) — heat unmeasured; "
-                "failing closed for BUY",
-            )
-        if context.account is None:
-            return RiskCheckResult(name, True, "no account snapshot — skipping")
-        equity = context.account.equity
-        if not _is_finite_number(equity):
-            return RiskCheckResult(
-                name, False,
-                f"account equity is not a finite number ({equity!r}) — heat unmeasured; "
-                "failing closed for BUY",
-            )
-        if equity <= 0:
-            return RiskCheckResult(name, True, "no account snapshot — skipping")
+        block, unpriced = self._unpriced_verdict(context)
+        if block is not None:
+            return RiskCheckResult(name, False, block)
+        if unpriced.any:
+            equity = unpriced.priced_equity  # E - U > 0, checked by the verdict
+            priced = [
+                p for p in context.open_positions if not bool(getattr(p, "mark_is_estimated", False))
+            ]
+        else:
+            if context.account is None:
+                return RiskCheckResult(name, True, "no account snapshot — skipping")
+            equity = context.account.equity
+            if not _is_finite_number(equity):
+                return RiskCheckResult(
+                    name, False,
+                    f"account equity is not a finite number ({equity!r}) — heat unmeasured; "
+                    "failing closed for BUY",
+                )
+            if equity <= 0:
+                return RiskCheckResult(name, True, "no account snapshot — skipping")
+            priced = list(context.open_positions)
         # A NaN unrealized P&L fails `< 0` and would silently drop out of the
         # sum below, under-counting heat: unmeasured, so fail closed.
         unmeasured_pl = sorted(
-            p.symbol for p in context.open_positions if not _is_finite_number(p.unrealized_pl)
+            p.symbol for p in priced if not _is_finite_number(p.unrealized_pl)
         )
         if unmeasured_pl:
             return RiskCheckResult(
@@ -535,17 +585,26 @@ class PreTradeRiskGate:
                 "failing closed for BUY",
             )
         adverse_pl = sum(
-            abs(p.unrealized_pl) for p in context.open_positions if p.unrealized_pl < 0
+            abs(p.unrealized_pl) for p in priced if p.unrealized_pl < 0
         )
+        if unpriced.any:
+            adverse_pl += unpriced.context_value  # worst case: worthless
         heat = adverse_pl / equity
+        note = ""
+        if unpriced.any:
+            note = (
+                f" (${unpriced.context_value:,.0f} unpriced cost counted as lost, against "
+                f"${equity:,.0f} equity after valuing ${unpriced.ledger_value:,.0f} unpriced "
+                f"({', '.join(unpriced.symbols)}) at $0)"
+            )
         if heat > self.max_portfolio_heat:
             reason = (
                 f"portfolio heat {heat*100:.2f}% > limit {self.max_portfolio_heat*100:.2f}% — "
-                "halting new long exposure"
+                "halting new long exposure" + note
             )
             self._alert_portfolio_heat(heat, intent.symbol)
             return RiskCheckResult(name, False, reason)
-        return RiskCheckResult(name, True, f"heat {heat*100:.2f}% ≤ {self.max_portfolio_heat*100:.2f}%")
+        return RiskCheckResult(name, True, f"heat {heat*100:.2f}% ≤ {self.max_portfolio_heat*100:.2f}%" + note)
 
     def _alert_portfolio_heat(self, heat: float, symbol: str) -> None:
         """Dispatch a WARNING alert when the portfolio-heat check blocks an order.
@@ -675,6 +734,15 @@ class PreTradeRiskGate:
         non-finite or non-positive start-of-day equity, or a missing /
         non-finite current equity, blocks it -- the limit cannot be measured,
         and it used to pass silently. SELLs always pass.
+
+        Unpriced marks (``_unpriced_verdict``): current equity is ``E - U``
+        (every position with no live quote at $0), so their value counts as
+        lost today; blocked when that exposure is unmeasurable, short, on a
+        non-positive equity or above ``max_unpriced_equity_fraction``. The
+        start-of-day value callers pass comes from
+        ``execution/start_of_day_equity.py::for_risk_gate``, which adds back
+        the above-cost gain of a name that was unpriced when it was recorded
+        and is priced now (so that gain never hides a loss).
         """
         name = "daily_loss_limit"
         if not _increases_risk(intent, context):
@@ -701,15 +769,25 @@ class PreTradeRiskGate:
                 "current account equity unavailable — daily loss limit unmeasured; "
                 "failing closed for BUY",
             )
+        block, unpriced = self._unpriced_verdict(context)
+        if block is not None:
+            return RiskCheckResult(name, False, block)
+        note = ""
+        if unpriced.any:
+            current = unpriced.priced_equity
+            note = (
+                f" (current equity ${current:,.0f} after valuing ${unpriced.ledger_value:,.0f} "
+                f"unpriced ({', '.join(unpriced.symbols)}) at $0)"
+            )
         pnl_pct = (float(current) - float(sod)) / float(sod)
         if pnl_pct < -self.daily_loss_limit_pct:
             return RiskCheckResult(
                 name, False,
                 f"intraday P&L {pnl_pct*100:.2f}% < limit -{self.daily_loss_limit_pct*100:.2f}% — "
-                "halting new orders",
+                "halting new orders" + note,
             )
         return RiskCheckResult(
-            name, True, f"intraday P&L {pnl_pct*100:.2f}% ≥ -{self.daily_loss_limit_pct*100:.2f}%"
+            name, True, f"intraday P&L {pnl_pct*100:.2f}% ≥ -{self.daily_loss_limit_pct*100:.2f}%" + note
         )
 
     def macro_kill_switch_check(

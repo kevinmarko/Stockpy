@@ -1082,3 +1082,16 @@ Dated and append-only.
   pause or defer S4, S5 or S6 (nothing defers S3 either): a cap or veto adoption cuts those studies' entry rate and
   a regime-floor adoption shifts S6's weights mid-sample (disclosed in `s6_sizing.md`). As before, S2's and S6's adoptions
   defer while S3 is unsettled (they list its keys); S3's own adoption defers for no study.
+
+- 2026-11-30, later: **note only (nothing above is edited; Stage 2 sleeves and the live control's
+  gate, not the shadow read).** On 2026-11-30 every main_pipeline paper BUY was refused all day by
+  account-level risk-gate checks because a few illiquid holdings (~0.3% of equity) had no live quote,
+  so those cycles carried a cycle-wide `live:risk_gate:<check>` block (`cycle_block_reason`) and
+  withheld every arm-only entry. The gate now writes such holdings down to $0 while they are long,
+  measurable and at most `RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION` (0.5%) of the ledger's equity, and
+  start-of-day equity is recorded under the same rule (`execution/unpriced_marks.py`,
+  `docs/known_issues/unpriced_marks_froze_paper_buys_2026_11.md`). Effects: fewer cycles carry that
+  cycle-wide block; the rule-arm sleeves (Stage 2) are judged against the main ledger's unpriced
+  value as well as their own holdings (stricter for them). Unchanged: arms, primary metric, read
+  point, decision rule, the shadow read (`execution/rule_shadow.py` places no orders and runs no gate),
+  how a `risk_gate:` block is classified, and the sessions already recorded.

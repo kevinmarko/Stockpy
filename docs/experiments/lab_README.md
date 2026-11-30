@@ -767,3 +767,19 @@ on one bar series, with a re-score tool) once that lands.
   2027-11-30 (was 2028-01-03). L7 and L8 keep the registered dates and follow the dates-move
   rule when their reads freeze (their books are not built yet; only coverage passes exist). L2
   (planned start 2027-02-01) and L4 (proposed) are unchanged and still need the operator's OK.
+
+- 2026-11-30, later (note only; no rule, arm, gate, statistic or read date above is changed). **The
+  risk gate on the lab ledger and unpriced marks** (`execution/unpriced_marks.py`,
+  `docs/known_issues/unpriced_marks_froze_paper_buys_2026_11.md`). Before, one lab holding with no
+  live quote (valued at cost) made the lab's start-of-day equity unrecordable for that session, so the
+  daily loss check would have refused every lab BUY. Now, for a buy (sells and exits unchanged):
+  - holdings with no live quote are written down to $0 while they are long, measurable and at most
+    `RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION` (0.5%) of the lab ledger's equity, and the lab's
+    start-of-day equity (`start_of_day_equity_lab.json`) is recorded under the same rule;
+  - above it, or with an unpriced short or an unmeasurable value, a buy is refused as before;
+  - each arm's check sees the whole lab ledger's unpriced value, not only its own holdings (stricter
+    than before for an arm whose own book is fully priced).
+  Unchanged: the frozen target books, the fill-day rule, the per-arm cash, the order limit, the safety
+  stops, both reads and their dates, and item 5 above: a risk-gate refusal is still recorded for the
+  fidelity read and nothing is filled in after the fact. An arm whose own holding is unpriced still
+  places no orders that cycle (item 2 above).

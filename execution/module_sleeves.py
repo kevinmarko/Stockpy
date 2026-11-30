@@ -805,15 +805,12 @@ async def run_module_sleeves(
         from execution.risk_gate import PreTradeRiskGate, RiskContext
         from execution import start_of_day_equity as sod
 
-        if account is not None and not any(getattr(p, "mark_is_estimated", False) for p in open_pos):
-            def _record_sod(eq=account.equity):
-                if not _may_persist():
-                    return sod.get(now)
-                return sod.record_if_new_session(eq, now)
+        # Same start-of-day rule as main_pipeline (execution/unpriced_marks.py
+        # for a book with cost-basis marks).
+        def _record_sod():
+            return sod.for_risk_gate(account, open_pos, now, record=bool(_may_persist()))
 
-            start_of_day_equity = await asyncio.to_thread(_record_sod)
-        else:
-            start_of_day_equity = await asyncio.to_thread(sod.get, now)
+        start_of_day_equity = await asyncio.to_thread(_record_sod)
 
         risk_skip = sleeve_risk_skip()
         report.skipped_risk_checks = sorted(risk_skip)

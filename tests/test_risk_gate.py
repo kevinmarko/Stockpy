@@ -393,8 +393,11 @@ def _estimated(symbol: str) -> PositionSnapshot:
 class TestEstimatedMarksFailClosedForBuys:
     """data/paper_account_store.py marks an unpriced position at cost
     (mark_is_estimated=True), so its unrealized P&L reads 0 -- not a measured
-    "no loss". A BUY against such a book is blocked by both checks that read
-    marked values; SELLs are unaffected."""
+    "no loss". Over RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION (here $1,000 of
+    $100,000 = 1% > 0.5%) a BUY against such a book is still blocked by both
+    checks that read marked values; SELLs are unaffected. Within the limit
+    the positions are written down to $0 instead
+    (tests/test_risk_gate_unpriced_marks.py)."""
 
     def _ctx(self):
         # Without the flag this book is 500/100000 = 0.5% heat (a pass).
@@ -405,12 +408,14 @@ class TestEstimatedMarksFailClosedForBuys:
         )
 
     def test_heat_check_blocks_buy(self):
-        result = PreTradeRiskGate(max_portfolio_heat=0.06).portfolio_heat_check(_buy(), self._ctx())
+        result = PreTradeRiskGate(max_portfolio_heat=0.06, max_unpriced_equity_fraction=0.005
+                                  ).portfolio_heat_check(_buy(), self._ctx())
         assert not result.passed
         assert "ZZZ" in result.reason and "failing closed" in result.reason
 
     def test_position_size_check_blocks_buy(self):
-        result = PreTradeRiskGate(max_position_size_pct=0.5).max_position_size_check(_buy(), self._ctx())
+        result = PreTradeRiskGate(max_position_size_pct=0.5, max_unpriced_equity_fraction=0.005
+                                  ).max_position_size_check(_buy(), self._ctx())
         assert not result.passed
         assert "ZZZ" in result.reason
 

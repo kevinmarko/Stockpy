@@ -106,7 +106,15 @@ class _FakeBroker:
         return out
 
     async def get_account(self):
-        return self.store.get_account()
+        # Marked like get_open_positions: only ``self.estimated`` names are
+        # unpriced (offline the store would flag every name;
+        # execution/unpriced_marks.py reads the account's own fields).
+        est = [p for p in await self.get_open_positions() if p.mark_is_estimated]
+        return dataclasses.replace(
+            self.store.get_account(), mark_is_estimated=bool(est),
+            unpriced_value=sum(abs(p.qty * p.avg_entry_price) for p in est),
+            unpriced_symbols=tuple(sorted({p.symbol.upper() for p in est})),
+            unpriced_has_short=any(p.qty < 0 for p in est))
 
     async def submit_order(self, intent):
         from execution.broker_base import OrderResult, OrderStatus

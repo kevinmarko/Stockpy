@@ -1963,6 +1963,29 @@ python scripts/rule_study_promotion.py --rollback <id>     # restores the previo
 The closes these keys make are real main_pipeline paper trades: they count toward the feature-freeze trade
 count and Kelly like any live exit. A rollback stops new ones; it does not undo closes already made.
 
+### 3.32 Paper BUYs blocked with "have no live mark" (unpriced holdings, 2026-11-30)
+
+**Symptom:** paper BUYs (main_pipeline, a sleeve or a lab arm) skipped as `risk_gate:max_position_size`,
+`risk_gate:portfolio_heat` or `risk_gate:daily_loss_limit`, with a reason that starts
+`open position(s) <SYMBOLS> have no live mark`; `investyo.log` has `paper marking: no live mark for N
+position(s) [...]`. Background: `docs/known_issues/unpriced_marks_froze_paper_buys_2026_11.md`.
+
+The paper store values a holding with no live quote at cost. The gate writes such holdings down to $0
+(you will see `sized against $X priced equity ($Y unpriced: ... valued at $0)` on passing BUYs) and blocks
+only when one of these holds; the reason says which:
+
+| Reason contains | Meaning | What to do |
+|---|---|---|
+| `... unpriced = P% of $E equity > limit L%` | The ledger's unpriced holdings are more than `RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION` (default 0.5%) of its equity | Usually a quote outage (many names at once): wait for marks to return. If one illiquid name stays unpriced for a session, decide whether to close it. |
+| `include a SHORT` | An unpriced position is short (no bounded worst case) | Find the short (often a forward-test SPY sleeve); its quote must return or it must be covered. |
+| `cannot be measured` | A flagged row has a non-finite qty/price, or the account says "estimated" without a value | Inspect the paper ledger rows for those symbols. |
+| `start-of-day equity unavailable` | No start-of-day value for this ET session (the first cycles of the day all had too much unpriced) | It is recorded on the first cycle within the limit; `OUTPUT_DIR/start_of_day_equity.json` (`_lab.json` for the lab) lists `unpriced_symbols` recorded with it. |
+
+Sleeves and lab arms see the whole ledger's unpriced value, not just their own positions. The Robinhood
+queue never reports unpriced marks and skips these checks. To change the limit, edit
+`RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION` in the Settings editor ("Risk Gate"); keep it below
+`DAILY_LOSS_LIMIT_PCT`, because the daily loss check counts the unpriced value as a loss.
+
 ## 4. Contacts
 
 | Role | Contact | Notes |

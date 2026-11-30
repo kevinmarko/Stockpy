@@ -285,3 +285,14 @@ verdict (`validation/harness.py`'s gate still applies).
     session after it is deployed; they reach 60 trips later than the others and may be UNDERPOWERED
     at the read (p = 1). Trips entered between 2026-11-28 and the deployment were made under the
     old rule; for the 13 other sleeves selection differs only on exact ties and under a binding cap.
+- 2026-11-30: **note only (no M1 outcome was read; nothing above is edited).** The module sleeves'
+  risk-gate checks now see the main ledger's unpriced holdings (positions with no live quote, valued
+  at cost): a sleeve BUY is refused while they are short, unmeasurable or more than
+  `RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION` (0.5%) of the account's equity, and otherwise sized and
+  heat- and loss-checked with them written down to $0 (`execution/unpriced_marks.py`,
+  `docs/known_issues/unpriced_marks_froze_paper_buys_2026_11.md`). Before, only a sleeve's own unpriced
+  holdings counted for size and heat, and the session's start-of-day equity was never recorded while
+  any holding in the account was unpriced (so the daily loss check refused every sleeve BUY then).
+  This applies to every module sleeve and the random control alike, so it changes no comparison rule.
+  Unchanged: the groups, the metric, which trips count, n, the read point and the decision rule; a
+  sleeve whose own holding is unpriced still makes no plan that cycle.

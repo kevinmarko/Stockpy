@@ -120,6 +120,74 @@ def _reserved_short_proceeds(positions: Iterable[Any]) -> float:
     return total
 
 
+class _MarkedPrices(dict):
+    """``_resolve_position_prices``' result: symbol -> mark, plus ``unpriced``,
+    the symbols that marking valued at cost (no live quote/chain data).
+
+    The unpriced list travels WITH the prices it describes, so a reader never
+    has to read ``PaperAccountStore.last_unpriced_symbols`` after the fact
+    (another call on the same store could have replaced it in between).
+    A plain dict (e.g. a test double patched over ``_resolve_position_prices``)
+    has no ``unpriced``; callers then fall back to the attribute.
+    """
+
+    unpriced: Tuple[str, ...] = ()
+
+
+def _unpriced_of(prices: Dict[str, float], fallback: Iterable[str]) -> List[str]:
+    """The unpriced symbols that came with ``prices`` (see ``_MarkedPrices``)."""
+    marked = getattr(prices, "unpriced", None)
+    if isinstance(prices, _MarkedPrices) and marked is not None:
+        return list(marked)
+    return list(fallback or [])
+
+
+def _unpriced_exposure_fields(
+    positions: Iterable[Any], prices: Dict[str, float], unpriced: Iterable[str],
+) -> Dict[str, Any]:
+    """``AccountSnapshot`` unpriced fields for ``positions`` marked at ``prices``.
+
+    ``unpriced_value`` is the gross ``|qty x price|`` this marking put into
+    equity for every row whose symbol is in ``unpriced`` (the cost-basis
+    fallback; ``prices`` is the price ``get_account`` itself multiplies by).
+    A non-finite or unreadable qty/price on such a row makes the value
+    unmeasurable: ``None`` (the risk gate then fails closed for a
+    risk-increasing order; CONSTRAINT #4/#6). ``unpriced_has_short`` is True
+    when one of those rows is short. Pure, no I/O.
+    """
+    names = {str(s).upper().strip() for s in (unpriced or [])}
+    if not names:
+        return {"unpriced_value": 0.0, "unpriced_symbols": (), "unpriced_has_short": False}
+    total: Optional[float] = 0.0
+    has_short = False
+    for p in positions or []:
+        try:
+            sym = str(p.symbol).upper().strip()
+        except Exception:  # noqa: BLE001 -- unreadable row: cannot tell, so unmeasured
+            total = None
+            continue
+        if sym not in names:
+            continue
+        try:
+            qty = float(p.qty)
+            px = float(prices.get(sym, p.avg_entry_price))
+        except (TypeError, ValueError):
+            total = None
+            continue
+        if not (math.isfinite(qty) and math.isfinite(px)):
+            total = None
+            continue
+        if qty < 0:
+            has_short = True
+        if total is not None:
+            total += abs(qty * px)
+    return {
+        "unpriced_value": total,
+        "unpriced_symbols": tuple(sorted(names)),
+        "unpriced_has_short": has_short,
+    }
+
+
 def _fetch_stock_prices(symbols: List[str]) -> Dict[str, float]:
     """Live spot prices for ``symbols`` -- the single stock-quote seam for
     paper-position marking.
@@ -1304,10 +1372,15 @@ class PaperAccountStore:
         cost-basis placeholder (auto-exit rules, the circuit breaker's
         loss-velocity sampler) can tell a real mark from a fallback. A
         missing/zero/NaN quote is never used as a price.
+
+        Returns a ``_MarkedPrices`` dict whose ``unpriced`` carries the same
+        list, so ``get_account`` / ``get_account_and_positions`` /
+        ``_position_snapshots`` read it from this call's own result rather
+        than from the instance attribute afterwards (execution/unpriced_marks.py).
         """
         self.last_unpriced_symbols = []
         if not positions:
-            return {}
+            return _MarkedPrices()
 
         stock_symbols = set()
         option_positions = []
@@ -1320,7 +1393,7 @@ class PaperAccountStore:
                 stock_symbols.add(sym)
 
         spot_prices = _fetch_stock_prices(sorted(stock_symbols)) if stock_symbols else {}
-        prices: Dict[str, float] = {}
+        prices: Dict[str, float] = _MarkedPrices()
         unpriced: List[str] = []
 
         for p in positions:
@@ -1363,6 +1436,7 @@ class PaperAccountStore:
                 "and flagged unpriced.", len(unpriced), unpriced,
             )
         self.last_unpriced_symbols = unpriced
+        prices.unpriced = tuple(unpriced)
         return prices
 
     @staticmethod
@@ -1404,15 +1478,20 @@ class PaperAccountStore:
         # date; buying power stays cash-only until the cash moves.
         equity = cash + accrued
         self.last_unpriced_symbols = []
+        unpriced: List[str] = []
+        prices: Dict[str, float] = {}
         if positions:
             prices = self._resolve_position_prices(positions)
+            unpriced = _unpriced_of(prices, self.last_unpriced_symbols)
             for p in positions:
                 price = prices.get(p.symbol.upper(), p.avg_entry_price)
                 equity += (float(p.qty) * float(price))
 
+        fields = _unpriced_exposure_fields(positions, prices, unpriced)
         return AccountSnapshot(
             equity=equity, cash=cash, buying_power=self._buying_power(cash, positions),
-            mark_is_estimated=bool(self.last_unpriced_symbols),
+            mark_is_estimated=bool(unpriced) or fields["unpriced_value"] is None,
+            **fields,
         )
 
     @staticmethod
@@ -2123,9 +2202,10 @@ class PaperAccountStore:
 
     def _position_snapshots(self, positions: List[Any], prices: Dict[str, float]) -> List[PositionSnapshot]:
         """``PositionSnapshot``s for detached ``positions`` marked at ``prices``
-        (from ``_resolve_position_prices``, whose ``last_unpriced_symbols``
-        flags the cost-basis fallbacks)."""
-        unpriced = set(self.last_unpriced_symbols)
+        (from ``_resolve_position_prices``, whose result's ``unpriced`` flags
+        the cost-basis fallbacks; a plain dict falls back to
+        ``last_unpriced_symbols``)."""
+        unpriced = {str(s).upper().strip() for s in _unpriced_of(prices, self.last_unpriced_symbols)}
         results: List[PositionSnapshot] = []
         for p in positions:
             current_price = prices.get(p.symbol.upper(), p.avg_entry_price)
@@ -2177,12 +2257,18 @@ class PaperAccountStore:
 
         self.last_unpriced_symbols = []
         if not positions:
-            return AccountSnapshot(equity=cash + accrued, cash=cash, buying_power=cash), []
-        snapshots = self._position_snapshots(positions, self._resolve_position_prices(positions))
+            return AccountSnapshot(equity=cash + accrued, cash=cash, buying_power=cash,
+                                   unpriced_value=0.0), []
+        prices = self._resolve_position_prices(positions)
+        unpriced = _unpriced_of(prices, self.last_unpriced_symbols)
+        snapshots = self._position_snapshots(positions, prices)
         equity = cash + accrued + sum(float(ps.market_value) for ps in snapshots)
+        fields = _unpriced_exposure_fields(positions, prices, unpriced)
         return AccountSnapshot(
             equity=equity, cash=cash, buying_power=self._buying_power(cash, positions),
-            mark_is_estimated=any(ps.mark_is_estimated for ps in snapshots),
+            mark_is_estimated=(any(ps.mark_is_estimated for ps in snapshots)
+                               or fields["unpriced_value"] is None),
+            **fields,
         ), snapshots
 
     def reset_account(self, starting_cash: Optional[float] = None) -> None:
