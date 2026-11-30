@@ -401,3 +401,11 @@ result that is neither. Run 12 more months, no change, read again.
      - New diagnostic in the read: each month, the share of each arm's book
        missing B/M and the share missing quality (`held_log`), and their
        means (`exploratory.missing_fundamentals`).
+- 2026-11-30, implementation detail of the amendment's item 4 (no rule
+  changes; still before any L2 data was read): the write-once fit records are
+  keyed by (retrain day, **source**, model hash), file
+  `<retrain_day>_<read|live>_<sha16>.json`, so the frozen read's record and a
+  live retrain's record of the same day sit side by side for the fidelity
+  read's overlap check (`ml/lgbm_ranker_panel_registry.py::compare_overlap`);
+  a different hash for the same day under either source is still drift, kept
+  beside and reported.
