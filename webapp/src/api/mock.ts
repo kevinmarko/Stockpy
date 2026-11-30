@@ -11220,7 +11220,7 @@ export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
       available: true,
       reason: "Lab sleeves are not running yet (phase 2).",
       started: false,
-      start_date: "2027-01-04",
+      start_date: "2026-12-01",
       arm_cash: 5000,
     },
     shadow: { available: true, reason: null },
@@ -11381,18 +11381,18 @@ export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
     fe2Row({
       sleeve_id: "lab/l1_momentum/managed", family: "lab", group: "l1_momentum", ledger: "lab",
       n_closed: 0, n_open: 0, n_needed: null, n_unit: "trades", n_needed_basis: null,
-      progress: null, eta_date: "2027-04-01", eta_reason: "L1 fidelity read (planned; a group whose backtest read is not written into its file by then starts on the first trading day of the month after its read, and its fidelity and edge reads move by the same amount.)",
+      progress: null, eta_date: "2027-02-26", eta_reason: "L1 fidelity read (planned; a group whose backtest read is not written into its file by then starts on the first trading day of the month after its read, and its fidelity and edge reads move by the same amount.)",
       metrics_reason: "Lab arm results stay hidden until the group's pre-registered read (docs/experiments/lab_README.md, no-peeking rule).",
       control: { sleeve_id: "lab/l1_momentum/raw", excess_pct: null, reason: "L1 reads d_t against lab/l1_momentum/raw; withheld until the study's frozen read" },
-      status: "not_started", status_reason: "L1: paper from 2027-01-04 if both arms pass the gate", budget: 5000, doc_path: "docs/experiments/l1_momentum.md",
+      status: "not_started", status_reason: "L1: paper from 2026-12-01 if both arms pass the gate", budget: 5000, doc_path: "docs/experiments/l1_momentum.md",
     }),
     fe2Row({
       sleeve_id: "lab/l1_momentum/raw", family: "lab", group: "l1_momentum", ledger: "lab",
       n_closed: 0, n_open: 0, n_needed: null, n_unit: "trades", n_needed_basis: null,
-      progress: null, eta_date: "2027-04-01", eta_reason: "L1 fidelity read (planned; a group whose backtest read is not written into its file by then starts on the first trading day of the month after its read, and its fidelity and edge reads move by the same amount.)",
+      progress: null, eta_date: "2027-02-26", eta_reason: "L1 fidelity read (planned; a group whose backtest read is not written into its file by then starts on the first trading day of the month after its read, and its fidelity and edge reads move by the same amount.)",
       metrics_reason: "Lab arm results stay hidden until the group's pre-registered read (docs/experiments/lab_README.md, no-peeking rule).",
       control: { sleeve_id: null, excess_pct: null, reason: "this row is the control (for L1)" },
-      status: "not_started", status_reason: "L1: paper from 2027-01-04 if both arms pass the gate", budget: 5000, doc_path: "docs/experiments/l1_momentum.md",
+      status: "not_started", status_reason: "L1: paper from 2026-12-01 if both arms pass the gate", budget: 5000, doc_path: "docs/experiments/l1_momentum.md",
     }),
     fe2Row({
       sleeve_id: "lab/l4_etf_trend/trend", family: "lab", group: "l4_etf_trend", ledger: "lab",
@@ -11405,10 +11405,10 @@ export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
     fe2Row({
       sleeve_id: "lab/l5_short_term_reversal/losers", family: "lab", group: "l5_short_term_reversal", ledger: "lab",
       n_closed: 0, n_open: 0, n_needed: null, n_unit: "trades", n_needed_basis: null,
-      progress: null, eta_date: "2027-04-01", eta_reason: "L5 fidelity read (planned; a group whose backtest read is not written into its file by then starts on the first trading day of the month after its read, and its fidelity and edge reads move by the same amount.)",
+      progress: null, eta_date: "2027-02-26", eta_reason: "L5 fidelity read (planned; a group whose backtest read is not written into its file by then starts on the first trading day of the month after its read, and its fidelity and edge reads move by the same amount.)",
       metrics_reason: "Lab arm results stay hidden until the group's pre-registered read (docs/experiments/lab_README.md, no-peeking rule).",
       control: { sleeve_id: "lab/control/equal_weight", excess_pct: null, reason: "L5 reads d_t against lab/control/equal_weight; withheld until the study's frozen read" },
-      status: "not_started", status_reason: "L5: paper from 2027-01-04 only if the treatment arm and lab/control/equal_weight both pass the gate", budget: 5000, doc_path: "docs/experiments/l5_short_term_reversal.md",
+      status: "not_started", status_reason: "L5: paper from 2026-12-01 only if the treatment arm and lab/control/equal_weight both pass the gate", budget: 5000, doc_path: "docs/experiments/l5_short_term_reversal.md",
     }),
     fe2Row({
       sleeve_id: "lab/control/equal_weight", family: "lab", group: "control", ledger: "lab",
@@ -11416,7 +11416,7 @@ export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
       progress: null, eta_date: null, eta_reason: "a shared control: it has no read of its own",
       metrics_reason: "Lab arm results stay hidden until the group's pre-registered read (docs/experiments/lab_README.md, no-peeking rule).",
       control: { sleeve_id: null, excess_pct: null, reason: "this row is the control (for L5, L6, L7, L8, L9)" },
-      status: "not_started", status_reason: "paper from 2027-01-04 (Lab sleeves are not running yet (phase 2).)", budget: 5000, doc_path: "docs/experiments/lab_README.md",
+      status: "not_started", status_reason: "paper from 2026-12-01 (Lab sleeves are not running yet (phase 2).)", budget: 5000, doc_path: "docs/experiments/lab_README.md",
     }),
     // A newly registered signal module: listed from the module-sleeve step's plan before its first fill.
     fe2Row({
@@ -17015,8 +17015,8 @@ const PAPER_BROKER_TUNABLE_DEFS: MockTunableDef[] = [
     group: "Paper-lab ledger",
     key: "PAPER_LAB_START_DATE",
     type: "string",
-    value: "2027-01-04",
-    default: "2027-01-04",
+    value: "2026-12-01",
+    default: "2026-12-01",
     description: "ISO date of the first session the lab sleeves may trade.",
   },
   {
@@ -17270,7 +17270,7 @@ export const mockPaperLab: { current: MockPaperLabState } = { current: "seeded" 
 
 const MOCK_LAB_CONFIG = {
   ledger: "lab" as const,
-  start_date: "2027-01-04",
+  start_date: "2026-12-01",
   configured_starting_cash: 100000,
   arm_cash: 5000,
 };

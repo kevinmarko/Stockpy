@@ -754,3 +754,16 @@ on one bar series, with a re-score tool) once that lands.
   5. A skipped buy (no cash) or a risk-gate refusal is recorded for the fidelity read; nothing is
      filled in after the fact.
 
+- 2026-11-30 (operator: the paper lab starts 2026-12-01 instead of 2027-01-04; no rule, arm,
+  gate or statistic changes). The frozen phase-1 backtest reads were written on 2026-11-28 by
+  `scripts/lab_scheduler.py`, earlier than the registered 2026-12-07 to 2026-12-23 window, for
+  L1, L3, L5, L6 and L9 (L9 is a benchmark only and does not trade). Every gated arm of L1, L3,
+  L5 and L6, and each group's control, passed the gate (`deployable: true`, gate basis "DSR,
+  Sharpe and max drawdown; PBO not measurable"). The gate decides paper trading only; the Holm
+  and lottery guards stay adoption conditions for later reads. Each study file records its own
+  frozen read. `PAPER_LAB_START_DATE` and the registry's paper start for L1, L3, L5, L6 and the
+  shared controls are now 2026-12-01. Their fidelity and edge reads move by the same amount
+  (34 days, the dates-move rule above): fidelity read 2027-02-26 (was 2027-04-01), edge read
+  2027-11-30 (was 2028-01-03). L7 and L8 keep the registered dates and follow the dates-move
+  rule when their reads freeze (their books are not built yet; only coverage passes exist). L2
+  (planned start 2027-02-01) and L4 (proposed) are unchanged and still need the operator's OK.
