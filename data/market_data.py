@@ -1632,6 +1632,21 @@ class FMPProvider(MarketDataProvider):
             dividends, _ = self._static_payload(symbol, "dividends", fmp_client.dividends)
             shares_float, _ = self._static_payload(symbol, "shares_float", fmp_client.shares_float)
 
+            # An FMP outage (every per-symbol fetch raised FMPUnavailable)
+            # still maps to a non-empty dict (shortName, sector 'N/A', NaN
+            # metrics, plus whatever the static cache holds), which read as a
+            # positive hit: the Yahoo fallback was never tried and the shell
+            # was cached under the long TTL (audit w336). When the quote and
+            # both TTM endpoints all failed there is no fresh FMP data at all,
+            # so return {} and let the chain fall back.
+            if quote is None and key_metrics_ttm is None and ratios_ttm is None:
+                logger.warning(
+                    "FMPProvider.get_fundamentals(%s): quote, key-metrics-ttm and "
+                    "ratios-ttm all failed -- returning empty so the fallback "
+                    "chain is tried.", symbol,
+                )
+                return {}
+
             beta = self._compute_beta(symbol)
 
             result = map_fundamentals(
@@ -1779,6 +1794,40 @@ def _jittered_ttl(symbol: str, base_ttl_seconds: float) -> float:
 
 
 # ---------------------------------------------------------------------------
+# "No numeric data" test for a fundamentals payload
+# ---------------------------------------------------------------------------
+
+def fundamentals_payload_is_all_nan(payload: Any) -> bool:
+    """True when ``payload`` is empty (or not a dict), or when it has numeric
+    fields under public keys and not one of them is finite.
+
+    A provider outage can still produce a NON-empty dict (FMP's mapper always
+    emits ``shortName``/``sector``/``_source`` and NaN for every metric). That
+    dict is "no data", not data: it must not be cached under the positive
+    TTL, written to the disk cache or upserted into ``fundamentals_history``
+    (audit w336). Keys starting with ``_`` (``_source``, ``_dividends_series``)
+    are plumbing and ignored; strings and bools are not numbers, so a payload
+    of text fields only (no numeric field at all) is not "all NaN" and is
+    treated as before. Never raises.
+    """
+    if not isinstance(payload, dict) or not payload:
+        return True
+    saw_number = False
+    for key, value in payload.items():
+        if str(key).startswith("_") or isinstance(value, bool):
+            continue
+        if isinstance(value, (int, float)) or hasattr(value, "dtype"):
+            try:
+                number = float(value)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            saw_number = True
+            if math.isfinite(number):
+                return False
+    return saw_number
+
+
+# ---------------------------------------------------------------------------
 # In-process TTL fundamentals cache
 # ---------------------------------------------------------------------------
 
@@ -1849,7 +1898,9 @@ class _FundamentalsCache:
         # and gets the shorter negative TTL; any non-empty dict gets the
         # standard (longer) positive TTL. ``age_seconds`` back-dates the entry
         # (a payload read from the disk cache keeps its original expiry).
-        is_negative = not payload
+        # A non-empty payload whose numeric fields are all NaN (an outage's
+        # shell) is negative too: the long positive TTL would pin it (w336).
+        is_negative = not payload or fundamentals_payload_is_all_nan(payload)
         cached_at = time.monotonic() - max(0.0, float(age_seconds))
         self._store[symbol] = (dict(payload), cached_at, is_negative)
 
@@ -1928,12 +1979,15 @@ def _fund_disk_get(symbol: str, ttl_seconds: float) -> Optional[Tuple[Dict[str, 
 
 
 def _fund_disk_put(symbol: str, payload: Dict[str, Any]) -> None:
-    """Atomically write a positive payload. Never raises."""
+    """Atomically write a positive payload. Never raises.
+
+    A payload whose numeric fields are all NaN (an outage's shell, audit w336)
+    is not positive and is never written."""
     import json
     import os
     import tempfile
 
-    if not payload:
+    if not payload or fundamentals_payload_is_all_nan(payload):
         return
     try:
         text = json.dumps(
@@ -2889,15 +2943,15 @@ class CompositeProvider(MarketDataProvider):
                     source, sym, exc,
                 )
                 continue
-            if fund:
+            if fund and not fundamentals_payload_is_all_nan(fund):
                 tagged = dict(fund)
                 tagged["_source"] = source
                 _bump_provider_serve_count("fundamentals", source)
                 return tagged
             logger.warning(
                 "CompositeProvider: fundamentals provider %s returned nothing "
-                "for %s; trying next in chain.",
-                source, sym,
+                "for %s (%s); trying next in chain.",
+                source, sym, "empty" if not fund else "every numeric field NaN",
             )
         return {}
 

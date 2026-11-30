@@ -856,3 +856,53 @@ class TestTransportErrorsAndCikFailureMemo:
         assert edgar_fundamentals.get_cik("AAPL") is None
         edgar_fundamentals.reset_edgar_rate_limiter()
         assert getattr(edgar_fundamentals, "_cik_fetch_failed_until", 0.0) == 0.0
+
+
+def _two_class_cover_page_facts():
+    """A two-class issuer (Class A 300M, Class B 50M) whose 10-K cover page
+    carries one dei record per class for the same date and accession, plus an
+    older single-record filing that must not be read."""
+    return {
+        "facts": {
+            "dei": {
+                "EntityCommonStockSharesOutstanding": {
+                    "units": {"shares": [
+                        {"val": 340_000_000.0, "end": "2019-07-20", "filed": "2019-07-25",
+                         "accn": "0000000000-19-000001"},
+                        {"val": 300_000_000.0, "end": "2020-01-31", "filed": "2020-02-05",
+                         "accn": "0000000000-20-000001"},
+                        {"val": 50_000_000.0, "end": "2020-01-31", "filed": "2020-02-05",
+                         "accn": "0000000000-20-000001"},
+                    ]}
+                }
+            },
+            "us-gaap": {
+                "CommonStockSharesOutstanding": {
+                    "units": {"shares": [{"val": 1.0, "end": "2019-12-31", "filed": "2020-02-05"}]}
+                },
+            },
+        }
+    }
+
+
+def test_extract_shares_sums_every_class_on_a_multi_class_cover_page():
+    """Audit w318: the latest-instant read kept ONE class (dedup by end date),
+    so a two-class issuer's share count, market cap, P/B and dividend yield
+    were all computed on a fraction of its shares."""
+    facts = _two_class_cover_page_facts()
+    assert edgar_fundamentals.extract_shares(facts, "2020-02-10") == 350_000_000.0
+    # Before the multi-class filing, the older single-class count is read.
+    assert edgar_fundamentals.extract_shares(facts, "2020-01-15") == 340_000_000.0
+
+
+def test_compute_pit_ratios_market_cap_uses_the_summed_share_count():
+    facts = _two_class_cover_page_facts()
+    shares = edgar_fundamentals.extract_shares(facts, "2020-02-10")
+    out = edgar_fundamentals.compute_pit_ratios(facts, "2020-02-10", 10.0, shares)
+    assert out["market_cap"] == pytest.approx(3_500_000_000.0)
+
+
+def test_extract_shares_unparseable_date_falls_back_to_us_gaap_then_zero():
+    facts = _two_class_cover_page_facts()
+    # An unparseable date reads nothing from either leg -- 0.0, never a guess.
+    assert edgar_fundamentals.extract_shares(facts, "not-a-date") == 0.0

@@ -314,6 +314,20 @@ Exact values: `macro_regime_pit` sharpe 0.7391122, dsr 0.9996571, max_drawdown 0
 changed and no verdict flipped. This supersedes the earlier "STALE until re-run" and "PENDING" notes in
 this section. Log: `docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-21 entry).
 
+### 2026-11-30: daily FRED series read with a one-day release lag (audit w013) — recorded results above are STALE until re-run
+
+Both validation builders aligned VIXCLS, T10Y2Y, BAMLH0A0HYM2 and BAA10Y on their observation date, so
+the replayed regime/kill switch on day t (`macro_regime_pit`, `_reconstruct_macro_regime_series`) and the
+signal-replay aggregator's macro context (`signal_replay_balanced_blend`, `_build_replay_macro_dtos`) used
+values FRED only publishes after t's close. Each daily series is now visible one business day after its
+date (`FRED_DAILY_RELEASE_LAG_SESSIONS = 1`, equal to the point-in-time HMM replay's
+`DEFAULT_MACRO_LAG_SESSIONS`); the Sahm release-date lag is unchanged. The live module is not affected
+(it reads the pipeline's current `MacroEconomicDTO`). The 2026-11-21 numbers above were measured with the
+lookahead; re-run both (`python -m scripts.refresh_validations --strategies
+macro_regime_pit,signal_replay_balanced_blend --workers 2`). The same day the harness MaxDD started
+counting a first-day loss (audit w043), which the same re-run picks up. Log:
+`docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-30 entries).
+
 ## Module paper sleeve (`module/macro_regime`)
 
 A market-level regime overlay, not a stock picker: every name gets the same regime score, and the sector rotation (RECESSION / CREDIT EVENT only) only shades the penalty. Its sleeve is skipped as market-level (every scored symbol the same) or holds nothing (no positive score); since 2026-11-30 the skip reason carries `MacroRegimeSignal.sleeve_note`. Notes never change a selection.

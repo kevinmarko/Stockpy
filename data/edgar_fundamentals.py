@@ -318,16 +318,24 @@ def extract_shares(facts: Dict[str, Any], report_date: str) -> float:
     """Resolve shares outstanding as-of report_date.
 
     Prefers ``dei:EntityCommonStockSharesOutstanding`` (the cover-page fact
-    EDGAR filings report shares against); falls back to the us-gaap
-    ``CommonStockSharesOutstanding`` fact when dei is absent. Both are
-    instants: the latest ``end`` filed on or before ``report_date`` wins.
-    Returns 0.0 (never fabricated -- callers already guard `shares > 0`
-    before dividing) when neither is available.
+    EDGAR filings report shares against), read through
+    ``data/fundamentals_crosscheck.py::edgar_shares``: the latest filing on or
+    before ``report_date``, with every share class on that cover page SUMMED.
+    A multi-class issuer files one dei record per class for the same date;
+    the plain latest-instant read kept only one of them and understated the
+    share count (and so the persisted ``market_cap``, and the ``pb_ratio`` /
+    ``dividend_yield`` derived from it) -- audit w318. Falls back to the
+    us-gaap ``CommonStockSharesOutstanding`` instant (latest ``end`` filed on
+    or before ``report_date``) when dei is absent. Returns 0.0 (never
+    fabricated -- callers already guard `shares > 0` before dividing) when
+    neither is available.
     """
-    val = extract_latest_instant(facts, "EntityCommonStockSharesOutstanding", report_date,
-                                 unit="shares", namespace="dei")
-    if val is not None:
-        return float(val)
+    from data.fundamentals_crosscheck import edgar_shares
+    as_of = _as_of_day(report_date)
+    if as_of is not None:
+        dei, _why = edgar_shares(facts, as_of)
+        if dei is not None:
+            return float(dei.value)
     val = extract_latest_instant(facts, "CommonStockSharesOutstanding", report_date,
                                  unit="shares", namespace="us-gaap")
     if val is not None:

@@ -4204,3 +4204,58 @@ re-run). What changes is presentation: that 0.000 is no longer shown as if it we
 
 Tests: `tests/test_validation_pbo_basis.py`, `webapp/src/screens/SingleTrialPboLabel.test.tsx`,
 `webapp/src/format.test.ts` (`fmtPbo`).
+
+## 2026-11-30 — Harness MaxDD now counts a first-day loss (audit w043; re-run recommended)
+
+`validation/stress_scenarios.py::compute_max_drawdown` started the running peak at the first day's
+equity (`equity.cummax()`), not at the starting capital 1.0, so a loss on the very first bar was never a
+drawdown: returns `[-0.60, 0.0, 0.001]` read as MaxDD 0.0. The peak is now
+`equity.cummax().clip(lower=1.0)`, as `validation/paper_rules_replay._max_drawdown` already did. No
+threshold changed.
+
+**Gates that read it:** the harness `MaxDD < 30%` leg (`validation/harness.py`, the full-sample
+`max_dd`), CPCV `mean_oos_max_dd` (`validation/metrics.py`, every OOS path starts at 1.0), the options
+stress windows (`StressResult.max_drawdown` / `passes_stress_gate`), `validation/walk_forward.py` and the
+paper lab's harness gate (`scripts/lab_backtest.py`). A MaxDD can only go up, and only for a series whose
+deepest fall starts on its first day; a verdict can flip from `deployable=True` to False, never the other
+way.
+
+**Which strategies can change:** any `STRATEGY_REGISTRY` entry whose first OOS (test) day was a loss
+deeper than its later drawdowns. That is not knowable without the data, so **re-run recommended: all
+registered strategies** (operator's Mac):
+`python -m scripts.refresh_validations --workers 4`.
+Recorded verdicts stay as they are until then. Tests: `tests/test_stress_scenarios_first_day_drawdown.py`
+(unit, stress window, harness MaxDD, CPCV `mean_oos_max_dd`; four fail on the old code).
+Known issue: `docs/known_issues/audit_group_e_data_validation_2026_11.md`.
+
+## 2026-11-30 — Macro replays read daily FRED series with a one-day release lag (audit w013; re-run recommended)
+
+`scripts/refresh_validations.py`'s two macro builders aligned VIXCLS, T10Y2Y, BAMLH0A0HYM2 and BAA10Y on
+their own observation date. FRED publishes a value dated t after t's close, so the replayed regime / kill
+switch (`_reconstruct_macro_regime_series`) and the signal-replay aggregator's `SignalContext.macro`
+(`_build_replay_macro_dtos`) on day t used t's value: a one-day lookahead. Only UNRATE/Sahm had a release
+lag. Both now shift each daily series by `FRED_DAILY_RELEASE_LAG_SESSIONS = 1` business day before the
+as-of alignment (`_asof_align_released`), the same lag as `validation/pit_hmm_regime.py::
+DEFAULT_MACRO_LAG_SESSIONS`. The signal-replay panel keeps an observation-dated DTO map
+(`panel.macro_dtos`) for the paper-rules replay, which lags it itself (`regime_inputs`), so that replay's
+kill switch is not lagged twice; its regime inputs are unchanged, but its SCORE panel comes from the
+lagged aggregator. Lookahead perturbation tests (mutate day t, decisions at t bit-identical, t+1 changes):
+`tests/test_refresh_validations_fred_release_lag.py`.
+
+**Re-run recommended** (operator's Mac; numbers recorded before this are on the lookahead path):
+* `macro_regime_pit` (regime and kill switch);
+* `signal_replay_balanced_blend` and every entry built on its score panel: the `paper_rules_*` variants and
+  `paper_rules_family`, and the `signal_replay_weighting_*` entries.
+
+`python -m scripts.refresh_validations --strategies macro_regime_pit,signal_replay_balanced_blend,paper_rules_family --workers 2`
+(or the full run above, which also covers w043). The per-variant `paper_rules_*` and
+`signal_replay_weighting_*` ids are listed in `STRATEGY_REGISTRY`. Docs:
+[`signals/macro_regime.md`](signals/macro_regime.md) (2026-11-30 note).
+
+**Also from audit group E (data, not a gate change):** EDGAR PIT rows of multi-class issuers carried a
+one-class share count (w318), so their stored `market_cap` / `pb_ratio` / `dividend_yield` were wrong. The
+fix applies to rows written from now on; existing rows change only after
+`python scripts/backfill_edgar_fundamentals.py --tickers all --recompute`. After that backfill, the
+EDGAR-PIT strategies (`dividend_yield_edgar_pit`, `deep_value_edgar_pit`, `value_quality_edgar_pit`) and
+the signal-replay panel family (which reads `market_cap`, `pb_ratio`, `dividend_yield` from
+`fundamentals_history`) should be re-run.

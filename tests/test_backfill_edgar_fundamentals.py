@@ -213,7 +213,8 @@ class _FakeStore:
 
 
 def _run_main(
-    monkeypatch, tickers, store, get_cik=None, fetch_companyfacts=None, since=None
+    monkeypatch, tickers, store, get_cik=None, fetch_companyfacts=None, since=None,
+    extra_argv=(),
 ):
     monkeypatch.setattr(backfill, "HistoricalStore", lambda: store)
     # Explicit ticker lists never touch the network via resolve_universe, but
@@ -229,6 +230,7 @@ def _run_main(
     argv = ["backfill_edgar_fundamentals.py", "--tickers", ",".join(tickers)]
     if since is not None:
         argv += ["--since", since]
+    argv += list(extra_argv)
     monkeypatch.setattr(sys, "argv", argv)
     backfill.main()
 
@@ -428,3 +430,27 @@ class TestUniverseResolution:
         backfill.main()
         assert store.upserts == []
         assert any("empty universe" in rec.message.lower() for rec in caplog.records)
+
+
+class TestRecompute:
+    def test_recompute_rewrites_already_stored_dates(self, monkeypatch):
+        """Audit w318 remediation: after the multi-class share-count fix the
+        stored EDGAR rows are stale, so ``--recompute`` must re-upsert every
+        filed date instead of skipping the ones already stored."""
+        filed = ["2020-01-15", "2021-01-15"]
+        store = _FakeStore(stored_dates={"AAPL": set(filed)})
+        _run_main(
+            monkeypatch, ["AAPL"], store,
+            fetch_companyfacts=lambda cik: _facts_with_filings(filed),
+            extra_argv=["--recompute"],
+        )
+        assert {u[1] for u in store.upserts} == set(filed)
+
+    def test_without_recompute_stored_dates_are_still_skipped(self, monkeypatch):
+        filed = ["2020-01-15", "2021-01-15"]
+        store = _FakeStore(stored_dates={"AAPL": set(filed)})
+        _run_main(
+            monkeypatch, ["AAPL"], store,
+            fetch_companyfacts=lambda cik: _facts_with_filings(filed),
+        )
+        assert store.upserts == []

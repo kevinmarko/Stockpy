@@ -1834,11 +1834,12 @@ class HistoricalStore:
         # suppressing recovery until the TTL expires (cache poisoning).
         # A non-empty `raw` with some missing fields is legitimate partial
         # data and is still cached as-is.
-        if not raw:
+        if _fundamentals_payload_is_empty(raw):
             logger.warning(
                 "HistoricalStore.get_fundamentals(%s): provider returned an "
-                "empty response; skipping DB upsert so the next call retries "
-                "instead of reading back a stale all-NaN cache hit.", symbol,
+                "empty response (or one whose numeric fields are all NaN); skipping "
+                "DB upsert so the next call retries instead of reading back a "
+                "stale all-NaN cache hit.", symbol,
             )
             return typed
 
@@ -1983,11 +1984,12 @@ class HistoricalStore:
         # real row and was served as a fresh hit ({} here, all-NaN from
         # get_fundamentals) for max_age_days without ever retrying
         # (docs/known_issues/fundamentals_raw_empty_response_cache_poisoning_2026_11.md).
-        if not raw:
+        if _fundamentals_payload_is_empty(raw):
             logger.warning(
                 "HistoricalStore.get_fundamentals_raw(%s): provider returned an "
-                "empty response; skipping DB upsert so the next call retries "
-                "instead of reading back a stale empty cache hit.", symbol,
+                "empty response (or one whose numeric fields are all NaN); skipping "
+                "DB upsert so the next call retries instead of reading back a "
+                "stale empty cache hit.", symbol,
             )
             return {}
 
@@ -5730,6 +5732,22 @@ def _bar_was_final(bar_date, fetched_at) -> bool:
     if fetched_et.date() != bar_day:
         return fetched_et.date() > bar_day
     return _past_bar_final_cutoff(fetched_et)
+
+
+def _fundamentals_payload_is_empty(raw: Any) -> bool:
+    """True for an empty provider response AND for a non-empty one that holds
+    numeric field but no finite one (an outage's all-NaN shell: shortName,
+    sector 'N/A', NaN metrics). Neither is data, so neither is upserted (audit w336). The
+    test is ``data.market_data.fundamentals_payload_is_all_nan``,
+    imported lazily (this module must not import market_data at load time);
+    if that import fails, only a truly empty dict counts as empty."""
+    if not raw:
+        return True
+    try:
+        from data.market_data import fundamentals_payload_is_all_nan
+    except Exception:  # noqa: BLE001 - fall back to the plain emptiness test
+        return False
+    return fundamentals_payload_is_all_nan(raw)
 
 
 def _raw_to_typed_fundamentals(raw: Dict[str, Any]) -> Dict[str, float]:

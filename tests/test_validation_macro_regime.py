@@ -32,6 +32,7 @@ from dto_models import MacroEconomicDTO
 from settings import settings
 from scripts.refresh_validations import (
     _asof_align,
+    _asof_align_released,
     _build_macro_regime_adapter,
     _build_replay_macro_dtos,
     _reconstruct_macro_regime_series,
@@ -217,7 +218,9 @@ class TestSahmPointInTime:
 
     def test_regime_reconstruction_gap_degrades_to_none(self) -> None:
         days = pd.bdate_range("2025-11-03", "2025-12-31")
-        flat = lambda v: pd.Series(v, index=days)  # noqa: E731
+        # The daily series start a month earlier: with the FRED release lag
+        # (audit w013) the first day reads the previous session's value.
+        flat = lambda v: pd.Series(v, index=pd.bdate_range("2025-10-01", "2025-12-31"))  # noqa: E731
         regime_df = _reconstruct_macro_regime_series(
             days, flat(15.0), flat(1.0), flat(3.0), _unrate_gap()
         )
@@ -231,7 +234,7 @@ class TestBuildReplayMacroDtos:
 
     def test_same_sahm_as_regime_reconstruction(self) -> None:
         days = pd.bdate_range("2024-08-01", "2024-09-06")
-        flat = lambda v: pd.Series(v, index=days)  # noqa: E731
+        flat = lambda v: pd.Series(v, index=pd.bdate_range("2024-07-01", "2024-09-06"))  # noqa: E731
         unrate = _unrate_2023_2024()
         dtos = _build_replay_macro_dtos(days, flat(15.0), flat(1.0), flat(3.0), unrate)
         expected = _asof_align(_sahm_from_unrate(unrate), days)
@@ -266,7 +269,7 @@ class TestBuildReplayMacroDtos:
         closed; HY OAS still wins where present, and with neither the date
         fails closed."""
         days = pd.bdate_range("2024-08-01", "2024-08-15")
-        flat = lambda v: pd.Series(v, index=days)  # noqa: E731
+        flat = lambda v: pd.Series(v, index=pd.bdate_range("2024-07-01", "2024-08-15"))  # noqa: E731
         unrate = _unrate_2023_2024()
         hy_from_aug8 = pd.Series(4.0, index=days[days >= "2024-08-08"])
         dtos = _build_replay_macro_dtos(
@@ -308,8 +311,9 @@ class TestReconstructMacroRegimeSeries:
         row = regime_df.loc[probe_date]
         assert row["market_regime"] is not None
 
-        aligned_yc = _asof_align(t10y2y, idx).loc[probe_date]
-        aligned_oas = _asof_align(oas, idx).loc[probe_date]
+        # Daily FRED series are read with the publication lag (audit w013).
+        aligned_yc = _asof_align_released(t10y2y, idx).loc[probe_date]
+        aligned_oas = _asof_align_released(oas, idx).loc[probe_date]
         # Explicit definition, written out here rather than calling the
         # helper: ma3 minus the min of ma3 over the PREVIOUS 12 months,
         # rounded to FRED's 2 decimals, and visible only from the end of the
@@ -328,7 +332,7 @@ class TestReconstructMacroRegimeSeries:
         assert aligned_sahm == pytest.approx(
             _asof_align(_sahm_from_unrate(unrate), idx).loc[probe_date], abs=1e-12
         )
-        aligned_vix = _asof_align(vix, idx).loc[probe_date]
+        aligned_vix = _asof_align_released(vix, idx).loc[probe_date]
 
         expected = MacroEconomicDTO(
             yield_curve_10y_2y=float(aligned_yc),

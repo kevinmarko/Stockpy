@@ -54,6 +54,73 @@ logger = logging.getLogger(__name__)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# INCREMENTAL-HISTORY OVERLAP CHECK
+# ─────────────────────────────────────────────────────────────────────────────
+
+#: Bars re-fetched behind the last cached bar on every delta refresh. They are
+#: compared with the cached values: a dividend-adjusted (or split-adjusted)
+#: series is restated backwards on every ex-date or split, so a delta fetched
+#: after one is on a different adjustment basis than the cached history, and
+#: concatenating the two would stitch two bases together (a split shows up as
+#: a fake return at the seam). Audit w214.
+HISTORY_OVERLAP_BARS: int = 5
+
+#: Relative tolerance for "the same bar": anything above float noise means
+#: the vendor restated history.
+HISTORY_OVERLAP_RTOL: float = 1e-6
+
+#: Price columns compared on the overlap (case-insensitive). When a frame has
+#: none of them, every numeric column the two frames share is compared.
+_HISTORY_PRICE_COLUMNS = frozenset(
+    {"open", "high", "low", "close", "adj close", "adj_close", "adjclose"}
+)
+
+
+def _overlap_columns(cached: pd.DataFrame, fresh: pd.DataFrame) -> list:
+    shared = [c for c in cached.columns if c in fresh.columns]
+    prices = [c for c in shared if str(c).strip().lower() in _HISTORY_PRICE_COLUMNS]
+    if prices:
+        return prices
+    return [
+        c for c in shared
+        if pd.api.types.is_numeric_dtype(cached[c]) and pd.api.types.is_numeric_dtype(fresh[c])
+    ]
+
+
+def _history_basis_changed(cached: pd.DataFrame, fresh: pd.DataFrame) -> bool:
+    """True when a re-fetched bar that was already complete in the cache
+    (every overlapping date except the last cached one, which may have been a
+    still-forming session) differs from its cached value beyond
+    ``HISTORY_OVERLAP_RTOL``. NaN on one side and a number on the other is a
+    difference; NaN on both is not."""
+    import numpy as np
+
+    if cached.empty or fresh.empty:
+        return False
+    settled = cached.index[:-1]
+    common = settled.intersection(fresh.index)
+    if len(common) == 0:
+        return False
+    for col in _overlap_columns(cached, fresh):
+        a = pd.to_numeric(cached.loc[common, col], errors="coerce").to_numpy(dtype=float)
+        b = pd.to_numeric(
+            fresh.loc[~fresh.index.duplicated(keep="last")].loc[common, col], errors="coerce"
+        ).to_numpy(dtype=float)
+        if not np.isclose(a, b, rtol=HISTORY_OVERLAP_RTOL, atol=0.0, equal_nan=True).all():
+            return True
+    return False
+
+
+def _normalize_history_index(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df.index = pd.to_datetime(df.index)
+    # Strip timezone so index types are compatible for concat.
+    if df.index.tz is not None:
+        df.index = df.index.tz_convert(None)
+    return df
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # CADENCE DEFINITIONS  (single place to tune all TTLs)
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -397,9 +464,14 @@ class Cache:
 
         On the first call (cold cache) the full history is downloaded once via
         ``fetch_fn(symbol)`` and persisted.  On subsequent calls only bars
-        from the last cached date (inclusive) are requested via
-        ``fetch_fn(symbol, start="YYYY-MM-DD")``, merged onto the cached
-        series, de-duplicated on the DatetimeIndex, and re-persisted.
+        from ``HISTORY_OVERLAP_BARS`` bars before the last cached date are
+        requested via ``fetch_fn(symbol, start="YYYY-MM-DD")``. The re-fetched
+        bars that were already settled in the cache are compared with it: if
+        any price differs (the vendor restated an adjusted series after an
+        ex-date or split), the cache is discarded and the full history is
+        re-fetched; otherwise the delta is merged onto the cached series
+        (re-fetched bars win, so a partial last bar is replaced),
+        de-duplicated on the DatetimeIndex, and re-persisted.
 
         Parameters
         ----------
@@ -448,17 +520,24 @@ class Cache:
 
             # Cadence window elapsed: fetch only the delta.
             if last_bar_date_str:
-                # Start AT the last cached bar (inclusive), not the day after: a
-                # last bar cached while its session was still in progress is
-                # partial, and the keep="last" de-duplication below lets the
-                # re-fetched bar replace it. (Starting the day after never
-                # refreshed it.)
-                start_dt = pd.Timestamp(last_bar_date_str)
+                # Start HISTORY_OVERLAP_BARS bars BEFORE the last cached bar:
+                # the last bar itself may have been cached while its session
+                # was still in progress (partial), and the keep="last"
+                # de-duplication below lets the re-fetched bar replace it; the
+                # earlier, settled bars are compared with the cache to detect
+                # an adjustment-basis change (see _history_basis_changed).
+                sorted_cached = cached_df.sort_index()
+                if not sorted_cached.empty:
+                    k = min(HISTORY_OVERLAP_BARS + 1, len(sorted_cached))
+                    start_dt = pd.Timestamp(sorted_cached.index[-k])
+                else:
+                    start_dt = pd.Timestamp(last_bar_date_str)
                 start_str = start_dt.strftime("%Y-%m-%d")
                 logger.info(
                     "Fetching history delta from %s for %s (namespace=%s)",
                     start_str, symbol, namespace,
                 )
+                delta_is_full = False
                 try:
                     delta_df = fetch_fn(symbol, start=start_str)
                 except TypeError:
@@ -468,15 +547,36 @@ class Cache:
                         symbol,
                     )
                     delta_df = fetch_fn(symbol)
+                    delta_is_full = True
 
                 if delta_df is not None and not delta_df.empty:
-                    delta_df = delta_df.copy()
-                    delta_df.index = pd.to_datetime(delta_df.index)
-                    # Strip timezone so index types are compatible for concat.
-                    if delta_df.index.tz is not None:
-                        delta_df.index = delta_df.index.tz_convert(None)
-                    merged = pd.concat([cached_df, delta_df])
-                    merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+                    delta_df = _normalize_history_index(delta_df)
+                    if _history_basis_changed(sorted_cached, delta_df):
+                        # The vendor restated history (ex-date / split): the
+                        # cache is on a stale adjustment basis. Discard it and
+                        # take one consistent full series instead of a stitch.
+                        logger.warning(
+                            "History basis changed for %s (namespace=%s): cached "
+                            "bars differ from the re-fetched overlap; discarding "
+                            "the cache and re-fetching the full history.",
+                            symbol, namespace,
+                        )
+                        full = delta_df if delta_is_full else fetch_fn(symbol)
+                        if full is None or full.empty:
+                            # Fail closed: never persist a stitched series. The
+                            # cache row is left untouched (last_fetched_at is
+                            # not advanced), so the next call retries.
+                            logger.warning(
+                                "Full re-fetch for %s (namespace=%s) returned no "
+                                "data; returning the cached series unchanged and "
+                                "not persisting.", symbol, namespace,
+                            )
+                            return cached_df
+                        merged = _normalize_history_index(full)
+                        merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+                    else:
+                        merged = pd.concat([cached_df, delta_df])
+                        merged = merged[~merged.index.duplicated(keep="last")].sort_index()
                 else:
                     merged = cached_df
             else:
