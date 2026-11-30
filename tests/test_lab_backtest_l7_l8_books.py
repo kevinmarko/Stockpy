@@ -225,7 +225,7 @@ def test_l8_coverage_only_writes_the_market_value_table_with_isolated_caches(env
                  mcap_fetch=FakeMcaps(env["fetch"], NAMES, factor={"S04": 1000.0}))
     out = capsys.readouterr().out
     assert code in (0, 2)
-    rep = json.loads(out[: out.rindex("}") + 1])
+    rep = json.loads(out)                     # stdout is the JSON alone (the file note goes to stderr)
     years = rep["mv_check_by_year"]
     assert years and all({"checked", "mismatch_rate", "no_mv_check_rate", "median_abs_log_mv"} <= set(r)
                          for r in years)

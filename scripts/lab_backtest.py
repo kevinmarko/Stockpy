@@ -2139,7 +2139,7 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
     if report.get("coverage_only"):
         if args.coverage_table is not None:
             write_mv_table(report, args.coverage_table)
-            print(f"Market-value cross-check by year written to {args.coverage_table}")
+            print(f"Market-value cross-check by year written to {args.coverage_table}", file=sys.stderr)
         return 2 if report["universe"]["short_rebalances"] > 0 else 0
     if args.freeze:
         print(f"Frozen read saved to {freeze(report, frozen_path)}")
